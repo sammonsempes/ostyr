@@ -2,8 +2,8 @@ use crate::support::{capture, count_of, drain, locked, logged, rig, DEADLINE, SE
 use command_issue::error::IssueError;
 use command_issue::limits::{MAX_AGENTS_PER_TENANT, MAX_UNCONFIRMED};
 use command_issue::sequence::{
-    allocate, check_agent_cap, check_gap, count_agents, lock_agent, lock_tenant, read_row, RowState, ALLOCATE_SQL, COUNT_SQL, LOCK_SQL, MIGRATIONS,
-    MIGRATION_NAMESPACE, ROW_SQL, TENANT_LOCK_SQL,
+    allocate, check_agent_cap, check_gap, count_agents, lock_session, lock_tenant, read_row, unlock_session, RowState, ALLOCATE_SQL, COUNT_SQL,
+    MIGRATIONS, MIGRATION_NAMESPACE, ROW_SQL, SESSION_LOCK_SQL, SESSION_UNLOCK_SQL, TENANT_LOCK_SQL,
 };
 use core_pg::migrate::check_embedded;
 use core_pg::scope::tenant_scope;
@@ -72,7 +72,8 @@ fn the_migration_is_embedded_and_valid() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn the_statements_pin_the_lock_text_the_class_and_the_greatest_allocation() -> Result<(), Box<dyn Error>> {
-    assert!(LOCK_SQL.contains("hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint)"));
+    assert!(SESSION_LOCK_SQL.contains("pg_advisory_lock(") && SESSION_UNLOCK_SQL.contains("pg_advisory_unlock("));
+    assert!(SESSION_LOCK_SQL.contains("hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint)"));
     assert!(TENANT_LOCK_SQL.contains("hashtextextended('command-issue-tenant/' || $1::text, 0::bigint)"));
     assert!(ROW_SQL.contains("tenant = $1 AND agent_id = $2 AND class = 'routine'"));
     assert!(COUNT_SQL.contains("WHERE tenant = $1 AND class = 'routine'"));
@@ -88,7 +89,8 @@ async fn every_statement_binds_the_tenant_first() -> Result<(), Box<dyn Error>> 
     rig.script.count.store(i64::try_from(TENANT_AGENTS)?, Ordering::SeqCst);
     *locked(&rig.script.row) = Some((1, 0));
     let scope = tenant_scope(TENANT)?;
-    lock_agent(&rig.client, &scope, AGENT, DEADLINE).await?;
+    lock_session(&rig.client, &scope, AGENT, DEADLINE).await?;
+    unlock_session(&rig.client, &scope, AGENT, DEADLINE).await?;
     lock_tenant(&rig.client, &scope, DEADLINE).await?;
     assert_eq!(
         read_row(&rig.client, &scope, AGENT, DEADLINE).await?,
@@ -105,6 +107,7 @@ async fn every_statement_binds_the_tenant_first() -> Result<(), Box<dyn Error>> 
     assert_eq!(
         bound,
         vec![
+            "PARAMS acme|agent1".to_owned(),
             "PARAMS acme|agent1".to_owned(),
             "PARAMS acme".to_owned(),
             "PARAMS acme|agent1".to_owned(),

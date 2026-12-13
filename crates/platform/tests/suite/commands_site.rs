@@ -36,7 +36,7 @@ pub const STATUS_INTERNAL: u16 = 500;
 pub const STATUS_UNAVAILABLE: u16 = 503;
 
 
-pub const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+pub const STATUS_TIMEOUT: u16 = 504;
 
 
 pub const SECOND_SEQUENCE: u64 = 2;
@@ -60,10 +60,19 @@ pub const ROUTINE_ACTIONS: &str = "[ping, collect_status]";
 const SEED_LENGTH: usize = 32;
 
 
+const DEAD_NATS_PORT: u16 = 1;
+
+
+const NATS_CONNECT_MS: u64 = 20_000;
+
+
+const NATS_PUBLISH_MS: u64 = 20_000;
+
+
+const NATS_BACKOFF_MS: u64 = 60_000;
+
+
 const FAR_FUTURE: u64 = 4_000_000_000;
-
-
-const PRIVATE_DIRECTORY: u32 = 0o700;
 
 
 const OWNER_ONLY: u32 = 0o600;
@@ -99,22 +108,38 @@ pub fn private_text(path: &Path, text: &str) -> Result<(), TestError> {
 }
 
 
-/// The `commands.*` lines of a module file, with the commands directory, the keys file and the seed file written under `dir`.
-pub fn commands_lines(dir: &Path) -> Result<String, TestError> {
-    let commands = dir.join("commands");
-    fs::create_dir_all(&commands)?;
-    fs::set_permissions(&commands, fs::Permissions::from_mode(PRIVATE_DIRECTORY))?;
+/// The NATS settings file of a site: loopback, no auth, short timeouts that only a dead server ever reaches.
+pub fn nats_text(port: u16) -> String {
+    format!("url: nats://127.0.0.1:{port}\nconnect_timeout_ms: {NATS_CONNECT_MS}\npublish_timeout_ms: {NATS_PUBLISH_MS}\nbackoff_initial_ms: {NATS_BACKOFF_MS}\nbackoff_max_ms: {NATS_BACKOFF_MS}\n")
+}
+
+
+/// The `commands.*` lines of a module file for a NATS server on `port`, with the keys file, the seed file and the NATS file written under `dir`.
+pub fn commands_lines_for(dir: &Path, port: u16) -> Result<String, TestError> {
     fs::write(
         dir.join("routine-keys.yaml"),
         keys_text(ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, ROUTINE_ACTIONS),
     )?;
     private_text(&dir.join("routine.seed"), &format!("{}\n", seed_hex(ROUTINE_SEED_BYTE)))?;
+    fs::write(dir.join("nats.yaml"), nats_text(port))?;
     Ok(format!(
-        "  commands.dir: {}\n  commands.keys_file: {}\n  commands.routine_seed_file: {}\n  commands.key_id: {ROUTINE_KEY_ID}\n",
-        commands.display(),
+        "  commands.nats_file: {}\n  commands.keys_file: {}\n  commands.routine_seed_file: {}\n  commands.key_id: {ROUTINE_KEY_ID}\n",
+        dir.join("nats.yaml").display(),
         dir.join("routine-keys.yaml").display(),
         dir.join("routine.seed").display()
     ))
+}
+
+
+/// The same lines with a NATS port nothing listens on: the module starts, a publish is refused.
+pub fn commands_lines(dir: &Path) -> Result<String, TestError> {
+    commands_lines_for(dir, DEAD_NATS_PORT)
+}
+
+
+/// Registers the permanent anchor dispatcher, so no test of the binary caches `never` for a callsite another test captures.
+pub fn anchor() {
+    LazyLock::force(&ANCHOR);
 }
 
 

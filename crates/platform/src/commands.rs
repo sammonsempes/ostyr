@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 
+use crate::commands_nats::{nats_loader, new_publisher, publish_order, settings_of, settings_state, Publisher};
 use crate::error::PlatformError;
 use crate::model::Module;
 use crate::traces::context_of;
@@ -21,11 +22,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use command_issue::error::IssueError;
-use command_issue::issue::{check_agent_id, issue_command, IssueAction, IssueRequest, Issued, Issuer};
+use command_issue::issue::{check_agent_id, IssueAction, IssueRequest, Issued};
 use command_issue::key::{load_pair, pair_state, Pair};
 use command_issue::limits::Limits;
-use command_issue::queue::{open_command_dirs, sync_directory, unlink_name, CommandDirs};
+use command_issue::order::{issue_order, Order, OrderIssuer, PublishRefusal, MAX_ORDER_BYTES};
 pub use command_issue::sequence::{MIGRATIONS, MIGRATION_NAMESPACE};
+use command_issue::types::PublishFuture;
 use core_api::failure::error_response;
 use core_api::model::{ApiError, ApiIdentity, Authenticated, ErrorBody, ErrorDetail, RequestId, Requirement, Rule};
 use core_api::routes::route_key;
@@ -52,6 +54,9 @@ use utoipa::{OpenApi, ToSchema};
 
 
 pub const SETTING_COMMANDS_DIR: &str = "commands.dir";
+
+
+pub const SETTING_NATS_FILE: &str = "commands.nats_file";
 
 
 pub const SETTING_KEYS_FILE: &str = "commands.keys_file";
@@ -84,13 +89,19 @@ pub const INVALID_TARGET: &str = "<invalid>";
 pub const AUDIT_DECLARED_KEYS: [&str; 6] = ["agent", "action", "sequence", "command_id", "expires_at", "reason"];
 
 
-pub const REASON_PUBLISH_FAILED: &str = "publish_failed";
+pub const REASON_NOT_COMMITTED: &str = "not_committed";
 
 
-/// Start-only: the commands directory and the keys file; the seed path is read from the module file at every reload.
+pub const ACTION_PUBLISH_FAILED: &str = "command.publish_failed";
+
+
+pub const ACTION_PUBLISH_UNCONFIRMED: &str = "command.publish_unconfirmed";
+
+
+/// Start-only: the NATS settings file and the keys file; the seed path is read from the module file at every reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandsFiles {
-    pub dir: PathBuf,
+    pub nats: PathBuf,
     pub keys: PathBuf,
     pub seed: PathBuf,
 }
@@ -99,7 +110,7 @@ pub struct CommandsFiles {
 /// Everything a request reads: the keys file and the routine pair are live snapshots, `limits` and `clock` are injected by tests.
 #[derive(Clone)]
 pub struct CommandsRuntime {
-    pub dirs: Arc<CommandDirs>,
+    pub publisher: Arc<Publisher>,
     pub keys: Arc<ReloadEngine<TrustedKeys>>,
     pub pair: Arc<ReloadEngine<Pair>>,
     pub counters: Arc<TenantCounters>,
@@ -195,10 +206,17 @@ pub const SEQUENCE_GAP: Refusal = Refusal {
 };
 
 
-pub const QUEUE_INVALID: Refusal = Refusal {
-    status: StatusCode::CONFLICT,
-    code: "agent_queue_invalid",
-    message: "the agent queue holds an entry that is not an envelope",
+pub const ORDERS_UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "orders_unavailable",
+    message: "the order could not be published",
+};
+
+
+pub const ORDERS_TIMEOUT: Refusal = Refusal {
+    status: StatusCode::GATEWAY_TIMEOUT,
+    code: "orders_timeout",
+    message: "the order publish was not confirmed in time",
 };
 
 
@@ -236,9 +254,12 @@ pub fn now_seconds() -> u64 {
 /// The settings read at start when `commands` is selected; each missing one is named.
 pub fn commands_files_of(settings: &SettingsMap, modules: &[Module]) -> Result<Option<CommandsFiles>, PlatformError> {
     if modules.contains(&Module::Commands) {
+        if settings.contains_key(SETTING_COMMANDS_DIR) {
+            Err(PlatformError::RemovedCommandsSetting(SETTING_COMMANDS_DIR))?;
+        }
         let file_of = |key: &'static str| settings.get(key).map(PathBuf::from).ok_or(PlatformError::MissingCommandsSetting(key));
         Ok(Some(CommandsFiles {
-            dir: file_of(SETTING_COMMANDS_DIR)?,
+            nats: file_of(SETTING_NATS_FILE)?,
             keys: file_of(SETTING_KEYS_FILE)?,
             seed: file_of(SETTING_SEED_FILE)?,
         }))
@@ -281,7 +302,7 @@ pub fn commands_state(pair: &Pair) -> ConfigState {
 }
 
 
-/// Opens the directories, the keys engine and the pair engine; a refusal of any of them refuses the start.
+/// Opens the NATS settings engine, the keys engine and the pair engine; a refusal of any of them refuses the start.
 pub fn open_commands(
     files: &CommandsFiles,
     module_file: &Path,
@@ -289,7 +310,13 @@ pub fn open_commands(
     module: &str,
     listener: &SharedListener,
 ) -> Result<CommandsRuntime, Box<dyn Error>> {
-    let dirs = open_command_dirs(&files.dir, rustix::process::getuid().as_raw())?;
+    let nats = open_engine(
+        nats_loader(files.nats.clone()),
+        settings_state,
+        Vec::new(),
+        module_audit(listener.clone()),
+        context_of(tenant, module, &files.nats),
+    )?;
     let keys = open_keys_engine(
         files.keys.clone(),
         module_audit(listener.clone()),
@@ -303,7 +330,7 @@ pub fn open_commands(
         context_of(tenant, module, module_file),
     )?;
     Ok(CommandsRuntime {
-        dirs: Arc::new(dirs),
+        publisher: Arc::new(new_publisher(Arc::new(nats))),
         keys: Arc::new(keys),
         pair: Arc::new(pair),
         counters: Arc::new(Mutex::new(BTreeMap::new())),
@@ -365,11 +392,39 @@ pub fn refusal_of(error: &IssueError) -> Refusal {
     match error {
         IssueError::InvalidAgent => INVALID_AGENT,
         IssueError::KeyUnusable(_) => KEY_UNUSABLE,
-        IssueError::QueueFull => QUEUE_FULL,
-        IssueError::QueueInvalid => QUEUE_INVALID,
+        IssueError::Publish { refusal, .. } => publish_refusal(*refusal),
         IssueError::SequenceGap => SEQUENCE_GAP,
         IssueError::AgentLimit => AGENT_LIMIT,
         _ => UNAVAILABLE,
+    }
+}
+
+
+pub fn publish_refusal(refusal: PublishRefusal) -> Refusal {
+    match refusal {
+        PublishRefusal::Full => QUEUE_FULL,
+        PublishRefusal::TimedOut | PublishRefusal::Unconfirmed => ORDERS_TIMEOUT,
+        PublishRefusal::Unavailable | PublishRefusal::Duplicate => ORDERS_UNAVAILABLE,
+    }
+}
+
+
+/// A timeout or a lost confirmation may still have stored the order; any other refusal means it never left.
+pub fn publish_action(refusal: PublishRefusal) -> &'static str {
+    match refusal {
+        PublishRefusal::TimedOut | PublishRefusal::Unconfirmed => ACTION_PUBLISH_UNCONFIRMED,
+        PublishRefusal::Full | PublishRefusal::Unavailable | PublishRefusal::Duplicate => ACTION_PUBLISH_FAILED,
+    }
+}
+
+
+pub fn publish_reason(refusal: PublishRefusal) -> &'static str {
+    match refusal {
+        PublishRefusal::Full => "queue_full",
+        PublishRefusal::Unavailable => "unavailable",
+        PublishRefusal::TimedOut => "timed_out",
+        PublishRefusal::Unconfirmed => "unconfirmed",
+        PublishRefusal::Duplicate => "duplicate",
     }
 }
 
@@ -413,7 +468,7 @@ pub fn issued_parameters(issued: &Issued) -> Vec<(&'static str, String)> {
 }
 
 
-pub fn issue_entry(caller: &Caller, outcome: Outcome, target: &str, parameters: Vec<(&'static str, String)>) -> NewEntry {
+pub fn issue_entry(caller: &Caller, action: &str, outcome: Outcome, target: &str, parameters: Vec<(&'static str, String)>) -> NewEntry {
     NewEntry {
         timestamp: (caller.app.clock)(),
         actor: Actor {
@@ -422,7 +477,7 @@ pub fn issue_entry(caller: &Caller, outcome: Outcome, target: &str, parameters: 
         },
         tenant: caller.identity.tenant.clone(),
         module: caller.identity.module.clone(),
-        action: ACTION_ISSUE.to_owned(),
+        action: action.to_owned(),
         target: target.to_owned(),
         outcome,
         request_id: caller.request_id.clone(),
@@ -440,16 +495,16 @@ pub fn append_record(app: &SharedState, entry: NewEntry) -> Result<(), BoxError>
 }
 
 
-/// Appends one `command.issue` record; the record only holds fixed words, the validated agent id and numbers.
-pub fn audit_issue(caller: &Caller, outcome: Outcome, target: &str, parameters: Vec<(&'static str, String)>) -> Result<(), BoxError> {
-    (caller.append)(&caller.app, issue_entry(caller, outcome, target, parameters))
+/// Appends one command record; it only holds fixed words, the validated agent id and numbers.
+pub fn audit_record(caller: &Caller, action: &str, outcome: Outcome, target: &str, parameters: Vec<(&'static str, String)>) -> Result<(), BoxError> {
+    (caller.append)(&caller.app, issue_entry(caller, action, outcome, target, parameters))
 }
 
 
 /// A refusal is audited `denied` with its fixed reason; a failed append is logged and the refusal still answers.
 pub fn denied_record(caller: &Caller, action: IssueAction, target: &str, refusal: Refusal) -> Refusal {
     let parameters = vec![("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())];
-    if let Err(error) = audit_issue(caller, Outcome::Denied, target, parameters) {
+    if let Err(error) = audit_record(caller, ACTION_ISSUE, Outcome::Denied, target, parameters) {
         tracing::error!(%error, "command denial audit failed");
     }
     refusal
@@ -467,27 +522,32 @@ pub fn take_issued(slot: &Mutex<Option<Issued>>) -> Option<Issued> {
 }
 
 
-/// A failure after the hook recorded the issue is audited again as `failure`; any other is a `denied` refusal.
+/// The record of a failure after the hook: a refused publish names what happened to the order, any other failure says it was never committed.
+pub fn audit_after_hook(caller: &Caller, issued: &Issued, error: &IssueError) -> Refusal {
+    let (action, reason) = match error {
+        IssueError::Publish { refusal, .. } => (publish_action(*refusal), publish_reason(*refusal)),
+        _ => (ACTION_ISSUE, REASON_NOT_COMMITTED),
+    };
+    let parameters = issued_parameters(issued).into_iter().chain([("reason", reason.to_owned())]).collect();
+    if let Err(failed) = audit_record(caller, action, Outcome::Failure, &issued.agent_id, parameters) {
+        tracing::error!(error = %failed, "command failure audit failed");
+    }
+    refusal_of(error)
+}
+
+
+/// A failure after the commit is audited from the carried record; one after the hook but before the commit from the hook's record; any other is a `denied` refusal.
 pub fn audited_failure(caller: &Caller, action: IssueAction, body: &IssueBody, error: &IssueError, published: Option<Issued>) -> Refusal {
-    let refusal = refusal_of(error);
     tracing::warn!(%error, "command issue refused");
-    match published {
-        Some(issued) => {
-            let parameters = issued_parameters(&issued)
-                .into_iter()
-                .chain([("reason", REASON_PUBLISH_FAILED.to_owned())])
-                .collect();
-            if let Err(failed) = audit_issue(caller, Outcome::Failure, &issued.agent_id, parameters) {
-                tracing::error!(error = %failed, "command failure audit failed");
-            }
-            refusal
-        }
-        None => audited_denial(caller, action, body, refusal),
+    match (error, published) {
+        (IssueError::Publish { issued, .. }, _) => audit_after_hook(caller, issued, error),
+        (_, Some(issued)) => audit_after_hook(caller, &issued, error),
+        (_, None) => audited_denial(caller, action, body, refusal_of(error)),
     }
 }
 
 
-/// Leases one connection, issues under it and drops it whatever the result: a failed transaction never reaches another request.
+/// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
 pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueAction, body: &IssueBody) -> Result<Issued, Refusal> {
     let held = lease(&commands.engine, &commands.permits)
         .await
@@ -499,24 +559,29 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueA
     let recorder = Arc::clone(&slot);
     let hook_caller = caller.clone();
     let hook = move |issued: &Issued| -> Result<(), BoxError> {
-        audit_issue(&hook_caller, Outcome::Success, &issued.agent_id, issued_parameters(issued))?;
+        audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, issued_parameters(issued))?;
         *recorder.lock().unwrap_or_else(PoisonError::into_inner) = Some(issued.clone());
         Ok(())
     };
     let counter = counter_for(&runtime.counters, &caller.identity.tenant);
     let clock = runtime.clock;
     let now = move || clock();
-    let issuer = Issuer {
+    let snapshot = settings_of(&runtime.publisher);
+    let publisher = Arc::clone(&runtime.publisher);
+    let publish = move |order: Order| -> PublishFuture {
+        let (live, settings) = (Arc::clone(&publisher), Arc::clone(&snapshot));
+        Box::pin(async move { publish_order(&live, &settings, order).await })
+    };
+    let issuer = OrderIssuer {
         client: &held.client,
-        dirs: &runtime.dirs,
         keys: &keys,
         pairs: &pairs,
         limits: runtime.limits,
+        max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,
         clock: &now,
         before_publish: &hook,
-        sync: sync_directory,
-        unlink: unlink_name,
+        publish: &publish,
         agent_limit_refusals: &counter,
     };
     let request = IssueRequest {
@@ -524,7 +589,7 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueA
         agent_id: &body.agent_id,
         action,
     };
-    issue_command(&issuer, &request)
+    issue_order(&issuer, &request)
         .await
         .map_err(|error| audited_failure(caller, action, body, &error, take_issued(&slot)))
 }
@@ -578,14 +643,15 @@ pub fn caller_of(app: SharedState, identity: Arc<ApiIdentity>, request_id: Reque
     request_body(content = IssueBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 201, description = "The command was signed and queued for the agent", body = IssuedView),
+        (status = 201, description = "The command was signed and published for the agent", body = IssuedView),
         (status = 400, description = "Malformed body, unknown field, bad agent id, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied", body = ErrorBody),
-        (status = 409, description = "Sequence gap, foreign queue entry or agent limit", body = ErrorBody),
+        (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
-        (status = 503, description = "Signing key unusable or the command cannot be issued now", body = ErrorBody)
+        (status = 503, description = "Signing key unusable, the order could not be published, or the command cannot be issued now", body = ErrorBody),
+        (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
     )
 )]
 pub async fn ping_endpoint(
@@ -608,14 +674,15 @@ pub async fn ping_endpoint(
     request_body(content = IssueBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 201, description = "The command was signed and queued for the agent", body = IssuedView),
+        (status = 201, description = "The command was signed and published for the agent", body = IssuedView),
         (status = 400, description = "Malformed body, unknown field, bad agent id, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied", body = ErrorBody),
-        (status = 409, description = "Sequence gap, foreign queue entry or agent limit", body = ErrorBody),
+        (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
         (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
-        (status = 503, description = "Signing key unusable or the command cannot be issued now", body = ErrorBody)
+        (status = 503, description = "Signing key unusable, the order could not be published, or the command cannot be issued now", body = ErrorBody),
+        (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
     )
 )]
 pub async fn collect_status_endpoint(
@@ -632,7 +699,7 @@ pub async fn collect_status_endpoint(
 }
 
 
-/// The whole issue runs in its own task: a client that leaves never cancels it between the audit record and the rename.
+/// The whole issue runs in its own task: a client that leaves never cancels it between the audit record and the publish.
 pub fn commands_router(state: CommandsState) -> Router<SharedState> {
     Router::new()
         .route(PING_PATH, post(ping_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))

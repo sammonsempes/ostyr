@@ -1,11 +1,12 @@
 use crate::commands_site::{
-    capture, commands_lines, keys_text, logged, private_text, seed_hex, FUTURE_EXPIRY, PRIVATE_DIRECTORY_MODE, ROUTINE_ACTIONS, ROUTINE_KEY_ID,
-    ROUTINE_SEED_BYTE, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL, STATUS_TOO_MANY, STATUS_UNAVAILABLE, THIRD_SEQUENCE,
+    capture, commands_lines, keys_text, logged, nats_text, private_text, seed_hex, FUTURE_EXPIRY, ROUTINE_ACTIONS, ROUTINE_KEY_ID, ROUTINE_SEED_BYTE,
+    STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL, STATUS_TIMEOUT, STATUS_TOO_MANY, STATUS_UNAVAILABLE, THIRD_SEQUENCE,
 };
 use crate::fixture::module_text;
 use crate::types::{TestError, TestResult};
 use command_issue::error::{IssueError, KeyRefusal};
 use command_issue::issue::{IssueAction, Issued};
+use command_issue::order::PublishRefusal;
 use core_api::model::Requirement;
 use core_api::routes::route_key;
 use core_api::server::new_listener;
@@ -21,7 +22,6 @@ use platform::model::Module;
 use platform::permits::{module_cap, pg_cap, SMALL_CAP};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -35,9 +35,6 @@ const FAR_NOW: u64 = 1_000;
 
 
 const ISSUED_AT: u64 = 4;
-
-
-const OPEN_MODE: u32 = 0o777;
 
 
 fn clock() -> u64 {
@@ -57,11 +54,19 @@ fn site_files(dir: &Path) -> Result<(PathBuf, CommandsFiles), TestError> {
     Ok((
         module_file,
         CommandsFiles {
-            dir: dir.join("commands"),
+            nats: dir.join("nats.yaml"),
             keys: dir.join("routine-keys.yaml"),
             seed: dir.join("routine.seed"),
         },
     ))
+}
+
+
+fn publish(refusal: PublishRefusal) -> IssueError {
+    IssueError::Publish {
+        issued: Box::new(issued()),
+        refusal,
+    }
 }
 
 
@@ -80,10 +85,14 @@ fn issued() -> Issued {
 
 #[test]
 fn each_missing_commands_setting_is_named_and_only_a_selected_module_needs_them() -> TestResult {
-    let all = [("commands.dir", "/d"), ("commands.keys_file", "/k"), ("commands.routine_seed_file", "/s")];
+    let all = [
+        ("commands.nats_file", "/d"),
+        ("commands.keys_file", "/k"),
+        ("commands.routine_seed_file", "/s"),
+    ];
     assert_eq!(commands_files_of(&settings_of(&[]), &[Module::Alerts])?, None);
     let files = commands_files_of(&settings_of(&all), &[Module::Commands])?.ok_or("none")?;
-    assert_eq!((files.dir, files.keys, files.seed), ("/d".into(), "/k".into(), "/s".into()));
+    assert_eq!((files.nats, files.keys, files.seed), ("/d".into(), "/k".into(), "/s".into()));
     for (missing, (key, _)) in all.iter().enumerate() {
         let partial: Vec<(&str, &str)> = all
             .iter()
@@ -95,6 +104,22 @@ fn each_missing_commands_setting_is_named_and_only_a_selected_module_needs_them(
         assert_eq!(refused, PlatformError::MissingCommandsSetting(key));
         assert!(refused.to_string().contains(key));
     }
+    Ok(())
+}
+
+
+#[test]
+fn a_module_file_that_still_names_the_removed_directory_is_refused_by_name() -> TestResult {
+    let all = [
+        ("commands.nats_file", "/n"),
+        ("commands.keys_file", "/k"),
+        ("commands.routine_seed_file", "/s"),
+        ("commands.dir", "/d"),
+    ];
+    let refused = commands_files_of(&settings_of(&all), &[Module::Commands]).err().ok_or("accepted")?;
+    assert_eq!(refused, PlatformError::RemovedCommandsSetting("commands.dir"));
+    assert!(refused.to_string().contains("commands.dir"));
+    assert_eq!(commands_files_of(&settings_of(&all), &[Module::Alerts])?, None);
     Ok(())
 }
 
@@ -137,7 +162,7 @@ fn the_pair_loader_refuses_with_fixed_texts_and_never_prints_the_seed() -> TestR
 
 
 #[test]
-fn the_start_is_refused_for_an_unscoped_key_or_an_untrusted_directory() -> TestResult {
+fn the_start_is_refused_for_an_unscoped_key_or_an_unusable_nats_file() -> TestResult {
     let dir = tempdir()?;
     let (module_file, files) = site_files(dir.path())?;
     let listener = new_listener();
@@ -148,9 +173,9 @@ fn the_start_is_refused_for_an_unscoped_key_or_an_untrusted_directory() -> TestR
     )?;
     assert!(open_commands(&files, &module_file, "acme", "platform", &listener).is_err());
     fs::write(&files.keys, keys_text(ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, ROUTINE_ACTIONS))?;
-    fs::set_permissions(&files.dir, fs::Permissions::from_mode(OPEN_MODE))?;
+    fs::write(&files.nats, "url: nats://127.0.0.1:4222\nunknown_field: 1\n")?;
     assert!(open_commands(&files, &module_file, "acme", "platform", &listener).is_err());
-    fs::set_permissions(&files.dir, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))?;
+    fs::write(&files.nats, nats_text(1))?;
     fs::write(&files.keys, "keys: [\n")?;
     assert!(open_commands(&files, &module_file, "acme", "platform", &listener).is_err());
     fs::write(&files.keys, keys_text(ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, ROUTINE_ACTIONS))?;
@@ -165,8 +190,11 @@ fn each_library_refusal_has_its_fixed_status_and_code() -> TestResult {
     let table = [
         (IssueError::InvalidAgent, STATUS_BAD_REQUEST, "invalid_agent"),
         (IssueError::KeyUnusable(KeyRefusal::Revoked), STATUS_UNAVAILABLE, "signing_key_unusable"),
-        (IssueError::QueueFull, STATUS_TOO_MANY, "agent_queue_full"),
-        (IssueError::QueueInvalid, STATUS_CONFLICT, "agent_queue_invalid"),
+        (publish(PublishRefusal::Full), STATUS_TOO_MANY, "agent_queue_full"),
+        (publish(PublishRefusal::Unavailable), STATUS_UNAVAILABLE, "orders_unavailable"),
+        (publish(PublishRefusal::Duplicate), STATUS_UNAVAILABLE, "orders_unavailable"),
+        (publish(PublishRefusal::TimedOut), STATUS_TIMEOUT, "orders_timeout"),
+        (publish(PublishRefusal::Unconfirmed), STATUS_TIMEOUT, "orders_timeout"),
         (IssueError::SequenceGap, STATUS_CONFLICT, "sequence_gap"),
         (IssueError::AgentLimit, STATUS_CONFLICT, "agent_limit"),
         (IssueError::Range, STATUS_UNAVAILABLE, "command_unavailable"),
@@ -254,7 +282,8 @@ fn the_module_is_wired_into_names_start_only_keys_migrations_caps_and_access() -
     .contains(&core_api::reload::TENANT_START_ONLY));
     assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     assert!(start_only_keys(Selected::default()).contains(&"commands.keys_file"));
-    assert!(start_only_keys(Selected::default()).contains(&"commands.dir"));
+    assert!(start_only_keys(Selected::default()).contains(&"commands.nats_file"));
+    assert!(!start_only_keys(Selected::default()).contains(&"commands.dir"));
     assert!(!start_only_keys(Selected::default()).contains(&"commands.key_id"));
     assert!(!start_only_keys(Selected::default()).contains(&"commands.routine_seed_file"));
     assert!(migration_plan(&[Module::Commands])
