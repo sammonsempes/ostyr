@@ -3,6 +3,7 @@ use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
 use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, Refusal, INVALID_PID, WORD_KILLED};
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, OutcomeSink, OutcomeTicket, Paths, SourceSettings, StateDir};
+use crate::policy_change::{settle_policy, PolicyEnv, PolicyOrder};
 use crate::quarantine::{settle_quarantine, QuarantineEnv, QuarantineTarget};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::restore::{settle_restore, RestoreTarget};
@@ -81,6 +82,10 @@ pub enum AdminKind {
     },
     Quarantine(QuarantineTarget),
     RestoreQuarantine(RestoreTarget),
+    ChangePolicy {
+        version: u64,
+        policy: String,
+    },
 }
 
 
@@ -109,6 +114,7 @@ pub struct AdminEnv<'a> {
     pub stop: &'a StopEnv,
     pub quarantine: &'a QuarantineEnv,
     pub outcomes: &'a OutcomeSink,
+    pub policy: &'a Arc<PolicyEnv>,
 }
 
 
@@ -122,6 +128,7 @@ pub fn kind_name(kind: &AdminKind) -> &'static str {
         AdminKind::Stop { .. } => "stop",
         AdminKind::Quarantine(_) => "quarantine",
         AdminKind::RestoreQuarantine(_) => "restore_quarantine",
+        AdminKind::ChangePolicy { .. } => "change_policy",
     }
 }
 
@@ -166,6 +173,10 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             entry: *entry,
             sha256: sha256.clone(),
         })),
+        Action::ChangePolicy { version, policy } => Some(AdminKind::ChangePolicy {
+            version: *version,
+            policy: policy.clone(),
+        }),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -256,9 +267,12 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 /// Runs one order; the success text is the status line of the audit.
 pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
-        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } | AdminKind::Quarantine(_) | AdminKind::RestoreQuarantine(_) => {
-            Err(IsolationError::Usage)
-        }
+        AdminKind::Kill { .. }
+        | AdminKind::Reboot { .. }
+        | AdminKind::Stop { .. }
+        | AdminKind::Quarantine(_)
+        | AdminKind::RestoreQuarantine(_)
+        | AdminKind::ChangePolicy { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -311,6 +325,7 @@ pub fn command_kind(kind: &AdminKind) -> CommandKind {
         AdminKind::Stop { .. } => CommandKind::Stop,
         AdminKind::Quarantine(_) => CommandKind::Quarantine,
         AdminKind::RestoreQuarantine(_) => CommandKind::RestoreQuarantine,
+        AdminKind::ChangePolicy { .. } => CommandKind::ChangePolicy,
     }
 }
 
@@ -490,6 +505,15 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
         AdminKind::Quarantine(target) => settle_quarantine(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target, &ticket).await,
         AdminKind::RestoreQuarantine(target) => {
             settle_restore(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target, &ticket).await
+        }
+        AdminKind::ChangePolicy { version, policy } => {
+            let policy_order = PolicyOrder {
+                sequence: order.sequence,
+                key_class: order.key_class,
+                issued_at: order.issued_at,
+                version,
+            };
+            settle_policy(env.policy, policy_order, policy, &ticket).await
         }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }

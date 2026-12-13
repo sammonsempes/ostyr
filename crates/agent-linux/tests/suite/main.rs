@@ -25,6 +25,7 @@ mod osquery;
 mod package_stream;
 mod packages;
 mod policy;
+mod policy_change;
 #[cfg(target_os = "linux")]
 mod quarantine;
 #[cfg(target_os = "linux")]

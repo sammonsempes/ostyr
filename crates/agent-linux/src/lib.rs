@@ -48,6 +48,8 @@ pub mod osquery;
 pub mod packages;
 #[cfg(unix)]
 pub mod policy;
+#[cfg(unix)]
+pub mod policy_change;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
 #[cfg(target_os = "linux")]
