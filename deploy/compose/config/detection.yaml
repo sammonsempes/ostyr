@@ -18,3 +18,4 @@ ingest:
   nats_password_file: /run/secrets/nats_detection_password
   nats_stream: events
   nats_consumer: detection
+heartbeat_file: /run/ostyr-heartbeat/detection

@@ -845,6 +845,21 @@ expect "the migrations table was locked while the services restarted" grep -qx "
 expect "a symlink at the heartbeat path leaves its target untouched for every service" test "$(grep -c -x 'symlink_target_untouched_[a-z]* 1' <<<"$heartbeat_proofs")" = 7
 expect "a heartbeat path aimed at the settings, pg or audit file is refused naming heartbeat_file and changes nothing" \
     test "$(grep -c -x 'refuse_[a-z]*_[a-z]* exit_nonzero=1 names_heartbeat=[1-9][0-9]* target_unchanged=1' <<<"$heartbeat_proofs")" = 6
+bus_proofs="$(remote "cd compose && sudo bash tests/bus-heartbeat-proof.sh")"
+printf '%s\n' "$bus_proofs"
+for triple in siem:65529 metrics:65528 detection:65526 gateway:65534 relay:65531; do
+    service="${triple%%:*}"
+    uid="${triple##*:}"
+    expect "$service is healthy from a cold install and its probe answers ok" test "$(grep -c -x -e "healthy_$service 1" -e "probe_$service ok" <<<"$bus_proofs")" = 2
+    expect "$service heartbeat directory is a tmpfs nosuid nodev noexec of 64k, mode 700, owned by $uid" \
+        grep -qE "^tmpfs_$service .*nosuid,nodev,noexec.* tmpfs .*size=64k,mode=700,uid=$uid,gid=$uid(,[a-z0-9]+)* uid=$uid\$" <<<"$bus_proofs"
+    expect "a frozen $service turns unhealthy with the output stale and the container still exists, then healthy again" \
+        test "$(grep -c -x -e "frozen_unhealthy_$service 1" -e "frozen_output_$service stale" -e "frozen_running_$service true" -e "thawed_healthy_$service 1" <<<"$bus_proofs")" = 4
+    expect "a restarted $service is starting, not healthy, before its first touch, then healthy" \
+        test "$(grep -c -x -e "restart_health_$service starting" -e "restart_healthy_$service 1" <<<"$bus_proofs")" = 2
+done
+expect "the probes caused no refused handshake at the gateway or the relay" \
+    test "$(grep -c -x -e 'gateway_refused_handshakes 0' -e 'relay_refused_connections 0' <<<"$bus_proofs")" = 2
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1
