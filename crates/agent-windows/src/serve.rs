@@ -13,10 +13,11 @@ use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
 use crate::outcome::OutcomeSink;
+use crate::policy::policy_start;
 use crate::release::{parse_action, state_at_start, IsolationAction};
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
-use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
+use crate::settings::{audit_file_of, check_entries, observed_start_load, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenLockFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
@@ -39,6 +40,7 @@ use ecs_normalise::types::SeenIds;
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
+use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -380,7 +382,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
         judge,
         paths: vec![file.clone()],
     };
-    let first = observed_load_with(&file, &observed, &settings_only).map_err(StartError::Read)?;
+    let (first, policy_word) = observed_start_load(&file, &observed, &settings_only).map_err(StartError::Read)?;
     validate_settings(&first)?;
     let audit_name = audit_file_of(&first)?;
     let check = EntryCheck {
@@ -394,6 +396,8 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
     note_absent_state(&agent.state_file);
     let log = Arc::new((opens.audit)(&state_dir.join(audit_name))?);
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
+    let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
+    policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
     Ok(Started {
         engine,
         observed,

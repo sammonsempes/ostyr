@@ -20,6 +20,7 @@ pub mod lock;
 pub mod model;
 pub mod newest;
 pub mod outcome;
+pub mod policy;
 pub mod poll;
 pub mod recreated;
 pub mod release;
