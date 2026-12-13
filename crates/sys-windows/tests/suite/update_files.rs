@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use sys_windows::service_native::create_protected_directory;
 use sys_windows::types::{ProtectedDir, UpdateFileError};
-use sys_windows::update_files::{judge_program_directory, rename_replace_write_through};
+use sys_windows::update_files::{available_bytes, judge_program_directory, rename_replace_write_through};
 use sys_windows::update_plan::MOVE_FLAGS;
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
@@ -307,5 +307,21 @@ fn a_missing_or_relative_program_directory_is_named_without_a_path() -> TestResu
         matches!(relative, Err(UpdateFileError::DirectoryRefused { reason }) if reason.contains("absolute")),
         "{relative:?}"
     );
+    Ok(())
+}
+
+
+#[test]
+fn the_available_bytes_of_an_existing_directory_are_read_and_a_missing_one_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    assert!(available_bytes(directory.path())? > 0);
+    let missing = directory.path().join("missing");
+    assert!(matches!(
+        available_bytes(&missing),
+        Err(UpdateFileError::Windows {
+            operation: "GetDiskFreeSpaceExW",
+            ..
+        })
+    ));
     Ok(())
 }

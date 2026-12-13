@@ -6,6 +6,7 @@ use agent_windows::isolation::IsolationEnv;
 use agent_windows::isolation::APPLY_THREAD;
 use agent_windows::outcome::{OutcomeSink, OUTCOME_THREAD};
 use agent_windows::policy_change::{PolicyEnv, REPLACE_FN};
+use agent_windows::update_stage::{open_staged_file, StageEnv};
 use core_config::parse::parse_document;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -222,4 +223,46 @@ pub fn policy_env(state: &Path) -> Arc<PolicyEnv> {
         busy: std::sync::atomic::AtomicBool::new(false),
         pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
     })
+}
+
+
+/// A protect double: the directory is made and opened plainly (no DACL off Windows).
+pub fn protect_plain(path: &Path) -> Result<sys_windows::types::ProtectedDir, sys_windows::types::ServiceError> {
+    std::fs::create_dir_all(path).map_err(|_error| sys_windows::types::ServiceError::NotElevated)?;
+    let handle = std::fs::File::open(path).map_err(|_error| sys_windows::types::ServiceError::NotElevated)?;
+    Ok(sys_windows::types::ProtectedDir {
+        path: path.to_path_buf(),
+        handle,
+    })
+}
+
+
+/// The plain judged-open double.
+pub fn open_plain(path: &Path) -> Result<std::fs::File, sys_windows::types::DirAclError> {
+    std::fs::File::open(path).map_err(|source| sys_windows::types::DirAclError::Open {
+        path: path.to_path_buf(),
+        kind: source.kind(),
+    })
+}
+
+
+/// An inert update environment: every fetch fails at its dial, so an order ends `fetch_failed` after its checks.
+pub fn update_env(state: &Path) -> Arc<StageEnv> {
+    Arc::new(stage_base(state))
+}
+
+
+pub fn stage_base(state: &Path) -> StageEnv {
+    StageEnv {
+        keys_path: state.join("release-keys.yaml"),
+        state_dir: state.to_path_buf(),
+        open: open_plain,
+        protect: protect_plain,
+        open_staged: open_staged_file,
+        fetch: Box::new(|_runtime, _sha256, _size, _directory| Err(agent_channel::error::FetchError::Connect)),
+        now: || 0,
+        version: "0.1.0",
+        slot: std::sync::atomic::AtomicBool::new(false),
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    }
 }

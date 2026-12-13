@@ -121,6 +121,22 @@ fn a_good_site_starts_and_the_audit_file_is_made() -> TestResult {
 
 
 #[test]
+fn the_start_empties_a_stale_staged_update_under_the_lock() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let stage = made.state.join("update").join("stage");
+    fs::create_dir_all(&stage)?;
+    fs::write(stage.join("leftover.exe"), "x")?;
+    fs::write(made.state.join("update").join(".ostyr-agent-windows.new"), "x")?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    assert!(fs::read_dir(&stage)?.next().is_none());
+    assert!(!made.state.join("update").join(".ostyr-agent-windows.new").exists());
+    drop(started);
+    Ok(())
+}
+
+
+#[test]
 fn every_refusal_at_the_start_is_named() -> TestResult {
     assert!(matches!(refused_start(None)?, StartError::Read(_)));
     assert!(matches!(

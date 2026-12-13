@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileExW, MOVE_FILE_FLAGS};
 
 
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -82,4 +82,17 @@ pub fn rename_replace_write_through(directory: &ProtectedDir, from: &str, to: &s
             code: win32_code(error.code().0.cast_unsigned()),
         }
     })
+}
+
+
+/// The bytes the calling user can still write on the volume holding `directory` (`GetDiskFreeSpaceExW`, the quota-aware figure).
+pub fn available_bytes(directory: &Path) -> Result<u64, UpdateFileError> {
+    let wide = wide_path(directory);
+    let mut available: u64 = 0;
+    // SAFETY: `wide` is NUL terminated and outlives the call; `available` is a live u64 that only this call writes.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&raw mut available), None, None) }.map_err(|error| UpdateFileError::Windows {
+        operation: "GetDiskFreeSpaceExW",
+        code: win32_code(error.code().0.cast_unsigned()),
+    })?;
+    Ok(available)
 }
