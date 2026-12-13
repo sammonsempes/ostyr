@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-59f0d03ae6e2f693033a56cb2a30b8a0",
+    "@id": "ostyr-8be1b8ae97510babbe33f2cedb0a7876",
     "config": {
       "persist": false
     }
@@ -43,6 +43,7 @@
           ],
           "read_header_timeout": "10s",
           "read_timeout": "30s",
+          "write_timeout": "120s",
           "idle_timeout": "30s",
           "max_header_bytes": 65536,
           "automatic_https": {
