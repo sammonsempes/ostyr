@@ -25,6 +25,7 @@ pub mod policy_change;
 pub mod poll;
 pub mod recreated;
 pub mod release;
+pub mod release_words;
 pub mod room;
 pub mod round;
 pub mod run;
