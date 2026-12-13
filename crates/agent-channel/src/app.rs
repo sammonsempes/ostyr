@@ -34,6 +34,10 @@ pub const KILL_DECLARED_KEYS: [&str; 3] = ["start_ticks", "cgroup", "errno"];
 pub const QUARANTINE_DECLARED_KEYS: [&str; 5] = ["path", "still_running", "entry", "count", "fs_type"];
 
 
+/// The update record keys: the signed release tuple, which is public.
+pub const UPDATE_DECLARED_KEYS: [&str; 3] = ["version", "sha256", "size"];
+
+
 /// The filesystem magic named by an unsupported-filesystem refusal.
 pub const FS_MAGIC_DECLARED_KEY: &str = "fs_magic";
 
@@ -46,6 +50,7 @@ pub static AGENT_CHANNEL_DECLARED_KEYS: LazyLock<Vec<&'static str>> = LazyLock::
         .chain([PRESENCE_DECLARED_KEY, TABLE_DECLARED_KEY])
         .chain(KILL_DECLARED_KEYS)
         .chain(QUARANTINE_DECLARED_KEYS)
+        .chain(UPDATE_DECLARED_KEYS)
         .chain([FS_MAGIC_DECLARED_KEY])
         .collect()
 });
