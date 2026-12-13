@@ -1,5 +1,6 @@
 //! Records shared with the kernel programs; the byte layouts are listed in the crate rules file.
 
+use crate::sample::{SAMPLE_RECORD_BYTES, SAMPLE_RECORD_KIND};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -161,6 +162,10 @@ pub enum DecodeError {
     ConnectUnknownStatus { got: u32 },
     ConnectBadErrno { got: u32 },
     ConnectDirtyAddress,
+    SampleWrongSize { got: usize },
+    SampleWrongKind { got: u32 },
+    SampleReservedSet { got: u32 },
+    SampleUnknownStatus { got: u32 },
 }
 
 
@@ -182,6 +187,10 @@ impl std::fmt::Display for DecodeError {
                 formatter,
                 "connect record has a nonzero port or address byte where the kernel zeroes them"
             ),
+            DecodeError::SampleWrongSize { got } => write!(formatter, "sample record has {got} bytes, expected {SAMPLE_RECORD_BYTES}"),
+            DecodeError::SampleWrongKind { got } => write!(formatter, "sample record has kind {got}, expected {SAMPLE_RECORD_KIND}"),
+            DecodeError::SampleReservedSet { got } => write!(formatter, "sample record has reserved word {got}, expected zero"),
+            DecodeError::SampleUnknownStatus { got } => write!(formatter, "sample record has unknown status bits {got}"),
         }
     }
 }
