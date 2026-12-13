@@ -1,10 +1,11 @@
 use crate::error::ActionError;
 use crate::lookalike::{has_mark_after_space, is_dot_like_component, is_separator_lookalike};
 use crate::model::{
-    Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, DESKTOP_SESSION_ID_HEX, MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES,
-    MAX_PACKAGE_NAME_LENGTH, MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS,
-    MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION,
-    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION,
+    Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, DESKTOP_SESSION_ID_HEX, FORBIDDEN_POLICY_BYTES, FORBIDDEN_POLICY_SEQUENCES,
+    MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES, MAX_PACKAGE_BYTES, MAX_PACKAGE_NAME_LENGTH, MAX_POLICY_BYTES, MAX_POLICY_VERSION,
+    MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS,
+    MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MAX_VERSION_DIGITS, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION,
+    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION, VERSION_PARTS,
 };
 use unicode_normalization::char::canonical_combining_class;
 use visible_text::{is_invisible, is_mark, is_wide_space};
@@ -65,17 +66,64 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
             max_seconds,
         } => validate_open_desktop(session_id, requester, *max_seconds),
         Action::Scan { path } if !valid_agent_path(path) => Err(ActionError::ScanPath),
+        Action::Update { version, sha256, size, .. } => validate_update(version, sha256, *size),
+        Action::ChangePolicy { version, policy } => validate_change_policy(*version, policy),
         Action::Ping
         | Action::CollectStatus
         | Action::Isolate
         | Action::Kill { .. }
         | Action::RunScript { .. }
-        | Action::Update { .. }
         | Action::Uninstall
-        | Action::ChangePolicy { .. }
         | Action::Reboot { .. }
         | Action::Scan { .. } => Ok(()),
     }
+}
+
+
+/// Version, digest and size, in that order; the release signature is only carried (its length is the type's). A refusal names the field only.
+pub fn validate_update(version: &str, sha256: &str, size: u64) -> Result<(), ActionError> {
+    if !valid_release_version(version) {
+        Err(ActionError::UpdateVersion)
+    } else if !valid_sha256(sha256) {
+        Err(ActionError::UpdateSha256)
+    } else if !(1..=MAX_PACKAGE_BYTES).contains(&size) {
+        Err(ActionError::UpdateSize)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The size bound runs before the text is scanned; the executor parses the structure. A refusal names the field only.
+pub fn validate_change_policy(version: u64, policy: &str) -> Result<(), ActionError> {
+    if !(1..=MAX_POLICY_VERSION).contains(&version) {
+        Err(ActionError::PolicyVersion)
+    } else if !(1..=MAX_POLICY_BYTES).contains(&policy.len()) {
+        Err(ActionError::PolicySize)
+    } else if valid_policy_text(policy) {
+        Ok(())
+    } else {
+        Err(ActionError::PolicyCharset)
+    }
+}
+
+
+/// Printable ASCII and LF, none of `FORBIDDEN_POLICY_BYTES`, none of `FORBIDDEN_POLICY_SEQUENCES`.
+pub fn valid_policy_text(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| (byte == b'\n' || (b' '..=b'~').contains(&byte)) && !FORBIDDEN_POLICY_BYTES.contains(&byte))
+        && !FORBIDDEN_POLICY_SEQUENCES.iter().any(|sequence| text.contains(sequence))
+}
+
+
+/// `MAJOR.MINOR.PATCH`, each 1 to `MAX_VERSION_DIGITS` ASCII digits with no leading zero beyond `0`.
+pub fn valid_release_version(text: &str) -> bool {
+    text.split('.').count() == VERSION_PARTS && text.split('.').all(valid_version_part)
+}
+
+
+fn valid_version_part(part: &str) -> bool {
+    (1..=MAX_VERSION_DIGITS).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit()) && (part == "0" || !part.starts_with('0'))
 }
 
 

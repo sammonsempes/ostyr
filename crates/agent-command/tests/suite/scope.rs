@@ -1,7 +1,7 @@
 use crate::common::types::TestResult;
 use crate::common::{
-    engine_at, key_entry, public_hex, replace_file, sensitive_command, sensitive_envelope, verifier_with, NOW, ROUTINE_SEED, SENSITIVE_ID,
-    SENSITIVE_SEED,
+    engine_at, key_entry, policy_action, public_hex, replace_file, sensitive_command, sensitive_envelope, update_action, verifier_with, NOW,
+    ROUTINE_SEED, SENSITIVE_ID, SENSITIVE_SEED,
 };
 use agent_command::error::{CommandError, KeyFileError};
 use agent_command::keys::{keys_state, scope_of, trusted_key_with};
@@ -155,9 +155,9 @@ fn all_actions() -> Vec<Action> {
             boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
         },
         Action::RunScript { script: "s".to_owned() },
-        Action::Update { version: "1".to_owned() },
+        update_action(),
         Action::Uninstall,
-        Action::ChangePolicy { policy: "p".to_owned() },
+        policy_action(),
         install(),
         reboot(),
         Action::OpenShell {

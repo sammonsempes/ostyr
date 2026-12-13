@@ -107,9 +107,17 @@ fn actions() -> Vec<Action> {
             boot_id: String::new(),
         },
         Action::RunScript { script: String::new() },
-        Action::Update { version: String::new() },
+        Action::Update {
+            version: String::new(),
+            sha256: String::new(),
+            size: 0,
+            release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+        },
         Action::Uninstall,
-        Action::ChangePolicy { policy: String::new() },
+        Action::ChangePolicy {
+            version: 0,
+            policy: String::new(),
+        },
         Action::InstallUpdates {
             packages: PackageSelection::AllAllowed,
             reboot: RebootPolicy::Never,

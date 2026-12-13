@@ -73,6 +73,18 @@ pub enum ActionError {
     RestoreSha256,
     #[error("the scan path is invalid")]
     ScanPath,
+    #[error("the update version is invalid")]
+    UpdateVersion,
+    #[error("the update sha256 is invalid")]
+    UpdateSha256,
+    #[error("the update size is invalid")]
+    UpdateSize,
+    #[error("the policy version is invalid")]
+    PolicyVersion,
+    #[error("the policy size is invalid")]
+    PolicySize,
+    #[error("the policy holds a forbidden character")]
+    PolicyCharset,
 }
 
 
@@ -213,6 +225,8 @@ pub enum CliError {
     Action(#[from] ActionError),
     #[error("seed must be 32 bytes")]
     Seed,
+    #[error("invalid percent escape or text")]
+    Percent,
     #[error(transparent)]
     Sign(#[from] SignError),
     #[error("cannot draw random bytes: {0}")]
