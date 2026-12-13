@@ -46,6 +46,8 @@ pub mod nft;
 pub mod osquery;
 #[cfg(unix)]
 pub mod packages;
+#[cfg(unix)]
+pub mod policy;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
 #[cfg(target_os = "linux")]

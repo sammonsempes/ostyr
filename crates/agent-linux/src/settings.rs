@@ -1,5 +1,4 @@
 use crate::error::SourceError;
-use crate::fim::load_with_plan;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
     JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, UpdateSettings,
@@ -11,16 +10,19 @@ use crate::model::{
     MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS,
     MIN_PACKAGES_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
+use crate::policy::{load_with_policy, ABSENT_DIGEST};
 use crate::trusted::read_trusted_capped;
 use crate::types::{
     SettingsEngine, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedUpdates,
 };
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
-use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
+use core_audit::model::Outcome;
+use core_config::reload::{current_config, open_engine, reload_entry, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 
@@ -266,6 +268,10 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     .chain([(format!("{SETTINGS_SECTION}.journal_enabled"), file.journal.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])
+    .chain([(
+        format!("{SETTINGS_SECTION}.policy_sha256"),
+        file.policy_sha256.clone().unwrap_or_else(|| ABSENT_DIGEST.to_owned()),
+    )])
     .chain(fim_state(file))
     .collect()
 }
@@ -289,7 +295,8 @@ pub fn fim_state(file: &LinuxFile) -> Vec<(String, String)> {
 
 
 pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<LinuxFile>> {
-    Box::new(move || load_with_plan(&path, read_trusted_capped))
+    let started = AtomicBool::new(false);
+    Box::new(move || load_with_policy(&path, read_trusted_capped, !started.swap(true, Ordering::SeqCst)))
 }
 
 
@@ -323,6 +330,7 @@ pub fn open_settings_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: R
     let engine = open_engine(settings_loader(path), settings_state, Vec::new(), audit, context)?;
     let first = current_config(&engine);
     validate_file(&first)?;
+    first.policy_refused.iter().for_each(|word| audit_policy_refused(&engine, word));
     let shared: SharedSource = Arc::new(ArcSwap::from_pointee(first.settings.clone()));
     let sensor: SharedSensor = Arc::new(ArcSwap::from_pointee(first.sensor.clone()));
     let updates: SharedUpdates = Arc::new(ArcSwap::from_pointee(first.updates.clone()));
@@ -356,4 +364,20 @@ pub fn add_journal_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedJou
         apply: Box::new(move |file| applied.store(Arc::new(file.journal.clone()))),
     });
     shared
+}
+
+
+/// Audits the refusal of the overlay at start with its closed word; a failed audit is logged.
+pub fn audit_policy_refused(engine: &ReloadEngine<LinuxFile>, word: &str) {
+    let entry = reload_entry(
+        &engine.context,
+        Outcome::Denied,
+        [
+            ("result", "refused".to_owned()),
+            ("reason", format!("policy overlay refused at start: {word}")),
+        ],
+    );
+    if let Err(error) = (engine.audit)(entry) {
+        tracing::error!(%error, "cannot audit the refused policy overlay");
+    }
 }

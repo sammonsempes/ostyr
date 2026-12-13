@@ -503,6 +503,25 @@ fn plant_marker(dir: &std::path::Path, text: &str) -> TestResult {
 
 
 #[tokio::test]
+async fn a_refused_overlay_at_start_is_spooled_policy_refused_and_the_agent_runs() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("policy.yaml"), "isolation: {}\n")?;
+    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    let spooled = fs::read_to_string(dir.path().join("spool"))?;
+    assert!(
+        spooled.contains("agent.policy") && spooled.contains("policy_refused") && spooled.contains("section_not_allowed"),
+        "{spooled}"
+    );
+    assert!(dir.path().join("policy.yaml.refused").exists() && !dir.path().join("policy.yaml").exists());
+    let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
+    assert!(audit.contains("refused at start: section_not_allowed"), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_valid_stop_marker_is_consumed_at_start_and_spooled_resumed() -> TestResult {
     let _log = scoped_logging();
     let dir = tempdir()?;
