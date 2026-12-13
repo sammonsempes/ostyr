@@ -1,2 +1,3 @@
 settings_file: /etc/ostyr/gateway-settings.yaml
 audit_file: /var/lib/ostyr-gateway/gateway-audit.log
+heartbeat_file: /run/ostyr-heartbeat/gateway
