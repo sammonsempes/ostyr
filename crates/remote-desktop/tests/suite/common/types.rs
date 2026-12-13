@@ -16,3 +16,7 @@ pub type Far = std::sync::Arc<tokio::sync::Mutex<tokio::io::DuplexStream>>;
 
 #[cfg(unix)]
 pub type Serving = tokio::task::JoinHandle<Result<(), remote_desktop::error::AppError>>;
+
+
+#[cfg(unix)]
+pub type Recorded = std::sync::Arc<std::sync::Mutex<Vec<core_audit::model::NewEntry>>>;

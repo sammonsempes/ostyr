@@ -17,6 +17,8 @@ mod keys;
 #[cfg(unix)]
 mod live;
 mod pair;
+#[cfg(unix)]
+mod peer_map;
 mod replay;
 mod roles;
 mod token;
