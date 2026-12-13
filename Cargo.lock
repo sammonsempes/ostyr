@@ -2701,6 +2701,7 @@ dependencies = [
  "log",
  "nkeys",
  "rcgen",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
@@ -2708,6 +2709,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]

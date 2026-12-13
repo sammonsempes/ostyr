@@ -1,5 +1,5 @@
 use crate::error::GatewayError;
-use crate::model::{GatewaySettings, LIMIT_COUNT, LIMIT_MS, SECTION};
+use crate::model::{GatewaySettings, SettingsGuard, LIMIT_COUNT, LIMIT_MS, SECTION};
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, SharedAuditFn};
@@ -7,6 +7,8 @@ use siem_ingest::error::SettingsError;
 use siem_ingest::nats_settings::{check_name, check_nats_url, check_optional_path};
 use siem_ingest::settings::{check_order, check_range};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 
 /// A user and its password file go together, and neither combines with a credentials file.
@@ -34,6 +36,7 @@ pub fn validate_settings(settings: &GatewaySettings) -> Result<(), SettingsError
     check_range("max_in_flight_batches", settings.max_in_flight_batches as u64, LIMIT_COUNT as u64)?;
     check_range("max_events_per_batch", settings.max_events_per_batch as u64, LIMIT_COUNT as u64)?;
     check_range("max_orders_fetches", settings.max_orders_fetches as u64, LIMIT_COUNT as u64)?;
+    check_range("max_package_fetches", settings.max_package_fetches as u64, LIMIT_COUNT as u64)?;
     check_range("backoff_initial_ms", settings.backoff_initial_ms, LIMIT_MS)?;
     check_range("backoff_max_ms", settings.backoff_max_ms, LIMIT_MS)?;
     check_order(
@@ -43,7 +46,39 @@ pub fn validate_settings(settings: &GatewaySettings) -> Result<(), SettingsError
     check_optional_path("nats_ca_file", settings.nats_ca_file.as_ref())?;
     check_optional_path("nats_password_file", settings.nats_password_file.as_ref())?;
     check_optional_path("nats_credentials_file", settings.nats_credentials_file.as_ref())?;
+    check_optional_path("packages_dir", settings.packages_dir.as_ref())?;
+    check_packages_absolute(settings)?;
     check_auth(settings)
+}
+
+
+/// The package directory is an absolute path: a relative one would depend on the working directory.
+pub fn check_packages_absolute(settings: &GatewaySettings) -> Result<(), SettingsError> {
+    if settings.packages_dir.as_deref().is_some_and(|path| !path.is_absolute()) {
+        Err(SettingsError::Invalid {
+            field: "packages_dir",
+            reason: "must be an absolute path",
+        })
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The package directory never equals or lies below a file or directory the service writes or reads for itself.
+pub fn check_packages_reserved(settings: &GatewaySettings, reserved: &[PathBuf]) -> Result<(), SettingsError> {
+    if settings
+        .packages_dir
+        .as_deref()
+        .is_some_and(|directory| reserved.iter().any(|path| directory.starts_with(path)))
+    {
+        Err(SettingsError::Invalid {
+            field: "packages_dir",
+            reason: "must not be a reserved path or below one",
+        })
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -67,6 +102,8 @@ pub fn settings_state(settings: &GatewaySettings) -> ConfigState {
         ("max_in_flight_batches", settings.max_in_flight_batches.to_string()),
         ("max_events_per_batch", settings.max_events_per_batch.to_string()),
         ("max_orders_fetches", settings.max_orders_fetches.to_string()),
+        ("packages_dir", path_text(settings.packages_dir.as_ref())),
+        ("max_package_fetches", settings.max_package_fetches.to_string()),
         ("backoff_initial_ms", settings.backoff_initial_ms.to_string()),
         ("backoff_max_ms", settings.backoff_max_ms.to_string()),
     ]
@@ -97,15 +134,17 @@ pub fn check_heartbeat_clash(settings: &GatewaySettings, heartbeat: Option<&Path
 }
 
 
-pub fn validate_subscriber(heartbeat: Option<PathBuf>) -> Subscriber<GatewaySettings> {
+pub fn validate_subscriber(guard: SettingsGuard) -> Subscriber<GatewaySettings> {
+    let cap = Arc::clone(&guard.package_cap);
     Subscriber {
         section: SECTION.to_owned(),
         validate: Box::new(move |settings| {
             validate_settings(settings)
-                .and_then(|()| check_heartbeat_clash(settings, heartbeat.as_deref()))
+                .and_then(|()| check_heartbeat_clash(settings, guard.heartbeat.as_deref()))
+                .and_then(|()| check_packages_reserved(settings, &guard.reserved))
                 .map_err(BoxError::from)
         }),
-        apply: Box::new(|_| ()),
+        apply: Box::new(move |settings| cap.store(settings.max_package_fetches, Ordering::SeqCst)),
     }
 }
 
@@ -123,13 +162,37 @@ pub fn open_settings_guarding(
     context: ReloadContext,
     heartbeat: Option<PathBuf>,
 ) -> Result<ReloadEngine<GatewaySettings>, GatewayError> {
+    open_settings_guarded(
+        path,
+        audit,
+        context,
+        SettingsGuard {
+            heartbeat,
+            ..SettingsGuard::default()
+        },
+    )
+}
+
+
+/// The first settings and every reload are checked against the guard; each applied reload writes the live package cap.
+pub fn open_settings_guarded(
+    path: PathBuf,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+    guard: SettingsGuard,
+) -> Result<ReloadEngine<GatewaySettings>, GatewayError> {
+    let reserved = guard.reserved.clone();
+    let cap = Arc::clone(&guard.package_cap);
     let engine = open_engine(
         Box::new(move || load_file(&path)),
         settings_state,
-        vec![validate_subscriber(heartbeat)],
+        vec![validate_subscriber(guard)],
         audit,
         context,
     )?;
-    validate_settings(&current_config(&engine))?;
+    let first = current_config(&engine);
+    validate_settings(&first)?;
+    check_packages_reserved(&first, &reserved)?;
+    cap.store(first.max_package_fetches, Ordering::SeqCst);
     Ok(engine)
 }

@@ -155,6 +155,13 @@ pub async fn session_for(gateway: &Gateway, settings: &Arc<GatewaySettings>) -> 
 
 
 pub fn new_gateway(settings: Arc<ReloadEngine<GatewaySettings>>) -> Gateway {
+    let cap = Arc::new(AtomicUsize::new(current_config(&settings).max_package_fetches));
+    new_gateway_with_cap(settings, cap)
+}
+
+
+/// A gateway whose package cap is the cell the settings reload writes.
+pub fn new_gateway_with_cap(settings: Arc<ReloadEngine<GatewaySettings>>, package_cap: Arc<AtomicUsize>) -> Gateway {
     Gateway {
         settings,
         link: Mutex::new(Link::default()),
@@ -163,6 +170,7 @@ pub fn new_gateway(settings: Arc<ReloadEngine<GatewaySettings>>) -> Gateway {
         refusals: Arc::new(Refusals::default()),
         window_attempted: AtomicU64::new(0),
         window_confirmed: AtomicU64::new(0),
+        package_cap,
     }
 }
 

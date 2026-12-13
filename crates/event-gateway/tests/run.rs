@@ -172,3 +172,24 @@ async fn a_gateway_with_a_heartbeat_file_serves_through_the_ticking_server() -> 
     assert!(dir.path().join("gateway-audit.log").exists());
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_package_directory_inside_a_reserved_path_stops_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let server = server_file(dir.path())?;
+    for reserved in [
+        server.commands_dir.clone(),
+        dir.path().join("gateway-audit.log"),
+        dir.path().join("server-audit.log"),
+    ] {
+        let gateway = gateway_file(dir.path(), &format!("packages_dir: {}\n", reserved.join("store").display()))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let outcome = run_gateway(server.clone(), gateway, listener, None, Box::pin(async {}), None).await;
+        assert!(
+            matches!(outcome, Err(GatewayError::Config(_) | GatewayError::Settings(_))),
+            "{reserved:?}: {outcome:?}"
+        );
+    }
+    Ok(())
+}
