@@ -30,7 +30,7 @@ pub const CREATE_MODE: RawMode = 0o600;
 pub const GATE_NAME: &str = ".gate.sh";
 
 
-pub const GATE_SCRIPT: &str = "read -r gate || exit 1\nexec \"$@\"\n";
+pub const GATE_SCRIPT: &str = "read -r gate || exit 1\necho 0 > /proc/self/coredump_filter || exit 1\nexec \"$@\"\n";
 
 
 /// A fresh directory under the trusted runner root holding the private copy of one run; removed through its handle on drop.

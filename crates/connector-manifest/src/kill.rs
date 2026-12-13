@@ -1,12 +1,13 @@
 use crate::error::ConnectorError;
 use crate::package::read_capped;
-use crate::types::PauseFn;
+use crate::types::{PauseFn, SignalFn};
 use rustix::fs::{openat, Mode, OFlags};
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use script_library::cgroup::{kill_cgroup, PROCS_FILE};
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 
@@ -31,6 +32,18 @@ pub const MAX_LIST_BYTES: u64 = 1_048_576;
 pub const MAX_MEMBERS: usize = 65_536;
 
 
+pub const SETPRIV_PATH: &str = "/usr/bin/setpriv";
+
+
+pub const KILL_PATH: &str = "/usr/bin/kill";
+
+
+pub const SIGNAL_ARGUMENTS: [&str; 3] = ["--clear-groups", "--no-new-privs", "--"];
+
+
+pub const KILL_ARGUMENTS: [&str; 3] = ["-KILL", "--", "-1"];
+
+
 pub const KILL_ROUNDS: usize = 5;
 
 
@@ -44,6 +57,9 @@ pub const POLL_MILLISECONDS: u64 = 50;
 #[derive(Debug, Clone)]
 pub struct KillHost {
     pub pause: PauseFn,
+    pub signal: SignalFn,
+    pub setpriv: PathBuf,
+    pub killer: PathBuf,
     pub proc_root: PathBuf,
     pub rounds: usize,
     pub polls: u64,
@@ -58,6 +74,9 @@ pub fn sleep_poll(pause: Duration) {
 pub fn system_kill_host() -> KillHost {
     KillHost {
         pause: sleep_poll,
+        signal: signal_groups,
+        setpriv: PathBuf::from(SETPRIV_PATH),
+        killer: PathBuf::from(KILL_PATH),
         proc_root: PathBuf::from("/proc"),
         rounds: KILL_ROUNDS,
         polls: KILL_POLLS,
@@ -152,6 +171,38 @@ pub fn signal_if_owned(host: &KillHost, group: i32, run_uid: u32, pidfd: &OwnedF
 }
 
 
+/// SIGKILL through a pidfd to every member group of the leaf whose real uid is the run user's (needs `CAP_KILL` when the runner is another user).
+pub fn signal_groups(host: &KillHost, leaf: BorrowedFd<'_>, run_uid: u32) -> io::Result<()> {
+    member_groups(host, leaf, run_uid)?
+        .iter()
+        .try_for_each(|group| kill_group(host, *group, run_uid))
+}
+
+
+/// The `SignalFn` of a runner without `CAP_KILL`: the cgroup is emptied by `cgroup.kill`, the rest of the uid's processes by `signal_user`.
+pub fn signal_as_user(host: &KillHost, _leaf: BorrowedFd<'_>, run_uid: u32) -> io::Result<()> {
+    signal_user(host, run_uid)
+}
+
+
+/// SIGKILL to every process of the run user, sent as that user (`kill -KILL -- -1` below `setpriv`; procps `kill` refuses `-1` without the `--`), so the runner needs no `CAP_KILL`.
+pub fn signal_user(host: &KillHost, run_uid: u32) -> io::Result<()> {
+    let status = Command::new(&host.setpriv)
+        .arg(format!("--reuid={run_uid}"))
+        .args(SIGNAL_ARGUMENTS)
+        .arg(&host.killer)
+        .args(KILL_ARGUMENTS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| io::Error::other("the signalling of the run user failed"))
+}
+
+
 pub fn is_populated(leaf: BorrowedFd<'_>) -> io::Result<bool> {
     let text = read_list(leaf, EVENTS_FILE)?;
     text.lines()
@@ -177,9 +228,7 @@ pub fn wait_unpopulated(host: &KillHost, leaf: BorrowedFd<'_>) -> io::Result<boo
 /// One round: `cgroup.kill`, then SIGKILL to every member group through pidfds (this ends a group whose leader is a zombie, which `cgroup.kill` skips), then the wait for the cgroup to empty.
 pub fn kill_round(host: &KillHost, leaf: BorrowedFd<'_>, run_uid: u32) -> io::Result<bool> {
     kill_cgroup(leaf)?;
-    member_groups(host, leaf, run_uid)?
-        .iter()
-        .try_for_each(|group| kill_group(host, *group, run_uid))?;
+    (host.signal)(host, leaf, run_uid)?;
     wait_unpopulated(host, leaf)
 }
 

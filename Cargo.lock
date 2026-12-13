@@ -1538,6 +1538,7 @@ dependencies = [
  "log",
  "rustix 1.1.6",
  "script-library",
+ "secrecy",
  "semver",
  "serde",
  "serde-saphyr",

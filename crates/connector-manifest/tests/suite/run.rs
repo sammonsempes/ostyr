@@ -4,9 +4,10 @@ use crate::support::{
     checked, dropping_launcher, fixture, host, leftovers, long_deadline, own_cgroup_root, params, plain_launcher, processes_with, python_fixture,
     runner_uid, short_deadline, spec, system_programs, tiny_elf, RUN_GID, RUN_UID,
 };
+use connector_manifest::code_dir::GATE_SCRIPT;
 use connector_manifest::error::ConnectorError;
 use connector_manifest::reply::Reply;
-use connector_manifest::run::{run_connector, spawn_piped, RunHost, RunOutcome, MAX_REQUEST_BYTES};
+use connector_manifest::run::{run_connector, spawn_piped, RunHost, RunOutcome, MAX_REQUEST_BYTES, PRLIMIT_ARGUMENTS};
 use script_library::cgroup::{CgroupOps, SYSTEM_CGROUP};
 use script_library::error::ScriptError;
 use script_library::model::{Limits, RunAs};
@@ -533,5 +534,111 @@ fn a_program_owned_by_another_user_is_refused() -> TestResult {
     fs::write(&program, "x")?;
     std::os::unix::fs::chown(&program, Some(RUN_UID), None)?;
     assert!(matches!(checked(&program), Err(ConnectorError::Invalid { field: "program" })));
+    Ok(())
+}
+
+
+const HANG_GUARD_SECONDS: u64 = 60;
+
+
+const CORE_FILTER: &str = "import json\nprint(json.dumps({'status': 'ok', 'result': open('/proc/self/coredump_filter').read().strip()}))";
+
+
+fn refuse_terminate(_child: &mut Child) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+}
+
+
+fn abandon_with_a_refused_kill() -> Result<String, Failure> {
+    let marker = tempfile::tempdir()?;
+    let code = format!("open({:?}, 'w').write('ran')", marker.path().join("ran"));
+    let error = refused_with(
+        RunHost {
+            cgroup: CgroupOps {
+                place: fail_place,
+                ..SYSTEM_CGROUP
+            },
+            terminate: refuse_terminate,
+            ..host()
+        },
+        &code,
+    )?;
+    assert!(!marker.path().join("ran").exists(), "the gate was never released");
+    Ok(format!("{error:?}"))
+}
+
+
+#[test]
+fn a_child_that_cannot_be_signalled_still_ends_because_its_pipes_are_closed_first() -> TestResult {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let verdict = abandon_with_a_refused_kill().map_err(|error| error.to_string());
+        if sender.send(verdict).is_err() {
+            log::warn!("the hang guard of the abandon test is gone");
+        }
+    });
+    let verdict = receiver
+        .recv_timeout(Duration::from_secs(HANG_GUARD_SECONDS))
+        .map_err(|_| "the abandon of a child the kill cannot signal hung")??;
+    assert!(verdict.starts_with("Pipe"), "{verdict}");
+    Ok(())
+}
+
+
+#[test]
+fn the_gate_script_writes_the_core_dump_filter_before_the_exec_and_the_run_inherits_it() -> TestResult {
+    assert_eq!(
+        GATE_SCRIPT,
+        "read -r gate || exit 1\necho 0 > /proc/self/coredump_filter || exit 1\nexec \"$@\"\n"
+    );
+    let outcome = run_python(CORE_FILTER, "{}", long_deadline())??;
+    assert_eq!(result_text(&outcome)?, "\"00000000\"");
+    Ok(())
+}
+
+
+#[test]
+fn the_prlimit_list_is_the_pinned_one_and_ends_with_the_option_terminator() -> TestResult {
+    assert_eq!(
+        PRLIMIT_ARGUMENTS,
+        [
+            "--as=8589934592",
+            "--cpu=600",
+            "--fsize=67108864",
+            "--nofile=256",
+            "--core=0",
+            "--nproc=256",
+            "--msgqueue=0",
+            "--memlock=0",
+            "--rtprio=0",
+            "--nice=0",
+            "--"
+        ]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_setpriv_and_the_kill_program_are_judged_like_the_other_programs() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let loose = directory.path().join("copy");
+    fs::copy("/usr/bin/setpriv", &loose)?;
+    fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(LOOSE_MODE))?;
+    let fixture = python_fixture(ECHO)?;
+    let parent = own_cgroup_root()?;
+    let value = params("{}")?;
+    let mut loose_setpriv = host();
+    loose_setpriv.programs.setpriv = loose.clone();
+    let verdict = run_connector(&spec(&fixture, &parent.path, long_deadline(), &value), &loose_setpriv);
+    assert!(matches!(verdict, Err(ConnectorError::Invalid { field: "program" })), "{verdict:?}");
+    let mut loose_killer = host();
+    loose_killer.kill.killer = loose;
+    let killer_verdict = run_connector(&spec(&fixture, &parent.path, long_deadline(), &value), &loose_killer);
+    assert!(
+        matches!(killer_verdict, Err(ConnectorError::Invalid { field: "program" })),
+        "{killer_verdict:?}"
+    );
+    assert_eq!(leftovers(fixture.code_root.path())?, 0);
     Ok(())
 }
