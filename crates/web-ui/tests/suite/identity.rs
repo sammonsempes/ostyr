@@ -1,5 +1,5 @@
+use crate::types::TestResult;
 use serde_json::{json, Map};
-use types::TestResult;
 use web_ui::model::{
     Alert, AlertDetailView, AlertPage, AssetAttributeView, AssetCountsView, AssetDetailView, AssetKeyView, AssetPageView, AssetSummaryView,
     CaseCountsView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, Language, Severity,
@@ -9,10 +9,6 @@ use web_ui::pages::{
     alert_page, alerts_page, asset_page, assets_page, case_page_with, cases_page, cert_page, certs_page, clip_dns, clip_identity, comment_notice,
     display_identity, display_value, optional, optional_identity,
 };
-
-
-#[path = "support/types.rs"]
-mod types;
 
 
 const LIMIT: usize = 64;

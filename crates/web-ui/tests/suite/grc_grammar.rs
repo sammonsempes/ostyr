@@ -1,8 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
-use types::TestResult;
+use crate::types::TestResult;
 use web_ui::api::{valid_report_framework, MAX_REPORT_FRAMEWORK_CHARS};
 
 

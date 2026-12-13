@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::{TestError, TestResult};
 use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -12,7 +9,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
-use types::{TestError, TestResult};
 use web_ui::client::build_client;
 use web_ui::model::{ApiSection, WebLimits};
 use web_ui::pages::PASSKEY_SCRIPT;

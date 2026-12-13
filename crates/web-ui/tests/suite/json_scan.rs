@@ -1,5 +1,5 @@
+use crate::types::TestResult;
 use std::error::Error;
-use types::TestResult;
 use web_ui::api::{
     scan_cert_detail, scan_cert_list, scan_hunt_list, scan_state_items, COMPLIANCE_LIMIT, HUNT_LIMIT, MAX_BODY_BYTES, MAX_CERT_DNS_NAMES,
     MAX_CERT_SIGHTINGS, MAX_ITEMS, MAX_STATE_ASSET_ITEMS,
@@ -7,10 +7,6 @@ use web_ui::api::{
 use web_ui::error::ApiFailure;
 use web_ui::model::Language;
 use web_ui::pages::clip;
-
-
-#[path = "support/types.rs"]
-mod types;
 
 
 const MARKER: &str = "peer-json-marker";

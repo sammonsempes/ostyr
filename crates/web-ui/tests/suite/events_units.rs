@@ -1,8 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
-use types::TestResult;
+use crate::types::TestResult;
 use web_ui::api::{
     check_events, events_number, events_path, events_window, scan_events, unreadable_failure, valid_events_cursor, valid_events_host,
     DEFAULT_EVENTS_WINDOW, EVENTS_ITEMS, MAX_EVENTS_HOST_BYTES, MAX_EVENT_CATEGORIES,

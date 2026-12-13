@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
 use rustls::crypto::ring::default_provider;
@@ -13,7 +10,6 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread::spawn;
 use tempfile::tempdir;
-use types::TestResult;
 use web_ui::api::get_case;
 use web_ui::client::build_client;
 use web_ui::error::{class_of, handshake_class, rustls_in, unavailable, ApiFailure, TlsClass};

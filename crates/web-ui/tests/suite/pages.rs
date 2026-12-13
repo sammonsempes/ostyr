@@ -1,6 +1,6 @@
+use crate::types::TestResult;
 use serde_json::{json, Map};
 use std::collections::BTreeSet;
-use types::TestResult;
 use web_ui::api::{valid_asset_id, valid_case_id};
 use web_ui::model::{
     Alert, AlertDetailView, AlertPage, AssetAttributeView, AssetCountsView, AssetDetailView, AssetKeyView, AssetPageView, AssetSummaryView,
@@ -16,10 +16,6 @@ use web_ui::strings::{
     posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, table, task_status_key, text, ACTIONS, ENGLISH,
     FRENCH, MISSING_TEXT, RESOLUTIONS,
 };
-
-
-#[path = "support/types.rs"]
-mod types;
 
 
 const LONG_ID_FILLER: usize = 300;
