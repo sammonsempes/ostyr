@@ -1,6 +1,6 @@
 use crate::common::types::Failure;
 use crate::common::types::TestResult;
-use crate::support::{kill_host, pause_briefly, RUN_UID};
+use crate::support::{kill_host, pause_briefly, run_base, RUN_UID};
 use connector_manifest::error::ConnectorError;
 use connector_manifest::kill::{
     group_of, is_populated, kill_group, kill_leaf, member_groups, parse_ids, read_list, signal_as_user, signal_user, status_field, system_kill_host,
@@ -297,7 +297,12 @@ fn the_production_host_polls_the_real_proc_with_the_capped_rounds() -> TestResul
 }
 
 
-const SIGNAL_UID: u32 = 60_400;
+const SIGNAL_UID_OFFSET: u32 = 400;
+
+
+fn signal_uid() -> u32 {
+    run_base(SIGNAL_UID_OFFSET)
+}
 
 
 fn sleeper_of(uid: u32, marker: &str) -> Result<std::process::Child, Failure> {
@@ -311,17 +316,17 @@ fn sleeper_of(uid: u32, marker: &str) -> Result<std::process::Child, Failure> {
 #[test]
 fn the_run_user_is_signalled_as_that_user_without_touching_other_users() -> TestResult {
     let marker = format!("3600.{}", std::process::id());
-    let mut target = sleeper_of(SIGNAL_UID, &marker)?;
-    let mut bystander = sleeper_of(SIGNAL_UID + 1, &marker)?;
+    let mut target = sleeper_of(signal_uid(), &marker)?;
+    let mut bystander = sleeper_of(signal_uid() + 1, &marker)?;
     let host = system_kill_host();
-    signal_user(&host, SIGNAL_UID)?;
+    signal_user(&host, signal_uid())?;
     assert!(!target.wait()?.success(), "the run user's process was killed");
     assert!(bystander.try_wait()?.is_none(), "another user's process was not signalled");
-    signal_user(&host, SIGNAL_UID)?;
+    signal_user(&host, signal_uid())?;
     bystander.kill()?;
     bystander.wait()?;
     let directory = tempfile::tempdir()?;
-    signal_as_user(&host, File::open(directory.path())?.as_fd(), SIGNAL_UID)?;
+    signal_as_user(&host, File::open(directory.path())?.as_fd(), signal_uid())?;
     Ok(())
 }
 
@@ -334,17 +339,22 @@ fn a_signalling_that_fails_is_an_error() -> TestResult {
         setpriv: directory.path().join("absent"),
         ..system_kill_host()
     };
-    assert!(signal_as_user(&missing, leaf.as_fd(), SIGNAL_UID).is_err());
+    assert!(signal_as_user(&missing, leaf.as_fd(), signal_uid()).is_err());
     let failing = KillHost {
         killer: std::path::PathBuf::from("/bin/false"),
         ..system_kill_host()
     };
-    assert!(signal_user(&failing, SIGNAL_UID).is_err());
+    assert!(signal_user(&failing, signal_uid()).is_err());
     Ok(())
 }
 
 
-const ENVIRONMENT_UID: u32 = 60_470;
+const ENVIRONMENT_UID_OFFSET: u32 = 470;
+
+
+fn environment_uid() -> u32 {
+    run_base(ENVIRONMENT_UID_OFFSET)
+}
 
 
 const ENVIRONMENT_KILLER: &str = "#!/bin/sh\nenv | sort > \"$(dirname \"$0\")/report\"\nexit 0\n";
@@ -373,7 +383,7 @@ fn the_kill_helper_runs_with_a_cleared_environment() -> TestResult {
         killer: directory.path().join("killer"),
         ..system_kill_host()
     };
-    signal_user(&host, ENVIRONMENT_UID)?;
+    signal_user(&host, environment_uid())?;
     let report = std::fs::read_to_string(directory.path().join("report"))?;
     let seen: std::collections::BTreeSet<String> = report.lines().filter_map(|line| line.split('=').next().map(str::to_owned)).collect();
     assert!(report.lines().any(|line| line == "PATH=/usr/bin:/bin"));

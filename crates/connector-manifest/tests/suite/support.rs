@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -29,6 +30,20 @@ pub const TOKEN_NAME: &str = "token-file";
 
 
 pub const TOKEN_VALUE: &str = "fixture-token";
+
+
+pub const RUN_UID_FLOOR: u32 = 100_000;
+
+
+pub const RUN_UID_SPAN: u32 = 1_000;
+
+
+static RUN_BASE: LazyLock<u32> = LazyLock::new(|| RUN_UID_FLOOR + std::process::id() * RUN_UID_SPAN);
+
+
+pub fn run_base(offset: u32) -> u32 {
+    *RUN_BASE + offset
+}
 
 
 pub const RUN_UID: u32 = 59_001;
