@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 agent-channel = { version = "0.0.0", path = "../agent-channel" }
-agent-command = { version = "0.0.0", path = "../agent-command" }
+agent-command = { path = "../agent-command" }
 alerts = { version = "0.0.0", path = "../alerts" }
 axum = "0.8"
 cmdb = { version = "0.0.0", path = "../cmdb" }

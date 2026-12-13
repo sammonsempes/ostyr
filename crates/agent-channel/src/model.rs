@@ -195,6 +195,15 @@ pub struct Executors<'a> {
     pub stop: Option<&'a ExecuteFn<'a>>,
     pub quarantine: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
+    pub version: &'a str,
+}
+
+
+/// How a command stream ends and what it reports: the stop instant of a relay run and the agent version sent in each heartbeat.
+#[derive(Clone, Copy)]
+pub struct StreamEnd<'a> {
+    pub cut: Option<tokio::time::Instant>,
+    pub version: &'a str,
 }
 
 

@@ -1,6 +1,6 @@
-use crate::harness::long_tempdir;
 use crate::harness::{bounded, make_platform, scoped_logging};
 use crate::harness::{client_paths, server_paths};
+use crate::harness::{long_tempdir, TEST_VERSION};
 use crate::pki::{agent_spec, write_file, AGENT_URI, PRIVATE_MODE, SERVER_NAME, WORLD_READABLE_MODE};
 use crate::services::agent_verifier;
 use crate::types::TestResult;
@@ -12,7 +12,7 @@ use agent_channel::app::{alerting_audit, append_bounded, read_bounded_line, relo
 use agent_channel::client::deliver_events;
 use agent_channel::commands::{agent_directory, command_source, paths_of, read_envelope, read_envelopes, MAX_COMMAND_FILES, MAX_ENVELOPE_FILE_BYTES};
 use agent_channel::error::{AppError, ChannelError, SinkError};
-use agent_channel::model::{ClientTlsPaths, Delivered, ExecuteRefusal, Executors, Identity, Sources, DEFAULT_MAX_MESSAGE_BYTES};
+use agent_channel::model::{ClientTlsPaths, Delivered, ExecuteRefusal, Executors, Identity, Sources, StreamEnd, DEFAULT_MAX_MESSAGE_BYTES};
 use agent_channel::proto::EventBatch;
 use agent_channel::relay::HoldDown;
 use agent_channel::server_app::{bind_server, file_events, file_sources, load_server_file, run_server, run_server_with_clock, ServerFile};
@@ -386,6 +386,7 @@ fn accept_command(_command: Command) -> Result<(), ExecuteRefusal> {
 fn accepting_pings() -> Executors<'static> {
     Executors {
         ping: Some(&accept_command),
+        version: TEST_VERSION,
         ..Executors::default()
     }
 }
@@ -549,6 +550,7 @@ async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() ->
     restart.notify_one();
     let executors = Executors {
         restart: Some(&restart),
+        version: TEST_VERSION,
         ..Executors::default()
     };
     let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;
@@ -949,7 +951,7 @@ async fn a_failed_heartbeat_fails_the_session_attempt() -> TestResult {
     });
     let verifier = agent_verifier(dir.path())?;
     let execute = execute_fn(mpsc::channel(1).0);
-    let outcome = bounded(session_attempt(dial.as_ref(), &verifier, execute.as_ref())).await?;
+    let outcome = bounded(session_attempt(dial.as_ref(), &verifier, execute.as_ref(), TEST_VERSION)).await?;
     assert!(outcome.is_err());
     Ok(())
 }
@@ -1402,7 +1404,10 @@ async fn a_failing_event_delivery_never_keeps_a_command_from_the_agent() -> Test
         spool.batches.clone(),
         &verifier,
         execute.as_ref(),
-        None,
+        StreamEnd {
+            cut: None,
+            version: TEST_VERSION,
+        },
     ))
     .await?;
     assert!(matches!(delivery, Err(ChannelError::RetriesExhausted { .. })));
@@ -1489,7 +1494,10 @@ async fn both_streams_stop_when_the_server_is_gone() -> TestResult {
         spool.batches.clone(),
         &verifier,
         execute.as_ref(),
-        None,
+        StreamEnd {
+            cut: None,
+            version: TEST_VERSION,
+        },
     ))
     .await?;
     assert!(delivery.is_err());
@@ -1579,6 +1587,7 @@ fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_a
         stop: Some(other),
         quarantine: Some(other),
         restart: None,
+        version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())), Ok(()));
     assert_eq!(dispatch_command(&sender, &executors, open_shell_command(SECOND)), Ok(()));
@@ -1626,6 +1635,7 @@ fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_othe
         stop: Some(admit),
         quarantine: Some(admit),
         restart: None,
+        version: TEST_VERSION,
     };
     assert_eq!(
         dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())),
@@ -1731,6 +1741,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         stop: None,
         quarantine: None,
         restart: None,
+        version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
     assert_eq!(
@@ -1854,6 +1865,7 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
         stop: Some(stop_admit),
         quarantine: Some(quarantine_admit),
         restart: None,
+        version: TEST_VERSION,
     };
     let counts = || {
         [
@@ -2085,6 +2097,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         stop: None,
         quarantine: None,
         restart: None,
+        version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));
     assert_eq!((kills.load(Ordering::SeqCst), others.load(Ordering::SeqCst)), (1, 0));

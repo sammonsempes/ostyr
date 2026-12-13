@@ -11,6 +11,7 @@ use agent_channel::relay::HoldDown;
 use agent_channel::server_app::{bind_server, file_sources, run_server, ServerFile};
 use agent_channel::spool_dirs::{accept_any_entries, open_spool_dirs_judged};
 use agent_channel::types::PauseFuture;
+use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
 use agent_windows::session::{boxed_cycles, run_cycles, run_once, SessionConfig};
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
@@ -154,7 +155,7 @@ async fn production_run(agent: &AgentFile, memory: &Arc<ResetMemory>) -> Result<
     let hold = HoldDown::default();
     Ok(timeout(
         Duration::from_secs(HANG_GUARD_SECONDS),
-        run_once(agent, &dirs, &Executors::default(), &instant_pause, &hold, memory),
+        run_once(agent, &dirs, &versioned(), &instant_pause, &hold, memory),
     )
     .await?)
 }
@@ -258,11 +259,7 @@ async fn two_production_cycles_log_the_absent_state_warning_once() -> TestResult
     };
     let succeeded = {
         let _capture = tracing::subscriber::set_default(subscriber);
-        timeout(
-            Duration::from_secs(HANG_GUARD_SECONDS),
-            run_cycles(&agent, &dirs, &Executors::default(), &session),
-        )
-        .await?
+        timeout(Duration::from_secs(HANG_GUARD_SECONDS), run_cycles(&agent, &dirs, &versioned(), &session)).await?
     };
     stop.send(()).map_err(|()| "server already stopped")?;
     timeout(Duration::from_secs(HANG_GUARD_SECONDS), handle).await???;
@@ -271,4 +268,12 @@ async fn two_production_cycles_log_the_absent_state_warning_once() -> TestResult
     let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert_eq!(text.matches("verifier state absent").count(), 1);
     Ok(())
+}
+
+
+fn versioned() -> Executors<'static> {
+    Executors {
+        version: AGENT_WINDOWS_VERSION,
+        ..Executors::default()
+    }
 }

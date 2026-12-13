@@ -4,7 +4,8 @@ use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platfor
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{
-    admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN, TERMINATE_FN,
+    admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS,
+    STATUS_FN, TERMINATE_FN,
 };
 use crate::error::RunError;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
@@ -29,7 +30,7 @@ use agent_channel::model::{Executors, DEFAULT_MAX_MESSAGE_BYTES};
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs_judged, platform_acl_judge, platform_entries_judge, SpoolDirs};
-use agent_channel::types::{EntriesJudge, SpawnFn};
+use agent_channel::types::{EntriesJudge, ExecuteFn, SpawnFn};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::error::ConfigError;
@@ -724,6 +725,25 @@ pub async fn start_with(
 }
 
 
+/// The ping, status, isolate and kill calls a session routes.
+pub const SESSION_CALLS: usize = 4;
+
+
+/// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
+pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify) -> Executors<'a> {
+    let [ping, status, isolate, kill] = calls;
+    Executors {
+        ping: Some(ping),
+        collect_status: Some(status),
+        isolate: Some(isolate),
+        kill: Some(kill),
+        restart: Some(restart),
+        version: AGENT_WINDOWS_VERSION,
+        ..Executors::default()
+    }
+}
+
+
 /// `start_with` with the isolate and status calls given: production passes `ISOLATE_FN`, `LISTING_FN` and `RANGE_FN`, a test passes fakes.
 pub async fn start_with_isolation(
     state_dir: &Path,
@@ -743,6 +763,7 @@ pub async fn start_with_isolation(
     env.isolation.range = calls.2;
     env.isolation.spawn = calls.3;
     state_at_start(&env.isolation, &started.audit).await;
+    info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_flag = Arc::clone(&stopping);
@@ -766,14 +787,7 @@ pub async fn start_with_isolation(
         let status = admin_execute_fn(queue.clone(), AdminKind::CollectStatus);
         let isolate = admin_execute_fn(queue.clone(), AdminKind::Isolate);
         let kill = kill_execute_fn(queue);
-        let executors = Executors {
-            ping: Some(ping.as_ref()),
-            collect_status: Some(status.as_ref()),
-            isolate: Some(isolate.as_ref()),
-            kill: Some(kill.as_ref()),
-            restart: Some(restart.as_ref()),
-            ..Executors::default()
-        };
+        let executors = session_executors([ping.as_ref(), status.as_ref(), isolate.as_ref(), kill.as_ref()], restart.as_ref());
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
     };
     let guarded = async {
