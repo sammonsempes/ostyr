@@ -401,7 +401,10 @@ struct Net {
     roots_seen: AtomicUsize,
     answers: Vec<IpAddr>,
     port_seen: AtomicU64,
+    connect_seen: AtomicU64,
     resolves: AtomicUsize,
+    resolved_names: Mutex<Vec<String>>,
+    server_names: Mutex<Vec<String>>,
     chain: Vec<Vec<u8>>,
 }
 
@@ -412,7 +415,10 @@ fn net(answers: Vec<IpAddr>) -> Net {
         roots_seen: AtomicUsize::new(0),
         answers,
         port_seen: AtomicU64::new(0),
+        connect_seen: AtomicU64::new(0),
         resolves: AtomicUsize::new(0),
+        resolved_names: Mutex::new(Vec::new()),
+        server_names: Mutex::new(Vec::new()),
         chain: vec![CHAIN.to_vec()],
     }
 }
@@ -450,12 +456,17 @@ fn with_sample_tools<Output>(
     sampling: (&WallNanos, &SendBatches, &SampleTotals),
     body: impl FnOnce(&ProbeTools) -> Output,
 ) -> Output {
-    let resolve = |_name: &str, _left: Duration, _cap: usize| {
+    let resolve = |name: &str, _left: Duration, _cap: usize| {
         fake.resolves.fetch_add(1, Ordering::SeqCst);
+        fake.resolved_names
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .push(name.to_owned());
         Ok(fake.answers.clone())
     };
-    let fetch = |_request: &HttpRequest, _left: Duration, _caps: FetchCaps, roots: &[Vec<u8>]| {
+    let fetch = |request: &HttpRequest, _left: Duration, _caps: FetchCaps, roots: &[Vec<u8>]| {
         fake.roots_seen.store(roots.len(), Ordering::SeqCst);
+        fake.connect_seen.store(request.connect_port.map_or(0, u64::from), Ordering::SeqCst);
         Ok(HttpResponse {
             status: STATUS_OK,
             location: None,
@@ -472,7 +483,8 @@ fn with_sample_tools<Output>(
         }
     };
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+    let handshake = |socket: SocketAddr, name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+        fake.server_names.lock().map_err(|_| io::Error::other("poisoned"))?.push(name.to_owned());
         fake.port_seen.store(u64::from(socket.port()), Ordering::SeqCst);
         Ok(fake.chain.clone())
     };
@@ -1609,6 +1621,69 @@ fn an_icmp_spelling_is_read_as_the_literal_it_is_at_load_and_at_probe() -> TestR
     let outcome = with_tools(&fake, &clock, |tools| run_probe(&unusable, &live, tools));
     assert_eq!(outcome.err().map(|failure| failure_label(&failure).to_owned()), Some("failed".to_owned()));
     assert_eq!(fake.resolves.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+const CONNECT_PORT: u64 = 9443;
+
+
+const TWO_RESOLUTIONS: usize = 2;
+
+
+const PRIVATE_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 7);
+
+
+fn connect_check(kind: &str, target: &str, connect: &str) -> String {
+    format!("scope: [127.0.0.0/8]\nchecks:\n  - name: probe\n    kind: {kind}\n    target: {target}\n    connect: {connect}\n    interval_seconds: 10\n    locations: [paris]\n")
+}
+
+
+#[test]
+fn a_connect_override_is_resolved_once_and_reaches_the_http_and_tls_transports() -> TestResult {
+    let dir = tempdir()?;
+    let fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let clock = AtomicU64::new(0);
+    let http = live_of(dir.path(), &connect_check("http", "https://app.example/", "waf:9443"))?;
+    let http_check = http.checks.checks.first().ok_or("no check")?.clone();
+    let done = with_tools(&fake, &clock, |tools| run_probe(&http_check, &http, tools))?;
+    assert!(done.succeeded);
+    assert_eq!(fake.connect_seen.load(Ordering::SeqCst), CONNECT_PORT);
+    assert_eq!(fake.resolves.load(Ordering::SeqCst), 1);
+    let tls = live_of(dir.path(), &connect_check("tls", "app.example", "waf:9443"))?;
+    let tls_check = tls.checks.checks.first().ok_or("no check")?.clone();
+    let done_2 = with_tools(&fake, &clock, |tools| run_probe(&tls_check, &tls, tools))?;
+    assert!(done_2.succeeded);
+    assert_eq!(fake.port_seen.load(Ordering::SeqCst), CONNECT_PORT);
+    assert_eq!(fake.resolves.load(Ordering::SeqCst), TWO_RESOLUTIONS);
+    assert_eq!(*fake.server_names.lock().map_err(|_| "poisoned")?, vec!["app.example".to_owned()]);
+    assert_eq!(
+        *fake.resolved_names.lock().map_err(|_| "poisoned")?,
+        vec!["waf".to_owned(), "waf".to_owned()]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_connect_out_of_scope_fails_that_check_as_refused_before_any_connection() -> TestResult {
+    let dir = tempdir()?;
+    let fake = net(vec![IpAddr::V4(PRIVATE_HOST)]);
+    let clock = AtomicU64::new(0);
+    ["http", "tls"].iter().try_for_each(|kind| -> TestResult {
+        let target = if *kind == "http" { "https://app.example/" } else { "app.example" };
+        let live = live_of(dir.path(), &connect_check(kind, target, "waf:9443"))?;
+        let check = live.checks.checks.first().ok_or("no check")?.clone();
+        let outcome = with_tools(&fake, &clock, |tools| run_probe(&check, &live, tools));
+        assert_eq!(
+            outcome.err().map(|failure| failure_label(&failure).to_owned()),
+            Some("refused".to_owned()),
+            "{kind}"
+        );
+        Ok(())
+    })?;
+    assert_eq!(fake.connect_seen.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.port_seen.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

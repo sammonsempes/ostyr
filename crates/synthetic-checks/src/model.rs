@@ -89,6 +89,7 @@ pub struct Check {
     pub min_failing_locations: u64,
     pub certificate_days: Vec<CertificateDay>,
     pub nat64_prefix: Option<Ipv6Net>,
+    pub connect: Option<String>,
 }
 
 
@@ -151,6 +152,8 @@ pub struct RawCheck {
     pub certificate_days: Vec<u64>,
     #[serde(default)]
     pub nat64_prefix: Option<Ipv6Net>,
+    #[serde(default)]
+    pub connect: Option<String>,
 }
 
 

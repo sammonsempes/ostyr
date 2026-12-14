@@ -17,6 +17,12 @@ pub enum CheckError {
     BadIcmpTarget,
     #[error("`timeout_seconds` must not exceed `interval_seconds`")]
     TimeoutAboveInterval,
+    #[error("`connect` must be `<host>:<port>` with an IPv4 address, a bracketed IPv6 address or a plain host name, and a port from 1 to 65535")]
+    BadConnect,
+    #[error("`connect` is only allowed on `http` and `tls` checks")]
+    ConnectKind,
+    #[error("`connect` is refused when the target host is an IP address")]
+    ConnectWithLiteralHost,
 }
 
 

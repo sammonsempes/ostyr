@@ -8,6 +8,7 @@ mod ch_stub;
 #[cfg(unix)]
 #[path = "../common/chain.rs"]
 mod chain;
+mod connect;
 mod decision;
 mod dns;
 #[cfg(unix)]

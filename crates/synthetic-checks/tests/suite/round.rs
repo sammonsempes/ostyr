@@ -592,6 +592,7 @@ pub fn raw(name: &str, target: &str, location: &str) -> RawCheck {
         min_failing_locations: 1,
         certificate_days: vec![1],
         nat64_prefix: None,
+        connect: None,
     }
 }
 

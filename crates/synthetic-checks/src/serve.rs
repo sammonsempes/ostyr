@@ -10,8 +10,8 @@ use crate::inventory::{log_inventory, note_leaf, round_records, store_pending, s
 use crate::load::{icmp_host, load_checks};
 use crate::model::{Check, CheckFile, CheckKind};
 use crate::probe::{
-    dns_probe, guarded_addresses, http_probe, icmp_probe, probe_limits, tcp_probe, tls_probe, with_nat64_prefix, HttpRequest, HttpTransports,
-    ProbeOutcome, MAX_REDIRECTS, MAX_RESPONSE_BYTES, UNPARSEABLE_TARGET,
+    dialled_address, dns_probe, guarded_addresses, http_probe_via, icmp_probe, probe_limits, tcp_probe, tls_probe, with_nat64_prefix, HttpRequest,
+    HttpTransports, ProbeOutcome, MAX_REDIRECTS, MAX_RESPONSE_BYTES, UNPARSEABLE_TARGET,
 };
 use crate::round::{new_runner, reload_checks, run_round, RoundContext, RoundReport, Runner};
 use crate::samples::{probed_of, record, sample_rows, send_round, Probed, SampleTotals};
@@ -386,13 +386,19 @@ pub fn endpoint(check: &Check, live: &LiveConfig, tools: &ProbeTools) -> Result<
     }
     .ok_or_else(bad_target)?;
     let timeout = Duration::from_secs(check.timeout_seconds);
-    let address = guarded_addresses(host, &live.checks.scope, check.nat64_prefix, tools.resolve, timeout)?
-        .into_iter()
-        .next()
-        .ok_or(ProbeError::NoAddress)?;
+    let (address, dial_port) = match &check.connect {
+        Some(connect) => dialled_address(connect, &live.checks.scope, check.nat64_prefix, tools.resolve, timeout)?,
+        None => (
+            guarded_addresses(host, &live.checks.scope, check.nat64_prefix, tools.resolve, timeout)?
+                .into_iter()
+                .next()
+                .ok_or(ProbeError::NoAddress)?,
+            port,
+        ),
+    };
     Ok(Endpoint {
         address,
-        port,
+        port: dial_port,
         name: url.host_str().ok_or_else(bad_target)?.to_owned(),
     })
 }
@@ -426,7 +432,7 @@ pub fn run_probe(check: &Check, live: &LiveConfig, tools: &ProbeTools) -> Result
                 fetch: &fetch,
                 clock: tools.clock,
             };
-            http_probe(&check.target, &live.checks.scope, &limits, &transports)
+            http_probe_via(&check.target, check.connect.as_deref(), &live.checks.scope, &limits, &transports)
         }
         CheckKind::Dns => dns_probe(&check.target, &limits, tools.resolve, tools.clock),
         CheckKind::Tcp => {

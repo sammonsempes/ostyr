@@ -9,7 +9,7 @@ use core_config::parse::{parse_document, read_file};
 use core_config::strict::{refuse_features, refuse_forbidden_bytes, Rules};
 use ipnet::Ipv6Net;
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use url::{Host, Url};
 
@@ -107,6 +107,60 @@ pub fn icmp_target_ok(target: &str) -> bool {
 }
 
 
+/// The host and port of a `connect` value: `<host>:<port>`, an IPv4 literal, a bracketed IPv6 literal or a plain name, a port from 1 to 65535.
+pub fn parse_connect(connect: &str) -> Option<(Host<String>, u16)> {
+    let (bracketed, host_text, port_text) = match connect.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:").map(|(inner, port)| (true, inner, port)),
+        None => connect.rsplit_once(':').map(|(name, port)| (false, name, port)),
+    }?;
+    let port = (port_text.bytes().all(|byte| byte.is_ascii_digit()) && connect.len() <= MAX_TARGET_LEN)
+        .then(|| port_text.parse::<u16>().ok())
+        .flatten()
+        .filter(|number| *number != 0)?;
+    let host = if bracketed {
+        host_text.parse::<Ipv6Addr>().ok().map(Host::Ipv6)
+    } else {
+        (!host_text.contains(':') && icmp_target_ok(host_text))
+            .then(|| icmp_host(host_text))
+            .flatten()
+    };
+    host.map(|found| (found, port))
+}
+
+
+/// The host of a check's target as the probe parses it: an `http` URL, or the `https` authority of a TCP or TLS target.
+pub fn target_host(kind: CheckKind, target: &str) -> Option<Host<String>> {
+    let url = match kind {
+        CheckKind::Http => Url::parse(target),
+        _ => Url::parse(&format!("https://{target}")),
+    };
+    url.ok().and_then(|parsed| parsed.host().map(|found| found.to_owned()))
+}
+
+
+pub fn borrowed_host(host: &Host<String>) -> Host<&str> {
+    match host {
+        Host::Ipv4(address) => Host::Ipv4(*address),
+        Host::Ipv6(address) => Host::Ipv6(*address),
+        Host::Domain(name) => Host::Domain(name.as_str()),
+    }
+}
+
+
+pub fn validate_connect(raw: &RawCheck) -> Result<(), CheckError> {
+    raw.connect.iter().try_for_each(|connect| {
+        [CheckKind::Http, CheckKind::Tls]
+            .contains(&raw.kind)
+            .then_some(())
+            .ok_or(CheckError::ConnectKind)?;
+        parse_connect(connect).map(|_| ()).ok_or(CheckError::BadConnect)?;
+        matches!(target_host(raw.kind, &raw.target), Some(Host::Domain(_)) | None)
+            .then_some(())
+            .ok_or(CheckError::ConnectWithLiteralHost)
+    })
+}
+
+
 pub fn validate_check(raw: RawCheck) -> Result<Check, CheckError> {
     text_ok("name", &raw.name, MAX_NAME_LEN)?;
     text_ok("target", &raw.target, MAX_TARGET_LEN)?;
@@ -119,6 +173,7 @@ pub fn validate_check(raw: RawCheck) -> Result<Check, CheckError> {
         .then_some(())
         .ok_or(CheckError::TimeoutAboveInterval)?;
     validate_nat64_prefix(raw.nat64_prefix)?;
+    validate_connect(&raw)?;
     let consecutive_failures = FailureRun::try_from(raw.consecutive_failures)?;
     count_within("locations", raw.locations.len(), 1, MAX_LOCATIONS)?;
     raw.locations
@@ -143,6 +198,7 @@ pub fn validate_check(raw: RawCheck) -> Result<Check, CheckError> {
         min_failing_locations: raw.min_failing_locations,
         certificate_days,
         nat64_prefix: raw.nat64_prefix,
+        connect: raw.connect,
     })
 }
 
