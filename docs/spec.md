@@ -20,7 +20,7 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 - **It uses its own modules.** Its web interface and API sit behind its own WAF, and its users log in through its own identity provider, Zitadel, with no local accounts.
 - **One licence.** Every component, the endpoint agent included, is AGPL-3.0-only.
 
-**Scope.** This specification describes version 1, which is the final version: a function is either in it or dropped. The macOS agent and iOS and iPadOS device management need accounts held by the project owner and are listed separately (section 19).
+**Scope.** This specification describes version 1, which is the first complete release; later versions follow. The macOS agent and iOS and iPadOS device management need accounts held by the project owner and are listed separately (section 19).
 
 **Tenants.** One installation can serve several tenants, each isolated from the others (section 12).
 
@@ -1058,7 +1058,7 @@ Licences to be checked at every release; state known at the time of writing:
 
 ### Moved to version 2
 
-Version 1 is the final version, with one exception: functions that need an external validation or an account that only the owner holds move to version 2. They are not part of this specification's v1 scope, and no other function is deferred.
+Version 1 is the first complete release and later versions follow. Functions that need an external validation or an account that only the owner holds are already planned for version 2. They are not part of this specification's v1 scope.
 
 - **macOS agent**: needs an Apple Developer ID to sign and notarise the package. It would use osquery, `eslogger` and the unified log, with no custom Endpoint Security client.
 - **Mobile device management for iOS and iPadOS**: needs an APNs MDM certificate. Android is in version 1 (section 21).

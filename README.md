@@ -104,7 +104,7 @@ Nothing is packaged: you build from source. [docs/quickstart.md](docs/quickstart
 
 ## Roadmap
 
-Version 1 is the final version; the full scope is in [docs/spec.md](docs/spec.md). In short:
+Version 1 is the first complete release, and later versions follow; the full scope is in [docs/spec.md](docs/spec.md). In short:
 
 - Windows and Linux agents with local deterministic blocking and device-initiated channels.
 - Detection and SIEM: ECS normalisation, Sigma rules compiled to ClickHouse SQL, stream correlation, hunting.
