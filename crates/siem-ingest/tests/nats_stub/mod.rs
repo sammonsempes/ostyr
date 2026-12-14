@@ -60,6 +60,9 @@ pub const DEAD_PREFIX: &str = "dead.events.";
 pub const EVENTS_PREFIX: &str = "events.";
 
 
+pub const CLAIM_PREFIX: &str = "desktop.claim.";
+
+
 /// The platform order subjects: published to like events, confirmed with the same ack.
 pub const ORDERS_PREFIX: &str = "orders.";
 
@@ -147,6 +150,10 @@ pub struct StubState {
     pub silent_direct: bool,
     pub direct_subject_header: Option<String>,
     pub direct_sequence_header: Option<u64>,
+    pub claims: Vec<(String, Vec<u8>)>,
+    pub claim_reply: Vec<u8>,
+    pub claim_silent: bool,
+    pub claim_status: Option<String>,
 }
 
 
@@ -476,10 +483,31 @@ pub fn direct_get_reply(state: &StubState, reply: Option<&str>, payload: &[u8]) 
 }
 
 
+pub fn claim_reply(state: &StubState, reply: Option<&str>) -> Vec<Outgoing> {
+    let inbox = reply.unwrap_or("");
+    if state.claim_silent {
+        Vec::new()
+    } else if let Some(code) = state.claim_status.clone() {
+        vec![status_message(inbox, &code)]
+    } else {
+        vec![Outgoing {
+            target: inbox.to_owned(),
+            subject: None,
+            ack_reply: None,
+            headers: None,
+            payload: state.claim_reply.clone(),
+        }]
+    }
+}
+
+
 pub fn route(state: &mut StubState, subject: &str, reply: Option<&str>, headers: &str, payload: &[u8]) -> io::Result<Vec<Outgoing>> {
     state.requests.push(subject.to_owned());
     if subject == DIRECT_GET_SUBJECT {
         direct_get_reply(state, reply, payload)
+    } else if subject.starts_with(CLAIM_PREFIX) {
+        state.claims.push((subject.to_owned(), payload.to_vec()));
+        Ok(claim_reply(state, reply))
     } else if subject.starts_with(API_PREFIX) && subject.contains(INFO_MARKER) {
         Ok(info_reply(state, subject, reply))
     } else if subject.starts_with(PULL_PREFIX) {

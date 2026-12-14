@@ -131,6 +131,8 @@ pub struct Gateway {
     pub link: Mutex<Link>,
     pub in_flight: Arc<AtomicUsize>,
     pub orders_in_flight: Arc<AtomicUsize>,
+    pub desktop_in_flight: Arc<AtomicUsize>,
+    pub desktop_claim_cap: usize,
     pub refusals: Arc<Refusals>,
     pub window_attempted: AtomicU64,
     pub window_confirmed: AtomicU64,
@@ -167,6 +169,13 @@ pub struct Refusals {
     pub packages_refused_mode: AtomicU64,
     pub packages_refused_directory: AtomicU64,
     pub packages_refused_unavailable: AtomicU64,
+    pub desktop_relayed: AtomicU64,
+    pub desktop_no_responder: AtomicU64,
+    pub desktop_timeout: AtomicU64,
+    pub desktop_over_cap: AtomicU64,
+    pub desktop_bad_identity: AtomicU64,
+    pub desktop_reply_oversized: AtomicU64,
+    pub desktop_failed: AtomicU64,
 }
 
 
@@ -199,6 +208,13 @@ pub struct RefusalCounts {
     pub packages_refused_mode: u64,
     pub packages_refused_directory: u64,
     pub packages_refused_unavailable: u64,
+    pub desktop_relayed: u64,
+    pub desktop_no_responder: u64,
+    pub desktop_timeout: u64,
+    pub desktop_over_cap: u64,
+    pub desktop_bad_identity: u64,
+    pub desktop_reply_oversized: u64,
+    pub desktop_failed: u64,
 }
 
 

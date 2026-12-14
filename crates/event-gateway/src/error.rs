@@ -36,6 +36,8 @@ pub enum GatewayError {
     OrdersFailed,
     #[error("the orders stream answered with a message that does not match the request")]
     OrdersReply,
+    #[error("the desktop claim could not be relayed")]
+    DesktopUnavailable,
     #[error("NATS refused or did not confirm an event: {0}")]
     Publish(PublishErrorKind),
     #[error(transparent)]
