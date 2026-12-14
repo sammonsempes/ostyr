@@ -83,9 +83,15 @@ pub fn token_user_sid() -> Result<String, DirAclError> {
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(|error| windows_error("OpenProcessToken", &error))?;
     // SAFETY: the token handle was just opened for this process and nothing else owns it.
     let owned = unsafe { Owned::new(token) };
+    token_sid(*owned)
+}
+
+
+/// The SID string of the `TokenUser` of an open token that grants `TOKEN_QUERY`.
+pub(crate) fn token_sid(token: HANDLE) -> Result<String, DirAclError> {
     let mut needed = 0;
     // SAFETY: a null buffer of length zero only asks for the required size, written to `needed`.
-    let probe = unsafe { GetTokenInformation(*owned, TokenUser, None, 0, &mut needed) };
+    let probe = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
     let size = usize::try_from(needed).map_err(|_| DirAclError::Malformed("token length"))?;
     let words = size.div_ceil(WORD_BYTES);
     (size != 0).then_some(()).ok_or_else(|| match probe {
@@ -95,7 +101,7 @@ pub fn token_user_sid() -> Result<String, DirAclError> {
     let mut buffer = vec![u64::default(); words];
     let capacity = u32::try_from(words * WORD_BYTES).map_err(|_| DirAclError::Malformed("token length"))?;
     // SAFETY: the buffer holds `capacity` writable bytes, aligned for a pointer, and `needed` is a valid out pointer.
-    unsafe { GetTokenInformation(*owned, TokenUser, Some(buffer.as_mut_ptr().cast()), capacity, &mut needed) }
+    unsafe { GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), capacity, &mut needed) }
         .map_err(|error| windows_error("GetTokenInformation", &error))?;
     let base = buffer.as_ptr().addr();
     // SAFETY: the buffer is initialised and `words * WORD_BYTES` bytes long; the slice ends before the buffer is dropped.

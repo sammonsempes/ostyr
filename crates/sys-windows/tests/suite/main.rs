@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod active_session;
+mod active_session_judge;
 mod build;
 mod console;
 mod deadline;
