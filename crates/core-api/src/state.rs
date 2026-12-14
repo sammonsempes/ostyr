@@ -229,6 +229,7 @@ pub fn build_state(
         idp_pool: detached_pool(MAX_IDP_CHECKS),
         idp_flights: Mutex::new(BTreeMap::new()),
         idp_deferred: AtomicU64::new(0),
+        step_up: Mutex::new(Default::default()),
     })
 }
 

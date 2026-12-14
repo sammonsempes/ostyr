@@ -13,7 +13,7 @@ use openidconnect::HttpResponse;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
@@ -345,8 +345,26 @@ pub fn assertion_refusal(runtime: &ZitadelRuntime, reply: &HttpResponse) -> Zita
 pub fn start_passkey_session(runtime: &ZitadelRuntime, token: &SecretString, username: &str) -> Result<PasskeyChallenge, ZitadelError> {
     let rp_id = runtime.config.rp_id.as_deref().ok_or(ZitadelError::Internal)?;
     valid_username(username).then_some(()).ok_or(ZitadelError::NoUsableUser)?;
+    open_challenge_session(runtime, token, (rp_id, json!({"loginName": login_name(runtime, username)})))
+}
+
+
+/// The same challenge for a user named by its Zitadel id (digits only, measured live on v4.20.6 in AC2C0): a step-up for the session's own user.
+pub fn start_passkey_session_by_id(runtime: &ZitadelRuntime, token: &SecretString, user_id: &str) -> Result<PasskeyChallenge, ZitadelError> {
+    let rp_id = runtime.config.rp_id.as_deref().ok_or(ZitadelError::Internal)?;
+    is_digits(user_id, ID_MAX_DIGITS).then_some(()).ok_or(ZitadelError::NoUsableUser)?;
+    open_challenge_session(runtime, token, (rp_id, json!({"userId": user_id})))
+}
+
+
+/// The one `POST /v2/sessions` of both starts: `user_check` is the `checks.user` object.
+pub fn open_challenge_session(
+    runtime: &ZitadelRuntime,
+    token: &SecretString,
+    (rp_id, user_check): (&str, Value),
+) -> Result<PasskeyChallenge, ZitadelError> {
     let body = json!({
-        "checks": {"user": {"loginName": login_name(runtime, username)}},
+        "checks": {"user": user_check},
         "challenges": {"webAuthN": {"domain": rp_id, "userVerificationRequirement": UV_REQUIRED}},
         "lifetime": format!("{PASSKEY_CEREMONY_SECONDS}s"),
     });

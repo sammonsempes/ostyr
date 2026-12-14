@@ -6,6 +6,7 @@ pub mod example;
 pub mod failure;
 pub mod idp_check;
 pub mod logging;
+pub mod mfa_step_up;
 pub mod middleware;
 pub mod model;
 pub mod oidc;
