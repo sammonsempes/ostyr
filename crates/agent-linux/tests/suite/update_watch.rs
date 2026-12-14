@@ -5,9 +5,9 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::model::{EndHandles, EndReason, StateDir, HEALTH_DEADLINE_SECONDS, MAX_PENDING_STARTS, RESTART_MARGIN_SECONDS};
 use agent_linux::stop::end_reason_of;
 use agent_linux::update_confirm::{
-    confirm, finish, run_verdict, settle_start, settle_verdict, settled_line, start_verdict, wait_healthy, Settled, StartOutcome, Verdict, WatchEnv,
-    REASON_AGE, REASON_STARTS, REASON_VERSION_MISMATCH, REASON_WATCHDOG, STATE_CONFIRMED, STATE_ROLLBACK_FAILED, STATE_ROLLBACK_IMPOSSIBLE,
-    STATE_ROLLED_BACK,
+    confirm, finish, run_verdict, settle_start, settle_verdict, settle_with_lock, settled_line, start_verdict, wait_healthy, Settled, StartOutcome,
+    Verdict, WatchEnv, REASON_AGE, REASON_STARTS, REASON_VERSION_MISMATCH, REASON_WATCHDOG, STATE_CONFIRMED, STATE_ROLLBACK_FAILED,
+    STATE_ROLLBACK_IMPOSSIBLE, STATE_ROLLED_BACK,
 };
 use agent_linux::update_install::{render_pending, take_update_lock, PendingMarker};
 use agent_linux::update_stage::{open_sub, HIGHEST_FILE, PENDING_FILE, ROLLED_BACK_FILE, UPDATE_DIR};
@@ -360,7 +360,7 @@ fn only_a_finished_rollback_ends_the_agent_and_every_settled_state_is_spooled() 
 
 async fn rolled_back_at_start(rig: &Rig, now: fn() -> u64, marker: PendingMarker, reason: &str) -> TestResult {
     let watch = env(rig, Duration::from_secs(HEALTH_DEADLINE_SECONDS), now, spawn_named)?;
-    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(marker))).await?;
+    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(marker), None)).await?;
     assert_eq!(fs::read(rig.root.join("usr/local/bin").join(EXE_NAME))?, PREVIOUS);
     assert_eq!(marker_text(rig), None);
     assert_eq!(end_reason_of(&rig.end.reason), EndReason::Update);
@@ -390,7 +390,7 @@ async fn a_version_that_is_not_the_markers_rolls_back_even_when_the_heartbeat_wa
         version: "0.2.1",
         ..env(&rig, Duration::from_secs(HEALTH_DEADLINE_SECONDS), just_after_the_install, spawn_named)?
     };
-    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(rig.marker.clone()))).await?;
+    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(rig.marker.clone()), None)).await?;
     assert_eq!(fs::read(rig.root.join("usr/local/bin").join(EXE_NAME))?, PREVIOUS);
     assert!(spooled(&rig)?.iter().any(|line| line.contains(REASON_VERSION_MISMATCH)));
     assert_eq!(end_reason_of(&rig.end.reason), EndReason::Update);
@@ -409,7 +409,7 @@ async fn an_answered_heartbeat_confirms_and_a_silent_channel_rolls_back_at_the_d
         just_after_the_install,
         spawn_named,
     )?;
-    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(healthy.marker.clone()))).await?;
+    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(healthy.marker.clone()), None)).await?;
     assert_eq!(marker_text(&healthy), None);
     assert_eq!(fs::read(healthy.root.join("usr/local/bin").join(EXE_NAME))?, NEW);
     assert_eq!(
@@ -420,7 +420,7 @@ async fn an_answered_heartbeat_confirms_and_a_silent_channel_rolls_back_at_the_d
     assert!(spooled(&healthy)?.iter().any(|line| line.contains(STATE_CONFIRMED)));
     let silent = rig()?;
     let expired = env(&silent, Duration::ZERO, just_after_the_install, spawn_named)?;
-    tokio::time::timeout(HANG_GUARD, settle_start(&expired, &StartOutcome::Pending(silent.marker.clone()))).await?;
+    tokio::time::timeout(HANG_GUARD, settle_start(&expired, &StartOutcome::Pending(silent.marker.clone()), None)).await?;
     assert_eq!(fs::read(silent.root.join("usr/local/bin").join(EXE_NAME))?, PREVIOUS);
     assert!(spooled(&silent)?.iter().any(|line| line.contains(REASON_WATCHDOG)));
     assert_eq!(end_reason_of(&silent.end.reason), EndReason::Update);
@@ -439,7 +439,7 @@ async fn an_outcome_without_a_pending_install_never_waits_and_never_writes() -> 
         StartOutcome::Corrupt("state_unreadable"),
         StartOutcome::Aborted(rig.marker.clone()),
     ] {
-        tokio::time::timeout(HANG_GUARD, settle_start(&watch, &outcome)).await?;
+        tokio::time::timeout(HANG_GUARD, settle_start(&watch, &outcome, None)).await?;
     }
     assert!(marker_text(&rig).is_some());
     assert!(spooled(&rig)?.is_empty());
@@ -452,7 +452,7 @@ async fn a_verdict_whose_thread_cannot_start_is_logged_and_changes_nothing() -> 
     let _logging = scoped_logging();
     let rig = rig()?;
     let watch = env(&rig, Duration::ZERO, just_after_the_install, crate::spawn::refuse)?;
-    run_verdict(&watch, &rig.marker, Verdict::Rollback(REASON_WATCHDOG)).await;
+    run_verdict(&watch, &rig.marker, Verdict::Rollback(REASON_WATCHDOG), None).await;
     assert_eq!(fs::read(rig.root.join("usr/local/bin").join(EXE_NAME))?, NEW);
     assert!(marker_text(&rig).is_some());
     assert!(spooled(&rig)?.is_empty());
@@ -467,10 +467,69 @@ async fn a_state_directory_without_an_update_directory_settles_as_corrupt_by_wor
     let rig = rig()?;
     fs::remove_dir_all(rig.dir.path().join(UPDATE_DIR))?;
     let watch = env(&rig, Duration::ZERO, just_after_the_install, spawn_named)?;
-    run_verdict(&watch, &rig.marker, Verdict::Confirm).await;
+    run_verdict(&watch, &rig.marker, Verdict::Confirm, None).await;
     assert!(spooled(&rig)?
         .iter()
         .any(|line| line.contains("update_state_corrupt") && line.contains("state_unreadable")));
     assert_eq!(end_reason_of(&rig.end.reason), EndReason::None);
+    Ok(())
+}
+
+
+#[test]
+fn a_start_lock_kept_by_the_settlement_survives_a_child_that_inherited_it_while_a_fresh_open_is_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let hooks = production_hooks();
+    let rolled = rig()?;
+    let held = take_update_lock(&rolled.update)?;
+    let inherited = held.try_clone()?;
+    assert_eq!(take_update_lock(&rolled.update).err(), Some("busy"));
+    let settled = settle_with_lock(
+        &hooks,
+        &rolled.root,
+        &rolled.update,
+        &rolled.marker,
+        Verdict::Rollback(REASON_STARTS),
+        Some(held),
+    );
+    assert_eq!(
+        settled,
+        Settled::RolledBack {
+            version: VERSION.to_owned(),
+            reason: REASON_STARTS
+        }
+    );
+    assert_eq!(fs::read(rolled.root.join("usr/local/bin").join(EXE_NAME))?, PREVIOUS);
+    drop(inherited);
+    let confirmed = rig()?;
+    let kept = take_update_lock(&confirmed.update)?;
+    let inherited_again = kept.try_clone()?;
+    assert_eq!(
+        settle_with_lock(
+            &hooks,
+            &confirmed.root,
+            &confirmed.update,
+            &confirmed.marker,
+            Verdict::Confirm,
+            Some(kept)
+        ),
+        Settled::Confirmed(VERSION.to_owned())
+    );
+    drop(inherited_again);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_settlement_started_with_the_kept_start_lock_rolls_back_and_ends_the_agent_though_a_child_holds_it() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let held = take_update_lock(&rig.update)?;
+    let inherited = held.try_clone()?;
+    let watch = env(&rig, Duration::ZERO, just_after_the_install, spawn_named)?;
+    tokio::time::timeout(HANG_GUARD, settle_start(&watch, &StartOutcome::Pending(rig.marker.clone()), Some(held))).await?;
+    assert!(spooled(&rig)?.iter().any(|line| line.contains(STATE_ROLLED_BACK)));
+    assert_eq!(end_reason_of(&rig.end.reason), EndReason::Update);
+    drop(inherited);
     Ok(())
 }

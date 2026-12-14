@@ -1269,3 +1269,34 @@ async fn an_install_that_never_happened_also_empties_the_stage_so_no_update_stay
     marker_gone_and_spooled(&rig, "update_aborted")?;
     Ok(())
 }
+
+
+fn lock_then_leave_a_forked_child_holding_it(file: &std::os::fd::OwnedFd) -> Result<(), rustix::io::Errno> {
+    agent_linux::update_install::flock_exclusive(file)?;
+    std::mem::forget(rustix::io::dup(file)?);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_start_takes_the_update_lock_once_so_a_child_holding_it_cannot_block_the_rollback_through_the_entry_point() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(OTHER_VERSION, 0)?;
+    let stale = rig.root.join("usr/local/bin").join(INSTALL_TEMP_NAME);
+    fs::write(&stale, "half a binary")?;
+    let update = UpdateInjection {
+        hooks: agent_linux::update_swap::InstallHooks {
+            lock: lock_then_leave_a_forked_child_holding_it,
+            ..fake_hooks()
+        },
+        now: marker_now,
+        deadline: Duration::from_secs(ONE_HOUR),
+        answer: answer_heartbeat(),
+        ..agent_linux::app::production_update()
+    };
+    let ended = run_pending(&rig, update, std::future::pending()).await?;
+    assert_eq!(ended.end, EndReason::Update);
+    assert!(!stale.exists());
+    marker_gone_and_spooled(&rig, "version_mismatch")?;
+    Ok(())
+}

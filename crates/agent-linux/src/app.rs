@@ -30,8 +30,8 @@ use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
-use crate::update_confirm::{announce_start, check_start, settle_start, WatchEnv};
-use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
+use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
+use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
 use crate::update_swap::{production_hooks as install_hooks, InstallHooks};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
@@ -371,10 +371,7 @@ pub async fn run_linux_with(
         Arc::new(outcome_sink(&paths, &shared)),
     ));
     let update_state_path = file.cursor_file.parent().unwrap_or(Path::new(".")).to_path_buf();
-    reap_install_temps(&update_state, &install_root)
-        .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
-        .ok();
-    let start_outcome = check_start(&update_state, &install_root, &hooks);
+    let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)
         .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
@@ -396,7 +393,7 @@ pub async fn run_linux_with(
         spawn,
     };
     let watch = Box::pin(async {
-        settle_start(&watch_env, &start_outcome).await;
+        settle_start(&watch_env, &start_outcome, start_lock).await;
         Ok::<(), SourceError>(())
     });
     let stage_env = Arc::new(stage(StageEnv {

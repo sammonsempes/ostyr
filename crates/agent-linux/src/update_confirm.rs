@@ -7,8 +7,10 @@ use crate::policy_change::WORD_BUSY;
 use crate::spool::append_locked;
 use crate::stop::request_end;
 use crate::types::SpoolLock;
-use crate::update_install::{abandon_pending, read_pending, take_update_lock, write_pending, PendingMarker};
-use crate::update_rollback::{clear_marker, roll_back_update, RollbackOutcome};
+use crate::update_install::{
+    abandon_pending, read_pending, reap_temps_locked, take_update_lock, take_update_lock_with, write_pending, PendingMarker,
+};
+use crate::update_rollback::{clear_marker, roll_back_with_lock, RollbackOutcome};
 use crate::update_stage::{io_word, open_sub, sub_if_present, UPDATE_DIR};
 use crate::update_swap::{install_error, InstallHooks};
 use agent_channel::types::SpawnFn;
@@ -17,6 +19,7 @@ use core_audit::ecs::ECS_VERSION;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,13 +102,25 @@ pub fn judge_marker(update: &StateDir, root: &Path, hooks: &InstallHooks) -> Sta
 
 /// At every start, under the one-update lock: the marker is read, this start counted, the running executable judged.
 pub fn check_start(state: &StateDir, root: &Path, hooks: &InstallHooks) -> StartOutcome {
+    check_start_held(state, root, hooks).0
+}
+
+
+/// `check_start` that first removes the install temporary files under the same lock, and hands back that lock when the install is pending: the settlement reuses that very handle, because reopening the lock file can be refused by a child another thread forked while it was open (the child keeps the lock until its exec).
+pub fn check_start_held(state: &StateDir, root: &Path, hooks: &InstallHooks) -> (StartOutcome, Option<OwnedFd>) {
     match sub_if_present(state, UPDATE_DIR) {
-        Err(error) => StartOutcome::Corrupt(io_word(error)),
-        Ok(None) => StartOutcome::NoUpdate,
-        Ok(Some(update)) => match take_update_lock(&update) {
-            Err(WORD_BUSY) => StartOutcome::Busy,
-            Err(word) => StartOutcome::Corrupt(word),
-            Ok(_lock) => judge_marker(&update, root, hooks),
+        Err(error) => (StartOutcome::Corrupt(io_word(error)), None),
+        Ok(None) => (StartOutcome::NoUpdate, None),
+        Ok(Some(update)) => match take_update_lock_with(&update, hooks.lock) {
+            Err(WORD_BUSY) => (StartOutcome::Busy, None),
+            Err(word) => (StartOutcome::Corrupt(word), None),
+            Ok(lock) => {
+                let reaped = reap_temps_locked(root);
+                tracing::debug!(reaped, "install temporary files removed at start");
+                let outcome = judge_marker(&update, root, hooks);
+                let held = matches!(outcome, StartOutcome::Pending(_)).then_some(lock);
+                (outcome, held)
+            }
         },
     }
 }
@@ -253,7 +268,13 @@ pub async fn wait_healthy(healthy: &Notify, deadline: Duration) -> Verdict {
 
 /// The marker goes, under the lock: `highest` and the new executable stay.
 pub fn confirm(hooks: &InstallHooks, update: &StateDir, marker: &PendingMarker) -> Settled {
-    take_update_lock(update)
+    confirm_with_lock(hooks, update, marker, None)
+}
+
+
+/// `confirm` under a lock already held (the start's), or one taken here when `held` is `None`.
+pub fn confirm_with_lock(hooks: &InstallHooks, update: &StateDir, marker: &PendingMarker, held: Option<OwnedFd>) -> Settled {
+    held.map_or_else(|| take_update_lock(update), Ok)
         .and_then(|_lock| clear_marker(update, hooks))
         .map_or_else(Settled::Corrupt, |()| Settled::Confirmed(marker.version.clone()))
 }
@@ -261,11 +282,24 @@ pub fn confirm(hooks: &InstallHooks, update: &StateDir, marker: &PendingMarker) 
 
 /// The verdict applied on disk.
 pub fn settle_verdict(hooks: &InstallHooks, root: &Path, update: &StateDir, marker: &PendingMarker, verdict: Verdict) -> Settled {
+    settle_with_lock(hooks, root, update, marker, verdict, None)
+}
+
+
+/// `settle_verdict` under the start's lock when it was kept.
+pub fn settle_with_lock(
+    hooks: &InstallHooks,
+    root: &Path,
+    update: &StateDir,
+    marker: &PendingMarker,
+    verdict: Verdict,
+    held: Option<OwnedFd>,
+) -> Settled {
     match verdict {
-        Verdict::Confirm => confirm(hooks, update, marker),
+        Verdict::Confirm => confirm_with_lock(hooks, update, marker, held),
         Verdict::Rollback(reason) => {
             let version = marker.version.clone();
-            match roll_back_update(hooks, root, update, marker) {
+            match roll_back_with_lock(hooks, root, update, marker, held) {
                 RollbackOutcome::RolledBack => Settled::RolledBack { version, reason },
                 RollbackOutcome::Impossible(word) => Settled::Impossible { version, reason, word },
                 RollbackOutcome::Failed(word) => Settled::Failed { version, reason, word },
@@ -302,12 +336,12 @@ pub fn finish(env: &WatchEnv<'_>, settled: &Settled) {
 
 
 /// Applies a verdict on a named thread (a rollback copies a whole executable) and finishes with its result.
-pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Verdict) {
+pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Verdict, held: Option<OwnedFd>) {
     let (hooks, root, state, owned) = (env.hooks, env.root.clone(), Arc::clone(&env.state), marker.clone());
     on_thread(env.spawn, SETTLE_SITE, SETTLE_THREAD, move || {
         open_sub(&state, UPDATE_DIR)
             .map_err(io_word)
-            .map_or_else(Settled::Corrupt, |update| settle_verdict(&hooks, &root, &update, &owned, verdict))
+            .map_or_else(Settled::Corrupt, |update| settle_with_lock(&hooks, &root, &update, &owned, verdict, held))
     })
     .await
     .inspect_err(|error| tracing::error!(%error, "update verdict not applied"))
@@ -317,14 +351,14 @@ pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Ve
 
 
 /// After the start check: a pending install is rolled back at once for a start-time reason, else the watchdog waits for the first answered heartbeat.
-pub async fn settle_start(env: &WatchEnv<'_>, outcome: &StartOutcome) {
+pub async fn settle_start(env: &WatchEnv<'_>, outcome: &StartOutcome, held: Option<OwnedFd>) {
     match outcome {
         StartOutcome::Pending(marker) => {
             let verdict = match start_verdict(marker, (env.now)(), env.version) {
                 Some(reason) => Verdict::Rollback(reason),
                 None => wait_healthy(env.healthy, env.deadline).await,
             };
-            run_verdict(env, marker, verdict).await;
+            run_verdict(env, marker, verdict, held).await;
         }
         StartOutcome::NoUpdate | StartOutcome::Busy | StartOutcome::Corrupt(_) | StartOutcome::Aborted(_) => {}
     }
