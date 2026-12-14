@@ -11,18 +11,18 @@ use core_audit::log::{append, genesis_log};
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
 use event_gateway::model::{Gateway, PackageReason, RefusalCounts, SettingsGuard};
 use event_gateway::packages::{
-    count_reason, judge_size, open_digest, open_package, open_package_stream, package_cap, packages_source, read_chunk, refusal_of,
+    count_reason, judge_file, judge_size, open_digest, open_package, open_package_stream, package_cap, packages_source, read_chunk, refusal_of,
 };
 use event_gateway::publish::refusal_counts;
 use event_gateway::session::{new_gateway, new_gateway_with_cap};
 use event_gateway::settings::{open_settings, open_settings_guarded, open_settings_guarding, settings_state};
 use futures_util::StreamExt;
-use rustix::fs::{mknodat, openat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD};
+use rustix::fs::{mknodat, openat, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -55,13 +55,25 @@ const FIVE: usize = 5;
 const THREE: usize = 3;
 
 
-const REASONS: usize = 8;
+const REASONS: usize = 10;
 
 
 const OPEN_DIRECTORY_MODE: u32 = 0o770;
 
 
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
+
+const FOREIGN_USER: u32 = 65534;
+
+
+const ONE_LINK: u32 = 1;
+
+
+const TWO_LINKS: u32 = 2;
+
+
+const NO_LINKS: u32 = 0;
 
 
 const FIFO_MODE: u32 = 0o600;
@@ -214,6 +226,55 @@ fn a_symlink_to_a_file_outside_is_refused_and_never_followed() -> TestResult {
 
 
 #[test]
+fn a_hard_link_to_a_file_outside_the_store_is_refused_and_counted() -> TestResult {
+    let rig = rig()?;
+    let outside = rig.dir.path().join("outside");
+    fs::write(&outside, b"FAR-BYTES")?;
+    fs::hard_link(&outside, rig.store.join(DIGEST))?;
+    assert_eq!(refused(&rig, DIGEST)?, PackageRefusal::NotFound);
+    assert_eq!(counts(&rig).packages_refused_link, 1);
+    assert_eq!(counts(&rig).packages_served, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_link_between_two_digests_in_the_store_is_refused_for_both() -> TestResult {
+    let rig = rig()?;
+    fs::write(rig.store.join(DIGEST), b"abc")?;
+    fs::hard_link(rig.store.join(DIGEST), rig.store.join(OTHER_DIGEST))?;
+    assert_eq!(refused(&rig, DIGEST)?, PackageRefusal::NotFound);
+    assert_eq!(refused(&rig, OTHER_DIGEST)?, PackageRefusal::NotFound);
+    assert_eq!(counts(&rig).packages_refused_link, u64::from(TWO_LINKS));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_owned_by_another_user_is_refused_and_counted() -> TestResult {
+    let rig = rig()?;
+    let path = rig.store.join(DIGEST);
+    fs::write(&path, b"abc")?;
+    chown(&path, Some(FOREIGN_USER), None)?;
+    assert_eq!(refused(&rig, DIGEST)?, PackageRefusal::NotFound);
+    assert_eq!(counts(&rig).packages_refused_owner, 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_file_judge_names_the_link_before_the_owner() -> TestResult {
+    assert_eq!(judge_file(ONE_LINK, 0, FOREIGN_USER), Ok(()));
+    assert_eq!(judge_file(ONE_LINK, FOREIGN_USER, FOREIGN_USER), Ok(()));
+    assert_eq!(judge_file(TWO_LINKS, 0, 0), Err(PackageReason::Link));
+    assert_eq!(judge_file(NO_LINKS, 0, 0), Err(PackageReason::Link));
+    assert_eq!(judge_file(ONE_LINK, FOREIGN_USER, 0), Err(PackageReason::Owner));
+    assert_eq!(judge_file(TWO_LINKS, FOREIGN_USER, 0), Err(PackageReason::Link));
+    Ok(())
+}
+
+
+#[test]
 fn a_directory_with_the_digest_name_is_never_listed() -> TestResult {
     let rig = rig()?;
     fs::create_dir(rig.store.join(DIGEST))?;
@@ -304,6 +365,8 @@ fn every_reason_maps_to_one_refusal_and_one_counter() -> TestResult {
         (PackageReason::Symlink, PackageRefusal::NotFound),
         (PackageReason::NotRegular, PackageRefusal::NotFound),
         (PackageReason::Size, PackageRefusal::NotFound),
+        (PackageReason::Link, PackageRefusal::NotFound),
+        (PackageReason::Owner, PackageRefusal::NotFound),
         (PackageReason::Directory, PackageRefusal::Unavailable),
         (PackageReason::Unavailable, PackageRefusal::Unavailable),
     ];
@@ -321,6 +384,8 @@ fn every_reason_maps_to_one_refusal_and_one_counter() -> TestResult {
             seen.packages_refused_symlink,
             seen.packages_refused_not_regular,
             seen.packages_refused_size,
+            seen.packages_refused_link,
+            seen.packages_refused_owner,
             seen.packages_refused_directory,
             seen.packages_refused_unavailable,
         ],
@@ -454,11 +519,9 @@ fn the_settings_state_names_the_directory_and_the_cap() -> TestResult {
 const ALT_SUFFIX: &str = ".alt";
 
 
-fn open_alternate_once(dir: &OwnedFd, digest: &str) -> Result<OwnedFd, Errno> {
+fn open_alternate(dir: &OwnedFd, digest: &str) -> Result<OwnedFd, Errno> {
     let name = format!("{digest}{ALT_SUFFIX}");
-    let handle = openat(dir, &name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-    unlinkat(dir, &name, AtFlags::empty())?;
-    Ok(handle)
+    openat(dir, &name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
 }
 
 
@@ -470,11 +533,10 @@ fn one_fetch_opens_once_through_the_injected_open_and_streams_that_handle() -> T
     let (sender, receiver) = channel();
     let path = rig.store.clone();
     std::thread::spawn(move || {
-        sender.send(open_package(Some(&path), DIGEST, open_alternate_once).map(|package| (package.size, read_chunk(&package.file, package.size))))
+        sender.send(open_package(Some(&path), DIGEST, open_alternate).map(|package| (package.size, read_chunk(&package.file, package.size))))
     });
     let (size, chunk) = receiver.recv_timeout(HANG_GUARD)?.map_err(|reason| format!("{reason:?}"))?;
     assert_eq!(size, SHORT.len() as u64);
     assert_eq!(chunk?, SHORT.to_vec());
-    assert!(!rig.store.join(format!("{DIGEST}{ALT_SUFFIX}")).exists());
     Ok(())
 }

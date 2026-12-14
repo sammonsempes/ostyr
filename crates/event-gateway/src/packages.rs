@@ -22,6 +22,9 @@ use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
 
+const ROOT_USER: u32 = 0;
+
+
 /// A file opened for streaming: the handle and the size read from that same handle.
 pub struct OpenPackage {
     pub file: File,
@@ -74,7 +77,9 @@ pub fn refusal_of(reason: PackageReason) -> PackageRefusal {
         | PackageReason::Missing
         | PackageReason::Symlink
         | PackageReason::NotRegular
-        | PackageReason::Size => PackageRefusal::NotFound,
+        | PackageReason::Size
+        | PackageReason::Link
+        | PackageReason::Owner => PackageRefusal::NotFound,
     }
 }
 
@@ -87,6 +92,8 @@ pub fn count_reason(refusals: &Refusals, reason: PackageReason) {
         PackageReason::Symlink => &refusals.packages_refused_symlink,
         PackageReason::NotRegular => &refusals.packages_refused_not_regular,
         PackageReason::Size => &refusals.packages_refused_size,
+        PackageReason::Link => &refusals.packages_refused_link,
+        PackageReason::Owner => &refusals.packages_refused_owner,
         PackageReason::Directory => &refusals.packages_refused_directory,
         PackageReason::Unavailable => &refusals.packages_refused_unavailable,
     };
@@ -115,6 +122,18 @@ pub fn judge_size(size: i64) -> Result<u64, PackageReason> {
 }
 
 
+/// The file as opened is judged on its handle: one link, and written by root or by the gateway's user, like the directory.
+pub fn judge_file(links: impl Into<u64>, owner: u32, process_user: u32) -> Result<(), PackageReason> {
+    if links.into() != 1 {
+        Err(PackageReason::Link)
+    } else if owner != process_user && owner != ROOT_USER {
+        Err(PackageReason::Owner)
+    } else {
+        Ok(())
+    }
+}
+
+
 /// The one open of a fetch: the digest name below the judged directory, never following a link, never blocking on a FIFO.
 pub fn open_digest(dir: &OwnedFd, digest: &str) -> Result<OwnedFd, Errno> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
@@ -132,6 +151,7 @@ pub fn open_package(directory: Option<&Path>, digest: &str, opener: OpenAtFn) ->
         let file = File::from(opener(&dir, digest)?);
         let stat = fstat(&file)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+            judge_file(stat.st_nlink, stat.st_uid, geteuid().as_raw())?;
             judge_size(stat.st_size).map(|size| OpenPackage { file, size })
         } else {
             Err(PackageReason::NotRegular)

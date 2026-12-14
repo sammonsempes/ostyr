@@ -162,6 +162,8 @@ pub struct Refusals {
     pub packages_refused_symlink: AtomicU64,
     pub packages_refused_not_regular: AtomicU64,
     pub packages_refused_size: AtomicU64,
+    pub packages_refused_link: AtomicU64,
+    pub packages_refused_owner: AtomicU64,
     pub packages_refused_directory: AtomicU64,
     pub packages_refused_unavailable: AtomicU64,
 }
@@ -191,6 +193,8 @@ pub struct RefusalCounts {
     pub packages_refused_symlink: u64,
     pub packages_refused_not_regular: u64,
     pub packages_refused_size: u64,
+    pub packages_refused_link: u64,
+    pub packages_refused_owner: u64,
     pub packages_refused_directory: u64,
     pub packages_refused_unavailable: u64,
 }
@@ -250,6 +254,8 @@ pub enum PackageReason {
     Symlink,
     NotRegular,
     Size,
+    Link,
+    Owner,
     Directory,
     Unavailable,
 }

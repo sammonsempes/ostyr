@@ -254,6 +254,8 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         packages_refused_symlink: refusals.packages_refused_symlink.load(Ordering::SeqCst),
         packages_refused_not_regular: refusals.packages_refused_not_regular.load(Ordering::SeqCst),
         packages_refused_size: refusals.packages_refused_size.load(Ordering::SeqCst),
+        packages_refused_link: refusals.packages_refused_link.load(Ordering::SeqCst),
+        packages_refused_owner: refusals.packages_refused_owner.load(Ordering::SeqCst),
         packages_refused_directory: refusals.packages_refused_directory.load(Ordering::SeqCst),
         packages_refused_unavailable: refusals.packages_refused_unavailable.load(Ordering::SeqCst),
     }
