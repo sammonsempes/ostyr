@@ -27,6 +27,20 @@ readonly HUNT_UID=65521
 readonly ONCALL_UID=65520
 readonly WAF_UID=61183
 readonly CERT_DAYS=825
+readonly ROUTINE_KEY_DAYS=825
+readonly SECONDS_PER_DAY=86400
+readonly ROUTINE_SEED_NAME=command_routine_seed
+readonly ROUTINE_KEYS_NAME=command-keys.yaml
+readonly ROUTINE_KEY_ID=routine-1
+readonly ROUTINE_ACTIONS='[ping, collect_status]'
+readonly ROUTINE_SEED_SIZE=65
+readonly OPENSSL_BINARY=/usr/bin/openssl
+readonly ED25519_PKCS8_PREFIX=302e020100300506032b657004220420
+readonly PUBLIC_KEY_BYTES=32
+readonly HEX_KEY_PATTERN='^[0123456789abcdef]{64}$'
+readonly ROUTINE_SEED_PATTERN=$'^[0123456789abcdef]{64}\n$'
+readonly ROUTINE_TIME_PATTERN='[123456789][0123456789]{0,11}'
+readonly ROUTINE_KEYS_PATTERN=$'\n    not_before: ('"$ROUTINE_TIME_PATTERN"$')\n    not_after: ('"$ROUTINE_TIME_PATTERN"$')\n'
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 readonly LABEL_PATTERN="[$ALNUM]([$ALNUM-]{0,61}[$ALNUM])?"
@@ -182,7 +196,7 @@ is_present() {
 
 expected_owner() {
     case "$1" in
-    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password | command_routine_seed) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     clickhouse_events_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
@@ -206,9 +220,9 @@ expected_owner() {
 
 expected_mode() {
     case "$1" in
-    *.crt | waf/routes.yaml | waf/settings.yaml) printf '644' ;;
+    *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf '400' ;;
-    clickhouse_events_password | enrol_store.key) printf '400' ;;
+    clickhouse_events_password | enrol_store.key | command_routine_seed) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -234,6 +248,8 @@ check_present() {
 }
 
 declare -A secret_text=()
+routine_seed=
+routine_expiry=
 
 check_base64_text() {
     local name="$1" content
@@ -494,6 +510,81 @@ make_copy_file() {
         chmod 0400 "$temporary"
         ln "$temporary" "$SECRETS_DIR/$name"
     fi
+}
+
+derive_public_key() {
+    local seed="$1" derived
+    derived="$({ printf '%s' "$ED25519_PKCS8_PREFIX"; printf '%s' "$seed"; } | tr abcdef ABCDEF | basenc --base16 -d \
+        | "$OPENSSL_BINARY" pkey -inform DER -pubout -outform DER | tail -c "$PUBLIC_KEY_BYTES" | od -An -v -tx1 | tr -d ' \n')"
+    if [[ ! "$derived" =~ $HEX_KEY_PATTERN ]]; then
+        printf 'error: the routine public key could not be derived from the seed\n' >&2
+        exit 1
+    fi
+    printf '%s' "$derived"
+}
+
+render_routine_keys() {
+    printf 'keys:\n  - id: %s\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
+        "$ROUTINE_KEY_ID" "$1" "$2" "$3" "$ROUTINE_ACTIONS"
+}
+
+check_routine_seed() {
+    local content
+    check_present "$ROUTINE_SEED_NAME" "$ROUTINE_SEED_SIZE"
+    content="$(cat "$SECRETS_DIR/$ROUTINE_SEED_NAME"; printf x)"
+    content="${content%x}"
+    if [[ ! "$content" =~ $ROUTINE_SEED_PATTERN ]]; then
+        printf 'error: %s is not the 64 lowercase hex characters and one newline init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$ROUTINE_SEED_NAME" >&2
+        exit 1
+    fi
+    routine_seed="${content%$'\n'}"
+}
+
+check_routine_keys() {
+    local content expected not_before not_after
+    check_present "$ROUTINE_KEYS_NAME"
+    content="$(cat "$SECRETS_DIR/$ROUTINE_KEYS_NAME"; printf x)"
+    content="${content%x}"
+    if [[ ! "$content" =~ $ROUTINE_KEYS_PATTERN ]]; then
+        printf 'error: %s is not the keys file init.sh writes, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
+        exit 1
+    fi
+    not_before="${BASH_REMATCH[1]}"
+    not_after="${BASH_REMATCH[2]}"
+    expected="$(render_routine_keys "$(derive_public_key "$routine_seed")" "$not_before" "$not_after"; printf x)"
+    if [[ "${content}x" != "$expected" || "$not_after" -ne $((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
+        printf 'error: %s is not the keys file init.sh writes for the seed, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
+        exit 1
+    fi
+    routine_expiry="$not_after"
+}
+
+make_routine_pair() {
+    local seed_file="$SECRETS_DIR/$ROUTINE_SEED_NAME" keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" seed_temporary keys_temporary not_before
+    if is_present "$seed_file" && is_present "$keys_file"; then
+        check_routine_seed
+        check_routine_keys
+    elif is_present "$seed_file" || is_present "$keys_file"; then
+        printf 'error: only one of %s and %s exists: remove both and rerun, then every enrolled agent refuses orders until its bundle is reissued\n' \
+            "$seed_file" "$keys_file" >&2
+        exit 1
+    else
+        seed_temporary="$(mktemp "$scratch/$ROUTINE_SEED_NAME.XXXXXX")"
+        keys_temporary="$(mktemp "$scratch/$ROUTINE_KEYS_NAME.XXXXXX")"
+        "$OPENSSL_BINARY" rand -hex "$KEY_BYTES" >"$seed_temporary"
+        chown -h "$(expected_owner "$ROUTINE_SEED_NAME")" "$seed_temporary"
+        chmod "$(expected_mode "$ROUTINE_SEED_NAME")" "$seed_temporary"
+        not_before="$(date +%s)"
+        routine_seed="$(head -c "$((ROUTINE_SEED_SIZE - 1))" "$seed_temporary")"
+        render_routine_keys "$(derive_public_key "$routine_seed")" "$not_before" "$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))" >"$keys_temporary"
+        chown -h "$(expected_owner "$ROUTINE_KEYS_NAME")" "$keys_temporary"
+        chmod "$(expected_mode "$ROUTINE_KEYS_NAME")" "$keys_temporary"
+        ln "$seed_temporary" "$seed_file"
+        ln "$keys_temporary" "$keys_file"
+        routine_expiry="$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))"
+    fi
+    printf 'routine command key %s expires on %s: after that the platform refuses to issue orders and to start\n' "$ROUTINE_KEY_ID" \
+        "$(date -u -d "@$routine_expiry" +%Y-%m-%d)"
 }
 
 make_masterkey() {
@@ -918,6 +1009,7 @@ make_random_file nats_metrics_password base64
 make_random_file nats_detection_password base64
 make_random_file nats_platform_password base64
 make_nats_conf
+make_routine_pair
 for clickhouse_user in "${CLICKHOUSE_USERS[@]}"; do
     make_random_file "clickhouse_${clickhouse_user}_password" base64
 done

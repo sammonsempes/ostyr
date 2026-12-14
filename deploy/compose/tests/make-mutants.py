@@ -23,7 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -184,6 +184,7 @@ MUTANTS = {
     "gateway_platform_secret": lambda text: replace_once(
         text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, nats_platform_password]\n"
     ),
+    "web_routine_seed": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, command_routine_seed]\n"),
     "nats_platform_secret": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, nats_platform_password]\n"),
     "gateway_bind_secrets": lambda text: replace_once(text, GATEWAY_VOLUME, GATEWAY_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "gateway_state_shared": lambda text: replace_once(text, GATEWAY_VOLUME, "      - state:/var/lib/ostyr-gateway\n"),
