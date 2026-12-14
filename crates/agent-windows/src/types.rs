@@ -193,3 +193,7 @@ pub type LocationFn = fn() -> Result<(), crate::serve::ServeError>;
 
 /// The service state read: `sys_windows::sysmon_native::read_service` in production, a double in tests.
 pub type ServiceReadFn = fn(&str, std::time::Duration) -> Result<sys_windows::types::ServiceInfo, sys_windows::types::SysmonReadError>;
+
+
+/// The active user session lookup: the native one in production, a double in tests.
+pub type ActiveSessionFn = fn() -> Result<sys_windows::types::ActiveSession, sys_windows::types::ActiveSessionError>;

@@ -466,3 +466,30 @@ pub struct PollEnv<'a> {
     pub max_batch: u32,
     pub seen: &'a mut SeenIds,
 }
+
+
+pub const DESKTOP_SWITCH_NAME: &str = "desktop.yaml";
+
+
+pub const MAX_SWITCH_BYTES: u64 = 32;
+
+
+pub const SWITCH_ENABLED_BYTES: &[u8] = b"enabled: true\n";
+
+
+pub const SWITCH_DISABLED_BYTES: &[u8] = b"enabled: false\n";
+
+
+pub const WORD_NO_SESSION: &str = "no_session";
+
+
+pub const WORD_AMBIGUOUS_SESSION: &str = "ambiguous_session";
+
+
+pub const WORD_SESSION_UNREADABLE: &str = "session_unreadable";
+
+
+pub const WORD_DISABLED: &str = "disabled";
+
+
+pub const WORD_SWITCH_REFUSED: &str = "switch_refused";
