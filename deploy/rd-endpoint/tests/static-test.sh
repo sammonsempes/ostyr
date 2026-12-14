@@ -108,7 +108,7 @@ report every_file_pinned
 every_patch_listed() {
     local file
     for file in "$ENDPOINT_DIR"/patches/*.patch; do
-        cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | grep -qxF "$(basename "$file")" || return 1
+        grep -qxF "$(basename "$file")" <(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series") || return 1
     done
 }
 report every_patch_listed
@@ -272,7 +272,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 10 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 10 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -477,7 +477,7 @@ handoff_patch_ok() {
     local -a rows
     mapfile -t rows < <(handoff_patch_table)
     for row in "${rows[@]}"; do
-        grep '^+' "$1" | grep -qF -- "$row" || return 1
+        grep -qF -- "$row" <(grep '^+' "$1") || return 1
     done
     ! grep -qE '^\+.*(log::|println!|eprintln!|dbg!)' "$1"
 }
@@ -501,6 +501,40 @@ handoff_patch_clears_the_pool_hunks() {
     done
 }
 report handoff_patch_clears_the_pool_hunks
+LOGIN_PATCH="$ENDPOINT_DIR/patches/0018-default-login-only.patch"
+login_patch_table() {
+    printf '%s\n' \
+        '+            if lr.union.is_some() {' \
+        '+                hbb_common::throttled_log!(std::time::Duration::from_secs(60), warn, "refused a login: not a plain remote session");' \
+        '+                self.send_login_error("Only a remote control session is allowed").await;' \
+        '+                sleep(1.).await;' \
+        '+                return false;'
+}
+login_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(login_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    for row in "${rows[@]}"; do
+        [[ "$(grep -cxF -- "$row" "$1")" -eq 1 ]] || return 1
+    done
+    [[ "$(grep -c '^+ *if lr.union' "$1")" -eq 1 ]] && ! grep -q '^-[^-]' "$1" && ! grep -qE '^\+.*(my_id|my_name|username|os_login|match )' "$1"
+}
+report login_patch_ok "$LOGIN_PATCH"
+login_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(login_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vxF -- "$row" "$LOGIN_PATCH" >"$scratch/login-mutant.patch"
+        ! login_patch_ok "$scratch/login-mutant.patch" || return 1
+    done
+    sed 's/lr.union.is_some()/lr.union.is_none()/' "$LOGIN_PATCH" >"$scratch/login-mutant.patch"
+    ! login_patch_ok "$scratch/login-mutant.patch" || return 1
+    { cat "$LOGIN_PATCH"; echo '+            let name = lr.my_name;'; } >"$scratch/login-mutant.patch"
+    ! login_patch_ok "$scratch/login-mutant.patch"
+}
+report login_patch_mutants
 survivor_check_runs() {
     run_survivor_check "$1" '' || return 1
     ! run_survivor_check "$1" '123 sleep' && grep -q 'rdbuild process 123 sleep survives' "$scratch/survivor.err"
