@@ -151,7 +151,7 @@ pub struct PendingRequest {
 
 
 /// The AC2B request a step-up is for, and the platform's read of its row (`read_request`, not consumed).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StepUpTarget {
     pub request_id: String,
     pub pending: PendingRequestFn,

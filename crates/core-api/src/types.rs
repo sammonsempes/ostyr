@@ -104,8 +104,9 @@ pub type StepUpKey = (String, String, String);
 pub type RequestKey = (String, String);
 
 
-/// The platform's read of an AC2B request row by tenant and request id, not consumed.
-pub type PendingRequestFn = fn(&str, &str) -> Result<Option<crate::mfa_step_up::PendingRequest>, crate::mfa_step_up::StepUpError>;
+/// The platform's read of an AC2B request row by tenant and request id, not consumed; a shared closure so remote-shell can hold its own backend.
+pub type PendingRequestFn =
+    Arc<dyn Fn(&str, &str) -> Result<Option<crate::mfa_step_up::PendingRequest>, crate::mfa_step_up::StepUpError> + Send + Sync>;
 
 
 pub type SharedLimits = Arc<ArcSwap<Limits>>;
