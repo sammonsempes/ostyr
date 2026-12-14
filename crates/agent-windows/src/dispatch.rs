@@ -1,6 +1,7 @@
 //! The admin command worker: `Ping` and `CollectStatus` run here, one order at a time, each audited once.
 
 use crate::agent_file::platform_openers;
+use crate::desktop_unit::{capability_text, SERVICE_READ_FN};
 use crate::install::hex_text;
 use crate::isolation::{
     apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE, REASON_WORKER_LOST,
@@ -353,7 +354,8 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
                 Ok(tail) => {
                     let head = isolation_head(&env.isolation).await;
                     let last = last_isolate_text(&*env.last_isolate.lock().await);
-                    (Ok(format!("{head} {last} {tail}")), None)
+                    let desktop = capability_text(SERVICE_READ_FN);
+                    (Ok(format!("{head} {last} {tail} {desktop}")), None)
                 }
                 Err(reason) => (Err(reason), None),
             }

@@ -338,6 +338,7 @@ async fn a_ping_is_pong_and_a_status_order_reads_the_settings_on_the_blocking_po
         status.starts_with("isolation=active range=checked read=ok foreign_sublayers=0 hard_permits=0 callouts=0 last_isolate=none last_isolate_sequence=none version="),
         "{status}"
     );
+    assert!(status.ends_with(" remote_desktop=absent"), "{status}");
     Ok(())
 }
 
