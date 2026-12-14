@@ -5,7 +5,11 @@ mod cursor;
 mod cycles;
 mod dedup;
 #[cfg(target_os = "linux")]
+mod desktop_consent;
+#[cfg(target_os = "linux")]
 mod desktop_handoff;
+#[cfg(target_os = "linux")]
+mod desktop_session;
 #[cfg(target_os = "linux")]
 mod dispatch;
 mod exec_events;
