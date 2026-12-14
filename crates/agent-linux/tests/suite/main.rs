@@ -5,6 +5,8 @@ mod cursor;
 mod cycles;
 mod dedup;
 #[cfg(target_os = "linux")]
+mod desktop_handoff;
+#[cfg(target_os = "linux")]
 mod dispatch;
 mod exec_events;
 mod exec_probe;

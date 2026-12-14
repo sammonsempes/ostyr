@@ -442,5 +442,21 @@ pub type FlushDirFn = fn(&StateDir) -> std::io::Result<()>;
 pub type StageHookFn = Box<dyn FnOnce(crate::update_stage::StageEnv) -> crate::update_stage::StageEnv>;
 
 
+/// Hands an open handoff file to a user id.
+pub type ChownFn = fn(&std::fs::File, u32) -> Result<(), crate::error::HandoffError>;
+
+
+/// Reads the stat of an open descriptor.
+pub type HandoffStatFn = fn(std::os::fd::BorrowedFd<'_>) -> Result<rustix::fs::Stat, rustix::io::Errno>;
+
+
+/// Removes the handoff entry of an open user directory.
+pub type UnlinkFn = fn(&std::os::fd::OwnedFd) -> Result<(), rustix::io::Errno>;
+
+
+/// Reads the first line of an opened handoff file.
+pub type HandoffReadFn = fn(std::fs::File) -> std::io::Result<Vec<u8>>;
+
+
 /// Called with the executors the agent channel is handed, so a test can answer the heartbeat through the very `healthy` notify the channel holds.
 pub type HealthHookFn = Box<dyn for<'a> Fn(&agent_channel::model::Executors<'a>) + Send + Sync>;

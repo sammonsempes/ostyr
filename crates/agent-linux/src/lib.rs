@@ -11,6 +11,8 @@ pub mod cursor;
 #[cfg(unix)]
 pub mod dedup;
 #[cfg(target_os = "linux")]
+pub mod desktop_handoff;
+#[cfg(target_os = "linux")]
 pub mod dispatch;
 #[cfg(unix)]
 pub mod error;
