@@ -3,16 +3,15 @@ use crate::pool_support::{env, hold_lease, marker_exists, pool_of, runner_gid, s
 use crate::support::run_base;
 use connector_manifest::error::ConnectorError;
 use connector_manifest::pool::{
-    account_ids, allocate, check_proc_mount, check_range, dirty_reason, keys_hold, marker_present, open_pool, process_uids, processes_hold,
-    quarantine, rows_hold, scan_proc, system_pool_config, tables_hold, try_uid, Attempt, Lease, Pool, ProcScan, MAX_ACCOUNT_FILE_BYTES,
-    MAX_IPC_BYTES, POOL_BASE_UID, POOL_SIZE,
+    account_ids, allocate, check_proc_mount, check_range, dirty_reason, keys_hold, log_unlock, marker_present, open_pool, process_uids,
+    processes_hold, quarantine, rows_hold, scan_proc, system_pool_config, tables_hold, try_uid, Attempt, Lease, Pool, ProcScan,
+    MAX_ACCOUNT_FILE_BYTES, MAX_IPC_BYTES, POOL_BASE_UID, POOL_SIZE,
 };
+use rustix::io::Errno;
 use std::fs;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::thread::sleep;
-use std::time::Duration;
 use tempfile::TempDir;
 
 
@@ -28,12 +27,6 @@ const TABLE_SIZE: u32 = 4;
 
 
 const TWO_UIDS: u32 = 2;
-
-
-const SETTLE_ATTEMPTS: u32 = 1_000;
-
-
-const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 
 
 const THREE_UIDS: u32 = 3;
@@ -166,32 +159,6 @@ fn two_allocations_get_two_distinct_uids_in_order() -> TestResult {
 }
 
 
-/// Polls `allocate` (hang guard, not a speed bound) until `settled` accepts the answer: a released lock may be held briefly by a parallel fork.
-fn allocate_settled(pool: &Pool, settled: fn(&Result<Lease, ConnectorError>) -> bool) -> Result<Lease, ConnectorError> {
-    (0..SETTLE_ATTEMPTS)
-        .find_map(|_attempt| {
-            let answer = allocate(pool);
-            if settled(&answer) {
-                Some(answer)
-            } else {
-                sleep(SETTLE_PAUSE);
-                None
-            }
-        })
-        .unwrap_or_else(|| allocate(pool))
-}
-
-
-fn is_free(answer: &Result<Lease, ConnectorError>) -> bool {
-    answer.is_ok()
-}
-
-
-fn is_not_both_busy(answer: &Result<Lease, ConnectorError>) -> bool {
-    !matches!(answer, Err(ConnectorError::PoolExhausted { busy: TWO_UIDS, .. }))
-}
-
-
 #[test]
 fn a_pool_without_a_free_uid_is_exhausted_by_name_and_a_drop_frees_one() -> TestResult {
     let environment = env(base_uid(), TWO_UIDS)?;
@@ -207,18 +174,40 @@ fn a_pool_without_a_free_uid_is_exhausted_by_name_and_a_drop_frees_one() -> Test
         })
     ));
     drop(first);
-    let kept = allocate_settled(&pool, is_free)?;
+    let kept = allocate(&pool)?;
     assert_eq!(kept.uid, base_uid());
     quarantine(&pool, base_uid() + 1, "test", "pkg", "1.0.0")?;
     drop(second);
     assert!(matches!(
-        allocate_settled(&pool, is_not_both_busy),
+        allocate(&pool),
         Err(ConnectorError::PoolExhausted {
             size: TWO_UIDS,
             busy: 1,
             quarantined: 1
         })
     ));
+    Ok(())
+}
+
+
+#[test]
+fn a_released_uid_is_free_again_while_a_forked_copy_of_its_descriptor_lives() -> TestResult {
+    let environment = env(base_uid(), TWO_UIDS)?;
+    let pool = pool_of(&environment)?;
+    let first = allocate(&pool)?;
+    let inherited_copy = first.file.try_clone()?;
+    drop(first);
+    let again = allocate(&pool)?;
+    assert_eq!(again.uid, base_uid(), "the unlock reaches the shared open file description");
+    drop(inherited_copy);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_unlock_is_logged_and_a_good_one_is_silent() -> TestResult {
+    log_unlock(base_uid(), Err(Errno::BADF));
+    log_unlock(base_uid(), Ok(()));
     Ok(())
 }
 
