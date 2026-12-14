@@ -92,6 +92,7 @@ pub struct ApiState {
     pub idp_pool: DetachedPool,
     pub idp_flights: crate::types::IdpFlights,
     pub idp_deferred: AtomicU64,
+    pub step_up: crate::types::StepUp,
 }
 
 

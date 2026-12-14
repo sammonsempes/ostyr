@@ -92,6 +92,22 @@ pub type Flight = tokio::sync::watch::Receiver<Option<crate::idp_check::IdpVerdi
 pub type Ceremonies = Mutex<BTreeMap<String, crate::model::Ceremony>>;
 
 
+/// The step-up ceremonies, proofs and attempt counts of one process, behind one lock.
+pub type StepUp = Mutex<crate::mfa_step_up::StepUpTables>;
+
+
+/// Tenant, subject and access request id.
+pub type StepUpKey = (String, String, String);
+
+
+/// Tenant and access request id.
+pub type RequestKey = (String, String);
+
+
+/// The platform's read of an AC2B request row by tenant and request id, not consumed.
+pub type PendingRequestFn = fn(&str, &str) -> Result<Option<crate::mfa_step_up::PendingRequest>, crate::mfa_step_up::StepUpError>;
+
+
 pub type SharedLimits = Arc<ArcSwap<Limits>>;
 
 
