@@ -8,6 +8,7 @@ use crate::dispatch::{
     STATUS_FN, TERMINATE_FN,
 };
 use crate::error::RunError;
+use crate::install::PROGRAM_PATH;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
 use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive, LockError};
 use crate::model::{
@@ -21,8 +22,11 @@ use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_start_load, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
-use crate::types::{InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenLockFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
-use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn};
+use crate::types::{
+    InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge, SharedObserved,
+};
+use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
+use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, PROTECT_FN};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -127,6 +131,8 @@ pub enum StartError {
     ChannelDirs(#[source] AppError),
     #[error("agent lock")]
     Lock(#[from] LockError),
+    #[error("the running image cannot be opened")]
+    Image(#[source] std::io::Error),
 }
 
 
@@ -135,6 +141,9 @@ pub enum StartError {
 pub struct SiteOpens {
     pub lock: OpenLockFn,
     pub audit: OpenAuditFn,
+    pub image: OpenImageFn,
+    pub protect: ProtectFn,
+    pub program: &'static str,
 }
 
 
@@ -142,6 +151,9 @@ pub struct SiteOpens {
 pub const CREATING_OPENS: SiteOpens = SiteOpens {
     lock: open_lock_file,
     audit: open_file_log,
+    image: open_current_image,
+    protect: PROTECT_FN,
+    program: PROGRAM_PATH,
 };
 
 
@@ -157,6 +169,8 @@ pub enum ServeError {
     Logging(#[source] Box<dyn Error + Send + Sync>),
     #[error("cannot open agent.log")]
     LogRefused(#[source] Box<dyn Error + Send + Sync>),
+    #[error("unexpected_location: the service runs only from the installed program path")]
+    UnexpectedLocation,
     #[error("the service mode only runs on Windows")]
     ServiceUnavailable,
     #[error("the install mode only runs on Windows")]
@@ -208,6 +222,7 @@ pub struct Started {
     pub spool_dirs: SpoolDirs,
     pub audit: Arc<AuditLog<File>>,
     pub lock: File,
+    pub image: HeldImage,
 }
 
 
@@ -381,6 +396,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
     let lock = take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive)?;
+    let image = (opens.image)().map_err(StartError::Image)?;
     let observed = SharedObserved::default();
     let settings_only = EntryCheck {
         judge,
@@ -402,7 +418,11 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
     let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
     policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
+    update_start((state_dir, opens.program), (openers.trusted, opens.protect), &image, &mut spool_line);
     reap_at_start(state_dir);
+    Path::new(opens.program).parent().iter().for_each(|directory| {
+        reap_program_temp(directory);
+    });
     Ok(Started {
         engine,
         observed,
@@ -411,6 +431,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
         spool_dirs,
         audit: log,
         lock,
+        image,
     })
 }
 

@@ -173,3 +173,19 @@ pub type StageFetchFn = Box<
         + Send
         + Sync,
 >;
+
+
+/// The volume serial and file index of an open file.
+pub type IdentityFn = fn(&std::fs::File) -> std::io::Result<(u64, u64)>;
+
+
+/// Opens the program file again, as the held image was opened.
+pub type ReopenFn = fn(&std::path::Path) -> std::io::Result<std::fs::File>;
+
+
+/// Opens the running image once at start and holds it.
+pub type OpenImageFn = fn() -> std::io::Result<crate::update_install::HeldImage>;
+
+
+/// Checks that the service runs from the installed program path.
+pub type LocationFn = fn() -> Result<(), crate::serve::ServeError>;
