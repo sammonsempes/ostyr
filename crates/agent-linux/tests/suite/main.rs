@@ -49,6 +49,7 @@ mod stop;
 mod support;
 mod trusted;
 mod types;
+mod update_confirm;
 mod update_fetch;
 mod update_install;
 mod update_stage;

@@ -191,6 +191,8 @@ fn every_deviation_from_the_marker_grammar_is_refused() -> TestResult {
         good.replace("starts 0", "starts -1"),
         good.replace(&format!("created {CREATED}"), "created 18446744073709551616"),
         good.replace(&format!("created {CREATED}"), &format!("created 0{CREATED}")),
+        good.replace("prior_highest 0.1.5", "prior_highest 0.2.0"),
+        good.replace("prior_highest 0.1.5", "prior_highest 9.0.0"),
         good.replace("prior_highest 0.1.5", "prior_highest x"),
         good.replace("prior_highest 0.1.5", "prior_highest "),
         good.replace("prior_highest 0.1.5", "prior_highest  0.1.5"),
