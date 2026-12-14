@@ -1,6 +1,7 @@
 //! The exporter's settings file: a strict ASCII reader, then typed checks that fail with fixed text naming the field, never its value.
 
 use crate::directory::PARENT_GRACE_SECONDS;
+use crate::heartbeat::{check_snapshot, threshold_fits};
 use crate::types::CheckResult;
 use core_config::error::ConfigError;
 use core_config::parse::{open_regular, parse_document, read_text_capped};
@@ -83,6 +84,8 @@ pub struct AdExportSettings {
     pub audit_file: String,
     pub secrets_dir: String,
     pub age_key_file: String,
+    #[serde(default)]
+    pub heartbeat_file: Option<String>,
     pub interval_seconds: u64,
     pub deadline_seconds: u64,
     pub tenants: Vec<TenantEntry>,
@@ -271,6 +274,23 @@ pub fn check_uniqueness(settings: &AdExportSettings, file: &str) -> CheckResult 
 }
 
 
+/// With a heartbeat file the health threshold must fit `ostyr-healthcheck file-age`, and the path must keep clear of the service's own files.
+pub fn check_heartbeat_setting(settings: &AdExportSettings, file: &str) -> CheckResult {
+    settings.heartbeat_file.as_ref().map_or(Ok(()), |heartbeat| {
+        if !is_clean_path(heartbeat) {
+            Err(refused(file, "settings.heartbeat_file must be a clean absolute path"))
+        } else if !threshold_fits(settings) {
+            Err(refused(
+                file,
+                "settings.interval_seconds plus the longest round plus 300 seconds must be at most 86400 when settings.heartbeat_file is set",
+            ))
+        } else {
+            check_snapshot(settings, Path::new(file)).map_err(|rule| refused(file, &format!("settings.heartbeat_file {rule}")))
+        }
+    })
+}
+
+
 pub fn validate_settings(settings: &AdExportSettings, file: &str) -> CheckResult {
     check_top(settings, file)?;
     settings
@@ -278,7 +298,8 @@ pub fn validate_settings(settings: &AdExportSettings, file: &str) -> CheckResult
         .iter()
         .enumerate()
         .try_for_each(|(index, entry)| check_entry(entry, index, file))?;
-    check_uniqueness(settings, file)
+    check_uniqueness(settings, file)?;
+    check_heartbeat_setting(settings, file)
 }
 
 

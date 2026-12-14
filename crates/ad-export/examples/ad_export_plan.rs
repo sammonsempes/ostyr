@@ -70,6 +70,7 @@ mod linux {
             audit_file: audit.clone(),
             secrets_dir: "/s".to_owned(),
             age_key_file: OTHER_FILE.to_owned(),
+            heartbeat_file: None,
             interval_seconds: INTERVAL,
             deadline_seconds: DEADLINE,
             tenants,

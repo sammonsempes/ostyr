@@ -131,6 +131,7 @@ pub fn protected_ids(settings: &AdExportSettings, settings_file: &Path) -> Vec<F
         .iter()
         .map(|tenant| tenant.ca_file.as_str())
         .chain([settings.audit_file.as_str(), settings.age_key_file.as_str()])
+        .chain(settings.heartbeat_file.as_deref())
         .chain(settings_file.to_str())
         .filter_map(protected_id)
         .collect()

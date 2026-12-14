@@ -4,6 +4,7 @@ use crate::audit::{Audit, DECLARED_KEYS};
 use crate::child::child_main;
 use crate::credential::settings_sops;
 use crate::error::ServiceError;
+use crate::heartbeat::{conclude_round, prepare_heartbeat, start_pulse};
 use crate::isolate::{check_programs, default_isolation_from, CHILD_ARGUMENT};
 use crate::reload::{first_then_file, fresh_salt, load_served, reload_context, served_state, start_only_of, subscriber, Served};
 use crate::round::{run_round, Context, Round, REAL_ROUND_STEPS};
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::{error, info, warn};
 
 
@@ -142,18 +143,20 @@ pub fn remaining_wait(settings: &AdExportSettings, spent: Duration) -> Duration 
 /// At most `rounds` rounds, each on the settings `live` gives when it starts and keeps to its end: each round, then the wait for the rest of the interval; the answer is the number of rounds run.
 pub fn serve(round: &Round, control: &Control, live: &LiveFn, rounds: u64) -> u64 {
     let mut classes = Classes::new();
+    let mut pulse = start_pulse();
     let mut done = 0;
     let mut finished = (round.stop)();
     while !finished && done < rounds.min(MAX_ROUNDS) {
         let started = (control.clock)();
         let served = live();
-        run_round(
+        let summary = run_round(
             &Round {
                 settings: &served.settings,
                 ..*round
             },
             &mut classes,
         );
+        pulse = conclude_round(pulse, &served.settings, summary, SystemTime::now());
         done += 1;
         let spent = (control.clock)().saturating_sub(started);
         finished = (control.wait)(remaining_wait(&served.settings, spent));
@@ -195,6 +198,7 @@ pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceEr
     check_programs(&isolation).or(Err(ServiceError::ProgramRefused))?;
     let first = load_served(path, fresh_salt()?)?;
     let log = Arc::new(open_file_log(Path::new(&first.settings.audit_file)).map_err(ServiceError::Audit)?);
+    prepare_heartbeat(&first.settings, path)?;
     let sops = settings_sops(&first.settings, Arc::new(AtomicUsize::new(0)));
     let engine = start_engine(first, path, &log)?;
     attach_engine(&listener, &engine);
