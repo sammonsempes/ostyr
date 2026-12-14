@@ -82,6 +82,9 @@ pub const PERMISSION_COMMAND_UPDATE: &str = "command.update";
 pub const PERMISSION_COMMAND_CHANGE_POLICY: &str = "command.change_policy";
 
 
+pub const PERMISSION_COMMAND_APPROVE: &str = "command.approve";
+
+
 pub const PERMISSION_RESPONSE_EXECUTE: &str = "response.execute";
 
 
@@ -121,13 +124,14 @@ pub const MAX_ROLE_PERMISSIONS: usize = 128;
 pub const MAX_ROLE_NAME_BYTES: usize = 64;
 
 
-pub const PRIVILEGED_PERMISSIONS: [&str; 6] = [
+pub const PRIVILEGED_PERMISSIONS: [&str; 7] = [
     PERMISSION_USERS_MANAGE,
     PERMISSION_CONFIG_MANAGE,
     PERMISSION_ROLES_MANAGE,
     PERMISSION_AUDIT_EXPORT,
     PERMISSION_COMMAND_UPDATE,
     PERMISSION_COMMAND_CHANGE_POLICY,
+    PERMISSION_COMMAND_APPROVE,
 ];
 
 
@@ -203,6 +207,7 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_COMMAND_COLLECT_STATUS,
         PERMISSION_COMMAND_UPDATE,
         PERMISSION_COMMAND_CHANGE_POLICY,
+        PERMISSION_COMMAND_APPROVE,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
