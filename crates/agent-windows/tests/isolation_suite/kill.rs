@@ -18,9 +18,7 @@ use isolation::{dropping_spawn, isolation_env, refusing_spawn};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,9 +83,6 @@ const OUTCOME_VARIANTS: usize = 19;
 
 
 const MILLIS_PER_SECOND: u64 = 1_000;
-
-
-const O_NONBLOCK: i32 = 0o4000;
 
 
 const RELEASE_TRIES: u32 = 2_000;
@@ -420,22 +415,22 @@ fn the_stop_budget_wait_is_the_wait_of_the_terminate_call() -> TestResult {
 
 fn blocking(process_id: u32, expected: &ExpectedProcess) -> KillOutcome {
     note_call(process_id, expected);
+    let go = marker(process_id, ".go");
     File::create(marker(process_id, ".entered"))
-        .and_then(|_entered| fs::read_to_string(marker(process_id, ".fifo")))
-        .inspect_err(|failure| tracing::error!(%failure, "the held terminate could not wait"))
+        .inspect_err(|failure| tracing::error!(%failure, "the held terminate could not signal"))
+        .ok()
+        .and_then(|_entered| {
+            (0..RELEASE_TRIES).find(|_| {
+                std::thread::sleep(ENTERED_POLL);
+                go.exists()
+            })
+        })
         .map_or(KillOutcome::WaitFailed(0), |_released| KillOutcome::Killed)
 }
 
 
 fn release(process_id: u32) -> std::io::Result<()> {
-    let opened = (0..RELEASE_TRIES).find_map(|_| {
-        let attempt = OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(marker(process_id, ".fifo"));
-        if attempt.is_err() {
-            std::thread::sleep(ENTERED_POLL);
-        }
-        attempt.ok()
-    });
-    opened.ok_or_else(|| std::io::Error::other("no reader opened the fifo"))?.write_all(b"go")
+    File::create(marker(process_id, ".go")).map(|_go| ())
 }
 
 
@@ -469,8 +464,6 @@ async fn entered(process_id: u32) -> bool {
 async fn a_stop_that_arrives_while_a_terminate_is_held_waits_for_it_and_audits_it() -> TestResult {
     let mut made = site()?;
     made.env.terminate = blocking;
-    let fifo = Process::new("mkfifo").arg(marker(PID_HELD, ".fifo")).status()?;
-    assert!(fifo.success());
     let finished = Arc::new(AtomicBool::new(false));
     let expired = Arc::new(AtomicBool::new(false));
     let guard = guard_thread(PID_HELD, Arc::clone(&finished), Arc::clone(&expired));
