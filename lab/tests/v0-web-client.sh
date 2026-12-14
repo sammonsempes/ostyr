@@ -4,6 +4,7 @@
 #   v0-web-client.sh <dir> login <server-ip>                        signs in through /login/passkey/start and /finish, cookie jar in <dir>
 #   v0-web-client.sh <dir> get <path>                               prints the status line, then the body, of one page with the session cookie
 #   v0-web-client.sh <dir> anonymous <path>                         prints the status of one page with no cookie
+#   v0-web-client.sh <dir> find-event <process> <from-ms> <to-ms>   walks /events newest-first inside [from-ms - 5 s, to-ms + 5 s] until the process row
 #   v0-web-client.sh <dir> triage <alert-id> <status>               posts the triage form of one alert with the page's own CSRF token and prints the status
 # The link reaches python on standard input only, the signed assertions go through files, nothing secret is in an argument.
 set -euo pipefail
@@ -19,7 +20,9 @@ readonly CA_FILE="$WORK_DIR/ca.crt"
 readonly KEY_FILE="$WORK_DIR/admin.json"
 readonly JAR="$WORK_DIR/jar"
 readonly ID_PATTERN='^[A-Za-z0-9_-]{1,64}$'
-readonly EVENT_PAGES=12
+readonly EVENT_MARGIN_MS=5000
+readonly EVENT_PAGES_CAP=1000
+readonly MS_PATTERN='^[0-9]{13}$'
 readonly PAGE_PAUSE_SECONDS=3
 readonly LIMIT_PAUSE_SECONDS=45
 readonly STATUS_PATTERN='^(acknowledged|closed|false_positive)$'
@@ -62,17 +65,17 @@ anonymous)
     ;;
 find-event)
     SERVER_IP="$(getent hosts "$HOST" | awk '{print $1}' | head -n 1)"
-    process_name="${3:?usage: find-event <process name>}"
-    [[ "$process_name" =~ ^[a-z]{1,15}$ ]] || { echo "v0-web-client: bad process name" >&2; exit 1; }
+    process_name="${3:?usage: find-event <process name> <from-ms> <to-ms>}"
+    from_ms="${4:?usage: find-event <process name> <from-ms> <to-ms>}"
+    to_ms="${5:?usage: find-event <process name> <from-ms> <to-ms>}"
+    [[ "$process_name" =~ ^[a-z]{1,15}$ && "$from_ms" =~ $MS_PATTERN && "$to_ms" =~ $MS_PATTERN ]] || { echo "v0-web-client: bad find-event argument" >&2; exit 1; }
     row_pattern="<tr>(<td>[^<]*</td>){6}<td>ostyr\.exec</td>(<td>[^<]*</td>){4}<td>$process_name</td></tr>"
     cursor_pattern='name="cursor" value="([0-9.]+)"'
-    cursor=""
+    cursor="$((from_ms - EVENT_MARGIN_MS)).$((to_ms + EVENT_MARGIN_MS)).0"
     row=""
     pages=0
-    while [[ -z "$row" && "$pages" -lt "$EVENT_PAGES" ]]; do
-        cursor_option=()
-        [[ -z "$cursor" ]] || cursor_option=(--data-urlencode "cursor=$cursor")
-        status="$(web_curl --output "$WORK_DIR/events-page" --write-out '%{http_code}' --get --cookie "$JAR" --data-urlencode window=1h "${cursor_option[@]}" "$WEB/events")"
+    while [[ -z "$row" && -n "$cursor" && "$pages" -lt "$EVENT_PAGES_CAP" ]]; do
+        status="$(web_curl --output "$WORK_DIR/events-page" --write-out '%{http_code}' --get --cookie "$JAR" --data-urlencode "cursor=$cursor" "$WEB/events")"
         if [[ "$status" != 200 ]]; then
             printf 'find-event: the page answered %s, waiting\n' "$status" >&2
             sleep "$LIMIT_PAUSE_SECONDS"
@@ -84,7 +87,6 @@ find-event)
         cursor=""
         [[ ! "$page" =~ $cursor_pattern ]] || cursor="${BASH_REMATCH[1]}"
         pages=$((pages + 1))
-        [[ -n "$cursor" ]] || pages="$EVENT_PAGES"
     done
     printf '%s\n' "$row"
     [[ -n "$row" ]]

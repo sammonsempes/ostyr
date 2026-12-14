@@ -32,6 +32,7 @@ readonly DOWNLOAD_ROWS=(waf-go waf-crowdsec-deb)
 readonly HOST_DOWNLOADS="$REPO_DIR/target/v0-flow-downloads"
 readonly SERVER_DOWNLOADS=/srv/ostyr/target/deploy-compose/downloads
 readonly CLIENT_DIR=/home/ubuntu/v0
+readonly EVENT_MARKER="${V0_EVENT_MARKER:-whoami}"
 readonly COMPOSE_DIR=/srv/ostyr/deploy/compose
 readonly REFUSED_LINE='revoked agent certificate refused serial='
 readonly LINK_PATTERN='^https://ostyr\.lab:9445/enrol#default\.[A-Za-z0-9_-]{43}$'
@@ -257,7 +258,9 @@ install_agent() {
 }
 
 run_whoami() {
+    whoami_from_ms="$(client 'date +%s%3N')"
     client '/usr/bin/whoami'
+    whoami_to_ms="$(client 'date +%s%3N')"
 }
 
 passkey_enrol() {
@@ -293,7 +296,7 @@ page_rows() {
 read_pages() {
     poll "the web-ui /alerts lists the whoami alert" page_has /alerts 'Whoami run seen'
     page_rows /alerts 'Whoami run seen'
-    poll "the web-ui /events lists the whoami process event" web find-event whoami
+    poll "the web-ui /events lists the whoami process event" web find-event "$EVENT_MARKER" "$whoami_from_ms" "$whoami_to_ms"
     poll "the web-ui /assets lists the enrolled agent" page_has /assets "name:agent:$AGENT_ID"
     page_rows /assets "name:agent:$AGENT_ID"
     alert_id="$(web get /alerts | sed -n 's|.*action="/alerts/\([0-9a-f]*\)" class="go"><button type="submit">Whoami run seen.*|\1|p' | head -n 1)"
