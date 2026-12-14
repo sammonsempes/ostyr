@@ -366,6 +366,17 @@ pub fn lock_auth(app: &ApiState) -> MutexGuard<'_, State> {
 }
 
 
+/// The roles `user` holds right now, read as one snapshot under the auth lock; empty for an unknown user or another tenant's request.
+pub fn roles_of(app: &ApiState, tenant: &str, user: &str) -> Vec<String> {
+    let auth = lock_auth(app);
+    let same_tenant = app.identity.load().tenant == tenant;
+    same_tenant
+        .then(|| auth.accounts.get(user))
+        .flatten()
+        .map_or_else(Vec::new, |account| account.roles.iter().cloned().collect())
+}
+
+
 /// The accounts of `previous` that an OIDC callback created: they live in memory only, but take the revocation marker the file holds for them.
 pub fn memory_only_accounts(app: &ApiState, previous: &AccountMap, stored: &AccountMap) -> AccountMap {
     let created = app.callback_accounts.lock().unwrap_or_else(PoisonError::into_inner);
