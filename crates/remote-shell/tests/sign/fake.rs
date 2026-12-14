@@ -1,5 +1,7 @@
 use core_pg::scope::{tenant_of, TenantScope};
 use remote_shell::error::StoreError;
+use remote_shell::request::{kind_token, READ_SQL};
+use remote_shell::request_model::{RequestRow, RequestState};
 use remote_shell::sign::{CLAIM_SQL, SEQUENCE_SQL, SIGN_STATE_SQL};
 use remote_shell::store_model::{Cell, Param, SessionRow, Statement};
 use remote_shell::types::Row;
@@ -10,6 +12,12 @@ use std::future::{ready, Ready};
 pub struct Stored {
     pub tenant: String,
     pub row: SessionRow,
+}
+
+
+pub struct StoredRequest {
+    pub tenant: String,
+    pub row: RequestRow,
 }
 
 
@@ -56,6 +64,8 @@ pub fn apply(edit: Edit, row: Row) -> Row {
 pub struct Db {
     pub sessions: Vec<Stored>,
     pub signed: Vec<Signed>,
+    pub requests: Vec<StoredRequest>,
+    pub request_edit: Option<Edit>,
     pub statements: Vec<&'static str>,
     pub fail_on: Option<&'static str>,
     pub refuse_claim: bool,
@@ -162,6 +172,31 @@ pub fn sequence_rows(db: &mut Db, tenant: &str, params: &[Param]) -> Result<Vec<
 }
 
 
+pub fn request_rows(db: &Db, tenant: &str, params: &[Param]) -> Result<Vec<Row>, StoreError> {
+    match params {
+        [Param::Text(request_id)] => Ok(db
+            .requests
+            .iter()
+            .filter(|stored| stored.tenant == tenant && stored.row.request_id == *request_id)
+            .map(|stored| {
+                let state = if stored.row.state == RequestState::Pending { "pending" } else { "used" };
+                let row = vec![
+                    Cell::Text(stored.row.request_id.clone()),
+                    Cell::Text(kind_token(stored.row.kind).to_owned()),
+                    Cell::Text(stored.row.requester.clone()),
+                    Cell::Text(stored.row.asset.clone()),
+                    Cell::Text(stored.row.ticket.clone()),
+                    Cell::Int(stored.row.created_at),
+                    Cell::Text(state.to_owned()),
+                ];
+                db.request_edit.map_or(row.clone(), |edit| apply(edit, row))
+            })
+            .collect()),
+        _ => Err(injected()),
+    }
+}
+
+
 pub fn handle(db: &RefCell<Db>, scope: &TenantScope, statement: Statement) -> Ready<Result<Vec<Row>, StoreError>> {
     let mut state = db.borrow_mut();
     state.statements.push(statement.sql);
@@ -172,6 +207,8 @@ pub fn handle(db: &RefCell<Db>, scope: &TenantScope, statement: Statement) -> Re
         claim_rows(&mut state, tenant, &statement.params)
     } else if statement.sql == SIGN_STATE_SQL {
         state_rows(&state, tenant, &statement.params)
+    } else if statement.sql == READ_SQL {
+        request_rows(&state, tenant, &statement.params)
     } else if statement.sql == SEQUENCE_SQL {
         sequence_rows(&mut state, tenant, &statement.params)
     } else {

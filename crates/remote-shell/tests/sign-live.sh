@@ -10,13 +10,13 @@ read -r _ client_user client_address < <(awk '$1 == "client"' "$lab_state/vms.tx
 ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 musl="$here/target/x86_64-unknown-linux-musl/release/examples"
 database="rshell_sign_$$"
-work="/tmp/rshell-sign-$$"
+work="/home/$client_user/rshell-sign-$$"
 datastore_ssh() { ssh -n "${ssh_options[@]}" "$datastore_user@$datastore_address" "$@"; }
 
 owner="$(datastore_ssh "sudo grep '^POSTGRES_USER=' /etc/ostyr-lab/datastore.env" | cut -d= -f2)"
 datastore_ssh "sudo -u postgres createdb -O '$owner' '$database'"
 trap 'datastore_ssh "sudo -u postgres dropdb --if-exists $database" || true' EXIT
-ssh -n "${ssh_options[@]}" "$client_user@$client_address" "mkdir -p $work"
+ssh -n "${ssh_options[@]}" "$client_user@$client_address" "umask 022; mkdir -p $work"
 for binary in rshell_sign rshell_register shell_record command_tool; do
     scp "${ssh_options[@]}" "$musl/$binary" "$client_user@$client_address:$work/$binary"
 done

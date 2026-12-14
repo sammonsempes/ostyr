@@ -15,13 +15,16 @@ use common_types::TestResult;
 use core_auth::types::{RoleCatalog, RoleSet};
 use core_pg::scope::{tenant_scope, TenantScope};
 use ed25519_dalek::SigningKey;
-use fake::{handle, Db, Edit, Signed, Stored};
+use fake::{handle, Db, Edit, Signed, Stored, StoredRequest};
 use remote_shell::agent_map::AgentMap;
-use remote_shell::error::{SignError, StoreError};
+use remote_shell::error::{RequestError, SignError, StoreError};
 use remote_shell::open::{Approval, Evidence, MfaProof, OpenRefusal, PERMISSION_REMOTE_SHELL_APPROVE, PERMISSION_REMOTE_SHELL_OPEN};
 use remote_shell::policy::ValidatedPolicy;
+use remote_shell::request::READ_SQL;
+use remote_shell::request_model::{RequestKind, RequestRow, RequestState};
 use remote_shell::sign::{
-    sign_open_shell, CLAIM_SQL, MAX_PENDING_SHELLS_PER_TENANT, MAX_SIGN_DELAY_SECONDS, SEQUENCE_SQL, SIGN_LIFETIME_SECONDS, SIGN_STATE_SQL,
+    check_request, sign_open_shell, CLAIM_SQL, MAX_PENDING_SHELLS_PER_TENANT, MAX_SIGN_DELAY_SECONDS, SEQUENCE_SQL, SIGN_LIFETIME_SECONDS,
+    SIGN_STATE_SQL,
 };
 use remote_shell::sign_model::{SignInputs, SignedShell, Signing};
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
@@ -37,6 +40,9 @@ const NOW: Seconds = 1_800_000_000;
 
 
 const OPENED_AGO: Seconds = 30;
+
+
+const REQUEST_BEFORE_OPEN: Seconds = 20;
 
 
 const MFA_AGO: Seconds = 10;
@@ -84,7 +90,7 @@ const REQUIRED_COLUMNS: [usize; 5] = [1, 2, 3, 4, 6];
 const MARKER: &str = "MARKERVALUE";
 
 
-const SESSION: &str = "sess-1";
+const SESSION: &str = "5e55105e55105e55105e55105e55105e";
 
 
 const ACME: &str = "acme";
@@ -214,10 +220,27 @@ fn setup() -> Result<Setup, Box<dyn Error>> {
 }
 
 
+fn request_of(row: &SessionRow) -> RequestRow {
+    RequestRow {
+        request_id: row.session_id.clone(),
+        kind: RequestKind::Shell,
+        requester: row.requester.clone(),
+        asset: row.asset.clone(),
+        ticket: row.ticket.clone(),
+        created_at: row.opened_at - REQUEST_BEFORE_OPEN,
+        state: RequestState::Used,
+    }
+}
+
+
 fn seed(setup: &Setup, row: &SessionRow) {
     setup.db.borrow_mut().sessions.push(Stored {
         tenant: ACME.to_owned(),
         row: row.clone(),
+    });
+    setup.db.borrow_mut().requests.push(StoredRequest {
+        tenant: ACME.to_owned(),
+        row: request_of(row),
     });
 }
 
@@ -255,7 +278,7 @@ async fn attempt(setup: &Setup, row: &SessionRow, now: Seconds) -> Result<Signed
 
 
 fn nothing_happened(setup: &Setup) -> bool {
-    setup.db.borrow().statements.is_empty()
+    setup.db.borrow().statements.iter().all(|sql| *sql == READ_SQL)
         && setup.db.borrow().signed.is_empty()
         && lock_gate(&setup.gate).pending.is_empty()
         && setup.allocations.borrow().is_empty()
@@ -320,7 +343,7 @@ async fn a_signed_shell_verifies_and_matches_the_row_the_record_and_the_gate() -
     assert!(gate_has_pending(&setup.gate, &identity("agent-a")));
     let deadlines: Vec<u64> = lock_gate(&setup.gate).pending.values().map(|pending| pending.start_deadline).collect();
     assert_eq!(deadlines, vec![command.expires_at + CLOCK_SKEW_SECONDS]);
-    assert_eq!(db.statements, vec![CLAIM_SQL, SEQUENCE_SQL]);
+    assert_eq!(db.statements, vec![READ_SQL, CLAIM_SQL, SEQUENCE_SQL]);
     Ok(())
 }
 
@@ -419,7 +442,7 @@ async fn a_closed_row_and_a_row_closed_after_the_read_are_refused() -> TestResul
     assert!(setup.db.borrow().signed.is_empty());
     assert!(lock_gate(&setup.gate).pending.is_empty());
     assert!(setup.allocations.borrow().is_empty());
-    assert_eq!(setup.db.borrow().statements, vec![CLAIM_SQL, SIGN_STATE_SQL]);
+    assert_eq!(setup.db.borrow().statements, vec![READ_SQL, CLAIM_SQL, SIGN_STATE_SQL]);
     Ok(())
 }
 
@@ -511,8 +534,11 @@ async fn a_session_id_the_agent_refuses_is_refused_before_the_record() -> TestRe
         ..proof
     });
     seed(&setup, &slashed);
-    assert!(matches!(attempt(&setup, &slashed, NOW).await, Err(SignError::Action(_))));
-    assert!(nothing_happened(&setup));
+    assert!(matches!(
+        attempt(&setup, &slashed, NOW).await,
+        Err(SignError::Request(RequestError::Invalid { field: "request_id" }))
+    ));
+    assert!(setup.db.borrow().statements.is_empty());
     Ok(())
 }
 
@@ -833,5 +859,126 @@ async fn a_register_row_that_differs_in_any_field_is_a_row_mismatch() -> TestRes
         assert!(setup.db.borrow().signed.is_empty());
         assert!(lock_gate(&setup.gate).pending.is_empty());
     }
+    Ok(())
+}
+
+
+fn change_request(setup: &Setup, change: impl Fn(&mut RequestRow)) {
+    setup.db.borrow_mut().requests.iter_mut().for_each(|stored| change(&mut stored.row));
+}
+
+
+#[tokio::test]
+async fn a_session_without_its_access_request_signs_nothing() -> TestResult {
+    let setup = setup()?;
+    setup.db.borrow_mut().requests.clear();
+    assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::RequestMismatch)));
+    assert!(nothing_happened(&setup));
+    assert_eq!(setup.db.borrow().statements, vec![READ_SQL]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_access_request_of_another_tenant_is_not_the_sessions() -> TestResult {
+    let setup = setup()?;
+    setup
+        .db
+        .borrow_mut()
+        .requests
+        .iter_mut()
+        .for_each(|stored| stored.tenant = GLOBEX.to_owned());
+    assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::RequestMismatch)));
+    assert!(nothing_happened(&setup));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_access_request_that_differs_in_kind_state_or_a_field_signs_nothing() -> TestResult {
+    for name in ["desktop", "command", "pending", "requester", "asset", "ticket"] {
+        let setup = setup()?;
+        change_request(&setup, |row| match name {
+            "desktop" => row.kind = RequestKind::Desktop,
+            "command" => row.kind = RequestKind::Command,
+            "pending" => row.state = RequestState::Pending,
+            "requester" => row.requester = "mallory".to_owned(),
+            "asset" => row.asset = "host-8".to_owned(),
+            _ => row.ticket = "INC-2".to_owned(),
+        });
+        let refused = attempt(&setup, &row_at(NOW), NOW).await;
+        assert!(matches!(refused, Err(SignError::RequestMismatch)), "{name}");
+        assert!(nothing_happened(&setup), "{name}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_decision_checks_the_proof_and_the_approvals_against_the_request_time() -> TestResult {
+    let mut setup = setup()?;
+    change_request(&setup, |row| row.created_at = NOW - MFA_AGO + 1);
+    assert!(matches!(
+        attempt(&setup, &row_at(NOW), NOW).await,
+        Err(SignError::Refused(OpenRefusal::MfaNotFresh))
+    ));
+    change_request(&setup, |row| row.created_at = NOW - MFA_AGO);
+    setup.criticality = Some(Criticality::Critical);
+    let approval = |approved_at: Seconds| Approval {
+        request_id: SESSION.to_owned(),
+        tenant: ACME.to_owned(),
+        approver: "bob".to_owned(),
+        approved_at,
+    };
+    setup.evidence.approver_roles = BTreeMap::from([("bob".to_owned(), roles(&["approver"]))]);
+    setup.evidence.approvals = vec![approval(NOW - MFA_AGO - 1)];
+    assert!(matches!(
+        attempt(&setup, &row_at(NOW), NOW).await,
+        Err(SignError::Refused(OpenRefusal::ApprovalRequired))
+    ));
+    setup.evidence.approvals = vec![approval(NOW - MFA_AGO)];
+    let signed = attempt(&setup, &row_at(NOW), NOW).await?;
+    let (_, command) = decoded(&signed)?;
+    assert!(matches!(command.action, Action::OpenShell { ref approvers, .. } if *approvers == vec!["bob".to_owned()]));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_pure_refusal_reads_nothing_and_a_failing_read_is_named() -> TestResult {
+    let setup = setup()?;
+    let closed = SessionRow {
+        closed_at: Some(NOW),
+        ..row_at(NOW)
+    };
+    assert!(matches!(attempt(&setup, &closed, NOW).await, Err(SignError::Closed)));
+    assert!(matches!(attempt(&setup, &row_at(NOW), -1).await, Err(SignError::Clock)));
+    assert!(setup.db.borrow().statements.is_empty());
+    setup.db.borrow_mut().fail_on = Some(READ_SQL);
+    assert!(matches!(
+        attempt(&setup, &row_at(NOW), NOW).await,
+        Err(SignError::Request(RequestError::Store(_)))
+    ));
+    setup.db.borrow_mut().fail_on = None;
+    setup.db.borrow_mut().request_edit = Some(Edit::Unreadable(0));
+    assert!(matches!(
+        attempt(&setup, &row_at(NOW), NOW).await,
+        Err(SignError::Request(RequestError::Store(_)))
+    ));
+    assert!(setup.db.borrow().signed.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_request_with_another_id_is_not_the_sessions() -> TestResult {
+    let row = row_at(NOW);
+    let request = request_of(&row);
+    assert!(check_request(&request, &row).is_ok());
+    let other = RequestRow {
+        request_id: "f".repeat(request.request_id.len()),
+        ..request
+    };
+    assert!(matches!(check_request(&other, &row), Err(SignError::RequestMismatch)));
     Ok(())
 }
