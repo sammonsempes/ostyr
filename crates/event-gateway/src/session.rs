@@ -1,3 +1,4 @@
+use crate::desktop::MAX_DESKTOP_CLAIMS_IN_FLIGHT;
 use crate::error::GatewayError;
 use crate::model::{Gateway, GatewaySettings, Link, Refusals, Session, MODULE};
 use crate::types::ConnectionFields;
@@ -167,6 +168,8 @@ pub fn new_gateway_with_cap(settings: Arc<ReloadEngine<GatewaySettings>>, packag
         link: Mutex::new(Link::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
         orders_in_flight: Arc::new(AtomicUsize::new(0)),
+        desktop_in_flight: Arc::new(AtomicUsize::new(0)),
+        desktop_claim_cap: MAX_DESKTOP_CLAIMS_IN_FLIGHT,
         refusals: Arc::new(Refusals::default()),
         window_attempted: AtomicU64::new(0),
         window_confirmed: AtomicU64::new(0),

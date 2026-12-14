@@ -259,6 +259,13 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         packages_refused_mode: refusals.packages_refused_mode.load(Ordering::SeqCst),
         packages_refused_directory: refusals.packages_refused_directory.load(Ordering::SeqCst),
         packages_refused_unavailable: refusals.packages_refused_unavailable.load(Ordering::SeqCst),
+        desktop_relayed: refusals.desktop_relayed.load(Ordering::SeqCst),
+        desktop_no_responder: refusals.desktop_no_responder.load(Ordering::SeqCst),
+        desktop_timeout: refusals.desktop_timeout.load(Ordering::SeqCst),
+        desktop_over_cap: refusals.desktop_over_cap.load(Ordering::SeqCst),
+        desktop_bad_identity: refusals.desktop_bad_identity.load(Ordering::SeqCst),
+        desktop_reply_oversized: refusals.desktop_reply_oversized.load(Ordering::SeqCst),
+        desktop_failed: refusals.desktop_failed.load(Ordering::SeqCst),
     }
 }
 

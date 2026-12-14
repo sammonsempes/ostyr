@@ -1,3 +1,4 @@
+use crate::desktop::mounted_desktop;
 use crate::error::GatewayError;
 use crate::heartbeat::gateway_tick;
 use crate::model::{Gateway, GatewayFile, SettingsGuard, MODULE, RELOAD_REQUEST_ID, SUMMARY_INTERVAL_MS};
@@ -94,7 +95,7 @@ pub async fn run_gateway(
         commands: orders_source(Arc::clone(&shared)),
         events: gateway_sink(Arc::clone(&shared)),
         packages: mounted_packages(&shared, &guard),
-        desktop: None,
+        desktop: Some(mounted_desktop(&shared)),
     };
     match ticking {
         Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sources, (ready, tick)).await?),
