@@ -6166,6 +6166,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tokio-stream",
  "tower",
  "tracing",
  "tracing-log",

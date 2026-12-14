@@ -43,3 +43,12 @@ pub struct RequestRow {
     pub created_at: i64,
     pub state: RequestState,
 }
+
+
+/// What an approver may approve: at most `PENDING_LIST_LIMIT` rows, `truncated` when more exist, `skipped` the rows the grammars refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPage {
+    pub rows: Vec<RequestRow>,
+    pub skipped: usize,
+    pub truncated: bool,
+}

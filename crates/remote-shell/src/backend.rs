@@ -1,9 +1,16 @@
+use crate::access_api::append_record;
+use crate::access_api_model::{AccessBackend, ApproveInput, NewAccess, PendingInput};
 use crate::api_model::SessionsBackend;
-use crate::error::StoreError;
+use crate::approval::record_approval;
+use crate::error::{ApprovalError, RequestError, StoreError};
+use crate::open::Approval;
+use crate::request::{create_request, pending_page};
+use crate::request_model::{CreatedRequest, NewRequest, PendingPage};
 use crate::serve::{get_session, list_page};
 use crate::store_model::{Cell, ListFilter, Page, Param, SessionRow, Statement};
-use crate::types::Row;
+use crate::types::{Row, Seconds};
 use alerts::backend::lease;
+use core_auth::random::os_random;
 use core_config::reload::ReloadEngine;
 use core_pg::query::scoped_query;
 use core_pg::scope::TenantScope;
@@ -106,5 +113,67 @@ pub fn pg_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>
             Box::pin(pg_list(Arc::clone(&list_engine), Arc::clone(&list_permits), scope, filter, after, limit))
         }),
         get: Arc::new(move |scope, session_id| Box::pin(pg_get(Arc::clone(&engine), Arc::clone(&permits), scope, session_id))),
+    }
+}
+
+
+pub async fn pg_create(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    new: NewAccess,
+    now: Seconds,
+) -> Result<CreatedRequest, RequestError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    let request = NewRequest {
+        requester: &new.requester,
+        kind: new.kind,
+        asset: &new.asset,
+        ticket: &new.ticket,
+    };
+    create_request(&mut exec, &scope, &request, now, os_random).await
+}
+
+
+pub async fn pg_approve(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    input: ApproveInput,
+    now: Seconds,
+) -> Result<Approval, ApprovalError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    record_approval(&mut exec, &scope, &input.request_id, input.kind, &input.approver, now).await
+}
+
+
+pub async fn pg_pending(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    input: PendingInput,
+    now: Seconds,
+) -> Result<PendingPage, RequestError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    pending_page(&mut exec, &scope, input.kind, &input.caller, now).await
+}
+
+
+/// One connection per call from the shared pool, as `pg_backend`: a full pool is `Busy`, which the routes answer 429.
+pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>) -> AccessBackend {
+    let create_engine = Arc::clone(&engine);
+    let create_permits = Arc::clone(&permits);
+    let approve_engine = Arc::clone(&engine);
+    let approve_permits = Arc::clone(&permits);
+    AccessBackend {
+        create: Arc::new(move |scope, new, now| Box::pin(pg_create(Arc::clone(&create_engine), Arc::clone(&create_permits), scope, new, now))),
+        approve: Arc::new(move |scope, input, now| {
+            Box::pin(pg_approve(Arc::clone(&approve_engine), Arc::clone(&approve_permits), scope, input, now))
+        }),
+        pending: Arc::new(move |scope, input, now| Box::pin(pg_pending(Arc::clone(&engine), Arc::clone(&permits), scope, input, now))),
+        append: append_record,
     }
 }

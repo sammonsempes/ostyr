@@ -12,6 +12,7 @@ alerts = { version = "0.0.0", path = "../alerts" }
 axum = "0.8"
 cmdb = { version = "0.0.0", path = "../cmdb" }
 core-api = { version = "0.0.0", path = "../core-api" }
+core-audit = { version = "0.0.0", path = "../core-audit" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
@@ -31,7 +32,6 @@ utoipa = { version = "5", features = ["axum_extras"] }
 
 [dev-dependencies]
 agent-channel = { version = "0.0.0", path = "../agent-channel" }
-core-audit = { version = "0.0.0", path = "../core-audit" }
 ed25519-dalek = "3"
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
@@ -39,6 +39,7 @@ regex = "1"
 signal-hook = "0.4.6"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio-stream = "0.1"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing-log = "0.2"
 tracing-subscriber = "0.3"
