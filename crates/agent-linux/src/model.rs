@@ -700,6 +700,13 @@ pub struct QueryRows {
 }
 
 
+/// What a consent dialog ended with; it deliberately has no `Debug`: `entry` is what the user typed, possibly a password, and is never logged.
+pub struct PromptReply {
+    pub exit: Option<i32>,
+    pub entry: Vec<u8>,
+}
+
+
 /// One command of the generalised bounded runner: `environment` of `None` inherits the agent's, `Some` clears it and sets exactly those variables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {

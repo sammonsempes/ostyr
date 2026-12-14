@@ -199,3 +199,18 @@ pub enum HandoffError {
     #[error("handoff input or output failed: {0}")]
     Io(#[from] io::Error),
 }
+
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("no local graphical session of a user is active")]
+    NoActiveSession,
+    #[error("more than one local user has an active graphical session")]
+    Ambiguous,
+    #[error("the screen of the active user is locked")]
+    Locked,
+    #[error("the session listing is not in the expected form")]
+    Unreadable,
+    #[error("the session lookup command failed: {0}")]
+    Command(#[from] SensorError),
+}
