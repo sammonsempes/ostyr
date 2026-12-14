@@ -8,10 +8,10 @@ use cmdb::model::{
 };
 use cmdb::reconcile::{MAX_OBSERVATION_ATTRIBUTES, RESERVED_ATTRIBUTE_PREFIX};
 use cmdb::store::{
-    apply_outcome, attempt, changed_assets, check_limits, check_one_conflict_per_triple, conflict_of, event_doc, is_exempt, is_key_signal,
-    load_assets, read_table, reconcile_stored, resolution_text, without_duplicates, without_refused, APPLY_SQL, ASSETS_SQL, ASSETS_TABLE,
-    ASSET_CURSOR, ATTEMPT_CEILING, ATTRIBUTES_SQL, KEYS_SQL, MAX_OPEN_CONFLICTS_CEILING, MAX_OPEN_KEY_CONFLICTS_CEILING, MAX_PAGES, MAX_PAGE_SIZE,
-    MIGRATIONS,
+    apply_outcome, attempt, changed_assets, check_limits, check_one_conflict_per_triple, conflict_of, declared_criticality, event_doc, is_exempt,
+    is_key_signal, load_assets, read_table, reconcile_stored, resolution_text, without_duplicates, without_refused, APPLY_SQL, ASSETS_SQL,
+    ASSETS_TABLE, ASSET_CURSOR, ATTEMPT_CEILING, ATTRIBUTES_SQL, CRITICALITY_SQL, KEYS_SQL, MAX_OPEN_CONFLICTS_CEILING,
+    MAX_OPEN_KEY_CONFLICTS_CEILING, MAX_PAGES, MAX_PAGE_SIZE, MIGRATIONS,
 };
 use cmdb::types::{Row, RowFuture, TruthMap};
 use core_pg::error::PgError;
@@ -1568,5 +1568,81 @@ fn the_mac_migration_rewrites_per_tenant_keeps_losers_as_conflicts_and_checks_ne
     assert!(sql.contains("CHECK (key <> 'mac' OR value ~ '^[0-9A-F]{2}(-[0-9A-F]{2}){5}$') NOT VALID"));
     assert!(sql.find("UPDATE cmdb_identity_keys").ok_or("no update")? < sql.find("ADD CONSTRAINT").ok_or("no check")?);
     assert!(!sql.contains("UPDATE cmdb_assets") && !sql.contains("SET id"));
+    Ok(())
+}
+
+
+fn fixed_rows(rows: Vec<Row>) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'static> {
+    move |_scope, _sql, _params| -> RowFuture<'static> { Box::pin(ready(Ok(rows.clone()))) }
+}
+
+
+#[tokio::test]
+async fn declared_criticality_reads_value_and_source() -> TestResult {
+    let exec = fixed_rows(vec![vec!["high".to_owned(), "declared".to_owned()]]);
+    let found = declared_criticality(&exec, &tenant_scope("acme")?, "a1").await?;
+    assert_eq!(found, Some(("high".to_owned(), "declared".to_owned())));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn declared_criticality_is_none_without_a_row() -> TestResult {
+    let found = declared_criticality(&fixed_rows(Vec::new()), &tenant_scope("acme")?, "a1").await?;
+    assert_eq!(found, None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn declared_criticality_refuses_two_rows_and_a_short_row() -> TestResult {
+    let two = fixed_rows(vec![vec!["a".to_owned(), "b".to_owned()], vec!["c".to_owned(), "d".to_owned()]]);
+    assert!(matches!(
+        declared_criticality(&two, &tenant_scope("acme")?, "a1").await,
+        Err(StoreError::BadRow { .. })
+    ));
+    let short = fixed_rows(vec![vec!["a".to_owned()]]);
+    assert!(matches!(
+        declared_criticality(&short, &tenant_scope("acme")?, "a1").await,
+        Err(StoreError::BadRow { .. })
+    ));
+    let empty = fixed_rows(vec![Vec::new()]);
+    assert!(matches!(
+        declared_criticality(&empty, &tenant_scope("acme")?, "a1").await,
+        Err(StoreError::BadRow { .. })
+    ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn declared_criticality_passes_the_scope_the_asset_and_the_key_statement() -> TestResult {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let exec = |scope: TenantScope, sql: &'static str, params: Vec<String>| -> RowFuture<'_> {
+        lock(&seen).push((scope, sql, params));
+        Box::pin(ready(Ok(Vec::new())))
+    };
+    declared_criticality(&exec, &tenant_scope("acme")?, "a1").await?;
+    let calls = lock(&seen);
+    assert_eq!(calls.len(), 1);
+    let (scope, sql, params) = calls.first().ok_or("no call")?;
+    assert_eq!(core_pg::scope::tenant_of(scope), "acme");
+    assert_eq!(*sql, CRITICALITY_SQL);
+    assert_eq!(params, &vec!["a1".to_owned()]);
+    assert!(sql.contains("tenant = $1 AND asset = $2 AND name = 'criticality'"));
+    assert!(sql.contains("SELECT value, source"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn declared_criticality_propagates_a_store_failure() -> TestResult {
+    let failing = |_scope: TenantScope, _sql: &'static str, _params: Vec<String>| -> RowFuture<'static> {
+        Box::pin(ready(Err(PgError::ConnectTimeout { seconds: 1 })))
+    };
+    assert!(matches!(
+        declared_criticality(&failing, &tenant_scope("acme")?, "a1").await,
+        Err(StoreError::Pg(_))
+    ));
     Ok(())
 }
