@@ -11,6 +11,8 @@ use std::fs;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
 use tempfile::TempDir;
 
 
@@ -26,6 +28,12 @@ const TABLE_SIZE: u32 = 4;
 
 
 const TWO_UIDS: u32 = 2;
+
+
+const SETTLE_ATTEMPTS: u32 = 1_000;
+
+
+const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 
 
 const THREE_UIDS: u32 = 3;
@@ -158,6 +166,32 @@ fn two_allocations_get_two_distinct_uids_in_order() -> TestResult {
 }
 
 
+/// Polls `allocate` (hang guard, not a speed bound) until `settled` accepts the answer: a released lock may be held briefly by a parallel fork.
+fn allocate_settled(pool: &Pool, settled: fn(&Result<Lease, ConnectorError>) -> bool) -> Result<Lease, ConnectorError> {
+    (0..SETTLE_ATTEMPTS)
+        .find_map(|_attempt| {
+            let answer = allocate(pool);
+            if settled(&answer) {
+                Some(answer)
+            } else {
+                sleep(SETTLE_PAUSE);
+                None
+            }
+        })
+        .unwrap_or_else(|| allocate(pool))
+}
+
+
+fn is_free(answer: &Result<Lease, ConnectorError>) -> bool {
+    answer.is_ok()
+}
+
+
+fn is_not_both_busy(answer: &Result<Lease, ConnectorError>) -> bool {
+    !matches!(answer, Err(ConnectorError::PoolExhausted { busy: TWO_UIDS, .. }))
+}
+
+
 #[test]
 fn a_pool_without_a_free_uid_is_exhausted_by_name_and_a_drop_frees_one() -> TestResult {
     let environment = env(base_uid(), TWO_UIDS)?;
@@ -173,12 +207,12 @@ fn a_pool_without_a_free_uid_is_exhausted_by_name_and_a_drop_frees_one() -> Test
         })
     ));
     drop(first);
-    let kept = allocate(&pool)?;
+    let kept = allocate_settled(&pool, is_free)?;
     assert_eq!(kept.uid, base_uid());
     quarantine(&pool, base_uid() + 1, "test", "pkg", "1.0.0")?;
     drop(second);
     assert!(matches!(
-        allocate(&pool),
+        allocate_settled(&pool, is_not_both_busy),
         Err(ConnectorError::PoolExhausted {
             size: TWO_UIDS,
             busy: 1,
