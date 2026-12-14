@@ -3,8 +3,8 @@ mod common;
 
 use cmdb::model::Criticality;
 use common::types::TestResult;
+use core_auth::rbac::valid_name;
 use core_auth::types::{RoleCatalog, RoleSet};
-use remote_shell::grammar::valid_subject;
 use remote_shell::open::{
     age_of, approval_valid, check_role, decide_open, permissions_of, Access, AccessKind, Approval, Evidence, MfaProof, OpenDecision, OpenRefusal,
     OpenRequest, MAX_APPROVALS, MAX_CLOCK_SKEW_SECONDS, PERMISSION_REMOTE_DESKTOP_APPROVE, PERMISSION_REMOTE_DESKTOP_OPEN,
@@ -657,7 +657,7 @@ fn permission_names_are_distinct_and_valid_for_each_kind() -> TestResult {
     assert_ne!(shell.open, shell.approve);
     assert_ne!(desktop.open, desktop.approve);
     let names = [shell.open, shell.approve, desktop.open, desktop.approve];
-    assert!(names.iter().all(|name| valid_subject(name)));
+    assert!(names.iter().all(|name| valid_name(name)));
     assert!(names
         .iter()
         .enumerate()

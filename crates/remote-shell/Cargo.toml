@@ -15,6 +15,7 @@ core-api = { version = "0.0.0", path = "../core-api" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+getrandom = "0.4.3"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde-untagged = "0.1.9"
@@ -32,7 +33,6 @@ utoipa = { version = "5", features = ["axum_extras"] }
 agent-channel = { version = "0.0.0", path = "../agent-channel" }
 core-audit = { version = "0.0.0", path = "../core-audit" }
 ed25519-dalek = "3"
-getrandom = "0.4.3"
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 regex = "1"

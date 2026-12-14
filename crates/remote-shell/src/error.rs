@@ -111,3 +111,25 @@ pub enum SignError {
     #[error("the register refused the statement")]
     Store(#[from] StoreError),
 }
+
+
+/// Fixed texts: no field value, request id or peer byte is ever part of a refusal.
+#[derive(Debug, Error)]
+pub enum RequestError {
+    #[error("field `{field}` is outside its grammar")]
+    Invalid { field: &'static str },
+    #[error("the requester holds too many pending requests")]
+    RequesterFull,
+    #[error("the tenant holds too many pending requests")]
+    TenantFull,
+    #[error("the tenant created too many requests today")]
+    DayFull,
+    #[error("the request id is already registered")]
+    Duplicate,
+    #[error("the request is not available")]
+    NotAvailable,
+    #[error("the request id could not be drawn")]
+    Nonce(#[source] getrandom::Error),
+    #[error("the register refused the statement")]
+    Store(#[from] StoreError),
+}
