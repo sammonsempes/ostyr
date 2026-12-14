@@ -12,6 +12,8 @@ pub mod open;
 pub mod policy;
 pub mod recording;
 pub mod recording_cli;
+pub mod request;
+pub mod request_model;
 pub mod serve;
 pub mod session;
 pub mod sign;
