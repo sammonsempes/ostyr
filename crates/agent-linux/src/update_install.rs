@@ -231,13 +231,19 @@ pub fn reap_in(root: &Path, directory: &str, name: &str) -> usize {
 }
 
 
+/// The removal itself, for a caller that already holds the one-update lock.
+pub fn reap_temps_locked(root: &Path) -> usize {
+    reap_in(root, BIN_DIR, INSTALL_TEMP_NAME) + reap_in(root, PREVIOUS_DIR, PREVIOUS_TEMP_NAME)
+}
+
+
 /// At every start, under the one-update lock and whatever the marker says: both temporary files of an install are removed. A held lock is `busy`.
 pub fn reap_install_temps(state: &StateDir, root: &Path) -> Result<usize, &'static str> {
     match sub_if_present(state, UPDATE_DIR).map_err(io_word)? {
         None => Ok(0),
         Some(update) => {
             let _lock = take_update_lock(&update)?;
-            Ok(reap_in(root, BIN_DIR, INSTALL_TEMP_NAME) + reap_in(root, PREVIOUS_DIR, PREVIOUS_TEMP_NAME))
+            Ok(reap_temps_locked(root))
         }
     }
 }
