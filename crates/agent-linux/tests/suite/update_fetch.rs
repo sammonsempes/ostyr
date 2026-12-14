@@ -309,3 +309,27 @@ fn the_production_environment_carries_the_running_version_the_keys_const_and_the
     assert!(before <= read && read <= after, "{before} {read} {after}");
     Ok(())
 }
+
+
+#[test]
+fn the_production_update_carries_the_health_deadline_the_wall_clock_and_the_production_hooks() -> TestResult {
+    let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let update = agent_linux::app::production_update();
+    let read = (update.now)();
+    let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let hooks = agent_linux::update_swap::production_hooks();
+    assert!(update.orders.is_empty());
+    assert_eq!(
+        update.deadline,
+        std::time::Duration::from_secs(agent_linux::model::HEALTH_DEADLINE_SECONDS)
+    );
+    assert!(before <= read && read <= after, "{before} {read} {after}");
+    assert!(std::ptr::fn_addr_eq(update.hooks.lock, hooks.lock));
+    assert!(std::ptr::fn_addr_eq(update.hooks.write, hooks.write));
+    assert!(std::ptr::fn_addr_eq(update.hooks.open_exe, hooks.open_exe));
+    assert!(std::ptr::fn_addr_eq(update.hooks.space, hooks.space));
+    assert!(std::ptr::fn_addr_eq(update.hooks.chunk, hooks.chunk));
+    assert!(std::ptr::fn_addr_eq(update.hooks.rename, hooks.rename));
+    assert!(std::ptr::fn_addr_eq(update.hooks.sync_dir, hooks.sync_dir));
+    Ok(())
+}

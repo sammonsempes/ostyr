@@ -1,18 +1,26 @@
 //! The start side of an update, first slice: read the marker, count the start, judge the running executable against it.
 
-use crate::model::StateDir;
+use crate::blocking::on_thread;
+use crate::exec_events::now_text;
+use crate::model::{EndHandles, EndReason, StateDir, HEALTH_DEADLINE_SECONDS, MAX_PENDING_STARTS, RESTART_MARGIN_SECONDS};
 use crate::policy_change::WORD_BUSY;
 use crate::spool::append_locked;
+use crate::stop::request_end;
 use crate::types::SpoolLock;
 use crate::update_install::{abandon_pending, read_pending, take_update_lock, write_pending, PendingMarker};
-use crate::update_stage::{io_word, sub_if_present, UPDATE_DIR};
+use crate::update_rollback::{clear_marker, roll_back_update, RollbackOutcome};
+use crate::update_stage::{io_word, open_sub, sub_if_present, UPDATE_DIR};
 use crate::update_swap::{install_error, InstallHooks};
+use agent_channel::types::SpawnFn;
 use agent_command::model::MAX_PACKAGE_BYTES;
 use core_audit::ecs::ECS_VERSION;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
 
 
 pub const STATE_ABORTED: &str = "update_aborted";
@@ -103,6 +111,18 @@ pub fn check_start(state: &StateDir, root: &Path, hooks: &InstallHooks) -> Start
 }
 
 
+/// The agent update event of one state, in the shape every spooled line has.
+pub fn update_line(update: serde_json::Value, timestamp: &str) -> String {
+    json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "agent.update"},
+        "agent": {"update": update},
+    })
+    .to_string()
+}
+
+
 /// The spool line of an outcome, if it has one: `update_aborted` with the marker's version, `update_state_corrupt` with the closed word.
 pub fn start_line(outcome: &StartOutcome, timestamp: &str) -> Option<String> {
     let state = match outcome {
@@ -110,15 +130,15 @@ pub fn start_line(outcome: &StartOutcome, timestamp: &str) -> Option<String> {
         StartOutcome::Corrupt(word) => Some(json!({"state": STATE_CORRUPT, "reason": word})),
         StartOutcome::NoUpdate | StartOutcome::Busy | StartOutcome::Pending(_) => None,
     };
-    state.map(|update| {
-        json!({
-            "@timestamp": timestamp,
-            "ecs": {"version": ECS_VERSION},
-            "event": {"kind": "agent.update"},
-            "agent": {"update": update},
-        })
-        .to_string()
-    })
+    state.map(|update| update_line(update, timestamp))
+}
+
+
+/// Spools one line; a failed append is logged and never stops the agent.
+pub fn spool_line(line: &str, spool: &Path, lock: &SpoolLock) {
+    append_locked(lock, std::iter::once(Ok(line.to_owned())), spool)
+        .inspect_err(|error| tracing::error!(%error, "update line not spooled"))
+        .ok();
 }
 
 
@@ -126,9 +146,186 @@ pub fn start_line(outcome: &StartOutcome, timestamp: &str) -> Option<String> {
 pub fn announce_start(outcome: &StartOutcome, spool: &Path, lock: &SpoolLock, timestamp: &str) {
     let described = format!("{outcome:?}");
     tracing::info!(described, "update state at start");
-    start_line(outcome, timestamp).iter().for_each(|line| {
-        append_locked(lock, std::iter::once(Ok(line.clone())), spool)
-            .inspect_err(|error| tracing::error!(%error, "update start line not spooled"))
-            .ok();
-    });
+    start_line(outcome, timestamp).iter().for_each(|line| spool_line(line, spool, lock));
+}
+
+
+pub const STATE_CONFIRMED: &str = "update_confirmed";
+
+
+pub const STATE_ROLLED_BACK: &str = "update_rolled_back";
+
+
+pub const STATE_ROLLBACK_FAILED: &str = "update_rollback_failed";
+
+
+pub const STATE_ROLLBACK_IMPOSSIBLE: &str = "update_rollback_impossible";
+
+
+pub const REASON_VERSION_MISMATCH: &str = "version_mismatch";
+
+
+pub const REASON_STARTS: &str = "starts";
+
+
+pub const REASON_AGE: &str = "age";
+
+
+pub const REASON_WATCHDOG: &str = "watchdog";
+
+
+pub const SETTLE_SITE: &str = "update_settle";
+
+
+pub const SETTLE_THREAD: &str = "update-settle";
+
+
+/// What the health window decided: the new binary is confirmed, or rolled back for a named reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Confirm,
+    Rollback(&'static str),
+}
+
+
+/// How the decision ended on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Confirmed(String),
+    Corrupt(&'static str),
+    RolledBack {
+        version: String,
+        reason: &'static str,
+    },
+    Impossible {
+        version: String,
+        reason: &'static str,
+        word: &'static str,
+    },
+    Failed {
+        version: String,
+        reason: &'static str,
+        word: &'static str,
+    },
+}
+
+
+/// What the watchdog needs: the held state directory (the `update` directory is opened under it on the settling thread), the injected clock and deadline, the spool and the end handles.
+pub struct WatchEnv<'a> {
+    pub state: Arc<StateDir>,
+    pub root: PathBuf,
+    pub hooks: InstallHooks,
+    pub spool: PathBuf,
+    pub lock: SpoolLock,
+    pub healthy: &'a Notify,
+    pub deadline: Duration,
+    pub now: fn() -> u64,
+    pub version: &'static str,
+    pub end: EndHandles,
+    pub spawn: SpawnFn,
+}
+
+
+/// The reason to roll back at once, if the start already shows one: a version that is not the marker's, the cap of starts, a marker older than the window and a restart margin (a clock set back reads as age zero).
+pub fn start_verdict(marker: &PendingMarker, now: u64, running_version: &str) -> Option<&'static str> {
+    let age = now.saturating_sub(marker.created);
+    if marker.version != running_version {
+        Some(REASON_VERSION_MISMATCH)
+    } else if marker.starts >= MAX_PENDING_STARTS {
+        Some(REASON_STARTS)
+    } else if age > HEALTH_DEADLINE_SECONDS.saturating_add(RESTART_MARGIN_SECONDS) {
+        Some(REASON_AGE)
+    } else {
+        None
+    }
+}
+
+
+/// Confirmed by the channel's answered heartbeat, or rolled back when the deadline passes first.
+pub async fn wait_healthy(healthy: &Notify, deadline: Duration) -> Verdict {
+    tokio::select! {
+        biased;
+        () = healthy.notified() => Verdict::Confirm,
+        () = tokio::time::sleep(deadline) => Verdict::Rollback(REASON_WATCHDOG),
+    }
+}
+
+
+/// The marker goes, under the lock: `highest` and the new executable stay.
+pub fn confirm(hooks: &InstallHooks, update: &StateDir, marker: &PendingMarker) -> Settled {
+    take_update_lock(update)
+        .and_then(|_lock| clear_marker(update, hooks))
+        .map_or_else(Settled::Corrupt, |()| Settled::Confirmed(marker.version.clone()))
+}
+
+
+/// The verdict applied on disk.
+pub fn settle_verdict(hooks: &InstallHooks, root: &Path, update: &StateDir, marker: &PendingMarker, verdict: Verdict) -> Settled {
+    match verdict {
+        Verdict::Confirm => confirm(hooks, update, marker),
+        Verdict::Rollback(reason) => {
+            let version = marker.version.clone();
+            match roll_back_update(hooks, root, update, marker) {
+                RollbackOutcome::RolledBack => Settled::RolledBack { version, reason },
+                RollbackOutcome::Impossible(word) => Settled::Impossible { version, reason, word },
+                RollbackOutcome::Failed(word) => Settled::Failed { version, reason, word },
+            }
+        }
+    }
+}
+
+
+/// The spool line of a settled update.
+pub fn settled_line(settled: &Settled, timestamp: &str) -> String {
+    let update = match settled {
+        Settled::Confirmed(version) => json!({"state": STATE_CONFIRMED, "version": version}),
+        Settled::Corrupt(word) => json!({"state": STATE_CORRUPT, "reason": word}),
+        Settled::RolledBack { version, reason } => json!({"state": STATE_ROLLED_BACK, "version": version, "reason": reason}),
+        Settled::Impossible { version, reason, word } => {
+            json!({"state": STATE_ROLLBACK_IMPOSSIBLE, "version": version, "reason": reason, "detail": word})
+        }
+        Settled::Failed { version, reason, word } => json!({"state": STATE_ROLLBACK_FAILED, "version": version, "reason": reason, "detail": word}),
+    };
+    update_line(update, timestamp)
+}
+
+
+/// The line is spooled first; a finished rollback then ends the agent through the authorised-end path, so the unit starts the restored binary.
+pub fn finish(env: &WatchEnv<'_>, settled: &Settled) {
+    let described = format!("{settled:?}");
+    tracing::info!(described, "update settled");
+    spool_line(&settled_line(settled, &now_text()), &env.spool, &env.lock);
+    if matches!(settled, Settled::RolledBack { .. }) {
+        request_end(&env.end.reason, &env.end.requested, EndReason::Update);
+    }
+}
+
+
+/// Applies a verdict on a named thread (a rollback copies a whole executable) and finishes with its result.
+pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Verdict) {
+    let (hooks, root, state, owned) = (env.hooks, env.root.clone(), Arc::clone(&env.state), marker.clone());
+    on_thread(env.spawn, SETTLE_SITE, SETTLE_THREAD, move || {
+        open_sub(&state, UPDATE_DIR)
+            .map_err(io_word)
+            .map_or_else(Settled::Corrupt, |update| settle_verdict(&hooks, &root, &update, &owned, verdict))
+    })
+    .await
+    .inspect_err(|error| tracing::error!(%error, "update verdict not applied"))
+    .iter()
+    .for_each(|settled| finish(env, settled));
+}
+
+
+/// After the start check: a pending install is rolled back at once for a start-time reason, else the watchdog waits for the first answered heartbeat.
+pub async fn settle_start(env: &WatchEnv<'_>, outcome: &StartOutcome) {
+    match outcome {
+        StartOutcome::Pending(marker) => {
+            let verdict = match start_verdict(marker, (env.now)(), env.version) {
+                Some(reason) => Verdict::Rollback(reason),
+                None => wait_healthy(env.healthy, env.deadline).await,
+            };
+            run_verdict(env, marker, verdict).await;
+        }
+        StartOutcome::NoUpdate | StartOutcome::Busy | StartOutcome::Corrupt(_) | StartOutcome::Aborted(_) => {}
+    }
 }
