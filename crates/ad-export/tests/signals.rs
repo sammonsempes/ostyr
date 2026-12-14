@@ -110,6 +110,18 @@ fn reload_threads_after_stop() -> Result<usize, io::Error> {
 }
 
 
+fn reload_threads_after_start() -> Result<usize, io::Error> {
+    (0..MAX_POLLS).try_fold(reload_threads()?, |count, _| {
+        if count == 1 {
+            Ok(1)
+        } else {
+            thread::sleep(POLL);
+            reload_threads()
+        }
+    })
+}
+
+
 #[test]
 fn real_signals_hangup_reloads_the_settings_and_the_first_interrupt_stops_the_service() -> TestResult {
     let store = Arc::new(Mutex::new(Vec::new()));
@@ -142,7 +154,7 @@ fn real_signals_hangup_reloads_the_settings_and_the_first_interrupt_stops_the_se
         }
     });
     assert!(wait_for(&store, "the tenant snapshot was not written"), "the first round never ran");
-    assert_eq!(reload_threads()?, 1, "the reload thread runs while the service serves");
+    assert_eq!(reload_threads_after_start()?, 1, "the reload thread runs while the service serves");
     fs::write(&file, settings_text(root.path(), "sops:wrong.enc.yaml#bind.password", "acme"))?;
     raise(SIGHUP)?;
     assert!(wait_for(&store, "configuration reloaded"), "SIGHUP did not reload");
