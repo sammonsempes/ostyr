@@ -41,3 +41,25 @@ pub enum PollError {
     #[error("spool append failed")]
     Spool(#[source] io::Error),
 }
+
+
+/// Why a desktop handoff file was not written or expired: fixed texts, an `io::ErrorKind` or a Win32 code, never a field value.
+#[derive(Debug, Error)]
+pub enum HandoffError {
+    #[error("a handoff field is not in its grammar")]
+    Field,
+    #[error("the handoff directory is absent")]
+    NoDirectory,
+    #[error("a handoff file already exists")]
+    Busy,
+    #[error("the handoff entry is not a plain single-link file of an administrator")]
+    NotOurs,
+    #[error("the handoff entry refuses access (an entry marked for deletion, a junction or a directory)")]
+    Refused,
+    #[error("the handoff descriptor could not be read")]
+    Descriptor,
+    #[error("handoff input or output failed: {0:?}")]
+    Io(io::ErrorKind),
+    #[error("handoff file call failed")]
+    Update(#[source] sys_windows::types::UpdateFileError),
+}
