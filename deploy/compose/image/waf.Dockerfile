@@ -8,6 +8,7 @@ RUN chmod 0755 /out/caddy && echo "29c2ac25630999dd7c802356eb0f2c071afe6e3c74ba5
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 COPY --from=caddy-build --chown=0:0 /out/caddy /usr/bin/caddy
 COPY --chown=0:0 ostyr-waf /usr/local/bin/ostyr-waf
+COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/ostyr-healthcheck
 COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json
 COPY --chown=61183:61183 admin-state/ /var/lib/ostyr-waf-admin/
 COPY --chown=61183:61183 waf-state/ /var/lib/ostyr-waf/

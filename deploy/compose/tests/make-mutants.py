@@ -617,6 +617,86 @@ MUTANTS.update(
     }
 )
 
+HTTPS_SERVICES = {"platform": "8443", "web": "9443", "passkeyenrol": "8443"}
+HTTPS_MOUNT_LINES = {
+    "platform": "      - state:/var/lib/ostyr\n",
+    "web": "      - webstate:/var/lib/ostyr\n",
+    "passkeyenrol": "      - passkeystate:/var/lib/ostyr-passkey-enrol\n",
+}
+
+
+def https_test_line(port, server_name="platform", ca="/run/secrets/pg_ca", deadline="3000"):
+    return (
+        '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:%s", "%s", "%s", "/health", "%s"]\n' % (port, server_name, ca, deadline)
+    )
+
+
+def https_mutants(name, port):
+    marker = "\n  %s:\n" % name
+    good = https_test_line(port)
+    other_port = "9443" if port == "8443" else "8443"
+    return {
+        name + "_https_shell_form": lambda text: replace_in_whole_service(
+            text, marker, good, '      test: ["CMD-SHELL", "/usr/local/bin/ostyr-healthcheck https 127.0.0.1:%s platform /run/secrets/pg_ca /health 3000"]\n' % port
+        ),
+        name + "_https_server_name_changed": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, server_name="localhost")),
+        name + "_https_deadline_over_timeout": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, deadline="9000")),
+        name + "_https_port_changed": lambda text: replace_in_whole_service(text, marker, good, https_test_line(other_port)),
+        name + "_https_ca_is_key": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, ca="/run/secrets/api_tls_key")),
+        name + "_https_start_period_too_small": lambda text: replace_in_whole_service(text, marker, "      start_period: 120s", "      start_period: 119s"),
+        name + "_https_argument_interpolated": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, deadline="${DEADLINE}")),
+        name + "_https_adds_secret": lambda text: replace_in_whole_service(text, marker, "api_tls_cert", "api_tls_cert, nats_server_cert"),
+        name
+        + "_https_adds_mount": lambda text: replace_in_whole_service(
+            text, marker, HTTPS_MOUNT_LINES[name], HTTPS_MOUNT_LINES[name] + "      - ./secrets:/run/probe-ca:ro\n"
+        ),
+        name
+        + "_https_depended_on_healthy": lambda text: replace_in_whole_service(
+            text, "\n  certs:\n", "    depends_on:\n", "    depends_on:\n      %s:\n        condition: service_healthy\n" % name
+        ),
+    }
+
+
+for https_name, https_port in HTTPS_SERVICES.items():
+    MUTANTS.update(https_mutants(https_name, https_port))
+WAF_TEST = '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:8443", "3000"]\n'
+MUTANTS.update(
+    {
+        "https_probe_ca_is_key": lambda text: replace_in_whole_service(text, "\n  platform:\n", "/run/secrets/pg_ca\", \"/health", "/run/secrets/api_tls_key\", \"/health"),
+        "pg_ca_source_changed": lambda text: replace_once(text, "  pg_ca:\n    file: ./secrets/ca.crt\n", "  pg_ca:\n    file: ./secrets/store.key\n"),
+        "waf_probe_removed": lambda text: replace_in_whole_service(
+            text, "\n  waf:\n", "\n    healthcheck:\n" + WAF_TEST + "      interval: 30s\n      timeout: 5s\n      retries: 3\n      start_period: 120s", ""
+        ),
+        "waf_healthcheck_shell_form": lambda text: replace_in_whole_service(
+            text, "\n  waf:\n", WAF_TEST, '      test: ["CMD-SHELL", "/usr/local/bin/ostyr-healthcheck tcp 127.0.0.1:8443 3000"]\n'
+        ),
+        "relay_probe_uses_tcp": lambda text: replace_in_whole_service(
+            text, "\n  relay:\n", heartbeat_test_line("relay", 121), '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:7443", "3000"]\n'
+        ),
+        "gateway_probe_uses_tcp": lambda text: replace_in_whole_service(
+            text, "\n  gateway:\n", heartbeat_test_line("gateway", 125), '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:7444", "3000"]\n'
+        ),
+        "siem_depended_on_healthy_trailing_space": lambda text: replace_in_whole_service(
+            text, "\n  detection:\n", "    depends_on:\n", "    depends_on:\n      siem:\n        condition: service_healthy \n"
+        ),
+        "platform_depended_on_healthy_trailing_space": lambda text: replace_in_whole_service(
+            text, "\n  certs:\n", "    depends_on:\n", "    depends_on:\n      platform:\n        condition: service_healthy \n"
+        ),
+        "grc_depended_on_healthy_trailing_space": lambda text: replace_in_whole_service(
+            text, "\n  detection:\n", "    depends_on:\n", "    depends_on:\n      grc:\n        condition: service_healthy \n"
+        ),
+        "waf_probe_port_changed": lambda text: replace_in_whole_service(text, "\n  waf:\n", "127.0.0.1:8443", "127.0.0.1:9443"),
+        "waf_probe_deadline_over_timeout": lambda text: replace_in_whole_service(text, "\n  waf:\n", '"3000"]', '"9000"]'),
+        "waf_start_period_too_small": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      start_period: 120s", "      start_period: 119s"),
+        "waf_depended_on_healthy": lambda text: replace_in_whole_service(
+            text, "\n  detection:\n", "    depends_on:\n", "    depends_on:\n      waf:\n        condition: service_healthy\n"
+        ),
+        "healthcheck_argument_interpolated": lambda text: replace_in_whole_service(
+            text, "\n  waf:\n", '"tcp", "127.0.0.1:8443", "3000"]', '"tcp", "127.0.0.1:8443", "${DEADLINE:-3000}"]'
+        ),
+    }
+)
+
 
 def main():
     source, output_dir = sys.argv[1], sys.argv[2]
