@@ -63,3 +63,15 @@ pub enum HandoffError {
     #[error("handoff file call failed")]
     Update(#[source] sys_windows::types::UpdateFileError),
 }
+
+
+/// Why no user session is trusted: the same three outcomes as the Linux lookup, never a user.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("no interactive user session is active")]
+    NoSession,
+    #[error("more than one interactive user session is active")]
+    Ambiguous,
+    #[error("the session lookup is unreadable")]
+    Unreadable(#[source] sys_windows::types::ActiveSessionError),
+}
