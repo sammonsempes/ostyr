@@ -3,8 +3,8 @@ use crate::types::TestResult;
 use agent_linux::cursor::{open_state_dir, write_state_text};
 use agent_linux::error::SourceError;
 use agent_linux::model::StateDir;
-use agent_linux::update_confirm::{announce_start, check_start, digest_bounded, start_line, StartOutcome};
-use agent_linux::update_install::{render_pending, take_update_lock, write_pending, PendingMarker};
+use agent_linux::update_confirm::{announce_start, check_start, check_start_held, digest_bounded, start_line, StartOutcome};
+use agent_linux::update_install::{render_pending, take_update_lock, write_pending, PendingMarker, INSTALL_TEMP_NAME};
 use agent_linux::update_stage::{open_sub, HIGHEST_FILE, PENDING_FILE, UPDATE_DIR};
 use agent_linux::update_swap::{production_hooks, InstallHooks};
 use rustix::fs::{mknodat, FileType, Mode, CWD};
@@ -356,5 +356,54 @@ fn an_announced_outcome_is_spooled_once_and_a_failing_spool_is_only_logged() -> 
     assert_eq!(lines(&spool)?.len(), 1);
     let blocked = dir.path().join("missing").join("spool");
     announce_start(&StartOutcome::Corrupt("state_unreadable"), &blocked, &lock, "2026-12-14T00:00:00Z");
+    Ok(())
+}
+
+
+#[test]
+fn only_a_pending_install_keeps_the_start_lock_and_it_is_the_one_held() -> TestResult {
+    let _logging = scoped_logging();
+    let bare = tempdir()?;
+    let bare_state = open_state_dir(&bare.path().join("cursor"))?;
+    let (absent, absent_lock) = check_start_held(&bare_state, bare.path(), &hooks());
+    assert_eq!((absent, absent_lock.is_none()), (StartOutcome::NoUpdate, true));
+    let first = rig()?;
+    let (empty, empty_lock) = check_start_held(&first.state, first.dir.path(), &hooks());
+    assert_eq!((empty, empty_lock.is_none()), (StartOutcome::NoUpdate, true));
+    write_pending(&first.update, &marker(&running_sha(), Some("0.1.5")), write_state_text)?;
+    let (outcome, held) = check_start_held(&first.state, first.dir.path(), &hooks());
+    assert!(matches!(outcome, StartOutcome::Pending(_)));
+    assert!(held.is_some());
+    assert_eq!(take_update_lock(&first.update).err(), Some("busy"));
+    drop(held);
+    assert!(take_update_lock(&first.update).is_ok());
+    let never = rig()?;
+    write_pending(
+        &never.update,
+        &marker(&format!("{:x}", Sha256::digest(b"never installed")), None),
+        write_state_text,
+    )?;
+    let (aborted, kept) = check_start_held(&never.state, never.dir.path(), &hooks());
+    assert!(matches!(aborted, StartOutcome::Aborted(_)));
+    assert!(kept.is_none());
+    let busy = rig()?;
+    let holder = take_update_lock(&busy.update)?;
+    let (refused, refused_lock) = check_start_held(&busy.state, busy.dir.path(), &hooks());
+    assert_eq!((refused, refused_lock.is_none()), (StartOutcome::Busy, true));
+    drop(holder);
+    Ok(())
+}
+
+
+#[test]
+fn the_start_check_removes_the_install_temporary_files_under_the_lock_it_keeps() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let bin = rig.dir.path().join("usr/local/bin");
+    fs::create_dir_all(&bin)?;
+    fs::write(bin.join(INSTALL_TEMP_NAME), "half a binary")?;
+    let (outcome, held) = check_start_held(&rig.state, rig.dir.path(), &hooks());
+    assert_eq!((outcome, held.is_none()), (StartOutcome::NoUpdate, true));
+    assert!(!bin.join(INSTALL_TEMP_NAME).exists());
     Ok(())
 }

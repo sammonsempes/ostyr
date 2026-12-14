@@ -12,6 +12,7 @@ use rustix::fs::{openat, Mode, OFlags};
 use rustix::io::Errno;
 use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 
@@ -130,7 +131,14 @@ pub fn restore_previous(hooks: &InstallHooks, root: &Path, update: &StateDir, ma
 
 /// One rollback under the one-update lock; a refusal is `Failed` with the marker kept, except when there is nothing to restore.
 pub fn roll_back_update(hooks: &InstallHooks, root: &Path, update: &StateDir, marker: &PendingMarker) -> RollbackOutcome {
-    let outcome = take_update_lock(update)
+    roll_back_with_lock(hooks, root, update, marker, None)
+}
+
+
+/// `roll_back_update` under a lock already held (the start's), or one taken here when `held` is `None`.
+pub fn roll_back_with_lock(hooks: &InstallHooks, root: &Path, update: &StateDir, marker: &PendingMarker, held: Option<OwnedFd>) -> RollbackOutcome {
+    let outcome = held
+        .map_or_else(|| take_update_lock(update), Ok)
         .and_then(|_lock| restore_previous(hooks, root, update, marker))
         .and_then(|restored| match restored {
             RollbackOutcome::Impossible(word) => clear_marker(update, hooks).map(|()| RollbackOutcome::Impossible(word)),
