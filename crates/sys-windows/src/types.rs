@@ -679,6 +679,25 @@ pub enum UpdateFileError {
     Windows { operation: &'static str, code: u32 },
     #[error("{operation} failed: {kind:?}")]
     Io { operation: &'static str, kind: std::io::ErrorKind },
+    #[error("the entry already exists")]
+    Exists,
+    #[error("the entry is held open by another handle")]
+    InUse,
+    #[error("the entry does not exist")]
+    Absent,
+    #[error("the entry is already marked for deletion")]
+    DeletePending,
+    #[error("access to the entry is denied (also what a delete-pending entry answers)")]
+    AccessDenied,
+}
+
+
+/// What `GetFileInformationByHandleEx(FileStandardInfo)` says about an open handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStandard {
+    pub links: u32,
+    pub delete_pending: bool,
+    pub directory: bool,
 }
 
 

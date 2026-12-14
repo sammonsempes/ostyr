@@ -59,13 +59,13 @@ impl Drop for Running {
 }
 
 
-struct Staged {
-    directory: ProtectedDir,
+pub(crate) struct Staged {
+    pub(crate) directory: ProtectedDir,
     _cleanup: Cleanup,
 }
 
 
-fn staged(prefix: &str) -> Result<Staged, Box<dyn std::error::Error>> {
+pub(crate) fn staged(prefix: &str) -> Result<Staged, Box<dyn std::error::Error>> {
     let path = Path::new(PROGRAM_FILES).join(format!("{prefix}{}", std::process::id()));
     let cleanup = Cleanup { directory: path.clone() };
     let created = create_protected_directory(&path)?;
@@ -83,7 +83,7 @@ fn system_file(name: &str) -> PathBuf {
 }
 
 
-fn names(directory: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub(crate) fn names(directory: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut found = std::fs::read_dir(directory)?
         .map(|entry| entry.map(|item| item.file_name().to_string_lossy().into_owned()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -92,7 +92,7 @@ fn names(directory: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 }
 
 
-fn grant_users_write(path: &Path) -> TestResult {
+pub(crate) fn grant_users_write(path: &Path) -> TestResult {
     let status = Command::new("icacls").arg(path).args(["/grant", "Users:(OI)(CI)(W)"]).output()?.status;
     assert!(status.success(), "icacls failed: {status}");
     Ok(())

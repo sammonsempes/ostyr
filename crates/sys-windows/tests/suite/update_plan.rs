@@ -1,10 +1,12 @@
 use crate::types::TestResult;
 use std::path::PathBuf;
+use sys_windows::types::FileStandard;
 use sys_windows::types::{DirAclError, ServiceError, UpdateFileError};
 use sys_windows::update_plan::{
     check_entry, descriptor_refusal, directory_refusal, update_name, update_names, MAX_NAME_UNITS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     MOVE_FLAGS, ROLE_NEW,
 };
+use sys_windows::update_plan::{check_expiry_handle, create_failure, open_failure, ROLE_SECRET};
 
 
 const INVALID_PARAMETER: u32 = 87;
@@ -252,5 +254,109 @@ fn a_descriptor_failure_keeps_its_code_and_any_other_is_a_fixed_word() -> TestRe
 fn the_new_role_names_a_refused_name() -> TestResult {
     let refused = update_name(ROLE_NEW, "a\\b");
     assert!(matches!(refused, Err(UpdateFileError::BadName { role: "new", .. })), "{refused:?}");
+    Ok(())
+}
+
+
+const FILE_NOT_FOUND: u32 = 2;
+
+
+const ACCESS_DENIED: u32 = 5;
+
+
+const SHARING_VIOLATION: u32 = 32;
+
+
+const FILE_EXISTS: u32 = 80;
+
+
+const ALREADY_EXISTS: u32 = 183;
+
+
+const PLAIN: FileStandard = FileStandard {
+    links: 1,
+    delete_pending: false,
+    directory: false,
+};
+
+
+#[test]
+fn a_secret_name_with_a_nul_or_a_stream_is_refused() -> TestResult {
+    ["a\0b", "a:stream", "..", "NUL", "dot.", "", "a/b"].iter().try_for_each(|name| {
+        assert!(
+            matches!(update_name(ROLE_SECRET, name), Err(UpdateFileError::BadName { role: ROLE_SECRET, .. })),
+            "{name:?}"
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(update_name(ROLE_SECRET, "handoff.secret")?, "handoff.secret");
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_create_names_only_an_existing_entry() -> TestResult {
+    assert!(matches!(create_failure("CreateFileW", FILE_EXISTS), UpdateFileError::Exists));
+    assert!(matches!(create_failure("CreateFileW", ALREADY_EXISTS), UpdateFileError::Exists));
+    assert!(matches!(
+        create_failure("CreateFileW", ACCESS_DENIED),
+        UpdateFileError::Windows {
+            operation: "CreateFileW",
+            code: ACCESS_DENIED
+        }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_open_has_a_named_result_per_code() -> TestResult {
+    assert!(matches!(open_failure("open", FILE_NOT_FOUND), UpdateFileError::Absent));
+    assert!(matches!(open_failure("open", SHARING_VIOLATION), UpdateFileError::InUse));
+    assert!(matches!(open_failure("open", ACCESS_DENIED), UpdateFileError::AccessDenied));
+    assert!(matches!(
+        open_failure("open", INVALID_PARAMETER),
+        UpdateFileError::Windows { code: INVALID_PARAMETER, .. }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn an_opened_entry_is_a_plain_file_that_is_not_pending_deletion() -> TestResult {
+    check_expiry_handle(ARCHIVE, &PLAIN)?;
+    assert!(matches!(
+        check_expiry_handle(DIRECTORY, &PLAIN),
+        Err(UpdateFileError::NotRegularFile { role: ROLE_SECRET })
+    ));
+    assert!(matches!(
+        check_expiry_handle(REPARSE_POINT, &PLAIN),
+        Err(UpdateFileError::ReparsePoint { role: ROLE_SECRET })
+    ));
+    let folder = FileStandard { directory: true, ..PLAIN };
+    assert!(matches!(
+        check_expiry_handle(ARCHIVE, &folder),
+        Err(UpdateFileError::NotRegularFile { .. })
+    ));
+    let pending = FileStandard {
+        delete_pending: true,
+        ..PLAIN
+    };
+    assert!(matches!(check_expiry_handle(ARCHIVE, &pending), Err(UpdateFileError::DeletePending)));
+    Ok(())
+}
+
+
+#[test]
+fn the_error_texts_hold_no_path() -> TestResult {
+    let texts = [
+        UpdateFileError::Exists,
+        UpdateFileError::InUse,
+        UpdateFileError::Absent,
+        UpdateFileError::DeletePending,
+        UpdateFileError::AccessDenied,
+    ]
+    .map(|error| error.to_string());
+    assert!(texts.iter().all(|text| !text.is_empty() && !text.contains('\\')));
     Ok(())
 }
