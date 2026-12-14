@@ -1,4 +1,4 @@
-//! Usage: `rshell_request <pg.yaml> <tenant> create <requester> <kind> <asset> <ticket> <now> | consume <id> <requester> <kind> <now> | read <id>`; the live proof of the request registry.
+//! Usage: `rshell_request <pg.yaml> <tenant> create <requester> <kind> <asset> <ticket> <now> | consume <id> <requester> <kind> <now> | read <id> | pending <caller> <kind> <now>`; the live proof of the request registry.
 use agent_command::sign::os_random;
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
@@ -6,7 +6,7 @@ use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::parse_settings;
 use remote_shell::backend::pg_execute;
 use remote_shell::error::StoreError;
-use remote_shell::request::{consume_request, create_request, kind_of, read_request};
+use remote_shell::request::{consume_request, create_request, kind_of, pending_page, read_request};
 use remote_shell::request_model::NewRequest;
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use remote_shell::store_model::Statement;
@@ -19,7 +19,7 @@ use tokio_postgres::Client;
 
 
 const USAGE: &str =
-    "usage: rshell_request <pg.yaml> <tenant> create <requester> <kind> <asset> <ticket> <now> | consume <id> <requester> <kind> <now> | read <id>";
+    "usage: rshell_request <pg.yaml> <tenant> create <requester> <kind> <asset> <ticket> <now> | consume <id> <requester> <kind> <now> | read <id> | pending <caller> <kind> <now>";
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -57,6 +57,17 @@ async fn scenario(settings_file: &Path, tenant: &str, command: &[String]) -> Res
         [verb, id] if verb == "read" => {
             let found = read_request(&mut exec, &scope, id).await?;
             writeln!(out, "{found:?}")?;
+        }
+        [verb, caller, kind, now] if verb == "pending" => {
+            let chosen = kind_of(kind).ok_or("unknown kind")?;
+            let page = pending_page(&mut exec, &scope, chosen, caller, now.parse()?).await?;
+            writeln!(
+                out,
+                "pending rows={} skipped={} truncated={}",
+                page.rows.len(),
+                page.skipped,
+                page.truncated
+            )?;
         }
         _ => writeln!(out, "{USAGE}")?,
     }

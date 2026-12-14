@@ -1,7 +1,12 @@
+use crate::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use crate::approval_model::ApproverStanding;
-use crate::error::StoreError;
+use crate::error::{ApprovalError, RequestError, StoreError};
+use crate::open::Approval;
+use crate::request_model::{CreatedRequest, PendingPage};
 use crate::store_model::{ListFilter, Page, SessionRow};
 use agent_command::model::KeyClass;
+use core_api::types::SharedState;
+use core_audit::model::NewEntry;
 use core_auth::types::RoleSet;
 use core_pg::scope::TenantScope;
 use std::collections::BTreeMap;
@@ -46,3 +51,25 @@ pub type SequenceFn<'counter> = dyn FnMut(&str, KeyClass) -> Result<u64, BoxedCa
 
 /// The approver's roles read at decision time: `(tenant, approver)` to its standing; an unknown account has no roles.
 pub type RolesFn<'borrowed> = dyn Fn(&str, &str) -> ApproverStanding + Send + Sync + 'borrowed;
+
+
+pub type CreateFuture = Pin<Box<dyn Future<Output = Result<CreatedRequest, RequestError>> + Send>>;
+
+
+pub type ApproveFuture = Pin<Box<dyn Future<Output = Result<Approval, ApprovalError>> + Send>>;
+
+
+pub type PendingFuture = Pin<Box<dyn Future<Output = Result<PendingPage, RequestError>> + Send>>;
+
+
+pub type CreateFn = Arc<dyn Fn(TenantScope, NewAccess, Seconds) -> CreateFuture + Send + Sync>;
+
+
+pub type ApproveFn = Arc<dyn Fn(TenantScope, ApproveInput, Seconds) -> ApproveFuture + Send + Sync>;
+
+
+pub type PendingFn = Arc<dyn Fn(TenantScope, PendingInput, Seconds) -> PendingFuture + Send + Sync>;
+
+
+/// The process audit log, injected so a test can fail it.
+pub type AppendFn = fn(&SharedState, NewEntry) -> Result<(), BoxedCause>;

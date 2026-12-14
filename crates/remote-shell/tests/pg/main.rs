@@ -11,10 +11,14 @@ use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use rcgen::SanType;
+use remote_shell::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use remote_shell::api::{get_flow, list_flow};
 use remote_shell::api_model::ListQuery;
-use remote_shell::backend::{bound, pg_backend, pg_execute};
+use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute};
 use remote_shell::error::StoreError;
+use remote_shell::error::{ApprovalError, RequestError};
+use remote_shell::open::AccessKind;
+use remote_shell::request_model::RequestKind;
 use remote_shell::store::{LIST_AFTER_SQL, LIST_SQL, SESSION_SQL};
 use remote_shell::store_model::{Cell, ListFilter, Param, Statement};
 use std::error::Error;
@@ -415,4 +419,169 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 #[cfg(not(unix))]
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
+}
+
+
+const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
+
+
+const INT8_COUNT: usize = 4;
+
+
+const CREATE_TEXT_PARAMS: usize = 6;
+
+
+const CREATE_INT8_PARAMS: usize = 6;
+
+
+const APPROVE_TEXT_PARAMS: usize = 4;
+
+
+const REQUEST_ID_LEN: usize = 32;
+
+
+const ACCESS_STATEMENTS: usize = 3;
+
+
+fn access_handler() -> Handler {
+    Arc::new(|sql| {
+        if sql.contains("remote_shell_request_create") {
+            Reply::Typed {
+                parameters: [vec![TEXT_OID; CREATE_TEXT_PARAMS], vec![INT8_OID; CREATE_INT8_PARAMS]].concat(),
+                columns: vec![TEXT_OID],
+                rows: vec![vec![text("created")]],
+            }
+        } else if sql.contains("remote_shell_approval_record") {
+            Reply::Typed {
+                parameters: [vec![TEXT_OID; APPROVE_TEXT_PARAMS], vec![INT8_OID; INT8_COUNT]].concat(),
+                columns: vec![TEXT_OID],
+                rows: vec![vec![text(REQUEST_ID)]],
+            }
+        } else if sql.contains("FROM remote_shell_requests") {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID],
+                columns: vec![TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, TEXT_OID],
+                rows: vec![vec![
+                    text(REQUEST_ID),
+                    text("shell"),
+                    text("alice"),
+                    text("host-1"),
+                    text("INC-1"),
+                    int8_cell(OPENED),
+                    text("pending"),
+                ]],
+            }
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+fn new_access() -> NewAccess {
+    NewAccess {
+        requester: "alice".to_owned(),
+        kind: RequestKind::Shell,
+        asset: "host-1".to_owned(),
+        ticket: "INC-1".to_owned(),
+    }
+}
+
+
+fn approve_input() -> ApproveInput {
+    ApproveInput {
+        request_id: REQUEST_ID.to_owned(),
+        kind: AccessKind::Shell,
+        approver: "bob".to_owned(),
+    }
+}
+
+
+fn pending_input() -> PendingInput {
+    PendingInput {
+        kind: RequestKind::Shell,
+        caller: "bob".to_owned(),
+    }
+}
+
+
+#[tokio::test]
+async fn the_access_backend_creates_approves_and_lists_scoped_to_the_tenant_and_returns_the_permit() -> Result<(), Box<dyn Error>> {
+    let mut served = served(access_handler()).await?;
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let backend = pg_access_backend(Arc::clone(&served.engine), Arc::clone(&permits));
+    let scope = tenant_scope("acme")?;
+    let created = (backend.create)(scope.clone(), new_access(), OPENED).await?;
+    assert_eq!((created.request_id.len(), created.created_at), (REQUEST_ID_LEN, OPENED));
+    let approval = (backend.approve)(scope.clone(), approve_input(), OPENED).await?;
+    assert_eq!(
+        (approval.approver.as_str(), approval.tenant.as_str(), approval.approved_at),
+        ("bob", "acme", OPENED)
+    );
+    let page = (backend.pending)(scope, pending_input(), OPENED).await?;
+    assert_eq!((page.rows.len(), page.skipped, page.truncated), (1, 0, false));
+    assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
+    let bound: Vec<String> = drain(&mut served.fake.statements)
+        .into_iter()
+        .filter(|entry| entry.starts_with("PARAMS"))
+        .collect();
+    assert_eq!(bound.len(), ACCESS_STATEMENTS, "{bound:?}");
+    assert!(bound.iter().all(|entry| entry.starts_with("PARAMS acme|")), "{bound:?}");
+    assert!(
+        bound
+            .iter()
+            .any(|entry| entry.starts_with("PARAMS acme|shell|") && entry.contains("|bob|")),
+        "{bound:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_access_store_error_is_reduced_and_returns_the_permit() -> Result<(), Box<dyn Error>> {
+    let served = served(failing_handler(|| Reply::Error("42601"))).await?;
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let backend = pg_access_backend(Arc::clone(&served.engine), Arc::clone(&permits));
+    let scope = tenant_scope("acme")?;
+    assert!(matches!(
+        (backend.create)(scope.clone(), new_access(), OPENED).await,
+        Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert!(matches!(
+        (backend.approve)(scope.clone(), approve_input(), OPENED).await,
+        Err(ApprovalError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert!(matches!(
+        (backend.pending)(scope, pending_input(), OPENED).await,
+        Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_held_pool_is_busy_before_any_connection_and_serves_again_once_released() -> Result<(), Box<dyn Error>> {
+    let mut served = served(access_handler()).await?;
+    let permits = Arc::new(Semaphore::new(1));
+    let backend = pg_access_backend(Arc::clone(&served.engine), Arc::clone(&permits));
+    let scope = tenant_scope("acme")?;
+    let held = Arc::clone(&permits).acquire_owned().await?;
+    assert!(matches!(
+        (backend.create)(scope.clone(), new_access(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
+        (backend.approve)(scope.clone(), approve_input(), OPENED).await,
+        Err(ApprovalError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
+        (backend.pending)(scope.clone(), pending_input(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert_eq!(drain(&mut served.fake.passwords).len(), 0);
+    drop(held);
+    assert!((backend.create)(scope, new_access(), OPENED).await.is_ok());
+    assert_eq!(permits.available_permits(), 1);
+    Ok(())
 }
