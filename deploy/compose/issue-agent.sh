@@ -1,6 +1,7 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/issue-agent.sh <tenant> <agent-id> <out-dir> <relay-ipv4>      (as root, on the compose host, after init.sh)
-# Writes the agent bundle of backlog/V0.md into the new directory <out-dir> (created here, root 0700): agent.crt, agent.key, platform-ca.pem and enrol.yaml.
+# Writes the agent bundle of backlog/V0.md into the new directory <out-dir> (created here, root 0700): agent.crt, agent.key, platform-ca.pem, enrol.yaml and
+# command-keys.yaml (CP5P2: the routine public key of secrets/command-keys.yaml, read once, checked whole, and that checked text is written).
 # The leaf is signed by secrets/agent_ca.key, which is read by openssl only and never copied. Prints the out-dir, the manifest digest the endpoint installer
 # takes as its third argument, the leaf serial (lowercase hex, the form config/revoked.yaml lists) and the SHA-256 fingerprint of the leaf.
 # One agent CA serves every tenant: root or a docker-group member on this host holds the key and can enrol an agent into any tenant (named residual).
@@ -27,7 +28,14 @@ readonly OCTET_RE='^(0|[1-9][0-9]{0,2})$'
 readonly IPV4_RE='^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$'
 readonly OUT_RE='^/[A-Za-z0-9._/-]+$'
 readonly MAX_OCTET=255
-readonly BUNDLE_FILES=(agent.crt agent.key platform-ca.pem enrol.yaml)
+readonly BUNDLE_FILES=(agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml)
+readonly KEYS_NAME=command-keys.yaml
+readonly MAX_KEYS_BYTES=512
+readonly KEYS_LINE_COUNT=7
+readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
+readonly KEYS_PUBLIC_KEY_RE='^    public_key: [0-9a-f]{64}$'
+readonly KEYS_NOT_BEFORE_RE='^    not_before: ([1-9][0-9]{0,18})$'
+readonly KEYS_NOT_AFTER_RE='^    not_after: ([1-9][0-9]{0,18})$'
 created=""
 finished=0
 
@@ -103,6 +111,30 @@ readonly OUT_DIR="${OUT_PARENT%/}/$OUT_BASE"
 
 refuse_unsafe_ancestors "$COMPOSE_DIR"
 refuse_unsafe_ancestors "$OUT_PARENT"
+number_is_below() {
+    [ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ $1 < $2 ]]; }
+}
+
+check_keys_text() {
+    local text="$1" lf_only not_before not_after i
+    local -a lines fixed=('keys:' '  - id: routine-1' '    class: routine')
+    [ "${#text}" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes: rerun init.sh"
+    [ -z "$(printf '%s' "$text" | tr -d "$KEYS_ALLOWED_BYTES")" ] || fail "$KEYS_NAME holds a byte outside the allowed set: rerun init.sh"
+    lf_only="${text//[!$'\n']/}"
+    [ "${#lf_only}" -eq "$KEYS_LINE_COUNT" ] && [ "${text%$'\n'}" != "$text" ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines: rerun init.sh"
+    mapfile -t lines < <(printf '%s' "$text")
+    for i in 0 1 2; do
+        [ "${lines[i]}" = "${fixed[i]}" ] || fail "$KEYS_NAME line $((i + 1)) is not '${fixed[i]}': rerun init.sh"
+    done
+    [[ ${lines[3]} =~ $KEYS_PUBLIC_KEY_RE ]] || fail "$KEYS_NAME line 4 is not a 64 hex digit public_key: rerun init.sh"
+    [[ ${lines[4]} =~ $KEYS_NOT_BEFORE_RE ]] || fail "$KEYS_NAME line 5 is not a not_before: rerun init.sh"
+    not_before="${BASH_REMATCH[1]}"
+    [[ ${lines[5]} =~ $KEYS_NOT_AFTER_RE ]] || fail "$KEYS_NAME line 6 is not a not_after: rerun init.sh"
+    not_after="${BASH_REMATCH[1]}"
+    [ "${lines[6]}" = '    actions: [ping, collect_status]' ] || fail "$KEYS_NAME line 7 is not the scope [ping, collect_status]: rerun init.sh"
+    number_is_below "$not_before" "$not_after" || fail "$KEYS_NAME not_before is not before not_after: rerun init.sh"
+}
+
 [ -d "$SECRETS_DIR" ] && [ ! -L "$SECRETS_DIR" ] && [ "$(stat -c %u:%a "$SECRETS_DIR")" = 0:700 ] || fail "$SECRETS_DIR must be a root-owned directory, mode 0700"
 if [ ! -e "$SECRETS_DIR/agent_ca.key" ]; then
     fail "$SECRETS_DIR/agent_ca.key is missing: remove agent_ca.crt, agent.key and agent.crt from $SECRETS_DIR and rerun init.sh (agents already enrolled stop working)"
@@ -110,6 +142,11 @@ fi
 refuse_unsafe_file "$SECRETS_DIR/agent_ca.key" 600
 refuse_unsafe_file "$SECRETS_DIR/agent_ca.crt" 644
 refuse_unsafe_file "$SECRETS_DIR/ca.crt" 644
+[ -e "$SECRETS_DIR/$KEYS_NAME" ] || fail "$SECRETS_DIR/$KEYS_NAME is missing: rerun init.sh (CP5P1 makes it)"
+refuse_unsafe_file "$SECRETS_DIR/$KEYS_NAME" 644
+keys_text="$(head -c "$((MAX_KEYS_BYTES + 1))" -- "$SECRETS_DIR/$KEYS_NAME"; printf x)"
+keys_text="${keys_text%x}"
+check_keys_text "$keys_text"
 
 mkdir -m 0700 -- "$OUT_DIR" || fail "$OUT_DIR exists or cannot be created"
 created="$OUT_DIR"
@@ -144,6 +181,7 @@ readonly fingerprint
 
 cp -- "$SECRETS_DIR/ca.crt" "$OUT_DIR/platform-ca.pem"
 printf 'server: %s:%s\nserver_name: %s\ntenant: %s\nagent_id: %s\n' "$RELAY_ADDRESS" "$RELAY_PORT" "$SERVER_NAME" "$TENANT" "$AGENT_ID" >"$OUT_DIR/enrol.yaml"
+printf '%s' "$keys_text" >"$OUT_DIR/$KEYS_NAME"
 
 digest="$(cd "$OUT_DIR" && sha256sum "${BUNDLE_FILES[@]}" | sha256sum | cut -d' ' -f1)"
 readonly digest

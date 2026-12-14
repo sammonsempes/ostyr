@@ -43,10 +43,12 @@ setup() {
 bundle_is_right() {
     local out="$work/out/b1" log serial digest
     log="$("$issue" tenant-a agent_1-x "$out" 10.20.30.40)" || return 1
-    [[ "$(stat -c %a "$out")" == 700 && "$(ls -A "$out" | tr '\n' ' ')" == "agent.crt agent.key enrol.yaml platform-ca.pem " ]] || return 1
+    [[ "$(stat -c %a "$out")" == 700 && "$(ls -A "$out" | tr '\n' ' ')" == "agent.crt agent.key command-keys.yaml enrol.yaml platform-ca.pem " ]] || return 1
     [[ "$(stat -c %a:%u "$out/agent.key")" == 600:0 && "$(cat "$out/enrol.yaml")" == $'server: 10.20.30.40:7443\nserver_name: gateway\ntenant: tenant-a\nagent_id: agent_1-x' ]] || return 1
     cmp -s "$out/platform-ca.pem" "$work/secrets/ca.crt" || return 1
-    digest="$(cd "$out" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml | sha256sum | cut -d' ' -f1)"
+    digest="$(cd "$out" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml | sha256sum | cut -d' ' -f1)"
+    cmp -s "$out/command-keys.yaml" "$work/secrets/command-keys.yaml" || return 1
+    [[ "$(stat -c %a:%u "$out/command-keys.yaml")" == 600:0 ]] || return 1
     grep -qx "manifest_digest: $digest" <<<"$log" || return 1
     serial="$(openssl x509 -in "$out/agent.crt" -noout -serial)"
     serial="${serial#serial=}"
@@ -241,9 +243,56 @@ init_old_stack_message() {
     [[ "$ok" -eq 0 ]]
 }
 
+plant_keys() {
+    printf '%b\n' "$1" >"$work/secrets/command-keys.yaml"
+    chmod 0644 "$work/secrets/command-keys.yaml"
+}
+
+keys_with() {
+    local key='0000000000000000000000000000000000000000000000000000000000000000'
+    printf 'keys:\n  - id: routine-1\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
+        "${4:-$key}" "$1" "$2" "$3"
+}
+
+refuses_bad_keys() {
+    local ok=0 good needle
+    good="$(cat "$work/secrets/command-keys.yaml")"
+    refuses_keys() {
+        needle="$1"
+        plant_keys "$2"
+        refused "$needle" "$issue" t a "$work/out/bk" 10.0.0.1 || { echo "not refused: $needle" >&2; ok=1; }
+        [[ ! -e "$work/out/bk" ]] || ok=1
+    }
+    refuses_keys 'scope [ping, collect_status]' "$(keys_with 1 2 '[open_shell]')"
+    refuses_keys 'scope [ping, collect_status]' "$(keys_with 1 2 '[ping, collect_status, open_shell]')"
+    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]' '&a 0000')"
+    refuses_keys 'public_key' "$(keys_with 1 2 '[ping, collect_status]' '0000')"
+    refuses_keys 'is not a not_before' "$(keys_with 01 2 '[ping, collect_status]')"
+    refuses_keys 'not_before is not before not_after' "$(keys_with 5 5 '[ping, collect_status]')"
+    refuses_keys 'not_before is not before not_after' "$(keys_with 10 9 '[ping, collect_status]')"
+    refuses_keys 'not_before is not before not_after' "$(keys_with 9999999999999999998 9999999999999999990 '[ping, collect_status]')"
+    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]')\r"
+    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]' '0000000000000000000000000000000000000000000000000000000000000000')\t"
+    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]')\n#c"
+    refuses_keys 'LF-terminated' "$(keys_with 1 2 '[ping, collect_status]')\n"
+    printf '%s' "$(keys_with 1 2 '[ping, collect_status]')" >"$work/secrets/command-keys.yaml"
+    refused 'LF-terminated' "$issue" t a "$work/out/bk" 10.0.0.1 || { echo "not refused: no final LF" >&2; ok=1; }
+    refuses_keys 'larger than 512 bytes' "$(keys_with 1 2 '[ping, collect_status]')\n$(head -c 600 /dev/zero | tr '\0' ' ')"
+    printf '%s\n' "$good" >"$work/secrets/command-keys.yaml"
+    chmod 0600 "$work/secrets/command-keys.yaml"
+    refused 'must be a regular file owned by root, mode 644' "$issue" t a "$work/out/bk" 10.0.0.1 || ok=1
+    rm "$work/secrets/command-keys.yaml"
+    refused 'command-keys.yaml is missing: rerun init.sh' "$issue" t a "$work/out/bk" 10.0.0.1 || ok=1
+    [[ ! -e "$work/out/bk" ]] || ok=1
+    printf '%s\n' "$good" >"$work/secrets/command-keys.yaml"
+    chmod 0644 "$work/secrets/command-keys.yaml"
+    "$issue" t a "$work/out/bk-good" 10.0.0.1 >/dev/null || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
 run_checks() {
     setup
-    expect "the bundle holds exactly four files with the V0 bytes, digest, serial, profile and ledger line" bundle_is_right
+    expect "the bundle holds exactly five files with the V0 bytes, digest, serial, profile and ledger line" bundle_is_right
     expect "two issues give two different serials and two ledger lines" serials_differ
     expect "the agent CA has pathlen 0" agent_ca_is_constrained
     expect "a tenant or id with a dash, colon, slash, space, newline, 65 characters, empty or reserved is refused and creates nothing" refuses_names
@@ -255,6 +304,9 @@ run_checks() {
     expect "a missing, 0644 or hard-linked agent CA key is refused by name" refuses_missing_key
     expect "an agent CA certificate that does not match its key is named and leaves no out-dir" names_a_mismatched_ca_key
     expect "a failed issue leaves no out-dir" leaves_no_bundle_on_failure
+    rm -rf "$work"
+    setup
+    expect "a keys file with another scope, an anchor, a short key, a leading zero, a bad order, a CR, a tab, a comment, no final LF, 600 bytes, mode 0600 or absent makes no bundle" refuses_bad_keys
     rm -rf "$work"
     setup
     expect "a signing failure is named apart from a key mismatch, and a failure before the bundle is complete leaves no ledger line" leaves_no_ledger_line_on_failure
@@ -281,16 +333,21 @@ run_mutants() {
         'silent_mismatch@@an agent CA certificate that does not match its key@@fail "the agent CA certificate does not match its key"@@exit 1'
         'sign_failure_unnamed@@a signing failure is named apart@@fail "signing the agent certificate failed:@@fail "the agent CA certificate does not match its key:'
         'octet_cap@@a host name, a short@@-le "$MAX_OCTET"@@-le 999'
-        'serial_negative@@the bundle holds exactly four files@@serial_hex="1$(@@serial_hex="f$('
+        'serial_negative@@the bundle holds exactly five files@@serial_hex="1$(@@serial_hex="f$('
         'no_cleanup@@and leaves no out-dir@@rm -rf -- "$created"@@true'
         'key_mode@@a missing, 0644 or hard-linked agent CA key@@refuse_unsafe_file "$SECRETS_DIR/agent_ca.key" 600@@true'
         'ledger_unchecked@@a ledger that is a symlink@@refuse_unsafe_file "$LEDGER" 600@@true'
         'ledger_before_verify@@a signing failure is named apart@@"$OPENSSL" verify -CAfile@@printf "early\n" >>"$LEDGER"; "$OPENSSL" verify -CAfile'
-        'digest_order@@the bundle holds exactly four files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum agent.key agent.crt platform-ca.pem enrol.yaml'
-        'server_name@@the bundle holds exactly four files@@SERVER_NAME=gateway@@SERVER_NAME=platform'
-        'port@@the bundle holds exactly four files@@RELAY_PORT=7443@@RELAY_PORT=7444'
-        'eku_server@@the bundle holds exactly four files@@extendedKeyUsage=clientAuth@@extendedKeyUsage=serverAuth'
-        'ca_leaf@@the bundle holds exactly four files@@CA:FALSE@@CA:TRUE'
+        'digest_order@@the bundle holds exactly five files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum agent.key agent.crt platform-ca.pem enrol.yaml command-keys.yaml'
+        'server_name@@the bundle holds exactly five files@@SERVER_NAME=gateway@@SERVER_NAME=platform'
+        'port@@the bundle holds exactly five files@@RELAY_PORT=7443@@RELAY_PORT=7444'
+        'eku_server@@the bundle holds exactly five files@@extendedKeyUsage=clientAuth@@extendedKeyUsage=serverAuth'
+        'digest_four_files@@the bundle holds exactly five files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum "${BUNDLE_FILES[@]:0:4}"'
+        'keys_scope_unchecked@@a keys file with another scope@@[ "${lines[6]}" = '"'"'    actions: [ping, collect_status]'"'"' ] || fail@@true || fail'
+        'keys_order_unchecked@@a keys file with another scope@@number_is_below "$not_before" "$not_after" || fail@@true || fail'
+        'keys_check_dropped@@a keys file with another scope@@check_keys_text "$keys_text"@@true'
+        'keys_mode_unchecked@@a keys file with another scope@@refuse_unsafe_file "$SECRETS_DIR/$KEYS_NAME" 644@@true'
+        'ca_leaf@@the bundle holds exactly five files@@CA:FALSE@@CA:TRUE'
     )
     setup
     for entry in "${mutants[@]}"; do

@@ -55,7 +55,16 @@ readonly START_WAIT_SECONDS=3
 readonly RESTART_WAIT_ATTEMPTS=20
 readonly RESTART_POLL_SECONDS=1
 readonly OLD_BINARY_LINE="ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop"
-readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml'
+readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml, plus an optional command-keys.yaml'
+readonly BUNDLE_REQUIRED='agent.crt agent.key platform-ca.pem enrol.yaml'
+readonly KEYS_NAME=command-keys.yaml
+readonly KEYS_MARKER_NAME=command-keys.issued
+readonly MAX_KEYS_BYTES=512
+readonly KEYS_LINE_COUNT=7
+readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
+readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
+readonly MARKER_RE='^[0-9a-f]{64}$'
+HAS_KEYS=0
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
 readonly EXPECTED_SUMS='usr/lib/ostyr/ebpf/LICENSE-exec.o
 usr/lib/ostyr/ebpf/exec.o
@@ -99,18 +108,23 @@ refuse_unsafe_entries() {
 }
 
 manifest_digest() {
-    (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+    if [ -f "$1/$KEYS_NAME" ]; then
+        (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml "$KEYS_NAME") | sha256sum | cut -d' ' -f1
+    else
+        (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+    fi
 }
 
 refuse_bundle_shape() {
     local bundle="$1"
     local offender name
     [ "$(stat -c %a "$bundle")" = 700 ] || fail "bundle directory mode is $(stat -c %a "$bundle"), expected 0700"
-    offender="$(find "$bundle" -mindepth 1 ! \( -type f \( -name agent.crt -o -name agent.key -o -name platform-ca.pem -o -name enrol.yaml \) \) -print -quit)"
+    offender="$(find "$bundle" -mindepth 1 ! \( -type f \( -name agent.crt -o -name agent.key -o -name platform-ca.pem -o -name enrol.yaml -o -name "$KEYS_NAME" \) \) -print -quit)"
     [ -z "$offender" ] || fail "bundle holds $(quoted "${offender##*/}"), expected exactly $BUNDLE_EXPECTED"
-    for name in $BUNDLE_EXPECTED; do
+    for name in $BUNDLE_REQUIRED; do
         [ -f "$bundle/$name" ] || fail "bundle holds no $name, expected exactly $BUNDLE_EXPECTED"
     done
+    if [ -f "$bundle/$KEYS_NAME" ]; then HAS_KEYS=1; else HAS_KEYS=0; fi
     [ "$(stat -c %a "$bundle/agent.key")" = 600 ] || fail "bundle agent.key mode is $(stat -c %a "$bundle/agent.key"), expected 0600"
 }
 
@@ -119,6 +133,31 @@ check_enrol_shape() {
     [ "$(stat -c %s "$file")" -le "$MAX_ENROL_BYTES" ] || fail "enrol.yaml is larger than $MAX_ENROL_BYTES bytes"
     [ "$(tr -d ' -~\n' <"$file" | wc -c)" -eq 0 ] || fail "enrol.yaml holds a byte that is not printable ASCII or LF"
     [ "$(wc -l <"$file")" -eq 4 ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "enrol.yaml is not exactly 4 LF-terminated lines"
+}
+
+number_is_below() {
+    [ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ $1 < $2 ]]; }
+}
+
+check_bundle_keys() {
+    local file="$1"
+    local i
+    local -a lines
+    local -a fixed=('keys:' '  - id: routine-1' '    class: routine')
+    [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes"
+    [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$KEYS_NAME holds a byte outside the allowed set"
+    [ "$(wc -l <"$file")" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
+    mapfile -t lines <"$file"
+    for i in 0 1 2; do
+        [ "${lines[i]}" = "${fixed[i]}" ] || fail "$KEYS_NAME line $((i + 1)) is not '${fixed[i]}'"
+    done
+    [[ ${lines[3]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$KEYS_NAME line 4 is not a 64 hex digit public_key"
+    [[ ${lines[4]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line 5 is not a not_before"
+    KEYS_NOT_BEFORE="${BASH_REMATCH[1]}"
+    [[ ${lines[5]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line 6 is not a not_after"
+    KEYS_NOT_AFTER="${BASH_REMATCH[1]}"
+    [ "${lines[6]}" = '    actions: [ping, collect_status]' ] || fail "$KEYS_NAME line 7 is not the scope [ping, collect_status]"
+    number_is_below "$KEYS_NOT_BEFORE" "$KEYS_NOT_AFTER" || fail "$KEYS_NAME not_before is not before not_after"
 }
 
 check_server() {
@@ -279,6 +318,15 @@ check_keys_file() {
     fi
 }
 
+check_marker() {
+    local path="$1"
+    check_keys_file "$path"
+    if [ -e "$path" ]; then
+        { [ "$(stat -c %s "$path")" -eq 65 ] && [[ "$(head -n 1 "$path")" =~ $MARKER_RE ]] && [ "$(wc -l <"$path")" -eq 1 ]; } ||
+            fail "$(quoted "$path") is not a 64 hex digit digest and one LF"
+    fi
+}
+
 check_destinations() {
     local directory unit_directory
     for directory in "$DEST/etc" "$DEST/var/lib"; do
@@ -291,7 +339,8 @@ check_destinations() {
     if [ -e "$DEST$CONFIG_DIR/shell.yaml" ] || [ -L "$DEST$CONFIG_DIR/shell.yaml" ]; then
         fail "a shell.yaml from an earlier install is present: remove it or keep it deliberately"
     fi
-    check_keys_file "$DEST$CONFIG_DIR/command-keys.yaml"
+    check_keys_file "$DEST$CONFIG_DIR/$KEYS_NAME"
+    check_marker "$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
     for unit_directory in "${OTHER_UNIT_DIRS[@]}"; do
         if [ -e "$DEST$unit_directory/$LAB_UNIT_NAME" ] || [ -L "$DEST$unit_directory/$LAB_UNIT_NAME" ]; then
             fail "another agent unit is installed"
@@ -364,6 +413,26 @@ place_file() {
     fi
 }
 
+keys_may_be_replaced() {
+    local keys="$1" marker="$2"
+    local installed_digest
+    installed_digest="$(sha256sum <"$keys" | cut -d' ' -f1)"
+    [ "$installed_digest" = "$(printf 'keys: []\n' | sha256sum | cut -d' ' -f1)" ] ||
+        { [ -e "$marker" ] && [ "$installed_digest" = "$(head -n 1 "$marker")" ]; }
+}
+
+place_keys() {
+    local keys="$DEST$CONFIG_DIR/$KEYS_NAME" marker="$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
+    local present=1
+    if [ ! -e "$keys" ] && [ ! -L "$keys" ]; then present=0; fi
+    if [ "$present" -eq 0 ] || { [ "$HAS_KEYS" -eq 1 ] && keys_may_be_replaced "$keys" "$marker"; }; then
+        place_file "$BUNDLE_COPY/render/$KEYS_NAME" "$keys" 644
+        if [ "$HAS_KEYS" -eq 1 ]; then place_file "$BUNDLE_COPY/render/$KEYS_MARKER_NAME" "$marker" 644; fi
+    elif ! cmp -s "$BUNDLE_COPY/render/$KEYS_NAME" "$keys"; then
+        echo "agent-linux-install: warning: $(quoted "$keys") holds keys this bundle did not issue, it was kept" >&2
+    fi
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ ! -L "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is a symbolic link"
 [ -d "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is not a directory"
@@ -400,12 +469,18 @@ if [ -n "$BUNDLE_ARG" ]; then
     refuse_unsafe_entries "$BUNDLE_COPY"
     refuse_bundle_shape "$BUNDLE_COPY"
     [ "$(manifest_digest "$BUNDLE_COPY")" = "$DIGEST_ARG" ] || fail "the bundle does not match the digest given"
+    if [ "$HAS_KEYS" -eq 1 ]; then check_bundle_keys "$BUNDLE_COPY/$KEYS_NAME"; fi
     check_enrol "$BUNDLE_COPY"
     check_credentials "$BUNDLE_COPY" "$ENROL_TENANT" "$ENROL_AGENT_ID"
     check_destinations
     mkdir "$BUNDLE_COPY/render"
     render_agent_yaml >"$BUNDLE_COPY/render/agent.yaml"
-    printf 'keys: []\n' >"$BUNDLE_COPY/render/command-keys.yaml"
+    if [ "$HAS_KEYS" -eq 1 ]; then
+        cat "$BUNDLE_COPY/$KEYS_NAME" >"$BUNDLE_COPY/render/$KEYS_NAME"
+        sha256sum <"$BUNDLE_COPY/$KEYS_NAME" | cut -d' ' -f1 >"$BUNDLE_COPY/render/$KEYS_MARKER_NAME"
+    else
+        printf 'keys: []\n' >"$BUNDLE_COPY/render/$KEYS_NAME"
+    fi
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
     if service_managed && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
@@ -439,9 +514,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     place_file "$BUNDLE_COPY/agent.crt" "$DEST$CONFIG_DIR/agent.crt" 644
     place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644
     place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
-    if [ ! -e "$DEST$CONFIG_DIR/command-keys.yaml" ] && [ ! -L "$DEST$CONFIG_DIR/command-keys.yaml" ]; then
-        place_file "$BUNDLE_COPY/render/command-keys.yaml" "$DEST$CONFIG_DIR/command-keys.yaml" 644
-    fi
+    place_keys
     place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
     place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
     stat -c '%n %U:%G %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/agent.key" "$DEST$CONFIG_DIR/agent.crt" "$DEST$CONFIG_DIR/agent.yaml" \

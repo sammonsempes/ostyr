@@ -36,6 +36,10 @@ readonly GOOD="$HARNESS/bundle-good"
 readonly TENANT=acme
 readonly AGENT=host-1
 readonly SERVER=10.20.30.40:7443
+readonly KEY_ONE=1111111111111111111111111111111111111111111111111111111111111111
+readonly KEY_TWO=2222222222222222222222222222222222222222222222222222222222222222
+readonly GOOD5="$HARNESS/bundle-good5"
+readonly MARKER_NAME=command-keys.issued
 
 make_pki() {
     mkdir -p "$PKI"
@@ -115,7 +119,22 @@ make_bundle() {
 }
 
 digest_of() {
-    (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+    if [ -f "$1/command-keys.yaml" ]; then
+        (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml) | sha256sum | cut -d' ' -f1
+    else
+        (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+    fi
+}
+
+keys_text() {
+    printf 'keys:\n  - id: routine-1\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
+        "${1:-$KEY_ONE}" "${2:-1700000000}" "${3:-1800000000}" "${4:-[ping, collect_status]}"
+}
+
+make_bundle_keys() {
+    make_bundle "$1"
+    keys_text "${@:2}" >"$1/command-keys.yaml"
+    chmod 0644 "$1/command-keys.yaml"
 }
 
 make_stage() {
@@ -700,6 +719,140 @@ provisioned_keys_survive() {
     run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && [ "$(cat "$ROOT/etc/ostyr/command-keys.yaml")" = 'keys: [provisioned]' ]
 }
 
+keys5_mutant() {
+    local name="$1" needle="$2"
+    shift 2
+    make_bundle_keys "$HARNESS/k-$name" "$@"
+    refused_bundle "$needle" "$HARNESS/k-$name"
+}
+
+keys5_raw_mutant() {
+    local name="$1" needle="$2" text="$3"
+    make_bundle "$HARNESS/k-$name"
+    printf '%b' "$text" >"$HARNESS/k-$name/command-keys.yaml"
+    chmod 0644 "$HARNESS/k-$name/command-keys.yaml"
+    refused_bundle "$needle" "$HARNESS/k-$name"
+}
+
+install5() {
+    run_install "$GOOD5" "$(digest_of "$GOOD5")" >"$HARNESS/last.out" 2>&1
+}
+
+installed_keys_are() {
+    local expected="$1"
+    [ "$(cat "$ROOT/etc/ostyr/command-keys.yaml")" = "$expected" ]
+}
+
+marker_is_digest_of() {
+    [ "$(cat "$ROOT/etc/ostyr/$MARKER_NAME")" = "$(printf '%s\n' "$1" | sha256sum | cut -d' ' -f1)" ]
+}
+
+five_file_bundle_installs() {
+    fresh_root
+    install5 && cmp -s "$GOOD5/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" && [ "$(stat -c '%U:%G %a' "$ROOT/etc/ostyr/command-keys.yaml")" = 'root:root 644' ] &&
+        [ "$(cat "$ROOT/etc/ostyr/$MARKER_NAME")" = "$(sha256sum <"$GOOD5/command-keys.yaml" | cut -d' ' -f1)" ] &&
+        [ "$(stat -c '%U:%G %a' "$ROOT/etc/ostyr/$MARKER_NAME")" = 'root:root 644' ]
+}
+
+five_file_rerun_changes_nothing() {
+    local before after
+    fresh_root
+    install5 || return 1
+    before="$(stat -c '%i %Y %n' "$ROOT/etc/ostyr/command-keys.yaml" "$ROOT/etc/ostyr/$MARKER_NAME"; cat "$ROOT/etc/ostyr/$MARKER_NAME")"
+    sleep 1
+    install5 || return 1
+    after="$(stat -c '%i %Y %n' "$ROOT/etc/ostyr/command-keys.yaml" "$ROOT/etc/ostyr/$MARKER_NAME"; cat "$ROOT/etc/ostyr/$MARKER_NAME")"
+    [ "$before" = "$after" ]
+}
+
+four_then_five_replaces() {
+    install_good || return 1
+    installed_keys_are 'keys: []' && [ ! -e "$ROOT/etc/ostyr/$MARKER_NAME" ] && install5 && cmp -s "$GOOD5/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" &&
+        [ -e "$ROOT/etc/ostyr/$MARKER_NAME" ]
+}
+
+rotation_replaces_a_bundle_issued_file() {
+    fresh_root
+    install5 || return 1
+    make_bundle_keys "$HARNESS/bundle-rot" "$KEY_TWO"
+    run_install "$HARNESS/bundle-rot" "$(digest_of "$HARNESS/bundle-rot")" >"$HARNESS/last.out" 2>&1 && cmp -s "$HARNESS/bundle-rot/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" &&
+        [ "$(cat "$ROOT/etc/ostyr/$MARKER_NAME")" = "$(sha256sum <"$HARNESS/bundle-rot/command-keys.yaml" | cut -d' ' -f1)" ]
+}
+
+hand_provisioned_file_is_kept() {
+    local text="$1"
+    install_good || return 1
+    printf '%b' "$text" >"$ROOT/etc/ostyr/command-keys.yaml"
+    install5 && [ "$(cat "$ROOT/etc/ostyr/command-keys.yaml")" = "$(printf '%b' "$text")" ] && grep -Fq 'warning' "$HARNESS/last.out" && grep -Fq 'command-keys.yaml' "$HARNESS/last.out" &&
+        ! grep -Fq "$KEY_ONE" "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr/$MARKER_NAME" ]
+}
+
+hand_provisioned_cp5p1_shape_is_kept() {
+    install_good || return 1
+    keys_text "$KEY_TWO" >"$ROOT/etc/ostyr/command-keys.yaml"
+    install5 && cmp -s <(keys_text "$KEY_TWO") "$ROOT/etc/ostyr/command-keys.yaml" && grep -Fq 'warning' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr/$MARKER_NAME" ]
+}
+
+edited_issued_file_is_kept() {
+    fresh_root
+    install5 || return 1
+    keys_text "$KEY_TWO" >"$ROOT/etc/ostyr/command-keys.yaml"
+    make_bundle_keys "$HARNESS/bundle-rot" "$KEY_TWO" 1700000001
+    run_install "$HARNESS/bundle-rot" "$(digest_of "$HARNESS/bundle-rot")" >"$HARNESS/last.out" 2>&1 && cmp -s <(keys_text "$KEY_TWO") "$ROOT/etc/ostyr/command-keys.yaml" &&
+        grep -Fq 'warning' "$HARNESS/last.out"
+}
+
+four_file_never_replaces_an_issued_file() {
+    fresh_root
+    install5 || return 1
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && cmp -s "$GOOD5/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" && grep -Fq 'warning' "$HARNESS/last.out"
+}
+
+marker_planted_refused() {
+    local plant="$1"
+    fresh_root
+    install5 || return 1
+    "$plant" "$ROOT/etc/ostyr/$MARKER_NAME"
+    make_bundle_keys "$HARNESS/bundle-rot" "$KEY_TWO"
+    ! run_install "$HARNESS/bundle-rot" "$(digest_of "$HARNESS/bundle-rot")" >"$HARNESS/last.out" 2>&1 && grep -Fq "$MARKER_NAME" "$HARNESS/last.out" &&
+        cmp -s "$GOOD5/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml"
+}
+
+plant_marker_garbage() { printf 'not a digest\n' >"$1"; }
+plant_marker_symlink() { local target; target="$(cat "$1")"; rm "$1"; printf '%s\n' "$target" >"$HARNESS/marker-target"; ln -s "$HARNESS/marker-target" "$1"; }
+plant_marker_group_write() { chmod 0664 "$1"; }
+plant_marker_no_lf() { printf '%s' "$(cat "$1")" >"$1"; }
+
+five_file_without_keys_fails_digest() {
+    local digest
+    digest="$(digest_of "$GOOD5")"
+    rm -rf "$HARNESS/k-removed"
+    cp -a "$GOOD5" "$HARNESS/k-removed"
+    rm "$HARNESS/k-removed/command-keys.yaml"
+    fresh_root
+    ! run_install "$HARNESS/k-removed" "$digest" >"$HARNESS/last.out" 2>&1 && grep -Fq 'the bundle does not match the digest given' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+five_file_swapped_keys_fail_digest() {
+    local digest
+    digest="$(digest_of "$GOOD5")"
+    rm -rf "$HARNESS/k-swapped"
+    cp -a "$GOOD5" "$HARNESS/k-swapped"
+    keys_text "$KEY_TWO" >"$HARNESS/k-swapped/command-keys.yaml"
+    fresh_root
+    ! run_install "$HARNESS/k-swapped" "$digest" >"$HARNESS/last.out" 2>&1 && grep -Fq 'the bundle does not match the digest given' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+five_file_digest_over_four_files_fails() {
+    local digest
+    digest="$(cd "$GOOD5" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml | sha256sum | cut -d' ' -f1)"
+    fresh_root
+    ! run_install "$GOOD5" "$digest" >"$HARNESS/last.out" 2>&1 && grep -Fq 'the bundle does not match the digest given' "$HARNESS/last.out"
+}
+
+plant_sixth_on_five() { plant_sixth "$1"; keys_text >"$1/command-keys.yaml"; }
+plant_sixth() { : >"$1/notes.txt"; chmod 0644 "$1/notes.txt"; }
+
 tolerance_line_absent() {
     ! grep -Fq '|| echo' "$FILE_INSTALL"
 }
@@ -709,6 +862,7 @@ make_certificates
 make_second_pki
 make_stage
 make_bundle "$GOOD"
+make_bundle_keys "$GOOD5"
 plant_evil_tools
 
 expect "install.sh passes shellcheck" shellcheck -x -S warning "$FILE_INSTALL"
@@ -830,6 +984,40 @@ expect "a platform-ca.pem that is not a CA is refused by name" mutant not_ca 'pl
 expect "a platform-ca.pem with two certificates is refused by name" mutant two_cas 'platform-ca.pem is not a CA certificate' plant_two_cas
 expect "the stop tolerance line is gone" tolerance_line_absent
 expect "provisioned command keys survive a rerun" provisioned_keys_survive
+expect "a five-file bundle installs its keys file and the marker, root 0644" five_file_bundle_installs
+expect "a rerun with the same five-file bundle changes no file and leaves the marker unchanged" five_file_rerun_changes_nothing
+expect "a five-file bundle replaces the keys: [] a four-file install wrote and writes the marker" four_then_five_replaces
+expect "a rotated five-file bundle replaces the file the marker names" rotation_replaces_a_bundle_issued_file
+expect "a hand-provisioned file is kept with a named warning" hand_provisioned_file_is_kept 'keys: [provisioned]\n'
+expect "a hand-provisioned file in exactly the CP5P1 shape and no marker is kept" hand_provisioned_cp5p1_shape_is_kept
+expect "a bundle-issued file edited by hand (marker mismatch) is kept with a warning" edited_issued_file_is_kept
+expect "a four-file bundle never replaces a marker-matching file" four_file_never_replaces_an_issued_file
+expect "a garbage marker is refused by name before any write" marker_planted_refused plant_marker_garbage
+expect "a symlinked marker is refused by name before any write" marker_planted_refused plant_marker_symlink
+expect "a group-writable marker is refused by name before any write" marker_planted_refused plant_marker_group_write
+expect "a marker without its LF is refused by name before any write" marker_planted_refused plant_marker_no_lf
+expect "a five-file bundle with its keys file removed fails the digest" five_file_without_keys_fails_digest
+expect "a five-file bundle with another valid keys file fails the digest" five_file_swapped_keys_fail_digest
+expect "a digest computed over four files fails a five-file bundle" five_file_digest_over_four_files_fails
+expect "a sixth file beside the keys file is refused by name" mutant sixth_file 'bundle holds notes.txt, expected exactly' plant_sixth_on_five
+expect "keys scope [open_shell] is refused by name" keys5_mutant open_shell 'command-keys.yaml line 7 is not the scope' "$KEY_ONE" 1700000000 1800000000 '[open_shell]'
+expect "keys scope with a third action is refused by name" keys5_mutant three_actions 'command-keys.yaml line 7 is not the scope' "$KEY_ONE" 1700000000 1800000000 '[ping, collect_status, stop]'
+expect "a YAML anchor on the key is refused by name" keys5_mutant anchor 'command-keys.yaml holds a byte outside the allowed set' '&a 1111'
+expect "a YAML tag on the key is refused by name" keys5_mutant tag 'command-keys.yaml holds a byte outside the allowed set' '!!str 1111'
+expect "a short public key is refused by name" keys5_mutant short_key 'command-keys.yaml line 4 is not a 64 hex digit public_key' 1111
+expect "an upper-case public key is refused by name" keys5_mutant upper_key 'command-keys.yaml holds a byte outside the allowed set' "$(printf 'A%.0s' $(seq 64))"
+expect "a leading-zero not_before is refused by name" keys5_mutant zero_before 'command-keys.yaml line 5 is not a not_before' "$KEY_ONE" 01700000000
+expect "a 20-digit not_after is refused by name" keys5_mutant long_after 'command-keys.yaml line 6 is not a not_after' "$KEY_ONE" 1700000000 18000000000000000000
+expect "not_before equal to not_after is refused by name" keys5_mutant equal_times 'command-keys.yaml not_before is not before not_after' "$KEY_ONE" 1700000000 1700000000
+expect "not_before after not_after is refused by name" keys5_mutant reversed_times 'command-keys.yaml not_before is not before not_after' "$KEY_ONE" 1800000000 1700000000
+expect "a 19-digit not_before above not_after is refused by name" keys5_mutant wide_times 'command-keys.yaml not_before is not before not_after' "$KEY_ONE" 9999999999999999998 9999999999999999990
+expect "a CR in the keys file is refused by name" keys5_raw_mutant cr 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\r/')"
+expect "a tab in the keys file is refused by name" keys5_raw_mutant tab 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\t/')"
+expect "a comment in the keys file is refused by name" keys5_raw_mutant comment 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys: # c/')"
+expect "a keys file without its last LF is refused by name" keys5_raw_mutant no_lf 'command-keys.yaml is not exactly 7 LF-terminated lines' "$(keys_text | head -c -1)"
+expect "a keys file with an eighth line is refused by name" keys5_raw_mutant eight_lines 'command-keys.yaml is not exactly 7 LF-terminated lines' "$(keys_text)\n\n"
+expect "a keys file over 512 bytes is refused by name" keys5_raw_mutant big 'command-keys.yaml is larger than 512 bytes' "$(keys_text)$(head -c 600 /dev/zero | tr '\0' ' ')"
+expect "a keys file with another id is refused by name" keys5_raw_mutant other_id 'command-keys.yaml line 2 is not' "$(keys_text | sed 's/routine-1/routine-2/')\n"
 expect "RefuseManualStop yes and no flag: no stop, the fixed line, exit 0, files staged" running_yes_no_flag
 expect "RefuseManualStop no: stop is called, no kill" running_no_stops
 expect "RefuseManualStop no and a failing stop is fatal, nothing replaced" running_no_stop_fails
