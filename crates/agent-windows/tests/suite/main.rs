@@ -28,6 +28,8 @@ mod settings;
 #[path = "../common/types.rs"]
 mod types;
 mod units;
+#[cfg(unix)]
+mod update_install;
 mod winget;
 mod winget_find;
 #[cfg(unix)]

@@ -59,9 +59,6 @@ pub const ROLLED_BACK_FILE: &str = "rolled_back";
 pub const PENDING_FILE: &str = "pending";
 
 
-pub const STALE_NEW_FILE: &str = ".ostyr-agent-windows.new";
-
-
 pub const STAGED_EXTENSION: &str = ".exe";
 
 
@@ -656,13 +653,12 @@ pub fn entries_if_present(directory: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 
-/// Empties the stage directory and a stale `.new` file when no marker exists; the count removed.
+/// Empties the stage directory when no marker exists; the count removed.
 pub fn reap_stage(state_dir: &Path) -> io::Result<usize> {
     let update = state_dir.join(UPDATE_DIR);
     if !entry_exists(&update)? || entry_exists(&update.join(PENDING_FILE))? {
         Ok(0)
     } else {
-        remove_if_present(&update.join(STALE_NEW_FILE))?;
         let names = entries_if_present(&update.join(STAGE_DIR))?;
         names.iter().try_for_each(remove_file)?;
         Ok(names.len())

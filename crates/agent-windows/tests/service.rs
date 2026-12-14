@@ -188,6 +188,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         build_runtime: new_runtime,
         spawn_bridge: spawn_bridge_thread,
         session: idle_session(),
+        location: || Ok(()),
     }
 }
 
@@ -409,6 +410,9 @@ fn the_start_is_refused_in_order_before_the_log_is_opened() -> TestResult {
     ];
     let refused = prepare(&missing, &config(1, instantly)).err().ok_or("accepted")?;
     assert!(matches!(refused, ServeError::Start(StartError::StateDir(_))));
+    let mut misplaced = config(1, instantly);
+    misplaced.location = || Err(ServeError::UnexpectedLocation);
+    assert!(matches!(prepare(&missing, &misplaced), Err(ServeError::UnexpectedLocation)));
     let mut broken = config(1, instantly);
     broken.install_log = a_refused_log;
     assert!(matches!(prepare(&arguments(&made), &broken), Err(ServeError::LogRefused(_))));

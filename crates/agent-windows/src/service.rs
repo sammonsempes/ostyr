@@ -1,6 +1,7 @@
 //! The service mode: the bridge from the Service Control Manager's stop to the rounds, the stop budget and the exit code.
 
 use crate::agent_log::{install_agent_log, LogGauge, MAX_LOG_BYTES};
+use crate::install::PROGRAM_PATH;
 use crate::model::LOCK_ATTEMPTS;
 use crate::run::run_process;
 use crate::serve::{
@@ -8,7 +9,8 @@ use crate::serve::{
     MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
-use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, Pace, RunFn, SpawnBridgeFn};
+use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn};
+use crate::update_install::location_matches;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
@@ -98,6 +100,7 @@ pub struct ServiceConfig {
     pub build_runtime: BuildRuntimeFn,
     pub spawn_bridge: SpawnBridgeFn,
     pub session: SessionConfig,
+    pub location: LocationFn,
 }
 
 
@@ -122,7 +125,25 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
         max_cycles: MAX_ROUNDS,
         cycles: boxed_cycles,
     },
+    location: service_location,
 };
+
+
+/// The service runs only from the installed program path (the text `GetModuleFileNameW` gives), else `unexpected_location`.
+pub fn service_location() -> Result<(), ServeError> {
+    check_location(std::env::current_exe(), PROGRAM_PATH)
+}
+
+
+/// The path text of the running executable must be the program path.
+pub fn check_location(executable: std::io::Result<PathBuf>, expected: &str) -> Result<(), ServeError> {
+    let path = executable.map_err(ServeError::Program)?;
+    if location_matches(&path, expected) {
+        Ok(())
+    } else {
+        Err(ServeError::UnexpectedLocation)
+    }
+}
 
 
 pub fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -209,6 +230,7 @@ pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared,
         Mode::Service { state_dir, spool } => Ok((state_dir, spool)),
         Mode::Console { .. } | Mode::Install | Mode::Isolation { .. } => Err(ServeError::Usage),
     }?;
+    (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
     let gauge = (config.install_log)(&judged, config.judge, MAX_LOG_BYTES)?;
     Ok(Prepared {
