@@ -4,7 +4,7 @@ use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::model::{
     CommandSpec, Cursor, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LinuxFile, MetricsSettings, OsquerySettings,
-    Package, PackageList, PackageSkip, PackagesSettings, Paths, SensorSettings, SourceSettings, StateDir, UpdateSettings,
+    Package, PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, SensorSettings, SourceSettings, StateDir, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -152,6 +152,18 @@ pub type StampFn = fn() -> String;
 
 
 pub type UpdateRunFn = fn(CommandSpec, Duration) -> UpdateFuture;
+
+
+/// What a consent prompt run ended with: its exit code (`None` for a death by signal) and what it printed.
+pub type PromptFuture = Pin<Box<dyn Future<Output = Result<PromptReply, SensorError>> + Send>>;
+
+
+/// Runs one prompt command under a deadline and returns its exit code; a test double injects a canned answer.
+pub type PromptRunFn = fn(CommandSpec, Duration) -> PromptFuture;
+
+
+/// Fills the buffer from a random source and returns how many bytes it filled; a test double injects a fixed or a failing draw.
+pub type DrawFn = fn(&mut [u8]) -> std::io::Result<usize>;
 
 
 /// What an update run found: the inventory, or why it found nothing.
