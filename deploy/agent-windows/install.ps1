@@ -1,0 +1,482 @@
+param(
+    [string]$Stage = '',
+    [string]$Enrol = '',
+    [string]$BundleDigest = '',
+    [string]$StageDigest = ''
+)
+$env:Path = 'C:\Windows\System32;C:\Windows'
+$env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
+$ExecutionContext.SessionState.Path.SetLocation('C:\Windows\System32')
+Microsoft.PowerShell.Core\Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+
+# Usage: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <path>\install.ps1
+#        -Stage <dir> -Enrol <dir> -BundleDigest <64 hex> -StageDigest <64 hex>      (elevated; W14A2, the install path only)
+# The first statements above only assign and call methods: no command name is resolved before PATH, PSModulePath and the location are fixed.
+# Every cmdlet below is module-qualified; every native call checks $LASTEXITCODE. Key bytes only pass through .NET calls: never a cmdlet parameter,
+# a pipeline or an argument vector. Paths printed come from constants. The script, its directory and every ancestor must be writable by SYSTEM and
+# Administrators only.
+
+$SYSTEM_SID = 'S-1-5-18'
+$ADMINISTRATORS_SID = 'S-1-5-32-544'
+$TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$TRUSTED_SIDS = @($SYSTEM_SID, $ADMINISTRATORS_SID, $TRUSTED_INSTALLER_SID)
+$OWN_WRITE_MASK = 0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2
+$ANCESTOR_WRITE_MASK = 0x10000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x40
+$INHERIT_ONLY = 2
+$FILE_SDDL = 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+$FILE_READBACK = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+$DIRECTORY_SDDL = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$DIRECTORY_READBACK = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$PROGRAM_PATH = 'C:\Program Files\Ostyr\ostyr-agent-windows.exe'
+$DATA_DIRECTORY = 'C:\ProgramData\Ostyr'
+$STATE_DIRECTORY = 'C:\ProgramData\Ostyr\state'
+$SPOOL_DIRECTORY = 'C:\ProgramData\Ostyr\spool'
+$SPOOL_FILE = 'C:\ProgramData\Ostyr\spool\spool'
+$SC_PATH = 'C:\Windows\System32\sc.exe'
+$SERVICE_NAME = 'OstyrAgent'
+$EXE_NAME = 'ostyr-agent-windows.exe'
+$SUMS_NAME = 'SHA256SUMS'
+$BUNDLE_NAMES = @('agent.crt', 'agent.key', 'platform-ca.pem', 'enrol.yaml')
+$MAX_EXECUTABLE_BYTES = 67108864
+$MAX_SUMS_BYTES = 4096
+$MAX_ENROL_BYTES = 1024
+$MAX_PEM_BYTES = 65536
+$MAX_DNS_BYTES = 253
+$MAX_OCTET = 255
+$MAX_PORT = 65535
+$CHUNK_BYTES = 65536
+$AGENT_YAML_LINES = 13
+$START_ATTEMPTS = 30
+$START_DELAY_MILLIS = 1000
+$HEX_RE = '\A[0-9a-f]{64}\z'
+$PATH_RE = '\A[A-Za-z]:\\[A-Za-z0-9 _.()+,;=@~\\-]+\z'
+$SUMS_RE = '\A([0-9a-f]{64})  ostyr-agent-windows\.exe\n\z'
+$INSTALL_LINE_RE = '\Ainstalled C:\\Program Files\\Ostyr\\ostyr-agent-windows\.exe \((created|reused)\) sha256 ([0-9a-f]{64})\z'
+$IPV4_PORT_RE = '\A(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})\z'
+$DNS_RE = '\A[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z'
+$NUMERIC_TAIL_RE = '(\A|\.)[0-9]+\z'
+$NAME_RE = '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z'
+$ENROL_KEYS = @('server', 'server_name', 'tenant', 'agent_id')
+
+$script:Success = $false
+$script:StagingDirectory = ''
+$script:Placed = [System.Collections.ArrayList]::new()
+$script:Content = @{}
+$script:Parsed = @{}
+
+
+function Stop-Install([string]$Message) {
+    throw [System.InvalidOperationException]::new($Message)
+}
+
+
+function Write-Line([string]$Text) {
+    [Console]::Out.WriteLine($Text)
+}
+
+
+function Get-HexDigest([byte[]]$Bytes) {
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($hasher.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $hasher.Dispose()
+    }
+}
+
+
+function Assert-Elevated {
+    $principal = [System.Security.Principal.WindowsPrincipal]::new([System.Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Stop-Install 'not elevated: run from an elevated PowerShell, nothing was changed'
+    }
+}
+
+
+function Assert-Argument([string]$Value, [string]$Name, [string]$Pattern) {
+    if ($Value -cnotmatch $Pattern) {
+        Stop-Install "the $Name argument is missing or malformed, nothing was changed"
+    }
+}
+
+
+function Assert-PlainDirectory([string]$Path, [string]$Name) {
+    if (-not [System.IO.Directory]::Exists($Path)) {
+        Stop-Install "the $Name directory does not exist, nothing was changed"
+    }
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Stop-Install "the $Name directory is a reparse point, nothing was changed"
+    }
+}
+
+
+function Assert-WritableByTrustedOnly([string]$Path, [bool]$IsDirectory, [int]$Mask, [string]$Name) {
+    if ($IsDirectory) {
+        $security = [System.IO.Directory]::GetAccessControl($Path)
+    } else {
+        $security = [System.IO.File]::GetAccessControl($Path)
+    }
+    $owner = $security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($TRUSTED_SIDS -cnotcontains $owner) {
+        Stop-Install "$Name is owned by a principal outside SYSTEM and Administrators, nothing was changed"
+    }
+    foreach ($rule in $security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        $inheritOnly = $IsDirectory -and (([int]$rule.PropagationFlags -band $INHERIT_ONLY) -ne 0)
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and -not $inheritOnly -and
+            $TRUSTED_SIDS -cnotcontains $rule.IdentityReference.Value -and ([int]$rule.FileSystemRights -band $Mask) -ne 0) {
+            Stop-Install "$Name grants write access to a principal outside SYSTEM and Administrators, nothing was changed"
+        }
+    }
+}
+
+
+function Assert-OwnLocation {
+    $directory = [System.IO.Path]::GetFullPath($PSScriptRoot)
+    Assert-WritableByTrustedOnly $PSCommandPath $false $OWN_WRITE_MASK 'the script file'
+    Assert-WritableByTrustedOnly $directory $true $OWN_WRITE_MASK 'the script directory'
+    $ancestor = [System.IO.Path]::GetDirectoryName($directory)
+    while ($null -ne $ancestor) {
+        Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK 'an ancestor of the script directory'
+        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
+    }
+}
+
+
+function Read-Capped([string]$Path, [int64]$Cap) {
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Stop-Install 'an input file is a reparse point, nothing was changed'
+    }
+    $reader = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $memory = [System.IO.MemoryStream]::new()
+        $buffer = [byte[]]::new($CHUNK_BYTES)
+        $count = $reader.Read($buffer, 0, $buffer.Length)
+        while ($count -gt 0) {
+            $memory.Write($buffer, 0, $count)
+            if ($memory.Length -gt $Cap) {
+                Stop-Install 'an input file is larger than its cap, nothing was changed'
+            }
+            $count = $reader.Read($buffer, 0, $buffer.Length)
+        }
+        , $memory.ToArray()
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+
+function Assert-ExactEntries([string]$Directory, [string[]]$Names, [string]$Label) {
+    $entries = [System.IO.Directory]::GetFileSystemEntries($Directory)
+    $matching = 0
+    foreach ($entry in $entries) {
+        if ($Names -ccontains [System.IO.Path]::GetFileName($entry)) {
+            $matching = $matching + 1
+        }
+    }
+    if ($entries.Length -ne $Names.Length -or $matching -ne $Names.Length) {
+        Stop-Install "the $Label directory does not hold exactly its expected files, nothing was changed"
+    }
+}
+
+
+function Read-Stage {
+    Assert-PlainDirectory $Stage 'stage'
+    Assert-ExactEntries $Stage @($EXE_NAME, $SUMS_NAME) 'stage'
+    $sums = Read-Capped ([System.IO.Path]::Combine($Stage, $SUMS_NAME)) $MAX_SUMS_BYTES
+    if ((Get-HexDigest $sums) -cne $StageDigest) {
+        Stop-Install 'SHA256SUMS does not match the -StageDigest given, nothing was changed'
+    }
+    $text = [System.Text.Encoding]::ASCII.GetString($sums)
+    if (-not ($text -cmatch $SUMS_RE)) {
+        Stop-Install 'SHA256SUMS does not hold exactly one line for the agent, nothing was changed'
+    }
+    $script:Parsed['exe_digest'] = $Matches[1]
+    $script:Content['sums'] = $sums
+    $exe = Read-Capped ([System.IO.Path]::Combine($Stage, $EXE_NAME)) $MAX_EXECUTABLE_BYTES
+    if ($exe.Length -lt 2 -or $exe[0] -ne 0x4d -or $exe[1] -ne 0x5a) {
+        Stop-Install 'the staged program is not a Windows executable, nothing was changed'
+    }
+    $script:Content['exe'] = $exe
+}
+
+
+function Test-Server([string]$Value) {
+    $good = $Value -cmatch $IPV4_PORT_RE
+    if ($good) {
+        $octets = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4])
+        $port = [int]$Matches[5]
+        $host4 = $octets -join '.'
+        $good = $octets[0] -le $MAX_OCTET -and $octets[1] -le $MAX_OCTET -and $octets[2] -le $MAX_OCTET -and $octets[3] -le $MAX_OCTET
+        $good = $good -and $port -le $MAX_PORT -and $host4 -cne '0.0.0.0' -and $host4 -cne '255.255.255.255'
+    }
+    $good
+}
+
+
+function Test-ServerName([string]$Value) {
+    $Value.Length -le $MAX_DNS_BYTES -and $Value -cmatch $DNS_RE -and $Value -cnotmatch $NUMERIC_TAIL_RE
+}
+
+
+function Test-Tenant([string]$Value) {
+    $Value -cmatch $NAME_RE -and @('all', 'platform') -cnotcontains $Value.ToLowerInvariant()
+}
+
+
+function Read-Bundle {
+    Assert-PlainDirectory $Enrol 'enrolment'
+    Assert-ExactEntries $Enrol $BUNDLE_NAMES 'enrolment'
+    $manifest = ''
+    foreach ($name in $BUNDLE_NAMES) {
+        $cap = $MAX_PEM_BYTES
+        if ($name -ceq 'enrol.yaml') {
+            $cap = $MAX_ENROL_BYTES
+        }
+        $bytes = Read-Capped ([System.IO.Path]::Combine($Enrol, $name)) $cap
+        $script:Content[$name] = $bytes
+        $manifest += (Get-HexDigest $bytes) + '  ' + $name + "`n"
+    }
+    $manifestDigest = Get-HexDigest ([System.Text.Encoding]::ASCII.GetBytes($manifest))
+    if ($manifestDigest -cne $BundleDigest) {
+        Stop-Install 'the enrolment bundle does not match the -BundleDigest given, nothing was changed'
+    }
+    $enrolBytes = $script:Content['enrol.yaml']
+    foreach ($byte in $enrolBytes) {
+        if (($byte -lt 0x20 -or $byte -gt 0x7e) -and $byte -ne 0x0a) {
+            Stop-Install 'enrol.yaml holds a byte that is not printable ASCII or LF, nothing was changed'
+        }
+    }
+    $text = [System.Text.Encoding]::ASCII.GetString($enrolBytes)
+    $lines = $text.Split([char]0x0a)
+    if ($lines.Length -ne 5 -or $lines[4].Length -ne 0) {
+        Stop-Install 'enrol.yaml is not exactly 4 LF-terminated lines, nothing was changed'
+    }
+    foreach ($index in 0..3) {
+        $prefix = $ENROL_KEYS[$index] + ': '
+        if (-not $lines[$index].StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+            Stop-Install ('enrol.yaml line ' + ($index + 1) + ' is not ' + $ENROL_KEYS[$index] + ': <value>, nothing was changed')
+        }
+        $script:Parsed[$ENROL_KEYS[$index]] = $lines[$index].Substring($prefix.Length)
+    }
+    if (-not (Test-Server $script:Parsed['server'])) {
+        Stop-Install 'enrol.yaml server is not <IPv4>:<port>, nothing was changed'
+    }
+    if (-not (Test-ServerName $script:Parsed['server_name'])) {
+        Stop-Install 'enrol.yaml server_name is not a DNS name, nothing was changed'
+    }
+    if (-not (Test-Tenant $script:Parsed['tenant'])) {
+        Stop-Install 'enrol.yaml tenant is not a tenant name, nothing was changed'
+    }
+    if ($script:Parsed['agent_id'] -cnotmatch $NAME_RE) {
+        Stop-Install 'enrol.yaml agent_id is not an agent id, nothing was changed'
+    }
+}
+
+
+function Build-Rendered {
+    $state = $STATE_DIRECTORY
+    $parsed = $script:Parsed
+    $lines = @(
+        "server: '$($parsed['server'])'",
+        "server_name: '$($parsed['server_name'])'",
+        "certificate: '$state\agent.crt'",
+        "key: '$state\agent.key'",
+        "platform_ca: '$state\platform-ca.pem'",
+        "tenant: '$($parsed['tenant'])'",
+        "agent_id: '$($parsed['agent_id'])'",
+        "keys_file: '$state\command-keys.yaml'",
+        "state_file: '$state\command.state'",
+        "audit_file: '$state\channel-audit.log'",
+        "spool_file: '$SPOOL_FILE'",
+        "sequence_file: '$state\spool.sequence'",
+        "executed_file: '$state\executed.log'"
+    )
+    if ($lines.Count -ne $AGENT_YAML_LINES) {
+        Stop-Install 'the rendered agent.yaml does not hold one line per setting, nothing was changed'
+    }
+    $script:Content['agent.yaml'] = [System.Text.Encoding]::ASCII.GetBytes(($lines -join "`n") + "`n")
+    $script:Content['settings.yaml'] = [System.Text.Encoding]::ASCII.GetBytes("audit_file: audit-log`n")
+    $script:Content['command-keys.yaml'] = [System.Text.Encoding]::ASCII.GetBytes("keys: []`n")
+}
+
+
+function Get-Readback([string]$Path, [bool]$IsDirectory) {
+    if ($IsDirectory) {
+        $security = [System.IO.Directory]::GetAccessControl($Path)
+    } else {
+        $security = [System.IO.File]::GetAccessControl($Path)
+    }
+    $security.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+}
+
+
+function Assert-ProtectedDirectory([string]$Path, [string]$Name) {
+    Assert-PlainDirectory $Path $Name
+    if ((Get-Readback $Path $true) -cne $DIRECTORY_READBACK) {
+        Stop-Install "the $Name directory does not carry the protected descriptor of the installer, installation stopped"
+    }
+}
+
+
+function Test-PathTaken([string]$Path) {
+    $taken = $true
+    try {
+        $null = [System.IO.File]::GetAttributes($Path)
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        $taken = $false
+    }
+    $taken
+}
+
+
+function New-ProtectedFile([string]$Directory, [string]$Name, [string]$ContentKey) {
+    $path = [System.IO.Path]::Combine($Directory, $Name)
+    if (Test-PathTaken $path) {
+        Stop-Install "a file named $Name already exists (a link included), nothing was written to it"
+    }
+    $security = [System.Security.AccessControl.FileSecurity]::new()
+    $security.SetSecurityDescriptorSddlForm($FILE_SDDL)
+    $rights = [System.Security.AccessControl.FileSystemRights]'WriteData, ReadData, ReadAttributes, ReadPermissions, Synchronize'
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new($path, [System.IO.FileMode]::CreateNew, $rights, [System.IO.FileShare]::None, $CHUNK_BYTES,
+            [System.IO.FileOptions]::None, $security)
+        $null = $script:Placed.Add($path)
+        $handleSddl = $stream.GetAccessControl().GetSecurityDescriptorSddlForm(
+            [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+        if ($handleSddl -cne $FILE_READBACK) {
+            Stop-Install "a placed file ($Name) was created with another descriptor, nothing was written to it"
+        }
+        $stream.Write($script:Content[$ContentKey], 0, $script:Content[$ContentKey].Length)
+        $stream.Flush()
+    } finally {
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+    if ((Get-Readback $path $false) -cne $FILE_READBACK) {
+        Stop-Install "a placed file ($Name) does not carry the protected descriptor, installation stopped"
+    }
+    if (([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Stop-Install "a placed file ($Name) is a reparse point, installation stopped"
+    }
+}
+
+
+function Copy-StageToProtectedDirectory {
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorSddlForm($DIRECTORY_SDDL)
+    $path = [System.IO.Path]::Combine([System.IO.Path]::GetFullPath($PSScriptRoot), '.ostyr-install-' + [guid]::NewGuid().ToString('N'))
+    if ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path)) {
+        Stop-Install 'the staging name is taken, nothing was changed'
+    }
+    $null = [System.IO.Directory]::CreateDirectory($path, $security)
+    $script:StagingDirectory = $path
+    Assert-ProtectedDirectory $path 'staging'
+    New-ProtectedFile $path $SUMS_NAME 'sums'
+    New-ProtectedFile $path $EXE_NAME 'exe'
+    foreach ($pair in @(@($SUMS_NAME, $StageDigest), @($EXE_NAME, $script:Parsed['exe_digest']))) {
+        $copy = Read-Capped ([System.IO.Path]::Combine($path, $pair[0])) $MAX_EXECUTABLE_BYTES
+        if ((Get-HexDigest $copy) -cne $pair[1]) {
+            Stop-Install 'a staged copy does not match its digest, nothing was installed'
+        }
+    }
+    $script:Placed.Clear()
+    [System.IO.Path]::Combine($path, $EXE_NAME)
+}
+
+
+function Invoke-Native([string]$Label, [string]$Program, [string[]]$Arguments) {
+    $output = @(& $Program @Arguments)
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Install "$Label failed with exit code $LASTEXITCODE (the installer says why on stderr)"
+    }
+    , $output
+}
+
+
+function Invoke-AgentInstall([string]$CopiedExe) {
+    $lines = Invoke-Native 'the installer' $CopiedExe @('install')
+    if ($lines.Count -ne 1 -or -not (([string]$lines[0]) -cmatch $INSTALL_LINE_RE)) {
+        Stop-Install "the installer printed an unexpected line; the service may be registered: recovery is sc.exe delete $SERVICE_NAME and removing the program and data directories (the -Uninstall switch is W14A3)"
+    }
+    if ($Matches[2] -cne $script:Parsed['exe_digest']) {
+        Stop-Install "the installed program digest differs from SHA256SUMS; the service is registered: recovery is sc.exe delete $SERVICE_NAME and removing the program and data directories (the -Uninstall switch is W14A3)"
+    }
+    Write-Line ([string]$lines[0])
+}
+
+
+function Install-Files {
+    Assert-ProtectedDirectory $DATA_DIRECTORY 'data'
+    Assert-ProtectedDirectory $STATE_DIRECTORY 'state'
+    Assert-ProtectedDirectory $SPOOL_DIRECTORY 'spool'
+    New-ProtectedFile $STATE_DIRECTORY 'agent.key' 'agent.key'
+    New-ProtectedFile $STATE_DIRECTORY 'agent.crt' 'agent.crt'
+    New-ProtectedFile $STATE_DIRECTORY 'platform-ca.pem' 'platform-ca.pem'
+    New-ProtectedFile $STATE_DIRECTORY 'agent.yaml' 'agent.yaml'
+    New-ProtectedFile $STATE_DIRECTORY 'settings.yaml' 'settings.yaml'
+    New-ProtectedFile $STATE_DIRECTORY 'command-keys.yaml' 'command-keys.yaml'
+}
+
+
+function Start-AgentService {
+    $null = Invoke-Native 'sc.exe start' $SC_PATH @('start', $SERVICE_NAME)
+    $status = ''
+    $attempt = 0
+    while ($status -cne 'Running' -and $status -cne 'Stopped' -and $attempt -lt $START_ATTEMPTS) {
+        [System.Threading.Thread]::Sleep($START_DELAY_MILLIS)
+        $status = [string](Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME).Status
+        $attempt = $attempt + 1
+    }
+    if ($status -cne 'Running') {
+        Stop-Install "the service $SERVICE_NAME did not reach Running (last state $status); its files and key were removed, recovery is sc.exe delete $SERVICE_NAME"
+    }
+    Write-Line "service $SERVICE_NAME is running"
+}
+
+
+function Remove-Leftovers {
+    if (-not $script:Success) {
+        foreach ($path in $script:Placed) {
+            [System.IO.File]::Delete($path)
+        }
+    }
+    if ($script:StagingDirectory -cne '' -and [System.IO.Directory]::Exists($script:StagingDirectory)) {
+        [System.IO.Directory]::Delete($script:StagingDirectory, $true)
+    }
+}
+
+
+function Invoke-Install {
+    Assert-Elevated
+    Assert-Argument $StageDigest '-StageDigest' $HEX_RE
+    Assert-Argument $BundleDigest '-BundleDigest' $HEX_RE
+    Assert-Argument $Stage '-Stage' $PATH_RE
+    Assert-Argument $Enrol '-Enrol' $PATH_RE
+    if ([System.IO.Path]::GetFullPath($Stage) -cne $Stage -or [System.IO.Path]::GetFullPath($Enrol) -cne $Enrol) {
+        Stop-Install 'the -Stage or -Enrol path is not in its normal absolute form, nothing was changed'
+    }
+    Assert-OwnLocation
+    Read-Stage
+    Read-Bundle
+    Build-Rendered
+    $copiedExe = Copy-StageToProtectedDirectory
+    Invoke-AgentInstall $copiedExe
+    Install-Files
+    Start-AgentService
+}
+
+
+$exitCode = 1
+try {
+    Invoke-Install
+    $script:Success = $true
+    $exitCode = 0
+} catch {
+    [Console]::Error.WriteLine('ostyr-install: ' + $_.Exception.Message)
+} finally {
+    Remove-Leftovers
+}
+exit $exitCode

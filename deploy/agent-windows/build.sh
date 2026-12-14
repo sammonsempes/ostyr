@@ -18,6 +18,8 @@ readonly WORK_PARENT=target/agent-windows-release
 readonly FIXED_PATH_SUFFIX=/usr/bin:/bin
 readonly WORK_REMAP_TARGET=/ostyr-build
 readonly REGISTRY_REMAP_TARGET=/cargo-registry
+readonly STRIP_FLAG=-Cstrip=symbols
+readonly MAX_EXECUTABLE_BYTES=67108864
 readonly UNIT_SEPARATOR=$'\x1f'
 readonly MODE_UNSAFE_WRITE=022
 
@@ -196,7 +198,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 readonly CARGO_TARGET="$WORK_DIR/cargo-target"
 mkdir "$CARGO_TARGET"
 
-REMAP_FLAGS="--remap-path-prefix=$WORK_DIR=$WORK_REMAP_TARGET$UNIT_SEPARATOR--remap-path-prefix=$CARGO_HOME_DIR/registry/src=$REGISTRY_REMAP_TARGET"
+REMAP_FLAGS="--remap-path-prefix=$WORK_DIR=$WORK_REMAP_TARGET$UNIT_SEPARATOR--remap-path-prefix=$CARGO_HOME_DIR/registry/src=$REGISTRY_REMAP_TARGET$UNIT_SEPARATOR$STRIP_FLAG"
 readonly REMAP_FLAGS
 MESSAGES="$(clean_env CARGO_ENCODED_RUSTFLAGS="$REMAP_FLAGS" "$CARGO_BIN" build --release --locked --target "$WINDOWS_TARGET" --target-dir "$CARGO_TARGET" \
     -p "$PACKAGE" --bin "$BINARY" --message-format=json-render-diagnostics)" || fail "the agent build failed"
@@ -210,6 +212,7 @@ case "$BUILT_BINARY" in
 esac
 [ -f "$BUILT_BINARY" ] && [ ! -L "$BUILT_BINARY" ] || fail "the reported executable is not a regular file"
 [ "$(head -c 2 "$BUILT_BINARY")" = MZ ] || fail "the reported executable is not a Windows PE file"
+[ "$(stat -c %s "$BUILT_BINARY")" -le "$MAX_EXECUTABLE_BYTES" ] || fail "the reported executable is larger than the $MAX_EXECUTABLE_BYTES bytes the installer reads"
 
 mkdir -m 0700 "$STAGE" || fail "cannot create the stage $STAGE"
 refuse_untrusted_walk "$STAGE"
