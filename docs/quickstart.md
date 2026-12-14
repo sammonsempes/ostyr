@@ -92,7 +92,7 @@ serial: 17eaac1c9ec12dc5f71ddb4ece2c7222
 fingerprint_sha256: ef6860b604ffea4236885be46a994123e45a50efec566582f2b353861fa221c2
 ```
 
-Keep the `manifest_digest`: the installer checks the bundle against it.
+The bundle holds five files, the fifth being `command-keys.yaml` (the routine public key the agent trusts for platform-issued pings); the digest covers all five. Keep the `manifest_digest`: the installer checks the bundle against it.
 
 ## 3. Install the agent
 
