@@ -516,10 +516,12 @@ fn a_file_shorter_than_the_offset_starts_again_from_zero() -> TestResult {
     assert_eq!(truncated.rows.len(), TWO_ROWS);
     let seen = Seen {
         identity: IDENTITY,
+        head: Vec::new(),
         len: LENGTH,
     };
     let state = SpoolState {
         identity: Some(IDENTITY),
+        head: Vec::new(),
         offset: PAST_LENGTH,
         skipping: true,
         windows: Windows::new(),
@@ -534,6 +536,17 @@ fn a_file_shorter_than_the_offset_starts_again_from_zero() -> TestResult {
             &seen
         ),
         (LENGTH, true)
+    );
+    assert_eq!(
+        start_of(
+            &SpoolState {
+                head: vec![1],
+                offset: LENGTH,
+                ..state.clone()
+            },
+            &seen
+        ),
+        (0, false)
     );
     assert_eq!(
         start_of(
@@ -582,7 +595,7 @@ fn a_handle_that_cannot_be_read_is_a_counted_reason() -> TestResult {
     write(dir.path().join("w"), "x")?;
     let polled = poll_file(&write_only, &settings, &SpoolState::default(), NOW);
     assert_eq!(dropped("read_failed", &polled.dropped), 1);
-    assert!(inspect(&write_only)?.is_some());
+    assert!(inspect(&write_only).is_err());
     assert!(read_chunk(&write_only, 0, 1).is_err());
     assert!(open_spool(&dir.path().join("absent")).is_err());
     Ok(())
@@ -777,5 +790,29 @@ fn the_spool_settings_are_validated_and_refused_at_open() -> TestResult {
     assert!(matches!(open_consumer(path, &audit()), Err(OpenError::Ingest(_))));
     let accepted = engines_in(&tmp, "relay_spool:\n  dir: /spool\n  relay_name: edge\n");
     assert!(accepted.is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_new_file_that_reuses_the_inode_and_size_is_read_from_its_start() -> TestResult {
+    let dir = tempdir()?;
+    let settings = settings_for(dir.path());
+    write(dir.path().join(SPOOL_FILE), window_text(stamp(STALE_MINUTES)))?;
+    let first = poll_spool(&settings, &SpoolState::default(), NOW);
+    let reused = SpoolState {
+        identity: None,
+        ..first.next.clone()
+    };
+    replace_spool_with(dir.path(), &window_text(stamp(0)))?;
+    let seen = inspect(&open_spool(dir.path())?)?.ok_or("not a file")?;
+    let same_identity = SpoolState {
+        identity: Some(seen.identity),
+        ..reused
+    };
+    let lost = poll_spool(&settings, &same_identity, NOW);
+    assert_eq!(same_identity.offset, seen.len);
+    assert_eq!(dropped("relay_spool_gap", &lost.dropped), STALE_MINUTES - 1);
+    assert_eq!(lost.rows.len(), SERIES_COUNT);
     Ok(())
 }

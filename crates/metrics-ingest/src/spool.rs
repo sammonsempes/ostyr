@@ -24,6 +24,10 @@ pub const SPOOL_FILE: &str = "samples.jsonl";
 pub const MAX_READ_BYTES: usize = 65_536;
 
 
+/// How many leading bytes fingerprint the file, so a new file that got a freed inode is not read as the old one.
+pub const HEAD_BYTES: u64 = 64;
+
+
 /// A line above this is skipped to its newline without being buffered; it is above any honest row (about 250 bytes plus the relay name).
 pub const MAX_LINE_BYTES: usize = 1_024;
 
@@ -95,6 +99,7 @@ pub const SERIES: [(&str, &str, &str); SERIES_COUNT] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpoolState {
     pub identity: Option<(u64, u64)>,
+    pub head: Vec<u8>,
     pub offset: u64,
     pub skipping: bool,
     pub windows: Windows,
@@ -111,9 +116,10 @@ pub struct Polled {
 
 
 /// Identity and size of the open file, from one `fstat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub identity: (u64, u64),
+    pub head: Vec<u8>,
     pub len: u64,
 }
 
@@ -187,18 +193,23 @@ pub fn open_spool(dir: &Path) -> io::Result<File> {
 
 /// `None` when the open handle is not a regular file (a FIFO, a device, a directory); identity and size come from the same `fstat`.
 pub fn inspect(file: &File) -> io::Result<Option<Seen>> {
-    file.metadata().map(|metadata| {
-        metadata.is_file().then_some(Seen {
-            identity: (metadata.dev(), metadata.ino()),
-            len: metadata.len(),
+    let metadata = file.metadata()?;
+    metadata
+        .is_file()
+        .then(|| {
+            read_chunk(file, 0, metadata.len().min(HEAD_BYTES)).map(|head| Seen {
+                identity: (metadata.dev(), metadata.ino()),
+                head,
+                len: metadata.len(),
+            })
         })
-    })
+        .transpose()
 }
 
 
-/// A changed identity, or a size below the saved offset, is a new file read from 0.
+/// A changed identity, a first-bytes fingerprint that no longer matches (a reused inode) or a size below the saved offset is a new file read from 0.
 pub fn start_of(state: &SpoolState, seen: &Seen) -> (u64, bool) {
-    if state.identity == Some(seen.identity) && state.offset <= seen.len {
+    if state.identity == Some(seen.identity) && seen.head.starts_with(&state.head) && state.offset <= seen.len {
         (state.offset, state.skipping)
     } else {
         (0, false)
@@ -416,6 +427,7 @@ pub fn poll_file(file: &File, settings: &SpoolSettings, state: &SpoolState, now:
                 rows: taken.rows,
                 next: SpoolState {
                     identity: Some(read.seen.identity),
+                    head: read.seen.head,
                     offset: read.offset + u64::try_from(split.consumed).unwrap_or(u64::MAX),
                     skipping: split.skipping,
                     windows: taken.windows,
