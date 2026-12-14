@@ -2,12 +2,14 @@
 
 use crate::isolate::Isolation;
 use crate::limits::Limits;
+use crate::raise::store_and_raise;
 use crate::report_error::ReportError;
 use crate::settings::PhishingSettings;
-use crate::store::{insert_report, NewReport};
+use crate::store::NewReport;
 use crate::types::{MicrosFn, StoreFn};
 use alerts::backend::lease;
 use alerts::error::StoreError;
+use alerts::model::Alert;
 use alerts::pg::pg_executor;
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
@@ -54,18 +56,18 @@ pub fn lease_failure(error: StoreError) -> ReportError {
 pub async fn pg_store(
     engine: Arc<ReloadEngine<PgSettings>>,
     permits: Arc<Semaphore>,
-    (scope, report): (core_pg::scope::TenantScope, NewReport),
+    (scope, report, alert): (core_pg::scope::TenantScope, NewReport, Option<Alert>),
 ) -> Result<crate::store::Stored, ReportError> {
     let held = lease(&engine, &permits).await.map_err(lease_failure)?;
     let executor = pg_executor(&held.client, held.deadline);
-    insert_report(&executor, &scope, &report).await
+    store_and_raise(&executor, &scope, &report, alert).await
 }
 
 
 /// One connection per request, taken inside a task that outlives a client that leaves, so its permit is held until the statement ends.
 pub fn pg_store_fn(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>) -> StoreFn {
-    Arc::new(move |scope, report| {
-        let task = tokio::spawn(pg_store(Arc::clone(&engine), Arc::clone(&permits), (scope, report)));
+    Arc::new(move |scope, report, alert| {
+        let task = tokio::spawn(pg_store(Arc::clone(&engine), Arc::clone(&permits), (scope, report, alert)));
         Box::pin(async move { task.await.unwrap_or(Err(ReportError::Task)) })
     })
 }

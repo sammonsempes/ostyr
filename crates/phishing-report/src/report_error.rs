@@ -24,4 +24,8 @@ pub enum ReportError {
     Task,
     #[error("the record cannot be written")]
     Encode,
+    #[error("the alert cannot be built")]
+    AlertBuild,
+    #[error("the alert could not be stored")]
+    Alert(#[source] StoreError),
 }

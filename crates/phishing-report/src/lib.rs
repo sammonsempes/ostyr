@@ -14,6 +14,8 @@ pub mod mime;
 pub mod model;
 pub mod observables;
 pub mod policy;
+#[cfg(unix)]
+pub mod raise;
 pub mod region;
 #[cfg(unix)]
 pub mod report_error;
