@@ -75,6 +75,7 @@ readonly NATS_STREAM=events
 readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_ORDERS_SUBJECT='orders.*.*'
+readonly NATS_CLAIM_SUBJECT='desktop.claim.*.*'
 readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
@@ -354,18 +355,24 @@ $(nats_consumer_exports)
         users: [{
             user: gateway
             password: "$gateway_password"
-            permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }
+            permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders", "$NATS_CLAIM_SUBJECT"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }
         }]
         imports: [
             { service: { account: EVENTS, subject: "events.*" } }
             { service: { account: EVENTS, subject: "$NATS_ORDERS_DIRECT_GET" }, to: "$NATS_JS_PREFIX.DIRECT.GET.orders" }
+            { service: { account: PLATFORM, subject: "$NATS_CLAIM_SUBJECT" } }
         ]
     }
     PLATFORM {
+        exports: [{ service: "$NATS_CLAIM_SUBJECT", accounts: [GATEWAY] }]
         users: [{
             user: platform
             password: "$platform_password"
-            permissions: { publish: { allow: ["$NATS_ORDERS_SUBJECT"] }, subscribe: { allow: ["_INBOX_platform.>"] } }
+            permissions: {
+                publish: { allow: ["$NATS_ORDERS_SUBJECT"] }
+                subscribe: { allow: ["_INBOX_platform.>", "$NATS_CLAIM_SUBJECT"] }
+                allow_responses: { max: 1, expires: "10s" }
+            }
         }]
         imports: [{ service: { account: EVENTS, subject: "$NATS_ORDERS_SUBJECT" } }]
     }
