@@ -1,6 +1,7 @@
 use crate::probe::{FetchCaps, HttpRequest, HttpResponse, MAX_RESPONSE_BYTES};
 use crate::target::probe_socket;
 use reqwest::blocking::{Client, Response};
+use reqwest::header::HOST;
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
 use reqwest::{Certificate, Method};
@@ -9,13 +10,19 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 
 const ROOT_PATH: &str = "/";
+
+
+const DEFAULT_HTTPS_PORT: u16 = 443;
+
+
+const DEFAULT_HTTP_PORT: u16 = 80;
 
 
 const READ_CHUNK: usize = 4096;
@@ -48,6 +55,7 @@ struct Target<'a> {
     host: &'a str,
     tls: bool,
     path_and_query: &'a str,
+    url_port: u16,
 }
 
 
@@ -68,8 +76,35 @@ fn to_io(raw: reqwest::Error) -> io::Error {
 }
 
 
+const HOST_MISMATCH: &str = "the request host is an IP address other than the dialled one";
+
+
+fn host_matches_socket(target: &Target) -> io::Result<()> {
+    target
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok()
+        .is_none_or(|literal| literal.to_canonical() == target.socket.ip().to_canonical())
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, HOST_MISMATCH))
+}
+
+
+fn authority(target: &Target) -> String {
+    let default_port = if target.tls { DEFAULT_HTTPS_PORT } else { DEFAULT_HTTP_PORT };
+    if target.url_port == default_port {
+        target.host.to_string()
+    } else {
+        format!("{}:{}", target.host, target.url_port)
+    }
+}
+
+
 fn send(target: &Target, method: Method, left: Duration, roots: &[Vec<u8>], accept_invalid: bool) -> io::Result<Response> {
     install_provider();
+    host_matches_socket(target)?;
     let client = roots
         .iter()
         .try_fold(Client::builder(), |builder, der| {
@@ -90,6 +125,7 @@ fn send(target: &Target, method: Method, left: Duration, roots: &[Vec<u8>], acce
             method,
             format!("{scheme}://{}:{}{}", target.host, target.socket.port(), target.path_and_query),
         )
+        .header(HOST, authority(target))
         .send()
         .map_err(to_io)
 }
@@ -148,10 +184,11 @@ fn location_header(response: &Response, cap: usize) -> Option<String> {
 /// The real `Fetch` (T097E): `left` bounds the headers and each body read; one blocked read may last `left` more (under twice `left`).
 pub fn http_fetch(request: &HttpRequest, left: Duration, caps: FetchCaps, roots: &[Vec<u8>]) -> io::Result<HttpResponse> {
     let target = Target {
-        socket: probe_socket(request.address, request.port),
+        socket: probe_socket(request.address, request.connect_port.unwrap_or(request.port)),
         host: &request.host,
         tls: request.tls,
         path_and_query: &request.path_and_query,
+        url_port: request.port,
     };
     let started = Instant::now();
     let Exchange { response, verified } = exchange(&target, Method::GET, left, roots)?;
@@ -227,6 +264,7 @@ pub fn tls_handshake(
         host: server_name,
         tls: true,
         path_and_query: ROOT_PATH,
+        url_port: socket.port(),
     };
     let caps = FetchCaps {
         body_bytes: 0,

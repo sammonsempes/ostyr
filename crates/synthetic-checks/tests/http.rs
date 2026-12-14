@@ -96,6 +96,7 @@ fn request(address: SocketAddr, tls: bool) -> Result<HttpRequest, Box<dyn std::e
         port: address.port(),
         tls,
         path_and_query: "/p?q=1".to_string(),
+        connect_port: None,
     })
 }
 
@@ -485,5 +486,111 @@ fn a_refused_connection_error_and_log_never_carry_the_path_or_query() -> TestRes
         assert!(!shown.contains("/p") && !shown.contains("secret"), "{shown}");
     });
     assert!(!log.contains("/p?") && !log.contains("secret") && !log.contains("/p\""), "{log}");
+    Ok(())
+}
+
+
+const URL_PORT: u16 = 8080;
+
+
+const HTTP_PORT: u16 = 80;
+
+
+const HTTPS_PORT: u16 = 443;
+
+
+const OTHER_NAME: &str = "other.example";
+
+
+fn dialled(address: SocketAddr, host: &str, port: u16, tls: bool) -> Result<HttpRequest, Box<dyn std::error::Error>> {
+    Ok(HttpRequest {
+        host: host.to_string(),
+        port,
+        connect_port: Some(address.port()),
+        ..request(address, tls)?
+    })
+}
+
+
+fn host_header(served: &server::Served) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let heads = served.heads.lock().map_err(|_| "poisoned")?;
+    Ok(heads
+        .iter()
+        .flat_map(|head| {
+            head.lines()
+                .filter(|line| line.to_ascii_lowercase().starts_with("host:"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+
+#[test]
+fn the_dialled_port_differs_from_the_url_port_and_host_is_the_url_authority() -> TestResult {
+    let served = serve(None, reply("200 OK", "", "ok"), 1)?;
+    let response = http_fetch(&dialled(served.address, HOST, URL_PORT, false)?, LEFT, caps(), &[])?;
+    assert_eq!(response.status, OK);
+    assert_eq!(host_header(&served)?, vec![format!("host: {HOST}:{URL_PORT}")]);
+    finish(served)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_default_url_port_is_left_out_of_the_host_header() -> TestResult {
+    let served = serve(None, reply("200 OK", "", "ok"), 1)?;
+    http_fetch(&dialled(served.address, HOST, HTTP_PORT, false)?, LEFT, caps(), &[])?;
+    assert_eq!(host_header(&served)?, vec![format!("host: {HOST}")]);
+    finish(served)?;
+    Ok(())
+}
+
+
+#[test]
+fn the_certificate_is_checked_against_the_url_host_never_the_dialled_name() -> TestResult {
+    let pki = ca_signed()?;
+    let roots = vec![pki.ca_der.clone()];
+    let served = serve(Some(pki.config.clone()), reply("200 OK", "", "ok"), 1)?;
+    let response = http_fetch(&dialled(served.address, HOST, HTTPS_PORT, true)?, LEFT, caps(), &roots)?;
+    assert_eq!(response.certificate_verified, Some(true));
+    assert_eq!(host_header(&served)?, vec![format!("host: {HOST}")]);
+    finish(served)?;
+    let other = serve(Some(pki.config.clone()), reply("200 OK", "", "ok"), TWO)?;
+    let unverified = http_fetch(&dialled(other.address, OTHER_NAME, HTTPS_PORT, true)?, LEFT, caps(), &roots)?;
+    assert_eq!(unverified.certificate_verified, Some(false));
+    assert_eq!(unverified.certificate_chain, vec![pki.leaf_der.clone()]);
+    assert_eq!(unverified.status, 0);
+    finish(other)?;
+    Ok(())
+}
+
+
+#[test]
+fn an_ip_literal_host_other_than_the_socket_is_refused_before_connecting() -> TestResult {
+    let served = serve(None, reply("200 OK", "", "ok"), 1)?;
+    ["10.1.2.3", "[::1]", "[::ffff:10.1.2.3]"].iter().try_for_each(|literal| -> TestResult {
+        let error = http_fetch(&dialled(served.address, literal, served.address.port(), false)?, LEFT, caps(), &[])
+            .err()
+            .ok_or("expected a refusal")?;
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{literal}");
+        let tls_error = http_fetch(&dialled(served.address, literal, served.address.port(), true)?, LEFT, caps(), &[])
+            .err()
+            .ok_or("expected a refusal")?;
+        assert_eq!(tls_error.kind(), ErrorKind::InvalidInput, "{literal}");
+        Ok(())
+    })?;
+    assert!(host_header(&served)?.is_empty());
+    finish(served)?;
+    Ok(())
+}
+
+
+#[test]
+fn an_ip_literal_host_equal_to_the_socket_is_served() -> TestResult {
+    let served = serve(None, reply("200 OK", "", "ok"), 1)?;
+    let response = http_fetch(&dialled(served.address, "127.0.0.1", served.address.port(), false)?, LEFT, caps(), &[])?;
+    assert_eq!(response.status, OK);
+    finish(served)?;
     Ok(())
 }

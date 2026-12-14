@@ -64,6 +64,7 @@ fn check(min_failing_locations: u64) -> Result<Check, Box<dyn std::error::Error>
         min_failing_locations,
         certificate_days: days(&DEFAULT_CERT_DAYS)?,
         nat64_prefix: None,
+        connect: None,
     })
 }
 

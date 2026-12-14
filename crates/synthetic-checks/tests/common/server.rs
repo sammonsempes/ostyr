@@ -5,7 +5,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::error::Error;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 
@@ -42,6 +42,7 @@ pub struct Pki {
 
 pub struct Served {
     pub address: SocketAddr,
+    pub heads: Arc<Mutex<Vec<String>>>,
     handle: JoinHandle<Vec<String>>,
 }
 
@@ -84,7 +85,7 @@ pub fn ca_signed() -> Result<Pki, Box<dyn Error>> {
 }
 
 
-fn read_head<Source: Read>(stream: &mut Source) -> io::Result<String> {
+fn read_head<Source: Read>(stream: &mut Source, heads: &Mutex<Vec<String>>) -> io::Result<String> {
     let mut head = Vec::new();
     let mut buffer = [0u8; CHUNK];
     let mut ended = false;
@@ -93,20 +94,22 @@ fn read_head<Source: Read>(stream: &mut Source) -> io::Result<String> {
         head.extend_from_slice(buffer.get(..count).ok_or(io::ErrorKind::InvalidData)?);
         ended = count == 0;
     }
-    Ok(String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string())
+    let text = String::from_utf8_lossy(&head).into_owned();
+    heads.lock().map_err(|_| io::Error::other("poisoned"))?.push(text.clone());
+    Ok(text.lines().next().unwrap_or("").to_string())
 }
 
 
-fn answer<Duplex: Read + Write>(mut stream: Duplex, behaviour: &Behaviour) -> io::Result<String> {
+fn answer<Duplex: Read + Write>(mut stream: Duplex, behaviour: &Behaviour, heads: &Mutex<Vec<String>>) -> io::Result<String> {
     let line = match behaviour {
         Behaviour::Reply(bytes) => {
-            let line = read_head(&mut stream)?;
+            let line = read_head(&mut stream, heads)?;
             stream.write_all(bytes)?;
             stream.flush()?;
             line
         }
         Behaviour::Trickle(head, interval) => {
-            let line = read_head(&mut stream)?;
+            let line = read_head(&mut stream, heads)?;
             stream.write_all(head)?;
             let sent = std::iter::repeat_n(b'x', TRICKLE_BYTES).try_for_each(|byte| {
                 std::thread::sleep(*interval);
@@ -124,13 +127,14 @@ fn answer<Duplex: Read + Write>(mut stream: Duplex, behaviour: &Behaviour) -> io
 }
 
 
-fn handle(stream: TcpStream, tls: Option<&Arc<ServerConfig>>, behaviour: &Behaviour) -> io::Result<String> {
+fn handle(stream: TcpStream, tls: Option<&Arc<ServerConfig>>, behaviour: &Behaviour, heads: &Mutex<Vec<String>>) -> io::Result<String> {
     match tls {
         Some(config) => answer(
             StreamOwned::new(ServerConnection::new(config.clone()).map_err(io::Error::other)?, stream),
             behaviour,
+            heads,
         ),
-        None => answer(stream, behaviour),
+        None => answer(stream, behaviour, heads),
     }
 }
 
@@ -138,15 +142,17 @@ fn handle(stream: TcpStream, tls: Option<&Arc<ServerConfig>>, behaviour: &Behavi
 pub fn serve(tls: Option<Arc<ServerConfig>>, behaviour: Behaviour, connections: usize) -> io::Result<Served> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
     let handle = spawn(move || {
         (0..connections)
             .map(|_| match listener.accept() {
-                Ok((stream, _)) => handle(stream, tls.as_ref(), &behaviour).unwrap_or_else(|error| format!("error: {error}")),
+                Ok((stream, _)) => handle(stream, tls.as_ref(), &behaviour, &seen).unwrap_or_else(|error| format!("error: {error}")),
                 Err(error) => format!("accept error: {error}"),
             })
             .collect()
     });
-    Ok(Served { address, handle })
+    Ok(Served { address, heads, handle })
 }
 
 
