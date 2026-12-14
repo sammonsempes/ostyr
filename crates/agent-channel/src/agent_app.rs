@@ -317,21 +317,30 @@ pub async fn session_attempt(
     execute: &ExecuteFn<'_>,
     version: &str,
 ) -> Result<CommandRun, crate::error::ChannelError> {
-    session_attempt_until(dial, verifier, execute, Box::pin(std::future::pending()), version).await
+    session_attempt_until(dial, verifier, execute, Box::pin(std::future::pending()), (version, None)).await
 }
 
 
-/// One command session that ends cleanly when `stop` completes.
+/// One command session that ends cleanly when `stop` completes; `healthy` is notified once the gateway answered the heartbeat.
 pub async fn session_attempt_until(
     dial: &DialFn,
     verifier: &Verifier,
     execute: &ExecuteFn<'_>,
     stop: StopFuture,
-    version: &str,
+    (version, healthy): (&str, Option<&tokio::sync::Notify>),
 ) -> Result<CommandRun, crate::error::ChannelError> {
     let channel = dial().await?;
     heartbeat(channel.clone(), version).await?;
+    announce_healthy(healthy);
     run_commands_until(channel, verifier, &now_seconds, execute, stop).await
+}
+
+
+/// Wakes the observer of a healthy channel, if any.
+pub fn announce_healthy(healthy: Option<&tokio::sync::Notify>) {
+    if let Some(notify) = healthy {
+        notify.notify_one();
+    }
 }
 
 
@@ -348,7 +357,7 @@ pub async fn run_streams(
     tokio::join!(
         deliver_events(events_dial, pause, batches),
         run_attempts(
-            || session_attempt_until(commands_dial, verifier, execute, Box::pin(stop_at(end.cut)), end.version),
+            || session_attempt_until(commands_dial, verifier, execute, Box::pin(stop_at(end.cut)), (end.version, end.healthy)),
             pause
         )
     )
@@ -514,6 +523,7 @@ pub async fn run_agent_with(
         &execute,
         StreamEnd {
             cut: selected.cut,
+            healthy: executors.healthy,
             version: executors.version,
         },
     );

@@ -200,6 +200,7 @@ pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'
         update: Some(admin),
         change_policy: Some(admin),
         restart: Some(restart),
+        healthy: None,
         version: AGENT_LINUX_VERSION,
     }
 }
