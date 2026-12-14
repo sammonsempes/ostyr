@@ -2131,6 +2131,13 @@ nats_conf_matches_golden() {
     [[ "$outcome" -eq 0 ]]
 }
 
+nats_claim_subject_only_in_gateway_and_platform() {
+    local stanza
+    stanza="$(awk '/^    [A-Z]+ \{$/ { name = $1 } /desktop\.claim/ { print name }' "$TESTS_DIR/expected-nats.conf" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
+    [[ "$(grep -c 'desktop\.claim' "$TESTS_DIR/expected-nats.conf")" -eq 4 ]] && [[ "$stanza" == " 2 GATEWAY; 2 PLATFORM;" ]] \
+        && grep -qF 'allow_responses: { max: 1, expires: "10s" }' "$TESTS_DIR/expected-nats.conf"
+}
+
 nats_init_refuses_other_conf() {
     local work outcome=0
     mkdir -p "$COMPOSE_DIR/../../target"
@@ -3009,8 +3016,9 @@ expect "the relay service is hardened, runs as 65531 and holds no secret" relay_
 expect "the gateway, relay and channel settings name the same addresses and ports" agent_path_addresses_agree
 expect "the relay joins exactly relay_edge and the internal relay_net it shares with the gateway, and no other service joins relay_edge" relay_networks_are_isolated
 expect "the gateway files name only its own secrets and state" gateway_files_use_only_its_secrets_and_state
+expect "desktop.claim appears only in the GATEWAY and PLATFORM stanzas of the rendered nats.conf, answers limited to one in 10s" nats_claim_subject_only_in_gateway_and_platform
 expect "the NATS user gateway publishes events.* only and subscribes to its own inbox" \
-    grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
+    grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders", "$NATS_CLAIM_SUBJECT"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
     grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec)' "$CH_INIT_FILE"
