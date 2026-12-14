@@ -17,10 +17,11 @@ use agent_windows::policy_change::{change_policy, version_path, PolicyEnv, Polic
 use agent_windows::release::{run_isolation_mode, IsolationAction};
 use agent_windows::serve::{admin_env, start_site, ServeError};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use sys_windows::service_plan::executable_digest;
 use tempfile::TempDir;
 use types::TestResult;
@@ -188,6 +189,50 @@ fn production_policy_env(site: &Site) -> PolicyEnv {
 }
 
 
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_poisoned| std::io::Error::other("capture poisoned"))
+            .map(|mut held| {
+                held.extend_from_slice(bytes);
+                bytes.len()
+            })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+pub fn explained_failure(word: &str, captured: &Mutex<Vec<u8>>) -> String {
+    let logs = captured
+        .lock()
+        .map(|held| String::from_utf8_lossy(&held).into_owned())
+        .unwrap_or_else(|_poisoned| "capture poisoned".to_owned());
+    format!("change_policy refused with {word}; the warnings behind it:\n{logs}")
+}
+
+
+pub fn explained_change(env: &PolicyEnv, request: &PolicyRequest) -> Result<agent_windows::policy_change::Applied, String> {
+    LazyLock::force(&ANCHOR);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CaptureWriter(Arc::clone(&writer)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || change_policy(env, request)).map_err(|word| explained_failure(word, &captured))
+}
+
+
 fn policy_request(version: u64, policy: &str) -> PolicyRequest {
     PolicyRequest {
         sequence: version,
@@ -201,10 +246,10 @@ fn policy_request(version: u64, policy: &str) -> PolicyRequest {
 fn a_change_on_an_installer_site_replaces_through_the_judged_directory() -> TestResult {
     let site = installer_site()?;
     let env = production_policy_env(&site);
-    let first = change_policy(&env, &policy_request(FIRST_VERSION, FIRST_POLICY))?;
+    let first = explained_change(&env, &policy_request(FIRST_VERSION, FIRST_POLICY))?;
     assert_eq!(first.version, FIRST_VERSION);
     assert_eq!(std::fs::read_to_string(site.state.join(POLICY_FILE))?, FIRST_POLICY);
-    change_policy(&env, &policy_request(SECOND_VERSION, SECOND_POLICY))?;
+    explained_change(&env, &policy_request(SECOND_VERSION, SECOND_POLICY))?;
     assert_eq!(std::fs::read_to_string(site.state.join(POLICY_FILE))?, SECOND_POLICY);
     assert_eq!(std::fs::read_to_string(site.state.join(POLICY_PREV_FILE))?, FIRST_POLICY);
     assert_eq!(std::fs::read_to_string(version_path(&site.state))?, format!("{SECOND_VERSION}\n"));
