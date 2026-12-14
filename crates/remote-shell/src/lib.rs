@@ -3,6 +3,8 @@
 pub mod agent_map;
 pub mod api;
 pub mod api_model;
+pub mod approval;
+pub mod approval_model;
 pub mod audit;
 pub mod backend;
 pub mod cli;

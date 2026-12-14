@@ -110,6 +110,10 @@ pub enum SignError {
     Sequence(#[source] BoxedCause),
     #[error("the register refused the statement")]
     Store(#[from] StoreError),
+    #[error("the access request could not be read")]
+    Request(#[from] RequestError),
+    #[error("the access request is missing or is not the one the session was opened from")]
+    RequestMismatch,
 }
 
 
@@ -130,6 +134,26 @@ pub enum RequestError {
     NotAvailable,
     #[error("the request id could not be drawn")]
     Nonce(#[source] getrandom::Error),
+    #[error("the register refused the statement")]
+    Store(#[from] StoreError),
+}
+
+
+/// Fixed texts: no approver, request id or peer byte is ever part of a refusal; an unknown, foreign, used, expired or other-kind request is one shape.
+#[derive(Debug, Error)]
+pub enum ApprovalError {
+    #[error("field `{field}` is outside its grammar")]
+    Invalid { field: &'static str },
+    #[error("the request is not available")]
+    NotAvailable,
+    #[error("the requester cannot approve their own request")]
+    SelfApproval,
+    #[error("this approver already approved the request")]
+    Duplicate,
+    #[error("the request holds too many approvals")]
+    TooMany,
+    #[error("the approvals belong to a request of another kind")]
+    KindMismatch,
     #[error("the register refused the statement")]
     Store(#[from] StoreError),
 }

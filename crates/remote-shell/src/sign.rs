@@ -2,6 +2,8 @@ use crate::agent_map::{resolve_agent, AgentMap};
 use crate::error::{SignError, StoreError};
 use crate::grammar::{valid_reference, valid_subject};
 use crate::open::{age_of, decide_open, Access, AccessKind, OpenDecision, OpenRequest};
+use crate::request::read_request;
+use crate::request_model::{RequestKind, RequestRow, RequestState};
 use crate::sign_model::{SignInputs, SignPlan, SignedShell, Signing};
 use crate::store::{cell, int_of, optional_int, required, run, text_of, to_i64};
 use crate::store_model::{Param, SessionRow, Statement};
@@ -84,15 +86,44 @@ pub fn check_row(row: &SessionRow, now: Seconds) -> Result<(), SignError> {
 }
 
 
-pub fn open_request(scope: &TenantScope, row: &SessionRow) -> OpenRequest {
+/// `request_id` is the session id (one session per request) and `created_at` is the access request's, the time the step-up and the approvals are checked against.
+pub fn open_request(scope: &TenantScope, row: &SessionRow, request: &RequestRow) -> OpenRequest {
     OpenRequest {
         request_id: row.session_id.clone(),
         tenant: tenant_of(scope).to_owned(),
         requester: row.requester.clone(),
         asset: row.asset.clone(),
         ticket: row.ticket.clone(),
-        created_at: row.opened_at,
+        created_at: request.created_at,
     }
+}
+
+
+/// The session was opened from this access request: a used `shell` request of the same id, requester, asset and ticket.
+pub fn check_request(request: &RequestRow, row: &SessionRow) -> Result<(), SignError> {
+    let same = request.request_id == row.session_id
+        && request.kind == RequestKind::Shell
+        && request.state == RequestState::Used
+        && request.requester == row.requester
+        && request.asset == row.asset
+        && request.ticket == row.ticket;
+    same.then_some(()).ok_or(SignError::RequestMismatch)
+}
+
+
+/// The access request of the session, read under the session id; absent is `RequestMismatch`.
+pub async fn request_of_session<Executor, Pending>(exec: &mut Executor, scope: &TenantScope, row: &SessionRow) -> Result<RequestRow, SignError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    read_request(exec, scope, &row.session_id).await?.ok_or(SignError::RequestMismatch)
+}
+
+
+pub fn pre_check(row: &SessionRow, now: Seconds) -> Result<(), SignError> {
+    (now >= 0).then_some(()).ok_or(SignError::Clock)?;
+    check_row(row, now)
 }
 
 
@@ -141,11 +172,18 @@ pub fn open_shell_action(row: &SessionRow, plan: &SignPlan) -> Action {
 
 
 /// Every pure check, the recomputed decision, the mapping and `validate_action` on the action to sign; nothing is recorded yet.
-pub fn plan_of(scope: &TenantScope, row: &SessionRow, inputs: &SignInputs, agents: &AgentMap, now: Seconds) -> Result<SignPlan, SignError> {
-    (now >= 0).then_some(()).ok_or(SignError::Clock)?;
-    check_row(row, now)?;
+pub fn plan_of(
+    scope: &TenantScope,
+    row: &SessionRow,
+    request: &RequestRow,
+    inputs: &SignInputs,
+    agents: &AgentMap,
+    now: Seconds,
+) -> Result<SignPlan, SignError> {
+    pre_check(row, now)?;
+    check_request(request, row)?;
     let expires_at = now.checked_add(SIGN_LIFETIME_SECONDS).ok_or(SignError::Clock)?;
-    let (idle_timeout, max_duration, approvers) = recompute(inputs, &open_request(scope, row), now)?;
+    let (idle_timeout, max_duration, approvers) = recompute(inputs, &open_request(scope, row, request), now)?;
     let identity = resolve_agent(agents, tenant_of(scope), &row.asset).ok_or(SignError::UnknownAsset)?;
     let plan = SignPlan {
         identity,
@@ -292,7 +330,9 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    let plan = plan_of(scope, row, inputs, agents, now)?;
+    pre_check(row, now)?;
+    let request = request_of_session(exec, scope, row).await?;
+    let plan = plan_of(scope, row, &request, inputs, agents, now)?;
     claim(exec, scope, row, &plan, signing.key_id).await?;
     gate_add(
         signing.gate,
