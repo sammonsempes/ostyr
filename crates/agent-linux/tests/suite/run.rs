@@ -19,7 +19,7 @@ use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
 use agent_linux::update_stage::PENDING_FILE;
 use arc_swap::ArcSwap;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1267,5 +1267,45 @@ async fn an_install_that_never_happened_also_empties_the_stage_so_no_update_stay
     run_pending(&rig, pending_update(Duration::from_secs(ONE_HOUR), marker_now, stay_silent()), terminate).await?;
     assert!(!staged.exists());
     marker_gone_and_spooled(&rig, "update_aborted")?;
+    Ok(())
+}
+
+
+const LOCK_FILE_MODE: u32 = 0o600;
+
+
+fn pretend_to_lock(_file: &std::os::fd::OwnedFd) -> Result<(), rustix::io::Errno> {
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_start_takes_the_update_lock_once_so_a_child_holding_it_cannot_block_the_rollback_through_the_entry_point() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(OTHER_VERSION, 0)?;
+    let stale = rig.root.join("usr/local/bin").join(INSTALL_TEMP_NAME);
+    fs::write(&stale, "half a binary")?;
+    let lock_path = rig.dir.path().join("update").join("lock");
+    let child_stand_in = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(LOCK_FILE_MODE)
+        .open(&lock_path)?;
+    rustix::fs::flock(&child_stand_in, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    let update = UpdateInjection {
+        hooks: agent_linux::update_swap::InstallHooks {
+            lock: pretend_to_lock,
+            ..fake_hooks()
+        },
+        now: marker_now,
+        deadline: Duration::from_secs(ONE_HOUR),
+        answer: answer_heartbeat(),
+        ..agent_linux::app::production_update()
+    };
+    let ended = run_pending(&rig, update, std::future::pending()).await?;
+    assert_eq!(ended.end, EndReason::Update);
+    assert!(!stale.exists());
+    marker_gone_and_spooled(&rig, "version_mismatch")?;
     Ok(())
 }
