@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -1982,7 +1982,7 @@ readonly WAF_PROBE_PORT=8443
 
 https_expected_secrets() {
     case "$1" in
-    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password]' ;;
+    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]' ;;
     web) printf '%s' '    secrets: [pg_ca, api_tls_key, api_tls_cert]' ;;
     passkeyenrol) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]' ;;
     *) return 1 ;;
@@ -2151,6 +2151,124 @@ nats_platform_password_is_platform_only() {
     [[ "$(grep -c 'nats_platform_password' "$COMPOSE_FILE")" -eq 3 ]] && [[ "$(named_service platform | grep -c 'nats_platform_password')" -eq 1 ]] \
         && grep -qx 'make_random_file nats_platform_password base64' "$CH_INIT_FILE" \
         && ! named_service gateway | grep -q 'nats_platform_password' && ! named_service nats | grep -q 'nats_platform_password'
+}
+
+routine_derivation_matches_rfc8032() {
+    local work outcome=0 vector
+    local -a vectors=(
+        9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+        4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c
+        c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7:fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025
+    )
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-derive.XXXXXX")"
+    {
+        printf 'set -euo pipefail\n'
+        grep -E '^readonly (OPENSSL_BINARY|ED25519_PKCS8_PREFIX|PUBLIC_KEY_BYTES|HEX_KEY_PATTERN)=' "$CH_INIT_FILE"
+        sed -n '/^derive_public_key() {$/,/^}$/p' "$CH_INIT_FILE"
+        printf 'derive_public_key "$1"\n'
+    } >"$work/derive.sh"
+    for vector in "${vectors[@]}"; do
+        [[ "$(bash "$work/derive.sh" "${vector%%:*}")" == "${vector##*:}" ]] || outcome=1
+    done
+    ! bash "$work/derive.sh" 9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f6 >/dev/null 2>&1 || outcome=1
+    sed -n '/^derive_public_key() {$/,/^}$/p' "$CH_INIT_FILE" | grep -q 'SECRETS_DIR' && outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+routine_derivation_failure_stops_init() {
+    local work outcome=0
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-prefix.XXXXXX")"
+    mkdir "$work/secrets"
+    chmod 0700 "$work/secrets"
+    sed 's/^readonly ED25519_PKCS8_PREFIX=302e/readonly ED25519_PKCS8_PREFIX=312e/' "$CH_INIT_FILE" >"$work/init.sh"
+    ! bash "$work/init.sh" refuse.example >"$work/run.log" 2>&1 || outcome=1
+    grep -q 'the routine public key could not be derived from the seed' "$work/run.log" || outcome=1
+    [[ ! -e "$work/secrets/command-keys.yaml" && ! -e "$work/secrets/command_routine_seed" ]] || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+routine_case() {
+    local description="$1" expected_text="$2" mutation="$3" secrets="$4" backup="$5" log="$6" seed_text="$7" status=0
+    rm -rf "${secrets:?}/command_routine_seed" "${secrets:?}/command-keys.yaml" "${secrets:?}/seed2"
+    cp -a "$backup/command_routine_seed" "$backup/command-keys.yaml" "$secrets/"
+    (cd "$secrets" && eval "$mutation")
+    if bash "$secrets/../init.sh" refuse.example >"$log" 2>&1; then
+        status=1
+    fi
+    grep -qF -- "$expected_text" "$log" || status=1
+    ! grep -qF -- "$seed_text" "$log" || status=1
+    [[ "$status" -eq 0 ]] || printf 'routine case failed: %s\n' "$description" >&2
+    return "$status"
+}
+
+routine_pair_is_checked_on_rerun() {
+    local work outcome=0 secrets seed_text before after case_args mutated='is not the keys file init.sh writes for the seed'
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-pair.XXXXXX")"
+    mkdir "$work/secrets" "$work/backup"
+    chmod 0700 "$work/secrets"
+    secrets="$work/secrets"
+    cp "$CH_INIT_FILE" "$work/init.sh"
+    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
+    grep -q 'routine command key routine-1 expires on [0-9]\{4\}-[0-9][0-9]-[0-9][0-9]' "$work/first.log" || outcome=1
+    [[ "$(stat -c %u:%g:%a:%h:%s "$secrets/command_routine_seed")" == 65532:65532:400:1:65 ]] || outcome=1
+    [[ "$(stat -c %u:%g:%a:%h "$secrets/command-keys.yaml")" == 0:0:644:1 ]] || outcome=1
+    seed_text="$(cat "$secrets/command_routine_seed")"
+    [[ "$seed_text" =~ ^[0123456789abcdef]{64}$ ]] || outcome=1
+    ! grep -qF "$seed_text" "$work/first.log" || outcome=1
+    cp -a "$secrets/command_routine_seed" "$secrets/command-keys.yaml" "$work/backup/"
+    before="$(cksum "$secrets/command_routine_seed" "$secrets/command-keys.yaml")"
+    bash "$work/init.sh" refuse.example >"$work/same.log" 2>&1 || outcome=1
+    after="$(cksum "$secrets/command_routine_seed" "$secrets/command-keys.yaml")"
+    [[ "$before" == "$after" ]] || outcome=1
+    sed -e "s/public_key: [0-9a-f]\{64\}/public_key: PUBLIC_KEY/" -e 's/not_before: [0-9]*/not_before: NOT_BEFORE/' -e 's/not_after: [0-9]*/not_after: NOT_AFTER/' \
+        "$secrets/command-keys.yaml" | cmp -s - "$TESTS_DIR/expected-command-keys.yaml" || outcome=1
+    case_args=("$secrets" "$work/backup" "$work/case.log" "$seed_text")
+    routine_case 'seed without newline' 'is not 65 bytes long' 'truncate -s 64 command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'seed of 66 bytes' 'is not 65 bytes long' 'printf a >>command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'uppercase seed' 'is not the 64 lowercase hex' 'tr a-f A-F <command_routine_seed >seed2 && cat seed2 >command_routine_seed && rm seed2' "${case_args[@]}" || outcome=1
+    routine_case 'seed with a NUL' 'is not the 64 lowercase hex' "printf '\\\\0' | dd of=command_routine_seed bs=1 seek=7 conv=notrunc 2>/dev/null" "${case_args[@]}" || outcome=1
+    routine_case 'seed symlink' 'must be a regular file' 'cp command_routine_seed seed2 && rm command_routine_seed && ln -s seed2 command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'seed fifo' 'must be a regular file' 'rm command_routine_seed && mkfifo command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'seed wrong owner' 'must be a regular file owned by' 'chown 0:0 command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'seed two links' 'more than one hard link' 'ln command_routine_seed seed2' "${case_args[@]}" || outcome=1
+    routine_case 'lone seed' 'only one of' 'rm command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'lone keys file' 'only one of' 'rm command_routine_seed' "${case_args[@]}" || outcome=1
+    routine_case 'keys file mode 0600' 'must have mode 644' 'chmod 0600 command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'other public key' "$mutated" 'sed -i -E "s/public_key: [0-9a-f]{64}/public_key: 1111111111111111111111111111111111111111111111111111111111111111/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'empty public key' "$mutated" 'sed -i "s/public_key: .*/public_key: /" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'seed ends in a non-newline byte' 'is not the 64 lowercase hex' "printf a | dd of=command_routine_seed bs=1 seek=64 conv=notrunc 2>/dev/null" "${case_args[@]}" || outcome=1
+    routine_case 'not_after moved' "$mutated" 'sed -i "s/not_after: \(.*\)/not_after: \11/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'actions widened' "$mutated" 'sed -i "s/actions: .*/actions: [ping, collect_status, isolate]/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'actions empty' "$mutated" 'sed -i "s/actions: .*/actions: []/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'actions dropped' "$mutated" 'sed -i "/actions:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'not_after dropped' 'is not the keys file init.sh writes' 'sed -i "/not_after:/d" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'trailing line' "$mutated" 'printf "  extra: 1\n" >>command-keys.yaml' "${case_args[@]}" || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+routine_pair_wiring_is_exact() {
+    local ok=0
+    [[ "$(grep -c 'command_routine_seed' "$COMPOSE_FILE")" -eq 3 && "$(grep -c 'command_keys' "$COMPOSE_FILE")" -eq 2 ]] || ok=1
+    named_service platform | grep -q 'command_routine_seed, command_keys\]' || ok=1
+    [[ "$(cat "$CONFIG_DIR/commands-nats.yaml")" == 'url: tls://nats:4222
+tls_first: true
+ca_file: /run/secrets/pg_ca
+user: platform
+password_file: /run/secrets/nats_platform_password' ]] || ok=1
+    grep -qx '  commands.nats_file: /etc/ostyr/commands-nats.yaml' "$CONFIG_DIR/module.yaml" || ok=1
+    grep -qx '  commands.keys_file: /run/secrets/command_keys' "$CONFIG_DIR/module.yaml" || ok=1
+    grep -qx '  commands.routine_seed_file: /run/secrets/command_routine_seed' "$CONFIG_DIR/module.yaml" || ok=1
+    grep -qx '  commands.key_id: routine-1' "$CONFIG_DIR/module.yaml" || ok=1
+    grep -qx 'readonly ROUTINE_KEY_DAYS=825' "$CH_INIT_FILE" || ok=1
+    grep -qx "readonly ROUTINE_ACTIONS='\[ping, collect_status\]'" "$CH_INIT_FILE" || ok=1
+    ! named_service platform | grep -q 'natsinit' || ok=1
+    [[ "$ok" -eq 0 ]]
 }
 
 natsinit_stub() {
@@ -2389,7 +2507,7 @@ database: ostyr' ]]
 }
 
 platform_holds_only_the_events_password() {
-    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password\]' \
+    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys\]' \
         && [[ "$(grep -c 'clickhouse_events_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -2705,7 +2823,7 @@ definitions_are_pinned() {
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
         '  gateway_tls_key:' '    file: ./secrets/gateway_tls.key' '  gateway_tls_cert:' '    file: ./secrets/gateway_tls.crt' \
         '  nats_server_key:' '    file: ./secrets/nats_server.key' '  nats_server_cert:' '    file: ./secrets/nats_server.crt' '  nats_conf:' '    file: ./secrets/nats.conf' \
-        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' \
+        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' '  command_routine_seed:' '    file: ./secrets/command_routine_seed' '  command_keys:' '    file: ./secrets/command-keys.yaml' \
         '  clickhouse_server_key:' '    file: ./secrets/clickhouse_server.key' '  clickhouse_server_cert:' '    file: ./secrets/clickhouse_server.crt' \
         '  clickhouse_users:' '    file: ./secrets/clickhouse_users' '  clickhouse_schema_password:' '    file: ./secrets/clickhouse_schema_password' \
         '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' \
@@ -2810,7 +2928,7 @@ compose_config_accepts() {
     local scratch name
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -2823,7 +2941,7 @@ parsed_config_passes() {
     local scratch name status=0
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -2873,7 +2991,7 @@ for refused_secret in pg_password pg_service_password pg_server store_key; do
 done
 expect "the web service runs ostyr-web-ui on its own settings file" web_has 'command: \["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"\]'
 expect "the platform trusts the web and WAF addresses only as forwarders, the web UI and passkey enrolment the WAF address only" forwarders_agree_with_addresses
-expect "the module file selects the seventeen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events' "$COMPOSE_DIR/config/module.yaml"
+expect "the module file selects the eighteen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands' "$COMPOSE_DIR/config/module.yaml"
 expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
 expect "the events row policy tenant is the module file tenant" test "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" = "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/module.yaml")"
@@ -2961,6 +3079,10 @@ expect "the NATS consumer accounts are scoped to one durable each and have no cr
 expect "the nats.conf written by the real init.sh equals the committed golden file" nats_conf_matches_golden
 expect "init.sh refuses an existing nats.conf that is not its own rendering, by name" nats_init_refuses_other_conf
 expect "the platform NATS password is mounted only into the platform service and init.sh makes it" nats_platform_password_is_platform_only
+expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text" routine_derivation_matches_rfc8032
+expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
+expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
+expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
 expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
     printf 'skipped init.sh refuses a planted password file (STATIC_TEST_SKIP_PLANTED=1)\n'

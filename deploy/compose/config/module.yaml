@@ -3,11 +3,15 @@ version: 0.0.0
 tenant: default
 listen: 0.0.0.0:8443
 settings:
-  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events
+  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands
   pg_settings: /etc/ostyr/pg.yaml
   risk.weights_file: /etc/ostyr/risk-weights.yaml
   status.page_file: /etc/ostyr/status-page.yaml
   events.settings_file: /etc/ostyr/events-fetch.yaml
+  commands.nats_file: /etc/ostyr/commands-nats.yaml
+  commands.keys_file: /run/secrets/command_keys
+  commands.routine_seed_file: /run/secrets/command_routine_seed
+  commands.key_id: routine-1
   tls_certificate: /run/secrets/api_tls_cert
   tls_key: /run/secrets/api_tls_key
   accounts_store: /var/lib/ostyr/accounts.json

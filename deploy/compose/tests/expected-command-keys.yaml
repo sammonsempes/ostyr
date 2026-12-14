@@ -1,0 +1,7 @@
+keys:
+  - id: routine-1
+    class: routine
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [ping, collect_status]
