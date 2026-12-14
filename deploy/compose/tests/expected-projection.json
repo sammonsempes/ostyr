@@ -1414,6 +1414,22 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m0s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "https",
+          "127.0.0.1:8443",
+          "platform",
+          "/run/secrets/pg_ca",
+          "/health",
+          "3000"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "passkey_pg": {},
@@ -1503,6 +1519,22 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m0s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "https",
+          "127.0.0.1:8443",
+          "platform",
+          "/run/secrets/pg_ca",
+          "/health",
+          "3000"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": {},
@@ -1954,6 +1986,19 @@
         "XDG_CONFIG_HOME": "/run/ostyr-waf-xdg/config",
         "XDG_DATA_HOME": "/run/ostyr-waf-xdg/data"
       },
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m0s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "tcp",
+          "127.0.0.1:8443",
+          "3000"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-waf:local",
       "logging": {
         "driver": "json-file",
@@ -2169,6 +2214,22 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m0s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "https",
+          "127.0.0.1:9443",
+          "platform",
+          "/run/secrets/pg_ca",
+          "/health",
+          "3000"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": {

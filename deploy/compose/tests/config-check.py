@@ -35,11 +35,22 @@ def project(config, compose_dir):
     return json.dumps(projected, indent=2, sort_keys=True) + "\n"
 
 
+def read_config():
+    try:
+        return json.load(sys.stdin)
+    except json.JSONDecodeError as error:
+        print("FAIL compose refused the project: its output is not JSON (" + error.msg + ")")
+        return None
+
+
 def main():
+    config = read_config()
+    if config is None:
+        return 1
     if sys.argv[1] == "--print":
-        sys.stdout.write(project(json.load(sys.stdin), os.path.realpath(sys.argv[2])))
+        sys.stdout.write(project(config, os.path.realpath(sys.argv[2])))
         return 0
-    actual = project(json.load(sys.stdin), os.path.realpath(sys.argv[1]))
+    actual = project(config, os.path.realpath(sys.argv[1]))
     with open(sys.argv[2], encoding="ascii") as handle:
         expected = handle.read()
     if actual == expected:
