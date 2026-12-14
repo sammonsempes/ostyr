@@ -1,14 +1,20 @@
 use crate::error::GatewayError;
 use crate::heartbeat::gateway_tick;
-use crate::model::{GatewayFile, MODULE, RELOAD_REQUEST_ID, SUMMARY_INTERVAL_MS};
+use crate::model::{Gateway, GatewayFile, SettingsGuard, MODULE, RELOAD_REQUEST_ID, SUMMARY_INTERVAL_MS};
 use crate::orders::orders_source;
+#[cfg(unix)]
+use crate::packages::{package_cap, packages_source};
 use crate::publish::{gateway_sink, spawn_summary};
-use crate::session::new_gateway;
-use crate::settings::open_settings_guarding;
+use crate::session::new_gateway_with_cap;
+use crate::settings::open_settings_guarded;
 use agent_channel::app::{alerting_audit, debounce, keep_signals, reload_context, shared_log_audit};
+#[cfg(unix)]
+use agent_channel::model::PackagesState;
 use agent_channel::model::Sources;
+#[cfg(unix)]
+use agent_channel::packages::new_packages;
 use agent_channel::server_app::{run_server, run_server_ticking, ServerFile};
-use agent_channel::types::{ReadySender, ShutdownSignal};
+use agent_channel::types::{ReadySender, SharedPackages, ShutdownSignal};
 use core_audit::log::open_file_log;
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::load::load_file;
@@ -21,6 +27,41 @@ use tokio::net::TcpListener;
 
 pub fn load_gateway_file(path: &Path) -> Result<GatewayFile, GatewayError> {
     Ok(load_file::<GatewayFile>(path)?)
+}
+
+
+/// What a settings reload may not point the package directory at: the command directory, the heartbeat file and both audit files.
+pub fn settings_guard(server: &ServerFile, gateway: &GatewayFile) -> SettingsGuard {
+    SettingsGuard {
+        heartbeat: gateway.heartbeat_file.clone(),
+        reserved: [
+            Some(server.commands_dir.clone()),
+            gateway.heartbeat_file.clone(),
+            Some(gateway.audit_file.clone()),
+            Some(server.audit_file.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        package_cap: Arc::default(),
+    }
+}
+
+
+/// The package store of the gateway: its source reads the settings snapshot of each fetch and its cap is the live cell.
+#[cfg(unix)]
+pub fn mounted_packages(shared: &Arc<Gateway>, guard: &SettingsGuard) -> Option<SharedPackages> {
+    Some(Arc::new(PackagesState {
+        max_concurrent: package_cap(guard),
+        ..new_packages(packages_source(Arc::clone(shared)))
+    }))
+}
+
+
+/// The package directory is a Unix feature; elsewhere no route is mounted.
+#[cfg(not(unix))]
+pub fn mounted_packages(_shared: &Arc<Gateway>, _guard: &SettingsGuard) -> Option<SharedPackages> {
+    None
 }
 
 
@@ -37,21 +78,22 @@ pub async fn run_gateway(
         path: gateway.audit_file.clone(),
         source,
     })?);
-    let engine = Arc::new(open_settings_guarding(
+    let guard = settings_guard(&server, &gateway);
+    let engine = Arc::new(open_settings_guarded(
         gateway.settings_file.clone(),
         alerting_audit(shared_log_audit(&log)),
         reload_context(&gateway.settings_file, MODULE, PLATFORM_TENANT, RELOAD_REQUEST_ID),
-        gateway.heartbeat_file.clone(),
+        guard.clone(),
     )?);
     let _watch = watch_files(Arc::clone(&engine), std::slice::from_ref(&gateway.settings_file), debounce())?;
     let _signals = keep_signals(Arc::clone(&engine))?;
-    let shared = Arc::new(new_gateway(engine));
+    let shared = Arc::new(new_gateway_with_cap(engine, Arc::clone(&guard.package_cap)));
     let _summary = spawn_summary(Arc::clone(&shared.refusals), millis(SUMMARY_INTERVAL_MS));
     let ticking = gateway.heartbeat_file.map(|path| gateway_tick(Arc::clone(&shared), path));
     let sources = Sources {
         commands: orders_source(Arc::clone(&shared)),
-        events: gateway_sink(shared),
-        packages: None,
+        events: gateway_sink(Arc::clone(&shared)),
+        packages: mounted_packages(&shared, &guard),
         desktop: None,
     };
     match ticking {

@@ -246,6 +246,16 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         orders_busy: refusals.orders_busy.load(Ordering::SeqCst),
         orders_backing_off: refusals.orders_backing_off.load(Ordering::SeqCst),
         orders_failed: refusals.orders_failed.load(Ordering::SeqCst),
+        packages_served: refusals.packages_served.load(Ordering::SeqCst),
+        packages_bytes: refusals.packages_bytes.load(Ordering::SeqCst),
+        packages_refused_name: refusals.packages_refused_name.load(Ordering::SeqCst),
+        packages_refused_unset: refusals.packages_refused_unset.load(Ordering::SeqCst),
+        packages_refused_missing: refusals.packages_refused_missing.load(Ordering::SeqCst),
+        packages_refused_symlink: refusals.packages_refused_symlink.load(Ordering::SeqCst),
+        packages_refused_not_regular: refusals.packages_refused_not_regular.load(Ordering::SeqCst),
+        packages_refused_size: refusals.packages_refused_size.load(Ordering::SeqCst),
+        packages_refused_directory: refusals.packages_refused_directory.load(Ordering::SeqCst),
+        packages_refused_unavailable: refusals.packages_refused_unavailable.load(Ordering::SeqCst),
     }
 }
 

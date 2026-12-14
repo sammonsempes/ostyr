@@ -7,24 +7,29 @@ mod binary_types;
 mod nats_stub;
 
 
-use agent_channel::client::{connect_channel, push_events, subscribe};
+use agent_channel::client::{connect_channel, heartbeat, push_events, subscribe};
+use agent_channel::error::FetchError;
+use agent_channel::fetch::request_stream;
 use agent_channel::model::ClientTlsPaths;
 use agent_channel::proto::EventBatch;
 use agent_channel::tls::client_config;
+use agent_channel::types::{DialFn, SharedClientConfig};
 use binary_types::{Failure, TestResult};
 use futures_util::StreamExt;
 use nats_stub::{kill_connections, lock, start_stub, wait_until, StoredOrder};
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
+use tonic::Code;
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-event-gateway");
@@ -34,6 +39,9 @@ const SERVER_NAME: &str = "localhost";
 
 
 const AGENT_URI: &str = "urn:ostyr:agent:acme:agent-1";
+
+
+const SECOND_AGENT_URI: &str = "urn:ostyr:agent:acme:agent-2";
 
 
 const PRIVATE_MODE: u32 = 0o600;
@@ -97,10 +105,16 @@ struct Site {
     server_file: PathBuf,
     gateway_file: PathBuf,
     client: ClientTlsPaths,
+    second: ClientTlsPaths,
 }
 
 
 fn write_site(dir: &Path, nats_port: u16) -> Result<Site, Failure> {
+    write_site_with(dir, nats_port, "")
+}
+
+
+fn write_site_with(dir: &Path, nats_port: u16, gateway_extra: &str) -> Result<Site, Failure> {
     let authority_key = KeyPair::generate()?;
     let mut authority_params = CertificateParams::new(Vec::<String>::new())?;
     authority_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -116,9 +130,16 @@ fn write_site(dir: &Path, nats_port: u16) -> Result<Site, Failure> {
     agent_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     agent_params.subject_alt_names.push(SanType::URI(Ia5String::try_from(AGENT_URI)?));
     let agent = write_leaf(dir, "agent", &issuer, agent_params)?;
+    let mut second_params = CertificateParams::new(Vec::<String>::new())?;
+    second_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    second_params.subject_alt_names.push(SanType::URI(Ia5String::try_from(SECOND_AGENT_URI)?));
+    let second = write_leaf(dir, "second", &issuer, second_params)?;
     fs::write(dir.join("revoked.yaml"), "revoked_serials: []\n")?;
     fs::write(dir.join("channel.yaml"), "{}\n")?;
-    fs::write(dir.join("gateway.yaml"), format!("nats_url: \"nats://127.0.0.1:{nats_port}\"\n"))?;
+    fs::write(
+        dir.join("gateway.yaml"),
+        format!("nats_url: \"nats://127.0.0.1:{nats_port}\"\n{gateway_extra}"),
+    )?;
     let server_file = dir.join("server.yaml");
     fs::write(
         &server_file,
@@ -150,6 +171,11 @@ fn write_site(dir: &Path, nats_port: u16) -> Result<Site, Failure> {
         client: ClientTlsPaths {
             certificate: agent.certificate,
             key: agent.key,
+            platform_ca: ca.clone(),
+        },
+        second: ClientTlsPaths {
+            certificate: second.certificate,
+            key: second.key,
             platform_ca: ca,
         },
     })
@@ -446,4 +472,228 @@ fn an_audit_path_with_escapes_is_refused_on_one_escaped_line() -> TestResult {
     let text = String::from_utf8(output.stderr.clone())?;
     assert!(!text.contains('\u{1b}'), "{text:?}");
     refused_without_serving(&output, "\\u{1b}")
+}
+
+
+const THREE_MIB: usize = 3 * 1_048_576;
+
+
+const FILL_PERIOD: usize = 251;
+
+
+const GOOD_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const LINK_DIGEST: &str = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const MISSING_DIGEST: &str = "2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
+
+const RAISED_CAP: u32 = 2;
+
+
+const RELOAD_ATTEMPTS: u32 = 100;
+
+
+const RELOAD_POLL: Duration = Duration::from_millis(100);
+
+
+fn content() -> Vec<u8> {
+    (0..THREE_MIB).map(|index| u8::try_from(index % FILL_PERIOD).unwrap_or(0)).collect()
+}
+
+
+fn store_in(dir: &Path) -> Result<PathBuf, Failure> {
+    let store = dir.join("store");
+    fs::create_dir(&store)?;
+    fs::set_permissions(&store, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))?;
+    fs::write(store.join(GOOD_DIGEST), content())?;
+    fs::write(dir.join("outside"), b"outside the store")?;
+    std::os::unix::fs::symlink(dir.join("outside"), store.join(LINK_DIGEST))?;
+    Ok(store)
+}
+
+
+fn dial_with(address: SocketAddr, config: SharedClientConfig) -> Box<DialFn> {
+    Box::new(move || {
+        let dial_config = Arc::clone(&config);
+        Box::pin(async move { connect_channel(address, dial_config, SERVER_NAME).await })
+    })
+}
+
+
+async fn fetched(dial: &DialFn, digest: &str) -> Result<Result<Vec<u8>, FetchError>, Failure> {
+    match tokio::time::timeout(HANG_GUARD, request_stream(dial, digest)).await? {
+        Err(error) => Ok(Err(error)),
+        Ok(frames) => {
+            let items: Vec<_> = tokio::time::timeout(HANG_GUARD, frames.collect::<Vec<_>>()).await?;
+            Ok(items.into_iter().try_fold(Vec::new(), |mut kept, item| match item {
+                Ok(frame) => {
+                    kept.extend_from_slice(&frame.data);
+                    Ok(kept)
+                }
+                Err(status) => Err(FetchError::Refused(status.code())),
+            }))
+        }
+    }
+}
+
+
+fn refusal_code(outcome: Result<Vec<u8>, FetchError>) -> Result<Code, Failure> {
+    match outcome {
+        Err(FetchError::Refused(code)) => Ok(code),
+        other => Err(format!("not a refusal: {:?}", other.map(|bytes| bytes.len())).into()),
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_a_package_over_mtls_and_refuses_a_link_and_a_missing_name() -> TestResult {
+    let dir = tempdir()?;
+    let store = store_in(dir.path())?;
+    let site = write_site_with(dir.path(), 1, &format!("packages_dir: {}\n", store.display()))?;
+    let running = start(&site)?;
+    let dial = dial_with(running.address, client_config(&site.client)?);
+    let beat = tokio::time::timeout(
+        HANG_GUARD,
+        heartbeat(connect_channel(running.address, client_config(&site.client)?, SERVER_NAME).await?, "test"),
+    )
+    .await?;
+    assert!(beat.is_ok());
+    assert!(fetched(&dial, GOOD_DIGEST).await?? == content());
+    assert_eq!(refusal_code(fetched(&dial, LINK_DIGEST).await?)?, Code::NotFound);
+    assert_eq!(refusal_code(fetched(&dial, MISSING_DIGEST).await?)?, Code::NotFound);
+    stop_with(running, "-INT")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_package_directory_every_fetch_is_not_found() -> TestResult {
+    let dir = tempdir()?;
+    let site = write_site(dir.path(), 1)?;
+    let running = start(&site)?;
+    let dial = dial_with(running.address, client_config(&site.client)?);
+    assert_eq!(refusal_code(fetched(&dial, GOOD_DIGEST).await?)?, Code::NotFound);
+    stop_with(running, "-INT")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fetch_cap_is_a_live_setting_read_by_the_running_gateway() -> TestResult {
+    let dir = tempdir()?;
+    let store = store_in(dir.path())?;
+    let text = |cap: u32| format!("packages_dir: {}\nmax_package_fetches: {cap}\n", store.display());
+    let site = write_site_with(dir.path(), 1, &text(1))?;
+    let running = start(&site)?;
+    let first = dial_with(running.address, client_config(&site.client)?);
+    let second = dial_with(running.address, client_config(&site.second)?);
+    let mut held = tokio::time::timeout(HANG_GUARD, request_stream(&first, GOOD_DIGEST)).await??;
+    assert!(tokio::time::timeout(HANG_GUARD, held.message()).await??.is_some());
+    assert_eq!(refusal_code(fetched(&second, GOOD_DIGEST).await?)?, Code::ResourceExhausted);
+    fs::write(
+        dir.path().join("gateway.yaml"),
+        format!("nats_url: \"nats://127.0.0.1:1\"\n{}", text(RAISED_CAP)),
+    )?;
+    send(&running, "-HUP")?;
+    let mut served = None;
+    let mut attempts = 0;
+    while served.is_none() && attempts < RELOAD_ATTEMPTS {
+        match fetched(&second, GOOD_DIGEST).await? {
+            Ok(bytes) => served = Some(bytes),
+            Err(_) => tokio::time::sleep(RELOAD_POLL).await,
+        }
+        attempts += 1;
+    }
+    assert!(served == Some(content()), "the raised cap never applied");
+    drop(held);
+    stop_with(running, "-INT")
+}
+
+
+const FIFO_DIGEST: &str = "3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const DIRECTORY_DIGEST: &str = "4123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const HUGE_DIGEST: &str = "5123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const EMPTY_DIGEST: &str = "6123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const FIFO_MODE: u32 = 0o600;
+
+
+fn sha256_of(bytes: &[u8]) -> Result<String, Failure> {
+    let mut child = Command::new("sha256sum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    child.stdin.take().ok_or("no stdin")?.write_all(bytes)?;
+    let output = child.wait_with_output()?;
+    Ok(String::from_utf8(output.stdout)?
+        .split_whitespace()
+        .next()
+        .ok_or("no digest printed")?
+        .to_owned())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_names_and_files_are_refused_through_the_binary_and_a_good_fetch_matches_its_digest() -> TestResult {
+    let dir = tempdir()?;
+    let store = store_in(dir.path())?;
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        store.join(FIFO_DIGEST),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(FIFO_MODE),
+        0,
+    )?;
+    fs::create_dir(store.join(DIRECTORY_DIGEST))?;
+    fs::File::create(store.join(HUGE_DIGEST))?.set_len(agent_command::model::MAX_PACKAGE_BYTES + 1)?;
+    fs::File::create(store.join(EMPTY_DIGEST))?;
+    let site = write_site_with(dir.path(), 1, &format!("packages_dir: {}\n", store.display()))?;
+    let running = start(&site)?;
+    let dial = dial_with(running.address, client_config(&site.client)?);
+    let upper = GOOD_DIGEST.to_uppercase();
+    let long = format!("{GOOD_DIGEST}0");
+    assert!(matches!(fetched(&dial, &long).await?, Err(FetchError::FrameTooLarge)));
+    for name in ["../outside", upper.as_str(), ""] {
+        assert_eq!(refusal_code(fetched(&dial, name).await?)?, Code::InvalidArgument, "{name:?}");
+    }
+    for name in [FIFO_DIGEST, DIRECTORY_DIGEST, HUGE_DIGEST, EMPTY_DIGEST, LINK_DIGEST, MISSING_DIGEST] {
+        assert_eq!(refusal_code(fetched(&dial, name).await?)?, Code::NotFound, "{name}");
+    }
+    let bytes = fetched(&dial, GOOD_DIGEST).await??;
+    let fetched_digest = sha256_of(&bytes)?;
+    let stored_digest = sha256_of(&fs::read(store.join(GOOD_DIGEST))?)?;
+    writeln!(
+        std::io::stdout(),
+        "fetched {} bytes, sha256 {fetched_digest}, stored sha256 {stored_digest}",
+        bytes.len()
+    )?;
+    assert_eq!(fetched_digest, stored_digest);
+    stop_with(running, "-INT")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_a_certificate_never_reaches_the_package_store() -> TestResult {
+    let dir = tempdir()?;
+    let store = store_in(dir.path())?;
+    let site = write_site_with(dir.path(), 1, &format!("packages_dir: {}\n", store.display()))?;
+    let running = start(&site)?;
+    let mut bare = rustls::ClientConfig::builder_with_provider(agent_channel::tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(agent_channel::tls::root_store(&site.client.platform_ca)?)
+        .with_no_client_auth();
+    bare.alpn_protocols.push(agent_channel::model::ALPN_H2.to_vec());
+    let dial = dial_with(running.address, Arc::new(bare));
+    assert!(fetched(&dial, GOOD_DIGEST).await?.is_err());
+    let dial_authenticated = dial_with(running.address, client_config(&site.client)?);
+    assert!(fetched(&dial_authenticated, GOOD_DIGEST).await?.is_ok());
+    stop_with(running, "-INT")
 }

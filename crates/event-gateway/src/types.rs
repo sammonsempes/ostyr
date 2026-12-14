@@ -1,4 +1,8 @@
 use crate::model::OrderCursor;
+#[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use tokio::runtime::Runtime;
 
@@ -16,3 +20,8 @@ pub type RuntimeFn = fn(usize) -> std::io::Result<Runtime>;
 
 /// What one step of the walk of an orders subject gives: the payload to relay (`None` for a skipped message) and the cursor after it.
 pub type OrderStep = Option<(Option<Vec<u8>>, OrderCursor)>;
+
+
+/// Opens a digest name below the judged package directory; production passes `open_digest`, a test a double.
+#[cfg(unix)]
+pub type OpenAtFn = fn(&OwnedFd, &str) -> Result<OwnedFd, Errno>;

@@ -1,9 +1,12 @@
 //! Agent channel event sink publishing every event to NATS JetStream subject `events.<tenant>` (spec section 4).
 
+
 pub mod error;
 pub mod heartbeat;
 pub mod model;
 pub mod orders;
+#[cfg(unix)]
+pub mod packages;
 pub mod publish;
 pub mod run;
 pub mod serve;

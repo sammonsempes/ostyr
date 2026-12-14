@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 agent-channel = { version = "0.0.0", path = "../agent-channel" }
+agent-command = { path = "../agent-command" }
 async-nats = { version = "0.52", default-features = false, features = ["ring", "jetstream", "nkeys", "crypto", "server_2_10"] }
 bytes = "1.12.1"
 core-audit = { version = "0.0.0", path = "../core-audit" }
@@ -20,8 +21,10 @@ thiserror = "2"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync", "macros", "signal"] }
 tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_debug"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
 [dev-dependencies]
-agent-command = { path = "../agent-command" }
 command-issue = { version = "0.0.0", path = "../command-issue" }
 data-encoding = "2.11.1"
 ed25519-dalek = "3"
@@ -30,6 +33,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "time", "net", "io-util", "sync", "macros", "test-util", "signal"] }
+tonic = { version = "0.14", default-features = false }
 tracing-subscriber = "0.3"
 
 [lints]
