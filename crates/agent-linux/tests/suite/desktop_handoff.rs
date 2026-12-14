@@ -627,3 +627,93 @@ fn the_real_reader_and_chown_report_their_errors() -> TestResult {
     assert!(matches!(chown_file(&hostname, 1), Err(HandoffError::Errno(_))));
     Ok(())
 }
+
+
+const MAPPED_UID: u32 = 1001;
+
+
+const CHILD_ENV: &str = "AGENT_LINUX_RD3B_S4A_CHOWN_CHILD";
+
+
+const CHILD_TEST: &str = "desktop_handoff::the_public_write_hands_the_file_to_another_uid";
+
+
+const UNSHARE_PROGRAM: &str = "/usr/bin/unshare";
+
+
+const HANG_GUARD_POLLS: usize = 1200;
+
+
+const HANG_GUARD_POLL_MILLIS: u64 = 50;
+
+
+struct KillOnDrop(std::process::Child);
+
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::debug!(%error, "child already gone");
+        }
+        if let Err(error) = self.0.wait() {
+            tracing::warn!(%error, "child not reaped");
+        }
+    }
+}
+
+
+fn drain<Pipe: io::Read + Send + 'static>(pipe: Pipe) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Err(error) = io::Read::read_to_string(&mut io::BufReader::new(pipe), &mut text) {
+            tracing::warn!(%error, "pipe read failed");
+        }
+        text
+    })
+}
+
+
+fn mapped_uid_child_arm() -> TestResult {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    user_directory(root.path(), MAPPED_UID, OWNER_ONLY)?;
+    chown(root.path().join(MAPPED_UID.to_string()), Some(Uid::from_raw(MAPPED_UID)), None)?;
+    write_handoff(root.path(), MAPPED_UID, SESSION, &good())?;
+    let meta = fs::metadata(entry(root.path(), MAPPED_UID))?;
+    assert_eq!(meta.uid(), MAPPED_UID);
+    assert_eq!(meta.permissions().mode() & MODE_MASK, FILE_ONLY);
+    Ok(())
+}
+
+
+#[test]
+fn the_public_write_hands_the_file_to_another_uid() -> TestResult {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        mapped_uid_child_arm()
+    } else {
+        let mut spawned = std::process::Command::new(UNSHARE_PROGRAM)
+            .args(["--user", "--map-users=all", "--map-groups=all"])
+            .arg(std::env::current_exe()?)
+            .args([CHILD_TEST, "--exact", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stdout_reader = spawned.stdout.take().map(drain);
+        let stderr_reader = spawned.stderr.take().map(drain);
+        let mut guard = KillOnDrop(spawned);
+        let status = (0..HANG_GUARD_POLLS).find_map(|_| {
+            let polled = guard.0.try_wait();
+            if matches!(polled, Ok(None)) {
+                std::thread::sleep(std::time::Duration::from_millis(HANG_GUARD_POLL_MILLIS));
+            }
+            polled.transpose()
+        });
+        let finished = status.ok_or("hang guard: the uid child never finished")??;
+        drop(guard);
+        let stdout = stdout_reader.ok_or("stdout")?.join().map_err(|_| "stdout reader")?;
+        let stderr = stderr_reader.ok_or("stderr")?.join().map_err(|_| "stderr reader")?;
+        assert!(finished.success(), "{stdout} {stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        Ok(())
+    }
+}
