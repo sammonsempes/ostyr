@@ -95,7 +95,7 @@ SCRIPT="$scratch/all-scripts.sh"
 cat "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" >"$SCRIPT"
 report check_all "$SCRIPT"
 report shellcheck -x -S warning "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" "$TESTS_DIR/live.sh" "$TESTS_DIR/static-test.sh" \
-    "$TESTS_DIR/mutant-build.sh" "$TESTS_DIR/net-surface.sh" "$TESTS_DIR/net-attacks.sh" "$TESTS_DIR/net-relay-only.sh"
+    "$TESTS_DIR/mutant-build.sh" "$TESTS_DIR/net-surface.sh" "$TESTS_DIR/net-attacks.sh" "$TESTS_DIR/net-relay-only.sh" "$TESTS_DIR/net-handoff.sh"
 digest_ok() { grep -qE '^[0-9a-f]{64}  rustdesk$' "$ENDPOINT_DIR/SHA256SUMS"; }
 report digest_ok
 every_file_pinned() {
@@ -272,7 +272,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 9 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 10 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -454,6 +454,53 @@ run_survivor_check() {
     } >"$harness"
     bash "$harness" >/dev/null 2>"$scratch/survivor.err"
 }
+HANDOFF_PATCH="$ENDPOINT_DIR/patches/0017-handoff-reader.patch"
+handoff_patch_table() {
+    printf '%s\n' \
+        'const RUNTIME_ROOT: &str = "/run/user";' \
+        'const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;' \
+        'static READER: Mutex<()> = Mutex::new(());' \
+        'metadata.is_file() && metadata.uid() == euid && metadata.nlink() == 1 && metadata.len() > 0' \
+        'file.take(MAX_HANDOFF_BYTES + 1).read_to_end(&mut bytes).ok()?;' \
+        'if !same_inode(&handle, &named) {' \
+        'fs::remove_file(path).ok()?;' \
+        'let unchanged = TEMPORARY_PASSWORD.read().map(|current| *current == password).unwrap_or(false);' \
+        'tokio::time::sleep(Duration::from_secs(UNUSED_PASSWORD_SECONDS)).await;' \
+        '(euid != 0).then(|| take_from(Path::new(RUNTIME_ROOT), euid)).flatten()' \
+        'let Some(token) = crate::ostyr_handoff::take() else {' \
+        'hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "relay request with no handoff");' \
+        '        id: Config::get_id(),' \
+        '        token,'
+}
+handoff_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(handoff_patch_table)
+    for row in "${rows[@]}"; do
+        grep '^+' "$1" | grep -qF -- "$row" || return 1
+    done
+    ! grep -qE '^\+.*(log::|println!|eprintln!|dbg!)' "$1"
+}
+report handoff_patch_ok "$HANDOFF_PATCH"
+handoff_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(handoff_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vF -- "$row" "$HANDOFF_PATCH" >"$scratch/handoff-mutant.patch"
+        ! handoff_patch_ok "$scratch/handoff-mutant.patch" || return 1
+    done
+    { cat "$HANDOFF_PATCH"; echo '+        log::info!("password {}", password);'; } >"$scratch/handoff-mutant.patch"
+    ! handoff_patch_ok "$scratch/handoff-mutant.patch"
+}
+report handoff_patch_mutants
+handoff_patch_clears_the_pool_hunks() {
+    local name
+    for name in $(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | grep -v '^0017-'); do
+        ! grep -q 'ostyr_handoff' "$ENDPOINT_DIR/patches/$name" || return 1
+    done
+}
+report handoff_patch_clears_the_pool_hunks
 survivor_check_runs() {
     run_survivor_check "$1" '' || return 1
     ! run_survivor_check "$1" '123 sleep' && grep -q 'rdbuild process 123 sleep survives' "$scratch/survivor.err"

@@ -13,7 +13,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "$here/build-lib.sh" ]]; then endpoint_dir="$here"; else endpoint_dir="$(dirname "$here")"; fi
 readonly endpoint_dir
 mode="${1:?$USAGE}"
-[[ "$mode" =~ ^[0-9]{4}$ || "$mode" == "$KEEP_ONLY_FIRST" ]] || { echo "$USAGE" >&2; exit 1; }
+readonly HANDOFF_MUTANTS="reader-dropped nofollow-dropped owner-dropped unlink-dropped password-log timer-dropped"
+[[ "$mode" =~ ^[0-9]{4}$ || "$mode" == "$KEEP_ONLY_FIRST" || " $HANDOFF_MUTANTS " == *" ${mode#0017-} "* && "$mode" == 0017-* ]] || { echo "$USAGE" >&2; exit 1; }
 
 source_tree="$(realpath "$HOME/rustdesk")"
 out_dir="$HOME/$MUTANT_DIR_NAME"
@@ -33,6 +34,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
+mutate_handoff_patch() {
+    local from to
+    case "$mode" in
+    0017-reader-dropped) from='let Some(token) = crate::ostyr_handoff::take() else {' to='let Some(token) = Some(String::new()) else {' ;;
+    0017-nofollow-dropped) from='libc::O_NOFOLLOW | libc::O_NONBLOCK' to='libc::O_NONBLOCK | libc::O_NONBLOCK' ;;
+    0017-owner-dropped) from='metadata.uid() == euid' to='true' ;;
+    0017-unlink-dropped) from='fs::remove_file(path).ok()?;' to='fs::symlink_metadata(path).ok()?;' ;;
+    0017-password-log) from='.map(|mut current| *current = password.to_string())' to='.map(|mut current| { hbb_common::log::info!("installed {}", password); *current = password.to_string() })' ;;
+    0017-timer-dropped) from='rotate_if_unused(&password);' to='let _ = &password;' ;;
+    *) return 0 ;;
+    esac
+    python3 -I - "$SCRIPT_DIR/patches/0017-handoff-reader.patch" "$from" "$to" <<'PY'
+import sys
+path, old, new = sys.argv[1:4]
+text = open(path).read()
+assert text.count(old) == 1, "mutation text not found exactly once"
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
 prepare_scratch() {
     local line name label="$1" kept="$2" lines
     mkdir "$SCRIPT_DIR/patches"
@@ -47,6 +68,7 @@ prepare_scratch() {
             cp "$endpoint_dir/patches/$name" "$SCRIPT_DIR/patches/$name"
         fi
     done
+    mutate_handoff_patch
     (cd "$SCRIPT_DIR" && sha256sum patches/series patches/*.patch | awk '{print $1 "  " $2}') >"$sums"
     chmod -R go+rX "$SCRIPT_DIR"
     echo "ok   scratch series for $label:"
@@ -62,6 +84,7 @@ kept_for() {
     for name in $(series_names); do
         case "$mode" in
         "$KEEP_ONLY_FIRST") [[ "$name" == 0001-* ]] && kept+="$name|" ;;
+        0017-*) kept+="$name|" ;;
         *) [[ "$name" == "$mode"-* ]] || kept+="$name|" ;;
         esac
     done
