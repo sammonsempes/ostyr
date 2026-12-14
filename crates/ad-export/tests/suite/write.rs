@@ -655,6 +655,7 @@ pub fn settings_of(tenants: Vec<TenantEntry>, audit: &Path, age: &Path) -> AdExp
         audit_file: audit.display().to_string(),
         secrets_dir: "/s".to_owned(),
         age_key_file: age.display().to_string(),
+        heartbeat_file: None,
         interval_seconds: INTERVAL,
         deadline_seconds: DEADLINE,
         tenants,

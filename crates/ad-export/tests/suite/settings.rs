@@ -339,6 +339,7 @@ fn the_tenant_count_is_bounded() -> TestResult {
         audit_file: "/a".to_owned(),
         secrets_dir: "/b".to_owned(),
         age_key_file: "/c".to_owned(),
+        heartbeat_file: None,
         interval_seconds: INTERVAL,
         deadline_seconds: 1,
         tenants: Vec::new(),

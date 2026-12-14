@@ -11,6 +11,7 @@ mod document;
 mod entry;
 mod golden;
 mod harness;
+mod heartbeat;
 mod isolate;
 #[path = "../common/lab.rs"]
 mod lab;

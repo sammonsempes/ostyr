@@ -40,6 +40,7 @@ pub struct StartOnly {
     pub audit_file: String,
     pub secrets_dir: String,
     pub age_key_file: String,
+    pub heartbeat_file: Option<String>,
     pub tenants: Vec<(String, String)>,
 }
 
@@ -68,6 +69,7 @@ pub fn start_only_of(settings: &AdExportSettings) -> StartOnly {
         audit_file: settings.audit_file.clone(),
         secrets_dir: settings.secrets_dir.clone(),
         age_key_file: settings.age_key_file.clone(),
+        heartbeat_file: settings.heartbeat_file.clone(),
         tenants: settings
             .tenants
             .iter()
@@ -86,6 +88,8 @@ pub fn check_start_only(start: &StartOnly, candidate: &Served) -> Result<(), Sta
         Err(StartOnlyError::Field("secrets_dir"))
     } else if now.age_key_file != start.age_key_file {
         Err(StartOnlyError::Field("age_key_file"))
+    } else if now.heartbeat_file != start.heartbeat_file {
+        Err(StartOnlyError::Field("heartbeat_file"))
     } else if now.tenants.len() != start.tenants.len() {
         Err(StartOnlyError::TenantCount)
     } else {
@@ -128,6 +132,7 @@ pub fn served_state(config: &Served) -> ConfigState {
         ("audit_file".to_owned(), settings.audit_file.clone()),
         ("secrets_dir".to_owned(), settings.secrets_dir.clone()),
         ("age_key_file".to_owned(), settings.age_key_file.clone()),
+        ("heartbeat_file".to_owned(), settings.heartbeat_file.as_deref().unwrap_or("").to_owned()),
         ("interval_seconds".to_owned(), settings.interval_seconds.to_string()),
         ("deadline_seconds".to_owned(), settings.deadline_seconds.to_string()),
     ];

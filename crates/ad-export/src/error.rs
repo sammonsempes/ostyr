@@ -96,6 +96,8 @@ pub enum ServiceError {
     Audit(#[source] core_audit::error::AuditError),
     #[error("salt_unreadable: the random salt could not be read: {0}")]
     Salt(#[source] std::io::Error),
+    #[error("heartbeat_file_refused: {0}")]
+    Heartbeat(#[from] crate::heartbeat::PrepareError),
     #[error("the reload thread ended badly")]
     ReloadThread,
 }

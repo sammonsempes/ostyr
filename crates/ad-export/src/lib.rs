@@ -12,6 +12,7 @@ pub mod document;
 pub mod entry;
 pub mod error;
 pub mod frames;
+pub mod heartbeat;
 pub mod isolate;
 pub mod outcome;
 pub mod reload;

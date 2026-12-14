@@ -205,6 +205,7 @@ fn the_state_has_one_key_per_field_and_the_bind_account_only_as_a_salted_digest(
         "age_key_file",
         "audit_file",
         "deadline_seconds",
+        "heartbeat_file",
         "interval_seconds",
         "secrets_dir",
         "tenants[0].base_dn",
