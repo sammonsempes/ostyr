@@ -242,6 +242,10 @@
       "file": "secrets/nats_metrics_password",
       "name": "ostyr_nats_metrics_password"
     },
+    "nats_platform_password": {
+      "file": "secrets/nats_platform_password",
+      "name": "ostyr_nats_platform_password"
+    },
     "nats_server_cert": {
       "file": "secrets/nats_server.crt",
       "name": "ostyr_nats_server_cert"
@@ -1579,6 +1583,10 @@
         {
           "source": "zitadel_login_token",
           "target": "/run/secrets/zitadel_login_token"
+        },
+        {
+          "source": "nats_platform_password",
+          "target": "/run/secrets/nats_platform_password"
         }
       ],
       "security_opt": [

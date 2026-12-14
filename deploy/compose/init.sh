@@ -60,6 +60,8 @@ readonly NATS_MAX_FILE_STORE=2G
 readonly NATS_STREAM=events
 readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
+readonly NATS_ORDERS_SUBJECT='orders.*.*'
+readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
 readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec)
@@ -180,7 +182,7 @@ is_present() {
 
 expected_owner() {
     case "$1" in
-    api_tls.key | pg_service_password | store.key | enrol_store.key) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     clickhouse_events_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
@@ -318,7 +320,7 @@ ACCOUNT
 }
 
 nats_accounts() {
-    local admin_password="$1" gateway_password="$2" siem_password="$3" metrics_password="$4" detection_password="$5"
+    local admin_password="$1" gateway_password="$2" siem_password="$3" metrics_password="$4" detection_password="$5" platform_password="$6"
     cat <<ACCOUNTS
 accounts {
     EVENTS {
@@ -326,6 +328,8 @@ accounts {
         users: [{ user: admin, password: "$admin_password" }]
         exports: [
             { service: "events.*", accounts: [GATEWAY] }
+            { service: "$NATS_ORDERS_SUBJECT", accounts: [PLATFORM] }
+            { service: "$NATS_ORDERS_DIRECT_GET", accounts: [GATEWAY], response_type: stream }
             { service: "$NATS_DEAD_SUBJECT", accounts: [SIEM, METRICS, DETECTION] }
 $(nats_consumer_exports)
         ]
@@ -334,9 +338,20 @@ $(nats_consumer_exports)
         users: [{
             user: gateway
             password: "$gateway_password"
-            permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }
+            permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }
         }]
-        imports: [{ service: { account: EVENTS, subject: "events.*" } }]
+        imports: [
+            { service: { account: EVENTS, subject: "events.*" } }
+            { service: { account: EVENTS, subject: "$NATS_ORDERS_DIRECT_GET" }, to: "$NATS_JS_PREFIX.DIRECT.GET.orders" }
+        ]
+    }
+    PLATFORM {
+        users: [{
+            user: platform
+            password: "$platform_password"
+            permissions: { publish: { allow: ["$NATS_ORDERS_SUBJECT"] }, subscribe: { allow: ["_INBOX_platform.>"] } }
+        }]
+        imports: [{ service: { account: EVENTS, subject: "$NATS_ORDERS_SUBJECT" } }]
     }
 $(nats_consumer_account SIEM siem_ingest "$siem_password" siem-ingest)
 $(nats_consumer_account METRICS metrics_ingest "$metrics_password" metrics-ingest)
@@ -346,12 +361,13 @@ ACCOUNTS
 }
 
 make_nats_conf() {
-    local name=nats.conf temporary gateway_password admin_password siem_password metrics_password detection_password
+    local name=nats.conf temporary gateway_password admin_password siem_password metrics_password detection_password platform_password
     gateway_password="${secret_text[nats_gateway_password]}"
     admin_password="${secret_text[nats_admin_password]}"
     siem_password="${secret_text[nats_siem_password]}"
     metrics_password="${secret_text[nats_metrics_password]}"
     detection_password="${secret_text[nats_detection_password]}"
+    platform_password="${secret_text[nats_platform_password]}"
     temporary="$(mktemp "$scratch/$name.XXXXXX")"
     cat >"$temporary" <<CONF
 server_name: ostyr-nats
@@ -366,12 +382,12 @@ tls {
     key_file: /run/secrets/nats_server_key
     handshake_first: true
 }
-$(nats_accounts "$admin_password" "$gateway_password" "$siem_password" "$metrics_password" "$detection_password")
+$(nats_accounts "$admin_password" "$gateway_password" "$siem_password" "$metrics_password" "$detection_password" "$platform_password")
 CONF
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name"
         if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
-            printf 'error: %s is not the file init.sh renders from the five NATS password files, delete it and run init again\n' "$name" >&2
+            printf 'error: %s is not the file init.sh renders from the six NATS password files, delete it and run init again\n' "$name" >&2
             exit 1
         fi
     else
@@ -900,6 +916,7 @@ make_random_file nats_admin_password base64
 make_random_file nats_siem_password base64
 make_random_file nats_metrics_password base64
 make_random_file nats_detection_password base64
+make_random_file nats_platform_password base64
 make_nats_conf
 for clickhouse_user in "${CLICKHOUSE_USERS[@]}"; do
     make_random_file "clickhouse_${clickhouse_user}_password" base64
