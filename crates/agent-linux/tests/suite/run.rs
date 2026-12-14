@@ -258,6 +258,9 @@ const WORLD_WRITABLE: u32 = 0o777;
 const PRIVATE: u32 = 0o700;
 
 
+const MARKER_SHA_LEN: usize = 64;
+
+
 const NO_INSTALL_ROOT: &str = "/nonexistent-install-root";
 
 
@@ -760,6 +763,54 @@ async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_s
     assert!(!stale_previous.exists());
     assert!(bin.join(".ostyr-agent-linux.new").exists());
     assert!(update.join("pending").exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_agent_start_abandons_an_install_that_never_happened_and_spools_it() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let update = dir.path().join("update");
+    fs::create_dir_all(&update)?;
+    fs::set_permissions(&update, fs::Permissions::from_mode(PRIVATE))?;
+    let marker = agent_linux::update_install::PendingMarker {
+        version: "0.2.0".to_owned(),
+        previous_sha256: "a".repeat(MARKER_SHA_LEN),
+        new_sha256: "b".repeat(MARKER_SHA_LEN),
+        starts: 0,
+        created: 1,
+        prior_highest: Some("0.1.5".to_owned()),
+    };
+    fs::write(update.join(PENDING_FILE), agent_linux::update_install::render_pending(&marker))?;
+    fs::write(update.join("highest"), "0.2.0\n")?;
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        std::future::ready(()),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: dir.path().join("root"),
+            update: agent_linux::app::production_update(),
+        },
+    )
+    .await?;
+    assert!(!update.join(PENDING_FILE).exists());
+    assert_eq!(fs::read_to_string(update.join("highest"))?, "0.1.5\n");
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("update_aborted") && line.contains("0.2.0"))
+            .count(),
+        1
+    );
     Ok(())
 }
 

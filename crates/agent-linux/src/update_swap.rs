@@ -231,6 +231,7 @@ pub fn back_up(hooks: &InstallHooks, exe: &mut File, previous: &StateDir) -> Res
     (hooks.rename)(previous, PREVIOUS_TEMP_NAME, previous, PREVIOUS_NAME)
         .map_err(install_error)
         .inspect_err(|_word| discard(previous, PREVIOUS_TEMP_NAME))?;
+    (hooks.sync_dir)(previous).map_err(install_error)?;
     Ok(digest)
 }
 
@@ -277,7 +278,8 @@ pub fn swap_in(
         prior_highest: prior_highest(update)?,
     };
     crate::update_install::record_install(update, &marker, hooks.write)?;
-    (hooks.rename)(bin, INSTALL_TEMP_NAME, bin, EXE_NAME)
+    (hooks.sync_dir)(update)
+        .and_then(|()| (hooks.rename)(bin, INSTALL_TEMP_NAME, bin, EXE_NAME))
         .map_err(install_error)
         .inspect_err(|_word| {
             abandon_pending(update, &marker)

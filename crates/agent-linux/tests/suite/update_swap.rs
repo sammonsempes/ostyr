@@ -280,8 +280,30 @@ fn rename_after_record(from: &StateDir, from_name: &str, to: &StateDir, to_name:
 }
 
 
-fn fail_sync(_directory: &StateDir) -> io::Result<()> {
-    Err(io_error(libc::EIO))
+fn fail_sync(directory: &StateDir) -> io::Result<()> {
+    if fd_path(&directory.handle).ends_with(BIN_DIR.trim_start_matches('/')) {
+        Err(io_error(libc::EIO))
+    } else {
+        Ok(())
+    }
+}
+
+
+fn fail_update_sync(directory: &StateDir) -> io::Result<()> {
+    if fd_path(&directory.handle).ends_with(UPDATE_DIR) {
+        Err(io_error(libc::EIO))
+    } else {
+        Ok(())
+    }
+}
+
+
+fn fail_previous_sync(directory: &StateDir) -> io::Result<()> {
+    if fd_path(&directory.handle).ends_with(PREVIOUS_DIR.trim_start_matches('/')) {
+        Err(io_error(libc::EIO))
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -943,11 +965,13 @@ fn pending_made_a_directory_then_fail(from: &StateDir, from_name: &str, to: &Sta
 
 
 fn staged_made_a_directory(directory: &StateDir) -> io::Result<()> {
-    let stage = update_dir_of(directory).join(STAGE_DIR);
-    for entry in fs::read_dir(&stage)? {
-        let path = entry?.path();
-        fs::remove_file(&path)?;
-        fs::create_dir(&path)?;
+    if fd_path(&directory.handle).ends_with(BIN_DIR.trim_start_matches('/')) {
+        let stage = update_dir_of(directory).join(STAGE_DIR);
+        for entry in fs::read_dir(&stage)? {
+            let path = entry?.path();
+            fs::remove_file(&path)?;
+            fs::create_dir(&path)?;
+        }
     }
     Ok(())
 }
@@ -967,5 +991,35 @@ async fn undo_and_cleanup_failures_are_logged_and_the_first_word_stands() -> Tes
     fs::create_dir(bin_path(&after).join("a-directory"))?;
     discard(&bin, "a-directory");
     assert!(bin_path(&after).join("a-directory").is_dir());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_flush_of_the_update_directory_aborts_before_the_rename_and_undoes_the_record() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig_with(good, hooks_with(|hooks| hooks.sync_dir = fail_update_sync))?;
+    update_dir_created(&rig)?;
+    fs::write(update_path(&rig).join(HIGHEST_FILE), "0.1.5\n")?;
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    assert_eq!(install_of(&rig, &order), Err("install_failed"));
+    assert_eq!(fs::read(exe_path(&rig))?, RUNNING_CONTENT);
+    assert!(!fs::exists(update_path(&rig).join(PENDING_FILE))?);
+    assert_eq!(fs::read_to_string(update_path(&rig).join(HIGHEST_FILE))?, "0.1.5\n");
+    assert!(temp_names(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_flush_of_the_previous_directory_aborts_before_the_marker_and_the_rename() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig_with(good, hooks_with(|hooks| hooks.sync_dir = fail_previous_sync))?;
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    assert_eq!(install_of(&rig, &order), Err("install_failed"));
+    assert_eq!(fs::read(exe_path(&rig))?, RUNNING_CONTENT);
+    assert!(!fs::exists(update_path(&rig).join(PENDING_FILE))?);
+    assert!(!fs::exists(update_path(&rig).join(HIGHEST_FILE))?);
+    assert!(temp_names(&rig)?.is_empty());
     Ok(())
 }

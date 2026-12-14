@@ -7,8 +7,8 @@ use crate::osquery::{lock_fault, open_regular};
 use crate::policy_change::WORD_BUSY;
 use crate::types::{LockFn, StateWriteFn};
 use crate::update_stage::{
-    entry_exists, io_word, read_floor, release_version_key, remove_in, source_word, sub_if_present, unreadable, HIGHEST_FILE, PENDING_FILE,
-    UPDATE_DIR,
+    entry_exists, io_word, read_floor, release_version_key, remove_in, source_word, sub_if_present, unreadable, HIGHEST_FILE, MAX_VERSION_FILE_BYTES,
+    PENDING_FILE, UPDATE_DIR,
 };
 use core_config::trusted_dir::{open_trusted_dir, TrustedDirError};
 use rustix::fs::{flock, fstat, FlockOperation};
@@ -148,7 +148,11 @@ pub fn parse_pending(text: &str) -> Option<PendingMarker> {
                 created: field(created, "created")?.parse().ok()?,
                 prior_highest,
             };
-            (render_pending(&marker) == text).then_some(marker)
+            let below_version = marker
+                .prior_highest
+                .as_deref()
+                .is_none_or(|earlier| release_version_key(earlier) < release_version_key(&marker.version));
+            (below_version && render_pending(&marker) == text).then_some(marker)
         }
         _ => None,
     }
@@ -182,9 +186,12 @@ pub fn restore_highest(update: &StateDir, prior: Option<&str>) -> Result<(), &'s
 }
 
 
-/// Drops an install that did not reach its rename: `highest` first (a crash in between leaves a marker that restores it again), then the marker.
+/// Drops an install that did not reach its rename: `highest` first and only while it still holds the marker's version (a forged marker never lowers the floor), then the marker.
 pub fn abandon_pending(update: &StateDir, marker: &PendingMarker) -> Result<(), &'static str> {
-    restore_highest(update, marker.prior_highest.as_deref())?;
+    let current = read_floor(Some(update), HIGHEST_FILE, MAX_VERSION_FILE_BYTES)?;
+    if current.is_some_and(|text| text == format!("{}\n", marker.version)) {
+        restore_highest(update, marker.prior_highest.as_deref())?;
+    }
     remove_in(update, PENDING_FILE).map_err(io_word)
 }
 

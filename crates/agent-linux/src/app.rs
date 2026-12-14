@@ -29,8 +29,10 @@ use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
+use crate::update_confirm::{announce_start, check_start};
 use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
 use crate::update_stage::{production_stage_env, reap_stage, StageEnv};
+use crate::update_swap::production_hooks as install_hooks;
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -351,6 +353,8 @@ pub async fn run_linux_with(
     reap_install_temps(&update_state, &install_root)
         .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
         .ok();
+    let start_outcome = check_start(&update_state, &install_root, &install_hooks());
+    announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     let stage_env = Arc::new((update.stage)(StageEnv {
         install_root: install_root.clone(),
         ..production_stage_env(
