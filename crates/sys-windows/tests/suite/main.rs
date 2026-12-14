@@ -1,4 +1,7 @@
 mod build;
+mod code_dialog;
+#[cfg(windows)]
+mod code_dialog_native;
 mod console;
 mod deadline;
 mod descriptor;
