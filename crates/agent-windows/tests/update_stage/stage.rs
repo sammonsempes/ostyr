@@ -13,9 +13,9 @@ use agent_windows::policy_change::WORD_BUSY;
 use agent_windows::update_stage::{
     audit_logged, check_version, create_staged_file, directory_entries, entry_exists, expected_parts, fetch_word, inspect_staged, is_absent,
     parse_rolled_back, read_capped, reap_at_start, reap_stage, release_version_key, remove_if_present, remove_staged_file, signature_word,
-    stage_update, staged_file_name, verify_staged, StageEnv, HIGHEST_FILE, PENDING_FILE, ROLLED_BACK_FILE, STALE_NEW_FILE, WORD_BAD_SIGNATURE,
-    WORD_DIGEST_MISMATCH, WORD_FETCH_FAILED, WORD_KEYS_INVALID, WORD_KEY_NOT_LIVE, WORD_KEY_REVOKED, WORD_NOT_NEWER, WORD_NO_SPACE, WORD_ROLLED_BACK,
-    WORD_SIZE_MISMATCH, WORD_VERSION_MISMATCH,
+    stage_update, staged_file_name, verify_staged, StageEnv, HIGHEST_FILE, PENDING_FILE, ROLLED_BACK_FILE, WORD_BAD_SIGNATURE, WORD_DIGEST_MISMATCH,
+    WORD_FETCH_FAILED, WORD_KEYS_INVALID, WORD_KEY_NOT_LIVE, WORD_KEY_REVOKED, WORD_NOT_NEWER, WORD_NO_SPACE, WORD_ROLLED_BACK, WORD_SIZE_MISMATCH,
+    WORD_VERSION_MISMATCH,
 };
 use agent_windows::update_stage::{UpdateOrder, WORD_STAGED};
 use std::fs;
@@ -463,7 +463,7 @@ fn the_staged_file_is_created_new_named_by_the_digest_and_removed_by_name() -> T
 
 
 #[test]
-fn the_start_reaper_empties_the_stage_and_the_stale_new_file_unless_a_marker_exists() -> TestResult {
+fn the_start_reaper_empties_the_stage_unless_a_marker_exists() -> TestResult {
     let root = tempfile::tempdir()?;
     assert_eq!(reap_stage(root.path())?, 0);
     let update = root.path().join("update");
@@ -472,13 +472,12 @@ fn the_start_reaper_empties_the_stage_and_the_stale_new_file_unless_a_marker_exi
     assert_eq!(reap_stage(root.path())?, 0);
     fs::write(stage.join("a.exe"), "x")?;
     fs::write(stage.join("b.exe"), "x")?;
-    fs::write(update.join(STALE_NEW_FILE), "x")?;
     fs::write(update.join(PENDING_FILE), "x")?;
     assert_eq!(reap_stage(root.path())?, 0);
-    assert!(stage.join("a.exe").exists() && update.join(STALE_NEW_FILE).exists());
+    assert!(stage.join("a.exe").exists());
     fs::remove_file(update.join(PENDING_FILE))?;
     assert_eq!(reap_at_start(root.path()), STAGED_COUNT);
-    assert!(fs::read_dir(&stage)?.next().is_none() && !update.join(STALE_NEW_FILE).exists());
+    assert!(fs::read_dir(&stage)?.next().is_none());
     fs::remove_dir(&stage)?;
     assert_eq!(reap_stage(root.path())?, 0);
     fs::create_dir_all(stage.join("inner"))?;
@@ -625,8 +624,6 @@ fn a_stat_that_fails_is_an_error_and_the_helpers_name_the_cases() -> TestResult 
     fs::write(root.path().join("update").join("stage"), "x")?;
     assert!(reap_stage(root.path()).is_err());
     fs::remove_file(root.path().join("update").join("stage"))?;
-    fs::create_dir(root.path().join("update").join(STALE_NEW_FILE))?;
-    assert!(reap_stage(root.path()).is_err());
     let blocked = tempfile::tempdir()?;
     fs::write(blocked.path().join("update"), "x")?;
     assert!(reap_stage(blocked.path()).is_err());

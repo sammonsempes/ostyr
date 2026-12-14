@@ -2,6 +2,7 @@
 
 use crate::agent_file::{platform_openers, read_agent_file, Openers};
 use crate::dispatch::{COMMAND_DECLARED_KEYS, COMMAND_MODULE};
+use crate::install::PROGRAM_PATH;
 use crate::isolation::{
     counts_text, head_text, isolation_read, read_listing, reason_of, state_word, IsolationEnv, FILTERS_ABSENT, FILTERS_UNKNOWN, LISTING_FN,
     MAX_RANGE_WORKERS, RANGE_FN, REASON_MISMATCH, RELEASE_FN, STATE_ABSENT, STATE_ACTIVE, STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH,
@@ -9,6 +10,8 @@ use crate::isolation::{
 use crate::lock::{open_existing_lock_file, LockError};
 use crate::serve::{judged_state_directory, start_site_opening, ServeError, SiteOpens, StartError, Started};
 use crate::types::{ListingFn, RangeReadFn, ReleaseFn};
+use crate::update_install::open_current_image;
+use crate::update_stage::PROTECT_FN;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
 use agent_channel::relay::endpoint_addresses;
@@ -193,6 +196,9 @@ pub fn open_existing_audit_file(path: &Path) -> Result<AuditLog<File>, AuditErro
 pub const RELEASE_OPENS: SiteOpens = SiteOpens {
     lock: open_existing_lock_file,
     audit: open_existing_audit_file,
+    image: open_current_image,
+    protect: PROTECT_FN,
+    program: PROGRAM_PATH,
 };
 
 
