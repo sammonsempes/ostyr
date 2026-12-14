@@ -84,7 +84,11 @@ const WORKER_QUEUE_FOR_TEST: usize = 8;
 
 
 fn end(cut: Option<Instant>) -> StreamEnd<'static> {
-    StreamEnd { cut, version: TEST_VERSION }
+    StreamEnd {
+        cut,
+        healthy: None,
+        version: TEST_VERSION,
+    }
 }
 
 

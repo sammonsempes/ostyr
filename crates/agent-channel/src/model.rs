@@ -198,6 +198,7 @@ pub struct Executors<'a> {
     pub update: Option<&'a ExecuteFn<'a>>,
     pub change_policy: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
+    pub healthy: Option<&'a tokio::sync::Notify>,
     pub version: &'a str,
 }
 
@@ -206,6 +207,7 @@ pub struct Executors<'a> {
 #[derive(Clone, Copy)]
 pub struct StreamEnd<'a> {
     pub cut: Option<tokio::time::Instant>,
+    pub healthy: Option<&'a tokio::sync::Notify>,
     pub version: &'a str,
 }
 

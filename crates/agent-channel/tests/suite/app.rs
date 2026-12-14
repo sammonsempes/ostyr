@@ -1406,6 +1406,7 @@ async fn a_failing_event_delivery_never_keeps_a_command_from_the_agent() -> Test
         execute.as_ref(),
         StreamEnd {
             cut: None,
+            healthy: None,
             version: TEST_VERSION,
         },
     ))
@@ -1496,6 +1497,7 @@ async fn both_streams_stop_when_the_server_is_gone() -> TestResult {
         execute.as_ref(),
         StreamEnd {
             cut: None,
+            healthy: None,
             version: TEST_VERSION,
         },
     ))
@@ -1589,6 +1591,7 @@ fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_a
         update: None,
         change_policy: None,
         restart: None,
+        healthy: None,
         version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())), Ok(()));
@@ -1639,6 +1642,7 @@ fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_othe
         update: None,
         change_policy: None,
         restart: None,
+        healthy: None,
         version: TEST_VERSION,
     };
     assert_eq!(
@@ -1747,6 +1751,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         update: None,
         change_policy: None,
         restart: None,
+        healthy: None,
         version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
@@ -1873,6 +1878,7 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
         update: None,
         change_policy: None,
         restart: None,
+        healthy: None,
         version: TEST_VERSION,
     };
     let counts = || {
@@ -2107,6 +2113,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         update: None,
         change_policy: None,
         restart: None,
+        healthy: None,
         version: TEST_VERSION,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));

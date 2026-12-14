@@ -8,6 +8,7 @@ mod feature_guard;
 #[cfg(unix)]
 mod fetch;
 mod harness;
+mod healthy;
 mod hostile;
 mod identity;
 mod judged_readers;
