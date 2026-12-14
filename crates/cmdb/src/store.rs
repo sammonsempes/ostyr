@@ -53,6 +53,21 @@ pub const LEGACY_MAC_SQL: &str = "SELECT count(*)::text FROM cmdb_identity_keys 
                                   OR substr(value, 2, 1) IN ('1', '3', '5', '7', '9', 'B', 'D', 'F'))";
 
 
+/// An asset's `criticality` attribute with its source, by the whole primary key: `$1` tenant, `$2` asset.
+pub const CRITICALITY_SQL: &str = "SELECT value, source FROM cmdb_attributes WHERE tenant = $1 AND asset = $2 AND name = 'criticality'";
+
+
+/// The asset's `criticality` value and its source, `None` when it has none; a second row or a short row is malformed.
+pub async fn declared_criticality(exec: Executor<'_, '_>, scope: &TenantScope, asset: &str) -> Result<Option<(String, String)>, StoreError> {
+    let rows = exec(scope.clone(), CRITICALITY_SQL, vec![asset.to_owned()]).await?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => Ok(Some((cell(row, 0, ATTRIBUTES_TABLE)?.clone(), cell(row, 1, ATTRIBUTES_TABLE)?.clone()))),
+        _ => Err(StoreError::BadRow { table: ATTRIBUTES_TABLE }),
+    }
+}
+
+
 /// The stored `mac` rows of the tenant that migration 008 left outside the canonical form, the migration's own predicate.
 pub async fn legacy_mac_count(exec: Executor<'_, '_>, scope: &TenantScope) -> Result<u64, StoreError> {
     let rows = exec(scope.clone(), LEGACY_MAC_SQL, Vec::new()).await?;
