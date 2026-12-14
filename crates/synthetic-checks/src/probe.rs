@@ -1,5 +1,5 @@
 use crate::error::{CheckError, GuardError, ProbeError};
-use crate::load::validate_nat64_prefix;
+use crate::load::{borrowed_host, parse_connect, validate_nat64_prefix};
 use crate::model::{MAX_BODY_EXCERPT_BYTES, MAX_TIMEOUT_SECONDS};
 use crate::target::{checked_ip, guard_address_nat64, probe_socket, CheckedAddr};
 use crate::transport::MAX_FOREIGN_REPLIES;
@@ -147,6 +147,16 @@ pub struct HttpRequest {
     pub port: u16,
     pub tls: bool,
     pub path_and_query: String,
+    pub connect_port: Option<u16>,
+}
+
+
+/// A checked `connect` address for the origin of the check's own URL; no other origin is dialled through it.
+#[derive(Debug, Clone, Copy)]
+pub struct Dial<'a> {
+    pub origin: &'a Url,
+    pub address: CheckedAddr,
+    pub port: u16,
 }
 
 
@@ -242,8 +252,40 @@ pub fn guarded_addresses(
 }
 
 
-/// One hop: guard the target, send the request, then either follow a `Location` or finish.
-pub fn hop(url: &Url, scope: &[IpNet], deadline: &Deadline, limits: &ProbeLimits, transports: &HttpTransports) -> Result<HopState, ProbeError> {
+/// True when both URLs share scheme, host and port: the only hops a `connect` address serves.
+pub fn same_origin(url: &Url, origin: &Url) -> bool {
+    url.scheme() == origin.scheme() && url.host() == origin.host() && url.port_or_known_default() == origin.port_or_known_default()
+}
+
+
+/// Resolves a `connect` value once through the guard (the check's scope and NAT64 prefix) and keeps the first checked address with its port.
+pub fn dialled_address(
+    connect: &str,
+    scope: &[IpNet],
+    nat64: Option<Ipv6Net>,
+    resolve: &Resolve<'_>,
+    left: Duration,
+) -> Result<(CheckedAddr, u16), ProbeError> {
+    let (host, port) = parse_connect(connect).ok_or_else(|| ProbeError::BadTarget {
+        target: UNPARSEABLE_TARGET.to_string(),
+    })?;
+    let address = guarded_addresses(borrowed_host(&host), scope, nat64, resolve, left)?
+        .first()
+        .copied()
+        .ok_or(ProbeError::NoAddress)?;
+    Ok((address, port))
+}
+
+
+/// One hop: guard the target (or use the `connect` address when the hop has the check's origin), send the request, then either follow a `Location` or finish.
+pub fn hop(
+    url: &Url,
+    dial: Option<&Dial>,
+    scope: &[IpNet],
+    deadline: &Deadline,
+    limits: &ProbeLimits,
+    transports: &HttpTransports,
+) -> Result<HopState, ProbeError> {
     let HttpTransports { resolve, fetch, clock } = *transports;
     let bad_target = || ProbeError::BadTarget {
         target: redacted_target(url.as_str()),
@@ -253,13 +295,18 @@ pub fn hop(url: &Url, scope: &[IpNet], deadline: &Deadline, limits: &ProbeLimits
         .then(|| url.host().zip(url.port_or_known_default()))
         .flatten()
         .ok_or_else(bad_target)?;
-    let address = guarded_addresses(host, scope, limits.nat64, resolve, remaining(clock, deadline)?)?
-        .first()
-        .copied()
-        .ok_or(ProbeError::NoAddress)?;
+    let dialled = dial.filter(|chosen| same_origin(url, chosen.origin));
+    let address = match dialled {
+        Some(chosen) => chosen.address,
+        None => guarded_addresses(host, scope, limits.nat64, resolve, remaining(clock, deadline)?)?
+            .first()
+            .copied()
+            .ok_or(ProbeError::NoAddress)?,
+    };
     let left = remaining(clock, deadline)?;
     let request = HttpRequest {
         address,
+        connect_port: dialled.map(|chosen| chosen.port),
         host: url[url::Position::BeforeHost..url::Position::AfterHost].to_string(),
         port,
         tls: url.scheme() == "https",
@@ -287,15 +334,36 @@ pub fn hop(url: &Url, scope: &[IpNet], deadline: &Deadline, limits: &ProbeLimits
 
 /// An HTTP(S) probe: every resolved address and every redirect target is guarded before a connection, redirects are capped, the deadline is hard.
 pub fn http_probe(target: &str, scope: &[IpNet], limits: &ProbeLimits, transports: &HttpTransports) -> Result<ProbeOutcome, ProbeError> {
+    http_probe_via(target, None, scope, limits, transports)
+}
+
+
+/// `http_probe` with an optional `connect` address: resolved once through the guard, dialled for the check's own origin only, SNI and Host stay the URL's.
+pub fn http_probe_via(
+    target: &str,
+    connect: Option<&str>,
+    scope: &[IpNet],
+    limits: &ProbeLimits,
+    transports: &HttpTransports,
+) -> Result<ProbeOutcome, ProbeError> {
     let clock = transports.clock;
     let deadline = start_deadline(clock, limits.timeout);
     let first = Url::parse(target).map_err(|_| ProbeError::BadTarget {
         target: redacted_target(target),
     })?;
+    let dialled = connect
+        .map(|text| remaining(clock, &deadline).and_then(|left| dialled_address(text, scope, limits.nat64, transports.resolve, left)))
+        .transpose()?;
+    let origin = first.clone();
+    let dial = dialled.map(|(address, port)| Dial {
+        origin: &origin,
+        address,
+        port,
+    });
     let last = (0..=limits.max_redirects)
         .scan(Some(first), |pending, _| {
             let url = pending.take()?;
-            let result = hop(&url, scope, &deadline, limits, transports);
+            let result = hop(&url, dial.as_ref(), scope, &deadline, limits, transports);
             *pending = match &result {
                 Ok(HopState::Follow(next)) => Some(next.clone()),
                 _ => None,
