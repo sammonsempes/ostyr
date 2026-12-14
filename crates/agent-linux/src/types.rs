@@ -154,6 +154,14 @@ pub type StampFn = fn() -> String;
 pub type UpdateRunFn = fn(CommandSpec, Duration) -> UpdateFuture;
 
 
+/// What a consent prompt run ended with: its exit code, `None` for a death by signal.
+pub type PromptFuture = Pin<Box<dyn Future<Output = Result<Option<i32>, SensorError>> + Send>>;
+
+
+/// Runs one prompt command under a deadline and returns its exit code; a test double injects a canned answer.
+pub type PromptRunFn = fn(CommandSpec, Duration) -> PromptFuture;
+
+
 /// What an update run found: the inventory, or why it found nothing.
 pub type Collected = Result<Inventory, Failure>;
 
