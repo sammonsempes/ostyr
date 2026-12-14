@@ -5,6 +5,7 @@ mod agent;
 mod agent_file;
 mod agent_log;
 mod audit_file;
+mod desktop_unit;
 #[path = "../common/engine.rs"]
 mod engine;
 #[cfg(unix)]

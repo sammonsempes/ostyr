@@ -189,3 +189,7 @@ pub type OpenImageFn = fn() -> std::io::Result<crate::update_install::HeldImage>
 
 /// Checks that the service runs from the installed program path.
 pub type LocationFn = fn() -> Result<(), crate::serve::ServeError>;
+
+
+/// The service state read: `sys_windows::sysmon_native::read_service` in production, a double in tests.
+pub type ServiceReadFn = fn(&str, std::time::Duration) -> Result<sys_windows::types::ServiceInfo, sys_windows::types::SysmonReadError>;

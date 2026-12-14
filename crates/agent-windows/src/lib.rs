@@ -9,6 +9,7 @@ pub mod cycle;
 pub mod defender;
 pub mod defender_parse;
 pub mod defender_run;
+pub mod desktop_unit;
 pub mod dispatch;
 pub mod error;
 pub mod install;
