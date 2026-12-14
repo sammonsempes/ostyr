@@ -826,3 +826,27 @@ pub enum ActiveSessionError {
     #[error("{operation} failed with code {code:#010x}")]
     Unreadable { operation: &'static str, code: u32 },
 }
+
+
+/// What the user did in the code-entry dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Match,
+    Mismatch,
+    Cancel,
+    Other,
+}
+
+
+/// Why the code-entry dialog was refused or failed: fixed texts and codes, never the text or the code.
+#[derive(Debug, Error)]
+pub enum CodeDialogError {
+    #[error("the code is not exactly 6 ASCII digits")]
+    BadCode,
+    #[error("the dialog {what} holds a NUL")]
+    EmbeddedNul { what: &'static str },
+    #[error("the dialog {what} is longer than {max} UTF-16 units")]
+    TooLong { what: &'static str, max: usize },
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+}
