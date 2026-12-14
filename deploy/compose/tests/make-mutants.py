@@ -23,7 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -158,7 +158,7 @@ MUTANTS = {
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "platform_events_secret_swapped": lambda text: replace_once(
-        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, clickhouse_users]\n"
     ),
     "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, zitadel_db_password]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
@@ -181,6 +181,10 @@ MUTANTS = {
     "gateway_nats_conf": lambda text: replace_once(
         text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, nats_conf]\n"
     ),
+    "gateway_platform_secret": lambda text: replace_once(
+        text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, nats_platform_password]\n"
+    ),
+    "nats_platform_secret": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, nats_platform_password]\n"),
     "gateway_bind_secrets": lambda text: replace_once(text, GATEWAY_VOLUME, GATEWAY_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "gateway_state_shared": lambda text: replace_once(text, GATEWAY_VOLUME, "      - state:/var/lib/ostyr-gateway\n"),
     "gateway_log_debug": lambda text: replace_once(text, "      RUST_LOG: info\n", "      RUST_LOG: debug\n"),

@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -1982,7 +1982,7 @@ readonly WAF_PROBE_PORT=8443
 
 https_expected_secrets() {
     case "$1" in
-    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]' ;;
+    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password]' ;;
     web) printf '%s' '    secrets: [pg_ca, api_tls_key, api_tls_cert]' ;;
     passkeyenrol) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]' ;;
     *) return 1 ;;
@@ -2119,10 +2119,11 @@ nats_conf_matches_golden() {
     if bash "$work/init.sh" golden.example >"$work/init.log" 2>&1; then
         rendered="$(
             ADMIN_PASSWORD="$(cat "$work/secrets/nats_admin_password")" GATEWAY_PASSWORD="$(cat "$work/secrets/nats_gateway_password")" \
-                SIEM_PASSWORD="$(cat "$work/secrets/nats_siem_password")" METRICS_PASSWORD="$(cat "$work/secrets/nats_metrics_password")" DETECTION_PASSWORD="$(cat "$work/secrets/nats_detection_password")" \
+                SIEM_PASSWORD="$(cat "$work/secrets/nats_siem_password")" METRICS_PASSWORD="$(cat "$work/secrets/nats_metrics_password")" DETECTION_PASSWORD="$(cat "$work/secrets/nats_detection_password")" PLATFORM_PASSWORD="$(cat "$work/secrets/nats_platform_password")" \
                 "$TESTS_DIR/mark-nats-passwords.sh" <"$work/secrets/nats.conf"
         )"
         [[ "$rendered" == "$(cat "$TESTS_DIR/expected-nats.conf")" ]] || outcome=1
+        [[ "$(stat -c %u:%g:%a "$work/secrets/nats_platform_password")" == 65532:65532:600 ]] || outcome=1
     else
         outcome=1
     fi
@@ -2146,10 +2147,100 @@ nats_init_refuses_other_conf() {
     [[ "$outcome" -eq 0 ]]
 }
 
+nats_platform_password_is_platform_only() {
+    [[ "$(grep -c 'nats_platform_password' "$COMPOSE_FILE")" -eq 3 ]] && [[ "$(named_service platform | grep -c 'nats_platform_password')" -eq 1 ]] \
+        && grep -qx 'make_random_file nats_platform_password base64' "$CH_INIT_FILE" \
+        && ! named_service gateway | grep -q 'nats_platform_password' && ! named_service nats | grep -q 'nats_platform_password'
+}
+
+natsinit_stub() {
+    cat >"$1/bin/nats" <<'STUB'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --server | --tlsca | --user | --password) shift 2 ;;
+    --tlsfirst) shift ;;
+    *) break ;;
+    esac
+done
+printf '%s\n' "$*" >>"$NATSINIT_CALLS"
+case "$1" in
+request)
+    case "$2" in
+    '$JS.API.STREAM.INFO.'*) cat "$NATSINIT_FIXTURES/st_${2#\$JS.API.STREAM.INFO.}.json" ;;
+    '$JS.API.CONSUMER.INFO.events.'*) cat "$NATSINIT_FIXTURES/c_${2#\$JS.API.CONSUMER.INFO.events.}.json" ;;
+    *) exit 1 ;;
+    esac
+    ;;
+account | consumer) exit 0 ;;
+stream)
+    case "$2" in
+    info) [ ! -e "$NATSINIT_FIXTURES/missing_$3" ] ;;
+    add) exit 0 ;;
+    *) exit 1 ;;
+    esac
+    ;;
+*) exit 1 ;;
+esac
+STUB
+    chmod 755 "$1/bin/nats"
+}
+
+natsinit_run() {
+    local work="$1" cases="$2" status=0
+    : >"$work/calls.log"
+    PATH="$work/bin:$PATH" NATSINIT_CALLS="$work/calls.log" NATSINIT_FIXTURES="$cases" sh "$work/init.sh" >"$work/out.log" 2>&1 || status=$?
+    return "$status"
+}
+
+natsinit_checks_every_stream_field() {
+    local script="${STATIC_TEST_NATS_INIT_FILE:-$CONFIG_DIR/nats-init.sh}" fixtures="$TESTS_DIR/natsinit-fixtures" work outcome=0 entry file filter field
+    local -a drifts=(
+        'st_orders.json|.config.max_age=600000000000|max_age' 'st_orders.json|.config.discard="old"|discard'
+        'st_orders.json|del(.config.discard_new_per_subject)|discard_new_per_subject' 'st_orders.json|.config.max_msgs_per_subject=65|max_msgs_per_subject'
+        'st_orders.json|.config.max_consumers=-1|max_consumers' 'st_orders.json|.config.max_msg_size=65537|max_msg_size'
+        'st_orders.json|.config.max_bytes=1073741824|max_bytes' 'st_orders.json|.config.max_msgs=-1|max_msgs'
+        'st_orders.json|.config.allow_direct=false|allow_direct' 'st_orders.json|.config.subjects=["orders.>"]|subjects'
+        'st_events.json|.config.discard_new_per_subject=true|discard_new_per_subject' 'st_events.json|.config.max_age=1000|max_age'
+        'st_dead.json|.config.discard="new"|discard'
+    )
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/natsinit-run.XXXXXX")"
+    mkdir "$work/bin" "$work/cases"
+    natsinit_stub "$work"
+    printf 'x' >"$work/password"
+    sed -e "s|/run/secrets/pg_ca|$work/password|" -e "s|/run/secrets/nats_init_password|$work/password|" "$script" >"$work/init.sh"
+    cp "$fixtures"/*.json "$work/cases/"
+    natsinit_run "$work" "$work/cases" || outcome=1
+    [[ "$(grep -c ' ok$' "$work/out.log")" -eq 6 ]] || outcome=1
+    grep -qx 'natsinit: stream orders ok' "$work/out.log" || outcome=1
+    ! grep -q '^stream add' "$work/calls.log" || outcome=1
+    for entry in "${drifts[@]}"; do
+        IFS='|' read -r file filter field <<<"$entry"
+        rm -rf "$work/drift"
+        cp -r "$work/cases" "$work/drift"
+        jq -c "$filter" "$work/cases/$file" >"$work/drift/$file"
+        if natsinit_run "$work" "$work/drift"; then
+            outcome=1
+        fi
+        grep -qF "differs from the expected configuration on: $field (nothing was changed or deleted)" "$work/out.log" || outcome=1
+        ! grep -q -e '^stream add' -e '^stream rm' -e '^stream edit' -e '^stream purge' "$work/calls.log" || outcome=1
+    done
+    touch "$work/cases/missing_orders"
+    natsinit_run "$work" "$work/cases" || outcome=1
+    [[ "$(grep '^stream add' "$work/calls.log")" == 'stream add orders --subjects orders.*.* --storage file --retention limits --discard new --max-msgs=100000 --max-bytes=536870912 --max-age=330s --max-msg-size=65536 --max-msgs-per-subject=64 --max-consumers=8 --discard-per-subject --dupe-window 2m --replicas 1 --no-allow-rollup --no-deny-delete --no-deny-purge' ]] || outcome=1
+    rm "$work/cases/missing_orders"
+    touch "$work/cases/missing_events"
+    natsinit_run "$work" "$work/cases" || outcome=1
+    [[ "$(grep '^stream add' "$work/calls.log")" == 'stream add events --subjects events.> --storage file --retention limits --discard old --max-msgs=-1 --max-bytes=1073741824 --max-age=-1 --max-msg-size=-1 --max-msgs-per-subject=-1 --max-consumers=-1 --dupe-window 2m --replicas 1 --no-allow-rollup --no-deny-delete --no-deny-purge' ]] || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
 init_refuses_planted_secrets() {
     local work outcome=0 name plant user
     local -a planted_list
-    local -a names=(nats_gateway_password nats_admin_password nats_siem_password nats_metrics_password nats_detection_password pg_password pg_service_password)
+    local -a names=(nats_gateway_password nats_admin_password nats_siem_password nats_metrics_password nats_detection_password nats_platform_password pg_password pg_service_password)
     local -a plants=('x",permissions:{publish:">"}},{user:q,pass:"' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 'AAAAAAAAAAAAAAAAAAAAAA"AAAAAAAAAAAAAAAAAAAA=' 'AAAAAAAAAAAAAAAAAAAAAA}AAAAAAAAAAAAAAAAAAAA=' $'AAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAAAAAAAAAAAAAA=')
     mkdir -p "$COMPOSE_DIR/../../target"
     work="$(mktemp -d "$COMPOSE_DIR/../../target/planted.XXXXXX")"
@@ -2187,9 +2278,9 @@ init_refuses_planted_secrets() {
 mark_refuses_planted_password() {
     local good=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= bad='x",permissions:{publish:">"}},{user:q,pass:"'
     local accent=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$'\303\251'=
-    ! ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$bad" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
-        && ! LC_ALL=en_US.UTF-8 ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$accent" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
-        && ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$good" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1
+    ! ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$bad" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" PLATFORM_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
+        && ! LC_ALL=en_US.UTF-8 ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$accent" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" PLATFORM_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
+        && ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$good" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" DETECTION_PASSWORD="$good" PLATFORM_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1
 }
 
 init_renders_from_checked_text() {
@@ -2298,7 +2389,7 @@ database: ostyr' ]]
 }
 
 platform_holds_only_the_events_password() {
-    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token\]' \
+    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password\]' \
         && [[ "$(grep -c 'clickhouse_events_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -2614,7 +2705,7 @@ definitions_are_pinned() {
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
         '  gateway_tls_key:' '    file: ./secrets/gateway_tls.key' '  gateway_tls_cert:' '    file: ./secrets/gateway_tls.crt' \
         '  nats_server_key:' '    file: ./secrets/nats_server.key' '  nats_server_cert:' '    file: ./secrets/nats_server.crt' '  nats_conf:' '    file: ./secrets/nats.conf' \
-        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' \
+        '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' \
         '  clickhouse_server_key:' '    file: ./secrets/clickhouse_server.key' '  clickhouse_server_cert:' '    file: ./secrets/clickhouse_server.crt' \
         '  clickhouse_users:' '    file: ./secrets/clickhouse_users' '  clickhouse_schema_password:' '    file: ./secrets/clickhouse_schema_password' \
         '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' \
@@ -2719,7 +2810,7 @@ compose_config_accepts() {
     local scratch name
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -2732,7 +2823,7 @@ parsed_config_passes() {
     local scratch name status=0
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -2801,7 +2892,7 @@ expect "the gateway, relay and channel settings name the same addresses and port
 expect "the relay joins exactly relay_edge and the internal relay_net it shares with the gateway, and no other service joins relay_edge" relay_networks_are_isolated
 expect "the gateway files name only its own secrets and state" gateway_files_use_only_its_secrets_and_state
 expect "the NATS user gateway publishes events.* only and subscribes to its own inbox" \
-    grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
+    grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
     grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec)' "$CH_INIT_FILE"
@@ -2869,6 +2960,8 @@ expect "the ingest settings files name their own ClickHouse and NATS users" inge
 expect "the NATS consumer accounts are scoped to one durable each and have no create or purge subject" nats_consumer_accounts_are_scoped
 expect "the nats.conf written by the real init.sh equals the committed golden file" nats_conf_matches_golden
 expect "init.sh refuses an existing nats.conf that is not its own rendering, by name" nats_init_refuses_other_conf
+expect "the platform NATS password is mounted only into the platform service and init.sh makes it" nats_platform_password_is_platform_only
+expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
     printf 'skipped init.sh refuses a planted password file (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
