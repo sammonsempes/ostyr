@@ -1,6 +1,6 @@
 use crate::audit::open_audit;
 use crate::error::CliError;
-use crate::open::{decide_open, Evidence, OpenRequest};
+use crate::open::{decide_open, Access, AccessKind, Evidence, OpenRequest};
 use crate::policy::load_policy;
 use crate::types::Seconds;
 use cmdb::model::Criticality;
@@ -42,9 +42,13 @@ pub fn run_cli(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         [policy_path, case_path] => {
             let policy = load_policy(Path::new(policy_path))?;
             let case = load_case(Path::new(case_path))?;
+            let access = Access {
+                catalog: &case.catalog,
+                kind: AccessKind::Shell,
+            };
             let decision = decide_open(
                 &policy,
-                &case.catalog,
+                &access,
                 &case.request,
                 &case.requester_roles,
                 case.asset_criticality,
