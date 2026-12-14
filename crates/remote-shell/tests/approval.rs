@@ -849,7 +849,8 @@ async fn evidence_refuses_a_request_of_another_kind_and_the_command_kind() -> Te
             Err(ApprovalError::KindMismatch)
         ));
     }
-    assert_eq!(access_kind_of(RequestKind::Command), None);
+    assert_eq!(access_kind_of(RequestKind::Command), Some(AccessKind::Command));
+    assert_eq!(request_kind_of(AccessKind::Command), RequestKind::Command);
     assert_eq!(request_kind_of(AccessKind::Shell), RequestKind::Shell);
     assert_eq!(request_kind_of(AccessKind::Desktop), RequestKind::Desktop);
     assert_eq!(access_kind_of(RequestKind::Shell), Some(AccessKind::Shell));

@@ -47,10 +47,10 @@ check "read from another tenant is None" "None" "$(request b read "$id2")"
 check "the row of this tenant reads" "1" "$(request a read "$id2" | grep -c Pending)"
 
 echo "== attack: 50 concurrent consumes of one request"
-out="$(request a create bob command agent-1 INC-3 "$now")"
+out="$(request a create bob shell agent-1 INC-3 "$now")"
 id3="$(awk '{print $2}' <<<"$out")"
 for i in $(seq 50); do
-    request a consume "$id3" bob command "$now" >"$WORK/consume-$i.out" 2>&1 &
+    request a consume "$id3" bob shell "$now" >"$WORK/consume-$i.out" 2>&1 &
 done
 wait
 check "exactly one winner" "1" "$(cat "$WORK"/consume-*.out | grep -c '^consumed')"
@@ -95,7 +95,7 @@ check "asset rewrite refused" "1" "$(sql "UPDATE remote_shell_requests SET asset
 check "state back to pending refused" "1" "$(sql "UPDATE remote_shell_requests SET state = 'pending' WHERE request_id = '$id'" 2>&1 | grep -c 'written once')"
 check "tenant move refused" "1" "$(sql "UPDATE remote_shell_requests SET tenant = 'z' WHERE request_id = '$id2'" 2>&1 | grep -c 'written once')"
 check "delete refused" "1" "$(sql "DELETE FROM remote_shell_requests" 2>&1 | grep -c 'never deleted')"
-check "truncate refused" "1" "$(sql "TRUNCATE remote_shell_requests" 2>&1 | grep -c 'never deleted')"
+check "truncate refused" "1" "$(sql "TRUNCATE remote_shell_requests" 2>&1 | grep -c 'never deleted\|referenced in a foreign key')"
 check "bad id refused by the check" "1" "$(sql "INSERT INTO remote_shell_requests VALUES ('a', 'ABC', 'shell', 'u', 'h', 't', 1, 'pending')" 2>&1 | grep -c 'violates check')"
 check "bad kind refused by the check" "1" "$(sql "INSERT INTO remote_shell_requests VALUES ('a', '$(printf 'b%.0s' $(seq 32))', 'root', 'u', 'h', 't', 1, 'pending')" 2>&1 | grep -c 'violates check')"
 check "dash requester refused by the check" "1" "$(sql "INSERT INTO remote_shell_requests VALUES ('a', '$(printf 'c%.0s' $(seq 32))', 'shell', '-u', 'h', 't', 1, 'pending')" 2>&1 | grep -c 'violates check')"

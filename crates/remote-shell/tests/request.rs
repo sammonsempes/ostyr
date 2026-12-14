@@ -67,6 +67,9 @@ const FILL_BYTE: u8 = 0xab;
 const SECONDS_PER_DAY: i64 = 86_400;
 
 
+const CREATED_ROWS: usize = 2;
+
+
 const IDX2: usize = 2;
 
 
@@ -367,11 +370,17 @@ async fn a_failing_random_source_stores_nothing() -> TestResult {
 #[tokio::test]
 async fn every_kind_round_trips_and_the_tokens_are_the_sql_ones() -> TestResult {
     let db = RefCell::new(Db::default());
-    for kind in [RequestKind::Shell, RequestKind::Desktop, RequestKind::Command] {
+    for kind in [RequestKind::Shell, RequestKind::Desktop] {
         let id = create_in(&db, ACME, &new_request(kind), NOW).await?;
         assert_eq!(read_in(&db, ACME, &id).await?.ok_or("no row")?.kind, kind);
         assert_eq!(kind_of(kind_token(kind)), Some(kind));
     }
+    assert_eq!(kind_of(kind_token(RequestKind::Command)), Some(RequestKind::Command));
+    assert!(matches!(
+        create_in(&db, ACME, &new_request(RequestKind::Command), NOW).await,
+        Err(RequestError::Invalid { field: "kind" })
+    ));
+    assert_eq!(db.borrow().rows.len(), CREATED_ROWS);
     assert_eq!(kind_of("other"), None);
     assert_eq!(state_of("pending"), Some(RequestState::Pending));
     assert_eq!(state_of("used"), Some(RequestState::Used));
@@ -606,10 +615,10 @@ async fn the_daily_cap_counts_used_rows_too_and_refuses_by_name() -> TestResult 
 #[tokio::test]
 async fn read_returns_used_rows_and_nothing_for_another_tenant() -> TestResult {
     let db = RefCell::new(Db::default());
-    let id = create_in(&db, ACME, &new_request(RequestKind::Command), NOW).await?;
+    let id = create_in(&db, ACME, &new_request(RequestKind::Desktop), NOW).await?;
     assert!(read_in(&db, GLOBEX, &id).await?.is_none());
     assert!(read_in(&db, ACME, &"0".repeat(REQUEST_ID_CHARS)).await?.is_none());
-    consume_in(&db, ACME, &id, ALICE, RequestKind::Command, NOW).await?;
+    consume_in(&db, ACME, &id, ALICE, RequestKind::Desktop, NOW).await?;
     assert_eq!(read_in(&db, ACME, &id).await?.ok_or("gone")?.state, RequestState::Used);
     assert!(matches!(
         read_in(&db, ACME, "not-an-id").await,

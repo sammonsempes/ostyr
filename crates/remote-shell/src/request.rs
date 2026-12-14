@@ -187,7 +187,7 @@ pub fn refusal_of_status(status: &str) -> Result<(), RequestError> {
 }
 
 
-/// Registers a pending request: the id is drawn here, the time is the injected `now`, and the caps are enforced by the store at commit.
+/// Registers a pending shell or desktop request (a command request carries a digest: `create_command_request`): the id is drawn here, the time is the injected `now`, and the caps are enforced by the store at commit.
 pub async fn create_request<Executor, Pending>(
     exec: &mut Executor,
     scope: &TenantScope,
@@ -199,6 +199,9 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
+    (new.kind != RequestKind::Command)
+        .then_some(())
+        .ok_or(RequestError::Invalid { field: "kind" })?;
     check_new(new)?;
     check_now(now)?;
     let request_id = new_request_id(fill)?;

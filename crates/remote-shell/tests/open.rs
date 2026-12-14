@@ -656,7 +656,10 @@ fn permission_names_are_distinct_and_valid_for_each_kind() -> TestResult {
     let desktop = permissions_of(AccessKind::Desktop);
     assert_ne!(shell.open, shell.approve);
     assert_ne!(desktop.open, desktop.approve);
-    let names = [shell.open, shell.approve, desktop.open, desktop.approve];
+    let command = permissions_of(AccessKind::Command);
+    assert_ne!(command.open, command.approve);
+    assert_eq!((command.open, command.approve), ("command.request", "command.approve"));
+    let names = [shell.open, shell.approve, desktop.open, desktop.approve, command.open, command.approve];
     assert!(names.iter().all(|name| valid_name(name)));
     assert!(names
         .iter()

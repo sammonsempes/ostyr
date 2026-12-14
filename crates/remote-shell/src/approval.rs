@@ -89,16 +89,16 @@ pub fn request_kind_of(kind: AccessKind) -> RequestKind {
     match kind {
         AccessKind::Shell => RequestKind::Shell,
         AccessKind::Desktop => RequestKind::Desktop,
+        AccessKind::Command => RequestKind::Command,
     }
 }
 
 
-/// `None` for the kind `command`, which no open of this crate gates: it never equals an `AccessKind`.
 pub fn access_kind_of(kind: RequestKind) -> Option<AccessKind> {
     match kind {
         RequestKind::Shell => Some(AccessKind::Shell),
         RequestKind::Desktop => Some(AccessKind::Desktop),
-        RequestKind::Command => None,
+        RequestKind::Command => Some(AccessKind::Command),
     }
 }
 
