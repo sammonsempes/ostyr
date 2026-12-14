@@ -53,6 +53,8 @@ now="$(date +%s)"
 (umask 077; printf 'routine 0 sensitive 0\n' >"$WORK/state")
 register a open s-1 alice host-7 INC-1 "$now" >/dev/null
 
+check "work directory is private and ours" "700 $(id -un)" "$(stat -c '%a %U' "$WORK")"
+
 echo "== happy path: sign, verify with agent-command, record, sequence"
 out="$(sign a s-1 host-7=agent-a low)"
 echo "$out" | cut -c1-120
