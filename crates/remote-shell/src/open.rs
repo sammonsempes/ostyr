@@ -2,7 +2,7 @@ use crate::grammar::{valid_reference, valid_subject};
 use crate::policy::{policy_of, ValidatedPolicy};
 use crate::types::{ApproverRoles, Seconds};
 use cmdb::model::Criticality;
-use core_auth::rbac::is_allowed;
+use core_auth::rbac::{check_roles, is_allowed};
 use core_auth::types::{RoleCatalog, RoleSet};
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
@@ -205,6 +205,10 @@ pub fn approval_valid(
         .approver_roles
         .get(&approval.approver)
         .is_some_and(|roles| is_allowed(access.catalog, roles, permissions_of(access.kind).approve));
+    let known_roles = evidence
+        .approver_roles
+        .get(&approval.approver)
+        .is_some_and(|roles| check_roles(access.catalog, roles).is_ok());
     let fresh = age_of(approval.approved_at, now).is_some_and(|age| age <= policy_of(policy).approval_max_age_seconds);
     let after_request = approval.approved_at >= request.created_at;
     [
@@ -213,6 +217,7 @@ pub fn approval_valid(
         valid_subject(&approval.approver),
         approval.approver != request.requester,
         holds_role,
+        known_roles,
         fresh,
         after_request,
     ]
