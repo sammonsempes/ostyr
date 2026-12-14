@@ -87,6 +87,8 @@ pub mod update_confirm;
 #[cfg(unix)]
 pub mod update_install;
 #[cfg(unix)]
+pub mod update_rollback;
+#[cfg(unix)]
 pub mod update_stage;
 #[cfg(unix)]
 pub mod update_swap;

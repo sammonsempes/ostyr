@@ -118,6 +118,18 @@ pub const AUTHORISED_STOP_EXIT: u8 = 78;
 pub const UPDATE_RESTART_EXIT: u8 = 75;
 
 
+/// The seconds a new binary has, from its start, to get its heartbeat answered before it is rolled back.
+pub const HEALTH_DEADLINE_SECONDS: u64 = 300;
+
+
+/// The starts of a pending binary after which the next one rolls back (the count includes that start).
+pub const MAX_PENDING_STARTS: u32 = 3;
+
+
+/// Wall seconds allowed on top of the deadline between the install and the first start that sees the marker.
+pub const RESTART_MARGIN_SECONDS: u64 = 120;
+
+
 pub const DEFAULT_CREDENTIALS_PATH: &str = "/etc/tetragon/tetragon.conf.d/enable-process-cred";
 
 

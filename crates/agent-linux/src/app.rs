@@ -14,7 +14,8 @@ use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSO
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
-    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH,
+    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS, LINUX_MODULE,
+    NFT_PATH, SYSTEMCTL_PATH,
 };
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
@@ -28,11 +29,11 @@ use crate::settings::{add_journal_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
-use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
-use crate::update_confirm::{announce_start, check_start};
+use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
+use crate::update_confirm::{announce_start, check_start, settle_start, WatchEnv};
 use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
-use crate::update_stage::{production_stage_env, reap_stage, StageEnv};
-use crate::update_swap::production_hooks as install_hooks;
+use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
+use crate::update_swap::{production_hooks as install_hooks, InstallHooks};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -145,10 +146,14 @@ pub struct Injected {
 }
 
 
-/// What a test adds to the update path: verified orders queued before the workers start, and a rewrite of the update environment.
+/// What a test adds to the update path: verified orders queued before the workers start, a rewrite of the update environment, the install hooks of the start check and the watchdog, the wall clock, the health deadline and a call that answers the heartbeat through the executors' own notify.
 pub struct UpdateInjection {
     pub orders: Vec<AdminOrder>,
     pub stage: StageHookFn,
+    pub hooks: InstallHooks,
+    pub now: fn() -> u64,
+    pub deadline: Duration,
+    pub answer: HealthHookFn,
 }
 
 
@@ -157,6 +162,10 @@ pub fn production_update() -> UpdateInjection {
     UpdateInjection {
         orders: Vec::new(),
         stage: Box::new(|env| env),
+        hooks: install_hooks(),
+        now: wall_seconds,
+        deadline: Duration::from_secs(HEALTH_DEADLINE_SECONDS),
+        answer: Box::new(|_executors| ()),
     }
 }
 
@@ -186,7 +195,7 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
 
 
 /// The executors the Linux agent routes commands to, carrying the compiled agent version the heartbeats report.
-pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'a>, restart: &'a Notify) -> Executors<'a> {
+pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'a>, restart: &'a Notify, healthy: &'a Notify) -> Executors<'a> {
     Executors {
         shell: Some(shell),
         desktop: None,
@@ -200,7 +209,7 @@ pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'
         update: Some(admin),
         change_policy: Some(admin),
         restart: Some(restart),
-        healthy: None,
+        healthy: Some(healthy),
         version: AGENT_LINUX_VERSION,
     }
 }
@@ -266,7 +275,17 @@ pub async fn run_linux_with(
     let restart = Notify::new();
     let restart_ref = &restart;
     let (admin_queue_sender, admin_orders) = admin_queue();
-    update.orders.into_iter().for_each(|order| {
+    let UpdateInjection {
+        orders: queued,
+        stage,
+        hooks,
+        now,
+        deadline,
+        answer,
+    } = update;
+    let healthy = Notify::new();
+    let healthy_ref = &healthy;
+    queued.into_iter().for_each(|order| {
         admin_queue_sender
             .try_send(order)
             .inspect_err(|error| tracing::warn!(%error, "injected order not queued"))
@@ -274,7 +293,8 @@ pub async fn run_linux_with(
     });
     let admin_executor = admin_execute_fn(admin_queue_sender, Arc::clone(&stop_env.latch));
     let cycles = async move {
-        let executors = production_executors(executor.as_ref(), admin_executor.as_ref(), restart_ref);
+        let executors = production_executors(executor.as_ref(), admin_executor.as_ref(), restart_ref, healthy_ref);
+        answer(&executors);
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
         drop(executor);
         drop(admin_executor);
@@ -329,6 +349,9 @@ pub async fn run_linux_with(
     let update_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let watch_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -348,15 +371,35 @@ pub async fn run_linux_with(
         Arc::new(outcome_sink(&paths, &shared)),
     ));
     let update_state_path = file.cursor_file.parent().unwrap_or(Path::new(".")).to_path_buf();
-    reap_stage(&update_state)
-        .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
-        .ok();
     reap_install_temps(&update_state, &install_root)
         .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
         .ok();
-    let start_outcome = check_start(&update_state, &install_root, &install_hooks());
+    let start_outcome = check_start(&update_state, &install_root, &hooks);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
-    let stage_env = Arc::new((update.stage)(StageEnv {
+    reap_stage(&update_state)
+        .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
+        .ok();
+    let watch_env = WatchEnv {
+        state: Arc::new(watch_state),
+        root: install_root.clone(),
+        hooks,
+        spool: paths.spool.clone(),
+        lock: Arc::clone(&paths.lock),
+        healthy: healthy_ref,
+        deadline,
+        now,
+        version: AGENT_LINUX_VERSION,
+        end: EndHandles {
+            reason: Arc::clone(&stop_env.end_reason),
+            requested: Arc::clone(&stop_env.end_requested),
+        },
+        spawn,
+    };
+    let watch = Box::pin(async {
+        settle_start(&watch_env, &start_outcome).await;
+        Ok::<(), SourceError>(())
+    });
+    let stage_env = Arc::new(stage(StageEnv {
         install_root: install_root.clone(),
         ..production_stage_env(
             update_state_path,
@@ -532,14 +575,15 @@ pub async fn run_linux_with(
             metrics,
             shell,
             exec_probe,
-            site_drain
+            site_drain,
+            watch
         )
     };
     let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
-        Some(joined) => joined.map(|(totals, runs, (), (), (), (), (), _handled, (), ())| Totals { agent_runs: runs, ..totals }),
+        Some(joined) => joined.map(|(totals, runs, (), (), (), (), (), _handled, (), (), ())| Totals { agent_runs: runs, ..totals }),
         None => {
             tracing::info!("terminated, the agent stops");
             Ok(Totals::default())

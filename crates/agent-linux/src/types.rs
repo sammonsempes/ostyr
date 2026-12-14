@@ -456,3 +456,7 @@ pub type UnlinkFn = fn(&std::os::fd::OwnedFd) -> Result<(), rustix::io::Errno>;
 
 /// Reads the first line of an opened handoff file.
 pub type HandoffReadFn = fn(std::fs::File) -> std::io::Result<Vec<u8>>;
+
+
+/// Called with the executors the agent channel is handed, so a test can answer the heartbeat through the very `healthy` notify the channel holds.
+pub type HealthHookFn = Box<dyn for<'a> Fn(&agent_channel::model::Executors<'a>) + Send + Sync>;

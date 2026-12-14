@@ -983,6 +983,7 @@ async fn an_update_order_through_the_production_entry_installs_into_the_injected
                 update: UpdateInjection {
                     orders: vec![update_command(1)?],
                     stage: update_hook(keys_path),
+                    ..agent_linux::app::production_update()
                 },
             },
         ),
@@ -1023,10 +1024,248 @@ async fn orders_beyond_the_queue_are_logged_and_never_stop_the_agent() -> TestRe
             update: UpdateInjection {
                 orders: orders.collect(),
                 stage: Box::new(|env| env),
+                ..agent_linux::app::production_update()
             },
         },
     )
     .await?;
     assert_eq!(ended.end, EndReason::None);
+    Ok(())
+}
+
+
+const PREVIOUS_CONTENT: &[u8] = b"the-previous-executable";
+
+
+const MARKER_NOW: u64 = 1_700_000_000;
+
+
+const AGE_WINDOW: u64 = agent_linux::model::HEALTH_DEADLINE_SECONDS + agent_linux::model::RESTART_MARGIN_SECONDS;
+
+
+const ONE_HOUR: u64 = 3_600;
+
+
+const OTHER_VERSION: &str = "99.0.0";
+
+
+struct PendingRig {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    root: PathBuf,
+}
+
+
+fn marker_now() -> u64 {
+    MARKER_NOW
+}
+
+
+fn marker_far_later() -> u64 {
+    MARKER_NOW + AGE_WINDOW + 1
+}
+
+
+fn answer_heartbeat() -> agent_linux::types::HealthHookFn {
+    Box::new(|executors| executors.healthy.iter().for_each(|healthy| healthy.notify_one()))
+}
+
+
+fn stay_silent() -> agent_linux::types::HealthHookFn {
+    Box::new(|_executors| ())
+}
+
+
+fn sha_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+
+fn pending_rig(version: &str, starts: u32) -> Result<PendingRig, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let root = fake_root(dir.path())?;
+    fs::write(root.join("usr/local/lib/ostyr/ostyr-agent-linux.previous"), PREVIOUS_CONTENT)?;
+    let update = dir.path().join("update");
+    fs::create_dir_all(&update)?;
+    fs::set_permissions(&update, fs::Permissions::from_mode(PRIVATE))?;
+    let marker = agent_linux::update_install::PendingMarker {
+        version: version.to_owned(),
+        previous_sha256: sha_of(PREVIOUS_CONTENT),
+        new_sha256: sha_of(RUNNING_CONTENT),
+        starts,
+        created: MARKER_NOW,
+        prior_highest: None,
+    };
+    fs::write(update.join(PENDING_FILE), agent_linux::update_install::render_pending(&marker))?;
+    fs::write(update.join("highest"), format!("{version}\n"))?;
+    Ok(PendingRig { dir, config, root })
+}
+
+
+async fn run_pending(
+    rig: &PendingRig,
+    update: UpdateInjection,
+    terminate: impl std::future::Future<Output = ()>,
+) -> Result<Totals, Box<dyn std::error::Error>> {
+    let ended = tokio::time::timeout(
+        Duration::from_secs(UPDATE_GUARD_SECONDS),
+        run_linux_with(
+            &rig.config,
+            u64::MAX,
+            &joining_pause,
+            no_systemctl,
+            terminate,
+            Injected {
+                probe: probe_until_stopped,
+                spawn: spawn_named,
+                site: agent_linux::site_drain::production_site_config(),
+                journal: agent_linux::journal::run_journalctl,
+                install_root: rig.root.clone(),
+                update,
+            },
+        ),
+    )
+    .await
+    .map_err(|error| format!("hang guard: the pending update never settled: {error}"))??;
+    Ok(ended)
+}
+
+
+fn pending_update(deadline: Duration, now: fn() -> u64, answer: agent_linux::types::HealthHookFn) -> UpdateInjection {
+    UpdateInjection {
+        hooks: fake_hooks(),
+        now,
+        deadline,
+        answer,
+        ..agent_linux::app::production_update()
+    }
+}
+
+
+fn marker_gone_and_spooled(rig: &PendingRig, needle: &'static str) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(!rig.dir.path().join("update").join(PENDING_FILE).exists());
+    assert!(lines(&rig.dir.path().join("spool"))?.iter().any(|line| line.contains(needle)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_pending_install_is_confirmed_by_the_heartbeat_the_channel_answered_through_the_entry_point() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
+    let spool = rig.dir.path().join("spool");
+    let terminate = async move {
+        wait_for_text(spool, "update_confirmed")
+            .await
+            .inspect_err(|error| tracing::error!(%error, "confirmation never spooled"))
+            .ok();
+    };
+    let ended = run_pending(
+        &rig,
+        pending_update(Duration::from_secs(ONE_HOUR), marker_now, answer_heartbeat()),
+        terminate,
+    )
+    .await?;
+    assert_eq!(ended.end, EndReason::None);
+    marker_gone_and_spooled(&rig, "update_confirmed")?;
+    assert_eq!(fs::read(rig.root.join("usr/local/bin/ostyr-agent-linux"))?, RUNNING_CONTENT);
+    assert_eq!(
+        fs::read_to_string(rig.dir.path().join("update/highest"))?,
+        format!("{}\n", agent_linux::dispatch::AGENT_LINUX_VERSION)
+    );
+    assert!(!rig.dir.path().join("update/rolled_back").exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_silent_channel_rolls_back_at_the_deadline_and_ends_the_agent_with_the_update_reason() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
+    let ended = run_pending(&rig, pending_update(Duration::ZERO, marker_now, stay_silent()), std::future::pending()).await?;
+    assert_eq!(ended.end, EndReason::Update);
+    marker_gone_and_spooled(&rig, "update_rolled_back")?;
+    assert_eq!(fs::read(rig.root.join("usr/local/bin/ostyr-agent-linux"))?, PREVIOUS_CONTENT);
+    assert_eq!(
+        fs::read_to_string(rig.dir.path().join("update/rolled_back"))?,
+        format!("{}\n", agent_linux::dispatch::AGENT_LINUX_VERSION)
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_third_start_rolls_back_even_when_the_heartbeat_would_have_been_answered() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, agent_linux::model::MAX_PENDING_STARTS - 1)?;
+    let ended = run_pending(
+        &rig,
+        pending_update(Duration::from_secs(ONE_HOUR), marker_now, answer_heartbeat()),
+        std::future::pending(),
+    )
+    .await?;
+    assert_eq!(ended.end, EndReason::Update);
+    marker_gone_and_spooled(&rig, "starts")?;
+    assert_eq!(fs::read(rig.root.join("usr/local/bin/ostyr-agent-linux"))?, PREVIOUS_CONTENT);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_version_other_than_the_markers_and_a_marker_too_old_at_start_roll_back() -> TestResult {
+    let _log = scoped_logging();
+    let other = pending_rig(OTHER_VERSION, 0)?;
+    let ended = run_pending(
+        &other,
+        pending_update(Duration::from_secs(ONE_HOUR), marker_now, answer_heartbeat()),
+        std::future::pending(),
+    )
+    .await?;
+    assert_eq!(ended.end, EndReason::Update);
+    marker_gone_and_spooled(&other, "version_mismatch")?;
+    let old = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
+    let ended_late = run_pending(
+        &old,
+        pending_update(Duration::from_secs(ONE_HOUR), marker_far_later, answer_heartbeat()),
+        std::future::pending(),
+    )
+    .await?;
+    assert_eq!(ended_late.end, EndReason::Update);
+    marker_gone_and_spooled(&old, "age")?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_install_that_never_happened_also_empties_the_stage_so_no_update_stays_busy() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
+    let marker = agent_linux::update_install::PendingMarker {
+        version: "0.2.0".to_owned(),
+        previous_sha256: sha_of(PREVIOUS_CONTENT),
+        new_sha256: sha_of(b"an-executable-that-was-never-installed"),
+        starts: 0,
+        created: MARKER_NOW,
+        prior_highest: None,
+    };
+    let update = rig.dir.path().join("update");
+    fs::write(update.join(PENDING_FILE), agent_linux::update_install::render_pending(&marker))?;
+    let stage = update.join("stage");
+    fs::create_dir_all(&stage)?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(PRIVATE))?;
+    let staged = stage.join("staged-by-a-crashed-install");
+    fs::write(&staged, "half an update")?;
+    let watched = staged.clone();
+    let terminate = async move {
+        wait_for_absence(watched)
+            .await
+            .inspect_err(|error| tracing::error!(%error, "stage never emptied"))
+            .ok();
+    };
+    run_pending(&rig, pending_update(Duration::from_secs(ONE_HOUR), marker_now, stay_silent()), terminate).await?;
+    assert!(!staged.exists());
+    marker_gone_and_spooled(&rig, "update_aborted")?;
     Ok(())
 }
