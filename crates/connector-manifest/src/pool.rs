@@ -122,6 +122,21 @@ pub struct Lease {
 }
 
 
+impl Drop for Lease {
+    fn drop(&mut self) {
+        log_unlock(self.uid, flock(&self.file, FlockOperation::Unlock));
+    }
+}
+
+
+/// The unlock names the open file description, so a copy of the descriptor held by a concurrent fork before its exec cannot keep the uid busy.
+pub fn log_unlock(uid: u32, result: Result<(), Errno>) {
+    if let Err(errno) = result {
+        log::warn!("the lease of uid {uid} was not unlocked: {errno}");
+    }
+}
+
+
 #[derive(Debug)]
 pub enum Attempt {
     Taken(Lease),
@@ -344,15 +359,18 @@ pub fn try_uid(pool: &Pool, uid: u32, scan: &ProcScan) -> Result<Attempt, Connec
     let file = openat(pool.leases.as_fd(), name.as_str(), flags, Mode::from_bits_truncate(LEASE_FILE_MODE)).map_err(errno_error(&name))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Err(_not_taken) => Ok(Attempt::Busy),
-        Ok(()) => marker_present(pool, uid).map(|marked| {
-            if marked {
-                Attempt::Quarantined
-            } else if scan.uids.contains(&uid) {
-                Attempt::Busy
-            } else {
-                Attempt::Taken(Lease { uid, gid: uid, file })
-            }
-        }),
+        Ok(()) => {
+            let lease = Lease { uid, gid: uid, file };
+            marker_present(pool, uid).map(|marked| {
+                if marked {
+                    Attempt::Quarantined
+                } else if scan.uids.contains(&uid) {
+                    Attempt::Busy
+                } else {
+                    Attempt::Taken(lease)
+                }
+            })
+        }
     }
 }
 
