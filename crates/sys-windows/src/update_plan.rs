@@ -1,5 +1,5 @@
 use crate::judged_file::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-use crate::types::{DirAclError, ServiceError, UpdateFileError};
+use crate::types::{DirAclError, FileStandard, ServiceError, UpdateFileError};
 use crate::walk::leaf_name_fault;
 
 
@@ -22,6 +22,24 @@ pub const ROLE_TO: &str = "to";
 
 
 pub const ROLE_NEW: &str = "new";
+
+
+pub const ROLE_SECRET: &str = "secret";
+
+
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+
+
+pub const ERROR_SHARING_VIOLATION: u32 = 32;
+
+
+pub const ERROR_FILE_EXISTS: u32 = 80;
+
+
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 
 
 /// A bare file name for the directory handle: one component, no separator, `..`, drive prefix, stream, reserved device name, trailing dot or space.
@@ -85,5 +103,38 @@ pub fn descriptor_refusal(error: &ServiceError) -> UpdateFileError {
             operation: "build the executable descriptor",
             code: 0,
         },
+    }
+}
+
+
+/// The error of a refused `CREATE_NEW`: an existing entry (codes 80 and 183) is `Exists`, anything else keeps only the code.
+pub fn create_failure(operation: &'static str, code: u32) -> UpdateFileError {
+    match code {
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => UpdateFileError::Exists,
+        _ => UpdateFileError::Windows { operation, code },
+    }
+}
+
+
+/// The error of a refused open of an existing entry: a missing entry is `Absent`, a sharing violation `InUse`, code 5 `AccessDenied` (measured: also the answer for an entry marked for deletion, never retried), anything else keeps only the code.
+pub fn open_failure(operation: &'static str, code: u32) -> UpdateFileError {
+    match code {
+        ERROR_FILE_NOT_FOUND => UpdateFileError::Absent,
+        ERROR_SHARING_VIOLATION => UpdateFileError::InUse,
+        ERROR_ACCESS_DENIED => UpdateFileError::AccessDenied,
+        _ => UpdateFileError::Windows { operation, code },
+    }
+}
+
+
+/// What an opened entry must be before it is expired: a plain file (`check_entry`) that is not already marked for deletion.
+pub fn check_expiry_handle(attributes: u32, standard: &FileStandard) -> Result<(), UpdateFileError> {
+    check_entry(ROLE_SECRET, attributes)?;
+    if standard.directory {
+        Err(UpdateFileError::NotRegularFile { role: ROLE_SECRET })
+    } else if standard.delete_pending {
+        Err(UpdateFileError::DeletePending)
+    } else {
+        Ok(())
     }
 }

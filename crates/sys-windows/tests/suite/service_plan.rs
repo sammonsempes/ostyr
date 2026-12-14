@@ -863,3 +863,10 @@ fn the_service_word_is_accepted_only_as_the_exact_first_argument() -> TestResult
     assert_eq!(path_arguments(&with_word(&["C:\\a", "service"]).arguments).count(), BOTH_ARGUMENTS);
     Ok(())
 }
+
+
+#[test]
+fn the_secret_file_descriptor_text_is_exact() -> TestResult {
+    assert_eq!(SECRET_FILE_SDDL, "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    Ok(())
+}

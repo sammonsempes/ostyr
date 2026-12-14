@@ -29,6 +29,8 @@ mod process_native;
 mod range_workers;
 mod ranges;
 #[cfg(windows)]
+mod secret_file;
+#[cfg(windows)]
 mod service_native;
 mod service_plan;
 #[cfg(windows)]
