@@ -178,3 +178,24 @@ pub enum ServeError {
     #[error("the runtime could not start its workers: {0}")]
     Runtime(#[source] io::Error),
 }
+
+
+#[derive(Debug, Error)]
+pub enum HandoffError {
+    #[error("the user id is outside 1 to 4294967294")]
+    Uid,
+    #[error("a handoff field is not in its grammar")]
+    Field,
+    #[error("the user has no runtime directory")]
+    NoSession,
+    #[error("the runtime directory is not a directory of the user with mode 0700")]
+    Directory,
+    #[error("a handoff file of this user already exists")]
+    Busy,
+    #[error("the handoff entry is not a regular single-link file of the user")]
+    NotOurs,
+    #[error("handoff system call failed: {0}")]
+    Errno(#[from] rustix::io::Errno),
+    #[error("handoff input or output failed: {0}")]
+    Io(#[from] io::Error),
+}
