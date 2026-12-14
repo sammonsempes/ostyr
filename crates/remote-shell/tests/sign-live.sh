@@ -16,7 +16,7 @@ datastore_ssh() { ssh -n "${ssh_options[@]}" "$datastore_user@$datastore_address
 owner="$(datastore_ssh "sudo grep '^POSTGRES_USER=' /etc/ostyr-lab/datastore.env" | cut -d= -f2)"
 datastore_ssh "sudo -u postgres createdb -O '$owner' '$database'"
 trap 'datastore_ssh "sudo -u postgres dropdb --if-exists $database" || true' EXIT
-ssh -n "${ssh_options[@]}" "$client_user@$client_address" "umask 022; mkdir -p $work"
+ssh -n "${ssh_options[@]}" "$client_user@$client_address" "umask 077; mkdir -p $work"
 for binary in rshell_sign rshell_register shell_record command_tool; do
     scp "${ssh_options[@]}" "$musl/$binary" "$client_user@$client_address:$work/$binary"
 done
