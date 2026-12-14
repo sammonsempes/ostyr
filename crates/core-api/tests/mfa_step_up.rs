@@ -140,6 +140,9 @@ const REQ_OLD: &str = "00000000000000000000000000000004";
 const REQ_FAIL: &str = "00000000000000000000000000000005";
 
 
+const READS_AFTER_COMPLETE: u64 = 3;
+
+
 const REQ_RACE: &str = "00000000000000000000000000000006";
 
 
@@ -490,7 +493,7 @@ fn env() -> Result<Env, TestError> {
 fn target(request_id: &str) -> StepUpTarget {
     StepUpTarget {
         request_id: request_id.to_owned(),
-        pending: rows,
+        pending: Arc::new(rows),
     }
 }
 
@@ -1021,11 +1024,24 @@ async fn an_expired_ceremony_of_another_key_is_pruned_and_deleted_at_the_next_be
 async fn a_request_consumed_or_expired_while_the_ceremony_ran_gives_no_proof() -> TestResult {
     let env = env()?;
     set_flags(&env.zit, |flags| flags.consume_on_patch = true);
-    begin(&env, REQ_RACE).await?;
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = reads.clone();
+    let counting = StepUpTarget {
+        request_id: REQ_RACE.to_owned(),
+        pending: Arc::new(move |tenant: &str, request_id: &str| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            rows(tenant, request_id)
+        }),
+    };
+    begin_step_up(&env.fx.state, (&env.caller, &env.origin), &counting).await?;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        complete(&env, REQ_RACE, good_assertion()).await.err(),
+        complete_step_up(&env.fx.state, (&env.caller, &env.origin), &counting, good_assertion())
+            .await
+            .err(),
         Some(StepUpError::NoPendingRequest)
     );
+    assert_eq!(reads.load(Ordering::SeqCst), READS_AFTER_COMPLETE);
     fs::remove_file(consumed_marker(REQ_RACE))?;
     assert_eq!(mfa_proof_of(&env.fx.state, &env.caller, REQ_RACE), None);
     assert_eq!(deletes_of(&env.zit).len(), 1);

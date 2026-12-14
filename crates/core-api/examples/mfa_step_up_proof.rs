@@ -171,7 +171,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let target = StepUpTarget {
         request_id: REQUEST_ID.to_owned(),
-        pending: row,
+        pending: Arc::new(row),
     };
     let parties = (&caller, &origin_of_request);
     say("before", &format!("proof={:?}", mfa_proof_of(&state, &caller, REQUEST_ID)))?;
@@ -193,7 +193,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     say("old_assertion_on_new_ceremony", &outcome(&replayed))?;
     let second_target = StepUpTarget {
         request_id: SECOND_REQUEST_ID.to_owned(),
-        pending: row,
+        pending: Arc::new(row),
     };
     let third = begin_step_up(&state, parties, &second_target).await;
     say("begin_for_other_user_test", &outcome(&third))?;
