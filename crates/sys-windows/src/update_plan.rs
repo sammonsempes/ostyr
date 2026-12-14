@@ -1,5 +1,5 @@
 use crate::judged_file::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-use crate::types::{DirAclError, UpdateFileError};
+use crate::types::{DirAclError, ServiceError, UpdateFileError};
 use crate::walk::leaf_name_fault;
 
 
@@ -19,6 +19,9 @@ pub const ROLE_FROM: &str = "from";
 
 
 pub const ROLE_TO: &str = "to";
+
+
+pub const ROLE_NEW: &str = "new";
 
 
 /// A bare file name for the directory handle: one component, no separator, `..`, drive prefix, stream, reserved device name, trailing dot or space.
@@ -71,4 +74,16 @@ pub fn directory_refusal(error: &DirAclError) -> UpdateFileError {
         _ => "it could not be judged",
     };
     UpdateFileError::DirectoryRefused { reason }
+}
+
+
+/// The fixed error for a descriptor that could not be built from its SDDL text: the Win32 code when the platform gave one.
+pub fn descriptor_refusal(error: &ServiceError) -> UpdateFileError {
+    match error {
+        ServiceError::Windows { operation, code } => UpdateFileError::Windows { operation, code: *code },
+        _ => UpdateFileError::Windows {
+            operation: "build the executable descriptor",
+            code: 0,
+        },
+    }
 }

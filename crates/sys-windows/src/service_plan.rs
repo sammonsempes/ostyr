@@ -294,12 +294,12 @@ pub fn is_local_disk_device(target: &str) -> bool {
 }
 
 
-/// The failure actions the installer sets: three restarts after `RESTART_DELAY_MILLIS`, then none; reset after a day; also for non-crash failures.
+/// The failure actions the installer sets: three restarts after `RESTART_DELAY_MILLIS` and no trailing `ACTION_NONE` (the SCM repeats the last action); reset after a day; also for non-crash failures.
 pub fn expected_failure() -> FailureReadback {
     let restarts = std::iter::repeat_n((ACTION_RESTART, RESTART_DELAY_MILLIS), RESTART_COUNT);
     FailureReadback {
         reset_seconds: FAILURE_RESET_SECONDS,
-        actions: restarts.chain(std::iter::once((ACTION_NONE, 0))).collect(),
+        actions: restarts.collect(),
         on_non_crash: true,
     }
 }

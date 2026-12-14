@@ -134,7 +134,7 @@ const BODY_CODE: u32 = 42;
 const HUGE_ARGUMENT_UNITS: usize = 40_000;
 
 
-const FAILURE_ACTION_COUNT: u32 = 4;
+const FAILURE_ACTION_COUNT: u32 = 3;
 
 
 const EXTRA_RIGHT: u32 = 0x10_0000;
@@ -451,7 +451,7 @@ fn the_expected_configuration_matches_itself_and_each_field_names_its_difference
 
 
 #[test]
-fn the_failure_actions_restart_three_times_after_a_minute_and_then_stop() -> TestResult {
+fn the_failure_actions_restart_three_times_after_a_minute_and_the_last_one_repeats() -> TestResult {
     let failure = expected_failure();
     assert_eq!(failure.reset_seconds, ONE_DAY_SECONDS);
     assert!(failure.on_non_crash);
@@ -461,10 +461,12 @@ fn the_failure_actions_restart_three_times_after_a_minute_and_then_stop() -> Tes
             (ACTION_RESTART, RESTART_DELAY_MILLIS),
             (ACTION_RESTART, RESTART_DELAY_MILLIS),
             (ACTION_RESTART, RESTART_DELAY_MILLIS),
-            (ACTION_NONE, 0)
         ]
     );
-    assert!(failure.actions.iter().all(|(_, delay)| *delay == 0 || *delay >= ONE_MINUTE_MILLIS));
+    assert!(failure
+        .actions
+        .iter()
+        .all(|(kind, delay)| *kind == ACTION_RESTART && *delay >= ONE_MINUTE_MILLIS));
     Ok(())
 }
 
@@ -630,7 +632,6 @@ fn failure_buffer(count: u32, actions_at: usize) -> Vec<u8> {
         (ACTION_RESTART, ONE_MINUTE_MILLIS),
         (ACTION_RESTART, ONE_MINUTE_MILLIS),
         (ACTION_RESTART, ONE_MINUTE_MILLIS),
-        (ACTION_NONE, 0),
     ]
     .iter()
     .enumerate()
