@@ -10,11 +10,14 @@ use agent_channel::error::FetchError;
 use agent_command::release::ReleaseError;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::model::{OutcomeSink, SourceSettings, StateDir};
+use agent_linux::update_install::{render_pending, PendingMarker};
+use agent_linux::update_rollback::{roll_back_update, RollbackOutcome};
 use agent_linux::update_stage::{
     check_version, entry_exists, entry_names, fetch_word, open_sub, read_floor, read_highest, read_rolled_back, reap_stage, release_version_key,
     remove_in, run_update_order, settled_entry, signature_word, stage_update, started_entry, sub_created, sub_if_present, wall_seconds, StageEnv,
     UpdateOrder, HIGHEST_FILE, MAX_ROLLED_BACK, PENDING_FILE, ROLLED_BACK_FILE, STAGE_DIR, UPDATE_DIR,
 };
+use agent_linux::update_swap::{production_hooks, EXE_NAME, PREVIOUS_NAME};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
@@ -681,5 +684,41 @@ async fn a_full_spool_is_counted_and_a_name_too_long_to_stat_is_an_error() -> Te
     assert_eq!(env.sink.failed.load(Ordering::SeqCst), 1);
     let stage = sub_created(&sub_created(&case.state, UPDATE_DIR)?, STAGE_DIR)?;
     assert!(entry_exists(&stage, &"a".repeat(LONG_NAME)).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_rolled_back_version_is_refused_as_rolled_back_before_even_when_it_is_also_not_newer() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(good)?;
+    let root = rig.dir.path().join("root");
+    let previous = b"the-previous-executable";
+    fs::write(root.join("usr/local/lib/ostyr").join(PREVIOUS_NAME), previous)?;
+    let update = sub_created(&rig.state, UPDATE_DIR)?;
+    let marker = PendingMarker {
+        version: NEWER.to_owned(),
+        previous_sha256: stage_sha256(previous),
+        new_sha256: stage_sha256(&fs::read(root.join("usr/local/bin").join(EXE_NAME))?),
+        starts: 1,
+        created: 1,
+        prior_highest: Some("0.1.0".to_owned()),
+    };
+    fs::write(rig.dir.path().join(UPDATE_DIR).join(PENDING_FILE), render_pending(&marker))?;
+    fs::write(rig.dir.path().join(UPDATE_DIR).join(HIGHEST_FILE), format!("{NEWER}\n"))?;
+    assert_eq!(
+        roll_back_update(&production_hooks(), &root, &update, &marker),
+        RollbackOutcome::RolledBack
+    );
+    let running = StageEnv {
+        version: "0.3.0",
+        ..stage_env(rig.dir.path(), &rig.state, sink_in(&rig.dir), &quiet_audit(), refusing_fetch())?
+    };
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    assert_eq!(check_version(&running, &order, Some(&update)), Err("rolled_back_before"));
+    assert_eq!(
+        check_version(&running, &stage_order("0.2.5", STAGE_SEED, FIRST)?, Some(&update)),
+        Err("not_newer")
+    );
     Ok(())
 }

@@ -90,11 +90,14 @@ fn installer_site() -> Result<Site, Box<dyn std::error::Error>> {
     let pki = parent.path().join("pki");
     let spool_dir = parent.path().join("spool");
     let spool = spool_dir.join("spool");
-    [&state, &spool_dir].iter().try_for_each(std::fs::create_dir)?;
+    let policy_directory = state.join(POLICY_DIR);
+    [&state, &spool_dir, &policy_directory].iter().try_for_each(std::fs::create_dir)?;
     std::fs::write(state.join("settings.yaml"), SETTINGS)?;
     install_agent_file(&state, &spool)?;
     std::fs::File::create(lock_path(&state))?;
-    [&state, &pki, &spool_dir].iter().try_for_each(|directory| lock_directory(directory))?;
+    [&state, &pki, &spool_dir, &policy_directory]
+        .iter()
+        .try_for_each(|directory| lock_directory(directory))?;
     PKI_FILES.iter().try_for_each(|name| lock_file(&pki.join(name)))?;
     ["settings.yaml", "agent.yaml"].iter().try_for_each(|name| lock_file(&state.join(name)))?;
     lock_file(&lock_path(&state))?;
@@ -282,6 +285,7 @@ fn a_junction_as_the_version_directory_is_refused_by_the_judged_replace() -> Tes
     let env = production_policy_env(&site);
     let target = site.state.join("elsewhere");
     std::fs::create_dir(&target)?;
+    std::fs::remove_dir(site.state.join(POLICY_DIR))?;
     let status = Command::new(MKLINK_HOST)
         .args([MKLINK_RUN, "mklink", "/J"])
         .arg(site.state.join(POLICY_DIR))

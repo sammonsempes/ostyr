@@ -541,7 +541,7 @@ check_routine_seed() {
 }
 
 check_routine_keys() {
-    local content expected not_before not_after
+    local content expected not_before not_after derived_key
     check_present "$ROUTINE_KEYS_NAME"
     content="$(cat "$SECRETS_DIR/$ROUTINE_KEYS_NAME"; printf x)"
     content="${content%x}"
@@ -551,7 +551,8 @@ check_routine_keys() {
     fi
     not_before="${BASH_REMATCH[1]}"
     not_after="${BASH_REMATCH[2]}"
-    expected="$(render_routine_keys "$(derive_public_key "$routine_seed")" "$not_before" "$not_after"; printf x)"
+    derived_key="$(derive_public_key "$routine_seed")"
+    expected="$(render_routine_keys "$derived_key" "$not_before" "$not_after"; printf x)"
     if [[ "${content}x" != "$expected" || "$not_after" -ne $((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
         printf 'error: %s is not the keys file init.sh writes for the seed, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
         exit 1
@@ -560,7 +561,7 @@ check_routine_keys() {
 }
 
 make_routine_pair() {
-    local seed_file="$SECRETS_DIR/$ROUTINE_SEED_NAME" keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" seed_temporary keys_temporary not_before
+    local seed_file="$SECRETS_DIR/$ROUTINE_SEED_NAME" keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" seed_temporary keys_temporary not_before derived_key
     if is_present "$seed_file" && is_present "$keys_file"; then
         check_routine_seed
         check_routine_keys
@@ -576,7 +577,8 @@ make_routine_pair() {
         chmod "$(expected_mode "$ROUTINE_SEED_NAME")" "$seed_temporary"
         not_before="$(date +%s)"
         routine_seed="$(head -c "$((ROUTINE_SEED_SIZE - 1))" "$seed_temporary")"
-        render_routine_keys "$(derive_public_key "$routine_seed")" "$not_before" "$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))" >"$keys_temporary"
+        derived_key="$(derive_public_key "$routine_seed")"
+        render_routine_keys "$derived_key" "$not_before" "$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))" >"$keys_temporary"
         chown -h "$(expected_owner "$ROUTINE_KEYS_NAME")" "$keys_temporary"
         chmod "$(expected_mode "$ROUTINE_KEYS_NAME")" "$keys_temporary"
         ln "$seed_temporary" "$seed_file"

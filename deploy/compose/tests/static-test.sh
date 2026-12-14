@@ -2177,6 +2177,20 @@ routine_derivation_matches_rfc8032() {
     [[ "$outcome" -eq 0 ]]
 }
 
+routine_derivation_failure_stops_init() {
+    local work outcome=0
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/routine-prefix.XXXXXX")"
+    mkdir "$work/secrets"
+    chmod 0700 "$work/secrets"
+    sed 's/^readonly ED25519_PKCS8_PREFIX=302e/readonly ED25519_PKCS8_PREFIX=312e/' "$CH_INIT_FILE" >"$work/init.sh"
+    ! bash "$work/init.sh" refuse.example >"$work/run.log" 2>&1 || outcome=1
+    grep -q 'the routine public key could not be derived from the seed' "$work/run.log" || outcome=1
+    [[ ! -e "$work/secrets/command-keys.yaml" && ! -e "$work/secrets/command_routine_seed" ]] || outcome=1
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
 routine_case() {
     local description="$1" expected_text="$2" mutation="$3" secrets="$4" backup="$5" log="$6" seed_text="$7" status=0
     rm -rf "${secrets:?}/command_routine_seed" "${secrets:?}/command-keys.yaml" "${secrets:?}/seed2"
@@ -2225,7 +2239,9 @@ routine_pair_is_checked_on_rerun() {
     routine_case 'lone seed' 'only one of' 'rm command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'lone keys file' 'only one of' 'rm command_routine_seed' "${case_args[@]}" || outcome=1
     routine_case 'keys file mode 0600' 'must have mode 644' 'chmod 0600 command-keys.yaml' "${case_args[@]}" || outcome=1
-    routine_case 'other public key' "$mutated" 'sed -i "s/public_key: ./public_key: 0/;s/public_key: 00/public_key: 11/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'other public key' "$mutated" 'sed -i -E "s/public_key: [0-9a-f]{64}/public_key: 1111111111111111111111111111111111111111111111111111111111111111/" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'empty public key' "$mutated" 'sed -i "s/public_key: .*/public_key: /" command-keys.yaml' "${case_args[@]}" || outcome=1
+    routine_case 'seed ends in a non-newline byte' 'is not the 64 lowercase hex' "printf a | dd of=command_routine_seed bs=1 seek=64 conv=notrunc 2>/dev/null" "${case_args[@]}" || outcome=1
     routine_case 'not_after moved' "$mutated" 'sed -i "s/not_after: \(.*\)/not_after: \11/" command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'actions widened' "$mutated" 'sed -i "s/actions: .*/actions: [ping, collect_status, isolate]/" command-keys.yaml' "${case_args[@]}" || outcome=1
     routine_case 'actions empty' "$mutated" 'sed -i "s/actions: .*/actions: []/" command-keys.yaml' "${case_args[@]}" || outcome=1
@@ -3064,6 +3080,7 @@ expect "the nats.conf written by the real init.sh equals the committed golden fi
 expect "init.sh refuses an existing nats.conf that is not its own rendering, by name" nats_init_refuses_other_conf
 expect "the platform NATS password is mounted only into the platform service and init.sh makes it" nats_platform_password_is_platform_only
 expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text" routine_derivation_matches_rfc8032
+expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
 expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
 expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field

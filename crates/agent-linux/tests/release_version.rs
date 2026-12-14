@@ -54,7 +54,10 @@ fn the_grammar_refuses_a_leading_zero_and_a_ten_digit_part() -> Result<(), Box<d
 fn the_production_executors_carry_the_compiled_version_and_every_route() -> Result<(), Box<dyn std::error::Error>> {
     let route = |_command: agent_command::model::Command| Ok(());
     let restart = tokio::sync::Notify::new();
-    let executors = agent_linux::app::production_executors(&route, &route, &restart);
+    let healthy = tokio::sync::Notify::new();
+    let executors = agent_linux::app::production_executors(&route, &route, &restart, &healthy);
+    assert!(executors.healthy.is_some_and(|carried| std::ptr::eq(carried, &healthy)));
+    assert!(executors.restart.is_some_and(|carried| !std::ptr::eq(carried, &healthy)));
     assert_eq!(executors.version, AGENT_LINUX_VERSION);
     assert!(executors.shell.is_some() && executors.kill.is_some() && executors.quarantine.is_some() && executors.restart.is_some());
     assert!(executors.change_policy.is_some());

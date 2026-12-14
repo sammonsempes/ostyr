@@ -440,3 +440,7 @@ pub type FlushDirFn = fn(&StateDir) -> std::io::Result<()>;
 
 /// Rewrites the update environment `run_linux_with` built; production passes the identity.
 pub type StageHookFn = Box<dyn FnOnce(crate::update_stage::StageEnv) -> crate::update_stage::StageEnv>;
+
+
+/// Called with the executors the agent channel is handed, so a test can answer the heartbeat through the very `healthy` notify the channel holds.
+pub type HealthHookFn = Box<dyn for<'a> Fn(&agent_channel::model::Executors<'a>) + Send + Sync>;
