@@ -8,6 +8,8 @@ pub mod approval_model;
 pub mod audit;
 pub mod backend;
 pub mod cli;
+pub mod command_request;
+pub mod command_request_model;
 pub mod error;
 pub mod grammar;
 pub mod open;

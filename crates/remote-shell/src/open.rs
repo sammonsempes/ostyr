@@ -21,11 +21,18 @@ pub const PERMISSION_REMOTE_DESKTOP_OPEN: &str = "remote_desktop.open";
 pub const PERMISSION_REMOTE_DESKTOP_APPROVE: &str = "remote_desktop.approve";
 
 
-/// The kind of session an open gates: closed, never read from an input, so no file or request chooses the permissions.
+pub const PERMISSION_COMMAND_REQUEST: &str = "command.request";
+
+
+pub const PERMISSION_COMMAND_APPROVE: &str = "command.approve";
+
+
+/// The kind of access an open gates: closed, never read from an input, so no file or request chooses the permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessKind {
     Shell,
     Desktop,
+    Command,
 }
 
 
@@ -54,6 +61,10 @@ pub fn permissions_of(kind: AccessKind) -> Permissions {
         AccessKind::Desktop => Permissions {
             open: PERMISSION_REMOTE_DESKTOP_OPEN,
             approve: PERMISSION_REMOTE_DESKTOP_APPROVE,
+        },
+        AccessKind::Command => Permissions {
+            open: PERMISSION_COMMAND_REQUEST,
+            approve: PERMISSION_COMMAND_APPROVE,
         },
     }
 }
