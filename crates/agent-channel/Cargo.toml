@@ -54,6 +54,7 @@ unjudged-files = ["agent-command/unjudged-files"]
 [dev-dependencies]
 agent-channel = { path = ".", features = ["unjudged-files"] }
 ed25519-dalek = "3"
+getrandom = "0.4.3"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "test-util", "signal"] }
