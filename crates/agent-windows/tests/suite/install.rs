@@ -8,13 +8,10 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use sys_windows::service_plan::{expected_failure, MAX_EXECUTABLE_BYTES, SERVICE_MODE_WORD};
+use sys_windows::service_plan::{expected_failure, ACTION_RESTART, MAX_EXECUTABLE_BYTES, SERVICE_MODE_WORD};
 use sys_windows::types::{Installed, ProtectedDir, ServiceError, ServiceSpec};
 use tempfile::tempdir;
 use types::TestResult;
-
-
-const ACTION_NONE: u32 = 0;
 
 
 const HEX_SAMPLE: [u8; 2] = [0x0a, 0xff];
@@ -319,11 +316,11 @@ fn a_report_that_cannot_be_written_is_a_named_error() -> TestResult {
 
 
 #[test]
-fn the_registration_word_is_the_sys_windows_word_and_the_failure_actions_end_in_none() -> TestResult {
+fn the_registration_word_is_the_sys_windows_word_and_the_failure_actions_end_in_a_restart() -> TestResult {
     assert_eq!(SERVICE_WORD, SERVICE_MODE_WORD);
     let spec = service_spec(Path::new(PROGRAM_PATH));
     assert_eq!(spec.arguments.first().map(String::as_str), Some(SERVICE_MODE_WORD));
-    assert_eq!(expected_failure().actions.last().map(|action| action.0), Some(ACTION_NONE));
+    assert_eq!(expected_failure().actions.last().map(|action| action.0), Some(ACTION_RESTART));
     Ok(())
 }
 

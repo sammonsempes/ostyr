@@ -1,9 +1,11 @@
 use crate::types::TestResult;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use sys_windows::native::read_descriptor;
 use sys_windows::service_native::create_protected_directory;
 use sys_windows::types::{ProtectedDir, UpdateFileError};
-use sys_windows::update_files::{available_bytes, judge_program_directory, rename_replace_write_through};
+use sys_windows::update_files::{available_bytes, create_new_executable, judge_program_directory, rename_replace_write_through};
 use sys_windows::update_plan::MOVE_FLAGS;
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
@@ -323,5 +325,72 @@ fn the_available_bytes_of_an_existing_directory_are_read_and_a_missing_one_is_re
             ..
         })
     ));
+    Ok(())
+}
+
+
+const BUILTIN_USERS: &str = "S-1-5-32-545";
+
+
+const READ_EXECUTE_MASK: u32 = 0x0012_00a9;
+
+
+#[test]
+fn a_new_executable_is_created_once_with_the_explicit_descriptor_and_no_sharing() -> TestResult {
+    let staged = staged("OstyrW13B3ANew")?;
+    let root = &staged.directory.path;
+    let mut file = create_new_executable(&staged.directory, "new.exe")?;
+    file.write_all(b"bytes")?;
+    let descriptor = read_descriptor(&file)?;
+    let aces = descriptor.dacl.ok_or("no DACL")?;
+    assert!(
+        aces.iter().any(|ace| ace.sid == BUILTIN_USERS && ace.mask == READ_EXECUTE_MASK),
+        "{aces:?}"
+    );
+    assert!(std::fs::File::open(root.join("new.exe")).is_err());
+    let again = create_new_executable(&staged.directory, "new.exe");
+    assert!(
+        matches!(
+            again,
+            Err(UpdateFileError::Windows {
+                operation: "CreateFileW",
+                ..
+            })
+        ),
+        "{again:?}"
+    );
+    drop(file);
+    assert_eq!(std::fs::read(root.join("new.exe"))?, b"bytes");
+    Ok(())
+}
+
+
+#[test]
+fn a_hostile_or_taken_name_creates_nothing() -> TestResult {
+    let staged = staged("OstyrW13B3ABad")?;
+    let root = &staged.directory.path;
+    std::fs::create_dir(root.join("taken"))?;
+    ["..\\x.exe", "a/b.exe", "NUL", "x.exe:s", ""].iter().for_each(|name| {
+        let verdict = create_new_executable(&staged.directory, name);
+        assert!(
+            matches!(verdict, Err(UpdateFileError::BadName { role: "new", .. })),
+            "{name:?}: {verdict:?}"
+        );
+    });
+    let onto_directory = create_new_executable(&staged.directory, "taken");
+    assert!(matches!(onto_directory, Err(UpdateFileError::Windows { .. })), "{onto_directory:?}");
+    assert_eq!(names(root)?, ["taken"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_directory_that_gained_a_writer_creates_no_executable() -> TestResult {
+    let staged = staged("OstyrW13B3AWriter")?;
+    let root = &staged.directory.path;
+    grant_users_write(root)?;
+    let verdict = create_new_executable(&staged.directory, "new.exe");
+    assert!(matches!(verdict, Err(UpdateFileError::DirectoryRefused { .. })), "{verdict:?}");
+    assert!(names(root)?.is_empty());
     Ok(())
 }

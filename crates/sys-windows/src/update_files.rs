@@ -1,14 +1,20 @@
 #![cfg(windows)]
+use crate::console::wide_null;
 use crate::native::judge_spool_path;
-use crate::service_plan::{win32_code, PROBE_FILE_NAME};
+use crate::service_native::descriptor_from_sddl;
+use crate::service_plan::{win32_code, EXECUTABLE_SDDL, PROBE_FILE_NAME};
 use crate::types::{ProtectedDir, UpdateFileError};
-use crate::update_plan::{check_entry, directory_refusal, update_names, MOVE_FLAGS, ROLE_FROM, ROLE_TO};
-use std::fs::OpenOptions;
+use crate::update_plan::{check_entry, descriptor_refusal, directory_refusal, update_name, update_names, MOVE_FLAGS, ROLE_FROM, ROLE_NEW, ROLE_TO};
+use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileExW, MOVE_FILE_FLAGS};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDiskFreeSpaceExW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, MOVE_FILE_FLAGS,
+};
 
 
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -18,6 +24,9 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+
+
+const GENERIC_WRITE: u32 = 0x4000_0000;
 
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -95,4 +104,36 @@ pub fn available_bytes(directory: &Path) -> Result<u64, UpdateFileError> {
         code: win32_code(error.code().0.cast_unsigned()),
     })?;
     Ok(available)
+}
+
+
+/// Creates the bare-named file in the judged directory with `CREATE_NEW` (an existing entry of any kind is refused), the explicit `EXECUTABLE_SDDL` descriptor (never one inherited from the directory), write access and no sharing; the directory is judged again first.
+pub fn create_new_executable(directory: &ProtectedDir, name: &str) -> Result<File, UpdateFileError> {
+    let bare = update_name(ROLE_NEW, name)?;
+    judge_spool_path(&directory.handle, &probe_of(&directory.path)).map_err(|error| directory_refusal(&error))?;
+    let descriptor = descriptor_from_sddl(EXECUTABLE_SDDL).map_err(|error| descriptor_refusal(&error))?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: BOOL(0),
+    };
+    let wide = wide_null(&directory.path.join(bare).to_string_lossy());
+    // SAFETY: `wide` is NUL terminated and `attributes` points at a valid descriptor that `descriptor` keeps allocated; CREATE_NEW refuses an existing entry.
+    let created = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_WRITE,
+            FILE_SHARE_MODE(0),
+            Some(&attributes),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|error| UpdateFileError::Windows {
+        operation: "CreateFileW",
+        code: win32_code(error.code().0.cast_unsigned()),
+    })?;
+    // SAFETY: the handle was just returned by `CreateFileW` and nothing else owns it.
+    Ok(unsafe { File::from_raw_handle(created.0) })
 }

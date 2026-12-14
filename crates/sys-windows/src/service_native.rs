@@ -318,7 +318,7 @@ pub fn run_service(name: &str, body: ServiceBody, stop_budget: Duration) -> Resu
 }
 
 
-fn descriptor_from_sddl(text: &str) -> Result<Owned<HLOCAL>, ServiceError> {
+pub(crate) fn descriptor_from_sddl(text: &str) -> Result<Owned<HLOCAL>, ServiceError> {
     let wide = wide_null(text);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `wide` is NUL terminated and `descriptor` is a valid out pointer; the result is freed by the guard below.

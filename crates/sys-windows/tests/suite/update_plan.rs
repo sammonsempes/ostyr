@@ -1,9 +1,13 @@
 use crate::types::TestResult;
 use std::path::PathBuf;
-use sys_windows::types::{DirAclError, UpdateFileError};
+use sys_windows::types::{DirAclError, ServiceError, UpdateFileError};
 use sys_windows::update_plan::{
-    check_entry, directory_refusal, update_name, update_names, MAX_NAME_UNITS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MOVE_FLAGS,
+    check_entry, descriptor_refusal, directory_refusal, update_name, update_names, MAX_NAME_UNITS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MOVE_FLAGS, ROLE_NEW,
 };
+
+
+const INVALID_PARAMETER: u32 = 87;
 
 
 const DIRECTORY: u32 = 0x10;
@@ -227,5 +231,26 @@ fn no_refusal_text_holds_the_directory_path() -> TestResult {
     });
     let text = format!("{refusal} {refusal:?}");
     assert!(!text.contains("Program Files") && !text.contains("S-1-5-21"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_descriptor_failure_keeps_its_code_and_any_other_is_a_fixed_word() -> TestResult {
+    let coded = descriptor_refusal(&ServiceError::Windows {
+        operation: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        code: INVALID_PARAMETER,
+    });
+    assert!(matches!(coded, UpdateFileError::Windows { code: INVALID_PARAMETER, .. }), "{coded:?}");
+    let other = descriptor_refusal(&ServiceError::NotUnderScm);
+    assert!(matches!(other, UpdateFileError::Windows { code: 0, .. }), "{other:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_new_role_names_a_refused_name() -> TestResult {
+    let refused = update_name(ROLE_NEW, "a\\b");
+    assert!(matches!(refused, Err(UpdateFileError::BadName { role: "new", .. })), "{refused:?}");
     Ok(())
 }
