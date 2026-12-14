@@ -1,7 +1,7 @@
 use crate::agent_map::{resolve_agent, AgentMap};
 use crate::error::{SignError, StoreError};
 use crate::grammar::{valid_reference, valid_subject};
-use crate::open::{age_of, decide_open, OpenDecision, OpenRequest};
+use crate::open::{age_of, decide_open, Access, AccessKind, OpenDecision, OpenRequest};
 use crate::sign_model::{SignInputs, SignPlan, SignedShell, Signing};
 use crate::store::{cell, int_of, optional_int, required, run, text_of, to_i64};
 use crate::store_model::{Param, SessionRow, Statement};
@@ -98,9 +98,13 @@ pub fn open_request(scope: &TenantScope, row: &SessionRow) -> OpenRequest {
 
 /// The decision is recomputed here from the row and the inputs; the caller never hands one over.
 pub fn recompute(inputs: &SignInputs, request: &OpenRequest, now: Seconds) -> Result<(u64, u64, Vec<String>), SignError> {
+    let access = Access {
+        catalog: inputs.catalog,
+        kind: AccessKind::Shell,
+    };
     match decide_open(
         inputs.policy,
-        inputs.catalog,
+        &access,
         request,
         inputs.requester_roles,
         inputs.criticality,

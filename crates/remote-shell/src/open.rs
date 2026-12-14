@@ -15,6 +15,50 @@ pub const PERMISSION_REMOTE_SHELL_OPEN: &str = "remote_shell.open";
 pub const PERMISSION_REMOTE_SHELL_APPROVE: &str = "remote_shell.approve";
 
 
+pub const PERMISSION_REMOTE_DESKTOP_OPEN: &str = "remote_desktop.open";
+
+
+pub const PERMISSION_REMOTE_DESKTOP_APPROVE: &str = "remote_desktop.approve";
+
+
+/// The kind of session an open gates: closed, never read from an input, so no file or request chooses the permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessKind {
+    Shell,
+    Desktop,
+}
+
+
+/// The two permission names of one kind: only `permissions_of` builds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permissions {
+    pub open: &'static str,
+    pub approve: &'static str,
+}
+
+
+/// The role catalog and the kind of session whose permissions gate the open and the approval.
+#[derive(Debug, Clone, Copy)]
+pub struct Access<'catalog> {
+    pub catalog: &'catalog RoleCatalog,
+    pub kind: AccessKind,
+}
+
+
+pub fn permissions_of(kind: AccessKind) -> Permissions {
+    match kind {
+        AccessKind::Shell => Permissions {
+            open: PERMISSION_REMOTE_SHELL_OPEN,
+            approve: PERMISSION_REMOTE_SHELL_APPROVE,
+        },
+        AccessKind::Desktop => Permissions {
+            open: PERMISSION_REMOTE_DESKTOP_OPEN,
+            approve: PERMISSION_REMOTE_DESKTOP_APPROVE,
+        },
+    }
+}
+
+
 pub const MAX_APPROVALS: usize = 16;
 
 
@@ -126,8 +170,8 @@ pub fn check_identity(request: &OpenRequest) -> Result<(), OpenRefusal> {
 }
 
 
-pub fn check_role(catalog: &RoleCatalog, roles: &RoleSet) -> Result<(), OpenRefusal> {
-    is_allowed(catalog, roles, PERMISSION_REMOTE_SHELL_OPEN)
+pub fn check_role(access: &Access, roles: &RoleSet) -> Result<(), OpenRefusal> {
+    is_allowed(access.catalog, roles, permissions_of(access.kind).open)
         .then_some(())
         .ok_or(OpenRefusal::Role)
 }
@@ -151,7 +195,7 @@ pub fn check_mfa(policy: &ValidatedPolicy, request: &OpenRequest, mfa: Option<&M
 
 pub fn approval_valid(
     policy: &ValidatedPolicy,
-    catalog: &RoleCatalog,
+    access: &Access,
     request: &OpenRequest,
     evidence: &Evidence,
     approval: &Approval,
@@ -160,7 +204,7 @@ pub fn approval_valid(
     let holds_role = evidence
         .approver_roles
         .get(&approval.approver)
-        .is_some_and(|roles| is_allowed(catalog, roles, PERMISSION_REMOTE_SHELL_APPROVE));
+        .is_some_and(|roles| is_allowed(access.catalog, roles, permissions_of(access.kind).approve));
     let fresh = age_of(approval.approved_at, now).is_some_and(|age| age <= policy_of(policy).approval_max_age_seconds);
     let after_request = approval.approved_at >= request.created_at;
     [
@@ -180,7 +224,7 @@ pub fn approval_valid(
 /// The cap is checked first, before any approval is read, and whatever the criticality; one valid approval is the second person.
 pub fn check_approvals(
     policy: &ValidatedPolicy,
-    catalog: &RoleCatalog,
+    access: &Access,
     request: &OpenRequest,
     criticality: Option<Criticality>,
     evidence: &Evidence,
@@ -193,7 +237,7 @@ pub fn check_approvals(
         true => evidence
             .approvals
             .iter()
-            .find(|approval| approval_valid(policy, catalog, request, evidence, approval, now))
+            .find(|approval| approval_valid(policy, access, request, evidence, approval, now))
             .map(|approval| vec![approval.approver.clone()])
             .ok_or(OpenRefusal::ApprovalRequired),
         false => Ok(Vec::new()),
@@ -204,7 +248,7 @@ pub fn check_approvals(
 /// Checks run in this order and the first failure is the one reason: tenant, requester, request id, asset, role, ticket, MFA, approval.
 pub fn check_open(
     policy: &ValidatedPolicy,
-    catalog: &RoleCatalog,
+    access: &Access,
     request: &OpenRequest,
     requester_roles: &RoleSet,
     asset_criticality: Option<Criticality>,
@@ -212,16 +256,16 @@ pub fn check_open(
     now: Seconds,
 ) -> Result<Vec<String>, OpenRefusal> {
     check_identity(request)?;
-    check_role(catalog, requester_roles)?;
+    check_role(access, requester_roles)?;
     valid_reference(&request.ticket).then_some(()).ok_or(OpenRefusal::Ticket)?;
     check_mfa(policy, request, evidence.mfa.as_ref(), now)?;
-    check_approvals(policy, catalog, request, asset_criticality, evidence, now)
+    check_approvals(policy, access, request, asset_criticality, evidence, now)
 }
 
 
 pub fn decide_open(
     validated: &ValidatedPolicy,
-    catalog: &RoleCatalog,
+    access: &Access,
     request: &OpenRequest,
     requester_roles: &RoleSet,
     asset_criticality: Option<Criticality>,
@@ -229,7 +273,7 @@ pub fn decide_open(
     now: Seconds,
 ) -> OpenDecision {
     let policy = policy_of(validated);
-    match check_open(validated, catalog, request, requester_roles, asset_criticality, evidence, now) {
+    match check_open(validated, access, request, requester_roles, asset_criticality, evidence, now) {
         Ok(approved_by) => OpenDecision::Allowed {
             idle_timeout: policy.idle_timeout_seconds,
             max_duration: policy.max_duration_seconds,
