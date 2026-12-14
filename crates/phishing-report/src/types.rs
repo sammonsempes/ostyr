@@ -33,7 +33,8 @@ pub type StoreFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result
 
 
 #[cfg(unix)]
-pub type StoreFn = std::sync::Arc<dyn Fn(core_pg::scope::TenantScope, crate::store::NewReport) -> StoreFuture + Send + Sync>;
+pub type StoreFn =
+    std::sync::Arc<dyn Fn(core_pg::scope::TenantScope, crate::store::NewReport, Option<alerts::model::Alert>) -> StoreFuture + Send + Sync>;
 
 
 /// Microseconds since the Unix epoch.

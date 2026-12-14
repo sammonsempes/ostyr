@@ -6,6 +6,7 @@ mod certs;
 mod fake;
 mod hold;
 mod pg;
+mod raise;
 mod route;
 mod settings;
 mod store;

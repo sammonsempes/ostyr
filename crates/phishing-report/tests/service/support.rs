@@ -1,4 +1,5 @@
 use crate::types::{Row, TestError, TestResult};
+use alerts::store::INSERT_SQL as ALERT_INSERT_SQL;
 use alerts::types::RowFuture;
 use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
@@ -23,9 +24,10 @@ use phishing_report::api::{phishing_access_with, phishing_document, phishing_par
 use phishing_report::backend::PhishingBackend;
 use phishing_report::isolate::{Isolation, PRLIMIT_PROGRAM};
 use phishing_report::limits::Limits;
+use phishing_report::raise::store_and_raise;
 use phishing_report::settings::{open_phishing, PhishingSettings};
-use phishing_report::store::{insert_report, INSERT_SQL, SQLSTATE_REPORTER_FULL, SQLSTATE_TENANT_FULL, SQLSTATE_UNSTORABLE};
-use phishing_report::types::StoreFn;
+use phishing_report::store::{INSERT_SQL, SQLSTATE_REPORTER_FULL, SQLSTATE_TENANT_FULL, SQLSTATE_UNSTORABLE};
+use phishing_report::types::{MicrosFn, StoreFn};
 use sha2::{Digest, Sha256};
 use std::future::ready;
 use std::io::sink;
@@ -33,6 +35,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -175,6 +178,36 @@ pub const MAX_CHILDREN: usize = 4;
 #[derive(Default)]
 pub struct Db {
     pub rows: Mutex<Vec<Row>>,
+    pub alerts: Mutex<Vec<(String, serde_json::Value)>>,
+    pub fail_alerts: AtomicBool,
+    pub zero_new_alerts: AtomicBool,
+    pub alert_statements: AtomicUsize,
+}
+
+
+pub fn alerts_of(db: &Db) -> Vec<(String, serde_json::Value)> {
+    db.alerts.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+
+pub fn insert_alert_docs(db: &Db, tenant: &str, document: &str) -> Result<Vec<Vec<String>>, PgError> {
+    db.alert_statements.fetch_add(1, Ordering::SeqCst);
+    let docs: Vec<serde_json::Value> = serde_json::from_str(document).map_err(|_| server("XX000"))?;
+    let mut stored = db.alerts.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh: Vec<serde_json::Value> = docs
+        .into_iter()
+        .filter(|doc| !stored.iter().any(|(who, held)| who == tenant && held.get("id") == doc.get("id")))
+        .collect();
+    let counted = if db.fail_alerts.load(Ordering::SeqCst) {
+        Err(server("XX000"))
+    } else if db.zero_new_alerts.load(Ordering::SeqCst) {
+        Ok(0)
+    } else {
+        let count = fresh.len();
+        stored.extend(fresh.into_iter().map(|doc| (tenant.to_owned(), doc)));
+        Ok(count)
+    };
+    counted.map(|count| vec![vec![count.to_string()]])
 }
 
 
@@ -192,6 +225,7 @@ pub fn digest_of(token: &str) -> String {
 pub fn memory_insert(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]) -> Result<Vec<Vec<String>>, PgError> {
     match params {
         [id, _micros, key, record] if sql == INSERT_SQL => insert_row(db, format!("{scope:?}"), (id, key, record)),
+        [document] if sql == ALERT_INSERT_SQL => insert_alert_docs(db, &format!("{scope:?}"), document),
         _ => Err(server("XX000")),
     }
 }
@@ -232,13 +266,13 @@ pub fn server(code: &str) -> PgError {
 
 pub fn memory_store(db: &Arc<Db>) -> StoreFn {
     let held = Arc::clone(db);
-    Arc::new(move |scope, report| {
+    Arc::new(move |scope, report, alert| {
         let shared = Arc::clone(&held);
         Box::pin(async move {
             let executor = |who: TenantScope, sql: &'static str, params: Vec<String>| -> RowFuture<'_> {
                 Box::pin(ready(memory_insert(&shared, &who, sql, &params)))
             };
-            insert_report(&executor, &scope, &report).await
+            store_and_raise(&executor, &scope, &report, alert).await
         })
     })
 }
@@ -286,6 +320,7 @@ pub struct Options {
     pub settings: &'static str,
     pub production: bool,
     pub mail_admitted: &'static [&'static str],
+    pub clock: MicrosFn,
 }
 
 
@@ -300,6 +335,7 @@ pub fn options() -> Options {
         settings: SETTINGS_TEXT,
         production: false,
         mail_admitted: &[COLLECTOR],
+        clock: fixed_clock,
     }
 }
 
@@ -358,7 +394,7 @@ pub fn site(options: Options) -> Result<Site, TestError> {
         },
         limits: options.limits,
         children: Arc::clone(&children),
-        clock: fixed_clock,
+        clock: options.clock,
     };
     let config = config_in(&dir, options.tenant)?;
     update_store_file(&config.accounts_store, os_random, |_, _| Ok(()))?.saved?;

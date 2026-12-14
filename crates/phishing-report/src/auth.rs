@@ -17,7 +17,7 @@ pub const NO_TRUSTED_HEADER: &str = "no_trusted_header";
 pub const OVERSIZED_HEADER: &str = "oversized_header";
 
 
-const RESULTS: &[&str] = &[
+pub const RESULTS: &[&str] = &[
     "pass",
     "fail",
     "softfail",

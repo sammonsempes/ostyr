@@ -41,7 +41,7 @@ const REPLY_LIMIT: usize = 65_536;
 const MARKER: &str = "phish-marker-7f3a91c2";
 
 
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+pub static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
 pub struct Fifos {
@@ -216,7 +216,7 @@ async fn the_production_entry_point_mounts_the_route_and_stores_a_row() -> TestR
 
 
 #[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub struct Capture(pub Arc<Mutex<Vec<u8>>>);
 
 
 impl Write for Capture {
@@ -268,6 +268,8 @@ Content-Type: application/pdf; name=\"{MARKER}.pdf\"\nContent-Disposition: attac
     assert!(!log.is_empty() && log.contains("phishing report handled"), "{log}");
     assert!(!log.contains(MARKER), "{log}");
     assert!(replies.iter().all(|reply| !String::from_utf8_lossy(reply).contains(MARKER)));
+    let raised = crate::support::alerts_of(&fixture.db);
+    assert!(!raised.is_empty() && !format!("{raised:?}").contains(MARKER), "{raised:?}");
     Ok(())
 }
 

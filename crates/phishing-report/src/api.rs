@@ -6,6 +6,7 @@ use crate::isolate::{triage_isolated, Isolation};
 use crate::limits::{Limits, MAX_MESSAGE_BYTES};
 use crate::model::Triage;
 use crate::policy::reporter_policy;
+use crate::raise::build_alert;
 use crate::report_error::ReportError;
 use crate::settings::PhishingSettings;
 use crate::store::{report_id, reporter_key, NewReport, Stored};
@@ -49,6 +50,9 @@ pub const CODE_REPORTS_FULL: &str = "reports_full";
 
 
 pub const CODE_REPORTER_FULL: &str = "reporter_full";
+
+
+pub const CODE_ALERT_FAILED: &str = "alert_failed";
 
 
 pub const CODE_RECORD_TOO_LARGE: &str = "record_too_large";
@@ -115,6 +119,7 @@ pub fn report_failure(error: &ReportError) -> Failure {
             code: CODE_BUSY,
             retry: true,
         },
+        ReportError::AlertBuild | ReportError::Alert(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, CODE_ALERT_FAILED),
         ReportError::Lease(_) | ReportError::Pg(_) | ReportError::Task | ReportError::Encode => {
             failure(StatusCode::INTERNAL_SERVER_ERROR, CODE_INTERNAL)
         }
@@ -208,8 +213,14 @@ pub async fn handle(backend: &PhishingBackend, tenant: &str, admitted: AdmittedS
     let triage = triage_off_worker(backend, settings, (admitted, child), body.clone()).await?;
     let report = new_report(tenant, &body, &triage, (backend.clock)()).map_err(store_refusal)?;
     let id = report.id.clone();
-    let stored = (backend.store)(scope, report).await.map_err(store_refusal)?;
+    let alert = build_alert(tenant, &id, &triage, report.received_micros).map_err(log_alert_failure).ok();
+    let stored = (backend.store)(scope, report, alert).await.map_err(store_refusal)?;
     Ok((stored, id))
+}
+
+
+pub fn log_alert_failure(_error: ReportError) {
+    tracing::warn!("phishing alert not built");
 }
 
 
@@ -240,7 +251,8 @@ pub fn success_response(stored: Stored, id: String) -> Response {
         (status = 413, description = "Body over the limit"),
         (status = 415, description = "Not message/rfc822, or a content encoding"),
         (status = 422, description = "This message alone is refused: too_large, policy_refused, unparsable, child_failed, record_too_large, record_unstorable"),
-        (status = 429, description = "busy, reports_full or reporter_full")
+        (status = 429, description = "busy, reports_full or reporter_full"),
+        (status = 500, description = "internal_error, or alert_failed: the record is stored, retry the same message")
     )
 )]
 pub async fn report_endpoint(
