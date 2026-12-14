@@ -790,3 +790,39 @@ impl Drop for WorkerClaim {
         self.slots.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+
+/// The one local user at the screen: session id, user SID string and the filtered account name (`DOMAIN\user`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub session_id: u32,
+    pub sid: String,
+    pub account: String,
+}
+
+
+/// What the native layer read about one session; `sid` is read only for an active session with a user, `logon_ui` is a `LogonUI.exe` in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFacts {
+    pub session_id: u32,
+    pub state: u32,
+    pub domain: String,
+    pub user: String,
+    pub sid: Option<String>,
+    pub logon_ui: bool,
+}
+
+
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum ActiveSessionError {
+    #[error("no interactive user session is active")]
+    NoSession,
+    #[error("more than one interactive user session is active")]
+    Ambiguous,
+    #[error("the process list is incomplete, so no session is trusted")]
+    ProcessListTruncated,
+    #[error("the host reports more sessions than the cap")]
+    TooManySessions,
+    #[error("{operation} failed with code {code:#010x}")]
+    Unreadable { operation: &'static str, code: u32 },
+}
