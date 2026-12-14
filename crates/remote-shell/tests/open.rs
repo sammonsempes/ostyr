@@ -4,8 +4,10 @@ mod common;
 use cmdb::model::Criticality;
 use common::types::TestResult;
 use core_auth::types::{RoleCatalog, RoleSet};
+use remote_shell::grammar::valid_subject;
 use remote_shell::open::{
-    age_of, decide_open, Approval, Evidence, MfaProof, OpenDecision, OpenRefusal, OpenRequest, MAX_APPROVALS, MAX_CLOCK_SKEW_SECONDS,
+    age_of, approval_valid, check_role, decide_open, permissions_of, Access, AccessKind, Approval, Evidence, MfaProof, OpenDecision, OpenRefusal,
+    OpenRequest, MAX_APPROVALS, MAX_CLOCK_SKEW_SECONDS, PERMISSION_REMOTE_DESKTOP_APPROVE, PERMISSION_REMOTE_DESKTOP_OPEN,
     PERMISSION_REMOTE_SHELL_APPROVE, PERMISSION_REMOTE_SHELL_OPEN,
 };
 use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy, DEFAULT_APPROVAL_MAX_AGE_SECONDS, DEFAULT_MFA_MAX_AGE_SECONDS};
@@ -40,6 +42,35 @@ fn catalog() -> RoleCatalog {
     ]
     .into_iter()
     .map(|(role, permissions)| (role.to_string(), permissions.into_iter().map(str::to_string).collect()))
+    .collect()
+}
+
+
+fn shell_access(catalog: &RoleCatalog) -> Access<'_> {
+    Access {
+        catalog,
+        kind: AccessKind::Shell,
+    }
+}
+
+
+fn desktop_access(catalog: &RoleCatalog) -> Access<'_> {
+    Access {
+        catalog,
+        kind: AccessKind::Desktop,
+    }
+}
+
+
+fn both_catalog() -> RoleCatalog {
+    [
+        ("shell_open", PERMISSION_REMOTE_SHELL_OPEN),
+        ("shell_approve", PERMISSION_REMOTE_SHELL_APPROVE),
+        ("desk_open", PERMISSION_REMOTE_DESKTOP_OPEN),
+        ("desk_approve", PERMISSION_REMOTE_DESKTOP_APPROVE),
+    ]
+    .into_iter()
+    .map(|(role, permission)| (role.to_string(), [permission.to_string()].into_iter().collect()))
     .collect()
 }
 
@@ -96,7 +127,7 @@ fn evidence(approvals: Vec<Approval>) -> Evidence {
 fn decide(request: &OpenRequest, criticality: Option<Criticality>, evidence: &Evidence) -> OpenDecision {
     decide_open(
         &ValidatedPolicy::default(),
-        &catalog(),
+        &shell_access(&catalog()),
         request,
         &roles(&["operator"]),
         criticality,
@@ -183,7 +214,7 @@ fn an_invalid_request_id_is_refused_even_when_the_proof_carries_the_same_one() -
 fn a_requester_without_the_role_is_refused() -> TestResult {
     let decision = decide_open(
         &ValidatedPolicy::default(),
-        &catalog(),
+        &shell_access(&catalog()),
         &request(),
         &roles(&["approver", "unknown"]),
         Some(Criticality::Low),
@@ -484,7 +515,7 @@ fn the_policy_may_lower_the_dual_approval_threshold() -> TestResult {
     let decide_with = |criticality| {
         decide_open(
             &checked,
-            &catalog(),
+            &shell_access(&catalog()),
             &request(),
             &roles(&["operator"]),
             Some(criticality),
@@ -513,8 +544,17 @@ fn the_first_failing_check_is_the_one_reported() -> TestResult {
         mfa: None,
         ..evidence(Vec::new())
     };
-    let run =
-        |request: &OpenRequest, roles_held: &RoleSet| decide_open(&ValidatedPolicy::default(), &catalog(), request, roles_held, None, &none, NOW);
+    let run = |request: &OpenRequest, roles_held: &RoleSet| {
+        decide_open(
+            &ValidatedPolicy::default(),
+            &shell_access(&catalog()),
+            request,
+            roles_held,
+            None,
+            &none,
+            NOW,
+        )
+    };
     let no_roles = RoleSet::new();
     assert_eq!(run(&broken, &no_roles), refused(OpenRefusal::Tenant));
     let tenant_fixed = OpenRequest {
@@ -606,5 +646,93 @@ fn an_asset_outside_the_reference_grammar_is_refused() -> TestResult {
     assert_eq!(on("host\u{202e}7"), refused(OpenRefusal::Asset));
     assert_eq!(on(""), refused(OpenRefusal::Asset));
     assert!(matches!(on("host-7"), OpenDecision::Allowed { .. }));
+    Ok(())
+}
+
+
+#[test]
+fn permission_names_are_distinct_and_valid_for_each_kind() -> TestResult {
+    let shell = permissions_of(AccessKind::Shell);
+    let desktop = permissions_of(AccessKind::Desktop);
+    assert_ne!(shell.open, shell.approve);
+    assert_ne!(desktop.open, desktop.approve);
+    let names = [shell.open, shell.approve, desktop.open, desktop.approve];
+    assert!(names.iter().all(|name| valid_subject(name)));
+    assert!(names
+        .iter()
+        .enumerate()
+        .all(|(i, name)| names.iter().skip(i + 1).all(|other| other != name)));
+    assert_eq!(
+        (shell.open, shell.approve),
+        (PERMISSION_REMOTE_SHELL_OPEN, PERMISSION_REMOTE_SHELL_APPROVE)
+    );
+    assert_eq!(
+        (desktop.open, desktop.approve),
+        (PERMISSION_REMOTE_DESKTOP_OPEN, PERMISSION_REMOTE_DESKTOP_APPROVE)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_open_role_of_one_kind_is_refused_under_the_other() -> TestResult {
+    let catalog = both_catalog();
+    assert!(check_role(&shell_access(&catalog), &roles(&["shell_open"])).is_ok());
+    assert_eq!(check_role(&desktop_access(&catalog), &roles(&["shell_open"])), Err(OpenRefusal::Role));
+    assert!(check_role(&desktop_access(&catalog), &roles(&["desk_open"])).is_ok());
+    assert_eq!(check_role(&shell_access(&catalog), &roles(&["desk_open"])), Err(OpenRefusal::Role));
+    assert_eq!(
+        check_role(&shell_access(&catalog), &roles(&["shell_approve", "desk_approve"])),
+        Err(OpenRefusal::Role)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_approver_of_one_kind_does_not_count_under_the_other() -> TestResult {
+    let catalog = both_catalog();
+    let held = |role: &str| Evidence {
+        approver_roles: [("bob".to_string(), roles(&[role]))].into_iter().collect(),
+        ..evidence(vec![approval("bob")])
+    };
+    let check = |kind: AccessKind, role: &str| {
+        let evidence_held = held(role);
+        approval_valid(
+            &ValidatedPolicy::default(),
+            &Access { catalog: &catalog, kind },
+            &request(),
+            &evidence_held,
+            &approval("bob"),
+            NOW,
+        )
+    };
+    assert!(check(AccessKind::Shell, "shell_approve"));
+    assert!(!check(AccessKind::Desktop, "shell_approve"));
+    assert!(check(AccessKind::Desktop, "desk_approve"));
+    assert!(!check(AccessKind::Shell, "desk_approve"));
+    Ok(())
+}
+
+
+#[test]
+fn a_desktop_open_is_decided_with_the_desktop_permissions() -> TestResult {
+    let catalog = both_catalog();
+    let mut full = evidence(vec![approval("bob")]);
+    full.approver_roles = [("bob".to_string(), roles(&["desk_approve"]))].into_iter().collect();
+    let run = |kind: AccessKind, requester_role: &str| {
+        decide_open(
+            &ValidatedPolicy::default(),
+            &Access { catalog: &catalog, kind },
+            &request(),
+            &roles(&[requester_role]),
+            None,
+            &full,
+            NOW,
+        )
+    };
+    assert!(matches!(run(AccessKind::Desktop, "desk_open"), OpenDecision::Allowed { .. }));
+    assert_eq!(run(AccessKind::Desktop, "shell_open"), refused(OpenRefusal::Role));
+    assert_eq!(run(AccessKind::Shell, "shell_open"), refused(OpenRefusal::ApprovalRequired));
     Ok(())
 }
