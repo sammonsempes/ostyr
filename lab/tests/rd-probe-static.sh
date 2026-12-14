@@ -18,7 +18,7 @@ fail() {
     failures=$((failures + 1))
 }
 
-untimed="$(grep -n -E '(^|[^a-z_./-])scp( |$)' "$here/rd-client-probe.sh" "$repo_dir/lab/rustdesk-client-fetch.sh" | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' |
+untimed="$(grep -n -E '(^|[^a-z_./-])scp( |$)' "$here/rd-client-probe.sh" "$here/rd-win-endpoint-probe.sh" "$repo_dir/lab/rustdesk-client-fetch.sh" | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' |
     grep -v 'timeout' || true)"
 if [[ -n "$untimed" ]]; then
     fail "scp without timeout: $untimed"
