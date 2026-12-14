@@ -1,31 +1,37 @@
-//! The `Update` executor, stage only: release signature, version order, fetch, second hash; nothing is installed.
+//! The `Update` executor: release signature, version order, fetch, second hash, then the install (`update_swap`) and the authorised end.
 
 use crate::cursor::{open_state_file, read_state_text_capped, state_dir_fault};
 use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
 use crate::error::SourceError;
-use crate::model::{EndHandles, OutcomeSink, OutcomeTicket, StateDir};
+use crate::model::{EndHandles, EndReason, OutcomeSink, OutcomeTicket, StateDir};
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::policy_change::{SlotGuard, WORD_BUSY};
 use crate::spool::append_within;
+use crate::stop::request_end;
 use crate::types::StageFetchFn;
+use crate::update_install::{take_update_lock_with, PRODUCTION_INSTALL_ROOT};
+use crate::update_swap::{install_locked, production_hooks, InstallHooks, WORD_INSTALLING};
 use agent_channel::error::FetchError;
 use agent_channel::fetch::fetch_package;
 use agent_channel::fetch_unix::unix_platform;
 use agent_channel::model::CommandKind;
-use agent_channel::outcome::outcome_line;
+use agent_channel::outcome::{outcome_line, timestamp_text};
 use agent_channel::types::DialFn;
 use agent_command::action::valid_release_version;
 use agent_command::model::{KeyClass, RELEASE_SIGNATURE_BYTES};
 use agent_command::release::{parse_release_keys, verify_release, ReleaseError, MAX_RELEASE_KEYS_BYTES};
+use core_audit::ecs::ECS_VERSION;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
 use rustix::fs::{mkdirat, openat, statat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::geteuid;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,9 +81,6 @@ pub const MAX_ROLLED_BACK_BYTES: usize = MAX_ROLLED_BACK * MAX_VERSION_FILE_BYTE
 pub const MAX_STAGE_ENTRIES: usize = 64;
 
 
-pub const WORD_STAGED: &str = "staged";
-
-
 pub const WORD_BAD_SIGNATURE: &str = "bad_signature";
 
 
@@ -121,6 +124,8 @@ pub struct StageEnv {
     pub now: fn() -> u64,
     pub version: &'static str,
     pub end: EndHandles,
+    pub install_root: PathBuf,
+    pub hooks: InstallHooks,
 }
 
 
@@ -172,6 +177,8 @@ pub fn production_stage_env(
         now: wall_seconds,
         version: crate::dispatch::AGENT_LINUX_VERSION,
         end,
+        install_root: PathBuf::from(PRODUCTION_INSTALL_ROOT),
+        hooks: production_hooks(),
     }
 }
 
@@ -401,23 +408,32 @@ pub fn check_version(env: &StageEnv, order: &UpdateOrder, update: Option<&StateD
 }
 
 
-/// True when the file at `<sha256>` holds exactly `size` bytes of that digest, judged on the opened handle (regular, ours, one link).
-pub fn staged_matches(stage: &StateDir, sha256: &str, size: u64) -> io::Result<bool> {
+/// The file at `<sha256>` opened relative to the stage handle (never through a link, never a controlling terminal) and judged on the handle: regular, ours, one link, exactly `size` bytes; `None` when the judgement fails.
+pub fn open_staged(stage: &StateDir, sha256: &str, size: u64) -> io::Result<Option<File>> {
     let descriptor = openat(
         &stage.handle,
         sha256,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
     let file = File::from(descriptor);
     let metadata = file.metadata()?;
     let judged_ok = metadata.is_file() && metadata.uid() == geteuid().as_raw() && metadata.nlink() == 1 && metadata.len() == size;
-    let mut hasher = Sha256::new();
-    if judged_ok {
-        io::copy(&mut file.take(size.saturating_add(1)), &mut hasher)?;
+    Ok(judged_ok.then_some(file))
+}
+
+
+/// True when the file at `<sha256>` holds exactly `size` bytes of that digest, judged on the opened handle (regular, ours, one link).
+pub fn staged_matches(stage: &StateDir, sha256: &str, size: u64) -> io::Result<bool> {
+    match open_staged(stage, sha256, size)? {
+        None => Ok(false),
+        Some(file) => {
+            let mut hasher = Sha256::new();
+            io::copy(&mut file.take(size.saturating_add(1)), &mut hasher)?;
+            Ok(format!("{:x}", hasher.finalize()) == sha256)
+        }
     }
-    Ok(judged_ok && format!("{:x}", hasher.finalize()) == sha256)
 }
 
 
@@ -458,19 +474,39 @@ pub fn fetch_staged(env: &StageEnv, runtime: &Handle, order: &UpdateOrder, stage
 }
 
 
-/// The whole stage, in order; every refusal is a closed word and leaves no staged file.
-pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(), &'static str> {
-    check_signature(env, order)?;
-    let update = sub_created(&env.state, UPDATE_DIR).map_err(io_word)?;
-    check_version(env, order, Some(&update))?;
-    let stage = sub_created(&update, STAGE_DIR).map_err(io_word)?;
-    let pending = entry_exists(&update, PENDING_FILE).map_err(io_word)?;
+/// The state-dependent part of the stage, under the update lock: version order, the busy check, the fetch.
+pub fn stage_locked(env: &StageEnv, order: &UpdateOrder, runtime: &Handle, update: &StateDir) -> Result<(), &'static str> {
+    check_version(env, order, Some(update))?;
+    let stage = sub_created(update, STAGE_DIR).map_err(io_word)?;
+    let pending = entry_exists(update, PENDING_FILE).map_err(io_word)?;
     let occupied = !entry_names(&stage).map_err(io_word)?.is_empty();
     if pending || occupied {
         Err(WORD_BUSY)
     } else {
         fetch_staged(env, runtime, order, &stage)
     }
+}
+
+
+/// The stage alone, in order; every refusal is a closed word and leaves no staged file. The update lock is taken before the version checks and released on return.
+pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(), &'static str> {
+    check_signature(env, order)?;
+    let update = sub_created(&env.state, UPDATE_DIR).map_err(io_word)?;
+    let _lock = take_update_lock_with(&update, env.hooks.lock)?;
+    stage_locked(env, order, runtime, &update)
+}
+
+
+/// The stage then the install under one update lock; on success the lock is kept open until the process ends (the end is requested next).
+pub fn stage_and_install(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(), &'static str> {
+    check_signature(env, order)?;
+    let update = sub_created(&env.state, UPDATE_DIR).map_err(io_word)?;
+    let lock = take_update_lock_with(&update, env.hooks.lock)?;
+    stage_locked(env, order, runtime, &update)?;
+    install_locked(&env.hooks, &env.install_root, order, &update, (env.now)())?;
+    let held = lock.into_raw_fd();
+    tracing::info!(held, "update lock kept until the process ends");
+    Ok(())
 }
 
 
@@ -541,7 +577,7 @@ pub fn settled_entry(env: &StageEnv, order: &UpdateOrder, result: &Result<(), &'
             order,
             "command.update",
             Outcome::Success,
-            vec![("result", WORD_STAGED.to_owned()), ("version", order.version.clone())],
+            vec![("result", WORD_INSTALLING.to_owned()), ("version", order.version.clone())],
         ),
         Err(word) => entry(
             env,
@@ -565,7 +601,19 @@ fn audit_logged(env: &StageEnv, record: NewEntry) {
 }
 
 
-/// Appends the outcome line; a full spool or a failed append is counted and logged.
+/// The `update_installing` event: version and digest are the signed tuple, public.
+pub fn update_installing_line(order: &UpdateOrder, timestamp: &str) -> String {
+    json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "agent.update"},
+        "agent": {"update": {"state": WORD_INSTALLING, "version": order.version, "sha256": order.sha256}},
+    })
+    .to_string()
+}
+
+
+/// Appends the outcome line, preceded by the `update_installing` event on a success, in one write; a full spool or a failed append is counted and logged.
 pub fn spool_result(env: &StageEnv, order: &UpdateOrder, result: &Result<(), &'static str>) {
     let sink = &env.sink;
     let line = outcome_line(
@@ -576,8 +624,11 @@ pub fn spool_result(env: &StageEnv, order: &UpdateOrder, result: &Result<(), &'s
         *result,
         (sink.now)(),
     );
+    let stamp = timestamp_text((sink.now)());
+    let event = result.iter().map(|()| update_installing_line(order, &stamp));
+    let lines: Vec<String> = event.chain(std::iter::once(line)).collect();
     let max_bytes = sink.settings.load().max_spool_bytes;
-    let lost = match append_within(&sink.lock, &sink.spool, &sink.sending, max_bytes, &[line]) {
+    let lost = match append_within(&sink.lock, &sink.spool, &sink.sending, max_bytes, &lines) {
         Ok(true) => None,
         Ok(false) => Some("spool_full"),
         Err(_) => Some("append_failed"),
@@ -586,14 +637,17 @@ pub fn spool_result(env: &StageEnv, order: &UpdateOrder, result: &Result<(), &'s
 }
 
 
-/// What the update thread runs: intent audit, the stage, the settled audit, the spool line.
+/// What the update thread runs: intent audit, stage and install, the settled audit, the spool lines, then (after an install) the authorised end.
 pub fn run_update_order(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) {
     audit_logged(env, started_entry(env, order));
-    let result = stage_update(env, order, runtime);
-    let staged = result.is_ok();
-    tracing::info!(sequence = order.sequence, staged, "update settled");
+    let result = stage_and_install(env, order, runtime);
+    let installing = result.is_ok();
+    tracing::info!(sequence = order.sequence, installing, "update settled");
     audit_logged(env, settled_entry(env, order, &result));
     spool_result(env, order, &result);
+    if installing {
+        request_end(&env.end.reason, &env.end.requested, EndReason::Update);
+    }
 }
 
 

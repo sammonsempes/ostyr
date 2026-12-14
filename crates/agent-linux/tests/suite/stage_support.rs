@@ -5,6 +5,7 @@ use agent_command::model::KeyClass;
 use agent_linux::model::{OutcomeSink, StateDir};
 use agent_linux::types::StageFetchFn;
 use agent_linux::update_stage::{StageEnv, UpdateOrder};
+use agent_linux::update_swap::{production_hooks, InstallHooks};
 use core_config::types::SharedAuditFn;
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -212,7 +213,36 @@ pub fn stage_env(
             reason: Arc::new(parking_lot::Mutex::new(agent_linux::model::EndReason::None)),
             requested: Arc::new(tokio::sync::Notify::new()),
         },
+        install_root: fake_root(dir)?,
+        hooks: fake_hooks(),
     })
+}
+
+
+pub const RUNNING_CONTENT: &[u8] = b"the-running-executable";
+
+
+pub fn fake_root(dir: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let root = dir.join("root");
+    let bin = root.join("usr/local/bin");
+    let previous = root.join("usr/local/lib/ostyr");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&previous)?;
+    fs::write(bin.join("ostyr-agent-linux"), RUNNING_CONTENT)?;
+    Ok(root)
+}
+
+
+pub fn open_fake_exe(root: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(root.join("usr/local/bin/ostyr-agent-linux"))
+}
+
+
+pub fn fake_hooks() -> InstallHooks {
+    InstallHooks {
+        open_exe: open_fake_exe,
+        ..production_hooks()
+    }
 }
 
 

@@ -2236,6 +2236,14 @@ async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_secon
     assert!(crate::support::slot_freed(&update.slot));
     assert_eq!(reasons(&rig)?.len(), THREE_LINES);
     assert_eq!(reasons(&rig)?.last(), Some(&("update".to_owned(), "ok".to_owned())));
+    assert_eq!(
+        agent_linux::stop::end_reason_of(&update.end.reason),
+        agent_linux::model::EndReason::Update
+    );
+    assert_eq!(
+        fs::read(rig.dir.path().join("root/usr/local/bin/ostyr-agent-linux"))?,
+        crate::stage_support::STAGE_CONTENT
+    );
     Ok(())
 }
 
@@ -2256,6 +2264,7 @@ async fn a_refused_update_thread_start_is_fetch_failed_and_frees_the_slot() -> T
     run_admin_worker(receiver, &gated, &AtomicBool::new(false)).await;
     assert!(!update.slot.load(Ordering::SeqCst));
     assert_eq!(reasons(&rig)?, vec![("update".to_owned(), "fetch_failed".to_owned())]);
+    assert_eq!(agent_linux::stop::end_reason_of(&update.end.reason), agent_linux::model::EndReason::None);
     Ok(())
 }
 

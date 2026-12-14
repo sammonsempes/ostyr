@@ -1,16 +1,22 @@
+use crate::stage_support::{
+    fake_hooks, fake_root, good, stage_keys_text, stage_now, stage_order, write_keys, RUNNING_CONTENT, STAGE_CONTENT, STAGE_FAR, STAGE_RUNNING,
+    STAGE_SEED,
+};
 use crate::support::{append, lines, scoped_logging, setup, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
-use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths, Injected};
+use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths, Injected, UpdateInjection};
 use agent_linux::blocking::CURSOR_THREAD;
 use agent_linux::cursor::write_cursor;
+use agent_linux::dispatch::{AdminKind, AdminOrder, ADMIN_QUEUE};
 use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
 use agent_linux::model::{Cursor, EndReason, LinuxFile, Report, SourceSettings, Totals, DEFAULT_POLL_MILLIS};
 use agent_linux::run::{run_source, tally};
 use agent_linux::types::RunFuture;
 use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
+use agent_linux::update_stage::PENDING_FILE;
 use arc_swap::ArcSwap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -411,6 +417,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
@@ -448,6 +455,7 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -578,6 +586,7 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await;
@@ -612,6 +621,7 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
             site: site_config,
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -668,6 +678,7 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
             site: agent_linux::site_drain::production_site_config(),
             journal: canned_journal,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -741,6 +752,7 @@ async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_s
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: root,
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -779,6 +791,7 @@ async fn a_held_update_lock_at_start_leaves_the_temporary_files_and_never_stops_
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: root,
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -819,6 +832,7 @@ async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestRe
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
@@ -850,9 +864,118 @@ async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_a
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
         },
     )
     .await?;
     assert!(stage.join("nested").exists());
+    Ok(())
+}
+
+
+const UPDATE_GUARD_SECONDS: u64 = 120;
+
+
+const UPDATED_VERSION: &str = "9.9.9";
+
+
+fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
+    Box::new(move |env| agent_linux::update_stage::StageEnv {
+        keys_path,
+        fetch: Box::new(|_runtime, sha256, size, directory| good(sha256, size, directory)),
+        now: stage_now,
+        version: STAGE_RUNNING,
+        hooks: fake_hooks(),
+        ..env
+    })
+}
+
+
+fn update_command(sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
+    let order = stage_order(UPDATED_VERSION, STAGE_SEED, sequence)?;
+    Ok(AdminOrder {
+        kind: AdminKind::Update {
+            version: order.version,
+            sha256: order.sha256,
+            size: order.size,
+            signature: order.signature,
+        },
+        sequence,
+        key_class: order.key_class,
+        issued_at: order.issued_at,
+    })
+}
+
+
+#[tokio::test]
+async fn an_update_order_through_the_production_entry_installs_into_the_injected_root_and_ends_with_the_update_reason() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let keys_path = dir.path().join("release-keys.yaml");
+    write_keys(&keys_path, &stage_keys_text(false, STAGE_FAR))?;
+    let root = fake_root(dir.path())?;
+    let ended = tokio::time::timeout(
+        Duration::from_secs(UPDATE_GUARD_SECONDS),
+        run_linux_with(
+            &config,
+            u64::MAX,
+            &joining_pause,
+            no_systemctl,
+            std::future::pending(),
+            Injected {
+                probe: probe_until_stopped,
+                spawn: spawn_named,
+                site: agent_linux::site_drain::production_site_config(),
+                journal: agent_linux::journal::run_journalctl,
+                install_root: root.clone(),
+                update: UpdateInjection {
+                    orders: vec![update_command(1)?],
+                    stage: update_hook(keys_path),
+                },
+            },
+        ),
+    )
+    .await
+    .map_err(|error| format!("hang guard: the update never ended the agent: {error}"))??;
+    assert_eq!(ended.end, EndReason::Update);
+    assert_eq!(fs::read(root.join("usr/local/bin/ostyr-agent-linux"))?, STAGE_CONTENT);
+    assert_eq!(fs::read(root.join("usr/local/lib/ostyr/ostyr-agent-linux.previous"))?, RUNNING_CONTENT);
+    assert!(dir.path().join("update").join(PENDING_FILE).exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn orders_beyond_the_queue_are_logged_and_never_stop_the_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let orders = (0..=ADMIN_QUEUE as u64).map(|sequence| AdminOrder {
+        kind: AdminKind::Ping,
+        sequence,
+        key_class: agent_command::model::KeyClass::Routine,
+        issued_at: 0,
+    });
+    let ended = run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        std::future::ready(()),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                orders: orders.collect(),
+                stage: Box::new(|env| env),
+            },
+        },
+    )
+    .await?;
+    assert_eq!(ended.end, EndReason::None);
     Ok(())
 }

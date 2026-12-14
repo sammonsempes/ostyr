@@ -1,7 +1,7 @@
 use crate::stage_support::{
     absent, connect, counting, digest_left_behind, directory_reported_staged, directory_then_connect, exists, foreign_owned, good, linked, lying,
     no_space, oversize, refusing_fetch, short_file, short_left_behind, stage_env, stage_keys_text, stage_order, stage_sha256, staging_missing,
-    write_keys, FILE_MODE, OTHER_SEED, STAGE_CONTENT, STAGE_FAR, STAGE_NOW, STAGE_SEED,
+    write_keys, OTHER_SEED, STAGE_CONTENT, STAGE_FAR, STAGE_NOW, STAGE_SEED,
 };
 use crate::support::scoped_logging;
 use crate::types::{Behaviour, TestResult};
@@ -54,6 +54,9 @@ const OPEN_MODE: u32 = 0o666;
 
 
 const MODE_MASK: u32 = 0o777;
+
+
+const EXECUTABLE_MODE: u32 = 0o755;
 
 
 const KEY_PARTS: (u64, u64, u64) = (1, 2, 3);
@@ -165,29 +168,29 @@ fn reasons(rig: &Rig) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 
 
 #[tokio::test]
-async fn a_good_order_stages_the_exact_file_and_spools_a_success() -> TestResult {
+async fn a_good_order_installs_the_exact_file_and_spools_the_event_and_a_success() -> TestResult {
     let _logging = scoped_logging();
     let rig = rig(good)?;
     let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
     run_update_order(&rig.env, &order, &Handle::current());
-    let staged = stage_path(&rig).join(&order.sha256);
-    assert_eq!(fs::read(&staged)?, STAGE_CONTENT);
-    assert_eq!(fs::metadata(&staged)?.mode() & MODE_MASK, FILE_MODE);
-    assert_eq!(staged_names(&rig)?, vec![order.sha256.clone()]);
+    let installed = rig.dir.path().join("root/usr/local/bin/ostyr-agent-linux");
+    assert_eq!(fs::read(&installed)?, STAGE_CONTENT);
+    assert_eq!(fs::metadata(&installed)?.mode() & MODE_MASK, EXECUTABLE_MODE);
+    assert!(staged_names(&rig)?.is_empty());
     let lines = spooled(&rig)?;
-    assert_eq!(lines.len(), 1);
+    assert_eq!(lines.len(), TWO_FILES);
     assert_eq!(
-        lines.first().and_then(|line| line.pointer("/agent/command/kind")).and_then(Value::as_str),
+        lines.get(1).and_then(|line| line.pointer("/agent/command/kind")).and_then(Value::as_str),
         Some("update")
     );
     assert_eq!(
-        lines.first().and_then(|line| line.pointer("/event/outcome")).and_then(Value::as_str),
+        lines.get(1).and_then(|line| line.pointer("/event/outcome")).and_then(Value::as_str),
         Some("success")
     );
     assert_eq!(rig.calls.load(Ordering::SeqCst), 1);
     let audit = fs::read_to_string(rig.dir.path().join("audit"))?;
-    assert!(audit.contains("update.stage_started") && audit.contains("staged"), "{audit}");
-    assert!(!fs::exists(update_path(&rig).join("highest"))?);
+    assert!(audit.contains("update.stage_started") && audit.contains("installing"), "{audit}");
+    assert_eq!(fs::read_to_string(update_path(&rig).join("highest"))?, format!("{NEWER}\n"));
     Ok(())
 }
 
@@ -624,7 +627,7 @@ async fn the_audit_records_carry_the_public_tuple_and_words_only() -> TestResult
     let failed = settled_entry(&rig.env, &order, &Err("fetch_failed"));
     assert!(failed.parameters.iter().any(|(key, value)| key == "reason" && value == "fetch_failed"));
     let staged = settled_entry(&rig.env, &order, &Ok(()));
-    assert!(staged.parameters.iter().any(|(key, value)| key == "result" && value == "staged"));
+    assert!(staged.parameters.iter().any(|(key, value)| key == "result" && value == "installing"));
     assert!(wall_seconds() > STAGE_NOW);
     Ok(())
 }
@@ -639,7 +642,7 @@ async fn a_failing_audit_and_a_failing_spool_do_not_stop_the_order() -> TestResu
     let env = stage_env(case.dir.path(), &case.state, sink, &failing, counting(&case.calls, good))?;
     run_update_order(&env, &stage_order(NEWER, STAGE_SEED, FIRST)?, &Handle::current());
     assert_eq!(env.sink.failed.load(Ordering::SeqCst), 1);
-    assert_eq!(fs::read(stage_path(&case).join(stage_sha256(STAGE_CONTENT)))?, STAGE_CONTENT);
+    assert_eq!(fs::read(case.dir.path().join("root/usr/local/bin/ostyr-agent-linux"))?, STAGE_CONTENT);
     Ok(())
 }
 
