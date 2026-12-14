@@ -6,7 +6,7 @@ use core_config::heartbeat::{HeartbeatError, HeartbeatState};
 use core_config::reload::current_config;
 use futures_util::FutureExt;
 use relay::admission::{admit, new_admission};
-use relay::app::{open_runtime, run_runtime};
+use relay::app::{open_runtime, prepare_heartbeat, run_runtime};
 use relay::error::RelayError;
 use relay::model::{Beating, Counters, Options, Paths, Server};
 use relay::server::{accept_loop, bump, heartbeat_tick, log_verdict, serve_connection, window_reached};
@@ -283,17 +283,17 @@ fn paths_with(dir: &Path, heartbeat: &Path) -> Result<Paths, std::io::Error> {
 fn a_heartbeat_path_naming_the_settings_or_the_audit_file_is_refused() -> TestResult {
     let dir = tempfile::tempdir()?;
     let paths = paths_with(dir.path(), &dir.path().join("relay.yaml"))?;
-    assert!(matches!(open_runtime(&paths, HUGE_SOFT), Err(RelayError::HeartbeatPath(_))));
+    assert!(matches!(prepare_heartbeat(&paths), Err(RelayError::HeartbeatPath(_))));
     let audit_paths = Paths {
         heartbeat: Some(dir.path().join("audit.log")),
         ..paths
     };
-    assert!(matches!(open_runtime(&audit_paths, HUGE_SOFT), Err(RelayError::HeartbeatPath(_))));
+    assert!(matches!(prepare_heartbeat(&audit_paths), Err(RelayError::HeartbeatPath(_))));
     let relative = Paths {
         heartbeat: Some(PathBuf::from("heartbeat")),
         ..audit_paths
     };
-    assert!(matches!(open_runtime(&relative, HUGE_SOFT), Err(RelayError::HeartbeatPath(_))));
+    assert!(matches!(prepare_heartbeat(&relative), Err(RelayError::HeartbeatPath(_))));
     Ok(())
 }
 
