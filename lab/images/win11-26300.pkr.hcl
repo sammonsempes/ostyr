@@ -21,7 +21,7 @@ variable "timeout_factor" {
 
 variable "output_directory" {
   type    = string
-  default = "output/win11"
+  default = "output/win11-26300"
 }
 
 variable "ssh_public_key" {
@@ -84,9 +84,9 @@ source "qemu" "win11" {
   headless          = true
   memory            = 4096
   cpus              = 4
-  qemuargs          = [["-cpu", var.accelerator == "kvm" ? "host" : "max"]]
+  qemuargs          = [["-cpu", var.accelerator == "kvm" ? "host" : "max"], ["-smp", "4,sockets=4,cores=1,threads=1"]]
   output_directory  = var.output_directory
-  vm_name           = "win11.qcow2"
+  vm_name           = "win11-26300.qcow2"
   cd_label          = "ANSWER"
   cd_files          = ["${var.drivers_dir}/viostor", "${var.drivers_dir}/NetKVM"]
   cd_content = {

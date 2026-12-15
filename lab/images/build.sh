@@ -35,7 +35,7 @@ upload_volume() {
 inputs_fingerprint() {
     local files=("$image.pkr.hcl")
     case "$image" in
-        win11|ws2022-dc) files+=(windows) ;;
+        win11-26300|ws2022-dc) files+=(windows) ;;
         rocky-*) files+=("keys/$image.asc") ;;
         waf-crowdsec) files+=(../../deploy/compose/image/caddy ../../deploy/compose/config/crowdsec/hub-tree.tar) ;;
     esac
@@ -44,7 +44,7 @@ inputs_fingerprint() {
         (
             cd "$LAB_DIR/images"
             find "${files[@]}" -type f -print0 | xargs -0 sha256sum
-            if [[ "$image" == "win11" || "$image" == "ws2022-dc" ]]; then
+            if [[ "$image" == "win11-26300" || "$image" == "ws2022-dc" ]]; then
                 printf '%s  pins.tsv\n' "$(grep -v -P '^sysmon\t' pins.tsv | sha256sum | cut -d' ' -f1)"
             fi
         ) | LC_ALL=C sort -t' ' -k3
@@ -243,7 +243,7 @@ case "$image" in
         prepare_linux
         prepare_rustdesk
         ;;
-    win11) prepare_windows win11 ;;
+    win11-26300) prepare_windows win11-26300 ;;
     ws2022-dc) prepare_windows ws2022 ;;
     datastore)
         prepare_linux
