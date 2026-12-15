@@ -46,6 +46,10 @@ pub const MAX_PROOFS: usize = 1_024;
 pub const MAX_STEP_UP_CEREMONIES: usize = 256;
 
 
+/// Live ceremonies one (tenant, subject) may hold: one is needed, the rest absorbs a retried tab.
+pub const MAX_CEREMONIES_PER_SUBJECT: usize = 4;
+
+
 /// Begins plus completes per (tenant, request id), counted before the Zitadel call.
 pub const MAX_STEP_UP_ATTEMPTS: u32 = 5;
 
@@ -95,6 +99,8 @@ pub enum StepUpError {
     TooManyAttempts,
     #[error("busy")]
     Busy,
+    #[error("too_many_ceremonies")]
+    TooManyCeremonies,
     #[error("provider_unavailable")]
     ProviderUnavailable,
     #[error("ceremony_missing")]
@@ -344,6 +350,29 @@ pub fn take_stale(tables: &mut StepUpTables, live: Option<&Arc<OidcRuntime>>, no
 }
 
 
+/// Whether the subject of `key` can hold one more ceremony: the others it holds, the one `key` replaces not counted.
+pub fn subject_has_room(tables: &StepUpTables, key: &StepUpKey) -> bool {
+    let held = tables
+        .ceremonies
+        .keys()
+        .filter(|other| other.0 == key.0 && other.1 == key.1 && other.2 != key.2)
+        .count();
+    held < MAX_CEREMONIES_PER_SUBJECT
+}
+
+
+/// The per-subject cap checked before any Zitadel call, after stale ceremonies left; the stale ones are returned for deletion.
+pub fn check_subject_room(
+    tables: &mut StepUpTables,
+    key: &StepUpKey,
+    live: Option<&Arc<OidcRuntime>>,
+    now: OffsetDateTime,
+) -> (Result<(), StepUpError>, Vec<StepUpCeremony>) {
+    let ended = take_stale(tables, live, now);
+    (subject_has_room(tables, key).then_some(()).ok_or(StepUpError::TooManyCeremonies), ended)
+}
+
+
 /// Stores a new ceremony, replacing the one of the same key; the ones to delete (stale, replaced, or the refused new one) are returned.
 pub fn store_ceremony(
     tables: &mut StepUpTables,
@@ -352,7 +381,10 @@ pub fn store_ceremony(
     now: OffsetDateTime,
 ) -> (Result<(), StepUpError>, Vec<StepUpCeremony>) {
     let mut ended = take_stale(tables, live, now);
-    if tables.ceremonies.len() >= MAX_STEP_UP_CEREMONIES && !tables.ceremonies.contains_key(&key) {
+    if !subject_has_room(tables, &key) {
+        ended.push(ceremony);
+        (Err(StepUpError::TooManyCeremonies), ended)
+    } else if tables.ceremonies.len() >= MAX_STEP_UP_CEREMONIES && !tables.ceremonies.contains_key(&key) {
         ended.push(ceremony);
         (Err(StepUpError::Busy), ended)
     } else {
@@ -502,6 +534,10 @@ pub fn run_begin(
     let (zitadel, rp_id, _) = zitadel_of(&runtime)?;
     let now = (app.clock)();
     check_row(target, caller, now)?;
+    let key = key_of(caller, &target.request_id);
+    let (room, stale) = check_subject_room(&mut lock_tables(app), &key, app.oidc.load_full().as_ref(), now);
+    end_ceremonies(stale);
+    room?;
     count_attempt(&mut lock_tables(app), &(caller.tenant.clone(), target.request_id.clone()), now)?;
     let token = (zitadel.token)()?;
     let challenge = start_passkey_session_by_id(zitadel, &token, &binding.subject)?;
@@ -520,7 +556,7 @@ pub fn run_begin(
         expires: now + Duration::seconds(i64::try_from(PASSKEY_CEREMONY_SECONDS).unwrap_or(i64::MAX)),
     };
     let live = app.oidc.load_full();
-    let (stored, ended) = store_ceremony(&mut lock_tables(app), (key_of(caller, &target.request_id), ceremony), live.as_ref(), now);
+    let (stored, ended) = store_ceremony(&mut lock_tables(app), (key, ceremony), live.as_ref(), now);
     end_ceremonies(ended);
     stored.map(|()| reply)
 }
