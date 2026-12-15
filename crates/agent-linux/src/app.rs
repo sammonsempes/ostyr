@@ -30,7 +30,7 @@ use crate::settings::{add_journal_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
-use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
+use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
@@ -155,6 +155,7 @@ pub struct UpdateInjection {
     pub now: fn() -> u64,
     pub deadline: Duration,
     pub answer: HealthHookFn,
+    pub unit_run: UpdateRunFn,
 }
 
 
@@ -167,6 +168,7 @@ pub fn production_update() -> UpdateInjection {
         now: wall_seconds,
         deadline: Duration::from_secs(HEALTH_DEADLINE_SECONDS),
         answer: Box::new(|_executors| ()),
+        unit_run: run_update_command,
     }
 }
 
@@ -249,7 +251,7 @@ pub async fn run_linux_with(
     let paths = source_paths(&file, &agent, spawn);
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
-    announce_desktop(run_update_command, &paths.spool, &paths.lock).await?;
+    announce_desktop(update.unit_run, &paths.spool, &paths.lock).await?;
     spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
     let source = async {
         run_source(&shared, &paths, line_limit(&agent), max_polls, pause)
@@ -284,6 +286,7 @@ pub async fn run_linux_with(
         now,
         deadline,
         answer,
+        unit_run: _,
     } = update;
     let healthy = Notify::new();
     let healthy_ref = &healthy;

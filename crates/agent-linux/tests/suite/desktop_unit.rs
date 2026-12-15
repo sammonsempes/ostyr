@@ -38,6 +38,9 @@ const FAILED_UNIT: &str = "LoadState=loaded\nActiveState=failed\nSubState=failed
 const ACTIVE_FAILED: &str = "LoadState=loaded\nActiveState=active\nSubState=failed\nExecMainPID=0\n";
 
 
+const ACTIVE_EXITED: &str = "LoadState=loaded\nActiveState=active\nSubState=exited\nExecMainPID=4242\n";
+
+
 const ACTIVE_NO_PID: &str = "LoadState=loaded\nActiveState=active\nSubState=running\nExecMainPID=0\n";
 
 
@@ -112,6 +115,11 @@ fn serve_failed_unit(spec: CommandSpec, deadline: Duration) -> UpdateFuture {
 
 fn serve_active_failed(spec: CommandSpec, deadline: Duration) -> UpdateFuture {
     serve(spec, deadline, ACTIVE_FAILED)
+}
+
+
+fn serve_active_exited(spec: CommandSpec, deadline: Duration) -> UpdateFuture {
+    serve(spec, deadline, ACTIVE_EXITED)
 }
 
 
@@ -214,6 +222,8 @@ async fn active_with_a_failed_sub_state_or_no_main_process_is_not_active() -> Te
     let _logs = scoped_logging();
     assert_eq!(endpoint_state(serve_active_failed).await, DesktopState::Inactive);
     assert_eq!(endpoint_state(serve_active_no_pid).await, DesktopState::Inactive);
+    assert_eq!(endpoint_state(serve_active_exited).await, DesktopState::Inactive);
+    assert_eq!(parse_unit(ACTIVE_EXITED)?, DesktopState::Inactive);
     Ok(())
 }
 
@@ -282,6 +292,10 @@ async fn open_desktop_is_refused_unless_the_unit_is_active() -> TestResult {
     assert!(matches!(
         require_active(serve_activating).await,
         Err(DesktopUnitError::NotActive("present"))
+    ));
+    assert!(matches!(
+        require_active(serve_active_exited).await,
+        Err(DesktopUnitError::NotActive("inactive"))
     ));
     assert!(matches!(require_active(serve_absent).await, Err(DesktopUnitError::NotActive("absent"))));
     assert!(matches!(require_active(serve_bad_pid).await, Err(DesktopUnitError::NotActive("unknown"))));
