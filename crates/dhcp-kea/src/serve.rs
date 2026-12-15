@@ -9,9 +9,10 @@ use crate::heartbeat::{
     SourceHealth,
 };
 use crate::history::{store_history, HistoryCounts, HistorySettings, LOCAL_SOURCE};
+use crate::ingest::{check_nats, nats_round, open_run, production_link, BusGuard, NatsRun, NatsSettings};
 use crate::row::{normalise_mac, Converted};
 use crate::signals::{production_spawn, signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
-use crate::types::{InterruptWait, ReloadSpawn, WaitFn};
+use crate::types::{InterruptWait, LinkFn, ReloadSpawn, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use core_audit::error::AuditError;
@@ -29,11 +30,12 @@ use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use ecs_normalise::suricata::clean;
 use serde::Deserialize;
+use siem_ingest::logging::build_subscriber;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
-use std::io::stderr;
+use std::io::{stderr, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -99,7 +101,10 @@ const LINE_FEED: u8 = b'\n';
 pub struct ServiceSettings {
     pub tenant: String,
     pub pg_settings: PathBuf,
-    pub lease_file: PathBuf,
+    #[serde(default)]
+    pub lease_file: Option<PathBuf>,
+    #[serde(default)]
+    pub nats: Option<NatsSettings>,
     pub known_file: PathBuf,
     pub audit_file: PathBuf,
     #[serde(default)]
@@ -126,6 +131,7 @@ pub struct Follower {
     pub waiting: Vec<Converted>,
     pub key: RoundKey,
     pub source: SourceHealth,
+    pub behind: bool,
 }
 
 
@@ -160,7 +166,12 @@ pub fn within(field: &str, value: u64, low: u64, high: u64) -> Result<(), Config
 pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> {
     tenant_scope(&settings.tenant).map_err(|_refused| setting_error("tenant", "is not a valid tenant name"))?;
     within("interval_seconds", settings.interval_seconds, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)?;
-    within("statement_deadline_seconds", settings.statement_deadline_seconds, 1, MAX_DEADLINE_SECONDS)
+    within("statement_deadline_seconds", settings.statement_deadline_seconds, 1, MAX_DEADLINE_SECONDS)?;
+    match (&settings.lease_file, &settings.nats) {
+        (Some(_file), None) => Ok(()),
+        (None, Some(nats)) => check_nats(settings, nats),
+        _ => Err(setting_error("lease_file", "exactly one of lease_file and nats must be set")),
+    }
 }
 
 
@@ -169,6 +180,10 @@ pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings)
     let same_live = ServiceSettings {
         interval_seconds: baseline.interval_seconds,
         statement_deadline_seconds: baseline.statement_deadline_seconds,
+        nats: current.nats.as_ref().map(|found| NatsSettings {
+            fetch_deadline_ms: baseline.nats.as_ref().map_or(found.fetch_deadline_ms, |first| first.fetch_deadline_ms),
+            ..found.clone()
+        }),
         ..current.clone()
     };
     same_live != *baseline
@@ -186,7 +201,11 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
     [
         ("tenant", settings.tenant.clone()),
         ("pg_settings", settings.pg_settings.display().to_string()),
-        ("lease_file", settings.lease_file.display().to_string()),
+        (
+            "lease_file",
+            settings.lease_file.as_ref().map_or_else(String::new, |path| path.display().to_string()),
+        ),
+        ("nats", settings.nats.as_ref().map_or_else(String::new, |nats| format!("{nats:?}"))),
         ("known_file", settings.known_file.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
         (
@@ -564,14 +583,33 @@ pub async fn run(arguments: &[String], interrupt: InterruptWait, early: EarlyRel
         [file] => Ok(file),
         _ => Err(ServeError::Usage),
     }?;
-    tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_ansi(false).with_writer(stderr).finish())
-        .map_err(|error| ServeError::Failed(Box::new(error)))?;
-    start(Path::new(settings_file), MAX_ROUNDS, interrupt, early).await
+    install_logging(production_writer, std::env::var(RUST_LOG).ok().as_deref())?;
+    start(Path::new(settings_file), MAX_ROUNDS, interrupt, (early, production_link)).await
 }
 
 
-pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait, early: EarlyReloads) -> Result<(), ServeError> {
-    start_with(settings_file, rounds, interrupt, pause, early).await
+pub const RUST_LOG: &str = "RUST_LOG";
+
+
+pub const DEFAULT_LOG_DIRECTIVES: &str = "info";
+
+
+pub fn production_writer() -> Box<dyn Write> {
+    Box::new(stderr())
+}
+
+
+/// The one subscriber of the binary: `build_subscriber` drops the `async_nats` target, which logs peer text raw and unbounded.
+pub fn install_logging(writer: fn() -> Box<dyn Write>, directives: Option<&str>) -> Result<(), ServeError> {
+    let subscriber =
+        build_subscriber(writer, Some(directives.unwrap_or(DEFAULT_LOG_DIRECTIVES))).map_err(|error| ServeError::Failed(Box::new(error)))?;
+    tracing::subscriber::set_global_default(subscriber).map_err(|error| ServeError::Failed(Box::new(error)))
+}
+
+
+/// The entry `run` calls: `link` builds the event-bus link of the `nats` mode (production: `production_link`).
+pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait, (early, link): (EarlyReloads, LinkFn)) -> Result<(), ServeError> {
+    start_with_link(settings_file, rounds, (interrupt, pause), (early, link)).await
 }
 
 
@@ -671,7 +709,18 @@ pub async fn stop_and_drain(sources: &mut Reloaders, engines: (&ReloadEngine<Ser
 
 /// `wait` is called between two rounds with the interval in force. `rounds` is the cap: reaching it is the named error `RoundCap`.
 pub async fn start_with(settings_file: &Path, rounds: usize, interrupt: InterruptWait, wait: WaitFn, early: EarlyReloads) -> Result<(), ServeError> {
-    start_with_spawn(settings_file, rounds, (interrupt, wait), (early, production_spawn())).await
+    start_with_link(settings_file, rounds, (interrupt, wait), (early, production_link)).await
+}
+
+
+/// `start_with` with the event-bus link given.
+pub async fn start_with_link(
+    settings_file: &Path,
+    rounds: usize,
+    (interrupt, wait): (InterruptWait, WaitFn),
+    (early, link): (EarlyReloads, LinkFn),
+) -> Result<(), ServeError> {
+    start_with_spawn_link(settings_file, rounds, (interrupt, wait), (early, production_spawn(), link)).await
 }
 
 
@@ -680,7 +729,18 @@ pub async fn start_with_spawn(
     settings_file: &Path,
     rounds: usize,
     (interrupt, wait): (InterruptWait, WaitFn),
-    reloads: (EarlyReloads, ReloadSpawn),
+    (early, spawn): (EarlyReloads, ReloadSpawn),
+) -> Result<(), ServeError> {
+    start_with_spawn_link(settings_file, rounds, (interrupt, wait), (early, spawn, production_link)).await
+}
+
+
+/// `start_with_spawn` with the event-bus link given.
+pub async fn start_with_spawn_link(
+    settings_file: &Path,
+    rounds: usize,
+    (interrupt, wait): (InterruptWait, WaitFn),
+    reloads: (EarlyReloads, ReloadSpawn, LinkFn),
 ) -> Result<(), ServeError> {
     let stop = serving(settings_file, rounds, (interrupt, wait), reloads)
         .await
@@ -699,7 +759,7 @@ async fn serving(
     settings_file: &Path,
     rounds: usize,
     (mut interrupt, wait): (InterruptWait, WaitFn),
-    (early, spawn): (EarlyReloads, ReloadSpawn),
+    (early, spawn, link): (EarlyReloads, ReloadSpawn, LinkFn),
 ) -> Result<Stop, Box<dyn Error>> {
     let baseline = load_settings(settings_file)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
@@ -718,6 +778,23 @@ async fn serving(
         (settings_file, &start.known_file),
         spawn,
     )?;
+    let mut bus = BusGuard(
+        match start.nats.as_ref().map(|nats| {
+            open_run(
+                &start,
+                nats,
+                link,
+                (reload_audit(&log, &sources.stopping), reload_audit(&log, &sources.stopping)),
+            )
+        }) {
+            Some(Ok(run)) => Some(run),
+            Some(Err(error)) => {
+                stop_and_drain(&mut sources, (&settings_engine, &known_engine)).await?;
+                Err(error)?
+            }
+            None => None,
+        },
+    );
     let stopped = match prepare(settings_file, &start, &mut interrupt).await {
         Ok(Start::Ready { pg, scope }) => {
             let limits = Limits {
@@ -725,14 +802,15 @@ async fn serving(
                 ..Limits::default()
             };
             info!(tenant = start.tenant, "serving");
-            Ok(serve(
+            serve(
                 rounds,
                 (&settings_engine, &known_engine),
                 (&pg, &scope, &limits),
                 (wait, interrupt),
-                &mut sources,
+                (&mut sources, bus.0.as_mut()),
             )
-            .await?)
+            .await
+            .map_err(Box::from)
         }
         Ok(Start::Interrupted(signalled)) => {
             stop_and_drain(&mut sources, (&settings_engine, &known_engine)).await?;
@@ -798,12 +876,15 @@ pub async fn serve(
     engines: (&ReloadEngine<ServiceSettings>, &ReloadEngine<KnownDevices>),
     site: (&PgSettings, &TenantScope, &Limits),
     (wait, mut interrupt): (WaitFn, InterruptWait),
-    sources: &mut Reloaders,
+    (sources, mut nats): (&mut Reloaders, Option<&mut NatsRun>),
 ) -> std::io::Result<Stop> {
     let (settings_engine, known_engine) = engines;
     let (pg, scope, limits) = site;
     let mut follower = Follower {
-        key: round_key(&current_config(settings_engine).lease_file),
+        key: current_config(settings_engine)
+            .lease_file
+            .as_deref()
+            .map_or_else(RoundKey::default, round_key),
         ..Follower::default()
     };
     let record = Mutex::new(round_start());
@@ -819,7 +900,7 @@ pub async fn serve(
         let before = follower.counts.clone();
         reset_round(&record);
         let (outcome, interrupted) = {
-            let round = one_round(pg, scope, (&settings, &known), (&mut follower, &record), limits);
+            let round = round_of(pg, scope, (&settings, &known), (&mut follower, &record, nats.as_deref_mut()), limits);
             tokio::pin!(round);
             tokio::select! {
                 biased;
@@ -835,10 +916,13 @@ pub async fn serve(
         log_round(&outcome);
         log_counts(&counts_delta(&before, &follower.counts));
         let history_failed = matches!(outcome, Err(RoundError::History(_)));
-        conclude_round(&mut heartbeat, &record, follower.source, history_failed);
-        stopped = match interrupted {
-            Some(signalled) => Some(signalled),
-            None => {
+        conclude_round(&mut heartbeat, &record, follower.source, (history_failed, nats.is_some()));
+        let unavailable = start_failure(&outcome, nats.as_deref().is_none_or(|run| run.ready), &settings.tenant);
+        stopped = match (interrupted, unavailable) {
+            (Some(signalled), _) => Some(signalled),
+            (None, Some(failure)) => Some(Err(failure)),
+            (None, None) if follower.behind => stop_asked(&mut interrupt).await,
+            (None, None) => {
                 let planned = next_pause(&heartbeat, Duration::from_secs(settings.interval_seconds));
                 pause_beating(wait, planned, &mut interrupt, &mut heartbeat).await
             }
@@ -876,5 +960,53 @@ pub async fn one_round(
     let exec = pg_executor(&client, Duration::from_secs(settings.statement_deadline_seconds));
     let recorded = recording(&exec, record);
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    run_round(&recorded, scope, known, follower, (&settings.lease_file, limits, now)).await
+    let path = settings.lease_file.as_deref().unwrap_or(Path::new(""));
+    run_round(&recorded, scope, known, follower, (path, limits, now)).await
+}
+
+
+/// One round of the `nats` mode over a connection to PostgreSQL opened for it.
+pub async fn nats_one_round(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    (settings, nats, known): (&ServiceSettings, &NatsSettings, &KnownDevices),
+    (follower, record, run): (&mut Follower, &Mutex<RoundRecord>, &mut NatsRun),
+) -> Result<RoundReport, RoundError> {
+    let connected = connect(pg).await;
+    note_connect(record, connected.is_err());
+    let client = connected?;
+    let exec = pg_executor(&client, Duration::from_secs(settings.statement_deadline_seconds));
+    let recorded = recording(&exec, record);
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    nats_round(&recorded, (scope, known), run, follower, (settings, nats, now)).await
+}
+
+
+/// The round of the configured mode: the lease file, or the event bus when a run is given.
+pub async fn round_of(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    (settings, known): (&ServiceSettings, &KnownDevices),
+    (follower, record, run): (&mut Follower, &Mutex<RoundRecord>, Option<&mut NatsRun>),
+    limits: &Limits,
+) -> Result<RoundReport, RoundError> {
+    match (run, settings.nats.as_ref()) {
+        (Some(bus), Some(nats)) => nats_one_round(pg, scope, (settings, nats, known), (follower, record, bus)).await,
+        _ => one_round(pg, scope, (settings, known), (follower, record), limits).await,
+    }
+}
+
+
+/// The bus is unreachable, or its durable is missing, before any fetch worked: the start fails, as a migration failure does, and names the tenant's consumer.
+pub fn start_failure(outcome: &Result<RoundReport, RoundError>, ready: bool, tenant: &str) -> Option<std::io::Error> {
+    outcome.as_ref().err().filter(|error| !ready && is_bus_error(error)).map(|error| {
+        std::io::Error::other(format!(
+            "the event bus or the durable consumer dhcp-{tenant} is unavailable at start: {error}"
+        ))
+    })
+}
+
+
+pub fn is_bus_error(error: &RoundError) -> bool {
+    matches!(error, RoundError::Nats(_) | RoundError::NatsPanic)
 }

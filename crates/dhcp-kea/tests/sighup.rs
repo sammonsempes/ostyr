@@ -7,6 +7,7 @@ mod types;
 
 use core_audit::log::{append_declared, open_file_log};
 use core_config::reload::{current_config, RELOAD_DECLARED_KEYS};
+use dhcp_kea::ingest::production_link;
 use dhcp_kea::serve::{load_settings, open_known, open_service_settings_from, reload_audit, start};
 use dhcp_kea::signals::{early_reloads, production_spawn, signal_stoppers, stop_all};
 use pg_fake::certs::{loopback, make_pki};
@@ -128,7 +129,7 @@ async fn queued_before_the_engines_exist() -> TestResult {
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
     let early = early_reloads()?;
     hangup_own_process()?;
-    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), early).await?;
+    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), (early, production_link)).await?;
     Ok(())
 }
 

@@ -19,6 +19,10 @@ pub const MAX_HISTORY_ROWS_PER_TENANT: u64 = 5_000_000;
 pub const MAX_SOURCES_PER_TENANT: u64 = 20;
 
 
+/// The agents an allowlist may name: every source of a tenant but `.local`.
+pub const MAX_KEA_SOURCES: u64 = MAX_SOURCES_PER_TENANT - 1;
+
+
 pub const MAX_ROWS_PER_SOURCE: u64 = 250_000;
 
 

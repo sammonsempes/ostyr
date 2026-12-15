@@ -19,6 +19,7 @@ use dhcp_kea::cursor::{READ_SQL as CURSOR_READ_SQL, WRITE_SQL as CURSOR_WRITE_SQ
 use dhcp_kea::error::{KeaError, RoundError, ServeError};
 use dhcp_kea::follow::Limits;
 use dhcp_kea::history::STORE_SQL;
+use dhcp_kea::ingest::production_link;
 use dhcp_kea::serve::{
     announce, announce_counted, collect, exit_code, known_state, load_known, load_settings, log_round, micros_since_epoch, open_known,
     open_service_settings_from, open_sources, parse_known, pause, pause_or_stop, reload_audit, round_key, run, run_round, serve, start,
@@ -479,9 +480,9 @@ async fn start_returns_after_its_rounds_and_when_the_interrupt_arrives_or_fails(
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(answering()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), early_reloads()?).await?;
+    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), (early_reloads()?, production_link)).await?;
     let failing: InterruptWait = Box::pin(ready(Err(io::Error::other("no signal"))));
-    let error = start(&settings_file, usize::MAX, failing, early_reloads()?)
+    let error = start(&settings_file, usize::MAX, failing, (early_reloads()?, production_link))
         .await
         .err()
         .ok_or("expected an error")?;
@@ -524,7 +525,8 @@ fn valid_settings(dir: &Path) -> ServiceSettings {
     ServiceSettings {
         tenant: "acme".to_owned(),
         pg_settings: dir.join("pg.yaml"),
-        lease_file: dir.join("leases.csv"),
+        lease_file: Some(dir.join("leases.csv")),
+        nats: None,
         known_file: dir.join("known.txt"),
         audit_file: dir.join("audit.log"),
         heartbeat_file: None,
@@ -575,7 +577,7 @@ fn settings_are_bounded() -> TestResult {
     assert!(start_only_changed(
         &good,
         &ServiceSettings {
-            lease_file: dir.path().join("other"),
+            lease_file: Some(dir.path().join("other")),
             ..good.clone()
         }
     ));
@@ -1478,7 +1480,7 @@ async fn a_stop_asked_before_the_first_round_skips_it_and_writes_nothing() -> Te
         (&settings_engine, &known_engine),
         (&pg, &scope, &limits),
         (forever, Box::pin(ready(Ok(())))),
-        &mut sources,
+        (&mut sources, None),
     )
     .await?;
     drop(guard);
@@ -1518,7 +1520,7 @@ fn serve_once_stopped(engines: Engines, pg_path: &Path) -> TestResult {
         (&settings_engine, &known_engine),
         (&pg, &scope, &limits),
         (forever, Box::pin(ready(Ok(())))),
-        &mut sources,
+        (&mut sources, None),
     ))?;
     assert_eq!(stop, Stop::Interrupted);
     Ok(())
@@ -1614,7 +1616,7 @@ async fn the_interrupt_stops_the_reload_sources_while_the_round_is_still_in_flig
             (&settings_engine, &known_engine),
             (&pg, &scope, &limits),
             (forever, interrupt),
-            &mut sources
+            (&mut sources, None)
         ),
         driver
     );
@@ -1874,7 +1876,7 @@ async fn a_reload_reaching_its_audit_after_the_interrupt_is_refused_while_the_ro
             (&settings_engine, &known_engine),
             (&pg, &scope, &limits),
             (forever, interrupt),
-            &mut sources
+            (&mut sources, None)
         ),
         driver
     );
@@ -2114,5 +2116,202 @@ async fn unstored_leases_stored_on_the_retry_are_dropped_even_when_that_rounds_a
     append_rows(&path, READABLE, 1)?;
     let third = run_round(&exec, &scope, &known, &mut follower, (&path, &limits, NOW)).await?;
     assert_eq!(third.leases, 1);
+    Ok(())
+}
+
+
+const BUS_MESSAGES: usize = 11;
+
+
+const BUS_ADDRESS_BASE: u64 = 10;
+
+
+const BUS_STORED_NANOS: u64 = 1_796_983_230_000_000_000;
+
+
+fn bus_event(address: &str, mac: &str) -> String {
+    format!(
+        "{{\"@timestamp\":\"2026-12-11T10:00:00Z\",\"ecs\":{{\"version\":\"8.11\"}},\"event\":{{\"kind\":\"event\",\"category\":[\"network\"],\"type\":[\"info\"],\
+         \"action\":\"lease-assigned\",\"dataset\":\"kea.lease\",\"module\":\"kea\",\"start\":\"2026-12-11T09:00:00Z\",\"end\":\"2026-12-11T10:00:00Z\"}},\
+         \"host\":{{\"hostname\":\"pc01\"}},\"source\":{{\"ip\":\"{address}\",\"mac\":\"{mac}\"}},\
+         \"labels\":{{\"subnet_id\":\"1\",\"ostyr_producer\":\"site-collector/kea\"}},\"tenant\":\"acme\"}}"
+    )
+}
+
+
+fn bus_batch(count: u64) -> String {
+    let events: Vec<serde_json::Value> = (0..count)
+        .map(|number| {
+            serde_json::json!({
+                "token": number + 1,
+                "subject": "events.acme",
+                "payload": bus_event(&format!("10.0.0.{}", BUS_ADDRESS_BASE + number), &format!("aa:bb:cc:dd:ee:{:02x}", BUS_ADDRESS_BASE + number)),
+                "id": format!("acme:site1:{}:0", number + 1),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(events).to_string()
+}
+
+
+fn delivery_of_json(item: &serde_json::Value) -> siem_ingest::model::Delivery {
+    let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    siem_ingest::model::Delivery {
+        subject: text("subject").unwrap_or_else(String::new),
+        payload: text("payload").unwrap_or_else(String::new).into_bytes(),
+        token: item.get("token").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        message_ids: text("id").into_iter().collect(),
+        stored_nanos: Some(BUS_STORED_NANOS),
+        stream_sequence: None,
+    }
+}
+
+
+fn take_batch(dir: &Path, max: usize) -> Result<Vec<siem_ingest::model::Delivery>, core_config::types::BoxError> {
+    if dir.join("down").exists() {
+        Err("the bus is down".into())
+    } else {
+        let file = dir.join("batch.json");
+        let held: Vec<serde_json::Value> = if file.exists() {
+            serde_json::from_str(&fs::read_to_string(&file)?)?
+        } else {
+            Vec::new()
+        };
+        let (now, later) = held.split_at(held.len().min(max));
+        fs::write(&file, serde_json::Value::Array(later.to_vec()).to_string())?;
+        Ok(now.iter().map(delivery_of_json).collect())
+    }
+}
+
+
+fn record_ack(dir: &Path, token: u64) -> Result<(), core_config::types::BoxError> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().append(true).create(true).open(dir.join("acked"))?;
+    writeln!(file, "{token}")?;
+    Ok(())
+}
+
+
+fn standin(
+    settings: Arc<ReloadEngine<siem_ingest::settings::IngestSettings>>,
+    _target: siem_ingest::model::SessionTarget,
+) -> Result<siem_ingest::model::Wiring, siem_ingest::error::NatsError> {
+    let held = current_config(&settings);
+    let dir = held.nats_ca_file.clone().ok_or(siem_ingest::error::NatsError::NotConnected)?;
+    let max = held.max_batch_messages;
+    let ack_dir = dir.clone();
+    Ok(siem_ingest::model::Wiring {
+        fetch: Box::new(move |_max| take_batch(&dir, max)),
+        ack: Box::new(move |token, _action| record_ack(&ack_dir, token)),
+        dead_letter: Box::new(|_tenant, _payload, _reason| Err("no dead letters".into())),
+        progress: Arc::new(|| Ok(())),
+        pulls: Arc::new(siem_ingest::model::PullCounts::default()),
+    })
+}
+
+
+fn write_bus_site(dir: &Path, port: u16, ca_pem: &str, max_messages: usize) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let site = write_site(dir, port, ca_pem)?;
+    fs::create_dir_all(dir.join("bus"))?;
+    fs::write(dir.join("sources"), "site1 10.0.0.0/8\n")?;
+    fs::write(dir.join("bus/batch.json"), bus_batch(BUS_MESSAGES as u64))?;
+    fs::write(
+        &site,
+        format!(
+            "tenant: acme\npg_settings: {}\nnats:\n  url: nats://127.0.0.1:4222\n  sources_file: {}\n  ca_file: {}\n  max_messages: {max_messages}\n\
+             known_file: {}\naudit_file: {}\ninterval_seconds: {MIN_INTERVAL}\nstatement_deadline_seconds: 30\n",
+            dir.join("pg.yaml").display(),
+            dir.join("sources").display(),
+            dir.join("bus").display(),
+            dir.join("known.txt").display(),
+            dir.join("audit.log").display(),
+        ),
+    )?;
+    Ok(site)
+}
+
+
+async fn guarded<Output>(work: impl Future<Output = Output>) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(HANG_GUARD, work)
+        .await
+        .map_err(|_elapsed| "hang guard: the service did not end")?)
+}
+
+
+fn acks_reach(dir: &Path, count: usize) -> InterruptWait {
+    let file = dir.join("bus/acked");
+    Box::pin(async move {
+        let mut done = false;
+        let mut attempts = 0;
+        while !done && attempts < MAX_POLLS {
+            done = fs::read_to_string(&file).is_ok_and(|text| text.lines().count() >= count);
+            if !done {
+                tokio::time::sleep(POLL_STEP).await;
+            }
+            attempts += 1;
+        }
+        Ok(())
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_entry_serves_the_event_bus_mode_through_the_link_it_is_given_and_a_backlog_skips_the_pause() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_bus_site(dir.path(), fake.port, &ca_pem, 1)?;
+    start(
+        &settings_file,
+        usize::MAX,
+        acks_reach(dir.path(), BUS_MESSAGES),
+        (early_reloads()?, standin),
+    )
+    .await?;
+    let acked = fs::read_to_string(dir.path().join("bus/acked"))?;
+    assert_eq!(acked.lines().count(), BUS_MESSAGES, "{acked}");
+    wait_for_statement(&mut fake, "dhcp_history_store").await?;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bus_that_is_down_at_the_first_fetch_ends_the_start_with_a_named_error() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_bus_site(dir.path(), fake.port, &ca_pem, BUS_MESSAGES)?;
+    fs::write(dir.path().join("bus/down"), "")?;
+    let error = guarded(start(&settings_file, usize::MAX, never(), (early_reloads()?, standin)))
+        .await?
+        .err()
+        .ok_or("expected an error")?;
+    assert!(error.to_string().contains("dhcp-acme"), "{error}");
+    assert!(!dir.path().join("bus/acked").exists());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sources_neither_and_a_bad_allowlist_end_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_bus_site(dir.path(), fake.port, &ca_pem, BUS_MESSAGES)?;
+    let good = fs::read_to_string(&settings_file)?;
+    fs::write(&settings_file, format!("lease_file: {}\n{good}", dir.path().join("leases.csv").display()))?;
+    let both = guarded(start(&settings_file, usize::MAX, never(), (early_reloads()?, standin)))
+        .await?
+        .err()
+        .ok_or("both")?;
+    assert!(both.to_string().contains("exactly one"), "{both}");
+    fs::write(&settings_file, good.replace("nats:\n", "nats_unused:\n"))?;
+    assert!(guarded(start(&settings_file, usize::MAX, never(), (early_reloads()?, standin)))
+        .await?
+        .is_err());
+    fs::write(&settings_file, &good)?;
+    fs::write(dir.path().join("sources"), "site1 !tag\n")?;
+    let bad = guarded(start(&settings_file, usize::MAX, never(), (early_reloads()?, standin)))
+        .await?
+        .err()
+        .ok_or("bad list")?;
+    assert!(bad.to_string().contains("sources"), "{bad}");
     Ok(())
 }
