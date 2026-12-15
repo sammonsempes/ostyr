@@ -22,6 +22,15 @@ pub const SETTING_NATS_FILE: &str = "commands.nats_file";
 pub const SETTING_KEYS_FILE: &str = "commands.keys_file";
 
 
+pub const SETTING_RELEASE_SEED_FILE: &str = "commands.release_seed_file";
+
+
+pub const SETTING_POLICY_SEED_FILE: &str = "commands.policy_seed_file";
+
+
+pub const SETTING_POLICIES_DIR: &str = "commands.policies_dir";
+
+
 pub const MIGRATION_NAMESPACE: &str = "command_issue";
 
 

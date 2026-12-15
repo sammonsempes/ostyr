@@ -7,6 +7,8 @@ mod commands;
 #[cfg(unix)]
 mod commands_orders;
 #[cfg(unix)]
+mod commands_sensitive;
+#[cfg(unix)]
 mod commands_site;
 #[cfg(unix)]
 mod commands_unit;

@@ -3,7 +3,10 @@ use crate::commands_site::{
     SECOND_SEQUENCE, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_CREATED, STATUS_FORBIDDEN, STATUS_TOO_LARGE, STATUS_TOO_MANY, STATUS_UNAUTHORIZED,
     STATUS_UNAVAILABLE,
 };
-use crate::fixture::{body_json, call, config_in, login, module_text, seed_accounts, ANALYST, AUDITOR, COLLECTOR, PINGER, READER, RESPONDER};
+use crate::fixture::{
+    body_json, call, config_in, login, module_text, seed_accounts, ANALYST, AUDITOR, COLLECTOR, COMMANDER, PINGER, POLICIER, READER, RESPONDER,
+    UPDATER,
+};
 use crate::nats_stub::{lock as lock_stub, start_stub, Stub};
 use crate::types::{TestError, TestResult};
 use axum::body::Body;
@@ -143,12 +146,10 @@ fn answer(script: &Script, sql: &str) -> Reply {
 }
 
 
-pub fn module_text_of(dir: &Path, port: u16) -> Result<String, TestError> {
-    Ok(format!(
-        "{}{}",
-        module_text("commands", &dir.join("pg.yaml")),
-        commands_lines_for(dir, port)?
-    ))
+/// The module file of a site; `extra` writes more files under `dir` (it may replace the keys file) and returns more `commands.*` lines.
+pub fn module_text_with(dir: &Path, port: u16, extra: &dyn Fn(&Path) -> Result<String, TestError>) -> Result<String, TestError> {
+    let base = commands_lines_for(dir, port)?;
+    Ok(format!("{}{}{}", module_text("commands", &dir.join("pg.yaml")), base, extra(dir)?))
 }
 
 
@@ -158,6 +159,16 @@ pub async fn site_with(limits: Limits, pool: usize) -> Result<Site, TestError> {
 
 
 pub async fn site_with_append(limits: Limits, pool: usize, append: AppendFn) -> Result<Site, TestError> {
+    site_with_extra(limits, pool, append, &|_dir| Ok(String::new())).await
+}
+
+
+pub async fn site_with_extra(
+    limits: Limits,
+    pool: usize,
+    append: AppendFn,
+    more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
+) -> Result<Site, TestError> {
     anchor();
     let script = Arc::new(Script {
         row: Mutex::new(None),
@@ -184,7 +195,7 @@ pub async fn site_with_append(limits: Limits, pool: usize, append: AppendFn) -> 
         ),
     )?;
     let module_file = dir.path().join("platform.yaml");
-    fs::write(&module_file, module_text_of(dir.path(), nats.port)?)?;
+    fs::write(&module_file, module_text_with(dir.path(), nats.port, more_lines)?)?;
     let listener = new_listener();
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, listener.clone(), ACTOR)?;
     let files = CommandsFiles {
@@ -208,6 +219,9 @@ pub async fn site_with_append(limits: Limits, pool: usize, append: AppendFn) -> 
     let mut catalog = builtin_catalog();
     catalog.insert(PINGER.to_owned(), permission_set(&["command.ping"]));
     catalog.insert(COLLECTOR.to_owned(), permission_set(&["command.collect_status"]));
+    catalog.insert(UPDATER.to_owned(), permission_set(&["command.update"]));
+    catalog.insert(COMMANDER.to_owned(), permission_set(&["command.update", "command.change_policy"]));
+    catalog.insert(POLICIER.to_owned(), permission_set(&["command.change_policy"]));
     state.catalog.store(Arc::new(catalog));
     listener.state.get_or_init(|| state.clone());
     let router = build_router(state, extra);

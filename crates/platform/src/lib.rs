@@ -19,6 +19,7 @@ pub mod permits;
 pub mod phishing;
 #[cfg(windows)]
 pub mod phishing_unsupported;
+pub mod policies;
 pub mod serve;
 pub mod sla;
 pub mod software;

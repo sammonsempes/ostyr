@@ -96,6 +96,14 @@ pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Co
 }
 
 
+/// The watch of an optional sensitive pair: the module file, the keys file and its own seed file.
+#[cfg(unix)]
+pub fn keep_role_live(role: Option<&crate::commands::RolePair>, module_file: &str, keys: &Path) -> Result<Option<impl Sized>, Box<dyn Error>> {
+    role.map(|held| keep_live_all(&held.engine, &[PathBuf::from(module_file), keys.to_path_buf(), held.seed.clone()]))
+        .transpose()
+}
+
+
 pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, Box<dyn Error>> {
     keep_live_all(engine, &[file.to_path_buf()])
 }
@@ -245,6 +253,8 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             keep_live(&runtime.keys, &files.keys)?,
             keep_live(&runtime.publisher.settings, &files.nats)?,
             keep_live_all(&runtime.pair, &[PathBuf::from(module_file), files.keys.clone(), files.seed.clone()])?,
+            keep_role_live(runtime.release.as_ref(), module_file, &files.keys)?,
+            keep_role_live(runtime.policy.as_ref(), module_file, &files.keys)?,
         )),
         _ => None,
     };

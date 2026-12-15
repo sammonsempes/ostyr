@@ -37,7 +37,7 @@ const SIGNATURE_LENGTH: usize = 64;
 const DESKTOP_SESSION_LENGTH: usize = 32;
 
 
-const ROUTES: usize = 2;
+const ROUTES: usize = 4;
 
 
 const FAR_NOW: u64 = 1_000;
@@ -314,6 +314,9 @@ fn the_module_is_wired_into_names_start_only_keys_migrations_caps_and_access() -
     assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     assert!(start_only_keys(Selected::default()).contains(&"commands.keys_file"));
     assert!(start_only_keys(Selected::default()).contains(&"commands.nats_file"));
+    for key in ["commands.release_seed_file", "commands.policy_seed_file", "commands.policies_dir"] {
+        assert!(start_only_keys(Selected::default()).contains(&key), "{key}");
+    }
     assert!(!start_only_keys(Selected::default()).contains(&"commands.dir"));
     assert!(!start_only_keys(Selected::default()).contains(&"commands.key_id"));
     assert!(!start_only_keys(Selected::default()).contains(&"commands.routine_seed_file"));
