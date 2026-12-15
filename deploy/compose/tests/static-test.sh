@@ -2474,8 +2474,9 @@ clickhouse_users_are_least_privilege() {
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 6 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 7 ]] \
         && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
+        && grep -qF '<query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 1 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \

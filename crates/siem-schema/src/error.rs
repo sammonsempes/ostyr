@@ -32,6 +32,8 @@ pub enum SchemaError {
     TooManyTiers(usize, usize),
     #[error("required column {0} is missing")]
     MissingColumn(String),
+    #[error("the column list is empty")]
+    NoColumns,
     #[error("column {0} is listed twice")]
     DuplicateColumn(String),
     #[error("column {0} cannot be removed")]
