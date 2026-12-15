@@ -1,3 +1,4 @@
+use crate::commands_sensitive::{keys_file_text, sensitive_lines, FULL};
 use crate::commands_site::commands_lines;
 use crate::fixture::{PAGE_TEXT, WEIGHTS_TEXT};
 use crate::types::{TestError, TestResult};
@@ -600,6 +601,20 @@ async fn the_binary_serves_commands_and_exits_cleanly_on_the_interrupt() -> Test
     let extra = commands_lines(dir.path())?;
     let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands", &extra)?;
     tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_commands_with_the_release_and_policy_pairs_and_refuses_a_key_it_does_not_hold() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = format!("{}{}", commands_lines(dir.path())?, sensitive_lines(dir.path(), FULL)?);
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))?;
+    let all_keys = keys_file_text();
+    let routine_only = all_keys.split("  - id: release-1").next().ok_or("no routine key")?.to_owned();
+    fs::write(dir.path().join("routine-keys.yaml"), routine_only)?;
+    refused_with(&run_to_end(&[&module_file])?, "commands.release_seed_file")
 }
 
 

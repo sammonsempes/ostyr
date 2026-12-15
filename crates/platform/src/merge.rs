@@ -3,12 +3,14 @@ use crate::command_outcomes::{command_outcomes_access, command_outcomes_document
 #[cfg(unix)]
 use crate::commands::{
     commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
-    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE,
+    SETTING_RELEASE_SEED_FILE,
 };
 #[cfg(windows)]
 use crate::commands_unsupported::{
     command_outcomes_access, command_outcomes_document, command_outcomes_mounted, commands_access, commands_document, commands_mounted,
     CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE,
+    SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::error::PlatformError;
@@ -93,7 +95,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 21] = [
+pub const BASE_START_ONLY: [&str; 24] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -104,6 +106,9 @@ pub const BASE_START_ONLY: [&str; 21] = [
     SETTING_SENDERS_FILE,
     SETTING_NATS_FILE,
     SETTING_KEYS_FILE,
+    SETTING_RELEASE_SEED_FILE,
+    SETTING_POLICY_SEED_FILE,
+    SETTING_POLICIES_DIR,
     SETTING_EVENTS_SETTINGS,
     SETTING_METRICS_OTLP_SETTINGS,
     SETTING_METRICS_FETCH_SETTINGS,

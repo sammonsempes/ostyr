@@ -1,14 +1,16 @@
-//! The `commands` module: `POST /commands/<action>` signs one routine command (ping, collect_status) for one agent on the `command-issue` library.
+//! The `commands` module: `POST /commands/<action>` signs one command (ping, collect_status, update, change_policy) for one agent on the `command-issue` library.
 #![cfg(unix)]
 
 
 use crate::commands_nats::{nats_loader, new_publisher, publish_order, settings_of, settings_state, Publisher};
 use crate::error::PlatformError;
 use crate::model::Module;
+use crate::policies::{policy_path, read_policy, valid_policy_name};
 use crate::traces::context_of;
 use crate::types::{AppendFn, TenantCounters};
+use agent_command::action::{validate_action, validate_change_policy};
 use agent_command::keys::{keys_loader, open_keys_engine};
-use agent_command::model::TrustedKeys;
+use agent_command::model::{TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
 use agent_command::types::BoxError;
 use alerts::backend::lease;
 use alerts::error::StoreError;
@@ -22,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use command_issue::error::IssueError;
-use command_issue::issue::{check_agent_id, IssueAction, IssueRequest, Issued};
+use command_issue::issue::{action_of, check_agent_id, IssueAction, IssueRequest, Issued};
 use command_issue::key::{load_pair, pair_state, Pair, Role};
 use command_issue::limits::Limits;
 use command_issue::order::{issue_order, Order, OrderIssuer, PublishRefusal, MAX_ORDER_BYTES};
@@ -34,13 +36,15 @@ use core_api::routes::route_key;
 use core_api::types::{AccessTable, SharedListener, SharedState};
 use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
-use core_auth::rbac::{PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING};
+use core_auth::rbac::{PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_COMMAND_UPDATE};
 use core_config::error::ConfigError;
 use core_config::load::load_module;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SettingsMap};
 use core_pg::settings::PgSettings;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -68,10 +72,46 @@ pub const SETTING_SEED_FILE: &str = "commands.routine_seed_file";
 pub const SETTING_KEY_ID: &str = "commands.key_id";
 
 
+pub const SETTING_RELEASE_SEED_FILE: &str = "commands.release_seed_file";
+
+
+pub const SETTING_POLICY_SEED_FILE: &str = "commands.policy_seed_file";
+
+
+pub const SETTING_RELEASE_KEY_ID: &str = "commands.release_key_id";
+
+
+pub const SETTING_POLICY_KEY_ID: &str = "commands.policy_key_id";
+
+
+pub const SETTING_POLICIES_DIR: &str = "commands.policies_dir";
+
+
 pub const PING_PATH: &str = "/commands/ping";
 
 
 pub const COLLECT_STATUS_PATH: &str = "/commands/collect_status";
+
+
+pub const UPDATE_PATH: &str = "/commands/update";
+
+
+pub const CHANGE_POLICY_PATH: &str = "/commands/change_policy";
+
+
+pub const POLICY_DIGEST_BYTES: usize = 6;
+
+
+pub const VERSION_PROBE: &str = "a";
+
+
+pub const HEX_TEN: u8 = 10;
+
+
+pub const HEX_SHIFT: u32 = 4;
+
+
+pub const HEX_DIGITS_PER_BYTE: usize = 2;
 
 
 pub const BODY_LIMIT: usize = 1_024;
@@ -86,7 +126,17 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 6] = ["agent", "action", "sequence", "command_id", "expires_at", "reason"];
+pub const AUDIT_DECLARED_KEYS: [&str; 9] = [
+    "agent",
+    "action",
+    "sequence",
+    "command_id",
+    "expires_at",
+    "reason",
+    "version",
+    "policy_name",
+    "policy_digest",
+];
 
 
 pub const REASON_NOT_COMMITTED: &str = "not_committed";
@@ -107,12 +157,23 @@ pub struct CommandsFiles {
 }
 
 
-/// Everything a request reads: the keys file and the routine pair are live snapshots, `limits` and `clock` are injected by tests.
+/// An optional sensitive pair (release or policy): its live engine and the seed path it was opened from.
+#[derive(Clone)]
+pub struct RolePair {
+    pub engine: Arc<ReloadEngine<Pair>>,
+    pub seed: PathBuf,
+}
+
+
+/// Everything a request reads: the keys file and the pairs are live snapshots, `limits` and `clock` are injected by tests.
 #[derive(Clone)]
 pub struct CommandsRuntime {
     pub publisher: Arc<Publisher>,
     pub keys: Arc<ReloadEngine<TrustedKeys>>,
     pub pair: Arc<ReloadEngine<Pair>>,
+    pub release: Option<RolePair>,
+    pub policy: Option<RolePair>,
+    pub policies_dir: Option<PathBuf>,
     pub counters: Arc<TenantCounters>,
     pub limits: Limits,
     pub clock: fn() -> u64,
@@ -136,6 +197,7 @@ pub struct Caller {
     pub request_id: String,
     pub user: String,
     pub append: AppendFn,
+    pub note: Vec<(&'static str, String)>,
 }
 
 
@@ -143,6 +205,26 @@ pub struct Caller {
 #[serde(deny_unknown_fields)]
 pub struct IssueBody {
     pub agent_id: String,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateBody {
+    pub agent: String,
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+    pub release_signature: String,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyBody {
+    pub agent: String,
+    pub version: u64,
+    pub policy_name: String,
 }
 
 
@@ -241,8 +323,53 @@ pub const UNAVAILABLE: Refusal = Refusal {
 };
 
 
+pub const NOT_CONFIGURED: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "not_configured",
+    message: "this command is not configured on this platform",
+};
+
+
+pub const INVALID_PAYLOAD: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "invalid_payload",
+    message: "the command payload is refused",
+};
+
+
+pub const INVALID_POLICY_NAME: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "invalid_policy_name",
+    message: "the policy name is refused",
+};
+
+
+pub const POLICY_NOT_FOUND: Refusal = Refusal {
+    status: StatusCode::NOT_FOUND,
+    code: "policy_not_found",
+    message: "no such policy",
+};
+
+
+pub const POLICY_UNUSABLE: Refusal = Refusal {
+    status: StatusCode::UNPROCESSABLE_ENTITY,
+    code: "policy_unusable",
+    message: "the policy file is refused",
+};
+
+
+pub const POLICY_STORE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "policies_unavailable",
+    message: "the policy store cannot be read now",
+};
+
+
 #[derive(OpenApi)]
-#[openapi(paths(ping_endpoint, collect_status_endpoint), components(schemas(IssuedView, IssueBody)))]
+#[openapi(
+    paths(ping_endpoint, collect_status_endpoint, update_endpoint, change_policy_endpoint),
+    components(schemas(IssuedView, IssueBody, UpdateBody, PolicyBody))
+)]
 pub struct CommandsDoc;
 
 
@@ -269,27 +396,51 @@ pub fn commands_files_of(settings: &SettingsMap, modules: &[Module]) -> Result<O
 }
 
 
-/// The seed file and key id of one module file read.
-pub fn pair_settings(settings: &SettingsMap) -> Result<(PathBuf, String), ConfigError> {
+/// The settings that name the key id of a slot.
+pub fn key_id_setting(role: Role) -> &'static str {
+    match role {
+        Role::Routine => SETTING_KEY_ID,
+        Role::Release => SETTING_RELEASE_KEY_ID,
+        Role::Policy => SETTING_POLICY_KEY_ID,
+        Role::Desktop => "commands.desktop_key_id",
+    }
+}
+
+
+/// The seed file and key id of one slot in one module file read.
+pub fn role_settings(settings: &SettingsMap, role: Role) -> Result<(PathBuf, String), ConfigError> {
     let missing = |key: &str| ConfigError::WatchedFile {
         file: key.to_owned(),
         reason: "is required by the commands module".to_owned(),
     };
-    let seed = settings.get(SETTING_SEED_FILE).ok_or_else(|| missing(SETTING_SEED_FILE))?;
-    let key_id = settings.get(SETTING_KEY_ID).ok_or_else(|| missing(SETTING_KEY_ID))?;
+    let seed_key = role.to_string();
+    let seed = settings.get(&seed_key).ok_or_else(|| missing(&seed_key))?;
+    let key_id = settings.get(key_id_setting(role)).ok_or_else(|| missing(key_id_setting(role)))?;
     Ok((PathBuf::from(seed), key_id.clone()))
+}
+
+
+/// The seed file and key id of the routine slot.
+pub fn pair_settings(settings: &SettingsMap) -> Result<(PathBuf, String), ConfigError> {
+    role_settings(settings, Role::Routine)
 }
 
 
 /// One read of the module file, the keys file and the seed: a refusal keeps the old pair and names only the setting.
 pub fn pair_loader(module_file: PathBuf, keys_file: PathBuf, clock: fn() -> u64) -> Box<LoaderFn<Pair>> {
+    role_pair_loader(module_file, keys_file, clock, Role::Routine)
+}
+
+
+/// The loader of one slot: the same reads and checks, the role's own settings, keys and refusal text.
+pub fn role_pair_loader(module_file: PathBuf, keys_file: PathBuf, clock: fn() -> u64, role: Role) -> Box<LoaderFn<Pair>> {
     let read_keys = keys_loader(keys_file);
     Box::new(move || {
         let loaded = load_module(&module_file)?;
-        let (seed, key_id) = pair_settings(&loaded.settings)?;
+        let (seed, key_id) = role_settings(&loaded.settings, role)?;
         let keys = read_keys()?;
-        load_pair(&seed, &key_id, &keys, clock(), Role::Routine).map_err(|error| ConfigError::WatchedFile {
-            file: SETTING_SEED_FILE.to_owned(),
+        load_pair(&seed, &key_id, &keys, clock(), role).map_err(|error| ConfigError::WatchedFile {
+            file: role.to_string(),
             reason: error.to_string(),
         })
     })
@@ -329,10 +480,33 @@ pub fn open_commands(
         module_audit(listener.clone()),
         context_of(tenant, module, module_file),
     )?;
+    let settings = load_module(module_file)?.settings;
+    let open_role = |role: Role| -> Result<Option<RolePair>, Box<dyn Error>> {
+        settings
+            .get(&role.to_string())
+            .map(|seed| {
+                open_engine(
+                    role_pair_loader(module_file.to_path_buf(), files.keys.clone(), now_seconds, role),
+                    commands_state,
+                    Vec::new(),
+                    module_audit(listener.clone()),
+                    context_of(tenant, module, module_file),
+                )
+                .map(|engine| RolePair {
+                    engine: Arc::new(engine),
+                    seed: PathBuf::from(seed),
+                })
+                .map_err(Box::from)
+            })
+            .transpose()
+    };
     Ok(CommandsRuntime {
         publisher: Arc::new(new_publisher(Arc::new(nats))),
         keys: Arc::new(keys),
         pair: Arc::new(pair),
+        release: open_role(Role::Release)?,
+        policy: open_role(Role::Policy)?,
+        policies_dir: settings.get(SETTING_POLICIES_DIR).map(PathBuf::from),
         counters: Arc::new(Mutex::new(BTreeMap::new())),
         limits: Limits::default(),
         clock: now_seconds,
@@ -369,25 +543,41 @@ pub fn action_text(action: &IssueAction) -> &'static str {
 
 /// The body is counted before it is parsed; a parse error is mapped to a fixed refusal and only its category is logged.
 pub fn parse_body(bytes: &[u8]) -> Result<IssueBody, Refusal> {
+    check_size(bytes).and_then(|()| parse_json(bytes))
+}
+
+
+pub fn check_size(bytes: &[u8]) -> Result<(), Refusal> {
     if bytes.len() > BODY_LIMIT {
         Err(TOO_LARGE)
     } else {
-        serde_json::from_slice::<IssueBody>(bytes).map_err(|error| {
-            let category = format!("{:?}", error.classify());
-            tracing::debug!(category, "command body refused");
-            BAD_REQUEST
-        })
+        Ok(())
     }
 }
 
 
-/// A query string is a 400; so is a body over the limit or unreadable, mapped to its fixed refusal.
-pub fn input_of(query: Option<String>, body: Result<Bytes, BytesRejection>) -> Result<IssueBody, Refusal> {
+/// One strict parse; only the error category is logged, never the serde text.
+pub fn parse_json<Body: DeserializeOwned>(bytes: &[u8]) -> Result<Body, Refusal> {
+    serde_json::from_slice::<Body>(bytes).map_err(|error| {
+        let category = format!("{:?}", error.classify());
+        tracing::debug!(category, "command body refused");
+        BAD_REQUEST
+    })
+}
+
+
+/// A query string is a 400; so is a body over the limit or unreadable, mapped to its fixed refusal; the bytes are counted before any parse.
+pub fn body_bytes(query: Option<String>, body: Result<Bytes, BytesRejection>) -> Result<Bytes, Refusal> {
     match (query, body) {
         (Some(_), _) => Err(BAD_REQUEST),
         (None, Err(_rejection)) => Err(TOO_LARGE),
-        (None, Ok(bytes)) => parse_body(&bytes),
+        (None, Ok(bytes)) => check_size(&bytes).map(|()| bytes),
     }
+}
+
+
+pub fn input_of(query: Option<String>, body: Result<Bytes, BytesRejection>) -> Result<IssueBody, Refusal> {
+    body_bytes(query, body).and_then(|bytes| parse_json(&bytes))
 }
 
 
@@ -460,6 +650,26 @@ pub fn target_of(agent: &str) -> String {
 }
 
 
+/// The 12-hex digest of the policy text issued: the audit names the bytes, never holds them.
+pub fn policy_digest(policy: &str) -> String {
+    Sha256::digest(policy.as_bytes())
+        .iter()
+        .take(POLICY_DIGEST_BYTES)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+
+/// What the audit holds of an action beyond its kind: the version, and for a policy the digest of the issued text.
+pub fn action_parameters(action: &IssueAction) -> Vec<(&'static str, String)> {
+    match action {
+        IssueAction::Update { version, .. } => vec![("version", version.clone())],
+        IssueAction::ChangePolicy { version, policy } => vec![("version", version.to_string()), ("policy_digest", policy_digest(policy))],
+        _ => Vec::new(),
+    }
+}
+
+
 pub fn issued_parameters(issued: &Issued) -> Vec<(&'static str, String)> {
     vec![
         ("agent", issued.agent_id.clone()),
@@ -468,6 +678,9 @@ pub fn issued_parameters(issued: &Issued) -> Vec<(&'static str, String)> {
         ("command_id", issued.command_id.clone()),
         ("expires_at", issued.expires_at.to_string()),
     ]
+    .into_iter()
+    .chain(action_parameters(&issued.action))
+    .collect()
 }
 
 
@@ -531,7 +744,11 @@ pub fn audit_after_hook(caller: &Caller, issued: &Issued, error: &IssueError) ->
         IssueError::Publish { refusal, .. } => (publish_action(*refusal), publish_reason(*refusal)),
         _ => (ACTION_ISSUE, REASON_NOT_COMMITTED),
     };
-    let parameters = issued_parameters(issued).into_iter().chain([("reason", reason.to_owned())]).collect();
+    let parameters = issued_parameters(issued)
+        .into_iter()
+        .chain(caller.note.clone())
+        .chain([("reason", reason.to_owned())])
+        .collect();
     if let Err(failed) = audit_record(caller, action, Outcome::Failure, &issued.agent_id, parameters) {
         tracing::error!(error = %failed, "command failure audit failed");
     }
@@ -562,7 +779,8 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &Issue
     let recorder = Arc::clone(&slot);
     let hook_caller = caller.clone();
     let hook = move |issued: &Issued| -> Result<(), BoxError> {
-        audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, issued_parameters(issued))?;
+        let parameters = issued_parameters(issued).into_iter().chain(hook_caller.note.clone()).collect();
+        audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, parameters)?;
         *recorder.lock().unwrap_or_else(PoisonError::into_inner) = Some(issued.clone());
         Ok(())
     };
@@ -575,12 +793,14 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &Issue
         let (live, settings) = (Arc::clone(&publisher), Arc::clone(&snapshot));
         Box::pin(async move { publish_order(&live, &settings, order).await })
     };
+    let release = runtime.release.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
+    let policy = runtime.policy.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
     let issuer = OrderIssuer {
         client: &held.client,
         keys: &keys,
         pairs: &pairs,
-        release: None,
-        policy: None,
+        release: release.as_ref(),
+        policy: policy.as_ref(),
         desktop: None,
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
@@ -616,10 +836,138 @@ pub async fn issue_task(caller: Caller, commands: CommandsState, action: IssueAc
         Ok(body) => run_issue(&caller, &commands, &action, &body).await,
         Err(refusal) => Err(denied_record(&caller, &action, INVALID_TARGET, refusal)),
     };
+    answer(outcome)
+}
+
+
+pub fn answer(outcome: Result<Issued, Refusal>) -> Response {
     match outcome {
         Ok(issued) => (StatusCode::CREATED, Json(view_of(&issued))).into_response(),
         Err(refusal) => refusal_response(&refusal),
     }
+}
+
+
+/// The action a denial record names before the payload is known: only its kind is read.
+pub fn stub_update() -> IssueAction {
+    IssueAction::Update {
+        version: String::new(),
+        sha256: String::new(),
+        size: 0,
+        release_signature: [0; RELEASE_SIGNATURE_BYTES],
+    }
+}
+
+
+pub fn stub_policy() -> IssueAction {
+    IssueAction::ChangePolicy {
+        version: 0,
+        policy: String::new(),
+    }
+}
+
+
+/// 128 lowercase hex characters, the 64 bytes of the owner's offline signature; the agent verifies it, the platform only carries it.
+pub fn signature_of(text: &str) -> Option<[u8; RELEASE_SIGNATURE_BYTES]> {
+    let digits = (text.len() == RELEASE_SIGNATURE_BYTES * HEX_DIGITS_PER_BYTE)
+        .then_some(text)?
+        .bytes()
+        .map(|byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + HEX_TEN),
+            _ => None,
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    let bytes = digits
+        .as_chunks::<HEX_DIGITS_PER_BYTE>()
+        .0
+        .iter()
+        .map(|pair| pair.iter().fold(0, |high: u8, digit| (high << HEX_SHIFT) | digit))
+        .collect::<Vec<u8>>();
+    bytes.try_into().ok()
+}
+
+
+/// The refusals before any lease: the agent id, the signature text, the payload, then the configuration.
+pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &UpdateBody) -> Result<Issued, Refusal> {
+    let stub = stub_update();
+    let target = target_of(&body.agent);
+    let deny = |refusal: Refusal| denied_record(caller, &stub, &target, refusal);
+    check_agent_id(&body.agent).map_err(|_refused| deny(INVALID_AGENT))?;
+    let release_signature = signature_of(&body.release_signature).ok_or_else(|| deny(INVALID_PAYLOAD))?;
+    let action = IssueAction::Update {
+        version: body.version.clone(),
+        sha256: body.sha256.clone(),
+        size: body.size,
+        release_signature,
+    };
+    validate_action(&action_of(&action)).map_err(|_refused| deny(INVALID_PAYLOAD))?;
+    commands.runtime.release.as_ref().ok_or_else(|| deny(NOT_CONFIGURED))?;
+    run_issue(
+        caller,
+        commands,
+        &action,
+        &IssueBody {
+            agent_id: body.agent.clone(),
+        },
+    )
+    .await
+}
+
+
+/// The policy text comes from the Git-pushed tree through one trusted read; the bytes issued are the bytes digested.
+pub async fn issue_policy(caller: &Caller, commands: &CommandsState, body: &PolicyBody) -> Result<Issued, Refusal> {
+    let stub = stub_policy();
+    let target = target_of(&body.agent);
+    let deny = |refusal: Refusal| denied_record(caller, &stub, &target, refusal);
+    check_agent_id(&body.agent).map_err(|_refused| deny(INVALID_AGENT))?;
+    valid_policy_name(&body.policy_name)
+        .then_some(())
+        .ok_or_else(|| deny(INVALID_POLICY_NAME))?;
+    validate_change_policy(body.version, VERSION_PROBE).map_err(|_refused| deny(INVALID_PAYLOAD))?;
+    let runtime = &commands.runtime;
+    let dir = runtime
+        .policy
+        .as_ref()
+        .and(runtime.policies_dir.as_ref())
+        .ok_or_else(|| deny(NOT_CONFIGURED))?;
+    let policy = read_policy(policy_path(dir, &body.policy_name), MAX_POLICY_BYTES).await.map_err(deny)?;
+    validate_change_policy(body.version, &policy).map_err(|_refused| deny(POLICY_UNUSABLE))?;
+    let noted = Caller {
+        note: vec![("policy_name", body.policy_name.clone())],
+        ..caller.clone()
+    };
+    let action = IssueAction::ChangePolicy {
+        version: body.version,
+        policy,
+    };
+    run_issue(
+        &noted,
+        commands,
+        &action,
+        &IssueBody {
+            agent_id: body.agent.clone(),
+        },
+    )
+    .await
+}
+
+
+pub async fn update_task(caller: Caller, commands: CommandsState, input: Result<UpdateBody, Refusal>) -> Response {
+    let outcome = match input {
+        Ok(body) => issue_update(&caller, &commands, &body).await,
+        Err(refusal) => Err(denied_record(&caller, &stub_update(), INVALID_TARGET, refusal)),
+    };
+    answer(outcome)
+}
+
+
+pub async fn policy_task(caller: Caller, commands: CommandsState, input: Result<PolicyBody, Refusal>) -> Response {
+    let outcome = match input {
+        Ok(body) => issue_policy(&caller, &commands, &body).await,
+        Err(refusal) => Err(denied_record(&caller, &stub_policy(), INVALID_TARGET, refusal)),
+    };
+    answer(outcome)
 }
 
 
@@ -639,6 +987,7 @@ pub fn caller_of(app: SharedState, identity: Arc<ApiIdentity>, request_id: Reque
         request_id: request_id.0,
         user: session.user,
         append: commands.runtime.append,
+        note: Vec::new(),
     }
 }
 
@@ -705,6 +1054,72 @@ pub async fn collect_status_endpoint(
 }
 
 
+#[utoipa::path(
+    post,
+    path = "/commands/update",
+    request_body(content = UpdateBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 201, description = "The update order was signed and published; the platform does not know whether the package sha256 is in the package store", body = IssuedView),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad payload or signature text, or a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
+        (status = 413, description = "Body over 1 KiB", body = ErrorBody),
+        (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
+        (status = 503, description = "Not configured, signing key unusable, or the order could not be published", body = ErrorBody),
+        (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
+    )
+)]
+pub async fn update_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(commands): Extension<CommandsState>,
+    Extension(session): Extension<Authenticated>,
+    RawQuery(query): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let caller = caller_of(app, identity, request_id, session, &commands);
+    let input = body_bytes(query, body).and_then(|bytes| parse_json::<UpdateBody>(&bytes));
+    finished(tokio::spawn(update_task(caller, commands, input)).await)
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/commands/change_policy",
+    request_body(content = PolicyBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 201, description = "The policy order was signed and published; the policy text is read from the platform's policy tree", body = IssuedView),
+        (status = 400, description = "Malformed body, unknown field, bad agent id, bad policy name, or a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "No such policy", body = ErrorBody),
+        (status = 409, description = "Sequence gap or agent limit", body = ErrorBody),
+        (status = 413, description = "Body over 1 KiB", body = ErrorBody),
+        (status = 422, description = "The policy file is refused", body = ErrorBody),
+        (status = 429, description = "Agent queue full or pool full", body = ErrorBody),
+        (status = 503, description = "Not configured, signing key unusable, or the order could not be published", body = ErrorBody),
+        (status = 504, description = "The order publish was not confirmed in time", body = ErrorBody)
+    )
+)]
+pub async fn change_policy_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(commands): Extension<CommandsState>,
+    Extension(session): Extension<Authenticated>,
+    RawQuery(query): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let caller = caller_of(app, identity, request_id, session, &commands);
+    let input = body_bytes(query, body).and_then(|bytes| parse_json::<PolicyBody>(&bytes));
+    finished(tokio::spawn(policy_task(caller, commands, input)).await)
+}
+
+
 /// The whole issue runs in its own task: a client that leaves never cancels it between the audit record and the publish.
 pub fn commands_router(state: CommandsState) -> Router<SharedState> {
     Router::new()
@@ -713,6 +1128,8 @@ pub fn commands_router(state: CommandsState) -> Router<SharedState> {
             COLLECT_STATUS_PATH,
             post(collect_status_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
+        .route(UPDATE_PATH, post(update_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
+        .route(CHANGE_POLICY_PATH, post(change_policy_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
         .layer(Extension(state))
 }
 
@@ -731,6 +1148,8 @@ pub fn commands_access() -> AccessTable {
     [
         (PING_PATH, PERMISSION_COMMAND_PING),
         (COLLECT_STATUS_PATH, PERMISSION_COMMAND_COLLECT_STATUS),
+        (UPDATE_PATH, PERMISSION_COMMAND_UPDATE),
+        (CHANGE_POLICY_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
     ]
     .into_iter()
     .map(|(path, permission)| {

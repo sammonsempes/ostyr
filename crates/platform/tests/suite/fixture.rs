@@ -51,6 +51,15 @@ pub const PINGER: &str = "pinger";
 pub const COLLECTOR: &str = "collector";
 
 
+pub const UPDATER: &str = "updater";
+
+
+pub const POLICIER: &str = "policier";
+
+
+pub const COMMANDER: &str = "commander";
+
+
 const OWNER_ONLY: u32 = 0o600;
 
 
@@ -129,7 +138,7 @@ pub fn config_in(dir: &TempDir) -> Result<ApiConfig, TestError> {
 
 
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
-    [READER, ANALYST, AUDITOR, RESPONDER, PINGER, COLLECTOR]
+    [READER, ANALYST, AUDITOR, RESPONDER, PINGER, COLLECTOR, UPDATER, POLICIER, COMMANDER]
         .into_iter()
         .try_for_each(|name| -> Result<(), TestError> {
             let account = Account {
