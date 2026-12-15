@@ -2,6 +2,10 @@
 
 pub mod admission;
 #[cfg(unix)]
+pub mod api;
+#[cfg(unix)]
+pub mod api_model;
+#[cfg(unix)]
 pub mod app;
 pub mod claim_check;
 pub mod claim_model;

@@ -125,3 +125,27 @@ pub type RefusalCounts = Mutex<BTreeMap<&'static str, u64>>;
 
 /// The pairs of the credential store, keyed by tenant and session id.
 pub type PairTable = Mutex<HashMap<(String, String), crate::claim_model::Pair>>;
+
+
+#[cfg(unix)]
+pub type OrderFuture = Pin<Box<dyn Future<Output = Result<command_issue::issue::Issued, command_issue::error::IssueError>> + Send>>;
+
+
+/// Signs and publishes one order: tenant, agent id, action and the request's one clock reading; the platform wraps the CP3 issuer.
+#[cfg(unix)]
+pub type OrderFn = std::sync::Arc<dyn Fn(String, String, command_issue::issue::IssueAction, u64) -> OrderFuture + Send + Sync>;
+
+
+/// The agent an asset maps to in one operator file: tenant and asset in, agent id out.
+pub type AgentLookupFn = std::sync::Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+
+/// The declared criticality of an asset, `None` when no declared row exists.
+pub type CriticalityFn = std::sync::Arc<dyn Fn(&str, &str) -> Option<cmdb::model::Criticality> + Send + Sync>;
+
+
+/// The opening policy in force now.
+pub type PolicyFn = std::sync::Arc<dyn Fn() -> remote_shell::policy::ValidatedPolicy + Send + Sync>;
+
+
+pub type SharedStore = std::sync::Arc<StoreFn>;

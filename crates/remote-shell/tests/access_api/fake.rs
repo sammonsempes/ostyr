@@ -31,6 +31,7 @@ pub struct Fake {
     pub create_calls: AtomicUsize,
     pub approve_calls: AtomicUsize,
     pub pending_calls: AtomicUsize,
+    pub read_calls: AtomicUsize,
     pub failure: Mutex<Option<Failure>>,
     pub time_override: Mutex<Option<i64>>,
 }
@@ -220,6 +221,24 @@ pub fn memory_backend(shared: &Arc<Fake>) -> AccessBackend {
         create: create_fn(shared),
         approve: approve_fn(shared),
         pending: pending_fn(shared),
+        read: read_fn(shared),
         append: append_record,
     }
+}
+
+
+pub fn read_fn(shared: &Arc<Fake>) -> remote_shell::types::ReadFn {
+    let fake = Arc::clone(shared);
+    Arc::new(move |scope, request_id: String| {
+        fake.read_calls.fetch_add(1, Ordering::SeqCst);
+        let outcome = match failure_of(&fake) {
+            Some(failure) => Err(RequestError::Store(failure())),
+            None => Ok(fake.rows.lock().ok().and_then(|rows| {
+                rows.iter()
+                    .find(|stored| stored.tenant == tenant_of(&scope) && stored.row.request_id == request_id)
+                    .map(|stored| stored.row.clone())
+            })),
+        };
+        Box::pin(ready(outcome))
+    })
 }

@@ -24,6 +24,8 @@ pub mod serve;
 pub mod session;
 pub mod sign;
 pub mod sign_model;
+pub mod step_up_api;
+pub mod step_up_api_model;
 pub mod store;
 pub mod store_model;
 pub mod types;

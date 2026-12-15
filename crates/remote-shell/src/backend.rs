@@ -4,8 +4,8 @@ use crate::api_model::SessionsBackend;
 use crate::approval::record_approval;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
-use crate::request::{create_request, pending_page};
-use crate::request_model::{CreatedRequest, NewRequest, PendingPage};
+use crate::request::{create_request, pending_page, read_request};
+use crate::request_model::{CreatedRequest, NewRequest, PendingPage, RequestRow};
 use crate::serve::{get_session, list_page};
 use crate::store_model::{Cell, ListFilter, Page, Param, SessionRow, Statement};
 use crate::types::{Row, Seconds};
@@ -162,18 +162,36 @@ pub async fn pg_pending(
 }
 
 
+/// The row of this tenant by its id, used or not: the step-up routes' read, one connection per call.
+pub async fn pg_read(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    request_id: String,
+) -> Result<Option<RequestRow>, RequestError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    read_request(&mut exec, &scope, &request_id).await
+}
+
+
 /// One connection per call from the shared pool, as `pg_backend`: a full pool is `Busy`, which the routes answer 429.
 pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>) -> AccessBackend {
     let create_engine = Arc::clone(&engine);
     let create_permits = Arc::clone(&permits);
     let approve_engine = Arc::clone(&engine);
     let approve_permits = Arc::clone(&permits);
+    let pending_engine = Arc::clone(&engine);
+    let pending_permits = Arc::clone(&permits);
     AccessBackend {
         create: Arc::new(move |scope, new, now| Box::pin(pg_create(Arc::clone(&create_engine), Arc::clone(&create_permits), scope, new, now))),
         approve: Arc::new(move |scope, input, now| {
             Box::pin(pg_approve(Arc::clone(&approve_engine), Arc::clone(&approve_permits), scope, input, now))
         }),
-        pending: Arc::new(move |scope, input, now| Box::pin(pg_pending(Arc::clone(&engine), Arc::clone(&permits), scope, input, now))),
+        pending: Arc::new(move |scope, input, now| {
+            Box::pin(pg_pending(Arc::clone(&pending_engine), Arc::clone(&pending_permits), scope, input, now))
+        }),
+        read: Arc::new(move |scope, request_id| Box::pin(pg_read(Arc::clone(&engine), Arc::clone(&permits), scope, request_id))),
         append: append_record,
     }
 }
