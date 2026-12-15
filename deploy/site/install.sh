@@ -1,11 +1,14 @@
 #!/bin/bash -p
 # Usage: deploy/site/install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any]      (as root, on the site host)
+#        deploy/site/install.sh <stage dir> --kind kea [--lease-file <kea-leases4.csv|kea-leases6.csv path>]...
 # Installs ostyr-site-collector and ostyr-healthcheck from a stage made by build.sh (SHA256SUMS checked on a root 0700 copy), the template units
 # ostyr-site-collector@.service, ostyr-site-collector-health@.service and its timer in /etc/systemd/system, the system account ostyr-site-<instance> (created, or an
 # existing one checked) and the settings /etc/ostyr-site/<instance>.yaml (0640 root:ostyr-site-<instance>). The instance is syslog, netflow or snmp-trap (kind snmp_trap).
 # The tenant is the one of /etc/ostyr/agent.yaml (the agent enrolment): every event is stamped with the agent certificate's tenant, so no other value works.
 # The agent must be installed first (its spool is the contract). 0.0.0.0 is refused unless --any is given. A rerun with the same arguments changes nothing,
-# a rerun with other arguments is refused by name. SITE_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
+# a rerun with other arguments is refused by name. The kind kea installs ostyr-site-kea as the single unit ostyr-site-kea.service (no network, no capability,
+# state and outbox only, no health timer) on the lease files of the local Kea (default /var/lib/kea/kea-leases4.csv), and refuses --listen, --source and --any.
+# SITE_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
@@ -16,7 +19,7 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any]"
+readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any] | --kind kea [--lease-file <path>]..."
 readonly DEST="${SITE_INSTALL_ROOT:-}"
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly WORK_PARENT=/run
@@ -35,6 +38,17 @@ readonly ALT_NOLOGIN_SHELL=/sbin/nologin
 readonly SYSTEM_UID_MAX=999
 readonly HEARTBEAT_RELATIVE=state/heartbeat
 readonly STATE_LEAVES=(spool state outbox)
+readonly KEA_STATE_LEAVES=(state outbox)
+readonly KEA_INSTANCE=kea
+readonly KEA_BINARY=ostyr-site-kea
+readonly KEA_UNIT=ostyr-site-kea.service
+readonly KEA_DEFAULT_LEASE_FILE=/var/lib/kea/kea-leases4.csv
+readonly KEA_LEASE_BASENAMES=(kea-leases4.csv kea-leases6.csv)
+readonly KEA_MAX_LEASE_FILES=2
+readonly KEA_INTERVAL_SECONDS=5
+readonly KEA_IP_DENY='0.0.0.0/0 ::/0'
+readonly LEASE_PATH_RE='^/[A-Za-z0-9._/-]+$'
+readonly LEASE_DOT_COMPONENT_RE='/\.\.?/'
 readonly KNOWN_INSTANCES=(syslog netflow snmp-trap)
 readonly STANDARD_PORT_SYSLOG=514
 readonly STANDARD_PORT_SNMP_TRAP=162
@@ -61,7 +75,8 @@ readonly OTHER_UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.contro
     /usr/lib/systemd/system /run/systemd/generator.late)
 readonly SUMS_LINE='[0-9a-f]{64}  usr/local/bin/[A-Za-z0-9._-]+'
 readonly EXPECTED_SUMS="usr/local/bin/$HEALTH_BINARY
-usr/local/bin/$COLLECTOR_BINARY"
+usr/local/bin/$COLLECTOR_BINARY
+usr/local/bin/$KEA_BINARY"
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly IPV4_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'
 readonly LISTEN_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})$'
@@ -113,7 +128,8 @@ instance_of_kind() {
         syslog) INSTANCE=syslog ;;
         netflow) INSTANCE=netflow ;;
         snmp_trap) INSTANCE=snmp-trap ;;
-        *) fail "--kind is not syslog, netflow or snmp_trap" ;;
+        kea) INSTANCE="$KEA_INSTANCE" ;;
+        *) fail "--kind is not syslog, netflow, snmp_trap or kea" ;;
     esac
     ACCOUNT="$ACCOUNT_PREFIX$INSTANCE"
 }
@@ -140,6 +156,48 @@ check_listen() {
             syslog:"$STANDARD_PORT_SYSLOG" | snmp_trap:"$STANDARD_PORT_SNMP_TRAP") ;;
             *) fail "--listen port $port is privileged and is not the standard port of the kind $KIND" ;;
         esac
+    fi
+}
+
+check_lease_directory() {
+    local directory="$1"
+    local real_base="" real
+    [ -z "$DEST" ] || real_base="$(realpath "$DEST")"
+    real="$DEST$directory"
+    [ -d "$real" ] && [ ! -L "$real" ] || fail "the lease directory $(quoted "$directory") is not a real directory: start Kea first"
+    [ "$(realpath -e "$real")" = "$real_base$directory" ] || fail "the lease directory $(quoted "$directory") has a symbolic link in its path"
+    refuse_unsafe_ancestors "$(dirname "$real")"
+    [ "$(stat -c %u "$real")" -le "$SYSTEM_UID_MAX" ] || fail "the lease directory $(quoted "$directory") is not owned by root or a system account"
+    [ $((8#$(stat -c %a "$real") & 8#022)) -eq 0 ] || fail "the lease directory $(quoted "$directory") is group- or other-writable"
+}
+
+check_lease_file() {
+    local value="$1"
+    local name matched=0
+    [[ $value =~ $LEASE_PATH_RE ]] || fail "--lease-file is not an absolute path of letters, digits, . _ - and /"
+    [[ $value != */ ]] || fail "--lease-file ends with a slash"
+    [[ $value != *//* ]] || fail "--lease-file holds an empty path component"
+    [[ ! "$value/" =~ $LEASE_DOT_COMPONENT_RE ]] || fail "--lease-file holds a . or .. path component"
+    for name in "${KEA_LEASE_BASENAMES[@]}"; do
+        [ "$(basename "$value")" != "$name" ] || matched=1
+    done
+    [ "$matched" -eq 1 ] || fail "--lease-file is not named kea-leases4.csv or kea-leases6.csv"
+    check_lease_directory "$(dirname "$value")"
+}
+
+check_kea_arguments() {
+    local value other
+    [ -z "$LISTEN" ] || fail "--listen is refused for the kind kea: it listens on nothing"
+    [ "${#SOURCES[@]}" -eq 0 ] || fail "--source is refused for the kind kea: it listens on nothing"
+    [ "$ANY" -eq 0 ] || fail "--any is refused for the kind kea: it listens on nothing"
+    [ "${#LEASE_FILES[@]}" -gt 0 ] || LEASE_FILES=("$KEA_DEFAULT_LEASE_FILE")
+    [ "${#LEASE_FILES[@]}" -le "$KEA_MAX_LEASE_FILES" ] || fail "more than $KEA_MAX_LEASE_FILES --lease-file values"
+    for value in "${LEASE_FILES[@]}"; do
+        check_lease_file "$value"
+    done
+    if [ "${#LEASE_FILES[@]}" -eq 2 ]; then
+        other="${LEASE_FILES[1]}"
+        [ "${LEASE_FILES[0]}" != "$other" ] || fail "the two --lease-file values are the same path"
     fi
 }
 
@@ -204,7 +262,7 @@ check_instance_directory() {
     if exists_or_link "$directory"; then
         { [ ! -L "$directory" ] && [ -d "$directory" ] && [ "$(stat -c '%u:%g %a' "$directory")" = "0:0 755" ]; } ||
             fail "$STATE_ROOT/$INSTANCE is not a real directory owned by root:root with mode 0755: refused, never repaired (inspect it first)"
-        for leaf in "${STATE_LEAVES[@]}"; do
+        for leaf in "${LEAVES[@]}"; do
             if exists_or_link "$directory/$leaf"; then
                 { [ ! -L "$directory/$leaf" ] && [ -d "$directory/$leaf" ] && [ "$(stat -c '%u:%g' "$directory/$leaf")" = "$ACCOUNT_UID:$ACCOUNT_GID" ]; } ||
                     fail "$STATE_ROOT/$INSTANCE/$leaf is not a real directory owned by $ACCOUNT: refused"
@@ -235,6 +293,80 @@ spool_dir: $STATE_ROOT/$INSTANCE/spool
 agent_spool_file: $STATE_ROOT/$INSTANCE/outbox/events
 heartbeat_file: $STATE_ROOT/$INSTANCE/$HEARTBEAT_RELATIVE
 YAML
+}
+
+render_kea_settings() {
+    local value
+    cat <<YAML
+tenant: "$TENANT"
+lease_files:
+YAML
+    for value in "${LEASE_FILES[@]}"; do
+        echo "  - \"$value\""
+    done
+    cat <<YAML
+agent_spool_file: $STATE_ROOT/$INSTANCE/outbox/events
+audit_file: $STATE_ROOT/$INSTANCE/state/audit.log
+state_dir: $STATE_ROOT/$INSTANCE/state
+interval_seconds: $KEA_INTERVAL_SECONDS
+YAML
+}
+
+render_kea_unit() {
+    cat <<UNIT
+[Unit]
+Description=Ostyr site Kea lease follower
+After=ostyr-agent-linux.service
+StartLimitIntervalSec=0
+
+[Service]
+User=$ACCOUNT
+Group=$ACCOUNT
+SupplementaryGroups=
+ExecStart=$BIN_DIR/$KEA_BINARY $CONFIG_DIR/$INSTANCE.yaml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+StateDirectory=ostyr-site/$INSTANCE/state ostyr-site/$INSTANCE/outbox
+StateDirectoryMode=0700
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/run /dev/shm
+InaccessiblePaths=/etc/ostyr $AGENT_STATE_DIR
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_send_signal
+SystemCallErrorNumber=EPERM
+MemoryMax=$COLLECTOR_MEMORY_MAX
+TasksMax=$COLLECTOR_TASKS_MAX
+LimitNOFILE=$COLLECTOR_NOFILE
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 }
 
 render_collector_unit() {
@@ -375,9 +507,26 @@ refuse_planted_units() {
     done
 }
 
+refuse_planted_kea_units() {
+    local unit_directory
+    for unit_directory in "${OTHER_UNIT_DIRS[@]}" "$SYSTEM_UNIT_DIR"; do
+        ! exists_or_link "$DEST$unit_directory/$KEA_UNIT.d" || fail "$KEA_UNIT.d already exists in $unit_directory"
+        if [ "$unit_directory" = "$SYSTEM_UNIT_DIR" ]; then
+            ! exists_or_link "$DEST$unit_directory/$KEA_UNIT" || { [ -f "$DEST$unit_directory/$KEA_UNIT" ] && [ ! -L "$DEST$unit_directory/$KEA_UNIT" ]; } ||
+                fail "$KEA_UNIT in $unit_directory is not a regular file"
+        else
+            ! exists_or_link "$DEST$unit_directory/$KEA_UNIT" || fail "$KEA_UNIT already exists in $unit_directory"
+        fi
+    done
+}
+
 check_destinations() {
     [ -d "$DEST$AGENT_STATE_DIR" ] && [ ! -L "$DEST$AGENT_STATE_DIR" ] || fail "$AGENT_STATE_DIR is missing: install the Linux agent first"
-    refuse_planted_units
+    if [ "$KIND" = kea ]; then
+        refuse_planted_kea_units
+    else
+        refuse_planted_units
+    fi
     if exists_or_link "$DEST$CONFIG_DIR"; then
         { [ ! -L "$DEST$CONFIG_DIR" ] && [ -d "$DEST$CONFIG_DIR" ] && [ "$(stat -c '%u %a' "$DEST$CONFIG_DIR")" = "0 755" ]; } ||
             fail "$CONFIG_DIR is not a root 0755 directory"
@@ -418,6 +567,19 @@ check_property() {
     [ "$value" = "$expected" ] || fail "$property of $unit is '$value', not '$expected'"
 }
 
+check_loaded_kea_unit() {
+    check_loaded_unit "$KEA_UNIT" "$KEA_UNIT"
+    check_property "$KEA_UNIT" User "$ACCOUNT "
+    check_property "$KEA_UNIT" Group "$ACCOUNT "
+    check_property "$KEA_UNIT" SupplementaryGroups ""
+    check_property "$KEA_UNIT" CapabilityBoundingSet ""
+    check_property "$KEA_UNIT" AmbientCapabilities ""
+    check_property "$KEA_UNIT" ReadOnlyPaths "/dev/shm /run "
+    check_property "$KEA_UNIT" PrivateNetwork "yes "
+    check_property "$KEA_UNIT" RestrictAddressFamilies "af_unix "
+    check_property "$KEA_UNIT" IPAddressDeny "$KEA_IP_DENY "
+}
+
 check_loaded_units() {
     local collector="ostyr-site-collector@$INSTANCE.service"
     local health="ostyr-site-collector-health@$INSTANCE.service"
@@ -443,22 +605,31 @@ KIND=""
 LISTEN=""
 ANY=0
 SOURCES=()
+LEASE_FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --kind) [ $# -ge 2 ] || fail "$USAGE"; KIND="$2"; shift 2 ;;
         --listen) [ $# -ge 2 ] || fail "$USAGE"; LISTEN="$2"; shift 2 ;;
         --source) [ $# -ge 2 ] || fail "$USAGE"; SOURCES+=("$2"); shift 2 ;;
         --any) ANY=1; shift ;;
+        --lease-file) [ $# -ge 2 ] || fail "$USAGE"; LEASE_FILES+=("$2"); shift 2 ;;
         *) fail "$USAGE" ;;
     esac
 done
 instance_of_kind "$KIND"
-[ -n "$LISTEN" ] || fail "$USAGE"
-[ "${#SOURCES[@]}" -le "$MAX_SOURCES" ] || fail "more than $MAX_SOURCES --source values"
-for SOURCE_VALUE in "${SOURCES[@]}"; do
-    check_ipv4 "$SOURCE_VALUE" "--source"
-done
-check_listen "$LISTEN"
+LEAVES=("${STATE_LEAVES[@]}")
+if [ "$KIND" = kea ]; then
+    LEAVES=("${KEA_STATE_LEAVES[@]}")
+    check_kea_arguments
+else
+    [ "${#LEASE_FILES[@]}" -eq 0 ] || fail "--lease-file is for the kind kea only"
+    [ -n "$LISTEN" ] || fail "$USAGE"
+    [ "${#SOURCES[@]}" -le "$MAX_SOURCES" ] || fail "more than $MAX_SOURCES --source values"
+    for SOURCE_VALUE in "${SOURCES[@]}"; do
+        check_ipv4 "$SOURCE_VALUE" "--source"
+    done
+    check_listen "$LISTEN"
+fi
 DROP_UNKNOWN=false
 [ "${#SOURCES[@]}" -eq 0 ] || DROP_UNKNOWN=true
 read_tenant
@@ -477,13 +648,18 @@ mkdir "$WORK/stage" "$WORK/render"
 cp -a "$SOURCE/." "$WORK/stage/"
 refuse_unsafe_entries "$WORK/stage"
 ! grep -qvxE "$SUMS_LINE" "$WORK/stage/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
-[ "$(sed -E 's/^[0-9a-f]{64}  //' "$WORK/stage/SHA256SUMS" | sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the two installed files"
+[ "$(sed -E 's/^[0-9a-f]{64}  //' "$WORK/stage/SHA256SUMS" | sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
 (cd "$WORK/stage" && sha256sum -c --strict --quiet SHA256SUMS) || fail "the stage does not match its SHA256SUMS"
 
-render_settings >"$WORK/settings.yaml"
-render_collector_unit >"$WORK/render/$COLLECTOR_UNIT"
-render_health_unit >"$WORK/render/$HEALTH_UNIT"
-render_health_timer >"$WORK/render/$HEALTH_TIMER"
+if [ "$KIND" = kea ]; then
+    render_kea_settings >"$WORK/settings.yaml"
+    render_kea_unit >"$WORK/render/$KEA_UNIT"
+else
+    render_settings >"$WORK/settings.yaml"
+    render_collector_unit >"$WORK/render/$COLLECTOR_UNIT"
+    render_health_unit >"$WORK/render/$HEALTH_UNIT"
+    render_health_timer >"$WORK/render/$HEALTH_TIMER"
+fi
 check_destinations
 ensure_account
 check_instance_directory
@@ -493,17 +669,30 @@ check_instance_directory
 [ -d "$DEST$CONFIG_DIR" ] || install -d -o root -g root -m 0755 "$DEST$CONFIG_DIR"
 [ -d "$DEST$STATE_ROOT" ] || install -d -o root -g root -m 0755 "$DEST$STATE_ROOT"
 [ -d "$DEST$STATE_ROOT/$INSTANCE" ] || install -d -o root -g root -m 0755 "$DEST$STATE_ROOT/$INSTANCE"
-place_file "$WORK/stage$BIN_DIR/$COLLECTOR_BINARY" "$DEST$BIN_DIR/$COLLECTOR_BINARY" 755
-place_file "$WORK/stage$BIN_DIR/$HEALTH_BINARY" "$DEST$BIN_DIR/$HEALTH_BINARY" 755
-place_file "$WORK/settings.yaml" "$DEST$CONFIG_DIR/$INSTANCE.yaml" 640 "$ACCOUNT_GID"
-place_file "$WORK/render/$COLLECTOR_UNIT" "$DEST$UNIT_DIR/$COLLECTOR_UNIT" 644
-place_file "$WORK/render/$HEALTH_UNIT" "$DEST$UNIT_DIR/$HEALTH_UNIT" 644
-place_file "$WORK/render/$HEALTH_TIMER" "$DEST$UNIT_DIR/$HEALTH_TIMER" 644
-stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/$INSTANCE.yaml" "$DEST$BIN_DIR/$COLLECTOR_BINARY" "$DEST$BIN_DIR/$HEALTH_BINARY" \
-    "$DEST$UNIT_DIR/$COLLECTOR_UNIT" "$DEST$UNIT_DIR/$HEALTH_UNIT" "$DEST$UNIT_DIR/$HEALTH_TIMER"
-if service_managed; then
-    "$SYSTEMCTL" daemon-reload
-    check_loaded_units
-    "$SYSTEMCTL" enable "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
-    "$SYSTEMCTL" start "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
+if [ "$KIND" = kea ]; then
+    place_file "$WORK/stage$BIN_DIR/$KEA_BINARY" "$DEST$BIN_DIR/$KEA_BINARY" 755
+    place_file "$WORK/settings.yaml" "$DEST$CONFIG_DIR/$INSTANCE.yaml" 640 "$ACCOUNT_GID"
+    place_file "$WORK/render/$KEA_UNIT" "$DEST$UNIT_DIR/$KEA_UNIT" 644
+    stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/$INSTANCE.yaml" "$DEST$BIN_DIR/$KEA_BINARY" "$DEST$UNIT_DIR/$KEA_UNIT"
+    if service_managed; then
+        "$SYSTEMCTL" daemon-reload
+        check_loaded_kea_unit
+        "$SYSTEMCTL" enable "$KEA_UNIT"
+        "$SYSTEMCTL" start "$KEA_UNIT"
+    fi
+else
+    place_file "$WORK/stage$BIN_DIR/$COLLECTOR_BINARY" "$DEST$BIN_DIR/$COLLECTOR_BINARY" 755
+    place_file "$WORK/stage$BIN_DIR/$HEALTH_BINARY" "$DEST$BIN_DIR/$HEALTH_BINARY" 755
+    place_file "$WORK/settings.yaml" "$DEST$CONFIG_DIR/$INSTANCE.yaml" 640 "$ACCOUNT_GID"
+    place_file "$WORK/render/$COLLECTOR_UNIT" "$DEST$UNIT_DIR/$COLLECTOR_UNIT" 644
+    place_file "$WORK/render/$HEALTH_UNIT" "$DEST$UNIT_DIR/$HEALTH_UNIT" 644
+    place_file "$WORK/render/$HEALTH_TIMER" "$DEST$UNIT_DIR/$HEALTH_TIMER" 644
+    stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/$INSTANCE.yaml" "$DEST$BIN_DIR/$COLLECTOR_BINARY" "$DEST$BIN_DIR/$HEALTH_BINARY" \
+        "$DEST$UNIT_DIR/$COLLECTOR_UNIT" "$DEST$UNIT_DIR/$HEALTH_UNIT" "$DEST$UNIT_DIR/$HEALTH_TIMER"
+    if service_managed; then
+        "$SYSTEMCTL" daemon-reload
+        check_loaded_units
+        "$SYSTEMCTL" enable "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
+        "$SYSTEMCTL" start "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
+    fi
 fi
