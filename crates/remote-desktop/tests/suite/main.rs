@@ -1,6 +1,12 @@
 mod admission;
 mod agent_command_pin;
 #[cfg(unix)]
+mod api;
+#[cfg(unix)]
+mod api_fake;
+#[cfg(unix)]
+mod api_fixture;
+#[cfg(unix)]
 mod app;
 mod attacks;
 mod claim_check;

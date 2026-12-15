@@ -8,6 +8,10 @@ publish = false
 [dependencies]
 agent-channel = { path = "../agent-channel" }
 agent-command = { path = "../agent-command" }
+axum = "0.8"
+cmdb = { version = "0.0.0", path = "../cmdb" }
+core-api = { version = "0.0.0", path = "../core-api" }
+core-auth = { version = "0.0.0", path = "../core-auth" }
 core-audit = { path = "../core-audit" }
 core-config = { path = "../core-config" }
 core-pg = { path = "../core-pg" }
@@ -34,16 +38,22 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 zeroize = "1"
+utoipa = { version = "5", features = ["axum_extras"] }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.6"
+command-issue = { version = "0.0.0", path = "../command-issue" }
 
 
 [dev-dependencies]
+arc-swap = "1.9.3"
+tokio-postgres = "0.7"
+alerts = { version = "0.0.0", path = "../alerts" }
 proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"
 tempfile = "3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "test-util"] }
 
 [lints]

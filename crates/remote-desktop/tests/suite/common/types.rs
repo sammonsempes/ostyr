@@ -28,3 +28,15 @@ pub type Outcome = Result<(), remote_desktop::register_model::RegisterError>;
 
 
 pub type Failure = Box<dyn std::error::Error>;
+
+
+#[cfg(unix)]
+pub type Res<Value> = Result<Value, Box<dyn std::error::Error>>;
+
+
+#[cfg(unix)]
+pub type FailureMaker = fn() -> remote_shell::error::StoreError;
+
+
+#[cfg(unix)]
+pub type OrderOutcome = fn() -> Result<(), command_issue::error::IssueError>;

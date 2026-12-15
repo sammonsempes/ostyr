@@ -6102,7 +6102,14 @@ version = "0.0.0"
 dependencies = [
  "agent-channel",
  "agent-command",
+ "alerts",
+ "arc-swap",
+ "axum",
+ "cmdb",
+ "command-issue",
+ "core-api",
  "core-audit",
+ "core-auth",
  "core-config",
  "core-pg",
  "data-encoding",
@@ -6129,9 +6136,12 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-postgres",
  "tokio-util",
+ "tower",
  "tracing",
  "tracing-subscriber",
+ "utoipa",
  "zeroize",
 ]
 
