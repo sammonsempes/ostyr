@@ -1,6 +1,6 @@
 use crate::open::AccessKind;
 use crate::request_model::RequestKind;
-use crate::types::{AppendFn, ApproveFn, CreateFn, PendingFn};
+use crate::types::{AppendFn, ApproveFn, CreateFn, PendingFn, ReadFn};
 use axum::http::StatusCode;
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
@@ -15,6 +15,7 @@ pub struct AccessBackend {
     pub create: CreateFn,
     pub approve: ApproveFn,
     pub pending: PendingFn,
+    pub read: ReadFn,
     pub append: AppendFn,
 }
 

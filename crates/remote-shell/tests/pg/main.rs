@@ -18,6 +18,7 @@ use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute};
 use remote_shell::error::StoreError;
 use remote_shell::error::{ApprovalError, RequestError};
 use remote_shell::open::AccessKind;
+use remote_shell::request::READ_SQL;
 use remote_shell::request_model::RequestKind;
 use remote_shell::store::{LIST_AFTER_SQL, LIST_SQL, SESSION_SQL};
 use remote_shell::store_model::{Cell, ListFilter, Param, Statement};
@@ -440,7 +441,7 @@ const APPROVE_TEXT_PARAMS: usize = 4;
 const REQUEST_ID_LEN: usize = 32;
 
 
-const ACCESS_STATEMENTS: usize = 3;
+const ACCESS_STATEMENTS: usize = 4;
 
 
 fn access_handler() -> Handler {
@@ -458,8 +459,13 @@ fn access_handler() -> Handler {
                 rows: vec![vec![text(REQUEST_ID)]],
             }
         } else if sql.contains("FROM remote_shell_requests") {
+            let parameters = if sql == READ_SQL {
+                vec![TEXT_OID, TEXT_OID]
+            } else {
+                vec![TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID]
+            };
             Reply::Typed {
-                parameters: vec![TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID],
+                parameters,
                 columns: vec![TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, TEXT_OID],
                 rows: vec![vec![
                     text(REQUEST_ID),
@@ -520,6 +526,8 @@ async fn the_access_backend_creates_approves_and_lists_scoped_to_the_tenant_and_
     );
     let page = (backend.pending)(scope, pending_input(), OPENED).await?;
     assert_eq!((page.rows.len(), page.skipped, page.truncated), (1, 0, false));
+    let found = (backend.read)(tenant_scope("acme")?, REQUEST_ID.to_owned()).await?.ok_or("no row")?;
+    assert_eq!((found.request_id.as_str(), found.requester.as_str()), (REQUEST_ID, "alice"));
     assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
     let bound: Vec<String> = drain(&mut served.fake.statements)
         .into_iter()
@@ -552,7 +560,11 @@ async fn an_access_store_error_is_reduced_and_returns_the_permit() -> Result<(),
         Err(ApprovalError::Store(StoreError::Pg(PgError::Server { .. })))
     ));
     assert!(matches!(
-        (backend.pending)(scope, pending_input(), OPENED).await,
+        (backend.pending)(scope.clone(), pending_input(), OPENED).await,
+        Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert!(matches!(
+        (backend.read)(scope, REQUEST_ID.to_owned()).await,
         Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
     ));
     assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
@@ -577,6 +589,10 @@ async fn a_held_pool_is_busy_before_any_connection_and_serves_again_once_release
     ));
     assert!(matches!(
         (backend.pending)(scope.clone(), pending_input(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
+        (backend.read)(scope.clone(), REQUEST_ID.to_owned()).await,
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
     assert_eq!(drain(&mut served.fake.passwords).len(), 0);

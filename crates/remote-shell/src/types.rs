@@ -2,7 +2,7 @@ use crate::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use crate::approval_model::ApproverStanding;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
-use crate::request_model::{CreatedRequest, PendingPage};
+use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
 use crate::store_model::{ListFilter, Page, SessionRow};
 use agent_command::model::KeyClass;
 use core_api::types::SharedState;
@@ -60,6 +60,12 @@ pub type ApproveFuture = Pin<Box<dyn Future<Output = Result<Approval, ApprovalEr
 
 
 pub type PendingFuture = Pin<Box<dyn Future<Output = Result<PendingPage, RequestError>> + Send>>;
+
+
+pub type ReadFuture = Pin<Box<dyn Future<Output = Result<Option<RequestRow>, RequestError>> + Send>>;
+
+
+pub type ReadFn = Arc<dyn Fn(TenantScope, String) -> ReadFuture + Send + Sync>;
 
 
 pub type CreateFn = Arc<dyn Fn(TenantScope, NewAccess, Seconds) -> CreateFuture + Send + Sync>;
