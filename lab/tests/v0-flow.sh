@@ -25,7 +25,8 @@ readonly INSTALL_TIMEOUT=7200
 readonly BUILD_TIMEOUT=5400
 readonly POLL_ATTEMPTS=90
 readonly POLL_PAUSE_SECONDS=10
-readonly HOST_STAGE="${V0_HOST_STAGE:-/srv/t1059-stage}"
+HOST_STAGE="${V0_HOST_STAGE:-/srv/v0-stage-$("$TESTS_DIR/v0-stage-key.sh" "$REPO_DIR")}"
+readonly HOST_STAGE
 readonly LAB_NO_PROXY=172.29.0.0/16
 readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
 readonly DOWNLOAD_ROWS=(waf-go waf-crowdsec-deb)
@@ -230,7 +231,7 @@ issue_bundle() {
 
 copy_stage() {
     local limit="$COPY_TIMEOUT"
-    [[ -d "$HOST_STAGE" ]] || (cd "$REPO_DIR" && timeout "$BUILD_TIMEOUT" deploy/agent-linux/build.sh "$HOST_STAGE") >/dev/null
+    [[ -f "$HOST_STAGE/SHA256SUMS" ]] || (cd "$REPO_DIR" && timeout "$BUILD_TIMEOUT" deploy/agent-linux/build.sh "$HOST_STAGE") >/dev/null
     tar -C "$HOST_STAGE" -cf - . | timeout "$limit" ssh "${ssh_options[@]}" "ubuntu@$client_ip" 'sudo install -d -m 0755 /srv/ostyr-stage && sudo tar -C /srv/ostyr-stage -xpf -'
     tar -C "$REPO_DIR/deploy/agent-linux" -cf - install.sh | client_stdin 'sudo install -d -m 0755 /srv/ostyr-agent && sudo tar -C /srv/ostyr-agent -xpf -'
 }
