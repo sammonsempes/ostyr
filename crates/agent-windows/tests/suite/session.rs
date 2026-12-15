@@ -572,7 +572,7 @@ fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, List
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(pending()), &NO_HOOKS, None, config),
+                (Box::pin(pending()), &NO_HOOKS, None, config, None),
                 calls,
             ),
         )
@@ -715,7 +715,7 @@ fn a_service_stop_ends_a_held_confirmation_as_unconfirmed_through_the_production
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(pending()), &NO_HOOKS, None, config_with(held_change_then_stop)),
+                (Box::pin(pending()), &NO_HOOKS, None, config_with(held_change_then_stop), None),
                 (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
             ),
         )
@@ -757,7 +757,7 @@ fn start_with_spawn(spawn: SpawnFn) -> Result<Result<(), ServeError>, Box<dyn st
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session)),
+                (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session), None),
                 (applied_fake, active_fake, range_fake, spawn, keep_stage),
             ),
         )

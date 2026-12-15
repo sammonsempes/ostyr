@@ -41,6 +41,7 @@ pub mod split;
 pub mod stream;
 pub mod system;
 pub mod types;
+pub mod update_confirm;
 pub mod update_install;
 pub mod update_stage;
 pub mod update_swap;

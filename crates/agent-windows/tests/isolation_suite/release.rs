@@ -560,7 +560,7 @@ fn the_entry_point_hands_the_session_the_compiled_version_the_heartbeat_sends() 
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(std::future::pending()), &NO_HOOKS, None, config),
+                (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
                 (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
             ),
         )
@@ -603,7 +603,7 @@ fn the_start_audits_the_found_state_before_it_reports_running() -> TestResult {
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(std::future::pending()), &hooks, None, config),
+                (Box::pin(std::future::pending()), &hooks, None, config, None),
                 (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
             ),
         )
@@ -854,7 +854,7 @@ fn an_installed_update_ends_the_service_with_the_restart_error_through_the_produ
                 &made.spool,
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
-                (Box::pin(std::future::pending()), &NO_HOOKS, None, config),
+                (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
                 (applied_fake, listed_isolated, ranged, spawn_named, good_stage),
             ),
         )

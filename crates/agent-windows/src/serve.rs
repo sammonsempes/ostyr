@@ -419,11 +419,23 @@ pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, open
 
 /// `start_site_with` with the lock and audit opens injected.
 pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, tools: (&Openers, &SiteOpens)) -> Result<Started, StartError> {
+    start_site_locked(state_dir, spool, judge, tools, None)
+}
+
+
+/// `start_site_opening` with the agent lock already held (the service takes it in `prepare`, before its log); `None` takes it here.
+pub fn start_site_locked(
+    state_dir: &Path,
+    spool: &Path,
+    judge: EntriesJudge,
+    tools: (&Openers, &SiteOpens),
+    held: Option<File>,
+) -> Result<Started, StartError> {
     let (openers, opens) = tools;
     let file = settings_path(state_dir);
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
-    let lock = take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive)?;
+    let lock = held.map_or_else(|| take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive), Ok)?;
     let image = (opens.image)().map_err(StartError::Image)?;
     let observed = SharedObserved::default();
     let settings_only = EntryCheck {
@@ -653,7 +665,7 @@ pub async fn start(
         spool,
         max_rounds,
         (run_fn, pace, judge),
-        (interrupt, &NO_HOOKS, None, session),
+        (interrupt, &NO_HOOKS, None, session, None),
         keep_stage,
     )
     .await
@@ -812,7 +824,7 @@ pub async fn start_with(
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
-    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
     stage: StageHook,
 ) -> Result<(), ServeError> {
     start_with_isolation(
@@ -883,12 +895,18 @@ pub async fn start_with_isolation(
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
-    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
     calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
-    let (interrupt, hooks, lost, session) = wiring;
-    let started = Arc::new(start_site(state_dir, spool, judge)?);
+    let (interrupt, hooks, lost, session, held_lock) = wiring;
+    let started = Arc::new(start_site_locked(
+        state_dir,
+        spool,
+        judge,
+        (&platform_openers(), &CREATING_OPENS),
+        held_lock,
+    )?);
     let restart = Arc::new(Notify::new());
     let mut env = admin_env(&started, state_dir, spool, judge, Arc::clone(&restart));
     env.isolation.isolate = calls.0;
