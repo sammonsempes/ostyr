@@ -119,13 +119,14 @@ pub fn next_source(previous: SourceHealth, class: &'static str) -> SourceHealth 
 
 
 /// One fixed line per change of class; the answer is the class now logged.
-pub fn log_source(previous: &'static str, health: &SourceHealth) -> &'static str {
+pub fn log_source(previous: &'static str, health: &SourceHealth, bus: bool) -> &'static str {
     let class = health.class;
     if previous != class {
-        if class == SOURCE_OK {
-            info!("dhcp lease file read, heartbeat can resume");
-        } else {
-            warn!(class, "dhcp lease file not read");
+        match (class == SOURCE_OK, bus) {
+            (true, false) => info!("dhcp lease file read, heartbeat can resume"),
+            (true, true) => info!("dhcp event bus read, heartbeat can resume"),
+            (false, false) => warn!(class, "dhcp lease file not read"),
+            (false, true) => warn!(class, "dhcp event bus not read"),
         }
     }
     class
@@ -180,7 +181,7 @@ where
 
 
 /// Adopts the verdict of the finished round (PostgreSQL unreached when its history failed, whatever else answered) and the state of the lease file, logs the changes once, then touches when due.
-pub fn conclude_round(heartbeat: &mut Beat, record: &Mutex<RoundRecord>, source: SourceHealth, history_failed: bool) {
+pub fn conclude_round(heartbeat: &mut Beat, record: &Mutex<RoundRecord>, source: SourceHealth, (history_failed, bus): (bool, bool)) {
     let snapshot = *record.lock().unwrap_or_else(PoisonError::into_inner);
     let verdict = if history_failed {
         unreached_only(StoreName::Pg)
@@ -188,7 +189,7 @@ pub fn conclude_round(heartbeat: &mut Beat, record: &Mutex<RoundRecord>, source:
         round_verdict(&snapshot, heartbeat.verdict.verdict)
     };
     heartbeat.verdict = next_verdict(heartbeat.verdict, verdict);
-    heartbeat.logged = log_source(heartbeat.logged, &source);
+    heartbeat.logged = log_source(heartbeat.logged, &source, bus);
     heartbeat.source = source;
     touch_heartbeat(heartbeat);
 }
@@ -244,19 +245,31 @@ pub fn folded(path: &Path) -> Result<PathBuf, &'static str> {
 
 /// Every file the service reads or appends to, from one read of its settings and of `pg.yaml`: the directories of these are protected too.
 pub fn protected_files(settings_file: &Path, settings: &ServiceSettings, pg: &PgSettings) -> Result<Vec<PathBuf>, &'static str> {
-    [
-        settings_file,
-        &settings.pg_settings,
-        &settings.known_file,
-        &settings.audit_file,
-        &settings.lease_file,
-        &compacted_path(&settings.lease_file),
-        Path::new(&pg.password_file),
-        Path::new(&pg.ca_file),
-    ]
-    .into_iter()
-    .map(folded)
-    .collect()
+    let lease_files: Vec<PathBuf> = settings
+        .lease_file
+        .iter()
+        .flat_map(|lease| [lease.clone(), compacted_path(lease)])
+        .collect();
+    let bus_files: Vec<&Path> = settings
+        .nats
+        .iter()
+        .flat_map(|nats| {
+            [
+                Some(nats.sources_file.as_path()),
+                nats.ca_file.as_deref(),
+                nats.credentials_file.as_deref(),
+                nats.password_file.as_deref(),
+            ]
+        })
+        .flatten()
+        .collect();
+    [settings_file, &settings.pg_settings, &settings.known_file, &settings.audit_file]
+        .into_iter()
+        .chain(lease_files.iter().map(PathBuf::as_path))
+        .chain([Path::new(&pg.password_file), Path::new(&pg.ca_file)])
+        .chain(bus_files)
+        .map(folded)
+        .collect()
 }
 
 
