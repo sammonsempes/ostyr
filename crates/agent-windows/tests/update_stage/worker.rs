@@ -207,6 +207,20 @@ async fn reason_of(site: &Site, kind: &str, sequence: u64) -> Result<String, Box
 }
 
 
+async fn slot_freed(site: &Site) -> TestResult {
+    let mut polls = 0;
+    while site.env.update.slot.load(Ordering::SeqCst) && polls < POLLS {
+        tokio::time::sleep(POLL).await;
+        polls += 1;
+    }
+    assert!(
+        !site.env.update.slot.load(Ordering::SeqCst),
+        "hang guard: the update thread never freed the slot"
+    );
+    Ok(())
+}
+
+
 fn audit_text(site: &Site) -> String {
     read_or_empty(&site.log_path)
 }
@@ -239,12 +253,18 @@ async fn an_update_order_stages_on_its_own_thread_audits_twice_and_spools_one_ok
 #[tokio::test]
 async fn the_fetch_runs_on_the_runtime_handle_the_worker_captured_while_the_worker_keeps_serving() -> TestResult {
     let (content, order) = good_order()?;
+    let (release, gate) = channel::<()>();
+    let held = Mutex::new(gate);
     let site = site_fetching(
         |calls| {
             let counter = Arc::clone(calls);
             let bytes = content.clone();
             Box::new(move |runtime, sha256, size, directory| {
                 counter.fetch_add(1, Ordering::SeqCst);
+                held.lock()
+                    .map_err(|_poisoned| FetchError::Connect)?
+                    .recv_timeout(HOLD)
+                    .map_err(|_timeout| FetchError::Deadline)?;
                 runtime.block_on(async { tokio::time::sleep(TICK).await });
                 put(directory, sha256, &bytes).map_err(|_error| FetchError::Connect)?;
                 Ok(staged_of(sha256, size, directory))
@@ -256,6 +276,7 @@ async fn the_fetch_runs_on_the_runtime_handle_the_worker_captured_while_the_work
     hold(&site, &order, SEQUENCE)?;
     drain(&site, vec![update_order(SEQUENCE), ping_order(OTHER_SEQUENCE)]).await?;
     assert_eq!(reason_of(&site, "ping", OTHER_SEQUENCE).await?, "ok");
+    release.send(())?;
     assert_eq!(reason_of(&site, "update", SEQUENCE).await?, "ok");
     assert_eq!(site.calls.load(Ordering::SeqCst), 1);
     Ok(())
@@ -292,6 +313,7 @@ async fn a_second_order_is_busy_and_an_isolate_style_order_is_served_while_the_f
     assert!(line_for(&site, "update", SEQUENCE).is_none());
     release.send(())?;
     assert_eq!(reason_of(&site, "update", SEQUENCE).await?, "ok");
+    slot_freed(&site).await?;
     hold(&site, &order, THIRD_SEQUENCE)?;
     drain(&site, vec![update_order(THIRD_SEQUENCE)]).await?;
     assert_eq!(reason_of(&site, "update", THIRD_SEQUENCE).await?, WORD_BUSY);
