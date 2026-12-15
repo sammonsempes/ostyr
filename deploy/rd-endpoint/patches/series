@@ -15,3 +15,4 @@
 0015-no-latency-connect.patch libs/hbb_common
 0016-relay-setup-pool.patch .
 0017-handoff-reader.patch .
+0018-default-login-only.patch .

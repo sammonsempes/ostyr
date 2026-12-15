@@ -4,7 +4,7 @@
 # handoff by design) in a transient unit; the real hbbs and hbbr of the relay VM sit behind the real ostyr-rd-gate (allow_tokenless_viewer: true, tokens signed by a key of
 # this run). The handoff file is written by tests/rd-handoff-write.py following the RD3B-S4A text (three ASCII lines, created O_EXCL at 0600 then chowned) and the endpoint is
 # made to receive a relay request by the REAL hbbs through tests/fake-hbbs.py punch-flood (a stock viewer's PunchHoleRequest for the device id). <cases> is a subset of
-# "nofile consume session replay concurrent attacks rotate newer flood secrets root stock" (default all, and the single attacks symlink and owner, used by the mutant runs; the setup always runs and is idempotent). Counts of frames at the gate
+# "nofile consume session replay concurrent attacks rotate newer flood secrets root stock login" (default all, and the single attacks symlink and owner, used by the mutant runs; the setup always runs and is idempotent). Counts of frames at the gate
 # are SYN packets from the device to the gate port seen by tcpdump on the relay VM. The token, password, session id, peer id and uuid are never printed: they stay in shell
 # variables and in the VMs; every FAIL line makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
@@ -12,7 +12,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../../lab/lib.sh"
 
 readonly USAGE="usage: net-handoff.sh <task-id> <binary> <gate binary> <relay_token example> [<cases>]"
-readonly ALL_CASES="nofile consume session replay concurrent attacks rotate newer flood secrets root stock"
+readonly ALL_CASES="nofile consume session replay concurrent attacks rotate newer flood secrets root stock login"
 readonly SSH_TIMEOUT=300
 readonly FETCH_TIMEOUT=1500
 readonly RELAY_PORT=21117
@@ -34,6 +34,11 @@ readonly LOG_INTERVAL_SECONDS=61
 readonly FLOOD_COUNT=1000
 readonly CONTROL_PERSIST_SECONDS=10800
 readonly NO_HANDOFF_LOG="relay request with no handoff"
+readonly LOGIN_REFUSED_LOG="refused a login: not a plain remote session"
+readonly LOGIN_ACCEPTED_LOG="wakelock: "
+readonly LOGIN_KINDS="file-transfer view-camera terminal"
+readonly LOGIN_SETTLE_SECONDS=25
+readonly PLAIN_RELAY_UNIT="ostyr-plain-hbbr"
 readonly UUID_REGEX='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
 readonly GRAMMAR_VARIANTS="token-eq token-plus token-nul token-newline token-513 line1-31 line1-33 fourth-line crlf nonascii noeol upperhex oversize"
 readonly KEPT_VARIANTS="symlink fifo hardlink owner empty"
@@ -391,6 +396,65 @@ case_session() {
     vm viewer "sudo pkill -x rustdesk || true; sudo systemctl restart rustdesk; true"
 }
 
+refused_login_lines() {
+    vm device "sudo grep -r -h -c -F '$LOGIN_REFUSED_LOG' $DEVICE_LOGS 2>/dev/null | awk '{n += \$1} END {print n + 0}'"
+}
+
+accepted_logins() {
+    vm device "sudo grep -r -h -c -F '$LOGIN_ACCEPTED_LOG' $DEVICE_LOGS 2>/dev/null | awk '{n += \$1} END {print n + 0}'"
+}
+
+login_attempt() {
+    local kind="$1" which_password="$2" shown_password
+    [[ "$kind" == connect ]] || sleep "$LOG_INTERVAL_SECONDS"
+    clear_handoff
+    vm_script viewer "$CLIENT_RESTART"
+    issue_good
+    write_handoff good
+    shown_password="$password"
+    [[ "$which_password" == right ]] || shown_password="$(random_hex)"
+    vm viewer "sudo env DISPLAY=:99 rustdesk --$kind $device_id --password $shown_password >/tmp/rd-conn.log 2>&1 </dev/null; sleep $LOGIN_SETTLE_SECONDS; true"
+    vm viewer "sudo pkill -x rustdesk || true; sudo systemctl restart rustdesk; true"
+}
+
+plain_relay_start() {
+    vm relay "sudo systemctl stop ostyr-rd-gate; sudo systemctl stop $PLAIN_RELAY_UNIT 2>/dev/null; sudo systemctl reset-failed $PLAIN_RELAY_UNIT 2>/dev/null; \
+        sudo systemd-run --unit=$PLAIN_RELAY_UNIT --uid=rustdesk --property=WorkingDirectory=/var/lib/rustdesk -p RuntimeMaxSec=7200 /opt/ostyr/rustdesk/hbbr -k _ -p $RELAY_PORT >/dev/null 2>&1; sleep 3; true"
+}
+
+plain_relay_stop() {
+    vm relay "sudo systemctl stop $PLAIN_RELAY_UNIT 2>/dev/null; sudo systemctl restart ostyr-rd-gate; sleep 3; true"
+}
+
+case_login() {
+    local kind refused accepted
+    say "== login: only the default remote session proceeds; file transfer, camera and terminal are refused before the password check"
+    say "the gate refuses these viewers itself (conn_type); it is replaced by a plain hbbr on $RELAY_PORT so that the endpoint's own refusal is what is measured"
+    plain_relay_start
+    refused="$(refused_login_lines)"
+    accepted="$(accepted_logins)"
+    login_attempt connect wrong
+    check "control: a default session with the wrong password is refused by the password check, not by P8 (P8 lines $refused then $(refused_login_lines), accepted $accepted then $(accepted_logins))" \
+        test "$(refused_login_lines)" = "$refused" -a "$(accepted_logins)" = "$accepted"
+    for kind in $LOGIN_KINDS; do
+        refused="$(refused_login_lines)"
+        accepted="$(accepted_logins)"
+        login_attempt "$kind" right
+        check "$kind with the right password: refused with the fixed P8 line (count $refused then $(refused_login_lines))" test "$(refused_login_lines)" -gt "$refused"
+        check "$kind with the right password: not accepted (accepted logins $accepted then $(accepted_logins))" test "$(accepted_logins)" = "$accepted"
+        refused="$(refused_login_lines)"
+        login_attempt "$kind" wrong
+        check "$kind with a wrong password: still the P8 line, so the refusal comes before the password check (count $refused then $(refused_login_lines))" \
+            test "$(refused_login_lines)" -gt "$refused"
+    done
+    refused="$(refused_login_lines)"
+    accepted="$(accepted_logins)"
+    login_attempt connect right
+    check "positive control: the default remote session with the right password is accepted (accepted logins $accepted then $(accepted_logins))" test "$(accepted_logins)" -gt "$accepted"
+    check "positive control: the default remote session adds no P8 line (count $refused then $(refused_login_lines))" test "$(refused_login_lines)" = "$refused"
+    plain_relay_stop
+}
+
 case_rotate() {
     say "== rotate: an unused password is replaced after $UNUSED_PASSWORD_SECONDS s"
     clear_handoff
@@ -508,6 +572,7 @@ for case_name in $cases; do
     secrets) case_secrets ;;
     root) case_root ;;
     stock) case_stock ;;
+    login) case_login ;;
     *) die "unknown case $case_name" ;;
     esac
 done
