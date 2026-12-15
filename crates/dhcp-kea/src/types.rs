@@ -1,7 +1,13 @@
 use crate::error::HistoryError;
 use crate::history::LookupResult;
 use crate::row::Converted;
+use crate::serve::KnownDevices;
+use crate::sources::Allowlist;
+use core_config::reload::ReloadEngine;
 use core_pg::scope::TenantScope;
+use siem_ingest::error::NatsError;
+use siem_ingest::model::{SessionTarget, Wiring};
+use siem_ingest::settings::IngestSettings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -56,3 +62,15 @@ pub type ReloadSpawn = core_config::types::SpawnFn;
 
 #[cfg(not(unix))]
 pub type ReloadSpawn = ();
+
+
+/// An address and the number of leading bits that make the network.
+pub type Prefix = (std::net::IpAddr, u8);
+
+
+/// Builds the bus link of the `nats` mode: production passes siem-ingest's lazily opened session, a test a stand-in.
+pub type LinkFn = fn(Arc<ReloadEngine<IngestSettings>>, SessionTarget) -> Result<Wiring, NatsError>;
+
+
+/// The tenant, its known devices, the allowlist snapshot the checks used and the clock (Unix seconds) of one commit.
+pub type Commit<'a> = (&'a TenantScope, &'a KnownDevices, &'a Allowlist, i64);

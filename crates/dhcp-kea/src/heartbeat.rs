@@ -244,19 +244,19 @@ pub fn folded(path: &Path) -> Result<PathBuf, &'static str> {
 
 /// Every file the service reads or appends to, from one read of its settings and of `pg.yaml`: the directories of these are protected too.
 pub fn protected_files(settings_file: &Path, settings: &ServiceSettings, pg: &PgSettings) -> Result<Vec<PathBuf>, &'static str> {
-    [
-        settings_file,
-        &settings.pg_settings,
-        &settings.known_file,
-        &settings.audit_file,
-        &settings.lease_file,
-        &compacted_path(&settings.lease_file),
-        Path::new(&pg.password_file),
-        Path::new(&pg.ca_file),
-    ]
-    .into_iter()
-    .map(folded)
-    .collect()
+    let lease_files: Vec<PathBuf> = settings
+        .lease_file
+        .iter()
+        .flat_map(|lease| [lease.clone(), compacted_path(lease)])
+        .collect();
+    let bus_files: Vec<&Path> = settings.nats.iter().map(|nats| nats.sources_file.as_path()).collect();
+    [settings_file, &settings.pg_settings, &settings.known_file, &settings.audit_file]
+        .into_iter()
+        .chain(lease_files.iter().map(PathBuf::as_path))
+        .chain([Path::new(&pg.password_file), Path::new(&pg.ca_file)])
+        .chain(bus_files)
+        .map(folded)
+        .collect()
 }
 
 

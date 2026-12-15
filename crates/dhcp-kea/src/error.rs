@@ -94,6 +94,10 @@ pub enum RoundError {
     Pg(#[from] core_pg::error::PgError),
     #[error("the already-alerted lookup failed, the batch is retried next round")]
     LookupFailed,
+    #[error("the event bus: {0}")]
+    Nats(core_config::types::BoxError),
+    #[error("the event bus call panicked")]
+    NatsPanic,
 }
 
 

@@ -17,6 +17,7 @@ core-pg = { version = "0.0.0", path = "../core-pg" }
 ecs-normalise = { version = "0.0.0", path = "../ecs-normalise" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["sync", "rt", "macros", "time", "signal"] }
@@ -27,6 +28,10 @@ utoipa = { version = "5", features = ["axum_extras"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.4.6"
+
+[target.'cfg(unix)'.dev-dependencies]
+agent-linux = { version = "0.1.0", path = "../agent-linux" }
+event-gateway = { version = "0.0.0", path = "../event-gateway" }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

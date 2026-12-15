@@ -473,7 +473,8 @@ fn settings_in(root: &Path) -> ServiceSettings {
     ServiceSettings {
         tenant: "acme".to_owned(),
         pg_settings: root.join("pg/pg.yaml"),
-        lease_file: root.join("lease/leases.csv"),
+        lease_file: Some(root.join("lease/leases.csv")),
+        nats: None,
         known_file: root.join("known/known.txt"),
         audit_file: root.join("audit/audit.log"),
         heartbeat_file: None,
@@ -983,7 +984,14 @@ async fn serve_rounds(
     let pg = load_pg_settings(&current_config(&engine).pg_settings)?;
     let scope = tenant_scope("acme")?;
     let limits = Limits::default();
-    Ok(serve(rounds, (&engine, &known_engine), (&pg, &scope, &limits), (wait, never()), &mut sources).await?)
+    Ok(serve(
+        rounds,
+        (&engine, &known_engine),
+        (&pg, &scope, &limits),
+        (wait, never()),
+        (&mut sources, None),
+    )
+    .await?)
 }
 
 
