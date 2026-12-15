@@ -115,8 +115,8 @@ printf '{"version":2,"accounts":[],"credentials":[]}\n' >"$OUT_DIR/state/account
 chmod 0600 "$OUT_DIR/state/accounts.json"
 mkdir -p "$OUT_DIR/playbooks-state"
 touch "$OUT_DIR/playbooks-state/.keep"
-mkdir -p "$OUT_DIR/gateway-state/commands"
-touch "$OUT_DIR/gateway-state/commands/.keep"
+mkdir -p "$OUT_DIR/gateway-state"
+touch "$OUT_DIR/gateway-state/.keep"
 mkdir -p "$OUT_DIR/relay-state"
 touch "$OUT_DIR/relay-state/.keep"
 for state_dir in siem-state metrics-state metric-alerts-state certs-state passkey-state; do
