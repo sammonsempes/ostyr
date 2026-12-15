@@ -1,6 +1,7 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
+use crate::desktop_unit::announce_desktop;
 use crate::dispatch::{
     admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
 };
@@ -248,6 +249,7 @@ pub async fn run_linux_with(
     let paths = source_paths(&file, &agent, spawn);
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
+    announce_desktop(run_update_command, &paths.spool, &paths.lock).await?;
     spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
     let source = async {
         run_source(&shared, &paths, line_limit(&agent), max_polls, pause)

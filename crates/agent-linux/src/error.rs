@@ -214,3 +214,14 @@ pub enum SessionError {
     #[error("the session lookup command failed: {0}")]
     Command(#[from] SensorError),
 }
+
+
+#[derive(Debug, Error)]
+pub enum DesktopUnitError {
+    #[error("the endpoint unit state is not in the expected form")]
+    Unreadable,
+    #[error("the remote desktop endpoint is not active: {0}")]
+    NotActive(&'static str),
+    #[error("the endpoint unit lookup failed: {0}")]
+    Command(#[from] SensorError),
+}
