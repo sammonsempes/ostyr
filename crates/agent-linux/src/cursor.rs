@@ -41,6 +41,17 @@ pub fn open_state_dir(cursor_file: &Path) -> Result<StateDir, SourceError> {
     let refuse = |reason| SourceError::StateDir(cursor_file.to_path_buf(), reason);
     let parent = cursor_file.parent().ok_or_else(|| refuse(StateDirReason::NoDirectory))?;
     let directory = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    open_judged_directory(directory, refuse)
+}
+
+
+/// The state directory itself, named by its own path, opened and judged like `open_state_dir`.
+pub fn open_state_directory(directory: &Path) -> Result<StateDir, SourceError> {
+    open_judged_directory(directory, |reason| SourceError::StateDir(directory.to_path_buf(), reason))
+}
+
+
+fn open_judged_directory(directory: &Path, refuse: impl Fn(StateDirReason) -> SourceError) -> Result<StateDir, SourceError> {
     let handle = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

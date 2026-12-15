@@ -171,7 +171,7 @@ pub enum FimError {
 
 #[derive(Debug, Error)]
 pub enum ServeError {
-    #[error("usage: ostyr-agent-linux <config.yaml>")]
+    #[error("usage: ostyr-agent-linux <config.yaml> | ostyr-agent-linux rollback-check <absolute state directory> start|timer")]
     Usage,
     #[error(transparent)]
     Run(#[from] SourceError),

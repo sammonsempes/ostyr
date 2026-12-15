@@ -35,7 +35,10 @@ fn a_built_runtime_reaches_the_service_entry() -> Result<(), Box<dyn std::error:
     let mut err = Vec::new();
     let code = run_service(Vec::new(), real_build, &mut out, &mut err);
     assert_eq!(code, ExitCode::FAILURE);
-    assert_eq!(String::from_utf8(err)?, "ostyr-agent-linux: usage: ostyr-agent-linux <config.yaml>\n");
+    assert_eq!(
+        String::from_utf8(err)?,
+        "ostyr-agent-linux: usage: ostyr-agent-linux <config.yaml> | ostyr-agent-linux rollback-check <absolute state directory> start|timer\n"
+    );
     assert!(!String::from_utf8(out)?.contains("workers"));
     Ok(())
 }

@@ -450,6 +450,10 @@ pub type RenameFn = fn(&StateDir, &str, &StateDir, &str) -> std::io::Result<()>;
 pub type FlushDirFn = fn(&StateDir) -> std::io::Result<()>;
 
 
+/// Runs the one `systemctl kill` of the `rollback-check` mode under its deadline; tests inject a double.
+pub type CheckRunFn = Box<dyn Fn(CommandSpec, Duration) -> UpdateFuture + Send + Sync>;
+
+
 /// Rewrites the update environment `run_linux_with` built; production passes the identity.
 pub type StageHookFn = Box<dyn FnOnce(crate::update_stage::StageEnv) -> crate::update_stage::StageEnv>;
 
