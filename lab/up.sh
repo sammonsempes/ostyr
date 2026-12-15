@@ -160,7 +160,7 @@ run_tofu "$task_id" apply -input=false -auto-approve -no-color -state="$lab_stat
 
 flock -u 9
 
-if [[ "$egress" == "proxy" ]]; then proxy_start "$task_id" "192.168.$subnet_octet.1" 9>&- 8>&-; fi
+if [[ "$egress" == "proxy" ]]; then proxy_start "$task_id" "192.168.$subnet_octet.1" "$LAB_DIR/profiles/$profile.egress" 9>&- 8>&-; fi
 
 vms="$(run_tofu "$task_id" output -raw -state="$lab_state/lab.tfstate" vms)"
 printf '%s\n' "$vms" >"$lab_state/vms.txt"
