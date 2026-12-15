@@ -22,6 +22,9 @@ mod kernel_drops;
 mod listen;
 #[path = "../support/logging.rs"]
 mod logging;
+#[cfg(unix)]
+#[path = "../support/loopback.rs"]
+mod loopback;
 mod parse;
 mod process;
 mod redfish_events;

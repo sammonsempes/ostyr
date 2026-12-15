@@ -1,4 +1,5 @@
 use crate::logging;
+use crate::loopback;
 use crate::serve_types::{Locked, TestResult};
 use core_audit::log::{append, open_file_log};
 use core_config::heartbeat::{HeartbeatError, MAX_HEARTBEAT_PATH_BYTES};
@@ -464,7 +465,7 @@ fn a_stale_heartbeat_is_removed_and_a_link_to_a_protected_file_never_takes_it_al
 
 struct Fixture {
     dir: TempDir,
-    port: u16,
+    ip: String,
 }
 
 
@@ -482,13 +483,17 @@ impl Drop for StopOnDrop {
 
 
 fn fixture(extra: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
-    let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-    let made = Fixture { dir: tempdir()?, port };
+    let dir = tempdir()?;
+    let made = Fixture {
+        ip: loopback::unique_ip(dir.path()),
+        dir,
+    };
+    let ip = &made.ip;
     let base = made.dir.path().display();
     fs::create_dir(made.dir.path().join("spool"))?;
     fs::create_dir(made.dir.path().join("agent"))?;
     let text = format!(
-        "listen: \"127.0.0.1:{port}\"\ntenant: acme\naudit_file: {base}/audit.log\nspool_dir: {base}/spool\nagent_spool_file: {base}/agent/agent.spool\n{extra}"
+        "listen: \"{ip}:0\"\ntenant: acme\naudit_file: {base}/audit.log\nspool_dir: {base}/spool\nagent_spool_file: {base}/agent/agent.spool\n{extra}"
     );
     fs::write(made.dir.path().join("settings.yaml"), text)?;
     Ok(made)
@@ -595,7 +600,7 @@ fn the_service_touches_only_after_the_first_healthy_tick_even_under_a_flood() ->
             .recv_timeout(SIGNAL_DEADLINE)
             .is_ok());
         assert!(!beat_path.exists(), "no touch before the first tick, the stale file is removed at start");
-        let target = format!("127.0.0.1:{}", service.port);
+        let target = format!("{}:{}", service.ip, loopback::bound_port(&service.ip)?);
         let sender = UdpSocket::bind("127.0.0.1:0")?;
         let stop_flag = Arc::clone(&flooding);
         let junk = scope.spawn(move || {
