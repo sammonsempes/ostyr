@@ -1,4 +1,4 @@
-use crate::probe::{FetchCaps, HttpRequest, HttpResponse, MAX_RESPONSE_BYTES};
+use crate::probe::{FetchCaps, HttpRequest, HttpResponse, Presented, MAX_RESPONSE_BYTES};
 use crate::target::probe_socket;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::HOST;
@@ -251,14 +251,15 @@ fn read_response(
 }
 
 
-/// The real `Handshake`: a `HEAD /` to the checked socket whose body is never read; only the leaf certificate is returned.
+/// The real `Handshake`: a `HEAD /` to the checked socket whose body is never read; only the leaf certificate is returned, with whether it verified against `roots` and the server name.
 pub fn tls_handshake(
     socket: SocketAddr,
     server_name: &str,
     left: Duration,
     certificates: usize,
     certificate_bytes: usize,
-) -> io::Result<Vec<Vec<u8>>> {
+    roots: &[Vec<u8>],
+) -> io::Result<Presented> {
     let target = Target {
         socket,
         host: server_name,
@@ -272,8 +273,11 @@ pub fn tls_handshake(
         certificate_bytes,
         location_bytes: 0,
     };
-    let Exchange { response, .. } = exchange(&target, Method::HEAD, left, &[])?;
-    leaf(&response, caps)
+    let Exchange { response, verified } = exchange(&target, Method::HEAD, left, roots)?;
+    Ok(Presented {
+        chain: leaf(&response, caps)?,
+        verified: verified == Some(true),
+    })
 }
 
 

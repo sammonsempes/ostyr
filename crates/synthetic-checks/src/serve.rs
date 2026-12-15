@@ -17,8 +17,8 @@ use crate::round::{new_runner, reload_checks, run_round, RoundContext, RoundRepo
 use crate::samples::{probed_of, record, sample_rows, send_round, Probed, SampleTotals};
 use crate::target::guard_address_nat64;
 use crate::types::{
-    Clock, Connect, EarlyReload, Handshake, InventoryStore, Leaves, Ping, ReloadGuard, ReloadSpawn, Remembered, Resolve, RootedFetch, SendBatches,
-    Sleep, StartRead, StopSource, WallNanos,
+    Clock, Connect, EarlyReload, InventoryStore, Leaves, Ping, ReloadGuard, ReloadSpawn, Remembered, Resolve, RootedFetch, RootedHandshake,
+    SendBatches, Sleep, StartRead, StopSource, WallNanos,
 };
 use alerts::error::StoreError;
 use alerts::model::Alert;
@@ -166,7 +166,7 @@ pub struct ProbeTools<'a> {
     pub fetch: &'a RootedFetch<'a>,
     pub connect: &'a Connect<'a>,
     pub ping: &'a Ping<'a>,
-    pub handshake: &'a Handshake<'a>,
+    pub handshake: &'a RootedHandshake<'a>,
     pub clock: &'a Clock<'a>,
     pub wall_nanos: &'a WallNanos<'a>,
     pub send: &'a SendBatches<'a>,
@@ -441,7 +441,8 @@ pub fn run_probe(check: &Check, live: &LiveConfig, tools: &ProbeTools) -> Result
         }
         CheckKind::Tls => {
             let reached = endpoint(check, live, tools)?;
-            tls_probe(reached.address, reached.port, &reached.name, &limits, tools.handshake, tools.clock)
+            let handshake = |socket, name: &str, left, certs, bytes| (tools.handshake)(socket, name, left, certs, bytes, &live.roots);
+            tls_probe(reached.address, reached.port, &reached.name, &limits, &handshake, tools.clock)
         }
         CheckKind::Icmp => icmp_probe(icmp_address(check, live, tools)?, &limits, tools.ping, tools.clock),
     }
@@ -456,7 +457,9 @@ pub fn probe_check(check: &Check, live: &LiveConfig, tools: &ProbeTools, refusal
         Ok(done) => {
             note_refusal(refusals, check, false);
             note_leaf(leaves, check, &done);
-            if !done.succeeded {
+            if done.certificate_verified == Some(false) {
+                info!(check_name, "certificate not verified");
+            } else if !done.succeeded {
                 info!(check_name, "probe did not succeed");
             }
             done.succeeded

@@ -1,4 +1,4 @@
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::crypto::ring::default_provider;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -69,13 +69,24 @@ pub fn self_signed() -> Result<Pki, Box<dyn Error>> {
 
 
 pub fn ca_signed() -> Result<Pki, Box<dyn Error>> {
+    ca_signed_for(&[HOST], None)
+}
+
+
+/// A lab-CA leaf for the given names (an IP literal becomes an IP SAN), valid from 1 January of the first year to 1 January of the last when given.
+pub fn ca_signed_for(names: &[&str], years: Option<(i32, i32)>) -> Result<Pki, Box<dyn Error>> {
     let mut ca_params = CertificateParams::new(Vec::new())?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate()?;
     let ca = ca_params.self_signed(&ca_key)?;
     let issuer = Issuer::new(ca_params, ca_key);
     let leaf_key = KeyPair::generate()?;
-    let leaf = CertificateParams::new(vec![HOST.to_owned()])?.signed_by(&leaf_key, &issuer)?;
+    let mut leaf_params = CertificateParams::new(names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>())?;
+    if let Some((first_year, last_year)) = years {
+        leaf_params.not_before = date_time_ymd(first_year, 1, 1);
+        leaf_params.not_after = date_time_ymd(last_year, 1, 1);
+    }
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer)?;
     Ok(Pki {
         config: server_config(leaf.der().clone(), leaf_key.serialize_der())?,
         leaf_der: leaf.der().to_vec(),

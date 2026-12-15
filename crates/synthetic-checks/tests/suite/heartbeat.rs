@@ -27,7 +27,7 @@ use synthetic_checks::heartbeat::{
 };
 use synthetic_checks::load::load_checks;
 use synthetic_checks::model::CheckFile;
-use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse};
+use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, Presented};
 use synthetic_checks::round::new_runner;
 use synthetic_checks::samples::{SampleReport, SampleTotals, SendFailure};
 use synthetic_checks::serve::{
@@ -200,9 +200,12 @@ fn with_tools<Output>(fake: &Doubles, clock_seconds: &AtomicU64, send: &SendBatc
         }
     };
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
         clear();
-        Ok(fake.chain.clone())
+        Ok(Presented {
+            chain: fake.chain.clone(),
+            verified: true,
+        })
     };
     let clock = || Duration::from_secs(clock_seconds.load(Ordering::SeqCst));
     body(&ProbeTools {
