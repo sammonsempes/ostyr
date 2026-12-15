@@ -1,5 +1,7 @@
 pub mod active_session;
 pub mod active_session_judge;
+pub mod code_dialog;
+pub mod code_dialog_native;
 pub mod console;
 pub mod deadline;
 pub mod descriptor;

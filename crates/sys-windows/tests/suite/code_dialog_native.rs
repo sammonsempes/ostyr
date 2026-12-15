@@ -1,0 +1,156 @@
+use crate::types::TestResult;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+use sys_windows::code_dialog_native::ask_code;
+use sys_windows::types::{Answer, CodeDialogError};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDlgItem, PostMessageW, SetDlgItemTextW, WM_CLOSE, WM_COMMAND};
+
+
+const CODE: &str = "123456";
+
+
+const OK_COMMAND: usize = 1;
+
+
+const OK_ID: i32 = 1;
+
+
+const CANCEL_COMMAND: usize = 2;
+
+
+const EDIT_ID: i32 = 101;
+
+
+const FIND_ATTEMPTS: u32 = 200;
+
+
+const POLL_MILLIS: u64 = 50;
+
+
+const ANSWER_SECONDS: u64 = 60;
+
+
+const OVERLONG_UNITS: usize = 200;
+
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+
+fn show(title: &str) -> Receiver<Result<Answer, CodeDialogError>> {
+    let (sender, receiver) = channel();
+    let owned = title.to_string();
+    std::thread::spawn(move || {
+        let answer = ask_code(&owned, "Type the code 123456 to accept", CODE);
+        sender.send(answer).is_err().then(|| tracing::debug!("the test stopped listening"));
+    });
+    receiver
+}
+
+
+fn controls_exist(window: HWND) -> bool {
+    // SAFETY: `window` was just returned by `FindWindowW`; a window that is gone makes the call fail, never read memory.
+    let edit = unsafe { GetDlgItem(Some(window), EDIT_ID) };
+    // SAFETY: as above.
+    let button = unsafe { GetDlgItem(Some(window), OK_ID) };
+    edit.is_ok() && button.is_ok()
+}
+
+
+fn find(title: &str, receiver: &Receiver<Result<Answer, CodeDialogError>>) -> Result<HWND, Box<dyn std::error::Error>> {
+    let name = wide(title);
+    (0..FIND_ATTEMPTS)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
+            // SAFETY: `name` is a live NUL-terminated UTF-16 string for the call.
+            unsafe { FindWindowW(PCWSTR::null(), PCWSTR(name.as_ptr())) }
+                .ok()
+                .filter(|window| controls_exist(*window))
+        })
+        .ok_or_else(|| format!("the dialog never appeared: {:?}", receiver.try_recv()).into())
+}
+
+
+fn type_text(window: HWND, text: &str) -> TestResult {
+    let value = wide(text);
+    // SAFETY: `window` is the dialog found by title and `value` is a live NUL-terminated UTF-16 string for the call.
+    unsafe { SetDlgItemTextW(window, EDIT_ID, PCWSTR(value.as_ptr())) }.map_err(|error| error.message())?;
+    Ok(())
+}
+
+
+fn command(window: HWND, id: usize) -> TestResult {
+    // SAFETY: `window` is the dialog found by title; the message carries no pointer.
+    unsafe { PostMessageW(Some(window), WM_COMMAND, WPARAM(id), LPARAM(0)) }.map_err(|error| error.message())?;
+    Ok(())
+}
+
+
+fn answer(receiver: &Receiver<Result<Answer, CodeDialogError>>) -> Result<Answer, Box<dyn std::error::Error>> {
+    Ok(receiver.recv_timeout(Duration::from_secs(ANSWER_SECONDS))??)
+}
+
+
+fn run(title: &str, typed: Option<&str>, id: usize) -> Result<Answer, Box<dyn std::error::Error>> {
+    let unique = format!("{title} {}", std::process::id());
+    let receiver = show(&unique);
+    let window = find(&unique, &receiver)?;
+    typed.map_or(Ok(()), |text| type_text(window, text))?;
+    command(window, id)?;
+    answer(&receiver)
+}
+
+
+#[test]
+fn the_code_and_ok_match() -> TestResult {
+    assert_eq!(run("code-match", Some(CODE), OK_COMMAND)?, Answer::Match);
+    Ok(())
+}
+
+
+#[test]
+fn ok_alone_is_a_mismatch() -> TestResult {
+    assert_eq!(run("code-ok-alone", None, OK_COMMAND)?, Answer::Mismatch);
+    Ok(())
+}
+
+
+#[test]
+fn a_wrong_code_a_prefix_and_a_longer_text_are_mismatches() -> TestResult {
+    assert_eq!(run("code-wrong", Some("123457"), OK_COMMAND)?, Answer::Mismatch);
+    assert_eq!(run("code-prefix", Some("12345"), OK_COMMAND)?, Answer::Mismatch);
+    assert_eq!(run("code-longer", Some("1234567"), OK_COMMAND)?, Answer::Mismatch);
+    let overlong = format!("{CODE}{}", "0".repeat(OVERLONG_UNITS));
+    assert_eq!(run("code-overlong", Some(&overlong), OK_COMMAND)?, Answer::Mismatch);
+    Ok(())
+}
+
+
+#[test]
+fn cancel_gives_cancel_even_with_the_code_typed() -> TestResult {
+    assert_eq!(run("code-cancel", Some(CODE), CANCEL_COMMAND)?, Answer::Cancel);
+    Ok(())
+}
+
+
+#[test]
+fn closing_the_window_is_a_cancel() -> TestResult {
+    let unique = format!("code-close {}", std::process::id());
+    let receiver = show(&unique);
+    let window = find(&unique, &receiver)?;
+    // SAFETY: `window` is the dialog found by title; the message carries no pointer.
+    unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|error| error.message())?;
+    assert_eq!(answer(&receiver)?, Answer::Cancel);
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_code_and_a_bad_text_are_refused_before_any_window() -> TestResult {
+    assert!(matches!(ask_code("t", "x", "12345"), Err(CodeDialogError::BadCode)));
+    assert!(matches!(ask_code("t", "x\0y", CODE), Err(CodeDialogError::EmbeddedNul { .. })));
+    Ok(())
+}
