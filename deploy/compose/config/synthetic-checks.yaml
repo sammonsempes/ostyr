@@ -1,0 +1,19 @@
+scope:
+  - 172.29.63.12/32
+  - 172.29.65.10/32
+ca_file: /run/secrets/pg_ca
+checks:
+  - name: platform-health
+    kind: http
+    target: "https://platform:8443/health"
+    interval_seconds: 30
+    timeout_seconds: 5
+    consecutive_failures: 6
+    locations: [compose]
+  - name: relay-tcp
+    kind: tcp
+    target: "relay:7443"
+    interval_seconds: 30
+    timeout_seconds: 5
+    consecutive_failures: 3
+    locations: [compose]

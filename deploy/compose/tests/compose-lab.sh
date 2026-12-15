@@ -218,7 +218,7 @@ expect "the platform root filesystem is read-only" test "$(remote "sudo docker i
 expect "the platform drops every capability" test "$(remote "sudo docker inspect --format '{{.HostConfig.CapDrop}}' $platform_container")" = "[ALL]"
 expect "the platform has no-new-privileges" test "$(remote "sudo docker inspect --format '{{.HostConfig.SecurityOpt}}' $platform_container")" = "[no-new-privileges:true]"
 expect "no secret value is in the platform environment" absent remote "sudo docker inspect --format '{{.Config.Env}}' $platform_container | grep -i -e password -e BEGIN"
-expect "only the WAF 8443, 9443 and 9445, the relay and the loopback break-glass 18443 and 19443 are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445 18443 19443"
+expect "only the WAF 8443, 9443, 9445 and 9446, the relay and the loopback break-glass 18443 and 19443 are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445 9446 18443 19443"
 project_listing="$(remote "find compose -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\\n' | sort | xargs")"
 host_listing="$(find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\n' | sort | xargs)"
 expect "the lab project directory holds only the committed files plus the generated secrets" test "$project_listing" = "$host_listing"

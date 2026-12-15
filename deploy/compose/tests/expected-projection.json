@@ -27,6 +27,7 @@
       "ipam": {
         "config": [
           {
+            "ip_range": "172.29.65.128/25",
             "subnet": "172.29.65.0/24"
           }
         ]
@@ -98,6 +99,17 @@
         ]
       },
       "name": "ostyr_waf_passkey"
+    },
+    "waf_status": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.76.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_status"
     },
     "waf_web": {
       "internal": true,
@@ -177,6 +189,14 @@
     "clickhouse_server_key": {
       "file": "secrets/clickhouse_server.key",
       "name": "ostyr_clickhouse_server_key"
+    },
+    "clickhouse_statuspage_password": {
+      "file": "secrets/clickhouse_statuspage_password",
+      "name": "ostyr_clickhouse_statuspage_password"
+    },
+    "clickhouse_synthetic_password": {
+      "file": "secrets/clickhouse_synthetic_password",
+      "name": "ostyr_clickhouse_synthetic_password"
     },
     "clickhouse_users": {
       "file": "secrets/clickhouse_users",
@@ -293,6 +313,14 @@
     "playbooks_pg_password": {
       "file": "secrets/playbooks_pg_password",
       "name": "ostyr_playbooks_pg_password"
+    },
+    "statuspage_pg_password": {
+      "file": "secrets/statuspage_pg_password",
+      "name": "ostyr_statuspage_pg_password"
+    },
+    "synthetic_pg_password": {
+      "file": "secrets/synthetic_pg_password",
+      "name": "ostyr_synthetic_pg_password"
     },
     "zitadel_db": {
       "file": "secrets/zitadel_db.yaml",
@@ -1549,7 +1577,9 @@
       },
       "image": "ostyr-platform:local",
       "networks": {
-        "default": {},
+        "default": {
+          "ipv4_address": "172.29.63.12"
+        },
         "waf_api": {
           "ipv4_address": "172.29.71.11"
         },
@@ -1852,7 +1882,9 @@
       },
       "image": "ostyr-platform:local",
       "networks": {
-        "relay_edge": {},
+        "relay_edge": {
+          "ipv4_address": "172.29.65.10"
+        },
         "relay_net": {
           "ipv4_address": "172.29.64.12"
         }
@@ -1985,6 +2017,194 @@
         }
       ]
     },
+    "statuspage": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-status-page",
+        "/etc/ostyr/status-page-server.yaml"
+      ],
+      "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
+        "clickhouse": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "platform": {
+          "condition": "service_started",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "10m0s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/statuspage",
+          "600"
+        ],
+        "timeout": "5s"
+      },
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": {},
+        "waf_status": {
+          "ipv4_address": "172.29.76.11"
+        }
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "statuspage_pg_password",
+          "target": "/run/secrets/statuspage_pg_password"
+        },
+        {
+          "source": "clickhouse_statuspage_password",
+          "target": "/run/secrets/clickhouse_statuspage_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "45s",
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=61180,gid=61180,mode=0700,size=64k"
+      ],
+      "user": "61180:61180",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "statusstate",
+          "target": "/var/lib/ostyr-status-page",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "synthetic": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-synthetic",
+        "/etc/ostyr/synthetic.yaml"
+      ],
+      "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
+        "clickhouse": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "platform": {
+          "condition": "service_started",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "relay": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "12h3m10s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/synthetic",
+          "1100"
+        ],
+        "timeout": "5s"
+      },
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": {},
+        "relay_edge": {}
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "synthetic_pg_password",
+          "target": "/run/secrets/synthetic_pg_password"
+        },
+        {
+          "source": "clickhouse_synthetic_password",
+          "target": "/run/secrets/clickhouse_synthetic_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "1m10s",
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=61181,gid=61181,mode=0700,size=64k"
+      ],
+      "user": "61181:61181",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "syntheticstate",
+          "target": "/var/lib/ostyr-synthetic",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "waf": {
       "cap_drop": [
         "ALL"
@@ -2042,6 +2262,9 @@
         "waf_passkey": {
           "ipv4_address": "172.29.73.10"
         },
+        "waf_status": {
+          "ipv4_address": "172.29.76.10"
+        },
         "waf_web": {
           "ipv4_address": "172.29.72.10"
         }
@@ -2067,6 +2290,13 @@
           "protocol": "tcp",
           "published": "9445",
           "target": 9445
+        },
+        {
+          "host_ip": "0.0.0.0",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "9446",
+          "target": 9446
         }
       ],
       "pull_policy": "never",
@@ -2756,6 +2986,12 @@
     },
     "state": {
       "name": "ostyr_state"
+    },
+    "statusstate": {
+      "name": "ostyr_statusstate"
+    },
+    "syntheticstate": {
+      "name": "ostyr_syntheticstate"
     },
     "wafadmin": {
       "name": "ostyr_wafadmin"
