@@ -143,6 +143,7 @@ for run in "${BUILD_RUNS[@]}"; do
     build_one "$run"
 done
 check_no_survivors "both builds done"
+check_toolchain_packages "after the builds"
 check_no_egress
 remove_egress_table
 [[ "${digests[0]}" == "${digests[1]}" ]] || die "the two builds differ: ${digests[0]} and ${digests[1]}"

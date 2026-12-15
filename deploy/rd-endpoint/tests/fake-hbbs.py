@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Usage: python3 -I fake-hbbs.py spoof <device-ip> <device-port> <uuid-mismatch|punch-hole> [<viewer-ip>]
        python3 -I fake-hbbs.py flood <device-ip> <device-port> <count> <viewer-ip>
-       python3 -I fake-hbbs.py serve <a|b|c|d|e|f|g|h|i|j> <viewer-ip> <relay-ip> <device-ip> <seconds>
+       python3 -I fake-hbbs.py serve <a|b|c|d|e|f|g|h|i|j|k> <viewer-ip> <relay-ip> <device-ip> <seconds>
        python3 -I fake-hbbs.py punch-flood <hbbs-ip> <device-id> <hbbs-key> <count>
 
 spoof: sends ONE crafted RendezvousMessage datagram from this host (the viewer VM, never hbbs) to the device's registration socket.
@@ -10,7 +10,8 @@ punch-flood: sends <count> PunchHoleRequest messages, one TCP connection each, f
 serve: stands in for hbbs on UDP and TCP 21116 of the relay VM (the real hbbs stopped) for at most <seconds>: acknowledges RegisterPeer (request_pk) and
 RegisterPk (OK), then sends ONE crafted message to the device (the source address <device-ip> only: the viewer VM registers too) after its first RegisterPk, and prints the top-level field numbers of every message the device
 sends back, never a value. Cases: a PunchHole (asymmetric, no udp port, no offer), b PunchHole with a v6 address, c PunchHole with an offer that does not
-parse, d FetchLocalAddr, e PunchHole offering the viewer as relay, f RequestRelay naming the viewer as relay, g RequestRelay naming the relay VM, h and i FetchLocalAddr offering the viewer as relay, j the same PunchHole as a (the harness stops hbbr first, so the relay connection fails).
+parse, d FetchLocalAddr, e PunchHole offering the viewer as relay, f RequestRelay naming the viewer as relay, g RequestRelay naming the relay VM, h and i FetchLocalAddr offering the viewer as relay, j the same PunchHole as a (the harness stops hbbr first, so the relay connection fails),
+k answers the device's FIRST RegisterPk with 100 RegisterPkResponse UUID_MISMATCH datagrams (a hbbs that asks for an id change, 100 times) and every later RegisterPk with OK.
 The field numbers come from rendezvous.proto of the hbb_common gitlink: RendezvousMessage register_peer = 6, register_peer_response = 7, punch_hole = 9,
 fetch_local_addr = 12, local_addr = 13, register_pk = 15, register_pk_response = 16, request_relay = 18, relay_response = 19; PunchHole socket_addr = 1,
 relay_server = 2, nat_type = 3 (ASYMMETRIC = 1), udp_port = 4, force_relay = 5, socket_addr_v6 = 7, webrtc_sdp_offer = 10; FetchLocalAddr socket_addr = 1,
@@ -34,6 +35,7 @@ LINGER_SECONDS = 25
 MAX_DATAGRAM = 65535
 POLL_SECONDS = 1
 MAX_TCP_CLIENTS = 16
+MISMATCH_BURST = 100
 MAX_FRAME = 65536
 MAX_ONE_BYTE_FRAME = 64
 CONNECT_SECONDS = 5
@@ -190,9 +192,16 @@ def answer_udp(udp, state, case, viewer, relay, device):
     fields = top_level_fields(data)
     if fields == [6]:
         udp.sendto(field_bytes(7, field_varint(2, 1)), peer)
+    elif fields == [15] and case == "k" and not state["sent"] and peer[0] == device:
+        for _ in range(MISMATCH_BURST):
+            udp.sendto(uuid_mismatch()[0], peer)
+        state["sent"] = True
+        state["end"] = time.monotonic() + LINGER_SECONDS
+        sys.stdout.write(f"sent {case}: {MISMATCH_BURST} UUID_MISMATCH datagrams\n")
+        sys.stdout.flush()
     elif fields == [15]:
         udp.sendto(field_bytes(16, b""), peer)
-        if not state["sent"] and peer[0] == device:
+        if case != "k" and not state["sent"] and peer[0] == device:
             payload = served_message(case, viewer, relay)
             udp.sendto(payload, peer)
             state["sent"] = True
@@ -274,7 +283,7 @@ def main(argv):
         return flood(argv)
     if len(argv) == 6 and argv[1] == "punch-flood":
         return punch_flood(argv)
-    if len(argv) == 7 and argv[1] == "serve" and argv[2] in "abcdefghij" and len(argv[2]) == 1 and 0 < int(argv[6]) <= MAX_SECONDS:
+    if len(argv) == 7 and argv[1] == "serve" and argv[2] in "abcdefghijk" and len(argv[2]) == 1 and 0 < int(argv[6]) <= MAX_SECONDS:
         return serve(argv[2], argv[3], argv[4], argv[5], int(argv[6]))
     sys.stderr.write(USAGE + "\n")
     return 2

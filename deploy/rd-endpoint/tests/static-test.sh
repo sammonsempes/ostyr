@@ -21,6 +21,7 @@ readonly REQUIRED=(
     'readonly BUILD_RUNS=(1 2)'
     'check_series'
     'check_toolchain_packages "before the builds"'
+    'check_toolchain_packages "after the builds"'
     'is at $installed, the pin is $version'
     'git -C "$dir/$patch_dir" apply --check "$patch_copy"'
     'git -C "$dir/$patch_dir" apply "$patch_copy"'
@@ -272,7 +273,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 10 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 12 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch 0019-no-telegram-egress.patch 0020-keep-peer-id.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -535,6 +536,98 @@ login_patch_mutants() {
     ! login_patch_ok "$scratch/login-mutant.patch"
 }
 report login_patch_mutants
+TELEGRAM_PATCH="$ENDPOINT_DIR/patches/0019-no-telegram-egress.patch"
+telegram_patch_table() {
+    printf '%s\n' \
+        '+    let _ = (text, bot);' \
+        '+    bail!("the Telegram 2FA message is not sent")' \
+        '+    let _ = bot_token;' \
+        '+    let resp: String = bail!("the Telegram bot is not reachable");'
+}
+telegram_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(telegram_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    for row in "${rows[@]}"; do
+        [[ "$(grep -cxF -- "$row" "$1")" -eq 1 ]] || return 1
+    done
+    grep -qF -- 'api.telegram.org' <(grep '^-' "$1") && ! grep -qE '^\+.*(post_request|api.telegram|spawn|format!)' "$1"
+}
+report telegram_patch_ok "$TELEGRAM_PATCH"
+telegram_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(telegram_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vxF -- "$row" "$TELEGRAM_PATCH" >"$scratch/telegram-mutant.patch"
+        ! telegram_patch_ok "$scratch/telegram-mutant.patch" || return 1
+    done
+    { cat "$TELEGRAM_PATCH"; echo '+    crate::post_request(url, String::new(), "").await?;'; } >"$scratch/telegram-mutant.patch"
+    ! telegram_patch_ok "$scratch/telegram-mutant.patch"
+}
+report telegram_patch_mutants
+KEEP_ID_PATCH="$ENDPOINT_DIR/patches/0020-keep-peer-id.patch"
+keep_id_patch_table() {
+    printf '%s\n' \
+        '+        hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "refused an id change asked by hbbs, the id is kept");' \
+        '+        Config::set_key_confirmed(false);' \
+        '+        let _ = socket;' \
+        '+        Ok(())'
+}
+keep_id_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(keep_id_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    for row in "${rows[@]}"; do
+        [[ "$(grep -cxF -- "$row" "$1")" -eq 1 ]] || return 1
+    done
+    grep -qF -- 'Config::update_id();' <(grep '^-' "$1") && grep -qF -- 'self.register_pk(socket)' <(grep '^-' "$1") && ! grep -qE '^\+.*(update_id|register_pk|self\.host)' "$1"
+}
+report keep_id_patch_ok "$KEEP_ID_PATCH"
+keep_id_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(keep_id_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vxF -- "$row" "$KEEP_ID_PATCH" >"$scratch/keep-mutant.patch"
+        ! keep_id_patch_ok "$scratch/keep-mutant.patch" || return 1
+    done
+    { cat "$KEEP_ID_PATCH"; echo '+        Config::update_id();'; } >"$scratch/keep-mutant.patch"
+    ! keep_id_patch_ok "$scratch/keep-mutant.patch" || return 1
+    { cat "$KEEP_ID_PATCH"; echo '+        self.register_pk(socket).await'; } >"$scratch/keep-mutant.patch"
+    ! keep_id_patch_ok "$scratch/keep-mutant.patch"
+}
+report keep_id_patch_mutants
+VM_SCRIPT="$REPO_DIR/lab/rd-build-vm.sh"
+apt_timers_masked() {
+    grep -qF -- 'sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service' "$1" &&
+        grep -qF -- 'is not masked' "$1" && [[ "$(grep -c '^    stop_unattended_upgrades$' "$1")" -eq 1 ]] &&
+        [[ "$(grep -n '^    stop_unattended_upgrades$' "$1" | cut -d: -f1)" -lt "$(grep -n 'apt-get update' "$1" | head -n 1 | cut -d: -f1)" ]]
+}
+report apt_timers_masked "$VM_SCRIPT"
+apt_timers_masked_mutants() {
+    grep -vF -- 'apt-daily-upgrade.timer unattended-upgrades.service' "$VM_SCRIPT" >"$scratch/vm-mutant.sh"
+    ! apt_timers_masked "$scratch/vm-mutant.sh" || return 1
+    grep -vF -- 'is not masked' "$VM_SCRIPT" >"$scratch/vm-mutant.sh"
+    ! apt_timers_masked "$scratch/vm-mutant.sh" || return 1
+    grep -v '^    stop_unattended_upgrades$' "$VM_SCRIPT" >"$scratch/vm-mutant.sh"
+    ! apt_timers_masked "$scratch/vm-mutant.sh"
+}
+report apt_timers_masked_mutants
+toolchain_pins_libc() {
+    grep -q '^    "libc6-dev 2.39-0ubuntu8.13 pool/main/g/glibc/libc6-dev_.*_amd64.deb [0-9a-f]\{64\}"$' "$1" &&
+        grep -q '^    "linux-libc-dev 6.8.0-155.155 pool/main/l/linux/linux-libc-dev_.*_amd64.deb [0-9a-f]\{64\}"$' "$1"
+}
+report toolchain_pins_libc "$REPO_DIR/lab/rd-build-pins.env"
+toolchain_pins_libc_mutants() {
+    grep -v '^    "libc6-dev ' "$REPO_DIR/lab/rd-build-pins.env" >"$scratch/pins-mutant.env"
+    ! toolchain_pins_libc "$scratch/pins-mutant.env" || return 1
+    grep -v '^    "linux-libc-dev ' "$REPO_DIR/lab/rd-build-pins.env" >"$scratch/pins-mutant.env"
+    ! toolchain_pins_libc "$scratch/pins-mutant.env"
+}
+report toolchain_pins_libc_mutants
 survivor_check_runs() {
     run_survivor_check "$1" '' || return 1
     ! run_survivor_check "$1" '123 sleep' && grep -q 'rdbuild process 123 sleep survives' "$scratch/survivor.err"

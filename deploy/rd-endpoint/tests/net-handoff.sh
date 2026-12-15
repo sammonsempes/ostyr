@@ -4,7 +4,7 @@
 # handoff by design) in a transient unit; the real hbbs and hbbr of the relay VM sit behind the real ostyr-rd-gate (allow_tokenless_viewer: true, tokens signed by a key of
 # this run). The handoff file is written by tests/rd-handoff-write.py following the RD3B-S4A text (three ASCII lines, created O_EXCL at 0600 then chowned) and the endpoint is
 # made to receive a relay request by the REAL hbbs through tests/fake-hbbs.py punch-flood (a stock viewer's PunchHoleRequest for the device id). <cases> is a subset of
-# "nofile consume session replay concurrent attacks rotate newer flood secrets root stock login" (default all, and the single attacks symlink and owner, used by the mutant runs; the setup always runs and is idempotent). Counts of frames at the gate
+# "nofile consume session replay concurrent attacks rotate newer flood secrets root stock login twofa idkeep" (default all, and the single attacks symlink and owner, used by the mutant runs; the setup always runs and is idempotent). Counts of frames at the gate
 # are SYN packets from the device to the gate port seen by tcpdump on the relay VM. The token, password, session id, peer id and uuid are never printed: they stay in shell
 # variables and in the VMs; every FAIL line makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
@@ -12,7 +12,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../../lab/lib.sh"
 
 readonly USAGE="usage: net-handoff.sh <task-id> <binary> <gate binary> <relay_token example> [<cases>]"
-readonly ALL_CASES="nofile consume session replay concurrent attacks rotate newer flood secrets root stock login"
+readonly ALL_CASES="nofile consume session replay concurrent attacks rotate newer flood secrets root stock login twofa idkeep"
 readonly SSH_TIMEOUT=300
 readonly FETCH_TIMEOUT=1500
 readonly RELAY_PORT=21117
@@ -37,6 +37,14 @@ readonly NO_HANDOFF_LOG="relay request with no handoff"
 readonly LOGIN_REFUSED_LOG="refused a login: not a plain remote session"
 readonly LOGIN_ACCEPTED_LOG="wakelock: "
 readonly LOGIN_KINDS="file-transfer view-camera terminal"
+readonly COUNT_TABLE="ostyrcount"
+readonly COUNT_SLICE="ostyrcount.slice"
+readonly TWOFA_REACHED_LOG="Failed to send 2fa code to telegram bot: the Telegram 2FA message is not sent"
+readonly ID_KEPT_LOG="refused an id change asked by hbbs, the id is kept"
+readonly FAKE_HBBS_SECONDS=150
+readonly FAKE_ATTEMPTS=60
+readonly FAKE_DELAY_SECONDS=3
+readonly MISMATCH_REGISTRATIONS_MAX=8
 readonly LOGIN_SETTLE_SECONDS=25
 readonly PLAIN_RELAY_UNIT="ostyr-plain-hbbr"
 readonly UUID_REGEX='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
@@ -188,9 +196,9 @@ sudo chown -R \$(stat -c %u $home) $home/.config"
 }
 
 start_server() {
-    local run_as="$1"
+    local run_as="$1" slice="${2:-}"
     vm device "sudo systemctl stop ostyr-rd-server 2>/dev/null; sudo systemctl reset-failed ostyr-rd-server 2>/dev/null; \
-        sudo systemd-run --unit=ostyr-rd-server --collect -p RuntimeMaxSec=14400 $run_as -E HOME=\$(getent passwd ${run_as##*=} | cut -d: -f6) -E DISPLAY=:99 \
+        sudo systemd-run --unit=ostyr-rd-server --collect -p RuntimeMaxSec=14400 ${slice:+--slice=$slice} $run_as -E HOME=\$(getent passwd ${run_as##*=} | cut -d: -f6) -E DISPLAY=:99 \
         /usr/share/rustdesk/rustdesk --server >/dev/null 2>&1; sleep $REGISTRATION_SECONDS"
 }
 
@@ -455,6 +463,90 @@ case_login() {
     plain_relay_stop
 }
 
+count_rules() {
+    cat <<RULES
+table inet $COUNT_TABLE {
+    chain out {
+        type filter hook output priority 0; policy accept;
+        socket cgroupv2 level 1 "$COUNT_SLICE" ip daddr $relay_address counter accept comment "relay"
+        socket cgroupv2 level 1 "$COUNT_SLICE" meta l4proto { tcp, udp } th dport 53 counter accept comment "dns_53"
+        socket cgroupv2 level 1 "$COUNT_SLICE" counter accept comment "other"
+    }
+}
+RULES
+}
+
+count_value() {
+    vm device "sudo nft list chain inet $COUNT_TABLE out" | awk -v name="$1" '
+        { if (match($0, /packets [0-9]+/)) { packets = substr($0, RSTART + 8, RLENGTH - 8) }
+          if (match($0, "comment \"" name "\"")) { print packets } }'
+}
+
+device_log_lines() {
+    vm device "sudo grep -r -h -c -F '$1' $DEVICE_LOGS 2>/dev/null | awk '{n += \$1} END {print n + 0}'"
+}
+
+two_factor_options() {
+    vm device "sudo python3 -I /tmp/rd-2fa-values.py | sudo tee -a /home/ubuntu/.config/rustdesk/RustDesk2.toml >/dev/null; sudo chown ubuntu /home/ubuntu/.config/rustdesk/RustDesk2.toml"
+}
+
+case_twofa() {
+    local dns_before other_before relay_before reached_before
+    say "== twofa: a correct password with 2fa and bot set sends nothing to Telegram (no DNS, no packet outside hbbs and the relay)"
+    plain_relay_start
+    copy_to device "$here/rd-2fa-values.py"
+    vm device "sudo systemctl stop ostyr-rd-server; sudo systemctl start $COUNT_SLICE; sudo nft delete table inet $COUNT_TABLE 2>/dev/null; true"
+    count_rules >"$work/count.nft"
+    copy_to device "$work/count.nft"
+    vm device "sudo nft -f /tmp/count.nft"
+    write_device_config /home/ubuntu "$relay_key_text"
+    two_factor_options
+    start_server --uid=ubuntu "$COUNT_SLICE"
+    start_fake_cm
+    check "positive control: the registration traffic is counted ($(count_value relay) packets to the relay)" test "$(count_value relay)" -gt 0
+    dns_before="$(count_value dns_53)"
+    other_before="$(count_value other)"
+    relay_before="$(count_value relay)"
+    reached_before="$(device_log_lines "$TWOFA_REACHED_LOG")"
+    login_attempt connect right
+    check "the login ran against the relay (packets $relay_before then $(count_value relay))" test "$(count_value relay)" -gt "$relay_before"
+    check "the 2fa path was reached with valid values: the fixed refusal is logged (lines $reached_before then $(device_log_lines "$TWOFA_REACHED_LOG"))" \
+        test "$(device_log_lines "$TWOFA_REACHED_LOG")" -gt "$reached_before"
+    check "no DNS query after the correct password (dns_53 $dns_before then $(count_value dns_53))" test "$(count_value dns_53)" = "$dns_before"
+    check "no packet outside hbbs and the relay (other $other_before then $(count_value other))" test "$(count_value other)" = "$other_before"
+    write_device_config /home/ubuntu "$relay_key_text"
+    vm device "sudo systemctl stop ostyr-rd-server; sudo nft delete table inet $COUNT_TABLE 2>/dev/null; true"
+    start_server --uid=ubuntu
+    start_fake_cm
+    plain_relay_stop
+}
+
+fake_output_done() { vm relay "sudo grep -q '^done' /tmp/fake-k.out"; }
+
+registrations_after_burst() {
+    vm relay "sudo awk '/^sent k/ {seen = 1; next} seen && /^udp recv fields \\[15\\]/ {n++} END {print n + 0}' /tmp/fake-k.out"
+}
+
+case_idkeep() {
+    local id_before attempt
+    say "== idkeep: 100 forged UUID_MISMATCH answers from the hbbs address change no id and trigger at most $MISMATCH_REGISTRATIONS_MAX registrations in the window"
+    id_before="$(vm device "timeout 30 rustdesk --get-id")"
+    copy_to relay "$here/fake-hbbs.py"
+    vm relay "sudo systemctl stop rustdesk-hbbs; sudo rm -f /tmp/fake-k.out; \
+        sudo -b timeout $FAKE_HBBS_SECONDS python3 -I /tmp/fake-hbbs.py serve k ${address[viewer]} $relay_address $device_address 100 >/tmp/fake-k.out 2>&1 </dev/null; sleep 2"
+    start_server --uid=ubuntu
+    for ((attempt = 0; attempt < FAKE_ATTEMPTS; attempt++)); do
+        if fake_output_done; then break; fi
+        sleep "$FAKE_DELAY_SECONDS"
+    done
+    check "the fake hbbs sent the 100 forged answers" vm relay "sudo grep -q '^sent k: 100 UUID_MISMATCH' /tmp/fake-k.out"
+    check "the id is unchanged after the forged answers" test "$(vm device "timeout 30 rustdesk --get-id")" = "$id_before"
+    check "at most $MISMATCH_REGISTRATIONS_MAX RegisterPk after the burst, not one per answer (count $(registrations_after_burst))" \
+        test "$(registrations_after_burst)" -le "$MISMATCH_REGISTRATIONS_MAX"
+    check "the fixed refusal line is logged ($(device_log_lines "$ID_KEPT_LOG") lines)" test "$(device_log_lines "$ID_KEPT_LOG")" -ge 1
+    vm relay "sudo systemctl start rustdesk-hbbs; true"
+}
+
 case_rotate() {
     say "== rotate: an unused password is replaced after $UNUSED_PASSWORD_SECONDS s"
     clear_handoff
@@ -573,6 +665,8 @@ for case_name in $cases; do
     root) case_root ;;
     stock) case_stock ;;
     login) case_login ;;
+    twofa) case_twofa ;;
+    idkeep) case_idkeep ;;
     *) die "unknown case $case_name" ;;
     esac
 done
