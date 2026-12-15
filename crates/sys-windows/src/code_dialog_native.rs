@@ -1,9 +1,14 @@
 #![cfg(windows)]
-use crate::code_dialog::{answer_from_result, build_template, check_code, command_result, DOUBLE_UNITS, EDIT_CAPTURE_UNITS, ID_EDIT, ID_OK};
+use crate::code_dialog::{
+    answer_from_result, build_template, check_code, check_deadline, command_result, DOUBLE_UNITS, EDIT_CAPTURE_UNITS, ID_EDIT, ID_OK, RESULT_TIMEOUT,
+    TIMER_ID,
+};
 use crate::service_plan::win32_code;
 use crate::types::{Answer, CodeDialogError};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{DialogBoxIndirectParamW, EndDialog, GetDlgItemTextW, DLGTEMPLATE, WM_COMMAND, WM_INITDIALOG};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DialogBoxIndirectParamW, EndDialog, GetDlgItemTextW, KillTimer, SetTimer, DLGTEMPLATE, WM_COMMAND, WM_INITDIALOG, WM_TIMER,
+};
 
 
 const DIALOG_FAILED: isize = -1;
@@ -35,10 +40,26 @@ fn read_edit(window: HWND, buffer: &mut [u16; EDIT_CAPTURE_UNITS]) -> usize {
 
 
 fn end_dialog(window: HWND, result: isize) {
+    // SAFETY: `window` is the dialog the procedure was called for; a timer that was never set only makes the call fail.
+    if let Err(error) = unsafe { KillTimer(Some(window), TIMER_ID) } {
+        tracing::debug!(code = error.code().0, "killing the code dialog timer failed");
+    }
     // SAFETY: `window` is the dialog the procedure was called for, still alive while its own message is handled.
     let ended = unsafe { EndDialog(window, result) };
     if let Err(error) = ended {
         tracing::debug!(code = error.code().0, "ending the code dialog failed");
+    }
+}
+
+
+fn start_timer(window: HWND, parameter: LPARAM) {
+    let started = u32::try_from(parameter.0).map_or(0, |millis| {
+        // SAFETY: `window` is the dialog being initialised; the timer sends `WM_TIMER` to its procedure and needs no callback.
+        unsafe { SetTimer(Some(window), TIMER_ID, millis, None) }
+    });
+    if started == 0 {
+        tracing::debug!("the code dialog timer could not be set, ending the dialog unanswered");
+        end_dialog(window, RESULT_TIMEOUT);
     }
 }
 
@@ -49,9 +70,16 @@ fn command_id(wparam: WPARAM) -> u16 {
 }
 
 
-extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, _parameter: LPARAM) -> isize {
+extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, parameter: LPARAM) -> isize {
     match message {
-        WM_INITDIALOG => HANDLED,
+        WM_INITDIALOG => {
+            start_timer(window, parameter);
+            HANDLED
+        }
+        WM_TIMER if wparam.0 == TIMER_ID => {
+            end_dialog(window, RESULT_TIMEOUT);
+            HANDLED
+        }
         WM_COMMAND => {
             let command = command_id(wparam);
             let mut buffer: [u16; EDIT_CAPTURE_UNITS] = [0; EDIT_CAPTURE_UNITS];
@@ -67,13 +95,22 @@ extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 
-/// Shows a topmost modal dialog with `text`, an edit and OK and Cancel; Match only when OK is pressed with exactly `code` typed.
-pub fn ask_code(title: &str, text: &str, code: &str) -> Result<Answer, CodeDialogError> {
+/// Shows a topmost modal dialog with an edit and OK and Cancel: Match only for OK with exactly `code` typed, `Timeout` after `deadline_seconds` (1 to 100).
+pub fn ask_code(title: &str, text: &str, code: &str, deadline_seconds: u32) -> Result<Answer, CodeDialogError> {
+    let millis = check_deadline(deadline_seconds)?;
     let expected = check_code(code)?;
     let words = build_template(title, text)?;
     let aligned = aligned_words(&words);
     // SAFETY: `aligned` is a live DWORD-aligned `DLGTEMPLATE` image for the whole modal call and the procedure is a plain function that keeps no state.
-    let result = unsafe { DialogBoxIndirectParamW(None, aligned.as_ptr().cast::<DLGTEMPLATE>(), None, Some(dialog_procedure), LPARAM(0)) };
+    let result = unsafe {
+        DialogBoxIndirectParamW(
+            None,
+            aligned.as_ptr().cast::<DLGTEMPLATE>(),
+            None,
+            Some(dialog_procedure),
+            LPARAM(millis as isize),
+        )
+    };
     if result == DIALOG_FAILED {
         let failure = win32_code(windows::core::Error::from_thread().code().0.cast_unsigned());
         tracing::debug!(failure, "the code dialog could not be shown");

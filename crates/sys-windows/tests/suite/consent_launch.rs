@@ -98,12 +98,23 @@ fn launched(requester: &str, wait: u32) -> Result<Option<ConsentOutcome>, Box<dy
 }
 
 
-fn kill_code_path(child: u32) -> PathBuf {
-    std::env::temp_dir().join(format!("ostyr-consent-kill-{}-{child}.code", std::process::id()))
+const DEADLINE_MARKER: &str = "deadline";
+
+
+const FAILED_WAIT_MARKER: &str = "failed-wait";
+
+
+fn kill_code_prefix(marker: &str) -> String {
+    format!("ostyr-consent-kill-{marker}-{}-", std::process::id())
 }
 
 
-fn watch_exit_code(child: u32) -> Result<(), u32> {
+fn kill_code_path(marker: &str, child: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("{}{child}.code", kill_code_prefix(marker)))
+}
+
+
+fn watch_exit_code(marker: &'static str, child: u32) -> Result<(), u32> {
     // SAFETY: opening by id with the two rights the watcher needs.
     let opened = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, child) }.map_err(|_| OPEN_FAILED)?;
     // SAFETY: the handle was just opened and nothing else owns it.
@@ -120,7 +131,7 @@ fn watch_exit_code(child: u32) -> Result<(), u32> {
             } else {
                 "unread".to_string()
             };
-            std::fs::write(kill_code_path(child), text)
+            std::fs::write(kill_code_path(marker, child), text)
         })
         .map(|_| ())
         .map_err(|_| OPEN_FAILED)
@@ -160,8 +171,18 @@ fn inheritable_event() -> Result<OwnedHandle, Box<dyn std::error::Error>> {
 }
 
 
-fn watched_kill_code() -> Result<String, Box<dyn std::error::Error>> {
-    let prefix = format!("ostyr-consent-kill-{}-", std::process::id());
+fn watch_deadline_code(child: u32) -> Result<(), u32> {
+    watch_exit_code(DEADLINE_MARKER, child)
+}
+
+
+fn watch_failed_wait_code(child: u32) -> Result<(), u32> {
+    watch_exit_code(FAILED_WAIT_MARKER, child)
+}
+
+
+fn watched_kill_code(marker: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let prefix = kill_code_prefix(marker);
     let found = (0..POLL_ATTEMPTS).find_map(|_| {
         std::thread::sleep(Duration::from_millis(POLL_MILLIS));
         std::fs::read_dir(std::env::temp_dir()).ok().and_then(|entries| {
@@ -205,11 +226,11 @@ fn a_helper_past_the_deadline_is_deadline_and_killed_with_the_fixed_code() -> Te
             "sleep",
             MINUTES,
             SHORT_WAIT_MILLIS,
-            watch_exit_code,
+            watch_deadline_code,
             no_wait_fault,
         )?;
         assert_eq!(outcome, ConsentOutcome::Deadline);
-        let killed: u32 = watched_kill_code()?.parse()?;
+        let killed: u32 = watched_kill_code(DEADLINE_MARKER)?.parse()?;
         assert!(![GRANT, REFUSE].contains(&killed), "killed with {killed}");
         assert_eq!(killed, CONSENT_KILL_CODE);
     }
@@ -319,7 +340,7 @@ fn a_failed_wait_leaves_no_helper_alive() -> TestResult {
             "sleep",
             MINUTES,
             WAIT_MILLIS,
-            watch_exit_code,
+            watch_failed_wait_code,
             wait_always_fails,
         );
         assert!(
@@ -332,7 +353,7 @@ fn a_failed_wait_leaves_no_helper_alive() -> TestResult {
             ),
             "{refused:?}"
         );
-        let killed: u32 = watched_kill_code()?.parse()?;
+        let killed: u32 = watched_kill_code(FAILED_WAIT_MARKER)?.parse()?;
         assert_eq!(killed, CONSENT_KILL_CODE);
     }
     Ok(())

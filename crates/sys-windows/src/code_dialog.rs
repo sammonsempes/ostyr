@@ -1,3 +1,4 @@
+use crate::consent_plan::CONSENT_WAIT_SECONDS;
 use crate::types::{Answer, CodeDialogError};
 
 
@@ -29,6 +30,15 @@ pub const RESULT_CANCEL: isize = 2;
 
 
 pub const RESULT_MISMATCH: isize = 1;
+
+
+pub const RESULT_TIMEOUT: isize = 3;
+
+
+pub const MILLIS_PER_SECOND: u32 = 1_000;
+
+
+pub const TIMER_ID: usize = 1;
 
 
 pub const RESULT_DIGITS_BASE: isize = 10;
@@ -153,6 +163,17 @@ pub fn check_code(code: &str) -> Result<isize, CodeDialogError> {
 }
 
 
+/// The dialog deadline in milliseconds: 1 to `CONSENT_WAIT_SECONDS` seconds, else a named error before any window.
+pub fn check_deadline(seconds: u32) -> Result<u32, CodeDialogError> {
+    (1..=CONSENT_WAIT_SECONDS)
+        .contains(&seconds)
+        .then(|| seconds * MILLIS_PER_SECOND)
+        .ok_or(CodeDialogError::BadDeadline {
+            max_seconds: CONSENT_WAIT_SECONDS,
+        })
+}
+
+
 /// One text of the dialog as UTF-16 without a terminator: no NUL inside and at most `max` units.
 pub fn check_text(what: &'static str, text: &str, max: usize) -> Result<Vec<u16>, CodeDialogError> {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -196,6 +217,7 @@ pub fn answer_from_result(result: isize, expected: isize) -> Answer {
     match result {
         RESULT_CANCEL => Answer::Cancel,
         RESULT_MISMATCH => Answer::Mismatch,
+        RESULT_TIMEOUT => Answer::Timeout,
         _ if in_range && typed == expected => Answer::Match,
         _ if in_range => Answer::Mismatch,
         _ => Answer::Other,
