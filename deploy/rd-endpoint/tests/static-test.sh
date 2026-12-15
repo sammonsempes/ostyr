@@ -273,7 +273,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 12 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch 0019-no-telegram-egress.patch 0020-keep-peer-id.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 14 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch 0019-no-telegram-egress.patch 0020-keep-peer-id.patch 0021-no-cm.patch 0022-no-tray.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -542,7 +542,7 @@ telegram_patch_table() {
         '+    let _ = (text, bot);' \
         '+    bail!("the Telegram 2FA message is not sent")' \
         '+    let _ = bot_token;' \
-        '+    let resp: String = bail!("the Telegram bot is not reachable");'
+        '+    bail!("the Telegram bot is not reachable")'
 }
 telegram_patch_ok() {
     local row
@@ -600,6 +600,51 @@ keep_id_patch_mutants() {
     ! keep_id_patch_ok "$scratch/keep-mutant.patch"
 }
 report keep_id_patch_mutants
+NO_CM_PATCH="$ENDPOINT_DIR/patches/0021-no-cm.patch"
+no_cm_patch_table() {
+    printf '%s\n' \
+        '+        drop(self.start_cm_ipc_para.take());'
+}
+no_cm_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(no_cm_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    for row in "${rows[@]}"; do
+        [[ "$(grep -cxF -- "$row" "$1")" -eq 1 ]] || return 1
+    done
+    grep -qF -- 'start_ipc(p.rx_to_cm, p.tx_from_cm)' <(grep '^-' "$1") && grep -qF -- '"--tray"' <(grep '^-' "$1") &&
+        ! grep -qE '^\+[^+].*(start_ipc|run_me|run_as_user|spawn|connect|send|--cm)' "$1"
+}
+report no_cm_patch_ok "$NO_CM_PATCH"
+no_cm_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(no_cm_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vxF -- "$row" "$NO_CM_PATCH" >"$scratch/no-cm-mutant.patch"
+        ! no_cm_patch_ok "$scratch/no-cm-mutant.patch" || return 1
+    done
+    { cat "$NO_CM_PATCH"; echo '+        tokio::spawn(start_ipc(rx, tx));'; } >"$scratch/no-cm-mutant.patch"
+    ! no_cm_patch_ok "$scratch/no-cm-mutant.patch"
+}
+report no_cm_patch_mutants
+NO_TRAY_PATCH="$ENDPOINT_DIR/patches/0022-no-tray.patch"
+no_tray_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -cxF -- '                 hbb_common::allow_err!(crate::platform::check_autostart_config());' "$1")" -eq 1 ]] || return 1
+    grep -qF -- 'run_me(vec!["--tray"])' <(grep '^-' "$1") && grep -qF -- '.arg("-f")' <(grep '^-' "$1") && ! grep -q '^+[^+]' "$1"
+}
+report no_tray_patch_ok "$NO_TRAY_PATCH"
+no_tray_patch_mutants() {
+    grep -vxF -- '-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));' "$NO_TRAY_PATCH" >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch" || return 1
+    grep -vxF -- '-                    .arg("-f")' "$NO_TRAY_PATCH" >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch" || return 1
+    { cat "$NO_TRAY_PATCH"; echo '+                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));'; } >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch"
+}
+report no_tray_patch_mutants
 VM_SCRIPT="$REPO_DIR/lab/rd-build-vm.sh"
 apt_timers_masked() {
     grep -qF -- 'sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service' "$1" &&
