@@ -3,16 +3,18 @@ use crate::harness::{init_logging, long_tempdir};
 use crate::pki::{agent_spec, AGENT_URI, SERVER_NAME};
 use crate::services::patient_settings;
 use crate::state::{envelope_source, make_state, new_stored, recording_sink};
-use crate::types::TestResult;
+use crate::types::{BodyItem, TestResult};
 use agent_channel::client::connect_channel;
 use agent_channel::error::{ChannelError, FetchError};
-use agent_channel::fetch::{check_request, fetch_limits, fetch_package, fetch_with_limits, read_cap, step_wait};
+use agent_channel::fetch::{
+    check_request, connect_failed, fetch_limits, fetch_package, fetch_with_limits, read_cap, read_frame, status_failure, step_wait, timed_out,
+};
 use agent_channel::fetch_unix::{
     create_fault, create_staged_file, free_bytes_of, open_fault, open_staging_dir, remove_staged_file, staging_dir_fault, unix_platform,
 };
 use agent_channel::model::{
-    FetchLimits, FetchPlatform, PackageRefusal, StagingDir, StagingFault, FETCH_DEADLINE_SECONDS, FETCH_FRAME_BYTES, FETCH_FRAME_OVERHEAD_BYTES,
-    FETCH_IDLE_SECONDS, FETCH_PATH, FREE_SPACE_MARGIN_BYTES, STAGED_FILE_MODE,
+    FetchLimits, FetchPlatform, PackageRefusal, StagedGuard, StagingDir, StagingFault, FETCH_DEADLINE_SECONDS, FETCH_FRAME_BYTES,
+    FETCH_FRAME_OVERHEAD_BYTES, FETCH_IDLE_SECONDS, FETCH_PATH, FREE_SPACE_MARGIN_BYTES, STAGED_FILE_MODE,
 };
 use agent_channel::packages::{new_packages, packages_router};
 use agent_channel::proto::{FetchRequest, PackageFrame};
@@ -20,11 +22,14 @@ use agent_channel::services::channel_router;
 use agent_channel::tls::client_config;
 use agent_channel::types::{DialFn, FrameStream, PackageStream, SharedClientConfig, SharedState};
 use agent_command::model::MAX_PACKAGE_BYTES;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::Router;
 use data_encoding::HEXLOWER;
-use futures_util::stream;
-use http::Request;
+use futures_util::{stream, StreamExt};
+use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http_body_util::StreamBody;
+use hyper::body::Frame;
+use prost::Message;
 use ring::digest::{digest, SHA256};
 use rustix::io::Errno;
 use std::convert::Infallible;
@@ -40,6 +45,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
+use tonic::codec::{Codec, Streaming};
 use tonic::server::Grpc;
 use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
@@ -761,4 +767,172 @@ async fn a_channel_whose_worker_is_gone_is_a_connect_error() -> TestResult {
     let error = failure(bounded(fetch_package(&dead, &unix_platform(), &GOOD, 1, &rig.stage, Instant::now())).await?)?;
     assert!(matches!(error, FetchError::Connect), "{error:?}");
     finish(rig).await
+}
+
+
+const PAUSED_HOUR_SECONDS: u64 = 3600;
+
+
+const PAUSED_TOTAL_SECONDS: u64 = 10;
+
+
+const PAUSED_IDLE_SECONDS: u64 = 30;
+
+
+const GRPC_STATUS_INTERNAL: &str = "13";
+
+
+const GRPC_PREFIX_BYTES: usize = 5;
+
+
+fn pending_frames() -> Streaming<PackageFrame> {
+    streaming_of(Vec::new())
+}
+
+
+fn streaming_of(ready: Vec<BodyItem>) -> Streaming<PackageFrame> {
+    let body = StreamBody::new(stream::iter(ready).chain(stream::pending::<BodyItem>()));
+    let decoder = ProstCodec::<FetchRequest, PackageFrame>::default().decoder();
+    Streaming::new_response(decoder, body, StatusCode::OK, None, None)
+}
+
+
+fn grpc_message(data: &[u8]) -> Result<Bytes, Box<dyn Error>> {
+    let encoded = PackageFrame { data: data.to_vec() }.encode_to_vec();
+    let mut message = vec![0];
+    message.extend_from_slice(&u32::try_from(encoded.len())?.to_be_bytes());
+    message.extend_from_slice(&encoded);
+    assert_eq!(message.len(), encoded.len() + GRPC_PREFIX_BYTES);
+    Ok(Bytes::from(message))
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_started_deadline_is_refused_by_read_frame_before_any_read() -> TestResult {
+    init_logging()?;
+    let mut frames = streaming_of(vec![Ok(Frame::data(grpc_message(&[FILL_BYTE])?))]);
+    let error = failure(
+        read_frame(&mut frames, Duration::from_secs(PAUSED_IDLE_SECONDS), Instant::now())
+            .await
+            .map(|_frame| ()),
+    )?;
+    assert!(matches!(error, FetchError::Deadline), "{error:?}");
+    let mut silent = pending_frames();
+    let silent_error = failure(
+        read_frame(&mut silent, Duration::from_secs(PAUSED_IDLE_SECONDS), Instant::now())
+            .await
+            .map(|_frame| ()),
+    )?;
+    assert!(matches!(silent_error, FetchError::Deadline), "{silent_error:?}");
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_stream_ends_read_frame_at_the_idle_bound_under_a_distant_deadline() -> TestResult {
+    init_logging()?;
+    let mut frames = pending_frames();
+    let deadline = Instant::now() + Duration::from_secs(PAUSED_HOUR_SECONDS);
+    let started = Instant::now();
+    let error = failure(
+        read_frame(&mut frames, Duration::from_secs(PAUSED_IDLE_SECONDS), deadline)
+            .await
+            .map(|_frame| ()),
+    )?;
+    assert!(matches!(error, FetchError::Idle), "{error:?}");
+    assert_eq!(started.elapsed(), Duration::from_secs(PAUSED_IDLE_SECONDS));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_stream_ends_read_frame_at_the_total_deadline_when_it_comes_first() -> TestResult {
+    init_logging()?;
+    let mut frames = pending_frames();
+    let deadline = Instant::now() + Duration::from_secs(PAUSED_TOTAL_SECONDS);
+    let started = Instant::now();
+    let error = failure(
+        read_frame(&mut frames, Duration::from_secs(PAUSED_IDLE_SECONDS), deadline)
+            .await
+            .map(|_frame| ()),
+    )?;
+    assert!(matches!(error, FetchError::Deadline), "{error:?}");
+    assert_eq!(started.elapsed(), Duration::from_secs(PAUSED_TOTAL_SECONDS));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn read_frame_returns_a_ready_frame_then_the_gateway_status_by_code_only() -> TestResult {
+    init_logging()?;
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static(GRPC_STATUS_INTERNAL));
+    trailers.insert("grpc-message", HeaderValue::from_static(MARKER));
+    let mut frames = streaming_of(vec![Ok(Frame::data(grpc_message(&[FILL_BYTE])?)), Ok(Frame::trailers(trailers))]);
+    let deadline = Instant::now() + Duration::from_secs(PAUSED_HOUR_SECONDS);
+    let first = read_frame(&mut frames, Duration::from_secs(PAUSED_IDLE_SECONDS), deadline).await;
+    assert!(matches!(first, Ok(Some(ref frame)) if frame.data == [FILL_BYTE]));
+    let error = failure(
+        read_frame(&mut frames, Duration::from_secs(PAUSED_IDLE_SECONDS), deadline)
+            .await
+            .map(|_frame| ()),
+    )?;
+    assert!(matches!(error, FetchError::Refused(Code::Internal)), "{error:?}");
+    assert!(!text_of_chain(&error).contains(MARKER));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_names_the_deadline_only_once_it_has_passed() -> TestResult {
+    init_logging()?;
+    let deadline = Instant::now() + Duration::from_secs(PAUSED_TOTAL_SECONDS);
+    assert!(matches!(timed_out(deadline), FetchError::Idle));
+    tokio::time::advance(Duration::from_secs(PAUSED_TOTAL_SECONDS)).await;
+    assert!(matches!(timed_out(deadline), FetchError::Deadline));
+    Ok(())
+}
+
+
+#[test]
+fn a_gateway_status_is_kept_by_code_alone_and_the_size_refusal_is_named() -> TestResult {
+    init_logging()?;
+    let internal = status_failure(Status::internal(MARKER));
+    assert!(matches!(internal, FetchError::Refused(Code::Internal)), "{internal:?}");
+    assert!(!text_of_chain(&internal).contains(MARKER));
+    let oversized = status_failure(Status::out_of_range(MARKER));
+    assert!(matches!(oversized, FetchError::FrameTooLarge), "{oversized:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_connection_is_a_fixed_connect_error_whatever_the_cause() -> TestResult {
+    init_logging()?;
+    let from_status = connect_failed(ChannelError::Status(Box::new(Status::internal(MARKER))));
+    assert!(matches!(from_status, FetchError::Connect), "{from_status:?}");
+    assert!(!text_of_chain(&from_status).contains(MARKER));
+    let from_transport = connect_failed(ChannelError::CallTimedOut { seconds: 1 });
+    assert!(matches!(from_transport, FetchError::Connect), "{from_transport:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_guard_whose_removal_fails_logs_and_drops_without_panicking() -> TestResult {
+    init_logging()?;
+    let staging = Arc::new(null_dir(Path::new("/dev/null"))?);
+    drop(StagedGuard {
+        dir: Arc::clone(&staging),
+        name: letters('a'),
+        remove: failing_remove,
+        keep: false,
+    });
+    drop(StagedGuard {
+        dir: staging,
+        name: letters('a'),
+        remove: failing_remove,
+        keep: true,
+    });
+    Ok(())
 }
