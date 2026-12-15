@@ -4,6 +4,8 @@ use crate::error::HandoffError;
 use agent_command::action::valid_desktop_session_id;
 use agent_command::desktop_claim::{valid_grant_password, valid_grant_token, Grant, GRANT_PASSWORD_BYTES, MAX_GRANT_TOKEN_BYTES};
 use agent_command::model::DESKTOP_SESSION_ID_HEX;
+use std::error::Error;
+use std::fmt::Debug;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -166,23 +168,31 @@ pub fn read_first_line(file: &File) -> io::Result<Vec<u8>> {
 }
 
 
-/// Judges the opened handle (owner, one link), then deletes it by that handle only when line 1 is this session.
-pub fn expire_file(file: File, session_id: &str, ops: &HandoffOps<'_>) -> Result<Expiry, HandoffError> {
-    let descriptor = (ops.descriptor)(&file).map_err(|_| {
-        warn!("handoff expiry refused: the descriptor could not be read");
-        HandoffError::Descriptor
-    })?;
-    let links = (ops.links)(&file).map_err(HandoffError::Update)?;
+/// Judges the opened handle: owner SYSTEM or Administrators and one link, else `NotOurs`.
+pub fn judge_ours(file: &File, ops: &HandoffOps<'_>) -> Result<(), HandoffError> {
+    let descriptor = (ops.descriptor)(file).map_err(|_| HandoffError::Descriptor)?;
+    let links = (ops.links)(file).map_err(HandoffError::Update)?;
     if owner_fits(&descriptor) && links == 1 {
-        let first = read_first_line(&file).map_err(|error| HandoffError::Io(error.kind()))?;
-        if first == format!("{session_id}\n").as_bytes() {
-            (ops.delete)(file).map_err(HandoffError::Update)?;
-            Ok(Expiry::Removed)
-        } else {
-            Ok(Expiry::OtherSession)
-        }
+        Ok(())
     } else {
         Err(HandoffError::NotOurs)
+    }
+}
+
+
+/// Judges the opened handle (owner, one link), then deletes it by that handle only when line 1 is this session.
+pub fn expire_file(file: File, session_id: &str, ops: &HandoffOps<'_>) -> Result<Expiry, HandoffError> {
+    judge_ours(&file, ops).inspect_err(|error| {
+        if matches!(error, HandoffError::Descriptor) {
+            warn!("handoff expiry refused: the descriptor could not be read");
+        }
+    })?;
+    let first = read_first_line(&file).map_err(|error| HandoffError::Io(error.kind()))?;
+    if first == format!("{session_id}\n").as_bytes() {
+        (ops.delete)(file).map_err(HandoffError::Update)?;
+        Ok(Expiry::Removed)
+    } else {
+        Ok(Expiry::OtherSession)
     }
 }
 
@@ -214,3 +224,64 @@ pub fn expire_handoff_with(directory: &Path, session_id: &str, ops: &HandoffOps<
 pub fn expire_handoff(directory: &Path, session_id: &str) -> Result<Expiry, HandoffError> {
     expire_handoff_with(directory, session_id, &PRODUCTION_OPS)
 }
+
+
+/// The variant name of a debug value: its leading identifier, never a field.
+pub fn variant_name<Value: Debug + ?Sized>(value: &Value) -> String {
+    format!("{value:?}").chars().take_while(char::is_ascii_alphanumeric).collect()
+}
+
+
+/// Deletes the handoff file by its judged handle, never by age or content; nothing of the file is read.
+pub fn sweep_handoff_with(directory: &Path, ops: &HandoffOps<'_>) -> Result<Expiry, HandoffError> {
+    let judged = (ops.judge)(directory).map_err(directory_error);
+    match judged {
+        Err(HandoffError::NoDirectory) => Ok(Expiry::Absent),
+        Err(other) => Err(other),
+        Ok(handle) => match (ops.open_expiry)(&handle, HANDOFF_NAME) {
+            Ok(file) => {
+                judge_ours(&file, ops)?;
+                (ops.delete)(file).map_err(HandoffError::Update)?;
+                Ok(Expiry::Removed)
+            }
+            Err(UpdateFileError::Absent) => Ok(Expiry::Absent),
+            Err(UpdateFileError::InUse) => Ok(Expiry::InUse),
+            Err(UpdateFileError::AccessDenied) => Err(HandoffError::Refused),
+            Err(other) => Err(HandoffError::Update(other)),
+        },
+    }
+}
+
+
+/// The start sweep: a file left in place is logged by variant names only, so later writes stay `Busy` (fail closed), and the start goes on.
+pub fn sweep_at_start(directory: &Path, ops: &HandoffOps<'_>) {
+    match sweep_handoff_with(directory, ops) {
+        Ok(Expiry::Removed) => info!("handoff file left by an earlier run removed"),
+        Ok(Expiry::InUse) => info!("handoff sweep skipped: the file is held open"),
+        Ok(_) => {}
+        Err(error) => {
+            let refusal = variant_name(&error);
+            let cause = error.source().map_or_else(String::new, variant_name);
+            warn!(refusal, cause, "handoff sweep left the file in place");
+        }
+    }
+}
+
+
+#[cfg(windows)]
+pub fn sweep_production(_state_dir: &Path) {
+    sweep_at_start(Path::new(HANDOFF_DIRECTORY), &PRODUCTION_OPS);
+}
+
+
+#[cfg(windows)]
+pub const SWEEP_FN: crate::types::SweepFn = sweep_production;
+
+
+/// Off Windows no endpoint exists, so there is nothing to sweep.
+#[cfg(not(windows))]
+pub fn no_sweep(_state_dir: &Path) {}
+
+
+#[cfg(not(windows))]
+pub const SWEEP_FN: crate::types::SweepFn = no_sweep;

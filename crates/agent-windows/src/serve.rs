@@ -3,6 +3,7 @@
 use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platform_openers, read_agent_file, AgentFileError, Openers};
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
+use crate::desktop_handoff::SWEEP_FN;
 use crate::dispatch::{
     admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS,
     STATUS_FN, TERMINATE_FN,
@@ -24,6 +25,7 @@ use crate::settings::{audit_file_of, check_entries, observed_start_load, open_se
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{
     InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge, SharedObserved,
+    SweepFn,
 };
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
 use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, PROTECT_FN};
@@ -144,6 +146,7 @@ pub struct SiteOpens {
     pub image: OpenImageFn,
     pub protect: ProtectFn,
     pub program: &'static str,
+    pub sweep: SweepFn,
 }
 
 
@@ -154,6 +157,7 @@ pub const CREATING_OPENS: SiteOpens = SiteOpens {
     image: open_current_image,
     protect: PROTECT_FN,
     program: PROGRAM_PATH,
+    sweep: SWEEP_FN,
 };
 
 
@@ -419,6 +423,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
     let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
     policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
     update_start((state_dir, opens.program), (openers.trusted, opens.protect), &image, &mut spool_line);
+    (opens.sweep)(state_dir);
     reap_at_start(state_dir);
     Path::new(opens.program).parent().iter().for_each(|directory| {
         reap_program_temp(directory);
