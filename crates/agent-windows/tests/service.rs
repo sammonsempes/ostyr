@@ -24,7 +24,7 @@ use agent_windows::serve::{
 use agent_windows::service::{
     bridge_step, computed_stop_budget, join_bridge, new_runtime, prepare, run_bridge, run_service_mode, service_exit_code, service_run,
     spawn_bridge_thread, stop_budget, stop_wait, BridgeEnd, BridgeJob, ServiceConfig, ADMIN_ORDER_SECONDS, FILE_WRITE_SECONDS, ISOLATE_WFP_SECONDS,
-    KILL_AND_REAP_SECONDS, KILL_ORDER_SECONDS, MAX_STOP_PENDING_MILLIS, OUTCOME_APPENDS, RANGE_READ_SECONDS, STOP_APPENDS,
+    KILL_AND_REAP_SECONDS, KILL_ORDER_SECONDS, MAX_STOP_PENDING_MILLIS, OUTCOME_APPENDS, PRODUCTION, RANGE_READ_SECONDS, STOP_APPENDS,
 };
 use agent_windows::types::{Runner, SharedGauge};
 use core_export::ecs::to_json;
@@ -190,6 +190,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         session: idle_session(),
         location: || Ok(()),
         stage: agent_windows::serve::keep_stage,
+        confirm: agent_windows::service::PRODUCTION.confirm,
     }
 }
 
@@ -783,3 +784,151 @@ fn the_console_run_refuses_any_other_mode_before_opening_anything() -> TestResul
 
 
 const PINNED_STOP_MILLIS: u64 = 450_000;
+
+
+static GATED: LazyLock<Result<(tempfile::TempDir, PathBuf), String>> = LazyLock::new(|| {
+    let directory = tempdir().map_err(|failure| failure.to_string())?;
+    let path = directory.path().join(agent_windows::update_swap::PROGRAM_FILE);
+    fs::write(&path, GATED_NEW).map_err(|failure| failure.to_string())?;
+    fs::write(directory.path().join(agent_windows::update_install::PREVIOUS_FILE), GATED_OLD).map_err(|failure| failure.to_string())?;
+    Ok((directory, path))
+});
+
+
+const GATED_NEW: &[u8] = b"the new image under the gate";
+
+
+const GATED_OLD: &[u8] = b"the previous image under the gate";
+
+
+const GATED_CREATED: u64 = 1_700_000_000;
+
+
+const GATED_STARTS: u32 = 2;
+
+
+fn gated_image() -> io::Result<agent_windows::update_install::HeldImage> {
+    GATED
+        .as_ref()
+        .map(|(_directory, path)| path.clone())
+        .map_err(|text| io::Error::other(text.clone()))
+        .and_then(|path| agent_windows::update_install::open_held(&path).map(|file| agent_windows::update_install::HeldImage { path, file }))
+}
+
+
+fn gated_swap(image: Arc<agent_windows::update_install::HeldImage>) -> agent_windows::update_swap::SwapEnv {
+    let path = image.path.clone();
+    let directory = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+    agent_windows::update_swap::SwapEnv {
+        program_dir: directory,
+        program_path: path,
+        image,
+        judge: gated_judge,
+        create: agent_windows::update_swap::create_temp,
+        rename: agent_windows::update_install::rename_in,
+        free_bytes: agent_windows::update_swap::free_bytes,
+        reopen_temp: agent_windows::update_install::open_held,
+        identity: agent_windows::update_install::held_identity,
+        reopen_program: agent_windows::update_install::open_held,
+    }
+}
+
+
+fn gated_judge(path: &Path) -> Result<sys_windows::types::ProtectedDir, sys_windows::types::UpdateFileError> {
+    fs::File::open(path)
+        .map(|handle| sys_windows::types::ProtectedDir {
+            path: path.to_path_buf(),
+            handle,
+        })
+        .map_err(|_failure| sys_windows::types::UpdateFileError::DirectoryRefused { reason: "test" })
+}
+
+
+fn gated_protect(path: &Path) -> Result<sys_windows::types::ProtectedDir, sys_windows::types::ServiceError> {
+    fs::File::open(path)
+        .map(|handle| sys_windows::types::ProtectedDir {
+            path: path.to_path_buf(),
+            handle,
+        })
+        .map_err(|_failure| sys_windows::types::ServiceError::NotElevated)
+}
+
+
+fn gated_clock() -> u64 {
+    GATED_CREATED + THIRTY
+}
+
+
+fn gated_config(path: &Path) -> ServiceConfig {
+    let mut gated = config(1, instantly);
+    gated.confirm = agent_windows::update_confirm::ConfirmOps {
+        image: gated_image,
+        open: agent_windows::agent_file::open_plain,
+        protect: gated_protect,
+        swap: gated_swap,
+        now: gated_clock,
+        program: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
+        ..agent_windows::update_confirm::PRODUCTION_CONFIRM
+    };
+    gated
+}
+
+
+#[test]
+fn the_service_start_counts_and_rolls_back_before_its_log_and_holds_the_lock_it_hands_on() -> TestResult {
+    use agent_windows::update_install::{render_pending, PendingMarker};
+    let (_directory, program) = GATED.as_ref().map_err(|text| io::Error::other(text.clone()))?;
+    let digest = |bytes: &[u8]| agent_windows::install::hex_text(&sys_windows::service_plan::executable_digest(bytes));
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let update = made.state.join("update");
+    fs::create_dir_all(&update)?;
+    let pending = PendingMarker {
+        version: "0.2.0".to_owned(),
+        previous_sha256: digest(GATED_OLD),
+        new_sha256: digest(GATED_NEW),
+        starts: GATED_STARTS,
+        created: GATED_CREATED,
+        prior_highest: Some("0.1.5".to_owned()),
+    };
+    fs::write(update.join("pending"), render_pending(&pending))?;
+    fs::write(update.join("highest"), "0.2.0\n")?;
+    let mut refusing_log = gated_config(program);
+    refusing_log.install_log = a_refused_log;
+    let restarted = prepare(&arguments(&made), &refusing_log).err().ok_or("accepted")?;
+    assert!(matches!(restarted, ServeError::UpdateRestart), "{restarted}");
+    assert_eq!(exit_number(&Err(restarted)), agent_windows::serve::EXIT_UPDATE_RESTART);
+    assert_eq!(fs::read(program)?, GATED_OLD);
+    assert!(!update.join("pending").exists() && !made.state.join("agent.log").exists());
+    assert_eq!(fs::read_to_string(update.join("rolled_back"))?, "0.2.0\n");
+    assert!(fs::read_to_string(&made.spool)?.contains("update_rolled_back"));
+    let prepared = prepare(&arguments(&made), &gated_config(program))?;
+    let second = agent_windows::lock::take_lock(&made.state).err().ok_or("the lock was not held")?;
+    assert!(matches!(second, agent_windows::lock::LockError::AgentRunning));
+    drop(prepared);
+    agent_windows::lock::take_lock(&made.state)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_second_start_while_the_lock_is_held_is_refused_before_anything_else() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let held = agent_windows::lock::take_lock(&made.state)?;
+    let refused = prepare(&arguments(&made), &config(1, instantly)).err().ok_or("accepted")?;
+    assert!(matches!(refused, ServeError::Start(StartError::Lock(_))), "{refused}");
+    drop(held);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_service_config_carries_the_production_gate() -> TestResult {
+    assert_eq!(PRODUCTION.confirm.program, agent_windows::install::PROGRAM_PATH);
+    assert!(std::ptr::fn_addr_eq(
+        PRODUCTION.confirm.swap,
+        agent_windows::update_swap::production_swap as fn(_) -> _
+    ));
+    Ok(())
+}

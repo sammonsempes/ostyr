@@ -6,9 +6,14 @@ use crate::session_common as session;
 use crate::types;
 use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
+use agent_windows::agent_file::platform_openers;
 use agent_windows::error::RunError;
+use agent_windows::lock::take_lock;
 use agent_windows::model::{RunEnd, RunRequest};
-use agent_windows::serve::{error_line, exit_code, install_logging, start, start_site, wait_or_stop, ServeError, StartError, EXIT_ROUND_CAP};
+use agent_windows::serve::{
+    error_line, exit_code, install_logging, start, start_site, start_site_locked, wait_or_stop, ServeError, StartError, CREATING_OPENS,
+    EXIT_ROUND_CAP,
+};
 use agent_windows::settings::SettingsError;
 use agent_windows::types::InterruptWait;
 use session::idle_session;
@@ -345,5 +350,25 @@ fn logging_installs_once() -> TestResult {
     let second = install_logging();
     assert!(first.is_ok());
     assert!(matches!(second, Err(ServeError::Logging(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_lock_taken_by_the_caller_is_kept_by_the_started_site_and_no_second_one_is_taken() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let lock = take_lock(&made.state)?;
+    let started = start_site_locked(
+        &made.state,
+        &made.spool,
+        accept_any_entries,
+        (&platform_openers(), &CREATING_OPENS),
+        Some(lock),
+    )?;
+    let second = start_site(&made.state, &made.spool, accept_any_entries).err().ok_or("two holders")?;
+    assert!(matches!(second, StartError::Lock(_)), "{second:?}");
+    drop(started);
+    start_site(&made.state, &made.spool, accept_any_entries)?;
     Ok(())
 }
