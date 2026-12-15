@@ -15,6 +15,14 @@ pub const HELPER_ARGUMENT_COUNT: usize = 3;
 pub const MAX_CONSENT_WAIT_MILLIS: u32 = 105_000;
 
 
+/// The longest a consent dialog stays up by itself: the prompt text promises this many seconds.
+pub const CONSENT_WAIT_SECONDS: u32 = 100;
+
+
+/// The wait for the helper to end after it was terminated.
+pub const CONSENT_TERMINATE_WAIT_MILLIS: u64 = 10_000;
+
+
 /// The exit code the job is terminated with at the deadline: neither 10 (grant) nor 11 (refusal), and never read.
 pub const CONSENT_KILL_CODE: u32 = 13;
 

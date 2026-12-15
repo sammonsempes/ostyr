@@ -5,7 +5,7 @@ use sys_windows::code_dialog_native::ask_code;
 use sys_windows::types::{Answer, CodeDialogError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDlgItem, PostMessageW, SetDlgItemTextW, WM_CLOSE, WM_COMMAND};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDlgItem, IsWindow, PostMessageW, SetDlgItemTextW, WM_CLOSE, WM_COMMAND, WM_TIMER};
 
 
 const CODE: &str = "123456";
@@ -32,6 +32,18 @@ const POLL_MILLIS: u64 = 50;
 const ANSWER_SECONDS: u64 = 60;
 
 
+const LONG_DEADLINE_SECONDS: u32 = 100;
+
+
+const SHORT_DEADLINE_SECONDS: u32 = 2;
+
+
+const OTHER_TIMER_ID: usize = 4242;
+
+
+const OTHER_TIMER_WAIT_MILLIS: u64 = 500;
+
+
 const OVERLONG_UNITS: usize = 200;
 
 
@@ -40,11 +52,11 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 
-fn show(title: &str) -> Receiver<Result<Answer, CodeDialogError>> {
+fn show(title: &str, seconds: u32) -> Receiver<Result<Answer, CodeDialogError>> {
     let (sender, receiver) = channel();
     let owned = title.to_string();
     std::thread::spawn(move || {
-        let answer = ask_code(&owned, "Type the code 123456 to accept", CODE);
+        let answer = ask_code(&owned, "Type the code 123456 to accept", CODE, seconds);
         sender.send(answer).is_err().then(|| tracing::debug!("the test stopped listening"));
     });
     receiver
@@ -96,7 +108,7 @@ fn answer(receiver: &Receiver<Result<Answer, CodeDialogError>>) -> Result<Answer
 
 fn run(title: &str, typed: Option<&str>, id: usize) -> Result<Answer, Box<dyn std::error::Error>> {
     let unique = format!("{title} {}", std::process::id());
-    let receiver = show(&unique);
+    let receiver = show(&unique, LONG_DEADLINE_SECONDS);
     let window = find(&unique, &receiver)?;
     typed.map_or(Ok(()), |text| type_text(window, text))?;
     command(window, id)?;
@@ -139,7 +151,7 @@ fn cancel_gives_cancel_even_with_the_code_typed() -> TestResult {
 #[test]
 fn closing_the_window_is_a_cancel() -> TestResult {
     let unique = format!("code-close {}", std::process::id());
-    let receiver = show(&unique);
+    let receiver = show(&unique, LONG_DEADLINE_SECONDS);
     let window = find(&unique, &receiver)?;
     // SAFETY: `window` is the dialog found by title; the message carries no pointer.
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|error| error.message())?;
@@ -150,7 +162,55 @@ fn closing_the_window_is_a_cancel() -> TestResult {
 
 #[test]
 fn a_bad_code_and_a_bad_text_are_refused_before_any_window() -> TestResult {
-    assert!(matches!(ask_code("t", "x", "12345"), Err(CodeDialogError::BadCode)));
-    assert!(matches!(ask_code("t", "x\0y", CODE), Err(CodeDialogError::EmbeddedNul { .. })));
+    assert!(matches!(ask_code("t", "x", "12345", 1), Err(CodeDialogError::BadCode)));
+    assert!(matches!(ask_code("t", "x\0y", CODE, 1), Err(CodeDialogError::EmbeddedNul { .. })));
+    Ok(())
+}
+
+
+#[test]
+fn a_dialog_nobody_answers_ends_by_itself_unanswered() -> TestResult {
+    let unique = format!("code-deadline {}", std::process::id());
+    let receiver = show(&unique, SHORT_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    assert_eq!(answer(&receiver)?, Answer::Timeout);
+    // SAFETY: `IsWindow` only reads the handle value and answers false for a destroyed window.
+    assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
+    Ok(())
+}
+
+
+#[test]
+fn the_right_code_typed_but_never_confirmed_is_never_read_after_the_deadline() -> TestResult {
+    let unique = format!("code-typed-timeout {}", std::process::id());
+    let receiver = show(&unique, SHORT_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    type_text(window, CODE)?;
+    assert_eq!(answer(&receiver)?, Answer::Timeout);
+    Ok(())
+}
+
+
+#[test]
+fn a_timer_message_with_another_id_does_not_end_the_dialog() -> TestResult {
+    let unique = format!("code-other-timer {}", std::process::id());
+    let receiver = show(&unique, LONG_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    // SAFETY: `window` is the dialog found by title; the message carries no pointer.
+    unsafe { PostMessageW(Some(window), WM_TIMER, WPARAM(OTHER_TIMER_ID), LPARAM(0)) }.map_err(|error| error.message())?;
+    assert!(receiver.recv_timeout(Duration::from_millis(OTHER_TIMER_WAIT_MILLIS)).is_err());
+    command(window, CANCEL_COMMAND)?;
+    assert_eq!(answer(&receiver)?, Answer::Cancel);
+    Ok(())
+}
+
+
+#[test]
+fn a_deadline_of_zero_or_above_the_limit_is_refused_before_any_window() -> TestResult {
+    assert!(matches!(ask_code("t", "x", CODE, 0), Err(CodeDialogError::BadDeadline { .. })));
+    assert!(matches!(
+        ask_code("t", "x", CODE, LONG_DEADLINE_SECONDS + 1),
+        Err(CodeDialogError::BadDeadline { .. })
+    ));
     Ok(())
 }

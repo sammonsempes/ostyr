@@ -850,6 +850,7 @@ pub enum Answer {
     Match,
     Mismatch,
     Cancel,
+    Timeout,
     Other,
 }
 
@@ -863,6 +864,8 @@ pub enum CodeDialogError {
     EmbeddedNul { what: &'static str },
     #[error("the dialog {what} is longer than {max} UTF-16 units")]
     TooLong { what: &'static str, max: usize },
+    #[error("the dialog deadline is not between 1 and {max_seconds} seconds")]
+    BadDeadline { max_seconds: u32 },
     #[error("{operation} failed with code {code:#010x}")]
     Windows { operation: &'static str, code: u32 },
 }

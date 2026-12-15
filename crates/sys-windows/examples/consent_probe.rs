@@ -52,6 +52,10 @@ const EXIT_OTHER: u8 = 12;
 
 
 #[cfg(windows)]
+const EXIT_FAILED: u8 = 14;
+
+
+#[cfg(windows)]
 const NAME_UNITS: usize = 256;
 
 
@@ -142,15 +146,21 @@ fn spawn_probe() -> u8 {
 
 
 #[cfg(windows)]
-fn dialog_probe(code: &str) -> u8 {
+fn dialog_probe(argument: &str) -> Result<u8, Box<dyn Error>> {
     use sys_windows::code_dialog_native::ask_code;
+    use sys_windows::consent_plan::CONSENT_WAIT_SECONDS;
     use sys_windows::types::Answer;
-    let asked = ask_code("Ostyr consent probe", "Type the code to accept.", code);
-    match asked {
+    let (code, seconds) = match argument.split_once('-') {
+        Some((code, seconds)) => (code, seconds.parse()?),
+        None => (argument, CONSENT_WAIT_SECONDS),
+    };
+    let asked = ask_code("Ostyr consent probe", "Type the code to accept.", code, seconds);
+    Ok(match asked {
         Ok(Answer::Match) => EXIT_GRANT,
         Ok(Answer::Mismatch | Answer::Cancel) => EXIT_REFUSE,
-        _ => EXIT_OTHER,
-    }
+        Ok(Answer::Timeout | Answer::Other) => EXIT_OTHER,
+        Err(_) => EXIT_FAILED,
+    })
 }
 
 
@@ -159,7 +169,7 @@ fn helper(command: &str) -> Result<u8, Box<dyn Error>> {
     Ok(match command.split_once('-') {
         Some(("exit", number)) => number.parse()?,
         Some(("inherit", value)) => handle_probe(value),
-        Some(("dialog", code)) => dialog_probe(code),
+        Some(("dialog", argument)) => dialog_probe(argument)?,
         _ => match command {
             "sleep" => {
                 std::thread::sleep(std::time::Duration::from_secs(SLEEP_SECONDS));

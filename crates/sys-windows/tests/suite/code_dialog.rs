@@ -1,9 +1,10 @@
 use crate::types::TestResult;
 use sys_windows::code_dialog::{
-    answer_from_result, build_template, check_code, check_text, command_result, typed_result, CANCEL_STYLE, CLASS_BUTTON, CLASS_EDIT, CLASS_STATIC,
-    CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT, ID_OK, ID_TEXT, ITEM_COUNT, MAX_TEXT_UNITS,
-    MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, TEXT_STYLE,
+    answer_from_result, build_template, check_code, check_deadline, check_text, command_result, typed_result, CANCEL_STYLE, CLASS_BUTTON, CLASS_EDIT,
+    CLASS_STATIC, CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT, ID_OK, ID_TEXT, ITEM_COUNT,
+    MAX_TEXT_UNITS, MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, RESULT_TIMEOUT, TEXT_STYLE, TIMER_ID,
 };
+use sys_windows::consent_plan::CONSENT_WAIT_SECONDS;
 use sys_windows::types::{Answer, CodeDialogError};
 
 
@@ -88,6 +89,15 @@ const BIG: usize = 100_000;
 const SHORT_CODE: usize = 5;
 
 
+const MILLIS_PER_SECOND: u32 = 1_000;
+
+
+const PINNED_WAIT_SECONDS: u32 = 100;
+
+
+const PINNED_TIMEOUT_RESULT: isize = 3;
+
+
 const CODE: &str = "123456";
 
 
@@ -97,7 +107,7 @@ const CODE_NUMBER: isize = 123_456;
 const CODE_RESULT: isize = RESULT_DIGITS_BASE + CODE_NUMBER;
 
 
-const FALSE_RESULTS: [isize; 7] = [-1, 0, 3, 9, RESULT_DIGITS_BASE + 1_000_000, isize::MAX, isize::MIN];
+const FALSE_RESULTS: [isize; 7] = [-1, 0, 4, 9, RESULT_DIGITS_BASE + 1_000_000, isize::MAX, isize::MIN];
 
 
 const NOT_CODES: [&str; 9] = [
@@ -384,5 +394,42 @@ fn ok_alone_and_cancel_never_look_like_a_code_of_one_or_two() -> TestResult {
     assert_eq!(answer_from_result(RESULT_CANCEL, check_code("000002")?), Answer::Cancel);
     assert_eq!(answer_from_result(RESULT_DIGITS_BASE, check_code("000000")?), Answer::Match);
     assert_eq!(answer_from_result(0, check_code("000000")?), Answer::Other);
+    Ok(())
+}
+
+
+#[test]
+fn the_deadline_is_one_second_to_the_consent_wait_and_never_more() -> TestResult {
+    assert_eq!(check_deadline(1)?, MILLIS_PER_SECOND);
+    assert_eq!(check_deadline(CONSENT_WAIT_SECONDS)?, CONSENT_WAIT_SECONDS * MILLIS_PER_SECOND);
+    for refused in [0, CONSENT_WAIT_SECONDS + 1, u32::MAX] {
+        assert!(matches!(
+            check_deadline(refused),
+            Err(CodeDialogError::BadDeadline {
+                max_seconds: CONSENT_WAIT_SECONDS
+            })
+        ));
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_consent_wait_is_one_hundred_seconds() -> TestResult {
+    assert_eq!(CONSENT_WAIT_SECONDS, PINNED_WAIT_SECONDS);
+    Ok(())
+}
+
+
+#[test]
+fn a_timeout_result_is_never_a_grant_for_any_expected_code() -> TestResult {
+    assert_eq!(RESULT_TIMEOUT, PINNED_TIMEOUT_RESULT);
+    assert_ne!(RESULT_TIMEOUT, RESULT_CANCEL);
+    assert_ne!(RESULT_TIMEOUT, RESULT_MISMATCH);
+    assert_ne!(RESULT_TIMEOUT, RESULT_DIGITS_BASE);
+    for code in ["000000", "000003", "999999", CODE] {
+        assert_eq!(answer_from_result(RESULT_TIMEOUT, check_code(code)?), Answer::Timeout);
+    }
+    assert_ne!(TIMER_ID, 0);
     Ok(())
 }

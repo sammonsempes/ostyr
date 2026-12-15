@@ -1,7 +1,7 @@
 use crate::types::TestResult;
 use sys_windows::consent_plan::{
-    check_consent_token, check_wait_millis, helper_arguments, CHILD_PROCESS_RESTRICTED, CONSENT_DESKTOP, CONSENT_KILL_CODE, HELPER_MODE,
-    MAX_CONSENT_WAIT_MILLIS, MAX_REQUESTER_BYTES,
+    check_consent_token, check_wait_millis, helper_arguments, CHILD_PROCESS_RESTRICTED, CONSENT_DESKTOP, CONSENT_KILL_CODE,
+    CONSENT_TERMINATE_WAIT_MILLIS, CONSENT_WAIT_SECONDS, HELPER_MODE, MAX_CONSENT_WAIT_MILLIS, MAX_REQUESTER_BYTES,
 };
 use sys_windows::shell_token_judge::PRIVILEGE_CHANGE_NOTIFY;
 use sys_windows::shell_token_types::TokenFacts;
@@ -142,5 +142,36 @@ fn each_other_token_is_refused_by_name() -> TestResult {
     let mut impersonating = facts();
     impersonating.impersonation_level = Some(IMPERSONATION_LEVEL);
     assert_eq!(refusal(&impersonating), Some("impersonation"));
+    Ok(())
+}
+
+
+const REMOTE_DESKTOP_REGISTER: &str = include_str!("../../../remote-desktop/src/register.rs");
+
+
+const REMOTE_DESKTOP_CONSENT_DECLARATION: &str = "pub const CONSENT_SECONDS: i64 = ";
+
+
+const GRACE_SECONDS: u64 = 5;
+
+
+fn remote_desktop_consent_seconds() -> Result<u64, Box<dyn std::error::Error>> {
+    let (_, tail) = REMOTE_DESKTOP_REGISTER
+        .split_once(REMOTE_DESKTOP_CONSENT_DECLARATION)
+        .ok_or("remote-desktop CONSENT_SECONDS not found")?;
+    let (digits, _) = tail.split_once(';').ok_or("remote-desktop CONSENT_SECONDS has no end")?;
+    Ok(digits.trim().parse()?)
+}
+
+
+#[test]
+fn the_dialog_wait_the_launch_wait_and_the_terminate_wait_fit_inside_the_remote_desktop_consent_window() -> TestResult {
+    let dialog = u64::from(CONSENT_WAIT_SECONDS);
+    let launch_wait = u64::from(MAX_CONSENT_WAIT_MILLIS) / u64::from(MILLIS_PER_SECOND);
+    let terminate = CONSENT_TERMINATE_WAIT_MILLIS / u64::from(MILLIS_PER_SECOND);
+    assert_eq!(launch_wait, dialog + GRACE_SECONDS);
+    let worst_case = launch_wait + terminate;
+    let window = remote_desktop_consent_seconds()? + GRACE_SECONDS;
+    assert!(worst_case < window, "{worst_case} s is not below {window} s");
     Ok(())
 }

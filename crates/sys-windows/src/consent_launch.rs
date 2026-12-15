@@ -1,6 +1,7 @@
 #![cfg(windows)]
 use crate::consent_plan::{
     check_consent_token, check_wait_millis, helper_arguments, CHILD_PROCESS_RESTRICTED, CONSENT_DESKTOP, CONSENT_KILL_CODE, CONSENT_LABEL,
+    CONSENT_TERMINATE_WAIT_MILLIS,
 };
 use crate::console::{session_environment, wide_null};
 use crate::job_command::job_launch;
@@ -28,10 +29,6 @@ use windows::Win32::System::Threading::{
 
 /// The `bInheritHandles` argument of the consent spawn: never, so the helper holds none of the agent's handles.
 pub const CONSENT_INHERIT_HANDLES: bool = false;
-
-
-/// The wait for the helper to end after it was terminated.
-pub const CONSENT_TERMINATE_WAIT_MILLIS: u64 = 10_000;
 
 
 const STARTUP_INFO_BYTES: u32 = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -118,7 +115,7 @@ fn create_helper(launch: &mut JobLaunch, desktop: &mut [u16], token: &OwnedHandl
         lpAttributeList: list_pointer(&mut attributes.buffer),
     };
     let mut information = PROCESS_INFORMATION::default();
-    // SAFETY: the buffers are NUL terminated and outlive the call, the token is an open primary token, no process attributes, no inherited handle, no standard handle flag.
+    // SAFETY: the buffers, the attribute list and `policy` outlive the call, the token is an open primary token, no process attributes, no inherited handle, and `STARTF_USESTDHANDLES` carries null standard handles.
     unsafe {
         CreateProcessAsUserW(
             Some(raw(token)),
@@ -219,7 +216,7 @@ fn wait_for_helper(guard: &mut HelperGuard, wait_millis: u32, fault: WaitFault) 
 }
 
 
-/// Starts `program consent-prompt <requester> <minutes>` as the agent's restricted SYSTEM token set to `session_id`, on `winsta0\default`, with child processes refused, and waits at most `wait_millis` (1 to 105 000): `Ended(code)` only when the process ended before, `Deadline` after it was terminated with a code other than 10 and 11 (the exit code is never read then); any other path ends the helper.
+/// Starts `program consent-prompt <requester> <minutes>` as the agent's restricted SYSTEM token set to `session_id`, on `winsta0\default`, with child processes refused, and waits at most `wait_millis` (1 to 105 000): `Ended(code)` only when the process ended before, `Deadline` after it was terminated with a code other than 10 and 11 (the exit code is never read then); any other path ends the helper, and a failed wait after the terminate (`CloseTimeout`, `WAIT_FAILED`) is an `Err` the caller treats as missing (fail closed).
 pub fn launch_consent_helper(
     session_id: u32,
     program: &str,
