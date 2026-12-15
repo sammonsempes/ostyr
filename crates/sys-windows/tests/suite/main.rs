@@ -5,6 +5,9 @@ mod build;
 mod code_dialog;
 #[cfg(windows)]
 mod code_dialog_native;
+#[cfg(windows)]
+mod consent_launch;
+mod consent_plan;
 mod console;
 mod deadline;
 mod descriptor;

@@ -188,7 +188,7 @@ pub(crate) fn list_pointer(buffer: &mut [usize]) -> LPPROC_THREAD_ATTRIBUTE_LIST
 }
 
 
-fn system_directory() -> Result<String, ConsoleError> {
+pub(crate) fn system_directory() -> Result<String, ConsoleError> {
     let mut buffer = [0; DIRECTORY_UNITS];
     // SAFETY: the slice is a valid writable buffer and the call writes at most its length.
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) };
@@ -196,7 +196,7 @@ fn system_directory() -> Result<String, ConsoleError> {
 }
 
 
-fn windows_directory() -> Result<String, ConsoleError> {
+pub(crate) fn windows_directory() -> Result<String, ConsoleError> {
     let mut buffer = [0; DIRECTORY_UNITS];
     // SAFETY: the slice is a valid writable buffer and the call writes at most its length.
     let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) };
@@ -446,7 +446,7 @@ fn enable_privilege(token: &OwnedHandle, name: PCWSTR, label: &'static str) -> R
 }
 
 
-fn enable_spawn_privileges() -> Result<(), ConsoleError> {
+pub(crate) fn enable_spawn_privileges() -> Result<(), ConsoleError> {
     let mut opened = HANDLE::default();
     // SAFETY: the call returns the pseudo-handle of the current process, which needs no closing.
     let current = unsafe { GetCurrentProcess() };
