@@ -15,3 +15,13 @@ Runs `ostyr-site-collector` (syslog, NetFlow/IPFIX, SNMP traps from the LAN) bes
 - Health: `ostyr-site-collector-health@<instance>.timer` fails `ostyr-site-collector-health@<instance>.service` (`systemctl --failed`, `journalctl`) when the heartbeat file is older than 180 s, is not a regular file, or the check does not finish in 30 s. It never restarts the collector.
 - No drop-in, generator, instance or foreign template unit may exist for the three units in any systemd unit path (the installer refuses it and reads back what systemd loaded).
 - `/var/lib/ostyr-site` must be a real directory owned by root, mode 0755.
+
+## Kea lease follower (kind `kea`)
+
+Runs `ostyr-site-kea`, which follows the local Kea's lease file and writes `kea.lease` events to its outbox for the agent. Kea runs on the same host (start it first: its lease directory must exist).
+
+    sudo deploy/site/install.sh /root/site-stage --kind kea [--lease-file /var/lib/kea/kea-leases4.csv] [--lease-file /var/lib/kea/kea-leases6.csv]
+
+- One unit, `ostyr-site-kea.service`, account `ostyr-site-kea`, settings `/etc/ostyr-site/kea.yaml` (tenant from the agent, `interval_seconds: 5`). The unit has no network (`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`), an empty capability set, and writes only its `state` and `outbox` directories. It reads the lease files as an ordinary user: `/var/lib/kea` and its files are world-readable on the Ubuntu package, so no group or ACL is granted.
+- `--listen`, `--source` and `--any` are refused. `--lease-file` (1 or 2, default `/var/lib/kea/kea-leases4.csv`) is an absolute path of `[A-Za-z0-9._/-]` with no `.` or `..` component, no trailing slash, and the basename exactly `kea-leases4.csv` or `kea-leases6.csv`; its directory must be a real directory (no symlink in the path), not group- or other-writable, owned by root or a system account, with root-owned, non-writable ancestors.
+- No heartbeat file, so no health timer: a stopped follower shows as a failed unit only. A rerun with other arguments is refused, as for the other kinds.
