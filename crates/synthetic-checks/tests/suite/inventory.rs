@@ -25,7 +25,7 @@ use synthetic_checks::inventory::{
     Pending, Refusal, CATEGORY_FAILED, CATEGORY_UNKNOWN,
 };
 use synthetic_checks::model::{Check, CheckKind};
-use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, ProbeOutcome, MAX_CERT_BYTES};
+use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, Presented, ProbeOutcome, MAX_CERT_BYTES};
 use synthetic_checks::round::new_runner;
 use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{boxed_reload_audit, load_service, open_live, serve_rounds, Finish, LiveConfig, ProbeTools, RunControl};
@@ -112,6 +112,7 @@ struct Plan<'a> {
     chains: Vec<Vec<Vec<u8>>>,
     rounds: usize,
     handshake_down: bool,
+    verified: bool,
     stop_in_round: bool,
     between: &'a Between<'a>,
 }
@@ -129,6 +130,7 @@ fn plan<'a>(checks: String, chains: Vec<Vec<Vec<u8>>>, rounds: usize, between: &
         chains,
         rounds,
         handshake_down: false,
+        verified: true,
         stop_in_round: false,
         between,
     }
@@ -175,7 +177,7 @@ fn serve(dir: &Path, plan: &Plan, inventory: &InventoryStore) -> Result<Served, 
     };
     let connect = |_socket: SocketAddr, _left: Duration| Err(io::Error::from(io::ErrorKind::TimedOut));
     let ping = |_address: std::net::IpAddr, _left: Duration| Ok(());
-    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
         let turn = handshakes.fetch_add(1, Ordering::SeqCst);
         stop.store(plan.stop_in_round, Ordering::SeqCst);
         if down.load(Ordering::SeqCst) {
@@ -185,6 +187,10 @@ fn serve(dir: &Path, plan: &Plan, inventory: &InventoryStore) -> Result<Served, 
                 .get(turn)
                 .or_else(|| plan.chains.last())
                 .cloned()
+                .map(|chain| Presented {
+                    chain,
+                    verified: plan.verified,
+                })
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
         }
     };
@@ -265,7 +271,7 @@ fn outcome(chain: Vec<Vec<u8>>, succeeded: bool) -> ProbeOutcome {
         succeeded,
         body_excerpt: String::new(),
         certificate_chain: chain,
-        certificate_verified: None,
+        certificate_verified: Some(true),
     }
 }
 
@@ -326,6 +332,30 @@ fn a_non_tls_check_a_failed_handshake_or_an_unparsable_leaf_stores_nothing() -> 
         !text.contains("ZZJUNK") && !text.contains('\u{1b}') && !text.contains("90, 90") && !text.contains("[90"),
         "{text}"
     );
+    Ok(())
+}
+
+
+#[test]
+fn an_unverified_chain_is_never_stored() -> TestResult {
+    let dir = tempdir()?;
+    let calls = Calls::default();
+    let mut forged = plan(format!("{HEADER}{WEB_CHECK}"), vec![chain_of("a", &[])?], TWO_ROUNDS, &nothing);
+    forged.verified = false;
+    let capture = Capture::default();
+    let served = tracing::dispatcher::with_default(&capture_dispatch(&capture), || serve(dir.path(), &forged, &recorder(&calls)))?;
+    assert!(served.handshakes >= 1);
+    assert!(calls.borrow().is_empty());
+    let text = String::from_utf8(capture.bytes.lock().map_err(|_poisoned| "poisoned")?.clone())?;
+    assert!(text.contains("certificate not verified"), "{text}");
+    let tls = check_of(CheckKind::Tls)?;
+    let leaves = Leaves::default();
+    let mut unverified = outcome(vec![vec![LEAF_BYTE]], true);
+    unverified.certificate_verified = Some(false);
+    note_leaf(&leaves, &tls, &unverified);
+    unverified.certificate_verified = None;
+    note_leaf(&leaves, &tls, &unverified);
+    assert!(leaves.lock().map_err(|_poisoned| "poisoned")?.is_empty());
     Ok(())
 }
 

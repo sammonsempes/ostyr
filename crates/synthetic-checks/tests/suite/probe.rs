@@ -7,8 +7,8 @@ use synthetic_checks::error::{GuardError, ProbeError};
 use synthetic_checks::model::{MAX_BODY_EXCERPT_BYTES, MAX_TIMEOUT_SECONDS};
 use synthetic_checks::probe::{
     dns_probe, escaped_excerpt, http_probe, probe_limits, redacted_target, tcp_probe, tls_probe, FetchCaps, HttpRequest, HttpResponse,
-    HttpTransports, ProbeLimits, MAX_CERT_BYTES, MAX_CHAIN_CERTS, MAX_DNS_ANSWERS, MAX_ERROR_TARGET_CHARS, MAX_LOCATION_BYTES, MAX_REDIRECTS,
-    MAX_RESPONSE_BYTES, UNPARSEABLE_TARGET,
+    HttpTransports, Presented, ProbeLimits, MAX_CERT_BYTES, MAX_CHAIN_CERTS, MAX_DNS_ANSWERS, MAX_ERROR_TARGET_CHARS, MAX_LOCATION_BYTES,
+    MAX_REDIRECTS, MAX_RESPONSE_BYTES, UNPARSEABLE_TARGET,
 };
 use synthetic_checks::target::{guard_address, CheckedAddr};
 use synthetic_checks::types::{Clock, Fetch, Resolve};
@@ -446,13 +446,21 @@ fn tls_probe_returns_the_chain() -> TestResult {
     let names = RefCell::new(String::new());
     let handshake = |_: SocketAddr, name: &str, _: Duration, _: usize, _: usize| {
         names.borrow_mut().push_str(name);
-        Ok(vec![FIRST_CERT_BYTES.to_vec(), vec![SECOND_CERT_BYTE]])
+        Ok(Presented {
+            chain: vec![FIRST_CERT_BYTES.to_vec(), vec![SECOND_CERT_BYTE]],
+            verified: true,
+        })
     };
     let outcome = tls_probe(public("93.184.216.34")?, PORT, "example.org", &limits(1)?, &handshake, &fixed_clock)?;
     assert!(outcome.succeeded);
     assert_eq!(outcome.certificate_chain, vec![FIRST_CERT_BYTES.to_vec(), vec![SECOND_CERT_BYTE]]);
     assert_eq!(names.borrow().as_str(), "example.org");
-    let empty = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| Ok(Vec::new());
+    let empty = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
+    };
     let outcome_2 = tls_probe(public("93.184.216.34")?, PORT, "example.org", &limits(1)?, &empty, &fixed_clock)?;
     assert!(!outcome_2.succeeded);
     Ok(())
@@ -460,9 +468,43 @@ fn tls_probe_returns_the_chain() -> TestResult {
 
 
 #[test]
+fn an_unverified_chain_fails_the_tls_probe_and_is_reported() -> TestResult {
+    let forged = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: vec![vec![1]],
+            verified: false,
+        })
+    };
+    let outcome = tls_probe(public("93.184.216.34")?, PORT, "example.org", &limits(1)?, &forged, &fixed_clock)?;
+    assert!(!outcome.succeeded);
+    assert_eq!(outcome.certificate_verified, Some(false));
+    let good = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: vec![vec![1]],
+            verified: true,
+        })
+    };
+    let verified = tls_probe(public("93.184.216.34")?, PORT, "example.org", &limits(1)?, &good, &fixed_clock)?;
+    assert!(verified.succeeded);
+    assert_eq!(verified.certificate_verified, Some(true));
+    Ok(())
+}
+
+
+#[test]
 fn tls_probe_bounds_the_chain_and_reports_failures() -> TestResult {
-    let long = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| Ok(vec![vec![0]; MAX_CHAIN_CERTS + 1]);
-    let big = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| Ok(vec![vec![0; MAX_CERT_BYTES + 1]]);
+    let long = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: vec![vec![0]; MAX_CHAIN_CERTS + 1],
+            verified: true,
+        })
+    };
+    let big = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: vec![vec![0; MAX_CERT_BYTES + 1]],
+            verified: true,
+        })
+    };
     let failing = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| Err(io::Error::other("alert"));
     let address = public("93.184.216.34")?;
     let too_large = |error: Option<ProbeError>| matches!(error, Some(ProbeError::ChainTooLarge { .. }));
@@ -476,7 +518,10 @@ fn tls_probe_bounds_the_chain_and_reports_failures() -> TestResult {
     let clock = || Duration::from_secs(now.get());
     let slow = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
         now.set(SLOW_STEP_SECONDS);
-        Ok(Vec::new())
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
     };
     let error_2 = tls_probe(address, PORT, "h", &limits(1)?, &slow, &clock)
         .err()
@@ -546,7 +591,12 @@ fn a_zero_timeout_fails_every_probe_kind_before_the_transport() -> TestResult {
     let zero = zero_timeout()?;
     let address = public("93.184.216.34")?;
     let connect = |_: SocketAddr, _: Duration| Ok(());
-    let handshake = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| Ok(Vec::new());
+    let handshake = |_: SocketAddr, _: &str, _: Duration, _: usize, _: usize| {
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
+    };
     let timed_out = |error: Option<ProbeError>| matches!(error, Some(ProbeError::Timeout { .. }));
     assert!(timed_out(tcp_probe(address, PORT, &zero, &connect, &fixed_clock).err()));
     assert!(timed_out(tls_probe(address, PORT, "h", &zero, &handshake, &fixed_clock).err()));
@@ -609,7 +659,10 @@ fn resolvers_and_handshakes_receive_their_caps() -> TestResult {
     assert_eq!(*caps.borrow(), vec![MAX_DNS_ANSWERS, MAX_DNS_ANSWERS]);
     let handshake = |_: SocketAddr, _: &str, _: Duration, certs: usize, bytes: usize| {
         caps.borrow_mut().extend([certs, bytes]);
-        Ok(Vec::new())
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
     };
     tls_probe(public("93.184.216.34")?, PORT, "h", &limits(1)?, &handshake, &fixed_clock)?;
     assert_eq!(caps.borrow().get(TWO_REDIRECTS..), Some(&[MAX_CHAIN_CERTS, MAX_CERT_BYTES][..]));

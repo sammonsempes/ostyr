@@ -36,16 +36,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use synthetic_checks::error::ProbeError;
+use synthetic_checks::http::load_roots;
 use synthetic_checks::load::load_checks;
 use synthetic_checks::model::{Check, CheckFile};
-use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse};
+use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, Presented};
 use synthetic_checks::round::{new_runner, reload_checks, RoundReport};
 use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{
-    apply_live, boxed_reload_audit, explicit_port, failure_label, finish_code, last_refused, literal_target, live_state, load_service, log_round,
-    open_live, pause, probe_check, run_probe, run_service, seconds_since_epoch, serve_rounds, skip_refused_literals, start_spawning, start_with,
-    stop_on_signals, store_alerts, store_inventory, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals, RunControl,
-    ServiceSettings, FAILURE_EXIT_CODE, IDLE_SUMMARY_ROUNDS, PAUSE_SLICE, ROUND_CAP_EXIT_CODE,
+    apply_live, boxed_reload_audit, explicit_port, failure_label, finish_code, last_refused, literal_target, live_loader, live_state, load_service,
+    log_round, open_live, pause, probe_check, run_probe, run_service, seconds_since_epoch, serve_rounds, skip_refused_literals, start_spawning,
+    start_with, stop_on_signals, store_alerts, store_inventory, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals,
+    RunControl, ServiceSettings, FAILURE_EXIT_CODE, IDLE_SUMMARY_ROUNDS, PAUSE_SLICE, ROUND_CAP_EXIT_CODE,
 };
 use synthetic_checks::target::METADATA_V4;
 use synthetic_checks::types::{Clock, Leaves, SendBatches, WallNanos};
@@ -483,10 +484,13 @@ fn with_sample_tools<Output>(
         }
     };
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |socket: SocketAddr, name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+    let handshake = |socket: SocketAddr, name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
         fake.server_names.lock().map_err(|_| io::Error::other("poisoned"))?.push(name.to_owned());
         fake.port_seen.store(u64::from(socket.port()), Ordering::SeqCst);
-        Ok(fake.chain.clone())
+        Ok(Presented {
+            chain: fake.chain.clone(),
+            verified: true,
+        })
     };
     let clock = || Duration::from_secs(clock_seconds.load(Ordering::SeqCst));
     body(&ProbeTools {
@@ -584,6 +588,53 @@ fn probe_check_counts_refusals_and_logs_no_target() -> TestResult {
 }
 
 
+fn tls_probe_with_roots_check(dir: &Path, with_ca: bool, ca_pem: &str) -> Result<(bool, usize), Box<dyn std::error::Error>> {
+    let ca_path = dir.join("ca.pem");
+    fs::write(&ca_path, ca_pem)?;
+    let ca_line = if with_ca {
+        format!("ca_file: {}\n", ca_path.display())
+    } else {
+        String::new()
+    };
+    fs::write(dir.join("checks.yaml"), format!("{ca_line}{}", one_check("tls", "127.0.0.1")))?;
+    let settings_file = dir.join("service.yaml");
+    fs::write(&settings_file, service_text(dir, "acme", "paris"))?;
+    let live = live_loader(settings_file.clone(), load_service(&settings_file)?)()?;
+    let expected = load_roots(Some(&ca_path.display().to_string()))?;
+    assert!(!expected.is_empty());
+    let check = live.checks.checks.first().ok_or("no check")?.clone();
+    let chain = chain::chain_of("web.example", &[])?;
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, roots: &[Vec<u8>]| {
+        Ok(Presented {
+            chain: chain.clone(),
+            verified: roots == expected.as_slice(),
+        })
+    };
+    let fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let clock_seconds = AtomicU64::new(0);
+    let leaves = Leaves::default();
+    let verdict = with_tools(&fake, &clock_seconds, |tools| {
+        let rooted = ProbeTools {
+            handshake: &handshake,
+            ..*tools
+        };
+        probe_check(&check, &live, &rooted, &Refusals::default(), &leaves)
+    });
+    let pending = leaves.lock().map_err(|_poisoned| "poisoned")?.len();
+    Ok((verdict, pending))
+}
+
+
+#[test]
+fn the_snapshot_roots_reach_the_real_handshake_and_decide_the_verdict() -> TestResult {
+    let dir = tempdir()?;
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    assert_eq!(tls_probe_with_roots_check(dir.path(), true, &pki.ca_pem)?, (true, 1));
+    assert_eq!(tls_probe_with_roots_check(dir.path(), false, &pki.ca_pem)?, (false, 0));
+    Ok(())
+}
+
+
 #[test]
 fn a_status_that_is_not_a_success_fails_without_an_error() -> TestResult {
     let dir = tempdir()?;
@@ -603,7 +654,12 @@ fn a_status_that_is_not_a_success_fails_without_an_error() -> TestResult {
     };
     let connect = |_socket: SocketAddr, _left: Duration| Ok(());
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| Ok(Vec::new());
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
+    };
     let clock = || Duration::ZERO;
     let tools = ProbeTools {
         resolve: &resolve,
