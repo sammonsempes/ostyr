@@ -7,7 +7,7 @@ mod types;
 
 
 use refuse::refusing;
-use server::{ca_signed, finish, self_signed, serve, Behaviour, HOST};
+use server::{ca_signed, ca_signed_for, finish, self_signed, serve, Behaviour, HOST};
 use std::io::ErrorKind;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -315,10 +315,42 @@ fn proxy_variables_are_ignored() -> TestResult {
 fn the_handshake_returns_the_self_signed_leaf() -> TestResult {
     let pki = self_signed()?;
     let served = serve(Some(pki.config.clone()), reply("200 OK", "", ""), TWO)?;
-    let chain = tls_handshake(served.address, HOST, LEFT, TEN, CERT_CAP)?;
-    assert_eq!(chain, vec![pki.leaf_der.clone()]);
+    let presented = tls_handshake(served.address, HOST, LEFT, TEN, CERT_CAP, &[])?;
+    assert_eq!(presented.chain, vec![pki.leaf_der.clone()]);
+    assert!(!presented.verified);
     let seen = finish(served)?;
     assert_eq!(seen.get(1).map(String::as_str), Some("HEAD / HTTP/1.1"));
+    Ok(())
+}
+
+
+const LONG_AGO: (i32, i32) = (2000, 2001);
+
+
+fn handshake_verdict(names: &[&str], years: Option<(i32, i32)>, trusted: bool, target: &str) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+    let pki = ca_signed_for(names, years)?;
+    let served = serve(Some(pki.config.clone()), reply("200 OK", "", ""), TWO)?;
+    let roots = if trusted { vec![pki.ca_der.clone()] } else { Vec::new() };
+    let presented = tls_handshake(served.address, target, LEFT, TEN, CERT_CAP, &roots)?;
+    finish(served)?;
+    Ok((presented.verified, presented.chain == vec![pki.leaf_der.clone()]))
+}
+
+
+#[test]
+fn the_handshake_verifies_a_leaf_from_a_trusted_ca() -> TestResult {
+    assert_eq!(handshake_verdict(&[HOST], None, true, HOST)?, (true, true));
+    Ok(())
+}
+
+
+#[test]
+fn the_handshake_reports_an_untrusted_wrong_name_expired_or_wrong_ip_leaf_unverified() -> TestResult {
+    assert_eq!(handshake_verdict(&[HOST], None, false, HOST)?, (false, true));
+    assert_eq!(handshake_verdict(&["other.example"], None, true, HOST)?, (false, true));
+    assert_eq!(handshake_verdict(&[HOST], Some(LONG_AGO), true, HOST)?, (false, true));
+    assert_eq!(handshake_verdict(&["10.9.9.9"], None, true, "127.0.0.1")?, (false, true));
+    assert_eq!(handshake_verdict(&["127.0.0.1"], None, true, "127.0.0.1")?, (true, true));
     Ok(())
 }
 
@@ -327,7 +359,7 @@ fn the_handshake_returns_the_self_signed_leaf() -> TestResult {
 fn the_handshake_to_a_closed_port_fails() -> TestResult {
     let refused = refusing()?;
     let closed = refused.address;
-    assert!(tls_handshake(closed, HOST, LEFT, TEN, CERT_CAP).is_err());
+    assert!(tls_handshake(closed, HOST, LEFT, TEN, CERT_CAP, &[]).is_err());
     assert_eq!(closed.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     Ok(())
 }

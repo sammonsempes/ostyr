@@ -67,7 +67,7 @@ pub fn note_leaf(leaves: &Leaves, check: &Check, outcome: &ProbeOutcome) {
     let leaf = outcome
         .certificate_chain
         .first()
-        .filter(|der| check.kind == CheckKind::Tls && outcome.succeeded && der.len() <= MAX_CERT_BYTES);
+        .filter(|der| check.kind == CheckKind::Tls && outcome.succeeded && outcome.certificate_verified == Some(true) && der.len() <= MAX_CERT_BYTES);
     if let Some(der) = leaf {
         leaves
             .lock()

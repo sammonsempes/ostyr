@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use synthetic_checks::error::ProbeError;
 use synthetic_checks::load::load_checks;
 use synthetic_checks::model::{Check, CheckFile};
-use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse};
+use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, Presented};
 use synthetic_checks::round::{new_runner, reload_checks, RoundReport};
 use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{
@@ -483,10 +483,13 @@ fn with_sample_tools<Output>(
         }
     };
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |socket: SocketAddr, name: &str, _left: Duration, _certs: usize, _bytes: usize| {
+    let handshake = |socket: SocketAddr, name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
         fake.server_names.lock().map_err(|_| io::Error::other("poisoned"))?.push(name.to_owned());
         fake.port_seen.store(u64::from(socket.port()), Ordering::SeqCst);
-        Ok(fake.chain.clone())
+        Ok(Presented {
+            chain: fake.chain.clone(),
+            verified: true,
+        })
     };
     let clock = || Duration::from_secs(clock_seconds.load(Ordering::SeqCst));
     body(&ProbeTools {
@@ -603,7 +606,12 @@ fn a_status_that_is_not_a_success_fails_without_an_error() -> TestResult {
     };
     let connect = |_socket: SocketAddr, _left: Duration| Ok(());
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| Ok(Vec::new());
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
+    };
     let clock = || Duration::ZERO;
     let tools = ProbeTools {
         resolve: &resolve,

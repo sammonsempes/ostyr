@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
-use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse};
+use synthetic_checks::probe::{FetchCaps, HttpRequest, HttpResponse, Presented};
 use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{load_service, start_spawning, ProbeTools, RunControl};
 use synthetic_checks::types::Clock;
@@ -128,7 +128,12 @@ fn a_refused_reload_thread_leaves_no_watcher_thread_when_the_error_returns() -> 
     };
     let connect = |_socket: SocketAddr, _left: Duration| Ok(());
     let ping = |_address: IpAddr, _left: Duration| Ok(());
-    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| Ok(Vec::new());
+    let handshake = |_socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize, _roots: &[Vec<u8>]| {
+        Ok(Presented {
+            chain: Vec::new(),
+            verified: true,
+        })
+    };
     let clock = || Duration::ZERO;
     let wall = || Some(0);
     let samples = SampleTotals::default();

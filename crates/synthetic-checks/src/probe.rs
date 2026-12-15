@@ -433,7 +433,15 @@ pub fn icmp_probe(address: CheckedAddr, limits: &ProbeLimits, ping: &Ping<'_>, c
 }
 
 
-/// A TLS probe: the handshake returns the presented chain (DER, leaf first), kept for the certificate inventory.
+/// What a handshake saw: the presented chain (DER, leaf first) and whether it verified against the roots and the server name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presented {
+    pub chain: Vec<Vec<u8>>,
+    pub verified: bool,
+}
+
+
+/// A TLS probe: succeeds only for a verified, non-empty chain, which is then kept for the certificate inventory.
 pub fn tls_probe(
     address: CheckedAddr,
     port: u16,
@@ -444,16 +452,17 @@ pub fn tls_probe(
 ) -> Result<ProbeOutcome, ProbeError> {
     let deadline = start_deadline(clock, limits.timeout);
     let left = remaining(clock, &deadline)?;
-    let chain = handshake(probe_socket(address, port), server_name, left, MAX_CHAIN_CERTS, MAX_CERT_BYTES).map_err(ProbeError::Transport)?;
+    let Presented { chain, verified } =
+        handshake(probe_socket(address, port), server_name, left, MAX_CHAIN_CERTS, MAX_CERT_BYTES).map_err(ProbeError::Transport)?;
     remaining(clock, &deadline)?;
     check_chain(&chain)?;
     Ok(ProbeOutcome {
         status: None,
         latency_ms: latency_ms(clock, &deadline),
-        succeeded: !chain.is_empty(),
+        succeeded: verified && !chain.is_empty(),
         body_excerpt: String::new(),
         certificate_chain: chain,
-        certificate_verified: None,
+        certificate_verified: Some(verified),
     })
 }
 
