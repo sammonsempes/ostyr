@@ -10,8 +10,8 @@ use arc_swap::ArcSwapOption;
 use core_api::mfa_step_up::{
     alive, begin_step_up, check_row, complete_step_up, count_attempt, join_failure, lock_tables, mfa_proof_of, proof_at, run_begin, run_complete,
     store_ceremony, store_proof, take_ceremony, target_of, valid_request_id, zitadel_of, PendingRequest, StepUpCaller, StepUpCeremony, StepUpError,
-    StepUpOrigin, StepUpProof, StepUpTables, StepUpTarget, MAX_PROOFS, MAX_PROOFS_PER_SUBJECT, MAX_STEP_UP_ATTEMPTS, MAX_STEP_UP_CEREMONIES,
-    MAX_TRACKED_REQUESTS, REQUEST_LIFETIME_SECONDS, STEP_UP_PROOF_SECONDS,
+    StepUpOrigin, StepUpProof, StepUpTables, StepUpTarget, MAX_CEREMONIES_PER_SUBJECT, MAX_PROOFS, MAX_PROOFS_PER_SUBJECT, MAX_STEP_UP_ATTEMPTS,
+    MAX_STEP_UP_CEREMONIES, MAX_TRACKED_REQUESTS, REQUEST_LIFETIME_SECONDS, STEP_UP_PROOF_SECONDS,
 };
 use core_api::model::{ApiState, OidcRuntime};
 use core_api::zitadel_login::{CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime};
@@ -138,6 +138,18 @@ const REQ_OLD: &str = "00000000000000000000000000000004";
 
 
 const REQ_FAIL: &str = "00000000000000000000000000000005";
+
+
+const PREFIX_OWN: &str = "1111";
+
+
+const PREFIX_STRANGER: &str = "2222";
+
+
+const SUBJECT_STRANGER: &str = "77";
+
+
+const RACERS: usize = 16;
 
 
 const READS_AFTER_COMPLETE: u64 = 3;
@@ -428,6 +440,8 @@ fn row(requester: &str, age: i64, pending: bool) -> PendingRequest {
 
 fn rows(_tenant: &str, request_id: &str) -> Result<Option<PendingRequest>, StepUpError> {
     match request_id {
+        id if id.starts_with(PREFIX_OWN) => Ok(Some(row(USER, ROW_AGE, true))),
+        id if id.starts_with(PREFIX_STRANGER) => Ok(Some(row(STRANGER, ROW_AGE, true))),
         REQ_GOOD | REQ_SECOND => Ok(Some(row(USER, ROW_AGE, true))),
         REQ_OTHER => Ok(Some(row(STRANGER, ROW_AGE, true))),
         REQ_USED => Ok(Some(row(USER, ROW_AGE, false))),
@@ -1412,5 +1426,141 @@ fn zitadel_text_assertion_bytes_and_tokens_reach_no_error_log_or_source() -> Tes
         .iter()
         .filter(|marker| **marker != "PEERIDMARKER")
         .all(|marker| !texts.contains(marker)));
+    Ok(())
+}
+
+
+fn numbered(prefix: &str, index: usize) -> String {
+    format!("{prefix}{index:028}")
+}
+
+
+fn stranger_of(env: &Env) -> StepUpCaller {
+    let mut binding = fingerprint_binding();
+    binding.subject = SUBJECT_STRANGER.to_owned();
+    StepUpCaller {
+        tenant: env.caller.tenant.clone(),
+        user: STRANGER.to_owned(),
+        binding: Some(binding),
+    }
+}
+
+
+async fn begin_as(env: &Env, caller: &StepUpCaller, request_id: &str) -> Result<core_api::mfa_step_up::StepUpChallenge, StepUpError> {
+    begin_step_up(&env.fx.state, (caller, &env.origin), &target(request_id)).await
+}
+
+
+async fn fill_own(env: &Env) -> TestResult {
+    for index in 0..MAX_CEREMONIES_PER_SUBJECT {
+        begin(env, &numbered(PREFIX_OWN, index)).await?;
+    }
+    Ok(())
+}
+
+
+fn tallies(env: &Env) -> (usize, usize, usize) {
+    (calls_of(&env.zit).len(), lock(&env.zit.starts).len(), deletes_of(&env.zit).len())
+}
+
+
+#[tokio::test]
+async fn a_fifth_ceremony_of_one_subject_is_refused_before_any_zitadel_call() -> TestResult {
+    let env = env()?;
+    fill_own(&env).await?;
+    let before = tallies(&env);
+    assert_eq!(
+        begin(&env, &numbered(PREFIX_OWN, MAX_CEREMONIES_PER_SUBJECT)).await.err(),
+        Some(StepUpError::TooManyCeremonies)
+    );
+    assert_eq!(tallies(&env), before);
+    assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), MAX_CEREMONIES_PER_SUBJECT);
+    assert!(reasons(&env)?.contains(&"too_many_ceremonies".to_owned()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn another_subject_and_a_replacing_begin_are_still_accepted_at_the_subject_cap() -> TestResult {
+    let env = env()?;
+    fill_own(&env).await?;
+    begin_as(&env, &stranger_of(&env), &numbered(PREFIX_STRANGER, 0)).await?;
+    begin(&env, &numbered(PREFIX_OWN, 0)).await?;
+    assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), MAX_CEREMONIES_PER_SUBJECT + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_expired_or_completed_ceremony_frees_its_slot() -> TestResult {
+    let env = env()?;
+    fill_own(&env).await?;
+    lock_tables(&env.fx.state)
+        .ceremonies
+        .values_mut()
+        .for_each(|held| held.expires = OffsetDateTime::UNIX_EPOCH);
+    begin(&env, &numbered(PREFIX_OWN, MAX_CEREMONIES_PER_SUBJECT)).await?;
+    assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), 1);
+    for index in 1..MAX_CEREMONIES_PER_SUBJECT {
+        begin(&env, &numbered(PREFIX_OWN, index)).await?;
+    }
+    assert_eq!(
+        begin(&env, &numbered(PREFIX_OWN, MAX_CEREMONIES_PER_SUBJECT + 1)).await.err(),
+        Some(StepUpError::TooManyCeremonies)
+    );
+    assert!(complete(&env, &numbered(PREFIX_OWN, 1), Vec::new()).await.is_err());
+    begin(&env, &numbered(PREFIX_OWN, MAX_CEREMONIES_PER_SUBJECT + 1)).await?;
+    Ok(())
+}
+
+
+#[test]
+fn racing_stores_of_one_subject_end_with_exactly_the_cap() -> TestResult {
+    let env = env()?;
+    let tables = Mutex::new(StepUpTables::default());
+    let live = live_runtime(&env)?;
+    let now = OffsetDateTime::now_utc();
+    let later = now + Duration::hours(1);
+    let jobs = (0..RACERS)
+        .map(|index| {
+            Ok((
+                proof_key(&env.caller.tenant, USER, &numbered(PREFIX_OWN, index)),
+                ceremony_of(&env, later)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, TestError>>()?;
+    let outcomes: Vec<Result<(), StepUpError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|job| scope.spawn(|| store_ceremony(&mut lock(&tables), job, Some(&live), now).0))
+            .collect();
+        handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
+    });
+    assert_eq!(outcomes.len(), RACERS);
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), MAX_CEREMONIES_PER_SUBJECT);
+    assert!(outcomes
+        .iter()
+        .filter_map(|outcome| outcome.err())
+        .all(|error| error == StepUpError::TooManyCeremonies));
+    assert_eq!(lock(&tables).ceremonies.len(), MAX_CEREMONIES_PER_SUBJECT);
+    Ok(())
+}
+
+
+#[test]
+fn the_same_subject_name_in_another_tenant_has_its_own_slots() -> TestResult {
+    let env = env()?;
+    let live = live_runtime(&env)?;
+    let now = OffsetDateTime::now_utc();
+    let later = now + Duration::hours(1);
+    let mut tables = StepUpTables::default();
+    (0..MAX_CEREMONIES_PER_SUBJECT).try_for_each(|index| {
+        let key = proof_key("other-tenant", USER, &numbered(PREFIX_OWN, index));
+        store_ceremony(&mut tables, (key, ceremony_of(&env, later)?), Some(&live), now).0?;
+        Ok::<_, TestError>(())
+    })?;
+    let key = proof_key(&env.caller.tenant, USER, &numbered(PREFIX_OWN, 0));
+    store_ceremony(&mut tables, (key, ceremony_of(&env, later)?), Some(&live), now).0?;
+    assert_eq!(tables.ceremonies.len(), MAX_CEREMONIES_PER_SUBJECT + 1);
     Ok(())
 }
