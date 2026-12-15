@@ -8,6 +8,8 @@ mod isolation;
 mod isolation_common;
 mod kill;
 mod outcome;
+#[path = "../../../sys-windows/tests/suite/pe.rs"]
+mod pe;
 mod release;
 #[path = "../session_support/types.rs"]
 mod session_support;

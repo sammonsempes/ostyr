@@ -385,6 +385,29 @@ fn a_hostile_or_taken_name_creates_nothing() -> TestResult {
 
 
 #[test]
+fn a_dangling_symlink_at_the_name_is_refused_and_creates_nothing_outside() -> TestResult {
+    let inside = staged("OstyrW13B3CLink")?;
+    let root = &inside.directory.path;
+    let outside = staged("OstyrW13B3COutside")?;
+    let target = outside.directory.path.join("created-through-the-link.exe");
+    std::os::windows::fs::symlink_file(&target, root.join("link.exe"))?;
+    let verdict = create_new_executable(&inside.directory, "link.exe");
+    assert!(
+        matches!(
+            verdict,
+            Err(UpdateFileError::Windows {
+                operation: "CreateFileW",
+                ..
+            })
+        ),
+        "{verdict:?}"
+    );
+    assert!(!target.exists());
+    Ok(())
+}
+
+
+#[test]
 fn a_directory_that_gained_a_writer_creates_no_executable() -> TestResult {
     let staged = staged("OstyrW13B3AWriter")?;
     let root = &staged.directory.path;

@@ -15,12 +15,12 @@ use agent_channel::types::{ExecuteFn, PauseFuture, SpawnFn};
 use agent_windows::error::RunError;
 use agent_windows::install::hex_text;
 use agent_windows::model::{RunEnd, RunRequest};
-use agent_windows::serve::{exit_number, start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
+use agent_windows::serve::{exit_number, keep_stage, start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
     boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, FAILURE_CUT_MARKER,
     MAX_FAILURE_CHARS,
 };
-use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn};
+use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn, StageHook};
 use serde_json::json;
 use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
@@ -559,7 +559,7 @@ fn update_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, exe
 }
 
 
-fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn)) -> TestResult {
+fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook)) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
     let agent_path = made.state.join("agent.yaml");
@@ -591,7 +591,7 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
     run_isolation(
         &made,
         config_with(isolate_then_wait_for_restart),
-        (applied_fake, active_fake, range_fake, spawn_named),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -611,7 +611,7 @@ fn start_with_gives_the_session_a_kill_executor_that_runs_the_production_termina
     run_isolation(
         &made,
         config_with(kill_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -631,7 +631,7 @@ fn start_with_gives_the_session_a_change_policy_executor_that_applies_through_th
     run_isolation(
         &made,
         config_with(change_policy_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let applied: Vec<serde_json::Value> = spooled
@@ -716,7 +716,7 @@ fn a_service_stop_ends_a_held_confirmation_as_unconfirmed_through_the_production
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(held_change_then_stop)),
-                (applied_fake, active_fake, range_fake, spawn_named),
+                (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
             ),
         )
         .await
@@ -758,7 +758,7 @@ fn start_with_spawn(spawn: SpawnFn) -> Result<Result<(), ServeError>, Box<dyn st
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session)),
-                (applied_fake, active_fake, range_fake, spawn),
+                (applied_fake, active_fake, range_fake, spawn, keep_stage),
             ),
         )
         .await
@@ -954,7 +954,7 @@ fn start_with_gives_the_session_an_update_executor_that_stages_through_the_produ
     run_isolation(
         &made,
         config_with(update_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<serde_json::Value> = spooled

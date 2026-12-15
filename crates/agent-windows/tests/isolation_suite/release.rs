@@ -20,7 +20,7 @@ use agent_windows::release::{
     filters_after, named_start_error, parse_action, release_audited, release_result, run_isolation_with, start_state, state_at_start,
     IsolationAction, IsolationOps, RESULT_ABSENT, RESULT_FAILED, RESULT_OK,
 };
-use agent_windows::serve::{dispatch, parse_mode, start_site, start_with_isolation, Mode, ServeError, StartError, Started, NO_HOOKS};
+use agent_windows::serve::{dispatch, keep_stage, parse_mode, start_site, start_with_isolation, Mode, ServeError, StartError, Started, NO_HOOKS};
 use agent_windows::session::SessionConfig;
 use core_audit::log::genesis_log;
 use isolation::{agent_with, isolation_env, listed_isolated, ranged};
@@ -561,7 +561,7 @@ fn the_entry_point_hands_the_session_the_compiled_version_the_heartbeat_sends() 
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &NO_HOOKS, None, config),
-                (applied_fake, listed_isolated, ranged, spawn_named),
+                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
             ),
         )
         .await
@@ -604,7 +604,7 @@ fn the_start_audits_the_found_state_before_it_reports_running() -> TestResult {
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &hooks, None, config),
-                (applied_fake, listed_isolated, ranged, spawn_named),
+                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
             ),
         )
         .await
@@ -724,6 +724,177 @@ fn only_a_missing_file_is_the_site_not_started_refusal() -> TestResult {
     assert!(matches!(
         named_start_error(StartError::Audit(core_audit::error::AuditError::Io(other()))),
         ServeError::Start(StartError::Audit(_))
+    ));
+    Ok(())
+}
+
+
+const UPDATE_VERSION: &str = "999.0.0";
+
+
+const UPDATE_PARTS: [u16; 4] = [999, 0, 0, 0];
+
+
+const RELEASE_SEED: u8 = 1;
+
+
+const SEED_BYTES: usize = 32;
+
+
+const NONCE_BYTES: usize = 16;
+
+
+const UPDATE_NOW: u64 = 1_000;
+
+
+const FAR_FUTURE: u64 = u64::MAX / 2;
+
+
+const KEYS: &str = "keys:\n  - id: release-1\n    public_key: iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n    not_before: 0\n    not_after: 4611686018427387903\n    revoked: false\n";
+
+
+fn update_content() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    crate::pe::pe_file(&crate::pe::VersionSpec {
+        version: UPDATE_PARTS,
+        ..crate::pe::sysmon_spec()
+    })
+}
+
+
+fn update_now() -> u64 {
+    UPDATE_NOW
+}
+
+
+fn fetch_the_content(sha256: &str, size: u64, directory: &Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError> {
+    let content = update_content().map_err(|_error| agent_channel::error::FetchError::Connect)?;
+    fs::write(directory.join(format!("{sha256}.exe")), content).map_err(|_error| agent_channel::error::FetchError::Connect)?;
+    Ok(agent_channel::model::Staged {
+        path: directory.join(sha256),
+        sha256: sha256.to_owned(),
+        size,
+    })
+}
+
+
+fn good_stage(stage: &mut agent_windows::update_stage::StageEnv) {
+    stage.now = update_now;
+    stage.protect = isolation::protect_plain;
+    stage.fetch = Box::new(|_runtime, sha256, size, directory| fetch_the_content(sha256, size, directory));
+    match isolation::fake_swap(&stage.state_dir) {
+        Ok(swap) => stage.swap = swap,
+        Err(error) => tracing::error!(%error, "the fixture program directory was not made"),
+    }
+}
+
+
+fn update_command() -> Result<agent_command::model::Command, Box<dyn std::error::Error>> {
+    let content = update_content()?;
+    let sha256 = agent_windows::install::hex_text(&sys_windows::service_plan::executable_digest(&content));
+    let size = u64::try_from(content.len())?;
+    let release_signature = agent_command::release::sign_release(&[RELEASE_SEED; SEED_BYTES], "windows", UPDATE_VERSION, &sha256, size)?;
+    Ok(agent_command::model::Command {
+        key_id: "k".to_owned(),
+        key_class: agent_command::model::KeyClass::Sensitive,
+        agent_id: "pc01".to_owned(),
+        tenant: "lab".to_owned(),
+        issued_at: 1,
+        expires_at: FAR_FUTURE,
+        sequence: 1,
+        nonce: [0; NONCE_BYTES],
+        action: agent_command::model::Action::Update {
+            version: UPDATE_VERSION.to_owned(),
+            sha256,
+            size,
+            release_signature,
+        },
+    })
+}
+
+
+fn send_update(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let update = executors.update.ok_or("no update executor")?;
+    update(update_command()?).map_err(|refused| refused.to_string())?;
+    Ok(())
+}
+
+
+fn update_then_wait<'a>(_agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    let sent = send_update(executors);
+    Box::pin(async move {
+        match sent {
+            Ok(()) => std::future::pending::<u64>().await,
+            Err(error) => {
+                tracing::error!(%error, "the update was not sent");
+                1
+            }
+        }
+    })
+}
+
+
+#[test]
+fn an_installed_update_ends_the_service_with_the_restart_error_through_the_production_wiring() -> TestResult {
+    isolation::force_logging()?;
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    fs::write(made.state.join("release-keys.yaml"), KEYS)?;
+    fs::write(made.state.join("command.state"), "")?;
+    let config = SessionConfig {
+        pause: never_pause,
+        max_cycles: MANY_CYCLES,
+        cycles: update_then_wait,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start_with_isolation(
+                &made.state,
+                &made.spool,
+                MANY_ROUNDS,
+                (empty_output, parked, accept_any_entries),
+                (Box::pin(std::future::pending()), &NO_HOOKS, None, config),
+                (applied_fake, listed_isolated, ranged, spawn_named, good_stage),
+            ),
+        )
+        .await
+    };
+    let result = runtime
+        .block_on(guarded)
+        .map_err(|_| "hang guard: the installed update never ended the service")?;
+    assert!(matches!(result, Err(ServeError::UpdateRestart)), "{result:?}");
+    assert_eq!(agent_windows::serve::exit_number(&result), agent_windows::serve::EXIT_UPDATE_RESTART);
+    let program = made.state.join("program");
+    assert_eq!(fs::read(program.join(isolation::PROGRAM_FILE_NAME))?, update_content()?);
+    assert_eq!(fs::read(program.join("ostyr-agent-windows.previous.exe"))?, isolation::OLD_IMAGE);
+    assert!(made.state.join("update").join("pending").is_file());
+    let spooled = fs::read_to_string(&made.spool)?;
+    assert!(spooled.contains("update_installing"), "{spooled}");
+    Ok(())
+}
+
+
+async fn ready_interrupt() -> std::io::Result<()> {
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_that_is_ready_with_the_update_end_wins_and_the_end_alone_sets_the_flag() -> TestResult {
+    let root = tempdir()?;
+    let stage = isolation::stage_base(root.path())?;
+    let flag = AtomicBool::new(false);
+    stage.end.notify_one();
+    agent_windows::serve::interrupt_or_update(Box::pin(ready_interrupt()), &stage, &flag).await?;
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(matches!(agent_windows::serve::update_exit(Ok(()), &flag), Ok(())));
+    agent_windows::serve::interrupt_or_update(Box::pin(std::future::pending()), &stage, &flag).await?;
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(matches!(agent_windows::serve::update_exit(Ok(()), &flag), Err(ServeError::UpdateRestart)));
+    assert!(matches!(
+        agent_windows::serve::update_exit(Err(ServeError::RoundCap), &flag),
+        Err(ServeError::RoundCap)
     ));
     Ok(())
 }

@@ -9,6 +9,11 @@ use crate::outcome::{append_line, line_of, note_loss, OutcomeSink};
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::policy_change::WORD_BUSY;
 use crate::types::{OpenFn, OpenStagedFn, ProtectFn, StageFetchFn};
+use crate::update_install::{update_line, HeldImage};
+use crate::update_swap::{
+    install_staged, production_swap, Sinks, SwapEnv, INSTALLING_ACTION, WORD_INSTALLING, WORD_INSTALL_BROKEN, WORD_SPOOL_UNAVAILABLE,
+    WORD_UPDATE_INSTALLING,
+};
 use agent_channel::error::{AppError, ChannelError, FetchError};
 use agent_channel::fetch::fetch_package;
 use agent_channel::model::{ClientTlsPaths, ExecuteRefusal, FetchPlatform};
@@ -34,6 +39,7 @@ use sys_windows::service_plan::executable_digest;
 use sys_windows::types::{DirAclError, ProtectedDir, VersionParts};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -128,6 +134,8 @@ pub struct StageEnv {
     pub version: &'static str,
     pub slot: AtomicBool,
     pub pending: Mutex<VecDeque<UpdateOrder>>,
+    pub swap: SwapEnv,
+    pub end: Notify,
 }
 
 
@@ -351,7 +359,7 @@ pub fn update_dial(agent: &agent_channel::agent_app::AgentFile) -> Arc<DialFn> {
 }
 
 
-pub fn production_stage_env(state_dir: &Path, open: OpenFn, dial: Arc<DialFn>) -> StageEnv {
+pub fn production_stage_env(state_dir: &Path, open: OpenFn, dial: Arc<DialFn>, image: Arc<HeldImage>) -> StageEnv {
     StageEnv {
         keys_path: state_dir.join(RELEASE_KEYS_FILE),
         state_dir: state_dir.to_path_buf(),
@@ -363,6 +371,8 @@ pub fn production_stage_env(state_dir: &Path, open: OpenFn, dial: Arc<DialFn>) -
         version: AGENT_WINDOWS_VERSION,
         slot: AtomicBool::new(false),
         pending: Mutex::new(VecDeque::new()),
+        swap: production_swap(image),
+        end: Notify::new(),
     }
 }
 
@@ -573,7 +583,7 @@ pub fn inspect_staged(env: &StageEnv, path: &Path, order: &UpdateOrder) -> Resul
 }
 
 
-fn unreadable_fetch(error: &io::Error) -> &'static str {
+pub fn unreadable_fetch(error: &io::Error) -> &'static str {
     warn!(kind = ?error.kind(), "staged update not readable");
     WORD_FETCH_FAILED
 }
@@ -616,8 +626,8 @@ pub fn fetch_staged(env: &StageEnv, runtime: &Handle, order: &UpdateOrder, stage
 }
 
 
-/// The whole stage, in order; every refusal is a closed word and leaves no staged file.
-pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(), &'static str> {
+/// The whole stage, in order; every refusal is a closed word and leaves no staged file. The two directories stay open for the install.
+pub fn stage_checked(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(ProtectedDir, ProtectedDir), &'static str> {
     check_signature(env, order)?;
     let (update, stage) = protected_directories(env)?;
     check_version(env, order, &update.path)?;
@@ -629,8 +639,14 @@ pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Re
     if pending || occupied {
         Err(WORD_BUSY)
     } else {
-        fetch_staged(env, runtime, order, &stage.path)
+        fetch_staged(env, runtime, order, &stage.path).map(|()| (update, stage))
     }
+}
+
+
+/// The stage alone: the directories are closed again.
+pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Result<(), &'static str> {
+    stage_checked(env, order, runtime).map(|_directories| ())
 }
 
 
@@ -772,18 +788,65 @@ pub fn audit_logged(audit: &AuditLog<File>, entry: NewEntry) -> bool {
 }
 
 
-/// What the update thread runs: the stage, the settled audit record, the outcome line.
+/// The intent record, written before the first rename: the signed tuple again.
+pub fn installing_entry(context: &ReloadContext, order: AdminOrder, update: &UpdateOrder) -> NewEntry {
+    NewEntry {
+        action: INSTALLING_ACTION.to_owned(),
+        parameters: std::iter::once(("result".to_owned(), "installing".to_owned())).collect(),
+        ..started_update_entry(context, order, update)
+    }
+}
+
+
+/// The intent: the audit record, then the state line, both on disk before the first rename; either failing refuses the install.
+pub fn record_intent(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder) -> Result<(), &'static str> {
+    let (audit, context, outcomes) = sinks;
+    if audit_logged(audit, installing_entry(context, order, update)) {
+        append_line(outcomes, update_line(WORD_UPDATE_INSTALLING)).map_err(|loss| {
+            note_loss(outcomes, order, &loss);
+            WORD_SPOOL_UNAVAILABLE
+        })
+    } else {
+        Err(REASON_AUDIT_UNAVAILABLE)
+    }
+}
+
+
+/// The report of a broken install: one state line; a lost one is counted.
+pub fn report_broken(outcomes: &OutcomeSink, order: AdminOrder) {
+    if let Err(loss) = append_line(outcomes, update_line(WORD_INSTALL_BROKEN)) {
+        note_loss(outcomes, order, &loss);
+    }
+}
+
+
+/// What the update thread runs: the stage, the install, the settled audit record, the outcome line, then the end of the service.
 pub fn run_update(env: &StageEnv, sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder, runtime: &Handle) {
     let (audit, context, outcomes) = sinks;
-    let result = stage_update(env, update, runtime);
-    let staged = result.is_ok();
+    let intent = || record_intent(sinks, order, update);
+    let broken = || report_broken(outcomes, order);
+    let result = stage_checked(env, update, runtime).and_then(|(update_dir, stage_dir)| {
+        install_staged(
+            env,
+            update,
+            (&update_dir, &stage_dir),
+            &Sinks {
+                intent: &intent,
+                broken: &broken,
+            },
+        )
+    });
+    let installed = result.is_ok();
     let sequence = order.sequence;
-    info!(sequence, staged, "update settled");
-    let outcome = result.map(|()| WORD_STAGED.to_owned());
+    info!(sequence, installed, "update settled");
+    let outcome = result.map(|()| WORD_INSTALLING.to_owned());
     let written = audit_logged(audit, command_entry(context, order, &outcome, None));
     let line = line_of(outcomes, order, outcome.as_ref().map(|_text| ()).map_err(|word| *word));
     let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
     debug!(written, appended, "update records settled");
+    if installed {
+        env.end.notify_one();
+    }
 }
 
 

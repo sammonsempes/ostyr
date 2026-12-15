@@ -189,6 +189,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         spawn_bridge: spawn_bridge_thread,
         session: idle_session(),
         location: || Ok(()),
+        stage: agent_windows::serve::keep_stage,
     }
 }
 
@@ -279,7 +280,13 @@ fn the_modes_are_parsed_before_anything_is_opened() -> TestResult {
             spool: "spool".into()
         }
     );
-    assert_eq!(parse_mode(&words(&["install"]))?, Mode::Install);
+    assert_eq!(parse_mode(&words(&["install"]))?, Mode::Install { release_keys: None });
+    assert_eq!(
+        parse_mode(&words(&["install", "--release-keys", "keys.yaml"]))?,
+        Mode::Install {
+            release_keys: Some("keys.yaml".into())
+        }
+    );
     [
         words(&[]),
         words(&["service"]),
@@ -287,6 +294,9 @@ fn the_modes_are_parsed_before_anything_is_opened() -> TestResult {
         words(&["service", "state", "spool", "more"]),
         words(&["isolation", "status"]),
         words(&["install", "spool"]),
+        words(&["install", "--keys", "keys.yaml"]),
+        words(&["install", "--release-keys"]),
+        words(&["state", "--release-keys", "keys.yaml"]),
         words(&["Install"]),
         words(&["install", "state", "spool"]),
         words(&["service", "spool"]),

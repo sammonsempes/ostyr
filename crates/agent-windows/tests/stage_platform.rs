@@ -6,14 +6,17 @@ mod types;
 
 use agent_channel::error::FetchError;
 use agent_channel::model::{StagingDir, StagingFault};
+use agent_windows::update_install::open_current_image;
 use agent_windows::update_stage::{
     create_staged_file, fetch_platform, inspect_staged, open_stage_directory, open_staged_file, remove_staged_file, stage_free_bytes, StageEnv,
     UpdateOrder, PROTECT_FN, WORD_DIGEST_MISMATCH, WORD_VERSION_MISMATCH,
 };
+use agent_windows::update_swap::production_swap;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::sync::Mutex;
 use sys_windows::service_plan::executable_digest;
 use types::TestResult;
@@ -41,8 +44,8 @@ fn digest_text(bytes: &[u8]) -> String {
 }
 
 
-fn environment(state: &std::path::Path) -> StageEnv {
-    StageEnv {
+fn environment(state: &std::path::Path) -> Result<StageEnv, Box<dyn std::error::Error>> {
+    Ok(StageEnv {
         keys_path: state.join("release-keys.yaml"),
         state_dir: state.to_path_buf(),
         open: sys_windows::native::open_judged_trusted,
@@ -53,7 +56,9 @@ fn environment(state: &std::path::Path) -> StageEnv {
         version: "0.0.1",
         slot: AtomicBool::new(false),
         pending: Mutex::new(VecDeque::new()),
-    }
+        swap: production_swap(Arc::new(open_current_image()?)),
+        end: tokio::sync::Notify::new(),
+    })
 }
 
 
@@ -121,7 +126,7 @@ fn the_built_agent_is_inspected_by_its_own_pe_file_version() -> TestResult {
     let order = order_of(&bytes, env!("CARGO_PKG_VERSION"))?;
     let path = root.path().join(format!("{}.exe", order.sha256));
     fs::write(&path, &bytes)?;
-    let env = environment(root.path());
+    let env = environment(root.path())?;
     assert_eq!(inspect_staged(&env, &path, &order), Ok(()));
     let other = UpdateOrder {
         version: "65535.0.0".to_owned(),

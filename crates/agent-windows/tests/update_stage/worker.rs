@@ -12,7 +12,9 @@ use agent_windows::dispatch::{
 use agent_windows::isolation::{REASON_AUDIT_UNAVAILABLE, REASON_WORKER_UNAVAILABLE};
 use agent_windows::policy::WORD_STATE_UNREADABLE;
 use agent_windows::policy_change::WORD_BUSY;
-use agent_windows::update_stage::{keep_order, take_order, update_execute_fn, StageEnv, UpdateOrder, STAGE_DIR, UPDATE_DIR, UPDATE_THREAD};
+use agent_windows::update_stage::{
+    keep_order, take_order, update_execute_fn, StageEnv, UpdateOrder, STAGE_DIR, UPDATE_DIR, UPDATE_THREAD, WORD_NOT_NEWER,
+};
 use core_audit::log::genesis_log;
 use core_config::reload::ReloadContext;
 use serde_json::json;
@@ -33,6 +35,15 @@ const POLL: Duration = Duration::from_millis(5);
 
 
 const HOLD: Duration = Duration::from_secs(60);
+
+
+const HANG_GUARD_SECONDS: u64 = 20;
+
+
+const NOT_WAITED_SECONDS: u64 = 0;
+
+
+const BOTH_LOSSES: u64 = 2;
 
 
 const OTHER_SEQUENCE: u64 = 8;
@@ -95,7 +106,7 @@ fn site_fetching(
     let update = StageEnv {
         now: crate::rig::now_fixed,
         fetch: fetch(&calls),
-        ..isolation::stage_base(root.path())
+        ..isolation::stage_base(root.path())?
     };
     let mut environment = isolation::isolation_env(root.path())?;
     environment.spawn = spawn.unwrap_or(spawn_named);
@@ -221,6 +232,13 @@ async fn slot_freed(site: &Site) -> TestResult {
 }
 
 
+async fn ended(site: &Site, guard_seconds: u64) -> bool {
+    tokio::time::timeout(Duration::from_secs(guard_seconds), site.env.update.end.notified())
+        .await
+        .is_ok()
+}
+
+
 fn audit_text(site: &Site) -> String {
     read_or_empty(&site.log_path)
 }
@@ -236,14 +254,22 @@ fn good_order() -> Result<(Vec<u8>, UpdateOrder), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn an_update_order_stages_on_its_own_thread_audits_twice_and_spools_one_ok_line() -> TestResult {
     let (content, order) = good_order()?;
-    let site = site_with(good_behaviour(content), None, None)?;
+    let site = site_with(good_behaviour(content.clone()), None, None)?;
     hold(&site, &order, SEQUENCE)?;
     assert_eq!(drain(&site, vec![update_order(SEQUENCE)]).await?, 1);
     assert_eq!(reason_of(&site, "update", SEQUENCE).await?, "ok");
+    assert!(
+        ended(&site, HANG_GUARD_SECONDS).await,
+        "hang guard: the update thread never asked for the end of the service"
+    );
     let staged = site.root.path().join(UPDATE_DIR).join(STAGE_DIR).join(format!("{}.exe", order.sha256));
-    assert!(staged.is_file());
+    assert!(!staged.exists());
+    assert_eq!(fs::read(site.root.path().join("program").join(isolation::PROGRAM_FILE_NAME))?, content);
     let audit = audit_text(&site);
-    assert!(audit.contains("update.stage_started") && audit.contains("command.update"), "{audit}");
+    assert!(
+        audit.contains("update.stage_started") && audit.contains("update.installing") && audit.contains("command.update"),
+        "{audit}"
+    );
     assert!(audit.contains(&order.sha256) && audit.contains(NEWER));
     assert_eq!(site.calls.load(Ordering::SeqCst), 1);
     Ok(())
@@ -316,7 +342,7 @@ async fn a_second_order_is_busy_and_an_isolate_style_order_is_served_while_the_f
     slot_freed(&site).await?;
     hold(&site, &order, THIRD_SEQUENCE)?;
     drain(&site, vec![update_order(THIRD_SEQUENCE)]).await?;
-    assert_eq!(reason_of(&site, "update", THIRD_SEQUENCE).await?, WORD_BUSY);
+    assert_eq!(reason_of(&site, "update", THIRD_SEQUENCE).await?, WORD_NOT_NEWER);
     Ok(())
 }
 
@@ -412,7 +438,7 @@ fn update_action(order: &UpdateOrder) -> Action {
 #[test]
 fn the_executor_keeps_the_tuple_and_queues_kind_and_sequence_only() -> TestResult {
     let (_content, order) = good_order()?;
-    let env = isolation::update_env(Path::new("/nonexistent"));
+    let env = isolation::update_env(Path::new("/nonexistent"))?;
     let (queue, mut orders) = admin_queue();
     let execute = update_execute_fn(queue, Arc::clone(&env));
     execute(command_of(SEQUENCE, &update_action(&order))?).map_err(|refused| refused.to_string())?;
@@ -426,7 +452,7 @@ fn the_executor_keeps_the_tuple_and_queues_kind_and_sequence_only() -> TestResul
 #[test]
 fn the_executor_refuses_another_action_a_closed_queue_and_too_many_waiting() -> TestResult {
     let (_content, order) = good_order()?;
-    let env = isolation::update_env(Path::new("/nonexistent"));
+    let env = isolation::update_env(Path::new("/nonexistent"))?;
     let (queue, orders) = admin_queue();
     let execute = update_execute_fn(queue, Arc::clone(&env));
     assert_eq!(execute(command_of(SEQUENCE, &Action::Ping)?).err(), Some(ExecuteRefusal::Invalid));
@@ -474,7 +500,7 @@ async fn a_thread_start_that_drops_the_job_frees_the_slot_and_settles_nothing_mo
 
 
 #[tokio::test]
-async fn an_outcome_line_that_cannot_be_appended_is_counted_and_the_update_still_stages() -> TestResult {
+async fn a_spool_that_cannot_take_the_intent_line_refuses_the_install_and_counts_both_losses() -> TestResult {
     let (content, order) = good_order()?;
     let made = site_with(good_behaviour(content), None, None)?;
     let broken = AdminEnv {
@@ -485,17 +511,82 @@ async fn an_outcome_line_that_cannot_be_appended_is_counted_and_the_update_still
     hold(&site, &order, SEQUENCE)?;
     drain(&site, vec![update_order(SEQUENCE)]).await?;
     let mut polls = 0;
-    while site.env.outcomes.failed.load(Ordering::SeqCst) == 0 && polls < POLLS {
+    while site.env.outcomes.failed.load(Ordering::SeqCst) < BOTH_LOSSES && polls < POLLS {
         tokio::time::sleep(POLL).await;
         polls += 1;
     }
-    assert_eq!(site.env.outcomes.failed.load(Ordering::SeqCst), 1);
-    assert!(site
-        .root
-        .path()
-        .join(UPDATE_DIR)
-        .join(STAGE_DIR)
-        .join(format!("{}.exe", order.sha256))
-        .is_file());
+    assert_eq!(site.env.outcomes.failed.load(Ordering::SeqCst), BOTH_LOSSES);
+    assert!(!ended(&site, NOT_WAITED_SECONDS).await, "a refused install must not end the service");
+    assert!(!site.root.path().join(UPDATE_DIR).join("pending").exists());
+    assert_eq!(
+        fs::read(site.root.path().join("program").join(isolation::PROGRAM_FILE_NAME))?,
+        isolation::OLD_IMAGE
+    );
+    Ok(())
+}
+
+
+fn read_only_audit(root: &Path) -> Result<core_audit::log::AuditLog<File>, Box<dyn std::error::Error>> {
+    let path = root.join("read-only.log");
+    fs::write(&path, "")?;
+    Ok(genesis_log(OpenOptions::new().read(true).open(path)?))
+}
+
+
+#[test]
+fn an_intent_whose_audit_cannot_be_written_is_audit_unavailable_and_spools_no_state_line() -> TestResult {
+    let root = tempdir()?;
+    let audit = read_only_audit(root.path())?;
+    let spool = root.path().join("spool");
+    let sink = isolation::sink_at(&spool);
+    let (_content, order) = good_order()?;
+    let verdict = agent_windows::update_stage::record_intent((&audit, &context(), &sink), update_order(SEQUENCE), &order);
+    assert_eq!(verdict, Err(REASON_AUDIT_UNAVAILABLE));
+    assert_eq!(read_or_empty(&spool), "");
+    Ok(())
+}
+
+
+#[test]
+fn an_intent_and_a_broken_report_are_one_state_line_each_and_a_lost_one_is_counted() -> TestResult {
+    let root = tempdir()?;
+    let spool = root.path().join("spool");
+    let sink = isolation::sink_at(&spool);
+    let (_content, order) = good_order()?;
+    let audit = genesis_log(OpenOptions::new().create(true).append(true).open(root.path().join("audit.log"))?);
+    assert_eq!(
+        agent_windows::update_stage::record_intent((&audit, &context(), &sink), update_order(SEQUENCE), &order),
+        Ok(())
+    );
+    agent_windows::update_stage::report_broken(&sink, update_order(SEQUENCE));
+    let text = read_or_empty(&spool);
+    assert!(text.contains("update_installing") && text.contains("install_broken"), "{text}");
+    let lost = isolation::sink_at(&root.path().join("missing").join("spool"));
+    agent_windows::update_stage::report_broken(&lost, update_order(SEQUENCE));
+    assert_eq!(lost.failed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+fn fail_second_and_restore(held: &sys_windows::types::ProtectedDir, from: &str, to: &str) -> io::Result<()> {
+    if from == agent_windows::update_install::UPDATE_TEMP_FILE || from == agent_windows::update_install::PREVIOUS_FILE {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    } else {
+        agent_windows::update_install::rename_in(held, from, to)
+    }
+}
+
+
+#[tokio::test]
+async fn a_broken_install_is_one_state_line_and_an_outcome_and_never_ends_the_service() -> TestResult {
+    let (content, order) = good_order()?;
+    let mut site = site_with(good_behaviour(content), None, None)?;
+    Arc::get_mut(&mut site.env.update).ok_or("the update environment is shared")?.swap.rename = fail_second_and_restore;
+    hold(&site, &order, SEQUENCE)?;
+    drain(&site, vec![update_order(SEQUENCE)]).await?;
+    assert_eq!(reason_of(&site, "update", SEQUENCE).await?, "install_broken");
+    assert!(read_or_empty(&site.spool).contains("\"state\":\"install_broken\""));
+    assert!(!ended(&site, NOT_WAITED_SECONDS).await, "a broken install must not end the service");
+    assert!(site.root.path().join(UPDATE_DIR).join("pending").is_file());
     Ok(())
 }

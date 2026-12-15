@@ -43,6 +43,7 @@ pub mod system;
 pub mod types;
 pub mod update_install;
 pub mod update_stage;
+pub mod update_swap;
 pub mod utf16;
 pub mod winget;
 pub mod winget_find;

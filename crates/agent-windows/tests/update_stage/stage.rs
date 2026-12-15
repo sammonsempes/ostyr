@@ -556,7 +556,7 @@ async fn the_rolled_back_file_over_its_cap_and_a_running_version_that_is_no_vers
     let rig = rig_good(&content)?;
     let odd = StageEnv {
         version: "x",
-        ..isolation::stage_base(rig.root.path())
+        ..isolation::stage_base(rig.root.path())?
     };
     assert_eq!(check_version(&odd, &order, &update_dir(&rig)), Err(WORD_STATE_UNREADABLE));
     let nothing = UpdateOrder {
@@ -600,7 +600,7 @@ async fn a_directory_that_cannot_be_listed_or_stated_is_state_unreadable_before_
                 })
                 .map_err(|_error| sys_windows::types::ServiceError::NotElevated)
         },
-        ..isolation::stage_base(statting.root.path())
+        ..isolation::stage_base(statting.root.path())?
     };
     let keyed = StageEnv {
         now: crate::rig::now_fixed,
@@ -643,7 +643,7 @@ async fn the_second_check_refuses_a_name_that_is_no_digest_and_a_file_that_canno
     assert_eq!(verify_staged(&rig.env, rig.root.path(), &bad), Err(WORD_DIGEST_MISMATCH));
     let unreadable = StageEnv {
         open_staged: write_only,
-        ..isolation::stage_base(rig.root.path())
+        ..isolation::stage_base(rig.root.path())?
     };
     let path = rig.root.path().join("file");
     fs::write(&path, &content)?;
