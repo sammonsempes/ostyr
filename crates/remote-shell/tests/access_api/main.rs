@@ -1,3 +1,4 @@
+mod command;
 mod fake;
 mod fixture;
 #[path = "../../../alerts/tests/api/http.rs"]
@@ -16,7 +17,8 @@ use http::{body_json, call, get, login};
 use remote_shell::access_api::{
     access_requests_access, access_requests_document, append_record, approve_flow, audit_entry, create_flow, created_view, kind_name, no_store,
     parse_approve, parse_create, pending_flow, pending_list, pending_view, read_body, refusal_of_approval, refusal_of_request, refusal_of_store,
-    BODY_LIMIT, DESKTOP_APPROVE_PATH, DESKTOP_PATH, DESKTOP_PENDING_PATH, SHELL_APPROVE_PATH, SHELL_PATH, SHELL_PENDING_PATH,
+    BODY_LIMIT, COMMAND_APPROVE_PATH, COMMAND_PENDING_PATH, DESKTOP_APPROVE_PATH, DESKTOP_PATH, DESKTOP_PENDING_PATH, SHELL_APPROVE_PATH, SHELL_PATH,
+    SHELL_PENDING_PATH,
 };
 use remote_shell::access_api_model::{AccessBackend, Caller};
 use remote_shell::error::{ApprovalError, RequestError, StoreError};
@@ -36,7 +38,7 @@ const MARKER: &str = "SECRET-MARKER-7f3a";
 const GOOD: &str = r#"{"asset":"host-1","ticket":"INC-1"}"#;
 
 
-const ROUTE_COUNT: usize = 10;
+const ROUTE_COUNT: usize = 12;
 
 
 const YEAR_10000: i64 = 253_402_300_800;
@@ -756,6 +758,15 @@ fn the_access_table_pins_each_route_to_its_kinds_permission() -> TestResult {
             assert_eq!(rule.requirement, core_api::model::Requirement::Permission(needed.to_owned()), "{path}");
             assert!(rule.sensitive, "{path}");
         }
+    }
+    let command = permissions_of(AccessKind::Command);
+    for (method, path, needed) in [
+        ("POST", COMMAND_APPROVE_PATH, command.approve),
+        ("GET", COMMAND_PENDING_PATH, command.approve),
+    ] {
+        let rule = table.get(&format!("{method} {path}")).ok_or("no command rule")?;
+        assert_eq!(rule.requirement, core_api::model::Requirement::Permission(needed.to_owned()), "{path}");
+        assert!(rule.sensitive, "{path}");
     }
     assert_ne!(permissions_of(AccessKind::Shell).open, permissions_of(AccessKind::Shell).approve);
     assert_eq!(kind_name(AccessKind::Shell), "shell");

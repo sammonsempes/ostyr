@@ -1,9 +1,9 @@
-use crate::command_request_model::{CommandBinding, CommandRow, NewCommandRequest};
+use crate::command_request_model::{CommandBinding, CommandPendingPage, CommandRow, NewCommandRequest};
 use crate::error::{RequestError, StoreError};
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
 use crate::request::{
     check_new, check_now, check_request_id, check_requester_of, decode_request, new_request_id, refusal_of_status, DAY_SECONDS,
-    MAX_PENDING_PER_REQUESTER, MAX_PENDING_PER_TENANT, MAX_REQUESTS_PER_DAY, REQUEST_LIFETIME_SECONDS,
+    MAX_PENDING_PER_REQUESTER, MAX_PENDING_PER_TENANT, MAX_REQUESTS_PER_DAY, PENDING_FETCH_LIMIT, PENDING_LIST_LIMIT, REQUEST_LIFETIME_SECONDS,
 };
 use crate::request_model::{NewRequest, RequestKind};
 use crate::store::{cell, check_asset, required, run, text_of};
@@ -48,6 +48,14 @@ pub const CONSUME_COMMAND_SQL: &str = "UPDATE remote_shell_requests SET state = 
 pub const READ_COMMAND_SQL: &str =
     "SELECT request_id, kind, requester, asset, ticket, created_at, state, command_action, command_digest, command_summary \
     FROM remote_shell_requests WHERE tenant = $1 AND request_id = $2 AND kind = 'command'";
+
+
+/// Params `$2` now, `$3` lifetime, `$4` clock skew, `$5` the caller, `$6` limit; kind fixed to `command`, rides `(tenant, kind, created_at) WHERE state = 'pending'`.
+pub const PENDING_COMMAND_SQL: &str =
+    "SELECT request_id, kind, requester, asset, ticket, created_at, state, command_action, command_digest, command_summary \
+    FROM remote_shell_requests WHERE tenant = $1 AND state = 'pending' AND kind = 'command' \
+    AND created_at > $2::bigint - $3::bigint AND created_at <= $2::bigint + $4::bigint \
+    AND requester <> $5 ORDER BY created_at DESC, request_id DESC LIMIT $6";
 
 
 pub fn valid_action_token(text: &str) -> bool {
@@ -205,4 +213,45 @@ where
     check_request_id(request_id)?;
     let rows = run(exec, scope, READ_COMMAND_SQL, vec![Param::Text(request_id.to_owned())]).await?;
     rows.first().map(decode_command).transpose()
+}
+
+
+/// At most `PENDING_LIST_LIMIT` rows are decoded; a further row only sets `truncated`, a row the grammars refuse is counted, never served.
+pub fn command_page_of(rows: &[Row]) -> CommandPendingPage {
+    let truncated = rows.len() > PENDING_LIST_LIMIT;
+    let decoded: Vec<Result<CommandRow, RequestError>> = rows.iter().take(PENDING_LIST_LIMIT).map(decode_command).collect();
+    let skipped = decoded.iter().filter(|found| found.is_err()).count();
+    if skipped > 0 {
+        tracing::warn!(skipped, "pending command requests skipped");
+    }
+    CommandPendingPage {
+        rows: decoded.into_iter().flatten().collect(),
+        skipped,
+        truncated,
+    }
+}
+
+
+/// The pending command requests of this tenant that the caller did not make and that can still be approved, newest first.
+pub async fn command_pending_page<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    caller: &str,
+    now: i64,
+) -> Result<CommandPendingPage, RequestError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    check_requester_of(caller)?;
+    check_now(now)?;
+    let params = vec![
+        Param::Int(now),
+        Param::Int(REQUEST_LIFETIME_SECONDS),
+        Param::Int(MAX_CLOCK_SKEW_SECONDS),
+        Param::Text(caller.to_owned()),
+        Param::Int(PENDING_FETCH_LIMIT),
+    ];
+    let rows = run(exec, scope, PENDING_COMMAND_SQL, params).await?;
+    Ok(command_page_of(&rows))
 }

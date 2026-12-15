@@ -6,10 +6,11 @@ use core_api::model::{ApiConfig, Limits, StateInputs};
 use core_api::routes::build_router;
 use core_api::state::{build_state, read_configured_key, read_configured_list, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_WINDOW_SECONDS};
 use core_api::types::SharedState;
-use core_auth::model::Account;
+use core_auth::model::{Account, TotpEnrolment};
 use core_auth::password::hash_password;
 use core_auth::random::os_random;
 use core_auth::rbac::{add_custom_roles, builtin_catalog, CustomRole};
+use core_auth::secretbox::seal_secret;
 use core_auth::store::update_store_file;
 use remote_shell::access_api::{access_requests_access, access_requests_document, access_router};
 use remote_shell::access_api_model::AccessBackend;
@@ -35,6 +36,21 @@ pub const SECOND_APPROVER: &str = "second-approver";
 
 
 pub const DUAL: &str = "dual";
+
+
+pub const COMMAND_REQUESTER_ONLY: &str = "command-requester-only";
+
+
+pub const COMMAND_APPROVER: &str = "command-approver";
+
+
+pub const SECOND_COMMAND_APPROVER: &str = "second-command-approver";
+
+
+pub const TOTP_SECRET_FILL: u8 = 9;
+
+
+pub const TOTP_SECRET_BYTES: usize = 20;
 
 
 pub const NOBODY: &str = "nobody";
@@ -138,6 +154,8 @@ pub fn roles() -> Vec<CustomRole> {
         role("shell-approver", &["remote_shell.approve"]),
         role("desktop-requester", &["remote_desktop.open"]),
         role("desktop-approver", &["remote_desktop.approve"]),
+        role("command-requester", &["command.request"]),
+        role("command-approver", &["command.approve"]),
     ]
 }
 
@@ -148,10 +166,27 @@ pub fn accounts() -> Vec<(&'static str, Vec<&'static str>)> {
         (SECOND_REQUESTER, vec!["shell-requester", "desktop-requester"]),
         (APPROVER, vec!["shell-approver", "desktop-approver"]),
         (SECOND_APPROVER, vec!["shell-approver", "desktop-approver"]),
+        (COMMAND_REQUESTER_ONLY, vec!["command-requester"]),
+        (COMMAND_APPROVER, vec!["command-approver"]),
+        (SECOND_COMMAND_APPROVER, vec!["command-approver"]),
         (DUAL, vec!["shell-requester", "shell-approver", "desktop-requester", "desktop-approver"]),
         (SHELL_ONLY, vec!["shell-requester", "shell-approver"]),
         (NOBODY, vec!["reader"]),
     ]
+}
+
+
+pub fn totp_for(config: &ApiConfig, name: &str) -> Result<Option<TotpEnrolment>, TestError> {
+    if name.ends_with("command-approver") {
+        let key = read_configured_key(config)?;
+        Ok(Some(TotpEnrolment {
+            encrypted_secret: seal_secret(&key, name, &[TOTP_SECRET_FILL; TOTP_SECRET_BYTES], os_random)?,
+            last_step: 0,
+            backup_code_hashes: Vec::new(),
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 
@@ -161,7 +196,7 @@ pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
             username: name.to_owned(),
             password_hash: hash_password(PASSWORD, os_random)?,
             roles: held.into_iter().map(str::to_owned).collect(),
-            totp: None,
+            totp: totp_for(config, name)?,
             sessions_valid_after: None,
         };
         update_store_file(&config.accounts_store, os_random, |stored, _| {

@@ -15,6 +15,7 @@ use remote_shell::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use remote_shell::api::{get_flow, list_flow};
 use remote_shell::api_model::ListQuery;
 use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute};
+use remote_shell::command_request::PENDING_COMMAND_SQL;
 use remote_shell::error::StoreError;
 use remote_shell::error::{ApprovalError, RequestError};
 use remote_shell::open::AccessKind;
@@ -441,7 +442,16 @@ const APPROVE_TEXT_PARAMS: usize = 4;
 const REQUEST_ID_LEN: usize = 32;
 
 
-const ACCESS_STATEMENTS: usize = 4;
+const ACCESS_STATEMENTS: usize = 5;
+
+
+const COMMAND_COLUMNS: usize = 10;
+
+
+const CREATED_COLUMN: usize = 5;
+
+
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 
 fn access_handler() -> Handler {
@@ -457,6 +467,27 @@ fn access_handler() -> Handler {
                 parameters: [vec![TEXT_OID; APPROVE_TEXT_PARAMS], vec![INT8_OID; INT8_COUNT]].concat(),
                 columns: vec![TEXT_OID],
                 rows: vec![vec![text(REQUEST_ID)]],
+            }
+        } else if sql == PENDING_COMMAND_SQL {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID],
+                columns: vec![TEXT_OID; COMMAND_COLUMNS]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, oid)| if index == CREATED_COLUMN { INT8_OID } else { oid })
+                    .collect(),
+                rows: vec![vec![
+                    text(REQUEST_ID),
+                    text("command"),
+                    text("alice"),
+                    text("host-1"),
+                    text("INC-1"),
+                    int8_cell(OPENED),
+                    text("pending"),
+                    text("update"),
+                    text(DIGEST),
+                    text("update version=2"),
+                ]],
             }
         } else if sql.contains("FROM remote_shell_requests") {
             let parameters = if sql == READ_SQL {
@@ -526,6 +557,9 @@ async fn the_access_backend_creates_approves_and_lists_scoped_to_the_tenant_and_
     );
     let page = (backend.pending)(scope, pending_input(), OPENED).await?;
     assert_eq!((page.rows.len(), page.skipped, page.truncated), (1, 0, false));
+    let commands = (backend.command_pending)(tenant_scope("acme")?, "bob".to_owned(), OPENED).await?;
+    assert_eq!((commands.rows.len(), commands.skipped, commands.truncated), (1, 0, false));
+    assert_eq!(commands.rows.first().map(|row| row.summary.as_str()), Some("update version=2"));
     let found = (backend.read)(tenant_scope("acme")?, REQUEST_ID.to_owned()).await?.ok_or("no row")?;
     assert_eq!((found.request_id.as_str(), found.requester.as_str()), (REQUEST_ID, "alice"));
     assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
@@ -564,6 +598,10 @@ async fn an_access_store_error_is_reduced_and_returns_the_permit() -> Result<(),
         Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
     ));
     assert!(matches!(
+        (backend.command_pending)(scope.clone(), "bob".to_owned(), OPENED).await,
+        Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert!(matches!(
         (backend.read)(scope, REQUEST_ID.to_owned()).await,
         Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
     ));
@@ -592,6 +630,10 @@ async fn a_held_pool_is_busy_before_any_connection_and_serves_again_once_release
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
     assert!(matches!(
+        (backend.command_pending)(scope.clone(), "bob".to_owned(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
         (backend.read)(scope.clone(), REQUEST_ID.to_owned()).await,
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
@@ -609,6 +651,9 @@ const HANG_GUARD_SECS: u64 = 30;
 const HELD_PENDING: u8 = 2;
 
 
+const HELD_COMMAND_PENDING: u8 = 3;
+
+
 fn is_create(sql: &str) -> bool {
     sql.contains("remote_shell_request_create")
 }
@@ -620,7 +665,12 @@ fn is_approve(sql: &str) -> bool {
 
 
 fn is_pending(sql: &str) -> bool {
-    sql.contains("FROM remote_shell_requests") && !is_create(sql) && !is_approve(sql)
+    sql.contains("FROM remote_shell_requests") && !is_create(sql) && !is_approve(sql) && !is_command_pending(sql)
+}
+
+
+fn is_command_pending(sql: &str) -> bool {
+    sql == PENDING_COMMAND_SQL
 }
 
 
@@ -664,6 +714,10 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
                     .await
                     .map(|_approval| ())
                     .map_err(|error| error.to_string()),
+                HELD_COMMAND_PENDING => (task_backend.command_pending)(task_scope, "bob".to_owned(), OPENED)
+                    .await
+                    .map(|_page| ())
+                    .map_err(|error| error.to_string()),
                 _ => (task_backend.pending)(task_scope, pending_input(), OPENED)
                     .await
                     .map(|_page| ())
@@ -684,13 +738,18 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
         (backend.pending)(scope.clone(), pending_input(), OPENED).await,
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
+    assert!(matches!(
+        (backend.command_pending)(scope.clone(), "bob".to_owned(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
     assert_eq!(permits.available_permits(), 0);
     release_tx.send(())?;
     assert_eq!(running.await?, Ok(()));
     assert_eq!(permits.available_permits(), 1);
     assert!((backend.create)(scope.clone(), new_access(), OPENED).await.is_ok());
     assert!((backend.approve)(scope.clone(), approve_input(), OPENED).await.is_ok());
-    assert!((backend.pending)(scope, pending_input(), OPENED).await.is_ok());
+    assert!((backend.pending)(scope.clone(), pending_input(), OPENED).await.is_ok());
+    assert!((backend.command_pending)(scope, "bob".to_owned(), OPENED).await.is_ok());
     assert_eq!(permits.available_permits(), 1);
     Ok(())
 }
@@ -711,4 +770,10 @@ async fn an_approve_held_inside_the_pool_makes_every_other_call_busy_until_it_en
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pending_list_held_inside_the_pool_makes_every_other_call_busy_until_it_ends() -> Result<(), Box<dyn Error>> {
     busy_while_held(is_pending, HELD_PENDING).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_pending_list_held_inside_the_pool_makes_every_other_call_busy_until_it_ends() -> Result<(), Box<dyn Error>> {
+    busy_while_held(is_command_pending, HELD_COMMAND_PENDING).await
 }
