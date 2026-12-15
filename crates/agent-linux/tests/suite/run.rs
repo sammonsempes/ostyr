@@ -1211,6 +1211,34 @@ async fn a_pending_install_is_confirmed_by_the_heartbeat_the_channel_answered_th
 
 
 #[tokio::test]
+async fn the_entry_point_hands_the_channel_the_compiled_version_the_heartbeat_sends() -> TestResult {
+    let _log = scoped_logging();
+    let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = Arc::clone(&seen);
+    let answer: agent_linux::types::HealthHookFn = Box::new(move |executors| {
+        recorder
+            .lock()
+            .inspect_err(|error| tracing::error!(%error, "version log poisoned"))
+            .iter_mut()
+            .for_each(|versions| versions.push(executors.version.to_owned()));
+        executors.healthy.iter().for_each(|healthy| healthy.notify_one());
+    });
+    let spool = rig.dir.path().join("spool");
+    let terminate = async move {
+        wait_for_text(spool, "update_confirmed")
+            .await
+            .inspect_err(|error| tracing::error!(%error, "confirmation never spooled"))
+            .ok();
+    };
+    run_pending(&rig, pending_update(Duration::from_secs(ONE_HOUR), marker_now, answer), terminate).await?;
+    let versions = seen.lock().map_err(|error| error.to_string())?.clone();
+    assert_eq!(versions, vec![agent_linux::dispatch::AGENT_LINUX_VERSION.to_owned()]);
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_silent_channel_rolls_back_at_the_deadline_and_ends_the_agent_with_the_update_reason() -> TestResult {
     let _log = scoped_logging();
     let rig = pending_rig(agent_linux::dispatch::AGENT_LINUX_VERSION, 0)?;
