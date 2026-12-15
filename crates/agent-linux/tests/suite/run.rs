@@ -33,6 +33,11 @@ pub fn no_systemctl(_program: PathBuf, _arguments: Vec<String>) -> RunFuture {
 }
 
 
+pub fn unit_reads_active(_spec: agent_linux::model::CommandSpec, _deadline: Duration) -> agent_linux::types::UpdateFuture {
+    Box::pin(async { Ok(b"LoadState=loaded\nActiveState=active\nSubState=running\nExecMainPID=4242\n".to_vec()) })
+}
+
+
 #[tokio::test]
 async fn a_program_path_in_the_settings_file_is_refused_at_start() -> TestResult {
     let _log = scoped_logging();
@@ -177,10 +182,35 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     append(&dir.path().join("export.json"), &format!("{EXEC}\n{EXEC}\n"))?;
-    let totals = run_linux(&config, TWO, &|_| Box::pin(async {}), no_systemctl).await?;
+    let totals = run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_active,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
     assert_eq!((totals.polls, totals.spooled, totals.agent_runs), (TWO, TWO, 0));
     let spooled = lines(&dir.path().join("spool"))?;
-    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1);
+    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + 1);
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("agent.capability\"") && line.contains("\"state\":\"active\""))
+            .count(),
+        1
+    );
     assert_eq!(
         spooled
             .iter()
