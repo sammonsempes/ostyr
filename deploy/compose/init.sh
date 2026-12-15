@@ -445,6 +445,7 @@ make_clickhouse_users() {
             <grants>
                 <query>GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, SELECT, INSERT ON $CLICKHOUSE_DATABASE.*</query>
                 <query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>
+                <query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>
             </grants>
         </schema>
         <ingest>

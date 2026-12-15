@@ -1,44 +1,135 @@
-use siem_schema::create::render_create_table;
+use siem_schema::column::{Column, ColumnType};
+use siem_schema::compose::{escape_literal, render_add_columns, render_column_check, render_compose_schema};
 use siem_schema::error::SchemaError;
-use siem_schema::metrics::{render_metrics_ddl, MetricsRetention};
 use siem_schema::schema::default_columns;
-use siem_schema::traces::{render_traces_ddl, TracesRetention};
-use siem_schema::ttl::TtlSettings;
 
 
 const COMPOSE_SCHEMA: &str = include_str!("../../../deploy/compose/config/clickhouse-schema.sql");
 
 
-const EVENTS_DAYS: u32 = 90;
+const STATEMENTS: usize = 11;
 
 
-const STATEMENTS: usize = 9;
+fn timestamp_and_text() -> Vec<Column> {
+    vec![
+        Column {
+            name: "@timestamp".to_string(),
+            column_type: ColumnType::Timestamp,
+        },
+        Column {
+            name: "message".to_string(),
+            column_type: ColumnType::Text,
+        },
+    ]
+}
 
 
 #[test]
 fn compose_schema_file_matches_the_renderer() -> Result<(), SchemaError> {
-    let settings = TtlSettings {
-        default_days: EVENTS_DAYS,
-        default_move_after_days: None,
-        tiers: vec![],
-        storage_policy: None,
-        cold_volume: None,
-    };
-    let events = render_create_table("events", &default_columns(), &settings)?;
-    let metrics = render_metrics_ddl(&MetricsRetention::default())?;
-    let traces = render_traces_ddl(&TracesRetention::default())?;
-    let expected: String = std::iter::once(events)
-        .chain(metrics)
-        .chain(std::iter::once(traces))
-        .map(|statement| {
-            let guarded = statement
-                .replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
-                .replacen("CREATE MATERIALIZED VIEW ", "CREATE MATERIALIZED VIEW IF NOT EXISTS ", 1)
-                .replacen(" AS\nSELECT", " DEFINER = schema SQL SECURITY DEFINER AS\nSELECT", 1);
-            format!("{guarded};\n")
-        })
-        .collect();
-    assert_eq!(expected, COMPOSE_SCHEMA);
+    assert_eq!(render_compose_schema()?, COMPOSE_SCHEMA);
     assert_eq!(STATEMENTS, COMPOSE_SCHEMA.lines().filter(|line| *line == ";").count());
+    Ok(())
+}
+
+
+#[test]
+fn every_statement_ends_with_a_newline_then_a_lone_semicolon() -> Result<(), SchemaError> {
+    let statements: Vec<&str> = COMPOSE_SCHEMA.split(";\n").collect();
+    assert_eq!(STATEMENTS + 1, statements.len());
+    assert!(statements.iter().take(STATEMENTS).all(|statement| statement.ends_with('\n')));
+    assert_eq!(Some(&""), statements.last());
+    Ok(())
+}
+
+
+#[test]
+fn events_create_then_alter_then_check_then_the_rest() -> Result<(), SchemaError> {
+    let create = COMPOSE_SCHEMA.find("CREATE TABLE IF NOT EXISTS `events`");
+    let alter = COMPOSE_SCHEMA.find("ALTER TABLE `events`\n");
+    let check = COMPOSE_SCHEMA.find("SELECT\n    throwIf(");
+    let metrics = COMPOSE_SCHEMA.find("CREATE TABLE IF NOT EXISTS `metric_samples`");
+    let traces = COMPOSE_SCHEMA.find("CREATE TABLE IF NOT EXISTS `trace_spans`");
+    assert!(create < alter && alter < check && check < metrics && metrics < traces);
+    assert!(create.is_some() && traces.is_some());
+    Ok(())
+}
+
+
+#[test]
+fn the_alter_adds_every_default_column_in_order() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let alter = render_add_columns("events", &columns)?;
+    let lines: Vec<&str> = alter.lines().collect();
+    assert_eq!(Some(&"ALTER TABLE `events`"), lines.first());
+    assert_eq!(columns.len() + 1, lines.len());
+    columns.iter().zip(lines.iter().skip(1)).for_each(|(column, line)| {
+        let separator = if line.ends_with(',') { "," } else { "" };
+        assert_eq!(
+            format!("    ADD COLUMN IF NOT EXISTS `{}` {}{separator}", column.name, column.column_type),
+            *line
+        );
+    });
+    assert!(lines.iter().skip(1).take(columns.len() - 1).all(|line| line.ends_with(',')));
+    assert!(alter.ends_with("\n") && !alter.contains(";"));
+    Ok(())
+}
+
+
+#[test]
+fn the_check_counts_matches_per_column_and_escapes_quotes() -> Result<(), SchemaError> {
+    let check = render_column_check("events", &timestamp_and_text())?;
+    let expected = concat!(
+        "SELECT\n",
+        "    throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \\'UTC\\')') != 1, ",
+        "'events column @timestamp is missing or not DateTime64(3, \\'UTC\\')'),\n",
+        "    throwIf(countIf(name = 'message' AND type = 'String') != 1, 'events column message is missing or not String')\n",
+        "FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null\n",
+    );
+    assert_eq!(expected, check);
+    assert!(!check.contains("!= 0") && !check.contains("type != "));
+    Ok(())
+}
+
+
+#[test]
+fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let check = render_column_check("events", &columns)?;
+    assert_eq!(columns.len(), check.matches("throwIf(").count());
+    assert_eq!(columns.len(), check.matches("countIf(").count());
+    assert_eq!(1, check.matches("FROM system.columns").count());
+    Ok(())
+}
+
+
+#[test]
+fn literals_escape_the_quote_and_the_backslash() -> Result<(), SchemaError> {
+    assert_eq!("a\\'b\\\\c", escape_literal("a'b\\c"));
+    assert_eq!("plain", escape_literal("plain"));
+    Ok(())
+}
+
+
+#[test]
+fn bad_input_is_refused() -> Result<(), SchemaError> {
+    let bad_name = vec![Column {
+        name: "Bad Name".to_string(),
+        column_type: ColumnType::Text,
+    }];
+    let twice = vec![timestamp_and_text().remove(1), timestamp_and_text().remove(1)];
+    assert!(matches!(render_add_columns("events", &[]), Err(SchemaError::NoColumns)));
+    assert!(matches!(render_column_check("events", &[]), Err(SchemaError::NoColumns)));
+    assert!(matches!(render_add_columns("events", &twice), Err(SchemaError::DuplicateColumn(_))));
+    assert!(matches!(render_column_check("events", &twice), Err(SchemaError::DuplicateColumn(_))));
+    assert!(matches!(render_add_columns("events", &bad_name), Err(SchemaError::InvalidIdentifier(_))));
+    assert!(matches!(render_column_check("events", &bad_name), Err(SchemaError::InvalidIdentifier(_))));
+    assert!(matches!(
+        render_add_columns("Bad;", &timestamp_and_text()),
+        Err(SchemaError::InvalidIdentifier(_))
+    ));
+    assert!(matches!(
+        render_column_check("Bad;", &timestamp_and_text()),
+        Err(SchemaError::InvalidIdentifier(_))
+    ));
     Ok(())
 }
