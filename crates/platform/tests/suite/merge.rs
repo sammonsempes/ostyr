@@ -133,6 +133,8 @@ fn migrations_run_in_dependency_order() -> TestResult {
     assert_eq!(names(&[Module::Vulnerabilities, Module::Alerts]), ["alerts", "vuln"]);
     assert_eq!(names(&[Module::RemoteShell]), ["remote_shell"]);
     assert_eq!(names(&[Module::RemoteShell, Module::Alerts]), ["alerts", "remote_shell"]);
+    assert_eq!(names(&[Module::Commands]), ["remote_shell", "command_issue"]);
+    assert_eq!(names(&[Module::Commands, Module::RemoteShell]), ["remote_shell", "command_issue"]);
     assert_eq!(names(&[Module::Posture]), ["posture"]);
     assert_eq!(names(&[Module::Posture, Module::Alerts]), ["alerts", "posture"]);
     assert_eq!(names(&[Module::Status]), ["status_page"]);

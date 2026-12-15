@@ -2,15 +2,16 @@
 #![cfg(unix)]
 
 
+use crate::command_requests::{pg_store_fn, request_access, request_document, request_routes};
 use crate::commands_nats::{nats_loader, new_publisher, publish_order, settings_of, settings_state, Publisher};
 use crate::error::PlatformError;
 use crate::model::Module;
 use crate::policies::{policy_path, read_policy, valid_policy_name};
 use crate::traces::context_of;
-use crate::types::{AppendFn, TenantCounters};
+use crate::types::{AppendFn, EncodeFn, StoreCommandFn, TenantCounters};
 use agent_command::action::{validate_action, validate_change_policy};
 use agent_command::keys::{keys_loader, open_keys_engine};
-use agent_command::model::{TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
+use agent_command::model::{Action, TrustedKeys, MAX_POLICY_BYTES, RELEASE_SIGNATURE_BYTES};
 use agent_command::types::BoxError;
 use alerts::backend::lease;
 use alerts::error::StoreError;
@@ -126,7 +127,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 9] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 10] = [
     "agent",
     "action",
     "sequence",
@@ -136,6 +137,7 @@ pub const AUDIT_DECLARED_KEYS: [&str; 9] = [
     "version",
     "policy_name",
     "policy_digest",
+    "approval_request",
 ];
 
 
@@ -178,6 +180,8 @@ pub struct CommandsRuntime {
     pub limits: Limits,
     pub clock: fn() -> u64,
     pub append: AppendFn,
+    pub encode: EncodeFn,
+    pub store_request: StoreCommandFn,
 }
 
 
@@ -365,6 +369,34 @@ pub const POLICY_STORE: Refusal = Refusal {
 };
 
 
+pub const INVALID_TICKET: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "invalid_ticket",
+    message: "the ticket is refused",
+};
+
+
+pub const IDENTITY_REFUSED: Refusal = Refusal {
+    status: StatusCode::FORBIDDEN,
+    code: "identity_refused",
+    message: "the requesting identity is refused",
+};
+
+
+pub const REQUESTS_FULL: Refusal = Refusal {
+    status: StatusCode::TOO_MANY_REQUESTS,
+    code: "too_many_pending",
+    message: "too many command requests are pending",
+};
+
+
+pub const INTERNAL: Refusal = Refusal {
+    status: StatusCode::INTERNAL_SERVER_ERROR,
+    code: "internal",
+    message: "the request cannot be handled",
+};
+
+
 #[derive(OpenApi)]
 #[openapi(
     paths(ping_endpoint, collect_status_endpoint, update_endpoint, change_policy_endpoint),
@@ -511,6 +543,8 @@ pub fn open_commands(
         limits: Limits::default(),
         clock: now_seconds,
         append: append_record,
+        encode: postcard::to_stdvec::<Action>,
+        store_request: pg_store_fn(),
     })
 }
 
@@ -888,21 +922,26 @@ pub fn signature_of(text: &str) -> Option<[u8; RELEASE_SIGNATURE_BYTES]> {
 }
 
 
-/// The refusals before any lease: the agent id, the signature text, the payload, then the configuration.
-pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &UpdateBody) -> Result<Issued, Refusal> {
-    let stub = stub_update();
-    let target = target_of(&body.agent);
-    let deny = |refusal: Refusal| denied_record(caller, &stub, &target, refusal);
-    check_agent_id(&body.agent).map_err(|_refused| deny(INVALID_AGENT))?;
-    let release_signature = signature_of(&body.release_signature).ok_or_else(|| deny(INVALID_PAYLOAD))?;
+/// The refusals before any lease: the agent id, the signature text, the payload, then the configuration; the same action is built for an issue and for a request.
+pub fn update_action(commands: &CommandsState, body: &UpdateBody) -> Result<IssueAction, Refusal> {
+    check_agent_id(&body.agent).map_err(|_refused| INVALID_AGENT)?;
+    let release_signature = signature_of(&body.release_signature).ok_or(INVALID_PAYLOAD)?;
     let action = IssueAction::Update {
         version: body.version.clone(),
         sha256: body.sha256.clone(),
         size: body.size,
         release_signature,
     };
-    validate_action(&action_of(&action)).map_err(|_refused| deny(INVALID_PAYLOAD))?;
-    commands.runtime.release.as_ref().ok_or_else(|| deny(NOT_CONFIGURED))?;
+    validate_action(&action_of(&action)).map_err(|_refused| INVALID_PAYLOAD)?;
+    commands.runtime.release.as_ref().ok_or(NOT_CONFIGURED)?;
+    Ok(action)
+}
+
+
+pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &UpdateBody) -> Result<Issued, Refusal> {
+    let stub = stub_update();
+    let target = target_of(&body.agent);
+    let action = update_action(commands, body).map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
     run_issue(
         caller,
         commands,
@@ -915,24 +954,25 @@ pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &Upda
 }
 
 
-/// The policy text comes from the Git-pushed tree through one trusted read; the bytes issued are the bytes digested.
+/// The policy text comes from the Git-pushed tree through one trusted read; the bytes returned are the bytes the caller digests and issues.
+pub async fn policy_text(commands: &CommandsState, body: &PolicyBody) -> Result<String, Refusal> {
+    check_agent_id(&body.agent).map_err(|_refused| INVALID_AGENT)?;
+    valid_policy_name(&body.policy_name).then_some(()).ok_or(INVALID_POLICY_NAME)?;
+    validate_change_policy(body.version, VERSION_PROBE).map_err(|_refused| INVALID_PAYLOAD)?;
+    let runtime = &commands.runtime;
+    let dir = runtime.policy.as_ref().and(runtime.policies_dir.as_ref()).ok_or(NOT_CONFIGURED)?;
+    let policy = read_policy(policy_path(dir, &body.policy_name), MAX_POLICY_BYTES).await?;
+    validate_change_policy(body.version, &policy).map_err(|_refused| POLICY_UNUSABLE)?;
+    Ok(policy)
+}
+
+
 pub async fn issue_policy(caller: &Caller, commands: &CommandsState, body: &PolicyBody) -> Result<Issued, Refusal> {
     let stub = stub_policy();
     let target = target_of(&body.agent);
-    let deny = |refusal: Refusal| denied_record(caller, &stub, &target, refusal);
-    check_agent_id(&body.agent).map_err(|_refused| deny(INVALID_AGENT))?;
-    valid_policy_name(&body.policy_name)
-        .then_some(())
-        .ok_or_else(|| deny(INVALID_POLICY_NAME))?;
-    validate_change_policy(body.version, VERSION_PROBE).map_err(|_refused| deny(INVALID_PAYLOAD))?;
-    let runtime = &commands.runtime;
-    let dir = runtime
-        .policy
-        .as_ref()
-        .and(runtime.policies_dir.as_ref())
-        .ok_or_else(|| deny(NOT_CONFIGURED))?;
-    let policy = read_policy(policy_path(dir, &body.policy_name), MAX_POLICY_BYTES).await.map_err(deny)?;
-    validate_change_policy(body.version, &policy).map_err(|_refused| deny(POLICY_UNUSABLE))?;
+    let policy = policy_text(commands, body)
+        .await
+        .map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
     let noted = Caller {
         note: vec![("policy_name", body.policy_name.clone())],
         ..caller.clone()
@@ -1130,6 +1170,7 @@ pub fn commands_router(state: CommandsState) -> Router<SharedState> {
         )
         .route(UPDATE_PATH, post(update_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
         .route(CHANGE_POLICY_PATH, post(change_policy_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
+        .merge(request_routes())
         .layer(Extension(state))
 }
 
@@ -1161,10 +1202,13 @@ pub fn commands_access() -> AccessTable {
             },
         )
     })
+    .chain(request_access())
     .collect()
 }
 
 
 pub fn commands_document() -> OpenApiDocument {
-    CommandsDoc::openapi()
+    let mut document = CommandsDoc::openapi();
+    document.merge(request_document());
+    document
 }

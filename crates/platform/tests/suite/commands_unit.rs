@@ -37,7 +37,7 @@ const SIGNATURE_LENGTH: usize = 64;
 const DESKTOP_SESSION_LENGTH: usize = 32;
 
 
-const ROUTES: usize = 4;
+const ROUTES: usize = 6;
 
 
 const FAR_NOW: u64 = 1_000;
@@ -337,6 +337,8 @@ fn the_module_is_wired_into_names_start_only_keys_migrations_caps_and_access() -
     };
     assert_eq!(required("/commands/ping"), "command.ping");
     assert_eq!(required("/commands/collect_status"), "command.collect_status");
+    assert_eq!(required("/commands/update/requests"), "command.update");
+    assert_eq!(required("/commands/change_policy/requests"), "command.change_policy");
     Ok(())
 }
 

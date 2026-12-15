@@ -27,11 +27,14 @@ use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
+use remote_shell::command_request::CREATE_COMMAND_SQL;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
 
@@ -69,6 +72,12 @@ const BIG_BODY: usize = 2_048;
 const POOL: usize = 4;
 
 
+const CREATE_TEXT_PARAMS: usize = 8;
+
+
+const CREATE_INT_PARAMS: usize = 6;
+
+
 const VIEW_FIELDS: usize = 4;
 
 
@@ -81,7 +90,15 @@ const ROW_COLUMNS: usize = 2;
 const TWO_RECORDS: usize = 2;
 
 
+pub const HANG_GUARD: Duration = Duration::from_secs(30);
+
+
 pub struct Script {
+    pub gated: AtomicBool,
+    pub gate: Sender<()>,
+    pub entered: Mutex<Receiver<()>>,
+    pub entered_tx: Mutex<Sender<()>>,
+    pub release_rx: Mutex<Receiver<()>>,
     pub row: Mutex<Option<(i64, i64)>>,
     pub count: AtomicI64,
     pub counter: AtomicI64,
@@ -124,6 +141,20 @@ fn answer(script: &Script, sql: &str) -> Reply {
     let failure = *locked(&script.failing);
     if failure.is_some_and(|needle| sql.contains(needle)) {
         Reply::Error(FAIL_CODE)
+    } else if sql.contains(CREATE_COMMAND_SQL) {
+        if script.gated.load(Ordering::SeqCst) {
+            if let Err(error) = locked(&script.entered_tx).send(()) {
+                tracing::debug!(%error, "the test no longer waits for the create");
+            }
+            if let Err(error) = locked(&script.release_rx).recv_timeout(HANG_GUARD) {
+                tracing::debug!(%error, "the create was not released");
+            }
+        }
+        Reply::Typed {
+            parameters: [vec![TEXT_OID; CREATE_TEXT_PARAMS], vec![INT8_OID; CREATE_INT_PARAMS]].concat(),
+            columns: vec![TEXT_OID],
+            rows: vec![vec![Some(b"created".to_vec())]],
+        }
     } else if sql.contains(SESSION_LOCK_SQL) {
         Reply::Done
     } else if sql.contains(ROW_SQL) {
@@ -169,8 +200,26 @@ pub async fn site_with_extra(
     append: AppendFn,
     more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
 ) -> Result<Site, TestError> {
+    site_with_runtime(limits, pool, append, more_lines, &|runtime| runtime).await
+}
+
+
+pub async fn site_with_runtime(
+    limits: Limits,
+    pool: usize,
+    append: AppendFn,
+    more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
+    tweak: &dyn Fn(CommandsRuntime) -> CommandsRuntime,
+) -> Result<Site, TestError> {
     anchor();
+    let (entered_tx, entered) = channel();
+    let (gate, release_rx) = channel();
     let script = Arc::new(Script {
+        gated: AtomicBool::new(false),
+        gate,
+        entered: Mutex::new(entered),
+        entered_tx: Mutex::new(entered_tx),
+        release_rx: Mutex::new(release_rx),
         row: Mutex::new(None),
         count: AtomicI64::new(0),
         counter: AtomicI64::new(0),
@@ -204,7 +253,7 @@ pub async fn site_with_extra(
         seed: dir.path().join("routine.seed"),
     };
     let first = open_commands(&files, &module_file, "acme", "platform", &listener)?;
-    let runtime = CommandsRuntime { limits, append, ..first };
+    let runtime = tweak(CommandsRuntime { limits, append, ..first });
     let permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
     let (extra, access, documents) = module_parts(
         &[Module::Commands],

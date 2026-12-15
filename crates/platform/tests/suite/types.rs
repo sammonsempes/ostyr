@@ -18,3 +18,15 @@ pub type CostReadStub = fn(
     &cloud_cost::read::DailyQuery,
     cloud_cost::read::ReadCaps,
 ) -> Result<Vec<cloud_cost::read::DailyCost>, cloud_cost::read::ReadError>;
+
+
+#[cfg(unix)]
+pub type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, platform::command_requests::StoredCommand, i64)>>>;
+
+
+#[cfg(unix)]
+pub type Case = (fn() -> remote_shell::error::RequestError, u16, &'static str);
+
+
+#[cfg(unix)]
+pub type Failure = std::sync::Arc<std::sync::Mutex<Option<fn() -> remote_shell::error::RequestError>>>;

@@ -1,6 +1,7 @@
 //! Alerts, cases and the CMDB served by one core-api process (spec section 2).
 
 pub mod command_outcomes;
+pub mod command_requests;
 pub mod commands;
 #[cfg(unix)]
 pub mod commands_nats;
