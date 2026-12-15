@@ -1,6 +1,7 @@
 //! The operator's off button for remote desktop: `desktop.yaml` in the state directory, judged and read fresh per order.
 
 use crate::agent_file::platform_openers;
+use crate::desktop_handoff::variant_name;
 use crate::model::{DESKTOP_SWITCH_NAME, MAX_SWITCH_BYTES, SWITCH_DISABLED_BYTES, SWITCH_ENABLED_BYTES, WORD_DISABLED, WORD_SWITCH_REFUSED};
 use crate::types::OpenFn;
 use std::io::{ErrorKind, Read};
@@ -47,7 +48,7 @@ pub fn read_switch(state_dir: &Path, open: OpenFn) -> SwitchVerdict {
             kind: ErrorKind::NotFound, ..
         }) => SwitchVerdict::Disabled,
         Err(error) => {
-            let reason = error.to_string();
+            let reason = variant_name(&error);
             warn!(reason, "desktop switch refused (switch_refused)");
             SwitchVerdict::Refused
         }

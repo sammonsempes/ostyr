@@ -1,6 +1,7 @@
 //! The local isolation commands and the start-time state: `isolation release` (lock, release, read-back, audit), `isolation status` (read only), `isolation.state_at_start`.
 
 use crate::agent_file::{platform_openers, read_agent_file, Openers};
+use crate::desktop_handoff::SWEEP_FN;
 use crate::dispatch::{COMMAND_DECLARED_KEYS, COMMAND_MODULE};
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{
@@ -199,6 +200,7 @@ pub const RELEASE_OPENS: SiteOpens = SiteOpens {
     image: open_current_image,
     protect: PROTECT_FN,
     program: PROGRAM_PATH,
+    sweep: SWEEP_FN,
 };
 
 
