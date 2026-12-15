@@ -45,8 +45,13 @@ fn session_rows() -> Result<Vec<(u32, u32)>, ActiveSessionError> {
     let guard = guard_of(rows.cast::<c_void>(), free_memory);
     let sessions = session_count_verdict(count)?;
     let first = guarded(&guard).cast::<WTS_SESSION_INFOW>().cast_const();
-    // SAFETY: the call returned `count` contiguous rows at `first`, valid until the guard releases them, and `sessions` equals `count`.
-    let slice = unsafe { std::slice::from_raw_parts(first, sessions) };
+    let rows_present = sessions > 0 && !first.is_null();
+    let slice: &[WTS_SESSION_INFOW] = if rows_present {
+        // SAFETY: `first` is non-null and the call returned `count` contiguous rows there, valid until the guard releases them; `sessions` equals `count`.
+        unsafe { std::slice::from_raw_parts(first, sessions) }
+    } else {
+        &[]
+    };
     Ok(slice.iter().map(|row| (row.SessionId, row.State.0.cast_unsigned())).collect())
 }
 

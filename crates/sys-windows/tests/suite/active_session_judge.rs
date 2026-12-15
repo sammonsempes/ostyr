@@ -219,6 +219,10 @@ fn the_user_sid_grammar_is_bounded() -> TestResult {
     assert!(!is_user_sid("S-1-5-21-"));
     assert!(!is_user_sid("S-1-5-21-1 2"));
     assert!(!is_user_sid("s-1-5-21-1"));
+    assert!(is_user_sid("S-1-12-1-1234-5678-9-1"));
+    assert!(!is_user_sid("S-1-12-2-1234"));
+    assert!(!is_user_sid("S-1-12-1-"));
+    assert!(!is_user_sid("S-1-12-1-12a"));
     let longest = format!("{USER_SID_PREFIX}{}", "1".repeat(MAX_SID_CHARS - USER_SID_PREFIX.len()));
     assert!(is_user_sid(&longest));
     assert!(!is_user_sid(&format!("{longest}1")));

@@ -24,6 +24,10 @@ pub const MAX_SID_CHARS: usize = 184;
 pub const USER_SID_PREFIX: &str = "S-1-5-21-";
 
 
+/// The Entra ID user SID prefix.
+pub const ENTRA_SID_PREFIX: &str = "S-1-12-1-";
+
+
 pub const LOGON_UI_IMAGE: &str = "LogonUI.exe";
 
 
@@ -80,10 +84,12 @@ pub fn account_text(domain: &str, user: &str) -> String {
 }
 
 
-/// A domain user SID string: `S-1-5-21-` then digits and dashes only, bounded; SYSTEM, LOCAL SERVICE and NETWORK SERVICE never match.
+/// A domain or Entra ID user SID string: `S-1-5-21-` or `S-1-12-1-` then digits and dashes only, bounded; service SIDs never match.
 pub fn is_user_sid(sid: &str) -> bool {
-    sid.strip_prefix(USER_SID_PREFIX)
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit() || character == '-'))
+    [USER_SID_PREFIX, ENTRA_SID_PREFIX]
+        .iter()
+        .filter_map(|prefix| sid.strip_prefix(prefix))
+        .any(|rest| !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit() || character == '-'))
         && sid.len() <= MAX_SID_CHARS
 }
 
