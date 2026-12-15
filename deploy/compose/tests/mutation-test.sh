@@ -183,6 +183,8 @@ readonly EXTRA_PORT=$'services:\n  postgres:\n    ports:\n      - "5000:5000"\n'
 readonly MODE="${1:?usage: mutation-test.sh static|parsed}"
 readonly MUTANT_PREFIX="mutant-"
 readonly TIMED_OUT_MARK="@@mutant timed out@@"
+readonly REJECTED_MARK="@@compose rejected the mutant@@"
+readonly ERROR_TEXT_BYTES=400
 readonly DEFAULT_JOBS_MAX=16
 readonly DEFAULT_TIMEOUT=600
 readonly KILL_GRACE=10
@@ -418,6 +420,9 @@ report() {
     if [[ "$output" == "$TIMED_OUT_MARK" ]]; then
         printf 'FAIL %s: timed out\n' "$description"
         failures=$((failures + 1))
+    elif [[ "$output" == "$REJECTED_MARK"* ]]; then
+        printf 'FAIL %s: harness error, docker compose rejected the mutant (neither refused nor accepted)%s\n' "$description" "${output#"$REJECTED_MARK"}"
+        failures=$((failures + 1))
     elif grep -qxF "FAIL $expected" <<<"$output"; then
         printf 'ok   %s refused by: %s\n' "$description" "$expected"
     else
@@ -444,12 +449,26 @@ stray_static_run() {
     report "static $name" "$output" "${STRAY_REFUSAL[$name]}"
 }
 
+render_compose() {
+    local status=0 output
+    output="$(timeout -k "$KILL_GRACE" "$MUTANT_TIMEOUT" "$@" 2>"$scratch/compose.err")" || status=$?
+    if [[ "$status" -eq "$TIMEOUT_STATUS" || "$status" -eq "$KILLED_STATUS" ]]; then
+        printf '%s' "$TIMED_OUT_MARK"
+    elif [[ "$status" -ne 0 ]]; then
+        printf '%s\n%s' "$REJECTED_MARK" "$(head -c "$ERROR_TEXT_BYTES" "$scratch/compose.err" | tr -c '[:print:]\n' '?')"
+    else
+        printf '%s' "$output"
+    fi
+}
+
 parsed_run() {
     local name="$1" output rendered
     selected "$1" || return 0
-    rendered="$(run_guarded docker compose --profile "*" -f "$COMPOSE_DIR/$MUTANT_PREFIX$name.yaml" config --format json || true)"
+    rendered="$(render_compose docker compose --profile "*" -f "$COMPOSE_DIR/$MUTANT_PREFIX$name.yaml" config --format json)"
     output="$(run_guarded python3 -I "$TESTS_DIR/config-check.py" "$COMPOSE_DIR" "$TESTS_DIR/expected-projection.json" <<<"$rendered" || true)"
-    [[ "$rendered" != "$TIMED_OUT_MARK" ]] || output="$rendered"
+    if [[ "$rendered" == "$TIMED_OUT_MARK" || "$rendered" == "$REJECTED_MARK"* ]]; then
+        output="$rendered"
+    fi
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
@@ -460,9 +479,11 @@ stray_parsed_run() {
     mkdir -p "$project"
     cp -r "$COMPOSE_DIR/." "$project/"
     add_stray_input "$name" "$project"
-    rendered="$(cd "$project" && run_guarded docker compose --profile "*" config --format json || true)"
+    rendered="$(cd "$project" && render_compose docker compose --profile "*" config --format json)"
     output="$(run_guarded python3 -I "$TESTS_DIR/config-check.py" "$project" "$TESTS_DIR/expected-projection.json" <<<"$rendered" || true)"
-    [[ "$rendered" != "$TIMED_OUT_MARK" ]] || output="$rendered"
+    if [[ "$rendered" == "$TIMED_OUT_MARK" || "$rendered" == "$REJECTED_MARK"* ]]; then
+        output="$rendered"
+    fi
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
