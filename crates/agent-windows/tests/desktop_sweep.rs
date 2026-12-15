@@ -338,11 +338,36 @@ fn an_absent_file_or_directory_is_silent() -> TestResult {
 }
 
 
+#[cfg(windows)]
+const FSUTIL_PATH: &str = "C:\\Windows\\System32\\fsutil.exe";
+
+
+#[cfg(windows)]
+fn mark_sparse(path: &Path) -> TestResult {
+    let status = std::process::Command::new(FSUTIL_PATH)
+        .args(["sparse", "setflag"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    assert!(status.success(), "fsutil sparse setflag failed: {status}");
+    Ok(())
+}
+
+
+#[cfg(not(windows))]
+fn mark_sparse(_path: &Path) -> TestResult {
+    Ok(())
+}
+
+
 #[test]
 fn a_sparse_file_is_never_read() -> TestResult {
     let directory = tempdir()?;
     let state = plant(directory.path());
-    let file = File::create(handoff(directory.path()))?;
+    let path = handoff(directory.path());
+    drop(File::create(&path)?);
+    mark_sparse(&path)?;
+    let file = OpenOptions::new().write(true).open(&path)?;
     file.set_len(ONE_TIB)?;
     drop(file);
     assert_eq!(sweep(&state)?.0, Expiry::Removed);
