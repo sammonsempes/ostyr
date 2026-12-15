@@ -9,9 +9,9 @@ use remote_shell::error::{RequestError, StoreError};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
 use remote_shell::policy::DEFAULT_APPROVAL_MAX_AGE_SECONDS;
 use remote_shell::request::{
-    check_now, consume_request, create_request, decode_request, invalid_of, kind_of, kind_token, new_request_id, read_request, state_of,
-    valid_request_id, CONSUME_SQL, CREATE_SQL, DAY_SECONDS, MAX_PENDING_PER_REQUESTER, MAX_PENDING_PER_TENANT, MAX_REQUESTS_PER_DAY, READ_SQL,
-    REQUEST_ID_BYTES, REQUEST_ID_CHARS, REQUEST_LIFETIME_SECONDS,
+    check_now, consume_request, create_request, decode_request, invalid_of, kind_of, kind_token, new_request_id, pending_page, read_request,
+    state_of, valid_request_id, CONSUME_SQL, CREATE_SQL, DAY_SECONDS, MAX_PENDING_PER_REQUESTER, MAX_PENDING_PER_TENANT, MAX_REQUESTS_PER_DAY,
+    PENDING_FETCH_LIMIT, PENDING_LIST_LIMIT, PENDING_SQL, READ_SQL, REQUEST_ID_BYTES, REQUEST_ID_CHARS, REQUEST_LIFETIME_SECONDS,
 };
 use remote_shell::request_model::{NewRequest, RequestKind, RequestRow, RequestState};
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
@@ -254,6 +254,31 @@ fn read_rows(db: &Db, tenant: &str, params: &[Param]) -> Result<Vec<Row>, StoreE
 }
 
 
+fn pending_rows(db: &Db, tenant: &str, params: &[Param]) -> Result<Vec<Row>, StoreError> {
+    let kind = kind_of(&text_param(params, 0)?).ok_or_else(injected)?;
+    let now = int_param(params, 1)?;
+    let lifetime = int_param(params, IDX2)?;
+    let skew = int_param(params, IDX3)?;
+    let caller = text_param(params, IDX4)?;
+    let limit = usize::try_from(int_param(params, IDX5)?).map_err(|_refused| injected())?;
+    let mut found: Vec<&RequestRow> = db
+        .rows
+        .iter()
+        .filter(|stored| stored.tenant == tenant)
+        .map(|stored| &stored.row)
+        .filter(|row| {
+            row.state == RequestState::Pending
+                && row.kind == kind
+                && row.created_at > now - lifetime
+                && row.created_at <= now + skew
+                && row.requester != caller
+        })
+        .collect();
+    found.sort_by(|left, right| right.created_at.cmp(&left.created_at).then(right.request_id.cmp(&left.request_id)));
+    Ok(found.into_iter().take(limit).map(|row| row_cells(row, db.edit.as_ref())).collect())
+}
+
+
 fn handle(db: &RefCell<Db>, scope: &TenantScope, statement: Statement) -> Ready<Result<Vec<Row>, StoreError>> {
     let mut state = db.borrow_mut();
     state.statements.push(statement.sql);
@@ -266,6 +291,8 @@ fn handle(db: &RefCell<Db>, scope: &TenantScope, statement: Statement) -> Ready<
         consume_rows(&mut state, tenant, &statement.params)
     } else if statement.sql == READ_SQL {
         read_rows(&state, tenant, &statement.params)
+    } else if statement.sql == PENDING_SQL {
+        pending_rows(&state, tenant, &statement.params)
     } else {
         Err(injected())
     };
@@ -807,6 +834,128 @@ fn only_a_grammar_refusal_is_lifted_to_the_top_level() -> TestResult {
     assert!(matches!(
         invalid_of(injected()),
         RequestError::Store(StoreError::BadRow { column: "injected" })
+    ));
+    Ok(())
+}
+
+
+const CAROL: &str = "carol";
+
+
+const LIVE_OLDER: usize = 2;
+
+
+const LIVE_NEWER: usize = 3;
+
+
+const OWN_ROW: usize = 4;
+
+
+const DESKTOP_ROW: usize = 5;
+
+
+const EXPIRED_ROW: usize = 6;
+
+
+const FUTURE_ROW: usize = 7;
+
+
+const FOREIGN_ROW: usize = 8;
+
+
+fn pending_row(index: usize, requester: &str, kind: RequestKind, created_at: Seconds) -> Stored {
+    Stored {
+        tenant: ACME.to_owned(),
+        row: RequestRow {
+            request_id: format!("{index:032x}"),
+            kind,
+            requester: requester.to_owned(),
+            asset: HOST.to_owned(),
+            ticket: TICKET.to_owned(),
+            created_at,
+            state: RequestState::Pending,
+        },
+    }
+}
+
+
+async fn pending_in(
+    db: &RefCell<Db>,
+    tenant: &str,
+    kind: RequestKind,
+    caller: &str,
+    now: Seconds,
+) -> Result<remote_shell::request_model::PendingPage, RequestError> {
+    let scope = tenant_scope(tenant).map_err(StoreError::from)?;
+    let mut exec = |bound: &TenantScope, statement: Statement| handle(db, bound, statement);
+    pending_page(&mut exec, &scope, kind, caller, now).await
+}
+
+
+#[tokio::test]
+async fn the_pending_page_holds_the_tenants_live_rows_of_the_kind_that_the_caller_did_not_make() -> TestResult {
+    let db = RefCell::new(Db::default());
+    let mut used = pending_row(1, BOB, RequestKind::Shell, NOW);
+    used.row.state = RequestState::Used;
+    db.borrow_mut().rows.extend([
+        pending_row(LIVE_OLDER, BOB, RequestKind::Shell, NOW - 1),
+        pending_row(LIVE_NEWER, CAROL, RequestKind::Shell, NOW),
+        pending_row(OWN_ROW, ALICE, RequestKind::Shell, NOW),
+        pending_row(DESKTOP_ROW, BOB, RequestKind::Desktop, NOW),
+        pending_row(EXPIRED_ROW, BOB, RequestKind::Shell, NOW - REQUEST_LIFETIME_SECONDS),
+        pending_row(FUTURE_ROW, BOB, RequestKind::Shell, NOW + MAX_CLOCK_SKEW_SECONDS + 1),
+        used,
+    ]);
+    db.borrow_mut().rows.push(Stored {
+        tenant: GLOBEX.to_owned(),
+        ..pending_row(FOREIGN_ROW, BOB, RequestKind::Shell, NOW)
+    });
+    let page = pending_in(&db, ACME, RequestKind::Shell, ALICE, NOW).await?;
+    let ids: Vec<&str> = page.rows.iter().map(|row| row.request_id.as_str()).collect();
+    assert_eq!(ids, [format!("{LIVE_NEWER:032x}"), format!("{LIVE_OLDER:032x}")]);
+    assert_eq!((page.skipped, page.truncated), (0, false));
+    let desktop = pending_in(&db, ACME, RequestKind::Desktop, ALICE, NOW).await?;
+    assert_eq!(desktop.rows.len(), 1);
+    assert!(pending_in(&db, ACME, RequestKind::Command, ALICE, NOW).await.is_err());
+    assert!(PENDING_SQL.contains("tenant = $1") && PENDING_SQL.contains("state = 'pending'") && PENDING_SQL.contains("requester <> $6"));
+    assert!(!PENDING_SQL.to_lowercase().contains("now()"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_pending_page_is_cut_at_the_limit_with_a_flag_and_skips_a_hostile_row_alone() -> TestResult {
+    let db = RefCell::new(Db::default());
+    (0..=PENDING_LIST_LIMIT).for_each(|index| db.borrow_mut().rows.push(pending_row(index + 1, BOB, RequestKind::Shell, NOW - 1)));
+    let cut = pending_in(&db, ACME, RequestKind::Shell, ALICE, NOW).await?;
+    assert_eq!((cut.rows.len(), cut.truncated), (PENDING_LIST_LIMIT, true));
+    db.borrow_mut().rows.pop();
+    let exact = pending_in(&db, ACME, RequestKind::Shell, ALICE, NOW).await?;
+    assert_eq!((exact.rows.len(), exact.truncated), (PENDING_LIST_LIMIT, false));
+    assert_eq!(PENDING_FETCH_LIMIT, i64::try_from(PENDING_LIST_LIMIT)? + 1);
+    db.borrow_mut().edit = Some((IDX2, Cell::Text(format!("bad {MARKER}"))));
+    let hostile = pending_in(&db, ACME, RequestKind::Shell, ALICE, NOW).await?;
+    assert_eq!((hostile.rows.len(), hostile.skipped), (0, PENDING_LIST_LIMIT));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_pending_page_refuses_a_bad_caller_or_clock_and_a_failing_store_without_a_statement() -> TestResult {
+    let db = RefCell::new(Db::default());
+    assert!(matches!(
+        pending_in(&db, ACME, RequestKind::Shell, "-x", NOW).await,
+        Err(RequestError::Invalid { field: "requester" })
+    ));
+    assert!(matches!(
+        pending_in(&db, ACME, RequestKind::Shell, ALICE, i64::MAX).await,
+        Err(RequestError::Invalid { field: "now" })
+    ));
+    assert!(db.borrow().statements.is_empty());
+    db.borrow_mut().fail_on = Some(PENDING_SQL);
+    assert!(matches!(
+        pending_in(&db, ACME, RequestKind::Shell, ALICE, NOW).await,
+        Err(RequestError::Store(_))
     ));
     Ok(())
 }

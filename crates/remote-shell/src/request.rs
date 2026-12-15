@@ -1,6 +1,6 @@
 use crate::error::{RequestError, StoreError};
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
-use crate::request_model::{CreatedRequest, NewRequest, RequestKind, RequestRow, RequestState};
+use crate::request_model::{CreatedRequest, NewRequest, PendingPage, RequestKind, RequestRow, RequestState};
 use crate::store::{cell, check_asset, check_reference, check_registered_requester, int_of, required, run, text_of};
 use crate::store_model::{Param, Statement};
 use crate::types::{Row, Seconds};
@@ -55,6 +55,13 @@ pub const COL_CREATED_AT: usize = 5;
 pub const COL_STATE: usize = 6;
 
 
+pub const PENDING_LIST_LIMIT: usize = 50;
+
+
+/// One more than `PENDING_LIST_LIMIT`, so a further row is seen without reading the rest; a test pins the pair.
+pub const PENDING_FETCH_LIMIT: i64 = 51;
+
+
 pub const STATUS_CREATED: &str = "created";
 
 
@@ -83,6 +90,12 @@ pub const CONSUME_SQL: &str = "UPDATE remote_shell_requests SET state = 'used' W
 /// Param `$2` id; the row whatever its state, for the callers that check requester and approver themselves.
 pub const READ_SQL: &str = "SELECT request_id, kind, requester, asset, ticket, created_at, state FROM remote_shell_requests \
     WHERE tenant = $1 AND request_id = $2";
+
+
+/// Params `$2` kind, `$3` now, `$4` lifetime, `$5` clock skew, `$6` the caller, `$7` limit; rides `(tenant, kind, created_at) WHERE state = 'pending'`.
+pub const PENDING_SQL: &str = "SELECT request_id, kind, requester, asset, ticket, created_at, state FROM remote_shell_requests \
+    WHERE tenant = $1 AND state = 'pending' AND kind = $2 AND created_at > $3::bigint - $4::bigint AND created_at <= $3::bigint + $5::bigint \
+    AND requester <> $6 ORDER BY created_at DESC, request_id DESC LIMIT $7";
 
 
 pub fn kind_token(kind: RequestKind) -> &'static str {
@@ -284,4 +297,44 @@ where
     check_request_id(request_id)?;
     let rows = run(exec, scope, READ_SQL, vec![Param::Text(request_id.to_owned())]).await?;
     rows.first().map(decode_request).transpose()
+}
+
+
+/// The pending requests of this tenant and kind that the caller did not make and that can still be approved, newest first; a row the grammars refuse is counted, never served.
+pub async fn pending_page<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    kind: RequestKind,
+    caller: &str,
+    now: Seconds,
+) -> Result<PendingPage, RequestError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    (kind != RequestKind::Command)
+        .then_some(())
+        .ok_or(RequestError::Invalid { field: "kind" })?;
+    check_requester_of(caller)?;
+    check_now(now)?;
+    let params = vec![
+        Param::Text(kind_token(kind).to_owned()),
+        Param::Int(now),
+        Param::Int(REQUEST_LIFETIME_SECONDS),
+        Param::Int(MAX_CLOCK_SKEW_SECONDS),
+        Param::Text(caller.to_owned()),
+        Param::Int(PENDING_FETCH_LIMIT),
+    ];
+    let rows = run(exec, scope, PENDING_SQL, params).await?;
+    let truncated = rows.len() > PENDING_LIST_LIMIT;
+    let decoded: Vec<Result<RequestRow, RequestError>> = rows.iter().take(PENDING_LIST_LIMIT).map(decode_request).collect();
+    let skipped = decoded.iter().filter(|found| found.is_err()).count();
+    if skipped > 0 {
+        tracing::warn!(skipped, "pending access requests skipped");
+    }
+    Ok(PendingPage {
+        rows: decoded.into_iter().flatten().collect(),
+        skipped,
+        truncated,
+    })
 }

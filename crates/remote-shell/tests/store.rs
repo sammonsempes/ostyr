@@ -761,7 +761,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0005",
             "rshell_0006",
             "rshell_0007",
-            "rshell_0008"
+            "rshell_0008",
+            "rshell_0009"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());

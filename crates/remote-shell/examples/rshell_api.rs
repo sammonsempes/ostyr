@@ -1,4 +1,4 @@
-//! Usage: rshell_api <module.yaml>. Serves `GET /remote-shell/sessions` and `GET /remote-shell/sessions/{id}` through core-api; `settings.pg_settings` names the core-pg settings file.
+//! Usage: rshell_api <module.yaml>. Serves `GET /remote-shell/sessions`, `GET /remote-shell/sessions/{id}` and the `/access-requests/{shell,desktop}` routes through core-api; `settings.pg_settings` names the core-pg settings file.
 
 use alerts::backend::{lease, LOG_IGNORED_CRATE, MAX_CONNECTIONS};
 use alerts::settings::{api_startup_reloads, open_pg_engine_from, SETTING_PG};
@@ -11,8 +11,9 @@ use core_config::load::load_module;
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
 use core_pg::migrate::migrate;
+use remote_shell::access_api::{access_requests_access, access_requests_document, access_router};
 use remote_shell::api::{remote_shell_access, remote_shell_document, remote_shell_router};
-use remote_shell::backend::pg_backend;
+use remote_shell::backend::{pg_access_backend, pg_backend};
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use std::error::Error;
 use std::io::{stderr, stdout, Write};
@@ -63,14 +64,13 @@ async fn serve_api(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     tracing::info!(applied = applied.len(), "remote shell migrations checked");
     tokio::spawn(stop_on_interrupt(listener.clone()));
     let startup_engine = Arc::clone(&engine);
+    let router = remote_shell_router(pg_backend(Arc::clone(&engine), Arc::clone(&permits))).merge(access_router(pg_access_backend(engine, permits)));
+    let mut access = remote_shell_access();
+    access.extend(access_requests_access());
     run_loaded(
         Path::new(module_file),
         loaded,
-        (
-            remote_shell_router(pg_backend(engine, permits)),
-            remote_shell_access(),
-            vec![remote_shell_document()],
-        ),
+        (router, access, vec![remote_shell_document(), access_requests_document()]),
         &[SETTING_PG],
         listener,
         Some(log),
