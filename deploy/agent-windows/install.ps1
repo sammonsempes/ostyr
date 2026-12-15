@@ -2,7 +2,8 @@ param(
     [string]$Stage = '',
     [string]$Enrol = '',
     [string]$BundleDigest = '',
-    [string]$StageDigest = ''
+    [string]$StageDigest = '',
+    [switch]$Uninstall
 )
 $env:Path = 'C:\Windows\System32;C:\Windows'
 $env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
@@ -11,7 +12,9 @@ Microsoft.PowerShell.Core\Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 # Usage: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <path>\install.ps1
-#        -Stage <dir> -Enrol <dir> -BundleDigest <64 hex> -StageDigest <64 hex>      (elevated; W14A2, the install path only)
+#        -Stage <dir> -Enrol <dir> -BundleDigest <64 hex> -StageDigest <64 hex>      (elevated; the install path, W14A2)
+#        ... install.ps1 -Uninstall      (elevated; W14A3: stops and deletes the service, removes the program and data directories)
+# A rerun of the install is refused up front (the binary answers AlreadyInstalled): the recovery of every failed or finished install is -Uninstall.
 # The first statements above only assign and call methods: no command name is resolved before PATH, PSModulePath and the location are fixed.
 # Every cmdlet below is module-qualified; every native call checks $LASTEXITCODE. Key bytes only pass through .NET calls: never a cmdlet parameter,
 # a pipeline or an argument vector. Paths printed come from constants. The script, its directory and every ancestor must be writable by SYSTEM and
@@ -28,11 +31,16 @@ $FILE_SDDL = 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $FILE_READBACK = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 $DIRECTORY_SDDL = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $DIRECTORY_READBACK = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+$INHERITED_READBACK_SYSTEM = 'O:SYD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)'
+$INHERITED_READBACK_ADMINISTRATORS = 'O:BAD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)'
+$PROGRAM_DIRECTORY = 'C:\Program Files\Ostyr'
 $PROGRAM_PATH = 'C:\Program Files\Ostyr\ostyr-agent-windows.exe'
 $DATA_DIRECTORY = 'C:\ProgramData\Ostyr'
 $STATE_DIRECTORY = 'C:\ProgramData\Ostyr\state'
 $SPOOL_DIRECTORY = 'C:\ProgramData\Ostyr\spool'
 $SPOOL_FILE = 'C:\ProgramData\Ostyr\spool\spool'
+$PROGRAM_RECOVERY = "Microsoft.PowerShell.Management\Rename-Item -LiteralPath 'C:\Program Files\Ostyr' -NewName 'Ostyr.leftover'"
+$DATA_RECOVERY = "Microsoft.PowerShell.Management\Rename-Item -LiteralPath 'C:\ProgramData\Ostyr' -NewName 'Ostyr.leftover'"
 $SC_PATH = 'C:\Windows\System32\sc.exe'
 $SERVICE_NAME = 'OstyrAgent'
 $EXE_NAME = 'ostyr-agent-windows.exe'
@@ -49,6 +57,11 @@ $CHUNK_BYTES = 65536
 $AGENT_YAML_LINES = 13
 $START_ATTEMPTS = 30
 $START_DELAY_MILLIS = 1000
+$STOP_ATTEMPTS = 240
+$STOP_DELAY_MILLIS = 2000
+$DELETE_ATTEMPTS = 30
+$DELETE_DELAY_MILLIS = 1000
+$MAX_TREE_ENTRIES = 100000
 $HEX_RE = '\A[0-9a-f]{64}\z'
 $PATH_RE = '\A[A-Za-z]:\\[A-Za-z0-9 _.()+,;=@~\\-]+\z'
 $SUMS_RE = '\A([0-9a-f]{64})  ostyr-agent-windows\.exe\n\z'
@@ -131,12 +144,22 @@ function Assert-WritableByTrustedOnly([string]$Path, [bool]$IsDirectory, [int]$M
 }
 
 
+function Assert-NotReparsePoint([string]$Path, [string]$Name) {
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Stop-Install "$Name is a reparse point (a link or junction: access lists are read through it), nothing was changed"
+    }
+}
+
+
 function Assert-OwnLocation {
     $directory = [System.IO.Path]::GetFullPath($PSScriptRoot)
+    Assert-NotReparsePoint $PSCommandPath 'the script file'
+    Assert-NotReparsePoint $directory 'the script directory'
     Assert-WritableByTrustedOnly $PSCommandPath $false $OWN_WRITE_MASK 'the script file'
     Assert-WritableByTrustedOnly $directory $true $OWN_WRITE_MASK 'the script directory'
     $ancestor = [System.IO.Path]::GetDirectoryName($directory)
     while ($null -ne $ancestor) {
+        Assert-NotReparsePoint $ancestor 'an ancestor of the script directory'
         Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK 'an ancestor of the script directory'
         $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
     }
@@ -399,10 +422,10 @@ function Invoke-Native([string]$Label, [string]$Program, [string[]]$Arguments) {
 function Invoke-AgentInstall([string]$CopiedExe) {
     $lines = Invoke-Native 'the installer' $CopiedExe @('install')
     if ($lines.Count -ne 1 -or -not (([string]$lines[0]) -cmatch $INSTALL_LINE_RE)) {
-        Stop-Install "the installer printed an unexpected line; the service may be registered: recovery is sc.exe delete $SERVICE_NAME and removing the program and data directories (the -Uninstall switch is W14A3)"
+        Stop-Install "the installer printed an unexpected line; the service may be registered: recovery is install.ps1 -Uninstall"
     }
     if ($Matches[2] -cne $script:Parsed['exe_digest']) {
-        Stop-Install "the installed program digest differs from SHA256SUMS; the service is registered: recovery is sc.exe delete $SERVICE_NAME and removing the program and data directories (the -Uninstall switch is W14A3)"
+        Stop-Install "the installed program digest differs from SHA256SUMS; the service is registered: recovery is install.ps1 -Uninstall"
     }
     Write-Line ([string]$lines[0])
 }
@@ -421,17 +444,27 @@ function Install-Files {
 }
 
 
+function Get-ServiceState {
+    $found = @(Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue)
+    $state = ''
+    if ($found.Count -gt 0) {
+        $state = [string]$found[0].Status
+    }
+    $state
+}
+
+
 function Start-AgentService {
     $null = Invoke-Native 'sc.exe start' $SC_PATH @('start', $SERVICE_NAME)
     $status = ''
     $attempt = 0
     while ($status -cne 'Running' -and $status -cne 'Stopped' -and $attempt -lt $START_ATTEMPTS) {
         [System.Threading.Thread]::Sleep($START_DELAY_MILLIS)
-        $status = [string](Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME).Status
+        $status = Get-ServiceState
         $attempt = $attempt + 1
     }
     if ($status -cne 'Running') {
-        Stop-Install "the service $SERVICE_NAME did not reach Running (last state $status); its files and key were removed, recovery is sc.exe delete $SERVICE_NAME"
+        Stop-Install "the service $SERVICE_NAME did not reach Running (last state $status); its files and key were removed, recovery is install.ps1 -Uninstall"
     }
     Write-Line "service $SERVICE_NAME is running"
 }
@@ -449,6 +482,156 @@ function Remove-Leftovers {
 }
 
 
+function Assert-NotInstalled {
+    if ((Get-ServiceState) -cne '' -or (Test-PathTaken $PROGRAM_DIRECTORY) -or (Test-PathTaken $DATA_DIRECTORY)) {
+        Stop-Install "the service $SERVICE_NAME or one of its directories already exists: a rerun is refused (the installer answers AlreadyInstalled, an update is W13); run install.ps1 -Uninstall first (a leftover that -Uninstall refuses is moved aside by hand with $PROGRAM_RECOVERY or $DATA_RECOVERY, then -Uninstall again), nothing was changed"
+    }
+}
+
+
+function Get-RecoveryText([string]$Recovery) {
+    "nothing was removed; move the tree aside with: $Recovery then run install.ps1 -Uninstall again"
+}
+
+
+function Test-TrustedDirectory([string]$Path) {
+    $trusted = $false
+    try {
+        $text = Get-Readback $Path $true
+        $trusted = $text -ceq $DIRECTORY_READBACK -or $text -ceq $INHERITED_READBACK_SYSTEM -or $text -ceq $INHERITED_READBACK_ADMINISTRATORS
+    } catch {
+        $trusted = $false
+    }
+    $trusted
+}
+
+
+function Assert-RootAncestors([string]$Root, [string]$Name) {
+    $ancestor = [System.IO.Path]::GetDirectoryName($Root)
+    while ($null -ne $ancestor) {
+        Assert-NotReparsePoint $ancestor "an ancestor of the $Name"
+        Assert-WritableByTrustedOnly $ancestor $true $ANCESTOR_WRITE_MASK "an ancestor of the $Name"
+        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
+    }
+}
+
+
+function Assert-TrustedEntries([string]$Root, [string]$Name, [string]$Recovery) {
+    $recoveryText = Get-RecoveryText $Recovery
+    $pending = [System.Collections.Generic.Queue[string]]::new()
+    $pending.Enqueue($Root)
+    $seen = 0
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Dequeue()
+        if (([System.IO.File]::GetAttributes($directory) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-Install "a directory of the $Name is a reparse point, $recoveryText"
+        }
+        if (-not (Test-TrustedDirectory $directory)) {
+            Stop-Install "a directory of the $Name has an owner or access list other than the installer's (SYSTEM and Administrators only), $recoveryText"
+        }
+        foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($directory)) {
+            $seen = $seen + 1
+            if ($seen -gt $MAX_TREE_ENTRIES) {
+                Stop-Install "the $Name holds more than $MAX_TREE_ENTRIES entries, $recoveryText"
+            }
+            $attributes = [System.IO.File]::GetAttributes($entry)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Stop-Install "an entry of the $Name is a reparse point, $recoveryText"
+            }
+            if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $pending.Enqueue($entry)
+            }
+        }
+    }
+}
+
+
+function Assert-TrustedTree([string]$Root, [string]$Name, [string]$Recovery) {
+    Assert-RootAncestors $Root $Name
+    $present = Test-PathTaken $Root
+    if ($present) {
+        $recoveryText = Get-RecoveryText $Recovery
+        if (([System.IO.File]::GetAttributes($Root) -band [System.IO.FileAttributes]::Directory) -eq 0) {
+            Stop-Install "the $Name is not a directory, $recoveryText"
+        }
+        try {
+            Assert-TrustedEntries $Root $Name $Recovery
+        } catch [System.InvalidOperationException] {
+            throw
+        } catch {
+            Stop-Install "the $Name could not be read to the end, $recoveryText"
+        }
+    }
+    $present
+}
+
+
+function Stop-AgentService {
+    $state = Get-ServiceState
+    $stopSent = $false
+    $attempt = 0
+    while ($state -cne '' -and $state -cne 'Stopped' -and $attempt -lt $STOP_ATTEMPTS) {
+        if (-not $stopSent -and $state -cne 'StartPending' -and $state -cne 'StopPending') {
+            $null = Invoke-Native 'sc.exe stop' $SC_PATH @('stop', $SERVICE_NAME)
+            $stopSent = $true
+        }
+        [System.Threading.Thread]::Sleep($STOP_DELAY_MILLIS)
+        $state = Get-ServiceState
+        $attempt = $attempt + 1
+    }
+    if ($state -cne '' -and $state -cne 'Stopped') {
+        Stop-Install "the service $SERVICE_NAME did not stop (last state $state); nothing was deleted, run install.ps1 -Uninstall again"
+    }
+}
+
+
+function Remove-AgentService {
+    $null = Invoke-Native 'sc.exe delete' $SC_PATH @('delete', $SERVICE_NAME)
+    $state = Get-ServiceState
+    $attempt = 0
+    while ($state -cne '' -and $attempt -lt $DELETE_ATTEMPTS) {
+        [System.Threading.Thread]::Sleep($DELETE_DELAY_MILLIS)
+        $state = Get-ServiceState
+        $attempt = $attempt + 1
+    }
+    if ($state -cne '') {
+        Stop-Install "the service $SERVICE_NAME is marked for deletion but still listed (last state $state); the directories were kept, run install.ps1 -Uninstall again"
+    }
+}
+
+
+function Remove-Tree([string]$Root, [string]$Name, [bool]$WasPresent, [string]$Recovery) {
+    if ($WasPresent) {
+        [System.IO.Directory]::Delete($Root, $true)
+        Write-Line "removed the $Name"
+    } elseif (Test-PathTaken $Root) {
+        Stop-Install "the $Name appeared after it was checked and was not touched, $(Get-RecoveryText $Recovery)"
+    }
+}
+
+
+function Invoke-Uninstall {
+    Assert-Elevated
+    if ($Stage -cne '' -or $Enrol -cne '' -or $BundleDigest -cne '' -or $StageDigest -cne '') {
+        Stop-Install '-Uninstall takes no other argument, nothing was changed'
+    }
+    Assert-OwnLocation
+    $programPresent = Assert-TrustedTree $PROGRAM_DIRECTORY 'program directory' $PROGRAM_RECOVERY
+    $dataPresent = Assert-TrustedTree $DATA_DIRECTORY 'data directory' $DATA_RECOVERY
+    if ((Get-ServiceState) -cne '') {
+        Stop-AgentService
+        Remove-AgentService
+        Write-Line "removed the service $SERVICE_NAME"
+    }
+    Remove-Tree $PROGRAM_DIRECTORY 'program directory' $programPresent $PROGRAM_RECOVERY
+    Remove-Tree $DATA_DIRECTORY 'data directory' $dataPresent $DATA_RECOVERY
+    if ((Get-ServiceState) -cne '' -or (Test-PathTaken $PROGRAM_DIRECTORY) -or (Test-PathTaken $DATA_DIRECTORY)) {
+        Stop-Install 'something of the install is still present after the removal'
+    }
+    Write-Line 'uninstalled: nothing of the agent is left'
+}
+
+
 function Invoke-Install {
     Assert-Elevated
     Assert-Argument $StageDigest '-StageDigest' $HEX_RE
@@ -459,6 +642,7 @@ function Invoke-Install {
         Stop-Install 'the -Stage or -Enrol path is not in its normal absolute form, nothing was changed'
     }
     Assert-OwnLocation
+    Assert-NotInstalled
     Read-Stage
     Read-Bundle
     Build-Rendered
@@ -471,7 +655,11 @@ function Invoke-Install {
 
 $exitCode = 1
 try {
-    Invoke-Install
+    if ($Uninstall) {
+        Invoke-Uninstall
+    } else {
+        Invoke-Install
+    }
     $script:Success = $true
     $exitCode = 0
 } catch {
