@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: lab/profiles/windows-single.setup.sh <lab-state-dir> <lab-prefix>
 # Run by up.sh once ws answers SSH: installs Sysmon from the pinned, Authenticode-checked Sysinternals zip. LAB_SYSMON_ZIP uses a local zip instead of
-# the download, LAB_SYSMON_SHA256 replaces the pin (both for tests of the checks only). LAB_WINGET_MODULE_SHA512 replaces the Microsoft.WinGet.Client pin
+# the download, LAB_SYSMON_CACHE moves the digest-keyed zip cache (default ~/.cache/ostyr-lab/sysmon), LAB_SYSMON_SHA256 replaces the pin (both for tests of the checks only). LAB_WINGET_MODULE_SHA512 replaces the Microsoft.WinGet.Client pin
 # (for the test of the check only).
 set -euo pipefail
 
@@ -40,8 +40,13 @@ ps_remote() {
 
 download_dir="$(mktemp -d "$lab_state/sysmon-dl.XXXXXX")"
 zip_file="$download_dir/Sysmon.zip"
+sysmon_cache="${LAB_SYSMON_CACHE:-$HOME/.cache/ostyr-lab/sysmon}"
+cached_zip="$sysmon_cache/$expected_sha256.zip"
 if [[ -n "${LAB_SYSMON_ZIP:-}" ]]; then
     cp -- "$LAB_SYSMON_ZIP" "$zip_file"
+elif [[ -f "$cached_zip" ]] && [[ "$(sha256sum "$cached_zip" | cut -d' ' -f1)" == "$expected_sha256" ]]; then
+    log "ws: using the cached Sysmon.zip $cached_zip"
+    cp -- "$cached_zip" "$zip_file"
 else
     log "ws: downloading Sysmon.zip"
     curl --fail --location --silent --show-error --max-time "$DOWNLOAD_TIMEOUT_SECONDS" --output "$zip_file" "$sysmon_url" ||
@@ -49,6 +54,11 @@ else
 fi
 actual_sha256="$(sha256sum "$zip_file" | cut -d' ' -f1)"
 [[ "$actual_sha256" == "$expected_sha256" ]] || die "Sysmon.zip digest $actual_sha256 differs from the pin $expected_sha256 (update the pin by a task)"
+if [[ -z "${LAB_SYSMON_ZIP:-}" ]]; then
+    mkdir -p "$sysmon_cache"
+    cp -- "$zip_file" "$cached_zip.tmp.$$"
+    mv -f -- "$cached_zip.tmp.$$" "$cached_zip"
+fi
 
 log "ws: copying and checking Sysmon64.exe"
 scp "${ssh_options[@]}" "$zip_file" "$ws_user@$ws_address:$REMOTE_ZIP"
