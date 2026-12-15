@@ -293,7 +293,16 @@ fn the_reply_cap_is_exact() -> TestResult {
         ..generous()
     };
     assert_eq!(guarded_isolated(&real()?, &exact, &echo("x"))?, Ok(Reply { text: "x".to_owned() }));
-    assert_eq!(guarded_isolated(&real()?, &under, &echo("x"))?, Err(ChildError::Failed));
+    let dir = work_dir()?;
+    let unmeasured = fake(
+        dir.path(),
+        &format!(
+            "export LLVM_PROFILE_FILE={}/unmeasured-%p.profraw\nexec {} \"$@\"",
+            dir.path().display(),
+            env!("CARGO_BIN_EXE_ad_export")
+        ),
+    )?;
+    assert_eq!(guarded_isolated(&unmeasured, &under, &echo("x"))?, Err(ChildError::Failed));
     Ok(())
 }
 
