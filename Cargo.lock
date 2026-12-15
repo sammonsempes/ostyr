@@ -5453,6 +5453,7 @@ dependencies = [
  "opentelemetry-proto",
  "pg-fake",
  "phishing-report",
+ "postcard",
  "prost",
  "rcgen",
  "remote-shell",

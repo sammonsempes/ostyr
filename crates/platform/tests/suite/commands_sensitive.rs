@@ -221,7 +221,7 @@ async fn admin_post(site: &Site, path: &str, body: &Value) -> Result<(u16, Value
 }
 
 
-fn session_for(site: &Site, user: &str) -> Result<String, TestError> {
+pub fn session_for(site: &Site, user: &str) -> Result<String, TestError> {
     let state = site.listener.state.get().ok_or("no state")?;
     let token = format!("planted-{user}");
     let now = OffsetDateTime::now_utc();

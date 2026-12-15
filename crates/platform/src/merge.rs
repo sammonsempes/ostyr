@@ -621,7 +621,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::Dhcp]), DHCP_NAMESPACE, DHCP_PLAN),
         (wants(&[Module::Compliance]), COMPLIANCE_NAMESPACE, COMPLIANCE_PLAN),
         (wants(&[Module::Vulnerabilities]), VULN_NAMESPACE, VULN_PLAN),
-        (wants(&[Module::RemoteShell]), RSHELL_NAMESPACE, RSHELL_PLAN),
+        (wants(&[Module::RemoteShell, Module::Commands]), RSHELL_NAMESPACE, RSHELL_PLAN),
         (wants(&[Module::Posture]), POSTURE_NAMESPACE, POSTURE_PLAN),
         (wants(&[Module::Status]), STATUS_NAMESPACE, STATUS_PLAN),
         (wants(&[Module::Grc]), GRC_NAMESPACE, GRC_PLAN),

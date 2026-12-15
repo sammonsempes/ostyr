@@ -3,6 +3,8 @@ mod binary;
 #[cfg(unix)]
 mod command_outcomes;
 #[cfg(unix)]
+mod command_requests;
+#[cfg(unix)]
 mod commands;
 #[cfg(unix)]
 mod commands_orders;

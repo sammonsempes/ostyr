@@ -69,3 +69,27 @@ pub type OutcomeReadFn = fn(
 
 /// Builds the service runtime with the given number of workers.
 pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
+
+
+/// Postcard encoding of the action a request binds; injected so a test can fail it.
+#[cfg(unix)]
+pub type EncodeFn = fn(&agent_command::model::Action) -> Result<Vec<u8>, postcard::Error>;
+
+
+#[cfg(unix)]
+pub type StoreFuture = Pin<Box<dyn Future<Output = Result<String, remote_shell::error::RequestError>> + Send>>;
+
+
+/// Registers one command request: the module's engine and permits, the tenant, what to store and the clock; production leases and calls the register.
+#[cfg(unix)]
+pub type StoreCommandFn = Arc<
+    dyn Fn(
+            Arc<core_config::reload::ReloadEngine<core_pg::settings::PgSettings>>,
+            Arc<Semaphore>,
+            String,
+            crate::command_requests::StoredCommand,
+            i64,
+        ) -> StoreFuture
+        + Send
+        + Sync,
+>;
