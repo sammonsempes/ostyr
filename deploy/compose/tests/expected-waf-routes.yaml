@@ -32,3 +32,9 @@ routes:
     health:
       path: /health
       interval_seconds: 10
+  - hosts: [lab.example]
+    listen_port: 9446
+    backends: ["statuspage:8081"]
+    health:
+      path: /
+      interval_seconds: 10

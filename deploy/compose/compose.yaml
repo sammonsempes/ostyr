@@ -67,7 +67,8 @@ services:
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
-      default: {}
+      default:
+        ipv4_address: 172.29.63.12
       zitadel_net: {}
       waf_api:
         ipv4_address: 172.29.71.11
@@ -141,6 +142,8 @@ services:
         ipv4_address: 172.29.73.10
       waf_cs:
         ipv4_address: 172.29.75.10
+      waf_status:
+        ipv4_address: 172.29.76.10
     volumes:
       - wafadmin:/var/lib/ostyr-waf-admin
       - type: volume
@@ -165,6 +168,7 @@ services:
       - "0.0.0.0:8443:8443"
       - "0.0.0.0:9443:9443"
       - "0.0.0.0:9445:9445"
+      - "0.0.0.0:9446:9446"
     healthcheck:
       test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:8443", "3000"]
       interval: 30s
@@ -375,7 +379,8 @@ services:
       - relaystate:/var/lib/ostyr-relay
       - relayspool:/var/lib/ostyr-relay-spool
     networks:
-      relay_edge: {}
+      relay_edge:
+        ipv4_address: 172.29.65.10
       relay_net:
         ipv4_address: 172.29.64.12
     ports:
@@ -680,6 +685,81 @@ services:
       timeout: 5s
       retries: 3
       start_period: 43390s
+  synthetic:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61181:61181
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 70s
+    command: ["/usr/local/bin/ostyr-synthetic", "/etc/ostyr/synthetic.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+      platform:
+        condition: service_started
+      relay:
+        condition: service_started
+    secrets: [pg_ca, synthetic_pg_password, clickhouse_synthetic_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      relay_edge: {}
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - syntheticstate:/var/lib/ostyr-synthetic
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61181,gid=61181,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/synthetic", "1100"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 43390s
+  statuspage:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61180:61180
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 45s
+    command: ["/usr/local/bin/ostyr-status-page", "/etc/ostyr/status-page-server.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+      platform:
+        condition: service_started
+    secrets: [pg_ca, statuspage_pg_password, clickhouse_statuspage_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      waf_status:
+        ipv4_address: 172.29.76.11
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - statusstate:/var/lib/ostyr-status-page
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61180,gid=61180,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/statuspage", "600"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never
@@ -829,6 +909,7 @@ networks:
     ipam:
       config:
         - subnet: 172.29.65.0/24
+          ip_range: 172.29.65.128/25
   relay_net:
     internal: true
     ipam:
@@ -879,6 +960,11 @@ networks:
     ipam:
       config:
         - subnet: 172.29.75.0/24
+  waf_status:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.76.0/24
 volumes:
   pgdata: {}
   state: {}
@@ -903,6 +989,8 @@ volumes:
   attackpathsstate: {}
   huntstate: {}
   oncallstate: {}
+  syntheticstate: {}
+  statusstate: {}
   passkeystate: {}
   wafadmin: {}
   wafstate: {}
@@ -992,6 +1080,14 @@ secrets:
     file: ./secrets/hunt_clickhouse_password
   oncall_pg_password:
     file: ./secrets/oncall_pg_password
+  synthetic_pg_password:
+    file: ./secrets/synthetic_pg_password
+  statuspage_pg_password:
+    file: ./secrets/statuspage_pg_password
+  clickhouse_synthetic_password:
+    file: ./secrets/clickhouse_synthetic_password
+  clickhouse_statuspage_password:
+    file: ./secrets/clickhouse_statuspage_password
   zitadel_db_password:
     file: ./secrets/zitadel_db_password
   zitadel_db:

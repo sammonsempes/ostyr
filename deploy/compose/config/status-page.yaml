@@ -1,6 +1,22 @@
 id: ostyr
 tenant: default
 title: Ostyr status
+checks: [platform-health, relay-tcp]
+locations: [compose]
 components:
   - name: Platform
     service: platform
+    rule:
+      checks: [platform-health]
+      degraded_after: 1
+      down_after: 1
+      recover_after: 2
+      window_seconds: 300
+  - name: Agent gateway
+    service: gateway
+    rule:
+      checks: [relay-tcp]
+      degraded_after: 1
+      down_after: 1
+      recover_after: 2
+      window_seconds: 300
