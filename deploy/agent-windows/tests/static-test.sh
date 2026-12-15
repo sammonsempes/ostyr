@@ -58,7 +58,7 @@ ps_before() {
 ps_after_in_function() {
     local function_name="$1" first="$2" second="$3"
     awk -v name="$function_name" -v first="$first" -v second="$second" '
-        index($0, "function " name "(") == 1 { inside = 1; next }
+        index($0, "function " name "(") == 1 || index($0, "function " name " {") == 1 { inside = 1; next }
         inside && /^}/ { inside = 0 }
         inside && index($0, first) && !seen_first { seen_first = NR }
         inside && index($0, second) && !seen_second { seen_second = NR }
@@ -177,7 +177,9 @@ expect "install.ps1 caps the service start poll" ps_has '$attempt -lt $START_ATT
 expect "install.ps1 has one native call site" test "$(grep -c '^    \$output = @(& ' "$FILE_INSTALL")" -eq 1
 expect "install.ps1 checks the exit code of that call" ps_has '    if ($LASTEXITCODE -ne 0) {'
 expect "install.ps1 checks the exit code right after the call" ps_before '$output = @(& $Program @Arguments)' 'if ($LASTEXITCODE -ne 0) {'
-expect "install.ps1 service state comes from the enum, not sc text" ps_has '[string](Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME).Status'
+expect "install.ps1 service state comes from the enum, not sc text" ps_has '$state = [string]$found[0].Status'
+expect "install.ps1 reads the service through Get-Service" ps_has 'Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue'
+expect "install.ps1 never reads localised sc query text" ps_absent "(?i)'query'|sc\.exe query|\bqc\b"
 expect "install.ps1 refuses a script location writable by others" ps_has 'grants write access to a principal outside SYSTEM and Administrators'
 expect "install.ps1 service name equals the agent's" grep -Fq "pub const SERVICE_NAME: &str = \"OstyrAgent\";" "$REPO_DIR/crates/agent-windows/src/service.rs"
 expect "install.ps1 state directory equals the agent's" test "$(rust_const agent-windows/src/install.rs STATE_DIRECTORY | sed 's/\\\\/\\/g')" = 'C:\ProgramData\Ostyr\state'
@@ -190,6 +192,41 @@ expect "install.ps1 staging directory is created with a descriptor" ps_has '[Sys
 expect "install.ps1 staging directory is read back before use" ps_has "Assert-ProtectedDirectory \$path 'staging'"
 expect "install.ps1 the stage and the bundle may not be reparse points" ps_has "the \$Name directory is a reparse point, nothing was changed"
 expect "install.ps1 paths must be in normal form" ps_has '[System.IO.Path]::GetFullPath($Stage) -cne $Stage'
+
+PS_STOP_MILLIS="$(sed -n 's/^pub const MAX_STOP_PENDING_MILLIS: u64 = \([0-9_]*\);/\1/p' "$REPO_DIR/crates/agent-windows/src/service.rs" | tr -d _)"
+PS_STOP_ATTEMPTS="$(sed -n 's/^\$STOP_ATTEMPTS = \([0-9]*\)$/\1/p' "$FILE_INSTALL")"
+PS_STOP_DELAY="$(sed -n 's/^\$STOP_DELAY_MILLIS = \([0-9]*\)$/\1/p' "$FILE_INSTALL")"
+readonly PS_STOP_MILLIS PS_STOP_ATTEMPTS PS_STOP_DELAY
+stop_poll_covers_pending() {
+    [[ "$PS_STOP_MILLIS" =~ ^[0-9]+$ && "$PS_STOP_ATTEMPTS" =~ ^[0-9]+$ && "$PS_STOP_DELAY" =~ ^[0-9]+$ ]] &&
+        [ $((PS_STOP_ATTEMPTS * PS_STOP_DELAY)) -ge "$PS_STOP_MILLIS" ]
+}
+expect "install.ps1 the stop poll covers MAX_STOP_PENDING_MILLIS of the agent" stop_poll_covers_pending
+expect "install.ps1 the stop poll is capped" ps_has 'while ($state -cne '"''"' -and $state -cne '"'Stopped'"' -and $attempt -lt $STOP_ATTEMPTS) {'
+expect "install.ps1 has an -Uninstall switch" ps_has '[switch]$Uninstall'
+expect "install.ps1 dispatches -Uninstall" ps_has '        Invoke-Uninstall'
+expect "install.ps1 -Uninstall checks the elevation first" ps_after_in_function Invoke-Uninstall 'Assert-Elevated' 'Assert-OwnLocation'
+expect "install.ps1 -Uninstall takes no other argument" ps_has "-Uninstall takes no other argument, nothing was changed"
+expect "install.ps1 -Uninstall checks both trees for reparse points before it stops the service" ps_after_in_function Invoke-Uninstall "Assert-NoReparseInTree \$DATA_DIRECTORY 'data directory'" 'Stop-AgentService'
+expect "install.ps1 -Uninstall checks the program tree for reparse points before any removal" ps_after_in_function Invoke-Uninstall "Assert-NoReparseInTree \$PROGRAM_DIRECTORY 'program directory'" 'Remove-Tree'
+expect "install.ps1 -Uninstall stops the service before it deletes it" ps_after_in_function Invoke-Uninstall 'Stop-AgentService' 'Remove-AgentService'
+expect "install.ps1 -Uninstall deletes the service before it removes the trees" ps_after_in_function Invoke-Uninstall 'Remove-AgentService' 'Remove-Tree $PROGRAM_DIRECTORY'
+expect "install.ps1 -Uninstall reads everything back" ps_after_in_function Invoke-Uninstall 'Remove-Tree $DATA_DIRECTORY' 'still present after the removal'
+expect "install.ps1 the tree walk tests attributes, which do not follow a link" ps_after_in_function Assert-NoReparseInTree 'GetFileSystemEntries($directory)' 'Assert-NotReparsePoint $entry'
+expect "install.ps1 the tree walk is bounded" ps_has 'if ($seen -gt $MAX_TREE_ENTRIES) {'
+expect "install.ps1 removes a tree with the .NET call, never Remove-Item" ps_has '[System.IO.Directory]::Delete($Root, $true)'
+expect "install.ps1 never uses Remove-Item or a recursive provider call" ps_absent '(?i)Remove-Item|Get-ChildItem|-Recurse'
+expect "install.ps1 refuses a rerun before it reads anything" ps_before '    Assert-NotInstalled' '    Read-Stage'
+expect "install.ps1 refuses a rerun after the location check" ps_before '    Assert-OwnLocation' '    Assert-NotInstalled'
+expect "install.ps1 the rerun check covers the service" ps_after_in_function Assert-NotInstalled 'Get-ServiceState' 'Stop-Install'
+expect "install.ps1 the rerun check covers the program directory" ps_after_in_function Assert-NotInstalled 'Test-PathTaken $PROGRAM_DIRECTORY' 'Stop-Install'
+expect "install.ps1 the rerun check covers the data directory" ps_after_in_function Assert-NotInstalled 'Test-PathTaken $DATA_DIRECTORY' 'Stop-Install'
+expect "install.ps1 refuses a reparse point in its own location, file included" ps_after_in_function Assert-OwnLocation "Assert-NotReparsePoint \$PSCommandPath 'the script file'" 'Assert-WritableByTrustedOnly $PSCommandPath'
+expect "install.ps1 refuses a reparse point at every ancestor" ps_after_in_function Assert-OwnLocation "Assert-NotReparsePoint \$ancestor 'an ancestor of the script directory'" 'Assert-WritableByTrustedOnly $ancestor'
+expect "install.ps1 refuses a reparse point in the script directory" ps_has "Assert-NotReparsePoint \$directory 'the script directory'"
+expect "install.ps1 program directory equals the agent's" grep -Fq 'pub const PROGRAM_DIRECTORY: &str = "C:\\Program Files\\Ostyr";' "$REPO_DIR/crates/agent-windows/src/install.rs"
+expect "install.ps1 uses that program directory" ps_has "\$PROGRAM_DIRECTORY = 'C:\\Program Files\\Ostyr'"
+expect "install.ps1 data directory equals the agent's" ps_has "\$DATA_DIRECTORY = 'C:\\ProgramData\\Ostyr'"
 
 check_built() {
     local stage="$1"

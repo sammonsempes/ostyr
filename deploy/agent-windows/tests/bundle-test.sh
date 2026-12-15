@@ -1,20 +1,27 @@
 #!/bin/bash -p
-# Usage: deploy/agent-windows/tests/bundle-test.sh <lab id>      (by hand, as root on the build host; it is not part of the gate)
+# Usage: deploy/agent-windows/tests/bundle-test.sh <lab id> <built stage> <digest file>      (by hand, as root on the build host; not part of the gate)
+# <built stage> and <digest file> are the output of build.sh (the stage and a file holding its printed digest): the W14A3 checks install the real agent.
 # Behaviour checks of install.ps1 (W14A2) on the ws VM of a windows-single lab (lab/up.sh <id> with LAB_PROFILE=windows-single): a PowerShell parse check,
 # then one run per refusal, each of which must exit 1 with its named line and leave nothing installed (no Program Files directory, no data directory, no
 # service, no staging copy). The stage holds a fake executable, so a run that wrongly goes past a check fails at the exe run instead of installing.
-# FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
+# The W14A3 checks run the real lifecycle on the VM (install, rerun, -Uninstall, taken names, links and junctions in the trees, a standard user's
+# leftover directory) and leave the VM as they found it. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
 readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.ps1}"
-readonly LAB_ID="${1:?usage: bundle-test.sh <lab id>}"
+readonly LAB_ID="${1:?usage: bundle-test.sh <lab id> <built stage> <digest file>}"
+readonly REAL_STAGE="${2:?usage: bundle-test.sh <lab id> <built stage> <digest file>}"
+REAL_DIGEST="$(cat "${3:?usage: bundle-test.sh <lab id> <built stage> <digest file>}")"
+readonly REAL_DIGEST
 readonly LAB_DIR="$REPO_DIR/lab/state/$LAB_ID"
 readonly REMOTE_ROOT='C:\ostyr-install'
 readonly REMOTE_TEST="$REMOTE_ROOT\\bt$$"
 readonly REMOTE_UNSAFE='C:\Windows\Temp\ostyr-bt'"$$"
+readonly REMOTE_TARGET='C:\Windows\Temp\ostyr-target'"$$"
+readonly POWERSHELL_EXE='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 readonly POWERSHELL='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass'
 readonly ZERO_DIGEST=0000000000000000000000000000000000000000000000000000000000000000
 failures=0
@@ -22,6 +29,7 @@ failures=0
 expect() {
     local description="$1"
     shift
+    if [ -n "${ONLY:-}" ] && [[ "$description" != *$ONLY* ]]; then return 0; fi
     if "$@"; then
         printf 'ok   %s\n' "$description"
     else
@@ -46,7 +54,8 @@ vm() {
 }
 
 cleanup_remote() {
-    vm "Remove-Item -Recurse -Force '$REMOTE_TEST', '$REMOTE_UNSAFE' -ErrorAction SilentlyContinue; \
+    vm "if (Test-Path '$REMOTE_TEST\\install.ps1') { & '$POWERSHELL_EXE' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$REMOTE_TEST\\install.ps1' -Uninstall | Out-Null }; \
+Remove-Item -Recurse -Force '$REMOTE_TEST', '$REMOTE_UNSAFE', '$REMOTE_TARGET' -ErrorAction SilentlyContinue; \
 Unregister-ScheduledTask -TaskName ostyrbt -Confirm:\$false -ErrorAction SilentlyContinue; Remove-LocalUser -Name ostyrtest -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
 }
 trap 'cleanup_remote; rm -rf "$HARNESS"' EXIT
@@ -111,6 +120,7 @@ make_enrol_bundle non_ascii 'server: 10.20.30.40:7443\nserver_name: gateway\nten
 make_enrol_bundle tab 'server: 10.20.30.40:7443\nserver_name: gateway\ntenant: acme\tx\nagent_id: host1\n'
 make_enrol_bundle swapped 'server_name: gateway\nserver: 10.20.30.40:7443\ntenant: acme\nagent_id: host1\n'
 make_enrol_bundle oversize "server: 10.20.30.40:7443\\nserver_name: gateway\\ntenant: acme\\nagent_id: host1\\n$(head -c 1100 /dev/zero | tr '\0' '#')\\n"
+cp -r "$REAL_STAGE" "$HARNESS/tree/stages/real"
 cp "$FILE_INSTALL" "$HARNESS/tree/install.ps1"
 
 vm "Remove-Item -Recurse -Force '$REMOTE_TEST' -ErrorAction SilentlyContinue" >/dev/null
@@ -247,6 +257,198 @@ expect "an -Enrol path naming an alternate data stream is refused" refuses 'the 
     "-Stage '$REMOTE_TEST\\stages\\good' -Enrol '$REMOTE_TEST\\bundles\\good::\$DATA' -StageDigest '$GOOD_STAGE_DIGEST' -BundleDigest '$GOOD_BUNDLE_DIGEST'"
 expect "a -Stage path on a UNC share is refused" refuses 'the -Stage argument is missing or malformed' \
     "-Stage '\\\\localhost\\c\$\\ostyr-install' -Enrol '$REMOTE_TEST\\bundles\\good' -StageDigest '$GOOD_STAGE_DIGEST' -BundleDigest '$GOOD_BUNDLE_DIGEST'"
+
+vm_ps() {
+    local text="\$t = '$REMOTE_TEST'; \$u = '$REMOTE_UNSAFE'; \$x = '$REMOTE_TARGET'; \$ErrorActionPreference = 'Continue'; \$ProgressPreference = 'SilentlyContinue'; $1"
+    { ssh -n "${SSH_OPTIONS[@]}" "$WS_USER@$WS_ADDRESS" "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $(printf '%s' "$text" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)" || true; } |
+        tr -d '\r'
+}
+
+state_line() {
+    vm_ps '@((Test-Path "C:\Program Files\Ostyr"), (Test-Path "C:\ProgramData\Ostyr"), [bool](Get-Service OstyrAgent -ErrorAction SilentlyContinue), [bool](Get-ChildItem $t -Force -Filter ".ostyr-install-*" -ErrorAction SilentlyContinue)) -join ","'
+}
+
+run_ps() {
+    local script="$1"
+    shift
+    vm_ps "& '$POWERSHELL_EXE' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$script' $* 2>&1 | ForEach-Object { [string]\$_ }; \"exit=\$LASTEXITCODE\"" >"$HARNESS/last.out" 2>&1
+}
+
+uninstall() {
+    run_ps "$REMOTE_TEST\\install.ps1" -Uninstall
+}
+
+real_arguments() {
+    arguments real good "$REAL_DIGEST" "$GOOD_BUNDLE_DIGEST"
+}
+
+install_real() {
+    run_ps "${1:-$REMOTE_TEST\\install.ps1}" "$(real_arguments)"
+}
+
+cleared() {
+    uninstall
+    [ "$(state_line)" = False,False,False,False ]
+}
+
+sealed_directories() {
+    vm_ps '$sd = [System.Security.AccessControl.DirectorySecurity]::new(); $sd.SetSecurityDescriptorSddlForm("O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"); foreach ($d in "C:\ProgramData\Ostyr", "C:\ProgramData\Ostyr\state", "C:\ProgramData\Ostyr\spool") { [System.IO.Directory]::CreateDirectory($d, $sd) | Out-Null }' >/dev/null
+}
+
+lifecycle_ok() {
+    cleared || return 1
+    install_real
+    grep -Fq 'exit=0' "$HARNESS/last.out" && grep -Fq "service OstyrAgent is running" "$HARNESS/last.out" || return 1
+    local before after
+    before="$(vm_ps '(Get-FileHash "C:\ProgramData\Ostyr\state\agent.key").Hash + (Get-Service OstyrAgent).Status')"
+    install_real
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a rerun is refused' "$HARNESS/last.out" || return 1
+    after="$(vm_ps '(Get-FileHash "C:\ProgramData\Ostyr\state\agent.key").Hash + (Get-Service OstyrAgent).Status')"
+    [ -n "$before" ] && [ "$before" = "$after" ] && [[ "$after" == *Running ]] || return 1
+    uninstall
+    grep -Fq 'exit=0' "$HARNESS/last.out" && grep -Fq 'removed the service OstyrAgent' "$HARNESS/last.out" && grep -Fq 'uninstalled: nothing of the agent is left' "$HARNESS/last.out" &&
+        [ "$(state_line)" = False,False,False,False ]
+}
+
+reinstall_after_uninstall() {
+    install_real
+    grep -Fq 'exit=0' "$HARNESS/last.out" && grep -Fq "service OstyrAgent is running" "$HARNESS/last.out" && cleared
+}
+
+uninstall_clean_machine() {
+    cleared && uninstall && grep -Fq 'exit=0' "$HARNESS/last.out" && grep -Fq 'uninstalled: nothing of the agent is left' "$HARNESS/last.out"
+}
+
+uninstall_extra_argument() {
+    install_real
+    run_ps "$REMOTE_TEST\\install.ps1" -Uninstall -Stage "'$REMOTE_TEST\\stages\\real'"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq -- '-Uninstall takes no other argument' "$HARNESS/last.out" &&
+        [ "$(state_line)" = True,True,True,False ] && cleared
+}
+
+uninstall_stopped_service() {
+    install_real
+    vm_ps 'Stop-Service OstyrAgent; (Get-Service OstyrAgent).Status' >"$HARNESS/last.out"
+    grep -Fq Stopped "$HARNESS/last.out" && uninstall && grep -Fq 'exit=0' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ]
+}
+
+uninstall_junction_refused() {
+    cleared || return 1
+    install_real
+    vm_ps 'New-Item -ItemType Directory $x -Force | Out-Null; Set-Content "$x\sentinel" "keep"; cmd.exe /c mklink /J "C:\Program Files\Ostyr\jn" $x | Out-Null' >/dev/null
+    uninstall
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'an entry of the program directory is a reparse point' "$HARNESS/last.out" || return 1
+    [ "$(vm_ps '@((Get-Service OstyrAgent).Status, (Test-Path "C:\Program Files\Ostyr\ostyr-agent-windows.exe"), (Test-Path "C:\ProgramData\Ostyr\state\agent.key"), (Test-Path "$x\sentinel")) -join ","')" = Running,True,True,True ] || return 1
+    vm_ps 'cmd.exe /c rmdir "C:\Program Files\Ostyr\jn"' >/dev/null
+    uninstall
+    grep -Fq 'exit=0' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ] && [ "$(vm_ps 'Test-Path "$x\sentinel"')" = True ]
+}
+
+uninstall_data_link_refused() {
+    cleared || return 1
+    install_real
+    vm_ps 'cmd.exe /c mklink "C:\ProgramData\Ostyr\spool\link" "$x\nowhere" | Out-Null' >/dev/null
+    uninstall
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'an entry of the data directory is a reparse point' "$HARNESS/last.out" || return 1
+    [ "$(vm_ps '@((Get-Service OstyrAgent).Status, (Test-Path "C:\ProgramData\Ostyr\state\agent.key")) -join ","')" = Running,True ] || return 1
+    vm_ps 'cmd.exe /c del "C:\ProgramData\Ostyr\spool\link"' >/dev/null
+    cleared
+}
+
+dotnet_delete_keeps_link_target() {
+    vm_ps 'New-Item -ItemType Directory "$x\victim", "$x\tree" -Force | Out-Null; Set-Content "$x\victim\sentinel" "keep"; cmd.exe /c mklink /J "$x\tree\jn" "$x\victim" | Out-Null; try { [System.IO.Directory]::Delete("$x\tree", $true) } catch { "threw" }; "sentinel=" + (Test-Path "$x\victim\sentinel"); cmd.exe /c rmdir "$x\tree\jn"; Remove-Item -Recurse -Force $x' >"$HARNESS/last.out"
+    [ "$(tail -n 1 "$HARNESS/last.out")" = sentinel=True ]
+}
+
+standard_user_leftover() {
+    cleared || return 1
+    vm_ps '$secret = "Ostyr-" + [guid]::NewGuid().ToString("N") + "-Aa1x"; $sec = ConvertTo-SecureString $secret -AsPlainText -Force; New-LocalUser -Name ostyrtest -Password $sec -AccountNeverExpires | Out-Null; Add-LocalGroupMember -SID S-1-5-32-559 -Member ostyrtest; schtasks.exe /create /tn ostyrbt /sc once /st 23:59 /ru ostyrtest /rp $secret /rl LIMITED /tr "cmd.exe /c mkdir C:\ProgramData\Ostyr" /f | Out-Null; schtasks.exe /run /tn ostyrbt | Out-Null; for ($i = 0; $i -lt 60 -and -not (Test-Path "C:\ProgramData\Ostyr"); $i++) { Start-Sleep 1 }; schtasks.exe /delete /tn ostyrbt /f | Out-Null; $owner = (Get-Acl "C:\ProgramData\Ostyr").GetOwner([System.Security.Principal.SecurityIdentifier]).Value; Remove-LocalUser -Name ostyrtest; "owner-trusted=" + (@("S-1-5-18", "S-1-5-32-544") -contains $owner)' >"$HARNESS/last.out"
+    grep -Fxq 'owner-trusted=False' "$HARNESS/last.out" || return 1
+    install_real
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a rerun is refused' "$HARNESS/last.out" &&
+        [ "$(state_line)" = False,True,False,False ] || return 1
+    uninstall
+    grep -Fq 'exit=0' "$HARNESS/last.out" && grep -Fq 'removed the data directory' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ] && install_real &&
+        grep -Fq "service OstyrAgent is running" "$HARNESS/last.out" && cleared
+}
+
+taken_link_refused_before_anything() {
+    cleared || return 1
+    sealed_directories
+    vm_ps 'cmd.exe /c mklink "C:\ProgramData\Ostyr\state\agent.key" "$x\nowhere" | Out-Null' >/dev/null
+    install_real
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a rerun is refused' "$HARNESS/last.out" &&
+        [ "$(state_line)" = False,True,False,False ] && [ "$(vm_ps 'Test-Path "$x\nowhere"')" = False ] || return 1
+    vm_ps 'cmd.exe /c del "C:\ProgramData\Ostyr\state\agent.key"' >/dev/null
+    cleared
+}
+
+without_rerun_check() {
+    vm_ps '(Get-Content "$t\install.ps1") | Where-Object { $_ -cne "    Assert-NotInstalled" } | Set-Content "$t\install-nocheck.ps1"; (Get-Content "$t\install-nocheck.ps1" | Select-String -SimpleMatch "Assert-NotInstalled" | Measure-Object).Count' | grep -Fxq 1
+}
+
+taken_link_refused_by_the_file_checks() {
+    cleared || return 1
+    without_rerun_check || return 1
+    sealed_directories
+    vm_ps 'cmd.exe /c mklink "C:\ProgramData\Ostyr\state\agent.key" "$x\nowhere" | Out-Null' >/dev/null
+    install_real "$REMOTE_TEST\\install-nocheck.ps1"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a file named agent.key already exists (a link included), nothing was written to it' "$HARNESS/last.out" &&
+        [ "$(vm_ps 'Test-Path "$x\nowhere"')" = False ] || return 1
+    uninstall
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'an entry of the data directory is a reparse point' "$HARNESS/last.out" || return 1
+    vm_ps 'cmd.exe /c del "C:\ProgramData\Ostyr\state\agent.key"' >/dev/null
+    cleared
+}
+
+taken_name_refused_by_the_file_checks() {
+    cleared || return 1
+    sealed_directories
+    vm_ps 'Set-Content "C:\ProgramData\Ostyr\state\agent.key" "planted"' >/dev/null
+    install_real "$REMOTE_TEST\\install-nocheck.ps1"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a file named agent.key already exists (a link included), nothing was written to it' "$HARNESS/last.out" &&
+        [ "$(vm_ps 'Get-Content "C:\ProgramData\Ostyr\state\agent.key"')" = planted ] && cleared
+}
+
+foreign_state_descriptor_refused() {
+    cleared || return 1
+    vm_ps 'New-Item -ItemType Directory "C:\ProgramData\Ostyr\state" -Force | Out-Null; New-Item -ItemType Directory "C:\ProgramData\Ostyr\spool" | Out-Null' >/dev/null
+    install_real "$REMOTE_TEST\\install-nocheck.ps1"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Eq 'does not carry the protected descriptor of the installer|failed with exit code' "$HARNESS/last.out" &&
+        [ "$(vm_ps 'Test-Path "C:\ProgramData\Ostyr\state\agent.key"')" = False ] && cleared
+}
+
+script_behind_junction_refused() {
+    cleared || return 1
+    vm_ps 'cmd.exe /c mklink /J "$t\jlink" "$t" | Out-Null' >/dev/null
+    run_ps "$REMOTE_TEST\\jlink\\install.ps1" "$(real_arguments)"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'is a reparse point' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ] || return 1
+    run_ps "$REMOTE_TEST\\jlink\\install.ps1" -Uninstall
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'is a reparse point' "$HARNESS/last.out"
+}
+
+script_file_link_refused() {
+    cleared || return 1
+    vm_ps 'cmd.exe /c mklink "$t\linked.ps1" "$t\install.ps1" | Out-Null' >/dev/null
+    run_ps "$REMOTE_TEST\\linked.ps1" "$(real_arguments)"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'the script file is a reparse point' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ]
+}
+
+expect "the real agent installs, a rerun is refused and changes nothing, -Uninstall leaves nothing" lifecycle_ok
+expect "an install after -Uninstall works and is removed again" reinstall_after_uninstall
+expect "-Uninstall on a clean machine succeeds" uninstall_clean_machine
+expect "-Uninstall with another argument is refused, nothing removed" uninstall_extra_argument
+expect "-Uninstall of a stopped service removes it and both directories" uninstall_stopped_service
+expect "-Uninstall refuses a junction inside the program directory, then succeeds without following it" uninstall_junction_refused
+expect "-Uninstall refuses a link inside the data directory, then succeeds" uninstall_data_link_refused
+expect "System.IO.Directory.Delete never follows a junction (it fails on one, the target survives)" dotnet_delete_keeps_link_target
+expect "a standard user's leftover C:\\ProgramData\\Ostyr is refused before the exe is written, and -Uninstall removes it" standard_user_leftover
+expect "pre-made directories with a dangling link at agent.key are refused before anything is written, the target is not created" taken_link_refused_before_anything
+expect "without the rerun check the file checks refuse the dangling link, the target is not created, -Uninstall refuses the link" taken_link_refused_by_the_file_checks
+expect "without the rerun check a planted agent.key is not overwritten" taken_name_refused_by_the_file_checks
+expect "without the rerun check a state directory with the wrong descriptor is refused" foreign_state_descriptor_refused
+expect "an install.ps1 reached through a junction is refused (install and -Uninstall)" script_behind_junction_refused
+expect "an install.ps1 that is a symbolic link is refused" script_file_link_refused
 
 if [ "$failures" -ne 0 ]; then
     echo "bundle-test: $failures check(s) failed" >&2
