@@ -240,6 +240,7 @@ dependencies = [
  "core-export",
  "ebpf-probes",
  "ecs-normalise",
+ "ed25519-dalek 3.0.0",
  "flate2",
  "futures-util",
  "libc",
@@ -250,6 +251,7 @@ dependencies = [
  "patch-rollout",
  "rcgen",
  "rustix 1.1.6",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -259,6 +261,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-stream",
+ "tonic",
  "tracing",
  "tracing-subscriber",
 ]

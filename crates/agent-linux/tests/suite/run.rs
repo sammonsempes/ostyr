@@ -2,11 +2,11 @@ use crate::stage_support::{
     fake_hooks, fake_root, good, stage_keys_text, stage_now, stage_order, write_keys, RUNNING_CONTENT, STAGE_CONTENT, STAGE_FAR, STAGE_RUNNING,
     STAGE_SEED,
 };
-use crate::support::{append, lines, scoped_logging, setup, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
+use crate::support::{append, lines, scoped_logging, setup, unused_root, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
-use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths, Injected, UpdateInjection};
+use agent_linux::app::{end_totals, run_linux_rooted, run_linux_with, source_paths, Injected, UpdateInjection};
 use agent_linux::blocking::CURSOR_THREAD;
 use agent_linux::cursor::write_cursor;
 use agent_linux::dispatch::{AdminKind, AdminOrder, ADMIN_QUEUE};
@@ -38,6 +38,79 @@ pub fn unit_reads_active(_spec: agent_linux::model::CommandSpec, _deadline: Dura
 }
 
 
+const WORLD_READABLE_MODE: u32 = 0o644;
+
+
+const DESKTOP_ORDER_SECONDS: u32 = 600;
+
+
+pub fn unit_reads_inactive(_spec: agent_linux::model::CommandSpec, _deadline: Duration) -> agent_linux::types::UpdateFuture {
+    Box::pin(async { Ok(b"LoadState=loaded\nActiveState=inactive\nSubState=dead\nExecMainPID=0\n".to_vec()) })
+}
+
+
+#[tokio::test]
+async fn an_open_desktop_order_reaches_the_desktop_worker_through_the_entry_point() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let switch = dir.path().join("desktop.yaml");
+    fs::write(&switch, "enabled: true\n")?;
+    fs::set_permissions(&switch, fs::Permissions::from_mode(WORLD_READABLE_MODE))?;
+    let refusals: Arc<Mutex<Vec<Result<(), agent_channel::model::ExecuteRefusal>>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&refusals);
+    let answer: agent_linux::types::HealthHookFn = Box::new(move |executors| {
+        let command = agent_command::model::Command {
+            key_id: "k".to_owned(),
+            key_class: agent_command::model::KeyClass::Routine,
+            agent_id: "a1".to_owned(),
+            tenant: "t1".to_owned(),
+            issued_at: 0,
+            expires_at: 1,
+            sequence: 1,
+            nonce: [0; agent_command::model::NONCE_LENGTH],
+            action: agent_command::model::Action::OpenDesktop {
+                session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                requester: "alice".to_owned(),
+                max_seconds: DESKTOP_ORDER_SECONDS,
+            },
+        };
+        let outcome = executors
+            .desktop
+            .map_or(Err(agent_channel::model::ExecuteRefusal::NoDesktopExecutor), |execute| execute(command));
+        kept.lock().unwrap_or_else(PoisonError::into_inner).push(outcome);
+    });
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_inactive,
+                answer,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    assert_eq!(*refusals.lock().map_err(|error| error.to_string())?, vec![Ok(())]);
+    let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
+    let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"desktop.open\"")).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row.contains("endpoint_inactive")));
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn a_program_path_in_the_settings_file_is_refused_at_start() -> TestResult {
     let _log = scoped_logging();
@@ -47,7 +120,7 @@ async fn a_program_path_in_the_settings_file_is_refused_at_start() -> TestResult
         let text = fs::read_to_string(&config)?;
         fs::write(&config, format!("{text}{setting}"))?;
         assert!(matches!(
-            run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await,
+            run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await,
             Err(SourceError::Config(_))
         ));
         fs::write(&config, text)?;
@@ -189,6 +262,8 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
         no_systemctl,
         std::future::pending(),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -227,12 +302,16 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
 #[tokio::test]
 async fn the_linux_agent_refuses_missing_files() -> TestResult {
     let dir = tempdir()?;
-    assert!(run_linux(&dir.path().join("absent.yaml"), 1, &|_| Box::pin(async {}), no_systemctl)
-        .await
-        .is_err());
+    assert!(
+        run_linux_rooted(&dir.path().join("absent.yaml"), 1, &|_| Box::pin(async {}), no_systemctl, &unused_root())
+            .await
+            .is_err()
+    );
     let config = write_files(dir.path())?;
     fs::remove_file(dir.path().join("agent.yaml"))?;
-    assert!(run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await.is_err());
+    assert!(run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root())
+        .await
+        .is_err());
     Ok(())
 }
 
@@ -258,7 +337,7 @@ async fn a_source_that_fails_at_start_ends_the_agent_at_once() -> TestResult {
     let yielding: &PauseFn = &|_| Box::pin(tokio::task::yield_now());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(WORLD_WRITABLE))?;
     assert!(matches!(
-        run_linux(&config, u64::MAX, yielding, no_systemctl).await,
+        run_linux_rooted(&config, u64::MAX, yielding, no_systemctl, &unused_root()).await,
         Err(SourceError::App(agent_channel::error::AppError::SpoolDir { .. }))
     ));
     let mut left = fs::read_dir(dir.path())?
@@ -269,13 +348,13 @@ async fn a_source_that_fails_at_start_ends_the_agent_at_once() -> TestResult {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(PRIVATE))?;
     fs::write(dir.path().join("cursor"), "garbage")?;
     assert!(matches!(
-        run_linux(&config, u64::MAX, yielding, no_systemctl).await,
+        run_linux_rooted(&config, u64::MAX, yielding, no_systemctl, &unused_root()).await,
         Err(SourceError::Cursor(_))
     ));
     fs::remove_file(dir.path().join("cursor"))?;
     assert!(Command::new("mkfifo").arg(dir.path().join("cursor")).status()?.success());
     assert!(matches!(
-        run_linux(&config, u64::MAX, yielding, no_systemctl).await,
+        run_linux_rooted(&config, u64::MAX, yielding, no_systemctl, &unused_root()).await,
         Err(SourceError::NotRegular(_))
     ));
     Ok(())
@@ -308,7 +387,7 @@ async fn a_group_writable_audit_directory_ends_the_start_and_creates_nothing() -
     );
     fs::write(&config, text)?;
     assert!(matches!(
-        run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await,
+        run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await,
         Err(SourceError::App(agent_channel::error::AppError::SpoolDir { .. }))
     ));
     assert_eq!(fs::read_dir(&audit_dir)?.count(), 0);
@@ -332,7 +411,7 @@ async fn a_group_writable_spool_directory_ends_the_start_before_any_spool_file_e
     );
     fs::write(&agent, text)?;
     assert!(matches!(
-        run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await,
+        run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await,
         Err(SourceError::App(agent_channel::error::AppError::SpoolDir { .. }))
     ));
     assert_eq!(fs::read_dir(&spool_dir)?.count(), 0);
@@ -445,6 +524,8 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
         no_systemctl,
         std::future::pending(),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: hold_cursor_load,
             site: agent_linux::site_drain::production_site_config(),
@@ -483,6 +564,8 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
         no_systemctl,
         terminate,
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -555,7 +638,7 @@ async fn a_refused_overlay_at_start_is_spooled_policy_refused_and_the_agent_runs
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     fs::write(dir.path().join("policy.yaml"), "isolation: {}\n")?;
-    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await?;
     let spooled = fs::read_to_string(dir.path().join("spool"))?;
     assert!(
         spooled.contains("agent.policy") && spooled.contains("policy_refused") && spooled.contains("section_not_allowed"),
@@ -574,7 +657,7 @@ async fn a_valid_stop_marker_is_consumed_at_start_and_spooled_resumed() -> TestR
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     plant_marker(dir.path(), "7 0\n")?;
-    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await?;
     let spooled = fs::read_to_string(dir.path().join("spool"))?;
     assert!(spooled.contains("agent.tamper") && spooled.contains("\"resumed\""), "{spooled}");
     assert!(!spooled.contains("marker_invalid"), "{spooled}");
@@ -589,7 +672,7 @@ async fn an_invalid_stop_marker_is_set_aside_at_start_and_spooled_marker_invalid
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     plant_marker(dir.path(), "not a marker\n")?;
-    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await?;
     let spooled = fs::read_to_string(dir.path().join("spool"))?;
     assert!(spooled.contains("marker_invalid"), "{spooled}");
     assert!(!dir.path().join("stop-authorised").exists());
@@ -614,6 +697,8 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
         no_systemctl,
         std::future::pending(),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: crate::spawn::refuse_the_state_open,
             site: agent_linux::site_drain::production_site_config(),
@@ -649,6 +734,8 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
         no_systemctl,
         std::future::pending(),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: site_config,
@@ -706,6 +793,8 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
         no_systemctl,
         std::future::pending(),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -780,6 +869,8 @@ async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_s
         no_systemctl,
         terminate,
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -822,6 +913,8 @@ async fn the_agent_start_abandons_an_install_that_never_happened_and_spools_it()
         no_systemctl,
         std::future::ready(()),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -867,6 +960,8 @@ async fn a_held_update_lock_at_start_leaves_the_temporary_files_and_never_stops_
         no_systemctl,
         std::future::ready(()),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -908,6 +1003,8 @@ async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestRe
         no_systemctl,
         terminate,
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -940,6 +1037,8 @@ async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_a
         no_systemctl,
         std::future::ready(()),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -1005,6 +1104,8 @@ async fn an_update_order_through_the_production_entry_installs_into_the_injected
             no_systemctl,
             std::future::pending(),
             Injected {
+                desktop_root: unused_root(),
+                desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1046,6 +1147,8 @@ async fn orders_beyond_the_queue_are_logged_and_never_stop_the_agent() -> TestRe
         no_systemctl,
         std::future::ready(()),
         Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -1148,6 +1251,8 @@ async fn run_pending(
             no_systemctl,
             terminate,
             Injected {
+                desktop_root: unused_root(),
+                desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1365,5 +1470,84 @@ async fn the_start_takes_the_update_lock_once_so_a_child_holding_it_cannot_block
     assert_eq!(ended.end, EndReason::Update);
     assert!(!stale.exists());
     marker_gone_and_spooled(&rig, "version_mismatch")?;
+    Ok(())
+}
+
+
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
+
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+
+const ROOT_MARKER: &str = ".ostyr-test-root";
+
+
+const PLANTED_SESSION: &str = "0123456789abcdef0123456789abcdef\n";
+
+
+fn sweep_marked_root(root: &std::path::Path) -> agent_linux::desktop::SweepReport {
+    if root.join(ROOT_MARKER).exists() {
+        agent_linux::desktop::sweep_handoffs_with(root, |_uid| true, &agent_linux::desktop_handoff::PRODUCTION_HOOKS)
+    } else {
+        agent_linux::desktop::SweepReport::default()
+    }
+}
+
+
+const SWEEP_WAIT_ATTEMPTS: u32 = 2_000;
+
+
+const SWEEP_WAIT_MILLIS: u64 = 10;
+
+
+async fn wait_until_gone(path: PathBuf) {
+    let mut attempts = 0;
+    while path.exists() && attempts < SWEEP_WAIT_ATTEMPTS {
+        tokio::time::sleep(Duration::from_millis(SWEEP_WAIT_MILLIS)).await;
+        attempts += 1;
+    }
+}
+
+
+#[tokio::test]
+async fn the_start_sweep_runs_on_the_injected_root_and_never_on_the_host_runtime_root() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let root = dir.path().join("run-user");
+    let uid_directory = root.join(rustix::process::getuid().as_raw().to_string());
+    fs::create_dir_all(&uid_directory)?;
+    fs::set_permissions(&uid_directory, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))?;
+    fs::write(root.join(ROOT_MARKER), "")?;
+    let planted = uid_directory.join(agent_linux::desktop_handoff::HANDOFF_NAME);
+    fs::write(&planted, PLANTED_SESSION)?;
+    fs::set_permissions(&planted, fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let yielding: &PauseFn = &|_| Box::pin(tokio::task::yield_now());
+    run_linux_with(
+        &config,
+        u64::MAX,
+        yielding,
+        no_systemctl,
+        wait_until_gone(planted.clone()),
+        Injected {
+            desktop_root: root,
+            desktop_handoff: agent_linux::desktop::HandoffFns {
+                sweep: sweep_marked_root,
+                ..agent_linux::desktop::PRODUCTION_HANDOFF
+            },
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_inactive,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    assert!(!planted.exists());
     Ok(())
 }

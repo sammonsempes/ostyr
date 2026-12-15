@@ -23,6 +23,7 @@ linux-fim = { path = "../linux-fim" }
 ndr = { path = "../ndr" }
 patch-inventory = { path = "../patch-inventory" }
 parking_lot = "0.12"
+secrecy = "0.10.3"
 rustix = { version = "1", features = ["event", "fs", "process", "rand", "time"] }
 futures-util = "0.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -41,7 +42,9 @@ patch-rollout = { path = "../patch-rollout" }
 rustix = { version = "1", features = ["pty", "fs", "mount"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 siem-ingest = { path = "../siem-ingest" }
+ed25519-dalek = "3"
 tempfile = "3"
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints]
