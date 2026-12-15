@@ -293,6 +293,7 @@ fn drain_lines(lines: &Receiver<String>, guard: Duration) -> Result<Vec<String>,
 #[test]
 fn a_wait_ends_at_one_deadline_while_the_child_never_stops_writing() -> TestResult {
     let (sender, lines) = channel::<String>();
+    sender.send("round".to_owned())?;
     let stop = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&stop);
     let writer = thread::spawn(move || {
@@ -1526,6 +1527,7 @@ fn a_wait_without_the_marker_fails_at_one_deadline_with_the_last_lines() -> Test
         "{failure}"
     );
     let (chatty_sender, chatty) = channel();
+    chatty_sender.send("line first".to_owned())?;
     let talker = thread::spawn(move || {
         (0..MAX_LINES_READ).try_for_each(|index| {
             thread::sleep(LINE_GAP);
