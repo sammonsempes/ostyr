@@ -2,6 +2,8 @@ pub mod active_session;
 pub mod active_session_judge;
 pub mod code_dialog;
 pub mod code_dialog_native;
+pub mod consent_launch;
+pub mod consent_plan;
 pub mod console;
 pub mod deadline;
 pub mod descriptor;

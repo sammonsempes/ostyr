@@ -159,6 +159,18 @@ pub enum ConsoleError {
     DesktopUnavailable { code: u32 },
     #[error("the shell token check failed: {0}")]
     Token(#[from] crate::shell_token_types::ShellTokenError),
+    #[error("the wait must be 1..={max_millis} ms")]
+    BadDeadline { max_millis: u32 },
+    #[error("the consent helper token is refused: {what}")]
+    ConsentToken { what: &'static str },
+}
+
+
+/// How a consent helper run ended: its exit code, read only when the process ended before the deadline, or the deadline (the helper was terminated).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentOutcome {
+    Ended(u32),
+    Deadline,
 }
 
 
@@ -174,6 +186,10 @@ pub struct JobLaunch {
 
 /// A step run right before the child joins its job: it gets the child's process id and returns a Windows error code to refuse the session.
 pub type AssignHook = fn(u32) -> Result<(), u32>;
+
+
+/// A switch of a test: when it returns true the consent wait reports a failure instead of waiting.
+pub type WaitFault = fn() -> bool;
 
 
 /// Where a shell session gets its token: production passes `open_shell_token`, a test passes a source of its own.
