@@ -360,6 +360,19 @@ fn a_binary_that_dies_before_it_counts_gets_three_attempts() -> TestResult {
 
 
 #[test]
+fn a_finished_run_leaves_no_lock_handle_and_the_lock_is_free_again() -> TestResult {
+    let _logging = scoped_logging();
+    let hooks = production_hooks();
+    let rig = rig(Some(PREVIOUS), 0, CREATED)?;
+    assert_eq!(run(&rig, CheckMode::Start, at(1), &hooks)?, CheckOutcome::Waiting);
+    assert_eq!(lock_handles(rig.dir.path()), 0);
+    let update = open_state_directory(rig.dir.path())?;
+    assert!(take_update_lock(&update).is_ok());
+    Ok(())
+}
+
+
+#[test]
 fn the_age_decides_at_the_threshold_in_both_forms() -> TestResult {
     let _logging = scoped_logging();
     let hooks = production_hooks();
