@@ -152,6 +152,42 @@ fn the_binary_refuses_a_missing_or_invalid_settings_file() -> Result<(), Box<dyn
 
 
 #[test]
+fn the_binary_runs_the_rollback_check_mode_and_exits_zero_whatever_it_finds() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let state = dir.path().join("state");
+    fs::create_dir_all(state.join("update"))?;
+    let quiet = Command::new(env!("CARGO_BIN_EXE_ostyr-agent-linux"))
+        .args(["rollback-check"])
+        .arg(&state)
+        .arg("timer")
+        .output()?;
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stderr.is_empty());
+    fs::write(state.join("update").join("pending"), "garbage\n")?;
+    let refused = Command::new(env!("CARGO_BIN_EXE_ostyr-agent-linux"))
+        .args(["rollback-check"])
+        .arg(&state)
+        .arg("start")
+        .output()?;
+    assert_eq!(refused.status.code(), Some(0));
+    let lines: Vec<String> = String::from_utf8(refused.stderr)?
+        .lines()
+        .filter(|line| line.starts_with("ostyr-agent-linux: "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines, vec!["ostyr-agent-linux: rollback-check: refused (state_unreadable)".to_owned()]);
+    let usage = Command::new(env!("CARGO_BIN_EXE_ostyr-agent-linux"))
+        .args(["rollback-check"])
+        .arg(&state)
+        .arg("later")
+        .output()?;
+    assert_eq!(usage.status.code(), Some(1));
+    assert!(String::from_utf8(usage.stderr)?.contains("usage: ostyr-agent-linux"));
+    Ok(())
+}
+
+
+#[test]
 fn the_binary_serves_until_sigterm_and_ends_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
