@@ -2,6 +2,8 @@
 
 #[path = "support/logging.rs"]
 mod logging;
+#[path = "support/loopback.rs"]
+mod loopback;
 #[path = "serve_support/types.rs"]
 mod types;
 
@@ -88,28 +90,29 @@ impl Drop for StopOnDrop {
 
 struct Fixture {
     dir: TempDir,
-    port: u16,
+    ip: String,
 }
 
 
-fn free_port() -> io::Result<u16> {
-    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+fn service_port(fixture: &Fixture) -> io::Result<u16> {
+    loopback::bound_port(&fixture.ip)
 }
 
 
 fn settings_text(fixture: &Fixture, extra: &str) -> String {
     let base = fixture.dir.path().display();
     format!(
-        "listen: \"127.0.0.1:{}\"\ntenant: acme\naudit_file: {base}/audit.log\nspool_dir: {base}/spool\nagent_spool_file: {base}/agent/agent.spool\n{extra}",
-        fixture.port
+        "listen: \"{}:0\"\ntenant: acme\naudit_file: {base}/audit.log\nspool_dir: {base}/spool\nagent_spool_file: {base}/agent/agent.spool\n{extra}",
+        fixture.ip
     )
 }
 
 
 fn fixture(extra: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
     let made = Fixture {
-        dir: tempdir()?,
-        port: free_port()?,
+        ip: loopback::unique_ip(dir.path()),
+        dir,
     };
     fs::create_dir(made.dir.path().join("spool"))?;
     fs::create_dir(made.dir.path().join("agent"))?;
@@ -452,7 +455,7 @@ fn a_syslog_datagram_reaches_the_agent_spool_and_a_reload_is_applied_or_refused_
         let served = scope.spawn(|| run_service(&args(&service), &|interval| channel_event(&events_out, interval), &hooks));
         let _stop = StopOnDrop(Arc::clone(&events_in));
         assert!(wait_signal(&ready_out));
-        UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("127.0.0.1:{}", service.port))?;
+        UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("{}:{}", service.ip, service_port(&service)?))?;
         assert!(wait_until(|| file_contains(&agent_spool, "hello")));
         replace_file(&settings_file(&service), &settings_text(&service, "rate_per_second: 7\n"))?;
         send_event(&events_in, ServiceEvent::Reload)?;
@@ -496,7 +499,7 @@ fn a_moved_spool_directory_is_refused_audited_and_the_old_one_stays() -> TestRes
         let text = settings_text(&service, "").replace("/spool", "/moved");
         replace_file(&settings_file(&service), &text)?;
         send_event(&events_in, ServiceEvent::Reload)?;
-        UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("127.0.0.1:{}", service.port))?;
+        UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("{}:{}", service.ip, service_port(&service)?))?;
         assert!(wait_until(|| file_contains(&service.dir.path().join("agent/agent.spool"), "hello")));
         send_event(&events_in, ServiceEvent::Stop)?;
         Ok(served.join().map_err(|_| "the service panicked")??)
@@ -663,7 +666,7 @@ fn a_start_without_an_agent_spool_says_nothing_is_forwarded() -> TestResult {
         "{logged}"
     );
     assert!(
-        logged.contains("kernel_reporting=") && logged.contains(&format!("listen=\"127.0.0.1:{}\"", service.port)),
+        logged.contains("kernel_reporting=") && logged.contains(&format!("listen=\"{}:0\"", service.ip)),
         "{logged}"
     );
     Ok(())
@@ -688,11 +691,10 @@ fn a_flood_while_the_worker_is_stopping_is_named_before_the_stop_line_and_totall
     };
     let sent = AtomicU64::new(0);
     let flood = |_gate: &Mutex<()>| {
-        let sender = UdpSocket::bind("127.0.0.1:0");
-        let count = sender.map_or(0, |socket| {
-            (0..FLOOD_DATAGRAMS)
-                .filter(|_| socket.send_to(LINE.as_bytes(), format!("127.0.0.1:{}", service.port)).is_ok())
-                .count()
+        let prepared =
+            UdpSocket::bind("127.0.0.1:0").and_then(|socket| service_port(&service).map(|port| (socket, format!("{}:{port}", service.ip))));
+        let count = prepared.map_or(0, |(socket, address)| {
+            (0..FLOOD_DATAGRAMS).filter(|_| socket.send_to(LINE.as_bytes(), &address).is_ok()).count()
         });
         sent.store(u64::try_from(count).unwrap_or(0), Ordering::SeqCst);
         notify(&release_in);
@@ -759,8 +761,9 @@ fn datagrams_queued_while_the_worker_is_held_are_read_at_the_stop_not_lost() -> 
             ServiceEvent::Idle
         } else {
             wait_signal(&entered_out);
-            let sent = UdpSocket::bind("127.0.0.1:0").and_then(|sender| {
-                (0..QUEUED_DATAGRAMS).try_for_each(|_| sender.send_to(LINE.as_bytes(), format!("127.0.0.1:{}", service.port)).map(|_| ()))
+            let sent = service_port(&service).and_then(|port| {
+                let sender = UdpSocket::bind("127.0.0.1:0")?;
+                (0..QUEUED_DATAGRAMS).try_for_each(|_| sender.send_to(LINE.as_bytes(), format!("{}:{port}", service.ip)).map(|_| ()))
             });
             if let Err(error) = sent {
                 tracing::error!(%error, "cannot queue the datagrams");

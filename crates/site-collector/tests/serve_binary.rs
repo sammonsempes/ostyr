@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "support/loopback.rs"]
+mod loopback;
 #[path = "support/types.rs"]
 mod types;
 
@@ -91,15 +93,10 @@ fn terminate(running: &mut Running) -> Result<ExitStatus, Box<dyn std::error::Er
 }
 
 
-fn free_port() -> std::io::Result<u16> {
-    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
-
-fn settings_text(base: &Path, port: u16, extra: &str) -> String {
+fn settings_text(base: &Path, ip: &str, extra: &str) -> String {
     let shown = base.display();
     format!(
-        "listen: \"127.0.0.1:{port}\"\ntenant: acme\naudit_file: {shown}/audit.log\nspool_dir: {shown}/spool\nagent_spool_file: {shown}/agent/agent.spool\n{extra}"
+        "listen: \"{ip}:0\"\ntenant: acme\naudit_file: {shown}/audit.log\nspool_dir: {shown}/spool\nagent_spool_file: {shown}/agent/agent.spool\n{extra}"
     )
 }
 
@@ -123,16 +120,17 @@ fn the_binary_serves_reloads_on_sighup_and_stops_on_sigterm_with_its_counters() 
     let dir = tempdir()?;
     fs::create_dir(dir.path().join("spool"))?;
     fs::create_dir(dir.path().join("agent"))?;
-    let port = free_port()?;
+    let ip = loopback::unique_ip(dir.path());
     let settings = dir.path().join("settings.yaml");
-    fs::write(&settings, settings_text(dir.path(), port, ""))?;
+    fs::write(&settings, settings_text(dir.path(), &ip, ""))?;
     let mut running = start(&settings)?;
     wait_line(&running, "site collector started")?;
-    UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("127.0.0.1:{port}"))?;
+    let port = loopback::bound_port(&ip)?;
+    UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("{ip}:{port}"))?;
     let agent_spool = dir.path().join("agent/agent.spool");
     assert!(wait_until(|| fs::read_to_string(&agent_spool).is_ok_and(|text| text.contains("hello"))));
     let staging = dir.path().join("settings.staging");
-    fs::write(&staging, settings_text(dir.path(), port, "rate_per_second: 7\n"))?;
+    fs::write(&staging, settings_text(dir.path(), &ip, "rate_per_second: 7\n"))?;
     fs::rename(&staging, &settings)?;
     let raw = i32::try_from(running.child.id())?;
     kill_process(Pid::from_raw(raw).ok_or("bad pid")?, Signal::HUP)?;
