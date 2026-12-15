@@ -476,3 +476,33 @@ pub type HandoffReadFn = fn(std::fs::File) -> std::io::Result<Vec<u8>>;
 
 /// Called with the executors the agent channel is handed, so a test can answer the heartbeat through the very `healthy` notify the channel holds.
 pub type HealthHookFn = Box<dyn for<'a> Fn(&agent_channel::model::Executors<'a>) + Send + Sync>;
+
+
+/// The claim future of one order, borrowing the channel and the call.
+#[cfg(target_os = "linux")]
+pub type ClaimFuture<'call> = Pin<Box<dyn Future<Output = Result<agent_channel::model::DesktopGranted, agent_channel::error::ChannelError>> + 'call>>;
+
+
+/// Dials and claims for one order (production: `desktop::claim_over_channel`); a test double injects a grant, a failure or a hang.
+#[cfg(target_os = "linux")]
+pub type ClaimFn = for<'call> fn(&'call crate::desktop::DesktopChannel, &'call crate::desktop::ClaimCall<'call>) -> ClaimFuture<'call>;
+
+
+/// Writes the handoff file of one user (production: `desktop_handoff::write_handoff`).
+#[cfg(target_os = "linux")]
+pub type HandoffWriteFn = fn(&Path, u32, &str, &agent_command::desktop_claim::Grant) -> Result<(), crate::error::HandoffError>;
+
+
+/// Removes an unread handoff of one session (production: `desktop_handoff::expire_handoff`).
+#[cfg(target_os = "linux")]
+pub type HandoffExpireFn = fn(&Path, u32, &str) -> Result<crate::desktop_handoff::Expiry, crate::error::HandoffError>;
+
+
+/// Removes the leftover handoff files of every user at start (production: `desktop::sweep_handoffs`).
+#[cfg(target_os = "linux")]
+pub type SweepFn = fn(&Path) -> crate::desktop::SweepReport;
+
+
+/// The desktop worker as a boxed future owning its environment.
+#[cfg(target_os = "linux")]
+pub type DesktopWorker<'env> = Pin<Box<dyn Future<Output = Result<u64, SourceError>> + 'env>>;

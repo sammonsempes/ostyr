@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use agent_channel::types::PauseFn;
-use agent_linux::app::run_linux;
+use agent_linux::app::run_linux_rooted;
 use agent_linux::error::SensorError;
 use agent_linux::types::RunFuture;
 use std::fs;
@@ -14,6 +14,11 @@ const WAIT_ATTEMPTS: u32 = 100_000;
 
 fn no_systemctl(_program: PathBuf, _arguments: Vec<String>) -> RunFuture {
     Box::pin(async { Err(SensorError::Exit(None)) })
+}
+
+
+fn unused_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-runtime-root")
 }
 
 
@@ -60,7 +65,8 @@ async fn a_real_sigterm_ends_the_production_agent_cleanly() -> Result<(), Box<dy
         assert!(Command::new("kill").args(["-TERM", &std::process::id().to_string()]).status()?.success());
         Ok::<(), std::io::Error>(())
     };
-    let (ended, sent) = tokio::join!(run_linux(&config, u64::MAX, yielding, no_systemctl), sender);
+    let root = unused_root();
+    let (ended, sent) = tokio::join!(run_linux_rooted(&config, u64::MAX, yielding, no_systemctl, &root), sender);
     sent?;
     assert_eq!(ended?.agent_runs, 0);
     Ok(())
