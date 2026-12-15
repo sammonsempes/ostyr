@@ -7,7 +7,8 @@ use crate::service_plan::win32_code;
 use crate::types::{Answer, CodeDialogError};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DialogBoxIndirectParamW, EndDialog, GetDlgItemTextW, KillTimer, SetTimer, DLGTEMPLATE, WM_COMMAND, WM_INITDIALOG, WM_TIMER,
+    DialogBoxIndirectParamW, EndDialog, EndMenu, GetDlgItemTextW, KillTimer, SendMessageW, SetTimer, DLGTEMPLATE, WM_CANCELMODE, WM_COMMAND,
+    WM_INITDIALOG, WM_TIMER,
 };
 
 
@@ -52,6 +53,17 @@ fn end_dialog(window: HWND, result: isize) {
 }
 
 
+fn cancel_modes(window: HWND) {
+    // SAFETY: `window` is the dialog the procedure was called for; the message carries no pointer and runs on the dialog's own thread.
+    let answered = unsafe { SendMessageW(window, WM_CANCELMODE, None, None) };
+    tracing::debug!(answered = answered.0, "the code dialog modes were cancelled");
+    // SAFETY: the call takes no pointer and only closes the menu the calling (dialog) thread has open, if any.
+    if let Err(error) = unsafe { EndMenu() } {
+        tracing::debug!(code = error.code().0, "closing the code dialog menu failed");
+    }
+}
+
+
 fn start_timer(window: HWND, parameter: LPARAM) {
     let started = u32::try_from(parameter.0).map_or(0, |millis| {
         // SAFETY: `window` is the dialog being initialised; the timer sends `WM_TIMER` to its procedure and needs no callback.
@@ -77,6 +89,7 @@ extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, 
             HANDLED
         }
         WM_TIMER if wparam.0 == TIMER_ID => {
+            cancel_modes(window);
             end_dialog(window, RESULT_TIMEOUT);
             HANDLED
         }

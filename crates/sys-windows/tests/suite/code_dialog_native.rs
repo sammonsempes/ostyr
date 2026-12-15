@@ -5,7 +5,10 @@ use sys_windows::code_dialog_native::ask_code;
 use sys_windows::types::{Answer, CodeDialogError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetDlgItem, IsWindow, PostMessageW, SetDlgItemTextW, WM_CLOSE, WM_COMMAND, WM_TIMER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetDlgItem, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, PostMessageW, SetDlgItemTextW, GUITHREADINFO, GUITHREADINFO_FLAGS,
+    GUI_INMENUMODE, GUI_INMOVESIZE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_SYSCOMMAND, WM_TIMER,
+};
 
 
 const CODE: &str = "123456";
@@ -212,5 +215,93 @@ fn a_deadline_of_zero_or_above_the_limit_is_refused_before_any_window() -> TestR
         ask_code("t", "x", CODE, LONG_DEADLINE_SECONDS + 1),
         Err(CodeDialogError::BadDeadline { .. })
     ));
+    Ok(())
+}
+
+
+const MENU_DEADLINE_SECONDS: u32 = 4;
+
+
+const NO_POSITION: isize = -1;
+
+
+fn in_mode(window: HWND, flag: GUITHREADINFO_FLAGS) -> bool {
+    // SAFETY: `window` is the dialog found by title; the call only reads the window's thread id.
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..GUITHREADINFO::default()
+    };
+    // SAFETY: `info` is a live structure with its size set, filled by the call.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.flags.contains(flag)
+}
+
+
+fn open_edit_menu(window: HWND) -> TestResult {
+    // SAFETY: `window` is the dialog found by title and the edit is its child.
+    let edit = unsafe { GetDlgItem(Some(window), EDIT_ID) }.map_err(|error| error.message())?;
+    // SAFETY: the message carries no pointer (position -1 is the keyboard form, as Shift+F10).
+    unsafe { PostMessageW(Some(edit), WM_CONTEXTMENU, WPARAM(edit.0 as usize), LPARAM(NO_POSITION)) }.map_err(|error| error.message())?;
+    (0..FIND_ATTEMPTS)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
+            in_mode(window, GUI_INMENUMODE).then_some(())
+        })
+        .ok_or_else(|| "the edit context menu never opened".into())
+}
+
+
+fn gone(title: &str, window: HWND) -> bool {
+    let name = wide(title);
+    // SAFETY: `name` is a live NUL-terminated UTF-16 string for the call.
+    let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(name.as_ptr())) }.is_ok();
+    // SAFETY: `IsWindow` only reads the handle value.
+    !found && !unsafe { IsWindow(Some(window)) }.as_bool()
+}
+
+
+#[test]
+fn a_context_menu_open_at_the_deadline_does_not_keep_the_dialog_alive() -> TestResult {
+    let unique = format!("code-menu-deadline {}", std::process::id());
+    let receiver = show(&unique, MENU_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    open_edit_menu(window)?;
+    assert_eq!(answer(&receiver)?, Answer::Timeout);
+    assert!(gone(&unique, window));
+    Ok(())
+}
+
+
+#[test]
+fn the_right_code_with_a_menu_open_at_the_deadline_is_a_timeout() -> TestResult {
+    let unique = format!("code-menu-typed {}", std::process::id());
+    let receiver = show(&unique, MENU_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    type_text(window, CODE)?;
+    open_edit_menu(window)?;
+    assert_eq!(answer(&receiver)?, Answer::Timeout);
+    assert!(gone(&unique, window));
+    Ok(())
+}
+
+
+const SC_MOVE_KEYBOARD: usize = 0xF010;
+
+
+#[test]
+fn a_keyboard_move_loop_open_at_the_deadline_does_not_keep_the_dialog_alive() -> TestResult {
+    let unique = format!("code-move-deadline {}", std::process::id());
+    let receiver = show(&unique, MENU_DEADLINE_SECONDS);
+    let window = find(&unique, &receiver)?;
+    // SAFETY: `window` is the dialog found by title; the message carries no pointer.
+    unsafe { PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(SC_MOVE_KEYBOARD), LPARAM(0)) }.map_err(|error| error.message())?;
+    (0..FIND_ATTEMPTS)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
+            in_mode(window, GUI_INMOVESIZE).then_some(())
+        })
+        .ok_or("the move loop never started")?;
+    assert_eq!(answer(&receiver)?, Answer::Timeout);
+    assert!(gone(&unique, window));
     Ok(())
 }

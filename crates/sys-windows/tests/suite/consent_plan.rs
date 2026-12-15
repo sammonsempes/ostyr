@@ -152,14 +152,17 @@ const REMOTE_DESKTOP_REGISTER: &str = include_str!("../../../remote-desktop/src/
 const REMOTE_DESKTOP_CONSENT_DECLARATION: &str = "pub const CONSENT_SECONDS: i64 = ";
 
 
+const REMOTE_DESKTOP_SKEW_DECLARATION: &str = "pub const LIVE_SKEW_SECONDS: i64 = ";
+
+
 const GRACE_SECONDS: u64 = 5;
 
 
-fn remote_desktop_consent_seconds() -> Result<u64, Box<dyn std::error::Error>> {
+fn remote_desktop_constant(declaration: &str) -> Result<u64, Box<dyn std::error::Error>> {
     let (_, tail) = REMOTE_DESKTOP_REGISTER
-        .split_once(REMOTE_DESKTOP_CONSENT_DECLARATION)
-        .ok_or("remote-desktop CONSENT_SECONDS not found")?;
-    let (digits, _) = tail.split_once(';').ok_or("remote-desktop CONSENT_SECONDS has no end")?;
+        .split_once(declaration)
+        .ok_or("remote-desktop constant not found")?;
+    let (digits, _) = tail.split_once(';').ok_or("remote-desktop constant has no end")?;
     Ok(digits.trim().parse()?)
 }
 
@@ -171,7 +174,12 @@ fn the_dialog_wait_the_launch_wait_and_the_terminate_wait_fit_inside_the_remote_
     let terminate = CONSENT_TERMINATE_WAIT_MILLIS / u64::from(MILLIS_PER_SECOND);
     assert_eq!(launch_wait, dialog + GRACE_SECONDS);
     let worst_case = launch_wait + terminate;
-    let window = remote_desktop_consent_seconds()? + GRACE_SECONDS;
+    let skew = remote_desktop_constant(REMOTE_DESKTOP_SKEW_DECLARATION)?;
+    assert!(
+        skew >= GRACE_SECONDS,
+        "the remote-desktop skew {skew} s is below the {GRACE_SECONDS} s grace"
+    );
+    let window = remote_desktop_constant(REMOTE_DESKTOP_CONSENT_DECLARATION)? + skew;
     assert!(worst_case < window, "{worst_case} s is not below {window} s");
     Ok(())
 }
