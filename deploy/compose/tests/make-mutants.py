@@ -364,7 +364,7 @@ MUTANTS = {
         text, "\n  waf:\n", "      waflogkeep:\n        condition: service_healthy\n", "      waflogkeep:\n        condition: service_healthy\n      crowdsec:\n        condition: service_healthy\n"
     ),
     "waf_init_wait_dropped": lambda text: replace_in_whole_service(
-        text, "\n  waf:\n", "    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n", ""
+        text, "\n  waf:\n", "      crowdsecinit:\n        condition: service_completed_successfully\n", ""
     ),
     "waflog_rw_in_crowdsec": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "        target: /var/log/caddy\n        read_only: true\n", "        target: /var/log/caddy\n"),
     "waflog_not_tmpfs": lambda text: replace_once(text, "      type: tmpfs\n      device: tmpfs\n      o: size=40m", "      type: none\n      device: tmpfs\n      o: size=40m"),
@@ -476,7 +476,7 @@ MUTANTS = {
     "passkeyenrol_publish_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"0.0.0.0:9445:8443\"\n      - \"0.0.0.0:5002:5002\""),
     "passkeyenrol_publish_unbound": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"9445:8443\""),
     "passkey_published_directly": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"0.0.0.0:9445:8443\""),
-    "passkey_on_edge": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      passkey_pg: {}\n", "      passkey_pg: {}\n      passkey_edge: {}\n"),
+    "passkey_on_edge": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      passkey_pg: {}\n", "      passkey_pg: {}\n      waf_edge: {}\n"),
     "waf_passkey_not_internal": lambda text: replace_once(text, "  waf_passkey:\n    internal: true\n", "  waf_passkey:\n"),
     "passkeyenrol_state_shared": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - state:/var/lib/ostyr-passkey-enrol"),
     "passkeyenrol_forwarding_on": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
@@ -501,7 +501,7 @@ MUTANTS = {
     "zitadelinit_rp_writable": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "/run/passkey-rp:ro", "/run/passkey-rp"),
     "zitadelinit_passkey_dir_dropped": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "      - ./secrets/zitadel-passkey:/run/zitadel-passkey\n", ""),
     "web_on_passkey_pg": lambda text: replace_in_whole_service(text, "\n  web:\n", "        ipv4_address: 172.29.63.10\n", "        ipv4_address: 172.29.63.10\n      passkey_pg: {}\n"),
-    "web_on_passkey_edge": lambda text: replace_in_whole_service(text, "\n  web:\n", "        ipv4_address: 172.29.63.10\n", "        ipv4_address: 172.29.63.10\n      passkey_edge: {}\n"),
+    "web_on_passkey_edge": lambda text: replace_in_whole_service(text, "\n  web:\n", "        ipv4_address: 172.29.63.10\n", "        ipv4_address: 172.29.63.10\n      waf_edge: {}\n"),
     "postgres_passkey_pg_dropped": lambda text: replace_in_whole_service(text, "\n  postgres:\n", "      passkey_pg: {}\n", ""),
     "passkey_pg_not_internal": lambda text: replace_once(text, "  passkey_pg:\n    internal: true\n", "  passkey_pg:\n    internal: false\n"),
     "web_gets_enrol_store_key": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, enrol_store_key]\n"),
