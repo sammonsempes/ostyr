@@ -25,6 +25,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
+use tokio::runtime::Handle;
 use tokio::task::spawn_blocking;
 
 
@@ -330,11 +331,25 @@ pub fn count_attempt(tables: &mut StepUpTables, key: &RequestKey, now: OffsetDat
 }
 
 
-/// Deletes the Zitadel sessions of ceremonies that left the table, each with its own runtime.
-pub fn end_ceremonies(ended: Vec<StepUpCeremony>) {
+/// Deletes the Zitadel sessions of ceremonies that left the table, each with its own runtime, inline.
+pub fn end_ceremonies_inline(ended: Vec<StepUpCeremony>) {
     ended
         .iter()
         .for_each(|ceremony| delete_ceremony_session(&ceremony.runtime, &ceremony.challenge.session.id));
+}
+
+
+/// The deletes run on their own blocking thread, holding no login-pool permit; without a runtime they run inline.
+pub fn end_ceremonies(ended: Vec<StepUpCeremony>) {
+    if !ended.is_empty() {
+        match Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(move || end_ceremonies_inline(ended))),
+            Err(error) => {
+                tracing::debug!(%error, "no async runtime, step-up sessions deleted inline");
+                end_ceremonies_inline(ended);
+            }
+        }
+    }
 }
 
 

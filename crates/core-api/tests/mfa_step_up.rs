@@ -35,11 +35,24 @@ use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::Duration as StdDuration;
 use time::{Duration, OffsetDateTime};
 use tracing::dispatcher::with_default;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use types::{TestError, TestResult};
+
+
+const HANG_GUARD: StdDuration = StdDuration::from_secs(30);
+
+
+const POLL_MILLIS: u64 = 100;
+
+
+const POLL_ATTEMPTS: u64 = 300;
+
+
+const BEGIN_GUARD: StdDuration = StdDuration::from_secs(10);
 
 
 const CONFIG_TEXT: &str =
@@ -244,12 +257,41 @@ struct Zit {
     flags: Mutex<Flags>,
     sessions: AtomicU64,
     deletes: Mutex<Vec<String>>,
+    returned_deletes: AtomicU64,
+    deleted: Condvar,
+    held: Mutex<bool>,
+    released: Condvar,
     signatures: Mutex<BTreeSet<String>>,
 }
 
 
 fn lock<Value>(mutex: &Mutex<Value>) -> std::sync::MutexGuard<'_, Value> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+fn wait_released(zit: &Zit) {
+    drop(
+        zit.released
+            .wait_timeout_while(lock(&zit.held), HANG_GUARD, |held| *held)
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+}
+
+
+fn set_held(zit: &Zit, held: bool) {
+    *lock(&zit.held) = held;
+    zit.released.notify_all();
+}
+
+
+fn deletes_after(zit: &Zit, count: usize) -> Vec<String> {
+    let seen = lock(&zit.deletes);
+    zit.deleted
+        .wait_timeout_while(seen, HANG_GUARD, |deleted| deleted.len() < count)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .clone()
 }
 
 
@@ -355,6 +397,9 @@ fn stand_in(zit: &Zit, request: HttpRequest) -> Result<HttpResponse, io::Error> 
         ("GET", session) => read_session(zit, session.trim_start_matches("/v2/sessions/")),
         ("DELETE", session) => {
             lock(&zit.deletes).push(session.trim_start_matches("/v2/sessions/").to_owned());
+            zit.deleted.notify_all();
+            wait_released(zit);
+            zit.returned_deletes.fetch_add(1, Ordering::SeqCst);
             answer(STATUS_OK, &json!({}))
         }
         _ => answer(STATUS_NOT_FOUND, &json!({})),
@@ -375,6 +420,10 @@ fn new_zit() -> Arc<Zit> {
         }),
         sessions: AtomicU64::new(SESSION_BASE),
         deletes: Mutex::new(Vec::new()),
+        returned_deletes: AtomicU64::new(0),
+        deleted: Condvar::new(),
+        held: Mutex::new(false),
+        released: Condvar::new(),
         signatures: Mutex::new(BTreeSet::new()),
     })
 }
@@ -1029,7 +1078,7 @@ async fn an_expired_ceremony_of_another_key_is_pruned_and_deleted_at_the_next_be
         .insert(key, ceremony_of(&env, OffsetDateTime::UNIX_EPOCH)?);
     begin(&env, REQ_GOOD).await?;
     assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), 1);
-    assert_eq!(deletes_of(&env.zit), ["4242"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["4242"]);
     Ok(())
 }
 
@@ -1161,7 +1210,7 @@ async fn a_new_begin_replaces_the_old_ceremony_and_deletes_its_session() -> Test
     let env = env()?;
     begin(&env, REQ_GOOD).await?;
     begin(&env, REQ_GOOD).await?;
-    assert_eq!(deletes_of(&env.zit), ["1000"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["1000"]);
     assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), 1);
     Ok(())
 }
@@ -1173,7 +1222,7 @@ async fn a_reload_between_begin_and_complete_is_refused_and_deletes_the_session(
     begin(&env, REQ_GOOD).await?;
     env.fx.state.oidc.store(Some(Arc::new(runtime_for(&env.zit, LoginMode::Passkey, true)?)));
     assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::Reloaded));
-    assert_eq!(deletes_of(&env.zit), ["1000"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["1000"]);
     Ok(())
 }
 
@@ -1187,7 +1236,7 @@ async fn an_expired_ceremony_is_refused_and_deleted() -> TestResult {
         .values_mut()
         .for_each(|held| held.expires = OffsetDateTime::UNIX_EPOCH);
     assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::CeremonyExpired));
-    assert_eq!(deletes_of(&env.zit), ["1000"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["1000"]);
     Ok(())
 }
 
@@ -1208,7 +1257,7 @@ async fn a_begin_flood_never_evicts_and_refuses_new_ceremonies_at_the_cap() -> T
         Ok::<_, TestError>(stored?)
     })?;
     assert_eq!(begin(&env, REQ_GOOD).await.err(), Some(StepUpError::Busy));
-    assert_eq!(deletes_of(&env.zit), ["1000"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["1000"]);
     assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), MAX_STEP_UP_CEREMONIES);
     let replaced = proof_key(&env.caller.tenant, "flood:0", REQ_GOOD);
     let (stored, ended) = store_ceremony(
@@ -1230,7 +1279,7 @@ async fn stale_ceremonies_of_an_older_runtime_are_dropped_at_the_next_begin() ->
     env.fx.state.oidc.store(Some(Arc::new(runtime_for(&env.zit, LoginMode::Passkey, true)?)));
     begin(&env, REQ_GOOD).await?;
     assert_eq!(lock_tables(&env.fx.state).ceremonies.len(), 1);
-    assert_eq!(deletes_of(&env.zit), ["1000"]);
+    assert_eq!(deletes_after(&env.zit, 1), ["1000"]);
     Ok(())
 }
 
@@ -1569,5 +1618,30 @@ fn the_same_subject_name_in_another_tenant_has_its_own_slots() -> TestResult {
     let key = proof_key(&env.caller.tenant, USER, &numbered(PREFIX_OWN, 0));
     store_ceremony(&mut tables, (key, ceremony_of(&env, later)?), Some(&live), now).0?;
     assert_eq!(tables.ceremonies.len(), MAX_CEREMONIES_PER_SUBJECT + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn ceremony_ends_leave_the_request_and_hold_no_login_pool_permit() -> TestResult {
+    let env = env()?;
+    begin(&env, REQ_GOOD).await?;
+    set_held(&env.zit, true);
+    let replaced = tokio::time::timeout(BEGIN_GUARD, begin(&env, REQ_GOOD)).await;
+    let returned_after_replace = env.zit.returned_deletes.load(Ordering::SeqCst);
+    let served = tokio::time::timeout(BEGIN_GUARD, begin(&env, REQ_SECOND)).await;
+    let held = deletes_after(&env.zit, 1);
+    let returned_while_held = env.zit.returned_deletes.load(Ordering::SeqCst);
+    set_held(&env.zit, false);
+    let released = (0..POLL_ATTEMPTS).find_map(|_| {
+        std::thread::sleep(StdDuration::from_millis(POLL_MILLIS));
+        (env.zit.returned_deletes.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    assert!(replaced.is_ok_and(|result| result.is_ok()));
+    assert!(served.is_ok_and(|result| result.is_ok()));
+    assert_eq!(returned_after_replace, 0);
+    assert_eq!(returned_while_held, 0);
+    assert!(released.is_some());
+    assert_eq!(held, ["1000"]);
     Ok(())
 }
