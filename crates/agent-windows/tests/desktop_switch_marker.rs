@@ -124,8 +124,8 @@ fn a_judge_refusal_logs_its_variant_and_no_file_content() -> TestResult {
     std::fs::write(switch_path(directory.path()), format!("enabled: true\n{BYTES_MARKER}\n"))?;
     let (verdict, log) = captured(|| read_switch(directory.path(), open_refused))?;
     assert_eq!(verdict, SwitchVerdict::Refused);
-    assert!(!log.contains(BYTES_MARKER), "{log}");
-    assert!(log.contains("switch_refused"), "{log}");
+    assert!(!log.contains(BYTES_MARKER) && !log.contains(ERROR_MARKER), "{log}");
+    assert!(log.contains("switch_refused") && log.contains("UntrustedOwner"), "{log}");
     Ok(())
 }
 
