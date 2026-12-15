@@ -121,6 +121,7 @@ readonly SKIPS=(
     "agent-windows|both_platform_opens_accept_an_installer_shaped_file|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_written_handoff_holds_the_fixed_descriptor_and_its_three_lines|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|an_inheritable_users_read_entry_on_the_directory_never_reaches_the_handoff|icacls is missing and C:\\ is user-owned under Wine"
+    "agent-windows|the_production_sweep_removes_a_stale_handoff_in_the_production_directory|C:\\ is user-owned under Wine, the production directory cannot be judged"
     "agent-windows|a_directory_that_users_can_write_is_refused_and_nothing_is_written|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_second_write_is_busy_and_expiry_removes_only_its_own_session|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_file_the_reader_holds_is_in_use|icacls is missing and C:\\ is user-owned under Wine"

@@ -197,3 +197,7 @@ pub type ServiceReadFn = fn(&str, std::time::Duration) -> Result<sys_windows::ty
 
 /// The active user session lookup: the native one in production, a double in tests.
 pub type ActiveSessionFn = fn() -> Result<sys_windows::types::ActiveSession, sys_windows::types::ActiveSessionError>;
+
+
+/// The start sweep of the handoff file, given the state directory.
+pub type SweepFn = fn(&std::path::Path);
