@@ -35,8 +35,19 @@ proxy_from_environment() {
     sed -n 's/^http_proxy=//p' /etc/environment
 }
 
+stop_unattended_upgrades() {
+    local unit
+    sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service >/dev/null 2>&1 || die "cannot mask the apt timers and unattended-upgrades"
+    for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
+        [[ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" == masked ]] || die "$unit is not masked"
+        [[ "$(systemctl is-active "$unit" 2>/dev/null || true)" != active ]] || die "$unit is active"
+    done
+    echo "ok   apt-daily.timer, apt-daily-upgrade.timer and unattended-upgrades.service masked"
+}
+
 install_packages() {
     local entry name version candidate pool_path digest deb_files=()
+    stop_unattended_upgrades
     for entry in "${RD_DEBS[@]}"; do
         read -r name version pool_path digest <<<"$entry"
         check_digest "$debs_directory/$(basename "$pool_path")" "$digest"
