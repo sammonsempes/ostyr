@@ -1,23 +1,6 @@
 #![cfg(unix)]
+use agent_command::action::valid_release_version;
 use agent_linux::dispatch::AGENT_LINUX_VERSION;
-
-
-const PART_COUNT: usize = 3;
-
-
-const MAX_PART: u64 = 999_999_999;
-
-
-pub fn valid_release_version(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == PART_COUNT
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|byte| byte.is_ascii_digit())
-                && (*part == "0" || !part.starts_with('0'))
-                && part.parse::<u64>().is_ok_and(|number| number <= MAX_PART)
-        })
-}
 
 
 #[test]

@@ -524,6 +524,56 @@ fn ending_session<'a>(_agent: &'a AgentFile, _dirs: &'a SpoolDirs, _executors: &
 }
 
 
+const VERSION_FILE: &str = "executors-version";
+
+
+fn recording_session<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    let recorded = agent
+        .state_file
+        .parent()
+        .map(|directory| directory.join(VERSION_FILE))
+        .ok_or_else(|| std::io::Error::other("state file has no parent"))
+        .and_then(|path| fs::write(path, executors.version));
+    Box::pin(async move {
+        recorded
+            .inspect_err(|error| tracing::error!(%error, "version not recorded"))
+            .map_or(0, |()| 1)
+    })
+}
+
+
+#[test]
+fn the_entry_point_hands_the_session_the_compiled_version_the_heartbeat_sends() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let config = SessionConfig {
+        pause: never_pause,
+        max_cycles: MANY_CYCLES,
+        cycles: recording_session,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start_with_isolation(
+                &made.state,
+                &made.spool,
+                MANY_ROUNDS,
+                (empty_output, parked, accept_any_entries),
+                (Box::pin(std::future::pending()), &NO_HOOKS, None, config),
+                (applied_fake, listed_isolated, ranged, spawn_named),
+            ),
+        )
+        .await
+    };
+    let result = runtime.block_on(guarded).map_err(|_| "hang guard: the start did not end")?;
+    assert!(matches!(result, Err(ServeError::RoundCap)), "{result:?}");
+    let recorded = fs::read_to_string(made.state.join(VERSION_FILE))?;
+    assert_eq!(recorded, agent_windows::dispatch::AGENT_WINDOWS_VERSION);
+    Ok(())
+}
+
+
 #[test]
 fn the_start_audits_the_found_state_before_it_reports_running() -> TestResult {
     let root = tempdir()?;
