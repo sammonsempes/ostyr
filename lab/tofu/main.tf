@@ -77,6 +77,7 @@ resource "libvirt_domain" "vm" {
 
   network_interface {
     network_id     = libvirt_network.lab.id
+    mac            = startswith(each.value.base_image, "win11") ? "52:54:00:12:34:56" : null
     wait_for_lease = true
   }
 

@@ -52,7 +52,7 @@ for template in "$IMAGES_DIR"/*.pkr.hcl; do
         -var "ssh_private_key_file=$work_dir/key" -var "ssh_public_key=$(cat "$work_dir/key.pub")" "${extra_vars[@]}" "$template"
 done
 check "pins file is well formed" awk -F'\t' 'NF != 5 || $2 !~ /^[0-9a-f]{64}$/ {bad = 1} END {exit bad}' "$IMAGES_DIR/pins.tsv"
-for pin in win11 ws2022 virtio-win cloudbase-init; do
+for pin in win11-26300 ws2022 virtio-win cloudbase-init; do
     check "pin $pin present" grep -q "^$pin"$'\t' "$IMAGES_DIR/pins.tsv"
 done
 
@@ -91,7 +91,7 @@ if [[ "${1:-}" != "--static" && "${1:-}" != "--oidc-only" ]]; then
     "$LAB_DIR/down.sh" "$TEST_TASK"
 
     export LAB_PROFILE="windows-domain"
-    for image in ws2022-dc win11; do
+    for image in ws2022-dc win11-26300; do
         check "build $image" "$IMAGES_DIR/build.sh" "$image"
     done
     "$LAB_DIR/up.sh" "$TEST_TASK"
