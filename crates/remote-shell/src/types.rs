@@ -1,5 +1,6 @@
 use crate::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use crate::approval_model::ApproverStanding;
+use crate::command_request_model::CommandPendingPage;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
 use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
@@ -62,6 +63,9 @@ pub type ApproveFuture = Pin<Box<dyn Future<Output = Result<Approval, ApprovalEr
 pub type PendingFuture = Pin<Box<dyn Future<Output = Result<PendingPage, RequestError>> + Send>>;
 
 
+pub type CommandPendingFuture = Pin<Box<dyn Future<Output = Result<CommandPendingPage, RequestError>> + Send>>;
+
+
 pub type ReadFuture = Pin<Box<dyn Future<Output = Result<Option<RequestRow>, RequestError>> + Send>>;
 
 
@@ -75,6 +79,10 @@ pub type ApproveFn = Arc<dyn Fn(TenantScope, ApproveInput, Seconds) -> ApproveFu
 
 
 pub type PendingFn = Arc<dyn Fn(TenantScope, PendingInput, Seconds) -> PendingFuture + Send + Sync>;
+
+
+/// `(tenant, caller, now)` to the command requests the caller may approve.
+pub type CommandPendingFn = Arc<dyn Fn(TenantScope, String, Seconds) -> CommandPendingFuture + Send + Sync>;
 
 
 /// The process audit log, injected so a test can fail it.

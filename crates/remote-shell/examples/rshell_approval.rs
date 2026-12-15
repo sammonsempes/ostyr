@@ -33,6 +33,7 @@ fn kind_named(name: &str) -> Result<AccessKind, &'static str> {
     match name {
         "shell" => Ok(AccessKind::Shell),
         "desktop" => Ok(AccessKind::Desktop),
+        "command" => Ok(AccessKind::Command),
         _ => Err("unknown kind"),
     }
 }

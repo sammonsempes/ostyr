@@ -1,6 +1,6 @@
 use crate::open::AccessKind;
 use crate::request_model::RequestKind;
-use crate::types::{AppendFn, ApproveFn, CreateFn, PendingFn, ReadFn};
+use crate::types::{AppendFn, ApproveFn, CommandPendingFn, CreateFn, PendingFn, ReadFn};
 use axum::http::StatusCode;
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
@@ -15,6 +15,7 @@ pub struct AccessBackend {
     pub create: CreateFn,
     pub approve: ApproveFn,
     pub pending: PendingFn,
+    pub command_pending: CommandPendingFn,
     pub read: ReadFn,
     pub append: AppendFn,
 }
@@ -109,6 +110,28 @@ pub struct PendingView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct PendingListView {
     pub items: Vec<PendingView>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+
+/// What an approver sees of a command request: the agent, the ticket, the bounded ASCII summary, the action token and the first 12 hex of the digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct CommandPendingView {
+    pub request_id: String,
+    pub asset: String,
+    pub requester: String,
+    pub ticket: String,
+    pub action: String,
+    pub summary: String,
+    pub digest12: String,
+    pub created_at: String,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct CommandPendingListView {
+    pub items: Vec<CommandPendingView>,
     pub skipped: usize,
     pub truncated: bool,
 }

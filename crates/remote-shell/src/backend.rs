@@ -2,6 +2,8 @@ use crate::access_api::append_record;
 use crate::access_api_model::{AccessBackend, ApproveInput, NewAccess, PendingInput};
 use crate::api_model::SessionsBackend;
 use crate::approval::record_approval;
+use crate::command_request::command_pending_page;
+use crate::command_request_model::CommandPendingPage;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
 use crate::request::{create_request, pending_page, read_request};
@@ -162,6 +164,20 @@ pub async fn pg_pending(
 }
 
 
+/// The pending command requests the caller may approve, one connection per call.
+pub async fn pg_command_pending(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    caller: String,
+    now: Seconds,
+) -> Result<CommandPendingPage, RequestError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    command_pending_page(&mut exec, &scope, &caller, now).await
+}
+
+
 /// The row of this tenant by its id, used or not: the step-up routes' read, one connection per call.
 pub async fn pg_read(
     engine: Arc<ReloadEngine<PgSettings>>,
@@ -183,6 +199,8 @@ pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Sem
     let approve_permits = Arc::clone(&permits);
     let pending_engine = Arc::clone(&engine);
     let pending_permits = Arc::clone(&permits);
+    let command_engine = Arc::clone(&engine);
+    let command_permits = Arc::clone(&permits);
     AccessBackend {
         create: Arc::new(move |scope, new, now| Box::pin(pg_create(Arc::clone(&create_engine), Arc::clone(&create_permits), scope, new, now))),
         approve: Arc::new(move |scope, input, now| {
@@ -190,6 +208,15 @@ pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Sem
         }),
         pending: Arc::new(move |scope, input, now| {
             Box::pin(pg_pending(Arc::clone(&pending_engine), Arc::clone(&pending_permits), scope, input, now))
+        }),
+        command_pending: Arc::new(move |scope, caller, now| {
+            Box::pin(pg_command_pending(
+                Arc::clone(&command_engine),
+                Arc::clone(&command_permits),
+                scope,
+                caller,
+                now,
+            ))
         }),
         read: Arc::new(move |scope, request_id| Box::pin(pg_read(Arc::clone(&engine), Arc::clone(&permits), scope, request_id))),
         append: append_record,

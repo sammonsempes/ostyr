@@ -30,3 +30,12 @@ pub struct CommandRow {
     pub digest: String,
     pub summary: String,
 }
+
+
+/// What an approver of a command may approve: at most `PENDING_LIST_LIMIT` rows, `truncated` when more exist, `skipped` the rows the grammars refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPendingPage {
+    pub rows: Vec<CommandRow>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
