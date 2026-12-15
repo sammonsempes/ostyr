@@ -1,4 +1,4 @@
-//! Usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install.
+//! Usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install [--release-keys <file>].
 
 
 use agent_windows::serve::{dispatch, error_line, exit_code};

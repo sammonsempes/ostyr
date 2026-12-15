@@ -6,7 +6,9 @@ use agent_windows::isolation::IsolationEnv;
 use agent_windows::isolation::APPLY_THREAD;
 use agent_windows::outcome::{OutcomeSink, OUTCOME_THREAD};
 use agent_windows::policy_change::{PolicyEnv, REPLACE_FN};
+use agent_windows::update_install::HeldImage;
 use agent_windows::update_stage::{open_staged_file, StageEnv};
+use agent_windows::update_swap::SwapEnv;
 use core_config::parse::parse_document;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -15,7 +17,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::range_workers::range_workers;
-use sys_windows::types::RangeWorkers;
+use sys_windows::types::{ProtectedDir, RangeWorkers, UpdateFileError};
 use time::OffsetDateTime;
 
 
@@ -247,13 +249,73 @@ pub fn open_plain(path: &Path) -> Result<std::fs::File, sys_windows::types::DirA
 
 
 /// An inert update environment: every fetch fails at its dial, so an order ends `fetch_failed` after its checks.
-pub fn update_env(state: &Path) -> Arc<StageEnv> {
-    Arc::new(stage_base(state))
+pub fn update_env(state: &Path) -> Result<Arc<StageEnv>, Box<dyn std::error::Error>> {
+    Ok(Arc::new(stage_base(state)?))
 }
 
 
-pub fn stage_base(state: &Path) -> StageEnv {
-    StageEnv {
+pub const PROGRAM_FILE_NAME: &str = "ostyr-agent-windows.exe";
+
+
+pub const OLD_IMAGE: &[u8] = b"the running image";
+
+
+/// The program directory of a fixture under `state`, holding the running image: everything real on a temporary directory.
+pub fn fake_swap(state: &Path) -> Result<SwapEnv, Box<dyn std::error::Error>> {
+    let program_dir = state.join("program");
+    std::fs::create_dir_all(&program_dir)?;
+    let program_path = program_dir.join(PROGRAM_FILE_NAME);
+    std::fs::write(&program_path, OLD_IMAGE)?;
+    Ok(SwapEnv {
+        program_dir,
+        image: Arc::new(HeldImage {
+            file: std::fs::File::open(&program_path)?,
+            path: program_path.clone(),
+        }),
+        program_path,
+        judge: judge_plain,
+        create: create_plain,
+        rename: agent_windows::update_install::rename_in,
+        free_bytes: free_plenty,
+        reopen_temp: agent_windows::update_install::open_held,
+        identity: agent_windows::update_install::held_identity,
+        reopen_program: agent_windows::update_install::open_held,
+    })
+}
+
+
+pub fn judge_plain(path: &Path) -> Result<ProtectedDir, UpdateFileError> {
+    std::fs::File::open(path)
+        .map(|handle| ProtectedDir {
+            path: path.to_path_buf(),
+            handle,
+        })
+        .map_err(|error| UpdateFileError::Io {
+            operation: "judge",
+            kind: error.kind(),
+        })
+}
+
+
+pub fn create_plain(directory: &ProtectedDir, name: &str) -> Result<std::fs::File, UpdateFileError> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.path.join(name))
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => UpdateFileError::Exists,
+            kind => UpdateFileError::Io { operation: "create", kind },
+        })
+}
+
+
+pub fn free_plenty(_path: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+
+pub fn stage_base(state: &Path) -> Result<StageEnv, Box<dyn std::error::Error>> {
+    Ok(StageEnv {
         keys_path: state.join("release-keys.yaml"),
         state_dir: state.to_path_buf(),
         open: open_plain,
@@ -264,5 +326,7 @@ pub fn stage_base(state: &Path) -> StageEnv {
         version: "0.1.0",
         slot: std::sync::atomic::AtomicBool::new(false),
         pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
-    }
+        swap: fake_swap(state)?,
+        end: tokio::sync::Notify::new(),
+    })
 }

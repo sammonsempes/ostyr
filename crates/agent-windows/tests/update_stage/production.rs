@@ -3,6 +3,7 @@ use crate::types::TestResult;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::FetchError;
 use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
+use agent_windows::update_install::open_current_image;
 use agent_windows::update_stage::{
     broken_dial, open_staged_file, prepared_dial, production_stage_env, protection_missing, update_dial, wall_seconds, PROTECT_FN, RELEASE_KEYS_FILE,
 };
@@ -11,6 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 
@@ -91,7 +93,7 @@ fn the_production_environment_carries_the_compiled_version_the_keys_path_and_the
     isolation::force_logging()?;
     let root = tempfile::tempdir()?;
     let agent = agent_with(LISTED_SERVER, &root.path().join("a"), &root.path().join("b"), &root.path().join("c"))?;
-    let env = production_stage_env(root.path(), isolation::open_plain, update_dial(&agent));
+    let env = production_stage_env(root.path(), isolation::open_plain, update_dial(&agent), Arc::new(open_current_image()?));
     assert_eq!(env.version, AGENT_WINDOWS_VERSION);
     assert_eq!(env.keys_path, root.path().join(RELEASE_KEYS_FILE));
     assert_eq!(env.state_dir, root.path());
@@ -116,7 +118,7 @@ async fn the_production_fetch_checks_the_digest_the_directory_and_the_dial_in_th
     let root = tempfile::tempdir()?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(PRIVATE_DIRECTORY))?;
     let agent = agent_with(LISTED_SERVER, &root.path().join("a"), &root.path().join("b"), &root.path().join("c"))?;
-    let env = production_stage_env(root.path(), isolation::open_plain, update_dial(&agent));
+    let env = production_stage_env(root.path(), isolation::open_plain, update_dial(&agent), Arc::new(open_current_image()?));
     let runtime = Handle::current();
     let directory = root.path().to_path_buf();
     let outcome = std::thread::spawn(move || {

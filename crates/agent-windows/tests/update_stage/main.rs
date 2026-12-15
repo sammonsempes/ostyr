@@ -7,5 +7,6 @@ mod pe;
 mod production;
 mod rig;
 mod stage;
+mod swap;
 mod types;
 mod worker;

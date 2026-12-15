@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, MOVE_FILE_FLAGS,
+    CreateFileW, GetDiskFreeSpaceExW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, MOVE_FILE_FLAGS,
 };
 
 
@@ -107,7 +107,7 @@ pub fn available_bytes(directory: &Path) -> Result<u64, UpdateFileError> {
 }
 
 
-/// Creates the bare-named file in the judged directory with `CREATE_NEW` (an existing entry of any kind is refused), the explicit `EXECUTABLE_SDDL` descriptor (never one inherited from the directory), write access and no sharing; the directory is judged again first.
+/// Creates the bare-named file in the judged directory with `CREATE_NEW` (an existing entry of any kind is refused, a dangling symlink included: the reparse point is opened, never followed), the explicit `EXECUTABLE_SDDL` descriptor (never one inherited from the directory), write access and no sharing; the directory is judged again first.
 pub fn create_new_executable(directory: &ProtectedDir, name: &str) -> Result<File, UpdateFileError> {
     let bare = update_name(ROLE_NEW, name)?;
     judge_spool_path(&directory.handle, &probe_of(&directory.path)).map_err(|error| directory_refusal(&error))?;
@@ -118,6 +118,7 @@ pub fn create_new_executable(directory: &ProtectedDir, name: &str) -> Result<Fil
         bInheritHandle: BOOL(0),
     };
     let wide = wide_null(&directory.path.join(bare).to_string_lossy());
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0 | OPEN_REPARSE_POINT);
     // SAFETY: `wide` is NUL terminated and `attributes` points at a valid descriptor that `descriptor` keeps allocated; CREATE_NEW refuses an existing entry.
     let created = unsafe {
         CreateFileW(
@@ -126,7 +127,7 @@ pub fn create_new_executable(directory: &ProtectedDir, name: &str) -> Result<Fil
             FILE_SHARE_MODE(0),
             Some(&attributes),
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            flags,
             None,
         )
     }

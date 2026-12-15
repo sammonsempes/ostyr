@@ -23,7 +23,7 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-windows");
 
 
 const USAGE_LINE: &str =
-    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install";
+    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install [--release-keys <file>]";
 
 
 const OWNER_ONLY: u32 = 0o700;

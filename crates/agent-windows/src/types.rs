@@ -201,3 +201,27 @@ pub type ActiveSessionFn = fn() -> Result<sys_windows::types::ActiveSession, sys
 
 /// The start sweep of the handoff file, given the state directory.
 pub type SweepFn = fn(&std::path::Path);
+
+
+/// Opens and judges the program directory, or a test double.
+pub type JudgeProgramFn = fn(&std::path::Path) -> Result<sys_windows::types::ProtectedDir, sys_windows::types::UpdateFileError>;
+
+
+/// Creates a new file in the judged program directory, or a test double.
+pub type CreateTempFn = fn(&sys_windows::types::ProtectedDir, &str) -> Result<std::fs::File, sys_windows::types::UpdateFileError>;
+
+
+/// Renames a bare name to a bare name inside a judged directory, or a test double.
+pub type RenameFn = fn(&sys_windows::types::ProtectedDir, &str, &str) -> std::io::Result<()>;
+
+
+/// The bytes still free on the volume of a directory, or a test double.
+pub type FreeBytesFn = fn(&std::path::Path) -> std::io::Result<u64>;
+
+
+/// Replaces pieces of the production update environment before the service runs; production keeps it as it is.
+pub type StageHook = fn(&mut crate::update_stage::StageEnv);
+
+
+/// Writes the release keys into the judged state directory at install, or a test double.
+pub type WriteKeysFn<'a> = dyn Fn(&sys_windows::types::ProtectedDir, &[u8]) -> Result<(), crate::serve::ServeError> + 'a;

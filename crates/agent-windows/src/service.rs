@@ -5,11 +5,11 @@ use crate::install::PROGRAM_PATH;
 use crate::model::LOCK_ATTEMPTS;
 use crate::run::run_process;
 use crate::serve::{
-    error_line, exit_number, judged_state_directory, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode, ServeError, StartError,
-    MAX_ROUNDS,
+    error_line, exit_number, judged_state_directory, keep_stage, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode, ServeError,
+    StartError, MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
-use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn};
+use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn, StageHook};
 use crate::update_install::location_matches;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
@@ -101,6 +101,7 @@ pub struct ServiceConfig {
     pub spawn_bridge: SpawnBridgeFn,
     pub session: SessionConfig,
     pub location: LocationFn,
+    pub stage: StageHook,
 }
 
 
@@ -126,6 +127,7 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
         cycles: boxed_cycles,
     },
     location: service_location,
+    stage: keep_stage,
 };
 
 
@@ -228,7 +230,7 @@ pub struct Prepared {
 pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared, ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Service { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Console { .. } | Mode::Install | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Console { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
     }?;
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
@@ -259,6 +261,7 @@ pub fn run_prepared(prepared: &Prepared, stops: Receiver<StopReason>, hooks: &Ho
         config.max_rounds,
         (config.run_fn, config.pace, config.judge),
         (stop_wait(notified), hooks, Some(Arc::clone(&prepared.gauge)), config.session),
+        config.stage,
     ));
     done.store(true, Ordering::SeqCst);
     join_bridge(bridge);

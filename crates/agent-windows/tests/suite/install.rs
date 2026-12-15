@@ -1,11 +1,12 @@
 use crate::types;
+use agent_command::release::MAX_RELEASE_KEYS_BYTES;
 use agent_windows::install::{
-    hex_text, install_with, read_program_capped, service_spec, InstallOps, DATA_DIRECTORIES, PROGRAM_DIRECTORY, PROGRAM_PATH, SPOOL_FILE,
-    STATE_DIRECTORY,
+    hex_text, install_with, read_keys_capped, read_program_capped, service_spec, InstallOps, DATA_DIRECTORIES, PROGRAM_DIRECTORY, PROGRAM_PATH,
+    SPOOL_FILE, STATE_DIRECTORY,
 };
 use agent_windows::serve::{ServeError, SERVICE_WORD};
 use std::cell::RefCell;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use sys_windows::service_plan::{expected_failure, ACTION_RESTART, MAX_EXECUTABLE_BYTES, SERVICE_MODE_WORD};
@@ -21,6 +22,9 @@ const CALLS_AT_PROGRAM_DIRECTORY: usize = 2;
 
 
 const CALLS_AT_EXECUTABLE: usize = 3;
+
+
+const KEYS_BYTES: &[u8] = b"keys:\n  - id: release-1\n    public_key: iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n    not_before: 0\n    not_after: 4611686018427387903\n    revoked: false\n";
 
 
 const PROGRAM_BYTES: &[u8] = b"program bytes";
@@ -67,6 +71,10 @@ struct Scenario {
     install_error: bool,
     register_error: bool,
     read_error: bool,
+    keys_file: Option<&'static str>,
+    keys_unreadable: bool,
+    keys_bytes: &'static [u8],
+    keys_exist: bool,
 }
 
 
@@ -91,6 +99,10 @@ fn scenario() -> Scenario {
         install_error: false,
         register_error: false,
         read_error: false,
+        keys_file: None,
+        keys_unreadable: false,
+        keys_bytes: KEYS_BYTES,
+        keys_exist: false,
     }
 }
 
@@ -144,7 +156,24 @@ fn run(scenario: &Scenario) -> (Result<(), ServeError>, String) {
                     Ok(PROGRAM_BYTES.to_vec())
                 }
             },
+            read_keys: &|path| {
+                note(format!("read keys {}", path.display()));
+                if scenario.keys_unreadable {
+                    Err(std::io::Error::other("unreadable"))
+                } else {
+                    Ok(scenario.keys_bytes.to_vec())
+                }
+            },
+            write_keys: &|directory, bytes| {
+                note(format!("write keys {} {}", directory.path.display(), bytes.len()));
+                if scenario.keys_exist {
+                    Err(ServeError::ReleaseKeysExist)
+                } else {
+                    Ok(())
+                }
+            },
         },
+        scenario.keys_file.map(Path::new),
         &mut out,
     );
     (result, String::from_utf8_lossy(&out).into_owned())
@@ -307,7 +336,10 @@ fn a_report_that_cannot_be_written_is_a_named_error() -> TestResult {
             install_executable: &|_source, _directory| Ok(Installed::Created(PathBuf::from(PROGRAM_PATH))),
             register: &|_spec| Ok(()),
             read_program: &|_path| Ok(PROGRAM_BYTES.to_vec()),
+            read_keys: &|_path| Ok(KEYS_BYTES.to_vec()),
+            write_keys: &|_directory, _bytes| Ok(()),
         },
+        None,
         &mut Failing,
     );
     assert!(matches!(result, Err(ServeError::Report(_))));
@@ -345,7 +377,88 @@ fn the_program_is_read_whole_and_a_missing_file_is_an_error() -> TestResult {
 #[test]
 #[cfg(not(windows))]
 fn off_windows_the_install_mode_is_a_named_refusal() -> TestResult {
-    let result = agent_windows::install::run_install_mode();
+    let result = agent_windows::install::run_install_mode(None);
     assert!(matches!(result, Err(ServeError::InstallUnavailable)));
+    Ok(())
+}
+
+
+#[test]
+fn the_release_keys_go_into_the_state_directory_only_after_it_is_made_and_before_the_service_is_registered() -> TestResult {
+    let mut made = scenario();
+    made.keys_file = Some("operator-keys.yaml");
+    let (result, out) = run(&made);
+    assert!(result.is_ok(), "{result:?}");
+    let calls = made.calls.borrow();
+    let position = |prefix: &str| calls.iter().position(|call| call.starts_with(prefix));
+    assert_eq!(calls.iter().filter(|call| call.starts_with("write keys")).count(), 1);
+    assert_eq!(
+        calls.get(position("write keys").ok_or("no write")?),
+        Some(&format!("write keys {STATE_DIRECTORY} {}", KEYS_BYTES.len()))
+    );
+    assert!(position("read keys") < position("current_exe"));
+    assert!(position(&format!("dir {STATE_DIRECTORY}")) < position("write keys"));
+    assert!(position("write keys") < position("register"));
+    assert!(out.ends_with("release keys installed\n"), "{out}");
+    Ok(())
+}
+
+
+#[test]
+fn an_install_without_keys_writes_none_and_says_nothing_of_them() -> TestResult {
+    let made = scenario();
+    let (result, out) = run(&made);
+    assert!(result.is_ok());
+    assert!(made.calls.borrow().iter().all(|call| !call.contains("keys")));
+    assert!(!out.contains("release keys"));
+    Ok(())
+}
+
+
+#[test]
+fn keys_that_are_unreadable_or_not_a_keys_file_change_nothing() -> TestResult {
+    let mut unreadable = scenario();
+    unreadable.keys_file = Some("operator-keys.yaml");
+    unreadable.keys_unreadable = true;
+    let (read_result, out) = run(&unreadable);
+    assert!(matches!(read_result, Err(ServeError::ReleaseKeysRead(_))), "{read_result:?}");
+    assert_eq!(*unreadable.calls.borrow(), ["read keys operator-keys.yaml"]);
+    assert!(out.is_empty());
+    let mut junk = scenario();
+    junk.keys_file = Some("operator-keys.yaml");
+    junk.keys_bytes = b"not: [a keys file";
+    let (parse_result, _out) = run(&junk);
+    assert!(matches!(parse_result, Err(ServeError::ReleaseKeysInvalid)), "{parse_result:?}");
+    assert_eq!(*junk.calls.borrow(), ["read keys operator-keys.yaml"]);
+    Ok(())
+}
+
+
+#[test]
+fn an_existing_keys_file_stops_the_install_before_the_registration() -> TestResult {
+    let mut made = scenario();
+    made.keys_file = Some("operator-keys.yaml");
+    made.keys_exist = true;
+    let (result, out) = run(&made);
+    assert!(matches!(result, Err(ServeError::ReleaseKeysExist)), "{result:?}");
+    assert!(made.calls.borrow().iter().all(|call| !call.starts_with("register")));
+    assert!(out.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_keys_file_is_read_whole_up_to_its_cap_and_no_further() -> TestResult {
+    let root = tempdir()?;
+    let file = root.path().join("keys.yaml");
+    fs::write(&file, KEYS_BYTES)?;
+    assert_eq!(read_keys_capped(&file)?, KEYS_BYTES);
+    assert!(read_keys_capped(&root.path().join("missing.yaml")).is_err());
+    let exact = root.path().join("exact.yaml");
+    File::create(&exact)?.set_len(MAX_RELEASE_KEYS_BYTES)?;
+    assert_eq!(read_keys_capped(&exact)?.len(), usize::try_from(MAX_RELEASE_KEYS_BYTES)?);
+    let big = root.path().join("big.yaml");
+    File::create(&big)?.set_len(MAX_RELEASE_KEYS_BYTES + 1)?;
+    assert!(read_keys_capped(&big).is_err());
     Ok(())
 }

@@ -140,7 +140,7 @@ pub fn rig_with(behaviour: Behaviour) -> Result<Rig, Box<dyn std::error::Error>>
     let env = StageEnv {
         now: now_fixed,
         fetch: counting(&calls, behaviour),
-        ..isolation::stage_base(root.path())
+        ..isolation::stage_base(root.path())?
     };
     Ok(Rig { root, env, calls })
 }

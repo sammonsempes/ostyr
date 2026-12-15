@@ -25,10 +25,10 @@ use crate::settings::{audit_file_of, check_entries, observed_start_load, open_se
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{
     InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge, SharedObserved,
-    SweepFn,
+    StageHook, SweepFn,
 };
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
-use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, PROTECT_FN};
+use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, StageEnv, PROTECT_FN};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -66,13 +66,16 @@ use tracing::{info, warn};
 
 
 pub const USAGE: &str =
-    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install";
+    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install [--release-keys <file>]";
 
 
 pub const SERVICE_WORD: &str = sys_windows::service_plan::SERVICE_MODE_WORD;
 
 
 pub const INSTALL_WORD: &str = "install";
+
+
+pub const RELEASE_KEYS_FLAG: &str = "--release-keys";
 
 
 pub const ISOLATION_WORD: &str = "isolation";
@@ -91,6 +94,9 @@ pub const EXIT_LOG_REFUSED: u8 = 4;
 
 
 pub const EXIT_FAILURE: u8 = 1;
+
+
+pub const EXIT_UPDATE_RESTART: u8 = 5;
 
 
 pub const GUARD_COUNT: usize = 2;
@@ -179,6 +185,16 @@ pub enum ServeError {
     ServiceUnavailable,
     #[error("the install mode only runs on Windows")]
     InstallUnavailable,
+    #[error("the release keys file cannot be read")]
+    ReleaseKeysRead(#[source] std::io::Error),
+    #[error("the release keys file is not a valid release keys file")]
+    ReleaseKeysInvalid,
+    #[error("release-keys.yaml already exists and is never overwritten")]
+    ReleaseKeysExist,
+    #[error("release-keys.yaml cannot be created")]
+    ReleaseKeysFile(#[source] sys_windows::types::UpdateFileError),
+    #[error("release-keys.yaml cannot be written")]
+    ReleaseKeysWrite(#[source] std::io::Error),
     #[error("the system volume is not C:, the installer refuses")]
     SystemVolume,
     #[error("the installed program is not named ostyr-agent-windows.exe")]
@@ -195,6 +211,8 @@ pub enum ServeError {
     ReleaseFailed(&'static str),
     #[error("isolation release could not be audited")]
     ReleaseAudit(#[source] AuditError),
+    #[error("the service ends so that the service manager restarts it onto the installed update")]
+    UpdateRestart,
     #[error("the service manager refused")]
     Service(#[from] ServiceError),
     #[error("cannot build the runtime")]
@@ -226,7 +244,7 @@ pub struct Started {
     pub spool_dirs: SpoolDirs,
     pub audit: Arc<AuditLog<File>>,
     pub lock: File,
-    pub image: HeldImage,
+    pub image: Arc<HeldImage>,
 }
 
 
@@ -236,6 +254,7 @@ pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
         Ok(()) => 0,
         Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
         Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
+        Err(ServeError::UpdateRestart) => EXIT_UPDATE_RESTART,
         Err(_) => EXIT_FAILURE,
     }
 }
@@ -275,7 +294,9 @@ pub enum Mode {
         state_dir: PathBuf,
         spool: PathBuf,
     },
-    Install,
+    Install {
+        release_keys: Option<PathBuf>,
+    },
     Isolation {
         action: IsolationAction,
         state_dir: PathBuf,
@@ -291,7 +312,10 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
         }),
-        [word] if word == INSTALL_WORD => Ok(Mode::Install),
+        [word] if word == INSTALL_WORD => Ok(Mode::Install { release_keys: None }),
+        [word, flag, file] if word == INSTALL_WORD && flag == RELEASE_KEYS_FLAG => Ok(Mode::Install {
+            release_keys: Some(PathBuf::from(file)),
+        }),
         [word, action_word, state_dir, spool] if word == ISOLATION_WORD => parse_action(action_word)
             .map(|action| Mode::Isolation {
                 action,
@@ -436,7 +460,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
         spool_dirs,
         audit: log,
         lock,
-        image,
+        image: Arc::new(image),
     })
 }
 
@@ -624,7 +648,15 @@ pub async fn start(
     interrupt: InterruptWait,
 ) -> Result<(), ServeError> {
     let (max_rounds, session) = limits;
-    start_with(state_dir, spool, max_rounds, (run_fn, pace, judge), (interrupt, &NO_HOOKS, None, session)).await
+    start_with(
+        state_dir,
+        spool,
+        max_rounds,
+        (run_fn, pace, judge),
+        (interrupt, &NO_HOOKS, None, session),
+        keep_stage,
+    )
+    .await
 }
 
 
@@ -764,7 +796,12 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
         outcomes: Arc::new(outcome_sink(started, spool)),
         terminate: TERMINATE_FN,
         policy: Arc::new(policy_env(started, state_dir)),
-        update: Arc::new(production_stage_env(state_dir, platform_openers().trusted, update_dial(&started.agent))),
+        update: Arc::new(production_stage_env(
+            state_dir,
+            platform_openers().trusted,
+            update_dial(&started.agent),
+            Arc::clone(&started.image),
+        )),
     }
 }
 
@@ -776,6 +813,7 @@ pub async fn start_with(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    stage: StageHook,
 ) -> Result<(), ServeError> {
     start_with_isolation(
         state_dir,
@@ -783,9 +821,38 @@ pub async fn start_with(
         max_rounds,
         parts,
         wiring,
-        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named),
+        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named, stage),
     )
     .await
+}
+
+
+/// The production update environment is kept as `admin_env` built it; a test passes a hook that replaces its pieces.
+pub fn keep_stage(_stage: &mut StageEnv) {}
+
+
+/// The interrupt, or the end the update thread asks for once its renames are done; a stop that is ready first wins.
+pub async fn interrupt_or_update(interrupt: InterruptWait, update: &StageEnv, update_ended: &AtomicBool) -> std::io::Result<()> {
+    tokio::select! {
+        biased;
+        waited = interrupt => waited,
+        () = update.end.notified() => {
+            update_ended.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+}
+
+
+/// A clean stop is `UpdateRestart` when the update asked for the end, so the service reports a service-specific error and the SCM restarts it.
+pub fn update_exit(concluded: Result<(), ServeError>, update_ended: &AtomicBool) -> Result<(), ServeError> {
+    concluded.and_then(|()| {
+        if update_ended.load(Ordering::SeqCst) {
+            Err(ServeError::UpdateRestart)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 
@@ -817,7 +884,7 @@ pub async fn start_with_isolation(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
-    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session) = wiring;
@@ -828,6 +895,7 @@ pub async fn start_with_isolation(
     env.isolation.listing = calls.1;
     env.isolation.range = calls.2;
     env.isolation.spawn = calls.3;
+    Arc::get_mut(&mut env.update).iter_mut().for_each(|stage| (calls.4)(stage));
     state_at_start(&env.isolation, &started.audit).await;
     info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
@@ -868,23 +936,24 @@ pub async fn start_with_isolation(
         );
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
     };
+    let update_ended = AtomicBool::new(false);
     let guarded = async {
         let ended = race(
-            then_stop(interrupt, &stopping),
+            then_stop(interrupt_or_update(interrupt, &env.update, &update_ended), &stopping),
             then_stop(&mut worker, &stopping),
             then_stop(sessions, &stopping),
         )
         .await;
         conclude(ended, worker, &stopping, stop_sender, hooks).await
     };
-    tokio::join!(guarded, admin).0
+    update_exit(tokio::join!(guarded, admin).0, &update_ended)
 }
 
 
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } | Mode::Install | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -922,7 +991,7 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
     match parse_mode(arguments)? {
         Mode::Console { .. } => run_console(arguments),
         Mode::Service { .. } => crate::service::run_service_mode(),
-        Mode::Install => crate::install::run_install_mode(),
+        Mode::Install { release_keys } => crate::install::run_install_mode(release_keys.as_deref()),
         Mode::Isolation { action, state_dir, spool } => crate::release::run_isolation_mode(action, &state_dir, &spool),
     }
 }

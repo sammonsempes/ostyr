@@ -672,6 +672,10 @@ fn the_release_opens_are_the_production_ones() -> TestResult {
 #[test]
 fn the_service_location_guard_is_wired_and_refuses_the_test_binary() -> TestResult {
     assert!(fn_addr_eq(PRODUCTION.location, service_location as fn() -> Result<(), ServeError>));
+    assert!(fn_addr_eq(
+        PRODUCTION.stage,
+        agent_windows::serve::keep_stage as agent_windows::types::StageHook
+    ));
     assert!(matches!((PRODUCTION.location)(), Err(ServeError::UnexpectedLocation)));
     Ok(())
 }

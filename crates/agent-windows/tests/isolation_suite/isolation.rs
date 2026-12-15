@@ -556,7 +556,7 @@ fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::
             outcomes: isolation::sink_at(&root.path().join("spool")),
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy: isolation::policy_env(root.path()),
-            update: isolation::update_env(root.path()),
+            update: isolation::update_env(root.path())?,
         },
         log_path,
         _root: root,
@@ -672,6 +672,8 @@ fn the_production_admin_env_uses_the_session_endpoints_and_an_unreadable_one_lis
     assert_eq!((MAX_RANGE_WORKERS, MAX_STATUS_READS), (EXPECTED_CAP, EXPECTED_CAP));
     assert_eq!(env.isolation.channel, vec![address("127.0.0.1:8443")?]);
     assert_eq!(env.isolation.agent.tenant, "lab");
+    assert!(Arc::ptr_eq(&env.update.swap.image, &started.image));
+    assert_eq!(env.update.swap.program_dir, Path::new(agent_windows::install::PROGRAM_DIRECTORY));
     drop(env);
     let owned = Arc::try_unwrap(started).map_err(|_| "the started site is still shared")?;
     let broken = Arc::new(Started {
