@@ -8,6 +8,10 @@ use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::{permissions_of, AccessKind};
 use crate::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
 use crate::request_model::{PendingPage, RequestRow};
+use crate::step_up_api::{
+    desktop_step_up_begin, desktop_step_up_complete, shell_step_up_begin, shell_step_up_complete, StepUpDoc, DESKTOP_STEP_UP_BEGIN_PATH,
+    DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH,
+};
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
@@ -250,9 +254,24 @@ pub fn audit_entry(caller: &Caller, op: &str, kind: AccessKind, target: &str, ou
 
 /// The module's own record of a state-changing request, allowed or denied; a failed append is logged and the answer still goes out, the store already holds the fact.
 pub fn record(caller: &Caller, op: &str, kind: AccessKind, target: &str, outcome: (Outcome, &str)) {
-    let entry = audit_entry(caller, op, kind, target, outcome);
-    if let Err(error) = (caller.backend.append)(&caller.app, entry) {
+    if let Err(error) = try_record(caller, op, kind, target, outcome) {
         tracing::error!(%error, "remote shell access audit failed");
+    }
+}
+
+
+/// The same append, its failure handed back: a step-up success whose record is lost is refused.
+pub fn try_record(caller: &Caller, op: &str, kind: AccessKind, target: &str, outcome: (Outcome, &str)) -> Result<(), crate::types::BoxedCause> {
+    (caller.backend.append)(&caller.app, audit_entry(caller, op, kind, target, outcome))
+}
+
+
+/// A server failure is `failure`, any other refusal `denied`.
+pub fn denied_outcome(refusal: &Refusal) -> Outcome {
+    if refusal.status.is_server_error() {
+        Outcome::Failure
+    } else {
+        Outcome::Denied
     }
 }
 
@@ -265,12 +284,7 @@ pub fn conclude(caller: &Caller, op: &str, kind: AccessKind, target: &str, outco
             done
         }
         Err(refusal) => {
-            let audited = if refusal.status.is_server_error() {
-                Outcome::Failure
-            } else {
-                Outcome::Denied
-            };
-            record(caller, op, kind, target, (audited, refusal.code));
+            record(caller, op, kind, target, (denied_outcome(&refusal), refusal.code));
             refusal_response(&refusal)
         }
     };
@@ -280,7 +294,13 @@ pub fn conclude(caller: &Caller, op: &str, kind: AccessKind, target: &str, outco
 
 /// The body is read up to `BODY_LIMIT` before any decode; a longer one is a 413, an unreadable one a 400.
 pub async fn read_body(body: Body) -> Result<Bytes, Refusal> {
-    to_bytes(body, BODY_LIMIT).await.map_err(|error| match body_failure(&error) {
+    read_bounded(body, BODY_LIMIT).await
+}
+
+
+/// The body read up to `limit` before any decode.
+pub async fn read_bounded(body: Body, limit: usize) -> Result<Bytes, Refusal> {
+    to_bytes(body, limit).await.map_err(|error| match body_failure(&error) {
         ApiError::PayloadTooLarge => TOO_LARGE,
         _other => BAD_REQUEST,
     })
@@ -610,6 +630,10 @@ pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
         .route(DESKTOP_PATH, post(desktop_create))
         .route(DESKTOP_APPROVE_PATH, post(desktop_approve))
         .route(DESKTOP_PENDING_PATH, get(desktop_pending))
+        .route(SHELL_STEP_UP_BEGIN_PATH, post(shell_step_up_begin))
+        .route(SHELL_STEP_UP_COMPLETE_PATH, post(shell_step_up_complete))
+        .route(DESKTOP_STEP_UP_BEGIN_PATH, post(desktop_step_up_begin))
+        .route(DESKTOP_STEP_UP_COMPLETE_PATH, post(desktop_step_up_complete))
         .layer(Extension(backend))
 }
 
@@ -627,6 +651,10 @@ pub fn access_requests_access() -> AccessTable {
     let shell = permissions_of(AccessKind::Shell);
     let desktop = permissions_of(AccessKind::Desktop);
     [
+        ("POST", SHELL_STEP_UP_BEGIN_PATH, shell.open),
+        ("POST", SHELL_STEP_UP_COMPLETE_PATH, shell.open),
+        ("POST", DESKTOP_STEP_UP_BEGIN_PATH, desktop.open),
+        ("POST", DESKTOP_STEP_UP_COMPLETE_PATH, desktop.open),
         ("POST", SHELL_PATH, shell.open),
         ("POST", SHELL_APPROVE_PATH, shell.approve),
         ("GET", SHELL_PENDING_PATH, shell.approve),
@@ -641,5 +669,7 @@ pub fn access_requests_access() -> AccessTable {
 
 
 pub fn access_requests_document() -> OpenApiDocument {
-    AccessDoc::openapi()
+    let mut document = AccessDoc::openapi();
+    document.merge(StepUpDoc::openapi());
+    document
 }
