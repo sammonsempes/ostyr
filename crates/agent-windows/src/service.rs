@@ -2,18 +2,22 @@
 
 use crate::agent_log::{install_agent_log, LogGauge, MAX_LOG_BYTES};
 use crate::install::PROGRAM_PATH;
+use crate::lock::{lock_path, take_lock_with, try_lock_exclusive};
 use crate::model::LOCK_ATTEMPTS;
 use crate::run::run_process;
 use crate::serve::{
-    error_line, exit_number, judged_state_directory, keep_stage, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode, ServeError,
-    StartError, MAX_ROUNDS,
+    error_line, exit_number, judged_directory, judged_state_directory, keep_stage, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode,
+    ServeError, StartError, MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
 use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn, StageHook};
+use crate::update_confirm::{start_gate, ConfirmOps, Gate, PRODUCTION_CONFIRM};
 use crate::update_install::location_matches;
-use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
+use agent_channel::spool::{append_locked, pause_between_lock_attempts, SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
+use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -102,6 +106,7 @@ pub struct ServiceConfig {
     pub session: SessionConfig,
     pub location: LocationFn,
     pub stage: StageHook,
+    pub confirm: ConfirmOps,
 }
 
 
@@ -128,6 +133,7 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
     },
     location: service_location,
     stage: keep_stage,
+    confirm: PRODUCTION_CONFIRM,
 };
 
 
@@ -223,6 +229,7 @@ pub struct Prepared {
     pub spool: PathBuf,
     pub judged: JudgedDirectory,
     pub gauge: Arc<LogGauge>,
+    pub lock: File,
 }
 
 
@@ -234,18 +241,36 @@ pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared,
     }?;
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
+    let lock = take_lock_with(&lock_path(&state_dir), config.confirm.lock, try_lock_exclusive).map_err(StartError::Lock)?;
+    let mut spool_line = |line: String| {
+        judged_directory(&spool)
+            .map_err(io::Error::other)
+            .and_then(|_handle| append_locked(std::iter::once(Ok(line)), &spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts))
+    };
+    match start_gate(&config.confirm, &state_dir, &mut spool_line) {
+        Gate::Restart => Err(ServeError::UpdateRestart),
+        Gate::Go => Ok(()),
+    }?;
     let gauge = (config.install_log)(&judged, config.judge, MAX_LOG_BYTES)?;
     Ok(Prepared {
         state_dir,
         spool,
         judged,
         gauge,
+        lock,
     })
 }
 
 
 /// The rounds on a runtime of their own, with the bridge thread forwarding the stop; the runtime ends within the stop budget.
-pub fn run_prepared(prepared: &Prepared, stops: Receiver<StopReason>, hooks: &Hooks<'_>, config: &ServiceConfig) -> Result<(), ServeError> {
+pub fn run_prepared(prepared: Prepared, stops: Receiver<StopReason>, hooks: &Hooks<'_>, config: &ServiceConfig) -> Result<(), ServeError> {
+    let Prepared {
+        state_dir,
+        spool,
+        judged: _judged,
+        gauge,
+        lock,
+    } = prepared;
     let runtime = (config.build_runtime)().map_err(ServeError::Runtime)?;
     let (notify, notified) = oneshot::channel::<()>();
     let done = Arc::new(AtomicBool::new(false));
@@ -256,11 +281,11 @@ pub fn run_prepared(prepared: &Prepared, stops: Receiver<StopReason>, hooks: &Ho
     };
     let bridge = (config.spawn_bridge)(job).map_err(ServeError::Runtime)?;
     let result = runtime.block_on(start_with(
-        &prepared.state_dir,
-        &prepared.spool,
+        &state_dir,
+        &spool,
         config.max_rounds,
         (config.run_fn, config.pace, config.judge),
-        (stop_wait(notified), hooks, Some(Arc::clone(&prepared.gauge)), config.session),
+        (stop_wait(notified), hooks, Some(gauge), config.session, Some(lock)),
         config.stage,
     ));
     done.store(true, Ordering::SeqCst);
@@ -273,7 +298,7 @@ pub fn run_prepared(prepared: &Prepared, stops: Receiver<StopReason>, hooks: &Ho
 /// The whole service body; returns the exit code the Service Control Manager shows. A failure is logged once the log exists.
 pub fn service_run(arguments: &[String], stops: Receiver<StopReason>, hooks: &Hooks<'_>, config: &ServiceConfig) -> u32 {
     let result = match prepare(arguments, config) {
-        Ok(prepared) => run_prepared(&prepared, stops, hooks, config),
+        Ok(prepared) => run_prepared(prepared, stops, hooks, config),
         Err(refused) => Err(refused),
     };
     if let Err(failure) = &result {

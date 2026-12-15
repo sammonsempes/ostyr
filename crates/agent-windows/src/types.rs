@@ -223,5 +223,9 @@ pub type FreeBytesFn = fn(&std::path::Path) -> std::io::Result<u64>;
 pub type StageHook = fn(&mut crate::update_stage::StageEnv);
 
 
+/// Builds the program directory side of an update from the held image, or a test double.
+pub type SwapFn = fn(std::sync::Arc<crate::update_install::HeldImage>) -> crate::update_swap::SwapEnv;
+
+
 /// Writes the release keys into the judged state directory at install, or a test double.
 pub type WriteKeysFn<'a> = dyn Fn(&sys_windows::types::ProtectedDir, &[u8]) -> Result<(), crate::serve::ServeError> + 'a;
