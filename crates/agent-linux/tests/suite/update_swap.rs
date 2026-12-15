@@ -774,6 +774,8 @@ async fn the_location_is_judged_by_identity_and_the_name_must_be_statable() -> T
     assert_eq!(check_location(&bin, &exe, EXE_NAME), Ok(RUNNING_CONTENT.len() as u64));
     let other = fs::File::open("/proc/self/exe")?;
     assert_eq!(check_location(&bin, &other, EXE_NAME), Err(WORD_UNEXPECTED_LOCATION));
+    let other_filesystem = fs::File::open("/proc/self/status")?;
+    assert_eq!(check_location(&bin, &other_filesystem, EXE_NAME), Err(WORD_UNEXPECTED_LOCATION));
     assert_eq!(check_location(&bin, &exe, "absent"), Err(WORD_UNEXPECTED_LOCATION));
     assert_eq!(check_location(&bin, &exe, &"a".repeat(LONG_NAME)), Err(WORD_INSTALL_FAILED));
     fs::remove_file(exe_path(&rig))?;
