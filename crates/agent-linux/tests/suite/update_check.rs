@@ -14,6 +14,7 @@ use agent_linux::update_install::{render_pending, take_update_lock, PendingMarke
 use agent_linux::update_stage::{open_sub, HIGHEST_FILE, PENDING_FILE, ROLLED_BACK_FILE, UPDATE_DIR};
 use agent_linux::update_swap::{production_hooks, InstallHooks, EXE_NAME, PREVIOUS_NAME};
 use parking_lot::Mutex;
+use rustix::fs::Mode;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
@@ -95,6 +96,9 @@ impl Write for Failing {
         Ok(())
     }
 }
+
+
+const FIFO_MODE: u32 = 0o600;
 
 
 fn sha_hex(bytes: &[u8]) -> String {
@@ -506,6 +510,16 @@ fn the_installed_executable_is_judged_by_name_in_its_trusted_directory() -> Test
     fs::remove_file(directory.root.join("usr/local/bin").join(EXE_NAME))?;
     fs::create_dir(directory.root.join("usr/local/bin").join(EXE_NAME))?;
     assert_eq!(run(&directory, CheckMode::Start, at(1), &hooks)?, CheckOutcome::Refused("install_failed"));
+    let fifo = rig(Some(PREVIOUS), 0, CREATED)?;
+    let fifo_path = fifo.root.join("usr/local/bin").join(EXE_NAME);
+    fs::remove_file(&fifo_path)?;
+    rustix::fs::mknodat(rustix::fs::CWD, &fifo_path, rustix::fs::FileType::Fifo, Mode::from_raw_mode(FIFO_MODE), 0)?;
+    assert_eq!(run(&fifo, CheckMode::Start, at(1), &hooks)?, CheckOutcome::Refused("install_failed"));
+    let socket = rig(Some(PREVIOUS), 0, CREATED)?;
+    let socket_path = socket.root.join("usr/local/bin").join(EXE_NAME);
+    fs::remove_file(&socket_path)?;
+    let _listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+    assert_eq!(run(&socket, CheckMode::Timer, at(1), &hooks)?, CheckOutcome::Refused("install_failed"));
     let no_bin = rig(Some(PREVIOUS), 0, CREATED)?;
     fs::remove_dir_all(no_bin.root.join("usr/local/bin"))?;
     assert_eq!(
@@ -907,6 +921,15 @@ fn the_arguments_are_one_service_path_or_exactly_the_three_word_mode() -> TestRe
         &["rollback-check", "/var/lib/ostyr", "stop"],
         &["rollback-check", "/var/lib/ostyr", ""],
         &["rollback-check", "/var/lib/ostyr", "start", "extra"],
+        &["rollback-check", "/var/lib/ostyr/", "start"],
+        &["rollback-check", "/var/lib/ostyr/.", "start"],
+        &["rollback-check", "/var/lib/ostyr/.", "timer"],
+        &["rollback-check", "/var/lib/ostyr//", "timer"],
+        &["rollback-check", "/var//lib/ostyr", "timer"],
+        &["rollback-check", "/var/lib/./ostyr", "start"],
+        &["rollback-check", "/var/lib/../ostyr", "timer"],
+        &["rollback-check", "/", "start"],
+        &["rollback-check", "/..", "start"],
         &["other", "/var/lib/ostyr", "start"],
         &["a", "b"],
         &["a", "b", "c", "d"],

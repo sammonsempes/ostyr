@@ -35,7 +35,7 @@ pub fn parse_invocation(args: &[String]) -> Result<Invocation, ServeError> {
     match args {
         [word] if word == ROLLBACK_CHECK_WORD => Err(ServeError::Usage),
         [_path] => parse_args(args).map(Invocation::Service),
-        [word, directory, mode] if word == ROLLBACK_CHECK_WORD && PathBuf::from(directory).is_absolute() => mode_of_word(mode)
+        [word, directory, mode] if word == ROLLBACK_CHECK_WORD && plain_absolute(directory) => mode_of_word(mode)
             .map(|parsed| Invocation::Check {
                 state_dir: PathBuf::from(directory),
                 mode: parsed,
@@ -43,6 +43,12 @@ pub fn parse_invocation(args: &[String]) -> Result<Invocation, ServeError> {
             .ok_or(ServeError::Usage),
         _ => Err(ServeError::Usage),
     }
+}
+
+
+/// An absolute path whose components are all plain names: no trailing slash, empty, `.` or `..` component (a trailing slash defeats `O_NOFOLLOW`).
+pub fn plain_absolute(text: &str) -> bool {
+    text.starts_with('/') && text.split('/').skip(1).all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 
