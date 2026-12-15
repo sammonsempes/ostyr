@@ -225,3 +225,35 @@ pub enum DesktopUnitError {
     #[error("the endpoint unit lookup failed: {0}")]
     Command(#[from] SensorError),
 }
+
+
+/// Why one `OpenDesktop` order was refused or failed; the audit and the log hold `desktop::error_word` only, never the text of a cause.
+#[derive(Debug, Error)]
+pub enum DesktopError {
+    #[error("the remote desktop is disabled")]
+    Disabled,
+    #[error("the remote desktop endpoint is not usable")]
+    Endpoint(#[source] DesktopUnitError),
+    #[error("a desktop order for this session was already seen")]
+    Replayed,
+    #[error("no single local user could be chosen")]
+    Session(#[source] SessionError),
+    #[error("the user refused the session")]
+    RefusedConsent,
+    #[error("the user at the screen changed")]
+    SessionChanged,
+    #[error("the claim window of the order is over")]
+    Expired,
+    #[error("the command keys are not readable")]
+    KeysUnreadable(#[source] core_config::error::ConfigError),
+    #[error("the claim channel could not be prepared at start")]
+    NoChannel,
+    #[error("the claim failed")]
+    Claim(#[source] agent_channel::error::ChannelError),
+    #[error("the handoff failed")]
+    Handoff(#[source] HandoffError),
+    #[error("the handoff did not finish in time")]
+    HandoffTimeout,
+    #[error("the handoff thread did not run")]
+    HandoffThread(#[source] SourceError),
+}

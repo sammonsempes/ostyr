@@ -1,6 +1,7 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
+use crate::desktop::production_desktop;
 use crate::desktop_unit::announce_desktop;
 use crate::dispatch::{
     admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
@@ -198,10 +199,16 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
 
 
 /// The executors the Linux agent routes commands to, carrying the compiled agent version the heartbeats report.
-pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'a>, restart: &'a Notify, healthy: &'a Notify) -> Executors<'a> {
+pub fn production_executors<'a>(
+    shell: &'a ExecuteFn<'a>,
+    desktop: &'a ExecuteFn<'a>,
+    admin: &'a ExecuteFn<'a>,
+    restart: &'a Notify,
+    healthy: &'a Notify,
+) -> Executors<'a> {
     Executors {
         shell: Some(shell),
-        desktop: None,
+        desktop: Some(desktop),
         ping: Some(admin),
         collect_status: Some(admin),
         isolate: Some(admin),
@@ -253,11 +260,11 @@ pub async fn run_linux_with(
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
     announce_desktop(update.unit_run, &paths.spool, &paths.lock).await?;
     spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
-    let source = async {
+    let source = Box::pin(async {
         run_source(&shared, &paths, line_limit(&agent), max_polls, pause)
             .await
             .inspect_err(|error| tracing::error!(%error, "source failed, the agent stops"))
-    };
+    });
     let enabled = switch_fn(switch_path(path));
     let dial = shell_dial(&agent);
     let attach = attach_fn();
@@ -274,7 +281,8 @@ pub async fn run_linux_with(
             enabled: enabled.as_ref(),
         },
     );
-    let shell = async { Ok::<u64, SourceError>(run_shell_worker_with(orders, slot, &shell_shared, SHELL_ACCOUNT, production_hooks).await) };
+    let shell = Box::pin(async { Ok::<u64, SourceError>(run_shell_worker_with(orders, slot, &shell_shared, SHELL_ACCOUNT, production_hooks).await) });
+    let (desktop_executor, desktop) = production_desktop(path, &agent, shared_log_audit(&log), update.unit_run, spawn, pause);
     let (agent_ref, dirs_ref) = (&agent, &dirs);
     let restart = Notify::new();
     let restart_ref = &restart;
@@ -297,14 +305,21 @@ pub async fn run_linux_with(
             .ok();
     });
     let admin_executor = admin_execute_fn(admin_queue_sender, Arc::clone(&stop_env.latch));
-    let cycles = async move {
-        let executors = production_executors(executor.as_ref(), admin_executor.as_ref(), restart_ref, healthy_ref);
+    let cycles = Box::pin(async move {
+        let executors = production_executors(
+            executor.as_ref(),
+            desktop_executor.as_ref(),
+            admin_executor.as_ref(),
+            restart_ref,
+            healthy_ref,
+        );
         answer(&executors);
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
         drop(executor);
+        drop(desktop_executor);
         drop(admin_executor);
         Ok::<u64, SourceError>(runs)
-    };
+    });
     let env = SensorEnv {
         systemctl: PathBuf::from(SYSTEMCTL_PATH),
         export: file.export_path.clone(),
@@ -316,7 +331,7 @@ pub async fn run_linux_with(
         spawn,
     };
     let sensor_audit = shared_log_audit(&log);
-    let sensor = async {
+    let sensor = Box::pin(async {
         run_sensor(
             &sensor_settings,
             &env,
@@ -328,7 +343,7 @@ pub async fn run_linux_with(
         )
         .await
         .map(|_| ())
-    };
+    });
     let cursor_file = file.cursor_file.clone();
     let state = on_thread(spawn, STATE_SITE, STATE_THREAD, move || open_state_dir(&cursor_file)).await??;
     consume_marker(&stop_env, &state, rustix::process::geteuid().as_raw())?;
@@ -452,11 +467,11 @@ pub async fn run_linux_with(
         stamp: now_text,
         spawn,
     };
-    let updates = async {
+    let updates = Box::pin(async {
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
             .await
             .map(|_| ())
-    };
+    });
     let package_env = PackageEnv {
         root: PathBuf::from(SYSTEM_ROOT),
         read: read_bounded,
@@ -471,7 +486,7 @@ pub async fn run_linux_with(
         stamp: now_text,
         spawn,
     };
-    let packages = async {
+    let packages = Box::pin(async {
         run_packages(
             &package_settings,
             &shared,
@@ -483,7 +498,7 @@ pub async fn run_linux_with(
         )
         .await
         .map(|_| ())
-    };
+    });
     let journal_env = JournalEnv {
         program: PathBuf::from(JOURNALCTL_PATH),
         spool: paths.spool.clone(),
@@ -495,7 +510,7 @@ pub async fn run_linux_with(
         run: journal,
         spawn,
     };
-    let journal_source = async {
+    let journal_source = Box::pin(async {
         run_journal(
             &journal_settings,
             &shared,
@@ -507,7 +522,7 @@ pub async fn run_linux_with(
         )
         .await
         .map(|_| ())
-    };
+    });
     let metrics_env = MetricsEnv {
         root: PathBuf::from(SYSTEM_ROOT),
         spool: paths.spool.clone(),
@@ -518,11 +533,11 @@ pub async fn run_linux_with(
         stat: statvfs_path,
         spawn,
     };
-    let metrics = async {
+    let metrics = Box::pin(async {
         run_metrics(&metrics_settings, &shared, &metrics_env, max_polls, pause, &monotonic_seconds)
             .await
             .map(|_| ())
-    };
+    });
     let site_env = Arc::new(SiteEnv {
         config: site,
         spool: paths.spool.clone(),
@@ -533,7 +548,7 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         spawn,
     });
-    let site_drain = run_site_drain(site_env, max_polls, pause);
+    let site_drain = Box::pin(run_site_drain(site_env, max_polls, pause));
     let exec_env = ProbeEnv {
         tenant: agent.tenant.clone(),
         probe,
@@ -552,7 +567,7 @@ pub async fn run_linux_with(
     };
     let exec_audit = shared_log_audit(&log);
     let mut controller = Controller::default();
-    let exec_probe = async {
+    let exec_probe = Box::pin(async {
         let ended = run_exec_controller(
             &mut controller,
             &exec_probe_settings,
@@ -565,7 +580,7 @@ pub async fn run_linux_with(
         .await;
         end_on_spool_error(ended)?;
         Ok::<(), SourceError>(())
-    };
+    });
     let producers = async {
         tokio::try_join!(
             source,
@@ -576,6 +591,7 @@ pub async fn run_linux_with(
             journal_source,
             metrics,
             shell,
+            desktop,
             exec_probe,
             site_drain,
             watch
@@ -585,7 +601,9 @@ pub async fn run_linux_with(
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
-        Some(joined) => joined.map(|(totals, runs, (), (), (), (), (), _handled, (), (), ())| Totals { agent_runs: runs, ..totals }),
+        Some(joined) => {
+            joined.map(|(totals, runs, (), (), (), (), (), _handled, _desktop_handled, (), (), ())| Totals { agent_runs: runs, ..totals })
+        }
         None => {
             tracing::info!("terminated, the agent stops");
             Ok(Totals::default())

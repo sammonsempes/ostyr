@@ -38,6 +38,77 @@ pub fn unit_reads_active(_spec: agent_linux::model::CommandSpec, _deadline: Dura
 }
 
 
+const WORLD_READABLE_MODE: u32 = 0o644;
+
+
+const DESKTOP_ORDER_SECONDS: u32 = 600;
+
+
+pub fn unit_reads_inactive(_spec: agent_linux::model::CommandSpec, _deadline: Duration) -> agent_linux::types::UpdateFuture {
+    Box::pin(async { Ok(b"LoadState=loaded\nActiveState=inactive\nSubState=dead\nExecMainPID=0\n".to_vec()) })
+}
+
+
+#[tokio::test]
+async fn an_open_desktop_order_reaches_the_desktop_worker_through_the_entry_point() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let switch = dir.path().join("desktop.yaml");
+    fs::write(&switch, "enabled: true\n")?;
+    fs::set_permissions(&switch, fs::Permissions::from_mode(WORLD_READABLE_MODE))?;
+    let refusals: Arc<Mutex<Vec<Result<(), agent_channel::model::ExecuteRefusal>>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&refusals);
+    let answer: agent_linux::types::HealthHookFn = Box::new(move |executors| {
+        let command = agent_command::model::Command {
+            key_id: "k".to_owned(),
+            key_class: agent_command::model::KeyClass::Routine,
+            agent_id: "a1".to_owned(),
+            tenant: "t1".to_owned(),
+            issued_at: 0,
+            expires_at: 1,
+            sequence: 1,
+            nonce: [0; agent_command::model::NONCE_LENGTH],
+            action: agent_command::model::Action::OpenDesktop {
+                session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                requester: "alice".to_owned(),
+                max_seconds: DESKTOP_ORDER_SECONDS,
+            },
+        };
+        let outcome = executors
+            .desktop
+            .map_or(Err(agent_channel::model::ExecuteRefusal::NoDesktopExecutor), |execute| execute(command));
+        kept.lock().unwrap_or_else(PoisonError::into_inner).push(outcome);
+    });
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_inactive,
+                answer,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    assert_eq!(*refusals.lock().map_err(|error| error.to_string())?, vec![Ok(())]);
+    let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
+    let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"desktop.open\"")).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row.contains("endpoint_inactive")));
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn a_program_path_in_the_settings_file_is_refused_at_start() -> TestResult {
     let _log = scoped_logging();
