@@ -149,3 +149,13 @@ pub type PolicyFn = std::sync::Arc<dyn Fn() -> remote_shell::policy::ValidatedPo
 
 
 pub type SharedStore = std::sync::Arc<StoreFn>;
+
+
+/// The device peer id of an asset in the peer map in force: tenant and asset in.
+#[cfg(unix)]
+pub type PeerOfFn = std::sync::Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+
+/// Reads counted per `(tenant, session id)`: attempts and the second at which the entry is forgotten.
+#[cfg(unix)]
+pub type ReadTable = Mutex<HashMap<(String, String), (u32, i64)>>;

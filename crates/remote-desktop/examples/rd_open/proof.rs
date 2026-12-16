@@ -25,7 +25,11 @@ use core_pg::settings::load_settings;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
 use remote_desktop::api::{append_open, rd_access, rd_document, rd_router};
-use remote_desktop::api_model::DesktopBackend;
+use remote_desktop::api_credentials::{rd_credentials_access, rd_credentials_document, rd_credentials_router};
+use remote_desktop::api_model::{new_read_counts, CredentialsBackend, DesktopBackend};
+use remote_desktop::claim_model::{ClaimRequest, Pair as ClaimedPair};
+use remote_desktop::claim_responder::claim_statement;
+use remote_desktop::credentials::{new_credentials, put, wipe_at};
 use remote_desktop::register::{MIGRATIONS as DESKTOP_MIGRATIONS, MIGRATION_NAMESPACE as DESKTOP_NAMESPACE};
 use remote_shell::backend::pg_execute;
 use remote_shell::policy::ValidatedPolicy;
@@ -44,6 +48,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_postgres::Client;
 use tower::ServiceExt;
+use zeroize::Zeroizing;
 
 
 const TENANT: &str = "lab";
@@ -56,6 +61,21 @@ const ASSET: &str = "host-1";
 
 
 const USER: &str = "alice";
+
+
+const OTHER_USER: &str = "bob";
+
+
+const PAIR_LIFE: u64 = 60;
+
+
+const ID_DIGITS: usize = 32;
+
+
+const PEER: &str = "labpeer1";
+
+
+const LIVE_PASSWORD: &str = "0123456789abcdef0123456789abcdef";
 
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -195,16 +215,16 @@ fn config_in(dir: &Path) -> Result<ApiConfig, Box<dyn Error>> {
 }
 
 
-fn seed_account(config: &ApiConfig) -> Result<(), Box<dyn Error>> {
+fn seed_account(config: &ApiConfig, user: &str) -> Result<(), Box<dyn Error>> {
     let account = Account {
-        username: USER.to_owned(),
+        username: user.to_owned(),
         password_hash: hash_password(PASSWORD, os_random)?,
         roles: ["desktop-requester".to_owned()].into_iter().collect(),
         totp: None,
         sessions_valid_after: None,
     };
     update_store_file(&config.accounts_store, os_random, |stored, _| {
-        stored.insert(USER.to_owned(), account);
+        stored.insert(user.to_owned(), account);
         Ok(())
     })?
     .saved?;
@@ -251,6 +271,44 @@ async fn issue(
         },
     )
     .await
+}
+
+
+async fn login_as(router: &axum::Router, user: &str) -> Result<String, Box<dyn Error>> {
+    let login = call(
+        router,
+        "/auth/login",
+        None,
+        serde_json::json!({ "username": user, "password": PASSWORD }).to_string(),
+    )
+    .await?;
+    Ok(serde_json::from_str::<serde_json::Value>(&login.1)?
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no token")?
+        .to_owned())
+}
+
+
+async fn read_credentials(router: &axum::Router, session: &str, token: &str) -> Result<(u16, String, String), Box<dyn Error>> {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(format!("/remote-desktop/sessions/{session}/credentials"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())?;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), CLIENT_PORT)));
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status().as_u16();
+    let headers: Vec<String> = response
+        .headers()
+        .iter()
+        .filter(|(name, _value)| ["cache-control", "pragma", "content-type", "etag", "set-cookie"].contains(&name.as_str()))
+        .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap_or("?")))
+        .collect();
+    let bytes = to_bytes(response.into_body(), BODY_LIMIT).await?;
+    Ok((status, headers.join(" | "), String::from_utf8(bytes.to_vec())?))
 }
 
 
@@ -348,7 +406,8 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(OWNER_DIRECTORY))
         .tempdir_in(out_dir)?;
     let config = config_in(dir.path())?;
-    seed_account(&config)?;
+    seed_account(&config, USER)?;
+    seed_account(&config, OTHER_USER)?;
     let mut catalog = builtin_catalog();
     add_custom_roles(
         &mut catalog,
@@ -363,7 +422,12 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         catalog: Arc::new(catalog),
         oidc: None,
     };
-    let state: SharedState = Arc::new(build_state(&config, &inputs, rd_access(), vec![rd_document()])?);
+    let state: SharedState = Arc::new(build_state(
+        &config,
+        &inputs,
+        rd_access().into_iter().chain(rd_credentials_access()).collect(),
+        vec![rd_document(), rd_credentials_document()],
+    )?);
     let backend_store = Arc::clone(&store);
     let order_held = Arc::clone(&held);
     let backend = DesktopBackend {
@@ -378,19 +442,21 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         order: Arc::new(move |tenant, agent, action, now| Box::pin(issue(Arc::clone(&order_held), tenant, agent, action, now))),
         append: append_open,
     };
-    let router = build_router(Arc::clone(&state), rd_router(backend));
-    let login = call(
-        &router,
-        "/auth/login",
-        None,
-        serde_json::json!({ "username": USER, "password": PASSWORD }).to_string(),
-    )
-    .await?;
-    let token = serde_json::from_str::<serde_json::Value>(&login.1)?
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("no token")?
-        .to_owned();
+    let credentials = Arc::new(new_credentials());
+    let reads_store = Arc::clone(&store);
+    let credentials_backend = CredentialsBackend {
+        store: Arc::new(move |scope, statement| {
+            let client = Arc::clone(&reads_store);
+            Box::pin(async move { pg_execute(&client, DEADLINE, scope, statement).await })
+        }),
+        credentials: Arc::clone(&credentials),
+        reads: Arc::new(new_read_counts()),
+        peer_of: Arc::new(|_tenant, _asset| Some(PEER.to_owned())),
+        append: append_open,
+    };
+    let router = build_router(Arc::clone(&state), rd_router(backend).merge(rd_credentials_router(credentials_backend)));
+    let token = login_as(&router, USER).await?;
+    let other_token = login_as(&router, OTHER_USER).await?;
     let scope = tenant_scope(TENANT)?;
     let mut report = stdout();
     let refused_id = pending_request(Arc::clone(&store), &scope, None).await?;
@@ -420,6 +486,42 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
     )?;
     let again = call(&router, OPEN_PATH, Some(&token), serde_json::json!({ "request_id": open_id }).to_string()).await?;
     writeln!(report, "again status={} published_after={}", again.0, published(&held))?;
+    let claimed = {
+        let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&store, DEADLINE, bound.clone(), statement);
+        let request = ClaimRequest {
+            session_id: &open_id,
+            consent: remote_desktop::register_model::ConsentWord::Accepted,
+            now: now_seconds().unsigned_abs(),
+            agent: AGENT,
+        };
+        claim_statement(&mut exec, &scope, &request).await
+    };
+    writeln!(report, "claim issued={}", claimed.is_ok())?;
+    let grant = agent_command::desktop_claim::Grant {
+        device_token: Zeroizing::new("device-token-never-returned".to_owned()),
+        password: Zeroizing::new(LIVE_PASSWORD.to_owned()),
+    };
+    let now = now_seconds().unsigned_abs();
+    put(
+        &credentials,
+        TENANT,
+        &open_id,
+        ClaimedPair {
+            grant,
+            wipe_at: wipe_at(now + PAIR_LIFE),
+        },
+        now,
+    )?;
+    let absent_id = "0".repeat(ID_DIGITS);
+    for (label, who, session) in [
+        ("other_user", &other_token, &open_id),
+        ("absent", &token, &absent_id),
+        ("first_read", &token, &open_id),
+        ("second_read", &token, &open_id),
+    ] {
+        let answer = read_credentials(&router, session, who).await?;
+        writeln!(report, "{label} status={} headers=[{}] body={}", answer.0, answer.1, answer.2)?;
+    }
     let lines: Vec<String> = held
         .sent
         .lock()

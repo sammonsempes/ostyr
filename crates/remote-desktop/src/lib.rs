@@ -4,6 +4,8 @@ pub mod admission;
 #[cfg(unix)]
 pub mod api;
 #[cfg(unix)]
+pub mod api_credentials;
+#[cfg(unix)]
 pub mod api_model;
 #[cfg(unix)]
 pub mod app;
