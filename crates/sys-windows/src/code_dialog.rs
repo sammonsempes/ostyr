@@ -210,6 +210,12 @@ pub fn command_result(command: u16, typed: &[u16]) -> Option<isize> {
 }
 
 
+/// An answer counts only while the dialog timer is alive: after the timer arm ran, none can replace the timeout (RD5WDS R1).
+pub fn answer_result(timer_alive: bool, result: isize) -> Option<isize> {
+    timer_alive.then_some(result)
+}
+
+
 /// The answer for what `DialogBoxIndirectParamW` returned and the number of the expected code.
 pub fn answer_from_result(result: isize, expected: isize) -> Answer {
     let typed = result.saturating_sub(RESULT_DIGITS_BASE);

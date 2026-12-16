@@ -1,7 +1,7 @@
 #![cfg(windows)]
 use crate::code_dialog::{
-    answer_from_result, build_template, check_code, check_deadline, command_result, DOUBLE_UNITS, EDIT_CAPTURE_UNITS, ID_EDIT, ID_OK, RESULT_TIMEOUT,
-    TIMER_ID,
+    answer_from_result, answer_result, build_template, check_code, check_deadline, command_result, DOUBLE_UNITS, EDIT_CAPTURE_UNITS, ID_EDIT, ID_OK,
+    RESULT_TIMEOUT, TIMER_ID,
 };
 use crate::service_plan::win32_code;
 use crate::types::{Answer, CodeDialogError};
@@ -40,15 +40,33 @@ fn read_edit(window: HWND, buffer: &mut [u16; EDIT_CAPTURE_UNITS]) -> usize {
 }
 
 
-fn end_dialog(window: HWND, result: isize) {
-    // SAFETY: `window` is the dialog the procedure was called for; a timer that was never set only makes the call fail.
-    if let Err(error) = unsafe { KillTimer(Some(window), TIMER_ID) } {
+fn kill_timer(window: HWND) -> bool {
+    // SAFETY: `window` is the dialog the procedure was called for; a timer that was never set or already killed only makes the call fail.
+    let killed = unsafe { KillTimer(Some(window), TIMER_ID) };
+    if let Err(error) = &killed {
         tracing::debug!(code = error.code().0, "killing the code dialog timer failed");
     }
+    killed.is_ok()
+}
+
+
+fn end_dialog(window: HWND, result: isize) {
+    kill_timer(window);
     // SAFETY: `window` is the dialog the procedure was called for, still alive while its own message is handled.
     let ended = unsafe { EndDialog(window, result) };
     if let Err(error) = ended {
         tracing::debug!(code = error.code().0, "ending the code dialog failed");
+    }
+}
+
+
+fn end_answer(window: HWND, result: isize) -> isize {
+    if let Some(answer) = answer_result(kill_timer(window), result) {
+        end_dialog(window, answer);
+        HANDLED
+    } else {
+        tracing::debug!("an answer after the code dialog timer ended was ignored");
+        NOT_HANDLED
     }
 }
 
@@ -82,6 +100,7 @@ fn command_id(wparam: WPARAM) -> u16 {
 }
 
 
+/// The dialog procedure; an answer ends the dialog only while its timer is alive, so none can replace a timeout (RD5WDS R1).
 extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, parameter: LPARAM) -> isize {
     match message {
         WM_INITDIALOG => {
@@ -98,10 +117,7 @@ extern "system" fn dialog_procedure(window: HWND, message: u32, wparam: WPARAM, 
             let mut buffer: [u16; EDIT_CAPTURE_UNITS] = [0; EDIT_CAPTURE_UNITS];
             let length = if command == ID_OK { read_edit(window, &mut buffer) } else { 0 };
             let typed = buffer.get(..length).map_or(&[][..], |units| units);
-            command_result(command, typed).map_or(NOT_HANDLED, |result| {
-                end_dialog(window, result);
-                HANDLED
-            })
+            command_result(command, typed).map_or(NOT_HANDLED, |result| end_answer(window, result))
         }
         _ => NOT_HANDLED,
     }
