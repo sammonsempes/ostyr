@@ -16,6 +16,8 @@ readonly DESTROY_TIMEOUT_SECONDS=120
 readonly KIB_PER_UNIT=4194304
 readonly TCG_TIMEOUT_FACTOR=6
 readonly PROXY_PORT=3128
+readonly MAX_TTL_MINUTES=360
+readonly TTL_DIGITS_MAX=3
 readonly PROXY_MAX_CLIENTS=20
 readonly PROXY_START_ATTEMPTS=20
 readonly PROXY_LOG_MAX_BYTES=8388608
@@ -170,6 +172,17 @@ ensure_pool() {
 
 proxy_dir() {
     printf '%s/proxy' "$(state_dir "$1")"
+}
+
+profile_ttl_minutes() {
+    local lines value
+    lines="$(grep -c '^ttl_minutes:' "$1" || true)"
+    ((lines <= 1)) || die "profile $1 sets ttl_minutes $lines times"
+    ((lines == 1)) || { printf '0'; return 0; }
+    value="$(sed -n 's/^ttl_minutes: \{1,\}\([0-9]\{1,'"$TTL_DIGITS_MAX"'\}\) *$/\1/p' "$1")"
+    [[ -n "$value" ]] && ((10#$value >= 1 && 10#$value <= MAX_TTL_MINUTES)) ||
+        die "invalid ttl_minutes in $1 (an integer from 1 to $MAX_TTL_MINUTES)"
+    printf '%s' "$((10#$value))"
 }
 
 profile_egress() {

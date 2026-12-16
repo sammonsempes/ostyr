@@ -1,4 +1,5 @@
 egress: proxy
+ttl_minutes: 300
 vms:
   - name: build
     base_image: win11-26300.qcow2
