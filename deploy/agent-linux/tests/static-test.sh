@@ -703,6 +703,79 @@ expect "profile installs through install.sh from a root-owned stage" grep -Fq 's
 expect "profile never installs the agent from target/" negate profile_installs_from_target "$FILE_PROFILE"
 expect "profile enables the exec probe" grep -Eq '^  enabled: true' "$FILE_PROFILE"
 
+readonly ENDPOINT_SUMS="$REPO_DIR/deploy/rd-endpoint/SHA256SUMS"
+readonly PEER_MODEL="$REPO_DIR/crates/remote-desktop/src/model.rs"
+readonly PEER_CLAIMS="$REPO_DIR/crates/remote-desktop/src/claims.rs"
+
+rd_pins_hold() {
+    local file="$1"
+    local pinned minimum maximum
+    pinned="$(awk '$2 == "rustdesk" {print $1}' "$ENDPOINT_SUMS")"
+    minimum="$(sed -n 's/^pub const MIN_CUSTOM_PEER_BYTES: usize = \([0-9]*\);$/\1/p' "$PEER_MODEL")"
+    maximum="$(sed -n 's/^pub const MAX_CUSTOM_PEER_BYTES: usize = \([0-9]*\);$/\1/p' "$PEER_MODEL")"
+    [[ $pinned =~ ^[0-9a-f]{64}$ ]] && grep -qxF "readonly RD_BINARY_SHA256=$pinned" "$file" &&
+        grep -qxF "readonly RD_PEER_RE='^[A-Za-z][A-Za-z0-9_-]{$((minimum - 1)),$((maximum - 1))}\$'" "$file" &&
+        grep -qF 'first.is_ascii_alphabetic()' "$PEER_CLAIMS" && grep -qF "next.is_ascii_alphanumeric() || matches!(next, '_' | '-')" "$PEER_CLAIMS" &&
+        grep -qxF 'readonly RD_PEER_PREFIX=o' "$file" && grep -qxF 'readonly RD_PEER_RANDOM_BYTES=9' "$file" && grep -qxF 'readonly RD_PEER_RANDOM_CHARS=11' "$file" &&
+        [ $((1 + 11)) -ge "$minimum" ] && [ $((1 + 11)) -le "$maximum" ] &&
+        [ "$(grep -c '^RD_ENABLED=' "$file")" -eq 1 ] && grep -qxF 'RD_ENABLED=0' "$file" && [ "$(grep -c '^        RD_ENABLED=1$' "$file")" -eq 1 ] &&
+        grep -qF "[ \"\$(sha256sum <\"\$RD_RENDER/rustdesk\" | cut -d' ' -f1)\" = \"\$RD_BINARY_SHA256\" ] || fail" "$file" &&
+        grep -qxF "verification-method = 'use-temporary-password'" "$file" && grep -qxF "approve-mode = 'password'" "$file" &&
+        ! grep -q 'use-permanent-password' "$file" && ! grep -qE '(RD_BINARY|RD_EXECUTABLE_ARG|rd-endpoint/rustdesk)"?[[:space:]]+"?--' <(grep -v 'ExecStart=' "$file") &&
+        ! grep -qE 'rustdesk[^|;&]*[[:space:]]--(option|password|set-id|config|import-config|set-unlock-pin)' "$file" &&
+        grep -qxF 'PrivateTmp=yes' "$file" && grep -qxF 'ProtectSystem=strict' "$file" && grep -qxF 'ReadWritePaths=$RD_CONFIG_DIR $RD_LOG_PARENT -/home -/run/user' "$file" &&
+        ! grep -qE '^NoNewPrivileges=' "$file" &&
+        grep -qxF 'readonly RD_OPENSSL=/usr/bin/openssl' "$file" && grep -qxF 'readonly RD_KEY_LENGTH=32' "$file" && grep -qxF 'readonly RD_PRIVATE_DER_LENGTH=48' "$file" &&
+        grep -qxF 'readonly RD_PUBLIC_DER_LENGTH=44' "$file" && grep -qxF "readonly RD_PRIVATE_PREFIX_TEXT='48 46 2 1 0 48 5 6 3 43 101 112 4 34 4 32'" "$file" &&
+        grep -qxF "readonly RD_PUBLIC_PREFIX_TEXT='48 42 48 5 6 3 43 101 112 3 33 0'" "$file" && ! grep -qE 'set -[A-Za-z]*x|xtrace|^[[:space:]]*set -x' "$file" &&
+        ! grep -qE 'Environment=|RUST_LOG' "$file" && ! grep -qE '"\$RD_OPENSSL"[^|]*(RD_KEY_PAIR_LINE|seed|public)' "$file" && [ "$(grep -F RD_KEY_PAIR_LINE "$file" | grep -vcE '^RD_KEY_PAIR_LINE=""$|^    RD_KEY_PAIR_LINE="key_pair = |^    printf "id = ')" -eq 0 ]
+}
+
+rd_mutant_file() {
+    local name="$1"
+    shift
+    "$@" "$FILE_INSTALL" >"$HARNESS/rd-mutant-$name.sh"
+}
+
+rd_mutant_is_caught() {
+    local name="$1"
+    shift
+    rd_mutant_file "$name" "$@"
+    ! rd_pins_hold "$HARNESS/rd-mutant-$name.sh"
+}
+
+drop_digest_compare() { grep -vF 'does not match the pinned SHA-256' "$1"; }
+flag_default_on() { sed 's/^RD_ENABLED=0$/RD_ENABLED=1/' "$1"; }
+widen_peer_regex() { sed 's/{5,15}/{5,31}/' "$1"; }
+permanent_verification() { sed "s/use-temporary-password/use-permanent-password/" "$1"; }
+change_digest() { sed 's/^readonly RD_BINARY_SHA256=7/readonly RD_BINARY_SHA256=8/' "$1"; }
+add_endpoint_option_call() { sed 's#^uninstall_remote_desktop() {$#uninstall_remote_desktop() {\n    "$RD_BINARY" --option relay-server x#' "$1"; }
+add_endpoint_password_call() { sed 's#^uninstall_remote_desktop() {$#uninstall_remote_desktop() {\n    /opt/ostyr/rd-endpoint/rustdesk --password x#' "$1"; }
+add_endpoint_quoted_call() { sed 's#^uninstall_remote_desktop() {$#uninstall_remote_desktop() {\n    "$RD_BINARY" "--config" x#' "$1"; }
+drop_private_tmp() { grep -vxF 'PrivateTmp=yes' "$1"; }
+drop_protect_system() { grep -vxF 'ProtectSystem=strict' "$1"; }
+add_no_new_privileges() { sed 's#^KillMode=control-group$#KillMode=control-group\nNoNewPrivileges=yes#' "$1"; }
+add_xtrace() { sed 's#^umask 022$#umask 022; set -x#' "$1"; }
+add_environment() { sed 's#^KillMode=control-group$#KillMode=control-group\nEnvironment=RUST_LOG=trace#' "$1"; }
+print_key_line() { sed 's#^    rm -f "$RD_RENDER/device.pem"$#    echo "$RD_KEY_PAIR_LINE"#' "$1"; }
+second_default_on() { sed 's/^    RD_ENABLED=0$/    RD_ENABLED=1/;s/^RD_ENABLED=0$/RD_ENABLED=1/'; }
+
+expect "the remote desktop pins hold on install.sh" rd_pins_hold "$FILE_INSTALL"
+expect "mutant: the SHA-256 compare dropped is caught" rd_mutant_is_caught no-compare drop_digest_compare
+expect "mutant: the flag default on is caught" rd_mutant_is_caught default-on flag_default_on
+expect "mutant: the peer id regex widened is caught" rd_mutant_is_caught wide-peer widen_peer_regex
+expect "mutant: the permanent verification method is caught" rd_mutant_is_caught permanent permanent_verification
+expect "mutant: the digest constant changed is caught" rd_mutant_is_caught digest-changed change_digest
+expect "mutant: PrivateTmp dropped is caught" rd_mutant_is_caught private-tmp drop_private_tmp
+expect "mutant: ProtectSystem dropped is caught" rd_mutant_is_caught protect-system drop_protect_system
+expect "mutant: NoNewPrivileges added is caught" rd_mutant_is_caught no-new-privileges add_no_new_privileges
+expect "mutant: set -x added is caught" rd_mutant_is_caught xtrace add_xtrace
+expect "mutant: an Environment line in the unit is caught" rd_mutant_is_caught environment add_environment
+expect "mutant: the key line printed is caught" rd_mutant_is_caught print-key print_key_line
+expect "mutant: an endpoint --option call added is caught" rd_mutant_is_caught option-call add_endpoint_option_call
+expect "mutant: an endpoint --password call added is caught" rd_mutant_is_caught password-call add_endpoint_password_call
+expect "mutant: a quoted --config endpoint call added is caught" rd_mutant_is_caught config-call add_endpoint_quoted_call
+
 if [ "${1:-}" = "--built" ]; then
     stage="${2:?usage: static-test.sh --built <stage dir>}"
     expect "stage binary is 0755" test "$(stat -c %a "$stage/usr/local/bin/ostyr-agent-linux")" = 755
