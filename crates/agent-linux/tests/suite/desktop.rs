@@ -15,6 +15,7 @@ use agent_linux::desktop::{
 };
 use agent_linux::desktop_consent::{PromptAnswer, CONSENT_GRACE_SECONDS, CONSENT_WAIT_SECONDS};
 use agent_linux::desktop_handoff::{Expiry, Hooks, HANDOFF_EXPIRY_SECONDS, HANDOFF_NAME, PRODUCTION_HOOKS};
+use agent_linux::desktop_indicator::{IndicatorEnv, NO_START_SECONDS};
 use agent_linux::desktop_session::SESSION_DEADLINE_SECONDS;
 use agent_linux::desktop_unit::UNIT_DEADLINE_SECONDS;
 use agent_linux::error::{DesktopError, DesktopUnitError, HandoffError, SensorError, SessionError, SourceError};
@@ -30,7 +31,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -106,10 +107,10 @@ const THIRD: u64 = 3;
 const FOURTH: u64 = 4;
 
 
-const LIST_ONE: &str = "165 1000 ubuntu seat0 -\n";
+pub const LIST_ONE: &str = "165 1000 ubuntu seat0 -\n";
 
 
-const SHOW_UID: &str = "Id=165\nUser=1000\nRemote=no\nType=x11\nClass=user\nState=active\nLockedHint=no\n";
+pub const SHOW_UID: &str = "Id=165\nUser=1000\nRemote=no\nType=x11\nClass=user\nState=active\nLockedHint=no\n";
 
 
 const SHOW_OTHER: &str = "Id=165\nUser=1001\nRemote=no\nType=x11\nClass=user\nState=active\nLockedHint=no\n";
@@ -118,7 +119,7 @@ const SHOW_OTHER: &str = "Id=165\nUser=1001\nRemote=no\nType=x11\nClass=user\nSt
 const SHOW_LOCKED: &str = "Id=165\nUser=1000\nRemote=no\nType=x11\nClass=user\nState=active\nLockedHint=yes\n";
 
 
-const ACTIVE: &str = "LoadState=loaded\nActiveState=active\nSubState=running\nExecMainPID=4242\n";
+pub const ACTIVE: &str = "LoadState=loaded\nActiveState=active\nSubState=running\nExecMainPID=4242\n";
 
 
 const INACTIVE: &str = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nExecMainPID=0\n";
@@ -145,7 +146,7 @@ fn text_of(spec: &CommandSpec) -> String {
 }
 
 
-fn route(spec: &CommandSpec, unit: &'static str, list: &'static str, show: &'static str) -> Result<Vec<u8>, SensorError> {
+pub fn route(spec: &CommandSpec, unit: &'static str, list: &'static str, show: &'static str) -> Result<Vec<u8>, SensorError> {
     let program = spec.program.to_string_lossy().into_owned();
     let arguments = text_of(spec);
     let answer = if program.ends_with("systemctl") {
@@ -161,7 +162,7 @@ fn route(spec: &CommandSpec, unit: &'static str, list: &'static str, show: &'sta
 }
 
 
-fn run_ok(spec: CommandSpec, _deadline: Duration) -> UpdateFuture {
+pub fn run_ok(spec: CommandSpec, _deadline: Duration) -> UpdateFuture {
     let answer = route(&spec, ACTIVE, LIST_ONE, SHOW_UID);
     Box::pin(async move { answer })
 }
@@ -233,7 +234,7 @@ fn granted_with(token: &str) -> DesktopGranted {
 }
 
 
-fn claim_ok<'call>(_channel: &'call DesktopChannel, call: &'call ClaimCall<'call>) -> ClaimFuture<'call> {
+pub fn claim_ok<'call>(_channel: &'call DesktopChannel, call: &'call ClaimCall<'call>) -> ClaimFuture<'call> {
     let token = format!(
         "T{}{}",
         call.session_id,
@@ -357,6 +358,19 @@ fn clock_now() -> u64 {
 }
 
 
+pub fn jumping_clock() -> &'static ClockFn {
+    let ticks = AtomicU64::new(0);
+    let clock: Box<ClockFn> = Box::new(move || ticks.fetch_add(NO_START_SECONDS + 1, Ordering::SeqCst));
+    Box::leak(clock)
+}
+
+
+fn immediate_pause() -> &'static PauseFn {
+    let pause: Box<PauseFn> = Box::new(|_wait| Box::pin(async {}));
+    Box::leak(pause)
+}
+
+
 fn recording_pause(seen: Arc<Mutex<Vec<Duration>>>, fire_on: Option<usize>) -> &'static PauseFn {
     let deadlines = AtomicUsize::new(0);
     let pause: Box<PauseFn> = Box::new(move |wait| {
@@ -421,13 +435,13 @@ fn agent_with(directory: &Path, server: &str) -> Result<AgentFile, Box<dyn std::
 }
 
 
-struct Rig {
-    dir: TempDir,
-    env: DesktopEnv<'static>,
+pub struct Rig {
+    pub dir: TempDir,
+    pub env: DesktopEnv<'static>,
 }
 
 
-fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
+pub fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let agent = agent_with(dir.path(), "127.0.0.1:1")?;
     fs::write(&agent.keys_file, KEYS_TEXT)?;
@@ -455,18 +469,25 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
             expire: expire_file,
             sweep: sweep_file,
         },
+        indicator: IndicatorEnv {
+            proc_root: dir.path().join("no-proc"),
+            cgroup_procs: dir.path().join("no-procs"),
+            clock: jumping_clock(),
+            pause: immediate_pause(),
+        },
         seen: Mutex::default(),
     };
     Ok(Rig { dir, env })
 }
 
 
-fn order_for(session: &str) -> OpenOrder {
+pub fn order_for(session: &str) -> OpenOrder {
     OpenOrder {
         sequence: 1,
         key_id: "desktop-1".to_owned(),
         session_id: session.to_owned(),
         requester: "alice@example.test".to_owned(),
+        max_seconds: ORDER_SECONDS,
         expires_at: NOW + WINDOW_AHEAD,
     }
 }
@@ -496,7 +517,7 @@ fn audit_text(rig: &Rig) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 
-fn audit_rows(rig: &Rig) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+pub fn audit_rows(rig: &Rig) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     audit_text(rig)?
         .lines()
         .map(|line| {

@@ -95,3 +95,9 @@ pub async fn on_thread<Output: Send + 'static>(
     let started = start_on_thread(spawn, name, work).map_err(|source| blocking_error(site, source))?;
     started.await.map_err(|source| blocking_error(site, source))
 }
+
+
+pub const OBSERVE_SITE: &str = "relay_observe";
+
+
+pub const OBSERVE_THREAD: &str = "relay-observe";
