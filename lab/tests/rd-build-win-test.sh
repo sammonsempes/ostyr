@@ -161,6 +161,26 @@ write_pins "$(sum256 rust.msi)" "$(sum512 asset | tr 0-9a-f 1-9a-f0)" "$fingerpr
 expect "mutant: an altered SHA-512 asset pin is refused" fails fetch_with
 write_pins "$(sum256 rust.msi)" "$(sum512 asset)" "$(printf '%040d' 0)"
 expect "mutant: an altered signer fingerprint is refused" fails fetch_with
+mkdir -p "$work/fakebin"
+real_curl="$(command -v curl)"
+cat >"$work/fakebin/curl" <<FAKE
+#!/usr/bin/env bash
+count="\$(cat "$work/curl-count" 2>/dev/null || echo 0)"
+echo \$((count + 1)) >"$work/curl-count"
+if [[ -f "$work/curl-fail-always" ]] || ((count < \$(cat "$work/curl-fail-first" 2>/dev/null || echo 0))); then exit 22; fi
+exec "$real_curl" "\$@"
+FAKE
+chmod +x "$work/fakebin/curl"
+write_pins "$(sum256 rust.msi)" "$(sum512 asset)" "$fingerprint"
+fetch_flaky() {
+    rm -rf "$work/out" "$work/curl-count" "$work/curl-fail-always"
+    printf '%s' "$1" >"$work/curl-fail-first"
+    PATH="$work/fakebin:$PATH" RD_WIN_BACKOFF_SECONDS=0 fetch_with
+}
+expect "R7: a transport error on the first download is retried and the fetch passes" fetch_flaky 1
+expect "R7: transport errors on every attempt fail closed" fails fetch_flaky 1000
+expect "R7: the failure names the transport error" grep -q "transport error" "$work/fetch.err"
+
 write_pins "$(sum256 rust.msi)" "$(sum512 asset)" "$fingerprint"
 printf 'tampered' >"$work/files/rust.msi"
 write_pins "$(sum256 rust.msi)" "$(sum512 asset)" "$fingerprint"
@@ -183,6 +203,13 @@ expect "mutant: a proof without the rdb write test fails the check" fails grep -
 expect "every stage but proof sets the machine-wide proxy and acls clears it" test "$(grep -c 'Set-MachineProxy \$' "$vm_script")" -eq 2
 expect "the machine proxy also sets the .NET defaultProxy (WebClient engine ignores the registry proxy; WinINet needs the Connections blob)" grep -qF DefaultConnectionSettings "$vm_script"
 expect "mutant: a script without the machine-wide proxy fails the check" fails grep -qF 'ProxySettingsPerUser' <(sed 's/ProxySettingsPerUser//' "$vm_script")
+
+proxy_after_marker() {
+    test "$(grep -n 'Set-MachineProxy \$true' "$1" | head -1 | cut -d: -f1)" -gt "$(grep -n 'already done' "$1" | head -1 | cut -d: -f1)"
+}
+printf 'if ($Stage -ne "proof") { Set-MachineProxy $true }\nif ($done) { "stage $Stage already done" }\n' >"$work/old-order.ps1"
+expect "R8: the machine proxy is set only after the done-marker check" proxy_after_marker "$vm_script"
+expect "R8 mutant: the old order (set before the marker check) fails the pin" fails proxy_after_marker "$work/old-order.ps1"
 
 if ((failures > 0)); then cat "$work/fetch.err" >&2; fi
 ((failures == 0)) || die "$failures check(s) failed"

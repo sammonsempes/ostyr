@@ -8,6 +8,7 @@ set -euo pipefail
 
 readonly DOWNLOAD_TIMEOUT_SECONDS=1800
 readonly DOWNLOAD_ATTEMPTS=3
+readonly BACKOFF_SECONDS="${RD_WIN_BACKOFF_SECONDS:-5}"
 HERE="$(dirname "${BASH_SOURCE[0]}")"
 readonly HERE
 readonly PINS="${RD_WIN_PINS:-$HERE/rd-build-win-pins.env}"
@@ -30,7 +31,12 @@ digest_of() {
 fetch_one() {
     local algorithm="$1" url="$2" digest="$3" target="$4" attempt actual
     for ((attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++)); do
-        if [[ ! -f "$target" ]]; then download "$url" "$target"; fi
+        if [[ ! -f "$target" ]] && ! download "$url" "$target"; then
+            echo "attempt $attempt: transport error fetching $url" >&2
+            rm -f "$target"
+            sleep $((BACKOFF_SECONDS * attempt))
+            continue
+        fi
         actual="$(digest_of "$algorithm" "$target")"
         if [[ "$actual" == "$digest" ]]; then
             echo "$algorithm $digest $(basename "$target")" >&2
@@ -39,7 +45,7 @@ fetch_one() {
         echo "attempt $attempt: $(basename "$target") has $algorithm $actual, the pin is $digest ($url)" >&2
         rm -f "$target"
     done
-    echo "$url does not match the pinned $algorithm $digest after $DOWNLOAD_ATTEMPTS attempts" >&2
+    echo "$url could not be fetched with the pinned $algorithm $digest in $DOWNLOAD_ATTEMPTS attempts" >&2
     exit 1
 }
 
