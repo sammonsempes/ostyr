@@ -61,7 +61,9 @@ fn the_production_sweep_removes_a_stale_handoff_in_the_production_directory() ->
     );
     let parent_created = std::fs::symlink_metadata(PARENT_DIRECTORY).is_err();
     let planted = Planted { parent_created };
-    std::fs::create_dir_all(PARENT_DIRECTORY)?;
+    if parent_created {
+        create_protected_directory(Path::new(PARENT_DIRECTORY))?;
+    }
     create_protected_directory(directory)?;
     write_handoff(directory, SESSION, &grant())?;
     let file = directory.join(HANDOFF_NAME);
