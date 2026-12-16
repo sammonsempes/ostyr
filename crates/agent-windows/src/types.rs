@@ -223,5 +223,21 @@ pub type FreeBytesFn = fn(&std::path::Path) -> std::io::Result<u64>;
 pub type StageHook = fn(&mut crate::update_stage::StageEnv);
 
 
+/// Builds the program directory side of an update from the held image, or a test double.
+pub type SwapFn = fn(std::sync::Arc<crate::update_install::HeldImage>) -> crate::update_swap::SwapEnv;
+
+
 /// Writes the release keys into the judged state directory at install, or a test double.
 pub type WriteKeysFn<'a> = dyn Fn(&sys_windows::types::ProtectedDir, &[u8]) -> Result<(), crate::serve::ServeError> + 'a;
+
+
+/// The consent helper launch: session id, program, filtered requester, whole minutes, wait in milliseconds.
+pub type LaunchFn = fn(u32, &str, &str, u32, u32) -> Result<sys_windows::types::ConsentOutcome, sys_windows::types::ConsoleError>;
+
+
+/// The system random source: fills the whole buffer or gives the failing status.
+pub type DrawFn = fn(&mut [u8]) -> Result<(), u32>;
+
+
+/// The code dialog: title, text, expected code, deadline in seconds.
+pub type AskCodeFn = fn(&str, &str, &str, u32) -> Result<sys_windows::types::Answer, sys_windows::types::CodeDialogError>;

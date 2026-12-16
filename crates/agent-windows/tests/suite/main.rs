@@ -31,6 +31,8 @@ mod settings;
 mod types;
 mod units;
 #[cfg(unix)]
+mod update_confirm;
+#[cfg(unix)]
 mod update_install;
 mod winget;
 mod winget_find;

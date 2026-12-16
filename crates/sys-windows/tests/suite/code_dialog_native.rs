@@ -1,7 +1,7 @@
 use crate::types::TestResult;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
-use sys_windows::code_dialog_native::ask_code;
+use sys_windows::code_dialog_native::{ask_code, dialog_procedure};
 use sys_windows::types::{Answer, CodeDialogError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -190,6 +190,15 @@ fn the_right_code_typed_but_never_confirmed_is_never_read_after_the_deadline() -
     let window = find(&unique, &receiver)?;
     type_text(window, CODE)?;
     assert_eq!(answer(&receiver)?, Answer::Timeout);
+    Ok(())
+}
+
+
+#[test]
+fn an_ok_after_the_timer_arm_ended_the_dialog_is_ignored_and_never_ends_it_again() -> TestResult {
+    let gone = HWND(std::ptr::dangling_mut());
+    assert_eq!(dialog_procedure(gone, WM_COMMAND, WPARAM(OK_COMMAND), LPARAM(0)), 0);
+    assert_eq!(dialog_procedure(gone, WM_COMMAND, WPARAM(CANCEL_COMMAND), LPARAM(0)), 0);
     Ok(())
 }
 

@@ -81,7 +81,10 @@ pub const RELEASE_KEYS_FLAG: &str = "--release-keys";
 pub const ISOLATION_WORD: &str = "isolation";
 
 
-pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD];
+pub const CONSENT_WORD: &str = sys_windows::consent_plan::HELPER_MODE;
+
+
+pub const RESERVED_WORDS: [&str; 4] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD, CONSENT_WORD];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -211,6 +214,10 @@ pub enum ServeError {
     ReleaseFailed(&'static str),
     #[error("isolation release could not be audited")]
     ReleaseAudit(#[source] AuditError),
+    #[error("the consent helper only runs on Windows")]
+    ConsentUnavailable,
+    #[error("the consent helper ended with the answer code {0}")]
+    ConsentAnswer(u8),
     #[error("the service ends so that the service manager restarts it onto the installed update")]
     UpdateRestart,
     #[error("the service manager refused")]
@@ -255,6 +262,7 @@ pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
         Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
         Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
         Err(ServeError::UpdateRestart) => EXIT_UPDATE_RESTART,
+        Err(ServeError::ConsentAnswer(code)) => *code,
         Err(_) => EXIT_FAILURE,
     }
 }
@@ -302,6 +310,10 @@ pub enum Mode {
         state_dir: PathBuf,
         spool: PathBuf,
     },
+    ConsentPrompt {
+        requester: String,
+        minutes: String,
+    },
 }
 
 
@@ -323,6 +335,10 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
                 spool: PathBuf::from(spool),
             })
             .ok_or(ServeError::Usage),
+        [word, requester, minutes] if word == CONSENT_WORD => Ok(Mode::ConsentPrompt {
+            requester: requester.clone(),
+            minutes: minutes.clone(),
+        }),
         [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
@@ -419,11 +435,23 @@ pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, open
 
 /// `start_site_with` with the lock and audit opens injected.
 pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, tools: (&Openers, &SiteOpens)) -> Result<Started, StartError> {
+    start_site_locked(state_dir, spool, judge, tools, None)
+}
+
+
+/// `start_site_opening` with the agent lock already held (the service takes it in `prepare`, before its log); `None` takes it here.
+pub fn start_site_locked(
+    state_dir: &Path,
+    spool: &Path,
+    judge: EntriesJudge,
+    tools: (&Openers, &SiteOpens),
+    held: Option<File>,
+) -> Result<Started, StartError> {
     let (openers, opens) = tools;
     let file = settings_path(state_dir);
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
-    let lock = take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive)?;
+    let lock = held.map_or_else(|| take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive), Ok)?;
     let image = (opens.image)().map_err(StartError::Image)?;
     let observed = SharedObserved::default();
     let settings_only = EntryCheck {
@@ -653,7 +681,7 @@ pub async fn start(
         spool,
         max_rounds,
         (run_fn, pace, judge),
-        (interrupt, &NO_HOOKS, None, session),
+        (interrupt, &NO_HOOKS, None, session, None),
         keep_stage,
     )
     .await
@@ -812,7 +840,7 @@ pub async fn start_with(
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
-    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
     stage: StageHook,
 ) -> Result<(), ServeError> {
     start_with_isolation(
@@ -883,12 +911,18 @@ pub async fn start_with_isolation(
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
-    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
     calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
-    let (interrupt, hooks, lost, session) = wiring;
-    let started = Arc::new(start_site(state_dir, spool, judge)?);
+    let (interrupt, hooks, lost, session, held_lock) = wiring;
+    let started = Arc::new(start_site_locked(
+        state_dir,
+        spool,
+        judge,
+        (&platform_openers(), &CREATING_OPENS),
+        held_lock,
+    )?);
     let restart = Arc::new(Notify::new());
     let mut env = admin_env(&started, state_dir, spool, judge, Arc::clone(&restart));
     env.isolation.isolate = calls.0;
@@ -953,7 +987,7 @@ pub async fn start_with_isolation(
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } | Mode::ConsentPrompt { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -993,5 +1027,6 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
         Mode::Service { .. } => crate::service::run_service_mode(),
         Mode::Install { release_keys } => crate::install::run_install_mode(release_keys.as_deref()),
         Mode::Isolation { action, state_dir, spool } => crate::release::run_isolation_mode(action, &state_dir, &spool),
+        Mode::ConsentPrompt { requester, minutes } => crate::desktop_consent::run_helper_mode(&requester, &minutes),
     }
 }

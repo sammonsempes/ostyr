@@ -123,6 +123,7 @@ readonly SKIPS=(
     "sys-windows|the_returned_handle_is_the_judged_one_and_blocks_a_writer_while_it_is_held|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_directory_is_refused_as_a_file|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_file_held_open_for_writing_is_in_use_and_a_missing_one_is_an_open_failure|icacls is missing and C:\\ is user-owned under Wine"
+    "agent-windows|the_real_calls_count_two_starts_then_roll_back_the_third_by_two_renames_in_a_judged_directory|C:\\ is user-owned under Wine"
     "agent-windows|a_users_writable_switch_in_a_locked_directory_is_refused|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|both_platform_opens_accept_an_installer_shaped_file|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_written_handoff_holds_the_fixed_descriptor_and_its_three_lines|icacls is missing and C:\\ is user-owned under Wine"

@@ -23,6 +23,7 @@ pub mod port_range;
 pub mod port_range_native;
 pub mod process_judge;
 pub mod process_native;
+pub mod random;
 pub mod range_workers;
 pub mod secret_file;
 pub mod service_native;
