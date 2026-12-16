@@ -3,6 +3,7 @@ use crate::desktop_consent::{ask_consent, notify_user, run_prompt_command, syste
 use crate::desktop_handoff::{
     expire_handoff, open_user_directory, read_first_line, valid_handoff_uid, write_handoff, Expiry, Hooks, HANDOFF_EXPIRY_SECONDS, PRODUCTION_HOOKS,
 };
+use crate::desktop_indicator::{boottime_seconds, observe, watch_session, Handoff, IndicatorEnv, PROC_ROOT};
 use crate::desktop_session::{active_session_uid, desktop_switch_path, parse_uid};
 use crate::desktop_unit::require_active;
 use crate::error::{DesktopError, HandoffError, SessionError};
@@ -107,6 +108,7 @@ pub struct OpenOrder {
     pub key_id: String,
     pub session_id: String,
     pub requester: String,
+    pub max_seconds: u32,
     pub expires_at: u64,
 }
 
@@ -167,6 +169,7 @@ pub struct DesktopEnv<'env> {
     pub sign: SignFn,
     pub claim: ClaimFn,
     pub handoff: HandoffFns,
+    pub indicator: IndicatorEnv<'env>,
     pub seen: Mutex<VecDeque<String>>,
 }
 
@@ -219,11 +222,16 @@ pub fn handoff_word(error: &HandoffError) -> &'static str {
 /// The order out of the verified command; any other action is `None`.
 pub fn open_order(command: Command) -> Option<OpenOrder> {
     match command.action {
-        Action::OpenDesktop { session_id, requester, .. } => Some(OpenOrder {
+        Action::OpenDesktop {
+            session_id,
+            requester,
+            max_seconds,
+        } => Some(OpenOrder {
             sequence: command.sequence,
             key_id: command.key_id,
             session_id,
             requester,
+            max_seconds,
             expires_at: command.expires_at,
         }),
         _ => None,
@@ -411,15 +419,18 @@ pub async fn judge(env: &DesktopEnv<'_>, order: &OpenOrder) -> Result<u32, Deskt
 }
 
 
-/// Consent, the claim window, the keys, the claim, the uid check and the write, in that order.
-pub async fn hand_over(env: &DesktopEnv<'_>, order: &OpenOrder, uid: u32) -> Result<(), DesktopError> {
+/// Consent, the claim window, the keys, the claim, the uid check and the write, in that order; the claim reply's boot-clock second and the relay connections already present are kept for the watch.
+pub async fn hand_over(env: &DesktopEnv<'_>, order: &OpenOrder, uid: u32) -> Result<Handoff, DesktopError> {
     let answer = ask_consent(env.prompt, env.draw, uid, &order.session_id, &order.requester).await;
     let consent = consent_of(answer)?;
     check_window(env.clock, order.expires_at)?;
     let keys = load_keys(&env.keys_file)?;
     let granted = claim_grant(env, order, &keys, consent).await?;
+    let claimed_at = (env.indicator.clock)();
+    let baseline = observe(&env.indicator.proc_root, uid);
     confirm_uid(env, uid).await?;
-    write_grant(env, order, uid, granted).await
+    write_grant(env, order, uid, granted).await?;
+    Ok(Handoff { claimed_at, baseline })
 }
 
 
@@ -479,6 +490,15 @@ pub async fn settle_expiry(env: &DesktopEnv<'_>, order: &OpenOrder, uid: u32) {
 }
 
 
+/// The 65 s wait (none when the audit failed) and then the expiry of the handoff.
+pub async fn expire_after_wait(env: &DesktopEnv<'_>, order: &OpenOrder, uid: u32, wait: bool) {
+    if wait {
+        (env.pause)(Duration::from_secs(HANDOFF_EXPIRY_SECONDS)).await;
+    }
+    settle_expiry(env, order, uid).await;
+}
+
+
 /// One order from the switch to the expiry; the order record is written once, right after the write or the refusal.
 pub async fn settle_order(env: &DesktopEnv<'_>, order: OpenOrder) {
     let sequence = order.sequence;
@@ -494,14 +514,13 @@ pub async fn settle_order(env: &DesktopEnv<'_>, order: OpenOrder) {
                 tracing::warn!(sequence, word, "desktop order failed");
                 record(env, AUDIT_ACTION, &order, Some(uid), word);
             }
-            Ok(()) => {
+            Ok(handoff) => {
                 let shown = notify_user(env.run, uid, NOTICE_TEXT, None).await;
                 let displayed = shown.is_some();
                 tracing::info!(sequence, uid, displayed, "the desktop handoff was written");
-                if record(env, AUDIT_ACTION, &order, Some(uid), WORD_HANDED_OFF) {
-                    (env.pause)(Duration::from_secs(HANDOFF_EXPIRY_SECONDS)).await;
-                }
-                settle_expiry(env, &order, uid).await;
+                let recorded = record(env, AUDIT_ACTION, &order, Some(uid), WORD_HANDED_OFF);
+                let expiry = expire_after_wait(env, &order, uid, recorded);
+                tokio::join!(expiry, watch_session(env, &order, uid, &handoff, order.max_seconds, shown));
             }
         },
     }
@@ -701,6 +720,11 @@ pub fn production_desktop<'env>(
         sign: sign_message,
         claim: claim_over_channel,
         handoff: host.handoff,
+        indicator: IndicatorEnv {
+            proc_root: PathBuf::from(PROC_ROOT),
+            clock: &boottime_seconds,
+            pause,
+        },
         seen: Mutex::default(),
     };
     (executor, Box::pin(async move { Ok(run_desktop_worker(orders, &env, &slot).await) }))
