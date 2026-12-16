@@ -17,6 +17,8 @@ mod cli;
 mod common;
 mod copy;
 mod credentials;
+#[cfg(unix)]
+mod credentials_route;
 mod device;
 mod frame;
 mod gate;

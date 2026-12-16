@@ -1,11 +1,13 @@
-use crate::types::{AgentLookupFn, CriticalityFn, OrderFn, PolicyFn, SharedStore};
+use crate::claim_model::Credentials;
+use crate::types::{AgentLookupFn, CriticalityFn, OrderFn, PeerOfFn, PolicyFn, ReadTable, SharedStore};
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
 use remote_shell::access_api_model::Refusal;
 use remote_shell::open::OpenRefusal;
 use remote_shell::types::AppendFn;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use utoipa::ToSchema;
 
 
@@ -63,4 +65,57 @@ pub struct OpenedView {
     pub session_id: String,
     pub state: String,
     pub expires_at: String,
+}
+
+
+/// What the credentials route calls: the register, the store of claimed pairs, the read counts, the peer of an asset and the audit append.
+#[derive(Clone)]
+pub struct CredentialsBackend {
+    pub store: SharedStore,
+    pub credentials: Arc<Credentials>,
+    pub reads: Arc<ReadCounts>,
+    pub peer_of: PeerOfFn,
+    pub append: remote_shell::types::AppendFn,
+}
+
+
+/// Attempts per session, kept until the row's slot ends: `(tenant, session id)` to `(attempts, forget_at)`.
+pub struct ReadCounts {
+    pub table: ReadTable,
+}
+
+
+/// What one credentials request knows of its caller, from the identity snapshot and the session the guard admitted.
+#[derive(Clone)]
+pub struct CredentialsCaller {
+    pub app: SharedState,
+    pub identity: Arc<ApiIdentity>,
+    pub user: String,
+    pub request_id: String,
+    pub backend: CredentialsBackend,
+}
+
+
+pub fn new_read_counts() -> ReadCounts {
+    ReadCounts {
+        table: Mutex::new(HashMap::new()),
+    }
+}
+
+
+#[doc = "The body of `200`: the one-time password and the peer, serialised once; no `Debug`, `Display` or `Clone`.\n\n```compile_fail\nfn show(view: &remote_desktop::api_model::CredentialsView) -> String {\n    format!(\"{view:?}\")\n}\n```\n"]
+#[derive(Serialize, ToSchema)]
+pub struct CredentialsView<'text> {
+    pub password: &'text str,
+    pub peer: &'text str,
+    pub expires_at: &'text str,
+}
+
+
+/// A refusal of the credentials route: the answer, the fixed reason word the audit keeps, and the target (the session id once it parsed).
+#[derive(Debug, Clone)]
+pub struct Denied {
+    pub refusal: Refusal,
+    pub reason: &'static str,
+    pub target: String,
 }
