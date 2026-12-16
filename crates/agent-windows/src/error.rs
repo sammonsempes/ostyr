@@ -75,3 +75,43 @@ pub enum SessionError {
     #[error("the session lookup is unreadable")]
     Unreadable(#[source] sys_windows::types::ActiveSessionError),
 }
+
+
+/// Why one `OpenDesktop` order was refused or failed; the audit and the log hold `desktop::error_word` only, never the text of a cause.
+#[derive(Debug, Error)]
+pub enum DesktopError {
+    #[error("the remote desktop is disabled")]
+    Disabled,
+    #[error("the remote desktop switch could not be judged")]
+    SwitchRefused,
+    #[error("a desktop order for this session was already seen")]
+    Replayed,
+    #[error("the remote desktop endpoint is not running")]
+    Endpoint(crate::desktop_unit::EndpointState),
+    #[error("no single user session could be chosen")]
+    Session(#[source] SessionError),
+    #[error("the session lookup did not finish")]
+    SessionStalled,
+    #[error("a consent prompt is already open")]
+    Busy,
+    #[error("the user refused the session")]
+    RefusedConsent,
+    #[error("the user at the screen changed")]
+    SessionChanged,
+    #[error("the claim window of the order is over")]
+    Expired,
+    #[error("the command keys are not readable")]
+    KeysUnreadable(#[source] core_config::error::ConfigError),
+    #[error("the claim channel could not be prepared at start")]
+    NoChannel,
+    #[error("the claim failed")]
+    Claim(#[source] agent_channel::error::ChannelError),
+    #[error("the handoff failed")]
+    Handoff(#[source] HandoffError),
+    #[error("the handoff did not finish in time")]
+    HandoffTimeout,
+    #[error("the order could not be audited")]
+    AuditUnavailable,
+    #[error("a worker thread did not run")]
+    WorkerUnavailable(#[source] agent_channel::error::BlockingError),
+}

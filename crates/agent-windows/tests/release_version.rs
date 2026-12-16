@@ -37,13 +37,14 @@ fn the_session_executors_carry_the_compiled_version_and_every_route() -> Result<
     let route = |_command: agent_command::model::Command| Ok(());
     let restart = tokio::sync::Notify::new();
     let healthy = tokio::sync::Notify::new();
-    let executors = agent_windows::serve::session_executors([&route, &route, &route, &route, &route, &route], &restart, &healthy);
+    let executors = agent_windows::serve::session_executors([&route, &route, &route, &route, &route, &route, &route], &restart, &healthy);
     assert_eq!(executors.version, AGENT_WINDOWS_VERSION);
     assert!(
         executors.kill.is_some()
             && executors.isolate.is_some()
             && executors.change_policy.is_some()
             && executors.update.is_some()
+            && executors.desktop.is_some()
             && executors.restart.is_some()
     );
     Ok(())

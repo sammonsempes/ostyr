@@ -3,6 +3,7 @@
 #[path = "../common/agent.rs"]
 mod agent;
 mod confirm;
+mod desktop;
 mod dispatch;
 mod isolation;
 #[path = "../common/isolation.rs"]

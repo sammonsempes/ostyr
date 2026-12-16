@@ -55,8 +55,8 @@ pub const REASON_SETTINGS_UNREADABLE: &str = "settings_unreadable";
 pub const REASON_SETTINGS_INVALID: &str = "settings_invalid";
 
 
-/// The declared audit keys of every command record: the reload keys plus `filters`, else `filters` is stored redacted.
-pub const COMMAND_DECLARED_KEYS: [&str; 8] = [
+/// The declared audit keys of every command record: the reload keys plus `filters` and the desktop keys `requester`, `session_id`, `sid`, else they are stored redacted.
+pub const COMMAND_DECLARED_KEYS: [&str; 11] = [
     "result",
     "diff",
     "reason",
@@ -65,6 +65,9 @@ pub const COMMAND_DECLARED_KEYS: [&str; 8] = [
     "diff_sha256",
     "origin",
     "filters",
+    "requester",
+    "session_id",
+    "sid",
 ];
 
 

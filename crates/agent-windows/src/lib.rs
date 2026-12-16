@@ -9,6 +9,7 @@ pub mod cycle;
 pub mod defender;
 pub mod defender_parse;
 pub mod defender_run;
+pub mod desktop;
 pub mod desktop_consent;
 pub mod desktop_handoff;
 pub mod desktop_session;

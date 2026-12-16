@@ -253,3 +253,37 @@ pub enum CodeDrawError {
 
 /// The code dialog: title, text, expected code, deadline in seconds.
 pub type AskCodeFn = fn(&str, &str, &str, u32) -> Result<sys_windows::types::Answer, sys_windows::types::CodeDialogError>;
+
+
+/// A blocking sleep: a real one in production, a record or a gate in a test.
+pub type SleepFn = fn(std::time::Duration);
+
+
+/// Reads the command keys through the judged open (production), or a test double.
+pub type KeysFn = fn(&std::path::Path) -> Result<agent_command::model::TrustedKeys, core_config::error::ConfigError>;
+
+
+/// The claim future of one order, borrowing the channel and the call.
+pub type ClaimFuture<'call> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<agent_channel::model::DesktopGranted, agent_channel::error::ChannelError>> + Send + 'call>,
+>;
+
+
+/// Dials and claims for one order (production: `desktop::claim_over_channel`); a test double injects a grant, a failure or a hang.
+pub type ClaimFn = for<'call> fn(&'call crate::desktop::DesktopChannel, &'call crate::desktop::ClaimCall<'call>) -> ClaimFuture<'call>;
+
+
+/// Writes the handoff file (production: `desktop_handoff::write_handoff`).
+pub type HandoffWriteFn = fn(&std::path::Path, &str, &agent_command::desktop_claim::Grant) -> Result<(), crate::error::HandoffError>;
+
+
+/// Expires the handoff file of a session (production: `desktop_handoff::expire_handoff`).
+pub type HandoffExpireFn = fn(&std::path::Path, &str) -> Result<crate::desktop_handoff::Expiry, crate::error::HandoffError>;
+
+
+/// Appends one declared audit record (production: `core_audit::log::append_declared`), or a test double that refuses chosen records.
+pub type AppendFn = fn(
+    &core_audit::log::AuditLog<std::fs::File>,
+    core_audit::model::NewEntry,
+    &[&str],
+) -> Result<core_audit::model::Record, core_audit::error::AuditError>;
