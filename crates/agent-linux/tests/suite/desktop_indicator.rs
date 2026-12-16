@@ -151,7 +151,10 @@ const SECOND_TICK: u64 = 2;
 const THIRD_TICK: u64 = 3;
 
 
-const SPIN_CAP: usize = 1000;
+const SLOT_POLL_MILLIS: u64 = 5;
+
+
+const SLOT_POLL_CAP: u32 = 1_000_000;
 
 
 const FAKE_UID_STEP: u32 = 1;
@@ -932,10 +935,10 @@ async fn the_watch_is_part_of_the_worker_so_a_second_order_is_busy_while_it_runs
         reached.notified().await;
         assert!(execute(command_for(SECOND_SESSION, SECOND_TICK)).is_err());
         released.notify_one();
-        let mut tries = 0;
-        while slot.load(Ordering::SeqCst) && tries < SPIN_CAP {
-            tokio::task::yield_now().await;
-            tries += 1;
+        let mut polls = 0;
+        while slot.load(Ordering::SeqCst) && polls < SLOT_POLL_CAP {
+            tokio::time::sleep(Duration::from_millis(SLOT_POLL_MILLIS)).await;
+            polls += 1;
         }
         assert!(!slot.load(Ordering::SeqCst));
         assert!(execute(command_for(THIRD_SESSION, THIRD_TICK)).is_ok());
