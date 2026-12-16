@@ -68,6 +68,8 @@ pub enum TokenError {
     InvalidSessionEnd,
     #[error("token session is longer than the maximum")]
     SessionEndTooLong,
+    #[error("token session has ended")]
+    SessionEnded,
     #[error("token is for another role")]
     WrongRole,
     #[error("token is for another device")]
@@ -150,6 +152,8 @@ pub enum CliError {
     SessionLength,
     #[error("session seconds must be a number: {0}")]
     SessionSeconds(#[from] std::num::ParseIntError),
+    #[error("session seconds must be digits only, from 1 to the maximum session length")]
+    SessionRange,
     #[error("invalid claims: {0}")]
     Request(#[from] serde_json::Error),
     #[error(transparent)]

@@ -3,6 +3,7 @@
 
 Usage: rd-gate-client.py <relay-host> <scenario> [arguments]; tokens are read from the lines of stdin where the scenario says so.
 Every scenario prints one line `RESULT <scenario> <ok|fail> <detail>`; the peer id of the frames is the first argument after the scenario name."""
+import select
 import socket
 import sys
 import time
@@ -266,6 +267,33 @@ def devicehalf(host, peer, uuid, token, hold):
     device.close()
 
 
+def tokenheld(host, peer, uuid, device_token, limit):
+    viewer = tokenless_viewer(host, peer, uuid)
+    time.sleep(0.05)
+    device = connect(host)
+    device.sendall(frame(peer, uuid, device_token))
+    started = time.time()
+    open_legs = [viewer, device]
+    closed_at = []
+    for _tick in range(int(limit)):
+        if not open_legs:
+            break
+        time.sleep(1.0)
+        ready, _, _ = select.select(open_legs, [], [], 0)
+        for leg in ready:
+            if leg.recv(4096) == b"":
+                closed_at.append(round(time.time() - started, 1))
+                open_legs.remove(leg)
+        for leg in open_legs:
+            try:
+                leg.sendall(b"k")
+            except OSError:
+                pass
+    result("tokenheld", not open_legs, "legs closed after %s s, still open %d" % (closed_at, len(open_legs)))
+    viewer.close()
+    device.close()
+
+
 def main():
     host, scenario, *rest = sys.argv[1:]
     table = {
@@ -287,6 +315,7 @@ def main():
         "tokennodevice": tokennodevice,
         "tokenrefused": tokenrefused,
         "devicehalf": devicehalf,
+        "tokenheld": tokenheld,
     }
     table[scenario](host, *rest)
 

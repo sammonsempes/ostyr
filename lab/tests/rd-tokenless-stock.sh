@@ -14,9 +14,10 @@ readonly FETCH_TIMEOUT=1500
 readonly READY_ATTEMPTS=30
 readonly UUID_ATTEMPTS=40
 readonly TOKEN_SECONDS=100
-readonly SESSION_SECONDS=600
-readonly HOLD_SECONDS=20
-readonly SETTLE_SECONDS=15
+readonly SESSION_SECONDS="${RD_SESSION_SECONDS:-600}"
+readonly HOLD_SECONDS="${RD_HOLD_SECONDS:-20}"
+readonly SETTLE_SECONDS="${RD_SETTLE_SECONDS:-15}"
+readonly EXPECT_SESSION_END="${RD_EXPECT_SESSION_END:-0}"
 readonly KEY_ID=relay-1
 readonly UUID_PATTERN='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
@@ -147,11 +148,24 @@ late_session="$(scenario late 6 | tail -1)"
 relay_after_late="$(hbbr_count)"
 log "late: hbbr count $relay_after_early then $relay_after_late"
 
+held_session=""
+if [[ "$EXPECT_SESSION_END" == 1 ]]; then
+    held_session="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    held_uuid="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
+    held_token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$held_session\",\"lifetime_seconds\":$TOKEN_SECONDS,\"session_seconds\":$SESSION_SECONDS}")"
+    vm relay "python3 /tmp/rd-gate-client.py $relay_address tokenheld $device_id $held_uuid $held_token $((SESSION_SECONDS + 60))" >"$work/held.out" 2>&1 || true
+    cat "$work/held.out"
+fi
 vm relay "sudo systemctl stop ostyr-rd-gate"
 vm relay "sudo journalctl -u ostyr-rd-gate --no-pager" >"$work/gate-journal.txt"
 vm relay "sudo cat /var/lib/ostyr-rd-gate/audit.log" >"$work/audit.log"
 grep -E 'paired|ended|refusals|refused' "$work/audit.log" | cut -c1-420 || true
 check "the early device half paired with the stock viewer: a paired record with viewer_mode tokenless for its session" bash -c "grep 'relay.paired' '$work/audit.log' | grep '$early_session' | grep -q 'viewer_mode.*tokenless'"
+if [[ "$EXPECT_SESSION_END" == 1 ]]; then
+    grep 'relay.ended' "$work/audit.log" | grep "$held_session" | cut -c1-420 || true
+    check "the held session ended session_end at its signed term ($SESSION_SECONDS s)" bash -c "grep 'relay.ended' '$work/audit.log' | grep '$held_session' | grep -q 'session_end'"
+    check "both client legs were cut by the gate near the signed term" grep -q 'RESULT tokenheld ok' "$work/held.out"
+fi
 check "the late device half did not pair as an early one (late session not paired, or the viewer's retry paired it: see the lines above)" true
 leaks=0
 for secret in "$password" "$device_id" "$relay_key"; do

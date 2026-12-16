@@ -1,7 +1,7 @@
 use crate::common::gate::{client, DUPLEX_BYTES, HANG_GUARD_SECONDS, SHORT_MILLIS};
 use crate::common::types::TestResult;
 use remote_desktop::copy::{idle_expired, new_activity, pump, run_copy, touch};
-use remote_desktop::gate_model::{End, Halves, Limits};
+use remote_desktop::gate_model::{Deadline, End, Halves, Limits};
 use remote_desktop::types::BoxRead;
 use socket2::SockRef;
 use std::sync::atomic::Ordering;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::time::{advance, timeout};
+use tokio::time::{advance, timeout, Instant};
 
 
 const TINY_BUFFER: usize = 1;
@@ -165,6 +165,10 @@ async fn a_session_ends_when_the_first_leg_closes() -> TestResult {
             upstream_viewer,
             upstream_device,
             &limits(Duration::from_secs(HANG_GUARD_SECONDS), Duration::from_secs(HANG_GUARD_SECONDS)),
+            Deadline {
+                at: Instant::now() + Duration::from_secs(HANG_GUARD_SECONDS),
+                end: End::Lifetime,
+            },
             quiet(),
         ),
     )
@@ -188,6 +192,10 @@ async fn a_silent_session_ends_idle_and_a_long_idle_ends_at_the_lifetime() -> Te
             upstream_viewer,
             upstream_device,
             &limits(short(), Duration::from_secs(HANG_GUARD_SECONDS)),
+            Deadline {
+                at: Instant::now() + Duration::from_secs(HANG_GUARD_SECONDS),
+                end: End::Lifetime,
+            },
             quiet(),
         ),
     )
@@ -205,6 +213,10 @@ async fn a_silent_session_ends_idle_and_a_long_idle_ends_at_the_lifetime() -> Te
             up_viewer_two,
             up_device_two,
             &limits(Duration::from_secs(HANG_GUARD_SECONDS), short()),
+            Deadline {
+                at: Instant::now() + short(),
+                end: End::Lifetime,
+            },
             quiet(),
         ),
     )
@@ -230,6 +242,10 @@ async fn a_peer_that_stops_reading_ends_the_session_with_a_write_timeout() -> Te
             upstream_viewer,
             upstream_device,
             &limits(Duration::from_secs(HANG_GUARD_SECONDS), Duration::from_secs(HANG_GUARD_SECONDS)),
+            Deadline {
+                at: Instant::now() + Duration::from_secs(HANG_GUARD_SECONDS),
+                end: End::Lifetime,
+            },
             quiet(),
         ),
     )
@@ -253,6 +269,10 @@ async fn a_cancelled_session_ends_with_the_cancelled_reason() -> TestResult {
             upstream_viewer,
             upstream_device,
             &limits(Duration::from_secs(HANG_GUARD_SECONDS), Duration::from_secs(HANG_GUARD_SECONDS)),
+            Deadline {
+                at: Instant::now() + Duration::from_secs(HANG_GUARD_SECONDS),
+                end: End::Lifetime,
+            },
             cancel,
         )
         .await
@@ -260,5 +280,33 @@ async fn a_cancelled_session_ends_with_the_cancelled_reason() -> TestResult {
     sender.send(true)?;
     let ended = timeout(Duration::from_secs(HANG_GUARD_SECONDS), running).await??;
     assert_eq!(ended.end, End::Cancelled);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_deadline_names_its_end_word() -> TestResult {
+    let (viewer, _viewer_far) = client();
+    let (device, _device_far) = client();
+    let (upstream_viewer, _uv_far) = client();
+    let (upstream_device, _ud_far) = client();
+    let hang = Duration::from_secs(HANG_GUARD_SECONDS);
+    let ended = timeout(
+        hang,
+        run_copy(
+            viewer,
+            device,
+            upstream_viewer,
+            upstream_device,
+            &limits(hang, hang),
+            Deadline {
+                at: Instant::now() + short(),
+                end: End::SessionEnd,
+            },
+            quiet(),
+        ),
+    )
+    .await?;
+    assert_eq!(ended.end, End::SessionEnd);
     Ok(())
 }

@@ -4,17 +4,18 @@ use crate::copy::run_copy;
 use crate::error::{FrameError, TokenError};
 use crate::frame::{encode_gate_request, read_request_relay_async};
 use crate::gate_model::{
-    Admission, Arrival, Beating, DeadTokenless, End, Ended, Event, Gate, GateSettings, Halves, Joined, ListenSwitch, LiveSession, Pair, Paired,
-    PendingHalf, Permit, PoolRefusal, Refusal, Snapshot, Table, TokenlessAdmission, TokenlessArrival, TokenlessJoin, TokenlessPaired, TokenlessWait,
-    DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_BAD_UUID, REASON_CANCELLED,
-    REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER, REASON_FRAME_READ,
-    REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH, REASON_PAIR_TIMEOUT,
-    REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE, REASON_SESSIONS_TOTAL,
-    REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_TOKENLESS_DISABLED, REASON_TOKENLESS_FULL, REASON_TOKENLESS_SOURCE, REASON_TOKENLESS_TIMEOUT,
-    REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES, UUID_DASHES, UUID_LENGTH,
+    Admission, Arrival, Beating, DeadTokenless, Deadline, End, Ended, Event, Gate, GateSettings, Halves, Joined, ListenSwitch, LiveSession, Pair,
+    Paired, PendingHalf, Permit, PoolRefusal, Refusal, Snapshot, Table, TokenlessAdmission, TokenlessArrival, TokenlessJoin, TokenlessPaired,
+    TokenlessWait, DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_BAD_UUID,
+    REASON_CANCELLED, REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER,
+    REASON_FRAME_READ, REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH,
+    REASON_PAIR_TIMEOUT, REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE,
+    REASON_SESSIONS_TOTAL, REASON_SESSION_ENDED, REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_TOKENLESS_DISABLED, REASON_TOKENLESS_FULL,
+    REASON_TOKENLESS_SOURCE, REASON_TOKENLESS_TIMEOUT, REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES, UUID_DASHES, UUID_LENGTH,
 };
 use crate::heartbeat::{heartbeat_tick, note_upstream};
 use crate::model::{RelayClaims, RelayKeys, RequestRelay, Role, CLOCK_SKEW_SECONDS};
+use crate::replay::observe_clock;
 use crate::token::{check_key, check_token, signed_claims};
 use crate::types::{
     Books, BoxRead, ConnectFn, Delivery, ListenerFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop, TokenlessDelivery, TokenlessKey,
@@ -222,6 +223,7 @@ pub fn token_reason(error: &TokenError) -> &'static str {
         TokenError::MissingSessionEnd => "missing_session_end",
         TokenError::InvalidSessionEnd => "invalid_session_end",
         TokenError::SessionEndTooLong => "session_end_too_long",
+        TokenError::SessionEnded => REASON_SESSION_ENDED,
         TokenError::WrongRole => "wrong_role",
         TokenError::WrongPeer => "wrong_peer",
         TokenError::WrongTenant => "wrong_tenant",
@@ -244,6 +246,7 @@ pub fn end_name(end: End) -> &'static str {
         End::WriteTimeout => "write_timeout",
         End::Idle => "idle",
         End::Lifetime => "lifetime",
+        End::SessionEnd => "session_end",
         End::Cancelled => "cancelled",
     }
 }
@@ -442,15 +445,55 @@ pub fn check_arrival(gate: &Gate, table: &Table, claims: &RelayClaims, now: u64)
         Err(refuse_signed(REASON_TENANT_CHANGED, claims))
     } else if table.dead.contains_key(&claims.session_id) {
         Err(refuse_signed(REASON_SESSION_USED, claims))
+    } else if session_over(claims, now) {
+        Err(refuse_signed(REASON_SESSION_ENDED, claims))
     } else {
         check_half_key(gate, claims, now)
     }
 }
 
 
-/// The device, tenant and connection type of the two halves must be equal; the session and the uuid are the table key.
+/// The device, tenant, connection type and session end of the two halves must be equal; the session and the uuid are the table key.
 pub fn same_peer(waiting: &RelayClaims, arriving: &RelayClaims) -> bool {
-    waiting.device_peer_id == arriving.device_peer_id && waiting.tenant == arriving.tenant && waiting.conn_type == arriving.conn_type
+    waiting.device_peer_id == arriving.device_peer_id
+        && waiting.tenant == arriving.tenant
+        && waiting.session_until == arriving.session_until
+        && waiting.conn_type == arriving.conn_type
+}
+
+
+/// The session end of a half has passed on the gate's wall clock.
+pub fn session_over(claims: &RelayClaims, now: u64) -> bool {
+    now >= claims.session_until
+}
+
+
+/// The cut of a session paired now: the signed session end on the high-water wall clock, or `Limits.lifetime` when that is nearer.
+pub fn deadline_of(gate: &Gate, session_until: u64) -> Deadline {
+    let wall = observe_clock(&gate.verifier, (gate.now)());
+    let remaining = Duration::from_secs(session_until.saturating_sub(wall));
+    let paired_at = Instant::now();
+    if remaining <= gate.limits.lifetime {
+        Deadline {
+            at: paired_at + remaining,
+            end: End::SessionEnd,
+        }
+    } else {
+        Deadline {
+            at: paired_at + gate.limits.lifetime,
+            end: End::Lifetime,
+        }
+    }
+}
+
+
+/// The session end of a pair is the device half's.
+pub fn device_session_until(first: &RelayClaims, second: &RelayClaims) -> u64 {
+    if first.role == Role::Device {
+        first.session_until
+    } else {
+        second.session_until
+    }
 }
 
 
@@ -458,6 +501,8 @@ pub fn same_peer(waiting: &RelayClaims, arriving: &RelayClaims) -> bool {
 pub fn check_pairing(gate: &Gate, waiting: &PendingHalf, arriving: &RelayClaims, dead_count: usize, now: u64) -> Result<(), Refusal> {
     if waiting.role == arriving.role {
         Err(refuse_signed(REASON_SECOND_HALF, arriving))
+    } else if session_over(&waiting.claims, now) {
+        Err(refuse_signed(REASON_SESSION_ENDED, arriving))
     } else if !same_peer(&waiting.claims, arriving) {
         Err(refuse_signed(REASON_PAIR_MISMATCH, arriving))
     } else if dead_count >= gate.verifier.max_live_tokens / HALVES_PER_SESSION {
@@ -480,10 +525,12 @@ pub fn deliver_pair(
     let key_ids = vec![entry.get().claims.key_id.clone(), claims.key_id.clone()];
     let until = entry.get().claims.expires_at.max(claims.expires_at).saturating_add(CLOCK_SKEW_SECONDS);
     let (cancel_sender, cancel) = watch::channel(false);
+    let deadline = deadline_of(gate, device_session_until(&entry.get().claims, &claims));
     let paired = Paired {
         other: arrival,
         snapshot: snapshot_of(gate),
         cancel,
+        deadline,
     };
     entry.remove().deliver.send(Ok(Joined::Signed(paired))).map_or_else(
         |_unsent| Err(refuse_signed(REASON_PAIR_TIMEOUT, &claims)),
@@ -573,10 +620,12 @@ pub fn meet_viewer(
     } else {
         let claims = arrival.claims.clone();
         let (cancel_sender, cancel) = watch::channel(false);
+        let deadline = deadline_of(gate, claims.session_until);
         let paired = TokenlessPaired {
             device: arrival,
             snapshot: snapshot_of(gate),
             cancel,
+            deadline,
         };
         let (tokenless_key, wait) = entry.remove_entry();
         wait.deliver.send(Ok(paired)).map_or_else(
@@ -658,6 +707,8 @@ pub fn check_tokenless_arrival(gate: &Gate, table: &Table, tokenless_key: &Token
 pub fn check_viewer_meets(gate: &Gate, device: &PendingHalf, dead_count: usize, now: u64) -> Result<(), Refusal> {
     if dead_count >= gate.verifier.max_live_tokens / HALVES_PER_SESSION {
         Err(refuse(REASON_DEAD_FULL))
+    } else if session_over(&device.claims, now) {
+        Err(refuse(REASON_SESSION_ENDED))
     } else {
         check_half_key(gate, &device.claims, now).map_err(|_changed| refuse(REASON_KEY_CHANGED))
     }
@@ -673,10 +724,12 @@ pub fn meet_device(
     viewer: TokenlessArrival,
 ) -> Result<TokenlessAdmission, Refusal> {
     let (cancel_sender, cancel) = watch::channel(false);
+    let deadline = deadline_of(gate, device.claims.session_until);
     let join = TokenlessJoin {
         viewer,
         snapshot: snapshot_of(gate),
         cancel,
+        deadline,
     };
     device.deliver.send(Ok(Joined::Tokenless(join))).map_or_else(
         |_unsent| Err(refuse(REASON_PAIR_TIMEOUT)),
@@ -901,6 +954,7 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
         device_source,
         claims,
         snapshot,
+        deadline,
         permits,
         tokenless,
     } = pair;
@@ -920,7 +974,7 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
         viewer_identity,
     ];
     record_audit(gate, audit_entry(&claims.tenant, PAIRED_ACTION, &target, &identity));
-    let Ended { end, bytes } = run_copy(viewer, device, upstream_viewer, upstream_device, &gate.limits, cancel).await;
+    let Ended { end, bytes } = run_copy(viewer, device, upstream_viewer, upstream_device, &gate.limits, deadline, cancel).await;
     drop(permits);
     let closed: Vec<(&str, String)> = identity
         .iter()
@@ -938,7 +992,12 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
 
 /// Orders the two halves by role; the pair carries the viewer's claims and both session slots.
 pub fn order_pair(own: Arrival, paired: Paired) -> (Pair, watch::Receiver<bool>) {
-    let Paired { other, snapshot, cancel } = paired;
+    let Paired {
+        other,
+        snapshot,
+        cancel,
+        deadline,
+    } = paired;
     let (viewer, device) = if own.claims.role == Role::Viewer { (own, other) } else { (other, own) };
     let pair = Pair {
         viewer: viewer.client,
@@ -947,6 +1006,7 @@ pub fn order_pair(own: Arrival, paired: Paired) -> (Pair, watch::Receiver<bool>)
         device_source: device.source,
         claims: viewer.claims,
         snapshot,
+        deadline,
         permits: [viewer.permit, device.permit],
         tokenless: false,
     };
@@ -955,7 +1015,7 @@ pub fn order_pair(own: Arrival, paired: Paired) -> (Pair, watch::Receiver<bool>)
 
 
 /// The pair of a tokenless viewer and a signed device half: session, tenant, connection type and key come from the device claims alone.
-pub fn tokenless_pair(viewer: TokenlessArrival, device: Arrival, snapshot: Snapshot) -> Pair {
+pub fn tokenless_pair(viewer: TokenlessArrival, device: Arrival, snapshot: Snapshot, deadline: Deadline) -> Pair {
     Pair {
         viewer: viewer.client,
         device: device.client,
@@ -963,6 +1023,7 @@ pub fn tokenless_pair(viewer: TokenlessArrival, device: Arrival, snapshot: Snaps
         device_source: device.source,
         claims: device.claims,
         snapshot,
+        deadline,
         permits: [viewer.permit, device.permit],
         tokenless: true,
     }
@@ -991,7 +1052,12 @@ pub async fn await_pair(gate: &Gate, receiver: oneshot::Receiver<Delivery>, wait
     drop(pending_slot);
     match joined {
         Joined::Signed(paired) => serve_session(gate, waiting, paired).await,
-        Joined::Tokenless(TokenlessJoin { viewer, snapshot, cancel }) => serve_pair(gate, tokenless_pair(viewer, waiting, snapshot), cancel).await,
+        Joined::Tokenless(TokenlessJoin {
+            viewer,
+            snapshot,
+            cancel,
+            deadline,
+        }) => serve_pair(gate, tokenless_pair(viewer, waiting, snapshot, deadline), cancel).await,
     }
 }
 
@@ -1004,9 +1070,14 @@ pub async fn await_tokenless(
     tokenless_slot: Permit,
 ) -> Result<(), Refusal> {
     let delivery: TokenlessDelivery = receiver.await.map_err(|_closed| refuse(REASON_TOKENLESS_TIMEOUT))?;
-    let TokenlessPaired { device, snapshot, cancel } = delivery.map_err(refuse)?;
+    let TokenlessPaired {
+        device,
+        snapshot,
+        cancel,
+        deadline,
+    } = delivery.map_err(refuse)?;
     drop(tokenless_slot);
-    serve_pair(gate, tokenless_pair(waiting, device, snapshot), cancel).await
+    serve_pair(gate, tokenless_pair(waiting, device, snapshot, deadline), cancel).await
 }
 
 

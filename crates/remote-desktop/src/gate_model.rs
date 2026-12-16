@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch, Notify};
+use tokio::time::Instant;
 
 
 pub const FIRST_FRAME_SECONDS: u64 = 5;
@@ -195,6 +196,9 @@ pub const REASON_PAIR_MISMATCH: &str = "pair_mismatch";
 pub const REASON_PAIR_TIMEOUT: &str = "pair_timeout";
 
 
+pub const REASON_SESSION_ENDED: &str = "session_ended";
+
+
 pub const REASON_UPSTREAM: &str = "upstream_failed";
 
 
@@ -346,6 +350,7 @@ pub struct Paired {
     pub other: Arrival,
     pub snapshot: Snapshot,
     pub cancel: watch::Receiver<bool>,
+    pub deadline: Deadline,
 }
 
 
@@ -357,6 +362,7 @@ pub struct Pair {
     pub device_source: IpAddr,
     pub claims: RelayClaims,
     pub snapshot: Snapshot,
+    pub deadline: Deadline,
     pub permits: [Permit; HALVES_PER_SESSION],
     pub tokenless: bool,
 }
@@ -383,6 +389,7 @@ pub struct TokenlessPaired {
     pub device: Arrival,
     pub snapshot: Snapshot,
     pub cancel: watch::Receiver<bool>,
+    pub deadline: Deadline,
 }
 
 
@@ -391,6 +398,7 @@ pub struct TokenlessJoin {
     pub viewer: TokenlessArrival,
     pub snapshot: Snapshot,
     pub cancel: watch::Receiver<bool>,
+    pub deadline: Deadline,
 }
 
 
@@ -477,7 +485,16 @@ pub enum End {
     WriteTimeout,
     Idle,
     Lifetime,
+    SessionEnd,
     Cancelled,
+}
+
+
+/// When a paired session is cut, and which end that is: the signed session end or the outer `Limits.lifetime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline {
+    pub at: Instant,
+    pub end: End,
 }
 
 

@@ -802,16 +802,48 @@ fn pair_refuses_bad_usage_a_bad_subject_and_a_bad_seed_without_output() -> TestR
     ));
     assert!(matches!(
         remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, "soon"], NOW, os_random, &mut out),
-        Err(CliError::SessionSeconds(_))
+        Err(CliError::SessionRange)
     ));
-    ["0", "28806", "18446744073709551615"].iter().try_for_each(|seconds| {
+    ["0", "28801", "28805", "28806", "+5", " 5", "-1", "18446744073709551615"]
+        .iter()
+        .try_for_each(|seconds| {
+            let refused = remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, seconds], NOW, os_random, &mut out);
+            assert!(matches!(refused, Err(CliError::SessionRange)), "{seconds}");
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+    ["", "99999999999999999999999"].iter().try_for_each(|seconds| {
         let refused = remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, seconds], NOW, os_random, &mut out);
-        assert!(matches!(refused, Err(CliError::Pair(_))), "{seconds}");
+        assert!(matches!(refused, Err(CliError::SessionSeconds(_))), "{seconds}");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    ["1", "28800", "0300"].iter().try_for_each(|seconds| {
+        let mut accepted = Vec::new();
+        remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, seconds], NOW, os_random, &mut accepted)?;
+        assert!(!accepted.is_empty());
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
     assert!(out.is_empty());
     assert!(remote_desktop::cli::write_pair(&["/nonexistent-seed", "relay-1", TENANT, "alice", PEER, "300"], NOW, os_random, &mut out).is_err());
     assert!(out.is_empty());
     assert!(remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, "300"], NOW, os_random, &mut FailingWriter).is_err());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn issue_binds_the_request_session_seconds_to_one_through_the_maximum() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let seed = seed_file(&dir, "issue-span", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
+    ["0", "28801", "28806"].iter().try_for_each(|seconds| {
+        let body = format!(
+            "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"device\",\"lifetime_seconds\":{LIFETIME},\"session_seconds\":{seconds}}}"
+        );
+        let mut out = Vec::new();
+        let refused = write_issued(&[&seed, &body], NOW, os_random, &mut out);
+        assert!(matches!(refused, Err(CliError::SessionRange)), "{seconds}");
+        assert!(out.is_empty());
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
     Ok(())
 }
