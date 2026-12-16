@@ -1,0 +1,9 @@
+reports:
+  - id: platform-monthly
+    tenant: default
+    title: Platform monthly availability
+    services: [platform-health, relay-tcp]
+    cadence: monthly
+    utc_offset_minutes: 0
+    objective_ppm: 999000
+    formats: [csv, json]

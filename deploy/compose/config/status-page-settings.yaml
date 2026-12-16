@@ -1,0 +1,5 @@
+rate_per_second: 50
+burst: 100
+max_connections: 256
+max_connections_per_source: 64
+publish_interval_seconds: 60

@@ -56,7 +56,7 @@ HUNT_SECRETS = "    secrets: [pg_ca, hunt_pg_password, hunt_clickhouse_password]
 HUNT_VOLUME = "      - huntstate:/var/lib/ostyr-hunt\n"
 ONCALL_SECRETS = "    secrets: [pg_ca, oncall_pg_password]\n"
 ONCALL_VOLUME = "      - oncallstate:/var/lib/ostyr-oncall\n"
-RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
+RELAY_NETWORKS = "      relay_edge:\n        ipv4_address: 172.29.65.10\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 SPOOL_RELAY_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool\n"
 SPOOL_METRICS_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool:ro\n"
@@ -524,6 +524,9 @@ HEARTBEAT_SERVICES = {
     "hunt": (65521, 5165, 162165),
     "oncall": (65520, 2875, 43390),
     "metricalerts": (65527, 395, 263950),
+    "synthetic": (61181, 1100, 43390),
+    "statuspage": (61180, 600, 600),
+    "sla": (61179, 5130, 4965),
 }
 OTHER_UID = 65532
 
@@ -699,6 +702,86 @@ MUTANTS.update(
         "healthcheck_argument_interpolated": lambda text: replace_in_whole_service(
             text, "\n  waf:\n", '"tcp", "127.0.0.1:8443", "3000"]', '"tcp", "127.0.0.1:8443", "${DEADLINE:-3000}"]'
         ),
+    }
+)
+
+SYNTH_SECRETS = "    secrets: [pg_ca, synthetic_pg_password, clickhouse_synthetic_password]\n"
+SYNTH_VOLUME = "      - syntheticstate:/var/lib/ostyr-synthetic\n"
+STATUS_SECRETS = "    secrets: [pg_ca, statuspage_pg_password, clickhouse_statuspage_password]\n"
+STATUS_VOLUME = "      - statusstate:/var/lib/ostyr-status-page\n"
+SYNTH_NETWORKS = "      default: {}\n      relay_edge: {}\n"
+STATUS_NETWORKS = "      default: {}\n      waf_status:\n        ipv4_address: 172.29.76.11\n"
+WEB_NETWORKS = "      waf_web:\n        ipv4_address: 172.29.72.11\n"
+
+
+def status_service_mutants(name, uid, other_uid, secrets, volume, state_other):
+    marker = "\n  %s:\n" % name
+    user = "    user: %d:%d\n" % (uid, uid)
+    return {
+        name + "_key_secret": lambda text: replace_once(text, secrets, secrets.replace("]", ", api_tls_key]")),
+        name + "_secret_other": lambda text: replace_once(text, secrets, secrets.replace("]", ", hunt_pg_password]")),
+        name + "_root": lambda text: replace_once(text, user, "    user: 0:0\n"),
+        name + "_user_dropped": lambda text: replace_once(text, user, ""),
+        name + "_writable": lambda text: replace_once(text, "    read_only: true\n" + user, user),
+        name + "_cap_add": lambda text: replace_once(text, volume, volume + "    cap_add: [SYS_ADMIN]\n"),
+        name + "_publish": lambda text: replace_once(text, volume, volume + '    ports:\n      - "0.0.0.0:7008:7008"\n'),
+        name + "_bind_secrets": lambda text: replace_once(text, volume, volume + "      - ./secrets:/srv/secrets:ro\n"),
+        name + "_state_shared": lambda text: replace_once(text, volume, "      - state:" + volume.split(":", 1)[1]),
+        name + "_uid_shared": lambda text: replace_once(text, user, "    user: %d:%d\n" % (other_uid, other_uid)),
+    }
+
+
+MUTANTS.update(status_service_mutants("synthetic", 61181, 61180, SYNTH_SECRETS, SYNTH_VOLUME, "statusstate"))
+MUTANTS.update(status_service_mutants("statuspage", 61180, 61181, STATUS_SECRETS, STATUS_VOLUME, "syntheticstate"))
+MUTANTS.update(
+    {
+        "synthetic_secret_statuspage": lambda text: replace_once(text, SYNTH_SECRETS, SYNTH_SECRETS.replace("]", ", statuspage_pg_password]")),
+        "statuspage_secret_synthetic": lambda text: replace_once(text, STATUS_SECRETS, STATUS_SECRETS.replace("]", ", synthetic_pg_password]")),
+        "synthetic_on_relay_net": lambda text: replace_once(text, SYNTH_NETWORKS, SYNTH_NETWORKS + "      relay_net: {}\n"),
+        "synthetic_on_waf_status": lambda text: replace_once(text, SYNTH_NETWORKS, SYNTH_NETWORKS + "      waf_status: {}\n"),
+        "synthetic_platform_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  synthetic:\n", "      platform:\n        condition: service_started\n", ""
+        ),
+        "synthetic_waits_platform_healthy": lambda text: replace_in_whole_service(
+            text, "\n  synthetic:\n", "      platform:\n        condition: service_started\n", "      platform:\n        condition: service_healthy\n"
+        ),
+        "statuspage_on_waf_api": lambda text: replace_once(text, STATUS_NETWORKS, STATUS_NETWORKS + "      waf_api: {}\n"),
+        "statuspage_on_relay_edge": lambda text: replace_once(text, STATUS_NETWORKS, STATUS_NETWORKS + "      relay_edge: {}\n"),
+        "statuspage_address_moved": lambda text: replace_once(text, STATUS_NETWORKS, STATUS_NETWORKS.replace("76.11", "76.12")),
+        "waf_status_port_dropped": lambda text: replace_once(text, '      - "0.0.0.0:9446:9446"\n', ""),
+        "waf_extra_entry_port": lambda text: replace_once(text, '      - "0.0.0.0:9446:9446"\n', '      - "0.0.0.0:9446:9446"\n      - "0.0.0.0:9447:9447"\n'),
+        "waf_status_network_dropped": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      waf_status:\n        ipv4_address: 172.29.76.10\n", ""),
+        "waf_status_not_internal": lambda text: replace_once(text, "  waf_status:\n    internal: true\n", "  waf_status:\n    internal: false\n"),
+        "other_service_on_waf_status": lambda text: replace_once(text, WEB_NETWORKS, WEB_NETWORKS + "      waf_status: {}\n"),
+        "other_service_on_relay_edge": lambda text: replace_once(text, WEB_NETWORKS, WEB_NETWORKS + "      relay_edge: {}\n"),
+        "platform_default_address_moved": lambda text: replace_once(text, "ipv4_address: 172.29.63.12\n", "ipv4_address: 172.29.63.13\n"),
+        "relay_edge_address_moved": lambda text: replace_once(text, "ipv4_address: 172.29.65.10\n", "ipv4_address: 172.29.65.11\n"),
+    }
+)
+
+SLA_SECRETS = "    secrets: [pg_ca, sla_pg_password, sla_clickhouse_password]\n"
+SLA_VOLUME = "      - slastate:/var/lib/ostyr-sla\n"
+SLA_USER = "    user: 61179:61179\n"
+SLA_MUTANTS = status_service_mutants("sla", 61179, 61180, SLA_SECRETS, SLA_VOLUME, "statusstate")
+SLA_MUTANTS["sla_key_secret_added"] = SLA_MUTANTS.pop("sla_key_secret")
+MUTANTS.update(SLA_MUTANTS)
+MUTANTS.update(
+    {
+        "sla_uid_unlisted_in_block": lambda text: replace_once(text, SLA_USER, "    user: 61170:61170\n"),
+        "sla_stop_grace_too_small": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", "    stop_grace_period: 69s\n"),
+        "sla_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", ""),
+        "sla_heartbeat_under_state": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", SLA_VOLUME, SLA_VOLUME + "      - slastate:/run/ostyr-heartbeat/state\n"
+        ),
+        "sla_clickhouse_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", "      clickhouse:\n        condition: service_healthy\n", ""
+        ),
+        "sla_chschema_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", "      chschema:\n        condition: service_completed_successfully\n", ""
+        ),
+        "sla_on_relay_edge": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    sysctls:\n", "    networks:\n      relay_edge: {}\n    sysctls:\n"),
+        "sla_secret_clickhouse_slametrics": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("]", ", clickhouse_slametrics_password]")),
+        "sla_secret_reader_copy": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("sla_clickhouse_password", "metricalerts_clickhouse_password")),
     }
 )
 
