@@ -170,6 +170,7 @@ pub fn update_body_of(body: &UpdateRequestBody) -> UpdateBody {
         sha256: body.sha256.clone(),
         size: body.size,
         release_signature: body.release_signature.clone(),
+        request_id: None,
     }
 }
 
@@ -179,6 +180,7 @@ pub fn policy_body_of(body: &PolicyRequestBody) -> PolicyBody {
         agent: body.agent.clone(),
         version: body.version,
         policy_name: body.policy_name.clone(),
+        request_id: None,
     }
 }
 

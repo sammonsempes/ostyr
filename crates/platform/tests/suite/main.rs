@@ -2,6 +2,8 @@ mod access_routes;
 #[cfg(unix)]
 mod binary;
 #[cfg(unix)]
+mod command_approval;
+#[cfg(unix)]
 mod command_outcomes;
 #[cfg(unix)]
 mod command_requests;

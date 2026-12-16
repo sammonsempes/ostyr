@@ -93,3 +93,7 @@ pub type StoreCommandFn = Arc<
         + Send
         + Sync,
 >;
+
+
+/// The audit parameters the approval gate adds to the `command.issue` record.
+pub type GateNote = Vec<(&'static str, String)>;

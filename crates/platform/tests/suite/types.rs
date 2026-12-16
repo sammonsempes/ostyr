@@ -30,3 +30,7 @@ pub type Case = (fn() -> remote_shell::error::RequestError, u16, &'static str);
 
 #[cfg(unix)]
 pub type Failure = std::sync::Arc<std::sync::Mutex<Option<fn() -> remote_shell::error::RequestError>>>;
+
+
+#[cfg(unix)]
+pub type Cells = Vec<Vec<Option<Vec<u8>>>>;

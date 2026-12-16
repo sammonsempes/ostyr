@@ -271,6 +271,9 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
+    (kind != RequestKind::Command)
+        .then_some(())
+        .ok_or(RequestError::Invalid { field: "kind" })?;
     check_request_id(request_id)?;
     check_requester_of(requester)?;
     check_now(now)?;

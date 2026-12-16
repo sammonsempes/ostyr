@@ -104,6 +104,14 @@ pub fn keep_role_live(role: Option<&crate::commands::RolePair>, module_file: &st
 }
 
 
+/// The watch of the approval gate's two files: its policy and the agent map.
+#[cfg(unix)]
+pub fn keep_approval_live(gate: Option<&crate::command_approval::ApprovalRuntime>) -> Result<Option<impl Sized>, Box<dyn Error>> {
+    gate.map(|held| Ok::<_, Box<dyn Error>>((keep_live(&held.policy, &held.policy_file)?, keep_live(&held.agents, &held.agent_file)?)))
+        .transpose()
+}
+
+
 pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, Box<dyn Error>> {
     keep_live_all(engine, &[file.to_path_buf()])
 }
@@ -255,6 +263,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             keep_live_all(&runtime.pair, &[PathBuf::from(module_file), files.keys.clone(), files.seed.clone()])?,
             keep_role_live(runtime.release.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.policy.as_ref(), module_file, &files.keys)?,
+            keep_approval_live(runtime.approval.as_ref())?,
         )),
         _ => None,
     };

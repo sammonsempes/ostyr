@@ -122,11 +122,18 @@ pub fn commands_lines_for(dir: &Path, port: u16) -> Result<String, TestError> {
     )?;
     private_text(&dir.join("routine.seed"), &format!("{}\n", seed_hex(ROUTINE_SEED_BYTE)))?;
     fs::write(dir.join("nats.yaml"), nats_text(port))?;
+    fs::write(dir.join("approval-policy.yaml"), "dual_approval_from: critical\n")?;
+    fs::write(
+        dir.join("agents.yaml"),
+        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n  - agent_id: agent2\n    asset: web02\n",
+    )?;
     Ok(format!(
-        "  commands.nats_file: {}\n  commands.keys_file: {}\n  commands.routine_seed_file: {}\n  commands.key_id: {ROUTINE_KEY_ID}\n",
+        "  commands.nats_file: {}\n  commands.keys_file: {}\n  commands.routine_seed_file: {}\n  commands.key_id: {ROUTINE_KEY_ID}\n  commands.approval_policy_file: {}\n  commands.agent_map_file: {}\n",
         dir.join("nats.yaml").display(),
         dir.join("routine-keys.yaml").display(),
-        dir.join("routine.seed").display()
+        dir.join("routine.seed").display(),
+        dir.join("approval-policy.yaml").display(),
+        dir.join("agents.yaml").display()
     ))
 }
 
