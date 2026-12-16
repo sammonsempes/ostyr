@@ -682,11 +682,14 @@ root_cli_management_files() {
     git -C "$REPO_DIR" ls-files -- deploy lab/images crates/agent-linux/src crates/agent-windows/src crates/remote-desktop/src |
         grep -vE '^deploy/rd-endpoint/(tests|patches)/|\.md$|/tests?/' | sed "s|^|$REPO_DIR/|"
 }
+ROOT_CLI_WORDS='option|password|set-id|config|import-config|set-unlock-pin'
 root_cli_management_refused() {
-    local -a files
+    local -a files others
     mapfile -t files < <(root_cli_management_files)
     [[ "${#files[@]}" -gt 0 ]] || return 1
-    ! grep -nE 'rustdesk[^|;&]*[[:space:]]--(option|password|set-id|config|set-unlock-pin)( |$|")|"--(option|password|set-id|set-unlock-pin)"' -- "${files[@]}" "$@"
+    mapfile -t others < <(printf '%s\n' "${files[@]}" | grep -v '^'"$REPO_DIR"'/deploy/compose/')
+    ! grep -nE 'rustdesk[^|;&]*[[:space:]]--('"$ROOT_CLI_WORDS"')( |$|")' -- "${files[@]}" "$@" &&
+        ! grep -nE '"?\$\{?[A-Za-z_]+\}?"?[[:space:]]+"?--('"$ROOT_CLI_WORDS"')( |$|")|"--('"$ROOT_CLI_WORDS"')"' -- "${others[@]}" "$@"
 }
 report root_cli_management_refused
 root_cli_management_mutants() {
@@ -695,7 +698,13 @@ root_cli_management_mutants() {
     printf '%s\n' 'Command::new("rustdesk").args(["--set-id", "x"])' >"$scratch/planted-cli.rs"
     ! root_cli_management_refused "$scratch/planted-cli.rs" || return 1
     printf '%s\n' 'ExecStart=/usr/bin/rustdesk --password abc' >"$scratch/planted-cli.service"
-    ! root_cli_management_refused "$scratch/planted-cli.service"
+    ! root_cli_management_refused "$scratch/planted-cli.service" || return 1
+    printf '%s\n' '"$RD_BIN" --option relay-server x' >"$scratch/planted-var.sh"
+    ! root_cli_management_refused "$scratch/planted-var.sh" || return 1
+    printf '%s\n' 'Command::new(bin).args(["--config", "x"])' >"$scratch/planted-quoted.rs"
+    ! root_cli_management_refused "$scratch/planted-quoted.rs" || return 1
+    printf '%s\n' 'rustdesk --import-config /tmp/x' >"$scratch/planted-import.sh"
+    ! root_cli_management_refused "$scratch/planted-import.sh"
 }
 report root_cli_management_mutants
 VM_SCRIPT="$REPO_DIR/lab/rd-build-vm.sh"

@@ -1,5 +1,7 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh [--restart-running] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+# Usage: deploy/agent-linux/install.sh [--restart-running] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+#        deploy/agent-linux/install.sh --uninstall-remote-desktop
+# RD3B-S4D: --with-remote-desktop (bundle form only) also installs the patched RustDesk endpoint, its unit and root's endpoint configuration; see the "Remote desktop endpoint" section of README.md. Without the flag nothing about the endpoint is read or written.
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
@@ -19,16 +21,44 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh [--restart-running] <stage dir> [<bundle dir> <bundle sha256>] (the flag needs a bundle and comes first)"
+readonly USAGE="usage: install.sh [--restart-running] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the flags need a bundle and come first)"
+readonly UNINSTALL_USAGE="usage: install.sh --uninstall-remote-desktop (no other argument)"
 RESTART_RUNNING=0
-if [ "${1:-}" = --restart-running ]; then
-    RESTART_RUNNING=1
-    shift
-    [ $# -eq 3 ] || fail "$USAGE"
+RD_ENABLED=0
+RD_KEEP_PEER_ID=0
+RD_EXECUTABLE_ARG=""
+RD_RENDEZVOUS_ARG=""
+RD_RELAY_ARG=""
+RD_KEY_ARG=""
+if [ "${1:-}" = --uninstall-remote-desktop ]; then
+    [ $# -eq 1 ] || fail "$UNINSTALL_USAGE"
+    MODE_UNINSTALL=1
+else
+    MODE_UNINSTALL=0
+    if [ "${1:-}" = --restart-running ]; then
+        RESTART_RUNNING=1
+        shift
+    fi
+    if [ "${1:-}" = --with-remote-desktop ]; then
+        [ $# -ge 5 ] || fail "$USAGE"
+        RD_ENABLED=1
+        RD_EXECUTABLE_ARG="$2"
+        RD_RENDEZVOUS_ARG="$3"
+        RD_RELAY_ARG="$4"
+        RD_KEY_ARG="$5"
+        shift 5
+        if [ "${1:-}" = --keep-peer-id ]; then
+            RD_KEEP_PEER_ID=1
+            shift
+        fi
+    fi
+    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
+        [ $# -eq 3 ] || fail "$USAGE"
+    fi
+    [ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
 fi
-readonly RESTART_RUNNING
-[ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
-readonly STAGE_ARG="$1"
+readonly RESTART_RUNNING RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
+readonly STAGE_ARG="${1:-}"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
 readonly DEST="${AGENT_INSTALL_ROOT:-}"
@@ -74,6 +104,51 @@ readonly DNS_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Z
 readonly NUMERIC_TAIL_RE='(^|\.)[0-9]+$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly ENROL_KEYS=(server server_name tenant agent_id)
+readonly RD_UNIT_NAME=ostyr-rd-endpoint.service
+readonly RD_STOCK_UNIT_NAME=rustdesk.service
+readonly RD_STOCK_PACKAGE=rustdesk
+readonly RD_OPT_PARENT=/opt
+readonly RD_OPT_DIR=/opt/ostyr
+readonly RD_BINARY_DIR=/opt/ostyr/rd-endpoint
+readonly RD_BINARY=/opt/ostyr/rd-endpoint/rustdesk
+readonly RD_BINARY_SHA256=741a9fa603c20fd5fb6dc6323739dce4a72a4c4c8dd5c793387fde85f64110b4
+readonly RD_PEER_FILE=/etc/ostyr/rd-peer-id
+readonly RD_ROOT_HOME=/root
+readonly RD_CONFIG_PARENT=/root/.config
+readonly RD_CONFIG_DIR=/root/.config/rustdesk
+readonly RD_LOCAL_DIR=/root/.local
+readonly RD_SHARE_DIR=/root/.local/share
+readonly RD_LOG_PARENT=/root/.local/share/logs
+readonly RD_LOG_DIR=/root/.local/share/logs/RustDesk
+readonly RD_HEAD=/usr/bin/head
+readonly RD_BASE64=/usr/bin/base64
+readonly RD_OPENSSL=/usr/bin/openssl
+readonly RD_OD=/usr/bin/od
+readonly RD_CONFIG_MAX_BYTES=4096
+readonly RD_KEY_LENGTH=32
+readonly RD_PRIVATE_DER_LENGTH=48
+readonly RD_PRIVATE_PREFIX_LENGTH=16
+readonly RD_PUBLIC_DER_LENGTH=44
+readonly RD_PUBLIC_PREFIX_LENGTH=12
+readonly RD_PRIVATE_PREFIX_TEXT='48 46 2 1 0 48 5 6 3 43 101 112 4 34 4 32'
+readonly RD_PUBLIC_PREFIX_TEXT='48 42 48 5 6 3 43 101 112 3 33 0'
+readonly RD_OD_WIDTH=64
+readonly RD_DPKG_QUERY="$DEST/usr/bin/dpkg-query"
+readonly RD_KEY_RE='^[A-Za-z0-9+/]{43}=$'
+readonly RD_PEER_RE='^[A-Za-z][A-Za-z0-9_-]{5,15}$'
+readonly RD_PEER_PREFIX=o
+readonly RD_PEER_RANDOM_BYTES=9
+readonly RD_PEER_RANDOM_CHARS=11
+readonly RD_PEER_FILE_MAX_BYTES=17
+readonly RD_KEY_MAX_BYTES=45
+readonly RD_HOST_PORT_MAX_BYTES=259
+readonly RD_STOP_WAIT_SECONDS=1
+readonly RD_STOP_ATTEMPTS=30
+RD_RENDER=""
+RD_KEY=""
+RD_PEER_ID=""
+RD_KEY_PAIR_LINE=""
+RD_BYTES_OUT=()
 
 quoted() {
     printf '%q' "$1"
@@ -433,6 +508,300 @@ place_keys() {
     fi
 }
 
+is_ipv4_port() {
+    local value="$1"
+    local i
+    [[ $value =~ $IPV4_PORT_RE ]] || return 1
+    for i in 1 2 3 4; do
+        [ "${BASH_REMATCH[i]}" -le "$MAX_OCTET" ] || return 1
+    done
+    [ "${BASH_REMATCH[5]}" -le "$MAX_PORT" ] && [ "${value%:*}" != 0.0.0.0 ] && [ "${value%:*}" != 255.255.255.255 ]
+}
+
+is_dns_port() {
+    local value="$1"
+    local host port
+    [[ $value =~ ^(.+):([1-9][0-9]{0,4})$ ]] || return 1
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+    [ "$port" -le "$MAX_PORT" ] && [ "${#host}" -le "$MAX_DNS_BYTES" ] && [[ $host =~ $DNS_RE ]] && ! [[ $host =~ $NUMERIC_TAIL_RE ]]
+}
+
+check_rd_host_port() {
+    local label="$1" value="$2"
+    [ "${#value}" -le "$RD_HOST_PORT_MAX_BYTES" ] || fail "$label is not <IPv4>:<port> or <DNS name>:<port>"
+    is_ipv4_port "$value" || is_dns_port "$value" || fail "$label is not <IPv4>:<port> or <DNS name>:<port>"
+}
+
+refuse_untrusted_input_file() {
+    local label="$1" path="$2" max_bytes="$3"
+    local resolved
+    [ ! -L "$path" ] || fail "the $label $(quoted "$path") is a symbolic link"
+    [ -f "$path" ] || fail "the $label $(quoted "$path") is not a regular file"
+    resolved="$(realpath "$path")"
+    refuse_unsafe_ancestors "$(dirname "$resolved")"
+    [ "$(stat -c '%u %h' "$resolved")" = "0 1" ] || fail "the $label $(quoted "$path") is not root-owned with one link"
+    [ $((8#$(stat -c %a "$resolved") & 8#022)) -eq 0 ] || fail "the $label $(quoted "$path") is group- or other-writable"
+    [ "$(stat -c %s "$resolved")" -le "$max_bytes" ] || fail "the $label $(quoted "$path") is larger than $max_bytes bytes"
+}
+
+check_rd_key_text() {
+    local file="$1"
+    local text
+    text="$("$RD_HEAD" -c $((RD_KEY_MAX_BYTES + 1)) "$file"; printf x)"
+    text="${text%x}"
+    text="${text%$'\n'}"
+    [[ $text =~ $RD_KEY_RE ]] || fail "the hbbs key file does not hold one 44 character base64 key"
+    RD_KEY="$text"
+}
+
+is_present() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+refuse_stock_rustdesk() {
+    local status unit_directory name
+    if [ -x "$RD_DPKG_QUERY" ]; then
+        status="$("$RD_DPKG_QUERY" -W -f="\${db:Status-Status}" "$RD_STOCK_PACKAGE" 2>/dev/null || true)"
+        [ -z "$status" ] || [ "$status" = not-installed ] || fail "the stock rustdesk package is installed: remove it first"
+    fi
+    for unit_directory in "${OTHER_UNIT_DIRS[@]}"; do
+        for name in "$RD_STOCK_UNIT_NAME" "$RD_UNIT_NAME"; do
+            ! is_present "$DEST$unit_directory/$name.d" || fail "$name has a drop-in directory in $unit_directory"
+        done
+        ! is_present "$DEST$unit_directory/$RD_STOCK_UNIT_NAME" || fail "$RD_STOCK_UNIT_NAME is installed in $unit_directory"
+        if [ "$unit_directory" != "$UNIT_DIR" ]; then
+            ! is_present "$DEST$unit_directory/$RD_UNIT_NAME" || fail "$RD_UNIT_NAME is installed in $unit_directory"
+        fi
+    done
+    if is_present "$DEST$UNIT_DIR/$RD_UNIT_NAME"; then
+        { [ ! -L "$DEST$UNIT_DIR/$RD_UNIT_NAME" ] && [ -f "$DEST$UNIT_DIR/$RD_UNIT_NAME" ]; } || fail "$RD_UNIT_NAME in $UNIT_DIR is not a regular file"
+    fi
+    if service_managed; then
+        [ "$("$SYSTEMCTL" show -p LoadState --value "$RD_STOCK_UNIT_NAME")" = not-found ] || fail "$RD_STOCK_UNIT_NAME is known to systemd"
+    fi
+}
+
+check_rd_regular_or_absent() {
+    local path="$1"
+    if is_present "$path"; then
+        { [ ! -L "$path" ] && [ -f "$path" ]; } || fail "$(quoted "$path") is not a regular file"
+    fi
+}
+
+check_rd_destinations() {
+    local path
+    for path in "$DEST/opt" "$DEST$RD_ROOT_HOME"; do
+        if [ -d "$path" ]; then refuse_unsafe_ancestors "$path"; fi
+    done
+    for path in "$RD_OPT_PARENT" "$RD_OPT_DIR" "$RD_BINARY_DIR" "$RD_ROOT_HOME" "$RD_CONFIG_PARENT" "$RD_CONFIG_DIR" "$RD_LOCAL_DIR" "$RD_SHARE_DIR" "$RD_LOG_PARENT"; do
+        check_config_dir "$DEST$path"
+    done
+    check_rd_regular_or_absent "$DEST$RD_BINARY"
+    check_rd_regular_or_absent "$DEST$RD_CONFIG_DIR/RustDesk.toml"
+    check_rd_regular_or_absent "$DEST$RD_CONFIG_DIR/RustDesk2.toml"
+    check_keys_file "$DEST$RD_PEER_FILE"
+}
+
+check_rd_kept_config() {
+    local file="$DEST$RD_CONFIG_DIR/RustDesk.toml"
+    { [ -f "$file" ] && [ ! -L "$file" ]; } || fail "--keep-peer-id needs root's RustDesk.toml as a regular file and there is none"
+    [ "$(stat -c '%u %a %h' "$file")" = "0 600 1" ] || fail "--keep-peer-id: root's RustDesk.toml is not root-owned, mode 600, with one link"
+    [ "$(stat -c %s "$file")" -le "$RD_CONFIG_MAX_BYTES" ] || fail "--keep-peer-id: root's RustDesk.toml is larger than $RD_CONFIG_MAX_BYTES bytes"
+    grep -q '^key_pair = \[' "$file" || fail "--keep-peer-id: root's RustDesk.toml holds no key pair"
+}
+
+rd_bytes() {
+    local der_mode="$1" expected_count="$2" expected_prefix="$3" prefix_count="$4"
+    local -a all_bytes
+    if [ "$der_mode" = private ]; then
+        read -r -a all_bytes < <("$RD_OPENSSL" pkey -in "$RD_RENDER/device.pem" -outform DER 2>/dev/null | "$RD_OD" -An -v -tu1 -w"$RD_OD_WIDTH")
+    else
+        read -r -a all_bytes < <("$RD_OPENSSL" pkey -in "$RD_RENDER/device.pem" -pubout -outform DER 2>/dev/null | "$RD_OD" -An -v -tu1 -w"$RD_OD_WIDTH")
+    fi
+    [ "${#all_bytes[@]}" -eq "$expected_count" ] && [ "${all_bytes[*]:0:prefix_count}" = "$expected_prefix" ] || fail "could not generate a key pair"
+    RD_BYTES_OUT=("${all_bytes[@]:prefix_count:RD_KEY_LENGTH}")
+}
+
+rd_escape_bytes() {
+    local byte
+    for byte in "$@"; do printf '\\0%03o' "$byte"; done
+}
+
+generate_rd_key_pair() {
+    local -a seed public derived prefix_bytes
+    local escaped joined_secret joined_public
+    "$RD_OPENSSL" genpkey -algorithm ed25519 -out "$RD_RENDER/device.pem" 2>/dev/null || fail "could not generate a key pair"
+    rd_bytes private "$RD_PRIVATE_DER_LENGTH" "$RD_PRIVATE_PREFIX_TEXT" "$RD_PRIVATE_PREFIX_LENGTH"
+    seed=("${RD_BYTES_OUT[@]}")
+    rd_bytes public "$RD_PUBLIC_DER_LENGTH" "$RD_PUBLIC_PREFIX_TEXT" "$RD_PUBLIC_PREFIX_LENGTH"
+    public=("${RD_BYTES_OUT[@]}")
+    [ "${#seed[@]}" -eq "$RD_KEY_LENGTH" ] && [ "${#public[@]}" -eq "$RD_KEY_LENGTH" ] || fail "could not generate a key pair"
+    read -r -a prefix_bytes <<<"$RD_PRIVATE_PREFIX_TEXT"
+    escaped="$(rd_escape_bytes "${prefix_bytes[@]}" "${seed[@]}")"
+    read -r -a derived < <(printf '%b' "$escaped" | "$RD_OPENSSL" pkey -inform DER -pubout -outform DER 2>/dev/null | "$RD_OD" -An -v -tu1 -w"$RD_OD_WIDTH")
+    [ "${#derived[@]}" -eq "$RD_PUBLIC_DER_LENGTH" ] && [ "${derived[*]:RD_PUBLIC_PREFIX_LENGTH:RD_KEY_LENGTH}" = "${public[*]}" ] || fail "could not generate a key pair"
+    printf -v joined_secret '%s, ' "${seed[@]}" "${public[@]}"
+    printf -v joined_public '%s, ' "${public[@]}"
+    RD_KEY_PAIR_LINE="key_pair = [[${joined_secret%, }], [${joined_public%, }]]"
+    rm -f "$RD_RENDER/device.pem"
+}
+
+choose_rd_peer_id() {
+    local file="$DEST$RD_PEER_FILE"
+    local existing random
+    if [ "$RD_KEEP_PEER_ID" -eq 1 ]; then
+        { [ -f "$file" ] && [ ! -L "$file" ]; } || fail "--keep-peer-id needs a valid $RD_PEER_FILE and there is none"
+        existing="$("$RD_HEAD" -c "$RD_PEER_FILE_MAX_BYTES" "$file"; printf x)"
+        existing="${existing%x}"
+        [ "${existing: -1}" = $'\n' ] || fail "--keep-peer-id: $RD_PEER_FILE is not one id and one LF"
+        existing="${existing%$'\n'}"
+        [[ $existing =~ $RD_PEER_RE ]] || fail "--keep-peer-id: $RD_PEER_FILE does not hold a valid peer id"
+        RD_PEER_ID="$existing"
+    else
+        random="$("$RD_HEAD" -c "$RD_PEER_RANDOM_BYTES" /dev/urandom | "$RD_BASE64" | tr '+/' '-_' | cut -c1-"$RD_PEER_RANDOM_CHARS")"
+        RD_PEER_ID="$RD_PEER_PREFIX$random"
+        { [[ $RD_PEER_ID =~ $RD_PEER_RE ]] && [ "${#random}" -eq "$RD_PEER_RANDOM_CHARS" ]; } || fail "could not generate a peer id"
+    fi
+}
+
+render_rd_unit() {
+    cat <<UNIT
+[Unit]
+Description=Ostyr remote desktop endpoint
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+ExecStart=$RD_BINARY --service
+Restart=always
+RestartSec=2
+KillMode=control-group
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=$RD_CONFIG_DIR $RD_LOG_PARENT -/home -/run/user
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+render_rd_id_toml() {
+    printf "id = '%s'\n%s\n" "$RD_PEER_ID" "$RD_KEY_PAIR_LINE"
+}
+
+render_rd_options_toml() {
+    cat <<TOML
+[options]
+custom-rendezvous-server = '$RD_RENDEZVOUS_ARG'
+relay-server = '$RD_RELAY_ARG'
+key = '$RD_KEY'
+approve-mode = 'password'
+verification-method = 'use-temporary-password'
+TOML
+}
+
+prepare_remote_desktop() {
+    check_rd_host_port "the rendezvous server" "$RD_RENDEZVOUS_ARG"
+    check_rd_host_port "the relay server" "$RD_RELAY_ARG"
+    refuse_untrusted_input_file "hbbs key file" "$RD_KEY_ARG" "$RD_KEY_MAX_BYTES"
+    refuse_untrusted_input_file "endpoint binary" "$RD_EXECUTABLE_ARG" "$MAX_ENTRY_BYTES"
+    refuse_stock_rustdesk
+    check_rd_destinations
+    [ -x "$RD_OPENSSL" ] || fail "$RD_OPENSSL is not executable"
+    choose_rd_peer_id
+    [ "$RD_KEEP_PEER_ID" -eq 0 ] || check_rd_kept_config
+    mkdir "$RD_RENDER"
+    [ "$RD_KEEP_PEER_ID" -eq 1 ] || generate_rd_key_pair
+    cp "$(realpath "$RD_KEY_ARG")" "$RD_RENDER/hbbs-key"
+    check_rd_key_text "$RD_RENDER/hbbs-key"
+    cp "$(realpath "$RD_EXECUTABLE_ARG")" "$RD_RENDER/rustdesk"
+    [ "$(sha256sum <"$RD_RENDER/rustdesk" | cut -d' ' -f1)" = "$RD_BINARY_SHA256" ] || fail "the endpoint binary does not match the pinned SHA-256"
+    if [ "$RD_KEEP_PEER_ID" -eq 0 ]; then render_rd_id_toml >"$RD_RENDER/RustDesk.toml"; fi
+    render_rd_options_toml >"$RD_RENDER/RustDesk2.toml"
+    printf '%s\n' "$RD_PEER_ID" >"$RD_RENDER/rd-peer-id"
+    render_rd_unit >"$RD_RENDER/$RD_UNIT_NAME"
+}
+
+stop_rd_unit() {
+    local attempt=0
+    if service_managed && "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then
+        "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"
+        while "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" && [ "$attempt" -lt "$RD_STOP_ATTEMPTS" ]; do
+            sleep "$RD_STOP_WAIT_SECONDS"
+            attempt=$((attempt + 1))
+        done
+        ! "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not stop"
+    fi
+}
+
+ensure_private_dir() {
+    local path="$1"
+    check_config_dir "$path"
+    [ -d "$path" ] || install -d -o root -g root -m 0700 "$path"
+    [ $((8#$(stat -c %a "$path") & 8#077)) -eq 0 ] || chmod 0700 "$path"
+}
+
+check_rd_loaded_unit() {
+    local fragment drop_ins
+    [ "$("$SYSTEMCTL" show -p LoadState --value "$RD_UNIT_NAME")" = loaded ] || fail "$RD_UNIT_NAME is not loaded"
+    fragment="$("$SYSTEMCTL" show -p FragmentPath --value "$RD_UNIT_NAME")"
+    [ "$fragment" = "$UNIT_DIR/$RD_UNIT_NAME" ] || fail "$RD_UNIT_NAME was loaded from $fragment, not from $UNIT_DIR/$RD_UNIT_NAME"
+    drop_ins="$("$SYSTEMCTL" show -p DropInPaths --value "$RD_UNIT_NAME")"
+    [ -z "$drop_ins" ] || fail "$RD_UNIT_NAME has drop-in files ($drop_ins): remove them first"
+    [ "$("$SYSTEMCTL" show -p NeedDaemonReload --value "$RD_UNIT_NAME")" = no ] || fail "$RD_UNIT_NAME changed on disk after the reload"
+    [ "$(sha256sum <"$DEST$fragment")" = "$(sha256sum <"$RD_RENDER/$RD_UNIT_NAME")" ] || fail "the file $fragment is not the rendered unit"
+}
+
+install_remote_desktop() {
+    stop_rd_unit
+    install -d -o root -g root -m 0755 "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR"
+    place_file "$RD_RENDER/rustdesk" "$DEST$RD_BINARY" 755
+    ensure_private_dir "$DEST$RD_CONFIG_PARENT"
+    ensure_private_dir "$DEST$RD_CONFIG_DIR"
+    ensure_private_dir "$DEST$RD_LOCAL_DIR"
+    ensure_private_dir "$DEST$RD_SHARE_DIR"
+    ensure_private_dir "$DEST$RD_LOG_PARENT"
+    if [ "$RD_KEEP_PEER_ID" -eq 0 ]; then place_file "$RD_RENDER/RustDesk.toml" "$DEST$RD_CONFIG_DIR/RustDesk.toml" 600; fi
+    place_file "$RD_RENDER/RustDesk2.toml" "$DEST$RD_CONFIG_DIR/RustDesk2.toml" 600
+    place_file "$RD_RENDER/rd-peer-id" "$DEST$RD_PEER_FILE" 644
+    place_file "$RD_RENDER/$RD_UNIT_NAME" "$DEST$UNIT_DIR/$RD_UNIT_NAME" 644
+    stat -c '%n %U:%G %a' "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR" "$DEST$RD_BINARY" "$DEST$RD_CONFIG_DIR" "$DEST$RD_CONFIG_DIR/RustDesk.toml" \
+        "$DEST$RD_CONFIG_DIR/RustDesk2.toml" "$DEST$RD_PEER_FILE" "$DEST$UNIT_DIR/$RD_UNIT_NAME"
+    if service_managed; then
+        "$SYSTEMCTL" daemon-reload
+        check_rd_loaded_unit
+        "$SYSTEMCTL" enable "$RD_UNIT_NAME"
+        "$SYSTEMCTL" start "$RD_UNIT_NAME"
+        sleep "$START_WAIT_SECONDS"
+        "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
+    fi
+    echo "remote desktop peer id: $RD_PEER_ID (enter it in the platform's peer map)"
+}
+
+uninstall_remote_desktop() {
+    local path
+    [ "$(id -u)" -eq 0 ] || fail "run as root"
+    if service_managed; then
+        if "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"; fi
+        if "$SYSTEMCTL" is-enabled --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" disable "$RD_UNIT_NAME" || fail "systemctl disable $RD_UNIT_NAME failed"; fi
+    fi
+    rm -f "$DEST$UNIT_DIR/$RD_UNIT_NAME" "$DEST$RD_BINARY" "$DEST$RD_PEER_FILE"
+    rm -rf "$DEST$RD_BINARY_DIR" "$DEST$RD_CONFIG_DIR" "$DEST$RD_LOG_DIR"
+    if [ -d "$DEST$RD_OPT_DIR" ]; then rmdir --ignore-fail-on-non-empty "$DEST$RD_OPT_DIR"; fi
+    if service_managed; then "$SYSTEMCTL" daemon-reload; fi
+    for path in "$UNIT_DIR/$RD_UNIT_NAME" "$RD_BINARY" "$RD_BINARY_DIR" "$RD_PEER_FILE" "$RD_CONFIG_DIR" "$RD_LOG_DIR"; do
+        ! is_present "$DEST$path" || fail "$path is still there after the uninstall"
+    done
+    echo "remote desktop endpoint removed"
+}
+
+if [ "$MODE_UNINSTALL" -eq 1 ]; then
+    uninstall_remote_desktop
+    exit 0
+fi
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ ! -L "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is a symbolic link"
 [ -d "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is not a directory"
@@ -474,6 +843,10 @@ if [ -n "$BUNDLE_ARG" ]; then
     check_credentials "$BUNDLE_COPY" "$ENROL_TENANT" "$ENROL_AGENT_ID"
     check_destinations
     mkdir "$BUNDLE_COPY/render"
+    if [ "$RD_ENABLED" -eq 1 ]; then
+        RD_RENDER="$BUNDLE_COPY/render/rd"
+        prepare_remote_desktop
+    fi
     render_agent_yaml >"$BUNDLE_COPY/render/agent.yaml"
     if [ "$HAS_KEYS" -eq 1 ]; then
         cat "$BUNDLE_COPY/$KEYS_NAME" >"$BUNDLE_COPY/render/$KEYS_NAME"
@@ -531,4 +904,5 @@ if [ -n "$BUNDLE_ARG" ]; then
             echo "$OLD_BINARY_LINE"
         fi
     fi
+    if [ "$RD_ENABLED" -eq 1 ]; then install_remote_desktop; fi
 fi
