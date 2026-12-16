@@ -90,10 +90,10 @@ mod proof {
     }
 
     fn feed_once<'a>(
-        _agent: &'a AgentFile,
-        _dirs: &'a SpoolDirs,
+        agent: &'a AgentFile,
+        dirs: &'a SpoolDirs,
         executors: &'a Executors<'a>,
-        _config: &'a SessionConfig,
+        config: &'a SessionConfig,
     ) -> Pin<Box<dyn std::future::Future<Output = u64> + 'a>> {
         let sent = executors
             .update
@@ -104,7 +104,7 @@ mod proof {
                 Ok(()) => tracing::info!("the lab update order was handed to the production executor"),
                 Err(error) => tracing::error!(%error, "the lab update order was not handed over"),
             }
-            std::future::pending::<u64>().await
+            agent_windows::session::boxed_cycles(agent, dirs, executors, config).await
         })
     }
 

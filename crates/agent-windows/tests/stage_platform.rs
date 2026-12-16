@@ -58,6 +58,7 @@ fn environment(state: &std::path::Path) -> Result<StageEnv, Box<dyn std::error::
         pending: Mutex::new(VecDeque::new()),
         swap: production_swap(Arc::new(open_current_image()?)),
         end: tokio::sync::Notify::new(),
+        health_deadline: std::time::Duration::from_secs(agent_windows::update_confirm::HEALTH_DEADLINE_SECONDS),
     })
 }
 

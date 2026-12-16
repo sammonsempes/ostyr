@@ -328,5 +328,6 @@ pub fn stage_base(state: &Path) -> Result<StageEnv, Box<dyn std::error::Error>> 
         pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
         swap: fake_swap(state)?,
         end: tokio::sync::Notify::new(),
+        health_deadline: std::time::Duration::from_secs(agent_windows::update_confirm::HEALTH_DEADLINE_SECONDS),
     })
 }

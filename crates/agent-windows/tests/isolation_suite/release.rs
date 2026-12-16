@@ -44,13 +44,13 @@ const OWNER_ONLY: u32 = 0o700;
 const GOOD: &str = "audit_file: audit-log\n";
 
 
-const HANG_GUARD_SECONDS: u64 = 120;
+pub const HANG_GUARD_SECONDS: u64 = 120;
 
 
 const PARKED_SECONDS: u64 = 3_600;
 
 
-const MANY_ROUNDS: u64 = 1_000_000;
+pub const MANY_ROUNDS: u64 = 1_000_000;
 
 
 const DENIED_CODE: u32 = 5;
@@ -62,7 +62,7 @@ const TWO_RECORDS: usize = 2;
 const THREE_RECORDS: usize = 3;
 
 
-const MANY_CYCLES: u64 = 1_000_000;
+pub const MANY_CYCLES: u64 = 1_000_000;
 
 
 struct Broken;
@@ -79,18 +79,18 @@ impl std::io::Write for Broken {
 }
 
 
-fn never_pause(_delay: Duration) -> agent_channel::types::PauseFuture {
+pub fn never_pause(_delay: Duration) -> agent_channel::types::PauseFuture {
     Box::pin(std::future::pending())
 }
 
 
-struct Site {
-    state: PathBuf,
-    spool: PathBuf,
+pub struct Site {
+    pub state: PathBuf,
+    pub spool: PathBuf,
 }
 
 
-fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
+pub fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
     let made = fresh_site(root)?;
     drop(start_site(&made.state, &made.spool, accept_any_entries)?);
     Ok(made)
@@ -504,17 +504,17 @@ fn the_start_words_are_fixed() -> TestResult {
 }
 
 
-fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+pub fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
     Ok(RunEnd::Done)
 }
 
 
-fn parked(_seconds: u64) -> Duration {
+pub fn parked(_seconds: u64) -> Duration {
     Duration::from_secs(PARKED_SECONDS)
 }
 
 
-fn applied_fake(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
+pub fn applied_fake(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Ok(())
 }
 

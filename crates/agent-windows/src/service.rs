@@ -6,18 +6,17 @@ use crate::lock::{lock_path, take_lock_with, try_lock_exclusive};
 use crate::model::LOCK_ATTEMPTS;
 use crate::run::run_process;
 use crate::serve::{
-    error_line, exit_number, judged_directory, judged_state_directory, keep_stage, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode,
-    ServeError, StartError, MAX_ROUNDS,
+    error_line, exit_number, judged_state_directory, keep_stage, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode, ServeError,
+    StartError, MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
 use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn, StageHook};
-use crate::update_confirm::{start_gate, ConfirmOps, Gate, PRODUCTION_CONFIRM};
+use crate::update_confirm::{append_state_line, start_gate, ConfirmOps, Gate, PRODUCTION_CONFIRM};
 use crate::update_install::location_matches;
-use agent_channel::spool::{append_locked, pause_between_lock_attempts, SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
+use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
 use std::fs::File;
-use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -237,16 +236,12 @@ pub struct Prepared {
 pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared, ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Service { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Console { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Console { .. } | Mode::Install { .. } | Mode::Isolation { .. } | Mode::ConsentPrompt { .. } => Err(ServeError::Usage),
     }?;
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
     let lock = take_lock_with(&lock_path(&state_dir), config.confirm.lock, try_lock_exclusive).map_err(StartError::Lock)?;
-    let mut spool_line = |line: String| {
-        judged_directory(&spool)
-            .map_err(io::Error::other)
-            .and_then(|_handle| append_locked(std::iter::once(Ok(line)), &spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts))
-    };
+    let mut spool_line = |line: String| append_state_line(&spool, line);
     match start_gate(&config.confirm, &state_dir, &mut spool_line) {
         Gate::Restart => Err(ServeError::UpdateRestart),
         Gate::Go => Ok(()),

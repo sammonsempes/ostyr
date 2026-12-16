@@ -27,6 +27,7 @@ use crate::types::{
     InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge, SharedObserved,
     StageHook, SweepFn,
 };
+use crate::update_confirm::{watch_job, watched_marker, WATCH_THREAD};
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
 use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, StageEnv, PROTECT_FN};
 use crate::winget_find::locate_winget;
@@ -81,7 +82,10 @@ pub const RELEASE_KEYS_FLAG: &str = "--release-keys";
 pub const ISOLATION_WORD: &str = "isolation";
 
 
-pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD];
+pub const CONSENT_WORD: &str = sys_windows::consent_plan::HELPER_MODE;
+
+
+pub const RESERVED_WORDS: [&str; 4] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD, CONSENT_WORD];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -211,6 +215,10 @@ pub enum ServeError {
     ReleaseFailed(&'static str),
     #[error("isolation release could not be audited")]
     ReleaseAudit(#[source] AuditError),
+    #[error("the consent helper only runs on Windows")]
+    ConsentUnavailable,
+    #[error("the consent helper ended with the answer code {0}")]
+    ConsentAnswer(u8),
     #[error("the service ends so that the service manager restarts it onto the installed update")]
     UpdateRestart,
     #[error("the service manager refused")]
@@ -255,6 +263,7 @@ pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
         Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
         Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
         Err(ServeError::UpdateRestart) => EXIT_UPDATE_RESTART,
+        Err(ServeError::ConsentAnswer(code)) => *code,
         Err(_) => EXIT_FAILURE,
     }
 }
@@ -302,6 +311,10 @@ pub enum Mode {
         state_dir: PathBuf,
         spool: PathBuf,
     },
+    ConsentPrompt {
+        requester: String,
+        minutes: String,
+    },
 }
 
 
@@ -323,6 +336,10 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
                 spool: PathBuf::from(spool),
             })
             .ok_or(ServeError::Usage),
+        [word, requester, minutes] if word == CONSENT_WORD => Ok(Mode::ConsentPrompt {
+            requester: requester.clone(),
+            minutes: minutes.clone(),
+        }),
         [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
@@ -868,12 +885,44 @@ pub fn update_exit(concluded: Result<(), ServeError>, update_ended: &AtomicBool)
 }
 
 
+/// Tells the watch thread that the channel answered; a thread that is gone is a warning.
+pub fn forward_healthy(sender: &std::sync::mpsc::Sender<()>) {
+    if sender.send(()).is_err() {
+        warn!("the update watch is gone, the heartbeat is not forwarded");
+    }
+}
+
+
+/// Forwards the first answered heartbeat to the watch thread (a std channel: the thread must not depend on this runtime's polling).
+pub fn spawn_relay(healthy: Arc<Notify>, sender: std::sync::mpsc::Sender<()>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        healthy.notified().await;
+        forward_healthy(&sender);
+    })
+}
+
+
+/// Starts the watch thread of an installed update (none when this image has no marker to confirm); a refused start is a named error.
+pub fn start_watch(stage: &Arc<StageEnv>, spool: &Path, spawn: SpawnFn, receiver: Receiver<()>) -> Result<(), ServeError> {
+    let (stage_owned, spool_owned) = (Arc::clone(stage), spool.to_path_buf());
+    watched_marker(stage)
+        .map(|(held, marker)| {
+            agent_channel::blocking::started(spawn(
+                WATCH_THREAD,
+                Box::new(move || watch_job(stage_owned, spool_owned, held, marker, receiver)),
+            ))
+            .map_err(|source| ServeError::Blocking { site: WATCH_THREAD, source })
+        })
+        .unwrap_or(Ok(()))
+}
+
+
 /// The ping, status, isolate, kill, change-policy and update calls a session routes.
 pub const SESSION_CALLS: usize = 6;
 
 
 /// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
-pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify) -> Executors<'a> {
+pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify, healthy: &'a Notify) -> Executors<'a> {
     let [ping, status, isolate, kill, change_policy, update] = calls;
     Executors {
         ping: Some(ping),
@@ -883,6 +932,7 @@ pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart:
         change_policy: Some(change_policy),
         update: Some(update),
         restart: Some(restart),
+        healthy: Some(healthy),
         version: AGENT_WINDOWS_VERSION,
         ..Executors::default()
     }
@@ -908,6 +958,7 @@ pub async fn start_with_isolation(
         held_lock,
     )?);
     let restart = Arc::new(Notify::new());
+    let healthy = Arc::new(Notify::new());
     let mut env = admin_env(&started, state_dir, spool, judge, Arc::clone(&restart));
     env.isolation.isolate = calls.0;
     env.isolation.listing = calls.1;
@@ -917,6 +968,9 @@ pub async fn start_with_isolation(
     state_at_start(&env.isolation, &started.audit).await;
     info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
+    let (health_sender, health_receiver) = std::sync::mpsc::channel::<()>();
+    start_watch(&env.update, spool, calls.3, health_receiver)?;
+    let relay = spawn_relay(Arc::clone(&healthy), health_sender);
     let stopping = Arc::clone(&env.policy.stop);
     let worker_flag = Arc::clone(&stopping);
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
@@ -951,6 +1005,7 @@ pub async fn start_with_isolation(
                 update.as_ref(),
             ],
             restart.as_ref(),
+            healthy.as_ref(),
         );
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
     };
@@ -964,14 +1019,16 @@ pub async fn start_with_isolation(
         .await;
         conclude(ended, worker, &stopping, stop_sender, hooks).await
     };
-    update_exit(tokio::join!(guarded, admin).0, &update_ended)
+    let concluded = tokio::join!(guarded, admin).0;
+    relay.abort();
+    update_exit(concluded, &update_ended)
 }
 
 
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } | Mode::ConsentPrompt { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -1011,5 +1068,6 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
         Mode::Service { .. } => crate::service::run_service_mode(),
         Mode::Install { release_keys } => crate::install::run_install_mode(release_keys.as_deref()),
         Mode::Isolation { action, state_dir, spool } => crate::release::run_isolation_mode(action, &state_dir, &spool),
+        Mode::ConsentPrompt { requester, minutes } => crate::desktop_consent::run_helper_mode(&requester, &minutes),
     }
 }
