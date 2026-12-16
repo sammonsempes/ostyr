@@ -28,3 +28,9 @@ pub type GoodPair = Result<(Der, Der, Pinned), TestFailure>;
 
 
 pub type OptionalChain = Result<(Option<SignerChain>, Pinned), TestFailure>;
+
+
+pub const V4_OCTETS: usize = 4;
+
+
+pub type Octets = [u8; V4_OCTETS];
