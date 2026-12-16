@@ -18,3 +18,7 @@
 0018-default-login-only.patch .
 0019-no-telegram-egress.patch .
 0020-keep-peer-id.patch .
+0021-no-cm.patch .
+0022-no-tray.patch .
+0023-service-read-only.patch .
+0024-no-config-push.patch .

@@ -273,7 +273,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 12 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch 0019-no-telegram-egress.patch 0020-keep-peer-id.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 16 | tr '\n' ' ')" == "0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch 0017-handoff-reader.patch 0018-default-login-only.patch 0019-no-telegram-egress.patch 0020-keep-peer-id.patch 0021-no-cm.patch 0022-no-tray.patch 0023-service-read-only.patch 0024-no-config-push.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -542,7 +542,7 @@ telegram_patch_table() {
         '+    let _ = (text, bot);' \
         '+    bail!("the Telegram 2FA message is not sent")' \
         '+    let _ = bot_token;' \
-        '+    let resp: String = bail!("the Telegram bot is not reachable");'
+        '+    bail!("the Telegram bot is not reachable")'
 }
 telegram_patch_ok() {
     local row
@@ -600,6 +600,104 @@ keep_id_patch_mutants() {
     ! keep_id_patch_ok "$scratch/keep-mutant.patch"
 }
 report keep_id_patch_mutants
+NO_CM_PATCH="$ENDPOINT_DIR/patches/0021-no-cm.patch"
+no_cm_patch_table() {
+    printf '%s\n' \
+        '+        drop(self.start_cm_ipc_para.take());'
+}
+no_cm_patch_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(no_cm_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    for row in "${rows[@]}"; do
+        [[ "$(grep -cxF -- "$row" "$1")" -eq 1 ]] || return 1
+    done
+    grep -qF -- 'start_ipc(p.rx_to_cm, p.tx_from_cm)' <(grep '^-' "$1") && grep -qF -- '"--tray"' <(grep '^-' "$1") &&
+        ! grep -qE '^\+[^+].*(start_ipc|run_me|run_as_user|spawn|connect|send|--cm)' "$1"
+}
+report no_cm_patch_ok "$NO_CM_PATCH"
+no_cm_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(no_cm_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vxF -- "$row" "$NO_CM_PATCH" >"$scratch/no-cm-mutant.patch"
+        ! no_cm_patch_ok "$scratch/no-cm-mutant.patch" || return 1
+    done
+    { cat "$NO_CM_PATCH"; echo '+        tokio::spawn(start_ipc(rx, tx));'; } >"$scratch/no-cm-mutant.patch"
+    ! no_cm_patch_ok "$scratch/no-cm-mutant.patch"
+}
+report no_cm_patch_mutants
+NO_TRAY_PATCH="$ENDPOINT_DIR/patches/0022-no-tray.patch"
+no_tray_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -cxF -- '                 hbb_common::allow_err!(crate::platform::check_autostart_config());' "$1")" -eq 1 ]] || return 1
+    grep -qF -- 'run_me(vec!["--tray"])' <(grep '^-' "$1") && grep -qF -- '.arg("-f")' <(grep '^-' "$1") && ! grep -q '^+[^+]' "$1"
+}
+report no_tray_patch_ok "$NO_TRAY_PATCH"
+no_tray_patch_mutants() {
+    grep -vxF -- '-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));' "$NO_TRAY_PATCH" >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch" || return 1
+    grep -vxF -- '-                    .arg("-f")' "$NO_TRAY_PATCH" >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch" || return 1
+    { cat "$NO_TRAY_PATCH"; echo '+                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));'; } >"$scratch/no-tray-mutant.patch"
+    ! no_tray_patch_ok "$scratch/no-tray-mutant.patch"
+}
+report no_tray_patch_mutants
+SERVICE_READ_ONLY_PATCH="$ENDPOINT_DIR/patches/0023-service-read-only.patch"
+service_read_only_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -cxF -- '-                                        if matches!(&data, Data::SyncConfig(_)) {' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -cxF -- '+                                        if matches!(&data, Data::SyncConfig(None)) {' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -c 'throttled_log!(std::time::Duration::from_secs(5), warn, "refused a write on the _service channel");' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -c '^+[^+]' "$1")" -eq 2 ]]
+}
+report service_read_only_patch_ok "$SERVICE_READ_ONLY_PATCH"
+service_read_only_patch_mutants() {
+    sed 's/Data::SyncConfig(None)) {/Data::SyncConfig(_)) {/' "$SERVICE_READ_ONLY_PATCH" >"$scratch/service-mutant.patch"
+    ! service_read_only_patch_ok "$scratch/service-mutant.patch" || return 1
+    grep -v 'throttled_log!' "$SERVICE_READ_ONLY_PATCH" >"$scratch/service-mutant.patch"
+    ! service_read_only_patch_ok "$scratch/service-mutant.patch" || return 1
+    { cat "$SERVICE_READ_ONLY_PATCH"; echo '+                                            handle(data, &mut stream).await;'; } >"$scratch/service-mutant.patch"
+    ! service_read_only_patch_ok "$scratch/service-mutant.patch"
+}
+report service_read_only_patch_mutants
+NO_PUSH_PATCH="$ENDPOINT_DIR/patches/0024-no-config-push.patch"
+no_push_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -cxF -- '+                    let should_sync = false;' "$1")" -eq 1 ]] || return 1
+    [[ "$(grep -c '^+[^+]' "$1")" -eq 1 ]] && [[ "$(grep -c '^-[^-]' "$1")" -eq 1 ]] &&
+        grep -qF -- '-                    let should_sync = cfg != cfg0 || (is_root_config_empty && !cfg.0.is_empty());' "$1"
+}
+report no_push_patch_ok "$NO_PUSH_PATCH"
+no_push_patch_mutants() {
+    sed 's/let should_sync = false;/let should_sync = cfg != cfg0;/' "$NO_PUSH_PATCH" >"$scratch/push-mutant.patch"
+    ! no_push_patch_ok "$scratch/push-mutant.patch" || return 1
+    { cat "$NO_PUSH_PATCH"; echo '+                    let should_sync = true;'; } >"$scratch/push-mutant.patch"
+    ! no_push_patch_ok "$scratch/push-mutant.patch"
+}
+report no_push_patch_mutants
+root_cli_management_files() {
+    git -C "$REPO_DIR" ls-files -- deploy lab/images crates/agent-linux/src crates/agent-windows/src crates/remote-desktop/src |
+        grep -vE '^deploy/rd-endpoint/(tests|patches)/|\.md$|/tests?/' | sed "s|^|$REPO_DIR/|"
+}
+root_cli_management_refused() {
+    local -a files
+    mapfile -t files < <(root_cli_management_files)
+    [[ "${#files[@]}" -gt 0 ]] || return 1
+    ! grep -nE 'rustdesk[^|;&]*[[:space:]]--(option|password|set-id|config|set-unlock-pin)( |$|")|"--(option|password|set-id|set-unlock-pin)"' -- "${files[@]}" "$@"
+}
+report root_cli_management_refused
+root_cli_management_mutants() {
+    printf '%s\n' 'sudo rustdesk --option relay-server x' >"$scratch/planted-cli.sh"
+    ! root_cli_management_refused "$scratch/planted-cli.sh" || return 1
+    printf '%s\n' 'Command::new("rustdesk").args(["--set-id", "x"])' >"$scratch/planted-cli.rs"
+    ! root_cli_management_refused "$scratch/planted-cli.rs" || return 1
+    printf '%s\n' 'ExecStart=/usr/bin/rustdesk --password abc' >"$scratch/planted-cli.service"
+    ! root_cli_management_refused "$scratch/planted-cli.service"
+}
+report root_cli_management_mutants
 VM_SCRIPT="$REPO_DIR/lab/rd-build-vm.sh"
 apt_timers_masked() {
     grep -qF -- 'sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service' "$1" &&

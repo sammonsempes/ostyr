@@ -1,0 +1,20 @@
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -663,15 +663,10 @@
+                                     // uinput IPC paths while still minimizing exposed message surface here.
+                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                     if postfix == crate::POSTFIX_SERVICE {
+-                                        if matches!(&data, Data::SyncConfig(_)) {
++                                        if matches!(&data, Data::SyncConfig(None)) {
+                                             handle(data, &mut stream).await;
+                                         } else {
+-                                            log::warn!(
+-                                                "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
+-                                                postfix,
+-                                                std::mem::discriminant(&data),
+-                                                stream.peer_uid()
+-                                            );
++                                            hbb_common::throttled_log!(std::time::Duration::from_secs(5), warn, "refused a write on the _service channel");
+                                             // Close the connection to avoid keeping a protected channel
+                                             // alive while repeatedly receiving invalid traffic.
+                                             break;
