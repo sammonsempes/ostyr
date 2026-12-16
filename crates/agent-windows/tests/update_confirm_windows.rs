@@ -85,7 +85,7 @@ fn the_real_calls_count_two_starts_then_roll_back_the_third_by_two_renames_in_a_
         "an entry exists at the scratch directory, run on a scratch machine"
     );
     let scratch = Scratch;
-    fs::create_dir_all(SCRATCH)?;
+    create_protected_directory(Path::new(SCRATCH))?;
     let program = Path::new(SCRATCH).join("program");
     let update = Path::new(SCRATCH).join("state").join("update");
     create_protected_directory(&program)?;
