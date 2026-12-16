@@ -1,8 +1,9 @@
 use crate::types::TestResult;
 use sys_windows::code_dialog::{
-    answer_from_result, build_template, check_code, check_deadline, check_text, command_result, typed_result, CANCEL_STYLE, CLASS_BUTTON, CLASS_EDIT,
-    CLASS_STATIC, CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT, ID_OK, ID_TEXT, ITEM_COUNT,
-    MAX_TEXT_UNITS, MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, RESULT_TIMEOUT, TEXT_STYLE, TIMER_ID,
+    answer_from_result, answer_result, build_template, check_code, check_deadline, check_text, command_result, typed_result, CANCEL_STYLE,
+    CLASS_BUTTON, CLASS_EDIT, CLASS_STATIC, CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT,
+    ID_OK, ID_TEXT, ITEM_COUNT, MAX_TEXT_UNITS, MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, RESULT_TIMEOUT,
+    TEXT_STYLE, TIMER_ID,
 };
 use sys_windows::consent_plan::CONSENT_WAIT_SECONDS;
 use sys_windows::types::{Answer, CodeDialogError};
@@ -431,5 +432,35 @@ fn a_timeout_result_is_never_a_grant_for_any_expected_code() -> TestResult {
         assert_eq!(answer_from_result(RESULT_TIMEOUT, check_code(code)?), Answer::Timeout);
     }
     assert_ne!(TIMER_ID, 0);
+    Ok(())
+}
+
+
+#[test]
+fn an_answer_after_the_timer_arm_ran_never_replaces_the_timeout() -> TestResult {
+    assert_eq!(answer_result(false, RESULT_DIGITS_BASE), None);
+    assert_eq!(answer_result(false, RESULT_CANCEL), None);
+    assert_eq!(answer_result(true, RESULT_DIGITS_BASE), Some(RESULT_DIGITS_BASE));
+    assert_eq!(answer_result(true, RESULT_CANCEL), Some(RESULT_CANCEL));
+    Ok(())
+}
+
+
+#[test]
+fn no_public_function_of_the_crate_takes_a_window_handle_or_a_raw_pointer() -> TestResult {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        let path = entry?.path();
+        for line in std::fs::read_to_string(&path)?.lines() {
+            let signature = line.trim_start();
+            let public = signature.starts_with("pub fn ") || signature.starts_with("pub extern") || signature.starts_with("pub unsafe");
+            let raw = ["HWND", "*mut", "*const", "HANDLE", "LPARAM"].iter().any(|word| signature.contains(word));
+            if public && raw {
+                offenders.push(format!("{}: {signature}", path.display()));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "{offenders:?}");
     Ok(())
 }

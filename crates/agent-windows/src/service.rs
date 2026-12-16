@@ -237,7 +237,7 @@ pub struct Prepared {
 pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared, ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Service { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Console { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Console { .. } | Mode::Install { .. } | Mode::Isolation { .. } | Mode::ConsentPrompt { .. } => Err(ServeError::Usage),
     }?;
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;

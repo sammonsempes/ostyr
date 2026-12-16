@@ -35,6 +35,8 @@ mod probes;
 mod process_judge;
 #[cfg(windows)]
 mod process_native;
+#[cfg(windows)]
+mod random;
 mod range_workers;
 mod ranges;
 #[cfg(windows)]
