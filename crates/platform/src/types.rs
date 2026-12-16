@@ -97,3 +97,22 @@ pub type StoreCommandFn = Arc<
 
 /// The audit parameters the approval gate adds to the `command.issue` record.
 pub type GateNote = Vec<(&'static str, String)>;
+
+
+#[cfg(unix)]
+pub type SessionFuture = Pin<Box<dyn Future<Output = Result<(), siem_ingest::error::NatsError>> + Send>>;
+
+
+/// One subscription session of the claim responder; injected so a test scripts how each session ends.
+#[cfg(unix)]
+pub type SessionFn = fn(Arc<remote_desktop::claim_model::ClaimContext>, Arc<crate::commands_nats::NatsSettings>) -> SessionFuture;
+
+
+/// The wait for the audit log to open; injected so a test holds it.
+#[cfg(unix)]
+pub type OpenFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+
+/// Spawns the claim responder; injected so a test sees when it is called.
+#[cfg(unix)]
+pub type SpawnFn = fn(Arc<remote_desktop::claim_model::ClaimContext>, Arc<crate::commands_nats::Publisher>) -> crate::desktop_claim::ClaimTask;

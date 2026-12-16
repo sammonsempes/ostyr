@@ -2,6 +2,8 @@ mod access_routes;
 #[cfg(unix)]
 mod binary;
 #[cfg(unix)]
+mod claim_wire;
+#[cfg(unix)]
 mod command_approval;
 #[cfg(unix)]
 mod command_outcomes;
@@ -19,6 +21,8 @@ mod commands_site;
 mod commands_unit;
 #[cfg(unix)]
 mod cost;
+#[cfg(unix)]
+mod desktop_claim;
 #[cfg(unix)]
 mod events;
 mod fifo;

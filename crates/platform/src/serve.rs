@@ -6,6 +6,8 @@ use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::cost::{cost_files_of, open_cost};
+#[cfg(unix)]
+use crate::desktop_claim::start_claims_when_open;
 use crate::error::RuntimeError;
 use crate::events::{events_file_of, open_events};
 use crate::intel::{intel_files_of, open_intel};
@@ -134,6 +136,12 @@ pub fn serve_with(arguments: &[String], build: RuntimeFn) -> Result<(), Box<dyn 
 
 
 pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    run_on(arguments, new_listener()).await
+}
+
+
+/// The service on a listener the caller holds, so a driver that links the platform in process can reach its state.
+pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<(), Box<dyn Error>> {
     let module_file = arguments.first().ok_or(USAGE)?;
     let loaded = load_module(Path::new(module_file))?;
     let modules = modules_of(&loaded.settings)?;
@@ -157,7 +165,6 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let (dispatch, log) = reloadable_dispatch(BoxMakeWriter::new(stdout), DEFAULT_LOG_LEVEL);
     tracing::dispatcher::set_global_default(dispatch)?;
     tracing_log::LogTracer::builder().ignore_crate(LOG_IGNORED_CRATE).init()?;
-    let listener = new_listener();
     let (opened, pg_file) = open_pg_engine_from(Path::new(module_file), &loaded, listener.clone(), ACTOR)?;
     let engine = Arc::new(opened);
     let _watch = watch_files(Arc::clone(&engine), &[PathBuf::from(module_file), pg_file], RELOAD_DEBOUNCE)?;
@@ -284,6 +291,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             keep_live(&runtime.peers, &files.peers)?,
             keep_live(&runtime.policy, &files.policy)?,
             keep_live(&runtime.agents, &files.agents)?,
+            keep_live(&runtime.claims.revocation_engine, &files.claims.revocations)?,
         )),
         _ => None,
     };
@@ -313,10 +321,20 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         report_legacy_macs(&held.client, held.deadline, &tenant_scope(&tenant)?).await;
     }
     drop(held);
+    let semaphores = module_semaphores(&modules);
+    #[cfg(unix)]
+    let _claims = remote_desktop
+        .as_ref()
+        .zip(
+            semaphores
+                .iter()
+                .find_map(|(module, cap_permits)| (*module == Module::RemoteDesktop).then_some(cap_permits)),
+        )
+        .map(|(runtime, permits)| start_claims_when_open(runtime, &engine, permits, listener.clone()));
     let (router, access, documents) = module_parts(
         &modules,
         &engine,
-        &module_semaphores(&modules),
+        &semaphores,
         Runtimes {
             weights: weights.as_ref(),
             page: page.as_ref(),
