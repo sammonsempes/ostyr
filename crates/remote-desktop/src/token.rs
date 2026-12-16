@@ -1,9 +1,10 @@
 use crate::claims::{check_claims, check_expectation, check_issuable};
 use crate::codec::{decode_exact, signing_message};
 use crate::error::{IssueError, TokenError, VerifierError};
+use crate::gate_model::MAX_SESSION_SECONDS;
 use crate::model::{
-    Envelope, LegacyClaims, RelayClaims, RelayKey, RelayKeys, ReplaySet, Role, Verifier, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS,
-    MAX_LIVE_TOKENS_CEILING, MAX_TOKEN_BYTES,
+    Envelope, LegacyClaims, PreSessionClaims, RelayClaims, RelayKey, RelayKeys, ReplaySet, Role, Verifier, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS,
+    MAX_LIVE_TOKENS_CEILING, MAX_TOKEN_BYTES, SESSION_SKEW_SECONDS,
 };
 use crate::replay::{accept_nonce, observe_clock};
 use crate::types::SignerFn;
@@ -103,6 +104,10 @@ pub fn check_times(claims: &RelayClaims, now: u64) -> Result<(), TokenError> {
         Err(TokenError::InvalidLifetime)
     } else if claims.expires_at - claims.not_before > MAX_LIFETIME_SECONDS {
         Err(TokenError::LifetimeTooLong)
+    } else if claims.session_until <= claims.not_before {
+        Err(TokenError::InvalidSessionEnd)
+    } else if claims.session_until - claims.not_before > MAX_SESSION_SECONDS + SESSION_SKEW_SECONDS {
+        Err(TokenError::SessionEndTooLong)
     } else if now >= claims.expires_at {
         Err(TokenError::Expired)
     } else if claims.not_before > now.saturating_add(CLOCK_SKEW_SECONDS) {
@@ -122,12 +127,15 @@ pub fn check_role(claims: &RelayClaims, expected_role: Role) -> Result<(), Token
 }
 
 
-/// A layout without role and conn_type is named, never defaulted.
+/// A layout without role and conn_type, or without session_until, is named, never defaulted.
 pub fn decode_claims(bytes: &[u8]) -> Result<RelayClaims, TokenError> {
-    decode_exact::<RelayClaims>(bytes).map_err(|refusal| match decode_exact::<LegacyClaims>(bytes) {
-        Ok(_) => TokenError::MissingRole,
-        Err(_) => TokenError::Malformed(refusal),
-    })
+    decode_exact::<RelayClaims>(bytes).map_err(
+        |refusal| match (decode_exact::<LegacyClaims>(bytes), decode_exact::<PreSessionClaims>(bytes)) {
+            (Ok(_), _) => TokenError::MissingRole,
+            (Err(_), Ok(_)) => TokenError::MissingSessionEnd,
+            (Err(_), Err(_)) => TokenError::Malformed(refusal),
+        },
+    )
 }
 
 

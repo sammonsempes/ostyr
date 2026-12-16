@@ -139,6 +139,7 @@ fn token(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<String, Box
         viewer_subject: if role == Role::Viewer { "alice".to_owned() } else { String::new() },
         not_before: now,
         expires_at: now + LIFETIME_SECONDS,
+        session_until: now + LIFETIME_SECONDS,
         nonce: [nonce; NONCE_LENGTH],
     };
     Ok(issue_token(&memory_signer(signing_key(RELAY_SEED)), &value)?)
@@ -724,6 +725,7 @@ async fn a_removed_pending_half_whose_task_is_gone_is_only_logged_and_a_quiet_pu
         viewer_subject: "alice".to_owned(),
         not_before: now,
         expires_at: now + LIFETIME_SECONDS,
+        session_until: now + LIFETIME_SECONDS,
         nonce: [1; NONCE_LENGTH],
     };
     refuse_half(

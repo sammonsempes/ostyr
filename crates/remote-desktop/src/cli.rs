@@ -1,7 +1,7 @@
 use crate::error::{CliError, TokenError};
 use crate::model::{
-    IssueRequest, Line, RelayClaims, Role, Verifier, GROUP_OTHER_MASK, MAX_SEED_FILE_BYTES, MAX_TOKEN_BYTES, PUBLIC_FILE_MODE, SEED_FILE_MODE,
-    SESSION_ID_LENGTH,
+    IssueRequest, Line, RelayClaims, Role, SessionSpan, Verifier, GROUP_OTHER_MASK, MAX_SEED_FILE_BYTES, MAX_TOKEN_BYTES, PUBLIC_FILE_MODE,
+    SEED_FILE_MODE, SESSION_ID_LENGTH,
 };
 use crate::pair::issue_pair;
 use crate::sign::{memory_signer, new_identifiers};
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 pub const ISSUE_USAGE: &str = "issue <seed-file> <claims-json>";
 
 
-pub const PAIR_USAGE: &str = "pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id>";
+pub const PAIR_USAGE: &str = "pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id> <session-seconds>";
 
 
 /// A token, a carriage return and a line feed, plus one byte to tell an oversize line from a full one.
@@ -193,6 +193,7 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
                 not_before: now,
                 expires_at: now.saturating_add(request.lifetime_seconds),
                 nonce,
+                session_until: now.saturating_add(request.session_seconds),
             };
             let token = issue_token(&memory_signer(read_signing_key(Path::new(seed_file))?), &claims)?;
             writeln!(out, "{token}")?;
@@ -206,9 +207,21 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
 /// Writes `session <hex>`, `viewer <token>` and `device <token>` of one freshly issued pair, nothing when any part fails.
 pub fn write_pair<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &mut Output) -> Result<(), CliError> {
     match args {
-        [seed_file, key_id, tenant, subject, peer] => {
+        [seed_file, key_id, tenant, subject, peer, session_seconds] => {
             let signer = memory_signer(read_signing_key(Path::new(seed_file))?);
-            let pair = issue_pair(&signer, key_id, fill, now, tenant, subject, peer)?;
+            let seconds: u64 = session_seconds.parse()?;
+            let pair = issue_pair(
+                &signer,
+                key_id,
+                fill,
+                SessionSpan {
+                    now,
+                    session_seconds: seconds,
+                },
+                tenant,
+                subject,
+                peer,
+            )?;
             let (viewer, device) = (&pair.viewer_token, &pair.device_token);
             let text = format!("session {}\nviewer {viewer}\ndevice {device}\n", HEXLOWER.encode(&pair.session_id));
             out.write_all(text.as_bytes())?;

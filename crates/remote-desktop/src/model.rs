@@ -29,6 +29,10 @@ pub const DEFAULT_LIVE_TOKENS: usize = 10_000;
 pub const MAX_LIVE_TOKENS_CEILING: usize = 100_000;
 
 
+/// Slack the register adds to a session end (`LIVE_SKEW_SECONDS`), allowed again between `not_before` and `session_until`.
+pub const SESSION_SKEW_SECONDS: u64 = 5;
+
+
 pub const MAX_PRUNE_PER_CALL: usize = 64;
 
 
@@ -127,6 +131,31 @@ pub struct RelayClaims {
     pub not_before: u64,
     pub expires_at: u64,
     pub nonce: Nonce,
+    pub session_until: u64,
+}
+
+
+/// When a pair is issued and how long its session may last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSpan {
+    pub now: u64,
+    pub session_seconds: u64,
+}
+
+
+/// The claims layout before `session_until` existed; decoded only to name a token that carries no session end.
+#[derive(Debug, Deserialize)]
+pub struct PreSessionClaims {
+    pub key_id: String,
+    pub role: Role,
+    pub conn_type: ConnType,
+    pub tenant: String,
+    pub session_id: [u8; SESSION_ID_LENGTH],
+    pub device_peer_id: String,
+    pub viewer_subject: String,
+    pub not_before: u64,
+    pub expires_at: u64,
+    pub nonce: Nonce,
 }
 
 
@@ -145,6 +174,7 @@ pub struct IssueRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     pub lifetime_seconds: u64,
+    pub session_seconds: u64,
 }
 
 
@@ -285,6 +315,7 @@ pub struct DeviceTarget<'a> {
     pub scope: &'a str,
     pub session_id: SessionId,
     pub peer: &'a str,
+    pub session_until: u64,
 }
 
 

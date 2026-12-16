@@ -1,6 +1,6 @@
 use crate::claims::{check_peer, check_subject};
 use crate::error::PairError;
-use crate::model::{ConnType, IssuedPair, RelayClaims, Role, ISSUE_LIFETIME_SECONDS, PAIR_IDENTIFIER_COUNT, SESSION_ID_LENGTH};
+use crate::model::{ConnType, IssuedPair, RelayClaims, Role, SessionSpan, ISSUE_LIFETIME_SECONDS, PAIR_IDENTIFIER_COUNT, SESSION_ID_LENGTH};
 use crate::token::issue_token;
 use crate::types::{FillFn, Nonce, SessionId, SignerFn};
 use core_pg::scope::tenant_scope;
@@ -27,7 +27,7 @@ pub fn check_pair_inputs(scope: &str, subject: &str, peer: &str) -> Result<(), P
 }
 
 
-pub fn pair_claims(key_id: &str, half: &HalfSpec, now: u64, scope: &str, peer: &str) -> RelayClaims {
+pub fn pair_claims(key_id: &str, half: &HalfSpec, now: u64, session_until: u64, scope: &str, peer: &str) -> RelayClaims {
     RelayClaims {
         key_id: key_id.to_owned(),
         role: half.role,
@@ -39,16 +39,27 @@ pub fn pair_claims(key_id: &str, half: &HalfSpec, now: u64, scope: &str, peer: &
         not_before: now,
         expires_at: now.saturating_add(ISSUE_LIFETIME_SECONDS),
         nonce: half.nonce,
+        session_until,
     }
 }
 
 
 /// Signs one viewer token and one device token of one session, or nothing: the viewer token is dropped when the device token fails.
-pub fn issue_pair(signer: &SignerFn, key_id: &str, fill: FillFn, now: u64, scope: &str, subject: &str, peer: &str) -> Result<IssuedPair, PairError> {
+pub fn issue_pair(
+    signer: &SignerFn,
+    key_id: &str,
+    fill: FillFn,
+    span: SessionSpan,
+    scope: &str,
+    subject: &str,
+    peer: &str,
+) -> Result<IssuedPair, PairError> {
     check_pair_inputs(scope, subject, peer)?;
     let mut random = [[0; SESSION_ID_LENGTH]; PAIR_IDENTIFIER_COUNT];
     fill(random.as_flattened_mut())?;
     let [session_id, viewer_nonce, device_nonce] = random;
+    let SessionSpan { now, session_seconds } = span;
+    let session_until = now.saturating_add(session_seconds);
     if viewer_nonce == device_nonce {
         Err(PairError::SameNonce)
     } else {
@@ -61,6 +72,7 @@ pub fn issue_pair(signer: &SignerFn, key_id: &str, fill: FillFn, now: u64, scope
                 subject,
             },
             now,
+            session_until,
             scope,
             peer,
         );
@@ -73,6 +85,7 @@ pub fn issue_pair(signer: &SignerFn, key_id: &str, fill: FillFn, now: u64, scope
                 subject: "",
             },
             now,
+            session_until,
             scope,
             peer,
         );

@@ -174,6 +174,7 @@ async fn an_expired_token_is_refused_before_any_slot_is_taken() -> TestResult {
     let expired = RelayClaims {
         not_before: NOW - TWO as u64 * crate::common::LIFETIME,
         expires_at: NOW - crate::common::LIFETIME,
+        session_until: NOW - crate::common::LIFETIME,
         ..claims(1)
     };
     let (task, _far) = drive(&rig, request_with(&expired, "uuid-expired")?, VIEWER_IP).await?;

@@ -162,6 +162,43 @@ fn a_token_without_a_role_is_refused_by_name() -> TestResult {
 }
 
 
+#[derive(Serialize)]
+struct PreSessionClaims {
+    key_id: String,
+    role: Role,
+    conn_type: ConnType,
+    tenant: String,
+    session_id: [u8; SESSION_ID_LENGTH],
+    device_peer_id: String,
+    viewer_subject: String,
+    not_before: u64,
+    expires_at: u64,
+    nonce: [u8; NONCE_LENGTH],
+}
+
+
+#[test]
+fn a_token_without_a_session_end_is_refused_by_name_never_defaulted() -> TestResult {
+    let base = claims(1);
+    let old = PreSessionClaims {
+        key_id: base.key_id,
+        role: base.role,
+        conn_type: base.conn_type,
+        tenant: base.tenant,
+        session_id: base.session_id,
+        device_peer_id: base.device_peer_id,
+        viewer_subject: base.viewer_subject,
+        not_before: base.not_before,
+        expires_at: base.expires_at,
+        nonce: base.nonce,
+    };
+    let refused = refusal(&sealed(postcard::to_stdvec(&old)?)?, Role::Viewer)?;
+    assert!(matches!(refused, TokenError::MissingSessionEnd));
+    assert_eq!(refused.to_string(), "token carries no session end");
+    Ok(())
+}
+
+
 #[test]
 fn a_role_changed_outside_the_signature_is_a_bad_signature() -> TestResult {
     let token = token_for(&claims(1))?;

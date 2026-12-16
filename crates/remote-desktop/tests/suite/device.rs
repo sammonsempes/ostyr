@@ -57,6 +57,7 @@ fn target<'a>(scope: &'a str, peer: &'a str) -> DeviceTarget<'a> {
         scope,
         session_id: SESSION,
         peer,
+        session_until: NOW + ISSUE_LIFETIME_SECONDS,
     }
 }
 

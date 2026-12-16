@@ -322,7 +322,11 @@ pub fn claim(fake: &Fake, tenant: &str, params: &[Param]) -> Result<Vec<Row>, St
                 record.state = StoredState::Refused;
                 record.refusal = Some(RefusalReason::ConsentMissing);
             }
-            vec![vec![Cell::Text(state_word(record.state).to_owned()), Cell::Text(record.asset.clone())]]
+            vec![vec![
+                Cell::Text(state_word(record.state).to_owned()),
+                Cell::Text(record.asset.clone()),
+                Cell::Int(record.live_until),
+            ]]
         }
         None => Vec::new(),
     })

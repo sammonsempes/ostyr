@@ -5,9 +5,10 @@ use crate::claim_model::{
 };
 use crate::credentials::{prune, put, wipe_at};
 use crate::device::issue_device_token;
-use crate::model::DeviceTarget;
-use crate::register::{consent_word, state_of, text_col, LIVE_SKEW_SECONDS};
-use crate::register_model::{ConsentWord, StoredState};
+use crate::gate_model::MAX_SESSION_SECONDS;
+use crate::model::{DeviceTarget, SESSION_SKEW_SECONDS};
+use crate::register::{consent_word, int_col, state_of, text_col, LIVE_SKEW_SECONDS};
+use crate::register_model::{ConsentWord, RegisterError, StoredState};
 use crate::types::SessionId;
 use agent_command::action::valid_desktop_session_id;
 use agent_command::desktop_claim::{grant_context, parse_claim, seal_grant, sign_reply, Consent, Grant, ReplyFields};
@@ -45,6 +46,9 @@ pub const COL_STATE: usize = 0;
 pub const COL_ASSET: usize = 1;
 
 
+pub const COL_LIVE_UNTIL: usize = 2;
+
+
 /// One statement is one transaction: the compare-and-set to `issued` or `refused`; `$2` session, `$3` consent, `$4` now, `$5` skew, `$6` agent.
 pub const CLAIM_SQL: &str = "UPDATE remote_desktop_sessions SET \
     state = CASE WHEN consent_rule = 'not_required' OR $3::text = 'accepted' THEN 'issued' ELSE 'refused' END, \
@@ -53,7 +57,7 @@ pub const CLAIM_SQL: &str = "UPDATE remote_desktop_sessions SET \
     issued_at = CASE WHEN consent_rule = 'not_required' OR $3::text = 'accepted' THEN $4::bigint END, \
     live_until = CASE WHEN consent_rule = 'not_required' OR $3::text = 'accepted' THEN $4::bigint + max_seconds + $5::bigint ELSE live_until END \
     WHERE tenant = $1 AND session_id = $2 AND agent_id = $6 AND state = 'requested' AND live_until > $4::bigint \
-    RETURNING state, asset";
+    RETURNING state, asset, live_until";
 
 
 pub fn claim_context(parts: ClaimParts) -> ClaimContext {
@@ -169,6 +173,19 @@ pub fn record_refusal(ctx: &ClaimContext, subject: &Subject, payload: &[u8], ref
 }
 
 
+/// The committed session end: after `now` and at most the longest session plus the register skew past it, else the session is lost.
+pub fn session_end_of(live_until: i64, now: u64) -> Result<u64, Refusal> {
+    let bad = || RegisterError::BadRow { column: "live_until" };
+    let ended = u64::try_from(live_until).map_err(|_negative| bad())?;
+    let latest = now.saturating_add(MAX_SESSION_SECONDS).saturating_add(SESSION_SKEW_SECONDS);
+    if ended > now && ended <= latest {
+        Ok(ended)
+    } else {
+        Err(Refusal::Register(bad()))
+    }
+}
+
+
 /// The compare-and-set statement and the reading of its answer; no row back means no requested row of this tenant and agent.
 pub async fn claim_statement<Executor, Pending>(exec: &mut Executor, scope: &TenantScope, request: &ClaimRequest<'_>) -> Result<Claimed, Refusal>
 where
@@ -187,6 +204,7 @@ where
     match state_of(&text_col(row, COL_STATE, "state")?)? {
         StoredState::Issued => Ok(Claimed {
             asset: text_col(row, COL_ASSET, "asset")?,
+            live_until: session_end_of(int_col(row, COL_LIVE_UNTIL, "live_until")?, request.now)?,
         }),
         StoredState::Refused => Err(Refusal::Consent),
         StoredState::Requested | StoredState::Closed => Err(Refusal::NotClaimable),
@@ -222,6 +240,7 @@ pub fn issue_reply(ctx: &ClaimContext, checked: &Checked, claimed: &Claimed, now
         scope: tenant,
         session_id: session_bytes(session_id)?,
         peer: &peer.peer,
+        session_until: claimed.live_until,
     };
     let issued = issue_device_token(&*ctx.relay_signer, &ctx.relay_key_id, ctx.relay_window, ctx.fill, now, &target)?;
     let grant = Grant {

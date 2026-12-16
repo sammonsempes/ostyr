@@ -6,7 +6,10 @@ use crate::common::{
 };
 use data_encoding::BASE64URL_NOPAD;
 use remote_desktop::error::{CodecError, IssueError, TokenError, VerifierError};
-use remote_desktop::model::{Envelope, Role, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS, MAX_LIVE_TOKENS_CEILING, MAX_SUBJECT_BYTES, MAX_TOKEN_BYTES};
+use remote_desktop::gate_model::MAX_SESSION_SECONDS;
+use remote_desktop::model::{
+    Envelope, Role, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS, MAX_LIVE_TOKENS_CEILING, MAX_SUBJECT_BYTES, MAX_TOKEN_BYTES, SESSION_SKEW_SECONDS,
+};
 use remote_desktop::sign::memory_signer;
 use remote_desktop::token::{check_token, issue_token, open_verifier, seal, signed_claims, verify_token};
 
@@ -29,6 +32,44 @@ fn refusal_of(change: ClaimsChange, now: u64) -> Result<String, Box<dyn std::err
 
 fn seal_claims(claims_bytes: Vec<u8>, seed: u8) -> Result<String, Box<dyn std::error::Error>> {
     Ok(seal(&memory_signer(signing_key(seed)), KEY_ID, claims_bytes)?)
+}
+
+
+#[test]
+fn the_session_end_must_follow_the_start_and_stay_within_the_longest_session() -> TestResult {
+    let setup = setup()?;
+    let longest = MAX_SESSION_SECONDS + SESSION_SKEW_SECONDS;
+    let mut at_start = claims(1);
+    at_start.session_until = at_start.not_before;
+    let mut before = claims(1);
+    before.session_until = before.not_before - 1;
+    let mut over = claims(1);
+    over.session_until = over.not_before + longest + 1;
+    let mut edge = claims(1);
+    edge.session_until = edge.not_before + longest;
+    let mut far = claims(1);
+    far.session_until = u64::MAX;
+    assert_eq!(
+        refusal_at(&setup, &token_unchecked(&at_start)?, NOW)?,
+        "token session ends at or before its start"
+    );
+    assert_eq!(
+        refusal_at(&setup, &token_unchecked(&before)?, NOW)?,
+        "token session ends at or before its start"
+    );
+    assert_eq!(
+        refusal_at(&setup, &token_unchecked(&over)?, NOW)?,
+        "token session is longer than the maximum"
+    );
+    assert_eq!(
+        refusal_at(&setup, &token_unchecked(&far)?, NOW)?,
+        "token session is longer than the maximum"
+    );
+    assert_eq!(
+        verify_token(&setup.verifier, &token_unchecked(&edge)?, Role::Viewer, PEER, TENANT, NOW)?,
+        edge
+    );
+    Ok(())
 }
 
 

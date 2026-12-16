@@ -100,6 +100,7 @@ fn extreme_times_are_refused_without_overflow() -> TestResult {
     let mut far = claims(THIRD_NONCE);
     far.not_before = u64::MAX - 1;
     far.expires_at = u64::MAX;
+    far.session_until = u64::MAX;
     assert_eq!(
         verify_token(
             &wide.verifier,

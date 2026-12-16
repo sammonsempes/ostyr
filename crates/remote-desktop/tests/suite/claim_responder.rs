@@ -1,6 +1,6 @@
 use crate::claim_support::{
     audit_entries, build_claim, claim_for, issue_leaf, make_authority, new_env, parts, put_row, spec_for, state_of_row, Built, Env, Leaf, AGENT,
-    ASSET, OTHER_AGENT, REPLY_SEED, SESSION_ONE, SESSION_TWO, SESSION_UNKNOWN, TENANT,
+    ASSET, OTHER_AGENT, REPLY_SEED, ROW_SECONDS, SESSION_ONE, SESSION_TWO, SESSION_UNKNOWN, TENANT,
 };
 use crate::common::types::{Failure, TestResult};
 use crate::common::{signing_key, NOW};
@@ -17,9 +17,11 @@ use remote_desktop::claim_model::{
 };
 use remote_desktop::claim_responder::{
     claim_consent, claim_context, claim_entry, claim_loop, claim_row, count_refusal, issue_reply, refusal_count, refusal_word, serve_claim,
-    session_bytes,
+    session_bytes, session_end_of,
 };
 use remote_desktop::credentials::{put, stored_count, take_once, wipe_at};
+use remote_desktop::gate_model::MAX_SESSION_SECONDS;
+use remote_desktop::model::{Envelope, RelayClaims, SESSION_SKEW_SECONDS};
 use remote_desktop::register_model::{ConsentRule, ConsentWord, StoredState};
 use remote_shell::store_model::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -154,6 +156,46 @@ async fn a_valid_claim_gets_a_reply_the_agent_opens_and_the_store_holds_the_same
     assert_eq!(entries.first().map(|entry| entry.outcome), Some(Outcome::Success));
     assert!(!all_outputs(&world)?.contains(&*grant.password));
     assert!(!all_outputs(&world)?.contains(&*grant.device_token));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_device_token_ends_the_session_at_the_committed_row_not_at_a_caller_value() -> TestResult {
+    let world = world()?;
+    let built = claim_of(&world, SESSION_ONE)?;
+    serve_claim(&world.ctx, SUBJECT, &built.payload).await.ok_or("no reply")?;
+    let pair = take_once(&world.credentials, TENANT, SESSION_ONE).ok_or("no pair")?;
+    let envelope: Envelope = postcard::from_bytes(&data_encoding::BASE64URL_NOPAD.decode(pair.grant.device_token.as_bytes())?)?;
+    let signed: RelayClaims = postcard::from_bytes(&envelope.claims)?;
+    let committed = {
+        let rows = world.env.fake.rows.lock().map_err(|_poisoned| "poisoned")?;
+        rows.iter()
+            .find(|stored| stored.record.session_id == SESSION_ONE)
+            .map(|stored| stored.record.live_until)
+    };
+    let expected = u64::try_from(committed.ok_or("no row")?)?;
+    assert_eq!(signed.session_until, expected);
+    assert_eq!(expected, NOW + u64::try_from(ROW_SECONDS)? + SESSION_SKEW_SECONDS);
+    assert!(signed.session_until > signed.expires_at);
+    Ok(())
+}
+
+
+#[test]
+fn a_committed_session_end_outside_its_window_loses_the_session() -> TestResult {
+    let latest = NOW + MAX_SESSION_SECONDS + SESSION_SKEW_SECONDS;
+    assert_eq!(session_end_of(i64::try_from(NOW + 1)?, NOW)?, NOW + 1);
+    assert_eq!(session_end_of(i64::try_from(latest)?, NOW)?, latest);
+    [i64::try_from(NOW)?, i64::try_from(latest + 1)?, -1, 0, i64::MAX]
+        .iter()
+        .try_for_each(|value| {
+            let refused = session_end_of(*value, NOW).err().ok_or("accepted")?;
+            assert!(matches!(refused, Refusal::Register(_)));
+            assert_eq!(refusal_word(&refused), "register");
+            assert_eq!(refused.to_string(), "the register refused the statement");
+            Ok::<(), Failure>(())
+        })?;
     Ok(())
 }
 

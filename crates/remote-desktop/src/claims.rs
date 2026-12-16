@@ -1,6 +1,8 @@
 use crate::error::{ClaimError, IssueError, TokenError};
+use crate::gate_model::MAX_SESSION_SECONDS;
 use crate::model::{
     RelayClaims, Role, MAX_CUSTOM_PEER_BYTES, MAX_KEY_ID_BYTES, MAX_LIFETIME_SECONDS, MAX_PEER_ID_DIGITS, MAX_SUBJECT_BYTES, MIN_CUSTOM_PEER_BYTES,
+    SESSION_SKEW_SECONDS,
 };
 use core_pg::scope::tenant_scope;
 
@@ -90,6 +92,10 @@ pub fn check_issuable(claims: &RelayClaims) -> Result<(), IssueError> {
         Err(IssueError::InvalidLifetime)
     } else if claims.expires_at - claims.not_before > MAX_LIFETIME_SECONDS {
         Err(IssueError::LifetimeTooLong)
+    } else if claims.session_until <= claims.not_before {
+        Err(IssueError::InvalidSessionEnd)
+    } else if claims.session_until - claims.not_before > MAX_SESSION_SECONDS + SESSION_SKEW_SECONDS {
+        Err(IssueError::SessionEndTooLong)
     } else {
         Ok(check_claims(claims)?)
     }
