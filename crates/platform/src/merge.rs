@@ -110,7 +110,25 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 31] = [
+pub const SETTING_AGENT_CA_FILE: &str = "remote_desktop.agent_ca_file";
+
+
+pub const SETTING_REVOCATION_FILE: &str = "remote_desktop.revocation_file";
+
+
+pub const SETTING_RELAY_SEED_FILE: &str = "remote_desktop.relay_seed_file";
+
+
+pub const SETTING_RELAY_KEY_ID: &str = "remote_desktop.relay_key_id";
+
+
+pub const SETTING_RELAY_KEYS_FILE: &str = "remote_desktop.relay_keys_file";
+
+
+pub const SETTING_MAX_CLAIMS: &str = "remote_desktop.max_claims_in_flight";
+
+
+pub const BASE_START_ONLY: [&str; 37] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -142,6 +160,12 @@ pub const BASE_START_ONLY: [&str; 31] = [
     SETTING_AGENTS_FILE,
     SETTING_DESKTOP_SEED_FILE,
     SETTING_DESKTOP_KEY_ID,
+    SETTING_AGENT_CA_FILE,
+    SETTING_REVOCATION_FILE,
+    SETTING_RELAY_SEED_FILE,
+    SETTING_RELAY_KEY_ID,
+    SETTING_RELAY_KEYS_FILE,
+    SETTING_MAX_CLAIMS,
 ];
 
 

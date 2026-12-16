@@ -6,6 +6,7 @@ use crate::command_approval::{policy_loader, policy_state};
 use crate::commands::{
     audit_after_hook, audit_record, counter_for, issued_parameters, now_seconds, publisher_of, Caller, CommandsRuntime, ACTION_ISSUE,
 };
+use crate::desktop_claim::{claim_files_of, open_claim_setup, ClaimFiles, ClaimSetup};
 use crate::error::PlatformError;
 use crate::model::Module;
 use crate::traces::context_of;
@@ -23,7 +24,8 @@ use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::SettingsMap;
 use core_pg::settings::PgSettings;
 use remote_desktop::api::{append_open, rd_access, rd_document, rd_router};
-use remote_desktop::api_model::DesktopBackend;
+use remote_desktop::api_credentials::{rd_credentials_access, rd_credentials_document, rd_credentials_router};
+use remote_desktop::api_model::{CredentialsBackend, DesktopBackend};
 use remote_desktop::peer_map::{open_peer_engine, resolve_peer, PeerMap};
 use remote_desktop::types::SharedStore;
 use remote_shell::agent_map::{open_agent_engine, resolve_agent, AgentMap};
@@ -68,6 +70,7 @@ pub struct DesktopFiles {
     pub agents: PathBuf,
     pub seed: PathBuf,
     pub key_id: String,
+    pub claims: ClaimFiles,
 }
 
 
@@ -80,6 +83,7 @@ pub struct DesktopRuntime {
     pub pair: Arc<ArcSwap<Pair>>,
     pub commands: CommandsRuntime,
     pub listener: SharedListener,
+    pub claims: ClaimSetup,
 }
 
 
@@ -110,6 +114,7 @@ pub fn remote_desktop_files_of(settings: &SettingsMap, modules: &[Module]) -> Re
             agents: PathBuf::from(value_of(SETTING_AGENTS_FILE)?),
             seed: PathBuf::from(value_of(SETTING_DESKTOP_SEED_FILE)?),
             key_id: value_of(SETTING_DESKTOP_KEY_ID)?.clone(),
+            claims: claim_files_of(settings)?,
         }))
     } else {
         Ok(None)
@@ -150,6 +155,7 @@ pub fn open_remote_desktop(
         pair: Arc::new(ArcSwap::from_pointee(pair)),
         commands: commands.clone(),
         listener: listener.clone(),
+        claims: open_claim_setup(&files.claims, tenant, module, listener)?,
     })
 }
 
@@ -266,16 +272,31 @@ pub fn desktop_backend(runtime: &DesktopRuntime, engine: &Arc<ReloadEngine<PgSet
 }
 
 
+/// What the credentials route calls: the module's store lease, the one credential store and read counts of the responder, the live peer map.
+pub fn credentials_backend(runtime: &DesktopRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> CredentialsBackend {
+    let peers = Arc::clone(&runtime.peers);
+    CredentialsBackend {
+        store: store_fn(engine, permits),
+        credentials: Arc::clone(&runtime.claims.credentials),
+        reads: Arc::clone(&runtime.claims.reads),
+        peer_of: Arc::new(move |tenant, asset| resolve_peer(&current_config(&peers), tenant, asset).map(|entry| entry.peer)),
+        append: append_open,
+    }
+}
+
+
 pub fn remote_desktop_mounted(runtime: &DesktopRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> Router<SharedState> {
-    rd_router(desktop_backend(runtime, engine, permits))
+    rd_router(desktop_backend(runtime, engine, permits)).merge(rd_credentials_router(credentials_backend(runtime, engine, permits)))
 }
 
 
 pub fn remote_desktop_access() -> AccessTable {
-    rd_access()
+    rd_access().into_iter().chain(rd_credentials_access()).collect()
 }
 
 
 pub fn remote_desktop_document() -> OpenApiDocument {
-    rd_document()
+    let mut document = rd_document();
+    document.merge(rd_credentials_document());
+    document
 }
