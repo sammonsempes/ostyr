@@ -165,6 +165,7 @@ pub fn claims(nonce: u8) -> RelayClaims {
         viewer_subject: "alice".to_owned(),
         not_before: NOW,
         expires_at: NOW + LIFETIME,
+        session_until: NOW + LIFETIME,
         nonce: [nonce; NONCE_LENGTH],
     }
 }

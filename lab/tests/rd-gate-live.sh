@@ -12,6 +12,7 @@ readonly PEER=123456789
 readonly KEY_ID=relay-1
 readonly VALIDITY_SECONDS=100000
 readonly TOKEN_SECONDS=100
+readonly SESSION_SECONDS=600
 readonly GATE_PORT=21117
 readonly INTERNAL_PORTS=(21127 21129)
 readonly CONNECT_TIMEOUT=3
@@ -50,7 +51,7 @@ check() {
 issue() {
     local role="$1" session="$2" subject=""
     [[ "$role" == viewer ]] && subject='"viewer_subject":"alice",'
-    "$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"$TENANT\",\"device_peer_id\":\"$PEER\",\"role\":\"$role\",$subject\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS}"
+    "$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"$TENANT\",\"device_peer_id\":\"$PEER\",\"role\":\"$role\",$subject\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS,\"session_seconds\":$SESSION_SECONDS}"
 }
 
 session_id() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }

@@ -62,6 +62,12 @@ pub enum TokenError {
     BadExpectation,
     #[error("token has no role")]
     MissingRole,
+    #[error("token carries no session end")]
+    MissingSessionEnd,
+    #[error("token session ends at or before its start")]
+    InvalidSessionEnd,
+    #[error("token session is longer than the maximum")]
+    SessionEndTooLong,
     #[error("token is for another role")]
     WrongRole,
     #[error("token is for another device")]
@@ -89,6 +95,10 @@ pub enum IssueError {
     InvalidLifetime,
     #[error("the token lifetime would be longer than the maximum")]
     LifetimeTooLong,
+    #[error("the token session would end at or before its start")]
+    InvalidSessionEnd,
+    #[error("the token session would be longer than the maximum")]
+    SessionEndTooLong,
 }
 
 
@@ -138,6 +148,8 @@ pub enum CliError {
     Seed,
     #[error("session id must be 16 bytes (32 hexadecimal characters)")]
     SessionLength,
+    #[error("session seconds must be a number: {0}")]
+    SessionSeconds(#[from] std::num::ParseIntError),
     #[error("invalid claims: {0}")]
     Request(#[from] serde_json::Error),
     #[error(transparent)]

@@ -140,6 +140,7 @@ pub struct ClaimRequest<'values> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claimed {
     pub asset: String,
+    pub live_until: u64,
 }
 
 

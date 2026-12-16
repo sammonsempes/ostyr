@@ -2,7 +2,8 @@ use crate::common::types::TestResult;
 use crate::common::{claims, setup, signing_key, token_for, KEY_ID, NOW, PEER, RELAY_SEED, SECOND_NONCE, TENANT};
 use remote_desktop::claims::{check_claims, check_expectation, check_issuable, check_key_id, check_peer, check_subject};
 use remote_desktop::error::{ClaimError, IssueError, TokenError};
-use remote_desktop::model::{Role, MAX_KEY_ID_BYTES, MAX_LIFETIME_SECONDS, MAX_PEER_ID_DIGITS, MAX_SUBJECT_BYTES};
+use remote_desktop::gate_model::MAX_SESSION_SECONDS;
+use remote_desktop::model::{Role, MAX_KEY_ID_BYTES, MAX_LIFETIME_SECONDS, MAX_PEER_ID_DIGITS, MAX_SUBJECT_BYTES, SESSION_SKEW_SECONDS};
 use remote_desktop::sign::memory_signer;
 use remote_desktop::token::{issue_token, seal, verify_token};
 
@@ -71,6 +72,26 @@ fn each_claim_is_checked_and_the_error_names_the_claim_only() -> TestResult {
     let refused = check_claims(&key).err().ok_or("accepted")?;
     assert!(matches!(refused, ClaimError::KeyId));
     assert_eq!(refused.to_string(), "the key id claim is invalid");
+    Ok(())
+}
+
+
+#[test]
+fn issue_refuses_a_session_end_the_verifier_would_refuse() -> TestResult {
+    let signer = memory_signer(signing_key(RELAY_SEED));
+    let longest = MAX_SESSION_SECONDS + SESSION_SKEW_SECONDS;
+    let mut empty = claims(1);
+    empty.session_until = empty.not_before;
+    assert!(matches!(issue_token(&signer, &empty), Err(IssueError::InvalidSessionEnd)));
+    let mut long = claims(1);
+    long.session_until = long.not_before + longest + 1;
+    let refused = issue_token(&signer, &long).err().ok_or("accepted")?;
+    assert!(matches!(refused, IssueError::SessionEndTooLong));
+    assert_eq!(refused.to_string(), "the token session would be longer than the maximum");
+    let mut edge = claims(1);
+    edge.session_until = edge.not_before + longest;
+    assert!(issue_token(&signer, &edge).is_ok());
+    assert!(check_issuable(&edge).is_ok());
     Ok(())
 }
 

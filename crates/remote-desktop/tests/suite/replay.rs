@@ -98,6 +98,7 @@ fn the_verifier_counts_live_tokens_and_full_refusals_with_an_injected_clock() ->
     let mut fresh = claims(SMALL_CAP as u8);
     fresh.not_before = later;
     fresh.expires_at = later + LIFETIME;
+    fresh.session_until = later + LIFETIME;
     verify_token(&setup.verifier, &token_for(&fresh)?, Role::Viewer, PEER, TENANT, later)?;
     assert_eq!(live_tokens(&setup.verifier), 1);
     Ok(())

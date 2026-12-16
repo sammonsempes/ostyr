@@ -71,6 +71,9 @@ impl Read for ServesThenFails {
 const MODE_BITS: u32 = 0o777;
 
 
+const SESSION_SECONDS: u64 = 300;
+
+
 const OWNER_ONLY: u32 = 0o600;
 
 
@@ -142,7 +145,7 @@ fn run(input: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
 
 
 fn json(lifetime: u64, subject: &str) -> String {
-    format!("{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"viewer\",\"viewer_subject\":\"{subject}\",\"lifetime_seconds\":{lifetime}}}")
+    format!("{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"viewer\",\"viewer_subject\":\"{subject}\",\"lifetime_seconds\":{lifetime},\"session_seconds\":{SESSION_SECONDS}}}")
 }
 
 
@@ -683,7 +686,7 @@ fn the_cli_issues_a_device_token_that_only_a_device_session_accepts() -> TestRes
     let dir = tempfile::tempdir()?;
     let seed = seed_file(&dir, "seed", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
     let device_json = format!(
-        "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"device\",\"lifetime_seconds\":{LIFETIME}}}"
+        "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"device\",\"lifetime_seconds\":{LIFETIME},\"session_seconds\":{SESSION_SECONDS}}}"
     );
     let mut out = Vec::new();
     write_issued(&[&seed, &device_json], NOW, os_random, &mut out)?;
@@ -729,7 +732,7 @@ fn a_given_session_id_is_signed_into_both_tokens_and_a_bad_one_is_refused() -> T
     let session = "0a".repeat(remote_desktop::model::SESSION_ID_LENGTH);
     let request = |role: &str, extra: &str| {
         format!(
-            "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"{role}\",{extra}\"session_id\":\"{session}\",\"lifetime_seconds\":{LIFETIME}}}"
+            "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"{role}\",{extra}\"session_id\":\"{session}\",\"lifetime_seconds\":{LIFETIME},\"session_seconds\":{SESSION_SECONDS}}}"
         )
     };
     let setup = setup()?;
@@ -763,7 +766,7 @@ fn pair_prints_a_session_and_two_tokens_that_verify() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = seed_file(&dir, "pair", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
     let mut out = Vec::new();
-    remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut out)?;
+    remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, "300"], NOW, os_random, &mut out)?;
     let text = String::from_utf8(out)?;
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), TOKEN_KINDS + 1);
@@ -775,8 +778,10 @@ fn pair_prints_a_session_and_two_tokens_that_verify() -> TestResult {
     let setup = setup()?;
     let viewer = tokens.get(1).ok_or("no viewer")?;
     let device = tokens.get(TOKEN_KINDS).ok_or("no device")?;
-    remote_desktop::token::verify_token(&setup.verifier, viewer, Role::Viewer, PEER, TENANT, NOW)?;
-    remote_desktop::token::verify_token(&setup.verifier, device, Role::Device, PEER, TENANT, NOW)?;
+    let viewer_claims = remote_desktop::token::verify_token(&setup.verifier, viewer, Role::Viewer, PEER, TENANT, NOW)?;
+    let device_claims = remote_desktop::token::verify_token(&setup.verifier, device, Role::Device, PEER, TENANT, NOW)?;
+    assert_eq!(viewer_claims.session_until, NOW + SESSION_SECONDS);
+    assert_eq!(device_claims.session_until, NOW + SESSION_SECONDS);
     Ok(())
 }
 
@@ -792,11 +797,21 @@ fn pair_refuses_bad_usage_a_bad_subject_and_a_bad_seed_without_output() -> TestR
         Err(CliError::Usage(_))
     ));
     assert!(matches!(
-        remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "-x", PEER], NOW, os_random, &mut out),
+        remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "-x", PEER, "300"], NOW, os_random, &mut out),
         Err(CliError::Pair(_))
     ));
-    assert!(remote_desktop::cli::write_pair(&["/nonexistent-seed", "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut out).is_err());
+    assert!(matches!(
+        remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, "soon"], NOW, os_random, &mut out),
+        Err(CliError::SessionSeconds(_))
+    ));
+    ["0", "28806", "18446744073709551615"].iter().try_for_each(|seconds| {
+        let refused = remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, seconds], NOW, os_random, &mut out);
+        assert!(matches!(refused, Err(CliError::Pair(_))), "{seconds}");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
     assert!(out.is_empty());
-    assert!(remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut FailingWriter).is_err());
+    assert!(remote_desktop::cli::write_pair(&["/nonexistent-seed", "relay-1", TENANT, "alice", PEER, "300"], NOW, os_random, &mut out).is_err());
+    assert!(out.is_empty());
+    assert!(remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER, "300"], NOW, os_random, &mut FailingWriter).is_err());
     Ok(())
 }

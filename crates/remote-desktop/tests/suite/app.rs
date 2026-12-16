@@ -115,6 +115,7 @@ fn token_at(role: Role, session: u8, nonce: u8) -> Result<String, Box<dyn std::e
         nonce: [nonce; remote_desktop::model::NONCE_LENGTH],
         not_before: now,
         expires_at: now + LIFETIME_SECONDS,
+        session_until: now + LIFETIME_SECONDS,
         ..base
     };
     Ok(issue_token(&memory_signer(signing_key(RELAY_SEED)), &value)?)

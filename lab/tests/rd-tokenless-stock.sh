@@ -14,6 +14,7 @@ readonly FETCH_TIMEOUT=1500
 readonly READY_ATTEMPTS=30
 readonly UUID_ATTEMPTS=40
 readonly TOKEN_SECONDS=100
+readonly SESSION_SECONDS=600
 readonly HOLD_SECONDS=20
 readonly SETTLE_SECONDS=15
 readonly KEY_ID=relay-1
@@ -129,7 +130,7 @@ scenario() {
     done
     [[ -n "$uuid" ]] || { log "FAIL $label: no viewer uuid seen on the relay"; failures=$((failures + 1)); return 0; }
     session="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS}")"
+    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS,\"session_seconds\":$SESSION_SECONDS}")"
     sleep "$delay"
     vm relay "python3 /tmp/rd-gate-client.py $relay_address devicehalf $device_id $uuid $token $HOLD_SECONDS" >"$work/$label.out" 2>&1 || true
     sleep "$SETTLE_SECONDS"

@@ -54,6 +54,12 @@ check "not_required accepts missing" "issued host-1" "$(clm t-four claim 4 pc-4 
 reg t-five open 5 fay pc-5 required "$now" >/dev/null
 check "past the claim window" none "$(clm t-five claim 5 pc-5 accepted "$((now + 1000))")"
 
+echo "== RD6H-A: the RETURNING live_until is issued_at + max_seconds + 5 and is the stored one"
+reg t-seven open 7 gil pc-7 required "$now" >/dev/null
+check "returning live_until" "live_until $((now + 3600 + 5))" "$(clm t-seven ends 7 pc-7 accepted "$now")"
+check "stored live_until" "$((now + 3600 + 5))" "$(sql "SELECT live_until FROM remote_desktop_sessions WHERE tenant = 't-seven' AND session_id = '$(printf '%032x' 7)'")"
+check "stored issued_at" "$now" "$(sql "SELECT issued_at FROM remote_desktop_sessions WHERE tenant = 't-seven' AND session_id = '$(printf '%032x' 7)'")"
+
 echo "== the plan before any ANALYZE: 30000 rows of another tenant"
 sql "INSERT INTO remote_desktop_sessions (tenant, session_id, requester, asset, agent_id, state, consent_rule, consent, max_seconds, opened_at, live_until, issued_at, closed_at) SELECT 't-bulk', lpad(to_hex(g), 32, '0'), 'u' || g, 'a', 'agent' || g, 'closed', 'not_required', 'missing', 60, 1, 2, 1, 2 FROM generate_series(1, 30000) g"
 reg t-six open 6 erin pc-6 required "$now" >/dev/null

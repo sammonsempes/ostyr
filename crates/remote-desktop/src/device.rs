@@ -42,7 +42,12 @@ pub fn issue_device_token(
     now: u64,
     target: &DeviceTarget,
 ) -> Result<IssuedDevice, PairError> {
-    let DeviceTarget { scope, session_id, peer } = *target;
+    let DeviceTarget {
+        scope,
+        session_id,
+        peer,
+        session_until,
+    } = *target;
     check_device_inputs(scope, peer, key_id)?;
     check_window(window, now)?;
     let mut random = Zeroizing::new([[0; NONCE_LENGTH]; DEVICE_DRAW_PARTS]);
@@ -61,6 +66,7 @@ pub fn issue_device_token(
         not_before: now,
         expires_at: now.saturating_add(ISSUE_LIFETIME_SECONDS),
         nonce: *nonce,
+        session_until,
     };
     let device_token = issue_token(signer, &claims)?;
     Ok(IssuedDevice {

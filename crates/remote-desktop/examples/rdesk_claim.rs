@@ -1,4 +1,4 @@
-//! Usage: `rdesk_claim <pg.yaml> <tenant> claim <n> <agent> <accepted|missing> <now> | sql | parallel <n> <count> <agent> <now>`; the live proof of the claim statement.
+//! Usage: `rdesk_claim <pg.yaml> <tenant> claim|ends <n> <agent> <accepted|missing> <now> | sql | parallel <n> <count> <agent> <now>`; the live proof of the claim statement.
 use core_pg::connect::connect;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{parse_settings, PgSettings};
@@ -16,7 +16,8 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 
-const USAGE: &str = "usage: rdesk_claim <pg.yaml> <tenant> claim <n> <agent> <accepted|missing> <now> | sql | parallel <n> <count> <agent> <now>";
+const USAGE: &str =
+    "usage: rdesk_claim <pg.yaml> <tenant> claim|ends <n> <agent> <accepted|missing> <now> | sql | parallel <n> <count> <agent> <now>";
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -65,6 +66,21 @@ async fn scenario(settings_file: &Path, tenant: &str, command: &[String]) -> Res
                 agent,
             };
             writeln!(out, "{}", word_of(&claim_statement(&mut exec, &scope, &request).await))?;
+        }
+        [verb, number, agent, consent, now] if verb == "ends" => {
+            let client = connect(&settings).await?;
+            let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&client, DEADLINE, bound.clone(), statement);
+            let session = format!("{:032x}", number.parse::<u128>()?);
+            let request = ClaimRequest {
+                session_id: &session,
+                consent: consent_of(consent)?,
+                now: now.parse()?,
+                agent,
+            };
+            match claim_statement(&mut exec, &scope, &request).await {
+                Ok(claimed) => writeln!(out, "live_until {}", claimed.live_until)?,
+                Err(error) => writeln!(out, "{}", word_of(&Err(error)))?,
+            }
         }
         [verb, number, count, agent, now] if verb == "parallel" => {
             let session = format!("{:032x}", number.parse::<u128>()?);

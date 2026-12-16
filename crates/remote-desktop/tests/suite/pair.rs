@@ -1,7 +1,7 @@
 use crate::common::types::TestResult;
 use crate::common::{setup, signing_key, KEY_ID, NOW, PEER, RELAY_SEED, TENANT};
 use remote_desktop::error::{PairError, TokenError};
-use remote_desktop::model::{IssuedPair, Role, ISSUE_LIFETIME_SECONDS};
+use remote_desktop::model::{IssuedPair, Role, SessionSpan, ISSUE_LIFETIME_SECONDS};
 use remote_desktop::pair::issue_pair;
 use remote_desktop::sign::{memory_signer, os_random};
 use remote_desktop::token::verify_token;
@@ -9,6 +9,17 @@ use remote_desktop::types::{BoxError, SignerFn};
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+
+const SESSION_SECONDS: u64 = 300;
+
+
+fn span() -> SessionSpan {
+    SessionSpan {
+        now: NOW,
+        session_seconds: SESSION_SECONDS,
+    }
+}
 
 
 const SUBJECT: &str = "alice";
@@ -96,7 +107,7 @@ fn counting_signer(calls: Arc<AtomicUsize>, fail_from: usize) -> Box<SignerFn> {
 
 
 fn issue(subject: &str, tenant: &str, peer: &str) -> Result<IssuedPair, PairError> {
-    issue_pair(&memory_signer(signing_key(RELAY_SEED)), KEY_ID, os_random, NOW, tenant, subject, peer)
+    issue_pair(&memory_signer(signing_key(RELAY_SEED)), KEY_ID, os_random, span(), tenant, subject, peer)
 }
 
 
@@ -116,6 +127,8 @@ fn both_halves_share_one_session_and_verify_at_their_roles() -> TestResult {
     assert_ne!(viewer.nonce, device.nonce);
     assert_eq!(viewer.viewer_subject, SUBJECT);
     assert_eq!(device.viewer_subject, "");
+    assert_eq!(viewer.session_until, NOW + SESSION_SECONDS);
+    assert_eq!(device.session_until, NOW + SESSION_SECONDS);
     assert_eq!(viewer.not_before, NOW);
     assert_eq!(viewer.expires_at - viewer.not_before, ISSUE_LIFETIME_SECONDS);
     assert_eq!(device.expires_at, viewer.expires_at);
@@ -168,7 +181,7 @@ fn hostile_inputs_are_refused_by_name_and_nothing_is_signed() -> TestResult {
     cases.iter().try_for_each(|(tenant, subject, peer, expected)| -> TestResult {
         let calls = Arc::new(AtomicUsize::new(0));
         let signer = counting_signer(Arc::clone(&calls), usize::MAX);
-        let text = refusal_text(issue_pair(&signer, KEY_ID, os_random, NOW, tenant, subject, peer))?;
+        let text = refusal_text(issue_pair(&signer, KEY_ID, os_random, span(), tenant, subject, peer))?;
         assert_eq!(&text, expected);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         Ok(())
@@ -180,7 +193,7 @@ fn hostile_inputs_are_refused_by_name_and_nothing_is_signed() -> TestResult {
 fn a_bad_key_id_signs_nothing() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let signer = counting_signer(Arc::clone(&calls), usize::MAX);
-    let result = issue_pair(&signer, "-bad", os_random, NOW, TENANT, SUBJECT, PEER);
+    let result = issue_pair(&signer, "-bad", os_random, span(), TENANT, SUBJECT, PEER);
     assert!(matches!(result.err().ok_or("issued")?, PairError::Issue(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
@@ -192,7 +205,7 @@ fn a_signer_failing_on_either_call_returns_no_token() -> TestResult {
     let results = [0, 1].map(|fail_from| {
         let calls = Arc::new(AtomicUsize::new(0));
         let signer = counting_signer(Arc::clone(&calls), fail_from);
-        (issue_pair(&signer, KEY_ID, os_random, NOW, TENANT, SUBJECT, PEER), calls)
+        (issue_pair(&signer, KEY_ID, os_random, span(), TENANT, SUBJECT, PEER), calls)
     });
     results.into_iter().try_for_each(|(result, calls)| -> TestResult {
         let error = result.err().ok_or("a token was returned")?;
@@ -207,7 +220,7 @@ fn a_signer_failing_on_either_call_returns_no_token() -> TestResult {
 fn the_second_signer_failure_is_reported_after_the_first_signature() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let signer = counting_signer(Arc::clone(&calls), 1);
-    let result = issue_pair(&signer, KEY_ID, os_random, NOW, TENANT, SUBJECT, PEER);
+    let result = issue_pair(&signer, KEY_ID, os_random, span(), TENANT, SUBJECT, PEER);
     assert!(result.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), SIGNER_CALLS);
     Ok(())
@@ -218,7 +231,7 @@ fn the_second_signer_failure_is_reported_after_the_first_signature() -> TestResu
 fn equal_nonces_are_refused_before_any_signature() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let signer = counting_signer(Arc::clone(&calls), usize::MAX);
-    let result = issue_pair(&signer, KEY_ID, constant_fill, NOW, TENANT, SUBJECT, PEER);
+    let result = issue_pair(&signer, KEY_ID, constant_fill, span(), TENANT, SUBJECT, PEER);
     assert!(matches!(result.err().ok_or("issued")?, PairError::SameNonce));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
@@ -229,7 +242,7 @@ fn equal_nonces_are_refused_before_any_signature() -> TestResult {
 fn equal_nonces_with_a_different_session_are_refused_before_any_signature() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let signer = counting_signer(Arc::clone(&calls), usize::MAX);
-    let result = issue_pair(&signer, KEY_ID, equal_nonces_fill, NOW, TENANT, SUBJECT, PEER);
+    let result = issue_pair(&signer, KEY_ID, equal_nonces_fill, span(), TENANT, SUBJECT, PEER);
     assert!(matches!(result.err().ok_or("issued")?, PairError::SameNonce));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
@@ -242,7 +255,7 @@ fn a_session_equal_to_one_nonce_is_issued_when_the_nonces_differ() -> TestResult
     [session_equals_viewer_fill, session_equals_device_fill]
         .into_iter()
         .try_for_each(|fill| -> TestResult {
-            let pair = issue_pair(&signer, KEY_ID, fill, NOW, TENANT, SUBJECT, PEER)?;
+            let pair = issue_pair(&signer, KEY_ID, fill, span(), TENANT, SUBJECT, PEER)?;
             assert_ne!(pair.viewer_token, pair.device_token);
             Ok(())
         })
@@ -253,7 +266,7 @@ fn a_session_equal_to_one_nonce_is_issued_when_the_nonces_differ() -> TestResult
 fn a_failed_draw_is_refused_before_any_signature() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let signer = counting_signer(Arc::clone(&calls), usize::MAX);
-    let result = issue_pair(&signer, KEY_ID, failing_fill, NOW, TENANT, SUBJECT, PEER);
+    let result = issue_pair(&signer, KEY_ID, failing_fill, span(), TENANT, SUBJECT, PEER);
     assert!(matches!(result.err().ok_or("issued")?, PairError::Random(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
@@ -264,9 +277,9 @@ fn a_failed_draw_is_refused_before_any_signature() -> TestResult {
 fn no_error_text_carries_a_value_or_a_token() -> TestResult {
     let signer = counting_signer(Arc::new(AtomicUsize::new(0)), 1);
     let errors = [
-        issue_pair(&signer, KEY_ID, os_random, NOW, "-HOSTILE-TENANT", SUBJECT, PEER),
-        issue_pair(&signer, KEY_ID, os_random, NOW, TENANT, "-HOSTILE-SUBJECT", PEER),
-        issue_pair(&signer, KEY_ID, os_random, NOW, TENANT, SUBJECT, "HOSTILE-PEER-!"),
+        issue_pair(&signer, KEY_ID, os_random, span(), "-HOSTILE-TENANT", SUBJECT, PEER),
+        issue_pair(&signer, KEY_ID, os_random, span(), TENANT, "-HOSTILE-SUBJECT", PEER),
+        issue_pair(&signer, KEY_ID, os_random, span(), TENANT, SUBJECT, "HOSTILE-PEER-!"),
     ];
     errors.into_iter().try_for_each(|result| -> TestResult {
         let error = result.err().ok_or("issued")?;
@@ -281,7 +294,7 @@ fn no_error_text_carries_a_value_or_a_token() -> TestResult {
 #[test]
 fn the_session_and_both_nonces_come_from_one_buffer_split_in_order() -> TestResult {
     let signer = memory_signer(signing_key(RELAY_SEED));
-    let pair = issue_pair(&signer, KEY_ID, counting_fill, NOW, TENANT, SUBJECT, PEER)?;
+    let pair = issue_pair(&signer, KEY_ID, counting_fill, span(), TENANT, SUBJECT, PEER)?;
     let setup = setup()?;
     let viewer = verify_token(&setup.verifier, &pair.viewer_token, Role::Viewer, PEER, TENANT, NOW)?;
     let device = verify_token(&setup.verifier, &pair.device_token, Role::Device, PEER, TENANT, NOW)?;
