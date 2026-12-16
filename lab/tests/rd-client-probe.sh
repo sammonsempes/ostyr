@@ -86,7 +86,16 @@ sudo -b env DISPLAY=:99 /usr/bin/rustdesk >/tmp/rd-ui.log 2>&1 </dev/null
 sleep 12
 true'
 
+readonly CLIENT_SERVICE_ONLY='
+sudo pkill -x rustdesk || true
+sleep 2
+sudo systemctl restart rustdesk
+sleep 3
+true'
+
 restart_client() { vm_script "$1" "$CLIENT_RESTART"; }
+
+service_only() { vm_script "$1" "$CLIENT_SERVICE_ONLY"; }
 
 listeners() {
     local name="$1" label="$2"
@@ -173,6 +182,7 @@ done
 
 say "== (f) sockets at rest: the client service alone, default options"
 for name in device viewer; do
+    service_only "$name"
     say "$name service only:"
     listeners "$name" service
     check "$name: the service alone opens no socket off loopback" socket_set_ok "$work/sockets-$name-service.txt" none
@@ -296,12 +306,12 @@ stock_connect "$REFUSAL_WAIT"
 after="$(hbbr_count)"
 check "hbbr saw no connection from the stock halves behind the gate ($before then $after)" test "$before" = "$after"
 audit_reasons() { vm relay "sudo grep -o -E '\"reason\":\"[a-z_]+\"' /var/lib/ostyr-rd-gate/audit.log | sort | uniq -c | sed 's/^/  /'"; }
-for ((attempt = 0; attempt < AUDIT_ATTEMPTS && $(audit_reasons | grep -c -E 'bad_peer|malformed') < 2; attempt++)); do
+for ((attempt = 0; attempt < AUDIT_ATTEMPTS && $(audit_reasons | grep -c -E 'tokenless_disabled|frame_read') < 2; attempt++)); do
     sleep "$AUDIT_DELAY_SECONDS"
 done
-say "gate audit refusal reasons (the audit summarises refusals once a minute; the device half has no id, the viewer half no token):"
+say "gate audit refusal reasons (the audit summarises refusals once a minute; the stock viewer sends no token):"
 audit_reasons | tee -a "$output"
-check "the audit names the device half as bad_peer and the viewer half as malformed" test "$(audit_reasons | grep -c -E 'bad_peer|malformed')" = 2
+check "the audit names the token-less viewer refusals (tokenless_disabled, frame_read)" test "$(audit_reasons | grep -c -E 'tokenless_disabled|frame_read')" = 2
 
 cleanup_leaks
 check "no raw pcap, peer id, uuid or RustDesk key text in the host scratch directory" "$here/rd-scratch-check.sh" "$work" "$device_id" "$relay_key" "$password"

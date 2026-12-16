@@ -397,3 +397,15 @@ pub fn actions(rig: &Rig) -> Vec<String> {
         .map(|entry| entry.action.clone())
         .collect()
 }
+
+
+const FAR_SECONDS: u64 = 86_400;
+
+
+/// A deadline no test reaches: the pairs built by hand run until their own end.
+pub fn far_deadline() -> remote_desktop::gate_model::Deadline {
+    remote_desktop::gate_model::Deadline {
+        at: tokio::time::Instant::now() + std::time::Duration::from_secs(FAR_SECONDS),
+        end: remote_desktop::gate_model::End::Lifetime,
+    }
+}

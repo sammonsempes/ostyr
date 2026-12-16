@@ -504,6 +504,7 @@ fn pair_of(rig: &Rig) -> Result<Pair, Box<dyn std::error::Error>> {
     let (viewer, _viewer_far) = client();
     let (device, _device_far) = client();
     Ok(Pair {
+        deadline: crate::common::gate::far_deadline(),
         tokenless: false,
         viewer,
         device,

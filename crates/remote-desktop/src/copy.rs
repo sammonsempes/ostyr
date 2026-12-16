@@ -1,4 +1,4 @@
-use crate::gate_model::{End, Ended, Halves, Limits, BUFFER_BYTES};
+use crate::gate_model::{Deadline, End, Ended, Halves, Limits, BUFFER_BYTES};
 use crate::types::{BoxRead, BoxWrite};
 use futures_util::stream;
 use futures_util::{StreamExt, TryStreamExt};
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
-use tokio::time::{sleep, sleep_until, timeout, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 use tokio_util::io::ReaderStream;
 
 
@@ -87,13 +87,14 @@ pub async fn idle_expired(activity: Arc<Activity>, idle: Duration) -> Option<boo
 }
 
 
-/// Copies both sessions both ways until the first leg ends or fails, the idle the lifetime deadline passes or the session is cancelled; dropping the halves closes all four.
+/// Copies both sessions both ways until the first leg ends or fails, the idle limit or the deadline passes or the session is cancelled; dropping the halves closes all four.
 pub async fn run_copy(
     viewer: Halves,
     device: Halves,
     upstream_viewer: Halves,
     upstream_device: Halves,
     limits: &Limits,
+    deadline: Deadline,
     mut cancel: watch::Receiver<bool>,
 ) -> Ended {
     let activity = Arc::new(new_activity());
@@ -104,7 +105,7 @@ pub async fn run_copy(
         end = pump(device.read, upstream_device.write, Arc::clone(&activity), write) => end,
         end = pump(upstream_device.read, device.write, Arc::clone(&activity), write) => end,
         _ = idle_expired(Arc::clone(&activity), limits.idle) => End::Idle,
-        () = sleep(limits.lifetime) => End::Lifetime,
+        () = sleep_until(deadline.at) => deadline.end,
         _ = cancel.wait_for(|cancelled| *cancelled) => End::Cancelled,
     };
     Ended {

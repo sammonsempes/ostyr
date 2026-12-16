@@ -1,4 +1,5 @@
 use crate::error::{CliError, TokenError};
+use crate::gate_model::MAX_SESSION_SECONDS;
 use crate::model::{
     IssueRequest, Line, RelayClaims, Role, SessionSpan, Verifier, GROUP_OTHER_MASK, MAX_SEED_FILE_BYTES, MAX_TOKEN_BYTES, PUBLIC_FILE_MODE,
     SEED_FILE_MODE, SESSION_ID_LENGTH,
@@ -175,6 +176,26 @@ pub fn read_signing_key(path: &Path) -> Result<SigningKey, CliError> {
 }
 
 
+/// A session length in seconds: from 1 to `MAX_SESSION_SECONDS`.
+pub fn check_session_seconds(seconds: u64) -> Result<u64, CliError> {
+    if (1..=MAX_SESSION_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(CliError::SessionRange)
+    }
+}
+
+
+/// The command-line form of a session length: ASCII digits only (no sign), then the range check.
+pub fn parse_session_seconds(text: &str) -> Result<u64, CliError> {
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        check_session_seconds(text.parse()?)
+    } else {
+        Err(CliError::SessionRange)
+    }
+}
+
+
 /// Writes the token as one line; the session id and the nonce are random, the token starts now.
 pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &mut Output) -> Result<(), CliError> {
     match args {
@@ -193,7 +214,7 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
                 not_before: now,
                 expires_at: now.saturating_add(request.lifetime_seconds),
                 nonce,
-                session_until: now.saturating_add(request.session_seconds),
+                session_until: now.saturating_add(check_session_seconds(request.session_seconds)?),
             };
             let token = issue_token(&memory_signer(read_signing_key(Path::new(seed_file))?), &claims)?;
             writeln!(out, "{token}")?;
@@ -209,7 +230,7 @@ pub fn write_pair<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &mu
     match args {
         [seed_file, key_id, tenant, subject, peer, session_seconds] => {
             let signer = memory_signer(read_signing_key(Path::new(seed_file))?);
-            let seconds: u64 = session_seconds.parse()?;
+            let seconds = parse_session_seconds(session_seconds)?;
             let pair = issue_pair(
                 &signer,
                 key_id,
