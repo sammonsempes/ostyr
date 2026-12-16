@@ -398,20 +398,27 @@ fn a_service_whose_watch_thread_cannot_start_ends_with_a_named_error_before_runn
         cycles: idle_cycles,
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
-    let result = runtime.block_on(start_with_isolation(
-        &made.state,
-        &made.spool,
-        MANY_ROUNDS,
-        (empty_output, parked, accept_any_entries),
-        (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
-        (
-            applied_fake,
-            isolation::listed_isolated,
-            isolation::ranged,
-            refusing_the_watch,
-            plain_stage,
-        ),
-    ));
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start_with_isolation(
+                &made.state,
+                &made.spool,
+                MANY_ROUNDS,
+                (empty_output, parked, accept_any_entries),
+                (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
+                (
+                    applied_fake,
+                    isolation::listed_isolated,
+                    isolation::ranged,
+                    refusing_the_watch,
+                    plain_stage,
+                ),
+            ),
+        )
+        .await
+    };
+    let result = runtime.block_on(guarded).map_err(|_| "hang guard: the start did not end")?;
     assert!(matches!(result, Err(ServeError::Blocking { site: WATCH_THREAD, .. })), "{result:?}");
     assert!(made.state.join("update").join("pending").is_file());
     Ok(())

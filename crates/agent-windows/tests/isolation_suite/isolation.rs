@@ -510,13 +510,15 @@ async fn a_read_whose_thread_cannot_start_or_is_lost_fails_and_gives_its_claim_b
 
 
 #[test]
-fn the_command_keys_are_the_reload_keys_plus_filters() -> TestResult {
+fn the_command_keys_are_the_reload_keys_plus_filters_and_the_desktop_keys() -> TestResult {
     assert_eq!(
         COMMAND_DECLARED_KEYS.get(..RELOAD_DECLARED_KEYS.len()),
         Some(RELOAD_DECLARED_KEYS.as_slice())
     );
-    assert_eq!(COMMAND_DECLARED_KEYS.last(), Some(&"filters"));
-    assert_eq!(COMMAND_DECLARED_KEYS.len(), RELOAD_DECLARED_KEYS.len() + 1);
+    assert_eq!(
+        COMMAND_DECLARED_KEYS.get(RELOAD_DECLARED_KEYS.len()..),
+        Some(["filters", "requester", "session_id", "sid"].as_slice())
+    );
     Ok(())
 }
 
