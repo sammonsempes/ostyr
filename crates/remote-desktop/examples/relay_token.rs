@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 
-const USAGE: &str = "usage: relay_token keygen <seed-file> <public-file> (new files: seed mode 600, public mode 644) | issue <seed-file> <claims-json> | pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id> | verify <keys-file> <viewer|device> <peer> <tenant> [<agent-command-keys-file>]";
+const USAGE: &str = "usage: relay_token keygen <seed-file> <public-file> (new files: seed mode 600, public mode 644) | issue <seed-file> <claims-json> | pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id> <session-seconds> | verify <keys-file> <viewer|device> <peer> <tenant> [<agent-command-keys-file>]";
 
 
 fn now_seconds() -> u64 {

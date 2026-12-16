@@ -20,6 +20,7 @@ readonly DEVICE_UID=1000
 readonly HANDOFF_DIR="/run/user/$DEVICE_UID"
 readonly KEY_ID="relay-1"
 readonly TOKEN_SECONDS=60
+readonly SESSION_SECONDS=120
 readonly READY_ATTEMPTS=30
 readonly REGISTRATION_SECONDS=60
 readonly OBSERVE_SECONDS=12
@@ -248,7 +249,7 @@ setup_all() {
 issue_good() {
     session="$(random_hex)"
     password="$(random_hex)"
-    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS}")"
+    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS,\"session_seconds\":$SESSION_SECONDS}")"
     secrets+=("$session" "$token" "$password")
 }
 

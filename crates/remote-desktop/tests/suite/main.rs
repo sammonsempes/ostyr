@@ -34,5 +34,6 @@ mod register;
 mod register_fake;
 mod replay;
 mod roles;
+mod session_end;
 mod token;
 mod upstream;
