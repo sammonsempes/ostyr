@@ -22,6 +22,7 @@ mod osv;
 mod pg;
 mod priority;
 mod read_stop;
+mod release_gap;
 mod service;
 #[cfg(unix)]
 #[path = "../common/site.rs"]
