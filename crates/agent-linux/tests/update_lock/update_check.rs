@@ -101,6 +101,9 @@ impl Write for Failing {
 const FIFO_MODE: u32 = 0o600;
 
 
+const SHORT_BASE: &str = "/tmp";
+
+
 fn sha_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -119,7 +122,11 @@ fn marker(starts: u32, created: u64) -> PendingMarker {
 
 
 fn rig_without_marker(previous: Option<&[u8]>) -> Result<Rig, Box<dyn std::error::Error>> {
-    let dir = tempdir()?;
+    rig_without_marker_in(tempdir()?, previous)
+}
+
+
+fn rig_without_marker_in(dir: TempDir, previous: Option<&[u8]>) -> Result<Rig, Box<dyn std::error::Error>> {
     let root = dir.path().join("root");
     fs::create_dir_all(root.join("usr/local/bin"))?;
     fs::create_dir_all(root.join("usr/local/lib/ostyr"))?;
@@ -135,7 +142,20 @@ fn rig_without_marker(previous: Option<&[u8]>) -> Result<Rig, Box<dyn std::error
 
 
 fn rig(previous: Option<&[u8]>, starts: u32, created: u64) -> Result<Rig, Box<dyn std::error::Error>> {
-    let made = rig_without_marker(previous)?;
+    rig_marked(rig_without_marker(previous)?, starts, created)
+}
+
+
+fn short_rig(previous: Option<&[u8]>, starts: u32, created: u64) -> Result<Rig, Box<dyn std::error::Error>> {
+    rig_marked(
+        rig_without_marker_in(tempfile::Builder::new().tempdir_in(SHORT_BASE)?, previous)?,
+        starts,
+        created,
+    )
+}
+
+
+fn rig_marked(made: Rig, starts: u32, created: u64) -> Result<Rig, Box<dyn std::error::Error>> {
     fs::write(
         made.dir.path().join(UPDATE_DIR).join(PENDING_FILE),
         render_pending(&marker(starts, created)),
@@ -528,7 +548,7 @@ fn the_installed_executable_is_judged_by_name_in_its_trusted_directory() -> Test
     fs::remove_file(&fifo_path)?;
     rustix::fs::mknodat(rustix::fs::CWD, &fifo_path, rustix::fs::FileType::Fifo, Mode::from_raw_mode(FIFO_MODE), 0)?;
     assert_eq!(run(&fifo, CheckMode::Start, at(1), &hooks)?, CheckOutcome::Refused("install_failed"));
-    let socket = rig(Some(PREVIOUS), 0, CREATED)?;
+    let socket = short_rig(Some(PREVIOUS), 0, CREATED)?;
     let socket_path = socket.root.join("usr/local/bin").join(EXE_NAME);
     fs::remove_file(&socket_path)?;
     let _listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
