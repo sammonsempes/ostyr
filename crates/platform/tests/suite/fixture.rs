@@ -7,11 +7,13 @@ use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::model::{ApiConfig, Limits};
 use core_api::routes::build_router;
 use core_api::server::new_listener;
-use core_api::state::{build_state_from_files, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS};
+use core_api::state::{build_state_from_files, lock_auth, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS};
 use core_api::types::SharedState;
-use core_auth::model::Account;
+use core_auth::model::{Account, Session};
 use core_auth::password::hash_password;
 use core_auth::random::os_random;
+use core_auth::rbac::{builtin_catalog, permission_set};
+use core_auth::session::hash_token;
 use core_auth::store::update_store_file;
 use core_config::reload::{open_engine, ReloadContext};
 use platform::error::PlatformError;
@@ -26,6 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
@@ -60,6 +63,9 @@ pub const POLICIER: &str = "policier";
 pub const COMMANDER: &str = "commander";
 
 
+pub const APPROVER: &str = "approver";
+
+
 const OWNER_ONLY: u32 = 0o600;
 
 
@@ -90,6 +96,7 @@ pub const PG_TEXT: &str = "host: 127.0.0.1\nport: 1\ndatabase: ostyr\nuser: osty
 pub struct Fixture {
     pub _dir: TempDir,
     pub router: Router,
+    pub state: SharedState,
 }
 
 
@@ -138,23 +145,25 @@ pub fn config_in(dir: &TempDir) -> Result<ApiConfig, TestError> {
 
 
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
-    [READER, ANALYST, AUDITOR, RESPONDER, PINGER, COLLECTOR, UPDATER, POLICIER, COMMANDER]
-        .into_iter()
-        .try_for_each(|name| -> Result<(), TestError> {
-            let account = Account {
-                username: name.to_owned(),
-                password_hash: hash_password(PASSWORD, os_random)?,
-                roles: [name.to_owned()].into(),
-                totp: None,
-                sessions_valid_after: None,
-            };
-            update_store_file(&config.accounts_store, os_random, |accounts, _| {
-                accounts.insert(name.to_owned(), account);
-                Ok(())
-            })?
-            .saved?;
+    [
+        READER, ANALYST, AUDITOR, RESPONDER, PINGER, COLLECTOR, UPDATER, POLICIER, COMMANDER, APPROVER,
+    ]
+    .into_iter()
+    .try_for_each(|name| -> Result<(), TestError> {
+        let account = Account {
+            username: name.to_owned(),
+            password_hash: hash_password(PASSWORD, os_random)?,
+            roles: [name.to_owned()].into(),
+            totp: None,
+            sessions_valid_after: None,
+        };
+        update_store_file(&config.accounts_store, os_random, |accounts, _| {
+            accounts.insert(name.to_owned(), account);
             Ok(())
-        })
+        })?
+        .saved?;
+        Ok(())
+    })
 }
 
 
@@ -279,8 +288,19 @@ pub fn empty_permits(modules: &str) -> Result<Permits, TestError> {
 pub fn fixture_with_permits(modules: &str, permits: &Permits) -> Result<Fixture, TestError> {
     let (dir, config, (extra, access, documents)) = prepared(modules, permits)?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
-    let router = build_router(state, extra);
-    Ok(Fixture { _dir: dir, router })
+    let router = build_router(state.clone(), extra);
+    Ok(Fixture { _dir: dir, router, state })
+}
+
+
+pub fn fixture_with_approver(modules: &str, permissions: &[&str], permits: &Permits) -> Result<Fixture, TestError> {
+    let (dir, config, (extra, access, documents)) = prepared(modules, permits)?;
+    let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
+    let mut catalog = builtin_catalog();
+    catalog.insert(APPROVER.to_owned(), permission_set(permissions));
+    state.catalog.store(Arc::new(catalog));
+    let router = build_router(state.clone(), extra);
+    Ok(Fixture { _dir: dir, router, state })
 }
 
 
@@ -307,4 +327,20 @@ pub async fn login(router: &Router, user: &str) -> Result<String, TestError> {
     let body = Body::from(serde_json::json!({ "username": user, "password": PASSWORD }).to_string());
     let json = body_json(call(router, "POST", "/auth/login", None, body).await?).await?;
     Ok(json.get("token").and_then(serde_json::Value::as_str).ok_or("no token")?.to_owned())
+}
+
+
+pub fn planted_session(fixture: &Fixture, user: &str) -> String {
+    let token = format!("planted-{user}");
+    let now = OffsetDateTime::now_utc();
+    lock_auth(&fixture.state).sessions.insert(
+        hash_token(&token),
+        Session {
+            user: user.to_owned(),
+            created_at: now,
+            last_seen: now,
+            idp: None,
+        },
+    );
+    token
 }

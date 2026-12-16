@@ -1,4 +1,6 @@
 #[cfg(unix)]
+use crate::command_approval::{SETTING_AGENT_MAP_FILE, SETTING_APPROVAL_POLICY_FILE};
+#[cfg(unix)]
 use crate::command_outcomes::{command_outcomes_access, command_outcomes_document, command_outcomes_mounted};
 #[cfg(unix)]
 use crate::commands::{
@@ -9,8 +11,8 @@ use crate::commands::{
 #[cfg(windows)]
 use crate::commands_unsupported::{
     command_outcomes_access, command_outcomes_document, command_outcomes_mounted, commands_access, commands_document, commands_mounted,
-    CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE,
-    SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
+    CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_AGENT_MAP_FILE,
+    SETTING_APPROVAL_POLICY_FILE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::error::PlatformError;
@@ -95,7 +97,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 24] = [
+pub const BASE_START_ONLY: [&str; 26] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -109,6 +111,8 @@ pub const BASE_START_ONLY: [&str; 24] = [
     SETTING_RELEASE_SEED_FILE,
     SETTING_POLICY_SEED_FILE,
     SETTING_POLICIES_DIR,
+    SETTING_APPROVAL_POLICY_FILE,
+    SETTING_AGENT_MAP_FILE,
     SETTING_EVENTS_SETTINGS,
     SETTING_METRICS_OTLP_SETTINGS,
     SETTING_METRICS_FETCH_SETTINGS,
@@ -451,10 +455,11 @@ pub fn module_router(
             Arc::clone(engine),
             Arc::clone(permits),
         ))),
-        Module::RemoteShell => Ok(remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(
-            Arc::clone(engine),
-            Arc::clone(permits),
-        ))),
+        Module::RemoteShell => Ok(
+            remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(Arc::clone(engine), Arc::clone(permits))).merge(
+                remote_shell::access_api::access_router(remote_shell::backend::pg_access_backend(Arc::clone(engine), Arc::clone(permits))),
+            ),
+        ),
         Module::Posture => Ok(cloud_posture::api::posture_router(cloud_posture::backend::pg_backend(
             Arc::clone(engine),
             Arc::clone(permits),
@@ -527,7 +532,10 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Dhcp => dhcp_kea::api::dhcp_access(),
         Module::Compliance => compliance::api::compliance_access(),
         Module::Vulnerabilities => vuln_match::api::vulnerabilities_access(),
-        Module::RemoteShell => remote_shell::api::remote_shell_access(),
+        Module::RemoteShell => remote_shell::api::remote_shell_access()
+            .into_iter()
+            .chain(remote_shell::access_api::access_requests_access())
+            .collect(),
         Module::Posture => cloud_posture::api::posture_access(),
         Module::Status => status_page::api::status_access(),
         Module::Grc => grc::api::grc_access(),
@@ -567,7 +575,11 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Dhcp => dhcp_kea::api::dhcp_document(),
         Module::Compliance => compliance::api::compliance_document(),
         Module::Vulnerabilities => vuln_match::api::vulnerabilities_document(),
-        Module::RemoteShell => remote_shell::api::remote_shell_document(),
+        Module::RemoteShell => {
+            let mut document = remote_shell::api::remote_shell_document();
+            document.merge(remote_shell::access_api::access_requests_document());
+            document
+        }
         Module::Posture => cloud_posture::api::posture_document(),
         Module::Status => status_page::api::status_document(),
         Module::Grc => grc::api::grc_document(),
@@ -614,7 +626,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
     [
         (wants(&[Module::Alerts, Module::Cases, Module::Risk]), ALERT_NAMESPACE, ALERT_PLAN),
         (wants(&[Module::Cases]), CASE_NAMESPACE, CASE_PLAN),
-        (wants(&[Module::Cmdb]), CMDB_NAMESPACE, CMDB_PLAN),
+        (wants(&[Module::Cmdb, Module::Commands]), CMDB_NAMESPACE, CMDB_PLAN),
         (wants(&[Module::Hunts]), HUNT_NAMESPACE, HUNT_PLAN),
         (wants(&[Module::Certificates]), CERT_NAMESPACE, CERT_PLAN),
         (wants(&[Module::Oncall]), ONCALL_NAMESPACE, ONCALL_PLAN),

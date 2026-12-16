@@ -408,6 +408,10 @@ async fn every_kind_round_trips_and_the_tokens_are_the_sql_ones() -> TestResult 
         Err(RequestError::Invalid { field: "kind" })
     ));
     assert_eq!(db.borrow().rows.len(), CREATED_ROWS);
+    assert!(matches!(
+        consume_in(&db, ACME, &"0".repeat(REQUEST_ID_CHARS), ALICE, RequestKind::Command, NOW).await,
+        Err(RequestError::Invalid { field: "kind" })
+    ));
     assert_eq!(kind_of("other"), None);
     assert_eq!(state_of("pending"), Some(RequestState::Pending));
     assert_eq!(state_of("used"), Some(RequestState::Used));

@@ -4,13 +4,14 @@ use crate::commands_site::{
     STATUS_UNAVAILABLE,
 };
 use crate::fixture::{
-    body_json, call, config_in, login, module_text, seed_accounts, ANALYST, AUDITOR, COLLECTOR, COMMANDER, PINGER, POLICIER, READER, RESPONDER,
-    UPDATER,
+    body_json, call, config_in, login, module_text, seed_accounts, ANALYST, APPROVER, AUDITOR, COLLECTOR, COMMANDER, PINGER, POLICIER, READER,
+    RESPONDER, UPDATER,
 };
 use crate::nats_stub::{lock as lock_stub, start_stub, Stub};
-use crate::types::{TestError, TestResult};
+use crate::types::{Cells, TestError, TestResult};
 use axum::body::Body;
 use axum::Router;
+use cmdb::store::CRITICALITY_SQL;
 use command_issue::limits::Limits;
 use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, ROW_SQL, SESSION_LOCK_SQL};
 use core_api::routes::build_router;
@@ -27,7 +28,8 @@ use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
-use remote_shell::command_request::CREATE_COMMAND_SQL;
+use remote_shell::approval::LIST_SQL;
+use remote_shell::command_request::{CONSUME_COMMAND_SQL, CREATE_COMMAND_SQL, READ_COMMAND_SQL};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +105,22 @@ pub struct Script {
     pub count: AtomicI64,
     pub counter: AtomicI64,
     pub failing: Mutex<Option<&'static str>>,
+    pub rows: Mutex<GateRows>,
+}
+
+
+/// What the fake answers to the four statements of the approval gate, and the order they arrived in.
+pub struct GateRows {
+    pub criticality: Vec<[String; PAIR]>,
+    pub request: Cells,
+    pub approvals: Cells,
+    pub consumed: Cells,
+    pub seen: Vec<&'static str>,
+}
+
+
+pub fn low_declared() -> Vec<[String; PAIR]> {
+    vec![["low".to_owned(), "declared".to_owned()]]
 }
 
 
@@ -137,6 +155,54 @@ fn rows_of(columns: usize, cells: Vec<i64>, parameters: Vec<i32>) -> Reply {
 }
 
 
+const REQUEST_COLUMNS: [i32; 10] = [
+    TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID,
+];
+
+
+const PAIR: usize = 2;
+
+
+const CONSUME_PARAMS: [i32; 9] = [TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID];
+
+
+fn gate_reply(script: &Script, sql: &str) -> Option<Reply> {
+    let mut rows = locked(&script.rows);
+    let found: Option<(&'static str, Vec<i32>, Vec<i32>, Cells)> = if sql.contains(CRITICALITY_SQL) {
+        Some((
+            "criticality",
+            vec![TEXT_OID; PAIR],
+            vec![TEXT_OID; PAIR],
+            rows.criticality
+                .iter()
+                .map(|[value, source]| vec![Some(value.clone().into_bytes()), Some(source.clone().into_bytes())])
+                .collect(),
+        ))
+    } else if sql.contains(READ_COMMAND_SQL) {
+        Some(("read", vec![TEXT_OID; PAIR], REQUEST_COLUMNS.to_vec(), rows.request.clone()))
+    } else if sql.contains(LIST_SQL) {
+        Some((
+            "evidence",
+            vec![TEXT_OID, TEXT_OID, INT8_OID],
+            vec![TEXT_OID, INT8_OID, TEXT_OID],
+            rows.approvals.clone(),
+        ))
+    } else if sql.contains(CONSUME_COMMAND_SQL) {
+        Some(("consume", CONSUME_PARAMS.to_vec(), REQUEST_COLUMNS.to_vec(), rows.consumed.clone()))
+    } else {
+        None
+    };
+    found.map(|(name, parameters, columns, cells)| {
+        rows.seen.push(name);
+        Reply::Typed {
+            parameters,
+            columns,
+            rows: cells,
+        }
+    })
+}
+
+
 fn answer(script: &Script, sql: &str) -> Reply {
     let failure = *locked(&script.failing);
     if failure.is_some_and(|needle| sql.contains(needle)) {
@@ -155,6 +221,8 @@ fn answer(script: &Script, sql: &str) -> Reply {
             columns: vec![TEXT_OID],
             rows: vec![vec![Some(b"created".to_vec())]],
         }
+    } else if let Some(reply) = gate_reply(script, sql) {
+        reply
     } else if sql.contains(SESSION_LOCK_SQL) {
         Reply::Done
     } else if sql.contains(ROW_SQL) {
@@ -224,6 +292,13 @@ pub async fn site_with_runtime(
         count: AtomicI64::new(0),
         counter: AtomicI64::new(0),
         failing: Mutex::new(None),
+        rows: Mutex::new(GateRows {
+            criticality: low_declared(),
+            request: Vec::new(),
+            approvals: Vec::new(),
+            consumed: Vec::new(),
+            seen: Vec::new(),
+        }),
     });
     let handler_script = Arc::clone(&script);
     let pki = make_pki(SanType::IpAddress(loopback()))?;
@@ -271,6 +346,7 @@ pub async fn site_with_runtime(
     catalog.insert(UPDATER.to_owned(), permission_set(&["command.update"]));
     catalog.insert(COMMANDER.to_owned(), permission_set(&["command.update", "command.change_policy"]));
     catalog.insert(POLICIER.to_owned(), permission_set(&["command.change_policy"]));
+    catalog.insert(APPROVER.to_owned(), permission_set(&["command.approve"]));
     state.catalog.store(Arc::new(catalog));
     listener.state.get_or_init(|| state.clone());
     let router = build_router(state, extra);

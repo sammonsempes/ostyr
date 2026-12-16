@@ -28,6 +28,12 @@ pub const SETTING_RELEASE_SEED_FILE: &str = "commands.release_seed_file";
 pub const SETTING_POLICY_SEED_FILE: &str = "commands.policy_seed_file";
 
 
+pub const SETTING_APPROVAL_POLICY_FILE: &str = "commands.approval_policy_file";
+
+
+pub const SETTING_AGENT_MAP_FILE: &str = "commands.agent_map_file";
+
+
 pub const SETTING_POLICIES_DIR: &str = "commands.policies_dir";
 
 

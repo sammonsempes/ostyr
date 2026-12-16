@@ -178,7 +178,7 @@ pub fn sensitive_lines(dir: &Path, wiring: Wiring) -> Result<String, TestError> 
 }
 
 
-async fn site_of(wiring: Wiring) -> Result<Site, TestError> {
+pub async fn site_of(wiring: Wiring) -> Result<Site, TestError> {
     site_with_extra(Limits::default(), POOL, platform::commands::append_record, &|dir| {
         sensitive_lines(dir, wiring)
     })
@@ -186,12 +186,12 @@ async fn site_of(wiring: Wiring) -> Result<Site, TestError> {
 }
 
 
-fn update_body(agent: &str) -> Value {
+pub fn update_body(agent: &str) -> Value {
     json!({"agent": agent, "version": "1.2.3", "sha256": "ab".repeat(SHA_BYTES), "size": UPDATE_SIZE, "release_signature": "cd".repeat(SIGNATURE_BYTES)})
 }
 
 
-fn policy_body(agent: &str, name: &str) -> Value {
+pub fn policy_body(agent: &str, name: &str) -> Value {
     json!({"agent": agent, "version": POLICY_VERSION, "policy_name": name})
 }
 
@@ -204,7 +204,7 @@ fn with_field(mut body: Value, key: &str, value: Value) -> Value {
 }
 
 
-fn policies(site: &Site) -> std::path::PathBuf {
+pub fn policies(site: &Site) -> std::path::PathBuf {
     site.dir.path().join("policies")
 }
 
@@ -215,7 +215,7 @@ fn fifo_at(path: &Path) -> TestResult {
 }
 
 
-async fn admin_post(site: &Site, path: &str, body: &Value) -> Result<(u16, Value), TestError> {
+pub async fn admin_post(site: &Site, path: &str, body: &Value) -> Result<(u16, Value), TestError> {
     let token = session_for(site, COMMANDER)?;
     post(site, Some(&token), path, body.to_string()).await
 }

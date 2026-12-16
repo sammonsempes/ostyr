@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 
+use crate::command_approval::{gate, open_approval, request_id_of, ApprovalRuntime, GateInput};
 use crate::command_requests::{pg_store_fn, request_access, request_document, request_routes};
 use crate::commands_nats::{nats_loader, new_publisher, publish_order, settings_of, settings_state, Publisher};
 use crate::error::PlatformError;
@@ -127,7 +128,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 10] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 12] = [
     "agent",
     "action",
     "sequence",
@@ -138,6 +139,8 @@ pub const AUDIT_DECLARED_KEYS: [&str; 10] = [
     "policy_name",
     "policy_digest",
     "approval_request",
+    "approved_by",
+    "criticality",
 ];
 
 
@@ -182,6 +185,7 @@ pub struct CommandsRuntime {
     pub append: AppendFn,
     pub encode: EncodeFn,
     pub store_request: StoreCommandFn,
+    pub approval: Option<ApprovalRuntime>,
 }
 
 
@@ -220,6 +224,8 @@ pub struct UpdateBody {
     pub sha256: String,
     pub size: u64,
     pub release_signature: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 
@@ -229,6 +235,8 @@ pub struct PolicyBody {
     pub agent: String,
     pub version: u64,
     pub policy_name: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 
@@ -545,6 +553,7 @@ pub fn open_commands(
         append: append_record,
         encode: postcard::to_stdvec::<Action>,
         store_request: pg_store_fn(),
+        approval: open_approval(&settings, tenant, module, listener)?,
     })
 }
 
@@ -802,23 +811,38 @@ pub fn audited_failure(caller: &Caller, action: &IssueAction, body: &IssueBody, 
 
 
 /// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
-pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &IssueAction, body: &IssueBody) -> Result<Issued, Refusal> {
+pub async fn run_issue(
+    caller: &Caller,
+    commands: &CommandsState,
+    action: &IssueAction,
+    body: &IssueBody,
+    request_id: Option<&str>,
+) -> Result<Issued, Refusal> {
     let held = lease(&commands.engine, &commands.permits)
         .await
         .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
+    let input = GateInput {
+        agent: &body.agent_id,
+        request_id,
+    };
+    let gated = gate((caller, commands, &held), (action, &input)).await?;
+    let noted = &Caller {
+        note: caller.note.iter().cloned().chain(gated).collect(),
+        ..caller.clone()
+    };
     let runtime = &commands.runtime;
     let keys = current_config(&runtime.keys);
     let pairs = ArcSwap::new(current_config(&runtime.pair));
     let slot = Arc::new(Mutex::new(None));
     let recorder = Arc::clone(&slot);
-    let hook_caller = caller.clone();
+    let hook_caller = noted.clone();
     let hook = move |issued: &Issued| -> Result<(), BoxError> {
         let parameters = issued_parameters(issued).into_iter().chain(hook_caller.note.clone()).collect();
         audit_record(&hook_caller, ACTION_ISSUE, Outcome::Success, &issued.agent_id, parameters)?;
         *recorder.lock().unwrap_or_else(PoisonError::into_inner) = Some(issued.clone());
         Ok(())
     };
-    let counter = counter_for(&runtime.counters, &caller.identity.tenant);
+    let counter = counter_for(&runtime.counters, &noted.identity.tenant);
     let clock = runtime.clock;
     let now = move || clock();
     let snapshot = settings_of(&runtime.publisher);
@@ -845,13 +869,13 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &Issue
         agent_limit_refusals: &counter,
     };
     let request = IssueRequest {
-        tenant: &caller.identity.tenant,
+        tenant: &noted.identity.tenant,
         agent_id: &body.agent_id,
         action: action.clone(),
     };
     issue_order(&issuer, &request)
         .await
-        .map_err(|error| audited_failure(caller, action, body, &error, take_issued(&slot)))
+        .map_err(|error| audited_failure(noted, action, body, &error, take_issued(&slot)))
 }
 
 
@@ -867,7 +891,7 @@ pub fn view_of(issued: &Issued) -> IssuedView {
 
 pub async fn issue_task(caller: Caller, commands: CommandsState, action: IssueAction, input: Result<IssueBody, Refusal>) -> Response {
     let outcome = match input {
-        Ok(body) => run_issue(&caller, &commands, &action, &body).await,
+        Ok(body) => run_issue(&caller, &commands, &action, &body, None).await,
         Err(refusal) => Err(denied_record(&caller, &action, INVALID_TARGET, refusal)),
     };
     answer(outcome)
@@ -942,6 +966,7 @@ pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &Upda
     let stub = stub_update();
     let target = target_of(&body.agent);
     let action = update_action(commands, body).map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
+    let request_id = request_id_of(body.request_id.as_deref()).map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
     run_issue(
         caller,
         commands,
@@ -949,6 +974,7 @@ pub async fn issue_update(caller: &Caller, commands: &CommandsState, body: &Upda
         &IssueBody {
             agent_id: body.agent.clone(),
         },
+        request_id,
     )
     .await
 }
@@ -973,6 +999,7 @@ pub async fn issue_policy(caller: &Caller, commands: &CommandsState, body: &Poli
     let policy = policy_text(commands, body)
         .await
         .map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
+    let request_id = request_id_of(body.request_id.as_deref()).map_err(|refusal| denied_record(caller, &stub, &target, refusal))?;
     let noted = Caller {
         note: vec![("policy_name", body.policy_name.clone())],
         ..caller.clone()
@@ -988,6 +1015,7 @@ pub async fn issue_policy(caller: &Caller, commands: &CommandsState, body: &Poli
         &IssueBody {
             agent_id: body.agent.clone(),
         },
+        request_id,
     )
     .await
 }
