@@ -38,7 +38,7 @@ fn the_production_executors_carry_the_compiled_version_and_every_route() -> Resu
     let route = |_command: agent_command::model::Command| Ok(());
     let restart = tokio::sync::Notify::new();
     let healthy = tokio::sync::Notify::new();
-    let executors = agent_linux::app::production_executors(&route, &route, &restart, &healthy);
+    let executors = agent_linux::app::production_executors(&route, &route, &route, &restart, &healthy);
     assert!(executors.healthy.is_some_and(|carried| std::ptr::eq(carried, &healthy)));
     assert!(executors.restart.is_some_and(|carried| !std::ptr::eq(carried, &healthy)));
     assert_eq!(executors.version, AGENT_LINUX_VERSION);

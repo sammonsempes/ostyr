@@ -11,9 +11,13 @@ pub mod cursor;
 #[cfg(unix)]
 pub mod dedup;
 #[cfg(target_os = "linux")]
+pub mod desktop;
+#[cfg(target_os = "linux")]
 pub mod desktop_consent;
 #[cfg(target_os = "linux")]
 pub mod desktop_handoff;
+#[cfg(target_os = "linux")]
+pub mod desktop_indicator;
 #[cfg(target_os = "linux")]
 pub mod desktop_session;
 #[cfg(unix)]

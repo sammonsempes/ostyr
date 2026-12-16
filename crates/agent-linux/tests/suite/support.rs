@@ -345,3 +345,9 @@ pub const SLOT_POLLS: u64 = 2_000;
 
 
 pub const SLOT_POLL_MILLIS: u64 = 10;
+
+
+/// A runtime root that does not exist: the desktop sweep of a `run_linux_rooted` test finds nothing and never reads the host's `/run/user`.
+pub fn unused_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-runtime-root")
+}

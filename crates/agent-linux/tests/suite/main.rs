@@ -5,9 +5,12 @@ mod cursor;
 mod cycles;
 mod dedup;
 #[cfg(target_os = "linux")]
+mod desktop;
 mod desktop_consent;
 #[cfg(target_os = "linux")]
 mod desktop_handoff;
+#[cfg(target_os = "linux")]
+mod desktop_indicator;
 #[cfg(target_os = "linux")]
 mod desktop_session;
 mod desktop_unit;
