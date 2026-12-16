@@ -354,9 +354,11 @@ fn a_copying_pass_that_cannot_read_or_open_the_old_quarantine_disables_the_rewri
         )?,
         None
     );
+    let other = dir.path().join("other.rejected");
+    fs::write(&other, "keep\n")?;
     assert_eq!(
         rewrite_quarantine_with(
-            &rejected,
+            &other,
             &added,
             NEW_BYTES,
             (MAX_REJECTED_BYTES, MAX_REJECTED_LINES),
@@ -365,6 +367,7 @@ fn a_copying_pass_that_cannot_read_or_open_the_old_quarantine_disables_the_rewri
         None
     );
     assert_eq!(fs::read_to_string(&rejected)?, "keep\n");
+    assert_eq!(fs::read_to_string(&other)?, "keep\n");
     Ok(())
 }
 
