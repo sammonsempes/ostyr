@@ -18,6 +18,7 @@ use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
 use crate::text::bounded_text;
 use crate::types::{FindingKey, GapCounts, InventoryRead, Pulse};
+use crate::version::{ecosystem_base, family_of};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -64,6 +65,10 @@ pub const CLICKHOUSE_PREFIX: &str = "clickhouse:";
 
 
 pub const MICROS_PER_SECOND: u64 = 1_000_000;
+
+
+/// The device gap reason of a device whose release the loaded feed selection leaves out.
+pub const RELEASE_NOT_IN_FEED: &str = "release_not_in_feed";
 
 
 /// Where a round reads the inventories: a directory of `<asset>.json` files, or the tenant's package events in ClickHouse through a reader settings file.
@@ -130,6 +135,7 @@ pub struct ServiceSettings {
 #[derive(Debug, Default)]
 pub struct Loaded {
     pub records: Option<Vec<OsvRecord>>,
+    pub selection: Vec<String>,
     pub kev: Option<KevCatalogue>,
     pub epss: Option<EpssScores>,
 }
@@ -170,6 +176,7 @@ pub struct Store<'a, 'b, 'c> {
 /// The three feeds in force for one round.
 pub struct Feeds<'a> {
     pub records: &'a [OsvRecord],
+    pub selection: &'a [String],
     pub kev: &'a KevCatalogue,
     pub epss: &'a EpssScores,
 }
@@ -435,9 +442,22 @@ pub fn keep<Item>(feed: &'static str, loaded: Result<Item, LoadError>, previous:
 /// Loads the three feeds; answers the sets in force and how many feeds failed (the round is degraded when above 0).
 pub fn refresh(previous: Loaded, settings: &ServiceSettings) -> (Loaded, usize) {
     let (records, osv_failed) = keep("osv", load_osv(settings), previous.records);
+    let selection = if osv_failed == 0 {
+        settings.feed.ecosystems.clone()
+    } else {
+        previous.selection
+    };
     let (kev, kev_failed) = keep("kev", load_kev(settings), previous.kev);
     let (epss, epss_failed) = keep("epss", load_epss(settings), previous.epss);
-    (Loaded { records, kev, epss }, osv_failed + kev_failed + epss_failed)
+    (
+        Loaded {
+            records,
+            selection,
+            kev,
+            epss,
+        },
+        osv_failed + kev_failed + epss_failed,
+    )
 }
 
 
@@ -605,6 +625,18 @@ pub fn note_gap(gaps: &mut GapCounts, reason: &str, device: &str) {
 }
 
 
+/// True when a non-empty selection leaves out the release of a package of a family the matcher knows: no record of that release was loaded.
+pub fn release_outside_selection(selection: &[String], packages: &[Package]) -> bool {
+    !selection.is_empty()
+        && packages.iter().any(|package| {
+            let ecosystem = package.ecosystem.as_str();
+            family_of(ecosystem).is_ok()
+                && !selection.iter().any(|selected| selected == ecosystem)
+                && !(!ecosystem.contains(':') && selection.iter().any(|selected| ecosystem_base(selected) == ecosystem))
+        })
+}
+
+
 /// Stores one asset's inventory and adds its outcome to the report.
 pub async fn scan_packages(
     store: &Store<'_, '_, '_>,
@@ -631,6 +663,23 @@ pub async fn scan_packages(
             report.failed_assets += 1;
             warn!(asset, %error, "the asset scan failed, its findings are unchanged");
         }
+    }
+}
+
+
+/// Stores one asset's inventory unless one of its releases is outside the loaded selection, which is a named gap and leaves its findings as they are.
+pub async fn scan_in_selection(
+    store: &Store<'_, '_, '_>,
+    asset: &str,
+    packages: &[Package],
+    feeds: &Feeds<'_>,
+    now_micros: u64,
+    report: &mut RoundReport,
+) {
+    if release_outside_selection(feeds.selection, packages) {
+        note_gap(&mut report.gaps, RELEASE_NOT_IN_FEED, asset);
+    } else {
+        scan_packages(store, asset, packages, feeds, now_micros, report).await;
     }
 }
 
@@ -668,7 +717,7 @@ pub async fn scan_directory(store: &Store<'_, '_, '_>, dir: &Path, feeds: &Feeds
             for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
                 reached += 1;
                 match read_inventory(path) {
-                    Ok(packages) => scan_packages(store, asset, &packages, feeds, now_micros, &mut report).await,
+                    Ok(packages) => scan_in_selection(store, asset, &packages, feeds, now_micros, &mut report).await,
                     Err(error) => {
                         report.refused_files += 1;
                         warn!(asset, %error, "inventory file refused, the asset is not scanned");
@@ -702,7 +751,7 @@ pub async fn scan_devices(store: &Store<'_, '_, '_>, scan: &Scan, feeds: &Feeds<
             .iter()
             .for_each(|gap| note_gap(&mut report.gaps, &format!("newest_{gap}"), &device.agent));
         match &device.inventory {
-            Ok(packages) => scan_packages(store, &device.agent, packages, feeds, now_micros, &mut report).await,
+            Ok(packages) => scan_in_selection(store, &device.agent, packages, feeds, now_micros, &mut report).await,
             Err(gap) => note_gap(&mut report.gaps, &gap.to_string(), &device.agent),
         }
     }
@@ -729,7 +778,12 @@ pub async fn scan_round<'a, 'b>(
                 scope,
                 pulse: inputs.pulse,
             };
-            let feeds = Feeds { records, kev, epss };
+            let feeds = Feeds {
+                records,
+                selection: &inputs.loaded.selection,
+                kev,
+                epss,
+            };
             match effective_source(settings) {
                 InventorySource::Dir(dir) => scan_directory(&store, &dir, &feeds, now_micros, stop).await,
                 InventorySource::ClickHouse(file) => {
