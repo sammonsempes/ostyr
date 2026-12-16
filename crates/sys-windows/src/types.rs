@@ -869,3 +869,132 @@ pub enum CodeDialogError {
     #[error("{operation} failed with code {code:#010x}")]
     Windows { operation: &'static str, code: u32 },
 }
+
+
+/// One size-then-read call of a table: fills the words it is given; `Ok(None)` is a full read, `Ok(Some(bytes))` a buffer too small for that many bytes.
+pub type TableCall<'call> = &'call mut dyn FnMut(&mut [u64]) -> Result<Option<usize>, TableError>;
+
+
+/// The byte cap on one `GetExtendedTcpTable` answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TableCap {
+    pub max_bytes: usize,
+}
+
+
+impl Default for TableCap {
+    fn default() -> Self {
+        Self {
+            max_bytes: crate::relay_table::DEFAULT_TABLE_CAP_BYTES,
+        }
+    }
+}
+
+
+/// One TCP row of the endpoint: owning pid, state (`MIB_TCP_STATE`), local and remote address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayRow {
+    pub pid: u32,
+    pub state: u32,
+    pub local: std::net::SocketAddr,
+    pub remote: std::net::SocketAddr,
+}
+
+
+/// The kept rows of the system tables and how many rows of every user the tables held.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RelayRows {
+    pub rows: Vec<RelayRow>,
+    pub scanned: usize,
+}
+
+
+/// Why the TCP tables could not be read whole: never a cut list.
+#[derive(Debug, Error)]
+pub enum TableError {
+    #[error("the TCP table needs {bytes} bytes, over the cap of {max}")]
+    TooLarge { bytes: usize, max: usize },
+    #[error("the TCP table kept changing between the size and the read")]
+    Changing,
+    #[error("the TCP table is malformed: {what}")]
+    Malformed { what: &'static str },
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+}
+
+
+/// What a process looks like to the endpoint identity rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Candidate {
+    Endpoint,
+    NotEndpoint,
+    Skipped,
+}
+
+
+/// How an image path compares with the pinned endpoint path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageKind {
+    Pinned,
+    Other,
+    Unusable,
+}
+
+
+/// The walk's running totals: rows looked at, processes skipped (counted outside the cap) and the endpoint pids found.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Tally {
+    pub scanned: usize,
+    pub skipped: usize,
+    pub pids: Vec<u32>,
+}
+
+
+/// Why the endpoint processes could not be listed: never a cut list.
+#[derive(Debug, Error)]
+pub enum ProcessError {
+    #[error("the pinned endpoint image is refused")]
+    Image(#[from] ServiceError),
+    #[error("the process snapshot holds more than {max} entries")]
+    TooManyProcesses { max: usize },
+    #[error("more than {max} processes match the endpoint")]
+    TooManyEndpoints { max: usize },
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+}
+
+
+/// The exact arguments of one `WTSSendMessageW` call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoticeCall {
+    pub session: u32,
+    pub title: Vec<u16>,
+    pub text: Vec<u16>,
+    pub style: u32,
+    pub timeout_seconds: u32,
+    pub wait: bool,
+}
+
+
+/// Why a notice was refused or failed: fixed texts and codes, never the text.
+#[derive(Debug, Error)]
+pub enum NoticeError {
+    #[error("the notice text is refused")]
+    Text(#[from] CodeDialogError),
+    #[error("the notice {what} is empty")]
+    Empty { what: &'static str },
+    #[error("the notice {what} holds a control or format character")]
+    Forbidden { what: &'static str },
+    #[error("the notice timeout is not between {min} and {max} seconds")]
+    BadTimeout { min: u32, max: u32 },
+    #[error("the notice session is the current-session marker")]
+    BadSession,
+    #[error("{max} notice calls are already in flight")]
+    Busy { max: usize },
+    #[error("the notice call did not return within {millis} ms")]
+    Timeout { millis: u64 },
+    #[error("the notice worker could not run")]
+    WorkerFailed,
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+}

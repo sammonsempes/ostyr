@@ -23,7 +23,7 @@ const SNAPSHOT_WALK_LIMIT: usize = 1_000_000;
 const DIRECTORY_UNITS: usize = 512;
 
 
-fn open_handle(pid: u32, kill: bool) -> Result<OwnedHandle, u32> {
+pub(crate) fn open_handle(pid: u32, kill: bool) -> Result<OwnedHandle, u32> {
     let access = if kill {
         PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE
     } else {
@@ -59,7 +59,7 @@ fn creation_ticks(handle: &OwnedHandle) -> Result<u64, u32> {
 }
 
 
-fn image_path(handle: &OwnedHandle, buffer: &mut [u16]) -> Option<String> {
+pub(crate) fn image_path(handle: &OwnedHandle, buffer: &mut [u16]) -> Option<String> {
     let mut size = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
     // SAFETY: the buffer is writable for `size` units, which is what the call is told, and the handle is open.
     let queried = unsafe { QueryFullProcessImageNameW(raw(handle), PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size) };
