@@ -21,6 +21,10 @@ use crate::permits::{module_semaphores, start_permits};
 use crate::phishing::{open_phishing_module, phishing_files_of, phishing_isolation, phishing_startup};
 #[cfg(windows)]
 use crate::phishing_unsupported::phishing_files_of;
+#[cfg(unix)]
+use crate::remote_desktop::{open_remote_desktop, remote_desktop_files_of};
+#[cfg(windows)]
+use crate::remote_desktop_unsupported::{remote_desktop_files_of, DesktopRuntime};
 use crate::software::{open_software, software_files_of};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
 use crate::types::{InterruptWait, RuntimeFn};
@@ -139,6 +143,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let phishing_files = phishing_files_of(&loaded.settings, &modules)?;
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
+    let desktop_files = remote_desktop_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
     let software_files = software_files_of(&loaded.settings, &modules)?;
@@ -268,6 +273,23 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         _ => None,
     };
     #[cfg(unix)]
+    let remote_desktop = desktop_files
+        .as_ref()
+        .zip(commands.as_ref())
+        .map(|(files, issuer)| open_remote_desktop(files, issuer, &tenant, &loaded.name, &listener))
+        .transpose()?;
+    #[cfg(unix)]
+    let _desktop_live = match (&remote_desktop, &desktop_files) {
+        (Some(runtime), Some(files)) => Some((
+            keep_live(&runtime.peers, &files.peers)?,
+            keep_live(&runtime.policy, &files.policy)?,
+            keep_live(&runtime.agents, &files.agents)?,
+        )),
+        _ => None,
+    };
+    #[cfg(windows)]
+    let remote_desktop = desktop_files.as_ref().map(|_files| DesktopRuntime);
+    #[cfg(unix)]
     let phishing = match &phishing_files {
         Some(files) => Some(open_phishing_module(files, &tenant, &loaded.name, &listener, phishing_isolation()?)?),
         None => None,
@@ -307,6 +329,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             intel: intel.as_ref(),
             cost: cost.as_ref(),
             phishing: phishing.as_ref(),
+            remote_desktop: remote_desktop.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -345,6 +368,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             software_selected: software.is_some(),
             intel_selected: intel.is_some(),
             cost_selected: cost.is_some(),
+            remote_desktop_selected: remote_desktop.is_some(),
         }),
         listener,
         Some(log),

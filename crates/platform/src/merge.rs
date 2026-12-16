@@ -32,6 +32,17 @@ use crate::phishing_unsupported::{
     phishing_access, phishing_document, phishing_mounted, PhishingRuntime, MIGRATIONS as PHISHING_MIGRATIONS,
     MIGRATION_NAMESPACE as PHISHING_NAMESPACE, SETTING_PHISHING_SETTINGS,
 };
+#[cfg(unix)]
+use crate::remote_desktop::{
+    remote_desktop_access, remote_desktop_document, remote_desktop_mounted, DesktopRuntime, SETTING_AGENTS_FILE, SETTING_DESKTOP_KEY_ID,
+    SETTING_DESKTOP_SEED_FILE, SETTING_PEER_MAP_FILE, SETTING_POLICY_FILE,
+};
+#[cfg(windows)]
+use crate::remote_desktop_unsupported::{
+    remote_desktop_access, remote_desktop_document, remote_desktop_mounted, DesktopRuntime, MIGRATIONS as DESKTOP_MIGRATIONS,
+    MIGRATION_NAMESPACE as DESKTOP_NAMESPACE, SETTING_AGENTS_FILE, SETTING_DESKTOP_KEY_ID, SETTING_DESKTOP_SEED_FILE, SETTING_PEER_MAP_FILE,
+    SETTING_POLICY_FILE,
+};
 use crate::sla::sla_mounted;
 use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
 use crate::traces::{
@@ -65,6 +76,8 @@ use oncall::backend::with_silences;
 use oncall::model::SilenceSnapshot;
 use oncall::store::{MIGRATIONS as ONCALL_MIGRATIONS, MIGRATION_NAMESPACE as ONCALL_NAMESPACE};
 use oncall::types::NowFn;
+#[cfg(unix)]
+use remote_desktop::register::{MIGRATIONS as DESKTOP_MIGRATIONS, MIGRATION_NAMESPACE as DESKTOP_NAMESPACE};
 use remote_shell::store::{MIGRATIONS as RSHELL_MIGRATIONS, MIGRATION_NAMESPACE as RSHELL_NAMESPACE};
 use response_playbooks::runs::{MIGRATIONS as PLAYBOOK_MIGRATIONS, MIGRATION_NAMESPACE as PLAYBOOK_NAMESPACE};
 use risk_score::api::{risk_access, risk_document, risk_router};
@@ -97,7 +110,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 26] = [
+pub const BASE_START_ONLY: [&str; 31] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -124,6 +137,11 @@ pub const BASE_START_ONLY: [&str; 26] = [
     SETTING_COST_READER_FILE,
     SETTING_COST_LOADER_FILE,
     SETTING_PHISHING_SETTINGS,
+    SETTING_PEER_MAP_FILE,
+    SETTING_POLICY_FILE,
+    SETTING_AGENTS_FILE,
+    SETTING_DESKTOP_SEED_FILE,
+    SETTING_DESKTOP_KEY_ID,
 ];
 
 
@@ -143,6 +161,7 @@ pub struct Selected {
     pub software_selected: bool,
     pub intel_selected: bool,
     pub cost_selected: bool,
+    pub remote_desktop_selected: bool,
 }
 
 
@@ -160,7 +179,8 @@ pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
                 || selected.metrics_selected
                 || selected.software_selected
                 || selected.intel_selected
-                || selected.cost_selected)
+                || selected.cost_selected
+                || selected.remote_desktop_selected)
                 .then_some(TENANT_START_ONLY),
         )
         .chain(selected.traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
@@ -168,7 +188,7 @@ pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
 }
 
 
-pub const MAX_MODULES_CHARS: usize = 256;
+pub const MAX_MODULES_CHARS: usize = 512;
 
 
 pub const ACTOR: &str = "platform";
@@ -228,6 +248,9 @@ const COMMANDS_PLAN: &[Migration] = &COMMANDS_MIGRATIONS;
 const PHISHING_PLAN: &[Migration] = &PHISHING_MIGRATIONS;
 
 
+const DESKTOP_PLAN: &[Migration] = &DESKTOP_MIGRATIONS;
+
+
 pub fn module_of(name: &str) -> Option<Module> {
     match name {
         "alerts" => Some(Module::Alerts),
@@ -257,6 +280,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "intel" => Some(Module::Intel),
         "cost" => Some(Module::Cost),
         "phishing" => Some(Module::Phishing),
+        "remote_desktop" => Some(Module::RemoteDesktop),
         _ => None,
     }
 }
@@ -389,6 +413,7 @@ pub struct Runtimes<'a> {
     pub intel: Option<&'a IntelRuntime>,
     pub cost: Option<&'a CostRuntime>,
     pub phishing: Option<&'a PhishingRuntime>,
+    pub remote_desktop: Option<&'a DesktopRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -412,6 +437,7 @@ pub fn module_router(
         intel,
         cost,
         phishing,
+        remote_desktop,
         clock,
     } = runtimes;
     match module {
@@ -493,6 +519,9 @@ pub fn module_router(
         Module::Phishing => phishing
             .ok_or(PlatformError::MissingPhishingRuntime)
             .map(|held| phishing_mounted(held, engine, permits)),
+        Module::RemoteDesktop => remote_desktop
+            .ok_or(PlatformError::MissingRemoteDesktopRuntime)
+            .map(|held| remote_desktop_mounted(held, engine, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits).merge(command_outcomes_mounted(held, permits))),
@@ -555,6 +584,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Intel => intel_feeds::api::intel_access(),
         Module::Cost => cloud_cost::api::cost_access(),
         Module::Phishing => phishing_access(),
+        Module::RemoteDesktop => remote_desktop_access(),
     }
 }
 
@@ -600,6 +630,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Intel => intel_feeds::api::intel_document(),
         Module::Cost => cloud_cost::api::cost_document(),
         Module::Phishing => phishing_document(),
+        Module::RemoteDesktop => remote_desktop_document(),
     }
 }
 
@@ -633,15 +664,20 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::Dhcp]), DHCP_NAMESPACE, DHCP_PLAN),
         (wants(&[Module::Compliance]), COMPLIANCE_NAMESPACE, COMPLIANCE_PLAN),
         (wants(&[Module::Vulnerabilities]), VULN_NAMESPACE, VULN_PLAN),
-        (wants(&[Module::RemoteShell, Module::Commands]), RSHELL_NAMESPACE, RSHELL_PLAN),
+        (
+            wants(&[Module::RemoteShell, Module::Commands, Module::RemoteDesktop]),
+            RSHELL_NAMESPACE,
+            RSHELL_PLAN,
+        ),
         (wants(&[Module::Posture]), POSTURE_NAMESPACE, POSTURE_PLAN),
         (wants(&[Module::Status]), STATUS_NAMESPACE, STATUS_PLAN),
         (wants(&[Module::Grc]), GRC_NAMESPACE, GRC_PLAN),
         (wants(&[Module::AttackPaths]), ATTACK_NAMESPACE, ATTACK_PLAN),
         (wants(&[Module::Playbooks]), PLAYBOOK_NAMESPACE, PLAYBOOK_PLAN),
         (wants(&[Module::Backups]), BACKUP_NAMESPACE, BACKUP_PLAN),
-        (wants(&[Module::Commands]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
+        (wants(&[Module::Commands, Module::RemoteDesktop]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
         (wants(&[Module::Phishing]), PHISHING_NAMESPACE, PHISHING_PLAN),
+        (wants(&[Module::RemoteDesktop]), DESKTOP_NAMESPACE, DESKTOP_PLAN),
     ]
     .into_iter()
     .filter(|(selected, _namespace, _migrations)| *selected)

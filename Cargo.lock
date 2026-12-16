@@ -5459,6 +5459,7 @@ dependencies = [
  "postcard",
  "prost",
  "rcgen",
+ "remote-desktop",
  "remote-shell",
  "response-playbooks",
  "risk-score",

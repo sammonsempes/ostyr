@@ -27,4 +27,5 @@ pub enum Module {
     Intel,
     Cost,
     Phishing,
+    RemoteDesktop,
 }

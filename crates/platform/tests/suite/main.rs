@@ -44,6 +44,8 @@ mod permits;
 mod phishing;
 #[cfg(unix)]
 mod phishing_binary;
+#[cfg(unix)]
+mod remote_desktop;
 mod runtime;
 mod serving;
 mod silences;

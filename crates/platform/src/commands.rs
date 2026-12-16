@@ -810,6 +810,17 @@ pub fn audited_failure(caller: &Caller, action: &IssueAction, body: &IssueBody, 
 }
 
 
+/// The publish closure of one issue: the one NATS settings snapshot of that issue is taken here.
+pub fn publisher_of(runtime: &CommandsRuntime) -> impl Fn(Order) -> PublishFuture + Send + Sync {
+    let snapshot = settings_of(&runtime.publisher);
+    let publisher = Arc::clone(&runtime.publisher);
+    move |order: Order| -> PublishFuture {
+        let (live, settings) = (Arc::clone(&publisher), Arc::clone(&snapshot));
+        Box::pin(async move { publish_order(&live, &settings, order).await })
+    }
+}
+
+
 /// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
 pub async fn run_issue(
     caller: &Caller,
@@ -845,12 +856,7 @@ pub async fn run_issue(
     let counter = counter_for(&runtime.counters, &noted.identity.tenant);
     let clock = runtime.clock;
     let now = move || clock();
-    let snapshot = settings_of(&runtime.publisher);
-    let publisher = Arc::clone(&runtime.publisher);
-    let publish = move |order: Order| -> PublishFuture {
-        let (live, settings) = (Arc::clone(&publisher), Arc::clone(&snapshot));
-        Box::pin(async move { publish_order(&live, &settings, order).await })
-    };
+    let publish = publisher_of(runtime);
     let release = runtime.release.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
     let policy = runtime.policy.as_ref().map(|role| ArcSwap::new(current_config(&role.engine)));
     let issuer = OrderIssuer {
