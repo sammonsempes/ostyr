@@ -275,10 +275,10 @@ function Invoke-Stage {
     }
 }
 
-if ($Stage -ne 'proof') { Set-MachineProxy $true }
 if ((Test-Path $Marker) -and ($Stage -notin 'proof', 'verify')) {
     "stage $Stage already done"
 } else {
+    if ($Stage -ne 'proof') { Set-MachineProxy $true }
     Invoke-Stage
     Set-Content $Marker (Get-Date -Format o)
 }
