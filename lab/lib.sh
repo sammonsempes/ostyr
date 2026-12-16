@@ -68,7 +68,7 @@ validate_profile_fields() {
 
 validate_profile_choices() {
     local field_allowed field allowed value
-    for field_allowed in "guest:linux|windows" "firmware:bios|uefi" "tpm:true|false" "memory_gb:4|8" "disk_gb:[0-9]+"; do
+    for field_allowed in "guest:linux|windows" "firmware:bios|uefi" "tpm:true|false" "memory_gb:4|8|16" "disk_gb:[0-9]+"; do
         field="${field_allowed%%:*}"
         allowed="${field_allowed#*:}"
         while read -r value; do
@@ -198,12 +198,13 @@ proxy_unit() {
 }
 
 proxy_start() {
-    local task_id="$1" address="$2" dir unit attempt
+    local task_id="$1" address="$2" extra_allowlist="${3:-}" dir unit attempt
     dir="$(proxy_dir "$task_id")"
     unit="$(proxy_unit "$task_id")"
     command -v ostyr-tinyproxy >/dev/null || die "ostyr-tinyproxy is missing, run sudo lab/host/install.sh"
     mkdir -p "$dir"
     proxy_filter_regexes "$LAB_DIR/egress-allow.txt" >"$dir/filter"
+    if [[ -n "$extra_allowlist" && -f "$extra_allowlist" ]]; then proxy_filter_regexes "$extra_allowlist" >>"$dir/filter"; fi
     install -m 0600 -o nobody -g nogroup /dev/null "$dir/proxy.log"
     cat >"$dir/tinyproxy.conf" <<CONF
 User nobody

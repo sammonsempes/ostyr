@@ -1,0 +1,11 @@
+egress: proxy
+vms:
+  - name: build
+    base_image: win11-26300.qcow2
+    vcpu: 8
+    ssh_user: labadmin
+    guest: windows
+    firmware: uefi
+    tpm: true
+    memory_gb: 16
+    disk_gb: 120
