@@ -17,6 +17,8 @@ pub mod desktop_consent;
 #[cfg(target_os = "linux")]
 pub mod desktop_handoff;
 #[cfg(target_os = "linux")]
+pub mod desktop_indicator;
+#[cfg(target_os = "linux")]
 pub mod desktop_session;
 #[cfg(unix)]
 pub mod desktop_unit;

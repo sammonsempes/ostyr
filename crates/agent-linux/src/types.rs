@@ -506,3 +506,8 @@ pub type SweepFn = fn(&Path) -> crate::desktop::SweepReport;
 /// The desktop worker as a boxed future owning its environment.
 #[cfg(target_os = "linux")]
 pub type DesktopWorker<'env> = Pin<Box<dyn Future<Output = Result<u64, SourceError>> + 'env>>;
+
+
+/// Reads the start time of one process under a proc root (production: `desktop_indicator::start_time`).
+#[cfg(target_os = "linux")]
+pub type StartFn = fn(&Path, u32) -> Option<u64>;

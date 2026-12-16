@@ -10,6 +10,8 @@ mod desktop_consent;
 #[cfg(target_os = "linux")]
 mod desktop_handoff;
 #[cfg(target_os = "linux")]
+mod desktop_indicator;
+#[cfg(target_os = "linux")]
 mod desktop_session;
 mod desktop_unit;
 #[cfg(target_os = "linux")]
