@@ -136,6 +136,7 @@ domain_type=kvm
 [[ "$accel" == "kvm" ]] || domain_type=qemu
 ssh_attempts=$((SSH_ATTEMPTS * factor))
 egress="$(profile_egress "$profile_source")"
+ttl_minutes="$(profile_ttl_minutes "$profile_source")"
 subnet_octet="$(free_subnet_octet)"
 proxy_url=""
 if [[ "$egress" == "proxy" ]]; then proxy_url="http://192.168.$subnet_octet.1:$PROXY_PORT"; fi
@@ -148,6 +149,7 @@ jq -n \
     --arg proxy_url "$proxy_url" \
     --arg ssh_public_key "$(cat "$lab_state/id_ed25519.pub")" \
     --argjson created_at "$(date +%s)" \
+    --argjson ttl_minutes "$ttl_minutes" \
     --arg domain_type "$domain_type" \
     '$ARGS.named' >"$lab_state/vars.json"
 

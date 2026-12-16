@@ -22,6 +22,11 @@ variable "created_at" {
   type = number
 }
 
+variable "ttl_minutes" {
+  type    = number
+  default = 0
+}
+
 variable "proxy_url" {
   type    = string
   default = ""
