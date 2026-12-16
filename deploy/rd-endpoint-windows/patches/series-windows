@@ -1,0 +1,24 @@
+0001-build-date-from-source-date-epoch.patch libs/hbb_common
+0002-no-lan-listener.patch .
+0003-no-direct-server.patch .
+0004-no-nat-test.patch .
+0005-no-api-server.patch .
+0006-connect-registration-socket.patch libs/hbb_common
+0007-connect-rebound-socket.patch libs/hbb_common
+0008-no-webrtc-answer.patch .
+0009-no-v6-punch.patch .
+0010-punch-always-relays.patch .
+0011-intranet-always-relays.patch .
+0012-pin-relay-server.patch .
+0013-no-uuid-in-relay-log.patch .
+0014-no-uuid-in-relay-error-log.patch .
+0015-no-latency-connect.patch libs/hbb_common
+0016-relay-setup-pool.patch .
+0018-default-login-only.patch .
+0019-no-telegram-egress.patch .
+0020-keep-peer-id.patch .
+excluded 0017-handoff-reader.patch linux-only-s6c
+excluded 0021-no-cm.patch windows-twin-s6d
+excluded 0022-no-tray.patch windows-twin-s6d
+excluded 0023-service-read-only.patch linux-only-ipc
+excluded 0024-no-config-push.patch linux-only-cfg
