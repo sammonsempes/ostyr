@@ -314,6 +314,14 @@
       "file": "secrets/playbooks_pg_password",
       "name": "ostyr_playbooks_pg_password"
     },
+    "sla_clickhouse_password": {
+      "file": "secrets/sla_clickhouse_password",
+      "name": "ostyr_sla_clickhouse_password"
+    },
+    "sla_pg_password": {
+      "file": "secrets/sla_pg_password",
+      "name": "ostyr_sla_pg_password"
+    },
     "statuspage_pg_password": {
       "file": "secrets/statuspage_pg_password",
       "name": "ostyr_statuspage_pg_password"
@@ -2017,6 +2025,92 @@
         }
       ]
     },
+    "sla": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-sla-report",
+        "/etc/ostyr/sla.yaml"
+      ],
+      "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
+        "clickhouse": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "1h22m45s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/sla",
+          "5130"
+        ],
+        "timeout": "5s"
+      },
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "sla_pg_password",
+          "target": "/run/secrets/sla_pg_password"
+        },
+        {
+          "source": "sla_clickhouse_password",
+          "target": "/run/secrets/sla_clickhouse_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "1m10s",
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=61179,gid=61179,mode=0700,size=64k"
+      ],
+      "user": "61179:61179",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "slastate",
+          "target": "/var/lib/ostyr-sla",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "statuspage": {
       "cap_drop": [
         "ALL"
@@ -2983,6 +3077,9 @@
     },
     "siemstate": {
       "name": "ostyr_siemstate"
+    },
+    "slastate": {
+      "name": "ostyr_slastate"
     },
     "state": {
       "name": "ostyr_state"

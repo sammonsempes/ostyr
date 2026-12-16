@@ -1,0 +1,10 @@
+fetch_settings: /etc/ostyr/sla-fetch.yaml
+reports_file: /etc/ostyr/sla-reports.yaml
+output_dir: /var/lib/ostyr-sla/reports
+state_file: /var/lib/ostyr-sla/state.json
+audit_file: /var/lib/ostyr-sla/audit.log
+pg_settings: /etc/ostyr/sla-pg.yaml
+tenant: default
+round_seconds: 3600
+max_gap_seconds: 120
+heartbeat_file: /run/ostyr-heartbeat/sla

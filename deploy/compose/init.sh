@@ -25,6 +25,7 @@ readonly GRC_UID=65523
 readonly ATTACK_PATHS_UID=65522
 readonly HUNT_UID=65521
 readonly ONCALL_UID=65520
+readonly SLA_UID=61179
 readonly SYNTHETIC_UID=61181
 readonly STATUSPAGE_UID=61180
 readonly WAF_UID=61183
@@ -83,8 +84,8 @@ readonly NATS_CLAIM_SUBJECT='desktop.claim.*.*'
 readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage)
-readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla)
+readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
 readonly EVENTS_TENANT=default
@@ -219,6 +220,7 @@ expected_owner() {
     oncall_pg_password) printf '%s:%s' "$ONCALL_UID" "$ONCALL_UID" ;;
     synthetic_pg_password | clickhouse_synthetic_password) printf '%s:%s' "$SYNTHETIC_UID" "$SYNTHETIC_UID" ;;
     statuspage_pg_password | clickhouse_statuspage_password) printf '%s:%s' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;
+    sla_pg_password | sla_clickhouse_password) printf '%s:%s' "$SLA_UID" "$SLA_UID" ;;
     waf/front.key) printf '%s:%s' "$WAF_UID" "$WAF_UID" ;;
     zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
@@ -228,7 +230,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
-    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf '400' ;;
+    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf '400' ;;
     clickhouse_events_password | enrol_store.key | command_routine_seed) printf '400' ;;
     *) printf '600' ;;
     esac
@@ -516,13 +518,40 @@ make_clickhouse_users() {
                 </$CLICKHOUSE_DATABASE>
             </databases>
         </statuspage>
+        <slametrics>
+            <password_sha256_hex>${hashes[slametrics]}</password_sha256_hex>
+            <networks><ip>$CLICKHOUSE_SUBNET</ip></networks>
+            <profile>reader</profile>
+            <grants>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.metric_samples</query>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.metric_rollup_1m</query>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.metric_rollup_1h</query>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.metric_rollup_1d</query>
+            </grants>
+            <databases>
+                <$CLICKHOUSE_DATABASE>
+                    <metric_samples>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </metric_samples>
+                    <metric_rollup_1m>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </metric_rollup_1m>
+                    <metric_rollup_1h>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </metric_rollup_1h>
+                    <metric_rollup_1d>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </metric_rollup_1d>
+                </$CLICKHOUSE_DATABASE>
+            </databases>
+        </slametrics>
     </users>
 </clickhouse>
 CONF
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name"
         if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
-            printf 'error: %s is not the file init.sh renders from the seven password files, delete it and run init again\n' "$name" >&2
+            printf 'error: %s is not the file init.sh renders from the eight password files, delete it and run init again\n' "$name" >&2
             exit 1
         fi
     else
@@ -1068,6 +1097,8 @@ make_copy_file hunt_clickhouse_password clickhouse_events_password
 make_copy_file oncall_pg_password pg_service_password
 make_copy_file synthetic_pg_password pg_service_password
 make_copy_file statuspage_pg_password pg_service_password
+make_copy_file sla_pg_password pg_service_password
+make_copy_file sla_clickhouse_password clickhouse_slametrics_password
 make_masterkey
 make_random_file zitadel_db_password base64
 make_zitadel_db_yaml

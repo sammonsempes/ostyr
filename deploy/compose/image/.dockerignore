@@ -30,6 +30,8 @@
 !ostyr-healthcheck
 !ostyr-synthetic
 !ostyr-status-page
+!ostyr-sla-report
 !synthetic-state
 !status-state
+!sla-state
 !passkey-state

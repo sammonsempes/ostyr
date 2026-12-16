@@ -526,6 +526,7 @@ HEARTBEAT_SERVICES = {
     "metricalerts": (65527, 395, 263950),
     "synthetic": (61181, 1100, 43390),
     "statuspage": (61180, 600, 600),
+    "sla": (61179, 5130, 4965),
 }
 OTHER_UID = 65532
 
@@ -755,6 +756,32 @@ MUTANTS.update(
         "other_service_on_relay_edge": lambda text: replace_once(text, WEB_NETWORKS, WEB_NETWORKS + "      relay_edge: {}\n"),
         "platform_default_address_moved": lambda text: replace_once(text, "ipv4_address: 172.29.63.12\n", "ipv4_address: 172.29.63.13\n"),
         "relay_edge_address_moved": lambda text: replace_once(text, "ipv4_address: 172.29.65.10\n", "ipv4_address: 172.29.65.11\n"),
+    }
+)
+
+SLA_SECRETS = "    secrets: [pg_ca, sla_pg_password, sla_clickhouse_password]\n"
+SLA_VOLUME = "      - slastate:/var/lib/ostyr-sla\n"
+SLA_USER = "    user: 61179:61179\n"
+SLA_MUTANTS = status_service_mutants("sla", 61179, 61180, SLA_SECRETS, SLA_VOLUME, "statusstate")
+SLA_MUTANTS["sla_key_secret_added"] = SLA_MUTANTS.pop("sla_key_secret")
+MUTANTS.update(SLA_MUTANTS)
+MUTANTS.update(
+    {
+        "sla_uid_unlisted_in_block": lambda text: replace_once(text, SLA_USER, "    user: 61170:61170\n"),
+        "sla_stop_grace_too_small": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", "    stop_grace_period: 69s\n"),
+        "sla_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", ""),
+        "sla_heartbeat_under_state": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", SLA_VOLUME, SLA_VOLUME + "      - slastate:/run/ostyr-heartbeat/state\n"
+        ),
+        "sla_clickhouse_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", "      clickhouse:\n        condition: service_healthy\n", ""
+        ),
+        "sla_chschema_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  sla:\n", "      chschema:\n        condition: service_completed_successfully\n", ""
+        ),
+        "sla_on_relay_edge": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    sysctls:\n", "    networks:\n      relay_edge: {}\n    sysctls:\n"),
+        "sla_secret_clickhouse_slametrics": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("]", ", clickhouse_slametrics_password]")),
+        "sla_secret_reader_copy": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("sla_clickhouse_password", "metricalerts_clickhouse_password")),
     }
 )
 
