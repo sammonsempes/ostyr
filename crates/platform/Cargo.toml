@@ -58,6 +58,7 @@ async-nats = { version = "0.52", default-features = false, features = ["ring", "
 bytes = "1.12.1"
 command-issue = { version = "0.0.0", path = "../command-issue" }
 postcard = { version = "1.1.3", features = ["use-std"] }
+remote-desktop = { version = "0.0.0", path = "../remote-desktop" }
 siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 signal-hook = "0.4.6"
 

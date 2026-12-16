@@ -66,7 +66,7 @@ const ALLOWED_SECONDS: i64 = 604;
 const STATEMENTS_PER_REQUEST: usize = 3;
 
 
-const BUDGET_WITH_PHISHING: usize = 94;
+const BUDGET_WITH_PHISHING: usize = 98;
 
 
 const ROUTES: usize = 3;

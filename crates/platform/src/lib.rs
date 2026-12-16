@@ -22,6 +22,10 @@ pub mod phishing;
 #[cfg(windows)]
 pub mod phishing_unsupported;
 pub mod policies;
+#[cfg(unix)]
+pub mod remote_desktop;
+#[cfg(windows)]
+pub mod remote_desktop_unsupported;
 pub mod serve;
 pub mod sla;
 pub mod software;

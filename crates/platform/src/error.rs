@@ -95,6 +95,16 @@ pub enum PlatformError {
     PhishingUnsupported,
     #[error("the phishing module cannot name its isolation program: {0}")]
     PhishingIsolation(#[source] phishing_report::error::TriageError),
+    #[error("settings.{0} is required by the remote_desktop module")]
+    MissingRemoteDesktopSetting(&'static str),
+    #[error("the remote_desktop module needs the remote_shell module: its access routes create and approve the requests")]
+    RemoteDesktopNeedsShell,
+    #[error("the remote_desktop module needs the commands module: its orders are signed and published there")]
+    RemoteDesktopNeedsCommands,
+    #[error("the remote_desktop module has no runtime")]
+    MissingRemoteDesktopRuntime,
+    #[error("the remote_desktop module is not available on this platform")]
+    RemoteDesktopUnsupported,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

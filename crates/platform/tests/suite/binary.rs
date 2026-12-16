@@ -267,7 +267,7 @@ fn interrupt(child: &Child) -> TestResult {
 }
 
 
-fn serve_then_interrupt(module_file: &Path) -> TestResult {
+pub fn serve_then_interrupt(module_file: &Path) -> TestResult {
     let mut child = Command::new(PROGRAM)
         .arg(module_file)
         .stdin(Stdio::null())

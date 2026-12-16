@@ -20,12 +20,14 @@ use core_api::state::build_state_from_files;
 use core_api::types::{SharedListener, SharedState};
 use core_audit::model::{NewEntry, Outcome};
 use core_auth::rbac::{builtin_catalog, permission_set};
-use core_config::reload::{current_config, reload, ReloadOutcome};
+use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
+use core_pg::settings::PgSettings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use platform::commands::{append_record, open_commands, CommandsFiles, CommandsRuntime};
 use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
+use platform::remote_desktop::{open_remote_desktop, remote_desktop_files_of, DesktopRuntime};
 use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
 use remote_shell::approval::LIST_SQL;
@@ -39,6 +41,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
+
+
+pub const DESKTOP_MODULES: &str = "remote_shell, commands, remote_desktop";
 
 
 const PG_PASSWORD: &str = "p";
@@ -130,6 +135,8 @@ pub struct Site {
     pub runtime: CommandsRuntime,
     pub script: Arc<Script>,
     pub listener: SharedListener,
+    pub desktop: Option<DesktopRuntime>,
+    pub engine: Arc<ReloadEngine<PgSettings>>,
     pub module_file: PathBuf,
     pub audit_log: PathBuf,
     pub nats: Stub,
@@ -246,9 +253,9 @@ fn answer(script: &Script, sql: &str) -> Reply {
 
 
 /// The module file of a site; `extra` writes more files under `dir` (it may replace the keys file) and returns more `commands.*` lines.
-pub fn module_text_with(dir: &Path, port: u16, extra: &dyn Fn(&Path) -> Result<String, TestError>) -> Result<String, TestError> {
+pub fn module_text_with(dir: &Path, port: u16, modules: &str, extra: &dyn Fn(&Path) -> Result<String, TestError>) -> Result<String, TestError> {
     let base = commands_lines_for(dir, port)?;
-    Ok(format!("{}{}{}", module_text("commands", &dir.join("pg.yaml")), base, extra(dir)?))
+    Ok(format!("{}{}{}", module_text(modules, &dir.join("pg.yaml")), base, extra(dir)?))
 }
 
 
@@ -279,6 +286,35 @@ pub async fn site_with_runtime(
     more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
     tweak: &dyn Fn(CommandsRuntime) -> CommandsRuntime,
 ) -> Result<Site, TestError> {
+    site_built(limits, pool, SiteInputs { append, more_lines, tweak }, false).await
+}
+
+
+/// A site that also serves `remote_desktop`: its five settings come from `more_lines`.
+pub async fn site_with_desktop(limits: Limits, pool: usize, more_lines: &dyn Fn(&Path) -> Result<String, TestError>) -> Result<Site, TestError> {
+    site_built(
+        limits,
+        pool,
+        SiteInputs {
+            append: append_record,
+            more_lines,
+            tweak: &|runtime| runtime,
+        },
+        true,
+    )
+    .await
+}
+
+
+struct SiteInputs<'a> {
+    append: AppendFn,
+    more_lines: &'a dyn Fn(&Path) -> Result<String, TestError>,
+    tweak: &'a dyn Fn(CommandsRuntime) -> CommandsRuntime,
+}
+
+
+async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop: bool) -> Result<Site, TestError> {
+    let SiteInputs { append, more_lines, tweak } = inputs;
     anchor();
     let (entered_tx, entered) = channel();
     let (gate, release_rx) = channel();
@@ -319,7 +355,10 @@ pub async fn site_with_runtime(
         ),
     )?;
     let module_file = dir.path().join("platform.yaml");
-    fs::write(&module_file, module_text_with(dir.path(), nats.port, more_lines)?)?;
+    fs::write(
+        &module_file,
+        module_text_with(dir.path(), nats.port, if desktop { DESKTOP_MODULES } else { "commands" }, more_lines)?,
+    )?;
     let listener = new_listener();
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, listener.clone(), ACTOR)?;
     let files = CommandsFiles {
@@ -329,13 +368,28 @@ pub async fn site_with_runtime(
     };
     let first = open_commands(&files, &module_file, "acme", "platform", &listener)?;
     let runtime = tweak(CommandsRuntime { limits, append, ..first });
-    let permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
+    let engine = Arc::new(opened);
+    let desktop_runtime = if desktop {
+        let settings = core_config::load::load_module(&module_file)?.settings;
+        let modules = [Module::RemoteShell, Module::Commands, Module::RemoteDesktop];
+        let desktop_files = remote_desktop_files_of(&settings, &modules)?.ok_or("no desktop files")?;
+        Some(open_remote_desktop(&desktop_files, &runtime, "acme", "platform", &listener)?)
+    } else {
+        None
+    };
+    let mut permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
+    let mut mounted = vec![Module::Commands];
+    if desktop {
+        permits.push((Module::RemoteDesktop, Arc::new(Semaphore::new(pool))));
+        mounted.push(Module::RemoteDesktop);
+    }
     let (extra, access, documents) = module_parts(
-        &[Module::Commands],
-        &Arc::new(opened),
+        &mounted,
+        &engine,
         &permits,
         Runtimes {
             commands: Some(&runtime),
+            remote_desktop: desktop_runtime.as_ref(),
             ..Runtimes::default()
         },
     )?;
@@ -356,6 +410,8 @@ pub async fn site_with_runtime(
         runtime,
         script,
         listener,
+        desktop: desktop_runtime,
+        engine,
         module_file,
         audit_log: config.audit_log,
         nats,
@@ -379,6 +435,11 @@ pub async fn post(site: &Site, token: Option<&str>, path: &str, body: String) ->
 
 pub fn body_of(agent: &str) -> String {
     json!({ "agent_id": agent }).to_string()
+}
+
+
+pub fn desktop_of(site: &Site) -> Result<&DesktopRuntime, TestError> {
+    Ok(site.desktop.as_ref().ok_or("no desktop runtime")?)
 }
 
 

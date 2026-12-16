@@ -3,7 +3,9 @@ use core_config::types::SettingsMap;
 use platform::error::PlatformError;
 use platform::merge::{module_of, modules_of, parse_modules, weights_file_of, MAX_MODULES_CHARS, SETTING_MODULES, SETTING_WEIGHTS_FILE};
 use platform::model::Module;
+use platform::permits::module_name;
 use std::path::PathBuf;
+use strum::VariantArray;
 
 
 const LONG_VALUE_CHARS: usize = 10_000;
@@ -15,7 +17,13 @@ const ALL_MODULES: usize = 18;
 const LONGEST_LIST: usize = 167;
 
 
-const EXPECTED_LIMIT: usize = 256;
+const FULL_MODULES: usize = 28;
+
+
+const FULL_LIST: usize = 262;
+
+
+const EXPECTED_LIMIT: usize = 512;
 
 
 const THIRD_INDEX: usize = 2;
@@ -61,7 +69,7 @@ fn the_longest_list_fits_the_limit() -> TestResult {
 
 
 #[test]
-fn the_limit_is_256_characters_and_257_is_refused() -> TestResult {
+fn the_limit_is_512_characters_and_513_is_refused() -> TestResult {
     assert_eq!(MAX_MODULES_CHARS, EXPECTED_LIMIT);
     let padded = |width: usize| format!("alerts{}", " ".repeat(width - "alerts".len()));
     assert_eq!(parse_modules(&padded(MAX_MODULES_CHARS))?, [Module::Alerts]);
@@ -124,5 +132,18 @@ fn the_setting_is_required() -> TestResult {
     assert_eq!(modules_of(&settings), Err(PlatformError::MissingModules));
     settings.insert(SETTING_MODULES.to_owned(), "cmdb".to_owned());
     assert_eq!(modules_of(&settings)?, [Module::Cmdb]);
+    Ok(())
+}
+
+
+#[test]
+fn the_full_twenty_eight_module_list_parses_and_513_characters_is_refused() -> TestResult {
+    let names = Module::VARIANTS.iter().map(|module| module_name(*module)).collect::<Vec<_>>().join(", ");
+    assert_eq!(Module::VARIANTS.len(), FULL_MODULES);
+    assert_eq!(names.chars().count(), FULL_LIST);
+    assert_eq!(parse_modules(&names)?.len(), FULL_MODULES);
+    assert_eq!(module_of("remote_desktop"), Some(Module::RemoteDesktop));
+    let padded = format!("alerts{}", " ".repeat(EXPECTED_LIMIT + 1 - "alerts".len()));
+    assert_eq!(parse_modules(&padded), Err(PlatformError::ModulesTooLong { limit: MAX_MODULES_CHARS }));
     Ok(())
 }
