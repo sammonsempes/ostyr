@@ -74,7 +74,7 @@ readonly READY_ATTEMPTS=150
 readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema crowdsecinit)
-readonly RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage)
+readonly RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla)
 readonly SHOW_FLAG=--show-credentials
 readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\nuser_id: [0-9]{1,32}$'
 

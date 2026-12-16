@@ -302,8 +302,8 @@ expect "the analyst has no audit.read: the remote shell list is 403" test "$(sed
 expect "the analyst has no status.write: opening an incident is 403" test "$(sed -n 's/^analyst_on_status_write //p' <<<"$module_lines")" = 403
 migrations="$(query_migrations 'select namespace || chr(32) || count(*) from public.schema_migrations group by namespace order by namespace')"
 printf 'migrations applied:\n%s\n' "$migrations"
-readonly MIGRATION_NAMESPACES=16
-expect "the 15 modules with a store (risk reads alerts) and the passkey enrolment service applied their migrations, each in its own namespace" test "$(grep -c -E '^[a-z_]+ [0-9]+$' <<<"$migrations")" -eq "$MIGRATION_NAMESPACES"
+readonly MIGRATION_NAMESPACES=18
+expect "the 17 modules with a store (risk reads alerts; cert_inventory, status_page and sla_report come from the synthetic, status page and sla services) and the passkey enrolment service applied their migrations, each in its own namespace" test "$(grep -c -E '^[a-z_]+ [0-9]+$' <<<"$migrations")" -eq "$MIGRATION_NAMESPACES"
 migrations_before="$(query_migrations 'select count(*) from public.schema_migrations')"
 compose "restart"
 expect "the API answers after a restart on the same pgdata" wait_ready
@@ -375,7 +375,7 @@ expect "the relay sits at the address the gateway admits" test "$(inspect_servic
 expect "the relay is on exactly ostyr_relay_edge and ostyr_relay_net" test "$(inspect_service relay '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}')" = "ostyr_relay_edge ostyr_relay_net "
 expect "ostyr_relay_net is internal and holds only the gateway and the relay" test "$(remote "sudo docker network inspect --format '{{.Internal}} {{range .Containers}}{{.Name}} {{end}}' ostyr_relay_net | tr ' ' '\n' | sort | xargs")" \
     = "ostyr-gateway-1 ostyr-relay-1 true"
-expect "ostyr_relay_edge is not internal and holds only the relay" test "$(remote "sudo docker network inspect --format '{{.Internal}} {{range .Containers}}{{.Name}} {{end}}' ostyr_relay_edge | xargs")" = "false ostyr-relay-1"
+expect "ostyr_relay_edge is not internal and holds only the relay and the synthetic prober" test "$(remote "sudo docker network inspect --format '{{.Internal}} {{range .Containers}}{{.Name}} {{end}}' ostyr_relay_edge | xargs -n1 | sort | xargs")" = "false ostyr-relay-1 ostyr-synthetic-1"
 expect "the secret files have the expected owners and modes" test "$(remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/gateway_tls.key secrets/nats_gateway_password secrets/nats_admin_password secrets/nats.conf secrets/nats_server.key secrets/agent.key secrets/agent_ca.crt | sed 's#secrets/##' | xargs")" \
     = "gateway_tls.key 600 65534:65534 nats_gateway_password 600 65534:65534 nats_admin_password 600 0:0 nats.conf 600 0:0 nats_server.key 600 0:0 agent.key 600 0:0 agent_ca.crt 644 0:0"
 expect "init.sh refuses a nats.conf that is not its own rendering (one line only)" remote "sudo rm -rf natsplant && sudo mkdir natsplant && sudo cp -a compose/init.sh natsplant/ && sudo cp -a compose/secrets natsplant/secrets \
@@ -858,9 +858,32 @@ for triple in siem:65529 metrics:65528 detection:65526 gateway:65534 relay:65531
     expect "a restarted $service is starting, not healthy, before its first touch, then healthy" \
         test "$(grep -c -x -e "restart_health_$service starting" -e "restart_healthy_$service 1" <<<"$bus_proofs")" = 2
 done
-expect "the probes caused no refused handshake at the gateway or the relay" \
-    test "$(grep -c -x -e 'gateway_refused_handshakes 0' -e 'relay_refused_connections 0' <<<"$bus_proofs")" = 2
+expect "no handshake other than the relay-tcp probe's bare connection ended at the gateway, none was refused at the relay, and the probe's own count stays within one per interval" \
+    test "$(grep -c -x -e 'gateway_refused_handshakes 0' -e 'relay_refused_connections 0' -e 'gateway_probe_endings_within_bound 1' <<<"$bus_proofs")" = 3
 expect "the relay refusal count fires on 30 connections from one source (the zero above is a real zero)" grep -qx 'relay_counter_fires 1' <<<"$bus_proofs"
+sla_container="$(service_container sla)"
+sla_proofs="$(remote "cd compose && sudo bash tests/sla-proof.sh secrets/ca.crt $sla_container $NATS_BOX_IMAGE")"
+printf '%s\n' "$sla_proofs"
+expect "sla migrated, completed its first round without a failure and is healthy" test "$(grep -c -x -e 'sla_round_logged 1' -e 'sla_health_after_first_round healthy' -e 'sla_failed_rounds 0' <<<"$sla_proofs")" = 3
+expect "the first report is stored and GET /sla/reports lists it for lab-analyst and lab-reader, 403 for the responder, 401 without a token" test "$(grep -c -x -e 'sla_first_report_stored 1' -e 'list_status 200' -e 'get_status 200' -e 'csv_status 200' -e 'reader_list_status 200' -e 'responder_list_status 403' -e 'no_token_list_status 401' <<<"$sla_proofs")" = 7
+expect "with no samples the report holds both services as unknown, never up" grep -qx 'get_unknown_services 2' <<<"$sla_proofs"
+expect "a row of tenant other is visible to reader and invisible to slametrics on all four metric tables, and the views still fill the rollups" test "$(grep -c -x -e 'reader_other_metric_[a-z0-9_]* [1-9][0-9]*' -e 'slametrics_other_metric_[a-z0-9_]* 0' -e 'default_rows_equal_metric_[a-z0-9_]* 1' <<<"$sla_proofs")" = 12
+expect "slametrics cannot read events, write, lift readonly or widen the row policy with additional_table_filters" test "$(grep -c -x -e 'slametrics_events_code 497' -e 'slametrics_insert_code 497' -e 'slametrics_lift_readonly_code 164' <<<"$sla_proofs")" = 3
+expect "metricalerts still reads metric_samples as reader and raises its alert for tenant default only" test "$(grep -c -x -e 'metricalerts_alert_rows [1-9][0-9]*' -e 'metricalerts_other_tenant_alerts 0' <<<"$sla_proofs")" = 2
+expect "a seeded month is read through the hour rollup: platform-health below 100 percent with 3600 down seconds, relay-tcp unknown" test "$(grep -c -x -e 'second_report_availability name:platform-health,availability_percent:99.8611 name:relay-tcp,availability_percent:null' -e 'second_report_down_seconds 3600' <<<"$sla_proofs")" = 2
+expect "sla mounts exactly its settings directory, state volume, the CA and its two password copies" grep -qx 'sla_mounts /etc/ostyr /run/secrets/pg_ca /run/secrets/sla_clickhouse_password /run/secrets/sla_pg_password /var/lib/ostyr-sla' <<<"$sla_proofs"
+expect "SIGTERM stops sla with exit code 0 within its 70 second grace, never killed" test "$(grep -c -x -E -e 'sla_exit_code 0' -e 'sla_stopped_by_signal 1' -e 'sla_stop_timeout 70' -e 'sla_stop_seconds ([0-9]|[1-6][0-9])' <<<"$sla_proofs")" = 4
+expect "sla runs as 61179 and no secret text is in its log" test "$(grep -c -x -e 'sla_user 61179:61179' -e 'sla_log_secret_hits 0' <<<"$sla_proofs")" = 2
+expect "the sla password copies are 400 for 61179 and equal their sources" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/sla_pg_password secrets/sla_clickhouse_password | xargs \
+    | grep -qx 'secrets/sla_pg_password 400 61179:61179 secrets/sla_clickhouse_password 400 61179:61179' && sudo cmp secrets/sla_pg_password secrets/pg_service_password && sudo cmp secrets/sla_clickhouse_password secrets/clickhouse_slametrics_password"
+for check in readonly cap no-new publish; do
+    case "$check" in
+    readonly) expect "the sla root filesystem is read-only" test "$(inspect_service sla '{{.HostConfig.ReadonlyRootfs}}')" = true ;;
+    cap) expect "the sla service drops every capability" test "$(inspect_service sla '{{.HostConfig.CapDrop}}')" = "[ALL]" ;;
+    no-new) expect "the sla service has no-new-privileges" test "$(inspect_service sla '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]" ;;
+    publish) expect "sla publishes no port" test -z "$(published_ports sla)" ;;
+    esac
+done
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

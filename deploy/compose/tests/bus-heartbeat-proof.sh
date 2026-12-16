@@ -43,8 +43,16 @@ wait_until() {
     return 1
 }
 
+readonly PROBE_ENDED_TEXT='handshake failed: the connection failed'
+readonly PROBE_INTERVAL_SECONDS=30
+readonly PROBE_SLACK=2
+
 gateway_refusals() {
-    docker logs "$(container_of gateway)" 2>&1 | grep -c -i -e 'handshake failed' || true
+    docker logs "$(container_of gateway)" 2>&1 | grep -i -e 'handshake failed' | grep -v -c -i -e "$PROBE_ENDED_TEXT" || true
+}
+
+gateway_probe_endings() {
+    docker logs "$(container_of gateway)" 2>&1 | grep -c -i -e "$PROBE_ENDED_TEXT" || true
 }
 
 relay_refusals() {
@@ -52,6 +60,9 @@ relay_refusals() {
 }
 
 gateway_refusals_before="$(gateway_refusals)"
+gateway_probe_endings_before="$(gateway_probe_endings)"
+started_seconds="$(date +%s)"
+readonly gateway_probe_endings_before started_seconds
 relay_refusals_before="$(relay_refusals)"
 readonly gateway_refusals_before relay_refusals_before
 
@@ -100,6 +111,8 @@ for triple in $SERVICES; do
 done
 
 printf 'gateway_refused_handshakes %s\n' "$(($(gateway_refusals) - gateway_refusals_before))"
+probe_bound=$((($(date +%s) - started_seconds) / PROBE_INTERVAL_SECONDS + PROBE_SLACK))
+[[ "$(($(gateway_probe_endings) - gateway_probe_endings_before))" -le "$probe_bound" ]] && printf 'gateway_probe_endings_within_bound 1\n' || printf 'gateway_probe_endings_within_bound 0\n'
 printf 'relay_refused_connections %s\n' "$(($(relay_refusals) - relay_refusals_before))"
 
 readonly FLOOD_CONNECTIONS=30

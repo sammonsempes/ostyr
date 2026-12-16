@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -299,7 +299,7 @@ readonly CROWDSEC_UID=61182
 readonly WAF_UID=61183
 readonly NEW_BLOCK_FLOOR=61150
 readonly NEW_BLOCK_CEILING=61181
-readonly NEW_BLOCK_UIDS="statuspage=61180 synthetic=61181"
+readonly NEW_BLOCK_UIDS="sla=61179 statuspage=61180 synthetic=61181"
 
 uid_lines_are_valid() {
     local table="${1-$NEW_BLOCK_UIDS}"
@@ -641,7 +641,7 @@ init_makes_the_grc_and_attackpaths_secrets() {
     grep -qx 'readonly GRC_UID=65523' "$CH_INIT_FILE" && grep -qx 'readonly ATTACK_PATHS_UID=65522' "$CH_INIT_FILE" \
         && grep -qF 'grc_pg_password) printf '"'"'%s:%s'"'"' "$GRC_UID" "$GRC_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF 'attack_paths_pg_password) printf '"'"'%s:%s'"'"' "$ATTACK_PATHS_UID" "$ATTACK_PATHS_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qF '| certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file grc_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file attack_paths_pg_password pg_service_password' "$CH_INIT_FILE"
 }
 
@@ -745,7 +745,7 @@ init_makes_the_hunt_and_oncall_secrets() {
     grep -qx 'readonly HUNT_UID=65521' "$CH_INIT_FILE" && grep -qx 'readonly ONCALL_UID=65520' "$CH_INIT_FILE" \
         && grep -qF 'hunt_pg_password | hunt_clickhouse_password) printf '"'"'%s:%s'"'"' "$HUNT_UID" "$HUNT_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF 'oncall_pg_password) printf '"'"'%s:%s'"'"' "$ONCALL_UID" "$ONCALL_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qF '| attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file hunt_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file hunt_clickhouse_password clickhouse_events_password' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file oncall_pg_password pg_service_password' "$CH_INIT_FILE"
 }
@@ -784,7 +784,7 @@ certs_file_uses_only_its_inputs() {
 
 init_makes_the_certs_secret() {
     grep -qx 'readonly CERTS_UID=65524' "$CH_INIT_FILE" && grep -qF 'certs_pg_password) printf '"'"'%s:%s'"'"' "$CERTS_UID" "$CERTS_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf' "$CH_INIT_FILE" && grep -qx 'make_copy_file certs_pg_password pg_service_password' "$CH_INIT_FILE"
+        && grep -qF '| nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf' "$CH_INIT_FILE" && grep -qx 'make_copy_file certs_pg_password pg_service_password' "$CH_INIT_FILE"
 }
 
 detection_file_uses_only_its_secrets() {
@@ -825,7 +825,7 @@ metrics_cmdb_is_wired() {
 
 init_makes_the_detection_secrets() {
     grep -qx 'readonly DETECTION_UID=65526' "$CH_INIT_FILE" && grep -qF 'detection_pg_password | nats_detection_password) printf' "$CH_INIT_FILE" \
-        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf' "$CH_INIT_FILE" \
+        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file detection_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_random_file nats_detection_password base64' "$CH_INIT_FILE"
 }
 
@@ -910,7 +910,7 @@ zitadel_networks_are_isolated() {
         '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
         '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24' \
         '  waf_cs:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.75.0/24' '  waf_status:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.76.0/24')" ]] \
-        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 16 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 17 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
         && [[ "$(named_service platform | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]]
 }
 
@@ -1653,7 +1653,7 @@ build_makes_the_binaries_executable() {
 }
 
 readonly HEARTBEAT_DIR=/run/ostyr-heartbeat
-readonly HEARTBEAT_SERVICES="playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage"
+readonly HEARTBEAT_SERVICES="playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla"
 readonly HEARTBEAT_PERIOD_SECONDS=60
 readonly HEARTBEAT_MARGIN_SECONDS=60
 readonly HEARTBEAT_AGE_CEILING=86400
@@ -1704,6 +1704,7 @@ heartbeat_pg_name() {
     metricalerts) printf '%s' metric-alerts-pg ;;
     synthetic) printf '%s' synthetic-pg ;;
     statuspage) printf '%s' status-page-pg ;;
+    sla) printf '%s' sla-pg ;;
     playbooks | certs | grc | hunt | oncall) printf '%s-pg' "$1" ;;
     *) return 1 ;;
     esac
@@ -1715,6 +1716,7 @@ heartbeat_settings_name() {
     metricalerts) printf '%s' metric-alerts ;;
     synthetic) printf '%s' synthetic ;;
     statuspage) printf '%s' status-page-server ;;
+    sla) printf '%s' sla ;;
     playbooks | certs | grc | hunt | oncall) printf '%s' "$1" ;;
     *) return 1 ;;
     esac
@@ -1769,12 +1771,13 @@ heartbeat_round_bound() {
         ;;
     synthetic) printf '%s' $((SYNTHETIC_COMPOSE_AGE - HEARTBEAT_PERIOD_SECONDS - HEARTBEAT_MARGIN_SECONDS)) ;;
     statuspage) printf '%s' $((STATUSPAGE_COMPOSE_AGE - HEARTBEAT_PERIOD_SECONDS - HEARTBEAT_MARGIN_SECONDS)) ;;
+    sla) sla_round_bound ;;
     *) return 1 ;;
     esac
 }
 
 heartbeat_start_bound() {
-    local service="$1" pg_file connect statement per_statement deadline one read_bound alerts own grc_round
+    local service="$1" pg_file connect statement per_statement deadline one read_bound alerts own grc_round round
     pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml"
     connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" \
         && deadline="$(crate_number core-pg/src/settings.rs MAX_DEADLINE_SECS)" && alerts="$(migration_count alerts/src/store.rs)" || return 1
@@ -1797,6 +1800,7 @@ heartbeat_start_bound() {
         ;;
     certs | synthetic) own="$(migration_count cert-inventory/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
     statuspage) printf '%s' "$STATUSPAGE_COMPOSE_AGE" ;;
+    sla) own="$(migration_count sla-report/src/store.rs)" && round="$(sla_round_bound)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + own * one + round)) ;;
     oncall) own="$(migration_count oncall/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
     playbooks)
         own="$(migration_count response-playbooks/src/runs.rs)" || return 1
@@ -1823,7 +1827,8 @@ heartbeat_service_is_pinned() {
     [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]] || return 1
     round="$(heartbeat_round_bound "$service")" && floor_start="$(heartbeat_start_bound "$service")" || return 1
     floor_age=$((HEARTBEAT_PERIOD_SECONDS + round + HEARTBEAT_MARGIN_SECONDS))
-    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" && "$start" -ge "$floor_start" ]] && ! grep -q 'CMD-SHELL' <<<"$block"
+    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" && "$start" -ge "$floor_start" ]] && ! grep -q 'CMD-SHELL' <<<"$block" \
+        && { [[ "$service" != sla ]] || sla_max_age_follows_the_crate_rule "$age"; }
 }
 
 heartbeat_services_are_pinned() {
@@ -2476,17 +2481,17 @@ clickhouse_users_are_least_privilege() {
     local users
     users="$(sed -n '/^<clickhouse>$/,/^<\/clickhouse>$/p' "$CH_INIT_FILE")"
     ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e 'no_password' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
-        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 7 ]] \
-        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 7 ]] \
+        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 8 ]] \
+        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 8 ]] \
         && grep -qF 'readonly CLICKHOUSE_SUBNET=172.29.63.0/24' "$CH_INIT_FILE" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 9 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 13 ]] \
         && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
-        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 2 ]] \
+        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 6 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \
         && grep -qF 'GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, SELECT, INSERT ON $CLICKHOUSE_DATABASE.*' <<<"$users"
 }
@@ -2529,7 +2534,7 @@ platform_holds_only_the_events_password() {
 
 clickhouse_init_refuses_other_users() {
     grep -qF 'if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then' "$CH_INIT_FILE" \
-        && grep -qF 'is not the file init.sh renders from the seven password files' "$CH_INIT_FILE"
+        && grep -qF 'is not the file init.sh renders from the eight password files' "$CH_INIT_FILE"
 }
 
 nats_has() {
@@ -2831,6 +2836,7 @@ every_service_mounts_only_its_volumes() {
         && [[ "$(service_items oncall volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - oncallstate:/var/lib/ostyr-oncall' ]] \
         && [[ "$(service_items synthetic volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - syntheticstate:/var/lib/ostyr-synthetic' ]] \
         && [[ "$(service_items statuspage volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - statusstate:/var/lib/ostyr-status-page' ]] \
+        && [[ "$(service_items sla volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - slastate:/var/lib/ostyr-sla' ]] \
         && [[ "$(service_items natsinit volumes)" == '      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro' ]]
 }
 
@@ -2847,12 +2853,12 @@ only_postgres_adds_capabilities() {
 only_postgres_adds_capabilities_listed() {
     [[ "$(count_lines 'cap_add')" -eq 1 ]] && service_has_key postgres cap_add && ! service_has_key platform cap_add && ! service_has_key web cap_add && ! service_has_key playbooks cap_add \
         && ! service_has_key nats cap_add && ! service_has_key gateway cap_add && ! service_has_key relay cap_add \
-        && ! service_has_key clickhouse cap_add && ! service_has_key chschema cap_add && ! service_has_key synthetic cap_add && ! service_has_key statuspage cap_add
+        && ! service_has_key clickhouse cap_add && ! service_has_key chschema cap_add && ! service_has_key synthetic cap_add && ! service_has_key statuspage cap_add && ! service_has_key sla cap_add
 }
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  slastate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -2865,7 +2871,7 @@ definitions_are_pinned() {
         '  nats_siem_password:' '    file: ./secrets/nats_siem_password' '  nats_metrics_password:' '    file: ./secrets/nats_metrics_password' '  metrics_pg_password:' '    file: ./secrets/metrics_pg_password' \
         '  metricalerts_pg_password:' '    file: ./secrets/metricalerts_pg_password' '  metricalerts_clickhouse_password:' '    file: ./secrets/metricalerts_clickhouse_password' \
         '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password' '  certs_pg_password:' '    file: ./secrets/certs_pg_password' '  grc_pg_password:' '    file: ./secrets/grc_pg_password' '  attack_paths_pg_password:' '    file: ./secrets/attack_paths_pg_password' '  hunt_pg_password:' '    file: ./secrets/hunt_pg_password' '  hunt_clickhouse_password:' '    file: ./secrets/hunt_clickhouse_password' '  oncall_pg_password:' '    file: ./secrets/oncall_pg_password' '  synthetic_pg_password:' '    file: ./secrets/synthetic_pg_password' '  statuspage_pg_password:' '    file: ./secrets/statuspage_pg_password' \
-        '  clickhouse_synthetic_password:' '    file: ./secrets/clickhouse_synthetic_password' '  clickhouse_statuspage_password:' '    file: ./secrets/clickhouse_statuspage_password' \
+        '  clickhouse_synthetic_password:' '    file: ./secrets/clickhouse_synthetic_password' '  clickhouse_statuspage_password:' '    file: ./secrets/clickhouse_statuspage_password' '  sla_pg_password:' '    file: ./secrets/sla_pg_password' '  sla_clickhouse_password:' '    file: ./secrets/sla_clickhouse_password' \
         '  zitadel_db_password:' '    file: ./secrets/zitadel_db_password' '  zitadel_db:' '    file: ./secrets/zitadel_db.yaml' '  zitadel_masterkey:' '    file: ./secrets/zitadel_masterkey' \
         '  zitadel_tls_key:' '    file: ./secrets/zitadel_server.key' '  zitadel_tls_cert:' '    file: ./secrets/zitadel_server.crt' '  zitadel_login_token:' '    file: ./secrets/zitadel-out/login-client.pat' \
         '  enrol_store_key:' '    file: ./secrets/enrol_store.key')"
@@ -3100,9 +3106,9 @@ init_makes_the_status_secrets() {
     grep -qx 'readonly SYNTHETIC_UID=61181' "$CH_INIT_FILE" && grep -qx 'readonly STATUSPAGE_UID=61180' "$CH_INIT_FILE" \
         && grep -qF 'synthetic_pg_password | clickhouse_synthetic_password) printf '"'"'%s:%s'"'"' "$SYNTHETIC_UID" "$SYNTHETIC_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF 'statuspage_pg_password | clickhouse_statuspage_password) printf '"'"'%s:%s'"'"' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| oncall_pg_password | synthetic_pg_password | statuspage_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qF '| oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file synthetic_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file statuspage_pg_password pg_service_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage)' "$CH_INIT_FILE"
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics)' "$CH_INIT_FILE"
 }
 
 clickhouse_status_users_are_least_privilege() {
@@ -3125,6 +3131,107 @@ build_makes_the_status_state_private() {
         && grep -qx 'COPY --chown=61181:61181 synthetic-state/ /var/lib/ostyr-synthetic/' "$DOCKERFILE" && grep -qx 'COPY --chown=61180:61180 status-state/ /var/lib/ostyr-status-page/' "$DOCKERFILE" \
         && grep -qF -- '-p synthetic-checks --bin ostyr-synthetic -p status-page --bin ostyr-status-page' "$BUILD_FILE" && grep -qx '!ostyr-synthetic' "$DOCKERIGNORE_FILE" \
         && grep -qx '!ostyr-status-page' "$DOCKERIGNORE_FILE" && grep -qx '!synthetic-state' "$DOCKERIGNORE_FILE" && grep -qx '!status-state' "$DOCKERIGNORE_FILE"
+}
+
+readonly SLA_UID=61179
+readonly SLA_CALL_SECONDS=30
+readonly SLA_CRATE_MARGIN_SECONDS=300
+readonly SLA_CLICKHOUSE_TABLES="metric_samples metric_rollup_1m metric_rollup_1h metric_rollup_1d"
+
+sla_round_bound() {
+    local definitions services timeout_ms periods
+    definitions="$(grep -c '^  - id: ' "$CONFIG_DIR/sla-reports.yaml")" && services="$(flow_list_count "$CONFIG_DIR/sla-reports.yaml" services)" \
+        && timeout_ms="$(setting_number "$CONFIG_DIR/sla-fetch.yaml" timeout_ms)" && periods="$(crate_number sla-report/src/schedule.rs MAX_DUE_PERIODS)" || return 1
+    grep -qxF 'pub const CALL_DEADLINE: Duration = Duration::from_secs(30);' "$CRATES_DIR/sla-report/src/session.rs" || return 1
+    printf '%s' $((SLA_CALL_SECONDS + definitions * periods * (services * timeout_ms / MILLIS_PER_SECOND + SLA_CALL_SECONDS)))
+}
+
+sla_max_age_follows_the_crate_rule() {
+    local round_seconds round
+    round_seconds="$(setting_number "$CONFIG_DIR/sla.yaml" round_seconds)" && round="$(sla_round_bound)" || return 1
+    [[ "$1" -ge $((round_seconds + round + SLA_CRATE_MARGIN_SECONDS)) ]]
+}
+
+sla_stop_grace_is_the_call_bound() {
+    local timeout_ms
+    timeout_ms="$(setting_number "$CONFIG_DIR/sla-fetch.yaml" timeout_ms)" || return 1
+    [[ "$(stop_grace_seconds sla)" == "$((SLA_CALL_SECONDS + timeout_ms / MILLIS_PER_SECOND + STOP_MARGIN_SECONDS))" ]]
+}
+
+sla_is_hardened() {
+    local block
+    block="$(named_service sla)"
+    consumer_is_hardened sla "$SLA_UID" 'pg_ca, sla_pg_password, sla_clickhouse_password' '"/usr/local/bin/ostyr-sla-report", "/etc/ostyr/sla.yaml"' slastate:/var/lib/ostyr-sla \
+        && ! service_has_key sla networks && grep -qx '    sysctls:' <<<"$block" && [[ "$(service_items sla sysctls)" == '      - net.ipv4.ip_forward=0' ]] \
+        && [[ "$(grep -A1 -x '      postgres:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      clickhouse:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      chschema:' <<<"$block" | tail -n 1)" == '        condition: service_completed_successfully' ]] \
+        && ! grep -q -e '_key' -e clickhouse_reader -e clickhouse_slametrics -e clickhouse_events -e clickhouse_users -e clickhouse_ingest -e clickhouse_metrics -e clickhouse_synthetic \
+            -e clickhouse_statuspage -e metricalerts_ -e statuspage_ -e synthetic_ -e nats_ -e certs_ -e grc_ -e attack_paths -e oncall_ -e hunt_ -e pg_service_password -e '[ []pg_password' \
+            -e relay -e waf_ -e zitadel <<<"$block"
+}
+
+sla_files_are_pinned() {
+    local module_tenant
+    module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
+    [[ -n "$module_tenant" && "$module_tenant" == "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" ]] \
+        && [[ "$(cat "$CONFIG_DIR/sla.yaml")" == "$(printf '%s\n' 'fetch_settings: /etc/ostyr/sla-fetch.yaml' 'reports_file: /etc/ostyr/sla-reports.yaml' 'output_dir: /var/lib/ostyr-sla/reports' \
+            'state_file: /var/lib/ostyr-sla/state.json' 'audit_file: /var/lib/ostyr-sla/audit.log' 'pg_settings: /etc/ostyr/sla-pg.yaml' "tenant: $module_tenant" 'round_seconds: 3600' \
+            'max_gap_seconds: 120' 'heartbeat_file: /run/ostyr-heartbeat/sla')" ]] \
+        && [[ "$(cat "$CONFIG_DIR/sla-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/sla_pg_password' \
+            'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]] \
+        && [[ "$(cat "$CONFIG_DIR/sla-fetch.yaml")" == "$(printf '%s\n' 'url: "https://clickhouse:8443"' 'user: slametrics' 'password_file: /run/secrets/sla_clickhouse_password' \
+            'ca_file: /run/secrets/pg_ca' 'timeout_ms: 10000' 'database: ostyr')" ]] \
+        && ! grep -q -e '\.\.' -e '/run/secrets/clickhouse_' "$CONFIG_DIR/sla.yaml" "$CONFIG_DIR/sla-pg.yaml" "$CONFIG_DIR/sla-fetch.yaml"
+}
+
+sla_reports_name_the_synthetic_checks() {
+    local file="$CONFIG_DIR/sla-reports.yaml" module_tenant names listed
+    module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
+    names="$(sed -n 's/^  - name: \(.*\)$/\1/p' "$CONFIG_DIR/synthetic-checks.yaml" | tr '\n' ',')"
+    listed="$(sed -n 's/^    services: \[\(.*\)\]$/\1/p' "$file" | tr -d ' ')"
+    [[ -n "$module_tenant" && "$names" == "${listed},"  ]] \
+        && [[ "$(grep -c '^  - id: ' "$file")" -eq 1 && "$(grep -c '^    tenant: ' "$file")" -eq 1 && "$(grep -c "^    tenant: $module_tenant\$" "$file")" -eq 1 ]] \
+        && [[ "$(grep -c '^    cadence: monthly$' "$file")" -eq 1 && "$(grep -c '^    cadence: ' "$file")" -eq 1 ]] \
+        && [[ "$(grep -c '^    formats: \[csv, json\]$' "$file")" -eq 1 ]] \
+        && [[ "$(grep -c '^    tenant: ' "$CONFIG_DIR/sla.yaml")" -eq 0 && "$(sed -n 's/^tenant: //p' "$CONFIG_DIR/sla.yaml")" == "$module_tenant" ]]
+}
+
+sla_files_are_plain_ascii() {
+    local name
+    for name in sla.yaml sla-pg.yaml sla-fetch.yaml sla-reports.yaml; do
+        [[ -f "$CONFIG_DIR/$name" ]] && ! LC_ALL=C grep -q -e '[^ -~]' -e '[!&*|>%@`]' -e '^ *#' "$CONFIG_DIR/$name" || return 1
+    done
+}
+
+init_makes_the_sla_secrets() {
+    grep -qx 'readonly SLA_UID=61179' "$CH_INIT_FILE" \
+        && grep -qF 'sla_pg_password | sla_clickhouse_password) printf '"'"'%s:%s'"'"' "$SLA_UID" "$SLA_UID" ;;' "$CH_INIT_FILE" \
+        && grep -qF '| statuspage_pg_password | sla_pg_password | sla_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qx 'make_copy_file sla_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file sla_clickhouse_password clickhouse_slametrics_password' "$CH_INIT_FILE" \
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics)' "$CH_INIT_FILE" \
+        && grep -qF 'crowdsec synthetic statuspage sla)' "$CH_INIT_FILE"
+}
+
+clickhouse_slametrics_user_is_least_privilege() {
+    local users slametrics table
+    users="$(sed -n '/^<clickhouse>$/,/^<\/clickhouse>$/p' "$CH_INIT_FILE")"
+    slametrics="$(sed -n '/^        <slametrics>$/,/^        <\/slametrics>$/p' <<<"$users")"
+    [[ "$(grep -c 'GRANT ' <<<"$slametrics")" -eq 4 && "$(grep -c '<profile>reader</profile>' <<<"$slametrics")" -eq 1 && "$(grep -c '<profile>' <<<"$slametrics")" -eq 1 ]] \
+        && [[ "$(grep -c '<filter>' <<<"$slametrics")" -eq 4 && "$(grep -c "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$slametrics")" -eq 4 ]] \
+        && grep -qF '<password_sha256_hex>${hashes[slametrics]}</password_sha256_hex>' <<<"$slametrics" && ! grep -q -e 'readonly>0' -e 'GRANT [A-Z, ]*ON [^ ]*\*' <<<"$slametrics" \
+        || return 1
+    for table in $SLA_CLICKHOUSE_TABLES; do
+        [[ "$(grep -c "<query>GRANT SELECT ON \$CLICKHOUSE_DATABASE.$table</query>" <<<"$slametrics")" -eq 1 && "$(grep -c "^                    <$table>\$" <<<"$slametrics")" -eq 1 ]] \
+            && [[ "$(sed -n "/^                    <$table>\$/,/^                    <\/$table>\$/p" <<<"$slametrics" | grep -c "<filter>tenant = '\$EVENTS_TENANT'</filter>")" -eq 1 ]] || return 1
+    done
+}
+
+build_makes_the_sla_state_private() {
+    grep -qx 'mkdir -p "\$OUT_DIR/sla-state/reports"' "$BUILD_FILE" && grep -qx 'chmod 0700 "\$OUT_DIR/sla-state" "\$OUT_DIR/sla-state/reports"' "$BUILD_FILE" \
+        && grep -qx 'chmod 0600 "\$OUT_DIR/sla-state/.keep" "\$OUT_DIR/sla-state/reports/.keep"' "$BUILD_FILE" \
+        && grep -qx 'COPY --chown=61179:61179 sla-state/ /var/lib/ostyr-sla/' "$DOCKERFILE" \
+        && grep -qF -- '-p sla-report --bin ostyr-sla-report' "$BUILD_FILE" && grep -qx '!ostyr-sla-report' "$DOCKERIGNORE_FILE" && grep -qx '!sla-state' "$DOCKERIGNORE_FILE"
 }
 
 expect "compose.yaml uses only the allowed YAML shapes" shapes_are_allowed
@@ -3152,6 +3259,14 @@ expect "the public status page is one hosts-only WAF route on its own port 9446 
 expect "init.sh hands the synthetic and status page secrets to 61181 and 61180 and makes the two ClickHouse users" init_makes_the_status_secrets
 expect "the synthetic ClickHouse user may only INSERT into metric_samples and the status page user only SELECT from it for the module tenant under the reader profile" clickhouse_status_users_are_least_privilege
 expect "build.sh, the Dockerfile and .dockerignore ship the two binaries and their private state directories" build_makes_the_status_state_private
+expect "the sla service is hardened, runs as 61179, joins no network but default, waits for postgres, clickhouse and chschema and holds only the CA, its PostgreSQL copy and its ClickHouse copy" sla_is_hardened
+expect "the sla stop grace period is the store call deadline plus the ClickHouse timeout plus 30 seconds" sla_stop_grace_is_the_call_bound
+expect "the sla service files are exactly the shipped ones: module tenant, own password files, user slametrics, the heartbeat file on its own tmpfs" sla_files_are_pinned
+expect "the sla report definition is one monthly report of the module tenant over exactly the synthetic check names" sla_reports_name_the_synthetic_checks
+expect "the sla files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" sla_files_are_plain_ascii
+expect "init.sh hands the sla secrets to 61179, mode 0400, and makes the slametrics ClickHouse user" init_makes_the_sla_secrets
+expect "the slametrics ClickHouse user may only SELECT from the four metric tables, each under a tenant filter for the module tenant, with the reader profile" clickhouse_slametrics_user_is_least_privilege
+expect "build.sh, the Dockerfile and .dockerignore ship the sla binary and its private state directory" build_makes_the_sla_state_private
 
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
     mkdir -p "$COMPOSE_DIR/../../target"
@@ -3180,7 +3295,7 @@ for refused_secret in pg_password pg_service_password pg_server store_key; do
 done
 expect "the web service runs ostyr-web-ui on its own settings file" web_has 'command: \["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"\]'
 expect "the platform trusts the web and WAF addresses only as forwarders, the web UI and passkey enrolment the WAF address only" forwarders_agree_with_addresses
-expect "the module file selects the eighteen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands' "$COMPOSE_DIR/config/module.yaml"
+expect "the module file selects the nineteen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla' "$COMPOSE_DIR/config/module.yaml"
 expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
 expect "the events row policy tenant is the module file tenant" test "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" = "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/module.yaml")"
@@ -3204,7 +3319,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders", "$NATS_CLAIM_SUBJECT"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -3251,7 +3366,7 @@ expect "the detection rules hold the V0 whoami base rule on process.name and its
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck
-expect "the nine round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting" heartbeat_services_are_pinned
+expect "the ten round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting" heartbeat_services_are_pinned
 expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round, bus and gateway service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
 expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
 expect "the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument" bus_services_are_pinned
@@ -3288,7 +3403,7 @@ expect "both ClickHouse services use one pinned image" clickhouse_one_image
 expect "ClickHouse serves HTTPS 8443 only, with its own certificate and users file" clickhouse_serves_https_only
 expect "ClickHouse bounds its memory and keeps free disk space" clickhouse_is_bounded
 expect "compose never lowers max_partitions_per_insert_block, which siem-ingest PARTITION_CHUNK relies on" absent grep -n max_partitions_per_insert_block "$CH_CONFIG_FILE" "$CH_INIT_FILE" "$CH_SCHEMA_FILE" "$COMPOSE_FILE"
-expect "ClickHouse has no default user, seven hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
+expect "ClickHouse has no default user, eight hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema
 expect "ClickHouse answers only POST / and GET /ping, no web page" clickhouse_serves_no_web_page
