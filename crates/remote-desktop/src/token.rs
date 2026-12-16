@@ -110,6 +110,8 @@ pub fn check_times(claims: &RelayClaims, now: u64) -> Result<(), TokenError> {
         Err(TokenError::SessionEndTooLong)
     } else if now >= claims.expires_at {
         Err(TokenError::Expired)
+    } else if now >= claims.session_until {
+        Err(TokenError::SessionEnded)
     } else if claims.not_before > now.saturating_add(CLOCK_SKEW_SECONDS) {
         Err(TokenError::NotYetValid)
     } else {

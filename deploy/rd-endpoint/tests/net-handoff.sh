@@ -20,6 +20,7 @@ readonly DEVICE_UID=1000
 readonly HANDOFF_DIR="/run/user/$DEVICE_UID"
 readonly KEY_ID="relay-1"
 readonly TOKEN_SECONDS=60
+readonly SESSION_SECONDS=120
 readonly READY_ATTEMPTS=30
 readonly REGISTRATION_SECONDS=60
 readonly OBSERVE_SECONDS=12
@@ -248,7 +249,7 @@ setup_all() {
 issue_good() {
     session="$(random_hex)"
     password="$(random_hex)"
-    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS}")"
+    token="$("$token_tool" issue "$work/seed" "{\"key_id\":\"$KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$TOKEN_SECONDS,\"session_seconds\":$SESSION_SECONDS}")"
     secrets+=("$session" "$token" "$password")
 }
 
@@ -390,18 +391,18 @@ case_symlink() { attack_kept symlink; }
 case_owner() { attack_kept owner; }
 
 case_session() {
-    local before
+    local accepted
     say "== session: a stock viewer, the real hbbs and hbbr behind the gate, a token-bearing device half"
     clear_handoff
     vm_script viewer "$CLIENT_RESTART"
-    start_fake_cm
+    accepted="$(accepted_logins)"
     issue_good
     write_handoff good
     vm viewer "sudo env DISPLAY=:99 rustdesk --connect $device_id --password $password >/tmp/rd-conn.log 2>&1 </dev/null; sleep 5; true"
     check "the gate paired the stock viewer with the device half of this session (audit record with viewer_mode tokenless)" audit_has "relay.paired.*viewer_mode.*tokenless"
     check "the handoff file is gone" handoff_gone
     sleep "$OBSERVE_SECONDS"
-    check "the viewer logged in with the file's password (the connection manager received data)" vm device "grep -q read /tmp/fake-cm.log"
+    check "the viewer logged in with the file's password (accepted logins $accepted then $(accepted_logins))" test "$(accepted_logins)" -gt "$accepted"
     check "after the first accepted login the temporary password is no longer the file's" test "$(ipc_password_state "$password")" = different
     vm viewer "sudo pkill -x rustdesk || true; sudo systemctl restart rustdesk; true"
 }
