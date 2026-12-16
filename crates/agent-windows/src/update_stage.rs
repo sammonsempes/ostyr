@@ -136,6 +136,7 @@ pub struct StageEnv {
     pub pending: Mutex<VecDeque<UpdateOrder>>,
     pub swap: SwapEnv,
     pub end: Notify,
+    pub health_deadline: std::time::Duration,
 }
 
 
@@ -373,6 +374,7 @@ pub fn production_stage_env(state_dir: &Path, open: OpenFn, dial: Arc<DialFn>, i
         pending: Mutex::new(VecDeque::new()),
         swap: production_swap(image),
         end: Notify::new(),
+        health_deadline: std::time::Duration::from_secs(crate::update_confirm::HEALTH_DEADLINE_SECONDS),
     }
 }
 

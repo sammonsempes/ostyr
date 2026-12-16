@@ -1,22 +1,27 @@
-//! The start side of a Windows update (W13B4a): the start is counted, a bad install is rolled back to the previous image by two renames.
+//! The start side of a Windows update (W13B4a): the start is counted, a bad install is rolled back to the previous image by two renames; the confirm side (W13B4b): the watchdog thread.
 
 use crate::install::PROGRAM_PATH;
 use crate::lock::open_lock_file;
+use crate::model::LOCK_ATTEMPTS;
 use crate::policy::WORD_STATE_UNREADABLE;
+use crate::serve::judged_directory;
 use crate::types::{OpenFn, OpenImageFn, OpenLockFn, ProtectFn, SwapFn};
 use crate::update_install::{
     abandon_pending, image_digest, location_matches, open_current_image, read_pending, write_pending, write_state, HeldImage, PendingMarker,
     StateFiles, PREVIOUS_FILE, WORD_STATE_UNWRITABLE, WORD_UPDATE_ABORTED,
 };
 use crate::update_stage::{
-    entry_exists, parse_rolled_back, read_capped, remove_if_present, wall_seconds, MAX_ROLLED_BACK, MAX_ROLLED_BACK_BYTES, PENDING_FILE, PROTECT_FN,
-    ROLLED_BACK_FILE, UPDATE_DIR,
+    entry_exists, parse_rolled_back, read_capped, remove_if_present, wall_seconds, StageEnv, MAX_ROLLED_BACK, MAX_ROLLED_BACK_BYTES, PENDING_FILE,
+    PROTECT_FN, ROLLED_BACK_FILE, UPDATE_DIR,
 };
 use crate::update_swap::{production_swap, SwapEnv, PROGRAM_FILE, WORD_INSTALL_FAILED, WORD_PROGRAM_REFUSED};
+use agent_channel::spool::{append_locked, pause_between_lock_attempts};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 
@@ -34,6 +39,19 @@ pub const RESTART_MARGIN_SECONDS: u64 = 120;
 
 /// The failed image's name while a rollback is in flight, beside the program; reaped at every start.
 pub const FAILED_FILE: &str = ".ostyr-agent-windows.failed";
+
+
+pub const REASON_VERSION_MISMATCH: &str = "version_mismatch";
+
+
+pub const REASON_WATCHDOG: &str = "watchdog";
+
+
+pub const STATE_CONFIRMED: &str = "update_confirmed";
+
+
+/// The thread that waits for the first answered heartbeat.
+pub const WATCH_THREAD: &str = "update-watch";
 
 
 pub const REASON_STARTS: &str = "starts";
@@ -401,4 +419,110 @@ pub fn start_gate(ops: &ConfirmOps, state_dir: &Path, spool_line: &mut dyn FnMut
             Gate::Go
         }
     }
+}
+
+
+/// What the confirm decides: the new image is healthy, or it is rolled back for a reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Confirm,
+    Rollback(&'static str),
+}
+
+
+/// One state line into the spool, under the spool directory judge and the spool lock.
+pub fn append_state_line(spool: &Path, line: String) -> io::Result<bool> {
+    judged_directory(spool)
+        .map_err(io::Error::other)
+        .and_then(|_handle| append_locked(std::iter::once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts))
+}
+
+
+/// The update directory held and the marker of an install this very image has to confirm; anything else (no marker, another image, a refusal) is no watch.
+pub fn watched_marker(stage: &StageEnv) -> Option<(sys_windows::types::ProtectedDir, PendingMarker)> {
+    let swap = &stage.swap;
+    let program = swap.program_path.to_str().filter(|program| location_matches(&swap.image.path, program))?;
+    let held = (stage.protect)(&stage.state_dir.join(UPDATE_DIR))
+        .inspect_err(|failure| warn!(%failure, program, "the update directory is refused, no watch"))
+        .ok()?;
+    let marker = read_pending(stage.open, &held.path)
+        .inspect_err(|word| warn!(word, "the pending marker is unreadable, no watch"))
+        .ok()
+        .flatten()?;
+    let digest = image_digest(&swap.image.file)
+        .inspect_err(|word| warn!(word, "the running image cannot be hashed, no watch"))
+        .ok()?;
+    (digest == marker.new_sha256).then_some((held, marker))
+}
+
+
+/// A version that is not the marker's is rolled back at once; else the first answered heartbeat confirms and the deadline rolls back. `None`: the service ended first.
+pub fn watch_verdict(receiver: &Receiver<()>, early: Option<&'static str>, deadline: Duration) -> Option<Verdict> {
+    match early {
+        Some(reason) => Some(Verdict::Rollback(reason)),
+        None => match receiver.recv_timeout(deadline) {
+            Ok(()) => Some(Verdict::Confirm),
+            Err(RecvTimeoutError::Timeout) => Some(Verdict::Rollback(REASON_WATCHDOG)),
+            Err(RecvTimeoutError::Disconnected) => None,
+        },
+    }
+}
+
+
+/// The verdict applied: a confirm removes the marker (`highest` and the new image stay), a rollback is `settle_rollback`.
+pub fn settle_verdict(
+    stage: &StageEnv,
+    held: &sys_windows::types::ProtectedDir,
+    marker: &PendingMarker,
+    verdict: Verdict,
+    spool_line: &mut dyn FnMut(String) -> io::Result<bool>,
+) -> Gate {
+    let rename = |from: &str, to: &str| (stage.swap.rename)(held, from, to);
+    let files = StateFiles {
+        directory: &held.path,
+        rename: &rename,
+    };
+    match verdict {
+        Verdict::Confirm => {
+            match remove_if_present(&files.directory.join(PENDING_FILE)) {
+                Ok(_removed) => spool_state(spool_line, STATE_CONFIRMED, &[("version", marker.version.as_str())]),
+                Err(failure) => error!(kind = ?failure.kind(), "the pending marker was not cleared at the confirm"),
+            }
+            Gate::Go
+        }
+        Verdict::Rollback(reason) => settle_rollback(&stage.swap, stage.open, &files, marker, reason, spool_line),
+    }
+}
+
+
+/// The watch of one installed image: wait for the verdict, apply it, and ask the service to end when the previous image is back.
+pub fn run_watch(
+    stage: &StageEnv,
+    spool: &Path,
+    held: sys_windows::types::ProtectedDir,
+    marker: PendingMarker,
+    receiver: Receiver<()>,
+) -> Option<Gate> {
+    let early = (marker.version != stage.version).then_some(REASON_VERSION_MISMATCH);
+    watch_verdict(&receiver, early, stage.health_deadline).map(|verdict| {
+        let mut spool_line = |line: String| append_state_line(spool, line);
+        let gate = settle_verdict(stage, &held, &marker, verdict, &mut spool_line);
+        if gate == Gate::Restart {
+            stage.end.notify_one();
+        }
+        gate
+    })
+}
+
+
+/// The body of the watch thread.
+pub fn watch_job(
+    stage: Arc<StageEnv>,
+    spool: std::path::PathBuf,
+    held: sys_windows::types::ProtectedDir,
+    marker: PendingMarker,
+    receiver: Receiver<()>,
+) {
+    let ended = run_watch(&stage, &spool, held, marker, receiver);
+    info!(?ended, "the update watch ended");
 }
