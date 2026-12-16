@@ -219,9 +219,10 @@ expect "the platform drops every capability" test "$(remote "sudo docker inspect
 expect "the platform has no-new-privileges" test "$(remote "sudo docker inspect --format '{{.HostConfig.SecurityOpt}}' $platform_container")" = "[no-new-privileges:true]"
 expect "no secret value is in the platform environment" absent remote "sudo docker inspect --format '{{.Config.Env}}' $platform_container | grep -i -e password -e BEGIN"
 expect "only the WAF 8443, 9443, 9445 and 9446, the relay and the loopback break-glass 18443 and 19443 are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445 9446 18443 19443"
-project_listing="$(remote "find compose -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\\n' | sort | xargs")"
-host_listing="$(find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\n' | sort | xargs)"
-expect "the lab project directory holds only the committed files plus the generated secrets" test "$project_listing" = "$host_listing"
+project_listing="$(remote "find compose -mindepth 1 -maxdepth 1 ! -name secrets ! -name feeds -printf '%f\\n' | sort | xargs")"
+host_listing="$(find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets ! -name feeds -printf '%f\n' | sort | xargs)"
+expect "the lab project directory holds only the committed files plus the generated secrets and the feeds directory" test "$project_listing" = "$host_listing"
+expect "the feeds directory is a real directory owned by root with mode 755 and empty after init" test "$(remote "sudo stat -c '%F %u:%g %a' compose/feeds; sudo find compose/feeds -mindepth 1 | wc -l" | xargs)" = "directory 0:0 755 0"
 expect "no other compose file or .env is in the lab project directory" test -z "$(remote "find compose -maxdepth 1 \\( -name 'compose*.y*ml' -o -name 'docker-compose*' -o -name '.env*' \\) ! -name compose.yaml")"
 parsed_config="$(remote "cd compose && sudo docker compose --profile '*' config --format json | python3 -I tests/config-check.py . tests/expected-projection.json" || true)"
 printf '%s\n' "$parsed_config"
@@ -354,6 +355,31 @@ published_ports() {
     inspect_service "$1" '{{range $port, $bindings := .NetworkSettings.Ports}}{{if $bindings}}{{$port}} {{end}}{{end}}'
 }
 
+vuln_container="$(service_container vuln)"
+tar -C "$REPO_DIR/crates/vuln-match/tests/fixtures" -cf - kev_sample.json epss_sample.csv | remote_stdin "sudo rm -rf vuln-fixtures && sudo mkdir -p vuln-fixtures && sudo tar -C vuln-fixtures -xf -"
+vuln_proofs="$(remote "cd compose && sudo bash tests/vuln-proof.sh secrets/ca.crt $vuln_container $NATS_BOX_IMAGE $VM_WORK_DIR/vuln-fixtures")"
+printf '%s\n' "$vuln_proofs"
+expect "with no feed vuln logs feed not loaded by name, scans nothing, reads missing in its health output and the route lists no finding" test "$(grep -c -x -e 'vuln_feed_not_loaded_logged 1' -e 'vuln_nothing_scanned_logged 1' -e 'vuln_health_output_before_feeds missing' -e 'findings_count_no_feed 0' -e 'findings_status_no_feed 200' <<<"$vuln_proofs")" = 5
+expect "vuln runs as 61178, migrated its store and the feeds directory is root 755" test "$(grep -c -x -e 'vuln_user 61178:61178' -e 'vuln_migrated [1-9][0-9]*' -e 'vuln_feeds_dir 755 0:0' <<<"$vuln_proofs")" = 3
+expect "after the pin and a SIGHUP vuln reads the archive and stores one finding for default, none for other and none for the Debian:13 device" test "$(grep -c -x -e 'vuln_osv_archive_read 1' -e 'vuln_findings_for_default 1' -e 'vuln_findings_for_other 0' -e 'vuln_findings_for_trixie 0' -e 'vuln_findings_rows_all_tenants default' <<<"$vuln_proofs")" = 5
+expect "the Debian:13 device is named as a release_not_in_feed gap in a round incomplete line, never a silent clean scan" test "$(grep -c -x -e 'vuln_round_incomplete_gap_named 1' <<<"$vuln_proofs")" = 1
+expect "GET /vulnerabilities/findings returns the one finding of default for the analyst, 200 for the responder, 403 for the reader (no cmdb.read) and 401 without a token" test "$(grep -c -x -e 'findings_route_count 1' -e 'findings_route_asset asset:dev-default' -e 'findings_route_reader_status 403' -e 'findings_status_responder 200' -e 'findings_status_no_token 401' <<<"$vuln_proofs")" = 5
+expect "vuln is healthy after the feed round and its feed reload is audited" test "$(grep -c -x -e 'vuln_health_after_feed healthy' -e 'vuln_audit_has_feed_reload [1-9][0-9]*' <<<"$vuln_proofs")" = 2
+expect "vuln mounts exactly its settings directory, state volume, the feeds directory read-only, the CA and its two password copies" test "$(grep -c -x -e 'vuln_mounts /etc/ostyr /run/secrets/pg_ca /run/secrets/vuln_clickhouse_password /run/secrets/vuln_pg_password /var/lib/ostyr-vuln /var/lib/ostyr-vuln-feeds' -e 'vuln_feeds_mount_rw false' <<<"$vuln_proofs")" = 2
+expect "SIGTERM stops vuln with exit code 0 within its 180 second grace, never killed, and no secret text is in its log" test "$(grep -c -x -E -e 'vuln_exit_code 0' -e 'vuln_stopped_by_signal 1' -e 'vuln_stop_timeout 180' -e 'vuln_stop_seconds ([0-9]|[1-9][0-9]|1[0-7][0-9])' -e 'vuln_log_secret_hits 0' <<<"$vuln_proofs")" = 5
+expect "the vuln password copies are 400 for 61178 and equal their sources" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/vuln_pg_password secrets/vuln_clickhouse_password | xargs \
+    | grep -qx 'secrets/vuln_pg_password 400 61178:61178 secrets/vuln_clickhouse_password 400 61178:61178' && sudo cmp secrets/vuln_pg_password secrets/pg_service_password && sudo cmp secrets/vuln_clickhouse_password secrets/clickhouse_events_password"
+for check in readonly cap no-new publish; do
+    case "$check" in
+    readonly) expect "the vuln root filesystem is read-only" test "$(inspect_service vuln '{{.HostConfig.ReadonlyRootfs}}')" = true ;;
+    cap) expect "the vuln service drops every capability" test "$(inspect_service vuln '{{.HostConfig.CapDrop}}')" = "[ALL]" ;;
+    no-new) expect "the vuln service has no-new-privileges" test "$(inspect_service vuln '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]" ;;
+    publish) expect "vuln publishes no port" test -z "$(published_ports vuln)" ;;
+    esac
+done
+vuln_attacks="$(remote "cd compose && sudo bash tests/vuln-attack-proof.sh ostyr-platform:local $NATS_BOX_IMAGE")"
+printf '%s\n' "$vuln_attacks"
+expect "the vuln attack control keeps running and no attack printed a secret text" test "$(grep -c -x 'attack_control running' <<<"$vuln_attacks")/$(grep -c -E '^attack_[a-z_]+_secret_hits [1-9]' <<<"$vuln_attacks")" = "1/0"
 for service in nats gateway relay; do
     expect "the $service service is running and has not restarted" test "$(inspect_service "$service" '{{.State.Running}} {{.RestartCount}}')" = "true 0"
     expect "the $service root filesystem is read-only" test "$(inspect_service "$service" '{{.HostConfig.ReadonlyRootfs}}')" = true
