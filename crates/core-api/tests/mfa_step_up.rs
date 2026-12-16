@@ -105,6 +105,10 @@ const TWICE: i64 = 2;
 const TWO_ATTEMPTS: u32 = 2;
 
 
+/// Ceremonies replaced by the five begins of one request: their deletes run detached.
+const REPLACED_CEREMONIES: usize = 4;
+
+
 const USER_VERIFICATION_OFF: u8 = 0x01;
 
 
@@ -937,6 +941,7 @@ async fn the_sixth_attempt_on_a_request_is_refused_before_any_zitadel_call() -> 
     for _ in 0..MAX_STEP_UP_ATTEMPTS {
         begin(&env, REQ_GOOD).await?;
     }
+    assert_eq!(deletes_after(&env.zit, REPLACED_CEREMONIES).len(), REPLACED_CEREMONIES);
     let before = calls_of(&env.zit).len();
     assert_eq!(begin(&env, REQ_GOOD).await.err(), Some(StepUpError::TooManyAttempts));
     assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::TooManyAttempts));
