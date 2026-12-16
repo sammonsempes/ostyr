@@ -1,9 +1,10 @@
 use crate::access_api_model::{
-    AccessBackend, ApproveBody, ApproveInput, ApprovedView, Caller, CreateBody, CreatedView, NewAccess, PendingInput, PendingListView, PendingView,
-    Refusal,
+    AccessBackend, ApproveBody, ApproveInput, ApprovedView, Caller, CommandPendingListView, CommandPendingView, CreateBody, CreatedView, NewAccess,
+    PendingInput, PendingListView, PendingView, Refusal,
 };
 use crate::api::{rfc3339, scope_of};
 use crate::approval::request_kind_of;
+use crate::command_request_model::{CommandPendingPage, CommandRow};
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::{permissions_of, AccessKind};
 use crate::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
@@ -52,6 +53,15 @@ pub const DESKTOP_APPROVE_PATH: &str = "/access-requests/desktop/{id}/approve";
 
 
 pub const DESKTOP_PENDING_PATH: &str = "/access-requests/desktop/pending";
+
+
+pub const COMMAND_APPROVE_PATH: &str = "/access-requests/command/{id}/approve";
+
+
+pub const COMMAND_PENDING_PATH: &str = "/access-requests/command/pending";
+
+
+pub const DIGEST_PREFIX_CHARS: usize = 12;
 
 
 pub const AUDIT_ACTION: &str = "remote_shell.access";
@@ -137,8 +147,26 @@ pub const INTERNAL: Refusal = Refusal {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(shell_create, shell_approve, shell_pending, desktop_create, desktop_approve, desktop_pending),
-    components(schemas(CreateBody, ApproveBody, CreatedView, ApprovedView, PendingView, PendingListView))
+    paths(
+        shell_create,
+        shell_approve,
+        shell_pending,
+        desktop_create,
+        desktop_approve,
+        desktop_pending,
+        command_approve,
+        command_pending
+    ),
+    components(schemas(
+        CreateBody,
+        ApproveBody,
+        CreatedView,
+        ApprovedView,
+        PendingView,
+        PendingListView,
+        CommandPendingView,
+        CommandPendingListView
+    ))
 )]
 pub struct AccessDoc;
 
@@ -358,6 +386,32 @@ pub fn pending_list(page: &PendingPage) -> PendingListView {
 }
 
 
+pub fn command_view(row: &CommandRow) -> Option<CommandPendingView> {
+    Some(CommandPendingView {
+        request_id: row.request.request_id.clone(),
+        asset: row.request.asset.clone(),
+        requester: row.request.requester.clone(),
+        ticket: row.request.ticket.clone(),
+        action: row.action.clone(),
+        summary: row.summary.clone(),
+        digest12: row.digest.chars().take(DIGEST_PREFIX_CHARS).collect(),
+        created_at: rfc3339(row.request.created_at)?,
+    })
+}
+
+
+/// A row whose time cannot be written is left out and counted with the rows the store refused.
+pub fn command_list(page: &CommandPendingPage) -> CommandPendingListView {
+    let items: Vec<CommandPendingView> = page.rows.iter().filter_map(command_view).collect();
+    let skipped = page.skipped + (page.rows.len() - items.len());
+    CommandPendingListView {
+        items,
+        skipped,
+        truncated: page.truncated,
+    }
+}
+
+
 pub async fn create_outcome(caller: &Caller, kind: AccessKind, body: Body) -> Result<CreatedView, Refusal> {
     let bytes = read_body(body).await?;
     let parsed = parse_create(&bytes)?;
@@ -438,6 +492,30 @@ pub async fn pending_flow(caller: &Caller, kind: AccessKind, query: Option<Strin
         Err(refusal) => {
             let reason = refusal.code;
             tracing::debug!(reason, "pending access requests refused");
+            refusal_response(&refusal)
+        }
+    };
+    no_store(answered)
+}
+
+
+pub async fn command_pending_outcome(caller: &Caller, query: Option<String>) -> Result<CommandPendingListView, Refusal> {
+    query.is_none().then_some(()).ok_or(BAD_REQUEST)?;
+    let scope = scope_of(&caller.identity).map_err(|_refused| INTERNAL)?;
+    let page = (caller.backend.command_pending)(scope, caller.user.clone(), now_of(caller))
+        .await
+        .map_err(|error| refusal_of_request(&error))?;
+    Ok(command_list(&page))
+}
+
+
+/// Lists the command requests the caller may approve: this tenant, not their own, still inside the lifetime; no query string is read.
+pub async fn command_pending_flow(caller: &Caller, query: Option<String>) -> Response {
+    let answered = match command_pending_outcome(caller, query).await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => {
+            let reason = refusal.code;
+            tracing::debug!(reason, "pending command requests refused");
             refusal_response(&refusal)
         }
     };
@@ -622,6 +700,65 @@ pub async fn desktop_pending(
 }
 
 
+#[utoipa::path(
+    post,
+    path = "/access-requests/command/{id}/approve",
+    params(("id" = String, Path, description = "Request id")),
+    request_body(content = ApproveBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The approval is recorded", body = ApprovedView),
+        (status = 400, description = "A body with any key", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied, or the requester approving their own request", body = ErrorBody),
+        (status = 404, description = "No such request of this tenant and kind", body = ErrorBody),
+        (status = 409, description = "Already approved by this approver", body = ErrorBody),
+        (status = 413, description = "Body over 1 KiB", body = ErrorBody),
+        (status = 429, description = "Too many approvals", body = ErrorBody)
+    )
+)]
+pub async fn command_approve(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(backend): Extension<AccessBackend>,
+    id: Result<Path<String>, PathRejection>,
+    body: Body,
+) -> Response {
+    approve_flow(
+        &caller_of(app, identity, session, request_id, backend),
+        AccessKind::Command,
+        path_id(id),
+        body,
+    )
+    .await
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/access-requests/command/pending",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The command requests the caller may approve", body = CommandPendingListView),
+        (status = 400, description = "A query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody)
+    )
+)]
+pub async fn command_pending(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(backend): Extension<AccessBackend>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    command_pending_flow(&caller_of(app, identity, session, request_id, backend), query).await
+}
+
+
 pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
     Router::new()
         .route(SHELL_PATH, post(shell_create))
@@ -630,6 +767,8 @@ pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
         .route(DESKTOP_PATH, post(desktop_create))
         .route(DESKTOP_APPROVE_PATH, post(desktop_approve))
         .route(DESKTOP_PENDING_PATH, get(desktop_pending))
+        .route(COMMAND_APPROVE_PATH, post(command_approve))
+        .route(COMMAND_PENDING_PATH, get(command_pending))
         .route(SHELL_STEP_UP_BEGIN_PATH, post(shell_step_up_begin))
         .route(SHELL_STEP_UP_COMPLETE_PATH, post(shell_step_up_complete))
         .route(DESKTOP_STEP_UP_BEGIN_PATH, post(desktop_step_up_begin))
@@ -650,6 +789,7 @@ pub fn rule_of(permission: &str) -> Rule {
 pub fn access_requests_access() -> AccessTable {
     let shell = permissions_of(AccessKind::Shell);
     let desktop = permissions_of(AccessKind::Desktop);
+    let command = permissions_of(AccessKind::Command);
     [
         ("POST", SHELL_STEP_UP_BEGIN_PATH, shell.open),
         ("POST", SHELL_STEP_UP_COMPLETE_PATH, shell.open),
@@ -661,6 +801,8 @@ pub fn access_requests_access() -> AccessTable {
         ("POST", DESKTOP_PATH, desktop.open),
         ("POST", DESKTOP_APPROVE_PATH, desktop.approve),
         ("GET", DESKTOP_PENDING_PATH, desktop.approve),
+        ("POST", COMMAND_APPROVE_PATH, command.approve),
+        ("GET", COMMAND_PENDING_PATH, command.approve),
     ]
     .into_iter()
     .map(|(method, path, permission)| (route_key(method, path), rule_of(permission)))

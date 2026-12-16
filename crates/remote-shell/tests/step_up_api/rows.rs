@@ -76,6 +76,7 @@ pub fn memory_backend(shared: &Arc<Fake>) -> AccessBackend {
         create: Arc::new(|_scope, _new, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
         approve: Arc::new(|_scope, _input, _now| Box::pin(ready(Err(ApprovalError::NotAvailable)))),
         pending: Arc::new(|_scope, _input, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
+        command_pending: Arc::new(|_scope, _caller, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
         read: read_fn(shared),
         append: append_record,
     }

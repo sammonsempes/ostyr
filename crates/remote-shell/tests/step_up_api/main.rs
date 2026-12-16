@@ -137,7 +137,7 @@ const ATTEMPT_CAP: usize = 5;
 const YEAR_10000: i64 = 253_402_300_800;
 
 
-const ROUTE_COUNT: usize = 10;
+const ROUTE_COUNT: usize = 12;
 
 
 const TIMEOUT_MS: u64 = 120_000;

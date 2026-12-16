@@ -451,10 +451,11 @@ pub fn module_router(
             Arc::clone(engine),
             Arc::clone(permits),
         ))),
-        Module::RemoteShell => Ok(remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(
-            Arc::clone(engine),
-            Arc::clone(permits),
-        ))),
+        Module::RemoteShell => Ok(
+            remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(Arc::clone(engine), Arc::clone(permits))).merge(
+                remote_shell::access_api::access_router(remote_shell::backend::pg_access_backend(Arc::clone(engine), Arc::clone(permits))),
+            ),
+        ),
         Module::Posture => Ok(cloud_posture::api::posture_router(cloud_posture::backend::pg_backend(
             Arc::clone(engine),
             Arc::clone(permits),
@@ -527,7 +528,10 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Dhcp => dhcp_kea::api::dhcp_access(),
         Module::Compliance => compliance::api::compliance_access(),
         Module::Vulnerabilities => vuln_match::api::vulnerabilities_access(),
-        Module::RemoteShell => remote_shell::api::remote_shell_access(),
+        Module::RemoteShell => remote_shell::api::remote_shell_access()
+            .into_iter()
+            .chain(remote_shell::access_api::access_requests_access())
+            .collect(),
         Module::Posture => cloud_posture::api::posture_access(),
         Module::Status => status_page::api::status_access(),
         Module::Grc => grc::api::grc_access(),
@@ -567,7 +571,11 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Dhcp => dhcp_kea::api::dhcp_document(),
         Module::Compliance => compliance::api::compliance_document(),
         Module::Vulnerabilities => vuln_match::api::vulnerabilities_document(),
-        Module::RemoteShell => remote_shell::api::remote_shell_document(),
+        Module::RemoteShell => {
+            let mut document = remote_shell::api::remote_shell_document();
+            document.merge(remote_shell::access_api::access_requests_document());
+            document
+        }
         Module::Posture => cloud_posture::api::posture_document(),
         Module::Status => status_page::api::status_document(),
         Module::Grc => grc::api::grc_document(),

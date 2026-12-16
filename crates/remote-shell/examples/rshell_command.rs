@@ -1,11 +1,11 @@
-//! Usage: `rshell_command <pg.yaml> <tenant> create <requester> <asset> <ticket> <action> <digest> <summary> <now> | consume <id> <requester> <asset> <action> <digest> <now> | read <id>`; the live proof of the command request.
+//! Usage: `rshell_command <pg.yaml> <tenant> create <requester> <asset> <ticket> <action> <digest> <summary> <now> | consume <id> <requester> <asset> <action> <digest> <now> | read <id> | pending <caller> <now>`; the live proof of the command request.
 use agent_command::sign::os_random;
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::parse_settings;
 use remote_shell::backend::pg_execute;
-use remote_shell::command_request::{consume_command_request, create_command_request, read_command_request};
+use remote_shell::command_request::{command_pending_page, consume_command_request, create_command_request, read_command_request};
 use remote_shell::command_request_model::{CommandBinding, NewCommandRequest};
 use remote_shell::error::StoreError;
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
@@ -19,7 +19,7 @@ use tokio_postgres::Client;
 
 
 const USAGE: &str = "usage: rshell_command <pg.yaml> <tenant> create <requester> <asset> <ticket> <action> <digest> <summary> <now> \
-    | consume <id> <requester> <asset> <action> <digest> <now> | read <id>";
+    | consume <id> <requester> <asset> <action> <digest> <now> | read <id> | pending <caller> <now>";
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -58,6 +58,10 @@ async fn scenario(settings_file: &Path, tenant: &str, command: &[String]) -> Res
         [verb, id] if verb == "read" => {
             let found = read_command_request(&mut exec, &scope, id).await?;
             writeln!(out, "{found:?}")?;
+        }
+        [verb, caller, now] if verb == "pending" => {
+            let page = command_pending_page(&mut exec, &scope, caller, now.parse()?).await?;
+            writeln!(out, "rows={} skipped={} truncated={}", page.rows.len(), page.skipped, page.truncated)?;
         }
         _ => writeln!(out, "{USAGE}")?,
     }

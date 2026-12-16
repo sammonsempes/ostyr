@@ -1,3 +1,4 @@
+mod access_routes;
 #[cfg(unix)]
 mod binary;
 #[cfg(unix)]
