@@ -1,8 +1,9 @@
 use crate::types::TestResult;
 use sys_windows::code_dialog::{
-    answer_from_result, build_template, check_code, check_deadline, check_text, command_result, typed_result, CANCEL_STYLE, CLASS_BUTTON, CLASS_EDIT,
-    CLASS_STATIC, CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT, ID_OK, ID_TEXT, ITEM_COUNT,
-    MAX_TEXT_UNITS, MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, RESULT_TIMEOUT, TEXT_STYLE, TIMER_ID,
+    answer_from_result, answer_result, build_template, check_code, check_deadline, check_text, command_result, typed_result, CANCEL_STYLE,
+    CLASS_BUTTON, CLASS_EDIT, CLASS_STATIC, CODE_DIGITS, DIALOG_EXTENDED_STYLE, DIALOG_STYLE, EDIT_CAPTURE_UNITS, EDIT_STYLE, ID_CANCEL, ID_EDIT,
+    ID_OK, ID_TEXT, ITEM_COUNT, MAX_TEXT_UNITS, MAX_TITLE_UNITS, OK_STYLE, RESULT_CANCEL, RESULT_DIGITS_BASE, RESULT_MISMATCH, RESULT_TIMEOUT,
+    TEXT_STYLE, TIMER_ID,
 };
 use sys_windows::consent_plan::CONSENT_WAIT_SECONDS;
 use sys_windows::types::{Answer, CodeDialogError};
@@ -431,5 +432,114 @@ fn a_timeout_result_is_never_a_grant_for_any_expected_code() -> TestResult {
         assert_eq!(answer_from_result(RESULT_TIMEOUT, check_code(code)?), Answer::Timeout);
     }
     assert_ne!(TIMER_ID, 0);
+    Ok(())
+}
+
+
+#[test]
+fn an_answer_after_the_timer_arm_ran_never_replaces_the_timeout() -> TestResult {
+    assert_eq!(answer_result(false, RESULT_DIGITS_BASE), None);
+    assert_eq!(answer_result(false, RESULT_CANCEL), None);
+    assert_eq!(answer_result(true, RESULT_DIGITS_BASE), Some(RESULT_DIGITS_BASE));
+    assert_eq!(answer_result(true, RESULT_CANCEL), Some(RESULT_CANCEL));
+    Ok(())
+}
+
+
+const ITEM_WORDS: [&str; 9] = [
+    "fn ",
+    "const fn ",
+    "async fn ",
+    "unsafe ",
+    "extern",
+    "struct ",
+    "enum ",
+    "type ",
+    "const ",
+];
+
+
+const RAW_WORDS: [&str; 3] = ["HWND", "HANDLE", "LPARAM"];
+
+
+const RAW_POINTERS: [&str; 2] = ["*mut", "*const"];
+
+
+fn mentions_raw(signature: &str) -> bool {
+    RAW_POINTERS.iter().any(|pointer| signature.contains(pointer))
+        || signature
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|token| RAW_WORDS.contains(&token))
+}
+
+
+fn after_visibility(line: &str) -> &str {
+    let rest = line.strip_prefix("pub").unwrap_or(line);
+    rest.strip_prefix('(')
+        .and_then(|inner| inner.split_once(')'))
+        .map_or(rest, |(_, tail)| tail)
+        .trim_start()
+}
+
+
+fn raw_offenders(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with("pub ") || line.trim_start().starts_with("pub("))
+        .filter_map(|(index, line)| {
+            let item = ITEM_WORDS.iter().any(|word| after_visibility(line.trim_start()).starts_with(word));
+            let ends: &[char] = if item { &['{', ';'] } else { &['{', ';', ','] };
+            let rest = lines.iter().skip(index).copied().collect::<Vec<_>>().join("\n").trim_start().to_string();
+            let signature = rest.find(ends).and_then(|end| rest.get(..end)).unwrap_or(&rest).to_string();
+            mentions_raw(&signature).then_some(signature)
+        })
+        .collect()
+}
+
+
+#[test]
+fn no_public_item_of_the_crate_takes_a_window_handle_or_a_raw_pointer() -> TestResult {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        let path = entry?.path();
+        offenders.extend(
+            raw_offenders(&std::fs::read_to_string(&path)?)
+                .into_iter()
+                .filter(|text| !text.starts_with("pub("))
+                .map(|found| format!("{}: {found}", path.display())),
+        );
+    }
+    assert!(offenders.is_empty(), "{offenders:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_raw_pointer_pin_catches_multi_line_signatures_qualifiers_and_public_fields() -> TestResult {
+    let multi_line = "pub fn show(\n    title: &str,\n    window: HWND,\n) -> u32 {\n    1\n}\n";
+    assert_eq!(raw_offenders(multi_line).len(), 1);
+    for qualifier in [
+        "pub const fn",
+        "pub async fn",
+        "pub(crate) fn",
+        "pub unsafe fn",
+        "pub extern \"system\" fn",
+    ] {
+        assert_eq!(
+            raw_offenders(&format!("{qualifier} f(\n    a: u8,\n    p: *mut u8,\n) {{}}\n")).len(),
+            1,
+            "{qualifier}"
+        );
+    }
+    assert_eq!(
+        raw_offenders("pub struct Holder {\n    pub window: HWND,\n    pub count: u32,\n}\n").len(),
+        1
+    );
+    assert_eq!(raw_offenders("pub struct Holder(pub HWND);\n").len(), 1);
+    assert_eq!(raw_offenders("pub const WINDOW: HANDLE = x;\n").len(), 1);
+    assert!(raw_offenders("pub fn safe(\n    a: u8,\n) -> u32 {\n    let window: HWND = x;\n}\npub struct Plain {\n    pub n: u32,\n}\n").is_empty());
     Ok(())
 }

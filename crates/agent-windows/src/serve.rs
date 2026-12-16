@@ -81,7 +81,10 @@ pub const RELEASE_KEYS_FLAG: &str = "--release-keys";
 pub const ISOLATION_WORD: &str = "isolation";
 
 
-pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD];
+pub const CONSENT_WORD: &str = sys_windows::consent_plan::HELPER_MODE;
+
+
+pub const RESERVED_WORDS: [&str; 4] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD, CONSENT_WORD];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -211,6 +214,10 @@ pub enum ServeError {
     ReleaseFailed(&'static str),
     #[error("isolation release could not be audited")]
     ReleaseAudit(#[source] AuditError),
+    #[error("the consent helper only runs on Windows")]
+    ConsentUnavailable,
+    #[error("the consent helper ended with the answer code {0}")]
+    ConsentAnswer(u8),
     #[error("the service ends so that the service manager restarts it onto the installed update")]
     UpdateRestart,
     #[error("the service manager refused")]
@@ -255,6 +262,7 @@ pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
         Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
         Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
         Err(ServeError::UpdateRestart) => EXIT_UPDATE_RESTART,
+        Err(ServeError::ConsentAnswer(code)) => *code,
         Err(_) => EXIT_FAILURE,
     }
 }
@@ -302,6 +310,10 @@ pub enum Mode {
         state_dir: PathBuf,
         spool: PathBuf,
     },
+    ConsentPrompt {
+        requester: String,
+        minutes: String,
+    },
 }
 
 
@@ -323,6 +335,10 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
                 spool: PathBuf::from(spool),
             })
             .ok_or(ServeError::Usage),
+        [word, requester, minutes] if word == CONSENT_WORD => Ok(Mode::ConsentPrompt {
+            requester: requester.clone(),
+            minutes: minutes.clone(),
+        }),
         [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
@@ -971,7 +987,7 @@ pub async fn start_with_isolation(
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install { .. } | Mode::Isolation { .. } | Mode::ConsentPrompt { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -1011,5 +1027,6 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
         Mode::Service { .. } => crate::service::run_service_mode(),
         Mode::Install { release_keys } => crate::install::run_install_mode(release_keys.as_deref()),
         Mode::Isolation { action, state_dir, spool } => crate::release::run_isolation_mode(action, &state_dir, &spool),
+        Mode::ConsentPrompt { requester, minutes } => crate::desktop_consent::run_helper_mode(&requester, &minutes),
     }
 }
