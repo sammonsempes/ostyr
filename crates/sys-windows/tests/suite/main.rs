@@ -11,6 +11,9 @@ mod consent_plan;
 mod console;
 mod deadline;
 mod descriptor;
+mod endpoint_judge;
+#[cfg(windows)]
+mod endpoint_native;
 #[cfg(windows)]
 mod isolation_native;
 mod isolation_plan;
@@ -27,6 +30,9 @@ mod linked_blocks;
 mod native;
 #[cfg(windows)]
 mod native_judged;
+#[cfg(windows)]
+mod notice_native;
+mod notice_plan;
 mod pe;
 mod pe_version;
 mod port_range;
@@ -39,6 +45,9 @@ mod process_native;
 mod random;
 mod range_workers;
 mod ranges;
+#[cfg(windows)]
+mod relay_native;
+mod relay_table;
 #[cfg(windows)]
 mod secret_file;
 #[cfg(windows)]
