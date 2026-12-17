@@ -4,11 +4,12 @@ use crate::api::{
     get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs,
     list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions,
     list_sla, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage,
-    post_case_action, post_case_comment, post_case_link, post_case_observable, post_oncall_change, post_status_incident, probe_dhcp, probe_posture,
-    risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_desktop_cursor, valid_events_cursor,
-    valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor,
-    valid_state_id, valid_vuln_cursor, verdict_filter, DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
-    MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    post_case_action, post_case_comment, post_case_link, post_case_observable, post_desktop_open, post_desktop_request, post_oncall_change,
+    post_status_incident, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor,
+    valid_cursor, valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor,
+    valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, DesktopCreatedView,
+    DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS,
+    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
@@ -17,11 +18,11 @@ use crate::model::{
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, backup_page, case_page, case_page_all, case_page_full,
-    case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, desktop_page, dhcp_page,
-    error_page, events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page,
-    passkey_login_page, playbook_page, playbook_run_page, posture_changed_page, posture_form_page, posture_page, posture_too_large_page,
-    risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page, status_incident_page,
-    vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
+    case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, desktop_created_page,
+    desktop_page, dhcp_page, error_page, events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page,
+    oncall_alert_page, oncall_page, passkey_login_page, playbook_page, playbook_run_page, posture_changed_page, posture_form_page, posture_page,
+    posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page,
+    status_incident_page, vuln_asset_page, vulns_page, window_time, PASSKEY_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -270,12 +271,23 @@ pub fn failure_class(failure: &ApiFailure) -> &'static str {
         ApiFailure::Unavailable(_) => "unavailable",
         ApiFailure::Handshake(_) => "handshake",
         ApiFailure::Conflict(_) => "conflict",
+        ApiFailure::OpenRefused(_, _) => "open_refused",
         ApiFailure::Unreadable => "unreadable",
         ApiFailure::ReadLimit => "read_limit",
         ApiFailure::Status(_) => "status",
         ApiFailure::TooLarge => "too_large",
         ApiFailure::Malformed(_) => "malformed",
         ApiFailure::Json { .. } => "json",
+    }
+}
+
+
+/// The status of an open refusal page: a 503 stays a 503, everything else (a 403) is a 403.
+pub fn open_status(status: u16) -> StatusCode {
+    if status == StatusCode::SERVICE_UNAVAILABLE.as_u16() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::FORBIDDEN
     }
 }
 
@@ -290,6 +302,7 @@ pub fn api_refusal(language: Language, csrf: Option<&str>, failure: &ApiFailure)
         ApiFailure::Throttled => refusal(language, csrf, StatusCode::TOO_MANY_REQUESTS, "error_throttled"),
         ApiFailure::BadRequest => refusal(language, csrf, StatusCode::BAD_REQUEST, "error_bad_request"),
         ApiFailure::Conflict(key) => refusal(language, csrf, StatusCode::CONFLICT, key),
+        ApiFailure::OpenRefused(status, key) => refusal(language, csrf, open_status(*status), key),
         ApiFailure::Unreadable => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "oncall_unreadable"),
         ApiFailure::ReadLimit => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "error_read_limit"),
         ApiFailure::Unavailable(_)
@@ -1877,6 +1890,8 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/posture", get(show_posture_form))
         .route("/posture/{account}", get(show_posture))
         .route("/remote-desktop", get(show_desktop))
+        .route("/remote-desktop/requests", post(desktop_request_submit))
+        .route("/remote-desktop/open", post(desktop_open_submit))
         .route("/remote-shell", get(show_shell))
         .route("/remote-shell/{id}", get(show_shell_session))
         .route("/vulnerabilities", get(show_vulns))
@@ -2060,6 +2075,80 @@ pub async fn show_desktop(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     merge(show_desktop_page(&state, peer.ip(), &headers, &query).await)
+}
+
+
+/// The created request, checked before it is shown: an id of 32 lowercase hex and two times inside the window grammar.
+pub fn checked_desktop_created(created: &DesktopCreatedView) -> Result<String, ApiFailure> {
+    valid_desktop_id(&created.request_id)
+        .then(|| window_time(&created.created_at).and(window_time(&created.expires_at)))
+        .flatten()
+        .ok_or(ApiFailure::Malformed("created request"))
+}
+
+
+/// Session, form and CSRF first; asset and ticket are checked here for a plain 400, the API stays the authority; nothing else is forwarded.
+pub async fn submit_desktop_request(state: &WebState, source: IpAddr, headers: &HeaderMap, body: Body) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let (principal, form) = write_request(state, headers, body, &state.limits).await?;
+    let (asset, ticket) = (field(&form, "asset"), field(&form, "ticket"));
+    require_signed(
+        valid_shell_reference(asset) && valid_shell_reference(ticket),
+        language,
+        &principal.csrf,
+        StatusCode::BAD_REQUEST,
+        "error_bad_request",
+    )?;
+    let client = state.api.load_full();
+    let created = post_desktop_request(&client, source, &principal.token, (asset, ticket))
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    let expires_at = checked_desktop_created(&created).map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(
+        StatusCode::OK,
+        &desktop_created_page(language, &principal.csrf, &created.request_id, &expires_at),
+        &[],
+    ))
+}
+
+
+pub async fn desktop_request_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    merge(submit_desktop_request(&state, peer.ip(), &headers, body).await)
+}
+
+
+/// Only `request_id` is read from the form (32 lowercase hex before any call); a success is a redirect to the list.
+pub async fn submit_desktop_open(state: &WebState, source: IpAddr, headers: &HeaderMap, body: Body) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let (principal, form) = write_request(state, headers, body, &state.limits).await?;
+    let request_id = field(&form, "request_id");
+    require_signed(
+        valid_desktop_id(request_id),
+        language,
+        &principal.csrf,
+        StatusCode::BAD_REQUEST,
+        "error_bad_request",
+    )?;
+    let client = state.api.load_full();
+    post_desktop_open(&client, source, &principal.token, request_id)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(redirect("/remote-desktop", &[]))
+}
+
+
+pub async fn desktop_open_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    merge(submit_desktop_open(&state, peer.ip(), &headers, body).await)
 }
 
 
