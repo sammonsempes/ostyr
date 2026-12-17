@@ -57,6 +57,10 @@ push() {
     timeout "$COPY_TIMEOUT_SECONDS" scp -q "${ssh_options[@]}" "$source" "$user@$address:C:/rdinput/$name"
 }
 
+patch_path() {
+    if [[ "$1" == 1* ]]; then echo "$HERE/patches/$1"; else echo "$LINUX/patches/$1"; fi
+}
+
 pinned() {
     awk -v name="$1" '$2 == name {print $1}' "$SUMS"
 }
@@ -101,7 +105,7 @@ stage_inputs() {
     cut -d' ' -f1 "$PATCH_SERIES" | grep -v '^excluded$' >/dev/null
     grep -v '^excluded' "$PATCH_SERIES" | grep -v -e "^${RD_WIN_DROP:-no-such-patch}-" >"$work/series-windows.txt"
     awk '{print $1"  "$2}' "$SUMS" >"$work/patch-digests.txt"
-    for name in $(cut -d' ' -f1 "$work/series-windows.txt"); do push "$LINUX/patches/$name" "patches/$name"; done
+    for name in $(cut -d' ' -f1 "$work/series-windows.txt"); do push "$(patch_path "$name")" "patches/$name"; done
     for name in tree.tar cargo-config.toml; do push "$work/$name" "$name"; done
     if [[ -z "${RD_WIN_SKIP_BIG:-}" ]]; then push "$work/vendor.tar" vendor.tar; fi
     for name in series-windows.txt patch-digests.txt; do push "$work/$name" "$name"; done
@@ -217,6 +221,10 @@ stage_git_sources() {
     echo "ok   $count vcpkg git source archives (aom, libyuv) staged, each equal to its pinned SHA-512"
 }
 
+patch_listing_path() {
+    if [[ "$1" == 1* ]]; then echo "rd-endpoint-windows/patches/$1"; else echo "rd-endpoint/patches/$1"; fi
+}
+
 check_source_listing() {
     local tarball="$1" listing entry name
     listing="$(tar -tf "$tarball")" || die "cannot list $tarball"
@@ -227,7 +235,7 @@ check_source_listing() {
         grep -qxF "$entry" <<<"$listing" || die "source.tar lacks $entry"
     done
     for name in $(grep -v '^excluded' "$PATCH_SERIES" | cut -d' ' -f1); do
-        grep -qxF "rd-endpoint/patches/$name" <<<"$listing" || die "source.tar lacks the patch $name"
+        grep -qxF "$(patch_listing_path "$name")" <<<"$listing" || die "source.tar lacks the patch $name"
     done
     for name in $(awk -F'\t' 'NR > 1 {print $3}' "$GIT_SOURCES"); do
         grep -qxF "vcpkg-assets/$name" <<<"$listing" || die "source.tar lacks the vcpkg git source $name"
@@ -243,7 +251,7 @@ write_source_tar() {
     done
     cp "$PATCH_SERIES" "$dir/rd-endpoint-windows/patches/series-windows"
     cp "$LINUX/patches/series" "$dir/rd-endpoint/patches/series"
-    for name in $(grep -v '^excluded' "$PATCH_SERIES" | cut -d' ' -f1); do cp "$LINUX/patches/$name" "$dir/rd-endpoint/patches/$name"; done
+    for name in $(grep -v '^excluded' "$PATCH_SERIES" | cut -d' ' -f1); do cp "$(patch_path "$name")" "$dir/$(patch_listing_path "$name")"; done
     tar -C "$work" --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -cf "$out_dir/source.tar" tree.tar vendor vendor-config.toml \
         vcpkg-assets vcpkg-assets.tsv -C "$dir" rd-endpoint-windows rd-endpoint
     check_source_listing "$out_dir/source.tar"
@@ -278,7 +286,7 @@ PY
 
 drop="${RD_WIN_DROP:-}"
 if [[ "$mode" == mutant ]]; then
-    [[ "$drop" =~ ^00[0-9]{2}$ ]] || die "mutant mode needs RD_WIN_DROP=<NNNN>"
+    [[ "$drop" =~ ^(00|10)[0-9]{2}$ ]] || die "mutant mode needs RD_WIN_DROP=<NNNN>"
     ! grep -q -e "^excluded $drop-" "$PATCH_SERIES" || die "RD_WIN_DROP $drop is an excluded patch"
     grep -q -e "^$drop-" "$PATCH_SERIES" || die "RD_WIN_DROP $drop is not a patch of series-windows"
     [[ -z "${RD_WIN_SKIP_UNUSED:-}" && -z "${RD_WIN_REUSE:-}" ]] || die "mutant mode stages its own inputs and builds: RD_WIN_SKIP_UNUSED and RD_WIN_REUSE are refused"

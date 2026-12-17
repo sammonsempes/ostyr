@@ -9,6 +9,14 @@
 #   punch     a forged PunchHole from the lab's fake hbbs: no packet from ws to the viewer and no TCP listener (patch 0010)
 #   pool      1000 punch requests while the relay drops every SYN: at most 32 setups in flight, the named declined line (patch 0016)
 #   idkeep    100 forged UUID_MISMATCH answers: the id is unchanged, the fixed line is logged (patch 0020)
+#   gate      (S6C, RD_GATE_BINARY and RD_TOKEN_TOOL set to the musl ostyr-rd-gate and the relay_token example) the real hbbs and hbbr behind the real ostyr-rd-gate with a token
+#             issued for the device id: the handoff written by script carries it, a stock viewer is paired with the device half (audit record), the file is gone and the viewer
+#             logged in with the file's password; the exe without 1001 sends no token and the gate records bad_peer for it
+#   handoff   (S6C, patch 1001) a script-written handoff file per variant, a relay request by the real hbbs (punch-flood of one): the valid file is consumed and a frame reaches
+#             hbbr, every refused variant sends no SYN to hbbr and leaves the file in place, a second request after consumption sends nothing, and the token and the password
+#             appear in no endpoint log, no Application or System event and no process command line. login, punch and pool need a relay request without a handoff file, so they
+#             run on the series without 1001 (the `drop-1001` exe, equal to the S6B2 pin) and are not in the default list.
+# RD_HANDOFF_ONLY="symlink otherowner" limits the handoff case to those attack variants (the nofile, valid, replay and secrets checks always run; mutant runs).
 # `good` expects every check to pass. `drop-NNNN` is the exe built without that patch: the run must fail the check named for it (0010 punch, 0016 pool, 0005 surface
 # "nothing to 21114") and the script exits 0 only then. The session password travels in a file (never an argument of ssh) and is random per run.
 # Every wait is a capped poll; every ssh and scp runs under timeout.
@@ -52,7 +60,7 @@ readonly FORWARD_ADD_X=1237
 readonly FORWARD_TYPE_DELAY_MS=200
 readonly FORWARD_ADD_SETTLE_SECONDS=8
 readonly FORWARD_USE_SECONDS=6
-readonly ALL_CASES="surface login punch pool idkeep"
+readonly ALL_CASES="surface idkeep handoff gate"
 readonly VIEWER_RESTART='
 sudo pkill -x rustdesk || true
 sleep 2
@@ -69,13 +77,18 @@ declare -A MUTANT_CHECKS=(
     [drop-0005]="nothing to hbbs:$API_PORT"
     [drop-0010]="punch: no packet from ws to the viewer"
     [drop-0016]="pool: the declined line is named"
+    [drop-1001]="handoff valid: the file is consumed"
+    [mut-noreparse]="handoff symlink: the link target is never read or deleted"
+    [mut-noowner]="handoff otherowner: no SYN reached hbbr"
+    [mut-nodelete]="handoff valid: the file is consumed"
+    [mut-pwlog]="handoff secrets: the token and the password appear in no endpoint log"
 )
 task_id="${1:?$USAGE}"
 exe="${2:?$USAGE}"
 label="${3:?$USAGE}"
 shift 3
 cases="${*:-$ALL_CASES}"
-[[ "$label" == good || "$label" =~ ^drop-00[0-9]{2}$ ]] || die "$USAGE"
+[[ "$label" == good || "$label" =~ ^drop-(00|10)[0-9]{2}$ || "$label" =~ ^mut-[a-z]+$ ]] || die "$USAGE"
 [[ -f "$exe" && ! -L "$exe" ]] || die "no regular file $exe"
 exe="$(realpath "$exe")"
 exe_digest="$(sha256sum "$exe" | cut -d' ' -f1)"
@@ -95,7 +108,7 @@ viewer_address="${address[viewer]}"
 ws_address="${address[ws]}"
 failures=0
 failed_names=()
-(umask 077 && head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$work/devpw")
+(umask 077 && head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$work/devpw")
 
 say() { printf '%s\n' "$*"; }
 
@@ -180,7 +193,7 @@ relay_key() {
 
 write_config() {
     local key="$1"
-    printf "rendezvous_server = '%s:%s'\nnat_type = 1\nserial = 0\nkey = '%s'\n\n[options]\ncustom-rendezvous-server = '%s'\nrelay-server = '%s'\nkey = '%s'\nallow-always-relay = 'Y'\napprove-mode = 'password'\nverification-method = 'use-permanent-password'\n" \
+    printf "rendezvous_server = '%s:%s'\nnat_type = 1\nserial = 0\nkey = '%s'\n\n[options]\ncustom-rendezvous-server = '%s'\nrelay-server = '%s'\nkey = '%s'\nallow-always-relay = 'Y'\napprove-mode = 'password'\nverification-method = 'use-temporary-password'\n" \
         "$relay_address" "$HBBS_PORT" "$key" "$relay_address" "$relay_address" "$key" >"$work/RustDesk2.toml.new"
 }
 
@@ -201,7 +214,7 @@ setup_device() {
     device password
     device_id="$(device getid | tr -dc 0-9)"
     [[ "$device_id" =~ ^[0-9]{6,12}$ ]] || die "the endpoint reports no device id"
-    relay_vm "sudo systemctl stop rustdesk-hbbr; sudo pkill -x hbbr; sleep 1; sudo mkdir -p /tmp/m; sudo chmod 1777 /tmp/m; \
+    relay_vm "sudo systemctl stop ostyr-rd-gate 2>/dev/null; sudo systemctl stop rustdesk-hbbr; sudo pkill -x hbbr; sleep 1; sudo mkdir -p /tmp/m; sudo chmod 1777 /tmp/m; \
         sudo -b timeout 7200 /opt/ostyr/rustdesk/hbbr -p $RELAY_PORT >/tmp/m/hbbr-open.log 2>&1 </dev/null; sleep 1; true"
     for pair in "custom-rendezvous-server $relay_address" "relay-server $relay_address" "key $key" "allow-always-relay Y"; do
         viewer_vm "sudo rustdesk --option ${pair%% *} '${pair#* }'" >/dev/null
@@ -410,6 +423,165 @@ case_pool() {
     check "pool: the declined line is named (count $declined_before then $declined_after)" test "$declined_after" -gt "$declined_before"
 }
 
+readonly HANDOFF_TOKEN='AbCdEf0123-_AbCdEf0123-_AbCdEf0123-_AbCdEf0123-_'
+readonly HANDOFF_OBSERVE_SECONDS=12
+readonly HANDOFF_KEPT="long600 token513 hardlink symlink junction otherowner usersace userswritedir usersreaddir plantedowner streamonly"
+readonly HANDOFF_BURNED="tokenequals tokenplus tokennul tokencr line1short line1long fourlines"
+
+device_plant() {
+    vm ws "& '$POWERSHELL' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $DEVICE_TEMP/device.ps1 -Action plant -Variant $1"
+}
+
+handoff_present() {
+    device handoffstate | grep -q '^handoff present'
+}
+
+handoff_trigger() {
+    local key="$1"
+    viewer_vm "python3 -I /tmp/fake-hbbs.py punch-flood $relay_address $device_id '$key' 1" >/dev/null
+}
+
+relay_syns() {
+    packets "$1" "dst host $relay_address and dst port $RELAY_PORT and tcp[tcpflags] & tcp-syn != 0"
+}
+
+handoff_observe() {
+    local name="$1" key="$2"
+    capture_start "$name"
+    handoff_trigger "$key"
+    sleep "$HANDOFF_OBSERVE_SECONDS"
+    capture_stop
+}
+
+case_handoff() {
+    local key variant accepted
+    say "== handoff: the Windows reader of patch 1001, one script-written file per variant"
+    key="$(relay_key)"
+    timeout "$COPY_TIMEOUT" scp -q "${ssh_options[@]}" "$repo_tests/fake-hbbs.py" "${user[viewer]}@${viewer_address}:/tmp/"
+    { printf '%s\n' "$HANDOFF_TOKEN"; cat "$work/devpw"; echo; } >"$work/needles"
+    push_ws "$work/needles" "$DEVICE_DIR/needles"
+    device_plant none >/dev/null
+    handoff_observe nofile "$key"
+    check "handoff nofile: no SYN reached hbbr (count $(relay_syns nofile))" test "$(relay_syns nofile)" = 0
+    device_plant valid >/dev/null
+    check "handoff valid: the planted file is in place" handoff_present
+    accepted="$(accepted_count)"
+    viewer_open "--connect $device_id"
+    sleep "$SESSION_HOLD_SECONDS"
+    viewer_close
+    check "handoff valid: the file is consumed (removed) by the relay request" fails_present
+    check "handoff valid: the viewer logged in with the file's password (accepted $accepted then $(accepted_count))" test "$(accepted_count)" -gt "$accepted"
+    handoff_observe replay "$key"
+    check "handoff replay: no second frame after consumption (SYN count $(relay_syns replay))" test "$(relay_syns replay)" = 0
+    for variant in $HANDOFF_KEPT; do
+        [[ -z "${RD_HANDOFF_ONLY:-}" || " $RD_HANDOFF_ONLY " == *" $variant "* ]] || continue
+        device_plant "$variant" >/dev/null
+        handoff_observe "att-$variant" "$key"
+        check "handoff $variant: no SYN reached hbbr (count $(relay_syns "att-$variant"))" test "$(relay_syns "att-$variant")" = 0
+        check "handoff $variant: the refused file is left in place" handoff_present
+        if [[ "$variant" == symlink ]]; then check "handoff symlink: the link target is never read or deleted" device_target_present; fi
+    done
+    for variant in $HANDOFF_BURNED; do
+        [[ -z "${RD_HANDOFF_ONLY:-}" || " $RD_HANDOFF_ONLY " == *" $variant "* ]] || continue
+        device_plant "$variant" >/dev/null
+        handoff_observe "att-$variant" "$key"
+        check "handoff $variant: no SYN reached hbbr (count $(relay_syns "att-$variant"))" test "$(relay_syns "att-$variant")" = 0
+        check "handoff $variant: a file refused by its grammar is consumed, never replayed" fails_present
+    done
+    device_plant none >/dev/null
+    device_plant valid >/dev/null
+    handoff_observe good "$key"
+    check "handoff after the attacks: a good file still goes through (SYN count $(relay_syns good))" test "$(relay_syns good)" -ge 1
+    check "handoff after the attacks: the good file is consumed" fails_present
+    check "handoff secrets: the token and the password appear in no endpoint log, event or command line" test "$(device secretcount | awk '/^secrets / {print $2}')" = 0
+    device_plant none >/dev/null
+}
+
+device_target_present() {
+    device targetstate | grep -q '^target present'
+}
+
+fails_present() {
+    ! handoff_present
+}
+
+readonly GATE_KEY_ID="relay-1"
+readonly GATE_TOKEN_SECONDS=60
+readonly GATE_SESSION_SECONDS=120
+readonly GATE_KEY_VALID_SECONDS=40000
+readonly GATE_READY_ATTEMPTS=30
+readonly GATE_AUDIT_ATTEMPTS=40
+readonly GATE_AUDIT_DELAY_SECONDS=3
+readonly GATE_AUDIT_LOG=/var/lib/ostyr-rd-gate/audit.log
+
+copy_relay() {
+    timeout "$COPY_TIMEOUT" scp -q "${ssh_options[@]}" "$@" "${user[relay]}@${relay_address}:/tmp/"
+}
+
+gate_setup() {
+    local images_dir="$REPO_DIR/lab/images/rustdesk-relay" attempt
+    "$RD_TOKEN_TOOL" keygen "$work/seed" "$work/public" >"$work/keygen.out"
+    cat >"$work/rd-relay-keys.yaml" <<EOF
+keys:
+  - id: $GATE_KEY_ID
+    class: relay
+    public_key: $(cat "$work/public")
+    not_before: 1
+    not_after: $(($(date +%s) + GATE_KEY_VALID_SECONDS))
+    revoked: false
+EOF
+    copy_relay "$RD_GATE_BINARY" "$work/rd-relay-keys.yaml" "$images_dir/ostyr-rd-gate.service" "$images_dir/rd-gate.yaml.in" "$images_dir/ostyr-rd-gate-start" \
+        "$images_dir/ostyr-rustdesk-start" "$images_dir/ostyr-rustdesk.nft"
+    relay_vm "sudo pkill -x hbbr; id ostyr-rd-gate >/dev/null 2>&1 || sudo useradd --system --home-dir /var/lib/ostyr-rd-gate --no-create-home --shell /usr/sbin/nologin ostyr-rd-gate; \
+        sudo install -m 755 /tmp/ostyr-rd-gate /usr/local/bin/ostyr-rd-gate && sudo install -d -m 755 /etc/ostyr && \
+        sudo install -m 644 /tmp/rd-relay-keys.yaml /etc/ostyr/rd-relay-keys.yaml && sudo install -m 644 /tmp/rd-gate.yaml.in /etc/ostyr/rd-gate.yaml.in && \
+        sudo install -m 755 /tmp/ostyr-rd-gate-start /usr/local/sbin/ostyr-rd-gate-start && sudo install -m 644 /tmp/ostyr-rd-gate.service /etc/systemd/system/ostyr-rd-gate.service && \
+        sudo install -m 755 /tmp/ostyr-rustdesk-start /usr/local/sbin/ostyr-rustdesk-start && sudo install -m 644 /tmp/ostyr-rustdesk.nft /etc/nftables.conf && \
+        sudo nft -f /etc/nftables.conf && sudo systemctl daemon-reload && sudo systemctl restart rustdesk-hbbr && sudo rm -f $GATE_AUDIT_LOG; \
+        sudo systemctl restart ostyr-rd-gate || sudo systemctl enable --now ostyr-rd-gate"
+    for ((attempt = 0; attempt < GATE_READY_ATTEMPTS; attempt++)); do
+        if viewer_vm "nc -z -w 3 $relay_address $RELAY_PORT"; then break; fi
+        sleep 2
+    done
+    check "gate: the gate answers on $RELAY_PORT" viewer_vm "nc -z -w 3 $relay_address $RELAY_PORT"
+    relay_vm "sudo grep -q allow_tokenless_viewer /run/ostyr-rd-gate/rd-gate.yaml || echo 'allow_tokenless_viewer: true' | sudo tee -a /run/ostyr-rd-gate/rd-gate.yaml >/dev/null; \
+        sudo systemctl reload ostyr-rd-gate"
+    sleep 3
+}
+
+gate_audit_has() {
+    local pattern="$1" attempt
+    for ((attempt = 0; attempt < GATE_AUDIT_ATTEMPTS; attempt++)); do
+        if relay_vm "sudo grep -q -E '$pattern' $GATE_AUDIT_LOG"; then return 0; fi
+        sleep "$GATE_AUDIT_DELAY_SECONDS"
+    done
+    return 1
+}
+
+case_gate() {
+    local session token accepted
+    [[ -f "${RD_GATE_BINARY:-}" && -x "${RD_TOKEN_TOOL:-}" ]] || die "case gate needs RD_GATE_BINARY (musl ostyr-rd-gate) and RD_TOKEN_TOOL (musl relay_token example)"
+    say "== gate: the real hbbs and hbbr behind the real ostyr-rd-gate, a token issued for the device id"
+    gate_setup
+    session="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    token="$("$RD_TOKEN_TOOL" issue "$work/seed" "{\"key_id\":\"$GATE_KEY_ID\",\"tenant\":\"lab\",\"device_peer_id\":\"$device_id\",\"role\":\"device\",\"session_id\":\"$session\",\"lifetime_seconds\":$GATE_TOKEN_SECONDS,\"session_seconds\":$GATE_SESSION_SECONDS}")"
+    { printf '%s\n%s\n' "$session" "$token"; cat "$work/devpw"; echo; } >"$work/handoff-lines"
+    { printf '%s\n' "$token"; cat "$work/devpw"; echo; } >"$work/needles"
+    push_ws "$work/handoff-lines" "$DEVICE_DIR/handoff-lines"
+    push_ws "$work/needles" "$DEVICE_DIR/needles"
+    device_plant fromfile >/dev/null
+    accepted="$(accepted_count)"
+    viewer_open "--connect $device_id"
+    sleep "$SESSION_HOLD_SECONDS"
+    check "gate: the gate paired the stock viewer with the device half of this session (audit record with viewer_mode tokenless)" gate_audit_has "relay.paired.*viewer_mode.*tokenless"
+    check "gate: the handoff file is gone" fails_present
+    check "gate: the viewer logged in with the file's password (accepted $accepted then $(accepted_count))" test "$(accepted_count)" -gt "$accepted"
+    say "gate: bad_peer records in the audit log: $(relay_vm "sudo grep -c bad_peer $GATE_AUDIT_LOG || true")"
+    viewer_close
+    check "gate: the token and the password appear in no endpoint log, event or command line" test "$(device secretcount | awk '/^secrets / {print $2}')" = 0
+    device_plant none >/dev/null
+}
+
 case_idkeep() {
     local id_before id_after kept_before
     say "== idkeep: 100 forged UUID_MISMATCH answers change no id and the fixed line is logged"
@@ -438,6 +610,8 @@ for case_name in $cases; do
     punch) case_punch ;;
     pool) case_pool ;;
     idkeep) case_idkeep ;;
+    handoff) case_handoff ;;
+    gate) case_gate ;;
     *) die "unknown case $case_name" ;;
     esac
 done
