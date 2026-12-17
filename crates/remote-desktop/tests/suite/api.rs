@@ -39,6 +39,9 @@ const MARKER: &str = "SECRET-MARKER-7f3a";
 const SECOND: usize = 2;
 
 
+const TWO_ROUTES: usize = 2;
+
+
 const THIRD: usize = 3;
 
 
@@ -812,12 +815,14 @@ fn a_proof_for_another_request_is_refused_by_the_check_itself() -> TestResult {
 
 
 #[test]
-fn the_access_table_has_exactly_the_open_route_on_the_open_permission() -> TestResult {
+fn the_access_table_has_exactly_the_open_and_list_routes_on_the_open_permission() -> TestResult {
     let table = remote_desktop::api::rd_access();
-    assert_eq!(table.len(), 1);
-    let rule = table.get("POST /remote-desktop/sessions").ok_or("no rule")?;
-    assert!(rule.sensitive);
-    assert!(matches!(&rule.requirement, core_api::model::Requirement::Permission(name) if name == "remote_desktop.open"));
+    assert_eq!(table.len(), TWO_ROUTES);
+    for key in ["POST /remote-desktop/sessions", "GET /remote-desktop/sessions"] {
+        let rule = table.get(key).ok_or("no rule")?;
+        assert!(rule.sensitive);
+        assert!(matches!(&rule.requirement, core_api::model::Requirement::Permission(name) if name == "remote_desktop.open"));
+    }
     assert!(serde_json::to_string(&remote_desktop::api::rd_document())?.contains("/remote-desktop/sessions"));
     Ok(())
 }

@@ -787,7 +787,11 @@ async fn the_credentials_route_is_chained_mounted_and_shares_one_store_and_one_r
     let table = remote_desktop_access();
     assert_eq!(
         table.keys().collect::<Vec<_>>(),
-        ["GET /remote-desktop/sessions/{id}/credentials", "POST /remote-desktop/sessions"]
+        [
+            "GET /remote-desktop/sessions",
+            "GET /remote-desktop/sessions/{id}/credentials",
+            "POST /remote-desktop/sessions"
+        ]
     );
     assert!(platform::remote_desktop::remote_desktop_document()
         .paths

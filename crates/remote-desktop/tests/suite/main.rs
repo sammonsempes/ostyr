@@ -7,6 +7,8 @@ mod api_fake;
 #[cfg(unix)]
 mod api_fixture;
 #[cfg(unix)]
+mod api_list;
+#[cfg(unix)]
 mod app;
 mod attacks;
 mod claim_check;

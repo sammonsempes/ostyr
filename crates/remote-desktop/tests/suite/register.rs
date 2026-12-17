@@ -3,11 +3,12 @@ use crate::register_fake::{execute, fake, row_of, Fake};
 use core_pg::scope::{tenant_scope, TenantScope};
 use futures_util::future::{join, join_all};
 use remote_desktop::register::{
-    check_open_row, consent_of, consent_word, cursor_text, get_session, list_page, live_until_of, mark_closed, mark_issued, mark_refused,
-    open_session, parse_cursor, reason_of, reason_word, rule_of, rule_word, state_of, status_outcome, view_state, COL_AGENT, COL_ASSET,
-    COL_CLOSED_AT, COL_CONSENT, COL_ISSUED_AT, COL_LIVE_UNTIL, COL_MAX_SECONDS, COL_OPENED_AT, COL_REFUSAL, COL_RULE, COL_STATE, CONSENT_SECONDS,
-    LIVE_SKEW_SECONDS, MAX_CURSOR_BYTES, MAX_LIVE_DESKTOPS_PER_ACCOUNT, MAX_LIVE_DESKTOPS_PER_AGENT, MAX_LIVE_DESKTOPS_PER_TENANT, MAX_PAGE,
-    MAX_REQUEST_WINDOW_SECONDS, MAX_SESSION_SECONDS, MIGRATIONS, MIGRATION_NAMESPACE,
+    check_open_row, consent_of, consent_word, cursor_text, get_session, list_own_page, list_page, live_until_of, mark_closed, mark_issued,
+    mark_refused, open_session, own_statement, parse_cursor, raw_cursor, reason_of, reason_word, rule_of, rule_word, state_of, status_outcome,
+    view_state, view_word, COL_AGENT, COL_ASSET, COL_CLOSED_AT, COL_CONSENT, COL_ISSUED_AT, COL_LIVE_UNTIL, COL_MAX_SECONDS, COL_OPENED_AT,
+    COL_REFUSAL, COL_RULE, COL_STATE, CONSENT_SECONDS, LIST_OWN_AFTER_SQL, LIST_OWN_SQL, LIVE_SKEW_SECONDS, MAX_CURSOR_BYTES,
+    MAX_LIVE_DESKTOPS_PER_ACCOUNT, MAX_LIVE_DESKTOPS_PER_AGENT, MAX_LIVE_DESKTOPS_PER_TENANT, MAX_PAGE, MAX_REQUEST_WINDOW_SECONDS,
+    MAX_SESSION_SECONDS, MIGRATIONS, MIGRATION_NAMESPACE,
 };
 use remote_desktop::register_model::{
     ConsentRule, ConsentWord, Cursor, ListFilter, OpenRow, RefusalReason, RegisterError, SessionRecord, StoredState, ViewState,
@@ -35,6 +36,9 @@ const DOCUMENTED_SCREEN_SECONDS: u32 = 28_800;
 
 
 const SECOND: u32 = 2;
+
+
+const MIGRATION_COUNT: usize = 2;
 
 
 const THIRD: u32 = 3;
@@ -196,8 +200,13 @@ fn is_refusal(outcome: &Outcome, wanted: fn(&RegisterError) -> bool) -> bool {
 #[test]
 fn the_namespace_and_the_migration_are_declared() -> Result<(), Box<dyn Error>> {
     assert_eq!(MIGRATION_NAMESPACE, "remote_desktop");
-    assert_eq!(MIGRATIONS.len(), 1);
-    assert!(MIGRATIONS.iter().all(|migration| migration.sql.contains("remote_desktop_open")));
+    assert_eq!(MIGRATIONS.len(), MIGRATION_COUNT);
+    assert!(MIGRATIONS.iter().take(1).all(|migration| migration.sql.contains("remote_desktop_open")));
+    let index = MIGRATIONS.get(1).ok_or("no second migration")?;
+    assert_eq!(index.version, "rdesk_0002");
+    assert!(index.sql.contains(
+        "CREATE INDEX remote_desktop_sessions_requester_list ON remote_desktop_sessions (tenant, requester, opened_at DESC, session_id DESC);"
+    ));
     Ok(())
 }
 
@@ -207,10 +216,10 @@ fn the_caps_are_the_documented_numbers() -> Result<(), Box<dyn Error>> {
     assert_eq!(MAX_LIVE_DESKTOPS_PER_ACCOUNT, DOCUMENTED_ACCOUNT_CAP);
     assert_eq!(MAX_LIVE_DESKTOPS_PER_TENANT, DOCUMENTED_TENANT_CAP);
     assert_eq!(MAX_LIVE_DESKTOPS_PER_AGENT, 1);
-    assert!(MIGRATIONS.iter().all(|migration| migration.sql.contains("BETWEEN 0 AND 600")));
+    assert!(MIGRATIONS.iter().take(1).all(|migration| migration.sql.contains("BETWEEN 0 AND 600")));
     assert_eq!(MAX_REQUEST_WINDOW_SECONDS, DOCUMENTED_WINDOW);
     assert_eq!(MAX_SESSION_SECONDS, DOCUMENTED_SCREEN_SECONDS);
-    assert!(MIGRATIONS.iter().all(|migration| migration.sql.contains("BETWEEN 1 AND 28800")));
+    assert!(MIGRATIONS.iter().take(1).all(|migration| migration.sql.contains("BETWEEN 1 AND 28800")));
     Ok(())
 }
 
@@ -971,5 +980,133 @@ fn a_refusal_text_names_no_value() -> Result<(), Box<dyn Error>> {
         RegisterError::BadCursor,
     ];
     assert!(errors.iter().all(|error| !error.to_string().contains(&sid(1))));
+    Ok(())
+}
+
+
+pub async fn seed_users(store: &Arc<Fake>, tenant: &str) -> Result<(), Box<dyn Error>> {
+    for number in 1..=PAGE_ROWS {
+        let requester = if number % SECOND == 0 { "alice" } else { "bob" };
+        let opened = OPENED + i64::from(number);
+        open_one(store, tenant, &row_for(number, requester, &format!("agent{number}"), opened), opened).await??;
+        mark_closed_row(store, tenant, number).await?;
+    }
+    Ok(())
+}
+
+
+pub async fn mark_closed_row(store: &Arc<Fake>, tenant: &str, number: u32) -> Result<(), Box<dyn Error>> {
+    let scope = tenant_scope(tenant)?;
+    let mut exec = exec_of(store);
+    mark_refused(&mut exec, &scope, &sid(number), RefusalReason::Rejected, None).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_own_page_holds_only_the_requesters_rows_newest_first_and_pages() -> Result<(), Box<dyn Error>> {
+    let store = fake();
+    seed_users(&store, TENANT_A).await?;
+    seed_users(&store, TENANT_B).await?;
+    let scope = tenant_scope(TENANT_A)?;
+    let mut exec = exec_of(&store);
+    let first = list_own_page(&mut exec, &scope, "bob", None, None, SECOND).await?;
+    assert_eq!(
+        first.rows.iter().map(|row| row.session_id.clone()).collect::<Vec<_>>(),
+        vec![sid(PAGE_ROWS), sid(THIRD)]
+    );
+    assert!(first.rows.iter().all(|row| row.requester == "bob"));
+    let cursor = first.next_cursor.ok_or("no cursor")?;
+    let second = list_own_page(&mut exec, &scope, "bob", None, Some(&cursor), SECOND).await?;
+    assert_eq!(second.rows.iter().map(|row| row.session_id.clone()).collect::<Vec<_>>(), vec![sid(1)]);
+    assert_eq!(second.next_cursor, None);
+    let alice_cursor = format!("{}.{}", OPENED + i64::from(PAGE_ROWS), sid(PAGE_ROWS));
+    let from_bob_key = list_own_page(&mut exec, &scope, "alice", None, Some(&alice_cursor), SECOND).await?;
+    assert!(from_bob_key.rows.iter().all(|row| row.requester == "alice"));
+    assert_eq!(from_bob_key.rows.len(), SECOND as usize);
+    let filtered = list_own_page(&mut exec, &scope, "alice", Some("other-host"), None, SECOND).await?;
+    assert!(filtered.rows.is_empty());
+    let by_asset = list_own_page(&mut exec, &scope, "alice", Some(HOST), None, SECOND).await?;
+    assert_eq!(by_asset.rows.len(), SECOND as usize);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_own_page_refuses_an_empty_or_bad_requester_a_bad_asset_cursor_or_limit_before_any_statement() -> Result<(), Box<dyn Error>> {
+    let store = fake();
+    let scope = tenant_scope(TENANT_A)?;
+    let mut exec = exec_of(&store);
+    for requester in ["", "-x", "a b", "a;id"] {
+        let outcome = list_own_page(&mut exec, &scope, requester, None, None, 1).await;
+        assert!(matches!(outcome, Err(RegisterError::Invalid { field: "requester" })), "{requester}");
+    }
+    let bad_asset = list_own_page(&mut exec, &scope, "bob", Some("-x"), None, 1).await;
+    assert!(matches!(bad_asset, Err(RegisterError::Invalid { field: "asset" })));
+    let bad_cursor = list_own_page(&mut exec, &scope, "bob", None, Some("1;id.x"), 1).await;
+    assert!(matches!(bad_cursor, Err(RegisterError::BadCursor)));
+    for limit in [0, MAX_PAGE + 1] {
+        let outcome = list_own_page(&mut exec, &scope, "bob", None, None, limit).await;
+        assert!(matches!(outcome, Err(RegisterError::LimitOutOfRange { max: MAX_PAGE, .. })));
+    }
+    assert_eq!(statements(&store), 0);
+    assert!(list_own_page(&mut exec, &scope, "bob", None, None, MAX_PAGE).await.is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_own_statements_name_the_requester_equality_and_the_cursor_bound() -> Result<(), Box<dyn Error>> {
+    for sql in [LIST_OWN_SQL, LIST_OWN_AFTER_SQL] {
+        assert!(sql.contains("tenant = $1 AND requester = $3"));
+        assert!(!sql.contains("$3 = ''"));
+        assert!(sql.contains("ORDER BY opened_at DESC, session_id DESC LIMIT $4"));
+    }
+    assert!(LIST_OWN_AFTER_SQL.contains("(opened_at, session_id) < ($5, $6)"));
+    let (plain, plain_params) = own_statement("bob", None, None, 1)?;
+    assert_eq!((plain, plain_params.len()), (LIST_OWN_SQL, THREE as usize));
+    let after = Cursor {
+        opened_at: OPENED,
+        session_id: sid(1),
+    };
+    let (paged, paged_params) = own_statement("bob", Some(HOST), Some(&after), 1)?;
+    assert_eq!((paged, paged_params.len()), (LIST_OWN_AFTER_SQL, FIVE as usize));
+    Ok(())
+}
+
+
+const THREE: u32 = 3;
+
+
+const FIVE: u32 = 5;
+
+
+#[tokio::test]
+async fn a_row_with_a_negative_opened_at_is_a_bad_row_at_the_cursor_and_never_a_key() -> Result<(), Box<dyn Error>> {
+    let good = row_of(&record(StoredState::Requested, OPENED + LATER));
+    let negative = with_cell(&good, COL_OPENED_AT, Cell::Int(-1))?;
+    assert_eq!(raw_cursor(&negative).err().as_ref().and_then(column_of), Some("opened_at"));
+    assert_eq!(raw_cursor(&good)?, format!("{OPENED}.{}", sid(1)));
+    let scope = tenant_scope(TENANT_A)?;
+    let mut exec = canned(vec![good.clone(), negative, good.clone()]);
+    let outcome = list_own_page(&mut exec, &scope, ALICE, None, None, PAGE_LIMIT).await;
+    assert_eq!(outcome.err().as_ref().and_then(column_of), Some("opened_at"));
+    Ok(())
+}
+
+
+#[test]
+fn the_view_words_are_fixed_and_include_expired() -> Result<(), Box<dyn Error>> {
+    let words: Vec<&str> = [
+        ViewState::Requested,
+        ViewState::Issued,
+        ViewState::Closed,
+        ViewState::Refused,
+        ViewState::Expired,
+    ]
+    .into_iter()
+    .map(view_word)
+    .collect();
+    assert_eq!(words, vec!["requested", "issued", "closed", "refused", "expired"]);
     Ok(())
 }

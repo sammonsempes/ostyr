@@ -1,8 +1,9 @@
-use crate::api_model::{Caller, DesktopBackend, Failure, OpenBody, OpenedView};
-use crate::register::{live_until_of, mark_refused, open_session, MAX_SESSION_SECONDS};
-use crate::register_model::{ConsentRule, OpenRow, RefusalReason, RegisterError};
+use crate::api_model::{Caller, DesktopBackend, Failure, ListQuery, OpenBody, OpenedView, SessionView, SessionsView};
+use crate::register::{list_own_page, live_until_of, mark_refused, open_session, view_state, view_word, MAX_SESSION_SECONDS};
+use crate::register_model::{ConsentRule, OpenRow, Page, RefusalReason, RegisterError, SessionRecord};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -11,7 +12,7 @@ use command_issue::error::IssueError;
 use command_issue::issue::IssueAction;
 use command_issue::limits::ISSUE_LIFETIME_SECONDS;
 use core_api::mfa_step_up::{mfa_proof_of, StepUpCaller, StepUpProof};
-use core_api::model::{ApiIdentity, Authenticated, ErrorBody, ErrorDetail, RequestId, Rule};
+use core_api::model::{ApiIdentity, Authenticated, ErrorBody, ErrorDetail, RequestId};
 use core_api::routes::route_key;
 use core_api::state::{lock_auth, roles_of};
 use core_api::types::{AccessTable, SharedState};
@@ -20,7 +21,7 @@ use core_pg::scope::{tenant_of, TenantScope};
 use remote_shell::access_api::{denied_outcome, no_store, read_bounded, refusal_of_request, refusal_of_store, refusal_response, rule_of};
 use remote_shell::access_api::{BAD_REQUEST, INTERNAL, NOT_FOUND, REASON_OK, TOO_MANY};
 use remote_shell::access_api_model::Refusal;
-use remote_shell::api::{rfc3339, scope_of};
+use remote_shell::api::{parse_limit, rfc3339, scope_of};
 use remote_shell::approval::evidence_of;
 use remote_shell::approval_model::ApproverStanding;
 use remote_shell::error::{ApprovalError, RequestError};
@@ -58,6 +59,13 @@ pub const AUDIT_KEYS: [&str; 3] = ["op", "kind", "reason"];
 pub const OPEN_REFUSED_MESSAGE: &str = "the open was refused";
 
 
+pub const BAD_CURSOR: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "bad_cursor",
+    message: "the page cursor is malformed",
+};
+
+
 pub const ASSET_UNAVAILABLE: Refusal = Refusal {
     status: StatusCode::NOT_FOUND,
     code: "asset_unavailable",
@@ -87,7 +95,7 @@ pub const ORDER_UNAVAILABLE: Refusal = Refusal {
 
 
 #[derive(OpenApi)]
-#[openapi(paths(open_endpoint), components(schemas(OpenBody, OpenedView)))]
+#[openapi(paths(open_endpoint, list_endpoint), components(schemas(OpenBody, OpenedView, SessionView, SessionsView)))]
 pub struct DesktopDoc;
 
 
@@ -405,6 +413,69 @@ pub async fn open_flow(caller: &Caller, body: Body) -> Response {
 pub const NO_TARGET: &str = "-";
 
 
+/// A bad cursor is its own fixed 400; every other value outside its grammar is the generic 400; a store failure keeps its fixed shape.
+pub fn refusal_of_list(error: &RegisterError) -> Refusal {
+    match error {
+        RegisterError::BadCursor => BAD_CURSOR,
+        RegisterError::Invalid { .. } | RegisterError::LimitOutOfRange { .. } => BAD_REQUEST,
+        RegisterError::Store(inner) => refusal_of_store(inner),
+        _other => INTERNAL,
+    }
+}
+
+
+/// The row as served: the state is the derived one, and a time that RFC 3339 cannot write leaves the row out.
+pub fn session_view(record: &SessionRecord, now: i64) -> Option<SessionView> {
+    Some(SessionView {
+        session_id: record.session_id.clone(),
+        asset: record.asset.clone(),
+        requester: record.requester.clone(),
+        state: view_word(view_state(record, now)).to_owned(),
+        opened_at: rfc3339(record.opened_at)?,
+        live_until: rfc3339(record.live_until)?,
+        issued_at: record.issued_at.map_or(Some(None), |seconds| rfc3339(seconds).map(Some))?,
+        closed_at: record.closed_at.map_or(Some(None), |seconds| rfc3339(seconds).map(Some))?,
+    })
+}
+
+
+pub fn sessions_view(page: &Page, now: i64) -> SessionsView {
+    let rows: Vec<SessionView> = page.rows.iter().filter_map(|record| session_view(record, now)).collect();
+    let skipped = page.skipped + (page.rows.len() - rows.len());
+    if skipped > 0 {
+        tracing::warn!(skipped, "remote desktop sessions skipped");
+    }
+    SessionsView {
+        rows,
+        skipped,
+        next_cursor: page.next_cursor.clone(),
+    }
+}
+
+
+/// Every value is checked before any statement; the requester is the authenticated user and the tenant is the identity snapshot's.
+pub async fn list_outcome(caller: &Caller, query: Result<ListQuery, Refusal>) -> Result<SessionsView, Refusal> {
+    let parsed = query?;
+    let limit = parse_limit(parsed.limit.as_deref()).map_err(|_invalid| BAD_REQUEST)?;
+    let scope = scope_of(&caller.identity).map_err(|_refused| INTERNAL)?;
+    let store = Arc::clone(&caller.backend.store);
+    let mut exec = |found: &TenantScope, statement: Statement| (store)(found.clone(), statement);
+    let page = list_own_page(&mut exec, &scope, &caller.user, parsed.asset.as_deref(), parsed.cursor.as_deref(), limit)
+        .await
+        .map_err(|error| refusal_of_list(&error))?;
+    Ok(sessions_view(&page, now_of(caller)))
+}
+
+
+pub async fn list_flow(caller: &Caller, query: Result<ListQuery, Refusal>) -> Response {
+    let answered = match list_outcome(caller, query).await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal_response(&refusal),
+    };
+    no_store(answered)
+}
+
+
 #[utoipa::path(
     post,
     path = "/remote-desktop/sessions",
@@ -440,15 +511,52 @@ pub async fn open_endpoint(
 }
 
 
-pub fn rd_router(backend: DesktopBackend) -> Router<SharedState> {
-    Router::new().route(OPEN_PATH, post(open_endpoint)).layer(Extension(backend))
+#[utoipa::path(
+    get,
+    path = "/remote-desktop/sessions",
+    params(ListQuery),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "One page of the caller's own sessions, newest first", body = SessionsView),
+        (status = 400, description = "Malformed asset, cursor or limit, or an unknown key", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 429, description = "Too many requests", body = ErrorBody),
+        (status = 503, description = "The register is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn list_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(backend): Extension<DesktopBackend>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let caller = Caller {
+        app,
+        identity,
+        user: session.user,
+        request_id: request_id.0,
+        backend,
+    };
+    list_flow(&caller, query.map(|found| found.0).map_err(|_rejection| BAD_REQUEST)).await
 }
 
 
-/// One entry: the open permission of the desktop kind, held by a custom role only, with a privileged idp freshness.
+pub fn rd_router(backend: DesktopBackend) -> Router<SharedState> {
+    Router::new()
+        .route(OPEN_PATH, post(open_endpoint).get(list_endpoint))
+        .layer(Extension(backend))
+}
+
+
+/// Two entries, one per method of the sessions path: the open permission of the desktop kind, held by a custom role only, with a privileged idp freshness.
 pub fn rd_access() -> AccessTable {
-    let rule: Rule = rule_of(permissions_of(AccessKind::Desktop).open);
-    [(route_key("POST", OPEN_PATH), rule)].into_iter().collect()
+    ["POST", "GET"]
+        .into_iter()
+        .map(|method| (route_key(method, OPEN_PATH), rule_of(permissions_of(AccessKind::Desktop).open)))
+        .collect()
 }
 
 

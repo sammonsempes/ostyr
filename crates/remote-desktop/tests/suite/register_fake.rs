@@ -1,7 +1,8 @@
 use core_pg::scope::{tenant_of, TenantScope};
 use remote_desktop::claim_responder::CLAIM_SQL;
 use remote_desktop::register::{
-    consent_word, reason_word, rule_of, rule_word, CLOSE_SQL, EXISTS_SQL, GET_SQL, ISSUE_SQL, LIST_AFTER_SQL, LIST_SQL, OPEN_SQL, REFUSE_SQL,
+    consent_word, reason_word, rule_of, rule_word, CLOSE_SQL, EXISTS_SQL, GET_SQL, ISSUE_SQL, LIST_AFTER_SQL, LIST_OWN_AFTER_SQL, LIST_OWN_SQL,
+    LIST_SQL, OPEN_SQL, REFUSE_SQL,
 };
 use remote_desktop::register_model::{ConsentRule, ConsentWord, RefusalReason, SessionRecord, StoredState};
 use remote_shell::error::StoreError;
@@ -413,6 +414,16 @@ pub fn list(fake: &Fake, tenant: &str, params: &[Param], after: bool) -> Result<
 }
 
 
+/// The own-rows statements: the requester param is required, so an empty one is a failure here, never every row.
+pub fn list_own(fake: &Fake, tenant: &str, params: &[Param], after: bool) -> Result<Vec<Row>, StoreError> {
+    if text(params, P_LIST_REQUESTER)?.is_empty() {
+        Err(bad("requester"))
+    } else {
+        list(fake, tenant, params, after)
+    }
+}
+
+
 pub async fn execute(fake: Arc<Fake>, scope: TenantScope, statement: Statement) -> Result<Vec<Row>, StoreError> {
     fake.statements.fetch_add(1, Ordering::SeqCst);
     let tenant = tenant_of(&scope).to_owned();
@@ -427,6 +438,8 @@ pub async fn execute(fake: Arc<Fake>, scope: TenantScope, statement: Statement) 
         GET_SQL => get(&fake, &tenant, &params),
         LIST_SQL => list(&fake, &tenant, &params, false),
         LIST_AFTER_SQL => list(&fake, &tenant, &params, true),
+        LIST_OWN_SQL => list_own(&fake, &tenant, &params, false),
+        LIST_OWN_AFTER_SQL => list_own(&fake, &tenant, &params, true),
         _ => Err(bad("sql")),
     }
 }

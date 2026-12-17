@@ -34,3 +34,7 @@ pub type Failure = std::sync::Arc<std::sync::Mutex<Option<fn() -> remote_shell::
 
 #[cfg(unix)]
 pub type Cells = Vec<Vec<Option<Vec<u8>>>>;
+
+
+#[cfg(unix)]
+pub type Statements = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str, Vec<remote_shell::store_model::Param>)>>>;
