@@ -1,11 +1,11 @@
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
-    AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView,
-    EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, NewStatusIncident,
-    ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView,
-    PlaybookTrace, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView,
-    StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
+    AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView, DesktopListWire,
+    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView,
+    NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
+    PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView,
+    SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -2445,6 +2445,101 @@ pub async fn get_shell_session(client: &ApiClient, source: IpAddr, token: &Secre
     } else {
         Err(ApiFailure::NotFound)
     }
+}
+
+
+/// The limit sent to the desktop session list: the API's `MAX_PAGE` and the most rows one answer may hold.
+pub const DESKTOP_LIMIT: u32 = 100;
+
+
+/// The desktop register's `MAX_CURSOR_BYTES`.
+pub const MAX_DESKTOP_CURSOR_BYTES: usize = 64;
+
+
+/// The length of a session or request id: 32 lowercase hex digits.
+pub const DESKTOP_ID_CHARS: usize = 32;
+
+
+/// The state words the desktop list may carry.
+pub const DESKTOP_STATES: [&str; 5] = ["requested", "issued", "closed", "refused", "expired"];
+
+
+/// 32 lowercase hex digits.
+pub fn valid_desktop_id(id: &str) -> bool {
+    id.len() == DESKTOP_ID_CHARS && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+
+/// The desktop register's `parse_cursor` (copy): at most 64 bytes, `<opened_at>.<32 hex>` with a canonical non-negative `i64`.
+pub fn valid_desktop_cursor(cursor: &str) -> bool {
+    let parts = Some(cursor)
+        .filter(|text| text.len() <= MAX_DESKTOP_CURSOR_BYTES)
+        .and_then(|text| text.split_once(SHELL_CURSOR_SEPARATOR));
+    parts.is_some_and(|(opened_at, session_id)| {
+        opened_at.bytes().all(|byte| byte.is_ascii_digit())
+            && opened_at.parse::<i64>().is_ok_and(|parsed| parsed.to_string() == opened_at)
+            && valid_desktop_id(session_id)
+    })
+}
+
+
+/// The API path and query of a checked list request; the cursor goes through the form encoder.
+pub fn desktop_list_path(cursor: Option<&str>) -> String {
+    let mut pairs = Serializer::new(String::new());
+    pairs.append_pair("limit", &DESKTOP_LIMIT.to_string());
+    cursor.iter().for_each(|value| {
+        pairs.append_pair("cursor", value);
+    });
+    format!("remote-desktop/sessions?{}", pairs.finish())
+}
+
+
+#[derive(Deserialize)]
+pub struct RowsScan<'a> {
+    #[serde(borrow)]
+    pub rows: Vec<&'a RawValue>,
+}
+
+
+/// Counts the rows on raw slices (at most the limit sent) before any typed value is built, then parses each row alone.
+pub fn scan_desktop_rows(bytes: &[u8]) -> Result<Vec<Option<DesktopRowView>>, ApiFailure> {
+    let scan: RowsScan = serde_json::from_slice(bytes)?;
+    if scan.rows.len() > DESKTOP_LIMIT as usize {
+        Err(ApiFailure::Malformed("too many rows"))
+    } else {
+        Ok(scan
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str::<DesktopRowView>(raw.get()).ok())
+            .collect())
+    }
+}
+
+
+pub fn check_desktop_list(list: &DesktopListView) -> Result<(), ApiFailure> {
+    if list.next_cursor.as_deref().is_some_and(|cursor| !valid_desktop_cursor(cursor)) {
+        Err(ApiFailure::Malformed("cursor"))
+    } else {
+        Ok(())
+    }
+}
+
+
+pub async fn list_desktop_sessions(
+    client: &ApiClient,
+    source: IpAddr,
+    token: &SecretString,
+    cursor: Option<&str>,
+) -> Result<DesktopListView, ApiFailure> {
+    let bytes = call(client, source, Method::GET, &desktop_list_path(cursor), Some(token), None).await?;
+    let rows = scan_desktop_rows(&bytes)?;
+    let wire: DesktopListWire = serde_json::from_slice(&bytes)?;
+    let list = DesktopListView {
+        rows,
+        skipped: wire.skipped,
+        next_cursor: wire.next_cursor,
+    };
+    check_desktop_list(&list).map(|()| list)
 }
 
 

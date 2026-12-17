@@ -6,6 +6,9 @@ use web_ui::api::{
     valid_cursor, valid_id, valid_token, MAX_ASSET_ATTRIBUTES, MAX_ASSET_CURSOR_CHARS, MAX_ASSET_ID_BYTES, MAX_ASSET_KEYS, MAX_COMMENT_CHARS,
     MAX_CURSOR_CHARS, MAX_NOTE_CHARS, MAX_TOKEN_BYTES,
 };
+use web_ui::api::{
+    desktop_list_path, scan_desktop_rows, valid_desktop_cursor, valid_desktop_id, DESKTOP_ID_CHARS, DESKTOP_LIMIT, MAX_DESKTOP_CURSOR_BYTES,
+};
 use web_ui::api::{hunts_path, valid_hunt_cursor, valid_pack_id, MAX_HUNT_CURSOR_CHARS, MAX_PACK_ID_CHARS};
 use web_ui::api::{
     oncall_action_name, oncall_action_states, oncall_path, parse_oncall_id, valid_oncall_text, MAX_ONCALL_FINGERPRINT_BYTES, ONCALL_STATES,
@@ -44,6 +47,7 @@ use web_ui::pages::{oncall_state_key, readable_vuln, vuln_row};
 use web_ui::routes::{browser_chars, comment_limits, comment_shaped, expiring_before, triage_note, COMMENT_FORM_BYTES};
 use web_ui::server::wall_seconds;
 use web_ui::session::{clear_cookie, cookie_value, csrf_matches, new_secret, session_key, set_cookie};
+use web_ui::strings::desktop_state_key;
 
 
 const HASH_REPEATS: usize = 4;
@@ -898,5 +902,45 @@ fn the_generic_conflict_code_means_the_oncall_text_on_oncall_routes_only() -> Te
         );
     }
     assert!(matches!(conflict_failure(generic), ApiFailure::Status(CONFLICT)));
+    Ok(())
+}
+
+
+#[test]
+fn desktop_grammars_paths_and_scan_accept_only_the_apis_shapes() -> TestResult {
+    let id = "0123456789abcdef0123456789abcdef";
+    assert!(valid_desktop_id(id) && !valid_desktop_id("") && !valid_desktop_id(&id.to_ascii_uppercase()) && !valid_desktop_id(&format!("{id}0")));
+    let widest = format!("{}.{id}", "1".repeat(MAX_DESKTOP_CURSOR_BYTES - DESKTOP_ID_CHARS - 1));
+    assert!(widest.len() == MAX_DESKTOP_CURSOR_BYTES && !valid_desktop_cursor(&widest));
+    for good in [format!("0.{id}"), format!("1772000000.{id}"), format!("9223372036854775807.{id}")] {
+        assert!(valid_desktop_cursor(&good), "{good}");
+    }
+    for bad in [
+        String::new(),
+        format!(".{id}"),
+        format!("-1.{id}"),
+        format!("+1.{id}"),
+        format!("01.{id}"),
+        format!("9223372036854775808.{id}"),
+        format!("1,{id}"),
+        "1.abc".to_owned(),
+        format!("1.{id}.{id}"),
+    ] {
+        assert!(!valid_desktop_cursor(&bad), "{bad}");
+    }
+    assert_eq!(desktop_list_path(None), "remote-desktop/sessions?limit=100");
+    assert_eq!(desktop_list_path(Some("1.a b")), "remote-desktop/sessions?limit=100&cursor=1.a+b");
+    for word in ["requested", "issued", "closed", "refused", "expired"] {
+        assert_eq!(desktop_state_key(word), Some(format!("desktop_state_{word}").as_str()));
+    }
+    assert_eq!(desktop_state_key("Expired"), None);
+    let rows =
+        scan_desktop_rows(br#"{"rows":[{"nope":1},{"session_id":"a","asset":"b","requester":"c","state":"d","opened_at":"e","live_until":"f"}]}"#)?;
+    assert!(rows.first().is_some_and(Option::is_none) && rows.get(1).is_some_and(Option::is_some));
+    assert!(scan_desktop_rows(b"{}").is_err() && scan_desktop_rows(b"[").is_err());
+    let many = format!("{{\"rows\":[{}]}}", vec!["{}"; DESKTOP_LIMIT as usize + 1].join(","));
+    assert!(scan_desktop_rows(many.as_bytes()).is_err());
+    let exact = format!("{{\"rows\":[{}]}}", vec!["{}"; DESKTOP_LIMIT as usize].join(","));
+    assert_eq!(scan_desktop_rows(exact.as_bytes())?.len(), DESKTOP_LIMIT as usize);
     Ok(())
 }

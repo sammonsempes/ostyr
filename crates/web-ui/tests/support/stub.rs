@@ -97,6 +97,7 @@ pub struct StubState {
     pub dhcp_paths: Mutex<Vec<String>>,
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
+    pub desktop_paths: Mutex<Vec<String>>,
     pub oncall_paths: Mutex<Vec<String>>,
     pub oncall_state: Mutex<Option<String>>,
     pub report_paths: Mutex<Vec<String>>,
@@ -2124,6 +2125,115 @@ pub async fn shell_detail_handler(State(state): State<Arc<StubState>>, headers: 
 }
 
 
+pub const DESKTOP_NEXT_CURSOR: &str = "1772000000.0123456789abcdef0123456789abcdef";
+
+
+pub const DESKTOP_HOSTILE_REQUESTER: &str = "evil\u{1b}[31m";
+
+
+pub fn desktop_id(digit: char) -> String {
+    digit.to_string().repeat(web_ui::api::DESKTOP_ID_CHARS)
+}
+
+
+pub fn desktop_row(id: &str, state: &str) -> Value {
+    json!({
+        "session_id": id,
+        "asset": "host/1",
+        "requester": "auth0|a+b/c=d",
+        "state": state,
+        "opened_at": "2026-03-01T10:00:00+01:00",
+        "live_until": "2026-03-01T10:05:00Z",
+        "issued_at": null,
+        "closed_at": null,
+    })
+}
+
+
+pub fn desktop_set(row: Value, key: &str, value: Value) -> Value {
+    match row {
+        Value::Object(mut map) => {
+            map.insert(key.to_owned(), value);
+            Value::Object(map)
+        }
+        other => other,
+    }
+}
+
+
+pub fn desktop_list(rows: Vec<Value>, skipped: u32, next: Option<&str>) -> Value {
+    json!({"rows": rows, "skipped": skipped, "next_cursor": next})
+}
+
+
+pub fn desktop_hostile_rows() -> Vec<Value> {
+    let good = || desktop_row(&desktop_id('a'), "requested");
+    let with = |key: &str, value: Value| desktop_set(good(), key, value);
+    vec![
+        with("session_id", json!("ABCDEF0123456789ABCDEF0123456789")),
+        with("session_id", json!("abc")),
+        with("session_id", json!(1)),
+        with("asset", json!("-x")),
+        with("asset", json!("a b")),
+        with("requester", json!("-x")),
+        with("requester", json!(DESKTOP_HOSTILE_REQUESTER)),
+        with("requester", json!("a\u{3164}")),
+        with("state", json!("bogus")),
+        with("state", json!("REQUESTED")),
+        with("opened_at", json!("not a time")),
+        with("live_until", json!("not a time")),
+        with("live_until", json!("10000-01-01T00:00:00Z")),
+        with("issued_at", json!("not a time")),
+        with("closed_at", json!("not a time")),
+        json!({}),
+        json!("text"),
+        desktop_row(&desktop_id('b'), "closed"),
+    ]
+}
+
+
+pub async fn desktop_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.desktop_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    if authorised(&headers) {
+        match mode_of(&state) {
+            Mode::Status(status) => error_reply(status),
+            Mode::StoredValue => stored_value_reply(),
+            Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
+            Mode::TooMany => Json(desktop_list(
+                (0..MANY_ITEMS).map(|_| desktop_row(&desktop_id('a'), "requested")).collect(),
+                0,
+                None,
+            ))
+            .into_response(),
+            Mode::BadCursor => Json(desktop_list(vec![], 0, Some("bad cursor"))).into_response(),
+            Mode::Hostile => Json(desktop_list(desktop_hostile_rows(), 1, None)).into_response(),
+            Mode::Chunked => Json(desktop_list(vec![], 0, None)).into_response(),
+            Mode::BadId => Json(desktop_list(vec![], 1, Some(DESKTOP_NEXT_CURSOR))).into_response(),
+            Mode::BadSeverity => Json(desktop_list(vec![], STATE_MANY_SKIPPED, None)).into_response(),
+            _ => {
+                let issued = desktop_set(desktop_row(&desktop_id('b'), "closed"), "issued_at", json!("2026-03-01T09:01:00Z"));
+                let closed = desktop_set(issued, "closed_at", json!("2026-03-01T09:04:00Z"));
+                Json(desktop_list(
+                    vec![desktop_row(&desktop_id('a'), "requested"), closed],
+                    1,
+                    Some(DESKTOP_NEXT_CURSOR),
+                ))
+                .into_response()
+            }
+        }
+    } else {
+        error_reply(StatusCode::UNAUTHORIZED)
+    }
+}
+
+
+pub async fn desktop_forbidden_handler(State(state): State<Arc<StubState>>, uri: axum::http::Uri) -> Response {
+    state.desktop_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    error_reply(StatusCode::FORBIDDEN)
+}
+
+
 pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
     let state = Arc::new(StubState {
         mode: Mutex::new(mode),
@@ -2144,6 +2254,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         dhcp_paths: Mutex::new(Vec::new()),
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),
+        desktop_paths: Mutex::new(Vec::new()),
         oncall_paths: Mutex::new(Vec::new()),
         oncall_state: Mutex::new(None),
         report_paths: Mutex::new(Vec::new()),
@@ -2187,6 +2298,9 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/dhcp/leases/at", get(dhcp_handler))
         .route("/dhcp/leases/mac", get(dhcp_handler))
         .route("/posture/accounts/{account}/findings", get(posture_handler))
+        .route("/remote-desktop/sessions", get(desktop_list_handler))
+        .route("/remote-desktop/sessions/{id}/credentials", get(desktop_forbidden_handler))
+        .route("/access-requests/desktop/pending", get(desktop_forbidden_handler))
         .route("/remote-shell/sessions", get(shell_list_handler))
         .route("/remote-shell/sessions/{id}", get(shell_detail_handler))
         .route("/vulnerabilities/findings", get(vuln_list_handler))
