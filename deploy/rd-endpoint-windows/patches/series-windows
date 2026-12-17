@@ -17,7 +17,8 @@
 0018-default-login-only.patch .
 0019-no-telegram-egress.patch .
 0020-keep-peer-id.patch .
-excluded 0017-handoff-reader.patch linux-only-s6c
+1001-handoff-reader-windows.patch .
+excluded 0017-handoff-reader.patch windows-twin-1001
 excluded 0021-no-cm.patch windows-twin-s6d
 excluded 0022-no-tray.patch windows-twin-s6d
 excluded 0023-service-read-only.patch linux-only-ipc

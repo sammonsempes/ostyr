@@ -183,13 +183,14 @@ source_listing_case() {
             echo "rd-endpoint-windows/$name"
         done
         echo rd-endpoint/patches/series
-        for name in $(grep -v '^excluded' "$HERE/patches/series-windows" | cut -d' ' -f1); do echo "rd-endpoint/patches/$name"; done
+        for name in $(grep -v '^excluded' "$HERE/patches/series-windows" | cut -d' ' -f1); do if [[ "$name" == 1* ]]; then echo "rd-endpoint-windows/patches/$name"; else echo "rd-endpoint/patches/$name"; fi; done
         for name in $(awk -F'\t' 'NR > 1 {print $3}' "$HERE/vcpkg-git-sources.tsv"); do echo "vcpkg-assets/$name"; done
     } | grep -vxF -e "$drop" >"$list"
     (
         export PATCH_SERIES="$HERE/patches/series-windows" GIT_SOURCES="$HERE/vcpkg-git-sources.tsv"
         die() { echo "$*" >&2; exit 1; }
         tar() { cat "$list"; }
+        eval "$(extract_function patch_listing_path)"
         eval "$(extract_function check_source_listing)"
         check_source_listing "$entries"
     ) >/dev/null 2>"$work/source-listing.err"
@@ -210,6 +211,7 @@ JSON
 }
 
 expect "source.tar listing: the full list passes" source_listing_case x none-dropped
+expect "mutant: a source.tar without the Windows-only patch fails" fails source_listing_case x rd-endpoint-windows/patches/1001-handoff-reader-windows.patch
 expect "mutant: a source.tar without an applied patch fails" fails source_listing_case x rd-endpoint/patches/0010-punch-always-relays.patch
 expect "mutant: a source.tar without series-windows fails" fails source_listing_case x rd-endpoint-windows/patches/series-windows
 expect "mutant: a source.tar without the build script fails" fails source_listing_case x rd-endpoint-windows/unit-build.ps1
@@ -273,6 +275,40 @@ expect "mutant: a bare powershell call is caught" grep -qE "(^|[^\\\\a-zA-Z])pow
 expect "build.sh names dumpbin.exe by its versioned absolute path, never a glob" grep -q -F -e 'MSVC\\$RDW_MSVC_VERSION\\bin\\Hostx64\\x64\\dumpbin.exe' "$HERE/build.sh"
 expect "mutant: a globbed dumpbin path is caught" fails grep -q -F -e 'MSVC\\$RDW_MSVC_VERSION' <(sed 's/\$RDW_MSVC_VERSION/*/' "$HERE/build.sh")
 expect "build.sh starts powershell on the VM by its absolute path" fails grep -n -E "\"powershell( |\\.exe )" "$HERE/build.sh" "$HERE/tests/live.sh"
+
+password_free() {
+    ! grep -n -e '--password' "$@"
+}
+
+readonly HANDOFF_PATCH="$HERE/patches/1001-handoff-reader-windows.patch"
+
+handoff_patch_is_sound() {
+    local patch="$1"
+    grep -q -F 'FLAG_OPEN_REPARSE_POINT' "$patch" || return 1
+    grep -q -F 'nNumberOfLinks == 1' "$patch" || return 1
+    grep -q -F 'is_trusted_sid(&descriptor.owner)' "$patch" || return 1
+    grep -q -F 'mark_deleted(&file)' "$patch" || return 1
+    grep -q -F 'GENERIC_READ | ACCESS_DELETE | ACCESS_READ_CONTROL, 0,' "$patch" || return 1
+    grep -q -F 'crate::platform::is_root()' "$patch" || return 1
+    ! grep -q -E '^\+.*(DELETE_ON_CLOSE|log::|tracing::|println!|eprintln!|dbg!|format!)' "$patch"
+}
+
+expect "no build script, unit script or patch carries --password on a command line" password_free "$HERE/build.sh" "$HERE/run-build.ps1" "$HERE/unit-build.ps1" "$HERE/verify-output.sh" "$HERE"/patches/*.patch "$LINUX"/patches/*.patch
+cp "$HERE/build.sh" "$work/build-with-password.sh"
+echo 'ssh x "rustdesk --password hunter2"' >>"$work/build-with-password.sh"
+expect "mutant: --password added to a product script is caught" fails password_free "$work/build-with-password.sh"
+cp "$HERE/unit-build.ps1" "$work/unit-with-password.ps1"
+echo '& $Exe --password $value' >>"$work/unit-with-password.ps1"
+expect "mutant: --password added to a PowerShell script is caught" fails password_free "$work/unit-with-password.ps1"
+expect "the Windows handoff patch holds the reader's checks and no log line or delete-on-close" handoff_patch_is_sound "$HANDOFF_PATCH"
+for needle in FLAG_OPEN_REPARSE_POINT 'nNumberOfLinks == 1' 'is_trusted_sid(&descriptor.owner)' 'mark_deleted(&file)' 'crate::platform::is_root()'; do
+    grep -v -F "$needle" "$HANDOFF_PATCH" >"$work/handoff-mutant.patch"
+    expect "mutant: the handoff patch without '$needle' fails" fails handoff_patch_is_sound "$work/handoff-mutant.patch"
+done
+{ cat "$HANDOFF_PATCH"; echo '+    log::info!("token {}", token);'; } >"$work/handoff-mutant.patch"
+expect "mutant: a log line added to the handoff patch fails" fails handoff_patch_is_sound "$work/handoff-mutant.patch"
+{ cat "$HANDOFF_PATCH"; echo '+const X: u32 = FILE_FLAG_DELETE_ON_CLOSE;'; } >"$work/handoff-mutant.patch"
+expect "mutant: delete-on-close added to the handoff patch fails" fails handoff_patch_is_sound "$work/handoff-mutant.patch"
 
 ((failures == 0)) || { echo "$failures check(s) failed" >&2; exit 1; }
 echo "rd-endpoint-windows static test: all checks passed"

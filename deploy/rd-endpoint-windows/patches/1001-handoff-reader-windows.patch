@@ -1,0 +1,353 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1be..28fe5b47c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,7 @@ pub use self::server::*;
+ mod client;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
++mod ostyr_handoff;
+ mod rendezvous_mediator;
+ #[cfg(not(any(target_os = "ios")))]
+ pub use self::rendezvous_mediator::*;
+diff --git a/src/ostyr_handoff.rs b/src/ostyr_handoff.rs
+new file mode 100644
+index 000000000..718d3bb07
+--- /dev/null
++++ b/src/ostyr_handoff.rs
+@@ -0,0 +1,273 @@
++//! The one-use handoff file the Ostyr agent writes for this endpoint (RD4A contract): three ASCII lines, a session id of 32 lowercase hex, a
++//! base64url token of 1 to 512 characters, a password of 32 lowercase hex. The file is read and deleted once; no value is ever logged.
++use hbb_common::{password_security::TEMPORARY_PASSWORD, tokio};
++use std::{
++    ffi::c_void,
++    fs::{self, File, OpenOptions},
++    io::Read,
++    mem::size_of,
++    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
++    path::Path,
++    sync::Mutex,
++    time::Duration,
++};
++use windows::Win32::{
++    Foundation::{HANDLE, HLOCAL, LocalFree, ERROR_SUCCESS},
++    Security::{
++        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
++        AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
++        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
++    },
++    Storage::FileSystem::{
++        FileDispositionInfo, GetFileInformationByHandle, GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO,
++        FILE_TYPE_DISK,
++    },
++};
++
++const OSTYR_DIRECTORY: &str = r"C:\ProgramData\Ostyr";
++const RD_DIRECTORY: &str = r"C:\ProgramData\Ostyr\rd";
++const HANDOFF_FILE: &str = r"C:\ProgramData\Ostyr\rd\handoff";
++const SYSTEM_SID: &str = "S-1-5-18";
++const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
++const SESSION_HEX_BYTES: usize = 32;
++const MAX_TOKEN_BYTES: usize = 512;
++const PASSWORD_HEX_BYTES: usize = 32;
++const HANDOFF_LINES: usize = 3;
++const MAX_HANDOFF_BYTES: u64 = (SESSION_HEX_BYTES + MAX_TOKEN_BYTES + PASSWORD_HEX_BYTES + HANDOFF_LINES) as u64;
++const UNUSED_PASSWORD_SECONDS: u64 = 65;
++const SHARE_READ: u32 = 0x1;
++const SHARE_WRITE: u32 = 0x2;
++const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
++const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
++const ATTRIBUTE_DIRECTORY: u32 = 0x10;
++const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
++const ACCESS_GENERIC_READ: u32 = 0x8000_0000;
++const ACCESS_GENERIC_WRITE: u32 = 0x4000_0000;
++const ACCESS_GENERIC_ALL: u32 = 0x1000_0000;
++const ACCESS_DELETE: u32 = 0x1_0000;
++const ACCESS_READ_CONTROL: u32 = 0x2_0000;
++const ACCESS_WRITE_DAC: u32 = 0x4_0000;
++const ACCESS_WRITE_OWNER: u32 = 0x8_0000;
++const ACCESS_LIST_DIRECTORY: u32 = 0x1;
++const ACCESS_ADD_FILE: u32 = 0x2;
++const ACCESS_ADD_SUBDIRECTORY: u32 = 0x4;
++const ACCESS_WRITE_EA: u32 = 0x10;
++const ACCESS_DELETE_CHILD: u32 = 0x40;
++const ACCESS_READ_ATTRIBUTES: u32 = 0x80;
++const ACCESS_WRITE_ATTRIBUTES: u32 = 0x100;
++const WRITE_MASK: u32 = ACCESS_ADD_FILE
++    | ACCESS_ADD_SUBDIRECTORY
++    | ACCESS_WRITE_EA
++    | ACCESS_DELETE_CHILD
++    | ACCESS_WRITE_ATTRIBUTES
++    | ACCESS_DELETE
++    | ACCESS_WRITE_DAC
++    | ACCESS_WRITE_OWNER
++    | ACCESS_GENERIC_WRITE
++    | ACCESS_GENERIC_ALL;
++const READ_MASK: u32 = ACCESS_LIST_DIRECTORY | ACCESS_GENERIC_READ | ACCESS_GENERIC_ALL;
++const ACE_TYPE_ALLOWED: u8 = 0;
++const ACE_TYPE_DENIED: u8 = 1;
++const NO_SID: &str = "?";
++
++static READER: Mutex<()> = Mutex::new(());
++
++struct Ace {
++    kind: u8,
++    mask: u32,
++    sid: String,
++}
++
++struct Descriptor {
++    owner: String,
++    aces: Option<Vec<Ace>>,
++}
++
++struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
++
++impl Drop for SecurityDescriptorGuard {
++    fn drop(&mut self) {
++        // SAFETY: the descriptor was allocated by GetSecurityInfo, which documents LocalFree as its release.
++        unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
++    }
++}
++
++fn is_lower_hex(text: &str, length: usize) -> bool {
++    text.len() == length && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
++}
++
++fn is_token(text: &str) -> bool {
++    (1..=MAX_TOKEN_BYTES).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
++}
++
++fn parse(bytes: &[u8]) -> Option<(String, String)> {
++    let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
++    let lines: Vec<&str> = text.split('\n').collect();
++    match lines.as_slice() {
++        [session, token, password] if is_lower_hex(session, SESSION_HEX_BYTES) && is_token(token) && is_lower_hex(password, PASSWORD_HEX_BYTES) => {
++            Some((token.to_string(), password.to_string()))
++        }
++        _ => None,
++    }
++}
++
++fn is_trusted_sid(sid: &str) -> bool {
++    sid == SYSTEM_SID || sid == ADMINISTRATORS_SID
++}
++
++fn open(path: &str, access: u32, share: u32, flags: u32) -> Option<File> {
++    OpenOptions::new().access_mode(access).share_mode(share).custom_flags(flags).open(Path::new(path)).ok()
++}
++
++fn handle_of(file: &File) -> HANDLE {
++    HANDLE(file.as_raw_handle())
++}
++
++fn information(file: &File) -> Option<BY_HANDLE_FILE_INFORMATION> {
++    let mut information = BY_HANDLE_FILE_INFORMATION::default();
++    // SAFETY: the handle is open for the life of `file` and `information` is a valid out buffer.
++    unsafe { GetFileInformationByHandle(handle_of(file), &mut information) }.ok().map(|_| information)
++}
++
++fn sid_text(sid: PSID) -> String {
++    let mut text = windows::core::PWSTR::null();
++    // SAFETY: `sid` points into a descriptor still held by the caller and `text` is a valid out pointer.
++    let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
++    converted
++        .ok()
++        .and_then(|_| {
++            // SAFETY: on success `text` is a NUL-terminated wide string allocated by the API.
++            let owned = unsafe { text.to_string() }.ok();
++            // SAFETY: the string was allocated by ConvertSidToStringSidW, which documents LocalFree as its release.
++            unsafe { LocalFree(Some(HLOCAL(text.0 as *mut c_void))) };
++            owned
++        })
++        .unwrap_or_else(|| NO_SID.to_string())
++}
++
++fn read_aces(acl: *mut ACL) -> Option<Vec<Ace>> {
++    let mut size = ACL_SIZE_INFORMATION::default();
++    // SAFETY: `acl` is a DACL of the held descriptor and `size` is a buffer of the declared length.
++    unsafe { GetAclInformation(acl, &mut size as *mut _ as *mut c_void, size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation) }.ok()?;
++    (0..size.AceCount).map(|index| read_ace(acl, index)).collect()
++}
++
++fn read_ace(acl: *mut ACL, index: u32) -> Option<Ace> {
++    let mut raw: *mut c_void = std::ptr::null_mut();
++    // SAFETY: `index` is below the ACE count of this ACL and `raw` is a valid out pointer.
++    unsafe { GetAce(acl, index, &mut raw) }.ok()?;
++    // SAFETY: GetAce returned a pointer to an ACE inside the held descriptor; every ACE starts with a header.
++    let kind = unsafe { (*(raw as *const ACE_HEADER)).AceType };
++    (kind == ACE_TYPE_ALLOWED || kind == ACE_TYPE_DENIED).then(|| {
++        let allowed = raw as *const ACCESS_ALLOWED_ACE;
++        // SAFETY: the type is an access-allowed or access-denied ACE, which share this layout.
++        let mask = unsafe { (*allowed).Mask };
++        // SAFETY: the SID starts at SidStart inside the same ACE.
++        let sid = sid_text(PSID(unsafe { std::ptr::addr_of!((*allowed).SidStart) } as *mut c_void));
++        Ace { kind, mask, sid }
++    })
++}
++
++fn describe(file: &File) -> Option<Descriptor> {
++    let mut owner = PSID::default();
++    let mut dacl: *mut ACL = std::ptr::null_mut();
++    let mut raw = PSECURITY_DESCRIPTOR::default();
++    // SAFETY: the handle is open with READ_CONTROL and every out pointer is valid.
++    let status = unsafe {
++        GetSecurityInfo(
++            handle_of(file),
++            SE_FILE_OBJECT,
++            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
++            Some(&mut owner),
++            None,
++            Some(&mut dacl),
++            None,
++            Some(&mut raw),
++        )
++    };
++    let _guard = SecurityDescriptorGuard(raw);
++    (status == ERROR_SUCCESS && !owner.0.is_null()).then(|| Descriptor {
++        owner: sid_text(owner),
++        aces: (!dacl.is_null()).then(|| read_aces(dacl)).flatten(),
++    })
++}
++
++fn grants_to_others(aces: &[Ace], mask: u32) -> bool {
++    aces.iter().any(|ace| ace.kind == ACE_TYPE_ALLOWED && ace.mask & mask != 0 && !is_trusted_sid(&ace.sid))
++}
++
++fn is_trusted_directory(path: &str, closed_to_readers: bool) -> Option<File> {
++    let directory = open(path, ACCESS_READ_ATTRIBUTES | ACCESS_READ_CONTROL, SHARE_READ | SHARE_WRITE, FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT)?;
++    let attributes = information(&directory)?.dwFileAttributes;
++    let descriptor = describe(&directory)?;
++    let aces = descriptor.aces.as_deref()?;
++    let plain = attributes & ATTRIBUTE_DIRECTORY != 0 && attributes & ATTRIBUTE_REPARSE_POINT == 0;
++    let trusted = plain && is_trusted_sid(&descriptor.owner) && !grants_to_others(aces, WRITE_MASK) && !(closed_to_readers && grants_to_others(aces, READ_MASK));
++    trusted.then_some(directory)
++}
++
++fn is_trusted_file(file: &File) -> bool {
++    let regular = information(file).map_or(false, |facts| {
++        facts.dwFileAttributes & (ATTRIBUTE_DIRECTORY | ATTRIBUTE_REPARSE_POINT) == 0
++            && facts.nNumberOfLinks == 1
++            && facts.nFileSizeHigh == 0
++            && (1..=MAX_HANDOFF_BYTES).contains(&u64::from(facts.nFileSizeLow))
++    });
++    // SAFETY: the handle is open for the life of `file`.
++    let on_disk = unsafe { GetFileType(handle_of(file)) } == FILE_TYPE_DISK;
++    let descriptor = describe(file);
++    let only_ours = descriptor.as_ref().map_or(false, |found| {
++        is_trusted_sid(&found.owner) && found.aces.as_ref().map_or(false, |aces| aces.iter().all(|ace| ace.kind == ACE_TYPE_DENIED || is_trusted_sid(&ace.sid)))
++    });
++    regular && on_disk && only_ours
++}
++
++fn mark_deleted(file: &File) -> bool {
++    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
++    // SAFETY: the handle holds DELETE access and the buffer is a FILE_DISPOSITION_INFO of the declared size.
++    unsafe {
++        SetFileInformationByHandle(handle_of(file), FileDispositionInfo, &disposition as *const _ as *const c_void, size_of::<FILE_DISPOSITION_INFO>() as u32)
++    }
++    .is_ok()
++}
++
++fn consume() -> Option<Vec<u8>> {
++    let _ostyr = is_trusted_directory(OSTYR_DIRECTORY, false)?;
++    let _rd = is_trusted_directory(RD_DIRECTORY, true)?;
++    let file = open(HANDOFF_FILE, ACCESS_GENERIC_READ | ACCESS_DELETE | ACCESS_READ_CONTROL, 0, FLAG_OPEN_REPARSE_POINT)?;
++    is_trusted_file(&file).then_some(())?;
++    let mut bytes = Vec::new();
++    (&file).take(MAX_HANDOFF_BYTES + 1).read_to_end(&mut bytes).ok()?;
++    mark_deleted(&file).then_some(())?;
++    drop(file);
++    fs::symlink_metadata(HANDOFF_FILE).is_err().then_some(())?;
++    Some(bytes).filter(|read| read.len() as u64 <= MAX_HANDOFF_BYTES)
++}
++
++fn install_password(password: &str) -> bool {
++    TEMPORARY_PASSWORD.write().map(|mut current| *current = password.to_string()).is_ok()
++}
++
++fn rotate_if_unused(password: &str) {
++    let unchanged = TEMPORARY_PASSWORD.read().map(|current| *current == password).unwrap_or(false);
++    if unchanged {
++        hbb_common::password_security::update_temporary_password();
++    }
++}
++
++fn take_handoff() -> Option<String> {
++    let _reader = READER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++    let (token, password) = parse(&consume()?)?;
++    install_password(&password).then(|| {
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_secs(UNUSED_PASSWORD_SECONDS)).await;
++            rotate_if_unused(&password);
++        });
++        token
++    })
++}
++
++/// Reads and consumes the handoff: installs its password as the temporary password and returns its token. A process that is not SYSTEM has none.
++pub fn take() -> Option<String> {
++    crate::platform::is_root().then(take_handoff).flatten()
++}
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 65b61f42c..e87554036 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -757,6 +757,10 @@ impl RendezvousMediator {
+             hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "declined a relay: {} relay setups already in flight", RELAY_SETUPS.max);
+             return Ok(());
+         };
++        let Some(token) = crate::ostyr_handoff::take() else {
++            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "relay request with no handoff");
++            return Ok(());
++        };
+         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+         // A relay response carrying an answer carries this machine's ICE candidates with it, so
+         // that half goes out only on an encrypted channel. A server that does not complete the
+@@ -795,6 +799,7 @@ impl RendezvousMediator {
+             peer_addr,
+             secure,
+             is_ipv4(&self.addr),
++            token,
+             meta,
+             slot,
+         )
+diff --git a/src/server.rs b/src/server.rs
+index 73253e6c8..a49913bd8 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -373,6 +373,7 @@ pub async fn create_relay_connection(
+     peer_addr: SocketAddr,
+     secure: bool,
+     ipv4: bool,
++    token: String,
+     meta: ConnectionMeta,
+     slot: crate::rendezvous_mediator::PunchSlot,
+ ) {
+@@ -383,6 +384,7 @@ pub async fn create_relay_connection(
+         peer_addr,
+         secure,
+         ipv4,
++        token,
+         meta,
+         slot,
+     )
+@@ -403,6 +405,7 @@ async fn create_relay_connection_(
+     peer_addr: SocketAddr,
+     secure: bool,
+     ipv4: bool,
++    token: String,
+     meta: ConnectionMeta,
+     slot: crate::rendezvous_mediator::PunchSlot,
+ ) -> ResultType<()> {
+@@ -417,8 +420,10 @@ async fn create_relay_connection_(
+     let mut msg_out = RendezvousMessage::new();
+     let licence_key = crate::get_key(true).await;
+     msg_out.set_request_relay(RequestRelay {
++        id: Config::get_id(),
+         licence_key,
+         uuid,
++        token,
+         ..Default::default()
+     });
+     stream.send(&msg_out).await?;
