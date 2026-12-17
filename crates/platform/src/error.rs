@@ -97,6 +97,8 @@ pub enum PlatformError {
     PhishingIsolation(#[source] phishing_report::error::TriageError),
     #[error("settings.{0} is required by the remote_desktop module")]
     MissingRemoteDesktopSetting(&'static str),
+    #[error("settings.{0} is not valid for the remote_desktop module")]
+    InvalidRemoteDesktopSetting(&'static str),
     #[error("the remote_desktop module needs the remote_shell module: its access routes create and approve the requests")]
     RemoteDesktopNeedsShell,
     #[error("the remote_desktop module needs the commands module: its orders are signed and published there")]

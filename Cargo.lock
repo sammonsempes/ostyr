@@ -5423,6 +5423,7 @@ dependencies = [
 name = "platform"
 version = "0.0.0"
 dependencies = [
+ "agent-channel",
  "agent-command",
  "alert-grouping",
  "alerts",
@@ -5447,6 +5448,7 @@ dependencies = [
  "core-pg",
  "dhcp-kea",
  "ed25519-dalek 3.0.0",
+ "futures-util",
  "grc",
  "hunt-packs",
  "intel-feeds",
@@ -5464,8 +5466,10 @@ dependencies = [
  "remote-desktop",
  "remote-shell",
  "response-playbooks",
+ "ring",
  "risk-score",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5487,6 +5491,7 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "vuln-match",
+ "zeroize",
 ]
 
 [[package]]

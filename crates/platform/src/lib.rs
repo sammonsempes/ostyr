@@ -9,6 +9,8 @@ pub mod commands_nats;
 #[cfg(windows)]
 pub mod commands_unsupported;
 pub mod cost;
+#[cfg(unix)]
+pub mod desktop_claim;
 pub mod error;
 pub mod events;
 pub mod intel;
