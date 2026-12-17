@@ -54,7 +54,7 @@ const DESKTOP_SEED_BYTE: u8 = 21;
 const FAR_FUTURE: u64 = 4_000_000_000;
 
 
-const POOL: usize = 4;
+pub const POOL: usize = 4;
 
 
 const OPEN_PATH: &str = "/remote-desktop/sessions";
@@ -94,16 +94,17 @@ pub fn desktop_lines(dir: &Path) -> Result<String, TestError> {
     )?;
     fs::write(dir.join("desktop-policy.yaml"), "dual_approval_from: critical\n")?;
     Ok(format!(
-        "  {SETTING_PEER_MAP_FILE}: {}\n  {SETTING_POLICY_FILE}: {}\n  {SETTING_AGENTS_FILE}: {}\n  {SETTING_DESKTOP_SEED_FILE}: {}\n  {SETTING_DESKTOP_KEY_ID}: {DESKTOP_KEY_ID}\n",
+        "  {SETTING_PEER_MAP_FILE}: {}\n  {SETTING_POLICY_FILE}: {}\n  {SETTING_AGENTS_FILE}: {}\n  {SETTING_DESKTOP_SEED_FILE}: {}\n  {SETTING_DESKTOP_KEY_ID}: {DESKTOP_KEY_ID}\n{}",
         dir.join("peers.yaml").display(),
         dir.join("desktop-policy.yaml").display(),
         dir.join("agents.yaml").display(),
         dir.join("desktop.seed").display(),
+        crate::desktop_claim::claim_lines(dir)?,
     ))
 }
 
 
-async fn desk() -> Result<Site, TestError> {
+pub async fn desk() -> Result<Site, TestError> {
     site_with_desktop(Limits::default(), POOL, &desktop_lines).await
 }
 
@@ -117,7 +118,7 @@ fn open_action() -> IssueAction {
 }
 
 
-fn plant(site: &Site, user: &str) -> Result<String, TestError> {
+pub fn plant(site: &Site, user: &str) -> Result<String, TestError> {
     let state = site.listener.state.get().ok_or("no state")?;
     let token = format!("planted-{user}");
     let now = OffsetDateTime::now_utc();
@@ -296,12 +297,34 @@ async fn the_route_is_denied_by_default_and_only_post_with_the_permission_reache
 }
 
 
-#[tokio::test]
-async fn another_tenants_request_is_the_one_404_and_no_agent_is_resolved() -> TestResult {
-    let site = desk().await?;
-    let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut backend = desktop_backend(desktop_of(&site)?, &site.engine, &Arc::new(tokio::sync::Semaphore::new(POOL)));
-    let (peer_count, shell_count) = (Arc::clone(&resolved), Arc::clone(&resolved));
+pub fn request_row(requester: &str) -> Vec<remote_shell::store_model::Cell> {
+    use remote_shell::store_model::Cell;
+    vec![
+        Cell::Text(SESSION_ID.to_owned()),
+        Cell::Text("desktop".to_owned()),
+        Cell::Text(requester.to_owned()),
+        Cell::Text("web01".to_owned()),
+        Cell::Text("INC-1".to_owned()),
+        Cell::Int(i64::try_from(platform::commands::now_seconds()).unwrap_or(0)),
+        Cell::Text("pending".to_owned()),
+    ]
+}
+
+
+pub struct Planted {
+    pub resolved: Arc<std::sync::atomic::AtomicUsize>,
+    pub asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+
+/// The open route over a store that holds the one request of tenant `owner`: a statement answers it only for that tenant's scope.
+pub async fn open_over_planted_row(site: &Site, owner: &'static str) -> Result<(u16, Planted), TestError> {
+    let planted = Planted {
+        resolved: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        asked: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let mut backend = desktop_backend(desktop_of(site)?, &site.engine, &Arc::new(tokio::sync::Semaphore::new(POOL)));
+    let (peer_count, shell_count) = (Arc::clone(&planted.resolved), Arc::clone(&planted.resolved));
     backend.peer_agent = Arc::new(move |_tenant, _asset| {
         peer_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
@@ -310,19 +333,41 @@ async fn another_tenants_request_is_the_one_404_and_no_agent_is_resolved() -> Te
         shell_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     });
-    let router = remote_desktop::api::rd_router(backend);
+    let asked = Arc::clone(&planted.asked);
+    backend.store = Arc::new(move |scope, statement| {
+        let tenant = core_pg::scope::tenant_of(&scope).to_owned();
+        asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tenant.clone());
+        let rows = if statement.sql == remote_shell::request::READ_SQL && tenant == owner {
+            vec![request_row(APPROVER)]
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move { Ok(rows) })
+    });
     let state = site.listener.state.get().ok_or("no state")?.clone();
-    let holder = plant(&site, APPROVER)?;
+    let holder = plant(site, APPROVER)?;
     let answered = call(
-        &core_api::routes::build_router(state, router),
+        &core_api::routes::build_router(state, remote_desktop::api::rd_router(backend)),
         "POST",
         OPEN_PATH,
         Some(&holder),
         Body::from(json!({"request_id": SESSION_ID}).to_string()),
     )
     .await?;
-    assert_eq!(answered.status().as_u16(), STATUS_NOT_FOUND);
-    assert_eq!(resolved.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok((answered.status().as_u16(), planted))
+}
+
+
+#[tokio::test]
+async fn another_tenants_request_is_the_one_404_and_no_agent_is_resolved() -> TestResult {
+    let site = desk().await?;
+    let (status, foreign) = open_over_planted_row(&site, "other").await?;
+    assert_eq!(status, STATUS_NOT_FOUND);
+    assert_eq!(foreign.resolved.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let asked = foreign.asked.lock().map_err(|_poisoned| "poisoned")?.clone();
+    assert!(!asked.is_empty() && asked.iter().all(|tenant| tenant == "acme"), "{asked:?}");
+    let (own_status, _own) = open_over_planted_row(&site, "acme").await?;
+    assert_eq!(own_status, STATUS_FORBIDDEN);
     Ok(())
 }
 
@@ -354,6 +399,11 @@ fn each_missing_setting_the_shell_and_the_commands_module_are_named() -> TestRes
         SETTING_AGENTS_FILE,
         SETTING_DESKTOP_SEED_FILE,
         SETTING_DESKTOP_KEY_ID,
+        platform::merge::SETTING_AGENT_CA_FILE,
+        platform::merge::SETTING_REVOCATION_FILE,
+        platform::merge::SETTING_RELAY_SEED_FILE,
+        platform::merge::SETTING_RELAY_KEY_ID,
+        platform::merge::SETTING_RELAY_KEYS_FILE,
     ];
     for key in keys {
         assert_eq!(
@@ -400,7 +450,7 @@ fn the_module_has_its_cap_its_route_its_document_and_its_migration_rows() -> Tes
     assert_eq!(module_cap(Module::RemoteDesktop), platform::permits::SMALL_CAP);
     assert_eq!(
         module_access(Module::RemoteDesktop).keys().collect::<Vec<_>>(),
-        ["POST /remote-desktop/sessions"]
+        ["GET /remote-desktop/sessions/{id}/credentials", "POST /remote-desktop/sessions"]
     );
     assert!(module_document(Module::RemoteDesktop).paths.paths.contains_key(OPEN_PATH));
     let names = |modules: &[Module]| migration_plan(modules).into_iter().map(|(name, _plan)| name).collect::<Vec<_>>();
@@ -448,6 +498,11 @@ fn every_start_refusal_names_its_cause() -> TestResult {
         SETTING_AGENTS_FILE,
         SETTING_DESKTOP_SEED_FILE,
         SETTING_DESKTOP_KEY_ID,
+        platform::merge::SETTING_AGENT_CA_FILE,
+        platform::merge::SETTING_REVOCATION_FILE,
+        platform::merge::SETTING_RELAY_SEED_FILE,
+        platform::merge::SETTING_RELAY_KEY_ID,
+        platform::merge::SETTING_RELAY_KEYS_FILE,
     ] {
         let without: String = lines.lines().filter(|line| !line.contains(key)).map(|line| format!("{line}\n")).collect();
         refused_with(&run_to_end(&[&site(DESKTOP_MODULES, &without)?])?, key)?;
