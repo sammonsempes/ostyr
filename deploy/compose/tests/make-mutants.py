@@ -527,6 +527,7 @@ HEARTBEAT_SERVICES = {
     "synthetic": (61181, 1100, 43390),
     "statuspage": (61180, 600, 600),
     "sla": (61179, 5130, 4965),
+    "vuln": (61178, 4500, 2205),
 }
 OTHER_UID = 65532
 
@@ -782,6 +783,45 @@ MUTANTS.update(
         "sla_on_relay_edge": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    sysctls:\n", "    networks:\n      relay_edge: {}\n    sysctls:\n"),
         "sla_secret_clickhouse_slametrics": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("]", ", clickhouse_slametrics_password]")),
         "sla_secret_reader_copy": lambda text: replace_once(text, SLA_SECRETS, SLA_SECRETS.replace("sla_clickhouse_password", "metricalerts_clickhouse_password")),
+    }
+)
+
+VULN_SECRETS = "    secrets: [pg_ca, vuln_pg_password, vuln_clickhouse_password]\n"
+VULN_VOLUME = "      - vulnstate:/var/lib/ostyr-vuln\n"
+VULN_FEEDS = "      - ./feeds:/var/lib/ostyr-vuln-feeds:ro\n"
+VULN_USER = "    user: 61178:61178\n"
+VULN_MUTANTS = status_service_mutants("vuln", 61178, 61179, VULN_SECRETS, VULN_VOLUME, "slastate")
+VULN_MUTANTS["vuln_key_secret_added"] = VULN_MUTANTS.pop("vuln_key_secret")
+VULN_MUTANTS["vuln_read_only_removed"] = VULN_MUTANTS.pop("vuln_writable")
+VULN_MUTANTS["vuln_cap_add"] = lambda text: replace_once(text, VULN_FEEDS, VULN_FEEDS + "    cap_add: [SYS_ADMIN]\n")
+VULN_MUTANTS["vuln_publish"] = lambda text: replace_once(text, VULN_FEEDS, VULN_FEEDS + '    ports:\n      - "0.0.0.0:7008:7008"\n')
+VULN_MUTANTS["sla_uid_shared_with_vuln"] = lambda text: replace_once(text, SLA_USER, VULN_USER)
+MUTANTS.update(VULN_MUTANTS)
+MUTANTS.update(
+    {
+        "vuln_uid_unlisted_in_block": lambda text: replace_once(text, VULN_USER, "    user: 61170:61170\n"),
+        "vuln_stop_grace_too_small": lambda text: replace_in_whole_service(text, "\n  vuln:\n", "    stop_grace_period: 180s\n", "    stop_grace_period: 179s\n"),
+        "vuln_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  vuln:\n", "    stop_grace_period: 180s\n", ""),
+        "vuln_feeds_writable": lambda text: replace_once(text, VULN_FEEDS, VULN_FEEDS.replace(":ro", "")),
+        "vuln_feeds_is_secrets": lambda text: replace_once(text, VULN_FEEDS, "      - ./secrets:/var/lib/ostyr-vuln-feeds:ro\n"),
+        "vuln_feeds_is_project": lambda text: replace_once(text, VULN_FEEDS, "      - .:/var/lib/ostyr-vuln-feeds:ro\n"),
+        "vuln_feeds_dropped": lambda text: replace_once(text, VULN_FEEDS, ""),
+        "sla_gets_vuln_feeds": lambda text: replace_in_whole_service(text, "\n  sla:\n", SLA_VOLUME, SLA_VOLUME + VULN_FEEDS),
+        "sla_gets_vuln_state": lambda text: replace_in_whole_service(text, "\n  sla:\n", SLA_VOLUME, SLA_VOLUME + VULN_VOLUME),
+        "vuln_heartbeat_under_state": lambda text: replace_in_whole_service(
+            text, "\n  vuln:\n", VULN_VOLUME, VULN_VOLUME + "      - vulnstate:/run/ostyr-heartbeat/state\n"
+        ),
+        "vuln_clickhouse_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  vuln:\n", "      clickhouse:\n        condition: service_healthy\n", ""
+        ),
+        "vuln_chschema_wait_dropped": lambda text: replace_in_whole_service(
+            text, "\n  vuln:\n", "      chschema:\n        condition: service_completed_successfully\n", ""
+        ),
+        "vuln_on_relay_edge": lambda text: replace_in_whole_service(text, "\n  vuln:\n", "    sysctls:\n", "    networks:\n      relay_edge: {}\n    sysctls:\n"),
+        "vuln_secret_reader_copy": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("vuln_clickhouse_password", "metricalerts_clickhouse_password")),
+        "vuln_secret_events_source": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("vuln_clickhouse_password", "clickhouse_events_password")),
+        "vuln_secret_sla_copy": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("]", ", sla_clickhouse_password]")),
+        "vuln_command_other_settings": lambda text: replace_once(text, '"/etc/ostyr/vuln.yaml"]', '"/etc/ostyr/sla.yaml"]'),
     }
 )
 

@@ -75,6 +75,7 @@ readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema crowdsecinit)
 readonly RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)
 readonly SHOW_FLAG=--show-credentials
 readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\nuser_id: [0-9]{1,32}$'
 
@@ -409,6 +410,10 @@ all_ready() {
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = running ] || return 1
         [ -z "${health:-}" ] || [ "${health:-}" = healthy ] || return 1
+    done
+    for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do
+        read -r name state code health <<<"$(service_line "$service" "$states")"
+        [ "$state" = running ] || return 1
     done
     for service in "${COMPLETED_SERVICES[@]}"; do
         read -r name state code health <<<"$(service_line "$service" "$states")"

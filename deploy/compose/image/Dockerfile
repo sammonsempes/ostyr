@@ -2,7 +2,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 COPY --from=prlimit-source /usr/bin/prlimit /usr/bin/prlimit
 COPY --from=prlimit-source /usr/lib/x86_64-linux-gnu/libsmartcols.so.1 /usr/lib/x86_64-linux-gnu/libsmartcols.so.1
-COPY --chown=65532:65532 ostyr-platform ostyr-web-ui ostyr-playbooks ostyr-event-gateway ostyr-relay ostyr-siem-ingest ostyr-metrics-ingest ostyr-metric-alerts ostyr-detect ostyr-certs ostyr-grc ostyr-attack-paths ostyr-hunt ostyr-oncall ostyr-passkey-enrol ostyr-synthetic ostyr-status-page ostyr-sla-report /usr/local/bin/
+COPY --chown=65532:65532 ostyr-platform ostyr-web-ui ostyr-playbooks ostyr-event-gateway ostyr-relay ostyr-siem-ingest ostyr-metrics-ingest ostyr-metric-alerts ostyr-detect ostyr-certs ostyr-grc ostyr-attack-paths ostyr-hunt ostyr-oncall ostyr-passkey-enrol ostyr-synthetic ostyr-status-page ostyr-sla-report ostyr-vuln /usr/local/bin/
 COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/
 COPY --chown=65532:65532 state/ /var/lib/ostyr/
 COPY --chown=65533:65533 playbooks-state/ /var/lib/ostyr-playbooks/
@@ -21,6 +21,7 @@ COPY --chown=65532:65532 passkey-state/ /var/lib/ostyr-passkey-enrol/
 COPY --chown=61181:61181 synthetic-state/ /var/lib/ostyr-synthetic/
 COPY --chown=61180:61180 status-state/ /var/lib/ostyr-status-page/
 COPY --chown=61179:61179 sla-state/ /var/lib/ostyr-sla/
+COPY --chown=61178:61178 vuln-state/ /var/lib/ostyr-vuln/
 USER 65532:65532
 EXPOSE 8443 9443
 CMD ["/usr/local/bin/ostyr-platform", "/etc/ostyr/module.yaml"]

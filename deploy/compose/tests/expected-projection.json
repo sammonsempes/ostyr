@@ -330,6 +330,14 @@
       "file": "secrets/synthetic_pg_password",
       "name": "ostyr_synthetic_pg_password"
     },
+    "vuln_clickhouse_password": {
+      "file": "secrets/vuln_clickhouse_password",
+      "name": "ostyr_vuln_clickhouse_password"
+    },
+    "vuln_pg_password": {
+      "file": "secrets/vuln_pg_password",
+      "name": "ostyr_vuln_pg_password"
+    },
     "zitadel_db": {
       "file": "secrets/zitadel_db.yaml",
       "name": "ostyr_zitadel_db"
@@ -2299,6 +2307,101 @@
         }
       ]
     },
+    "vuln": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-vuln",
+        "/etc/ostyr/vuln.yaml"
+      ],
+      "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
+        "clickhouse": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "36m45s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/vuln",
+          "4500"
+        ],
+        "timeout": "5s"
+      },
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "vuln_pg_password",
+          "target": "/run/secrets/vuln_pg_password"
+        },
+        {
+          "source": "vuln_clickhouse_password",
+          "target": "/run/secrets/vuln_clickhouse_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "3m0s",
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=61178,gid=61178,mode=0700,size=64k"
+      ],
+      "user": "61178:61178",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "vulnstate",
+          "target": "/var/lib/ostyr-vuln",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "feeds",
+          "target": "/var/lib/ostyr-vuln-feeds",
+          "type": "bind"
+        }
+      ]
+    },
     "waf": {
       "cap_drop": [
         "ALL"
@@ -3089,6 +3192,9 @@
     },
     "syntheticstate": {
       "name": "ostyr_syntheticstate"
+    },
+    "vulnstate": {
+      "name": "ostyr_vulnstate"
     },
     "wafadmin": {
       "name": "ostyr_wafadmin"
