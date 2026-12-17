@@ -33,7 +33,7 @@ jobs:
         shell: bash
         timeout-minutes: 45
         run: >-
-          cargo test --locked
+          cargo test --locked --no-fail-fast
           -p app-health -p core-redact -p device-control
           -p discovery -p grc -p hunt-stats -p metric-alerts
           -p patch-inventory -p patch-rollout

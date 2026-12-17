@@ -12,10 +12,17 @@ use agent_windows::update_swap::{production_swap, SwapEnv, PROGRAM_FILE};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use sys_windows::service_native::create_protected_directory;
 use sys_windows::service_plan::executable_digest;
 use types::TestResult;
+
+
+const ICACLS_HOST: &str = "icacls";
+
+
+const ADMINISTRATORS_OWNER: &str = "*S-1-5-32-544";
 
 
 const SCRATCH: &str = "C:\\ProgramData\\Ostyr-W13B4A";
@@ -42,6 +49,13 @@ impl Drop for Scratch {
             tracing::warn!(%error, "scratch cleanup failed");
         }
     }
+}
+
+
+fn own_as_administrators(file: &Path) -> TestResult {
+    let status = Command::new(ICACLS_HOST).arg(file).args(["/setowner", ADMINISTRATORS_OWNER]).status()?;
+    assert!(status.success(), "icacls /setowner {file:?} failed: {status}");
+    Ok(())
 }
 
 
@@ -96,6 +110,9 @@ fn the_real_calls_count_two_starts_then_roll_back_the_third_by_two_renames_in_a_
     fs::write(program.join(PREVIOUS_FILE), OLD_BYTES)?;
     fs::write(update.join("pending"), render_pending(&marker(0)))?;
     fs::write(update.join("highest"), "0.2.0\n")?;
+    [exe.clone(), program.join(PREVIOUS_FILE), update.join("pending"), update.join("highest")]
+        .iter()
+        .try_for_each(|file| own_as_administrators(file))?;
     let program_text: &'static str = Box::leak(exe.to_string_lossy().into_owned().into_boxed_str());
     let ops = ConfirmOps {
         swap: swap_here,
