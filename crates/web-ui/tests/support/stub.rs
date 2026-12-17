@@ -98,6 +98,8 @@ pub struct StubState {
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
     pub desktop_paths: Mutex<Vec<String>>,
+    pub desktop_create_reply: Mutex<Option<String>>,
+    pub desktop_open_reply: Mutex<Option<(StatusCode, String)>>,
     pub oncall_paths: Mutex<Vec<String>>,
     pub oncall_state: Mutex<Option<String>>,
     pub report_paths: Mutex<Vec<String>>,
@@ -2228,6 +2230,46 @@ pub async fn desktop_list_handler(State(state): State<Arc<StubState>>, headers: 
 }
 
 
+pub const DESKTOP_CREATED_ID: &str = "cccccccccccccccccccccccccccccccc";
+
+
+pub async fn desktop_create_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, body: Bytes) -> Response {
+    note_forwarded(&state, &headers);
+    note_write(&state, "/access-requests/desktop".to_owned(), &body);
+    let custom = state.desktop_create_reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if !authorised(&headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if let Some(failure) = write_failure(&state) {
+        failure
+    } else if let Some(text) = custom {
+        (StatusCode::CREATED, text).into_response()
+    } else {
+        let reply = json!({"request_id": DESKTOP_CREATED_ID, "created_at": "2026-03-01T09:00:00Z", "expires_at": "2026-03-01T09:30:00Z"});
+        (StatusCode::CREATED, Json(reply)).into_response()
+    }
+}
+
+
+pub async fn desktop_open_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, body: Bytes) -> Response {
+    note_forwarded(&state, &headers);
+    note_write(&state, "/remote-desktop/sessions".to_owned(), &body);
+    let custom = state.desktop_open_reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let asked = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|parsed| parsed.get("request_id").cloned());
+    if !authorised(&headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if let Some((status, text)) = custom {
+        (status, text).into_response()
+    } else if let Some(failure) = write_failure(&state) {
+        failure
+    } else {
+        let reply = json!({"session_id": asked, "state": "requested", "expires_at": "2026-03-01T09:30:00Z"});
+        (StatusCode::CREATED, Json(reply)).into_response()
+    }
+}
+
+
 pub async fn desktop_forbidden_handler(State(state): State<Arc<StubState>>, uri: axum::http::Uri) -> Response {
     state.desktop_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
     error_reply(StatusCode::FORBIDDEN)
@@ -2255,6 +2297,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),
         desktop_paths: Mutex::new(Vec::new()),
+        desktop_create_reply: Mutex::new(None),
+        desktop_open_reply: Mutex::new(None),
         oncall_paths: Mutex::new(Vec::new()),
         oncall_state: Mutex::new(None),
         report_paths: Mutex::new(Vec::new()),
@@ -2298,7 +2342,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/dhcp/leases/at", get(dhcp_handler))
         .route("/dhcp/leases/mac", get(dhcp_handler))
         .route("/posture/accounts/{account}/findings", get(posture_handler))
-        .route("/remote-desktop/sessions", get(desktop_list_handler))
+        .route("/remote-desktop/sessions", get(desktop_list_handler).post(desktop_open_handler))
+        .route("/access-requests/desktop", post(desktop_create_handler))
         .route("/remote-desktop/sessions/{id}/credentials", get(desktop_forbidden_handler))
         .route("/access-requests/desktop/pending", get(desktop_forbidden_handler))
         .route("/remote-shell/sessions", get(shell_list_handler))

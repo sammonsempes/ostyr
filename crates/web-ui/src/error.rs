@@ -40,6 +40,8 @@ pub enum ApiFailure {
     Handshake(TlsClass),
     #[error("the API refused the change: {0}")]
     Conflict(&'static str),
+    #[error("the API refused the remote desktop open: status {0}, text {1}")]
+    OpenRefused(u16, &'static str),
     #[error("the API has the object but cannot show it")]
     Unreadable,
     #[error("the API stopped the read at a limit")]

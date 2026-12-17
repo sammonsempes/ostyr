@@ -310,6 +310,9 @@ pub async fn call_window(
     match response.status() {
         StatusCode::CONFLICT => Err(conflict_failure_for(path, &read_capped(response, limit).await?)),
         StatusCode::UNPROCESSABLE_ENTITY => Err(unreadable_failure(&read_capped(response, limit).await?)),
+        refused @ (StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE) if path == DESKTOP_OPEN_PATH => {
+            Err(open_refusal_failure(refused, &read_capped(response, limit).await?))
+        }
         status => {
             classify(status)?;
             read_capped(response, limit).await
@@ -2687,4 +2690,102 @@ pub async fn list_events(client: &ApiClient, source: IpAddr, token: &SecretStrin
     scan_events(&bytes)?;
     let page: EventsPageView = serde_json::from_slice(&bytes)?;
     check_events(&page).map(|()| page)
+}
+
+
+/// The API path of a desktop request (`POST`) and of the open and the list (`POST` and `GET`, the list carries a query).
+pub const DESKTOP_REQUEST_PATH: &str = "access-requests/desktop";
+
+
+/// The state word of a freshly opened session.
+pub const DESKTOP_OPENED_STATE: &str = "requested";
+
+
+pub const DESKTOP_OPEN_PATH: &str = "remote-desktop/sessions";
+
+
+/// The 403 codes of the open route (the `OpenRefusal` words and `identity_refused`) and the key of our own text for each.
+pub const OPEN_FORBIDDEN_CODES: [(&str, &str); 17] = [
+    ("tenant", "open_tenant"),
+    ("requester", "open_requester"),
+    ("request_id", "open_request_id"),
+    ("asset", "open_asset"),
+    ("role", "open_role"),
+    ("ticket", "open_ticket"),
+    ("mfa_missing", "open_mfa_missing"),
+    ("mfa_other_request", "open_mfa_other_request"),
+    ("mfa_other_tenant", "open_mfa_other_tenant"),
+    ("mfa_other_subject", "open_mfa_other_subject"),
+    ("mfa_not_fresh", "open_mfa_not_fresh"),
+    ("mfa_expired", "open_mfa_expired"),
+    ("too_many_approvals", "open_too_many_approvals"),
+    ("approval_required", "open_approval_required"),
+    ("identity_refused", "open_identity_refused"),
+    ("forbidden", "error_forbidden"),
+    ("mfa_enrolment_required", "error_forbidden"),
+];
+
+
+/// The 503 codes of the open route.
+pub const OPEN_UNAVAILABLE_CODES: [(&str, &str); 5] = [
+    ("no_key", "open_no_key"),
+    ("sequence_gap", "open_sequence_gap"),
+    ("order_unavailable", "open_order_unavailable"),
+    ("unavailable", "open_unavailable"),
+    ("busy", "open_busy"),
+];
+
+
+/// A `403` or `503` of the open route is one of the fixed codes, kept as the key of our own text; anything else is a plain status.
+pub fn open_refusal_failure(status: StatusCode, body: &[u8]) -> ApiFailure {
+    let table: &[(&str, &str)] = if status == StatusCode::FORBIDDEN {
+        &OPEN_FORBIDDEN_CODES
+    } else {
+        &OPEN_UNAVAILABLE_CODES
+    };
+    serde_json::from_slice::<ErrorEnvelope>(body)
+        .ok()
+        .and_then(|envelope| table.iter().find(|(code, _)| *code == envelope.error.code).map(|(_, key)| *key))
+        .map_or(ApiFailure::Status(status.as_u16()), |key| ApiFailure::OpenRefused(status.as_u16(), key))
+}
+
+
+/// `POST /access-requests/desktop`: the body holds the two checked fields and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DesktopCreatedView {
+    pub request_id: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+
+/// `POST /remote-desktop/sessions` answer: the id and the state word are compared before the redirect.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DesktopOpenedView {
+    pub session_id: String,
+    pub state: String,
+}
+
+
+pub async fn post_desktop_request(
+    client: &ApiClient,
+    source: IpAddr,
+    token: &SecretString,
+    (asset, ticket): (&str, &str),
+) -> Result<DesktopCreatedView, ApiFailure> {
+    let body = json!({ "asset": asset, "ticket": ticket }).to_string();
+    let bytes = call(client, source, Method::POST, DESKTOP_REQUEST_PATH, Some(token), Some(body)).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+
+pub async fn post_desktop_open(client: &ApiClient, source: IpAddr, token: &SecretString, request_id: &str) -> Result<(), ApiFailure> {
+    let body = json!({ "request_id": request_id }).to_string();
+    let bytes = call(client, source, Method::POST, DESKTOP_OPEN_PATH, Some(token), Some(body)).await?;
+    let opened: DesktopOpenedView = serde_json::from_slice(&bytes)?;
+    if opened.session_id == request_id && opened.state == DESKTOP_OPENED_STATE {
+        Ok(())
+    } else {
+        Err(ApiFailure::Malformed("opened session"))
+    }
 }

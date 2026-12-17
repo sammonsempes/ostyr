@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 541;
+pub const TEXT_COUNT: usize = 567;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -503,6 +503,44 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("desktop_state_closed", "Closed"),
     ("desktop_state_refused", "Refused"),
     ("desktop_state_expired", "Expired"),
+    ("desktop_f_asset", "Asset"),
+    ("desktop_f_ticket", "Ticket"),
+    ("desktop_request_submit", "Request access"),
+    ("desktop_created", "Request created:"),
+    ("desktop_expires", "Valid until"),
+    ("desktop_open_submit", "Open the session"),
+    ("open_tenant", "The open was refused: the tenant does not match."),
+    ("open_requester", "The open was refused: the request belongs to another user."),
+    ("open_request_id", "The open was refused: the request id is not valid."),
+    ("open_asset", "The open was refused: the asset does not match the request."),
+    (
+        "open_role",
+        "The open was refused: your role does not allow a remote desktop on this asset.",
+    ),
+    ("open_ticket", "The open was refused: the ticket is not valid."),
+    ("open_mfa_missing", "Multi-factor proof required."),
+    (
+        "open_mfa_other_request",
+        "The open was refused: the multi-factor proof belongs to another request.",
+    ),
+    (
+        "open_mfa_other_tenant",
+        "The open was refused: the multi-factor proof belongs to another tenant.",
+    ),
+    (
+        "open_mfa_other_subject",
+        "The open was refused: the multi-factor proof belongs to another user.",
+    ),
+    ("open_mfa_not_fresh", "The open was refused: the multi-factor proof is too old."),
+    ("open_mfa_expired", "The open was refused: the multi-factor proof has expired."),
+    ("open_too_many_approvals", "The open was refused: too many approvals."),
+    ("open_approval_required", "The open needs an approval first."),
+    ("open_identity_refused", "The open was refused: your identity is not accepted."),
+    ("open_no_key", "The service cannot sign the order now. Try again later."),
+    ("open_sequence_gap", "Too many orders are waiting for this device. Try again later."),
+    ("open_order_unavailable", "The order could not be sent. Try again later."),
+    ("open_unavailable", "The service is not available. Try again later."),
+    ("open_busy", "The service is busy. Try again later."),
     ("nav_shell", "Remote shell"),
     ("title_shell", "Remote shell sessions"),
     ("title_shell_session", "Remote shell session"),
@@ -1081,6 +1119,44 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("desktop_state_closed", "Fermée"),
     ("desktop_state_refused", "Refusée"),
     ("desktop_state_expired", "Expirée"),
+    ("desktop_f_asset", "Équipement"),
+    ("desktop_f_ticket", "Ticket"),
+    ("desktop_request_submit", "Demander l'accès"),
+    ("desktop_created", "Demande créée :"),
+    ("desktop_expires", "Valable jusqu'à"),
+    ("desktop_open_submit", "Ouvrir la session"),
+    ("open_tenant", "Ouverture refusée : le tenant ne correspond pas."),
+    ("open_requester", "Ouverture refusée : la demande appartient à un autre utilisateur."),
+    ("open_request_id", "Ouverture refusée : l'identifiant de demande n'est pas valide."),
+    ("open_asset", "Ouverture refusée : l'équipement ne correspond pas à la demande."),
+    (
+        "open_role",
+        "Ouverture refusée : votre rôle n'autorise pas un bureau distant sur cet équipement.",
+    ),
+    ("open_ticket", "Ouverture refusée : le ticket n'est pas valide."),
+    ("open_mfa_missing", "Preuve multifacteur requise."),
+    (
+        "open_mfa_other_request",
+        "Ouverture refusée : la preuve multifacteur appartient à une autre demande.",
+    ),
+    (
+        "open_mfa_other_tenant",
+        "Ouverture refusée : la preuve multifacteur appartient à un autre tenant.",
+    ),
+    (
+        "open_mfa_other_subject",
+        "Ouverture refusée : la preuve multifacteur appartient à un autre utilisateur.",
+    ),
+    ("open_mfa_not_fresh", "Ouverture refusée : la preuve multifacteur est trop ancienne."),
+    ("open_mfa_expired", "Ouverture refusée : la preuve multifacteur a expiré."),
+    ("open_too_many_approvals", "Ouverture refusée : trop d'approbations."),
+    ("open_approval_required", "L'ouverture exige d'abord une approbation."),
+    ("open_identity_refused", "Ouverture refusée : votre identité n'est pas acceptée."),
+    ("open_no_key", "Le service ne peut pas signer l'ordre maintenant. Réessayez plus tard."),
+    ("open_sequence_gap", "Trop d'ordres attendent pour cet équipement. Réessayez plus tard."),
+    ("open_order_unavailable", "L'ordre n'a pas pu être envoyé. Réessayez plus tard."),
+    ("open_unavailable", "Le service n'est pas disponible. Réessayez plus tard."),
+    ("open_busy", "Le service est occupé. Réessayez plus tard."),
     ("nav_shell", "Shell distant"),
     ("title_shell", "Sessions de shell distant"),
     ("title_shell_session", "Session de shell distant"),

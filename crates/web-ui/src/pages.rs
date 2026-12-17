@@ -2624,6 +2624,18 @@ pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView) -> M
         Some(csrf),
         html! {
             h1 { (text(language, "title_desktop")) }
+            form method="post" action="/remote-desktop/requests" {
+                input type="hidden" name="csrf" value=(csrf);
+                label {
+                    (text(language, "desktop_f_asset"))
+                    input type="text" name="asset" required maxlength=(MAX_SHELL_REFERENCE_BYTES);
+                }
+                label {
+                    (text(language, "desktop_f_ticket"))
+                    input type="text" name="ticket" required maxlength=(MAX_SHELL_REFERENCE_BYTES);
+                }
+                button type="submit" { (text(language, "desktop_request_submit")) }
+            }
             div { (text(language, "desktop_no_link")) }
             @if list.skipped > 0 {
                 div class="notice" { (counted_notice(language, "desktop_skipped_one", "desktop_skipped", list.skipped)) }
@@ -2644,6 +2656,27 @@ pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView) -> M
                     button type="submit" { (text(language, "desktop_next")) }
                 }
             }
+        },
+    )
+}
+
+
+/// The answer to a created request: the id is the only handle (pending requests are not listed), and the open form carries it.
+pub fn desktop_created_page(language: Language, csrf: &str, request_id: &str, expires_at: &str) -> Markup {
+    layout(
+        language,
+        "title_desktop",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_desktop")) }
+            div { (text(language, "desktop_created")) " " (request_id) }
+            div { (text(language, "desktop_expires")) " " (expires_at) }
+            form method="post" action="/remote-desktop/open" {
+                input type="hidden" name="csrf" value=(csrf);
+                input type="hidden" name="request_id" value=(request_id);
+                button type="submit" { (text(language, "desktop_open_submit")) }
+            }
+            (go("/remote-desktop", text(language, "nav_desktop")))
         },
     )
 }
