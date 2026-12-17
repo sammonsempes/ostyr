@@ -1,4 +1,4 @@
-//! The `remote_desktop` module: `POST /remote-desktop/sessions` of `remote-desktop` on the module's own pool, with its orders signed and published by the commands runtime.
+//! The `remote_desktop` module: `POST` and `GET /remote-desktop/sessions` of `remote-desktop` on the module's own pool, with its orders signed and published by the commands runtime.
 #![cfg(unix)]
 
 

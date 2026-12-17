@@ -8,7 +8,7 @@ use remote_shell::types::AppendFn;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 
 /// What the opening route calls: injected, so a test serves the store from memory and fails each part.
@@ -118,4 +118,41 @@ pub struct Denied {
     pub refusal: Refusal,
     pub reason: &'static str,
     pub target: String,
+}
+
+
+/// `GET /remote-desktop/sessions` query: a requester, a tenant or a state key is refused as unknown, so only the caller's own rows are ever listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ListQuery {
+    /// Asset reference; percent-encode `/`.
+    pub asset: Option<String>,
+    /// Opaque cursor from `next_cursor`: digits, a dot and 32 lowercase hex.
+    pub cursor: Option<String>,
+    /// Page size, 1 to 100, ASCII digits only, default 50.
+    pub limit: Option<String>,
+}
+
+
+/// One of the caller's sessions: never an agent id, a consent word, a refusal reason, a duration, a peer, a token or a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SessionView {
+    pub session_id: String,
+    pub asset: String,
+    pub requester: String,
+    pub state: String,
+    pub opened_at: String,
+    pub live_until: String,
+    pub issued_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+
+/// One page, newest first; `skipped` counts rows the store held outside their grammar or with a time that cannot be written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SessionsView {
+    pub rows: Vec<SessionView>,
+    pub skipped: usize,
+    pub next_cursor: Option<String>,
 }

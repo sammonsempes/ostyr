@@ -16,10 +16,16 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "remote_desktop";
 
 
-pub const MIGRATIONS: [Migration; 1] = [Migration {
-    version: "rdesk_0001",
-    sql: include_str!("../migrations/rdesk_0001.sql"),
-}];
+pub const MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: "rdesk_0001",
+        sql: include_str!("../migrations/rdesk_0001.sql"),
+    },
+    Migration {
+        version: "rdesk_0002",
+        sql: include_str!("../migrations/rdesk_0002.sql"),
+    },
+];
 
 
 /// Live desktops one account may hold at once.
@@ -141,6 +147,19 @@ pub const LIST_SQL: &str = "SELECT session_id, requester, asset, agent_id, state
 pub const LIST_AFTER_SQL: &str = "SELECT session_id, requester, asset, agent_id, state, consent_rule, consent, refusal_reason, max_seconds, \
     opened_at, live_until, issued_at, closed_at FROM remote_desktop_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) \
     AND ($3 = '' OR requester = $3) AND (opened_at, session_id) < ($5, $6) ORDER BY opened_at DESC, session_id DESC LIMIT $4";
+
+
+/// Params: `$2` asset or empty, `$3` requester (required, never empty), `$4` limit; read through `remote_desktop_sessions_requester_list`.
+pub const LIST_OWN_SQL: &str =
+    "SELECT session_id, requester, asset, agent_id, state, consent_rule, consent, refusal_reason, max_seconds, opened_at, \
+    live_until, issued_at, closed_at FROM remote_desktop_sessions WHERE tenant = $1 AND requester = $3 AND ($2 = '' OR asset = $2) \
+    ORDER BY opened_at DESC, session_id DESC LIMIT $4";
+
+
+/// As `LIST_OWN_SQL` plus `$5` and `$6`, the opened_at and session id the page starts strictly after.
+pub const LIST_OWN_AFTER_SQL: &str = "SELECT session_id, requester, asset, agent_id, state, consent_rule, consent, refusal_reason, max_seconds, \
+    opened_at, live_until, issued_at, closed_at FROM remote_desktop_sessions WHERE tenant = $1 AND requester = $3 AND ($2 = '' OR asset = $2) \
+    AND (opened_at, session_id) < ($5, $6) ORDER BY opened_at DESC, session_id DESC LIMIT $4";
 
 
 pub fn rule_word(rule: ConsentRule) -> &'static str {
@@ -484,6 +503,7 @@ pub fn raw_cursor(row: &Row) -> Result<String, RegisterError> {
     let session_id = text_col(row, COL_SESSION, "session_id")?;
     let opened_at = int_col(row, COL_OPENED_AT, "opened_at")?;
     check_field("session_id", valid_desktop_session_id(&session_id)).map_err(|_refused| RegisterError::BadRow { column: "session_id" })?;
+    check_field("opened_at", opened_at >= 0).map_err(|_refused| RegisterError::BadRow { column: "opened_at" })?;
     Ok(cursor_text(&Cursor { opened_at, session_id }))
 }
 
@@ -524,6 +544,43 @@ pub fn list_statement(filter: &ListFilter, after: Option<&Cursor>, rows: u32) ->
 }
 
 
+/// The own-rows statement and its params (from `$2`): the requester is a required value, so an empty one can never mean every row.
+pub fn own_statement(requester: &str, asset: Option<&str>, after: Option<&Cursor>, rows: u32) -> Result<(&'static str, Vec<Param>), RegisterError> {
+    check_field("requester", valid_requester(requester))?;
+    let asset_text = asset.map(str::to_owned);
+    let mut params = vec![
+        Param::Text(filter_text(asset_text.as_ref(), valid_reference, "asset")?),
+        Param::Text(requester.to_owned()),
+        Param::Int(i64::from(rows)),
+    ];
+    let sql = match after {
+        Some(cursor) => {
+            params.push(Param::Int(cursor.opened_at));
+            params.push(Param::Text(cursor.session_id.clone()));
+            LIST_OWN_AFTER_SQL
+        }
+        None => LIST_OWN_SQL,
+    };
+    Ok((sql, params))
+}
+
+
+/// The first `limit` fetched rows decoded or counted in `skipped`; the cursor is the last raw key when a further row exists.
+pub fn page_of(fetched: &[Row], limit: u32) -> Result<Page, RegisterError> {
+    let wanted = limit as usize;
+    let shown: Vec<&Row> = fetched.iter().take(wanted).collect();
+    let next_cursor = if fetched.len() > wanted {
+        shown.last().map(|row| raw_cursor(row)).transpose()?
+    } else {
+        None
+    };
+    let decoded: Vec<Result<SessionRecord, RegisterError>> = shown.iter().map(|row| decode_record(row)).collect();
+    let skipped = decoded.iter().filter(|result| result.is_err()).count();
+    let rows = decoded.into_iter().flatten().collect();
+    Ok(Page { rows, skipped, next_cursor })
+}
+
+
 /// A page of 1 to `MAX_PAGE` rows: `limit + 1` are read, the first `limit` decoded or counted in `skipped`, the cursor is the last raw key.
 pub async fn list_page<Executor, Pending>(
     exec: &mut Executor,
@@ -540,15 +597,37 @@ where
     let cursor = after.map(parse_cursor).transpose()?;
     let (sql, params) = list_statement(filter, cursor.as_ref(), limit + 1)?;
     let fetched = run(exec, scope, sql, params).await?;
-    let wanted = limit as usize;
-    let shown: Vec<&Row> = fetched.iter().take(wanted).collect();
-    let next_cursor = if fetched.len() > wanted {
-        shown.last().map(|row| raw_cursor(row)).transpose()?
-    } else {
-        None
-    };
-    let decoded: Vec<Result<SessionRecord, RegisterError>> = shown.iter().map(|row| decode_record(row)).collect();
-    let skipped = decoded.iter().filter(|result| result.is_err()).count();
-    let rows = decoded.into_iter().flatten().collect();
-    Ok(Page { rows, skipped, next_cursor })
+    page_of(&fetched, limit)
+}
+
+
+/// One account's own rows, newest first: the requester is the caller's, checked before any statement, and the plan reads the requester index.
+pub async fn list_own_page<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    requester: &str,
+    asset: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Page, RegisterError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    check_limit(limit)?;
+    let cursor = after.map(parse_cursor).transpose()?;
+    let (sql, params) = own_statement(requester, asset, cursor.as_ref(), limit + 1)?;
+    let fetched = run(exec, scope, sql, params).await?;
+    page_of(&fetched, limit)
+}
+
+
+pub fn view_word(state: ViewState) -> &'static str {
+    match state {
+        ViewState::Requested => "requested",
+        ViewState::Issued => "issued",
+        ViewState::Closed => "closed",
+        ViewState::Refused => "refused",
+        ViewState::Expired => "expired",
+    }
 }

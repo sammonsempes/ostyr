@@ -6,7 +6,7 @@ use crate::commands_site::{
 };
 use crate::fixture::{call, APPROVER};
 use crate::nats_stub::lock;
-use crate::types::{TestError, TestResult};
+use crate::types::{Statements, TestError, TestResult};
 use axum::body::Body;
 use command_issue::error::IssueError;
 use command_issue::issue::IssueAction;
@@ -37,6 +37,12 @@ const STORE_STATUS: u64 = 503;
 
 
 const STORE_CODE: u64 = 10_077;
+
+
+const STORE_STATUS_CODE: u16 = 503;
+
+
+const STATUS_OK: u16 = 200;
 
 
 const STATUS_NOT_ALLOWED: u16 = 405;
@@ -281,7 +287,7 @@ async fn the_route_is_denied_by_default_and_only_post_with_the_permission_reache
         );
     }
     let holder = plant(&site, APPROVER)?;
-    for method in ["HEAD", "PUT", "DELETE", "GET"] {
+    for method in ["HEAD", "PUT", "DELETE"] {
         let status = call(&site.router, method, OPEN_PATH, Some(&holder), Body::empty())
             .await?
             .status()
@@ -293,6 +299,62 @@ async fn the_route_is_denied_by_default_and_only_post_with_the_permission_reache
     let missing = call(&site.router, "POST", OPEN_PATH, Some(&holder), body()).await?;
     assert_eq!(missing.status().as_u16(), STATUS_NOT_FOUND);
     assert!(published(&site).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_list_route_is_mounted_denied_by_default_and_reads_only_the_callers_rows() -> TestResult {
+    let site = desk().await?;
+    assert_eq!(
+        call(&site.router, "GET", OPEN_PATH, None, Body::empty()).await?.status().as_u16(),
+        STATUS_UNAUTHORIZED
+    );
+    for user in [crate::fixture::ANALYST, crate::fixture::READER, crate::fixture::AUDITOR] {
+        let token = plant(&site, user)?;
+        assert_eq!(
+            call(&site.router, "GET", OPEN_PATH, Some(&token), Body::empty()).await?.status().as_u16(),
+            STATUS_FORBIDDEN,
+            "{user}"
+        );
+    }
+    let holder = plant(&site, APPROVER)?;
+    let listed = call(&site.router, "GET", OPEN_PATH, Some(&holder), Body::empty()).await?;
+    assert_eq!(listed.status().as_u16(), STORE_STATUS_CODE);
+    let forged = call(&site.router, "GET", &format!("{OPEN_PATH}?requester=alice"), Some(&holder), Body::empty()).await?;
+    assert_eq!(forged.status().as_u16(), STATUS_BAD_REQUEST);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_list_statement_carries_the_session_user_and_the_snapshot_tenant_only() -> TestResult {
+    let site = desk().await?;
+    let seen: Statements = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut backend = desktop_backend(desktop_of(&site)?, &site.engine, &Arc::new(tokio::sync::Semaphore::new(POOL)));
+    let recorder = Arc::clone(&seen);
+    backend.store = Arc::new(move |scope, statement| {
+        let tenant = core_pg::scope::tenant_of(&scope).to_owned();
+        recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((tenant, statement.sql, statement.params));
+        Box::pin(async move { Ok(Vec::new()) })
+    });
+    let state = site.listener.state.get().ok_or("no state")?.clone();
+    let holder = plant(&site, APPROVER)?;
+    let router = core_api::routes::build_router(state, remote_desktop::api::rd_router(backend));
+    let path = format!("{OPEN_PATH}?asset=web01");
+    let listed = call(&router, "GET", &path, Some(&holder), Body::empty()).await?;
+    assert_eq!(listed.status().as_u16(), STATUS_OK);
+    let json = crate::fixture::body_json(listed).await?;
+    assert_eq!(json.get("rows"), Some(&json!([])));
+    let recorded = seen.lock().map_err(|_poisoned| "seen")?;
+    let (tenant, sql, params) = recorded.first().ok_or("no statement")?;
+    assert_eq!((tenant.as_str(), *sql), ("acme", remote_desktop::register::LIST_OWN_SQL));
+    assert_eq!(params.first(), Some(&remote_shell::store_model::Param::Text("web01".to_owned())));
+    assert_eq!(params.get(1), Some(&remote_shell::store_model::Param::Text(APPROVER.to_owned())));
+    assert_eq!(recorded.len(), 1);
     Ok(())
 }
 
@@ -450,7 +512,11 @@ fn the_module_has_its_cap_its_route_its_document_and_its_migration_rows() -> Tes
     assert_eq!(module_cap(Module::RemoteDesktop), platform::permits::SMALL_CAP);
     assert_eq!(
         module_access(Module::RemoteDesktop).keys().collect::<Vec<_>>(),
-        ["GET /remote-desktop/sessions/{id}/credentials", "POST /remote-desktop/sessions"]
+        [
+            "GET /remote-desktop/sessions",
+            "GET /remote-desktop/sessions/{id}/credentials",
+            "POST /remote-desktop/sessions"
+        ]
     );
     assert!(module_document(Module::RemoteDesktop).paths.paths.contains_key(OPEN_PATH));
     let names = |modules: &[Module]| migration_plan(modules).into_iter().map(|(name, _plan)| name).collect::<Vec<_>>();
