@@ -1,14 +1,14 @@
 use crate::api::{
     cert_filter, checked_observable, checked_status_incident, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc,
     get_grc_csv, get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset,
-    get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs, list_events,
-    list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions, list_sla, list_states, list_vulns, login,
-    logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment,
-    post_case_link, post_case_observable, post_oncall_change, post_status_incident, probe_dhcp, probe_posture, risk_kind, shell_open_filter,
-    valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id,
-    valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter,
-    DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS,
-    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs,
+    list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions,
+    list_sla, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage,
+    post_case_action, post_case_comment, post_case_link, post_case_observable, post_oncall_change, post_status_incident, probe_dhcp, probe_posture,
+    risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_desktop_cursor, valid_events_cursor,
+    valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor,
+    valid_state_id, valid_vuln_cursor, verdict_filter, DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
+    MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
@@ -17,8 +17,8 @@ use crate::model::{
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, backup_page, case_page, case_page_all, case_page_full,
-    case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page,
-    events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page,
+    case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, desktop_page, dhcp_page,
+    error_page, events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page,
     passkey_login_page, playbook_page, playbook_run_page, posture_changed_page, posture_form_page, posture_page, posture_too_large_page,
     risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page, status_incident_page,
     vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
@@ -1876,6 +1876,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/dhcp", get(show_dhcp))
         .route("/posture", get(show_posture_form))
         .route("/posture/{account}", get(show_posture))
+        .route("/remote-desktop", get(show_desktop))
         .route("/remote-shell", get(show_shell))
         .route("/remote-shell/{id}", get(show_shell_session))
         .route("/vulnerabilities", get(show_vulns))
@@ -2028,6 +2029,37 @@ pub async fn show_posture(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     merge(show_posture_page(&state, peer.ip(), &headers, &account, query.get("cursor").map(String::as_str)).await)
+}
+
+
+/// The only key read from the browser query is `cursor`, and it must pass the desktop grammar.
+pub fn parse_desktop_cursor(query: &BTreeMap<String, String>) -> Result<Option<String>, FormRefusal> {
+    query
+        .get("cursor")
+        .map(|text| valid_desktop_cursor(text).then(|| text.clone()).ok_or(FormRefusal::Malformed))
+        .transpose()
+}
+
+
+pub async fn show_desktop_page(state: &WebState, source: IpAddr, headers: &HeaderMap, query: &BTreeMap<String, String>) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let cursor = parse_desktop_cursor(query).map_err(|reason| Box::new(form_refusal(language, reason)))?;
+    let client = state.api.load_full();
+    let list = list_desktop_sessions(&client, source, &principal.token, cursor.as_deref())
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &desktop_page(language, &principal.csrf, &list), &[]))
+}
+
+
+pub async fn show_desktop(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    merge(show_desktop_page(&state, peer.ip(), &headers, &query).await)
 }
 
 

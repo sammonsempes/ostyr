@@ -961,6 +961,48 @@ pub struct ShellFacts {
 }
 
 
+/// One row of `GET /remote-desktop/sessions` as sent; every field is checked before it is printed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DesktopRowView {
+    pub session_id: String,
+    pub asset: String,
+    pub requester: String,
+    pub state: String,
+    pub opened_at: String,
+    pub live_until: String,
+    pub issued_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+
+/// A page of the caller's sessions: a row that failed to parse is `None`, the rest are checked when rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopListView {
+    pub rows: Vec<Option<DesktopRowView>>,
+    pub skipped: u64,
+    pub next_cursor: Option<String>,
+}
+
+
+/// The list answer without its rows: the rows are counted on raw slices first and parsed one by one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DesktopListWire {
+    pub skipped: u64,
+    pub next_cursor: Option<String>,
+}
+
+
+/// A readable row: every part inside its grammar, the times written as UTC RFC 3339.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopFacts {
+    pub state_key: &'static str,
+    pub opened_at: String,
+    pub live_until: String,
+    pub issued_at: Option<String>,
+    pub closed_at: Option<String>,
+}
+
+
 /// One row of `GET /sla/reports`: metadata only, the figures are read with the report.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SlaReportItem {

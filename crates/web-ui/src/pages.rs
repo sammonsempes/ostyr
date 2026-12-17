@@ -1,6 +1,6 @@
 use crate::api::{
     encode_asset_id, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id,
-    valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject,
+    valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject,
     valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH,
     MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE,
     MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS,
@@ -9,17 +9,18 @@ use crate::api::{
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
-    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, EventRowView,
-    EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView,
-    LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
-    PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
-    ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
-    StateListView, StateView, StatusIncidentView, TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
+    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
+    DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
+    GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView,
+    OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView,
+    RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView,
+    SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, TraceStepView, TriageView,
+    VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
-    action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
-    resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, CLOSE_ACTION, RESOLUTIONS,
-    TRIAGE_STATUSES,
+    action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
+    posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, CLOSE_ACTION,
+    RESOLUTIONS, TRIAGE_STATUSES,
 };
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
@@ -211,6 +212,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/backups", text(language, "nav_backups")))
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
+                        (go("/remote-desktop", text(language, "nav_desktop")))
                         (go("/status-incidents", text(language, "nav_status")))
                         form method="post" action="/logout" {
                             input type="hidden" name="csrf" value=(token);
@@ -2533,6 +2535,115 @@ pub fn posture_too_large_page(language: Language, csrf: &str, account: &str) -> 
             h1 { (text(language, "title_posture")) }
             div class="notice" { (text(language, "posture_too_large")) }
             (go(&format!("/posture/{}", encode_asset_id(account)), text(language, "posture_first")))
+        },
+    )
+}
+
+
+pub const DESKTOP_COLUMNS: u32 = 7;
+
+
+pub const DESKTOP_FIELD_ROWS: [&str; DESKTOP_COLUMNS as usize] = [
+    "col_session",
+    "col_requester",
+    "col_asset",
+    "col_state",
+    "col_opened_at",
+    "col_live_until",
+    "col_closed_at",
+];
+
+
+/// A time that may be absent: `Some(None)` when absent, `None` when present and outside the window grammar.
+pub fn desktop_optional_time(value: &Option<String>) -> Option<Option<String>> {
+    value.as_ref().map_or(Some(None), |found| window_time(found).map(Some))
+}
+
+
+/// `None` unless every part is inside its grammar: id, asset, requester (no leading `-`), a known state word and valid times.
+pub fn readable_desktop(row: &DesktopRowView) -> Option<DesktopFacts> {
+    let identity = valid_desktop_id(&row.session_id)
+        && valid_shell_reference(&row.asset)
+        && valid_shell_subject(&row.requester)
+        && !row.requester.starts_with('-');
+    let times = window_time(&row.opened_at)
+        .zip(window_time(&row.live_until))
+        .zip(desktop_optional_time(&row.issued_at))
+        .zip(desktop_optional_time(&row.closed_at));
+    identity
+        .then(|| desktop_state_key(&row.state))
+        .flatten()
+        .zip(times)
+        .map(|(state_key, (((opened_at, live_until), issued_at), closed_at))| DesktopFacts {
+            state_key,
+            opened_at,
+            live_until,
+            issued_at,
+            closed_at,
+        })
+}
+
+
+pub fn desktop_row(language: Language, row: &Option<DesktopRowView>) -> Markup {
+    match row.as_ref().and_then(|found| readable_desktop(found).map(|facts| (found, facts))) {
+        Some((found, facts)) => html! {
+            tr {
+                td { (found.session_id) }
+                td { (found.requester) }
+                td { (found.asset) }
+                td { (text(language, facts.state_key)) }
+                td { (facts.opened_at) }
+                td { (facts.live_until) }
+                td { (facts.closed_at.as_deref().unwrap_or(NO_TIME)) }
+            }
+        },
+        None => html! {
+            tr { td colspan=(DESKTOP_COLUMNS) { (text(language, "desktop_unreadable")) } }
+        },
+    }
+}
+
+
+pub fn desktop_head(language: Language) -> Markup {
+    html! {
+        thead {
+            tr {
+                @for key in DESKTOP_FIELD_ROWS.iter() {
+                    th { (text(language, key)) }
+                }
+            }
+        }
+    }
+}
+
+
+pub fn desktop_page(language: Language, csrf: &str, list: &DesktopListView) -> Markup {
+    layout(
+        language,
+        "title_desktop",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_desktop")) }
+            div { (text(language, "desktop_no_link")) }
+            @if list.skipped > 0 {
+                div class="notice" { (counted_notice(language, "desktop_skipped_one", "desktop_skipped", list.skipped)) }
+            }
+            @if list.rows.is_empty() {
+                div { (text(language, if list.skipped > 0 { "desktop_no_readable" } else { "desktop_empty" })) }
+            } @else {
+                table {
+                    (desktop_head(language))
+                    tbody {
+                        @for row in &list.rows { (desktop_row(language, row)) }
+                    }
+                }
+            }
+            @if let Some(cursor) = &list.next_cursor {
+                form method="get" action="/remote-desktop" class="go" {
+                    input type="hidden" name="cursor" value=(cursor);
+                    button type="submit" { (text(language, "desktop_next")) }
+                }
+            }
         },
     )
 }

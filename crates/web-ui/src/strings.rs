@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 524;
+pub const TEXT_COUNT: usize = 541;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -486,6 +486,23 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("status_submit", "Open incident"),
     ("status_opened_prefix", "Incident"),
     ("status_opened_suffix", "opened, version"),
+    ("nav_desktop", "Remote desktop"),
+    ("title_desktop", "Remote desktop sessions"),
+    ("desktop_empty", "No session found."),
+    ("desktop_no_readable", "No readable session on this page."),
+    ("desktop_next", "Next sessions"),
+    ("desktop_unreadable", "Unreadable row."),
+    ("desktop_skipped", "{count} rows could not be read."),
+    ("desktop_skipped_one", "1 row could not be read."),
+    ("desktop_no_link", "No connection link yet."),
+    ("col_live_until", "Valid until"),
+    ("col_issued_at", "Issued at"),
+    ("col_state", "State"),
+    ("desktop_state_requested", "Requested"),
+    ("desktop_state_issued", "Issued"),
+    ("desktop_state_closed", "Closed"),
+    ("desktop_state_refused", "Refused"),
+    ("desktop_state_expired", "Expired"),
     ("nav_shell", "Remote shell"),
     ("title_shell", "Remote shell sessions"),
     ("title_shell_session", "Remote shell session"),
@@ -1047,6 +1064,23 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("status_submit", "Ouvrir l'incident"),
     ("status_opened_prefix", "Incident"),
     ("status_opened_suffix", "ouvert, version"),
+    ("nav_desktop", "Bureau distant"),
+    ("title_desktop", "Sessions de bureau distant"),
+    ("desktop_empty", "Aucune session trouvée."),
+    ("desktop_no_readable", "Aucune session lisible sur cette page."),
+    ("desktop_next", "Sessions suivantes"),
+    ("desktop_unreadable", "Ligne illisible."),
+    ("desktop_skipped", "{count} lignes n'ont pas pu être lues."),
+    ("desktop_skipped_one", "1 ligne n'a pas pu être lue."),
+    ("desktop_no_link", "Pas encore de lien de connexion."),
+    ("col_live_until", "Valide jusqu'à"),
+    ("col_issued_at", "Émise le"),
+    ("col_state", "État"),
+    ("desktop_state_requested", "Demandée"),
+    ("desktop_state_issued", "Émise"),
+    ("desktop_state_closed", "Fermée"),
+    ("desktop_state_refused", "Refusée"),
+    ("desktop_state_expired", "Expirée"),
     ("nav_shell", "Shell distant"),
     ("title_shell", "Sessions de shell distant"),
     ("title_shell_session", "Session de shell distant"),
@@ -1323,5 +1357,17 @@ pub fn shell_reason_key(value: &str) -> Option<&'static str> {
         "user_close" => Some("shell_reason_user_close"),
         "clock_skew" => Some("shell_reason_clock_skew"),
         _ => None,
+    }
+}
+
+
+pub fn desktop_state_key(value: &str) -> Option<&'static str> {
+    match value {
+        "requested" => Some("desktop_state_requested"),
+        "issued" => Some("desktop_state_issued"),
+        "closed" => Some("desktop_state_closed"),
+        "refused" => Some("desktop_state_refused"),
+        "expired" => Some("desktop_state_expired"),
+        _other => None,
     }
 }

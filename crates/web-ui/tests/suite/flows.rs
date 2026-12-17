@@ -1,3 +1,5 @@
+#[path = "../support/desktop_flows.rs"]
+mod desktop_flows;
 #[path = "../support/dhcp_flows.rs"]
 mod dhcp_flows;
 #[path = "../support/events_flows.rs"]
