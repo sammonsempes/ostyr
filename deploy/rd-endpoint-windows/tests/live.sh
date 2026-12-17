@@ -19,7 +19,7 @@ ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o ConnectTimeout=10 -o
 
 vm() {
     timeout 600 ssh -n "${ssh_options[@]}" "$user@$address" \
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)" |
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)" |
         tr -d '\r' | LC_ALL=C tr -d '\000-\010\013-\037\177' | head -c 4000
 }
 
