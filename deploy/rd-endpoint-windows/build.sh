@@ -7,30 +7,34 @@
 # delivers nothing. RD_WIN_REUSE=1 hashes the exes the VM already holds from a measure run instead of building again. RD_WIN_PREPARED=<dir of earlier work files> reuses them and RD_WIN_SKIP_BIG=1 skips vendor.tar when already on the VM (time saving only). The first pin is made from a measure run. <out-dir> then holds rustdesk.exe, licences.tsv and source.tar.
 set -euo pipefail
 
-readonly USAGE="usage: build.sh <lab-state-dir> <out-dir> [measure|licences]"
+readonly USAGE="usage: build.sh <lab-state-dir> <out-dir> [measure|licences|mutant]  (mutant: RD_WIN_DROP=<NNNN> builds the series without that patch once and fetches rustdesk-drop-<NNNN>.exe)"
 readonly COMMAND_TIMEOUT_SECONDS=1800
 readonly COPY_TIMEOUT_SECONDS=3600
 readonly RUN_TIMEOUT_SECONDS=7200
 readonly RUN_DEADLINE_SECONDS=6600
 readonly MAX_EXE_BYTES=134217728
 readonly MAX_LOG_BYTES=4000
+readonly MAX_GIT_SOURCE_BYTES=67108864
 read -r -a RUNS <<<"${RD_WIN_RUNS:-1 2}"
-readonly RUNS
 readonly INPUT_DIR='C:\rdinput'
+readonly POWERSHELL='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly HERE
 readonly LINUX="$HERE/../rd-endpoint"
 readonly PATCH_SERIES="$HERE/patches/series-windows"
 readonly SUMS="$HERE/SHA256SUMS"
+readonly ALLOWLIST="$HERE/licence-allowlist.tsv"
+readonly GIT_SOURCES="$HERE/vcpkg-git-sources.tsv"
 
 lab_state="$(realpath "${1:?$USAGE}")"
 out_dir="$(realpath -m "${2:?$USAGE}")"
 mode="${3:-deliver}"
-[[ "$mode" == deliver || "$mode" == measure || "$mode" == licences ]] || { echo "$USAGE" >&2; exit 1; }
+[[ "$mode" == deliver || "$mode" == measure || "$mode" == licences || "$mode" == mutant ]] || { echo "$USAGE" >&2; exit 1; }
 # shellcheck source=/dev/null
 source "$HERE/../../lab/rd-build-pins.env"
 # shellcheck source=/dev/null
 source "$HERE/../../lab/rd-build-win-pins.env"
+readonly DUMPBIN="C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\$RDW_MSVC_VERSION\\bin\\Hostx64\\x64\\dumpbin.exe"
 
 die() {
     echo "rd-endpoint-windows-build: $*" >&2
@@ -44,7 +48,7 @@ ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o ConnectTimeout=10 -o
 vm() {
     local max_bytes="${VM_MAX_BYTES:-$MAX_LOG_BYTES}"
     timeout "$RUN_TIMEOUT_SECONDS" ssh -n "${ssh_options[@]}" "$user@$address" \
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)" |
+        "$POWERSHELL -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)" |
         tr -d '\r' | LC_ALL=C tr -d '\000-\010\013-\037\177' | head -c "$max_bytes"
 }
 
@@ -95,7 +99,7 @@ stage_inputs() {
     local name
     vm "New-Item -ItemType Directory -Force '$INPUT_DIR','$INPUT_DIR\\patches' | Out-Null; icacls.exe '$INPUT_DIR' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null" >/dev/null
     cut -d' ' -f1 "$PATCH_SERIES" | grep -v '^excluded$' >/dev/null
-    grep -v '^excluded' "$PATCH_SERIES" >"$work/series-windows.txt"
+    grep -v '^excluded' "$PATCH_SERIES" | grep -v -e "^${RD_WIN_DROP:-no-such-patch}-" >"$work/series-windows.txt"
     awk '{print $1"  "$2}' "$SUMS" >"$work/patch-digests.txt"
     for name in $(cut -d' ' -f1 "$work/series-windows.txt"); do push "$LINUX/patches/$name" "patches/$name"; done
     for name in tree.tar cargo-config.toml; do push "$work/$name" "$name"; done
@@ -126,7 +130,7 @@ reuse_one() {
 }
 
 fetch_exe() {
-    local size copy="$out_dir/rustdesk.exe"
+    local size copy="${1:-$out_dir/rustdesk.exe}"
     size="$(vm "(Get-Item 'C:\\rdwork\\out1\\rustdesk.exe').Length" | tr -dc 0-9)"
     [[ -n "$size" && "$size" -le "$MAX_EXE_BYTES" ]] || die "rustdesk.exe size '$size' is over the cap $MAX_EXE_BYTES"
     timeout "$COPY_TIMEOUT_SECONDS" scp -q "${ssh_options[@]}" "$user@$address:C:/rdwork/out1/rustdesk.exe" "$copy"
@@ -136,7 +140,7 @@ fetch_exe() {
 
 check_dependents() {
     local listing
-    listing="$(vm "\$dumpbin = (Get-ChildItem 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\dumpbin.exe' | Select-Object -First 1).FullName; & \$dumpbin /dependents 'C:\\rdwork\\out1\\rustdesk.exe'")"
+    listing="$(vm "& '$DUMPBIN' /dependents 'C:\\rdwork\\out1\\rustdesk.exe'")"
     printf '%s\n' "$listing" >&2
     grep -qi '\.dll' <<<"$listing" || die "dumpbin printed no dependents"
     ! grep -qi 'sciter' <<<"$listing" || die "rustdesk.exe imports a Sciter library"
@@ -145,8 +149,8 @@ check_dependents() {
 
 compare_headers() {
     local script report
-    script='$dumpbin = (Get-ChildItem "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\*\\bin\\Hostx64\\x64\\dumpbin.exe" | Select-Object -First 1).FullName
-$keep = "time date stamp|GUID|Age|coffgrp|repro|Debug Directories|Time"
+    script="\$dumpbin = '$DUMPBIN'
+"'$keep = "time date stamp|GUID|Age|coffgrp|repro|Debug Directories|Time"
 $one = (& $dumpbin /headers "C:\\rdwork\\out1\\rustdesk.exe") | Select-String -Pattern $keep | ForEach-Object { $_.Line.Trim() }
 $two = (& $dumpbin /headers "C:\\rdwork\\out2\\rustdesk.exe") | Select-String -Pattern $keep | ForEach-Object { $_.Line.Trim() }
 "headers lines run1 $($one.Count) run2 $($two.Count)"
@@ -195,24 +199,93 @@ stage_vcpkg_sources() {
     echo "ok   $count vcpkg source archives staged, each equal to its SHA-512"
 }
 
+stage_git_sources() {
+    local port file digest repository ref size copy count=0
+    while IFS=$'\t' read -r port file digest repository ref; do
+        [[ "$port" != port ]] || continue
+        [[ "$port" =~ ^[a-z0-9-]+$ && "$file" =~ ^[a-z0-9.-]+\.tar\.gz$ && "$digest" =~ ^[0-9a-f]{128}$ && "$ref" =~ ^[0-9a-f]{40}$ ]] || die "vcpkg-git-sources.tsv line refused: $port"
+        size="$(vm "(Get-Item -LiteralPath 'C:\\vcpkg\\downloads\\$file').Length" | tr -dc 0-9)"
+        [[ -n "$size" && "$size" -le "$MAX_GIT_SOURCE_BYTES" ]] || die "vcpkg source $file has size '$size', over the cap $MAX_GIT_SOURCE_BYTES"
+        copy="$work/vcpkg-assets/$digest"
+        timeout "$COPY_TIMEOUT_SECONDS" scp -q "${ssh_options[@]}" "$user@$address:C:/vcpkg/downloads/$file" "$copy"
+        [[ "$(stat -c %s "$copy")" == "$size" ]] || { rm -f "$copy"; die "copied size of $file differs"; }
+        [[ "$(sha512sum "$copy" | cut -d' ' -f1)" == "$digest" ]] || { rm -f "$copy"; die "vcpkg source $file differs from its pinned SHA-512"; }
+        printf '%s\tgit:%s#%s\n' "$digest" "$repository" "$ref" >>"$work/vcpkg-assets.tsv"
+        count=$((count + 1))
+    done <"$GIT_SOURCES"
+    [[ "$count" -ge 2 ]] || die "vcpkg-git-sources.tsv names fewer than aom and libyuv"
+    echo "ok   $count vcpkg git source archives (aom, libyuv) staged, each equal to its pinned SHA-512"
+}
+
+check_source_listing() {
+    local tarball="$1" listing entry name
+    listing="$(tar -tf "$tarball")" || die "cannot list $tarball"
+    for entry in tree.tar vendor-config.toml vcpkg-assets.tsv rd-endpoint-windows/build.sh rd-endpoint-windows/run-build.ps1 \
+        rd-endpoint-windows/unit-build.ps1 rd-endpoint-windows/verify-output.sh rd-endpoint-windows/toolchain.json rd-endpoint-windows/SHA256SUMS \
+        rd-endpoint-windows/licence-allowlist.tsv rd-endpoint-windows/vcpkg-git-sources.tsv rd-endpoint-windows/patches/series-windows \
+        rd-endpoint/patches/series; do
+        grep -qxF "$entry" <<<"$listing" || die "source.tar lacks $entry"
+    done
+    for name in $(grep -v '^excluded' "$PATCH_SERIES" | cut -d' ' -f1); do
+        grep -qxF "rd-endpoint/patches/$name" <<<"$listing" || die "source.tar lacks the patch $name"
+    done
+    for name in $(awk -F'\t' 'NR > 1 {print $3}' "$GIT_SOURCES"); do
+        grep -qxF "vcpkg-assets/$name" <<<"$listing" || die "source.tar lacks the vcpkg git source $name"
+    done
+}
+
+write_source_tar() {
+    local dir="$work/source-root" name
+    rm -rf "$dir"
+    mkdir -p "$dir/rd-endpoint-windows/patches" "$dir/rd-endpoint/patches"
+    for name in build.sh run-build.ps1 unit-build.ps1 verify-output.sh toolchain.json SHA256SUMS README.md licence-allowlist.tsv vcpkg-git-sources.tsv; do
+        cp "$HERE/$name" "$dir/rd-endpoint-windows/$name"
+    done
+    cp "$PATCH_SERIES" "$dir/rd-endpoint-windows/patches/series-windows"
+    cp "$LINUX/patches/series" "$dir/rd-endpoint/patches/series"
+    for name in $(grep -v '^excluded' "$PATCH_SERIES" | cut -d' ' -f1); do cp "$LINUX/patches/$name" "$dir/rd-endpoint/patches/$name"; done
+    tar -C "$work" --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -cf "$out_dir/source.tar" tree.tar vendor vendor-config.toml \
+        vcpkg-assets vcpkg-assets.tsv -C "$dir" rd-endpoint-windows rd-endpoint
+    check_source_listing "$out_dir/source.tar"
+}
+
 write_licences() {
     (cd "$work/tree" && timeout "$COMMAND_TIMEOUT_SECONDS" cargo metadata --offline --locked --format-version 1 \
         --filter-platform x86_64-pc-windows-msvc >"$work/metadata.json") || die "cargo metadata failed"
-    python3 -I - "$work/metadata.json" >"$out_dir/licences.tsv" <<'PY'
+    python3 -I - "$work/metadata.json" "$ALLOWLIST" >"$out_dir/licences.tsv" <<'PY' || die "a crate has an unknown licence and no allowlist entry with evidence"
 import json, sys
 meta = json.load(open(sys.argv[1]))
+allowed = {}
+for line in open(sys.argv[2]):
+    fields = line.rstrip("\n").split("\t")
+    if len(fields) == 3 and fields[2].strip() and not line.startswith("name\t"):
+        allowed[(fields[0], fields[1])] = fields[2]
 used = {node["id"] for node in meta["resolve"]["nodes"]}
 rows = sorted((p["name"], p["version"], p["license"] or "NONE:" + str(p["license_file"]), p["source"] or "path") for p in meta["packages"] if p["id"] in used)
+unknown = [row for row in rows if row[2].startswith("NONE:") and (row[0], row[1]) not in allowed]
+if unknown:
+    sys.exit("unknown licence, no allowlist entry with evidence: " + ", ".join(row[0] + " " + row[1] for row in unknown))
 print("name\tversion\tlicence\tsource")
 for row in rows:
     print("\t".join(row))
 PY
     write_vcpkg_licences
     stage_vcpkg_sources
-    tar -C "$work" --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner -cf "$out_dir/source.tar" tree.tar vendor vendor-config.toml vcpkg-assets vcpkg-assets.tsv
+    stage_git_sources
+    write_source_tar
     echo "ok   licences.tsv and source.tar $(sha256sum "$out_dir/source.tar" | cut -d' ' -f1)"
 }
 
+drop="${RD_WIN_DROP:-}"
+if [[ "$mode" == mutant ]]; then
+    [[ "$drop" =~ ^00[0-9]{2}$ ]] || die "mutant mode needs RD_WIN_DROP=<NNNN>"
+    ! grep -q -e "^excluded $drop-" "$PATCH_SERIES" || die "RD_WIN_DROP $drop is an excluded patch"
+    grep -q -e "^$drop-" "$PATCH_SERIES" || die "RD_WIN_DROP $drop is not a patch of series-windows"
+    [[ -z "${RD_WIN_SKIP_UNUSED:-}" && -z "${RD_WIN_REUSE:-}" ]] || die "mutant mode stages its own inputs and builds: RD_WIN_SKIP_UNUSED and RD_WIN_REUSE are refused"
+    RUNS=(1)
+elif [[ -n "$drop" ]]; then
+    die "RD_WIN_DROP is only for the mutant mode"
+fi
 mkdir -p "$out_dir"
 rm -f "$out_dir/rustdesk.exe"
 digests=()
@@ -234,10 +307,14 @@ if [[ -z "${RD_WIN_SKIP_UNUSED:-}" ]]; then stage_inputs; fi
 for run in "${RUNS[@]}"; do
     if [[ -n "${RD_WIN_REUSE:-}" ]]; then reuse_one "$run"; else run_one "$run"; fi
 done
-[[ "${#digests[@]}" -eq 2 || "$mode" == measure ]] || die "deliver needs both runs"
+[[ "${#digests[@]}" -eq 2 || "$mode" == measure || "$mode" == mutant ]] || die "deliver needs both runs"
 if [[ "${#digests[@]}" -eq 2 ]]; then compare_headers; fi
 [[ "${#digests[@]}" -lt 2 || "${digests[0]}" == "${digests[1]}" ]] || die "the two builds differ: ${digests[0]} and ${digests[1]}"
-if [[ "$mode" == measure ]]; then
+if [[ "$mode" == mutant ]]; then
+    [[ "${digests[0]}" != "$(pinned rustdesk.exe)" ]] || die "the build without $drop equals the pinned good build: the patch changes nothing"
+    fetch_exe "$out_dir/rustdesk-drop-$drop.exe"
+    echo "rd-endpoint-windows-build: mutant drop-$drop, digest ${digests[0]}, fetched to $out_dir/rustdesk-drop-$drop.exe, never pinned, never delivered as rustdesk.exe"
+elif [[ "$mode" == measure ]]; then
     echo "rd-endpoint-windows-build: measure only, ${#digests[@]} run(s), digest ${digests[0]}, nothing delivered"
 else
     pin="$(pinned rustdesk.exe)"

@@ -9,6 +9,7 @@ readonly HERE
 readonly SUMS="${RD_WIN_VERIFY_SUMS:-$HERE/SHA256SUMS}"
 readonly EXPECTED_LOADERS="sciter.dll sciter64.dll"
 readonly PE_MAGIC="MZ"
+readonly HARDWARE_CODEC_PATTERN="h264_amf|hevc_amf|h264_nvenc|hevc_nvenc|h264_qsv|hevc_qsv|amfrt64|libmfx"
 
 die() {
     echo "rd-endpoint-windows-verify: $*" >&2
@@ -25,4 +26,5 @@ pin="$(awk '$2 == "rustdesk.exe" {print $1}' "$SUMS")"
 [[ ! -e "$out_dir/sciter.dll" ]] || die "sciter.dll sits beside rustdesk.exe"
 loaders="$(grep -a -o -i 'sciter[a-z0-9_.-]*\.dll' "$exe" | tr 'A-Z' 'a-z' | LC_ALL=C sort -u | tr '\n' ' ' || true)"
 [[ "${loaders% }" == "$EXPECTED_LOADERS" ]] || die "Sciter strings '${loaders% }' differ from the expected '$EXPECTED_LOADERS'"
-echo "ok   rustdesk.exe equals the pin $pin; Sciter loader strings: ${loaders% }"
+! grep -a -q -i -E "$HARDWARE_CODEC_PATTERN" "$exe" || die "rustdesk.exe names a hardware codec (AMF, NVENC, QSV or libmfx): the hwcodec feature is linked"
+echo "ok   rustdesk.exe equals the pin $pin; Sciter loader strings: ${loaders% }; no hardware codec string"

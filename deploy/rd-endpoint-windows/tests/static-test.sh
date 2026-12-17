@@ -133,6 +133,12 @@ printf 'MZ-test sciter.dll sciter64.dll' >"$verify_dir/rustdesk.exe"
 echo "$(sha256sum "$verify_dir/rustdesk.exe" | cut -d' ' -f1)  rustdesk.exe" >"$work/verify.sums"
 printf 'x' >>"$verify_dir/rustdesk.exe"
 expect "mutant: an exe changed after the pin fails verify-output.sh" fails env RD_WIN_VERIFY_SUMS="$work/verify.sums" "$HERE/verify-output.sh" "$verify_dir"
+printf 'MZ-test sciter.dll sciter64.dll h264_nvenc' >"$verify_dir/rustdesk.exe"
+echo "$(sha256sum "$verify_dir/rustdesk.exe" | cut -d' ' -f1)  rustdesk.exe" >"$work/verify.sums"
+expect "mutant: a hardware codec string (hwcodec linked) fails verify-output.sh" fails env RD_WIN_VERIFY_SUMS="$work/verify.sums" "$HERE/verify-output.sh" "$verify_dir"
+printf 'MZ-test sciter.dll sciter64.dll' >"$verify_dir/rustdesk.exe"
+echo "$(sha256sum "$verify_dir/rustdesk.exe" | cut -d' ' -f1)  rustdesk.exe" >"$work/verify.sums"
+expect "verify-output.sh still accepts a clean test exe after the hardware codec check" env RD_WIN_VERIFY_SUMS="$work/verify.sums" "$HERE/verify-output.sh" "$verify_dir"
 expect "verify-output.sh script has the pin comparison" grep -q -F -e 'differs from the pin' "$HERE/verify-output.sh"
 expect "verify-output.sh checks the Sciter loader strings" grep -q -F -e 'sciter' "$HERE/verify-output.sh"
 
@@ -162,6 +168,111 @@ expect "unit-build.ps1 keeps each exe outside the work path" grep -q -F -e 'Copy
 expect "run-build.ps1 passes /Brepro to the Rust link" grep -q -F -e '-Clink-arg=/Brepro' "$HERE/run-build.ps1"
 expect "build.sh compares the PE time stamp and debug GUID of both builds" grep -q -F -e 'the PE time stamp or debug GUID of the two builds differ' "$HERE/build.sh"
 expect "mutant: a build.sh without the header comparison is caught" fails grep -q -F -e 'the PE time stamp or debug GUID of the two builds differ' <(grep -v 'the PE time stamp or debug GUID' "$HERE/build.sh")
+
+
+extract_function() {
+    sed -n "/^$1() {/,/^}/p" "$HERE/build.sh"
+}
+
+source_listing_case() {
+    local entries="$1" drop="$2" list="$work/source-entries.txt"
+    local name
+    {
+        printf '%s\n' tree.tar vendor-config.toml vcpkg-assets.tsv
+        for name in build.sh run-build.ps1 unit-build.ps1 verify-output.sh toolchain.json SHA256SUMS licence-allowlist.tsv vcpkg-git-sources.tsv patches/series-windows; do
+            echo "rd-endpoint-windows/$name"
+        done
+        echo rd-endpoint/patches/series
+        for name in $(grep -v '^excluded' "$HERE/patches/series-windows" | cut -d' ' -f1); do echo "rd-endpoint/patches/$name"; done
+        for name in $(awk -F'\t' 'NR > 1 {print $3}' "$HERE/vcpkg-git-sources.tsv"); do echo "vcpkg-assets/$name"; done
+    } | grep -vxF -e "$drop" >"$list"
+    (
+        export PATCH_SERIES="$HERE/patches/series-windows" GIT_SOURCES="$HERE/vcpkg-git-sources.tsv"
+        die() { echo "$*" >&2; exit 1; }
+        tar() { cat "$list"; }
+        eval "$(extract_function check_source_listing)"
+        check_source_listing "$entries"
+    ) >/dev/null 2>"$work/source-listing.err"
+}
+
+licence_script() {
+    sed -n "/^    python3 -I - .*<<'PY'/,/^PY\$/p" "$HERE/build.sh" | sed '1d;$d'
+}
+
+licence_case() {
+    local allowlist="$1" metadata="$work/metadata.json"
+    cat >"$metadata" <<'JSON'
+{"packages":[{"id":"a","name":"alpha","version":"1.0.0","license":"MIT","license_file":null,"source":"registry"},
+{"id":"b","name":"beta","version":"2.0.0","license":null,"license_file":null,"source":null}],
+"resolve":{"nodes":[{"id":"a"},{"id":"b"}]}}
+JSON
+    licence_script | python3 -I - "$metadata" "$allowlist" >/dev/null 2>&1
+}
+
+expect "source.tar listing: the full list passes" source_listing_case x none-dropped
+expect "mutant: a source.tar without an applied patch fails" fails source_listing_case x rd-endpoint/patches/0010-punch-always-relays.patch
+expect "mutant: a source.tar without series-windows fails" fails source_listing_case x rd-endpoint-windows/patches/series-windows
+expect "mutant: a source.tar without the build script fails" fails source_listing_case x rd-endpoint-windows/unit-build.ps1
+aom_digest="$(awk -F'\t' '$1 == "aom" {print $3}' "$HERE/vcpkg-git-sources.tsv")"
+expect "mutant: a source.tar without the aom source archive fails" fails source_listing_case x "vcpkg-assets/$aom_digest"
+libyuv_digest="$(awk -F'\t' '$1 == "libyuv" {print $3}' "$HERE/vcpkg-git-sources.tsv")"
+expect "mutant: a source.tar without the libyuv source archive fails" fails source_listing_case x "vcpkg-assets/$libyuv_digest"
+expect "vcpkg-git-sources.tsv pins aom and libyuv by SHA-512 and a 40-hex ref" test "$(grep -c -E '^(aom|libyuv)	[a-z0-9.-]+\.tar\.gz	[0-9a-f]{128}	https://[a-z.]+/[a-z/]+	[0-9a-f]{40}$' "$HERE/vcpkg-git-sources.tsv")" -eq 2
+expect "build.sh stages the git sources through stage_git_sources in write_licences" grep -q -F -e 'stage_git_sources' "$HERE/build.sh"
+expect "mutant: a source.tar without the vcpkg source table fails" fails source_listing_case x vcpkg-assets.tsv
+expect "build.sh builds the source tar through write_source_tar and checks it" grep -q -F -e 'check_source_listing "$out_dir/source.tar"' "$HERE/build.sh"
+
+printf 'name\tversion\tevidence\nbeta\t2.0.0\tpath crate, tree root LICENCE is AGPL-3.0\n' >"$work/allow-good.tsv"
+printf 'name\tversion\tevidence\n' >"$work/allow-none.tsv"
+printf 'name\tversion\tevidence\nbeta\t2.0.0\t\n' >"$work/allow-empty.tsv"
+printf 'name\tversion\tevidence\nbeta\t9.9.9\tother version\n' >"$work/allow-version.tsv"
+expect "an unknown licence with an allowlist entry and evidence passes" licence_case "$work/allow-good.tsv"
+expect "mutant: an unknown licence with no allowlist entry fails" fails licence_case "$work/allow-none.tsv"
+expect "mutant: an allowlist entry without evidence fails" fails licence_case "$work/allow-empty.tsv"
+expect "mutant: an allowlist entry for another version fails" fails licence_case "$work/allow-version.tsv"
+expect "the real allowlist has a name, a version and evidence on every line" test -z "$(awk -F'\t' 'NR > 1 && (NF != 3 || $3 == "")' "$HERE/licence-allowlist.tsv")"
+expect "the real allowlist names the two git crates and marks them unresolved" test "$(grep -c -E '^(default_net|impersonate_system)	.*UNRESOLVED' "$HERE/licence-allowlist.tsv")" -eq 2
+expect "shellcheck -x -S warning the static test and live tests" shellcheck -x -S warning "$HERE/tests/static-test.sh"
+
+
+mutant_refusal() {
+    local needle="$1" status=0 log
+    shift
+    mkdir -p "$work/fake-lab"
+    echo "build labadmin 127.0.0.1" >"$work/fake-lab/vms.txt"
+    log="$(env "$@" "$HERE/build.sh" "$work/fake-lab" "$work/fake-out" "$MUTANT_MODE" 2>&1)" || status=$?
+    [[ "$status" -ne 0 ]] && grep -q -F -e "$needle" <<<"$log"
+}
+
+MUTANT_MODE=mutant
+expect "mutant mode needs RD_WIN_DROP" mutant_refusal "mutant mode needs RD_WIN_DROP" RD_WIN_DROP=
+expect "mutant mode refuses a drop name that is not four digits" mutant_refusal "mutant mode needs RD_WIN_DROP" RD_WIN_DROP=../0010
+expect "mutant mode refuses a patch absent from the series" mutant_refusal "is not a patch of series-windows" RD_WIN_DROP=0099
+expect "mutant mode refuses an excluded patch" mutant_refusal "is an excluded patch" RD_WIN_DROP=0017
+expect "mutant mode refuses to skip staging" mutant_refusal "stages its own inputs" RD_WIN_DROP=0010 RD_WIN_SKIP_UNUSED=1
+expect "mutant mode refuses a reused build" mutant_refusal "stages its own inputs" RD_WIN_DROP=0010 RD_WIN_REUSE=1
+MUTANT_MODE=deliver
+expect "deliver mode refuses RD_WIN_DROP" mutant_refusal "RD_WIN_DROP is only for the mutant mode" RD_WIN_DROP=0010
+expect "build.sh refuses a mutant digest equal to the pinned good build" grep -q -F -e 'the patch changes nothing' "$HERE/build.sh"
+expect "build.sh drops the named patch from the pushed series" grep -q -F -e 'grep -v -e "^${RD_WIN_DROP:-no-such-patch}-"' "$HERE/build.sh"
+expect "mutant: a build.sh that does not filter the drop is caught" fails grep -q -F -e 'RD_WIN_DROP:-no-such-patch' <(sed 's/RD_WIN_DROP:-no-such-patch//' "$HERE/build.sh")
+
+
+expect "shellcheck -x -S warning net-surface.sh" shellcheck -x -S warning "$HERE/tests/net-surface.sh"
+for mutant_label in drop-0005 drop-0010 drop-0016; do
+    expect "net-surface.sh names the live check that catches $mutant_label" grep -q -F -e "[$mutant_label]=" "$HERE/tests/net-surface.sh"
+done
+expect "mutant: a net-surface.sh without the drop-0010 mapping is caught" fails grep -q -F -e '[drop-0010]=' <(grep -v 'drop-0010' "$HERE/tests/net-surface.sh")
+expect "net-surface.sh puts no password in an ssh argument (it travels in a file)" fails grep -n -E '\$\(cat "?\$work/devpw|\$\{?devpw\}?[^_]' "$HERE/tests/net-surface.sh"
+expect "mutant: a host-side password expansion in an argument is caught" grep -q -E '\$\(cat "?\$work/devpw' <(echo 'ssh x "--password $(cat $work/devpw)"')
+expect "device.ps1 calls no program by a bare name" fails grep -nE '(&|^) *(curl|icacls|net|tar|cmd|git|schtasks|sc|netsh|query|shutdown)(\.exe)? ' "$HERE/tests/device.ps1"
+expect "net-surface.sh starts powershell by its absolute path" fails grep -nE "(^|[^\\\\a-zA-Z])powershell(\.exe)? -" "$HERE/tests/net-surface.sh"
+expect "mutant: a bare powershell call is caught" grep -qE "(^|[^\\\\a-zA-Z])powershell(\.exe)? -" <(echo 'ssh x "powershell -NoProfile -File y"')
+
+
+expect "build.sh names dumpbin.exe by its versioned absolute path, never a glob" grep -q -F -e 'MSVC\\$RDW_MSVC_VERSION\\bin\\Hostx64\\x64\\dumpbin.exe' "$HERE/build.sh"
+expect "mutant: a globbed dumpbin path is caught" fails grep -q -F -e 'MSVC\\$RDW_MSVC_VERSION' <(sed 's/\$RDW_MSVC_VERSION/*/' "$HERE/build.sh")
+expect "build.sh starts powershell on the VM by its absolute path" fails grep -n -E "\"powershell( |\\.exe )" "$HERE/build.sh" "$HERE/tests/live.sh"
 
 ((failures == 0)) || { echo "$failures check(s) failed" >&2; exit 1; }
 echo "rd-endpoint-windows static test: all checks passed"
