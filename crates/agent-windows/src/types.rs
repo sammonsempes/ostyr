@@ -31,6 +31,10 @@ pub type SharedObserved = std::sync::Arc<std::sync::Mutex<crate::settings::Obser
 pub type RunFn = fn(&RunRequest<'_>, &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError>;
 
 
+/// The host-metrics hooks of a round state: `production_metrics` in production, a test double in a test.
+pub type MetricsSource = fn() -> Option<crate::metrics::MetricsHooks>;
+
+
 /// Seconds of a wait as a duration: seconds in production, zero in a test.
 pub type Pace = fn(u64) -> std::time::Duration;
 

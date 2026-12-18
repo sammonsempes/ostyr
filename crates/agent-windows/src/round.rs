@@ -1,6 +1,8 @@
 use crate::cycle::poll_repeat;
 use crate::defender_run::defender_once;
 use crate::error::PollError;
+use crate::metrics::MetricsHooks;
+use crate::metrics_round::run_metrics_step;
 use crate::model::{ChannelState, PollEnv, PollTotals};
 use crate::room::{fits, pending_bytes, refused_bytes};
 use crate::settings::{channels_of, observation, Observed, Settings};
@@ -10,6 +12,7 @@ use agent_channel::spool::{append_locked, pause_between_lock_attempts};
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use sys_windows::host_metrics::CpuTimes;
 use tracing::warn;
 
 
@@ -23,6 +26,10 @@ pub struct RoundState {
     pub winget_waited: Option<u64>,
     pub winget_blocked: bool,
     pub software_blocked: bool,
+    pub metrics: Option<MetricsHooks>,
+    pub metrics_waited: Option<u64>,
+    pub metrics_blocked: bool,
+    pub metrics_cpu: Option<CpuTimes>,
 }
 
 
@@ -40,6 +47,7 @@ pub struct RoundReport {
     pub defender: bool,
     pub defender_spool_full: u64,
     pub winget: bool,
+    pub metrics: bool,
 }
 
 
@@ -136,9 +144,11 @@ pub fn run_round(
         _ => Some(next_waited(round.defender_waited, ran, snapshot.poll_interval_seconds)),
     };
     let winget = run_winget_step(env, round, &snapshot)?;
+    let metrics = run_metrics_step(env, round, &snapshot)?;
     wait(snapshot.poll_interval_seconds);
     Ok(RoundReport {
         winget,
+        metrics,
         polled,
         defender: ran,
         defender_spool_full: u64::from(step.is_some_and(|found| found != DefenderStep::Appended)),
