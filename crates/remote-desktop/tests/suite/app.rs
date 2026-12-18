@@ -106,8 +106,7 @@ fn first_error(result: Result<(), AppError>) -> Result<AppError, Box<dyn std::er
 }
 
 
-fn token_at(role: Role, session: u8, nonce: u8) -> Result<String, Box<dyn std::error::Error>> {
-    let now = unix_now();
+fn token_at(now: u64, role: Role, session: u8, nonce: u8) -> Result<String, Box<dyn std::error::Error>> {
     let base = claims(session);
     let value = RelayClaims {
         role,
@@ -122,11 +121,11 @@ fn token_at(role: Role, session: u8, nonce: u8) -> Result<String, Box<dyn std::e
 }
 
 
-fn frame_for(role: Role, session: u8, nonce: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn frame_for(now: u64, role: Role, session: u8, nonce: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(frame_of(RequestRelay {
         id: PEER.to_owned(),
         uuid: UUID.to_owned(),
-        token: token_at(role, session, nonce)?,
+        token: token_at(now, role, session, nonce)?,
         licence_key: "client-key".to_owned(),
         ..RequestRelay::default()
     }))
@@ -329,10 +328,11 @@ async fn a_viewer_and_a_device_over_real_sockets_reach_a_fake_hbbr_through_the_g
             drop(stopped.await);
         }),
     ));
+    let issued_at = unix_now();
     let mut viewer = TcpStream::connect(gate_address).await?;
-    viewer.write_all(&frame_for(Role::Viewer, 1, 1)?).await?;
+    viewer.write_all(&frame_for(issued_at, Role::Viewer, 1, 1)?).await?;
     let mut device = TcpStream::connect(gate_address).await?;
-    device.write_all(&frame_for(Role::Device, 1, SECOND_NONCE)?).await?;
+    device.write_all(&frame_for(issued_at, Role::Device, 1, SECOND_NONCE)?).await?;
     let (mut first, _) = timeout(Duration::from_secs(HANG_GUARD_SECONDS), hbbr.accept()).await??;
     let (_second, _) = timeout(Duration::from_secs(HANG_GUARD_SECONDS), hbbr.accept()).await??;
     viewer.write_all(b"ping").await?;
