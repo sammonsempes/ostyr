@@ -89,6 +89,8 @@ pub mod spool;
 #[cfg(target_os = "linux")]
 pub mod stop;
 #[cfg(unix)]
+pub mod suricata;
+#[cfg(unix)]
 pub mod trusted;
 #[cfg(unix)]
 pub mod types;

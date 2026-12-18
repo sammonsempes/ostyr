@@ -78,6 +78,8 @@ pub enum SourceError {
     Counter(PathBuf),
     #[error("cursor file {} does not hold `<dev> <ino> <offset>`", .0.display())]
     Cursor(PathBuf),
+    #[error(transparent)]
+    Follow(#[from] ndr::error::NdrError),
 }
 
 

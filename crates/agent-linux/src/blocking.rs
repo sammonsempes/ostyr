@@ -40,6 +40,12 @@ pub const JOURNAL_SITE: &str = "journal_round";
 pub const JOURNAL_THREAD: &str = "journal-round";
 
 
+pub const SURICATA_SITE: &str = "suricata_round";
+
+
+pub const SURICATA_THREAD: &str = "suricata-round";
+
+
 pub const UPDATES_SITE: &str = "updates_publish";
 
 

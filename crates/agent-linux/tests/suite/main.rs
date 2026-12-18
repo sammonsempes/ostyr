@@ -57,6 +57,7 @@ mod spool;
 mod stage_support;
 mod stop;
 mod support;
+mod suricata;
 mod trusted;
 mod types;
 mod update_fetch;

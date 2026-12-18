@@ -823,6 +823,50 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
 }
 
 
+const WIRED_EVE_ALERT: &str = r#"{"timestamp":"2026-12-18T10:00:00.123456+0000","flow_id":1,"event_type":"alert","src_ip":"10.0.0.1","src_port":1,"dest_ip":"10.0.0.2","dest_port":2,"proto":"TCP","alert":{"action":"allowed","signature_id":2100498,"signature":"through the eve entry point","category":"Misc","severity":2}}"#;
+
+
+#[tokio::test]
+async fn the_entry_point_spools_suricata_alerts_and_keeps_the_cursor() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let eve = dir.path().join("eve.json");
+    fs::write(&eve, format!("{WIRED_EVE_ALERT}\n"))?;
+    let mut text = fs::read_to_string(&config)?;
+    text.push_str(&format!("suricata:\n  enabled: true\n  eve_path: {}\n", eve.display()));
+    fs::write(&config, text)?;
+    run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: canned_journal,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
+        },
+    )
+    .await?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("through the eve entry point") && line.contains("suricata.alert"))
+            .count(),
+        1
+    );
+    assert!(dir.path().join("cursor.suricata-cursor").exists());
+    Ok(())
+}
+
+
 async fn wait_for_absence(path: PathBuf) -> TestResult {
     let mut gone = !path.exists();
     for _attempt in 0..HANG_GUARD_STEPS {
