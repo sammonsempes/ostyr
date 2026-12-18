@@ -1141,12 +1141,28 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
 }
 
 
-const AGENT_ONLY_PREFIXES: [&str; 3] = ["ostyr.", "agent.", "package."];
+const AGENT_ONLY_PREFIXES: [&str; 8] = [
+    "ostyr.",
+    "agent.",
+    "package.",
+    "rule.",
+    "url.",
+    "user_agent.",
+    "container.",
+    "process.real_",
+];
 
 
 #[test]
 fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> TestResult {
-    let excluded = ["tenant", "tenant_tier", "@timestamp", "host.os.platform", "host.os.version"];
+    let excluded = [
+        "tenant",
+        "tenant_tier",
+        "@timestamp",
+        "host.os.platform",
+        "host.os.version",
+        "network.protocol",
+    ];
     let schema: Vec<String> = default_columns()
         .into_iter()
         .map(|column| column.name)
