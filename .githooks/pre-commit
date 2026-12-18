@@ -76,6 +76,75 @@ if ! check_gate_scope; then exit 1; fi
 changed() {
   if [ -n "$GATE_BASE_SHA" ]; then git diff --ignore-submodules=none "$@" "$GATE_BASE_SHA" HEAD; else git diff --cached --ignore-submodules=none "$@"; fi
 }
+LIGHT_REFUSED=(
+  crates/sys-windows/ crates/ebpf-probes/ crates/agent-linux/ crates/agent-windows/ crates/agent-macos/ crates/agent-channel/
+  crates/agent-enrol/ crates/agent-command/ crates/agent-shell/ crates/command-issue/ crates/linux-fim/ crates/script-library/
+  crates/patch-rollout/ crates/response-playbooks/ crates/mdm-android/ android/
+  crates/core-auth/ crates/passkey-enrol/ crates/core-api/ crates/core-config/ crates/core-redact/ crates/waf/ crates/event-gateway/
+  crates/relay/ crates/remote-desktop/ crates/remote-shell/ crates/connector-manifest/
+  crates/web-ui/src/session.rs crates/web-ui/src/passkey.rs crates/web-ui/src/serve.rs crates/web-ui/src/server.rs crates/web-ui/src/client.rs
+  crates/platform/src/merge.rs crates/platform/src/permits.rs crates/platform/src/serve.rs crates/platform/src/commands.rs
+  crates/platform/src/commands_nats.rs crates/platform/src/command_approval.rs crates/platform/src/command_outcomes.rs
+  crates/platform/src/command_requests.rs crates/platform/src/desktop_claim.rs crates/platform/src/remote_desktop.rs
+  deploy/compose/compose.yaml deploy/compose/init.sh deploy/compose/install.sh deploy/compose/issue-agent.sh deploy/compose/image/
+  deploy/agent-linux/ deploy/agent-windows/ deploy/rd-endpoint/ deploy/rd-endpoint-windows/ deploy/site/ packaging/
+  .githooks/ .github/ tools/custom_lint/ tools/coverage_gate/ lab/
+  Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml
+)
+LIGHT_BRANCHES=(dev-internal main)
+GATE_LIGHT=""
+
+light_hit_entry() {
+  local entry
+  LIGHT_HIT=""
+  for entry in "${LIGHT_REFUSED[@]}"; do
+    case "$entry" in
+      */) if [ "$1" = "${entry%/}" ] || [[ "$1" == "$entry"* ]]; then LIGHT_HIT=$entry; fi ;;
+      *) if [ "$1" = "$entry" ]; then LIGHT_HIT=$entry; fi ;;
+    esac
+  done
+  [ -n "$LIGHT_HIT" ]
+}
+
+check_light_branch() {
+  local branch name
+  branch=$(git symbolic-ref --quiet --short HEAD || true)
+  for name in "${LIGHT_BRANCHES[@]}"; do
+    if [ "$branch" = "$name" ]; then refuse "GATE_LEVEL=light refused: branch $name takes the full gate" || return 1; fi
+  done
+}
+
+check_light_paths() {
+  local i meta path old_mode new_mode
+  local -a entries
+  mapfile -d '' entries < <(changed --raw -z --no-renames --no-abbrev)
+  for ((i = 0; i + 1 < ${#entries[@]}; i += 2)); do
+    meta="${entries[i]}"
+    path="${entries[i + 1]}"
+    read -r old_mode new_mode _ <<<"${meta#:}"
+    case "$old_mode $new_mode" in
+      *120000* | *160000*) refuse "GATE_LEVEL=light refused: $path is a symlink or a gitlink" || return 1 ;;
+    esac
+    if light_hit_entry "$path"; then refuse "GATE_LEVEL=light refused: $path is a security boundary" || return 1; fi
+  done
+}
+
+check_gate_level() {
+  case "${GATE_LEVEL+set}:${GATE_LEVEL:-}" in
+    ":" | "set:full") ;;
+    "set:light")
+      if [ "${GATE_SCOPE:-}" = full ]; then refuse "GATE_LEVEL=light refused: GATE_SCOPE=full takes the full gate"; fi &&
+        check_light_branch &&
+        check_light_paths &&
+        GATE_LIGHT=1
+      ;;
+    *) refuse "GATE_LEVEL must be full, light or unset (refused)" ;;
+  esac
+}
+
+if ! check_gate_level; then exit 1; fi
+if [ -n "$GATE_LIGHT" ]; then echo "pre-commit: level light (no coverage)" >&2; fi
+
 SCCACHE_PROBE_PAUSE="${SCCACHE_PROBE_PAUSE:-2}"
 
 sccache_probe() {
@@ -230,6 +299,15 @@ doc_tests() {
   refresh_sccache
   pick_scratch
   TMPDIR="$SCRATCH" low cargo test --doc --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" || status=$?
+  rm -rf "$SCRATCH"
+  return "$status"
+}
+
+light_tests() {
+  local status=0
+  refresh_sccache
+  pick_scratch
+  TMPDIR="$SCRATCH" low cargo test --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" || status=$?
   rm -rf "$SCRATCH"
   return "$status"
 }
@@ -611,12 +689,19 @@ fi
 compute_scope
 prepare_gate_dir
 package_args
-step "1/6 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
-step "2/6 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
-step "3/6 custom_lint" lint
-step "4/6 cargo llvm-cov" covered_tests
-step "5/6 coverage_gate" gate
-step "6/6 cargo test --doc" doc_tests
+if [ -n "$GATE_LIGHT" ]; then
+  step "1/4 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/4 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/4 custom_lint" lint
+  step "4/4 cargo test" light_tests
+else
+  step "1/6 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/6 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/6 custom_lint" lint
+  step "4/6 cargo llvm-cov" covered_tests
+  step "5/6 coverage_gate" gate
+  step "6/6 cargo test --doc" doc_tests
+fi
 kernel_stage
 android_stage
 echo "pre-commit: all steps passed" >&2
