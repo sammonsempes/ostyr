@@ -20,6 +20,7 @@ use dns_rpz::service::{
     round_failed_entry, serve_rounds, service_context, service_readback, service_runner, settings_state, validate_settings, zone_file_matches,
 };
 use dns_rpz::source::open_source;
+use dns_rpz::types::BlocklistMemory;
 use dns_rpz::types::{RunnerFn, WaitFn};
 use dns_rpz::unbound::reload_entry;
 use std::fs;
@@ -179,6 +180,7 @@ pub fn drive_beating(rig: &Rig, heartbeat: &mut Heartbeat, wait: &WaitFn, max_ro
     };
     let counter = dir.join("counter");
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &*open,
@@ -469,6 +471,7 @@ fn run_round_names_which_step_failed() -> TestResult {
         };
         let mut report = Vec::new();
         let mut session = Session {
+            blocklists: &mut BlocklistMemory::new(),
             engine: &policy,
             clock: &now,
             open: &*open,
@@ -781,6 +784,7 @@ fn round_outcome(dir: &Path, policy_override: Option<&Policy>) -> Result<RoundOu
     };
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &*open,
@@ -884,6 +888,7 @@ fn a_round_takes_one_snapshot_for_the_zone_check_and_the_generation() -> TestRes
     };
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &*open,

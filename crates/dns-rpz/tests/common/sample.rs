@@ -29,5 +29,7 @@ pub fn sample_policy() -> Policy {
         unbound: Unbound::default(),
         sinkhole_page: None,
         sinkhole_server: None,
+        blocklists: Vec::new(),
+        never_block: Vec::new(),
     }
 }

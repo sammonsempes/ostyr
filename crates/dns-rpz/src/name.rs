@@ -1,4 +1,4 @@
-use crate::limits::{MAX_NAME_BYTES, WILDCARD_PREFIX};
+use crate::limits::{MAX_NAME_BYTES, RPZ_LABEL_PREFIX, WILDCARD_PREFIX};
 use thiserror::Error;
 
 
@@ -31,4 +31,10 @@ pub fn check_length(trigger: &str, zone: &str, wildcard: bool) -> Result<(), Nam
 /// `name` is `parent` or a subdomain of it.
 pub fn is_under(name: &str, parent: &str) -> bool {
     name == parent || name.strip_suffix(parent).is_some_and(|rest| rest.ends_with('.'))
+}
+
+
+/// Any label starting `rpz-` would make an owner name an RPZ trigger of its own (`rpz-client-ip`, `rpz-nsdname`).
+pub fn has_rpz_label(name: &str) -> bool {
+    name.split('.').any(|label| label.starts_with(RPZ_LABEL_PREFIX))
 }

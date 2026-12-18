@@ -22,7 +22,7 @@ pub const DEFAULT_NEGATIVE_TTL_SECONDS: u32 = 300;
 pub const DEFAULT_MIN_CONFIDENCE: u8 = 50;
 
 
-pub const DEFAULT_MAX_RECORDS: usize = 100_000;
+pub const DEFAULT_MAX_RECORDS: usize = 2_000_000;
 
 
 pub const MAX_RECORDS_LIMIT: usize = 10_000_000;
@@ -239,3 +239,64 @@ pub const ZONE_FILE_MODE: u32 = 0o640;
 
 
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+
+pub const MAX_BLOCKLISTS: usize = 8;
+
+
+pub const MAX_NEVER_BLOCK: usize = 1_000;
+
+
+pub const SHA256_HEX_LENGTH: usize = 64;
+
+
+pub const MAX_BLOCKLIST_FILE_BYTES: u64 = 67_108_864;
+
+
+pub const MAX_BLOCKLIST_TOTAL_BYTES: u64 = 134_217_728;
+
+
+pub const MAX_NAMES_PER_LIST: u64 = 1_000_000;
+
+
+pub const MAX_BLOCKLIST_NAMES: u64 = 1_500_000;
+
+
+pub const BLOCKLIST_CONFIDENCE: u8 = 1;
+
+
+pub const MAX_LOGGED_LINE_NUMBERS: usize = 5;
+
+
+pub const RPZ_LABEL_PREFIX: &str = "rpz-";
+
+
+pub const BUILTIN_NEVER_BLOCK: &str = "arpa";
+
+
+pub const BLOCKLIST_AUDIT_ACTION: &str = "dns-rpz.blocklist_failed";
+
+
+pub const HOSTS_ADDRESSES: [&str; 2] = ["0.0.0.0", "127.0.0.1"];
+
+
+pub const LOCAL_NAMES: [&str; 9] = [
+    "localhost",
+    "localhost.localdomain",
+    "local",
+    "broadcasthost",
+    "ip6-localhost",
+    "ip6-loopback",
+    "ip6-localnet",
+    "ip6-allnodes",
+    "ip6-allrouters",
+];
+
+
+pub const LOCALHOST_SUFFIX: &str = ".localhost";
+
+
+pub const IP6_PREFIX: &str = "ip6-";
+
+
+pub const BYTE_ORDER_MARK: char = '\u{feff}';

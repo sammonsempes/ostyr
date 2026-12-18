@@ -1,11 +1,12 @@
 use crate::atomic::write_zone_atomic;
+use crate::blocklist::{load_blocklists, open_list, CAPS};
 use crate::error::RpzError;
 use crate::limits::{MAX_IOC_LINES, MAX_IOC_SOURCE_BYTES};
-use crate::model::{Entry, RunSummary, SkipReason};
+use crate::model::{Entry, Loaded, RunSummary, SkipReason};
 use crate::policy::Policy;
 use crate::select::{compile_allow, decide, reason_key, Allow};
 use crate::serial::advance;
-use crate::types::{Counts, Opened};
+use crate::types::{BlocklistMemory, Counts, Opened};
 use crate::zone::{apply_cap, render_zone};
 use core_config::error::ConfigError;
 use core_config::parse::open_regular;
@@ -127,7 +128,7 @@ pub fn generate(policy: &Policy, input: &mut dyn BufRead, now: OffsetDateTime, c
 }
 
 
-/// `generate` for a source whose opened length is known: a read shorter than it is a failed round.
+/// `generate` for a source whose opened length is known: a read shorter than it is a failed round; the blocklists load with no memory.
 pub fn generate_sized(
     policy: &Policy,
     input: &mut dyn BufRead,
@@ -137,11 +138,43 @@ pub fn generate_sized(
     output: &Path,
 ) -> Result<RunSummary, RpzError> {
     let allow = compile_allow(&policy.allowlist)?;
+    let loaded = load_blocklists(policy, &allow, &mut BlocklistMemory::new(), &open_list, &CAPS);
+    generate_loaded(policy, input, expected, now, counter, output, loaded)
+}
+
+
+/// The blocklist names join the intelligence entries after them: an owner both name keeps the intelligence entry, and a refused list never fails the run.
+pub fn merge_blocklists(entries: &mut BTreeMap<String, Entry>, loaded: Loaded, skipped: &mut Counts) {
+    loaded
+        .skipped
+        .iter()
+        .for_each(|(reason, count)| *skipped.entry(reason).or_insert(0) += count);
+    loaded.entries.into_iter().for_each(|(owner, entry)| match entries.entry(owner) {
+        Slot::Vacant(slot) => {
+            slot.insert(entry);
+        }
+        Slot::Occupied(_) => count(skipped, reason_key(SkipReason::Duplicate)),
+    });
+}
+
+
+/// The zone from the intelligence source and the already loaded blocklists.
+pub fn generate_loaded(
+    policy: &Policy,
+    input: &mut dyn BufRead,
+    expected: Option<u64>,
+    now: OffsetDateTime,
+    counter: &Path,
+    output: &Path,
+    loaded: Loaded,
+) -> Result<RunSummary, RpzError> {
+    let allow = compile_allow(&policy.allowlist)?;
     let mut summary = RunSummary::default();
-    let entries = collect_entries(input, expected, policy, &allow, now, &mut summary.skipped)?;
+    let mut entries = collect_entries(input, expected, policy, &allow, now, &mut summary.skipped)?;
+    merge_blocklists(&mut entries, loaded, &mut summary.skipped);
     let (kept, dropped) = apply_cap(entries.into_values().collect(), policy.max_records);
     if dropped > 0 {
-        warn!(dropped, "zone size cap reached, lowest confidence entries dropped");
+        warn!(dropped, "zone size cap reached, blocklist and lowest confidence entries dropped");
     }
     summary.dropped_by_cap = dropped;
     kept.iter().for_each(|entry| count(&mut summary.published, entry.action));

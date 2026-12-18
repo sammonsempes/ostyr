@@ -140,3 +140,20 @@ pub enum ServiceError {
     #[error(transparent)]
     Io(#[from] io::Error),
 }
+
+
+#[derive(Debug, Error)]
+pub enum ListError {
+    #[error("cannot be opened: {0}")]
+    Open(#[source] ConfigError),
+    #[error("cannot be read: {0}")]
+    Read(#[source] io::Error),
+    #[error("larger than {0} bytes")]
+    TooLarge(u64),
+    #[error("over the total of {0} bytes of the blocklists")]
+    OverBudget(u64),
+    #[error("changed size while it was read")]
+    Changed,
+    #[error("does not match its pinned SHA-256")]
+    Digest,
+}

@@ -1,8 +1,10 @@
+use crate::blocklist::{audit_issues, load_blocklists, open_list, CAPS};
 use crate::error::RpzError;
 use crate::model::{ReloadVerdict, Reloader, RoundOutcome, RunSummary};
 use crate::policy::Policy;
-use crate::run::generate_sized;
-use crate::types::{ClockFn, OpenFn};
+use crate::run::generate_loaded;
+use crate::select::compile_allow;
+use crate::types::{BlocklistMemory, ClockFn, OpenFn};
 use crate::unbound::reload_zone;
 use core_config::reload::{current_config, reload, ReloadEngine};
 use core_config::reload_cli::{write_outcome, QUIT_COMMAND};
@@ -21,6 +23,7 @@ pub struct Session<'a> {
     pub counter: &'a Path,
     pub output: &'a Path,
     pub reloader: &'a Reloader<'a>,
+    pub blocklists: &'a mut BlocklistMemory,
     pub report: &'a mut dyn Write,
 }
 
@@ -42,7 +45,12 @@ pub fn run_round_with(session: &mut Session, policy: &Policy) -> io::Result<Roun
     let instant = (session.clock)();
     let result: Result<_, RpzError> = (session.open)(instant)
         .map_err(RpzError::from)
-        .and_then(|(mut input, length)| generate_sized(policy, &mut input, length, instant, session.counter, session.output))
+        .and_then(|(mut input, length)| {
+            let allow = compile_allow(&policy.allowlist)?;
+            let loaded = load_blocklists(policy, &allow, session.blocklists, &open_list, &CAPS);
+            audit_issues(&loaded.issues, session.reloader.audit, session.reloader.context);
+            generate_loaded(policy, &mut input, length, instant, session.counter, session.output, loaded)
+        })
         .map(|summary| RunSummary {
             source_bad_rows: session.rejected.load(Ordering::Relaxed),
             ..summary

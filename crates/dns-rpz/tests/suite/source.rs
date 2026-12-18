@@ -8,6 +8,7 @@ use dns_rpz::limits::SOURCE_FAILED;
 use dns_rpz::model::{CommandStatus, Reloader};
 use dns_rpz::run::generate;
 use dns_rpz::source::{clickhouse_open, open_source};
+use dns_rpz::types::BlocklistMemory;
 use dns_rpz::types::Opened;
 use intel_feeds::limits::MAX_READ_BYTES;
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
@@ -302,6 +303,7 @@ fn the_rows_left_out_are_counted_in_the_summary() -> TestResult {
     let zone = rig.dir.path().join("zone.db");
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &*source,

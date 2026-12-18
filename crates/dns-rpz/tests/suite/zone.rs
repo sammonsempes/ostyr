@@ -33,6 +33,7 @@ fn entry(owner: &str, wildcard: bool, confidence: u8) -> Entry {
         rdata: ".".to_owned(),
         action: "nxdomain",
         confidence,
+        blocklist: false,
     }
 }
 

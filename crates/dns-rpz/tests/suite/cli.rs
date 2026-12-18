@@ -6,6 +6,7 @@ use crate::runner::{failing_runner, succeeding_runner};
 use crate::types::TestResult;
 use dns_rpz::cli::{run_command, run_session, Session};
 use dns_rpz::model::Reloader;
+use dns_rpz::types::BlocklistMemory;
 use dns_rpz::types::Opened;
 use std::fs;
 use std::io::{self, Cursor};
@@ -52,6 +53,7 @@ fn a_session_generates_reloads_and_stops_at_quit() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &open_iocs,
@@ -96,6 +98,7 @@ fn a_failed_run_is_reported_and_the_session_goes_on() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &open_missing,
@@ -133,6 +136,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
     let attempt = |command: &str, room: usize, open: &dyn Fn(OffsetDateTime) -> io::Result<Opened>| {
         let mut report = LimitedWriter { remaining: room };
         let mut session = Session {
+            blocklists: &mut BlocklistMemory::new(),
             engine: &policy,
             clock: &now,
             open,
@@ -150,6 +154,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
     assert!(attempt("bogus", 0, &open_iocs).is_err());
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &open_iocs,
@@ -184,6 +189,7 @@ fn a_failed_zone_reload_is_reported_after_the_summary() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
         open: &open_iocs,
@@ -230,6 +236,7 @@ fn one_run_reads_the_clock_once_and_the_source_and_the_zone_share_it() -> TestRe
     };
     let mut report = Vec::new();
     let mut session = Session {
+        blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &counting_clock,
         open: &recording_open,
