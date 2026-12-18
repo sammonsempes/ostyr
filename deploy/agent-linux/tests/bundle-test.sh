@@ -289,6 +289,74 @@ linux_yaml_holds() {
     grep -Fxq 'export_path: /var/lib/ostyr-agent/tetragon-absent/tetragon.log' "$file" && grep -Fxq '  enabled: true' "$file" && grep -Fxq '  max_restarts_per_hour: 0' "$file"
 }
 
+plant_program() {
+    local name="$1" kind="$2" path="$ROOT/usr/bin/$1"
+    mkdir -p "$ROOT/usr/bin"
+    case "$kind" in
+    exec) printf '#!/bin/sh\n' >"$path" && chmod 0755 "$path" ;;
+    dir) mkdir "$path" ;;
+    plain) printf 'x\n' >"$path" && chmod 0644 "$path" ;;
+    link) printf 'x\n' >"$ROOT/usr/bin/$name.target" && chmod 0644 "$ROOT/usr/bin/$name.target" && ln -s "$name.target" "$path" ;;
+    esac
+}
+
+sources_case() {
+    local journal="$1" packages="$2" manager="$3" line="$4" spec
+    shift 4
+    fresh_root
+    for spec in "$@"; do plant_program "${spec%%=*}" "${spec#*=}"; done
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 &&
+        grep -Fxq "journal:" "$ROOT/etc/ostyr/linux.yaml" && grep -Fxq "packages:" "$ROOT/etc/ostyr/linux.yaml" && grep -Fxq "updates:" "$ROOT/etc/ostyr/linux.yaml" &&
+        [ "$(grep -A1 -Fx 'journal:' "$ROOT/etc/ostyr/linux.yaml" | tail -n 1)" = "  enabled: $journal" ] &&
+        [ "$(grep -A1 -Fx 'packages:' "$ROOT/etc/ostyr/linux.yaml" | tail -n 1)" = "  enabled: $packages" ] &&
+        [ "$(grep -A1 -Fx 'updates:' "$ROOT/etc/ostyr/linux.yaml" | tail -n 1)" = "  manager: $manager" ] &&
+        grep -Fxq "$line" "$HARNESS/last.out" && linux_yaml_holds
+}
+
+sources_all() {
+    sources_case true true apt 'sources: journal=on packages=on updates=apt' journalctl=exec dpkg-query=exec apt-get=exec dnf=exec
+}
+
+sources_dnf_only() {
+    sources_case true false dnf 'sources: journal=on packages=off updates=dnf' journalctl=exec dnf=exec
+}
+
+sources_none() {
+    sources_case false false none 'sources: journal=off packages=off updates=none'
+}
+
+sources_directory_absent() {
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=dir dpkg-query=dir apt-get=dir dnf=dir
+}
+
+sources_plain_absent() {
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=plain dpkg-query=plain apt-get=plain dnf=plain
+}
+
+sources_link_absent() {
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=link dpkg-query=link apt-get=link dnf=link
+}
+
+sources_planted_path_ignored() {
+    mkdir -p "$HARNESS/plantbin"
+    printf '#!/bin/sh\n' >"$HARNESS/plantbin/journalctl" && chmod 0755 "$HARNESS/plantbin/journalctl"
+    cp "$HARNESS/plantbin/journalctl" "$HARNESS/plantbin/dpkg-query"
+    fresh_root
+    (cd "$HARNESS/plantbin" && env "PATH=$HARNESS/plantbin:$PATH" AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$STAGE" "$GOOD" "$(digest_of "$GOOD")") >"$HARNESS/last.out" 2>&1 &&
+        grep -Fxq 'sources: journal=off packages=off updates=none' "$HARNESS/last.out"
+}
+
+sources_values_fixed() {
+    ! sed -n "/^render_linux_yaml()/,/^}/p" "$FILE_INSTALL" | grep -E '\$\(|\$\{|`' | grep -q . &&
+        ! sed -n "/^measure_sources()/,/^}/p" "$FILE_INSTALL" | grep -Eq 'command -v|which|type -p|PATH'
+}
+
+sources_rerun_remeasures() {
+    sources_dnf_only && plant_program apt-get exec && rm -f "$ROOT/usr/bin/dnf" &&
+        run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fxq 'sources: journal=on packages=off updates=apt' "$HARNESS/last.out" &&
+        [ "$(grep -A1 -Fx 'updates:' "$ROOT/etc/ostyr/linux.yaml" | tail -n 1)" = '  manager: apt' ]
+}
+
 expected_unit() {
     cat <<'UNIT'
 [Unit]
@@ -872,6 +940,15 @@ expect "the credentials, settings and unit are root-owned with the exact modes" 
 expect "the state directories are root 0700 and no Tetragon path is created" state_dirs_hold
 expect "agent.yaml holds the bundle values double-quoted and the state paths" agent_yaml_holds
 expect "linux.yaml has the probe on, no Tetragon export and no restarts" linux_yaml_holds
+expect "all three sources on: yaml blocks and printed line" sources_all
+expect "dnf and journalctl only: journal on, packages off, dnf" sources_dnf_only
+expect "no program: journal off, packages off, manager none" sources_none
+expect "programs that are directories count as absent" sources_directory_absent
+expect "non-executable programs count as absent" sources_plain_absent
+expect "symlinks to non-executable files count as absent" sources_link_absent
+expect "a planted journalctl in PATH and cwd changes nothing" sources_planted_path_ignored
+expect "the rendered linux.yaml holds fixed text, no substitution but the three values" sources_values_fixed
+expect "a rerun rewrites the sources with the values measured then" sources_rerun_remeasures
 expect "the unit holds the prescribed settings and none of the refused ones" unit_holds
 expect "the unit without RestartPreventExitStatus=78 is caught" unit_without_line_fails RestartPreventExitStatus=78
 expect "the unit without SuccessExitStatus=78 is caught" unit_without_line_fails SuccessExitStatus=78
