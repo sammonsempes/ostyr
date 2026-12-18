@@ -205,6 +205,27 @@ pub const DEFAULT_JOURNAL_ENTRIES_PER_ROUND: u64 = 1_000;
 pub const MAX_JOURNAL_ENTRIES_PER_ROUND: u64 = 10_000;
 
 
+pub const MIN_SURICATA_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_SURICATA_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const MAX_SURICATA_INTERVAL_SECONDS: u64 = 3_600;
+
+
+pub const MIN_SURICATA_EVENTS_PER_ROUND: u64 = 1;
+
+
+pub const DEFAULT_SURICATA_EVENTS_PER_ROUND: u64 = 5_000;
+
+
+pub const MAX_SURICATA_EVENTS_PER_ROUND: u64 = 100_000;
+
+
+pub const DEFAULT_SURICATA_EVE_PATH: &str = "/var/log/suricata/eve.json";
+
+
 pub const MIN_UPDATE_INTERVAL_SECONDS: u64 = 300;
 
 
@@ -467,6 +488,82 @@ pub enum ScanPhase {
     ValueWanted,
     InCursorValue,
     Other,
+}
+
+
+/// The live-reloaded Suricata EVE source: off until an operator turns it on, the absolute path of `eve.json`, seconds between rounds and the lines read per round.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SuricataSettings {
+    pub enabled: bool,
+    pub eve_path: PathBuf,
+    pub interval_seconds: u64,
+    pub max_events_per_round: u64,
+}
+
+
+impl Default for SuricataSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            eve_path: PathBuf::from(DEFAULT_SURICATA_EVE_PATH),
+            interval_seconds: DEFAULT_SURICATA_INTERVAL_SECONDS,
+            max_events_per_round: DEFAULT_SURICATA_EVENTS_PER_ROUND,
+        }
+    }
+}
+
+
+/// What the EVE source counted; nothing here holds EVE text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SuricataCounts {
+    pub spooled: u64,
+    pub skipped_anomaly: u64,
+    pub skipped_drop: u64,
+    pub skipped_other: u64,
+    pub unparsed: u64,
+    pub malformed: u64,
+    pub oversized: u64,
+    pub spool_full: u64,
+    pub open_refused: u64,
+    pub missing: u64,
+    pub cursor_invalid: u64,
+    pub cursor_failed: u64,
+    pub rotations: u64,
+    pub truncated: u64,
+    pub rotated_while_down: u64,
+    pub successors_refused: u64,
+    pub successors_missed: u64,
+    pub read_failed: u64,
+}
+
+
+/// The followed file kept between rounds, with the path it was opened from.
+#[derive(Clone, Debug)]
+pub struct SuricataHeld {
+    pub path: PathBuf,
+    pub follower: ndr::model::Follower,
+}
+
+
+/// What one round gave: its counts and the follower to keep for the next round.
+#[derive(Debug)]
+pub struct SuricataRound {
+    pub counts: SuricataCounts,
+    pub held: Option<SuricataHeld>,
+}
+
+
+/// Where the EVE source writes: the cursor lives in the held state directory under the file name of `cursor_file`.
+#[derive(Clone, Debug)]
+pub struct SuricataEnv {
+    pub spool: PathBuf,
+    pub sending: PathBuf,
+    pub cursor_file: PathBuf,
+    pub state: Arc<StateDir>,
+    pub lock: SpoolLock,
+    pub line_limit: usize,
+    pub spawn: SpawnFn,
 }
 
 
@@ -812,6 +909,8 @@ pub struct LinuxFile {
     pub packages: PackagesSettings,
     #[serde(default)]
     pub journal: JournalSettings,
+    #[serde(default)]
+    pub suricata: SuricataSettings,
     #[serde(default)]
     pub osquery: OsquerySettings,
     #[serde(default)]

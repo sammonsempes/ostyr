@@ -1,19 +1,21 @@
 use crate::error::SourceError;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, UpdateSettings,
+    JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, SuricataSettings, UpdateSettings,
     MAX_DNS_RESOLVERS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS,
     MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
     MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
-    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_UPDATE_DEADLINE_SECONDS,
-    MAX_UPDATE_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS,
-    MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS,
-    MIN_PACKAGES_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
+    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_SURICATA_EVENTS_PER_ROUND,
+    MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS,
+    MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES,
+    MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS, MIN_SURICATA_EVENTS_PER_ROUND,
+    MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::policy::{load_with_policy, ABSENT_DIGEST};
 use crate::trusted::read_trusted_capped;
 use crate::types::{
-    SettingsEngine, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedUpdates,
+    SettingsEngine, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedSuricata,
+    SharedUpdates,
 };
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
@@ -21,7 +23,7 @@ use core_audit::model::Outcome;
 use core_config::reload::{current_config, open_engine, reload_entry, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -118,6 +120,28 @@ pub fn invalid_journal_settings(settings: &JournalSettings) -> Vec<&'static str>
         (
             "journal.max_entries_per_round",
             !(MIN_JOURNAL_ENTRIES_PER_ROUND..=MAX_JOURNAL_ENTRIES_PER_ROUND).contains(&settings.max_entries_per_round),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, invalid)| invalid.then_some(name))
+    .collect()
+}
+
+
+/// Names of the Suricata settings out of range: a path that is not absolute or holds `..`, an interval or a line count outside its range.
+pub fn invalid_suricata_settings(settings: &SuricataSettings) -> Vec<&'static str> {
+    [
+        (
+            "suricata.eve_path",
+            !settings.eve_path.is_absolute() || settings.eve_path.components().any(|part| part == Component::ParentDir),
+        ),
+        (
+            "suricata.interval_seconds",
+            !(MIN_SURICATA_INTERVAL_SECONDS..=MAX_SURICATA_INTERVAL_SECONDS).contains(&settings.interval_seconds),
+        ),
+        (
+            "suricata.max_events_per_round",
+            !(MIN_SURICATA_EVENTS_PER_ROUND..=MAX_SURICATA_EVENTS_PER_ROUND).contains(&settings.max_events_per_round),
         ),
     ]
     .into_iter()
@@ -223,6 +247,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .chain(invalid_update_settings(&file.updates))
         .chain(invalid_packages_settings(&file.packages))
         .chain(invalid_journal_settings(&file.journal))
+        .chain(invalid_suricata_settings(&file.suricata))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
         .collect();
@@ -255,6 +280,8 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         ("journal_interval_seconds", file.journal.interval_seconds),
         ("journal_deadline_seconds", file.journal.deadline_seconds),
         ("journal_max_entries_per_round", file.journal.max_entries_per_round),
+        ("suricata_interval_seconds", file.suricata.interval_seconds),
+        ("suricata_max_events_per_round", file.suricata.max_events_per_round),
         ("metrics_interval_seconds", file.metrics.interval_seconds),
         ("osquery_deadline_seconds", file.osquery.deadline_seconds),
         ("osquery_max_memory_bytes", file.osquery.max_memory_bytes),
@@ -266,6 +293,11 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     .chain([(format!("{SETTINGS_SECTION}.dedup"), settings.dedup.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.packages_enabled"), file.packages.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.journal_enabled"), file.journal.enabled.to_string())])
+    .chain([(format!("{SETTINGS_SECTION}.suricata_enabled"), file.suricata.enabled.to_string())])
+    .chain([(
+        format!("{SETTINGS_SECTION}.suricata_eve_path"),
+        file.suricata.eve_path.display().to_string(),
+    )])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])
     .chain([(
@@ -362,6 +394,19 @@ pub fn add_journal_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedJou
         section: SETTINGS_SECTION.to_owned(),
         validate: Box::new(|_| Ok(())),
         apply: Box::new(move |file| applied.store(Arc::new(file.journal.clone()))),
+    });
+    shared
+}
+
+
+/// Keeps the shared Suricata settings current, like the journal's: the main subscriber has already refused an invalid reload.
+pub fn add_suricata_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedSuricata {
+    let shared: SharedSuricata = Arc::new(ArcSwap::from_pointee(current_config(engine).suricata.clone()));
+    let applied = Arc::clone(&shared);
+    engine.subscribers.push(Subscriber {
+        section: SETTINGS_SECTION.to_owned(),
+        validate: Box::new(|_| Ok(())),
+        apply: Box::new(move |file| applied.store(Arc::new(file.suricata.clone()))),
     });
     shared
 }
