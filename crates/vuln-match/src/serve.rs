@@ -240,7 +240,7 @@ pub async fn serve_rounds(
     let watcher = stop.clone();
     for _round in (0..max_rounds.min(MAX_ROUNDS)).take_while(|_| !stopped(&watcher)) {
         let settings = current_config(engine);
-        let (fresh, degraded) = refresh(loaded, &settings);
+        let (fresh, degraded) = refresh(loaded, &settings, &watcher);
         loaded = fresh;
         let pulse = || touch_after_asset(environment.heartbeat, (environment.now)());
         let inputs = Inputs {

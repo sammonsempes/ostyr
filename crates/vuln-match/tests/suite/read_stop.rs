@@ -16,6 +16,7 @@ use tokio::sync::watch::{channel, Sender as WatchSender};
 use tracing::Dispatch;
 use types::TestResult;
 use vuln_match::error::SourceError;
+use vuln_match::feed::idle_probe;
 use vuln_match::service::{load_settings, refresh, scan_round, Inputs, InventorySource, Loaded, ServiceSettings};
 use vuln_match::source::{read_inventory, Call, ReadLimits, Scan, MIN_MAX_AGE_SECONDS};
 use vuln_match::types::StopProbe;
@@ -140,7 +141,7 @@ impl Write for Capture {
 async fn a_stop_during_pass_b_ends_the_read_before_the_next_device() -> TestResult {
     let dir = tempdir()?;
     let settings = settings_in(dir.path())?;
-    let (loaded, _degraded) = refresh(Loaded::default(), &settings);
+    let (loaded, _degraded) = refresh(Loaded::default(), &settings, &idle_probe());
     let (entered_tx, entered_rx) = std_channel::<()>();
     let (release_tx, _release_rx) = channel(false);
     assert!(ENTERED.set(entered_tx).is_ok() && GATE.set(release_tx).is_ok());
@@ -178,7 +179,7 @@ async fn a_panicking_reader_is_a_counted_skip_with_a_fixed_line() -> TestResult 
     LazyLock::force(&ANCHOR);
     let dir = tempdir()?;
     let settings = settings_in(dir.path())?;
-    let (loaded, _degraded) = refresh(Loaded::default(), &settings);
+    let (loaded, _degraded) = refresh(Loaded::default(), &settings, &idle_probe());
     let inputs = Inputs {
         settings: &settings,
         loaded: &loaded,

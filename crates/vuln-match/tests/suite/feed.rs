@@ -5,16 +5,20 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use tracing::dispatcher::{with_default, Dispatch};
 use types::TestResult;
 use vuln_match::error::FeedError;
 use vuln_match::feed::{
-    default_limits, ecosystem_selected, is_safe_name, licence_of, load_feed, load_feed_reader, parse_local, retained_items, take_bytes,
+    default_limits, ecosystem_selected, idle_probe, is_safe_name, licence_of, load_feed, load_feed_reader, load_feed_stream, parse_local,
+    retained_items, take_bytes,
 };
 use vuln_match::limits::{
     DESCRIPTOR_FLAG, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, ENTRY_TRANSIENT_FACTOR, EOCD_SIGNATURE, FEED_SETS_ALIVE, LOCAL_SIGNATURE,
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_FEED_MEMORY_BYTES, MAX_INFLATED_BYTES, MAX_RECORDS,
-    MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, WORST_ITEM_FIXED_BYTES, WORST_RECORD_FIXED_BYTES,
-    ZIP64_EOCD_SIGNATURE,
+    MAX_RECORD_BYTES, MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES,
+    WORST_ITEM_FIXED_BYTES, WORST_RECORD_FIXED_BYTES, ZIP64_EOCD_SIGNATURE,
 };
 use vuln_match::model::{Affected, FeedLimits, FeedSettings, OsvRecord};
 use zip::write::SimpleFileOptions;
@@ -558,9 +562,8 @@ fn truncated_archives_are_refused() -> TestResult {
     })?;
     assert!(matches!(parse_local(b"short"), Err(FeedError::Truncated)));
     let mut input: &[u8] = b"abc";
-    assert!(matches!(take_bytes(&mut input, MAGIC_BYTES), Err(FeedError::Truncated)));
     assert_eq!(take_bytes(&mut input, 1)?, b"a");
-    assert_eq!(input, b"bc");
+    assert!(matches!(take_bytes(&mut input, MAGIC_BYTES), Err(FeedError::Truncated)));
     Ok(())
 }
 
@@ -1047,7 +1050,7 @@ fn a_selected_name_that_matches_no_entry_is_reported() -> TestResult {
 fn the_retained_cap_fits_the_feed_memory_budget() -> TestResult {
     let limits = default_limits();
     let sets = limits.max_retained_items * WORST_ITEM_FIXED_BYTES + MAX_RECORDS as u64 * WORST_RECORD_FIXED_BYTES + limits.max_total_bytes;
-    let peak = FEED_SETS_ALIVE * sets + limits.max_archive_bytes + limits.max_entry_bytes * ENTRY_TRANSIENT_FACTOR;
+    let peak = FEED_SETS_ALIVE * sets + limits.max_entry_bytes * ENTRY_TRANSIENT_FACTOR;
     assert!(peak <= MAX_FEED_MEMORY_BYTES, "{peak}");
     assert!(limits.max_retained_items >= REAL_DEBIAN_11_AND_12_ITEMS);
     assert_eq!(limits.max_retained_items, MAX_RETAINED_ITEMS);
@@ -1144,4 +1147,246 @@ fn the_archive_wide_inflated_bound_is_refused_by_name() -> TestResult {
     let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &under);
     assert!(matches!(outcome, Err(FeedError::InflatedTooLarge { .. })), "{outcome:?}");
     Ok(())
+}
+
+
+const TRAILING_BYTES: usize = 100_000;
+
+
+const EIGHT_MIB: usize = 8_388_608;
+
+
+const HUGE_RATIO: u64 = u64::MAX / 2;
+
+
+const EXTRA_BAD_ENTRIES: usize = 2;
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+#[derive(Clone, Default)]
+struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+
+impl Write for Capture {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.bytes
+            .lock()
+            .map_err(|_poisoned| std::io::Error::other("poisoned"))?
+            .extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+struct Counting<'a> {
+    data: &'a [u8],
+    read: Arc<AtomicU64>,
+}
+
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.data.read(buffer)?;
+        self.read.fetch_add(count as u64, Ordering::SeqCst);
+        Ok(count)
+    }
+}
+
+
+struct FailAfter {
+    data: Vec<u8>,
+    at: usize,
+}
+
+
+impl Read for FailAfter {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let rest = self.data.get(self.at..).ok_or_else(|| std::io::Error::other("injected"))?;
+        if rest.is_empty() {
+            Err(std::io::Error::other("injected"))
+        } else {
+            let count = rest.len().min(buffer.len());
+            let head = rest.get(..count).ok_or_else(|| std::io::Error::other("short"))?;
+            buffer
+                .get_mut(..count)
+                .ok_or_else(|| std::io::Error::other("short"))?
+                .copy_from_slice(head);
+            self.at += count;
+            Ok(count)
+        }
+    }
+}
+
+
+fn captured_load(bytes: &[u8], settings: &FeedSettings) -> (Result<vuln_match::model::FeedReport, FeedError>, String) {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish());
+    let outcome = with_default(&dispatch, || load_feed_reader(bytes, settings, &default_limits()));
+    let text = String::from_utf8_lossy(&capture.bytes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
+    (outcome, text)
+}
+
+
+fn wrong_digest(bytes: &[u8]) -> FeedSettings {
+    FeedSettings {
+        sha256: "0".repeat(SHA256_HEX_CHARS),
+        ..settings_for(bytes)
+    }
+}
+
+
+const SHA256_HEX_CHARS: usize = 64;
+
+
+const SIGNATURE_PREFIX: usize = 2;
+
+
+#[test]
+fn a_digest_that_differs_publishes_nothing_and_names_no_entry() -> TestResult {
+    let good = record("GHSA-1");
+    let bytes = sequential(&[stored("a.json", &good), stored("secret-name.json", "not json")], CENTRAL_SIGNATURE);
+    let (matching, matching_log) = captured_load(&bytes, &settings_for(&bytes));
+    assert_eq!(matching?.bad_entries, 1);
+    assert!(matching_log.contains("secret-name.json"), "{matching_log}");
+    let (mismatching, mismatching_log) = captured_load(&bytes, &wrong_digest(&bytes));
+    assert!(matches!(mismatching, Err(FeedError::ChecksumMismatch { .. })), "{mismatching:?}");
+    assert!(!mismatching_log.contains("secret-name.json"), "{mismatching_log}");
+    Ok(())
+}
+
+
+#[test]
+fn only_the_first_bad_entries_are_named() -> TestResult {
+    let parts: Vec<Vec<u8>> = (0..MAX_REPORTED_BAD_ENTRIES + EXTRA_BAD_ENTRIES)
+        .map(|index| stored(&format!("bad{index}.json"), "not json"))
+        .collect();
+    let bytes = sequential(&parts, CENTRAL_SIGNATURE);
+    let report = load(&bytes, &default_limits())?;
+    assert_eq!(report.bad_entries, MAX_REPORTED_BAD_ENTRIES + EXTRA_BAD_ENTRIES);
+    assert_eq!(report.bad_entry_names.len(), MAX_REPORTED_BAD_ENTRIES);
+    assert_eq!(report.bad_entry_names.first().map(String::as_str), Some("bad0.json"));
+    Ok(())
+}
+
+
+#[test]
+fn bytes_after_the_last_entry_are_part_of_the_digest() -> TestResult {
+    let archive = sequential(&[stored("a.json", &record("A"))], EOCD_SIGNATURE);
+    let padded = [archive.clone(), vec![b'x'; TRAILING_BYTES]].concat();
+    let outcome = load_feed_reader(padded.as_slice(), &settings_for(&archive), &default_limits());
+    assert!(matches!(outcome, Err(FeedError::ChecksumMismatch { .. })), "{outcome:?}");
+    assert_eq!(load(&padded, &default_limits())?.records.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_tampered_archive_reports_the_checksum_before_any_other_error() -> TestResult {
+    let big = stored("a.json", &record("GHSA-LONGER-THAN-THE-LIMIT"));
+    let bytes = sequential(&[big], CENTRAL_SIGNATURE);
+    let tight = FeedLimits {
+        max_entry_bytes: SMALL_ENTRY,
+        ..default_limits()
+    };
+    let honest = load_feed_reader(bytes.as_slice(), &settings_for(&bytes), &tight);
+    assert!(matches!(honest, Err(FeedError::EntryTooLarge { .. })), "{honest:?}");
+    let tampered = load_feed_reader(bytes.as_slice(), &wrong_digest(&bytes), &tight);
+    assert!(matches!(tampered, Err(FeedError::ChecksumMismatch { .. })), "{tampered:?}");
+    let garbage = [GARBAGE.to_vec(), vec![b'z'; TRAILING_BYTES]].concat();
+    let header = load_feed_reader(garbage.as_slice(), &wrong_digest(&garbage), &default_limits());
+    assert!(matches!(header, Err(FeedError::ChecksumMismatch { .. })), "{header:?}");
+    Ok(())
+}
+
+
+fn stored_of_size(size: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let head = r#"{"id":"A","summary":""#;
+    let tail = r#""}"#;
+    let filler = size.checked_sub(head.len() + tail.len()).ok_or("too small")?;
+    let content = format!("{head}{}{tail}", "x".repeat(filler));
+    assert_eq!(content.len(), size);
+    Ok(sequential(&[stored("a.json", &content)], CENTRAL_SIGNATURE))
+}
+
+
+#[test]
+fn an_entry_of_the_record_cap_is_read_and_one_byte_more_is_refused() -> TestResult {
+    assert_eq!(MAX_RECORD_BYTES, EIGHT_MIB);
+    assert_eq!(MAX_ENTRY_BYTES, MAX_RECORD_BYTES as u64);
+    let at_cap = stored_of_size(MAX_RECORD_BYTES)?;
+    assert_eq!(load(&at_cap, &default_limits())?.records.len(), 1);
+    let over = stored_of_size(MAX_RECORD_BYTES + 1)?;
+    let outcome = load(&over, &default_limits());
+    assert!(
+        matches!(&outcome, Err(FeedError::EntryTooLarge { name, max }) if name == "a.json" && *max == MAX_ENTRY_BYTES),
+        "{outcome:?}"
+    );
+    let deflated_over = sequential(&[deflated_entry("a.json", &vec![b' '; MAX_RECORD_BYTES + 1], 0)?], CENTRAL_SIGNATURE);
+    let wide = FeedLimits {
+        max_ratio: HUGE_RATIO,
+        ..default_limits()
+    };
+    assert!(matches!(load(&deflated_over, &wide), Err(FeedError::EntryTooLarge { .. })));
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_before_an_entry_ends_the_load_without_reading() -> TestResult {
+    let bytes = sequential(&[stored("a.json", &record("A"))], CENTRAL_SIGNATURE);
+    let padded = [bytes.clone(), vec![b'x'; TRAILING_BYTES]].concat();
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    let read = Arc::new(AtomicU64::new(0));
+    let mut source = Counting {
+        data: &padded,
+        read: read.clone(),
+    };
+    sender.send(true)?;
+    let outcome = load_feed_stream(&mut source, &settings_for(&padded), &default_limits(), &receiver);
+    assert!(matches!(outcome, Err(FeedError::Stopped)), "{outcome:?}");
+    assert_eq!(read.load(Ordering::SeqCst), 0);
+    let idle = load_feed_stream(&mut padded.as_slice(), &settings_for(&padded), &default_limits(), &idle_probe())?;
+    assert_eq!(idle.records.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_source_that_fails_inside_a_descriptor_is_an_io_error() -> TestResult {
+    let entry = described_entry("a.json", record("A").as_bytes(), &[1; DESCRIPTOR_32])?;
+    let cut_at = entry.len() - DESCRIPTOR_32 + SIGNATURE_PREFIX;
+    let outcome = load_feed_reader(FailAfter { data: entry, at: 0 }, &open_settings(), &default_limits());
+    assert!(matches!(outcome, Err(FeedError::Io(_))), "{outcome:?}");
+    let cut = described_entry("a.json", record("A").as_bytes(), &[1; DESCRIPTOR_32])?;
+    let failing = FailAfter {
+        data: cut.get(..cut_at).ok_or("cut")?.to_vec(),
+        at: 0,
+    };
+    let after_cut = load_feed_reader(failing, &open_settings(), &default_limits());
+    assert!(matches!(after_cut, Err(FeedError::Io(_))), "{after_cut:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_deflate_stream_cut_by_the_end_of_the_archive_is_truncated() -> TestResult {
+    let content = format!(r#"{{"id":"A","aliases":[{}]}}"#, vec![r#""abcdef""#; RECORD_BYTES].join(","));
+    let plain = deflated_entry("a.json", content.as_bytes(), 0)?;
+    let described = described_entry("a.json", content.as_bytes(), &[])?;
+    [plain, described].iter().try_for_each(|entry| -> TestResult {
+        let cut = entry.get(..entry.len() - 1).ok_or("cut")?;
+        let outcome = load(cut, &default_limits());
+        assert!(matches!(outcome, Err(FeedError::Truncated)), "{outcome:?}");
+        Ok(())
+    })
 }

@@ -9,6 +9,7 @@ use std::fs;
 use tempfile::tempdir;
 use tokio::sync::watch::channel;
 use types::TestResult;
+use vuln_match::feed::idle_probe;
 use vuln_match::model::Package;
 use vuln_match::service::{
     load_settings, refresh, release_outside_selection, scan_devices, scan_round, Feeds, Inputs, Loaded, RoundReport, ServiceSettings, Store,
@@ -68,7 +69,7 @@ fn settings_selecting(site: &Site, names: &str) -> Result<ServiceSettings, Box<d
 
 
 fn loaded_under(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let (loaded, degraded) = refresh(Loaded::default(), settings);
+    let (loaded, degraded) = refresh(Loaded::default(), settings, &idle_probe());
     assert_eq!(degraded, 0);
     Ok(loaded)
 }
@@ -195,7 +196,7 @@ async fn a_failed_widened_load_keeps_the_selection_that_loaded_the_records() -> 
     fs::write(site.inventory.join("web-1.json"), DEBIAN_13)?;
     let widened = settings_selecting(&site, "Debian:12, Debian:13")?;
     fs::write(&site.archive, "not an archive")?;
-    let (kept, degraded) = refresh(loaded, &widened);
+    let (kept, degraded) = refresh(loaded, &widened, &idle_probe());
     assert_eq!(degraded, 1);
     assert_eq!(kept.selection, ["Debian:12"]);
     let report = dir_round(&store, &widened, &kept).await?;
