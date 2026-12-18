@@ -13,7 +13,7 @@ use types::TestResult;
 use vuln_match::error::FeedError;
 use vuln_match::feed::{
     default_limits, ecosystem_selected, idle_probe, is_safe_name, licence_of, load_feed, load_feed_reader, load_feed_stream, parse_local,
-    retained_items, take_bytes,
+    retained_bytes, retained_items, take_bytes,
 };
 use vuln_match::limits::{
     DESCRIPTOR_FLAG, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, ENTRY_TRANSIENT_FACTOR, EOCD_SIGNATURE, FEED_SETS_ALIVE, FLEET_SETS_ALIVE,
@@ -269,6 +269,55 @@ fn ratio_below_the_floor_is_tolerated() -> TestResult {
 }
 
 
+fn kept_bytes(text: &str) -> Result<u64, types::TestError> {
+    Ok(retained_bytes(&vuln_match::osv::parse_record(text)?))
+}
+
+
+const BIG_FIELD_BYTES: usize = 100_000;
+
+
+const ALL_STRING_BYTES: u64 = 17;
+
+
+#[test]
+fn a_large_entry_with_a_small_kept_part_is_charged_its_kept_bytes() -> TestResult {
+    let padding = "x".repeat(BIG_FIELD_BYTES);
+    let text = format!(
+        r#"{{"id":"DSA-1","summary":"{padding}","affected":[{}]}}"#,
+        affected_json("Debian:12", THREE_VERSIONS)
+    );
+    let kept = kept_bytes(&text)?;
+    assert!(kept < BIG_FIELD_BYTES as u64 && text.len() > BIG_FIELD_BYTES);
+    let bytes = build_zip(&[("a.json", text.as_bytes())], CompressionMethod::Deflated)?;
+    let fits = FeedLimits {
+        max_total_bytes: kept,
+        max_ratio: u64::MAX,
+        ..default_limits()
+    };
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &fits, &everyone())?;
+    assert_eq!(report.records.len(), 1);
+    let over = FeedLimits {
+        max_total_bytes: kept - 1,
+        max_ratio: u64::MAX,
+        ..default_limits()
+    };
+    let refused = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &over, &everyone());
+    assert!(matches!(refused, Err(FeedError::TotalTooLarge { .. })), "{refused:?}");
+    Ok(())
+}
+
+
+#[test]
+fn retained_bytes_counts_every_string_of_a_record() -> TestResult {
+    let text = r#"{"id":"AB","aliases":["CD"],"upstream":["EF"],"affected":[{"package":{"ecosystem":"GH","name":"IJ"},"versions":["K"],
+        "ranges":[{"type":"LM","events":[{"introduced":"N"},{"fixed":"O"},{"last_affected":"P"},{"limit":"Q"}]}]}]}"#;
+    assert_eq!(kept_bytes(text)?, ALL_STRING_BYTES);
+    assert!(kept_bytes(text)? <= text.len() as u64);
+    Ok(())
+}
+
+
 #[test]
 fn zip_bomb_by_total_size_is_refused() -> TestResult {
     let content = record("A");
@@ -281,7 +330,7 @@ fn zip_bomb_by_total_size_is_refused() -> TestResult {
         CompressionMethod::Stored,
     )?;
     let limits = FeedLimits {
-        max_total_bytes: content.len() as u64 * TOTAL_FACTOR,
+        max_total_bytes: kept_bytes(&content)? * TOTAL_FACTOR,
         ..default_limits()
     };
     assert!(matches!(load(&bytes, &limits), Err(FeedError::TotalTooLarge { .. })));
@@ -757,7 +806,7 @@ fn data_descriptor_entries_share_the_running_bounds() -> TestResult {
         CENTRAL_SIGNATURE,
     );
     let total = FeedLimits {
-        max_total_bytes: content.len() as u64,
+        max_total_bytes: kept_bytes(&content)?,
         ..default_limits()
     };
     assert!(matches!(load(&two, &total), Err(FeedError::TotalTooLarge { .. })));
@@ -1084,6 +1133,7 @@ fn the_retained_cap_fits_the_feed_memory_budget() -> TestResult {
     let names = FLEET_SETS_ALIVE * MAX_FLEET_NAMES as u64 * WORST_PAIR_BYTES;
     let peak = FEED_SETS_ALIVE * sets + limits.max_entry_bytes * ENTRY_TRANSIENT_FACTOR + names;
     assert!(peak <= MAX_FEED_MEMORY_BYTES, "{peak}");
+    assert_eq!(limits.max_total_bytes, MAX_TOTAL_BYTES);
     assert!(limits.max_retained_items >= REAL_DEBIAN_11_AND_12_ITEMS);
     assert_eq!(limits.max_retained_items, MAX_RETAINED_ITEMS);
     Ok(())
@@ -1147,7 +1197,7 @@ fn a_selected_entry_after_unselected_ones_is_charged_only_its_own_bytes() -> Tes
     let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(name, content)| (name.as_str(), *content)).collect();
     let bytes = build_zip(&borrowed, CompressionMethod::Deflated)?;
     let limits = FeedLimits {
-        max_total_bytes: selected.len() as u64,
+        max_total_bytes: kept_bytes(&selected)?,
         ..default_limits()
     };
     assert!(other.len() as u64 * UNSELECTED_ENTRIES as u64 + selected.len() as u64 > limits.max_total_bytes);
@@ -1160,9 +1210,10 @@ fn a_selected_entry_after_unselected_ones_is_charged_only_its_own_bytes() -> Tes
 
 #[test]
 fn selected_entries_over_the_retained_total_are_refused_by_name() -> TestResult {
-    let (bytes, selected, _) = unselected_beside_selected()?;
+    let (bytes, _, _) = unselected_beside_selected()?;
+    let kept = kept_bytes(&ecosystem_record("DSA-12", &[("Debian:12", THREE_VERSIONS)]))?;
     let limits = FeedLimits {
-        max_total_bytes: selected - 1,
+        max_total_bytes: kept - 1,
         ..default_limits()
     };
     let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits, &everyone());
