@@ -1,0 +1,6 @@
+url: "https://clickhouse:8443"
+user: metricsread
+password_file: /run/secrets/clickhouse_metricsread_password
+ca_file: /run/secrets/pg_ca
+timeout_ms: 15000
+database: ostyr

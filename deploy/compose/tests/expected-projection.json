@@ -178,6 +178,10 @@
       "file": "secrets/clickhouse_metrics_password",
       "name": "ostyr_clickhouse_metrics_password"
     },
+    "clickhouse_metricsread_password": {
+      "file": "secrets/clickhouse_metricsread_password",
+      "name": "ostyr_clickhouse_metricsread_password"
+    },
     "clickhouse_schema_password": {
       "file": "secrets/clickhouse_schema_password",
       "name": "ostyr_clickhouse_schema_password"
@@ -1633,6 +1637,10 @@
         {
           "source": "clickhouse_events_password",
           "target": "/run/secrets/clickhouse_events_password"
+        },
+        {
+          "source": "clickhouse_metricsread_password",
+          "target": "/run/secrets/clickhouse_metricsread_password"
         },
         {
           "source": "zitadel_login_token",

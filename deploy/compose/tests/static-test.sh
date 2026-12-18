@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -1999,7 +1999,7 @@ readonly WAF_PROBE_PORT=8443
 
 https_expected_secrets() {
     case "$1" in
-    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]' ;;
+    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]' ;;
     web) printf '%s' '    secrets: [pg_ca, api_tls_key, api_tls_cert]' ;;
     passkeyenrol) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]' ;;
     *) return 1 ;;
@@ -2485,17 +2485,17 @@ clickhouse_users_are_least_privilege() {
     local users
     users="$(sed -n '/^<clickhouse>$/,/^<\/clickhouse>$/p' "$CH_INIT_FILE")"
     ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e 'no_password' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
-        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 8 ]] \
-        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 8 ]] \
+        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 9 ]] \
+        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 9 ]] \
         && grep -qF 'readonly CLICKHOUSE_SUBNET=172.29.63.0/24' "$CH_INIT_FILE" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 13 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 17 ]] \
         && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
-        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 6 ]] \
+        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 10 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \
         && grep -qF 'GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, SELECT, INSERT ON $CLICKHOUSE_DATABASE.*' <<<"$users"
 }
@@ -2531,14 +2531,39 @@ timeout_ms: 15000
 database: ostyr' ]]
 }
 
+metrics_settings_are_exact() {
+    [[ "$(cat "$CONFIG_DIR/metrics-fetch.yaml")" == 'url: "https://clickhouse:8443"
+user: metricsread
+password_file: /run/secrets/clickhouse_metricsread_password
+ca_file: /run/secrets/pg_ca
+timeout_ms: 15000
+database: ostyr' ]]
+}
+
+metricsread_secret_is_private() {
+    grep -qF "    clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' \"\$SERVICE_UID\" \"\$SERVICE_UID\" ;;" "$CH_INIT_FILE" \
+        && grep -qF "    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_routine_seed) printf '400' ;;" "$CH_INIT_FILE" \
+        && grep -qF 'statuspage slametrics metricsread)' "$CH_INIT_FILE" \
+        && [[ "$(grep -c 'clickhouse_metricsread_password' "$COMPOSE_FILE")" -eq 3 ]]
+}
+
+metricsread_user_is_read_only_on_the_metric_tables() {
+    local block tables
+    block="$(sed -n '/^        <metricsread>$/,/^        <\/metricsread>$/p' "$CH_INIT_FILE")"
+    tables="metric_samples metric_rollup_1m metric_rollup_1h metric_rollup_1d"
+    [[ "$(grep -c 'GRANT ' <<<"$block")" -eq 4 && "$(grep -c '<filter>tenant = .\$EVENTS_TENANT.</filter>' <<<"$block")" -eq 4 ]] \
+        && grep -qF '<profile>reader</profile>' <<<"$block" && ! grep -q -e 'INSERT' -e 'ALTER' -e 'CREATE' -e 'events' -e 'DATABASE\.\*' <<<"$block" \
+        && [[ "$(for table in $tables; do grep -c "GRANT SELECT ON \$CLICKHOUSE_DATABASE.$table</query>" <<<"$block"; done | tr -d '\n')" == 1111 ]]
+}
+
 platform_holds_only_the_events_password() {
-    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys\]' \
+    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys\]' \
         && [[ "$(grep -c 'clickhouse_events_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
 clickhouse_init_refuses_other_users() {
     grep -qF 'if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then' "$CH_INIT_FILE" \
-        && grep -qF 'is not the file init.sh renders from the eight password files' "$CH_INIT_FILE"
+        && grep -qF 'is not the file init.sh renders from the nine password files' "$CH_INIT_FILE"
 }
 
 nats_has() {
@@ -2872,7 +2897,7 @@ definitions_are_pinned() {
         '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' '  nats_platform_password:' '    file: ./secrets/nats_platform_password' '  command_routine_seed:' '    file: ./secrets/command_routine_seed' '  command_keys:' '    file: ./secrets/command-keys.yaml' \
         '  clickhouse_server_key:' '    file: ./secrets/clickhouse_server.key' '  clickhouse_server_cert:' '    file: ./secrets/clickhouse_server.crt' \
         '  clickhouse_users:' '    file: ./secrets/clickhouse_users' '  clickhouse_schema_password:' '    file: ./secrets/clickhouse_schema_password' \
-        '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' \
+        '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' '  clickhouse_metricsread_password:' '    file: ./secrets/clickhouse_metricsread_password' \
         '  nats_siem_password:' '    file: ./secrets/nats_siem_password' '  nats_metrics_password:' '    file: ./secrets/nats_metrics_password' '  metrics_pg_password:' '    file: ./secrets/metrics_pg_password' \
         '  metricalerts_pg_password:' '    file: ./secrets/metricalerts_pg_password' '  metricalerts_clickhouse_password:' '    file: ./secrets/metricalerts_clickhouse_password' \
         '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password' '  certs_pg_password:' '    file: ./secrets/certs_pg_password' '  grc_pg_password:' '    file: ./secrets/grc_pg_password' '  attack_paths_pg_password:' '    file: ./secrets/attack_paths_pg_password' '  hunt_pg_password:' '    file: ./secrets/hunt_pg_password' '  hunt_clickhouse_password:' '    file: ./secrets/hunt_clickhouse_password' '  oncall_pg_password:' '    file: ./secrets/oncall_pg_password' '  synthetic_pg_password:' '    file: ./secrets/synthetic_pg_password' '  statuspage_pg_password:' '    file: ./secrets/statuspage_pg_password' \
@@ -2975,7 +3000,7 @@ compose_config_accepts() {
     local scratch name
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -2988,7 +3013,7 @@ parsed_config_passes() {
     local scratch name status=0
     scratch="$(mktemp -d "$COMPOSE_DIR/../../target/compose-static.XXXXXX")"
     mkdir -p "$scratch/secrets"
-    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
+    for name in pg_password pg_service_password pg_server.key pg_server.crt ca.crt api_tls.key api_tls.crt store.key playbooks_pg_password gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt nats.conf agent_ca.crt nats_gateway_password nats_platform_password command_routine_seed command-keys.yaml clickhouse_server.key clickhouse_server.crt clickhouse_users clickhouse_schema_password clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection_pg_password nats_detection_password; do
         : >"$scratch/secrets/$name"
     done
     cp -r "$COMPOSE_DIR/config" "$scratch/"
@@ -3113,7 +3138,7 @@ init_makes_the_status_secrets() {
         && grep -qF 'statuspage_pg_password | clickhouse_statuspage_password) printf '"'"'%s:%s'"'"' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file synthetic_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file statuspage_pg_password pg_service_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics)' "$CH_INIT_FILE"
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE"
 }
 
 clickhouse_status_users_are_least_privilege() {
@@ -3214,7 +3239,7 @@ init_makes_the_sla_secrets() {
         && grep -qF 'sla_pg_password | sla_clickhouse_password) printf '"'"'%s:%s'"'"' "$SLA_UID" "$SLA_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file sla_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file sla_clickhouse_password clickhouse_slametrics_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics)' "$CH_INIT_FILE" \
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE" \
         && grep -qF 'crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
 }
 
@@ -3386,10 +3411,14 @@ for refused_secret in pg_password pg_service_password pg_server store_key; do
 done
 expect "the web service runs ostyr-web-ui on its own settings file" web_has 'command: \["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"\]'
 expect "the platform trusts the web and WAF addresses only as forwarders, the web UI and passkey enrolment the WAF address only" forwarders_agree_with_addresses
-expect "the module file selects the nineteen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla' "$COMPOSE_DIR/config/module.yaml"
+expect "the module file selects the twenty modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events, commands, sla, metrics' "$CONFIG_DIR/module.yaml"
 expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
 expect "the events row policy tenant is the module file tenant" test "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" = "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/module.yaml")"
+expect "the module file names the metrics settings file" grep -qx '  metrics.fetch_settings: /etc/ostyr/metrics-fetch.yaml' "$CONFIG_DIR/module.yaml"
+expect "the metrics settings are the metricsread user over the compose CA and database ostyr, never the sla file" metrics_settings_are_exact
+expect "the metricsread password is made for the platform uid, mode 0400, and only the platform mounts it" metricsread_secret_is_private
+expect "the metricsread ClickHouse user is read-only on the four metric tables under the module tenant filter" metricsread_user_is_read_only_on_the_metric_tables
 expect "the platform holds only the events ClickHouse password" platform_holds_only_the_events_password
 expect "the module file names the status page file" grep -qx '  status.page_file: /etc/ostyr/status-page.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the status page belongs to the module file tenant" test "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/status-page.yaml")" = "$(sed -n 's/^tenant: //p' "$COMPOSE_DIR/config/module.yaml")"
@@ -3494,7 +3523,7 @@ expect "both ClickHouse services use one pinned image" clickhouse_one_image
 expect "ClickHouse serves HTTPS 8443 only, with its own certificate and users file" clickhouse_serves_https_only
 expect "ClickHouse bounds its memory and keeps free disk space" clickhouse_is_bounded
 expect "compose never lowers max_partitions_per_insert_block, which siem-ingest PARTITION_CHUNK relies on" absent grep -n max_partitions_per_insert_block "$CH_CONFIG_FILE" "$CH_INIT_FILE" "$CH_SCHEMA_FILE" "$COMPOSE_FILE"
-expect "ClickHouse has no default user, eight hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
+expect "ClickHouse has no default user, nine hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema
 expect "ClickHouse answers only POST / and GET /ping, no web page" clickhouse_serves_no_web_page
