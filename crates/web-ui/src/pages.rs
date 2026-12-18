@@ -11,11 +11,11 @@ use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
     DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
-    GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView,
-    OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView,
-    RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView,
-    SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, TraceStepView, TriageView,
-    VulnAssetView, VulnListView, VulnView,
+    GroupListView, GroupView, HostCell, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
+    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
+    PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery,
+    ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView,
+    TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
@@ -196,6 +196,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/alerts", text(language, "nav_alerts")))
                         (go("/cases", text(language, "nav_cases")))
                         (go("/assets", text(language, "nav_assets")))
+                        (go("/hosts", text(language, "nav_hosts")))
                         (go("/risk", text(language, "nav_risk")))
                         (go("/certificates", text(language, "nav_certs")))
                         (go("/alert-groups", text(language, "nav_groups")))
@@ -589,6 +590,97 @@ pub fn assets_page(language: Language, csrf: &str, page: &AssetPageView, limit: 
                         input type="hidden" name="limit" value=(kept);
                     }
                     button type="submit" { (text(language, "assets_next")) }
+                }
+            }
+        },
+    )
+}
+
+
+/// `YYYY-MM-DD HH:MM` in UTC, `None` when the time is outside the years the calendar here holds.
+pub fn seen_time(seconds: u64) -> Option<String> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|stamp| OffsetDateTime::from_unix_timestamp(stamp).ok())
+        .map(|moment| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                moment.year(),
+                u8::from(moment.month()),
+                moment.day(),
+                moment.hour(),
+                moment.minute()
+            )
+        })
+}
+
+
+pub fn failed_text(language: Language, word: &str) -> String {
+    format!("{} ({word})", text(language, "hosts_na"))
+}
+
+
+pub fn host_cell_text(language: Language, cell: &HostCell) -> String {
+    match cell {
+        HostCell::Percent(value) => format!("{value}%"),
+        HostCell::Missing => text(language, "hosts_na").to_owned(),
+        HostCell::Failed(word) => failed_text(language, word),
+    }
+}
+
+
+pub fn host_seen_text(language: Language, seen: &HostSeen) -> String {
+    match seen {
+        HostSeen::At(seconds) => seen_time(*seconds).unwrap_or_else(|| text(language, "hosts_na").to_owned()),
+        HostSeen::Silent => text(language, "hosts_not_seen").to_owned(),
+        HostSeen::Missing => text(language, "hosts_na").to_owned(),
+        HostSeen::Failed(word) => failed_text(language, word),
+    }
+}
+
+
+pub fn host_row(language: Language, row: &HostRow) -> Markup {
+    if valid_asset_id(&row.id) {
+        html! {
+            tr {
+                td { (go(&format!("/assets/{}", encode_asset_id(&row.id)), &row.id)) }
+                td { (host_seen_text(language, &row.seen)) }
+                td { (host_cell_text(language, &row.cpu)) }
+                td { (host_cell_text(language, &row.memory)) }
+                td { (host_cell_text(language, &row.disk)) }
+            }
+        }
+    } else {
+        html! {
+            tr { td colspan="5" { (text(language, "asset_unreadable")) } }
+        }
+    }
+}
+
+
+pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow]) -> Markup {
+    layout(
+        language,
+        "title_hosts",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_hosts")) }
+            @if rows.is_empty() {
+                div { (text(language, "hosts_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_asset_id")) }
+                            th { (text(language, "col_last_seen")) }
+                            th { (text(language, "col_cpu")) }
+                            th { (text(language, "col_memory")) }
+                            th { (text(language, "col_disk")) }
+                        }
+                    }
+                    tbody {
+                        @for row in rows { (host_row(language, row)) }
+                    }
                 }
             }
         },

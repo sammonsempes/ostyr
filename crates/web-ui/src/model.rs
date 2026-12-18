@@ -270,6 +270,50 @@ pub struct AssetPageView {
 }
 
 
+/// One bucket of a `GET /metrics/series` reply: its start (Unix seconds) and its aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct SeriesPointView {
+    pub ts: u64,
+    pub value: f64,
+}
+
+
+/// The only part of a series reply the hosts page reads.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SeriesReplyView {
+    pub points: Vec<SeriesPointView>,
+}
+
+
+/// One cell of the hosts page: a whole percentage, nothing to show, or the fixed word of the failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCell {
+    Percent(u8),
+    Missing,
+    Failed(&'static str),
+}
+
+
+/// The last-seen cell: the start of the newest non-empty bucket, no bucket in the window, nothing to show, or a failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSeen {
+    At(u64),
+    Silent,
+    Missing,
+    Failed(&'static str),
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRow {
+    pub id: String,
+    pub seen: HostSeen,
+    pub cpu: HostCell,
+    pub memory: HostCell,
+    pub disk: HostCell,
+}
+
+
 /// The bound that stopped a risk computation; `limit` stays text and is shown through a fixed table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RiskTruncatedView {
