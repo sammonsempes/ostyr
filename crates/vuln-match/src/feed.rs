@@ -8,7 +8,7 @@ use crate::limits::{
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_INFLATED_BYTES, MAX_LOGGED_NAME_CHARS,
     MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
 };
-use crate::model::{FeedLimits, FeedReport, FeedSettings, FleetNames, Hashed, LoadedRecord, LocalHeader, OsvRecord, ScanState};
+use crate::model::{Event, FeedLimits, FeedReport, FeedSettings, FleetNames, Hashed, LoadedRecord, LocalHeader, OsvRecord, Range, ScanState};
 use crate::osv::parse_record;
 use crate::types::{EntryContent, FeedStream, StopProbe};
 use flate2::bufread::DeflateDecoder;
@@ -209,6 +209,32 @@ pub fn retained_items(record: &OsvRecord) -> u64 {
         .map(|entry| 1 + entry.versions.len() + entry.ranges.iter().map(|range| 1 + range.events.len()).sum::<usize>())
         .sum();
     (record.aliases.len() + record.upstream.len() + affected) as u64
+}
+
+
+/// The string bytes a kept record holds on the heap: id, aliases, upstream, package names, versions, range kinds and event values.
+pub fn retained_bytes(record: &OsvRecord) -> u64 {
+    let events = |range: &Range| range.kind.len() + range.events.iter().map(event_bytes).sum::<usize>();
+    let affected: usize = record
+        .affected
+        .iter()
+        .map(|entry| {
+            entry.package.ecosystem.len()
+                + entry.package.name.len()
+                + entry.versions.iter().map(String::len).sum::<usize>()
+                + entry.ranges.iter().map(events).sum::<usize>()
+        })
+        .sum();
+    (record.id.len() + record.aliases.iter().map(String::len).sum::<usize>() + record.upstream.iter().map(String::len).sum::<usize>() + affected)
+        as u64
+}
+
+
+/// Length of the string an event carries, whatever its kind.
+pub fn event_bytes(event: &Event) -> usize {
+    match event {
+        Event::Introduced(text) | Event::Fixed(text) | Event::LastAffected(text) | Event::Limit(text) => text.len(),
+    }
 }
 
 
@@ -419,7 +445,7 @@ fn scan_entry(
         match parsed {
             Some(record) => match restrict_to_ecosystems(record, &settings.ecosystems) {
                 Some(selected) => match restrict_to_fleet(selected, names) {
-                    Some(run) => keep_licensed(settings, limits, &mut state, run, size)?,
+                    Some(run) => keep_licensed(settings, limits, &mut state, run)?,
                     None => state.report.dropped_by_fleet += 1,
                 },
                 None => state.report.dropped_by_ecosystem += 1,
@@ -436,12 +462,12 @@ fn scan_entry(
 }
 
 
-/// Charges the retained bytes and items after the ecosystem selection, then keeps the record when its licence is allowed.
-fn keep_licensed(settings: &FeedSettings, limits: &FeedLimits, state: &mut ScanState, record: OsvRecord, size: u64) -> Result<(), FeedError> {
+/// Charges the bytes and items the kept record holds (never the entry's inflated size) after the ecosystem selection, then keeps the record when its licence is allowed.
+fn keep_licensed(settings: &FeedSettings, limits: &FeedLimits, state: &mut ScanState, record: OsvRecord) -> Result<(), FeedError> {
     let report = &mut state.report;
     match licence_of(settings, &record.id).filter(|licence| settings.allowed_licences.contains(licence)) {
         Some(licence) => {
-            state.total = state.total.saturating_add(size);
+            state.total = state.total.saturating_add(retained_bytes(&record));
             (state.total <= limits.max_total_bytes)
                 .then_some(())
                 .ok_or(FeedError::TotalTooLarge { max: limits.max_total_bytes })?;
