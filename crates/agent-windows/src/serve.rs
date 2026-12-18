@@ -13,6 +13,7 @@ use crate::error::RunError;
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
 use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive, LockError};
+use crate::metrics_system::production_metrics;
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
@@ -518,7 +519,8 @@ pub fn one_round(
             let defender = report.defender;
             let defender_spool_full = report.defender_spool_full;
             let winget = report.winget;
-            info!(polled, defender, defender_spool_full, winget, "round done");
+            let metrics = report.metrics;
+            info!(polled, defender, defender_spool_full, winget, metrics, "round done");
         }
         Err(error) => {
             let category = error.to_string();
@@ -588,10 +590,7 @@ pub fn serve_rounds(
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
     };
-    let mut round = RoundState {
-        winget: Some(production_winget()),
-        ..RoundState::default()
-    };
+    let mut round = production_round();
     let mut stopped = false;
     (0..max_rounds)
         .find_map(|_| {
@@ -599,6 +598,16 @@ pub fn serve_rounds(
             stopped.then_some(Stop::Interrupted)
         })
         .unwrap_or(Stop::RoundCap)
+}
+
+
+/// What the production rounds start with: the winget hooks and, where the platform has readers, the host-metrics hooks.
+pub fn production_round() -> RoundState {
+    RoundState {
+        winget: Some(production_winget()),
+        metrics: production_metrics(),
+        ..RoundState::default()
+    }
 }
 
 

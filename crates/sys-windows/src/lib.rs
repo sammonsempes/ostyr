@@ -9,6 +9,8 @@ pub mod deadline;
 pub mod descriptor;
 pub mod endpoint_judge;
 pub mod endpoint_native;
+pub mod host_metrics;
+pub mod host_metrics_native;
 pub mod isolation_native;
 pub mod isolation_plan;
 pub mod isolation_status;
