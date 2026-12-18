@@ -34,6 +34,7 @@ use tracing::Level;
 use types::TestResult;
 use vuln_match::clickhouse::read_over_http;
 use vuln_match::error::SourceError;
+use vuln_match::feed::idle_probe;
 use vuln_match::heartbeat::Heartbeat;
 use vuln_match::serve::{
     exit_with, interrupted_now, micros_since_epoch, nothing, one_round, pause, plain_hooks, run, same_audit, serve_rounds, serving_with,
@@ -329,7 +330,7 @@ async fn a_store_that_cannot_be_reached_runs_no_round_and_the_service_retries() 
     })?;
     let pg = load_pg_settings(&dead.pg)?;
     let (_sender, stop) = channel(false);
-    let (loaded, _degraded) = refresh(Loaded::default(), &settings);
+    let (loaded, _degraded) = refresh(Loaded::default(), &settings, &idle_probe());
     let report = one_round(&pg, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
     assert!(report.skipped);
     assert_eq!(report.unhealthy, Some(vuln_match::heartbeat::STORE_UNREACHABLE));
@@ -427,7 +428,7 @@ async fn a_stop_never_cuts_a_scan_in_flight_and_ends_the_round_before_the_next_a
     let settings = load_settings(&site.settings)?;
     let pg = load_pg_settings(&site.pg)?;
     let (sender, stop) = channel(false);
-    let (loaded, _degraded) = refresh(Loaded::default(), &settings);
+    let (loaded, _degraded) = refresh(Loaded::default(), &settings, &idle_probe());
     let scope = tenant_scope(TENANT)?;
     let inputs = inputs_of(&settings, &loaded);
     let round = one_round(&pg, &scope, &inputs, NOW, &stop);

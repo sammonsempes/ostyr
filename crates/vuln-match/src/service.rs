@@ -3,7 +3,7 @@
 use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
 use crate::error::{EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
-use crate::feed::{default_limits, load_feed_reader};
+use crate::feed::{default_limits, load_feed_stream};
 use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use crate::inventory::{list_inventory, read_inventory};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
@@ -17,7 +17,7 @@ use crate::scoring::{cap_aliases_counted, score_findings};
 use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
 use crate::text::bounded_text;
-use crate::types::{FindingKey, GapCounts, InventoryRead, Pulse};
+use crate::types::{FindingKey, GapCounts, InventoryRead, Pulse, StopProbe};
 use crate::version::{ecosystem_base, family_of};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
@@ -385,8 +385,9 @@ pub fn open_feed(path: &Path) -> Result<std::fs::File, LoadError> {
 }
 
 
-pub fn load_osv(settings: &ServiceSettings) -> Result<Vec<OsvRecord>, LoadError> {
-    let report = load_feed_reader(open_feed(&settings.osv_archive)?, &settings.feed, &default_limits())?;
+pub fn load_osv(settings: &ServiceSettings, stop: &StopProbe) -> Result<Vec<OsvRecord>, LoadError> {
+    let mut archive = open_feed(&settings.osv_archive)?;
+    let report = load_feed_stream(&mut archive, &settings.feed, &default_limits(), stop)?;
     let (kept, bad_entries, dropped_by_licence) = (report.records.len(), report.bad_entries, report.dropped_by_licence);
     let (dropped_by_ecosystem, retained_items) = (report.dropped_by_ecosystem, report.retained_items);
     info!(kept, bad_entries, dropped_by_licence, "OSV archive read");
@@ -440,8 +441,8 @@ pub fn keep<Item>(feed: &'static str, loaded: Result<Item, LoadError>, previous:
 
 
 /// Loads the three feeds; answers the sets in force and how many feeds failed (the round is degraded when above 0).
-pub fn refresh(previous: Loaded, settings: &ServiceSettings) -> (Loaded, usize) {
-    let (records, osv_failed) = keep("osv", load_osv(settings), previous.records);
+pub fn refresh(previous: Loaded, settings: &ServiceSettings, stop: &StopProbe) -> (Loaded, usize) {
+    let (records, osv_failed) = keep("osv", load_osv(settings, stop), previous.records);
     let selection = if osv_failed == 0 {
         settings.feed.ecosystems.clone()
     } else {

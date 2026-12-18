@@ -56,6 +56,8 @@ pub enum FeedError {
     TotalTooLarge { max: u64 },
     #[error("archive inflates to more than {max} bytes in total")]
     InflatedTooLarge { max: u64 },
+    #[error("a stop arrived while the archive was read")]
+    Stopped,
     #[error("entry {name:?} exceeds the compression ratio of {max}")]
     RatioExceeded { name: String, max: u64 },
 }

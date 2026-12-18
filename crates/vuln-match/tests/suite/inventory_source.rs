@@ -14,6 +14,7 @@ use tokio::sync::watch::channel;
 use tracing::Dispatch;
 use types::TestResult;
 use vuln_match::error::{SourceError, SourceSettingError};
+use vuln_match::feed::idle_probe;
 use vuln_match::model::Package;
 use vuln_match::service::{
     effective_source, gaps_text, load_settings, log_round, note_gap, refresh, scan_round, settings_state, source_path, validate_max_age, Inputs,
@@ -87,7 +88,7 @@ fn clickhouse_settings(dir: &Path) -> Result<(Site, ServiceSettings), Box<dyn st
 
 
 fn loaded_of(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let (loaded, degraded) = refresh(Loaded::default(), settings);
+    let (loaded, degraded) = refresh(Loaded::default(), settings, &idle_probe());
     assert_eq!(degraded, 0);
     Ok(loaded)
 }

@@ -1,5 +1,6 @@
 //! Data model: OSV records, inventory packages and match results.
 
+use crate::limits::MAGIC_BYTES;
 use crate::types::UnmatchedCounts;
 use rpm_version::Evr;
 use serde::Deserialize;
@@ -247,6 +248,7 @@ pub struct LoadedRecord {
 pub struct FeedReport {
     pub records: Vec<LoadedRecord>,
     pub bad_entries: usize,
+    pub bad_entry_names: Vec<String>,
     pub dropped_by_licence: usize,
     pub dropped_by_ecosystem: usize,
     pub retained_items: u64,
@@ -262,6 +264,15 @@ pub struct ScanState {
     pub matched: BTreeSet<String>,
     pub entries: usize,
     pub done: bool,
+    pub pending: Option<[u8; MAGIC_BYTES]>,
+}
+
+
+/// A source that hashes every byte it delivers and counts them.
+pub struct Hashed<Source> {
+    pub inner: Source,
+    pub hasher: sha2::Sha256,
+    pub count: u64,
 }
 
 
