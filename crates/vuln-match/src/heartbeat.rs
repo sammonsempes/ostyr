@@ -188,16 +188,11 @@ pub fn reader_secrets(file: &Path) -> Result<Vec<PathBuf>, &'static str> {
 pub fn protected_of(settings: &ServiceSettings, settings_file: &Path, pg: &PgSettings) -> Result<Protected, &'static str> {
     let source = effective_source(settings);
     let mut secrets: Vec<PathBuf> = [pg.password_file.as_str(), pg.ca_file.as_str()].into_iter().map(PathBuf::from).collect();
-    let mut files: Vec<PathBuf> = [
-        &settings.pg_settings,
-        &settings.audit_file,
-        &settings.osv_archive,
-        &settings.kev_file,
-        &settings.epss_file,
-    ]
-    .into_iter()
-    .cloned()
-    .collect();
+    let mut files: Vec<PathBuf> = [&settings.pg_settings, &settings.audit_file, &settings.kev_file, &settings.epss_file]
+        .into_iter()
+        .cloned()
+        .chain(settings.feeds.iter().map(|feed| feed.osv_archive.clone()))
+        .collect();
     let source_dir = match &source {
         InventorySource::ClickHouse(file) => {
             secrets.extend(reader_secrets(file)?);

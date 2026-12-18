@@ -84,5 +84,9 @@ pub type EntryContent = (Vec<u8>, u64, Option<[u8; crate::limits::MAGIC_BYTES]>)
 pub type FeedKey = (std::path::PathBuf, crate::model::FeedSettings);
 
 
+/// Whether an archive must be read again: its held set, its settings and the round's fleet.
+pub type DueFn = fn(Option<&crate::service::ArchiveSet>, &crate::service::FeedSource, &crate::model::FleetNames) -> bool;
+
+
 /// Package name to the ecosystems it is held under.
 pub type NameIndex = BTreeMap<String, std::collections::BTreeSet<String>>;

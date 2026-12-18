@@ -47,7 +47,7 @@ fn no_reader(_file: std::path::PathBuf, _tenant: String, _now: i64, _max_age: i6
 fn settings_selecting(site: &Site, names: &str) -> Result<ServiceSettings, Box<dyn std::error::Error>> {
     let base = fs::read_to_string(&site.settings)?;
     let plain = format!("allowed_licences: [{OPEN}]");
-    let marker = format!("{plain}\n  ecosystems: ");
+    let marker = format!("{plain}\n    ecosystems: ");
     let text = if base.contains(&marker) {
         base
     } else {
@@ -56,8 +56,8 @@ fn settings_selecting(site: &Site, names: &str) -> Result<ServiceSettings, Box<d
     let selecting = text
         .lines()
         .map(|line| {
-            if line.starts_with("  ecosystems: ") {
-                format!("  ecosystems: [{names}]")
+            if line.starts_with("    ecosystems: ") {
+                format!("    ecosystems: [{names}]")
             } else {
                 line.to_owned()
             }
@@ -214,7 +214,7 @@ async fn a_failed_widened_load_keeps_the_selection_that_loaded_the_records() -> 
     fs::write(&site.archive, "not an archive")?;
     let (report, kept) = dir_round_keeping(&store, &widened, &loaded).await?;
     assert_eq!(report.osv_failed, 1);
-    assert_eq!(kept.selection, ["Debian:12"]);
+    assert_eq!(kept.sets.first().map(|set| set.selection.clone()), Some(vec!["Debian:12".to_owned()]));
     assert_eq!(report.gaps.get(RELEASE_NOT_IN_FEED), Some(&(1, "web-1".to_owned())));
     assert_eq!(report.scanned, 0);
     assert_eq!(open_count(&store, "web-1")?, Some(1));
@@ -242,13 +242,10 @@ async fn device_round(store: &FakeStore, loaded: &Loaded, scan: &Scan) -> Result
         scope: &scope,
         pulse: &pulse,
     };
-    let records = loaded.records.as_deref().ok_or("no records")?;
     let kev = loaded.kev.as_ref().ok_or("no kev")?;
     let epss = loaded.epss.as_ref().ok_or("no epss")?;
     let feeds = Feeds {
-        records,
-        selection: &loaded.selection,
-        names: &loaded.names,
+        sets: &loaded.sets,
         kev,
         epss,
     };
