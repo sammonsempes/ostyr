@@ -73,6 +73,18 @@ pub const OS_CUT: usize = 33;
 pub const MAX_OS_VERSION_DIGITS: usize = 3;
 
 
+pub const UBUNTU_DOT: u8 = b'.';
+
+
+pub const UBUNTU_LTS_MONTH: [u8; 2] = *b"04";
+
+
+pub const UBUNTU_LTS_YEAR_DIVISOR: u8 = 2;
+
+
+pub const UBUNTU_LTS_SUFFIX: &str = ":LTS";
+
+
 pub const MAX_NUMBER_DIGITS: usize = 20;
 
 
@@ -469,10 +481,19 @@ pub fn summary_of(row: SummaryRow) -> Result<Summary, SourceError> {
 }
 
 
-/// `Debian:<release>` for platform `debian` with a numeric release of 1 to 3 digits; anything else is unsupported.
+/// `Debian:<release>` for `debian` with a 1 to 3 digit release; `Ubuntu:YY.MM[:LTS]` for lowercase `ubuntu` with a `YY.MM` version; else unsupported.
 pub fn ecosystem_of(platform: &str, version: &str) -> Option<String> {
     let numeric = (1..=MAX_OS_VERSION_DIGITS).contains(&version.len()) && version.bytes().all(|byte| byte.is_ascii_digit());
-    (platform == "debian" && numeric).then(|| format!("Debian:{version}"))
+    match (platform, version.as_bytes()) {
+        ("debian", _) if numeric => Some(format!("Debian:{version}")),
+        ("ubuntu", [year_tens, year_units, UBUNTU_DOT, month_tens, month_units])
+            if [year_tens, year_units, month_tens, month_units].iter().all(|byte| byte.is_ascii_digit()) =>
+        {
+            let long_term = [*month_tens, *month_units] == UBUNTU_LTS_MONTH && (*year_units - b'0').is_multiple_of(UBUNTU_LTS_YEAR_DIVISOR);
+            Some(format!("Ubuntu:{version}{}", if long_term { UBUNTU_LTS_SUFFIX } else { "" }))
+        }
+        _ => None,
+    }
 }
 
 

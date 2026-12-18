@@ -568,6 +568,45 @@ fn only_numeric_debian_is_a_supported_platform() -> TestResult {
 
 
 #[test]
+fn ubuntu_maps_to_its_osv_ecosystem() -> TestResult {
+    for (version, expected) in [
+        ("22.04", "Ubuntu:22.04:LTS"),
+        ("24.04", "Ubuntu:24.04:LTS"),
+        ("26.04", "Ubuntu:26.04:LTS"),
+        ("26.10", "Ubuntu:26.10"),
+        ("25.04", "Ubuntu:25.04"),
+        ("24.10", "Ubuntu:24.10"),
+    ] {
+        assert_eq!(ecosystem_of("ubuntu", version), Some(expected.to_owned()), "{version}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn other_ubuntu_shapes_are_unsupported() -> TestResult {
+    for (platform, version) in [
+        ("Ubuntu", "24.04"),
+        ("UBUNTU", "24.04"),
+        ("ubuntu", "24.04.1"),
+        ("ubuntu", "24.4"),
+        ("ubuntu", "2404"),
+        ("ubuntu", " 24.04"),
+        ("ubuntu", "24.04 "),
+        ("ubuntu", "\u{662}\u{664}.\u{660}\u{664}"),
+        ("ubuntu", "24x04"),
+        ("ubuntu", "a4.04"),
+        ("ubuntu", "24.0a"),
+        ("ubuntu", ""),
+        ("ubuntu", "12"),
+    ] {
+        assert_eq!(ecosystem_of(platform, version), None, "{platform} {version}");
+    }
+    Ok(())
+}
+
+
+#[test]
 fn package_bounds_refuse_the_device_alone() -> TestResult {
     let limits = ReadLimits {
         max_packages: SMALL_PACKAGES,
