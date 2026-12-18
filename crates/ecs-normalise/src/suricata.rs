@@ -209,6 +209,7 @@ fn endpoint(ip: Option<IpAddr>, port: Option<u16>, bytes: Option<u64>, packets: 
 }
 
 
+/// ECS categorisation: network + info (alert), network + connection (flow), network + protocol (dns, http, tls, smb, dcerpc), file + info, authentication + protocol.
 fn base_event(eve: &Eve, types: &[&str]) -> EcsEvent {
     let labels = [
         eve.flow_id.map(|flow_id| ("flow_id".to_string(), flow_id.to_string())),
@@ -421,12 +422,12 @@ fn wrap(mapped: EcsEvent) -> Outcome {
 /// Maps one EVE line to an ECS event; an event type outside the nine mapped ones is `Unknown("suricata:<type>")`.
 pub fn convert_eve(eve: &Eve, value: &Value, objects: &Objects) -> Result<Outcome, NormaliseError> {
     match eve.event_type.as_str() {
-        "alert" => own_object(objects, "alert").map(|alert| wrap(alert_event(&alert, value, base_event(eve, &[])))),
-        "flow" => own_object(objects, "flow").map(|flow| wrap(flow_event(eve, &flow, base_event(eve, &["connection", "end"])))),
+        "alert" => own_object(objects, "alert").map(|alert| wrap(alert_event(&alert, value, base_event(eve, &["info"])))),
+        "flow" => own_object(objects, "flow").map(|flow| wrap(flow_event(eve, &flow, base_event(eve, &["connection"])))),
         "dns" => own_object(objects, "dns").map(|dns| wrap(dns_event(&dns, base_event(eve, &["protocol"])))),
         "http" => own_object(objects, "http").map(|http| wrap(http_event(&http, base_event(eve, &["protocol"])))),
         "tls" => own_object(objects, "tls").map(|tls| wrap(tls_event(&tls, base_event(eve, &["protocol"])))),
-        "fileinfo" => own_object::<Fileinfo>(objects, "fileinfo").map(|file| wrap(fileinfo_event(&file, base_event(eve, &[])))),
+        "fileinfo" => own_object::<Fileinfo>(objects, "fileinfo").map(|file| wrap(fileinfo_event(&file, base_event(eve, &["info"])))),
         "smb" => own_object::<Smb>(objects, "smb").map(|smb| wrap(smb_event(&smb, base_event(eve, &["protocol"])))),
         "krb5" => own_object::<Krb5>(objects, "krb5").map(|krb5| wrap(krb5_event(&krb5, base_event(eve, &[])))),
         "dcerpc" => own_object::<Dcerpc>(objects, "dcerpc").map(|rpc| wrap(dcerpc_event(&rpc, base_event(eve, &["protocol"])))),
