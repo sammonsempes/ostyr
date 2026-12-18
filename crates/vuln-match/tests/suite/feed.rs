@@ -1,3 +1,4 @@
+use crate::fleet::fleet_of;
 use crate::types;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
@@ -15,12 +16,12 @@ use vuln_match::feed::{
     retained_items, take_bytes,
 };
 use vuln_match::limits::{
-    DESCRIPTOR_FLAG, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, ENTRY_TRANSIENT_FACTOR, EOCD_SIGNATURE, FEED_SETS_ALIVE, LOCAL_SIGNATURE,
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_FEED_MEMORY_BYTES, MAX_INFLATED_BYTES, MAX_RECORDS,
-    MAX_RECORD_BYTES, MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES,
-    WORST_ITEM_FIXED_BYTES, WORST_RECORD_FIXED_BYTES, ZIP64_EOCD_SIGNATURE,
+    DESCRIPTOR_FLAG, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, ENTRY_TRANSIENT_FACTOR, EOCD_SIGNATURE, FEED_SETS_ALIVE, FLEET_SETS_ALIVE,
+    LOCAL_SIGNATURE, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_FEED_MEMORY_BYTES, MAX_FIELD_BYTES,
+    MAX_FLEET_NAMES, MAX_INFLATED_BYTES, MAX_RECORDS, MAX_RECORD_BYTES, MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES,
+    METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, WORST_ITEM_FIXED_BYTES, WORST_PAIR_BYTES, WORST_RECORD_FIXED_BYTES, ZIP64_EOCD_SIGNATURE,
 };
-use vuln_match::model::{Affected, FeedLimits, FeedSettings, OsvRecord};
+use vuln_match::model::{Affected, FeedLimits, FeedSettings, FleetNames, OsvRecord};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -99,6 +100,17 @@ fn build_zip(entries: &[(&str, &[u8])], method: CompressionMethod) -> Result<Vec
 }
 
 
+fn everyone() -> FleetNames {
+    fleet_of(&[
+        ("Debian", "p"),
+        ("Debian:11", "p"),
+        ("Debian:12", "p"),
+        ("Debian:123", "p"),
+        ("Ubuntu:12", "p"),
+    ])
+}
+
+
 fn settings_for(bytes: &[u8]) -> FeedSettings {
     FeedSettings {
         sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -115,12 +127,12 @@ fn open_settings() -> FeedSettings {
 
 
 fn load(bytes: &[u8], limits: &FeedLimits) -> Result<vuln_match::model::FeedReport, FeedError> {
-    load_feed_reader(bytes, &settings_for(bytes), limits)
+    load_feed_reader(bytes, &settings_for(bytes), limits, &everyone())
 }
 
 
 fn record(id: &str) -> String {
-    format!(r#"{{"id":"{id}"}}"#)
+    format!(r#"{{"id":"{id}","affected":[{{"package":{{"ecosystem":"Debian:12","name":"p"}}}}]}}"#)
 }
 
 
@@ -141,7 +153,7 @@ fn records_are_loaded_with_licences_and_bad_entries_counted() -> TestResult {
     let mut settings = settings_for(&bytes);
     settings.prefix_licences.insert("GHSA-".into(), "CC-BY-4.0".into());
     settings.allowed_licences.push("CC-BY-4.0".into());
-    let report = load_feed_reader(bytes.as_slice(), &settings, &default_limits())?;
+    let report = load_feed_reader(bytes.as_slice(), &settings, &default_limits(), &everyone())?;
     let loaded: Vec<(&str, &str)> = report
         .records
         .iter()
@@ -165,7 +177,7 @@ fn licence_not_allowed_or_unknown_is_dropped() -> TestResult {
     )?;
     let mut settings = settings_for(&bytes);
     settings.prefix_licences = BTreeMap::from([("GHSA-".to_string(), "CC-BY-NC-4.0".to_string()), ("DSA-".to_string(), OPEN.to_string())]);
-    let report = load_feed_reader(bytes.as_slice(), &settings, &default_limits())?;
+    let report = load_feed_reader(bytes.as_slice(), &settings, &default_limits(), &everyone())?;
     let ids: Vec<&str> = report.records.iter().map(|loaded| loaded.record.id.as_str()).collect();
     assert_eq!(ids, vec!["DSA-1"]);
     assert_eq!(report.dropped_by_licence, BAD_ENTRIES);
@@ -194,7 +206,7 @@ fn empty_allowed_list_refuses_the_settings() -> TestResult {
     let bytes = build_zip(&[("a.json", record("A").as_bytes())], CompressionMethod::Stored)?;
     let mut settings = settings_for(&bytes);
     settings.allowed_licences.clear();
-    let result = load_feed_reader(bytes.as_slice(), &settings, &default_limits());
+    let result = load_feed_reader(bytes.as_slice(), &settings, &default_limits(), &everyone());
     assert!(matches!(result, Err(FeedError::NoAllowedLicences)));
     Ok(())
 }
@@ -205,7 +217,7 @@ fn checksum_mismatch_refuses_the_file() -> TestResult {
     let bytes = build_zip(&[("a.json", record("A").as_bytes())], CompressionMethod::Stored)?;
     let mut settings = settings_for(&bytes);
     settings.sha256 = "00".into();
-    let result = load_feed_reader(bytes.as_slice(), &settings, &default_limits());
+    let result = load_feed_reader(bytes.as_slice(), &settings, &default_limits(), &everyone());
     assert!(matches!(result, Err(FeedError::ChecksumMismatch { .. })));
     Ok(())
 }
@@ -216,7 +228,12 @@ fn checksum_is_case_insensitive() -> TestResult {
     let bytes = build_zip(&[("a.json", record("A").as_bytes())], CompressionMethod::Stored)?;
     let mut settings = settings_for(&bytes);
     settings.sha256 = format!(" {} ", settings.sha256.to_uppercase());
-    assert_eq!(load_feed_reader(bytes.as_slice(), &settings, &default_limits())?.records.len(), 1);
+    assert_eq!(
+        load_feed_reader(bytes.as_slice(), &settings, &default_limits(), &everyone())?
+            .records
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -238,7 +255,10 @@ fn zip_bomb_by_ratio_is_refused() -> TestResult {
 
 #[test]
 fn ratio_below_the_floor_is_tolerated() -> TestResult {
-    let padded = format!(r#"{{"id":"A","aliases":[{}]}}"#, vec![r#""x""#; RECORD_BYTES].join(","));
+    let padded = format!(
+        r#"{{"id":"A","affected":[{{"package":{{"ecosystem":"Debian:12","name":"p"}}}}],"aliases":[{}]}}"#,
+        vec![r#""x""#; RECORD_BYTES].join(",")
+    );
     let bytes = build_zip(&[("a.json", padded.as_bytes())], CompressionMethod::Deflated)?;
     let limits = FeedLimits {
         max_ratio: SMALL_RATIO,
@@ -338,7 +358,7 @@ fn feed_is_loaded_from_a_file() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("all.zip");
     std::fs::write(&path, &bytes)?;
-    assert_eq!(load_feed(&path, &settings_for(&bytes), &default_limits())?.records.len(), 1);
+    assert_eq!(load_feed(&path, &settings_for(&bytes), &default_limits(), &everyone())?.records.len(), 1);
     Ok(())
 }
 
@@ -652,7 +672,10 @@ fn local_sizes_are_not_trusted() -> TestResult {
         load(&sequential(&[lying_deflate], CENTRAL_SIGNATURE), &default_limits()),
         Err(FeedError::Truncated)
     ));
-    let padded = format!(r#"{{"id":"A","aliases":[{}]}}"#, vec![r#""abcdef""#; RECORD_BYTES].join(","));
+    let padded = format!(
+        r#"{{"id":"A","affected":[{{"package":{{"ecosystem":"Debian:12","name":"p"}}}}],"aliases":[{}]}}"#,
+        vec![r#""abcdef""#; RECORD_BYTES].join(",")
+    );
     let mut short = build_zip(&[("a.json", padded.as_bytes())], CompressionMethod::Deflated)?;
     patch(&mut short, LOCAL_COMPRESSED_OFFSET, &1u32.to_le_bytes())?;
     let outcome = load(&short, &default_limits());
@@ -774,15 +797,18 @@ fn unsupported_entries_are_refused() -> TestResult {
 #[test]
 fn read_and_format_failures_are_reported() -> TestResult {
     assert!(matches!(
-        load_feed_reader(Failing, &open_settings(), &default_limits()),
+        load_feed_reader(Failing, &open_settings(), &default_limits(), &everyone()),
         Err(FeedError::Io(_))
     ));
     assert!(matches!(
-        load_feed(Path::new("/nonexistent/all.zip"), &open_settings(), &default_limits()),
+        load_feed(Path::new("/nonexistent/all.zip"), &open_settings(), &default_limits(), &everyone()),
         Err(FeedError::Io(_))
     ));
     assert!(matches!(load(b"not a zip", &default_limits()), Err(FeedError::BadHeader)));
-    let padded = format!(r#"{{"id":"A","aliases":[{}]}}"#, vec![r#""abcdef""#; RECORD_BYTES].join(","));
+    let padded = format!(
+        r#"{{"id":"A","affected":[{{"package":{{"ecosystem":"Debian:12","name":"p"}}}}],"aliases":[{}]}}"#,
+        vec![r#""abcdef""#; RECORD_BYTES].join(",")
+    );
     let mut data = build_zip(&[("a.json", padded.as_bytes())], CompressionMethod::Deflated)?;
     data.iter_mut()
         .skip(LOCAL_HEADER_BYTES + "a.json".len())
@@ -831,7 +857,7 @@ const RETAINED_PAIR: u64 = 12;
 
 #[test]
 fn aliases_and_empty_entries_count_as_retained() -> TestResult {
-    let aliases = r#"{"id":"A","aliases":["a","b","c"]}"#;
+    let aliases = r#"{"id":"A","aliases":["a","b","c"],"affected":[{"package":{"ecosystem":"Debian","name":"p"}}]}"#;
     let empty = r#"{"id":"B","affected":[{"package":{"ecosystem":"Debian","name":"p"},"ranges":[{"type":"ECOSYSTEM"},{"type":"GIT"}]}]}"#;
     let bytes = build_zip(&[("a.json", aliases.as_bytes()), ("b.json", empty.as_bytes())], CompressionMethod::Stored)?;
     let report = load(
@@ -863,7 +889,7 @@ fn aliases_and_empty_entries_count_as_retained() -> TestResult {
 }
 
 
-const ALIAS_ITEMS: u64 = 3;
+const ALIAS_ITEMS: u64 = 4;
 
 
 const EMPTY_ITEMS: u64 = 3;
@@ -931,7 +957,7 @@ fn only_the_selected_ecosystems_are_kept_and_the_rest_is_counted() -> TestResult
         ],
         CompressionMethod::Deflated,
     )?;
-    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &default_limits())?;
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &default_limits(), &everyone())?;
     let ids: Vec<&str> = report.records.iter().map(|loaded| loaded.record.id.as_str()).collect();
     assert_eq!(ids, vec!["DSA-12", "DSA-BOTH", "DSA-BARE"]);
     assert_eq!(report.dropped_by_ecosystem, 1);
@@ -939,7 +965,7 @@ fn only_the_selected_ecosystems_are_kept_and_the_rest_is_counted() -> TestResult
     assert_eq!(mixed.affected.len(), 1);
     assert_eq!(mixed.affected.first().ok_or("no entry")?.package.ecosystem, "Debian:12");
     assert_eq!(report.retained_items, SELECTED_ITEMS);
-    let all = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits())?;
+    let all = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits(), &everyone())?;
     assert_eq!((all.records.len(), all.dropped_by_ecosystem), (FOUR_RECORDS, 0));
     Ok(())
 }
@@ -954,14 +980,14 @@ fn the_ecosystem_selection_applies_before_the_retained_cap() -> TestResult {
         max_retained_items: ECOSYSTEM_CAP,
         ..default_limits()
     };
-    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits)?;
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits, &everyone())?;
     assert_eq!(
         (report.records.len(), report.dropped_by_ecosystem, report.retained_items),
         (1, 1, SMALL_ITEMS)
     );
-    let unselected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &limits);
+    let unselected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &limits, &everyone());
     assert!(matches!(unselected, Err(FeedError::TooManyRetained { .. })), "{unselected:?}");
-    let both = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12", "Debian:11"]), &limits);
+    let both = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12", "Debian:11"]), &limits, &everyone());
     assert!(matches!(both, Err(FeedError::TooManyRetained { .. })), "{both:?}");
     Ok(())
 }
@@ -1007,7 +1033,7 @@ fn slack_record() -> String {
 fn a_kept_record_holds_no_growth_slack() -> TestResult {
     let record = slack_record();
     let bytes = build_zip(&[("a.json", record.as_bytes())], CompressionMethod::Deflated)?;
-    let loaded = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &default_limits())?;
+    let loaded = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &default_limits(), &everyone())?;
     let kept = &loaded.records.first().ok_or("no record")?.record;
     assert_eq!(kept.affected.len(), SLACK_ENTRIES);
     assert_eq!(kept.affected.capacity(), kept.affected.len());
@@ -1023,7 +1049,7 @@ fn a_kept_record_holds_no_growth_slack() -> TestResult {
             .iter()
             .for_each(|range| assert_eq!(range.events.capacity(), range.events.len()));
     });
-    let unselected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits())?;
+    let unselected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits(), &everyone())?;
     let whole = &unselected.records.first().ok_or("no record")?.record;
     assert_eq!(whole.affected.capacity(), whole.affected.len());
     Ok(())
@@ -1036,11 +1062,16 @@ fn a_selected_name_that_matches_no_entry_is_reported() -> TestResult {
     let bare = ecosystem_record("DSA-BARE", &[("Debian", 1)]);
     let bytes = build_zip(&[("a.json", twelve.as_bytes()), ("b.json", bare.as_bytes())], CompressionMethod::Deflated)?;
     let names = ["Debian:12", "debian:12", "Debian:12 ", "Debian:11", "Debian"];
-    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &names), &default_limits())?;
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &names), &default_limits(), &everyone())?;
     assert_eq!(report.unmatched_ecosystems, ["debian:12", "Debian:12 ", "Debian:11"]);
-    let all_found = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12", "Debian"]), &default_limits())?;
+    let all_found = load_feed_reader(
+        bytes.as_slice(),
+        &selecting(&bytes, &["Debian:12", "Debian"]),
+        &default_limits(),
+        &everyone(),
+    )?;
     assert!(all_found.unmatched_ecosystems.is_empty());
-    let nothing_selected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits())?;
+    let nothing_selected = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &[]), &default_limits(), &everyone())?;
     assert!(nothing_selected.unmatched_ecosystems.is_empty());
     Ok(())
 }
@@ -1050,10 +1081,19 @@ fn a_selected_name_that_matches_no_entry_is_reported() -> TestResult {
 fn the_retained_cap_fits_the_feed_memory_budget() -> TestResult {
     let limits = default_limits();
     let sets = limits.max_retained_items * WORST_ITEM_FIXED_BYTES + MAX_RECORDS as u64 * WORST_RECORD_FIXED_BYTES + limits.max_total_bytes;
-    let peak = FEED_SETS_ALIVE * sets + limits.max_entry_bytes * ENTRY_TRANSIENT_FACTOR;
+    let names = FLEET_SETS_ALIVE * MAX_FLEET_NAMES as u64 * WORST_PAIR_BYTES;
+    let peak = FEED_SETS_ALIVE * sets + limits.max_entry_bytes * ENTRY_TRANSIENT_FACTOR + names;
     assert!(peak <= MAX_FEED_MEMORY_BYTES, "{peak}");
     assert!(limits.max_retained_items >= REAL_DEBIAN_11_AND_12_ITEMS);
     assert_eq!(limits.max_retained_items, MAX_RETAINED_ITEMS);
+    Ok(())
+}
+
+
+#[test]
+fn the_worst_pair_covers_its_two_strings_and_their_slots() -> TestResult {
+    let string = std::mem::size_of::<String>() as u64;
+    assert!(WORST_PAIR_BYTES >= STRINGS_PER_PAIR * (string + MAX_FIELD_BYTES as u64 + STRING_SLOT_OVERHEAD_BYTES));
     Ok(())
 }
 
@@ -1089,7 +1129,7 @@ fn unselected_entries_are_not_charged_to_the_retained_total() -> TestResult {
         ..default_limits()
     };
     assert!(other * UNSELECTED_ENTRIES as u64 > limits.max_total_bytes);
-    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits)?;
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits, &everyone())?;
     assert_eq!(report.records.len(), 1);
     assert_eq!(report.dropped_by_ecosystem, UNSELECTED_ENTRIES);
     Ok(())
@@ -1111,7 +1151,7 @@ fn a_selected_entry_after_unselected_ones_is_charged_only_its_own_bytes() -> Tes
         ..default_limits()
     };
     assert!(other.len() as u64 * UNSELECTED_ENTRIES as u64 + selected.len() as u64 > limits.max_total_bytes);
-    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits)?;
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits, &everyone())?;
     assert_eq!(report.records.len(), 1);
     assert_eq!(report.dropped_by_ecosystem, UNSELECTED_ENTRIES);
     Ok(())
@@ -1125,7 +1165,7 @@ fn selected_entries_over_the_retained_total_are_refused_by_name() -> TestResult 
         max_total_bytes: selected - 1,
         ..default_limits()
     };
-    let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits);
+    let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits, &everyone());
     assert!(matches!(outcome, Err(FeedError::TotalTooLarge { .. })), "{outcome:?}");
     Ok(())
 }
@@ -1139,12 +1179,12 @@ fn the_archive_wide_inflated_bound_is_refused_by_name() -> TestResult {
         max_inflated_bytes: all,
         ..default_limits()
     };
-    assert!(load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &exact).is_ok());
+    assert!(load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &exact, &everyone()).is_ok());
     let under = FeedLimits {
         max_inflated_bytes: all - 1,
         ..default_limits()
     };
-    let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &under);
+    let outcome = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &under, &everyone());
     assert!(matches!(outcome, Err(FeedError::InflatedTooLarge { .. })), "{outcome:?}");
     Ok(())
 }
@@ -1231,7 +1271,7 @@ fn captured_load(bytes: &[u8], settings: &FeedSettings) -> (Result<vuln_match::m
     let capture = Capture::default();
     let writer = capture.clone();
     let dispatch = Dispatch::new(tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish());
-    let outcome = with_default(&dispatch, || load_feed_reader(bytes, settings, &default_limits()));
+    let outcome = with_default(&dispatch, || load_feed_reader(bytes, settings, &default_limits(), &everyone()));
     let text = String::from_utf8_lossy(&capture.bytes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
     (outcome, text)
 }
@@ -1246,6 +1286,9 @@ fn wrong_digest(bytes: &[u8]) -> FeedSettings {
 
 
 const SHA256_HEX_CHARS: usize = 64;
+
+
+const STRINGS_PER_PAIR: u64 = 2;
 
 
 const SIGNATURE_PREFIX: usize = 2;
@@ -1283,7 +1326,7 @@ fn only_the_first_bad_entries_are_named() -> TestResult {
 fn bytes_after_the_last_entry_are_part_of_the_digest() -> TestResult {
     let archive = sequential(&[stored("a.json", &record("A"))], EOCD_SIGNATURE);
     let padded = [archive.clone(), vec![b'x'; TRAILING_BYTES]].concat();
-    let outcome = load_feed_reader(padded.as_slice(), &settings_for(&archive), &default_limits());
+    let outcome = load_feed_reader(padded.as_slice(), &settings_for(&archive), &default_limits(), &everyone());
     assert!(matches!(outcome, Err(FeedError::ChecksumMismatch { .. })), "{outcome:?}");
     assert_eq!(load(&padded, &default_limits())?.records.len(), 1);
     Ok(())
@@ -1298,19 +1341,19 @@ fn a_tampered_archive_reports_the_checksum_before_any_other_error() -> TestResul
         max_entry_bytes: SMALL_ENTRY,
         ..default_limits()
     };
-    let honest = load_feed_reader(bytes.as_slice(), &settings_for(&bytes), &tight);
+    let honest = load_feed_reader(bytes.as_slice(), &settings_for(&bytes), &tight, &everyone());
     assert!(matches!(honest, Err(FeedError::EntryTooLarge { .. })), "{honest:?}");
-    let tampered = load_feed_reader(bytes.as_slice(), &wrong_digest(&bytes), &tight);
+    let tampered = load_feed_reader(bytes.as_slice(), &wrong_digest(&bytes), &tight, &everyone());
     assert!(matches!(tampered, Err(FeedError::ChecksumMismatch { .. })), "{tampered:?}");
     let garbage = [GARBAGE.to_vec(), vec![b'z'; TRAILING_BYTES]].concat();
-    let header = load_feed_reader(garbage.as_slice(), &wrong_digest(&garbage), &default_limits());
+    let header = load_feed_reader(garbage.as_slice(), &wrong_digest(&garbage), &default_limits(), &everyone());
     assert!(matches!(header, Err(FeedError::ChecksumMismatch { .. })), "{header:?}");
     Ok(())
 }
 
 
 fn stored_of_size(size: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let head = r#"{"id":"A","summary":""#;
+    let head = r#"{"id":"A","affected":[{"package":{"ecosystem":"Debian:12","name":"p"}}],"summary":""#;
     let tail = r#""}"#;
     let filler = size.checked_sub(head.len() + tail.len()).ok_or("too small")?;
     let content = format!("{head}{}{tail}", "x".repeat(filler));
@@ -1352,10 +1395,16 @@ fn a_stop_before_an_entry_ends_the_load_without_reading() -> TestResult {
         read: read.clone(),
     };
     sender.send(true)?;
-    let outcome = load_feed_stream(&mut source, &settings_for(&padded), &default_limits(), &receiver);
+    let outcome = load_feed_stream(&mut source, &settings_for(&padded), &default_limits(), &receiver, &everyone());
     assert!(matches!(outcome, Err(FeedError::Stopped)), "{outcome:?}");
     assert_eq!(read.load(Ordering::SeqCst), 0);
-    let idle = load_feed_stream(&mut padded.as_slice(), &settings_for(&padded), &default_limits(), &idle_probe())?;
+    let idle = load_feed_stream(
+        &mut padded.as_slice(),
+        &settings_for(&padded),
+        &default_limits(),
+        &idle_probe(),
+        &everyone(),
+    )?;
     assert_eq!(idle.records.len(), 1);
     Ok(())
 }
@@ -1365,14 +1414,14 @@ fn a_stop_before_an_entry_ends_the_load_without_reading() -> TestResult {
 fn a_source_that_fails_inside_a_descriptor_is_an_io_error() -> TestResult {
     let entry = described_entry("a.json", record("A").as_bytes(), &[1; DESCRIPTOR_32])?;
     let cut_at = entry.len() - DESCRIPTOR_32 + SIGNATURE_PREFIX;
-    let outcome = load_feed_reader(FailAfter { data: entry, at: 0 }, &open_settings(), &default_limits());
+    let outcome = load_feed_reader(FailAfter { data: entry, at: 0 }, &open_settings(), &default_limits(), &everyone());
     assert!(matches!(outcome, Err(FeedError::Io(_))), "{outcome:?}");
     let cut = described_entry("a.json", record("A").as_bytes(), &[1; DESCRIPTOR_32])?;
     let failing = FailAfter {
         data: cut.get(..cut_at).ok_or("cut")?.to_vec(),
         at: 0,
     };
-    let after_cut = load_feed_reader(failing, &open_settings(), &default_limits());
+    let after_cut = load_feed_reader(failing, &open_settings(), &default_limits(), &everyone());
     assert!(matches!(after_cut, Err(FeedError::Io(_))), "{after_cut:?}");
     Ok(())
 }
@@ -1380,7 +1429,10 @@ fn a_source_that_fails_inside_a_descriptor_is_an_io_error() -> TestResult {
 
 #[test]
 fn a_deflate_stream_cut_by_the_end_of_the_archive_is_truncated() -> TestResult {
-    let content = format!(r#"{{"id":"A","aliases":[{}]}}"#, vec![r#""abcdef""#; RECORD_BYTES].join(","));
+    let content = format!(
+        r#"{{"id":"A","affected":[{{"package":{{"ecosystem":"Debian:12","name":"p"}}}}],"aliases":[{}]}}"#,
+        vec![r#""abcdef""#; RECORD_BYTES].join(",")
+    );
     let plain = deflated_entry("a.json", content.as_bytes(), 0)?;
     let described = described_entry("a.json", content.as_bytes(), &[])?;
     [plain, described].iter().try_for_each(|entry| -> TestResult {

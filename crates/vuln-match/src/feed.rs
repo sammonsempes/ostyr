@@ -1,13 +1,14 @@
 //! OSV archive loader: checksum, sequential bounded zip reading, per-source licences.
 
 use crate::error::FeedError;
+use crate::fleet::restrict_to_fleet;
 use crate::limits::{
     CENTRAL_SIGNATURE, DESCRIPTOR_FLAG, DESCRIPTOR_LENGTHS, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, EOCD_SIGNATURE, LOCAL_COMPRESSED_AT,
     LOCAL_EXTRA_AT, LOCAL_FIXED_BYTES, LOCAL_FLAGS_AT, LOCAL_METHOD_AT, LOCAL_NAME_AT, LOCAL_SIGNATURE, LOCAL_UNCOMPRESSED_AT, MAGIC_BYTES,
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_INFLATED_BYTES, MAX_LOGGED_NAME_CHARS,
     MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
 };
-use crate::model::{FeedLimits, FeedReport, FeedSettings, Hashed, LoadedRecord, LocalHeader, OsvRecord, ScanState};
+use crate::model::{FeedLimits, FeedReport, FeedSettings, FleetNames, Hashed, LoadedRecord, LocalHeader, OsvRecord, ScanState};
 use crate::osv::parse_record;
 use crate::types::{EntryContent, FeedStream, StopProbe};
 use flate2::bufread::DeflateDecoder;
@@ -39,13 +40,18 @@ pub fn idle_probe() -> StopProbe {
 }
 
 
-pub fn load_feed(path: &Path, settings: &FeedSettings, limits: &FeedLimits) -> Result<FeedReport, FeedError> {
-    load_feed_reader(File::open(path)?, settings, limits)
+pub fn load_feed(path: &Path, settings: &FeedSettings, limits: &FeedLimits, names: &FleetNames) -> Result<FeedReport, FeedError> {
+    load_feed_reader(File::open(path)?, settings, limits, names)
 }
 
 
-pub fn load_feed_reader<Source: Read>(mut reader: Source, settings: &FeedSettings, limits: &FeedLimits) -> Result<FeedReport, FeedError> {
-    load_feed_stream(&mut reader, settings, limits, &idle_probe())
+pub fn load_feed_reader<Source: Read>(
+    mut reader: Source,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    names: &FleetNames,
+) -> Result<FeedReport, FeedError> {
+    load_feed_stream(&mut reader, settings, limits, &idle_probe(), names)
 }
 
 
@@ -60,7 +66,13 @@ impl<Source: Read> Read for Hashed<Source> {
 
 
 /// Streams the archive, drains it to EOF through the hasher, and publishes nothing before the whole-file digest matches.
-pub fn load_feed_stream(reader: &mut dyn Read, settings: &FeedSettings, limits: &FeedLimits, stop: &StopProbe) -> Result<FeedReport, FeedError> {
+pub fn load_feed_stream(
+    reader: &mut dyn Read,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    stop: &StopProbe,
+    names: &FleetNames,
+) -> Result<FeedReport, FeedError> {
     (!settings.allowed_licences.is_empty())
         .then_some(())
         .ok_or(FeedError::NoAllowedLicences)?;
@@ -70,7 +82,9 @@ pub fn load_feed_stream(reader: &mut dyn Read, settings: &FeedSettings, limits: 
         hasher: Sha256::new(),
         count: 0,
     });
-    let walked = (0..=limits.max_entries).try_fold(ScanState::default(), |state, _| scan_step(&mut input, settings, limits, stop, state));
+    let walked = (0..=limits.max_entries).try_fold(ScanState::default(), |state, _| {
+        scan_step(&mut input, settings, limits, stop, names, state)
+    });
     let drained = match &walked {
         Err(FeedError::Stopped) => Ok(0),
         _ => std::io::copy(&mut input, &mut std::io::sink()),
@@ -92,13 +106,13 @@ pub fn load_feed_stream(reader: &mut dyn Read, settings: &FeedSettings, limits: 
             actual,
         })
     } else {
-        walked.map(|state| conclude(state, settings))
+        walked.map(|state| conclude(state, settings, names))
     }
 }
 
 
 /// Runs only after the digest matched: the bad entries named and the unmatched ecosystems.
-fn conclude(state: ScanState, settings: &FeedSettings) -> FeedReport {
+fn conclude(state: ScanState, settings: &FeedSettings, names: &FleetNames) -> FeedReport {
     state
         .report
         .bad_entry_names
@@ -112,6 +126,7 @@ fn conclude(state: ScanState, settings: &FeedSettings) -> FeedReport {
         .collect();
     FeedReport {
         unmatched_ecosystems,
+        fleet_names: names.pairs,
         ..state.report
     }
 }
@@ -163,6 +178,7 @@ fn scan_step(
     settings: &FeedSettings,
     limits: &FeedLimits,
     stop: &StopProbe,
+    names: &FleetNames,
     mut state: ScanState,
 ) -> Result<ScanState, FeedError> {
     if state.done {
@@ -174,7 +190,7 @@ fn scan_step(
             None => read_magic(input)?,
         };
         if magic == LOCAL_SIGNATURE {
-            scan_entry(input, settings, limits, state)
+            scan_entry(input, settings, limits, names, state)
         } else if [CENTRAL_SIGNATURE, EOCD_SIGNATURE, ZIP64_EOCD_SIGNATURE].contains(&magic) {
             state.done = true;
             Ok(state)
@@ -357,7 +373,13 @@ fn read_content(input: &mut FeedStream, header: &LocalHeader, name: &str, limits
 }
 
 
-fn scan_entry(input: &mut FeedStream, settings: &FeedSettings, limits: &FeedLimits, mut state: ScanState) -> Result<ScanState, FeedError> {
+fn scan_entry(
+    input: &mut FeedStream,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    names: &FleetNames,
+    mut state: ScanState,
+) -> Result<ScanState, FeedError> {
     (state.entries < limits.max_entries).then_some(()).ok_or(FeedError::TooManyEntries {
         count: state.entries as u64 + 1,
         max: limits.max_entries,
@@ -396,7 +418,10 @@ fn scan_entry(input: &mut FeedStream, settings: &FeedSettings, limits: &FeedLimi
             .for_each(|record| note_matched(&mut state.matched, &settings.ecosystems, record));
         match parsed {
             Some(record) => match restrict_to_ecosystems(record, &settings.ecosystems) {
-                Some(selected) => keep_licensed(settings, limits, &mut state, selected, size)?,
+                Some(selected) => match restrict_to_fleet(selected, names) {
+                    Some(run) => keep_licensed(settings, limits, &mut state, run, size)?,
+                    None => state.report.dropped_by_fleet += 1,
+                },
                 None => state.report.dropped_by_ecosystem += 1,
             },
             None => {

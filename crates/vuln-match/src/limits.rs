@@ -35,7 +35,7 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 1_000_000;
 pub const MAX_ENTRY_BYTES: u64 = MAX_RECORD_BYTES as u64;
 
 
-pub const MAX_TOTAL_BYTES: u64 = 335_544_320;
+pub const MAX_TOTAL_BYTES: u64 = 268_435_456;
 
 
 /// Inflated bytes of every entry of one archive, retained or not: one entry at a time is alive, so this bounds time, not memory.
@@ -72,6 +72,18 @@ pub const WORST_ITEM_FIXED_BYTES: u64 = 144;
 
 /// Worst fixed bytes of one record: the `OsvRecord` struct, its id and its vector headers, slots included.
 pub const WORST_RECORD_FIXED_BYTES: u64 = 512;
+
+
+/// Distinct `(ecosystem, package name)` pairs one round's fleet may hold; past it the round loads nothing and says so.
+pub const MAX_FLEET_NAMES: usize = 100_000;
+
+
+/// Worst bytes of one pair in one set: two 128-byte strings (24-byte header, 4-byte slot header, 15 rounding each) and the tree slot of the tuple.
+pub const WORST_PAIR_BYTES: u64 = 416;
+
+
+/// Sets of pairs alive at the peak: the loaded one and the round's, each in two indexes (exact and bare family).
+pub const FLEET_SETS_ALIVE: u64 = 4;
 
 
 /// Record sets alive at the peak of a reload: the loaded one and the one being built.

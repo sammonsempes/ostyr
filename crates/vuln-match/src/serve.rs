@@ -208,20 +208,30 @@ pub fn boxed_reload_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
 
 
 /// One round: a store that cannot be reached runs nothing and is retried after the pause.
-pub async fn one_round(pg: &PgSettings, scope: &TenantScope, inputs: &Inputs<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
+pub async fn one_round(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    inputs: &Inputs<'_>,
+    previous: Loaded,
+    now_micros: u64,
+    stop: &Receiver<bool>,
+) -> (RoundReport, Loaded) {
     match connect(pg).await {
         Ok(client) => {
             let exec = pg_executor(&client, SCAN_DEADLINE);
             let rebuild_exec = pg_executor(&client, MIGRATION_DEADLINE);
-            scan_round(&exec, &rebuild_exec, scope, inputs, now_micros, stop).await
+            scan_round(&exec, &rebuild_exec, scope, inputs, previous, now_micros, stop).await
         }
         Err(_unreachable) => {
             warn!("the findings store is unreachable, retrying after the pause");
-            RoundReport {
-                skipped: true,
-                unhealthy: Some(STORE_UNREACHABLE),
-                ..RoundReport::default()
-            }
+            (
+                RoundReport {
+                    skipped: true,
+                    unhealthy: Some(STORE_UNREACHABLE),
+                    ..RoundReport::default()
+                },
+                previous,
+            )
         }
     }
 }
@@ -240,16 +250,15 @@ pub async fn serve_rounds(
     let watcher = stop.clone();
     for _round in (0..max_rounds.min(MAX_ROUNDS)).take_while(|_| !stopped(&watcher)) {
         let settings = current_config(engine);
-        let (fresh, degraded) = refresh(loaded, &settings, &watcher);
-        loaded = fresh;
+        let (fresh, degraded) = refresh(loaded, &settings);
         let pulse = || touch_after_asset(environment.heartbeat, (environment.now)());
         let inputs = Inputs {
             settings: &settings,
-            loaded: &loaded,
             read_source: environment.read_source,
             pulse: &pulse,
         };
-        let report = one_round(pg, scope, &inputs, (environment.now)(), stop).await;
+        let (report, kept) = one_round(pg, scope, &inputs, fresh, (environment.now)(), stop).await;
+        loaded = kept;
         log_round(&report, degraded);
         conclude_round(environment.heartbeat, &report, (environment.now)());
         let seconds = pause_seconds(environment.heartbeat, settings.round_seconds);

@@ -78,3 +78,11 @@ pub type FeedStream<'a> = std::io::BufReader<crate::model::Hashed<std::io::Take<
 
 /// An entry's inflated bytes, the compressed bytes it occupied and the record that followed its data descriptor, if it had one.
 pub type EntryContent = (Vec<u8>, u64, Option<[u8; crate::limits::MAGIC_BYTES]>);
+
+
+/// What an OSV load was built from: the archive path and the feed settings.
+pub type FeedKey = (std::path::PathBuf, crate::model::FeedSettings);
+
+
+/// Package name to the ecosystems it is held under.
+pub type NameIndex = BTreeMap<String, std::collections::BTreeSet<String>>;

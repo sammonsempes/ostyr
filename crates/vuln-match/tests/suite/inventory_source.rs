@@ -14,7 +14,6 @@ use tokio::sync::watch::channel;
 use tracing::Dispatch;
 use types::TestResult;
 use vuln_match::error::{SourceError, SourceSettingError};
-use vuln_match::feed::idle_probe;
 use vuln_match::model::Package;
 use vuln_match::service::{
     effective_source, gaps_text, load_settings, log_round, note_gap, refresh, scan_round, settings_state, source_path, validate_max_age, Inputs,
@@ -88,7 +87,7 @@ fn clickhouse_settings(dir: &Path) -> Result<(Site, ServiceSettings), Box<dyn st
 
 
 fn loaded_of(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let (loaded, degraded) = refresh(Loaded::default(), settings, &idle_probe());
+    let (loaded, degraded) = refresh(Loaded::default(), settings);
     assert_eq!(degraded, 0);
     Ok(loaded)
 }
@@ -180,14 +179,13 @@ async fn round_with(
     let loaded = loaded_of(settings)?;
     let inputs = Inputs {
         settings,
-        loaded: &loaded,
         read_source: reader,
         pulse: &|| (),
     };
     let (sender, stop) = channel(false);
     sender.send_replace(stopped_first);
     let exec = executor(store);
-    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, now, &stop).await;
+    let (report, _kept) = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, loaded, now, &stop).await;
     let text = text_or_empty(&key.with_extension("calls"))?;
     seen.calls.lock().map_err(|_poisoned| "poisoned")?.extend(calls_of(&key, &text)?);
     Ok(report)

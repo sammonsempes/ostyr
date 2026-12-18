@@ -1,7 +1,7 @@
 //! Data model: OSV records, inventory packages and match results.
 
 use crate::limits::MAGIC_BYTES;
-use crate::types::UnmatchedCounts;
+use crate::types::{NameIndex, UnmatchedCounts};
 use rpm_version::Evr;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +213,15 @@ pub struct FeedSettings {
 }
 
 
+/// The `(ecosystem, package name)` pairs a fleet runs, as package name to ecosystems: `exact` as inventoried, `bare` with the family of the ecosystem, for entries without a release.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FleetNames {
+    pub exact: NameIndex,
+    pub bare: NameIndex,
+    pub pairs: usize,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedLimits {
     pub max_archive_bytes: u64,
@@ -251,6 +260,8 @@ pub struct FeedReport {
     pub bad_entry_names: Vec<String>,
     pub dropped_by_licence: usize,
     pub dropped_by_ecosystem: usize,
+    pub dropped_by_fleet: usize,
+    pub fleet_names: usize,
     pub retained_items: u64,
     pub unmatched_ecosystems: Vec<String>,
 }
