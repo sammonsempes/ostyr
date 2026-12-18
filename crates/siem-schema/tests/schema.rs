@@ -13,6 +13,9 @@ const HOSTILE_BYTES: usize = 10_000;
 const COMMAND_COLUMN_COUNT: usize = 5;
 
 
+const SOFTWARE_COLUMN_COUNT: usize = 14;
+
+
 const MAX_ERROR_BYTES: usize = 200;
 
 
@@ -28,7 +31,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 79] = [
+const AGENT_FIELDS: [(&str, &str); 93] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -108,6 +111,20 @@ const AGENT_FIELDS: [(&str, &str); 79] = [
     ("agent.command.sequence", "UInt64"),
     ("agent.command.issued_at", "UInt64"),
     ("agent.command.reason", "LowCardinality(String)"),
+    ("ostyr.software.run_id", "UInt64"),
+    ("ostyr.software.source", "LowCardinality(String)"),
+    ("ostyr.software.count", "UInt64"),
+    ("ostyr.software.outcome", "LowCardinality(String)"),
+    ("ostyr.software.exit_code", "Int32"),
+    ("ostyr.software.truncated", "UInt64"),
+    ("ostyr.software.preamble_lines", "UInt64"),
+    ("ostyr.software.malformed_rows", "String"),
+    ("ostyr.software.skipped.malformed", "UInt64"),
+    ("ostyr.software.skipped.control_chars", "UInt64"),
+    ("ostyr.software.skipped.line_too_long", "UInt64"),
+    ("ostyr.software.skipped.duplicate", "UInt64"),
+    ("ostyr.software.skipped.unknown_version", "UInt64"),
+    ("ostyr.software.skipped.event_too_long", "UInt64"),
 ];
 
 
@@ -594,15 +611,31 @@ fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), Schem
 
 
 #[test]
-fn migration_from_the_74_field_list_adds_the_command_outcome_columns() -> Result<(), SchemaError> {
+fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_columns() -> Result<(), SchemaError> {
     let newer = default_columns();
-    let old: Vec<Column> = newer.iter().take(newer.len() - COMMAND_COLUMN_COUNT).cloned().collect();
-    assert_eq!(
-        render_migration("events", &old, &newer)?,
+    let old: Vec<Column> = newer
+        .iter()
+        .take(newer.len() - COMMAND_COLUMN_COUNT - SOFTWARE_COLUMN_COUNT)
+        .cloned()
+        .collect();
+    let migration = render_migration("events", &old, &newer)?;
+    assert!(migration.starts_with(
         "ALTER TABLE `events` ADD COLUMN `agent.command.kind` LowCardinality(String), ADD COLUMN `agent.command.key_class` LowCardinality(String), \
          ADD COLUMN `agent.command.sequence` UInt64, ADD COLUMN `agent.command.issued_at` UInt64, \
-         ADD COLUMN `agent.command.reason` LowCardinality(String)\n"
-    );
+         ADD COLUMN `agent.command.reason` LowCardinality(String), ADD COLUMN `ostyr.software.run_id` UInt64, "
+    ));
+    assert_eq!(migration.matches("ADD COLUMN").count(), COMMAND_COLUMN_COUNT + SOFTWARE_COLUMN_COUNT);
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_89_field_list_adds_only_the_software_columns() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(newer.len() - SOFTWARE_COLUMN_COUNT).cloned().collect();
+    let migration = render_migration("events", &old, &newer)?;
+    assert_eq!(migration.matches("ADD COLUMN").count(), SOFTWARE_COLUMN_COUNT);
+    assert!(migration.contains("ADD COLUMN `ostyr.software.skipped.event_too_long` UInt64") && !migration.contains("agent.command"));
     Ok(())
 }
 

@@ -39,6 +39,7 @@ pub mod serve;
 pub mod service;
 pub mod session;
 pub mod settings;
+pub mod software;
 pub mod split;
 pub mod stream;
 pub mod system;

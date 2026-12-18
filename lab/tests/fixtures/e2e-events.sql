@@ -128,7 +128,21 @@ CREATE TABLE IF NOT EXISTS ostyr.`events`
     `agent.command.key_class` LowCardinality(String),
     `agent.command.sequence` UInt64,
     `agent.command.issued_at` UInt64,
-    `agent.command.reason` LowCardinality(String)
+    `agent.command.reason` LowCardinality(String),
+    `ostyr.software.run_id` UInt64,
+    `ostyr.software.source` LowCardinality(String),
+    `ostyr.software.count` UInt64,
+    `ostyr.software.outcome` LowCardinality(String),
+    `ostyr.software.exit_code` Int32,
+    `ostyr.software.truncated` UInt64,
+    `ostyr.software.preamble_lines` UInt64,
+    `ostyr.software.malformed_rows` String,
+    `ostyr.software.skipped.malformed` UInt64,
+    `ostyr.software.skipped.control_chars` UInt64,
+    `ostyr.software.skipped.line_too_long` UInt64,
+    `ostyr.software.skipped.duplicate` UInt64,
+    `ostyr.software.skipped.unknown_version` UInt64,
+    `ostyr.software.skipped.event_too_long` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

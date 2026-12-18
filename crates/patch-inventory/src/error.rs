@@ -59,4 +59,12 @@ pub enum WingetError {
     FooterTooLarge,
     #[error("a winget footer counts {footer} rows but the table has {rows}")]
     FooterMismatch { footer: u32, rows: usize },
+    #[error("the winget list output holds no single table")]
+    NoTable,
+    #[error("the winget list output does not end with a row line break or holds a blank line")]
+    Unterminated,
+    #[error("the winget list output has more than {limit} rows")]
+    TooManyRows { limit: usize },
+    #[error("a winget list line is shorter than the Version column or has an empty Id")]
+    MalformedStructure,
 }

@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 129] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 143] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -140,6 +140,20 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 129] = [
     ("agent.command.sequence", ColumnType::UInt64),
     ("agent.command.issued_at", ColumnType::UInt64),
     ("agent.command.reason", ColumnType::LowCardinalityText),
+    ("ostyr.software.run_id", ColumnType::UInt64),
+    ("ostyr.software.source", ColumnType::LowCardinalityText),
+    ("ostyr.software.count", ColumnType::UInt64),
+    ("ostyr.software.outcome", ColumnType::LowCardinalityText),
+    ("ostyr.software.exit_code", ColumnType::Int32),
+    ("ostyr.software.truncated", ColumnType::UInt64),
+    ("ostyr.software.preamble_lines", ColumnType::UInt64),
+    ("ostyr.software.malformed_rows", ColumnType::Text),
+    ("ostyr.software.skipped.malformed", ColumnType::UInt64),
+    ("ostyr.software.skipped.control_chars", ColumnType::UInt64),
+    ("ostyr.software.skipped.line_too_long", ColumnType::UInt64),
+    ("ostyr.software.skipped.duplicate", ColumnType::UInt64),
+    ("ostyr.software.skipped.unknown_version", ColumnType::UInt64),
+    ("ostyr.software.skipped.event_too_long", ColumnType::UInt64),
 ];
 
 

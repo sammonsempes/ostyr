@@ -5,7 +5,7 @@ use crate::model::{ChannelState, PollEnv, PollTotals};
 use crate::room::{fits, pending_bytes, refused_bytes};
 use crate::settings::{channels_of, observation, Observed, Settings};
 use crate::winget_find::{FindError, Located};
-use crate::winget_round::spool_winget;
+use crate::winget_round::{spool_software, spool_winget};
 use agent_channel::spool::{append_locked, pause_between_lock_attempts};
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use std::collections::BTreeMap;
@@ -22,6 +22,7 @@ pub struct RoundState {
     pub winget: Option<WingetHooks>,
     pub winget_waited: Option<u64>,
     pub winget_blocked: bool,
+    pub software_blocked: bool,
 }
 
 
@@ -151,6 +152,9 @@ pub fn run_winget_step(env: &mut PollEnv<'_>, round: &mut RoundState, snapshot: 
         Some(hooks) if defender_due(round.winget_waited, snapshot.updates_interval_seconds) => {
             let step = spool_winget(env, &hooks, &mut round.winget_blocked)?;
             let ran = step != DefenderStep::NoRoom;
+            if ran {
+                spool_software(env, &hooks, &mut round.software_blocked)?;
+            }
             round.winget_waited = if ran {
                 Some(next_waited(round.winget_waited, true, snapshot.poll_interval_seconds))
             } else {

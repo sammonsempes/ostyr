@@ -27,6 +27,7 @@ mod session_common;
 #[path = "../session_support/types.rs"]
 mod session_support;
 mod settings;
+mod software;
 #[path = "../common/types.rs"]
 mod types;
 mod units;

@@ -1,5 +1,5 @@
 #[path = "../winget_support/types.rs"]
-mod support;
+pub mod support;
 
 
 use crate::types;
@@ -58,6 +58,12 @@ const LOCK_ATTEMPTS: u32 = 10;
 
 
 const TWO_UPDATES: usize = 2;
+
+
+const RUNS_PER_STEP: usize = 2;
+
+
+const TWO_STEPS_RUNS: usize = 4;
 
 
 const SOURCE_OPEN_EXIT: i32 = -1_978_335_157;
@@ -631,14 +637,14 @@ fn the_cadence_runs_when_due_waits_otherwise_and_stays_off_without_hooks() -> Te
     assert_eq!(round.winget_waited, Some(POLL));
     assert!(!run_winget_step(&mut env, &mut round, &settings)?);
     assert_eq!(round.winget_waited, Some(POLL + POLL));
-    assert_eq!(runs.get(), 1);
+    assert_eq!(runs.get(), RUNS_PER_STEP);
     round.winget_waited = Some(ONE_HOUR);
     assert!(run_winget_step(&mut env, &mut round, &settings)?);
-    assert_eq!(runs.get(), TWO_UPDATES);
+    assert_eq!(runs.get(), TWO_STEPS_RUNS);
     fs::write(&lab.spool, vec![b'x'; usize::try_from(MIN_SPOOL_BYTES)?])?;
     round.winget_waited = Some(ONE_HOUR);
     assert!(!run_winget_step(&mut env, &mut round, &settings)?);
     assert_eq!(round.winget_waited, Some(ONE_HOUR));
-    assert_eq!(runs.get(), TWO_UPDATES);
+    assert_eq!(runs.get(), TWO_STEPS_RUNS);
     Ok(())
 }
