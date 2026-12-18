@@ -2836,6 +2836,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forward-auth"
+version = "0.0.0"
+dependencies = [
+ "core-audit",
+ "core-config",
+ "percent-encoding",
+ "serde",
+ "serde-saphyr",
+ "serde_path_to_error",
+ "tempfile",
+ "waf",
+]
+
+[[package]]
 name = "fs-err"
 version = "3.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
