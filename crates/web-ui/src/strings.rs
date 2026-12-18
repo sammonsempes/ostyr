@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 567;
+pub const TEXT_COUNT: usize = 575;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -153,6 +153,14 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("error_comment_full", "The case holds the maximum number of comments."),
     ("nav_assets", "Assets"),
     ("title_assets", "Assets"),
+    ("nav_hosts", "Hosts"),
+    ("title_hosts", "Hosts"),
+    ("hosts_empty", "No asset."),
+    ("col_cpu", "CPU, 15 min"),
+    ("col_memory", "Memory in use"),
+    ("col_disk", "Root disk in use"),
+    ("hosts_not_seen", "not seen in 15 min"),
+    ("hosts_na", "n/a"),
     ("title_asset", "Asset"),
     ("assets_empty", "No asset."),
     ("assets_next", "Next assets"),
@@ -757,6 +765,14 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("error_comment_full", "Le dossier contient déjà le nombre maximal de commentaires."),
     ("nav_assets", "Actifs"),
     ("title_assets", "Actifs"),
+    ("nav_hosts", "Hôtes"),
+    ("title_hosts", "Hôtes"),
+    ("hosts_empty", "Aucun actif."),
+    ("col_cpu", "CPU, 15 min"),
+    ("col_memory", "Mémoire utilisée"),
+    ("col_disk", "Disque racine utilisé"),
+    ("hosts_not_seen", "pas vu depuis 15 min"),
+    ("hosts_na", "n/d"),
     ("title_asset", "Actif"),
     ("assets_empty", "Aucun actif."),
     ("assets_next", "Actifs suivants"),

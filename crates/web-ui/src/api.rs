@@ -1,11 +1,12 @@
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
-    Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
-    AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView, DesktopListWire,
-    DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView,
-    NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
-    PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView,
-    SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
+    Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
+    AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView,
+    DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
+    HostCell, HostRow, HostSeen, LookupView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView,
+    PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView,
+    SeriesReplyView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView,
+    StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -19,6 +20,7 @@ use serde_json::value::RawValue;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout_at, Instant};
 use unicode_bidi::{BidiInfo, Level};
@@ -582,6 +584,292 @@ pub async fn get_asset(client: &ApiClient, source: IpAddr, token: &SecretString,
     } else {
         Err(ApiFailure::NotFound)
     }
+}
+
+
+/// The CMDB id of an agent host is `name:agent:<agent id>`, and the agent id is the `host.id` label of its metrics.
+pub const HOST_ASSET_PREFIX: &str = "name:agent:";
+
+
+pub const HOST_LABEL: &str = "host.id";
+
+
+pub const HOST_ROOT_MOUNT: &str = "mountpoint=/";
+
+
+/// One deadline for every series read of one hosts page.
+pub const HOSTS_DEADLINE: Duration = Duration::from_secs(10);
+
+
+pub const HOSTS_WINDOW_SECONDS: u64 = 900;
+
+
+pub const HOSTS_CPU_STEP_SECONDS: u64 = 60;
+
+
+/// A 900 second window holds at most 16 buckets of 60 seconds; a longer reply is refused.
+pub const HOSTS_MAX_POINTS: usize = 16;
+
+
+pub const HOST_WORD_BUSY: &str = "busy";
+
+
+pub const HOST_WORD_UNAVAILABLE: &str = "unavailable";
+
+
+pub const HOST_WORD_BOUND: &str = "bound";
+
+
+pub const HOST_WORD_FORBIDDEN: &str = "forbidden";
+
+
+pub const HOST_WORD_TIMEOUT: &str = "timeout";
+
+
+pub const HOST_STOP_WORDS: [&str; 3] = [HOST_WORD_BUSY, HOST_WORD_FORBIDDEN, HOST_WORD_TIMEOUT];
+
+
+const PERCENT: f64 = 100.0;
+
+
+const RATIO_MAX: f64 = 1.0;
+
+
+const RATIO_MIN: f64 = 0.0;
+
+
+/// A series the hosts page reads: the metric, the bucket and whether it is the root filesystem only.
+pub struct SeriesRead {
+    pub metric: &'static str,
+    pub step: u64,
+    pub root_mount: bool,
+}
+
+
+pub const CPU_READ: SeriesRead = SeriesRead {
+    metric: "system.cpu.utilization",
+    step: HOSTS_CPU_STEP_SECONDS,
+    root_mount: false,
+};
+
+
+pub const MEMORY_LIMIT_READ: SeriesRead = SeriesRead {
+    metric: "system.memory.limit",
+    step: HOSTS_WINDOW_SECONDS,
+    root_mount: false,
+};
+
+
+pub const MEMORY_FREE_READ: SeriesRead = SeriesRead {
+    metric: "system.memory.available",
+    step: HOSTS_WINDOW_SECONDS,
+    root_mount: false,
+};
+
+
+pub const DISK_LIMIT_READ: SeriesRead = SeriesRead {
+    metric: "system.filesystem.limit",
+    step: HOSTS_WINDOW_SECONDS,
+    root_mount: true,
+};
+
+
+pub const DISK_FREE_READ: SeriesRead = SeriesRead {
+    metric: "system.filesystem.free",
+    step: HOSTS_WINDOW_SECONDS,
+    root_mount: true,
+};
+
+
+/// What one hosts page needs for every read: the client, the caller, the shared deadline and the end of the window (Unix seconds).
+pub struct HostsRun<'a> {
+    pub client: &'a ApiClient,
+    pub source: IpAddr,
+    pub token: &'a SecretString,
+    pub until: Instant,
+    pub to: u64,
+}
+
+
+pub enum SeriesOutcome {
+    Points(Vec<SeriesPointView>),
+    Failed(&'static str),
+}
+
+
+/// The agent id of an asset, only for the exact id form the agent writes into the CMDB.
+pub fn host_of_asset(id: &str) -> Option<&str> {
+    Some(id)
+        .filter(|found| valid_asset_id(found))
+        .and_then(|found| found.strip_prefix(HOST_ASSET_PREFIX))
+        .filter(|agent| !agent.is_empty())
+}
+
+
+pub fn series_path(read: &SeriesRead, host: &str, to: u64) -> String {
+    let mut query = Serializer::new(String::new());
+    query.append_pair("metric", read.metric);
+    query.append_pair("from", &to.saturating_sub(HOSTS_WINDOW_SECONDS).to_string());
+    query.append_pair("to", &to.to_string());
+    query.append_pair("step", &read.step.to_string());
+    query.append_pair("agg", "avg");
+    query.append_pair("label", &format!("{HOST_LABEL}={host}"));
+    if read.root_mount {
+        query.append_pair("label", HOST_ROOT_MOUNT);
+    }
+    format!("metrics/series?{}", query.finish())
+}
+
+
+/// At most `HOSTS_MAX_POINTS` buckets, and only those that start inside the window asked for.
+pub fn series_points(bytes: &[u8], lower: u64, to: u64) -> Result<Vec<SeriesPointView>, ApiFailure> {
+    let reply: SeriesReplyView = serde_json::from_slice(bytes)?;
+    if reply.points.len() > HOSTS_MAX_POINTS {
+        Err(ApiFailure::Malformed("points"))
+    } else {
+        Ok(reply.points.into_iter().filter(|point| (lower..=to).contains(&point.ts)).collect())
+    }
+}
+
+
+pub fn failure_word(failure: &ApiFailure) -> &'static str {
+    match failure {
+        ApiFailure::Throttled => HOST_WORD_BUSY,
+        ApiFailure::Forbidden => HOST_WORD_FORBIDDEN,
+        ApiFailure::TooLarge | ApiFailure::Malformed(_) | ApiFailure::Json { .. } => HOST_WORD_BOUND,
+        _ => HOST_WORD_UNAVAILABLE,
+    }
+}
+
+
+/// One series read: nothing is sent once a read has stopped the page or the deadline has passed.
+pub async fn read_series(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, read: &SeriesRead, host: &str) -> Result<SeriesOutcome, ApiFailure> {
+    let held = stopped.or_else(|| (Instant::now() >= run.until).then_some(HOST_WORD_TIMEOUT));
+    if let Some(word) = held {
+        *stopped = Some(word);
+        Ok(SeriesOutcome::Failed(word))
+    } else {
+        fetch_series(run, stopped, read, host).await
+    }
+}
+
+
+/// A `401` ends the session; any other failure is a word for the cells, and a busy, forbidden or late answer stops the remaining reads.
+pub async fn fetch_series(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    read: &SeriesRead,
+    host: &str,
+) -> Result<SeriesOutcome, ApiFailure> {
+    let path = series_path(read, host, run.to);
+    let lower = run.to.saturating_sub(HOSTS_WINDOW_SECONDS).saturating_sub(read.step);
+    match call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None).await {
+        Ok(bytes) => {
+            Ok(series_points(&bytes, lower, run.to).map_or_else(|failure| SeriesOutcome::Failed(failure_word(&failure)), SeriesOutcome::Points))
+        }
+        Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+        Err(failure) => {
+            let late = Instant::now() >= run.until;
+            let word = if late { HOST_WORD_TIMEOUT } else { failure_word(&failure) };
+            *stopped = Some(word).filter(|found| HOST_STOP_WORDS.contains(found)).or(*stopped);
+            Ok(SeriesOutcome::Failed(word))
+        }
+    }
+}
+
+
+pub fn newest_point(points: &[SeriesPointView]) -> Option<SeriesPointView> {
+    points.iter().copied().max_by_key(|point| point.ts)
+}
+
+
+/// A ratio of 0 to 1 as a whole percentage.
+pub fn percent_of(ratio: f64) -> u8 {
+    (ratio * PERCENT).round() as u8
+}
+
+
+/// The mean of the bucket averages, as a percentage; a mean outside 0 to 1 is not shown.
+pub fn cpu_cell(points: &[SeriesPointView]) -> HostCell {
+    let total: f64 = points.iter().map(|point| point.value).sum();
+    u32::try_from(points.len())
+        .ok()
+        .filter(|count| *count > 0)
+        .map(|count| total / f64::from(count))
+        .filter(|mean| (RATIO_MIN..=RATIO_MAX).contains(mean))
+        .map_or(HostCell::Missing, |mean| HostCell::Percent(percent_of(mean)))
+}
+
+
+/// The last-seen cell and the CPU cell of the one CPU read.
+pub fn cpu_cells(outcome: &SeriesOutcome) -> (HostSeen, HostCell) {
+    match outcome {
+        SeriesOutcome::Failed(word) => (HostSeen::Failed(word), HostCell::Failed(word)),
+        SeriesOutcome::Points(points) => (
+            newest_point(points).map_or(HostSeen::Silent, |point| HostSeen::At(point.ts)),
+            cpu_cell(points),
+        ),
+    }
+}
+
+
+/// Used share of a limit and a free value; a limit of zero or a free value outside 0 to the limit is not shown.
+pub fn used_cell(limit: f64, free: f64) -> HostCell {
+    if (RATIO_MIN..=limit).contains(&free) && limit > RATIO_MIN {
+        HostCell::Percent(percent_of((limit - free) / limit))
+    } else {
+        HostCell::Missing
+    }
+}
+
+
+/// The newest value of each series, so the limit and the free value come from the latest samples.
+pub fn pair_cell(limit: &SeriesOutcome, free: &SeriesOutcome) -> HostCell {
+    match (limit, free) {
+        (SeriesOutcome::Failed(word), _) | (_, SeriesOutcome::Failed(word)) => HostCell::Failed(word),
+        (SeriesOutcome::Points(limits), SeriesOutcome::Points(frees)) => newest_point(limits)
+            .zip(newest_point(frees))
+            .map_or(HostCell::Missing, |(max, left)| used_cell(max.value, left.value)),
+    }
+}
+
+
+/// An asset that is not an agent host makes no read and shows nothing; the five reads of a host run one after the other.
+pub async fn read_host(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, asset: &AssetSummaryView) -> Result<HostRow, ApiFailure> {
+    match host_of_asset(&asset.id) {
+        None => Ok(HostRow {
+            id: asset.id.clone(),
+            seen: HostSeen::Missing,
+            cpu: HostCell::Missing,
+            memory: HostCell::Missing,
+            disk: HostCell::Missing,
+        }),
+        Some(host) => {
+            let cpu = read_series(run, stopped, &CPU_READ, host).await?;
+            let memory_limit = read_series(run, stopped, &MEMORY_LIMIT_READ, host).await?;
+            let memory_free = read_series(run, stopped, &MEMORY_FREE_READ, host).await?;
+            let disk_limit = read_series(run, stopped, &DISK_LIMIT_READ, host).await?;
+            let disk_free = read_series(run, stopped, &DISK_FREE_READ, host).await?;
+            let (seen, cpu_percent) = cpu_cells(&cpu);
+            Ok(HostRow {
+                id: asset.id.clone(),
+                seen,
+                cpu: cpu_percent,
+                memory: pair_cell(&memory_limit, &memory_free),
+                disk: pair_cell(&disk_limit, &disk_free),
+            })
+        }
+    }
+}
+
+
+pub async fn read_hosts(run: &HostsRun<'_>, assets: &[AssetSummaryView]) -> Result<Vec<HostRow>, ApiFailure> {
+    let mut stopped: Option<&'static str> = None;
+    let mut rows = Vec::with_capacity(assets.len());
+    for asset in assets {
+        rows.push(read_host(run, &mut stopped, asset).await?);
+    }
+    Ok(rows)
 }
 
 

@@ -8,6 +8,8 @@ mod events_flows;
 mod forwarding_flows;
 #[path = "../support/group_flows.rs"]
 mod group_flows;
+#[path = "../support/host_flows.rs"]
+mod host_flows;
 #[path = "../support/link_flows.rs"]
 mod link_flows;
 #[path = "../support/observable_flows.rs"]
