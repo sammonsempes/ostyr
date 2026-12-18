@@ -11,5 +11,6 @@ pub mod types;
 pub mod validate;
 pub mod windows;
 pub mod winget;
+pub mod winget_list;
 pub mod wua_script;
 pub mod wua_wire;

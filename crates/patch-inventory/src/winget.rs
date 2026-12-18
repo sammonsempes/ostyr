@@ -228,17 +228,22 @@ pub fn widths_at(lines: &[&str], separator: usize, limits: &Limits) -> Result<Wi
 }
 
 
-pub fn column_widths(header: &str, dashes: usize, limits: &Limits) -> Result<Widths, WingetError> {
+pub fn header_starts(header: &str, limits: &Limits) -> Result<Vec<usize>, WingetError> {
     if header.len() > limits.max_line_bytes || !header.chars().all(is_header_character) {
         Err(WingetError::UnrecognisedLayout)?;
     }
     let characters: Vec<char> = header.chars().collect();
-    let starts: Vec<usize> = characters
+    Ok(characters
         .iter()
         .enumerate()
         .filter(|(index, character)| is_column_start(&characters, *index, **character))
         .map(|(index, _)| index)
-        .collect();
+        .collect())
+}
+
+
+pub fn column_widths(header: &str, dashes: usize, limits: &Limits) -> Result<Widths, WingetError> {
+    let starts = header_starts(header, limits)?;
     match starts.as_slice() {
         [_, id, version, available] if dashes >= *available => Ok(Widths {
             id: version - id,

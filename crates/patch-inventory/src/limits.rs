@@ -49,3 +49,11 @@ pub const SOURCE_OPEN_FAILED_EXIT: i32 = -1_978_335_157;
 
 
 pub const ROW_CELL_COUNT: usize = 3;
+
+
+/// The most rows one `winget list` table may hold.
+pub const MAX_WINGET_LIST_ROWS: usize = 1000;
+
+
+/// The malformed rows a list result names by index.
+pub const MAX_MALFORMED_NAMED: usize = 3;

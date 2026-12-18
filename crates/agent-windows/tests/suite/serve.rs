@@ -35,7 +35,7 @@ const OWNER_ONLY: u32 = 0o700;
 const OPEN_TO_ALL: u32 = 0o777;
 
 
-const DEFENDER_AND_WINGET_LINES: usize = 2;
+const DEFENDER_WINGET_SOFTWARE_LINES: usize = 3;
 
 
 const TWO_ROUNDS: u64 = 2;
@@ -248,9 +248,13 @@ fn the_round_cap_is_a_named_error_with_its_own_exit_code() -> TestResult {
     assert!(matches!(result, Err(ServeError::RoundCap)));
     assert_eq!(exit_code(result), ExitCode::from(EXIT_ROUND_CAP));
     let spooled = fs::read_to_string(&made.spool)?;
-    assert_eq!(spooled.lines().count(), DEFENDER_AND_WINGET_LINES, "{spooled}");
+    assert_eq!(spooled.lines().count(), DEFENDER_WINGET_SOFTWARE_LINES, "{spooled}");
     assert!(spooled.contains("defender_unavailable"), "{spooled}");
     assert!(spooled.contains("windowsapps_unreadable"), "{spooled}");
+    assert!(
+        spooled.contains("ostyr.updates.summary") && spooled.contains("ostyr.software.summary"),
+        "{spooled}"
+    );
     Ok(())
 }
 
@@ -280,7 +284,7 @@ fn an_interrupt_ends_the_rounds_cleanly() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path(), Some(GOOD))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
-    let interrupt: InterruptWait = Box::pin(spooled_lines_reach(made.spool.clone(), DEFENDER_AND_WINGET_LINES));
+    let interrupt: InterruptWait = Box::pin(spooled_lines_reach(made.spool.clone(), DEFENDER_WINGET_SOFTWARE_LINES));
     let guarded = async {
         tokio::time::timeout(
             HANG_GUARD,
@@ -304,7 +308,7 @@ fn an_interrupt_ends_the_rounds_cleanly() -> TestResult {
     let spooled = fs::read_to_string(&made.spool)?;
     assert_eq!(
         spooled.lines().count(),
-        DEFENDER_AND_WINGET_LINES,
+        DEFENDER_WINGET_SOFTWARE_LINES,
         "the round in flight finished its spool write: {spooled}"
     );
     Ok(())

@@ -128,7 +128,21 @@ CREATE TABLE IF NOT EXISTS `events`
     `agent.command.key_class` LowCardinality(String),
     `agent.command.sequence` UInt64,
     `agent.command.issued_at` UInt64,
-    `agent.command.reason` LowCardinality(String)
+    `agent.command.reason` LowCardinality(String),
+    `ostyr.software.run_id` UInt64,
+    `ostyr.software.source` LowCardinality(String),
+    `ostyr.software.count` UInt64,
+    `ostyr.software.outcome` LowCardinality(String),
+    `ostyr.software.exit_code` Int32,
+    `ostyr.software.truncated` UInt64,
+    `ostyr.software.preamble_lines` UInt64,
+    `ostyr.software.malformed_rows` String,
+    `ostyr.software.skipped.malformed` UInt64,
+    `ostyr.software.skipped.control_chars` UInt64,
+    `ostyr.software.skipped.line_too_long` UInt64,
+    `ostyr.software.skipped.duplicate` UInt64,
+    `ostyr.software.skipped.unknown_version` UInt64,
+    `ostyr.software.skipped.event_too_long` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
@@ -264,7 +278,21 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `agent.command.key_class` LowCardinality(String),
     ADD COLUMN IF NOT EXISTS `agent.command.sequence` UInt64,
     ADD COLUMN IF NOT EXISTS `agent.command.issued_at` UInt64,
-    ADD COLUMN IF NOT EXISTS `agent.command.reason` LowCardinality(String)
+    ADD COLUMN IF NOT EXISTS `agent.command.reason` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.software.run_id` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.source` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.software.count` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.outcome` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.software.exit_code` Int32,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.truncated` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.preamble_lines` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.malformed_rows` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.malformed` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.control_chars` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.line_too_long` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.duplicate` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.unknown_version` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.event_too_long` UInt64
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -395,7 +423,21 @@ SELECT
     throwIf(countIf(name = 'agent.command.key_class' AND type = 'LowCardinality(String)') != 1, 'events column agent.command.key_class is missing or not LowCardinality(String)'),
     throwIf(countIf(name = 'agent.command.sequence' AND type = 'UInt64') != 1, 'events column agent.command.sequence is missing or not UInt64'),
     throwIf(countIf(name = 'agent.command.issued_at' AND type = 'UInt64') != 1, 'events column agent.command.issued_at is missing or not UInt64'),
-    throwIf(countIf(name = 'agent.command.reason' AND type = 'LowCardinality(String)') != 1, 'events column agent.command.reason is missing or not LowCardinality(String)')
+    throwIf(countIf(name = 'agent.command.reason' AND type = 'LowCardinality(String)') != 1, 'events column agent.command.reason is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.software.run_id' AND type = 'UInt64') != 1, 'events column ostyr.software.run_id is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.source' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.software.source is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.software.count' AND type = 'UInt64') != 1, 'events column ostyr.software.count is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.outcome' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.software.outcome is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.software.exit_code' AND type = 'Int32') != 1, 'events column ostyr.software.exit_code is missing or not Int32'),
+    throwIf(countIf(name = 'ostyr.software.truncated' AND type = 'UInt64') != 1, 'events column ostyr.software.truncated is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.preamble_lines' AND type = 'UInt64') != 1, 'events column ostyr.software.preamble_lines is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.malformed_rows' AND type = 'String') != 1, 'events column ostyr.software.malformed_rows is missing or not String'),
+    throwIf(countIf(name = 'ostyr.software.skipped.malformed' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.malformed is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.skipped.control_chars' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.control_chars is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.skipped.line_too_long' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.line_too_long is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.skipped.duplicate' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.duplicate is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.skipped.unknown_version' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.unknown_version is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.software.skipped.event_too_long' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.event_too_long is missing or not UInt64')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`

@@ -39,6 +39,11 @@ pub type Pace = fn(u64) -> std::time::Duration;
 pub type InterruptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>>>>;
 
 
+/// One winget run as lines: the runner, the lookup result, the run id and the line limit.
+pub type LinesFn =
+    for<'a> fn(Runner<'a>, &Result<crate::winget_find::Located, crate::winget_find::FindError>, u64, usize) -> crate::winget::WingetLines;
+
+
 /// Lists a directory for the winget lookup: entries with their directory flag.
 pub type ListFn = fn(&std::path::Path) -> std::io::Result<Vec<crate::winget_find::Entry>>;
 

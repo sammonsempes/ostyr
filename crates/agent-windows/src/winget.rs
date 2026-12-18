@@ -1,6 +1,5 @@
 //! The winget update run: one fixed command as SYSTEM, its table parsed by `patch-inventory`, spooled as update lines and one summary line.
 
-use crate::error::RunError;
 use crate::model::{RunEnd, RunRequest};
 use crate::types::Runner;
 use crate::winget_find::{finding_name, FindError, Located};
@@ -121,6 +120,10 @@ pub fn error_name(error: &WingetError) -> &'static str {
         WingetError::LineBreakInTable => "line_break_in_table",
         WingetError::FooterTooLarge => "footer_too_large",
         WingetError::FooterMismatch { .. } => "footer_mismatch",
+        WingetError::NoTable => "no_table",
+        WingetError::Unterminated => "unterminated",
+        WingetError::TooManyRows { .. } => "too_many_rows",
+        WingetError::MalformedStructure => "malformed_structure",
     }
 }
 
@@ -263,37 +266,38 @@ pub fn parsed_lines(run_id: u64, line_limit: usize, output: &[u8], code: i32) ->
 }
 
 
-pub fn run_failure_lines(run_id: u64, error: &RunError) -> WingetLines {
-    let text = error.to_string();
-    warn!(error = %text, "winget run failed");
-    failure_lines(run_id, "spawn_failed", None)
+/// The run through the injected runner: the program, environment and limits are consts and the one directory found; the bytes and exit code, or the name of why none.
+pub fn capture(runner: Runner<'_>, located: &Result<Located, FindError>, args: &[String]) -> Result<(Vec<u8>, i32), &'static str> {
+    let found = located.as_ref().map_err(finding_name)?;
+    let pairs = winget_environment(&found.vclibs_dir);
+    let request = RunRequest {
+        program: &found.winget,
+        args,
+        max_bytes: default_limits().max_bytes,
+        deadline_seconds: WINGET_DEADLINE_SECONDS,
+        environment: Some(&pairs),
+        stop: None,
+    };
+    let mut output: Vec<u8> = Vec::new();
+    match runner(&request, &mut |chunk| output.extend_from_slice(chunk)) {
+        Ok(RunEnd::Done) => Ok((output, 0)),
+        Ok(RunEnd::Failed(Some(code))) => Ok((output, code)),
+        Ok(RunEnd::Failed(None)) => Err("no_exit_code"),
+        Ok(RunEnd::Capped) => Err("output_capped"),
+        Ok(RunEnd::Deadline) => Err("deadline"),
+        Err(error) => {
+            let text = error.to_string();
+            warn!(error = %text, "winget run failed");
+            Err("spawn_failed")
+        }
+    }
 }
 
 
-/// One run through the injected runner: the program, arguments and environment are consts and the one directory found.
+/// The update run: `winget upgrade`, one line per update and one summary.
 pub fn winget_lines(runner: Runner<'_>, located: &Result<Located, FindError>, run_id: u64, line_limit: usize) -> WingetLines {
-    match located {
-        Err(error) => failure_lines(run_id, finding_name(error), None),
-        Ok(found) => {
-            let args = winget_arguments();
-            let pairs = winget_environment(&found.vclibs_dir);
-            let request = RunRequest {
-                program: &found.winget,
-                args: &args,
-                max_bytes: default_limits().max_bytes,
-                deadline_seconds: WINGET_DEADLINE_SECONDS,
-                environment: Some(&pairs),
-                stop: None,
-            };
-            let mut output: Vec<u8> = Vec::new();
-            match runner(&request, &mut |chunk| output.extend_from_slice(chunk)) {
-                Ok(RunEnd::Done) => parsed_lines(run_id, line_limit, &output, 0),
-                Ok(RunEnd::Failed(Some(code))) => parsed_lines(run_id, line_limit, &output, code),
-                Ok(RunEnd::Failed(None)) => failure_lines(run_id, "no_exit_code", None),
-                Ok(RunEnd::Capped) => failure_lines(run_id, "output_capped", None),
-                Ok(RunEnd::Deadline) => failure_lines(run_id, "deadline", None),
-                Err(error) => run_failure_lines(run_id, &error),
-            }
-        }
+    match capture(runner, located, &winget_arguments()) {
+        Ok((output, code)) => parsed_lines(run_id, line_limit, &output, code),
+        Err(name) => failure_lines(run_id, name, None),
     }
 }

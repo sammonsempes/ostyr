@@ -74,3 +74,19 @@ pub fn is_winget_version(text: &str) -> bool {
         && text.chars().all(is_winget_token_character)
         && text.chars().any(|character| character.is_ascii_digit())
 }
+
+
+pub fn is_software_id_start(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '{'
+}
+
+
+pub fn is_software_id_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '+' | '~' | '{' | '}' | '(' | ')' | '-' | ' ')
+}
+
+
+/// An Id of the list table, a winget Id or an ARP key: it never reaches a command line.
+pub fn is_software_id(text: &str) -> bool {
+    text.len() <= MAX_WINGET_ID_BYTES && text.starts_with(is_software_id_start) && !text.ends_with(' ') && text.chars().all(is_software_id_character)
+}
