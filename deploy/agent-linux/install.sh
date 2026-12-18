@@ -69,6 +69,10 @@ readonly BINARY=/usr/local/bin/ostyr-agent-linux
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly PROC_DIR="$DEST/proc"
 readonly OPENSSL=/usr/bin/openssl
+readonly JOURNALCTL_PROGRAM=/usr/bin/journalctl
+readonly DPKG_QUERY_PROGRAM=/usr/bin/dpkg-query
+readonly APT_GET_PROGRAM=/usr/bin/apt-get
+readonly DNF_PROGRAM=/usr/bin/dnf
 readonly UNIT_NAME=ostyr-agent-linux.service
 readonly LAB_UNIT_NAME=ostyr-linux-agent.service
 readonly CONFIG_DIR=/etc/ostyr
@@ -343,6 +347,28 @@ executed_file: $STATE_DIR/executed
 YAML
 }
 
+is_runnable() {
+    [ -f "$DEST$1" ] && [ -x "$DEST$1" ]
+}
+
+SOURCE_JOURNAL=false
+SOURCE_PACKAGES=false
+SOURCE_UPDATES=none
+
+measure_sources() {
+    if is_runnable "$JOURNALCTL_PROGRAM"; then SOURCE_JOURNAL=true; fi
+    if is_runnable "$DPKG_QUERY_PROGRAM"; then SOURCE_PACKAGES=true; fi
+    if is_runnable "$APT_GET_PROGRAM"; then
+        SOURCE_UPDATES=apt
+    elif is_runnable "$DNF_PROGRAM"; then
+        SOURCE_UPDATES=dnf
+    fi
+}
+
+sources_word() {
+    if [ "$1" = true ]; then echo on; else echo off; fi
+}
+
 render_linux_yaml() {
     cat <<YAML
 agent_file: /etc/ostyr/agent.yaml
@@ -351,6 +377,12 @@ cursor_file: $STATE_DIR/source/cursor
 audit_file: $STATE_DIR/linux-audit.log
 exec_probe:
   enabled: true
+journal:
+  enabled: $SOURCE_JOURNAL
+packages:
+  enabled: $SOURCE_PACKAGES
+updates:
+  manager: $SOURCE_UPDATES
 sensor:
   window_seconds: 240
   interval_seconds: 30
@@ -854,7 +886,9 @@ if [ -n "$BUNDLE_ARG" ]; then
     else
         printf 'keys: []\n' >"$BUNDLE_COPY/render/$KEYS_NAME"
     fi
+    measure_sources
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
+    echo "sources: journal=$(sources_word "$SOURCE_JOURNAL") packages=$(sources_word "$SOURCE_PACKAGES") updates=$SOURCE_UPDATES"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
     if service_managed && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
         stop_if_allowed
