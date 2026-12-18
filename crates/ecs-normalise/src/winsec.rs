@@ -325,7 +325,7 @@ fn build(raw: &RawEvent, kind: &WinKind, time: OffsetDateTime) -> EcsEvent {
             kind: Some("event".to_string()),
             code: Some(raw.event_id.to_string()),
             category: kind.categories.iter().map(|category| (*category).to_string()).collect(),
-            types: vec![kind.kind_type.to_string()],
+            types: kind.categories.iter().map(|_| kind.kind_type.to_string()).collect(),
             action: Some(kind.action.to_string()),
             outcome: outcome.map(String::from),
             dataset: Some(WINSEC_DATASET.to_string()),
