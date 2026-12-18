@@ -146,7 +146,6 @@ async fn a_stop_during_pass_b_ends_the_read_before_the_next_device() -> TestResu
     assert!(ENTERED.set(entered_tx).is_ok() && GATE.set(release_tx).is_ok());
     let inputs = Inputs {
         settings: &settings,
-        loaded: &loaded,
         read_source: held_reader,
         pulse: &|| (),
     };
@@ -154,7 +153,7 @@ async fn a_stop_during_pass_b_ends_the_read_before_the_next_device() -> TestResu
     let exec = executor(&store);
     let (sender, stop) = channel(false);
     let scope = tenant_scope(TENANT)?;
-    let round = scan_round(&exec, &exec, &scope, &inputs, NOW, &stop);
+    let round = scan_round(&exec, &exec, &scope, &inputs, loaded, NOW, &stop);
     let driver = async {
         let reached = tokio::task::spawn_blocking(move || (entered_rx.recv_timeout(HANG_GUARD).is_ok(), entered_rx)).await;
         let (inside, entered_back) = reached.map_err(|_joined| "join")?;
@@ -163,7 +162,7 @@ async fn a_stop_during_pass_b_ends_the_read_before_the_next_device() -> TestResu
         assert!(GATE.get().is_some_and(|gate| gate.send(true).is_ok()));
         Ok::<_, Box<dyn std::error::Error>>(entered_back)
     };
-    let (report, entered_back) = tokio::join!(round, driver);
+    let ((report, _kept), entered_back) = tokio::join!(round, driver);
     assert_eq!(entered_back?.try_iter().count(), 0, "a second pass B call was made");
     assert!(report.stopped && report.skipped);
     assert_eq!((report.unhealthy, report.scanned, report.findings, report.failed_assets), (None, 0, 0, 0));
@@ -181,7 +180,6 @@ async fn a_panicking_reader_is_a_counted_skip_with_a_fixed_line() -> TestResult 
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
     let inputs = Inputs {
         settings: &settings,
-        loaded: &loaded,
         read_source: panicking_reader,
         pulse: &|| (),
     };
@@ -193,7 +191,7 @@ async fn a_panicking_reader_is_a_counted_skip_with_a_fixed_line() -> TestResult 
     let (_sender, stop) = channel(false);
     let report = {
         let _guard = tracing::dispatcher::set_default(&dispatch);
-        scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, NOW, &stop).await
+        scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, loaded, NOW, &stop).await.0
     };
     assert!(report.skipped && !report.stopped);
     assert_eq!(report.unhealthy, Some(vuln_match::heartbeat::INVENTORY_UNREADABLE));

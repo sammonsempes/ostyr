@@ -10,6 +10,9 @@ mod epss;
 #[path = "../common/fake_store.rs"]
 mod fake_store;
 mod feed;
+#[path = "../common/fleet.rs"]
+mod fleet;
+mod fleet_filter;
 mod heartbeat;
 mod indicator;
 mod inventory;

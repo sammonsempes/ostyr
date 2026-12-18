@@ -70,3 +70,19 @@ pub type InventoryRead = fn(std::path::PathBuf, String, i64, i64, StopProbe) -> 
 
 /// Called after each asset the store accepted: touches the heartbeat when one is due.
 pub type Pulse<'a> = dyn Fn() + 'a;
+
+
+/// The archive as a stream: capped, hashed as it is delivered, buffered.
+pub type FeedStream<'a> = std::io::BufReader<crate::model::Hashed<std::io::Take<&'a mut dyn std::io::Read>>>;
+
+
+/// An entry's inflated bytes, the compressed bytes it occupied and the record that followed its data descriptor, if it had one.
+pub type EntryContent = (Vec<u8>, u64, Option<[u8; crate::limits::MAGIC_BYTES]>);
+
+
+/// What an OSV load was built from: the archive path and the feed settings.
+pub type FeedKey = (std::path::PathBuf, crate::model::FeedSettings);
+
+
+/// Package name to the ecosystems it is held under.
+pub type NameIndex = BTreeMap<String, std::collections::BTreeSet<String>>;

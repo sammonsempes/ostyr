@@ -179,14 +179,13 @@ async fn round_with(
     let loaded = loaded_of(settings)?;
     let inputs = Inputs {
         settings,
-        loaded: &loaded,
         read_source: reader,
         pulse: &|| (),
     };
     let (sender, stop) = channel(false);
     sender.send_replace(stopped_first);
     let exec = executor(store);
-    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, now, &stop).await;
+    let (report, _kept) = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, loaded, now, &stop).await;
     let text = text_or_empty(&key.with_extension("calls"))?;
     seen.calls.lock().map_err(|_poisoned| "poisoned")?.extend(calls_of(&key, &text)?);
     Ok(report)

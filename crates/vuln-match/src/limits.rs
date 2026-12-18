@@ -1,6 +1,6 @@
 //! Every cap of the crate.
 
-pub const MAX_RECORD_BYTES: usize = 1_048_576;
+pub const MAX_RECORD_BYTES: usize = 8_388_608;
 
 
 pub const MAX_RECORDS: usize = 100_000;
@@ -24,23 +24,25 @@ pub const MAX_VERSION_BYTES: usize = 256;
 pub const MAX_EOL_ENTRIES: usize = 10_000;
 
 
-pub const MAX_ARCHIVE_BYTES: u64 = 134_217_728;
+/// Ubuntu's real archive is 970 MB; read as a stream, so it costs time and no memory.
+pub const MAX_ARCHIVE_BYTES: u64 = 2_147_483_648;
 
 
-pub const MAX_ARCHIVE_ENTRIES: usize = MAX_RECORDS;
+/// Entries walked in one archive, retained or not: bounds time only.
+pub const MAX_ARCHIVE_ENTRIES: usize = 1_000_000;
 
 
 pub const MAX_ENTRY_BYTES: u64 = MAX_RECORD_BYTES as u64;
 
 
-pub const MAX_TOTAL_BYTES: u64 = 335_544_320;
+pub const MAX_TOTAL_BYTES: u64 = 268_435_456;
 
 
 /// Inflated bytes of every entry of one archive, retained or not: one entry at a time is alive, so this bounds time, not memory.
-pub const MAX_INFLATED_BYTES: u64 = 1_073_741_824;
+pub const MAX_INFLATED_BYTES: u64 = 17_179_869_184;
 
 
-/// Transient of one entry as a multiple of the entry cap: the inflated buffer moves into the text (`from_utf8`), so it is one copy plus the parsed record; measured about 15.4 MiB for one worst 1 MiB entry.
+/// Transient of one entry as a multiple of the entry cap: one copy of the text plus the parsed record; measured 15.3 times for one worst 8 MiB entry.
 pub const ENTRY_TRANSIENT_FACTOR: u64 = 16;
 
 
@@ -53,10 +55,14 @@ pub const RATIO_FLOOR_BYTES: u64 = 65_536;
 pub const MAX_LOGGED_NAME_CHARS: usize = 128;
 
 
+/// Names of unparsable entries a load keeps for its one log line after the digest matched.
+pub const MAX_REPORTED_BAD_ENTRIES: usize = 10;
+
+
 pub const MAX_RETAINED_ITEMS: u64 = 4_100_000;
 
 
-/// Memory budget of one feed load while the previous record set is alive, the archive buffer included.
+/// Memory budget of one feed load while the previous record set is alive; the archive is streamed, so it has no term.
 pub const MAX_FEED_MEMORY_BYTES: u64 = 2_147_483_648;
 
 
@@ -66,6 +72,18 @@ pub const WORST_ITEM_FIXED_BYTES: u64 = 144;
 
 /// Worst fixed bytes of one record: the `OsvRecord` struct, its id and its vector headers, slots included.
 pub const WORST_RECORD_FIXED_BYTES: u64 = 512;
+
+
+/// Distinct `(ecosystem, package name)` pairs one round's fleet may hold; past it the round loads nothing and says so.
+pub const MAX_FLEET_NAMES: usize = 100_000;
+
+
+/// Worst bytes of one pair in one set: two 128-byte strings (24-byte header, 4-byte slot header, 15 rounding each) and the tree slot of the tuple.
+pub const WORST_PAIR_BYTES: u64 = 416;
+
+
+/// Sets of pairs alive at the peak: the loaded one and the round's, each in two indexes (exact and bare family).
+pub const FLEET_SETS_ALIVE: u64 = 4;
 
 
 /// Record sets alive at the peak of a reload: the loaded one and the one being built.

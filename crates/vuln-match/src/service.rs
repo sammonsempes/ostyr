@@ -3,21 +3,22 @@
 use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
 use crate::error::{EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
-use crate::feed::{default_limits, load_feed_reader};
+use crate::feed::{default_limits, load_feed_stream};
+use crate::fleet::{add_packages, has_uncovered_package, is_covered};
 use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
-use crate::inventory::{list_inventory, read_inventory};
+use crate::inventory::{list_inventory, read_inventory, Listing};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
-    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_LOGGED_NAME_CHARS, MAX_OPEN_FINDINGS_PER_TENANT,
-    MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
+    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES, MAX_LOGGED_NAME_CHARS,
+    MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
 };
 use crate::matcher::match_inventory;
-use crate::model::{AssetFinding, Criticality, FeedSettings, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding};
+use crate::model::{AssetFinding, Criticality, FeedSettings, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding};
 use crate::scoring::{cap_aliases_counted, score_findings};
 use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
 use crate::text::bounded_text;
-use crate::types::{FindingKey, GapCounts, InventoryRead, Pulse};
+use crate::types::{FeedKey, FindingKey, GapCounts, InventoryRead, Pulse, StopProbe};
 use crate::version::{ecosystem_base, family_of};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
@@ -33,7 +34,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::sync::watch::Receiver;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 
 pub const MIN_ROUND_SECONDS: u64 = 10;
@@ -69,6 +70,10 @@ pub const MICROS_PER_SECOND: u64 = 1_000_000;
 
 /// The device gap reason of a device whose release the loaded feed selection leaves out.
 pub const RELEASE_NOT_IN_FEED: &str = "release_not_in_feed";
+
+
+/// The device gap reason of a device that runs a package the loaded records were not built for.
+pub const PACKAGE_NOT_IN_FEED: &str = "package_not_in_feed";
 
 
 /// Where a round reads the inventories: a directory of `<asset>.json` files, or the tenant's package events in ClickHouse through a reader settings file.
@@ -132,10 +137,13 @@ pub struct ServiceSettings {
 
 
 /// The last good copy of each feed; a missing one stops the matching, so an absent feed never reads as "no findings".
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Loaded {
     pub records: Option<Vec<OsvRecord>>,
     pub selection: Vec<String>,
+    pub names: FleetNames,
+    pub built_from: Option<FeedKey>,
+    pub osv_failed: bool,
     pub kev: Option<KevCatalogue>,
     pub epss: Option<EpssScores>,
 }
@@ -161,6 +169,8 @@ pub struct RoundReport {
     pub anonymous: u64,
     pub gaps: GapCounts,
     pub unhealthy: Option<&'static str>,
+    pub osv_failed: usize,
+    pub fleet_over_cap: bool,
 }
 
 
@@ -177,15 +187,15 @@ pub struct Store<'a, 'b, 'c> {
 pub struct Feeds<'a> {
     pub records: &'a [OsvRecord],
     pub selection: &'a [String],
+    pub names: &'a FleetNames,
     pub kev: &'a KevCatalogue,
     pub epss: &'a EpssScores,
 }
 
 
-/// What one round reads: the settings snapshot, the feeds and the ClickHouse reader.
+/// What one round reads: the settings snapshot and the ClickHouse reader.
 pub struct Inputs<'a> {
     pub settings: &'a ServiceSettings,
-    pub loaded: &'a Loaded,
     pub read_source: InventoryRead,
     pub pulse: &'a Pulse<'a>,
 }
@@ -385,17 +395,28 @@ pub fn open_feed(path: &Path) -> Result<std::fs::File, LoadError> {
 }
 
 
-pub fn load_osv(settings: &ServiceSettings) -> Result<Vec<OsvRecord>, LoadError> {
-    let report = load_feed_reader(open_feed(&settings.osv_archive)?, &settings.feed, &default_limits())?;
+/// True when the archive gave nothing usable: no record at all, or the fleet's records were all refused by licence.
+pub fn nothing_usable(kept: usize, dropped_by_licence: usize, dropped_by_fleet: usize) -> bool {
+    kept == 0 && (dropped_by_licence > 0 || dropped_by_fleet == 0)
+}
+
+
+pub fn load_osv(settings: &ServiceSettings, stop: &StopProbe, names: &FleetNames) -> Result<Vec<OsvRecord>, LoadError> {
+    let mut archive = open_feed(&settings.osv_archive)?;
+    let report = load_feed_stream(&mut archive, &settings.feed, &default_limits(), stop, names)?;
     let (kept, bad_entries, dropped_by_licence) = (report.records.len(), report.bad_entries, report.dropped_by_licence);
-    let (dropped_by_ecosystem, retained_items) = (report.dropped_by_ecosystem, report.retained_items);
-    info!(kept, bad_entries, dropped_by_licence, "OSV archive read");
-    info!(dropped_by_ecosystem, retained_items, "OSV archive selection");
+    let (dropped_by_ecosystem, dropped_by_fleet) = (report.dropped_by_ecosystem, report.dropped_by_fleet);
+    let (fleet_names, retained_items) = (report.fleet_names, report.retained_items);
+    let counts = format!(
+        "kept={kept} bad_entries={bad_entries} dropped_by_licence={dropped_by_licence} dropped_by_ecosystem={dropped_by_ecosystem} \
+         dropped_by_fleet={dropped_by_fleet} fleet_names={fleet_names} retained_items={retained_items}"
+    );
+    info!(%counts, "OSV archive read");
     report
         .unmatched_ecosystems
         .iter()
         .for_each(|ecosystem| warn!(%ecosystem, "selected ecosystem matches no archive entry"));
-    if kept == 0 {
+    if nothing_usable(kept, dropped_by_licence, dropped_by_fleet) {
         Err(LoadError::Empty { feed: "osv" })
     } else {
         Ok(report.records.into_iter().map(|loaded| loaded.record).collect())
@@ -439,25 +460,51 @@ pub fn keep<Item>(feed: &'static str, loaded: Result<Item, LoadError>, previous:
 }
 
 
-/// Loads the three feeds; answers the sets in force and how many feeds failed (the round is degraded when above 0).
-pub fn refresh(previous: Loaded, settings: &ServiceSettings) -> (Loaded, usize) {
-    let (records, osv_failed) = keep("osv", load_osv(settings), previous.records);
-    let selection = if osv_failed == 0 {
-        settings.feed.ecosystems.clone()
+/// What the loaded records are built from when `settings` loads them.
+pub fn feed_key(settings: &ServiceSettings) -> FeedKey {
+    (settings.osv_archive.clone(), settings.feed.clone())
+}
+
+
+/// True when the records must be read again: never loaded, the last load failed, the archive or the feed settings changed, or the fleet runs a pair they lack.
+pub fn needs_reload(loaded: &Loaded, key: &FeedKey, fleet: &FleetNames) -> bool {
+    loaded.osv_failed || loaded.built_from.as_ref() != Some(key) || !is_covered(fleet, &loaded.names)
+}
+
+
+/// Loads the OSV archive for the fleet's pairs; the previous records, names and key stay when the load fails. Answers the sets in force and whether the load failed.
+pub fn reload_osv(previous: Loaded, settings: &ServiceSettings, stop: &StopProbe, fleet: &FleetNames) -> (Loaded, usize) {
+    let (records, failed) = keep("osv", load_osv(settings, stop, fleet), previous.records);
+    if failed == 0 {
+        (
+            Loaded {
+                records,
+                selection: settings.feed.ecosystems.clone(),
+                names: fleet.clone(),
+                built_from: Some(feed_key(settings)),
+                osv_failed: false,
+                ..previous
+            },
+            failed,
+        )
     } else {
-        previous.selection
-    };
+        (
+            Loaded {
+                records,
+                osv_failed: true,
+                ..previous
+            },
+            failed,
+        )
+    }
+}
+
+
+/// Loads the KEV catalogue and the EPSS file; the OSV archive is loaded by the round, which knows the fleet. Answers the sets in force and how many feeds failed.
+pub fn refresh(previous: Loaded, settings: &ServiceSettings) -> (Loaded, usize) {
     let (kev, kev_failed) = keep("kev", load_kev(settings), previous.kev);
     let (epss, epss_failed) = keep("epss", load_epss(settings), previous.epss);
-    (
-        Loaded {
-            records,
-            selection,
-            kev,
-            epss,
-        },
-        osv_failed + kev_failed + epss_failed,
-    )
+    (Loaded { kev, epss, ..previous }, kev_failed + epss_failed)
 }
 
 
@@ -667,7 +714,7 @@ pub async fn scan_packages(
 }
 
 
-/// Stores one asset's inventory unless one of its releases is outside the loaded selection, which is a named gap and leaves its findings as they are.
+/// Stores one asset's inventory unless one of its releases is outside the loaded selection or one of its packages outside the loaded names: a named gap that leaves its findings as they are.
 pub async fn scan_in_selection(
     store: &Store<'_, '_, '_>,
     asset: &str,
@@ -678,6 +725,8 @@ pub async fn scan_in_selection(
 ) {
     if release_outside_selection(feeds.selection, packages) {
         note_gap(&mut report.gaps, RELEASE_NOT_IN_FEED, asset);
+    } else if has_uncovered_package(feeds.names, packages) {
+        note_gap(&mut report.gaps, PACKAGE_NOT_IN_FEED, asset);
     } else {
         scan_packages(store, asset, packages, feeds, now_micros, report).await;
     }
@@ -703,35 +752,27 @@ pub fn skipped_report(class: &'static str) -> RoundReport {
 }
 
 
-/// One round over the inventory directory; an asset whose file is missing or refused is not scanned, so its findings stay as they are.
-pub async fn scan_directory(store: &Store<'_, '_, '_>, dir: &Path, feeds: &Feeds<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
-    match list_inventory(dir) {
-        Ok(listing) => {
-            let mut report = RoundReport {
-                refused_files: listing.refused,
-                left_out: listing.left_out as u64,
-                first_left_out: listing.first_left_out,
-                ..RoundReport::default()
-            };
-            let mut reached = 0;
-            for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
-                reached += 1;
-                match read_inventory(path) {
-                    Ok(packages) => scan_in_selection(store, asset, &packages, feeds, now_micros, &mut report).await,
-                    Err(error) => {
-                        report.refused_files += 1;
-                        warn!(asset, %error, "inventory file refused, the asset is not scanned");
-                    }
-                }
+/// One round over the inventory files listed; an asset whose file is missing or refused is not scanned, so its findings stay as they are.
+pub async fn scan_directory(store: &Store<'_, '_, '_>, listing: &Listing, feeds: &Feeds<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
+    let mut report = RoundReport {
+        refused_files: listing.refused,
+        left_out: listing.left_out as u64,
+        first_left_out: listing.first_left_out.clone(),
+        ..RoundReport::default()
+    };
+    let mut reached = 0;
+    for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
+        reached += 1;
+        match read_inventory(path) {
+            Ok(packages) => scan_in_selection(store, asset, &packages, feeds, now_micros, &mut report).await,
+            Err(error) => {
+                report.refused_files += 1;
+                warn!(asset, %error, "inventory file refused, the asset is not scanned");
             }
-            report.stopped = reached < listing.files.len();
-            report
-        }
-        Err(error) => {
-            warn!(%error, "the inventory directory cannot be listed, nothing is scanned");
-            skipped_report(INVENTORY_UNREADABLE)
         }
     }
+    report.stopped = reached < listing.files.len();
+    report
 }
 
 
@@ -760,62 +801,179 @@ pub async fn scan_devices(store: &Store<'_, '_, '_>, scan: &Scan, feeds: &Feeds<
 }
 
 
-/// One round: the feeds must be loaded and the clock set, then the inventories come from the source in force; a source that fails scans nothing and leaves every finding as it is.
+/// The inventories one round read.
+pub enum Inventory {
+    Directory(Listing),
+    Devices(Scan),
+}
+
+
+/// What a round read before it loads anything: the pairs of its fleet, whether they fitted under `MAX_FLEET_NAMES`, and the inventories.
+pub struct Fleet {
+    pub names: FleetNames,
+    pub fitted: bool,
+    pub inventory: Inventory,
+}
+
+
+/// The pairs of the inventory files, read once without keeping them; a stop ends the read with the files reached.
+pub fn names_of_files(listing: &Listing, stop: &Receiver<bool>) -> (FleetNames, bool, bool) {
+    let mut names = FleetNames::default();
+    let mut fitted = true;
+    let mut reached = 0;
+    for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
+        reached += 1;
+        match read_inventory(path) {
+            Ok(packages) => fitted = add_packages(&mut names, &packages, MAX_FLEET_NAMES) && fitted,
+            Err(error) => debug!(asset, %error, "inventory file not counted into the fleet, the scan refuses it"),
+        }
+    }
+    (names, fitted, reached == listing.files.len())
+}
+
+
+/// The pairs of the devices that have an inventory.
+pub fn names_of_devices(scan: &Scan) -> (FleetNames, bool) {
+    scan.devices
+        .iter()
+        .filter_map(|device| device.inventory.as_ref().ok())
+        .fold((FleetNames::default(), true), |(mut names, fitted), packages| {
+            let added = add_packages(&mut names, packages, MAX_FLEET_NAMES);
+            (names, added && fitted)
+        })
+}
+
+
+/// Reads the inventory of the source in force. A source that fails or is cut is the round's report: nothing is scanned and nothing is loaded.
+pub async fn read_fleet(inputs: &Inputs<'_>, tenant: &str, now_micros: u64, stop: &Receiver<bool>) -> Result<Fleet, Box<RoundReport>> {
+    let settings = inputs.settings;
+    match effective_source(settings) {
+        InventorySource::Dir(dir) => match list_inventory(&dir) {
+            Ok(listing) => {
+                let (names, fitted, complete) = names_of_files(&listing, stop);
+                if complete {
+                    Ok(Fleet {
+                        names,
+                        fitted,
+                        inventory: Inventory::Directory(listing),
+                    })
+                } else {
+                    Err(Box::new(cut_report()))
+                }
+            }
+            Err(error) => {
+                warn!(%error, "the inventory directory cannot be listed, nothing is scanned");
+                Err(Box::new(skipped_report(INVENTORY_UNREADABLE)))
+            }
+        },
+        InventorySource::ClickHouse(file) => {
+            let now_secs = (now_micros / MICROS_PER_SECOND) as i64;
+            let (read, tenant_name, max_age, probe) = (inputs.read_source, tenant.to_owned(), settings.inventory_max_age_seconds, stop.clone());
+            match tokio::task::spawn_blocking(move || read(file, tenant_name, now_secs, max_age, probe)).await {
+                Ok(Ok(scan)) => {
+                    let (names, fitted) = names_of_devices(&scan);
+                    Ok(Fleet {
+                        names,
+                        fitted,
+                        inventory: Inventory::Devices(scan),
+                    })
+                }
+                Ok(Err(SourceError::Stopped)) => {
+                    warn!("a stop cut the inventory read, nothing is scanned");
+                    Err(Box::new(cut_report()))
+                }
+                Ok(Err(error)) => {
+                    warn!(%error, "the inventory cannot be read from ClickHouse, nothing is scanned");
+                    Err(Box::new(skipped_report(INVENTORY_UNREADABLE)))
+                }
+                Err(_joined) => {
+                    warn!("the inventory read task failed, nothing is scanned");
+                    Err(Box::new(skipped_report(INVENTORY_UNREADABLE)))
+                }
+            }
+        }
+    }
+}
+
+
+/// The OSV records for this round's fleet: read again only when `needs_reload`; a fleet over the cap loads nothing and the previous set stays. Answers the sets and whether a load failed.
+pub fn load_for_fleet(previous: Loaded, settings: &ServiceSettings, fleet: &Fleet, stop: &StopProbe) -> (Loaded, usize) {
+    if !fleet.fitted {
+        let (max, pairs) = (MAX_FLEET_NAMES, fleet.names.pairs);
+        let detail = format!("max={max} pairs={pairs}");
+        warn!(%detail, "fleet_names_over_cap: the fleet runs more packages than the cap, the loaded records stay");
+        (previous, 0)
+    } else if needs_reload(&previous, &feed_key(settings), &fleet.names) {
+        reload_osv(previous, settings, stop, &fleet.names)
+    } else {
+        (previous, 0)
+    }
+}
+
+
+/// Scans the inventories read against the feeds in force; a missing feed stops the matching.
+pub async fn scan_loaded(store: &Store<'_, '_, '_>, loaded: &Loaded, inventory: &Inventory, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
+    match (&loaded.records, &loaded.kev, &loaded.epss) {
+        (Some(records), Some(kev), Some(epss)) => {
+            let feeds = Feeds {
+                records,
+                selection: &loaded.selection,
+                names: &loaded.names,
+                kev,
+                epss,
+            };
+            match inventory {
+                Inventory::Directory(listing) => scan_directory(store, listing, &feeds, now_micros, stop).await,
+                Inventory::Devices(scan) => scan_devices(store, scan, &feeds, now_micros, stop).await,
+            }
+        }
+        _ if stopped(stop) => {
+            warn!("a stop cut the feed load, nothing is scanned");
+            cut_report()
+        }
+        _ => {
+            warn!("a feed is not loaded, nothing is scanned");
+            skipped_report(FEEDS_OR_CLOCK)
+        }
+    }
+}
+
+
+/// One round: the clock must be set, then the inventory is read, the OSV records are loaded for its fleet, and every asset is scanned. A source that fails scans nothing, loads nothing and leaves every finding as it is.
 pub async fn scan_round<'a, 'b>(
     exec: Executor<'a, 'b>,
     rebuild_exec: Executor<'a, 'b>,
     scope: &TenantScope,
     inputs: &Inputs<'_>,
+    previous: Loaded,
     now_micros: u64,
     stop: &Receiver<bool>,
-) -> RoundReport {
-    let settings = inputs.settings;
-    match (&inputs.loaded.records, &inputs.loaded.kev, &inputs.loaded.epss) {
-        (Some(records), Some(kev), Some(epss)) if now_micros > 0 => {
-            let store = Store {
-                exec,
-                rebuild_exec,
-                scope,
-                pulse: inputs.pulse,
-            };
-            let feeds = Feeds {
-                records,
-                selection: &inputs.loaded.selection,
-                kev,
-                epss,
-            };
-            match effective_source(settings) {
-                InventorySource::Dir(dir) => scan_directory(&store, &dir, &feeds, now_micros, stop).await,
-                InventorySource::ClickHouse(file) => {
-                    let now_secs = (now_micros / MICROS_PER_SECOND) as i64;
-                    let (read, tenant, max_age, probe) = (
-                        inputs.read_source,
-                        tenant_of(scope).to_owned(),
-                        settings.inventory_max_age_seconds,
-                        stop.clone(),
-                    );
-                    match tokio::task::spawn_blocking(move || read(file, tenant, now_secs, max_age, probe)).await {
-                        Ok(Ok(scan)) => scan_devices(&store, &scan, &feeds, now_micros, stop).await,
-                        Ok(Err(SourceError::Stopped)) => {
-                            warn!("a stop cut the inventory read, nothing is scanned");
-                            cut_report()
-                        }
-                        Ok(Err(error)) => {
-                            warn!(%error, "the inventory cannot be read from ClickHouse, nothing is scanned");
-                            skipped_report(INVENTORY_UNREADABLE)
-                        }
-                        Err(_joined) => {
-                            warn!("the inventory read task failed, nothing is scanned");
-                            skipped_report(INVENTORY_UNREADABLE)
-                        }
-                    }
-                }
+) -> (RoundReport, Loaded) {
+    if now_micros > 0 {
+        match read_fleet(inputs, tenant_of(scope), now_micros, stop).await {
+            Ok(fleet) => {
+                let (loaded, osv_failed) = load_for_fleet(previous, inputs.settings, &fleet, stop);
+                let store = Store {
+                    exec,
+                    rebuild_exec,
+                    scope,
+                    pulse: inputs.pulse,
+                };
+                let report = scan_loaded(&store, &loaded, &fleet.inventory, now_micros, stop).await;
+                (
+                    RoundReport {
+                        osv_failed,
+                        fleet_over_cap: !fleet.fitted,
+                        ..report
+                    },
+                    loaded,
+                )
             }
+            Err(report) => (*report, previous),
         }
-        _ => {
-            warn!("a feed is not loaded or the clock is unset, nothing is scanned");
-            skipped_report(FEEDS_OR_CLOCK)
-        }
+    } else {
+        warn!("the clock is unset, nothing is scanned");
+        (skipped_report(FEEDS_OR_CLOCK), previous)
     }
 }
 
@@ -834,7 +992,8 @@ pub fn gaps_text(gaps: &GapCounts) -> String {
 }
 
 
-pub fn log_round(report: &RoundReport, degraded: usize) {
+pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
+    let degraded = catalogues_failed + report.osv_failed;
     let (scanned, refused, failed, findings, alerts) = (report.scanned, report.refused_files, report.failed_assets, report.findings, report.alerts);
     info!(scanned, refused, failed, findings, alerts, degraded, "round done");
     let (left_out, stopped, skipped) = (report.left_out, report.stopped, report.skipped);
@@ -842,12 +1001,21 @@ pub fn log_round(report: &RoundReport, degraded: usize) {
     let (refused_findings, no_room, alerts_failed) = (report.refused_findings, report.no_room, report.alerts_failed);
     let limits = format!("left_out={left_out} first_left_out={first_left_out:?} stopped={stopped} skipped={skipped}");
     let (aliases_omitted, kev_omitted) = (report.aliases_omitted, report.kev_omitted);
-    let (anonymous, gaps) = (report.anonymous, gaps_text(&report.gaps));
+    let (anonymous, gaps, fleet_over_cap) = (report.anonymous, gaps_text(&report.gaps), report.fleet_over_cap);
     let refusals = format!(
         "refused_findings={refused_findings} no_room={no_room} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted} \
-         anonymous={anonymous} device_gaps={gaps}"
+         anonymous={anonymous} fleet_over_cap={fleet_over_cap} device_gaps={gaps}"
     );
-    if left_out > 0 || stopped || skipped || refused_findings > 0 || no_room > 0 || alerts_failed > 0 || kev_omitted > 0 || !report.gaps.is_empty() {
+    if left_out > 0
+        || stopped
+        || skipped
+        || refused_findings > 0
+        || no_room > 0
+        || alerts_failed > 0
+        || kev_omitted > 0
+        || !report.gaps.is_empty()
+        || report.fleet_over_cap
+    {
         warn!("round incomplete {limits} {refusals}");
     } else {
         info!("round complete {limits} {refusals}");

@@ -1,20 +1,23 @@
 //! OSV archive loader: checksum, sequential bounded zip reading, per-source licences.
 
 use crate::error::FeedError;
+use crate::fleet::restrict_to_fleet;
 use crate::limits::{
     CENTRAL_SIGNATURE, DESCRIPTOR_FLAG, DESCRIPTOR_LENGTHS, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, EOCD_SIGNATURE, LOCAL_COMPRESSED_AT,
     LOCAL_EXTRA_AT, LOCAL_FIXED_BYTES, LOCAL_FLAGS_AT, LOCAL_METHOD_AT, LOCAL_NAME_AT, LOCAL_SIGNATURE, LOCAL_UNCOMPRESSED_AT, MAGIC_BYTES,
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_INFLATED_BYTES, MAX_LOGGED_NAME_CHARS, MAX_RETAINED_ITEMS,
-    MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_INFLATED_BYTES, MAX_LOGGED_NAME_CHARS,
+    MAX_REPORTED_BAD_ENTRIES, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
 };
-use crate::model::{FeedLimits, FeedReport, FeedSettings, LoadedRecord, LocalHeader, OsvRecord, ScanState};
+use crate::model::{FeedLimits, FeedReport, FeedSettings, FleetNames, Hashed, LoadedRecord, LocalHeader, OsvRecord, ScanState};
 use crate::osv::parse_record;
+use crate::types::{EntryContent, FeedStream, StopProbe};
 use flate2::bufread::DeflateDecoder;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
+use tracing::warn;
 
 
 pub fn default_limits() -> FeedLimits {
@@ -31,51 +34,116 @@ pub fn default_limits() -> FeedLimits {
 }
 
 
-pub fn load_feed(path: &Path, settings: &FeedSettings, limits: &FeedLimits) -> Result<FeedReport, FeedError> {
-    load_feed_reader(File::open(path)?, settings, limits)
+/// A probe that is never set: its sender is gone and the value stays false.
+pub fn idle_probe() -> StopProbe {
+    tokio::sync::watch::channel(false).1
 }
 
 
-/// The bytes are read once, checksummed, then walked entry by entry through their local headers from that same buffer.
-pub fn load_feed_reader<Source: Read>(reader: Source, settings: &FeedSettings, limits: &FeedLimits) -> Result<FeedReport, FeedError> {
+pub fn load_feed(path: &Path, settings: &FeedSettings, limits: &FeedLimits, names: &FleetNames) -> Result<FeedReport, FeedError> {
+    load_feed_reader(File::open(path)?, settings, limits, names)
+}
+
+
+pub fn load_feed_reader<Source: Read>(
+    mut reader: Source,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    names: &FleetNames,
+) -> Result<FeedReport, FeedError> {
+    load_feed_stream(&mut reader, settings, limits, &idle_probe(), names)
+}
+
+
+impl<Source: Read> Read for Hashed<Source> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.hasher.update(buffer.split_at(count).0);
+        self.count += count as u64;
+        Ok(count)
+    }
+}
+
+
+/// Streams the archive, drains it to EOF through the hasher, and publishes nothing before the whole-file digest matches.
+pub fn load_feed_stream(
+    reader: &mut dyn Read,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    stop: &StopProbe,
+    names: &FleetNames,
+) -> Result<FeedReport, FeedError> {
     (!settings.allowed_licences.is_empty())
         .then_some(())
         .ok_or(FeedError::NoAllowedLicences)?;
-    let mut bytes = Vec::new();
-    reader.take(limits.max_archive_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-    (bytes.len() as u64 <= limits.max_archive_bytes)
-        .then_some(())
-        .ok_or(FeedError::ArchiveTooLarge {
+    let capped = reader.take(limits.max_archive_bytes.saturating_add(1));
+    let mut input: FeedStream = BufReader::new(Hashed {
+        inner: capped,
+        hasher: Sha256::new(),
+        count: 0,
+    });
+    let walked = (0..=limits.max_entries).try_fold(ScanState::default(), |state, _| {
+        scan_step(&mut input, settings, limits, stop, names, state)
+    });
+    let drained = match &walked {
+        Err(FeedError::Stopped) => Ok(0),
+        _ => std::io::copy(&mut input, &mut std::io::sink()),
+    };
+    let finished = input.into_inner();
+    let actual = format!("{:x}", finished.hasher.finalize());
+    let expected = settings.sha256.trim();
+    if let Err(FeedError::Stopped) = &walked {
+        Err(FeedError::Stopped)
+    } else if finished.count > limits.max_archive_bytes {
+        Err(FeedError::ArchiveTooLarge {
             max: limits.max_archive_bytes,
-        })?;
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    actual
-        .eq_ignore_ascii_case(settings.sha256.trim())
-        .then_some(())
-        .ok_or(FeedError::ChecksumMismatch {
+        })
+    } else if let Err(error) = drained {
+        Err(FeedError::Io(error))
+    } else if !actual.eq_ignore_ascii_case(expected) {
+        Err(FeedError::ChecksumMismatch {
             expected: settings.sha256.clone(),
             actual,
-        })?;
-    let mut input = bytes.as_slice();
-    let state = (0..=limits.max_entries).try_fold(ScanState::default(), |state, _| scan_step(&mut input, settings, limits, state))?;
+        })
+    } else {
+        walked.map(|state| conclude(state, settings, names))
+    }
+}
+
+
+/// Runs only after the digest matched: the bad entries named and the unmatched ecosystems.
+fn conclude(state: ScanState, settings: &FeedSettings, names: &FleetNames) -> FeedReport {
+    state
+        .report
+        .bad_entry_names
+        .iter()
+        .for_each(|name| warn!(entry = ?name, "skipped an unparsable feed entry"));
     let unmatched_ecosystems = settings
         .ecosystems
         .iter()
         .filter(|name| !state.matched.contains(*name))
         .cloned()
         .collect();
-    Ok(FeedReport {
+    FeedReport {
         unmatched_ecosystems,
+        fleet_names: names.pairs,
         ..state.report
-    })
+    }
 }
 
 
-/// Splits `length` bytes off the front of the input.
-pub fn take_bytes<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], FeedError> {
-    let (head, tail) = (*input).split_at_checked(length).ok_or(FeedError::Truncated)?;
-    *input = tail;
-    Ok(head)
+/// Reads exactly `length` bytes, never allocating more than the stream delivers.
+pub fn take_bytes(input: &mut dyn Read, length: usize) -> Result<Vec<u8>, FeedError> {
+    let mut bytes = Vec::new();
+    input.take(length as u64).read_to_end(&mut bytes)?;
+    (bytes.len() == length).then_some(bytes).ok_or(FeedError::Truncated)
+}
+
+
+/// Reads and drops exactly `length` bytes.
+pub fn skip_bytes(input: &mut dyn Read, length: u64) -> Result<(), FeedError> {
+    let skipped = std::io::copy(&mut input.take(length), &mut std::io::sink())?;
+    (skipped == length).then_some(()).ok_or(FeedError::Truncated)
 }
 
 
@@ -100,13 +168,29 @@ pub fn parse_local(fixed: &[u8]) -> Result<LocalHeader, FeedError> {
 }
 
 
-fn scan_step(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, mut state: ScanState) -> Result<ScanState, FeedError> {
+fn read_magic(input: &mut dyn Read) -> Result<[u8; MAGIC_BYTES], FeedError> {
+    field::<MAGIC_BYTES>(&take_bytes(input, MAGIC_BYTES)?, 0)
+}
+
+
+fn scan_step(
+    input: &mut FeedStream,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    stop: &StopProbe,
+    names: &FleetNames,
+    mut state: ScanState,
+) -> Result<ScanState, FeedError> {
     if state.done {
         Ok(state)
     } else {
-        let magic = field::<MAGIC_BYTES>(take_bytes(input, MAGIC_BYTES)?, 0)?;
+        (!*stop.borrow()).then_some(()).ok_or(FeedError::Stopped)?;
+        let magic = match state.pending.take() {
+            Some(known) => known,
+            None => read_magic(input)?,
+        };
         if magic == LOCAL_SIGNATURE {
-            scan_entry(input, settings, limits, state)
+            scan_entry(input, settings, limits, names, state)
         } else if [CENTRAL_SIGNATURE, EOCD_SIGNATURE, ZIP64_EOCD_SIGNATURE].contains(&magic) {
             state.done = true;
             Ok(state)
@@ -195,49 +279,87 @@ pub fn licence_of(settings: &FeedSettings, record_id: &str) -> Option<String> {
 }
 
 
-/// Inflates from the front of the source; returns the content and the compressed bytes the decoder really consumed.
-fn inflate(source: &mut &[u8], cap: u64) -> Result<(Vec<u8>, u64), FeedError> {
-    let before = source.len();
-    let mut bytes = Vec::new();
-    DeflateDecoder::new(&mut *source).take(cap).read_to_end(&mut bytes)?;
-    Ok((bytes, (before - source.len()) as u64))
+/// Bytes the stream has delivered to its reader so far, the buffered ones excluded.
+pub fn position(input: &FeedStream) -> u64 {
+    input.get_ref().count - input.buffer().len() as u64
 }
 
 
-/// Skips the data descriptor after a deflate stream: optional signature, then 32-bit or 64-bit sizes, followed by a known record.
-fn skip_descriptor(input: &mut &[u8]) -> Result<(), FeedError> {
-    let lead = if input.starts_with(&DESCRIPTOR_SIGNATURE) { MAGIC_BYTES } else { 0 };
-    let length = DESCRIPTOR_LENGTHS
-        .iter()
-        .map(|width| width + lead)
-        .find(|length| {
-            input
-                .get(*length..)
-                .and_then(|after| after.first_chunk::<MAGIC_BYTES>())
-                .is_some_and(|magic| [LOCAL_SIGNATURE, CENTRAL_SIGNATURE, EOCD_SIGNATURE, ZIP64_EOCD_SIGNATURE].contains(magic))
-        })
-        .ok_or(FeedError::BadDescriptor)?;
-    take_bytes(input, length)?;
-    Ok(())
+/// An inflate that ran into the end of its source is a cut archive when the source really ended; otherwise the stream itself is bad.
+fn inflate_error(error: std::io::Error, source_ended: bool) -> FeedError {
+    if source_ended && error.kind() == ErrorKind::UnexpectedEof {
+        FeedError::Truncated
+    } else {
+        FeedError::Io(error)
+    }
+}
+
+
+/// Inflates from the front of the source, at most `cap` bytes.
+fn inflate(source: &mut dyn std::io::BufRead, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    DeflateDecoder::new(source).take(cap).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+
+/// Skips the data descriptor after a deflate stream and returns the known record that follows it, which the stream cannot give back.
+fn skip_descriptor(input: &mut FeedStream) -> Result<[u8; MAGIC_BYTES], FeedError> {
+    let lead = if read_magic(input)? == DESCRIPTOR_SIGNATURE { MAGIC_BYTES } else { 0 };
+    let (_, found) = DESCRIPTOR_LENGTHS.iter().map(|width| width + lead).try_fold(
+        (MAGIC_BYTES, None),
+        |(read, found): (usize, Option<[u8; MAGIC_BYTES]>), length| -> Result<_, FeedError> {
+            if found.is_some() {
+                Ok((read, found))
+            } else {
+                skip_bytes(input, (length - read) as u64)?;
+                let next = read_magic(input)?;
+                let known = [LOCAL_SIGNATURE, CENTRAL_SIGNATURE, EOCD_SIGNATURE, ZIP64_EOCD_SIGNATURE].contains(&next);
+                Ok((length + MAGIC_BYTES, known.then_some(next)))
+            }
+        },
+    )?;
+    found.ok_or(FeedError::BadDescriptor)
+}
+
+
+/// A descriptor the archive ends inside is a bad descriptor; a failing source stays an I/O error.
+fn skip_descriptor_or_bad(input: &mut FeedStream) -> Result<[u8; MAGIC_BYTES], FeedError> {
+    skip_descriptor(input).map_err(|error| match error {
+        FeedError::Truncated => FeedError::BadDescriptor,
+        other => other,
+    })
 }
 
 
 /// Content of one entry and the compressed bytes it really occupied; the sizes of the local header are never trusted.
-fn read_content(input: &mut &[u8], header: &LocalHeader, name: &str, limits: &FeedLimits) -> Result<(Vec<u8>, u64), FeedError> {
+fn read_content(input: &mut FeedStream, header: &LocalHeader, name: &str, limits: &FeedLimits) -> Result<EntryContent, FeedError> {
     let unsupported = || FeedError::UnsupportedMethod { name: name.to_string() };
     (header.flags & ENCRYPTED_FLAG == 0).then_some(()).ok_or_else(unsupported)?;
     let cap = limits.max_entry_bytes.saturating_add(1);
     let descriptor = header.flags & DESCRIPTOR_FLAG != 0;
     let (bytes, consumed) = match (header.method, descriptor) {
         (METHOD_STORED, false) => {
-            let data = take_bytes(input, header.compressed)?;
-            (data.iter().take(cap as usize).copied().collect(), data.len() as u64)
+            let mut section = input.by_ref().take(header.compressed as u64);
+            let mut data = Vec::new();
+            section.by_ref().take(cap).read_to_end(&mut data)?;
+            let left = section.limit();
+            skip_bytes(input, left)?;
+            (data, header.compressed as u64)
         }
         (METHOD_DEFLATED, false) => {
-            let mut data = take_bytes(input, header.compressed)?;
-            inflate(&mut data, cap)?
+            let mut section = input.by_ref().take(header.compressed as u64);
+            let inflated = inflate(&mut section, cap);
+            let left = section.limit();
+            let data = inflated.map_err(|error| inflate_error(error, left > 0))?;
+            skip_bytes(input, left)?;
+            (data, header.compressed as u64 - left)
         }
-        (METHOD_DEFLATED, true) => inflate(input, cap)?,
+        (METHOD_DEFLATED, true) => {
+            let before = position(input);
+            let data = inflate(input, cap).map_err(|error| inflate_error(error, true))?;
+            (data, position(input) - before)
+        }
         _ => Err(unsupported())?,
     };
     (bytes.len() as u64 <= limits.max_entry_bytes)
@@ -246,23 +368,29 @@ fn read_content(input: &mut &[u8], header: &LocalHeader, name: &str, limits: &Fe
             name: name.to_string(),
             max: limits.max_entry_bytes,
         })?;
-    if descriptor {
-        skip_descriptor(input)?;
-    }
-    Ok((bytes, consumed))
+    let next = if descriptor { Some(skip_descriptor_or_bad(input)?) } else { None };
+    Ok((bytes, consumed, next))
 }
 
 
-fn scan_entry(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, mut state: ScanState) -> Result<ScanState, FeedError> {
+fn scan_entry(
+    input: &mut FeedStream,
+    settings: &FeedSettings,
+    limits: &FeedLimits,
+    names: &FleetNames,
+    mut state: ScanState,
+) -> Result<ScanState, FeedError> {
     (state.entries < limits.max_entries).then_some(()).ok_or(FeedError::TooManyEntries {
         count: state.entries as u64 + 1,
         max: limits.max_entries,
     })?;
-    let header = parse_local(take_bytes(input, LOCAL_FIXED_BYTES)?)?;
+    let header = parse_local(&take_bytes(input, LOCAL_FIXED_BYTES)?)?;
     let raw_name = take_bytes(input, header.name_len)?;
-    take_bytes(input, header.extra_len)?;
-    let name: String = String::from_utf8_lossy(raw_name).chars().take(MAX_LOGGED_NAME_CHARS).collect();
-    is_safe_name(raw_name).then_some(()).ok_or(FeedError::UnsafeName { name: name.clone() })?;
+    skip_bytes(input, header.extra_len as u64)?;
+    let name: String = String::from_utf8_lossy(&raw_name).chars().take(MAX_LOGGED_NAME_CHARS).collect();
+    is_safe_name(&raw_name)
+        .then_some(())
+        .ok_or(FeedError::UnsafeName { name: name.clone() })?;
     state.entries += 1;
     if raw_name.ends_with(b"/") {
         (header.compressed == 0 && header.uncompressed == 0)
@@ -270,7 +398,8 @@ fn scan_entry(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, m
             .ok_or(FeedError::DirectoryEntryWithData { name })?;
         Ok(state)
     } else {
-        let (bytes, consumed) = read_content(input, &header, &name, limits)?;
+        let (bytes, consumed, next) = read_content(input, &header, &name, limits)?;
+        state.pending = next;
         let size = bytes.len() as u64;
         let over_ratio = size > limits.ratio_floor_bytes && size > limits.max_ratio.saturating_mul(consumed.max(1));
         (!over_ratio).then_some(()).ok_or(FeedError::RatioExceeded {
@@ -289,12 +418,17 @@ fn scan_entry(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, m
             .for_each(|record| note_matched(&mut state.matched, &settings.ecosystems, record));
         match parsed {
             Some(record) => match restrict_to_ecosystems(record, &settings.ecosystems) {
-                Some(selected) => keep_licensed(settings, limits, &mut state, selected, size)?,
+                Some(selected) => match restrict_to_fleet(selected, names) {
+                    Some(run) => keep_licensed(settings, limits, &mut state, run, size)?,
+                    None => state.report.dropped_by_fleet += 1,
+                },
                 None => state.report.dropped_by_ecosystem += 1,
             },
             None => {
                 state.report.bad_entries += 1;
-                tracing::warn!(entry = ?name, "skipped an unparsable feed entry");
+                if state.report.bad_entry_names.len() < MAX_REPORTED_BAD_ENTRIES {
+                    state.report.bad_entry_names.push(name);
+                }
             }
         }
         Ok(state)

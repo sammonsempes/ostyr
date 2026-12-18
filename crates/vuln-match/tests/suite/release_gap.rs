@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use crate::fake_store;
+use crate::fleet::fleet_of;
 use crate::site;
 use crate::types;
 use core_pg::scope::tenant_scope;
@@ -9,10 +10,11 @@ use std::fs;
 use tempfile::tempdir;
 use tokio::sync::watch::channel;
 use types::TestResult;
+use vuln_match::feed::idle_probe;
 use vuln_match::model::Package;
 use vuln_match::service::{
-    load_settings, refresh, release_outside_selection, scan_devices, scan_round, Feeds, Inputs, Loaded, RoundReport, ServiceSettings, Store,
-    RELEASE_NOT_IN_FEED,
+    load_settings, refresh, release_outside_selection, reload_osv, scan_devices, scan_round, Feeds, Inputs, Loaded, RoundReport, ServiceSettings,
+    Store, RELEASE_NOT_IN_FEED,
 };
 use vuln_match::source::{DeviceScan, Gap, Scan};
 use vuln_match::types::StopProbe;
@@ -74,16 +76,32 @@ fn loaded_under(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error
 }
 
 
+fn loaded_for_devices(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::Error>> {
+    let fleet = fleet_of(&[("Debian:12", "curl"), ("Debian:13", "curl")]);
+    let (loaded, failed) = reload_osv(loaded_under(settings)?, settings, &idle_probe(), &fleet);
+    assert_eq!(failed, 0);
+    Ok(loaded)
+}
+
+
 async fn dir_round(store: &FakeStore, settings: &ServiceSettings, loaded: &Loaded) -> Result<RoundReport, Box<dyn std::error::Error>> {
+    Ok(dir_round_keeping(store, settings, loaded).await?.0)
+}
+
+
+async fn dir_round_keeping(
+    store: &FakeStore,
+    settings: &ServiceSettings,
+    loaded: &Loaded,
+) -> Result<(RoundReport, Loaded), Box<dyn std::error::Error>> {
     let (_sender, stop) = channel(false);
     let exec = executor(store);
     let inputs = Inputs {
         settings,
-        loaded,
         read_source: no_reader,
         pulse: &|| (),
     };
-    Ok(scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, NOW, &stop).await)
+    Ok(scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, loaded.clone(), NOW, &stop).await)
 }
 
 
@@ -189,16 +207,14 @@ async fn a_failed_widened_load_keeps_the_selection_that_loaded_the_records() -> 
     fs::write(site.inventory.join("web-1.json"), VULNERABLE)?;
     let store = FakeStore::default();
     let narrow = settings_selecting(&site, "Debian:12")?;
-    let loaded = loaded_under(&narrow)?;
-    dir_round(&store, &narrow, &loaded).await?;
+    let (_first, loaded) = dir_round_keeping(&store, &narrow, &loaded_under(&narrow)?).await?;
     assert_eq!(open_count(&store, "web-1")?, Some(1));
     fs::write(site.inventory.join("web-1.json"), DEBIAN_13)?;
     let widened = settings_selecting(&site, "Debian:12, Debian:13")?;
     fs::write(&site.archive, "not an archive")?;
-    let (kept, degraded) = refresh(loaded, &widened);
-    assert_eq!(degraded, 1);
+    let (report, kept) = dir_round_keeping(&store, &widened, &loaded).await?;
+    assert_eq!(report.osv_failed, 1);
     assert_eq!(kept.selection, ["Debian:12"]);
-    let report = dir_round(&store, &widened, &kept).await?;
     assert_eq!(report.gaps.get(RELEASE_NOT_IN_FEED), Some(&(1, "web-1".to_owned())));
     assert_eq!(report.scanned, 0);
     assert_eq!(open_count(&store, "web-1")?, Some(1));
@@ -232,6 +248,7 @@ async fn device_round(store: &FakeStore, loaded: &Loaded, scan: &Scan) -> Result
     let feeds = Feeds {
         records,
         selection: &loaded.selection,
+        names: &loaded.names,
         kev,
         epss,
     };
@@ -263,7 +280,7 @@ async fn a_clickhouse_device_on_a_release_outside_the_selection_is_a_gap_and_kee
     let site = write_site(dir.path(), 1, "ca")?;
     let store = FakeStore::default();
     let everything = settings_selecting(&site, "")?;
-    let wide = device_round(&store, &loaded_under(&everything)?, &device_scan()).await?;
+    let wide = device_round(&store, &loaded_for_devices(&everything)?, &device_scan()).await?;
     assert!(!wide.gaps.contains_key(RELEASE_NOT_IN_FEED));
     assert_eq!(wide.scanned, TWO);
     assert_eq!(open_count(&store, "dev-13")?, Some(0));
@@ -273,7 +290,7 @@ async fn a_clickhouse_device_on_a_release_outside_the_selection_is_a_gap_and_kee
         .map_err(|_poisoned| "poisoned")?
         .insert("dev-13".to_owned(), ["Debian:13/curl/DSA-1".to_owned()].into_iter().collect());
     let narrowed = settings_selecting(&site, "Debian:12")?;
-    let report = device_round(&store, &loaded_under(&narrowed)?, &device_scan()).await?;
+    let report = device_round(&store, &loaded_for_devices(&narrowed)?, &device_scan()).await?;
     assert_eq!(report.scanned, 1);
     assert_eq!(report.gaps.get(RELEASE_NOT_IN_FEED), Some(&(1, "dev-13".to_owned())));
     assert_eq!(report.gaps.get("stale"), Some(&(1, "dev-stale".to_owned())));

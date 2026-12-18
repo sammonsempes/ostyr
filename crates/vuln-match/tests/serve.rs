@@ -79,10 +79,9 @@ fn at_once(_duration: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> 
 }
 
 
-fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a> {
+fn inputs_of(settings: &ServiceSettings) -> Inputs<'_> {
     Inputs {
         settings,
-        loaded,
         read_source: read_over_http,
         pulse: &|| (),
     }
@@ -330,7 +329,7 @@ async fn a_store_that_cannot_be_reached_runs_no_round_and_the_service_retries() 
     let pg = load_pg_settings(&dead.pg)?;
     let (_sender, stop) = channel(false);
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
-    let report = one_round(&pg, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
+    let (report, _kept) = one_round(&pg, &tenant_scope(TENANT)?, &inputs_of(&settings), loaded, NOW, &stop).await;
     assert!(report.skipped);
     assert_eq!(report.unhealthy, Some(vuln_match::heartbeat::STORE_UNREACHABLE));
     drop(closed);
@@ -429,15 +428,15 @@ async fn a_stop_never_cuts_a_scan_in_flight_and_ends_the_round_before_the_next_a
     let (sender, stop) = channel(false);
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
     let scope = tenant_scope(TENANT)?;
-    let inputs = inputs_of(&settings, &loaded);
-    let round = one_round(&pg, &scope, &inputs, NOW, &stop);
+    let inputs = inputs_of(&settings);
+    let round = one_round(&pg, &scope, &inputs, loaded, NOW, &stop);
     let driver = async {
         let reached = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(HANG_GUARD).is_ok()).await;
         assert!(reached.is_ok_and(|inside| inside), "no scan reached the store");
         sender.send_replace(true);
         assert!(release_tx.send(()).is_ok());
     };
-    let (report, ()) = tokio::join!(round, driver);
+    let ((report, _kept), ()) = tokio::join!(round, driver);
     assert!(report.stopped);
     assert_eq!((report.scanned, report.findings, report.alerts), (1, 1, 1));
     let statements = drained(&mut fake);
