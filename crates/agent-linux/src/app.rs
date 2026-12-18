@@ -17,8 +17,8 @@ use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSO
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
-    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS, LINUX_MODULE,
-    NFT_PATH, SYSTEMCTL_PATH,
+    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS,
+    LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH,
 };
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
@@ -28,10 +28,11 @@ use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
-use crate::settings::{add_journal_subscriber, open_settings_engine};
+use crate::settings::{add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
+use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
 use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
@@ -265,6 +266,7 @@ pub async fn run_linux_with(
     let (mut engine, shared, sensor_settings, update_settings, _osquery, metrics_settings, exec_probe_settings, package_settings) =
         open_settings_engine(path.to_path_buf(), shared_log_audit(&log), context)?;
     let journal_settings = add_journal_subscriber(&mut engine);
+    let suricata_settings = add_suricata_subscriber(&mut engine);
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
@@ -385,6 +387,9 @@ pub async fn run_linux_with(
         handle: state.handle.try_clone()?,
     };
     let journal_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
+    let suricata_state = StateDir {
         handle: state.handle.try_clone()?,
     };
     let policy_state = StateDir {
@@ -547,6 +552,20 @@ pub async fn run_linux_with(
         .await
         .map(|_| ())
     });
+    let suricata_env = SuricataEnv {
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        cursor_file: suffixed(&file.cursor_file, SURICATA_CURSOR_SUFFIX),
+        state: Arc::new(suricata_state),
+        lock: Arc::clone(&paths.lock),
+        line_limit: line_limit(&agent),
+        spawn,
+    };
+    let suricata_source = Box::pin(async {
+        run_suricata(&suricata_settings, &shared, &suricata_env, max_polls, pause, &monotonic_seconds)
+            .await
+            .map(|_| ())
+    });
     let metrics_env = MetricsEnv {
         root: PathBuf::from(SYSTEM_ROOT),
         spool: paths.spool.clone(),
@@ -613,6 +632,7 @@ pub async fn run_linux_with(
             updates,
             packages,
             journal_source,
+            suricata_source,
             metrics,
             shell,
             desktop,
@@ -626,7 +646,7 @@ pub async fn run_linux_with(
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
         Some(joined) => {
-            joined.map(|(totals, runs, (), (), (), (), (), _handled, _desktop_handled, (), (), ())| Totals { agent_runs: runs, ..totals })
+            joined.map(|(totals, runs, (), (), (), (), (), (), _handled, _desktop_handled, (), (), ())| Totals { agent_runs: runs, ..totals })
         }
         None => {
             tracing::info!("terminated, the agent stops");
