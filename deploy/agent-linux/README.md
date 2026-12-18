@@ -41,6 +41,16 @@ Check: `systemctl status ostyr-agent-linux`, `journalctl -u ostyr-agent-linux`.
 - An endpoint with the lab unit `ostyr-linux-agent.service` is refused.
 - Without bundle arguments, `install.sh <stage>` installs only the binary and the kernel object (the lab profile does that).
 
+## Suricata (R01N, optional)
+
+`sudo deploy/agent-linux/suricata.sh --interface <name>` (root, after `install.sh` with a bundle; `<name>` is `[a-z0-9._-]`, at most 15 bytes, no leading `-`, and must exist in `/sys/class/net`) installs `suricata` with apt when `/usr/bin/suricata` is missing, then:
+
+- edits `/etc/suricata/suricata.yaml` on a temporary copy beside it: the first af-packet `interface`, `default-log-dir: /var/log/suricata/`, and every `eve-log` output reduced to `enabled: yes`, `filetype: regular`, `filename: eve.json`, `filemode: 640` and the `alert` type only (the agent spools alert only). A layout it does not recognise, or a `run-as` setting (the agent refuses an `eve.json` not owned by root), is refused by name before anything is changed. The copy is checked with `suricata -T`, and only then moved over the original, which is kept once as `suricata.yaml.ostyr-orig`; a failed check leaves the original byte for byte. Symbolic links at `suricata.yaml` and `eve.json` are refused;
+- runs `suricata-update` (ET Open, a network fetch) only while `/var/lib/suricata/rules/suricata.rules` is absent, enables and (re)starts `suricata.service` when the file changed or it is not active, and sets an existing `eve.json` to `0640 root:root`;
+- appends `suricata: {enabled: true, eve_path: /var/log/suricata/eve.json}` to `/etc/ostyr/linux.yaml` when it has no `suricata:` line; an operator's section is kept as it is (the script prints that it was kept, check its `eve_path`). The agent applies the change by live reload, no restart.
+
+Suricata keeps running as root. A rerun changes nothing. Residual: a later `install.sh` with a bundle rewrites `linux.yaml` from its template and drops the `suricata` section: run `suricata.sh` again afterwards. Debian and Ubuntu only (apt); other systems install Suricata by hand first. Tests (by hand, as root): `tests/suricata-test.sh` and `tests/suricata-test.sh mutants`.
+
 ## Remote desktop endpoint (RD3B-S4D, optional)
 
 `install.sh [--restart-running] --with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id] <stage> <bundle> <sha256>` also installs the patched RustDesk endpoint (bundle form only, never by default); `install.sh --uninstall-remote-desktop` removes it. Without the flag nothing about the endpoint is read or written.
