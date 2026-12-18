@@ -63,7 +63,7 @@ services:
         condition: service_healthy
       zitadelinit:
         condition: service_completed_successfully
-    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, clickhouse_metricsread_password, zitadel_login_token, nats_platform_password, command_routine_seed, command_keys]
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
@@ -1117,6 +1117,8 @@ secrets:
     file: ./secrets/clickhouse_metrics_password
   clickhouse_events_password:
     file: ./secrets/clickhouse_events_password
+  clickhouse_metricsread_password:
+    file: ./secrets/clickhouse_metricsread_password
   nats_siem_password:
     file: ./secrets/nats_siem_password
   nats_metrics_password:
