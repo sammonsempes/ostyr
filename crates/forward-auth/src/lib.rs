@@ -1,7 +1,10 @@
 //! The group-to-service rights file, the decision "may this set of groups reach this host and path", and the signed session cookie.
 
+pub mod admission;
 pub mod count;
 pub mod decide;
+#[cfg(unix)]
+pub mod endpoint;
 pub mod error;
 pub mod key;
 #[cfg(unix)]
@@ -10,6 +13,14 @@ pub mod limits;
 #[cfg(unix)]
 pub mod load;
 pub mod rights;
+#[cfg(unix)]
+pub mod serve;
+pub mod serve_error;
+#[cfg(unix)]
+pub mod service_settings;
 pub mod session;
 pub mod session_error;
+#[cfg(unix)]
+pub mod start;
 pub mod types;
+pub mod verify;

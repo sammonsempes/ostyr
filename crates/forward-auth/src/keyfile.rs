@@ -110,3 +110,21 @@ pub fn open_keys_engine(
 ) -> Result<ReloadEngine<SessionKeys>, ConfigError> {
     open_engine(keys_loader(source), keys_state, Vec::new(), audit, context)
 }
+
+
+/// The placeholder of an engine whose first key files did not load: an empty label, which no valid key has, so the handler answers 503.
+pub fn unloaded_keys() -> SessionKeys {
+    SessionKeys {
+        current: SessionKey {
+            id: String::new(),
+            key: SecretSlice::from(Vec::new()),
+            identity: String::new(),
+        },
+        previous: None,
+    }
+}
+
+
+pub fn keys_loaded(keys: &SessionKeys) -> bool {
+    !keys.current.id.is_empty()
+}

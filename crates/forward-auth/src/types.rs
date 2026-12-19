@@ -170,3 +170,61 @@ pub struct KeyFiles {
     pub current: KeyFile,
     pub previous: Option<KeyFile>,
 }
+
+
+/// The one host, path (before `?`) and raw URI a verify request names, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub host: String,
+    pub path: String,
+    pub uri: String,
+}
+
+
+/// What one verify request is decided against: a single snapshot of the rights, the keys and the settings.
+pub struct Context<'a> {
+    pub rights: &'a Rights,
+    pub keys: &'a SessionKeys,
+    pub session: &'a SessionSettings,
+    pub login: &'a str,
+    pub clock: &'a WallFn,
+}
+
+
+/// The answer to a verify request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow { user: String, groups: String },
+    Login(String),
+    Unauthorized(String),
+    Forbidden(&'static str),
+    BadRequest(&'static str),
+    TooMany(&'static str),
+    Unavailable,
+}
+
+
+/// Unix wall-clock seconds of the service, a plain function pointer so a test injects its own.
+pub type ClockFn = fn() -> u64;
+
+
+/// Counts per fixed word: the keys are string constants, so the map never grows past the words.
+pub type Counts = std::sync::Mutex<BTreeMap<&'static str, u64>>;
+
+
+/// Builds the multi-thread runtime of the binary for a worker count; a test injects a refusing one.
+pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
+
+
+/// The watch and the signal registration of one engine.
+#[cfg(unix)]
+pub type ReloadGuards = (core_config::types::WatchGuard, core_config::signal::SignalGuard);
+
+
+/// One reload registration, run once at start.
+#[cfg(unix)]
+pub type ReloadJob = Box<dyn Fn() -> Result<ReloadGuards, crate::serve_error::ServeError> + Send + Sync>;
+
+
+/// Registers the stop signals; a test injects a refusing one.
+pub type StopFn = fn() -> std::io::Result<core_config::types::InterruptWait>;
