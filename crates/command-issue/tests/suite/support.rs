@@ -58,6 +58,12 @@ pub const DESKTOP_KEY_ID: &str = "desktop-1";
 pub const DESKTOP_SEED_BYTE: u8 = 17;
 
 
+pub const SHELL_KEY_ID: &str = "shell-1";
+
+
+pub const SHELL_SEED_BYTE: u8 = 19;
+
+
 pub const START: u64 = 1_000_000;
 
 
@@ -274,6 +280,10 @@ pub fn keys_of_all(routine: &Pair, release: &Pair, policy: &Pair) -> TrustedKeys
                 DESKTOP_KEY_ID.to_owned(),
                 sensitive_key(pair_of(DESKTOP_SEED_BYTE, DESKTOP_KEY_ID).public_key, "open_desktop"),
             ),
+            (
+                SHELL_KEY_ID.to_owned(),
+                sensitive_key(pair_of(SHELL_SEED_BYTE, SHELL_KEY_ID).public_key, "open_shell"),
+            ),
         ]),
     }
 }
@@ -289,6 +299,7 @@ pub struct Rig {
     pub release: Option<ArcSwap<Pair>>,
     pub policy: Option<ArcSwap<Pair>>,
     pub desktop: Option<ArcSwap<Pair>>,
+    pub shell: Option<ArcSwap<Pair>>,
     pub now: Arc<AtomicU64>,
     pub clock: Box<ClockFn>,
     pub refusals: AtomicU64,
@@ -320,6 +331,7 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
         release: Some(ArcSwap::from_pointee(release)),
         policy: Some(ArcSwap::from_pointee(policy)),
         desktop: Some(ArcSwap::from_pointee(pair_of(DESKTOP_SEED_BYTE, DESKTOP_KEY_ID))),
+        shell: Some(ArcSwap::from_pointee(pair_of(SHELL_SEED_BYTE, SHELL_KEY_ID))),
         now,
         clock: Box::new(move || clock_source.load(Ordering::SeqCst)),
         refusals: AtomicU64::new(0),
@@ -337,6 +349,7 @@ pub fn order_issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn,
         release: rig.release.as_ref(),
         policy: rig.policy.as_ref(),
         desktop: rig.desktop.as_ref(),
+        shell: rig.shell.as_ref(),
         limits: rig.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

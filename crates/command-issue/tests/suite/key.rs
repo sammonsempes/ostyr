@@ -290,6 +290,7 @@ fn an_open_or_read_refusal_names_the_slot_of_its_own_role() -> Result<(), Box<dy
         (Role::Release, "commands.release_seed_file"),
         (Role::Policy, "commands.policy_seed_file"),
         (Role::Desktop, "commands.desktop_seed_file"),
+        (Role::Shell, "commands.shell_seed_file"),
     ]
     .iter()
     .try_for_each(|(role, setting)| {

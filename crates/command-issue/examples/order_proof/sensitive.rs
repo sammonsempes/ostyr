@@ -2,6 +2,7 @@ use agent_command::keys::class_name;
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys, RELEASE_SIGNATURE_BYTES};
 use agent_command::verify::action_name;
 use arc_swap::ArcSwap;
+use command_issue::error::IssueError;
 use command_issue::issue::{action_of, IssueAction, IssueRequest, Issued};
 use command_issue::key::Pair;
 use command_issue::limits::Limits;
@@ -41,6 +42,18 @@ const POLICY_SEED: u8 = 22;
 
 
 const DESKTOP_SEED: u8 = 23;
+
+
+const SHELL_SEED: u8 = 24;
+
+
+const SHELL_SESSION: &str = "shell-session-1";
+
+
+const SHELL_SECONDS: u32 = 600;
+
+
+const SHELL_IDLE_SECONDS: u32 = 120;
 
 
 const DESKTOP_SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -122,6 +135,29 @@ fn recording(shared: &Arc<Mutex<Vec<Order>>>) -> impl Fn(Order) -> PublishFuture
 }
 
 
+fn shell_action(requester: &str, max_seconds: u32) -> IssueAction {
+    IssueAction::OpenShell {
+        session_id: SHELL_SESSION.to_owned(),
+        asset: "srv-1".to_owned(),
+        ticket: "CHG-100".to_owned(),
+        requester: requester.to_owned(),
+        approvers: vec!["bob".to_owned()],
+        max_seconds,
+        idle_seconds: SHELL_IDLE_SECONDS,
+    }
+}
+
+
+async fn refusal_of(issuer: &OrderIssuer<'_>, agent: &str, action: IssueAction) -> Result<IssueError, Box<dyn Error>> {
+    let request = IssueRequest {
+        tenant: TENANT,
+        agent_id: agent,
+        action,
+    };
+    Ok(issue_order(issuer, &request).await.err().ok_or("a refused order was signed")?)
+}
+
+
 async fn last_of(client: &tokio_postgres::Client, agent: &str) -> Result<i64, Box<dyn Error>> {
     Ok(client.query_one(LAST_SQL, &[&TENANT, &agent]).await?.try_get(0)?)
 }
@@ -133,6 +169,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
     let release = pair_of("release-lab", RELEASE_SEED);
     let policy = pair_of("policy-lab", POLICY_SEED);
     let desktop = pair_of("desktop-lab", DESKTOP_SEED);
+    let shell = pair_of("shell-lab", SHELL_SEED);
     let routine_as_desktop = pair_of("desktop-lab", ROUTINE_SEED);
     let keys = TrustedKeys {
         keys: BTreeMap::from([
@@ -140,12 +177,14 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
             (release.key_id.clone(), key_of(&release, KeyClass::Sensitive, &["update"])),
             (policy.key_id.clone(), key_of(&policy, KeyClass::Sensitive, &["change_policy"])),
             (desktop.key_id.clone(), key_of(&desktop, KeyClass::Sensitive, &["open_desktop"])),
+            (shell.key_id.clone(), key_of(&shell, KeyClass::Sensitive, &["open_shell"])),
         ]),
     };
     let routine_slot = ArcSwap::from_pointee(routine);
     let release_slot = ArcSwap::from_pointee(release);
     let policy_slot = ArcSwap::from_pointee(policy);
     let desktop_slot = ArcSwap::from_pointee(desktop);
+    let shell_slot = ArcSwap::from_pointee(shell);
     let swapped_slot = ArcSwap::from_pointee(routine_as_desktop);
     let sent: Arc<Mutex<Vec<Order>>> = Arc::new(Mutex::new(Vec::new()));
     let refusals = AtomicU64::new(0);
@@ -159,6 +198,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
         release: Some(&release_slot),
         policy: Some(&policy_slot),
         desktop: Some(&desktop_slot),
+        shell: Some(&shell_slot),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -184,6 +224,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
             requester: "alice".to_owned(),
             max_seconds: DESKTOP_SECONDS,
         },
+        shell_action("alice", SHELL_SECONDS),
         IssueAction::Ping,
     ];
     let mut report = stdout();
@@ -218,6 +259,29 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
     .ok_or("a routine seed in the desktop slot signed")?;
     let after = last_of(&client, agent).await?;
     writeln!(report, "swapped desktop slot: {refused:?} sensitive last before={before} after={after}")?;
+    let routine_as_shell = ArcSwap::from_pointee(pair_of("shell-lab", ROUTINE_SEED));
+    let shell_swapped = OrderIssuer {
+        shell: Some(&routine_as_shell),
+        ..swapped
+    };
+    let refused_shell = refusal_of(&shell_swapped, agent, shell_action("alice", SHELL_SECONDS)).await?;
+    let absent = OrderIssuer {
+        shell: None,
+        ..shell_swapped
+    };
+    let refused_absent = refusal_of(&absent, agent, shell_action("alice", SHELL_SECONDS)).await?;
+    let invalid = OrderIssuer {
+        shell: Some(&shell_slot),
+        ..absent
+    };
+    let refused_dash = refusal_of(&invalid, agent, shell_action("-x", SHELL_SECONDS)).await?;
+    let refused_seconds = refusal_of(&invalid, agent, shell_action("alice", 0)).await?;
+    let after_shell = last_of(&client, agent).await?;
+    writeln!(report, "swapped shell slot: {refused_shell:?}")?;
+    writeln!(report, "absent shell slot: {refused_absent:?}")?;
+    writeln!(report, "leading dash requester: {refused_dash:?}")?;
+    writeln!(report, "max_seconds 0: {refused_seconds:?}")?;
+    writeln!(report, "sensitive last before={after} after={after_shell}")?;
     let lines: Vec<String> = sent
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

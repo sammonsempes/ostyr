@@ -242,6 +242,16 @@ fn only_update_and_change_policy_can_need_an_approval() -> TestResult {
         requester: "r".to_owned(),
         max_seconds: 1,
     };
+    let shell = IssueAction::OpenShell {
+        session_id: "s".to_owned(),
+        asset: "a".to_owned(),
+        ticket: "t".to_owned(),
+        requester: "r".to_owned(),
+        approvers: Vec::new(),
+        max_seconds: 1,
+        idle_seconds: 1,
+    };
+    assert!(!requires_approval(&shell));
     assert_eq!(
         [
             requires_approval(&IssueAction::Ping),

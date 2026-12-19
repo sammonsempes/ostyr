@@ -90,6 +90,7 @@ pub fn requires_approval(action: &IssueAction) -> bool {
         IssueAction::Ping => false,
         IssueAction::CollectStatus => false,
         IssueAction::OpenDesktop { .. } => false,
+        IssueAction::OpenShell { .. } => false,
         IssueAction::Update { .. } => true,
         IssueAction::ChangePolicy { .. } => true,
     }
