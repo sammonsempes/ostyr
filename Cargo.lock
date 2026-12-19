@@ -2841,7 +2841,10 @@ dependencies = [
 name = "forward-auth"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
+ "axum",
  "chacha20poly1305 0.10.1",
+ "core-api",
  "core-audit",
  "core-auth",
  "core-config",
@@ -2854,6 +2857,12 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
  "waf",
 ]
 

@@ -62,3 +62,27 @@ pub const FIRST_GRAPHIC: u8 = 0x21;
 
 
 pub const LAST_GRAPHIC: u8 = 0x7e;
+
+
+pub const MAX_HOST_HEADER_BYTES: usize = 253;
+
+
+pub const MAX_URI_HEADER_BYTES: usize = 2_048;
+
+
+pub const MAX_LOGIN_URL_BYTES: usize = 512;
+
+
+pub const MAX_SETTINGS_BYTES: u64 = 16_384;
+
+
+pub const MAX_PATH_CHARS: usize = 255;
+
+
+pub const VERIFY_PERMITS: usize = 256;
+
+
+pub const VERIFY_PER_SOURCE: usize = 16;
+
+
+pub const HTTPS_PORT_SUFFIX: &str = ":443";

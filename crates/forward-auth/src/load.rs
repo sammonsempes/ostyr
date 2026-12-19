@@ -5,7 +5,7 @@ use crate::error::{
 };
 use crate::limits::MAX_FILE_BYTES;
 use crate::rights::{parse_rights_text, rights_state};
-use crate::types::Rights;
+use crate::types::{HostRules, Rights};
 use core_config::error::ConfigError;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::strict::refuse;
@@ -45,4 +45,18 @@ pub fn rights_loader(path: PathBuf) -> Box<LoaderFn<Rights>> {
 /// A bad or missing first file is an error: the engine never starts with no rights, and the caller answers 503.
 pub fn open_rights_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: ReloadContext) -> Result<ReloadEngine<Rights>, ConfigError> {
     open_engine(rights_loader(path), rights_state, Vec::new(), audit, context)
+}
+
+
+/// The placeholder of an engine whose first file did not load: no service, which no valid file has, so the handler answers 503.
+pub fn unloaded_rights() -> Rights {
+    Rights {
+        services: Vec::new(),
+        hosts: HostRules::new(),
+    }
+}
+
+
+pub fn rights_loaded(rights: &Rights) -> bool {
+    !rights.services.is_empty()
 }
