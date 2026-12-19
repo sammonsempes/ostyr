@@ -11,6 +11,7 @@ use agent_channel::model::Executors;
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
 use agent_windows::install::hex_text;
+use agent_windows::metrics_system::no_metrics;
 use agent_windows::serve::{forward_healthy, spawn_relay, start_watch, start_with_isolation, ServeError, NO_HOOKS};
 use agent_windows::session::SessionConfig;
 use agent_windows::types::{InterruptWait, StageHook};
@@ -160,7 +161,14 @@ fn run_with(
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (interrupt, &NO_HOOKS, None, config, None),
-                (applied_fake, isolation::listed_isolated, isolation::ranged, spawn_named, stage),
+                (
+                    applied_fake,
+                    isolation::listed_isolated,
+                    isolation::ranged,
+                    spawn_named,
+                    stage,
+                    no_metrics,
+                ),
             ),
         )
         .await
@@ -413,6 +421,7 @@ fn a_service_whose_watch_thread_cannot_start_ends_with_a_named_error_before_runn
                     isolation::ranged,
                     refusing_the_watch,
                     plain_stage,
+                    no_metrics,
                 ),
             ),
         )

@@ -190,6 +190,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         session: idle_session(),
         location: || Ok(()),
         stage: agent_windows::serve::keep_stage,
+        metrics: agent_windows::metrics_system::no_metrics,
         confirm: agent_windows::service::PRODUCTION.confirm,
     }
 }

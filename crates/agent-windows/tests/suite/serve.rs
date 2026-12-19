@@ -9,11 +9,13 @@ use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::agent_file::platform_openers;
 use agent_windows::error::RunError;
 use agent_windows::lock::take_lock;
+use agent_windows::metrics::MetricsHooks;
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{
     error_line, exit_code, install_logging, start, start_site, start_site_locked, wait_or_stop, ServeError, StartError, CREATING_OPENS,
     EXIT_ROUND_CAP,
 };
+use agent_windows::serve::{serve_rounds, Stop};
 use agent_windows::settings::SettingsError;
 use agent_windows::types::InterruptWait;
 use session::idle_session;
@@ -23,6 +25,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -374,5 +377,68 @@ fn a_lock_taken_by_the_caller_is_kept_by_the_started_site_and_no_second_one_is_t
     assert!(matches!(second, StartError::Lock(_)), "{second:?}");
     drop(started);
     start_site(&made.state, &made.spool, accept_any_entries)?;
+    Ok(())
+}
+
+
+fn cpu_reading() -> io::Result<sys_windows::host_metrics::CpuTimes> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn memory_reading() -> io::Result<sys_windows::host_metrics::MemoryStatus> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn uptime_reading() -> u64 {
+    1
+}
+
+
+fn drive_reading(_root: &str) -> io::Result<u32> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn disk_reading(_root: &str) -> io::Result<sys_windows::host_metrics::DiskSpace> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn computer_reading() -> Option<String> {
+    Some("PC-02".to_owned())
+}
+
+
+fn injected_hooks() -> Option<MetricsHooks> {
+    Some(MetricsHooks {
+        cpu: cpu_reading,
+        memory: memory_reading,
+        uptime_milliseconds: uptime_reading,
+        drive_type: drive_reading,
+        disk_space: disk_reading,
+        computer_name: computer_reading,
+    })
+}
+
+
+#[test]
+fn serve_rounds_runs_the_metrics_hooks_it_is_given_in_its_rounds() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    let (_keep, receiver) = channel::<()>();
+    let stopping = AtomicBool::new(false);
+    let ended = serve_rounds(
+        &started,
+        (&made.state, &made.spool),
+        (1, empty_output, instantly),
+        (&receiver, &stopping),
+        (None, injected_hooks),
+    );
+    assert_eq!(ended, Stop::RoundCap);
+    let spooled = fs::read_to_string(&made.spool)?;
+    assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
     Ok(())
 }
