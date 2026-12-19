@@ -211,6 +211,11 @@ fn a_good_open_and_a_good_closed_row_are_served() -> TestResult {
         text("clock_skew"),
     );
     assert!(serve_row(&closed_without_recording).is_ok());
+    for token in ["issue_failed", "abandoned"] {
+        let recording_less = with(with(open_row("s-4", OPENED), IDX_CLOSED, Cell::Int(OPENED)), IDX_REASON, text(token));
+        let served = serve_row(&recording_less)?;
+        assert_eq!((served.close_reason.as_deref(), served.recording_hash), (Some(token), None), "{token}");
+    }
     Ok(())
 }
 

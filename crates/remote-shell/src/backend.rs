@@ -10,7 +10,7 @@ use crate::request::{create_request, pending_page, read_request};
 use crate::request_model::{CreatedRequest, NewRequest, PendingPage, RequestRow};
 use crate::serve::{get_session, list_page};
 use crate::store_model::{Cell, ListFilter, Page, Param, SessionRow, Statement};
-use crate::types::{Row, Seconds};
+use crate::types::{Row, Seconds, SharedStore};
 use alerts::backend::lease;
 use core_auth::random::os_random;
 use core_config::reload::ReloadEngine;
@@ -221,4 +221,17 @@ pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Sem
         read: Arc::new(move |scope, request_id| Box::pin(pg_read(Arc::clone(&engine), Arc::clone(&permits), scope, request_id))),
         append: append_record,
     }
+}
+
+
+/// One lease per statement, dropped when the statement ends: no request holds one permit while it waits for another.
+pub fn pg_store_fn(engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> SharedStore {
+    let (shared_engine, shared_permits) = (Arc::clone(engine), Arc::clone(permits));
+    Arc::new(move |scope, statement: Statement| {
+        let (statement_engine, statement_permits) = (Arc::clone(&shared_engine), Arc::clone(&shared_permits));
+        Box::pin(async move {
+            let held = lease(&statement_engine, &statement_permits).await.map_err(StoreError::from)?;
+            pg_execute(&held.client, held.deadline, scope, statement).await
+        })
+    })
 }

@@ -246,6 +246,22 @@ fn the_body_is_counted_before_it_is_parsed_and_only_two_actions_exist() -> TestR
         }),
         "open_desktop"
     );
+    assert_eq!(
+        action_text(&IssueAction::OpenShell {
+            session_id: "s".to_owned(),
+            asset: "a".to_owned(),
+            ticket: "t".to_owned(),
+            requester: "r".to_owned(),
+            approvers: Vec::new(),
+            max_seconds: 1,
+            idle_seconds: 1
+        }),
+        "open_shell"
+    );
+    assert_eq!(
+        platform::commands::key_id_setting(command_issue::key::Role::Shell),
+        "commands.shell_key_id"
+    );
     assert_eq!(parse_body(&vec![b' '; BODY_LIMIT + 1]).err(), Some(TOO_LARGE));
     let (guard, buffer) = capture();
     assert_eq!(parse_body(&vec![b' '; BODY_LIMIT]).err(), Some(BAD_REQUEST));

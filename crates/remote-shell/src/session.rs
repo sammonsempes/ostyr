@@ -22,6 +22,8 @@ pub enum CloseReason {
     ChannelDead,
     UserClose,
     ClockSkew,
+    IssueFailed,
+    Abandoned,
 }
 
 

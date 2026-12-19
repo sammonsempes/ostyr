@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
-const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> | crash <agent> | next <agent> | sensitive <agent> <out-dir>";
+const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> [shell] | crash <agent> [shell] | next <agent> | sensitive <agent> <out-dir>";
 
 
 const TENANT: &str = "lab";
@@ -28,6 +28,18 @@ const KEY_ID: &str = "routine-lab";
 
 
 const SEED: [u8; 32] = [9; 32];
+
+
+const SHELL_SEED: [u8; 32] = [24; 32];
+
+
+const SHELL_KEY_ID: &str = "shell-lab";
+
+
+const SHELL_SECONDS: u32 = 600;
+
+
+const SHELL_IDLE_SECONDS: u32 = 120;
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -54,6 +66,42 @@ fn pair() -> Pair {
 }
 
 
+fn shell_pair() -> Pair {
+    let signing_key = SigningKey::from_bytes(&SHELL_SEED);
+    Pair {
+        key_id: SHELL_KEY_ID.to_owned(),
+        public_key: signing_key.verifying_key(),
+        signing_key,
+    }
+}
+
+
+fn action_for(shell: bool) -> IssueAction {
+    if shell {
+        IssueAction::OpenShell {
+            session_id: "shell-session-1".to_owned(),
+            asset: "srv-1".to_owned(),
+            ticket: "CHG-100".to_owned(),
+            requester: "alice".to_owned(),
+            approvers: vec!["bob".to_owned()],
+            max_seconds: SHELL_SECONDS,
+            idle_seconds: SHELL_IDLE_SECONDS,
+        }
+    } else {
+        IssueAction::Ping
+    }
+}
+
+
+fn class_word(shell: bool) -> &'static str {
+    if shell {
+        "sensitive"
+    } else {
+        "routine"
+    }
+}
+
+
 fn keys_for(pair: &Pair) -> TrustedKeys {
     let key = TrustedKey {
         class: KeyClass::Routine,
@@ -63,8 +111,17 @@ fn keys_for(pair: &Pair) -> TrustedKeys {
         revoked: false,
         actions: Some(BTreeSet::from(["ping".to_owned(), "collect_status".to_owned()])),
     };
+    let shell = shell_pair();
+    let shell_key = TrustedKey {
+        class: KeyClass::Sensitive,
+        public_key: shell.public_key,
+        not_before: 0,
+        not_after: now_seconds() + ONE_DAY,
+        revoked: false,
+        actions: Some(BTreeSet::from(["open_shell".to_owned()])),
+    };
     TrustedKeys {
-        keys: BTreeMap::from([(KEY_ID.to_owned(), key)]),
+        keys: BTreeMap::from([(KEY_ID.to_owned(), key), (SHELL_KEY_ID.to_owned(), shell_key)]),
     }
 }
 
@@ -83,9 +140,10 @@ fn aborting(_order: Order) -> PublishFuture {
 }
 
 
-async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent) -> Result<Vec<u64>, Box<dyn Error + Send + Sync>> {
+async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent, shell: bool) -> Result<Vec<u64>, Box<dyn Error + Send + Sync>> {
     let client = connect(&load_settings(&settings)?).await?;
     let pairs = ArcSwap::from_pointee(pair());
+    let shell_slot = ArcSwap::from_pointee(shell_pair());
     let keys = keys_for(&pairs.load());
     let refusals = AtomicU64::new(0);
     let clock = now_seconds;
@@ -98,6 +156,7 @@ async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent) ->
         release: None,
         policy: None,
         desktop: None,
+        shell: Some(&shell_slot),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -109,7 +168,7 @@ async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent) ->
     let request = IssueRequest {
         tenant: TENANT,
         agent_id: &agent,
-        action: IssueAction::Ping,
+        action: action_for(shell),
     };
     let mut numbers = Vec::new();
     for _round in 0..count {
@@ -119,12 +178,12 @@ async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent) ->
 }
 
 
-async fn concurrent(settings: &Path, connections: u64, total: u64, agent: &str) -> Result<(), Box<dyn Error>> {
+async fn concurrent(settings: &Path, connections: u64, total: u64, agent: &str, shell: bool) -> Result<(), Box<dyn Error>> {
     let sent: Sent = Arc::new(Mutex::new(Vec::new()));
     let tasks: Vec<_> = (0..connections)
         .map(|index| {
             let count = total / connections + u64::from(index < total % connections);
-            tokio::spawn(issue_many(settings.to_owned(), agent.to_owned(), count, Arc::clone(&sent)))
+            tokio::spawn(issue_many(settings.to_owned(), agent.to_owned(), count, Arc::clone(&sent), shell))
         })
         .collect();
     let mut issued = Vec::new();
@@ -132,7 +191,9 @@ async fn concurrent(settings: &Path, connections: u64, total: u64, agent: &str) 
         issued.extend(task.await?.map_err(|error| error.to_string())?);
     }
     let order = sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let expected: Vec<String> = (1..=total).map(|sequence| format!("{TENANT}:{agent}:{sequence}")).collect();
+    let expected: Vec<String> = (1..=total)
+        .map(|sequence| format!("{TENANT}:{agent}:{}:{sequence}", class_word(shell)))
+        .collect();
     let mut sorted = issued.clone();
     sorted.sort_unstable();
     let unique: BTreeSet<u64> = issued.iter().copied().collect();
@@ -150,9 +211,10 @@ async fn concurrent(settings: &Path, connections: u64, total: u64, agent: &str) 
 }
 
 
-async fn crash(settings: &Path, agent: &str) -> Result<(), Box<dyn Error>> {
+async fn crash(settings: &Path, agent: &str, shell: bool) -> Result<(), Box<dyn Error>> {
     let client = connect(&load_settings(settings)?).await?;
     let pairs = ArcSwap::from_pointee(pair());
+    let shell_slot = ArcSwap::from_pointee(shell_pair());
     let keys = keys_for(&pairs.load());
     let refusals = AtomicU64::new(0);
     let clock = now_seconds;
@@ -164,6 +226,7 @@ async fn crash(settings: &Path, agent: &str) -> Result<(), Box<dyn Error>> {
         release: None,
         policy: None,
         desktop: None,
+        shell: Some(&shell_slot),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -175,7 +238,7 @@ async fn crash(settings: &Path, agent: &str) -> Result<(), Box<dyn Error>> {
     let request = IssueRequest {
         tenant: TENANT,
         agent_id: agent,
-        action: IssueAction::Ping,
+        action: action_for(shell),
     };
     issue_order(&issuer, &request).await?;
     Ok(())
@@ -195,11 +258,17 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let mut out = stdout();
     match words.as_slice() {
         [settings, "init"] => init(Path::new(settings)).await,
-        [settings, "concurrent", connections, total, agent] => concurrent(Path::new(settings), connections.parse()?, total.parse()?, agent).await,
+        [settings, "concurrent", connections, total, agent] => {
+            concurrent(Path::new(settings), connections.parse()?, total.parse()?, agent, false).await
+        }
+        [settings, "concurrent", connections, total, agent, "shell"] => {
+            concurrent(Path::new(settings), connections.parse()?, total.parse()?, agent, true).await
+        }
         [settings, "sensitive", agent, out_dir] => crate::sensitive::issue_sensitive(Path::new(settings), agent, Path::new(out_dir)).await,
-        [settings, "crash", agent] => crash(Path::new(settings), agent).await,
+        [settings, "crash", agent] => crash(Path::new(settings), agent, false).await,
+        [settings, "crash", agent, "shell"] => crash(Path::new(settings), agent, true).await,
         [settings, "next", agent] => {
-            let numbers = issue_many(PathBuf::from(settings), (*agent).to_owned(), 1, Arc::new(Mutex::new(Vec::new())))
+            let numbers = issue_many(PathBuf::from(settings), (*agent).to_owned(), 1, Arc::new(Mutex::new(Vec::new())), false)
                 .await
                 .map_err(|error| error.to_string())?;
             writeln!(out, "next_sequence={numbers:?}")?;

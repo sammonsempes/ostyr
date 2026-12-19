@@ -6,7 +6,7 @@ use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use remote_shell::error::StoreError;
 use remote_shell::recording::{DataFrame, Direction, Header, Recording, Trailer};
-use remote_shell::serve::{cursor_text, list_page};
+use remote_shell::serve::{cursor_text, list_page, CLOSE_REASONS};
 use remote_shell::session::CloseReason;
 use remote_shell::store::{
     bytes_of, check_asset, close_of, decode_session, int_of, list_statement, reason_token, register_close, register_open, text_of, to_i64, CLOSE_SQL,
@@ -64,7 +64,7 @@ const LONG_SUBJECT: usize = 256;
 const FRAMES_IN_RECORDING: usize = 3;
 
 
-const TOKENS: usize = 6;
+const TOKENS: usize = 8;
 
 
 const IDX2: usize = 2;
@@ -748,6 +748,30 @@ fn the_second_migration_refuses_truncate_and_pins_the_reason_tokens() -> TestRes
 const THIRD_MIGRATION: usize = 2;
 
 
+const LAST_MIGRATION: usize = 9;
+
+
+#[test]
+fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
+    let last = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?;
+    assert_eq!(last.version, "rshell_0010");
+    assert!(last.sql.contains("DROP CONSTRAINT remote_shell_sessions_close_reason_token"));
+    let listed = last
+        .sql
+        .split("IN (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .ok_or("no reason list")?;
+    let mut in_sql: Vec<String> = listed.split(',').map(|token| token.trim().trim_matches('\'').to_owned()).collect();
+    let mut in_rust: Vec<String> = CLOSE_REASONS.iter().map(|reason| reason_token(*reason).to_owned()).collect();
+    in_sql.sort();
+    in_rust.sort();
+    assert_eq!(in_sql, in_rust);
+    assert!(in_rust.contains(&"issue_failed".to_owned()) && in_rust.contains(&"abandoned".to_owned()));
+    Ok(())
+}
+
+
 #[test]
 fn the_migrations_are_registered_in_order() -> TestResult {
     let versions: Vec<&str> = MIGRATIONS.iter().map(|migration| migration.version).collect();
@@ -762,7 +786,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0006",
             "rshell_0007",
             "rshell_0008",
-            "rshell_0009"
+            "rshell_0009",
+            "rshell_0010"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());
@@ -815,6 +840,8 @@ fn each_close_reason_has_its_own_lowercase_token() -> TestResult {
         reason_token(CloseReason::ChannelDead),
         reason_token(CloseReason::UserClose),
         reason_token(CloseReason::ClockSkew),
+        reason_token(CloseReason::IssueFailed),
+        reason_token(CloseReason::Abandoned),
     ];
     let distinct: std::collections::BTreeSet<&str> = tokens.iter().copied().collect();
     assert_eq!(distinct.len(), TOKENS);

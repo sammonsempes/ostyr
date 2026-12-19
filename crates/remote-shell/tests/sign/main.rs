@@ -3,21 +3,15 @@ mod common_types;
 mod fake;
 
 
-use agent_channel::model::{GateError, Identity, ShellGate};
-use agent_channel::shell_gate::{gate_add, gate_has_pending, lock_gate, new_gate};
-use agent_command::codec::decode_exact;
-use agent_command::model::{Action, Command, Envelope, KeyClass, TrustedKey, CLOCK_SKEW_SECONDS, EXCLUSIVE_ACTIONS};
-use agent_command::sign::{memory_signer, os_random};
-use agent_command::types::{BoxError, FillFn, SignerFn};
-use agent_command::verify::{check_scope, check_signature};
+use agent_channel::model::Identity;
+use agent_command::model::Action;
 use cmdb::model::Criticality;
 use common_types::TestResult;
 use core_auth::types::{RoleCatalog, RoleSet};
 use core_pg::scope::{tenant_scope, TenantScope};
-use ed25519_dalek::SigningKey;
 use fake::{handle, Db, Edit, Signed, Stored, StoredRequest};
 use remote_shell::agent_map::AgentMap;
-use remote_shell::error::{RequestError, SignError, StoreError};
+use remote_shell::error::{IssueFailure, RequestError, SignError, StoreError};
 use remote_shell::open::{Approval, Evidence, MfaProof, OpenRefusal, PERMISSION_REMOTE_SHELL_APPROVE, PERMISSION_REMOTE_SHELL_OPEN};
 use remote_shell::policy::ValidatedPolicy;
 use remote_shell::request::READ_SQL;
@@ -26,14 +20,16 @@ use remote_shell::sign::{
     check_request, sign_open_shell, CLAIM_SQL, MAX_PENDING_SHELLS_PER_TENANT, MAX_SIGN_DELAY_SECONDS, SEQUENCE_SQL, SIGN_LIFETIME_SECONDS,
     SIGN_STATE_SQL,
 };
-use remote_shell::sign_model::{SignInputs, SignedShell, Signing};
+use remote_shell::sign_model::{OrderRequest, Ordered, SignInputs, SignedShell, Signing};
 use remote_shell::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use remote_shell::store_model::{SessionRow, Statement};
-use remote_shell::types::{BoxedCause, Seconds};
-use std::cell::{Cell as Counter, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use remote_shell::types::{IssueFuture, Seconds};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::future::ready;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 
 const NOW: Seconds = 1_800_000_000;
@@ -46,12 +42,6 @@ const REQUEST_BEFORE_OPEN: Seconds = 20;
 
 
 const MFA_AGO: Seconds = 10;
-
-
-const SEED: u8 = 7;
-
-
-const KEY_BYTES: usize = 32;
 
 
 const CLOCK_MARGIN: i64 = 10;
@@ -100,16 +90,15 @@ const GLOBEX: &str = "globex";
 
 
 #[derive(Clone, Copy)]
-enum SequencePlan {
+enum IssuePlan {
     Counter,
     Fixed(u64),
-    Fail,
+    Fail(IssueFailure),
 }
 
 
 struct Setup {
     db: RefCell<Db>,
-    gate: Arc<ShellGate>,
     agents: AgentMap,
     scope: TenantScope,
     policy: ValidatedPolicy,
@@ -117,28 +106,9 @@ struct Setup {
     roles: RoleSet,
     evidence: Evidence,
     criticality: Option<Criticality>,
-    signer: Box<SignerFn>,
-    fill: FillFn,
-    plan: SequencePlan,
-    counter: Counter<u64>,
-    allocations: RefCell<Vec<(String, KeyClass)>>,
-}
-
-
-fn signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[SEED; KEY_BYTES])
-}
-
-
-fn trusted_key() -> TrustedKey {
-    TrustedKey {
-        class: KeyClass::Sensitive,
-        public_key: signing_key().verifying_key(),
-        not_before: 0,
-        not_after: u64::MAX,
-        revoked: false,
-        actions: Some(BTreeSet::from(["open_shell".to_owned()])),
-    }
+    plan: IssuePlan,
+    counter: AtomicU64,
+    orders: Arc<Mutex<Vec<OrderRequest>>>,
 }
 
 
@@ -193,15 +163,9 @@ fn agent_map(tenant: &str, agent: &str) -> AgentMap {
 }
 
 
-fn failing_fill(_buffer: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
-}
-
-
 fn setup() -> Result<Setup, Box<dyn Error>> {
     let setup = Setup {
         db: RefCell::new(Db::default()),
-        gate: new_gate(Box::new(|| NOW.unsigned_abs())),
         agents: agent_map(ACME, "agent-a"),
         scope: tenant_scope(ACME)?,
         policy: ValidatedPolicy::default(),
@@ -209,11 +173,9 @@ fn setup() -> Result<Setup, Box<dyn Error>> {
         roles: roles(&["operator"]),
         evidence: evidence_at(NOW),
         criticality: Some(Criticality::Low),
-        signer: memory_signer(signing_key()),
-        fill: os_random,
-        plan: SequencePlan::Counter,
-        counter: Counter::new(0),
-        allocations: RefCell::new(Vec::new()),
+        plan: IssuePlan::Counter,
+        counter: AtomicU64::new(0),
+        orders: Arc::new(Mutex::new(Vec::new())),
     };
     seed(&setup, &row_at(NOW));
     Ok(setup)
@@ -245,20 +207,23 @@ fn seed(setup: &Setup, row: &SessionRow) {
 }
 
 
+fn issued(orders: &Mutex<Vec<OrderRequest>>, (plan, counter): (IssuePlan, &AtomicU64), order: OrderRequest) -> IssueFuture {
+    if let Ok(mut held) = orders.lock() {
+        held.push(order);
+    }
+    let outcome = match plan {
+        IssuePlan::Fixed(value) => Ok(Ordered { sequence: value }),
+        IssuePlan::Fail(failure) => Err(failure),
+        IssuePlan::Counter => Ok(Ordered {
+            sequence: counter.fetch_add(1, Ordering::SeqCst) + 1,
+        }),
+    };
+    Box::pin(ready(outcome))
+}
+
+
 async fn attempt(setup: &Setup, row: &SessionRow, now: Seconds) -> Result<SignedShell, SignError> {
     let mut exec = |scope: &TenantScope, statement: Statement| handle(&setup.db, scope, statement);
-    let mut allocate = |agent: &str, class: KeyClass| -> Result<u64, BoxedCause> {
-        setup.allocations.borrow_mut().push((agent.to_owned(), class));
-        match setup.plan {
-            SequencePlan::Fixed(value) => Ok(value),
-            SequencePlan::Fail => Err("allocator down".into()),
-            SequencePlan::Counter => {
-                let next = setup.counter.get() + 1;
-                setup.counter.set(next);
-                Ok(next)
-            }
-        }
-    };
     let inputs = SignInputs {
         policy: &setup.policy,
         catalog: &setup.catalog,
@@ -266,22 +231,27 @@ async fn attempt(setup: &Setup, row: &SessionRow, now: Seconds) -> Result<Signed
         criticality: setup.criticality,
         evidence: &setup.evidence,
     };
-    let mut signing = Signing {
+    let (orders, plan, counter) = (&setup.orders, setup.plan, &setup.counter);
+    let issue = |order: OrderRequest| issued(orders, (plan, counter), order);
+    let signing = Signing {
         key_id: "shell-key",
-        next_sequence: &mut allocate,
-        fill: setup.fill,
-        signer: &*setup.signer,
-        gate: &setup.gate,
+        issue: &issue,
     };
-    sign_open_shell(&mut exec, &setup.scope, row, &inputs, &setup.agents, &mut signing, now).await
+    sign_open_shell(&mut exec, &setup.scope, row, &inputs, &setup.agents, &signing, now).await
+}
+
+
+fn orders(setup: &Setup) -> Vec<OrderRequest> {
+    setup
+        .orders
+        .lock()
+        .map(|held| held.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
 }
 
 
 fn nothing_happened(setup: &Setup) -> bool {
-    setup.db.borrow().statements.iter().all(|sql| *sql == READ_SQL)
-        && setup.db.borrow().signed.is_empty()
-        && lock_gate(&setup.gate).pending.is_empty()
-        && setup.allocations.borrow().is_empty()
+    setup.db.borrow().statements.iter().all(|sql| *sql == READ_SQL) && setup.db.borrow().signed.is_empty() && orders(setup).is_empty()
 }
 
 
@@ -293,31 +263,37 @@ fn identity(agent: &str) -> Identity {
 }
 
 
-fn decoded(signed: &SignedShell) -> Result<(Envelope, Command), Box<dyn Error>> {
-    let envelope: Envelope = decode_exact(&signed.envelope)?;
-    let command: Command = decode_exact(&envelope.command)?;
-    Ok((envelope, command))
+fn open_shell_of(order: &OrderRequest) -> Option<(&String, &Vec<String>, u32, u32)> {
+    match &order.action {
+        Action::OpenShell {
+            session_id,
+            approvers,
+            max_seconds,
+            idle_seconds,
+            ..
+        } => Some((session_id, approvers, *max_seconds, *idle_seconds)),
+        _other => None,
+    }
 }
 
 
 #[tokio::test]
-async fn a_signed_shell_verifies_and_matches_the_row_the_record_and_the_gate() -> TestResult {
+async fn a_signed_shell_matches_the_row_the_record_and_the_order_asked_of_the_issuer() -> TestResult {
     let setup = setup()?;
     let signed = attempt(&setup, &row_at(NOW), NOW).await?;
-    let (envelope, command) = decoded(&signed)?;
-    check_signature(&trusted_key(), &envelope)?;
-    check_scope(&trusted_key(), &command.action, EXCLUSIVE_ACTIONS)?;
     assert_eq!(signed.identity, identity("agent-a"));
-    assert_eq!(envelope.key_id, "shell-key");
-    assert_eq!(command.key_id, "shell-key");
-    assert_eq!(command.key_class, KeyClass::Sensitive);
-    assert_eq!(command.agent_id, "agent-a");
-    assert_eq!(command.tenant, ACME);
-    assert_eq!(command.issued_at, NOW.unsigned_abs());
-    assert_eq!(command.expires_at, NOW.unsigned_abs() + SIGN_LIFETIME_SECONDS.unsigned_abs());
-    assert_eq!(command.sequence, FIRST_SEQUENCE);
+    assert_eq!(signed.sequence, FIRST_SEQUENCE);
+    assert_eq!(signed.expires_at, NOW + SIGN_LIFETIME_SECONDS);
+    assert_eq!((signed.max_seconds, signed.idle_seconds), (MAX_SECONDS_DEFAULT, IDLE_SECONDS_DEFAULT));
+    let asked = orders(&setup);
+    assert_eq!(asked.len(), 1);
+    let order = asked.first().ok_or("no order")?;
     assert_eq!(
-        command.action,
+        (order.tenant.as_str(), order.agent_id.as_str(), order.issued_at),
+        (ACME, "agent-a", NOW.unsigned_abs())
+    );
+    assert_eq!(
+        order.action,
         Action::OpenShell {
             session_id: SESSION.to_owned(),
             asset: "host-7".to_owned(),
@@ -328,7 +304,6 @@ async fn a_signed_shell_verifies_and_matches_the_row_the_record_and_the_gate() -
             idle_seconds: IDLE_SECONDS_DEFAULT,
         }
     );
-    assert_eq!(*setup.allocations.borrow(), vec![("agent-a".to_owned(), KeyClass::Sensitive)]);
     let db = setup.db.borrow();
     let recorded: Vec<&Signed> = db.signed.iter().collect();
     assert_eq!(recorded.len(), 1);
@@ -340,9 +315,6 @@ async fn a_signed_shell_verifies_and_matches_the_row_the_record_and_the_gate() -
         && entry.issued_at == NOW
         && entry.expires_at == NOW + SIGN_LIFETIME_SECONDS
         && entry.sequence == Some(1)));
-    assert!(gate_has_pending(&setup.gate, &identity("agent-a")));
-    let deadlines: Vec<u64> = lock_gate(&setup.gate).pending.values().map(|pending| pending.start_deadline).collect();
-    assert_eq!(deadlines, vec![command.expires_at + CLOCK_SKEW_SECONDS]);
     assert_eq!(db.statements, vec![READ_SQL, CLAIM_SQL, SEQUENCE_SQL]);
     Ok(())
 }
@@ -360,15 +332,18 @@ async fn the_approver_comes_from_the_recomputed_decision() -> TestResult {
     }];
     setup.evidence.approver_roles = BTreeMap::from([("bob".to_owned(), roles(&["approver"]))]);
     let signed = attempt(&setup, &row_at(NOW), NOW).await?;
-    let (_, command) = decoded(&signed)?;
-    assert!(matches!(command.action, Action::OpenShell { ref approvers, .. } if *approvers == vec!["bob".to_owned()]));
+    assert_eq!(signed.sequence, FIRST_SEQUENCE);
+    let asked = orders(&setup);
+    assert!(asked
+        .iter()
+        .all(|order| open_shell_of(order).is_some_and(|(_, approvers, _, _)| *approvers == vec!["bob".to_owned()])));
     assert!(setup.db.borrow().signed.iter().all(|entry| entry.approvers == "bob"));
     Ok(())
 }
 
 
 #[tokio::test]
-async fn a_denied_decision_signs_nothing() -> TestResult {
+async fn an_order_is_issued_only_from_an_allowed_row() -> TestResult {
     let mut setup = setup()?;
     setup.evidence.mfa = None;
     assert!(matches!(
@@ -440,8 +415,7 @@ async fn a_closed_row_and_a_row_closed_after_the_read_are_refused() -> TestResul
         .for_each(|stored| stored.row.closed_at = Some(NOW));
     assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::Closed)));
     assert!(setup.db.borrow().signed.is_empty());
-    assert!(lock_gate(&setup.gate).pending.is_empty());
-    assert!(setup.allocations.borrow().is_empty());
+    assert!(orders(&setup).is_empty());
     assert_eq!(setup.db.borrow().statements, vec![READ_SQL, CLAIM_SQL, SIGN_STATE_SQL]);
     Ok(())
 }
@@ -544,7 +518,7 @@ async fn a_session_id_the_agent_refuses_is_refused_before_the_record() -> TestRe
 
 
 #[tokio::test]
-async fn an_approver_with_a_leading_dash_touches_neither_record_nor_gate() -> TestResult {
+async fn an_approver_with_a_leading_dash_touches_neither_record_nor_issuer() -> TestResult {
     let mut setup = setup()?;
     setup.criticality = Some(Criticality::Critical);
     setup.evidence.approvals = vec![Approval {
@@ -585,29 +559,27 @@ async fn a_clock_before_the_epoch_or_at_the_end_of_time_is_refused() -> TestResu
 
 
 #[tokio::test]
-async fn two_calls_for_one_session_give_one_envelope_and_one_gate_entry() -> TestResult {
+async fn two_calls_for_one_session_give_one_order() -> TestResult {
     let setup = setup()?;
     let first = attempt(&setup, &row_at(NOW), NOW).await;
     let second = attempt(&setup, &row_at(NOW), NOW).await;
     assert!(first.is_ok());
     assert!(matches!(second, Err(SignError::AlreadySigned)));
     assert_eq!(setup.db.borrow().signed.len(), 1);
-    assert_eq!(lock_gate(&setup.gate).pending.len(), 1);
-    assert_eq!(setup.allocations.borrow().len(), 1);
+    assert_eq!(orders(&setup).len(), 1);
     Ok(())
 }
 
 
 #[tokio::test]
-async fn the_same_session_for_another_agent_is_refused_at_the_record_and_never_reaches_the_gate() -> TestResult {
+async fn the_same_session_for_another_agent_is_refused_at_the_record_and_never_reaches_the_issuer() -> TestResult {
     let mut setup = setup()?;
     attempt(&setup, &row_at(NOW), NOW).await?;
     setup.agents = agent_map(ACME, "agent-b");
     assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::AlreadySigned)));
-    assert_eq!(lock_gate(&setup.gate).pending.len(), 1);
-    assert!(!gate_has_pending(&setup.gate, &identity("agent-b")));
-    assert!(gate_has_pending(&setup.gate, &identity("agent-a")));
-    assert_eq!(setup.allocations.borrow().len(), 1);
+    let asked = orders(&setup);
+    assert_eq!(asked.len(), 1);
+    assert!(asked.iter().all(|order| order.agent_id == "agent-a"));
     Ok(())
 }
 
@@ -625,7 +597,7 @@ async fn an_unknown_session_or_another_open_time_is_a_row_mismatch() -> TestResu
     };
     assert!(matches!(attempt(&setup, &other_time, NOW).await, Err(SignError::RowMismatch)));
     assert!(setup.db.borrow().signed.is_empty());
-    assert!(lock_gate(&setup.gate).pending.is_empty());
+    assert!(orders(&setup).is_empty());
     Ok(())
 }
 
@@ -654,8 +626,7 @@ async fn the_per_tenant_cap_counts_only_unexpired_rows() -> TestResult {
     assert_eq!(usize::try_from(MAX_PENDING_SHELLS_PER_TENANT)?, TENANT_CAP);
     unexpired_rows(&setup, TENANT_CAP, NOW + 1);
     assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::TenantFull)));
-    assert!(lock_gate(&setup.gate).pending.is_empty());
-    assert!(setup.allocations.borrow().is_empty());
+    assert!(orders(&setup).is_empty());
     setup.db.borrow_mut().signed.clear();
     unexpired_rows(&setup, TENANT_CAP - 1, NOW + 1);
     unexpired_rows(&setup, 1, NOW - 1);
@@ -669,69 +640,49 @@ async fn a_claim_refused_for_no_visible_reason_is_unclaimed() -> TestResult {
     let setup = setup()?;
     setup.db.borrow_mut().refuse_claim = true;
     assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::Unclaimed)));
-    assert!(lock_gate(&setup.gate).pending.is_empty());
+    assert!(orders(&setup).is_empty());
     Ok(())
 }
 
 
 #[tokio::test]
-async fn a_full_gate_signs_nothing_and_the_session_stays_burnt() -> TestResult {
-    let setup = setup()?;
-    (0..TENANT_CAP).try_for_each(|index| gate_add(&setup.gate, ACME, &format!("filler-{index}"), "filler", NOW.unsigned_abs() + 1, 1))?;
-    assert!(matches!(
-        attempt(&setup, &row_at(NOW), NOW).await,
-        Err(SignError::Gate(GateError::TenantFull))
-    ));
-    assert!(setup.allocations.borrow().is_empty());
-    assert_eq!(setup.db.borrow().signed.len(), 1);
-    assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::AlreadySigned)));
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn a_duplicate_gate_key_is_refused_by_name() -> TestResult {
-    let setup = setup()?;
-    gate_add(&setup.gate, ACME, "agent-a", SESSION, NOW.unsigned_abs() + 1, 1)?;
-    assert!(matches!(
-        attempt(&setup, &row_at(NOW), NOW).await,
-        Err(SignError::Gate(GateError::Duplicate))
-    ));
-    assert!(setup.allocations.borrow().is_empty());
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn the_sequence_is_the_allocators_never_a_private_counter() -> TestResult {
+async fn the_sequence_is_the_issuers_never_a_private_counter() -> TestResult {
     let mut setup = setup()?;
-    setup.plan = SequencePlan::Fixed(FIXED_SEQUENCE);
+    setup.plan = IssuePlan::Fixed(FIXED_SEQUENCE);
     let signed = attempt(&setup, &row_at(NOW), NOW).await?;
-    let (_, command) = decoded(&signed)?;
-    assert_eq!(command.sequence, FIXED_SEQUENCE);
+    assert_eq!(signed.sequence, FIXED_SEQUENCE);
     assert!(setup.db.borrow().signed.iter().all(|entry| entry.sequence == Some(FIXED_SEQUENCE_STORED)));
     Ok(())
 }
 
 
 #[tokio::test]
-async fn signing_failures_return_no_envelope_and_burn_the_session() -> TestResult {
-    let mut setup = setup()?;
-    setup.plan = SequencePlan::Fail;
-    assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::Sequence(_))));
-    let mut nonce = self::setup()?;
-    nonce.fill = failing_fill;
-    assert!(matches!(attempt(&nonce, &row_at(NOW), NOW).await, Err(SignError::Nonce(_))));
-    let mut signer = self::setup()?;
-    signer.signer = Box::new(|_message| -> Result<Vec<u8>, BoxError> { Err("signer down".into()) });
-    assert!(matches!(attempt(&signer, &row_at(NOW), NOW).await, Err(SignError::Sign(_))));
-    let mut huge = self::setup()?;
-    huge.plan = SequencePlan::Fixed(u64::MAX);
+async fn an_issuer_failure_returns_no_order_and_burns_the_session() -> TestResult {
+    for failure in [
+        IssueFailure::NoKey,
+        IssueFailure::SequenceGap,
+        IssueFailure::Unconfirmed,
+        IssueFailure::Failed,
+    ] {
+        let mut setup = self::setup()?;
+        setup.plan = IssuePlan::Fail(failure);
+        let refused = attempt(&setup, &row_at(NOW), NOW).await;
+        assert!(matches!(refused, Err(SignError::Issue(found)) if found == failure));
+        assert_eq!(setup.db.borrow().signed.len(), 1);
+        assert!(setup.db.borrow().signed.iter().all(|entry| entry.sequence.is_none()));
+        assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::AlreadySigned)));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_sequence_beyond_the_register_is_refused_after_the_order() -> TestResult {
+    let mut huge = setup()?;
+    huge.plan = IssuePlan::Fixed(u64::MAX);
     assert!(matches!(attempt(&huge, &row_at(NOW), NOW).await, Err(SignError::SequenceRange)));
-    [&setup, &nonce, &signer, &huge].iter().try_for_each(|burnt| {
-        let recorded = burnt.db.borrow().signed.len() == 1;
-        recorded.then_some(()).ok_or("the burnt session was not recorded")
-    })?;
+    assert_eq!(orders(&huge).len(), 1);
+    assert_eq!(huge.db.borrow().signed.len(), 1);
     Ok(())
 }
 
@@ -741,14 +692,14 @@ async fn a_store_failure_is_returned_at_each_statement() -> TestResult {
     let claim = setup()?;
     claim.db.borrow_mut().fail_on = Some(CLAIM_SQL);
     assert!(matches!(attempt(&claim, &row_at(NOW), NOW).await, Err(SignError::Store(_))));
-    assert!(lock_gate(&claim.gate).pending.is_empty());
+    assert!(orders(&claim).is_empty());
     let state = setup()?;
     state.db.borrow_mut().refuse_claim = true;
     state.db.borrow_mut().fail_on = Some(SIGN_STATE_SQL);
     assert!(matches!(attempt(&state, &row_at(NOW), NOW).await, Err(SignError::Store(_))));
     let sequence = setup()?;
     sequence.db.borrow_mut().fail_on = Some(SEQUENCE_SQL);
-    assert!(matches!(attempt(&sequence, &row_at(NOW), NOW).await, Err(SignError::Store(_))));
+    assert!(matches!(attempt(&sequence, &row_at(NOW), NOW).await, Err(SignError::SequenceStore(_))));
     let empty = setup()?;
     empty.db.borrow_mut().empty_sequence = true;
     assert!(matches!(attempt(&empty, &row_at(NOW), NOW).await, Err(SignError::SequenceRecord)));
@@ -857,7 +808,7 @@ async fn a_register_row_that_differs_in_any_field_is_a_row_mismatch() -> TestRes
         seed(&setup, stored);
         assert!(matches!(attempt(&setup, &row_at(NOW), NOW).await, Err(SignError::RowMismatch)));
         assert!(setup.db.borrow().signed.is_empty());
-        assert!(lock_gate(&setup.gate).pending.is_empty());
+        assert!(orders(&setup).is_empty());
     }
     Ok(())
 }
@@ -938,8 +889,10 @@ async fn the_decision_checks_the_proof_and_the_approvals_against_the_request_tim
     ));
     setup.evidence.approvals = vec![approval(NOW - MFA_AGO)];
     let signed = attempt(&setup, &row_at(NOW), NOW).await?;
-    let (_, command) = decoded(&signed)?;
-    assert!(matches!(command.action, Action::OpenShell { ref approvers, .. } if *approvers == vec!["bob".to_owned()]));
+    assert_eq!(signed.sequence, FIRST_SEQUENCE);
+    assert!(orders(&setup)
+        .iter()
+        .all(|order| open_shell_of(order).is_some_and(|(_, approvers, _, _)| *approvers == vec!["bob".to_owned()])));
     Ok(())
 }
 

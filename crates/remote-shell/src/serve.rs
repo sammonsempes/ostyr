@@ -30,13 +30,15 @@ pub const MAX_YEAR: i32 = 9999;
 pub const MIN_FRAMES: i64 = HEADER_AND_TRAILER_FRAMES as i64;
 
 
-pub const CLOSE_REASONS: [CloseReason; 6] = [
+pub const CLOSE_REASONS: [CloseReason; 8] = [
     CloseReason::IdleTimeout,
     CloseReason::MaxDuration,
     CloseReason::RecordingFailed,
     CloseReason::ChannelDead,
     CloseReason::UserClose,
     CloseReason::ClockSkew,
+    CloseReason::IssueFailed,
+    CloseReason::Abandoned,
 ];
 
 

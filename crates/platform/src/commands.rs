@@ -128,7 +128,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 12] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 15] = [
     "agent",
     "action",
     "sequence",
@@ -141,6 +141,9 @@ pub const AUDIT_DECLARED_KEYS: [&str; 12] = [
     "approval_request",
     "approved_by",
     "criticality",
+    "shell_id",
+    "asset",
+    "requester",
 ];
 
 
@@ -443,6 +446,7 @@ pub fn key_id_setting(role: Role) -> &'static str {
         Role::Release => SETTING_RELEASE_KEY_ID,
         Role::Policy => SETTING_POLICY_KEY_ID,
         Role::Desktop => "commands.desktop_key_id",
+        Role::Shell => "commands.shell_key_id",
     }
 }
 
@@ -580,6 +584,7 @@ pub fn action_text(action: &IssueAction) -> &'static str {
         IssueAction::Update { .. } => "update",
         IssueAction::ChangePolicy { .. } => "change_policy",
         IssueAction::OpenDesktop { .. } => "open_desktop",
+        IssueAction::OpenShell { .. } => "open_shell",
     }
 }
 
@@ -708,6 +713,18 @@ pub fn action_parameters(action: &IssueAction) -> Vec<(&'static str, String)> {
     match action {
         IssueAction::Update { version, .. } => vec![("version", version.clone())],
         IssueAction::ChangePolicy { version, policy } => vec![("version", version.to_string()), ("policy_digest", policy_digest(policy))],
+        IssueAction::OpenShell {
+            session_id,
+            asset,
+            requester,
+            approvers,
+            ..
+        } => vec![
+            ("shell_id", session_id.clone()),
+            ("asset", asset.clone()),
+            ("requester", requester.clone()),
+            ("approved_by", approvers.join(",")),
+        ],
         _ => Vec::new(),
     }
 }
@@ -866,6 +883,7 @@ pub async fn run_issue(
         release: release.as_ref(),
         policy: policy.as_ref(),
         desktop: None,
+        shell: None,
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,

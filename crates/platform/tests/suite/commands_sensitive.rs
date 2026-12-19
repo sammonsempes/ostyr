@@ -124,6 +124,12 @@ const FIRST_BYTE: u8 = 15;
 const REPEATED_BYTE: u8 = 0xaa;
 
 
+const SHELL_MAX_SECONDS: u32 = 60;
+
+
+const SHELL_IDLE_SECONDS: u32 = 30;
+
+
 #[derive(Clone, Copy)]
 pub struct Wiring {
     pub release: bool,
@@ -549,6 +555,26 @@ fn the_name_grammar_the_signature_text_and_the_digest_have_fixed_forms() -> Test
     assert_eq!((action_text(&stub_update()), action_text(&stub_policy())), ("update", "change_policy"));
     assert!(action_parameters(&command_issue::issue::IssueAction::Ping).is_empty());
     assert_eq!(action_parameters(&stub_policy()).len(), SECOND);
+    let shell = command_issue::issue::IssueAction::OpenShell {
+        session_id: "s1".to_owned(),
+        asset: "host-1".to_owned(),
+        ticket: "INC-1".to_owned(),
+        requester: "alice".to_owned(),
+        approvers: vec!["carol".to_owned(), "dave".to_owned()],
+        max_seconds: SHELL_MAX_SECONDS,
+        idle_seconds: SHELL_IDLE_SECONDS,
+    };
+    let recorded = action_parameters(&shell);
+    assert_eq!(
+        recorded,
+        vec![
+            ("shell_id", "s1".to_owned()),
+            ("asset", "host-1".to_owned()),
+            ("requester", "alice".to_owned()),
+            ("approved_by", "carol,dave".to_owned())
+        ]
+    );
+    assert!(recorded.iter().all(|(key, _value)| platform::commands::AUDIT_DECLARED_KEYS.contains(key)));
     Ok(())
 }
 
