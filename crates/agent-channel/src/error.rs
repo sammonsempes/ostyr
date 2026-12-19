@@ -192,6 +192,10 @@ pub enum ChannelError {
     DesktopClaim,
     #[error("the desktop reply is refused")]
     DesktopReply,
+    #[error("the shell claim cannot be built or signed")]
+    ShellClaim,
+    #[error("the shell claim reply is refused")]
+    ShellReply,
     #[error("the selected endpoint failed, the run ends and the next one selects again")]
     EndpointLost,
     #[error("the server closed the event stream with {unacknowledged} batches unacknowledged")]
