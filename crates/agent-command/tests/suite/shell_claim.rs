@@ -7,10 +7,11 @@ use agent_command::desktop_claim::{
 use agent_command::error::{ClaimError, CommandError, ReplyError, SealError};
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys, CLOCK_SKEW_SECONDS};
 use agent_command::shell_claim::{
-    check_shell_reply, derive_shell_key, encode_shell_claim, new_shell_secret, open_secret, parse_shell_claim, seal_secret, shell_claim_bytes,
-    shell_context, shell_reply_bytes, sign_shell_reply, ParsedShellClaim, ShellClaimFields, ShellReplyExpectation, ShellReplyFields,
-    MAX_SHELL_CLAIM_BYTES, MAX_SHELL_REPLY_BYTES, SHELL_CLAIM_TAG, SHELL_REPLY_TAG, SHELL_SEALED_BYTES, SHELL_SECRET_BYTES,
+    check_shell_reply, encode_shell_claim, new_shell_secret, open_secret, parse_shell_claim, seal_secret, shell_claim_bytes, shell_context,
+    shell_reply_bytes, sign_shell_reply, ParsedShellClaim, ShellClaimFields, ShellReplyExpectation, ShellReplyFields, MAX_SHELL_CLAIM_BYTES,
+    MAX_SHELL_REPLY_BYTES, SHELL_CLAIM_TAG, SHELL_REPLY_TAG, SHELL_SEALED_BYTES, SHELL_SECRET_BYTES,
 };
+use agent_command::shell_frame::{derive_keys, send_key, Role};
 use agent_command::sign::memory_signer;
 use agent_command::types::{ClaimSecret, SignerFn};
 use hpke::aead::ChaCha20Poly1305;
@@ -227,9 +228,15 @@ fn round_trip_claim_reply_secret() -> TestResult {
     assert_eq!(sealed.len(), SHELL_SEALED_BYTES);
     let opened = open_secret(&claim_secret, &claim, &sealed)?;
     let original = new_shell_secret(fill_b)?;
-    assert_eq!(*derive_shell_key(&opened, b"ctx"), *derive_shell_key(&original, b"ctx"));
-    assert_ne!(*derive_shell_key(&opened, b"ctx"), *derive_shell_key(&opened, b"other"));
-    assert_ne!(*derive_shell_key(&opened, b"ctx"), *derive_shell_key(&new_shell_secret(fill_c)?, b"ctx"));
+    let opened_keys = derive_keys(opened, Role::Agent, TENANT, AGENT, SESSION)?;
+    assert_eq!(
+        send_key(&opened_keys),
+        send_key(&derive_keys(original, Role::Agent, TENANT, AGENT, SESSION)?)
+    );
+    assert_ne!(
+        send_key(&opened_keys),
+        send_key(&derive_keys(new_shell_secret(fill_c)?, Role::Agent, TENANT, AGENT, SESSION)?)
+    );
     assert!(frame.len() <= MAX_SHELL_REPLY_BYTES);
     Ok(())
 }
