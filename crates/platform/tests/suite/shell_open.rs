@@ -1,0 +1,702 @@
+use crate::binary::{accepting, act_then_interrupt, edit_then_reload, fake_with, refused_with, run_to_end, write_site, CLOSED_PORT};
+use crate::commands::{audit_text, published, site_with_shell, Site, SHELL_MODULES};
+use crate::commands_site::{
+    commands_lines, commands_lines_for, private_text, public_hex, seed_hex, ROUTINE_ACTIONS, ROUTINE_KEY_ID, ROUTINE_SEED_BYTE, STATUS_BAD_REQUEST,
+    STATUS_FORBIDDEN, STATUS_UNAUTHORIZED,
+};
+use crate::fixture::{call, config_in, seed_accounts, APPROVER, PASSWORD};
+use crate::nats_stub::lock;
+use crate::types::{TestError, TestResult};
+use agent_command::model::Action;
+use axum::body::Body;
+use command_issue::error::{IssueError, KeyRefusal};
+use command_issue::issue::{IssueAction, Issued};
+use command_issue::limits::Limits;
+use command_issue::order::PublishRefusal;
+use core_api::model::Requirement;
+use core_api::routes::route_key;
+use core_api::state::lock_auth;
+use core_auth::model::Session;
+use core_auth::session::hash_token;
+use core_config::reload::{reload, ReloadOutcome};
+use core_config::types::SettingsMap;
+use platform::error::PlatformError;
+use platform::merge::{
+    migration_plan, module_access, module_parts, start_only_keys, Runtimes, Selected, BASE_START_ONLY, SETTING_SHELL_AGENTS_FILE,
+    SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_SEED_FILE,
+};
+use platform::model::Module;
+use platform::shell_open::{
+    failure_of, open_shell_open, shell_action_of, shell_issuer, shell_open_backend, shell_open_files_of, subject_of, ShellPath,
+};
+use remote_shell::error::IssueFailure;
+use remote_shell::sign_model::{OrderRequest, Ordered};
+use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use time::OffsetDateTime;
+use tokio::sync::Semaphore;
+
+
+const SHELL_KEY_ID: &str = "shell-1";
+
+
+const SECOND_KEY_ID: &str = "shell-2";
+
+
+const SHELL_SEED_BYTE: u8 = 31;
+
+
+const SECOND_SEED_BYTE: u8 = 32;
+
+
+const FAR_FUTURE: u64 = 4_000_000_000;
+
+
+const NOW: u64 = 1_800_000_000;
+
+
+const POOL: usize = 4;
+
+
+const OPEN_PATH: &str = "/remote-shell/sessions";
+
+
+const SESSION_ID: &str = "0123456789abcdef0123456789abcdef";
+
+
+const MAX_SECONDS: u32 = 600;
+
+
+const IDLE_SECONDS: u32 = 300;
+
+
+const HTTP_BUFFER: usize = 8_192;
+
+
+const STATUS_OK: u16 = 200;
+
+
+const STORE_STATUS: u64 = 503;
+
+
+const STORE_CODE: u64 = 10_077;
+
+
+const HTTP_SECONDS: u64 = 10;
+
+
+fn keys_text() -> String {
+    let entry = |id: &str, class: &str, byte: u8, actions: &str| {
+        format!(
+            "  - id: {id}\n    class: {class}\n    public_key: {}\n    not_before: 0\n    not_after: {FAR_FUTURE}\n    actions: {actions}\n",
+            public_hex(byte)
+        )
+    };
+    format!(
+        "keys:\n{}{}{}",
+        entry(ROUTINE_KEY_ID, "routine", ROUTINE_SEED_BYTE, ROUTINE_ACTIONS),
+        entry(SHELL_KEY_ID, "sensitive", SHELL_SEED_BYTE, "[open_shell]"),
+        entry(SECOND_KEY_ID, "sensitive", SECOND_SEED_BYTE, "[open_shell]")
+    )
+}
+
+
+/// The four shell settings and the files they name, written under `dir`.
+pub fn shell_lines(dir: &Path) -> Result<String, TestError> {
+    fs::write(dir.join("routine-keys.yaml"), keys_text())?;
+    private_text(&dir.join("shell.seed"), &format!("{}\n", seed_hex(SHELL_SEED_BYTE)))?;
+    private_text(&dir.join("shell2.seed"), &format!("{}\n", seed_hex(SECOND_SEED_BYTE)))?;
+    fs::write(
+        dir.join("shell-agents.yaml"),
+        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n",
+    )?;
+    fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: critical\n")?;
+    Ok(format!(
+        "  {SETTING_SHELL_SEED_FILE}: {}\n  {SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}\n  {SETTING_SHELL_AGENTS_FILE}: {}\n  {SETTING_SHELL_POLICY_FILE}: {}\n",
+        dir.join("shell.seed").display(),
+        dir.join("shell-agents.yaml").display(),
+        dir.join("shell-policy.yaml").display(),
+    ))
+}
+
+
+pub async fn shell_site() -> Result<Site, TestError> {
+    site_with_shell(Limits::default(), POOL, &shell_lines, &|runtime| runtime).await
+}
+
+
+fn runtime_of(site: &Site) -> Result<&platform::shell_open::ShellOpenRuntime, TestError> {
+    Ok(site.shell.as_ref().ok_or("no shell runtime")?)
+}
+
+
+fn path_of(site: &Site, permits: usize) -> Result<Arc<ShellPath>, TestError> {
+    Ok(Arc::new(ShellPath {
+        runtime: runtime_of(site)?.clone(),
+        engine: Arc::clone(&site.engine),
+        permits: Arc::new(Semaphore::new(permits)),
+    }))
+}
+
+
+fn open_order(now: u64) -> OrderRequest {
+    OrderRequest {
+        tenant: "acme".to_owned(),
+        agent_id: "agent1".to_owned(),
+        action: Action::OpenShell {
+            session_id: SESSION_ID.to_owned(),
+            asset: "web01".to_owned(),
+            ticket: "INC-1".to_owned(),
+            requester: "alice".to_owned(),
+            approvers: vec!["bob".to_owned()],
+            max_seconds: MAX_SECONDS,
+            idle_seconds: IDLE_SECONDS,
+        },
+        issued_at: now,
+    }
+}
+
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
+}
+
+
+pub fn plant(site: &Site, user: &str, permissions: &[&str]) -> Result<String, TestError> {
+    let state = site.listener.state.get().ok_or("no state")?;
+    let token = format!("planted-{user}");
+    let now = OffsetDateTime::now_utc();
+    lock_auth(state).sessions.insert(
+        hash_token(&token),
+        Session {
+            user: user.to_owned(),
+            created_at: now,
+            last_seen: now,
+            idp: None,
+        },
+    );
+    let mut catalog = (*state.catalog.load_full()).clone();
+    catalog.insert(APPROVER.to_owned(), core_auth::rbac::permission_set(permissions));
+    state.catalog.store(Arc::new(catalog));
+    Ok(token)
+}
+
+
+#[tokio::test]
+async fn an_order_is_signed_with_the_shell_key_published_once_and_audited_before_the_publish() -> TestResult {
+    let site = shell_site().await?;
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    assert_eq!(&*issuer.key_id, SHELL_KEY_ID);
+    let ordered = (issuer.issue)(open_order(NOW)).await?;
+    assert_eq!(ordered, Ordered { sequence: 1 });
+    let sent = published(&site);
+    assert_eq!(sent.len(), 1);
+    assert!(sent.iter().all(|(subject, headers, payload)| subject == "orders.acme.agent1"
+        && headers.contains("acme:agent1:sensitive:1")
+        && contains(payload, SHELL_KEY_ID)));
+    assert!(sent.iter().all(|(_subject, _headers, payload)| !contains(payload, ROUTINE_KEY_ID)));
+    let audit = audit_text(&site)?;
+    assert_eq!(audit.matches("\"command.issue\"").count(), 1, "{audit}");
+    for expected in ["open_shell", "\"success\"", "\"alice\"", "agent1", "web01", "bob", SESSION_ID] {
+        assert!(audit.contains(expected), "{expected} {audit}");
+    }
+    assert!(!audit.contains(&seed_hex(SHELL_SEED_BYTE)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_order_clock_is_the_issue_time_of_the_signed_order() -> TestResult {
+    let site = shell_site().await?;
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    (issuer.issue)(open_order(NOW)).await?;
+    let audit = audit_text(&site)?;
+    let later = NOW + command_issue::limits::ISSUE_LIFETIME_SECONDS;
+    assert!(audit.contains(&later.to_string()), "{later} {audit}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn any_other_action_is_refused_before_a_lease_or_a_publish() -> TestResult {
+    let site = shell_site().await?;
+    let issuer = shell_issuer(&path_of(&site, 0)?);
+    let mut order = open_order(NOW);
+    order.action = Action::Ping;
+    assert_eq!((issuer.issue)(order).await, Err(IssueFailure::Failed));
+    assert!(published(&site).is_empty());
+    assert!(shell_action_of(&Action::Ping).is_none());
+    let mapped = shell_action_of(&open_order(NOW).action);
+    assert!(
+        matches!(mapped, Some(IssueAction::OpenShell { ref approvers, max_seconds: MAX_SECONDS, idle_seconds: IDLE_SECONDS, .. }) if approvers == &["bob".to_owned()])
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn no_free_permit_or_a_closed_audit_log_publishes_nothing() -> TestResult {
+    let site = shell_site().await?;
+    let busy = shell_issuer(&path_of(&site, 0)?);
+    assert_eq!((busy.issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
+    let mut closed = runtime_of(&site)?.clone();
+    closed.listener = core_api::server::new_listener();
+    let path = Arc::new(ShellPath {
+        runtime: closed,
+        engine: Arc::clone(&site.engine),
+        permits: Arc::new(Semaphore::new(POOL)),
+    });
+    assert_eq!((shell_issuer(&path).issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
+    assert!(published(&site).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_permit_is_released_when_the_order_ends() -> TestResult {
+    let site = shell_site().await?;
+    let path = path_of(&site, 1)?;
+    (shell_issuer(&path).issue)(open_order(NOW)).await?;
+    assert_eq!(path.permits.available_permits(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_publish_the_stream_refuses_is_failed_and_audited_after_the_issue_record() -> TestResult {
+    let site = shell_site().await?;
+    lock(&site.nats.hub).publish_body =
+        Some(json!({"error": {"code": STORE_STATUS, "err_code": STORE_CODE, "description": "maximum messages per subject exceeded"}}));
+    let refused = (shell_issuer(&path_of(&site, POOL)?).issue)(open_order(NOW)).await;
+    assert_eq!(refused, Err(IssueFailure::Failed));
+    let audit = audit_text(&site)?;
+    assert_eq!(audit.matches("\"command.issue\"").count(), 1, "{audit}");
+    assert_eq!(audit.matches("\"command.publish_failed\"").count(), 1, "{audit}");
+    Ok(())
+}
+
+
+fn issued() -> Issued {
+    Issued {
+        tenant: "acme".to_owned(),
+        agent_id: "agent1".to_owned(),
+        action: IssueAction::Ping,
+        command_id: "id".to_owned(),
+        sequence: 1,
+        issued_at: NOW,
+        expires_at: NOW,
+    }
+}
+
+
+#[test]
+fn each_issue_error_has_its_failure_and_an_unconfirmed_publish_is_never_failed() -> TestResult {
+    let publish = |refusal| IssueError::Publish {
+        issued: Box::new(issued()),
+        refusal,
+    };
+    assert_eq!(failure_of(&IssueError::NoKey), IssueFailure::NoKey);
+    assert_eq!(failure_of(&IssueError::KeyUnusable(KeyRefusal::Revoked)), IssueFailure::NoKey);
+    assert_eq!(failure_of(&IssueError::SequenceGap), IssueFailure::SequenceGap);
+    assert_eq!(failure_of(&publish(PublishRefusal::Unconfirmed)), IssueFailure::Unconfirmed);
+    assert_eq!(failure_of(&publish(PublishRefusal::TimedOut)), IssueFailure::Unconfirmed);
+    for refusal in [PublishRefusal::Full, PublishRefusal::Unavailable, PublishRefusal::Duplicate] {
+        assert_eq!(failure_of(&publish(refusal)), IssueFailure::Failed);
+    }
+    assert_eq!(failure_of(&IssueError::AgentLimit), IssueFailure::Failed);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn one_pair_snapshot_serves_the_key_id_and_the_signature_across_a_rotation() -> TestResult {
+    let site = shell_site().await?;
+    let runtime = runtime_of(&site)?;
+    let path = path_of(&site, POOL)?;
+    let before = shell_issuer(&path);
+    let text = fs::read_to_string(&site.module_file)?
+        .replace(
+            &format!("{SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}"),
+            &format!("{SETTING_SHELL_KEY_ID}: {SECOND_KEY_ID}"),
+        )
+        .replace("shell.seed", "shell2.seed");
+    fs::write(&site.module_file, text)?;
+    assert!(matches!(reload(&runtime.shell), ReloadOutcome::Applied { .. }));
+    let after = shell_issuer(&path);
+    assert_eq!((&*before.key_id, &*after.key_id), (SHELL_KEY_ID, SECOND_KEY_ID));
+    (before.issue)(open_order(NOW)).await?;
+    (after.issue)(open_order(NOW)).await?;
+    let sent = published(&site);
+    let ids: Vec<(bool, bool)> = sent
+        .iter()
+        .map(|(_subject, _headers, payload)| (contains(payload, SHELL_KEY_ID), contains(payload, SECOND_KEY_ID)))
+        .collect();
+    assert_eq!(ids, [(true, false), (false, true)]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_bad_reload_of_the_seed_keeps_the_old_pair() -> TestResult {
+    let site = shell_site().await?;
+    let runtime = runtime_of(&site)?;
+    private_text(&site.dir.path().join("shell.seed"), &format!("{}\n", seed_hex(1)))?;
+    assert!(matches!(reload(&runtime.shell), ReloadOutcome::Refused { .. }));
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    assert_eq!(&*issuer.key_id, SHELL_KEY_ID);
+    (issuer.issue)(open_order(NOW)).await?;
+    assert_eq!(published(&site).len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_routine_pair_in_the_shell_slot_or_a_routine_seed_refuses_the_start() -> TestResult {
+    let routine_seed = |dir: &Path| -> Result<String, TestError> {
+        let lines = shell_lines(dir)?;
+        Ok(lines.replace("shell.seed", "routine.seed").replace(SHELL_KEY_ID, ROUTINE_KEY_ID))
+    };
+    let refused = site_with_shell(Limits::default(), POOL, &routine_seed, &|runtime| runtime).await;
+    assert!(refused.is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_backend_reads_the_live_agent_map_per_call_and_declares_no_criticality() -> TestResult {
+    let site = shell_site().await?;
+    let runtime = runtime_of(&site)?;
+    let backend = shell_open_backend(runtime, &site.engine, &Arc::new(Semaphore::new(POOL)));
+    let found = (backend.agents)("acme").map(|map| map.agents.clone());
+    assert_eq!(found.and_then(|agents| agents.get("web01").cloned()), Some("agent1".to_owned()));
+    assert!((backend.agents)("other").is_none());
+    assert_eq!((backend.criticality)("acme", "web01"), None);
+    assert_eq!(
+        (backend.policy)(),
+        remote_shell::policy::load_policy(&site.dir.path().join("shell-policy.yaml"))?
+    );
+    fs::write(
+        site.dir.path().join("shell-agents.yaml"),
+        "tenant: acme\nagents:\n  - agent_id: agent2\n    asset: web01\n",
+    )?;
+    assert!(matches!(reload(&runtime.agents), ReloadOutcome::Applied { .. }));
+    let moved = (backend.agents)("acme").map(|map| map.agents.clone());
+    assert_eq!(moved.and_then(|agents| agents.get("web01").cloned()), Some("agent2".to_owned()));
+    fs::write(site.dir.path().join("shell-agents.yaml"), "tenant: acme\nagents: [\n")?;
+    assert!(matches!(reload(&runtime.agents), ReloadOutcome::Refused { .. }));
+    assert!((backend.agents)("acme").is_some());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_route_is_denied_by_default_and_only_post_with_the_permission_reaches_the_register() -> TestResult {
+    let site = shell_site().await?;
+    let body = || Body::from(json!({"request_id": SESSION_ID}).to_string());
+    assert_eq!(
+        call(&site.router, "POST", OPEN_PATH, None, body()).await?.status().as_u16(),
+        STATUS_UNAUTHORIZED
+    );
+    for user in [crate::fixture::ANALYST, crate::fixture::READER, crate::fixture::AUDITOR] {
+        let token = plant(&site, user, &["remote_shell.approve"])?;
+        assert_eq!(
+            call(&site.router, "POST", OPEN_PATH, Some(&token), body()).await?.status().as_u16(),
+            STATUS_FORBIDDEN,
+            "{user}"
+        );
+    }
+    let holder = plant(&site, APPROVER, &["remote_shell.open"])?;
+    let bad = call(&site.router, "POST", OPEN_PATH, Some(&holder), Body::from("{}")).await?;
+    assert_eq!(bad.status().as_u16(), STATUS_BAD_REQUEST);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_open_route_shares_the_module_semaphore() -> TestResult {
+    let site = shell_site().await?;
+    let drained = Arc::new(Semaphore::new(0));
+    let backend = shell_open_backend(runtime_of(&site)?, &site.engine, &drained);
+    let busy = (backend.store)(
+        core_pg::scope::tenant_scope("acme")?,
+        remote_shell::store_model::Statement {
+            sql: command_issue::sequence::COUNT_SQL,
+            params: vec![remote_shell::store_model::Param::Text("agent1".to_owned())],
+        },
+    )
+    .await;
+    assert!(busy.is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_access_entry_exists_only_with_the_runtime_and_is_sensitive_and_permissioned() -> TestResult {
+    let site = shell_site().await?;
+    let permits = vec![(Module::RemoteShell, Arc::new(Semaphore::new(POOL)))];
+    let key = route_key("POST", OPEN_PATH);
+    let (_bare_router, without, _bare_documents) = module_parts(&[Module::RemoteShell], &site.engine, &permits, Runtimes::default())?;
+    assert!(!without.contains_key(&key));
+    assert!(!module_access(Module::RemoteShell).contains_key(&key));
+    let runtime = runtime_of(&site)?;
+    let (_router, with, documents) = module_parts(
+        &[Module::RemoteShell],
+        &site.engine,
+        &permits,
+        Runtimes {
+            shell_open: Some(runtime),
+            ..Runtimes::default()
+        },
+    )?;
+    let rule = with.get(&key).ok_or("no open rule")?;
+    assert!(rule.sensitive);
+    assert_eq!(rule.requirement, Requirement::Permission("remote_shell.open".to_owned()));
+    assert!(documents
+        .iter()
+        .any(|document| document.paths.paths.get(OPEN_PATH).is_some_and(|item| item.post.is_some())));
+    Ok(())
+}
+
+
+#[test]
+fn each_start_rule_names_its_cause() -> TestResult {
+    let all = [Module::RemoteShell, Module::Commands];
+    let mut settings = SettingsMap::new();
+    assert_eq!(shell_open_files_of(&settings, &all)?, None);
+    settings.insert(SETTING_SHELL_SEED_FILE.to_owned(), "/x/seed".to_owned());
+    assert_eq!(
+        shell_open_files_of(&settings, &all),
+        Err(PlatformError::ShellPairIncomplete(SETTING_SHELL_KEY_ID))
+    );
+    settings.remove(SETTING_SHELL_SEED_FILE);
+    settings.insert(SETTING_SHELL_KEY_ID.to_owned(), "k".to_owned());
+    assert_eq!(
+        shell_open_files_of(&settings, &all),
+        Err(PlatformError::ShellPairIncomplete(SETTING_SHELL_SEED_FILE))
+    );
+    settings.insert(SETTING_SHELL_SEED_FILE.to_owned(), "/x/seed".to_owned());
+    assert_eq!(
+        shell_open_files_of(&settings, &[Module::RemoteShell]),
+        Err(PlatformError::ShellNeedsCommands)
+    );
+    assert_eq!(shell_open_files_of(&settings, &[Module::Commands])?, None);
+    for key in [SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_POLICY_FILE] {
+        assert_eq!(shell_open_files_of(&settings, &all), Err(PlatformError::MissingShellSetting(key)));
+        assert!(PlatformError::MissingShellSetting(key).to_string().contains(key));
+        settings.insert(key.to_owned(), format!("/x/{key}"));
+    }
+    let files = shell_open_files_of(&settings, &all)?.ok_or("no files")?;
+    assert_eq!(files.agents.to_string_lossy(), format!("/x/{SETTING_SHELL_AGENTS_FILE}"));
+    assert_eq!(SETTING_SHELL_SEED_FILE, command_issue::key::Role::Shell.to_string());
+    assert_eq!(platform::commands::key_id_setting(command_issue::key::Role::Shell), SETTING_SHELL_KEY_ID);
+    Ok(())
+}
+
+
+#[test]
+fn the_four_keys_are_start_only_and_the_open_route_needs_its_migrations() -> TestResult {
+    for key in [
+        SETTING_SHELL_SEED_FILE,
+        SETTING_SHELL_KEY_ID,
+        SETTING_SHELL_AGENTS_FILE,
+        SETTING_SHELL_POLICY_FILE,
+    ] {
+        assert!(BASE_START_ONLY.contains(&key), "{key}");
+        assert!(start_only_keys(Selected::default()).contains(&key));
+    }
+    let names = migration_plan(&[Module::RemoteShell])
+        .into_iter()
+        .map(|(name, _plan)| name)
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["remote_shell", "command_issue"]);
+    Ok(())
+}
+
+
+fn http(address: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &str) -> Result<(u16, String), TestError> {
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(HTTP_SECONDS)))?;
+    let bearer = token.map_or_else(String::new, |value| format!("authorization: Bearer {value}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{bearer}content-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut reply = Vec::with_capacity(HTTP_BUFFER);
+    stream.read_to_end(&mut reply)?;
+    let text = String::from_utf8_lossy(&reply).into_owned();
+    let status = text.split_whitespace().nth(1).ok_or("no status")?.parse()?;
+    let payload = text.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+    Ok((status, payload))
+}
+
+
+#[test]
+fn every_start_refusal_names_its_cause() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let lines = format!("{}{}", commands_lines(dir.path())?, shell_lines(dir.path())?);
+    let site = |modules: &str, extra: &str| write_site(dir.path(), CLOSED_PORT, "", modules, extra);
+    for key in [
+        SETTING_SHELL_SEED_FILE,
+        SETTING_SHELL_KEY_ID,
+        SETTING_SHELL_AGENTS_FILE,
+        SETTING_SHELL_POLICY_FILE,
+    ] {
+        let without: String = lines.lines().filter(|line| !line.contains(key)).map(|line| format!("{line}\n")).collect();
+        refused_with(&run_to_end(&[&site(SHELL_MODULES, &without)?])?, key)?;
+    }
+    refused_with(&run_to_end(&[&site("remote_shell", &lines)?])?, "needs the commands module")?;
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_agents_file_or_policy_file_refuses_the_start() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let lines = format!("{}{}", commands_lines(dir.path())?, shell_lines(dir.path())?);
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", SHELL_MODULES, &lines)?;
+    fs::write(dir.path().join("shell-agents.yaml"), "tenant: acme\nagents: [\n")?;
+    assert!(!run_to_end(&[&module_file])?.status.success());
+    shell_lines(dir.path())?;
+    fs::write(dir.path().join("shell-policy.yaml"), "nonsense: 1\n")?;
+    assert!(!run_to_end(&[&module_file])?.status.success());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_mounts_the_open_route_with_its_permission_only_when_the_shell_pair_is_set() -> TestResult {
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let nats = crate::nats_stub::start_stub(None, |_| {})?;
+    tokio::task::block_in_place(|| -> TestResult {
+        for with_pair in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let base = commands_lines_for(dir.path(), nats.port)?;
+            let pair = if with_pair { shell_lines(dir.path())? } else { String::new() };
+            let lines = format!("{base}{pair}");
+            let roles = dir.path().join("roles.json");
+            fs::write(&roles, r#"[{"name":"approver","permissions":["remote_shell.open"]}]"#)?;
+            let extra = format!("{lines}  roles_file: {}\n", roles.display());
+            let module_file = write_site(dir.path(), fake.port, &ca_pem, SHELL_MODULES, &extra)?;
+            let config = config_in(&dir)?;
+            seed_accounts(&config)?;
+            act_then_interrupt(&module_file, &|address| {
+                let login = json!({"username": APPROVER, "password": PASSWORD}).to_string();
+                let (status, payload) = http(address, "POST", "/auth/login", None, &login)?;
+                assert_eq!(status, STATUS_OK, "{payload}");
+                let token = serde_json::from_str::<serde_json::Value>(&payload)?
+                    .get("token")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("no token")?
+                    .to_owned();
+                let (open, _payload) = http(address, "POST", OPEN_PATH, Some(&token), "{}")?;
+                assert_eq!(open, if with_pair { STATUS_BAD_REQUEST } else { STATUS_FORBIDDEN }, "{with_pair}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+
+
+fn refuse_all(_app: &core_api::types::SharedState, _entry: core_audit::model::NewEntry) -> Result<(), agent_command::types::BoxError> {
+    Err(Box::new(std::io::Error::other("the audit log refuses")))
+}
+
+
+#[tokio::test]
+async fn a_refused_audit_append_publishes_nothing_and_fails_the_order() -> TestResult {
+    let site = site_with_shell(Limits::default(), POOL, &shell_lines, &|runtime| platform::commands::CommandsRuntime {
+        append: refuse_all,
+        ..runtime
+    })
+    .await?;
+    let refused = (shell_issuer(&path_of(&site, POOL)?).issue)(open_order(NOW)).await;
+    assert_eq!(refused, Err(IssueFailure::Failed));
+    assert!(published(&site).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_backend_issuer_and_the_audit_subject_are_wired() -> TestResult {
+    let site = shell_site().await?;
+    let backend = shell_open_backend(runtime_of(&site)?, &site.engine, &Arc::new(Semaphore::new(POOL)));
+    assert_eq!(&*(backend.issuer)().key_id, SHELL_KEY_ID);
+    assert_eq!(subject_of(&IssueAction::Ping), ("-".to_owned(), "-".to_owned()));
+    let mut bare = site.runtime.clone();
+    bare.shell = None;
+    let files = shell_open_files_of(
+        &core_config::load::load_module(&site.module_file)?.settings,
+        &[Module::RemoteShell, Module::Commands],
+    )?
+    .ok_or("no files")?;
+    let refused = open_shell_open(&files, &bare, "acme", "platform", &site.listener);
+    assert!(refused.is_err_and(|error| error.to_string().contains(SETTING_SHELL_SEED_FILE)));
+    Ok(())
+}
+
+
+fn live_site(dir: &Path, port: u16, ca_pem: &str, nats_port: u16) -> Result<std::path::PathBuf, TestError> {
+    let lines = format!("{}{}", commands_lines_for(dir, nats_port)?, shell_lines(dir)?);
+    write_site(dir, port, ca_pem, SHELL_MODULES, &lines)
+}
+
+
+fn served_edit_is_audited(edit: &dyn Fn(&Path) -> TestResult, marker: &str) -> Result<String, TestError> {
+    let (fake, ca_pem) = tokio::runtime::Handle::current().block_on(fake_with(accepting()))?;
+    let nats = crate::nats_stub::start_stub(None, |_| {})?;
+    let dir = tempfile::tempdir()?;
+    let module_file = live_site(dir.path(), fake.port, &ca_pem, nats.port)?;
+    let place = dir.path().to_path_buf();
+    edit_then_reload(&module_file, &|| edit(&place), marker)
+}
+
+
+fn applied_live(edit: &dyn Fn(&Path) -> TestResult, marker: &str, expected: &[&str]) -> TestResult {
+    let audit = tokio::task::block_in_place(|| served_edit_is_audited(edit, marker))?;
+    assert!(audit.contains("config.reload") && audit.contains("success"), "{audit}");
+    for text in expected {
+        assert!(audit.contains(text), "{text}: {audit}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_reloads_the_shell_pair_on_sighup_without_a_restart() -> TestResult {
+    let edit = |dir: &Path| -> TestResult {
+        let module_file = dir.join("platform.yaml");
+        let text = fs::read_to_string(&module_file)?
+            .replace(
+                &format!("{SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}"),
+                &format!("{SETTING_SHELL_KEY_ID}: {SECOND_KEY_ID}"),
+            )
+            .replace("shell.seed", "shell2.seed");
+        Ok(fs::write(&module_file, text)?)
+    };
+    applied_live(&edit, "commands.public_key", &[SECOND_KEY_ID, &public_hex(SECOND_SEED_BYTE)])
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_reloads_the_agent_map_on_sighup_without_a_restart() -> TestResult {
+    let edit = |dir: &Path| -> TestResult {
+        Ok(fs::write(
+            dir.join("shell-agents.yaml"),
+            "tenant: acme\nagents:\n  - agent_id: agent9\n    asset: web01\n",
+        )?)
+    };
+    applied_live(&edit, "agents.web01", &["agent9"])
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_reloads_the_approval_policy_on_sighup_without_a_restart() -> TestResult {
+    let edit = |dir: &Path| -> TestResult { Ok(fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: high\n")?) };
+    applied_live(&edit, "approval.dual_approval_from", &["high"])
+}

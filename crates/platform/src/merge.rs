@@ -43,6 +43,10 @@ use crate::remote_desktop_unsupported::{
     MIGRATION_NAMESPACE as DESKTOP_NAMESPACE, SETTING_AGENTS_FILE, SETTING_DESKTOP_KEY_ID, SETTING_DESKTOP_SEED_FILE, SETTING_PEER_MAP_FILE,
     SETTING_POLICY_FILE,
 };
+#[cfg(unix)]
+use crate::shell_open::{shell_open_access, shell_open_document, shell_open_mounted, ShellOpenRuntime};
+#[cfg(windows)]
+use crate::shell_open_unsupported::{shell_open_access, shell_open_document, shell_open_mounted, ShellOpenRuntime};
 use crate::sla::sla_mounted;
 use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
 use crate::traces::{
@@ -128,7 +132,7 @@ pub const SETTING_RELAY_KEYS_FILE: &str = "remote_desktop.relay_keys_file";
 pub const SETTING_MAX_CLAIMS: &str = "remote_desktop.max_claims_in_flight";
 
 
-pub const BASE_START_ONLY: [&str; 37] = [
+pub const BASE_START_ONLY: [&str; 41] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -166,6 +170,10 @@ pub const BASE_START_ONLY: [&str; 37] = [
     SETTING_RELAY_KEY_ID,
     SETTING_RELAY_KEYS_FILE,
     SETTING_MAX_CLAIMS,
+    SETTING_SHELL_SEED_FILE,
+    SETTING_SHELL_KEY_ID,
+    SETTING_SHELL_AGENTS_FILE,
+    SETTING_SHELL_POLICY_FILE,
 ];
 
 
@@ -210,6 +218,18 @@ pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
         .chain(selected.traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }
+
+
+pub const SETTING_SHELL_SEED_FILE: &str = "commands.shell_seed_file";
+
+
+pub const SETTING_SHELL_KEY_ID: &str = "commands.shell_key_id";
+
+
+pub const SETTING_SHELL_AGENTS_FILE: &str = "remote_shell.agents_file";
+
+
+pub const SETTING_SHELL_POLICY_FILE: &str = "remote_shell.policy_file";
 
 
 pub const MAX_MODULES_CHARS: usize = 512;
@@ -438,6 +458,7 @@ pub struct Runtimes<'a> {
     pub cost: Option<&'a CostRuntime>,
     pub phishing: Option<&'a PhishingRuntime>,
     pub remote_desktop: Option<&'a DesktopRuntime>,
+    pub shell_open: Option<&'a ShellOpenRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -462,6 +483,7 @@ pub fn module_router(
         cost,
         phishing,
         remote_desktop,
+        shell_open,
         clock,
     } = runtimes;
     match module {
@@ -506,9 +528,12 @@ pub fn module_router(
             Arc::clone(permits),
         ))),
         Module::RemoteShell => Ok(
-            remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(Arc::clone(engine), Arc::clone(permits))).merge(
-                remote_shell::access_api::access_router(remote_shell::backend::pg_access_backend(Arc::clone(engine), Arc::clone(permits))),
-            ),
+            remote_shell::api::remote_shell_router(remote_shell::backend::pg_backend(Arc::clone(engine), Arc::clone(permits)))
+                .merge(remote_shell::access_api::access_router(remote_shell::backend::pg_access_backend(
+                    Arc::clone(engine),
+                    Arc::clone(permits),
+                )))
+                .merge(shell_open.map_or_else(Router::new, |held| shell_open_mounted(held, engine, permits))),
         ),
         Module::Posture => Ok(cloud_posture::api::posture_router(cloud_posture::backend::pg_backend(
             Arc::clone(engine),
@@ -666,12 +691,25 @@ pub fn module_parts(
     permits: &Permits,
     runtimes: Runtimes<'_>,
 ) -> Result<Parts, PlatformError> {
-    let access = merge_access(modules.iter().map(|module| module_access(*module)).collect())?;
+    let tables = modules
+        .iter()
+        .map(|module| module_access(*module))
+        .chain(runtimes.shell_open.map(|_held| shell_open_access()))
+        .collect();
+    let access = merge_access(tables)?;
     let router = modules.iter().try_fold(Router::new(), |merged, module| {
         let held = permits_of(permits, *module)?;
         module_router(*module, engine, held, runtimes).map(|part| merged.merge(counted(part, *module)))
     })?;
-    Ok((router, access, modules.iter().map(|module| module_document(*module)).collect()))
+    Ok((
+        router,
+        access,
+        modules
+            .iter()
+            .map(|module| module_document(*module))
+            .chain(runtimes.shell_open.map(|_held| shell_open_document()))
+            .collect(),
+    ))
 }
 
 
@@ -699,7 +737,11 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::AttackPaths]), ATTACK_NAMESPACE, ATTACK_PLAN),
         (wants(&[Module::Playbooks]), PLAYBOOK_NAMESPACE, PLAYBOOK_PLAN),
         (wants(&[Module::Backups]), BACKUP_NAMESPACE, BACKUP_PLAN),
-        (wants(&[Module::Commands, Module::RemoteDesktop]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
+        (
+            wants(&[Module::Commands, Module::RemoteDesktop, Module::RemoteShell]),
+            COMMANDS_NAMESPACE,
+            COMMANDS_PLAN,
+        ),
         (wants(&[Module::Phishing]), PHISHING_NAMESPACE, PHISHING_PLAN),
         (wants(&[Module::RemoteDesktop]), DESKTOP_NAMESPACE, DESKTOP_PLAN),
     ]

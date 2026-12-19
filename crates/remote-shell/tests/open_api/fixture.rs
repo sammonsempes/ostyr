@@ -16,11 +16,11 @@ use core_auth::store::update_store_file;
 use remote_shell::agent_map::AgentMap;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
-use remote_shell::open_api_model::OpenBackend;
+use remote_shell::open_api_model::{Issuer, OpenBackend};
 use remote_shell::policy::ValidatedPolicy;
 use remote_shell::request_model::{RequestKind, RequestRow, RequestState};
 use remote_shell::sign_model::{OrderRequest, Ordered};
-use remote_shell::types::{AppendFn, IssueFuture};
+use remote_shell::types::{AppendFn, IssueFuture, SharedIssue};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -101,6 +101,7 @@ pub struct Knobs {
     pub criticality: Arc<Mutex<Option<Criticality>>>,
     pub policy: Arc<Mutex<ValidatedPolicy>>,
     pub map_reads: Arc<Mutex<usize>>,
+    pub issuer_reads: Arc<Mutex<usize>>,
 }
 
 
@@ -223,6 +224,7 @@ pub fn map_of(tenant: &str, agent: &str) -> Arc<AgentMap> {
 
 pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
     let store_fake = Arc::clone(&knobs.fake);
+    let issuer_reads = Arc::clone(&knobs.issuer_reads);
     let (orders, plan, agents) = (Arc::clone(&knobs.orders), Arc::clone(&knobs.plan), Arc::clone(&knobs.agents));
     let (criticality, policy, reads) = (Arc::clone(&knobs.criticality), Arc::clone(&knobs.policy), Arc::clone(&knobs.map_reads));
     OpenBackend {
@@ -235,25 +237,37 @@ pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
             agents.lock().ok().and_then(|held| held.clone())
         }),
         criticality: Arc::new(move |_tenant, _asset| criticality.lock().ok().and_then(|held| *held)),
-        issue: Arc::new(move |order: OrderRequest| -> IssueFuture {
-            let mut asked = orders.lock().map(|held| held.len()).unwrap_or(0);
-            if let Ok(mut held) = orders.lock() {
-                held.push(order);
+        issuer: Arc::new(move || {
+            if let Ok(mut count) = issuer_reads.lock() {
+                *count += 1;
             }
-            asked += 1;
-            let chosen = plan.lock().map_or(IssuePlan::Fail(IssueFailure::Failed), |held| *held);
-            let outcome = match chosen {
-                IssuePlan::Counter => Ok(Ordered {
-                    sequence: u64::try_from(asked).unwrap_or(u64::MAX),
-                }),
-                IssuePlan::Fixed(value) => Ok(Ordered { sequence: value }),
-                IssuePlan::Fail(failure) => Err(failure),
-            };
-            Box::pin(std::future::ready(outcome))
+            Issuer {
+                key_id: Arc::from(KEY_ID),
+                issue: issue_double(Arc::clone(&orders), Arc::clone(&plan)),
+            }
         }),
-        key_id: Arc::from(KEY_ID),
         append,
     }
+}
+
+
+pub fn issue_double(orders: Arc<Mutex<Vec<OrderRequest>>>, plan: Arc<Mutex<IssuePlan>>) -> SharedIssue {
+    Arc::new(move |order: OrderRequest| -> IssueFuture {
+        let mut asked = orders.lock().map(|held| held.len()).unwrap_or(0);
+        if let Ok(mut held) = orders.lock() {
+            held.push(order);
+        }
+        asked += 1;
+        let chosen = plan.lock().map_or(IssuePlan::Fail(IssueFailure::Failed), |held| *held);
+        let outcome = match chosen {
+            IssuePlan::Counter => Ok(Ordered {
+                sequence: u64::try_from(asked).unwrap_or(u64::MAX),
+            }),
+            IssuePlan::Fixed(value) => Ok(Ordered { sequence: value }),
+            IssuePlan::Fail(failure) => Err(failure),
+        };
+        Box::pin(std::future::ready(outcome))
+    })
 }
 
 
@@ -266,6 +280,7 @@ pub fn knobs() -> Knobs {
         criticality: Arc::new(Mutex::new(Some(Criticality::Low))),
         policy: Arc::new(Mutex::new(ValidatedPolicy::default())),
         map_reads: Arc::new(Mutex::new(0)),
+        issuer_reads: Arc::new(Mutex::new(0)),
     }
 }
 
@@ -313,6 +328,7 @@ pub fn other_tenant(shared: &Fixture) -> Result<Fixture, TestError> {
         criticality: Arc::clone(&shared.knobs.criticality),
         policy: Arc::clone(&shared.knobs.policy),
         map_reads: Arc::clone(&shared.knobs.map_reads),
+        issuer_reads: Arc::clone(&shared.knobs.issuer_reads),
     };
     build_with(OTHER_TENANT, copy, append_open)
 }

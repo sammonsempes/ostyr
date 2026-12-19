@@ -131,8 +131,8 @@ fn migrations_run_in_dependency_order() -> TestResult {
     assert_eq!(names(&[Module::Compliance, Module::Alerts]), ["alerts", "compliance"]);
     assert_eq!(names(&[Module::Vulnerabilities]), ["vuln"]);
     assert_eq!(names(&[Module::Vulnerabilities, Module::Alerts]), ["alerts", "vuln"]);
-    assert_eq!(names(&[Module::RemoteShell]), ["remote_shell"]);
-    assert_eq!(names(&[Module::RemoteShell, Module::Alerts]), ["alerts", "remote_shell"]);
+    assert_eq!(names(&[Module::RemoteShell]), ["remote_shell", "command_issue"]);
+    assert_eq!(names(&[Module::RemoteShell, Module::Alerts]), ["alerts", "remote_shell", "command_issue"]);
     assert_eq!(names(&[Module::Commands]), ["cmdb", "remote_shell", "command_issue"]);
     assert_eq!(names(&[Module::Commands, Module::RemoteShell]), ["cmdb", "remote_shell", "command_issue"]);
     assert_eq!(names(&[Module::Posture]), ["posture"]);
@@ -178,7 +178,8 @@ fn migrations_run_in_dependency_order() -> TestResult {
             "grc",
             "attack_paths",
             "playbooks",
-            "backup"
+            "backup",
+            "command_issue"
         ]
     );
     assert!(ALL.iter().all(|module| !migration_plan(&[*module]).is_empty()));

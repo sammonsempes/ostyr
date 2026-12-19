@@ -103,6 +103,12 @@ pub enum PlatformError {
     RemoteDesktopNeedsShell,
     #[error("the remote_desktop module needs the commands module: its orders are signed and published there")]
     RemoteDesktopNeedsCommands,
+    #[error("settings.{0} is required by the remote shell open route")]
+    MissingShellSetting(&'static str),
+    #[error("settings.{0} is required beside the other key of the shell signing pair")]
+    ShellPairIncomplete(&'static str),
+    #[error("the shell signing pair needs the commands module: its orders are signed and published there")]
+    ShellNeedsCommands,
     #[error("the remote_desktop module has no runtime")]
     MissingRemoteDesktopRuntime,
     #[error("the remote_desktop module is not available on this platform")]

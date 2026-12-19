@@ -327,9 +327,10 @@ pub async fn open_outcome(caller: &Caller, subject: &mut Subject, body: Body) ->
     let agents = (backend.agents)(&tenant).ok_or(ASSET_UNAVAILABLE)?;
     check_open_now(&inputs, &agents, (&tenant, &caller.user, &row), now)?;
     let session = register_session(&mut exec, &scope, (&request_id, &caller.user), now).await?;
+    let issuer = (backend.issuer)();
     let signing = Signing {
-        key_id: &backend.key_id,
-        issue: &*backend.issue,
+        key_id: &issuer.key_id,
+        issue: &*issuer.issue,
     };
     match sign_open_shell(&mut exec, &scope, &session, &inputs, &agents, &signing, now).await {
         Ok(signed) => view_of(&request_id, &signed).map_err(Failure::from),

@@ -1,11 +1,19 @@
 use crate::access_api_model::Refusal;
 use crate::open::OpenRefusal;
-use crate::types::{AgentsFn, AppendFn, CriticalityFn, PolicyFn, SharedIssue, SharedStore};
+use crate::types::{AgentsFn, AppendFn, CriticalityFn, IssuerFn, PolicyFn, SharedIssue, SharedStore};
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
+
+
+/// One snapshot of the shell pair: the key id the claim records and the issuer that signs with that same pair.
+#[derive(Clone)]
+pub struct Issuer {
+    pub key_id: Arc<str>,
+    pub issue: SharedIssue,
+}
 
 
 /// What the opening route calls: injected, so a test serves the store from memory and fails each part.
@@ -15,8 +23,7 @@ pub struct OpenBackend {
     pub policy: PolicyFn,
     pub agents: AgentsFn,
     pub criticality: CriticalityFn,
-    pub issue: SharedIssue,
-    pub key_id: Arc<str>,
+    pub issuer: IssuerFn,
     pub append: AppendFn,
 }
 

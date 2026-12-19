@@ -28,6 +28,7 @@ use platform::commands::{append_record, open_commands, CommandsFiles, CommandsRu
 use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::remote_desktop::{open_remote_desktop, remote_desktop_files_of, DesktopRuntime};
+use platform::shell_open::{open_shell_open, shell_open_files_of, ShellOpenRuntime};
 use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
 use remote_shell::approval::LIST_SQL;
@@ -44,6 +45,9 @@ use tokio::sync::Semaphore;
 
 
 pub const DESKTOP_MODULES: &str = "remote_shell, commands, remote_desktop";
+
+
+pub const SHELL_MODULES: &str = "remote_shell, commands";
 
 
 const PG_PASSWORD: &str = "p";
@@ -136,6 +140,7 @@ pub struct Site {
     pub script: Arc<Script>,
     pub listener: SharedListener,
     pub desktop: Option<DesktopRuntime>,
+    pub shell: Option<ShellOpenRuntime>,
     pub engine: Arc<ReloadEngine<PgSettings>>,
     pub module_file: PathBuf,
     pub audit_log: PathBuf,
@@ -286,7 +291,7 @@ pub async fn site_with_runtime(
     more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
     tweak: &dyn Fn(CommandsRuntime) -> CommandsRuntime,
 ) -> Result<Site, TestError> {
-    site_built(limits, pool, SiteInputs { append, more_lines, tweak }, false).await
+    site_built(limits, pool, SiteInputs { append, more_lines, tweak }, SiteKind::Commands).await
 }
 
 
@@ -300,9 +305,38 @@ pub async fn site_with_desktop(limits: Limits, pool: usize, more_lines: &dyn Fn(
             more_lines,
             tweak: &|runtime| runtime,
         },
-        true,
+        SiteKind::Desktop,
     )
     .await
+}
+
+
+/// A site that also serves the shell open route of `remote_shell`: its settings come from `more_lines`.
+pub async fn site_with_shell(
+    limits: Limits,
+    pool: usize,
+    more_lines: &dyn Fn(&Path) -> Result<String, TestError>,
+    tweak: &dyn Fn(CommandsRuntime) -> CommandsRuntime,
+) -> Result<Site, TestError> {
+    site_built(
+        limits,
+        pool,
+        SiteInputs {
+            append: append_record,
+            more_lines,
+            tweak,
+        },
+        SiteKind::Shell,
+    )
+    .await
+}
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SiteKind {
+    Commands,
+    Desktop,
+    Shell,
 }
 
 
@@ -313,7 +347,9 @@ struct SiteInputs<'a> {
 }
 
 
-async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop: bool) -> Result<Site, TestError> {
+async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: SiteKind) -> Result<Site, TestError> {
+    let desktop = kind == SiteKind::Desktop;
+    let shell = kind == SiteKind::Shell;
     let SiteInputs { append, more_lines, tweak } = inputs;
     anchor();
     let (entered_tx, entered) = channel();
@@ -357,7 +393,16 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop
     let module_file = dir.path().join("platform.yaml");
     fs::write(
         &module_file,
-        module_text_with(dir.path(), nats.port, if desktop { DESKTOP_MODULES } else { "commands" }, more_lines)?,
+        module_text_with(
+            dir.path(),
+            nats.port,
+            match kind {
+                SiteKind::Desktop => DESKTOP_MODULES,
+                SiteKind::Shell => SHELL_MODULES,
+                SiteKind::Commands => "commands",
+            },
+            more_lines,
+        )?,
     )?;
     let listener = new_listener();
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, listener.clone(), ACTOR)?;
@@ -377,11 +422,23 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop
     } else {
         None
     };
+    let shell_runtime = if shell {
+        let settings = core_config::load::load_module(&module_file)?.settings;
+        let modules = [Module::RemoteShell, Module::Commands];
+        let shell_files = shell_open_files_of(&settings, &modules)?.ok_or("no shell files")?;
+        Some(open_shell_open(&shell_files, &runtime, "acme", "platform", &listener)?)
+    } else {
+        None
+    };
     let mut permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
     let mut mounted = vec![Module::Commands];
     if desktop {
         permits.push((Module::RemoteDesktop, Arc::new(Semaphore::new(pool))));
         mounted.push(Module::RemoteDesktop);
+    }
+    if shell {
+        permits.push((Module::RemoteShell, Arc::new(Semaphore::new(pool))));
+        mounted.push(Module::RemoteShell);
     }
     let (extra, access, documents) = module_parts(
         &mounted,
@@ -390,6 +447,7 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop
         Runtimes {
             commands: Some(&runtime),
             remote_desktop: desktop_runtime.as_ref(),
+            shell_open: shell_runtime.as_ref(),
             ..Runtimes::default()
         },
     )?;
@@ -411,6 +469,7 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, desktop
         script,
         listener,
         desktop: desktop_runtime,
+        shell: shell_runtime,
         engine,
         module_file,
         audit_log: config.audit_log,
