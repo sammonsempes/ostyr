@@ -17,6 +17,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{spawn, JoinHandle};
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 
@@ -40,6 +41,9 @@ const STALL_TIMEOUT_MS: u64 = 100;
 
 
 const LONG_TIMEOUT_MS: u64 = 5000;
+
+
+const HANG_GUARD_MS: u64 = 20_000;
 
 
 const MAX_READS: usize = 1000;
@@ -114,7 +118,7 @@ fn stall(listener: TcpListener, release: Receiver<()>) -> JoinHandle<io::Result<
     spawn(move || {
         let (mut stream, _) = listener.accept()?;
         read_request(&mut stream)?;
-        release.recv().map_err(io::Error::other)
+        release.recv_timeout(Duration::from_millis(HANG_GUARD_MS)).map_err(io::Error::other)
     })
 }
 
@@ -298,10 +302,13 @@ fn a_closed_port_is_unavailable() -> Result<(), Box<dyn Error>> {
 fn a_stalled_insert_ends_at_the_request_deadline() -> Result<(), Box<dyn Error>> {
     let mut rig = rig(STALL_TIMEOUT_MS, true)?;
     let (release, held) = channel();
-    let server = stall(rig.listener.take().ok_or("no listener")?, held);
+    let listener = rig.listener.take().ok_or("no listener")?;
+    let server = stall(listener.try_clone()?, held);
     let outcome = (rig.sink)("tenant-a", &[document(EVENT)]);
     release.send(())?;
+    drop(TcpStream::connect((Ipv4Addr::LOCALHOST, rig.port))?);
     server.join().map_err(|_| "server thread panicked")??;
+    drop(listener);
     assert_eq!(outcome.err().ok_or("should fail")?.to_string(), "ClickHouse insert failed: Timeout");
     Ok(())
 }
