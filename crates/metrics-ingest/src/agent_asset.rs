@@ -61,7 +61,7 @@ pub const LAST_SEEN: &str = "agent.last_seen";
 pub const IDENTITY_REFUSED: &str = "agent.identity_refused";
 
 
-pub const ONLY_OS_TYPE: &str = "linux";
+pub const OS_TYPES: [&str; 2] = ["linux", "windows"];
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ pub fn is_host_name(text: &str) -> bool {
 
 
 pub fn is_os_type(text: &str) -> bool {
-    text == ONLY_OS_TYPE
+    OS_TYPES.contains(&text)
 }
 
 

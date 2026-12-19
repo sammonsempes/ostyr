@@ -101,6 +101,16 @@ fn with_os(field: &str, value: &str) -> String {
 
 
 #[test]
+fn a_windows_agent_event_keeps_its_os_type() -> TestResult {
+    let event = r#"{"@timestamp":"2001-01-01T00:00:00Z","host":{"name":"pc-1","os":{"type":"windows"}}}"#;
+    let found = descriptive_of(event.as_bytes());
+    assert!(!found.refused.contains_key(OS_TYPE));
+    assert_eq!(found.values.get(OS_TYPE).map(String::as_str), Some("windows"));
+    Ok(())
+}
+
+
+#[test]
 fn a_good_event_gives_five_values_and_no_refusal() -> TestResult {
     let found = descriptive_of(GOOD.as_bytes());
     assert!(found.refused.is_empty());
@@ -183,7 +193,11 @@ fn every_grammar_refuses_at_its_edges_and_names_the_field() -> TestResult {
     assert_eq!(refusal_of(r#"{"host":null}"#, OS_TYPE), Some(FieldRefusal::Absent));
     let bad_os = [
         (OS_TYPE, "type", r#""Linux""#),
-        (OS_TYPE, "type", r#""windows""#),
+        (OS_TYPE, "type", r#""Windows""#),
+        (OS_TYPE, "type", r#""windows ""#),
+        (OS_TYPE, "type", r#""win""#),
+        (OS_TYPE, "type", r#""darwin""#),
+        (OS_TYPE, "type", r#""""#),
         (OS_TYPE, "type", r#""linux ""#),
         (OS_PLATFORM, "platform", r#""Ubuntu""#),
         (OS_PLATFORM, "platform", r#""""#),
@@ -208,6 +222,7 @@ fn every_grammar_refuses_at_its_edges_and_names_the_field() -> TestResult {
         (OS_VERSION, "version", r#""9.4~rc-1_x""#),
         (OS_NAME, "name", r#""Debian GNU/Linux 12 (bookworm)""#),
         (OS_TYPE, "type", r#""linux""#),
+        (OS_TYPE, "type", r#""windows""#),
     ];
     good_os
         .iter()
