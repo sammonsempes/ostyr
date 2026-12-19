@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stop = AtomicBool::new(false);
     let mut stdout = std::io::stdout();
     writeln!(stdout, "loaded {path}, {polls} polls")?;
-    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut |drains| {
+    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut || None, &mut |drains| {
         drains.iter().for_each(|entry| match &entry.drained {
             ProbeDrained::Exec(drained) => {
                 let shown: Vec<String> = drained

@@ -127,7 +127,7 @@ pub fn same_file(left: &Meta, right: &Meta) -> bool {
 }
 
 
-fn open_error(depth: usize, errno: Errno) -> ObjectError {
+pub fn open_error(depth: usize, errno: Errno) -> ObjectError {
     match errno {
         Errno::LOOP => ObjectError::Symlink { depth },
         Errno::NOTDIR => ObjectError::NotDirectory { depth },
@@ -179,8 +179,8 @@ pub fn plain_names(path: &Path) -> Result<(OsString, Vec<OsString>), ObjectError
 }
 
 
-/// Walks from `/` one component at a time without following a link, every ancestor judged on its handle before anything inside it is opened.
-pub fn walk_object(path: &Path, open: OpenFn, stat_entry: StatFn) -> Result<OwnedFd, ObjectError> {
+/// Walks from `/` to the parent of the last name one component at a time without following a link, every ancestor judged on its handle before anything inside it is opened; the last name and its depth come back with the parent.
+pub fn walk_parent(path: &Path, open: OpenFn) -> Result<(OwnedFd, OsString, usize), ObjectError> {
     let (file_name, directories) = plain_names(path)?;
     let root = open(CWD, OsStr::new("/"), DIRECTORY_FLAGS).map_err(|errno| open_error(0, errno))?;
     check_directory(&root.1, 0)?;
@@ -190,7 +190,14 @@ pub fn walk_object(path: &Path, open: OpenFn, stat_entry: StatFn) -> Result<Owne
         check_directory(&next.1, depth)?;
         Ok::<Opened, ObjectError>(next)
     })?;
-    open_last(parent.as_fd(), &file_name, directories.len() + 1, open, stat_entry)
+    Ok((parent, file_name, directories.len() + 1))
+}
+
+
+/// Walks to the object: the ancestors as `walk_parent`, then the last name through `open_last`.
+pub fn walk_object(path: &Path, open: OpenFn, stat_entry: StatFn) -> Result<OwnedFd, ObjectError> {
+    let (parent, file_name, depth) = walk_parent(path, open)?;
+    open_last(parent.as_fd(), &file_name, depth, open, stat_entry)
 }
 
 

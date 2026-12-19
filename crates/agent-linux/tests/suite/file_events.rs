@@ -4,17 +4,18 @@ use agent_channel::agent_app::AgentFile;
 use agent_channel::spool::line_limit;
 use agent_linux::exec_events::{timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
 use agent_linux::file_events::{
-    add_file_report, add_own_kernel, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap, file_drain, file_line, file_lines,
-    file_own_skipped, file_pending, file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text, own_process,
-    state_name, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE, DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR,
-    MAX_FILE_LINE_BYTES,
+    add_file_report, add_own_kernel, decoy_lost_line, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap, file_drain, file_hits,
+    file_line, file_lines, file_own_skipped, file_pending, file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text,
+    own_process, state_name, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE, DATASET_FILE_STATUS,
+    FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
 };
 use agent_linux::kill::INIT_PID_NAMESPACE_INODE;
 use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
+use ebpf_probes::decoy::DecoyHit;
+use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::{decode_file, FileRecord, FILE_HEADER_WORDS, FILE_PATH_BYTES, FILE_RECORD_BYTES, FILE_RECORD_KIND, WORD_BYTES};
 use serde_json::Value;
 use std::fs;
@@ -158,6 +159,7 @@ fn record(pid: u32, path: &str) -> FileRecord {
         too_long: false,
         path_error: false,
         unlinked: false,
+        decoy: false,
         monotonic_ns: SECOND_NANOS,
         device: SOME_DEVICE,
         inode: SOME_INODE,
@@ -266,6 +268,7 @@ fn the_path_is_absent_when_the_kernel_could_not_name_it() -> TestResult {
     let error = FileRecord {
         path_error: true,
         unlinked: true,
+        decoy: false,
         ..record(SOME_PID, "")
     };
     let long: Value = serde_json::from_str(&file_line(&too_long, &stamp()))?;
@@ -493,6 +496,7 @@ fn exec_entry() -> ProbeDrain {
             report: report(0),
         }),
         own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
+        decoy_hits: None,
     }
 }
 
@@ -502,6 +506,7 @@ fn file_entry(own_skipped: Option<KernelDropped>) -> ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained(Vec::new())),
         own_skipped,
+        decoy_hits: None,
     }
 }
 
@@ -906,11 +911,13 @@ fn the_file_drain_of_a_poll_is_its_file_entry_or_none() -> TestResult {
             report: report(0),
         }),
         own_skipped: None,
+        decoy_hits: None,
     };
     let file = ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained(vec![record(SOME_PID, "/a")])),
         own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
+        decoy_hits: None,
     };
     let only_exec = vec![exec.clone()];
     let polled = vec![exec, file];
@@ -956,3 +963,71 @@ fn a_canary_count_is_a_key_of_the_status_never_a_pending_loss_and_the_new_states
 
 
 const CANARY_COUNT: u64 = 3;
+
+
+const DECOY_HIT_COUNT: u64 = 3;
+
+
+#[test]
+fn a_decoy_record_carries_the_decoy_column_as_one_and_any_other_record_has_none() -> TestResult {
+    let plain: Value = serde_json::from_str(&file_line(&record(SOME_PID, "/a"), &stamp()))?;
+    let decoy: Value = serde_json::from_str(&file_line(
+        &FileRecord {
+            decoy: true,
+            ..record(SOME_PID, "/root/.aws/credentials")
+        },
+        &stamp(),
+    ))?;
+    assert_eq!(plain.pointer("/ostyr/file/decoy"), None);
+    assert_eq!(decoy.pointer("/ostyr/file/decoy"), Some(&1.into()));
+    assert_eq!(decoy.pointer("/ostyr/file/mode"), plain.pointer("/ostyr/file/mode"));
+    Ok(())
+}
+
+
+#[test]
+fn the_status_line_names_every_decoy_counter() -> TestResult {
+    let losses = FileLosses {
+        decoy: DecoyLosses {
+            set_changed: 1,
+            refused: TWO,
+            duplicates: DECOY_HIT_COUNT,
+            lost: DECOY_HIT_COUNT + 1,
+        },
+        ..FileLosses::default()
+    };
+    let line: Value = serde_json::from_str(&file_status_line(&FileHealth::default(), &losses, 0, &OwnKernel::default(), &stamp()))?;
+    let counted: Vec<Option<u64>> = ["set_changed", "refused", "duplicates", "lost"]
+        .iter()
+        .map(|name| line.pointer(&format!("/ostyr/file_probe/decoy_{name}")).and_then(Value::as_u64))
+        .collect();
+    assert_eq!(counted, [Some(1), Some(TWO), Some(DECOY_HIT_COUNT), Some(DECOY_HIT_COUNT + 1)]);
+    assert!(file_pending(&FileDelivery {
+        losses,
+        ..FileDelivery::default()
+    }));
+    Ok(())
+}
+
+
+#[test]
+fn the_decoy_hits_of_a_poll_come_from_the_file_entry_only_and_the_loss_line_names_the_decoy_flag() -> TestResult {
+    let hit = DecoyHit { key: [1, 1, 0, 0], hits: 1 };
+    let with_hits = ProbeDrain {
+        decoy_hits: Some(vec![hit]),
+        ..file_entry(None)
+    };
+    let exec_with_hits = ProbeDrain {
+        name: "exec",
+        drained: ProbeDrained::Exec(missing_exec_drain()),
+        own_skipped: None,
+        decoy_hits: Some(vec![hit]),
+    };
+    assert_eq!(file_hits(&[exec_with_hits, with_hits]), Some(&vec![hit]));
+    assert_eq!(file_hits(&[file_entry(None)]), None);
+    let line: Value = serde_json::from_str(&decoy_lost_line("decoy index 0 opened 2 times, records lost", &stamp()))?;
+    assert_eq!(line.pointer("/ostyr/file/decoy"), Some(&1.into()));
+    assert_eq!(line.pointer("/message"), Some(&"decoy index 0 opened 2 times, records lost".into()));
+    assert_eq!(line.pointer("/event/dataset"), Some(&DATASET_FILE.into()));
+    Ok(())
+}

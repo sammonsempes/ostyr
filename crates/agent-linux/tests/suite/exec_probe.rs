@@ -6,28 +6,33 @@ use agent_linux::error::SourceError;
 use agent_linux::exec_events::ThreadDelivery;
 use agent_linux::exec_events::{Delivery, ExecSink};
 use agent_linux::exec_probe::{
-    audit_file_loads, end_on_spool_error, file_step, finish, join_ended, named_entry, not_built, observe, probe_entry, record, run_exec_controller,
-    settle_ended, settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, FileStep, ProbeEnv, ProbeRun,
-    ACTION_FILE_LOAD, ACTION_FILE_STATE, ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS,
+    audit_file_loads, deliver_decoy_losses, end_on_spool_error, file_step, finish, join_ended, named_entry, not_built, observe, probe_entry, record,
+    run_exec_controller, settle_ended, settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, FileStep,
+    ProbeEnv, ProbeRun, ACTION_FILE_LOAD, ACTION_FILE_STATE, ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS,
     EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS, PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_ATTACHED, RESULT_FAILED, RESULT_LOADED,
     RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
 };
 use agent_linux::file_canary::{spawn_touch, CanaryEnv, CanaryState, CanaryTarget, FILE_CANARY_DRAINS};
+use agent_linux::file_decoy::{DecoyBook, DecoyEnv, DECOY_REFRESH_SECONDS};
 use agent_linux::file_events::{FileDelivery, OwnProcess};
 use agent_linux::model::{ExecProbeSettings, SourceSettings};
 use agent_linux::settings::{open_settings_engine, settings_state};
-use agent_linux::types::{ProbeFn, ProbeJob, ProbeResult, SpoolLock};
+use agent_linux::types::{DecoyWanted, ProbeFn, ProbeJob, ProbeResult, SpoolLock};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
 use core_config::load::load_file;
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
+use ebpf_probes::decoy::DecoyHit;
+use ebpf_probes::decoy_fs::{DecoyError, DecoyFile, DecoySet};
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
 use ebpf_probes::record::{decode_exec, FileRecord, EXEC_RECORD_BYTES};
+use ebpf_probes::types::DecoyKey;
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
@@ -122,6 +127,7 @@ fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
         name: "exec",
         drained: ProbeDrained::Exec(drained),
         own_skipped: None,
+        decoy_hits: None,
     }]
 }
 
@@ -143,6 +149,7 @@ fn probe_loaded(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -160,6 +167,7 @@ fn probe_attached_only(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -173,6 +181,7 @@ fn probe_slow(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -185,6 +194,7 @@ fn probe_failing(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -199,6 +209,7 @@ fn probe_panicking(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -221,11 +232,27 @@ fn fixed_clock() -> u64 {
 }
 
 
+fn no_resolution(_paths: &[String]) -> Result<DecoySet, DecoyError> {
+    Ok(DecoySet::default())
+}
+
+
+fn decoy_environment() -> DecoyEnv {
+    DecoyEnv {
+        settings: Arc::new(ArcSwap::from_pointee(ExecProbeSettings::default())),
+        index: Arc::new(ArcSwap::from_pointee(Vec::new())),
+        counts: Arc::default(),
+        resolve: no_resolution,
+    }
+}
+
+
 fn environment(probe: ProbeFn) -> ProbeEnv {
     std::sync::LazyLock::force(&crate::support::ANCHOR);
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("exec-probe-sink-{}", std::process::id()));
     ProbeEnv {
         tenant: "tenant".to_owned(),
+        decoys: decoy_environment(),
         probe,
         canary: CanaryEnv {
             target: None,
@@ -507,9 +534,10 @@ fn an_agent_built_without_the_loader_names_the_failure() -> TestResult {
     let stop = AtomicBool::new(false);
     let mut sink = |_: Vec<ProbeDrain>| {};
     let mut attached = |_: &[FileProbeUnavailable], _: bool| {};
-    assert_eq!(not_built(&stop, 1, 0, &mut attached, &mut sink), Err(LoadError::NotBuilt));
+    let mut wanted = || None;
+    assert_eq!(not_built(&stop, 1, 0, &mut wanted, &mut attached, &mut sink), Err(LoadError::NotBuilt));
     let production: ProbeFn = PRODUCTION_PROBE;
-    assert_eq!(production(&stop, 1, 0, &mut attached, &mut sink), Err(LoadError::NotBuilt));
+    assert_eq!(production(&stop, 1, 0, &mut wanted, &mut attached, &mut sink), Err(LoadError::NotBuilt));
     Ok(())
 }
 
@@ -518,12 +546,18 @@ fn an_agent_built_without_the_loader_names_the_failure() -> TestResult {
 async fn the_controller_applies_the_setting_one_snapshot_per_tick() -> TestResult {
     let sink = audit()?;
     let env = environment(probe_slow);
-    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings { enabled: true }));
+    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings {
+        enabled: true,
+        ..ExecProbeSettings::default()
+    }));
     let calls = Arc::new(AtomicU64::new(0));
     let (switch, counted) = (Arc::clone(&shared), Arc::clone(&calls));
     let pause = move |_: Duration| -> PauseFuture {
         counted.fetch_add(1, Ordering::SeqCst);
-        switch.store(Arc::new(ExecProbeSettings { enabled: false }));
+        switch.store(Arc::new(ExecProbeSettings {
+            enabled: false,
+            ..ExecProbeSettings::default()
+        }));
         Box::pin(async {})
     };
     let clock = || 0;
@@ -667,7 +701,10 @@ async fn a_failing_spool_write_of_the_probe_ends_the_controller_with_the_error()
         },
         ..environment(probe_loaded)
     };
-    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings { enabled: true }));
+    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings {
+        enabled: true,
+        ..ExecProbeSettings::default()
+    }));
     let pause = |_: Duration| -> PauseFuture {
         std::thread::sleep(Duration::from_millis(1));
         Box::pin(async {})
@@ -714,6 +751,7 @@ fn probe_lossy_then_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -731,6 +769,7 @@ fn probe_lossy_then_panicking(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -843,6 +882,7 @@ fn probe_held_until_released(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -865,7 +905,10 @@ async fn a_spool_failure_joins_the_probe_and_audits_its_unload_before_the_agent_
         },
         ..environment(probe_held_until_released)
     };
-    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings { enabled: true }));
+    let shared = Arc::new(ArcSwap::from_pointee(ExecProbeSettings {
+        enabled: true,
+        ..ExecProbeSettings::default()
+    }));
     let release = release_file();
     let pause = move |delay: Duration| -> PauseFuture {
         std::thread::sleep(Duration::from_millis(1));
@@ -909,6 +952,7 @@ fn probe_attached_then_panicking(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -922,6 +966,7 @@ fn probe_deaf_unreported(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -935,6 +980,7 @@ fn probe_deaf_reported(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -948,6 +994,7 @@ fn probe_deaf_unattached(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1094,6 +1141,7 @@ fn probe_file_loaded(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1107,6 +1155,7 @@ fn probe_file_failed(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1294,6 +1343,7 @@ fn probe_attached_then_failing(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1328,6 +1378,7 @@ fn file_record() -> FileRecord {
         too_long: false,
         path_error: false,
         unlinked: false,
+        decoy: false,
         monotonic_ns: FILE_NANOS,
         device: FILE_DEVICE,
         inode: FILE_INODE,
@@ -1359,6 +1410,7 @@ fn file_poll_skipping(own_skipped: Option<KernelDropped>) -> Vec<ProbeDrain> {
             report,
         }),
         own_skipped,
+        decoy_hits: None,
     }]
 }
 
@@ -1367,6 +1419,7 @@ fn probe_echoing_the_tgid(
     stop: &AtomicBool,
     _max_polls: u32,
     own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1426,6 +1479,7 @@ fn probe_file_records(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1481,6 +1535,7 @@ fn probe_file_records_twice(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1570,6 +1625,7 @@ fn probe_attaching_and_delivering(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1584,6 +1640,7 @@ fn probe_delivering_after_the_stop(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1598,6 +1655,7 @@ fn probe_delivering_unattached_after_the_stop(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1677,6 +1735,7 @@ fn probe_attaching_without_the_file_probe(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1691,6 +1750,7 @@ fn probe_unattached_held_late(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1906,6 +1966,7 @@ fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
         name: "file",
         drained: ProbeDrained::File(drained),
         own_skipped: None,
+        decoy_hits: None,
     }]
 }
 
@@ -1917,6 +1978,7 @@ fn probe_quiet_file_drains(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1950,6 +2012,7 @@ fn the_canary_record_is_counted_never_written() -> TestResult {
         state: Delivery::default(),
         file_state: FileDelivery::default(),
         canary: CanaryState::default(),
+        decoy: DecoyBook::default(),
     };
     file_step(&step, &mut thread, &report, &file_poll_of(Vec::new()));
     let pid = thread.canary.round.as_ref().ok_or("no round")?.child.child.id();
@@ -2042,5 +2105,290 @@ fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_contro
     wait_until(|| finished(&started))?;
     let ended = tick(started, true, 1, &env, sink.audit.as_ref());
     assert!(ended.spool_error.is_some());
+    Ok(())
+}
+
+
+const TWO_INTERVALS: u64 = 2;
+
+
+const DECOY_DEVICE: u32 = 77;
+
+
+const DECOY_INODE: u64 = 9;
+
+
+const DECOY_POSITION: usize = 2;
+
+
+const DECOY_HITS: u64 = 10;
+
+
+const DECOY_SEEN: usize = 4;
+
+
+const DECOY_LOST: u64 = 6;
+
+
+fn decoy_key_of(index: usize) -> DecoyKey {
+    [DECOY_DEVICE, u32::try_from(index).unwrap_or(0) + 1, 0, 0]
+}
+
+
+fn two_decoys(paths: &[String]) -> Result<DecoySet, DecoyError> {
+    let files = paths
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            std::io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map(|handle| DecoyFile {
+                    index,
+                    key: decoy_key_of(index),
+                    handle,
+                })
+                .map_err(|_| DecoyError::MountId)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DecoySet {
+        files,
+        ..DecoySet::default()
+    })
+}
+
+
+fn clock_at_the_interval() -> u64 {
+    DECOY_REFRESH_SECONDS
+}
+
+
+fn clock_after_two_intervals() -> u64 {
+    DECOY_REFRESH_SECONDS * TWO_INTERVALS
+}
+
+
+fn decoy_record() -> FileRecord {
+    FileRecord {
+        device: DECOY_DEVICE,
+        inode: DECOY_INODE,
+        decoy: true,
+        ..file_record()
+    }
+}
+
+
+fn decoy_poll(records: Vec<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
+    file_poll_of(records)
+        .into_iter()
+        .map(|entry| ProbeDrain {
+            decoy_hits: Some(vec![DecoyHit {
+                key: [DECOY_DEVICE, u32::try_from(DECOY_INODE).unwrap_or(0), 0, 0],
+                hits,
+            }]),
+            ..entry
+        })
+        .collect()
+}
+
+
+fn decoy_step_env(directory: &Path, clock: fn() -> u64) -> ProbeEnv {
+    let base = fresh_environment(probe_loaded, directory);
+    ProbeEnv {
+        decoys: DecoyEnv {
+            index: Arc::new(ArcSwap::from_pointee(vec![(
+                DECOY_POSITION,
+                [DECOY_DEVICE, u32::try_from(DECOY_INODE).unwrap_or(0), 0, 0],
+            )])),
+            ..decoy_environment()
+        },
+        sink: ExecSink {
+            monotonic: clock,
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: FILE_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..base.sink
+        },
+        ..fresh_environment(probe_loaded, directory)
+    }
+}
+
+
+#[test]
+fn a_decoy_whose_records_never_arrived_is_a_named_event_and_a_status_count_after_two_settles() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let first = decoy_step_env(directory.path(), fixed_clock);
+    let second = decoy_step_env(directory.path(), clock_at_the_interval);
+    let third = decoy_step_env(directory.path(), clock_after_two_intervals);
+    let (state_sender, _states) = channel();
+    let (failure_sender, _failures) = channel();
+    let stop = AtomicBool::new(false);
+    let report = Attached {
+        unavailable: Vec::new(),
+        create_unseen: true,
+    };
+    let mut thread = ThreadDelivery {
+        sink: first.sink.clone(),
+        state: Delivery::default(),
+        file_state: FileDelivery::default(),
+        canary: CanaryState::default(),
+        decoy: DecoyBook::default(),
+    };
+    let seen: Vec<FileRecord> = (0..DECOY_SEEN).map(|_| decoy_record()).collect();
+    let steps = [
+        (&first, seen, DECOY_HITS),
+        (&second, Vec::new(), DECOY_HITS),
+        (&third, Vec::new(), DECOY_HITS),
+    ];
+    steps.into_iter().for_each(|(env, records, hits)| {
+        let step = FileStep {
+            env,
+            stop: &stop,
+            failures: &failure_sender,
+            states: &state_sender,
+        };
+        file_step(&step, &mut thread, &report, &decoy_poll(records, hits));
+    });
+    let events = spooled_datasets(&first)?;
+    let decoy_lines: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event.pointer("/ostyr/file/decoy") == Some(&1.into()))
+        .collect();
+    let records = decoy_lines.iter().filter(|event| event.pointer("/file/inode").is_some()).count();
+    let lost: Vec<&str> = decoy_lines
+        .iter()
+        .filter_map(|event| event.pointer("/message").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(records, DECOY_SEEN, "{events:?}");
+    assert_eq!(lost, [format!("decoy index {DECOY_POSITION} opened {DECOY_LOST} times, records lost")]);
+    let counted = events
+        .iter()
+        .filter_map(|event| event.pointer("/ostyr/file_probe/decoy_lost").and_then(serde_json::Value::as_u64))
+        .sum::<u64>();
+    assert_eq!(counted, DECOY_LOST, "{events:?}");
+    assert!(!stop.load(Ordering::Relaxed));
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_read_that_was_delivered_is_never_reported_lost() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let first = decoy_step_env(directory.path(), fixed_clock);
+    let second = decoy_step_env(directory.path(), clock_at_the_interval);
+    let third = decoy_step_env(directory.path(), clock_after_two_intervals);
+    let (state_sender, _states) = channel();
+    let (failure_sender, _failures) = channel();
+    let stop = AtomicBool::new(false);
+    let report = Attached {
+        unavailable: Vec::new(),
+        create_unseen: true,
+    };
+    let mut thread = ThreadDelivery {
+        sink: first.sink.clone(),
+        state: Delivery::default(),
+        file_state: FileDelivery::default(),
+        canary: CanaryState::default(),
+        decoy: DecoyBook::default(),
+    };
+    [(&first, 1), (&second, 1), (&third, 1)].into_iter().for_each(|(env, hits)| {
+        let step = FileStep {
+            env,
+            stop: &stop,
+            failures: &failure_sender,
+            states: &state_sender,
+        };
+        let records = if hits == 1 && std::ptr::eq(env, &first) {
+            vec![decoy_record()]
+        } else {
+            Vec::new()
+        };
+        file_step(&step, &mut thread, &report, &decoy_poll(records, hits));
+    });
+    let text = fs::read_to_string(&first.sink.spool)?;
+    assert!(!text.contains("records lost"), "{text}");
+    assert_eq!(thread.file_state.losses.decoy.lost, 0);
+    Ok(())
+}
+
+
+fn probe_asking_for_decoys(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    let wanted = decoys();
+    attached(&[], true);
+    deliver(decoy_poll(Vec::new(), u64::try_from(wanted.map_or(0, |keys| keys.len())).unwrap_or(0)));
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+#[test]
+fn the_probe_thread_started_by_the_controller_resolves_the_settings_decoys_and_publishes_their_index() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let base = fresh_environment(probe_asking_for_decoys, directory.path());
+    let settings = Arc::new(ArcSwap::from_pointee(ExecProbeSettings {
+        enabled: true,
+        decoys: vec!["/one".to_owned(), "/two".to_owned()],
+    }));
+    let env = ProbeEnv {
+        decoys: DecoyEnv {
+            settings,
+            resolve: two_decoys,
+            ..decoy_environment()
+        },
+        ..base
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    assert_eq!(**env.decoys.index.load(), vec![(0, decoy_key_of(0)), (1, decoy_key_of(1))]);
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let changed: u64 = spooled_datasets(&env)?
+        .iter()
+        .filter_map(|event| event.pointer("/ostyr/file_probe/decoy_set_changed").and_then(serde_json::Value::as_u64))
+        .sum();
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_empty_list_writes_nothing() -> TestResult {
+    let _log = scoped_logging();
+    let blocked = tempdir()?;
+    let env = ProbeEnv {
+        sink: ExecSink {
+            spool: blocked.path().to_path_buf(),
+            ..environment(probe_loaded).sink
+        },
+        ..environment(probe_loaded)
+    };
+    let (state_sender, _states) = channel();
+    let (failure_sender, failures) = channel();
+    let stop = AtomicBool::new(false);
+    let step = FileStep {
+        env: &env,
+        stop: &stop,
+        failures: &failure_sender,
+        states: &state_sender,
+    };
+    deliver_decoy_losses(&step, &[], 0);
+    assert!(!stop.load(Ordering::Relaxed) && failures.try_recv().is_err());
+    deliver_decoy_losses(&step, &[(Some(0), 1)], 0);
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(failures.try_recv().is_ok());
+    drop(failures);
+    deliver_decoy_losses(&step, &[(None, 1)], 0);
     Ok(())
 }

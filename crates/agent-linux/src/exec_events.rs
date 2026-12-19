@@ -1,4 +1,5 @@
 use crate::file_canary::CanaryState;
+use crate::file_decoy::DecoyBook;
 use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
@@ -264,6 +265,7 @@ pub struct ThreadDelivery {
     pub state: Delivery,
     pub file_state: FileDelivery,
     pub canary: CanaryState,
+    pub decoy: DecoyBook,
 }
 
 

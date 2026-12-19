@@ -17,6 +17,14 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 pub type OpenFdinfo = fn(&str) -> std::io::Result<Box<dyn std::io::Read>>;
 
 
+/// The words of a decoy key.
+pub const DECOY_KEY_WORDS: usize = 4;
+
+
+/// The key of the kernel's decoy map: `[device, inode low, inode high, 0]`, every word written on both sides.
+pub type DecoyKey = [u32; DECOY_KEY_WORDS];
+
+
 pub type DecodeFn<Item> = fn(&[u8]) -> Result<Item, DecodeError>;
 
 
@@ -52,6 +60,14 @@ pub type Opened = (OwnedFd, Meta);
 
 #[cfg(target_os = "linux")]
 pub type OpenFn = fn(BorrowedFd<'_>, &OsStr, OFlags) -> Result<Opened, Errno>;
+
+
+#[cfg(target_os = "linux")]
+pub type StatfsFn = fn(BorrowedFd<'_>) -> Result<i64, Errno>;
+
+
+#[cfg(target_os = "linux")]
+pub type ReadFn = fn(&str, u64) -> std::io::Result<Vec<u8>>;
 
 
 #[cfg(target_os = "linux")]

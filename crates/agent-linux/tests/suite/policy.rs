@@ -55,13 +55,19 @@ const ALL_WRITE: u32 = 0o777;
 const NOT_ASCII: u8 = 0xff;
 
 
-const REFUSED: [(&str, &str, &str); 24] = [
+const REFUSED: [(&str, &str, &str); 26] = [
     ("path section", "isolation:\n  dns: []\n", "section_not_allowed"),
     ("fim section", "fim:\n  role: x\n", "section_not_allowed"),
     ("osquery section", "osquery:\n  deadline_seconds: 5\n", "section_not_allowed"),
     ("credentials path", "credentials_path: /etc/x\n", "section_not_allowed"),
     ("agent file", "agent_file: /etc/x\n", "section_not_allowed"),
     ("mounts", "metrics:\n  mounts: [/tmp]\n", "section_not_allowed"),
+    ("decoys", "exec_probe:\n  decoys: [/root/x]\n", "section_not_allowed"),
+    (
+        "decoys with enabled",
+        "exec_probe:\n  enabled: true\n  decoys: []\n",
+        "section_not_allowed",
+    ),
     (
         "mounts with interval",
         "metrics:\n  interval_seconds: 30\n  mounts: []\n",
@@ -443,5 +449,16 @@ fn the_refusal_event_is_a_valid_agent_line_with_the_word_only() -> TestResult {
     assert!(!spool.exists());
     assert!(spool_policy_refused(Some("invalid"), &spool, &lock)?);
     assert!(fs::read_to_string(&spool)?.contains("policy_refused"));
+    Ok(())
+}
+
+
+#[test]
+fn an_exec_probe_overlay_replaces_the_switch_and_never_the_decoys_of_the_settings_file() -> TestResult {
+    let (dir, path) = scratch("exec_probe:\n  decoys: [/root/.aws/credentials]\n")?;
+    write_policy(dir.path(), "exec_probe: {enabled: true}\n")?;
+    let file = settings_loader(path)()?;
+    assert!(file.exec_probe.enabled);
+    assert_eq!(file.exec_probe.decoys, vec!["/root/.aws/credentials".to_owned()]);
     Ok(())
 }
