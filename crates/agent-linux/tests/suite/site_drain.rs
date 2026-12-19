@@ -858,6 +858,7 @@ pub fn file_record(pid: u32) -> FileRecord {
         too_long: false,
         path_error: false,
         unlinked: false,
+        decoy: false,
         monotonic_ns: SECOND_NANOS,
         device: 1,
         inode: u64::from(pid),

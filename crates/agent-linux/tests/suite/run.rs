@@ -14,7 +14,7 @@ use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
 use agent_linux::model::{Cursor, EndReason, LinuxFile, Report, SourceSettings, Totals, DEFAULT_POLL_MILLIS};
 use agent_linux::run::{run_source, tally};
-use agent_linux::types::RunFuture;
+use agent_linux::types::{DecoyWanted, RunFuture};
 use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
 use agent_linux::update_stage::PENDING_FILE;
 use arc_swap::ArcSwap;
@@ -430,6 +430,7 @@ fn probe_until_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ebpf_probes::drain::ProbeDrain>),
 ) -> agent_linux::types::ProbeResult {

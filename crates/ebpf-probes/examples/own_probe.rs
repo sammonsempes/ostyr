@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(stdout, "attached own_tgid={own_tgid} pid={}", std::process::id())?;
     stdout.flush()?;
     let stop = AtomicBool::new(false);
-    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut |drains| {
+    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut || None, &mut |drains| {
         drains.iter().for_each(|entry| {
             if let Err(error) = writeln!(std::io::stdout(), "{} own_skipped={:?}", entry.name, entry.own_skipped) {
                 tracing::warn!("stdout closed: {error}");

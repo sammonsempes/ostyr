@@ -10,9 +10,13 @@ use crate::model::{
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
 #[cfg(target_os = "linux")]
+use ebpf_probes::decoy_fs::{DecoyError, DecoyFile, DecoySet};
+#[cfg(target_os = "linux")]
 use ebpf_probes::drain::ProbeDrain;
 #[cfg(target_os = "linux")]
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
+#[cfg(target_os = "linux")]
+use ebpf_probes::types::DecoyKey;
 use parking_lot::Mutex;
 use patch_inventory::model::Inventory;
 use std::collections::BTreeMap;
@@ -111,9 +115,25 @@ pub type SharedExecProbe = Arc<ArcSwap<ExecProbeSettings>>;
 pub type ProbeResult = Result<u32, LoadError>;
 
 
-/// Loads the probes (the third argument is the tgid the file program skips in the kernel, 0 for none), calls the first closure once attached (the file probes that did not load or attach, whether file creation by a read-only open goes unseen) and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
+/// The decoy keys the file probe should hold, asked once before the attach and at every poll: `Some` when a refresh is due, else `None`.
 #[cfg(target_os = "linux")]
-pub type ProbeFn = fn(&AtomicBool, u32, u32, &mut dyn FnMut(&[FileProbeUnavailable], bool), &mut dyn FnMut(Vec<ProbeDrain>)) -> ProbeResult;
+pub type DecoyWanted<'a> = &'a mut dyn FnMut() -> Option<Vec<DecoyKey>>;
+
+
+/// The settings position and map key of each decoy the kernel holds, shared between the probe thread's two closures.
+#[cfg(target_os = "linux")]
+pub type SharedDecoyIndex = Arc<ArcSwap<Vec<(usize, DecoyKey)>>>;
+
+
+/// Resolves the decoy paths of one snapshot (production: `file_decoy::real_resolve`); a test double injects any outcome.
+#[cfg(target_os = "linux")]
+pub type ResolveFn = fn(&[String], &[DecoyFile]) -> Result<DecoySet, DecoyError>;
+
+
+/// Loads the probes (the third argument is the tgid the file program skips in the kernel, 0 for none; the fourth asks for the decoy keys), calls the first closure once attached (the file probes that did not load or attach, whether file creation by a read-only open goes unseen) and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
+#[cfg(target_os = "linux")]
+pub type ProbeFn =
+    fn(&AtomicBool, u32, u32, DecoyWanted<'_>, &mut dyn FnMut(&[FileProbeUnavailable], bool), &mut dyn FnMut(Vec<ProbeDrain>)) -> ProbeResult;
 
 
 #[cfg(target_os = "linux")]

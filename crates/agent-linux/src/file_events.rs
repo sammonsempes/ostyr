@@ -3,6 +3,7 @@ use crate::kill::INIT_PID_NAMESPACE_INODE;
 use crate::spool::append_within;
 use crate::types::NamespaceFn;
 use core_audit::ecs::ECS_VERSION;
+use ebpf_probes::decoy::DecoyHit;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::FileRecord;
 use serde_json::{json, Map, Value};
@@ -25,6 +26,18 @@ pub const DATASET_FILE_STATUS: &str = "ostyr.file_probe.status";
 pub const MAX_FILE_LINE_BYTES: usize = 1_792;
 
 
+/// The decoy counts since the last file status event: key sets that changed, entries refused, hardlink duplicates, and decoy opens whose records were lost.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DecoyLosses {
+    pub set_changed: u64,
+    pub refused: u64,
+    pub duplicates: u64,
+    pub kept: u64,
+    pub skipped_lines: u64,
+    pub lost: u64,
+}
+
+
 /// What was lost since the last file status event: the shared counts plus the lines over the batch line limit.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileLosses {
@@ -32,6 +45,7 @@ pub struct FileLosses {
     pub oversized: u64,
     pub pid_namespace: u64,
     pub canary: u64,
+    pub decoy: DecoyLosses,
 }
 
 
@@ -110,20 +124,26 @@ pub fn file_line(record: &FileRecord, timestamp: &str) -> String {
         .chain(path)
         .map(|(key, value)| (key.to_owned(), value))
         .collect();
+    let decoy = record.decoy.then_some(("decoy", json!(1)));
+    let ostyr: Map<String, Value> = [
+        ("flags", json!(record.flags)),
+        ("mode", json!(record.mode)),
+        ("mount_namespace", json!(record.mount_namespace)),
+        ("too_long", json!(record.too_long)),
+        ("path_error", json!(record.path_error)),
+        ("unlinked", json!(record.unlinked)),
+    ]
+    .into_iter()
+    .chain(decoy)
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
     json!({
         "@timestamp": timestamp,
         "ecs": {"version": ECS_VERSION},
         "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
         "process": {"pid": record.pid, "real_user": {"id": record.uid.to_string()}},
         "file": file,
-        "ostyr": {"file": {
-            "flags": record.flags,
-            "mode": record.mode,
-            "mount_namespace": record.mount_namespace,
-            "too_long": record.too_long,
-            "path_error": record.path_error,
-            "unlinked": record.unlinked,
-        }},
+        "ostyr": {"file": ostyr},
     })
     .to_string()
 }
@@ -262,6 +282,12 @@ pub fn file_status_line(health: &FileHealth, losses: &FileLosses, own_agent: u64
             "oversized": losses.oversized,
             "pid_namespace": losses.pid_namespace,
             "canary": losses.canary,
+            "decoy_set_changed": losses.decoy.set_changed,
+            "decoy_refused": losses.decoy.refused,
+            "decoy_duplicates": losses.decoy.duplicates,
+            "decoy_kept": losses.decoy.kept,
+            "decoy_skipped_lines": losses.decoy.skipped_lines,
+            "decoy_lost": losses.decoy.lost,
             "own_agent": own_agent,
             "own_agent_kernel": own_kernel.skipped,
             "own_agent_kernel_unknown": own_kernel.unknown,
@@ -338,6 +364,7 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
         oversized: reported.oversized.saturating_add(batch.oversized),
         pid_namespace: reported.pid_namespace.saturating_add(batch.pid_namespace),
         canary: reported.canary,
+        decoy: reported.decoy,
     };
     let own_agent = state.own_agent.saturating_add(batch.own_agent);
     let now = (sink.monotonic)();
@@ -390,6 +417,28 @@ pub fn deliver_file_or_stop(
             ..state
         }
     })
+}
+
+
+/// The decoy hit counters the kernel reported in a poll's file drain (none when the file probe or its decoy map is absent).
+pub fn file_hits(drains: &[ProbeDrain]) -> Option<&Vec<DecoyHit>> {
+    drains.iter().find_map(|entry| match entry.drained {
+        ProbeDrained::File(_) => entry.decoy_hits.as_ref(),
+        ProbeDrained::Exec(_) => None,
+    })
+}
+
+
+/// One status-less spool write of the decoy event lines within the file cap: each line says which decoy was opened how often without a record, `ostyr.file.decoy` 1 so the rule on the flag sees it.
+pub fn decoy_lost_line(text: &str, timestamp: &str) -> String {
+    json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
+        "message": text,
+        "ostyr": {"file": {"decoy": 1}},
+    })
+    .to_string()
 }
 
 

@@ -945,11 +945,12 @@ pub struct PolicyFile {
 }
 
 
-/// The exec probe switch: off until an operator turns it on, because exec events duplicate Tetragon's `process_exec`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+/// The exec probe switch, off until an operator turns it on because exec events duplicate Tetragon's `process_exec`, and the decoy files the file probe flags on every open, reads included: absolute paths of at most `ebpf_probes::decoy::MAX_DECOYS`, only in the settings file (the policy overlay cannot name a path).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ExecProbeSettings {
     pub enabled: bool,
+    pub decoys: Vec<String>,
 }
 
 

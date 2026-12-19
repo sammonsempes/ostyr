@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 use aya_ebpf::bindings::path;
 use aya_ebpf::helpers::generated::bpf_probe_read_kernel_str;
@@ -8,9 +9,10 @@ use aya_ebpf::helpers::{
     bpf_probe_read_kernel,
 };
 use aya_ebpf::macros::{fexit, map, tracepoint};
-use aya_ebpf::maps::{PerCpuArray, RingBuf};
+use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{FExitContext, TracePointContext};
 use aya_ebpf::EbpfContext;
+use core::arch::asm;
 
 
 const MAX_RING_BYTES: u32 = 512 * 1024;
@@ -95,6 +97,15 @@ const STATUS_PATH_ERROR: u32 = 2;
 
 
 const STATUS_UNLINKED: u32 = 4;
+
+
+const STATUS_DECOY: u32 = 8;
+
+
+const MAX_DECOYS: u32 = 64;
+
+
+const DECOY_KEY_WORDS: usize = 4;
 
 
 #[link_section = "license"]
@@ -188,6 +199,10 @@ static FILE_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 static FILE_OWN_SKIPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+
+#[map]
+static DECOY_INODES: HashMap<[u32; DECOY_KEY_WORDS], u64> = HashMap::with_max_entries(MAX_DECOYS, 0);
 
 
 extern "C" {
@@ -384,14 +399,12 @@ fn is_unlinked(dentry: *const u8) -> bool {
 }
 
 
-fn file_header(file: *const u8, flags: u32, mode: u32, status: u32) -> [u32; FILE_HEADER_WORDS] {
+fn file_header(file: *const u8, flags: u32, mode: u32, status: u32, identity: &[u32; DECOY_KEY_WORDS]) -> [u32; FILE_HEADER_WORDS] {
+    let [device, inode_low, inode_high, _] = *identity;
     let pid_tgid = bpf_get_current_pid_tgid();
     let uid_gid = bpf_get_current_uid_gid();
     // SAFETY: the helper takes no argument and returns the monotonic clock.
     let monotonic_ns = unsafe { bpf_ktime_get_ns() };
-    let inode = pointer_at(file, &FILE_INODE_OFFSET);
-    let inode_number = u64_at(inode, &INODE_INO_OFFSET);
-    let device = u32_at(pointer_at(inode, &INODE_SB_OFFSET), &SUPER_BLOCK_DEV_OFFSET);
     let dentry = pointer_at(at(file, &FILE_PATH_OFFSET), &PATH_DENTRY_OFFSET);
     let unlinked = if is_unlinked(dentry) { STATUS_UNLINKED } else { 0 };
     [
@@ -404,14 +417,14 @@ fn file_header(file: *const u8, flags: u32, mode: u32, status: u32) -> [u32; FIL
         monotonic_ns as u32,
         monotonic_ns.wrapping_shr(WORD_BITS) as u32,
         device,
-        inode_number as u32,
-        inode_number.wrapping_shr(WORD_BITS) as u32,
+        inode_low,
+        inode_high,
         opener_mount_namespace(),
     ]
 }
 
 
-fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32) -> Option<()> {
+fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) -> Option<()> {
     bytes.fill(0);
     let (header, path_bytes) = bytes.split_at_mut_checked(FILE_HEADER_WORDS * COMM_WORD_BYTES)?;
     let location = at(file, &FILE_PATH_OFFSET).cast::<path>();
@@ -428,7 +441,7 @@ fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32) ->
     if status != 0 {
         path_bytes.fill(0);
     }
-    let words = file_header(file, flags, mode, status).map(u32::to_le_bytes);
+    let words = file_header(file, flags, mode, status | status_bits, identity).map(u32::to_le_bytes);
     header.iter_mut().zip(words.as_flattened()).for_each(|(slot, byte)| *slot = *byte);
     Some(())
 }
@@ -440,10 +453,10 @@ fn is_own_tgid() -> bool {
 }
 
 
-fn record_file(file: *const u8, flags: u32, mode: u32) {
+fn record_file(file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) {
     match FILE_EVENTS.reserve_bytes(FILE_RECORD_BYTES, 0) {
         Some(mut entry) => {
-            if fill_file_record(&mut entry, file, flags, mode).is_some() {
+            if fill_file_record(&mut entry, file, flags, mode, status_bits, identity).is_some() {
                 entry.submit(0);
             } else {
                 entry.discard(0);
@@ -454,14 +467,33 @@ fn record_file(file: *const u8, flags: u32, mode: u32) {
 }
 
 
+fn file_identity(file: *const u8) -> [u32; DECOY_KEY_WORDS] {
+    let inode = pointer_at(file, &FILE_INODE_OFFSET);
+    let inode_number = u64_at(inode, &INODE_INO_OFFSET);
+    let device = u32_at(pointer_at(inode, &INODE_SB_OFFSET), &SUPER_BLOCK_DEV_OFFSET);
+    [device, inode_number as u32, inode_number.wrapping_shr(WORD_BITS) as u32, 0]
+}
+
+
+fn count_decoy_hit(slot: *mut u64) {
+    // SAFETY: the pointer comes from the map lookup of this program run, so the eight bytes at it are valid for it; the one instruction is an atomic add (xadd) of 1 that reads no other memory, touches no stack and needs no cpu v3.
+    unsafe { asm!("lock *(u64 *)({slot} + 0) += {one}", slot = in(reg) slot, one = in(reg) 1u64, options(nostack)) };
+}
+
+
 fn emit_file(file: *const u8) {
     let mode = u32_at(file, &FILE_MODE_OFFSET);
     let flags = u32_at(file, &FILE_FLAGS_OFFSET);
-    if mode & (FMODE_WRITE | FMODE_CREATED) != 0 || flags & O_TRUNC != 0 {
+    let identity = file_identity(file);
+    let decoy = DECOY_INODES.get_ptr_mut(&identity);
+    let write_intent = mode & (FMODE_WRITE | FMODE_CREATED) != 0 || flags & O_TRUNC != 0;
+    if write_intent || decoy.is_some() {
         if is_own_tgid() {
             count_drop(&FILE_OWN_SKIPPED);
         } else {
-            record_file(file, flags, mode);
+            decoy.iter().for_each(|slot| count_decoy_hit(*slot));
+            let status_bits = if decoy.is_some() { STATUS_DECOY } else { 0 };
+            record_file(file, flags, mode, status_bits, &identity);
         }
     }
 }
