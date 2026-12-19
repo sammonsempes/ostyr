@@ -35,6 +35,8 @@ mod status_flows;
 mod triage_flows;
 #[path = "../support/vuln_flows.rs"]
 mod vuln_flows;
+#[path = "../support/workstation_flows.rs"]
+mod workstation_flows;
 
 
 use crate::types::TestError;

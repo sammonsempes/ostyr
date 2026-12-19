@@ -11,11 +11,11 @@ use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
     DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
-    GroupListView, GroupView, HostCell, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
+    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
     OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
     PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery,
     ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView,
-    TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
+    TraceStepView, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
@@ -197,6 +197,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/cases", text(language, "nav_cases")))
                         (go("/assets", text(language, "nav_assets")))
                         (go("/hosts", text(language, "nav_hosts")))
+                        (go("/workstations", text(language, "nav_workstations")))
                         (go("/risk", text(language, "nav_risk")))
                         (go("/certificates", text(language, "nav_certs")))
                         (go("/alert-groups", text(language, "nav_groups")))
@@ -639,15 +640,22 @@ pub fn host_seen_text(language: Language, seen: &HostSeen) -> String {
 }
 
 
+pub fn host_cells(language: Language, row: &HostRow) -> Markup {
+    html! {
+        td { (host_seen_text(language, &row.seen)) }
+        td { (host_cell_text(language, &row.cpu)) }
+        td { (host_cell_text(language, &row.memory)) }
+        td { (host_cell_text(language, &row.disk)) }
+    }
+}
+
+
 pub fn host_row(language: Language, row: &HostRow) -> Markup {
     if valid_asset_id(&row.id) {
         html! {
             tr {
                 td { (go(&format!("/assets/{}", encode_asset_id(&row.id)), &row.id)) }
-                td { (host_seen_text(language, &row.seen)) }
-                td { (host_cell_text(language, &row.cpu)) }
-                td { (host_cell_text(language, &row.memory)) }
-                td { (host_cell_text(language, &row.disk)) }
+                (host_cells(language, row))
             }
         }
     } else {
@@ -658,13 +666,23 @@ pub fn host_row(language: Language, row: &HostRow) -> Markup {
 }
 
 
-pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow]) -> Markup {
+pub fn more_assets_notice(language: Language, more: bool) -> Markup {
+    html! {
+        @if more {
+            div class="notice" { (text(language, "hosts_more")) }
+        }
+    }
+}
+
+
+pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow], more: bool) -> Markup {
     layout(
         language,
         "title_hosts",
         Some(csrf),
         html! {
             h1 { (text(language, "title_hosts")) }
+            (more_assets_notice(language, more))
             @if rows.is_empty() {
                 div { (text(language, "hosts_empty")) }
             } @else {
@@ -680,6 +698,86 @@ pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow]) -> Markup {
                     }
                     tbody {
                         @for row in rows { (host_row(language, row)) }
+                    }
+                }
+            }
+        },
+    )
+}
+
+
+pub fn host_os_text(language: Language, os: &HostOs) -> String {
+    match os {
+        HostOs::Linux => "linux".to_owned(),
+        HostOs::Windows => "windows".to_owned(),
+        HostOs::Other(value) => clip_identity(language, value, MAX_FIELD_CHARS),
+        HostOs::Unknown => text(language, "hosts_na").to_owned(),
+        HostOs::Failed(word) => failed_text(language, word),
+    }
+}
+
+
+pub fn vuln_cell_text(language: Language, cell: &VulnCell) -> String {
+    match cell {
+        VulnCell::Open { count, truncated, skipped } => {
+            let plus = if *truncated { "+" } else { "" };
+            let more = if *skipped > 0 {
+                format!(" ({skipped} {})", text(language, "ws_vulns_skipped"))
+            } else {
+                String::new()
+            };
+            format!("{count}{plus}{more}")
+        }
+        VulnCell::NoneOpen => text(language, "vulns_none").to_owned(),
+        VulnCell::NotScanned => failed_text(language, "not scanned"),
+        VulnCell::Failed(word) => failed_text(language, word),
+    }
+}
+
+
+pub fn workstation_row(language: Language, row: &WorkstationRow) -> Markup {
+    if valid_asset_id(&row.row.id) {
+        html! {
+            tr {
+                td { (go(&format!("/assets/{}", encode_asset_id(&row.row.id)), &row.row.id)) }
+                td { (host_os_text(language, &row.os)) }
+                (host_cells(language, &row.row))
+                td { (vuln_cell_text(language, &row.vulns)) }
+            }
+        }
+    } else {
+        html! {
+            tr { td colspan="7" { (text(language, "asset_unreadable")) } }
+        }
+    }
+}
+
+
+pub fn workstations_page(language: Language, csrf: &str, rows: &[WorkstationRow], more: bool) -> Markup {
+    layout(
+        language,
+        "title_workstations",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_workstations")) }
+            (more_assets_notice(language, more))
+            @if rows.is_empty() {
+                div { (text(language, "workstations_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_asset_id")) }
+                            th { (text(language, "col_os")) }
+                            th { (text(language, "col_last_seen")) }
+                            th { (text(language, "col_cpu")) }
+                            th { (text(language, "col_memory")) }
+                            th { (text(language, "col_system_disk")) }
+                            th { (text(language, "col_vulns")) }
+                        }
+                    }
+                    tbody {
+                        @for row in rows { (workstation_row(language, row)) }
                     }
                 }
             }

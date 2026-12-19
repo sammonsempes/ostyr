@@ -5,16 +5,16 @@ use crate::api::{
     list_desktop_sessions, list_events, list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions,
     list_sla, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage,
     post_case_action, post_case_comment, post_case_link, post_case_observable, post_desktop_open, post_desktop_request, post_oncall_change,
-    post_status_incident, probe_dhcp, probe_posture, read_hosts, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor,
-    valid_cursor, valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor,
-    valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, DesktopCreatedView,
-    HostsRun, DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS,
-    MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    post_status_incident, probe_dhcp, probe_posture, read_hosts, read_workstations, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id,
+    valid_cert_cursor, valid_cursor, valid_desktop_cursor, valid_desktop_id, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id,
+    valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter,
+    DesktopCreatedView, HostsRun, DEFAULT_EVENTS_WINDOW, FORWARDED, HOSTS_DEADLINE, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
+    MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
-    ApiClient, CaseDetailView, CommentView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal,
-    ShellQuery, WebLimits, WebState,
+    ApiClient, AssetPageView, CaseDetailView, CommentView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened,
+    Principal, ShellQuery, WebLimits, WebState,
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, backup_page, case_page, case_page_all, case_page_full,
@@ -22,7 +22,7 @@ use crate::pages::{
     desktop_page, dhcp_page, error_page, events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hosts_page, hunts_page,
     login_page, oncall_alert_page, oncall_page, passkey_login_page, playbook_page, playbook_run_page, posture_changed_page, posture_form_page,
     posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page,
-    status_incident_opened_page, status_incident_page, vuln_asset_page, vulns_page, window_time, PASSKEY_SCRIPT, STYLESHEET,
+    status_incident_opened_page, status_incident_page, vuln_asset_page, vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -48,6 +48,7 @@ use secrecy::SecretString;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::time::{timeout, Instant};
 use url::form_urlencoded;
 
@@ -751,29 +752,78 @@ pub async fn show_assets(
 }
 
 
-pub async fn show_hosts_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
+/// The first asset page of the caller, with the run both host pages read under; one fetch path for `/hosts` and `/workstations`.
+pub struct HostsFetch {
+    pub language: Language,
+    pub principal: Principal,
+    pub client: Arc<ApiClient>,
+    pub page: AssetPageView,
+}
+
+
+pub async fn fetch_hosts(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<HostsFetch, Refused> {
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
     let client = state.api.load_full();
     let page = list_assets(&client, source, &principal.token, None, None)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    let run = HostsRun {
-        client: &client,
+    Ok(HostsFetch {
+        language,
+        principal,
+        client,
+        page,
+    })
+}
+
+
+pub fn hosts_run<'a>(state: &WebState, fetch: &'a HostsFetch, source: IpAddr) -> HostsRun<'a> {
+    HostsRun {
+        client: &fetch.client,
         source,
-        token: &principal.token,
+        token: &fetch.principal.token,
         until: Instant::now() + HOSTS_DEADLINE,
         to: (state.wall)().max(0).unsigned_abs(),
-    };
-    let rows = read_hosts(&run, &page.items)
+    }
+}
+
+
+pub async fn show_hosts_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
+    let fetch = fetch_hosts(state, source, headers).await?;
+    let rows = read_hosts(&hosts_run(state, &fetch, source), &fetch.page.items)
         .await
-        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &hosts_page(language, &principal.csrf, &rows), &[]))
+        .map_err(|failure| Box::new(api_failure(state, &fetch.principal, fetch.language, &failure)))?;
+    let more = fetch.page.next_cursor.is_some();
+    Ok(html_response(
+        StatusCode::OK,
+        &hosts_page(fetch.language, &fetch.principal.csrf, &rows, more),
+        &[],
+    ))
 }
 
 
 pub async fn show_hosts(State(state): State<SharedWeb>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     merge(show_hosts_page(&state, peer.ip(), &headers).await)
+}
+
+
+pub async fn show_workstations_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
+    let fetch = fetch_hosts(state, source, headers).await?;
+    let listed = state.workstations.load_full();
+    let rows = read_workstations(&hosts_run(state, &fetch, source), &listed, &fetch.page.items)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &fetch.principal, fetch.language, &failure)))?;
+    let more = fetch.page.next_cursor.is_some();
+    Ok(html_response(
+        StatusCode::OK,
+        &workstations_page(fetch.language, &fetch.principal.csrf, &rows, more),
+        &[],
+    ))
+}
+
+
+pub async fn show_workstations(State(state): State<SharedWeb>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    merge(show_workstations_page(&state, peer.ip(), &headers).await)
 }
 
 
@@ -1904,6 +1954,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/assets", get(show_assets))
         .route("/assets/{id}", get(show_asset))
         .route("/hosts", get(show_hosts))
+        .route("/workstations", get(show_workstations))
         .route("/risk", get(show_risk))
         .route("/risk/{kind}/{id}", get(show_risk_entity))
         .route("/certificates", get(show_certs))

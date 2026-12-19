@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 575;
+pub const TEXT_COUNT: usize = 584;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -161,6 +161,15 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("col_disk", "Root disk in use"),
     ("hosts_not_seen", "not seen in 15 min"),
     ("hosts_na", "n/a"),
+    ("hosts_more", "More assets exist than this page read."),
+    ("nav_workstations", "Workstations"),
+    ("title_workstations", "Workstations"),
+    ("workstations_empty", "No listed workstation among the assets read."),
+    ("col_os", "System"),
+    ("col_system_disk", "System drive in use"),
+    ("col_vulns", "Open vulnerabilities"),
+    ("vulns_none", "none open"),
+    ("ws_vulns_skipped", "skipped"),
     ("title_asset", "Asset"),
     ("assets_empty", "No asset."),
     ("assets_next", "Next assets"),
@@ -773,6 +782,15 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("col_disk", "Disque racine utilisé"),
     ("hosts_not_seen", "pas vu depuis 15 min"),
     ("hosts_na", "n/d"),
+    ("hosts_more", "Il existe plus d'actifs que cette page n'en a lu."),
+    ("nav_workstations", "Postes"),
+    ("title_workstations", "Postes"),
+    ("workstations_empty", "Aucun poste déclaré parmi les actifs lus."),
+    ("col_os", "Système"),
+    ("col_system_disk", "Lecteur système utilisé"),
+    ("col_vulns", "Vulnérabilités ouvertes"),
+    ("vulns_none", "aucune ouverte"),
+    ("ws_vulns_skipped", "ignorées"),
     ("title_asset", "Actif"),
     ("assets_empty", "Aucun actif."),
     ("assets_next", "Actifs suivants"),

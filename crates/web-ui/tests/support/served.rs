@@ -1,3 +1,4 @@
+use super::host_flows::{api_router, doubles_of, full, plain_rules};
 use crate::harness::{fire_body, post_form};
 use crate::stub::{start_stub, Mode};
 use crate::types::{TestError, TestResult};
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
+use tokio::net::TcpListener;
 use web_ui::client::{client_tls, prepare};
 use web_ui::config::{load_web_config, DEFAULT_LIMITS};
 use web_ui::error::WebError;
@@ -242,6 +244,9 @@ async fn startup_refusals() -> TestResult {
 }
 
 
+const KEPT_WORKSTATIONS: usize = 2;
+
+
 const RELOADED_SESSIONS: usize = 7;
 
 
@@ -261,6 +266,38 @@ async fn a_reload_swaps_the_session_caps() -> TestResult {
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
     assert_eq!(running.state.sessions_max.load(Ordering::SeqCst), RELOADED_SESSIONS);
     assert_eq!(running.state.user_sessions_max.load(Ordering::SeqCst), RELOADED_USER_SESSIONS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_reload_swaps_the_workstations_and_a_bad_list_keeps_the_old_one() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let base = format!("http://{}/", api.address);
+    let file = settings_with(&dir, &base, "")?;
+    let running = open_running(&file)?;
+    assert!(running.state.workstations.load().is_empty());
+    settings_with(&dir, &base, "workstations: [pc-01, pc-02]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(**running.state.workstations.load(), vec!["pc-01".to_owned(), "pc-02".to_owned()]);
+    settings_with(&dir, &base, "workstations: [pc-01, pc.02]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(running.state.workstations.load().len(), KEPT_WORKSTATIONS);
+    settings_with(&dir, &base, "workstations: [pc-03]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(**running.state.workstations.load(), vec!["pc-03".to_owned()]);
+    let audit = fs::read_to_string(dir.path().join("audit.log"))?;
+    assert!(audit.contains("workstations") && audit.contains("refused"));
+    assert!(audit.contains(r#""changed_settings":"[\"workstations\"]""#), "{audit}");
+    assert!(
+        audit.contains(r#""diff":"--- a/workstations\n+++ b/workstations\n@@ -0,0 +1 @@\n+pc-01,pc-02"#),
+        "{audit}"
+    );
+    assert!(
+        audit.contains(r#"@@ -1 +1 @@\n-pc-01,pc-02\n\\ No newline at end of file\n+pc-03"#),
+        "{audit}"
+    );
     Ok(())
 }
 
@@ -363,5 +400,58 @@ async fn a_served_config_applies_its_trusted_forwarders_from_the_start() -> Test
     assert_eq!(named.status(), StatusCode::SEE_OTHER);
     handle.graceful_shutdown(None);
     serving.await??;
+    Ok(())
+}
+
+
+const STARTUP_WORKSTATIONS: &str = "workstations: [aaa]\n";
+
+
+#[tokio::test]
+async fn a_served_config_lists_its_workstations_from_the_start() -> TestResult {
+    let doubles = doubles_of(&["name:agent:aaa", "name:agent:srv"], full, &plain_rules());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let api_address = listener.local_addr()?;
+    let router = api_router(doubles);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let dir = tempdir()?;
+    let file = settings_with(&dir, &format!("http://{api_address}/"), STARTUP_WORKSTATIONS)?;
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn({
+        let stopping = handle.clone();
+        async move { serve_web(&file, stopping).await }
+    });
+    let address = handle.listening().await.ok_or("not listening")?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(client_tls(None)?)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let login = client
+        .post(format!("http://127.0.0.1:{}/login", address.port()))
+        .header("cookie", "__Host-ostyr_login=abc")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(LOGIN_FORM)
+        .send()
+        .await?;
+    let session = login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|line| line.starts_with("__Host-ostyr_session="))
+        .and_then(|line| line.split(';').next())
+        .ok_or("no session cookie")?
+        .to_owned();
+    let page = client
+        .get(format!("http://127.0.0.1:{}/workstations", address.port()))
+        .header("cookie", session)
+        .send()
+        .await?
+        .text()
+        .await?;
+    handle.graceful_shutdown(None);
+    serving.await??;
+    assert!(page.contains("name%3Aagent%3Aaaa") && !page.contains("name%3Aagent%3Asrv"), "{page}");
+    assert!(!page.contains("No listed workstation"), "{page}");
     Ok(())
 }

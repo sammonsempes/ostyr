@@ -1,5 +1,6 @@
 use crate::types::TestResult;
 use rcgen::generate_simple_self_signed;
+use siem_ingest::identity::MAX_AGENT_ID_BYTES;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -25,7 +26,7 @@ const TIMEOUT: u64 = 5;
 const WATCHED_WITH_TLS: usize = 4;
 
 
-const PLAIN_KEYS: usize = 9;
+const PLAIN_KEYS: usize = 10;
 
 
 const GOOD_COUNT: usize = 2;
@@ -227,5 +228,51 @@ fn trusted_forwarders_are_a_setting_checked_by_prepare() -> TestResult {
         ..defaults
     };
     assert!(web_ui::client::prepare(&too_wide).is_err());
+    Ok(())
+}
+
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|id| (*id).to_owned()).collect()
+}
+
+
+#[test]
+fn the_workstations_setting_is_checked_by_prepare() -> TestResult {
+    let defaults = load(&yaml("", ""))?;
+    assert!(defaults.workstations.is_empty());
+    assert!(web_ui::client::prepare(&defaults)?.workstations.is_empty());
+    let with = |list: &[&str]| WebConfig {
+        workstations: ids(list),
+        ..defaults.clone()
+    };
+    let listed = with(&["pc-01", "PC_02", "x"]);
+    assert_eq!(web_ui::client::prepare(&listed)?.workstations, ids(&["pc-01", "PC_02", "x"]));
+    assert_ne!(config_state(&listed), config_state(&defaults));
+    assert_eq!(config_state(&listed).get("workstations").map(String::as_str), Some("pc-01,PC_02,x"));
+    ["pc.01", "", "pc 01", "pc\u{e9}", "a/b", "pc\n"]
+        .iter()
+        .for_each(|bad| assert!(web_ui::client::prepare(&with(&["ok", bad])).is_err(), "{bad:?}"));
+    assert!(web_ui::client::prepare(&with(&["-lead"])).is_ok());
+    assert!(web_ui::client::prepare(&with(&["pc-01", "pc-02", "pc-01"])).is_err());
+    let at_cap = (0..web_ui::error::MAX_WORKSTATIONS).map(|i| format!("pc{i}")).collect::<Vec<_>>();
+    let over_cap = (0..=web_ui::error::MAX_WORKSTATIONS).map(|i| format!("pc{i}")).collect::<Vec<_>>();
+    let capped = |list: Vec<String>| WebConfig {
+        workstations: list,
+        ..defaults.clone()
+    };
+    assert!(web_ui::client::prepare(&capped(at_cap)).is_ok());
+    assert!(matches!(
+        web_ui::client::prepare(&capped(over_cap)),
+        Err(WebError::Workstations("too many agent ids"))
+    ));
+    let sixty_four = "a".repeat(MAX_AGENT_ID_BYTES);
+    assert!(web_ui::client::prepare(&with(&[sixty_four.as_str()])).is_ok());
+    assert!(matches!(
+        web_ui::client::prepare(&with(&[format!("{sixty_four}a").as_str()])),
+        Err(WebError::Workstations(_))
+    ));
+    let from_file = load(&yaml("", "").replace("audit_file", "workstations: [pc-01, pc-02]\naudit_file"))?;
+    assert_eq!(from_file.workstations.len(), GOOD_COUNT);
     Ok(())
 }
