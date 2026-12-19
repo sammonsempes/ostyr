@@ -99,8 +99,8 @@ findings_count() {
 
 printf 'vuln_user %s\n' "$(docker inspect --format '{{.Config.User}}' "$VULN_CONTAINER")"
 printf 'vuln_feed_not_loaded_logged %s\n' "$(wait_for_log 'feed not loaded, keeping the previous set' && printf 1 || printf 0)"
-printf 'vuln_nothing_scanned_logged %s\n' "$(wait_for_log 'a feed is not loaded or the clock is unset, nothing is scanned' && printf 1 || printf 0)"
-printf 'vuln_feed_not_loaded_named %s\n' "$(clean_log | grep -c -E 'feed="?osv"?')"
+printf 'vuln_nothing_scanned_logged %s\n' "$(wait_for_log 'a feed is not loaded, nothing is scanned' && printf 1 || printf 0)"
+printf 'vuln_feed_not_loaded_named %s\n' "$(clean_log | grep -c -E 'archive=[^ ]*osv-debian[.]zip')"
 printf 'vuln_health_output_before_feeds %s\n' "$(docker inspect --format '{{range .State.Health.Log}}{{.Output}}{{"\n"}}{{end}}' "$VULN_CONTAINER" | grep -v '^$' | tail -n 1)"
 printf 'vuln_health_exit_before_feeds %s\n' "$(docker inspect --format '{{range .State.Health.Log}}{{.ExitCode}}{{"\n"}}{{end}}' "$VULN_CONTAINER" | grep -v '^$' | tail -n 1)"
 printf 'vuln_health_status_before_feeds %s\n' "$(docker inspect --format '{{.State.Health.Status}}' "$VULN_CONTAINER")"
