@@ -1,4 +1,5 @@
 use agent_channel::error::AppError;
+use agent_channel::model::GateError;
 use async_nats::jetstream::context::PublishErrorKind;
 use core_audit::error::AuditError;
 use core_config::error::{ConfigError, WatchError};
@@ -82,4 +83,18 @@ pub fn encode_failed(error: serde_json::Error) -> GatewayError {
         line: error.line(),
         column: error.column(),
     }
+}
+
+
+/// Why a relayed order added nothing to the shell gate; every text is fixed.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ShellRefusal {
+    #[error("the order is not for the connection's identity")]
+    Mismatch,
+    #[error("the order's lifetime or issue time is not acceptable")]
+    Lifetime,
+    #[error("the order is past its expiry")]
+    Expired,
+    #[error("the gate refused the session: {0}")]
+    Gate(#[from] GateError),
 }

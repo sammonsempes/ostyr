@@ -2,6 +2,8 @@ use crate::desktop::MAX_DESKTOP_CLAIMS_IN_FLIGHT;
 use crate::error::GatewayError;
 use crate::model::{Gateway, GatewaySettings, Link, Refusals, Session, MODULE};
 use crate::types::ConnectionFields;
+use agent_channel::agent_app::now_seconds;
+use agent_channel::shell_gate::new_gate;
 use async_nats::jetstream::context::ContextBuilder;
 use async_nats::jetstream::Context;
 use async_nats::{Client, ConnectOptions};
@@ -174,6 +176,8 @@ pub fn new_gateway_with_cap(settings: Arc<ReloadEngine<GatewaySettings>>, packag
         window_attempted: AtomicU64::new(0),
         window_confirmed: AtomicU64::new(0),
         package_cap,
+        shell_gate: new_gate(Box::new(now_seconds)),
+        shell_seen: std::sync::Mutex::default(),
     }
 }
 

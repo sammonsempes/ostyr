@@ -1,3 +1,5 @@
+use crate::types::SeenSessions;
+use agent_channel::model::{Identity, ShellGate};
 use async_nats::jetstream::Context;
 use async_nats::Client;
 use core_config::heartbeat::HeartbeatState;
@@ -137,6 +139,8 @@ pub struct Gateway {
     pub window_attempted: AtomicU64,
     pub window_confirmed: AtomicU64,
     pub package_cap: Arc<AtomicUsize>,
+    pub shell_gate: Arc<ShellGate>,
+    pub shell_seen: std::sync::Mutex<SeenSessions>,
 }
 
 
@@ -176,6 +180,14 @@ pub struct Refusals {
     pub desktop_bad_identity: AtomicU64,
     pub desktop_reply_oversized: AtomicU64,
     pub desktop_failed: AtomicU64,
+    pub shell_gate_added: AtomicU64,
+    pub shell_gate_mismatch: AtomicU64,
+    pub shell_gate_expired: AtomicU64,
+    pub shell_gate_lifetime: AtomicU64,
+    pub shell_gate_full: AtomicU64,
+    pub shell_gate_duplicate: AtomicU64,
+    pub shell_gate_tenant_full: AtomicU64,
+    pub shell_gate_invalid: AtomicU64,
 }
 
 
@@ -215,6 +227,14 @@ pub struct RefusalCounts {
     pub desktop_bad_identity: u64,
     pub desktop_reply_oversized: u64,
     pub desktop_failed: u64,
+    pub shell_gate_added: u64,
+    pub shell_gate_mismatch: u64,
+    pub shell_gate_expired: u64,
+    pub shell_gate_lifetime: u64,
+    pub shell_gate_full: u64,
+    pub shell_gate_duplicate: u64,
+    pub shell_gate_tenant_full: u64,
+    pub shell_gate_invalid: u64,
 }
 
 
@@ -231,6 +251,7 @@ pub struct Planned {
 /// Where one agent's walk of its orders subject stands: the next stream sequence to ask for and the gets left.
 pub struct OrderCursor {
     pub gateway: Arc<Gateway>,
+    pub identity: Identity,
     pub subject: String,
     pub next: u64,
     pub gets_left: usize,

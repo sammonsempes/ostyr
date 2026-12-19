@@ -266,6 +266,14 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         desktop_bad_identity: refusals.desktop_bad_identity.load(Ordering::SeqCst),
         desktop_reply_oversized: refusals.desktop_reply_oversized.load(Ordering::SeqCst),
         desktop_failed: refusals.desktop_failed.load(Ordering::SeqCst),
+        shell_gate_added: refusals.shell_gate_added.load(Ordering::SeqCst),
+        shell_gate_mismatch: refusals.shell_gate_mismatch.load(Ordering::SeqCst),
+        shell_gate_expired: refusals.shell_gate_expired.load(Ordering::SeqCst),
+        shell_gate_lifetime: refusals.shell_gate_lifetime.load(Ordering::SeqCst),
+        shell_gate_full: refusals.shell_gate_full.load(Ordering::SeqCst),
+        shell_gate_duplicate: refusals.shell_gate_duplicate.load(Ordering::SeqCst),
+        shell_gate_tenant_full: refusals.shell_gate_tenant_full.load(Ordering::SeqCst),
+        shell_gate_invalid: refusals.shell_gate_invalid.load(Ordering::SeqCst),
     }
 }
 
