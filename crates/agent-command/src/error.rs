@@ -303,3 +303,33 @@ pub enum ReplyError {
     #[error("the reply was issued outside the claim window")]
     IssuedAt,
 }
+
+
+/// Fixed texts: no frame byte, key or plaintext is ever echoed.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FrameError {
+    #[error("the shell identities are invalid: {0}")]
+    Identity(#[from] ClaimError),
+    #[error("a shell frame is too large")]
+    TooLarge,
+    #[error("a shell frame is out of sequence")]
+    Sequence,
+    #[error("a shell frame cannot be opened")]
+    Open,
+    #[error("the shell frame counts of the end do not match")]
+    EndCounts,
+    #[error("the shell key is exhausted")]
+    Exhausted,
+    #[error("the shell stream has ended")]
+    Ended,
+    #[error("the shell data size is invalid")]
+    DataSize,
+    #[error("the terminal size is invalid")]
+    Resize,
+    #[error("this frame kind cannot be sent in this direction")]
+    WrongDirection,
+    #[error("cannot seal the shell frame")]
+    Seal,
+    #[error("cannot derive the shell frame key")]
+    Derive,
+}
