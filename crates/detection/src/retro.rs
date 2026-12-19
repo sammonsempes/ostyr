@@ -100,7 +100,7 @@ pub enum HashKind {
 
 
 /// The ordered content columns of an event row. Changing this list changes every retro identity: append only after a coordinator call.
-pub const HASH_COLUMNS: [(&str, HashKind); 40] = [
+pub const HASH_COLUMNS: [(&str, HashKind); 41] = [
     ("ecs.version", HashKind::Text),
     ("event.id", HashKind::Text),
     ("event.kind", HashKind::Text),
@@ -141,6 +141,7 @@ pub const HASH_COLUMNS: [(&str, HashKind); 40] = [
     ("file.size", HashKind::Number),
     ("event.code", HashKind::Text),
     ("event.provider", HashKind::Text),
+    ("rule.id", HashKind::Text),
 ];
 
 

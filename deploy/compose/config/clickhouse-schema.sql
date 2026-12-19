@@ -142,7 +142,21 @@ CREATE TABLE IF NOT EXISTS `events`
     `ostyr.software.skipped.line_too_long` UInt64,
     `ostyr.software.skipped.duplicate` UInt64,
     `ostyr.software.skipped.unknown_version` UInt64,
-    `ostyr.software.skipped.event_too_long` UInt64
+    `ostyr.software.skipped.event_too_long` UInt64,
+    `rule.id` String,
+    `rule.name` String,
+    `rule.category` LowCardinality(String),
+    `url.original` String,
+    `url.domain` String,
+    `url.path` String,
+    `user_agent.original` String,
+    `network.protocol` LowCardinality(String),
+    `container.id` String,
+    `container.name` String,
+    `container.runtime` LowCardinality(String),
+    `process.real_user.id` String,
+    `process.real_group.id` String,
+    `ostyr.file.decoy` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
@@ -292,7 +306,21 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.line_too_long` UInt64,
     ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.duplicate` UInt64,
     ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.unknown_version` UInt64,
-    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.event_too_long` UInt64
+    ADD COLUMN IF NOT EXISTS `ostyr.software.skipped.event_too_long` UInt64,
+    ADD COLUMN IF NOT EXISTS `rule.id` String,
+    ADD COLUMN IF NOT EXISTS `rule.name` String,
+    ADD COLUMN IF NOT EXISTS `rule.category` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `url.original` String,
+    ADD COLUMN IF NOT EXISTS `url.domain` String,
+    ADD COLUMN IF NOT EXISTS `url.path` String,
+    ADD COLUMN IF NOT EXISTS `user_agent.original` String,
+    ADD COLUMN IF NOT EXISTS `network.protocol` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `container.id` String,
+    ADD COLUMN IF NOT EXISTS `container.name` String,
+    ADD COLUMN IF NOT EXISTS `container.runtime` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `process.real_user.id` String,
+    ADD COLUMN IF NOT EXISTS `process.real_group.id` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.file.decoy` UInt64
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -437,7 +465,21 @@ SELECT
     throwIf(countIf(name = 'ostyr.software.skipped.line_too_long' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.line_too_long is missing or not UInt64'),
     throwIf(countIf(name = 'ostyr.software.skipped.duplicate' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.duplicate is missing or not UInt64'),
     throwIf(countIf(name = 'ostyr.software.skipped.unknown_version' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.unknown_version is missing or not UInt64'),
-    throwIf(countIf(name = 'ostyr.software.skipped.event_too_long' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.event_too_long is missing or not UInt64')
+    throwIf(countIf(name = 'ostyr.software.skipped.event_too_long' AND type = 'UInt64') != 1, 'events column ostyr.software.skipped.event_too_long is missing or not UInt64'),
+    throwIf(countIf(name = 'rule.id' AND type = 'String') != 1, 'events column rule.id is missing or not String'),
+    throwIf(countIf(name = 'rule.name' AND type = 'String') != 1, 'events column rule.name is missing or not String'),
+    throwIf(countIf(name = 'rule.category' AND type = 'LowCardinality(String)') != 1, 'events column rule.category is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'url.original' AND type = 'String') != 1, 'events column url.original is missing or not String'),
+    throwIf(countIf(name = 'url.domain' AND type = 'String') != 1, 'events column url.domain is missing or not String'),
+    throwIf(countIf(name = 'url.path' AND type = 'String') != 1, 'events column url.path is missing or not String'),
+    throwIf(countIf(name = 'user_agent.original' AND type = 'String') != 1, 'events column user_agent.original is missing or not String'),
+    throwIf(countIf(name = 'network.protocol' AND type = 'LowCardinality(String)') != 1, 'events column network.protocol is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'container.id' AND type = 'String') != 1, 'events column container.id is missing or not String'),
+    throwIf(countIf(name = 'container.name' AND type = 'String') != 1, 'events column container.name is missing or not String'),
+    throwIf(countIf(name = 'container.runtime' AND type = 'LowCardinality(String)') != 1, 'events column container.runtime is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'process.real_user.id' AND type = 'String') != 1, 'events column process.real_user.id is missing or not String'),
+    throwIf(countIf(name = 'process.real_group.id' AND type = 'String') != 1, 'events column process.real_group.id is missing or not String'),
+    throwIf(countIf(name = 'ostyr.file.decoy' AND type = 'UInt64') != 1, 'events column ostyr.file.decoy is missing or not UInt64')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`

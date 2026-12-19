@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 143] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 157] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -154,6 +154,20 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 143] = [
     ("ostyr.software.skipped.duplicate", ColumnType::UInt64),
     ("ostyr.software.skipped.unknown_version", ColumnType::UInt64),
     ("ostyr.software.skipped.event_too_long", ColumnType::UInt64),
+    ("rule.id", ColumnType::Text),
+    ("rule.name", ColumnType::Text),
+    ("rule.category", ColumnType::LowCardinalityText),
+    ("url.original", ColumnType::Text),
+    ("url.domain", ColumnType::Text),
+    ("url.path", ColumnType::Text),
+    ("user_agent.original", ColumnType::Text),
+    ("network.protocol", ColumnType::LowCardinalityText),
+    ("container.id", ColumnType::Text),
+    ("container.name", ColumnType::Text),
+    ("container.runtime", ColumnType::LowCardinalityText),
+    ("process.real_user.id", ColumnType::Text),
+    ("process.real_group.id", ColumnType::Text),
+    ("ostyr.file.decoy", ColumnType::UInt64),
 ];
 
 

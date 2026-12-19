@@ -142,7 +142,21 @@ CREATE TABLE IF NOT EXISTS ostyr.`events`
     `ostyr.software.skipped.line_too_long` UInt64,
     `ostyr.software.skipped.duplicate` UInt64,
     `ostyr.software.skipped.unknown_version` UInt64,
-    `ostyr.software.skipped.event_too_long` UInt64
+    `ostyr.software.skipped.event_too_long` UInt64,
+    `rule.id` String,
+    `rule.name` String,
+    `rule.category` LowCardinality(String),
+    `url.original` String,
+    `url.domain` String,
+    `url.path` String,
+    `user_agent.original` String,
+    `network.protocol` LowCardinality(String),
+    `container.id` String,
+    `container.name` String,
+    `container.runtime` LowCardinality(String),
+    `process.real_user.id` String,
+    `process.real_group.id` String,
+    `ostyr.file.decoy` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
