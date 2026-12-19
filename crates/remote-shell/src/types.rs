@@ -1,11 +1,15 @@
 use crate::access_api_model::{ApproveInput, NewAccess, PendingInput};
+use crate::agent_map::AgentMap;
 use crate::approval_model::ApproverStanding;
 use crate::command_request_model::CommandPendingPage;
+use crate::error::IssueFailure;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
+use crate::policy::ValidatedPolicy;
 use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
-use crate::store_model::{ListFilter, Page, SessionRow};
-use agent_command::model::KeyClass;
+use crate::sign_model::{OrderRequest, Ordered};
+use crate::store_model::{ListFilter, Page, SessionRow, Statement};
+use cmdb::model::Criticality;
 use core_api::types::SharedState;
 use core_audit::model::NewEntry;
 use core_auth::types::RoleSet;
@@ -46,8 +50,40 @@ pub type GetFn = Arc<dyn Fn(TenantScope, String) -> GetFuture + Send + Sync>;
 pub type BoxedCause = Box<dyn std::error::Error + Send + Sync>;
 
 
-/// The durable per-agent sequence allocator the sensitive key shares with patch-rollout: `(agent id, class)` to the next number.
-pub type SequenceFn<'counter> = dyn FnMut(&str, KeyClass) -> Result<u64, BoxedCause> + 'counter;
+pub type StoreFuture = Pin<Box<dyn Future<Output = Result<Vec<Row>, StoreError>> + Send>>;
+
+
+/// The executor the route's helpers take as a trait object: one instantiation, one set of coverage regions.
+pub type StoreExec<'run> = dyn FnMut(&TenantScope, Statement) -> StoreFuture + Send + 'run;
+
+
+/// One statement of one tenant, run on its own lease: the open route holds no connection across its steps.
+pub type StoreFn = dyn Fn(TenantScope, Statement) -> StoreFuture + Send + Sync;
+
+
+pub type SharedStore = Arc<StoreFn>;
+
+
+pub type IssueFuture = Pin<Box<dyn Future<Output = Result<Ordered, IssueFailure>> + Send>>;
+
+
+/// Signs and publishes one `OpenShell` order through the one allocator (command-issue `issue_order` in production).
+pub type IssueFn = dyn Fn(OrderRequest) -> IssueFuture + Send + Sync;
+
+
+pub type SharedIssue = Arc<IssueFn>;
+
+
+/// The opening policy in force now.
+pub type PolicyFn = Arc<dyn Fn() -> ValidatedPolicy + Send + Sync>;
+
+
+/// The declared criticality of an asset: tenant and asset in, `None` when no declared row exists.
+pub type CriticalityFn = Arc<dyn Fn(&str, &str) -> Option<Criticality> + Send + Sync>;
+
+
+/// The agent map snapshot in force for a tenant, read once per request.
+pub type AgentsFn = Arc<dyn Fn(&str) -> Option<Arc<AgentMap>> + Send + Sync>;
 
 
 /// The approver's roles read at decision time: `(tenant, approver)` to its standing; an unknown account has no roles.

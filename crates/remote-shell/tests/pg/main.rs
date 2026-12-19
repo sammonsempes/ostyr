@@ -14,7 +14,7 @@ use rcgen::SanType;
 use remote_shell::access_api_model::{ApproveInput, NewAccess, PendingInput};
 use remote_shell::api::{get_flow, list_flow};
 use remote_shell::api_model::ListQuery;
-use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute};
+use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute, pg_store_fn};
 use remote_shell::command_request::PENDING_COMMAND_SQL;
 use remote_shell::error::StoreError;
 use remote_shell::error::{ApprovalError, RequestError};
@@ -776,4 +776,32 @@ async fn a_pending_list_held_inside_the_pool_makes_every_other_call_busy_until_i
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_pending_list_held_inside_the_pool_makes_every_other_call_busy_until_it_ends() -> Result<(), Box<dyn Error>> {
     busy_while_held(is_command_pending, HELD_COMMAND_PENDING).await
+}
+
+
+#[tokio::test]
+async fn the_store_fn_leases_per_statement_and_a_full_pool_is_busy_before_any_connection() -> Result<(), Box<dyn Error>> {
+    let mut served = served(session_handler(one_session)).await?;
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let store = pg_store_fn(&served.engine, &permits);
+    let statement = Statement {
+        sql: SESSION_SQL,
+        params: vec![Param::Text("s-1".to_owned())],
+    };
+    let rows = store(tenant_scope("acme")?, statement.clone()).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
+    let bound: Vec<String> = drain(&mut served.fake.statements)
+        .into_iter()
+        .filter(|entry| entry.starts_with("PARAMS"))
+        .collect();
+    assert_eq!(bound, vec!["PARAMS acme|s-1".to_owned()]);
+    drain(&mut served.fake.passwords);
+    let empty = pg_store_fn(&served.engine, &Arc::new(Semaphore::new(0)));
+    assert!(matches!(
+        empty(tenant_scope("acme")?, statement).await,
+        Err(StoreError::Lease(LeaseError::Busy))
+    ));
+    assert_eq!(drain(&mut served.fake.passwords).len(), 0);
+    Ok(())
 }

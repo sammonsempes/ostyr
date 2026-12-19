@@ -4,14 +4,12 @@ use crate::grammar::{valid_reference, valid_subject};
 use crate::open::{age_of, decide_open, Access, AccessKind, OpenDecision, OpenRequest};
 use crate::request::read_request;
 use crate::request_model::{RequestKind, RequestRow, RequestState};
-use crate::sign_model::{SignInputs, SignPlan, SignedShell, Signing};
+use crate::sign_model::{OrderRequest, SignInputs, SignPlan, SignedShell, Signing};
 use crate::store::{cell, int_of, optional_int, required, run, text_of, to_i64};
 use crate::store_model::{Param, SessionRow, Statement};
 use crate::types::{Row, Seconds};
-use agent_channel::shell_gate::gate_add;
 use agent_command::action::validate_action;
-use agent_command::model::{Action, Command, KeyClass, CLOCK_SKEW_SECONDS};
-use agent_command::sign::{new_nonce, sign_command};
+use agent_command::model::Action;
 use core_pg::scope::{tenant_of, TenantScope};
 use std::future::Future;
 
@@ -281,22 +279,14 @@ where
 }
 
 
-/// Draws the nonce, takes the next sensitive sequence of the agent and signs; returns the envelope and the sequence it holds.
-pub fn sign_envelope(row: &SessionRow, plan: &SignPlan, tenant: &str, signing: &mut Signing) -> Result<(Vec<u8>, u64), SignError> {
-    let nonce = new_nonce(signing.fill).map_err(|error| SignError::Nonce(Box::new(error)))?;
-    let sequence = (signing.next_sequence)(&plan.identity.agent_id, KeyClass::Sensitive).map_err(SignError::Sequence)?;
-    let command = Command {
-        key_id: signing.key_id.to_owned(),
-        key_class: KeyClass::Sensitive,
-        agent_id: plan.identity.agent_id.clone(),
+/// What the issuer is asked to sign: the action of the plan, for the agent of the plan, issued at the plan's time.
+pub fn order_of(row: &SessionRow, plan: &SignPlan, tenant: &str) -> OrderRequest {
+    OrderRequest {
         tenant: tenant.to_owned(),
-        issued_at: plan.issued_at.unsigned_abs(),
-        expires_at: plan.expires_at.unsigned_abs(),
-        sequence,
-        nonce,
+        agent_id: plan.identity.agent_id.clone(),
         action: open_shell_action(row, plan),
-    };
-    Ok((sign_command(&command, signing.key_id, signing.signer)?, sequence))
+        issued_at: plan.issued_at.unsigned_abs(),
+    }
 }
 
 
@@ -307,7 +297,7 @@ where
 {
     let recorded = to_i64("sequence", sequence).map_err(|_overflow| SignError::SequenceRange)?;
     let params = vec![Param::Text(session_id.to_owned()), Param::Int(recorded)];
-    let rows = run(exec, scope, SEQUENCE_SQL, params).await?;
+    let rows = run(exec, scope, SEQUENCE_SQL, params).await.map_err(SignError::SequenceStore)?;
     if rows.is_empty() {
         Err(SignError::SequenceRecord)
     } else {
@@ -316,14 +306,14 @@ where
 }
 
 
-/// Signs `OpenShell` for a register row; the order is fixed and each refusal is named. `inputs.criticality` must be that of the same asset string resolved here.
+/// Issues `OpenShell` for a register row through the injected issuer; the order is fixed and each refusal is named. `inputs.criticality` must be that of the same asset string resolved here.
 pub async fn sign_open_shell<Executor, Pending>(
     exec: &mut Executor,
     scope: &TenantScope,
     row: &SessionRow,
     inputs: &SignInputs<'_>,
     agents: &AgentMap,
-    signing: &mut Signing<'_>,
+    signing: &Signing<'_>,
     now: Seconds,
 ) -> Result<SignedShell, SignError>
 where
@@ -334,18 +324,13 @@ where
     let request = request_of_session(exec, scope, row).await?;
     let plan = plan_of(scope, row, &request, inputs, agents, now)?;
     claim(exec, scope, row, &plan, signing.key_id).await?;
-    gate_add(
-        signing.gate,
-        tenant_of(scope),
-        &plan.identity.agent_id,
-        &row.session_id,
-        plan.expires_at.unsigned_abs().saturating_add(CLOCK_SKEW_SECONDS),
-        u64::from(plan.max_seconds),
-    )?;
-    let (envelope, sequence) = sign_envelope(row, &plan, tenant_of(scope), signing)?;
-    record_sequence(exec, scope, &row.session_id, sequence).await?;
+    let ordered = (signing.issue)(order_of(row, &plan, tenant_of(scope))).await?;
+    record_sequence(exec, scope, &row.session_id, ordered.sequence).await?;
     Ok(SignedShell {
         identity: plan.identity,
-        envelope,
+        sequence: ordered.sequence,
+        max_seconds: plan.max_seconds,
+        idle_seconds: plan.idle_seconds,
+        expires_at: plan.expires_at,
     })
 }

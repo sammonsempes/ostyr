@@ -1,7 +1,5 @@
 use crate::open::OpenRefusal;
-use crate::types::BoxedCause;
-use agent_channel::model::GateError;
-use agent_command::error::{ActionError, SignError as CommandSignError};
+use agent_command::error::ActionError;
 use core_config::error::ConfigError;
 use serde_json::Error as JsonError;
 use std::io;
@@ -100,20 +98,30 @@ pub enum SignError {
     SequenceRange,
     #[error(transparent)]
     Action(#[from] ActionError),
-    #[error(transparent)]
-    Gate(#[from] GateError),
-    #[error(transparent)]
-    Sign(#[from] CommandSignError),
-    #[error("the nonce could not be drawn")]
-    Nonce(#[source] BoxedCause),
-    #[error("the sequence could not be allocated")]
-    Sequence(#[source] BoxedCause),
+    #[error("the order was not issued: {0}")]
+    Issue(#[from] IssueFailure),
+    #[error("the sequence could not be written to the register")]
+    SequenceStore(#[source] StoreError),
     #[error("the register refused the statement")]
     Store(#[from] StoreError),
     #[error("the access request could not be read")]
     Request(#[from] RequestError),
     #[error("the access request is missing or is not the one the session was opened from")]
     RequestMismatch,
+}
+
+
+/// Why the issuer gave no order; `Unconfirmed` may still run until its expiry, so its row stays open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum IssueFailure {
+    #[error("no shell signing key is usable")]
+    NoKey,
+    #[error("too many orders of this class are unconfirmed for this agent")]
+    SequenceGap,
+    #[error("the order may have been published")]
+    Unconfirmed,
+    #[error("the order could not be issued")]
+    Failed,
 }
 
 

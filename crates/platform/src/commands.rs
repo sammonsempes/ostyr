@@ -128,7 +128,7 @@ pub const ACTION_ISSUE: &str = "command.issue";
 pub const INVALID_TARGET: &str = "<invalid>";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 12] = [
+pub const AUDIT_DECLARED_KEYS: [&str; 15] = [
     "agent",
     "action",
     "sequence",
@@ -141,6 +141,9 @@ pub const AUDIT_DECLARED_KEYS: [&str; 12] = [
     "approval_request",
     "approved_by",
     "criticality",
+    "shell_id",
+    "asset",
+    "requester",
 ];
 
 
@@ -710,6 +713,18 @@ pub fn action_parameters(action: &IssueAction) -> Vec<(&'static str, String)> {
     match action {
         IssueAction::Update { version, .. } => vec![("version", version.clone())],
         IssueAction::ChangePolicy { version, policy } => vec![("version", version.to_string()), ("policy_digest", policy_digest(policy))],
+        IssueAction::OpenShell {
+            session_id,
+            asset,
+            requester,
+            approvers,
+            ..
+        } => vec![
+            ("shell_id", session_id.clone()),
+            ("asset", asset.clone()),
+            ("requester", requester.clone()),
+            ("approved_by", approvers.join(",")),
+        ],
         _ => Vec::new(),
     }
 }
