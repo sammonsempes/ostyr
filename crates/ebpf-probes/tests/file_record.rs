@@ -1,6 +1,6 @@
 use ebpf_probes::record::{
     decode_exec, decode_file, exec_time, file_time, DecodeError, FileRecord, EXEC_RECORD_BYTES, FILE_HEADER_WORDS, FILE_PATH_BYTES,
-    FILE_RECORD_BYTES, FILE_RECORD_KIND, STATUS_PATH_ERROR, STATUS_TOO_LONG, STATUS_UNLINKED,
+    FILE_RECORD_BYTES, FILE_RECORD_KIND, STATUS_DECOY, STATUS_PATH_ERROR, STATUS_TOO_LONG, STATUS_UNLINKED,
 };
 use std::error::Error;
 
@@ -29,7 +29,10 @@ const INODE: u64 = 0x0000_0009_0000_000b;
 const MOUNT_NAMESPACE: u32 = 4_026_531_841;
 
 
-const UNKNOWN_STATUS: u32 = 8;
+const DECOY_BIT: u32 = 8;
+
+
+const UNKNOWN_STATUS: u32 = 16;
 
 
 const WRONG_KIND: u32 = 1;
@@ -90,6 +93,7 @@ fn a_record_decodes_every_field_at_its_offset() -> Result<(), Box<dyn Error>> {
             too_long: false,
             path_error: false,
             unlinked: false,
+            decoy: false,
             monotonic_ns: NS,
             device: DEVICE,
             inode: INODE,
@@ -149,7 +153,7 @@ fn a_wrong_length_kind_or_status_is_refused_by_name() -> Result<(), Box<dyn Erro
         [
             "file record has 3 bytes, expected 304".to_string(),
             "file record has kind 1, expected 3".to_string(),
-            "file record has unknown status bits 8".to_string(),
+            "file record has unknown status bits 16".to_string(),
         ]
     );
     Ok(())
@@ -182,5 +186,19 @@ fn a_full_field_keeps_all_its_bytes() -> Result<(), Box<dyn Error>> {
     let record = decoded(FILE_RECORD_KIND, STATUS_TOO_LONG, &full)?;
     assert_eq!(record.path.len(), FILE_PATH_BYTES);
     assert!(record.too_long);
+    Ok(())
+}
+
+
+#[test]
+fn the_decoy_bit_is_the_kernels_word_and_stands_alone_or_with_the_others() -> Result<(), Box<dyn Error>> {
+    assert_eq!(STATUS_DECOY, DECOY_BIT);
+    let plain = decoded(FILE_RECORD_KIND, 0, b"/a")?;
+    let decoy = decoded(FILE_RECORD_KIND, STATUS_DECOY, b"/root/.aws/credentials")?;
+    let both = decoded(FILE_RECORD_KIND, STATUS_DECOY | STATUS_UNLINKED, b"/a")?;
+    assert_eq!(
+        (plain.decoy, decoy.decoy, decoy.unlinked, both.decoy, both.unlinked),
+        (false, true, false, true, true)
+    );
     Ok(())
 }

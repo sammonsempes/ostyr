@@ -1,12 +1,14 @@
 use crate::error::SourceError;
-use crate::exec_events::STATUS_INTERVAL_SECONDS;
 use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
+use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
 use crate::file_events::{
-    add_own_kernel, deliver_file_or_stop, empty_file_drain, file_drain, file_own_skipped, kernel_own_tgid, state_name, write_health_status,
-    FileDelivery, FileHealth, FileLosses, FileState,
+    add_own_kernel, decoy_lost_line, deliver_file_or_stop, empty_file_drain, file_drain, file_hits, file_own_skipped, kernel_own_tgid, state_name,
+    write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState,
 };
-use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
+use crate::spool::append_within;
+use crate::types::{DecoyWanted, ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
@@ -161,6 +163,7 @@ pub struct ProbeEnv {
     pub spawn: SpawnFn,
     pub sink: ExecSink,
     pub canary: CanaryEnv,
+    pub decoys: DecoyEnv,
 }
 
 
@@ -179,6 +182,7 @@ pub fn not_built(
     _stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -260,11 +264,18 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
             state: Delivery::default(),
             file_state: FileDelivery::default(),
             canary: CanaryState::default(),
+            decoy: DecoyBook::default(),
         };
+        let mut source = DecoySource::default();
         probe(
             &job_stop,
             EXEC_PROBE_MAX_POLLS,
             own_tgid,
+            &mut || {
+                let (next, wanted) = refresh(std::mem::take(&mut source), &job_env.decoys, (sink.monotonic)());
+                source = next;
+                wanted
+            },
             &mut |unavailable, create_unseen| {
                 let seen = Attached {
                     unavailable: unavailable.to_vec(),
@@ -321,17 +332,54 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
         (held, drained.clone(), 0)
     };
     let published = publish_transition(judged, step.states);
+    let index = step.env.decoys.index.load();
+    let (book, lost) = book_drain(std::mem::take(&mut thread.decoy), file_hits(drains), &others.records, &index, now);
+    thread.decoy = book;
+    deliver_decoy_losses(step, &lost, now);
     let prior = std::mem::take(&mut thread.file_state);
+    let counts = &step.env.decoys.counts;
+    let decoy = DecoyLosses {
+        set_changed: prior.losses.decoy.set_changed.saturating_add(counts.changed.swap(0, Ordering::Relaxed)),
+        refused: prior.losses.decoy.refused.saturating_add(counts.refused.swap(0, Ordering::Relaxed)),
+        duplicates: prior.losses.decoy.duplicates.saturating_add(counts.duplicates.swap(0, Ordering::Relaxed)),
+        kept: prior.losses.decoy.kept.saturating_add(counts.kept.swap(0, Ordering::Relaxed)),
+        skipped_lines: prior
+            .losses
+            .decoy
+            .skipped_lines
+            .saturating_add(counts.skipped_lines.swap(0, Ordering::Relaxed)),
+        lost: lost
+            .iter()
+            .fold(prior.losses.decoy.lost, |total, (_, count)| total.saturating_add(*count)),
+    };
     let delivery = FileDelivery {
         health: published.health.unwrap_or_else(|| file_health(report)),
         losses: FileLosses {
             canary: prior.losses.canary.saturating_add(seen),
+            decoy,
             ..prior.losses.clone()
         },
         ..prior
     };
     thread.canary = published;
     thread.file_state = deliver_file_or_stop(&step.env.sink, delivery, &others, step.stop, step.failures);
+}
+
+
+/// One spool line per decoy whose opens the kernel counted and no record answers; a refused write stops the probe as a file write does, and the count stays in the status either way.
+pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now: u64) {
+    let sink = &step.env.sink;
+    let lines: Vec<String> = status_timestamp((sink.offset)(), now)
+        .iter()
+        .flat_map(|stamp| lost.iter().map(|(index, count)| decoy_lost_line(&lost_text(*index, *count), stamp)))
+        .collect();
+    if !lines.is_empty() {
+        if let Err(error) = append_within(&sink.lock, &sink.spool, &sink.sending, sink.settings.load().max_spool_bytes, &lines) {
+            tracing::error!(%error, "decoy loss line not written, the probe stops");
+            step.stop.store(true, Ordering::Relaxed);
+            step.failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+        }
+    }
 }
 
 

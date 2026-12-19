@@ -23,6 +23,10 @@ name = "exec_probe"
 required-features = ["ebpf-live-test"]
 
 [[example]]
+name = "decoy_resolve"
+required-features = ["ebpf-live-test"]
+
+[[example]]
 name = "own_probe"
 required-features = ["ebpf-live-test"]
 

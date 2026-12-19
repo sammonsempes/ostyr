@@ -41,3 +41,24 @@ correlation:
   timespan: 5m
   condition:
     gte: 1
+---
+title: Decoy file opened
+id: decoy-file-opened
+level: high
+logsource:
+  category: file_event
+detection:
+  selection:
+    Decoy: 1
+  condition: selection
+---
+title: Decoy file opened seen
+id: decoy-file-opened-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - decoy-file-opened
+  timespan: 5m
+  condition:
+    gte: 1

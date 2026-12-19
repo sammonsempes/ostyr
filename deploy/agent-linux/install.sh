@@ -71,7 +71,7 @@ readonly PROC_DIR="$DEST/proc"
 readonly OPENSSL=/usr/bin/openssl
 readonly JOURNALCTL_PROGRAM=/usr/bin/journalctl
 readonly DPKG_QUERY_PROGRAM=/usr/bin/dpkg-query
-readonly APT_GET_PROGRAM=/usr/bin/apt-get
+readonly APT_PROGRAM=/usr/bin/apt
 readonly DNF_PROGRAM=/usr/bin/dnf
 readonly UNIT_NAME=ostyr-agent-linux.service
 readonly LAB_UNIT_NAME=ostyr-linux-agent.service
@@ -108,6 +108,9 @@ readonly DNS_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Z
 readonly NUMERIC_TAIL_RE='(^|\.)[0-9]+$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly ENROL_KEYS=(server server_name tenant agent_id)
+readonly DECOY_PATHS=(/root/.aws/credentials /root/.ssh/id_ed25519_backup /root/passwords.kdbx)
+readonly DECOY_DIR_MODE=700
+readonly DECOY_FILE_MODE=600
 readonly RD_UNIT_NAME=ostyr-rd-endpoint.service
 readonly RD_STOCK_UNIT_NAME=rustdesk.service
 readonly RD_STOCK_PACKAGE=rustdesk
@@ -358,7 +361,7 @@ SOURCE_UPDATES=none
 measure_sources() {
     if is_runnable "$JOURNALCTL_PROGRAM"; then SOURCE_JOURNAL=true; fi
     if is_runnable "$DPKG_QUERY_PROGRAM"; then SOURCE_PACKAGES=true; fi
-    if is_runnable "$APT_GET_PROGRAM"; then
+    if is_runnable "$APT_PROGRAM"; then
         SOURCE_UPDATES=apt
     elif is_runnable "$DNF_PROGRAM"; then
         SOURCE_UPDATES=dnf
@@ -369,6 +372,100 @@ sources_word() {
     if [ "$1" = true ]; then echo on; else echo off; fi
 }
 
+decoy_content() {
+    case "$1" in
+    /root/.aws/credentials)
+        printf '[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nregion = eu-west-1\n'
+        ;;
+    /root/.ssh/id_ed25519_backup)
+        printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n'
+        printf 'QyNTUxOQAAACBkZWNveWRlY295ZGVjb3lkZWNveWRlY295ZGVjb3lkZWNveQAAAJhkZWNv\n-----END OPENSSH PRIVATE KEY-----\n'
+        ;;
+    /root/passwords.kdbx)
+        printf '\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5\x01\x00\x04\x00\x02\x10\x00\x31\xc1\xf2\xe6\xbf\x71\x43\x50\xbe\x58\x05\x21\x6a\xfc\x5a\xff'
+        ;;
+    esac
+}
+
+DECOY_LISTED=()
+DECOY_TO_PLANT=()
+DECOY_WHY=""
+DECOY_STATE=""
+DECOY_CARRY=""
+SURICATA_CARRY=""
+LINUX_EXISTING=""
+
+is_closed_root_dir() {
+    [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %u "$1")" -eq 0 ] && [ $((8#$(stat -c %a "$1") & 8#022)) -eq 0 ]
+}
+
+classify_decoy() {
+    local path="$1" target parent
+    target="$DEST$path"
+    parent="$(dirname "$target")"
+    DECOY_STATE=skip
+    if [ -L "$target" ]; then
+        DECOY_WHY="a symbolic link"
+    elif [ -e "$target" ]; then
+        if [ -f "$target" ] && [ "$(stat -c '%u:%g %a %h %s' "$target")" = "0:0 $DECOY_FILE_MODE 1 $(decoy_content "$path" | wc -c)" ]; then
+            DECOY_STATE=own
+        else
+            DECOY_WHY="already present and not an earlier decoy"
+        fi
+    elif [ -e "$parent" ] || [ -L "$parent" ]; then
+        if is_closed_root_dir "$parent"; then DECOY_STATE=plant; else DECOY_WHY="its directory is not a root directory closed to group and other writes"; fi
+    elif is_closed_root_dir "$(dirname "$parent")"; then
+        DECOY_STATE=plant
+    else
+        DECOY_WHY="its parent directory is absent or unsafe"
+    fi
+}
+
+plan_decoys() {
+    local path
+    for path in "${DECOY_PATHS[@]}"; do
+        classify_decoy "$path"
+        case "$DECOY_STATE" in
+        plant)
+            DECOY_TO_PLANT+=("$path")
+            DECOY_LISTED+=("$path")
+            ;;
+        own) DECOY_LISTED+=("$path") ;;
+        *) echo "decoy skipped ($DECOY_WHY): $path" ;;
+        esac
+    done
+}
+
+carry_existing_sections() {
+    local existing="$DEST$CONFIG_DIR/linux.yaml"
+    LINUX_EXISTING="$BUNDLE_COPY/render/linux.existing"
+    DECOY_CARRY="$BUNDLE_COPY/render/decoys.carried"
+    SURICATA_CARRY="$BUNDLE_COPY/render/suricata.carried"
+    : >"$LINUX_EXISTING"
+    if [ -e "$existing" ]; then cat "$existing" >"$LINUX_EXISTING"; fi
+    awk '
+        /^exec_probe:/ { section = 1; next }
+        section && /^[^ \t]/ { section = 0 }
+        section && /^  decoys:/ { captured = 1; print; next }
+        captured && /^(  -|   )/ { print; next }
+        captured { captured = 0 }
+    ' "$LINUX_EXISTING" >"$DECOY_CARRY"
+    awk '
+        /^["'"'"']?suricata["'"'"']? *:/ && !done { section = 1; done = 1; print; next }
+        section && /^[^ \t]/ { section = 0 }
+        section { print }
+    ' "$LINUX_EXISTING" >"$SURICATA_CARRY"
+}
+
+decoys_block() {
+    if [ -s "$DECOY_CARRY" ]; then
+        cat "$DECOY_CARRY"
+    elif [ "${#DECOY_LISTED[@]}" -gt 0 ]; then
+        echo "  decoys:"
+        printf '    - %s\n' "${DECOY_LISTED[@]}"
+    fi
+}
+
 render_linux_yaml() {
     cat <<YAML
 agent_file: /etc/ostyr/agent.yaml
@@ -377,6 +474,9 @@ cursor_file: $STATE_DIR/source/cursor
 audit_file: $STATE_DIR/linux-audit.log
 exec_probe:
   enabled: true
+YAML
+    decoys_block
+    cat <<YAML
 journal:
   enabled: $SOURCE_JOURNAL
 packages:
@@ -388,6 +488,24 @@ sensor:
   interval_seconds: 30
   max_restarts_per_hour: 0
 YAML
+    cat "$SURICATA_CARRY"
+}
+
+plant_decoys() {
+    local path target parent temporary
+    if [ "${#DECOY_TO_PLANT[@]}" -gt 0 ]; then
+        for path in "${DECOY_TO_PLANT[@]}"; do
+            target="$DEST$path"
+            parent="$(dirname "$target")"
+            [ -d "$parent" ] || install -d -o root -g root -m "$DECOY_DIR_MODE" "$parent"
+            temporary="$(mktemp "$parent/.decoy.XXXXXX")"
+            decoy_content "$path" >"$temporary"
+            chmod "$DECOY_FILE_MODE" "$temporary"
+            chown root:root "$temporary"
+            if ln -T -- "$temporary" "$target" 2>/dev/null; then echo "decoy planted: $path"; else echo "decoy skipped (appeared meanwhile): $path"; fi
+            rm -f -- "$temporary"
+        done
+    fi
 }
 
 check_root_dir() {
@@ -447,6 +565,7 @@ check_destinations() {
         fail "a shell.yaml from an earlier install is present: remove it or keep it deliberately"
     fi
     check_keys_file "$DEST$CONFIG_DIR/$KEYS_NAME"
+    check_keys_file "$DEST$CONFIG_DIR/linux.yaml"
     check_marker "$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
     for unit_directory in "${OTHER_UNIT_DIRS[@]}"; do
         if [ -e "$DEST$unit_directory/$LAB_UNIT_NAME" ] || [ -L "$DEST$unit_directory/$LAB_UNIT_NAME" ]; then
@@ -887,6 +1006,8 @@ if [ -n "$BUNDLE_ARG" ]; then
         printf 'keys: []\n' >"$BUNDLE_COPY/render/$KEYS_NAME"
     fi
     measure_sources
+    plan_decoys
+    carry_existing_sections
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     echo "sources: journal=$(sources_word "$SOURCE_JOURNAL") packages=$(sources_word "$SOURCE_PACKAGES") updates=$SOURCE_UPDATES"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
@@ -917,6 +1038,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     ensure_root_dir "$DEST$STATE_DIR" 700
     ensure_root_dir "$DEST$STATE_DIR/source" 700
     ensure_root_dir "$DEST$STATE_DIR/source/shell" 700
+    plant_decoys
     place_file "$BUNDLE_COPY/agent.key" "$DEST$CONFIG_DIR/agent.key" 600
     place_file "$BUNDLE_COPY/agent.crt" "$DEST$CONFIG_DIR/agent.crt" 644
     place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644

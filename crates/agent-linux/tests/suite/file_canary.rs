@@ -132,6 +132,7 @@ fn record(pid: u32, inode: u64) -> FileRecord {
         too_long: false,
         path_error: false,
         unlinked: false,
+        decoy: false,
         monotonic_ns: 0,
         device: 1,
         inode,

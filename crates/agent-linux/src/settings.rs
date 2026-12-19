@@ -1,15 +1,15 @@
 use crate::error::SourceError;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, SuricataSettings, UpdateSettings,
-    MAX_DNS_RESOLVERS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS,
-    MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
-    MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
-    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_SURICATA_EVENTS_PER_ROUND,
-    MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS,
-    MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES,
-    MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS, MIN_SURICATA_EVENTS_PER_ROUND,
-    MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
+    ExecProbeSettings, JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings,
+    SuricataSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND,
+    MAX_JOURNAL_INTERVAL_SECONDS, MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS,
+    MAX_OSQUERY_MEMORY_BYTES, MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS,
+    MAX_POLL_MILLIS, MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING,
+    MAX_SURICATA_EVENTS_PER_ROUND, MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS,
+    MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS,
+    MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS,
+    MIN_SURICATA_EVENTS_PER_ROUND, MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::policy::{load_with_policy, ABSENT_DIGEST};
 use crate::trusted::read_trusted_capped;
@@ -22,6 +22,7 @@ use arc_swap::ArcSwap;
 use core_audit::model::Outcome;
 use core_config::reload::{current_config, open_engine, reload_entry, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
+use ebpf_probes::decoy::MAX_DECOYS;
 use std::net::IpAddr;
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +167,15 @@ pub fn invalid_metrics_settings(settings: &MetricsSettings) -> Vec<&'static str>
 }
 
 
+/// Names of the exec probe settings out of range: more decoys than the kernel map holds refuses the whole snapshot, so the running set is kept.
+pub fn invalid_exec_probe_settings(settings: &ExecProbeSettings) -> Vec<&'static str> {
+    [("exec_probe.decoys", settings.decoys.len() > MAX_DECOYS)]
+        .into_iter()
+        .filter_map(|(name, invalid)| invalid.then_some(name))
+        .collect()
+}
+
+
 /// Names of the osquery settings out of range: a zero deadline or one above its ceiling, a memory limit outside its range.
 pub fn invalid_osquery_settings(settings: &OsquerySettings) -> Vec<&'static str> {
     [
@@ -250,6 +260,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .chain(invalid_suricata_settings(&file.suricata))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
+        .chain(invalid_exec_probe_settings(&file.exec_probe))
         .collect();
     if invalid.is_empty() {
         Ok(())
@@ -299,6 +310,7 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         file.suricata.eve_path.display().to_string(),
     )])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
+    .chain([(format!("{SETTINGS_SECTION}.exec_probe_decoys"), file.exec_probe.decoys.len().to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])
     .chain([(
         format!("{SETTINGS_SECTION}.policy_sha256"),
@@ -350,7 +362,7 @@ pub fn settings_subscriber(
             updates.store(Arc::new(applied.updates.clone()));
             osquery.store(Arc::new(applied.osquery.clone()));
             metrics.store(Arc::new(applied.metrics.clone()));
-            exec_probe.store(Arc::new(applied.exec_probe));
+            exec_probe.store(Arc::new(applied.exec_probe.clone()));
             packages.store(Arc::new(applied.packages.clone()));
         }),
     }
@@ -368,7 +380,7 @@ pub fn open_settings_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: R
     let updates: SharedUpdates = Arc::new(ArcSwap::from_pointee(first.updates.clone()));
     let osquery: SharedOsquery = Arc::new(ArcSwap::from_pointee(first.osquery.clone()));
     let metrics: SharedMetrics = Arc::new(ArcSwap::from_pointee(first.metrics.clone()));
-    let exec_probe: SharedExecProbe = Arc::new(ArcSwap::from_pointee(first.exec_probe));
+    let exec_probe: SharedExecProbe = Arc::new(ArcSwap::from_pointee(first.exec_probe.clone()));
     let packages: SharedPackages = Arc::new(ArcSwap::from_pointee(first.packages.clone()));
     let subscribed = ReloadEngine {
         subscribers: vec![settings_subscriber(
