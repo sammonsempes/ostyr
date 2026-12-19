@@ -11,6 +11,7 @@ use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
+use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
@@ -53,6 +54,7 @@ use agent_shell::hooks::production_hooks;
 use agent_shell::model::{SharedHooks, SHELL_ACCOUNT};
 use agent_shell::queue::{gated_execute_fn, new_slot, shell_execute_fn};
 use agent_shell::session::{attach_fn, run_shell_worker_with, shell_queue};
+use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::load::load_file;
 use core_config::reload::current_config;
@@ -597,6 +599,12 @@ pub async fn run_linux_with(
         probe,
         spawn: spawn_thread,
         canary,
+        decoys: DecoyEnv {
+            settings: Arc::clone(&exec_probe_settings),
+            index: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            counts: Arc::default(),
+            resolve: real_resolve,
+        },
         sink: ExecSink {
             spool: paths.spool.clone(),
             sending: paths.sending.clone(),

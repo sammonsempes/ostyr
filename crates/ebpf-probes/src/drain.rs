@@ -1,5 +1,6 @@
 //! Decisions of one drain of the exec ring: decode, refuse, rate limit, count and report.
 
+use crate::decoy::DecoyHit;
 use crate::fdinfo::FdinfoRead;
 use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, NANOS_PER_SECOND};
 use crate::record::{decode_exec, decode_file, exec_time, file_time, ExecRecord, FileRecord};
@@ -369,6 +370,7 @@ pub struct ProbeDrain {
     pub name: &'static str,
     pub drained: ProbeDrained,
     pub own_skipped: Option<KernelDropped>,
+    pub decoy_hits: Option<Vec<DecoyHit>>,
 }
 
 
@@ -397,6 +399,7 @@ pub fn with_exec(drains: Vec<ProbeDrain>) -> Vec<ProbeDrain> {
             name: EXEC_PROBE_NAME,
             drained: ProbeDrained::Exec(missing_exec_drain()),
             own_skipped: None,
+            decoy_hits: None,
         })
         .chain(drains)
         .collect()

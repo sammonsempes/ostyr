@@ -4,6 +4,7 @@
 use crate::btf::{find_task_offsets, open_btf, read_btf_bytes, require_64_bit, Unsupported, REASON_UNREADABLE, VMLINUX_BTF_PATH};
 use crate::btf_file::{exec_globals, find_exec_filename_offset, find_file_offsets, offset_globals, FileOffsets, EXEC_FILENAME_GLOBAL};
 use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
+use crate::decoy::{plan_update, DecoyHit};
 use crate::drain::{
     classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, own_skipped, poll_loop, run_steps, sum_per_cpu, unknown_line,
     unsupported_text, Decoder, Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
@@ -16,9 +17,11 @@ use crate::fdinfo::{read_fdinfo, FdinfoRead};
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
 use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EXEC_PROBE, OWN_TGID_GLOBAL, PROBE_TABLE};
-use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
+use crate::types::DecoyKey;
+use aya::maps::{HashMap, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::Program;
 use aya::{Btf, Ebpf, EbpfLoader};
+use std::cell::RefCell;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
@@ -32,6 +35,9 @@ const DROP_SLOT: u32 = 0;
 const NO_OWN_TGID: u32 = 0;
 
 
+const NO_HITS: u64 = 0;
+
+
 pub struct ProgramHandle {
     pub fd: OwnedFd,
     pub id: u32,
@@ -43,6 +49,7 @@ pub struct ProbeState {
     pub ring: RingBuf<MapData>,
     pub drops: PerCpuArray<MapData, u64>,
     pub skipped: Option<PerCpuArray<MapData, u64>>,
+    pub decoys: Option<HashMap<MapData, DecoyKey, u64>>,
     pub skipped_baseline: u64,
     pub limiter: Limiter,
     pub baseline: u64,
@@ -101,6 +108,14 @@ fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffset
                 .and_then(|map| PerCpuArray::try_from(map).map_err(|_| LoadError::TakeMap(name)))
         })
         .transpose()?;
+    let decoys = spec
+        .decoys
+        .map(|name| {
+            ebpf.take_map(name)
+                .ok_or(LoadError::TakeMap(name))
+                .and_then(|map| HashMap::try_from(map).map_err(|_| LoadError::TakeMap(name)))
+        })
+        .transpose()?;
     let handle = program_handle(ebpf, spec);
     let (first, _) = classify_read(read_recursion_misses(handle.as_ref()));
     let recursion_unsupported = first == FdinfoRead::Unsupported;
@@ -112,6 +127,7 @@ fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffset
         ring,
         drops,
         skipped,
+        decoys,
         skipped_baseline: 0,
         limiter: Limiter::default(),
         baseline: 0,
@@ -291,6 +307,55 @@ pub fn read_dropped(drops: &PerCpuArray<MapData, u64>) -> Result<u64, MapError> 
 }
 
 
+/// The decoy keys the kernel map holds now.
+fn held_keys(map: &HashMap<MapData, DecoyKey, u64>) -> Vec<DecoyKey> {
+    map.keys()
+        .filter_map(|key| key.inspect_err(|error| tracing::warn!("decoy map key unreadable: {error}")).ok())
+        .collect()
+}
+
+
+/// Turns the kernel's decoy map into `wanted` in place: new keys are inserted first (hit counter 0), then the stale ones are deleted, so a decoy that stays is never absent and keeps its count; a failed operation is logged and counted, and the next refresh plans again from what the map holds.
+pub fn apply_decoys(probe: &mut Probe, wanted: &[DecoyKey]) -> usize {
+    probe
+        .states
+        .iter_mut()
+        .filter_map(|state| state.decoys.as_mut())
+        .map(|map| {
+            let (inserts, removes) = plan_update(&held_keys(map), wanted);
+            let added = inserts
+                .iter()
+                .filter(|key| {
+                    map.insert(key, &NO_HITS, 0)
+                        .inspect_err(|error| tracing::warn!("decoy map insert failed: {error}"))
+                        .is_err()
+                })
+                .count();
+            let removed = removes
+                .iter()
+                .filter(|key| {
+                    map.remove(key)
+                        .inspect_err(|error| tracing::warn!("decoy map delete failed: {error}"))
+                        .is_err()
+                })
+                .count();
+            added + removed
+        })
+        .sum()
+}
+
+
+/// The hit counter of every decoy in the kernel map (none when the probe has no decoy map); an unreadable entry is logged and left out.
+fn read_hits(state: &ProbeState) -> Option<Vec<DecoyHit>> {
+    state.decoys.as_ref().map(|map| {
+        map.iter()
+            .filter_map(|entry| entry.inspect_err(|error| tracing::warn!("decoy hit unreadable: {error}")).ok())
+            .map(|(key, hits)| DecoyHit { key, hits })
+            .collect()
+    })
+}
+
+
 /// Drains one probe without waiting; every decision is in `drain.rs`, this only reads the ring and the counter and logs the one warn line.
 fn drain_ring<Item>(state: &mut ProbeState, max_records: usize, decoder: &Decoder<Item>) -> Drained<Item> {
     let ring = &mut state.ring;
@@ -324,6 +389,7 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
         .states
         .iter_mut()
         .map(|state| {
+            let decoy_hits = read_hits(state);
             let drained = drain_state(state, max_records);
             let skipped = state
                 .skipped
@@ -333,6 +399,7 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
                 name: state.spec.name,
                 drained,
                 own_skipped: skipped,
+                decoy_hits,
             }
         })
         .collect()
@@ -349,11 +416,23 @@ pub fn drain_exec(probe: &mut Probe, max_records: usize) -> Drained {
 
 
 /// Polls at the fixed interval of `drain::wait_after`; `more_pending` never causes an immediate second poll; every poll delivers one entry per probe, exec always present.
-pub fn poll_exec(probe: &mut Probe, stop: &AtomicBool, max_polls: u32, max_records: usize, deliver: &mut dyn FnMut(Vec<ProbeDrain>)) -> u32 {
+pub fn poll_exec(
+    probe: &mut Probe,
+    stop: &AtomicBool,
+    max_polls: u32,
+    max_records: usize,
+    decoys: &mut dyn FnMut() -> Option<Vec<DecoyKey>>,
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> u32 {
     poll_loop(
         stop,
         max_polls,
-        &mut || drain_probes(probe, max_records),
+        &mut || {
+            decoys().iter().for_each(|wanted| {
+                apply_decoys(probe, wanted);
+            });
+            drain_probes(probe, max_records)
+        },
         deliver,
         &mut std::thread::sleep,
     )
@@ -365,15 +444,22 @@ pub fn run_exec_probe(
     stop: &AtomicBool,
     max_polls: u32,
     own_tgid: u32,
+    decoys: &mut dyn FnMut() -> Option<Vec<DecoyKey>>,
     on_attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> Result<u32, LoadError> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
+    let shared = RefCell::new(decoys);
     run_steps(
         stop,
         &mut || prepare_exec_probe_from_bytes(&bytes, own_tgid),
-        &mut attach_probes,
+        &mut |probe: &mut Probe| {
+            (shared.borrow_mut())().iter().for_each(|wanted| {
+                apply_decoys(probe, wanted);
+            });
+            attach_probes(probe)
+        },
         &mut |probe: &Probe| on_attached(&probe.unavailable, probe.create_unseen),
-        &mut |probe: &mut Probe| poll_exec(probe, stop, max_polls, MAX_DRAIN_PER_POLL, deliver),
+        &mut |probe: &mut Probe| poll_exec(probe, stop, max_polls, MAX_DRAIN_PER_POLL, &mut || (shared.borrow_mut())(), deliver),
     )
 }

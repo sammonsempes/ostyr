@@ -19,6 +19,7 @@ mod dispatch;
 mod exec_events;
 mod exec_probe;
 mod file_canary;
+mod file_decoy;
 mod file_events;
 mod fim;
 mod follow;

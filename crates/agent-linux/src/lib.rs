@@ -33,6 +33,8 @@ pub mod exec_probe;
 #[cfg(target_os = "linux")]
 pub mod file_canary;
 #[cfg(target_os = "linux")]
+pub mod file_decoy;
+#[cfg(target_os = "linux")]
 pub mod file_events;
 #[cfg(unix)]
 pub mod fim;

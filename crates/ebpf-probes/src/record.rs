@@ -53,6 +53,9 @@ pub const STATUS_PATH_ERROR: u32 = 2;
 pub const STATUS_UNLINKED: u32 = 4;
 
 
+pub const STATUS_DECOY: u32 = 8;
+
+
 pub const RECORD_WORDS: usize = LEGACY_EXEC_WORDS;
 
 
@@ -140,6 +143,7 @@ pub struct FileRecord {
     pub too_long: bool,
     pub path_error: bool,
     pub unlinked: bool,
+    pub decoy: bool,
     pub monotonic_ns: u64,
     pub device: u32,
     pub inode: u64,
@@ -264,7 +268,7 @@ pub fn decode_file(bytes: &[u8]) -> Result<FileRecord, DecodeError> {
     words.iter_mut().try_for_each(|word| rest.read_exact(word)).map_err(|_| wrong_size)?;
     let [kind, pid, uid, flags, mode, status, ns_low, ns_high, device, ino_low, ino_high, mount_namespace] = words.map(u32::from_le_bytes);
     (rest.len() == FILE_PATH_BYTES).then_some(()).ok_or(wrong_size)?;
-    let known_status = STATUS_TOO_LONG | STATUS_PATH_ERROR | STATUS_UNLINKED;
+    let known_status = STATUS_TOO_LONG | STATUS_PATH_ERROR | STATUS_UNLINKED | STATUS_DECOY;
     (kind == FILE_RECORD_KIND).then_some(()).ok_or(DecodeError::FileWrongKind { got: kind })?;
     (status & !known_status == 0)
         .then_some(())
@@ -277,6 +281,7 @@ pub fn decode_file(bytes: &[u8]) -> Result<FileRecord, DecodeError> {
         too_long: status & STATUS_TOO_LONG != 0,
         path_error: status & STATUS_PATH_ERROR != 0,
         unlinked: status & STATUS_UNLINKED != 0,
+        decoy: status & STATUS_DECOY != 0,
         monotonic_ns: u64::from(ns_low) | (u64::from(ns_high) << u32::BITS),
         device,
         inode: u64::from(ino_low) | (u64::from(ino_high) << u32::BITS),
