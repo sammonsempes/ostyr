@@ -2419,6 +2419,7 @@ async fn the_server_serves_the_injected_source_and_never_reads_the_directory() -
         commands: Box::new(move |_identity| Box::pin(tokio_stream::iter(envelopes.clone()))),
         packages: None,
         desktop: None,
+        shell_claim: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let handle = tokio::spawn(run_server(

@@ -6,12 +6,14 @@ use crate::types::{Outcome, RelayCall, RelayCalls, ServerHandle, TestResult};
 use agent_channel::client::{connect_channel, heartbeat, ready_grpc};
 use agent_channel::error::FetchError;
 use agent_channel::fetch::request_stream;
-use agent_channel::model::{ClientTlsPaths, DesktopState, Identity, PackageRefusal, RelayError, Sources, DESKTOP_PATH, FETCH_PATH};
+use agent_channel::model::{
+    ClientTlsPaths, DesktopState, Identity, PackageRefusal, RelayError, ShellClaimState, Sources, DESKTOP_PATH, FETCH_PATH, SHELL_CLAIM_PATH,
+};
 use agent_channel::packages::new_packages;
-use agent_channel::proto::{DesktopClaim, DesktopReply, PackageFrame};
+use agent_channel::proto::{DesktopClaim, DesktopReply, PackageFrame, ShellClaimReply, ShellClaimRequest};
 use agent_channel::server_app::{bind_server, file_sources, mounted_router, run_server, run_server_with_clock, ServerFile};
 use agent_channel::tls::client_config;
-use agent_channel::types::{DialFn, PackageStream, SharedClientConfig, SharedDesktop, SharedPackages, ShutdownSignal};
+use agent_channel::types::{DialFn, PackageStream, SharedClientConfig, SharedDesktop, SharedPackages, SharedShellClaim, ShutdownSignal};
 use axum::body::Body;
 use data_encoding::HEXLOWER;
 use futures_util::{stream, StreamExt};
@@ -106,11 +108,15 @@ fn dial_of(gateway: &Gateway, config: &SharedClientConfig) -> Box<DialFn> {
 
 
 async fn start(packages: Option<SharedPackages>, window: Option<u32>) -> Result<Gateway, Box<dyn Error>> {
-    start_with(packages, None, window).await
+    start_with(packages, (None, None), window).await
 }
 
 
-async fn start_with(packages: Option<SharedPackages>, desktop: Option<SharedDesktop>, window: Option<u32>) -> Result<Gateway, Box<dyn Error>> {
+async fn start_with(
+    packages: Option<SharedPackages>,
+    (desktop, shell_claim): (Option<SharedDesktop>, Option<SharedShellClaim>),
+    window: Option<u32>,
+) -> Result<Gateway, Box<dyn Error>> {
     let dir = long_tempdir()?;
     let Fixture { server, agent } = fixture(dir.path())?;
     if let Some(limit) = window {
@@ -130,6 +136,7 @@ async fn start_with(packages: Option<SharedPackages>, desktop: Option<SharedDesk
     let sources = Sources {
         packages,
         desktop,
+        shell_claim,
         ..file_sources(&server)?
     };
     let handle = spawn_server(server, listener, shutdown, sources, window.is_some());
@@ -305,8 +312,15 @@ async fn mounted_status(router: axum::Router, path: &str) -> Result<http::Status
 #[tokio::test]
 async fn each_optional_route_is_mounted_only_when_its_state_is_present() -> TestResult {
     let _logging = scoped_logging();
-    let cases = [(false, false), (true, false), (false, true), (true, true)];
-    for (with_packages, with_desktop) in cases {
+    let cases = [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ];
+    for (with_packages, with_desktop, with_shell) in cases {
         let state = make_state(patient_settings(), recording_sink(new_stored()), envelope_source(Vec::new()));
         let packages = with_packages.then(|| packages_with(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(FETCH_SLOTS))));
         let desktop = with_desktop.then(|| {
@@ -316,11 +330,22 @@ async fn each_optional_route_is_mounted_only_when_its_state_is_present() -> Test
                 max_concurrent: FETCH_SLOTS,
             })
         });
-        let router = mounted_router(state, packages, desktop);
+        let shell_claim = with_shell.then(|| {
+            Arc::new(ShellClaimState {
+                relay: Box::new(|_identity, claim| Box::pin(async move { Ok(claim) })),
+                running: Mutex::new(HashSet::new()),
+                max_concurrent: FETCH_SLOTS,
+            })
+        });
+        let router = mounted_router(state, packages, desktop, shell_claim);
         let fetch = mounted_status(router.clone(), FETCH_PATH).await?;
-        let claim = mounted_status(router, DESKTOP_PATH).await?;
+        let claim = mounted_status(router.clone(), DESKTOP_PATH).await?;
+        let shell = mounted_status(router, SHELL_CLAIM_PATH).await?;
         let expected = |present: bool| if present { http::StatusCode::OK } else { http::StatusCode::NOT_FOUND };
-        assert_eq!((fetch, claim), (expected(with_packages), expected(with_desktop)));
+        assert_eq!(
+            (fetch, claim, shell),
+            (expected(with_packages), expected(with_desktop), expected(with_shell))
+        );
     }
     Ok(())
 }
@@ -365,7 +390,7 @@ fn identity_seen(seen: &RelayCalls) -> Result<Vec<RelayCall>, Box<dyn Error>> {
 async fn run_server_serves_a_desktop_claim_over_mtls_beside_a_heartbeat() -> TestResult {
     let _logging = scoped_logging();
     let seen: RelayCalls = Arc::new(Mutex::new(Vec::new()));
-    let gateway = start_with(None, Some(recording_desktop(&seen)), None).await?;
+    let gateway = start_with(None, (Some(recording_desktop(&seen)), None), None).await?;
     let channel = connect_channel(gateway.address, Arc::clone(&gateway.config), &gateway.server_name).await?;
     bounded(heartbeat(channel, "test")).await??;
     let reply = claim_over(&gateway, &gateway.config, CLAIM).await?;
@@ -383,9 +408,79 @@ async fn run_server_serves_a_desktop_claim_over_mtls_beside_a_heartbeat() -> Tes
 async fn a_peer_without_a_certificate_never_reaches_the_desktop_state() -> TestResult {
     let _logging = scoped_logging();
     let seen: RelayCalls = Arc::new(Mutex::new(Vec::new()));
-    let gateway = start_with(None, Some(recording_desktop(&seen)), None).await?;
+    let gateway = start_with(None, (Some(recording_desktop(&seen)), None), None).await?;
     let bare = custom_client(&gateway.paths, &[&TLS13], false)?;
     let outcome = claim_over(&gateway, &bare, CLAIM).await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert!(identity_seen(&seen)?.is_empty());
+    finish(gateway).await
+}
+
+
+fn recording_shell_claim(seen: &RelayCalls) -> SharedShellClaim {
+    let recorded = Arc::clone(seen);
+    Arc::new(ShellClaimState {
+        relay: Box::new(move |identity, claim| {
+            let kept = Arc::clone(&recorded);
+            Box::pin(async move {
+                kept.lock().map_err(|_| RelayError::Failed)?.push((identity, claim.clone()));
+                Ok(claim)
+            })
+        }),
+        running: Mutex::new(HashSet::new()),
+        max_concurrent: FETCH_SLOTS,
+    })
+}
+
+
+async fn shell_claim_over(gateway: &Gateway, config: &SharedClientConfig, claim: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let dial = dial_of(gateway, config);
+    let channel = bounded(dial()).await??;
+    let mut grpc = bounded(ready_grpc(channel)).await??;
+    let reply = bounded(grpc.unary(
+        tonic::Request::new(ShellClaimRequest { claim: claim.to_vec() }),
+        PathAndQuery::from_static(SHELL_CLAIM_PATH),
+        ProstCodec::<ShellClaimRequest, ShellClaimReply>::default(),
+    ))
+    .await??;
+    Ok(reply.into_inner().reply)
+}
+
+
+#[tokio::test]
+async fn run_server_serves_a_shell_claim_over_mtls_beside_a_heartbeat() -> TestResult {
+    let _logging = scoped_logging();
+    let seen: RelayCalls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = start_with(None, (None, Some(recording_shell_claim(&seen))), None).await?;
+    let channel = connect_channel(gateway.address, Arc::clone(&gateway.config), &gateway.server_name).await?;
+    bounded(heartbeat(channel, "test")).await??;
+    assert_eq!(shell_claim_over(&gateway, &gateway.config, CLAIM).await?, CLAIM);
+    let expected = Identity {
+        tenant: "acme".to_owned(),
+        agent_id: "agent-1".to_owned(),
+    };
+    assert_eq!(identity_seen(&seen)?, vec![(expected, CLAIM.to_vec())]);
+    finish(gateway).await
+}
+
+
+#[tokio::test]
+async fn without_a_shell_claim_state_the_route_is_unimplemented() -> TestResult {
+    let _logging = scoped_logging();
+    let gateway = start(None, None).await?;
+    let outcome = shell_claim_over(&gateway, &gateway.config, CLAIM).await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    finish(gateway).await
+}
+
+
+#[tokio::test]
+async fn a_peer_without_a_certificate_never_reaches_the_shell_claim_state() -> TestResult {
+    let _logging = scoped_logging();
+    let seen: RelayCalls = Arc::new(Mutex::new(Vec::new()));
+    let gateway = start_with(None, (None, Some(recording_shell_claim(&seen))), None).await?;
+    let bare = custom_client(&gateway.paths, &[&TLS13], false)?;
+    let outcome = shell_claim_over(&gateway, &bare, CLAIM).await;
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(identity_seen(&seen)?.is_empty());
     finish(gateway).await

@@ -1,7 +1,7 @@
 use crate::error::{ChannelError, FetchError};
 use crate::model::{
     ChannelSettings, DesktopState, ExecuteRefusal, Identity, PackageRefusal, PackagesState, PendingHandshake, RelayError, Revocations, ServerState,
-    ShellInput, ShellSinkEvent, ShellState, StagingDir,
+    ShellClaimState, ShellInput, ShellSinkEvent, ShellState, StagingDir,
 };
 use crate::proto::{CommandEnvelope, EventAck, EventBatch, PackageFrame, ShellFrame};
 use agent_command::model::Command;
@@ -133,6 +133,9 @@ pub type RelayFn = Box<dyn Fn(Identity, Vec<u8>) -> RelayFuture + Send + Sync>;
 
 
 pub type SharedDesktop = Arc<DesktopState>;
+
+
+pub type SharedShellClaim = Arc<ShellClaimState>;
 
 
 pub type SharedState = Arc<ServerState>;

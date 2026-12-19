@@ -2,8 +2,8 @@ use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
     AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, FetchCapFn, IncomingConnections, NowFn, PackageSource, PackageStream,
-    PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedState, ShellSink,
-    ShellSource,
+    PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedShellClaim, SharedState,
+    ShellSink, ShellSource,
 };
 use agent_command::model::Command;
 use axum::Router;
@@ -624,6 +624,12 @@ pub struct Counters {
     pub desktop_relay_failed: AtomicU64,
     pub desktop_reply_oversized: AtomicU64,
     pub desktop_relayed: AtomicU64,
+    pub shell_claim_malformed: AtomicU64,
+    pub shell_claim_busy: AtomicU64,
+    pub shell_claim_capped: AtomicU64,
+    pub shell_claim_failed: AtomicU64,
+    pub shell_claim_reply_oversized: AtomicU64,
+    pub shell_claim_relayed: AtomicU64,
     pub fetch_malformed: AtomicU64,
     pub fetch_agent_limited: AtomicU64,
     pub fetch_capped: AtomicU64,
@@ -663,6 +669,7 @@ pub struct Sources {
     pub commands: CommandSource,
     pub packages: Option<SharedPackages>,
     pub desktop: Option<SharedDesktop>,
+    pub shell_claim: Option<SharedShellClaim>,
 }
 
 
@@ -1141,6 +1148,66 @@ pub struct DesktopState {
 /// One relay slot of one identity; dropping it gives the slot back.
 pub struct DesktopPermit {
     pub desktop: SharedDesktop,
+    pub identity: Identity,
+}
+
+
+pub const SHELL_CLAIM_PATH: &str = "/ostyr.agent.v1.ShellClaim/Claim";
+
+
+/// Encoded size of the largest valid claim message: agent-command `MAX_SHELL_CLAIM_BYTES` 4 498 plus a tag and a two byte length (pinned by a test).
+pub const MAX_SHELL_CLAIM_MESSAGE_BYTES: usize = 4_501;
+
+
+/// Encoded size of the largest valid reply message: agent-command `MAX_SHELL_REPLY_BYTES` 466 plus a tag and a two byte length (pinned by a test).
+pub const MAX_SHELL_REPLY_MESSAGE_BYTES: usize = 469;
+
+
+/// Seconds the agent waits for the whole shell claim call (ready plus reply) before it fails.
+pub const SHELL_CLAIM_SECONDS: u64 = 10;
+
+
+/// Seconds the claim route waits for the relay function: under the agent's window, above the gateway's own request (`SHELL_CLAIM_REQUEST_MS` 8 000).
+pub const SHELL_CLAIM_RELAY_SECONDS: u64 = 9;
+
+
+/// Shell claims being relayed at once across the gateway.
+pub const MAX_SHELL_CLAIMS_IN_FLIGHT: usize = 16;
+
+
+/// The fixed text of every refusal of the shell claim call; the server's own text is never kept.
+pub const SHELL_CLAIM_CLIENT_REFUSED_TEXT: &str = "the shell claim was refused";
+
+
+/// The accepted `OpenShell` order: the key id that signed it and its session id.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellOrder<'order> {
+    pub key_id: &'order str,
+    pub session_id: &'order str,
+}
+
+
+/// What the shell claim call reads once: the TLS config the channel was built from, one snapshot of the command keys, the random and the clock.
+pub struct ShellClaimInput<'input> {
+    pub config: &'input rustls::ClientConfig,
+    pub keys: &'input agent_command::model::TrustedKeys,
+    pub fill: agent_command::types::FillFn,
+    pub sign: crate::types::SignFn,
+    pub clock: &'input ClockFn,
+}
+
+
+/// The injected relay function and the identities claiming now; one identity holds at most one claim, the table length is the gateway-wide count.
+pub struct ShellClaimState {
+    pub relay: RelayFn,
+    pub running: Mutex<HashSet<Identity>>,
+    pub max_concurrent: usize,
+}
+
+
+/// One shell claim slot of one identity; dropping it gives the slot back.
+pub struct ShellClaimPermit {
+    pub shell_claim: SharedShellClaim,
     pub identity: Identity,
 }
 

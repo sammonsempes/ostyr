@@ -63,6 +63,9 @@ pub const EVENTS_PREFIX: &str = "events.";
 pub const CLAIM_PREFIX: &str = "desktop.claim.";
 
 
+pub const SHELL_CLAIM_PREFIX: &str = "shell.claim.";
+
+
 /// The platform order subjects: published to like events, confirmed with the same ack.
 pub const ORDERS_PREFIX: &str = "orders.";
 
@@ -505,7 +508,7 @@ pub fn route(state: &mut StubState, subject: &str, reply: Option<&str>, headers:
     state.requests.push(subject.to_owned());
     if subject == DIRECT_GET_SUBJECT {
         direct_get_reply(state, reply, payload)
-    } else if subject.starts_with(CLAIM_PREFIX) {
+    } else if subject.starts_with(CLAIM_PREFIX) || subject.starts_with(SHELL_CLAIM_PREFIX) {
         state.claims.push((subject.to_owned(), payload.to_vec()));
         Ok(claim_reply(state, reply))
     } else if subject.starts_with(API_PREFIX) && subject.contains(INFO_MARKER) {
