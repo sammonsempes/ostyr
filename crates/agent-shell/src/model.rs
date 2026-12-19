@@ -1,5 +1,5 @@
 use crate::types::{AttachFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn};
-use agent_channel::model::ShellClientEnd;
+use agent_channel::model::{ResizeHook, ShellClientEnd};
 use agent_channel::types::ShellReader;
 use std::future::Future;
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ pub const ROOT_UID: u32 = 0;
 pub const SHELL_ACCOUNT: &str = "ostyr-shell";
 
 
-/// Fixed terminal size of the session until agent-channel gains a resize hook.
+/// Initial terminal size of the session, kept until the first resize.
 pub const SHELL_COLUMNS: u16 = 80;
 
 
@@ -39,6 +39,14 @@ pub const SHELL_QUEUE_CAPACITY: usize = 1;
 
 /// Bytes of terminal input waiting between the attach writer and the shell input.
 pub const SHELL_INPUT_BYTES: usize = 65_536;
+
+
+/// Sizes applied to the PTY per second; the last size of a busier second is applied at the end of its window.
+pub const MAX_RESIZES_PER_SECOND: u32 = 10;
+
+
+/// Milliseconds in one second.
+pub const MILLIS_PER_SECOND: u32 = 1_000;
 
 
 /// After the shell exits, the output is given this long to reach the platform.
@@ -90,10 +98,11 @@ pub struct ShellOutcome {
 }
 
 
-/// What the spawner hands back: the shell output, a bounded input queue and the future of its exit.
+/// What the spawner hands back: the shell output, a bounded input queue, the resize hook of its PTY and the future of its exit.
 pub struct PtyHandle {
     pub output: ShellReader,
     pub input: mpsc::Sender<Vec<u8>>,
+    pub resize: ResizeHook,
     pub exit: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
