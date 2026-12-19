@@ -268,22 +268,49 @@ fn interrupt(child: &Child) -> TestResult {
 
 
 pub fn serve_then_interrupt(module_file: &Path) -> TestResult {
-    let mut child = Command::new(PROGRAM)
-        .arg(module_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut reader = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    act_then_interrupt(module_file, &|address| {
+        let status = status_line(address)?;
+        assert!(status.contains("401"), "{status}");
+        Ok(())
+    })
+}
+
+
+/// Runs `act` against the served address, then ends the child with SIGINT so its coverage profile is written.
+pub fn act_then_interrupt(module_file: &Path, act: &dyn Fn(SocketAddr) -> TestResult) -> TestResult {
+    let mut reaped = Reaped(
+        Command::new(PROGRAM)
+            .arg(module_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut reader = BufReader::new(reaped.0.stdout.take().ok_or("no stdout")?);
     let address = address_of(&mut reader)?;
-    let status = status_line(address)?;
-    assert!(status.contains("401"), "{status}");
-    interrupt(&child)?;
+    act(address)?;
+    interrupt(&reaped.0)?;
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
-    let exit = child.wait()?;
+    let exit = reaped.0.wait()?;
     assert!(exit.success(), "{rest}");
     Ok(())
+}
+
+
+/// Kills and reaps its child when the test ends early, so a failed assertion leaves no process behind.
+struct Reaped(Child);
+
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::debug!(%error, "the child had already ended");
+        }
+        if let Err(error) = self.0.wait() {
+            tracing::debug!(%error, "the child could not be reaped");
+        }
+    }
 }
 
 

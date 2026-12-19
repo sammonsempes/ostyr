@@ -494,6 +494,18 @@ async fn the_agent_of_the_order_is_the_one_of_the_single_map_snapshot() -> TestR
 
 
 #[tokio::test]
+async fn one_pair_snapshot_serves_the_key_id_and_the_signature_of_one_open() -> TestResult {
+    let fx = fixture()?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    assert_eq!(send(&fx, &token, &body_of(&id)).await?.0, StatusCode::CREATED);
+    assert_eq!(*fx.knobs.issuer_reads.lock().map_err(|_poisoned| "reads")?, 1);
+    assert_eq!(orders(&fx)?.len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn two_posts_for_one_request_give_one_session_one_order_and_one_409() -> TestResult {
     let fx = fixture()?;
     let id = ready_request(&fx, 1, ALICE)?;

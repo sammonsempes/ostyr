@@ -74,6 +74,10 @@ pub type IssueFn = dyn Fn(OrderRequest) -> IssueFuture + Send + Sync;
 pub type SharedIssue = Arc<IssueFn>;
 
 
+/// Takes one snapshot of the shell pair per open: the key id and the signer come from the same pair.
+pub type IssuerFn = Arc<dyn Fn() -> crate::open_api_model::Issuer + Send + Sync>;
+
+
 /// The opening policy in force now.
 pub type PolicyFn = Arc<dyn Fn() -> ValidatedPolicy + Send + Sync>;
 
