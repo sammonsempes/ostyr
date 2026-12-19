@@ -1,5 +1,5 @@
 use crate::config::tls_files;
-use crate::error::{WebError, MAX_SESSIONS, MAX_USER_SESSIONS};
+use crate::error::{WebError, MAX_SESSIONS, MAX_USER_SESSIONS, MAX_WORKSTATIONS};
 use crate::model::{ApiClient, ApiSection, Prepared, WebConfig};
 use core_api::config::parse_forwarders;
 use core_api::server::load_tls;
@@ -11,6 +11,8 @@ use rustls::version::{TLS12, TLS13};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
+use siem_ingest::tenant::is_tenant_char;
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -107,10 +109,26 @@ pub fn check_sessions(count: usize) -> Result<(), WebError> {
 }
 
 
+/// The agent ids shown as workstations: at most `MAX_WORKSTATIONS`, each in the event gateway's agent id grammar, none twice.
+pub fn check_workstations(ids: &[String]) -> Result<(), WebError> {
+    let distinct = ids.iter().collect::<HashSet<_>>().len();
+    if ids.len() > MAX_WORKSTATIONS {
+        Err(WebError::Workstations("too many agent ids"))
+    } else if !ids.iter().all(|id| !id.is_empty() && id.chars().all(is_tenant_char)) {
+        Err(WebError::Workstations("an agent id is outside [A-Za-z0-9_-]"))
+    } else if distinct != ids.len() {
+        Err(WebError::Workstations("an agent id is listed twice"))
+    } else {
+        Ok(())
+    }
+}
+
+
 /// Everything a reload needs, built and checked before anything is swapped.
 pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
     check_user_sessions(config.max_sessions_per_user)?;
     check_sessions(config.max_sessions)?;
+    check_workstations(&config.workstations)?;
     let forwarders = parse_forwarders(&config.trusted_forwarders)?;
     let tls = tls_files(config)
         .map(|files| load_tls(&files).map(|loaded| Arc::new(loaded.config)))
@@ -122,5 +140,6 @@ pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
         sessions: config.max_sessions,
         login: config.login,
         forwarders,
+        workstations: config.workstations.clone(),
     })
 }

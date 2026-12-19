@@ -775,6 +775,7 @@ pub struct Prepared {
     pub sessions: usize,
     pub login: LoginMode,
     pub forwarders: Forwarders,
+    pub workstations: Vec<String>,
 }
 
 
@@ -786,6 +787,7 @@ pub struct WebState {
     pub sessions_max: AtomicUsize,
     pub passkey: AtomicBool,
     pub forwarders: ArcSwap<Forwarders>,
+    pub workstations: ArcSwap<Vec<String>>,
     pub ignored_forwarding: AtomicU64,
     pub refused_forwarding: AtomicU64,
     pub limits: WebLimits,
@@ -864,6 +866,8 @@ pub struct WebConfig {
     pub login: LoginMode,
     #[serde(default)]
     pub trusted_forwarders: String,
+    #[serde(default)]
+    pub workstations: Vec<String>,
 }
 
 

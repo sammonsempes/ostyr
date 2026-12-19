@@ -242,6 +242,9 @@ async fn startup_refusals() -> TestResult {
 }
 
 
+const KEPT_WORKSTATIONS: usize = 2;
+
+
 const RELOADED_SESSIONS: usize = 7;
 
 
@@ -261,6 +264,29 @@ async fn a_reload_swaps_the_session_caps() -> TestResult {
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
     assert_eq!(running.state.sessions_max.load(Ordering::SeqCst), RELOADED_SESSIONS);
     assert_eq!(running.state.user_sessions_max.load(Ordering::SeqCst), RELOADED_USER_SESSIONS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_reload_swaps_the_workstations_and_a_bad_list_keeps_the_old_one() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let base = format!("http://{}/", api.address);
+    let file = settings_with(&dir, &base, "")?;
+    let running = open_running(&file)?;
+    assert!(running.state.workstations.load().is_empty());
+    settings_with(&dir, &base, "workstations: [pc-01, pc-02]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(**running.state.workstations.load(), vec!["pc-01".to_owned(), "pc-02".to_owned()]);
+    settings_with(&dir, &base, "workstations: [pc-01, pc.02]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(running.state.workstations.load().len(), KEPT_WORKSTATIONS);
+    settings_with(&dir, &base, "workstations: [pc-03]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(**running.state.workstations.load(), vec!["pc-03".to_owned()]);
+    let audit = fs::read_to_string(dir.path().join("audit.log"))?;
+    assert!(audit.contains("workstations") && audit.contains("refused"));
     Ok(())
 }
 
