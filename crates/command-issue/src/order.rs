@@ -58,6 +58,7 @@ pub struct OrderIssuer<'a> {
     pub release: Option<&'a ArcSwap<Pair>>,
     pub policy: Option<&'a ArcSwap<Pair>>,
     pub desktop: Option<&'a ArcSwap<Pair>>,
+    pub shell: Option<&'a ArcSwap<Pair>>,
     pub limits: Limits,
     pub max_order_bytes: usize,
     pub deadline: Duration,
@@ -82,6 +83,7 @@ pub fn pair_for(issuer: &OrderIssuer<'_>, role: Role) -> Result<Arc<Pair>, Issue
         Role::Release => issuer.release,
         Role::Policy => issuer.policy,
         Role::Desktop => issuer.desktop,
+        Role::Shell => issuer.shell,
     };
     holder.map(ArcSwap::load_full).ok_or(IssueError::NoKey)
 }

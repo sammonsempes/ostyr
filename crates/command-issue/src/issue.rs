@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 use tracing::warn;
 
 
-/// The only five actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair).
+/// The only six actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair), `OpenShell` (shell pair).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueAction {
     Ping,
@@ -33,6 +33,15 @@ pub enum IssueAction {
         session_id: String,
         requester: String,
         max_seconds: u32,
+    },
+    OpenShell {
+        session_id: String,
+        asset: String,
+        ticket: String,
+        requester: String,
+        approvers: Vec<String>,
+        max_seconds: u32,
+        idle_seconds: u32,
     },
 }
 
@@ -85,6 +94,23 @@ pub fn action_of(action: &IssueAction) -> Action {
             requester: requester.clone(),
             max_seconds: *max_seconds,
         },
+        IssueAction::OpenShell {
+            session_id,
+            asset,
+            ticket,
+            requester,
+            approvers,
+            max_seconds,
+            idle_seconds,
+        } => Action::OpenShell {
+            session_id: session_id.clone(),
+            asset: asset.clone(),
+            ticket: ticket.clone(),
+            requester: requester.clone(),
+            approvers: approvers.clone(),
+            max_seconds: *max_seconds,
+            idle_seconds: *idle_seconds,
+        },
     }
 }
 
@@ -96,6 +122,7 @@ pub fn role_of(action: &IssueAction) -> Role {
         IssueAction::Update { .. } => Role::Release,
         IssueAction::ChangePolicy { .. } => Role::Policy,
         IssueAction::OpenDesktop { .. } => Role::Desktop,
+        IssueAction::OpenShell { .. } => Role::Shell,
     }
 }
 
