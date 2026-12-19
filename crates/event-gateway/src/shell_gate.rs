@@ -1,0 +1,135 @@
+use crate::error::ShellRefusal;
+use crate::model::{Gateway, Refusals};
+use crate::types::SeenSessions;
+use agent_channel::model::{GateError, Identity};
+use agent_channel::shell_gate::gate_add;
+use agent_command::codec::decode_exact;
+use agent_command::model::{Action, Command, Envelope, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS, MAX_SHELL_SECONDS};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{MutexGuard, PoisonError};
+use tracing::debug;
+
+
+/// Sessions the gateway remembers at once, taken ones included, so a replayed order adds nothing.
+pub const MAX_SEEN_SESSIONS: usize = 1024;
+
+
+pub const MAX_SEEN_SESSIONS_PER_TENANT: usize = 64;
+
+
+/// The envelope and the command inside it, both bounded by the 64 KiB the relay already enforced; the signature is not checked here.
+pub fn decode_order(payload: &[u8]) -> Result<Command, agent_command::error::CodecError> {
+    let envelope: Envelope = decode_exact(payload)?;
+    decode_exact(&envelope.command)
+}
+
+
+/// No code holding the lock can panic, so a poisoned lock still guards consistent data.
+pub fn lock_seen(gateway: &Gateway) -> MutexGuard<'_, SeenSessions> {
+    gateway.shell_seen.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+/// The certificate identity decides: an order naming another agent or tenant adds nothing.
+pub fn check_target(identity: &Identity, command: &Command) -> Result<(), ShellRefusal> {
+    if command.agent_id != identity.agent_id || command.tenant != identity.tenant {
+        Err(ShellRefusal::Mismatch)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The agent's own time rules, so a forged order cannot pin an entry: positive lifetime, at most `MAX_LIFETIME_SECONDS`, not issued in the future, not expired.
+pub fn check_window(command: &Command, now: u64) -> Result<(), ShellRefusal> {
+    let lifetime = command
+        .expires_at
+        .checked_sub(command.issued_at)
+        .filter(|seconds| (1..=MAX_LIFETIME_SECONDS).contains(seconds));
+    let issued = Some(command.issued_at).filter(|issued_at| *issued_at <= now.saturating_add(CLOCK_SKEW_SECONDS));
+    if lifetime.zip(issued).is_none() {
+        Err(ShellRefusal::Lifetime)
+    } else if now > command.expires_at.saturating_add(CLOCK_SKEW_SECONDS) {
+        Err(ShellRefusal::Expired)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// Adds one session to the gate unless it was already seen; the seen set and the gate are updated under the seen lock.
+pub fn add_session(gateway: &Gateway, identity: &Identity, session_id: &str, start_deadline: u64, max_seconds: u64) -> Result<(), GateError> {
+    let now = (gateway.shell_gate.clock)();
+    let key = (identity.clone(), session_id.to_owned());
+    let mut seen = lock_seen(gateway);
+    seen.retain(|_key, deadline| *deadline >= now);
+    let of_tenant = seen.keys().filter(|(owner, _session)| owner.tenant == identity.tenant).count();
+    if seen.contains_key(&key) {
+        Err(GateError::Duplicate)
+    } else if seen.len() >= MAX_SEEN_SESSIONS {
+        Err(GateError::Full)
+    } else if of_tenant >= MAX_SEEN_SESSIONS_PER_TENANT {
+        Err(GateError::TenantFull)
+    } else {
+        gate_add(
+            &gateway.shell_gate,
+            &identity.tenant,
+            &identity.agent_id,
+            session_id,
+            start_deadline,
+            max_seconds,
+        )?;
+        seen.insert(key, start_deadline);
+        Ok(())
+    }
+}
+
+
+/// The counter of one refusal.
+pub fn refusal_counter<'a>(refusals: &'a Refusals, refusal: &ShellRefusal) -> &'a AtomicU64 {
+    match refusal {
+        ShellRefusal::Mismatch => &refusals.shell_gate_mismatch,
+        ShellRefusal::Lifetime => &refusals.shell_gate_lifetime,
+        ShellRefusal::Expired => &refusals.shell_gate_expired,
+        ShellRefusal::Gate(GateError::Full) => &refusals.shell_gate_full,
+        ShellRefusal::Gate(GateError::Duplicate) => &refusals.shell_gate_duplicate,
+        ShellRefusal::Gate(GateError::TenantFull) => &refusals.shell_gate_tenant_full,
+        ShellRefusal::Gate(GateError::InvalidSessionId) => &refusals.shell_gate_invalid,
+    }
+}
+
+
+/// Adds the session of an `OpenShell` command under the connection's identity; any other action adds nothing.
+pub fn admit_command(gateway: &Gateway, identity: &Identity, command: &Command) -> Result<bool, ShellRefusal> {
+    match &command.action {
+        Action::OpenShell { session_id, max_seconds, .. } => {
+            check_target(identity, command)?;
+            check_window(command, (gateway.shell_gate.clock)())?;
+            let start_deadline = command.expires_at.saturating_add(CLOCK_SKEW_SECONDS);
+            let lifetime = u64::from(*max_seconds).min(u64::from(MAX_SHELL_SECONDS));
+            add_session(gateway, identity, session_id, start_deadline, lifetime)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+
+/// Called for each order the gateway relays: the gateway is an untrusted relay and the agent verifies the signature, so a bogus entry gives nobody a shell.
+pub fn gate_from_order(gateway: &Gateway, identity: &Identity, payload: &[u8]) {
+    match decode_order(payload) {
+        Ok(command) => match admit_command(gateway, identity, &command) {
+            Ok(added) => {
+                gateway.refusals.shell_gate_added.fetch_add(u64::from(added), Ordering::SeqCst);
+            }
+            Err(refusal) => {
+                refusal_counter(&gateway.refusals, &refusal).fetch_add(1, Ordering::SeqCst);
+                debug!(%refusal, "shell order added nothing to the gate");
+            }
+        },
+        Err(_error) => {
+            gateway.refusals.shell_gate_invalid.fetch_add(1, Ordering::SeqCst);
+            debug!("order not decodable, nothing added to the shell gate");
+        }
+    }
+}

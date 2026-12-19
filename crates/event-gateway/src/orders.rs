@@ -2,6 +2,7 @@ use crate::error::GatewayError;
 use crate::model::{Gateway, OrderCursor, Refusals};
 use crate::publish::{admit, check_identity, count_refusal};
 use crate::session::{session_for, settings_of};
+use crate::shell_gate::gate_from_order;
 use crate::types::OrderStep;
 use agent_channel::commands::MAX_ENVELOPE_FILE_BYTES;
 use agent_channel::model::{Identity, MAX_SUBSCRIBE_ENVELOPES};
@@ -101,6 +102,9 @@ pub fn accept_order(cursor: OrderCursor, message: StreamMessage) -> OrderStep {
     match message.sequence.checked_add(1) {
         Some(next) => {
             let relayed = within_limit(&cursor.gateway.refusals, message.payload.len()).then(|| message.payload.to_vec());
+            relayed
+                .iter()
+                .for_each(|payload| gate_from_order(&cursor.gateway, &cursor.identity, payload));
             cursor
                 .gateway
                 .refusals
@@ -146,6 +150,7 @@ pub fn order_stream(gateway: Arc<Gateway>, identity: &Identity) -> CommandStream
         Ok(()) => {
             let cursor = OrderCursor {
                 subject: order_subject(&identity.tenant, &identity.agent_id),
+                identity: identity.clone(),
                 gateway,
                 next: 1,
                 gets_left: MAX_SUBSCRIBE_ENVELOPES,

@@ -1,6 +1,8 @@
 use crate::model::OrderCursor;
+use agent_channel::model::Identity;
 #[cfg(unix)]
 use rustix::io::Errno;
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -25,3 +27,7 @@ pub type OrderStep = Option<(Option<Vec<u8>>, OrderCursor)>;
 /// Opens a digest name below the judged package directory; production passes `open_digest`, a test a double.
 #[cfg(unix)]
 pub type OpenAtFn = fn(&OwnedFd, &str) -> Result<OwnedFd, Errno>;
+
+
+/// The shell sessions the gateway added to its gate, with their start deadline, kept after the agent took them so a replayed order adds nothing.
+pub type SeenSessions = HashMap<(Identity, String), u64>;
