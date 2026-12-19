@@ -1,0 +1,15 @@
+name: ostyr-forward-auth
+version: 0.0.0
+listen: 0.0.0.0:8445
+settings:
+  tls_certificate: /run/secrets/forward_auth_tls_cert
+  tls_key: /run/secrets/forward_auth_tls_key
+  accounts_store: /var/lib/ostyr-forward-auth/accounts.json
+  audit_log: /var/lib/ostyr-forward-auth/audit.log
+  key_file: /run/secrets/forward_auth_store_key
+  compromised_list: /etc/ostyr-forward-auth/compromised.txt
+  trusted_forwarders: 172.29.63.10
+  rate_max_requests: 6000
+  rate_window_seconds: 60
+  max_connections_per_source: 1024
+  header_read_timeout_seconds: 150
