@@ -126,6 +126,36 @@ Upgrading ClickHouse columns: `chschema` runs on every start and adds the `event
 
 `hunt` (`ostyr-hunt`, uid 65521) runs the two ClickHouse hunt packs of `config/hunt-packs/` (rare parent-child process pairs, beaconing) for tenant `default` every 60 s tick as the read-only ClickHouse user `events`, stores findings and low alerts in PostgreSQL (`GET /hunts/findings`), and `oncall` (`ostyr-oncall`, uid 65520) turns the alerts into on-call alerts (`GET /oncall/alerts`); no paging provider is configured, so nobody is paged. Both wait for PostgreSQL (hunt also for ClickHouse and `chschema`), hold only the CA and their own password copies, and have a `stop_grace_period` sized on their bounds (95 s and 40 s).
 
+**Metric alert rules** (R01D, tenant `default`). `config/metric-alerts-rules.yaml` ships three fleet-wide rules: `host.cpu.high`, `fleet.disk.root.low` (free bytes of the mount `/` under 5 GiB, clear at 8 GiB, for 300 s) and `fleet.memory.low` (available memory under 256 MiB, clear at 384 MiB, for 300 s). A rule without a `host.id` selector reads every host at once (the lowest value of the fleet for a `below` rule) and its alert does not name the host. Per-host rules are not shipped: an Absence rule on a series with no point fires at once, so a rule for a host that does not exist would alert on every fresh install. To watch one server, append the block below to `rules:` with its agent id in place of `pc01` (the agent id is the `host.id` label, see `GET /metrics/series`); thresholds are absolute bytes, so set them per server. The agent reports every 60 s by default and an Absence rule fires after three intervals, so `interval: 60` raises `host.down` after 180 s (an agent with another `metrics.interval_seconds` needs the same `interval`). Always add the `host.down` rule together with the disk and memory rules of the same host: a mistyped `host.id`, or a mount the agent does not survey, gives a series that never has a point, and only `host.down` then fires (a disk or memory rule on such a series stays silent). There is no maintenance window for metric rules (the windows are not wired into rounds): to silence a host, remove its rules from the file, which reloads live. The file holds at most 1000 rules, so ten servers of three rules fit easily. The runbook field is a path in this repository, never an invented link.
+
+```yaml
+  - id: host.down.pc01
+    metric: system.uptime
+    selector: {host.id: pc01}
+    condition: {kind: absence, interval: 60}
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+  - id: host.disk.low.pc01
+    metric: system.filesystem.free
+    selector: {host.id: pc01, mountpoint: /}
+    condition: {kind: threshold, direction: below, threshold: 5368709120, clear: 8589934592}
+    for: 300
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+  - id: host.memory.low.pc01
+    metric: system.memory.available
+    selector: {host.id: pc01}
+    condition: {kind: threshold, direction: below, threshold: 268435456, clear: 402653184}
+    for: 300
+    close_after: 300
+    severity: medium
+    runbook: deploy/compose/README.md
+```
+
+There is no disk forecast rule: a `Forecast` projects a growing series towards its capacity, and the agent reports free bytes, which shrink (a disk already full never reaches the limit as `free`), so a plain threshold is used.
+
 **Metrics series** (R01C, tenant `default`). The platform serves `GET /metrics/series` (module `metrics`, permission `metrics.read`) and the Web UI `/hosts` reads it, through the ClickHouse user `metricsread` (SELECT on `metric_samples` and the three rollup tables only, row policy `tenant = 'default'`, `readonly` profile) named by `config/metrics-fetch.yaml`; its password `secrets/clickhouse_metricsread_password` is owned by the platform uid, mode 0400, and mounted in `platform` only. An install made before this change must delete `secrets/clickhouse_users` and rerun `init.sh` (the file gains the user `metricsread`), then recreate `clickhouse` and `platform`.
 
 **SLA reports** (`sla`, V5C5A1, tenant `default`). `sla` (`ostyr-sla-report`, uid 61179) writes one monthly report of `platform-health` and `relay-tcp` (`config/sla-reports.yaml`) from the synthetic samples, read as the ClickHouse user `slametrics` (SELECT on the four metric tables for the platform tenant only), and stores it for `GET /sla/reports` (permission `metrics.read`; `503 store` until the service has migrated). On a fresh install the last elapsed month is reported once as unknown if the prober has no samples for it. An install made before this change must delete `secrets/clickhouse_users` and rerun `init.sh` (the file gains the user `slametrics`).

@@ -509,11 +509,11 @@ services:
     tmpfs:
       - /run/ostyr-heartbeat:uid=65527,gid=65527,mode=0700,size=64k
     healthcheck:
-      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metricalerts", "395"]
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metricalerts", "545"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 263950s
+      start_period: 264100s
   detection:
     image: ostyr-platform:local
     pull_policy: never
