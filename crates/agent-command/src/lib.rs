@@ -9,6 +9,7 @@ pub mod keys;
 pub mod lookalike;
 pub mod model;
 pub mod release;
+pub mod shell_claim;
 pub mod sign;
 pub mod store;
 pub mod types;
