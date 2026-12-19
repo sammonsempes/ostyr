@@ -1,0 +1,184 @@
+use crate::types::{Recorded, TestResult};
+use core_audit::error::AuditError;
+use core_audit::log::{append, genesis_log};
+use core_audit::model::NewEntry;
+use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
+use core_config::types::SharedAuditFn;
+use forward_auth::keyfile::{keys_loader, keys_state, load_session_keys, open_keys_engine, read_session_key};
+use forward_auth::types::{KeyFile, KeyFiles};
+use secrecy::ExposeSecret;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+
+const KEY_LEN: usize = 32;
+
+
+const SHORT_KEY: usize = 31;
+
+
+const TINY_KEY: usize = 3;
+
+
+const PAIR: usize = 2;
+
+
+const FIRST_FILL: u8 = 1;
+
+
+const SECOND_FILL: u8 = 2;
+
+
+const THIRD_FILL: u8 = 3;
+
+
+const FOURTH_FILL: u8 = 4;
+
+
+const FIFTH_FILL: u8 = 5;
+
+
+const OWNER_ONLY: u32 = 0o600;
+
+
+const GROUP_READABLE: u32 = 0o640;
+
+
+fn write_key(dir: &Path, name: &str, byte: u8, length: usize) -> Result<std::path::PathBuf, io::Error> {
+    let path = dir.join(name);
+    fs::write(&path, vec![byte; length])?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_ONLY))?;
+    Ok(path)
+}
+
+
+fn file(id: &str, path: &Path) -> KeyFile {
+    KeyFile {
+        id: id.to_owned(),
+        path: path.to_path_buf(),
+    }
+}
+
+
+fn context() -> ReloadContext {
+    ReloadContext {
+        actor_id: "forward-auth".to_owned(),
+        tenant: "none".to_owned(),
+        module: "forward-auth".to_owned(),
+        target: "keys".to_owned(),
+        origin: "keys-reload".to_owned(),
+    }
+}
+
+
+fn recording_audit() -> (Box<SharedAuditFn>, Recorded) {
+    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&recorded);
+    let log = genesis_log(io::sink());
+    let audit = move |entry: NewEntry| {
+        sink.lock().map_err(|_| AuditError::LogPoisoned)?.push(entry.clone());
+        append(&log, entry)
+    };
+    (Box::new(audit), recorded)
+}
+
+
+fn refusal(files: &KeyFiles) -> Result<String, io::Error> {
+    load_session_keys(files)
+        .err()
+        .map(|error| error.to_string())
+        .ok_or_else(|| io::Error::other("accepted"))
+}
+
+
+#[test]
+fn two_key_files_are_read_through_the_trusted_path() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let current = write_key(dir.path(), "cur.key", FIRST_FILL, KEY_LEN)?;
+    let previous = write_key(dir.path(), "old.key", SECOND_FILL, KEY_LEN)?;
+    let files = KeyFiles {
+        current: file("cur", &current),
+        previous: Some(file("old", &previous)),
+    };
+    let keys = load_session_keys(&files)?;
+    assert_eq!(keys.current.id, "cur");
+    assert_eq!(keys.current.key.expose_secret(), &[FIRST_FILL; KEY_LEN]);
+    assert_eq!(keys.previous.map(|key| key.id), Some("old".to_owned()));
+    let alone = KeyFiles {
+        current: files.current.clone(),
+        previous: None,
+    };
+    assert!(load_session_keys(&alone)?.previous.is_none());
+    assert_eq!(read_session_key(&files.current)?.id, "cur");
+    assert!(keys_loader(files)().is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_key_file_is_refused_with_fixed_text() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let good = write_key(dir.path(), "cur.key", FIRST_FILL, KEY_LEN)?;
+    let same = write_key(dir.path(), "same.key", FIRST_FILL, KEY_LEN)?;
+    let short = write_key(dir.path(), "short.key", THIRD_FILL, SHORT_KEY)?;
+    let readable = write_key(dir.path(), "group.key", FOURTH_FILL, KEY_LEN)?;
+    fs::set_permissions(&readable, fs::Permissions::from_mode(GROUP_READABLE))?;
+    let link = dir.path().join("link.key");
+    symlink(&good, &link)?;
+    let only = |id: &str, path: &Path| KeyFiles {
+        current: file(id, path),
+        previous: None,
+    };
+    assert!(refusal(&only("cur", &short))?.contains("not exactly 32 bytes"));
+    assert!(refusal(&only("cur", &readable))?.contains("key file is refused"));
+    assert!(refusal(&only("cur", &link))?.contains("key file is refused"));
+    assert!(refusal(&only("cur", &dir.path().join("absent.key")))?.contains("key file is refused"));
+    let reused = KeyFiles {
+        current: file("cur", &good),
+        previous: Some(file("old", &same)),
+    };
+    assert!(refusal(&reused)?.contains("duplicate_key"));
+    let bad_previous = KeyFiles {
+        current: file("cur", &good),
+        previous: Some(file("old", &readable)),
+    };
+    assert!(refusal(&bad_previous)?.contains("key file is refused"));
+    assert!(!refusal(&only("cur", &link))?.contains(dir.path().to_string_lossy().as_ref()));
+    Ok(())
+}
+
+
+#[test]
+fn the_engine_needs_a_good_first_file_keeps_old_keys_and_shows_labels_only() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let current = write_key(dir.path(), "cur.key", FIRST_FILL, KEY_LEN)?;
+    let previous = write_key(dir.path(), "old.key", SECOND_FILL, KEY_LEN)?;
+    let files = KeyFiles {
+        current: file("cur", &current),
+        previous: Some(file("old", &previous)),
+    };
+    let broken = write_key(dir.path(), "broken.key", FIFTH_FILL, TINY_KEY)?;
+    let first_bad = KeyFiles {
+        current: file("cur", &broken),
+        previous: None,
+    };
+    assert!(open_keys_engine(first_bad, recording_audit().0, context()).is_err());
+    let (audit, recorded) = recording_audit();
+    let engine = open_keys_engine(files, audit, context())?;
+    let state = keys_state(&current_config(&engine));
+    assert_eq!(state.get("session-key.current").map(String::as_str), Some("id=cur"));
+    assert_eq!(state.get("session-key.previous").map(String::as_str), Some("id=old"));
+    assert_eq!(state.len(), PAIR);
+    assert_eq!(reload(&engine), ReloadOutcome::Unchanged);
+    fs::set_permissions(&previous, fs::Permissions::from_mode(GROUP_READABLE))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(current_config(&engine).current.id, "cur");
+    assert!(current_config(&engine).previous.is_some());
+    let entries = recorded.lock().map_err(|_| io::Error::other("poisoned"))?;
+    assert_eq!(entries.len(), 1);
+    assert!(!format!("{entries:?}").contains(dir.path().to_string_lossy().as_ref()));
+    Ok(())
+}

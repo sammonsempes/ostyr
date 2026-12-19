@@ -2839,11 +2839,17 @@ dependencies = [
 name = "forward-auth"
 version = "0.0.0"
 dependencies = [
+ "chacha20poly1305 0.10.1",
  "core-audit",
+ "core-auth",
  "core-config",
+ "data-encoding",
+ "getrandom 0.4.3",
  "percent-encoding",
+ "secrecy",
  "serde",
  "serde-saphyr",
+ "serde_json",
  "serde_path_to_error",
  "tempfile",
  "waf",
