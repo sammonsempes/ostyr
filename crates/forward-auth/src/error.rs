@@ -4,6 +4,9 @@ use crate::limits::{MAX_GROUPS, MAX_HOSTS, MAX_PATHS};
 pub const RIGHTS_FILE: &str = "forward-auth-rights";
 
 
+pub const KEYS_FILE: &str = "forward-auth-keys";
+
+
 pub const SERVICES_KEY: &str = "services";
 
 
