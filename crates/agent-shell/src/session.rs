@@ -27,7 +27,7 @@ use tonic::transport::Channel;
 
 /// The production `AttachFn`: the real `attach_shell` over the channel the session dialled.
 pub fn attach_fn() -> Box<AttachFn> {
-    Box::new(|channel, session_id, reader, writer| Box::pin(async move { attach_shell(channel, &session_id, reader, writer).await }))
+    Box::new(|channel, session_id, reader, writer, resize| Box::pin(async move { attach_shell(channel, &session_id, reader, writer, resize).await }))
 }
 
 
@@ -97,13 +97,18 @@ pub async fn flush_after_exit(attach: &mut crate::types::AttachFuture) -> EndRea
 
 /// Runs the shell until the first end; every limit runs on tokio time from the PTY start and is never extended.
 pub async fn drive(order: &VerifiedOpenShell, channel: Channel, pty: PtyHandle, env: &ShellEnv<'_>) -> EndReason {
-    let PtyHandle { output, input, mut exit } = pty;
+    let PtyHandle {
+        output,
+        input,
+        resize,
+        mut exit,
+    } = pty;
     let max_deadline = Instant::now() + Duration::from_secs(u64::from(max_seconds_of(order)));
     let idle = Duration::from_secs(u64::from(idle_seconds_of(order)));
     let banner: io::Result<Vec<u8>> = Ok(shell_banner(order, &env.agent_id));
     let reader: ShellReader = Box::pin(stream::once(ready(banner)).chain(output));
     let (writer, chunks) = input_pipe();
-    let mut attach = (env.attach)(channel, session_id_of(order).to_owned(), reader, writer);
+    let mut attach = (env.attach)(channel, session_id_of(order).to_owned(), reader, writer, resize);
     tokio::select! {
         biased;
         () = sleep_until(max_deadline) => EndReason::MaxSeconds,

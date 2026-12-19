@@ -1,15 +1,20 @@
 use crate::cgroup::{host_in, tree};
 use crate::support::{default_order, private_tempdir};
 use crate::types::TestResult;
+use agent_channel::shell_client::forward_resize;
 use agent_shell::account::ShellAccount;
 use agent_shell::model::PtyHandle;
 use agent_shell::spawn::{
-    join_args, missing_program, pump_output, read_chunk, shell_args, shell_environment, spawn_fn, spawn_pty, spawn_shell, write_input, ShellPrograms,
-    BASH_PATH, JOIN_SCRIPT, OUTPUT_CHUNK_BYTES, SETPRIV_PATH, SHELL_PROGRAMS,
+    apply_size, join_args, missing_program, pump_output, read_chunk, serve_resizes, shell_args, shell_environment, spawn_fn, spawn_pty, spawn_shell,
+    write_input, ShellPrograms, BASH_PATH, JOIN_SCRIPT, OUTPUT_CHUNK_BYTES, SETPRIV_PATH, SHELL_PROGRAMS,
 };
 use futures_util::StreamExt;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 
@@ -78,7 +83,7 @@ impl Write for Failing {
 
 
 async fn transcript(handle: PtyHandle) -> Vec<u8> {
-    let PtyHandle { output, input, exit } = handle;
+    let PtyHandle { output, input, exit, .. } = handle;
     drop(input);
     exit.await;
     output
@@ -352,5 +357,133 @@ fn a_host_without_cgroup_v2_refuses_the_shell_by_name() -> TestResult {
     };
     let refused = spawn_shell(&account, "session-1", &SHELL_PROGRAMS, &absent).err().ok_or("spawned")?;
     assert!(refused.to_string().contains("cgroup"), "{refused}");
+    Ok(())
+}
+
+
+const WAIT_RESIZED: &str =
+    "i=0; while [ $i -lt 400 ] && [ \"$(stty size)\" != \"43 132\" ]; do sleep 0.05; i=$((i+1)); done; echo size-$(stty size)-end";
+
+
+const SIZE_ARGS_PREFIX: &str = "-c";
+
+
+const PTY_PATH: [(&str, &str); 1] = [("PATH", "/usr/bin:/bin")];
+
+
+const HANG_GUARD_SECONDS: u64 = 120;
+
+
+const WIDE: u16 = 132;
+
+
+const TALL: u16 = 43;
+
+
+const FLOOD: u16 = 50;
+
+
+fn path_environment() -> Vec<(String, String)> {
+    PTY_PATH.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+}
+
+
+async fn size_seen_by(handle: PtyHandle) -> Result<String, Box<dyn std::error::Error>> {
+    let seen = tokio::time::timeout(Duration::from_secs(HANG_GUARD_SECONDS), transcript(handle)).await?;
+    Ok(String::from_utf8(seen)?)
+}
+
+
+#[tokio::test]
+async fn a_resize_reaches_the_pty_of_its_own_session_only() -> TestResult {
+    let directory = private_tempdir()?;
+    let resized = spawn_pty(SHELL, &texts(&[SIZE_ARGS_PREFIX, WAIT_RESIZED]), &path_environment(), directory.path())?;
+    let untouched = spawn_pty(
+        SHELL,
+        &texts(&[SIZE_ARGS_PREFIX, "echo size-$(stty size)-end"]),
+        &path_environment(),
+        directory.path(),
+    )?;
+    forward_resize(&resized.resize, WIDE, TALL);
+    let output = size_seen_by(resized).await?;
+    assert!(output.contains("size-43 132-end"), "{output}");
+    let other = size_seen_by(untouched).await?;
+    assert!(other.contains("size-24 80-end"), "{other}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_flood_of_resizes_followed_by_one_size_ends_on_that_size() -> TestResult {
+    let directory = private_tempdir()?;
+    let handle = spawn_pty(SHELL, &texts(&[SIZE_ARGS_PREFIX, WAIT_RESIZED]), &path_environment(), directory.path())?;
+    (1..=FLOOD).for_each(|turn| forward_resize(&handle.resize, turn, turn));
+    forward_resize(&handle.resize, WIDE, TALL);
+    let output = size_seen_by(handle).await?;
+    assert!(output.contains("size-43 132-end"), "{output}");
+    Ok(())
+}
+
+
+#[test]
+fn only_the_latest_size_is_applied_per_wake_and_a_pause_follows_each() -> TestResult {
+    let (wake, wakes) = sync_channel(1);
+    let latest = Mutex::new(None);
+    let mut applied = Vec::new();
+    *latest.lock().map_err(|_poisoned| "poisoned")? = Some((1, 1));
+    wake.send(())?;
+    drop(wake);
+    serve_resizes(&wakes, &latest, &mut |size| applied.push(size), &mut |_window| {});
+    assert_eq!(applied, vec![(1, 1)]);
+    assert_eq!(*latest.lock().map_err(|_poisoned| "poisoned")?, None);
+    Ok(())
+}
+
+
+#[test]
+fn each_applied_size_is_followed_by_one_tenth_of_a_second() -> TestResult {
+    let (wake, wakes) = sync_channel(1);
+    let latest = Mutex::new(Some((1, 1)));
+    wake.send(())?;
+    drop(wake);
+    let mut windows = Vec::new();
+    serve_resizes(&wakes, &latest, &mut |_size| {}, &mut |window| windows.push(window));
+    assert_eq!(windows, vec![Duration::from_millis(PAUSE_MILLIS)]);
+    Ok(())
+}
+
+
+const PAUSE_MILLIS: u64 = 100;
+
+
+#[test]
+fn a_wake_with_an_empty_slot_applies_nothing_and_a_gone_sender_ends_the_loop() -> TestResult {
+    let (wake, wakes) = sync_channel(1);
+    let latest = Mutex::new(None);
+    let mut applied = Vec::new();
+    wake.send(())?;
+    drop(wake);
+    serve_resizes(&wakes, &latest, &mut |size| applied.push(size), &mut |_window| {});
+    assert!(applied.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_resize_that_fails_is_counted_and_never_raised() -> TestResult {
+    let failures = AtomicU64::new(0);
+    let mut seen = Vec::new();
+    apply_size(
+        &mut |size| {
+            seen.push((size.cols, size.rows));
+            Err(io::Error::other("the pty is gone"))
+        },
+        &failures,
+        (WIDE, TALL),
+    );
+    assert_eq!(seen, vec![(WIDE, TALL)]);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+    apply_size(&mut |_size| Ok(()), &failures, (1, 1));
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
     Ok(())
 }

@@ -81,8 +81,11 @@ async fn the_banner_and_the_data_cross_the_real_attach_both_ways() -> TestResult
         assert_eq!(next_event(&mut platform).await?, ShellSinkEvent::Output(banner));
         feed.send(Ok(b"hello".to_vec())).await?;
         assert_eq!(next_event(&mut platform).await?, ShellSinkEvent::Output(b"hello".to_vec()));
+        input.send(ShellInput::Resize { cols: WIDE, rows: TALL }).await?;
         input.send(ShellInput::Data(b"ls\n".to_vec())).await?;
         assert_eq!(pty.typed.recv().await, Some(b"ls\n".to_vec()));
+        assert_eq!(crate::support::latest_size(&pty.latest), Some((WIDE_CELLS, TALL_CELLS)));
+        pty.wakes.try_recv()?;
         drop(feed);
         assert_eq!(
             next_event(&mut platform).await?,
@@ -164,3 +167,15 @@ async fn idle_seconds_ends_a_real_attach_while_the_shell_floods_output() -> Test
     assert_eq!(outcome?.reason, EndReason::Idle);
     Ok(())
 }
+
+
+const WIDE: u32 = 132;
+
+
+const TALL: u32 = 43;
+
+
+const WIDE_CELLS: u16 = 132;
+
+
+const TALL_CELLS: u16 = 43;

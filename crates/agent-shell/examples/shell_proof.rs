@@ -54,7 +54,7 @@ mod proof {
 
 
     async fn transcript(handle: PtyHandle) -> Result<(bool, Vec<u8>), Box<dyn Error>> {
-        let PtyHandle { output, input, exit } = handle;
+        let PtyHandle { output, input, exit, .. } = handle;
         let exited = tokio::time::timeout(Duration::from_secs(EXIT_WAIT_SECONDS), exit).await;
         drop(input);
         let chunks = output

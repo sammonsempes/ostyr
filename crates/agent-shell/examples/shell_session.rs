@@ -7,6 +7,7 @@ mod rig;
 
 use agent_channel::model::{ShellInput, ShellSinkEvent};
 use agent_channel::proto::ShellCloseReason;
+use agent_channel::shell_client::detached_resize;
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
 use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell};
 use agent_shell::session::{attach_fn, run_shell_session};
@@ -40,6 +41,34 @@ const FLOOD_STEP_MILLIS: u64 = 100;
 
 
 const LIFETIME: u64 = 300;
+
+
+#[cfg(target_os = "linux")]
+const RESIZE_FLOOD: u32 = 1_000;
+
+
+#[cfg(target_os = "linux")]
+const FLOOD_BASE: u32 = 1;
+
+
+#[cfg(target_os = "linux")]
+const FINAL_COLUMNS: u32 = 132;
+
+
+#[cfg(target_os = "linux")]
+const FINAL_ROWS: u32 = 43;
+
+
+#[cfg(target_os = "linux")]
+const SETTLE_MILLIS: u64 = 500;
+
+
+#[cfg(target_os = "linux")]
+const MAX_EVENTS: u32 = 40;
+
+
+#[cfg(target_os = "linux")]
+const EVENT_GUARD_SECONDS: u64 = 5;
 
 
 #[cfg(unix)]
@@ -84,6 +113,7 @@ fn fake_pty() -> (PtyHandle, Fake) {
     let handle = PtyHandle {
         output: Box::pin(ReceiverStream::new(output)),
         input,
+        resize: detached_resize(),
         exit: Box::pin(async move {
             if exited.await.is_err() {
                 std::future::pending::<()>().await;
@@ -225,6 +255,61 @@ async fn idle_with_output_flood(out: &mut impl Write) -> Result<(), Box<dyn Erro
 }
 
 
+#[cfg(target_os = "linux")]
+async fn real_resize(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    let mut platform = start_platform().await?;
+    approve(&platform, SESSION)?;
+    let home = tempfile::tempdir()?;
+    let environment = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "xterm".to_owned())];
+    let handle = agent_shell::spawn::spawn_pty("/bin/sh", &[], &environment, home.path())?;
+    let dropped = std::sync::Arc::clone(&handle.resize.dropped);
+    let input = platform.input.clone();
+    let session = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT));
+    let driver = async {
+        input.send(ShellInput::Data(b"stty size\n".to_vec())).await?;
+        for turn in 0..RESIZE_FLOOD {
+            input
+                .send(ShellInput::Resize {
+                    cols: FLOOD_BASE + turn,
+                    rows: FLOOD_BASE + turn,
+                })
+                .await?;
+        }
+        input
+            .send(ShellInput::Resize {
+                cols: FINAL_COLUMNS,
+                rows: FINAL_ROWS,
+            })
+            .await?;
+        sleep(Duration::from_millis(SETTLE_MILLIS)).await;
+        input.send(ShellInput::Data(b"stty size\n".to_vec())).await?;
+        let mut seen = String::new();
+        let wanted = format!("{FINAL_ROWS} {FINAL_COLUMNS}");
+        let mut events = 0;
+        while !seen.contains(&wanted) && events < MAX_EVENTS {
+            if let Ok(Some(ShellSinkEvent::Output(bytes))) =
+                tokio::time::timeout(Duration::from_secs(EVENT_GUARD_SECONDS), platform.events.recv()).await
+            {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            events += 1;
+        }
+        writeln!(out, "terminal output after the resize flood: {seen:?}")?;
+        input.send(ShellInput::Close(ShellCloseReason::UserClose)).await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (outcome, driven) = tokio::join!(session, driver);
+    driven?;
+    writeln!(
+        out,
+        "real resize: {:?}, resize_dropped={}",
+        outcome?.reason,
+        dropped.load(std::sync::atomic::Ordering::Relaxed)
+    )?;
+    Ok(())
+}
+
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut out = io::stdout();
@@ -233,5 +318,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     refused_attach(&mut out).await?;
     max_seconds(&mut out).await?;
     idle_with_output_flood(&mut out).await?;
+    #[cfg(target_os = "linux")]
+    real_resize(&mut out).await?;
     Ok(())
 }

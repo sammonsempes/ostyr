@@ -1,7 +1,7 @@
 use crate::error::ShellError;
 use crate::model::{PtyHandle, SessionHooks, VerifiedOpenShell};
 use agent_channel::error::ChannelError;
-use agent_channel::model::ShellClientEnd;
+use agent_channel::model::{ResizeHook, ShellClientEnd};
 pub use agent_channel::types::DialFn;
 use agent_channel::types::{ShellReader, ShellWriter};
 use bytes::Bytes;
@@ -47,8 +47,8 @@ pub type InputChunks = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 pub type AttachFuture = Pin<Box<dyn Future<Output = Result<ShellClientEnd, ChannelError>> + Send>>;
 
 
-/// Attaches the shell to the platform: the channel, the session id, the shell output and the terminal input writer.
-pub type AttachFn = dyn Fn(Channel, String, ShellReader, ShellWriter) -> AttachFuture + Send + Sync;
+/// Attaches the shell to the platform: the channel, the session id, the shell output, the terminal input writer and the resize hook.
+pub type AttachFn = dyn Fn(Channel, String, ShellReader, ShellWriter, ResizeHook) -> AttachFuture + Send + Sync;
 
 
 /// True from the admission of an `OpenShell` until its session has ended and cleaned up: a second one is refused by name.

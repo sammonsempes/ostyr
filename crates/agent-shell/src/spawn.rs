@@ -1,12 +1,16 @@
 use crate::account::ShellAccount;
 use crate::cgroup::{create_session, CgroupHost};
-use crate::model::{session_id_of, PtyHandle, VerifiedOpenShell, SHELL_COLUMNS, SHELL_ROWS};
+use crate::model::{session_id_of, PtyHandle, VerifiedOpenShell, MAX_RESIZES_PER_SECOND, MILLIS_PER_SECOND, SHELL_COLUMNS, SHELL_ROWS};
 use crate::types::SpawnFn;
+use agent_channel::model::ResizeHook;
 use futures_util::FutureExt;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -163,6 +167,39 @@ pub fn write_input(writer: &mut dyn Write, input: &mut mpsc::Receiver<Vec<u8>>) 
 }
 
 
+/// Applies one size through `resize`; a failure (the PTY is gone) is counted and logged, never raised.
+pub fn apply_size(resize: &mut dyn FnMut(PtySize) -> std::io::Result<()>, failures: &AtomicU64, size: (u16, u16)) {
+    let (cols, rows) = size;
+    let resized = resize(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+    if let Err(error) = resized {
+        let counted = failures.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(%error, cols, rows, counted, "shell terminal resize failed");
+    }
+}
+
+
+/// Takes the latest size out of the slot, leaving it empty.
+pub fn take_latest(latest: &Mutex<Option<(u16, u16)>>) -> Option<(u16, u16)> {
+    latest.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+
+/// Applies the latest size at each wake, then waits one window (1000 / `MAX_RESIZES_PER_SECOND` ms) before the next; ends when every wake sender is gone.
+pub fn serve_resizes(wake: &Receiver<()>, latest: &Mutex<Option<(u16, u16)>>, apply: &mut dyn FnMut((u16, u16)), pause: &mut dyn FnMut(Duration)) {
+    std::iter::from_fn(|| wake.recv().ok()).for_each(|()| {
+        take_latest(latest).into_iter().for_each(|size| {
+            apply(size);
+            pause(Duration::from_millis(u64::from(MILLIS_PER_SECOND / MAX_RESIZES_PER_SECOND)));
+        });
+    });
+}
+
+
 /// Starts the program on a new PTY with the given arguments, a cleared environment and working directory; one reader thread, one writer thread, one waiter thread.
 pub fn spawn_pty(program: &str, args: &[String], environment: &[(String, String)], directory: &Path) -> std::io::Result<PtyHandle> {
     let pair = native_pty_system()
@@ -180,14 +217,26 @@ pub fn spawn_pty(program: &str, args: &[String], environment: &[(String, String)
     command.cwd(directory);
     let mut child = pair.slave.spawn_command(command).map_err(std::io::Error::other)?;
     drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(std::io::Error::other)?;
-    let mut writer = pair.master.take_writer().map_err(std::io::Error::other)?;
+    let master = pair.master;
+    let mut reader = master.try_clone_reader().map_err(std::io::Error::other)?;
+    let mut writer = master.take_writer().map_err(std::io::Error::other)?;
     let (output_sender, output) = mpsc::channel(OUTPUT_CHUNKS);
     let (input, mut input_receiver) = mpsc::channel(INPUT_CHUNKS);
     let (exit_sender, exit_receiver) = oneshot::channel::<()>();
     std::thread::spawn(move || {
         pump_output(&mut reader, &output_sender);
-        drop(pair.master);
+    });
+    let (wake, wakes) = sync_channel(1);
+    let latest = Arc::new(Mutex::new(None));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (owned_latest, failures) = (Arc::clone(&latest), Arc::clone(&dropped));
+    std::thread::spawn(move || {
+        serve_resizes(
+            &wakes,
+            &owned_latest,
+            &mut |size| apply_size(&mut |pty_size| master.resize(pty_size).map_err(std::io::Error::other), &failures, size),
+            &mut std::thread::sleep,
+        );
     });
     std::thread::spawn(move || {
         let ended = write_input(&mut writer, &mut input_receiver);
@@ -201,6 +250,7 @@ pub fn spawn_pty(program: &str, args: &[String], environment: &[(String, String)
     Ok(PtyHandle {
         output: Box::pin(ReceiverStream::new(output)),
         input,
+        resize: ResizeHook { latest, wake, dropped },
         exit: Box::pin(exit_receiver.map(|_closed| ())),
     })
 }

@@ -1,6 +1,7 @@
 use crate::types::{Calls, Handover};
 use agent_channel::error::ChannelError;
-use agent_channel::model::ShellClientEnd;
+use agent_channel::model::{ResizeHook, ShellClientEnd};
+use agent_channel::shell_client::forward_resize;
 use agent_channel::types::{ShellReader, ShellWriter};
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
 use agent_shell::model::{PtyHandle, ShellEnv, VerifiedOpenShell};
@@ -123,6 +124,8 @@ pub struct Pty {
     pub feed: mpsc::Sender<io::Result<Vec<u8>>>,
     pub typed: mpsc::Receiver<Vec<u8>>,
     pub exit: oneshot::Sender<()>,
+    pub latest: Arc<Mutex<Option<(u16, u16)>>>,
+    pub wakes: std::sync::mpsc::Receiver<()>,
 }
 
 
@@ -130,10 +133,17 @@ pub fn fake_pty() -> Pty {
     let (feed, output) = mpsc::channel(FEED_DEPTH);
     let (input, typed) = mpsc::channel(FEED_DEPTH);
     let (exit, exited) = oneshot::channel();
+    let (wake, wakes) = std::sync::mpsc::sync_channel(1);
+    let latest = Arc::new(Mutex::new(None));
     Pty {
         handle: PtyHandle {
             output: Box::pin(ReceiverStream::new(output)),
             input,
+            resize: ResizeHook {
+                latest: Arc::clone(&latest),
+                wake,
+                dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            },
             exit: Box::pin(async move {
                 if exited.await.is_err() {
                     std::future::pending::<()>().await;
@@ -143,6 +153,8 @@ pub fn fake_pty() -> Pty {
         feed,
         typed,
         exit,
+        latest,
+        wakes,
     }
 }
 
@@ -230,6 +242,7 @@ pub enum Script {
     Finish(Result<ShellClientEnd, Code>),
     DropWriterThenPend,
     Drain(Arc<Mutex<Vec<u8>>>),
+    Resize(u16, u16),
 }
 
 
@@ -241,15 +254,15 @@ pub fn hold_script() -> (Script, oneshot::Receiver<(ShellReader, ShellWriter)>) 
 
 pub fn scripted_attach(calls: &Calls, script: Script) -> Box<AttachFn> {
     let attached = Arc::clone(calls);
-    Box::new(move |_channel, _session, reader, writer| {
+    Box::new(move |_channel, _session, reader, writer, resize| {
         note(&attached, "attach");
         let behaviour = script.clone();
-        Box::pin(async move { play(behaviour, reader, writer).await })
+        Box::pin(async move { play(behaviour, reader, writer, resize).await })
     })
 }
 
 
-pub async fn play(script: Script, reader: ShellReader, writer: ShellWriter) -> Result<ShellClientEnd, ChannelError> {
+pub async fn play(script: Script, reader: ShellReader, writer: ShellWriter, resize: ResizeHook) -> Result<ShellClientEnd, ChannelError> {
     match script {
         Script::Hold(handover) => {
             let sender = handover.lock().ok().and_then(|mut held| held.take());
@@ -261,6 +274,10 @@ pub async fn play(script: Script, reader: ShellReader, writer: ShellWriter) -> R
             std::future::pending::<Result<ShellClientEnd, ChannelError>>().await
         }
         Script::Finish(Ok(end)) => Ok(end),
+        Script::Resize(cols, rows) => {
+            forward_resize(&resize, cols, rows);
+            Ok(ShellClientEnd::ServerClosed)
+        }
         Script::Finish(Err(code)) => Err(ChannelError::Status(Box::new(tonic::Status::new(code, "refused")))),
         Script::DropWriterThenPend => {
             drop(writer);
@@ -345,4 +362,9 @@ pub fn write_private(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> 
     std::fs::write(path, content)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
     Ok(())
+}
+
+
+pub fn latest_size(latest: &Mutex<Option<(u16, u16)>>) -> Option<(u16, u16)> {
+    latest.lock().ok().and_then(|slot| *slot)
 }
