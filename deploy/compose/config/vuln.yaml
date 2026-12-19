@@ -8,9 +8,15 @@ epss_file: /var/lib/ostyr-vuln-feeds/epss.csv
 round_seconds: 3600
 heartbeat_file: /run/ostyr-heartbeat/vuln
 feeds:
-  - osv_archive: /var/lib/ostyr-vuln-feeds/osv.zip
-    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  - osv_archive: /var/lib/ostyr-vuln-feeds/osv-debian.zip
+    sha256_file: /var/lib/ostyr-vuln-feeds/osv-debian.sha256
     prefix_licences:
       "": CC-BY-4.0
     allowed_licences: [CC-BY-4.0]
-    ecosystems: [Debian:12]
+    ecosystems: [Debian:11, Debian:12, Debian:13]
+  - osv_archive: /var/lib/ostyr-vuln-feeds/osv-ubuntu.zip
+    sha256_file: /var/lib/ostyr-vuln-feeds/osv-ubuntu.sha256
+    prefix_licences:
+      "": CC-BY-4.0
+    allowed_licences: [CC-BY-4.0]
+    ecosystems: ["Ubuntu:22.04:LTS", "Ubuntu:24.04:LTS", "Ubuntu:26.04:LTS"]

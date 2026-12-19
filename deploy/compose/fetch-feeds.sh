@@ -1,0 +1,308 @@
+#!/bin/bash -p
+# Usage: sudo deploy/compose/fetch-feeds.sh      (root, on the compose host; once a day by cron or a systemd timer, see README.md)
+# Fetches the OSV Debian and Ubuntu archives, the CISA KEV catalogue and the EPSS scores into feeds/, writes one pin file per archive and tells `vuln` to reload.
+# curl and gzip run as an unprivileged uid inside a staging directory it owns; root copies each result into a root-owned temporary file, hashes ITS OWN COPY and renames it.
+# An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
+# A feed that fails leaves its files and the others untouched; every feed is tried and the exit status is non-zero if one failed. A rerun with unchanged content rewrites nothing and sends no SIGHUP.
+set -euo pipefail
+PATH=/usr/bin:/bin
+source_path="${BASH_SOURCE[0]}"
+SELF="$(cd "${source_path%/*}/" && pwd -P)/${source_path##*/}"
+readonly SELF
+if [ "${OSTYR_FETCH_CLEAN:-}" != 1 ]; then
+    exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root LC_ALL=C OSTYR_FETCH_CLEAN=1 /bin/bash -p "$SELF" "$@"
+fi
+export LC_ALL=C
+umask 077
+ulimit -c 0
+
+COMPOSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly COMPOSE_DIR
+readonly FEEDS_DIR="$COMPOSE_DIR/feeds"
+readonly LOCK_DIR=/run/ostyr-fetch-feeds
+readonly LOCK_FILE=/run/ostyr-fetch-feeds/lock
+readonly STAGE_PARENT=/var/lib/ostyr-fetch-feeds
+readonly STAGE_DIR=/var/lib/ostyr-fetch-feeds/stage
+readonly OWNER_UID=0
+readonly FETCH_UID=61199
+readonly TEMP_PREFIX=.fetch-feeds.
+readonly ROOT_HOME=/root
+readonly CURL=/usr/bin/curl
+readonly SETPRIV=/usr/bin/setpriv
+readonly GZIP=/usr/bin/gzip
+readonly OPENSSL=/usr/bin/openssl
+readonly DOCKER=/usr/bin/docker
+readonly ENV_BIN=/usr/bin/env
+readonly FLOCK=/usr/bin/flock
+readonly FIXED_PATH=/usr/bin:/bin
+readonly OSV_DEBIAN_URL=https://storage.googleapis.com/osv-vulnerabilities/Debian/all.zip
+readonly OSV_UBUNTU_URL=https://storage.googleapis.com/osv-vulnerabilities/Ubuntu/all.zip
+readonly KEV_URL=https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+readonly EPSS_BASE_URL=https://epss.empiricalsecurity.com
+readonly EPSS_CURRENT_URL=https://epss.empiricalsecurity.com/epss_scores-current.csv.gz
+readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.gz$'
+readonly BROWSER_AGENT='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+readonly OSV_CAP_BYTES=2147483648
+readonly KEV_CAP_BYTES=8388608
+readonly EPSS_GZ_CAP_BYTES=33554432
+readonly EPSS_CAP_BYTES=134217728
+readonly REDIRECT_CAP_BYTES=4096
+readonly CONNECT_TIMEOUT_SECONDS=20
+readonly SPEED_LIMIT_BYTES=10240
+readonly SPEED_TIME_SECONDS=60
+readonly OSV_MAX_TIME_SECONDS=3600
+readonly SMALL_MAX_TIME_SECONDS=300
+readonly FSIZE_BLOCK_BYTES=1024
+readonly GROUP_OTHER_WRITE=$((8#022))
+readonly MD5_TOKEN_RE='^md5=([A-Za-z0-9+/]{22}==)$'
+readonly CRC_TOKEN_RE='^crc32c=[A-Za-z0-9+/]{6}==$'
+
+changed=0
+failures=0
+
+say() {
+    printf 'fetch-feeds: %s\n' "$*"
+}
+
+complain() {
+    printf 'fetch-feeds: error: %s\n' "$*" >&2
+}
+
+clean() {
+    "$ENV_BIN" -i PATH="$FIXED_PATH" HOME="$ROOT_HOME" "$@"
+}
+
+cleanup() {
+    find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
+    rm -rf --one-file-system -- "$STAGE_DIR"
+}
+
+[ "$(id -u)" -eq 0 ] || { complain "run as root"; exit 1; }
+
+check_directory() {
+    local kind owner mode
+    kind="$(stat -c '%F' -- "$1")" || return 1
+    owner="$(stat -c '%u' -- "$1")" || return 1
+    mode="$(stat -c '%a' -- "$1")" || return 1
+    [[ "$kind" == directory && "$owner" == "$OWNER_UID" ]] && (( (8#$mode & GROUP_OTHER_WRITE) == 0 ))
+}
+
+check_file() {
+    local kind owner mode
+    kind="$(stat -c '%F' -- "$1")" || return 1
+    owner="$(stat -c '%u' -- "$1")" || return 1
+    mode="$(stat -c '%a' -- "$1")" || return 1
+    [[ "$kind" == 'regular file' || "$kind" == 'regular empty file' ]] && [[ "$owner" == "$OWNER_UID" ]] && (( (8#$mode & GROUP_OTHER_WRITE) == 0 ))
+}
+
+refuse_unsafe_destination() {
+    if [[ -e "$1" || -L "$1" ]] && ! check_file "$1"; then
+        complain "$1 is a symlink, not a regular file, not owned by uid $OWNER_UID or group or other writable: nothing was changed for it"
+        return 1
+    fi
+}
+
+prepare_directories() {
+    install -d -m 0700 -o "$OWNER_UID" -g "$OWNER_UID" "$LOCK_DIR" || return 1
+    install -d -m 0711 -o "$OWNER_UID" -g "$OWNER_UID" "$STAGE_PARENT" || return 1
+    check_directory "$LOCK_DIR" && check_directory "$STAGE_PARENT" || { complain "$LOCK_DIR or $STAGE_PARENT is not a root-owned directory"; return 1; }
+    check_directory "$FEEDS_DIR" || { complain "$FEEDS_DIR must be a root-owned directory, not a symlink, not group or other writable (run init.sh)"; return 1; }
+    rm -rf --one-file-system -- "$STAGE_DIR"
+    find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
+}
+
+new_stage() {
+    rm -rf --one-file-system -- "$STAGE_DIR"
+    install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"
+}
+
+new_temp() {
+    local path
+    path="$(mktemp "$FEEDS_DIR/${TEMP_PREFIX}XXXXXX")" || return 1
+    printf '%s' "$path"
+}
+
+stage_fetch() {
+    local url="$1" cap="$2" max_time="$3" agent="${4:-}" fsize_blocks
+    fsize_blocks=$(( (cap + FSIZE_BLOCK_BYTES - 1) / FSIZE_BLOCK_BYTES + 1 ))
+    new_stage || return 1
+    local agent_arguments=()
+    [[ -z "$agent" ]] || agent_arguments=(--user-agent "$agent")
+    (
+        ulimit -S -f "$fsize_blocks"
+        cd "$STAGE_DIR"
+        exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+            "$CURL" --disable --proto =https --tlsv1.2 --max-redirs 0 --silent --show-error --max-filesize "$cap" \
+            --connect-timeout "$CONNECT_TIMEOUT_SECONDS" --speed-limit "$SPEED_LIMIT_BYTES" --speed-time "$SPEED_TIME_SECONDS" --max-time "$max_time" \
+            "${agent_arguments[@]}" --dump-header "$STAGE_DIR/headers" --output "$STAGE_DIR/body" -- "$url"
+    ) || { complain "download of $url failed"; return 1; }
+    [[ -f "$STAGE_DIR/body" && ! -L "$STAGE_DIR/body" && -f "$STAGE_DIR/headers" && ! -L "$STAGE_DIR/headers" ]] || { complain "no body or headers staged for $url"; return 1; }
+}
+
+headers_text() {
+    head -c "$REDIRECT_CAP_BYTES" <"$STAGE_DIR/headers" | tr -d '\r'
+}
+
+require_status() {
+    local text lines
+    text="$(headers_text)" || return 1
+    lines="$(grep -c '^HTTP/' <<<"$text")" || true
+    [[ "$lines" == 1 ]] && grep -qE "^HTTP/[0-9.]+ $1( |\$)" <<<"$text" || { complain "$2: the answer is not exactly one HTTP $1 status"; return 1; }
+}
+
+goog_md5() {
+    local text tokens token md5s=() md5
+    text="$(headers_text)" || return 1
+    tokens="$(sed -n -E 's/^x-goog-hash:[ ]*//Ip' <<<"$text" | tr ',' '\n' | sed -E 's/^[ ]+//; s/[ ]+$//')" || return 1
+    [[ -n "$tokens" ]] || { complain "$1: no x-goog-hash header, refusing the archive"; return 1; }
+    while IFS= read -r token; do
+        if [[ "$token" =~ $MD5_TOKEN_RE ]]; then
+            md5s+=("${BASH_REMATCH[1]}")
+        elif [[ ! "$token" =~ $CRC_TOKEN_RE ]]; then
+            complain "$1: a x-goog-hash token has an unknown form, refusing the archive"
+            return 1
+        fi
+    done <<<"$tokens"
+    [[ "${#md5s[@]}" -eq 1 ]] || { complain "$1: x-goog-hash holds ${#md5s[@]} md5 values, want exactly one, refusing the archive"; return 1; }
+    md5="${md5s[0]}"
+    printf '%s' "$md5"
+}
+
+copy_capped() {
+    local source="$1" destination="$2" cap="$3" size
+    [[ -f "$source" && ! -L "$source" ]] || return 1
+    head -c "$((cap + 1))" <"$source" >"$destination" || return 1
+    size="$(stat -c '%s' -- "$destination")" || return 1
+    (( size <= cap )) || { complain "the download is over its cap of $cap bytes: refused"; return 1; }
+}
+
+digest_of() {
+    local line
+    line="$(sha256sum -- "$1")" || return 1
+    printf '%s' "${line%% *}"
+}
+
+publish() {
+    chmod 0644 -- "$1" || return 1
+    mv -fT -- "$1" "$2"
+}
+
+fetch_osv() {
+    local name="$1" url="$2" archive="$FEEDS_DIR/$1.zip" pin="$FEEDS_DIR/$1.sha256" expected_md5 own_copy actual_md5 digest current_digest current_pin pin_temp
+    say "$name: fetching $url"
+    refuse_unsafe_destination "$archive" && refuse_unsafe_destination "$pin" || return 1
+    stage_fetch "$url" "$OSV_CAP_BYTES" "$OSV_MAX_TIME_SECONDS" || return 1
+    require_status 200 "$name" || return 1
+    expected_md5="$(goog_md5 "$name")" || return 1
+    own_copy="$(new_temp)" || return 1
+    copy_capped "$STAGE_DIR/body" "$own_copy" "$OSV_CAP_BYTES" || return 1
+    actual_md5="$("$OPENSSL" md5 -binary <"$own_copy" | base64)" || return 1
+    [[ "$actual_md5" == "$expected_md5" ]] || { complain "$name: the md5 of the download ($actual_md5) differs from x-goog-hash ($expected_md5): the old file stays"; return 1; }
+    digest="$(digest_of "$own_copy")" || return 1
+    current_digest=""
+    [[ ! -f "$archive" ]] || current_digest="$(digest_of "$archive")" || return 1
+    current_pin=""
+    [[ ! -f "$pin" ]] || current_pin="$(head -c 65 <"$pin" | tr -d '\n')" || true
+    if [[ "$digest" == "$current_digest" && "$digest" == "$current_pin" ]]; then
+        say "$name: unchanged ($digest)"
+    else
+        pin_temp="$(new_temp)" || return 1
+        printf '%s\n' "$digest" >"$pin_temp"
+        [[ "$digest" == "$current_digest" ]] || publish "$own_copy" "$archive" || return 1
+        publish "$pin_temp" "$pin" || return 1
+        changed=1
+        say "$name: written $(stat -c '%s' -- "$archive") bytes, sha256 $digest"
+    fi
+}
+
+publish_if_different() {
+    local name="$1" own_copy="$2" destination="$FEEDS_DIR/$1"
+    if [[ -f "$destination" ]] && cmp -s -- "$own_copy" "$destination"; then
+        say "$name: unchanged"
+    else
+        publish "$own_copy" "$destination" || return 1
+        changed=1
+        say "$name: written $(stat -c '%s' -- "$destination") bytes"
+    fi
+}
+
+fetch_kev() {
+    local own_copy
+    say "kev.json: fetching $KEV_URL"
+    refuse_unsafe_destination "$FEEDS_DIR/kev.json" || return 1
+    stage_fetch "$KEV_URL" "$KEV_CAP_BYTES" "$SMALL_MAX_TIME_SECONDS" "$BROWSER_AGENT" || return 1
+    require_status 200 kev.json || return 1
+    own_copy="$(new_temp)" || return 1
+    copy_capped "$STAGE_DIR/body" "$own_copy" "$KEV_CAP_BYTES" || return 1
+    publish_if_different kev.json "$own_copy"
+}
+
+epss_location() {
+    local text locations count
+    text="$(headers_text)" || return 1
+    locations="$(sed -n -E 's/^location:[ ]*//Ip' <<<"$text")" || return 1
+    count="$(grep -c . <<<"$locations")" || true
+    [[ "$count" == 1 && "$locations" =~ $EPSS_LOCATION_RE ]] || { complain "epss.csv: the redirect of $EPSS_CURRENT_URL is not one dated file name: refused"; return 1; }
+    printf '%s' "$locations"
+}
+
+gunzip_capped() {
+    local statuses
+    (
+        ulimit -S -f "$(( EPSS_CAP_BYTES / FSIZE_BLOCK_BYTES + 1 ))"
+        "$ENV_BIN" -i PATH="$FIXED_PATH" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$GZIP" -dc <"$1" | head -c "$((EPSS_CAP_BYTES + 1))" >"$2"
+        statuses=("${PIPESTATUS[@]}")
+        [[ "${statuses[1]}" -eq 0 ]] && { [[ "${statuses[0]}" -eq 0 ]] || [[ "${statuses[0]}" -eq 141 ]]; }
+    ) || { complain "epss.csv: gzip refused the download"; return 1; }
+    [[ "$(stat -c '%s' -- "$2")" -le "$EPSS_CAP_BYTES" ]] || { complain "epss.csv: the unpacked file is over its cap of $EPSS_CAP_BYTES bytes: refused"; return 1; }
+}
+
+fetch_epss() {
+    local location gz_copy own_copy
+    say "epss.csv: fetching $EPSS_CURRENT_URL"
+    refuse_unsafe_destination "$FEEDS_DIR/epss.csv" || return 1
+    stage_fetch "$EPSS_CURRENT_URL" "$REDIRECT_CAP_BYTES" "$SMALL_MAX_TIME_SECONDS" || return 1
+    require_status 302 epss.csv || return 1
+    location="$(epss_location)" || return 1
+    stage_fetch "$EPSS_BASE_URL/$location" "$EPSS_GZ_CAP_BYTES" "$SMALL_MAX_TIME_SECONDS" || return 1
+    require_status 200 epss.csv || return 1
+    gz_copy="$(new_temp)" || return 1
+    copy_capped "$STAGE_DIR/body" "$gz_copy" "$EPSS_GZ_CAP_BYTES" || return 1
+    own_copy="$(new_temp)" || return 1
+    gunzip_capped "$gz_copy" "$own_copy" || return 1
+    publish_if_different epss.csv "$own_copy"
+}
+
+run_feed() {
+    if "$@"; then
+        :
+    else
+        failures=$((failures + 1))
+        complain "$* failed; the other feeds are still tried"
+    fi
+}
+
+reload_vuln() {
+    (cd "$COMPOSE_DIR" && clean "$DOCKER" compose kill -s HUP vuln) || { complain "docker compose kill -s HUP vuln failed"; return 1; }
+    say "sent SIGHUP to vuln: it reads the new pins and files at its next round (at most round_seconds later, 3600 by default), or restart it to start at once"
+}
+
+trap cleanup EXIT
+prepare_directories || exit 1
+exec {lock_descriptor}>"$LOCK_FILE" || { complain "cannot open $LOCK_FILE"; exit 1; }
+"$FLOCK" -n "$lock_descriptor" || { complain "another fetch-feeds run holds $LOCK_FILE"; exit 1; }
+
+run_feed fetch_osv osv-debian "$OSV_DEBIAN_URL"
+run_feed fetch_osv osv-ubuntu "$OSV_UBUNTU_URL"
+run_feed fetch_kev
+run_feed fetch_epss
+if [[ "$changed" -eq 1 ]]; then
+    run_feed reload_vuln
+else
+    say "nothing changed: no SIGHUP"
+fi
+if [[ "$failures" -ne 0 ]]; then
+    complain "$failures step(s) failed"
+    exit 1
+fi
+say "done"
