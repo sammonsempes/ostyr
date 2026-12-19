@@ -857,3 +857,20 @@ async fn the_refusal_names_the_previous_uid_and_a_failed_scan_refuses_too() -> T
     assert!(matches!(clear_previous(Some(&cut), &next).await, Err(ShellError::Cleanup(_))));
     Ok(())
 }
+
+
+#[tokio::test(start_paused = true)]
+async fn the_resize_hook_of_the_spawned_pty_is_the_one_the_attach_receives() -> TestResult {
+    let pty = fake_pty();
+    let fakes = holding_fakes(pty.handle, Script::Resize(RESIZED_COLUMNS, RESIZED_ROWS))?;
+    let outcome = run_shell_session(default_order()?, &env_of(&fakes)?).await?;
+    assert_eq!(outcome.reason, EndReason::Attached(ShellClientEnd::ServerClosed));
+    assert_eq!(crate::support::latest_size(&pty.latest), Some((RESIZED_COLUMNS, RESIZED_ROWS)));
+    Ok(())
+}
+
+
+const RESIZED_COLUMNS: u16 = 132;
+
+
+const RESIZED_ROWS: u16 = 43;

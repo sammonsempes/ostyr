@@ -9,13 +9,16 @@ use crate::types::TestResult;
 use agent_channel::client::connect_channel;
 use agent_channel::error::ChannelError;
 use agent_channel::model::{
-    ShellClientEnd, ShellEnd, ShellInput, ShellSinkEvent, MAX_SHELL_FRAME_BYTES, SHELL_DEAD_SECONDS, SHELL_KEEPALIVE_SECONDS, SHELL_PATH,
+    ResizeHook, ShellClientEnd, ShellEnd, ShellInput, ShellSinkEvent, MAX_SHELL_FRAME_BYTES, SHELL_DEAD_SECONDS, SHELL_KEEPALIVE_SECONDS, SHELL_PATH,
     SHELL_REFUSED_TEXT, SHELL_WRITE_SECONDS,
 };
 use agent_channel::proto::shell_frame::Frame;
 use agent_channel::proto::{ShellClose, ShellCloseReason, ShellFrame, ShellOpen};
 use agent_channel::shell::shell_router;
-use agent_channel::shell_client::{attach_shell, close_frame as client_close, data_frames, is_known_reason, outbound_frames, pump, server_frame};
+use agent_channel::shell_client::{
+    attach_shell, cells_of, close_frame as client_close, data_frames, detached_resize, forward_resize, is_known_reason, outbound_frames, pump,
+    server_frame,
+};
 use agent_channel::tls::client_config;
 use agent_channel::types::{ShellInbound, ShellReader, ShellWriter};
 use axum::body::Body;
@@ -26,7 +29,10 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::ready;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
+use std::sync::Mutex;
 use tempfile::TempDir;
 use tokio::io::{duplex, AsyncReadExt};
 use tokio::net::TcpListener;
@@ -187,7 +193,7 @@ fn silent_reader() -> ShellReader {
 
 async fn run_attached(wire: &Wire, reader: ShellReader) -> Result<(ShellClientEnd, Vec<u8>), Box<dyn Error>> {
     let (writer, mut peer) = duplex(WRITER_ROOM);
-    let ended = bounded(attach_shell(wire.channel.clone(), SESSION, reader, Box::new(writer))).await??;
+    let ended = bounded(attach_shell(wire.channel.clone(), SESSION, reader, Box::new(writer), detached_resize())).await??;
     let mut written = Vec::new();
     peer.read_to_end(&mut written).await?;
     Ok((ended, written))
@@ -231,11 +237,19 @@ async fn an_attach_echoes_both_ways_against_the_server() -> TestResult {
     let wire = wire_to(shell_router(Arc::clone(&rig.state), Arc::clone(&rig.shell)), &rig).await?;
     let (writer, mut peer) = duplex(WRITER_ROOM);
     let (feed, output) = mpsc::channel::<io::Result<Vec<u8>>>(FEED_DEPTH);
+    let (wake, _wakes) = sync_channel(1);
+    let latest = Arc::new(Mutex::new(None));
+    let dropped = Arc::new(AtomicU64::new(0));
     let attached = tokio::spawn(attach_shell(
         wire.channel.clone(),
         SESSION,
         Box::pin(ReceiverStream::new(output)),
         Box::new(writer),
+        ResizeHook {
+            latest: Arc::clone(&latest),
+            wake,
+            dropped: Arc::clone(&dropped),
+        },
     ));
     feed.send(Ok(b"out".to_vec())).await?;
     assert_eq!(next_event(&mut rig).await?, ShellSinkEvent::Output(b"out".to_vec()));
@@ -249,6 +263,11 @@ async fn an_attach_echoes_both_ways_against_the_server() -> TestResult {
     let mut echoed = vec![ZERO_BYTE; ECHO_BYTES];
     bounded(peer.read_exact(&mut echoed)).await??;
     assert_eq!(echoed, b"in");
+    assert_eq!(
+        latest_of(&latest),
+        Some((u16::try_from(TERMINAL_COLUMNS)?, u16::try_from(TERMINAL_ROWS)?))
+    );
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
     rig.input.send(ShellInput::Close(ShellCloseReason::UserClose)).await?;
     assert_eq!(
         bounded(attached).await??.map_err(|error| error.to_string())?,
@@ -285,7 +304,14 @@ async fn the_end_of_the_output_closes_the_session_as_exited() -> TestResult {
 async fn an_attach_the_server_refuses_fails_with_a_fixed_error() -> TestResult {
     let rig = rig();
     let wire = wire_to(shell_router(Arc::clone(&rig.state), Arc::clone(&rig.shell)), &rig).await?;
-    let refused = bounded(attach_shell(wire.channel.clone(), SESSION, silent_reader(), Box::new(duplex(1).0))).await?;
+    let refused = bounded(attach_shell(
+        wire.channel.clone(),
+        SESSION,
+        silent_reader(),
+        Box::new(duplex(1).0),
+        detached_resize(),
+    ))
+    .await?;
     assert!(matches!(refused, Err(ChannelError::Status(ref status)) if status.code() == Code::PermissionDenied));
     assert_eq!(counter(&rig.state.counters.shell_unexpected), 1);
     assert_eq!(agent_identity().agent_id, "agent-1");
@@ -298,7 +324,14 @@ async fn an_attach_the_server_refuses_fails_with_a_fixed_error() -> TestResult {
 async fn a_refusal_text_from_the_server_reaches_no_error() -> TestResult {
     let rig = rig();
     let wire = wire_to(refusing_router(), &rig).await?;
-    let refused = bounded(attach_shell(wire.channel.clone(), SESSION, silent_reader(), Box::new(duplex(1).0))).await?;
+    let refused = bounded(attach_shell(
+        wire.channel.clone(),
+        SESSION,
+        silent_reader(),
+        Box::new(duplex(1).0),
+        detached_resize(),
+    ))
+    .await?;
     let error = refused.err().ok_or("attached")?;
     let chain = std::iter::successors(Some(&error as &(dyn Error + 'static)), |inner| (*inner).source());
     let shown = chain.map(|inner| format!("{inner} {inner:?}")).collect::<Vec<_>>().join(" ");
@@ -419,7 +452,7 @@ fn io_writer() -> (ShellWriter, tokio::io::DuplexStream) {
 async fn a_server_that_never_sends_ends_at_the_dead_interval() -> TestResult {
     let (mut writer, _peer) = io_writer();
     let started = tokio::time::Instant::now();
-    let ended = bounded(pump(Box::pin(stream::pending()), &mut writer)).await?;
+    let ended = bounded(pump(Box::pin(stream::pending()), &mut writer, &detached_resize())).await?;
     assert_eq!(ended, ShellClientEnd::Dead);
     assert_eq!(started.elapsed().as_secs(), SHELL_DEAD_SECONDS);
     Ok(())
@@ -433,7 +466,7 @@ async fn a_writer_that_never_takes_the_input_ends_at_its_deadline() -> TestResul
     let frame = data_frame(b"too much for the room");
     let wire = wire_of(&frame);
     let started = tokio::time::Instant::now();
-    let ended = bounded(pump(inbound_of(vec![Ok((frame, wire))]), &mut writer)).await?;
+    let ended = bounded(pump(inbound_of(vec![Ok((frame, wire))]), &mut writer, &detached_resize())).await?;
     assert_eq!(ended, ShellClientEnd::WriteTimeout);
     assert_eq!(started.elapsed().as_secs(), SHELL_WRITE_SECONDS);
     Ok(())
@@ -446,7 +479,10 @@ async fn a_writer_that_fails_ends_the_attach() -> TestResult {
     drop(peer);
     let frame = data_frame(b"input");
     let wire = wire_of(&frame);
-    assert_eq!(pump(inbound_of(vec![Ok((frame, wire))]), &mut writer).await, ShellClientEnd::WriteFailed);
+    assert_eq!(
+        pump(inbound_of(vec![Ok((frame, wire))]), &mut writer, &detached_resize()).await,
+        ShellClientEnd::WriteFailed
+    );
     Ok(())
 }
 
@@ -455,11 +491,11 @@ async fn a_writer_that_fails_ends_the_attach() -> TestResult {
 async fn transport_errors_end_the_attach_with_a_fixed_kind() -> TestResult {
     let (mut writer, _peer) = io_writer();
     assert_eq!(
-        pump(inbound_of(vec![Err(Status::internal(MARKER))]), &mut writer).await,
+        pump(inbound_of(vec![Err(Status::internal(MARKER))]), &mut writer, &detached_resize()).await,
         ShellClientEnd::Transport
     );
     assert_eq!(
-        pump(inbound_of(vec![Err(Status::out_of_range(MARKER))]), &mut writer).await,
+        pump(inbound_of(vec![Err(Status::out_of_range(MARKER))]), &mut writer, &detached_resize()).await,
         ShellClientEnd::Oversized
     );
     Ok(())
@@ -474,7 +510,8 @@ async fn a_wire_length_that_differs_from_the_decoded_one_is_refused() -> TestRes
     assert_eq!(
         pump(
             inbound_of(vec![Ok((frame.clone(), wire)), Ok((frame.clone(), wire_of(&frame)))]),
-            &mut writer
+            &mut writer,
+            &detached_resize()
         )
         .await,
         ShellClientEnd::Malformed
@@ -484,7 +521,7 @@ async fn a_wire_length_that_differs_from_the_decoded_one_is_refused() -> TestRes
     peer.read_to_end(&mut written).await?;
     assert!(written.is_empty());
     assert_eq!(
-        pump(inbound_of(vec![Ok((frame, usize::MAX))]), &mut io_writer().0).await,
+        pump(inbound_of(vec![Ok((frame, usize::MAX))]), &mut io_writer().0, &detached_resize()).await,
         ShellClientEnd::Malformed
     );
     Ok(())
@@ -497,6 +534,7 @@ fn the_server_frame_table_admits_only_data_resize_and_known_closes() -> TestResu
     assert!(server_frame(data_frame(&vec![0; MAX_SHELL_FRAME_BYTES])).is_some());
     assert!(server_frame(data_frame(&vec![0; MAX_SHELL_FRAME_BYTES + 1])).is_none());
     assert!(server_frame(resize_frame(1, 1)).is_some());
+    assert!(server_frame(resize_frame(MAX_CELLS, MAX_CELLS)).is_some());
     assert!(server_frame(close_frame(i32::from(ShellCloseReason::ChannelDead))).is_some());
     assert!(!is_known_reason(0));
     assert!(!is_known_reason(UNKNOWN_REASON));
@@ -505,7 +543,12 @@ fn the_server_frame_table_admits_only_data_resize_and_known_closes() -> TestResu
         keepalive_frame(),
         empty_frame(),
         resize_frame(1, 0),
-        resize_frame(0, 1)
+        resize_frame(0, 1),
+        resize_frame(MAX_CELLS + 1, 1),
+        resize_frame(1, MAX_CELLS + 1),
+        resize_frame(BEYOND_U16, 1),
+        resize_frame(1, BEYOND_U16),
+        resize_frame(u32::MAX, u32::MAX)
     ]
     .into_iter()
     .all(|frame| server_frame(frame).is_none()));
@@ -573,5 +616,98 @@ async fn a_failed_read_closes_as_an_agent_error_and_is_not_read_again() -> TestR
         frames,
         vec![open_frame(SESSION), data_frame(b"a"), client_close(ShellCloseReason::AgentError)]
     );
+    Ok(())
+}
+
+
+const MAX_CELLS: u32 = 1_000;
+
+
+const MAX_CELLS_SMALL: u16 = 1_000;
+
+
+const BEYOND_U16: u32 = 65_536;
+
+
+const SAMPLE_COLUMNS: u16 = 132;
+
+
+const SAMPLE_ROWS: u16 = 43;
+
+
+const LAST_SIZE: (u16, u16) = (2, 2);
+
+
+#[test]
+fn a_size_is_one_to_a_thousand_cells_each_way_and_fits_a_u16() -> TestResult {
+    assert_eq!(cells_of(1, 1), Some((1, 1)));
+    assert_eq!(cells_of(MAX_CELLS, MAX_CELLS), Some((MAX_CELLS_SMALL, MAX_CELLS_SMALL)));
+    assert_eq!(cells_of(0, 1), None);
+    assert_eq!(cells_of(1, 0), None);
+    assert_eq!(cells_of(MAX_CELLS + 1, 1), None);
+    assert_eq!(cells_of(1, MAX_CELLS + 1), None);
+    assert_eq!(cells_of(u32::from(u16::MAX), 1), None);
+    assert_eq!(cells_of(1, u32::from(u16::MAX)), None);
+    assert_eq!(cells_of(BEYOND_U16, 1), None);
+    assert_eq!(cells_of(1, BEYOND_U16), None);
+    Ok(())
+}
+
+
+fn latest_of(latest: &Mutex<Option<(u16, u16)>>) -> Option<(u16, u16)> {
+    latest.lock().ok().and_then(|slot| *slot)
+}
+
+
+fn hook_of(wake: std::sync::mpsc::SyncSender<()>) -> ResizeHook {
+    ResizeHook {
+        latest: Arc::new(Mutex::new(None)),
+        wake,
+        dropped: Arc::new(AtomicU64::new(0)),
+    }
+}
+
+
+#[test]
+fn the_latest_size_overwrites_a_full_wake_is_ignored_and_a_gone_owner_is_counted() -> TestResult {
+    let (wake, wakes) = sync_channel(1);
+    let hook = hook_of(wake);
+    forward_resize(&hook, SAMPLE_COLUMNS, SAMPLE_ROWS);
+    forward_resize(&hook, 1, 1);
+    forward_resize(&hook, LAST_SIZE.0, LAST_SIZE.1);
+    assert_eq!(hook.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(latest_of(&hook.latest), Some(LAST_SIZE));
+    wakes.try_recv()?;
+    assert!(wakes.try_recv().is_err());
+    drop(wakes);
+    forward_resize(&hook, SAMPLE_COLUMNS, SAMPLE_ROWS);
+    assert_eq!(hook.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(latest_of(&hook.latest), Some((SAMPLE_COLUMNS, SAMPLE_ROWS)));
+    let detached = detached_resize();
+    forward_resize(&detached, 1, 1);
+    assert_eq!(detached.dropped.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_valid_resize_frame_reaches_the_hook_and_a_bad_one_ends_the_attach() -> TestResult {
+    let (mut writer, _peer) = io_writer();
+    let (wake, _wakes) = sync_channel(1);
+    let hook = hook_of(wake);
+    let good = resize_frame(u32::from(SAMPLE_COLUMNS), u32::from(SAMPLE_ROWS));
+    let wire = wire_of(&good);
+    assert_eq!(
+        pump(inbound_of(vec![Ok((good, wire))]), &mut writer, &hook).await,
+        ShellClientEnd::StreamEnded
+    );
+    assert_eq!(latest_of(&hook.latest), Some((SAMPLE_COLUMNS, SAMPLE_ROWS)));
+    let bad = resize_frame(0, 1);
+    let bad_wire = wire_of(&bad);
+    assert_eq!(
+        pump(inbound_of(vec![Ok((bad, bad_wire))]), &mut writer, &hook).await,
+        ShellClientEnd::Malformed
+    );
+    assert_eq!(latest_of(&hook.latest), Some((SAMPLE_COLUMNS, SAMPLE_ROWS)));
     Ok(())
 }

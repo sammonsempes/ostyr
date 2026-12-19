@@ -69,6 +69,7 @@ mod proof {
         _session: String,
         _reader: agent_channel::types::ShellReader,
         _writer: agent_channel::types::ShellWriter,
+        _resize: agent_channel::model::ResizeHook,
     ) -> AttachFuture {
         Box::pin(async {
             tokio::time::sleep(Duration::from_secs(HOLD_SECONDS)).await;

@@ -1041,8 +1041,17 @@ pub enum ShellClientEnd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerFrame {
     Data(Vec<u8>),
-    Resize { cols: u32, rows: u32 },
+    Resize { cols: u16, rows: u16 },
     Close,
+}
+
+
+/// Where the agent hands a valid terminal size: a latest-size slot every frame overwrites, a one-slot wake for the thread owning the PTY master, and a count.
+#[derive(Clone, Debug)]
+pub struct ResizeHook {
+    pub latest: Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+    pub wake: std::sync::mpsc::SyncSender<()>,
+    pub dropped: Arc<AtomicU64>,
 }
 
 
