@@ -32,3 +32,33 @@ pub const ROOT_DEPTH: usize = 1;
 
 
 pub const ENTRY_LIST_DEPTH: usize = 2;
+
+
+pub const MAX_COOKIE_BYTES: usize = 4_096;
+
+
+pub const MAX_HEADER_BYTES: usize = 16_384;
+
+
+pub const MAX_SESSION_GROUPS: usize = 32;
+
+
+pub const MAX_SUBJECT_BYTES: usize = 64;
+
+
+pub const MAX_KEY_ID_BYTES: usize = 16;
+
+
+pub const MAX_CLOCK_SKEW_SECONDS: u64 = 60;
+
+
+pub const DEFAULT_SESSION_SECONDS: u64 = 28_800;
+
+
+pub const MAX_SESSION_SECONDS: u64 = 86_400;
+
+
+pub const FIRST_GRAPHIC: u8 = 0x21;
+
+
+pub const LAST_GRAPHIC: u8 = 0x7e;
