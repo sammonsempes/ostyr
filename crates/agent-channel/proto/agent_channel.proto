@@ -109,6 +109,18 @@ service Desktop {
   rpc Claim(DesktopClaim) returns (DesktopReply);
 }
 
+message ShellClaimRequest {
+  bytes claim = 1;
+}
+
+message ShellClaimReply {
+  bytes reply = 1;
+}
+
+service ShellClaim {
+  rpc Claim(ShellClaimRequest) returns (ShellClaimReply);
+}
+
 message FetchRequest {
   string sha256 = 1;
 }

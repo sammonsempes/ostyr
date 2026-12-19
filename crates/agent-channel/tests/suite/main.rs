@@ -31,6 +31,8 @@ mod server;
 mod services;
 mod settings;
 mod shell;
+mod shell_claim;
+mod shell_claim_client;
 mod shell_client;
 mod shell_grpc;
 mod shell_rig;

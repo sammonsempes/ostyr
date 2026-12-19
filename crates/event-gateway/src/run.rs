@@ -96,6 +96,7 @@ pub async fn run_gateway(
         events: gateway_sink(Arc::clone(&shared)),
         packages: mounted_packages(&shared, &guard),
         desktop: Some(mounted_desktop(&shared)),
+        shell_claim: None,
     };
     match ticking {
         Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sources, (ready, tick)).await?),

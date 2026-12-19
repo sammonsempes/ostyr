@@ -11,9 +11,12 @@ use crate::revocation::open_revocation_engine;
 use crate::server::serve_with_relay;
 use crate::services::channel_router;
 use crate::settings::{open_settings_engine, settings_of};
+use crate::shell_claim::add_shell_claim_route;
 use crate::sink::{file_sink, open_event_store};
 use crate::tls::server_config;
-use crate::types::{EventSink, IncomingConnections, NowFn, ReadySender, SharedDesktop, SharedPackages, SharedState, ShutdownSignal};
+use crate::types::{
+    EventSink, IncomingConnections, NowFn, ReadySender, SharedDesktop, SharedPackages, SharedShellClaim, SharedState, ShutdownSignal,
+};
 use axum::Router;
 use core_audit::log::open_file_log;
 use core_audit::tenant::PLATFORM_TENANT;
@@ -145,6 +148,7 @@ pub fn file_sources(file: &ServerFile) -> Result<Sources, AppError> {
         commands: command_source(file.commands_dir.clone()),
         packages: None,
         desktop: None,
+        shell_claim: None,
     })
 }
 
@@ -158,15 +162,24 @@ pub fn announce_ready<Settings, Revocations>(ready: Option<ReadySender>, _settin
 
 
 /// The one channel router, plus each optional service only when its state is present; no service wraps another router.
-pub fn mounted_router(state: SharedState, packages: Option<SharedPackages>, desktop: Option<SharedDesktop>) -> Router {
+pub fn mounted_router(
+    state: SharedState,
+    packages: Option<SharedPackages>,
+    desktop: Option<SharedDesktop>,
+    shell_claim: Option<SharedShellClaim>,
+) -> Router {
     let base = channel_router(Arc::clone(&state));
     let with_packages = match packages {
         Some(fetching) => add_packages_route(base, Arc::clone(&state), fetching),
         None => base,
     };
-    match desktop {
-        Some(relaying) => add_desktop_route(with_packages, state, relaying),
+    let with_desktop = match desktop {
+        Some(relaying) => add_desktop_route(with_packages, Arc::clone(&state), relaying),
         None => with_packages,
+    };
+    match shell_claim {
+        Some(claiming) => add_shell_claim_route(with_desktop, state, claiming),
+        None => with_desktop,
     }
 }
 
@@ -229,7 +242,7 @@ pub async fn run_server_with_clock(
         Box::pin(TcpListenerStream::new(listener)),
         relay_listener,
         config,
-        mounted_router(Arc::clone(&state), sources.packages, sources.desktop),
+        mounted_router(Arc::clone(&state), sources.packages, sources.desktop, sources.shell_claim),
         state,
         revocations,
         (Box::pin(stop), tick),
