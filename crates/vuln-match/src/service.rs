@@ -17,6 +17,7 @@ use crate::matcher::match_inventory;
 use crate::model::{
     AssetFinding, Criticality, FeedLimits, FeedSettings, Finding, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding,
 };
+use crate::pin::{is_plain_absolute, read_pin, PinError};
 use crate::scoring::{cap_aliases_counted, score_findings};
 use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
@@ -148,7 +149,10 @@ pub struct ServiceSettings {
 #[serde(deny_unknown_fields)]
 pub struct FeedSource {
     pub osv_archive: PathBuf,
-    pub sha256: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub sha256_file: Option<PathBuf>,
     #[serde(default)]
     pub prefix_licences: BTreeMap<String, String>,
     #[serde(default)]
@@ -158,10 +162,14 @@ pub struct FeedSource {
 }
 
 
+/// The digest of an entry whose pin file is not read yet: it matches no archive.
+pub const UNRESOLVED_DIGEST: &str = "";
+
+
 /// The loader's view of one archive entry.
 pub fn feed_settings_of(source: &FeedSource) -> FeedSettings {
     FeedSettings {
-        sha256: source.sha256.clone(),
+        sha256: source.sha256.as_deref().unwrap_or(UNRESOLVED_DIGEST).to_owned(),
         prefix_licences: source.prefix_licences.clone(),
         allowed_licences: source.allowed_licences.clone(),
         ecosystems: source.ecosystems.clone(),
@@ -264,6 +272,8 @@ pub enum LoadError {
     Kev(#[from] KevError),
     #[error("the EPSS file is refused: {0}")]
     Epss(#[from] EpssError),
+    #[error("the digest pin is refused: {0}")]
+    Pin(#[from] PinError),
     #[error("the {feed} feed holds no usable entry, an empty feed is never used as no findings")]
     Empty { feed: &'static str },
 }
@@ -317,6 +327,13 @@ pub fn validate_feeds(feeds: &[FeedSource]) -> Result<(), ConfigError> {
         ))
     } else if feeds.iter().any(|source| !source.osv_archive.is_absolute()) {
         Err(setting_error("feeds.osv_archive", "must be an absolute path"))
+    } else if feeds.iter().any(|source| source.sha256.is_some() == source.sha256_file.is_some()) {
+        Err(setting_error("feeds.sha256", "each entry takes exactly one of sha256 and sha256_file"))
+    } else if feeds
+        .iter()
+        .any(|source| source.sha256_file.as_deref().is_some_and(|pin| !is_plain_absolute(pin)))
+    {
+        Err(setting_error("feeds.sha256_file", "must be an absolute path without `..`"))
     } else if feeds.len() > 1 && feeds.iter().any(|source| source.ecosystems.is_empty()) {
         Err(setting_error("feeds.ecosystems", "several archives each name their ecosystems"))
     } else {
@@ -595,8 +612,48 @@ pub fn set_of(source: &FeedSource, records: Vec<OsvRecord>, fleet: &FleetNames) 
 }
 
 
-/// Loads one archive if it needs it, under the caps left by the others; a failure keeps its previous set, marked failed, and leaves the others alone.
+/// The entry with its digest in line: the inline one, or the pin file read now.
+pub fn resolve_source(source: &FeedSource) -> Result<FeedSource, PinError> {
+    let digest = match (&source.sha256, &source.sha256_file) {
+        (Some(inline), None) => Ok(inline.clone()),
+        (None, Some(pin)) => read_pin(pin),
+        _ => Err(PinError::Source),
+    }?;
+    Ok(FeedSource {
+        sha256: Some(digest),
+        sha256_file: None,
+        ..source.clone()
+    })
+}
+
+
+/// The pin is read once here, so the reload key and the archive check use the same digest.
 pub fn reload_one(
+    current: BTreeMap<PathBuf, ArchiveSet>,
+    source: &FeedSource,
+    stop: &StopProbe,
+    fleet: &FleetNames,
+    base: &FeedLimits,
+    due: DueFn,
+) -> (BTreeMap<PathBuf, ArchiveSet>, usize) {
+    match resolve_source(source) {
+        Ok(resolved) => reload_resolved(current, &resolved, stop, fleet, base, due),
+        Err(error) => keep_failed(current, source, &LoadError::Pin(error)),
+    }
+}
+
+
+/// A failure keeps the previous set of the archive, marked failed so the next round retries it.
+pub fn keep_failed(mut current: BTreeMap<PathBuf, ArchiveSet>, source: &FeedSource, error: &LoadError) -> (BTreeMap<PathBuf, ArchiveSet>, usize) {
+    let archive = source.osv_archive.display().to_string();
+    warn!(%archive, %error, "OSV archive not loaded, keeping its previous set");
+    current.entry(source.osv_archive.clone()).and_modify(|set| set.failed = true);
+    (current, 1)
+}
+
+
+/// Loads one archive if it needs it, under the caps left by the others; a failure keeps its previous set, marked failed, and leaves the others alone.
+pub fn reload_resolved(
     mut current: BTreeMap<PathBuf, ArchiveSet>,
     source: &FeedSource,
     stop: &StopProbe,
@@ -612,12 +669,7 @@ pub fn reload_one(
                 current.insert(source.osv_archive.clone(), set_of(source, records, fleet));
                 (current, 0)
             }
-            Err(error) => {
-                let archive = source.osv_archive.display().to_string();
-                warn!(%archive, %error, "OSV archive not loaded, keeping its previous set");
-                current.entry(source.osv_archive.clone()).and_modify(|set| set.failed = true);
-                (current, 1)
-            }
+            Err(error) => keep_failed(current, source, &error),
         }
     } else {
         (current, 0)

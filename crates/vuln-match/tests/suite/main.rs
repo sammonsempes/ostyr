@@ -27,6 +27,7 @@ mod osv;
 #[cfg(unix)]
 #[path = "../common/pg.rs"]
 mod pg;
+mod pin_file;
 mod priority;
 mod read_stop;
 mod release_gap;
