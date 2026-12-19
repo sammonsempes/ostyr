@@ -15,6 +15,7 @@ use agent_windows::agent_file::platform_openers;
 use agent_windows::error::RunError;
 use agent_windows::isolation::{FILTERS_ABSENT, FILTERS_UNKNOWN, REASON_MISMATCH, REASON_WFP_UNAVAILABLE};
 use agent_windows::lock::LockError;
+use agent_windows::metrics_system::no_metrics;
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::release::{
     filters_after, named_start_error, parse_action, release_audited, release_result, run_isolation_with, start_state, state_at_start,
@@ -561,7 +562,7 @@ fn the_entry_point_hands_the_session_the_compiled_version_the_heartbeat_sends() 
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
-                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
+                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage, no_metrics),
             ),
         )
         .await
@@ -604,7 +605,7 @@ fn the_start_audits_the_found_state_before_it_reports_running() -> TestResult {
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &hooks, None, config, None),
-                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage),
+                (applied_fake, listed_isolated, ranged, spawn_named, keep_stage, no_metrics),
             ),
         )
         .await
@@ -855,7 +856,7 @@ fn an_installed_update_ends_the_service_with_the_restart_error_through_the_produ
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &NO_HOOKS, None, config, None),
-                (applied_fake, listed_isolated, ranged, spawn_named, good_stage),
+                (applied_fake, listed_isolated, ranged, spawn_named, good_stage, no_metrics),
             ),
         )
         .await

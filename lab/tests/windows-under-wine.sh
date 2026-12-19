@@ -139,6 +139,7 @@ readonly SKIPS=(
     "agent-windows|the_secret_open_refuses_a_key_users_can_read_where_the_trusted_open_accepts_it|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|the_status_read_accepts_an_installer_shaped_settings_file|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|the_status_read_refuses_a_user_writable_settings_file_in_a_locked_directory|icacls is missing and C:\\ is user-owned under Wine"
+    "agent-windows|the_production_rounds_spool_a_host_metrics_line_through_serve_rounds|icacls is missing and C:\\ is user-owned under Wine, the production state directory ACL cannot be judged"
     "agent-windows|the_production_admin_env_judges_the_settings_read|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_lock_file_owned_by_the_runner_account_is_refused_at_start|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_release_on_an_installer_site_without_a_lock_is_refused_and_creates_no_lock|icacls is missing and C:\\ is user-owned under Wine"

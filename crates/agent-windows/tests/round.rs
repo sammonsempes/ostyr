@@ -6,6 +6,7 @@ mod types;
 
 use agent_windows::defender::POWERSHELL_PATH;
 use agent_windows::error::{PollError, RunError};
+use agent_windows::metrics::MetricsHooks;
 use agent_windows::model::{PollEnv, RunEnd, RunRequest, MAX_EVENTS_PER_POLL, SECURITY, SYSMON, WEVTUTIL_PATH};
 use agent_windows::round::{
     apply_settings, defender_due, next_waited, reload_once_per_refusal, run_round, run_rounds, spool_defender_line, DefenderStep, RoundReport,
@@ -917,5 +918,70 @@ fn a_line_that_does_not_fit_the_room_left_is_refused_after_the_run() -> TestResu
     assert!(blocked);
     assert_eq!(spool_defender_line(&mut env, &mut blocked)?, DefenderStep::Refused);
     assert!(blocked);
+    Ok(())
+}
+
+
+const HOST_METRICS_DATASET: &str = "ostyr.host_metrics";
+
+
+fn cpu_reading() -> std::io::Result<sys_windows::host_metrics::CpuTimes> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+
+fn memory_reading() -> std::io::Result<sys_windows::host_metrics::MemoryStatus> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+
+fn uptime_reading() -> u64 {
+    1
+}
+
+
+fn drive_reading(_root: &str) -> std::io::Result<u32> {
+    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+
+fn disk_reading(_root: &str) -> std::io::Result<sys_windows::host_metrics::DiskSpace> {
+    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+
+fn computer_reading() -> Option<String> {
+    Some("PC-02".to_owned())
+}
+
+
+fn injected_hooks() -> MetricsHooks {
+    MetricsHooks {
+        cpu: cpu_reading,
+        memory: memory_reading,
+        uptime_milliseconds: uptime_reading,
+        drive_type: drive_reading,
+        disk_space: disk_reading,
+        computer_name: computer_reading,
+    }
+}
+
+
+#[test]
+fn run_round_spools_a_host_metrics_line_through_the_injected_hooks() -> TestResult {
+    let lab = lab("channels: [sysmon]\n")?;
+    let (engine, _) = open(&lab)?;
+    let mut run = |_: &RunRequest<'_>, _: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> { Ok(RunEnd::Done) };
+    let mut seen = SeenIds::new();
+    let mut env = defender_env(&lab, &mut run, &mut seen);
+    let mut round = RoundState {
+        metrics: Some(injected_hooks()),
+        ..RoundState::default()
+    };
+    let report = run_round(&engine, &mut env, &mut round, &mut |_| ())?;
+    assert!(report.metrics);
+    assert!(spool_text(&lab).contains(HOST_METRICS_DATASET), "{}", spool_text(&lab));
+    let bare = run_round(&engine, &mut env, &mut RoundState::default(), &mut |_| ())?;
+    assert!(!bare.metrics);
     Ok(())
 }

@@ -10,18 +10,23 @@ use agent::{install_agent_file, PKI_FILES};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_windows::agent_file::platform_openers;
 use agent_windows::dispatch::REASON_SETTINGS_REFUSED;
+use agent_windows::error::RunError;
 use agent_windows::install::hex_text;
 use agent_windows::lock::lock_path;
+use agent_windows::metrics_system::production_metrics;
+use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::policy::{POLICY_FILE, POLICY_PREV_FILE, WORD_STATE_UNREADABLE};
 use agent_windows::policy_change::{change_policy, version_path, PolicyEnv, PolicyRequest, POLICY_DIR, REPLACE_FN, WORD_APPLY_FAILED};
 use agent_windows::release::{run_isolation_mode, IsolationAction};
-use agent_windows::serve::{admin_env, start_site, ServeError};
+use agent_windows::serve::{admin_env, serve_rounds, start_site, ServeError, Stop};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
 use tempfile::TempDir;
 use types::TestResult;
@@ -296,5 +301,35 @@ fn a_junction_as_the_version_directory_is_refused_by_the_judged_replace() -> Tes
     assert_eq!(refused.err(), Some(WORD_APPLY_FAILED));
     assert!(!site.state.join(POLICY_FILE).exists());
     assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+
+fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Ok(RunEnd::Done)
+}
+
+
+fn no_pause(_seconds: u64) -> Duration {
+    Duration::ZERO
+}
+
+
+#[test]
+fn the_production_rounds_spool_a_host_metrics_line_through_serve_rounds() -> TestResult {
+    let site = installer_site()?;
+    let started = start_site(&site.state, &site.spool, platform_entries_judge)?;
+    let (_keep, stop_receiver) = channel::<()>();
+    let stopping = AtomicBool::new(false);
+    let ended = serve_rounds(
+        &started,
+        (&site.state, &site.spool),
+        (1, empty_output, no_pause),
+        (&stop_receiver, &stopping),
+        (None, production_metrics),
+    );
+    assert_eq!(ended, Stop::RoundCap);
+    let spooled = std::fs::read_to_string(&site.spool)?;
+    assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
     Ok(())
 }

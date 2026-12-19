@@ -14,6 +14,9 @@ mod descriptor;
 mod endpoint_judge;
 #[cfg(windows)]
 mod endpoint_native;
+mod host_metrics;
+#[cfg(windows)]
+mod host_metrics_native;
 #[cfg(windows)]
 mod isolation_native;
 mod isolation_plan;

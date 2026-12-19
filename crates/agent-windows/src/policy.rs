@@ -103,10 +103,16 @@ pub fn policy_text(bytes: &[u8]) -> Result<String, &'static str> {
 }
 
 
-/// A mapping whose keys are all keys the overlay may set: `audit_file` and any unknown key are refused.
+pub const METRICS_INTERVAL_KEY: &str = "interval_seconds";
+
+
+/// A mapping whose keys are all keys the overlay may set (`interval_seconds` is the `metrics` section's own key, never a top-level one): `audit_file` and any unknown key are refused.
 pub fn check_sections(value: &Value) -> Result<(), &'static str> {
     let map = value.as_object().ok_or(WORD_NOT_MAPPING)?;
-    if map.keys().all(|key| key == CHANNELS_KEY || NUMERIC_KEYS.contains(&key.as_str())) {
+    if map
+        .keys()
+        .all(|key| key == CHANNELS_KEY || (key != METRICS_INTERVAL_KEY && NUMERIC_KEYS.contains(&key.as_str())))
+    {
         Ok(())
     } else {
         Err(WORD_SECTION_NOT_ALLOWED)
