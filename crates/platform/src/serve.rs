@@ -27,6 +27,10 @@ use crate::phishing_unsupported::phishing_files_of;
 use crate::remote_desktop::{open_remote_desktop, remote_desktop_files_of};
 #[cfg(windows)]
 use crate::remote_desktop_unsupported::{remote_desktop_files_of, DesktopRuntime};
+#[cfg(unix)]
+use crate::shell_open::{open_shell_open, shell_open_files_of};
+#[cfg(windows)]
+use crate::shell_open_unsupported::{shell_open_files_of, ShellOpenRuntime};
 use crate::software::{open_software, software_files_of};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
 use crate::types::{InterruptWait, RuntimeFn};
@@ -152,6 +156,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let desktop_files = remote_desktop_files_of(&loaded.settings, &modules)?;
+    let shell_files = shell_open_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
     let software_files = software_files_of(&loaded.settings, &modules)?;
@@ -275,6 +280,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             keep_live_all(&runtime.pair, &[PathBuf::from(module_file), files.keys.clone(), files.seed.clone()])?,
             keep_role_live(runtime.release.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.policy.as_ref(), module_file, &files.keys)?,
+            keep_role_live(runtime.shell.as_ref(), module_file, &files.keys)?,
             keep_approval_live(runtime.approval.as_ref())?,
         )),
         _ => None,
@@ -295,6 +301,19 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
         )),
         _ => None,
     };
+    #[cfg(unix)]
+    let shell_open = shell_files
+        .as_ref()
+        .zip(commands.as_ref())
+        .map(|(files, issuer)| open_shell_open(files, issuer, &tenant, &loaded.name, &listener))
+        .transpose()?;
+    #[cfg(unix)]
+    let _shell_live = match (&shell_open, &shell_files) {
+        (Some(runtime), Some(files)) => Some((keep_live(&runtime.agents, &files.agents)?, keep_live(&runtime.policy, &files.policy)?)),
+        _ => None,
+    };
+    #[cfg(windows)]
+    let shell_open = shell_files.as_ref().map(|_files| ShellOpenRuntime);
     #[cfg(windows)]
     let remote_desktop = desktop_files.as_ref().map(|_files| DesktopRuntime);
     #[cfg(unix)]
@@ -348,6 +367,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             cost: cost.as_ref(),
             phishing: phishing.as_ref(),
             remote_desktop: remote_desktop.as_ref(),
+            shell_open: shell_open.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },

@@ -29,6 +29,10 @@ pub mod remote_desktop;
 #[cfg(windows)]
 pub mod remote_desktop_unsupported;
 pub mod serve;
+#[cfg(unix)]
+pub mod shell_open;
+#[cfg(windows)]
+pub mod shell_open_unsupported;
 pub mod sla;
 pub mod software;
 pub mod traces;

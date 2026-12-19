@@ -29,7 +29,7 @@ use remote_shell::agent_map::AgentMap;
 use remote_shell::backend::pg_execute;
 use remote_shell::error::{IssueFailure, StoreError};
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
-use remote_shell::open_api_model::OpenBackend;
+use remote_shell::open_api_model::{Issuer, OpenBackend};
 use remote_shell::policy::ValidatedPolicy;
 use remote_shell::request::create_request;
 use remote_shell::request_model::{NewRequest, RequestKind};
@@ -552,8 +552,13 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         policy: Arc::new(ValidatedPolicy::default),
         agents: Arc::new(move |_tenant| Some(Arc::clone(&map))),
         criticality: Arc::new(|_tenant, _asset| Some(cmdb::model::Criticality::Low)),
-        issue: Arc::new(move |order| Box::pin(issue(Arc::clone(&order_held), order))),
-        key_id: Arc::from("shell-lab"),
+        issuer: Arc::new(move || {
+            let per_open = Arc::clone(&order_held);
+            Issuer {
+                key_id: Arc::from("shell-lab"),
+                issue: Arc::new(move |order| Box::pin(issue(Arc::clone(&per_open), order))),
+            }
+        }),
         append: append_open,
     };
     let router = build_router(Arc::clone(&state), open_router(backend));
