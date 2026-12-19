@@ -5,7 +5,7 @@
 # /etc/ostyr/linux.yaml (an operator's existing section is kept). Suricata keeps running as root: the agent refuses an eve.json owned by another user.
 # The new configuration is built beside suricata.yaml, checked with `suricata -T`, and only then moved over it; the original is kept once as suricata.yaml.ostyr-orig.
 # The service restarts when the file changed in this run or is newer than the service's ActiveEnterTimestamp (the running config may differ). One flock, in a root-only 0700 directory under /run, serialises runs.
-# The service also restarts when this run wrote a new rules file (the running Suricata would not load it).
+# The service also restarts when this run wrote a new rules file (the running Suricata would not load it), or when the rules file is newer than the service start (a restart that failed after an earlier fetch).
 # A rerun changes nothing. AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the test only. The EVE content is never read or printed here.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -210,16 +210,17 @@ else
     echo "agent settings: suricata section added to $AGENT_CONF (the agent applies it by live reload)"
 fi
 
-conf_newer_than_service() {
+file_newer_than_service() {
     local started started_epoch
+    [ -f "$1" ] || return 1
     started="$("$SYSTEMCTL_PROGRAM" show --property=ActiveEnterTimestamp --value "$SERVICE_NAME")"
     started_epoch="$(date -d "$started" +%s)" || return 0
-    [ "$(stat -c %Y "$CONF")" -gt "$started_epoch" ]
+    [ "$(stat -c %Y "$1")" -gt "$started_epoch" ]
 }
 
 if [ -x "$SYSTEMCTL_PROGRAM" ]; then
     "$SYSTEMCTL_PROGRAM" enable "$SERVICE_NAME" >/dev/null 2>&1 || fail "systemctl enable $SERVICE_NAME failed"
-    if [ "$conf_changed" = true ] || [ "$rules_fetched" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || conf_newer_than_service; then
+    if [ "$conf_changed" = true ] || [ "$rules_fetched" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || file_newer_than_service "$CONF" || file_newer_than_service "$RULES_FILE"; then
         "$SYSTEMCTL_PROGRAM" reset-failed "$SERVICE_NAME" || echo "note: systemctl reset-failed $SERVICE_NAME failed" >&2
         "$SYSTEMCTL_PROGRAM" restart "$SERVICE_NAME" || fail "systemctl restart $SERVICE_NAME failed, see journalctl -u suricata"
     fi

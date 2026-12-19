@@ -222,8 +222,19 @@ modes_kept_0644_0640() {
 
 restart_when_conf_newer_than_service() {
     good_run || return 1
-    echo 'Thu 1970-01-01 00:00:10 UTC' >"$HARNESS/started"
+    touch -d '1990-01-01 00:00:00 UTC' "$ROOT/var/lib/suricata/rules/suricata.rules"
+    echo 'Sat 2000-01-01 00:00:00 UTC' >"$HARNESS/started"
     : >"$CALLS"
+    run_script --interface eth0 && grep -q 'systemctl restart' "$CALLS"
+}
+
+restart_when_rules_newer_than_service() {
+    good_run || return 1
+    touch -d '1990-01-01 00:00:00 UTC' "$CONF" "$ROOT/var/lib/suricata/rules/suricata.rules"
+    echo 'Sat 2000-01-01 00:00:00 UTC' >"$HARNESS/started"
+    : >"$CALLS"
+    run_script --interface eth0 && ! grep -q 'systemctl restart' "$CALLS" || return 1
+    touch -d '2001-01-01 00:00:00 UTC' "$ROOT/var/lib/suricata/rules/suricata.rules"
     run_script --interface eth0 && grep -q 'systemctl restart' "$CALLS"
 }
 
@@ -324,6 +335,7 @@ run_checks() {
     expect "a restart follows a fresh rules fetch" restart_after_fetch
     expect "linux.yaml 0644 and suricata.yaml 0640 are kept" modes_kept_0644_0640
     expect "a conf newer than the service start restarts it" restart_when_conf_newer_than_service
+    expect "a rules file newer than the service start restarts it" restart_when_rules_newer_than_service
     expect "an unreadable service start time restarts it" restart_when_start_time_unknown
     expect "a symlinked suricata.yaml is refused and its target untouched" symlink_conf_refused
     expect "a symlinked eve.json is refused and its target untouched" symlink_eve_refused
@@ -366,7 +378,8 @@ if [ "${1:-}" = mutants ]; then
     expect "mutant: the restart after a fetch dropped is caught" mutant_is_caught no-fetch-restart ' || \[ "\$rules_fetched" = true \]' ''
     expect "mutant: the linux.yaml chmod dropped is caught" mutant_is_caught no-agent-chmod 'chmod "\$agent_mode" "\$new_agent_conf"' ':'
     expect "mutant: the suricata.yaml chmod dropped is caught" mutant_is_caught no-conf-chmod 'chmod "\$conf_mode" "\$new_conf"' ':'
-    expect "mutant: the mtime restart dropped is caught" mutant_is_caught no-mtime ' || conf_newer_than_service' ''
+    expect "mutant: the mtime restart dropped is caught" mutant_is_caught no-mtime ' || file_newer_than_service "\$CONF"' ''
+    expect "mutant: the rules mtime restart dropped is caught" mutant_is_caught no-rules-mtime ' || file_newer_than_service "\$RULES_FILE"' ''
     expect "mutant: the rules fetch on every run is caught" mutant_is_caught always-update 'if ! has_et_rules; then' 'if true; then'
 else
     run_checks

@@ -117,6 +117,9 @@ fn has_path(value: &Value, path: &str) -> bool {
 }
 
 
+const LINUX_ONLY_COLUMNS: [&str; 1] = ["ostyr.file.decoy"];
+
+
 #[test]
 fn every_column_of_the_sigma_mapping_is_produced_for_windows() -> TestResult {
     let mapping = parse_mapping(MAPPING)?;
@@ -125,6 +128,7 @@ fn every_column_of_the_sigma_mapping_is_produced_for_windows() -> TestResult {
         .categories
         .values()
         .flat_map(|category| category.fields.values())
+        .filter(|column| !LINUX_ONLY_COLUMNS.contains(&column.as_str()))
         .try_for_each(|column| {
             produced
                 .iter()
