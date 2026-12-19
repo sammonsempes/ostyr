@@ -5,9 +5,10 @@ use agent_channel::model::{GateError, Identity};
 use agent_channel::shell_gate::gate_add;
 use agent_command::codec::decode_exact;
 use agent_command::model::{Action, Command, Envelope, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS, MAX_SHELL_SECONDS};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, PoisonError};
-use tracing::debug;
+use tracing::{debug, warn};
 
 
 /// Sessions the gateway remembers at once, taken ones included, so a replayed order adds nothing.
@@ -15,6 +16,14 @@ pub const MAX_SEEN_SESSIONS: usize = 1024;
 
 
 pub const MAX_SEEN_SESSIONS_PER_TENANT: usize = 64;
+
+
+/// Tenants named in a cap WARN per summary interval; the next one gives one global WARN instead.
+pub const MAX_WARNED_TENANTS: usize = 64;
+
+
+/// The set entry that records the one global overflow WARN of an interval; no tenant name can equal it.
+pub const WARN_OVERFLOW_MARKER: &str = "*";
 
 
 /// The envelope and the command inside it, both bounded by the 64 KiB the relay already enforced; the signature is not checked here.
@@ -85,6 +94,40 @@ pub fn add_session(gateway: &Gateway, identity: &Identity, session_id: &str, sta
 }
 
 
+/// No code holding the lock can panic, so a poisoned lock still guards consistent data.
+pub fn lock_warned(refusals: &Refusals) -> MutexGuard<'_, HashSet<String>> {
+    refusals.shell_warned.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+/// A cap hit is a loud WARN naming the tenant, once per tenant per summary interval; the set is bounded and its overflow is one global WARN.
+pub fn warn_cap_hit(refusals: &Refusals, tenant: &str, refusal: &ShellRefusal) {
+    let mut warned = lock_warned(refusals);
+    if warned.contains(tenant) {
+        debug!(%refusal, "shell gate cap hit again in this interval");
+    } else if warned.len() < MAX_WARNED_TENANTS {
+        warned.insert(tenant.to_owned());
+        warn!(tenant = %tenant, %refusal, "shell gate cap reached, a tenant may be unable to open a terminal");
+    } else if warned.insert(WARN_OVERFLOW_MARKER.to_owned()) {
+        warn!("shell gate cap reached for more tenants than are named in this interval");
+    } else {
+        debug!(%refusal, "shell gate cap overflow already warned in this interval");
+    }
+}
+
+
+/// Forgets the tenants warned about, at each summary line.
+pub fn clear_warned(refusals: &Refusals) {
+    lock_warned(refusals).clear();
+}
+
+
+/// Whether the refusal is a full gate or a full seen set.
+pub fn is_cap_hit(refusal: &ShellRefusal) -> bool {
+    matches!(refusal, ShellRefusal::Gate(GateError::Full | GateError::TenantFull))
+}
+
+
 /// The counter of one refusal.
 pub fn refusal_counter<'a>(refusals: &'a Refusals, refusal: &ShellRefusal) -> &'a AtomicU64 {
     match refusal {
@@ -124,6 +167,9 @@ pub fn gate_from_order(gateway: &Gateway, identity: &Identity, payload: &[u8]) {
             }
             Err(refusal) => {
                 refusal_counter(&gateway.refusals, &refusal).fetch_add(1, Ordering::SeqCst);
+                if is_cap_hit(&refusal) {
+                    warn_cap_hit(&gateway.refusals, &identity.tenant, &refusal);
+                }
                 debug!(%refusal, "shell order added nothing to the gate");
             }
         },

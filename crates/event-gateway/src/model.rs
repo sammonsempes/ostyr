@@ -135,6 +135,8 @@ pub struct Gateway {
     pub orders_in_flight: Arc<AtomicUsize>,
     pub desktop_in_flight: Arc<AtomicUsize>,
     pub desktop_claim_cap: usize,
+    pub shell_claim_in_flight: Arc<AtomicUsize>,
+    pub shell_claim_cap: usize,
     pub refusals: Arc<Refusals>,
     pub window_attempted: AtomicU64,
     pub window_confirmed: AtomicU64,
@@ -188,6 +190,15 @@ pub struct Refusals {
     pub shell_gate_duplicate: AtomicU64,
     pub shell_gate_tenant_full: AtomicU64,
     pub shell_gate_invalid: AtomicU64,
+    pub shell_claim_relayed: AtomicU64,
+    pub shell_claim_no_responder: AtomicU64,
+    pub shell_claim_timeout: AtomicU64,
+    pub shell_claim_over_cap: AtomicU64,
+    pub shell_claim_bad_identity: AtomicU64,
+    pub shell_claim_reply_oversized: AtomicU64,
+    pub shell_claim_failed: AtomicU64,
+    pub shell_claim_no_gate: AtomicU64,
+    pub shell_warned: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 
@@ -235,6 +246,14 @@ pub struct RefusalCounts {
     pub shell_gate_duplicate: u64,
     pub shell_gate_tenant_full: u64,
     pub shell_gate_invalid: u64,
+    pub shell_claim_relayed: u64,
+    pub shell_claim_no_responder: u64,
+    pub shell_claim_timeout: u64,
+    pub shell_claim_over_cap: u64,
+    pub shell_claim_bad_identity: u64,
+    pub shell_claim_reply_oversized: u64,
+    pub shell_claim_failed: u64,
+    pub shell_claim_no_gate: u64,
 }
 
 
