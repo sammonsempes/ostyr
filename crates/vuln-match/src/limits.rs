@@ -90,6 +90,10 @@ pub const FLEET_SETS_ALIVE: u64 = 4;
 pub const FEED_SETS_ALIVE: u64 = 2;
 
 
+/// Archives one service loads together.
+pub const MAX_FEEDS: usize = 8;
+
+
 /// Ecosystems one feed setting may name.
 pub const MAX_FEED_ECOSYSTEMS: usize = 16;
 

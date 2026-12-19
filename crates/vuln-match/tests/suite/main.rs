@@ -18,7 +18,11 @@ mod indicator;
 mod inventory;
 mod inventory_source;
 mod kev;
+#[cfg(unix)]
+#[path = "../common/loaded.rs"]
+mod loaded;
 mod matcher;
+mod multi_feed;
 mod osv;
 #[cfg(unix)]
 #[path = "../common/pg.rs"]

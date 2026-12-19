@@ -4,21 +4,24 @@ use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
 use crate::error::{EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
 use crate::feed::{default_limits, load_feed_stream};
-use crate::fleet::{add_packages, has_uncovered_package, is_covered};
+use crate::feed::{retained_bytes, retained_items};
+use crate::fleet::{add_packages, has_uncovered_package, is_covered, pair_selected, pairs_of_selection};
 use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use crate::inventory::{list_inventory, read_inventory, Listing};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
-    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES, MAX_LOGGED_NAME_CHARS,
+    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEEDS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES, MAX_LOGGED_NAME_CHARS,
     MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
 };
 use crate::matcher::match_inventory;
-use crate::model::{AssetFinding, Criticality, FeedSettings, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding};
+use crate::model::{
+    AssetFinding, Criticality, FeedLimits, FeedSettings, Finding, FleetNames, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding,
+};
 use crate::scoring::{cap_aliases_counted, score_findings};
 use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
 use crate::text::bounded_text;
-use crate::types::{FeedKey, FindingKey, GapCounts, InventoryRead, Pulse, StopProbe};
+use crate::types::{DueFn, FeedKey, FindingKey, GapCounts, InventoryRead, Pulse, StopProbe};
 use crate::version::{ecosystem_base, family_of};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
@@ -29,7 +32,7 @@ use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -126,23 +129,64 @@ pub struct ServiceSettings {
     pub inventory_source: Option<InventorySource>,
     #[serde(default = "default_max_age_seconds")]
     pub inventory_max_age_seconds: i64,
-    pub osv_archive: PathBuf,
+    #[serde(default)]
+    pub feeds: Vec<FeedSource>,
     pub kev_file: PathBuf,
     pub epss_file: PathBuf,
-    pub feed: FeedSettings,
     pub round_seconds: u64,
     #[serde(default)]
     pub heartbeat_file: Option<PathBuf>,
+    #[serde(default)]
+    pub osv_archive: Option<serde_json::Value>,
+    #[serde(default)]
+    pub feed: Option<serde_json::Value>,
+}
+
+
+/// One OSV archive with its own digest, licences and ecosystems; one ecosystem has exactly one archive.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedSource {
+    pub osv_archive: PathBuf,
+    pub sha256: String,
+    #[serde(default)]
+    pub prefix_licences: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_licences: Vec<String>,
+    #[serde(default)]
+    pub ecosystems: Vec<String>,
+}
+
+
+/// The loader's view of one archive entry.
+pub fn feed_settings_of(source: &FeedSource) -> FeedSettings {
+    FeedSettings {
+        sha256: source.sha256.clone(),
+        prefix_licences: source.prefix_licences.clone(),
+        allowed_licences: source.allowed_licences.clone(),
+        ecosystems: source.ecosystems.clone(),
+    }
+}
+
+
+/// The last good records of one archive, the selection and fleet pairs they were built for, and what they cost against the shared retained caps.
+#[derive(Debug, Clone)]
+pub struct ArchiveSet {
+    pub archive: PathBuf,
+    pub records: Vec<OsvRecord>,
+    pub selection: Vec<String>,
+    pub names: FleetNames,
+    pub built_from: FeedKey,
+    pub bytes: u64,
+    pub items: u64,
+    pub failed: bool,
 }
 
 
 /// The last good copy of each feed; a missing one stops the matching, so an absent feed never reads as "no findings".
 #[derive(Debug, Clone, Default)]
 pub struct Loaded {
-    pub records: Option<Vec<OsvRecord>>,
-    pub selection: Vec<String>,
-    pub names: FleetNames,
-    pub built_from: Option<FeedKey>,
+    pub sets: Vec<ArchiveSet>,
     pub osv_failed: bool,
     pub kev: Option<KevCatalogue>,
     pub epss: Option<EpssScores>,
@@ -185,9 +229,7 @@ pub struct Store<'a, 'b, 'c> {
 
 /// The three feeds in force for one round.
 pub struct Feeds<'a> {
-    pub records: &'a [OsvRecord],
-    pub selection: &'a [String],
-    pub names: &'a FleetNames,
+    pub sets: &'a [ArchiveSet],
     pub kev: &'a KevCatalogue,
     pub epss: &'a EpssScores,
 }
@@ -249,9 +291,47 @@ pub fn validate_ecosystems(ecosystems: &[String]) -> Result<(), ConfigError> {
         Ok(())
     } else {
         Err(setting_error(
-            "feed.ecosystems",
+            "feeds.ecosystems",
             "at most 16 ASCII names of at most 64 characters, alphanumeric first",
         ))
+    }
+}
+
+
+/// True when two selections name one ecosystem: equal names, or a bare family and a release of it.
+pub fn selections_overlap(left: &[String], right: &[String]) -> bool {
+    left.iter().any(|name| {
+        right.iter().any(|other| {
+            name == other || (!name.contains(':') && ecosystem_base(other) == name) || (!other.contains(':') && ecosystem_base(name) == other)
+        })
+    })
+}
+
+
+/// One to `MAX_FEEDS` absolute archive paths, each once, with ecosystems that no two entries share; several entries each name their ecosystems.
+pub fn validate_feeds(feeds: &[FeedSource]) -> Result<(), ConfigError> {
+    if feeds.is_empty() || feeds.len() > MAX_FEEDS {
+        Err(setting_error(
+            "feeds",
+            &format!("one to {MAX_FEEDS} entries, each with osv_archive, sha256 and ecosystems"),
+        ))
+    } else if feeds.iter().any(|source| !source.osv_archive.is_absolute()) {
+        Err(setting_error("feeds.osv_archive", "must be an absolute path"))
+    } else if feeds.len() > 1 && feeds.iter().any(|source| source.ecosystems.is_empty()) {
+        Err(setting_error("feeds.ecosystems", "several archives each name their ecosystems"))
+    } else {
+        feeds.iter().try_for_each(|source| validate_ecosystems(&source.ecosystems))?;
+        let shared = feeds.iter().enumerate().any(|(index, source)| {
+            feeds
+                .iter()
+                .skip(index + 1)
+                .any(|other| source.osv_archive == other.osv_archive || selections_overlap(&source.ecosystems, &other.ecosystems))
+        });
+        if shared {
+            Err(setting_error("feeds", "one ecosystem and one archive path belong to exactly one entry"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -269,11 +349,22 @@ pub fn validate_max_age(seconds: i64) -> Result<(), ConfigError> {
 
 
 pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> {
+    if settings.osv_archive.is_some() || settings.feed.is_some() {
+        Err(setting_error(
+            "osv_archive",
+            "the single osv_archive and feed form is replaced by `feeds:`, a list of entries each with osv_archive, sha256, prefix_licences, allowed_licences and ecosystems",
+        ))
+    } else {
+        validate_paths(settings)
+    }
+}
+
+
+pub fn validate_paths(settings: &ServiceSettings) -> Result<(), ConfigError> {
     let paths = [
         ("pg_settings", &settings.pg_settings),
         ("audit_file", &settings.audit_file),
         ("inventory_dir", &settings.inventory_dir),
-        ("osv_archive", &settings.osv_archive),
         ("kev_file", &settings.kev_file),
         ("epss_file", &settings.epss_file),
     ];
@@ -284,7 +375,7 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
             Err(setting_error(field, "must be an absolute path"))
         }
     })?;
-    validate_ecosystems(&settings.feed.ecosystems)?;
+    validate_feeds(&settings.feeds)?;
     validate_max_age(settings.inventory_max_age_seconds)?;
     tenant_scope(&settings.tenant).map_err(|_bad| setting_error("tenant", "not a valid tenant name"))?;
     if (MIN_ROUND_SECONDS..=MAX_ROUND_SECONDS).contains(&settings.round_seconds) {
@@ -332,13 +423,9 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("inventory_dir", settings.inventory_dir.display().to_string()),
         ("inventory_source", format!("{:?}", effective_source(settings))),
         ("inventory_max_age_seconds", settings.inventory_max_age_seconds.to_string()),
-        ("osv_archive", settings.osv_archive.display().to_string()),
+        ("feeds", format!("{:?}", settings.feeds)),
         ("kev_file", settings.kev_file.display().to_string()),
         ("epss_file", settings.epss_file.display().to_string()),
-        ("osv_sha256", settings.feed.sha256.clone()),
-        ("allowed_licences", format!("{:?}", settings.feed.allowed_licences)),
-        ("ecosystems", format!("{:?}", settings.feed.ecosystems)),
-        ("prefix_licences", format!("{:?}", settings.feed.prefix_licences)),
         ("round_seconds", settings.round_seconds.to_string()),
         ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
@@ -401,14 +488,15 @@ pub fn nothing_usable(kept: usize, dropped_by_licence: usize, dropped_by_fleet: 
 }
 
 
-pub fn load_osv(settings: &ServiceSettings, stop: &StopProbe, names: &FleetNames) -> Result<Vec<OsvRecord>, LoadError> {
-    let mut archive = open_feed(&settings.osv_archive)?;
-    let report = load_feed_stream(&mut archive, &settings.feed, &default_limits(), stop, names)?;
+pub fn load_osv(source: &FeedSource, stop: &StopProbe, names: &FleetNames, limits: &FeedLimits) -> Result<Vec<OsvRecord>, LoadError> {
+    let mut archive = open_feed(&source.osv_archive)?;
+    let report = load_feed_stream(&mut archive, &feed_settings_of(source), limits, stop, names)?;
     let (kept, bad_entries, dropped_by_licence) = (report.records.len(), report.bad_entries, report.dropped_by_licence);
     let (dropped_by_ecosystem, dropped_by_fleet) = (report.dropped_by_ecosystem, report.dropped_by_fleet);
     let (fleet_names, retained_items) = (report.fleet_names, report.retained_items);
+    let archive_name = source.osv_archive.display().to_string();
     let counts = format!(
-        "kept={kept} bad_entries={bad_entries} dropped_by_licence={dropped_by_licence} dropped_by_ecosystem={dropped_by_ecosystem} \
+        "archive={archive_name} kept={kept} bad_entries={bad_entries} dropped_by_licence={dropped_by_licence} dropped_by_ecosystem={dropped_by_ecosystem} \
          dropped_by_fleet={dropped_by_fleet} fleet_names={fleet_names} retained_items={retained_items}"
     );
     info!(%counts, "OSV archive read");
@@ -460,43 +548,124 @@ pub fn keep<Item>(feed: &'static str, loaded: Result<Item, LoadError>, previous:
 }
 
 
-/// What the loaded records are built from when `settings` loads them.
-pub fn feed_key(settings: &ServiceSettings) -> FeedKey {
-    (settings.osv_archive.clone(), settings.feed.clone())
+/// What one archive's records are built from when `source` loads them.
+pub fn feed_key(source: &FeedSource) -> FeedKey {
+    (source.osv_archive.clone(), feed_settings_of(source))
 }
 
 
-/// True when the records must be read again: never loaded, the last load failed, the archive or the feed settings changed, or the fleet runs a pair they lack.
-pub fn needs_reload(loaded: &Loaded, key: &FeedKey, fleet: &FleetNames) -> bool {
-    loaded.osv_failed || loaded.built_from.as_ref() != Some(key) || !is_covered(fleet, &loaded.names)
+/// The fleet pairs one archive is built for: the pairs its ecosystems select.
+pub fn fleet_of_source(source: &FeedSource, fleet: &FleetNames) -> FleetNames {
+    pairs_of_selection(fleet, &source.ecosystems)
 }
 
 
-/// Loads the OSV archive for the fleet's pairs; the previous records, names and key stay when the load fails. Answers the sets in force and whether the load failed.
-pub fn reload_osv(previous: Loaded, settings: &ServiceSettings, stop: &StopProbe, fleet: &FleetNames) -> (Loaded, usize) {
-    let (records, failed) = keep("osv", load_osv(settings, stop, fleet), previous.records);
-    if failed == 0 {
-        (
-            Loaded {
-                records,
-                selection: settings.feed.ecosystems.clone(),
-                names: fleet.clone(),
-                built_from: Some(feed_key(settings)),
-                osv_failed: false,
-                ..previous
-            },
-            failed,
-        )
-    } else {
-        (
-            Loaded {
-                records,
-                osv_failed: true,
-                ..previous
-            },
-            failed,
-        )
+/// True when the archive must be read again: never loaded, its last load failed, its path or feed settings changed, or the fleet runs a pair of its ecosystems it lacks.
+pub fn needs_reload(held: Option<&ArchiveSet>, source: &FeedSource, fleet: &FleetNames) -> bool {
+    held.is_none_or(|set| set.failed || set.built_from != feed_key(source) || !is_covered(&fleet_of_source(source, fleet), &set.names))
+}
+
+
+/// The limits one archive loads under: the retained caps less what the other archives hold, so the caps bind the sum over all archives.
+pub fn remaining_limits(base: &FeedLimits, others: &[&ArchiveSet]) -> FeedLimits {
+    let bytes: u64 = others.iter().map(|set| set.bytes).sum();
+    let items: u64 = others.iter().map(|set| set.items).sum();
+    FeedLimits {
+        max_total_bytes: base.max_total_bytes.saturating_sub(bytes),
+        max_retained_items: base.max_retained_items.saturating_sub(items),
+        ..*base
     }
+}
+
+
+/// The set of a successful load of one archive.
+pub fn set_of(source: &FeedSource, records: Vec<OsvRecord>, fleet: &FleetNames) -> ArchiveSet {
+    let bytes = records.iter().map(retained_bytes).sum();
+    let items = records.iter().map(retained_items).sum();
+    ArchiveSet {
+        archive: source.osv_archive.clone(),
+        records,
+        selection: source.ecosystems.clone(),
+        names: fleet_of_source(source, fleet),
+        built_from: feed_key(source),
+        bytes,
+        items,
+        failed: false,
+    }
+}
+
+
+/// Loads one archive if it needs it, under the caps left by the others; a failure keeps its previous set, marked failed, and leaves the others alone.
+pub fn reload_one(
+    mut current: BTreeMap<PathBuf, ArchiveSet>,
+    source: &FeedSource,
+    stop: &StopProbe,
+    fleet: &FleetNames,
+    base: &FeedLimits,
+    due: DueFn,
+) -> (BTreeMap<PathBuf, ArchiveSet>, usize) {
+    if due(current.get(&source.osv_archive), source, fleet) {
+        let others: Vec<&ArchiveSet> = current.values().filter(|set| set.archive != source.osv_archive).collect();
+        let limits = remaining_limits(base, &others);
+        match load_osv(source, stop, &fleet_of_source(source, fleet), &limits) {
+            Ok(records) => {
+                current.insert(source.osv_archive.clone(), set_of(source, records, fleet));
+                (current, 0)
+            }
+            Err(error) => {
+                let archive = source.osv_archive.display().to_string();
+                warn!(%archive, %error, "OSV archive not loaded, keeping its previous set");
+                current.entry(source.osv_archive.clone()).and_modify(|set| set.failed = true);
+                (current, 1)
+            }
+        }
+    } else {
+        (current, 0)
+    }
+}
+
+
+/// Loads each archive for the fleet's pairs under limits shared by all; the previous set of a failed archive stays and the others load normally. Answers the sets in force and how many archives failed.
+pub fn reload_osv_with(
+    previous: Loaded,
+    settings: &ServiceSettings,
+    stop: &StopProbe,
+    fleet: &FleetNames,
+    base: &FeedLimits,
+    due: DueFn,
+) -> (Loaded, usize) {
+    let wanted: BTreeSet<&PathBuf> = settings.feeds.iter().map(|source| &source.osv_archive).collect();
+    let held: BTreeMap<PathBuf, ArchiveSet> = previous
+        .sets
+        .into_iter()
+        .filter(|set| wanted.contains(&set.archive))
+        .map(|set| (set.archive.clone(), set))
+        .collect();
+    let (mut current, failed) = settings.feeds.iter().fold((held, 0), |(sets, failed_so_far), source| {
+        let (next, failed_now) = reload_one(sets, source, stop, fleet, base, due);
+        (next, failed_so_far + failed_now)
+    });
+    let sets = settings.feeds.iter().filter_map(|source| current.remove(&source.osv_archive)).collect();
+    (
+        Loaded {
+            sets,
+            osv_failed: failed > 0,
+            ..previous
+        },
+        failed,
+    )
+}
+
+
+/// Every archive is read again, whatever it holds.
+pub fn always_due(_held: Option<&ArchiveSet>, _source: &FeedSource, _fleet: &FleetNames) -> bool {
+    true
+}
+
+
+/// Reads every archive again under the default limits.
+pub fn reload_osv(previous: Loaded, settings: &ServiceSettings, stop: &StopProbe, fleet: &FleetNames) -> (Loaded, usize) {
+    reload_osv_with(previous, settings, stop, fleet, &default_limits(), always_due)
 }
 
 
@@ -544,7 +713,20 @@ pub async fn scan_rebuilding(
 
 /// The findings of one inventory, scored on EPSS and KEV (every alias counts), then each one's alias list cut to the store's cap.
 pub fn findings_of(asset: &str, packages: &[Package], records: &[OsvRecord], epss: &EpssScores, kev: &KevCatalogue) -> Vec<AssetFinding> {
-    findings_with_omissions(asset, packages, records, epss, kev).0
+    findings_with_omissions(asset, packages, &[records], epss, kev).0
+}
+
+
+/// The findings of one inventory against each archive's records, sorted, and the count of entries left unmatched; the archives hold disjoint ecosystems.
+pub fn match_sets(packages: &[Package], sets: &[&[OsvRecord]]) -> (Vec<Finding>, usize) {
+    let reports: Vec<_> = sets.iter().map(|records| match_inventory(packages, records)).collect();
+    let mut findings: Vec<Finding> = reports.iter().flat_map(|report| report.findings.iter().cloned()).collect();
+    let mut unmatched: Vec<_> = reports.iter().flat_map(|report| report.unmatched.iter().cloned()).collect();
+    findings.sort();
+    findings.dedup();
+    unmatched.sort();
+    unmatched.dedup();
+    (findings, unmatched.len())
 }
 
 
@@ -552,17 +734,15 @@ pub fn findings_of(asset: &str, packages: &[Package], records: &[OsvRecord], eps
 pub fn findings_with_omissions(
     asset: &str,
     packages: &[Package],
-    records: &[OsvRecord],
+    sets: &[&[OsvRecord]],
     epss: &EpssScores,
     kev: &KevCatalogue,
 ) -> (Vec<AssetFinding>, Omitted) {
-    let matched = match_inventory(packages, records);
-    let unmatched = matched.unmatched.len();
+    let (found, unmatched) = match_sets(packages, sets);
     if unmatched > 0 {
         warn!(unmatched, "packages with an unknown ecosystem or version produced no finding");
     }
-    let unscored: Vec<ScoredFinding> = matched
-        .findings
+    let unscored: Vec<ScoredFinding> = found
         .into_iter()
         .map(|finding| ScoredFinding {
             finding,
@@ -674,13 +854,23 @@ pub fn note_gap(gaps: &mut GapCounts, reason: &str, device: &str) {
 
 /// True when a non-empty selection leaves out the release of a package of a family the matcher knows: no record of that release was loaded.
 pub fn release_outside_selection(selection: &[String], packages: &[Package]) -> bool {
-    !selection.is_empty()
-        && packages.iter().any(|package| {
-            let ecosystem = package.ecosystem.as_str();
-            family_of(ecosystem).is_ok()
-                && !selection.iter().any(|selected| selected == ecosystem)
-                && !(!ecosystem.contains(':') && selection.iter().any(|selected| ecosystem_base(selected) == ecosystem))
-        })
+    packages
+        .iter()
+        .any(|package| family_of(&package.ecosystem).is_ok() && !pair_selected(selection, &package.ecosystem))
+}
+
+
+/// The selections of every loaded archive.
+pub fn selection_of(sets: &[ArchiveSet]) -> Vec<String> {
+    sets.iter().flat_map(|set| set.selection.iter().cloned()).collect()
+}
+
+
+/// True when a package of a known family is held by no loaded archive's names.
+pub fn uncovered_by_sets(sets: &[ArchiveSet], packages: &[Package]) -> bool {
+    packages
+        .iter()
+        .any(|package| sets.iter().all(|set| has_uncovered_package(&set.names, std::slice::from_ref(package))))
 }
 
 
@@ -693,7 +883,8 @@ pub async fn scan_packages(
     now_micros: u64,
     report: &mut RoundReport,
 ) {
-    let (findings, omitted) = findings_with_omissions(asset, packages, feeds.records, feeds.epss, feeds.kev);
+    let records: Vec<&[OsvRecord]> = feeds.sets.iter().map(|set| set.records.as_slice()).collect();
+    let (findings, omitted) = findings_with_omissions(asset, packages, &records, feeds.epss, feeds.kev);
     report.aliases_omitted += omitted.aliases;
     report.kev_omitted += omitted.kev;
     match scan_asset(store.exec, store.rebuild_exec, store.scope, asset, &findings, feeds.kev, now_micros).await {
@@ -723,9 +914,9 @@ pub async fn scan_in_selection(
     now_micros: u64,
     report: &mut RoundReport,
 ) {
-    if release_outside_selection(feeds.selection, packages) {
+    if release_outside_selection(&selection_of(feeds.sets), packages) {
         note_gap(&mut report.gaps, RELEASE_NOT_IN_FEED, asset);
-    } else if has_uncovered_package(feeds.names, packages) {
+    } else if uncovered_by_sets(feeds.sets, packages) {
         note_gap(&mut report.gaps, PACKAGE_NOT_IN_FEED, asset);
     } else {
         scan_packages(store, asset, packages, feeds, now_micros, report).await;
@@ -896,16 +1087,14 @@ pub async fn read_fleet(inputs: &Inputs<'_>, tenant: &str, now_micros: u64, stop
 }
 
 
-/// The OSV records for this round's fleet: read again only when `needs_reload`; a fleet over the cap loads nothing and the previous set stays. Answers the sets and whether a load failed.
+/// The OSV records for this round's fleet: each archive is read again only when `needs_reload`; a fleet over the cap loads nothing and the previous sets stay. Answers the sets and how many loads failed.
 pub fn load_for_fleet(previous: Loaded, settings: &ServiceSettings, fleet: &Fleet, stop: &StopProbe) -> (Loaded, usize) {
-    if !fleet.fitted {
+    if fleet.fitted {
+        reload_osv_with(previous, settings, stop, &fleet.names, &default_limits(), needs_reload)
+    } else {
         let (max, pairs) = (MAX_FLEET_NAMES, fleet.names.pairs);
         let detail = format!("max={max} pairs={pairs}");
         warn!(%detail, "fleet_names_over_cap: the fleet runs more packages than the cap, the loaded records stay");
-        (previous, 0)
-    } else if needs_reload(&previous, &feed_key(settings), &fleet.names) {
-        reload_osv(previous, settings, stop, &fleet.names)
-    } else {
         (previous, 0)
     }
 }
@@ -913,12 +1102,10 @@ pub fn load_for_fleet(previous: Loaded, settings: &ServiceSettings, fleet: &Flee
 
 /// Scans the inventories read against the feeds in force; a missing feed stops the matching.
 pub async fn scan_loaded(store: &Store<'_, '_, '_>, loaded: &Loaded, inventory: &Inventory, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
-    match (&loaded.records, &loaded.kev, &loaded.epss) {
-        (Some(records), Some(kev), Some(epss)) => {
+    match (loaded.sets.is_empty(), &loaded.kev, &loaded.epss) {
+        (false, Some(kev), Some(epss)) => {
             let feeds = Feeds {
-                records,
-                selection: &loaded.selection,
-                names: &loaded.names,
+                sets: &loaded.sets,
                 kev,
                 epss,
             };

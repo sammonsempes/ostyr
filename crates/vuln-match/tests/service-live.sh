@@ -61,22 +61,22 @@ cp /tmp/vuln-feeds/slice.zip "$work/osv.zip"
 cp /tmp/vuln-feeds/kev.json "$work/kev.json"
 cp /tmp/vuln-feeds/epss.csv "$work/epss.csv"
 write_settings() {
-    local prefixes='    "": CC-BY-4.0'
-    [[ "${2:-}" == "no-prefixes" ]] && prefixes='    "NOSUCH-": CC-BY-4.0'
+    local prefixes='      "": CC-BY-4.0'
+    [[ "${2:-}" == "no-prefixes" ]] && prefixes='      "NOSUCH-": CC-BY-4.0'
     cat >"$work/service.yaml" <<YAML
 tenant: acme
 pg_settings: $work/pg.yaml
 audit_file: $work/audit.log
 inventory_dir: $work/inventory
-osv_archive: $work/osv.zip
 kev_file: $work/kev.json
 epss_file: $work/epss.csv
 round_seconds: 10
-feed:
-  sha256: $1
-  prefix_licences:
+feeds:
+  - osv_archive: $work/osv.zip
+    sha256: $1
+    prefix_licences:
 $prefixes
-  allowed_licences: [CC-BY-4.0]
+    allowed_licences: [CC-BY-4.0]
 YAML
 }
 package_json() { printf '[{"ecosystem":"Debian:12","name":"%s","version":"%s"},{"ecosystem":"Debian:12","name":"bash","version":"5.2.15-2"}]' "$1" "$2"; }
