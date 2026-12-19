@@ -11,6 +11,7 @@ mod quarantine;
 mod release;
 mod scope;
 mod shell_claim;
+mod shell_frame;
 mod sign;
 mod store;
 mod update_policy;
