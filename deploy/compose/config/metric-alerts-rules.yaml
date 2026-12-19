@@ -4,4 +4,19 @@ rules:
     condition: {kind: threshold, direction: above, threshold: 0.9, clear: 0.8}
     close_after: 300
     severity: high
-    runbook: https://runbooks.example.org/host-cpu-high
+    runbook: deploy/compose/README.md
+  - id: fleet.disk.root.low
+    metric: system.filesystem.free
+    selector: {mountpoint: /}
+    condition: {kind: threshold, direction: below, threshold: 5368709120, clear: 8589934592}
+    for: 300
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+  - id: fleet.memory.low
+    metric: system.memory.available
+    condition: {kind: threshold, direction: below, threshold: 268435456, clear: 402653184}
+    for: 300
+    close_after: 300
+    severity: medium
+    runbook: deploy/compose/README.md

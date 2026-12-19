@@ -19,6 +19,7 @@ mod rules;
 mod scenarios;
 mod series;
 mod service;
+mod shipped;
 mod stop;
 mod stop_bound;
 #[path = "../common/stub.rs"]
