@@ -3,10 +3,10 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
     AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView,
     DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
-    HostCell, HostRow, HostSeen, LookupView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView,
-    PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView,
-    SeriesReplyView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView,
-    StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
+    HostCell, HostOs, HostRow, HostSeen, LookupView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView,
+    OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView,
+    SeriesPointView, SeriesReplyView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView,
+    StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -597,6 +597,21 @@ pub const HOST_LABEL: &str = "host.id";
 pub const HOST_ROOT_MOUNT: &str = "mountpoint=/";
 
 
+/// The `mountpoint` label the Windows agent writes for the system drive (`agent-windows` `drive_root`).
+pub const HOST_WINDOWS_MOUNT: &str = "mountpoint=C:\\";
+
+
+/// The CMDB attribute that holds the agent's operating system type.
+pub const OS_ATTRIBUTE: &str = "host.os.type";
+
+
+/// One asset read, five series reads and one vulnerability read per workstation row.
+pub const WORKSTATION_CALLS_PER_ROW: usize = 7;
+
+
+pub const HOST_WORD_OS_UNKNOWN: &str = "os unknown";
+
+
 /// One deadline for every series read of one hosts page.
 pub const HOSTS_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -638,46 +653,60 @@ const RATIO_MAX: f64 = 1.0;
 const RATIO_MIN: f64 = 0.0;
 
 
-/// A series the hosts page reads: the metric, the bucket and whether it is the root filesystem only.
+/// A series the hosts page reads: the metric, the bucket and the `mountpoint` label to ask for, if any.
 pub struct SeriesRead {
     pub metric: &'static str,
     pub step: u64,
-    pub root_mount: bool,
+    pub mount: Option<&'static str>,
 }
 
 
 pub const CPU_READ: SeriesRead = SeriesRead {
     metric: "system.cpu.utilization",
     step: HOSTS_CPU_STEP_SECONDS,
-    root_mount: false,
+    mount: None,
 };
 
 
 pub const MEMORY_LIMIT_READ: SeriesRead = SeriesRead {
     metric: "system.memory.limit",
     step: HOSTS_WINDOW_SECONDS,
-    root_mount: false,
+    mount: None,
 };
 
 
 pub const MEMORY_FREE_READ: SeriesRead = SeriesRead {
     metric: "system.memory.available",
     step: HOSTS_WINDOW_SECONDS,
-    root_mount: false,
+    mount: None,
 };
 
 
 pub const DISK_LIMIT_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.limit",
     step: HOSTS_WINDOW_SECONDS,
-    root_mount: true,
+    mount: Some(HOST_ROOT_MOUNT),
+};
+
+
+pub const WINDOWS_DISK_LIMIT_READ: SeriesRead = SeriesRead {
+    metric: "system.filesystem.limit",
+    step: HOSTS_WINDOW_SECONDS,
+    mount: Some(HOST_WINDOWS_MOUNT),
 };
 
 
 pub const DISK_FREE_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.free",
     step: HOSTS_WINDOW_SECONDS,
-    root_mount: true,
+    mount: Some(HOST_ROOT_MOUNT),
+};
+
+
+pub const WINDOWS_DISK_FREE_READ: SeriesRead = SeriesRead {
+    metric: "system.filesystem.free",
+    step: HOSTS_WINDOW_SECONDS,
+    mount: Some(HOST_WINDOWS_MOUNT),
 };
 
 
@@ -714,9 +743,9 @@ pub fn series_path(read: &SeriesRead, host: &str, to: u64) -> String {
     query.append_pair("step", &read.step.to_string());
     query.append_pair("agg", "avg");
     query.append_pair("label", &format!("{HOST_LABEL}={host}"));
-    if read.root_mount {
-        query.append_pair("label", HOST_ROOT_MOUNT);
-    }
+    read.mount.iter().for_each(|mount| {
+        query.append_pair("label", mount);
+    });
     format!("metrics/series?{}", query.finish())
 }
 
@@ -742,14 +771,28 @@ pub fn failure_word(failure: &ApiFailure) -> &'static str {
 }
 
 
+/// The word that holds every further read: the page was already stopped, or the shared deadline has passed.
+pub fn held_word(run: &HostsRun<'_>, stopped: &mut Option<&'static str>) -> Option<&'static str> {
+    let held = stopped.or_else(|| (Instant::now() >= run.until).then_some(HOST_WORD_TIMEOUT));
+    *stopped = held.or(*stopped);
+    held
+}
+
+
+/// The word of a failed read; a busy, forbidden or late answer also stops the reads that share `stopped`.
+pub fn failure_noted(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, failure: &ApiFailure) -> &'static str {
+    let late = Instant::now() >= run.until;
+    let word = if late { HOST_WORD_TIMEOUT } else { failure_word(failure) };
+    *stopped = Some(word).filter(|found| HOST_STOP_WORDS.contains(found)).or(*stopped);
+    word
+}
+
+
 /// One series read: nothing is sent once a read has stopped the page or the deadline has passed.
 pub async fn read_series(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, read: &SeriesRead, host: &str) -> Result<SeriesOutcome, ApiFailure> {
-    let held = stopped.or_else(|| (Instant::now() >= run.until).then_some(HOST_WORD_TIMEOUT));
-    if let Some(word) = held {
-        *stopped = Some(word);
-        Ok(SeriesOutcome::Failed(word))
-    } else {
-        fetch_series(run, stopped, read, host).await
+    match held_word(run, stopped) {
+        Some(word) => Ok(SeriesOutcome::Failed(word)),
+        None => fetch_series(run, stopped, read, host).await,
     }
 }
 
@@ -768,12 +811,7 @@ pub async fn fetch_series(
             Ok(series_points(&bytes, lower, run.to).map_or_else(|failure| SeriesOutcome::Failed(failure_word(&failure)), SeriesOutcome::Points))
         }
         Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
-        Err(failure) => {
-            let late = Instant::now() >= run.until;
-            let word = if late { HOST_WORD_TIMEOUT } else { failure_word(&failure) };
-            *stopped = Some(word).filter(|found| HOST_STOP_WORDS.contains(found)).or(*stopped);
-            Ok(SeriesOutcome::Failed(word))
-        }
+        Err(failure) => Ok(SeriesOutcome::Failed(failure_noted(run, stopped, &failure))),
     }
 }
 
@@ -868,6 +906,155 @@ pub async fn read_hosts(run: &HostsRun<'_>, assets: &[AssetSummaryView]) -> Resu
     let mut rows = Vec::with_capacity(assets.len());
     for asset in assets {
         rows.push(read_host(run, &mut stopped, asset).await?);
+    }
+    Ok(rows)
+}
+
+
+/// The system drive series of an operating system: `/` on Linux, `C:\` on Windows, none for any other.
+pub fn disk_reads(os: &HostOs) -> Option<(&'static SeriesRead, &'static SeriesRead)> {
+    match os {
+        HostOs::Linux => Some((&DISK_LIMIT_READ, &DISK_FREE_READ)),
+        HostOs::Windows => Some((&WINDOWS_DISK_LIMIT_READ, &WINDOWS_DISK_FREE_READ)),
+        HostOs::Other(_) | HostOs::Unknown | HostOs::Failed(_) => None,
+    }
+}
+
+
+/// The operating system of an asset, from its `host.os.type` attribute.
+pub fn os_of(asset: &AssetDetailView) -> HostOs {
+    match asset
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == OS_ATTRIBUTE)
+        .map(|attribute| attribute.value.as_str())
+    {
+        Some("linux") => HostOs::Linux,
+        Some("windows") => HostOs::Windows,
+        Some(other) => HostOs::Other(other.to_owned()),
+        None => HostOs::Unknown,
+    }
+}
+
+
+/// One asset read for the operating system, under the page's shared stop state.
+pub async fn read_os(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id: &str) -> Result<HostOs, ApiFailure> {
+    match held_word(run, stopped) {
+        Some(word) => Ok(HostOs::Failed(word)),
+        None => {
+            let path = format!("assets/{}", encode_asset_id(id));
+            let read = call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None)
+                .await
+                .and_then(|bytes| serde_json::from_slice::<AssetDetailView>(&bytes).map_err(ApiFailure::from))
+                .and_then(|asset| check_asset_detail(&asset, id).map(|()| asset));
+            match read {
+                Ok(asset) => Ok(os_of(&asset)),
+                Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+                Err(failure) => Ok(HostOs::Failed(failure_noted(run, stopped, &failure))),
+            }
+        }
+    }
+}
+
+
+pub fn vuln_cell(view: &VulnAssetView) -> VulnCell {
+    if view.items.is_empty() && !view.truncated && view.skipped == 0 {
+        VulnCell::NoneOpen
+    } else {
+        VulnCell::Open {
+            count: view.items.len() as u64,
+            truncated: view.truncated,
+            skipped: view.skipped,
+        }
+    }
+}
+
+
+/// The vulnerability read of a Linux host; a `404` is nothing open, and its stop state is its own, so a refusal here leaves the metric cells filled.
+pub async fn read_vulns(run: &HostsRun<'_>, vuln_stopped: &mut Option<&'static str>, host: &str) -> Result<VulnCell, ApiFailure> {
+    match held_word(run, vuln_stopped) {
+        Some(word) => Ok(VulnCell::Failed(word)),
+        None if !valid_vuln_asset(host) => Ok(VulnCell::Failed(HOST_WORD_BOUND)),
+        None => {
+            let path = format!("vulnerabilities/assets/{}", encode_asset_id(host));
+            let read = call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None)
+                .await
+                .and_then(|bytes| scan_state_items(&bytes, MAX_VULN_ASSET_ITEMS).map(|()| bytes))
+                .and_then(|bytes| serde_json::from_slice::<VulnAssetView>(&bytes).map_err(ApiFailure::from));
+            match read {
+                Ok(view) => Ok(vuln_cell(&view)),
+                Err(ApiFailure::NotFound) => Ok(VulnCell::NoneOpen),
+                Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+                Err(failure) => Ok(VulnCell::Failed(failure_noted(run, vuln_stopped, &failure))),
+            }
+        }
+    }
+}
+
+
+pub fn disk_without_reads(os: &HostOs) -> HostCell {
+    match os {
+        HostOs::Failed(word) => HostCell::Failed(word),
+        _ => HostCell::Failed(HOST_WORD_OS_UNKNOWN),
+    }
+}
+
+
+/// The seven reads of one workstation, one after the other: the asset, five series and the vulnerabilities (Linux only, the only scanned system).
+pub async fn read_workstation(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    vuln_stopped: &mut Option<&'static str>,
+    asset: &AssetSummaryView,
+    host: &str,
+) -> Result<WorkstationRow, ApiFailure> {
+    let os = read_os(run, stopped, &asset.id).await?;
+    let cpu = read_series(run, stopped, &CPU_READ, host).await?;
+    let memory_limit = read_series(run, stopped, &MEMORY_LIMIT_READ, host).await?;
+    let memory_free = read_series(run, stopped, &MEMORY_FREE_READ, host).await?;
+    let disk = match disk_reads(&os) {
+        Some((limit_read, free_read)) => {
+            let disk_limit = read_series(run, stopped, limit_read, host).await?;
+            let disk_free = read_series(run, stopped, free_read, host).await?;
+            pair_cell(&disk_limit, &disk_free)
+        }
+        None => disk_without_reads(&os),
+    };
+    let vulns = match &os {
+        HostOs::Linux => read_vulns(run, vuln_stopped, host).await?,
+        HostOs::Failed(word) => VulnCell::Failed(word),
+        HostOs::Windows | HostOs::Other(_) | HostOs::Unknown => VulnCell::NotScanned,
+    };
+    let (seen, cpu_percent) = cpu_cells(&cpu);
+    Ok(WorkstationRow {
+        row: HostRow {
+            id: asset.id.clone(),
+            seen,
+            cpu: cpu_percent,
+            memory: pair_cell(&memory_limit, &memory_free),
+            disk,
+        },
+        os,
+        vulns,
+    })
+}
+
+
+/// Only the listed agents among the assets are read, at most `WORKSTATION_CALLS_PER_ROW` calls each, under one deadline.
+pub async fn read_workstations(run: &HostsRun<'_>, listed: &[String], assets: &[AssetSummaryView]) -> Result<Vec<WorkstationRow>, ApiFailure> {
+    let mut stopped: Option<&'static str> = None;
+    let mut vuln_stopped: Option<&'static str> = None;
+    let chosen: Vec<(&AssetSummaryView, &str)> = assets
+        .iter()
+        .filter_map(|asset| {
+            host_of_asset(&asset.id)
+                .filter(|host| listed.iter().any(|id| id == host))
+                .map(|host| (asset, host))
+        })
+        .collect();
+    let mut rows = Vec::with_capacity(chosen.len());
+    for (asset, host) in chosen {
+        rows.push(read_workstation(run, &mut stopped, &mut vuln_stopped, asset, host).await?);
     }
     Ok(rows)
 }

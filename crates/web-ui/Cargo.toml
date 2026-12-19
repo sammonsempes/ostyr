@@ -24,6 +24,7 @@ secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 subtle = "2"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
