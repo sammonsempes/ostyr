@@ -10,6 +10,7 @@ mod property;
 mod quarantine;
 mod release;
 mod scope;
+mod shell_claim;
 mod sign;
 mod store;
 mod update_policy;
