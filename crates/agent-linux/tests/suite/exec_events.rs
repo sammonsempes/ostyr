@@ -199,6 +199,7 @@ fn fixture(monotonic: fn() -> u64) -> Result<Fixture, Box<dyn std::error::Error>
         offset: fixed_offset,
         monotonic,
         line_limit: ENVELOPE_LIMIT,
+        host: None,
         own: OwnProcess {
             pid: OWN_PID,
             initial_namespace: true,
@@ -230,7 +231,7 @@ fn status_events(path: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> 
 #[test]
 fn an_exec_record_is_one_event_with_the_real_ids_and_no_identity_of_the_agent() -> TestResult {
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
-    let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp))?;
+    let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp, None))?;
     assert_eq!(at(&event, "/event/dataset"), DATASET_EXEC);
     assert_eq!(at(&event, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(at(&event, "/process/pid"), SETUID_PID);
@@ -251,10 +252,10 @@ fn a_time_outside_rfc_3339_is_refused_and_counted_not_written() -> TestResult {
     assert_eq!(timestamp_text(FAR_PAST_NANOS, 0), None);
     assert_eq!(timestamp_text(i128::MAX, u64::MAX), None);
     let records = vec![record(FIRST_PID, 0, "a"), record(SECOND_PID, 0, "b")];
-    let (lines, refused) = exec_lines(&records, FAR_FUTURE_NANOS);
+    let (lines, refused) = exec_lines(&records, FAR_FUTURE_NANOS, None);
     assert!(lines.is_empty());
     assert_eq!(refused, PAIR);
-    let (kept, none_refused) = exec_lines(&records, OFFSET_NANOS);
+    let (kept, none_refused) = exec_lines(&records, OFFSET_NANOS, None);
     assert_eq!((kept.len(), none_refused), (PAIR_LEN, 0));
     Ok(())
 }
@@ -288,7 +289,7 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
             ..Losses::default()
         }
     );
-    let line: Value = serde_json::from_str(&status_line(&third, STATUS_STAMP))?;
+    let line: Value = serde_json::from_str(&status_line(&third, STATUS_STAMP, None))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(&line, "/event/dataset"), DATASET_STATUS);
     assert_eq!(at(&line, "/ecs/version"), core_audit::ecs::ECS_VERSION);
@@ -367,6 +368,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     let later = ExecSink {
         monotonic: clock_sixty,
         line_limit: ENVELOPE_LIMIT,
+        host: None,
         own: OwnProcess {
             pid: OWN_PID,
             initial_namespace: true,
@@ -387,6 +389,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     let halfway = ExecSink {
         monotonic: clock_thirty,
         line_limit: ENVELOPE_LIMIT,
+        host: None,
         own: OwnProcess {
             pid: OWN_PID,
             initial_namespace: true,
@@ -528,12 +531,12 @@ fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
 #[test]
 fn every_exec_and_status_line_passes_the_siem_ingest_envelope_check() -> TestResult {
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
-    let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp);
+    let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp, None);
     let status_stamp = status_timestamp(OFFSET_NANOS, 1).ok_or("no status timestamp")?;
-    let status = status_line(&Losses::default(), &status_stamp);
+    let status = status_line(&Losses::default(), &status_stamp, None);
     assert!(siem_ingest::parse::check_message(exec.as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(status.as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(status_line(&Losses::default(), "").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(status_line(&Losses::default(), "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
     Ok(())
 }
 
@@ -611,7 +614,7 @@ fn recursion_misses_are_counted_per_state_and_reach_the_status_line() -> TestRes
         }
     );
     assert!(status_due(&down, None, 0));
-    let line: Value = serde_json::from_str(&status_line(&down, STATUS_STAMP))?;
+    let line: Value = serde_json::from_str(&status_line(&down, STATUS_STAMP, None))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(counts, "/recursion_missed"), RECURSION_FIRST + RECURSION_SECOND);
     assert_eq!(
@@ -663,5 +666,43 @@ fn a_final_status_that_failed_or_was_refused_with_counts_pending_is_logged_not_f
     log_final_status(Ok(false), true, "exec");
     log_final_status(Ok(false), false, "exec");
     log_final_status(Ok(true), true, "exec");
+    Ok(())
+}
+
+
+const HOST_NAME: &str = "lab-host-1";
+
+
+#[test]
+fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> TestResult {
+    let named = fixture(clock_zero)?;
+    let sink = ExecSink {
+        host: Some(HOST_NAME.to_owned()),
+        ..named.sink.clone()
+    };
+    let records = vec![record(LATER_PID, UNPRIVILEGED_UID, "true")];
+    deliver(&sink, Delivery::default(), &drained(records.clone(), KernelDropped::Counted(BIG_DROP)))?;
+    assert!(final_status(
+        &sink,
+        &Losses {
+            limited: 1,
+            ..Losses::default()
+        }
+    )?);
+    let events = spooled(&sink.spool)?;
+    assert!(events.len() >= TRIPLE_LEN);
+    events.iter().for_each(|event| {
+        assert_eq!(at(event, "/host/name"), HOST_NAME);
+        assert_eq!(at(event, "/host/hostname"), HOST_NAME);
+    });
+    let anonymous = fixture(clock_zero)?;
+    deliver(&anonymous.sink, Delivery::default(), &drained(records, KernelDropped::Counted(BIG_DROP)))?;
+    spooled(&anonymous.sink.spool)?
+        .iter()
+        .for_each(|event| assert!(event.pointer("/host").is_none()));
+    let direct: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, Some(HOST_NAME)))?;
+    assert_eq!(at(&direct, "/host/name"), HOST_NAME);
+    let status: Value = serde_json::from_str(&status_line(&Losses::default(), STATUS_STAMP, Some(HOST_NAME)))?;
+    assert_eq!(at(&status, "/host/name"), HOST_NAME);
     Ok(())
 }
