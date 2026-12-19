@@ -19,6 +19,9 @@ pub const MAX_USER_SESSIONS: usize = 100;
 pub const MAX_SESSIONS: usize = 1_000_000;
 
 
+pub const MAX_WORKSTATIONS: usize = 64;
+
+
 /// Why a call to the REST API gave no usable answer; no variant carries text of the API.
 #[derive(Debug, Error)]
 pub enum ApiFailure {
@@ -127,6 +130,8 @@ pub enum WebError {
     UserSessions,
     #[error("max_sessions must be between 1 and {MAX_SESSIONS}")]
     Sessions,
+    #[error("workstations: {0}")]
+    Workstations(&'static str),
     #[error("usage: <web-ui.yaml>")]
     Usage,
 }

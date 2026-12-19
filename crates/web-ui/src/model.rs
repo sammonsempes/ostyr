@@ -314,6 +314,35 @@ pub struct HostRow {
 }
 
 
+/// The operating system cell of a workstation: the two systems the page knows, any other text, no attribute, or the word of a failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostOs {
+    Linux,
+    Windows,
+    Other(String),
+    Unknown,
+    Failed(&'static str),
+}
+
+
+/// The open vulnerabilities of a workstation: a count (`truncated` makes it a lower bound), nothing open, a system never scanned, or a failed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulnCell {
+    Open { count: u64, truncated: bool, skipped: u64 },
+    NoneOpen,
+    NotScanned,
+    Failed(&'static str),
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkstationRow {
+    pub row: HostRow,
+    pub os: HostOs,
+    pub vulns: VulnCell,
+}
+
+
 /// The bound that stopped a risk computation; `limit` stays text and is shown through a fixed table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RiskTruncatedView {
@@ -775,6 +804,7 @@ pub struct Prepared {
     pub sessions: usize,
     pub login: LoginMode,
     pub forwarders: Forwarders,
+    pub workstations: Vec<String>,
 }
 
 
@@ -786,6 +816,7 @@ pub struct WebState {
     pub sessions_max: AtomicUsize,
     pub passkey: AtomicBool,
     pub forwarders: ArcSwap<Forwarders>,
+    pub workstations: ArcSwap<Vec<String>>,
     pub ignored_forwarding: AtomicU64,
     pub refused_forwarding: AtomicU64,
     pub limits: WebLimits,
@@ -864,6 +895,8 @@ pub struct WebConfig {
     pub login: LoginMode,
     #[serde(default)]
     pub trusted_forwarders: String,
+    #[serde(default)]
+    pub workstations: Vec<String>,
 }
 
 

@@ -2,7 +2,7 @@ use crate::harness::{fire, get, get_with, location_of, sign_in, Harness, API_TIM
 use crate::logging;
 use crate::stub::{asset, start_stub, Mode, TOKEN};
 use crate::types::{TestError, TestResult};
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get as route_get, post};
@@ -148,6 +148,7 @@ pub struct Ask {
     pub metric: String,
     pub host: Option<String>,
     pub mount: bool,
+    pub windows: bool,
 }
 
 
@@ -164,6 +165,30 @@ pub struct Doubles {
     pub assets: Vec<String>,
     pub calls: Mutex<Vec<String>>,
     pub rule: fn(&Ask) -> Behaviour,
+    pub os_rule: fn(&str) -> Behaviour,
+    pub vuln_rule: fn(&str) -> Behaviour,
+    pub more: bool,
+}
+
+
+pub struct Rules {
+    pub os: fn(&str) -> Behaviour,
+    pub vulns: fn(&str) -> Behaviour,
+    pub more: bool,
+}
+
+
+pub fn not_found(_id: &str) -> Behaviour {
+    Behaviour::Status(StatusCode::NOT_FOUND)
+}
+
+
+pub fn plain_rules() -> Rules {
+    Rules {
+        os: not_found,
+        vulns: not_found,
+        more: false,
+    }
 }
 
 
@@ -212,6 +237,7 @@ pub fn ask_of(raw: &str) -> Ask {
         metric: find("metric").unwrap_or_else(|| NO_METRIC.to_owned()),
         host: labels.iter().find_map(|label| label.strip_prefix("host.id=")).map(str::to_owned),
         mount: labels.iter().any(|label| label == "mountpoint=/"),
+        windows: labels.iter().any(|label| label == "mountpoint=C:\\"),
     }
 }
 
@@ -219,7 +245,24 @@ pub fn ask_of(raw: &str) -> Ask {
 pub async fn series_handler(State(doubles): State<Arc<Doubles>>, RawQuery(raw): RawQuery) -> Response {
     let text = raw.unwrap_or_else(|| NO_QUERY.to_owned());
     doubles.calls.lock().unwrap_or_else(PoisonError::into_inner).push(text.clone());
-    match (doubles.rule)(&ask_of(&text)) {
+    answer((doubles.rule)(&ask_of(&text))).await
+}
+
+
+pub async fn os_handler(State(doubles): State<Arc<Doubles>>, Path(id): Path<String>) -> Response {
+    doubles.calls.lock().unwrap_or_else(PoisonError::into_inner).push(format!("os:{id}"));
+    answer((doubles.os_rule)(&id)).await
+}
+
+
+pub async fn vuln_handler(State(doubles): State<Arc<Doubles>>, Path(asset): Path<String>) -> Response {
+    doubles.calls.lock().unwrap_or_else(PoisonError::into_inner).push(format!("vuln:{asset}"));
+    answer((doubles.vuln_rule)(&asset)).await
+}
+
+
+pub async fn answer(behaviour: Behaviour) -> Response {
+    match behaviour {
         Behaviour::Points(points) => Json(series_body(&points, &[])).into_response(),
         Behaviour::Newer(points, empty) => Json(series_body(&points, &[empty])).into_response(),
         Behaviour::Raw(body) => body.into_response(),
@@ -238,7 +281,7 @@ pub async fn assets_handler(State(doubles): State<Arc<Doubles>>, headers: Header
         StatusCode::FORBIDDEN.into_response()
     } else if known {
         let items: Vec<Value> = doubles.assets.iter().map(|id| asset(id, "server")).collect();
-        Json(json!({"items": items, "next_cursor": null})).into_response()
+        Json(json!({"items": items, "next_cursor": doubles.more.then_some("c")})).into_response()
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
@@ -250,18 +293,38 @@ pub async fn login_handler() -> Response {
 }
 
 
-pub async fn rig(assets: &[&str], rule: fn(&Ask) -> Behaviour) -> Result<Rig, TestError> {
-    LazyLock::force(&logging::ANCHOR);
-    let doubles = Arc::new(Doubles {
+pub fn api_router(doubles: Arc<Doubles>) -> Router {
+    Router::new()
+        .route("/auth/login", post(login_handler))
+        .route("/assets", route_get(assets_handler))
+        .route("/assets/{id}", route_get(os_handler))
+        .route("/vulnerabilities/assets/{asset}", route_get(vuln_handler))
+        .route("/metrics/series", route_get(series_handler))
+        .with_state(doubles)
+}
+
+
+pub fn doubles_of(assets: &[&str], rule: fn(&Ask) -> Behaviour, rules: &Rules) -> Arc<Doubles> {
+    Arc::new(Doubles {
         assets: assets.iter().map(|id| (*id).to_owned()).collect(),
         calls: Mutex::new(Vec::new()),
         rule,
-    });
-    let router = Router::new()
-        .route("/auth/login", post(login_handler))
-        .route("/assets", route_get(assets_handler))
-        .route("/metrics/series", route_get(series_handler))
-        .with_state(doubles.clone());
+        os_rule: rules.os,
+        vuln_rule: rules.vulns,
+        more: rules.more,
+    })
+}
+
+
+pub async fn rig(assets: &[&str], rule: fn(&Ask) -> Behaviour) -> Result<Rig, TestError> {
+    rig_with(assets, rule, &plain_rules()).await
+}
+
+
+pub async fn rig_with(assets: &[&str], rule: fn(&Ask) -> Behaviour, rules: &Rules) -> Result<Rig, TestError> {
+    LazyLock::force(&logging::ANCHOR);
+    let doubles = doubles_of(assets, rule, rules);
+    let router = api_router(doubles.clone());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address: SocketAddr = listener.local_addr()?;
     tokio::spawn(async move { axum::serve(listener, router).await });
@@ -595,7 +658,7 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
     assert_eq!(host_seen_text(Language::French, &HostSeen::Missing), FRENCH_NA);
     assert_eq!(host_seen_text(Language::English, &HostSeen::Failed("busy")), "n/a (busy)");
     assert_eq!(host_cell_text(Language::English, &HostCell::Percent(DISK_PATTERN_CALLS as u8)), "5%");
-    let empty = hosts_page(Language::English, "tok", &[]).into_string();
+    let empty = hosts_page(Language::English, "tok", &[], false).into_string();
     assert!(empty.contains("No asset."), "{empty}");
     let unreadable = HostRow {
         id: "a\u{202e}b".to_owned(),
@@ -604,7 +667,7 @@ fn the_page_text_covers_every_cell_kind() -> TestResult {
         memory: HostCell::Missing,
         disk: HostCell::Missing,
     };
-    let page = hosts_page(Language::English, "tok", &[unreadable]).into_string();
+    let page = hosts_page(Language::English, "tok", &[unreadable], false).into_string();
     assert!(page.contains("Unreadable asset.") && !page.contains("a\u{202e}b"), "{page}");
     Ok(())
 }
