@@ -39,6 +39,8 @@ pub enum GatewayError {
     OrdersReply,
     #[error("the desktop claim could not be relayed")]
     DesktopUnavailable,
+    #[error("the shell claim could not be relayed")]
+    ShellClaimUnavailable,
     #[error("NATS refused or did not confirm an event: {0}")]
     Publish(PublishErrorKind),
     #[error(transparent)]

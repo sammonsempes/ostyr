@@ -1,6 +1,7 @@
 use crate::error::{encode_failed, not_an_object, GatewayError};
 use crate::model::{Gateway, GatewaySettings, Planned, RefusalCounts, Refusals, Slot, SummaryTask};
 use crate::session::{session_for, settings_of};
+use crate::shell_gate::clear_warned;
 use agent_channel::model::Identity;
 use agent_channel::proto::EventBatch;
 use agent_channel::types::{BoxError, EventSink};
@@ -274,6 +275,14 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         shell_gate_duplicate: refusals.shell_gate_duplicate.load(Ordering::SeqCst),
         shell_gate_tenant_full: refusals.shell_gate_tenant_full.load(Ordering::SeqCst),
         shell_gate_invalid: refusals.shell_gate_invalid.load(Ordering::SeqCst),
+        shell_claim_relayed: refusals.shell_claim_relayed.load(Ordering::SeqCst),
+        shell_claim_no_responder: refusals.shell_claim_no_responder.load(Ordering::SeqCst),
+        shell_claim_timeout: refusals.shell_claim_timeout.load(Ordering::SeqCst),
+        shell_claim_over_cap: refusals.shell_claim_over_cap.load(Ordering::SeqCst),
+        shell_claim_bad_identity: refusals.shell_claim_bad_identity.load(Ordering::SeqCst),
+        shell_claim_reply_oversized: refusals.shell_claim_reply_oversized.load(Ordering::SeqCst),
+        shell_claim_failed: refusals.shell_claim_failed.load(Ordering::SeqCst),
+        shell_claim_no_gate: refusals.shell_claim_no_gate.load(Ordering::SeqCst),
     }
 }
 
@@ -281,6 +290,7 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
 /// Logs the counters and returns what was logged.
 pub fn log_summary(refusals: &Refusals) -> RefusalCounts {
     let counts = refusal_counts(refusals);
+    clear_warned(refusals);
     info!(?counts, "refused batches since the start");
     counts
 }
