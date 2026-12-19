@@ -371,7 +371,10 @@ pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now:
     let sink = &step.env.sink;
     let lines: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .flat_map(|stamp| lost.iter().map(|(index, count)| decoy_lost_line(&lost_text(*index, *count), stamp)))
+        .flat_map(|stamp| {
+            lost.iter()
+                .map(|(index, count)| decoy_lost_line(&lost_text(*index, *count), stamp, sink.host.as_deref()))
+        })
         .collect();
     if !lines.is_empty() {
         if let Err(error) = append_within(&sink.lock, &sink.spool, &sink.sending, sink.settings.load().max_spool_bytes, &lines) {

@@ -144,6 +144,7 @@ fn fixture(run: fn(CommandSpec, Duration) -> UpdateFuture) -> Result<Fixture, Bo
         limits: default_limits(),
         run,
         stamp: fixed_stamp,
+        host: Some("lab-host".to_owned()),
     };
     Ok(Fixture { dir, env })
 }
@@ -752,7 +753,7 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
         advisory_id: None,
         severity: None,
     };
-    let bare_line: Value = serde_json::from_str(&event_line(RUN_ID, &bare, STAMP))?;
+    let bare_line: Value = serde_json::from_str(&event_line(RUN_ID, &bare, STAMP, None))?;
     assert!(at(&bare_line, "/package/version").is_none());
     assert!(at(&bare_line, "/ostyr/update/origin").is_none());
     assert!(at(&bare_line, "/ostyr/update/severity").is_none());
@@ -763,7 +764,9 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
         severity: Some("important".to_owned()),
         ..bare
     };
-    let full_line: Value = serde_json::from_str(&event_line(RUN_ID, &full, STAMP))?;
+    let full_line: Value = serde_json::from_str(&event_line(RUN_ID, &full, STAMP, Some("lab-host")))?;
+    assert_eq!(at(&full_line, "/host/name"), Some(&Value::from("lab-host")));
+    assert!(at(&bare_line, "/host").is_none());
     assert_eq!(at(&full_line, "/package/version"), Some(&Value::from("1")));
     assert_eq!(at(&full_line, "/ostyr/update/severity"), Some(&Value::from("important")));
     let skipped: SkipCounts = [(SkipReason::Malformed, STRING_ROUNDS)].into_iter().collect();
@@ -782,8 +785,8 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
     assert!(at(&summary, "/ostyr/update/skipped/event_too_long").is_none());
     assert!(siem_ingest::parse::check_message(summary_line(&facts, &skipped, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(summary_line(&facts, &skipped, "").as_bytes(), ENVELOPE_LIMIT).is_err());
-    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, "").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, STAMP, Some("lab-host")).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
     Ok(())
 }
 

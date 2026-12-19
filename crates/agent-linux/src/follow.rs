@@ -37,6 +37,7 @@ pub struct Pass {
 pub struct PassContext<'a> {
     pub settings: &'a SourceSettings,
     pub line_limit: usize,
+    pub host: Option<&'a str>,
 }
 
 
@@ -179,7 +180,7 @@ pub fn process_line(pass: Pass, bytes: Vec<u8>, offset: u64, context: &PassConte
         .settings
         .fim
         .as_ref()
-        .and_then(|plan| fim_line(&bytes, context.settings.max_line_bytes, plan));
+        .and_then(|plan| fim_line(&bytes, context.settings.max_line_bytes, plan, context.host));
     match classified {
         Some(json) => Ok(fit(counted, json, offset, context, true)),
         None => ecs_line(counted, bytes, offset, context),
@@ -356,7 +357,11 @@ pub fn read_pass(file: &File, cursor: &Cursor, pending: u64, context: &PassConte
 /// Reads, then settles the pass (append under the lock, then the cursor: a crash between replays, never skips); a read failure is `Undrained`.
 pub fn drain(file: &File, cursor: &mut Cursor, paths: &Paths, settings: &SourceSettings, line_limit: usize) -> Result<Report, SourceError> {
     let pending = file_len(&paths.spool)? + file_len(&paths.sending)?;
-    let context = PassContext { settings, line_limit };
+    let context = PassContext {
+        settings,
+        line_limit,
+        host: paths.host.as_deref(),
+    };
     let pass = read_pass(file, cursor, pending, &context).map_err(|error| SourceError::Undrained(Box::new(error)))?;
     settle_pass(cursor, paths, settings, pass)
 }

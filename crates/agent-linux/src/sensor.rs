@@ -1,6 +1,6 @@
 use crate::blocking::{on_thread, CREDENTIALS_SITE, CREDENTIALS_THREAD, SENSOR_EVENT_SITE, SENSOR_EVENT_THREAD};
 use crate::error::{SensorError, SourceError};
-use crate::exec_events::now_text;
+use crate::exec_events::{now_text, with_host};
 use crate::model::{CommandSpec, PackageList, SensorSettings};
 use crate::packages::read_package_lines;
 use crate::spool::append_locked;
@@ -174,6 +174,7 @@ pub struct SensorEnv {
     pub credentials_file: PathBuf,
     pub run: RunFn,
     pub spawn: SpawnFn,
+    pub host: Option<String>,
 }
 
 
@@ -572,13 +573,16 @@ pub fn read_credentials(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 
-pub fn credentials_event_line(reason: &str, timestamp: &str) -> String {
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "agent.sensor"},
-        "agent": {"sensor": {"name": SENSOR_NAME, "state": CREDENTIALS_OFF, "reason": reason}},
-    })
+pub fn credentials_event_line(reason: &str, timestamp: &str, host: Option<&str>) -> String {
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "agent.sensor"},
+            "agent": {"sensor": {"name": SENSOR_NAME, "state": CREDENTIALS_OFF, "reason": reason}},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -595,7 +599,7 @@ pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
     match fault {
         Some(reason) => {
             tracing::warn!(reason, "tetragon does not export process credentials, the honeytoken rule is blind");
-            let line = credentials_event_line(reason, &now_text());
+            let line = credentials_event_line(reason, &now_text(), env.host.as_deref());
             append_line(env, line)
                 .await
                 .inspect_err(|error| tracing::error!(%error, "credentials event not spooled, the agent stops"))?;
@@ -607,19 +611,22 @@ pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
 
 
 /// The ECS event of a transition (kind `agent.sensor`); the tenant is the channel identity's.
-pub fn sensor_event_line(event: &SensorEvent, timestamp: &str) -> String {
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "agent.sensor"},
-        "agent": {"sensor": {
-            "name": SENSOR_NAME,
-            "state": state_name(event.state),
-            "previous": state_name(event.previous),
-            "since": event.since,
-            "suppressed": event.suppressed,
-        }},
-    })
+pub fn sensor_event_line(event: &SensorEvent, timestamp: &str, host: Option<&str>) -> String {
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "agent.sensor"},
+            "agent": {"sensor": {
+                "name": SENSOR_NAME,
+                "state": state_name(event.state),
+                "previous": state_name(event.previous),
+                "since": event.since,
+                "suppressed": event.suppressed,
+            }},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -696,7 +703,7 @@ pub async fn tick(
     let observation = observe(env).await;
     let (next, action) = step(&supervisor, &observation, now, wall, settings);
     let spooled = match &action.event {
-        Some(event) => append_line(env, sensor_event_line(event, &now_text()))
+        Some(event) => append_line(env, sensor_event_line(event, &now_text(), env.host.as_deref()))
             .await
             .inspect_err(|error| tracing::error!(%error, "sensor event not spooled, the agent stops"))?,
         None => true,

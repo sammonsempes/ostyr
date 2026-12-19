@@ -13,7 +13,7 @@ use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, s
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
-use crate::hostmetrics::statvfs_path;
+use crate::hostmetrics::{read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
@@ -113,7 +113,7 @@ where
 }
 
 
-pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Paths {
+pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: Option<String>) -> Paths {
     Paths {
         export: file.export_path.clone(),
         cursor_file: file.cursor_file.clone(),
@@ -121,6 +121,7 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Path
         sending: suffixed(&agent.spool_file, SENDING_SUFFIX),
         lock: SpoolLock::default(),
         spawn,
+        host,
     }
 }
 
@@ -163,6 +164,7 @@ pub struct UpdateInjection {
     pub deadline: Duration,
     pub answer: HealthHookFn,
     pub unit_run: UpdateRunFn,
+    pub run: UpdateRunFn,
 }
 
 
@@ -176,6 +178,7 @@ pub fn production_update() -> UpdateInjection {
         deadline: Duration::from_secs(HEALTH_DEADLINE_SECONDS),
         answer: Box::new(|_executors| ()),
         unit_run: run_update_command,
+        run: run_update_command,
     }
 }
 
@@ -272,9 +275,17 @@ pub async fn run_linux_with(
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
-    let paths = source_paths(&file, &agent, spawn);
+    let host = read_identity(Path::new(SYSTEM_ROOT), read_bounded).name;
+    let paths = source_paths(&file, &agent, spawn, host.clone());
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
-    announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
+    announce(
+        Path::new(SYSTEM_ROOT),
+        &paths.spool,
+        &paths.lock,
+        read_bounded,
+        now_seconds(),
+        host.as_deref(),
+    )?;
     announce_desktop(update.unit_run, &paths.spool, &paths.lock).await?;
     spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
     let source = Box::pin(async {
@@ -323,6 +334,7 @@ pub async fn run_linux_with(
         deadline,
         answer,
         unit_run: _,
+        run: update_run,
     } = update;
     let healthy = Notify::new();
     let healthy_ref = &healthy;
@@ -357,6 +369,7 @@ pub async fn run_linux_with(
         credentials_file: file.credentials_path.clone(),
         run,
         spawn,
+        host: host.clone(),
     };
     let sensor_audit = shared_log_audit(&log);
     let sensor = Box::pin(async {
@@ -494,9 +507,10 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         max_events: MAX_UPDATE_EVENTS_PER_RUN,
         limits: default_limits(),
-        run: run_update_command,
+        run: update_run,
         stamp: now_text,
         spawn,
+        host: host.clone(),
     };
     let updates = Box::pin(async {
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
@@ -614,6 +628,7 @@ pub async fn run_linux_with(
             monotonic: monotonic_seconds,
             line_limit: line_limit(&agent),
             own: own_process(pid_namespace_inode, std::process::id()),
+            host: host.clone(),
         },
     };
     let exec_audit = shared_log_audit(&log);

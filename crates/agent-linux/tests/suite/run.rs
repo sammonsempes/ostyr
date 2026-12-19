@@ -295,6 +295,154 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
     );
     assert_eq!(spooled.iter().filter(|line| line.contains("ostyr.host_metrics")).count(), LEN_TWO);
     assert!(spooled.iter().any(|line| line.contains("agent.capabilities")));
+    let hosted = host_marker()?;
+    assert!(spooled
+        .iter()
+        .filter(|line| line.contains("agent.capabilities"))
+        .all(|line| line.contains(&hosted)));
+    assert!(spooled
+        .iter()
+        .filter(|line| line.contains("ostyr.file_probe.status"))
+        .all(|line| line.contains(&hosted)));
+    Ok(())
+}
+
+
+fn host_marker() -> Result<String, Box<dyn std::error::Error>> {
+    let name = agent_linux::hostmetrics::parse_hostname(&fs::read_to_string("/proc/sys/kernel/hostname")?).ok_or("host name refused")?;
+    Ok(format!("\"host\":{{\"hostname\":\"{name}\",\"name\":\"{name}\"}}"))
+}
+
+
+#[tokio::test]
+async fn the_credentials_event_of_the_running_agent_names_its_host() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("process-cred"), "false")?;
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_active,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    let hosted = host_marker()?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    let credentials: Vec<&String> = spooled.iter().filter(|line| line.contains("credentials_off")).collect();
+    assert_eq!(credentials.len(), 1);
+    assert!(credentials.iter().all(|line| line.contains(&hosted)));
+    Ok(())
+}
+
+
+const FIM_TABLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../linux-fim/roles/linux.yaml");
+
+
+const FIM_WRITE_PASSWD: &str = include_str!("../fixtures/fim/write-passwd.json");
+
+
+fn injected_with(update: UpdateInjection) -> Injected {
+    Injected {
+        desktop_root: unused_root(),
+        desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+        probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+        spawn: spawn_named,
+        site: agent_linux::site_drain::production_site_config(),
+        journal: agent_linux::journal::run_journalctl,
+        install_root: PathBuf::from(NO_INSTALL_ROOT),
+        update,
+    }
+}
+
+
+#[tokio::test]
+async fn the_fim_line_of_the_running_agent_names_its_host() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("planted.tsv"), "/root/passwords.txt\t64769\t4708\n")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    let mut settings = fs::read_to_string(&config)?;
+    settings.push_str(&format!(
+        "fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n",
+        root = dir.path().display()
+    ));
+    fs::write(&config, settings)?;
+    append(&dir.path().join("export.json"), FIM_WRITE_PASSWD)?;
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    let hosted = host_marker()?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    let fim: Vec<&String> = spooled.iter().filter(|line| line.contains("agent.fim")).collect();
+    assert_eq!(fim.len(), 1);
+    assert!(fim.iter().all(|line| line.contains(&hosted)));
+    Ok(())
+}
+
+
+const APT_LISTING: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/apt-security.txt");
+
+
+fn apt_runner(spec: agent_linux::model::CommandSpec, deadline: Duration) -> agent_linux::types::UpdateFuture {
+    if spec.program == std::path::Path::new(agent_linux::updates::APT_PATH) {
+        Box::pin(async { Ok(APT_LISTING.to_vec()) })
+    } else {
+        unit_reads_active(spec, deadline)
+    }
+}
+
+
+#[tokio::test]
+async fn the_update_event_of_the_running_agent_names_its_host_through_the_injected_runner() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let mut settings = fs::read_to_string(&config)?;
+    settings.push_str("updates:\n  manager: apt\n");
+    fs::write(&config, settings)?;
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            run: apt_runner,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    let hosted = host_marker()?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    let updates: Vec<&String> = spooled.iter().filter(|line| line.contains("\"dataset\":\"ostyr.updates\"")).collect();
+    assert!(!updates.is_empty());
+    assert!(updates.iter().all(|line| line.contains(&hosted)));
     Ok(())
 }
 
@@ -322,8 +470,9 @@ fn the_source_paths_come_from_the_agent_spool() -> TestResult {
     let config = write_files(dir.path())?;
     let file = core_config::load::load_file::<LinuxFile>(&config)?;
     let agent = agent_channel::agent_app::load_agent_file(&file.agent_file)?;
-    let paths = source_paths(&file, &agent, spawn_named);
+    let paths = source_paths(&file, &agent, spawn_named, Some("lab-host".to_owned()));
     assert_eq!(paths.spool, agent.spool_file);
+    assert_eq!(paths.host.as_deref(), Some("lab-host"));
     assert!(paths.sending.to_string_lossy().ends_with("spool.sending"));
     Ok(())
 }

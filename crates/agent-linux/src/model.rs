@@ -858,6 +858,7 @@ pub struct UpdateEnv {
     pub run: UpdateRunFn,
     pub stamp: StampFn,
     pub spawn: SpawnFn,
+    pub host: Option<String>,
 }
 
 
@@ -997,6 +998,7 @@ pub struct Paths {
     pub sending: PathBuf,
     pub lock: SpoolLock,
     pub spawn: SpawnFn,
+    pub host: Option<String>,
 }
 
 

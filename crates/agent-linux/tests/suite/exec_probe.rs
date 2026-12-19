@@ -267,6 +267,7 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
             offset: fixed_offset,
             monotonic: fixed_clock,
             line_limit: ENVELOPE_LIMIT,
+            host: None,
             own: OwnProcess {
                 pid: OWN_PID,
                 initial_namespace: true,
@@ -1441,6 +1442,7 @@ fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, B
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
             })),
+            host: None,
             own: OwnProcess {
                 pid: OWN_PID,
                 initial_namespace,
