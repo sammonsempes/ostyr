@@ -51,6 +51,33 @@ pub fn fleet_selected(names: &FleetNames, ecosystem: &str, name: &str) -> bool {
 }
 
 
+/// True when a package of this ecosystem is inside the selection: an empty selection takes everything, else the exact name or the bare family of a selected name.
+pub fn pair_selected(selection: &[String], ecosystem: &str) -> bool {
+    selection.is_empty()
+        || selection.iter().any(|selected| selected == ecosystem)
+        || (!ecosystem.contains(':') && selection.iter().any(|selected| ecosystem_base(selected) == ecosystem))
+}
+
+
+/// The pairs of the fleet that a selection takes.
+pub fn pairs_of_selection(fleet: &FleetNames, selection: &[String]) -> FleetNames {
+    let mut names = FleetNames::default();
+    fleet
+        .exact
+        .iter()
+        .flat_map(|(name, ecosystems)| {
+            ecosystems
+                .iter()
+                .filter(|ecosystem| pair_selected(selection, ecosystem))
+                .map(move |ecosystem| (name, ecosystem))
+        })
+        .for_each(|(name, ecosystem)| {
+            add_name(&mut names, ecosystem, name, usize::MAX);
+        });
+    names
+}
+
+
 /// The record with only the affected entries the fleet runs; `None` when none is left.
 pub fn restrict_to_fleet(record: OsvRecord, names: &FleetNames) -> Option<OsvRecord> {
     let affected: Vec<_> = record

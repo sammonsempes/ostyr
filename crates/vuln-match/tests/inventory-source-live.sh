@@ -136,15 +136,15 @@ pg_settings: $work/pg.yaml
 audit_file: $work/audit.log
 inventory_dir: $work/inventory
 ${1:-}
-osv_archive: $work/osv.zip
 kev_file: $work/kev.json
 epss_file: $work/epss.csv
 round_seconds: 10
-feed:
-  sha256: $(cat /tmp/vuln-inv/osv.sha256)
-  prefix_licences:
-    "DSA-": CC0-1.0
-  allowed_licences: [CC0-1.0]
+feeds:
+  - osv_archive: $work/osv.zip
+    sha256: $(cat /tmp/vuln-inv/osv.sha256)
+    prefix_licences:
+      "DSA-": CC0-1.0
+    allowed_licences: [CC0-1.0]
 YAML
 }
 rounds() { grep -c "round done" "$work/service.log" || true; }

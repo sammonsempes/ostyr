@@ -62,22 +62,22 @@ cp /tmp/vuln-real/epss.csv "$work/epss.csv"
 sha="$(sha256sum "$work/osv.zip" | cut -d' ' -f1)"
 selection=""
 if [[ -z "$UNFILTERED" ]]; then
-    selection="  ecosystems: [$(printf '%s' "$ECOSYSTEMS" | sed 's/ /, /g')]"
+    selection="    ecosystems: [$(printf '%s' "$ECOSYSTEMS" | sed 's/ /, /g')]"
 fi
 cat >"$work/service.yaml" <<YAML
 tenant: acme
 pg_settings: $work/pg.yaml
 audit_file: $work/audit.log
 inventory_dir: $work/inventory
-osv_archive: $work/osv.zip
 kev_file: $work/kev.json
 epss_file: $work/epss.csv
 round_seconds: 10
-feed:
-  sha256: $sha
-  prefix_licences:
-    "": CC-BY-4.0
-  allowed_licences: [CC-BY-4.0]
+feeds:
+  - osv_archive: $work/osv.zip
+    sha256: $sha
+    prefix_licences:
+      "": CC-BY-4.0
+    allowed_licences: [CC-BY-4.0]
 $selection
 YAML
 printf '%s' '[{"ecosystem":"Debian:12","name":"openssl","version":"3.0.9-1"},{"ecosystem":"Debian:12","name":"bash","version":"5.2.15-2"},{"ecosystem":"Debian:12","name":"curl","version":"7.88.1-10"},{"ecosystem":"Debian:12","name":"sudo","version":"1.9.13p3-1"}]' >"$work/inventory/real-1.json"

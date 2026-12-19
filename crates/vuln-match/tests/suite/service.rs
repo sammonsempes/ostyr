@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use crate::fake_store;
 use crate::fleet::fleet_of;
+use crate::loaded::{built_from_of, first_feed, names_of, records_of};
 use crate::site;
 use crate::types;
 use core_config::reload::{reload, ReloadOutcome};
@@ -13,7 +14,7 @@ use tempfile::tempdir;
 use tokio::sync::watch::{channel, Receiver};
 use types::TestResult;
 use vuln_match::error::SourceError;
-use vuln_match::feed::idle_probe;
+use vuln_match::feed::{default_limits, idle_probe};
 use vuln_match::heartbeat::{health_of, Health, ALL_ASSETS_FAILED, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use vuln_match::model::FleetNames;
 use vuln_match::service::Inputs;
@@ -218,16 +219,19 @@ fn a_reload_is_audited_under_tenant_all_and_start_only_changes_are_refused() -> 
 fn the_feeds_load_from_their_files() -> TestResult {
     let dir = tempdir()?;
     let (_site, settings) = site_in(dir.path())?;
-    assert_eq!(load_osv(&settings, &idle_probe(), &site_fleet())?.len(), 1);
+    assert_eq!(
+        load_osv(first_feed(&settings)?, &idle_probe(), &site_fleet(), &default_limits())?.len(),
+        1
+    );
     assert!(load_kev(&settings)?.ids.contains(CVE));
     assert_eq!(load_epss(&settings)?.scores.get(CVE), Some(&SCORE));
     let (catalogues, degraded) = refresh(Loaded::default(), &settings);
     assert_eq!(degraded, 0);
-    assert!(catalogues.records.is_none() && catalogues.kev.is_some() && catalogues.epss.is_some());
+    assert!(catalogues.sets.is_empty() && catalogues.kev.is_some() && catalogues.epss.is_some());
     let loaded = loaded_of(&settings)?;
-    assert!(loaded.records.is_some() && loaded.kev.is_some() && loaded.epss.is_some());
-    assert_eq!(loaded.names, site_fleet());
-    assert_eq!(loaded.built_from, Some(feed_key(&settings)));
+    assert!(records_of(&loaded).is_some() && loaded.kev.is_some() && loaded.epss.is_some());
+    assert_eq!(names_of(&loaded), site_fleet());
+    assert_eq!(built_from_of(&loaded), Some(feed_key(first_feed(&settings)?)));
     Ok(())
 }
 
@@ -245,9 +249,12 @@ fn a_feed_that_fails_keeps_the_previous_set_and_is_counted() -> TestResult {
     let (kept, osv_failed) = reload_osv(refreshed, &settings, &idle_probe(), &site_fleet());
     let degraded = catalogues_failed + osv_failed;
     assert_eq!(degraded, FEEDS);
-    assert_eq!(kept.records.as_ref().map(Vec::len), Some(1));
+    assert_eq!(records_of(&kept).as_ref().map(Vec::len), Some(1));
     assert_eq!(
-        kept.records.as_ref().and_then(|records| records.first()).map(|record| record.id.as_str()),
+        records_of(&kept)
+            .as_ref()
+            .and_then(|records| records.first())
+            .map(|record| record.id.as_str()),
         Some("DSA-1")
     );
     assert!(kept.kev.is_some_and(|kev| kev.ids.contains(CVE)));
@@ -266,9 +273,12 @@ fn a_feed_that_never_loaded_stays_absent() -> TestResult {
     let (catalogues, catalogues_failed) = refresh(Loaded::default(), &settings);
     let (loaded, osv_failed) = reload_osv(catalogues, &settings, &idle_probe(), &site_fleet());
     assert_eq!(catalogues_failed + osv_failed, FEEDS);
-    assert!(loaded.osv_failed && loaded.built_from.is_none());
-    assert!(loaded.records.is_none() && loaded.kev.is_none() && loaded.epss.is_none());
-    assert!(matches!(load_osv(&settings, &idle_probe(), &site_fleet()), Err(LoadError::Open(_))));
+    assert!(loaded.osv_failed && built_from_of(&loaded).is_none());
+    assert!(records_of(&loaded).is_none() && loaded.kev.is_none() && loaded.epss.is_none());
+    assert!(matches!(
+        load_osv(first_feed(&settings)?, &idle_probe(), &site_fleet(), &default_limits()),
+        Err(LoadError::Open(_))
+    ));
     assert!(matches!(load_kev(&settings), Err(LoadError::Open(_))));
     assert!(matches!(load_epss(&settings), Err(LoadError::Open(_))));
     Ok(())
@@ -281,11 +291,26 @@ fn a_swapped_archive_is_refused_by_its_checksum() -> TestResult {
     let (site, settings) = site_in(dir.path())?;
     let swapped = build_archive(&[("DSA-9.json", &RECORD.replace("DSA-1", "DSA-9"))])?;
     fs::write(&site.archive, &swapped)?;
-    assert!(matches!(load_osv(&settings, &idle_probe(), &site_fleet()), Err(LoadError::Osv(_))));
+    assert!(matches!(
+        load_osv(first_feed(&settings)?, &idle_probe(), &site_fleet(), &default_limits()),
+        Err(LoadError::Osv(_))
+    ));
     fs::write(&site.settings, settings_text(&site, &sha_of(&swapped), ROUND_SECONDS))?;
-    assert_eq!(load_osv(&load_settings(&site.settings)?, &idle_probe(), &site_fleet())?.len(), 1);
+    assert_eq!(
+        load_osv(
+            first_feed(&load_settings(&site.settings)?)?,
+            &idle_probe(),
+            &site_fleet(),
+            &default_limits()
+        )?
+        .len(),
+        1
+    );
     fs::write(&site.archive, b"")?;
-    assert!(matches!(load_osv(&settings, &idle_probe(), &site_fleet()), Err(LoadError::Osv(_))));
+    assert!(matches!(
+        load_osv(first_feed(&settings)?, &idle_probe(), &site_fleet(), &default_limits()),
+        Err(LoadError::Osv(_))
+    ));
     Ok(())
 }
 
@@ -297,7 +322,16 @@ fn an_archive_with_a_bad_entry_still_loads_the_good_ones() -> TestResult {
     let archive = build_archive(&[("DSA-1.json", RECORD), ("bad.json", "not json")])?;
     fs::write(&site.archive, &archive)?;
     fs::write(&site.settings, settings_text(&site, &sha_of(&archive), ROUND_SECONDS))?;
-    assert_eq!(load_osv(&load_settings(&site.settings)?, &idle_probe(), &site_fleet())?.len(), 1);
+    assert_eq!(
+        load_osv(
+            first_feed(&load_settings(&site.settings)?)?,
+            &idle_probe(),
+            &site_fleet(),
+            &default_limits()
+        )?
+        .len(),
+        1
+    );
     Ok(())
 }
 
@@ -444,10 +478,6 @@ async fn a_round_without_a_feed_or_a_clock_scans_nothing() -> TestResult {
     fs::write(site.inventory.join("a.json"), VULNERABLE)?;
     let store = FakeStore::default();
     let full = loaded_of(&settings)?;
-    let no_records = Loaded {
-        records: None,
-        ..loaded_of(&settings)?
-    };
     let no_kev = Loaded {
         kev: None,
         ..loaded_of(&settings)?
@@ -456,11 +486,19 @@ async fn a_round_without_a_feed_or_a_clock_scans_nothing() -> TestResult {
         epss: None,
         ..loaded_of(&settings)?
     };
-    for loaded in [&no_records, &no_kev, &no_epss] {
+    for loaded in [&no_kev, &no_epss] {
         let report = round(&store, &settings, loaded, NOW).await?;
         assert!(report.skipped);
         assert_eq!(report.unhealthy, Some(FEEDS_OR_CLOCK));
     }
+    let no_records = Loaded {
+        sets: Vec::new(),
+        ..loaded_of(&settings)?
+    };
+    fs::remove_file(&site.archive)?;
+    let report = round(&store, &settings, &no_records, NOW).await?;
+    assert!(report.skipped);
+    assert_eq!((report.unhealthy, report.osv_failed), (Some(FEEDS_OR_CLOCK), 1));
     assert_eq!(round(&store, &settings, &full, 0).await?.unhealthy, Some(FEEDS_OR_CLOCK));
     assert!(store.scans.lock().map_err(|_poisoned| "poisoned")?.is_empty());
     Ok(())
@@ -568,7 +606,7 @@ fn an_osv_set_with_no_record_is_refused_and_the_previous_set_stays() -> TestResu
     let loaded = loaded_of(&settings)?;
     let unlicensed = without_licences(&site)?;
     assert!(matches!(
-        load_osv(&unlicensed, &idle_probe(), &site_fleet()),
+        load_osv(first_feed(&unlicensed)?, &idle_probe(), &site_fleet(), &default_limits()),
         Err(LoadError::Empty { feed: "osv" })
     ));
     let empty = build_archive(&[])?;
@@ -576,13 +614,13 @@ fn an_osv_set_with_no_record_is_refused_and_the_previous_set_stays() -> TestResu
     fs::write(&site.settings, settings_text(&site, &sha_of(&empty), ROUND_SECONDS))?;
     let emptied = load_settings(&site.settings)?;
     assert!(matches!(
-        load_osv(&emptied, &idle_probe(), &site_fleet()),
+        load_osv(first_feed(&emptied)?, &idle_probe(), &site_fleet(), &default_limits()),
         Err(LoadError::Empty { feed: "osv" })
     ));
     let (kept, degraded) = reload_osv(loaded, &emptied, &idle_probe(), &site_fleet());
     assert_eq!(degraded, 1);
     assert!(kept.osv_failed);
-    assert_eq!(kept.records.as_ref().map(Vec::len), Some(1));
+    assert_eq!(records_of(&kept).as_ref().map(Vec::len), Some(1));
     Ok(())
 }
 
@@ -637,9 +675,9 @@ async fn a_record_with_hundreds_of_aliases_is_stored_with_a_cut_list_and_its_ale
     let loaded = loaded_of(&settings)?;
     let kev = loaded.kev.as_ref().ok_or("no kev")?;
     let epss = loaded.epss.as_ref().ok_or("no epss")?;
-    let records = loaded.records.as_ref().ok_or("no records")?;
+    let records = records_of(&loaded).ok_or("no records")?;
     let packages = vuln_match::inventory::read_inventory(&site.inventory.join("k-1.json"))?;
-    let findings = findings_of("k-1", &packages, records, epss, kev);
+    let findings = findings_of("k-1", &packages, &records, epss, kev);
     let first = findings.first().ok_or("no finding")?;
     let max = vuln_match::limits::MAX_ALIASES_PER_FINDING;
     assert_eq!(first.scored.finding.cve_aliases.len(), max);
@@ -723,9 +761,9 @@ async fn a_finding_outside_the_grammar_is_counted_and_raises_no_alert() -> TestR
     let loaded = loaded_of(&settings)?;
     let kev = loaded.kev.as_ref().ok_or("no kev")?;
     let epss = loaded.epss.as_ref().ok_or("no epss")?;
-    let records = loaded.records.as_ref().ok_or("no records")?;
+    let records = records_of(&loaded).ok_or("no records")?;
     let packages = vuln_match::inventory::read_inventory(&site.inventory.join("k-1.json"))?;
-    let mut findings = findings_of("k-1", &packages, records, epss, kev);
+    let mut findings = findings_of("k-1", &packages, &records, epss, kev);
     let mut bad = findings.first().ok_or("none")?.clone();
     bad.scored.finding.record_id = "bad id".to_owned();
     findings.push(bad);
@@ -860,7 +898,7 @@ fn the_ecosystem_names_of_the_settings_are_a_bounded_ascii_list() -> TestResult 
     let with = |names: &str| {
         base.replace(
             &format!("allowed_licences: [{OPEN}]"),
-            &format!("allowed_licences: [{OPEN}]\n  ecosystems: {names}"),
+            &format!("allowed_licences: [{OPEN}]\n    ecosystems: {names}"),
         )
     };
     let too_many = format!("[{}]", vec!["Debian"; vuln_match::limits::MAX_FEED_ECOSYSTEMS + 1].join(", "));
@@ -881,15 +919,13 @@ fn the_ecosystem_names_of_the_settings_are_a_bounded_ascii_list() -> TestResult 
     let at_cap = format!("[{}]", vec!["Rocky Linux:9.3"; vuln_match::limits::MAX_FEED_ECOSYSTEMS].join(", "));
     fs::write(&site.settings, with(&at_cap))?;
     assert_eq!(
-        load_settings(&site.settings)?.feed.ecosystems.len(),
+        first_feed(&load_settings(&site.settings)?)?.ecosystems.len(),
         vuln_match::limits::MAX_FEED_ECOSYSTEMS
     );
     fs::write(&site.settings, with("[Debian:12, Debian:11]"))?;
     let selected = load_settings(&site.settings)?;
-    assert_eq!(selected.feed.ecosystems, ["Debian:12", "Debian:11"]);
-    assert!(settings_state(&selected)
-        .get("ecosystems")
-        .is_some_and(|value| value.contains("Debian:11")));
+    assert_eq!(first_feed(&selected)?.ecosystems, ["Debian:12", "Debian:11"]);
+    assert!(settings_state(&selected).get("feeds").is_some_and(|value| value.contains("Debian:11")));
     Ok(())
 }
 
@@ -899,10 +935,15 @@ fn a_selected_ecosystem_with_no_entry_leaves_the_feed_empty() -> TestResult {
     let dir = tempdir()?;
     let (site, _settings) = site_in(dir.path())?;
     let base = fs::read_to_string(&site.settings)?;
-    let selection = format!("allowed_licences: [{OPEN}]\n  ecosystems: [Nowhere:1]");
+    let selection = format!("allowed_licences: [{OPEN}]\n    ecosystems: [Nowhere:1]");
     fs::write(&site.settings, base.replace(&format!("allowed_licences: [{OPEN}]"), &selection))?;
     assert!(matches!(
-        load_osv(&load_settings(&site.settings)?, &idle_probe(), &site_fleet()),
+        load_osv(
+            first_feed(&load_settings(&site.settings)?)?,
+            &idle_probe(),
+            &site_fleet(),
+            &default_limits()
+        ),
         Err(LoadError::Empty { feed: "osv" })
     ));
     Ok(())
@@ -915,7 +956,7 @@ fn a_stop_during_the_feed_refresh_keeps_the_previous_osv_set() -> TestResult {
     let (_site, settings) = site_in(dir.path())?;
     let loaded = loaded_of(&settings)?;
     let (sender, receiver) = tokio::sync::watch::channel(true);
-    let outcome = load_osv(&settings, &receiver, &site_fleet());
+    let outcome = load_osv(first_feed(&settings)?, &receiver, &site_fleet(), &default_limits());
     assert!(
         matches!(outcome, Err(LoadError::Osv(vuln_match::error::FeedError::Stopped))),
         "{outcome:?}"
@@ -923,7 +964,7 @@ fn a_stop_during_the_feed_refresh_keeps_the_previous_osv_set() -> TestResult {
     let (kept, degraded) = reload_osv(loaded, &settings, &receiver, &site_fleet());
     assert_eq!(degraded, 1);
     assert!(kept.osv_failed);
-    assert_eq!(kept.records.as_ref().map(Vec::len), Some(1));
+    assert_eq!(records_of(&kept).as_ref().map(Vec::len), Some(1));
     drop(sender);
     Ok(())
 }

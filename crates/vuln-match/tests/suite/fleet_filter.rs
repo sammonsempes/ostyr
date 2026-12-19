@@ -1,6 +1,7 @@
 #![cfg(unix)]
 use crate::fake_store::{executor, FakeStore};
 use crate::fleet::fleet_of;
+use crate::loaded::{built_from_of, first_feed, names_of, records_of};
 use crate::site::{build_archive, settings_text, sha_of, write_site, Site, OPEN, RECORD, ROUND_SECONDS, TENANT, VULNERABLE};
 use crate::types::TestResult;
 use core_pg::scope::tenant_scope;
@@ -19,8 +20,8 @@ use vuln_match::model::{FeedSettings, FleetNames, OsvRecord, Package};
 use vuln_match::osv::parse_record;
 use vuln_match::service::names_of_devices;
 use vuln_match::service::{
-    feed_key, load_osv, load_settings, needs_reload, nothing_usable, refresh, reload_osv, scan_round, Inputs, LoadError, Loaded, RoundReport,
-    ServiceSettings, PACKAGE_NOT_IN_FEED,
+    feed_key, feed_settings_of, load_osv, load_settings, needs_reload, nothing_usable, refresh, reload_osv, scan_round, ArchiveSet, FeedSource,
+    Inputs, LoadError, Loaded, RoundReport, ServiceSettings, PACKAGE_NOT_IN_FEED,
 };
 use vuln_match::source::{DeviceScan, Scan};
 use vuln_match::types::StopProbe;
@@ -378,8 +379,8 @@ async fn a_first_round_reads_the_inventory_then_loads_only_its_names() -> TestRe
     let store = FakeStore::default();
     let (report, loaded) = round(&store, &settings, start(&settings)?).await?;
     assert_eq!((report.scanned, report.osv_failed, report.findings), (1, 0, 1));
-    assert_eq!(loaded.names, fleet_of(&[("Debian:12", "curl"), ("Debian:12", "bash")]));
-    assert_eq!(loaded.built_from, Some(feed_key(&settings)));
+    assert_eq!(names_of(&loaded), fleet_of(&[("Debian:12", "curl"), ("Debian:12", "bash")]));
+    assert_eq!(built_from_of(&loaded), Some(feed_key(first_feed(&settings)?)));
     assert!(!loaded.osv_failed);
     assert_eq!(open_findings(&store, "web-1")?, Some(1));
     Ok(())
@@ -397,7 +398,7 @@ async fn an_unchanged_archive_setting_and_fleet_are_not_loaded_again() -> TestRe
     let (second, kept) = round(&store, &settings, loaded.clone()).await?;
     assert_eq!((second.osv_failed, second.scanned), (0, 1));
     assert!(!kept.osv_failed);
-    assert_eq!(kept.records, loaded.records);
+    assert_eq!(records_of(&kept), records_of(&loaded));
     Ok(())
 }
 
@@ -409,16 +410,16 @@ async fn a_pair_the_loaded_records_lack_loads_again_and_a_removed_package_does_n
     let settings = settings_of(&fixture)?;
     let store = FakeStore::default();
     let (_first, loaded) = round(&store, &settings, start(&settings)?).await?;
-    assert_eq!(loaded.names, fleet_of(&[("Debian:12", "curl")]));
+    assert_eq!(names_of(&loaded), fleet_of(&[("Debian:12", "curl")]));
     inventory(&fixture, &[("web-1", VULNERABLE)])?;
     let (grown, widened) = round(&store, &settings, loaded).await?;
     assert_eq!((grown.osv_failed, grown.scanned), (0, 1));
-    assert_eq!(widened.names, fleet_of(&[("Debian:12", "curl"), ("Debian:12", "bash")]));
+    assert_eq!(names_of(&widened), fleet_of(&[("Debian:12", "curl"), ("Debian:12", "bash")]));
     garble(&fixture)?;
     inventory(&fixture, &[("web-1", CURL)])?;
     let (shrunk, kept) = round(&store, &settings, widened.clone()).await?;
     assert_eq!((shrunk.osv_failed, shrunk.scanned), (0, 1));
-    assert_eq!(kept.names, widened.names);
+    assert_eq!(names_of(&kept), names_of(&widened));
     Ok(())
 }
 
@@ -433,20 +434,20 @@ async fn a_change_of_the_licence_or_any_feed_setting_loads_again() -> TestResult
     garble(&fixture)?;
     let variants = [
         rewritten(&fixture, "allowed_licences: [CC0-1.0]", "allowed_licences: [CC0-1.0, CC-BY-4.0]")?,
-        rewritten(&fixture, "\"DSA-\": CC0-1.0", "\"DSA-\": CC0-1.0\n    \"DSB-\": CC0-1.0")?,
+        rewritten(&fixture, "\"DSA-\": CC0-1.0", "\"DSA-\": CC0-1.0\n      \"DSB-\": CC0-1.0")?,
         rewritten(
             &fixture,
             "allowed_licences: [CC0-1.0]",
-            "allowed_licences: [CC0-1.0]\n  ecosystems: [Debian:12]",
+            "allowed_licences: [CC0-1.0]\n    ecosystems: [Debian:12]",
         )?,
         rewritten(&fixture, &sha_of(&fixture.good), &"0".repeat(SHA_CHARS))?,
     ];
     for changed in &variants {
-        assert_ne!(feed_key(changed), feed_key(&settings));
+        assert_ne!(feed_key(first_feed(changed)?), feed_key(first_feed(&settings)?));
         let (report, kept) = round(&store, changed, loaded.clone()).await?;
         assert_eq!(report.osv_failed, 1, "{:?}", changed.feed);
         assert!(kept.osv_failed);
-        assert_eq!(kept.built_from, loaded.built_from);
+        assert_eq!(built_from_of(&kept), built_from_of(&loaded));
     }
     Ok(())
 }
@@ -465,7 +466,7 @@ async fn a_change_of_the_archive_path_loads_again_from_the_new_path() -> TestRes
     let changed = rewritten(&fixture, &fixture.site.archive.display().to_string(), &moved.display().to_string())?;
     let (report, kept) = round(&store, &changed, loaded).await?;
     assert_eq!((report.osv_failed, report.scanned), (0, 1));
-    assert_eq!(kept.built_from, Some(feed_key(&changed)));
+    assert_eq!(built_from_of(&kept), Some(feed_key(first_feed(&changed)?)));
     Ok(())
 }
 
@@ -474,27 +475,28 @@ async fn a_change_of_the_archive_path_loads_again_from_the_new_path() -> TestRes
 fn the_reload_rule_names_each_of_its_causes() -> TestResult {
     let fixture = fixture()?;
     let settings = settings_of(&fixture)?;
-    let key = feed_key(&settings);
+    let source = first_feed(&settings)?;
     let fleet = fleet_of(&[("Debian:12", "curl")]);
-    let loaded = Loaded {
+    let set = ArchiveSet {
+        archive: source.osv_archive.clone(),
+        records: Vec::new(),
+        selection: Vec::new(),
         names: fleet.clone(),
-        built_from: Some(key.clone()),
-        ..Loaded::default()
+        built_from: feed_key(source),
+        bytes: 0,
+        items: 0,
+        failed: false,
     };
-    assert!(!needs_reload(&loaded, &key, &fleet));
-    assert!(!needs_reload(&loaded, &key, &FleetNames::default()));
-    assert!(needs_reload(&Loaded::default(), &key, &fleet));
-    assert!(needs_reload(
-        &Loaded {
-            osv_failed: true,
-            ..loaded.clone()
-        },
-        &key,
-        &fleet
-    ));
-    assert!(needs_reload(&loaded, &key, &fleet_of(&[("Debian:12", "bash")])));
-    let other = (key.0.with_extension("other"), key.1.clone());
-    assert!(needs_reload(&loaded, &other, &fleet));
+    assert!(!needs_reload(Some(&set), source, &fleet));
+    assert!(!needs_reload(Some(&set), source, &FleetNames::default()));
+    assert!(needs_reload(None, source, &fleet));
+    assert!(needs_reload(Some(&ArchiveSet { failed: true, ..set.clone() }), source, &fleet));
+    assert!(needs_reload(Some(&set), source, &fleet_of(&[("Debian:12", "bash")])));
+    let other = FeedSource {
+        osv_archive: source.osv_archive.with_extension("other"),
+        ..source.clone()
+    };
+    assert!(needs_reload(Some(&set), &other, &fleet));
     Ok(())
 }
 
@@ -536,8 +538,8 @@ async fn an_empty_fleet_loads_an_empty_set_and_is_healthy() -> TestResult {
     let (report, loaded) = round(&store, &settings, start(&settings)?).await?;
     assert_eq!((report.osv_failed, report.scanned, report.skipped), (0, 0, false));
     assert_eq!(health_of(&report), Health::Healthy);
-    assert_eq!(loaded.records.as_ref().map(Vec::len), Some(0));
-    assert_eq!(loaded.names.pairs, 0);
+    assert_eq!(records_of(&loaded).as_ref().map(Vec::len), Some(0));
+    assert_eq!(names_of(&loaded).pairs, 0);
     Ok(())
 }
 
@@ -550,11 +552,11 @@ async fn an_empty_archive_is_refused_even_for_an_empty_fleet() -> TestResult {
     fs::write(&fixture.site.archive, &empty)?;
     fs::write(&fixture.site.settings, settings_text(&fixture.site, &sha_of(&empty), ROUND_SECONDS))?;
     let settings = settings_of(&fixture)?;
-    let outcome = load_osv(&settings, &idle_probe(), &FleetNames::default());
+    let outcome = load_osv(first_feed(&settings)?, &idle_probe(), &FleetNames::default(), &default_limits());
     assert!(matches!(outcome, Err(LoadError::Empty { feed: "osv" })), "{outcome:?}");
     let (report, loaded) = round(&FakeStore::default(), &settings, start(&settings)?).await?;
     assert_eq!(report.osv_failed, 1);
-    assert!(loaded.records.is_none());
+    assert!(records_of(&loaded).is_none());
     Ok(())
 }
 
@@ -567,11 +569,24 @@ async fn the_records_the_licences_refuse_to_the_fleet_are_a_refused_load_not_an_
     let sha = sha_of(&both);
     fs::write(&fixture.site.settings, settings_text(&fixture.site, &sha, ROUND_SECONDS))?;
     let base = fs::read_to_string(&fixture.site.settings)?;
-    fs::write(&fixture.site.settings, base.replace("  prefix_licences:\n    \"DSA-\": CC0-1.0\n", ""))?;
+    fs::write(
+        &fixture.site.settings,
+        base.replace("    prefix_licences:\n      \"DSA-\": CC0-1.0\n", ""),
+    )?;
     let unlicensed = settings_of(&fixture)?;
-    let outcome = load_osv(&unlicensed, &idle_probe(), &fleet_of(&[("Debian:12", "curl")]));
+    let outcome = load_osv(
+        first_feed(&unlicensed)?,
+        &idle_probe(),
+        &fleet_of(&[("Debian:12", "curl")]),
+        &default_limits(),
+    );
     assert!(matches!(outcome, Err(LoadError::Empty { feed: "osv" })), "{outcome:?}");
-    let unrelated = load_osv(&unlicensed, &idle_probe(), &fleet_of(&[("Debian:12", "bash")]))?;
+    let unrelated = load_osv(
+        first_feed(&unlicensed)?,
+        &idle_probe(),
+        &fleet_of(&[("Debian:12", "bash")]),
+        &default_limits(),
+    )?;
     assert!(unrelated.is_empty());
     Ok(())
 }
@@ -590,10 +605,10 @@ async fn a_failed_inventory_read_changes_nothing_and_loads_nothing() -> TestResu
     assert_eq!(report.unhealthy, Some(INVENTORY_UNREADABLE));
     assert_eq!(report.osv_failed, 0);
     assert_eq!(
-        (kept.names.clone(), kept.built_from.clone(), kept.osv_failed),
-        (loaded.names, loaded.built_from, false)
+        (names_of(&kept).clone(), built_from_of(&kept).clone(), kept.osv_failed),
+        (names_of(&loaded), built_from_of(&loaded), false)
     );
-    assert_eq!(kept.records, loaded.records);
+    assert_eq!(records_of(&kept), records_of(&loaded));
     Ok(())
 }
 
@@ -612,7 +627,7 @@ async fn a_stop_in_the_middle_of_the_inventory_read_changes_nothing_and_loads_no
     let (report, kept) = round_with(&store, &settings, loaded.clone(), &stop).await?;
     assert!(report.stopped && report.skipped);
     assert_eq!((report.osv_failed, report.scanned), (0, 0));
-    assert_eq!((kept.names, kept.osv_failed), (loaded.names, false));
+    assert_eq!((names_of(&kept), kept.osv_failed), (names_of(&loaded), false));
     Ok(())
 }
 
@@ -644,7 +659,10 @@ async fn a_fleet_over_the_cap_loads_nothing_keeps_the_loaded_set_and_gaps_its_un
     assert_eq!(report.osv_failed, 0);
     assert_eq!(report.gaps.get(PACKAGE_NOT_IN_FEED).map(|(devices, _name)| *devices), Some(BIG_FILES));
     assert_eq!(report.scanned, 1);
-    assert_eq!((kept.names, kept.built_from, kept.osv_failed), (loaded.names, loaded.built_from, false));
+    assert_eq!(
+        (names_of(&kept), built_from_of(&kept), kept.osv_failed),
+        (names_of(&loaded), built_from_of(&loaded), false)
+    );
     assert!(text_of(&capture).contains("fleet_names_over_cap"));
     Ok(())
 }
@@ -658,7 +676,10 @@ fn the_load_line_names_the_fleet_counts() -> TestResult {
     fs::write(&fixture.site.settings, settings_text(&fixture.site, &sha_of(&both), ROUND_SECONDS))?;
     let settings = settings_of(&fixture)?;
     let (capture, dispatch) = capturing();
-    let loaded = with_default(&dispatch, || load_osv(&settings, &idle_probe(), &fleet_of(&[("Debian:12", "curl")])))?;
+    let source = first_feed(&settings)?;
+    let loaded = with_default(&dispatch, || {
+        load_osv(source, &idle_probe(), &fleet_of(&[("Debian:12", "curl")]), &default_limits())
+    })?;
     assert_eq!(loaded.len(), 1);
     let text = text_of(&capture);
     assert!(text.contains("OSV archive read"), "{text}");
@@ -676,7 +697,7 @@ fn a_digest_mismatch_after_matching_entries_publishes_nothing_and_keeps_the_prev
     let fleet = fleet_of(&[("Debian:12", "curl")]);
     let mut tampered = fixture.good.clone();
     tampered.extend_from_slice(b"appended");
-    let outcome = load_feed_reader(tampered.as_slice(), &settings.feed, &default_limits(), &fleet);
+    let outcome = load_feed_reader(tampered.as_slice(), &feed_settings_of(first_feed(&settings)?), &default_limits(), &fleet);
     assert!(matches!(outcome, Err(FeedError::ChecksumMismatch { .. })), "{outcome:?}");
     let (previous, failed) = reload_osv(Loaded::default(), &settings, &idle_probe(), &fleet);
     assert_eq!(failed, 0);
@@ -685,8 +706,8 @@ fn a_digest_mismatch_after_matching_entries_publishes_nothing_and_keeps_the_prev
     assert_eq!(failed_again, 1);
     assert!(kept.osv_failed);
     assert_eq!(
-        (kept.records, kept.names, kept.built_from),
-        (previous.records, previous.names, previous.built_from)
+        (records_of(&kept), names_of(&kept), built_from_of(&kept)),
+        (records_of(&previous), names_of(&previous), built_from_of(&previous))
     );
     Ok(())
 }

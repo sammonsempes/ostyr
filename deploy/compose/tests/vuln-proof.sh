@@ -135,7 +135,7 @@ cp "$FIXTURES/epss_sample.csv" "$FEEDS/epss.csv"
 chmod 0644 "$FEEDS"/osv.zip "$FEEDS"/kev.json "$FEEDS"/epss.csv
 archive_sha="$(sha256sum "$FEEDS/osv.zip" | cut -d' ' -f1)"
 before_rounds="$(count_logs 'round done')"
-sed -i "s|^  sha256: \"$ZERO_SHA\"\$|  sha256: \"$archive_sha\"|" "$SETTINGS"
+sed -i "s|^    sha256: \"$ZERO_SHA\"\$|    sha256: \"$archive_sha\"|" "$SETTINGS"
 printf 'vuln_pin_set_in_vm_copy %s\n' "$(grep -c "sha256: \"$archive_sha\"" "$SETTINGS")"
 LOG_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker kill -s HUP "$VULN_CONTAINER" >/dev/null

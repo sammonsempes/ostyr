@@ -3309,9 +3309,9 @@ vuln_files_are_pinned() {
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
     [[ -n "$module_tenant" && "$module_tenant" == "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" ]] \
         && [[ "$(cat "$CONFIG_DIR/vuln.yaml")" == "$(printf '%s\n' "tenant: $module_tenant" 'pg_settings: /etc/ostyr/vuln-pg.yaml' 'audit_file: /var/lib/ostyr-vuln/audit.log' \
-            'inventory_dir: /var/lib/ostyr-vuln/inventory' 'inventory_source: clickhouse:/etc/ostyr/vuln-ch.yaml' 'osv_archive: /var/lib/ostyr-vuln-feeds/osv.zip' \
+            'inventory_dir: /var/lib/ostyr-vuln/inventory' 'inventory_source: clickhouse:/etc/ostyr/vuln-ch.yaml' \
             'kev_file: /var/lib/ostyr-vuln-feeds/kev.json' 'epss_file: /var/lib/ostyr-vuln-feeds/epss.csv' 'round_seconds: 3600' 'heartbeat_file: /run/ostyr-heartbeat/vuln' \
-            'feed:' "  sha256: \"$VULN_ZERO_SHA256\"" '  prefix_licences:' '    "": CC-BY-4.0' '  allowed_licences: [CC-BY-4.0]' '  ecosystems: [Debian:12]')" ]] \
+            'feeds:' '  - osv_archive: /var/lib/ostyr-vuln-feeds/osv.zip' "    sha256: \"$VULN_ZERO_SHA256\"" '    prefix_licences:' '      "": CC-BY-4.0' '    allowed_licences: [CC-BY-4.0]' '    ecosystems: [Debian:12]')" ]] \
         && [[ "$(cat "$CONFIG_DIR/vuln-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/vuln_pg_password' \
             'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 60')" ]] \
         && [[ "$(cat "$CONFIG_DIR/vuln-ch.yaml")" == "$(printf '%s\n' 'url: "https://clickhouse:8443"' 'user: events' 'password_file: /run/secrets/vuln_clickhouse_password' \

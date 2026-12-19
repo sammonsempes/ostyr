@@ -94,13 +94,13 @@ pub fn write_site(dir: &Path, pg_port: u16, ca_pem: &str) -> Result<Site, Box<dy
 
 pub fn settings_text(site: &Site, sha256: &str, round_seconds: u64) -> String {
     format!(
-        "tenant: {TENANT}\npg_settings: {}\naudit_file: {}\ninventory_dir: {}\nosv_archive: {}\nkev_file: {}\nepss_file: {}\nround_seconds: {round_seconds}\n\
-         feed:\n  sha256: {sha256}\n  prefix_licences:\n    \"DSA-\": {OPEN}\n  allowed_licences: [{OPEN}]\n",
+        "tenant: {TENANT}\npg_settings: {}\naudit_file: {}\ninventory_dir: {}\nkev_file: {}\nepss_file: {}\nround_seconds: {round_seconds}\n\
+         feeds:\n  - osv_archive: {}\n    sha256: {sha256}\n    prefix_licences:\n      \"DSA-\": {OPEN}\n    allowed_licences: [{OPEN}]\n",
         site.pg.display(),
         site.audit.display(),
         site.inventory.display(),
-        site.archive.display(),
         site.kev.display(),
         site.epss.display(),
+        site.archive.display(),
     )
 }
