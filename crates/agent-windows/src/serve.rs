@@ -13,6 +13,8 @@ use crate::error::RunError;
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
 use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive, LockError};
+use crate::metrics::MetricsHooks;
+use crate::metrics_system::{no_metrics, production_metrics};
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
@@ -25,8 +27,8 @@ use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionC
 use crate::settings::{audit_file_of, check_entries, observed_start_load, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{
-    InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge, SharedObserved,
-    StageHook, SweepFn,
+    InterruptWait, IsolateWithFn, ListingFn, MetricsSource, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge,
+    SharedObserved, StageHook, SweepFn,
 };
 use crate::update_confirm::{watch_job, watched_marker, WATCH_THREAD};
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
@@ -518,7 +520,8 @@ pub fn one_round(
             let defender = report.defender;
             let defender_spool_full = report.defender_spool_full;
             let winget = report.winget;
-            info!(polled, defender, defender_spool_full, winget, "round done");
+            let metrics = report.metrics;
+            info!(polled, defender, defender_spool_full, winget, metrics, "round done");
         }
         Err(error) => {
             let category = error.to_string();
@@ -561,14 +564,15 @@ pub fn stoppable_run(run_fn: RunFn, stopping: &AtomicBool, request: &RunRequest<
 }
 
 
-/// Rounds until a stop arrives or `max_rounds` rounds ran.
+/// Rounds until a stop arrives or `max_rounds` rounds ran; `metrics` gives the host-metrics hooks (production passes `production_metrics`, `None` off Windows).
 pub fn serve_rounds(
     started: &Started,
     site: (&Path, &Path),
     limits: (u64, RunFn, Pace),
     stop: (&Receiver<()>, &AtomicBool),
-    lost: Option<&SharedGauge>,
+    extras: (Option<&SharedGauge>, MetricsSource),
 ) -> Stop {
+    let (lost, metrics) = extras;
     let (max_rounds, run_fn, pace) = limits;
     let (state_dir, spool) = site;
     let (stop_receiver, stopping) = stop;
@@ -588,10 +592,7 @@ pub fn serve_rounds(
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
     };
-    let mut round = RoundState {
-        winget: Some(production_winget()),
-        ..RoundState::default()
-    };
+    let mut round = round_with(metrics());
     let mut stopped = false;
     (0..max_rounds)
         .find_map(|_| {
@@ -599,6 +600,22 @@ pub fn serve_rounds(
             stopped.then_some(Stop::Interrupted)
         })
         .unwrap_or(Stop::RoundCap)
+}
+
+
+/// What the production rounds start with: the winget hooks and, where the platform has readers, the host-metrics hooks.
+pub fn production_round() -> RoundState {
+    round_with(production_metrics())
+}
+
+
+/// The production winget hooks and the given host-metrics hooks.
+pub fn round_with(metrics: Option<MetricsHooks>) -> RoundState {
+    RoundState {
+        winget: Some(production_winget()),
+        metrics,
+        ..RoundState::default()
+    }
 }
 
 
@@ -684,7 +701,7 @@ pub async fn start(
         max_rounds,
         (run_fn, pace, judge),
         (interrupt, &NO_HOOKS, None, session, None),
-        keep_stage,
+        (keep_stage, no_metrics),
     )
     .await
 }
@@ -843,15 +860,16 @@ pub async fn start_with(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
-    stage: StageHook,
+    extras: (StageHook, MetricsSource),
 ) -> Result<(), ServeError> {
+    let (stage, metrics) = extras;
     start_with_isolation(
         state_dir,
         spool,
         max_rounds,
         parts,
         wiring,
-        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named, stage),
+        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named, stage, metrics),
     )
     .await
 }
@@ -941,14 +959,14 @@ pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart:
 }
 
 
-/// `start_with` with the isolate and status calls given: production passes `ISOLATE_FN`, `LISTING_FN` and `RANGE_FN`, a test passes fakes.
+/// `start_with` with the isolate and status calls and the metrics source given: production passes `ISOLATE_FN`, `LISTING_FN`, `RANGE_FN` and `production_metrics`, a test passes fakes.
 pub async fn start_with_isolation(
     state_dir: &Path,
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
-    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session, held_lock) = wiring;
@@ -984,7 +1002,7 @@ pub async fn start_with_isolation(
             (&state_owned, &spool_owned),
             (max_rounds, run_fn, pace),
             (&stop_receiver, &worker_flag),
-            lost.as_ref(),
+            (lost.as_ref(), calls.5),
         )
     })
     .map_err(rounds_failed)?;

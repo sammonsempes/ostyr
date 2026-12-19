@@ -3,6 +3,7 @@
 use crate::agent_log::{install_agent_log, LogGauge, MAX_LOG_BYTES};
 use crate::install::PROGRAM_PATH;
 use crate::lock::{lock_path, take_lock_with, try_lock_exclusive};
+use crate::metrics_system::production_metrics;
 use crate::model::LOCK_ATTEMPTS;
 use crate::run::run_process;
 use crate::serve::{
@@ -10,7 +11,7 @@ use crate::serve::{
     StartError, MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
-use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, Pace, RunFn, SpawnBridgeFn, StageHook};
+use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, MetricsSource, Pace, RunFn, SpawnBridgeFn, StageHook};
 use crate::update_confirm::{append_state_line, start_gate, ConfirmOps, Gate, PRODUCTION_CONFIRM};
 use crate::update_install::location_matches;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
@@ -105,6 +106,7 @@ pub struct ServiceConfig {
     pub session: SessionConfig,
     pub location: LocationFn,
     pub stage: StageHook,
+    pub metrics: MetricsSource,
     pub confirm: ConfirmOps,
 }
 
@@ -132,6 +134,7 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
     },
     location: service_location,
     stage: keep_stage,
+    metrics: production_metrics,
     confirm: PRODUCTION_CONFIRM,
 };
 
@@ -281,7 +284,7 @@ pub fn run_prepared(prepared: Prepared, stops: Receiver<StopReason>, hooks: &Hoo
         config.max_rounds,
         (config.run_fn, config.pace, config.judge),
         (stop_wait(notified), hooks, Some(gauge), config.session, Some(lock)),
-        config.stage,
+        (config.stage, config.metrics),
     ));
     done.store(true, Ordering::SeqCst);
     join_bridge(bridge);

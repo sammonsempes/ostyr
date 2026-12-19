@@ -104,7 +104,11 @@ struct Case {
 }
 
 
-const REFUSALS: [Case; 16] = [
+const REFUSALS: [Case; 17] = [
+    Case {
+        text: b"interval_seconds: 30\n",
+        word: "section_not_allowed",
+    },
     Case {
         text: b"audit_file: other\n",
         word: "section_not_allowed",

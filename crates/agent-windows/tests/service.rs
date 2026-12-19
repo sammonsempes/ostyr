@@ -15,6 +15,7 @@ use agent_channel::spool_dirs::accept_any_entries;
 use agent_channel::types::EntriesJudge;
 use agent_windows::agent_log::LogGauge;
 use agent_windows::error::{PollError, RunError};
+use agent_windows::metrics::MetricsHooks;
 use agent_windows::model::{ChannelState, PollEnv, RunEnd, RunRequest, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, SECURITY, WEVTUTIL_PATH};
 use agent_windows::poll::poll_channel;
 use agent_windows::serve::{
@@ -190,6 +191,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         session: idle_session(),
         location: || Ok(()),
         stage: agent_windows::serve::keep_stage,
+        metrics: agent_windows::metrics_system::no_metrics,
         confirm: agent_windows::service::PRODUCTION.confirm,
     }
 }
@@ -930,5 +932,81 @@ fn the_production_service_config_carries_the_production_gate() -> TestResult {
         PRODUCTION.confirm.swap,
         agent_windows::update_swap::production_swap as fn(_) -> _
     ));
+    Ok(())
+}
+
+
+fn unreadable_cpu() -> io::Result<sys_windows::host_metrics::CpuTimes> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn unreadable_memory() -> io::Result<sys_windows::host_metrics::MemoryStatus> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn one_millisecond() -> u64 {
+    1
+}
+
+
+fn unreadable_drive_type(_root: &str) -> io::Result<u32> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn unreadable_disk(_root: &str) -> io::Result<sys_windows::host_metrics::DiskSpace> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn a_computer() -> Option<String> {
+    Some("PC-02".to_owned())
+}
+
+
+fn fake_hooks() -> Option<MetricsHooks> {
+    Some(MetricsHooks {
+        cpu: unreadable_cpu,
+        memory: unreadable_memory,
+        uptime_milliseconds: one_millisecond,
+        drive_type: unreadable_drive_type,
+        disk_space: unreadable_disk,
+        computer_name: a_computer,
+    })
+}
+
+
+#[test]
+fn service_run_hands_its_config_metrics_source_down_to_the_rounds() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let mut sampling = config(TWO_ROUNDS, instantly);
+    sampling.metrics = fake_hooks;
+    assert_eq!(run_hooked(&made, sampling, &hooked, stops)?, u32::from(EXIT_ROUND_CAP));
+    let spooled = fs::read_to_string(&made.spool)?;
+    assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
+    Ok(())
+}
+
+
+#[test]
+fn service_run_with_no_metrics_source_spools_no_host_metrics_line() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    assert_eq!(
+        run_hooked(&made, config(TWO_ROUNDS, instantly), &hooked, stops)?,
+        u32::from(EXIT_ROUND_CAP)
+    );
+    let spooled = fs::read_to_string(&made.spool).or_else(|error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(String::new()),
+        _ => Err(error),
+    })?;
+    assert!(!spooled.contains("ostyr.host_metrics"), "{spooled}");
     Ok(())
 }

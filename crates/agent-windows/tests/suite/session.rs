@@ -14,21 +14,26 @@ use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_channel::types::{ExecuteFn, PauseFuture, SpawnFn};
 use agent_windows::error::RunError;
 use agent_windows::install::hex_text;
+use agent_windows::metrics::MetricsHooks;
+use agent_windows::metrics_system::{no_metrics, production_metrics};
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{exit_number, keep_stage, start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
+use agent_windows::service::PRODUCTION;
 use agent_windows::session::{
     boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, FAILURE_CUT_MARKER,
     MAX_FAILURE_CHARS,
 };
-use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn, StageHook};
+use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, MetricsSource, RangeReadFn, StageHook};
 use serde_json::json;
 use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
 use std::fs;
 use std::future::{pending, ready};
+use std::io;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::ptr::fn_addr_eq;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
@@ -559,7 +564,11 @@ fn update_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, exe
 }
 
 
-fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook)) -> TestResult {
+fn run_isolation(
+    made: &Site,
+    config: SessionConfig,
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
+) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
     let agent_path = made.state.join("agent.yaml");
@@ -591,7 +600,7 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
     run_isolation(
         &made,
         config_with(isolate_then_wait_for_restart),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -611,7 +620,7 @@ fn start_with_gives_the_session_a_kill_executor_that_runs_the_production_termina
     run_isolation(
         &made,
         config_with(kill_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -631,7 +640,7 @@ fn start_with_gives_the_session_a_change_policy_executor_that_applies_through_th
     run_isolation(
         &made,
         config_with(change_policy_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let applied: Vec<serde_json::Value> = spooled
@@ -716,7 +725,7 @@ fn a_service_stop_ends_a_held_confirmation_as_unconfirmed_through_the_production
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(held_change_then_stop), None),
-                (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
+                (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
             ),
         )
         .await
@@ -758,7 +767,7 @@ fn start_with_spawn(spawn: SpawnFn) -> Result<Result<(), ServeError>, Box<dyn st
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session), None),
-                (applied_fake, active_fake, range_fake, spawn, keep_stage),
+                (applied_fake, active_fake, range_fake, spawn, keep_stage, no_metrics),
             ),
         )
         .await
@@ -954,7 +963,7 @@ fn start_with_gives_the_session_an_update_executor_that_stages_through_the_produ
     run_isolation(
         &made,
         config_with(update_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<serde_json::Value> = spooled
@@ -975,5 +984,94 @@ fn start_with_gives_the_session_an_update_executor_that_stages_through_the_produ
     );
     let audit = fs::read_to_string(made.state.join("audit-log"))?;
     assert!(audit.contains("update.stage_started") && audit.contains("command.update"), "{audit}");
+    Ok(())
+}
+
+
+fn host_line_written(spool: &Path) -> bool {
+    fs::read_to_string(spool).is_ok_and(|text| text.contains("ostyr.host_metrics"))
+}
+
+
+fn wait_for_host_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, _executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async move {
+        let mut polls = 0;
+        while !host_line_written(&agent.spool_file) && polls < KILL_LINE_POLLS {
+            tokio::time::sleep(KILL_LINE_POLL).await;
+            polls += 1;
+        }
+        SESSION_CYCLES
+    })
+}
+
+
+fn unreadable_cpu() -> io::Result<sys_windows::host_metrics::CpuTimes> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn unreadable_memory() -> io::Result<sys_windows::host_metrics::MemoryStatus> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+
+fn one_millisecond() -> u64 {
+    1
+}
+
+
+fn unreadable_drive_type(_root: &str) -> io::Result<u32> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn unreadable_disk(_root: &str) -> io::Result<sys_windows::host_metrics::DiskSpace> {
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+
+fn a_computer() -> Option<String> {
+    Some("PC-02".to_owned())
+}
+
+
+fn fake_hooks() -> Option<MetricsHooks> {
+    Some(MetricsHooks {
+        cpu: unreadable_cpu,
+        memory: unreadable_memory,
+        uptime_milliseconds: one_millisecond,
+        drive_type: unreadable_drive_type,
+        disk_space: unreadable_disk,
+        computer_name: a_computer,
+    })
+}
+
+
+#[test]
+fn start_with_isolation_hands_the_metrics_source_it_is_given_to_the_rounds() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation(
+        &made,
+        config_with(wait_for_host_line),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, fake_hooks),
+    )?;
+    let spooled = fs::read_to_string(&made.spool)?;
+    assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
+    Ok(())
+}
+
+
+#[test]
+fn the_production_service_config_wires_production_metrics() -> TestResult {
+    assert!(fn_addr_eq(PRODUCTION.metrics, production_metrics as MetricsSource));
+    assert!(!fn_addr_eq(PRODUCTION.metrics, fake_hooks as MetricsSource));
+    Ok(())
+}
+
+
+#[test]
+fn no_metrics_gives_no_hooks() -> TestResult {
+    assert!(no_metrics().is_none());
     Ok(())
 }

@@ -15,6 +15,8 @@ mod install;
 mod isolation_endpoints;
 #[cfg(unix)]
 mod lock;
+mod metrics;
+mod metrics_settings;
 mod room;
 #[cfg(unix)]
 mod serve;

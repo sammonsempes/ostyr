@@ -119,6 +119,7 @@ fn an_open_desktop_order_reaches_the_production_worker_through_the_entry_point()
                     crate::isolation_common::ranged,
                     spawn_named,
                     keep_stage,
+                    agent_windows::metrics_system::no_metrics,
                 ),
             ),
         )

@@ -32,6 +32,7 @@ pub const ALPHABET_EXTRA: &[u8] = b" \n:-_[],";
 
 
 pub const NUMERIC_KEYS: &[&str] = &[
+    "interval_seconds",
     "poll_interval_seconds",
     "batch",
     "defender_interval_seconds",
@@ -69,6 +70,22 @@ pub const MIN_SPOOL_BYTES: u64 = 1_048_576;
 pub const MAX_SPOOL_BYTES_CEILING: u64 = 1_073_741_824;
 
 
+pub const MIN_METRICS_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_METRICS_INTERVAL_SECONDS: u64 = 60;
+
+
+pub const MAX_METRICS_INTERVAL_SECONDS: u64 = 3_600;
+
+
+/// One drive letter each, so at most the 26 letters of the alphabet.
+pub const MAX_MOUNTS: usize = 26;
+
+
+pub const DEFAULT_MOUNT: &str = "c";
+
+
 pub const MAX_AUDIT_FILE_BYTES: usize = 64;
 
 
@@ -91,8 +108,30 @@ pub struct Settings {
     pub deadline_seconds: u64,
     pub max_spool_bytes: u64,
     pub audit_file: Option<String>,
+    pub metrics: MetricsSettings,
     #[serde(skip)]
     pub policy_sha256: Option<String>,
+}
+
+
+/// The host-metrics section: `mounts` lists drive letters (`c`, `d`), the agent builds `X:\` itself; never in the policy overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsSettings {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub mounts: Vec<String>,
+}
+
+
+impl Default for MetricsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: DEFAULT_METRICS_INTERVAL_SECONDS,
+            mounts: vec![DEFAULT_MOUNT.to_owned()],
+        }
+    }
 }
 
 
@@ -108,6 +147,7 @@ impl Default for Settings {
             deadline_seconds: QUERY_DEADLINE_SECONDS,
             max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
             audit_file: None,
+            metrics: MetricsSettings::default(),
             policy_sha256: None,
         }
     }
@@ -127,6 +167,10 @@ pub enum SettingsError {
     UnknownChannel { index: usize },
     #[error("setting `channels[{index}]` repeats an earlier entry")]
     DuplicateChannel { index: usize },
+    #[error("setting `metrics.mounts[{index}]` is not a single drive letter")]
+    BadMount { index: usize },
+    #[error("setting `metrics.mounts[{index}]` repeats an earlier drive")]
+    DuplicateMount { index: usize },
     #[error("setting `audit_file` is missing")]
     NoAuditFile,
     #[error("setting `audit_file` is not a plain file name")]
@@ -359,9 +403,63 @@ pub fn audit_file_of(settings: &Settings) -> Result<&str, SettingsError> {
 }
 
 
+/// A drive letter: one ASCII letter, never a path, a colon or a share.
+pub fn drive_letter(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(char::is_ascii_alphabetic).filter(|_| chars.next().is_none())
+}
+
+
+/// Each mount is one ASCII letter (case folded for the duplicate check), none twice, at most `MAX_MOUNTS`; the first refusal is named by index.
+pub fn validate_mounts(mounts: &[String]) -> Result<(), SettingsError> {
+    if mounts.len() > MAX_MOUNTS {
+        Err(SettingsError::Range { field: "metrics.mounts" })
+    } else {
+        mounts.iter().enumerate().try_for_each(|(index, mount)| {
+            let letter = drive_letter(mount)
+                .map(|found| found.to_ascii_lowercase())
+                .ok_or(SettingsError::BadMount { index })?;
+            let repeated = mounts
+                .iter()
+                .take(index)
+                .filter_map(|earlier| drive_letter(earlier))
+                .any(|earlier| earlier.to_ascii_lowercase() == letter);
+            if repeated {
+                Err(SettingsError::DuplicateMount { index })
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+
+/// The drive letters in force, lower-cased, in file order.
+pub fn mount_letters(settings: &MetricsSettings) -> Vec<char> {
+    settings
+        .mounts
+        .iter()
+        .filter_map(|mount| drive_letter(mount))
+        .map(|letter| letter.to_ascii_lowercase())
+        .collect()
+}
+
+
+pub fn validate_metrics(metrics: &MetricsSettings) -> Result<(), SettingsError> {
+    if (MIN_METRICS_INTERVAL_SECONDS..=MAX_METRICS_INTERVAL_SECONDS).contains(&metrics.interval_seconds) {
+        validate_mounts(&metrics.mounts)
+    } else {
+        Err(SettingsError::Range {
+            field: "metrics.interval_seconds",
+        })
+    }
+}
+
+
 /// The first refused field is named, never clamped.
 pub fn validate_settings(settings: &Settings) -> Result<(), SettingsError> {
     validate_channels(&settings.channels)?;
+    validate_metrics(&settings.metrics)?;
     settings.audit_file.as_deref().map_or(Ok(()), validate_audit_file)?;
     let checks = [
         (
@@ -418,6 +516,9 @@ pub fn settings_state(settings: &Settings) -> ConfigState {
         ("deadline_seconds", settings.deadline_seconds.to_string()),
         ("max_spool_bytes", settings.max_spool_bytes.to_string()),
         ("audit_file", settings.audit_file.as_deref().unwrap_or("").to_owned()),
+        ("metrics_enabled", settings.metrics.enabled.to_string()),
+        ("metrics_interval_seconds", settings.metrics.interval_seconds.to_string()),
+        ("metrics_mounts", mount_letters(&settings.metrics).iter().collect::<String>()),
         ("policy_sha256", settings.policy_sha256.as_deref().unwrap_or(ABSENT_DIGEST).to_owned()),
     ]
     .into_iter()
