@@ -221,6 +221,8 @@ fn hit(positions: &[usize]) -> Hit {
         event_id: "e".to_string(),
         rules: positions.to_vec(),
         value: None,
+        host_name: None,
+        user_name: None,
     }
 }
 

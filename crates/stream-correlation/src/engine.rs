@@ -1,6 +1,6 @@
 use crate::base::base_matches;
 use crate::correlation::{CorrelationRule, Kind};
-use crate::field::{event_time_ms, field_texts, group_key, VALUE_SEPARATOR};
+use crate::field::{entity_text, event_time_ms, field_texts, group_key, HOST_FIELD, USER_FIELD, VALUE_SEPARATOR};
 use crate::ruleset::RuleSet;
 use crate::window::{observe, Alert, Counters, Hit, RuleState, State, LATENESS_MS};
 use core_config::reload::{current_config, ReloadEngine};
@@ -90,6 +90,8 @@ fn observe_rule(rule: &CorrelationRule, observation: &Observation, state: &mut R
             event_id: observation.event_id.to_string(),
             rules: positions,
             value,
+            host_name: entity_text(observation.event, HOST_FIELD),
+            user_name: entity_text(observation.event, USER_FIELD),
         };
         observe(rule, state, counters, &group, hit)
     })

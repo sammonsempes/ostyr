@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 pub type RuleTexts = BTreeMap<String, String>;
 
 
+pub type HitPick = fn(&Hit) -> Option<&str>;
+
+
 pub type GroupMap = BTreeMap<String, Vec<Hit>>;
 
 

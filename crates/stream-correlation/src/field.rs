@@ -13,6 +13,12 @@ pub const MILLIS_PER_SECOND: i64 = 1000;
 pub const GROUP_SEPARATOR: &str = "\u{1f}";
 
 
+pub const HOST_FIELD: &str = "host.name";
+
+
+pub const USER_FIELD: &str = "user.name";
+
+
 pub const VALUE_SEPARATOR: &str = ",";
 
 
@@ -63,4 +69,10 @@ pub fn group_key(event: &Value, fields: &[String]) -> Option<String> {
         .map(|field| field_texts(event, field).map(|texts| texts.join(VALUE_SEPARATOR)))
         .collect::<Option<Vec<String>>>()
         .map(|values| values.join(GROUP_SEPARATOR))
+}
+
+
+/// A scalar, non-empty text of a field, as received; `None` for an absent, empty or non-scalar value.
+pub fn entity_text(event: &Value, path: &str) -> Option<String> {
+    lookup(event, path).and_then(scalar_text).filter(|text| !text.is_empty())
 }
