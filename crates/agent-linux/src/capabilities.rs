@@ -1,5 +1,5 @@
 use crate::error::{CapabilityError, SourceError};
-use crate::exec_events::now_text;
+use crate::exec_events::{now_text, with_host};
 use crate::spool::append_locked;
 use crate::types::ReadFn;
 use crate::types::SpoolLock;
@@ -279,36 +279,43 @@ pub fn effective_mode(capabilities: &Capabilities) -> Mode {
 
 
 /// The agent-channel event spooled at start (kind `agent.capabilities`).
-pub fn capabilities_event(capabilities: &Capabilities, mode: &Mode, measured_at: u64, timestamp: &str) -> String {
+pub fn capabilities_event(capabilities: &Capabilities, mode: &Mode, measured_at: u64, timestamp: &str, host: Option<&str>) -> String {
     let kernel = capabilities
         .kernel
         .map_or_else(|| "unknown".to_string(), |version| format!("{}.{}", version.major, version.minor));
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "agent.capabilities"},
-        "agent": {"capabilities": {
-            "mode": mode.to_string(),
-            "missing": missing_names(mode),
-            "kernel": kernel,
-            "btf": capabilities.btf,
-            "kprobe_override": format!("{:?}", capabilities.kprobe_override),
-            "bpf_lsm_config": format!("{:?}", capabilities.bpf_lsm_config),
-            "bpf_lsm_active": format!("{:?}", capabilities.bpf_lsm_active),
-            "measured_at": measured_at,
-        }},
-    })
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "agent.capabilities"},
+            "agent": {"capabilities": {
+                "mode": mode.to_string(),
+                "missing": missing_names(mode),
+                "kernel": kernel,
+                "btf": capabilities.btf,
+                "kprobe_override": format!("{:?}", capabilities.kprobe_override),
+                "bpf_lsm_config": format!("{:?}", capabilities.bpf_lsm_config),
+                "bpf_lsm_active": format!("{:?}", capabilities.bpf_lsm_active),
+                "measured_at": measured_at,
+            }},
+        }),
+        host,
+    )
     .to_string()
 }
 
 
 /// Measures, logs the mode once and spools the event; a spool failure is an error, a missing capability is not.
-pub fn announce(root: &Path, spool: &Path, lock: &SpoolLock, read: ReadFn, measured_at: u64) -> Result<Mode, SourceError> {
+pub fn announce(root: &Path, spool: &Path, lock: &SpoolLock, read: ReadFn, measured_at: u64, host: Option<&str>) -> Result<Mode, SourceError> {
     let capabilities = detect(root, read);
     let mode = effective_mode(&capabilities);
     let missing = missing_names(&mode);
     let mode_name = mode.to_string();
     tracing::info!(mode = %mode_name, missing = ?missing, "effective mode");
-    append_locked(lock, once(Ok(capabilities_event(&capabilities, &mode, measured_at, &now_text()))), spool)?;
+    append_locked(
+        lock,
+        once(Ok(capabilities_event(&capabilities, &mode, measured_at, &now_text(), host))),
+        spool,
+    )?;
     Ok(mode)
 }

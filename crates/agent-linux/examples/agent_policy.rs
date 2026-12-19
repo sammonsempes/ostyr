@@ -64,6 +64,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         sending: PathBuf::from(format!("{spool}.sending")),
         lock: SpoolLock::default(),
         spawn: spawn_named,
+        host: None,
     };
     let sink = Arc::new(outcome_sink(&paths, &shared));
     let engine_ref = Arc::new(engine);

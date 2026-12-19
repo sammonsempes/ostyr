@@ -113,7 +113,7 @@ where
 }
 
 
-pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Paths {
+pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: Option<String>) -> Paths {
     Paths {
         export: file.export_path.clone(),
         cursor_file: file.cursor_file.clone(),
@@ -121,6 +121,7 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Path
         sending: suffixed(&agent.spool_file, SENDING_SUFFIX),
         lock: SpoolLock::default(),
         spawn,
+        host,
     }
 }
 
@@ -272,9 +273,17 @@ pub async fn run_linux_with(
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
-    let paths = source_paths(&file, &agent, spawn);
+    let host = read_identity(Path::new(SYSTEM_ROOT), read_bounded).name;
+    let paths = source_paths(&file, &agent, spawn, host.clone());
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
-    announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
+    announce(
+        Path::new(SYSTEM_ROOT),
+        &paths.spool,
+        &paths.lock,
+        read_bounded,
+        now_seconds(),
+        host.as_deref(),
+    )?;
     announce_desktop(update.unit_run, &paths.spool, &paths.lock).await?;
     spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
     let source = Box::pin(async {
@@ -357,6 +366,7 @@ pub async fn run_linux_with(
         credentials_file: file.credentials_path.clone(),
         run,
         spawn,
+        host: host.clone(),
     };
     let sensor_audit = shared_log_audit(&log);
     let sensor = Box::pin(async {
@@ -497,6 +507,7 @@ pub async fn run_linux_with(
         run: run_update_command,
         stamp: now_text,
         spawn,
+        host: host.clone(),
     };
     let updates = Box::pin(async {
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
@@ -614,7 +625,7 @@ pub async fn run_linux_with(
             monotonic: monotonic_seconds,
             line_limit: line_limit(&agent),
             own: own_process(pid_namespace_inode, std::process::id()),
-            host: read_identity(Path::new(SYSTEM_ROOT), read_bounded).name,
+            host: host.clone(),
         },
     };
     let exec_audit = shared_log_audit(&log);

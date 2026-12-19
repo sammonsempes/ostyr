@@ -54,6 +54,7 @@ pub fn setup() -> Result<Setup, Box<dyn Error>> {
         spool: dir.path().join("spool"),
         sending: dir.path().join("spool.sending"),
         lock: SpoolLock::default(),
+        host: None,
     };
     let state = open_state_dir(&paths.cursor_file)?;
     Ok(Setup {

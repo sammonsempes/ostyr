@@ -23,6 +23,9 @@ use tempfile::tempdir;
 const STAMP: &str = "2026-11-30T00:00:00Z";
 
 
+const HOST: &str = "lab-host";
+
+
 const ENVELOPE_LIMIT: usize = 1_048_576;
 
 
@@ -335,7 +338,7 @@ fn a_line_that_is_not_utf8_is_left_to_the_ecs_path() -> TestResult {
         .write_all(b"\xff\xfe\n")?;
     let report = poll_with(&mut fixture, &settings_with(plan()?), LINE_LIMIT)?;
     assert_eq!((report.malformed, report.fim), (1, 0));
-    assert!(fim_line(b"\xff", LINE_LIMIT as u64, &plan()?).is_none());
+    assert!(fim_line(b"\xff", LINE_LIMIT as u64, &plan()?, None).is_none());
     Ok(())
 }
 
@@ -349,7 +352,7 @@ fn a_line_with_too_many_arguments_is_an_oversized_record() -> TestResult {
         .ok_or("no args")?;
     let first = args.first().cloned().ok_or("no first arg")?;
     args.resize(KPROBE_ARGS_OVER, first);
-    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?).ok_or("not classified")?;
+    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST)).ok_or("not classified")?;
     assert!(line.contains("\"type\":\"oversized\"") && line.contains("ostyr-fim-server"));
     Ok(())
 }
@@ -420,10 +423,14 @@ fn every_event_kind_has_its_record() -> TestResult {
         ),
     ];
     events.iter().try_for_each(|(event, expected)| -> TestResult {
-        let value: serde_json::Value = serde_json::from_str(&event_line(event, STAMP))?;
+        let value: serde_json::Value = serde_json::from_str(&event_line(event, STAMP, Some(HOST)))?;
         assert_eq!(value.pointer("/event/kind").and_then(|kind| kind.as_str()), Some("agent.fim"));
-        assert!(siem_ingest::parse::check_message(event_line(event, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
-        assert!(siem_ingest::parse::check_message(event_line(event, "").as_bytes(), ENVELOPE_LIMIT).is_err());
+        assert!(siem_ingest::parse::check_message(event_line(event, STAMP, Some(HOST)).as_bytes(), ENVELOPE_LIMIT).is_ok());
+        assert!(siem_ingest::parse::check_message(event_line(event, "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
+        assert_eq!(value.pointer("/host/name"), Some(&serde_json::Value::from(HOST)));
+        assert_eq!(value.pointer("/host/hostname"), Some(&serde_json::Value::from(HOST)));
+        let bare: serde_json::Value = serde_json::from_str(&event_line(event, STAMP, None))?;
+        assert!(bare.get("host").is_none());
         assert_eq!(value.pointer("/agent/fim/type").and_then(|kind| kind.as_str()), Some(*expected));
         Ok(())
     })?;
