@@ -2,7 +2,7 @@
 # Usage: deploy/agent-linux/tests/bundle-test.sh      (by hand, as root; it is not part of the gate)
 # Checks of the bundle mode of install.sh (T1054) by behaviour: a scratch PKI made with openssl, a fake stage, and install.sh run with
 # AGENT_INSTALL_ROOT in a scratch root (no systemctl call). Every refusal is a mutant of the good bundle and must be refused by name with nothing installed.
-# FILE_INSTALL points the checks at a mutated copy of install.sh, which must fail named checks.
+# ONLY=<text> runs only the checks whose description holds the text. FILE_INSTALL points the checks at a mutated copy of install.sh, which must fail named checks.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,6 +15,7 @@ case_number=0
 expect() {
     local description="$1"
     shift
+    [ -z "${ONLY:-}" ] || [[ "$description" == *"$ONLY"* ]] || return 0
     if "$@"; then
         printf 'ok   %s\n' "$description"
     else
@@ -314,7 +315,7 @@ sources_case() {
 }
 
 sources_all() {
-    sources_case true true apt 'sources: journal=on packages=on updates=apt' journalctl=exec dpkg-query=exec apt-get=exec dnf=exec
+    sources_case true true apt 'sources: journal=on packages=on updates=apt' journalctl=exec dpkg-query=exec apt=exec dnf=exec
 }
 
 sources_dnf_only() {
@@ -326,15 +327,15 @@ sources_none() {
 }
 
 sources_directory_absent() {
-    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=dir dpkg-query=dir apt-get=dir dnf=dir
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=dir dpkg-query=dir apt=dir dnf=dir
 }
 
 sources_plain_absent() {
-    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=plain dpkg-query=plain apt-get=plain dnf=plain
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=plain dpkg-query=plain apt=plain dnf=plain
 }
 
 sources_link_absent() {
-    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=link dpkg-query=link apt-get=link dnf=link
+    sources_case false false none 'sources: journal=off packages=off updates=none' journalctl=link dpkg-query=link apt=link dnf=link
 }
 
 sources_planted_path_ignored() {
@@ -352,7 +353,7 @@ sources_values_fixed() {
 }
 
 sources_rerun_remeasures() {
-    sources_dnf_only && plant_program apt-get exec && rm -f "$ROOT/usr/bin/dnf" &&
+    sources_dnf_only && plant_program apt exec && rm -f "$ROOT/usr/bin/dnf" &&
         run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fxq 'sources: journal=on packages=off updates=apt' "$HARNESS/last.out" &&
         [ "$(grep -A1 -Fx 'updates:' "$ROOT/etc/ostyr/linux.yaml" | tail -n 1)" = '  manager: apt' ]
 }
@@ -925,6 +926,176 @@ tolerance_line_absent() {
     ! grep -Fq '|| echo' "$FILE_INSTALL"
 }
 
+DECOY_AWS=/root/.aws/credentials
+DECOY_SSH=/root/.ssh/id_ed25519_backup
+DECOY_KDBX=/root/passwords.kdbx
+
+root_with_home() {
+    fresh_root
+    mkdir -p "$ROOT/root"
+    chmod 0700 "$ROOT/root"
+}
+
+root_with_linux_yaml() {
+    root_with_home
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0755 "$ROOT/etc" "$ROOT/etc/ostyr"
+    printf '%b' "$1" >"$ROOT/etc/ostyr/linux.yaml"
+    chmod 0644 "$ROOT/etc/ostyr/linux.yaml"
+}
+
+install_into_root() {
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+}
+
+decoys_planted() {
+    root_with_home
+    install_into_root || return 1
+    local path
+    for path in "$DECOY_AWS" "$DECOY_SSH" "$DECOY_KDBX"; do
+        [ "$(stat -c '%U:%G %a %h' "$ROOT$path")" = 'root:root 600 1' ] && grep -Fxq "decoy planted: $path" "$HARNESS/last.out" &&
+            grep -Fxq "    - $path" "$ROOT/etc/ostyr/linux.yaml" || return 1
+    done
+    grep -Fq AKIAIOSFODNN7EXAMPLE "$ROOT$DECOY_AWS" && [ "$(stat -c %a "$ROOT/root/.aws" "$ROOT/root/.ssh" | tr '\n' ' ')" = '700 700 ' ] &&
+        [ "$(grep -c '^  decoys:$' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ]
+}
+
+decoys_rerun_changes_nothing() {
+    root_with_home
+    install_into_root || return 1
+    local before after
+    before="$(find "$ROOT/etc" "$ROOT/var" "$ROOT/root" -type f -printf '%p %i %T@ %m\n' | sort)"
+    install_into_root || return 1
+    after="$(find "$ROOT/etc" "$ROOT/var" "$ROOT/root" -type f -printf '%p %i %T@ %m\n' | sort)"
+    [ "$before" = "$after" ] && ! grep -q 'decoy planted' "$HARNESS/last.out" && ! grep -q 'decoy skipped' "$HARNESS/last.out"
+}
+
+decoys_deleted_decoy_is_planted_again() {
+    root_with_home
+    install_into_root || return 1
+    rm -f "$ROOT$DECOY_KDBX"
+    install_into_root && grep -Fxq "decoy planted: $DECOY_KDBX" "$HARNESS/last.out" && [ -f "$ROOT$DECOY_KDBX" ]
+}
+
+decoy_symlink_is_skipped() {
+    root_with_home
+    mkdir -p "$ROOT/root/.aws"
+    printf 'victim\n' >"$ROOT/root/victim"
+    ln -s ../victim "$ROOT$DECOY_AWS"
+    install_into_root || return 1
+    [ -L "$ROOT$DECOY_AWS" ] && [ "$(cat "$ROOT/root/victim")" = victim ] && grep -Fq "decoy skipped (a symbolic link): $DECOY_AWS" "$HARNESS/last.out" &&
+        ! grep -Fq "    - $DECOY_AWS" "$ROOT/etc/ostyr/linux.yaml" && grep -Fq "    - $DECOY_KDBX" "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoy_symlinked_directory_is_skipped() {
+    root_with_home
+    mkdir -p "$ROOT/elsewhere"
+    ln -s ../elsewhere "$ROOT/root/.ssh"
+    install_into_root || return 1
+    [ -z "$(ls -A "$ROOT/elsewhere")" ] && grep -Fq "decoy skipped" "$HARNESS/last.out" && ! grep -Fq "    - $DECOY_SSH" "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoy_open_directory_is_refused() {
+    local mode="$1" directory="$2" path="$3" other="$4"
+    root_with_home
+    mkdir -p "$ROOT/root/.aws" "$ROOT/root/.ssh"
+    chmod "$mode" "$ROOT/root/$directory"
+    install_into_root || return 1
+    grep -Fq "decoy skipped (its directory is not a root directory closed to group and other writes): $path" "$HARNESS/last.out" &&
+        [ -z "$(ls -A "$ROOT/root/$directory")" ] && ! grep -Fq "    - $path" "$ROOT/etc/ostyr/linux.yaml" && [ -f "$ROOT$other" ]
+}
+
+decoy_group_writable_ssh_is_refused() { decoy_open_directory_is_refused 0770 .ssh "$DECOY_SSH" "$DECOY_AWS"; }
+decoy_other_writable_ssh_is_refused() { decoy_open_directory_is_refused 0702 .ssh "$DECOY_SSH" "$DECOY_AWS"; }
+decoy_group_writable_aws_is_refused() { decoy_open_directory_is_refused 0770 .aws "$DECOY_AWS" "$DECOY_SSH"; }
+decoy_other_writable_aws_is_refused() { decoy_open_directory_is_refused 0707 .aws "$DECOY_AWS" "$DECOY_SSH"; }
+
+decoy_group_writable_root_is_refused() {
+    root_with_home
+    mkdir -p "$ROOT/root/.aws"
+    chmod 0720 "$ROOT/root"
+    install_into_root || return 1
+    grep -Fq "decoy skipped" "$HARNESS/last.out" && ! grep -Fq 'decoy planted' "$HARNESS/last.out" && [ -z "$(ls -A "$ROOT/root/.aws")" ] &&
+        [ ! -e "$ROOT$DECOY_KDBX" ] && ! grep -q '^  decoys:' "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoy_hard_linked_file_is_refused() {
+    root_with_home
+    mkdir -p "$ROOT/root/.aws"
+    decoy_content_for_test >"$ROOT$DECOY_AWS"
+    chmod 0600 "$ROOT$DECOY_AWS"
+    ln "$ROOT$DECOY_AWS" "$ROOT/root/second-name"
+    install_into_root || return 1
+    grep -Fq "decoy skipped (already present and not an earlier decoy): $DECOY_AWS" "$HARNESS/last.out" && ! grep -Fq "    - $DECOY_AWS" "$ROOT/etc/ostyr/linux.yaml" &&
+        [ "$(stat -c %h "$ROOT$DECOY_AWS")" -eq 2 ]
+}
+
+decoy_content_for_test() {
+    printf '[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nregion = eu-west-1\n'
+}
+
+decoy_real_file_is_kept_and_not_listed() {
+    root_with_home
+    mkdir -p "$ROOT/root/.aws"
+    printf '[default]\naws_access_key_id = REAL\n' >"$ROOT$DECOY_AWS"
+    chmod 0600 "$ROOT$DECOY_AWS"
+    install_into_root || return 1
+    grep -Fq 'REAL' "$ROOT$DECOY_AWS" && grep -Fq "decoy skipped (already present and not an earlier decoy): $DECOY_AWS" "$HARNESS/last.out" &&
+        ! grep -Fq "    - $DECOY_AWS" "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoys_absent_home_is_skipped() {
+    fresh_root
+    mkdir -p "$ROOT"
+    chmod 0755 "$ROOT"
+    install_into_root && grep -Fq 'decoy skipped' "$HARNESS/last.out" && ! grep -q '^  decoys:' "$ROOT/etc/ostyr/linux.yaml" && [ ! -e "$ROOT/root" ]
+}
+
+decoy_suricata_section_carried() {
+    local section=$'suricata:\n  enabled: true\n  eve_path: /var/log/suricata/eve.json\n\n  note: "kept # as is"\n'
+    root_with_linux_yaml "agent_file: x\n$section"
+    install_into_root || return 1
+    [ "$(sed -n '/^suricata:/,$p' "$ROOT/etc/ostyr/linux.yaml")" = "${section%$'\n'}" ] && [ "$(grep -c '^suricata:' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] &&
+        grep -Fxq 'sensor:' "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoy_suricata_section_carried_twice() {
+    root_with_linux_yaml 'suricata:\n  enabled: true\n  eve_path: /e\nother: 1\n'
+    install_into_root && install_into_root && [ "$(grep -c '^suricata:' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] && ! grep -q '^other' "$ROOT/etc/ostyr/linux.yaml"
+}
+
+decoy_operator_setting_carried() {
+    root_with_linux_yaml 'exec_probe:\n  enabled: true\n  decoys:\n    - /opt/operator-decoy\n    - /opt/second\njournal:\n  enabled: false\n'
+    install_into_root || return 1
+    grep -Fxq '    - /opt/operator-decoy' "$ROOT/etc/ostyr/linux.yaml" && grep -Fxq '    - /opt/second' "$ROOT/etc/ostyr/linux.yaml" &&
+        ! grep -Fq "$DECOY_AWS" "$ROOT/etc/ostyr/linux.yaml" && [ "$(grep -c '^  decoys:$' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] && [ -f "$ROOT$DECOY_AWS" ]
+}
+
+decoy_linux_yaml_symlink_refused() {
+    root_with_home
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0755 "$ROOT/etc" "$ROOT/etc/ostyr"
+    printf 'suricata:\n' >"$ROOT/target-yaml"
+    ln -s ../../target-yaml "$ROOT/etc/ostyr/linux.yaml"
+    ! install_into_root && grep -Fq 'linux.yaml' "$HARNESS/last.out" && [ ! -e "$ROOT$DECOY_AWS" ]
+}
+
+decoy_installer_never_opens_a_decoy() {
+    root_with_home
+    install_into_root || return 1
+    ! sed -n '/^classify_decoy()/,/^}/p' "$FILE_INSTALL" | grep -Eq '(cat|cmp|grep|head|<) *"?\$target"?'
+}
+
+decoy_plant_never_overwrites() {
+    sed -n '/^plant_decoys()/,/^}/p' "$FILE_INSTALL" | grep -Fq 'ln -T -- "$temporary" "$target"' &&
+        ! sed -n '/^plant_decoys()/,/^}/p' "$FILE_INSTALL" | grep -Eq '(mv|cp|install) .*"\$target"|>"\$target"|-f -T|ln -[a-zA-Z]*f'
+}
+
+decoy_paths_are_consts() {
+    grep -Fxq 'readonly DECOY_PATHS=(/root/.aws/credentials /root/.ssh/id_ed25519_backup /root/passwords.kdbx)' "$FILE_INSTALL" &&
+        grep -Fxq 'readonly APT_PROGRAM=/usr/bin/apt' "$FILE_INSTALL" && ! grep -Fq 'apt-get' "$FILE_INSTALL"
+}
+
 make_pki
 make_certificates
 make_second_pki
@@ -1122,6 +1293,27 @@ expect "a repeated flag is a usage refusal" flag_usage_refused --restart-running
 expect "the flag after the positional arguments is a usage refusal" flag_usage_refused "$STAGE" "$GOOD" "$(digest_of "$GOOD")" --restart-running
 expect "the flag without a bundle is a usage refusal" flag_usage_refused --restart-running "$STAGE"
 expect "the flag after the stage is a usage refusal" flag_usage_refused "$STAGE" --restart-running
+
+expect "decoys: planted root 0600, listed in linux.yaml, directories 0700" decoys_planted
+expect "decoys: a rerun changes no file, inode or time and says nothing" decoys_rerun_changes_nothing
+expect "decoys: a deleted decoy is planted again" decoys_deleted_decoy_is_planted_again
+expect "decoys: a symlinked decoy path is skipped, named and its target untouched" decoy_symlink_is_skipped
+expect "decoys: a symlinked decoy directory is skipped and nothing is written through it" decoy_symlinked_directory_is_skipped
+expect "decoys: a group-writable .ssh is refused, named, nothing written" decoy_group_writable_ssh_is_refused
+expect "decoys: an other-writable .ssh is refused, named, nothing written" decoy_other_writable_ssh_is_refused
+expect "decoys: a group-writable .aws is refused, named, nothing written" decoy_group_writable_aws_is_refused
+expect "decoys: an other-writable .aws is refused, named, nothing written" decoy_other_writable_aws_is_refused
+expect "decoys: a group-writable /root is refused through its existing directory" decoy_group_writable_root_is_refused
+expect "decoys: a hard-linked file at a decoy path is refused and untouched" decoy_hard_linked_file_is_refused
+expect "decoys: a real file at a decoy path is kept and not listed" decoy_real_file_is_kept_and_not_listed
+expect "decoys: an absent home is skipped by name and not created" decoys_absent_home_is_skipped
+expect "decoys: the suricata section is carried over byte for byte, once" decoy_suricata_section_carried
+expect "decoys: the suricata section survives a second run" decoy_suricata_section_carried_twice
+expect "decoys: an operator's exec_probe.decoys is carried over and ours not listed" decoy_operator_setting_carried
+expect "decoys: a symlinked linux.yaml is refused by name before any write" decoy_linux_yaml_symlink_refused
+expect "decoys: the classification never opens a decoy" decoy_installer_never_opens_a_decoy
+expect "decoys: planting links the new file and can never overwrite" decoy_plant_never_overwrites
+expect "decoys: the paths are consts and apt is probed, not apt-get" decoy_paths_are_consts
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2
