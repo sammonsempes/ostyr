@@ -9,6 +9,7 @@ use crate::policy::ValidatedPolicy;
 use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
 use crate::sign_model::{OrderRequest, Ordered};
 use crate::store_model::{ListFilter, Page, SessionRow, Statement};
+use agent_command::types::BoxError;
 use cmdb::model::Criticality;
 use core_api::types::SharedState;
 use core_audit::model::NewEntry;
@@ -127,3 +128,21 @@ pub type CommandPendingFn = Arc<dyn Fn(TenantScope, String, Seconds) -> CommandP
 
 /// The process audit log, injected so a test can fail it.
 pub type AppendFn = fn(&SharedState, NewEntry) -> Result<(), BoxedCause>;
+
+
+pub type NowFn = fn() -> u64;
+
+
+pub type RespondFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
+
+
+/// Publishes the one reply of a request: the platform wraps the NATS reply subject.
+pub type RespondFn = Box<dyn FnOnce(Vec<u8>) -> RespondFuture + Send>;
+
+
+/// The refusals counted by counter name.
+pub type RefusalCounts = std::sync::Mutex<BTreeMap<&'static str, u64>>;
+
+
+/// A secret is kept under its tenant and session id.
+pub type SecretKey = (String, String);

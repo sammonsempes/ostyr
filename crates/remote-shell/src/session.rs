@@ -24,6 +24,8 @@ pub enum CloseReason {
     ClockSkew,
     IssueFailed,
     Abandoned,
+    ClaimFailed,
+    SecretExpired,
 }
 
 

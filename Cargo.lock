@@ -6209,10 +6209,15 @@ dependencies = [
  "core-pg",
  "data-encoding",
  "ed25519-dalek 3.0.0",
+ "futures-util",
  "getrandom 0.4.3",
  "pg-fake",
  "rcgen",
  "regex",
+ "remote-desktop",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde-saphyr",
  "serde-untagged",
@@ -6231,6 +6236,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "utoipa",
+ "zeroize",
 ]
 
 [[package]]
