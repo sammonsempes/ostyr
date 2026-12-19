@@ -3269,7 +3269,6 @@ readonly VULN_ROUND_BOUND_SECONDS=600
 readonly VULN_CRATE_MARGIN_SECONDS=300
 readonly VULN_SCAN_DEADLINE_SECONDS=120
 readonly VULN_FEEDS_MOUNT='./feeds:/var/lib/ostyr-vuln-feeds:ro'
-readonly VULN_ZERO_SHA256='0000000000000000000000000000000000000000000000000000000000000000'
 
 vuln_round_bound() {
     local read_seconds
@@ -3311,13 +3310,46 @@ vuln_files_are_pinned() {
         && [[ "$(cat "$CONFIG_DIR/vuln.yaml")" == "$(printf '%s\n' "tenant: $module_tenant" 'pg_settings: /etc/ostyr/vuln-pg.yaml' 'audit_file: /var/lib/ostyr-vuln/audit.log' \
             'inventory_dir: /var/lib/ostyr-vuln/inventory' 'inventory_source: clickhouse:/etc/ostyr/vuln-ch.yaml' \
             'kev_file: /var/lib/ostyr-vuln-feeds/kev.json' 'epss_file: /var/lib/ostyr-vuln-feeds/epss.csv' 'round_seconds: 3600' 'heartbeat_file: /run/ostyr-heartbeat/vuln' \
-            'feeds:' '  - osv_archive: /var/lib/ostyr-vuln-feeds/osv.zip' "    sha256: \"$VULN_ZERO_SHA256\"" '    prefix_licences:' '      "": CC-BY-4.0' '    allowed_licences: [CC-BY-4.0]' '    ecosystems: [Debian:12]')" ]] \
+            'feeds:' '  - osv_archive: /var/lib/ostyr-vuln-feeds/osv-debian.zip' '    sha256_file: /var/lib/ostyr-vuln-feeds/osv-debian.sha256' '    prefix_licences:' '      "": CC-BY-4.0' \
+            '    allowed_licences: [CC-BY-4.0]' '    ecosystems: [Debian:11, Debian:12, Debian:13]' '  - osv_archive: /var/lib/ostyr-vuln-feeds/osv-ubuntu.zip' \
+            '    sha256_file: /var/lib/ostyr-vuln-feeds/osv-ubuntu.sha256' '    prefix_licences:' '      "": CC-BY-4.0' '    allowed_licences: [CC-BY-4.0]' \
+            '    ecosystems: ["Ubuntu:22.04:LTS", "Ubuntu:24.04:LTS", "Ubuntu:26.04:LTS"]')" ]] \
         && [[ "$(cat "$CONFIG_DIR/vuln-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/vuln_pg_password' \
             'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 60')" ]] \
         && [[ "$(cat "$CONFIG_DIR/vuln-ch.yaml")" == "$(printf '%s\n' 'url: "https://clickhouse:8443"' 'user: events' 'password_file: /run/secrets/vuln_clickhouse_password' \
             'ca_file: /run/secrets/pg_ca' 'timeout_ms: 30000' 'database: ostyr')" ]] \
         && ! grep -q -e '\.\.' -e '/run/secrets/clickhouse_' -e '/run/secrets/sla_' "$CONFIG_DIR/vuln.yaml" "$CONFIG_DIR/vuln-pg.yaml" "$CONFIG_DIR/vuln-ch.yaml" \
         && ! grep -q -e '^inventory_dir: /var/lib/ostyr-vuln-feeds' -e '^heartbeat_file: /var/lib' "$CONFIG_DIR/vuln.yaml"
+}
+
+vuln_pins_lie_under_the_read_only_feeds_mount() {
+    local pins count
+    pins="$(sed -n -E 's/^ +sha256_file: //p' "$CONFIG_DIR/vuln.yaml")"
+    count="$(grep -c . <<<"$pins")" || true
+    [[ "$count" -ge 1 ]] && ! grep -qv -E '^/var/lib/ostyr-vuln-feeds/[a-z0-9-]+\.sha256$' <<<"$pins" \
+        && [[ "$(sed -n -E 's#^ +- \./feeds:(/var/lib/ostyr-vuln-feeds):ro$#\1#p' "$COMPOSE_DIR/compose.yaml")" == /var/lib/ostyr-vuln-feeds ]] \
+        && ! grep -q -e '^ *sha256:' "$CONFIG_DIR/vuln.yaml"
+}
+
+fetch_feeds_is_pinned() {
+    local file="$COMPOSE_DIR/fetch-feeds.sh"
+    [[ -f "$file" ]] && ! grep -qE -e 'sh -c' -e ' -k( |$)' -e '--insecure' -e '--max-redirs [1-9]' -e '--location' "$file" \
+        && grep -qF -e '--disable' "$file" && grep -qF -e '--proto =https --tlsv1.2 --max-redirs 0' "$file" \
+        && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
+        && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
+        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 5 ]] \
+        && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$SETSID" "$SETPRIV"' "$file" \
+        && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
+        && grep -qF -e '"$TIMEOUT" -s KILL "$SWEEP_ROUND_SECONDS" "$SETSID" "$SETPRIV"' "$file" && grep -qF -e '>"$DEV_NULL" 2>&1 <"$DEV_NULL" || status=$?' "$file" \
+        && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 2 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
+        && [[ "$(grep -A1 -xF '    if sweep_fetch_uid; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
+        && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' | wc -l)" -eq 0 ]] \
+        && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
+        && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" && grep -qF -e '"$KILL" -KILL -- -1' "$file" \
+        && grep -qF -e "readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv\\.gz\$'" "$file" \
+        && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' "$file" \
+        && [[ "$(grep -n -m1 -F -e 'publish "$own_copy" "$archive"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'publish "$pin_temp" "$pin"' "$file" | cut -d: -f1)" ]] \
+        && ! grep -v -e '^readonly [A-Z_]*URL=' -e '^#' "$file" | grep -q 'https://'
 }
 
 vuln_files_are_plain_ascii() {
@@ -3379,7 +3411,9 @@ expect "the slametrics ClickHouse user may only SELECT from the four metric tabl
 expect "build.sh, the Dockerfile and .dockerignore ship the sla binary and its private state directory" build_makes_the_sla_state_private
 expect "the vuln service is hardened, runs as 61178, joins no network but default, holds only the CA and its two password copies and mounts the feeds directory read-only" vuln_is_hardened
 expect "the vuln stop grace period is the scan deadline plus the ClickHouse read timeout plus 30 seconds" vuln_stop_grace_is_the_scan_bound
-expect "the vuln service files are exactly the shipped ones: module tenant, user events, no feed pin, Debian:12 only, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
+expect "the vuln service files are exactly the shipped ones: module tenant, user events, two pin files, the six releases, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
+expect "every vuln pin file lies under the read-only feeds mount and no inline sha256 is shipped" vuln_pins_lie_under_the_read_only_feeds_mount
+expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks and names its five URLs as consts" fetch_feeds_is_pinned
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
@@ -3392,7 +3426,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi

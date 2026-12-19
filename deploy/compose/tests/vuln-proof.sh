@@ -21,7 +21,6 @@ readonly RETRY_ATTEMPTS=200
 LOG_SINCE=1970-01-01T00:00:00Z
 readonly PAUSE=2
 readonly OLD_SECONDS=300
-readonly ZERO_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 WORK_DIR="$(mktemp -d)"
 readonly WORK_DIR
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -100,8 +99,8 @@ findings_count() {
 
 printf 'vuln_user %s\n' "$(docker inspect --format '{{.Config.User}}' "$VULN_CONTAINER")"
 printf 'vuln_feed_not_loaded_logged %s\n' "$(wait_for_log 'feed not loaded, keeping the previous set' && printf 1 || printf 0)"
-printf 'vuln_nothing_scanned_logged %s\n' "$(wait_for_log 'a feed is not loaded or the clock is unset, nothing is scanned' && printf 1 || printf 0)"
-printf 'vuln_feed_not_loaded_named %s\n' "$(clean_log | grep -c -E 'feed="?osv"?')"
+printf 'vuln_nothing_scanned_logged %s\n' "$(wait_for_log 'a feed is not loaded, nothing is scanned' && printf 1 || printf 0)"
+printf 'vuln_feed_not_loaded_named %s\n' "$(clean_log | grep -c -E 'archive=[^ ]*osv-debian[.]zip')"
 printf 'vuln_health_output_before_feeds %s\n' "$(docker inspect --format '{{range .State.Health.Log}}{{.Output}}{{"\n"}}{{end}}' "$VULN_CONTAINER" | grep -v '^$' | tail -n 1)"
 printf 'vuln_health_exit_before_feeds %s\n' "$(docker inspect --format '{{range .State.Health.Log}}{{.ExitCode}}{{"\n"}}{{end}}' "$VULN_CONTAINER" | grep -v '^$' | tail -n 1)"
 printf 'vuln_health_status_before_feeds %s\n' "$(docker inspect --format '{{.State.Health.Status}}' "$VULN_CONTAINER")"
@@ -127,16 +126,18 @@ mkdir -p "$FEEDS"
 python3 -I - "$FEEDS" <<'PY'
 import sys, zipfile
 record = '{"id":"DSA-1","aliases":["CVE-2026-124194"],"affected":[{"package":{"ecosystem":"Debian:12","name":"curl"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"7.88.1-11"}]}]}]}'
-with zipfile.ZipFile(sys.argv[1] + "/osv.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+with zipfile.ZipFile(sys.argv[1] + "/osv-debian.zip", "w", zipfile.ZIP_DEFLATED) as archive:
     archive.writestr("DSA-1.json", record)
 PY
 cp "$FIXTURES/kev_sample.json" "$FEEDS/kev.json"
 cp "$FIXTURES/epss_sample.csv" "$FEEDS/epss.csv"
-chmod 0644 "$FEEDS"/osv.zip "$FEEDS"/kev.json "$FEEDS"/epss.csv
-archive_sha="$(sha256sum "$FEEDS/osv.zip" | cut -d' ' -f1)"
+chmod 0644 "$FEEDS"/osv-debian.zip "$FEEDS"/kev.json "$FEEDS"/epss.csv
+archive_sha="$(sha256sum "$FEEDS/osv-debian.zip" | cut -d' ' -f1)"
+printf '%s\n' "$archive_sha" >"$FEEDS/osv-debian.sha256"
+chmod 0644 "$FEEDS/osv-debian.sha256"
 before_rounds="$(count_logs 'round done')"
-sed -i "s|^    sha256: \"$ZERO_SHA\"\$|    sha256: \"$archive_sha\"|" "$SETTINGS"
-printf 'vuln_pin_set_in_vm_copy %s\n' "$(grep -c "sha256: \"$archive_sha\"" "$SETTINGS")"
+sed -i -e 's|^    ecosystems: \[Debian:11, Debian:12, Debian:13\]$|    ecosystems: [Debian:12]|' -e '/osv-ubuntu\.zip/,$d' "$SETTINGS"
+printf 'vuln_pin_file_in_vm_copy %s\n' "$(grep -c 'sha256_file: /var/lib/ostyr-vuln-feeds/osv-debian.sha256' "$SETTINGS")"
 LOG_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 docker kill -s HUP "$VULN_CONTAINER" >/dev/null
 printf 'vuln_osv_archive_read %s\n' "$(wait_for_log 'OSV archive read' "$RETRY_ATTEMPTS" && printf 1 || printf 0)"

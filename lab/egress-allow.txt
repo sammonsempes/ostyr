@@ -41,3 +41,5 @@ d3fo0g5hm7lbuv.cloudfront.net
 cdn-hub.crowdsec.net
 hub-data.crowdsec.net
 version.crowdsec.net
+www.cisa.gov
+epss.empiricalsecurity.com
