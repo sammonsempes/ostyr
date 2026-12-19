@@ -9,7 +9,7 @@ use crate::service::{
     validate_settings,
 };
 use crate::source::open_source;
-use crate::types::{ReadbackPtr, RunnerPtr, WaitFn};
+use crate::types::{BlocklistMemory, ReadbackPtr, RunnerPtr, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::signal::{reload_on_signals, stream_only_guard, SignalGuard};
 use core_config::watch::watch_files;
@@ -103,6 +103,7 @@ pub fn run_service_with(
         context: &reload_context,
     };
     let clock = OffsetDateTime::now_utc;
+    let mut blocklists = BlocklistMemory::new();
     let mut session = Session {
         reloader: &reloader,
         engine: &policy_engine,
@@ -111,6 +112,7 @@ pub fn run_service_with(
         rejected: &rejected,
         counter: Path::new(&first.counter_file),
         output: Path::new(&first.zone_file),
+        blocklists: &mut blocklists,
         report,
     };
     let failure_context = service_context(&first.zone_file, "dns-rpz-round");

@@ -50,3 +50,11 @@ pub type RunnerPtr = fn(&str, &[String], Duration) -> io::Result<CommandStatus>;
 
 /// The production read-back of the served serial.
 pub type ReadbackPtr = fn(&str, &[String], Duration) -> io::Result<String>;
+
+
+/// The verified bytes of each blocklist by path, kept in memory so a list that fails its pin next round keeps its previous names.
+pub type BlocklistMemory = BTreeMap<String, Vec<u8>>;
+
+
+/// Opens a blocklist file; production passes `open_list`, a test counts the calls.
+pub type OpenListFn<'a> = dyn Fn(&std::path::Path, &str) -> Result<std::fs::File, core_config::error::ConfigError> + 'a;

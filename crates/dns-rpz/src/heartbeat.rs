@@ -3,6 +3,7 @@
 use crate::error::ServiceError;
 use crate::limits::CLICKHOUSE_PREFIX;
 use crate::model::{Heartbeat, Protected, RoundOutcome, ServiceSettings};
+use crate::policy::Policy;
 use crate::types::WaitFn;
 use core_config::heartbeat::{beat, check_heartbeat_path, remove_stale, HEARTBEAT_PERIOD_SECONDS};
 use core_config::load::load_file;
@@ -40,6 +41,18 @@ pub fn feeds_secrets(feeds_file: &Path) -> Result<Vec<PathBuf>, &'static str> {
 }
 
 
+/// The blocklist files the policy names, from one read; an unusable policy is logged and names none, since the service stops at start on it.
+pub fn blocklist_paths(policy_file: &Path) -> Vec<PathBuf> {
+    match load_file::<Policy>(policy_file) {
+        Ok(policy) => policy.blocklists.into_iter().map(|list| PathBuf::from(list.path)).collect(),
+        Err(error) => {
+            warn!(%error, "policy unreadable, no blocklist path added to the heartbeat checks");
+            Vec::new()
+        }
+    }
+}
+
+
 /// Every file the service reads or writes and every directory the heartbeat file must stay out of, from one read of the settings.
 pub fn protected_of(settings: &ServiceSettings, settings_file: &Path) -> Result<Protected, &'static str> {
     let (source, secrets) = match settings.ioc_source.strip_prefix(CLICKHOUSE_PREFIX) {
@@ -64,6 +77,7 @@ pub fn protected_of(settings: &ServiceSettings, settings_file: &Path) -> Result<
     .map(Path::to_path_buf)
     .collect();
     files.extend(secrets);
+    files.extend(blocklist_paths(Path::new(&settings.policy_file)));
     Ok(Protected { files, dirs })
 }
 

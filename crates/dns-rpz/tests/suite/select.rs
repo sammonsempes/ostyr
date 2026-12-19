@@ -56,6 +56,7 @@ fn a_domain_becomes_a_trigger_with_its_wildcard() -> TestResult {
             rdata: ".".to_owned(),
             action: "nxdomain",
             confidence: HIGH,
+            blocklist: false,
         }
     );
     Ok(())

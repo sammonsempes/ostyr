@@ -1,6 +1,6 @@
 use crate::error::PolicyError;
 use crate::model::{Entry, SkipReason};
-use crate::name::{check_length, is_under, normalise_name};
+use crate::name::{check_length, has_rpz_label, is_under, normalise_name};
 use crate::policy::{parse_networks, Action, Actions, Allowlist, Policy, Rule};
 use crate::trigger::{net_trigger, parse_net};
 use intel_feeds::model::{Ioc, IocType};
@@ -28,6 +28,14 @@ pub fn reason_key(reason: SkipReason) -> &'static str {
         SkipReason::InvalidName => "invalid_name",
         SkipReason::Duplicate => "duplicate",
         SkipReason::MalformedLine => "malformed_line",
+        SkipReason::RpzLabel => "rpz_label",
+        SkipReason::NeverBlocked => "never_blocked",
+        SkipReason::TooBroad => "too_broad",
+        SkipReason::LocalName => "local_name",
+        SkipReason::NumericName => "numeric_name",
+        SkipReason::BadAddress => "bad_address",
+        SkipReason::OverListCap => "over_list_cap",
+        SkipReason::OverTotalCap => "over_total_cap",
     }
 }
 
@@ -105,6 +113,7 @@ pub fn make_entry(owner: String, wildcard: bool, rule: &Rule, ioc: &Ioc) -> Entr
         rdata: rdata(&rule.action),
         action: action_name(&rule.action),
         confidence: ioc.confidence,
+        blocklist: false,
     }
 }
 
@@ -112,7 +121,9 @@ pub fn make_entry(owner: String, wildcard: bool, rule: &Rule, ioc: &Ioc) -> Entr
 pub fn domain_entry(ioc: &Ioc, rule: &Rule, policy: &Policy, allow: &Allow) -> Result<Entry, SkipReason> {
     let name = normalise_name(&ioc.value).map_err(|error| invalid_value(&ioc.value, error))?;
     check_length(&name, &policy.zone, policy.wildcard).map_err(|error| invalid_value(&ioc.value, error))?;
-    if domain_allowed(&name, &allow.domains, policy.wildcard) {
+    if has_rpz_label(&name) {
+        Err(SkipReason::RpzLabel)
+    } else if domain_allowed(&name, &allow.domains, policy.wildcard) {
         Err(SkipReason::Allowlisted)
     } else {
         Ok(make_entry(name, policy.wildcard, rule, ioc))

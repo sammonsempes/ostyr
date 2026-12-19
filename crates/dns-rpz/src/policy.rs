@@ -2,8 +2,9 @@ use crate::error::PolicyError;
 use crate::limits::{
     DEFAULT_EXPIRE_SECONDS, DEFAULT_HEADER_READ_TIMEOUT_MS, DEFAULT_MAX_RECORDS, DEFAULT_MIN_CONFIDENCE, DEFAULT_NEGATIVE_TTL_SECONDS,
     DEFAULT_REFRESH_SECONDS, DEFAULT_RESPONSE_TIMEOUT_MS, DEFAULT_RETRY_SECONDS, DEFAULT_SINKHOLE_MAX_CONNECTIONS, DEFAULT_SINKHOLE_PER_SOURCE,
-    DEFAULT_TTL_SECONDS, DEFAULT_UNBOUND_COMMAND, DEFAULT_UNBOUND_TIMEOUT_SECONDS, DEFAULT_ZONEFILE, MAX_HEADER_READ_TIMEOUT_MS, MAX_PAGE_TEXT_CHARS,
-    MAX_RECORDS_LIMIT, MAX_RESPONSE_TIMEOUT_MS, MAX_SETTING_BYTES, MAX_SINKHOLE_CONNECTIONS, MAX_SINKHOLE_PER_SOURCE, MAX_UNBOUND_TIMEOUT_SECONDS,
+    DEFAULT_TTL_SECONDS, DEFAULT_UNBOUND_COMMAND, DEFAULT_UNBOUND_TIMEOUT_SECONDS, DEFAULT_ZONEFILE, MAX_BLOCKLISTS, MAX_HEADER_READ_TIMEOUT_MS,
+    MAX_NEVER_BLOCK, MAX_PAGE_TEXT_CHARS, MAX_RECORDS_LIMIT, MAX_RESPONSE_TIMEOUT_MS, MAX_SETTING_BYTES, MAX_SINKHOLE_CONNECTIONS,
+    MAX_SINKHOLE_PER_SOURCE, MAX_UNBOUND_TIMEOUT_SECONDS, SHA256_HEX_LENGTH,
 };
 use crate::name::normalise_name;
 use core_config::error::ConfigError;
@@ -14,6 +15,7 @@ use intel_feeds::limits::MAX_CONFIDENCE;
 use intel_feeds::model::Tlp;
 use ipnet::IpNet;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -65,6 +67,25 @@ pub struct Allowlist {
     pub domains: Vec<String>,
     #[serde(default)]
     pub cidrs: Vec<String>,
+}
+
+
+/// How a blocklist file is written: one name per line, or `0.0.0.0 name` and `127.0.0.1 name` lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlocklistFormat {
+    Domains,
+    Hosts,
+}
+
+
+/// One public ad or tracker list: a local absolute file pinned by its SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blocklist {
+    pub path: String,
+    pub format: BlocklistFormat,
+    pub sha256: String,
 }
 
 
@@ -200,6 +221,10 @@ pub struct Policy {
     pub sinkhole_page: Option<SinkholePage>,
     #[serde(default)]
     pub sinkhole_server: Option<SinkholeServer>,
+    #[serde(default)]
+    pub blocklists: Vec<Blocklist>,
+    #[serde(default)]
+    pub never_block: Vec<String>,
 }
 
 
@@ -367,6 +392,40 @@ pub fn check_sinkhole_server(server: &SinkholeServer) -> Result<(), PolicyError>
 }
 
 
+pub fn check_blocklist(position: usize, list: &Blocklist) -> Result<(), PolicyError> {
+    let field = format!("blocklists[{position}]");
+    check_setting(&format!("{field}.path"), &list.path)?;
+    if !Path::new(&list.path).is_absolute() {
+        Err(PolicyError::Setting(format!("{field}.path")))?;
+    }
+    if list.sha256.len() != SHA256_HEX_LENGTH || !list.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Err(PolicyError::Setting(format!("{field}.sha256")))?;
+    }
+    Ok(())
+}
+
+
+/// At most `MAX_BLOCKLISTS` lists with distinct absolute paths and a 64-digit pin, and canonical never-block names.
+pub fn check_blocklists(policy: &Policy) -> Result<(), PolicyError> {
+    if policy.blocklists.len() > MAX_BLOCKLISTS {
+        Err(PolicyError::Setting("blocklists".to_owned()))?;
+    }
+    if policy.never_block.len() > MAX_NEVER_BLOCK {
+        Err(PolicyError::Setting("never_block".to_owned()))?;
+    }
+    policy
+        .blocklists
+        .iter()
+        .enumerate()
+        .try_for_each(|(position, list)| check_blocklist(position, list))?;
+    let distinct: BTreeSet<&str> = policy.blocklists.iter().map(|list| list.path.as_str()).collect();
+    if distinct.len() != policy.blocklists.len() {
+        Err(PolicyError::Setting("blocklists.path".to_owned()))?;
+    }
+    policy.never_block.iter().try_for_each(|domain| check_name("never_block", domain))
+}
+
+
 pub fn check_unbound(unbound: &Unbound) -> Result<(), PolicyError> {
     check_setting("unbound.command", &unbound.command)?;
     check_setting("unbound.zonefile", &unbound.zonefile)?;
@@ -409,6 +468,7 @@ pub fn validate_policy(policy: &Policy) -> Result<(), PolicyError> {
     check_rule("cidr", &policy.actions.cidr)?;
     policy.sinkhole_page.as_ref().map_or(Ok(()), check_sinkhole_page)?;
     policy.sinkhole_server.as_ref().map_or(Ok(()), check_sinkhole_server)?;
+    check_blocklists(policy)?;
     check_unbound(&policy.unbound)
 }
 

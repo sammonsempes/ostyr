@@ -1,4 +1,5 @@
 mod atomic;
+mod blocklist;
 #[path = "../common/broken.rs"]
 mod broken;
 mod cli;

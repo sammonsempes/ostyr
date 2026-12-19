@@ -1,6 +1,7 @@
 //! RPZ zone generation from normalised threat intelligence IOCs.
 
 pub mod atomic;
+pub mod blocklist;
 pub mod cli;
 pub mod error;
 pub mod heartbeat;

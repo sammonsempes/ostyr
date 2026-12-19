@@ -13,6 +13,7 @@ pub struct Entry {
     pub rdata: String,
     pub action: &'static str,
     pub confidence: u8,
+    pub blocklist: bool,
 }
 
 
@@ -34,6 +35,22 @@ pub enum SkipReason {
     Duplicate,
     #[error("malformed line")]
     MalformedLine,
+    #[error("a label starts with rpz-")]
+    RpzLabel,
+    #[error("never-block name")]
+    NeverBlocked,
+    #[error("single label or public suffix")]
+    TooBroad,
+    #[error("local host name")]
+    LocalName,
+    #[error("all-numeric last label")]
+    NumericName,
+    #[error("address other than 0.0.0.0 and 127.0.0.1")]
+    BadAddress,
+    #[error("list over its name cap")]
+    OverListCap,
+    #[error("blocklists over the total name cap")]
+    OverTotalCap,
 }
 
 
@@ -183,4 +200,51 @@ pub struct Heartbeat {
 pub struct Protected {
     pub files: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
+}
+
+
+/// The name caps of the blocklists, injected so a test uses small ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub per_list: u64,
+    pub total: u64,
+    pub bytes: u64,
+}
+
+
+/// What judges a blocklist name: the zone, the allowlist domains and the never-block names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judge {
+    pub zone: String,
+    pub allowed: Vec<String>,
+    pub never_block: Vec<String>,
+}
+
+
+/// What one list gave: names kept, refusals per reason and the first refused line numbers (never the text).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListReport {
+    pub path: String,
+    pub kept: u64,
+    pub refused: BTreeMap<&'static str, u64>,
+    pub first_lines: Vec<u64>,
+}
+
+
+/// A list that could not be loaded this round and whether its previous names stayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListIssue {
+    pub path: String,
+    pub reason: String,
+    pub kept_previous: bool,
+}
+
+
+/// All blocklists of one round: the names, the refusal totals, a report per list and the lists that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Loaded {
+    pub entries: BTreeMap<String, Entry>,
+    pub skipped: BTreeMap<&'static str, u64>,
+    pub reports: Vec<ListReport>,
+    pub issues: Vec<ListIssue>,
 }

@@ -11,11 +11,13 @@ pub fn record_count(entry: &Entry) -> usize {
 }
 
 
-/// Whole entries only, best confidence first, stopping at the first that does not fit; returns them in owner order and the dropped count.
+/// Whole entries only, intelligence before blocklists, best confidence first, stopping at the first that does not fit; returns them in owner order and the dropped count.
 pub fn apply_cap(entries: Vec<Entry>, max_records: usize) -> (Vec<Entry>, u64) {
     let total = entries.len();
     let mut ranked = entries;
-    ranked.sort_by(|left, right| (Reverse(left.confidence), &left.owner).cmp(&(Reverse(right.confidence), &right.owner)));
+    ranked.sort_by(|left, right| {
+        (left.blocklist, Reverse(left.confidence), &left.owner).cmp(&(right.blocklist, Reverse(right.confidence), &right.owner))
+    });
     let mut kept: Vec<Entry> = ranked
         .into_iter()
         .scan(0, |used: &mut usize, entry| {
