@@ -102,6 +102,37 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 14] = [
+    ("rule.id", "String"),
+    ("rule.name", "String"),
+    ("rule.category", "LowCardinality(String)"),
+    ("url.original", "String"),
+    ("url.domain", "String"),
+    ("url.path", "String"),
+    ("user_agent.original", "String"),
+    ("network.protocol", "LowCardinality(String)"),
+    ("container.id", "String"),
+    ("container.name", "String"),
+    ("container.runtime", "LowCardinality(String)"),
+    ("process.real_user.id", "String"),
+    ("process.real_group.id", "String"),
+    ("ostyr.file.decoy", "UInt64"),
+];
+
+
+#[test]
+fn the_column_check_names_each_suricata_and_container_column() -> Result<(), SchemaError> {
+    let check = render_column_check("events", &default_columns())?;
+    SURICATA_AND_CONTAINER_CHECKS.iter().for_each(|(name, type_sql)| {
+        assert!(
+            check.contains(&format!("countIf(name = '{name}' AND type = '{type_sql}') != 1")),
+            "missing {name}"
+        );
+    });
+    Ok(())
+}
+
+
 #[test]
 fn literals_escape_the_quote_and_the_backslash() -> Result<(), SchemaError> {
     assert_eq!("a\\'b\\\\c", escape_literal("a'b\\c"));

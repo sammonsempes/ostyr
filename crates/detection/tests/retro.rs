@@ -187,7 +187,7 @@ const KNOWN_MS: i64 = 1_793_664_000_123;
 const ID_CUT: usize = 63;
 
 
-const KNOWN_HASH: &str = "74fa251e3d1796528576b6dc40c9ab9dd1b9269bb8a5c2b4d7c1c36e2c0b717b";
+const KNOWN_HASH: &str = "46aa62daa8b457d49341f5e880671f384bb7f6dffcb1c7212dfc1b14e0a23e6d";
 
 
 fn settings() -> RetroSettings {
@@ -847,6 +847,27 @@ fn the_hash_input_is_length_prefixed_and_pinned_by_a_known_row() -> TestResult {
 
 
 #[test]
+fn two_rows_that_differ_only_by_rule_id_have_different_hashes() -> TestResult {
+    let known = |rule_id: &str| -> String {
+        let text = |value: &str| format!("{}:{value}", value.len());
+        let parts: Vec<String> = HASH_COLUMNS
+            .iter()
+            .map(|(name, kind)| match (*name, kind) {
+                ("rule.id", _) => text(rule_id),
+                (_, HashKind::Text) => text(""),
+                (_, HashKind::Number) => "0;".to_owned(),
+                (_, HashKind::TextArray) => "0[]".to_owned(),
+            })
+            .collect();
+        format!("{:x}", Sha256::digest(format!("{KNOWN_MS};{}", parts.concat()).as_bytes()))
+    };
+    assert_ne!(known("2024897"), known("2024898"));
+    assert!(HASH_COLUMNS.iter().any(|(name, _)| *name == "rule.id"));
+    Ok(())
+}
+
+
+#[test]
 fn the_worst_honest_row_fits_a_line_and_the_widths_come_from_the_statement() -> TestResult {
     assert!((MAX_RETRO_ROWS as u64) * MAX_ROW_BYTES < MAX_RETRO_BYTES);
     let worst = row_json(
@@ -1141,12 +1162,21 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
 }
 
 
-const AGENT_ONLY_PREFIXES: [&str; 3] = ["ostyr.", "agent.", "package."];
+const AGENT_ONLY_PREFIXES: [&str; 7] = ["ostyr.", "agent.", "package.", "url.", "user_agent.", "container.", "process.real_"];
 
 
 #[test]
 fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> TestResult {
-    let excluded = ["tenant", "tenant_tier", "@timestamp", "host.os.platform", "host.os.version"];
+    let excluded = [
+        "tenant",
+        "tenant_tier",
+        "@timestamp",
+        "host.os.platform",
+        "host.os.version",
+        "network.protocol",
+        "rule.name",
+        "rule.category",
+    ];
     let schema: Vec<String> = default_columns()
         .into_iter()
         .map(|column| column.name)

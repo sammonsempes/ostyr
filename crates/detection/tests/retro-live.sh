@@ -50,7 +50,7 @@ ch "ALTER USER retro_reader DROP ALL SETTINGS" >/dev/null
 ch "GRANT SELECT ON ostyr.events TO retro_reader" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events" >/dev/null
 ch "$(sed 's/`events`/ostyr.events/' /tmp/events-ddl.sql)" >/dev/null
-KNOWN_HASH=74fa251e3d1796528576b6dc40c9ab9dd1b9269bb8a5c2b4d7c1c36e2c0b717b
+KNOWN_HASH=46aa62daa8b457d49341f5e880671f384bb7f6dffcb1c7212dfc1b14e0a23e6d
 base="toDateTime64('2026-11-03 00:00:00', 3, 'UTC')"
 ins() {
     local tenant=$1 shift_ms=$2 id_expr=$3 message=$4 code=$5 category=$6 type_expr=${7:-[]}
