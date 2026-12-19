@@ -18,6 +18,7 @@ pub mod limits;
 pub mod matcher;
 pub mod model;
 pub mod osv;
+pub mod pin;
 pub mod priority;
 pub mod rematch;
 pub mod scoring;
