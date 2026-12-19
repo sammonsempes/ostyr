@@ -2,7 +2,7 @@
 
 use crate::exec_events::now_text;
 use crate::fim::load_with_plan;
-use crate::model::{LinuxFile, MetricsSettings, PolicyFile, SourceSettings};
+use crate::model::{ExecProbeSettings, LinuxFile, MetricsSettings, PolicyFile, SourceSettings};
 use crate::settings::validate_file;
 use crate::spool::append_locked;
 use crate::types::{ReadBytesFn, SpoolLock};
@@ -62,6 +62,9 @@ pub const ALLOWED_SECTIONS: [&str; 6] = ["settings", "sensor", "updates", "packa
 pub const PATH_KEY: &str = "mounts";
 
 
+pub const DECOYS_KEY: &str = "decoys";
+
+
 pub const FORBIDDEN_BYTES: &[u8] = b"!&*|>\\";
 
 
@@ -91,11 +94,15 @@ pub fn check_charset(bytes: &[u8]) -> Result<&str, &'static str> {
 pub fn check_sections(value: &Value) -> Result<(), &'static str> {
     let map = value.as_object().ok_or(WORD_NOT_MAPPING)?;
     let foreign = map.keys().any(|key| !ALLOWED_SECTIONS.contains(&key.as_str()));
-    let path = map
+    let mounts = map
         .get("metrics")
         .and_then(Value::as_object)
         .is_some_and(|metrics| metrics.contains_key(PATH_KEY));
-    if foreign || path {
+    let decoys = map
+        .get("exec_probe")
+        .and_then(Value::as_object)
+        .is_some_and(|probe| probe.contains_key(DECOYS_KEY));
+    if foreign || mounts || decoys {
         Err(WORD_SECTION_NOT_ALLOWED)
     } else {
         Ok(())
@@ -122,13 +129,14 @@ pub fn parse_policy(bytes: &[u8]) -> Result<PolicyFile, &'static str> {
 pub fn merge_policy(file: LinuxFile, policy: PolicyFile) -> LinuxFile {
     let plan = file.settings.fim.clone();
     let mounts = file.metrics.mounts.clone();
+    let decoys = file.exec_probe.decoys.clone();
     LinuxFile {
         settings: policy.settings.map_or(file.settings, |settings| SourceSettings { fim: plan, ..settings }),
         sensor: policy.sensor.unwrap_or(file.sensor),
         updates: policy.updates.unwrap_or(file.updates),
         packages: policy.packages.unwrap_or(file.packages),
         metrics: policy.metrics.map_or(file.metrics, |metrics| MetricsSettings { mounts, ..metrics }),
-        exec_probe: policy.exec_probe.unwrap_or(file.exec_probe),
+        exec_probe: policy.exec_probe.map_or(file.exec_probe, |probe| ExecProbeSettings { decoys, ..probe }),
         ..file
     }
 }

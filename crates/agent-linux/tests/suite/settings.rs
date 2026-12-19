@@ -20,11 +20,12 @@ use agent_linux::model::{
 };
 use agent_linux::settings::{
     invalid_osquery_settings, invalid_packages_settings, invalid_sensor_settings, invalid_settings, invalid_update_settings, open_settings_engine,
-    settings_loader, settings_state, validate_settings,
+    settings_loader, settings_state, validate_file, validate_settings,
 };
 use core_audit::log::open_file_log;
 use core_config::load::load_file;
 use core_config::reload::{reload, ReloadOutcome};
+use ebpf_probes::decoy::MAX_DECOYS;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -459,5 +460,26 @@ fn the_dedup_setting_is_part_of_the_state_so_a_toggle_is_a_change() -> TestResul
     let on = settings_state(&settings_loader(path)()?);
     assert_eq!(off.get("agent_linux.dedup"), Some(&"false".to_owned()));
     assert_eq!(on.get("agent_linux.dedup"), Some(&"true".to_owned()));
+    Ok(())
+}
+
+
+#[test]
+fn the_decoy_count_is_a_state_entry_without_a_path_and_sixty_five_decoys_refuse_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("agent-linux.yaml");
+    write_settings(&path, "exec_probe:\n  decoys: [/root/.aws/credentials, /root/.ssh/id_decoy]\n")?;
+    let file = settings_loader(path.clone())()?;
+    let state = settings_state(&file);
+    assert_eq!(state.get("agent_linux.exec_probe_decoys"), Some(&"2".to_owned()));
+    assert!(!state.values().any(|value| value.contains("credentials")));
+    let at_cap: Vec<String> = (0..MAX_DECOYS).map(|index| format!("/root/d{index}")).collect();
+    let over: Vec<String> = (0..=MAX_DECOYS).map(|index| format!("/root/d{index}")).collect();
+    let settings_with = |decoys: &[String]| format!("exec_probe:\n  decoys: [{}]\n", decoys.join(", "));
+    write_settings(&path, &settings_with(&at_cap))?;
+    assert!(validate_file(&settings_loader(path.clone())()?).is_ok());
+    write_settings(&path, &settings_with(&over))?;
+    let refused = validate_file(&settings_loader(path)()?).err().map(|error| error.to_string());
+    assert!(refused.as_ref().is_some_and(|text| text.contains("exec_probe.decoys")), "{refused:?}");
     Ok(())
 }

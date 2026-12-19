@@ -628,6 +628,7 @@ fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult
         name: "exec",
         drained: ProbeDrained::Exec(drained(Vec::new(), KernelDropped::Counted(KERNEL_DROPPED))),
         own_skipped: None,
+        decoy_hits: None,
     };
     let file = ProbeDrain {
         name: "file",
@@ -636,6 +637,7 @@ fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult
             report: report(KernelDropped::Counted(0), 0, 0),
         }),
         own_skipped: None,
+        decoy_hits: None,
     };
     let found = exec_drain(vec![file, entry]);
     assert_eq!(found.report.kernel_dropped, KernelDropped::Counted(KERNEL_DROPPED));

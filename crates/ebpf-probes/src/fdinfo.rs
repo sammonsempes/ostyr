@@ -22,7 +22,7 @@ pub const RECURSION_KEY: &str = "recursion_misses";
 const BLANKS: [char; 2] = [' ', '\t'];
 
 
-fn values_of<'text>(text: &'text str, key: &str) -> Vec<&'text str> {
+pub fn values_of<'text>(text: &'text str, key: &str) -> Vec<&'text str> {
     text.lines()
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| *name == key)
@@ -31,7 +31,7 @@ fn values_of<'text>(text: &'text str, key: &str) -> Vec<&'text str> {
 }
 
 
-fn single<'text>(values: &[&'text str]) -> Option<&'text str> {
+pub fn single<'text>(values: &[&'text str]) -> Option<&'text str> {
     match values {
         [one] => Some(*one),
         _ => None,
@@ -39,7 +39,7 @@ fn single<'text>(values: &[&'text str]) -> Option<&'text str> {
 }
 
 
-fn counter(value: &str) -> Option<u64> {
+pub fn counter(value: &str) -> Option<u64> {
     let shaped = !value.is_empty() && value.len() <= MAX_COUNTER_DIGITS && value.bytes().all(|byte| byte.is_ascii_digit());
     shaped.then(|| value.parse::<u64>().ok()).flatten()
 }

@@ -1,8 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use ebpf_probes::shape::{
-    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, DROPS_NAME, EXEC_PROBE, FILE_DROPS_NAME,
-    FILE_OWN_SKIPPED_NAME, FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
+    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, DROPS_NAME, EXEC_PROBE, FILE_DECOYS_NAME,
+    FILE_DROPS_NAME, FILE_OWN_SKIPPED_NAME, FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME,
+    RODATA_NAME,
 };
 use std::error::Error;
 
@@ -465,6 +466,7 @@ fn second_probe() -> ProbeSpec {
         ring: SECOND_RING,
         drops: SECOND_DROPS,
         skipped: None,
+        decoys: None,
         events: "second events",
         attach: AttachKind::TracePoint {
             category: "sched",
@@ -517,6 +519,7 @@ fn both_spec() -> Spec {
     both.maps.push((FILE_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
     both.maps.push((FILE_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
+    both.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
     both.programs.push((FILE_SECTION.to_string(), FILE_PROGRAM_NAME.to_string()));
     both
 }
@@ -631,5 +634,23 @@ fn a_two_probe_object_is_judged_against_its_table() -> Result<(), Box<dyn Error>
 fn each_probe_names_its_own_events() -> Result<(), Box<dyn Error>> {
     assert_eq!(EXEC_PROBE.events, "exec events");
     assert_eq!(FILE_PROBE.events, "file opens");
+    Ok(())
+}
+
+
+#[test]
+fn the_file_probe_names_its_decoy_map_which_must_exist_be_a_hash_and_belong_to_the_table() -> Result<(), Box<dyn Error>> {
+    assert_eq!((EXEC_PROBE.decoys, FILE_PROBE.decoys), (None, Some(FILE_DECOYS_NAME)));
+    assert_eq!(FILE_DECOYS_NAME, "DECOY_INODES");
+    let mut missing = both_spec();
+    missing.maps.retain(|(name, _, _)| name != FILE_DECOYS_NAME);
+    assert_eq!(check_object_bytes(&elf_of(&missing)?), Err(ShapeError::MissingMap(FILE_DECOYS_NAME)));
+    let mut wrong = both_spec();
+    wrong.maps.retain(|(name, _, _)| name != FILE_DECOYS_NAME);
+    wrong.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
+    assert_eq!(check_object_bytes(&elf_of(&wrong)?), Err(ShapeError::WrongMapType(FILE_DECOYS_NAME)));
+    let mut stray = good_spec();
+    stray.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
+    assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
     Ok(())
 }
