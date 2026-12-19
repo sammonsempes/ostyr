@@ -1,0 +1,5 @@
+rights_file: /etc/ostyr-forward-auth/rights.yaml
+login_url: https://auth.example.org/login
+session_seconds: 28800
+current_key_id: k1
+current_key_file: /run/secrets/forward_auth_session_key

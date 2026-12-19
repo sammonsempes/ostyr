@@ -1,0 +1,13 @@
+services:
+  - name: wiki
+    hosts:
+      - wiki.example.org
+    groups:
+      - staff
+  - name: wiki-admin
+    hosts:
+      - wiki.example.org
+    paths:
+      - /admin
+    groups:
+      - admins

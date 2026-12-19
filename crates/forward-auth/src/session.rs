@@ -176,15 +176,16 @@ pub fn verify_cookie(keys: &SessionKeys, settings: &SessionSettings, host: &str,
 }
 
 
-/// The one `__Host-ostyr-sso` value of a `Cookie` header; two of them are refused.
-pub fn cookie_from_header(header: &str) -> Result<&str, SessionError> {
-    if header.len() > MAX_HEADER_BYTES {
+/// The one `__Host-ostyr-sso` value over every `Cookie` field of a request (HTTP/2 splits them); a name with a space before `=` counts too, two are refused.
+pub fn cookie_from_fields<'a>(fields: &[&'a str]) -> Result<&'a str, SessionError> {
+    if fields.iter().map(|field| field.len()).sum::<usize>() > MAX_HEADER_BYTES {
         Err(SessionError::TooLong)
     } else {
-        let mut found = header
-            .split(';')
+        let mut found = fields
+            .iter()
+            .flat_map(|field| field.split(';'))
             .filter_map(|pair| pair.trim().split_once('='))
-            .filter(|(name, _)| *name == COOKIE_NAME)
+            .filter(|(name, _)| name.trim_end() == COOKIE_NAME)
             .map(|(_, value)| value);
         match (found.next(), found.next()) {
             (Some(value), None) => Ok(value),
@@ -192,6 +193,12 @@ pub fn cookie_from_header(header: &str) -> Result<&str, SessionError> {
             (None, _) => Err(SessionError::MissingCookie),
         }
     }
+}
+
+
+/// `cookie_from_fields` over one `Cookie` header.
+pub fn cookie_from_header(header: &str) -> Result<&str, SessionError> {
+    cookie_from_fields(&[header])
 }
 
 
