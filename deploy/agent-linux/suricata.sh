@@ -1,0 +1,218 @@
+#!/bin/bash -p
+# Usage: deploy/agent-linux/suricata.sh --interface <name>      (as root, on the endpoint, after install.sh with a bundle)
+# R01N: installs Suricata from the distribution (apt) when absent, points af-packet at <name>, keeps only the `alert` type in eve-log (the agent spools alert only),
+# sets the eve.json filemode to 640, runs suricata-update once for the ET Open rules, enables suricata.service and turns the agent's `suricata` section on in
+# /etc/ostyr/linux.yaml (an operator's existing section is kept). Suricata keeps running as root: the agent refuses an eve.json owned by another user.
+# The new configuration is built beside suricata.yaml, checked with `suricata -T`, and only then moved over it; the original is kept once as suricata.yaml.ostyr-orig.
+# The service restarts when the file changed in this run or is newer than the service's ActiveEnterTimestamp (the running config may differ). One flock serialises runs.
+# A rerun changes nothing. AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the test only. The EVE content is never read or printed here.
+set -euo pipefail
+PATH=/usr/bin:/bin
+export LC_ALL=C
+umask 022
+
+readonly USAGE="usage: suricata.sh --interface <name> (letters, digits, . _ -, at most 15 bytes, no leading -)"
+readonly DEST="${AGENT_INSTALL_ROOT:-}"
+readonly APT_GET_PROGRAM="$DEST/usr/bin/apt-get"
+readonly SURICATA_PROGRAM="$DEST/usr/bin/suricata"
+readonly SYSTEMCTL_PROGRAM="$DEST/usr/bin/systemctl"
+readonly SURICATA_UPDATE_PROGRAM="$DEST/usr/bin/suricata-update"
+readonly FLOCK_PROGRAM=/usr/bin/flock
+readonly SERVICE_NAME=suricata.service
+readonly CONF_DIR="$DEST/etc/suricata"
+readonly CONF="$CONF_DIR/suricata.yaml"
+readonly CONF_BACKUP="$CONF.ostyr-orig"
+readonly LOG_DIR="$DEST/var/log/suricata"
+readonly EVE_FILE="$LOG_DIR/eve.json"
+readonly RULES_FILE="$DEST/var/lib/suricata/rules/suricata.rules"
+readonly AGENT_CONF="$DEST/etc/ostyr/linux.yaml"
+readonly LOCK_FILE="$DEST/etc/ostyr/.suricata.lock"
+readonly NET_DIR="$DEST/sys/class/net"
+readonly INTERFACE_RE='^[a-z0-9._-]{1,15}$'
+readonly EVE_PATH_TEXT=/var/log/suricata/eve.json
+readonly EVE_MODE=640
+readonly TEST_LOG_LINES=5
+temporary_files=()
+MADE_TEMPORARY=""
+
+fail() {
+    echo "agent-linux-suricata: $1" >&2
+    exit 1
+}
+
+cleanup() {
+    local file
+    for file in "${temporary_files[@]}"; do rm -f -- "$file"; done
+}
+trap cleanup EXIT
+
+interface=""
+if [ "$#" -eq 2 ] && [ "$1" = "--interface" ]; then interface="$2"; else fail "$USAGE"; fi
+[[ "$interface" =~ $INTERFACE_RE ]] && [ "${interface#-}" = "$interface" ] && [ "$interface" != . ] && [ "$interface" != .. ] ||
+    fail "the interface name is outside the grammar: $USAGE"
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+[ -d "$NET_DIR/$interface" ] || fail "no network interface named $interface"
+
+refuse_link() {
+    if [ -L "$1" ]; then fail "$1 is a symbolic link"; fi
+}
+
+check_root_file() {
+    refuse_link "$1"
+    { [ -f "$1" ] && [ "$(stat -c '%u %h' "$1")" = "0 1" ] && [ $((8#$(stat -c %a "$1") & 8#022)) -eq 0 ]; } ||
+        fail "$1 is not a regular root-owned file with one link, closed to group and other writes"
+}
+
+check_root_dir() {
+    refuse_link "$1"
+    { [ -d "$1" ] && [ "$(stat -c %u "$1")" -eq 0 ] && [ $((8#$(stat -c %a "$1") & 8#022)) -eq 0 ]; } ||
+        fail "$1 is not a root directory closed to group and other writes"
+}
+
+make_temporary() {
+    local created
+    created="$(mktemp "$1/.$2.XXXXXX")"
+    temporary_files+=("$created")
+    MADE_TEMPORARY="$created"
+}
+
+check_root_dir "$(dirname "$AGENT_CONF")"
+refuse_link "$LOCK_FILE"
+exec 9>>"$LOCK_FILE"
+"$FLOCK_PROGRAM" -n 9 || fail "another suricata.sh run holds the lock $LOCK_FILE"
+check_root_file "$AGENT_CONF"
+
+if [ ! -x "$SURICATA_PROGRAM" ]; then
+    [ -x "$APT_GET_PROGRAM" ] || fail "suricata is not installed and $APT_GET_PROGRAM is not executable: install suricata by hand"
+    DEBIAN_FRONTEND=noninteractive "$APT_GET_PROGRAM" update -qq || fail "apt-get update failed"
+    DEBIAN_FRONTEND=noninteractive "$APT_GET_PROGRAM" install -y -qq suricata || fail "apt-get install suricata failed"
+    [ -x "$SURICATA_PROGRAM" ] || fail "$SURICATA_PROGRAM is missing after the installation"
+fi
+
+check_root_dir "$CONF_DIR"
+check_root_file "$CONF"
+refuse_link "$LOG_DIR"
+refuse_link "$EVE_FILE"
+
+render_conf() {
+    awk -v iface="$interface" '
+        function fail_awk(text) { print "agent-linux-suricata: " text > "/dev/stderr"; failed = 1 }
+        /^[^ #]/ {
+            top = $0
+            sub(/:.*/, "", top)
+            in_eve = 0
+            in_types = 0
+        }
+        top == "run-as" && /^run-as:/ { fail_awk("suricata.yaml sets run-as: the agent refuses an eve.json owned by another user, remove it") }
+        /^default-log-dir:/ { print "default-log-dir: /var/log/suricata/"; dir_done = 1; next }
+        top == "af-packet" && !iface_done && /^ *- interface:/ {
+            prefix = $0
+            sub(/interface:.*/, "interface: ", prefix)
+            print prefix iface
+            iface_done = 1
+            next
+        }
+        top == "outputs" && /^  - / {
+            in_eve = ($0 ~ /^  - eve-log:/)
+            in_types = 0
+            if (in_eve) eve_seen++
+        }
+        in_eve && /^      types:/ { in_types = 1; print; next }
+        in_eve && !in_types && /^      filemode:/ { next }
+        in_eve && !in_types && /^      enabled:/ { print "      enabled: yes"; next }
+        in_eve && !in_types && /^      filetype:/ { print "      filetype: regular"; next }
+        in_eve && !in_types && /^      filename:/ { print "      filename: eve.json"; print "      filemode: " mode; next }
+        in_eve && in_types && /^        - [A-Za-z0-9_-]+/ {
+            name = $0
+            sub(/^        - /, "", name)
+            sub(/[^A-Za-z0-9_-].*$/, "", name)
+            keep = (name == "alert")
+            if (keep) alert_seen++
+        }
+        in_eve && in_types && !/^        / && !/^ *#/ && !/^$/ { in_types = 0 }
+        in_eve && in_types && !keep { next }
+        { print }
+        END {
+            if (!iface_done) fail_awk("no af-packet interface entry found in suricata.yaml")
+            if (!dir_done) fail_awk("no default-log-dir found in suricata.yaml")
+            if (eve_seen < 1) fail_awk("no eve-log output found in suricata.yaml")
+            if (alert_seen < 1) fail_awk("no alert type found in eve-log")
+            exit failed
+        }' mode="$EVE_MODE" "$CONF"
+}
+
+conf_mode="$(stat -c %a "$CONF")"
+make_temporary "$CONF_DIR" suricata.yaml
+new_conf="$MADE_TEMPORARY"
+render_conf >"$new_conf" || fail "suricata.yaml has a layout this script does not edit, nothing was changed"
+
+has_et_rules() {
+    [ -f "$RULES_FILE" ] && grep -q 'msg:"ET ' "$RULES_FILE"
+}
+
+if ! has_et_rules; then
+    "$SURICATA_UPDATE_PROGRAM" --fail >"$new_conf.update" 2>&1 || {
+        tail -n "$TEST_LOG_LINES" "$new_conf.update" >&2
+        rm -f "$new_conf.update" "$RULES_FILE"
+        fail "suricata-update failed (network fetch of the ET Open rules), nothing was changed"
+    }
+    rm -f "$new_conf.update"
+    has_et_rules || { rm -f "$RULES_FILE"; fail "suricata-update wrote no ET Open rule (the fetch did not happen), rules file removed, run again"; }
+fi
+
+chmod "$conf_mode" "$new_conf"
+make_temporary "$CONF_DIR" suricata-test
+test_log="$MADE_TEMPORARY"
+if ! "$SURICATA_PROGRAM" -T -c "$new_conf" >"$test_log" 2>&1; then
+    tail -n "$TEST_LOG_LINES" "$test_log" >&2
+    fail "suricata -T refused the new configuration, $CONF is unchanged"
+fi
+
+conf_changed=false
+if ! cmp -s "$new_conf" "$CONF"; then
+    [ -e "$CONF_BACKUP" ] || { cp -p "$CONF" "$CONF_BACKUP.new" && mv -T "$CONF_BACKUP.new" "$CONF_BACKUP"; }
+    mv -fT "$new_conf" "$CONF"
+    conf_changed=true
+fi
+chown root:root "$CONF"
+
+if [ -d "$LOG_DIR" ]; then
+    check_root_dir "$LOG_DIR"
+    if [ -e "$EVE_FILE" ]; then
+        [ -f "$EVE_FILE" ] || fail "$EVE_FILE is not a regular file"
+        chown root:root "$EVE_FILE"
+        chmod "0$EVE_MODE" "$EVE_FILE"
+    fi
+fi
+
+if grep -Eq "^[\"']?suricata[\"']? *:" "$AGENT_CONF"; then
+    echo "agent settings: the existing suricata section of $AGENT_CONF was kept (check its eve_path is $EVE_PATH_TEXT)"
+else
+    agent_owner="$(stat -c %u:%g "$AGENT_CONF")"
+    agent_mode="$(stat -c %a "$AGENT_CONF")"
+    make_temporary "$(dirname "$AGENT_CONF")" linux.yaml
+    new_agent_conf="$MADE_TEMPORARY"
+    { cat "$AGENT_CONF"; if [ -n "$(tail -c 1 "$AGENT_CONF")" ]; then echo; fi; printf 'suricata:\n  enabled: true\n  eve_path: %s\n' "$EVE_PATH_TEXT"; } >"$new_agent_conf"
+    chmod "$agent_mode" "$new_agent_conf"
+    chown "$agent_owner" "$new_agent_conf"
+    mv -fT "$new_agent_conf" "$AGENT_CONF"
+    echo "agent settings: suricata section added to $AGENT_CONF (the agent applies it by live reload)"
+fi
+
+conf_newer_than_service() {
+    local started started_epoch
+    started="$("$SYSTEMCTL_PROGRAM" show --property=ActiveEnterTimestamp --value "$SERVICE_NAME")"
+    started_epoch="$(date -d "$started" +%s)" || return 0
+    [ "$(stat -c %Y "$CONF")" -gt "$started_epoch" ]
+}
+
+if [ -x "$SYSTEMCTL_PROGRAM" ]; then
+    "$SYSTEMCTL_PROGRAM" enable "$SERVICE_NAME" >/dev/null 2>&1 || fail "systemctl enable $SERVICE_NAME failed"
+    if [ "$conf_changed" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || conf_newer_than_service; then
+        "$SYSTEMCTL_PROGRAM" reset-failed "$SERVICE_NAME" || echo "note: systemctl reset-failed $SERVICE_NAME failed" >&2
+        "$SYSTEMCTL_PROGRAM" restart "$SERVICE_NAME" || fail "systemctl restart $SERVICE_NAME failed, see journalctl -u suricata"
+    fi
+    "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || fail "$SERVICE_NAME is not active, see journalctl -u suricata"
+fi
+
+echo "suricata: interface=$interface alert-only eve=$EVE_PATH_TEXT mode=$EVE_MODE (Suricata keeps running as root, as the agent requires)"
