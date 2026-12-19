@@ -6,8 +6,8 @@ use agent_linux::exec_events::{timestamp_text, ExecSink, Losses, STATUS_INTERVAL
 use agent_linux::file_events::{
     add_file_report, add_own_kernel, decoy_lost_line, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap, file_drain, file_hits,
     file_line, file_lines, file_own_skipped, file_pending, file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text,
-    own_process, state_name, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE, DATASET_FILE_STATUS,
-    FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
+    own_process, state_name, write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE,
+    DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
 };
 use agent_linux::kill::INIT_PID_NAMESPACE_INODE;
 use agent_linux::model::SourceSettings;
@@ -206,6 +206,7 @@ fn make_fixture(monotonic: fn() -> u64, line_limit: usize) -> Result<Fixture, Bo
         offset: fixed_offset,
         monotonic,
         line_limit,
+        host: None,
         own: OWN,
     };
     Ok(Fixture { dir, sink })
@@ -233,7 +234,7 @@ fn stamp() -> String {
 
 #[test]
 fn a_file_record_is_one_event_with_its_identity_and_escaped_path() -> TestResult {
-    let event: Value = serde_json::from_str(&file_line(&record(SOME_PID, "/tmp/a\\x22b"), &stamp()))?;
+    let event: Value = serde_json::from_str(&file_line(&record(SOME_PID, "/tmp/a\\x22b"), &stamp(), None))?;
     assert_eq!(at(&event, "/event/dataset"), DATASET_FILE);
     assert_eq!(at(&event, "/event/kind"), "event");
     assert_eq!(at(&event, "/event/category/0"), "file");
@@ -271,8 +272,8 @@ fn the_path_is_absent_when_the_kernel_could_not_name_it() -> TestResult {
         decoy: false,
         ..record(SOME_PID, "")
     };
-    let long: Value = serde_json::from_str(&file_line(&too_long, &stamp()))?;
-    let failed: Value = serde_json::from_str(&file_line(&error, &stamp()))?;
+    let long: Value = serde_json::from_str(&file_line(&too_long, &stamp(), None))?;
+    let failed: Value = serde_json::from_str(&file_line(&error, &stamp(), None))?;
     assert!(long.pointer("/file/path").is_none() && failed.pointer("/file/path").is_none());
     assert_eq!(at(&long, "/ostyr/file/too_long"), true);
     assert_eq!(at(&failed, "/ostyr/file/path_error"), true);
@@ -342,7 +343,7 @@ fn the_worst_case_line_is_within_the_const_and_within_the_limit_of_a_maximal_ide
                 path_error: false,
                 ..all_flags.clone()
             };
-            Ok(file_line(&all_flags, &stamped).len().max(file_line(&named, &stamped).len()))
+            Ok(file_line(&all_flags, &stamped, None).len().max(file_line(&named, &stamped, None).len()))
         })
         .collect::<Result<_, _>>()?;
     assert!(
@@ -360,19 +361,19 @@ fn the_worst_case_line_is_within_the_const_and_within_the_limit_of_a_maximal_ide
 #[test]
 fn a_time_outside_rfc_3339_is_counted_bad_time_and_a_line_over_the_limit_oversized() -> TestResult {
     let records = vec![record(SOME_PID, "/a"), record(SECOND_PROBE_PID, "/b")];
-    let late = file_lines(&records, FAR_FUTURE_NANOS, ENVELOPE_LIMIT, &OWN);
+    let late = file_lines(&records, FAR_FUTURE_NANOS, ENVELOPE_LIMIT, &OWN, None);
     assert!(late.lines.is_empty());
     assert_eq!((late.bad_time, late.oversized), (records.len() as u64, 0));
-    let fine = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &OWN);
+    let fine = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &OWN, None);
     assert_eq!((fine.lines.len(), fine.bad_time, fine.oversized), (records.len(), 0, 0));
-    let small = file_lines(&records, OFFSET_NANOS, SMALL_LIMIT, &OWN);
+    let small = file_lines(&records, OFFSET_NANOS, SMALL_LIMIT, &OWN, None);
     assert!(small.lines.is_empty());
     assert_eq!((small.bad_time, small.oversized), (0, records.len() as u64));
     let one = vec![record(SOME_PID, "/a")];
     let exact = fine.lines.first().map_or(0, String::len);
-    let at_limit = file_lines(&one, OFFSET_NANOS, exact, &OWN);
+    let at_limit = file_lines(&one, OFFSET_NANOS, exact, &OWN, None);
     assert_eq!((at_limit.lines.len(), at_limit.oversized), (1, 0));
-    let below = file_lines(&one, OFFSET_NANOS, exact.saturating_sub(1), &OWN);
+    let below = file_lines(&one, OFFSET_NANOS, exact.saturating_sub(1), &OWN, None);
     assert_eq!((below.lines.len(), below.oversized), (0, 1));
     Ok(())
 }
@@ -381,10 +382,10 @@ fn a_time_outside_rfc_3339_is_counted_bad_time_and_a_line_over_the_limit_oversiz
 #[test]
 fn a_record_with_the_agents_own_pid_is_counted_own_agent_and_any_other_is_kept() -> TestResult {
     let records = vec![record(OWN_PID, "/own"), record(SOME_PID, "/other"), record(OWN_PID, "/own2")];
-    let batch = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &OWN);
+    let batch = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &OWN, None);
     assert_eq!((batch.lines.len(), batch.own_agent, batch.pid_namespace), (1, TWO, 0));
     assert!(batch.lines.iter().all(|line| line.contains("/other")), "{:?}", batch.lines);
-    let none = file_lines(&[record(OWN_PID, "/own")], FAR_FUTURE_NANOS, ENVELOPE_LIMIT, &OWN);
+    let none = file_lines(&[record(OWN_PID, "/own")], FAR_FUTURE_NANOS, ENVELOPE_LIMIT, &OWN, None);
     assert_eq!((none.own_agent, none.bad_time), (1, 0));
     Ok(())
 }
@@ -393,11 +394,12 @@ fn a_record_with_the_agents_own_pid_is_counted_own_agent_and_any_other_is_kept()
 #[test]
 fn outside_the_initial_pid_namespace_every_record_is_counted_pid_namespace_and_none_is_written() -> TestResult {
     let records = vec![record(OWN_PID, "/own"), record(SOME_PID, "/other")];
-    let batch = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &FOREIGN_NAMESPACE);
+    let batch = file_lines(&records, OFFSET_NANOS, ENVELOPE_LIMIT, &FOREIGN_NAMESPACE, None);
     assert!(batch.lines.is_empty());
     assert_eq!((batch.pid_namespace, batch.own_agent, batch.bad_time), (TWO, 0, 0));
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let sink = ExecSink {
+        host: None,
         own: FOREIGN_NAMESPACE,
         ..fixture.sink.clone()
     };
@@ -444,6 +446,7 @@ fn the_pid_namespace_is_read_once_and_only_the_initial_inode_enables_the_filter(
         OFFSET_NANOS,
         ENVELOPE_LIMIT,
         &own_process(other_namespace, std::process::id()),
+        None,
     );
     assert_eq!((batch.lines.len(), batch.pid_namespace), (0, 1));
     Ok(())
@@ -732,7 +735,7 @@ fn the_status_carries_the_state_and_every_loss_count_and_is_due_on_a_change_or_o
     ));
     assert!(!file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS));
     assert!(file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS + 1));
-    let line: Value = serde_json::from_str(&file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp()))?;
+    let line: Value = serde_json::from_str(&file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp(), None))?;
     assert_eq!(at(&line, "/event/dataset"), DATASET_FILE_STATUS);
     assert_eq!(at(&line, "/ostyr/file_probe/state"), "unavailable");
     assert_eq!(at(&line, "/ostyr/file_probe/reason"), SOME_REASON);
@@ -741,14 +744,14 @@ fn the_status_carries_the_state_and_every_loss_count_and_is_due_on_a_change_or_o
     assert_eq!(at(&line, "/ostyr/file_probe/refused"), SOME_REFUSED);
     assert_eq!(at(&line, "/ostyr/file_probe/recursion_missed"), SOME_LIMITED);
     assert_eq!(at(&line, "/ostyr/file_probe/oversized"), 0);
-    let quiet: Value = serde_json::from_str(&file_status_line(&unconfirmed, &losses, 0, &OwnKernel::default(), &stamp()))?;
+    let quiet: Value = serde_json::from_str(&file_status_line(&unconfirmed, &losses, 0, &OwnKernel::default(), &stamp(), None))?;
     assert_eq!(at(&quiet, "/ostyr/file_probe/state"), "unconfirmed");
     assert_eq!(at(&quiet, "/ostyr/file_probe/reason"), &NULL);
-    let text = file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp());
+    let text = file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp(), None);
     assert!(siem_ingest::parse::check_message(text.as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(file_line(&record(SOME_PID, "/a"), &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(file_line(&record(SOME_PID, "/a"), &stamp(), None).as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(
-        file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), "").as_bytes(),
+        file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), "", None).as_bytes(),
         ENVELOPE_LIMIT
     )
     .is_err());
@@ -950,7 +953,14 @@ fn a_canary_count_is_a_key_of_the_status_never_a_pending_loss_and_the_new_states
         canary: CANARY_COUNT,
         ..FileLosses::default()
     };
-    let line: Value = serde_json::from_str(&file_status_line(&FileHealth::default(), &losses, 0, &OwnKernel::default(), &stamp()))?;
+    let line: Value = serde_json::from_str(&file_status_line(
+        &FileHealth::default(),
+        &losses,
+        0,
+        &OwnKernel::default(),
+        &stamp(),
+        None,
+    ))?;
     assert_eq!(line.pointer("/ostyr/file_probe/canary").and_then(Value::as_u64), Some(CANARY_COUNT));
     let delivery = FileDelivery {
         losses,
@@ -970,13 +980,14 @@ const DECOY_HIT_COUNT: u64 = 3;
 
 #[test]
 fn a_decoy_record_carries_the_decoy_column_as_one_and_any_other_record_has_none() -> TestResult {
-    let plain: Value = serde_json::from_str(&file_line(&record(SOME_PID, "/a"), &stamp()))?;
+    let plain: Value = serde_json::from_str(&file_line(&record(SOME_PID, "/a"), &stamp(), None))?;
     let decoy: Value = serde_json::from_str(&file_line(
         &FileRecord {
             decoy: true,
             ..record(SOME_PID, "/root/.aws/credentials")
         },
         &stamp(),
+        None,
     ))?;
     assert_eq!(plain.pointer("/ostyr/file/decoy"), None);
     assert_eq!(decoy.pointer("/ostyr/file/decoy"), Some(&1.into()));
@@ -1001,7 +1012,14 @@ fn the_status_line_names_every_decoy_counter() -> TestResult {
         },
         ..FileLosses::default()
     };
-    let line: Value = serde_json::from_str(&file_status_line(&FileHealth::default(), &losses, 0, &OwnKernel::default(), &stamp()))?;
+    let line: Value = serde_json::from_str(&file_status_line(
+        &FileHealth::default(),
+        &losses,
+        0,
+        &OwnKernel::default(),
+        &stamp(),
+        None,
+    ))?;
     let counted: Vec<Option<u64>> = ["set_changed", "refused", "duplicates", "kept", "skipped_lines", "lost"]
         .iter()
         .map(|name| line.pointer(&format!("/ostyr/file_probe/decoy_{name}")).and_then(Value::as_u64))
@@ -1040,9 +1058,42 @@ fn the_decoy_hits_of_a_poll_come_from_the_file_entry_only_and_the_loss_line_name
     };
     assert_eq!(file_hits(&[exec_with_hits, with_hits]), Some(&vec![hit]));
     assert_eq!(file_hits(&[file_entry(None)]), None);
-    let line: Value = serde_json::from_str(&decoy_lost_line("decoy index 0 opened 2 times, records lost", &stamp()))?;
+    let line: Value = serde_json::from_str(&decoy_lost_line("decoy index 0 opened 2 times, records lost", &stamp(), None))?;
     assert_eq!(line.pointer("/ostyr/file/decoy"), Some(&1.into()));
     assert_eq!(line.pointer("/message"), Some(&"decoy index 0 opened 2 times, records lost".into()));
     assert_eq!(line.pointer("/event/dataset"), Some(&DATASET_FILE.into()));
+    Ok(())
+}
+
+
+const HOST_NAME: &str = "lab-host-1";
+
+
+const MIN_HOST_LINES: usize = 3;
+
+
+#[test]
+fn every_file_event_carries_the_host_name_and_none_is_absent_without_one() -> TestResult {
+    let named = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
+    let sink = ExecSink {
+        host: Some(HOST_NAME.to_owned()),
+        ..named.sink.clone()
+    };
+    let lossy = deliver_file(&sink, FileDelivery::default(), &drained(vec![record(SOME_PID, "/etc/passwd")]))?;
+    assert!(final_file_status(&sink, &FileDelivery { own_agent: 1, ..lossy })?);
+    assert!(write_health_status(&sink, &FileHealth::default(), 0)?);
+    let lines: Vec<Value> = std::fs::read_to_string(&sink.spool)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(lines.len() >= MIN_HOST_LINES);
+    lines.iter().for_each(|event| assert_eq!(at(event, "/host/name"), HOST_NAME));
+    let batch = file_lines(&[record(SOME_PID, "/a")], OFFSET_NANOS, ENVELOPE_LIMIT, &OWN, Some(HOST_NAME));
+    assert!(batch.lines.iter().all(|line| line.contains(HOST_NAME)));
+    let lost: Value = serde_json::from_str(&decoy_lost_line("decoy index 0 opened 2 times, records lost", &stamp(), Some(HOST_NAME)))?;
+    assert_eq!(at(&lost, "/host/name"), HOST_NAME);
+    assert_eq!(at(&lost, "/host/hostname"), HOST_NAME);
+    let anonymous: Value = serde_json::from_str(&decoy_lost_line("x", &stamp(), None))?;
+    assert!(anonymous.pointer("/host").is_none());
     Ok(())
 }

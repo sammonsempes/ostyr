@@ -299,18 +299,20 @@ fn announce_spools_one_event_and_returns_the_mode() -> TestResult {
     let dir = tempdir()?;
     put(dir.path(), "proc/sys/kernel/osrelease", b"4.18.0-1\n")?;
     let spool = dir.path().join("spool");
-    let mode = announce(dir.path(), &spool, &SpoolLock::default(), read_bounded, MEASURED_AT)?;
+    let mode = announce(dir.path(), &spool, &SpoolLock::default(), read_bounded, MEASURED_AT, Some("lab-host"))?;
     assert_eq!(mode.to_string(), "reduced");
     let text = fs::read_to_string(&spool)?;
     assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"host\":{\"hostname\":\"lab-host\",\"name\":\"lab-host\"}"));
     assert!(text.contains("agent.capabilities") && text.contains("\"mode\":\"reduced\"") && text.contains("1700000000"));
     let event = capabilities_event(
         &caps(None, false, Knowledge::No, Knowledge::No),
         &Mode::Degraded(vec![Missing::Kernel]),
         1,
         STAMP,
+        None,
     );
-    assert!(event.contains("\"kernel\":\"unknown\""));
+    assert!(event.contains("\"kernel\":\"unknown\"") && !event.contains("\"host\""));
     assert!(siem_ingest::parse::check_message(event.as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(event.replace("@timestamp", "at").as_bytes(), ENVELOPE_LIMIT).is_err());
     assert!(siem_ingest::parse::check_message(text.lines().next().unwrap_or("").as_bytes(), ENVELOPE_LIMIT).is_ok());
@@ -322,7 +324,7 @@ fn announce_spools_one_event_and_returns_the_mode() -> TestResult {
 fn announce_fails_when_the_spool_cannot_be_written() -> TestResult {
     let dir = tempdir()?;
     let spool = dir.path().join("missing-dir").join("spool");
-    assert!(announce(dir.path(), &spool, &SpoolLock::default(), read_bounded, MEASURED_AT).is_err());
+    assert!(announce(dir.path(), &spool, &SpoolLock::default(), read_bounded, MEASURED_AT, Some("lab-host")).is_err());
     Ok(())
 }
 

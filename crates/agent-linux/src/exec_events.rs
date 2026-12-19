@@ -6,7 +6,7 @@ use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::ExecRecord;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,7 @@ pub struct ExecSink {
     pub monotonic: MonotonicFn,
     pub line_limit: usize,
     pub own: OwnProcess,
+    pub host: Option<String>,
 }
 
 
@@ -114,28 +115,31 @@ pub fn epoch_unless(stamp: Option<String>) -> String {
 
 
 /// One exec event; `process.name` is the exec'ing user's text (untrusted), the ids are the real uid and gid of the record in the initial pid namespace.
-pub fn exec_line(record: &ExecRecord, timestamp: &str) -> String {
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
-        "process": {
-            "pid": record.pid,
-            "name": record.comm,
-            "parent": {"pid": record.ppid},
-            "real_user": {"id": record.uid.to_string()},
-            "real_group": {"id": record.gid.to_string()},
-        },
-    })
+pub fn exec_line(record: &ExecRecord, timestamp: &str, host: Option<&str>) -> String {
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
+            "process": {
+                "pid": record.pid,
+                "name": record.comm,
+                "parent": {"pid": record.ppid},
+                "real_user": {"id": record.uid.to_string()},
+                "real_group": {"id": record.gid.to_string()},
+            },
+        }),
+        host,
+    )
     .to_string()
 }
 
 
 /// The lines of a drain and the count of records refused for an unwritable time.
-pub fn exec_lines(records: &[ExecRecord], offset: i128) -> (Vec<String>, u64) {
+pub fn exec_lines(records: &[ExecRecord], offset: i128, host: Option<&str>) -> (Vec<String>, u64) {
     let lines: Vec<String> = records
         .iter()
-        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| exec_line(record, &stamp)))
+        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| exec_line(record, &stamp, host)))
         .collect();
     let refused = u64::try_from(records.len().saturating_sub(lines.len())).unwrap_or(u64::MAX);
     (lines, refused)
@@ -176,24 +180,27 @@ pub fn status_due(losses: &Losses, last_status: Option<u64>, now: u64) -> bool {
 
 
 /// The status event: every count under its own name, the two counter faults never folded into `kernel_dropped`.
-pub fn status_line(losses: &Losses, timestamp: &str) -> String {
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "state", "category": ["process"], "type": ["info"], "dataset": DATASET_STATUS},
-        "ostyr": {"exec_probe": {
-            "limited": losses.limited,
-            "kernel_dropped": losses.kernel_dropped,
-            "refused": losses.refused,
-            "spool_full": losses.spool_full,
-            "bad_time": losses.bad_time,
-            "counter_unknown": losses.counter_unknown,
-            "counter_went_down": losses.counter_went_down,
-            "recursion_missed": losses.recursion_missed,
-            "recursion_unknown": losses.recursion_unknown,
-            "recursion_went_down": losses.recursion_went_down,
-        }},
-    })
+pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> String {
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "state", "category": ["process"], "type": ["info"], "dataset": DATASET_STATUS},
+            "ostyr": {"exec_probe": {
+                "limited": losses.limited,
+                "kernel_dropped": losses.kernel_dropped,
+                "refused": losses.refused,
+                "spool_full": losses.spool_full,
+                "bad_time": losses.bad_time,
+                "counter_unknown": losses.counter_unknown,
+                "counter_went_down": losses.counter_went_down,
+                "recursion_missed": losses.recursion_missed,
+                "recursion_unknown": losses.recursion_unknown,
+                "recursion_went_down": losses.recursion_went_down,
+            }},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -201,6 +208,15 @@ pub fn status_line(losses: &Losses, timestamp: &str) -> String {
 /// `@timestamp` of a status event at `seconds` of the monotonic clock: none when it leaves RFC 3339's range, as for a record.
 pub fn status_timestamp(offset: i128, seconds: u64) -> Option<String> {
     timestamp_text(offset, seconds.saturating_mul(NANOS_PER_SECOND_U64))
+}
+
+
+/// Adds `host.name` and `host.hostname` (agent-asserted, for display) to an event; nothing when the host name is unknown.
+pub fn with_host(mut event: Value, host: Option<&str>) -> Value {
+    if let (Some(name), Some(fields)) = (host, event.as_object_mut()) {
+        fields.insert("host".to_owned(), json!({"name": name, "hostname": name}));
+    }
+    event
 }
 
 
@@ -212,7 +228,7 @@ pub fn own_loss_text(spool_full: u64, bad_time: u64) -> Option<String> {
 
 /// One drain: the event lines within the exec cap, then the status event when due (one line a minute, so it is held to the whole bound, never the exec cap: a producer at its cap must still be able to report it); a failing write is the error.
 pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Result<Delivery> {
-    let (lines, bad_time) = exec_lines(&drained.records, (sink.offset)());
+    let (lines, bad_time) = exec_lines(&drained.records, (sink.offset)(), sink.host.as_deref());
     let bound = sink.settings.load().max_spool_bytes;
     let cap = exec_cap(bound);
     let written = append_within(&sink.lock, &sink.spool, &sink.sending, cap, &lines)?;
@@ -225,7 +241,7 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
     let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| status_line(&pending, text))
+        .map(|text| status_line(&pending, text, sink.host.as_deref()))
         .collect();
     let sent =
         status_due(&pending, state.last_status, now) && !status.is_empty() && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
@@ -309,7 +325,7 @@ pub fn final_status(sink: &ExecSink, losses: &Losses) -> io::Result<bool> {
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
         .iter()
-        .map(|text| status_line(losses, text))
+        .map(|text| status_line(losses, text, sink.host.as_deref()))
         .collect();
     if losses == &Losses::default() || status.is_empty() {
         Ok(false)

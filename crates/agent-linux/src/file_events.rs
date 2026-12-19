@@ -1,4 +1,4 @@
-use crate::exec_events::{add_report, status_timestamp, timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
+use crate::exec_events::{add_report, status_timestamp, timestamp_text, with_host, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
 use crate::kill::INIT_PID_NAMESPACE_INODE;
 use crate::spool::append_within;
 use crate::types::NamespaceFn;
@@ -117,7 +117,7 @@ pub fn file_cap(max_spool_bytes: u64) -> u64 {
 
 
 /// One file-open event; `file.path` is the opener's text (untrusted, escaped, absent when the kernel could not name it), `(file.device, file.inode)` is the identity.
-pub fn file_line(record: &FileRecord, timestamp: &str) -> String {
+pub fn file_line(record: &FileRecord, timestamp: &str, host: Option<&str>) -> String {
     let path = (!record.too_long && !record.path_error).then(|| ("path", json!(record.path)));
     let file: Map<String, Value> = [("inode", json!(record.inode.to_string())), ("device", json!(record.device))]
         .into_iter()
@@ -137,14 +137,17 @@ pub fn file_line(record: &FileRecord, timestamp: &str) -> String {
     .chain(decoy)
     .map(|(key, value)| (key.to_owned(), value))
     .collect();
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
-        "process": {"pid": record.pid, "real_user": {"id": record.uid.to_string()}},
-        "file": file,
-        "ostyr": {"file": ostyr},
-    })
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
+            "process": {"pid": record.pid, "real_user": {"id": record.uid.to_string()}},
+            "file": file,
+            "ostyr": {"file": ostyr},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -201,11 +204,11 @@ pub fn add_own_kernel(state: FileDelivery, skipped: Option<KernelDropped>) -> Fi
 
 
 /// The lines of a drain: the agent's own records (initial namespace only) or every record (other namespace) are counted, never written.
-pub fn file_lines(records: &[FileRecord], offset: i128, line_limit: usize, own: &OwnProcess) -> FileBatch {
+pub fn file_lines(records: &[FileRecord], offset: i128, line_limit: usize, own: &OwnProcess, host: Option<&str>) -> FileBatch {
     let foreign: Vec<&FileRecord> = records.iter().filter(|record| own.initial_namespace && record.pid != own.pid).collect();
     let stamped: Vec<String> = foreign
         .iter()
-        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| file_line(record, &stamp)))
+        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| file_line(record, &stamp, host)))
         .collect();
     let lines: Vec<String> = stamped.iter().filter(|line| line.len() <= line_limit).cloned().collect();
     let refused = records.len().saturating_sub(foreign.len());
@@ -267,38 +270,48 @@ pub fn health_keys(health: &FileHealth) -> Map<String, Value> {
 
 
 /// The file status event: the state, every count under its own name, as the exec status.
-pub fn file_status_line(health: &FileHealth, losses: &FileLosses, own_agent: u64, own_kernel: &OwnKernel, timestamp: &str) -> String {
+pub fn file_status_line(
+    health: &FileHealth,
+    losses: &FileLosses,
+    own_agent: u64,
+    own_kernel: &OwnKernel,
+    timestamp: &str,
+    host: Option<&str>,
+) -> String {
     let base = &losses.base;
-    let mut counts = json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "state", "category": ["file"], "type": ["info"], "dataset": DATASET_FILE_STATUS},
-        "ostyr": {"file_probe": {
-            "limited": base.limited,
-            "kernel_dropped": base.kernel_dropped,
-            "refused": base.refused,
-            "spool_full": base.spool_full,
-            "bad_time": base.bad_time,
-            "oversized": losses.oversized,
-            "pid_namespace": losses.pid_namespace,
-            "canary": losses.canary,
-            "decoy_set_changed": losses.decoy.set_changed,
-            "decoy_refused": losses.decoy.refused,
-            "decoy_duplicates": losses.decoy.duplicates,
-            "decoy_kept": losses.decoy.kept,
-            "decoy_skipped_lines": losses.decoy.skipped_lines,
-            "decoy_lost": losses.decoy.lost,
-            "own_agent": own_agent,
-            "own_agent_kernel": own_kernel.skipped,
-            "own_agent_kernel_unknown": own_kernel.unknown,
-            "own_agent_kernel_went_down": own_kernel.went_down,
-            "counter_unknown": base.counter_unknown,
-            "counter_went_down": base.counter_went_down,
-            "recursion_missed": base.recursion_missed,
-            "recursion_unknown": base.recursion_unknown,
-            "recursion_went_down": base.recursion_went_down,
-        }},
-    });
+    let mut counts = with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "state", "category": ["file"], "type": ["info"], "dataset": DATASET_FILE_STATUS},
+            "ostyr": {"file_probe": {
+                "limited": base.limited,
+                "kernel_dropped": base.kernel_dropped,
+                "refused": base.refused,
+                "spool_full": base.spool_full,
+                "bad_time": base.bad_time,
+                "oversized": losses.oversized,
+                "pid_namespace": losses.pid_namespace,
+                "canary": losses.canary,
+                "decoy_set_changed": losses.decoy.set_changed,
+                "decoy_refused": losses.decoy.refused,
+                "decoy_duplicates": losses.decoy.duplicates,
+                "decoy_kept": losses.decoy.kept,
+                "decoy_skipped_lines": losses.decoy.skipped_lines,
+                "decoy_lost": losses.decoy.lost,
+                "own_agent": own_agent,
+                "own_agent_kernel": own_kernel.skipped,
+                "own_agent_kernel_unknown": own_kernel.unknown,
+                "own_agent_kernel_went_down": own_kernel.went_down,
+                "counter_unknown": base.counter_unknown,
+                "counter_went_down": base.counter_went_down,
+                "recursion_missed": base.recursion_missed,
+                "recursion_unknown": base.recursion_unknown,
+                "recursion_went_down": base.recursion_went_down,
+            }},
+        }),
+        host,
+    );
     counts
         .pointer_mut("/ostyr/file_probe")
         .and_then(Value::as_object_mut)
@@ -313,7 +326,7 @@ pub fn write_health_status(sink: &ExecSink, health: &FileHealth, now: u64) -> io
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| file_status_line(health, &FileLosses::default(), 0, &OwnKernel::default(), text))
+        .map(|text| file_status_line(health, &FileLosses::default(), 0, &OwnKernel::default(), text, sink.host.as_deref()))
         .collect();
     if status.is_empty() {
         Ok(false)
@@ -350,7 +363,7 @@ pub fn own_file_loss_text(spool_full: u64, bad_time: u64, oversized: u64, pid_na
 
 /// One file drain: the lines within the file cap, then the status event when due (held to the whole bound); a failing write is the error.
 pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<FileRecord>) -> io::Result<FileDelivery> {
-    let batch = file_lines(&drained.records, (sink.offset)(), sink.line_limit, &sink.own);
+    let batch = file_lines(&drained.records, (sink.offset)(), sink.line_limit, &sink.own, sink.host.as_deref());
     let bound = sink.settings.load().max_spool_bytes;
     let written = append_within(&sink.lock, &sink.spool, &sink.sending, file_cap(bound), &batch.lines)?;
     let spool_full = if written { 0 } else { batch.lines.len() as u64 };
@@ -370,7 +383,7 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
     let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| file_status_line(&state.health, &pending, own_agent, &state.own_kernel, text))
+        .map(|text| file_status_line(&state.health, &pending, own_agent, &state.own_kernel, text, sink.host.as_deref()))
         .collect();
     let sent = file_status_due(&state.health, state.written, state.last_status, now)
         && !status.is_empty()
@@ -430,14 +443,17 @@ pub fn file_hits(drains: &[ProbeDrain]) -> Option<&Vec<DecoyHit>> {
 
 
 /// One status-less spool write of the decoy event lines within the file cap: each line says which decoy was opened how often without a record, `ostyr.file.decoy` 1 so the rule on the flag sees it.
-pub fn decoy_lost_line(text: &str, timestamp: &str) -> String {
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
-        "message": text,
-        "ostyr": {"file": {"decoy": 1}},
-    })
+pub fn decoy_lost_line(text: &str, timestamp: &str, host: Option<&str>) -> String {
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
+            "message": text,
+            "ostyr": {"file": {"decoy": 1}},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -467,7 +483,16 @@ pub fn final_file_status(sink: &ExecSink, state: &FileDelivery) -> io::Result<bo
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
         .iter()
-        .map(|text| file_status_line(&state.health, &state.losses, state.own_agent, &state.own_kernel, text))
+        .map(|text| {
+            file_status_line(
+                &state.health,
+                &state.losses,
+                state.own_agent,
+                &state.own_kernel,
+                text,
+                sink.host.as_deref(),
+            )
+        })
         .collect();
     if !file_pending(state) || status.is_empty() {
         Ok(false)

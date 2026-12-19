@@ -319,6 +319,14 @@ fn the_production_update_carries_the_health_deadline_the_wall_clock_and_the_prod
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let hooks = agent_linux::update_swap::production_hooks();
     assert!(update.orders.is_empty());
+    assert!(std::ptr::fn_addr_eq(
+        update.run,
+        agent_linux::sensor::run_update_command as agent_linux::types::UpdateRunFn
+    ));
+    assert!(std::ptr::fn_addr_eq(
+        update.unit_run,
+        agent_linux::sensor::run_update_command as agent_linux::types::UpdateRunFn
+    ));
     assert_eq!(
         update.deadline,
         std::time::Duration::from_secs(agent_linux::model::HEALTH_DEADLINE_SECONDS)

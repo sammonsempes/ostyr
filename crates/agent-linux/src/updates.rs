@@ -1,6 +1,7 @@
 use crate::blocking::{on_thread, UPDATES_SITE, UPDATES_THREAD};
 use crate::cursor::{read_counter, set_aside, write_state_text};
 use crate::error::{SensorError, SourceError};
+use crate::exec_events::with_host;
 use crate::model::{CommandSpec, Failure, Manager, SourceSettings, StateDir, SummaryFacts, UpdateEnv, UpdateSettings};
 use crate::spool::{append_locked, append_within};
 use crate::types::{Collected, SharedSource, SharedUpdates};
@@ -177,7 +178,7 @@ pub fn present(fields: Vec<(&str, Option<Value>)>) -> Map<String, Value> {
 }
 
 
-pub fn event_line(run_id: u64, update: &Update, timestamp: &str) -> String {
+pub fn event_line(run_id: u64, update: &Update, timestamp: &str, host: Option<&str>) -> String {
     let package = present(vec![
         ("name", Some(json!(update.package))),
         ("architecture", Some(json!(update.architecture))),
@@ -191,13 +192,16 @@ pub fn event_line(run_id: u64, update: &Update, timestamp: &str) -> String {
         ("advisory", update.advisory_id.as_ref().map(|advisory| json!(advisory))),
         ("severity", update.severity.as_ref().map(|severity| json!(severity))),
     ]);
-    json!({
-        "@timestamp": timestamp,
-        "ecs": {"version": ECS_VERSION},
-        "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_UPDATE},
-        "package": package,
-        "ostyr": {"update": details},
-    })
+    with_host(
+        json!({
+            "@timestamp": timestamp,
+            "ecs": {"version": ECS_VERSION},
+            "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_UPDATE},
+            "package": package,
+            "ostyr": {"update": details},
+        }),
+        host,
+    )
     .to_string()
 }
 
@@ -295,7 +299,7 @@ pub fn append_run(
     let kept: Vec<String> = updates
         .iter()
         .take(scanned)
-        .map(|update| event_line(run_id, update, &stamp))
+        .map(|update| event_line(run_id, update, &stamp, env.host.as_deref()))
         .filter(|line| line.len() <= env.line_limit)
         .collect();
     let facts = SummaryFacts {

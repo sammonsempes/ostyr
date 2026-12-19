@@ -914,6 +914,7 @@ fn collector_lines_never_take_the_spool_room_of_the_agents_own_exec_and_file_pro
         offset: fixed_offset,
         monotonic: clock_zero,
         line_limit: LINE_LIMIT,
+        host: None,
         own: OwnProcess {
             pid: OWN_PID,
             initial_namespace: true,
