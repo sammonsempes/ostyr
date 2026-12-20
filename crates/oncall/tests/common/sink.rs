@@ -8,6 +8,7 @@ use std::thread::{spawn, JoinHandle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
+    pub request_line: String,
     pub authorization: String,
     pub title: String,
     pub content_type: String,
@@ -45,6 +46,7 @@ pub fn serve_one<Stream: Read + Write>(stream: Stream, status: u16, location: &s
     reader.get_mut().write_all(response.as_bytes())?;
     reader.get_mut().flush()?;
     Ok(Seen {
+        request_line: headers.first().cloned().ok_or_else(|| io::Error::other("no request line"))?,
         authorization: header("authorization"),
         title: header("title"),
         content_type: header("content-type"),

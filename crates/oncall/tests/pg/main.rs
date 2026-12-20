@@ -11,10 +11,11 @@ use core_pg::scope::tenant_scope;
 use core_pg::settings::{open_settings, PgSettings};
 use oncall::alert::Event;
 use oncall::alert::{Cell, Param, Statement};
-use oncall::backend::{bound, execute, pg_apply, pg_backend, pg_get, pg_list};
+use oncall::backend::{bound, execute, pg_apply, pg_backend, pg_get, pg_list, with_silences};
 use oncall::error::{ReadError, StoreError};
 use oncall::limits::MAX_OPEN_ALERTS;
 use oncall::rows::{cell_bool, cell_int, cell_text, cell_time};
+use oncall::silence_file::open_live_silences;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT4_OID, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
@@ -22,10 +23,12 @@ use rcgen::SanType;
 use std::error::Error;
 use std::io::sink;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
+use tracing::Dispatch;
 use types::Cells;
 
 
@@ -465,5 +468,50 @@ async fn a_moved_version_is_a_conflict_and_an_empty_pool_is_busy() -> Result<(),
     let empty = Arc::new(Semaphore::new(0));
     let busy = pg_apply(Arc::clone(&served.engine), empty, tenant_scope("acme")?, FIRST_ID, Event::Resolve, now).await;
     assert!(matches!(busy, Err(ReadError::Lease(LeaseError::Busy))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_default_backend_has_no_silences_until_an_engine_is_given() -> Result<(), Box<dyn Error>> {
+    let served = served(handler(typed(Vec::new()))).await?;
+    let backend = pg_backend(Arc::clone(&served.engine), Arc::new(Semaphore::new(MAX_CONNECTIONS)));
+    assert_eq!((backend.silences)().silences, None);
+    let directory = tempdir()?;
+    let file = directory.path().join("acme.yaml");
+    std::fs::write(&file, "silences: []\n")?;
+    let index = directory.path().join("index.yaml");
+    std::fs::write(&index, format!("tenants:\n  acme: {}\n", file.display()))?;
+    let log = genesis_log(sink());
+    let context = ReloadContext {
+        actor_id: "test".to_owned(),
+        tenant: "acme".to_owned(),
+        module: "oncall".to_owned(),
+        target: index.display().to_string(),
+        origin: "r".to_owned(),
+    };
+    let (engine, _watch) = open_live_silences(&index, "acme", Box::new(move |entry| append(&log, entry)), context)?;
+    let wired = with_silences(backend, Arc::new(engine));
+    assert!((wired.silences)().silences.is_some());
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(sink).finish()));
+
+
+#[tokio::test]
+async fn an_undecodable_cell_is_logged_when_a_subscriber_listens() -> Result<(), Box<dyn Error>> {
+    LazyLock::force(&ANCHOR);
+    let listening = Dispatch::new(tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).with_writer(sink).finish());
+    let _guard = tracing::dispatcher::set_default(&listening);
+    let served = served(Arc::new(|_sql| bool_reply(vec![vec![Some(vec![1]), Some(vec![0, 0, 0, 1])]]))).await?;
+    let client = connect_current(&served.engine).await?;
+    let statement = Statement {
+        sql: "SELECT created, other FROM oncall_alerts WHERE tenant = $1",
+        params: Vec::new(),
+    };
+    let rows = execute(&client, Duration::from_secs(STATEMENT_SECONDS), tenant_scope("acme")?, statement).await?;
+    assert_eq!(rows.first().and_then(|row| row.get(1)), Some(&Cell::Unreadable));
     Ok(())
 }
