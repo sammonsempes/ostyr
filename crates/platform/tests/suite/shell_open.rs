@@ -23,7 +23,7 @@ use core_config::types::SettingsMap;
 use platform::error::PlatformError;
 use platform::merge::{
     migration_plan, module_access, module_parts, start_only_keys, Runtimes, Selected, BASE_START_ONLY, SETTING_SHELL_AGENTS_FILE,
-    SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_SEED_FILE,
+    SETTING_SHELL_AGENT_CA_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_REVOCATION_FILE, SETTING_SHELL_SEED_FILE,
 };
 use platform::model::Module;
 use platform::shell_open::{
@@ -41,31 +41,31 @@ use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 
-const SHELL_KEY_ID: &str = "shell-1";
+pub const SHELL_KEY_ID: &str = "shell-1";
 
 
 const SECOND_KEY_ID: &str = "shell-2";
 
 
-const SHELL_SEED_BYTE: u8 = 31;
+pub const SHELL_SEED_BYTE: u8 = 31;
 
 
 const SECOND_SEED_BYTE: u8 = 32;
 
 
-const FAR_FUTURE: u64 = 4_000_000_000;
+pub const FAR_FUTURE: u64 = 4_000_000_000;
 
 
 const NOW: u64 = 1_800_000_000;
 
 
-const POOL: usize = 4;
+pub const POOL: usize = 4;
 
 
 const OPEN_PATH: &str = "/remote-shell/sessions";
 
 
-const SESSION_ID: &str = "0123456789abcdef0123456789abcdef";
+pub const SESSION_ID: &str = "0123456789abcdef0123456789abcdef";
 
 
 const MAX_SECONDS: u32 = 600;
@@ -115,11 +115,16 @@ pub fn shell_lines(dir: &Path) -> Result<String, TestError> {
         "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n",
     )?;
     fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: critical\n")?;
+    fs::write(dir.join("shell-agent-ca.pem"), &crate::desktop_claim::authority()?.pem)?;
+    fs::write(dir.join("shell-revoked.yaml"), "revoked_serials: []\n")?;
     Ok(format!(
-        "  {SETTING_SHELL_SEED_FILE}: {}\n  {SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}\n  {SETTING_SHELL_AGENTS_FILE}: {}\n  {SETTING_SHELL_POLICY_FILE}: {}\n",
+        "  {SETTING_SHELL_SEED_FILE}: {}\n  {SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}\n  {SETTING_SHELL_AGENTS_FILE}: {}\n  {SETTING_SHELL_POLICY_FILE}: {}\n  \
+         {SETTING_SHELL_AGENT_CA_FILE}: {}\n  {SETTING_SHELL_REVOCATION_FILE}: {}\n",
         dir.join("shell.seed").display(),
         dir.join("shell-agents.yaml").display(),
         dir.join("shell-policy.yaml").display(),
+        dir.join("shell-agent-ca.pem").display(),
+        dir.join("shell-revoked.yaml").display(),
     ))
 }
 
@@ -491,13 +496,20 @@ fn each_start_rule_names_its_cause() -> TestResult {
         Err(PlatformError::ShellNeedsCommands)
     );
     assert_eq!(shell_open_files_of(&settings, &[Module::Commands])?, None);
-    for key in [SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_POLICY_FILE] {
+    for key in [
+        SETTING_SHELL_AGENTS_FILE,
+        SETTING_SHELL_POLICY_FILE,
+        SETTING_SHELL_AGENT_CA_FILE,
+        SETTING_SHELL_REVOCATION_FILE,
+    ] {
         assert_eq!(shell_open_files_of(&settings, &all), Err(PlatformError::MissingShellSetting(key)));
         assert!(PlatformError::MissingShellSetting(key).to_string().contains(key));
         settings.insert(key.to_owned(), format!("/x/{key}"));
     }
     let files = shell_open_files_of(&settings, &all)?.ok_or("no files")?;
     assert_eq!(files.agents.to_string_lossy(), format!("/x/{SETTING_SHELL_AGENTS_FILE}"));
+    assert_eq!(files.claims.agent_ca.to_string_lossy(), format!("/x/{SETTING_SHELL_AGENT_CA_FILE}"));
+    assert_eq!(files.claims.revocations.to_string_lossy(), format!("/x/{SETTING_SHELL_REVOCATION_FILE}"));
     assert_eq!(SETTING_SHELL_SEED_FILE, command_issue::key::Role::Shell.to_string());
     assert_eq!(platform::commands::key_id_setting(command_issue::key::Role::Shell), SETTING_SHELL_KEY_ID);
     Ok(())
@@ -505,12 +517,14 @@ fn each_start_rule_names_its_cause() -> TestResult {
 
 
 #[test]
-fn the_four_keys_are_start_only_and_the_open_route_needs_its_migrations() -> TestResult {
+fn the_six_keys_are_start_only_and_the_open_route_needs_its_migrations() -> TestResult {
     for key in [
         SETTING_SHELL_SEED_FILE,
         SETTING_SHELL_KEY_ID,
         SETTING_SHELL_AGENTS_FILE,
         SETTING_SHELL_POLICY_FILE,
+        SETTING_SHELL_AGENT_CA_FILE,
+        SETTING_SHELL_REVOCATION_FILE,
     ] {
         assert!(BASE_START_ONLY.contains(&key), "{key}");
         assert!(start_only_keys(Selected::default()).contains(&key));
@@ -552,6 +566,8 @@ fn every_start_refusal_names_its_cause() -> TestResult {
         SETTING_SHELL_KEY_ID,
         SETTING_SHELL_AGENTS_FILE,
         SETTING_SHELL_POLICY_FILE,
+        SETTING_SHELL_AGENT_CA_FILE,
+        SETTING_SHELL_REVOCATION_FILE,
     ] {
         let without: String = lines.lines().filter(|line| !line.contains(key)).map(|line| format!("{line}\n")).collect();
         refused_with(&run_to_end(&[&site(SHELL_MODULES, &without)?])?, key)?;

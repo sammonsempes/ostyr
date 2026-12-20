@@ -182,6 +182,26 @@ pub fn inject(server: &Server, subject: &str, reply: Option<&str>, payload: &[u8
 }
 
 
+pub fn inject_burst(server: &Server, subject: &str, reply: &str, payload: &[u8], count: usize) -> Result<usize, TestError> {
+    let targets: Vec<(Arc<Mutex<TcpStream>>, String)> = lock(&server.hub)
+        .subscriptions
+        .iter()
+        .filter(|held| matches(&held.pattern, subject))
+        .map(|held| (Arc::clone(&held.socket), held.sid.clone()))
+        .collect();
+    targets.iter().try_for_each(|(socket, sid)| {
+        let one = [
+            format!("MSG {subject} {sid} {reply} {}\r\n", payload.len()).into_bytes(),
+            payload.to_vec(),
+            b"\r\n".to_vec(),
+        ]
+        .concat();
+        write_line(socket, &one.repeat(count))
+    })?;
+    Ok(targets.len())
+}
+
+
 pub fn drop_connections(server: &Server) {
     let mut state = lock(&server.hub);
     state.subscriptions.clear();

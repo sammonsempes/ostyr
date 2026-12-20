@@ -53,6 +53,8 @@ mod remote_desktop;
 mod runtime;
 mod serving;
 #[cfg(unix)]
+mod shell_claim;
+#[cfg(unix)]
 mod shell_open;
 mod silences;
 mod single_read;

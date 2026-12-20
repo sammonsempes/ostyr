@@ -30,6 +30,8 @@ pub mod remote_desktop;
 pub mod remote_desktop_unsupported;
 pub mod serve;
 #[cfg(unix)]
+pub mod shell_claim;
+#[cfg(unix)]
 pub mod shell_open;
 #[cfg(windows)]
 pub mod shell_open_unsupported;
