@@ -212,6 +212,7 @@ pub enum ChannelKind {
     Teams,
     Slack,
     Sms,
+    Discord,
 }
 
 

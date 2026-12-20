@@ -1,7 +1,8 @@
 use crate::error::OncallError;
 use crate::limits::{
-    MAX_NAME_LEN, MAX_RENDER_ENTRIES, MAX_VALUE_LEN, NTFY_BODY_LEN, NTFY_SUBJECT_LEN, SLACK_BODY_LEN, SLACK_SUBJECT_LEN, SMS_BODY_LEN,
-    SMS_SUBJECT_LEN, SMTP_BODY_LEN, SMTP_SUBJECT_LEN, TEAMS_BODY_LEN, TEAMS_SUBJECT_LEN, WEBHOOK_BODY_LEN, WEBHOOK_SUBJECT_LEN,
+    DISCORD_BODY_LEN, DISCORD_SUBJECT_LEN, MAX_NAME_LEN, MAX_RENDER_ENTRIES, MAX_VALUE_LEN, NTFY_BODY_LEN, NTFY_SUBJECT_LEN, SLACK_BODY_LEN,
+    SLACK_SUBJECT_LEN, SMS_BODY_LEN, SMS_SUBJECT_LEN, SMTP_BODY_LEN, SMTP_SUBJECT_LEN, TEAMS_BODY_LEN, TEAMS_SUBJECT_LEN, WEBHOOK_BODY_LEN,
+    WEBHOOK_SUBJECT_LEN,
 };
 use crate::model::{AlertNotice, Channel, ChannelKind, Message};
 use serde_json::Value;
@@ -25,6 +26,7 @@ pub fn bounds(kind: ChannelKind) -> (usize, usize) {
         ChannelKind::Teams => (TEAMS_SUBJECT_LEN, TEAMS_BODY_LEN),
         ChannelKind::Slack => (SLACK_SUBJECT_LEN, SLACK_BODY_LEN),
         ChannelKind::Sms => (SMS_SUBJECT_LEN, SMS_BODY_LEN),
+        ChannelKind::Discord => (DISCORD_SUBJECT_LEN, DISCORD_BODY_LEN),
     }
 }
 
@@ -92,7 +94,7 @@ pub fn render(alert: &AlertNotice, channel: &Channel) -> Result<Message, OncallE
     );
     Ok(match channel.kind {
         ChannelKind::Smtp | ChannelKind::Ntfy | ChannelKind::Sms => Message { subject, body },
-        ChannelKind::Teams => Message {
+        ChannelKind::Teams | ChannelKind::Discord => Message {
             subject: escape_markdown(&subject),
             body: escape_markdown(&body),
         },
