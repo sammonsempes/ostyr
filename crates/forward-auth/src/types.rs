@@ -228,3 +228,17 @@ pub type ReloadJob = Box<dyn Fn() -> Result<ReloadGuards, crate::serve_error::Se
 
 /// Registers the stop signals; a test injects a refusing one.
 pub type StopFn = fn() -> std::io::Result<core_config::types::InterruptWait>;
+
+
+/// One browser's login: the validated `rd` text, the folded source, its creation time and the challenge of its ceremony.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginContext {
+    pub rd: Option<String>,
+    pub source: String,
+    pub created: time::OffsetDateTime,
+    pub challenge_id: Option<String>,
+}
+
+
+/// The contexts by SHA-256 of the login cookie value.
+pub type LoginContexts = std::sync::Mutex<BTreeMap<String, LoginContext>>;
