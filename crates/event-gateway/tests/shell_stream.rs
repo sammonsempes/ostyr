@@ -9,6 +9,7 @@ mod shell_support;
 
 use agent_channel::model::{AgentCloseReason, Identity, ShellEnd, ShellInput, ShellSinkEvent, MAX_SHELL_FRAME_BYTES, MAX_SHELL_SESSIONS};
 use agent_channel::types::ShellInputStream;
+use agent_command::shell_frame::MAX_SHELL_FRAME_BYTES as AGENT_COMMAND_FRAME_BYTES;
 use async_nats::{Event, HeaderMap, Message, StatusCode, Subject};
 use bytes::Bytes;
 use common::types::TestResult;
@@ -19,12 +20,13 @@ use event_gateway::model::{Gateway, GatewaySettings, Pulse, RefusalCounts, Shell
 use event_gateway::publish::refusal_counts;
 use event_gateway::session::{new_gateway, settings_of};
 use event_gateway::settings::open_settings;
+use event_gateway::shell_stream::open_shell_connection;
 use event_gateway::shell_stream::{
     attached_client, checked_input, connection_is_fresh, count_stop, end_reason, forward_pulse, lookup_session, next_pulse, note_shell_event,
     open_input, publish_output, register_session, session_id_is_token, shell_connection, shell_message, shell_sink, shell_source, shell_subject,
     stop_reason, END_AGENT_ERROR, END_AGENT_EXITED, END_BAD_MESSAGE, END_BUDGET, END_DEAD, END_DROPPED, END_LIFETIME, END_MALFORMED, END_OVERSIZED,
-    END_PLATFORM_DEAD, END_SEND_TIMEOUT, END_TRANSPORT, KIND_ATTACHED, KIND_END, KIND_FRAME, SHELL_IN_PREFIX, SHELL_OUT_PREFIX,
-    SHELL_PLATFORM_DEAD_SECONDS, SHELL_SUBSCRIPTION_CAPACITY,
+    END_PLATFORM_DEAD, END_SEND_TIMEOUT, END_TRANSPORT, KIND_ATTACHED, KIND_END, KIND_FRAME, SHELL_CLIENT_CAPACITY, SHELL_IN_PREFIX,
+    SHELL_OUT_PREFIX, SHELL_PLATFORM_DEAD_SECONDS, SHELL_SUBSCRIPTION_CAPACITY,
 };
 use futures_util::{FutureExt, StreamExt};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Stub, StubState};
@@ -36,6 +38,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -112,7 +115,16 @@ const OVERSIZE_MARGIN: usize = 2;
 const GATEWAY_REASONS: usize = 2;
 
 
-const PINNED_FRAME_BYTES: usize = 65_536;
+const STALL_CAP: usize = 1000;
+
+
+const CAPACITY_MARGIN: usize = 2;
+
+
+const STALL_PUBLISH: Duration = Duration::from_millis(300);
+
+
+const PINNED_CLIENT_CAPACITY: usize = 256;
 
 
 const PINNED_CAPACITY: usize = 8;
@@ -464,7 +476,8 @@ fn every_end_has_its_own_named_byte_and_the_pump_stops_publish_theirs() -> TestR
     assert_eq!(stop_reason(ShellStop::PlatformDead), Some(END_PLATFORM_DEAD));
     assert_eq!(stop_reason(ShellStop::NatsFailed), None);
     assert_eq!(stop_reason(ShellStop::Detached), None);
-    assert_eq!(MAX_SHELL_FRAME_BYTES, PINNED_FRAME_BYTES);
+    assert_eq!(MAX_SHELL_FRAME_BYTES, AGENT_COMMAND_FRAME_BYTES);
+    assert_eq!(SHELL_CLIENT_CAPACITY, PINNED_CLIENT_CAPACITY);
     assert_eq!(SHELL_SUBSCRIPTION_CAPACITY, PINNED_CAPACITY);
     Ok(())
 }
@@ -796,5 +809,45 @@ async fn subscribe_and_mark_errors_become_fixed_gateway_errors() -> TestResult {
     drop(sender);
     let closed = GatewayError::from(receiver.changed().await.err().ok_or("the sender is gone")?);
     assert!(matches!(closed, GatewayError::ShellNotAttached));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> TestResult {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _peer) = listener.accept().await?;
+        socket
+            .write_all(b"INFO {\"server_id\":\"stall\",\"max_payload\":1048576,\"proto\":1,\"headers\":true}\r\n")
+            .await?;
+        let mut seen = Vec::new();
+        let mut chunk = [u8::MIN; KIB];
+        while !seen.ends_with(b"PING\r\n") && seen.len() < KIB {
+            let read = socket.read(&mut chunk).await?;
+            seen.extend_from_slice(chunk.get(..read).ok_or(io::Error::other("range"))?);
+        }
+        socket.write_all(b"PONG\r\n").await?;
+        tokio::time::sleep(HANG_GUARD).await;
+        Ok::<(), io::Error>(())
+    });
+    let rig = rig_text(&engine_text(port, ""))?;
+    let connection = timeout(
+        HANG_GUARD,
+        open_shell_connection(&settings_of(&rig.gateway), &Arc::clone(&rig.gateway.refusals)),
+    )
+    .await??;
+    let frame = Bytes::from(vec![u8::MIN; MAX_SHELL_FRAME_BYTES]);
+    let mut accepted = usize::MIN;
+    while accepted < STALL_CAP
+        && timeout(STALL_PUBLISH, connection.client.publish("shell.out.x", frame.clone()))
+            .await
+            .is_ok()
+    {
+        accepted += 1;
+    }
+    server.abort();
+    assert!(accepted < CAPACITY_MARGIN * SHELL_CLIENT_CAPACITY, "{accepted} frames were queued");
     Ok(())
 }

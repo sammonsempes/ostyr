@@ -7,6 +7,7 @@ mod common;
 use agent_channel::agent_app::now_seconds;
 use agent_channel::model::{GateError, Identity, MAX_SHELL_SESSIONS_PER_TENANT};
 use agent_command::model::{Action, Command, Envelope, KeyClass, NONCE_LENGTH};
+use async_nats::Event;
 use common::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::ReloadContext;
@@ -16,13 +17,22 @@ use event_gateway::publish::log_summary;
 use event_gateway::session::new_gateway;
 use event_gateway::settings::open_settings;
 use event_gateway::shell_gate::{gate_from_order, warn_cap_hit, MAX_WARNED_TENANTS, WARN_OVERFLOW_MARKER};
+use event_gateway::shell_stream::note_shell_event;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
 use tempfile::{tempdir, TempDir};
+use tokio::sync::watch;
 use tracing::subscriber::with_default;
+
+
+const SLOW_WARN: &str = "a shell subscription lost messages";
+
+
+const DROPPED_FLOOD: u64 = 50;
 
 
 const TWO_TENANTS: usize = 2;
@@ -267,5 +277,24 @@ fn a_duplicate_expired_lifetime_or_invalid_session_refusal_warns_nothing() -> Te
     assert_eq!(rig.gateway.refusals.shell_gate_expired.load(Ordering::Relaxed), 1);
     assert_eq!(rig.gateway.refusals.shell_gate_lifetime.load(Ordering::Relaxed), 1);
     assert_eq!(rig.gateway.refusals.shell_gate_invalid.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_flood_of_dropped_shell_messages_warns_once_per_interval_and_counts_all() -> TestResult {
+    let rig = rig()?;
+    let dropped = AtomicBool::new(false);
+    let (notifier, _watcher) = watch::channel(u64::MIN);
+    let flood = || (0..DROPPED_FLOOD).for_each(|sid| note_shell_event(&dropped, &notifier, &rig.gateway.refusals, &Event::SlowConsumer(sid)));
+    let (_unit, text) = captured(flood)?;
+    assert_eq!(warnings(&text, SLOW_WARN), 1, "{text}");
+    assert_eq!(text.lines().filter(|line| line.contains(SLOW_WARN)).count(), 1, "{text}");
+    assert_eq!(rig.gateway.refusals.shell_slow_consumer.load(Ordering::SeqCst), DROPPED_FLOOD);
+    let (_logged, after_summary) = captured(|| {
+        log_summary(&rig.gateway.refusals);
+        flood()
+    })?;
+    assert_eq!(warnings(&after_summary, SLOW_WARN), 1, "{after_summary}");
     Ok(())
 }

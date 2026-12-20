@@ -78,6 +78,10 @@ pub const END_PLATFORM_DEAD: u8 = 12;
 pub const SHELL_SUBSCRIPTION_CAPACITY: usize = 8;
 
 
+/// Outbound commands the shell connection queues: at most this many frames of `MAX_SHELL_FRAME_BYTES`, so 16 MiB (async-nats defaults to 2048).
+pub const SHELL_CLIENT_CAPACITY: usize = 256;
+
+
 /// Seconds with no `shell.in` message after `attached` before the session ends; the platform ticks every 15 s and the agent's own timer is 45 s.
 pub const SHELL_PLATFORM_DEAD_SECONDS: u64 = 60;
 
@@ -195,6 +199,14 @@ pub fn connection_is_fresh(connection: &ShellConnection, settings: &GatewaySetti
 }
 
 
+/// One WARN per summary interval for a dropped `shell.in` message (the sid cannot name a tenant), then nothing; `log_summary` re-arms it.
+pub fn warn_slow_consumer(refusals: &Refusals) {
+    if !refusals.shell_slow_warned.swap(true, Ordering::SeqCst) {
+        warn!("a shell subscription lost messages, the receivers' sequence will catch it");
+    }
+}
+
+
 /// A disconnect marks the connection stale and wakes every session on it; a slow consumer cannot be tied to a session and is counted gateway-wide.
 pub fn note_shell_event(dropped: &AtomicBool, disconnects: &watch::Sender<u64>, refusals: &Refusals, event: &Event) {
     mark_dropped(dropped, event);
@@ -202,7 +214,7 @@ pub fn note_shell_event(dropped: &AtomicBool, disconnects: &watch::Sender<u64>, 
         Event::Disconnected => disconnects.send_modify(|count| *count = count.wrapping_add(1)),
         Event::SlowConsumer(_) => {
             refusals.shell_slow_consumer.fetch_add(1, Ordering::SeqCst);
-            warn!("a shell subscription lost messages, the receivers' sequence will catch it");
+            warn_slow_consumer(refusals);
         }
         _ => {}
     }
@@ -217,6 +229,7 @@ pub async fn open_shell_connection(settings: &Arc<GatewaySettings>, refusals: &A
     let (flag, wake, counts) = (Arc::clone(&dropped), Arc::clone(&disconnects), Arc::clone(refusals));
     let options = connect_options(settings, Arc::clone(&dropped))?
         .subscription_capacity(SHELL_SUBSCRIPTION_CAPACITY)
+        .client_capacity(SHELL_CLIENT_CAPACITY)
         .name(format!("{MODULE}-shell"))
         .event_callback(move |event| {
             let (seen, woken, counted) = (Arc::clone(&flag), Arc::clone(&wake), Arc::clone(&counts));
