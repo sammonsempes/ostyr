@@ -10,6 +10,7 @@ use crate::error::PlatformError;
 use crate::merge::{SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_SEED_FILE};
 use crate::model::Module;
 use crate::remote_desktop::{audit_failure, AUDIT_CLOSED, NO_SUBJECT};
+use crate::shell_claim::{open_claim_setup, shell_claim_files_of, ShellClaimFiles, ShellClaimSetup};
 use crate::traces::context_of;
 use agent_command::model::Action;
 use agent_command::types::BoxError;
@@ -46,6 +47,7 @@ use utoipa::openapi::OpenApi as OpenApiDocument;
 pub struct ShellOpenFiles {
     pub agents: PathBuf,
     pub policy: PathBuf,
+    pub claims: ShellClaimFiles,
 }
 
 
@@ -55,6 +57,7 @@ pub struct ShellOpenRuntime {
     pub agents: Arc<ReloadEngine<AgentMap>>,
     pub policy: Arc<ReloadEngine<ValidatedPolicy>>,
     pub shell: Arc<ReloadEngine<Pair>>,
+    pub claims: ShellClaimSetup,
     pub commands: CommandsRuntime,
     pub listener: SharedListener,
 }
@@ -82,6 +85,7 @@ pub fn shell_open_files_of(settings: &SettingsMap, modules: &[Module]) -> Result
         (Some(_), Some(_)) => Ok(Some(ShellOpenFiles {
             agents: PathBuf::from(value_of(SETTING_SHELL_AGENTS_FILE)?),
             policy: PathBuf::from(value_of(SETTING_SHELL_POLICY_FILE)?),
+            claims: shell_claim_files_of(settings)?,
         })),
     }
 }
@@ -111,10 +115,12 @@ pub fn open_shell_open(
         module_audit(listener.clone()),
         context_of(tenant, module, &files.policy),
     )?;
+    let claims = open_claim_setup(&files.claims, tenant, module, listener)?;
     Ok(ShellOpenRuntime {
         agents: Arc::new(agents),
         policy: Arc::new(policy),
         shell,
+        claims,
         commands: commands.clone(),
         listener: listener.clone(),
     })

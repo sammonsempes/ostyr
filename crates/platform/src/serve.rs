@@ -28,6 +28,8 @@ use crate::remote_desktop::{open_remote_desktop, remote_desktop_files_of};
 #[cfg(windows)]
 use crate::remote_desktop_unsupported::{remote_desktop_files_of, DesktopRuntime};
 #[cfg(unix)]
+use crate::shell_claim::start_shell_claims_when_open;
+#[cfg(unix)]
 use crate::shell_open::{open_shell_open, shell_open_files_of};
 #[cfg(windows)]
 use crate::shell_open_unsupported::{shell_open_files_of, ShellOpenRuntime};
@@ -309,7 +311,11 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
         .transpose()?;
     #[cfg(unix)]
     let _shell_live = match (&shell_open, &shell_files) {
-        (Some(runtime), Some(files)) => Some((keep_live(&runtime.agents, &files.agents)?, keep_live(&runtime.policy, &files.policy)?)),
+        (Some(runtime), Some(files)) => Some((
+            keep_live(&runtime.agents, &files.agents)?,
+            keep_live(&runtime.policy, &files.policy)?,
+            keep_live(&runtime.claims.revocation_engine, &files.claims.revocations)?,
+        )),
         _ => None,
     };
     #[cfg(windows)]
@@ -350,6 +356,15 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
                 .find_map(|(module, cap_permits)| (*module == Module::RemoteDesktop).then_some(cap_permits)),
         )
         .map(|(runtime, permits)| start_claims_when_open(runtime, &engine, permits, listener.clone()));
+    #[cfg(unix)]
+    let _shell_claims = shell_open
+        .as_ref()
+        .zip(
+            semaphores
+                .iter()
+                .find_map(|(module, cap_permits)| (*module == Module::RemoteShell).then_some(cap_permits)),
+        )
+        .map(|(runtime, permits)| start_shell_claims_when_open(runtime, &engine, permits, listener.clone()));
     let (router, access, documents) = module_parts(
         &modules,
         &engine,
