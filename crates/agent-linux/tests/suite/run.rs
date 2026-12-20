@@ -18,6 +18,8 @@ use agent_linux::types::{DecoyWanted, RunFuture};
 use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
 use agent_linux::update_stage::PENDING_FILE;
 use arc_swap::ArcSwap;
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
+use ebpf_probes::record::{decode_exec, ExecRecord, FilenameStatus, EXEC_RECORD_BYTES};
 use std::fs;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
@@ -89,6 +91,7 @@ async fn an_open_desktop_order_reaches_the_desktop_worker_through_the_entry_poin
         Injected {
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -264,6 +267,7 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
         Injected {
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -329,6 +333,7 @@ async fn the_credentials_event_of_the_running_agent_names_its_host() -> TestResu
         Injected {
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -360,6 +365,7 @@ fn injected_with(update: UpdateInjection) -> Injected {
     Injected {
         desktop_root: unused_root(),
         desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+        read_cgroup: agent_linux::kill::read_proc_file,
         probe: agent_linux::exec_probe::PRODUCTION_PROBE,
         spawn: spawn_named,
         site: agent_linux::site_drain::production_site_config(),
@@ -682,6 +688,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
@@ -722,6 +729,7 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -855,6 +863,7 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await;
@@ -892,6 +901,7 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -951,6 +961,7 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
             journal: canned_journal,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1001,6 +1012,7 @@ async fn the_entry_point_spools_suricata_alerts_and_keeps_the_cursor() -> TestRe
             journal: canned_journal,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1071,6 +1083,7 @@ async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_s
             journal: agent_linux::journal::run_journalctl,
             install_root: root,
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1115,6 +1128,7 @@ async fn the_agent_start_abandons_an_install_that_never_happened_and_spools_it()
             journal: agent_linux::journal::run_journalctl,
             install_root: dir.path().join("root"),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1162,6 +1176,7 @@ async fn a_held_update_lock_at_start_leaves_the_temporary_files_and_never_stops_
             journal: agent_linux::journal::run_journalctl,
             install_root: root,
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1205,6 +1220,7 @@ async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestRe
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1239,6 +1255,7 @@ async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_a
             journal: agent_linux::journal::run_journalctl,
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
         },
     )
     .await?;
@@ -1300,6 +1317,7 @@ async fn an_update_order_through_the_production_entry_installs_into_the_injected
             Injected {
                 desktop_root: unused_root(),
                 desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+                read_cgroup: agent_linux::kill::read_proc_file,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1343,6 +1361,7 @@ async fn orders_beyond_the_queue_are_logged_and_never_stop_the_agent() -> TestRe
         Injected {
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -1447,6 +1466,7 @@ async fn run_pending(
             Injected {
                 desktop_root: unused_root(),
                 desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+                read_cgroup: agent_linux::kill::read_proc_file,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1730,6 +1750,7 @@ async fn the_start_sweep_runs_on_the_injected_root_and_never_on_the_host_runtime
                 sweep: sweep_marked_root,
                 ..agent_linux::desktop::PRODUCTION_HANDOFF
             },
+            read_cgroup: agent_linux::kill::read_proc_file,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -1743,5 +1764,142 @@ async fn the_start_sweep_runs_on_the_injected_root_and_never_on_the_host_runtime
     )
     .await?;
     assert!(!planted.exists());
+    Ok(())
+}
+
+
+const SPOOLED_PID: u32 = 4242;
+
+
+const CONTAINER_ID_CHARS: usize = 12;
+
+
+const CGROUP_ID_FULL: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+fn spooled_exec_record() -> Result<ExecRecord, ebpf_probes::record::DecodeError> {
+    Ok(ExecRecord {
+        pid: SPOOLED_PID,
+        filename_status: FilenameStatus::Complete,
+        filename: "/bin/sleep".to_owned(),
+        ..decode_exec(&[0; EXEC_RECORD_BYTES])?
+    })
+}
+
+
+fn probe_delivering_one_exec(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> agent_linux::types::ProbeResult {
+    attached(&[], false);
+    let record = spooled_exec_record().map_err(|_| ebpf_probes::error::LoadError::NotBuilt)?;
+    deliver(vec![ProbeDrain {
+        name: "exec",
+        drained: ProbeDrained::Exec(Drained {
+            records: vec![record],
+            report: DrainReport {
+                delivered: 1,
+                refused: 0,
+                first_refused_len: None,
+                limited: 0,
+                kernel_dropped: KernelDropped::Counted(0),
+                recursion_misses: RecursionMisses::Counted(0),
+                more_pending: false,
+            },
+        }),
+        own_skipped: None,
+        decoy_hits: None,
+    }]);
+    (0..HANG_GUARD_STEPS)
+        .take_while(|_| !stop.load(Ordering::Relaxed))
+        .for_each(|_| std::thread::sleep(STEP));
+    Ok(1)
+}
+
+
+fn cgroup_of_a_docker_container(pid: rustix::process::Pid, name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    assert_eq!(
+        (pid.as_raw_nonzero().get(), name),
+        (i32::try_from(SPOOLED_PID).map_err(std::io::Error::other)?, "cgroup")
+    );
+    Ok(format!("0::/system.slice/docker-{CGROUP_ID_FULL}.scope\n").into_bytes())
+}
+
+
+fn cgroup_never_readable(_pid: rustix::process::Pid, _name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+}
+
+
+async fn spooled_exec_line(read_cgroup: agent_linux::types::ReadProcFn) -> Result<String, Box<dyn std::error::Error>> {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    enable_exec_probe(&config)?;
+    let spool = dir.path().join("spool");
+    let watched = spool.clone();
+    let terminate = async move {
+        if let Err(refusal) = wait_for_text(watched, "\"start\"").await {
+            tracing::error!(%refusal, "no exec line spooled");
+        }
+    };
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        terminate,
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            probe: probe_delivering_one_exec,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
+            read_cgroup,
+        },
+    )
+    .await?;
+    let text = fs::read_to_string(&spool)?;
+    text.lines()
+        .find(|line| line.contains("\"start\""))
+        .map(str::to_owned)
+        .ok_or_else(|| "no exec line in the spool".into())
+}
+
+
+#[tokio::test]
+async fn an_exec_event_spooled_by_the_running_agent_carries_the_container_read_from_the_cgroup() -> TestResult {
+    let line = spooled_exec_line(cgroup_of_a_docker_container).await?;
+    let event: serde_json::Value = serde_json::from_str(&line)?;
+    assert_eq!(
+        event.pointer("/container/id").and_then(|id| id.as_str()),
+        CGROUP_ID_FULL.get(..CONTAINER_ID_CHARS),
+        "{line}"
+    );
+    assert_eq!(event.pointer("/container/runtime").and_then(|id| id.as_str()), Some("docker"), "{line}");
+    assert_eq!(
+        event.pointer("/process/executable").and_then(|id| id.as_str()),
+        Some("/bin/sleep"),
+        "{line}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unreadable_cgroup_leaves_the_spooled_exec_event_without_a_container() -> TestResult {
+    let line = spooled_exec_line(cgroup_never_readable).await?;
+    let event: serde_json::Value = serde_json::from_str(&line)?;
+    assert!(
+        event.pointer("/container").is_none() && event.pointer("/process/executable").is_some(),
+        "{line}"
+    );
     Ok(())
 }

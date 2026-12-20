@@ -15,7 +15,7 @@ use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::{read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
-use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
+use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
     EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS,
@@ -34,7 +34,7 @@ use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
-use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
+use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
@@ -152,6 +152,7 @@ pub struct Injected {
     pub update: UpdateInjection,
     pub desktop_root: PathBuf,
     pub desktop_handoff: HandoffFns,
+    pub read_cgroup: ReadProcFn,
 }
 
 
@@ -209,6 +210,7 @@ pub async fn run_linux_rooted(path: &Path, max_polls: u64, pause: &PauseFn, run:
             update: production_update(),
             desktop_root: desktop_root.to_path_buf(),
             desktop_handoff: PRODUCTION_HANDOFF,
+            read_cgroup: read_proc_file,
         },
     )
     .await
@@ -260,6 +262,7 @@ pub async fn run_linux_with(
         update,
         desktop_root,
         desktop_handoff,
+        read_cgroup,
     } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
@@ -629,6 +632,7 @@ pub async fn run_linux_with(
             line_limit: line_limit(&agent),
             own: own_process(pid_namespace_inode, std::process::id()),
             host: host.clone(),
+            read_cgroup,
         },
     };
     let exec_audit = shared_log_audit(&log);

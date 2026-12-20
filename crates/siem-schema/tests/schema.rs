@@ -19,6 +19,9 @@ const SOFTWARE_COLUMN_COUNT: usize = 14;
 const SURICATA_COLUMN_COUNT: usize = 14;
 
 
+const EXEC_CONTAINER_COLUMN_COUNT: usize = 6;
+
+
 const MAX_ERROR_BYTES: usize = 200;
 
 
@@ -34,7 +37,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 107] = [
+const AGENT_FIELDS: [(&str, &str); 113] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -142,6 +145,12 @@ const AGENT_FIELDS: [(&str, &str); 107] = [
     ("process.real_user.id", "String"),
     ("process.real_group.id", "String"),
     ("ostyr.file.decoy", "UInt64"),
+    ("ostyr.exec_probe.recursion_missed", "UInt64"),
+    ("ostyr.exec_probe.recursion_unknown", "UInt64"),
+    ("ostyr.exec_probe.recursion_went_down", "UInt64"),
+    ("ostyr.exec_probe.container_gone", "UInt64"),
+    ("ostyr.exec_probe.container_unreadable", "UInt64"),
+    ("process.executable_cut", "UInt8"),
 ];
 
 
@@ -632,7 +641,7 @@ fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_column
     let newer = default_columns();
     let old: Vec<Column> = newer
         .iter()
-        .take(newer.len() - COMMAND_COLUMN_COUNT - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT)
+        .take(newer.len() - COMMAND_COLUMN_COUNT - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT)
         .cloned()
         .collect();
     let migration = render_migration("events", &old, &newer)?;
@@ -643,7 +652,7 @@ fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_column
     ));
     assert_eq!(
         migration.matches("ADD COLUMN").count(),
-        COMMAND_COLUMN_COUNT + SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT
+        COMMAND_COLUMN_COUNT + SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT
     );
     Ok(())
 }
@@ -654,11 +663,14 @@ fn migration_from_the_89_field_list_adds_only_the_software_columns() -> Result<(
     let newer = default_columns();
     let old: Vec<Column> = newer
         .iter()
-        .take(newer.len() - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT)
+        .take(newer.len() - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT)
         .cloned()
         .collect();
     let migration = render_migration("events", &old, &newer)?;
-    assert_eq!(migration.matches("ADD COLUMN").count(), SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT);
+    assert_eq!(
+        migration.matches("ADD COLUMN").count(),
+        SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT
+    );
     assert!(migration.contains("ADD COLUMN `ostyr.software.skipped.event_too_long` UInt64") && !migration.contains("agent.command"));
     Ok(())
 }
