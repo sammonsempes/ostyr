@@ -289,6 +289,7 @@ fn a_flood_of_dropped_shell_messages_warns_once_per_interval_and_counts_all() ->
     let flood = || (0..DROPPED_FLOOD).for_each(|sid| note_shell_event(&dropped, &notifier, &rig.gateway.refusals, &Event::SlowConsumer(sid)));
     let (_unit, text) = captured(flood)?;
     assert_eq!(warnings(&text, SLOW_WARN), 1, "{text}");
+    assert_eq!(text.lines().filter(|line| line.contains(SLOW_WARN)).count(), 1, "{text}");
     assert_eq!(rig.gateway.refusals.shell_slow_consumer.load(Ordering::SeqCst), DROPPED_FLOOD);
     let (_logged, after_summary) = captured(|| {
         log_summary(&rig.gateway.refusals);

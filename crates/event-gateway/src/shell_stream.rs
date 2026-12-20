@@ -15,7 +15,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Instant};
-use tracing::{debug, warn};
+use tracing::warn;
 
 
 /// The subject the gateway publishes on: `shell.out.<tenant>.<agent>.<session id>`.
@@ -199,11 +199,9 @@ pub fn connection_is_fresh(connection: &ShellConnection, settings: &GatewaySetti
 }
 
 
-/// One WARN per summary interval for a dropped `shell.in` message (the sid cannot name a tenant), then debug lines; `log_summary` re-arms it.
+/// One WARN per summary interval for a dropped `shell.in` message (the sid cannot name a tenant), then nothing; `log_summary` re-arms it.
 pub fn warn_slow_consumer(refusals: &Refusals) {
-    if refusals.shell_slow_warned.swap(true, Ordering::SeqCst) {
-        debug!("a shell subscription lost messages again in this interval");
-    } else {
+    if !refusals.shell_slow_warned.swap(true, Ordering::SeqCst) {
         warn!("a shell subscription lost messages, the receivers' sequence will catch it");
     }
 }

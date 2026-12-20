@@ -118,6 +118,9 @@ const GATEWAY_REASONS: usize = 2;
 const STALL_CAP: usize = 1000;
 
 
+const CAPACITY_MARGIN: usize = 2;
+
+
 const STALL_PUBLISH: Duration = Duration::from_millis(300);
 
 
@@ -845,6 +848,6 @@ async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> Test
         accepted += 1;
     }
     server.abort();
-    assert!(accepted < STALL_CAP, "{accepted} frames were queued");
+    assert!(accepted < CAPACITY_MARGIN * SHELL_CLIENT_CAPACITY, "{accepted} frames were queued");
     Ok(())
 }
