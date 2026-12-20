@@ -13,9 +13,9 @@ use agent_channel::tls::provider;
 use agent_command::desktop_claim::{new_claim_keypair, MAX_CLAIM_CERT_BYTES};
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys};
 use agent_command::shell_claim::{
-    derive_shell_key, new_shell_secret, parse_shell_claim, seal_secret, sign_shell_reply, ParsedShellClaim, ShellClaimFields, ShellReplyFields,
-    ShellSecret,
+    new_shell_secret, parse_shell_claim, seal_secret, sign_shell_reply, ParsedShellClaim, ShellClaimFields, ShellReplyFields, ShellSecret,
 };
+use agent_command::shell_frame::{open_channel, seal, Outgoing, Role};
 use agent_command::sign::os_random;
 use agent_command::types::BoxError;
 use axum::Router;
@@ -65,7 +65,13 @@ const OTHER_SESSION: &str = "shell-session_02.B";
 const KEY_ID: &str = "shell-1";
 
 
-const SECRET_CONTEXT: &[u8] = b"proof-context";
+const PROOF_TENANT: &str = "proof-tenant";
+
+
+const PROOF_AGENT: &str = "proof-agent";
+
+
+const PROOF_SESSION: &str = "proof-session";
 
 
 const SECRET_FILL: u8 = 0x77;
@@ -225,13 +231,15 @@ pub fn const_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
 }
 
 
-pub fn proof_of(secret: &ShellSecret) -> Vec<u8> {
-    derive_shell_key(secret, SECRET_CONTEXT).to_vec()
+pub fn proof_of(secret: ShellSecret) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut channel = open_channel(secret, Role::Agent, PROOF_TENANT, PROOF_AGENT, PROOF_SESSION)?;
+    let probe = seal(&mut channel.send, &Outgoing::Tick)?;
+    Ok(digest(&SHA256, &probe).as_ref().to_vec())
 }
 
 
 pub fn expected_proof() -> Result<Vec<u8>, Box<dyn Error>> {
-    Ok(proof_of(&new_shell_secret(const_fill).map_err(|error| error.to_string())?))
+    proof_of(new_shell_secret(const_fill).map_err(|error| error.to_string())?)
 }
 
 
@@ -416,7 +424,7 @@ pub fn is_reply_refusal(outcome: &Result<ShellSecret, ChannelError>) -> bool {
 async fn a_good_reply_returns_the_secrets_for_a_claim_the_server_could_verify() -> TestResult {
     init_logging()?;
     let (outcome, served) = one(Mode::Good).await?;
-    assert_eq!(proof_of(&outcome?), expected_proof()?);
+    assert_eq!(proof_of(outcome?)?, expected_proof()?);
     let claims = seen_claims(&served)?;
     let claim = claims.first().ok_or("no claim")?;
     assert!(signature_holds(claim)?);

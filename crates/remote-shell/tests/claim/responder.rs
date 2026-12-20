@@ -4,7 +4,8 @@ use crate::support::{
     Env, Leaf, AGENT, FILL_BYTE, KEY_ID, NOW, OTHER_AGENT, OTHER_TENANT, SESSION, SESSION_TWO, TENANT,
 };
 use crate::types::{TestError, TestResult};
-use agent_command::shell_claim::{check_shell_reply, derive_shell_key, open_secret, ShellReplyExpectation};
+use agent_command::shell_claim::{check_shell_reply, open_secret, ShellReplyExpectation};
+use agent_command::shell_frame::{open, open_channel, seal, Message, Outgoing, Role};
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use futures_util::stream;
@@ -31,7 +32,7 @@ const NOT_OPEN: &str = "shell_claims_not_open";
 const OTHER_KEY: &str = "shell-2";
 
 
-const CONTEXT: &[u8] = b"context";
+const FRAME_AGENT: &str = "agent-1";
 
 
 const FAR_FUTURE: i64 = 4_000_000_000;
@@ -125,7 +126,10 @@ async fn a_good_claim_is_sealed_signed_audited_and_kept_for_the_bridge() -> Test
     let sealed = check_shell_reply(&shell_keys(&["open_shell"]), &reply, &expectation, NOW)?;
     let opened = open_secret(&claim.secret, &claim.parsed, &sealed)?;
     let kept = take_secret(&world.env.secrets, TENANT, SESSION, NOW)?;
-    assert_eq!(derive_shell_key(&opened, CONTEXT), derive_shell_key(&kept, CONTEXT));
+    let mut opened_side = open_channel(opened, Role::Agent, TENANT, FRAME_AGENT, SESSION)?;
+    let mut kept_side = open_channel(kept, Role::Platform, TENANT, FRAME_AGENT, SESSION)?;
+    let probe = seal(&mut opened_side.send, &Outgoing::Tick)?;
+    assert!(open(&mut kept_side.receive, &probe)? == Message::Tick);
     assert!(check_shell_reply(&shell_keys(&["isolate"]), &reply, &expectation, NOW).is_err());
     assert_eq!(row_of(&world.env.fake, TENANT, SESSION)?.claimed_at, Some(i64::try_from(NOW)?));
     assert_eq!(counted(&world.ctx, COUNT_CLAIMS), 1);
@@ -135,7 +139,7 @@ async fn a_good_claim_is_sealed_signed_audited_and_kept_for_the_bridge() -> Test
     let entry = entries.first().ok_or("no entry")?;
     assert_eq!((entry.action.as_str(), entry.outcome), ("shell.claim", Outcome::Success));
     assert_eq!(entry.parameters.get("shell_id").map(String::as_str), Some(SESSION));
-    let derived: String = derive_shell_key(&kept, CONTEXT).iter().map(|byte| format!("{byte:02x}")).collect();
+    let derived: String = probe.iter().map(|byte| format!("{byte:02x}")).collect();
     let drawn = format!("{FILL_BYTE:02x}").repeat(SECRET_BYTES);
     assert!(!debug_audit(&world)?.contains(&derived));
     assert!(!debug_audit(&world)?.contains(&drawn));
