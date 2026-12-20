@@ -613,3 +613,32 @@ fn only_a_true_declaration_with_valid_hosts_protects_a_host() -> Result<(), Box<
     assert!(refused.iter().all(|(_, reason)| *reason != UNPROTECTED_HOST));
     Ok(())
 }
+
+
+#[test]
+fn a_mistyped_declaration_protects_its_host_and_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let ca = ca_in(dir.path())?;
+    [json!("true"), json!(1), json!("yes"), json!({}), json!([]), json!(0), json!("")]
+        .iter()
+        .try_for_each(|value| -> Result<(), Box<dyn Error>> {
+            let typo = json!({"hosts": ["a.test"], "backends": ["10.0.0.1:9001"], "forward_auth": value});
+            let refused = rendered_refusals(&file(&ca, &[typo, open("a.test")]))?;
+            assert_eq!(refused, vec![(0, MALFORMED), (1, UNPROTECTED_HOST)], "{value}");
+            Ok(())
+        })
+}
+
+
+#[test]
+fn a_false_or_null_declaration_does_not_protect_its_host() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let ca = ca_in(dir.path())?;
+    let null_route = json!({"hosts": ["a.test"], "paths": ["/n"], "backends": ["10.0.0.1:9001"], "forward_auth": null});
+    let false_route = json!({"hosts": ["a.test"], "paths": ["/f"], "backends": ["10.0.0.1:9001"], "forward_auth": false});
+    let with_null = rendered_refusals(&file(&ca, &[null_route, open("a.test")]))?;
+    let with_false = rendered_refusals(&file(&ca, &[false_route, open("a.test")]))?;
+    assert_eq!(with_null, vec![(0, MALFORMED)]);
+    assert!(with_false.is_empty());
+    Ok(())
+}
