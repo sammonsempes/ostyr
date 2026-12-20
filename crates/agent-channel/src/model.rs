@@ -2,8 +2,8 @@ use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
     AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, FetchCapFn, IncomingConnections, NowFn, PackageSource, PackageStream,
-    PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedShellClaim, SharedState,
-    ShellSink, ShellSource,
+    PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedShell, SharedShellClaim,
+    SharedState, ShellSink, ShellSource,
 };
 use agent_command::model::Command;
 use axum::Router;
@@ -670,6 +670,7 @@ pub struct Sources {
     pub packages: Option<SharedPackages>,
     pub desktop: Option<SharedDesktop>,
     pub shell_claim: Option<SharedShellClaim>,
+    pub shell: Option<SharedShell>,
 }
 
 

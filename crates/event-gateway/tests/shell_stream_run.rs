@@ -1,0 +1,284 @@
+#![cfg(unix)]
+
+
+mod common;
+#[path = "../../siem-ingest/tests/nats_stub/mod.rs"]
+mod nats_stub;
+mod shell_support;
+
+
+use agent_channel::agent_app::now_seconds;
+use agent_channel::client::connect_channel;
+use agent_channel::client::subscribe;
+use agent_channel::error::ChannelError;
+use agent_channel::model::ClientTlsPaths;
+use agent_channel::server_app::ServerFile;
+use agent_channel::shell_client::{attach_shell, detached_resize};
+use agent_channel::tls::client_config;
+use agent_channel::types::{ShellReader, ShellWriter};
+use agent_command::model::{Action, Command, Envelope, KeyClass, NONCE_LENGTH};
+use common::types::TestResult;
+use event_gateway::model::GatewayFile;
+use event_gateway::run::run_gateway;
+use futures_util::stream;
+use nats_stub::{kill_connections, lock, start_stub, wait_until, StoredOrder, Stub};
+use rcgen::string::Ia5String;
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
+use shell_support::deliver_to_subscribers;
+use std::error::Error;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{duplex, AsyncReadExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tonic::Code;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+
+const SERVER_NAME: &str = "localhost";
+
+
+const AGENT_URI: &str = "urn:ostyr:agent:lab:agent-1";
+
+
+const PRIVATE_MODE: u32 = 0o600;
+
+
+const TWO_MESSAGES: usize = 2;
+
+
+const THREE_MESSAGES: usize = 3;
+
+
+const END_POSITION: usize = 2;
+
+
+const KIND_END: u8 = 2;
+
+
+const EXITED: u8 = 1;
+
+
+const OUTPUT: &[u8] = b"agent output";
+
+
+const INPUT: &[u8] = b"platform input";
+
+
+const SUBJECT_IN: &str = "shell.in.lab.agent-1.s1";
+
+
+const SUBJECT_OUT: &str = "shell.out.lab.agent-1.s1";
+
+
+const CHANNEL_DEPTH: usize = 8;
+
+
+const PIPE_BYTES: usize = 4096;
+
+
+const LIFETIME: u64 = 60;
+
+
+const SIGNATURE_BYTES: usize = 64;
+
+
+const SHELL_SECONDS: u32 = 600;
+
+
+const SHELL_IDLE: u32 = 60;
+
+
+fn open_shell_order() -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let now = now_seconds();
+    let command = Command {
+        key_id: "routine-1".to_owned(),
+        key_class: KeyClass::Routine,
+        agent_id: "agent-1".to_owned(),
+        tenant: "lab".to_owned(),
+        issued_at: now,
+        expires_at: now + LIFETIME,
+        sequence: 1,
+        nonce: [1; NONCE_LENGTH],
+        action: Action::OpenShell {
+            session_id: "s1".to_owned(),
+            asset: "asset-1".to_owned(),
+            ticket: "ticket-1".to_owned(),
+            requester: "alice".to_owned(),
+            approvers: vec!["bob".to_owned()],
+            max_seconds: SHELL_SECONDS,
+            idle_seconds: SHELL_IDLE,
+        },
+    };
+    Ok(postcard::to_stdvec(&Envelope {
+        key_id: "routine-1".to_owned(),
+        command: postcard::to_stdvec(&command)?,
+        signature: vec![0; SIGNATURE_BYTES],
+    })?)
+}
+
+
+struct Authority {
+    pem: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+
+fn authority() -> Result<Authority, Box<dyn Error + Send + Sync>> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let certificate = params.self_signed(&key)?;
+    Ok(Authority {
+        pem: certificate.pem(),
+        issuer: Issuer::new(params, key),
+    })
+}
+
+
+fn issue(dir: &Path, name: &str, authority: &Authority, dns: &[&str], uri: Option<&str>) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(dns.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth, ExtendedKeyUsagePurpose::ServerAuth];
+    if let Some(text) = uri {
+        params.subject_alt_names.push(SanType::URI(Ia5String::try_from(text)?));
+    }
+    let certificate = params.signed_by(&key, &authority.issuer)?;
+    fs::write(dir.join(format!("{name}.crt")), certificate.pem())?;
+    let key_file = dir.join(format!("{name}.key"));
+    fs::write(&key_file, key.serialize_pem())?;
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(PRIVATE_MODE))?;
+    Ok(())
+}
+
+
+fn files(dir: &Path) -> Result<(ServerFile, GatewayFile, ClientTlsPaths), Box<dyn Error + Send + Sync>> {
+    let agents = authority()?;
+    let platform = authority()?;
+    issue(dir, "server", &platform, &[SERVER_NAME], None)?;
+    issue(dir, "agent", &agents, &[], Some(AGENT_URI))?;
+    fs::write(dir.join("agent-ca.pem"), &agents.pem)?;
+    fs::write(dir.join("platform-ca.pem"), &platform.pem)?;
+    fs::write(dir.join("revoked.yaml"), "revoked_serials: []\n")?;
+    fs::write(dir.join("channel.yaml"), "{}\n")?;
+    let server = ServerFile {
+        listen: "127.0.0.1:0".to_owned(),
+        relay_listen: None,
+        device_ca: None,
+        agent_ca: dir.join("agent-ca.pem"),
+        certificate: dir.join("server.crt"),
+        key: dir.join("server.key"),
+        revocation_file: dir.join("revoked.yaml"),
+        settings_file: dir.join("channel.yaml"),
+        audit_file: dir.join("server-audit.log"),
+        events_file: dir.join("unused-events.log"),
+        commands_dir: dir.join("commands"),
+    };
+    let gateway = GatewayFile {
+        settings_file: dir.join("gateway.yaml"),
+        audit_file: dir.join("gateway-audit.log"),
+        heartbeat_file: None,
+    };
+    let paths = ClientTlsPaths {
+        certificate: dir.join("agent.crt"),
+        key: dir.join("agent.key"),
+        platform_ca: dir.join("platform-ca.pem"),
+    };
+    Ok((server, gateway, paths))
+}
+
+
+async fn until(stub: &Stub, condition: impl Fn(&nats_stub::StubState) -> bool + Send + 'static) -> TestResult {
+    let shared = Stub {
+        port: stub.port,
+        hub: std::sync::Arc::clone(&stub.hub),
+    };
+    tokio::task::spawn_blocking(move || wait_until(&shared, condition)).await??;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_after_attached() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    lock(&stub.hub).orders.push(StoredOrder {
+        subject: "orders.lab.agent-1".to_owned(),
+        sequence: 1,
+        payload: open_shell_order()?,
+    });
+    let dir = tempdir()?;
+    let (server, gateway, paths) = files(dir.path())?;
+    fs::write(&gateway.settings_file, format!("nats_url: \"nats://127.0.0.1:{}\"\n", stub.port))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel::<()>();
+    let shutdown = Box::pin(async move {
+        if let Err(error) = stopped.await {
+            tracing::warn!(%error, "stop sender dropped");
+        }
+    });
+    let serving = tokio::spawn(run_gateway(server, gateway, listener, None, shutdown, Some(ready)));
+    timeout(HANG_GUARD, started).await??;
+    let config = client_config(&paths)?;
+    let channel = timeout(HANG_GUARD, connect_channel(address, config, SERVER_NAME)).await??;
+    let (_unused_sender, unused_receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>(1);
+    let unused: ShellReader = Box::pin(stream::unfold(unused_receiver, |mut inbox| async move {
+        inbox.recv().await.map(|item| (item, inbox))
+    }));
+    let (unused_writer, _unused_reader) = duplex(PIPE_BYTES);
+    let refused = timeout(
+        HANG_GUARD,
+        attach_shell(channel.clone(), "s1", unused, Box::new(unused_writer), detached_resize()),
+    )
+    .await?;
+    assert!(matches!(refused, Err(ChannelError::Status(status)) if status.code() == Code::PermissionDenied));
+    let mut orders = timeout(HANG_GUARD, subscribe(channel.clone())).await??;
+    assert!(timeout(HANG_GUARD, orders.message()).await??.is_some());
+    let (agent_sender, agent_receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>(CHANNEL_DEPTH);
+    let reader: ShellReader = Box::pin(stream::unfold(agent_receiver, |mut inbox| async move {
+        inbox.recv().await.map(|item| (item, inbox))
+    }));
+    let (writer_end, mut display) = duplex(PIPE_BYTES);
+    let writer: ShellWriter = Box::new(writer_end);
+    let attaching = tokio::spawn(attach_shell(channel, "s1", reader, writer, detached_resize()));
+    until(&stub, |state| {
+        !state.published.is_empty() && state.subscribed.iter().any(|subject| subject == SUBJECT_IN)
+    })
+    .await?;
+    assert_eq!(
+        lock(&stub.hub).published.first().map(|sent| (sent.subject.clone(), sent.payload.clone())),
+        Some((SUBJECT_OUT.to_owned(), vec![0]))
+    );
+    agent_sender.send(Ok(OUTPUT.to_vec())).await?;
+    until(&stub, |state| state.published.len() >= TWO_MESSAGES).await?;
+    let mut sealed = vec![1];
+    sealed.extend_from_slice(INPUT);
+    assert_eq!(deliver_to_subscribers(&stub, SUBJECT_IN, None, &sealed)?, 1);
+    let mut received = vec![0; INPUT.len()];
+    timeout(HANG_GUARD, display.read_exact(&mut received)).await??;
+    assert_eq!(received, INPUT);
+    let mut expected = vec![1];
+    expected.extend_from_slice(OUTPUT);
+    assert_eq!(lock(&stub.hub).published.get(1).map(|sent| sent.payload.clone()), Some(expected));
+    drop(agent_sender);
+    until(&stub, |state| state.published.len() >= THREE_MESSAGES).await?;
+    assert_eq!(
+        lock(&stub.hub).published.get(END_POSITION).map(|sent| sent.payload.clone()),
+        Some(vec![KIND_END, EXITED])
+    );
+    assert!(lock(&stub.hub).published.iter().all(|sent| sent.headers.is_empty()));
+    timeout(HANG_GUARD, attaching).await???;
+    kill_connections(&stub);
+    stop.send(()).map_err(|()| "already stopped")?;
+    timeout(HANG_GUARD, serving).await???;
+    Ok(())
+}

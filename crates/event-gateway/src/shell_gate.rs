@@ -1,5 +1,6 @@
 use crate::error::ShellRefusal;
 use crate::model::{Gateway, Refusals};
+use crate::shell_stream::session_id_is_token;
 use crate::types::SeenSessions;
 use agent_channel::model::{GateError, Identity};
 use agent_channel::shell_gate::gate_add;
@@ -142,6 +143,16 @@ pub fn refusal_counter<'a>(refusals: &'a Refusals, refusal: &ShellRefusal) -> &'
 }
 
 
+/// A session id that cannot be one NATS subject token (a `.`) adds nothing, so the attach is a plain `PermissionDenied`.
+pub fn session_token(session_id: &str) -> Result<(), ShellRefusal> {
+    if session_id_is_token(session_id) {
+        Ok(())
+    } else {
+        Err(ShellRefusal::Gate(GateError::InvalidSessionId))
+    }
+}
+
+
 /// Adds the session of an `OpenShell` command under the connection's identity; any other action adds nothing.
 pub fn admit_command(gateway: &Gateway, identity: &Identity, command: &Command) -> Result<bool, ShellRefusal> {
     match &command.action {
@@ -150,6 +161,7 @@ pub fn admit_command(gateway: &Gateway, identity: &Identity, command: &Command) 
             check_window(command, (gateway.shell_gate.clock)())?;
             let start_deadline = command.expires_at.saturating_add(CLOCK_SKEW_SECONDS);
             let lifetime = u64::from(*max_seconds).min(u64::from(MAX_SHELL_SECONDS));
+            session_token(session_id)?;
             add_session(gateway, identity, session_id, start_deadline, lifetime)?;
             Ok(true)
         }

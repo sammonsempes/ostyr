@@ -66,6 +66,14 @@ pub const CLAIM_PREFIX: &str = "desktop.claim.";
 pub const SHELL_CLAIM_PREFIX: &str = "shell.claim.";
 
 
+/// The marker a shell.out publish leaves in `subscribed` when its shell.in subscription was not yet received.
+const UNHEARD_MARKER: &str = "published-before-subscribe:";
+
+
+/// The subjects the gateway publishes shell messages on: recorded like events, never answered.
+pub const SHELL_OUT_PREFIX: &str = "shell.out.";
+
+
 /// The platform order subjects: published to like events, confirmed with the same ack.
 pub const ORDERS_PREFIX: &str = "orders.";
 
@@ -157,6 +165,9 @@ pub struct StubState {
     pub claim_reply: Vec<u8>,
     pub claim_silent: bool,
     pub claim_status: Option<String>,
+    pub writers: Vec<(usize, TcpStream)>,
+    pub subs: Vec<(usize, String, String)>,
+    pub unsubscribed: Vec<String>,
 }
 
 
@@ -213,11 +224,20 @@ pub fn serve_stream(stream: TcpStream, hub: &Hub, tls: Option<Arc<ServerConfig>>
         let mut state = lock(hub);
         state.connections += 1;
         state.sockets.push(stream.try_clone()?);
+        let connection = state.connections;
+        if tls.is_none() {
+            state.writers.push((connection, stream.try_clone()?));
+        }
     }
     hub.changed.notify_all();
+    let connection = lock(hub).connections;
     match tls {
-        Some(config) => serve(StreamOwned::new(ServerConnection::new(config).map_err(io::Error::other)?, stream), hub),
-        None => serve(stream, hub),
+        Some(config) => serve(
+            StreamOwned::new(ServerConnection::new(config).map_err(io::Error::other)?, stream),
+            hub,
+            connection,
+        ),
+        None => serve(stream, hub, connection),
     }
 }
 
@@ -229,7 +249,7 @@ pub fn write_all<Stream: Write>(reader: &mut BufReader<Stream>, bytes: &[u8]) ->
 }
 
 
-pub fn serve<Stream: Read + Write>(stream: Stream, hub: &Hub) -> io::Result<()> {
+pub fn serve<Stream: Read + Write>(stream: Stream, hub: &Hub, connection: usize) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let info = {
         let state = lock(hub);
@@ -241,7 +261,7 @@ pub fn serve<Stream: Read + Write>(stream: Stream, hub: &Hub) -> io::Result<()> 
     };
     write_all(&mut reader, format!("INFO {info}\r\n").as_bytes())?;
     let mut subscriptions: Vec<(String, String)> = Vec::new();
-    (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, hub, &mut subscriptions))
+    (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, hub, &mut subscriptions, connection))
 }
 
 
@@ -279,7 +299,12 @@ pub fn number_from_end(parts: &[&str], position: usize) -> io::Result<usize> {
 }
 
 
-pub fn step<Stream: Read + Write>(reader: &mut BufReader<Stream>, hub: &Hub, subscriptions: &mut Vec<(String, String)>) -> io::Result<()> {
+pub fn step<Stream: Read + Write>(
+    reader: &mut BufReader<Stream>,
+    hub: &Hub,
+    subscriptions: &mut Vec<(String, String)>,
+    connection: usize,
+) -> io::Result<()> {
     let line = read_line(reader)?;
     let parts: Vec<&str> = line.split(' ').collect();
     match part(&parts, 0)? {
@@ -290,8 +315,17 @@ pub fn step<Stream: Read + Write>(reader: &mut BufReader<Stream>, hub: &Hub, sub
             Ok(())
         }
         "PING" => write_all(reader, b"PONG\r\n"),
+        "UNSUB" => {
+            lock(hub).unsubscribed.push(part(&parts, 1)?.to_owned());
+            hub.changed.notify_all();
+            Ok(())
+        }
         "SUB" => {
             lock(hub).subscribed.push(part(&parts, 1)?.to_owned());
+            lock(hub)
+                .subs
+                .push((connection, part(&parts, 1)?.to_owned(), part(&parts, parts.len() - 1)?.to_owned()));
+            hub.changed.notify_all();
             subscriptions.push((part(&parts, 1)?.to_owned(), part(&parts, parts.len() - 1)?.to_owned()));
             Ok(())
         }
@@ -522,8 +556,13 @@ pub fn route(state: &mut StubState, subject: &str, reply: Option<&str>, headers:
             String::from_utf8_lossy(payload).into_owned()
         });
         Ok(Vec::new())
-    } else if subject == DEAD_SUBJECT || subject.starts_with(DEAD_PREFIX) || subject.starts_with(EVENTS_PREFIX) || subject.starts_with(ORDERS_PREFIX)
+    } else if subject == DEAD_SUBJECT
+        || subject.starts_with(DEAD_PREFIX)
+        || subject.starts_with(EVENTS_PREFIX)
+        || subject.starts_with(ORDERS_PREFIX)
+        || subject.starts_with(SHELL_OUT_PREFIX)
     {
+        note_unheard_shell_out(state, subject);
         state.published.push(Published {
             subject: subject.to_owned(),
             headers: headers.to_owned(),
@@ -586,4 +625,14 @@ pub fn kill_connections(stub: &Stub) {
             debug!(%error, "stub socket already closed");
         }
     });
+}
+
+
+fn note_unheard_shell_out(state: &mut StubState, subject: &str) {
+    if let Some(rest) = subject.strip_prefix(SHELL_OUT_PREFIX) {
+        let subject_in = format!("shell.in.{rest}");
+        if !state.subscribed.contains(&subject_in) {
+            state.subscribed.push(format!("{UNHEARD_MARKER}{subject}"));
+        }
+    }
 }

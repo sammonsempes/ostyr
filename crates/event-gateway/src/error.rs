@@ -41,6 +41,14 @@ pub enum GatewayError {
     DesktopUnavailable,
     #[error("the shell claim could not be relayed")]
     ShellClaimUnavailable,
+    #[error("the shell session could not be registered")]
+    ShellRegistry,
+    #[error("the shell session is not attached to NATS")]
+    ShellNotAttached,
+    #[error("a shell message could not be published")]
+    ShellPublish,
+    #[error("a shell subscription could not be opened")]
+    ShellSubscribe,
     #[error("NATS refused or did not confirm an event: {0}")]
     Publish(PublishErrorKind),
     #[error(transparent)]
@@ -99,4 +107,28 @@ pub enum ShellRefusal {
     Expired,
     #[error("the gate refused the session: {0}")]
     Gate(#[from] GateError),
+}
+
+
+/// A core publish failure keeps no text: the error can name the subject, which is built from the certificate identity.
+impl From<async_nats::client::PublishError> for GatewayError {
+    fn from(_error: async_nats::client::PublishError) -> Self {
+        Self::ShellPublish
+    }
+}
+
+
+/// A subscribe failure keeps no text for the same reason.
+impl From<async_nats::SubscribeError> for GatewayError {
+    fn from(_error: async_nats::SubscribeError) -> Self {
+        Self::ShellSubscribe
+    }
+}
+
+
+/// A mark whose sender is gone is a session that is not attached.
+impl From<tokio::sync::watch::error::RecvError> for GatewayError {
+    fn from(_error: tokio::sync::watch::error::RecvError) -> Self {
+        Self::ShellNotAttached
+    }
 }

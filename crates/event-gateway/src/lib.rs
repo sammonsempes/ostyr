@@ -15,4 +15,5 @@ pub mod session;
 pub mod settings;
 pub mod shell_claim;
 pub mod shell_gate;
+pub mod shell_stream;
 pub mod types;

@@ -35,10 +35,15 @@ use tower::service_fn;
 
 /// The channel router plus the shell route, which shares the state and the injected gate, sink and source.
 pub fn shell_router(state: SharedState, shell: SharedShell) -> Router {
-    let route_state = Arc::clone(&state);
-    channel_router(state).route_service(
+    add_shell_route(channel_router(Arc::clone(&state)), state, shell)
+}
+
+
+/// Adds the shell route to an existing router, so it shares every route, layer and limit of that router.
+pub fn add_shell_route(router: Router, state: SharedState, shell: SharedShell) -> Router {
+    router.route_service(
         SHELL_PATH,
-        service_fn(move |request| shell_route(Arc::clone(&route_state), Arc::clone(&shell), request)),
+        service_fn(move |request| shell_route(Arc::clone(&state), Arc::clone(&shell), request)),
     )
 }
 

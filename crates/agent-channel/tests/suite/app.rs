@@ -2420,6 +2420,7 @@ async fn the_server_serves_the_injected_source_and_never_reads_the_directory() -
         packages: None,
         desktop: None,
         shell_claim: None,
+        shell: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let handle = tokio::spawn(run_server(
