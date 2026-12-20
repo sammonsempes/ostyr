@@ -102,7 +102,7 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
-const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 14] = [
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 20] = [
     ("rule.id", "String"),
     ("rule.name", "String"),
     ("rule.category", "LowCardinality(String)"),
@@ -117,6 +117,12 @@ const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 14] = [
     ("process.real_user.id", "String"),
     ("process.real_group.id", "String"),
     ("ostyr.file.decoy", "UInt64"),
+    ("ostyr.exec_probe.recursion_missed", "UInt64"),
+    ("ostyr.exec_probe.recursion_unknown", "UInt64"),
+    ("ostyr.exec_probe.recursion_went_down", "UInt64"),
+    ("ostyr.exec_probe.container_gone", "UInt64"),
+    ("ostyr.exec_probe.container_unreadable", "UInt64"),
+    ("process.executable_cut", "UInt8"),
 ];
 
 

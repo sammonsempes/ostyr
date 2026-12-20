@@ -156,7 +156,13 @@ CREATE TABLE `events_cold`
     `container.runtime` LowCardinality(String),
     `process.real_user.id` String,
     `process.real_group.id` String,
-    `ostyr.file.decoy` UInt64
+    `ostyr.file.decoy` UInt64,
+    `ostyr.exec_probe.recursion_missed` UInt64,
+    `ostyr.exec_probe.recursion_unknown` UInt64,
+    `ostyr.exec_probe.recursion_went_down` UInt64,
+    `ostyr.exec_probe.container_gone` UInt64,
+    `ostyr.exec_probe.container_unreadable` UInt64,
+    `process.executable_cut` UInt8
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

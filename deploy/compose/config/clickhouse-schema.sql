@@ -156,7 +156,13 @@ CREATE TABLE IF NOT EXISTS `events`
     `container.runtime` LowCardinality(String),
     `process.real_user.id` String,
     `process.real_group.id` String,
-    `ostyr.file.decoy` UInt64
+    `ostyr.file.decoy` UInt64,
+    `ostyr.exec_probe.recursion_missed` UInt64,
+    `ostyr.exec_probe.recursion_unknown` UInt64,
+    `ostyr.exec_probe.recursion_went_down` UInt64,
+    `ostyr.exec_probe.container_gone` UInt64,
+    `ostyr.exec_probe.container_unreadable` UInt64,
+    `process.executable_cut` UInt8
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
@@ -320,7 +326,13 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `container.runtime` LowCardinality(String),
     ADD COLUMN IF NOT EXISTS `process.real_user.id` String,
     ADD COLUMN IF NOT EXISTS `process.real_group.id` String,
-    ADD COLUMN IF NOT EXISTS `ostyr.file.decoy` UInt64
+    ADD COLUMN IF NOT EXISTS `ostyr.file.decoy` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.recursion_missed` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.recursion_unknown` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.recursion_went_down` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_gone` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_unreadable` UInt64,
+    ADD COLUMN IF NOT EXISTS `process.executable_cut` UInt8
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -479,7 +491,13 @@ SELECT
     throwIf(countIf(name = 'container.runtime' AND type = 'LowCardinality(String)') != 1, 'events column container.runtime is missing or not LowCardinality(String)'),
     throwIf(countIf(name = 'process.real_user.id' AND type = 'String') != 1, 'events column process.real_user.id is missing or not String'),
     throwIf(countIf(name = 'process.real_group.id' AND type = 'String') != 1, 'events column process.real_group.id is missing or not String'),
-    throwIf(countIf(name = 'ostyr.file.decoy' AND type = 'UInt64') != 1, 'events column ostyr.file.decoy is missing or not UInt64')
+    throwIf(countIf(name = 'ostyr.file.decoy' AND type = 'UInt64') != 1, 'events column ostyr.file.decoy is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.exec_probe.recursion_missed' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.recursion_missed is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.exec_probe.recursion_unknown' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.recursion_unknown is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.exec_probe.recursion_went_down' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.recursion_went_down is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.exec_probe.container_gone' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_gone is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.exec_probe.container_unreadable' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_unreadable is missing or not UInt64'),
+    throwIf(countIf(name = 'process.executable_cut' AND type = 'UInt8') != 1, 'events column process.executable_cut is missing or not UInt8')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`
