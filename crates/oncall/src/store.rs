@@ -14,7 +14,7 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "oncall";
 
 
-pub const MIGRATIONS: [Migration; 4] = [
+pub const MIGRATIONS: [Migration; 5] = [
     Migration {
         version: "oncall_0001",
         sql: include_str!("../migrations/oncall_0001.sql"),
@@ -30,6 +30,10 @@ pub const MIGRATIONS: [Migration; 4] = [
     Migration {
         version: "oncall_0004",
         sql: include_str!("../migrations/oncall_0004.sql"),
+    },
+    Migration {
+        version: "oncall_0005",
+        sql: include_str!("../migrations/oncall_0005.sql"),
     },
 ];
 

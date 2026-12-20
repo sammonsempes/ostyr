@@ -139,6 +139,9 @@ fn lock<Guarded>(mutex: &Mutex<Guarded>) -> MutexGuard<'_, Guarded> {
 const THIRD_MIGRATION: usize = 2;
 
 
+const FOURTH_MIGRATION: usize = 3;
+
+
 const LOAD_DAYS: i64 = 30_000;
 
 
@@ -627,6 +630,11 @@ async fn a_failing_tenant_does_not_stop_the_others() -> TestResult {
 }
 
 
+fn no_dispatch<'a>() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(async {})
+}
+
+
 #[tokio::test]
 async fn rounds_poll_report_and_wait_the_given_number_of_times() -> TestResult {
     let source = SourceDb::default();
@@ -641,6 +649,7 @@ async fn rounds_poll_report_and_wait_the_given_number_of_times() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -813,7 +822,7 @@ fn the_statements_are_tenant_scoped_and_the_migrations_valid() -> TestResult {
     assert!(!RECORD_SQL.contains("oncall_alert_cursors"));
     let third = MIGRATIONS.get(THIRD_MIGRATION).ok_or("no migration")?;
     assert!(third.sql.contains("UNIQUE (tenant, source_alert)") && third.sql.contains("SET NOT NULL"));
-    let last = MIGRATIONS.last().ok_or("no migration")?;
+    let last = MIGRATIONS.get(FOURTH_MIGRATION).ok_or("no migration")?;
     assert!(last.sql.contains("CREATE TABLE oncall_poller_lease") && last.sql.contains("CHECK (singleton)"));
     assert!(
         LEASE_SQL.contains("ON CONFLICT (singleton) DO UPDATE") && LEASE_SQL.contains("lease.holder = EXCLUDED.holder OR lease.expires_at < now()")
@@ -1155,6 +1164,7 @@ async fn rounds_without_the_lease_report_it_and_page_nothing() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -1252,6 +1262,7 @@ async fn purged_rows_are_reported_per_tenant_and_audited_once_per_round() -> Tes
         report: quiet,
         audit_purge: &record,
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -1419,6 +1430,7 @@ async fn a_tenant_added_after_the_first_round_is_polled_from_the_second() -> Tes
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -1488,6 +1500,7 @@ async fn the_heartbeat_is_touched_after_the_round_and_after_every_wait_step_and_
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &beat,
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -1522,6 +1535,7 @@ async fn a_zero_interval_still_waits_and_beats_once() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &beat,
+        dispatch: &no_dispatch,
         record: &Mutex::new(round_start()),
         verdict: &StdCell::new(VerdictState::default()),
     };
@@ -1558,6 +1572,7 @@ async fn an_unreached_round_waits_at_most_the_retry_cap_and_the_verdict_follows_
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &beat,
+        dispatch: &no_dispatch,
         record: &record,
         verdict: &verdict,
     };
@@ -1603,6 +1618,7 @@ async fn a_round_that_calls_no_store_keeps_the_previous_verdict() -> TestResult 
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &record,
         verdict: &verdict,
     };
@@ -1629,6 +1645,7 @@ async fn a_reached_round_does_not_carry_into_the_next_round_on_the_same_record()
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        dispatch: &no_dispatch,
         record: &record,
         verdict: &verdict,
     };

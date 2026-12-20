@@ -289,3 +289,19 @@ pub const SILENCE_ANCHOR_LABELS: [&str; 3] = ["rule", "asset", "check"];
 
 /// No matcher of a silence names one of these labels: they span a tenant or a whole class of alerts.
 pub const TENANT_WIDE_LABELS: [&str; 4] = ["tenant", "module", "source", "severity"];
+
+
+/// Channel files one service lists for the dispatch.
+pub const MAX_NOTIFY_CHANNELS: usize = 8;
+
+
+/// Mapped severity names the dispatch sends.
+pub const MAX_SEND_NAMES: u64 = 5;
+
+
+/// Sends per round, at most.
+pub const MAX_PER_ROUND_CAP: u64 = 100;
+
+
+/// Failed attempts per alert and channel before it is given up, at most.
+pub const MAX_ATTEMPTS_CAP: u64 = 10;
