@@ -18,6 +18,8 @@ pub mod cli;
 pub mod command_request;
 pub mod command_request_model;
 pub mod error;
+pub mod frames;
+pub mod frames_model;
 pub mod grammar;
 pub mod open;
 pub mod open_api;
