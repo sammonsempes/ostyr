@@ -173,12 +173,15 @@ fn a_copy_of_a_tool_named_like_this_process_is_recorded_because_only_the_tgid_de
     let directory = scratch("samecomm")?;
     let own_comm = std::fs::read_to_string("/proc/self/comm")?;
     let copy = directory.join(own_comm.trim());
-    let installed = Command::new("install").args(["-m", "755", "/usr/bin/touch"]).arg(&copy).status()?;
+    let installed = Command::new("install").args(["-m", "755", "/bin/sh"]).arg(&copy).status()?;
     assert!(installed.success());
     let mut loaded = probe_for(std::process::id())?;
     let pids = (0..SAME_COMM_RUNS)
         .map(|index| -> Result<u32, Box<dyn Error>> {
-            let mut child = Command::new(&copy).arg(directory.join(format!("same{index}"))).spawn()?;
+            let mut child = Command::new(&copy)
+                .args(["-c", ": > \"$0\""])
+                .arg(directory.join(format!("same{index}")))
+                .spawn()?;
             let pid = child.id();
             child.wait()?;
             Ok(pid)

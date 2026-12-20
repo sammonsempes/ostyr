@@ -10,7 +10,7 @@ use ebpf_probes::loader::{
 };
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use ebpf_probes::record::{escape_comm, ExecRecord, FilenameStatus};
-use ebpf_probes::shape::{ProbeSpec, ShapeError, EXEC_PROBE, FILE_PROBE, PROGRAM_NAME};
+use ebpf_probes::shape::{ProbeSpec, ShapeError, CGROUP_PROBE, EXEC_PROBE, FILE_PROBE, PROGRAM_NAME};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -182,7 +182,7 @@ fn a_table_naming_a_missing_section_fails_whole_and_named_and_loads_nothing() ->
         program: GHOST_PROGRAM,
         ..EXEC_PROBE
     };
-    let refused = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, ghost], 0)
+    let refused = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, CGROUP_PROBE, ghost], 0)
         .err()
         .ok_or("a missing section loaded")?;
     assert_eq!(refused, LoadError::Shape(ShapeError::MissingProgram(GHOST_PROGRAM)));
@@ -199,7 +199,12 @@ fn the_shared_drain_reports_each_probe_by_name() -> Result<(), Box<dyn Error>> {
     let child = run_true_as_nobody()?;
     let drains = drain_probes(&mut probe, MAX_DRAIN_PER_POLL);
     let names: Vec<&str> = drains.iter().map(|entry| entry.name).collect();
-    assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name], "unavailable probes: {:?}", probe.unavailable);
+    assert_eq!(
+        names,
+        [EXEC_PROBE.name, FILE_PROBE.name, CGROUP_PROBE.name],
+        "unavailable probes: {:?}",
+        probe.unavailable
+    );
     let found = drains
         .iter()
         .any(|entry| matches!(&entry.drained, ProbeDrained::Exec(drained) if drained.records.iter().any(|record| record.pid == child)));
@@ -218,7 +223,7 @@ fn a_refused_file_program_leaves_exec_running_and_is_named() -> Result<(), Box<d
         name: REFUSED_FILE_PROBE,
         ..FILE_PROBE
     };
-    let mut probe = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, refused], 0)?;
+    let mut probe = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, CGROUP_PROBE, refused], 0)?;
     assert_eq!(probe.unavailable.len(), 1, "unavailable probes: {:?}", probe.unavailable);
     let lost = probe.unavailable.first().ok_or("no unavailable probe")?;
     assert_eq!(lost.probe, REFUSED_FILE_PROBE);
@@ -238,7 +243,7 @@ const NAME_LIMIT: usize = 255;
 const NAME_LIMIT_WITH_NUL: usize = 256;
 
 
-const RING_RECORDS: usize = 1680;
+const RING_RECORDS: usize = 1638;
 
 
 const RACE_ATTEMPTS: u32 = 400;
@@ -566,7 +571,7 @@ fn refuse_filename(_btf: &[u8]) -> Result<u32, Unsupported> {
 #[test]
 fn a_refused_filename_lookup_leaves_exec_running_with_the_sentinel_and_no_name() -> Result<(), Box<dyn Error>> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
-    let mut probe = prepare_probes_with(&bytes, &[EXEC_PROBE, FILE_PROBE], 0, refuse_filename)?;
+    let mut probe = prepare_probes_with(&bytes, &[EXEC_PROBE, FILE_PROBE, CGROUP_PROBE], 0, refuse_filename)?;
     attach_exec_probe(&mut probe)?;
     let child = run_true_as_nobody()?;
     let record = last_record_of(&mut probe, child)?;
