@@ -12,6 +12,8 @@ pub enum WafError {
     OutputTooLarge { bytes: usize, max: usize },
     #[error("invalid tls section: {0}")]
     BadTls(&'static str),
+    #[error("invalid forward_auth section: {0}")]
+    BadForwardAuth(&'static str),
     #[error("the ACME CA root file is untrusted or unreadable")]
     CaRoot(#[source] ConfigError),
     #[error("the front certificate file is untrusted or unreadable")]

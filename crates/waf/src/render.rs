@@ -1,30 +1,38 @@
 use crate::caddy::{
-    AccessLog, Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates, ConnectionPolicy,
-    CrowdsecApp, DefaultLog, FieldFilter, GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority,
-    LogEncoder, LogWriter, Logging, Logs, Matcher, PkiApp, Policy, RequestHeaders, Server, ServerLogs, StaticResponse, TlsApp, Transport,
-    TransportTls, Upstream, WrappedEncoder,
+    AccessLog, Active, Admin, AdminConfig, Apps, AuthHandler, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates,
+    ConnectionPolicy, CrowdsecApp, DefaultLog, FieldFilter, GuardHandler, Handle, Handler, Headers, HeadersHandler, HealthChecks, Http, IssuerConfig,
+    LoadPem, LocalAuthority, LogEncoder, LogWriter, Logging, Logs, MapHandler, Mapping, Matcher, NotEmpty, PkiApp, Policy, Replacement,
+    RequestHeaders, ResponseHandler, ResponseMatch, ResponseRoute, ResponseStep, Rewrite, Server, ServerLogs, StaticResponse, TlsApp, Transport,
+    TransportTls, Upstream, VarsMatcher, WrappedEncoder,
 };
 use crate::error::WafError;
 use crate::limits::{
-    ACCESS_LOGGER, ACCESS_LOGGER_FULL, ACCESS_LOG_FILE, ACCESS_LOG_LEVEL, ACCESS_LOG_MODE, ACCESS_LOG_OUTPUT, ACME_MODULE, API_KEY_PLACEHOLDER,
-    APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE, FILTER_REGEXP, FORWARDED_CLIENT,
-    FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE, LAPI_URL,
-    LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES,
-    MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN,
-    READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD,
-    RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
-    WRITE_TIMEOUT,
+    ACCESS_LOGGER, ACCESS_LOGGER_FULL, ACCESS_LOG_FILE, ACCESS_LOG_LEVEL, ACCESS_LOG_MODE, ACCESS_LOG_OUTPUT, ACME_MODULE, ANY_VALUE,
+    API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, AUTH_DIAL_TIMEOUT, AUTH_FORWARDED_PLACEHOLDER,
+    AUTH_HEALTH_INTERVAL, AUTH_HEALTH_PATH, AUTH_RESPONSE_TIMEOUT, AUTH_REWRITE_METHOD, COOKIE_HEADER, CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE,
+    FILTER_REGEXP, FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FORWARDED_HOST_HEADER, FORWARDED_HOST_VALUE,
+    FORWARDED_METHOD_HEADER, FORWARDED_URI_HEADER, FRONT_KEY_PLACEHOLDER, HEADERS_HANDLER, HSTS_HEADER, HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE,
+    IPV6_FORWARDED, IPV6_PATTERN, LAPI_URL, LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAP_HANDLER, MAX_FILE_BYTES,
+    MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PEER_PLACEHOLDER, PORT_SERVER_PREFIX, PROTOCOL_MIN,
+    PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS,
+    REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER, REMOTE_USER_HEADER, REMOTE_USER_PLACEHOLDER, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD,
+    RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS, SPOOFED_HEADERS, SSO_COOKIE_PATTERN,
+    SSO_EXCHANGE_PATH, STATIC_RESPONSE, STATUS_CLASS_SUCCESS, TRANSPORT_PROTOCOL, VARS_HANDLER, VERIFY_PATH, WRITE_TIMEOUT,
 };
-use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
+use crate::model::{Budget, ForwardAuth, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
 use crate::tls::{check_covered, check_tls_in, system_now};
 use crate::types::NowFn;
-use crate::validate::{check_listener_loop, check_secure_port, convert_route_in, effective_port, path_patterns};
+use crate::validate::{
+    check_auth_loop, check_forward_auth_in, check_listener_loop, check_protection, check_secure_port, convert_route_in, effective_port,
+    path_patterns, protected_hosts,
+};
 use core_config::parse::{parse_document, read_text_capped};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::warn;
 
 
@@ -42,6 +50,7 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
         }],
         handle: guard_handlers(crowdsec)
             .into_iter()
+            .chain(auth_handlers(route.auth.as_deref()))
             .chain([Handle::Proxy(Box::new(Handler {
                 handler: REVERSE_PROXY,
                 upstreams: route.backends.iter().map(|dial| Upstream { dial: dial.clone() }).collect(),
@@ -59,10 +68,12 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                             (FORWARDED_HEADER.to_string(), vec![FORWARDED_CLIENT.to_string()]),
                         ]),
                         delete: vec![FORWARDED_FOR_LEGACY.to_string()],
+                        replace: cookie_strip(route.auth.is_some()),
                     },
                     response: hsts.map(|value| RequestHeaders {
                         set: BTreeMap::from([(HSTS_HEADER.to_string(), vec![value.to_string()])]),
                         delete: Vec::new(),
+                        replace: BTreeMap::new(),
                     }),
                 },
                 transport: route.upstream_tls.as_ref().map(|backend| Transport {
@@ -71,10 +82,200 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                         root_ca_pool: backend.root_ca_pool.clone(),
                         server_name: backend.server_name.clone(),
                     },
+                    dial_timeout: None,
+                    response_header_timeout: None,
                 }),
             }))])
             .collect(),
     }
+}
+
+
+/// The upstream request loses the session cookie of a protected host and keeps every other cookie.
+pub fn cookie_strip(protected: bool) -> BTreeMap<String, Vec<Replacement>> {
+    if protected {
+        BTreeMap::from([(
+            COOKIE_HEADER.to_string(),
+            vec![Replacement {
+                search_regexp: SSO_COOKIE_PATTERN,
+                replace: "",
+            }],
+        )])
+    } else {
+        BTreeMap::new()
+    }
+}
+
+
+/// The `Forwarded` value of the auth calls: `for=<ipv4>`, or `for="[<ipv6>]"` for a peer holding a colon.
+pub fn forwarded_map() -> Handle {
+    Handle::Resolve(MapHandler {
+        handler: MAP_HANDLER,
+        source: PEER_PLACEHOLDER,
+        destinations: vec![AUTH_FORWARDED_PLACEHOLDER],
+        mappings: vec![Mapping {
+            input_regexp: IPV6_PATTERN,
+            outputs: vec![IPV6_FORWARDED],
+        }],
+        defaults: vec![FORWARDED_CLIENT],
+    })
+}
+
+
+/// Deletes from the client request every field that could pose as the auth decision, before the auth call and the upstream call.
+pub fn spoof_guard() -> Handle {
+    Handle::Edit(HeadersHandler {
+        handler: HEADERS_HANDLER,
+        request: RequestHeaders {
+            set: BTreeMap::new(),
+            delete: SPOOFED_HEADERS.iter().map(|name| (*name).to_string()).collect(),
+            replace: BTreeMap::new(),
+        },
+    })
+}
+
+
+/// The `headers` route of a reply step: `delete` then `set`, as Caddy's own `forward_auth` expansion does.
+pub fn copy_step(field: &'static str, placeholder: &'static str) -> Vec<ResponseRoute> {
+    let edit = |request: RequestHeaders| {
+        ResponseStep::Edit(HeadersHandler {
+            handler: HEADERS_HANDLER,
+            request,
+        })
+    };
+    vec![
+        ResponseRoute {
+            matchers: Vec::new(),
+            handle: vec![edit(RequestHeaders {
+                set: BTreeMap::new(),
+                delete: vec![field.to_string()],
+                replace: BTreeMap::new(),
+            })],
+        },
+        ResponseRoute {
+            matchers: vec![NotEmpty {
+                not: vec![VarsMatcher {
+                    vars: BTreeMap::from([(placeholder.to_string(), vec![String::new()])]),
+                }],
+            }],
+            handle: vec![edit(RequestHeaders {
+                set: BTreeMap::from([(field.to_string(), vec![placeholder.to_string()])]),
+                delete: Vec::new(),
+                replace: BTreeMap::new(),
+            })],
+        },
+    ]
+}
+
+
+/// A 2xx reply that names `Remote-User` lets the request go on with the identity copied; every other reply goes back to the client as it is.
+pub fn verify_response() -> ResponseHandler {
+    ResponseHandler {
+        matcher: ResponseMatch {
+            status_code: vec![STATUS_CLASS_SUCCESS],
+            headers: BTreeMap::from([(REMOTE_USER_HEADER.to_string(), vec![ANY_VALUE.to_string()])]),
+        },
+        routes: [ResponseRoute {
+            matchers: Vec::new(),
+            handle: vec![ResponseStep::Vars(GuardHandler { handler: VARS_HANDLER })],
+        }]
+        .into_iter()
+        .chain(copy_step(REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER))
+        .chain(copy_step(REMOTE_USER_HEADER, REMOTE_USER_PLACEHOLDER))
+        .collect(),
+    }
+}
+
+
+/// The `reverse_proxy` to the forward-auth service over its pinned TLS, with its own health check and bounded dial and reply waits.
+pub fn auth_handler(auth: &ForwardAuth, verify: bool) -> AuthHandler {
+    let mut set = BTreeMap::from([
+        (PROXIED_HEADER.to_string(), vec![PROXIED_VALUE.to_string()]),
+        (FORWARDED_HEADER.to_string(), vec![AUTH_FORWARDED_PLACEHOLDER.to_string()]),
+        (FORWARDED_HOST_HEADER.to_string(), vec![FORWARDED_HOST_VALUE.to_string()]),
+    ]);
+    if verify {
+        set.insert(FORWARDED_METHOD_HEADER.to_string(), vec!["{http.request.method}".to_string()]);
+        set.insert(FORWARDED_URI_HEADER.to_string(), vec!["{http.request.uri}".to_string()]);
+    }
+    AuthHandler {
+        handler: REVERSE_PROXY,
+        upstreams: vec![Upstream { dial: auth.backend.clone() }],
+        health_checks: HealthChecks {
+            active: Active {
+                uri: AUTH_HEALTH_PATH.to_string(),
+                interval: AUTH_HEALTH_INTERVAL.to_string(),
+                headers: BTreeMap::from([(FORWARDED_HEADER.to_string(), vec![FORWARDED_HEALTH.to_string()])]),
+            },
+        },
+        headers: Headers {
+            request: RequestHeaders {
+                set,
+                delete: vec![FORWARDED_FOR_LEGACY.to_string()],
+                replace: BTreeMap::new(),
+            },
+            response: None,
+        },
+        rewrite: if verify {
+            Rewrite {
+                method: Some(AUTH_REWRITE_METHOD),
+                uri: VERIFY_PATH.to_string(),
+            }
+        } else {
+            Rewrite {
+                method: None,
+                uri: format!("{SSO_EXCHANGE_PATH}?{{http.request.uri.query}}"),
+            }
+        },
+        handle_response: if verify { vec![verify_response()] } else { Vec::new() },
+        transport: Transport {
+            protocol: TRANSPORT_PROTOCOL,
+            tls: TransportTls {
+                root_ca_pool: auth.tls.root_ca_pool.clone(),
+                server_name: auth.tls.server_name.clone(),
+            },
+            dial_timeout: Some(AUTH_DIAL_TIMEOUT),
+            response_header_timeout: Some(AUTH_RESPONSE_TIMEOUT),
+        },
+    }
+}
+
+
+/// Between the guards and the upstream proxy of a protected route: the address map, the spoofed fields deleted, then the auth call.
+pub fn auth_handlers(auth: Option<&ForwardAuth>) -> Vec<Handle> {
+    auth.map_or_else(Vec::new, |service| {
+        vec![forwarded_map(), spoof_guard(), Handle::Auth(Box::new(auth_handler(service, true)))]
+    })
+}
+
+
+/// The reserved exchange route of a server: its protected hosts, exactly the path, the guards, then the auth service with the query only.
+pub fn exchange_route(hosts: &BTreeSet<String>, auth: &ForwardAuth, crowdsec: bool) -> CaddyRoute {
+    CaddyRoute {
+        matchers: vec![Matcher {
+            host: hosts.iter().cloned().collect(),
+            path: vec![SSO_EXCHANGE_PATH.to_string()],
+            header: BTreeMap::new(),
+        }],
+        handle: guard_handlers(crowdsec)
+            .into_iter()
+            .chain([forwarded_map(), spoof_guard(), Handle::Auth(Box::new(auth_handler(auth, false)))])
+            .collect(),
+    }
+}
+
+
+/// The exchange route of a server holding protected routes, none otherwise.
+pub fn exchange_for(routes: &[&Route], crowdsec: bool) -> Option<CaddyRoute> {
+    let hosts: BTreeSet<String> = routes
+        .iter()
+        .filter(|route| route.auth.is_some())
+        .flat_map(|route| route.hosts.iter().cloned())
+        .collect();
+    routes
+        .iter()
+        .find_map(|route| route.auth.as_deref())
+        .map(|auth| exchange_route(&hosts, auth, crowdsec))
 }
 
 
@@ -275,6 +476,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         .collect();
     entries.sort_by_key(|(_, key)| Reverse(key.len()));
     let mut ordered: Vec<CaddyRoute> = vec![loop_route()];
+    ordered.extend(exchange_for(routes, crowdsec));
     ordered.extend(entries.into_iter().map(|(route, key)| caddy_route(route, key, hsts, crowdsec)));
     ordered.push(not_found_route());
     Server {
@@ -400,13 +602,22 @@ pub fn render_text_in(text: &str, budget: &Budget, now: NowFn, directory: Option
             None => (None, None),
         };
         let secured = tls.is_some();
-        let checked: Vec<Result<Route, &'static str>> = file
-            .routes
+        let auth = file
+            .forward_auth
+            .map(|raw| check_forward_auth_in(raw, directory))
+            .transpose()
+            .map_err(WafError::BadForwardAuth)?
+            .map(Arc::new);
+        let protected = protected_hosts(&file.routes);
+        let converted_routes: Vec<Result<Route, &'static str>> = file.routes.into_iter().map(|value| convert_route_in(value, directory)).collect();
+
+        let checked: Vec<Result<Route, &'static str>> = converted_routes
             .into_iter()
-            .map(|value| {
-                convert_route_in(value, directory)
+            .map(|outcome| {
+                outcome
                     .and_then(|route| check_secure_port(route, secured))
                     .and_then(|route| check_covered(route, tls.as_ref().map(|front| &front.issuer)))
+                    .and_then(|route| check_protection(route, auth.as_ref(), &protected))
             })
             .collect();
         let listeners: BTreeSet<u16> = checked
@@ -415,6 +626,10 @@ pub fn render_text_in(text: &str, budget: &Budget, now: NowFn, directory: Option
             .map(|route| effective_port(route.listen_port, secured))
             .chain([effective_port(None, secured)])
             .collect();
+        auth.as_deref()
+            .map(|service| check_auth_loop(service, &listeners))
+            .transpose()
+            .map_err(WafError::BadForwardAuth)?;
         let outcomes = checked
             .into_iter()
             .map(|outcome| outcome.and_then(|route| check_listener_loop(route, &listeners)))

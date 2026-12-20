@@ -27,6 +27,26 @@ pub struct RawFile {
     pub tls: Option<RawTls>,
     #[serde(default)]
     pub crowdsec: Option<RawCrowdsec>,
+    #[serde(default)]
+    pub forward_auth: Option<RawForwardAuth>,
+}
+
+
+/// The top-level `forward_auth:` section: the one forward-auth service, TLS pinned, every field required.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawForwardAuth {
+    pub backend: String,
+    pub ca_file: String,
+    pub server_name: String,
+}
+
+
+/// The checked forward-auth service: its `host:port` and the TLS pinned to it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForwardAuth {
+    pub backend: String,
+    pub tls: UpstreamTls,
 }
 
 
@@ -106,6 +126,8 @@ pub struct RawRoute {
     pub listen_port: Option<Value>,
     #[serde(default, deserialize_with = "present_upstream_tls")]
     pub upstream_tls: Option<RawUpstreamTls>,
+    #[serde(default)]
+    pub forward_auth: bool,
 }
 
 
@@ -150,6 +172,8 @@ pub struct Route {
     pub interval_seconds: u64,
     pub listen_port: Option<u16>,
     pub upstream_tls: Option<UpstreamTls>,
+    pub protected: bool,
+    pub auth: Option<Arc<ForwardAuth>>,
 }
 
 
