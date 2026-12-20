@@ -11,7 +11,10 @@ use crate::merge::{SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_KEY_ID, SETTING_SHEL
 use crate::model::Module;
 use crate::remote_desktop::{audit_failure, AUDIT_CLOSED, NO_SUBJECT};
 use crate::shell_claim::{open_claim_setup, shell_claim_files_of, ShellClaimFiles, ShellClaimSetup};
+use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge};
+use crate::terminal_caps::{new_table, CapLimits, CapTable};
 use crate::traces::context_of;
+use crate::types::ConfirmFn;
 use agent_command::model::Action;
 use agent_command::types::BoxError;
 use alerts::backend::lease;
@@ -63,6 +66,8 @@ pub struct ShellOpenRuntime {
     pub commands: CommandsRuntime,
     pub listener: SharedListener,
     pub tickets: Arc<TicketTable>,
+    pub terminal: Arc<CapTable>,
+    pub confirm: ConfirmFn,
 }
 
 
@@ -127,6 +132,8 @@ pub fn open_shell_open(
         commands: commands.clone(),
         listener: listener.clone(),
         tickets: Arc::new(production_table()),
+        terminal: new_table(CapLimits::default()),
+        confirm: confirm_subscription,
     })
 }
 
@@ -198,6 +205,15 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
     let held = lease(&path.engine, &path.permits)
         .await
         .map_err(|error| IssueError::Hook(Box::new(error)))?;
+    let wanted = bridge_request_of(&order, &action);
+    let bridge = match &wanted {
+        Some(request) => Some(open_bridge(&path, request).await.map_err(|error| {
+            let reason = error.to_string();
+            tracing::warn!(terminal_bridge_refused = reason);
+            IssueError::Hook(Box::new(error))
+        })?),
+        None => None,
+    };
     let commands = &path.runtime.commands;
     let keys = current_config(&commands.keys);
     let routine = ArcSwap::new(current_config(&commands.pair));
@@ -238,6 +254,7 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
         action,
     };
     let issued = issue_order(&issuer, &request).await;
+    bridge.into_iter().for_each(|guard| settle_bridge(guard, issued.is_ok()));
     if let Err(error) = &issued {
         audit_failure(error, slot.lock().unwrap_or_else(PoisonError::into_inner).take());
     }

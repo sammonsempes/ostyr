@@ -64,5 +64,9 @@ mod sla;
 mod software;
 mod status;
 #[cfg(unix)]
+mod terminal_bridge;
+#[cfg(unix)]
+mod terminal_caps;
+#[cfg(unix)]
 mod traces;
 mod types;

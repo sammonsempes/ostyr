@@ -166,6 +166,29 @@ fn open_order(now: u64) -> OrderRequest {
 }
 
 
+const POLLS: u32 = 2_000;
+
+
+const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+
+const EIGHT: usize = 8;
+
+
+const SIXTY_FOUR: usize = 64;
+
+
+const OTHER_SESSION: &str = "fedcba9876543210fedcba9876543210";
+
+
+fn with_session(mut order: OrderRequest, session: &str) -> OrderRequest {
+    if let Action::OpenShell { session_id, .. } = &mut order.action {
+        *session_id = session.to_owned();
+    }
+    order
+}
+
+
 fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
 }
@@ -334,7 +357,7 @@ async fn one_pair_snapshot_serves_the_key_id_and_the_signature_across_a_rotation
     let after = shell_issuer(&path);
     assert_eq!((&*before.key_id, &*after.key_id), (SHELL_KEY_ID, SECOND_KEY_ID));
     (before.issue)(open_order(NOW)).await?;
-    (after.issue)(open_order(NOW)).await?;
+    (after.issue)(with_session(open_order(NOW), OTHER_SESSION)).await?;
     let sent = published(&site);
     let ids: Vec<(bool, bool)> = sent
         .iter()
@@ -728,4 +751,151 @@ async fn the_served_binary_reloads_the_agent_map_on_sighup_without_a_restart() -
 async fn the_served_binary_reloads_the_approval_policy_on_sighup_without_a_restart() -> TestResult {
     let edit = |dir: &Path| -> TestResult { Ok(fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: high\n")?) };
     applied_live(&edit, "approval.dual_approval_from", &["high"])
+}
+
+
+fn wire_subjects(site: &Site) -> Vec<String> {
+    crate::nats_stub::lock(&site.nats.hub).subscribed.clone()
+}
+
+
+async fn live_bridges(site: &Site) -> Result<usize, TestError> {
+    Ok(platform::terminal_caps::live_count(&runtime_of(site)?.terminal))
+}
+
+
+async fn until_bridges(site: &Site, wanted: usize) -> TestResult {
+    let mut reached = false;
+    for _poll in 0..POLLS {
+        reached = reached || live_bridges(site).await? == wanted;
+        if !reached {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    if reached {
+        Ok(())
+    } else {
+        Err("the bridge count was not reached".into())
+    }
+}
+
+
+#[tokio::test]
+async fn an_order_that_is_not_a_shell_open_opens_no_bridge() -> TestResult {
+    let site = shell_site().await?;
+    let path = path_of(&site, POOL)?;
+    let pair = core_config::reload::current_config(&runtime_of(&site)?.shell);
+    let issued = platform::shell_open::issue_with_pair(path, pair, open_order(NOW), command_issue::issue::IssueAction::Ping).await;
+    assert!(issued.is_ok());
+    assert_eq!(live_bridges(&site).await?, 0);
+    assert!(wire_subjects(&site).iter().all(|subject| !subject.starts_with("shell.out.")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_published_order_keeps_its_bridge_subscribed_before_the_publish() -> TestResult {
+    let site = shell_site().await?;
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    (issuer.issue)(open_order(NOW)).await?;
+    let subject = format!("shell.out.acme.agent1.{SESSION_ID}");
+    assert!(wire_subjects(&site).contains(&subject), "{:?}", wire_subjects(&site));
+    assert_eq!(live_bridges(&site).await?, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_subscription_is_on_the_server_when_the_order_reaches_it() -> TestResult {
+    let site = shell_site().await?;
+    crate::nats_stub::lock(&site.nats.hub).silent_publish = true;
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    let running = tokio::spawn((issuer.issue)(open_order(NOW)));
+    let mut seen = false;
+    for _poll in 0..POLLS {
+        seen = seen
+            || crate::nats_stub::lock(&site.nats.hub)
+                .requests
+                .iter()
+                .any(|subject| subject.starts_with("orders."));
+        if !seen {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    assert!(seen);
+    assert!(wire_subjects(&site).contains(&format!("shell.out.acme.agent1.{SESSION_ID}")));
+    assert_eq!(running.await?, Err(IssueFailure::Unconfirmed));
+    until_bridges(&site, 0).await
+}
+
+
+#[tokio::test]
+async fn a_refused_order_tears_its_bridge_down_and_frees_the_slot() -> TestResult {
+    crate::terminal_bridge::anchored();
+    let site = shell_site().await?;
+    crate::nats_stub::lock(&site.nats.hub).fail_publish = true;
+    let issuer = shell_issuer(&path_of(&site, POOL)?);
+    assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
+    until_bridges(&site, 0).await?;
+    crate::nats_stub::lock(&site.nats.hub).fail_publish = false;
+    assert!((issuer.issue)(with_session(open_order(NOW), OTHER_SESSION)).await.is_ok());
+    assert_eq!(live_bridges(&site).await?, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cap_hit_publishes_nothing_and_is_a_failed_order_before_any_connection() -> TestResult {
+    crate::terminal_bridge::anchored();
+    let site = shell_site().await?;
+    let limits = platform::terminal_caps::CapLimits {
+        per_subject: 1,
+        per_tenant: EIGHT,
+        global: SIXTY_FOUR,
+    };
+    let runtime = platform::shell_open::ShellOpenRuntime {
+        terminal: platform::terminal_caps::new_table(limits),
+        ..runtime_of(&site)?.clone()
+    };
+    let path = Arc::new(ShellPath {
+        runtime,
+        engine: Arc::clone(&site.engine),
+        permits: Arc::new(Semaphore::new(POOL)),
+    });
+    let issuer = shell_issuer(&path);
+    (issuer.issue)(open_order(NOW)).await?;
+    let connections = crate::nats_stub::lock(&site.nats.hub).connections;
+    let second = with_session(open_order(NOW), OTHER_SESSION);
+    assert_eq!((issuer.issue)(second).await, Err(IssueFailure::Failed));
+    assert_eq!(published(&site).len(), 1);
+    assert_eq!(crate::nats_stub::lock(&site.nats.hub).connections, connections);
+    let duplicate = (issuer.issue)(open_order(NOW)).await;
+    assert_eq!(duplicate, Err(IssueFailure::Failed));
+    assert_eq!(published(&site).len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_subscription_that_cannot_be_confirmed_fails_the_order_and_keeps_no_slot() -> TestResult {
+    let site = shell_site().await?;
+    let runtime = platform::shell_open::ShellOpenRuntime {
+        confirm: |_client, _subject, _limit| {
+            Box::pin(async {
+                Err(platform::terminal_bridge::BridgeError::Cap(
+                    platform::terminal_caps::CapRefusal::GlobalFull,
+                ))
+            })
+        },
+        ..runtime_of(&site)?.clone()
+    };
+    let path = Arc::new(ShellPath {
+        runtime,
+        engine: Arc::clone(&site.engine),
+        permits: Arc::new(Semaphore::new(POOL)),
+    });
+    let issuer = shell_issuer(&path);
+    assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
+    assert_eq!(published(&site).len(), 0);
+    until_bridges(&site, 0).await
 }
