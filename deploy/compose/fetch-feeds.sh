@@ -49,6 +49,21 @@ readonly FLOCK=/usr/bin/flock
 readonly MKDIR=/usr/bin/mkdir
 readonly RMDIR=/usr/bin/rmdir
 readonly TEE=/usr/bin/tee
+readonly UNSHARE=/usr/bin/unshare
+readonly MOUNT=/usr/bin/mount
+readonly FIND=/usr/bin/find
+readonly STAT=/usr/bin/stat
+readonly READLINK=/usr/bin/readlink
+readonly BASH_BIN=/bin/bash
+readonly SANDBOX_MODE=--sandbox-child
+readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm /run/lock)
+readonly SANDBOX_OPTIONAL_TARGETS=(/var/crash /run/screen /run/cloud-init/tmp)
+readonly MQUEUE_TARGET=/dev/mqueue
+readonly SANDBOX_TMPFS_SIZE=64m
+readonly SANDBOX_TMPFS_INODES=4096
+readonly PROBE_FILE=/run/ostyr-fetch-feeds/probe
+readonly PROBE_CAP_BYTES=8192
+readonly PROBE_SECONDS=60
 readonly CGROUP_ROOT=/sys/fs/cgroup
 readonly CGROUP_PARENT="$CGROUP_ROOT/ostyr-fetch-feeds"
 readonly CGROUP_LEAF="$CGROUP_PARENT/run"
@@ -88,6 +103,7 @@ readonly CRC_TOKEN_RE='^crc32c=[A-Za-z0-9+/]{6}==$'
 
 changed=0
 failures=0
+child_accepted_status=0
 
 say() {
     printf 'fetch-feeds: %s\n' "$*"
@@ -153,15 +169,52 @@ require_cgroup2() {
     check_directory "$CGROUP_PARENT" || { complain "$CGROUP_PARENT is not a root-owned directory, not group or other writable"; return 1; }
 }
 
+sandbox_targets() {
+    local target
+    printf '%s\n' "${SANDBOX_TARGETS[@]}"
+    for target in "${SANDBOX_OPTIONAL_TARGETS[@]}"; do
+        if [[ -d "$target" && ! -L "$target" ]]; then
+            printf '%s\n' "$target"
+        fi
+    done
+}
+
+sandbox_mount_type() {
+    "$STAT" -f -c '%T' -- "$1"
+}
+
+sandbox_child() {
+    local target targets
+    shift
+    [[ "${1:-}" == -- ]] || { complain "the sandbox mode needs -- before the command"; return 1; }
+    shift
+    [[ "$("$READLINK" -- /proc/self/ns/mnt)" != "$("$READLINK" -- /proc/1/ns/mnt)" ]] \
+        || { complain "the sandbox mode runs outside a new mount namespace: refusing to run"; return 1; }
+    cd / || { complain "cannot enter the root directory: refusing to run"; return 1; }
+    [[ "$(pwd -P)" == / ]] || { complain "the working directory is not the root directory: refusing to run"; return 1; }
+    mapfile -t targets < <(sandbox_targets)
+    for target in "${targets[@]}"; do
+        "$MOUNT" -n -t tmpfs -o "size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec" tmpfs "$target" \
+            || { complain "cannot mount a private tmpfs over $target: refusing to run"; return 1; }
+    done
+    "$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET" || { complain "cannot mount a private mqueue over $MQUEUE_TARGET: refusing to run"; return 1; }
+    for target in "${targets[@]}"; do
+        [[ "$(sandbox_mount_type "$target")" == tmpfs ]] || { complain "$target is not a private tmpfs after the mount: refusing to run"; return 1; }
+    done
+    [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }
+    exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$@"
+}
+
 cleanup() {
     find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
     if reap_leaf; then
         rm -rf --one-file-system -- "$STAGE_DIR"
     fi
-    rm -f -- "$HEADERS_FILE" "$ERROR_FILE"
+    rm -f -- "$HEADERS_FILE" "$ERROR_FILE" "$PROBE_FILE"
 }
 
 [ "$(id -u)" -eq 0 ] || { complain "run as root"; exit 1; }
+[[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1
 
 check_directory() {
     local kind owner mode
@@ -202,6 +255,24 @@ prepare_lock() {
     check_directory "$LOCK_DIR" || { complain "$LOCK_DIR is not a root-owned directory"; return 1; }
 }
 
+sandbox_preflight() {
+    local listing expected unexpected target targets
+    [[ -x "$UNSHARE" && -x "$MOUNT" && -x "$FIND" ]] \
+        || { complain "$UNSHARE, $MOUNT or $FIND is missing: cannot create a private mount and IPC namespace for uid $FETCH_UID: refusing to run"; return 1; }
+    child_accepted_status=1
+    run_capped "$PROBE_SECONDS" "$DEV_NULL" "$PROBE_FILE" "$PROBE_CAP_BYTES" "$FIND" / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print \
+        || { child_accepted_status=0; complain "cannot create a private mount and IPC namespace for uid $FETCH_UID, or its writable directories could not be listed: refusing to run"; return 1; }
+    child_accepted_status=0
+    listing="$(tr -c '[:print:]\n' '?' <"$PROBE_FILE")" || return 1
+    expected="$(sandbox_targets)"
+    unexpected="$(grep -vxF -f <(printf '%s\n%s\n' "$expected" "$MQUEUE_TARGET") <<<"$listing" | head -n 1)" || true
+    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }
+    mapfile -t targets <<<"$expected"
+    for target in "${targets[@]}" "$MQUEUE_TARGET"; do
+        grep -qxF -- "$target" <<<"$listing" || { complain "the private mount over $target is not seen by uid $FETCH_UID (the sandbox said: $(error_text)): refusing to run"; return 1; }
+    done
+}
+
 prepare_directories() {
     install -d -m 0711 -o "$OWNER_UID" -g "$OWNER_UID" "$STAGE_PARENT" || return 1
     check_directory "$STAGE_PARENT" || { complain "$STAGE_PARENT is not a root-owned directory"; return 1; }
@@ -211,6 +282,7 @@ prepare_directories() {
     reap_leaf || return 1
     rm -rf --one-file-system -- "$STAGE_DIR"
     find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
+    sandbox_preflight || return 1
 }
 
 new_stage() {
@@ -236,8 +308,9 @@ fetch_uid_command() {
         exec {lock_descriptor}>&-
         printf '%s\n' "$BASHPID" >"$CGROUP_LEAF/cgroup.procs" || exit 1
         ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"
-        exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT" -s KILL "$seconds" "$SETSID" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
-            --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
+        cd / || exit 1
+        exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" -- \
+            "$SETSID" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
     )
 }
 
@@ -277,7 +350,7 @@ run_capped() {
     statuses=("${PIPESTATUS[@]}")
     set -e
     stop_watchdog
-    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
+    [[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq "$child_accepted_status" ) && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
     reap_leaf || failed=1
     (( failed == 0 )) || return 1
     size="$(stat -c '%s' -- "$output")" || return 1
