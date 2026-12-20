@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 157] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 163] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -168,6 +168,12 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 157] = [
     ("process.real_user.id", ColumnType::Text),
     ("process.real_group.id", ColumnType::Text),
     ("ostyr.file.decoy", ColumnType::UInt64),
+    ("ostyr.exec_probe.recursion_missed", ColumnType::UInt64),
+    ("ostyr.exec_probe.recursion_unknown", ColumnType::UInt64),
+    ("ostyr.exec_probe.recursion_went_down", ColumnType::UInt64),
+    ("ostyr.exec_probe.container_gone", ColumnType::UInt64),
+    ("ostyr.exec_probe.container_unreadable", ColumnType::UInt64),
+    ("process.executable_cut", ColumnType::UInt8),
 ];
 
 
