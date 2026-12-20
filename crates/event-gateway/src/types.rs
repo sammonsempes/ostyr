@@ -1,4 +1,4 @@
-use crate::model::OrderCursor;
+use crate::model::{OrderCursor, ShellEntry};
 use agent_channel::model::Identity;
 #[cfg(unix)]
 use rustix::io::Errno;
@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 
@@ -31,3 +32,7 @@ pub type OpenAtFn = fn(&OwnedFd, &str) -> Result<OwnedFd, Errno>;
 
 /// The shell sessions the gateway added to its gate, with their start deadline, kept after the agent took them so a replayed order adds nothing.
 pub type SeenSessions = HashMap<(Identity, String), u64>;
+
+
+/// The shell sessions the gateway pumps, by identity and session id, each with its attach mark.
+pub type ShellRegistry = HashMap<(Identity, String), Arc<ShellEntry>>;

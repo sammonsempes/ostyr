@@ -222,6 +222,24 @@ fn a_relayed_open_shell_adds_one_pending_entry_under_the_identity() -> TestResul
 
 
 #[test]
+fn a_session_id_with_a_dot_adds_no_gate_entry_and_is_counted_invalid() -> TestResult {
+    let rig = rig()?;
+    let who = identity("lab", "agent-1");
+    relay(&rig, &who, &shell_order("lab", "agent-1", "s.1")?);
+    assert_eq!(pending(&rig), 0);
+    assert!(!gate_has_pending(&rig.gateway.shell_gate, &who));
+    assert_eq!(
+        counts(&rig),
+        RefusalCounts {
+            shell_gate_invalid: 1,
+            ..RefusalCounts::default()
+        }
+    );
+    Ok(())
+}
+
+
+#[test]
 fn an_order_for_another_agent_or_tenant_adds_nothing_and_is_counted() -> TestResult {
     let rig = rig()?;
     let who = identity("lab", "agent-1");

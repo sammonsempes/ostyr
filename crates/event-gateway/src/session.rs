@@ -181,6 +181,8 @@ pub fn new_gateway_with_cap(settings: Arc<ReloadEngine<GatewaySettings>>, packag
         package_cap,
         shell_gate: new_gate(Box::new(now_seconds)),
         shell_seen: std::sync::Mutex::default(),
+        shell_link: Mutex::default(),
+        shell_registry: std::sync::Mutex::default(),
     }
 }
 

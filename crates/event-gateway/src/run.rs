@@ -9,6 +9,7 @@ use crate::publish::{gateway_sink, spawn_summary};
 use crate::session::new_gateway_with_cap;
 use crate::settings::open_settings_guarded;
 use crate::shell_claim::mounted_shell_claim;
+use crate::shell_stream::mounted_shell;
 use agent_channel::app::{alerting_audit, debounce, keep_signals, reload_context, shared_log_audit};
 #[cfg(unix)]
 use agent_channel::model::PackagesState;
@@ -98,6 +99,7 @@ pub async fn run_gateway(
         packages: mounted_packages(&shared, &guard),
         desktop: Some(mounted_desktop(&shared)),
         shell_claim: Some(mounted_shell_claim(&shared)),
+        shell: Some(mounted_shell(&shared)),
     };
     match ticking {
         Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sources, (ready, tick)).await?),

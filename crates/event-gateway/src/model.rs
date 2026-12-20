@@ -1,14 +1,14 @@
-use crate::types::SeenSessions;
+use crate::types::{SeenSessions, ShellRegistry};
 use agent_channel::model::{Identity, ShellGate};
 use async_nats::jetstream::Context;
-use async_nats::Client;
+use async_nats::{Client, Message};
 use core_config::heartbeat::HeartbeatState;
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -143,6 +143,8 @@ pub struct Gateway {
     pub package_cap: Arc<AtomicUsize>,
     pub shell_gate: Arc<ShellGate>,
     pub shell_seen: std::sync::Mutex<SeenSessions>,
+    pub shell_link: Mutex<ShellLink>,
+    pub shell_registry: std::sync::Mutex<ShellRegistry>,
 }
 
 
@@ -198,6 +200,14 @@ pub struct Refusals {
     pub shell_claim_reply_oversized: AtomicU64,
     pub shell_claim_failed: AtomicU64,
     pub shell_claim_no_gate: AtomicU64,
+    pub shell_sessions: AtomicU64,
+    pub shell_bytes_out: AtomicU64,
+    pub shell_bytes_in: AtomicU64,
+    pub shell_bad_message: AtomicU64,
+    pub shell_nats_failed: AtomicU64,
+    pub shell_slow_consumer: AtomicU64,
+    pub shell_platform_dead: AtomicU64,
+    pub shell_refused: AtomicU64,
     pub shell_warned: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -254,6 +264,14 @@ pub struct RefusalCounts {
     pub shell_claim_reply_oversized: u64,
     pub shell_claim_failed: u64,
     pub shell_claim_no_gate: u64,
+    pub shell_sessions: u64,
+    pub shell_bytes_out: u64,
+    pub shell_bytes_in: u64,
+    pub shell_bad_message: u64,
+    pub shell_nats_failed: u64,
+    pub shell_slow_consumer: u64,
+    pub shell_platform_dead: u64,
+    pub shell_refused: u64,
 }
 
 
@@ -362,4 +380,77 @@ impl Drop for CheckGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
     }
+}
+
+
+/// What the sink of a session waits for: the pump has not finished attaching, it failed, or it is attached on this connection.
+#[derive(Clone)]
+pub enum ShellMark {
+    Pending,
+    Failed,
+    Attached(Client),
+}
+
+
+/// One live shell session of the gateway: its attach mark and the subject its output goes to.
+pub struct ShellEntry {
+    pub mark: watch::Sender<ShellMark>,
+    pub subject_out: String,
+}
+
+
+/// The dedicated NATS connection of the shell sessions, with the settings it was built from; a disconnect bumps `disconnects`.
+pub struct ShellConnection {
+    pub client: Client,
+    pub dropped: Arc<AtomicBool>,
+    pub disconnects: Arc<watch::Sender<u64>>,
+    pub settings: Arc<GatewaySettings>,
+}
+
+
+/// The lazily opened shell connection and the backoff after failed connects.
+#[derive(Default)]
+pub struct ShellLink {
+    pub connection: Option<Arc<ShellConnection>>,
+    pub failures: u32,
+    pub retry_at: Option<Instant>,
+}
+
+
+/// Held by the source stream of one session: dropping it stops the pump task and frees the registry place.
+pub struct ShellPump {
+    pub handle: JoinHandle<()>,
+    pub gateway: Arc<Gateway>,
+    pub key: (Identity, String),
+}
+
+
+impl Drop for ShellPump {
+    fn drop(&mut self) {
+        self.handle.abort();
+        self.gateway
+            .shell_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+
+/// Why the pump of a session stopped; the first three are the gateway's own reasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellStop {
+    BadMessage,
+    NatsFailed,
+    PlatformDead,
+    Detached,
+}
+
+
+/// What the pump of a session waits for: a message of the platform, the dead timer, the end of the subscription or a disconnect.
+pub enum Pulse {
+    Message(Message),
+    Silent,
+    Closed,
+    Disconnected,
 }

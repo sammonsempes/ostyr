@@ -7,11 +7,13 @@ use agent_channel::client::{connect_channel, heartbeat, ready_grpc};
 use agent_channel::error::FetchError;
 use agent_channel::fetch::request_stream;
 use agent_channel::model::{
-    ClientTlsPaths, DesktopState, Identity, PackageRefusal, RelayError, ShellClaimState, Sources, DESKTOP_PATH, FETCH_PATH, SHELL_CLAIM_PATH,
+    ClientTlsPaths, DesktopState, Identity, PackageRefusal, RelayError, ShellClaimState, ShellState, Sources, DESKTOP_PATH, FETCH_PATH,
+    SHELL_CLAIM_PATH, SHELL_PATH,
 };
 use agent_channel::packages::new_packages;
 use agent_channel::proto::{DesktopClaim, DesktopReply, PackageFrame, ShellClaimReply, ShellClaimRequest};
 use agent_channel::server_app::{bind_server, file_sources, mounted_router, run_server, run_server_with_clock, ServerFile};
+use agent_channel::shell_gate::new_gate;
 use agent_channel::tls::client_config;
 use agent_channel::types::{DialFn, PackageStream, SharedClientConfig, SharedDesktop, SharedPackages, SharedShellClaim, ShutdownSignal};
 use axum::body::Body;
@@ -310,6 +312,27 @@ async fn mounted_status(router: axum::Router, path: &str) -> Result<http::Status
 
 
 #[tokio::test]
+async fn the_shell_route_is_mounted_only_when_its_state_is_present() -> TestResult {
+    let _logging = scoped_logging();
+    for with_shell in [false, true] {
+        let state = make_state(patient_settings(), recording_sink(new_stored()), envelope_source(Vec::new()));
+        let shell = with_shell.then(|| {
+            Arc::new(ShellState {
+                gate: new_gate(Box::new(|| 0)),
+                sink: Box::new(|_identity, _session, _event| Box::pin(async { Ok(()) })),
+                source: Box::new(|_identity, _session| Box::pin(stream::empty())),
+            })
+        });
+        let router = mounted_router(state, None, None, None, shell);
+        let status = mounted_status(router, SHELL_PATH).await?;
+        let expected = if with_shell { http::StatusCode::OK } else { http::StatusCode::NOT_FOUND };
+        assert_eq!(status, expected);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn each_optional_route_is_mounted_only_when_its_state_is_present() -> TestResult {
     let _logging = scoped_logging();
     let cases = [
@@ -337,7 +360,7 @@ async fn each_optional_route_is_mounted_only_when_its_state_is_present() -> Test
                 max_concurrent: FETCH_SLOTS,
             })
         });
-        let router = mounted_router(state, packages, desktop, shell_claim);
+        let router = mounted_router(state, packages, desktop, shell_claim, None);
         let fetch = mounted_status(router.clone(), FETCH_PATH).await?;
         let claim = mounted_status(router.clone(), DESKTOP_PATH).await?;
         let shell = mounted_status(router, SHELL_CLAIM_PATH).await?;

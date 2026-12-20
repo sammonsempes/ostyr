@@ -283,6 +283,14 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         shell_claim_reply_oversized: refusals.shell_claim_reply_oversized.load(Ordering::SeqCst),
         shell_claim_failed: refusals.shell_claim_failed.load(Ordering::SeqCst),
         shell_claim_no_gate: refusals.shell_claim_no_gate.load(Ordering::SeqCst),
+        shell_sessions: refusals.shell_sessions.load(Ordering::SeqCst),
+        shell_bytes_out: refusals.shell_bytes_out.load(Ordering::SeqCst),
+        shell_bytes_in: refusals.shell_bytes_in.load(Ordering::SeqCst),
+        shell_bad_message: refusals.shell_bad_message.load(Ordering::SeqCst),
+        shell_nats_failed: refusals.shell_nats_failed.load(Ordering::SeqCst),
+        shell_slow_consumer: refusals.shell_slow_consumer.load(Ordering::SeqCst),
+        shell_platform_dead: refusals.shell_platform_dead.load(Ordering::SeqCst),
+        shell_refused: refusals.shell_refused.load(Ordering::SeqCst),
     }
 }
 

@@ -11,11 +11,12 @@ use crate::revocation::open_revocation_engine;
 use crate::server::serve_with_relay;
 use crate::services::channel_router;
 use crate::settings::{open_settings_engine, settings_of};
+use crate::shell::add_shell_route;
 use crate::shell_claim::add_shell_claim_route;
 use crate::sink::{file_sink, open_event_store};
 use crate::tls::server_config;
 use crate::types::{
-    EventSink, IncomingConnections, NowFn, ReadySender, SharedDesktop, SharedPackages, SharedShellClaim, SharedState, ShutdownSignal,
+    EventSink, IncomingConnections, NowFn, ReadySender, SharedDesktop, SharedPackages, SharedShell, SharedShellClaim, SharedState, ShutdownSignal,
 };
 use axum::Router;
 use core_audit::log::open_file_log;
@@ -149,6 +150,7 @@ pub fn file_sources(file: &ServerFile) -> Result<Sources, AppError> {
         packages: None,
         desktop: None,
         shell_claim: None,
+        shell: None,
     })
 }
 
@@ -167,6 +169,7 @@ pub fn mounted_router(
     packages: Option<SharedPackages>,
     desktop: Option<SharedDesktop>,
     shell_claim: Option<SharedShellClaim>,
+    shell: Option<SharedShell>,
 ) -> Router {
     let base = channel_router(Arc::clone(&state));
     let with_packages = match packages {
@@ -177,9 +180,13 @@ pub fn mounted_router(
         Some(relaying) => add_desktop_route(with_packages, Arc::clone(&state), relaying),
         None => with_packages,
     };
-    match shell_claim {
-        Some(claiming) => add_shell_claim_route(with_desktop, state, claiming),
+    let with_claim = match shell_claim {
+        Some(claiming) => add_shell_claim_route(with_desktop, Arc::clone(&state), claiming),
         None => with_desktop,
+    };
+    match shell {
+        Some(attaching) => add_shell_route(with_claim, state, attaching),
+        None => with_claim,
     }
 }
 
@@ -242,7 +249,7 @@ pub async fn run_server_with_clock(
         Box::pin(TcpListenerStream::new(listener)),
         relay_listener,
         config,
-        mounted_router(Arc::clone(&state), sources.packages, sources.desktop, sources.shell_claim),
+        mounted_router(Arc::clone(&state), sources.packages, sources.desktop, sources.shell_claim, sources.shell),
         state,
         revocations,
         (Box::pin(stop), tick),
