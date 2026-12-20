@@ -36,6 +36,15 @@ pub const FILE_OWN_SKIPPED_NAME: &str = "FILE_OWN_SKIPPED";
 pub const FILE_DECOYS_NAME: &str = "DECOY_INODES";
 
 
+pub const CGROUP_PROGRAM_NAME: &str = "cgroup_mkdir";
+
+
+pub const CGROUP_RING_NAME: &str = "CGROUP_EVENTS";
+
+
+pub const CGROUP_DROPS_NAME: &str = "CGROUP_DROPS";
+
+
 pub const OWN_TGID_GLOBAL: &str = "OWN_TGID";
 
 
@@ -53,6 +62,7 @@ pub enum AttachKind {
 pub enum RecordKind {
     Exec,
     File,
+    Cgroup,
 }
 
 
@@ -99,7 +109,24 @@ pub const FILE_PROBE: ProbeSpec = ProbeSpec {
 };
 
 
-pub const PROBE_TABLE: [ProbeSpec; 2] = [EXEC_PROBE, FILE_PROBE];
+pub const CGROUP_PROBE: ProbeSpec = ProbeSpec {
+    name: "cgroup",
+    kind: RecordKind::Cgroup,
+    program: CGROUP_PROGRAM_NAME,
+    ring: CGROUP_RING_NAME,
+    drops: CGROUP_DROPS_NAME,
+    skipped: None,
+    decoys: None,
+    events: "cgroup creations",
+    attach: AttachKind::TracePoint {
+        category: "cgroup",
+        name: CGROUP_PROGRAM_NAME,
+    },
+};
+
+
+/// Exec first and the cgroup probe last: a drain reads the rings in this order, so an exec record's cgroup is always created before the cgroup ring is read.
+pub const PROBE_TABLE: [ProbeSpec; 3] = [EXEC_PROBE, FILE_PROBE, CGROUP_PROBE];
 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

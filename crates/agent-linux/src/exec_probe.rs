@@ -1,5 +1,6 @@
+use crate::cgroup::CgroupInput;
 use crate::error::SourceError;
-use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::exec_events::{cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, ThreadDelivery};
 use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
 use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
@@ -14,7 +15,7 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
 use ebpf_probes::drain::ProbeDrain;
 use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
-use ebpf_probes::shape::{RecordKind, FILE_PROBE, PROBE_TABLE};
+use ebpf_probes::shape::{RecordKind, CGROUP_PROBE, FILE_PROBE, PROBE_TABLE};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -95,6 +96,12 @@ pub const CAUSE_SPAWN: &str = "Spawn";
 
 
 pub const CAUSE_DEADLINE: &str = "LoadDeadline";
+
+
+pub const ACTION_CGROUP_LOAD: &str = "cgroup_probe.load";
+
+
+pub const ACTION_CGROUP_UNLOAD: &str = "cgroup_probe.unload";
 
 
 pub const ACTION_FILE_STATE: &str = "file_probe.state";
@@ -296,10 +303,25 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                     .get()
                     .iter()
                     .for_each(|report| file_step(&step, &mut thread_state, report, &drains));
+                let mkdir = cgroup_drain(&drains).cloned();
+                let probe_attached = job_attached
+                    .get()
+                    .is_some_and(|report| !report.unavailable.iter().any(|entry| entry.probe == CGROUP_PROBE.name));
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
-                thread_state.state = deliver_or_stop(&sink, std::mem::take(&mut thread_state.state), &drained, &job_stop, &failure_sender);
+                let input = CgroupInput {
+                    report: mkdir.as_ref().map(|found| &found.report),
+                    records: mkdir.as_ref().map_or(&[], |found| found.records.as_slice()),
+                    attached: probe_attached,
+                };
+                thread_state.state = deliver_or_stop_with(
+                    &sink,
+                    std::mem::take(&mut thread_state.state),
+                    (&drained, &input),
+                    &job_stop,
+                    &failure_sender,
+                );
             },
         )
     });
@@ -464,9 +486,29 @@ pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &Prob
 pub fn file_probe_names() -> Vec<&'static str> {
     PROBE_TABLE
         .iter()
-        .filter(|spec| spec.kind == RecordKind::File)
+        .filter(|spec| matches!(spec.kind, RecordKind::File | RecordKind::Cgroup))
         .map(|spec| spec.name)
         .collect()
+}
+
+
+/// The audit action of an optional probe's load: the cgroup probe has its own.
+pub fn load_action(name: &str) -> &'static str {
+    if name == CGROUP_PROBE.name {
+        ACTION_CGROUP_LOAD
+    } else {
+        ACTION_FILE_LOAD
+    }
+}
+
+
+/// The audit action of an optional probe's unload.
+pub fn unload_action(name: &str) -> &'static str {
+    if name == CGROUP_PROBE.name {
+        ACTION_CGROUP_UNLOAD
+    } else {
+        ACTION_FILE_UNLOAD
+    }
 }
 
 
@@ -480,12 +522,15 @@ pub fn audit_file_loads(controller: Controller, attached: &Attached, env: &Probe
                 let key = format!("{RESULT_FAILED}:{reason}");
                 if causes.get(name) != Some(&key) {
                     tracing::warn!(probe = name, reason, "file probe is not running");
-                    record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_FAILED, Some(reason), None));
+                    record(
+                        audit,
+                        named_entry(&env.tenant, name, load_action(name), RESULT_FAILED, Some(reason), None),
+                    );
                 }
                 causes.insert(name.to_owned(), key);
             }
             None => {
-                record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_LOADED, None, None));
+                record(audit, named_entry(&env.tenant, name, load_action(name), RESULT_LOADED, None, None));
                 causes.remove(name);
             }
         }
@@ -516,7 +561,7 @@ pub fn settle_file(
             file_probe_names()
                 .into_iter()
                 .filter(|name| !report.unavailable.iter().any(|entry| entry.probe == *name))
-                .for_each(|name| record(audit, named_entry(&env.tenant, name, ACTION_FILE_UNLOAD, result, None, None)));
+                .for_each(|name| record(audit, named_entry(&env.tenant, name, unload_action(name), result, None, None)));
             current
         }
         None => controller,

@@ -54,7 +54,7 @@ fn file_drain(loaded: &mut Probe) -> Result<FileDrain, Box<dyn Error>> {
             kernel_dropped: drained.report.kernel_dropped,
             own_skipped,
         }),
-        ProbeDrained::Exec(_) => Err("the file entry holds an exec drain".into()),
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => Err("the file entry holds another probe drain".into()),
     }
 }
 

@@ -2,12 +2,15 @@
 //! The production loader: load the exec probe from checked bytes, attach it, drain its ring. Proved by the `ebpf` workflow and the lab only.
 
 use crate::btf::{find_task_offsets, open_btf, read_btf_bytes, require_64_bit, Unsupported, REASON_UNREADABLE, VMLINUX_BTF_PATH};
-use crate::btf_file::{exec_globals, find_exec_filename_offset, find_file_offsets, offset_globals, FileOffsets, EXEC_FILENAME_GLOBAL};
+use crate::btf_file::{
+    cgroup_globals, exec_globals, find_cgroup_offsets, find_exec_filename_offset, find_file_offsets, offset_globals, CgroupOffsets, FileOffsets,
+    EXEC_FILENAME_GLOBAL,
+};
 use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::decoy::{plan_update, DecoyHit};
 use crate::drain::{
     classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, own_skipped, poll_loop, run_steps, sum_per_cpu, unknown_line,
-    unsupported_text, Decoder, Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
+    unsupported_text, Decoder, Drained, UnknownLog, CGROUP_DECODER, EXEC_DECODER, FILE_DECODER, MAX_CGROUP_DRAIN_PER_POLL, MAX_DRAIN_PER_POLL,
 };
 pub use crate::drain::{ProbeDrain, ProbeDrained};
 use crate::error::{
@@ -87,9 +90,16 @@ fn pause_before_retry() {
 }
 
 
-fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffsets, Unsupported>) -> Result<ProbeState, LoadError> {
+fn take_state(
+    ebpf: &mut Ebpf,
+    spec: &ProbeSpec,
+    offsets: (Result<FileOffsets, Unsupported>, Result<CgroupOffsets, Unsupported>),
+) -> Result<ProbeState, LoadError> {
     if spec.kind == RecordKind::File {
-        file_offsets?;
+        offsets.0?;
+    }
+    if spec.kind == RecordKind::Cgroup {
+        offsets.1?;
     }
     load_with_retry(&mut || load_program(ebpf, spec), &mut pause_before_retry)?;
     let ring = ebpf
@@ -208,6 +218,8 @@ pub fn prepare_probes_with(
     let own = u64::from(own_tgid);
     let file_offsets = find_file_offsets(&btf);
     let file_globals = file_offsets.iter().flat_map(offset_globals).collect::<Vec<_>>();
+    let cgroup_offsets = find_cgroup_offsets(&btf);
+    let cgroup_values = cgroup_offsets.iter().flat_map(cgroup_globals).collect::<Vec<_>>();
     let (filename_location, filename_reason) = exec_globals(filename_offset(&btf));
     filename_reason
         .iter()
@@ -220,13 +232,13 @@ pub fn prepare_probes_with(
     filename_location.iter().for_each(|value| {
         loader.override_global(EXEC_FILENAME_GLOBAL, value, true);
     });
-    file_globals.iter().for_each(|(name, value)| {
+    file_globals.iter().chain(&cgroup_values).for_each(|(name, value)| {
         loader.override_global(name, value, true);
     });
     let mut ebpf = loader.load(bytes).map_err(|error| ebpf_error(&error))?;
     let settled = table
         .iter()
-        .map(|spec| settle_probe(spec, take_state(&mut ebpf, spec, file_offsets)))
+        .map(|spec| settle_probe(spec, take_state(&mut ebpf, spec, (file_offsets, cgroup_offsets))))
         .collect::<Result<Vec<_>, _>>()?;
     let (states, unavailable) = split_settled(settled);
     unavailable.iter().for_each(report_unavailable);
@@ -379,6 +391,7 @@ fn drain_state(state: &mut ProbeState, max_records: usize) -> ProbeDrained {
     match state.spec.kind {
         RecordKind::Exec => ProbeDrained::Exec(drain_ring(state, max_records, &EXEC_DECODER)),
         RecordKind::File => ProbeDrained::File(drain_ring(state, max_records, &FILE_DECODER)),
+        RecordKind::Cgroup => ProbeDrained::Cgroup(drain_ring(state, MAX_CGROUP_DRAIN_PER_POLL, &CGROUP_DECODER)),
     }
 }
 

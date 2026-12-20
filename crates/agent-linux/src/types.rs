@@ -150,6 +150,11 @@ pub type OffsetFn = fn() -> i128;
 pub type MonotonicFn = fn() -> u64;
 
 
+/// Monotonic nanoseconds, given the cgroup root so a test double can keep its clock in the tree it owns.
+#[cfg(target_os = "linux")]
+pub type NanosFn = fn(&std::path::Path) -> u64;
+
+
 /// Starts the probe thread (production: `exec_probe::spawn_thread`); a test double injects a refusal.
 #[cfg(target_os = "linux")]
 pub type SpawnFn = fn(ProbeJob) -> std::io::Result<JoinHandle<ProbeResult>>;
