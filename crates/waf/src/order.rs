@@ -2,7 +2,7 @@ use crate::caddy::CaddyRoute;
 use crate::error::WafError;
 use crate::limits::{CATCH_ALL_UPSTREAMS, MAX_LISTEN_PORTS, ROUTE_INDENT_BYTES, ROUTE_SEPARATOR_BYTES, SUBJECT_BYTES};
 use crate::model::{Budget, Refusal, Route, Tls};
-use crate::render::{caddy_config, caddy_route, ports_config};
+use crate::render::{caddy_config, caddy_route, exchange_route, ports_config};
 use crate::types::OwnerKey;
 use crate::validate::{prefix_key, SHADOWED};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,9 +106,32 @@ pub fn server_extras(placed: &[(usize, Route)], (tls, crowdsec): (Option<&Tls>, 
 }
 
 
-/// The upstream handlers a route adds: each Caddy route runs one health checker per backend.
+/// The upstream handlers a route adds: each Caddy route runs one health checker per backend, and one more for the auth service when protected.
 pub fn route_upstreams(route: &Route) -> usize {
-    route_keys(route).len() * route.backends.len()
+    route_keys(route).len() * (route.backends.len() + usize::from(route.auth.is_some()))
+}
+
+
+/// The bytes and upstreams each placed route adds through the exchange route of its server: all of it for the first protected route of a server, the new hosts after.
+pub fn exchange_extras(placed: &[(usize, Route)], crowdsec: bool) -> Result<Vec<(usize, usize)>, WafError> {
+    let mut hosts: BTreeMap<Option<u16>, BTreeSet<String>> = BTreeMap::new();
+    placed
+        .iter()
+        .map(|(_, route)| match route.auth.as_deref() {
+            None => Ok((0, 0)),
+            Some(auth) => {
+                let known = hosts.entry(route.listen_port).or_default();
+                let before = if known.is_empty() {
+                    None
+                } else {
+                    Some(caddy_route_bytes(&exchange_route(known, auth, crowdsec))?)
+                };
+                known.extend(route.hosts.iter().cloned());
+                let after = caddy_route_bytes(&exchange_route(known, auth, crowdsec))?;
+                Ok((after - before.unwrap_or(0), usize::from(before.is_none())))
+            }
+        })
+        .collect()
 }
 
 
@@ -167,12 +190,11 @@ pub fn cap_rendered(
     let mut refused = Vec::new();
     let sizes = route_sizes(&placed, (tls, crowdsec))?;
     let extras = server_extras(&placed, (tls, crowdsec))?;
-    placed
-        .into_iter()
-        .zip(sizes.into_iter().zip(extras))
-        .for_each(|((index, route), (size, extra))| {
-            upstreams += route_upstreams(&route);
-            bytes += size + extra;
+    let exchanges = exchange_extras(&placed, crowdsec)?;
+    placed.into_iter().zip(sizes.into_iter().zip(extras.into_iter().zip(exchanges))).for_each(
+        |((index, route), (size, (extra, (exchange_bytes, exchange_upstreams))))| {
+            upstreams += route_upstreams(&route) + exchange_upstreams;
+            bytes += size + extra + exchange_bytes;
             stopped = stopped.or_else(|| overflow(upstreams, bytes, budget));
             match stopped {
                 Some(reason) => refused.push(Refusal {
@@ -182,6 +204,7 @@ pub fn cap_rendered(
                 }),
                 None => kept.push(route),
             }
-        });
+        },
+    );
     Ok((kept, refused))
 }

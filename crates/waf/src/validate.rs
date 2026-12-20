@@ -1,14 +1,16 @@
 use crate::limits::{
-    ADMIN_PORT, APPSEC_PORT, CROWDSEC_ADDRESS, CROWDSEC_NAME, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, HTTP_PORT, LAPI_PORT,
-    LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS,
-    MIN_INTERVAL_SECONDS, TLS_PORT,
+    ADMIN_PORT, APPSEC_PORT, BAD_FORWARD_AUTH, CROWDSEC_ADDRESS, CROWDSEC_NAME, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH,
+    FORWARD_AUTH_KEY, HOSTS_KEY, HTTP_PORT, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES,
+    MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, NO_FORWARD_AUTH_SECTION, RESERVED_EXCHANGE_PATH, SSO_EXCHANGE_PATH, TLS_PORT,
+    UNPROTECTED_HOST,
 };
-use crate::model::{RawHealth, RawRoute, Route};
+use crate::model::{ForwardAuth, RawForwardAuth, RawHealth, RawRoute, RawUpstreamTls, Route};
 use crate::tls::check_upstream_tls_in;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::Arc;
 
 
 pub const MALFORMED: &str = "malformed route";
@@ -175,13 +177,17 @@ pub fn check_secure_port(route: Route, secured: bool) -> Result<Route, &'static 
 }
 
 
+/// True when the `host:port` text reaches the local machine on a port some route listens on.
+pub fn loops_to_listener(backend: &str, listeners: &BTreeSet<u16>) -> bool {
+    backend
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| is_local(host) && port.parse::<u16>().is_ok_and(|number| listeners.contains(&number)))
+}
+
+
 /// A local backend on a port some route listens on would loop through the entry point.
 pub fn check_listener_loop(route: Route, listeners: &BTreeSet<u16>) -> Result<Route, &'static str> {
-    let looping = route.backends.iter().any(|backend| {
-        backend
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| is_local(host) && port.parse::<u16>().is_ok_and(|number| listeners.contains(&number)))
-    });
+    let looping = route.backends.iter().any(|backend| loops_to_listener(backend, listeners));
     if looping {
         Err(BAD_BACKEND)
     } else {
@@ -273,6 +279,62 @@ pub fn convert_route_in(value: Value, directory: Option<&Path>) -> Result<Route,
             interval_seconds,
             listen_port,
             upstream_tls,
+            protected: raw.forward_auth,
+            auth: None,
         })
+    }
+}
+
+
+/// The `forward_auth:` section: a valid backend and a pinned TLS (CA file beside the routes file, a host name); one fixed text for every failure.
+pub fn check_forward_auth_in(raw: RawForwardAuth, directory: Option<&Path>) -> Result<ForwardAuth, &'static str> {
+    let backend = check_backend(&raw.backend).map_err(|_| BAD_FORWARD_AUTH)?;
+    let section = RawUpstreamTls {
+        ca_file: raw.ca_file,
+        server_name: raw.server_name,
+    };
+    let tls = check_upstream_tls_in(section, directory).map_err(|_| BAD_FORWARD_AUTH)?;
+    Ok(ForwardAuth { backend, tls })
+}
+
+
+/// The auth service on the local machine at a port some route listens on would loop through the entry point.
+pub fn check_auth_loop(auth: &ForwardAuth, listeners: &BTreeSet<u16>) -> Result<(), &'static str> {
+    if loops_to_listener(&auth.backend, listeners) {
+        Err(BAD_FORWARD_AUTH)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The hosts of every route value that declares `forward_auth: true`, whatever else refuses that route later and on any port.
+pub fn protected_hosts(values: &[Value]) -> BTreeSet<String> {
+    values
+        .iter()
+        .filter(|value| value.get(FORWARD_AUTH_KEY) == Some(&Value::Bool(true)))
+        .filter_map(|value| value.get(HOSTS_KEY).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|host| check_host(host).ok())
+        .collect()
+}
+
+
+/// A protected route needs the section and never the reserved exchange path; an unprotected route may not name a protected host.
+pub fn check_protection(route: Route, auth: Option<&Arc<ForwardAuth>>, protected: &BTreeSet<String>) -> Result<Route, &'static str> {
+    let reserved = route.prefixes.iter().any(|prefix| prefix_key(prefix) == SSO_EXCHANGE_PATH);
+    if route.protected && reserved {
+        Err(RESERVED_EXCHANGE_PATH)
+    } else if route.protected {
+        auth.map(|service| Route {
+            auth: Some(Arc::clone(service)),
+            ..route
+        })
+        .ok_or(NO_FORWARD_AUTH_SECTION)
+    } else if route.hosts.iter().any(|host| protected.contains(host)) {
+        Err(UNPROTECTED_HOST)
+    } else {
+        Ok(route)
     }
 }

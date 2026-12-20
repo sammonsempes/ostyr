@@ -1,0 +1,608 @@
+{
+  "logging": {
+    "logs": {
+      "default": {
+        "exclude": [
+          "http.log.access.ostyr"
+        ],
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request>headers": {
+              "filter": "delete"
+            },
+            "request>uri": {
+              "filter": "regexp",
+              "regexp": "\\?.*",
+              "value": ""
+            },
+            "resp_headers": {
+              "filter": "delete"
+            }
+          }
+        }
+      },
+      "ostyr_access": {
+        "writer": {
+          "output": "file",
+          "filename": "/var/log/caddy/access.log",
+          "roll_size_mb": 8,
+          "roll_keep": 1,
+          "roll_keep_days": 1,
+          "roll_gzip": false,
+          "mode": "0640"
+        },
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request>headers": {
+              "filter": "delete"
+            },
+            "request>uri": {
+              "filter": "regexp",
+              "regexp": "\\?.*",
+              "value": ""
+            },
+            "resp_headers": {
+              "filter": "delete"
+            }
+          }
+        },
+        "level": "INFO",
+        "include": [
+          "http.log.access.ostyr"
+        ]
+      }
+    }
+  },
+  "apps": {
+    "crowdsec": {
+      "api_url": "http://172.29.75.11:8081",
+      "api_key": "{file./etc/ostyr-waf/crowdsec/bouncer.key}",
+      "appsec_url": "http://172.29.75.11:7422",
+      "enable_hard_fails": false,
+      "appsec_fail_open": false,
+      "appsec_max_body_bytes": 16384,
+      "appsec_timeout": "2s"
+    },
+    "http": {
+      "servers": {
+        "main": {
+          "listen": [
+            ":443"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "logs": {
+            "default_logger_name": "ostyr"
+          },
+          "automatic_https": {
+            "disable_redirects": true
+          },
+          "tls_connection_policies": [
+            {
+              "protocol_min": "tls1.2"
+            }
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "header": {
+                    "X-Ostyr-Proxied": [
+                      "1"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 508
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "app.example.test"
+                  ],
+                  "path": [
+                    "/.ostyr/sso/exchange"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "crowdsec"
+                },
+                {
+                  "handler": "appsec"
+                },
+                {
+                  "handler": "map",
+                  "source": "{http.request.remote.host}",
+                  "destinations": [
+                    "{ostyr_forwarded}"
+                  ],
+                  "mappings": [
+                    {
+                      "input_regexp": "^(.*:.*)$",
+                      "outputs": [
+                        "for=\"[${1}]\""
+                      ]
+                    }
+                  ],
+                  "defaults": [
+                    "for={http.request.remote.host}"
+                  ]
+                },
+                {
+                  "handler": "headers",
+                  "request": {
+                    "delete": [
+                      "Remote-User",
+                      "Remote-Groups",
+                      "Remote_User",
+                      "Remote_Groups",
+                      "X-Forwarded-Method",
+                      "X-Forwarded-Uri",
+                      "X-Original-URL",
+                      "X-Rewrite-URL"
+                    ]
+                  }
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9443"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/health",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "{ostyr_forwarded}"
+                        ],
+                        "X-Forwarded-Host": [
+                          "{http.request.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    }
+                  },
+                  "rewrite": {
+                    "uri": "/.ostyr/sso/exchange?{http.request.uri.query}"
+                  },
+                  "transport": {
+                    "protocol": "http",
+                    "tls": {
+                      "root_ca_pool": [
+                        "MIIBoDCCAUegAwIBAgIUKkONZu2y0YBygq2lIKb3qVTjdSswCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSb3N0eXIgYXV0aCB0ZXN0IENBMCAXDTI2MTIyMDEwNTY0OVoYDzIxMjYxMTI2MTA1NjQ5WjAdMRswGQYDVQQDDBJvc3R5ciBhdXRoIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASdY3aH90iO7kaMfHXj9H8hLT81leXk632WQEFHjtBGR3rOfU0BCiqPlNEgKJkGEKV81tibDos7rJeYAQzNu2igo2MwYTAdBgNVHQ4EFgQUmVzAe8RJw02bf8NzliwfXIfO5uMwHwYDVR0jBBgwFoAUmVzAe8RJw02bf8NzliwfXIfO5uMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgK3SvTdf2OpGAmpSV5Q2MN2uPxS8nvKX0zEAoDa3fCVYCIBOh1dYcJc0R40nyMJdhaAxh0iyjiCymK5gA9i28R2ew"
+                      ],
+                      "server_name": "auth.internal"
+                    },
+                    "dial_timeout": "3s",
+                    "response_header_timeout": "5s"
+                  }
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "app.example.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "crowdsec"
+                },
+                {
+                  "handler": "appsec"
+                },
+                {
+                  "handler": "map",
+                  "source": "{http.request.remote.host}",
+                  "destinations": [
+                    "{ostyr_forwarded}"
+                  ],
+                  "mappings": [
+                    {
+                      "input_regexp": "^(.*:.*)$",
+                      "outputs": [
+                        "for=\"[${1}]\""
+                      ]
+                    }
+                  ],
+                  "defaults": [
+                    "for={http.request.remote.host}"
+                  ]
+                },
+                {
+                  "handler": "headers",
+                  "request": {
+                    "delete": [
+                      "Remote-User",
+                      "Remote-Groups",
+                      "Remote_User",
+                      "Remote_Groups",
+                      "X-Forwarded-Method",
+                      "X-Forwarded-Uri",
+                      "X-Original-URL",
+                      "X-Rewrite-URL"
+                    ]
+                  }
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9443"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/health",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "{ostyr_forwarded}"
+                        ],
+                        "X-Forwarded-Host": [
+                          "{http.request.host}"
+                        ],
+                        "X-Forwarded-Method": [
+                          "{http.request.method}"
+                        ],
+                        "X-Forwarded-Uri": [
+                          "{http.request.uri}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    }
+                  },
+                  "rewrite": {
+                    "method": "GET",
+                    "uri": "/verify"
+                  },
+                  "handle_response": [
+                    {
+                      "match": {
+                        "status_code": [
+                          2
+                        ],
+                        "headers": {
+                          "Remote-User": [
+                            "*"
+                          ]
+                        }
+                      },
+                      "routes": [
+                        {
+                          "handle": [
+                            {
+                              "handler": "vars"
+                            }
+                          ]
+                        },
+                        {
+                          "handle": [
+                            {
+                              "handler": "headers",
+                              "request": {
+                                "delete": [
+                                  "Remote-Groups"
+                                ]
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "match": [
+                            {
+                              "not": [
+                                {
+                                  "vars": {
+                                    "{http.reverse_proxy.header.Remote-Groups}": [
+                                      ""
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          ],
+                          "handle": [
+                            {
+                              "handler": "headers",
+                              "request": {
+                                "set": {
+                                  "Remote-Groups": [
+                                    "{http.reverse_proxy.header.Remote-Groups}"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "handle": [
+                            {
+                              "handler": "headers",
+                              "request": {
+                                "delete": [
+                                  "Remote-User"
+                                ]
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "match": [
+                            {
+                              "not": [
+                                {
+                                  "vars": {
+                                    "{http.reverse_proxy.header.Remote-User}": [
+                                      ""
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          ],
+                          "handle": [
+                            {
+                              "handler": "headers",
+                              "request": {
+                                "set": {
+                                  "Remote-User": [
+                                    "{http.reverse_proxy.header.Remote-User}"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "transport": {
+                    "protocol": "http",
+                    "tls": {
+                      "root_ca_pool": [
+                        "MIIBoDCCAUegAwIBAgIUKkONZu2y0YBygq2lIKb3qVTjdSswCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSb3N0eXIgYXV0aCB0ZXN0IENBMCAXDTI2MTIyMDEwNTY0OVoYDzIxMjYxMTI2MTA1NjQ5WjAdMRswGQYDVQQDDBJvc3R5ciBhdXRoIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASdY3aH90iO7kaMfHXj9H8hLT81leXk632WQEFHjtBGR3rOfU0BCiqPlNEgKJkGEKV81tibDos7rJeYAQzNu2igo2MwYTAdBgNVHQ4EFgQUmVzAe8RJw02bf8NzliwfXIfO5uMwHwYDVR0jBBgwFoAUmVzAe8RJw02bf8NzliwfXIfO5uMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgK3SvTdf2OpGAmpSV5Q2MN2uPxS8nvKX0zEAoDa3fCVYCIBOh1dYcJc0R40nyMJdhaAxh0iyjiCymK5gA9i28R2ew"
+                      ],
+                      "server_name": "auth.internal"
+                    },
+                    "dial_timeout": "3s",
+                    "response_header_timeout": "5s"
+                  }
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9002"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ],
+                      "replace": {
+                        "Cookie": [
+                          {
+                            "search_regexp": "(^|;)[ \\t]*__Host-ostyr-sso[ \\t]*=[^;]*",
+                            "replace": ""
+                          }
+                        ]
+                      }
+                    },
+                    "response": {
+                      "set": {
+                        "Strict-Transport-Security": [
+                          "max-age=31536000"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "open.example.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "crowdsec"
+                },
+                {
+                  "handler": "appsec"
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "127.0.0.1:9004"
+                    }
+                  ],
+                  "health_checks": {
+                    "active": {
+                      "uri": "/",
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
+                    }
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
+                        "X-Ostyr-Proxied": [
+                          "1"
+                        ]
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
+                    },
+                    "response": {
+                      "set": {
+                        "Strict-Transport-Security": [
+                          "max-age=31536000"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ]
+            }
+          ]
+        },
+        "redirect80": {
+          "listen": [
+            ":80"
+          ],
+          "protocols": [
+            "h1"
+          ],
+          "read_header_timeout": "10s",
+          "read_timeout": "30s",
+          "write_timeout": "120s",
+          "idle_timeout": "30s",
+          "max_header_bytes": 65536,
+          "logs": {
+            "default_logger_name": "ostyr"
+          },
+          "automatic_https": {
+            "disable": true
+          },
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 308,
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "tls": {
+      "automation": {
+        "policies": [
+          {
+            "subjects": [
+              "app.example.test",
+              "open.example.test"
+            ],
+            "issuers": [
+              {
+                "module": "internal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "pki": {
+      "certificate_authorities": {
+        "local": {
+          "install_trust": false
+        }
+      }
+    }
+  }
+}

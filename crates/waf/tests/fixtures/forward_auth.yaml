@@ -1,0 +1,18 @@
+forward_auth:
+  backend: "127.0.0.1:9443"
+  ca_file: "@AUTH_CA@"
+  server_name: auth.internal
+routes:
+  - hosts: [App.Example.Test]
+    paths: [/api/]
+    backends: ["127.0.0.1:9001"]
+    forward_auth: true
+  - hosts: [app.example.test]
+    backends: ["127.0.0.1:9002", "127.0.0.1:9003"]
+    forward_auth: true
+  - hosts: [open.example.test]
+    backends: ["127.0.0.1:9004"]
+  - hosts: [other.example.test]
+    listen_port: 9090
+    backends: ["127.0.0.1:9005"]
+    forward_auth: true

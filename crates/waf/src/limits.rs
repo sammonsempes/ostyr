@@ -576,3 +576,129 @@ pub const REQUEST_URI_FIELD: &str = "request>uri";
 
 /// Matches the query string, from the first `?` to the end.
 pub const QUERY_PATTERN: &str = "\\?.*";
+
+
+/// The verify path of `ostyr-forward-auth` (its `VERIFY_PATH`): a const, never a setting.
+pub const VERIFY_PATH: &str = "/verify";
+
+
+/// The path core-api serves outside its limiter, which the auth backend's active health check asks.
+pub const AUTH_HEALTH_PATH: &str = "/health";
+
+
+/// Seconds between two health checks of the auth backend, and the Caddy duration text of the same.
+pub const AUTH_HEALTH_SECONDS: u64 = 10;
+
+
+pub const AUTH_HEALTH_INTERVAL: &str = "10s";
+
+
+/// Caddy `dial_timeout` of the auth transport: below `READ_TIMEOUT`.
+pub const AUTH_DIAL_TIMEOUT: &str = "3s";
+
+
+/// Caddy `response_header_timeout` of the auth transport: below `READ_TIMEOUT`.
+pub const AUTH_RESPONSE_TIMEOUT: &str = "5s";
+
+
+/// The path reserved on every protected host for the code exchange of the single sign-on (imported by `ostyr-forward-auth`).
+pub const SSO_EXCHANGE_PATH: &str = "/.ostyr/sso/exchange";
+
+
+/// The request header fields a client could use to impersonate the auth decision or to make the upstream serve another path.
+pub const SPOOFED_HEADERS: [&str; 8] = [
+    "Remote-User",
+    "Remote-Groups",
+    "Remote_User",
+    "Remote_Groups",
+    "X-Forwarded-Method",
+    "X-Forwarded-Uri",
+    "X-Original-URL",
+    "X-Rewrite-URL",
+];
+
+
+pub const REMOTE_USER_HEADER: &str = "Remote-User";
+
+
+pub const REMOTE_GROUPS_HEADER: &str = "Remote-Groups";
+
+
+pub const FORWARDED_METHOD_HEADER: &str = "X-Forwarded-Method";
+
+
+pub const FORWARDED_URI_HEADER: &str = "X-Forwarded-Uri";
+
+
+pub const FORWARDED_HOST_HEADER: &str = "X-Forwarded-Host";
+
+
+/// The host without a port, as the auth service decides on it.
+pub const FORWARDED_HOST_VALUE: &str = "{http.request.host}";
+
+
+pub const COOKIE_HEADER: &str = "Cookie";
+
+
+/// Removes every `__Host-ostyr-sso` pair as `ostyr-forward-auth` counts it (a space before `=` included) and keeps the other cookies.
+pub const SSO_COOKIE_PATTERN: &str = "(^|;)[ \\t]*__Host-ostyr-sso[ \\t]*=[^;]*";
+
+
+pub const HEADERS_HANDLER: &str = "headers";
+
+
+pub const MAP_HANDLER: &str = "map";
+
+
+/// The client address as Caddy knows it: the bare TCP peer.
+pub const PEER_PLACEHOLDER: &str = "{http.request.remote.host}";
+
+
+/// The placeholder the `map` handler fills with the `Forwarded` value of the auth call.
+pub const AUTH_FORWARDED_PLACEHOLDER: &str = "{ostyr_forwarded}";
+
+
+/// An address holding a colon is IPv6.
+pub const IPV6_PATTERN: &str = "^(.*:.*)$";
+
+
+/// The IPv6 form core-api accepts: quoted and bracketed.
+pub const IPV6_FORWARDED: &str = "for=\"[${1}]\"";
+
+
+pub const AUTH_REWRITE_METHOD: &str = "GET";
+
+
+/// The 2xx status class of the `handle_response` matcher.
+pub const STATUS_CLASS_SUCCESS: u16 = 2;
+
+
+/// A header field that must be present with any value.
+pub const ANY_VALUE: &str = "*";
+
+
+pub const REMOTE_USER_PLACEHOLDER: &str = "{http.reverse_proxy.header.Remote-User}";
+
+
+pub const REMOTE_GROUPS_PLACEHOLDER: &str = "{http.reverse_proxy.header.Remote-Groups}";
+
+
+pub const VARS_HANDLER: &str = "vars";
+
+
+pub const UNPROTECTED_HOST: &str = "unprotected route on a protected host";
+
+
+pub const NO_FORWARD_AUTH_SECTION: &str = "forward_auth route without a forward_auth section";
+
+
+pub const RESERVED_EXCHANGE_PATH: &str = "path reserved for the single sign-on exchange";
+
+
+pub const BAD_FORWARD_AUTH: &str = "invalid forward_auth";
+
+
+pub const FORWARD_AUTH_KEY: &str = "forward_auth";
+
+
+pub const HOSTS_KEY: &str = "hosts";

@@ -249,6 +249,102 @@ pub enum Handle {
     Guard(GuardHandler),
     Proxy(Box<Handler>),
     Answer(StaticResponse),
+    Edit(HeadersHandler),
+    Resolve(MapHandler),
+    Auth(Box<AuthHandler>),
+}
+
+
+/// A standalone `headers` handler: it edits the request before the next handler runs.
+#[derive(Debug, Serialize)]
+pub struct HeadersHandler {
+    pub handler: &'static str,
+    pub request: RequestHeaders,
+}
+
+
+/// Caddy's `map` handler: sets one placeholder from the first matching regexp, else from the default.
+#[derive(Debug, Serialize)]
+pub struct MapHandler {
+    pub handler: &'static str,
+    pub source: &'static str,
+    pub destinations: Vec<&'static str>,
+    pub mappings: Vec<Mapping>,
+    pub defaults: Vec<&'static str>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct Mapping {
+    pub input_regexp: &'static str,
+    pub outputs: Vec<&'static str>,
+}
+
+
+/// The `reverse_proxy` to the forward-auth service: rewritten, TLS pinned, and its 2xx replies decide whether the request goes on.
+#[derive(Debug, Serialize)]
+pub struct AuthHandler {
+    pub handler: &'static str,
+    pub upstreams: Vec<Upstream>,
+    pub health_checks: HealthChecks,
+    pub headers: Headers,
+    pub rewrite: Rewrite,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handle_response: Vec<ResponseHandler>,
+    pub transport: Transport,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct Rewrite {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<&'static str>,
+    pub uri: String,
+}
+
+
+/// What to do with the auth reply when it matches: run the routes, then the request goes on.
+#[derive(Debug, Serialize)]
+pub struct ResponseHandler {
+    #[serde(rename = "match")]
+    pub matcher: ResponseMatch,
+    pub routes: Vec<ResponseRoute>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct ResponseMatch {
+    pub status_code: Vec<u16>,
+    pub headers: BTreeMap<String, Vec<String>>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct ResponseRoute {
+    #[serde(rename = "match", skip_serializing_if = "Vec::is_empty")]
+    pub matchers: Vec<NotEmpty>,
+    pub handle: Vec<ResponseStep>,
+}
+
+
+/// A matcher that holds when the placeholder is not empty.
+#[derive(Debug, Serialize)]
+pub struct NotEmpty {
+    pub not: Vec<VarsMatcher>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct VarsMatcher {
+    pub vars: BTreeMap<String, Vec<String>>,
+}
+
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ResponseStep {
+    Vars(GuardHandler),
+    Edit(HeadersHandler),
 }
 
 
@@ -294,6 +390,10 @@ pub struct Handler {
 pub struct Transport {
     pub protocol: &'static str,
     pub tls: TransportTls,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dial_timeout: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_header_timeout: Option<&'static str>,
 }
 
 
@@ -314,9 +414,20 @@ pub struct Headers {
 
 #[derive(Debug, Serialize)]
 pub struct RequestHeaders {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub set: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delete: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub replace: BTreeMap<String, Vec<Replacement>>,
+}
+
+
+/// A regexp replacement applied to each value of a header field.
+#[derive(Debug, Serialize)]
+pub struct Replacement {
+    pub search_regexp: &'static str,
+    pub replace: &'static str,
 }
 
 

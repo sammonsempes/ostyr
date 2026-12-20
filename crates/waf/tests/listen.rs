@@ -147,6 +147,8 @@ fn route_with_port(port: Option<u16>) -> Route {
         interval_seconds: INTERVAL,
         listen_port: port,
         upstream_tls: None,
+        protected: false,
+        auth: None,
     }
 }
 
