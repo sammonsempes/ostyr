@@ -1,4 +1,6 @@
+use crate::channel::{check_discord_target, DISCORD_HOST};
 use crate::error::{transport_kind, TransportError};
+use crate::limits::{DISCORD_ID_LEN, DISCORD_TOKEN_LEN};
 use crate::load::read_file_limited;
 use crate::model::{Channel, ChannelKind, Message};
 use crate::secret::read_secret;
@@ -10,6 +12,7 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use ureq::config::Config;
+use ureq::http::StatusCode;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::Agent;
 use url::Url;
@@ -20,6 +23,10 @@ pub const FORBIDDEN_CHARS: [char; 4] = ['\u{2028}', '\u{2029}', '\u{0085}', '\0'
 
 
 pub const JSON_TYPE: &str = "application/json";
+
+
+/// Message flag SUPPRESS_EMBEDS (1 << 2): a URL in a label is never unfurled, so Discord never fetches it.
+pub const DISCORD_SUPPRESS_EMBEDS: u64 = 4;
 
 
 pub const TEXT_TYPE: &str = "text/plain; charset=utf-8";
@@ -71,6 +78,11 @@ pub fn payload(kind: ChannelKind, message: &Message) -> Result<Payload, Transpor
             body: json!({ "text": text }).to_string(),
             headers: Vec::new(),
         }),
+        ChannelKind::Discord => Ok(Payload {
+            content_type: JSON_TYPE,
+            body: json!({ "content": text, "allowed_mentions": { "parse": [] }, "flags": DISCORD_SUPPRESS_EMBEDS }).to_string(),
+            headers: Vec::new(),
+        }),
         ChannelKind::Sms => Ok(Payload {
             content_type: JSON_TYPE,
             body: json!({ "message": text }).to_string(),
@@ -110,8 +122,11 @@ pub fn post(agent: &Agent, url: &Url, payload: &Payload) -> Result<(), Transport
         .fold(request, |pending, (name, value)| pending.header(*name, value.as_str()))
         .send(payload.body.as_str())
         .map_err(|error| TransportError::Request(transport_kind(&error)))?;
-    if response.status().is_success() {
+    let status = response.status();
+    if status.is_success() {
         Ok(())
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        Err(TransportError::RateLimited)
     } else {
         Err(TransportError::Status)
     }
@@ -129,6 +144,49 @@ pub fn send_one(settings: &TransportSettings, channel: &Channel, message: &Messa
 
 /// Every kind but smtp: a POST to the channel's https URL.
 pub fn send_https(settings: &TransportSettings, channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    match channel.kind {
+        ChannelKind::Discord => send_discord(settings, channel, message, DISCORD_HOST, None),
+        _ => send_bearer(settings, channel, message),
+    }
+}
+
+
+/// `<id>/<token>`: digits then `[A-Za-z0-9_-]`, one `/`, both bounded; nothing that can move the path or add a query.
+pub fn discord_secret_parts(secret: &str) -> Option<(&str, &str)> {
+    let within = |text: &str, max: usize, accepted: fn(char) -> bool| !text.is_empty() && text.len() <= max && text.chars().all(accepted);
+    secret.split_once('/').filter(|(id, token)| {
+        within(id, DISCORD_ID_LEN, |character| character.is_ascii_digit())
+            && within(token, DISCORD_TOKEN_LEN, |character| {
+                character.is_ascii_alphanumeric() || character == '_' || character == '-'
+            })
+    })
+}
+
+
+/// The posted URL is the validated base with the id and the token pushed as two path segments (never `Url::join`), and its path is checked.
+pub fn discord_post_url(base: &Url, secret: &str) -> Result<Url, TransportError> {
+    let (id, token) = discord_secret_parts(secret).ok_or(TransportError::SecretFormat)?;
+    let mut url = base.clone();
+    url.path_segments_mut().map_err(|()| TransportError::Target)?.push(id).push(token);
+    let expected = format!("{}/{id}/{token}", base.path());
+    Some(url).filter(|joined| joined.path() == expected).ok_or(TransportError::Target)
+}
+
+
+/// Discord: the target is the fixed prefix, the secret file holds `<id>/<token>` and goes in the path, never in a header.
+pub fn send_discord(settings: &TransportSettings, channel: &Channel, message: &Message, host: &str, port: Option<u16>) -> Result<(), TransportError> {
+    check_text(message)?;
+    let base = https_url(channel)?;
+    check_discord_target(&base, host, port).then_some(()).ok_or(TransportError::Target)?;
+    let file = channel.secret_file.as_deref().ok_or(TransportError::SecretFormat)?;
+    let secret = read_secret(settings, &channel.tenant, file)?;
+    let url = discord_post_url(&base, secret.as_str())?;
+    post(&build_agent(settings)?, &url, &payload(channel.kind, message)?)
+}
+
+
+/// Every other https kind: a POST with the secret, when there is one, as the bearer token.
+pub fn send_bearer(settings: &TransportSettings, channel: &Channel, message: &Message) -> Result<(), TransportError> {
     check_text(message)?;
     let url = https_url(channel)?;
     let mut prepared = payload(channel.kind, message)?;

@@ -20,7 +20,7 @@ use oncall::notify::notify;
 use oncall::secret::open_last_component;
 use oncall::secret::{read_secret, secret_text};
 use oncall::settings::{open_settings_engine, parse_settings, settings_state, TransportSettings};
-use oncall::transport::{build_agent, check_text, https_sender, https_url, payload, post, send_one};
+use oncall::transport::{build_agent, check_text, https_sender, https_url, payload, post, send_discord, send_one};
 use pki::{release_silent, spawn_silent, test_pki};
 use private::write_private;
 use sink::{spawn_sink, Seen};
@@ -613,6 +613,9 @@ fn settings_bounds_are_enforced() -> TestResult {
 const TRACE_SECRET: &str = "BEARERTOKEN16BYT";
 
 
+const TRACE_DISCORD_TOKEN: &str = "DISCORDTOKEN16BY";
+
+
 const HALF_LEN: usize = 8;
 
 
@@ -629,12 +632,19 @@ fn the_log_bridge_at_trace_never_sees_the_bearer_token_or_the_url_path() -> Test
         .try_init()
         .map_err(|error| error.to_string())?;
     let pki = test_pki()?;
-    let sink = spawn_sink(pki.server_config.clone(), vec![(STATUS_OK, String::new())])?;
+    let sink = spawn_sink(pki.server_config.clone(), vec![(STATUS_OK, String::new()), (STATUS_OK, String::new())])?;
     let fixture = fixture(Some(&pki.ca_pem), TIMEOUT_MILLIS)?;
     let secrets = fixture.directory.path().join("secrets");
     write_private(&secrets.join("token"), TRACE_SECRET)?;
+    write_private(&secrets.join("discord"), format!("123456789/{TRACE_DISCORD_TOKEN}"))?;
     let target = format!("https://localhost:{}{TRACE_URL_PATH}", sink.port);
     send_one(&fixture.settings, &channel_for(ChannelKind::Webhook, &target, Some("token")), &message())?;
+    let discord = channel_for(
+        ChannelKind::Discord,
+        &format!("https://localhost:{}/api/webhooks", sink.port),
+        Some("discord"),
+    );
+    send_discord(&fixture.settings, &discord, &message(), "localhost", Some(sink.port))?;
     sink.seen.join().map_err(|_panic| "sink panicked")??;
     let logs = String::from_utf8(captured.lock().map_err(|error| error.to_string())?.clone())?;
     let (first_half, second_half) = TRACE_SECRET.split_at(HALF_LEN);
@@ -644,6 +654,10 @@ fn the_log_bridge_at_trace_never_sees_the_bearer_token_or_the_url_path() -> Test
     assert!(!logs.contains(first_half) && !logs.contains(second_half));
     assert!(!lowered.contains(&spaced_hex(first_half)) && !lowered.contains(&spaced_hex(second_half)));
     assert!(!logs.contains("SLACKURLSECRET"));
+    let (discord_first, discord_second) = TRACE_DISCORD_TOKEN.split_at(HALF_LEN);
+    assert!(!logs.contains(TRACE_DISCORD_TOKEN) && !logs.contains(discord_first) && !logs.contains(discord_second));
+    assert!(!lowered.contains(&spaced_hex(discord_first)) && !lowered.contains(&spaced_hex(discord_second)));
+    assert!(!logs.contains("123456789"));
     assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
     Ok(())
 }

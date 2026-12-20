@@ -56,6 +56,8 @@ pub enum TransportError {
     Request(TransportKind),
     #[error("the receiver did not answer with a success status")]
     Status,
+    #[error("the receiver rate-limited the request")]
+    RateLimited,
     #[error("the settings have no smtp section")]
     SmtpNotConfigured,
     #[error("the address is refused")]

@@ -123,6 +123,21 @@ pub const SMS_SUBJECT_LEN: usize = 40;
 pub const SMS_BODY_LEN: usize = 160;
 
 
+/// Discord subject cut; 2 x (150 + 1 + 800) = 1 902 UTF-16 units after escaping, under the 2 000 of `content`.
+pub const DISCORD_SUBJECT_LEN: usize = 150;
+
+
+pub const DISCORD_BODY_LEN: usize = 800;
+
+
+/// Longest webhook id (digits) of a Discord secret.
+pub const DISCORD_ID_LEN: usize = 32;
+
+
+/// Longest webhook token of a Discord secret.
+pub const DISCORD_TOKEN_LEN: usize = 128;
+
+
 pub const MAX_SECRET_BYTES: u64 = 4096;
 
 
