@@ -15,7 +15,12 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 [[ " $* " != *" kernel-declared "* ]] || echo absent
 echo "cargo $*" >>"$STUB_LOG"
-if [ "${1:-}" = metadata ]; then cat "$STUB_METADATA"; fi
+if [ "${1:-}" = metadata ]; then
+  case "$PWD" in
+    *lock-base*) cat "$STUB_METADATA_BASE" ;;
+    *) cat "$STUB_METADATA" ;;
+  esac
+fi
 if [ "${1:-}" = test ] && [ -n "${STUB_FAIL_TEST:-}" ]; then exit 1; fi
 S
 cat >"$SCRATCH/bin/tool" <<'S'
@@ -34,6 +39,8 @@ export COVERAGE_GATE="$SCRATCH/bin/tool"
 export COVERAGE_EXPORT="$SCRATCH/cov.json"
 export STUB_LOG="$SCRATCH/log"
 export STUB_METADATA="$SCRATCH/metadata.json"
+export STUB_METADATA_BASE="$SCRATCH/metadata-base.json"
+STUB_METADATA_BASE_FILE=$STUB_METADATA_BASE
 R="$SCRATCH/repo"
 mkdir -p "$R/.githooks"
 cp "$HOOK_UNDER_TEST" "$R/.githooks/pre-commit"
@@ -252,8 +259,8 @@ if [ "$RC" != 0 ] || ! grep -qF "scope (diff $BASE) 2 packages" "$SCRATCH/out"; 
 
 reset_repo
 edit crates/leaf/src/lib.rs
-GATE_LEVEL=fast refused "unknown level" "GATE_LEVEL must be full, light or unset"
-GATE_LEVEL= refused "empty level" "GATE_LEVEL must be full, light or unset"
+GATE_LEVEL=fast refused "unknown level" "GATE_LEVEL must be full, light, light-cov or unset"
+GATE_LEVEL= refused "empty level" "GATE_LEVEL must be full, light, light-cov or unset"
 
 reset_repo
 edit crates/leaf/src/lib.rs
@@ -291,4 +298,86 @@ reset_repo
 edit crates/leaf/CL''AUDE.md
 run_hook
 if [ "$RC" != 0 ] || ! grep -qF "documentation-only commit" "$SCRATCH/out"; then fail "docs-only commit under light"; fi
+
+LEAF_DEP='{"id": "leaf 0.0.0", "deps": [{"pkg": "extdep 1.0.0"}]}'
+cp "$STUB_METADATA" "$SCRATCH/metadata-plain.json"
+sed "s|{\"id\": \"leaf 0.0.0\", \"deps\": \[\]}|$LEAF_DEP|" "$SCRATCH/metadata-plain.json" >"$STUB_METADATA_BASE_FILE"
+sed 's|{"id": "user 0.0.0", "deps": \[\]}|{"id": "user 0.0.0", "deps": [{"pkg": "leaf 0.0.0"}]}|' "$SCRATCH/metadata-plain.json" >"$SCRATCH/metadata-dep.json"
+
+cov_allowed() {
+  local label=$1 want=$2
+  run_hook
+  if [ "$RC" != 0 ]; then fail "$label: expected exit 0, got $RC"; fi
+  if ! grep -qF -- "pre-commit: level: light-cov ($want)" "$SCRATCH/out"; then fail "$label: level line lacks ($want)"; fi
+  if ! grep -qE -- "^cargo \+nightly llvm-cov --offline --branch $LAST_P--fail-under-lines 100" "$STUB_LOG"; then fail "$label: llvm-cov call differs"; fi
+  if ! grep -qE -- '^tool .*--deps-dir=' "$STUB_LOG"; then fail "$label: coverage_gate not run"; fi
+  if grep -qE -- '^cargo test|--doc' "$STUB_LOG"; then fail "$label: a separate test run or doc tests"; fi
+  for step in "1/5 cargo +nightly fmt --check" "2/5 cargo clippy" "3/5 custom_lint" "4/5 cargo llvm-cov" "5/5 coverage_gate"; do
+    if ! grep -qF -- "pre-commit: $step" "$SCRATCH/out"; then fail "$label: step line missing: $step"; fi
+  done
+}
+
+export GATE_LEVEL=light-cov
+
+reset_repo
+edit crates/waf/src/lib.rs
+LAST_P="-p waf "
+cov_allowed "light-cov on a boundary crate" "packages waf"
+if grep -qE -- 'llvm-cov.* -p (leaf|user|base|web-ui)' "$STUB_LOG"; then fail "light-cov on waf covered another package"; fi
+
+reset_repo
+edit crates/waf/src/lib.rs crates/leaf/src/lib.rs
+LAST_P="-p leaf -p waf "
+cov_allowed "light-cov on two packages" "packages leaf, waf"
+
+reset_repo
+cp "$SCRATCH/metadata-dep.json" "$STUB_METADATA"
+edit crates/leaf/src/lib.rs
+LAST_P="-p leaf "
+cov_allowed "light-cov takes no reverse dependency" "packages leaf"
+if grep -qF -- "-p user" "$STUB_LOG"; then fail "light-cov added the reverse dependency user"; fi
+cp "$SCRATCH/metadata-plain.json" "$STUB_METADATA"
+
+reset_repo
+edit crates/ebpf-probes/src/lib.rs
+refused "light-cov on ebpf-probes" "GATE_LEVEL=light-cov refused: crates/ebpf-probes/src/lib.rs is a security boundary"
+
+reset_repo
+edit crates/ebpf-probes/ebpf/src/main.rs
+refused "light-cov on the kernel crate" "GATE_LEVEL=light-cov refused: crates/ebpf-probes/ebpf/src/main.rs is a security boundary"
+
+reset_repo
+edit .githooks/pre-commit
+refused "light-cov on .githooks" "GATE_LEVEL=light-cov refused: .githooks/pre-commit is a security boundary"
+
+reset_repo
+edit crates/leaf/src/lib.rs
+GATE_SCOPE=full run_hook
+if [ "$RC" != 1 ] || ! grep -qF "GATE_LEVEL=light-cov refused: GATE_SCOPE=full" "$SCRATCH/out" || [ -s "$STUB_LOG" ]; then fail "light-cov with GATE_SCOPE=full"; fi
+
+reset_repo
+git checkout -q -f -B dev-internal
+edit crates/leaf/src/lib.rs
+refused "light-cov on dev-internal" "GATE_LEVEL=light-cov refused: branch dev-internal"
+
+reset_repo
+ln -s ../../base crates/leaf/src/link
+git add -A
+refused "light-cov symlink" "GATE_LEVEL=light-cov refused: crates/leaf/src/link is a symlink or a gitlink"
+
+reset_repo
+edit Cargo.lock
+LAST_P="-p leaf "
+cov_allowed "light-cov with Cargo.lock uses the lock scope" "packages leaf"
+if ! grep -qF "Cargo.lock changed the closure of leaf" "$SCRATCH/out"; then fail "light-cov lock scope line missing"; fi
+
+reset_repo
+edit Cargo.toml
+run_hook
+if [ "$RC" != 0 ] || ! grep -qF "level: light-cov (packages: whole workspace)" "$SCRATCH/out" || ! grep -qE '^cargo \+nightly llvm-cov --offline --branch --fail-under-lines' "$STUB_LOG"; then fail "light-cov with root Cargo.toml keeps full scope"; fi
+
+reset_repo
+edit crates/waf/src/lib.rs
+STUB_FAIL_TEST=1 run_hook
+if [ "$RC" != 0 ]; then fail "light-cov must not run cargo test"; fi
 exit "$FAILS"

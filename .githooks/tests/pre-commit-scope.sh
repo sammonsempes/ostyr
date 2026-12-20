@@ -14,7 +14,14 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 [[ " $* " != *" kernel-declared "* ]] || echo absent
 echo "cargo $*" >>"$STUB_LOG"
-if [ "${1:-}" = metadata ]; then cat "$STUB_METADATA"; fi
+if [ "${1:-}" = metadata ]; then
+  if [[ "$PWD" == *lock-base* ]]; then
+    [ -z "${STUB_BASE_FAIL:-}" ] || exit 1
+    cat "${STUB_METADATA_BASE:-$STUB_METADATA}"
+  else
+    cat "$STUB_METADATA"
+  fi
+fi
 S
 cat >"$SCRATCH/bin/tool" <<'S'
 #!/usr/bin/env bash
@@ -30,7 +37,7 @@ export STUB_LOG="$SCRATCH/log"
 export STUB_METADATA="$SCRATCH/metadata.json"
 R="$SCRATCH/repo"
 mkdir -p "$R/.githooks"
-cp "$HERE/.githooks/pre-commit" "$R/.githooks/pre-commit"
+cp "${HOOK_UNDER_TEST:-$HERE/.githooks/pre-commit}" "$R/.githooks/pre-commit"
 cd "$R"
 R=$(pwd -P)
 git init -q
@@ -40,6 +47,7 @@ for name in base leaf user; do
 done
 echo "[workspace]" >Cargo.toml
 echo "doc" >README.txt
+echo "lock" >Cargo.lock
 cat >"$STUB_METADATA" <<M
 {
   "workspace_members": ["base 0.0.0", "leaf 0.0.0", "user 0.0.0"],
@@ -57,6 +65,7 @@ cat >"$STUB_METADATA" <<M
   ]}
 }
 M
+cp "$STUB_METADATA" "$SCRATCH/new.json"
 git add -A
 git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m base
 FAILS=0
@@ -140,4 +149,44 @@ check "docs only" "documentation-only commit" "" crates/leaf/CL''AUDE.md
 expect_no_log "docs only" '^cargo'
 : >"$STUB_METADATA"
 check "no metadata" "scope full workspace (no cargo metadata)" "" crates/leaf/src/lib.rs
+cat >"$SCRATCH/dev.jq" <<'J'
+.packages += [{"id": "devdep 1.0.0", "name": "devdep", "version": "1.0.0", "manifest_path": "/elsewhere/devdep/Cargo.toml"}]
+| .resolve.nodes |= map(if .id == "base 0.0.0" then .deps += [{"pkg": "devdep 1.0.0"}] else . end)
+| .resolve.nodes += [{"id": "devdep 1.0.0", "deps": []}]
+J
+lock_case() {
+  local label=$1 want=$2
+  shift 2
+  cp "$SCRATCH/new.json" "$STUB_METADATA"
+  check "$label" "$want" "" "$@"
+}
+jq -f "$SCRATCH/dev.jq" "$SCRATCH/new.json" >"$STUB_METADATA"
+export STUB_METADATA_BASE="$SCRATCH/base.json"
+cp "$SCRATCH/new.json" "$STUB_METADATA_BASE"
+check "lock dev-dependency added" "scope 2 packages: base user" "" Cargo.lock
+expect_log "lock dev-dependency gate" '^cargo clippy --offline -p base -p user --all-targets'
+expect_no_log "lock dev-dependency" '-p leaf'
+grep -qF "Cargo.lock changed the closure of base, user; plus reverse dependencies none" "$SCRATCH/out" || { echo "FAIL: lock message"; cat "$SCRATCH/out"; FAILS=$((FAILS + 1)); }
+check "lock dev-dependency plus a source" "scope 3 packages: base leaf user" "" Cargo.lock crates/leaf/src/lib.rs
+grep -qF "plus reverse dependencies leaf" "$SCRATCH/out" || { echo "FAIL: lock reverse message"; cat "$SCRATCH/out"; FAILS=$((FAILS + 1)); }
+
+jq '.packages |= map(if .name == "outside" then .version = "1.0.0" else . end)' "$SCRATCH/new.json" >"$STUB_METADATA_BASE"
+jq '.packages |= map(if .name == "outside" then .version = "1.1.0" else . end)' "$SCRATCH/new.json" >"$STUB_METADATA"
+check "lock version bump of a shared crate" "scope 2 packages: base user" "" Cargo.lock
+
+jq '.resolve.nodes |= map(if .id == "outside 0.0.0" then .features = [] else . end)' "$SCRATCH/new.json" >"$STUB_METADATA_BASE"
+jq '.resolve.nodes |= map(if .id == "outside 0.0.0" then .features = ["extra"] else . end)' "$SCRATCH/new.json" >"$STUB_METADATA"
+check "lock feature newly enabled" "scope 2 packages: base user" "" Cargo.lock
+
+lock_case "lock plus root manifest" "scope full workspace (Cargo.toml changes the whole workspace)" Cargo.lock Cargo.toml
+cp "$SCRATCH/new.json" "$STUB_METADATA_BASE"
+lock_case "lock with an identical closure" "scope full workspace (no package resolved)" Cargo.lock
+
+jq -f "$SCRATCH/dev.jq" "$SCRATCH/new.json" >"$STUB_METADATA"
+STUB_BASE_FAIL=1 check "lock base metadata failing" "scope full workspace (Cargo.lock: cargo metadata failed or timed out on the base tree)" "" Cargo.lock
+echo "not json" >"$STUB_METADATA_BASE"
+check "lock base metadata unparsable" "scope full workspace (Cargo.lock: cargo metadata failed or timed out on the base tree)" "" Cargo.lock
+cp "$SCRATCH/new.json" "$STUB_METADATA_BASE"
+echo "not json" >"$STUB_METADATA"
+check "lock new metadata unparsable" "scope full workspace (Cargo.lock: cargo metadata failed or timed out on the new tree)" "" Cargo.lock
 exit "$FAILS"

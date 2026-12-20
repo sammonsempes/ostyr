@@ -91,13 +91,16 @@ LIGHT_REFUSED=(
   .githooks/ .github/ tools/custom_lint/ tools/coverage_gate/ lab/
   Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml
 )
+COV_REFUSED=(crates/ebpf-probes/ .githooks/)
 LIGHT_BRANCHES=(dev-internal main)
 GATE_LIGHT=""
+GATE_REVERSE=true
 
 light_hit_entry() {
   local entry
+  local -n entries_ref=$2
   LIGHT_HIT=""
-  for entry in "${LIGHT_REFUSED[@]}"; do
+  for entry in "${entries_ref[@]}"; do
     case "$entry" in
       */) if [ "$1" = "${entry%/}" ] || [[ "$1" == "$entry"* ]]; then LIGHT_HIT=$entry; fi ;;
       *) if [ "$1" = "$entry" ]; then LIGHT_HIT=$entry; fi ;;
@@ -110,40 +113,43 @@ check_light_branch() {
   local branch name
   branch=$(git symbolic-ref --quiet --short HEAD || true)
   for name in "${LIGHT_BRANCHES[@]}"; do
-    if [ "$branch" = "$name" ]; then refuse "GATE_LEVEL=light refused: branch $name takes the full gate" || return 1; fi
+    if [ "$branch" = "$name" ]; then refuse "GATE_LEVEL=$1 refused: branch $name takes the full gate" || return 1; fi
   done
 }
 
 check_light_paths() {
   local i meta path old_mode new_mode
+  local list_name=LIGHT_REFUSED
   local -a entries
+  if [ "$1" = light-cov ]; then list_name=COV_REFUSED; fi
   mapfile -d '' entries < <(changed --raw -z --no-renames --no-abbrev)
   for ((i = 0; i + 1 < ${#entries[@]}; i += 2)); do
     meta="${entries[i]}"
     path="${entries[i + 1]}"
     read -r old_mode new_mode _ <<<"${meta#:}"
     case "$old_mode $new_mode" in
-      *120000* | *160000*) refuse "GATE_LEVEL=light refused: $path is a symlink or a gitlink" || return 1 ;;
+      *120000* | *160000*) refuse "GATE_LEVEL=$1 refused: $path is a symlink or a gitlink" || return 1 ;;
     esac
-    if light_hit_entry "$path"; then refuse "GATE_LEVEL=light refused: $path is a security boundary" || return 1; fi
+    if light_hit_entry "$path" "$list_name"; then refuse "GATE_LEVEL=$1 refused: $path is a security boundary" || return 1; fi
   done
 }
 
 check_gate_level() {
   case "${GATE_LEVEL+set}:${GATE_LEVEL:-}" in
     ":" | "set:full") ;;
-    "set:light")
-      if [ "${GATE_SCOPE:-}" = full ]; then refuse "GATE_LEVEL=light refused: GATE_SCOPE=full takes the full gate"; fi &&
-        check_light_branch &&
-        check_light_paths &&
-        GATE_LIGHT=1
+    "set:light" | "set:light-cov")
+      if [ "${GATE_SCOPE:-}" = full ]; then refuse "GATE_LEVEL=$GATE_LEVEL refused: GATE_SCOPE=full takes the full gate"; fi &&
+        check_light_branch "$GATE_LEVEL" &&
+        check_light_paths "$GATE_LEVEL" &&
+        GATE_LIGHT=$GATE_LEVEL
       ;;
-    *) refuse "GATE_LEVEL must be full, light or unset (refused)" ;;
+    *) refuse "GATE_LEVEL must be full, light, light-cov or unset (refused)" ;;
   esac
 }
 
 if ! check_gate_level; then exit 1; fi
-if [ -n "$GATE_LIGHT" ]; then echo "pre-commit: level light (no coverage)" >&2; fi
+if [ "$GATE_LIGHT" = light ]; then echo "pre-commit: level light (no coverage)" >&2; fi
+if [ "$GATE_LIGHT" = light-cov ]; then GATE_REVERSE=false; fi
 
 SCCACHE_PROBE_PAUSE="${SCCACHE_PROBE_PAUSE:-2}"
 
@@ -419,13 +425,14 @@ SCOPE_JQ='
   . as $meta
   | ($meta.workspace_members) as $members
   | [$meta.packages[] | select(.id as $id | $members | index($id)) | {id, name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml"))}] as $pkgs
+  | ($pkgs | map(select(.name as $name | $extra | index($name)) | .id)) as $extra_ids
   | [$staged[] | . as $path | {path: $path, hit: ($pkgs | map(select(.dir as $dir | $path | startswith($dir + "/"))) | first)}] as $hits
   | ($hits | map(select(.hit == null)) | first) as $outside
   | if $outside != null then "FULL " + $outside.path + " is outside every package"
     else
-      ($hits | map(.hit.id) | unique) as $seed
+      (($hits | map(.hit.id)) + $extra_ids | unique) as $seed
       | def grow($set): ([$meta.resolve.nodes[] | select(any(.deps[]; .pkg as $dep | $set | index($dep))) | .id | select(. as $id | $members | index($id))] + $set | unique);
-        ($seed | until(. as $set | grow($set) == $set; grow(.))) as $closed
+        ($seed | if $reverse then until(. as $set | grow($set) == $set; grow(.)) else . end) as $closed
       | $pkgs[] | select(.id as $id | $closed | index($id)) | "PKG " + .name + " " + .dir
     end'
 
@@ -442,27 +449,78 @@ read_across_packages() {
 
 forced_full_path() {
   case "$1" in
-    Cargo.toml | */Cargo.toml | Cargo.lock | rust-toolchain.toml | rustfmt.toml | clippy.toml | .githooks/* | tools/custom_lint/* | tools/coverage_gate/*) return 0 ;;
+    Cargo.toml | */Cargo.toml | rust-toolchain.toml | rustfmt.toml | clippy.toml | .githooks/* | tools/custom_lint/* | tools/coverage_gate/*) return 0 ;;
     */CL''AUDE.md | *.rs) return 1 ;;
     crates/* | tools/*) read_across_packages "$1" ;;
     *) return 1 ;;
   esac
 }
 
+LOCK_TIMEOUT_SECONDS="${LOCK_TIMEOUT_SECONDS:-120}"
+LOCK_SIGS_JQ='
+  . as $meta
+  | ($meta.packages | map({key: .id, value: {n: .name, v: .version, s: .source}}) | from_entries) as $pkg
+  | ($meta.resolve.nodes | map({key: .id, value: .}) | from_entries) as $node
+  | def grow: . as $set | reduce keys[] as $key ($set; . + (($node[$key].deps // []) | map({key: .pkg, value: true}) | from_entries));
+    [$meta.workspace_members[] | . as $member
+      | {key: $pkg[$member].n,
+         value: ({($member): true} | until(. as $set | grow == $set; grow) | keys
+           | map({p: $pkg[.], f: ($node[.].features // [])}) | sort | tojson)}] | from_entries'
+LOCK_DIFF_JQ='[$new | to_entries[] | select(.value != $base[.key]) | .key]'
+
+lock_metadata() {
+  local raw
+  raw=$(cd "$1" && low timeout --kill-after=10 "$LOCK_TIMEOUT_SECONDS" cargo metadata --offline --locked --format-version 1 2>/dev/null) || return 1
+  jq -c "$LOCK_SIGS_JQ" <<<"$raw"
+}
+
+lock_affected() {
+  local base_dir new_sigs base_sigs changed_names
+  LOCK_PKGS=()
+  LOCK_ERROR=""
+  base_dir="$TARGET/lock-base-$$"
+  rm -rf "$base_dir"
+  mkdir -p "$base_dir"
+  if ! git archive "${GATE_BASE_SHA:-HEAD}" | tar -x -C "$base_dir"; then
+    LOCK_ERROR="Cargo.lock: the base tree could not be extracted"
+  elif ! base_sigs=$(lock_metadata "$base_dir") || [ -z "$base_sigs" ]; then
+    LOCK_ERROR="Cargo.lock: cargo metadata failed or timed out on the base tree"
+  elif ! new_sigs=$(lock_metadata "$ROOT") || [ -z "$new_sigs" ]; then
+    LOCK_ERROR="Cargo.lock: cargo metadata failed or timed out on the new tree"
+  elif ! { printf '%s' "$base_sigs" >"$base_dir/base-sigs.json" && printf '%s' "$new_sigs" >"$base_dir/new-sigs.json"; } ||
+    ! changed_names=$(jq -n -r --slurpfile base "$base_dir/base-sigs.json" --slurpfile new "$base_dir/new-sigs.json" "\$new[0] as \$new | \$base[0] as \$base | $LOCK_DIFF_JQ | .[]"); then
+    LOCK_ERROR="Cargo.lock: the metadata could not be compared"
+  else
+    mapfile -t LOCK_PKGS <<<"$changed_names"
+    if [ -z "$changed_names" ]; then LOCK_PKGS=(); fi
+  fi
+  rm -rf "$base_dir"
+  [ -z "$LOCK_ERROR" ]
+}
+
 compute_scope() {
   SCOPE_PKGS=()
   SCOPE_DIRS=()
   SCOPE_REASON=""
-  local staged path line metadata
+  local staged path line metadata lock_changed=0 lock_names="[]" reverse
   staged=$(changed --name-only --no-renames | grep -v '^android/' || true)
   if [ "${GATE_SCOPE:-}" = full ]; then
     SCOPE_REASON="GATE_SCOPE=full"
   elif [ -z "$staged" ]; then
     SCOPE_REASON="no staged path"
   else
+    if grep -qxF Cargo.lock <<<"$staged"; then lock_changed=1; fi
+    staged=$(grep -vxF Cargo.lock <<<"$staged" || true)
     while IFS= read -r path; do
       if [ -z "$SCOPE_REASON" ] && forced_full_path "$path"; then SCOPE_REASON="$path changes the whole workspace"; fi
     done <<<"$staged"
+  fi
+  if [ -z "$SCOPE_REASON" ] && [ "$lock_changed" -eq 1 ]; then
+    if lock_affected; then
+      lock_names=$(printf '%s\n' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}" | jq -R . | jq -s -c .)
+    else
+      SCOPE_REASON="$LOCK_ERROR"
+    fi
   fi
   if [ -z "$SCOPE_REASON" ]; then
     metadata=$(low cargo metadata --offline --format-version 1 2>/dev/null || true)
@@ -477,7 +535,7 @@ compute_scope() {
             SCOPE_DIRS+=("$(cut -d' ' -f3 <<<"$line")")
             ;;
         esac
-      done < <(jq -r --arg root "$ROOT" --argjson staged "$(jq -R . <<<"$staged" | jq -s .)" "$SCOPE_JQ" <<<"$metadata")
+      done < <(jq -r --arg root "$ROOT" --argjson reverse "$GATE_REVERSE" --argjson staged "$(jq -R . <<<"$staged" | jq -s . | jq -c 'map(select(. != ""))')" --argjson extra "$lock_names" "$SCOPE_JQ" <<<"$metadata")
       if [ -z "$SCOPE_REASON" ] && [ "${#SCOPE_PKGS[@]}" -eq 0 ]; then SCOPE_REASON="no package resolved"; fi
     fi
   fi
@@ -487,6 +545,10 @@ compute_scope() {
     echo "pre-commit: scope full workspace ($SCOPE_REASON)" >&2
   else
     echo "pre-commit: scope ${GATE_BASE_SHA:+(diff $GATE_BASE_SHA) }${#SCOPE_PKGS[@]} packages: ${SCOPE_PKGS[*]}" >&2
+    if [ "$lock_changed" -eq 1 ]; then
+      reverse=$(printf '%s\n' "${SCOPE_PKGS[@]}" | grep -vxF -f <(printf '%s\n' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}") | paste -sd, - | sed 's/,/, /g' || true)
+      echo "pre-commit: scope: Cargo.lock changed the closure of $(printf '%s, ' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}" | sed 's/, $//'); plus reverse dependencies ${reverse:-none}" >&2
+    fi
   fi
 }
 
@@ -510,6 +572,7 @@ kernel_touched() {
   for path in "${staged[@]+"${staged[@]}"}"; do
     if forced_full_path "$path"; then return 0; fi
     case "$path" in
+      Cargo.lock) return 0 ;;
       crates/ebpf-probes/ebpf/* | lab/ebpf-no-panic.sh | lab/tests/ebpf-no-panic-test.sh | lab/ebpf-build.sh) return 0 ;;
     esac
   done
@@ -689,7 +752,15 @@ fi
 compute_scope
 prepare_gate_dir
 package_args
-if [ -n "$GATE_LIGHT" ]; then
+if [ "$GATE_LIGHT" = light-cov ]; then
+  if [ "${#SCOPE_PKGS[@]}" -gt 0 ]; then echo "pre-commit: level: light-cov (packages $(printf '%s, ' "${SCOPE_PKGS[@]}" | sed 's/, $//'))" >&2
+  else echo "pre-commit: level: light-cov (packages: whole workspace)" >&2; fi
+  step "1/5 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
+  step "2/5 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
+  step "3/5 custom_lint" lint
+  step "4/5 cargo llvm-cov" covered_tests
+  step "5/5 coverage_gate" gate
+elif [ -n "$GATE_LIGHT" ]; then
   step "1/4 cargo +nightly fmt --check" low cargo +nightly fmt --check "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}"
   step "2/4 cargo clippy" low cargo clippy --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --all-targets -- -D warnings
   step "3/4 custom_lint" lint
