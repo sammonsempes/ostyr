@@ -3331,6 +3331,21 @@ vuln_pins_lie_under_the_read_only_feeds_mount() {
         && ! grep -q -e '^ *sha256:' "$CONFIG_DIR/vuln.yaml"
 }
 
+fetch_feeds_cgroup_is_pinned() {
+    local file="$1"
+    grep -qxF 'readonly CGROUP_ROOT=/sys/fs/cgroup' "$file" && grep -qxF 'readonly CGROUP_FS_TYPE=cgroup2fs' "$file" \
+        && grep -qxF 'readonly CGROUP_LEAF="$CGROUP_PARENT/run"' "$file" && grep -qxF 'readonly CGROUP_PARENT="$CGROUP_ROOT/ostyr-fetch-feeds"' "$file" \
+        && [[ "$(grep -c 'BASHPID' "$file")" -eq 1 ]] && grep -qxF '        printf '"'"'%s\n'"'"' "$BASHPID" >"$CGROUP_LEAF/cgroup.procs" || exit 1' "$file" \
+        && [[ "$(grep -n -m1 -F 'cgroup.procs' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F 'exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT"' "$file" | cut -d: -f1)" ]] \
+        && grep -qxF '    [[ "$type" == "$CGROUP_FS_TYPE" ]] || { complain "$CGROUP_ROOT is not a cgroup v2 mount (type $type): cgroup v2 is required, refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    check_directory "$CGROUP_PARENT" || { complain "$CGROUP_PARENT is not a root-owned directory, not group or other writable"; return 1; }' "$file" \
+        && grep -qF -e '[[ -e "$CGROUP_LEAF/cgroup.kill" ]] ||' "$file" && grep -qF -e 'printf '"'"'1\n'"'"' | "$TEE" "$CGROUP_LEAF/cgroup.kill"' "$file" \
+        && grep -qxF "    grep -qx 'populated 0' \"\$CGROUP_LEAF/cgroup.events\"" "$file" && grep -qxF '    leaf_gone && ! fetch_uid_has_processes' "$file" \
+        && grep -qF -e 'cgroup_empty && "$RMDIR" -- "$CGROUP_LEAF"' "$file" && grep -qxF '    reap_leaf || failed=1' "$file" \
+        && [[ "$(grep -c -e '^    reap_leaf || return 1$' "$file")" -ge 2 ]] && [[ "$(grep -c -e 'new_leaf || return 1' "$file")" -eq 2 ]] \
+        && ! grep -qE -e 'kill (-[A-Za-z0-9]+ )*(-- )?-1' -e 'pkill|killall' "$file"
+}
+
 fetch_feeds_is_pinned() {
     local file="$COMPOSE_DIR/fetch-feeds.sh"
     [[ -f "$file" ]] && ! grep -qE -e 'sh -c' -e ' -k( |$)' -e '--insecure' -e '--max-redirs [1-9]' -e '--location' "$file" \
@@ -3340,15 +3355,15 @@ fetch_feeds_is_pinned() {
         && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 5 ]] \
         && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$SETSID" "$SETPRIV"' "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
-        && grep -qF -e '"$TIMEOUT" -s KILL "$SWEEP_ROUND_SECONDS" "$SETSID" "$SETPRIV"' "$file" && grep -qF -e '>"$DEV_NULL" 2>&1 <"$DEV_NULL" || status=$?' "$file" \
-        && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 2 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
-        && [[ "$(grep -A1 -xF '    if sweep_fetch_uid; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
+        && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 1 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
+        && [[ "$(grep -A1 -xF '    if reap_leaf; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
+        && fetch_feeds_cgroup_is_pinned "$file" \
         && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' | wc -l)" -eq 0 ]] \
         && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
         && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER"' "$file" \
-        && grep -qxF '        sweep_fetch_uid || true' "$file" \
+        && grep -qxF '        cgroup_kill || true' "$file" \
         && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
-        && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" && grep -qF -e '"$KILL" -KILL -- -1' "$file" \
+        && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" \
         && grep -qF -e "readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv\\.gz\$'" "$file" \
         && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' "$file" \
         && [[ "$(grep -n -m1 -F -e 'publish "$own_copy" "$archive"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'publish "$pin_temp" "$pin"' "$file" | cut -d: -f1)" ]] \
@@ -3429,7 +3444,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
