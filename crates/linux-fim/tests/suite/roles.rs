@@ -19,8 +19,18 @@ fn table_with(roles: &str) -> String {
 fn default_table_loads() -> TestResult {
     let table = load_roles(&fs::read_to_string(DEFAULT_TABLE)?, &default_limits())?;
     let names: Vec<&str> = table.roles.iter().map(|role| role.name.as_str()).collect();
-    assert_eq!(names, ["server", "workstation"]);
-    assert!(table.roles.iter().all(|role| !role.watched.is_empty() && !role.honeytokens.is_empty()));
+    assert_eq!(names, ["server", "workstation", "homelab"]);
+    assert!(table.roles.iter().all(|role| !role.watched.is_empty()));
+    assert!(table
+        .roles
+        .iter()
+        .filter(|role| role.name != "homelab")
+        .all(|role| !role.honeytokens.is_empty()));
+    assert!(table
+        .roles
+        .iter()
+        .filter(|role| role.name == "homelab")
+        .all(|role| role.honeytokens.is_empty()));
     Ok(())
 }
 

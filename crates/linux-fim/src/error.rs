@@ -108,6 +108,12 @@ pub enum CliError {
     TooLarge { max: usize },
     #[error("the decoys could not be planted: {0}")]
     Plant(#[from] PlantError),
+    #[error("the policy files could not be written: {0}")]
+    Install(#[source] PlantError),
+    #[error("{count} honeytokens were refused")]
+    Refused { count: usize },
+    #[error("usage: ostyr-fim render <roles.yaml> <role> <out-dir> | plant <roles.yaml> <role> <planted.tsv>")]
+    Usage,
 }
 
 

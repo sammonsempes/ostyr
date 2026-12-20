@@ -1,0 +1,2205 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fim-homelab
+spec:
+  kprobes:
+  - call: security_file_permission
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    - index: 1
+      type: int
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      - index: 1
+        operator: Mask
+        values:
+        - "2"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      - index: 1
+        operator: Mask
+        values:
+        - "2"
+  - call: security_path_truncate
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_file_truncate
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_path_mknod
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+  - call: security_mmap_file
+    syscall: false
+    args:
+    - index: 0
+      type: file
+    - index: 1
+      type: uint32
+    - index: 2
+      type: uint32
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+      - index: 2
+        operator: Mask
+        values:
+        - "1"
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      - index: 2
+        operator: Mask
+        values:
+        - "1"
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimn-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    - index: 2
+      type: path
+    - index: 3
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+  - call: security_path_symlink
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+        - /
+        - /root
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+        - /
+        - /root
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+        - /etc
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+        - /
+        - /root
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /ssh
+        - /root
+        - /.ssh
+        - /sudoers.d
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+        - /
+        - /root
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /sshd_config.d
+        - /cron.d
+        - /systemd
+        - /system
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+  - call: security_path_link
+    syscall: false
+    args:
+    - index: 0
+      type: dentry
+    - index: 1
+      type: path
+    - index: 2
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 0
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fima-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    - index: 2
+      type: path
+    - index: 3
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /etc
+        - /ssh
+        - /root
+        - /.ssh
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /sudoers.d
+        - /sshd_config.d
+        - /cron.d
+        - /systemd
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /system
+  - call: security_path_rmdir
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /etc
+        - /ssh
+        - /root
+        - /.ssh
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /sudoers.d
+        - /sshd_config.d
+        - /cron.d
+        - /systemd
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 1
+        operator: Postfix
+        values:
+        - /system
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimd-homelab
+spec:
+  kprobes:
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+  - call: security_path_chmod
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_path_chown
+    syscall: false
+    args:
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+    - matchArgs:
+      - index: 0
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimx-homelab
+spec:
+  kprobes:
+  - call: security_inode_setxattr
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_inode_removexattr
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_inode_set_acl
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+  - call: security_inode_remove_acl
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: true
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 1
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimr-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 2
+      type: path
+    - index: 3
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 3
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 3
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 2
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+  - call: security_path_link
+    syscall: false
+    args:
+    - index: 1
+      type: path
+    - index: 2
+      type: dentry
+    - index: 0
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 2
+        operator: Postfix
+        values:
+        - /passwd
+        - /shadow
+        - /sudoers
+        - /sshd_config
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc
+        - /etc/ssh
+        - /root/.ssh
+      - index: 2
+        operator: Postfix
+        values:
+        - /authorized_keys
+        - /ld.so.preload
+        - /crontab
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd/system
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimb-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 2
+      type: path
+    - index: 3
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: dentry
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 3
+        operator: Postfix
+        values:
+        - /etc
+        - /ssh
+        - /root
+        - /.ssh
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 3
+        operator: Postfix
+        values:
+        - /sudoers.d
+        - /sshd_config.d
+        - /cron.d
+        - /systemd
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /
+        - /etc
+        - /root
+        - /etc/ssh
+        - /etc/systemd
+      - index: 3
+        operator: Postfix
+        values:
+        - /system
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimp-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 3
+      type: dentry
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimq-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 3
+      type: dentry
+    - index: 2
+      type: path
+    - index: 1
+      type: dentry
+    - index: 3
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 3
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+  - call: security_path_rmdir
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimv-homelab
+spec:
+  kprobes:
+  - call: security_path_symlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+  - call: security_path_link
+    syscall: false
+    args:
+    - index: 2
+      type: dentry
+    - index: 1
+      type: path
+    - index: 0
+      type: dentry
+    - index: 2
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 2
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: In
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimpf-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 3
+      type: dentry
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimqf-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 3
+      type: dentry
+    - index: 2
+      type: path
+    - index: 1
+      type: dentry
+    - index: 3
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 3
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_rmdir
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimvf-homelab
+spec:
+  kprobes:
+  - call: security_path_symlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_link
+    syscall: false
+    args:
+    - index: 2
+      type: dentry
+    - index: 1
+      type: path
+    - index: 0
+      type: dentry
+    - index: 2
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 2
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: NotIn
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimpw-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 3
+      type: dentry
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_unlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimqw-homelab
+spec:
+  kprobes:
+  - call: security_path_rename
+    syscall: false
+    args:
+    - index: 3
+      type: dentry
+    - index: 2
+      type: path
+    - index: 1
+      type: dentry
+    - index: 3
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 3
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 3
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_rmdir
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    - index: 1
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 1
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+---
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: ostyr-fimvw-homelab
+spec:
+  kprobes:
+  - call: security_path_symlink
+    syscall: false
+    args:
+    - index: 1
+      type: dentry
+    - index: 0
+      type: path
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 1
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+  - call: security_path_link
+    syscall: false
+    args:
+    - index: 2
+      type: dentry
+    - index: 1
+      type: path
+    - index: 0
+      type: dentry
+    - index: 2
+      type: uint64
+      resolve: d_inode.i_ino
+    - index: 2
+      type: uint32
+      resolve: d_sb.s_dev
+    ignore:
+      callNotFound: false
+    selectors:
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/passwd
+        - /etc/shadow
+        - /etc/sudoers
+        - /etc/ssh/sshd_config
+        - /root/.ssh/authorized_keys
+        - /etc/ld.so.preload
+        - /etc/crontab
+        - /etc
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Equal
+        values:
+        - /etc/ssh
+        - /root
+        - /root/.ssh
+        - /etc/sudoers.d
+        - /etc/ssh/sshd_config.d
+        - /etc/cron.d
+        - /etc/systemd
+        - /etc/systemd/system
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
+    - matchArgs:
+      - index: 2
+        operator: Prefix
+        values:
+        - /etc/sudoers.d/
+        - /etc/ssh/sshd_config.d/
+        - /etc/cron.d/
+        - /etc/systemd/system/
+      matchNamespaces:
+      - namespace: Mnt
+        operator: In
+        values:
+        - host_ns
+      - namespace: User
+        operator: NotIn
+        values:
+        - host_ns
