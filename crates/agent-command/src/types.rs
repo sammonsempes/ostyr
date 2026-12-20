@@ -1,4 +1,7 @@
 use crate::model::{Sequences, SIGNATURE_HALF_BYTES};
+use crate::shell_frame::Role;
+use chacha20poly1305::Error as AeadError;
+use hkdf::InvalidLength;
 use std::error::Error;
 use std::io;
 
@@ -22,3 +25,11 @@ pub type SignatureHalves = ([u8; SIGNATURE_HALF_BYTES], [u8; SIGNATURE_HALF_BYTE
 
 
 pub type ReleaseKeyId = String;
+
+
+/// A failure double for the key derivation of one direction: it gets the sending role only, never the secret, the `info` or the key.
+pub type DeriveFault = fn(Role) -> Result<(), InvalidLength>;
+
+
+/// A failure double run before each seal: it gets nothing, so it can neither read a body nor choose a nonce.
+pub type SealFault = fn() -> Result<(), AeadError>;
