@@ -49,6 +49,25 @@ readonly FETCH_FEEDS_MUTANTS=(
     pgrep_timeout_dropped
     docker_timeout_dropped
     pgrep_timeout_masked
+    sandbox_dropped
+    ipc_dropped
+    propagation_dropped
+    mqueue_mount_dropped
+    tmpfs_size_dropped
+    tmpfs_inodes_dropped
+    tmpfs_mount_unchecked
+    mqueue_type_unchecked
+    probe_dropped
+    probe_extra_ignored
+    probe_missing_ignored
+    probe_status_any
+    dispatch_after_trap
+    unshare_check_dropped
+    lock_target_dropped
+    unshare_cwd_kept
+    sandbox_cwd_kept
+    sandbox_cwd_unchecked
+    new_namespace_unchecked
 )
 readonly SMALL_CAP=2048
 readonly HANG_GUARD_SECONDS=60
@@ -66,7 +85,7 @@ mutant_expression() {
     location_unchecked) printf '%s' 's/^    \[\[ "\$count" == 1 \&\& "\$locations" =~ \$EPSS_LOCATION_RE \]\] || .*$/    true/' ;;
     max_time_dropped) printf '%s' 's/ --max-time "\$max_time"//' ;;
     location_loosened) printf '%s' "s/^readonly EPSS_LOCATION_RE=.*\$/readonly EPSS_LOCATION_RE='^epss_scores-.*'/" ;;
-    setsid_dropped) printf '%s' 's/"\$TIMEOUT" -s KILL "\$seconds" "\$SETSID" /"$TIMEOUT" -s KILL "$seconds" /' ;;
+    setsid_dropped) printf '%s' 's/^            "\$SETSID" "\$SETPRIV"/            "$SETPRIV"/' ;;
     lock_fd_inherited) printf '%s' 's/^        exec {lock_descriptor}>&-$/        true/; s/(exec {lock_descriptor}>&-; /(/' ;;
     watchdog_dropped) printf '%s' 's/local budget=\$(( \$1 + WATCHDOG_GRACE_SECONDS ))/local budget=100000/' ;;
     placement_dropped) printf '%s' '/cgroup\.procs" || exit 1$/d' ;;
@@ -96,12 +115,32 @@ mutant_expression() {
     pgrep_timeout_dropped) printf '%s' 's/"\$TIMEOUT" -s KILL "\$PGREP_SECONDS" "\$PGREP"/"$PGREP"/' ;;
     docker_timeout_dropped) printf '%s' 's/clean "\$TIMEOUT" -s KILL "\$DOCKER_RELOAD_SECONDS" "\$DOCKER"/clean "$DOCKER"/' ;;
     pgrep_timeout_masked) printf '%s' 's/^    \[\[ "\$status" -ne 1 \]\]$/    [[ "$status" -eq 0 ]]/' ;;
+    sandbox_dropped) printf '%s' 's/ "\$UNSHARE" --mount --ipc --propagation private -- "\$BASH_BIN" -p "\$SELF" "\$SANDBOX_MODE" -- \\$/ \\/; s/^            "\$SETSID"/            "$SETSID"/' ;;
+    ipc_dropped) printf '%s' 's/--mount --ipc --propagation/--mount --propagation/' ;;
+    propagation_dropped) printf '%s' 's/--ipc --propagation private -- "\$BASH_BIN"/--ipc -- "$BASH_BIN"/' ;;
+    mqueue_mount_dropped) printf '%s' 's/^    "\$MOUNT" -n -t mqueue .*$/    true/' ;;
+    tmpfs_size_dropped) printf '%s' 's/size=\$SANDBOX_TMPFS_SIZE,//' ;;
+    tmpfs_inodes_dropped) printf '%s' 's/nr_inodes=\$SANDBOX_TMPFS_INODES,//' ;;
+    tmpfs_mount_unchecked) printf '%s' 's/^        \[\[ "\$(sandbox_mount_type "\$target")" == tmpfs \]\] .*$/        true/' ;;
+    mqueue_type_unchecked) printf '%s' 's/^    \[\[ "\$(sandbox_mount_type "\$MQUEUE_TARGET")" == mqueue \]\] .*$/    true/' ;;
+    probe_dropped) printf '%s' 's/^    sandbox_preflight || return 1$/    true/' ;;
+    probe_extra_ignored) printf '%s' 's/^    \[\[ -z "\$unexpected" \]\] .*$/    true/' ;;
+    probe_missing_ignored) printf '%s' 's/grep -qxF -- "\$target" <<<"\$listing" || {.*$/true/' ;;
+    probe_status_any) printf '%s' 's/^    child_accepted_status=1$/    child_accepted_status=2/' ;;
+    dispatch_after_trap) printf '%s' 's/^\[\[ "\${1:-}" != "\$SANDBOX_MODE" \]\] .*$/true/; s/^trap cleanup EXIT$/trap cleanup EXIT; [[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1/' ;;
+    unshare_check_dropped) printf '%s' 's/^    \[\[ -x "\$UNSHARE" .*$/    true/' ;;
+    lock_target_dropped) printf '%s' 's/^readonly SANDBOX_TARGETS=.*$/readonly SANDBOX_TARGETS=(\/tmp \/var\/tmp \/dev\/shm)/' ;;
+    unshare_cwd_kept) printf '%s' '/^        cd \/ || exit 1$/d' ;;
+    sandbox_cwd_kept) printf '%s' '/^    cd \/ || { complain "cannot enter/d' ;;
+    sandbox_cwd_unchecked) printf '%s' 's/^    cd \/ || { complain "cannot enter.*$/    cd \/tmp || return 1/; /^    \[\[ "\$(pwd -P)" == \/ \]\].*$/d' ;;
+    new_namespace_unchecked) printf '%s' '/^    \[\[ .*READLINK/,/new mount namespace: refusing/d' ;;
     header_cap_raised) printf '%s' 's/^readonly HEADER_CAP_BYTES=4096$/readonly HEADER_CAP_BYTES=60000/' ;;
     *) return 1 ;;
     esac
 }
 
 mkdir -p "${CARGO_TARGET_DIR:-$PWD/target}"
+exec 3>&2
 work="$(mktemp -d "${CARGO_TARGET_DIR:-$PWD/target}/fetch-feeds-test.XXXXXX")"
 readonly work
 trap 'if [[ -z "${KEEP:-}" ]]; then rm -rf "$work"; fi' EXIT
@@ -186,6 +225,7 @@ set -eu
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.setpriv"
+pwd -P >"$STUB_DIR/calls/$$.setprivcwd"
 while [[ "${1:-}" == --* ]]; do shift; done
 exec "$@"
 STUB
@@ -237,6 +277,50 @@ if [ "${file##*/}" = cgroup.kill ]; then
     fi
 fi
 STUB
+    cat >"$stubs/unshare" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$$.unshare"
+pwd -P >"$STUB_DIR/calls/$$.unsharecwd"
+if [ -e "$STUB_DIR/fixtures/unshare.fail" ]; then echo 'unshare: unshare failed: Operation not permitted' >&2; exit 1; fi
+position=0
+for argument in "$@"; do
+    position=$((position + 1))
+    if [ "$argument" = -- ]; then break; fi
+done
+cd "$STUB_DIR"
+if [ -e "$STUB_DIR/fixtures/unshare.nons" ]; then exec "${@:$((position + 1))}"; fi
+exec /usr/bin/unshare --mount --propagation private -- "${@:$((position + 1))}"
+STUB
+    cat >"$stubs/mount" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$BASHPID.mount"
+if [ -e "$STUB_DIR/fixtures/mount.fail" ] && [ "${*: -1}" = /var/tmp ]; then exit 1; fi
+if [ -e "$STUB_DIR/fixtures/mount.failmq" ] && [ "${*: -1}" = /dev/mqueue ]; then exit 1; fi
+exit 0
+STUB
+    cat >"$stubs/find" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -e "$STUB_DIR/fixtures/find.hang" ]; then sleep 20 >/dev/null 2>&1 </dev/null; fi
+if [ -e "$STUB_DIR/fixtures/find.fail" ]; then exit 2; fi
+if [ -e "$STUB_DIR/fixtures/find.nomq" ]; then printf '%s\n' /tmp /var/tmp /dev/shm /run/lock; else printf '%s\n' /tmp /var/tmp /dev/shm /run/lock /dev/mqueue; fi
+if [ -e "$STUB_DIR/fixtures/find.extra" ]; then cat "$STUB_DIR/fixtures/find.extra"; fi
+exit 1
+STUB
+    cat >"$stubs/stat" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+target="${*: -1}"
+case "$target" in
+/dev/mqueue) if [ -e "$STUB_DIR/fixtures/stat.wrongmq" ]; then echo ext4; else echo mqueue; fi ;;
+/tmp | /var/tmp | /dev/shm | /run/lock) if [ -e "$STUB_DIR/fixtures/stat.wrong" ]; then echo ext4; else echo tmpfs; fi ;;
+*) exec /usr/bin/stat "$@" ;;
+esac
+STUB
     cat >"$stubs/gzip" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -270,7 +354,7 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.timeout"
 exec /usr/bin/timeout "$@"
 STUB
-    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent"
+    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat"
 }
 
 render_script() {
@@ -291,12 +375,17 @@ render_script() {
         -e "s|^readonly MKDIR=.*|readonly MKDIR=$stubs/mkdir|" -e "s|^readonly RMDIR=.*|readonly RMDIR=$stubs/rmdir|" -e "s|^readonly TEE=.*|readonly TEE=$stubs/tee|" \
         -e "s|^readonly PGREP_SECONDS=.*|readonly PGREP_SECONDS=1|" -e "s|^readonly READER_GRACE_SECONDS=.*|readonly READER_GRACE_SECONDS=$READER_GRACE|" \
         -e "s|^readonly DOCKER_RELOAD_SECONDS=.*|readonly DOCKER_RELOAD_SECONDS=1|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
+        -e "s|^readonly UNSHARE=.*|readonly UNSHARE=$stubs/unshare|" -e "s|^readonly MOUNT=.*|readonly MOUNT=$stubs/mount|" \
+        -e "s|^readonly FIND=.*|readonly FIND=$stubs/find|" -e "s|^readonly STAT=.*|readonly STAT=$stubs/stat|" \
+        -e "s|^readonly PROBE_FILE=.*|readonly PROBE_FILE=$work/lock/probe|" -e "s|^readonly PROBE_SECONDS=.*|readonly PROBE_SECONDS=2|" \
+        -e "s|^readonly SANDBOX_OPTIONAL_TARGETS=.*|readonly SANDBOX_OPTIONAL_TARGETS=()|" \
         -e "s|^readonly OSV_CAP_BYTES=.*|readonly OSV_CAP_BYTES=\${TEST_OSV_CAP:-2147483648}|" \
         "$SCRIPT" >"$target"
     if [[ -n "$mutant" ]]; then
+        cp -- "$target" "$target.plain"
         sed -i -e "$(mutant_expression "$mutant")" "$target"
-        if cmp -s "$SCRIPT" "$target"; then
-            printf 'FAIL: mutant %s changed nothing\n' "$mutant" >&2
+        if cmp -s "$target.plain" "$target"; then
+            printf 'FAIL: mutant %s changed nothing\n' "$mutant" >&3
             exit 1
         fi
     fi
@@ -323,6 +412,58 @@ plant_leaf() {
     printf 'populated %s\n' "$1" >"$work/cgroup/ostyr-fetch-feeds/run/cgroup.events"
     : >"$work/cgroup/ostyr-fetch-feeds/run/cgroup.procs"
     : >"$work/cgroup/ostyr-fetch-feeds/run/cgroup.kill"
+}
+
+expect_refused_before_any_fetch() {
+    local label="$1" message="$2" status curl_calls
+    rm -rf "$work/stubs/calls" "$work/stubs/docker.log"
+    status="$(run_script)"
+    curl_calls="$(find "$work/stubs/calls" -name '*.curl' 2>/dev/null | wc -l | tr -d ' ')"
+    check "$label: exit non-zero" "$status" 1
+    check "$label: named" "$(grep -c -F -e "$message" "$work/err.log")" 1
+    check "$label: no download was attempted" "$curl_calls" 0
+}
+
+sandbox_refusals() {
+    local fixtures="$work/stubs/fixtures"
+    make_fixtures "$fixtures" sandbox
+    : >"$fixtures/unshare.fail"
+    expect_refused_before_any_fetch "unshare failing" "unshare failed: Operation not permitted"
+    rm -f "$fixtures/unshare.fail"
+    sed -i "s|^readonly UNSHARE=.*|readonly UNSHARE=$work/missing/unshare|" "$work/compose/fetch-feeds.sh"
+    expect_refused_before_any_fetch "unshare missing" "is missing: cannot create a private mount and IPC namespace for uid"
+    sed -i "s|^readonly UNSHARE=.*|readonly UNSHARE=$work/stubs/unshare|" "$work/compose/fetch-feeds.sh"
+    : >"$fixtures/unshare.nons"
+    expect_refused_before_any_fetch "a sandbox mode outside a new mount namespace" "the sandbox mode runs outside a new mount namespace: refusing to run"
+    rm -f "$fixtures/unshare.nons"
+    : >"$fixtures/mount.fail"
+    expect_refused_before_any_fetch "a failing tmpfs mount" "cannot mount a private tmpfs over /var/tmp: refusing to run"
+    rm -f "$fixtures/mount.fail"
+    : >"$fixtures/mount.failmq"
+    expect_refused_before_any_fetch "a failing mqueue mount" "cannot mount a private mqueue over /dev/mqueue: refusing to run"
+    rm -f "$fixtures/mount.failmq"
+    : >"$fixtures/stat.wrong"
+    expect_refused_before_any_fetch "a target that is not a tmpfs after the mount" "is not a private tmpfs after the mount: refusing to run"
+    rm -f "$fixtures/stat.wrong"
+    : >"$fixtures/stat.wrongmq"
+    expect_refused_before_any_fetch "a mqueue that is not an mqueue after the mount" "is not a private mqueue after the mount: refusing to run"
+    rm -f "$fixtures/stat.wrongmq"
+    printf '%s\n' '/srv/other' >"$fixtures/find.extra"
+    expect_refused_before_any_fetch "a directory the uid can write outside the mounts" "uid 0 can write /srv/other outside its private mounts: refusing to run"
+    rm -f "$fixtures/find.extra"
+    : >"$fixtures/find.nomq"
+    expect_refused_before_any_fetch "a private mount the probe does not see" "the private mount over /dev/mqueue is not seen by uid"
+    rm -f "$fixtures/find.nomq"
+    : >"$fixtures/find.fail"
+    expect_refused_before_any_fetch "a probe that fails" "or its writable directories could not be listed: refusing to run"
+    rm -f "$fixtures/find.fail"
+    : >"$fixtures/find.hang"
+    expect_refused_before_any_fetch "a probe that hangs" "or its writable directories could not be listed: refusing to run"
+    rm -f "$fixtures/find.hang"
+    printf 'weird\001dir\n' >"$fixtures/find.extra"
+    expect_refused_before_any_fetch "an unprintable path is shown with a placeholder" "uid 0 can write weird?dir outside its private mounts: refusing to run"
+    rm -f "$fixtures/find.extra"
+    check "a clean probe lets the run through" "$(run_script)" 0
 }
 
 run_all() {
@@ -364,7 +505,7 @@ run_all() {
     check "every setpriv call drops groups, capabilities and privileges" "$(grep -c -e '--clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs' "$work/stubs/setpriv.log")" "$(count_lines "$work/stubs/setpriv.log")"
     check "every child is written to the leaf's cgroup.procs by its own subshell (one pid each, the pid of its timeout)" \
         "$(while read -r pid; do grep -c 'setsid' "$work/stubs/calls/$pid.timeout" 2>/dev/null || true; done <"$work/stubs/procs.log" | sort -u | tr '\n' ' ')" "1 "
-    check "one pid is written for every uid child" "$(count_lines "$work/stubs/procs.log")" "$(count_lines "$work/stubs/curl.log" | awk '{print $1 + 0}' | awk -v headers="$(grep -c . "$work/stubs/curl.log")" '{print $1 + headers + 1}')"
+    check "one pid is written for every uid child" "$(count_lines "$work/stubs/procs.log")" "$(count_lines "$work/stubs/curl.log" | awk '{print $1 + 0}' | awk -v headers="$(grep -c . "$work/stubs/curl.log")" '{print $1 + headers + 2}')"
     check "no leaf is left" "$(find "$work/cgroup" -mindepth 2 | wc -l | tr -d ' ')" 0
 
     collect timeout timeouts
@@ -386,6 +527,19 @@ run_all() {
     check "every pid written to the leaf is the pid of a uid child's timeout" "$placed_ok" "$children"
     check "one pid is written per uid child" "$(count_lines "$work/stubs/procs.log")" "$(grep -F 'setsid' "$work/stubs/timeouts.log" | wc -l | tr -d ' ')"
     check "the leaf is killed once per uid child and once at the start probe" "$(grep -c 'cgroup.kill' "$work/stubs/tee.log")" "$((children + 1))"
+
+    collect unshare unshare
+    collect unsharecwd unsharecwd
+    collect setprivcwd setprivcwd
+    check "every unshare starts from the root directory, not the caller's" "$(sort -u "$work/stubs/unsharecwd.log" | tr '\n' ' ')" "/ "
+    check "every uid child runs from the root directory" "$(sort -u "$work/stubs/setprivcwd.log" | tr '\n' ' ')" "/ "
+    collect mount mount
+    local all_children_namespaced
+    all_children_namespaced="$(grep -c -x -e '--mount --ipc --propagation private -- /bin/bash -p .*/compose/fetch-feeds.sh --sandbox-child -- /usr/bin/setsid .*setpriv .*' "$work/stubs/unshare.log" 2>/dev/null || true)"
+    check "every uid child (probe included) runs through unshare --mount --ipc --propagation private" "$all_children_namespaced" "$children"
+    check "no uid child is started outside the sandbox mode" "$(count_lines "$work/stubs/unshare.log")" "$children"
+    check "every child mounts a capped tmpfs over each of the four targets" "$(grep -c -x -e '-n -t tmpfs -o size=64m,nr_inodes=4096,mode=1777,nosuid,nodev,noexec tmpfs /\(tmp\|var/tmp\|dev/shm\|run/lock\)' "$work/stubs/mount.log")" "$((children * 4))"
+    check "every child mounts a private mqueue" "$(grep -c -x -e '-n -t mqueue -o nosuid,nodev,noexec mqueue /dev/mqueue' "$work/stubs/mount.log")" "$children"
 
     local inode_before
     inode_before="$(stat -c %i "$feeds/osv-debian.zip" 2>/dev/null)"
@@ -683,6 +837,8 @@ run_all() {
     status="$(run_script)"
     check "a world-writable feeds directory is refused" "$status" 1
     chmod 0755 "$feeds"
+
+    sandbox_refusals
 }
 
 if [[ "${1:-}" == mutants ]]; then
