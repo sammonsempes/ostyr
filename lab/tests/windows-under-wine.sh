@@ -10,12 +10,26 @@ readonly CRATE_TIMEOUT="${WINE_CRATE_TIMEOUT:-1500}"
 readonly LOG_DIR="$ROOT/target/wine-logs"
 
 export PATH="$HOME/.cargo/bin:$PATH"
-export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wine-prefix}"
+readonly BASE_PREFIX="${WINEPREFIX:-$ROOT/target/wine-prefix}"
+readonly RUN_PREFIX="$ROOT/target/wine-run-$$"
+export WINEPREFIX="$RUN_PREFIX"
 export WINEDEBUG=-all
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine64
 
 cd "$ROOT" || exit 1
 mkdir -p "$LOG_DIR"
+
+reap_wine() {
+    local status=$?
+    trap - EXIT
+    "$ROOT/lab/tests/wine-reap.sh" "$RUN_PREFIX" || status=1
+    rm -rf "$RUN_PREFIX"
+    exit "$status"
+}
+trap reap_wine EXIT
+if [ -d "$BASE_PREFIX" ]; then
+    cp -a "$BASE_PREFIX" "$RUN_PREFIX"
+fi
 
 if ! command -v wine64 >/dev/null; then
     echo "windows-under-wine.sh: wine64 missing, run lab/setup-wine.sh" >&2
