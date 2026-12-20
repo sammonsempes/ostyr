@@ -83,9 +83,14 @@ pub async fn stop(running: Running) -> Result<(), Box<dyn Error>> {
 
 
 pub async fn send(address: SocketAddr, method: &str, headers: &[(&str, &str)], body: &str) -> Result<Reply, Box<dyn Error>> {
+    send_to(address, "/verify", method, headers, body).await
+}
+
+
+pub async fn send_to(address: SocketAddr, path: &str, method: &str, headers: &[(&str, &str)], body: &str) -> Result<Reply, Box<dyn Error>> {
     let mut stream = TcpStream::connect(address).await?;
     let lines: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
-    let request = format!("{method} /verify HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{lines}\r\n{body}");
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{lines}\r\n{body}");
     stream.write_all(request.as_bytes()).await?;
     let mut bytes = Vec::new();
     tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut bytes)).await??;
@@ -162,8 +167,8 @@ async fn a_trusted_forwarder_gets_the_whole_decision_over_the_real_server() -> T
     assert_eq!(head.status, STATUS_OK);
     let anonymous = send(running.address, "GET", &forwarded_headers("a=b", &[]), "").await?;
     assert_eq!(anonymous.status, STATUS_FOUND);
-    let wanted = format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2F");
-    assert_eq!(header(&anonymous, "location"), Some(wanted.as_str()));
+    let wanted = format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2F&sb=");
+    assert!(header(&anonymous, "location").is_some_and(|found| found.starts_with(&wanted)));
     let posted = send(running.address, "POST", &forwarded_headers(&cookie, &[]), "").await?;
     assert_ne!(posted.status, STATUS_OK);
     assert!(header(&posted, "remote-user").is_none());
@@ -361,5 +366,37 @@ async fn a_key_file_that_never_loaded_is_applied_live_once_a_good_one_is_written
     assert_eq!(send(running.address, "GET", &headers, "").await?.status, STATUS_UNAVAILABLE);
     secret(&environment.key_file, &crate::fixture::SESSION_KEY)?;
     assert_eq!(status_until(running.address, &headers, STATUS_OK).await?, STATUS_OK);
+    stop(running).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exchange_route_is_served_with_its_own_headers_and_refuses_what_it_does_not_know() -> TestResult {
+    let environment = world()?;
+    let running = start(environment.arguments.clone()).await?;
+    let known = [("Forwarded", CLIENT), ("X-Forwarded-Host", WIKI)];
+    let unknown = send_to(running.address, "/.ostyr/sso/exchange?code=short", "GET", &known, "").await?;
+    assert_eq!(unknown.status, STATUS_BAD);
+    let missing = send_to(
+        running.address,
+        "/.ostyr/sso/exchange?code=Zm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9",
+        "GET",
+        &known,
+        "",
+    )
+    .await?;
+    assert_eq!(missing.status, STATUS_FORBIDDEN);
+    assert_eq!(header(&missing, "cache-control"), Some("no-store"));
+    assert_eq!(header(&missing, "referrer-policy"), Some("no-referrer"));
+    assert_eq!(header(&missing, "x-content-type-options"), Some("nosniff"));
+    let direct = send_to(
+        running.address,
+        "/.ostyr/sso/exchange?code=Zm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9vYmFyZm9",
+        "GET",
+        &[("X-Forwarded-Host", WIKI)],
+        "",
+    )
+    .await?;
+    assert_eq!(direct.status, STATUS_BAD);
     stop(running).await
 }

@@ -8,6 +8,7 @@ use axum::response::Response;
 use axum::Extension;
 use core_api::model::{ForwardedBy, Requirement};
 use forward_auth::admission::{admit, new_admission, note_word, warn_due, Busy};
+use forward_auth::codes::digest_text;
 use forward_auth::endpoint::{
     build_response, busy_verdict, parts_of, unread_body, verify_endpoint, word_of, Runtime, REMOTE_GROUPS, REMOTE_USER, WORD_UNAVAILABLE,
 };
@@ -158,10 +159,16 @@ async fn the_other_answers_are_counted_and_all_carry_no_store() -> TestResult {
     )
     .await?;
     assert_eq!(redirect.status(), StatusCode::FOUND);
-    assert_eq!(
-        header_of(&redirect, "location").as_deref(),
-        Some(format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2F").as_str())
-    );
+    let location = header_of(&redirect, "location").ok_or("no location")?;
+    let (head, binding) = location.split_once("&sb=").ok_or("no sb")?;
+    assert_eq!(head, format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2F"));
+    let start = header_of(&redirect, "set-cookie").ok_or("no start cookie")?;
+    let started = start
+        .strip_prefix("__Host-ostyr-sso-start=")
+        .and_then(|rest| rest.split(';').next())
+        .ok_or("bad start cookie")?;
+    assert_eq!(digest_text(started), binding);
+    assert!(start.ends_with("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600"));
     let only_post: Vec<(String, String)> = [("x-forwarded-host", WIKI), ("x-forwarded-uri", "/"), ("x-forwarded-method", "POST")]
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
@@ -334,6 +341,8 @@ fn full_parts(full: &Runtime) -> Runtime {
         admission: new_admission(1, 1),
         counts: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         clock: full.clock,
+        random: full.random,
+        codes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
     }
 }
 
@@ -442,7 +451,21 @@ fn every_answer_has_its_status_and_a_bad_header_value_is_a_503() -> TestResult {
             },
             StatusCode::OK,
         ),
-        (Verdict::Login("https://x".to_owned()), StatusCode::FOUND),
+        (
+            Verdict::Login {
+                location: "https://x".to_owned(),
+                cookie: "a=b".to_owned(),
+            },
+            StatusCode::FOUND,
+        ),
+        (Verdict::NotAllowed("w"), StatusCode::METHOD_NOT_ALLOWED),
+        (
+            Verdict::Redeemed {
+                location: "/a".to_owned(),
+                cookies: ["a=b".to_owned(), "c=d".to_owned()],
+            },
+            StatusCode::FOUND,
+        ),
         (Verdict::Unauthorized("https://x".to_owned()), StatusCode::UNAUTHORIZED),
         (Verdict::Forbidden("w"), StatusCode::FORBIDDEN),
         (Verdict::BadRequest("w"), StatusCode::BAD_REQUEST),
@@ -451,7 +474,10 @@ fn every_answer_has_its_status_and_a_bad_header_value_is_a_503() -> TestResult {
     ];
     for (answer, status) in &cases {
         assert_eq!(parts_of(answer).0, *status);
-        assert_eq!(word_of(answer).is_none(), matches!(answer, Verdict::Allow { .. }));
+        assert_eq!(
+            word_of(answer).is_none(),
+            matches!(answer, Verdict::Allow { .. } | Verdict::Redeemed { .. })
+        );
     }
     let broken = build_response(StatusCode::OK, &[(REMOTE_USER, "a\nb")]);
     assert_eq!(broken.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -481,5 +507,42 @@ fn the_route_is_public_for_get_and_head_only() -> TestResult {
     assert_eq!(keys, vec![format!("GET {VERIFY_PATH}"), format!("HEAD {VERIFY_PATH}")]);
     assert!(table.values().all(|rule| rule.requirement == Requirement::Public && !rule.sensitive));
     let _router = verify_router();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn only_the_302_sets_a_cookie_and_every_other_answer_sets_none() -> TestResult {
+    let world = world()?;
+    let runtime = Arc::new(runtime_of(&world)?);
+    let good = cookie_header(&cookie_for(&world, "alice", &["staff"], WIKI, NOW)?);
+    let other = cookie_header(&cookie_for(&world, "alice", &["other"], WIKI, NOW)?);
+    let post: Vec<(String, String)> = [("x-forwarded-host", WIKI), ("x-forwarded-uri", "/"), ("x-forwarded-method", "POST")]
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    let cases = [
+        (forwarded(&[("cookie", &good)]), StatusCode::OK),
+        (forwarded(&[("cookie", &other)]), StatusCode::FORBIDDEN),
+        (post, StatusCode::UNAUTHORIZED),
+        (forwarded(&[]), StatusCode::FOUND),
+    ];
+    for (headers, status) in cases {
+        let response = ask(&runtime, Asked { headers, ..asked(&[])? }).await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers().get("set-cookie").is_some(), status == StatusCode::FOUND, "{status}");
+    }
+    let mut failing = runtime_of(&world)?;
+    failing.rights = None;
+    let unavailable = ask(
+        &Arc::new(failing),
+        Asked {
+            headers: forwarded(&[]),
+            ..asked(&[])?
+        },
+    )
+    .await?;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(unavailable.headers().get("set-cookie").is_none());
     Ok(())
 }

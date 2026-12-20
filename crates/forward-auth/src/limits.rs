@@ -86,3 +86,45 @@ pub const VERIFY_PER_SOURCE: usize = 16;
 
 
 pub const HTTPS_PORT_SUFFIX: &str = ":443";
+
+
+pub const MAX_RD_BYTES: usize = 2_400;
+
+
+pub const MAX_RD_QUERY_BYTES: usize = 7_300;
+
+
+pub const MAX_LOGIN_BODY_BYTES: usize = 16_384;
+
+
+pub const LOGIN_CONTEXTS_PER_SOURCE: usize = 4;
+
+
+pub const LOGIN_CONTEXTS_MAX: usize = 4_096;
+
+
+pub const LOGIN_BINDING_BYTES: usize = 32;
+
+
+pub const LOGIN_BINDING_ENCODED: usize = 43;
+
+
+pub const CODE_SECONDS: u64 = 60;
+
+
+pub const CODES_MAX: usize = 4_096;
+
+
+pub const CODES_PER_SOURCE_MAX: usize = 16;
+
+
+pub const CODE_BYTES: usize = 32;
+
+
+pub const CODE_ENCODED: usize = 43;
+
+
+pub const MAX_EXCHANGE_QUERY_BYTES: usize = 64;
+
+
+pub const REDEEMED_COOKIES: usize = 2;

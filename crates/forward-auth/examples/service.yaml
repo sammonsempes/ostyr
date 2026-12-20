@@ -3,3 +3,7 @@ login_url: https://auth.example.org/login
 session_seconds: 28800
 current_key_id: k1
 current_key_file: /run/secrets/forward_auth_session_key
+oidc_file: /etc/ostyr-forward-auth/oidc.yaml
+oidc_secret_file: /run/secrets/forward_auth_oidc_secret
+oidc_ca_file: /etc/ostyr-forward-auth/zitadel-ca.pem
+zitadel_file: /etc/ostyr-forward-auth/zitadel.yaml

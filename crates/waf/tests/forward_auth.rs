@@ -322,7 +322,7 @@ fn the_session_cookie_is_stripped_from_the_upstream_request_of_a_protected_route
     assert!(at(auth_call, "/headers/request").get("replace").is_none());
     let unprotected = find("b.test").and_then(|route| route.pointer("/handle/0")).ok_or("no open upstream")?;
     assert!(at(unprotected, "/headers/request").get("replace").is_none());
-    assert_eq!(SSO_COOKIE_PATTERN, "(^|;)[ \\t]*__Host-ostyr-sso[ \\t]*=[^;]*");
+    assert_eq!(SSO_COOKIE_PATTERN, "(^|;)[ \\t]*__Host-ostyr-sso(-start)?[ \\t]*=[^;]*");
     Ok(())
 }
 

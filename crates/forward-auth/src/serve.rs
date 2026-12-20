@@ -2,24 +2,30 @@
 
 use crate::admission::default_admission;
 use crate::endpoint::{verify_endpoint, Runtime};
+use crate::exchange::exchange_endpoint;
 use crate::keyfile::{keys_loader, keys_state, unloaded_keys};
 use crate::limits::VERIFY_PERMITS;
 use crate::load::{rights_loader, unloaded_rights};
+use crate::login::{index_endpoint, login_endpoint, logout_endpoint, script_endpoint, LoginRuntime};
+use crate::login_config::{login_loader, login_state, unloaded_login};
+use crate::login_flow::{finish_endpoint, start_endpoint};
+use crate::login_page::LOGIN_SCRIPT_PATH;
 use crate::rights::rights_state;
 use crate::serve_error::ServeError;
 use crate::service_settings::{key_files_of, load_service_settings, open_service_engine, ACTOR, AUDIT_TENANT};
 use crate::types::{KeyFiles, ReloadGuards, ReloadJob};
 use arc_swap::ArcSwap;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::logging::reloadable_dispatch;
 use core_api::reload::current_entry;
-use core_api::routes::{route_key, PUBLIC_RULE};
+use core_api::routes::{route_key, PUBLIC_RULE, SENSITIVE_PUBLIC_RULE};
 use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
 use core_api::types::{AccessTable, LogLevelHandle, SharedListener, SharedState, StartupReloadFn};
 use core_audit::error::AuditError;
 use core_audit::log::append_declared;
+use core_auth::random::os_random;
 use core_config::error::ConfigError;
 use core_config::load::load_module;
 use core_config::reload::{reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -35,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use waf::limits::SSO_EXCHANGE_PATH;
 
 
 pub const VERIFY_PATH: &str = "/verify";
@@ -55,6 +62,24 @@ pub const RIGHTS_REQUEST: &str = "forward-auth-rights-reload";
 pub const KEYS_REQUEST: &str = "forward-auth-keys-reload";
 
 
+pub const LOGIN_REQUEST: &str = "forward-auth-login-reload";
+
+
+pub const ROOT_PATH: &str = "/";
+
+
+pub const LOGIN_PATH: &str = "/login";
+
+
+pub const START_PATH: &str = "/login/start";
+
+
+pub const FINISH_PATH: &str = "/login/finish";
+
+
+pub const LOGOUT_PATH: &str = "/logout";
+
+
 pub const SIGHUP: i32 = 1;
 
 
@@ -70,11 +95,70 @@ pub fn verify_router() -> Router<SharedState> {
 }
 
 
+/// The reserved exchange route of every protected host: `GET` only.
+pub fn exchange_router() -> Router<SharedState> {
+    Router::new().route(SSO_EXCHANGE_PATH, get(exchange_endpoint))
+}
+
+
+/// The exchange route is `Public` and `sensitive`: the single-use code and the start cookie are the credentials.
+pub fn exchange_access() -> AccessTable {
+    std::iter::once((route_key("GET", SSO_EXCHANGE_PATH), SENSITIVE_PUBLIC_RULE)).collect()
+}
+
+
+/// The login routes of the auth host; each answers 404 for any other host.
+pub fn login_router() -> Router<SharedState> {
+    Router::new()
+        .route(ROOT_PATH, get(index_endpoint))
+        .route(LOGIN_PATH, get(login_endpoint))
+        .route(LOGIN_SCRIPT_PATH, get(script_endpoint))
+        .route(START_PATH, post(start_endpoint))
+        .route(FINISH_PATH, post(finish_endpoint))
+        .route(LOGOUT_PATH, post(logout_endpoint))
+}
+
+
+/// Every login route is `Public` and `sensitive`: core-api's edge, limiter and body deadline run before any handler.
+pub fn login_access() -> AccessTable {
+    [
+        ("GET", ROOT_PATH),
+        ("HEAD", ROOT_PATH),
+        ("GET", LOGIN_PATH),
+        ("HEAD", LOGIN_PATH),
+        ("GET", LOGIN_SCRIPT_PATH),
+        ("HEAD", LOGIN_SCRIPT_PATH),
+    ]
+    .into_iter()
+    .chain([("POST", START_PATH), ("POST", FINISH_PATH), ("POST", LOGOUT_PATH)])
+    .map(|(method, path)| (route_key(method, path), SENSITIVE_PUBLIC_RULE))
+    .collect()
+}
+
+
 /// The route is `Public`: the session cookie it reads, not a core-api session, is the credential. `HEAD` is the same route.
 pub fn verify_access() -> AccessTable {
     ["GET", "HEAD"]
         .into_iter()
         .map(|method| (route_key(method, VERIFY_PATH), PUBLIC_RULE))
+        .collect()
+}
+
+
+/// The files the login engine watches: the service file and every file it names.
+pub fn watched_login_files(settings: &crate::service_settings::ServiceSettings, service_file: &Path) -> Vec<PathBuf> {
+    std::iter::once(service_file.to_path_buf())
+        .chain(
+            [
+                &settings.oidc_file,
+                &settings.oidc_secret_file,
+                &settings.oidc_ca_file,
+                &settings.zitadel_file,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        )
         .collect()
 }
 
@@ -193,6 +277,7 @@ pub async fn serve_with(arguments: &[String], listener: SharedListener, log: Opt
     }?;
     let loaded = load_module(module_file)?;
     let baseline = load_service_settings(&service_file)?;
+    let login_baseline = baseline.clone();
     let rights_file = baseline.rights_file.clone();
     let watched_keys = watched_key_files(&key_files_of(&baseline), &service_file);
     let service = first_engine(
@@ -216,19 +301,28 @@ pub async fn serve_with(arguments: &[String], listener: SharedListener, log: Opt
         engine_context(&service_file, KEYS_REQUEST),
         unloaded_keys,
     );
+    let login_engine = engine_or_pending(
+        login_loader(service_file.clone()),
+        login_state,
+        module_audit(listener.clone()),
+        engine_context(&service_file, LOGIN_REQUEST),
+        unloaded_login,
+    );
+    let watched_login = watched_login_files(&login_baseline, &service_file);
     let jobs: Vec<ReloadJob> = service
         .iter()
         .map(|engine| reload_job(engine, vec![service_file.clone()], spawn))
         .chain([
             reload_job(&rights, vec![rights_file.clone()], spawn),
             reload_job(&keys, watched_keys.clone(), spawn),
+            reload_job(&login_engine, watched_login, spawn),
         ])
         .collect();
     let _guards = jobs.iter().map(|job| job()).collect::<Result<Vec<_>, ServeError>>()?;
     let startup: Vec<StartupReloadFn> = service
         .iter()
         .map(startup_reload)
-        .chain([startup_reload(&rights), startup_reload(&keys)])
+        .chain([startup_reload(&rights), startup_reload(&keys), startup_reload(&login_engine)])
         .collect();
     let runtime = Arc::new(Runtime {
         service,
@@ -237,12 +331,27 @@ pub async fn serve_with(arguments: &[String], listener: SharedListener, log: Opt
         admission: default_admission(VERIFY_PERMITS),
         counts: Mutex::new(BTreeMap::new()),
         clock: unix_now,
+        random: os_random,
+        codes: Mutex::new(BTreeMap::new()),
+    });
+    let login = Arc::new(LoginRuntime {
+        config: login_engine,
+        contexts: Mutex::new(BTreeMap::new()),
+        ceremonies: Mutex::new(BTreeMap::new()),
     });
     tokio::spawn(announce(listener.clone()));
     run_loaded(
         module_file,
         loaded,
-        (verify_router().layer(Extension(runtime)), verify_access(), Vec::new()),
+        (
+            verify_router()
+                .merge(exchange_router())
+                .merge(login_router())
+                .layer(Extension(runtime))
+                .layer(Extension(login)),
+            verify_access().into_iter().chain(exchange_access()).chain(login_access()).collect(),
+            Vec::new(),
+        ),
         &[],
         listener,
         log,
