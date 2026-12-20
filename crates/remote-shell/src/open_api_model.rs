@@ -1,6 +1,6 @@
 use crate::access_api_model::Refusal;
 use crate::open::OpenRefusal;
-use crate::types::{AgentsFn, AppendFn, CriticalityFn, IssuerFn, PolicyFn, SharedIssue, SharedStore};
+use crate::types::{AgentsFn, AppendFn, IssuerFn, PolicyFn, SharedIssue, SharedStore};
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,6 @@ pub struct OpenBackend {
     pub store: SharedStore,
     pub policy: PolicyFn,
     pub agents: AgentsFn,
-    pub criticality: CriticalityFn,
     pub issuer: IssuerFn,
     pub append: AppendFn,
 }
@@ -60,6 +59,7 @@ pub struct Subject {
     pub session_id: String,
     pub asset: String,
     pub ticket: String,
+    pub criticality: String,
 }
 
 

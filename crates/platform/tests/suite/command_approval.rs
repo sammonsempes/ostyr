@@ -288,6 +288,7 @@ fn map_of(tenant: &str, pairs: &[(&str, &str)]) -> remote_shell::agent_map::Agen
             .iter()
             .map(|(asset, agent)| ((*asset).to_owned(), (*agent).to_owned()))
             .collect::<BTreeMap<_, _>>(),
+        criticality: BTreeMap::new(),
     }
 }
 
@@ -865,6 +866,29 @@ async fn the_threshold_is_the_live_policy_file_and_the_map_is_a_live_file() -> T
     fs::write(&approval.agent_file, "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web09\n")?;
     assert!(matches!(reload(&approval.agents), ReloadOutcome::Applied { .. }));
     assert_eq!(asset_of(&remote_shell_map(&site)?, "acme", "agent1").as_deref(), Some("web09"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_class_in_the_agent_map_never_changes_the_commands_gate() -> TestResult {
+    let site = site_of(FULL).await?;
+    rows_of(&site).criticality = vec![["low".to_owned(), "declared".to_owned()]];
+    let approval = site.runtime.approval.as_ref().ok_or("no approval runtime")?;
+    let (agent_file, agents) = (&approval.agent_file, &approval.agents);
+    fs::write(
+        agent_file,
+        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n    criticality: critical\n",
+    )?;
+    assert!(matches!(reload(agents), ReloadOutcome::Applied { .. }));
+    assert_eq!(update_with(&site, None).await?.0, STATUS_CREATED);
+    rows_of(&site).criticality = vec![["critical".to_owned(), "declared".to_owned()]];
+    fs::write(
+        agent_file,
+        "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n    criticality: low\n",
+    )?;
+    assert!(matches!(reload(agents), ReloadOutcome::Applied { .. }));
+    assert_eq!(update_with(&site, None).await?.1, "approval_required");
     Ok(())
 }
 

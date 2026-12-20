@@ -1,0 +1,13 @@
+tenant: homelab
+agents:
+  - agent_id: agent-server-1
+    asset: server-1
+    criticality: high
+  - agent_id: agent-server-2
+    asset: server-2
+    criticality: high
+  - agent_id: agent-vault-1
+    asset: vault-1
+    criticality: critical
+  - agent_id: agent-workstation-1
+    asset: workstation-1

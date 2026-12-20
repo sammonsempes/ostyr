@@ -9,7 +9,6 @@ use crate::policy::ValidatedPolicy;
 use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
 use crate::sign_model::{OrderRequest, Ordered};
 use crate::store_model::{ListFilter, Page, SessionRow, Statement};
-use cmdb::model::Criticality;
 use core_api::types::SharedState;
 use core_audit::model::NewEntry;
 use core_auth::types::RoleSet;
@@ -80,10 +79,6 @@ pub type IssuerFn = Arc<dyn Fn() -> crate::open_api_model::Issuer + Send + Sync>
 
 /// The opening policy in force now.
 pub type PolicyFn = Arc<dyn Fn() -> ValidatedPolicy + Send + Sync>;
-
-
-/// The declared criticality of an asset: tenant and asset in, `None` when no declared row exists.
-pub type CriticalityFn = Arc<dyn Fn(&str, &str) -> Option<Criticality> + Send + Sync>;
 
 
 /// The agent map snapshot in force for a tenant, read once per request.

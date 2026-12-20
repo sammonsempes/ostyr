@@ -1,7 +1,7 @@
 use crate::access_api::{denied_outcome, no_store, read_bounded, refusal_of_request, refusal_of_store, refusal_response, rule_of};
 use crate::access_api::{BAD_REQUEST, INTERNAL, NOT_FOUND, REASON_OK};
 use crate::access_api_model::Refusal;
-use crate::agent_map::{resolve_agent, AgentMap};
+use crate::agent_map::{resolve_entry, word_of_criticality, CRITICAL_WORD};
 use crate::api::{rfc3339, scope_of};
 use crate::approval::evidence_of;
 use crate::approval_model::ApproverStanding;
@@ -50,7 +50,7 @@ pub const AUDIT_OPEN: &str = "shell.open";
 
 
 /// `shell_id`, never `session_id`: the audit redacts every key with a `session` segment; the session id is also the record's target.
-pub const AUDIT_KEYS: [&str; 4] = ["shell_id", "asset", "ticket", "reason"];
+pub const AUDIT_KEYS: [&str; 5] = ["shell_id", "asset", "ticket", "criticality", "reason"];
 
 
 pub const NO_VALUE: &str = "-";
@@ -284,16 +284,10 @@ pub async fn evidence_for(
 
 
 /// The decision is `recompute`, which calls `decide_open`: nothing is burnt when it refuses.
-pub fn check_open_now(
-    inputs: &SignInputs<'_>,
-    agents: &AgentMap,
-    (tenant, user, row): (&str, &str, &RequestRow),
-    now: Seconds,
-) -> Result<(), Failure> {
-    recompute(inputs, &open_request(tenant, user, row), now).map_err(|error| refusal_of_sign(&error))?;
-    resolve_agent(agents, tenant, &row.asset)
-        .map(|_identity| ())
-        .ok_or(Failure::Fixed(ASSET_UNAVAILABLE))
+pub fn check_open_now(inputs: &SignInputs<'_>, (tenant, user, row): (&str, &str, &RequestRow), now: Seconds) -> Result<(), Failure> {
+    recompute(inputs, &open_request(tenant, user, row), now)
+        .map(|_decision| ())
+        .map_err(|error| refusal_of_sign(&error))
 }
 
 
@@ -317,15 +311,17 @@ pub async fn open_outcome(caller: &Caller, subject: &mut Subject, body: Body) ->
     let policy = (backend.policy)();
     let catalog = caller.app.catalog.load_full();
     let roles: RoleSet = roles_of(&caller.app, &tenant, &caller.user).into_iter().collect();
+    let agents = (backend.agents)(&tenant).ok_or(ASSET_UNAVAILABLE)?;
+    let (_identity, criticality) = resolve_entry(&agents, &tenant, &row.asset).ok_or(ASSET_UNAVAILABLE)?;
+    subject.criticality = criticality.map_or(CRITICAL_WORD, word_of_criticality).to_owned();
     let inputs = SignInputs {
         policy: &policy,
         catalog: &catalog,
         requester_roles: &roles,
-        criticality: (backend.criticality)(&tenant, &row.asset),
+        criticality,
         evidence: &evidence,
     };
-    let agents = (backend.agents)(&tenant).ok_or(ASSET_UNAVAILABLE)?;
-    check_open_now(&inputs, &agents, (&tenant, &caller.user, &row), now)?;
+    check_open_now(&inputs, (&tenant, &caller.user, &row), now)?;
     let session = register_session(&mut exec, &scope, (&request_id, &caller.user), now).await?;
     let issuer = (backend.issuer)();
     let signing = Signing {
@@ -381,6 +377,7 @@ pub fn audit_entry(caller: &Caller, subject: &Subject, outcome: (Outcome, &str))
         ("shell_id", subject.session_id.as_str()),
         ("asset", subject.asset.as_str()),
         ("ticket", subject.ticket.as_str()),
+        ("criticality", subject.criticality.as_str()),
         ("reason", outcome.1),
     ]
     .into_iter()
@@ -427,6 +424,7 @@ pub async fn open_flow(caller: &Caller, body: Body) -> Response {
         session_id: NO_VALUE.to_owned(),
         asset: NO_VALUE.to_owned(),
         ticket: NO_VALUE.to_owned(),
+        criticality: NO_VALUE.to_owned(),
     };
     let answered = match open_outcome(caller, &mut subject, body).await {
         Ok(view) => {

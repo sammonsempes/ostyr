@@ -1,6 +1,7 @@
 use crate::grammar::valid_reference;
 use agent_channel::identity::valid_component;
 use agent_channel::model::Identity;
+use cmdb::model::Criticality;
 use core_config::error::ConfigError;
 use core_config::parse::{open_regular, parse_document, read_text_capped, MAX_FILE_BYTES};
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
@@ -26,6 +27,20 @@ pub const TOO_MANY_ENTRIES: &str = "too many agent entries";
 pub const STATE_PREFIX: &str = "agents.";
 
 
+pub const CRITICALITY_STATE_PREFIX: &str = "criticality.";
+
+
+pub const ABSENT_CRITICALITY_STATE: &str = "critical (absent)";
+
+
+pub const CRITICALITY_WORDS: [(&str, Criticality); 4] = [
+    ("low", Criticality::Low),
+    ("medium", Criticality::Medium),
+    ("high", Criticality::High),
+    ("critical", Criticality::Critical),
+];
+
+
 /// The operator-declared file: which agent serves which asset, for one tenant.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,14 +55,17 @@ pub struct AgentFile {
 pub struct AgentEntry {
     pub agent_id: String,
     pub asset: String,
+    #[serde(default)]
+    pub criticality: Option<String>,
 }
 
 
-/// A validated mapping: asset (byte-exact) to agent id, for one tenant.
+/// A validated mapping: asset (byte-exact) to agent id, for one tenant, and the declared class of the assets that have one (absent means critical).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentMap {
     pub tenant: String,
     pub agents: BTreeMap<String, String>,
+    pub criticality: BTreeMap<String, Criticality>,
 }
 
 
@@ -186,6 +204,32 @@ pub fn first_duplicate<'a>(keys: impl Iterator<Item = &'a str>) -> Option<(usize
 }
 
 
+/// The class a word names: exactly `low`, `medium`, `high` or `critical`, nothing else.
+pub fn criticality_of_word(word: &str) -> Option<Criticality> {
+    CRITICALITY_WORDS.iter().find_map(|(name, class)| (*name == word).then_some(*class))
+}
+
+
+/// The word of a class, as written in the file and in the audit.
+pub fn word_of_criticality(class: Criticality) -> &'static str {
+    match class {
+        Criticality::Low => "low",
+        Criticality::Medium => "medium",
+        Criticality::High => "high",
+        Criticality::Critical => CRITICAL_WORD,
+    }
+}
+
+
+pub const CRITICAL_WORD: &str = "critical";
+
+
+/// An absent class is valid (critical); a present one must be one of the four words.
+pub fn valid_criticality(entry: &AgentEntry) -> bool {
+    entry.criticality.as_deref().is_none_or(|word| criticality_of_word(word).is_some())
+}
+
+
 /// The first grammar failure, as the index and the field name (never the value).
 pub fn first_bad_entry(entries: &[AgentEntry]) -> Option<(usize, &'static str)> {
     entries.iter().enumerate().find_map(|(index, entry)| {
@@ -193,6 +237,8 @@ pub fn first_bad_entry(entries: &[AgentEntry]) -> Option<(usize, &'static str)> 
             Some((index, "agent_id"))
         } else if !valid_reference(&entry.asset) {
             Some((index, "asset"))
+        } else if !valid_criticality(entry) {
+            Some((index, "criticality"))
         } else {
             None
         }
@@ -212,9 +258,21 @@ pub fn validate_file(file: &str, parsed: AgentFile, tenant: &str) -> Result<Agen
     } else if let Some((first, second)) = first_duplicate(parsed.agents.iter().map(|entry| entry.agent_id.as_str())) {
         Err(refuse(file, format!("agents[{second}].agent_id repeats agents[{first}].agent_id")))
     } else {
+        let criticality = parsed
+            .agents
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .criticality
+                    .as_deref()
+                    .and_then(criticality_of_word)
+                    .map(|class| (entry.asset.clone(), class))
+            })
+            .collect();
         Ok(AgentMap {
             tenant: parsed.tenant,
             agents: parsed.agents.into_iter().map(|entry| (entry.asset, entry.agent_id)).collect(),
+            criticality,
         })
     }
 }
@@ -246,11 +304,20 @@ pub fn agent_loader(path: PathBuf, tenant: String) -> Box<LoaderFn<AgentMap>> {
 }
 
 
-/// One key per asset: `agents.<asset>` to the agent id.
+/// Two keys per asset: `agents.<asset>` to the agent id and `criticality.<asset>` to the class word (`critical (absent)` when none), so a class-only edit is a change.
 pub fn agent_state(map: &AgentMap) -> ConfigState {
     map.agents
         .iter()
-        .map(|(asset, agent_id)| (format!("{STATE_PREFIX}{asset}"), agent_id.clone()))
+        .flat_map(|(asset, agent_id)| {
+            let class = map
+                .criticality
+                .get(asset)
+                .map_or_else(|| ABSENT_CRITICALITY_STATE.to_owned(), |known| word_of_criticality(*known).to_owned());
+            [
+                (format!("{STATE_PREFIX}{asset}"), agent_id.clone()),
+                (format!("{CRITICALITY_STATE_PREFIX}{asset}"), class),
+            ]
+        })
         .collect()
 }
 
@@ -261,13 +328,19 @@ pub fn open_agent_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: Relo
 }
 
 
-/// Byte-exact on tenant and asset; the caller uses the returned identity for dispatch and the same asset string for the criticality lookup.
-pub fn resolve_agent(snapshot: &AgentMap, tenant: &str, asset: &str) -> Option<Identity> {
-    (snapshot.tenant == tenant)
-        .then(|| snapshot.agents.get(asset))
-        .flatten()
-        .map(|agent_id| Identity {
+/// Byte-exact on tenant and asset: the agent to dispatch to and the declared class (`None` is critical), both from this one snapshot.
+pub fn resolve_entry(snapshot: &AgentMap, tenant: &str, asset: &str) -> Option<(Identity, Option<Criticality>)> {
+    (snapshot.tenant == tenant).then(|| snapshot.agents.get(asset)).flatten().map(|agent_id| {
+        let identity = Identity {
             tenant: tenant.to_owned(),
             agent_id: agent_id.clone(),
-        })
+        };
+        (identity, snapshot.criticality.get(asset).copied())
+    })
+}
+
+
+/// Byte-exact on tenant and asset; the identity to dispatch to.
+pub fn resolve_agent(snapshot: &AgentMap, tenant: &str, asset: &str) -> Option<Identity> {
+    resolve_entry(snapshot, tenant, asset).map(|(identity, _class)| identity)
 }

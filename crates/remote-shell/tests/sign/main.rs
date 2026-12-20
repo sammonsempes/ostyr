@@ -159,6 +159,7 @@ fn agent_map(tenant: &str, agent: &str) -> AgentMap {
     AgentMap {
         tenant: tenant.to_owned(),
         agents: BTreeMap::from([("host-7".to_owned(), agent.to_owned())]),
+        criticality: BTreeMap::new(),
     }
 }
 

@@ -462,6 +462,7 @@ async fn an_unknown_asset_or_a_missing_map_burns_nothing_and_the_map_is_read_onc
         *map = Arc::new(remote_shell::agent_map::AgentMap {
             tenant: TENANT.to_owned(),
             agents: std::collections::BTreeMap::new(),
+            criticality: std::collections::BTreeMap::new(),
         })
     });
     let (third_status, third_body) = send(&fx, &token, &body_of(&id)).await?;
@@ -959,9 +960,105 @@ async fn an_identity_whose_tenant_the_store_refuses_is_an_internal_refusal_befor
         session_id: String::new(),
         asset: String::new(),
         ticket: String::new(),
+        criticality: String::new(),
     };
     let outcome = remote_shell::open_api::open_outcome(&caller, &mut subject, Body::from(body_of(&id_of(1)))).await;
     assert!(matches!(outcome, Err(Failure::Fixed(found)) if found == remote_shell::access_api::INTERNAL));
     assert!(statements(&fx)?.is_empty());
+    Ok(())
+}
+
+
+fn class_knob(fx: &Fixture, class: Option<cmdb::model::Criticality>) -> TestResult {
+    *fx.knobs.criticality.lock().map_err(|_poisoned| "criticality")? = class;
+    Ok(())
+}
+
+
+fn audited_class(fx: &Fixture) -> Result<Option<Value>, TestError> {
+    Ok(open_records(fx)?.last().and_then(|record| parameter(record, "criticality")).cloned())
+}
+
+
+#[tokio::test]
+async fn a_high_asset_opens_with_the_step_up_alone_and_the_audit_names_its_class() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, opened) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    assert_eq!(audited_class(&fx)?, Some(json!("high")));
+    assert!(db(&fx)?.signed.iter().all(|entry| entry.approvers.is_empty()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_absent_class_and_a_critical_one_both_need_an_approval_and_the_audit_says_critical() -> TestResult {
+    let fx = fixture()?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    class_knob(&fx, None)?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("critical")));
+    class_knob(&fx, Some(cmdb::model::Criticality::Critical))?;
+    let (second, second_body) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((second, code(&second_body)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("critical")));
+    assert_eq!(request_state(&fx, &id)?, RequestState::Pending);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_high_asset_still_needs_an_approval_when_the_policy_threshold_is_high() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    let policy = remote_shell::policy::validate_policy(
+        &remote_shell::policy::ShellPolicy {
+            dual_approval_from: cmdb::model::Criticality::High,
+            ..remote_shell::policy::ShellPolicy::default()
+        },
+        "policy",
+    )?;
+    *fx.knobs.policy.lock().map_err(|_poisoned| "policy")? = policy;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("high")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_low_asset_without_a_step_up_is_still_refused_for_mfa() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::Low))?;
+    let id = seed_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("mfa_missing")));
+    assert_eq!(request_state(&fx, &id)?, RequestState::Pending);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_early_refusal_audits_no_class_and_the_class_comes_from_the_one_snapshot() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    *fx.knobs.agents.lock().map_err(|_poisoned| "agents")? = None;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::NOT_FOUND, Some("asset_unavailable")));
+    assert_eq!(audited_class(&fx)?, Some(json!("-")));
+    *fx.knobs.agents.lock().map_err(|_poisoned| "agents")? = Some(fixture::map_of(TENANT, AGENT));
+    *fx.knobs.map_reads.lock().map_err(|_poisoned| "reads")? = 0;
+    assert_eq!(send(&fx, &token, &body_of(&id)).await?.0, StatusCode::CREATED);
+    assert_eq!(*fx.knobs.map_reads.lock().map_err(|_poisoned| "reads")?, 1);
     Ok(())
 }
