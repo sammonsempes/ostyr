@@ -176,7 +176,7 @@ pub fn kernel_own_tgid(own: &OwnProcess) -> u32 {
 pub fn file_own_skipped(drains: &[ProbeDrain]) -> Option<KernelDropped> {
     drains.iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(_) => entry.own_skipped,
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 
@@ -437,7 +437,7 @@ pub fn deliver_file_or_stop(
 pub fn file_hits(drains: &[ProbeDrain]) -> Option<&Vec<DecoyHit>> {
     drains.iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(_) => entry.decoy_hits.as_ref(),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 
@@ -462,7 +462,7 @@ pub fn decoy_lost_line(text: &str, timestamp: &str, host: Option<&str>) -> Strin
 pub fn file_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
     drains.iter().find_map(|entry| match &entry.drained {
         ProbeDrained::File(drained) => Some(drained),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 

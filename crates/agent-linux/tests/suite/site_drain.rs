@@ -845,6 +845,7 @@ pub fn exec_record(pid: u32) -> ExecRecord {
         filename_status: FilenameStatus::Unavailable,
         filename_length: 0,
         filename: String::new(),
+        cgroup_id: 0,
     }
 }
 
@@ -907,6 +908,8 @@ fn collector_lines_never_take_the_spool_room_of_the_agents_own_exec_and_file_pro
     let longest = spooled(&rig)?.iter().map(|line| line.len() as u64 + 1).max().ok_or("no line")?;
     assert!(pending_bytes(&rig)? + longest >= budget, "{}", pending_bytes(&rig)?);
     let sink = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: rig.env.spool.clone(),
         sending: rig.env.sending.clone(),
         lock: rig.env.lock.clone(),

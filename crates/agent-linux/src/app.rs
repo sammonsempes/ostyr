@@ -1,5 +1,6 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
+use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
@@ -8,14 +9,14 @@ use crate::dispatch::{
     admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
 };
 use crate::error::SourceError;
-use crate::exec_events::{now_text, system_offset, ExecSink};
+use crate::exec_events::{now_text, system_offset, ExecSink, NANOS_PER_SECOND_U64};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::{read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
-use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
+use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
     EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS,
@@ -34,7 +35,7 @@ use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
-use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
+use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
@@ -152,6 +153,7 @@ pub struct Injected {
     pub update: UpdateInjection,
     pub desktop_root: PathBuf,
     pub desktop_handoff: HandoffFns,
+    pub read_cgroup: ReadProcFn,
 }
 
 
@@ -200,18 +202,50 @@ pub async fn run_linux_rooted(path: &Path, max_polls: u64, pause: &PauseFn, run:
         async move {
             terminated.recv().await;
         },
-        Injected {
-            probe: PRODUCTION_PROBE,
-            spawn: spawn_named,
-            site: production_site_config(),
-            journal: run_journalctl,
-            install_root: PathBuf::from(PRODUCTION_INSTALL_ROOT),
-            update: production_update(),
-            desktop_root: desktop_root.to_path_buf(),
-            desktop_handoff: PRODUCTION_HANDOFF,
-        },
+        production_injected(desktop_root.to_path_buf()),
     )
     .await
+}
+
+
+/// The production reader of `/proc/<pid>/cgroup` for exec events.
+pub const PRODUCTION_READ_CGROUP: ReadProcFn = read_proc_file;
+
+
+/// The cgroup side of the exec sink in production: the real cgroup2 mount, owned by root, on the monotonic clock.
+pub fn production_cgroup_env() -> CgroupEnv {
+    CgroupEnv {
+        root: PathBuf::from(CGROUP_ROOT_PATH),
+        fs_magic: CGROUP2_SUPER_MAGIC,
+        trusted_uid: ROOT_UID,
+        now_ns: monotonic_nanos,
+    }
+}
+
+
+/// Monotonic nanoseconds from the kernel clock the exec records use.
+pub fn monotonic_nanos(_root: &std::path::Path) -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec
+        .unsigned_abs()
+        .saturating_mul(NANOS_PER_SECOND_U64)
+        .saturating_add(now.tv_nsec.unsigned_abs())
+}
+
+
+/// The production injections `run_linux_rooted` hands to `run_linux_with`.
+pub fn production_injected(desktop_root: PathBuf) -> Injected {
+    Injected {
+        probe: PRODUCTION_PROBE,
+        spawn: spawn_named,
+        site: production_site_config(),
+        journal: run_journalctl,
+        install_root: PathBuf::from(PRODUCTION_INSTALL_ROOT),
+        update: production_update(),
+        desktop_root,
+        desktop_handoff: PRODUCTION_HANDOFF,
+        read_cgroup: PRODUCTION_READ_CGROUP,
+    }
 }
 
 
@@ -260,6 +294,7 @@ pub async fn run_linux_with(
         update,
         desktop_root,
         desktop_handoff,
+        read_cgroup,
     } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
@@ -629,6 +664,8 @@ pub async fn run_linux_with(
             line_limit: line_limit(&agent),
             own: own_process(pid_namespace_inode, std::process::id()),
             host: host.clone(),
+            read_cgroup,
+            cgroup: production_cgroup_env(),
         },
     };
     let exec_audit = shared_log_audit(&log);

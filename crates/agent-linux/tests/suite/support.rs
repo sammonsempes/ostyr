@@ -352,3 +352,25 @@ pub const SLOT_POLL_MILLIS: u64 = 10;
 pub fn unused_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-runtime-root")
 }
+
+
+/// A cgroup read that finds an empty file, so no event carries a container.
+pub fn no_cgroup(_pid: rustix::process::Pid, _name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    Ok(Vec::new())
+}
+
+
+pub fn zero_nanos(_root: &std::path::Path) -> u64 {
+    0
+}
+
+
+/// A cgroup environment whose root does not exist, so no test of an older feature walks anything.
+pub fn no_cgroup_env() -> agent_linux::cgroup_walk::CgroupEnv {
+    agent_linux::cgroup_walk::CgroupEnv {
+        root: std::path::PathBuf::from("/nonexistent-ostyr-cgroup-root"),
+        fs_magic: agent_linux::cgroup_walk::CGROUP2_SUPER_MAGIC,
+        trusted_uid: 0,
+        now_ns: zero_nanos,
+    }
+}

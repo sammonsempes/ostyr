@@ -28,7 +28,7 @@ use ebpf_probes::decoy::DecoyHit;
 use ebpf_probes::decoy_fs::{DecoyError, DecoyFile, DecoySet};
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
-use ebpf_probes::record::{decode_exec, FileRecord, EXEC_RECORD_BYTES};
+use ebpf_probes::record::{decode_exec, ExecRecord, FileRecord, EXEC_RECORD_BYTES};
 use ebpf_probes::types::DecoyKey;
 use std::fs;
 use std::io;
@@ -106,7 +106,10 @@ const SETTINGS_HEAD: &str = "agent_file: /a\nexport_path: /e\ncursor_file: /c\na
 
 
 fn drained(count: usize) -> Result<Drained, Box<dyn std::error::Error>> {
-    let record = decode_exec(&[0; EXEC_RECORD_BYTES])?;
+    let record = ExecRecord {
+        pid: 1,
+        ..decode_exec(&[0; EXEC_RECORD_BYTES])?
+    };
     Ok(Drained {
         records: vec![record; count],
         report: DrainReport {
@@ -260,6 +263,8 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
         },
         spawn: spawn_thread,
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: base.with_extension("spool"),
             sending: base.with_extension("sending"),
             lock: SpoolLock::default(),
@@ -697,6 +702,8 @@ async fn a_failing_spool_write_of_the_probe_ends_the_controller_with_the_error()
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -799,6 +806,8 @@ fn fresh_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
     let base = environment(probe);
     ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: directory.join("spool"),
             sending: directory.join("sending"),
             ..base.sink
@@ -901,6 +910,8 @@ async fn a_spool_failure_joins_the_probe_and_audits_its_unload_before_the_agent_
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_held_until_released).sink
         },
@@ -1438,6 +1449,8 @@ fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, B
     let fresh = fresh_environment(probe_echoing_the_tgid, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1505,6 +1518,8 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
     let directory = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1557,6 +1572,8 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
     let base = fresh_environment(probe_file_records_twice, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1683,6 +1700,8 @@ fn failure_after_the_stop_reaches_the_controller(probe: ProbeFn) -> TestResult {
     let base = fresh_environment(probe, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -1895,6 +1914,8 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     let env = fresh_environment(probe_failing, directory.path());
     let full = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: 1,
                 ..SourceSettings::default()
@@ -1910,6 +1931,8 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     assert!(written.status.is_some());
     let far = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             offset: far_offset,
             ..env.sink.clone()
         },
@@ -1920,6 +1943,8 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     fs::create_dir(&blocked)?;
     let broken = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..env.sink.clone()
         },
@@ -2098,6 +2123,8 @@ fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_contro
     let base = fresh_environment(probe_file_records, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -2208,6 +2235,8 @@ fn decoy_step_env(directory: &Path, clock: fn() -> u64) -> ProbeEnv {
             ..decoy_environment()
         },
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             monotonic: clock,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
@@ -2374,6 +2403,8 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -2395,5 +2426,175 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
     assert!(failures.try_recv().is_ok());
     drop(failures);
     deliver_decoy_losses(&step, &[(None, 1)], 0);
+    Ok(())
+}
+
+
+const WIRED_SCOPE: &str = "/system.slice/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope";
+
+
+const WIRED_SHOWN: &str = "0123456789ab";
+
+
+const WIRED_LEVEL: u32 = 2;
+
+
+const WIRED_ID: u64 = crate::cgroup::STREAM_ONLY_ID;
+
+
+const UNRESOLVED_KEY: &str = "/ostyr/exec_probe/cgroup/unresolved";
+
+
+fn wired_poll(with_mkdir: bool) -> Result<Vec<ProbeDrain>, Box<dyn std::error::Error>> {
+    let exec = Drained {
+        records: vec![ExecRecord {
+            pid: 1,
+            cgroup_id: WIRED_ID,
+            ..decode_exec(&[0; EXEC_RECORD_BYTES])?
+        }],
+        report: drained(1)?.report,
+    };
+    let mkdir = Drained {
+        records: if with_mkdir {
+            vec![ebpf_probes::record::CgroupRecord {
+                id: WIRED_ID,
+                level: WIRED_LEVEL,
+                path_status: ebpf_probes::record::FilenameStatus::Complete,
+                path_length: u32::try_from(WIRED_SCOPE.len() + 1)?,
+                path: WIRED_SCOPE.to_owned(),
+            }]
+        } else {
+            Vec::new()
+        },
+        report: drained(1)?.report,
+    };
+    Ok(vec![
+        ProbeDrain {
+            name: "exec",
+            drained: ProbeDrained::Exec(exec),
+            own_skipped: None,
+            decoy_hits: None,
+        },
+        ProbeDrain {
+            name: "cgroup",
+            drained: ProbeDrained::Cgroup(mkdir),
+            own_skipped: None,
+            decoy_hits: None,
+        },
+    ])
+}
+
+
+fn wired_run(
+    stop: &AtomicBool,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+    (unavailable, mkdir): (bool, bool),
+) -> ProbeResult {
+    let lost = [FileProbeUnavailable {
+        probe: "cgroup",
+        reason: LoadError::NotBuilt,
+    }];
+    attached(if unavailable { &lost } else { &[] }, false);
+    wired_poll(mkdir).into_iter().for_each(&mut *deliver);
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+fn probe_host(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (false, false))
+}
+
+
+fn probe_with_mkdir(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (false, true))
+}
+
+
+fn probe_without_the_cgroup_probe(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (true, false))
+}
+
+
+fn wired_lines(probe: ProbeFn, directory: &Path, tree: &crate::cgroup::Tree) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let base = fresh_environment(probe, directory);
+    let env = ProbeEnv {
+        sink: ExecSink {
+            cgroup: tree.env.clone(),
+            ..base.sink
+        },
+        ..base
+    };
+    let run = start(&env, 0)?;
+    let spool = env.sink.spool.clone();
+    wait_until(|| fs::read_to_string(&spool).is_ok_and(|text| text.contains("ostyr.exec")))?;
+    run.guard.stop.store(true, Ordering::Relaxed);
+    wait_until(|| run.handle.is_finished())?;
+    run.handle.join().map_err(|_| "the probe thread panicked")??;
+    Ok(fs::read_to_string(&spool)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+
+fn exec_rows(lines: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    lines
+        .iter()
+        .filter(|event| event.pointer("/event/dataset").and_then(serde_json::Value::as_str) == Some("ostyr.exec"))
+        .collect()
+}
+
+
+#[test]
+fn the_probe_thread_labels_an_exec_through_the_mkdir_stream_and_reports_a_blind_cgroup_probe() -> TestResult {
+    let tree = crate::cgroup::tree_parts()?;
+    let host_dir = tempdir()?;
+    let host = wired_lines(probe_host, host_dir.path(), &tree)?;
+    assert_eq!(exec_rows(&host).first().and_then(|line| line.pointer("/container/id")), None);
+    let streamed_dir = tempdir()?;
+    let streamed = wired_lines(probe_with_mkdir, streamed_dir.path(), &tree)?;
+    assert_eq!(
+        exec_rows(&streamed)
+            .first()
+            .and_then(|line| line.pointer("/container/id"))
+            .and_then(serde_json::Value::as_str),
+        Some(WIRED_SHOWN)
+    );
+    let blind_dir = tempdir()?;
+    let blind = wired_lines(probe_without_the_cgroup_probe, blind_dir.path(), &tree)?;
+    assert_eq!(exec_rows(&blind).first().and_then(|line| line.pointer("/container/id")), None);
+    let status = blind
+        .iter()
+        .filter_map(|line| line.pointer(UNRESOLVED_KEY).and_then(serde_json::Value::as_u64))
+        .max();
+    assert_eq!(status, Some(1));
+    let quiet = host
+        .iter()
+        .filter_map(|line| line.pointer(UNRESOLVED_KEY).and_then(serde_json::Value::as_u64))
+        .max();
+    assert_eq!(quiet.unwrap_or(0), 0);
     Ok(())
 }
