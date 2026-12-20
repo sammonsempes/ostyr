@@ -9,7 +9,7 @@ use crate::limits::{
 use crate::model::{CommandStatus, Heartbeat, LoopEnd, RoundLoop, RoundOutcome, ServiceSettings};
 use crate::policy::Policy;
 use crate::types::{SnapshotFn, WaitFn};
-use crate::unbound::{run_readback, run_with_deadline};
+use crate::unbound::{run_readback, run_with_deadline, run_with_input};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome, Record};
@@ -73,6 +73,7 @@ pub fn invalid_settings(settings: &ServiceSettings) -> Vec<&'static str> {
             "heartbeat_file",
             settings.heartbeat_file.as_deref().is_some_and(|path| !is_absolute_file(path)),
         ),
+        ("split", split_invalid(settings)),
         (
             "interval_seconds",
             !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&settings.interval_seconds),
@@ -81,6 +82,28 @@ pub fn invalid_settings(settings: &ServiceSettings) -> Vec<&'static str> {
     .into_iter()
     .filter_map(|(name, invalid)| invalid.then_some(name))
     .collect()
+}
+
+
+/// The split files must be absolute, differ from each other and from every other path the service uses.
+pub fn split_invalid(settings: &ServiceSettings) -> bool {
+    settings.split.as_ref().is_some_and(|split| {
+        let others = [
+            &settings.policy_file,
+            &settings.audit_file,
+            &settings.ioc_source,
+            &settings.counter_file,
+            &settings.zone_file,
+        ];
+        let heartbeat = settings.heartbeat_file.iter();
+        !is_absolute_file(&split.source_file)
+            || !is_absolute_file(&split.zone_file)
+            || split.source_file == split.zone_file
+            || others
+                .into_iter()
+                .chain(heartbeat)
+                .any(|path| *path == split.source_file || *path == split.zone_file)
+    })
 }
 
 
@@ -103,6 +126,7 @@ pub fn changed_pinned(started: &ServiceSettings, candidate: &ServiceSettings) ->
         ("counter_file", started.counter_file != candidate.counter_file),
         ("zone_file", started.zone_file != candidate.zone_file),
         ("heartbeat_file", started.heartbeat_file != candidate.heartbeat_file),
+        ("split", started.split != candidate.split),
     ]
     .into_iter()
     .find_map(|(name, changed)| changed.then_some(name))
@@ -158,6 +182,16 @@ pub fn open_settings_engine(
 pub fn service_runner(program: &str, arguments: &[String], deadline: Duration) -> io::Result<CommandStatus> {
     if program == DEFAULT_UNBOUND_COMMAND {
         run_with_deadline(SERVICE_UNBOUND_COMMAND, arguments, deadline)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, ReloadError::Refused))
+    }
+}
+
+
+/// The same refusal and absolute path as `service_runner`, for the commands that read standard input.
+pub fn service_input_runner(program: &str, arguments: &[String], input: &[u8], deadline: Duration) -> io::Result<CommandStatus> {
+    if program == DEFAULT_UNBOUND_COMMAND {
+        run_with_input(SERVICE_UNBOUND_COMMAND, arguments, input, deadline)
     } else {
         Err(io::Error::new(io::ErrorKind::InvalidInput, ReloadError::Refused))
     }

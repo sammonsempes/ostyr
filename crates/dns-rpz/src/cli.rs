@@ -1,10 +1,11 @@
 use crate::blocklist::{audit_issues, load_blocklists, open_list, CAPS};
 use crate::error::RpzError;
-use crate::model::{ReloadVerdict, Reloader, RoundOutcome, RunSummary};
+use crate::model::{ReloadVerdict, Reloader, RoundOutcome, RunSummary, SplitOutcome, SplitSession};
 use crate::policy::Policy;
-use crate::run::generate_loaded;
+use crate::run::generate_triggers;
 use crate::select::compile_allow;
-use crate::types::{BlocklistMemory, ClockFn, OpenFn};
+use crate::split::split_round;
+use crate::types::{BlocklistMemory, ClockFn, OpenFn, Triggers};
 use crate::unbound::reload_zone;
 use core_config::reload::{current_config, reload, ReloadEngine};
 use core_config::reload_cli::{write_outcome, QUIT_COMMAND};
@@ -24,6 +25,7 @@ pub struct Session<'a> {
     pub output: &'a Path,
     pub reloader: &'a Reloader<'a>,
     pub blocklists: &'a mut BlocklistMemory,
+    pub split: Option<&'a SplitSession<'a>>,
     pub report: &'a mut dyn Write,
 }
 
@@ -42,6 +44,12 @@ pub fn run_round(session: &mut Session) -> io::Result<RoundOutcome> {
 
 /// The round on one policy snapshot, so the zone check and the generation cannot see two policies.
 pub fn run_round_with(session: &mut Session, policy: &Policy) -> io::Result<RoundOutcome> {
+    run_round_both(session, policy).map(|(outcome, _split)| outcome)
+}
+
+
+/// The RPZ zone, then the split-horizon zone when one is set up; each part has its own outcome and a failure of one never stops the other.
+pub fn run_round_both(session: &mut Session, policy: &Policy) -> io::Result<(RoundOutcome, SplitOutcome)> {
     let instant = (session.clock)();
     let result: Result<_, RpzError> = (session.open)(instant)
         .map_err(RpzError::from)
@@ -49,25 +57,42 @@ pub fn run_round_with(session: &mut Session, policy: &Policy) -> io::Result<Roun
             let allow = compile_allow(&policy.allowlist)?;
             let loaded = load_blocklists(policy, &allow, session.blocklists, &open_list, &CAPS);
             audit_issues(&loaded.issues, session.reloader.audit, session.reloader.context);
-            generate_loaded(policy, &mut input, length, instant, session.counter, session.output, loaded)
+            generate_triggers(policy, &mut input, length, instant, session.counter, session.output, loaded)
         })
-        .map(|summary| RunSummary {
-            source_bad_rows: session.rejected.load(Ordering::Relaxed),
-            ..summary
+        .map(|(summary, triggers)| {
+            (
+                RunSummary {
+                    source_bad_rows: session.rejected.load(Ordering::Relaxed),
+                    ..summary
+                },
+                triggers,
+            )
         });
     match result {
-        Ok(summary) => {
+        Ok((summary, triggers)) => {
             serde_json::to_writer(&mut *session.report, &summary)?;
             writeln!(session.report)?;
-            match reload_zone(policy, session.reloader, summary.serial) {
+            let rpz = match reload_zone(policy, session.reloader, summary.serial) {
                 ReloadVerdict::Applied => Ok(RoundOutcome::Published),
                 verdict => writeln!(session.report, "failed reload {verdict:?}").map(|()| RoundOutcome::ReloadFailed),
-            }
+            }?;
+            split_part(session, policy, Some(&triggers)).map(|split| (rpz, split))
         }
         Err(failure) => {
             error!(%failure, "zone generation failed");
-            writeln!(session.report, "failed {failure}").map(|()| RoundOutcome::GenerationFailed)
+            writeln!(session.report, "failed {failure}").map(|()| RoundOutcome::GenerationFailed)?;
+            split_part(session, policy, None).map(|split| (RoundOutcome::GenerationFailed, split))
         }
+    }
+}
+
+
+/// The split-horizon zone of the round: absent when not set up, skipped when the RPZ zone was not generated (its published names are unknown).
+pub fn split_part(session: &mut Session, policy: &Policy, triggers: Option<&Triggers>) -> io::Result<SplitOutcome> {
+    match (session.split, triggers) {
+        (Some(split), Some(published)) => split_round(split, policy, published, session.reloader, &mut *session.report),
+        (Some(_), None) => Ok(SplitOutcome::Skipped),
+        (None, _) => Ok(SplitOutcome::Absent),
     }
 }
 

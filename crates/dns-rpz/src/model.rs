@@ -157,6 +157,36 @@ pub struct ServiceSettings {
     pub interval_seconds: u64,
     #[serde(default)]
     pub heartbeat_file: Option<String>,
+    #[serde(default)]
+    pub split: Option<SplitSettings>,
+}
+
+
+/// The split-horizon zone: the Git file read each round and the Unbound include file written from it; both absolute and start-only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSettings {
+    pub source_file: String,
+    pub zone_file: String,
+}
+
+
+/// What a round needs to publish the split-horizon zone: the two files and the runner of the commands that read standard input.
+pub struct SplitSession<'a> {
+    pub source: &'a std::path::Path,
+    pub output: &'a std::path::Path,
+    pub runner: &'a crate::types::InputRunnerFn<'a>,
+}
+
+
+/// How the split-horizon part of a round ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitOutcome {
+    Absent,
+    Skipped,
+    Refused,
+    Published,
+    ReloadFailed,
 }
 
 

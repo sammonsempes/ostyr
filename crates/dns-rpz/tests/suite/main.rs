@@ -32,6 +32,7 @@ mod serve;
 mod service;
 mod sinkhole;
 mod source;
+mod split;
 mod trigger;
 #[path = "../common/types.rs"]
 mod types;
