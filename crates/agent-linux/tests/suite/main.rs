@@ -1,6 +1,7 @@
 #![cfg(unix)]
 mod capabilities;
 mod carrier;
+mod container;
 mod cursor;
 mod cycles;
 mod dedup;

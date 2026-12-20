@@ -146,6 +146,11 @@ fn the_schema_name_is_the_static_one() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn value_fits_covers_every_type_family() -> Result<(), Box<dyn Error>> {
+    assert!(value_fits(ColumnType::UInt8, &json!(u8::MAX)));
+    assert!(value_fits(ColumnType::UInt8, &Value::Null));
+    assert!(value_fits(ColumnType::UInt8, &json!(true)));
+    assert!(!value_fits(ColumnType::UInt8, &json!("1")));
+    assert!(!value_fits(ColumnType::UInt8, &json!(u16::from(u8::MAX) + 1)));
     assert!(value_fits(ColumnType::UInt16, &json!(u16::MAX)));
     assert!(value_fits(ColumnType::UInt16, &Value::Null));
     assert!(!value_fits(ColumnType::UInt16, &json!(OVER_U16)));
@@ -166,5 +171,19 @@ fn value_fits_covers_every_type_family() -> Result<(), Box<dyn Error>> {
 #[test]
 fn an_empty_row_has_nothing_out_of_range() -> Result<(), Box<dyn Error>> {
     assert_eq!(first_out_of_range(&Map::new()), None);
+    Ok(())
+}
+
+
+#[test]
+fn the_executable_cut_flag_is_a_byte_and_the_container_counts_are_unsigned() -> Result<(), Box<dyn Error>> {
+    assert!(verdict(r#""process":{"executable_cut":1}"#).is_ok());
+    assert!(verdict(r#""process":{"executable_cut":null}"#).is_ok());
+    assert_eq!(refused(r#""process":{"executable_cut":256}"#)?, "out_of_range:process.executable_cut");
+    assert!(verdict(r#""ostyr":{"exec_probe":{"container_gone":3,"container_unreadable":2}}"#).is_ok());
+    assert_eq!(
+        refused(r#""ostyr.exec_probe.container_gone":-1"#)?,
+        "out_of_range:ostyr.exec_probe.container_gone"
+    );
     Ok(())
 }

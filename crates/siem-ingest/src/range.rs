@@ -10,6 +10,7 @@ static COLUMNS: LazyLock<Vec<Column>> = LazyLock::new(default_columns);
 /// True when the JSON value is one ClickHouse stores exactly in a column of this type; `null` is the column default.
 pub fn value_fits(column_type: ColumnType, value: &Value) -> bool {
     match column_type {
+        ColumnType::UInt8 => value.is_null() || value.is_boolean() || value.as_u64().is_some_and(|number| u8::try_from(number).is_ok()),
         ColumnType::UInt16 => value.is_null() || value.is_boolean() || value.as_u64().is_some_and(|number| u16::try_from(number).is_ok()),
         ColumnType::UInt32 => value.is_null() || value.is_boolean() || value.as_u64().is_some_and(|number| u32::try_from(number).is_ok()),
         ColumnType::UInt64 => value.is_null() || value.is_boolean() || value.as_u64().is_some(),
