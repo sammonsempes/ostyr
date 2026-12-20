@@ -105,6 +105,8 @@ pub enum PlatformError {
     RemoteDesktopNeedsCommands,
     #[error("settings.{0} is required by the remote shell open route")]
     MissingShellSetting(&'static str),
+    #[error("settings.{0} is not valid for the remote shell claim responder")]
+    InvalidShellSetting(&'static str),
     #[error("settings.{0} is required beside the other key of the shell signing pair")]
     ShellPairIncomplete(&'static str),
     #[error("the shell signing pair needs the commands module: its orders are signed and published there")]

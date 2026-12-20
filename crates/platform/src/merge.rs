@@ -132,7 +132,7 @@ pub const SETTING_RELAY_KEYS_FILE: &str = "remote_desktop.relay_keys_file";
 pub const SETTING_MAX_CLAIMS: &str = "remote_desktop.max_claims_in_flight";
 
 
-pub const BASE_START_ONLY: [&str; 41] = [
+pub const BASE_START_ONLY: [&str; 43] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -174,6 +174,8 @@ pub const BASE_START_ONLY: [&str; 41] = [
     SETTING_SHELL_KEY_ID,
     SETTING_SHELL_AGENTS_FILE,
     SETTING_SHELL_POLICY_FILE,
+    SETTING_SHELL_AGENT_CA_FILE,
+    SETTING_SHELL_REVOCATION_FILE,
 ];
 
 
@@ -230,6 +232,12 @@ pub const SETTING_SHELL_AGENTS_FILE: &str = "remote_shell.agents_file";
 
 
 pub const SETTING_SHELL_POLICY_FILE: &str = "remote_shell.policy_file";
+
+
+pub const SETTING_SHELL_AGENT_CA_FILE: &str = "remote_shell.agent_ca_file";
+
+
+pub const SETTING_SHELL_REVOCATION_FILE: &str = "remote_shell.revocation_file";
 
 
 pub const MAX_MODULES_CHARS: usize = 512;

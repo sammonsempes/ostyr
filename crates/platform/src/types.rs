@@ -116,3 +116,13 @@ pub type OpenFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Spawns the claim responder; injected so a test sees when it is called.
 #[cfg(unix)]
 pub type SpawnFn = fn(Arc<remote_desktop::claim_model::ClaimContext>, Arc<crate::commands_nats::Publisher>) -> crate::desktop_claim::ClaimTask;
+
+
+/// One subscription session of the shell claim responder; injected so a test scripts how each session ends.
+#[cfg(unix)]
+pub type ShellSessionFn = fn(Arc<remote_shell::claim_model::ClaimContext>, Arc<crate::commands_nats::NatsSettings>) -> SessionFuture;
+
+
+/// Spawns the shell claim responder; injected so a test sees when it is called.
+#[cfg(unix)]
+pub type ShellSpawnFn = fn(Arc<remote_shell::claim_model::ClaimContext>, Arc<crate::commands_nats::Publisher>) -> crate::desktop_claim::ClaimTask;

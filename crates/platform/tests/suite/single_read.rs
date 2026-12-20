@@ -13,10 +13,10 @@ use std::sync::{Arc, PoisonError};
 use tempfile::tempdir;
 
 
-const KEY_BYTES: usize = 32;
+pub const KEY_BYTES: usize = 32;
 
 
-const KEY_FILL: u8 = 9;
+pub const KEY_FILL: u8 = 9;
 
 
 const START_ONLY: [&str; 1] = ["modules"];
@@ -26,7 +26,7 @@ const REFUSAL_MARKER: &str = "read at start only";
 
 
 #[cfg(unix)]
-fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
+pub fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
     use std::os::unix::fs::PermissionsExt;
     const OWNER_ONLY: u32 = 0o600;
     fs::write(path, bytes)?;
@@ -36,13 +36,13 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
 
 
 #[cfg(not(unix))]
-fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
+pub fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
     fs::write(path, bytes)?;
     Ok(())
 }
 
 
-fn module_text(dir: &Path) -> String {
+pub fn module_text(dir: &Path) -> String {
     format!(
         "name: platform\nversion: \"1\"\nlisten: \"127.0.0.1:0\"\nsettings:\n  modules: \"alerts,cases,cmdb\"\n  accounts_store: {}\n  audit_log: {}\n  key_file: {}\n  compromised_list: {}\n",
         dir.join("accounts.json").display(),
