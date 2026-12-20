@@ -36,6 +36,7 @@ check "another user is refused and publishes nothing" "1" "$(grep -c '^other_use
 check "the requester opens a session" "1" "$(grep -c '^opened status=201 .*"max_seconds".* published_after=1' <<<"$report")"
 check "the opened rows are open, used and signed" "2" "$(grep -c '^register id=.* requester=alice asset=host-1 ticket=INC-1 closed=false reason=None request_state=used signed=Some(("agent1", "shell-lab", Some(' <<<"$report")"
 check "a replayed POST is a 409 and publishes nothing more" "1" "$(grep -c '^again status=409 .*already_used.* published_after=1' <<<"$report")"
+check "a critical asset without an approval is refused, nothing more published" "1" "$(grep -c '^critical status=403 code=approval_required published_after=1' <<<"$report")"
 check "an absent id is a 404" "1" "$(grep -c '^absent status=404' <<<"$report")"
 check "an expired step-up is refused" "1" "$(grep -c '^stale_step_up status=403 .* published_after=1' <<<"$report")"
 check "another tenant request is a 404 and stays pending" "1" "$(grep -c '^other_tenant status=404 .*request_state=pending published_after=1' <<<"$report")"

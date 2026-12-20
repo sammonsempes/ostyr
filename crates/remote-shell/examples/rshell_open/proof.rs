@@ -25,7 +25,7 @@ use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::load_settings;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
-use remote_shell::agent_map::AgentMap;
+use remote_shell::agent_map::load_agent_map;
 use remote_shell::backend::pg_execute;
 use remote_shell::error::{IssueFailure, StoreError};
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
@@ -531,10 +531,11 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
     let backend_settings = Arc::new(settings.clone());
     let permits = Arc::new(tokio::sync::Semaphore::new(POOL_PERMITS));
     let order_held = Arc::clone(&held);
-    let map = Arc::new(AgentMap {
-        tenant: TENANT.to_owned(),
-        agents: BTreeMap::from([(ASSET.to_owned(), AGENT.to_owned())]),
-    });
+    let agents_file = out_dir.join("agents.yaml");
+    let agents_text = |class: &str| format!("tenant: {TENANT}\nagents:\n  - agent_id: {AGENT}\n    asset: {ASSET}\n    criticality: {class}\n");
+    std::fs::write(&agents_file, agents_text("high"))?;
+    let map = Arc::new(Mutex::new(Arc::new(load_agent_map(&agents_file, TENANT)?)));
+    let served_map = Arc::clone(&map);
     let backend = OpenBackend {
         store: Arc::new(move |scope, statement| {
             let (statement_settings, statement_permits) = (Arc::clone(&backend_settings), Arc::clone(&permits));
@@ -550,8 +551,7 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
             })
         }),
         policy: Arc::new(ValidatedPolicy::default),
-        agents: Arc::new(move |_tenant| Some(Arc::clone(&map))),
-        criticality: Arc::new(|_tenant, _asset| Some(cmdb::model::Criticality::Low)),
+        agents: Arc::new(move |_tenant| served_map.lock().ok().map(|current| Arc::clone(&current))),
         issuer: Arc::new(move || {
             let per_open = Arc::clone(&order_held);
             Issuer {
@@ -615,6 +615,25 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         code_of(&again.1),
         published(&held)
     )?;
+    let critical_id = pending_request(&store, &scope, Some((&state, PROOF_AGE))).await?;
+    std::fs::write(&agents_file, agents_text("critical"))?;
+    *map.lock().map_err(|_poisoned| "map")? = Arc::new(load_agent_map(&agents_file, TENANT)?);
+    let critical = call(
+        &router,
+        OPEN_PATH,
+        Some(&token),
+        serde_json::json!({ "request_id": critical_id }).to_string(),
+    )
+    .await?;
+    writeln!(
+        report,
+        "critical status={} code={} published_after={}",
+        critical.0,
+        code_of(&critical.1),
+        published(&held)
+    )?;
+    std::fs::write(&agents_file, agents_text("high"))?;
+    *map.lock().map_err(|_poisoned| "map")? = Arc::new(load_agent_map(&agents_file, TENANT)?);
     let absent = call(
         &router,
         OPEN_PATH,

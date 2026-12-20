@@ -218,7 +218,19 @@ pub fn map_of(tenant: &str, agent: &str) -> Arc<AgentMap> {
     Arc::new(AgentMap {
         tenant: tenant.to_owned(),
         agents: BTreeMap::from([(ASSET.to_owned(), agent.to_owned())]),
+        criticality: BTreeMap::new(),
     })
+}
+
+
+pub fn classed(map: &Arc<AgentMap>, class: Option<Criticality>) -> Arc<AgentMap> {
+    let mut copy = AgentMap::clone(map);
+    copy.criticality = class
+        .filter(|_known| copy.agents.contains_key(ASSET))
+        .map(|known| (ASSET.to_owned(), known))
+        .into_iter()
+        .collect();
+    Arc::new(copy)
 }
 
 
@@ -234,9 +246,9 @@ pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
             if let Ok(mut count) = reads.lock() {
                 *count += 1;
             }
-            agents.lock().ok().and_then(|held| held.clone())
+            let class = criticality.lock().ok().and_then(|held| *held);
+            agents.lock().ok().and_then(|held| held.clone()).map(|map| classed(&map, class))
         }),
-        criticality: Arc::new(move |_tenant, _asset| criticality.lock().ok().and_then(|held| *held)),
         issuer: Arc::new(move || {
             if let Ok(mut count) = issuer_reads.lock() {
                 *count += 1;

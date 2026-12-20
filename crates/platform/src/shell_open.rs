@@ -262,7 +262,7 @@ pub fn shell_issuer(path: &Arc<ShellPath>) -> Issuer {
 }
 
 
-/// What the open route calls. Criticality is `None` (critical) because the CMDB read is async and `CriticalityFn` is not; never a `block_on`.
+/// What the open route calls. The class of an asset comes from the same agent map snapshot as its agent (an absent class is critical).
 pub fn shell_open_backend(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> OpenBackend {
     let (agents, policy) = (Arc::clone(&runtime.agents), Arc::clone(&runtime.policy));
     let path = Arc::new(ShellPath {
@@ -274,7 +274,6 @@ pub fn shell_open_backend(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<
         store: pg_store_fn(engine, permits),
         policy: Arc::new(move || ValidatedPolicy::clone(&current_config(&policy))),
         agents: Arc::new(move |tenant| Some(current_config(&agents)).filter(|map| map.tenant == tenant)),
-        criticality: Arc::new(|_tenant, _asset| None),
         issuer: Arc::new(move || shell_issuer(&path)),
         append: append_open,
     }
