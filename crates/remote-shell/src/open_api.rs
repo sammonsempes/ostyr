@@ -24,7 +24,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use core_api::mfa_step_up::{mfa_proof_of, StepUpCaller, StepUpProof};
+use core_api::mfa_step_up::{mfa_proof_of, remove_proof, StepUpCaller, StepUpProof};
 use core_api::model::{ApiIdentity, Authenticated, ErrorBody, ErrorDetail, RequestId};
 use core_api::routes::route_key;
 use core_api::state::{lock_auth, roles_of};
@@ -366,6 +366,8 @@ pub async fn open_outcome(caller: &Caller, subject: &mut Subject, body: Body) ->
     };
     if answered.is_err() {
         ticket_release(&backend.tickets, &reserved.digest);
+    } else {
+        remove_proof(&caller.app, &(tenant, caller.user.clone(), request_id));
     }
     answered
 }
