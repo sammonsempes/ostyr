@@ -112,7 +112,7 @@ diff_case() {
 diff_case "leaf only" "scope (diff @BASE@) 1 packages: leaf" crates/leaf/src/lib.rs
 if ! grep -qE '^cargo clippy --offline -p leaf --all-targets' "$STUB_LOG"; then fail "leaf clippy is scoped"; fi
 diff_case "base dependents" "scope (diff @BASE@) 2 packages: base user" crates/base/src/lib.rs
-diff_case "lock" "scope full workspace (Cargo.lock changes the whole workspace)" Cargo.lock
+diff_case "lock" "scope full workspace (no package resolved)" Cargo.lock
 diff_case "githooks" "scope full workspace (.githooks/x changes the whole workspace)" .githooks/x
 diff_case "fixture" "scope (diff @BASE@) 1 packages: leaf" crates/leaf/tests/snap.json
 diff_case "readme" "scope (diff @BASE@) 1 packages: leaf" crates/leaf/README.md
