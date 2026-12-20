@@ -28,6 +28,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const BEFORE_CLAIM_MIGRATIONS: usize = 10;
 
 
+const THROUGH_CLAIM_MIGRATIONS: usize = 11;
+
+
 const OPENED: i64 = 1_800_000_000;
 
 
@@ -105,7 +108,7 @@ async fn scenario(settings_file: &Path) -> Result<(), Box<dyn std::error::Error>
     let mut out = stdout();
     migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS[..BEFORE_CLAIM_MIGRATIONS], DEADLINE).await?;
     client.batch_execute(SEED).await?;
-    let applied = migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, DEADLINE).await?;
+    let applied = migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS[..THROUGH_CLAIM_MIGRATIONS], DEADLINE).await?;
     writeln!(out, "migrated_populated applied={applied:?}")?;
     let counts = client
         .query_one("SELECT count(*), count(claimed_at) FROM remote_shell_sessions", &[])
