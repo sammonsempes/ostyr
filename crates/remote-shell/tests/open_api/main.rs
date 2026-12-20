@@ -8,6 +8,7 @@ mod types;
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
+use core_api::mfa_step_up::lock_tables;
 use core_api::state::lock_auth;
 use fake::{Db, PENDING_CAP};
 use fixture::{
@@ -1320,5 +1321,26 @@ async fn the_ticket_lives_thirty_seconds_from_the_fill_clock_and_not_from_the_re
         ticket_redeem(&fx.knobs.tickets, &late, Some((TENANT, ALICE)), filled_at + TICKET_LIFETIME),
         Err(TicketError::Refused)
     ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_successful_open_consumes_the_step_up_proof_and_a_refused_one_keeps_it() -> TestResult {
+    let fx = fixture()?;
+    let kept = seed_request(&fx, 1, ALICE)?;
+    seed_proof(&fx, ALICE, &kept, PROOF_AGE)?;
+    *fx.knobs.criticality.lock().map_err(|_poisoned| "criticality")? = Some(cmdb::model::Criticality::Critical);
+    let token = login(&fx.router, ALICE).await?;
+    assert_eq!(send(&fx, &token, &body_of(&kept)).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(lock_tables(&fx.state).proofs.len(), 1);
+    let opened = ready_request(&fx, TWO, ALICE)?;
+    *fx.knobs.criticality.lock().map_err(|_poisoned| "criticality")? = Some(cmdb::model::Criticality::Low);
+    assert_eq!(lock_tables(&fx.state).proofs.len(), TWO);
+    let (status, answer) = send(&fx, &token, &body_of(&opened)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let key = (TENANT.to_owned(), ALICE.to_owned(), opened);
+    assert!(!lock_tables(&fx.state).proofs.contains_key(&key));
+    assert_eq!(lock_tables(&fx.state).proofs.len(), 1);
     Ok(())
 }
