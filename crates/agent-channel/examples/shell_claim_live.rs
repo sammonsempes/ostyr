@@ -7,9 +7,8 @@ use agent_channel::server_app::{bind_relay, bind_server, file_sources, load_serv
 use agent_channel::shell_claim_client::claim_shell;
 use agent_channel::tls::client_config;
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys};
-use agent_command::shell_claim::{
-    derive_shell_key, new_shell_secret, parse_shell_claim, seal_secret, sign_shell_reply, ShellReplyFields, ShellSecret,
-};
+use agent_command::shell_claim::{new_shell_secret, parse_shell_claim, seal_secret, sign_shell_reply, ShellReplyFields, ShellSecret};
+use agent_command::shell_frame::{open_channel, seal, Outgoing, Role};
 use agent_command::sign::os_random;
 use agent_command::types::BoxError;
 use data_encoding::HEXLOWER;
@@ -36,7 +35,13 @@ const KEY_SEED_BYTE: u8 = 0x42;
 const KEY_SEED_BYTES: usize = 32;
 
 
-const PROOF_CONTEXT: &[u8] = b"shell-live-proof";
+const PROOF_TENANT: &str = "proof-tenant";
+
+
+const PROOF_AGENT: &str = "proof-agent";
+
+
+const PROOF_SESSION: &str = "proof-session";
 
 
 const KEY_LIFETIME_SECONDS: u64 = 86_400;
@@ -62,21 +67,24 @@ fn signing_key() -> SigningKey {
 }
 
 
-fn proof_of(secret: &ShellSecret) -> String {
-    HEXLOWER.encode(derive_shell_key(secret, PROOF_CONTEXT).as_slice())
+fn proof_of(secret: ShellSecret) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut channel = open_channel(secret, Role::Agent, PROOF_TENANT, PROOF_AGENT, PROOF_SESSION)?;
+    let probe = seal(&mut channel.send, &Outgoing::Tick)?;
+    Ok(HEXLOWER.encode(digest(&SHA256, &probe).as_ref()))
 }
 
 
 fn stub_reply(claim: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
     let parsed = parse_shell_claim(claim)?;
     let secret = new_shell_secret(os_random)?;
-    writeln!(stdout(), "server secret proof {}", proof_of(&secret))?;
+    let sealed = seal_secret(&parsed, &secret, os_random)?;
+    writeln!(stdout(), "server secret proof {}", proof_of(secret)?)?;
     let fields = ShellReplyFields {
         key_id: KEY_ID.to_owned(),
         claim_digest: digest(&SHA256, &parsed.signed).as_ref().to_vec(),
         session_id: parsed.fields.session_id.clone(),
         issued_at: parsed.fields.issued_at,
-        sealed: seal_secret(&parsed, &secret, os_random)?,
+        sealed,
     };
     let key = signing_key();
     let signer = move |message: &[u8]| Ok::<_, BoxError>(key.sign(message).to_bytes().to_vec());
@@ -162,7 +170,7 @@ async fn claim(arguments: &[String]) -> Result<(), Box<dyn Error + Send + Sync>>
                 session_id: session,
             };
             let secret = claim_shell(channel, &input, &order).await?;
-            writeln!(stdout(), "client secret proof {}", proof_of(&secret))?;
+            writeln!(stdout(), "client secret proof {}", proof_of(secret)?)?;
             Ok(())
         }
         _ => Err(USAGE.into()),

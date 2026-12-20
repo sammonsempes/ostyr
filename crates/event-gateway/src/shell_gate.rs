@@ -120,6 +120,7 @@ pub fn warn_cap_hit(refusals: &Refusals, tenant: &str, refusal: &ShellRefusal) {
 /// Forgets the tenants warned about, at each summary line.
 pub fn clear_warned(refusals: &Refusals) {
     lock_warned(refusals).clear();
+    refusals.shell_slow_warned.store(false, Ordering::SeqCst);
 }
 
 

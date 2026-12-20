@@ -208,6 +208,7 @@ pub struct Refusals {
     pub shell_slow_consumer: AtomicU64,
     pub shell_platform_dead: AtomicU64,
     pub shell_refused: AtomicU64,
+    pub shell_slow_warned: AtomicBool,
     pub shell_warned: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
