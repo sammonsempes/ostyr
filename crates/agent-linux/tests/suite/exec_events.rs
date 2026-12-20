@@ -1,4 +1,6 @@
+use crate::support::no_cgroup;
 use crate::types::TestResult;
+use agent_linux::container::Container;
 use agent_linux::exec_events::{
     add_report, deliver, deliver_or_stop, epoch_unless, exec_cap, exec_drain, exec_line, exec_lines, final_status, log_final_status, now_text,
     own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC,
@@ -189,6 +191,7 @@ struct Fixture {
 fn fixture(monotonic: fn() -> u64) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let sink = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         spool: dir.path().join("spool"),
         sending: dir.path().join("sending"),
         lock: SpoolLock::default(),
@@ -231,7 +234,7 @@ fn status_events(path: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> 
 #[test]
 fn an_exec_record_is_one_event_with_the_real_ids_and_no_identity_of_the_agent() -> TestResult {
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
-    let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp, None))?;
+    let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp, None, None))?;
     assert_eq!(at(&event, "/event/dataset"), DATASET_EXEC);
     assert_eq!(at(&event, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(at(&event, "/process/pid"), SETUID_PID);
@@ -252,11 +255,11 @@ fn a_time_outside_rfc_3339_is_refused_and_counted_not_written() -> TestResult {
     assert_eq!(timestamp_text(FAR_PAST_NANOS, 0), None);
     assert_eq!(timestamp_text(i128::MAX, u64::MAX), None);
     let records = vec![record(FIRST_PID, 0, "a"), record(SECOND_PID, 0, "b")];
-    let (lines, refused) = exec_lines(&records, FAR_FUTURE_NANOS, None);
-    assert!(lines.is_empty());
-    assert_eq!(refused, PAIR);
-    let (kept, none_refused) = exec_lines(&records, OFFSET_NANOS, None);
-    assert_eq!((kept.len(), none_refused), (PAIR_LEN, 0));
+    let refused = exec_lines(&records, FAR_FUTURE_NANOS, None, no_cgroup);
+    assert!(refused.lines.is_empty());
+    assert_eq!(refused.bad_time, PAIR);
+    let kept = exec_lines(&records, OFFSET_NANOS, None, no_cgroup);
+    assert_eq!((kept.lines.len(), kept.bad_time), (PAIR_LEN, 0));
     Ok(())
 }
 
@@ -366,6 +369,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(status_events(&fixture.sink.spool)?.len(), 1);
     assert_eq!(second.losses.kernel_dropped, 1);
     let later = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         monotonic: clock_sixty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -387,6 +391,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(status_events(&fixture.sink.spool)?.len(), PAIR_LEN);
     assert_eq!(quiet.losses, Losses::default());
     let halfway = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         monotonic: clock_thirty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -494,6 +499,7 @@ fn a_status_the_whole_bound_refuses_stays_pending_until_there_is_room() -> TestR
 fn a_time_refusal_is_counted_and_no_line_is_written_while_the_status_cannot_be_stamped() -> TestResult {
     let fixture = fixture(clock_zero)?;
     let far = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -513,6 +519,7 @@ fn a_time_refusal_is_counted_and_no_line_is_written_while_the_status_cannot_be_s
 fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
     let fixture = fixture(clock_zero)?;
     let far = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -531,7 +538,7 @@ fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
 #[test]
 fn every_exec_and_status_line_passes_the_siem_ingest_envelope_check() -> TestResult {
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
-    let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp, None);
+    let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp, None, None);
     let status_stamp = status_timestamp(OFFSET_NANOS, 1).ok_or("no status timestamp")?;
     let status = status_line(&Losses::default(), &status_stamp, None);
     assert!(siem_ingest::parse::check_message(exec.as_bytes(), ENVELOPE_LIMIT).is_ok());
@@ -551,6 +558,7 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
     let fixture = fixture(clock_zero)?;
     fs::create_dir(fixture.dir.path().join("blocked"))?;
     let broken = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         spool: fixture.dir.path().join("blocked"),
         ..fixture.sink.clone()
     };
@@ -677,6 +685,7 @@ const HOST_NAME: &str = "lab-host-1";
 fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> TestResult {
     let named = fixture(clock_zero)?;
     let sink = ExecSink {
+        read_cgroup: crate::support::no_cgroup,
         host: Some(HOST_NAME.to_owned()),
         ..named.sink.clone()
     };
@@ -700,9 +709,136 @@ fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
     spooled(&anonymous.sink.spool)?
         .iter()
         .for_each(|event| assert!(event.pointer("/host").is_none()));
-    let direct: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, Some(HOST_NAME)))?;
+    let direct: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, Some(HOST_NAME), None))?;
     assert_eq!(at(&direct, "/host/name"), HOST_NAME);
     let status: Value = serde_json::from_str(&status_line(&Losses::default(), STATUS_STAMP, Some(HOST_NAME)))?;
     assert_eq!(at(&status, "/host/name"), HOST_NAME);
+    Ok(())
+}
+
+
+const ROOMY_SPOOL: u64 = 100_000;
+
+
+const QUAD_LEN: usize = 4;
+
+
+const CONTAINER_PID: u32 = 21;
+
+
+const GONE_CONTAINER_PID: u32 = 22;
+
+
+const UNREADABLE_CONTAINER_PID: u32 = 23;
+
+
+const CONTAINER_LINE: &str = "0::/system.slice/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope\n";
+
+
+fn container_read(pid: rustix::process::Pid, _name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    match pid.as_raw_nonzero().get().unsigned_abs() {
+        CONTAINER_PID => Ok(CONTAINER_LINE.as_bytes().to_vec()),
+        GONE_CONTAINER_PID => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        UNREADABLE_CONTAINER_PID => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        _ => Ok(Vec::new()),
+    }
+}
+
+
+fn with_filename(status: FilenameStatus, filename: &str) -> ExecRecord {
+    ExecRecord {
+        filename_status: status,
+        filename: filename.to_owned(),
+        ..record(FIRST_PID, 0, "a")
+    }
+}
+
+
+#[test]
+fn the_executable_follows_the_filename_status() -> TestResult {
+    let complete: Value = serde_json::from_str(&exec_line(
+        &with_filename(FilenameStatus::Complete, "/bin/sleep"),
+        STATUS_STAMP,
+        None,
+        None,
+    ))?;
+    assert_eq!(at(&complete, "/process/executable"), "/bin/sleep");
+    assert!(complete.pointer("/process/executable_cut").is_none());
+    let cut: Value = serde_json::from_str(&exec_line(&with_filename(FilenameStatus::Cut, "/bin/sl"), STATUS_STAMP, None, None))?;
+    assert_eq!(at(&cut, "/process/executable"), "/bin/sl");
+    assert_eq!(at(&cut, "/process/executable_cut"), 1);
+    for status in [FilenameStatus::ReadError, FilenameStatus::Unavailable] {
+        let event: Value = serde_json::from_str(&exec_line(&with_filename(status, ""), STATUS_STAMP, None, None))?;
+        assert!(event.pointer("/process/executable").is_none() && event.pointer("/process/executable_cut").is_none());
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_container_is_written_only_when_found() -> TestResult {
+    let container = Container {
+        id: "0123456789ab".to_owned(),
+        runtime: "docker",
+    };
+    let inside: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, None, Some(&container)))?;
+    assert_eq!(at(&inside, "/container/id"), "0123456789ab");
+    assert_eq!(at(&inside, "/container/runtime"), "docker");
+    let host: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, None, None))?;
+    assert!(host.get("container").is_none());
+    Ok(())
+}
+
+
+#[test]
+fn the_sink_looks_up_each_written_record_and_counts_gone_and_unreadable() -> TestResult {
+    let mut fixture = fixture(clock_zero)?;
+    fixture.sink.read_cgroup = container_read;
+    fixture.sink.settings = Arc::new(ArcSwap::from_pointee(SourceSettings {
+        max_spool_bytes: ROOMY_SPOOL,
+        ..SourceSettings::default()
+    }));
+    let records = vec![
+        record(CONTAINER_PID, 0, "a"),
+        record(GONE_CONTAINER_PID, 0, "b"),
+        record(UNREADABLE_CONTAINER_PID, 0, "c"),
+        record(FIRST_PID, 0, "d"),
+    ];
+    let batch = exec_lines(&records, OFFSET_NANOS, None, container_read);
+    assert_eq!((batch.container_gone, batch.container_unreadable, batch.bad_time), (1, 1, 0));
+    let state = deliver(&fixture.sink, Delivery::default(), &drained(records, KernelDropped::Counted(0)))?;
+    let events = spooled(&fixture.sink.spool)?;
+    let exec: Vec<&Value> = events.iter().filter(|event| at(event, "/event/dataset") == DATASET_EXEC).collect();
+    assert_eq!(exec.len(), QUAD_LEN);
+    assert_eq!(exec.iter().filter(|event| event.get("container").is_some()).count(), 1);
+    assert_eq!(exec.first().map(|event| at(event, "/container/id")), Some(&"0123456789ab".into()));
+    let status = status_events(&fixture.sink.spool)?;
+    assert_eq!(status.first().map(|event| at(event, "/ostyr/exec_probe/container_gone")), Some(&1.into()));
+    assert_eq!(
+        status.first().map(|event| at(event, "/ostyr/exec_probe/container_unreadable")),
+        Some(&1.into())
+    );
+    assert_eq!(state.losses, Losses::default());
+    Ok(())
+}
+
+
+#[test]
+fn a_record_refused_for_its_time_is_never_looked_up() -> TestResult {
+    let records = vec![record(GONE_CONTAINER_PID, 0, "b")];
+    let batch = exec_lines(&records, FAR_FUTURE_NANOS, None, container_read);
+    assert_eq!((batch.lines.len(), batch.container_gone, batch.bad_time), (0, 0, 1));
+    Ok(())
+}
+
+
+#[test]
+fn pending_container_counts_make_a_status_due() -> TestResult {
+    let losses = Losses {
+        container_gone: 1,
+        ..Losses::default()
+    };
+    assert!(status_due(&losses, None, 0));
+    assert!(status_line(&losses, STATUS_STAMP, None).contains("\"container_gone\":1"));
     Ok(())
 }

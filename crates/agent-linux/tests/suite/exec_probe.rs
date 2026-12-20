@@ -28,7 +28,7 @@ use ebpf_probes::decoy::DecoyHit;
 use ebpf_probes::decoy_fs::{DecoyError, DecoyFile, DecoySet};
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
-use ebpf_probes::record::{decode_exec, FileRecord, EXEC_RECORD_BYTES};
+use ebpf_probes::record::{decode_exec, ExecRecord, FileRecord, EXEC_RECORD_BYTES};
 use ebpf_probes::types::DecoyKey;
 use std::fs;
 use std::io;
@@ -106,7 +106,10 @@ const SETTINGS_HEAD: &str = "agent_file: /a\nexport_path: /e\ncursor_file: /c\na
 
 
 fn drained(count: usize) -> Result<Drained, Box<dyn std::error::Error>> {
-    let record = decode_exec(&[0; EXEC_RECORD_BYTES])?;
+    let record = ExecRecord {
+        pid: 1,
+        ..decode_exec(&[0; EXEC_RECORD_BYTES])?
+    };
     Ok(Drained {
         records: vec![record; count],
         report: DrainReport {
@@ -260,6 +263,7 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
         },
         spawn: spawn_thread,
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: base.with_extension("spool"),
             sending: base.with_extension("sending"),
             lock: SpoolLock::default(),
@@ -697,6 +701,7 @@ async fn a_failing_spool_write_of_the_probe_ends_the_controller_with_the_error()
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -799,6 +804,7 @@ fn fresh_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
     let base = environment(probe);
     ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: directory.join("spool"),
             sending: directory.join("sending"),
             ..base.sink
@@ -901,6 +907,7 @@ async fn a_spool_failure_joins_the_probe_and_audits_its_unload_before_the_agent_
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked.path().to_path_buf(),
             ..environment(probe_held_until_released).sink
         },
@@ -1438,6 +1445,7 @@ fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, B
     let fresh = fresh_environment(probe_echoing_the_tgid, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1505,6 +1513,7 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
     let directory = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1557,6 +1566,7 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
     let base = fresh_environment(probe_file_records_twice, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1683,6 +1693,7 @@ fn failure_after_the_stop_reaches_the_controller(probe: ProbeFn) -> TestResult {
     let base = fresh_environment(probe, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked,
             ..base.sink.clone()
         },
@@ -1895,6 +1906,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     let env = fresh_environment(probe_failing, directory.path());
     let full = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: 1,
                 ..SourceSettings::default()
@@ -1910,6 +1922,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     assert!(written.status.is_some());
     let far = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             offset: far_offset,
             ..env.sink.clone()
         },
@@ -1920,6 +1933,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     fs::create_dir(&blocked)?;
     let broken = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked,
             ..env.sink.clone()
         },
@@ -2098,6 +2112,7 @@ fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_contro
     let base = fresh_environment(probe_file_records, directory.path());
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked,
             ..base.sink.clone()
         },
@@ -2208,6 +2223,7 @@ fn decoy_step_env(directory: &Path, clock: fn() -> u64) -> ProbeEnv {
             ..decoy_environment()
         },
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             monotonic: clock,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
@@ -2374,6 +2390,7 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
     let blocked = tempdir()?;
     let env = ProbeEnv {
         sink: ExecSink {
+            read_cgroup: crate::support::no_cgroup,
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },

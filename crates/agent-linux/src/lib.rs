@@ -7,6 +7,8 @@ pub mod blocking;
 #[cfg(unix)]
 pub mod capabilities;
 #[cfg(unix)]
+pub mod container;
+#[cfg(unix)]
 pub mod cursor;
 #[cfg(unix)]
 pub mod dedup;

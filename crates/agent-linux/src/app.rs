@@ -15,7 +15,7 @@ use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::{read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
-use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
+use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
     EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS,
@@ -629,6 +629,7 @@ pub async fn run_linux_with(
             line_limit: line_limit(&agent),
             own: own_process(pid_namespace_inode, std::process::id()),
             host: host.clone(),
+            read_cgroup: read_proc_file,
         },
     };
     let exec_audit = shared_log_audit(&log);
