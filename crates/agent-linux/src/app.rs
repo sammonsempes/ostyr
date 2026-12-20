@@ -30,7 +30,7 @@ use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
 use crate::settings::{add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
-use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
+use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
@@ -308,6 +308,7 @@ pub async fn run_linux_with(
     });
     let enabled = switch_fn(switch_path(path));
     let dial = shell_dial(&agent);
+    let claim = shell_claim(&agent);
     let attach = attach_fn();
     let slot = new_slot();
     let (queue, orders) = shell_queue();
@@ -318,6 +319,7 @@ pub async fn run_linux_with(
         SharedHooks {
             clock: &now_seconds,
             dial: dial.as_ref(),
+            claim: claim.as_ref(),
             attach: attach.as_ref(),
             enabled: enabled.as_ref(),
         },

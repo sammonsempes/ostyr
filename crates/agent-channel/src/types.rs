@@ -152,6 +152,19 @@ pub type NowFn = dyn Fn() -> Instant + Send + Sync;
 pub type ClockFn = dyn Fn() -> u64 + Send + Sync;
 
 
+/// The future of a shell claim.
+pub type ShellClaimFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::model::ClaimedShell, crate::error::ChannelError>> + Send>>;
+
+
+/// The shell claim hook: channel, key id, session id.
+pub type ShellClaimFn = dyn Fn(tonic::transport::Channel, String, String) -> ShellClaimFuture + Send + Sync;
+
+
+/// Reads one snapshot of the command keys; called afresh for every claim.
+pub type KeysFn = dyn Fn() -> io::Result<agent_command::model::TrustedKeys> + Send + Sync;
+
+
 pub type GrpcResponse = http::Response<tonic::body::Body>;
 
 
@@ -208,12 +221,12 @@ pub type AclJudge = fn(&File, &Path) -> Result<(), sys_windows::types::DirAclErr
 pub type EntriesJudge = fn(&[PathBuf]) -> Result<(), sys_windows::types::DirAclError>;
 
 
-/// The output of the agent's shell, in chunks of any size; a failed read ends the session as an agent error.
+/// The sealed frames of the agent, one per item, each at most `MAX_SHELL_FRAME_BYTES`; a failed read ends the session as an agent error.
 pub type ShellReader = Pin<Box<dyn Stream<Item = io::Result<Vec<u8>>> + Send>>;
 
 
-/// Where the terminal input of the server is written.
-pub type ShellWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+/// Where the sealed frames of the server are delivered, one whole frame per item; a full queue applies backpressure to the stream.
+pub type ShellFrameSink = tokio::sync::mpsc::Sender<Vec<u8>>;
 
 
 /// Starts a named thread running the job; production is `blocking::spawn_named`, tests inject a refusal or a thread that drops the job.

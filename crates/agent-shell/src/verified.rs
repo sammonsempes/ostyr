@@ -57,7 +57,7 @@ impl TryFrom<Command> for VerifiedOpenShell {
                 Ok(verified_open_shell(
                     (session_id.clone(), asset.clone(), ticket.clone(), requester.clone(), approvers.clone()),
                     (*max_seconds, *idle_seconds),
-                    command.expires_at,
+                    (command.expires_at, command.key_id.clone()),
                 ))
             }
             _ => Err(ShellError::NotOpenShell),

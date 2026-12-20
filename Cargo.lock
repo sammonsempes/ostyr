@@ -166,7 +166,9 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "x25519-dalek",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -291,6 +293,7 @@ dependencies = [
  "bytes",
  "core-audit",
  "futures-util",
+ "getrandom 0.4.3",
  "hyper-util",
  "libc",
  "portable-pty",
@@ -7962,6 +7965,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
