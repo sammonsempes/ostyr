@@ -47,6 +47,14 @@ pub struct ServiceSettings {
     pub current_key_file: PathBuf,
     pub previous_key_id: Option<String>,
     pub previous_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub oidc_file: Option<PathBuf>,
+    #[serde(default)]
+    pub oidc_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    pub oidc_ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub zitadel_file: Option<PathBuf>,
 }
 
 
@@ -87,9 +95,22 @@ pub fn validate_service_settings(settings: &ServiceSettings, file: &str) -> Resu
         Some(&settings.rights_file),
         Some(&settings.current_key_file),
         settings.previous_key_file.as_ref(),
+        settings.oidc_file.as_ref(),
+        settings.oidc_secret_file.as_ref(),
+        settings.oidc_ca_file.as_ref(),
+        settings.zitadel_file.as_ref(),
+    ];
+    let login_files = [
+        settings.oidc_file.is_some(),
+        settings.oidc_secret_file.is_some(),
+        settings.zitadel_file.is_some(),
     ];
     if !paths.into_iter().flatten().all(|path| is_clean_path(path)) {
-        Err(refused(file, "rights_file and the key files must be clean absolute paths"))
+        Err(refused(file, "the file settings must be clean absolute paths"))
+    } else if login_files.iter().any(|set| *set) && !login_files.iter().all(|set| *set) {
+        Err(refused(file, "oidc_file, oidc_secret_file and zitadel_file go together"))
+    } else if settings.oidc_ca_file.is_some() && settings.oidc_file.is_none() {
+        Err(refused(file, "oidc_ca_file needs oidc_file"))
     } else if settings.previous_key_id.is_some() != settings.previous_key_file.is_some() {
         Err(refused(file, "previous_key_id and previous_key_file go together"))
     } else if !is_login_url(&settings.login_url) {
@@ -141,6 +162,11 @@ pub fn key_files_of(settings: &ServiceSettings) -> KeyFiles {
 }
 
 
+pub fn optional_path(path: Option<&PathBuf>) -> String {
+    path.map_or_else(String::new, |found| found.display().to_string())
+}
+
+
 /// One entry per setting, so the diff of a reload names what changed.
 pub fn service_state(settings: &ServiceSettings) -> ConfigState {
     [
@@ -157,6 +183,10 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
                 .as_ref()
                 .map_or_else(String::new, |path| path.display().to_string()),
         ),
+        ("oidc_file", optional_path(settings.oidc_file.as_ref())),
+        ("oidc_secret_file", optional_path(settings.oidc_secret_file.as_ref())),
+        ("oidc_ca_file", optional_path(settings.oidc_ca_file.as_ref())),
+        ("zitadel_file", optional_path(settings.zitadel_file.as_ref())),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

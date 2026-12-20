@@ -135,3 +135,32 @@ fn a_reload_applies_a_live_change_and_refuses_a_changed_rights_file() -> TestRes
     assert!(validate_service_settings(&invalid, "x").is_err());
     Ok(())
 }
+
+
+#[test]
+fn the_login_files_go_together_and_are_clean_paths() -> TestResult {
+    let all = format!("{ONE}oidc_file: /etc/o.yaml\noidc_secret_file: /etc/o.secret\nzitadel_file: /etc/z.yaml\noidc_ca_file: /etc/ca.pem\n");
+    let settings = parse_service_settings(&all, "service.yaml")?;
+    let state = service_state(&settings);
+    assert_eq!(state.get("oidc_file").map(String::as_str), Some("/etc/o.yaml"));
+    assert_eq!(state.get("oidc_ca_file").map(String::as_str), Some("/etc/ca.pem"));
+    assert_eq!(
+        service_state(&parse_service_settings(ONE, "service.yaml")?)
+            .get("zitadel_file")
+            .map(String::as_str),
+        Some("")
+    );
+    for (text, needle) in [
+        (format!("{ONE}oidc_file: /etc/o.yaml\n"), "go together"),
+        (format!("{ONE}oidc_file: /etc/o.yaml\noidc_secret_file: /etc/o.secret\n"), "go together"),
+        (format!("{ONE}oidc_ca_file: /etc/ca.pem\n"), "needs oidc_file"),
+        (
+            format!("{ONE}oidc_file: o.yaml\noidc_secret_file: /etc/o.secret\nzitadel_file: /etc/z.yaml\n"),
+            "clean absolute paths",
+        ),
+    ] {
+        let reason = refusal(&text)?;
+        assert!(reason.contains(needle), "{reason}");
+    }
+    Ok(())
+}
