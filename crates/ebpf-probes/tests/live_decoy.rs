@@ -85,7 +85,7 @@ fn file_entry(drains: Vec<ProbeDrain>) -> Result<View, Box<dyn Error>> {
                 kernel_dropped: lost,
             })
         }
-        ProbeDrained::Exec(_) => Err("exec drain".into()),
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => Err("not a file drain".into()),
     }
 }
 

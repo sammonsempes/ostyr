@@ -36,16 +36,22 @@ const HIGH_BYTE: u8 = 0xff;
 const OFFSET_COMM: usize = 24;
 
 
-const OFFSET_NAME: usize = 48;
+const OFFSET_NAME: usize = 56;
 
 
-const DOUBLE: usize = 2;
+const TAIL_WORDS: usize = 4;
+
+
+const CGROUP_ID: u64 = 0x1112_1314_1516_1718;
 
 
 const OLD_RECORD_BYTES: usize = 40;
 
 
-const WHOLE_RECORD_BYTES: usize = 304;
+const OLD_EXEC_BYTES: usize = 304;
+
+
+const WHOLE_RECORD_BYTES: usize = 312;
 
 
 const SAMPLE_LENGTH: u32 = 13;
@@ -72,10 +78,10 @@ const RING_BYTES: usize = 512 * 1024;
 const RING_HEADER_BYTES: usize = 8;
 
 
-const RING_ENTRY_BYTES: usize = 312;
+const RING_ENTRY_BYTES: usize = 320;
 
 
-const RING_RECORDS: usize = 1680;
+const RING_RECORDS: usize = 1638;
 
 
 const SHORT_BY_ONE: usize = 1;
@@ -92,6 +98,7 @@ fn full_record(comm: &[u8], status: u32, length: u32, name: &[u8]) -> Vec<u8> {
     field.resize(COMM_BYTES, 0);
     bytes.extend_from_slice(&field);
     [status, length].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
+    bytes.extend_from_slice(&CGROUP_ID.to_le_bytes());
     let mut path = name.to_vec();
     path.resize(EXEC_PATH_BYTES, 0);
     bytes.extend_from_slice(&path);
@@ -118,7 +125,7 @@ fn named(name: &[u8]) -> Result<ExecRecord, Box<dyn Error>> {
 fn layout_constants_match_the_documented_record() -> Result<(), Box<dyn Error>> {
     assert_eq!(EXEC_RECORD_BYTES, WHOLE_RECORD_BYTES);
     assert_eq!(EXEC_HEADER_WORDS * WORD_BYTES, OFFSET_NAME);
-    assert_eq!(OFFSET_NAME, OFFSET_COMM + COMM_BYTES + DOUBLE * WORD_BYTES);
+    assert_eq!(OFFSET_NAME, OFFSET_COMM + COMM_BYTES + TAIL_WORDS * WORD_BYTES);
     assert_eq!(OFFSET_NAME + EXEC_PATH_BYTES, EXEC_RECORD_BYTES);
     assert_eq!(record_bytes(b"x").len(), EXEC_RECORD_BYTES);
     Ok(())
@@ -138,6 +145,7 @@ fn decodes_every_field_little_endian() -> Result<(), DecodeError> {
         filename_status: FilenameStatus::Complete,
         filename_length: 1,
         filename: String::new(),
+        cgroup_id: CGROUP_ID,
     };
     assert_eq!(record, expected);
     Ok(())
@@ -204,7 +212,7 @@ fn wrong_sizes_name_only_the_length() -> Result<(), Box<dyn Error>> {
             got: EXEC_RECORD_BYTES + EXTRA_BYTES
         })
     );
-    assert_eq!(DecodeError::WrongSize { got: 0 }.to_string(), "exec record has 0 bytes, expected 304");
+    assert_eq!(DecodeError::WrongSize { got: 0 }.to_string(), "exec record has 0 bytes, expected 312");
     Ok(())
 }
 
@@ -347,11 +355,30 @@ fn a_forty_byte_record_of_the_old_layout_is_refused_by_length() -> Result<(), Bo
 
 
 #[test]
-fn the_exec_ring_holds_1680_records_of_312_bytes_below_the_drain_cap() -> Result<(), Box<dyn Error>> {
+fn the_exec_ring_holds_1638_records_of_320_bytes_below_the_drain_cap() -> Result<(), Box<dyn Error>> {
     let kernel = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ebpf/src/main.rs"))?;
     assert!(kernel.contains("const MAX_RING_BYTES: u32 = 512 * 1024;"));
     let entry_bytes = EXEC_RECORD_BYTES + RING_HEADER_BYTES;
     assert_eq!(entry_bytes, RING_ENTRY_BYTES);
     assert_eq!(RING_BYTES / entry_bytes, RING_RECORDS);
+    Ok(())
+}
+
+
+#[test]
+fn the_kernel_records_the_cgroup_id_of_the_exec_after_the_filename_words() -> Result<(), Box<dyn Error>> {
+    let kernel = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ebpf/src/main.rs"))?;
+    assert!(kernel.contains("const EXEC_HEADER_WORDS: usize = 14;"));
+    assert!(kernel.contains("let cgroup_id = unsafe { bpf_get_current_cgroup_id() };"));
+    assert!(kernel.contains("        cgroup_id as u32,\n        cgroup_id.wrapping_shr(WORD_BITS) as u32,\n    ]"));
+    Ok(())
+}
+
+
+#[test]
+fn a_record_of_the_old_304_byte_layout_is_refused_by_length() -> Result<(), Box<dyn Error>> {
+    let old = full_record(b"x", 0, 1, b"");
+    let cut = old.get(..OLD_EXEC_BYTES).ok_or("short")?;
+    assert_eq!(decode_exec(cut), Err(DecodeError::WrongSize { got: OLD_EXEC_BYTES }));
     Ok(())
 }

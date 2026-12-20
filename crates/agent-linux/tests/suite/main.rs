@@ -1,6 +1,8 @@
 #![cfg(unix)]
 mod capabilities;
 mod carrier;
+#[cfg(target_os = "linux")]
+mod cgroup;
 mod container;
 mod cursor;
 mod cycles;
