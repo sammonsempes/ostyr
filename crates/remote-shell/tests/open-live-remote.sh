@@ -43,6 +43,13 @@ check "another tenant request is a 404 and stays pending" "1" "$(grep -c '^other
 check "100 racers: one 201, one order, losers 409 or the edge busy 503 only" "1" "$(grep -c '^race n=100 created=1 conflict=[0-9]* others={"busy"} published=1' <<<"$report")"
 check "an issue failure closes the row issue_failed" "1" "$(grep -c '^issue_failed status=503' <<<"$report")"
 check "the failed row is closed with its reason" "1" "$(grep -c 'closed=true reason=Some("issue_failed")' <<<"$report")"
+check "the open answers a 43 character ticket and one live slot" "1" "$(grep -c '^ticket_chars=43 live=1$' <<<"$report")"
+check "the ticket redeems once for its requester" "1" "$(grep -c '^ticket_first=accepted$' <<<"$report")"
+check "the second redeem is refused" "1" "$(grep -c '^ticket_second=refused$' <<<"$report")"
+check "another user is refused and burns the ticket" "2" "$(grep -c -E '^ticket_(other_user|owner_after_burn)=refused$' <<<"$report")"
+check "no principal is refused" "1" "$(grep -c '^ticket_no_principal=refused$' <<<"$report")"
+check "a 31 second old ticket is refused" "1" "$(grep -c '^ticket_31s_old=refused$' <<<"$report")"
+check "no ticket text is in the report beyond its length" "0" "$(grep -c -E '[A-Za-z0-9_-]{43}' <<<"$report")"
 cat "$WORK/out/orders.hex" >&3
 exec 3>&-
 wait "$verifier"

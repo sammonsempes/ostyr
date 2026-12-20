@@ -1,6 +1,7 @@
 use crate::support::{FILL_BYTE, NOW, OTHER_TENANT, SESSION, SESSION_TWO, TENANT};
 use crate::types::TestResult;
-use agent_command::shell_claim::{derive_shell_key, new_shell_secret, SHELL_SECRET_BYTES};
+use agent_command::shell_claim::new_shell_secret;
+use agent_command::shell_frame::{open_channel, seal, Outgoing, Role};
 use remote_shell::claim_model::{Refusal, SecretStore, TakeError, MAX_PENDING_PER_TENANT, MAX_PENDING_SECRETS, SECRET_TTL_SECONDS};
 use remote_shell::secret_store::{keep_secret, pending_count, release_secret, reserve_secret, take_secret};
 
@@ -27,7 +28,8 @@ fn a_secret_is_taken_once() -> TestResult {
     keep(&store, TENANT, SESSION, NOW)?;
     assert_eq!(pending_count(&store), 1);
     let secret = take_secret(&store, TENANT, SESSION, NOW)?;
-    assert_eq!(derive_shell_key(&secret, b"x").len(), SHELL_SECRET_BYTES);
+    let mut channel = open_channel(secret, Role::Agent, TENANT, "agent-1", SESSION)?;
+    assert!(!seal(&mut channel.send, &Outgoing::Tick)?.is_empty());
     assert_eq!(pending_count(&store), 0);
     assert_eq!(take_secret(&store, TENANT, SESSION, NOW).err(), Some(TakeError::Missing));
     Ok(())

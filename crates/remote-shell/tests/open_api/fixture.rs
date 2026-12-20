@@ -13,7 +13,10 @@ use core_auth::password::hash_password;
 use core_auth::random::os_random;
 use core_auth::rbac::{add_custom_roles, builtin_catalog, CustomRole};
 use core_auth::store::update_store_file;
+use core_auth::types::Clock;
 use remote_shell::agent_map::AgentMap;
+use remote_shell::attach_ticket::production_table;
+use remote_shell::attach_ticket_model::TicketTable;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
 use remote_shell::open_api_model::{Issuer, OpenBackend};
@@ -102,6 +105,9 @@ pub struct Knobs {
     pub policy: Arc<Mutex<ValidatedPolicy>>,
     pub map_reads: Arc<Mutex<usize>>,
     pub issuer_reads: Arc<Mutex<usize>>,
+    pub tickets: Arc<TicketTable>,
+    pub clock: Clock,
+    pub on_issue: fn(),
 }
 
 
@@ -237,6 +243,7 @@ pub fn classed(map: &Arc<AgentMap>, class: Option<Criticality>) -> Arc<AgentMap>
 pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
     let store_fake = Arc::clone(&knobs.fake);
     let issuer_reads = Arc::clone(&knobs.issuer_reads);
+    let on_issue = knobs.on_issue;
     let (orders, plan, agents) = (Arc::clone(&knobs.orders), Arc::clone(&knobs.plan), Arc::clone(&knobs.agents));
     let (criticality, policy, reads) = (Arc::clone(&knobs.criticality), Arc::clone(&knobs.policy), Arc::clone(&knobs.map_reads));
     OpenBackend {
@@ -255,16 +262,18 @@ pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
             }
             Issuer {
                 key_id: Arc::from(KEY_ID),
-                issue: issue_double(Arc::clone(&orders), Arc::clone(&plan)),
+                issue: issue_double(Arc::clone(&orders), Arc::clone(&plan), on_issue),
             }
         }),
         append,
+        tickets: Arc::clone(&knobs.tickets),
     }
 }
 
 
-pub fn issue_double(orders: Arc<Mutex<Vec<OrderRequest>>>, plan: Arc<Mutex<IssuePlan>>) -> SharedIssue {
+pub fn issue_double(orders: Arc<Mutex<Vec<OrderRequest>>>, plan: Arc<Mutex<IssuePlan>>, on_issue: fn()) -> SharedIssue {
     Arc::new(move |order: OrderRequest| -> IssueFuture {
+        on_issue();
         let mut asked = orders.lock().map(|held| held.len()).unwrap_or(0);
         if let Ok(mut held) = orders.lock() {
             held.push(order);
@@ -283,6 +292,9 @@ pub fn issue_double(orders: Arc<Mutex<Vec<OrderRequest>>>, plan: Arc<Mutex<Issue
 }
 
 
+pub fn no_move() {}
+
+
 pub fn knobs() -> Knobs {
     Knobs {
         fake: fake(),
@@ -293,6 +305,9 @@ pub fn knobs() -> Knobs {
         policy: Arc::new(Mutex::new(ValidatedPolicy::default())),
         map_reads: Arc::new(Mutex::new(0)),
         issuer_reads: Arc::new(Mutex::new(0)),
+        tickets: Arc::new(production_table()),
+        clock: time::OffsetDateTime::now_utc,
+        on_issue: no_move,
     }
 }
 
@@ -315,7 +330,9 @@ pub fn build_with(tenant: &str, knobs: Knobs, append: AppendFn) -> Result<Fixtur
         catalog: Arc::new(catalog),
         oidc: None,
     };
-    let state: SharedState = Arc::new(build_state(&config, &inputs, open_access(), vec![open_document()])?);
+    let mut built = build_state(&config, &inputs, open_access(), vec![open_document()])?;
+    built.clock = knobs.clock;
+    let state: SharedState = Arc::new(built);
     let router = build_router(Arc::clone(&state), open_router(backend_of(&knobs, append)));
     Ok(Fixture { dir, router, state, knobs })
 }
@@ -323,6 +340,13 @@ pub fn build_with(tenant: &str, knobs: Knobs, append: AppendFn) -> Result<Fixtur
 
 pub fn fixture() -> Result<Fixture, TestError> {
     build_with(TENANT, knobs(), append_open)
+}
+
+
+pub fn fixture_with_tickets(tickets: TicketTable) -> Result<Fixture, TestError> {
+    let mut with = knobs();
+    with.tickets = Arc::new(tickets);
+    build_with(TENANT, with, append_open)
 }
 
 
@@ -341,6 +365,9 @@ pub fn other_tenant(shared: &Fixture) -> Result<Fixture, TestError> {
         policy: Arc::clone(&shared.knobs.policy),
         map_reads: Arc::clone(&shared.knobs.map_reads),
         issuer_reads: Arc::clone(&shared.knobs.issuer_reads),
+        tickets: Arc::clone(&shared.knobs.tickets),
+        clock: shared.knobs.clock,
+        on_issue: shared.knobs.on_issue,
     };
     build_with(OTHER_TENANT, copy, append_open)
 }

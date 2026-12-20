@@ -27,9 +27,6 @@ pub const SHELL_REPLY_TAG: &[u8] = b"ostyr-shell-reply-v1";
 pub const SHELL_SECRET_LABEL: &[u8] = b"ostyr-shell-secret-v1";
 
 
-pub const SHELL_KEY_LABEL: &[u8] = b"ostyr-shell-key-v1";
-
-
 const ISSUED_AT_PREFIX: [u8; 2] = [0, ISSUED_AT_BYTES as u8];
 
 
@@ -186,13 +183,9 @@ pub fn new_shell_secret(fill: FillFn) -> Result<ShellSecret, SealError> {
 }
 
 
-/// A 32-byte key bound to this secret and to `context`; the only place that reads the secret bytes besides the seal.
-pub fn derive_shell_key(secret: &ShellSecret, context: &[u8]) -> Zeroizing<[u8; SHELL_SECRET_BYTES]> {
-    let mut hasher = Sha256::new();
-    hasher.update(SHELL_KEY_LABEL);
-    hasher.update(secret.0.as_slice());
-    hasher.update(context);
-    Zeroizing::new(hasher.finalize().into())
+/// The secret bytes, for the frame key derivation only: the one read outside the seal.
+pub(crate) fn shell_secret_bytes(secret: &ShellSecret) -> &[u8; SHELL_SECRET_BYTES] {
+    &secret.0
 }
 
 

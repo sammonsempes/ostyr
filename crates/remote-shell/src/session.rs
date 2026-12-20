@@ -26,6 +26,10 @@ pub enum CloseReason {
     Abandoned,
     ClaimFailed,
     SecretExpired,
+    AgentExit,
+    UnauthenticatedEnd,
+    FrameError,
+    CountMismatch,
 }
 
 
