@@ -16,6 +16,7 @@ core-audit = { version = "0.0.0", path = "../core-audit" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+data-encoding = "2.11.1"
 futures-util = "0.3"
 getrandom = "0.4.3"
 rustls-pki-types = "1"
@@ -38,7 +39,6 @@ zeroize = "1"
 agent-channel = { version = "0.0.0", path = "../agent-channel" }
 arc-swap = "1.9.3"
 command-issue = { version = "0.0.0", path = "../command-issue" }
-data-encoding = "2.11.1"
 ed25519-dalek = "3"
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

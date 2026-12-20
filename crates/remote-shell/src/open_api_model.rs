@@ -1,4 +1,5 @@
 use crate::access_api_model::Refusal;
+use crate::attach_ticket_model::TicketTable;
 use crate::open::OpenRefusal;
 use crate::types::{AgentsFn, AppendFn, IssuerFn, PolicyFn, SharedIssue, SharedStore};
 use core_api::model::ApiIdentity;
@@ -24,6 +25,7 @@ pub struct OpenBackend {
     pub agents: AgentsFn,
     pub issuer: IssuerFn,
     pub append: AppendFn,
+    pub tickets: Arc<TicketTable>,
 }
 
 
@@ -71,10 +73,11 @@ pub struct OpenBody {
 }
 
 
-/// The session id is the request id; no ticket, token or agent id (the browser ticket is R04T7's).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+/// The session id is the request id; `attach_ticket` is the 30-second single-use browser ticket, written here and nowhere else (no `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct OpenedView {
     pub session_id: String,
+    pub attach_ticket: String,
     pub expires_at: String,
     pub max_seconds: u32,
     pub idle_seconds: u32,
