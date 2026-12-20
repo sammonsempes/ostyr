@@ -1,7 +1,7 @@
 use crate::correlation::{Comparison, CorrelationRule, Kind, Threshold};
-use crate::field::GROUP_SEPARATOR;
+use crate::field::{GROUP_SEPARATOR, HOST_FIELD, USER_FIELD};
 use crate::level::Level;
-use crate::types::GroupMap;
+use crate::types::{GroupMap, HitPick};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +10,9 @@ pub const MAX_GROUPS_PER_RULE: usize = 10_000;
 
 
 pub const MAX_EVENTS_PER_GROUP: usize = 1_000;
+
+
+pub const ENTITY_FIELDS: usize = 2;
 
 
 pub const LATENESS_MS: i64 = 60_000;
@@ -22,6 +25,10 @@ pub struct Hit {
     pub event_id: String,
     pub rules: Vec<usize>,
     pub value: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub user_name: Option<String>,
 }
 
 
@@ -127,17 +134,32 @@ fn evict_oldest(state: &mut RuleState, counters: &mut Counters) {
 }
 
 
+/// The one non-empty value every hit carries; `None` when a hit lacks it or two hits differ.
+pub fn agreed_value(hits: &[Hit], pick: HitPick) -> Option<&str> {
+    let first = hits.first().and_then(pick).filter(|value| !value.is_empty());
+    first.filter(|value| hits.iter().all(|hit| pick(hit) == Some(*value)))
+}
+
+
+/// Agent-asserted, display only: names the host and the user of the hits when the rule does not group by them and all hits agree.
+pub fn entity_group(rule: &CorrelationRule, hits: &[Hit]) -> BTreeMap<String, String> {
+    let picks: [(&str, HitPick); ENTITY_FIELDS] = [(HOST_FIELD, |hit| hit.host_name.as_deref()), (USER_FIELD, |hit| hit.user_name.as_deref())];
+    picks
+        .iter()
+        .filter(|(field, _)| !rule.group_by.iter().any(|grouped| grouped == field))
+        .filter_map(|(field, pick)| agreed_value(hits, *pick).map(|value| ((*field).to_string(), value.to_string())))
+        .collect()
+}
+
+
 pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit]) -> Alert {
+    let mut group: BTreeMap<String, String> = entity_group(rule, hits);
+    group.extend(rule.group_by.iter().cloned().zip(key.split(GROUP_SEPARATOR).map(str::to_string)));
     Alert {
         rule_id: rule.id.clone(),
         rule_title: rule.title.clone(),
         level: rule.level,
-        group: rule
-            .group_by
-            .iter()
-            .cloned()
-            .zip(key.split(GROUP_SEPARATOR).map(str::to_string))
-            .collect(),
+        group,
         first_ms: hits.first().map_or(0, |hit| hit.timestamp_ms),
         last_ms: hits.last().map_or(0, |hit| hit.timestamp_ms),
         event_ids: hits.iter().map(|hit| hit.event_id.clone()).collect(),
