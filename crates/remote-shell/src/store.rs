@@ -13,7 +13,7 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "remote_shell";
 
 
-pub const MIGRATIONS: [Migration; 10] = [
+pub const MIGRATIONS: [Migration; 11] = [
     Migration {
         version: "rshell_0001",
         sql: include_str!("../migrations/rshell_0001.sql"),
@@ -53,6 +53,10 @@ pub const MIGRATIONS: [Migration; 10] = [
     Migration {
         version: "rshell_0010",
         sql: include_str!("../migrations/rshell_0010.sql"),
+    },
+    Migration {
+        version: "rshell_0011",
+        sql: include_str!("../migrations/rshell_0011.sql"),
     },
 ];
 
@@ -154,6 +158,8 @@ pub fn reason_token(reason: CloseReason) -> &'static str {
         CloseReason::ClockSkew => "clock_skew",
         CloseReason::IssueFailed => "issue_failed",
         CloseReason::Abandoned => "abandoned",
+        CloseReason::ClaimFailed => "claim_failed",
+        CloseReason::SecretExpired => "secret_expired",
     }
 }
 

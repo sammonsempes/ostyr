@@ -64,7 +64,7 @@ const LONG_SUBJECT: usize = 256;
 const FRAMES_IN_RECORDING: usize = 3;
 
 
-const TOKENS: usize = 8;
+const TOKENS: usize = 10;
 
 
 const IDX2: usize = 2;
@@ -748,13 +748,13 @@ fn the_second_migration_refuses_truncate_and_pins_the_reason_tokens() -> TestRes
 const THIRD_MIGRATION: usize = 2;
 
 
-const LAST_MIGRATION: usize = 9;
+const LAST_MIGRATION: usize = 10;
 
 
 #[test]
 fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
     let last = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?;
-    assert_eq!(last.version, "rshell_0010");
+    assert_eq!(last.version, "rshell_0011");
     assert!(last.sql.contains("DROP CONSTRAINT remote_shell_sessions_close_reason_token"));
     let listed = last
         .sql
@@ -787,7 +787,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0007",
             "rshell_0008",
             "rshell_0009",
-            "rshell_0010"
+            "rshell_0010",
+            "rshell_0011"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());
@@ -842,6 +843,8 @@ fn each_close_reason_has_its_own_lowercase_token() -> TestResult {
         reason_token(CloseReason::ClockSkew),
         reason_token(CloseReason::IssueFailed),
         reason_token(CloseReason::Abandoned),
+        reason_token(CloseReason::ClaimFailed),
+        reason_token(CloseReason::SecretExpired),
     ];
     let distinct: std::collections::BTreeSet<&str> = tokens.iter().copied().collect();
     assert_eq!(distinct.len(), TOKENS);
