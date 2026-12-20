@@ -2,7 +2,7 @@
 # Usage: sudo deploy/compose/fetch-feeds.sh      (root, on the compose host; once a day by cron or a systemd timer, see README.md)
 # Fetches the OSV Debian and Ubuntu archives, the CISA KEV catalogue and the EPSS scores into feeds/, writes one pin file per archive and tells `vuln` to reload.
 # curl, gzip and the header copy run as an unprivileged uid (setsid, no terminal, timeout -s KILL); their output flows through pipes into files ROOT created; root never opens a path in the
-# staging directory, kills every process of that uid after each child, hashes ITS OWN file and renames it.
+# staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
 # An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
 # A feed that fails leaves its files and the others untouched; every feed is tried and the exit status is non-zero if one failed. A rerun with unchanged content rewrites nothing and sends no SIGHUP.
 set -euo pipefail
@@ -35,7 +35,6 @@ readonly OPENSSL=/usr/bin/openssl
 readonly DOCKER=/usr/bin/docker
 readonly TIMEOUT=/usr/bin/timeout
 readonly SETSID=/usr/bin/setsid
-readonly KILL=/usr/bin/kill
 readonly PGREP=/usr/bin/pgrep
 readonly HEAD=/usr/bin/head
 readonly GETENT=/usr/bin/getent
@@ -47,6 +46,27 @@ readonly HEADERS_FILE=/run/ostyr-fetch-feeds/headers
 readonly ERROR_FILE=/run/ostyr-fetch-feeds/errors
 readonly ENV_BIN=/usr/bin/env
 readonly FLOCK=/usr/bin/flock
+readonly MKDIR=/usr/bin/mkdir
+readonly RMDIR=/usr/bin/rmdir
+readonly TEE=/usr/bin/tee
+readonly UNSHARE=/usr/bin/unshare
+readonly MOUNT=/usr/bin/mount
+readonly FIND=/usr/bin/find
+readonly STAT=/usr/bin/stat
+readonly BASH_BIN=/bin/bash
+readonly SANDBOX_MODE=--sandbox-child
+readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm /run/lock)
+readonly SANDBOX_OPTIONAL_TARGETS=(/var/crash /run/screen /run/cloud-init/tmp)
+readonly MQUEUE_TARGET=/dev/mqueue
+readonly SANDBOX_TMPFS_SIZE=64m
+readonly SANDBOX_TMPFS_INODES=4096
+readonly PROBE_FILE=/run/ostyr-fetch-feeds/probe
+readonly PROBE_CAP_BYTES=8192
+readonly PROBE_SECONDS=60
+readonly CGROUP_ROOT=/sys/fs/cgroup
+readonly CGROUP_PARENT="$CGROUP_ROOT/ostyr-fetch-feeds"
+readonly CGROUP_LEAF="$CGROUP_PARENT/run"
+readonly CGROUP_FS_TYPE=cgroup2fs
 readonly FIXED_PATH=/usr/bin:/bin
 readonly OSV_DEBIAN_URL=https://storage.googleapis.com/osv-vulnerabilities/Debian/all.zip
 readonly OSV_UBUNTU_URL=https://storage.googleapis.com/osv-vulnerabilities/Ubuntu/all.zip
@@ -71,20 +91,18 @@ readonly HEADER_FSIZE_BLOCKS=64
 readonly FETCH_PROCESS_LIMIT=64
 readonly HEADER_TIMEOUT_SECONDS=10
 readonly WATCHDOG_GRACE_SECONDS=30
-readonly SWEEP_ATTEMPTS=20
-readonly SWEEP_ROUND_SECONDS=5
+readonly CGROUP_WAIT_ATTEMPTS=50
 readonly PGREP_SECONDS=5
 readonly READER_GRACE_SECONDS=15
 readonly DOCKER_RELOAD_SECONDS=60
-readonly TIMED_OUT_STATUS=124
-readonly KILLED_STATUS=137
-readonly SWEEP_PAUSE_SECONDS=0.2
+readonly CGROUP_WAIT_PAUSE_SECONDS=0.2
 readonly GROUP_OTHER_WRITE=$((8#022))
 readonly MD5_TOKEN_RE='^md5=([A-Za-z0-9+/]{22}==)$'
 readonly CRC_TOKEN_RE='^crc32c=[A-Za-z0-9+/]{6}==$'
 
 changed=0
 failures=0
+child_accepted_status=0
 
 say() {
     printf 'fetch-feeds: %s\n' "$*"
@@ -98,49 +116,100 @@ clean() {
     "$ENV_BIN" -i PATH="$FIXED_PATH" HOME="$ROOT_HOME" "$@"
 }
 
-sweep_once() {
-    local status=0
-    "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT" -s KILL "$SWEEP_ROUND_SECONDS" "$SETSID" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
-        --inh-caps=-all --bounding-set=-all --no-new-privs "$KILL" -KILL -- -1 >"$DEV_NULL" 2>&1 <"$DEV_NULL" || status=$?
-    if [[ "$status" -eq "$TIMED_OUT_STATUS" || "$status" -eq "$KILLED_STATUS" ]]; then
-        complain "a kill round of uid $FETCH_UID timed out after $SWEEP_ROUND_SECONDS seconds and counts as failed"
-        return 1
-    fi
-}
-
 fetch_uid_has_processes() {
     local status=0
     "$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U "$FETCH_UID" >"$DEV_NULL" 2>&1 || status=$?
     [[ "$status" -ne 1 ]]
 }
 
-sweep_round() {
-    sweep_once && ! fetch_uid_has_processes
+cgroup_kill() {
+    printf '1\n' | "$TEE" "$CGROUP_LEAF/cgroup.kill" >"$DEV_NULL"
 }
 
-sweep_fetch_uid() {
+cgroup_empty() {
+    grep -qx 'populated 0' "$CGROUP_LEAF/cgroup.events"
+}
+
+leaf_gone() {
+    [[ ! -d "$CGROUP_LEAF" ]] || { cgroup_empty && "$RMDIR" -- "$CGROUP_LEAF" >"$DEV_NULL" 2>&1; }
+}
+
+reap_round() {
+    leaf_gone && ! fetch_uid_has_processes
+}
+
+reap_leaf() {
     local attempt=0 unsettled=1
-    sweep_round && unsettled=0
-    while (( unsettled == 1 && attempt < SWEEP_ATTEMPTS )); do
-        sleep "$SWEEP_PAUSE_SECONDS"
-        sweep_round && unsettled=0
+    [[ -d "$CGROUP_LEAF" ]] || return 0
+    cgroup_kill || { complain "cannot write $CGROUP_LEAF/cgroup.kill: the processes of uid $FETCH_UID are not killed"; return 1; }
+    reap_round && unsettled=0
+    while (( unsettled == 1 && attempt < CGROUP_WAIT_ATTEMPTS )); do
+        sleep "$CGROUP_WAIT_PAUSE_SECONDS"
+        reap_round && unsettled=0
         attempt=$((attempt + 1))
     done
     if (( unsettled == 1 )); then
-        complain "uid $FETCH_UID still has processes or its kill rounds timed out after $SWEEP_ATTEMPTS rounds: nothing of the stage was read"
+        complain "$CGROUP_LEAF is still populated or uid $FETCH_UID still has processes after $CGROUP_WAIT_ATTEMPTS rounds: nothing of the stage was read"
         return 1
     fi
 }
 
+new_leaf() {
+    reap_leaf || return 1
+    "$MKDIR" -- "$CGROUP_LEAF" >"$DEV_NULL" 2>&1 || { complain "cannot create $CGROUP_LEAF"; return 1; }
+    [[ -e "$CGROUP_LEAF/cgroup.kill" ]] || { complain "$CGROUP_LEAF has no cgroup.kill: a kernel of at least 5.14 with cgroup v2 is required"; "$RMDIR" -- "$CGROUP_LEAF" >"$DEV_NULL" 2>&1 || true; return 1; }
+}
+
+require_cgroup2() {
+    local type
+    type="$(stat -f -c '%T' -- "$CGROUP_ROOT")" || { complain "cannot read the file system type of $CGROUP_ROOT"; return 1; }
+    [[ "$type" == "$CGROUP_FS_TYPE" ]] || { complain "$CGROUP_ROOT is not a cgroup v2 mount (type $type): cgroup v2 is required, refusing to run"; return 1; }
+    "$MKDIR" -p -- "$CGROUP_PARENT" >"$DEV_NULL" 2>&1 || { complain "cannot create $CGROUP_PARENT (a read-only cgroup file system, a container?): refusing to run"; return 1; }
+    check_directory "$CGROUP_PARENT" || { complain "$CGROUP_PARENT is not a root-owned directory, not group or other writable"; return 1; }
+}
+
+sandbox_targets() {
+    local target
+    printf '%s\n' "${SANDBOX_TARGETS[@]}"
+    for target in "${SANDBOX_OPTIONAL_TARGETS[@]}"; do
+        if [[ -d "$target" && ! -L "$target" ]]; then
+            printf '%s\n' "$target"
+        fi
+    done
+}
+
+sandbox_mount_type() {
+    "$STAT" -f -c '%T' -- "$1"
+}
+
+sandbox_child() {
+    local target targets
+    shift
+    [[ "${1:-}" == -- ]] || { complain "the sandbox mode needs -- before the command"; return 1; }
+    shift
+    mapfile -t targets < <(sandbox_targets)
+    for target in "${targets[@]}"; do
+        "$MOUNT" -n -t tmpfs -o "size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec" tmpfs "$target" \
+            || { complain "cannot mount a private tmpfs over $target: refusing to run"; return 1; }
+    done
+    "$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET" || { complain "cannot mount a private mqueue over $MQUEUE_TARGET: refusing to run"; return 1; }
+    for target in "${targets[@]}"; do
+        [[ "$(sandbox_mount_type "$target")" == tmpfs ]] || { complain "$target is not a private tmpfs after the mount: refusing to run"; return 1; }
+    done
+    [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }
+    exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$@"
+}
+
 cleanup() {
     find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
-    if sweep_fetch_uid; then
+    if reap_leaf; then
         rm -rf --one-file-system -- "$STAGE_DIR"
     fi
-    rm -f -- "$HEADERS_FILE" "$ERROR_FILE"
+    rm -f -- "$HEADERS_FILE" "$ERROR_FILE" "$PROBE_FILE"
 }
 
 [ "$(id -u)" -eq 0 ] || { complain "run as root"; exit 1; }
+[[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1
 
 check_directory() {
     local kind owner mode
@@ -181,17 +250,38 @@ prepare_lock() {
     check_directory "$LOCK_DIR" || { complain "$LOCK_DIR is not a root-owned directory"; return 1; }
 }
 
+sandbox_preflight() {
+    local listing expected unexpected target targets
+    [[ -x "$UNSHARE" && -x "$MOUNT" && -x "$FIND" ]] \
+        || { complain "$UNSHARE, $MOUNT or $FIND is missing: cannot create a private mount and IPC namespace for uid $FETCH_UID: refusing to run"; return 1; }
+    child_accepted_status=1
+    run_capped "$PROBE_SECONDS" "$DEV_NULL" "$PROBE_FILE" "$PROBE_CAP_BYTES" "$FIND" / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print \
+        || { child_accepted_status=0; complain "cannot create a private mount and IPC namespace for uid $FETCH_UID, or its writable directories could not be listed: refusing to run"; return 1; }
+    child_accepted_status=0
+    listing="$(tr -c '[:print:]\n' '?' <"$PROBE_FILE")" || return 1
+    expected="$(sandbox_targets)"
+    unexpected="$(grep -vxF -f <(printf '%s\n%s\n' "$expected" "$MQUEUE_TARGET") <<<"$listing" | head -n 1)" || true
+    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }
+    mapfile -t targets <<<"$expected"
+    for target in "${targets[@]}" "$MQUEUE_TARGET"; do
+        grep -qxF -- "$target" <<<"$listing" || { complain "the private mount over $target is not seen by uid $FETCH_UID (the sandbox said: $(error_text)): refusing to run"; return 1; }
+    done
+}
+
 prepare_directories() {
     install -d -m 0711 -o "$OWNER_UID" -g "$OWNER_UID" "$STAGE_PARENT" || return 1
     check_directory "$STAGE_PARENT" || { complain "$STAGE_PARENT is not a root-owned directory"; return 1; }
     check_directory "$FEEDS_DIR" || { complain "$FEEDS_DIR must be a root-owned directory, not a symlink, not group or other writable (run init.sh)"; return 1; }
-    sweep_fetch_uid || return 1
+    require_cgroup2 || return 1
+    new_leaf || return 1
+    reap_leaf || return 1
     rm -rf --one-file-system -- "$STAGE_DIR"
     find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
+    sandbox_preflight || return 1
 }
 
 new_stage() {
-    sweep_fetch_uid || return 1
+    reap_leaf || return 1
     rm -rf --one-file-system -- "$STAGE_DIR"
     install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"
 }
@@ -211,9 +301,10 @@ fetch_uid_command() {
     shift
     (
         exec {lock_descriptor}>&-
+        printf '%s\n' "$BASHPID" >"$CGROUP_LEAF/cgroup.procs" || exit 1
         ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"
-        exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT" -s KILL "$seconds" "$SETSID" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
-            --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
+        exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" -- \
+            "$SETSID" "$SETPRIV" --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
     )
 }
 
@@ -226,7 +317,7 @@ start_watchdog() {
             sleep 1
             elapsed=$((elapsed + 1))
         done
-        sweep_fetch_uid || true
+        cgroup_kill || true
     ) >"$DEV_NULL" 2>&1 <"$DEV_NULL" &
     watchdog_pid=$!
 }
@@ -244,6 +335,7 @@ run_capped() {
     local seconds="$1" input="$2" output="$3" cap="$4" statuses size reader_seconds failed=0
     shift 4
     reader_seconds=$((seconds + READER_GRACE_SECONDS))
+    new_leaf || return 1
     : >"$ERROR_FILE"
     start_watchdog "$seconds"
     set +e
@@ -252,8 +344,8 @@ run_capped() {
     statuses=("${PIPESTATUS[@]}")
     set -e
     stop_watchdog
-    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
-    sweep_fetch_uid || failed=1
+    [[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq "$child_accepted_status" ) && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
+    reap_leaf || failed=1
     (( failed == 0 )) || return 1
     size="$(stat -c '%s' -- "$output")" || return 1
     (( size <= cap )) || { complain "the output is over its cap of $cap bytes: refused"; return 1; }
