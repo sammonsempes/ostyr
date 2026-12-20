@@ -308,11 +308,15 @@ pub fn check_auth_loop(auth: &ForwardAuth, listeners: &BTreeSet<u16>) -> Result<
 }
 
 
-/// The hosts of every route value that declares `forward_auth: true`, whatever else refuses that route later and on any port.
+/// The hosts of every route value whose `forward_auth` is not `false` or `null` (a typo protects too), on any port.
 pub fn protected_hosts(values: &[Value]) -> BTreeSet<String> {
     values
         .iter()
-        .filter(|value| value.get(FORWARD_AUTH_KEY) == Some(&Value::Bool(true)))
+        .filter(|value| {
+            value
+                .get(FORWARD_AUTH_KEY)
+                .is_some_and(|flag| flag != &Value::Null && flag != &Value::Bool(false))
+        })
         .filter_map(|value| value.get(HOSTS_KEY).and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
