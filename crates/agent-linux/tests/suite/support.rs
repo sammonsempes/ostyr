@@ -352,3 +352,9 @@ pub const SLOT_POLL_MILLIS: u64 = 10;
 pub fn unused_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-runtime-root")
 }
+
+
+/// A cgroup read that finds an empty file, so no event carries a container.
+pub fn no_cgroup(_pid: rustix::process::Pid, _name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    Ok(Vec::new())
+}
