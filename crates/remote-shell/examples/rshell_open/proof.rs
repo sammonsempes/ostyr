@@ -26,6 +26,8 @@ use core_pg::settings::load_settings;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
 use remote_shell::agent_map::load_agent_map;
+use remote_shell::attach_ticket::{production_table, ticket_redeem};
+use remote_shell::attach_ticket_model::{TicketTable, TICKET_SECONDS};
 use remote_shell::backend::pg_execute;
 use remote_shell::error::{IssueFailure, StoreError};
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
@@ -383,6 +385,43 @@ fn published(held: &Held) -> usize {
 }
 
 
+/// A pending request opened through the route; the answer body is returned.
+async fn open_and_read(
+    router: &axum::Router,
+    token: &str,
+    store: &Client,
+    scope: &TenantScope,
+    state: &SharedState,
+    held: &Arc<Held>,
+) -> Result<String, Box<dyn Error>> {
+    let id = pending_request(store, scope, Some((state, PROOF_AGE))).await?;
+    let opened = call(router, OPEN_PATH, Some(token), serde_json::json!({ "request_id": id }).to_string()).await?;
+    let accepted = opened.0 == HTTP_CREATED && published(held) > 0;
+    accepted.then_some(opened.1).ok_or_else(|| "the extra open was refused".into())
+}
+
+
+fn ticket_in(body: &str) -> Result<String, Box<dyn Error>> {
+    let parsed: serde_json::Value = serde_json::from_str(body)?;
+    Ok(parsed
+        .get("attach_ticket")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no attach_ticket")?
+        .to_owned())
+}
+
+
+fn tickets_live(table: &TicketTable) -> usize {
+    remote_shell::attach_ticket::ticket_count(table)
+}
+
+
+fn redeemed(table: &TicketTable, ticket: &str, principal: Option<(&str, &str)>, age: i64) -> &'static str {
+    let now = now_seconds() + age;
+    ticket_redeem(table, ticket, principal, now).map_or("refused", |_binding| "accepted")
+}
+
+
 async fn pending_request(store: &Client, scope: &TenantScope, proof: Option<(&SharedState, i64)>) -> Result<String, Box<dyn Error>> {
     let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(store, DEADLINE, bound.clone(), statement);
     let created = create_request(
@@ -536,6 +575,7 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
     std::fs::write(&agents_file, agents_text("high"))?;
     let map = Arc::new(Mutex::new(Arc::new(load_agent_map(&agents_file, TENANT)?)));
     let served_map = Arc::clone(&map);
+    let tickets = Arc::new(production_table());
     let backend = OpenBackend {
         store: Arc::new(move |scope, statement| {
             let (statement_settings, statement_permits) = (Arc::clone(&backend_settings), Arc::clone(&permits));
@@ -560,6 +600,7 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
             }
         }),
         append: append_open,
+        tickets: Arc::clone(&tickets),
     };
     let router = build_router(Arc::clone(&state), open_router(backend));
     let token = login_as(&router, USER).await?;
@@ -599,14 +640,18 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         published(&held)
     )?;
     let opened = call(&router, OPEN_PATH, Some(&token), serde_json::json!({ "request_id": open_id }).to_string()).await?;
+    let first_ticket = ticket_in(&opened.1)?;
     writeln!(
         report,
         "opened status={} body={} published_after={}",
         opened.0,
-        opened.1,
+        opened.1.replace(&first_ticket, "<ticket>"),
         published(&held)
     )?;
     writeln!(report, "{}", register_line(&store, &scope, &open_id).await?)?;
+    writeln!(report, "ticket_chars={} live={}", first_ticket.len(), tickets_live(&tickets))?;
+    writeln!(report, "ticket_first={}", redeemed(&tickets, &first_ticket, Some((TENANT, USER)), 0))?;
+    writeln!(report, "ticket_second={}", redeemed(&tickets, &first_ticket, Some((TENANT, USER)), 0))?;
     let again = call(&router, OPEN_PATH, Some(&token), serde_json::json!({ "request_id": open_id }).to_string()).await?;
     writeln!(
         report,
@@ -717,6 +762,27 @@ async fn scenario(settings_file: &Path, out_dir: &Path) -> Result<(), Box<dyn Er
         .collect();
     std::fs::write(out_dir.join("orders.hex"), lines.join("\n") + "\n")?;
     std::fs::write(out_dir.join("keys.yaml"), keys_text(&held.keys)?)?;
+    held.refuse_publish.store(false, Ordering::SeqCst);
+    let other_user_ticket = ticket_in(&open_and_read(&router, &token, &store, &scope, &state, &held).await?)?;
+    writeln!(
+        report,
+        "ticket_other_user={}",
+        redeemed(&tickets, &other_user_ticket, Some((TENANT, OTHER_USER)), 0)
+    )?;
+    writeln!(
+        report,
+        "ticket_owner_after_burn={}",
+        redeemed(&tickets, &other_user_ticket, Some((TENANT, USER)), 0)
+    )?;
+    let no_principal_ticket = ticket_in(&open_and_read(&router, &token, &store, &scope, &state, &held).await?)?;
+    writeln!(report, "ticket_no_principal={}", redeemed(&tickets, &no_principal_ticket, None, 0))?;
+    let unbound_ticket = ticket_in(&open_and_read(&router, &token, &store, &scope, &state, &held).await?)?;
+    writeln!(
+        report,
+        "ticket_{}s_old={}",
+        TICKET_SECONDS + 1,
+        redeemed(&tickets, &unbound_ticket, Some((TENANT, USER)), TICKET_SECONDS + 1)
+    )?;
     writeln!(report, "session_id={open_id}")?;
     Ok(())
 }

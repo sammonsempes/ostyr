@@ -141,3 +141,11 @@ pub type RefusalCounts = std::sync::Mutex<BTreeMap<&'static str, u64>>;
 
 /// A secret is kept under its tenant and session id.
 pub type SecretKey = (String, String);
+
+
+/// The source of a ticket's random bytes: `getrandom::fill` in production, a failing double in a test.
+pub type RandomFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+
+/// SHA-256 of a ticket's 32 random bytes: the only form of a ticket the table keeps.
+pub type TicketDigest = [u8; HASH_LEN];

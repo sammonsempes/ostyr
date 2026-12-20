@@ -634,6 +634,12 @@ async fn the_backend_issuer_and_the_audit_subject_are_wired() -> TestResult {
     let site = shell_site().await?;
     let backend = shell_open_backend(runtime_of(&site)?, &site.engine, &Arc::new(Semaphore::new(POOL)));
     assert_eq!(&*(backend.issuer)().key_id, SHELL_KEY_ID);
+    assert!(Arc::ptr_eq(&backend.tickets, &runtime_of(&site)?.tickets));
+    assert_eq!(
+        runtime_of(&site)?.tickets.limits,
+        remote_shell::attach_ticket_model::TicketLimits::default()
+    );
+    assert_eq!(remote_shell::attach_ticket::ticket_count(&runtime_of(&site)?.tickets), 0);
     assert_eq!(subject_of(&IssueAction::Ping), ("-".to_owned(), "-".to_owned()));
     let mut bare = site.runtime.clone();
     bare.shell = None;
