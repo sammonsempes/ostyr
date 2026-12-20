@@ -1,11 +1,12 @@
+use crate::container::{lookup_container, Container, Lookup};
 use crate::file_canary::CanaryState;
 use crate::file_decoy::DecoyBook;
 use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
 use crate::spool::append_within;
-use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
+use crate::types::{MonotonicFn, OffsetFn, ReadProcFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
-use ebpf_probes::record::ExecRecord;
+use ebpf_probes::record::{ExecRecord, FilenameStatus};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ pub struct ExecSink {
     pub line_limit: usize,
     pub own: OwnProcess,
     pub host: Option<String>,
+    pub read_cgroup: ReadProcFn,
 }
 
 
@@ -61,6 +63,8 @@ pub struct Losses {
     pub refused: u64,
     pub spool_full: u64,
     pub bad_time: u64,
+    pub container_gone: u64,
+    pub container_unreadable: u64,
     pub counter_unknown: u64,
     pub counter_went_down: u64,
     pub recursion_missed: u64,
@@ -115,34 +119,84 @@ pub fn epoch_unless(stamp: Option<String>) -> String {
 
 
 /// One exec event; `process.name` is the exec'ing user's text (untrusted), the ids are the real uid and gid of the record in the initial pid namespace.
-pub fn exec_line(record: &ExecRecord, timestamp: &str, host: Option<&str>) -> String {
-    with_host(
-        json!({
-            "@timestamp": timestamp,
-            "ecs": {"version": ECS_VERSION},
-            "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
-            "process": {
-                "pid": record.pid,
-                "name": record.comm,
-                "parent": {"pid": record.ppid},
-                "real_user": {"id": record.uid.to_string()},
-                "real_group": {"id": record.gid.to_string()},
-            },
-        }),
-        host,
-    )
-    .to_string()
+pub fn exec_line(record: &ExecRecord, timestamp: &str, host: Option<&str>, container: Option<&Container>) -> String {
+    let event = json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
+        "process": {
+            "pid": record.pid,
+            "name": record.comm,
+            "parent": {"pid": record.ppid},
+            "real_user": {"id": record.uid.to_string()},
+            "real_group": {"id": record.gid.to_string()},
+        },
+    });
+    with_host(with_container(with_executable(event, record), container), host).to_string()
 }
 
 
-/// The lines of a drain and the count of records refused for an unwritable time.
-pub fn exec_lines(records: &[ExecRecord], offset: i128, host: Option<&str>) -> (Vec<String>, u64) {
-    let lines: Vec<String> = records
+/// Adds `process.executable` (the probe's escaped, bounded filename) when the record holds one, and `process.executable_cut` when it was cut.
+pub fn with_executable(mut event: Value, record: &ExecRecord) -> Value {
+    let cut = record.filename_status == FilenameStatus::Cut;
+    let kept = cut || record.filename_status == FilenameStatus::Complete;
+    if let (true, Some(process)) = (kept, event.get_mut("process").and_then(Value::as_object_mut)) {
+        process.insert("executable".to_owned(), json!(record.filename));
+        if cut {
+            process.insert("executable_cut".to_owned(), json!(1));
+        }
+    }
+    event
+}
+
+
+/// Adds `container.id` and `container.runtime` when the cgroup named a container.
+pub fn with_container(mut event: Value, container: Option<&Container>) -> Value {
+    if let (Some(found), Some(fields)) = (container, event.as_object_mut()) {
+        fields.insert("container".to_owned(), json!({"id": found.id, "runtime": found.runtime}));
+    }
+    event
+}
+
+
+/// The lines of one drain with what was lost on the way.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExecLines {
+    pub lines: Vec<String>,
+    pub bad_time: u64,
+    pub container_gone: u64,
+    pub container_unreadable: u64,
+}
+
+
+/// The lines of a drain: one cgroup read per written record (none for a record refused for an unwritable time), the gone and unreadable reads counted.
+pub fn exec_lines(records: &[ExecRecord], offset: i128, host: Option<&str>, read_cgroup: ReadProcFn) -> ExecLines {
+    let stamped: Vec<(&ExecRecord, String)> = records
         .iter()
-        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| exec_line(record, &stamp, host)))
+        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| (record, stamp)))
         .collect();
-    let refused = u64::try_from(records.len().saturating_sub(lines.len())).unwrap_or(u64::MAX);
-    (lines, refused)
+    let lookups: Vec<Lookup> = stamped.iter().map(|(record, _)| lookup_container(read_cgroup, record.pid)).collect();
+    let lines = stamped
+        .iter()
+        .zip(&lookups)
+        .map(|((record, stamp), lookup)| {
+            exec_line(
+                record,
+                stamp,
+                host,
+                match lookup {
+                    Lookup::Found(container) => Some(container),
+                    Lookup::Absent | Lookup::Gone | Lookup::Unreadable => None,
+                },
+            )
+        })
+        .collect();
+    ExecLines {
+        lines,
+        bad_time: u64::try_from(records.len().saturating_sub(stamped.len())).unwrap_or(u64::MAX),
+        container_gone: u64::try_from(lookups.iter().filter(|lookup| **lookup == Lookup::Gone).count()).unwrap_or(u64::MAX),
+        container_unreadable: u64::try_from(lookups.iter().filter(|lookup| **lookup == Lookup::Unreadable).count()).unwrap_or(u64::MAX),
+    }
 }
 
 
@@ -192,6 +246,8 @@ pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> Stri
                 "refused": losses.refused,
                 "spool_full": losses.spool_full,
                 "bad_time": losses.bad_time,
+                "container_gone": losses.container_gone,
+                "container_unreadable": losses.container_unreadable,
                 "counter_unknown": losses.counter_unknown,
                 "counter_went_down": losses.counter_went_down,
                 "recursion_missed": losses.recursion_missed,
@@ -228,14 +284,17 @@ pub fn own_loss_text(spool_full: u64, bad_time: u64) -> Option<String> {
 
 /// One drain: the event lines within the exec cap, then the status event when due (one line a minute, so it is held to the whole bound, never the exec cap: a producer at its cap must still be able to report it); a failing write is the error.
 pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Result<Delivery> {
-    let (lines, bad_time) = exec_lines(&drained.records, (sink.offset)(), sink.host.as_deref());
+    let batch = exec_lines(&drained.records, (sink.offset)(), sink.host.as_deref(), sink.read_cgroup);
+    let lines = &batch.lines;
     let bound = sink.settings.load().max_spool_bytes;
     let cap = exec_cap(bound);
-    let written = append_within(&sink.lock, &sink.spool, &sink.sending, cap, &lines)?;
+    let written = append_within(&sink.lock, &sink.spool, &sink.sending, cap, lines)?;
     let spool_full = if written { 0 } else { lines.len() as u64 };
     let pending = Losses {
         spool_full: state.losses.spool_full.saturating_add(spool_full),
-        bad_time: state.losses.bad_time.saturating_add(bad_time),
+        bad_time: state.losses.bad_time.saturating_add(batch.bad_time),
+        container_gone: state.losses.container_gone.saturating_add(batch.container_gone),
+        container_unreadable: state.losses.container_unreadable.saturating_add(batch.container_unreadable),
         ..add_report(state.losses, &drained.report)
     };
     let now = (sink.monotonic)();
@@ -245,7 +304,7 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
         .collect();
     let sent =
         status_due(&pending, state.last_status, now) && !status.is_empty() && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
-    own_loss_text(spool_full, bad_time).iter().for_each(|text| tracing::warn!("{text}"));
+    own_loss_text(spool_full, batch.bad_time).iter().for_each(|text| tracing::warn!("{text}"));
     Ok(if sent {
         Delivery {
             losses: Losses::default(),
