@@ -15,6 +15,7 @@ categories:
       ParentProcessId: process.parent.pid
       OriginalFileName: process.pe.original_file_name
       CurrentDirectory: process.working_directory
+      ContainerId: container.id
   file_event:
     event_category: file
     fields:
@@ -35,6 +36,14 @@ categories:
       Initiated: network.direction
       User: user.name
       ProcessId: process.pid
+  ids_alert:
+    event_category: network
+    fields:
+      RuleName: rule.name
+      RuleId: rule.id
+      Signature: rule.name
+      DestinationIp: destination.ip
+      SourceIp: source.ip
 services:
   security:
     provider: Microsoft-Windows-Security-Auditing

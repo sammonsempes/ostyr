@@ -1,11 +1,14 @@
-title: Process run from tmp
+title: Process run from tmp, dev shm or var tmp
 id: tmp-process
 level: high
 logsource:
   category: process_creation
 detection:
   selection:
-    Image|startswith: /tmp/
+    Image|startswith:
+      - /tmp/
+      - /dev/shm/
+      - /var/tmp/
   condition: selection
 ---
 title: Process run from tmp seen
@@ -59,6 +62,113 @@ correlation:
   type: event_count
   rules:
     - decoy-file-opened
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Suricata intrusion detection alert
+id: ids-alert
+level: medium
+logsource:
+  category: ids_alert
+detection:
+  selection:
+    RuleName|exists: true
+  condition: selection
+---
+title: Suricata intrusion detection alert seen
+id: ids-alert-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - ids-alert
+  group-by:
+    - rule.name
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: nsenter, chroot or a package manager run inside a container
+id: container-escape-tool
+level: high
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - nsenter
+      - chroot
+      - apt
+      - apt-get
+      - dpkg
+      - pip
+    ContainerId|exists: true
+  condition: selection
+---
+title: nsenter, chroot or a package manager run inside a container seen
+id: container-escape-tool-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - container-escape-tool
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Shell started inside a container
+id: container-shell
+level: low
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - sh
+      - bash
+    ContainerId|exists: true
+  condition: selection
+---
+title: Shell started inside a container seen
+id: container-shell-seen
+level: low
+correlation:
+  type: event_count
+  rules:
+    - container-shell
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Account or scheduled job tool run on a host
+id: account-change
+level: medium
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName:
+      - useradd
+      - usermod
+      - adduser
+      - crontab
+      - at
+  condition: selection
+---
+title: Account or scheduled job tool run on a host seen
+id: account-change-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - account-change
+  group-by:
+    - host.name
   timespan: 5m
   condition:
     gte: 1

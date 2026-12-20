@@ -117,7 +117,7 @@ fn has_path(value: &Value, path: &str) -> bool {
 }
 
 
-const LINUX_ONLY_COLUMNS: [&str; 1] = ["ostyr.file.decoy"];
+const LINUX_ONLY_COLUMNS: [&str; 4] = ["ostyr.file.decoy", "rule.id", "rule.name", "container.id"];
 
 
 #[test]
