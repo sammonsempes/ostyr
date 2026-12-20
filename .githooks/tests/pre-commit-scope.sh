@@ -107,7 +107,8 @@ expect_no_log() {
 check "leaf only" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs
 expect_log "leaf fmt" '^cargo \+nightly fmt --check -p leaf$'
 expect_log "leaf clippy" '^cargo clippy --offline -p leaf --all-targets -- -D warnings$'
-expect_log "leaf coverage" '^cargo \+nightly llvm-cov --offline --branch -p leaf --fail-under-lines 100'
+expect_log "leaf coverage run" '^cargo \+nightly llvm-cov --offline --branch -p leaf --no-report$'
+expect_log "leaf coverage report" '^cargo \+nightly llvm-cov report --offline --branch -p leaf --fail-under-lines 100'
 expect_log "leaf doc tests" '^cargo test --doc --offline -p leaf$'
 expect_log "leaf gate" '^tool .*cov.json .* crates/leaf$'
 expect_no_log "leaf only" '-p (base|user)'

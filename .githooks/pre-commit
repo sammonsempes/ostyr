@@ -291,10 +291,24 @@ keep_export() {
   fi
 }
 
+drop_empty_profiles() {
+  local file names=() count=0
+  while IFS= read -r -d '' file; do
+    names+=("$(basename "$file")")
+    rm -f "$file"
+    count=$((count + 1))
+  done < <(find "$CARGO_LLVM_COV_TARGET_DIR" -name '*.profraw' -size 0 -print0 2>/dev/null)
+  if [ "$count" -gt 0 ]; then echo "pre-commit: dropped $count empty profile(s): ${names[*]}" >&2; fi
+}
+
 covered_tests() {
   local status=0
   pick_scratch
-  TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
+  TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --no-report || status=$?
+  if [ "$status" = 0 ]; then
+    drop_empty_profiles
+    TMPDIR="$SCRATCH" low cargo +nightly llvm-cov report --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
+  fi
   rm -rf "$SCRATCH"
   if [ "$status" != 0 ]; then report_uncovered; keep_export; fi
   return "$status"
