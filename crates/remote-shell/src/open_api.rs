@@ -1,11 +1,13 @@
 use crate::access_api::{denied_outcome, no_store, read_bounded, refusal_of_request, refusal_of_store, refusal_response, rule_of};
 use crate::access_api::{BAD_REQUEST, INTERNAL, NOT_FOUND, REASON_OK};
 use crate::access_api_model::Refusal;
-use crate::agent_map::{resolve_agent, AgentMap};
+use crate::agent_map::{resolve_entry, word_of_criticality, AgentMap, CRITICAL_WORD};
 use crate::api::{rfc3339, scope_of};
 use crate::approval::evidence_of;
 use crate::approval_model::ApproverStanding;
-use crate::error::{ApprovalError, IssueFailure, SignError};
+use crate::attach_ticket::{ticket_fill, ticket_release, ticket_reserve};
+use crate::attach_ticket_model::Binding;
+use crate::error::{ApprovalError, IssueFailure, SignError, TicketError};
 use crate::open::{permissions_of, AccessKind, Evidence, MfaProof, OpenRefusal, OpenRequest};
 use crate::open_api_model::{Caller, Failure, OpenBody, OpenedView, Subject};
 use crate::open_store::{close_without_recording, open_from_request};
@@ -50,7 +52,10 @@ pub const AUDIT_OPEN: &str = "shell.open";
 
 
 /// `shell_id`, never `session_id`: the audit redacts every key with a `session` segment; the session id is also the record's target.
-pub const AUDIT_KEYS: [&str; 4] = ["shell_id", "asset", "ticket", "reason"];
+pub const AUDIT_KEYS: [&str; 5] = ["shell_id", "asset", "ticket", "criticality", "reason"];
+
+
+pub const AUDIT_TICKET: &str = "shell.ticket";
 
 
 pub const NO_VALUE: &str = "-";
@@ -112,6 +117,20 @@ pub const PUBLISH_UNCONFIRMED: Refusal = Refusal {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "publish_unconfirmed",
     message: "the order may have been published",
+};
+
+
+pub const TICKET_BUSY: Refusal = Refusal {
+    status: StatusCode::TOO_MANY_REQUESTS,
+    code: "busy",
+    message: "too many terminal tickets are waiting, retry later",
+};
+
+
+pub const TICKET_UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "ticket_unavailable",
+    message: "no terminal ticket could be issued",
 };
 
 
@@ -247,9 +266,19 @@ pub async fn close_after_refusal(mut exec: &mut StoreExec<'_>, scope: &TenantSco
 }
 
 
-pub fn view_of(session_id: &str, signed: &SignedShell) -> Result<OpenedView, Refusal> {
+/// A full table is the counted 429, any other ticket failure the fixed 503.
+pub fn refusal_of_ticket(error: &TicketError) -> Refusal {
+    match error {
+        TicketError::Busy => TICKET_BUSY,
+        _other => TICKET_UNAVAILABLE,
+    }
+}
+
+
+pub fn view_of(session_id: &str, ticket: &str, signed: &SignedShell) -> Result<OpenedView, Refusal> {
     Ok(OpenedView {
         session_id: session_id.to_owned(),
+        attach_ticket: ticket.to_owned(),
         expires_at: rfc3339(signed.expires_at).ok_or(INTERNAL)?,
         max_seconds: signed.max_seconds,
         idle_seconds: signed.idle_seconds,
@@ -284,16 +313,10 @@ pub async fn evidence_for(
 
 
 /// The decision is `recompute`, which calls `decide_open`: nothing is burnt when it refuses.
-pub fn check_open_now(
-    inputs: &SignInputs<'_>,
-    agents: &AgentMap,
-    (tenant, user, row): (&str, &str, &RequestRow),
-    now: Seconds,
-) -> Result<(), Failure> {
-    recompute(inputs, &open_request(tenant, user, row), now).map_err(|error| refusal_of_sign(&error))?;
-    resolve_agent(agents, tenant, &row.asset)
-        .map(|_identity| ())
-        .ok_or(Failure::Fixed(ASSET_UNAVAILABLE))
+pub fn check_open_now(inputs: &SignInputs<'_>, (tenant, user, row): (&str, &str, &RequestRow), now: Seconds) -> Result<(), Failure> {
+    recompute(inputs, &open_request(tenant, user, row), now)
+        .map(|_decision| ())
+        .map_err(|error| refusal_of_sign(&error))
 }
 
 
@@ -317,26 +340,56 @@ pub async fn open_outcome(caller: &Caller, subject: &mut Subject, body: Body) ->
     let policy = (backend.policy)();
     let catalog = caller.app.catalog.load_full();
     let roles: RoleSet = roles_of(&caller.app, &tenant, &caller.user).into_iter().collect();
+    let agents = (backend.agents)(&tenant).ok_or(ASSET_UNAVAILABLE)?;
+    let (_identity, criticality) = resolve_entry(&agents, &tenant, &row.asset).ok_or(ASSET_UNAVAILABLE)?;
+    subject.criticality = criticality.map_or(CRITICAL_WORD, word_of_criticality).to_owned();
     let inputs = SignInputs {
         policy: &policy,
         catalog: &catalog,
         requester_roles: &roles,
-        criticality: (backend.criticality)(&tenant, &row.asset),
+        criticality,
         evidence: &evidence,
     };
-    let agents = (backend.agents)(&tenant).ok_or(ASSET_UNAVAILABLE)?;
-    check_open_now(&inputs, &agents, (&tenant, &caller.user, &row), now)?;
-    let session = register_session(&mut exec, &scope, (&request_id, &caller.user), now).await?;
-    let issuer = (backend.issuer)();
+    check_open_now(&inputs, (&tenant, &caller.user, &row), now)?;
+    let binding = Binding {
+        tenant: tenant.clone(),
+        subject: caller.user.clone(),
+        session_id: request_id.clone(),
+    };
+    let reserved = ticket_reserve(&backend.tickets, &binding, now).map_err(|error| refusal_of_ticket(&error))?;
+    let opened = open_reserved(&mut exec, &scope, caller, (&request_id, &inputs, &agents), now).await;
+    let answered = match opened {
+        Ok(signed) => ticket_fill(&backend.tickets, &reserved.digest, now_of(caller))
+            .map_err(|error| Failure::Fixed(refusal_of_ticket(&error)))
+            .and_then(|()| view_of(&request_id, &reserved.ticket, &signed).map_err(Failure::from)),
+        Err(failure) => Err(failure),
+    };
+    if answered.is_err() {
+        ticket_release(&backend.tickets, &reserved.digest);
+    }
+    answered
+}
+
+
+/// Registers the row and signs the order; the ticket slot is already held, so a full table refused before this ran.
+pub async fn open_reserved(
+    mut exec: &mut StoreExec<'_>,
+    scope: &TenantScope,
+    caller: &Caller,
+    (request_id, inputs, agents): (&str, &SignInputs<'_>, &Arc<AgentMap>),
+    now: Seconds,
+) -> Result<SignedShell, Failure> {
+    let session = register_session(&mut exec, scope, (request_id, &caller.user), now).await?;
+    let issuer = (caller.backend.issuer)();
     let signing = Signing {
         key_id: &issuer.key_id,
         issue: &*issuer.issue,
     };
-    match sign_open_shell(&mut exec, &scope, &session, &inputs, &agents, &signing, now).await {
-        Ok(signed) => view_of(&request_id, &signed).map_err(Failure::from),
+    match sign_open_shell(&mut exec, scope, &session, inputs, agents, &signing, now).await {
+        Ok(signed) => Ok(signed),
         Err(error) => {
             if !leaves_open(&error) {
-                close_after_refusal(&mut exec, &scope, &request_id, now).await;
+                close_after_refusal(&mut exec, scope, request_id, now).await;
             }
             Err(refusal_of_sign(&error))
         }
@@ -381,6 +434,7 @@ pub fn audit_entry(caller: &Caller, subject: &Subject, outcome: (Outcome, &str))
         ("shell_id", subject.session_id.as_str()),
         ("asset", subject.asset.as_str()),
         ("ticket", subject.ticket.as_str()),
+        ("criticality", subject.criticality.as_str()),
         ("reason", outcome.1),
     ]
     .into_iter()
@@ -404,6 +458,21 @@ pub fn audit_entry(caller: &Caller, subject: &Subject, outcome: (Outcome, &str))
 }
 
 
+/// The ticket record names the session only: no digest, no ticket text.
+pub fn ticket_audit_entry(caller: &Caller, subject: &Subject) -> NewEntry {
+    NewEntry {
+        action: AUDIT_TICKET.to_owned(),
+        parameters: [
+            ("shell_id".to_owned(), subject.session_id.clone()),
+            ("reason".to_owned(), REASON_OK.to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        ..audit_entry(caller, subject, (Outcome::Success, REASON_OK))
+    }
+}
+
+
 /// The append of the platform's process audit log with this route's declared keys.
 pub fn append_open(app: &SharedState, entry: NewEntry) -> Result<(), BoxedCause> {
     append_declared(&app.audit, entry, &AUDIT_KEYS)
@@ -414,7 +483,12 @@ pub fn append_open(app: &SharedState, entry: NewEntry) -> Result<(), BoxedCause>
 
 /// A failed append is logged and the answer still goes out: the register and the order already hold the fact.
 pub fn record(caller: &Caller, subject: &Subject, outcome: (Outcome, &str)) {
-    if let Err(error) = (caller.backend.append)(&caller.app, audit_entry(caller, subject, outcome)) {
+    append_logged(caller, audit_entry(caller, subject, outcome));
+}
+
+
+pub fn append_logged(caller: &Caller, entry: NewEntry) {
+    if let Err(error) = (caller.backend.append)(&caller.app, entry) {
         let reason = error.to_string();
         tracing::error!(open_audit_failed = reason);
     }
@@ -427,10 +501,12 @@ pub async fn open_flow(caller: &Caller, body: Body) -> Response {
         session_id: NO_VALUE.to_owned(),
         asset: NO_VALUE.to_owned(),
         ticket: NO_VALUE.to_owned(),
+        criticality: NO_VALUE.to_owned(),
     };
     let answered = match open_outcome(caller, &mut subject, body).await {
         Ok(view) => {
             record(caller, &subject, (Outcome::Success, REASON_OK));
+            append_logged(caller, ticket_audit_entry(caller, &subject));
             (StatusCode::CREATED, Json(view)).into_response()
         }
         Err(failure) => {
@@ -448,15 +524,15 @@ pub async fn open_flow(caller: &Caller, body: Body) -> Response {
     request_body(content = OpenBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 201, description = "The session is registered and its order published; no ticket is released", body = OpenedView),
+        (status = 201, description = "The session is registered and its order published; `attach_ticket` is a 30-second single-use ticket for the terminal stream", body = OpenedView),
         (status = 400, description = "Malformed body or unknown key", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied, not the requester, or the opening decision refused", body = ErrorBody),
         (status = 404, description = "No such pending request, or no shell for its asset", body = ErrorBody),
         (status = 409, description = "The request already opened a session", body = ErrorBody),
         (status = 413, description = "Body over 1 KiB", body = ErrorBody),
-        (status = 429, description = "The pool or the tenant's waiting shells are full", body = ErrorBody),
-        (status = 503, description = "The register or the order path is unavailable", body = ErrorBody)
+        (status = 429, description = "The pool, the tenant's waiting shells or the live terminal tickets are full", body = ErrorBody),
+        (status = 503, description = "The register, the order path or the ticket source is unavailable", body = ErrorBody)
     )
 )]
 pub async fn open_endpoint(

@@ -7,6 +7,8 @@ pub mod api;
 pub mod api_model;
 pub mod approval;
 pub mod approval_model;
+pub mod attach_ticket;
+pub mod attach_ticket_model;
 pub mod audit;
 pub mod backend;
 pub mod claim_check;

@@ -3,6 +3,7 @@ mod common_types;
 mod types;
 
 
+use cmdb::model::Criticality;
 use common_types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
@@ -12,7 +13,7 @@ use core_config::parse::MAX_FILE_BYTES;
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use remote_shell::agent_map::{
-    agent_state, open_agent_engine, parse_agent_map, refused_feature, resolve_agent, AgentMap, ANCHORS_REFUSED, MAX_AGENT_ASSETS,
+    agent_state, open_agent_engine, parse_agent_map, refused_feature, resolve_agent, resolve_entry, AgentMap, ANCHORS_REFUSED, MAX_AGENT_ASSETS,
     MAX_AGENT_MAP_LINE_BYTES,
 };
 use serde_saphyr::granit_parser::{Event, Span};
@@ -30,7 +31,7 @@ const TENANT: &str = "tenant-a";
 const FILE: &str = "remote-shell-agents.yaml";
 
 
-const STATE_SIZE: usize = 2;
+const STATE_SIZE: usize = 4;
 
 
 const LONG_AGENT_ID: usize = 65;
@@ -419,6 +420,8 @@ fn marker_refusals(marker: &str) -> Vec<String> {
         changed("agent_id: agent-1", format!("agent_id: !{marker} agent-1")),
         changed("agent_id: agent-1", format!("agent_id: !!binary {marker}")),
         changed("asset: srv1", format!("asset: {marker}: x")),
+        changed("asset: srv1", format!("asset: srv1\n    criticality: {marker}")),
+        changed("asset: srv1", format!("asset: srv1\n    criticality: \"{marker}\"")),
     ]
 }
 
@@ -629,5 +632,148 @@ fn bytes_outside_printable_ascii_refuse_the_whole_file_naming_the_line() -> Test
     assert_eq!(crlf.agents.len(), 1);
     let trailing_cr = refusal(&format!("{ok}\r"))?;
     assert!(trailing_cr.contains("only printable ASCII"), "{trailing_cr}");
+    Ok(())
+}
+
+
+fn classed_text(line: &str) -> String {
+    format!("tenant: {TENANT}\nagents:\n  - agent_id: agent-1\n    asset: srv1\n{line}")
+}
+
+
+fn class_of(text: &str) -> Result<Option<Criticality>, Box<dyn std::error::Error>> {
+    let map = parse(text)?;
+    let (_identity, class) = resolve_entry(&map, TENANT, "srv1").ok_or("srv1 unresolved")?;
+    Ok(class)
+}
+
+
+#[test]
+fn each_of_the_four_words_is_read_and_an_absent_one_is_none() -> TestResult {
+    assert_eq!(class_of(&classed_text("    criticality: low\n"))?, Some(Criticality::Low));
+    assert_eq!(class_of(&classed_text("    criticality: medium\n"))?, Some(Criticality::Medium));
+    assert_eq!(class_of(&classed_text("    criticality: high\n"))?, Some(Criticality::High));
+    assert_eq!(class_of(&classed_text("    criticality: critical\n"))?, Some(Criticality::Critical));
+    assert_eq!(class_of(&classed_text("    criticality: \"high\"\n"))?, Some(Criticality::High));
+    assert_eq!(class_of(&classed_text(""))?, None);
+    Ok(())
+}
+
+
+#[test]
+fn a_null_class_reads_as_absent_and_so_critical() -> TestResult {
+    assert_eq!(class_of(&classed_text("    criticality: ~\n"))?, None);
+    assert_eq!(class_of(&classed_text("    criticality:\n"))?, None);
+    Ok(())
+}
+
+
+#[test]
+fn a_word_outside_the_closed_set_refuses_the_file_naming_the_index() -> TestResult {
+    [
+        "High",
+        "CRITICAL",
+        "\"\"",
+        "\"high \"",
+        "\" high\"",
+        "highest",
+        "\"hi gh\"",
+        "xmarkerx",
+        "1",
+        "true",
+    ]
+    .iter()
+    .try_for_each(|word| {
+        let text = classed_text(&format!("    criticality: {word}\n"));
+        let shown = refusal(&text)?;
+        let named = shown.contains("criticality is outside its grammar") || shown.contains("criticality is not a plain or quoted string");
+        (named && !shown.contains("xmarkerx"))
+            .then_some(())
+            .ok_or_else(|| io::Error::other(format!("{word}: {shown}")))
+    })?;
+    assert!(refusal(&classed_text("    criticality: xmarkerx\n"))?.contains("agents[0].criticality is outside its grammar"));
+    Ok(())
+}
+
+
+#[test]
+fn a_tag_or_an_alias_on_the_class_is_refused() -> TestResult {
+    assert!(refusal(&classed_text("    criticality: !!str high\n"))?.contains("tags are not allowed"));
+    assert!(refusal(&classed_text("    criticality: &a high\n"))?.contains("anchors"));
+    assert!(!refusal(&classed_text("    criticality: *a\n"))?.contains("high"));
+    assert!(refusal(&classed_text("    criticality: \"hi\\x67h\"\n"))?.contains("escapes"));
+    Ok(())
+}
+
+
+#[test]
+fn the_state_carries_the_class_of_each_asset() -> TestResult {
+    let state = agent_state(&parse(&classed_text("    criticality: high\n"))?);
+    assert_eq!(state.get("criticality.srv1").map(String::as_str), Some("high"));
+    ["low", "medium", "critical"]
+        .iter()
+        .try_for_each(|word| -> Result<(), Box<dyn std::error::Error>> {
+            let shown = agent_state(&parse(&classed_text(&format!("    criticality: {word}\n")))?);
+            (shown.get("criticality.srv1").map(String::as_str) == Some(*word))
+                .then_some(())
+                .ok_or_else(|| io::Error::other(format!("state of {word}")).into())
+        })?;
+    let absent = agent_state(&parse(&classed_text(""))?);
+    assert_eq!(absent.get("criticality.srv1").map(String::as_str), Some("critical (absent)"));
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_that_only_changes_the_class_is_applied_and_audited_by_its_key() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(FILE);
+    put_file(&path, &classed_text("    criticality: high\n"))?;
+    let (audit, recorded) = recording_audit();
+    let engine = open_agent_engine(path.clone(), audit, context())?;
+    put_file(&path, &classed_text("    criticality: critical\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(class_of_snapshot(&engine)?, Some(Criticality::Critical));
+    let entries = recorded_entries(&recorded)?;
+    let diff = entries
+        .iter()
+        .filter_map(|entry| entry.parameters.get("diff"))
+        .cloned()
+        .collect::<String>();
+    assert!(diff.contains("criticality.srv1"), "{diff}");
+    put_file(&path, &classed_text("    criticality: critical\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Unchanged));
+    put_file(&path, &classed_text(""))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(class_of_snapshot(&engine)?, None);
+    Ok(())
+}
+
+
+fn class_of_snapshot(engine: &core_config::reload::ReloadEngine<AgentMap>) -> Result<Option<Criticality>, Box<dyn std::error::Error>> {
+    let snapshot = current_config(engine);
+    let (_identity, class) = resolve_entry(&snapshot, TENANT, "srv1").ok_or("srv1 unresolved")?;
+    Ok(class)
+}
+
+
+#[test]
+fn a_foreign_tenant_or_a_case_variant_resolves_no_entry() -> TestResult {
+    let map = parse(&classed_text("    criticality: high\n"))?;
+    assert!(resolve_entry(&map, "tenant-b", "srv1").is_none());
+    assert!(resolve_entry(&map, TENANT, "SRV1").is_none());
+    Ok(())
+}
+
+
+#[test]
+fn the_deployment_example_loads_with_its_servers_classed_high_and_one_critical() -> TestResult {
+    let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/agents.yaml"))?;
+    let map = parse_agent_map(&mut text.as_bytes(), FILE, "homelab")?;
+    assert_eq!(map.criticality.get("server-1"), Some(&Criticality::High));
+    assert_eq!(map.criticality.get("server-2"), Some(&Criticality::High));
+    assert_eq!(map.criticality.get("vault-1"), Some(&Criticality::Critical));
+    assert_eq!(map.agents.len(), map.criticality.len() + 1);
+    assert!(!map.criticality.contains_key("workstation-1"));
     Ok(())
 }

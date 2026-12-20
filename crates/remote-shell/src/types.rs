@@ -10,7 +10,6 @@ use crate::request_model::{CreatedRequest, PendingPage, RequestRow};
 use crate::sign_model::{OrderRequest, Ordered};
 use crate::store_model::{ListFilter, Page, SessionRow, Statement};
 use agent_command::types::BoxError;
-use cmdb::model::Criticality;
 use core_api::types::SharedState;
 use core_audit::model::NewEntry;
 use core_auth::types::RoleSet;
@@ -83,10 +82,6 @@ pub type IssuerFn = Arc<dyn Fn() -> crate::open_api_model::Issuer + Send + Sync>
 pub type PolicyFn = Arc<dyn Fn() -> ValidatedPolicy + Send + Sync>;
 
 
-/// The declared criticality of an asset: tenant and asset in, `None` when no declared row exists.
-pub type CriticalityFn = Arc<dyn Fn(&str, &str) -> Option<Criticality> + Send + Sync>;
-
-
 /// The agent map snapshot in force for a tenant, read once per request.
 pub type AgentsFn = Arc<dyn Fn(&str) -> Option<Arc<AgentMap>> + Send + Sync>;
 
@@ -146,3 +141,11 @@ pub type RefusalCounts = std::sync::Mutex<BTreeMap<&'static str, u64>>;
 
 /// A secret is kept under its tenant and session id.
 pub type SecretKey = (String, String);
+
+
+/// The source of a ticket's random bytes: `getrandom::fill` in production, a failing double in a test.
+pub type RandomFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+
+/// SHA-256 of a ticket's 32 random bytes: the only form of a ticket the table keeps.
+pub type TicketDigest = [u8; HASH_LEN];

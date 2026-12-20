@@ -27,6 +27,8 @@ use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::SettingsMap;
 use core_pg::settings::PgSettings;
 use remote_shell::agent_map::{open_agent_engine, AgentMap};
+use remote_shell::attach_ticket::production_table;
+use remote_shell::attach_ticket_model::TicketTable;
 use remote_shell::backend::pg_store_fn;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
@@ -57,6 +59,7 @@ pub struct ShellOpenRuntime {
     pub shell: Arc<ReloadEngine<Pair>>,
     pub commands: CommandsRuntime,
     pub listener: SharedListener,
+    pub tickets: Arc<TicketTable>,
 }
 
 
@@ -117,6 +120,7 @@ pub fn open_shell_open(
         shell,
         commands: commands.clone(),
         listener: listener.clone(),
+        tickets: Arc::new(production_table()),
     })
 }
 
@@ -262,9 +266,10 @@ pub fn shell_issuer(path: &Arc<ShellPath>) -> Issuer {
 }
 
 
-/// What the open route calls. Criticality is `None` (critical) because the CMDB read is async and `CriticalityFn` is not; never a `block_on`.
+/// What the open route calls. The class of an asset comes from the same agent map snapshot as its agent (an absent class is critical).
 pub fn shell_open_backend(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> OpenBackend {
     let (agents, policy) = (Arc::clone(&runtime.agents), Arc::clone(&runtime.policy));
+    let tickets = Arc::clone(&runtime.tickets);
     let path = Arc::new(ShellPath {
         runtime: runtime.clone(),
         engine: Arc::clone(engine),
@@ -274,9 +279,9 @@ pub fn shell_open_backend(runtime: &ShellOpenRuntime, engine: &Arc<ReloadEngine<
         store: pg_store_fn(engine, permits),
         policy: Arc::new(move || ValidatedPolicy::clone(&current_config(&policy))),
         agents: Arc::new(move |tenant| Some(current_config(&agents)).filter(|map| map.tenant == tenant)),
-        criticality: Arc::new(|_tenant, _asset| None),
         issuer: Arc::new(move || shell_issuer(&path)),
         append: append_open,
+        tickets,
     }
 }
 

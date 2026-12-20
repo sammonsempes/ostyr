@@ -367,14 +367,14 @@ async fn the_routine_pair_in_the_shell_slot_or_a_routine_seed_refuses_the_start(
 
 
 #[tokio::test]
-async fn the_backend_reads_the_live_agent_map_per_call_and_declares_no_criticality() -> TestResult {
+async fn the_backend_reads_the_live_agent_map_per_call_and_carries_its_class_from_the_map() -> TestResult {
     let site = shell_site().await?;
     let runtime = runtime_of(&site)?;
     let backend = shell_open_backend(runtime, &site.engine, &Arc::new(Semaphore::new(POOL)));
     let found = (backend.agents)("acme").map(|map| map.agents.clone());
     assert_eq!(found.and_then(|agents| agents.get("web01").cloned()), Some("agent1".to_owned()));
     assert!((backend.agents)("other").is_none());
-    assert_eq!((backend.criticality)("acme", "web01"), None);
+    assert_eq!((backend.agents)("acme").map(|map| map.criticality.len()), Some(0));
     assert_eq!(
         (backend.policy)(),
         remote_shell::policy::load_policy(&site.dir.path().join("shell-policy.yaml"))?
@@ -386,6 +386,13 @@ async fn the_backend_reads_the_live_agent_map_per_call_and_declares_no_criticali
     assert!(matches!(reload(&runtime.agents), ReloadOutcome::Applied { .. }));
     let moved = (backend.agents)("acme").map(|map| map.agents.clone());
     assert_eq!(moved.and_then(|agents| agents.get("web01").cloned()), Some("agent2".to_owned()));
+    fs::write(
+        site.dir.path().join("shell-agents.yaml"),
+        "tenant: acme\nagents:\n  - agent_id: agent2\n    asset: web01\n    criticality: high\n",
+    )?;
+    assert!(matches!(reload(&runtime.agents), ReloadOutcome::Applied { .. }));
+    let classed = (backend.agents)("acme").and_then(|map| map.criticality.get("web01").copied());
+    assert_eq!(classed, Some(cmdb::model::Criticality::High));
     fs::write(site.dir.path().join("shell-agents.yaml"), "tenant: acme\nagents: [\n")?;
     assert!(matches!(reload(&runtime.agents), ReloadOutcome::Refused { .. }));
     assert!((backend.agents)("acme").is_some());
@@ -627,6 +634,12 @@ async fn the_backend_issuer_and_the_audit_subject_are_wired() -> TestResult {
     let site = shell_site().await?;
     let backend = shell_open_backend(runtime_of(&site)?, &site.engine, &Arc::new(Semaphore::new(POOL)));
     assert_eq!(&*(backend.issuer)().key_id, SHELL_KEY_ID);
+    assert!(Arc::ptr_eq(&backend.tickets, &runtime_of(&site)?.tickets));
+    assert_eq!(
+        runtime_of(&site)?.tickets.limits,
+        remote_shell::attach_ticket_model::TicketLimits::default()
+    );
+    assert_eq!(remote_shell::attach_ticket::ticket_count(&runtime_of(&site)?.tickets), 0);
     assert_eq!(subject_of(&IssueAction::Ping), ("-".to_owned(), "-".to_owned()));
     let mut bare = site.runtime.clone();
     bare.shell = None;

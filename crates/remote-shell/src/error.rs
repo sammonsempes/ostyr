@@ -165,3 +165,17 @@ pub enum ApprovalError {
     #[error("the register refused the statement")]
     Store(#[from] StoreError),
 }
+
+
+/// Fixed texts: no ticket, tenant, subject or session id is ever part of an error.
+#[derive(Debug, Error)]
+pub enum TicketError {
+    #[error("the ticket is refused")]
+    Refused,
+    #[error("too many tickets are live")]
+    Busy,
+    #[error("the ticket slot is gone")]
+    Gone,
+    #[error("the ticket could not be drawn")]
+    Random(#[source] getrandom::Error),
+}

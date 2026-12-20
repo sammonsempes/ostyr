@@ -11,18 +11,21 @@ use axum::response::Response;
 use core_api::state::lock_auth;
 use fake::{Db, PENDING_CAP};
 use fixture::{
-    failing_append, fixture, fixture_appending, id_of, other_tenant, ready_request, seed_approval, seed_proof, seed_request, Fixture, IssuePlan,
-    AGENT, ALICE, ASSET, BOB, CAROL, NOBODY, OPEN_PATH, OTHER_TENANT, PROOF_AGE, TENANT,
+    failing_append, fixture, fixture_appending, fixture_with_tickets, id_of, other_tenant, ready_request, seed_approval, seed_proof, seed_request,
+    Fixture, IssuePlan, AGENT, ALICE, ASSET, BOB, CAROL, NOBODY, OPEN_PATH, OTHER_TENANT, PROOF_AGE, TENANT,
 };
 use http::{body_json, call, get, login};
 use remote_shell::access_api::NOT_FOUND;
 use remote_shell::access_api_model::Refusal;
+use remote_shell::attach_ticket::{new_table, os_random, ticket_count, ticket_redeem};
+use remote_shell::attach_ticket_model::{Binding, TicketLimits};
+use remote_shell::error::TicketError;
 use remote_shell::error::{ApprovalError, IssueFailure, RequestError, SignError, StoreError};
 use remote_shell::open::{OpenRefusal, PERMISSION_REMOTE_SHELL_OPEN};
 use remote_shell::open_api::{
     code_of, failure_response, leaves_open, live_row, mfa_of, open_access, open_document, open_request, outcome_of, parse_body, refusal_of_evidence,
-    refusal_of_lost, refusal_of_sign, standing_of, view_of, ALREADY_USED, ASSET_UNAVAILABLE, BODY_LIMIT, ISSUE_FAILED, NOT_REQUESTER, NO_KEY,
-    PUBLISH_UNCONFIRMED, SEQUENCE_GAP, TENANT_FULL,
+    refusal_of_lost, refusal_of_sign, refusal_of_ticket, standing_of, view_of, ALREADY_USED, ASSET_UNAVAILABLE, BODY_LIMIT, ISSUE_FAILED,
+    NOT_REQUESTER, NO_KEY, PUBLISH_UNCONFIRMED, SEQUENCE_GAP, TENANT_FULL, TICKET_BUSY, TICKET_UNAVAILABLE,
 };
 use remote_shell::open_api_model::Failure;
 use remote_shell::open_store::{close_without_recording, open_from_request, CLOSE_WITHOUT_RECORDING_SQL, OPEN_FROM_REQUEST_SQL};
@@ -78,7 +81,7 @@ const SEVENTEEN: usize = 17;
 const TWO: usize = 2;
 
 
-const ANSWER_FIELDS: usize = 4;
+const ANSWER_FIELDS: usize = 5;
 
 
 const NUMBER_ID: u64 = 7;
@@ -264,7 +267,7 @@ async fn the_response_carries_no_store_and_no_agent_key_or_sequence() -> TestRes
         Some("no-store")
     );
     let text = body_json(response).await?.to_string();
-    for forbidden in [AGENT, "shell-key", "sequence", "ticket", "approvers"] {
+    for forbidden in [AGENT, "shell-key", "sequence", "INC-1", "approvers"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
     Ok(())
@@ -462,6 +465,7 @@ async fn an_unknown_asset_or_a_missing_map_burns_nothing_and_the_map_is_read_onc
         *map = Arc::new(remote_shell::agent_map::AgentMap {
             tenant: TENANT.to_owned(),
             agents: std::collections::BTreeMap::new(),
+            criticality: std::collections::BTreeMap::new(),
         })
     });
     let (third_status, third_body) = send(&fx, &token, &body_of(&id)).await?;
@@ -795,9 +799,9 @@ fn the_view_refuses_a_time_rfc3339_cannot_write() -> TestResult {
         idle_seconds: IDLE_SECONDS_DEFAULT,
         expires_at,
     };
-    let view = view_of("s", &signed(ORDER_LIFETIME)).map_err(|_refused| "view")?;
+    let view = view_of("s", "t", &signed(ORDER_LIFETIME)).map_err(|_refused| "view")?;
     assert_eq!((view.max_seconds, view.idle_seconds), (MAX_SECONDS_DEFAULT, IDLE_SECONDS_DEFAULT));
-    assert_eq!(view_of("s", &signed(YEAR_10000)).err(), Some(remote_shell::access_api::INTERNAL));
+    assert_eq!(view_of("s", "t", &signed(YEAR_10000)).err(), Some(remote_shell::access_api::INTERNAL));
     Ok(())
 }
 
@@ -959,9 +963,306 @@ async fn an_identity_whose_tenant_the_store_refuses_is_an_internal_refusal_befor
         session_id: String::new(),
         asset: String::new(),
         ticket: String::new(),
+        criticality: String::new(),
     };
     let outcome = remote_shell::open_api::open_outcome(&caller, &mut subject, Body::from(body_of(&id_of(1)))).await;
     assert!(matches!(outcome, Err(Failure::Fixed(found)) if found == remote_shell::access_api::INTERNAL));
     assert!(statements(&fx)?.is_empty());
+    Ok(())
+}
+
+
+fn class_knob(fx: &Fixture, class: Option<cmdb::model::Criticality>) -> TestResult {
+    *fx.knobs.criticality.lock().map_err(|_poisoned| "criticality")? = class;
+    Ok(())
+}
+
+
+fn audited_class(fx: &Fixture) -> Result<Option<Value>, TestError> {
+    Ok(open_records(fx)?.last().and_then(|record| parameter(record, "criticality")).cloned())
+}
+
+
+#[tokio::test]
+async fn a_high_asset_opens_with_the_step_up_alone_and_the_audit_names_its_class() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, opened) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    assert_eq!(audited_class(&fx)?, Some(json!("high")));
+    assert!(db(&fx)?.signed.iter().all(|entry| entry.approvers.is_empty()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_absent_class_and_a_critical_one_both_need_an_approval_and_the_audit_says_critical() -> TestResult {
+    let fx = fixture()?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    class_knob(&fx, None)?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("critical")));
+    class_knob(&fx, Some(cmdb::model::Criticality::Critical))?;
+    let (second, second_body) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((second, code(&second_body)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("critical")));
+    assert_eq!(request_state(&fx, &id)?, RequestState::Pending);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_high_asset_still_needs_an_approval_when_the_policy_threshold_is_high() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    let policy = remote_shell::policy::validate_policy(
+        &remote_shell::policy::ShellPolicy {
+            dual_approval_from: cmdb::model::Criticality::High,
+            ..remote_shell::policy::ShellPolicy::default()
+        },
+        "policy",
+    )?;
+    *fx.knobs.policy.lock().map_err(|_poisoned| "policy")? = policy;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("approval_required")));
+    assert_eq!(audited_class(&fx)?, Some(json!("high")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_low_asset_without_a_step_up_is_still_refused_for_mfa() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::Low))?;
+    let id = seed_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::FORBIDDEN, Some("mfa_missing")));
+    assert_eq!(request_state(&fx, &id)?, RequestState::Pending);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_early_refusal_audits_no_class_and_the_class_comes_from_the_one_snapshot() -> TestResult {
+    let fx = fixture()?;
+    class_knob(&fx, Some(cmdb::model::Criticality::High))?;
+    *fx.knobs.agents.lock().map_err(|_poisoned| "agents")? = None;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::NOT_FOUND, Some("asset_unavailable")));
+    assert_eq!(audited_class(&fx)?, Some(json!("-")));
+    *fx.knobs.agents.lock().map_err(|_poisoned| "agents")? = Some(fixture::map_of(TENANT, AGENT));
+    *fx.knobs.map_reads.lock().map_err(|_poisoned| "reads")? = 0;
+    assert_eq!(send(&fx, &token, &body_of(&id)).await?.0, StatusCode::CREATED);
+    assert_eq!(*fx.knobs.map_reads.lock().map_err(|_poisoned| "reads")?, 1);
+    Ok(())
+}
+
+
+const TICKET_LENGTH: usize = 43;
+
+
+const THREE: usize = 3;
+
+
+const FOUR: usize = 4;
+
+
+const ROOMY: usize = 100;
+
+
+const LIVE_RESERVE: i64 = 60;
+
+
+const NO_RESERVE: i64 = -1_000;
+
+
+fn limits_of(max_live: usize, max_per_subject: usize, reserve_seconds: i64) -> TicketLimits {
+    TicketLimits {
+        max_live,
+        max_per_subject,
+        reserve_seconds,
+        ..TicketLimits::default()
+    }
+}
+
+
+fn failing_random(_bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    Err(getrandom::Error::UNSUPPORTED)
+}
+
+
+fn ticket_of(opened: &Value) -> Result<String, TestError> {
+    Ok(opened.get("attach_ticket").and_then(Value::as_str).ok_or("no attach_ticket")?.to_owned())
+}
+
+
+fn now_unix() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+
+fn tickets_audit(fx: &Fixture) -> Result<Vec<Value>, TestError> {
+    let text = std::fs::read_to_string(fx.dir.path().join("audit.log"))?;
+    let records = text.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+    Ok(records
+        .into_iter()
+        .filter(|record| record.get("action") == Some(&json!("shell.ticket")))
+        .collect())
+}
+
+
+#[tokio::test]
+async fn an_open_answers_a_ticket_bound_to_the_requester_and_the_session_and_it_redeems_once() -> TestResult {
+    let fx = fixture()?;
+    let capture = fake::Capture::default();
+    let dispatch = fake::capture_dispatch(&capture);
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let (first, second) = (ready_request(&fx, 1, ALICE)?, ready_request(&fx, TWO, ALICE)?);
+    let token = login(&fx.router, ALICE).await?;
+    let (status, opened) = send(&fx, &token, &body_of(&first)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let ticket = ticket_of(&opened)?;
+    assert_eq!(ticket.len(), TICKET_LENGTH);
+    assert_eq!(ticket_count(&fx.knobs.tickets), 1);
+    assert!(matches!(
+        ticket_redeem(&fx.knobs.tickets, &ticket, Some((TENANT, BOB)), now_unix()),
+        Err(TicketError::Refused)
+    ));
+    assert!(matches!(
+        ticket_redeem(&fx.knobs.tickets, &ticket, Some((TENANT, ALICE)), now_unix()),
+        Err(TicketError::Refused)
+    ));
+    let (_status, again) = send(&fx, &token, &body_of(&second)).await?;
+    let usable = ticket_of(&again)?;
+    let bound = ticket_redeem(&fx.knobs.tickets, &usable, Some((TENANT, ALICE)), now_unix())?;
+    assert_eq!(
+        bound,
+        Binding {
+            tenant: TENANT.to_owned(),
+            subject: ALICE.to_owned(),
+            session_id: second.clone()
+        }
+    );
+    assert!(ticket_redeem(&fx.knobs.tickets, &usable, Some((TENANT, ALICE)), now_unix()).is_err());
+    let records = tickets_audit(&fx)?;
+    assert_eq!(records.len(), TWO);
+    let record = records.first().ok_or("no ticket record")?;
+    assert_eq!(record.get("outcome"), Some(&json!("success")));
+    assert_eq!(record.get("target"), Some(&json!(first)));
+    let keys: Vec<&String> = record
+        .get("parameters")
+        .and_then(Value::as_object)
+        .ok_or("no parameters")?
+        .keys()
+        .collect();
+    assert_eq!(keys, ["reason", "shell_id"]);
+    let log = std::fs::read_to_string(fx.dir.path().join("audit.log"))?;
+    let traced = fake::captured(&capture);
+    for text in [&ticket, &usable] {
+        assert!(!log.contains(text.as_str()) && !traced.contains(text.as_str()));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_table_or_a_full_subject_refuses_before_any_order_and_burns_nothing() -> TestResult {
+    let full = fixture_with_tickets(new_table(limits_of(0, TWO, LIVE_RESERVE), os_random))?;
+    let id = ready_request(&full, 1, ALICE)?;
+    let token = login(&full.router, ALICE).await?;
+    let (status, refused) = send(&full, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::TOO_MANY_REQUESTS, Some("busy")));
+    assert!(orders(&full)?.is_empty());
+    assert_eq!(request_state(&full, &id)?, RequestState::Pending);
+    assert!(!statements(&full)?.contains(&OPEN_FROM_REQUEST_SQL));
+    let capped = fixture_with_tickets(new_table(limits_of(ROOMY, TWO, LIVE_RESERVE), os_random))?;
+    let ids = (1..=THREE)
+        .map(|number| ready_request(&capped, number, ALICE))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bob = ready_request(&capped, FOUR, BOB)?;
+    let (alice_token, bob_token) = (login(&capped.router, ALICE).await?, login(&capped.router, BOB).await?);
+    for first_two in ids.iter().take(TWO) {
+        assert_eq!(send(&capped, &alice_token, &body_of(first_two)).await?.0, StatusCode::CREATED);
+    }
+    let third = ids.get(TWO).ok_or("no third")?;
+    let (capped_status, capped_refusal) = send(&capped, &alice_token, &body_of(third)).await?;
+    assert_eq!((capped_status, code(&capped_refusal)), (StatusCode::TOO_MANY_REQUESTS, Some("busy")));
+    assert_eq!(request_state(&capped, third)?, RequestState::Pending);
+    assert_eq!(orders(&capped)?.len(), TWO);
+    assert_eq!(send(&capped, &bob_token, &body_of(&bob)).await?.0, StatusCode::CREATED);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_random_source_is_a_503_before_any_order() -> TestResult {
+    let fx = fixture_with_tickets(new_table(TicketLimits::default(), failing_random))?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::SERVICE_UNAVAILABLE, Some("ticket_unavailable")));
+    assert!(orders(&fx)?.is_empty());
+    assert_eq!(request_state(&fx, &id)?, RequestState::Pending);
+    assert_eq!(ticket_count(&fx.knobs.tickets), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_issue_failure_and_a_lost_race_give_the_slot_back() -> TestResult {
+    let fx = fixture()?;
+    let (failing, winning) = (ready_request(&fx, 1, ALICE)?, ready_request(&fx, TWO, ALICE)?);
+    let token = login(&fx.router, ALICE).await?;
+    set_plan(&fx, IssuePlan::Fail(IssueFailure::Failed))?;
+    assert_eq!(send(&fx, &token, &body_of(&failing)).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ticket_count(&fx.knobs.tickets), 0);
+    set_plan(&fx, IssuePlan::Counter)?;
+    assert_eq!(send(&fx, &token, &body_of(&winning)).await?.0, StatusCode::CREATED);
+    assert_eq!(send(&fx, &token, &body_of(&winning)).await?.0, StatusCode::CONFLICT);
+    assert_eq!(ticket_count(&fx.knobs.tickets), 1);
+    assert!(tickets_audit(&fx)?.len() == 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_slot_lost_before_the_fill_is_a_503_after_the_order_and_the_row_stays_open() -> TestResult {
+    let fx = fixture_with_tickets(new_table(limits_of(ROOMY, TWO, NO_RESERVE), os_random))?;
+    let id = ready_request(&fx, 1, ALICE)?;
+    let token = login(&fx.router, ALICE).await?;
+    let (status, refused) = send(&fx, &token, &body_of(&id)).await?;
+    assert_eq!((status, code(&refused)), (StatusCode::SERVICE_UNAVAILABLE, Some("ticket_unavailable")));
+    assert_eq!(orders(&fx)?.len(), 1);
+    assert_eq!(session_of(&fx, &id)?.closed_at, None);
+    assert_eq!(ticket_count(&fx.knobs.tickets), 0);
+    assert!(tickets_audit(&fx)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_full_table_is_the_counted_429_and_any_other_ticket_failure_the_fixed_503() -> TestResult {
+    assert_eq!(refusal_of_ticket(&TicketError::Busy), TICKET_BUSY);
+    for other in [
+        TicketError::Gone,
+        TicketError::Refused,
+        TicketError::Random(getrandom::Error::UNSUPPORTED),
+    ] {
+        assert_eq!(refusal_of_ticket(&other), TICKET_UNAVAILABLE);
+    }
+    assert_eq!((TICKET_BUSY.status, TICKET_BUSY.code), (StatusCode::TOO_MANY_REQUESTS, "busy"));
+    assert_eq!(
+        (TICKET_UNAVAILABLE.status, TICKET_UNAVAILABLE.code),
+        (StatusCode::SERVICE_UNAVAILABLE, "ticket_unavailable")
+    );
     Ok(())
 }

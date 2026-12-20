@@ -14,6 +14,8 @@ use core_auth::random::os_random;
 use core_auth::rbac::{add_custom_roles, builtin_catalog, CustomRole};
 use core_auth::store::update_store_file;
 use remote_shell::agent_map::AgentMap;
+use remote_shell::attach_ticket::production_table;
+use remote_shell::attach_ticket_model::TicketTable;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
 use remote_shell::open_api_model::{Issuer, OpenBackend};
@@ -102,6 +104,7 @@ pub struct Knobs {
     pub policy: Arc<Mutex<ValidatedPolicy>>,
     pub map_reads: Arc<Mutex<usize>>,
     pub issuer_reads: Arc<Mutex<usize>>,
+    pub tickets: Arc<TicketTable>,
 }
 
 
@@ -218,7 +221,19 @@ pub fn map_of(tenant: &str, agent: &str) -> Arc<AgentMap> {
     Arc::new(AgentMap {
         tenant: tenant.to_owned(),
         agents: BTreeMap::from([(ASSET.to_owned(), agent.to_owned())]),
+        criticality: BTreeMap::new(),
     })
+}
+
+
+pub fn classed(map: &Arc<AgentMap>, class: Option<Criticality>) -> Arc<AgentMap> {
+    let mut copy = AgentMap::clone(map);
+    copy.criticality = class
+        .filter(|_known| copy.agents.contains_key(ASSET))
+        .map(|known| (ASSET.to_owned(), known))
+        .into_iter()
+        .collect();
+    Arc::new(copy)
 }
 
 
@@ -234,9 +249,9 @@ pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
             if let Ok(mut count) = reads.lock() {
                 *count += 1;
             }
-            agents.lock().ok().and_then(|held| held.clone())
+            let class = criticality.lock().ok().and_then(|held| *held);
+            agents.lock().ok().and_then(|held| held.clone()).map(|map| classed(&map, class))
         }),
-        criticality: Arc::new(move |_tenant, _asset| criticality.lock().ok().and_then(|held| *held)),
         issuer: Arc::new(move || {
             if let Ok(mut count) = issuer_reads.lock() {
                 *count += 1;
@@ -247,6 +262,7 @@ pub fn backend_of(knobs: &Knobs, append: AppendFn) -> OpenBackend {
             }
         }),
         append,
+        tickets: Arc::clone(&knobs.tickets),
     }
 }
 
@@ -281,6 +297,7 @@ pub fn knobs() -> Knobs {
         policy: Arc::new(Mutex::new(ValidatedPolicy::default())),
         map_reads: Arc::new(Mutex::new(0)),
         issuer_reads: Arc::new(Mutex::new(0)),
+        tickets: Arc::new(production_table()),
     }
 }
 
@@ -314,6 +331,13 @@ pub fn fixture() -> Result<Fixture, TestError> {
 }
 
 
+pub fn fixture_with_tickets(tickets: TicketTable) -> Result<Fixture, TestError> {
+    let mut with = knobs();
+    with.tickets = Arc::new(tickets);
+    build_with(TENANT, with, append_open)
+}
+
+
 pub fn fixture_appending(append: AppendFn) -> Result<Fixture, TestError> {
     build_with(TENANT, knobs(), append)
 }
@@ -329,6 +353,7 @@ pub fn other_tenant(shared: &Fixture) -> Result<Fixture, TestError> {
         policy: Arc::clone(&shared.knobs.policy),
         map_reads: Arc::clone(&shared.knobs.map_reads),
         issuer_reads: Arc::clone(&shared.knobs.issuer_reads),
+        tickets: Arc::clone(&shared.knobs.tickets),
     };
     build_with(OTHER_TENANT, copy, append_open)
 }
