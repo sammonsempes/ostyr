@@ -5,7 +5,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 
-pub const EXEC_HEADER_WORDS: usize = 12;
+pub const EXEC_HEADER_WORDS: usize = 14;
 
 
 pub const EXEC_PATH_BYTES: usize = 256;
@@ -30,6 +30,15 @@ pub const COMM_BYTES: usize = 16;
 
 
 pub const WORD_BYTES: usize = 4;
+
+
+pub const CGROUP_HEADER_WORDS: usize = 5;
+
+
+pub const CGROUP_PATH_BYTES: usize = 256;
+
+
+pub const CGROUP_RECORD_BYTES: usize = CGROUP_HEADER_WORDS * WORD_BYTES + CGROUP_PATH_BYTES;
 
 
 pub const FILE_RECORD_KIND: u32 = 3;
@@ -131,6 +140,18 @@ pub struct ExecRecord {
     pub filename_status: FilenameStatus,
     pub filename_length: u32,
     pub filename: String,
+    pub cgroup_id: u64,
+}
+
+
+/// One cgroup created in the default hierarchy by uid 0: its id, its level and the path from the hierarchy root as the kernel wrote it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CgroupRecord {
+    pub id: u64,
+    pub level: u32,
+    pub path_status: FilenameStatus,
+    pub path_length: u32,
+    pub path: String,
 }
 
 
@@ -155,6 +176,8 @@ pub struct FileRecord {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
     WrongSize { got: usize },
+    CgroupWrongSize { got: usize },
+    CgroupUnknownStatus { got: u32 },
     FileWrongSize { got: usize },
     FileWrongKind { got: u32 },
     FileUnknownStatus { got: u32 },
@@ -177,6 +200,8 @@ impl std::fmt::Display for DecodeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DecodeError::WrongSize { got } => write!(formatter, "exec record has {got} bytes, expected {EXEC_RECORD_BYTES}"),
+            DecodeError::CgroupWrongSize { got } => write!(formatter, "cgroup record has {got} bytes, expected {CGROUP_RECORD_BYTES}"),
+            DecodeError::CgroupUnknownStatus { got } => write!(formatter, "cgroup record has unknown path status {got}"),
             DecodeError::FileWrongSize { got } => write!(formatter, "file record has {got} bytes, expected {FILE_RECORD_BYTES}"),
             DecodeError::FileWrongKind { got } => write!(formatter, "file record has kind {got}, expected {FILE_RECORD_KIND}"),
             DecodeError::FileUnknownStatus { got } => write!(formatter, "file record has unknown status bits {got}"),
@@ -203,17 +228,18 @@ impl std::fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 
-/// Decodes one exec record: exactly 304 bytes, a filename status that is none or exactly one known bit; the comm and the filename are cut at the first NUL and escaped as `escape_comm` does; a filename the kernel's own length does not confirm becomes a read error and the event is kept.
+/// Decodes one exec record: exactly 312 bytes, a filename status that is none or exactly one known bit; the comm and the filename are cut at the first NUL and escaped as `escape_comm` does; a filename the kernel's own length does not confirm becomes a read error and the event is kept.
 pub fn decode_exec(bytes: &[u8]) -> Result<ExecRecord, DecodeError> {
     let wrong_size = DecodeError::WrongSize { got: bytes.len() };
     let mut rest = bytes;
     let mut words = [[0u8; WORD_BYTES]; EXEC_HEADER_WORDS];
     words.iter_mut().try_for_each(|word| rest.read_exact(word)).map_err(|_| wrong_size)?;
     (rest.len() == EXEC_PATH_BYTES).then_some(()).ok_or(wrong_size)?;
-    let [pid, ppid, uid, gid, ns_low, ns_high, comm_0, comm_1, comm_2, comm_3, status, length] = words.map(u32::from_le_bytes);
+    let [pid, ppid, uid, gid, ns_low, ns_high, comm_0, comm_1, comm_2, comm_3, status, length, cgroup_low, cgroup_high] =
+        words.map(u32::from_le_bytes);
     let monotonic_ns = u64::from(ns_low) | (u64::from(ns_high) << u32::BITS);
     let comm_bytes = [comm_0, comm_1, comm_2, comm_3].map(u32::to_le_bytes).concat();
-    let (filename_status, filename) = judge_filename(status, length, rest)?;
+    let (filename_status, filename) = judge_filename(status, length, rest).map_err(|got| DecodeError::ExecUnknownStatus { got })?;
     Ok(ExecRecord {
         pid,
         ppid,
@@ -224,11 +250,31 @@ pub fn decode_exec(bytes: &[u8]) -> Result<ExecRecord, DecodeError> {
         filename_status,
         filename_length: length,
         filename,
+        cgroup_id: u64::from(cgroup_low) | (u64::from(cgroup_high) << u32::BITS),
     })
 }
 
 
-fn judge_filename(status: u32, length: u32, field: &[u8]) -> Result<(FilenameStatus, String), DecodeError> {
+/// Decodes one cgroup record: exactly 276 bytes, a path status that is none or exactly one known bit; the path is judged against the kernel's own length as an exec filename is, and escaped as `escape_comm` does, so a non-ASCII byte is never kept raw.
+pub fn decode_cgroup(bytes: &[u8]) -> Result<CgroupRecord, DecodeError> {
+    let wrong_size = DecodeError::CgroupWrongSize { got: bytes.len() };
+    let mut rest = bytes;
+    let mut words = [[0u8; WORD_BYTES]; CGROUP_HEADER_WORDS];
+    words.iter_mut().try_for_each(|word| rest.read_exact(word)).map_err(|_| wrong_size)?;
+    (rest.len() == CGROUP_PATH_BYTES).then_some(()).ok_or(wrong_size)?;
+    let [id_low, id_high, level, status, length] = words.map(u32::from_le_bytes);
+    let (path_status, path) = judge_filename(status, length, rest).map_err(|got| DecodeError::CgroupUnknownStatus { got })?;
+    Ok(CgroupRecord {
+        id: u64::from(id_low) | (u64::from(id_high) << u32::BITS),
+        level,
+        path_status,
+        path_length: length,
+        path,
+    })
+}
+
+
+fn judge_filename(status: u32, length: u32, field: &[u8]) -> Result<(FilenameStatus, String), u32> {
     let text_bytes = field.iter().take_while(|byte| **byte != 0).count();
     let expected = usize::try_from(length).ok().and_then(|total| total.checked_sub(1));
     let confirmed = expected == Some(text_bytes);
@@ -240,7 +286,7 @@ fn judge_filename(status: u32, length: u32, field: &[u8]) -> Result<(FilenameSta
         }
         0 | FILENAME_CUT | FILENAME_READ_ERROR => Ok((FilenameStatus::ReadError, String::new())),
         FILENAME_UNAVAILABLE => Ok((FilenameStatus::Unavailable, String::new())),
-        other => Err(DecodeError::ExecUnknownStatus { got: other }),
+        other => Err(other),
     }
 }
 
@@ -373,4 +419,10 @@ pub fn exec_time(record: &ExecRecord) -> u64 {
 /// The kernel time of a file record, for the limiter.
 pub fn file_time(record: &FileRecord) -> u64 {
     record.monotonic_ns
+}
+
+
+/// A cgroup record carries no clock; the limiter is never exhausted (`CGROUP_DECODER` budget `u32::MAX`), so the time only has to be constant.
+pub fn cgroup_time(_record: &CgroupRecord) -> u64 {
+    0
 }

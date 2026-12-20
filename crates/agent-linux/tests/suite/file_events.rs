@@ -197,6 +197,7 @@ fn make_fixture(monotonic: fn() -> u64, line_limit: usize) -> Result<Fixture, Bo
     let dir = tempdir()?;
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: dir.path().join("spool"),
         sending: dir.path().join("sending"),
         lock: SpoolLock::default(),
@@ -401,6 +402,7 @@ fn outside_the_initial_pid_namespace_every_record_is_counted_pid_namespace_and_n
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         host: None,
         own: FOREIGN_NAMESPACE,
         ..fixture.sink.clone()
@@ -672,6 +674,7 @@ fn a_spool_bound_below_the_divisor_refuses_and_counts_every_file_batch() -> Test
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let tiny = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
             max_spool_bytes: FILE_SPOOL_DIVISOR - 1,
             ..SourceSettings::default()
@@ -699,6 +702,7 @@ fn an_oversized_and_a_bad_time_line_are_counted_and_never_written() -> TestResul
     assert_eq!(status.first().map(|event| at(event, "/ostyr/file_probe/oversized")), Some(&1.into()));
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         offset: far_offset,
         ..small.sink.clone()
     };
@@ -854,6 +858,7 @@ fn a_final_status_is_written_within_the_whole_bound_unless_it_cannot_be_stamped(
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -879,6 +884,7 @@ fn a_failing_write_stops_the_probe_and_keeps_the_report_counts() -> TestResult {
     fs::create_dir(fixture.dir.path().join("blocked"))?;
     let broken = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: fixture.dir.path().join("blocked"),
         ..fixture.sink.clone()
     };
@@ -943,6 +949,7 @@ fn a_failure_after_the_stop_is_still_sent_once() -> TestResult {
     fs::create_dir(fixture.dir.path().join("blocked"))?;
     let broken = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: fixture.dir.path().join("blocked"),
         ..fixture.sink.clone()
     };
@@ -1084,6 +1091,7 @@ fn every_file_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
     let named = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         host: Some(HOST_NAME.to_owned()),
         ..named.sink.clone()
     };

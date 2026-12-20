@@ -1,4 +1,6 @@
-use crate::container::{lookup_container, Container, Lookup};
+use crate::cgroup::{add_losses, ingest, proc_lookup_of, resolve_all, CgroupIndex, CgroupInput, CgroupLosses, NO_CGROUP_INPUT};
+use crate::cgroup_walk::CgroupEnv;
+use crate::container::{Container, Lookup};
 use crate::file_canary::CanaryState;
 use crate::file_decoy::DecoyBook;
 use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
@@ -6,7 +8,7 @@ use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, ReadProcFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
-use ebpf_probes::record::{ExecRecord, FilenameStatus};
+use ebpf_probes::record::{CgroupRecord, ExecRecord, FilenameStatus};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -52,6 +54,7 @@ pub struct ExecSink {
     pub own: OwnProcess,
     pub host: Option<String>,
     pub read_cgroup: ReadProcFn,
+    pub cgroup: CgroupEnv,
 }
 
 
@@ -70,6 +73,7 @@ pub struct Losses {
     pub recursion_missed: u64,
     pub recursion_unknown: u64,
     pub recursion_went_down: u64,
+    pub cgroup: CgroupLosses,
 }
 
 
@@ -78,6 +82,7 @@ pub struct Losses {
 pub struct Delivery {
     pub losses: Losses,
     pub last_status: Option<u64>,
+    pub cgroup: CgroupIndex,
 }
 
 
@@ -171,14 +176,26 @@ pub struct ExecLines {
 
 /// The lines of a drain: one cgroup read per written record (none for a record refused for an unwritable time), the gone and unreadable reads counted.
 pub fn exec_lines(records: &[ExecRecord], offset: i128, host: Option<&str>, read_cgroup: ReadProcFn) -> ExecLines {
-    let stamped: Vec<(&ExecRecord, String)> = records
+    let stamped = stamp_records(records, offset);
+    let lookups: Vec<Lookup> = stamped.iter().map(|(record, _)| proc_lookup_of(read_cgroup, record)).collect();
+    lines_of(records.len(), &stamped, &lookups, host)
+}
+
+
+/// The records whose time can be written, with their stamp.
+pub fn stamp_records(records: &[ExecRecord], offset: i128) -> Vec<(&ExecRecord, String)> {
+    records
         .iter()
         .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| (record, stamp)))
-        .collect();
-    let lookups: Vec<Lookup> = stamped.iter().map(|(record, _)| lookup_container(read_cgroup, record.pid)).collect();
+        .collect()
+}
+
+
+/// The lines of the stamped records with one lookup each.
+pub fn lines_of(total: usize, stamped: &[(&ExecRecord, String)], lookups: &[Lookup], host: Option<&str>) -> ExecLines {
     let lines = stamped
         .iter()
-        .zip(&lookups)
+        .zip(lookups)
         .map(|((record, stamp), lookup)| {
             exec_line(
                 record,
@@ -193,7 +210,7 @@ pub fn exec_lines(records: &[ExecRecord], offset: i128, host: Option<&str>, read
         .collect();
     ExecLines {
         lines,
-        bad_time: u64::try_from(records.len().saturating_sub(stamped.len())).unwrap_or(u64::MAX),
+        bad_time: u64::try_from(total.saturating_sub(stamped.len())).unwrap_or(u64::MAX),
         container_gone: u64::try_from(lookups.iter().filter(|lookup| **lookup == Lookup::Gone).count()).unwrap_or(u64::MAX),
         container_unreadable: u64::try_from(lookups.iter().filter(|lookup| **lookup == Lookup::Unreadable).count()).unwrap_or(u64::MAX),
     }
@@ -253,6 +270,14 @@ pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> Stri
                 "recursion_missed": losses.recursion_missed,
                 "recursion_unknown": losses.recursion_unknown,
                 "recursion_went_down": losses.recursion_went_down,
+                "cgroup": {
+                    "unresolved": losses.cgroup.unresolved,
+                    "causes": losses.cgroup.causes,
+                    "walk_truncated": losses.cgroup.walk_truncated,
+                    "walk_failed": losses.cgroup.walk_failed,
+                    "mode_other": losses.cgroup.mode_other,
+                    "path_cut": losses.cgroup.path_cut,
+                },
             }},
         }),
         host,
@@ -284,18 +309,38 @@ pub fn own_loss_text(spool_full: u64, bad_time: u64) -> Option<String> {
 
 /// One drain: the event lines within the exec cap, then the status event when due (one line a minute, so it is held to the whole bound, never the exec cap: a producer at its cap must still be able to report it); a failing write is the error.
 pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Result<Delivery> {
-    let batch = exec_lines(&drained.records, (sink.offset)(), sink.host.as_deref(), sink.read_cgroup);
+    deliver_with(sink, state, drained, &NO_CGROUP_INPUT)
+}
+
+
+/// `deliver` with the cgroup drain of the same poll: the mkdir records are read into the index before the exec records are resolved.
+pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: &CgroupInput) -> io::Result<Delivery> {
+    let (ingested, behind, ingest_losses) = ingest(state.cgroup, input);
+    let stamped = stamp_records(&drained.records, (sink.offset)());
+    let wanted: Vec<&ExecRecord> = stamped.iter().map(|(record, _)| *record).collect();
+    let needs_index = input.report.is_some() || wanted.iter().any(|record| record.cgroup_id != 0);
+    let (resolved, lookups, resolve_losses) = if needs_index {
+        resolve_all(ingested, &sink.cgroup, &wanted, behind, &|record| {
+            proc_lookup_of(sink.read_cgroup, record)
+        })
+    } else {
+        let proc_lookups = wanted.iter().map(|record| proc_lookup_of(sink.read_cgroup, record)).collect();
+        (ingested, proc_lookups, CgroupLosses::default())
+    };
+    let batch = lines_of(drained.records.len(), &stamped, &lookups, sink.host.as_deref());
     let lines = &batch.lines;
     let bound = sink.settings.load().max_spool_bytes;
     let cap = exec_cap(bound);
     let written = append_within(&sink.lock, &sink.spool, &sink.sending, cap, lines)?;
     let spool_full = if written { 0 } else { lines.len() as u64 };
+    let reported = add_report(state.losses, &drained.report);
     let pending = Losses {
-        spool_full: state.losses.spool_full.saturating_add(spool_full),
-        bad_time: state.losses.bad_time.saturating_add(batch.bad_time),
-        container_gone: state.losses.container_gone.saturating_add(batch.container_gone),
-        container_unreadable: state.losses.container_unreadable.saturating_add(batch.container_unreadable),
-        ..add_report(state.losses, &drained.report)
+        spool_full: reported.spool_full.saturating_add(spool_full),
+        bad_time: reported.bad_time.saturating_add(batch.bad_time),
+        container_gone: reported.container_gone.saturating_add(batch.container_gone),
+        container_unreadable: reported.container_unreadable.saturating_add(batch.container_unreadable),
+        cgroup: add_losses(add_losses(reported.cgroup.clone(), ingest_losses), resolve_losses),
+        ..reported
     };
     let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
@@ -309,11 +354,13 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
         Delivery {
             losses: Losses::default(),
             last_status: Some(now),
+            cgroup: resolved,
         }
     } else {
         Delivery {
             losses: pending,
             last_status: state.last_status,
+            cgroup: resolved,
         }
     })
 }
@@ -321,7 +368,20 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
 
 /// `deliver` for the probe thread: a failing write sets `stop` and reports the error to the controller, and the state keeps the drain's report counts for the final status.
 pub fn deliver_or_stop(sink: &ExecSink, state: Delivery, drained: &Drained, stop: &AtomicBool, failures: &Sender<io::Error>) -> Delivery {
-    deliver(sink, state.clone(), drained).unwrap_or_else(|error| {
+    deliver_or_stop_with(sink, state, (drained, &NO_CGROUP_INPUT), stop, failures)
+}
+
+
+/// `deliver_or_stop` with the cgroup drain of the same poll.
+pub fn deliver_or_stop_with(
+    sink: &ExecSink,
+    state: Delivery,
+    polled: (&Drained, &CgroupInput),
+    stop: &AtomicBool,
+    failures: &Sender<io::Error>,
+) -> Delivery {
+    let (drained, input) = polled;
+    deliver_with(sink, state.clone(), drained, input).unwrap_or_else(|error| {
         tracing::error!(%error, "exec spool write failed, the probe stops");
         stop.store(true, Ordering::Relaxed);
         failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
@@ -373,9 +433,18 @@ pub fn exec_drain(drains: Vec<ProbeDrain>) -> Drained {
         .into_iter()
         .find_map(|entry| match entry.drained {
             ProbeDrained::Exec(drained) => Some(drained),
-            ProbeDrained::File(_) => None,
+            ProbeDrained::File(_) | ProbeDrained::Cgroup(_) => None,
         })
         .unwrap_or_else(missing_exec_drain)
+}
+
+
+/// The cgroup drain of one poll, if the probe delivered one.
+pub fn cgroup_drain(drains: &[ProbeDrain]) -> Option<&Drained<CgroupRecord>> {
+    drains.iter().find_map(|entry| match &entry.drained {
+        ProbeDrained::Cgroup(drained) => Some(drained),
+        ProbeDrained::Exec(_) | ProbeDrained::File(_) => None,
+    })
 }
 
 

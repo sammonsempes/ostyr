@@ -6,6 +6,10 @@ pub mod app;
 pub mod blocking;
 #[cfg(unix)]
 pub mod capabilities;
+#[cfg(target_os = "linux")]
+pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod cgroup_walk;
 #[cfg(unix)]
 pub mod container;
 #[cfg(unix)]

@@ -1,10 +1,11 @@
 use ebpf_probes::btf::{lookup_of, parse_structs, Unsupported, MAX_BTF_BYTES, REASON_AMBIGUOUS, REASON_MISSING, REASON_OVERSIZED, REASON_TRUNCATED};
 use ebpf_probes::btf_file::{
-    exec_globals, find_exec_filename_offset, find_file_offsets, nested_offset, offset_globals, offset_of, read_exec_filename_offset,
-    read_file_offsets, read_file_offsets_from, FileOffsets, MemberSpec, DENTRY_D_HASH, DENTRY_D_PARENT, EXEC_FILENAME_GLOBAL, EXEC_FILENAME_LOC,
-    EXEC_STRUCT, FILE_F_FLAGS, FILE_F_INODE, FILE_F_MODE, FILE_F_PATH, GLOBAL_COUNT, HLIST_BL_NODE_PPREV, HLIST_STRUCT, INODE_I_INO, INODE_I_SB,
-    MNT_NAMESPACE_NS, NSPROXY_MNT_NS, NS_COMMON_INUM, NS_COMMON_STRUCT, PATH_DENTRY, PATH_STRUCT, REASON_EXEC_DUPLICATE, REASON_EXEC_MISSING,
-    REASON_UNLISTED_STRUCT, STRUCTS, SUPER_BLOCK_S_DEV, TASK_NSPROXY,
+    cgroup_globals, exec_globals, find_cgroup_offsets, find_exec_filename_offset, find_file_offsets, nested_offset, offset_globals, offset_of,
+    read_exec_filename_offset, read_file_offsets, read_file_offsets_from, FileOffsets, MemberSpec, CGROUP_ID, CGROUP_LEVEL, CGROUP_PATH_LOC,
+    CGROUP_ROOT, CGROUP_STRUCT, DENTRY_D_HASH, DENTRY_D_PARENT, EXEC_FILENAME_GLOBAL, EXEC_FILENAME_LOC, EXEC_STRUCT, FILE_F_FLAGS, FILE_F_INODE,
+    FILE_F_MODE, FILE_F_PATH, GLOBAL_COUNT, HLIST_BL_NODE_PPREV, HLIST_STRUCT, INODE_I_INO, INODE_I_SB, MNT_NAMESPACE_NS, NSPROXY_MNT_NS,
+    NS_COMMON_INUM, NS_COMMON_STRUCT, PATH_DENTRY, PATH_STRUCT, REASON_CGROUP_DUPLICATE, REASON_CGROUP_MISSING, REASON_EXEC_DUPLICATE,
+    REASON_EXEC_MISSING, REASON_UNLISTED_STRUCT, STRUCTS, SUPER_BLOCK_S_DEV, TASK_NSPROXY,
 };
 use ebpf_probes::types::Rule;
 use std::error::Error;
@@ -1058,5 +1059,119 @@ fn the_production_open_reads_the_exec_offset_and_names_a_missing_file_and_a_miss
     assert_eq!(read_exec_filename_offset(&without), Err(Unsupported(REASON_EXEC_MISSING)));
     assert_eq!(read_exec_filename_offset(&directory.join("absent.btf")), Err(Unsupported(REASON_MISSING)));
     std::fs::remove_dir_all(&directory)?;
+    Ok(())
+}
+
+
+const CGROUP_STRUCT_SIZE: u32 = 40;
+
+
+const CGROUP_ROOT_AT: u32 = 8;
+
+
+const CGROUP_LEVEL_AT: u32 = 12;
+
+
+const CGROUP_ID_AT: u32 = 16;
+
+
+const CGROUP_LOC_AT: u32 = 24;
+
+
+fn cgroup_defs() -> Vec<Def> {
+    vec![Def {
+        name: CGROUP_STRUCT.into(),
+        size: CGROUP_STRUCT_SIZE,
+        flagged: false,
+        union: false,
+        members: vec![
+            member("ent", INT4, 0),
+            member("root", INT4, at(CGROUP_ROOT_AT)),
+            member("level", INT4, at(CGROUP_LEVEL_AT)),
+            member("id", LONG8, at(CGROUP_ID_AT)),
+            member("__data_loc_path", FMODE_TYPEDEF, at(CGROUP_LOC_AT)),
+        ],
+    }]
+}
+
+
+fn cgroup_failure(defs: &[Def]) -> Result<&'static str, Box<dyn Error>> {
+    Ok(find_cgroup_offsets(&build(defs)).err().ok_or("unexpected success")?.0)
+}
+
+
+#[test]
+fn the_four_cgroup_tracepoint_members_are_read_at_their_own_byte_offsets() -> Result<(), Box<dyn Error>> {
+    let offsets = find_cgroup_offsets(&build(&cgroup_defs()))?;
+    assert_eq!(
+        (offsets.root, offsets.level, offsets.id, offsets.path_loc),
+        (CGROUP_ROOT_AT, CGROUP_LEVEL_AT, CGROUP_ID_AT, CGROUP_LOC_AT)
+    );
+    let mut moved = cgroup_defs();
+    edit(&mut moved, CGROUP_STRUCT, "id", LONG8, at(CGROUP_ID_AT + EIGHT))?;
+    assert_eq!(find_cgroup_offsets(&build(&moved))?.id, CGROUP_ID_AT + EIGHT);
+    let mut with_file = definitions();
+    with_file.extend(exec_defs());
+    with_file.extend(cgroup_defs());
+    assert_eq!(find_cgroup_offsets(&build(&with_file))?.id, CGROUP_ID_AT);
+    assert_eq!(find_file_offsets(&build(&with_file)), Ok(EXPECTED));
+    Ok(())
+}
+
+
+#[test]
+fn a_cgroup_member_of_another_shape_or_a_missing_one_is_refused_by_its_own_name() -> Result<(), Box<dyn Error>> {
+    [
+        (&CGROUP_ROOT, PTR, at(CGROUP_ROOT_AT)),
+        (&CGROUP_LEVEL, LONG8, at(CGROUP_LEVEL_AT)),
+        (&CGROUP_ID, INT4, at(CGROUP_ID_AT)),
+        (&CGROUP_PATH_LOC, LONG8, at(CGROUP_LOC_AT)),
+        (&CGROUP_ID, LONG8, at(CGROUP_ID_AT) + ONE_BIT),
+        (&CGROUP_ROOT, INT4, at(CGROUP_STRUCT_SIZE)),
+    ]
+    .iter()
+    .try_for_each(|(spec, kind, position)| -> Result<(), Box<dyn Error>> {
+        let mut other = cgroup_defs();
+        edit(&mut other, CGROUP_STRUCT, spec.member, *kind, *position)?;
+        assert_eq!(cgroup_failure(&other)?, spec.bad);
+        Ok(())
+    })?;
+    [&CGROUP_ROOT, &CGROUP_LEVEL, &CGROUP_ID, &CGROUP_PATH_LOC]
+        .iter()
+        .try_for_each(|spec| -> Result<(), Box<dyn Error>> {
+            let mut gone = cgroup_defs();
+            def_mut(&mut gone, CGROUP_STRUCT)?.members.retain(|slot| slot.0 != spec.member);
+            assert_eq!(cgroup_failure(&gone)?, spec.missing);
+            Ok(())
+        })?;
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_duplicated_or_cut_cgroup_struct_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    assert_eq!(cgroup_failure(&definitions())?, REASON_CGROUP_MISSING);
+    let mut twice = cgroup_defs();
+    twice.extend(cgroup_defs());
+    assert_eq!(cgroup_failure(&twice)?, REASON_CGROUP_DUPLICATE);
+    let bytes = build(&cgroup_defs());
+    let refused = (0..bytes.len()).all(|length| bytes.get(..length).is_some_and(|prefix| find_cgroup_offsets(prefix).is_err()));
+    assert!(refused);
+    Ok(())
+}
+
+
+#[test]
+fn the_cgroup_globals_name_the_kernel_statics_and_each_starts_unavailable() -> Result<(), Box<dyn Error>> {
+    let offsets = find_cgroup_offsets(&build(&cgroup_defs()))?;
+    let globals = cgroup_globals(&offsets);
+    assert_eq!(
+        globals.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+        [CGROUP_ROOT_AT, CGROUP_LEVEL_AT, CGROUP_ID_AT, CGROUP_LOC_AT].map(u64::from)
+    );
+    let kernel = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ebpf/src/main.rs"))?;
+    globals
+        .iter()
+        .for_each(|(name, _)| assert!(kernel.contains(&format!("static {name}: u64 = FILENAME_UNAVAILABLE;")), "{name}"));
     Ok(())
 }

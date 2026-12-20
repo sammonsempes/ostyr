@@ -1,5 +1,6 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
+use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
@@ -8,7 +9,7 @@ use crate::dispatch::{
     admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
 };
 use crate::error::SourceError;
-use crate::exec_events::{now_text, system_offset, ExecSink};
+use crate::exec_events::{now_text, system_offset, ExecSink, NANOS_PER_SECOND_U64};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
@@ -209,6 +210,27 @@ pub async fn run_linux_rooted(path: &Path, max_polls: u64, pause: &PauseFn, run:
 
 /// The production reader of `/proc/<pid>/cgroup` for exec events.
 pub const PRODUCTION_READ_CGROUP: ReadProcFn = read_proc_file;
+
+
+/// The cgroup side of the exec sink in production: the real cgroup2 mount, owned by root, on the monotonic clock.
+pub fn production_cgroup_env() -> CgroupEnv {
+    CgroupEnv {
+        root: PathBuf::from(CGROUP_ROOT_PATH),
+        fs_magic: CGROUP2_SUPER_MAGIC,
+        trusted_uid: ROOT_UID,
+        now_ns: monotonic_nanos,
+    }
+}
+
+
+/// Monotonic nanoseconds from the kernel clock the exec records use.
+pub fn monotonic_nanos(_root: &std::path::Path) -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec
+        .unsigned_abs()
+        .saturating_mul(NANOS_PER_SECOND_U64)
+        .saturating_add(now.tv_nsec.unsigned_abs())
+}
 
 
 /// The production injections `run_linux_rooted` hands to `run_linux_with`.
@@ -643,6 +665,7 @@ pub async fn run_linux_with(
             own: own_process(pid_namespace_inode, std::process::id()),
             host: host.clone(),
             read_cgroup,
+            cgroup: production_cgroup_env(),
         },
     };
     let exec_audit = shared_log_audit(&log);

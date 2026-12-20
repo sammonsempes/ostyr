@@ -85,7 +85,7 @@ fn file_records(loaded: &mut Probe) -> Result<Vec<FileRecord>, Box<dyn Error>> {
     assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name]);
     let records = drains.into_iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(drained) => Some(drained.records),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     });
     Ok(records.ok_or("no file drain")?)
 }
@@ -630,7 +630,7 @@ fn a_write_storm_leaves_a_kernel_drop_count_and_exec_records_keep_flowing() -> R
     let drains = drain_probes(&mut loaded, MAX_DRAIN_PER_POLL);
     let found = drains.into_iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(drained) => Some(drained),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     });
     let file = found.ok_or("no file drain")?;
     assert!(
@@ -665,7 +665,7 @@ fn file_recursion(loaded: &mut Probe) -> Option<RecursionMisses> {
         .into_iter()
         .find_map(|entry| match entry.drained {
             ProbeDrained::File(drained) => Some(drained.report.recursion_misses),
-            ProbeDrained::Exec(_) => None,
+            ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
         })
 }
 
