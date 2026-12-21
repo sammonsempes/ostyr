@@ -988,6 +988,9 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
 }
 
 
+const DOCKER_ID_CHARS: usize = 64;
+
+
 const WIRED_EVE_ALERT: &str = r#"{"timestamp":"2026-12-18T10:00:00.123456+0000","flow_id":1,"event_type":"alert","src_ip":"10.0.0.1","src_port":1,"dest_ip":"10.0.0.2","dest_port":2,"proto":"TCP","alert":{"action":"allowed","signature_id":2100498,"signature":"through the eve entry point","category":"Misc","severity":2}}"#;
 
 
@@ -2016,5 +2019,52 @@ fn the_wiring_pin_refuses_an_inline_literal_and_a_missing_call() -> TestResult {
     let good = function_body_tokens("pub fn run_linux_rooted() { run(production_injected(root)) }", ROOTED_FN)?.ok_or("good")?;
     assert!(builds_injections_through_production(&good));
     assert!(function_body_tokens("pub fn other() {}", ROOTED_FN)?.is_none());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_entry_point_spools_docker_logs_and_keeps_the_cursor() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let containers = dir.path().join("containers");
+    let id = "e".repeat(DOCKER_ID_CHARS);
+    fs::create_dir_all(containers.join(&id))?;
+    fs::write(
+        containers.join(&id).join(format!("{id}-json.log")),
+        "{\"log\":\"through the docker entry point\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-20T21:32:06Z\"}\n",
+    )?;
+    let mut text = fs::read_to_string(&config)?;
+    text.push_str(&format!("docker_logs:\n  enabled: true\n  containers_dir: {}\n", containers.display()));
+    fs::write(&config, text)?;
+    run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: canned_journal,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: agent_linux::app::production_update(),
+            read_cgroup: agent_linux::kill::read_proc_file,
+        },
+    )
+    .await?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("through the docker entry point") && line.contains(&id))
+            .count(),
+        1
+    );
+    assert!(dir.path().join(format!("cursor.docker-cursor.{id}")).exists());
     Ok(())
 }

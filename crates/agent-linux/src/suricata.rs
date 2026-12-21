@@ -72,13 +72,20 @@ pub struct SuricataProgress {
 }
 
 
-/// The follower bounds: ticks of `SURICATA_TICK_LINES` lines, lines of at most `SURICATA_LINE_BYTES`.
-pub fn eve_limits() -> Limits {
+/// The follower bounds: ticks of `lines` lines, lines of at most `SURICATA_LINE_BYTES`.
+pub fn eve_limits(lines: usize) -> Limits {
     Limits {
-        max_lines_per_tick: SURICATA_TICK_LINES,
+        max_lines_per_tick: lines,
         max_line_bytes: SURICATA_LINE_BYTES,
         ..Limits::default()
     }
+}
+
+
+/// The lines of one tick: as many spool lines of at most `line_limit` bytes as fit an empty share of `cap` bytes, at most `share` and `SURICATA_TICK_LINES`, never fewer than one.
+pub fn tick_lines(cap: u64, line_limit: usize, share: usize) -> usize {
+    let fitting = usize::try_from(cap / (line_limit as u64 + 1)).unwrap_or(usize::MAX);
+    fitting.min(share).clamp(1, SURICATA_TICK_LINES)
 }
 
 
@@ -364,15 +371,22 @@ pub fn tick(
 }
 
 
-/// The ticks one round may run: `max_events_per_round` lines in ticks of `SURICATA_TICK_LINES`.
-pub fn round_ticks(settings: &SuricataSettings) -> u64 {
-    settings.max_events_per_round.div_ceil(SURICATA_TICK_LINES as u64)
+/// The ticks one round may run: `max_events_per_round` lines in ticks of `lines` lines.
+pub fn round_ticks(settings: &SuricataSettings, lines: usize) -> u64 {
+    settings.max_events_per_round.div_ceil(lines as u64)
+}
+
+
+/// The lines of one tick of this round, from the spool share, the spool line limit and the round's line budget.
+pub fn round_tick_lines(env: &SuricataEnv, settings: &SuricataSettings, cap: u64) -> usize {
+    tick_lines(cap, env.line_limit, usize::try_from(settings.max_events_per_round).unwrap_or(usize::MAX))
 }
 
 
 /// One round on the thread that runs it: the follower (held, or opened from the saved cursor), then ticks until the end of the file, the line budget, a full spool or a failed read.
 pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, held: Option<SuricataHeld>) -> Result<SuricataRound, SourceError> {
-    let limits = eve_limits();
+    let lines = round_tick_lines(env, settings, cap);
+    let limits = eve_limits(lines);
     validate_limits(&limits)?;
     let names = state_names(env)?;
     let (attached, opened) = attach(env, settings, &limits, &names, held)?;
@@ -383,7 +397,7 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
     });
     let finished = first
         .map(|start| {
-            (0..round_ticks(settings)).try_fold(start, |state, _| {
+            (0..round_ticks(settings, lines)).try_fold(start, |state, _| {
                 if state.done {
                     Ok(state)
                 } else {

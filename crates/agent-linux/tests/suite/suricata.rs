@@ -11,8 +11,8 @@ use agent_linux::model::{
 };
 use agent_linux::settings::{add_suricata_subscriber, invalid_suricata_settings, open_settings_engine};
 use agent_linux::suricata::{
-    add_counts, check_owner, classify, commit, eve_limits, follow_counts, log_counts, note_skipped, open_owned_eve, owner_trusted, round_ticks,
-    run_suricata, state_names, suricata_pause, suricata_round, suricata_spool_cap, SuricataProgress, ALERT_DATASET,
+    add_counts, check_owner, classify, commit, eve_limits, follow_counts, log_counts, note_skipped, open_owned_eve, owner_trusted, round_tick_lines,
+    round_ticks, run_suricata, state_names, suricata_pause, suricata_round, suricata_spool_cap, tick_lines, SuricataProgress, ALERT_DATASET,
     SURICATA_DISABLED_RECHECK_SECONDS, SURICATA_LINE_BYTES, SURICATA_SPOOL_DIVISOR, SURICATA_TICK_LINES,
 };
 use agent_linux::types::{SharedSource, SharedSuricata};
@@ -35,7 +35,7 @@ use tempfile::{tempdir, TempDir};
 const BIG_SPOOL: u64 = 100_000_000;
 
 
-const LINE_LIMIT: usize = 1_000_000;
+const LINE_LIMIT: usize = 100_000;
 
 
 const SMALL_LINE_LIMIT: usize = 100;
@@ -687,23 +687,39 @@ fn counts_add_field_by_field() -> TestResult {
 
 #[test]
 fn the_bounds_pause_and_spool_share_follow_the_settings() -> TestResult {
-    let limits = eve_limits();
+    let limits = eve_limits(THREE as usize);
+    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, SURICATA_LINE_BYTES));
     assert_eq!(
-        (limits.max_lines_per_tick, limits.max_line_bytes),
-        (SURICATA_TICK_LINES, SURICATA_LINE_BYTES)
+        (
+            tick_lines(BIG_SPOOL, LINE_LIMIT, usize::MAX),
+            tick_lines(BIG_SPOOL, LINE_LIMIT, THREE as usize),
+            tick_lines(1, LINE_LIMIT, usize::MAX),
+            tick_lines(THREE * (LINE_LIMIT as u64 + 1), LINE_LIMIT, usize::MAX)
+        ),
+        (SURICATA_TICK_LINES, THREE as usize, 1, THREE as usize)
     );
+    assert_eq!(tick_lines(THREE * LINE_LIMIT as u64 + TWO, LINE_LIMIT, usize::MAX), TWO as usize);
+    let rig = rig()?;
+    assert_eq!(
+        round_tick_lines(&rig.env, &SuricataSettings::default(), THREE * (LINE_LIMIT as u64 + 1)),
+        THREE as usize
+    );
+    assert_eq!(round_tick_lines(&rig.env, &SuricataSettings::default(), BIG_SPOOL), SURICATA_TICK_LINES);
     let defaults = SuricataSettings::default();
     assert!(!defaults.enabled);
     assert_eq!(defaults.eve_path, PathBuf::from(DEFAULT_SURICATA_EVE_PATH));
     assert_eq!(
-        round_ticks(&defaults),
+        round_ticks(&defaults, SURICATA_TICK_LINES),
         DEFAULT_SURICATA_EVENTS_PER_ROUND.div_ceil(SURICATA_TICK_LINES as u64)
     );
     assert_eq!(
-        round_ticks(&SuricataSettings {
-            max_events_per_round: 1,
-            ..defaults.clone()
-        }),
+        round_ticks(
+            &SuricataSettings {
+                max_events_per_round: 1,
+                ..defaults.clone()
+            },
+            SURICATA_TICK_LINES
+        ),
         1
     );
     assert_eq!(
@@ -975,7 +991,7 @@ fn a_tick_carrying_lost_bytes_adds_them_to_the_round_counts() -> TestResult {
     let rig = rig()?;
     write_lines(&rig.eve, &[alert(1)])?;
     let names = state_names(&rig.env)?;
-    let limits = eve_limits();
+    let limits = eve_limits(SURICATA_TICK_LINES);
     let (follower, _) = resume(&rig.eve, None, &limits)?;
     let mut ticked = follow_tick_with(&rig.eve, &follower, &limits, open_owned_eve)?;
     ticked.counts.rotated_unread_bytes = UNREAD_BYTES;
@@ -1006,5 +1022,77 @@ fn classification_without_a_host_name_adds_none() -> TestResult {
     let (kept, _) = classify(&[alert(1)], LINE_LIMIT, None)?;
     let event: serde_json::Value = serde_json::from_str(kept.first().ok_or("no event")?)?;
     assert!(event.pointer("/host/name").is_none());
+    Ok(())
+}
+
+
+const PAYLOAD_BYTES: usize = 10_240;
+
+
+const ALERT_COUNT: u64 = 20;
+
+
+const FIRST_ALERT: u64 = 10;
+
+
+const ROUNDS: usize = 12;
+
+
+fn heavy_alert(id: u64) -> String {
+    let mut line = alert(id);
+    line.pop();
+    format!(r#"{line},"payload_printable":"{}"}}"#, "p".repeat(PAYLOAD_BYTES))
+}
+
+
+#[test]
+fn ticks_of_large_alerts_that_exceed_the_share_arrive_whole_over_several_rounds() -> TestResult {
+    let _log = scoped_logging();
+    let probe = rig()?;
+    write_lines(&probe.eve, &[heavy_alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let width = fs::read_to_string(&probe.env.spool)?.trim_end().len();
+    let mut rig = rig()?;
+    rig.env.line_limit = width;
+    let cap = FOUR * (width as u64 + 1);
+    let alerts: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(heavy_alert).collect();
+    write_lines(&rig.eve, &alerts)?;
+    let settings = enabled(&rig.eve);
+    let first = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!((first.counts.spooled, first.counts.spool_full), (FOUR, 1));
+    let (mut seen, mut held) = (rule_ids(&rig)?, first.held);
+    fs::remove_file(&rig.env.spool)?;
+    for _ in 0..ROUNDS {
+        let done = suricata_round(&rig.env, &settings, cap, held)?;
+        assert!(done.counts.spooled <= FOUR);
+        seen.extend(rule_ids(&rig)?);
+        fs::remove_file(&rig.env.spool).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
+        held = done.held;
+    }
+    let expected: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(|id| id.to_string()).collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_round_reads_exactly_the_round_budget_in_ticks_sized_to_the_share() -> TestResult {
+    let _log = scoped_logging();
+    let probe = rig()?;
+    write_lines(&probe.eve, &[alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let width = fs::read_to_string(&probe.env.spool)?.trim_end().len();
+    let mut rig = rig()?;
+    rig.env.line_limit = width * FOUR as usize;
+    let cap = THREE * (rig.env.line_limit as u64 + 1);
+    let alerts: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(alert).collect();
+    write_lines(&rig.eve, &alerts)?;
+    let settings = SuricataSettings {
+        max_events_per_round: NINE,
+        ..enabled(&rig.eve)
+    };
+    let done = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!(done.counts.spooled, NINE);
+    assert_eq!(rule_ids(&rig)?.len(), NINE as usize);
     Ok(())
 }
