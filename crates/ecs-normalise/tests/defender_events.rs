@@ -5,7 +5,7 @@ mod types;
 use core_export::ecs::to_json;
 use ecs_normalise::defender_events::{normalise_defender, DEFENDER_KINDS, MAX_RAW_PATH_CHARS, MISSING_THREAT_LABEL};
 use ecs_normalise::error::{DefenderEventError, SysmonError};
-use ecs_normalise::sysmon_input::{MAX_EVENT_BYTES, MAX_FIELDS};
+use ecs_normalise::sysmon_input::{MAX_EVENT_BYTES, MAX_FIELDS, MAX_FIELD_BYTES};
 use serde_json::Value;
 use std::error::Error;
 use types::TestResult;
@@ -128,8 +128,9 @@ fn each_id_maps_its_classification_and_fields() -> TestResult {
             );
             assert_eq!(text_at(&event, "/file/path").as_deref(), Some("C:\\Users\\labadmin\\eicar.txt"));
             assert_eq!(text_at(&event, "/user/name").as_deref(), Some("WS\\labadmin"));
+            assert_eq!(text_at(&event, "/process/name").as_deref(), Some("powershell.exe"));
             assert_eq!(
-                text_at(&event, "/process/name").as_deref(),
+                text_at(&event, "/process/executable").as_deref(),
                 Some("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
             );
             Ok(())
@@ -369,5 +370,201 @@ fn the_time_comes_from_the_system_element_only() -> TestResult {
     assert!(matches!(error_of(&garbage)?, DefenderEventError::Event(SysmonError::BadTime(_))));
     let steer = defender("1116", &data("Detection Time", "2000-01-01T00:00:00Z"));
     assert_eq!(text_at(&json_of(&steer)?, "/@timestamp").as_deref(), Some("2026-12-21T10:00:00Z"));
+    Ok(())
+}
+
+
+const REPLACED: char = '\u{FFFD}';
+
+
+fn process_of(name: &str) -> Result<Value, Box<dyn Error>> {
+    json_of(&defender("1116", &data("Process Name", name)))
+}
+
+
+fn name_and_executable(name: &str) -> Result<(Option<String>, Option<String>), Box<dyn Error>> {
+    let event = process_of(name)?;
+    Ok((text_at(&event, "/process/name"), text_at(&event, "/process/executable")))
+}
+
+
+fn path_of_bytes(total: usize) -> String {
+    let directories = total - "C:\\".len() - "\\evil.exe".len();
+    format!("C:\\{}\\evil.exe", "d".repeat(directories))
+}
+
+
+#[test]
+fn unknown_and_blank_process_names_give_no_process() -> TestResult {
+    ["Unknown", "unknown", "  UNKNOWN  ", "", "   "]
+        .iter()
+        .try_for_each(|value| -> TestResult {
+            assert_eq!(process_of(value)?.pointer("/process"), None, "{value:?}");
+            Ok(())
+        })?;
+    assert_eq!(name_and_executable("C:\\Unknown\\a.exe")?.0.as_deref(), Some("a.exe"));
+    assert_eq!(name_and_executable("Unknown.exe")?.0.as_deref(), Some("Unknown.exe"));
+    Ok(())
+}
+
+
+#[test]
+fn an_empty_basename_gives_an_executable_only() -> TestResult {
+    ["C:\\x\\", "C:\\", "\\"].iter().try_for_each(|value| -> TestResult {
+        let (name, executable) = name_and_executable(value)?;
+        assert_eq!(name, None, "{value:?}");
+        assert_eq!(executable.as_deref(), Some(*value));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_bare_name_is_both_fields() -> TestResult {
+    let (name, executable) = name_and_executable("powershell.exe")?;
+    assert_eq!(name.as_deref(), Some("powershell.exe"));
+    assert_eq!(executable.as_deref(), Some("powershell.exe"));
+    Ok(())
+}
+
+
+#[test]
+fn a_long_basename_is_cut_visibly_and_the_executable_is_whole() -> TestResult {
+    let path = format!("C:\\d\\{}", "n".repeat(MEDIUM_PATH_CHARS));
+    let (name, executable) = name_and_executable(&path)?;
+    assert_eq!(name, Some(format!("{}[cut, {MEDIUM_PATH_CHARS} chars]", "n".repeat(SHOWN))));
+    assert_eq!(executable, Some(path));
+    Ok(())
+}
+
+
+#[test]
+fn the_name_survives_the_cut_of_a_long_executable() -> TestResult {
+    let path = format!("C:\\{}\\evil.exe", "d".repeat(LONG_DIRECTORY_CHARS));
+    let total = path.chars().count();
+    let (name, executable) = name_and_executable(&path)?;
+    assert_eq!(name.as_deref(), Some("evil.exe"));
+    let shown = executable.ok_or("no executable")?;
+    assert_eq!(
+        shown,
+        format!("{}[cut, {total} chars]", path.chars().take(MAX_RAW_PATH_CHARS).collect::<String>())
+    );
+    assert_eq!(
+        shown.chars().count(),
+        MAX_RAW_PATH_CHARS + format!("[cut, {total} chars]").chars().count()
+    );
+    Ok(())
+}
+
+
+const LONG_DIRECTORY_CHARS: usize = 4_980;
+
+
+#[test]
+fn a_value_the_reader_cut_names_no_process() -> TestResult {
+    let cut_values = [
+        format!("C:\\{}evil.exe", "d\\".repeat(LONG_DIRECTORY_CHARS)),
+        format!("C:\\{}\\evil.exe", "\u{e9}".repeat(LONG_DIRECTORY_CHARS)),
+        format!("C:\\{}\\evil.exe", "d".repeat(MAX_FIELD_BYTES - "C:\\".len() - 1)),
+        path_of_bytes(MAX_FIELD_BYTES + 1),
+    ];
+    cut_values.iter().try_for_each(|value| -> TestResult {
+        let (name, executable) = name_and_executable(value)?;
+        assert_eq!(name, None);
+        let shown = executable.ok_or("no executable")?;
+        assert!(shown.contains("[cut, "), "{shown}");
+        assert!(shown.ends_with("chars]"), "{shown}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_reader_cut_boundary_is_exact() -> TestResult {
+    let exact = path_of_bytes(MAX_FIELD_BYTES);
+    assert_eq!(exact.len(), MAX_FIELD_BYTES);
+    let (name, executable) = name_and_executable(&exact)?;
+    assert_eq!(name.as_deref(), Some("evil.exe"));
+    assert!(executable.ok_or("no executable")?.contains("[cut, "));
+    assert_eq!(name_and_executable(&path_of_bytes(MAX_FIELD_BYTES + 1))?.0, None);
+    Ok(())
+}
+
+
+#[test]
+fn hostile_process_text_is_cleaned_in_both_fields() -> TestResult {
+    let (name, executable) = name_and_executable("C:\\x\\a\u{202E}fdp.exe")?;
+    assert_eq!(name, Some(format!("a{REPLACED}fdp.exe")));
+    assert_eq!(executable, Some(format!("C:\\x\\a{REPLACED}fdp.exe")));
+    let (spaced_name, spaced_executable) = name_and_executable("C:\\x\\evil.exe ")?;
+    assert_eq!(spaced_name, Some(format!("evil.exe{REPLACED}")));
+    assert_eq!(spaced_executable, Some(format!("C:\\x\\evil.exe{REPLACED}")));
+    assert_eq!(name_and_executable("C:\\x\\a\u{3000}")?.0, Some(format!("a{REPLACED}")));
+    assert_eq!(
+        name_and_executable("C:\\Program\u{3000}Files\\x.exe")?.1,
+        Some(format!("C:\\Program{REPLACED}Files\\x.exe"))
+    );
+    assert_eq!(name_and_executable("C:\\x\\a\nb.exe")?.0, Some(format!("a{REPLACED}b.exe")));
+    assert_eq!(name_and_executable("C:\\x\\&lt;script&gt;.exe")?.0.as_deref(), Some("<script>.exe"));
+    assert_eq!(name_and_executable("C:\\x\\evil.exe.")?.0.as_deref(), Some("evil.exe."));
+    Ok(())
+}
+
+
+#[test]
+fn only_the_backslash_separates_the_name() -> TestResult {
+    ["\\\\server\\share\\x.exe", "\\\\?\\C:\\x.exe", "\\Device\\HarddiskVolume3\\x.exe"]
+        .iter()
+        .try_for_each(|value| -> TestResult {
+            assert_eq!(name_and_executable(value)?.0.as_deref(), Some("x.exe"), "{value}");
+            Ok(())
+        })?;
+    assert_eq!(name_and_executable("C:\\a/b.exe")?.0.as_deref(), Some("a/b.exe"));
+    Ok(())
+}
+
+
+#[test]
+fn only_process_name_feeds_the_process_fields() -> TestResult {
+    let only_path = json_of(&defender("1116", &data("Path", "file:_C:\\evil\\a.exe")))?;
+    assert_eq!(only_path.pointer("/process"), None);
+    let both = json_of(&defender(
+        "1116",
+        &format!(
+            "{}{}",
+            data("Path", "file:_C:\\y\\explorer.exe"),
+            data("Process Name", "C:\\x\\powershell.exe")
+        ),
+    ))?;
+    assert_eq!(text_at(&both, "/process/name").as_deref(), Some("powershell.exe"));
+    Ok(())
+}
+
+
+#[test]
+fn no_process_state_carries_over_between_calls() -> TestResult {
+    assert_eq!(name_and_executable("C:\\x\\first.exe")?.0.as_deref(), Some("first.exe"));
+    assert_eq!(name_and_executable("C:\\x\\second.exe")?.0.as_deref(), Some("second.exe"));
+    assert_eq!(process_of("Unknown")?.pointer("/process"), None);
+    Ok(())
+}
+
+
+const LONG_FIXTURE_PATH_CHARS: usize = 257;
+
+
+#[test]
+fn real_lab_events_map_their_process_fields() -> TestResult {
+    let scan = json_of(include_str!("fixtures/defender_1116_scan.xml"))?;
+    assert_eq!(text_at(&scan, "/process/name").as_deref(), Some("powershell.exe"));
+    assert_eq!(
+        text_at(&scan, "/process/executable").as_deref(),
+        Some("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    );
+    let long = json_of(include_str!("fixtures/defender_1116_long.xml"))?;
+    assert_eq!(text_at(&long, "/process/name").as_deref(), Some("cmdxxxx.exe"));
+    let executable = text_at(&long, "/process/executable").ok_or("no executable")?;
+    assert_eq!(executable.chars().count(), LONG_FIXTURE_PATH_CHARS);
+    assert!(executable.starts_with("C:\\fff") && executable.ends_with("\\cmdxxxx.exe"));
     Ok(())
 }
