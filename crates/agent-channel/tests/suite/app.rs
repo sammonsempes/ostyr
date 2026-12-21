@@ -1809,6 +1809,7 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
+        Action::AvScan { path: "C:\\".to_owned() },
     ];
     unsupported.into_iter().for_each(|action| {
         assert_eq!(
@@ -1928,6 +1929,7 @@ fn the_kind_names_are_fixed_and_hold_no_field() -> TestResult {
         "stop"
     );
     assert_eq!(agent_channel::agent_app::action_kind(&Action::Scan { path: "/".to_owned() }), "scan");
+    assert_eq!(agent_channel::agent_app::action_kind(&Action::AvScan { path: "/".to_owned() }), "av_scan");
     assert_eq!(
         agent_channel::agent_app::action_kind(&Action::Quarantine {
             path: String::new(),

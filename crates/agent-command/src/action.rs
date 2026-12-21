@@ -5,7 +5,8 @@ use crate::model::{
     MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES, MAX_PACKAGE_BYTES, MAX_PACKAGE_NAME_LENGTH, MAX_POLICY_BYTES, MAX_POLICY_VERSION,
     MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS,
     MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MAX_VERSION_DIGITS, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION,
-    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION, VERSION_PARTS,
+    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION, VERSION_PARTS, WINDOWS_COMPONENT_PUNCTUATION, WINDOWS_DEVICE_NAMES,
+    WINDOWS_DRIVE_PREFIX_BYTES,
 };
 use unicode_normalization::char::canonical_combining_class;
 use visible_text::{is_invisible, is_mark, is_wide_space};
@@ -66,6 +67,7 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
             max_seconds,
         } => validate_open_desktop(session_id, requester, *max_seconds),
         Action::Scan { path } if !valid_agent_path(path) => Err(ActionError::ScanPath),
+        Action::AvScan { path } if !valid_agent_path(path) && !valid_windows_scan_path(path) => Err(ActionError::AvScanPath),
         Action::Update { version, sha256, size, .. } => validate_update(version, sha256, *size),
         Action::ChangePolicy { version, policy } => validate_change_policy(*version, policy),
         Action::Ping
@@ -75,7 +77,8 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
         | Action::RunScript { .. }
         | Action::Uninstall
         | Action::Reboot { .. }
-        | Action::Scan { .. } => Ok(()),
+        | Action::Scan { .. }
+        | Action::AvScan { .. } => Ok(()),
     }
 }
 
@@ -216,6 +219,36 @@ pub fn valid_agent_path(text: &str) -> bool {
         && text.strip_prefix('/').is_some_and(|rest| {
             rest.split('/').all(valid_path_component) && !rest.chars().any(is_hidden_character) && !rest.chars().any(is_separator_lookalike)
         })
+}
+
+
+/// Windows absolute path `X:\` then components: ASCII only through the component allowlist (the single rule that also refuses every look-alike, hidden and control character), no `/`, no empty, dot-ending or space-ending component, no reserved device name, at most `MAX_AGENT_PATH_BYTES`; a drive root alone is admitted.
+pub fn valid_windows_scan_path(text: &str) -> bool {
+    text.len() <= MAX_AGENT_PATH_BYTES
+        && match text.as_bytes() {
+            [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => text
+                .get(WINDOWS_DRIVE_PREFIX_BYTES..)
+                .is_some_and(|rest| rest.is_empty() || rest.split('\\').all(valid_windows_component)),
+            _ => false,
+        }
+}
+
+
+fn valid_windows_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.ends_with(['.', ' '])
+        && component
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || WINDOWS_COMPONENT_PUNCTUATION.contains(character))
+        && !is_windows_device_name(component)
+}
+
+
+fn is_windows_device_name(component: &str) -> bool {
+    component
+        .split('.')
+        .next()
+        .is_some_and(|stem| WINDOWS_DEVICE_NAMES.contains(&stem.trim_end_matches(' ').to_ascii_lowercase().as_str()))
 }
 
 

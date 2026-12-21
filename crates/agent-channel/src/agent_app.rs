@@ -210,6 +210,7 @@ pub fn action_kind(action: &Action) -> &'static str {
         Action::RestoreQuarantine { .. } => "restore_quarantine",
         Action::Scan { .. } => "scan",
         Action::OpenDesktop { .. } => "open_desktop",
+        Action::AvScan { .. } => "av_scan",
     }
 }
 
@@ -268,7 +269,9 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         Action::Quarantine { .. } | Action::RestoreQuarantine { .. } => route_supported(sender, executors.quarantine, command),
         Action::Update { .. } => route_supported(sender, executors.update, command),
         Action::ChangePolicy { .. } => route_supported(sender, executors.change_policy, command),
-        Action::RunScript { .. } | Action::Uninstall | Action::InstallUpdates { .. } | Action::Scan { .. } => refuse_unsupported(&command),
+        Action::RunScript { .. } | Action::Uninstall | Action::InstallUpdates { .. } | Action::Scan { .. } | Action::AvScan { .. } => {
+            refuse_unsupported(&command)
+        }
     }
 }
 
