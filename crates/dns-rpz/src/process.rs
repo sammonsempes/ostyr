@@ -2,14 +2,14 @@ use crate::cli::Session;
 use crate::error::ServiceError;
 use crate::heartbeat::prepare_heartbeat;
 use crate::limits::{DEBOUNCE_MILLIS, MAX_ROUNDS};
-use crate::model::{LoopEnd, Reloader, RoundLoop};
+use crate::model::{LoopEnd, Reloader, RoundLoop, SplitSession};
 use crate::policy::open_policy;
 use crate::service::{
-    exit_code, open_settings_engine, read_service_settings, serve_rounds, service_context, service_readback, service_runner, shared_audit,
-    validate_settings,
+    exit_code, open_settings_engine, read_service_settings, serve_rounds, service_context, service_input_runner, service_readback, service_runner,
+    shared_audit, validate_settings,
 };
 use crate::source::open_source;
-use crate::types::{BlocklistMemory, ReadbackPtr, RunnerPtr, WaitFn};
+use crate::types::{BlocklistMemory, InputRunnerPtr, ReadbackPtr, RunnerPtr, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::signal::{reload_on_signals, stream_only_guard, SignalGuard};
 use core_config::watch::watch_files;
@@ -57,7 +57,7 @@ pub fn signal_waiter(signals: &[c_int]) -> io::Result<(Box<WaitFn<'static>>, Sig
 
 /// The service with the production control program.
 pub fn run_service(args: &[String], wait: &WaitFn, max_rounds: u64, report: &mut dyn Write) -> Result<LoopEnd, ServiceError> {
-    run_service_with(args, wait, max_rounds, report, service_runner, service_readback)
+    run_service_with(args, wait, max_rounds, report, service_runner, service_readback, service_input_runner)
 }
 
 
@@ -69,6 +69,7 @@ pub fn run_service_with(
     report: &mut dyn Write,
     runner: RunnerPtr,
     readback: ReadbackPtr,
+    input_runner: InputRunnerPtr,
 ) -> Result<LoopEnd, ServiceError> {
     let settings_path = parse_args(args)?;
     let first = read_service_settings(&settings_path)?;
@@ -104,7 +105,13 @@ pub fn run_service_with(
     };
     let clock = OffsetDateTime::now_utc;
     let mut blocklists = BlocklistMemory::new();
+    let split_session = first.split.as_ref().map(|split| SplitSession {
+        source: Path::new(&split.source_file),
+        output: Path::new(&split.zone_file),
+        runner: &input_runner,
+    });
     let mut session = Session {
+        split: split_session.as_ref(),
         reloader: &reloader,
         engine: &policy_engine,
         clock: &clock,
@@ -127,7 +134,15 @@ pub fn run_service_with(
 
 pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
     let (wait, _guard) = signal_waiter(&STOP_SIGNALS)?;
-    run_service_with(args, &*wait, MAX_ROUNDS, &mut io::stderr(), service_runner, service_readback)
+    run_service_with(
+        args,
+        &*wait,
+        MAX_ROUNDS,
+        &mut io::stderr(),
+        service_runner,
+        service_readback,
+        service_input_runner,
+    )
 }
 
 

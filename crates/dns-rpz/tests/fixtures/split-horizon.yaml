@@ -1,0 +1,15 @@
+zone: home.example.org
+ttl: 60
+records:
+  - name: nas.home.example.org
+    type: a
+    value: 192.0.2.10
+  - name: home.example.org
+    type: a
+    value: 192.0.2.1
+  - name: nas.home.example.org
+    type: aaaa
+    value: fd00::10
+  - name: files.home.example.org
+    type: cname
+    value: nas.home.example.org

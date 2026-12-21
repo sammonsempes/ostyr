@@ -6,7 +6,7 @@ use crate::model::{Entry, Loaded, RunSummary, SkipReason};
 use crate::policy::Policy;
 use crate::select::{compile_allow, decide, reason_key, Allow};
 use crate::serial::advance;
-use crate::types::{BlocklistMemory, Counts, Opened};
+use crate::types::{BlocklistMemory, Counts, Opened, Triggers};
 use crate::zone::{apply_cap, render_zone};
 use core_config::error::ConfigError;
 use core_config::parse::open_regular;
@@ -168,6 +168,20 @@ pub fn generate_loaded(
     output: &Path,
     loaded: Loaded,
 ) -> Result<RunSummary, RpzError> {
+    generate_triggers(policy, input, expected, now, counter, output, loaded).map(|(summary, _triggers)| summary)
+}
+
+
+/// `generate_loaded` that also returns every domain the written zone publishes, with whether its subdomains are covered too.
+pub fn generate_triggers(
+    policy: &Policy,
+    input: &mut dyn BufRead,
+    expected: Option<u64>,
+    now: OffsetDateTime,
+    counter: &Path,
+    output: &Path,
+    loaded: Loaded,
+) -> Result<(RunSummary, Triggers), RpzError> {
     let allow = compile_allow(&policy.allowlist)?;
     let mut summary = RunSummary::default();
     let mut entries = collect_entries(input, expected, policy, &allow, now, &mut summary.skipped)?;
@@ -184,5 +198,6 @@ pub fn generate_loaded(
     render_zone(policy, summary.serial, &kept, &mut zone)?;
     write_zone_atomic(output, &zone)?;
     debug!(serial = summary.serial, records = summary.records, "zone written");
-    Ok(summary)
+    let triggers = kept.iter().map(|entry| (entry.owner.clone(), entry.wildcard)).collect();
+    Ok((summary, triggers))
 }

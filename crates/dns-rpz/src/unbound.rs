@@ -7,7 +7,8 @@ use crate::policy::{Action, Policy};
 use crate::types::{GroupKillFn, RunnerFn};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::reload::{fresh_request_id, ReloadContext, ORIGIN_KEY};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -98,9 +99,31 @@ pub fn run_capture(program: &str, arguments: &[String], deadline: Duration) -> i
 
 /// `run_capture` with the group kill injected: the leader is killed and reaped whatever it returns, then its error is reported.
 pub fn run_capture_with(program: &str, arguments: &[String], deadline: Duration, group_kill: GroupKillFn) -> io::Result<Capture> {
+    run_capture_stdin(program, arguments, None, deadline, group_kill)
+}
+
+
+/// The bytes in an anonymous file rewound to its start, so the child reads them as standard input and no pipe can block either side.
+pub fn staged_input(bytes: &[u8]) -> io::Result<File> {
+    let mut staged = tempfile::tempfile()?;
+    staged.write_all(bytes)?;
+    staged.seek(SeekFrom::Start(0))?;
+    Ok(staged)
+}
+
+
+/// `run_capture_with` that gives the child `input` as standard input (null when there is none).
+pub fn run_capture_stdin(
+    program: &str,
+    arguments: &[String],
+    input: Option<&[u8]>,
+    deadline: Duration,
+    group_kill: GroupKillFn,
+) -> io::Result<Capture> {
+    let stdin = input.map(staged_input).transpose()?.map_or_else(Stdio::null, Stdio::from);
     let mut capture = tempfile::tempfile()?;
     let mut command = Command::new(program);
-    let mut child = in_own_group(command.args(arguments).stdin(Stdio::null()).stderr(Stdio::null()))
+    let mut child = in_own_group(command.args(arguments).stdin(stdin).stderr(Stdio::null()))
         .stdout(Stdio::from(capture.try_clone()?))
         .spawn()?;
     let waited = child.wait_timeout(deadline)?;
@@ -121,6 +144,12 @@ pub fn run_capture_with(program: &str, arguments: &[String], deadline: Duration,
     let cut = output.len() as u64 > MAX_CAPTURE_BYTES;
     output.truncate(MAX_CAPTURE_BYTES as usize);
     Ok(Capture { status, output, cut })
+}
+
+
+/// Runs the command with `input` on its standard input; past the deadline its process group is ended and reaped.
+pub fn run_with_input(program: &str, arguments: &[String], input: &[u8], deadline: Duration) -> io::Result<CommandStatus> {
+    run_capture_stdin(program, arguments, Some(input), deadline, end_group).map(|capture| capture.status)
 }
 
 

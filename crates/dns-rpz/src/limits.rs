@@ -300,3 +300,72 @@ pub const IP6_PREFIX: &str = "ip6-";
 
 
 pub const BYTE_ORDER_MARK: char = '\u{feff}';
+
+
+pub const MAX_SPLIT_RECORDS: usize = 2_000;
+
+
+pub const MAX_SPLIT_BYTES: u64 = 262_144;
+
+
+pub const MAX_CNAME_CHAIN: usize = 8;
+
+
+pub const MIN_SPLIT_TTL: u32 = 1;
+
+
+pub const MAX_SPLIT_TTL: u32 = 3_600;
+
+
+pub const DEFAULT_SPLIT_TTL: u32 = 60;
+
+
+pub const MIN_ZONE_LABELS: usize = 2;
+
+
+pub const RESERVED_SUFFIXES: [&str; 5] = ["in-addr.arpa", "ip6.arpa", "localhost", "invalid", "local"];
+
+
+pub const METADATA_ADDRESSES: [&str; 2] = ["169.254.169.254", "fd00:ec2::254"];
+
+
+pub const BROADCAST_ADDRESS: &str = "255.255.255.255";
+
+
+pub const SPLIT_RELOAD_AUDIT_ACTION: &str = "dns-rpz.split_reload";
+
+
+pub const SPLIT_SHADOW_AUDIT_ACTION: &str = "dns-rpz.split_shadow";
+
+
+pub const STAGE_SPLIT: &str = "split";
+
+
+pub const SPLIT_ZONES_REMOVE_COMMAND: &str = "local_zones_remove";
+
+
+pub const SPLIT_ZONES_COMMAND: &str = "local_zones";
+
+
+pub const SPLIT_DATAS_COMMAND: &str = "local_datas";
+
+
+pub const SPLIT_READBACK_COMMAND: &str = "list_local_data";
+
+
+pub const SPLIT_ZONE_TYPE: &str = "transparent";
+
+
+pub const SPLIT_SHADOW_KEY: &str = "split_shadows_blocklist";
+
+
+pub const SPLIT_LIST_KEY: &str = "records";
+
+
+pub const SPLIT_INVALID_TEXT: &str = "invalid YAML";
+
+
+pub const SPLIT_COMMENT_BYTE: char = '#';
+
+
+pub const COMMAND_COUNT: usize = 3;

@@ -76,6 +76,12 @@ pub fn protected_of(settings: &ServiceSettings, settings_file: &Path) -> Result<
     .into_iter()
     .map(Path::to_path_buf)
     .collect();
+    files.extend(
+        settings
+            .split
+            .iter()
+            .flat_map(|split| [PathBuf::from(&split.source_file), PathBuf::from(&split.zone_file)]),
+    );
     files.extend(secrets);
     files.extend(blocklist_paths(Path::new(&settings.policy_file)));
     Ok(Protected { files, dirs })
