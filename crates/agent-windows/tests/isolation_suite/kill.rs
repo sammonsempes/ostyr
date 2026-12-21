@@ -157,15 +157,15 @@ fn context() -> ReloadContext {
 }
 
 
-struct Site {
-    env: AdminEnv,
-    log_path: PathBuf,
-    spool: PathBuf,
-    _root: TempDir,
+pub struct Site {
+    pub env: AdminEnv,
+    pub log_path: PathBuf,
+    pub spool: PathBuf,
+    pub _root: TempDir,
 }
 
 
-fn site() -> Result<Site, Box<dyn std::error::Error>> {
+pub fn site() -> Result<Site, Box<dyn std::error::Error>> {
     let root = tempdir()?;
     fs::write(root.path().join("settings.yaml"), GOOD)?;
     let log_path = root.path().join("channel.log");
@@ -205,7 +205,7 @@ fn order(process_id: u32) -> AdminOrder {
 }
 
 
-fn audit_records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+pub fn audit_records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     Ok(fs::read_to_string(&made.log_path)?
         .lines()
         .map(serde_json::from_str)
@@ -213,21 +213,21 @@ fn audit_records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> 
 }
 
 
-fn only_record(made: &Site) -> Result<Value, Box<dyn std::error::Error>> {
+pub fn only_record(made: &Site) -> Result<Value, Box<dyn std::error::Error>> {
     let mut records = audit_records(made)?;
     assert_eq!(records.len(), 1, "{records:?}");
     Ok(records.remove(0))
 }
 
 
-fn spool_line(made: &Site) -> Result<Value, Box<dyn std::error::Error>> {
+pub fn spool_line(made: &Site) -> Result<Value, Box<dyn std::error::Error>> {
     let text = fs::read_to_string(&made.spool)?;
     assert_eq!(text.lines().count(), 1, "{text}");
     Ok(serde_json::from_str(text.lines().next().ok_or("no line")?)?)
 }
 
 
-fn text_at<'a>(record: &'a Value, path: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
+pub fn text_at<'a>(record: &'a Value, path: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
     Ok(record
         .pointer(path)
         .and_then(Value::as_str)

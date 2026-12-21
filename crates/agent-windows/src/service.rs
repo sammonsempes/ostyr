@@ -83,7 +83,7 @@ pub const KILL_ORDER_SECONDS: u64 = KILL_JUDGE_SECONDS + KILL_WAIT_SECONDS;
 
 
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 450_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 565_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +182,12 @@ pub fn stop_budget() -> Duration {
 }
 
 
-/// Kill and reap one child, then the appends a stop can still make, each with its whole spool lock budget and one write, then the admin order in flight.
+/// Kill and reap the round's child and the scan child, then the appends (the scan order's outcome line included) a stop can still make, each with its whole spool lock budget and one write, then the admin order in flight.
 pub fn computed_stop_budget() -> Duration {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
     Duration::from_secs(KILL_AND_REAP_SECONDS)
-        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * (STOP_APPENDS + OUTCOME_APPENDS)
+        + Duration::from_secs(KILL_AND_REAP_SECONDS)
+        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * (STOP_APPENDS + OUTCOME_APPENDS + OUTCOME_APPENDS)
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
         + Duration::from_secs(ISOLATE_WFP_SECONDS)
         + Duration::from_secs(RANGE_READ_SECONDS)

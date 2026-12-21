@@ -337,8 +337,8 @@ fn the_service_exit_codes_are_the_process_exit_codes() -> TestResult {
 #[test]
 fn the_stop_budget_is_recomputed_from_the_limits_it_covers() -> TestResult {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
-    let expected = Duration::from_secs(KILL_AND_REAP_SECONDS)
-        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * (STOP_APPENDS + OUTCOME_APPENDS)
+    let expected = Duration::from_secs(KILL_AND_REAP_SECONDS) * CHILDREN
+        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * (STOP_APPENDS + OUTCOME_APPENDS * CHILDREN_APPENDS)
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
         + Duration::from_secs(ISOLATE_WFP_SECONDS)
         + Duration::from_secs(RANGE_READ_SECONDS)
@@ -785,7 +785,13 @@ fn the_console_run_refuses_any_other_mode_before_opening_anything() -> TestResul
 }
 
 
-const PINNED_STOP_MILLIS: u64 = 450_000;
+const CHILDREN: u32 = 2;
+
+
+const CHILDREN_APPENDS: u32 = 2;
+
+
+const PINNED_STOP_MILLIS: u64 = 565_000;
 
 
 static GATED: LazyLock<Result<(tempfile::TempDir, PathBuf), String>> = LazyLock::new(|| {
