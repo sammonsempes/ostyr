@@ -51,8 +51,8 @@ pub enum RoleError {
 pub enum TableError {
     #[error("the table is {bytes} bytes, more than {max}")]
     TooLarge { bytes: usize, max: usize },
-    #[error("the table is not valid: {0}")]
-    Parse(#[source] Box<serde_saphyr::Error>),
+    #[error("the table is not valid near line {line} column {column}")]
+    Parse { line: u64, column: u64 },
     #[error("table version {found} is not supported")]
     Version { found: u32 },
     #[error("{count} roles, more than {max}")]
@@ -96,6 +96,11 @@ pub enum PolicyError {
 pub enum CliError {
     #[error("the table could not be read: {0}")]
     Io(#[from] std::io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("the table file is refused: {0}")]
+    TableFile(#[from] core_config::trusted_file::TrustedFileError),
+    #[error("an argument is not valid UTF-8")]
+    Argument,
     #[error("the table is refused: {0}")]
     Table(#[from] TableError),
     #[error("no role named {0}")]
@@ -108,6 +113,15 @@ pub enum CliError {
     TooLarge { max: usize },
     #[error("the decoys could not be planted: {0}")]
     Plant(#[from] PlantError),
+    #[error("a policy file could not be written: {0}")]
+    Install(#[source] std::io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("the output directory is refused: {0}")]
+    OutputDirectory(#[source] core_config::trusted_dir::TrustedDirError),
+    #[error("{count} honeytokens were refused")]
+    Refused { count: usize },
+    #[error("usage: ostyr-fim render <roles.yaml> <role> <out-dir> | plant <roles.yaml> <role> <planted.tsv>")]
+    Usage,
 }
 
 

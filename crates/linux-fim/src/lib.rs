@@ -4,6 +4,8 @@ pub mod classify;
 pub mod cli;
 pub mod content;
 pub mod error;
+#[cfg(target_os = "linux")]
+pub mod install;
 pub mod limits;
 pub mod model;
 #[cfg(target_os = "linux")]

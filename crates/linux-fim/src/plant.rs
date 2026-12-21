@@ -655,14 +655,21 @@ pub fn planted_text(identities: &[PlantedIdentity]) -> String {
 
 /// The text goes to a 0600 file of a random name in the held directory (`O_EXCL`), is synced, then renamed over the output name.
 pub fn stage_text(ops: &PlantOps, parent: &OwnedFd, name: &str, text: &str) -> Result<(), PlantError> {
+    stage_with_mode(ops, parent, name, text, FILE_MODE)
+}
+
+
+/// `stage_text` with the final permission bits of the file set on the handle (the umask never narrows them).
+pub fn stage_with_mode(ops: &PlantOps, parent: &OwnedFd, name: &str, text: &str, mode: RawMode) -> Result<(), PlantError> {
     let mut suffix = [u8::MIN; TEMPORARY_RANDOM_BYTES];
     (ops.fill_random)(&mut suffix).map_err(PlantError::Io).and_then(|()| {
         let staged = format!(".{name}.{}.tmp", suffix.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         openat(parent, staged.as_str(), CREATE_FLAGS, Mode::from_raw_mode(FILE_MODE))
             .map_err(PlantError::from)
             .and_then(|handle| {
-                write_and_sync(&handle, text)
-                    .map_err(PlantError::Io)
+                fchmod(&handle, Mode::from_raw_mode(mode))
+                    .map_err(PlantError::from)
+                    .and_then(|()| write_and_sync(&handle, text).map_err(PlantError::Io))
                     .and_then(|()| renameat(parent, staged.as_str(), parent, name).map_err(PlantError::from))
                     .or_else(|failure| first_cause(failure, remove_partial(parent, staged.as_str(), &handle)))
             })

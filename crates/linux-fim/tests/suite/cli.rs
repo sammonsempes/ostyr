@@ -1,8 +1,11 @@
 use crate::support::{DEFAULT_TABLE, FIXTURES, SMALL_CAP};
 use crate::types::TestResult;
+#[cfg(target_os = "linux")]
+use core_config::trusted_file::TrustedFileError;
 use linux_fim::cli::{classify_command, parse_planted, render_command, CaptureFiles};
-use linux_fim::error::{CliError, PolicyError, TableError};
+use linux_fim::error::{CliError, PolicyError};
 use linux_fim::limits::{default_limits, MAX_CAPTURE_BYTES};
+#[cfg(target_os = "linux")]
 use linux_fim::model::Limits;
 use std::fs;
 use std::io::{self, Write};
@@ -33,15 +36,17 @@ fn the_server_policy_is_written_to_the_output() -> TestResult {
 }
 
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_missing_table_is_an_io_error() -> TestResult {
     let dir = tempdir()?;
     let result = render_command(&dir.path().join("none.yaml"), "server", &default_limits(), &mut Vec::new());
-    assert!(matches!(result, Err(CliError::Io(_))));
+    assert!(matches!(result, Err(CliError::TableFile(TrustedFileError::Io(_)))));
     Ok(())
 }
 
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_table_over_the_cap_is_refused_after_a_bounded_read() -> TestResult {
     let limits = Limits {
@@ -49,7 +54,7 @@ fn a_table_over_the_cap_is_refused_after_a_bounded_read() -> TestResult {
         ..default_limits()
     };
     let result = render_command(Path::new(DEFAULT_TABLE), "server", &limits, &mut Vec::new());
-    assert!(matches!(result, Err(CliError::Table(TableError::TooLarge { bytes, .. })) if bytes == SMALL_CAP + 1));
+    assert!(matches!(result, Err(CliError::TableFile(TrustedFileError::TooLarge))));
     Ok(())
 }
 
@@ -88,13 +93,14 @@ fn the_failing_writer_flushes() -> TestResult {
 }
 
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_table_that_is_not_text_is_an_io_error() -> TestResult {
     let dir = tempdir()?;
     let table = dir.path().join("roles.yaml");
     fs::write(&table, b"\xff\xfe")?;
     let result = render_command(&table, "server", &default_limits(), &mut Vec::new());
-    assert!(matches!(result, Err(CliError::Io(_))));
+    assert!(matches!(result, Err(CliError::TableFile(TrustedFileError::NotUtf8 { valid_up_to: 0 }))));
     Ok(())
 }
 
