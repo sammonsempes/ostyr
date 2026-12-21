@@ -10,6 +10,9 @@ mod correlation;
 mod dedupe;
 #[path = "stream/entity.rs"]
 mod entity;
+#[cfg(unix)]
+#[path = "stream/exceptions.rs"]
+mod exceptions;
 #[path = "stream/level.rs"]
 mod level;
 #[cfg(unix)]

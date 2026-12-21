@@ -56,6 +56,8 @@ pub struct State {
     pub watermark_ms: Option<i64>,
     pub counters: Counters,
     pub rules: BTreeMap<String, RuleState>,
+    #[serde(default)]
+    pub suppressed: BTreeMap<String, u64>,
 }
 
 

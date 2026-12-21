@@ -2,6 +2,7 @@ use crate::base::{compile_base, BaseRule, UNTITLED};
 use crate::correlation::{check_keys, invalid, parse_kind, parse_timespan, CorrelationRule, RawDocument};
 use crate::dedupe::parse_dedupe;
 use crate::error::{schema_error, CorrelationError};
+use crate::exceptions::Exceptions;
 use crate::level::{check_title, highest, parse_level};
 use crate::pack::shown_id;
 use crate::types::RuleTexts;
@@ -24,6 +25,7 @@ pub struct RuleSet {
     pub bases: Vec<BaseRule>,
     pub correlations: Vec<CorrelationRule>,
     pub evidence: BTreeMap<String, String>,
+    pub exceptions: Exceptions,
 }
 
 
@@ -201,5 +203,6 @@ pub fn parse_ruleset(texts: &RuleTexts, mapping: &FieldMapping) -> Result<RuleSe
         bases,
         correlations,
         evidence: BTreeMap::new(),
+        exceptions: Exceptions::default(),
     })
 }

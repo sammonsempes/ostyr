@@ -10,6 +10,7 @@ pub mod correlation;
 pub mod dedupe;
 pub mod engine;
 pub mod error;
+pub mod exceptions;
 pub mod field;
 pub mod level;
 pub mod pack;

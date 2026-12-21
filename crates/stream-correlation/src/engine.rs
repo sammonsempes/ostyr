@@ -1,5 +1,6 @@
 use crate::base::base_matches;
 use crate::correlation::{CorrelationRule, Kind};
+use crate::exceptions::suppress;
 use crate::field::{entity_text, event_time_ms, field_texts, group_key, HOST_FIELD, USER_FIELD, VALUE_SEPARATOR};
 use crate::ruleset::RuleSet;
 use crate::window::{observe, Alert, Counters, Hit, RuleState, State, LATENESS_MS};
@@ -38,6 +39,9 @@ pub fn sync_state(state: &mut State, rules: &RuleSet) {
             .iter()
             .any(|rule| rule.id == *id && rule.fingerprint == kept.fingerprint)
     });
+    state
+        .suppressed
+        .retain(|key, _| rules.exceptions.entries.iter().any(|exception| exception.digest == *key));
     rules.correlations.iter().for_each(|rule| {
         state.rules.entry(rule.id.clone()).or_insert_with(|| RuleState {
             fingerprint: rule.fingerprint.clone(),
@@ -129,7 +133,8 @@ pub fn step(state: &mut State, rules: &RuleSet, event_id: &str, event: &Value) -
             Vec::new()
         }
         Ok(timestamp_ms) => {
-            let matched: Vec<bool> = rules.bases.iter().map(|base| base_matches(base, event)).collect();
+            let mut matched: Vec<bool> = rules.bases.iter().map(|base| base_matches(base, event)).collect();
+            suppress(&mut matched, &rules.exceptions, event, &mut state.suppressed);
             let observation = Observation {
                 event,
                 event_id,
