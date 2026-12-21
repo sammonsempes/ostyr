@@ -36,6 +36,7 @@ mod journal_scan;
 #[cfg(target_os = "linux")]
 mod kill;
 mod metrics;
+mod network;
 mod nft;
 mod osquery;
 mod package_stream;

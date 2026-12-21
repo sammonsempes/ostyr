@@ -1,4 +1,4 @@
-use crate::types::{JournalRunFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use crate::types::{ExistsFn, JournalRunFn, ListFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
 use agent_command::model::KeyClass;
@@ -913,6 +913,8 @@ pub struct MetricsEnv {
     pub line_limit: usize,
     pub read: ReadFn,
     pub stat: StatFn,
+    pub exists: ExistsFn,
+    pub list: ListFn,
     pub spawn: SpawnFn,
 }
 
@@ -1283,6 +1285,29 @@ pub struct HostSample {
     pub boot_id: Option<String>,
     pub uptime_seconds: Option<f64>,
     pub survey: MountSurvey,
+    pub network: InterfaceSurvey,
+}
+
+
+/// The `operstate` of an interface as the gauges read it: `lowerlayerdown` is down; `unknown`, `dormant` and the rest are neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Up,
+    Down,
+    Other,
+}
+
+
+/// The physical interfaces of one sample; a key is `None` when it could not be read whole, and every key is `None` over a cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceSurvey {
+    pub up: Option<u64>,
+    pub down: Option<u64>,
+    pub receive_bytes: Option<u64>,
+    pub transmit_bytes: Option<u64>,
+    pub refused: u64,
+    pub unread: u64,
+    pub over_cap: bool,
 }
 
 

@@ -15,7 +15,7 @@ use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, s
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
 use crate::file_events::own_process;
-use crate::hostmetrics::{read_identity, statvfs_path};
+use crate::hostmetrics::{list_names, path_exists, read_identity, statvfs_path};
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
 use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
 use crate::metrics::run_metrics;
@@ -650,6 +650,8 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         read: read_bounded,
         stat: statvfs_path,
+        exists: path_exists,
+        list: list_names,
         spawn,
     };
     let metrics = Box::pin(async {

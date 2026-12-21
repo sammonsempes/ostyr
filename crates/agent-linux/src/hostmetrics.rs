@@ -1,7 +1,9 @@
 use crate::capabilities::{read_text, MAX_SMALL_BYTES};
-use crate::model::{CpuTimes, HostIdentity, HostSample, LoadAverage, MountStat, MountSurvey};
-use crate::types::{ReadFn, StatFn};
+use crate::model::{CpuTimes, HostIdentity, HostSample, InterfaceSurvey, LinkState, LoadAverage, MountStat, MountSurvey};
+use crate::types::{ExistsFn, ListFn, ReadFn, StatFn};
+use std::ffi::OsString;
 use std::fmt::Display;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -10,6 +12,32 @@ pub const MAX_PROC_BYTES: u64 = 1_048_576;
 
 
 pub const MAX_MOUNTS: usize = 64;
+
+
+/// Directory entries of `sys/class/net` looked at: a docker host holds one `veth` per container.
+pub const MAX_NET_ENTRIES: usize = 4096;
+
+
+/// Physical interfaces (those with a `device` entry) summed; more makes every network key absent.
+pub const MAX_INTERFACES: usize = 64;
+
+
+pub const NET_DIR: &str = "sys/class/net";
+
+
+pub const NET_DEV_FILE: &str = "proc/net/dev";
+
+
+/// IFNAMSIZ is 16 including the NUL.
+pub const MAX_INTERFACE_NAME_BYTES: usize = 15;
+
+
+/// 0-based index of `rx_bytes` among the whitespace separated fields after the colon of a `proc/net/dev` line.
+pub const RX_BYTES_INDEX: usize = 0;
+
+
+/// 0-based index of `tx_bytes` among the same fields.
+pub const TX_BYTES_INDEX: usize = 8;
 
 
 pub const STAT_FILE: &str = "proc/stat";
@@ -161,6 +189,7 @@ pub fn read_sample(root: &Path, read: ReadFn, survey: &MountSurvey) -> HostSampl
         boot_id: boot_id.as_deref().and_then(parse_boot_id),
         uptime_seconds: uptime.as_deref().and_then(parse_uptime),
         survey: survey.clone(),
+        network: InterfaceSurvey::default(),
     }
 }
 
@@ -270,5 +299,120 @@ pub fn read_identity(root: &Path, read: ReadFn) -> HostIdentity {
         os_id,
         os_name,
         os_version,
+    }
+}
+
+
+/// The real call, for production: whether a path exists, a final symlink not followed; any error but a missing path is returned.
+pub fn path_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+
+/// The real call, for production: at most `limit` entry names of a directory.
+pub fn list_names(path: &Path, limit: usize) -> std::io::Result<Vec<OsString>> {
+    std::fs::read_dir(path)?
+        .take(limit)
+        .map(|entry| entry.map(|found| found.file_name()))
+        .collect()
+}
+
+
+/// An interface name the kernel can hold and that cannot build a path out of its directory: 1 to 15 of `[A-Za-z0-9._@-]`, an alphanumeric first.
+pub fn valid_interface_name(name: &OsString) -> Option<&str> {
+    name.to_str().filter(|text| {
+        text.len() <= MAX_INTERFACE_NAME_BYTES
+            && text.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'@' | b'-'))
+    })
+}
+
+
+pub fn link_state(text: &str) -> LinkState {
+    match text.trim() {
+        "up" => LinkState::Up,
+        "down" | "lowerlayerdown" => LinkState::Down,
+        _ => LinkState::Other,
+    }
+}
+
+
+/// The `rx_bytes` and `tx_bytes` of the interface named `name` in `proc/net/dev` text; the name is the trimmed text before the first colon.
+pub fn net_dev_bytes(text: &str, name: &str) -> Option<(u64, u64)> {
+    let rest = text.lines().find_map(|line| {
+        line.split_once(':')
+            .filter(|(found, _)| found.trim() == name)
+            .map(|(_, counters)| counters)
+    })?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let received = fields.get(RX_BYTES_INDEX).copied().and_then(parse_number::<u64>)?;
+    let transmitted = fields.get(TX_BYTES_INDEX).copied().and_then(parse_number::<u64>)?;
+    Some((received, transmitted))
+}
+
+
+/// The interface survey under `root`: physical interfaces (a `device` entry) counted by `operstate`, their bytes summed from one read of `proc/net/dev`; every key is absent over a cap or when `proc/net/dev` is unusable, a sum that overflows is absent.
+pub fn read_interfaces(root: &Path, read: ReadFn, exists: ExistsFn, list: ListFn) -> InterfaceSurvey {
+    let directory = root.join(NET_DIR);
+    let names = list(&directory, MAX_NET_ENTRIES + 1).unwrap_or_else(|error| {
+        tracing::warn!(%error, "network interface directory unreadable");
+        Vec::new()
+    });
+    let valid: Vec<&str> = names.iter().filter_map(valid_interface_name).collect();
+    let refused = (names.len() - valid.len()) as u64;
+    let probes: Vec<(&str, std::io::Result<bool>)> = valid.iter().map(|name| (*name, exists(&directory.join(name).join("device")))).collect();
+    let unprobed = probes.iter().filter(|(_, probe)| probe.is_err()).count() as u64;
+    let physical: Vec<&str> = probes
+        .iter()
+        .filter(|(_, probe)| matches!(probe, Ok(true)))
+        .map(|(name, _)| *name)
+        .collect();
+    let over_cap = names.len() > MAX_NET_ENTRIES || physical.len() > MAX_INTERFACES;
+    let net_dev = read_text(root, NET_DEV_FILE, read, MAX_PROC_BYTES).filter(|_| !over_cap && !physical.is_empty());
+    let result = net_dev
+        .as_deref()
+        .map_or_else(InterfaceSurvey::default, |text| sum_interfaces(root, read, text, &physical));
+    let unread = result.unread + unprobed;
+    let entries = names.len();
+    let physical_count = physical.len();
+    if over_cap {
+        tracing::warn!(entries, physical_count, "network interface cap exceeded, no network keys");
+    }
+    if refused + unread > 0 {
+        tracing::warn!(refused, unread, "network interfaces refused or unread");
+    }
+    InterfaceSurvey {
+        refused,
+        unread,
+        over_cap,
+        ..result
+    }
+}
+
+
+/// Gauges and byte sums of the named physical interfaces; an interface absent from `net_dev` or with an unparsable counter adds nothing and is counted in `unread`.
+pub fn sum_interfaces(root: &Path, read: ReadFn, net_dev: &str, physical: &[&str]) -> InterfaceSurvey {
+    let states: Vec<LinkState> = physical
+        .iter()
+        .map(|name| read_text(root, &format!("{NET_DIR}/{name}/operstate"), read, MAX_SMALL_BYTES).map_or(LinkState::Other, |text| link_state(&text)))
+        .collect();
+    let counters: Vec<Option<(u64, u64)>> = physical.iter().map(|name| net_dev_bytes(net_dev, name)).collect();
+    let readings: Vec<(u64, u64)> = counters.iter().flatten().copied().collect();
+    let received = readings.iter().try_fold(u64::MIN, |sum, (bytes, _)| sum.checked_add(*bytes));
+    let transmitted = readings.iter().try_fold(u64::MIN, |sum, (_, bytes)| sum.checked_add(*bytes));
+    let counted = |wanted: LinkState| states.iter().filter(|state| **state == wanted).count() as u64;
+    InterfaceSurvey {
+        up: Some(counted(LinkState::Up)),
+        down: Some(counted(LinkState::Down)),
+        receive_bytes: received,
+        transmit_bytes: transmitted,
+        unread: (counters.len() - readings.len()) as u64,
+        ..InterfaceSurvey::default()
     }
 }
