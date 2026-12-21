@@ -293,3 +293,25 @@ fn five_distinct_key_fields_in_group_by_are_refused_by_the_cap() -> TestResult {
     assert!(text.contains("between 1 and"), "{text}");
     Ok(())
 }
+
+
+fn host_value(offset: i64, id: &str, host: Value) -> Value {
+    let mut event = failed_login(offset, id, "placeholder");
+    if let Some(object) = event.get_mut("host") {
+        object["name"] = host;
+    }
+    event
+}
+
+
+#[test]
+fn array_texts_join_with_a_comma_and_never_with_nothing() -> TestResult {
+    let text = rule("[host.name]", DEDUPE_BLOCK);
+    let engine = engine_for(&[LOGIN, &text])?;
+    let array = digest_of(&single_alert(feed(&engine, &host_value(1, "a", json!(["a", "b"]))))?.dedupe)?;
+    let comma = digest_of(&single_alert(feed(&engine, &host_value(SEC_2, "b", json!("a,b"))))?.dedupe)?;
+    let glued = digest_of(&single_alert(feed(&engine, &host_value(SEC_3, "c", json!("ab"))))?.dedupe)?;
+    assert_eq!(array, comma);
+    assert_ne!(array, glued);
+    Ok(())
+}
