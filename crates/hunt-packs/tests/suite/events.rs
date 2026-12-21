@@ -1079,6 +1079,8 @@ fn an_ip_is_one_canonical_text_decoded_once() -> TestResult {
         "1.2.3.4%22%3E%3Cb%3E",
         "%253A%253A1",
         "%2F",
+        "2001%2Fdb8%3A%3A1",
+        "2001%3Bdb8%3A%3A1",
         "1.2.3.4+",
         "1.2.3.4 ",
         "",
