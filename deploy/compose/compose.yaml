@@ -30,6 +30,8 @@ services:
       - ssl_key_file=/run/pgtls/server.key
       - -c
       - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - max_connections=200
     secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca, zitadel_db_password]
     sysctls:
       - net.ipv4.ip_forward=0

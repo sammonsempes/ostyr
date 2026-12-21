@@ -1628,6 +1628,64 @@ zitadel_postgres_role_is_least_privilege() {
         && grep -qx '    MaxOpenConns: 10' "$CH_INIT_FILE" && grep -qx '    MaxIdleConns: 5' "$CH_INIT_FILE"
 }
 
+postgres_connection_clients() {
+    local service names
+    names="$(awk '/^services:/ {inside = 1; next} /^[^ ]/ {inside = 0} inside && /^  [a-z]+:$/ {gsub(/[ :]/, ""); print}' "$COMPOSE_FILE")"
+    for service in $names; do
+        if [[ "$service" != postgres ]] && named_service "$service" | grep -qE '_pg_password|pg_service_password|zitadel_pg|passkey_pg|zitadel_db'; then
+            printf '%s\n' "$service"
+        fi
+    done
+}
+
+postgres_connections_are_sized() {
+    local permits="${STATIC_TEST_PERMITS_FILE:-$COMPOSE_DIR/../../crates/platform/src/permits.rs}"
+    local role_script="${STATIC_TEST_PG_INIT_FILE:-$CONFIG_DIR/pg-init-service-role.sh}"
+    local platform_budget zitadel_budget clients table_names sum largest pinned
+    local -r reserved=3
+    local table='passkeyenrol 26 crates/passkey-enrol/src/limits.rs:128 ENROL_DB_PERMITS 8, limits.rs:143 ENROL_FINISH_MAX 16, drift.rs:256 and serve.rs:224 one each
+playbooks 2 crates/response-playbooks/src/serve.rs:161,169,216 one connection per step, steps in sequence, one spare for a reconnect
+metrics 2 crates/metrics-ingest/src/agent_writer.rs:286,291 one held connection and its replacement opened before the old one drops
+metricalerts 2 crates/metric-alerts/src/serve.rs:170,228 one per step, one spare
+detection 3 crates/detection/src/pg.rs:215 the alert store, the retro thread holds a second store (the detection crate notes, T932B3), one spare
+certs 2 crates/cert-inventory/src/serve.rs:508,907 one per step, one spare
+grc 2 crates/grc/src/serve.rs:333 and round.rs:411 one per step, one spare
+attackpaths 2 crates/attack-paths/src/serve.rs:354,653 one per step, one spare
+hunt 2 crates/hunt-packs/src/serve.rs:322 the migration, reconnect.rs:70 the kept client
+oncall 2 crates/oncall/src/serve.rs:424,590 one session, one spare
+synthetic 2 crates/synthetic-checks/src/serve.rs:518,935 one session, one spare
+statuspage 2 crates/status-page/src/service.rs:34 one read per publisher tick, one spare
+sla 2 crates/sla-report/src/session.rs:51 one session, one spare
+vuln 2 crates/vuln-match/src/serve.rs:219,292 one per step, one spare
+zitadelschema 1 the postgres admin user, one connection
+zitadelsetup 0 runs as the zitadel role, inside its connection limit'
+    platform_budget="$(sed -n 's/^pub const PLATFORM_PG_BUDGET: usize = \([0-9]*\);$/\1/p' "$permits")"
+    zitadel_budget="$(sed -n 's/.*CONNECTION LIMIT \([0-9]*\) PASSWORD.*/\1/p' "$role_script")"
+    if ! [[ "$platform_budget" =~ ^[0-9]+$ && "$zitadel_budget" =~ ^[0-9]+$ ]]; then
+        echo "postgres sizing: PLATFORM_PG_BUDGET or the zitadel role limit not found" >&2
+        return 1
+    fi
+    table="platform $platform_budget crates/platform/src/permits.rs PLATFORM_PG_BUDGET"$'\n'"zitadel $zitadel_budget pg-init-service-role.sh CONNECTION LIMIT"$'\n'"$table"
+    clients="$(postgres_connection_clients | sort)"
+    table_names="$(awk '{print $1}' <<<"$table" | sort)"
+    if [[ "$clients" != "$table_names" ]]; then
+        echo "postgres sizing: clients of compose.yaml differ from the table: $(diff <(printf '%s\n' "$clients") <(printf '%s\n' "$table_names") | tr '\n' ' ')" >&2
+        return 1
+    fi
+    pinned="$(named_service postgres | grep -cxF '      - max_connections=200' || true)"
+    if [[ "$pinned" -ne 1 ]]; then
+        echo "postgres sizing: the command list must hold max_connections=200 exactly once" >&2
+        return 1
+    fi
+    sum="$(awk '{total += $2} END {print total}' <<<"$table")"
+    largest="$(sort -k2,2nr <<<"$table" | head -n 1)"
+    if (( sum + reserved > 200 )); then
+        echo "postgres max_connections 200 < sum $sum + reserved $reserved (largest: $(awk '{print $1 " " $2}' <<<"$largest"))" >&2
+        return 1
+    fi
+    printf 'postgres sizing: sum %s + reserved %s <= 200\n%s\n' "$sum" "$reserved" "$(awk '{print "  " $1 " " $2}' <<<"$table")" >&2
+}
+
 natsinit_script_is_pinned() {
     local script="${STATIC_TEST_NATS_INIT_FILE:-$CONFIG_DIR/nats-init.sh}"
     grep -qxF 'readonly PASSWORD_FILE=/run/secrets/nats_init_password' "$script" && grep -qxF 'export NATS_PASSWORD' "$script" \
@@ -3698,6 +3756,7 @@ expect "the CrowdSec image holds the Caddy acquisition for the WAF log path and 
 expect "the CrowdSec uid 61182 joins the 60706 to 61183 range for crowdsec and crowdsecinit only and is the only uid of the image" crowdsec_uid_pinned
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
+expect "PostgreSQL max_connections is 200, once, above the sum of every client budget (the table names every client of compose.yaml, the platform and zitadel rows are read from their files)" postgres_connections_are_sized
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1
 expect "the platform does not log in as the superuser" absent grep -e 'user: postgres' -e 'pg_password' "$COMPOSE_DIR/config/pg.yaml"
 expect "no image is named by a tag alone in the README" absent grep -E 'busybox( |$)' "$COMPOSE_DIR/README.md"
