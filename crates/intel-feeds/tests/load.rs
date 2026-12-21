@@ -288,6 +288,7 @@ fn a_spent_deadline_sends_nothing() -> TestResult {
     assert_eq!(outcome.rows_per_batch, Vec::<usize>::new());
     assert_eq!(outcome.failure.map(|failure| failure.class), Some(InsertClass::Timeout));
     assert_eq!(joined(server)?.len(), SCHEMA_REQUESTS);
+    assert!(untouched(&rig.listener)?);
     Ok(())
 }
 

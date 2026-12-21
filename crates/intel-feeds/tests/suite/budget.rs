@@ -7,8 +7,8 @@ use core_config::load::load_file;
 use intel_feeds::budget::Stored;
 use intel_feeds::config::{ClickhouseConfig, FeedConfig, FeedFormat, FeedsFile};
 use intel_feeds::error::{FeedError, TaxiiError};
-use intel_feeds::formats::parse_feed;
-use intel_feeds::limits::{MAX_FEED_IOCS, MAX_ROUND_IOCS};
+use intel_feeds::formats::{feed_ioc_cap, parse_feed};
+use intel_feeds::limits::{ABUSECH_FEED_IOCS, MAX_FEED_IOCS, MAX_ROUND_IOCS};
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::{Collector, FeedSummary, Ioc, IocType, Merged, Source, Tags, Tlp};
 use intel_feeds::round::{cursor_key, run_round, RoundHooks};
@@ -94,15 +94,19 @@ fn a_file_feed_over_the_ioc_cap_fails_whole_and_one_at_the_cap_loads() -> TestRe
     let refused = parse_text(&crowdsec, &lines(MAX_FEED_IOCS + 1))
         .err()
         .ok_or("the feed over the cap loaded")?;
-    assert!(matches!(refused, FeedError::TooManyIocs));
+    assert!(matches!(refused, FeedError::TooManyIocs(MAX_FEED_IOCS)));
     assert!(refused.to_string().starts_with("too_many_iocs"));
+    assert!(refused.to_string().contains(&MAX_FEED_IOCS.to_string()));
     let mut json = feed("list", FeedFormat::Json);
     json.mapping.value = Some("ioc".to_owned());
     let items = (0..=MAX_FEED_IOCS)
         .map(|number| format!("{{\"ioc\":\"{}\"}}", address(number)))
         .collect::<Vec<_>>()
         .join(",");
-    assert!(matches!(parse_text(&json, &format!("[{items}]")), Err(FeedError::TooManyIocs)));
+    assert!(matches!(
+        parse_text(&json, &format!("[{items}]")),
+        Err(FeedError::TooManyIocs(MAX_FEED_IOCS))
+    ));
     Ok(())
 }
 
@@ -219,7 +223,73 @@ fn the_count_stops_the_read_before_the_rest_of_the_file_is_parsed() -> TestResul
     };
     let mut reader = BufReader::with_capacity(BUFFER_BYTES, counting);
     let refused = parse_feed(&feed("crowdsec", FeedFormat::Crowdsec), &mut reader, now());
-    assert!(matches!(refused, Err(FeedError::TooManyIocs)));
+    assert!(matches!(refused, Err(FeedError::TooManyIocs(_))));
     assert!(consumed.get() < total);
+    Ok(())
+}
+
+
+fn urlhaus_rows(count: usize) -> String {
+    (0..count)
+        .map(|number| {
+            format!(
+                "\"{number}\",\"2026-11-01 08:00:00\",\"http://h{number}.example/p\",\"online\",\"None\",\"malware_download\",\"t\",\"l\",\"r\"\n"
+            )
+        })
+        .collect()
+}
+
+
+#[test]
+fn the_urlhaus_layout_accepts_the_abusech_cap_and_refuses_one_more() -> TestResult {
+    let urlhaus = feed("urlhaus", FeedFormat::AbuseChUrlhaus);
+    assert_eq!(parse_text(&urlhaus, &urlhaus_rows(ABUSECH_FEED_IOCS))?.iocs.len(), ABUSECH_FEED_IOCS);
+    let refused = parse_text(&urlhaus, &urlhaus_rows(ABUSECH_FEED_IOCS + 1))
+        .err()
+        .ok_or("the feed over the cap loaded")?;
+    assert!(matches!(refused, FeedError::TooManyIocs(ABUSECH_FEED_IOCS)));
+    assert!(refused.to_string().contains("249999"));
+    Ok(())
+}
+
+
+#[test]
+fn the_other_formats_keep_the_default_cap() -> TestResult {
+    let formats = [
+        FeedFormat::Stix,
+        FeedFormat::AbuseChFeodo,
+        FeedFormat::Crowdsec,
+        FeedFormat::Csv,
+        FeedFormat::Json,
+        FeedFormat::Misp,
+        FeedFormat::OtxPulses,
+        FeedFormat::Taxii21,
+    ];
+    assert!(formats.iter().all(|format| feed_ioc_cap(*format) == MAX_FEED_IOCS));
+    assert_eq!(feed_ioc_cap(FeedFormat::AbuseChThreatfox), ABUSECH_FEED_IOCS);
+    assert_eq!(feed_ioc_cap(FeedFormat::AbuseChUrlhaus), ABUSECH_FEED_IOCS);
+    let mut csv = feed("generic", FeedFormat::Csv);
+    csv.mapping.value = Some("ioc".to_owned());
+    let text = |count: usize| format!("ioc\n{}", lines(count));
+    assert_eq!(parse_text(&csv, &text(MAX_FEED_IOCS))?.iocs.len(), MAX_FEED_IOCS);
+    let refused = parse_text(&csv, &text(MAX_FEED_IOCS + 1)).err().ok_or("the csv over the cap loaded")?;
+    assert!(matches!(refused, FeedError::TooManyIocs(MAX_FEED_IOCS)));
+    Ok(())
+}
+
+
+#[test]
+fn a_feed_at_the_abusech_cap_leaves_a_second_feed_out_by_the_round_cap() -> TestResult {
+    let mut merged = Merged::default();
+    let first = merge_collected(collector("a", 0..ABUSECH_FEED_IOCS), now(), &mut merged, &Stored::default());
+    assert_eq!(first.failed, None);
+    let second = merge_collected(
+        collector("b", ABUSECH_FEED_IOCS..ABUSECH_FEED_IOCS + TWO),
+        now(),
+        &mut merged,
+        &Stored::default(),
+    );
+    assert!(second.failed.is_some_and(|reason| reason.starts_with("round_ioc_cap")));
+    assert_eq!(merged.index.len(), ABUSECH_FEED_IOCS);
     Ok(())
 }
