@@ -61,6 +61,9 @@ pub const UNIT_PROCESSES: &str = "{process}";
 pub const UNIT_MOUNTS: &str = "{mount}";
 
 
+pub const UNIT_INTERFACES: &str = "{interface}";
+
+
 pub const CPU_UTILIZATION: Spec = Spec {
     name: "system.cpu.utilization",
     unit: UNIT_RATIO,
@@ -187,6 +190,42 @@ pub const METRICS_FAILED: Spec = Spec {
 };
 
 
+pub const NETWORK_INTERFACES_UP: Spec = Spec {
+    name: "system.network.interfaces_up",
+    unit: UNIT_INTERFACES,
+    kind: MetricKind::Gauge,
+    monotonic: false,
+    ratio: false,
+};
+
+
+pub const NETWORK_INTERFACES_DOWN: Spec = Spec {
+    name: "system.network.interfaces_down",
+    unit: UNIT_INTERFACES,
+    kind: MetricKind::Gauge,
+    monotonic: false,
+    ratio: false,
+};
+
+
+pub const NETWORK_RECEIVE_BYTES: Spec = Spec {
+    name: "system.network.receive_bytes",
+    unit: UNIT_BYTES,
+    kind: MetricKind::Counter,
+    monotonic: true,
+    ratio: false,
+};
+
+
+pub const NETWORK_TRANSMIT_BYTES: Spec = Spec {
+    name: "system.network.transmit_bytes",
+    unit: UNIT_BYTES,
+    kind: MetricKind::Counter,
+    monotonic: true,
+    ratio: false,
+};
+
+
 pub const KNOWN_METRICS: &[&str] = &[
     CPU_UTILIZATION.name,
     MEMORY_LIMIT.name,
@@ -200,6 +239,10 @@ pub const KNOWN_METRICS: &[&str] = &[
     UPTIME.name,
     FILESYSTEM_LIMIT.name,
     FILESYSTEM_FREE.name,
+    NETWORK_INTERFACES_UP.name,
+    NETWORK_INTERFACES_DOWN.name,
+    NETWORK_RECEIVE_BYTES.name,
+    NETWORK_TRANSMIT_BYTES.name,
 ];
 
 
@@ -241,6 +284,14 @@ pub struct MetricsPart {
     pub filesystem_limit: RawField,
     #[serde(rename = "system.filesystem.free", default, deserialize_with = "present")]
     pub filesystem_free: RawField,
+    #[serde(rename = "system.network.interfaces_up", default, deserialize_with = "present")]
+    pub network_interfaces_up: RawField,
+    #[serde(rename = "system.network.interfaces_down", default, deserialize_with = "present")]
+    pub network_interfaces_down: RawField,
+    #[serde(rename = "system.network.receive_bytes", default, deserialize_with = "present")]
+    pub network_receive_bytes: RawField,
+    #[serde(rename = "system.network.transmit_bytes", default, deserialize_with = "present")]
+    pub network_transmit_bytes: RawField,
 }
 
 
@@ -427,6 +478,10 @@ pub fn emit(event: &HostEvent, stamp: &Stamp, limits: &Limits, state: &mut Cardi
         (&LOAD_15M, &metrics.load_15m),
         (&OOM_KILLS, &metrics.oom_kills),
         (&UPTIME, &metrics.uptime),
+        (&NETWORK_INTERFACES_UP, &metrics.network_interfaces_up),
+        (&NETWORK_INTERFACES_DOWN, &metrics.network_interfaces_down),
+        (&NETWORK_RECEIVE_BYTES, &metrics.network_receive_bytes),
+        (&NETWORK_TRANSMIT_BYTES, &metrics.network_transmit_bytes),
         (&METRICS_OMITTED, &event.metrics_omitted),
         (&METRICS_FAILED, &event.metrics_failed),
     ]
