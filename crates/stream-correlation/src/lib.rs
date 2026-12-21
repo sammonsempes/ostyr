@@ -7,6 +7,7 @@ pub mod cli;
 pub mod condition;
 pub mod corpus;
 pub mod correlation;
+pub mod dedupe;
 pub mod engine;
 pub mod error;
 pub mod field;

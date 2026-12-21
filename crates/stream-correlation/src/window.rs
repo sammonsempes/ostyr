@@ -1,4 +1,5 @@
 use crate::correlation::{Comparison, CorrelationRule, Kind, Threshold};
+use crate::dedupe::dedupe_spec;
 use crate::field::{GROUP_SEPARATOR, HOST_FIELD, USER_FIELD};
 use crate::level::Level;
 use crate::types::{GroupMap, HitPick};
@@ -59,6 +60,13 @@ pub struct State {
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupeSpec {
+    pub key: String,
+    pub window_ms: i64,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub rule_id: String,
     pub rule_title: String,
@@ -67,6 +75,8 @@ pub struct Alert {
     pub first_ms: i64,
     pub last_ms: i64,
     pub event_ids: Vec<String>,
+    #[serde(default)]
+    pub dedupe: Option<DedupeSpec>,
 }
 
 
@@ -155,6 +165,7 @@ pub fn entity_group(rule: &CorrelationRule, hits: &[Hit]) -> BTreeMap<String, St
 pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit]) -> Alert {
     let mut group: BTreeMap<String, String> = entity_group(rule, hits);
     group.extend(rule.group_by.iter().cloned().zip(key.split(GROUP_SEPARATOR).map(str::to_string)));
+    let dedupe = rule.dedupe.as_ref().map(|dedupe| dedupe_spec(dedupe, &group));
     Alert {
         rule_id: rule.id.clone(),
         rule_title: rule.title.clone(),
@@ -163,6 +174,7 @@ pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit]) -> Alert {
         first_ms: hits.first().map_or(0, |hit| hit.timestamp_ms),
         last_ms: hits.last().map_or(0, |hit| hit.timestamp_ms),
         event_ids: hits.iter().map(|hit| hit.event_id.clone()).collect(),
+        dedupe,
     }
 }
 

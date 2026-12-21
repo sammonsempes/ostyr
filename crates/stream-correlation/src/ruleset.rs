@@ -1,5 +1,6 @@
 use crate::base::{compile_base, BaseRule, UNTITLED};
 use crate::correlation::{check_keys, invalid, parse_kind, parse_timespan, CorrelationRule, RawDocument};
+use crate::dedupe::parse_dedupe;
 use crate::error::{schema_error, CorrelationError};
 use crate::level::{check_title, highest, parse_level};
 use crate::pack::shown_id;
@@ -139,6 +140,7 @@ fn compile_correlation(document: &Document, references: &BTreeMap<String, usize>
     check_keys(&title, &raw)?;
     let kind = parse_kind(&title, &raw.correlation)?;
     let timespan_ms = parse_timespan(&title, &raw.correlation.timespan)?;
+    let dedupe = parse_dedupe(&title, raw.correlation.dedupe.as_ref(), &raw.correlation.group_by)?;
     let rules = raw
         .correlation
         .rules
@@ -165,6 +167,7 @@ fn compile_correlation(document: &Document, references: &BTreeMap<String, usize>
         group_by: raw.correlation.group_by,
         timespan_ms,
         generate: raw.correlation.generate,
+        dedupe,
         source: document.text.clone(),
     })
 }
