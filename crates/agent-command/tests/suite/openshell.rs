@@ -364,6 +364,7 @@ fn every_action_name_maps_to_exactly_one_variant() -> TestResult {
             requester: "alice".to_owned(),
             max_seconds: 1,
         },
+        Action::AvScan { path: "/tmp".to_owned() },
     ];
     assert_eq!(actions.len(), ACTION_NAMES.len());
     ACTION_NAMES.iter().for_each(|name| {

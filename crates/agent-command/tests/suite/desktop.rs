@@ -267,7 +267,7 @@ fn open_desktop_is_sensitive_exclusive_and_named() -> TestResult {
     let action = valid();
     assert!(action_is_sensitive(&action));
     assert_eq!(action_name(&action), "open_desktop");
-    assert!(ACTION_NAMES.ends_with(&["open_desktop"]) && SENSITIVE_ACTION_NAMES.ends_with(&["open_desktop"]));
+    assert!(ACTION_NAMES.ends_with(&["open_desktop", "av_scan"]) && SENSITIVE_ACTION_NAMES.ends_with(&["open_desktop", "av_scan"]));
     assert!(EXCLUSIVE_ACTIONS.contains(&"open_desktop"));
     Ok(())
 }

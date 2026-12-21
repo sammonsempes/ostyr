@@ -430,16 +430,21 @@ async fn a_subscription_above_the_stream_bound_is_refused() -> TestResult {
 
 
 pub fn signed_envelope(sequence: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    signed_action_envelope(sequence, Action::Ping, KeyClass::Routine)
+}
+
+
+pub fn signed_action_envelope(sequence: u64, action: Action, key_class: KeyClass) -> Result<Vec<u8>, Box<dyn Error>> {
     let command = Command {
         key_id: KEY_ID.to_string(),
-        key_class: KeyClass::Routine,
+        key_class,
         agent_id: "agent-1".to_string(),
         tenant: "acme".to_string(),
         issued_at: NOW,
         expires_at: NOW + LIFETIME,
         sequence,
         nonce: [1; NONCE_LENGTH],
-        action: Action::Ping,
+        action,
     };
     let signer = memory_signer(SigningKey::from_bytes(&[KEY_SEED; SEED_LENGTH]));
     Ok(sign_command(&command, KEY_ID, signer.as_ref())?)
@@ -447,12 +452,17 @@ pub fn signed_envelope(sequence: u64) -> Result<Vec<u8>, Box<dyn Error>> {
 
 
 pub fn agent_verifier(dir: &std::path::Path) -> Result<agent_command::model::Verifier, Box<dyn Error>> {
+    agent_verifier_of_class(dir, "routine")
+}
+
+
+pub fn agent_verifier_of_class(dir: &std::path::Path, class: &str) -> Result<agent_command::model::Verifier, Box<dyn Error>> {
     let file = dir.join("keys.yaml");
     let public = HEXLOWER.encode(&SigningKey::from_bytes(&[KEY_SEED; SEED_LENGTH]).verifying_key().to_bytes());
     fs::write(
         &file,
         format!(
-            "keys:\n  - id: {KEY_ID}\n    class: routine\n    public_key: {public}\n    not_before: {}\n    not_after: {}\n",
+            "keys:\n  - id: {KEY_ID}\n    class: {class}\n    public_key: {public}\n    not_before: {}\n    not_after: {}\n",
             NOW - LIFETIME,
             NOW + KEY_LIFETIME
         ),
@@ -513,6 +523,30 @@ async fn the_agent_accepts_a_valid_command_and_refuses_a_forged_and_a_replayed_o
 
 pub fn record_executed(executed: &Mutex<Vec<u64>>, sequence: u64) {
     executed.lock().unwrap_or_else(PoisonError::into_inner).push(sequence);
+}
+
+
+#[tokio::test]
+async fn a_replayed_av_scan_reaches_its_executor_once() -> TestResult {
+    let scan = Action::AvScan { path: "/srv".to_owned() };
+    let valid = signed_action_envelope(1, scan, KeyClass::Sensitive)?;
+    let commands: CommandSource = envelope_source(vec![valid.clone(), valid]);
+    let state = make_state(patient_settings(), recording_sink(new_stored()), commands);
+    let session = session(Arc::clone(&state)).await?;
+    let dir = long_tempdir()?;
+    let verifier = agent_verifier_of_class(dir.path(), "sensitive")?;
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let run = bounded(run_commands(session.channel.clone(), &verifier, &|| NOW, &{
+        let sink = Arc::clone(&executed);
+        move |command| {
+            record_executed(&sink, command.sequence);
+            Ok(())
+        }
+    }))
+    .await??;
+    assert_eq!(*executed.lock().map_err(|_| "poisoned")?, vec![FIRST]);
+    assert_eq!((run.accepted, run.refused), (FIRST, FIRST));
+    finish_session(session).await
 }
 
 

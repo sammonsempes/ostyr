@@ -1,3 +1,4 @@
+mod av_scan;
 mod cli;
 mod common;
 mod desktop;
