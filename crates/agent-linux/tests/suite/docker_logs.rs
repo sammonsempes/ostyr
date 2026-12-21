@@ -11,7 +11,7 @@ use agent_linux::docker_logs::{
     DOCKER_LINE_BYTES, DOCKER_SPOOL_DIVISOR, MAX_DIR_ENTRIES, MAX_STATE_ENTRIES,
 };
 use agent_linux::error::SourceError;
-use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, SourceSettings};
+use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, DockerNames, SourceSettings};
 use agent_linux::settings::{add_docker_subscriber, invalid_docker_logs_settings, open_settings_engine};
 use agent_linux::suricata::{tick_lines, SURICATA_TICK_LINES as DOCKER_TICK_LINES};
 use agent_linux::types::{SharedDocker, SharedSource};
@@ -552,6 +552,7 @@ fn release_idle_keeps_growing_followers_and_frees_only_the_deficit() -> TestResu
                     follower,
                     dir,
                     idle_rounds: if index == 0 { 0 } else { DOCKER_IDLE_RELEASE_ROUNDS },
+                    names: DockerNames::default(),
                 },
             ))
         })
@@ -765,6 +766,7 @@ fn a_read_failure_ends_the_container_counted_and_keeps_the_follower() -> TestRes
         follower: ndr::follow::follower_on(Arc::new(File::open(rig.dir.path())?))?,
         dir: Arc::clone(&entry.dir),
         idle_rounds: 0,
+        names: DockerNames::default(),
     };
     let kept = DockerHeld {
         followers: BTreeMap::from([(id.clone(), broken)]),
@@ -924,6 +926,12 @@ fn ones() -> DockerCounts {
         rotated_unread_bytes: 1,
         missed_bytes: 1,
         read_failed: 1,
+        names_unreadable: 1,
+        names_too_big: 1,
+        names_bad_json: 1,
+        names_mismatch: 1,
+        names_too_many_labels: 1,
+        names_refused: 1,
     }
 }
 
@@ -957,6 +965,12 @@ fn counts_add_field_by_field() -> TestResult {
         rotated_unread_bytes: TWO,
         missed_bytes: TWO,
         read_failed: TWO,
+        names_unreadable: TWO,
+        names_too_big: TWO,
+        names_bad_json: TWO,
+        names_mismatch: TWO,
+        names_too_many_labels: TWO,
+        names_refused: TWO,
     };
     assert_eq!(doubled, expected);
     let followed = follow_counts(&FollowCounts {

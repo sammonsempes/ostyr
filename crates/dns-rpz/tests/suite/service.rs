@@ -180,6 +180,7 @@ pub fn drive_beating(rig: &Rig, heartbeat: &mut Heartbeat, wait: &WaitFn, max_ro
     };
     let counter = dir.join("counter");
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -471,6 +472,7 @@ fn run_round_names_which_step_failed() -> TestResult {
         };
         let mut report = Vec::new();
         let mut session = Session {
+            split: None,
             blocklists: &mut BlocklistMemory::new(),
             engine: &policy,
             clock: &now,
@@ -784,6 +786,7 @@ fn round_outcome(dir: &Path, policy_override: Option<&Policy>) -> Result<RoundOu
     };
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -888,6 +891,7 @@ fn a_round_takes_one_snapshot_for_the_zone_check_and_the_generation() -> TestRes
     };
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,

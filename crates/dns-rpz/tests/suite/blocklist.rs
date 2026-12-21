@@ -769,6 +769,7 @@ fn a_round_loads_the_lists_audits_a_failure_and_keeps_the_previous_names() -> Te
     let mut report = Vec::new();
     let mut memory = BlocklistMemory::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut memory,
         engine: &engine,
         clock: &now,

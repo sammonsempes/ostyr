@@ -26,3 +26,17 @@ roles:
     honeytokens:
       - { path: /root/.aws/credentials, kind: aws_credentials }
       - { path: /root/passwords.txt, kind: password_file }
+  - name: homelab
+    watched:
+      - { path: /etc/passwd, kind: file }
+      - { path: /etc/shadow, kind: file }
+      - { path: /etc/group, kind: file }
+      - { path: /etc/sudoers, kind: file }
+      - { path: /etc/sudoers.d/, kind: prefix }
+      - { path: /etc/ssh/sshd_config, kind: file }
+      - { path: /etc/ssh/sshd_config.d/, kind: prefix }
+      - { path: /root/.ssh/authorized_keys, kind: file }
+      - { path: /etc/ld.so.preload, kind: file }
+      - { path: /etc/crontab, kind: file }
+      - { path: /etc/systemd/system/, kind: prefix }
+    honeytokens: []

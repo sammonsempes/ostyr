@@ -673,18 +673,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    secrets: [pg_ca, oncall_pg_password]
+    secrets:
+      - pg_ca
+      - oncall_pg_password
+      - source: oncall_discord_webhook
+        target: /run/secrets/oncall-channels/discord
     volumes:
       - ./config:/etc/ostyr:ro
       - oncallstate:/var/lib/ostyr-oncall
     tmpfs:
       - /run/ostyr-heartbeat:uid=65520,gid=65520,mode=0700,size=64k
     healthcheck:
-      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/oncall", "2875"]
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/oncall", "3135"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 43390s
+      start_period: 46995s
   synthetic:
     image: ostyr-platform:local
     pull_policy: never
@@ -1147,6 +1151,8 @@ secrets:
     file: ./secrets/hunt_clickhouse_password
   oncall_pg_password:
     file: ./secrets/oncall_pg_password
+  oncall_discord_webhook:
+    file: ./secrets/oncall_discord_webhook
   synthetic_pg_password:
     file: ./secrets/synthetic_pg_password
   statuspage_pg_password:

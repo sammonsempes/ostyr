@@ -303,6 +303,7 @@ fn the_rows_left_out_are_counted_in_the_summary() -> TestResult {
     let zone = rig.dir.path().join("zone.db");
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,

@@ -5,6 +5,7 @@ use crate::limits::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_O
 use crate::lines::numbered_lines;
 use crate::misp::{parse_misp, NO_TLP};
 use crate::model::{Collector, FeedSummary, Ioc, RawEntry, SkipSample};
+use crate::otx::parse_otx;
 use crate::sample::bounded_text;
 use crate::scan::{raw_elements, ScanError};
 use crate::stix::parse_pattern;
@@ -54,6 +55,12 @@ pub const FEODO_HEADER: [&str; 6] = ["first_seen_utc", "dst_ip", "dst_port", "c2
 
 
 pub const COMMENT_PREFIX: char = '#';
+
+
+pub const SPACED_SEPARATOR: &str = "\", \"";
+
+
+pub const COMPACT_SEPARATOR: &str = "\",\"";
 
 
 pub const STIX_INDICATOR: &str = "indicator";
@@ -106,7 +113,13 @@ pub fn abusech_layout(format: FeedFormat) -> Option<(Vec<String>, Mapping)> {
         FeedFormat::AbuseChUrlhaus => Some((&URLHAUS_HEADER, urlhaus_mapping())),
         FeedFormat::AbuseChThreatfox => Some((&THREATFOX_HEADER, threatfox_mapping())),
         FeedFormat::AbuseChFeodo => Some((&FEODO_HEADER, feodo_mapping())),
-        FeedFormat::Stix | FeedFormat::Crowdsec | FeedFormat::Csv | FeedFormat::Json | FeedFormat::Misp | FeedFormat::Taxii21 => None,
+        FeedFormat::Stix
+        | FeedFormat::Crowdsec
+        | FeedFormat::Csv
+        | FeedFormat::Json
+        | FeedFormat::Misp
+        | FeedFormat::OtxPulses
+        | FeedFormat::Taxii21 => None,
     };
     layout.map(|(header, mapping)| (header.iter().map(|name| (*name).to_owned()).collect(), mapping))
 }
@@ -231,12 +244,32 @@ pub fn raw_entry(mapping: &Mapping, fetch: &dyn Fn(Option<&str>) -> Option<Strin
 }
 
 
+/// A fixed layout row repeating the column names is the header line itself (Feodo writes it as data, not as a comment).
+pub fn is_header_row(names: &[String], record: &StringRecord) -> bool {
+    record.len() == names.len()
+        && record
+            .iter()
+            .zip(names)
+            .all(|(field, name)| field.trim().trim_matches('"').trim() == name)
+}
+
+
+/// ThreatFox separates quoted fields with `", "`: the csv reader only sees a quote right after the comma, so the space goes.
+pub fn compact_separators(text: &str) -> String {
+    text.replace(SPACED_SEPARATOR, COMPACT_SEPARATOR)
+}
+
+
 /// Generic CSV starts without a header: the first data line names the columns. abuse.ch layouts are fixed.
 pub fn parse_csv(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
-    let (mut header, mapping) = abusech_layout(feed.format).map_or_else(|| (None, feed.mapping.clone()), |(names, fixed)| (Some(names), fixed));
+    let layout = abusech_layout(feed.format);
+    let fixed = layout.is_some();
+    let (mut header, mapping) = layout.map_or_else(|| (None, feed.mapping.clone()), |(names, fixed_mapping)| (Some(names), fixed_mapping));
     parse_lines(feed, reader, now, &mut |text| {
-        let record = csv_record(&mut text.as_bytes())?;
+        let prepared = if fixed { compact_separators(text) } else { text.to_owned() };
+        let record = csv_record(&mut prepared.as_bytes())?;
         match &header {
+            Some(names) if fixed && is_header_row(names, &record) => Ok(None),
             Some(names) => raw_entry(&mapping, &|name| csv_field(names, &record, name)).map(Some),
             None => {
                 header = Some(record.iter().map(|column| column.trim().to_owned()).collect());
@@ -409,6 +442,7 @@ pub fn parse_feed(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTi
         FeedFormat::Json => parse_json_list(feed, reader, now),
         FeedFormat::Stix => parse_stix(feed, reader, now),
         FeedFormat::Misp => parse_misp(feed, reader, now),
+        FeedFormat::OtxPulses => parse_otx(feed, reader, now),
         FeedFormat::Taxii21 => Err(FeedError::PollOnly),
     }
 }

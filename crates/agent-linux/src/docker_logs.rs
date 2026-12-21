@@ -1,6 +1,7 @@
 use crate::blocking::{on_thread, DOCKER_SITE, DOCKER_THREAD};
+use crate::docker_names::{next_names, read_names};
 use crate::error::SourceError;
-use crate::model::{DockerCounts, DockerEnv, DockerFollowed, DockerFound, DockerHeld, DockerLogsSettings, DockerRound, SourceSettings};
+use crate::model::{DockerCounts, DockerEnv, DockerFollowed, DockerFound, DockerHeld, DockerLogsSettings, DockerNames, DockerRound, SourceSettings};
 use crate::spool::append_within;
 use crate::suricata::{owner_trusted, position, stamp_host, tick_lines};
 use crate::types::{SharedDocker, SharedSource};
@@ -352,6 +353,12 @@ pub fn add_counts(first: DockerCounts, second: DockerCounts) -> DockerCounts {
         rotated_unread_bytes: first.rotated_unread_bytes + second.rotated_unread_bytes,
         missed_bytes: first.missed_bytes + second.missed_bytes,
         read_failed: first.read_failed + second.read_failed,
+        names_unreadable: first.names_unreadable + second.names_unreadable,
+        names_too_big: first.names_too_big + second.names_too_big,
+        names_bad_json: first.names_bad_json + second.names_bad_json,
+        names_mismatch: first.names_mismatch + second.names_mismatch,
+        names_too_many_labels: first.names_too_many_labels + second.names_too_many_labels,
+        names_refused: first.names_refused + second.names_refused,
     }
 }
 
@@ -373,11 +380,17 @@ pub fn follow_counts(counts: &FollowCounts) -> DockerCounts {
 
 
 /// Maps each line of one container: a record becomes one spool line, a record over 64 KiB once Docker escaped it is `too_long`, any other refusal is `unparsed`.
-pub fn classify(lines: &[String], id: &str, line_limit: usize, host: Option<&str>) -> Result<(Vec<String>, DockerCounts), SourceError> {
+pub fn classify(
+    lines: &[String],
+    id: &str,
+    names: &DockerNames,
+    line_limit: usize,
+    host: Option<&str>,
+) -> Result<(Vec<String>, DockerCounts), SourceError> {
     let identity = DockerIdentity {
         container_id: id.to_owned(),
-        container_name: None,
-        service_name: None,
+        container_name: names.container.clone(),
+        service_name: names.service.clone(),
         runtime: DOCKER_RUNTIME,
     };
     let mut kept = Vec::new();
@@ -418,13 +431,14 @@ pub fn open_follower(
         }
     };
     let path = log_path(&dir, id);
+    let (followed_names, name_counts) = read_names(&dir, id);
     let (resumed, replaced) = match resume(&path, saved.as_ref(), limits) {
         Err(NdrError::CursorInvalid) => (resume(&path, None, limits), 1),
         other => (other, 0),
     };
     let start = DockerCounts {
         cursor_invalid: unreadable + replaced,
-        ..DockerCounts::default()
+        ..name_counts
     };
     let judged = resumed.and_then(|(follower, seen)| judge_log(&follower.file, &path).map(|()| (follower, seen)));
     Ok(match judged {
@@ -433,6 +447,7 @@ pub fn open_follower(
                 follower,
                 dir,
                 idle_rounds: 0,
+                names: followed_names,
             }),
             DockerCounts {
                 rotated_while_down: seen.rotated_while_down,
@@ -463,8 +478,15 @@ pub fn store_cursor(env: &DockerEnv, base: &str, id: &str, follower: &Follower) 
 
 
 /// One tick's lines mapped and appended under the cap. A tick always fits an empty share (`tick_lines`), so a full spool leaves the follower where it was (the next round reads the tick again); lines that could never fit even an empty share (`over_cap`) are passed and counted.
-pub fn commit(env: &DockerEnv, id: &str, cap: u64, state: DockerProgress, ticked: Ticked) -> Result<DockerProgress, SourceError> {
-    let (chunk, found) = classify(&ticked.lines, id, env.line_limit, env.host.as_deref())?;
+pub fn commit(
+    env: &DockerEnv,
+    id: &str,
+    names: &DockerNames,
+    cap: u64,
+    state: DockerProgress,
+    ticked: Ticked,
+) -> Result<DockerProgress, SourceError> {
+    let (chunk, found) = classify(&ticked.lines, id, names, env.line_limit, env.host.as_deref())?;
     let advanced = position(&state.follower) != position(&ticked.follower);
     let over = chunk.iter().map(|line| line.len() as u64 + 1).sum::<u64>() > cap;
     let written = !over && (chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?);
@@ -507,7 +529,7 @@ pub fn tick(
 ) -> Result<DockerProgress, SourceError> {
     let path = log_path(&followed.dir, id);
     match follow_tick_with(&path, &state.follower, limits, open_docker_log) {
-        Ok(ticked) => commit(env, id, cap, state, ticked),
+        Ok(ticked) => commit(env, id, &followed.names, cap, state, ticked),
         Err(error) => {
             tracing::warn!(%error, "docker log not read");
             Ok(DockerProgress {
@@ -542,8 +564,10 @@ pub fn drain_one(
     id: &str,
     cap: u64,
     budgets: &[usize],
-    followed: DockerFollowed,
+    held: DockerFollowed,
 ) -> Result<(DockerFollowed, DockerCounts, bool), SourceError> {
+    let (names, refreshed) = next_names(&held.dir, id, held.names.clone());
+    let followed = DockerFollowed { names, ..held };
     let start = DockerProgress {
         follower: followed.follower.clone(),
         counts: DockerCounts::default(),
@@ -566,10 +590,13 @@ pub fn drain_one(
             idle_rounds,
             ..followed
         },
-        DockerCounts {
-            cursor_failed: failed,
-            ..end.counts
-        },
+        add_counts(
+            refreshed,
+            DockerCounts {
+                cursor_failed: failed,
+                ..end.counts
+            },
+        ),
         end.full,
     ))
 }
@@ -815,6 +842,13 @@ pub fn log_counts(counts: &DockerCounts) {
         tracing::warn!(unparsed, too_long, malformed, oversized, over_cap, spool_full, "docker round lost lines");
         tracing::warn!(dir_refused, files_over_cap, scan_truncated, open_refused, "docker refusals");
         tracing::warn!(cursor_failed, successors_refused, successors_missed, read_failed, "docker round faults");
+    }
+    let named = counts.names_unreadable + counts.names_too_big + counts.names_bad_json + counts.names_mismatch;
+    if named + counts.names_too_many_labels + counts.names_refused > 0 {
+        let (unreadable, too_big, bad_json) = (counts.names_unreadable, counts.names_too_big, counts.names_bad_json);
+        let (mismatch, too_many_labels, refused) = (counts.names_mismatch, counts.names_too_many_labels, counts.names_refused);
+        tracing::warn!(unreadable, too_big, bad_json, "docker names unread");
+        tracing::warn!(mismatch, too_many_labels, refused, "docker names refused");
     }
     let (spooled, no_log, excluded, dropped) = (counts.spooled, counts.no_log, counts.excluded, counts.cursors_dropped);
     if spooled + no_log + excluded + dropped > 0 {

@@ -56,7 +56,7 @@ const MARGIN_SECONDS: u64 = 5;
 const LONG_STATEMENT: u64 = 7_200;
 
 
-const PINNED_BOUND: u64 = 62_155;
+const PINNED_BOUND: u64 = 69_430;
 
 
 const READ_SECONDS: u64 = 5;
@@ -263,6 +263,7 @@ fn alert(tenant: &str) -> AlertRecord {
         first_ms: 0,
         last_ms: 0,
         event_ids: vec!["e".to_owned()],
+        dedupe: None,
     }
 }
 

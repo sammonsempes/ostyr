@@ -33,6 +33,8 @@ pub mod dispatch;
 #[cfg(unix)]
 pub mod docker_logs;
 #[cfg(unix)]
+pub mod docker_names;
+#[cfg(unix)]
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod exec_events;

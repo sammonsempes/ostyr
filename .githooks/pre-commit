@@ -417,7 +417,7 @@ if ! check_published_migrations; then exit 1; fi
 doc_path() {
   case "$1" in
     backlog/* | .cache/* | NOTES.md | */NOTES.md) return 0 ;;
-    crates/* | tools/* | lab/* | docs/* | android/*) return 1 ;;
+    crates/* | tools/* | lab/* | docs/* | android/* | deploy/*) return 1 ;;
     *.md) return 0 ;;
     *) return 1 ;;
   esac
@@ -451,13 +451,14 @@ SCOPE_JQ='
   | ($meta.workspace_members) as $members
   | [$meta.packages[] | select(.id as $id | $members | index($id)) | {id, name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml"))}] as $pkgs
   | ($pkgs | map(select(.name as $name | $extra | index($name)) | .id)) as $extra_ids
+  | ($pkgs | map(select(.name as $name | $solo | index($name)) | .id)) as $solo_ids
   | [$staged[] | . as $path | {path: $path, hit: ($pkgs | map(select(.dir as $dir | $path | startswith($dir + "/"))) | first)}] as $hits
   | ($hits | map(select(.hit == null)) | first) as $outside
   | if $outside != null then "FULL " + $outside.path + " is outside every package"
     else
       (($hits | map(.hit.id)) + $extra_ids | unique) as $seed
       | def grow($set): ([$meta.resolve.nodes[] | select(any(.deps[]; .pkg as $dep | $set | index($dep))) | .id | select(. as $id | $members | index($id))] + $set | unique);
-        ($seed | if $reverse then until(. as $set | grow($set) == $set; grow(.)) else . end) as $closed
+        ($seed | if $reverse then until(. as $set | grow($set) == $set; grow(.)) else . end | . + $solo_ids | unique) as $closed
       | $pkgs[] | select(.id as $id | $closed | index($id)) | "PKG " + .name + " " + .dir
     end'
 
@@ -472,13 +473,105 @@ read_across_packages() {
   [ "$status" -ne 1 ]
 }
 
+READER_DEPTH=3
+
+reader_path() {
+  [[ "$1" =~ ^(deploy|lab|schemas)/ ]]
+}
+
+reader_needles() {
+  local path=$1
+  printf '%s\n' "$path"
+  for _ in $(seq 16); do
+    path=${path%/*}
+    if [[ "$path" == */* ]]; then printf '%s\n' "$path"; fi
+  done
+}
+
+reader_grep() {
+  local mode=$1 path=$2 needle first=${2%%/*} status=0
+  shift 2
+  local -a args=()
+  if [ "$mode" = S ]; then
+    git grep -l -F -e "$path" -- "$@" ':(exclude)*CL''AUDE.md' ":(exclude,literal)$path" || status=$?
+  elif [ "$mode" = F ]; then
+    local -a needles
+    mapfile -t needles < <(reader_needles "$path" | LC_ALL=C sort -u)
+    for needle in "${needles[@]}"; do args+=(-e "$needle"); done
+    git grep -l -F "${args[@]}" -- "$@" ':(exclude)*CL''AUDE.md' ":(exclude,literal)$path" || status=$?
+  else
+    git grep -l -E -e "join\\(\"$first\"\\)|/$first/?\"|\"$first/\"" -- "$@" ':(exclude)*CL''AUDE.md' || status=$?
+  fi
+  [ "$status" -le 1 ]
+}
+
+reader_script() {
+  case "$1" in
+    *.sh) return 0 ;;
+  esac
+  [ -x "$1" ]
+}
+
+reader_level() {
+  local script=$1 found file
+  local -a files
+  found=$(reader_grep F "$script" crates tools) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ]; then READER_DIRS+=("$(cut -d/ -f1-2 <<<"$file")"); fi
+  done
+  found=$(reader_grep E "$script" crates tools) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ]; then READER_DIRS+=("$(cut -d/ -f1-2 <<<"$file")"); fi
+  done
+  found=$(reader_grep S "$script" deploy lab schemas) || { READER_ERROR="git grep failed for $script"; return 1; }
+  mapfile -t files <<<"$found"
+  for file in "${files[@]}"; do
+    if [ -n "$file" ] && reader_script "$file" && [[ "$READER_SEEN" != *$'\n'"$file"$'\n'* ]]; then
+      READER_SEEN+="$file"$'\n'
+      READER_NEXT+=("$file")
+    fi
+  done
+}
+
+reader_packages() {
+  local level script
+  local -a frontier=("$1")
+  READER_DIRS=()
+  READER_ERROR=""
+  READER_SEEN=$'\n'"$1"$'\n'
+  for level in $(seq 0 "$READER_DEPTH"); do
+    READER_NEXT=()
+    for script in "${frontier[@]+"${frontier[@]}"}"; do
+      if [ -z "$READER_ERROR" ]; then reader_level "$script" || true; fi
+    done
+    frontier=("${READER_NEXT[@]+"${READER_NEXT[@]}"}")
+  done
+  if [ -z "$READER_ERROR" ] && [ "${#frontier[@]}" -gt 0 ]; then READER_ERROR="${frontier[0]} is a script more than $READER_DEPTH levels deep"; fi
+  [ -z "$READER_ERROR" ]
+}
+
+MANIFEST_READERS=(custom_lint agent-channel)
+
+member_manifest_path() {
+  [[ "$1" =~ ^(crates|tools)/[^/]+/Cargo\.toml$ ]]
+}
+
 forced_full_path() {
   case "$1" in
-    Cargo.toml | */Cargo.toml | rust-toolchain.toml | rustfmt.toml | clippy.toml | .githooks/* | tools/custom_lint/* | tools/coverage_gate/*) return 0 ;;
+    Cargo.toml | rust-toolchain.toml | rustfmt.toml | clippy.toml | .githooks/* | tools/custom_lint/* | tools/coverage_gate/*) return 0 ;;
+    crates/ebpf-probes/ebpf/Cargo.toml) return 0 ;;
     */CL''AUDE.md | *.rs) return 1 ;;
-    crates/* | tools/*) read_across_packages "$1" ;;
-    *) return 1 ;;
   esac
+  if member_manifest_path "$1"; then read_across_packages "$1"
+  else
+    case "$1" in
+      */Cargo.toml) return 0 ;;
+      crates/* | tools/*) read_across_packages "$1" ;;
+      *) return 1 ;;
+    esac
+  fi
 }
 
 LOCK_TIMEOUT_SECONDS="${LOCK_TIMEOUT_SECONDS:-120}"
@@ -523,11 +616,68 @@ lock_affected() {
   [ -z "$LOCK_ERROR" ]
 }
 
+MEMBERS_OF_JQ='
+  . as $meta
+  | ($meta.packages | map({key: .id, value: .name}) | from_entries) as $name
+  | ($meta.resolve.nodes | map({key: .id, value: .}) | from_entries) as $node
+  | def grow: . as $set | reduce keys[] as $key ($set; . + (($node[$key].deps // []) | map({key: .pkg, value: true}) | from_entries));
+    [$meta.workspace_members[] | . as $member
+      | select(({($member): true} | until(. as $set | grow == $set; grow) | keys | map($name[.]) | any(. as $n | $changed | index($n))))
+      | $name[$member]]'
+
+manifest_tree() {
+  local raw
+  raw=$(cd "$1" && low timeout --kill-after=10 "$LOCK_TIMEOUT_SECONDS" cargo tree --offline --locked --workspace -e normal,build,dev --target "$2" --prefix none -f '{p} {f}' 2>/dev/null) || return 1
+  [ -n "$raw" ] || return 1
+  sed -E 's/ \(\/[^)]*\)//; s/ \(\*\)//' <<<"$raw" | LC_ALL=C sort -u
+}
+
+manifest_membership() {
+  local manifest members
+  members=$(jq -r --arg root "$ROOT" '.workspace_members as $w | .packages[] | select(.id as $id | $w | index($id)) | .manifest_path | ltrimstr($root + "/")' <<<"$1") || return 1
+  for manifest in "${MANIFEST_PATHS[@]}"; do
+    if [ ! -f "$ROOT/$manifest" ]; then MANIFEST_ERROR="$manifest: the manifest is deleted"
+    elif ! grep -qxF -- "$manifest" <<<"$members"; then MANIFEST_ERROR="$manifest: not a workspace member"
+    elif awk '/^\[/ { section = $0 } /^\[workspace/ { found = 1 } section ~ /^\[package\][[:space:]]*$/ && /^[[:space:]]*workspace[[:space:]]*=/ { found = 1 } END { exit !found }' "$ROOT/$manifest"; then
+      MANIFEST_ERROR="$manifest: declares its own workspace"
+    fi
+  done
+  [ -z "$MANIFEST_ERROR" ]
+}
+
+manifest_affected() {
+  local base_dir host base_tree new_tree changed_names changed_json
+  MANIFEST_EXTRA="[]"
+  MANIFEST_ERROR=""
+  manifest_membership "$1" || { [ -n "$MANIFEST_ERROR" ] || MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the membership could not be read"; return 1; }
+  base_dir="$TARGET/lock-base-$$"
+  rm -rf "$base_dir"
+  mkdir -p "$base_dir"
+  if ! git archive "${GATE_BASE_SHA:-HEAD}" | tar -x -C "$base_dir"; then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the base tree could not be extracted"
+  elif ! host=$(low cargo -vV 2>/dev/null | sed -n 's/^host: //p') || [ -z "$host" ]; then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the host triple could not be read"
+  elif ! base_tree=$(manifest_tree "$base_dir" "$host"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: cargo tree failed on the base tree"
+  elif ! new_tree=$(manifest_tree "$ROOT" "$host"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: cargo tree failed on the new tree"
+  elif ! { printf '%s\n' "$base_tree" >"$base_dir/base-tree.txt" && printf '%s\n' "$new_tree" >"$base_dir/new-tree.txt"; } ||
+    ! changed_names=$(LC_ALL=C comm -3 "$base_dir/base-tree.txt" "$base_dir/new-tree.txt" | sed 's/^[[:space:]]*//' | cut -d' ' -f1 | LC_ALL=C sort -u) ||
+    ! changed_json=$(printf '%s\n' "$changed_names" | jq -R . | jq -s -c 'map(select(. != ""))') ||
+    ! MANIFEST_EXTRA=$(jq -c --argjson changed "$changed_json" "$MEMBERS_OF_JQ" <<<"$1"); then
+    MANIFEST_ERROR="${MANIFEST_PATHS[0]}: the dependency trees could not be compared"
+  fi
+  rm -rf "$base_dir"
+  [ -z "$MANIFEST_ERROR" ]
+}
+
 compute_scope() {
   SCOPE_PKGS=()
   SCOPE_DIRS=()
   SCOPE_REASON=""
-  local staged path line metadata lock_changed=0 lock_names="[]" reverse
+  local staged path line metadata lock_changed=0 lock_names="[]" reverse readers dir solo_names="[]"
+  MANIFEST_PATHS=()
+  NO_PACKAGE=""
   staged=$(changed --name-only --no-renames | grep -v '^android/' || true)
   if [ "${GATE_SCOPE:-}" = full ]; then
     SCOPE_REASON="GATE_SCOPE=full"
@@ -539,20 +689,43 @@ compute_scope() {
     staged=$(code_paths "$staged")
     while IFS= read -r path; do
       if [ -z "$SCOPE_REASON" ] && forced_full_path "$path"; then SCOPE_REASON="$path changes the whole workspace"; fi
+      if member_manifest_path "$path"; then MANIFEST_PATHS+=("$path"); fi
     done <<<"$staged"
+    if [ -z "$SCOPE_REASON" ]; then
+      readers=$(grep -E '^(deploy|lab|schemas)/' <<<"$staged" || true)
+      if [ -n "$readers" ]; then
+        staged=$(grep -vxF -f <(printf '%s\n' "$readers") <<<"$staged" || true)
+        while IFS= read -r path; do
+          if [ -z "$SCOPE_REASON" ] && ! reader_packages "$path"; then SCOPE_REASON="$path: $READER_ERROR"; fi
+          for dir in "${READER_DIRS[@]+"${READER_DIRS[@]}"}"; do staged+=$'\n'"$dir/.reader"; done
+        done <<<"$readers"
+        staged=$(grep -v '^$' <<<"$staged" || true)
+        if [ -z "$SCOPE_REASON" ] && [ -z "$staged" ] && [ "$lock_changed" -eq 0 ]; then
+          NO_PACKAGE="$(paste -sd' ' - <<<"$readers")"
+        fi
+      fi
+    fi
   fi
-  if [ -z "$SCOPE_REASON" ] && [ "$lock_changed" -eq 1 ]; then
+  if [ -z "$SCOPE_REASON" ] && [ -n "$NO_PACKAGE" ]; then
+    echo "pre-commit: scope: no package reads $NO_PACKAGE, Rust steps skipped" >&2
+  elif [ -z "$SCOPE_REASON" ] && [ "$lock_changed" -eq 1 ]; then
     if lock_affected; then
       lock_names=$(printf '%s\n' "${LOCK_PKGS[@]+"${LOCK_PKGS[@]}"}" | jq -R . | jq -s -c .)
     else
       SCOPE_REASON="$LOCK_ERROR"
     fi
   fi
-  if [ -z "$SCOPE_REASON" ]; then
-    metadata=$(low cargo metadata --offline --format-version 1 2>/dev/null || true)
-    if [ -z "$metadata" ]; then
+  if [ -z "$SCOPE_REASON" ] && [ -z "$NO_PACKAGE" ]; then
+    if [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then metadata=$(low cargo metadata --offline --locked --format-version 1 2>/dev/null || true)
+    else metadata=$(low cargo metadata --offline --format-version 1 2>/dev/null || true); fi
+    if [ -z "$metadata" ] && [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then
+      SCOPE_REASON="${MANIFEST_PATHS[0]}: cargo metadata --locked failed on the new tree"
+    elif [ -z "$metadata" ]; then
       SCOPE_REASON="no cargo metadata"
+    elif [ "${#MANIFEST_PATHS[@]}" -gt 0 ] && ! manifest_affected "$metadata"; then
+      SCOPE_REASON="$MANIFEST_ERROR"
     else
+      if [ "${#MANIFEST_PATHS[@]}" -gt 0 ]; then lock_names=$(jq -c -n --argjson a "$lock_names" --argjson b "$MANIFEST_EXTRA" '$a + $b | unique'); solo_names=$(printf '%s\n' "${MANIFEST_READERS[@]}" | jq -R . | jq -s -c .); fi
       while IFS= read -r line; do
         case "$line" in
           "FULL "*) SCOPE_REASON="${line#FULL }" ;;
@@ -561,11 +734,12 @@ compute_scope() {
             SCOPE_DIRS+=("$(cut -d' ' -f3 <<<"$line")")
             ;;
         esac
-      done < <(jq -r --arg root "$ROOT" --argjson reverse "$GATE_REVERSE" --argjson staged "$(jq -R . <<<"$staged" | jq -s . | jq -c 'map(select(. != ""))')" --argjson extra "$lock_names" "$SCOPE_JQ" <<<"$metadata")
+      done < <(jq -r --arg root "$ROOT" --argjson reverse "$GATE_REVERSE" --argjson staged "$(jq -R . <<<"$staged" | jq -s . | jq -c 'map(select(. != ""))')" --argjson extra "$lock_names" --argjson solo "$solo_names" "$SCOPE_JQ" <<<"$metadata")
       if [ -z "$SCOPE_REASON" ] && [ "${#SCOPE_PKGS[@]}" -eq 0 ]; then SCOPE_REASON="no package resolved"; fi
     fi
   fi
-  if [ -n "$SCOPE_REASON" ]; then
+  if [ -n "$NO_PACKAGE" ]; then :
+  elif [ -n "$SCOPE_REASON" ]; then
     SCOPE_PKGS=()
     SCOPE_DIRS=()
     echo "pre-commit: scope full workspace ($SCOPE_REASON)" >&2
@@ -776,6 +950,13 @@ if kernel_only_commit; then
 fi
 
 compute_scope
+if [ -n "$NO_PACKAGE" ]; then
+  step "custom_lint" lint
+  kernel_stage
+  android_stage
+  echo "pre-commit: all steps passed" >&2
+  exit 0
+fi
 prepare_gate_dir
 package_args
 if [ "$GATE_LIGHT" = light-cov ]; then

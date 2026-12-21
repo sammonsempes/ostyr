@@ -65,6 +65,12 @@ pub fn retro_rule(base: &BaseRule, id: &str) -> RetroRule {
 }
 
 
+/// True when the base rule's Sigma `tags` hold `ostyr.retro`, whatever its id.
+pub fn is_retro_tagged(base: &BaseRule) -> bool {
+    parse_rule(&base.source).is_ok_and(|rule| rule.tags.iter().any(|tag| tag == RETRO_TAG))
+}
+
+
 /// A source that does not parse or a tagged rule without a usable `id` is skipped (counted by the caller), an untagged one is no retro rule.
 pub fn candidate_of(base: &BaseRule) -> Candidate {
     match parse_rule(&base.source) {

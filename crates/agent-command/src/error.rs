@@ -73,6 +73,8 @@ pub enum ActionError {
     RestoreSha256,
     #[error("the scan path is invalid")]
     ScanPath,
+    #[error("the antimalware scan path is invalid")]
+    AvScanPath,
     #[error("the update version is invalid")]
     UpdateVersion,
     #[error("the update sha256 is invalid")]

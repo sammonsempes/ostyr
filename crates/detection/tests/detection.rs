@@ -96,6 +96,12 @@ const FIVE: usize = 5;
 const HEX_LEN: usize = 64;
 
 
+const DEDUPE_WINDOW_MS: i64 = 600_000;
+
+
+const MICROS_PER_MILLI: u64 = 1000;
+
+
 const RETRIES: usize = 200;
 
 
@@ -811,6 +817,7 @@ fn record(id: &str, tenant: &str) -> AlertRecord {
         first_ms: 0,
         last_ms: 1,
         event_ids: vec!["e1".to_owned()],
+        dedupe: None,
     }
 }
 
@@ -1720,6 +1727,7 @@ fn the_record_id_is_the_alert_store_id_and_matches_the_t163_vector() -> TestResu
             first_ms: 0,
             last_ms: 1,
             event_ids: vec!["e2".to_owned(), "e1".to_owned()],
+            dedupe: None,
         },
     );
     assert_eq!(record.id, vector);
@@ -1801,14 +1809,14 @@ fn next_scripted(script: &Script) -> Option<&'static str> {
 
 fn pg_handler(failing: Arc<AtomicBool>, hangup: Arc<AtomicBool>, script: Script, migrate: MigrateRefusal) -> Handler {
     Arc::new(move |sql| {
-        if sql.contains("ON CONFLICT (tenant, id)") {
+        if sql.contains("alerts_insert_deduped") {
             if hangup.load(Ordering::SeqCst) {
                 Reply::Hangup
             } else if failing.load(Ordering::SeqCst) {
                 Reply::Error("XX000")
             } else {
                 match next_scripted(&script) {
-                    Some("") | None => Reply::Rows(vec![vec!["1".to_owned()]]),
+                    Some("") | None => Reply::Rows(vec![vec!["1".to_owned(), "0".to_owned(), "0".to_owned()]]),
                     Some(code) => Reply::Error(code),
                 }
             }
@@ -1878,7 +1886,11 @@ fn stored_docs(statements: &[String], tenant: &str) -> Result<Vec<Value>, Box<dy
     statements
         .iter()
         .filter_map(|entry| entry.strip_prefix(&prefix))
-        .map(|text| Ok(serde_json::from_str::<Value>(text)?))
+        .filter_map(|text| text.rsplit_once('|').map(|(document, _max_rows)| document))
+        .map(|text| {
+            let items: Vec<Value> = serde_json::from_str(text)?;
+            Ok(Value::Array(items.iter().filter_map(|item| item.get("alert").cloned()).collect()))
+        })
         .collect()
 }
 
@@ -1908,6 +1920,7 @@ fn alert_record(tenant: &str, events: &[&str]) -> AlertRecord {
         first_ms: 0,
         last_ms: 1,
         event_ids: events.iter().map(|event| (*event).to_owned()).collect(),
+        dedupe: None,
     }
 }
 
@@ -1920,13 +1933,13 @@ fn memory_rows(origin: &Tables) -> impl Fn(TenantScope, &'static str, Vec<String
             let docs: Vec<Value> = serde_json::from_str(params.first().map_or("[]", String::as_str)).map_err(|_| PgError::InvalidTenant)?;
             let ids: Vec<String> = docs
                 .iter()
-                .filter_map(|doc| doc.get("id").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|doc| doc.pointer("/alert/id").and_then(Value::as_str).map(str::to_owned))
                 .collect();
             let mut guard = tables.lock().map_err(|_| PgError::InvalidTenant)?;
             let table = guard.entry(tenant_of(&scope).to_owned()).or_default();
             let fresh = ids.iter().filter(|id| !table.contains(id)).count();
             table.extend(ids.into_iter().filter(|id| !table.contains(id)).collect::<Vec<_>>());
-            Ok(vec![vec![fresh.to_string()]])
+            Ok(vec![vec![fresh.to_string(), "0".to_owned(), "0".to_owned()]])
         })
     }
 }
@@ -2271,7 +2284,7 @@ fn a_failed_store_leaves_the_batch_unacknowledged_and_the_redelivery_stores_the_
     database.failing.store(false, Ordering::SeqCst);
     detect_batch(&detector, "a", &batch)?;
     let statements = statements_of(&mut database);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), TWO);
+    assert_eq!(statements.iter().filter(|entry| entry.contains("alerts_insert_deduped")).count(), THREE);
     let docs = stored_docs(&statements, "a")?;
     assert_eq!(docs.len(), 1);
     let stored = docs.first().and_then(|doc| doc.get(0)).ok_or("no alert")?;
@@ -2720,7 +2733,7 @@ fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
     let statements = statements_of(&mut database);
     let stored: usize = stored_docs(&statements, "a")?.iter().map(|doc| doc.as_array().map_or(0, Vec::len)).sum();
     assert_eq!(stored, MANY_ALERTS);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), TWO);
+    assert_eq!(statements.iter().filter(|entry| entry.contains("alerts_insert_deduped")).count(), THREE);
     Ok(())
 }
 
@@ -2797,7 +2810,7 @@ fn records_the_store_refuses_are_screened_in_memory_and_cost_no_connection() -> 
     assert_eq!(commit_in_place(&detector, "a", &batch)?, 1);
     assert_eq!(connections_of(&mut database), 1);
     let statements = statements_of(&mut database);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), 1);
+    assert_eq!(statements.iter().filter(|entry| entry.contains("alerts_insert_deduped")).count(), TWO);
     let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
     assert_eq!(counts.get("field `rule_title` is empty"), Some(&(REFUSED_BEFORE_SQL as u64)));
     assert_eq!(counts.len(), 1);
@@ -2899,7 +2912,7 @@ fn the_fake_database_refuses_one_record_and_the_others_are_stored_over_one_conne
     let (mut database, bench) = pg_bench()?;
     let detector = pg_detector(&bench)?;
     let batch = [alert_record("a", &["e1"]), alert_record("a", &["e2"]), alert_record("a", &["e3"])];
-    database.script.lock().map_err(|_| "poisoned")?.extend(["23514", "", "23514"]);
+    database.script.lock().map_err(|_| "poisoned")?.extend(["", "23514", "", "23514"]);
     assert_eq!(commit_in_place(&detector, "a", &batch)?, TWO);
     assert_eq!(connections_of(&mut database), 1);
     let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
@@ -3375,5 +3388,169 @@ fn refused_worker_is_a_named_runtime_error() -> Result<(), Box<dyn Error + Send 
     let engine = open_pg_engine(bench.path.clone(), fixed_of(&bench.path)?, audit_fn(&bench.audit), context(&bench.path))?;
     let refused = open_pg_store_with(Arc::new(engine), fixed_micros, refusing_runtime);
     assert!(matches!(refused, Err(SinkError::Runtime(_))));
+    Ok(())
+}
+
+
+fn deduped_record(event: &str, key: &str) -> AlertRecord {
+    AlertRecord {
+        dedupe: Some(stream_correlation::window::DedupeSpec {
+            key: key.to_owned(),
+            window_ms: DEDUPE_WINDOW_MS,
+        }),
+        ..alert_record("a", &[event])
+    }
+}
+
+
+fn dedupe_items(statements: &[String]) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+    let prefix = "PARAMS a|";
+    statements
+        .iter()
+        .filter_map(|entry| entry.strip_prefix(prefix))
+        .filter_map(|text| text.rsplit_once('|').map(|(document, _max)| document))
+        .try_fold(Vec::new(), |mut all, text| {
+            all.extend(serde_json::from_str::<Vec<Value>>(text)?);
+            Ok(all)
+        })
+}
+
+
+#[test]
+fn a_postgres_batch_with_one_bad_dedupe_key_stores_every_alert_and_counts_the_one() -> TestResult {
+    let (mut database, bench) = pg_bench()?;
+    let detector = pg_detector(&bench)?;
+    let good = "a".repeat(HEX_LEN);
+    let batch = [deduped_record("e1", &good), deduped_record("e2", "NOT-A-KEY"), alert_record("a", &["e3"])];
+    assert_eq!(commit_in_place(&detector, "a", &batch)?, 1);
+    let items = dedupe_items(&statements_of(&mut database))?;
+    assert_eq!(items.len(), THREE);
+    let keys: Vec<Option<&str>> = items.iter().map(|item| item.get("dedupe_key").and_then(Value::as_str)).collect();
+    assert_eq!(keys, [Some(good.as_str()), None, None]);
+    let windows: Vec<Option<u64>> = items.iter().map(|item| item.get("window_micros").and_then(Value::as_u64)).collect();
+    assert_eq!(windows, [Some(DEDUPE_WINDOW_MS as u64 * MICROS_PER_MILLI), None, None]);
+    let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
+    assert_eq!(counts.get("dedupe_refused"), Some(&1));
+    assert_eq!(counts.len(), 1);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+const EXCEPTION_SEEN: &str = "title: Whoami seen
+id: whoami-seen
+correlation:
+  type: event_count
+  rules:
+    - whoami
+  group-by:
+    - host.name
+  timespan: 5m
+  condition:
+    gte: 1
+  dedupe:
+    key: [host.name]
+    window_seconds: 600
+";
+
+
+#[cfg(unix)]
+fn host_event(id: &str, host: &str, second: usize) -> String {
+    whoami(id, second).replace("\"h1\"", &format!("\"{host}\""))
+}
+
+
+#[cfg(unix)]
+#[test]
+fn through_the_service_an_exceptions_file_suppresses_the_excepted_host_only() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let (dir, path) = write_bench(&[WHOAMI, EXCEPTION_SEEN], stub.port, "")?;
+    let exceptions = dir.path().join("exceptions.yaml");
+    fs::write(
+        &exceptions,
+        "exceptions:\n  - rule: whoami\n    match:\n      - field: host.name\n        value: h1\n",
+    )?;
+    let text = fs::read_to_string(&path)?;
+    fs::write(&path, format!("{text}exceptions_file: {}\n", exceptions.display()))?;
+    [host_event("e1", "h1", 0), host_event("e2", "h2", 1)]
+        .iter()
+        .for_each(|payload| lock(&stub.hub).queue.push_back(queued("events.a", payload)));
+    let hub = Arc::clone(&stub.hub);
+    let summary = run_service(&path, Box::new(move || lock(&hub).acks.len() >= TWO), file_commit)?;
+    assert!(summary.cycles > 0);
+    let records = parse_records(&fs::read_to_string(dir.path().join("alerts.jsonl"))?)?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records.first().and_then(|record| record.group.get("host.name")).map(String::as_str),
+        Some("h2")
+    );
+    assert!(records.first().is_some_and(|record| record.dedupe.is_some()));
+    Ok(())
+}
+
+
+const EXCEPTION_FOR_H1: &str = "exceptions:\n  - rule: whoami\n    match:\n      - field: host.name\n        value: h1\n";
+
+
+const EXCEPTION_FOR_H9: &str = "exceptions:\n  - rule: whoami\n    match:\n      - field: host.name\n        value: h9\n";
+
+
+const REWRITE_EVERY: usize = 40;
+
+
+const POLL: Duration = Duration::from_millis(50);
+
+
+fn rename_in(dir: &Path, text: &str) -> io::Result<()> {
+    let staged = dir.join("exceptions.staged");
+    fs::write(&staged, text)?;
+    fs::rename(&staged, dir.join("exceptions.yaml"))
+}
+
+
+#[test]
+fn an_exceptions_file_replaced_while_the_service_runs_takes_effect_without_a_signal() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let (dir, path) = write_bench(&[WHOAMI, SEEN_ONCE], stub.port, "")?;
+    fs::write(dir.path().join("exceptions.yaml"), EXCEPTION_FOR_H1)?;
+    let extra = format!("exceptions_file: {}/exceptions.yaml\n", dir.path().display());
+    fs::write(&path, detection_yaml(dir.path(), stub.port, &extra))?;
+    lock(&stub.hub).queue.push_back(queued("events.a", &whoami("e1", 0)));
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let hub = Arc::clone(&stub.hub);
+    let helper_dir = dir.path().to_path_buf();
+    let helper_gave_up = Arc::clone(&gave_up);
+    let helper = std::thread::spawn(move || {
+        let first_acked = (0..RETRIES).any(|_| {
+            let done = !lock(&hub).acks.is_empty();
+            if !done {
+                std::thread::sleep(POLL);
+            }
+            done
+        });
+        let reloaded = first_acked
+            && (0..RETRIES).any(|attempt| {
+                let written = !attempt.is_multiple_of(REWRITE_EVERY) || rename_in(&helper_dir, EXCEPTION_FOR_H9).is_ok();
+                let done = written && fs::read_to_string(helper_dir.join("audit.log")).is_ok_and(|text| !text.is_empty());
+                if !done {
+                    std::thread::sleep(POLL);
+                }
+                done
+            });
+        if reloaded {
+            lock(&hub).queue.push_back(queued("events.a", &whoami("e2", 1)));
+        } else {
+            helper_gave_up.store(true, Ordering::SeqCst);
+        }
+        reloaded
+    });
+    let watched = Arc::clone(&stub.hub);
+    let stopping = Arc::clone(&gave_up);
+    let stop = Box::new(move || stopping.load(Ordering::SeqCst) || lock(&watched).acks.len() >= TWO);
+    run_service(&path, stop, file_commit)?;
+    assert!(helper.join().map_err(|_| "helper panicked")?, "the replacement never reloaded");
+    let records = parse_records(&fs::read_to_string(dir.path().join("alerts.jsonl"))?)?;
+    assert_eq!(records.len(), 1);
+    assert!(records.iter().all(|record| record.rule_id == "whoami-seen"));
     Ok(())
 }

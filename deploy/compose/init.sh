@@ -175,6 +175,17 @@ check_ancestors() {
     done
 }
 
+readonly DISCORD_WEBHOOK_NAME=oncall_discord_webhook
+readonly DISCORD_WEBHOOK_PATTERN='^[0123456789]{1,32}/[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]{1,128}$'
+
+check_discord_webhook() {
+    if [[ -n "${DISCORD_WEBHOOK:-}" && ! "$DISCORD_WEBHOOK" =~ $DISCORD_WEBHOOK_PATTERN ]]; then
+        printf 'error: DISCORD_WEBHOOK must be only the <id>/<token> part of the webhook address (digits, a slash, then letters, digits, - and _), not the whole URL; nothing was written\n' >&2
+        exit 1
+    fi
+}
+
+check_discord_webhook
 umask 077
 check_ancestors
 mkdir -p "$SECRETS_DIR"
@@ -224,7 +235,7 @@ expected_owner() {
     grc_pg_password) printf '%s:%s' "$GRC_UID" "$GRC_UID" ;;
     attack_paths_pg_password) printf '%s:%s' "$ATTACK_PATHS_UID" "$ATTACK_PATHS_UID" ;;
     hunt_pg_password | hunt_clickhouse_password) printf '%s:%s' "$HUNT_UID" "$HUNT_UID" ;;
-    oncall_pg_password) printf '%s:%s' "$ONCALL_UID" "$ONCALL_UID" ;;
+    oncall_pg_password | oncall_discord_webhook) printf '%s:%s' "$ONCALL_UID" "$ONCALL_UID" ;;
     synthetic_pg_password | clickhouse_synthetic_password) printf '%s:%s' "$SYNTHETIC_UID" "$SYNTHETIC_UID" ;;
     statuspage_pg_password | clickhouse_statuspage_password) printf '%s:%s' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;
     sla_pg_password | sla_clickhouse_password) printf '%s:%s' "$SLA_UID" "$SLA_UID" ;;
@@ -238,7 +249,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
-    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
+    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
     clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_routine_seed) printf '400' ;;
     *) printf '600' ;;
     esac
@@ -593,6 +604,28 @@ CONF
         chown -h "$(expected_owner "$name")" "$temporary"
         chmod 0600 "$temporary"
         ln "$temporary" "$SECRETS_DIR/$name"
+    fi
+}
+
+make_webhook_file() {
+    local name="$DISCORD_WEBHOOK_NAME" path="$SECRETS_DIR/$DISCORD_WEBHOOK_NAME" wanted="${DISCORD_WEBHOOK:-}" temporary current
+    if is_present "$path"; then
+        check_present "$name"
+        current="$(cat "$path"; printf x)"
+        current="${current%x}"
+    else
+        current=""
+        temporary="$(mktemp "$scratch/$name.XXXXXX")"
+        chown -h "$(expected_owner "$name")" "$temporary"
+        chmod 0400 "$temporary"
+        ln "$temporary" "$path"
+    fi
+    if [[ -n "$wanted" && "$wanted" != "$current" ]]; then
+        temporary="$(mktemp "$scratch/$name.XXXXXX")"
+        printf '%s' "$wanted" >"$temporary"
+        chown -h "$(expected_owner "$name")" "$temporary"
+        chmod 0400 "$temporary"
+        mv -f "$temporary" "$path"
     fi
 }
 
@@ -1130,6 +1163,7 @@ make_copy_file attack_paths_pg_password pg_service_password
 make_copy_file hunt_pg_password pg_service_password
 make_copy_file hunt_clickhouse_password clickhouse_events_password
 make_copy_file oncall_pg_password pg_service_password
+make_webhook_file
 make_copy_file synthetic_pg_password pg_service_password
 make_copy_file statuspage_pg_password pg_service_password
 make_copy_file sla_pg_password pg_service_password

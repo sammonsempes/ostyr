@@ -15,6 +15,10 @@ readonly COLLECTOR_UNIT=etc/systemd/system/ostyr-site-collector@.service
 readonly HEALTH_UNIT=etc/systemd/system/ostyr-site-collector-health@.service
 readonly HEALTH_TIMER=etc/systemd/system/ostyr-site-collector-health@.timer
 readonly KEA_UNIT=etc/systemd/system/ostyr-site-kea.service
+readonly OC_UNIT=etc/systemd/system/ostyr-site-opencanary.service
+readonly OC_EXAMPLE="$SITE_DIR/opencanary.example.conf"
+readonly OC_ALT="$TESTS_DIR/opencanary-alt.conf"
+readonly OC_DIGEST=sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960ddb7c73551e4
 readonly UNIT_PATHS=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient /run/systemd/generator.early /etc/systemd/system
     /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
     /run/systemd/generator.late)
@@ -67,6 +71,9 @@ echo "\$@" >>"$ROOT/systemctl.log"
 if [ "\$1" = daemon-reload ] && [ -f "$ROOT/stub/rewrite-unit" ]; then
     printf '[Service]\nUser=root\n' >"$ROOT/etc/systemd/system/ostyr-site-collector@.service"
 fi
+if [ "\$1" = daemon-reload ] && [ -f "$ROOT/stub/rewrite-opencanary-unit" ]; then
+    printf '[Service]\nUser=root\n' >"$ROOT/etc/systemd/system/ostyr-site-opencanary.service"
+fi
 if [ "\$1" = show ]; then
     property="\$3"
     unit="\$5"
@@ -82,6 +89,7 @@ if [ "\$1" = show ]; then
             User | Group) case "\$unit" in ostyr-site-kea.service) echo ostyr-site-kea ;; *) echo "ostyr-site-\$instance" ;; esac ;;
             CapabilityBoundingSet | AmbientCapabilities) case "\$unit" in *health* | ostyr-site-kea.service) echo ;; *) echo cap_net_bind_service ;; esac ;;
             ReadOnlyPaths) echo "/run /dev/shm" ;;
+            Restart) echo on-failure ;;
             PrivateNetwork) echo yes ;;
             RestrictAddressFamilies) echo AF_UNIX ;;
             IPAddressDeny) echo "::/0 0.0.0.0/0" ;;
@@ -99,6 +107,67 @@ echo "\$last:x:\$number:\$number::/nonexistent:/usr/sbin/nologin" >>"$ROOT/etc/p
 echo "\$last:x:\$number:" >>"$ROOT/etc/group"
 STUB
     chmod 0755 "$ROOT/usr/bin/systemctl" "$ROOT/usr/sbin/useradd"
+    make_opencanary_stubs
+}
+
+make_opencanary_stubs() {
+    mkdir -p "$ROOT/skins/nasLogin" "$ROOT/usr/sbin"
+    cat >"$ROOT/usr/bin/docker" <<'STUB'
+#!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+echo "$*" >>"$ROOT/docker.log"
+case "$1" in
+    info)
+        if [ -f "$ROOT/stub/docker-info" ]; then cat "$ROOT/stub/docker-info"; else printf 'name=apparmor\nname=seccomp,profile=builtin\n'; fi
+        ;;
+    pull)
+        [ ! -f "$ROOT/stub/pull-fails" ] || exit 1
+        touch "$ROOT/stub/pulled"
+        ;;
+    image)
+        if [ "$2" = inspect ] && [ "$3" = --format ]; then
+            if [ -f "$ROOT/stub/repodigests" ]; then cat "$ROOT/stub/repodigests"; else echo "thinkst/opencanary@@DIGEST@"; fi
+        else
+            [ -f "$ROOT/stub/pulled" ] || [ -f "$ROOT/stub/image-present" ] || exit 1
+        fi
+        ;;
+    run)
+        script=""
+        previous=""
+        for argument in "$@"; do
+            [ "$previous" != -c ] || script="$argument"
+            previous="$argument"
+        done
+        [ -n "$script" ] || exit 0
+        printf '%s\n' "$script" | sed "s#^SKIN_ROOT = .*#SKIN_ROOT = \"$ROOT/skins\"#" >"$ROOT/validator.py"
+        exec python3 -I "$ROOT/validator.py"
+        ;;
+esac
+STUB
+    sed -i "s#@DIGEST@#$OC_DIGEST#" "$ROOT/usr/bin/docker"
+    cat >"$ROOT/usr/bin/ss" <<'STUB'
+#!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+[ ! -f "$ROOT/stub/ss" ] || cat "$ROOT/stub/ss"
+exit 0
+STUB
+    cat >"$ROOT/usr/bin/ip" <<'STUB'
+#!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+case "$*" in
+    "-4 -o addr show") [ ! -f "$ROOT/stub/addr-extra" ] || cat "$ROOT/stub/addr-extra"; printf '2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\\       valid_lft forever preferred_lft forever\n' ;;
+    "-4 -o route show") [ ! -f "$ROOT/stub/route" ] || cat "$ROOT/stub/route" ;;
+esac
+exit 0
+STUB
+    cat >"$ROOT/usr/sbin/iptables" <<'STUB'
+#!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+echo "$*" >>"$ROOT/iptables.log"
+[ ! -f "$ROOT/stub/no-chain" ] || exit 1
+exit 0
+STUB
+    chmod 0755 "$ROOT/usr/bin/docker" "$ROOT/usr/bin/ss" "$ROOT/usr/bin/ip" "$ROOT/usr/sbin/iptables"
 }
 
 add_account() {
@@ -712,6 +781,373 @@ sums_must_name_three_files() {
     ! SITE_INSTALL_ROOT="$ROOT" /bin/bash -p "$INSTALL" "$copy" --kind kea >"$HARNESS/last.out" 2>&1 && grep -Fq "does not name exactly the three installed files" "$HARNESS/last.out"
 }
 
+oc_run() {
+    run_install --kind opencanary --address 10.0.0.5 --config "$1"
+}
+
+oc_new() {
+    new_root
+    mkdir -p "$HARNESS/cfg"
+}
+
+oc_config() {
+    local name="$1"
+    printf '%s' "$2" >"$HARNESS/cfg/$name.json"
+    printf '%s' "$HARNESS/cfg/$name.json"
+}
+
+oc_refused() {
+    local needle="$1" content="$2"
+    local path
+    oc_new
+    path="$(oc_config candidate "$content")"
+    refused_naming "$needle" oc_run "$path" && [ ! -e "$ROOT/$OC_UNIT" ] && [ ! -e "$ROOT/etc/ostyr-site/opencanary.conf" ]
+}
+
+oc_files_snapshot() {
+    (cd "$ROOT" && find etc usr/local var -type f -printf '%p %i %T@ %m\n' | sort | sha256sum)
+}
+
+oc_snapshot() {
+    (cd "$ROOT" && find etc usr/local var -type f -printf '%p %i %T@ %m\n' | sort | sha256sum && sha256sum <"$ROOT/docker.log")
+}
+
+opencanary_files_match_golden() {
+    oc_new
+    oc_run "$OC_EXAMPLE" || { cat "$HARNESS/last.out"; return 1; }
+    cmp -s "$ROOT/$OC_UNIT" "$EXPECTED_DIR/ostyr-site-opencanary.service" || { echo unit; return 1; }
+    cmp -s "$ROOT/etc/ostyr-site/opencanary.conf" "$EXPECTED_DIR/opencanary.conf" || { echo conf; return 1; }
+    oc_new
+    oc_run "$OC_ALT" || return 1
+    cmp -s "$ROOT/$OC_UNIT" "$EXPECTED_DIR/ostyr-site-opencanary-alt.service" || { echo alt-unit; return 1; }
+}
+
+opencanary_install_layout() {
+    local uid
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    uid="$(awk -F: '$1 == "ostyr-opencanary" { print $3 }' "$ROOT/etc/passwd")"
+    [ "$(cat "$ROOT/useradd.log")" = '--system --user-group --no-create-home --shell /usr/sbin/nologin ostyr-opencanary' ] &&
+        [ "$(stat -c '%u:%g %a' "$ROOT/var/lib/ostyr-site/opencanary")" = "0:0 755" ] &&
+        [ "$(stat -c '%u:%g %a' "$ROOT/var/lib/ostyr-site/opencanary/log")" = "$uid:$uid 755" ] &&
+        [ "$(stat -c '%u:%g %a' "$ROOT/etc/ostyr-site/opencanary.conf")" = "0:0 644" ] &&
+        [ "$(cat "$ROOT/etc/ostyr-site/opencanary.address")" = 10.0.0.5 ] && [ -f "$ROOT/etc/ostyr-site/opencanary.applied" ] &&
+        grep -Fxq 'enable ostyr-site-opencanary.service' "$ROOT/systemctl.log" && grep -Fxq 'start ostyr-site-opencanary.service' "$ROOT/systemctl.log" &&
+        ! grep -q '^restart' "$ROOT/systemctl.log" && grep -Fq -- "--user $uid:$uid" "$ROOT/$OC_UNIT"
+}
+
+opencanary_config_is_the_merged_one() {
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    grep -Fq 'RotatingFileHandler' "$ROOT/etc/ostyr-site/opencanary.conf" && grep -Fq '"maxBytes":10485760' "$ROOT/etc/ostyr-site/opencanary.conf" &&
+        grep -Fq '"backupCount":3' "$ROOT/etc/ostyr-site/opencanary.conf" && grep -Fq '"ip.ignorelist":[]' "$ROOT/etc/ostyr-site/opencanary.conf" &&
+        ! cmp -s "$OC_EXAMPLE" "$ROOT/etc/ostyr-site/opencanary.conf" && [ "$(wc -l <"$ROOT/etc/ostyr-site/opencanary.conf")" -eq 1 ]
+}
+
+opencanary_unit_is_pinned() {
+    local flag
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    for flag in '--pull never' '--dns 192.0.2.1' '--read-only' '--cap-drop ALL' '--security-opt no-new-privileges' '--log-driver none' '--memory 256m' '--pids-limit 64' \
+        '--ulimit fsize=16777216' '--sysctl net.ipv6.conf.all.disable_ipv6=1' '--network ostyr-canary' '--tmpfs /tmp:size=1m' \
+        '-v /etc/ostyr-site/opencanary.conf:/etc/opencanaryd/opencanary.conf:ro' '-v /var/lib/ostyr-site/opencanary/log:/var/log/opencanary' \
+        "docker.io/thinkst/opencanary@$OC_DIGEST" '--entrypoint /opencanary/.venv/bin/twistd'; do
+        grep -Fq -- " $flag" "$ROOT/$OC_UNIT" || { echo "missing: $flag"; return 1; }
+    done
+    for flag in '--privileged' '--cap-add' '--network host' '--net host' '--network=host' '--pid ' '--pid=' '--device' 'docker.sock' '--user root' '--user 0' ' -v /:' '--ipc' '--userns' '--uts'; do
+        ! grep -Fq -- "$flag" "$ROOT/$OC_UNIT" || { echo "present: $flag"; return 1; }
+    done
+    grep -Fq 'ExecStartPre=/usr/bin/docker network inspect ostyr-canary --format' "$ROOT/$OC_UNIT" &&
+        grep -Fxq 'ExecStopPost=/usr/bin/docker rm -f ostyr-opencanary' "$ROOT/$OC_UNIT" && grep -Fxq 'Restart=on-failure' "$ROOT/$OC_UNIT" &&
+        grep -Fxq 'RestartSec=5' "$ROOT/$OC_UNIT" && grep -Fxq 'StartLimitIntervalSec=0' "$ROOT/$OC_UNIT" && grep -Fxq 'TimeoutStopSec=30' "$ROOT/$OC_UNIT" &&
+        grep -Fxq 'ExecStop=-/usr/bin/docker stop -t 10 ostyr-opencanary' "$ROOT/$OC_UNIT" &&
+        [ "$(grep -c '^ExecStartPre=.*iptables.* -I ' "$ROOT/$OC_UNIT")" -eq 2 ] && [ "$(grep -c '^ExecStopPost=-.*iptables.* -D ' "$ROOT/$OC_UNIT")" -eq 2 ]
+}
+
+opencanary_rules_leave_after_the_container() {
+    local rm_line first_rule
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    rm_line="$(grep -n '^ExecStopPost=/usr/bin/docker rm -f' "$ROOT/$OC_UNIT" | cut -d: -f1)"
+    first_rule="$(grep -n '^ExecStopPost=-/usr/sbin/iptables' "$ROOT/$OC_UNIT" | head -n 1 | cut -d: -f1)"
+    [ -n "$rm_line" ] && [ -n "$first_rule" ] && [ "$rm_line" -lt "$first_rule" ]
+}
+
+opencanary_validator_run_is_closed() {
+    local flag
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    for flag in '--pull never' '--network none' '--read-only' '--cap-drop ALL' '--security-opt no-new-privileges' '--log-driver none' '--memory 64m' \
+        '--pids-limit 16' '--entrypoint /opencanary/.venv/bin/python' ' -I -c ' '--user 65534:65534'; do
+        grep -E '^run ' "$ROOT/docker.log" | grep -Fq -- "$flag" || { echo "missing: $flag"; return 1; }
+    done
+    ! grep -E '^run ' "$ROOT/docker.log" | grep -Fq -- '-p ' && [ "$(grep -c '^run ' "$ROOT/docker.log")" -eq 1 ] && grep -Fq 'pull docker.io/thinkst/opencanary@' "$ROOT/docker.log"
+}
+
+opencanary_arguments_refused() {
+    oc_new
+    refused_naming "--config is required" run_install --kind opencanary --address 10.0.0.5 || { echo config; return 1; }
+    refused_naming "--address is required" run_install --kind opencanary --config "$OC_EXAMPLE" || { echo address; return 1; }
+    refused_naming "--listen is refused for the kind opencanary" run_install --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE" --listen 10.0.0.5:514 || { echo listen; return 1; }
+    refused_naming "--source is refused for the kind opencanary" run_install --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE" --source 10.0.0.9 || { echo source; return 1; }
+    refused_naming "--any is refused for the kind opencanary" run_install --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE" --any || { echo any; return 1; }
+    refused_naming "--tenant is refused" run_install --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE" --tenant other || { echo tenant; return 1; }
+    refused_naming "--lease-file is for the kind kea only" run_install --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE" --lease-file /x/kea-leases4.csv ||
+        { echo lease; return 1; }
+    refused_naming "--address is 0.0.0.0" run_install --kind opencanary --address 0.0.0.0 --config "$OC_EXAMPLE" || { echo zero; return 1; }
+    refused_naming "--address is a multicast address" run_install --kind opencanary --address 224.0.0.1 --config "$OC_EXAMPLE" || { echo multicast; return 1; }
+    refused_naming "--address is the broadcast address" run_install --kind opencanary --address 255.255.255.255 --config "$OC_EXAMPLE" || { echo broadcast; return 1; }
+    refused_naming "--address is not an IPv4 address" run_install --kind opencanary --address 10.0.0.05 --config "$OC_EXAMPLE" || { echo canonical; return 1; }
+    refused_naming "is not an address of this host" run_install --kind opencanary --address 10.0.0.6 --config "$OC_EXAMPLE" || { echo foreign; return 1; }
+    refused_naming "--address and --config are for the kind opencanary only" run_install --kind syslog --listen 10.0.0.5:514 --address 10.0.0.5 || { echo other-kind-address; return 1; }
+    refused_naming "--address and --config are for the kind opencanary only" run_install --kind kea --config "$OC_EXAMPLE" || { echo other-kind-config; return 1; }
+}
+
+opencanary_config_file_refusals() {
+    local big
+    oc_new
+    ln -s /etc/passwd "$HARNESS/cfg/link.json"
+    refused_naming "--config is a symbolic link" oc_run "$HARNESS/cfg/link.json" || { echo link; return 1; }
+    rm -f "$HARNESS/cfg/fifo.json"
+    mkfifo "$HARNESS/cfg/fifo.json"
+    refused_naming "--config is not a regular file" oc_run "$HARNESS/cfg/fifo.json" || { echo fifo; return 1; }
+    refused_naming "--config is not a regular file" oc_run "$HARNESS/cfg" || { echo directory; return 1; }
+    refused_naming "--config is not a regular file" oc_run "$HARNESS/cfg/missing.json" || { echo missing; return 1; }
+    big="$HARNESS/cfg/big.json"
+    head -c 65537 /dev/zero | tr '\0' ' ' >"$big"
+    refused_naming "--config is larger than 65536 bytes" oc_run "$big" || { echo big; return 1; }
+    : >"$HARNESS/cfg/empty.json"
+    refused_naming "--config is empty" oc_run "$HARNESS/cfg/empty.json" || { echo empty; return 1; }
+    [ ! -e "$ROOT/$OC_UNIT" ]
+}
+
+opencanary_config_byte_refusals() {
+    oc_refused "holds a byte outside printable ASCII" "$(printf '{\t"ssh.enabled": true}')" || { echo tab; return 1; }
+    oc_refused "holds a byte outside printable ASCII" "$(printf '{"ssh.enabled": true, "telnet.banner": "caf\303\251"}')" || { echo non-ascii; return 1; }
+    oc_refused "holds a byte outside printable ASCII" "$(printf '{"ssh.enabled": true}\r\n')" || { echo cr; return 1; }
+    oc_refused "holds a dollar sign" '{"ssh.enabled": true, "telnet.banner": "${HOME}"}' || { echo dollar; return 1; }
+}
+
+opencanary_validator_refusals() {
+    oc_refused "duplicate key" '{"ssh.enabled": true, "ssh.enabled": false}' || { echo duplicate; return 1; }
+    oc_refused "key logger is not allowed" '{"ssh.enabled": true, "logger": {}}' || { echo logger; return 1; }
+    oc_refused "key ip.ignorelist is not allowed" '{"ssh.enabled": true, "ip.ignorelist": ["10.0.0.0"]}' || { echo ignorelist; return 1; }
+    oc_refused "key https.enabled is not allowed" '{"ssh.enabled": true, "https.enabled": true}' || { echo https; return 1; }
+    oc_refused "key ssh.unknown is not valid for ssh" '{"ssh.enabled": true, "ssh.unknown": 1}' || { echo unknown; return 1; }
+    oc_refused "key ssh.honeycreds is not valid for ssh" '{"ssh.enabled": true, "ssh.honeycreds": []}' || { echo ssh-honeycreds; return 1; }
+    oc_refused "ssh.port is not an integer port" '{"ssh.enabled": true, "ssh.port": 0}' || { echo port0; return 1; }
+    oc_refused "ssh.port is not an integer port" '{"ssh.enabled": true, "ssh.port": 65536}' || { echo port65536; return 1; }
+    oc_refused "ssh.port is not an integer port" '{"ssh.enabled": true, "ssh.port": "22"}' || { echo port-string; return 1; }
+    oc_refused "ssh.port is not an integer port" '{"ssh.enabled": true, "ssh.port": true}' || { echo port-true; return 1; }
+    oc_refused "ssh.enabled is not a boolean" '{"ssh.enabled": 1}' || { echo enabled-one; return 1; }
+    oc_refused "two enabled services share a port" '{"ssh.enabled": true, "ssh.port": 2222, "telnet.enabled": true, "telnet.port": 2222}' || { echo shared-port; return 1; }
+    oc_refused "no service is enabled" '{"ssh.enabled": false}' || { echo none; return 1; }
+    oc_refused "telnet.banner is not a string of at most 128 characters" "{\"telnet.enabled\": true, \"telnet.banner\": \"$(head -c 129 /dev/zero | tr '\0' 'a')\"}" || { echo long; return 1; }
+    oc_refused "telnet.banner holds a character outside printable ASCII" '{"telnet.enabled": true, "telnet.banner": "\u0024{HOME}"}' || { echo escaped-dollar; return 1; }
+    oc_refused "telnet.banner holds a character outside printable ASCII" '{"telnet.enabled": true, "telnet.banner": "a\u001bb"}' || { echo escaped-esc; return 1; }
+    oc_refused "telnet.banner holds a character outside printable ASCII" '{"telnet.enabled": true, "telnet.banner": "a\u000d\u000ab"}' || { echo escaped-crlf; return 1; }
+    oc_refused "http.skin does not name a skin of the image" '{"http.enabled": true, "http.skin": "../../etc"}' || { echo skin-path; return 1; }
+    oc_refused "http.skin does not name a skin of the image" '{"http.enabled": true, "http.skin": "nosuchskin"}' || { echo skin-missing; return 1; }
+    oc_refused "telnet.max_connections is not an integer" '{"telnet.enabled": true, "telnet.max_connections": true}' || { echo limit-bool; return 1; }
+    oc_refused "telnet.honeycreds holds an entry that is not exactly username and password" '{"telnet.enabled": true, "telnet.honeycreds": [{"username": "a"}]}' ||
+        { echo creds; return 1; }
+    oc_refused "config is not a JSON object" '[1]' || { echo array; return 1; }
+    oc_refused "constant" '{"ssh.enabled": true, "ssh.port": NaN}' || { echo nan; return 1; }
+    oc_refused "refused: JSONDecodeError" '{"ssh.enabled": ' || { echo truncated; return 1; }
+}
+
+opencanary_deep_nesting_is_refused() {
+    local nest
+    nest="$(head -c 30000 /dev/zero | tr '\0' '[')"
+    oc_refused "refused:" "$nest" || return 1
+}
+
+opencanary_honeycreds_are_accepted_for_telnet() {
+    oc_new
+    oc_run "$(oc_config creds '{"telnet.enabled": true, "telnet.honeycreds": [{"username": "root", "password": "toor"}]}')" && grep -Fq '"username":"root"' "$ROOT/etc/ostyr-site/opencanary.conf"
+}
+
+opencanary_planted_units_refused() {
+    local directory
+    for directory in "${UNIT_PATHS[@]}"; do
+        oc_new
+        mkdir -p "$ROOT$directory/ostyr-site-opencanary.service.d"
+        refused_naming "ostyr-site-opencanary.service.d already exists in $directory" oc_run "$OC_EXAMPLE" || { echo "drop-in: $directory"; return 1; }
+        if [ "$directory" != /etc/systemd/system ]; then
+            oc_new
+            mkdir -p "$ROOT$directory"
+            : >"$ROOT$directory/ostyr-site-opencanary.service"
+            refused_naming "ostyr-site-opencanary.service already exists in $directory" oc_run "$OC_EXAMPLE" || { echo "unit: $directory"; return 1; }
+        fi
+    done
+    oc_new
+    mkdir -p "$ROOT/etc/systemd/system"
+    ln -s /dev/null "$ROOT/etc/systemd/system/ostyr-site-opencanary.service"
+    refused_naming "is not a regular file" oc_run "$OC_EXAMPLE"
+}
+
+opencanary_busy_ports_refused() {
+    local listing
+    for listing in 'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*' 'tcp LISTEN 0 128 *:22 *:*' 'tcp LISTEN 0 128 [::]:22 [::]:*' 'tcp LISTEN 0 128 10.0.0.5:22 0.0.0.0:*' \
+        'udp UNCONN 0 0 0.0.0.0:161 0.0.0.0:*' 'udp UNCONN 0 0 10.0.0.5:161 0.0.0.0:*'; do
+        oc_new
+        printf '%s\n' "$listing" >"$ROOT/stub/ss"
+        refused_naming "is already bound on 10.0.0.5 or on every address" oc_run "$OC_EXAMPLE" || { echo "accepted: $listing"; return 1; }
+        [ ! -e "$ROOT/$OC_UNIT" ] || { echo "written: $listing"; return 1; }
+    done
+    for listing in 'tcp LISTEN 0 128 10.0.0.9:22 0.0.0.0:*' 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*' 'udp UNCONN 0 0 0.0.0.0:22 0.0.0.0:*' 'tcp LISTEN 0 128 [::1]:22 [::]:*'; do
+        oc_new
+        printf '%s\n' "$listing" >"$ROOT/stub/ss"
+        oc_run "$OC_EXAMPLE" || { echo "refused: $listing"; return 1; }
+    done
+}
+
+opencanary_docker_refusals() {
+    oc_new
+    rm "$ROOT/usr/bin/docker"
+    refused_naming "/usr/bin/docker is missing or not a root-owned executable" oc_run "$OC_EXAMPLE" || { echo missing; return 1; }
+    oc_new
+    chown 65534 "$ROOT/usr/bin/docker"
+    refused_naming "/usr/bin/docker is missing or not a root-owned executable" oc_run "$OC_EXAMPLE" || { echo owner; return 1; }
+    oc_new
+    chmod 0775 "$ROOT/usr/bin/docker"
+    refused_naming "/usr/bin/docker is missing or not a root-owned executable" oc_run "$OC_EXAMPLE" || { echo mode; return 1; }
+    oc_new
+    mv "$ROOT/usr/bin/docker" "$ROOT/usr/bin/docker-real"
+    ln -s docker-real "$ROOT/usr/bin/docker"
+    refused_naming "/usr/bin/docker is missing or not a root-owned executable" oc_run "$OC_EXAMPLE" || { echo link; return 1; }
+    oc_new
+    printf 'thinkst/opencanary@sha256:%064d\n' 0 >"$ROOT/stub/repodigests"
+    refused_naming "does not carry the pinned digest" oc_run "$OC_EXAMPLE" || { echo digest; return 1; }
+    oc_new
+    printf 'thinkst/opencanary:latest\nother/image@%s\n' "$OC_DIGEST" >"$ROOT/stub/repodigests"
+    refused_naming "does not carry the pinned digest" oc_run "$OC_EXAMPLE" || { echo digest-name; return 1; }
+    oc_new
+    : >"$ROOT/stub/pull-fails"
+    refused_naming "docker pull of docker.io/thinkst/opencanary@$OC_DIGEST failed" oc_run "$OC_EXAMPLE" || { echo pull; return 1; }
+    oc_new
+    printf 'name=apparmor\nname=rootless\n' >"$ROOT/stub/docker-info"
+    refused_naming "runs rootless or with userns-remap" oc_run "$OC_EXAMPLE" || { echo rootless; return 1; }
+    oc_new
+    printf 'name=seccomp\nname=userns\n' >"$ROOT/stub/docker-info"
+    refused_naming "runs rootless or with userns-remap" oc_run "$OC_EXAMPLE" || { echo userns; return 1; }
+    oc_new
+    : >"$ROOT/stub/no-chain"
+    refused_naming "the chain DOCKER-USER does not exist" oc_run "$OC_EXAMPLE" || { echo chain; return 1; }
+    oc_new
+    printf '172.29.250.0/24 dev eth9 proto kernel scope link src 172.29.250.1\n' >"$ROOT/stub/route"
+    refused_naming "a route overlaps the canary network 172.29.250.0/24" oc_run "$OC_EXAMPLE" || { echo route; return 1; }
+    oc_new
+    printf '172.29.250.0/24 dev ocbr0 proto kernel scope link src 172.29.250.1\n' >"$ROOT/stub/route"
+    oc_run "$OC_EXAMPLE"
+}
+
+opencanary_image_is_not_pulled_twice() {
+    oc_new
+    : >"$ROOT/stub/image-present"
+    oc_run "$OC_EXAMPLE" && ! grep -q '^pull ' "$ROOT/docker.log"
+}
+
+opencanary_rerun_changes_nothing() {
+    local before after
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    before="$(oc_snapshot)"
+    : >"$ROOT/systemctl.log"
+    oc_run "$OC_EXAMPLE" || { cat "$HARNESS/last.out"; return 1; }
+    after="$(oc_snapshot)"
+    [ "$before" = "$after" ] && ! grep -q '^restart' "$ROOT/systemctl.log" && [ "$(wc -l <"$ROOT/useradd.log")" -eq 1 ]
+}
+
+opencanary_apply_of_a_services_only_change() {
+    local before_unit
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    before_unit="$(sha256sum <"$ROOT/$OC_UNIT")"
+    sed 's/"mysql.banner": "[^"]*"/"mysql.banner": "5.7.99"/' "$OC_EXAMPLE" >"$HARNESS/cfg/changed.json"
+    : >"$ROOT/systemctl.log"
+    oc_run "$HARNESS/cfg/changed.json" || { cat "$HARNESS/last.out"; return 1; }
+    grep -Fq '5.7.99' "$ROOT/etc/ostyr-site/opencanary.conf" && [ "$(sha256sum <"$ROOT/$OC_UNIT")" = "$before_unit" ] &&
+        [ "$(grep -c '^restart ostyr-site-opencanary.service$' "$ROOT/systemctl.log")" -eq 1 ] && ! grep -q '^start ' "$ROOT/systemctl.log"
+}
+
+opencanary_apply_of_a_port_set_change() {
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    : >"$ROOT/systemctl.log"
+    oc_run "$OC_ALT" || { cat "$HARNESS/last.out"; return 1; }
+    cmp -s "$ROOT/$OC_UNIT" "$EXPECTED_DIR/ostyr-site-opencanary-alt.service" && [ "$(grep -c '^restart ostyr-site-opencanary.service$' "$ROOT/systemctl.log")" -eq 1 ] &&
+        grep -Fq -- '-p 10.0.0.5:1161:1161/udp' "$ROOT/$OC_UNIT" && ! grep -Fq -- '-p 10.0.0.5:22:22' "$ROOT/$OC_UNIT"
+}
+
+opencanary_invalid_apply_changes_nothing() {
+    local before after
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    before="$(oc_files_snapshot)"
+    : >"$ROOT/systemctl.log"
+    refused_naming "key logger is not allowed" oc_run "$(oc_config bad '{"ssh.enabled": true, "logger": {}}')" || return 1
+    after="$(oc_files_snapshot)"
+    [ "$before" = "$after" ] || { echo files; return 1; }
+    ! grep -q '^restart' "$ROOT/systemctl.log"
+}
+
+opencanary_changed_address_refused() {
+    oc_new
+    oc_run "$OC_EXAMPLE" || return 1
+    printf '3: eth1    inet 10.0.0.7/24 brd 10.0.0.255 scope global eth1\n' >"$ROOT/stub/addr-extra"
+    refused_naming "names another address than --address 10.0.0.7" run_install --kind opencanary --address 10.0.0.7 --config "$OC_EXAMPLE"
+}
+
+opencanary_directory_refusals() {
+    oc_new
+    mkdir -p "$ROOT/var/lib/real" "$ROOT/var/lib/ostyr-site/opencanary"
+    chmod 0755 "$ROOT/var/lib/ostyr-site/opencanary"
+    ln -s ../../real "$ROOT/var/lib/ostyr-site/opencanary/log"
+    refused_naming "/var/lib/ostyr-site/opencanary/log is not a real directory owned by ostyr-opencanary" oc_run "$OC_EXAMPLE" || { echo link; return 1; }
+    [ -z "$(ls "$ROOT/var/lib/real")" ] || { echo written-through; return 1; }
+    oc_new
+    mkdir -p "$ROOT/var/lib/ostyr-site/opencanary/log"
+    chmod 0755 "$ROOT/var/lib/ostyr-site/opencanary"
+    refused_naming "/var/lib/ostyr-site/opencanary/log is not a real directory owned by ostyr-opencanary" oc_run "$OC_EXAMPLE" || { echo owner; return 1; }
+    oc_new
+    mkdir -p "$ROOT/var/lib/ostyr-site/opencanary"
+    chmod 0700 "$ROOT/var/lib/ostyr-site/opencanary"
+    refused_naming "/var/lib/ostyr-site/opencanary is not a real directory owned by root:root with mode 0755" oc_run "$OC_EXAMPLE" || { echo mode; return 1; }
+    oc_new
+    mkdir -p "$ROOT/etc/ostyr-site"
+    ln -s /etc/passwd "$ROOT/etc/ostyr-site/opencanary.conf"
+    refused_naming "/etc/ostyr-site/opencanary.conf is not a regular file" oc_run "$OC_EXAMPLE"
+}
+
+opencanary_loaded_unit_is_read_back() {
+    local property
+    oc_new
+    printf '/etc/systemd/system/ostyr-site-opencanary.service.d/evil.conf\n' >"$ROOT/stub/ostyr-site-opencanary.service.DropInPaths"
+    refused_naming "ostyr-site-opencanary.service has drop-in files" oc_run "$OC_EXAMPLE" || { echo drop-in; return 1; }
+    oc_new
+    printf 'always\n' >"$ROOT/stub/ostyr-site-opencanary.service.Restart"
+    refused_naming "Restart of ostyr-site-opencanary.service is 'always" oc_run "$OC_EXAMPLE" || { echo restart; return 1; }
+    oc_new
+    printf 'yes\n' >"$ROOT/stub/ostyr-site-opencanary.service.NeedDaemonReload"
+    refused_naming "changed on disk after the reload" oc_run "$OC_EXAMPLE" || { echo reload; return 1; }
+    oc_new
+    : >"$ROOT/stub/rewrite-opencanary-unit"
+    refused_naming "is not the rendered unit" oc_run "$OC_EXAMPLE"
+}
+
+opencanary_tests_are_gated_by_the_stage() {
+    oc_new
+    refused_naming "the stage" run_install_stage "$HARNESS/no-such-stage" --kind opencanary --address 10.0.0.5 --config "$OC_EXAMPLE"
+}
+
+run_install_stage() {
+    local stage="$1"
+    shift
+    SITE_INSTALL_ROOT="$ROOT" /bin/bash -p "$INSTALL" "$stage" "$@" >"$HARNESS/last.out" 2>&1
+}
+
+
 run_checks() {
     make_stage
     expect kea_unit_matches_golden_and_is_hardened kea_unit_matches_golden_and_is_hardened
@@ -758,6 +1194,30 @@ run_checks() {
     expect account_refusals account_refusals
     expect state_root_must_be_a_real_root_directory state_root_must_be_a_real_root_directory
     expect instance_directory_is_root_owned_and_leaves_are_checked instance_directory_is_root_owned_and_leaves_are_checked
+    expect opencanary_files_match_golden opencanary_files_match_golden
+    expect opencanary_install_layout opencanary_install_layout
+    expect opencanary_config_is_the_merged_one opencanary_config_is_the_merged_one
+    expect opencanary_unit_is_pinned opencanary_unit_is_pinned
+    expect opencanary_rules_leave_after_the_container opencanary_rules_leave_after_the_container
+    expect opencanary_validator_run_is_closed opencanary_validator_run_is_closed
+    expect opencanary_arguments_refused opencanary_arguments_refused
+    expect opencanary_config_file_refusals opencanary_config_file_refusals
+    expect opencanary_config_byte_refusals opencanary_config_byte_refusals
+    expect opencanary_validator_refusals opencanary_validator_refusals
+    expect opencanary_deep_nesting_is_refused opencanary_deep_nesting_is_refused
+    expect opencanary_honeycreds_are_accepted_for_telnet opencanary_honeycreds_are_accepted_for_telnet
+    expect opencanary_planted_units_refused opencanary_planted_units_refused
+    expect opencanary_busy_ports_refused opencanary_busy_ports_refused
+    expect opencanary_docker_refusals opencanary_docker_refusals
+    expect opencanary_image_is_not_pulled_twice opencanary_image_is_not_pulled_twice
+    expect opencanary_rerun_changes_nothing opencanary_rerun_changes_nothing
+    expect opencanary_apply_of_a_services_only_change opencanary_apply_of_a_services_only_change
+    expect opencanary_apply_of_a_port_set_change opencanary_apply_of_a_port_set_change
+    expect opencanary_invalid_apply_changes_nothing opencanary_invalid_apply_changes_nothing
+    expect opencanary_changed_address_refused opencanary_changed_address_refused
+    expect opencanary_directory_refusals opencanary_directory_refusals
+    expect opencanary_loaded_unit_is_read_back opencanary_loaded_unit_is_read_back
+    expect opencanary_tests_are_gated_by_the_stage opencanary_tests_are_gated_by_the_stage
     printf 'static-test: %d failure(s)\n' "$failures"
     [ "$failures" -eq 0 ]
 }
@@ -773,12 +1233,61 @@ mutant() {
     if cmp -s "$copy/install.sh" "$INSTALL"; then
         printf 'FAIL mutant %s changed nothing\n' "$name"
         mutant_failures=$((mutant_failures + 1))
-    elif env SITE_DIR="$copy" "$copy/tests/static-test.sh" >"$HARNESS/mutant.out" 2>&1; then
+    elif env SITE_DIR="$copy" CHECKS_ONLY="${MUTANT_CHECKS:-.}" "$copy/tests/static-test.sh" >"$HARNESS/mutant.out" 2>&1; then
         printf 'FAIL mutant %s survived\n' "$name"
         mutant_failures=$((mutant_failures + 1))
     else
         printf 'ok   mutant %s refused: %s\n' "$name" "$(grep -m1 '^FAIL' "$HARNESS/mutant.out")"
     fi
+}
+
+ocmutant() {
+    local name="$1" checks="$2"
+    shift 2
+    MUTANT_CHECKS="$checks" mutant "$name" "$@"
+}
+
+run_opencanary_mutants() {
+    local pinned=opencanary_unit_is_pinned
+    ocmutant oc_image_as_tag "$pinned|opencanary_files_match_golden" 's/^\(readonly OPENCANARY_IMAGE=.*\)@sha256:[0-9a-f]*$/\1:latest/'
+    ocmutant oc_cap_add "$pinned" 's/ --cap-drop ALL --security-opt no-new-privileges --read-only/ --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges --read-only/'
+    ocmutant oc_privileged "$pinned" 's/ --cap-drop ALL --security-opt no-new-privileges --read-only/ --privileged --cap-drop ALL --security-opt no-new-privileges --read-only/'
+    ocmutant oc_network_host "$pinned" 's/--name \$OPENCANARY_CONTAINER --network \$OPENCANARY_NETWORK --user/--name $OPENCANARY_CONTAINER --network host --user/'
+    ocmutant oc_read_only_removed "$pinned" 's/ --read-only --tmpfs \/tmp:size=1m/ --tmpfs \/tmp:size=1m/'
+    ocmutant oc_user_root "$pinned" 's/--user \$ACCOUNT_UID:\$ACCOUNT_GID/--user root/'
+    ocmutant oc_log_driver_removed "$pinned" 's/ --sysctl net.ipv6.conf.all.disable_ipv6=1 --log-driver none/ --sysctl net.ipv6.conf.all.disable_ipv6=1/'
+    ocmutant oc_dns_flag_removed "$pinned|opencanary_files_match_golden" 's/ --dns \$OPENCANARY_DNS --memory/ --memory/'
+    ocmutant oc_docker_socket "$pinned" 's/ --memory 256m --pids-limit 64/ -v \/var\/run\/docker.sock:\/var\/run\/docker.sock --memory 256m --pids-limit 64/'
+    ocmutant oc_log_directory_at_root "$pinned" 's/:\/var\/log\/opencanary \\\\$/:\/ \\\\/'
+    ocmutant oc_pull_never_dropped_unit "$pinned" 's/run --rm --pull never --name/run --rm --name/'
+    ocmutant oc_pull_never_dropped_validator "opencanary_validator_run_is_closed" 's/run --rm -i --pull never --network none/run --rm -i --network none/'
+    ocmutant oc_validator_network_open "opencanary_validator_run_is_closed" 's/ --pull never --network none --read-only/ --pull never --read-only/'
+    ocmutant oc_validator_allows_logger "opencanary_validator_refusals" 's/^    elif service not in ORDER:$/    elif service not in ORDER and key != "logger":/'
+    ocmutant oc_validator_accepts_bool_port "opencanary_validator_refusals" 's/if kind == "port" and (type(value) is not int or/if kind == "port" and (not isinstance(value, int) or/'
+    ocmutant oc_validator_skips_decoded_strings "opencanary_validator_refusals" 's/ or c in "\$\\\\" for c in value/ for c in value/'
+    ocmutant oc_validator_skin_unchecked "opencanary_validator_refusals" 's/^    if kind == "skin" and not (SKIN_RE.fullmatch(value) and os.path.isdir(os.path.join(SKIN_ROOT, value))):$/    if False:/'
+    ocmutant oc_validator_shared_port_accepted "opencanary_validator_refusals" 's/^    if len(set(numbers)) != len(numbers):$/    if False:/'
+    ocmutant oc_port_conflict_unchecked "opencanary_busy_ports_refused" '/^        refuse_busy_opencanary_ports$/d'
+    ocmutant oc_wildcard_v6_not_seen "opencanary_busy_ports_refused" 's/ || local_address == "\[::\]")/)/'
+    ocmutant oc_egress_rule_removed "$pinned" '/^ExecStartPre=\$IPTABLES_PATH -w 5 -I INPUT/d'
+    ocmutant oc_config_from_operator "opencanary_config_is_the_merged_one|opencanary_files_match_golden" 's/^    printf .%s\\n. "\$first" >"\$WORK\/opencanary.conf"$/    cp "$WORK\/candidate.json" "$WORK\/opencanary.conf"/'
+    ocmutant oc_restart_removed "$pinned" '/^Restart=on-failure$/d'
+    ocmutant oc_network_readback_removed "$pinned" "/^ExecStartPre=\\\$DOCKER_PATH network inspect/d"
+    ocmutant oc_rules_removed_before_container "opencanary_rules_leave_after_the_container" 's/^ExecStopPost=\$DOCKER_PATH rm -f \$OPENCANARY_CONTAINER$/ExecStopPost=-\/bin\/true/'
+    ocmutant oc_digest_unchecked "opencanary_docker_refusals" 's/^    grep -Fxq -- "\$OPENCANARY_REPO_DIGEST" <<<"\$digests" .*/    true/'
+    ocmutant oc_userns_accepted "opencanary_docker_refusals" 's/^        \*rootless\* | \*userns\*) fail .*/        *rootless* | *userns*) ;;/'
+    ocmutant oc_chain_unchecked "opencanary_docker_refusals" 's/^    "\$DEST\$IPTABLES_PATH" -w 5 -S DOCKER-USER >\/dev\/null 2>&1 ||$/    true ||/'
+    ocmutant oc_address_change_accepted "opencanary_changed_address_refused" 's/^        \[ "\$(cat "\$DEST\$CONFIG_DIR\/\$OPENCANARY_ADDRESS_FILE")" = "\$ADDRESS" \] ||$/        true ||/'
+    ocmutant oc_foreign_address_accepted "opencanary_arguments_refused" 's/^        fail "--address \$ADDRESS is not an address of this host.*/        true/'
+    ocmutant oc_symlink_config_followed "opencanary_config_file_refusals" 's/^    \[ ! -L "\$CONFIG_ARG" \] || fail.*/    true/'
+    ocmutant oc_config_cap_removed "opencanary_config_file_refusals" 's/^    \[ "\$size" -le "\$OPENCANARY_MAX_CONFIG_BYTES" \] || fail.*/    true/'
+    ocmutant oc_dollar_accepted "opencanary_config_byte_refusals" '/^    ! grep -qF .\$. "\$WORK\/candidate.json"/d'
+    ocmutant oc_tab_accepted "opencanary_config_byte_refusals" "s/tr -d '\\\\n -~'/tr -d '\\\\n\\\\t -~'/"
+    ocmutant oc_planted_unit_ignored "opencanary_planted_units_refused" 's/^        refuse_planted_opencanary_units$/        true/'
+    ocmutant oc_loaded_unit_unchecked "opencanary_loaded_unit_is_read_back" '/^        check_loaded_opencanary_unit$/d'
+    ocmutant oc_invalid_apply_writes_first "opencanary_invalid_apply_changes_nothing" 's/^        validate_opencanary_config$/        cp "$WORK\/candidate.json" "$DEST$CONFIG_DIR\/$OPENCANARY_CONF"; validate_opencanary_config/'
+    ocmutant oc_rerun_restarts "opencanary_rerun_changes_nothing" 's/^            "\$SYSTEMCTL" start "\$OPENCANARY_UNIT"$/            "$SYSTEMCTL" restart "$OPENCANARY_UNIT"/'
+    ocmutant oc_log_leaf_unchecked "opencanary_directory_refusals" 's/^    LEAVES=(log)$/    LEAVES=()/'
 }
 
 run_mutants() {
@@ -877,6 +1386,7 @@ run_mutants() {
     mutant kea_binary_not_in_sums 's/^usr\/local\/bin\/\$KEA_BINARY"$/x"/'
     mutant kea_settings_tenant_changed 's/^tenant: "\$TENANT"$/tenant: "all"/'
     mutant kea_interval_changed 's/^readonly KEA_INTERVAL_SECONDS=5$/readonly KEA_INTERVAL_SECONDS=9999/'
+    run_opencanary_mutants
     printf 'mutants: %d surviving\\n' "$mutant_failures"
     [ "$mutant_failures" -eq 0 ]
 }

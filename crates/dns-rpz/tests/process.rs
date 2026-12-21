@@ -12,7 +12,7 @@ use dns_rpz::process::{parse_args, run_service, run_service_with, signal_waiter}
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR2};
 use signal_hook::low_level::raise;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -229,6 +229,11 @@ fn applied_runner(_program: &str, _arguments: &[String], _deadline: Duration) ->
 }
 
 
+fn input_runner(_program: &str, _arguments: &[String], _input: &[u8], _deadline: Duration) -> io::Result<CommandStatus> {
+    Ok(CommandStatus::Success)
+}
+
+
 fn failed_runner(_program: &str, _arguments: &[String], _deadline: Duration) -> io::Result<CommandStatus> {
     Ok(CommandStatus::Failed(Some(1)))
 }
@@ -283,6 +288,7 @@ fn the_production_entry_removes_the_stale_file_and_touches_after_a_published_rou
         &mut Vec::new(),
         applied_runner,
         served_readback,
+        input_runner,
     )?;
     assert_eq!(end, LoopEnd::Stopped);
     assert!(fs::symlink_metadata(&path)?.is_file());
@@ -299,11 +305,102 @@ fn the_production_entry_leaves_no_file_after_an_unpublished_round_and_refuses_a_
     write_heartbeat_files(dir.path(), &path)?;
     symlink(dir.path().join("zone.db"), &path)?;
     let arguments = service_arguments(dir.path());
-    let end = run_service_with(&arguments, &|_interval| true, MAX_ROUNDS, &mut Vec::new(), failed_runner, stale_readback)?;
+    let end = run_service_with(
+        &arguments,
+        &|_interval| true,
+        MAX_ROUNDS,
+        &mut Vec::new(),
+        failed_runner,
+        stale_readback,
+        input_runner,
+    )?;
     assert_eq!(end, LoopEnd::Stopped);
     assert!(fs::symlink_metadata(&path).is_err());
     write_heartbeat_files(dir.path(), &dir.path().join("zone.db"))?;
-    let shared = run_service_with(&arguments, &|_interval| true, MAX_ROUNDS, &mut Vec::new(), failed_runner, stale_readback);
+    let shared = run_service_with(
+        &arguments,
+        &|_interval| true,
+        MAX_ROUNDS,
+        &mut Vec::new(),
+        failed_runner,
+        stale_readback,
+        input_runner,
+    );
     assert!(matches!(shared, Err(ServiceError::Invalid(_))));
+    Ok(())
+}
+
+
+static CALL_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+
+const SPLIT_COMMANDS: usize = 3;
+
+
+fn recording_input_runner(_program: &str, arguments: &[String], _input: &[u8], _deadline: Duration) -> io::Result<CommandStatus> {
+    let word = arguments.first().ok_or_else(|| io::Error::other("no argument"))?;
+    let log = CALL_LOG.get().ok_or_else(|| io::Error::other("no call log"))?;
+    let mut handle = fs::OpenOptions::new().create(true).append(true).open(log)?;
+    writeln!(handle, "{word}")?;
+    Ok(CommandStatus::Success)
+}
+
+
+fn split_listing(_program: &str, arguments: &[String], _deadline: Duration) -> io::Result<String> {
+    if arguments.first().is_some_and(|word| word == "list_local_data") {
+        let text = fs::read_to_string(SPLIT_DIR.get().ok_or_else(|| io::Error::other("no split path"))?.join("split.conf"))?;
+        Ok(text
+            .lines()
+            .filter_map(|line| line.strip_prefix("local-data: \""))
+            .filter_map(|line| line.strip_suffix('"'))
+            .map(|line| format!("{line}\n"))
+            .collect())
+    } else {
+        let zone = fs::read_to_string(SPLIT_DIR.get().ok_or_else(|| io::Error::other("no split path"))?.join("zone.db"))?;
+        let serial = zone
+            .lines()
+            .find(|line| line.contains(" SOA "))
+            .and_then(|line| line.split_whitespace().nth(SOA_SERIAL_INDEX))
+            .ok_or_else(|| io::Error::other("no SOA"))?;
+        Ok(format!("rpz.example.org.\tserial {serial}\n"))
+    }
+}
+
+
+static SPLIT_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+
+#[test]
+fn the_production_entry_publishes_the_split_zone_when_the_service_file_names_it() -> TestResult {
+    logging::init_logging();
+    let dir = tempdir()?;
+    let beat_dir = tempdir()?;
+    write_heartbeat_files(dir.path(), &beat_dir.path().join("heartbeat"))?;
+    let base = dir.path().display();
+    let settings = fs::read_to_string(dir.path().join("service.yaml"))?;
+    replace_file(
+        &dir.path().join("service.yaml"),
+        &format!("{settings}split:\n  source_file: {base}/split-horizon.yaml\n  zone_file: {base}/split.conf\n"),
+    )?;
+    fs::write(
+        dir.path().join("split-horizon.yaml"),
+        "zone: home.example.org\nrecords:\n  - name: nas.home.example.org\n    type: a\n    value: 192.0.2.10\n",
+    )?;
+    assert!(SPLIT_DIR.set(dir.path().to_path_buf()).is_ok());
+    assert!(CALL_LOG.set(dir.path().join("calls.log")).is_ok());
+    let mut report = Vec::new();
+    let end = run_service_with(
+        &service_arguments(dir.path()),
+        &|_interval| true,
+        MAX_ROUNDS,
+        &mut report,
+        applied_runner,
+        split_listing,
+        recording_input_runner,
+    )?;
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(fs::read_to_string(dir.path().join("split.conf"))?.contains("local-data: \"nas.home.example.org. 60 IN A 192.0.2.10\""));
+    assert_eq!(fs::read_to_string(dir.path().join("calls.log"))?.lines().count(), SPLIT_COMMANDS);
+    assert!(String::from_utf8(report)?.contains("\"sha256\""));
     Ok(())
 }

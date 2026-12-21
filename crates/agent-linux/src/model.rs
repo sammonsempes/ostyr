@@ -574,11 +574,12 @@ pub struct SuricataCounts {
 }
 
 
-/// The followed file kept between rounds, with the path it was opened from.
+/// The followed file kept between rounds, with the path it was opened from and the position its cursor file holds.
 #[derive(Clone, Debug)]
 pub struct SuricataHeld {
     pub path: PathBuf,
     pub follower: ndr::model::Follower,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -601,6 +602,7 @@ pub struct SuricataEnv {
     pub line_limit: usize,
     pub spawn: SpawnFn,
     pub host: Option<String>,
+    pub store: crate::types::StoreCursorFn,
 }
 
 
@@ -659,6 +661,21 @@ pub struct DockerCounts {
     pub rotated_unread_bytes: u64,
     pub missed_bytes: u64,
     pub read_failed: u64,
+    pub names_unreadable: u64,
+    pub names_too_big: u64,
+    pub names_bad_json: u64,
+    pub names_mismatch: u64,
+    pub names_too_many_labels: u64,
+    pub names_refused: u64,
+}
+
+
+/// The name and the Compose service a container's creator chose, the rounds since they were read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockerNames {
+    pub container: Option<String>,
+    pub service: Option<String>,
+    pub age: u32,
 }
 
 
@@ -668,6 +685,7 @@ pub struct DockerFollowed {
     pub follower: ndr::model::Follower,
     pub dir: Arc<OwnedFd>,
     pub idle_rounds: u32,
+    pub names: DockerNames,
 }
 
 

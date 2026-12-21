@@ -39,7 +39,7 @@ pub const SURICATA_TEMPORARY_SUFFIX: &str = ".tmp";
 pub const SURICATA_CURSOR_SUFFIX: &str = ".suricata-cursor";
 
 
-/// Lines read by one follower tick: a round of many lines is a series of ticks, each appended and stored on its own, so memory stays at this many bounded lines.
+/// Lines read by one follower tick: a round of many lines is a series of ticks, each appended on its own and the cursor stored once at the end of the round, so memory stays at this many bounded lines.
 pub const SURICATA_TICK_LINES: usize = 500;
 
 
@@ -55,6 +55,10 @@ pub const SURICATA_SPOOL_DIVISOR: u64 = 16;
 pub const SURICATA_DISABLED_RECHECK_SECONDS: u64 = 60;
 
 
+/// The position no follower has: a cursor that was refused or replaced is stored again at the end of the first round.
+pub const UNSTORED: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
+
+
 /// The file name of the cursor in the state directory and the one of its temporary file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateNames {
@@ -63,12 +67,21 @@ pub struct StateNames {
 }
 
 
-/// The follower between two ticks of a round, the counts so far and whether the round is over.
+/// The follower between two ticks of a round, the counts so far, whether the round is over and the position last written to the cursor file.
 #[derive(Debug)]
 pub struct SuricataProgress {
     pub follower: Follower,
     pub counts: SuricataCounts,
     pub done: bool,
+    pub stored: (u64, u64, u64),
+}
+
+
+/// A follower opened or kept, with the position its cursor file holds.
+#[derive(Debug)]
+pub struct Opened {
+    pub follower: Follower,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -246,13 +259,23 @@ pub fn suricata_pause(settings: &SuricataSettings, elapsed: u64) -> u64 {
 }
 
 
+/// The position the cursor file holds after an open: the follower's own when there was no cursor or it was used as is (`refused` is 0), else `UNSTORED`.
+pub fn stored_after_open(follower: &Follower, refused: u64) -> (u64, u64, u64) {
+    if refused > 0 {
+        UNSTORED
+    } else {
+        position(follower)
+    }
+}
+
+
 /// Opens the file at the first round, or after the path setting changed: the saved cursor when the bytes it fingerprints are there, else from the start. A refusal is counted, never fatal.
 pub fn open_followed(
     env: &SuricataEnv,
     settings: &SuricataSettings,
     limits: &Limits,
     names: &StateNames,
-) -> Result<(Option<Follower>, SuricataCounts), SourceError> {
+) -> Result<(Option<Opened>, SuricataCounts), SourceError> {
     let fd = state_fd(env)?;
     let (saved, unreadable) = match load_state(&fd, &names.name) {
         Ok(found) => (found, 0),
@@ -272,7 +295,10 @@ pub fn open_followed(
     let judged = resumed.and_then(|(follower, seen)| check_owner(&follower.file, geteuid().as_raw()).map(|()| (follower, seen)));
     Ok(match judged {
         Ok((follower, seen)) => (
-            Some(follower),
+            Some(Opened {
+                stored: stored_after_open(&follower, unreadable + replaced + seen.rotated_while_down + seen.eve_truncated),
+                follower,
+            }),
             SuricataCounts {
                 rotated_while_down: seen.rotated_while_down,
                 truncated: seen.eve_truncated,
@@ -295,9 +321,15 @@ pub fn attach(
     limits: &Limits,
     names: &StateNames,
     held: Option<SuricataHeld>,
-) -> Result<(Option<Follower>, SuricataCounts), SourceError> {
+) -> Result<(Option<Opened>, SuricataCounts), SourceError> {
     match held.filter(|kept| kept.path == settings.eve_path) {
-        Some(kept) => Ok((Some(kept.follower), SuricataCounts::default())),
+        Some(kept) => Ok((
+            Some(Opened {
+                follower: kept.follower,
+                stored: kept.stored,
+            }),
+            SuricataCounts::default(),
+        )),
         None => open_followed(env, settings, limits, names),
     }
 }
@@ -315,23 +347,27 @@ pub fn store_cursor(env: &SuricataEnv, names: &StateNames, follower: &Follower) 
 }
 
 
-/// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again), else the cursor is stored.
+/// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again). The cursor is stored here only when the follower switched to another file; every other tick leaves it to the end of the round.
 pub fn commit(env: &SuricataEnv, names: &StateNames, cap: u64, state: SuricataProgress, ticked: Ticked) -> Result<SuricataProgress, SourceError> {
     let (chunk, found) = classify(&ticked.lines, env.line_limit, env.host.as_deref())?;
     let moved = position(&state.follower) != position(&ticked.follower);
     let written = chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?;
     if written {
-        let failed = if moved { store_cursor(env, names, &ticked.follower)? } else { 0 };
         let this_tick = SuricataCounts {
             spooled: chunk.len() as u64,
-            cursor_failed: failed,
             ..add_counts(found, follow_counts(&ticked.counts))
         };
-        Ok(SuricataProgress {
+        let progress = SuricataProgress {
             follower: ticked.follower,
             counts: add_counts(state.counts, this_tick),
             done: !moved,
-        })
+            stored: state.stored,
+        };
+        if state.follower.inode == progress.follower.inode {
+            Ok(progress)
+        } else {
+            store_position(env, names, progress)
+        }
     } else {
         Ok(SuricataProgress {
             counts: SuricataCounts {
@@ -340,6 +376,25 @@ pub fn commit(env: &SuricataEnv, names: &StateNames, cap: u64, state: SuricataPr
             },
             done: true,
             ..state
+        })
+    }
+}
+
+
+/// Stores the cursor of the follower when its position is not the one last stored; a failure is counted and the stored position stays, so the next store retries.
+pub fn store_position(env: &SuricataEnv, names: &StateNames, progress: SuricataProgress) -> Result<SuricataProgress, SourceError> {
+    let here = position(&progress.follower);
+    if here == progress.stored {
+        Ok(progress)
+    } else {
+        let failed = (env.store)(env, names, &progress.follower)?;
+        Ok(SuricataProgress {
+            counts: SuricataCounts {
+                cursor_failed: progress.counts.cursor_failed + failed,
+                ..progress.counts
+            },
+            stored: if failed == 0 { here } else { progress.stored },
+            ..progress
         })
     }
 }
@@ -390,10 +445,11 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
     validate_limits(&limits)?;
     let names = state_names(env)?;
     let (attached, opened) = attach(env, settings, &limits, &names, held)?;
-    let first = attached.map(|follower| SuricataProgress {
-        follower,
+    let first = attached.map(|open| SuricataProgress {
+        follower: open.follower,
         counts: opened,
         done: false,
+        stored: open.stored,
     });
     let finished = first
         .map(|start| {
@@ -405,6 +461,8 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
                 }
             })
         })
+        .transpose()?
+        .map(|progress| store_position(env, &names, progress))
         .transpose()?;
     Ok(match finished {
         Some(progress) => SuricataRound {
@@ -412,6 +470,7 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
             held: Some(SuricataHeld {
                 path: settings.eve_path.clone(),
                 follower: progress.follower,
+                stored: progress.stored,
             }),
         },
         None => SuricataRound { counts: opened, held: None },

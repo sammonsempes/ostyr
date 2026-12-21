@@ -13,8 +13,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use stream_correlation::level::Level;
 use stream_correlation::ruleset::RuleSet;
+use stream_correlation::window::DedupeSpec;
 use tokio::runtime::Runtime;
 use tokio_postgres::Client;
 
@@ -32,6 +34,12 @@ pub const RULES_REQUEST_ID: &str = "detection-rules-reload";
 
 
 pub const RETRO_REQUEST_ID: &str = "detection-retro-reload";
+
+
+pub const DEDUPE_REFUSED_KIND: &str = "dedupe_refused";
+
+
+pub const EXCEPTIONS_REPORT_SECONDS: u64 = 60;
 
 
 pub const MAX_ALERTS_PER_BATCH: usize = 1000;
@@ -98,6 +106,8 @@ pub struct AlertRecord {
     pub first_ms: i64,
     pub last_ms: i64,
     pub event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe: Option<DedupeSpec>,
 }
 
 
@@ -124,6 +134,8 @@ pub struct DetectionFile {
     pub rule_files: Option<Vec<PathBuf>>,
     #[serde(default)]
     pub rule_pack: Option<PathBuf>,
+    #[serde(default)]
+    pub exceptions_file: Option<PathBuf>,
     #[serde(default)]
     pub sink: SinkKind,
     #[serde(default)]
@@ -242,6 +254,8 @@ pub struct Detector {
     pub permanent: Mutex<KindCounts>,
     pub late: AtomicU64,
     pub dirty: AtomicBool,
+    pub suppressed_logged: AtomicU64,
+    pub exceptions_reported: Mutex<Option<Instant>>,
 }
 
 

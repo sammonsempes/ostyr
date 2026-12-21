@@ -8,11 +8,11 @@ use crate::types::{MicrosFn, RuntimeBuildFn};
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
-use alerts::model::{Alert, Severity};
+use alerts::model::{Alert, DedupeInput, DedupeReport, Severity};
 use alerts::pg::pg_executor;
 use alerts::store::{
-    check_alert, insert_alerts, summarise, MAX_ALERTS_PER_INSERT, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS, MAX_TITLE_CHARS, MIGRATIONS,
-    MIGRATION_NAMESPACE,
+    check_alert, check_dedupe, insert_alerts_deduped, summarise, MAX_ALERTS_PER_INSERT, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS,
+    MAX_TITLE_CHARS, MIGRATIONS, MIGRATION_NAMESPACE,
 };
 use alerts::types::Executor;
 use core_config::main_helpers::checked_multi_thread_runtime;
@@ -30,7 +30,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::runtime::Runtime;
 use tokio_postgres::Client;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 
 pub const DATABASE_WORKERS: usize = 1;
@@ -188,6 +188,31 @@ pub fn is_transport(error: &SinkError) -> bool {
 }
 
 
+/// The group a record folds into, or none when it has no dedupe or the store would refuse its key or window (the alert is then stored without folding).
+pub fn dedupe_input(record: &AlertRecord) -> Option<DedupeInput> {
+    record
+        .dedupe
+        .as_ref()
+        .map(|spec| DedupeInput {
+            key: spec.key.clone(),
+            window_ms: spec.window_ms,
+        })
+        .filter(|input| check_dedupe(input).is_ok())
+}
+
+
+/// The two counts worth a line, counts only: repeats folded into open windows and alerts stored without a window because the tenant's table was full.
+pub fn report_dedupe(report: &DedupeReport) {
+    let (folded, uncapped) = (report.folded, report.uncapped);
+    if folded > 0 {
+        info!(folded, "repeated alerts folded into open windows");
+    }
+    if uncapped > 0 {
+        warn!(uncapped, "alerts stored without a dedupe window: the tenant's window table is full");
+    }
+}
+
+
 /// Inserts the batch under the subject tenant through `exec`; the scope is the tenant of the batch, so an alert of another tenant is refused by the store.
 pub fn commit_with(
     runtime: &Runtime,
@@ -197,16 +222,22 @@ pub fn commit_with(
     created_micros: u64,
 ) -> Result<usize, SinkError> {
     let scope = tenant_scope(tenant).map_err(SinkError::Database)?;
-    let mapped: Vec<Alert> = records
+    let mapped: Vec<(Alert, Option<DedupeInput>)> = records
         .iter()
-        .map(|record| alert_of(record, created_micros))
+        .map(|record| alert_of(record, created_micros).map(|alert| (alert, dedupe_input(record))))
         .collect::<Result<_, SinkError>>()?;
-    mapped.chunks(MAX_ALERTS_PER_INSERT).try_fold(0, |stored, chunk| {
+    let total = mapped.chunks(MAX_ALERTS_PER_INSERT).try_fold(DedupeReport::default(), |sum, chunk| {
         runtime
-            .block_on(insert_alerts(exec, &scope, chunk))
-            .map(|fresh| stored + fresh)
+            .block_on(insert_alerts_deduped(exec, &scope, chunk))
+            .map(|report| DedupeReport {
+                inserted: sum.inserted + report.inserted,
+                folded: sum.folded + report.folded,
+                uncapped: sum.uncapped + report.uncapped,
+            })
             .map_err(SinkError::Store)
-    })
+    })?;
+    report_dedupe(&total);
+    Ok(total.inserted as usize)
 }
 
 

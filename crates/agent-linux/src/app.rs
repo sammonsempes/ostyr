@@ -35,7 +35,7 @@ use crate::settings::{add_docker_subscriber, add_journal_subscriber, add_suricat
 use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
-use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
+use crate::suricata::{run_suricata, store_cursor, SURICATA_CURSOR_SUFFIX};
 use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
@@ -268,6 +268,7 @@ pub fn production_executors<'a>(
         reboot: Some(admin),
         stop: Some(admin),
         quarantine: Some(admin),
+        av_scan: None,
         update: Some(admin),
         change_policy: Some(admin),
         restart: Some(restart),
@@ -619,6 +620,7 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         spawn,
         host: host.clone(),
+        store: store_cursor,
     };
     let suricata_source = Box::pin(async {
         run_suricata(&suricata_settings, &shared, &suricata_env, max_polls, pause, &monotonic_seconds)

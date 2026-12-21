@@ -1,6 +1,7 @@
 use crate::error::StoreError;
 use crate::types::{ClockFn, GetFn, ListFn, TriageFn};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
 use std::time::Duration;
@@ -131,6 +132,15 @@ pub struct Triaged {
 pub struct AlertDetail {
     pub alert: Alert,
     pub triage: Option<Triage>,
+    pub fold: Option<Fold>,
+}
+
+
+/// The repeats folded into an alert: hits seen (the opening hit included, replays included) and the database time of the last one, in microseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fold {
+    pub hit_count: u64,
+    pub last_seen_micros: u64,
 }
 
 
@@ -156,6 +166,23 @@ pub struct Alert {
     pub user_name: Option<String>,
     pub event_ids: Vec<String>,
     pub summary: Summary,
+}
+
+
+/// The group a repeat of an alert folds into: a 64-hex digest the producer computed and the window in milliseconds, fixed from the opening alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupeInput {
+    pub key: String,
+    pub window_ms: i64,
+}
+
+
+/// What one deduped insert did: alerts written, repeats folded, alerts stored without a window because the tenant's window table was full.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DedupeReport {
+    pub inserted: u64,
+    pub folded: u64,
+    pub uncapped: u64,
 }
 
 
@@ -197,6 +224,7 @@ pub struct Page {
 pub struct AlertPage {
     pub alerts: Vec<Alert>,
     pub next: Option<Cursor>,
+    pub folds: BTreeMap<String, Fold>,
 }
 
 
@@ -244,6 +272,12 @@ pub struct AlertView {
     #[schema(value_type = Object)]
     pub summary: serde_json::Value,
     pub summary_truncated: bool,
+    /// Hits folded into this alert, the opening hit included; absent while nothing was folded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_count: Option<u64>,
+    /// Database time of the last folded hit, RFC 3339; absent while nothing was folded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
 }
 
 

@@ -55,6 +55,15 @@ pub struct State {
     pub watermark_ms: Option<i64>,
     pub counters: Counters,
     pub rules: BTreeMap<String, RuleState>,
+    #[serde(default)]
+    pub suppressed: BTreeMap<String, u64>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupeSpec {
+    pub key: String,
+    pub window_ms: i64,
 }
 
 
@@ -67,6 +76,8 @@ pub struct Alert {
     pub first_ms: i64,
     pub last_ms: i64,
     pub event_ids: Vec<String>,
+    #[serde(default)]
+    pub dedupe: Option<DedupeSpec>,
 }
 
 
@@ -152,7 +163,7 @@ pub fn entity_group(rule: &CorrelationRule, hits: &[Hit]) -> BTreeMap<String, St
 }
 
 
-pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit]) -> Alert {
+pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit], dedupe: Option<DedupeSpec>) -> Alert {
     let mut group: BTreeMap<String, String> = entity_group(rule, hits);
     group.extend(rule.group_by.iter().cloned().zip(key.split(GROUP_SEPARATOR).map(str::to_string)));
     Alert {
@@ -163,12 +174,20 @@ pub fn build_alert(rule: &CorrelationRule, key: &str, hits: &[Hit]) -> Alert {
         first_ms: hits.first().map_or(0, |hit| hit.timestamp_ms),
         last_ms: hits.last().map_or(0, |hit| hit.timestamp_ms),
         event_ids: hits.iter().map(|hit| hit.event_id.clone()).collect(),
+        dedupe,
     }
 }
 
 
 /// Adds an event to its group window and returns the alert when the rule fires; a firing resets that group's window.
-pub fn observe(rule: &CorrelationRule, state: &mut RuleState, counters: &mut Counters, key: &str, hit: Hit) -> Option<Alert> {
+pub fn observe(
+    rule: &CorrelationRule,
+    state: &mut RuleState,
+    counters: &mut Counters,
+    key: &str,
+    hit: Hit,
+    dedupe: Option<DedupeSpec>,
+) -> Option<Alert> {
     if !state.groups.contains_key(key) && state.groups.len() >= MAX_GROUPS_PER_RULE {
         evict_oldest(state, counters);
     }
@@ -176,7 +195,7 @@ pub fn observe(rule: &CorrelationRule, state: &mut RuleState, counters: &mut Cou
     let dropped = insert_hit(hits, hit, rule.timespan_ms);
     counters.dropped_events = counters.dropped_events.saturating_add(dropped as u64);
     if holds(rule, hits) {
-        let alert = build_alert(rule, key, hits);
+        let alert = build_alert(rule, key, hits, dedupe);
         state.groups.remove(key);
         counters.alerts = counters.alerts.saturating_add(1);
         Some(alert)

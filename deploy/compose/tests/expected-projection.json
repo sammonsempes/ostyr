@@ -290,6 +290,10 @@
       "file": "secrets/nats_siem_password",
       "name": "ostyr_nats_siem_password"
     },
+    "oncall_discord_webhook": {
+      "file": "secrets/oncall_discord_webhook",
+      "name": "ostyr_oncall_discord_webhook"
+    },
     "oncall_pg_password": {
       "file": "secrets/oncall_pg_password",
       "name": "ostyr_oncall_pg_password"
@@ -1148,13 +1152,13 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "73h19m10s",
+        "start_period": "73h21m40s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
           "file-age",
           "/run/ostyr-heartbeat/metricalerts",
-          "395"
+          "545"
         ],
         "timeout": "5s"
       },
@@ -1401,13 +1405,13 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "12h3m10s",
+        "start_period": "13h3m15s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
           "file-age",
           "/run/ostyr-heartbeat/oncall",
-          "2875"
+          "3135"
         ],
         "timeout": "5s"
       },
@@ -1426,6 +1430,10 @@
         {
           "source": "oncall_pg_password",
           "target": "/run/secrets/oncall_pg_password"
+        },
+        {
+          "source": "oncall_discord_webhook",
+          "target": "/run/secrets/oncall-channels/discord"
         }
       ],
       "security_opt": [

@@ -14,7 +14,7 @@ use types::TestResult;
 const SECONDS_300: u32 = 300;
 
 
-const DOCUMENTED_BOUND: u64 = 63_750;
+const DOCUMENTED_BOUND: u64 = 71_025;
 
 
 const README: &str = include_str!("../README.md");

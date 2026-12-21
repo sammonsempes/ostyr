@@ -429,6 +429,23 @@ fn a_sender_removed_between_batches_stops_the_sends_and_counts_the_rest() -> Tes
 
 
 #[test]
+fn a_sender_removed_after_a_stored_batch_still_gets_a_partial_200() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let asked = Cell::new(u8::MIN);
+    let admitted = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+    };
+    let exported = go(&rig, &gauges(SIX), &admitted);
+    joined(server)?;
+    assert_eq!(exported.reply.status, STATUS_OK);
+    assert_eq!((exported.counts.stored, exported.counts.rejected), (1, u64::from(SIX) - 1));
+    Ok(())
+}
+
+
+#[test]
 fn refusals_are_400_and_a_request_over_the_snapshot_limit_is_413() -> TestResult {
     let rig = rig(WIDE_BATCH)?;
     let garbage = go(&rig, NOT_PROTOBUF.as_slice(), &|| true);
