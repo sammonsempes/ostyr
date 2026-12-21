@@ -1,7 +1,9 @@
 use crate::config::{FeedConfig, FeedFormat, Mapping};
 use crate::entry::build_ioc;
 use crate::error::{reason_key, EntryError, FeedError};
-use crate::limits::{MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS, MAX_STIX_OBJECTS};
+use crate::limits::{
+    ABUSECH_FEED_IOCS, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS, MAX_STIX_OBJECTS,
+};
 use crate::lines::numbered_lines;
 use crate::misp::{parse_misp, NO_TLP};
 use crate::model::{Collector, FeedSummary, Ioc, RawEntry, SkipSample};
@@ -156,13 +158,27 @@ pub fn record(collector: &mut Collector, line: u64, outcome: Result<Vec<Ioc>, En
 }
 
 
-/// `record` after the count: an outcome that would take the feed over `MAX_FEED_IOCS` fails the feed before its IOCs are kept.
-pub fn record_bounded(collector: &mut Collector, line: u64, outcome: Result<Vec<Ioc>, EntryError>) -> Result<(), FeedError> {
-    let over = outcome
-        .as_ref()
-        .is_ok_and(|iocs| collector.iocs.len().saturating_add(iocs.len()) > MAX_FEED_IOCS);
+/// The per-feed IOC cap: `ABUSECH_FEED_IOCS` for the URLhaus and ThreatFox exports, `MAX_FEED_IOCS` for every other format.
+pub fn feed_ioc_cap(format: FeedFormat) -> usize {
+    match format {
+        FeedFormat::AbuseChUrlhaus | FeedFormat::AbuseChThreatfox => ABUSECH_FEED_IOCS,
+        FeedFormat::Stix
+        | FeedFormat::AbuseChFeodo
+        | FeedFormat::Crowdsec
+        | FeedFormat::Csv
+        | FeedFormat::Json
+        | FeedFormat::Misp
+        | FeedFormat::OtxPulses
+        | FeedFormat::Taxii21 => MAX_FEED_IOCS,
+    }
+}
+
+
+/// `record` after the count: an outcome that would take the feed over `cap` fails the feed before its IOCs are kept.
+pub fn record_bounded(collector: &mut Collector, cap: usize, line: u64, outcome: Result<Vec<Ioc>, EntryError>) -> Result<(), FeedError> {
+    let over = outcome.as_ref().is_ok_and(|iocs| collector.iocs.len().saturating_add(iocs.len()) > cap);
     if over {
-        Err(FeedError::TooManyIocs)
+        Err(FeedError::TooManyIocs(cap))
     } else {
         record(collector, line, outcome);
         Ok(())
@@ -191,10 +207,11 @@ pub fn line_outcome(feed: &FeedConfig, now: OffsetDateTime, handler: &mut LineHa
 /// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip.
 pub fn parse_lines(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, handler: &mut LineHandler) -> Result<Collector, FeedError> {
     let mut collector = new_collector(feed);
+    let cap = feed_ioc_cap(feed.format);
     numbered_lines(reader).try_for_each(|line| {
         let numbered = line?;
         let outcome = numbered.text.and_then(|text| line_outcome(feed, now, handler, &text));
-        record_bounded(&mut collector, numbered.number, outcome)
+        record_bounded(&mut collector, cap, numbered.number, outcome)
     })?;
     Ok(collector)
 }
@@ -345,12 +362,13 @@ pub fn value_of(text: &str) -> Result<Value, EntryError> {
 
 /// Items are numbered from 1 in the skip reports and handed to `handler` with their TLP floor; each is parsed alone and dropped after its handler.
 pub fn parse_raw_items(feed: &FeedConfig, items: &[Tagged], handler: &ItemHandler) -> Result<Collector, FeedError> {
+    let cap = feed_ioc_cap(feed.format);
     items
         .iter()
         .zip(1..)
         .try_fold(new_collector(feed), |mut collector, ((item, level), number)| {
             let outcome = value_of(item.get()).and_then(|value| handler(&value, *level));
-            record_bounded(&mut collector, number, outcome).map(|()| collector)
+            record_bounded(&mut collector, cap, number, outcome).map(|()| collector)
         })
 }
 

@@ -336,8 +336,8 @@ fn the_count_is_checked_before_the_iocs_are_kept() -> TestResult {
     };
     collector.iocs = outcome(MAX_FEED_IOCS)?;
     collector.summary.parsed = MAX_FEED_IOCS as u64;
-    let refused = record_bounded(&mut collector, 1, Ok(outcome(1)?));
-    assert!(matches!(refused, Err(FeedError::TooManyIocs)));
+    let refused = record_bounded(&mut collector, MAX_FEED_IOCS, 1, Ok(outcome(1)?));
+    assert!(matches!(refused, Err(FeedError::TooManyIocs(MAX_FEED_IOCS))));
     assert_eq!(collector.iocs.len(), MAX_FEED_IOCS);
     assert_eq!(collector.summary.parsed, MAX_FEED_IOCS as u64);
     Ok(())
@@ -395,7 +395,7 @@ fn a_misp_document_that_cannot_be_read_or_is_too_large_or_yields_too_many_iocs_i
     };
     let attributes = (0..PAIRS).map(pair).collect::<Vec<_>>().join(",");
     let doubled = event(&format!(r#""Attribute":[{attributes}]"#));
-    assert!(matches!(refusal(parse_misp_text(&doubled))?, FeedError::TooManyIocs));
+    assert!(matches!(refusal(parse_misp_text(&doubled))?, FeedError::TooManyIocs(MAX_FEED_IOCS)));
     let typeless = parse_misp_text(&event(r#""Attribute":[{"value":"192.0.2.1","to_ids":true}]"#))?;
     assert_eq!(skipped(&typeless, "missing_field"), 1);
     Ok(())

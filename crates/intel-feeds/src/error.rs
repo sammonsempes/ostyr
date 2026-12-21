@@ -1,5 +1,5 @@
 use crate::config::TaxiiConfigError;
-use crate::limits::{MAX_DOCUMENT_BYTES, MAX_FEED_IOCS, MAX_MISP_ATTRIBUTES, MAX_TAXII_OBJECTS_PER_PAGE, MAX_URL_BYTES};
+use crate::limits::{MAX_DOCUMENT_BYTES, MAX_MISP_ATTRIBUTES, MAX_TAXII_OBJECTS_PER_PAGE, MAX_URL_BYTES};
 use core_pg::error::PgError;
 use serde_json::error::Category;
 use siem_ingest::error::InsertError;
@@ -107,8 +107,8 @@ pub enum FeedError {
     TooManyObjects,
     #[error("a TAXII feed is polled, not read from a file")]
     PollOnly,
-    #[error("too_many_iocs: more than {MAX_FEED_IOCS} IOCs in the feed, none kept")]
-    TooManyIocs,
+    #[error("too_many_iocs: more than {0} IOCs in the feed, none kept")]
+    TooManyIocs(usize),
 }
 
 

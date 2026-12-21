@@ -76,7 +76,7 @@ pub const MAX_USER_BYTES: usize = 64;
 pub const MAX_READ_ROWS: usize = 250_000;
 
 
-/// Rows one IOC read may scan from the table: feeds times their per-feed cap times the rows kept within the TTL (`MAX_FEEDS * MAX_FEED_IOCS * 1`, a few renames).
+/// Rows one IOC read may scan from the table: feeds times their per-feed cap times the rows kept within the TTL (`MAX_FEEDS * MAX_FEED_IOCS * 1`, a few renames; an abuse.ch feed holds `ABUSECH_FEED_IOCS` but two such feeds already exceed the round cap).
 pub const MAX_SCAN_ROWS: u64 = 4_000_000;
 
 
@@ -251,6 +251,10 @@ pub const MAX_FEED_FILE_BYTES: u64 = 268_435_456;
 
 
 pub const MAX_FEED_IOCS: usize = 100_000;
+
+
+/// Per-feed IOC cap of the URLhaus and ThreatFox exports (181 367 and 194 265 rows measured), below `MAX_ROUND_IOCS`.
+pub const ABUSECH_FEED_IOCS: usize = 249_999;
 
 
 pub const MAX_ROUND_IOCS: usize = MAX_READ_ROWS;

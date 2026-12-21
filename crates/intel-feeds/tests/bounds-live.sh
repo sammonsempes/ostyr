@@ -2,7 +2,7 @@
 # Usage: crates/intel-feeds/tests/bounds-live.sh <lab-state-dir> [scenario...]
 # Live check of the document counts and the stored budget on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>): the musl release binary and the
 # intel_read example run on the client VM against the datastore VM; peak RSS is read from /proc, rows are read back from ClickHouse and by intel_read.
-# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), all (default).
+# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), abusech (the URLhaus layout at its 249999 cap; /tmp/urlhaus_recent.csv is the real export when present), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), all (default).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -225,6 +225,60 @@ if wanted empties; then
     one_round "$d"
     check "empty_document logged for both feeds" 2 "$(grep -c 'warning="empty_document"' "$d/run.log")"
     check "round counts them" 1 "$(grep -c 'warned=2' "$d/run.log")"
+fi
+
+if wanted abusech; then
+    echo "=== abusech: URLhaus layout at the 249999 cap: the real export, the widest 2048-byte URLs, the shortest URLs, 250000 refused, 32 feeds"
+    d="$work/abusech"
+    settings_for "$d"
+    pad="$(head -c 2000 /dev/zero | tr '\0' 'a')"
+    urlhaus_rows() {
+        awk -v n="$1" -v o="$2" -v pad="$3" 'BEGIN { for (i = 0; i < n; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://h.example/%s%d\",\"online\",\"None\",\"malware_download\",\"t\",\"l\",\"r\"\r\n", i + o, pad, i + o }'
+    }
+    timed_round() {
+        local started=$SECONDS
+        one_round "$1"
+        echo "round wall time $((SECONDS - started)) s"
+    }
+    if [[ -s /tmp/urlhaus_recent.csv ]]; then
+        cp /tmp/urlhaus_recent.csv "$d/real.csv"
+        write_feeds "$d" "$(feed_entry real abuse_ch_urlhaus real.csv)"
+        reset_table
+        timed_round "$d"
+        check "the real URLhaus export loads" 1 "$([[ "$(live_rows)" -gt 100000 ]] && echo 1 || echo 0)"
+        check "peak RSS under 512 MB (real)" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+        read_back "$d"
+    fi
+    row_bytes="$(urlhaus_rows 1 1000000 "$pad" | wc -c)"
+    wide=$((268435456 / row_bytes - 1))
+    echo "widest rows: $wide of $row_bytes bytes"
+    urlhaus_rows "$wide" 0 "$pad" >"$d/wide.csv"
+    ls -l "$d/wide.csv" | awk '{ print $5, $9 }'
+    write_feeds "$d" "$(feed_entry wide abuse_ch_urlhaus wide.csv)"
+    reset_table
+    timed_round "$d"
+    check "peak RSS under 512 MB (wide)" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    rm -f "$d/wide.csv"
+    urlhaus_rows 249999 0 "" >"$d/short.csv"
+    write_feeds "$d" "$(feed_entry short abuse_ch_urlhaus short.csv)"
+    reset_table
+    timed_round "$d"
+    check "249999 short rows load" 249999 "$(live_rows)"
+    check "peak RSS under 512 MB (short)" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    read_back "$d"
+    urlhaus_rows 250000 0 "" >"$d/over.csv"
+    write_feeds "$d" "$(feed_entry over abuse_ch_urlhaus over.csv)"
+    reset_table
+    one_round "$d"
+    check "250000 rows are refused as too_many_iocs" 1 "$([[ "$(grep -c 'too_many_iocs' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "nothing of it is kept" 0 "$(live_rows)"
+    entries=("$(feed_entry short abuse_ch_urlhaus short.csv)")
+    for k in $(seq 1 31); do ips 10 "$((k * 1000))" >"$d/small$k.txt"; entries+=("$(feed_entry "small$k" crowdsec "small$k.txt")"); done
+    write_feeds "$d" "${entries[@]}"
+    reset_table
+    timed_round "$d"
+    check "the 249999 feed loads beside 31 others" 1 "$([[ "$(live_rows)" -ge 249999 ]] && echo 1 || echo 0)"
+    echo "left out: $(grep -c 'round_ioc_cap' "$d/run.log") lines name round_ioc_cap"
 fi
 
 echo "failures: $failures"

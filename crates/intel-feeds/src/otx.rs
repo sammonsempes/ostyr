@@ -3,7 +3,7 @@
 use crate::config::FeedConfig;
 use crate::entry::build_ioc;
 use crate::error::{EntryError, FeedError};
-use crate::formats::{flag_empty, list_error, new_collector, opening, read_document, record_bounded, root_value};
+use crate::formats::{feed_ioc_cap, flag_empty, list_error, new_collector, opening, read_document, record_bounded, root_value};
 use crate::limits::{MAX_OBJECT_BYTES, MAX_OTX_INDICATORS, MAX_OTX_PAGES, MAX_OTX_PULSES, NANOSECOND_DIGITS, OTX_FRACTION_DIGITS};
 use crate::model::{Collector, Ioc, RawEntry, Tlp};
 use crate::scan::raw_elements;
@@ -378,8 +378,8 @@ pub fn collect(feed: &FeedConfig, now: OffsetDateTime, gathered: Gathered) -> Re
                     count(&mut collector.summary.skipped, reason);
                     Ok(())
                 }
-                Err(Refusal::Entry(error)) => record_bounded(&mut collector, number, Err(error)),
-                Ok(iocs) => record_bounded(&mut collector, number, Ok(iocs)),
+                Err(Refusal::Entry(error)) => record_bounded(&mut collector, feed_ioc_cap(feed.format), number, Err(error)),
+                Ok(iocs) => record_bounded(&mut collector, feed_ioc_cap(feed.format), number, Ok(iocs)),
             }
             .map(|()| collector)
         })
