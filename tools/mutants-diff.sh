@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Usage: tools/mutants-diff.sh <base> [package ...]
 # Runs cargo-mutants on the mutants that touch lines changed between <base> and HEAD, in each touched package, and prints one line per survivor.
+# JOBS=N (default 2) runs N parallel jobs, each in its own copy of the tree with its own target directory: one shared CARGO_TARGET_DIR gave false survivors (C11).
 # With no package given, every package with a changed src file is used. Output goes to target/mutants-diff/. Install the tool with lab/install-cargo-mutants.sh.
 set -euo pipefail
 
 readonly TEST_TIMEOUT_SECONDS=300
-readonly JOBS=2
+readonly JOBS="${JOBS:-2}"
 
+if [[ ! "$JOBS" =~ ^[1-9][0-9]?$ ]]; then
+    echo "mutants-diff: JOBS must be 1 to 99, got $JOBS" >&2
+    exit 2
+fi
 if [[ $# -lt 1 ]]; then
     echo "usage: $0 <base> [package ...]" >&2
     exit 2
@@ -16,7 +21,7 @@ shift
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="$root/target"
+unset CARGO_TARGET_DIR
 unset RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_LLVM_COV CARGO_LLVM_COV_TARGET_DIR CARGO_LLVM_COV_BUILD_DIR LLVM_PROFILE_FILE
 
 wrap=()
