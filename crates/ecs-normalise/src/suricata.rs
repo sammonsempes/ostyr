@@ -170,15 +170,22 @@ pub fn clean(text: &str) -> String {
 }
 
 
-/// Identity text (user, host, share, file name): `clean`, plus every non-ASCII space separator and every trailing space replaced.
-pub fn clean_identity(text: &str) -> String {
+/// Identity text, uncut: every non-ASCII space separator and every trailing space replaced, then unsafe characters replaced.
+pub fn identity_text(text: &str) -> String {
     let swapped: String = text
         .chars()
         .map(|found| if visible_text::is_wide_space(found) { REPLACEMENT } else { found })
         .collect();
     let kept = swapped.trim_end_matches(|found: char| found.is_ascii_whitespace());
     let trailing = swapped.chars().count() - kept.chars().count();
-    clean(&format!("{kept}{}", REPLACEMENT.to_string().repeat(trailing)))
+    let spaced = format!("{kept}{}", REPLACEMENT.to_string().repeat(trailing));
+    spaced.chars().map(|found| if is_unsafe(found) { REPLACEMENT } else { found }).collect()
+}
+
+
+/// Identity text (user, host, share, file name): `identity_text` cut at `MAX_FIELD_CHARS`.
+pub fn clean_identity(text: &str) -> String {
+    cut_text(&identity_text(text), MAX_FIELD_CHARS)
 }
 
 

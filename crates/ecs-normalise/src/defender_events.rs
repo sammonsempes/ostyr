@@ -1,7 +1,7 @@
 use crate::error::DefenderEventError;
-use crate::suricata::{clean, clean_identity, cut_text, is_unsafe, non_empty, MAX_FIELD_CHARS, REPLACEMENT};
+use crate::suricata::{clean, clean_identity, cut_text, identity_text, is_unsafe, non_empty, MAX_FIELD_CHARS, REPLACEMENT};
 use crate::sysmon::WINDOWS_OS_TYPE;
-use crate::sysmon_input::{parse_event, RawEvent};
+use crate::sysmon_input::{parse_event, RawEvent, MAX_FIELD_BYTES};
 use crate::types::Fields;
 use crate::winsec::{system_time, WINSEC_MODULE};
 use core_export::ecs::{blank_event, EcsEvent, EventFields, FileFields, HostFields, MalwareFields, OsFields, OstyrFields, ProcessFields, UserFields};
@@ -23,6 +23,12 @@ pub const MAX_RAW_PATH_CHARS: usize = 4_096;
 
 
 pub const MISSING_THREAT_LABEL: &str = "defender_missing_threat_name";
+
+
+const UNKNOWN_PROCESS: &str = "Unknown";
+
+
+const PATH_SEPARATOR: char = '\\';
 
 
 const PLAIN_PATH_PREFIX: &str = "file:_";
@@ -119,6 +125,28 @@ fn plain_path(raw_path: &str) -> Option<String> {
 }
 
 
+fn process_name(raw: &str) -> Option<String> {
+    raw.rsplit(PATH_SEPARATOR)
+        .next()
+        .filter(|tail| !tail.is_empty() && raw.len() <= MAX_FIELD_BYTES)
+        .map(clean_identity)
+}
+
+
+/// The process fields from the one `Process Name` entry: the executable is the whole path, the name its basename; `Unknown` and blank give none.
+pub fn process_fields(fields: &Fields) -> Option<ProcessFields> {
+    let raw = value(fields, PROCESS_NAME).filter(|found| {
+        let trimmed = found.trim_matches(|each: char| each.is_ascii_whitespace());
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(UNKNOWN_PROCESS)
+    });
+    non_empty(ProcessFields {
+        name: raw.and_then(|found| process_name(found)),
+        executable: raw.map(|found| cut_text(&identity_text(found), MAX_RAW_PATH_CHARS)),
+        ..ProcessFields::default()
+    })
+}
+
+
 fn malware(kind: &DefenderKind, fields: &Fields) -> Option<MalwareFields> {
     non_empty(MalwareFields {
         name: value(fields, THREAT_NAME).map(|name| clean(name)),
@@ -158,10 +186,7 @@ fn build(raw: &RawEvent, kind: &DefenderKind, time: time::OffsetDateTime) -> Ecs
             name: value(fields, DETECTION_USER).map(|user| clean_identity(user)),
             ..UserFields::default()
         }),
-        process: non_empty(ProcessFields {
-            name: value(fields, PROCESS_NAME).map(|name| clean(name)),
-            ..ProcessFields::default()
-        }),
+        process: process_fields(fields),
         file: non_empty(FileFields {
             path: value(fields, PATH).and_then(|path| plain_path(path)),
             ..FileFields::default()
