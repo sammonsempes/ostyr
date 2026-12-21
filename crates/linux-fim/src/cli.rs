@@ -88,12 +88,23 @@ pub fn read_capped(path: &Path, max: usize) -> Result<String, CliError> {
 }
 
 
+/// The table text, read through core-config's trusted-file rule (no link, root or process owner, not group or other writable, regular, capped).
+#[cfg(target_os = "linux")]
+pub fn read_table(table_path: &Path, limits: &Limits) -> Result<String, CliError> {
+    Ok(core_config::trusted_file::read_trusted_utf8(table_path, limits.max_table_bytes as u64)?)
+}
+
+
+/// The table text of a target without the trusted-file rule, read under the table size cap.
+#[cfg(not(target_os = "linux"))]
+pub fn read_table(table_path: &Path, limits: &Limits) -> Result<String, CliError> {
+    read_capped(table_path, limits.max_table_bytes)
+}
+
+
 /// The role named `role_name` of the table at `table_path`, read under the table size cap.
 pub fn role_of(table_path: &Path, role_name: &str, limits: &Limits) -> Result<Role, CliError> {
-    let mut text = String::new();
-    let cap = (limits.max_table_bytes as u64).saturating_add(1);
-    File::open(table_path)?.take(cap).read_to_string(&mut text)?;
-    let table = load_roles(&text, limits)?;
+    let table = load_roles(&read_table(table_path, limits)?, limits)?;
     let found = table.roles.into_iter().find(|candidate| candidate.name == role_name);
     found.ok_or_else(|| CliError::NoRole(role_name.to_string()))
 }

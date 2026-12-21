@@ -8,17 +8,13 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 fn plant(table: &str, role: &str, planted: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let refused = linux_fim::plant::plant_command(
+    Ok(linux_fim::install::plant_all(
         Path::new(table),
         role,
         Path::new(planted),
-        &default_limits(),
         &linux_fim::plant::os_ops(),
         &mut stdout(),
-    )?;
-    (refused == 0)
-        .then_some(())
-        .ok_or_else(|| format!("{refused} honeytokens were refused").into())
+    )?)
 }
 
 
