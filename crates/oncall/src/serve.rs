@@ -3,11 +3,13 @@
 use crate::alert::Statement;
 use crate::alert_source::{purge_statements, run_rounds, validate_source_settings, Round, RoundHooks, SourceSettings, PURGE_SQL};
 use crate::backend::execute;
+use crate::dispatch::{dispatch_round, validate_notify, DispatchContext, NotifySettings, NOTIFY_KEYS};
 use crate::error::StoreError;
 use crate::holder::{process_holder, validate_holder};
 use crate::limits::PURGE_CLIENT_DEADLINE_MILLIS;
 use crate::link::os_random;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
+use crate::transport::send_one;
 use crate::types::{AppendFn, InterruptWait, PurgedCounts, Row, StartRead};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
@@ -95,6 +97,8 @@ pub struct ServiceSettings {
     #[serde(default)]
     pub heartbeat_file: Option<PathBuf>,
     pub source: SourceSettings,
+    #[serde(default)]
+    pub notify: Option<NotifySettings>,
 }
 
 
@@ -103,6 +107,14 @@ pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: Cell<HeartbeatState>,
     pub verdict: Cell<VerdictState>,
+    pub dispatched: Cell<usize>,
+}
+
+
+/// The purge audit and the give-up audit sinks of the service.
+pub struct Audits<'audit> {
+    pub purge: &'audit dyn Fn(&PurgedCounts),
+    pub notify: AppendFn<'audit>,
 }
 
 
@@ -137,7 +149,11 @@ pub fn validate_service(settings: &ServiceSettings, now: chrono::DateTime<Utc>) 
     } else if !settings.pg_settings.is_absolute() {
         Err(setting_error("pg_settings", "must be an absolute path"))
     } else {
-        validate_source_settings(&settings.source, now).map_err(|refused| setting_error("source", &refused.to_string()))
+        validate_source_settings(&settings.source, now).map_err(|refused| setting_error("source", &refused.to_string()))?;
+        settings
+            .notify
+            .iter()
+            .try_for_each(|notify| validate_notify(notify, &settings.source).map_err(|refused| setting_error("notify", &refused.to_string())))
     }
 }
 
@@ -163,6 +179,7 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
         ("interval_seconds", settings.source.interval_seconds.to_string()),
         ("severity_map", format!("{:?}", settings.source.severity_map)),
         ("added_at", format!("{:?}", settings.source.added_at)),
+        ("notify", bounded_value(&format!("{:?}", settings.notify))),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -174,6 +191,7 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
 pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings) -> bool {
     let same_source = ServiceSettings {
         source: baseline.source.clone(),
+        notify: baseline.notify.clone(),
         ..current.clone()
     };
     same_source != *baseline
@@ -252,6 +270,11 @@ pub fn audit_purge(append: AppendFn<'_>, counts: &PurgedCounts) {
     if let Err(failure) = append(purge_entry(counts)) {
         error!(%failure, "the outbox purge audit could not be written");
     }
+}
+
+
+pub fn append_notify(log: &AuditLog<File>, entry: NewEntry) -> Result<(), AuditError> {
+    append_declared(log, entry, &NOTIFY_KEYS).map(|_record| ())
 }
 
 
@@ -449,22 +472,44 @@ pub async fn one_round(
     engine: &ReloadEngine<ServiceSettings>,
     holder: &str,
     purge_deadlines: PurgeDeadlines,
-    audit: &dyn Fn(&PurgedCounts),
+    audits: &Audits<'_>,
     heartbeat: &Heartbeat,
 ) -> bool {
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
     let record = Mutex::new(round_start());
+    let stuck = AtomicBool::new(false);
+    let alerts_exec = alerts_executor(client, deadline, purge_deadlines, &stuck, &record);
+    let dispatch = || -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {
+            let snapshot = current_config(engine);
+            if let Some(notify) = snapshot.notify.as_ref().filter(|notify| notify.enabled) {
+                let mut dispatch_exec =
+                    |scope: &TenantScope, statement: Statement| watched_execute(client, deadline, scope.clone(), statement, &stuck, &record);
+                let still_enabled = || current_config(engine).notify.as_ref().is_some_and(|live| live.enabled);
+                let context = DispatchContext {
+                    notify,
+                    source: &snapshot.source,
+                    holder,
+                    send: send_one,
+                    now: Utc::now,
+                    rounds: &heartbeat.dispatched,
+                    still_enabled: &still_enabled,
+                    audit: audits.notify,
+                };
+                dispatch_round(&mut dispatch_exec, &context).await;
+            }
+        })
+    };
     let hooks = RoundHooks {
         now: Utc::now,
         wait: pause,
         report,
-        audit_purge: audit,
+        audit_purge: audits.purge,
         beat: &|| touch_heartbeat(heartbeat),
+        dispatch: &dispatch,
         record: &record,
         verdict: &heartbeat.verdict,
     };
-    let stuck = AtomicBool::new(false);
-    let alerts_exec = alerts_executor(client, deadline, purge_deadlines, &stuck, &record);
     let mut exec = |scope: &TenantScope, statement: Statement| watched_execute(client, deadline, scope.clone(), statement, &stuck, &record);
     let live = || current_config(engine).source.clone();
     run_rounds(1, &alerts_exec, &mut exec, holder, &hooks, &live).await;
@@ -479,11 +524,11 @@ pub async fn poll_round(
     engine: &ReloadEngine<ServiceSettings>,
     holder: &str,
     purge_deadlines: PurgeDeadlines,
-    audit: &dyn Fn(&PurgedCounts),
+    audits: &Audits<'_>,
     heartbeat: &Heartbeat,
 ) {
     refresh(session, pg).await;
-    if one_round(&session.client, pg, engine, holder, purge_deadlines, audit, heartbeat).await {
+    if one_round(&session.client, pg, engine, holder, purge_deadlines, audits, heartbeat).await {
         warn!("a statement hit its deadline, replacing the session");
         replace_session(session, pg).await;
     }
@@ -497,7 +542,7 @@ pub async fn poll_rounds(
     engine: &ReloadEngine<ServiceSettings>,
     holder: &str,
     rounds: usize,
-    audit: &dyn Fn(&PurgedCounts),
+    audits: &Audits<'_>,
     heartbeat: &Heartbeat,
 ) -> Finish {
     let purge_deadline = Duration::from_millis(PURGE_CLIENT_DEADLINE_MILLIS);
@@ -506,7 +551,7 @@ pub async fn poll_rounds(
         rollback: purge_deadline,
     };
     for _round in 0..rounds {
-        poll_round(session, pg, engine, holder, purge_deadlines, audit, heartbeat).await;
+        poll_round(session, pg, engine, holder, purge_deadlines, audits, heartbeat).await;
     }
     warn!("the round cap was reached, exiting so the supervisor restarts the poller");
     Finish::RoundCap
@@ -581,6 +626,7 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
         path: baseline.heartbeat_file.clone(),
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
+        dispatched: Cell::new(0),
     };
     let engine = Arc::new(open_service_settings(settings_file, baseline, boxed_reload_audit(&log))?);
     let _watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
@@ -593,6 +639,11 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
     migrate(&session.client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
     let holder = process_holder(Some(&begin.label), "", std::process::id(), os_random)?;
     let audit = |counts: &PurgedCounts| audit_purge(&|entry| append_to(&log, entry), counts);
+    let notify_audit = |entry: NewEntry| append_notify(&log, entry);
+    let audits = Audits {
+        purge: &audit,
+        notify: &notify_audit,
+    };
     touch_heartbeat(&heartbeat);
     info!(holder, "serving");
     tokio::select! {
@@ -601,7 +652,7 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
             waited?;
             Ok(Finish::Interrupted)
         },
-        finish = poll_rounds(&mut session, &pg, &engine, &holder, rounds, &audit, &heartbeat) => Ok(finish),
+        finish = poll_rounds(&mut session, &pg, &engine, &holder, rounds, &audits, &heartbeat) => Ok(finish),
     }
 }
 

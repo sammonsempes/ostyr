@@ -6,6 +6,7 @@ pub mod api;
 pub mod api_model;
 pub mod backend;
 pub mod channel;
+pub mod dispatch;
 pub mod error;
 pub mod escalation;
 pub mod grouping;

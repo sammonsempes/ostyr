@@ -1,8 +1,12 @@
 #![cfg(unix)]
 
 
+#[path = "common/localhost.rs"]
+mod localhost;
 #[path = "common/private.rs"]
 mod private;
+#[path = "common/sink.rs"]
+mod sink;
 #[path = "common/types.rs"]
 mod types;
 
@@ -16,9 +20,10 @@ use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
+use localhost::test_pki;
 use oncall::alert_source::{Round, TenantCounts};
 use oncall::error::{SourceError, StoreError};
-use oncall::serve::{alerts_executor, watched_execute, Heartbeat, ServiceSettings};
+use oncall::serve::{alerts_executor, watched_execute, Audits, Heartbeat, ServiceSettings};
 use oncall::serve::{
     audit_purge, boxed_reload_audit, finish_code, interrupt_wait, is_deadline, load_service, note_deadline, open_service_settings, open_session,
     pause, poll_round, purge_entry, purge_rows, refresh, remove_heartbeat, report, round_summary, service_state, start, start_only_changed,
@@ -31,6 +36,7 @@ use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use private::write_private;
 use rcgen::SanType;
+use sink::spawn_sink;
 use std::cell::Cell;
 use std::fs;
 use std::future::{pending, ready};
@@ -65,6 +71,7 @@ fn no_heartbeat() -> Heartbeat {
         path: None,
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
+        dispatched: Cell::new(0),
     }
 }
 
@@ -863,7 +870,10 @@ async fn a_session_that_hit_a_deadline_is_replaced_after_the_round() -> TestResu
         &engine,
         "holder-a",
         deadlines(Duration::ZERO, HUNG_ROLLBACK),
-        &|_counts| (),
+        &Audits {
+            purge: &|_counts| (),
+            notify: &|_entry| Ok(()),
+        },
         &no_heartbeat(),
     )
     .await;
@@ -889,7 +899,10 @@ async fn a_round_without_a_deadline_keeps_its_session() -> TestResult {
         &engine,
         "holder-a",
         deadlines(GENEROUS, GENEROUS),
-        &|_counts| (),
+        &Audits {
+            purge: &|_counts| (),
+            notify: &|_entry| Ok(()),
+        },
         &no_heartbeat(),
     )
     .await;
@@ -959,6 +972,7 @@ fn beating(path: &Path) -> Heartbeat {
         path: Some(path.to_path_buf()),
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
+        dispatched: Cell::new(0),
     }
 }
 
@@ -1105,6 +1119,7 @@ fn the_touch_state_is_carried_and_counted_and_an_absent_path_is_a_no_op() -> Tes
         path: Some(beat.clone()),
         state: Cell::new(heartbeat.state.get()),
         verdict: Cell::new(VerdictState::default()),
+        dispatched: Cell::new(0),
     };
     touch_heartbeat(&recovering);
     assert_eq!(
@@ -1186,7 +1201,10 @@ async fn one_polled_round(handler: Handler, heartbeat: &Heartbeat) -> TestResult
         &engine,
         "holder-a",
         deadlines(GENEROUS, GENEROUS),
-        &|_counts| (),
+        &Audits {
+            purge: &|_counts| (),
+            notify: &|_entry| Ok(()),
+        },
         heartbeat,
     )
     .await;
@@ -1313,3 +1331,162 @@ async fn both_executors_note_every_statement_result_and_a_purge_counts_too() -> 
 
 
 const TWO_CHANGES: u64 = 2;
+
+
+const NOTIFY_PAGE: &str = "page";
+
+
+const NOTIFY_STATUS: u16 = 204;
+
+
+const NOTIFY_TIMEOUT_MILLIS: u64 = 1_000;
+
+
+fn text_cell(text: &str) -> Option<Vec<u8>> {
+    Some(text.as_bytes().to_vec())
+}
+
+
+fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
+    let base = serving(lease);
+    let record = Arc::clone(seen);
+    Arc::new(move |sql| {
+        if sql.starts_with("SELECT a.id, d.severity") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID],
+                columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID],
+                rows: vec![vec![
+                    int8_cell(1),
+                    text_cell(NOTIFY_PAGE),
+                    text_cell("<!channel> disk"),
+                    text_cell("host-1"),
+                    text_cell(""),
+                    int8_cell(0),
+                ]],
+            }
+        } else if sql.starts_with("INSERT INTO oncall_notifications") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("notify".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TIMESTAMPTZ_OID],
+                columns: vec![INT8_OID],
+                rows: vec![vec![int8_cell(1)]],
+            }
+        } else {
+            base(sql)
+        }
+    })
+}
+
+
+fn notify_text(dir: &Path, enabled: bool, ca_file: &Path, attempts: usize) -> String {
+    format!(
+        "{}notify:\n  enabled: {enabled}\n  channels_dir: {}\n  channels: [hook.yaml]\n  send_names: [{NOTIFY_PAGE}]\n  max_per_round: 1\n  max_attempts: {attempts}\n  \
+         transport:\n    timeout_millis: {NOTIFY_TIMEOUT_MILLIS}\n    ca_file: {}\n    secret_dirs: {{}}\n",
+        settings_text(dir, "poller-a", 1),
+        dir.join("channels").display(),
+        ca_file.display()
+    )
+}
+
+
+fn write_notify_site(dir: &Path, port: u16, ca_pem: &str, hook_port: u16, enabled: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let settings_file = write_site(dir, port, ca_pem)?;
+    fs::create_dir(dir.join("channels"))?;
+    fs::write(
+        dir.join("channels").join("hook.yaml"),
+        format!("name: pager\ntenant: acme\nkind: slack\ntarget: https://localhost:{hook_port}/hook\n"),
+    )?;
+    fs::write(dir.join("hook-ca.pem"), "")?;
+    fs::write(&settings_file, notify_text(dir, enabled, &dir.join("hook-ca.pem"), THREE))?;
+    Ok(settings_file)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_the_service_sends_the_due_alert_and_records_it() -> TestResult {
+    let dir = tempdir()?;
+    let hook = test_pki()?;
+    let receiver = spawn_sink(hook.server_config.clone(), vec![(NOTIFY_STATUS, String::new())])?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, receiver.port, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), &hook.ca_pem)?;
+    assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
+    let requests = receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
+    let body = &requests.first().ok_or("the receiver saw nothing")?.body;
+    assert!(body.contains("&lt;!channel&gt; disk"), "{body}");
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        vec!["due".to_owned(), "notify".to_owned()]
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_notify_section_reads_no_channel_and_runs_no_due_statement() -> TestResult {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, CLOSED_PORT, false)?;
+    assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
+    assert!(seen.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poller_without_the_lease_sends_nothing() -> TestResult {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(false, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, CLOSED_PORT, true)?;
+    assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
+    assert!(seen.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_notify_section_is_validated_with_the_service_and_is_live() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_notify_site(dir.path(), CLOSED_PORT, "", CLOSED_PORT, true)?;
+    let baseline = load_service(&settings_file)?;
+    let mut changed = baseline.clone();
+    changed.notify = None;
+    assert!(!start_only_changed(&baseline, &changed));
+    assert!(service_state(&baseline).get("notify").is_some_and(|text| text.contains("hook.yaml")));
+    let text = fs::read_to_string(&settings_file)?.replace("channels: [hook.yaml]", "channels: [../hook.yaml]");
+    fs::write(&settings_file, text)?;
+    refused_with_load(&settings_file, "notify")?;
+    Ok(())
+}
+
+
+fn refused_with_load(file: &Path, marker: &str) -> TestResult {
+    let refusal = load_service(file).err().ok_or("the file was accepted")?;
+    assert!(refusal.to_string().contains(marker), "{refusal}");
+    Ok(())
+}
+
+
+const GAVE_UP_STATUS: u16 = 500;
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_the_receiver_keeps_refusing_is_given_up_into_the_service_audit() -> TestResult {
+    let dir = tempdir()?;
+    let hook = test_pki()?;
+    let receiver = spawn_sink(hook.server_config.clone(), vec![(GAVE_UP_STATUS, String::new())])?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, receiver.port, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), &hook.ca_pem)?;
+    fs::write(&settings_file, notify_text(dir.path(), true, &dir.path().join("hook-ca.pem"), 1))?;
+    assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
+    receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
+    let audit = fs::read_to_string(dir.path().join("audit.log"))?;
+    assert!(audit.contains("oncall.notify.gave_up") && audit.contains("hook.yaml"), "{audit}");
+    Ok(())
+}
