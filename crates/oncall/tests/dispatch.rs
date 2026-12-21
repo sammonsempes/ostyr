@@ -1060,7 +1060,7 @@ async fn four_channels_each_go_first_once_in_four_rounds() -> TestResult {
     notify.max_per_round = SMALL_BUDGET;
     let run = Run { notify, send: ok_send };
     let rounds = StdCell::new(0);
-    let db = db_with(vec![alert(1, "page", "a")]);
+    let db = db_with(vec![alert(1, "page", "a"), alert(TWO as i64, "page", "b")]);
     for _round in 0..FOUR {
         round_n(&db, &run, &rounds).await;
     }

@@ -1425,6 +1425,32 @@ async fn a_round_of_the_service_sends_the_due_alert_and_records_it() -> TestResu
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_service_serves_a_different_channel_first_in_each_round() -> TestResult {
+    let dir = tempdir()?;
+    let hook = test_pki()?;
+    let first = spawn_sink(hook.server_config.clone(), vec![(NOTIFY_STATUS, String::new())])?;
+    let second = spawn_sink(hook.server_config.clone(), vec![(NOTIFY_STATUS, String::new())])?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, first.port, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), &hook.ca_pem)?;
+    fs::write(
+        dir.path().join("channels").join("second.yaml"),
+        format!(
+            "name: pager-two\ntenant: acme\nkind: slack\ntarget: https://localhost:{}/hook\n",
+            second.port
+        ),
+    )?;
+    let text = fs::read_to_string(&settings_file)?.replace("channels: [hook.yaml]", "channels: [hook.yaml, second.yaml]");
+    fs::write(&settings_file, text)?;
+    assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
+    assert_eq!(first.seen.join().map_err(|_panic| "the first receiver panicked")??.len(), ONE_ROUND);
+    assert_eq!(second.seen.join().map_err(|_panic| "the second receiver panicked")??.len(), ONE_ROUND);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_notify_section_reads_no_channel_and_runs_no_due_statement() -> TestResult {
     let dir = tempdir()?;
     let seen = Arc::new(Mutex::new(Vec::new()));
