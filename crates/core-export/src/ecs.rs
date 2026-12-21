@@ -50,6 +50,8 @@ pub struct EventFields {
     pub start: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none", with = "time::serde::rfc3339::option")]
     pub end: Option<OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none", with = "time::serde::rfc3339::option")]
+    pub ingested: Option<OffsetDateTime>,
 }
 
 
@@ -317,6 +319,74 @@ pub struct UserAgentFields {
 }
 
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ContainerFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MalwareFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ServiceFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScanFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ClamavFields {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshclam_state: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OstyrFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub malware: Option<MalwareFields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanFields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clamav: Option<ClamavFields>,
+}
+
+
 /// An ECS 8.x event; every optional part that is `None` or empty is left out of the JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EcsEvent {
@@ -354,10 +424,16 @@ pub struct EcsEvent {
     pub rule: Option<RuleFields>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<UserAgentFields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerFields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceFields>,
     #[serde(skip_serializing_if = "LabelMap::is_empty")]
     pub labels: LabelMap,
     #[serde(skip_serializing_if = "LabelMap::is_empty")]
     pub sysmon: LabelMap,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ostyr: Option<OstyrFields>,
 }
 
 
@@ -382,8 +458,11 @@ pub fn blank_event(timestamp: OffsetDateTime) -> EcsEvent {
         tls: None,
         rule: None,
         user_agent: None,
+        container: None,
+        service: None,
         labels: LabelMap::new(),
         sysmon: LabelMap::new(),
+        ostyr: None,
     }
 }
 

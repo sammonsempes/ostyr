@@ -276,12 +276,15 @@ fn labels(fields: &Fields, failed: bool) -> Vec<(String, String)> {
 }
 
 
+/// The `TimeCreated/@SystemTime` of an event as a checked time.
+pub fn system_time(raw: &RawEvent) -> Result<OffsetDateTime, SysmonError> {
+    let system = raw.system_time.as_deref().ok_or(SysmonError::MissingField("SystemTime"))?;
+    OffsetDateTime::parse(system, &Rfc3339).map_err(SysmonError::BadTime)
+}
+
+
 fn event_time(raw: &RawEvent) -> Result<OffsetDateTime, WinSecError> {
-    let system = raw
-        .system_time
-        .as_deref()
-        .ok_or_else(|| WinSecError::from(SysmonError::MissingField("SystemTime")))?;
-    OffsetDateTime::parse(system, &Rfc3339).map_err(|error| WinSecError::from(SysmonError::BadTime(error)))
+    system_time(raw).map_err(WinSecError::from)
 }
 
 

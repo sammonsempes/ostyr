@@ -11,7 +11,7 @@ use core_api::types::SharedState;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
 use core_pg::scope::tenant_scope;
-use hunt_packs::events::{Cursor, EventsError, EventsRequest, FetchSettings};
+use hunt_packs::events::{Cursor, EventsError, EventsRequest, FetchSettings, Filter};
 use platform::error::PlatformError;
 use platform::events::{
     events_file_of, now_ms, open_events, permitted_backend, settings_loader, settings_refusal, settings_state, EventsRuntime, SETTING_EVENTS_SETTINGS,
@@ -153,7 +153,7 @@ fn row(time: i64) -> String {
         "out_outcome": "success", "out_outcome_omitted": "0", "out_dataset": "linux.exec", "out_dataset_omitted": "0",
         "out_user": "root", "out_user_omitted": "0", "out_source_ip": "10.0.0.1", "out_source_ip_omitted": "0",
         "out_destination_ip": "10.0.0.2", "out_destination_ip_omitted": "0", "out_destination_port": "0",
-        "out_process": "curl", "out_process_omitted": "0"
+        "out_process": "curl", "out_process_omitted": "0", "out_ingested": "0"
     })
     .to_string()
 }
@@ -306,7 +306,7 @@ fn request() -> EventsRequest {
             before_ms: FIXED_NOW,
             skip: 0,
         },
-        host: None,
+        filter: Filter::None,
     }
 }
 

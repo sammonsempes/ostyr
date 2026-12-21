@@ -291,7 +291,7 @@ fn v1_v2c_and_inform_datagrams_reach_the_agent_spool_as_trap_events() -> TestRes
     let mut runtime = runtime_with(dir.path(), settings(ListenerKind::SnmpTrap))?;
     [V1_COLDSTART, V1_ENTERPRISE, V2C_TRAP, V2C_INFORM]
         .iter()
-        .for_each(|datagram| handle_datagram(&mut runtime, peer(HOST_A), datagram, NOW_MONOTONIC, YEAR));
+        .for_each(|datagram| handle_datagram(&mut runtime, peer(HOST_A), datagram, (NOW_MONOTONIC, None), YEAR));
     assert_eq!((runtime.stats.received, runtime.stats.accepted), (FOUR, FOUR));
     let agent_spool = dir.path().join("agent.spool");
     let report = forward(&mut runtime, &agent_spool)?;
@@ -323,7 +323,7 @@ fn a_frame_without_request_id_still_decodes_as_version_one() -> TestResult {
 fn a_retried_inform_keeps_the_same_request_id_in_both_events() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_with(dir.path(), settings(ListenerKind::SnmpTrap))?;
-    (0..RETRIES).for_each(|_| handle_datagram(&mut runtime, peer(HOST_A), V2C_INFORM, NOW_MONOTONIC, YEAR));
+    (0..RETRIES).for_each(|_| handle_datagram(&mut runtime, peer(HOST_A), V2C_INFORM, (NOW_MONOTONIC, None), YEAR));
     let agent_spool = dir.path().join("agent.spool");
     forward(&mut runtime, &agent_spool)?;
     let lines = lines_of(&agent_spool)?;
@@ -350,12 +350,12 @@ fn the_community_reaches_no_spool_file_event_or_log() -> TestResult {
     let dir = TempDir::new()?;
     let mut runtime = runtime_with(dir.path(), settings(ListenerKind::SnmpTrap))?;
     let ((), log) = captured(|| {
-        handle_datagram(&mut runtime, peer(HOST_B), V2C_COMMUNITY, NOW_MONOTONIC, YEAR);
+        handle_datagram(&mut runtime, peer(HOST_B), V2C_COMMUNITY, (NOW_MONOTONIC, None), YEAR);
         handle_datagram(
             &mut runtime,
             peer(HOST_B),
             V2C_COMMUNITY.split_last().map(|(_, rest)| rest).unwrap_or(b""),
-            NOW_MONOTONIC,
+            (NOW_MONOTONIC, None),
             YEAR,
         );
     });

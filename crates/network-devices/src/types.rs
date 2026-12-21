@@ -1,8 +1,12 @@
+use crate::error::SyncError;
 use crate::snmp_error::SnmpError;
 use crate::snmp_usm::SALT_BYTES;
 use aes::{Aes128, Aes192, Aes256};
+use alerts::model::Lease;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 
@@ -44,3 +48,10 @@ pub type ReceiveFn<'a> = dyn FnMut(&mut [u8], Duration) -> io::Result<Option<(us
 
 
 pub type ElapsedFn<'a> = dyn FnMut() -> Duration + 'a;
+
+
+/// Opens the migrated PostgreSQL lease of a module file; production is `sync::open_postgres`.
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Lease, SyncError>> + 'a>>;
+
+
+pub type OpenerFn = for<'a> fn(&'a str) -> OpenFuture<'a>;

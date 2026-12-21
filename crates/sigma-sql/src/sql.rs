@@ -50,6 +50,7 @@ pub const ARRAY_FIELDS: &[&str] = &[
     "event.type",
     "host.ip",
     "agent.capabilities.missing",
+    "ostyr.clamav.findings",
     "process.args",
     "related.ip",
     "related.user",

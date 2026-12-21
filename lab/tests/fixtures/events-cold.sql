@@ -162,7 +162,22 @@ CREATE TABLE `events_cold`
     `ostyr.exec_probe.recursion_went_down` UInt64,
     `ostyr.exec_probe.container_gone` UInt64,
     `ostyr.exec_probe.container_unreadable` UInt64,
-    `process.executable_cut` UInt8
+    `process.executable_cut` UInt8,
+    `service.name` String,
+    `event.ingested` DateTime64(3, 'UTC'),
+    `ostyr.malware.name` String,
+    `ostyr.malware.severity` LowCardinality(String),
+    `ostyr.malware.action` LowCardinality(String),
+    `ostyr.malware.error_code` LowCardinality(String),
+    `ostyr.malware.raw_path` String,
+    `ostyr.scan.engine` LowCardinality(String),
+    `ostyr.scan.source` LowCardinality(String),
+    `ostyr.clamav.findings` Array(LowCardinality(String)),
+    `ostyr.clamav.engine_version` String,
+    `ostyr.clamav.database_version` String,
+    `ostyr.clamav.signature_age_seconds` UInt64,
+    `ostyr.clamav.freshclam_state` LowCardinality(String),
+    `file.hash.sha256` String
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
