@@ -1073,3 +1073,26 @@ fn ticks_of_large_alerts_that_exceed_the_share_arrive_whole_over_several_rounds(
     assert_eq!(seen, expected);
     Ok(())
 }
+
+
+#[test]
+fn a_round_reads_exactly_the_round_budget_in_ticks_sized_to_the_share() -> TestResult {
+    let _log = scoped_logging();
+    let probe = rig()?;
+    write_lines(&probe.eve, &[alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let width = fs::read_to_string(&probe.env.spool)?.trim_end().len();
+    let mut rig = rig()?;
+    rig.env.line_limit = width * FOUR as usize;
+    let cap = THREE * (rig.env.line_limit as u64 + 1);
+    let alerts: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(alert).collect();
+    write_lines(&rig.eve, &alerts)?;
+    let settings = SuricataSettings {
+        max_events_per_round: NINE,
+        ..enabled(&rig.eve)
+    };
+    let done = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!(done.counts.spooled, NINE);
+    assert_eq!(rule_ids(&rig)?.len(), NINE as usize);
+    Ok(())
+}

@@ -1458,3 +1458,25 @@ fn a_line_one_byte_over_the_share_with_its_newline_is_over_cap_and_never_a_full_
     assert_eq!((counts.over_cap, counts.spool_full, counts.spooled), (1, 0, 0));
     Ok(())
 }
+
+
+const SEVEN: u64 = 7;
+
+
+#[test]
+fn the_last_tick_of_a_share_is_cut_to_the_round_budget() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    let width = event_bytes()?;
+    rig.env.line_limit = width * FOUR as usize;
+    let cap = THREE * (rig.env.line_limit as u64 + 1);
+    container(&rig, &id_of('a'), &numbered(TENS, TENS * TWO as usize))?;
+    let settings = DockerLogsSettings {
+        max_events_per_round: SEVEN,
+        ..enabled(&rig)
+    };
+    let done = docker_round(&rig.env, &settings, cap, None)?;
+    assert_eq!(done.counts.spooled, SEVEN);
+    assert_eq!(messages(&rig)?.len(), SEVEN as usize);
+    Ok(())
+}
