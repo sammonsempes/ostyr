@@ -1,19 +1,20 @@
 use crate::cgroup::CgroupInput;
 use crate::error::SourceError;
-use crate::exec_events::{cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::exec_events::{add_report, cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, Losses, ThreadDelivery};
 use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
 use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
 use crate::file_events::{
-    add_own_kernel, decoy_lost_line, deliver_file_or_stop, empty_file_drain, file_drain, file_hits, file_own_skipped, kernel_own_tgid, state_name,
-    write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState,
+    add_own_kernel, decoy_drain, decoy_lost_line, deliver_decoy_ring, deliver_file_or_stop, empty_file_drain, file_drain, file_hits,
+    file_own_skipped, kernel_own_tgid, state_name, stop_with_error, write_health_status, DecoyLosses, DecoyRingOutcome, FileDelivery, FileHealth,
+    FileLosses, FileState,
 };
 use crate::spool::append_within;
 use crate::types::{DecoyWanted, ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
-use ebpf_probes::drain::ProbeDrain;
+use ebpf_probes::drain::{DrainReport, KernelDropped, ProbeDrain};
 use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
 use ebpf_probes::shape::{RecordKind, CGROUP_PROBE, FILE_PROBE, PROBE_TABLE};
 use std::collections::BTreeMap;
@@ -355,7 +356,8 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
     };
     let published = publish_transition(judged, step.states);
     let index = step.env.decoys.index.load();
-    let (book, lost) = book_drain(std::mem::take(&mut thread.decoy), file_hits(drains), &others.records, &index, now);
+    let ring = decoy_ring_step(step, drains, now);
+    let (book, lost) = book_drain(std::mem::take(&mut thread.decoy), file_hits(drains), &ring.delivered, &index, now);
     thread.decoy = book;
     deliver_decoy_losses(step, &lost, now);
     let prior = std::mem::take(&mut thread.file_state);
@@ -373,18 +375,51 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
         lost: lost
             .iter()
             .fold(prior.losses.decoy.lost, |total, (_, count)| total.saturating_add(*count)),
+        ring_dropped: prior.losses.decoy.ring_dropped,
     };
+    let ring_report = decoy_drain(drains).map(|found| found.report);
+    let ring_losses = ring_report.map_or(prior.losses.base.clone(), |ring_counts| {
+        add_report(
+            prior.losses.base.clone(),
+            &DrainReport {
+                kernel_dropped: KernelDropped::Counted(0),
+                ..ring_counts
+            },
+        )
+    });
     let delivery = FileDelivery {
         health: published.health.unwrap_or_else(|| file_health(report)),
         losses: FileLosses {
+            base: Losses {
+                spool_full: ring_losses.spool_full.saturating_add(ring.spool_full),
+                bad_time: ring_losses.bad_time.saturating_add(ring.batch.bad_time),
+                ..ring_losses
+            },
+            oversized: prior.losses.oversized.saturating_add(ring.batch.oversized),
+            pid_namespace: prior.losses.pid_namespace.saturating_add(ring.batch.pid_namespace),
             canary: prior.losses.canary.saturating_add(seen),
-            decoy,
-            ..prior.losses.clone()
+            decoy: DecoyLosses {
+                ring_dropped: decoy.ring_dropped.saturating_add(ring.ring_dropped),
+                ..decoy
+            },
         },
+        own_agent: prior.own_agent.saturating_add(ring.batch.own_agent),
         ..prior
     };
     thread.canary = published;
     thread.file_state = deliver_file_or_stop(&step.env.sink, delivery, &others, step.stop, step.failures);
+}
+
+
+/// Writes the decoy ring of this poll before anything of the file ring; a failing write stops the probe like every file write and nothing counts as delivered.
+pub fn decoy_ring_step(step: &FileStep, drains: &[ProbeDrain], now: u64) -> DecoyRingOutcome {
+    decoy_drain(drains).map_or_else(DecoyRingOutcome::default, |drained| {
+        deliver_decoy_ring(&step.env.sink, drained, now).unwrap_or_else(|error| {
+            tracing::error!(%error, "decoy ring spool write failed, the probe stops");
+            stop_with_error(step.stop, step.failures, error);
+            DecoyRingOutcome::default()
+        })
+    })
 }
 
 
@@ -401,8 +436,7 @@ pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now:
     if !lines.is_empty() {
         if let Err(error) = append_within(&sink.lock, &sink.spool, &sink.sending, sink.settings.load().max_spool_bytes, &lines) {
             tracing::error!(%error, "decoy loss line not written, the probe stops");
-            step.stop.store(true, Ordering::Relaxed);
-            step.failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+            stop_with_error(step.stop, step.failures, error);
         }
     }
 }

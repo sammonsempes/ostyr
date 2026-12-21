@@ -312,6 +312,7 @@ fn pending_drain() -> Vec<ProbeDrain> {
         }),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -559,6 +560,7 @@ fn file_only() -> Vec<ProbeDrain> {
         }),
         own_skipped: Some(KernelDropped::Counted(0)),
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 

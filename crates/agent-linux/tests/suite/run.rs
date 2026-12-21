@@ -1817,6 +1817,7 @@ fn probe_delivering_one_exec(
         }),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]);
     (0..HANG_GUARD_STEPS)
         .take_while(|_| !stop.load(Ordering::Relaxed))
