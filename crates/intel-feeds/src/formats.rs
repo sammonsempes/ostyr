@@ -56,6 +56,12 @@ pub const FEODO_HEADER: [&str; 6] = ["first_seen_utc", "dst_ip", "dst_port", "c2
 pub const COMMENT_PREFIX: char = '#';
 
 
+pub const SPACED_SEPARATOR: &str = "\", \"";
+
+
+pub const COMPACT_SEPARATOR: &str = "\",\"";
+
+
 pub const STIX_INDICATOR: &str = "indicator";
 
 
@@ -231,12 +237,32 @@ pub fn raw_entry(mapping: &Mapping, fetch: &dyn Fn(Option<&str>) -> Option<Strin
 }
 
 
+/// A fixed layout row repeating the column names is the header line itself (Feodo writes it as data, not as a comment).
+pub fn is_header_row(names: &[String], record: &StringRecord) -> bool {
+    record.len() == names.len()
+        && record
+            .iter()
+            .zip(names)
+            .all(|(field, name)| field.trim().trim_matches('"').trim() == name)
+}
+
+
+/// ThreatFox separates quoted fields with `", "`: the csv reader only sees a quote right after the comma, so the space goes.
+pub fn compact_separators(text: &str) -> String {
+    text.replace(SPACED_SEPARATOR, COMPACT_SEPARATOR)
+}
+
+
 /// Generic CSV starts without a header: the first data line names the columns. abuse.ch layouts are fixed.
 pub fn parse_csv(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
-    let (mut header, mapping) = abusech_layout(feed.format).map_or_else(|| (None, feed.mapping.clone()), |(names, fixed)| (Some(names), fixed));
+    let layout = abusech_layout(feed.format);
+    let fixed = layout.is_some();
+    let (mut header, mapping) = layout.map_or_else(|| (None, feed.mapping.clone()), |(names, fixed_mapping)| (Some(names), fixed_mapping));
     parse_lines(feed, reader, now, &mut |text| {
-        let record = csv_record(&mut text.as_bytes())?;
+        let prepared = if fixed { compact_separators(text) } else { text.to_owned() };
+        let record = csv_record(&mut prepared.as_bytes())?;
         match &header {
+            Some(names) if fixed && is_header_row(names, &record) => Ok(None),
             Some(names) => raw_entry(&mapping, &|name| csv_field(names, &record, name)).map(Some),
             None => {
                 header = Some(record.iter().map(|column| column.trim().to_owned()).collect());

@@ -391,3 +391,67 @@ fn crafted_time_case(crafted: &str) -> TestResult {
         Ok(())
     })
 }
+
+
+const REAL_SAMPLE_ROWS: u64 = 50;
+
+
+const FEODO_SAMPLE_ROWS: u64 = 5;
+
+
+const PURE_RAT_ROWS: usize = 6;
+
+
+const PURE_RAT_CONFIDENCE: u8 = 75;
+
+
+#[test]
+fn urlhaus_recent_sample_parses_every_row() -> TestResult {
+    let collector = collect_fixture("urlhaus-recent.csv", FeedFormat::AbuseChUrlhaus, Mapping::default())?;
+    assert_eq!((collector.summary.parsed, collector.summary.skipped.len()), (REAL_SAMPLE_ROWS, 0));
+    let first = collector.iocs.first().ok_or("no ioc")?;
+    assert_eq!(first.value, "http://203.0.113.1:8080/p0.bin");
+    assert_eq!(first.first_seen, parse_timestamp("2026-12-21 08:03:28")?);
+    assert_eq!(first.tags.malware, vec!["apk".to_owned(), "RatHat".to_owned(), "TAJAPPS".to_owned()]);
+    Ok(())
+}
+
+
+#[test]
+fn threatfox_full_sample_keeps_columns_aligned_after_a_comma_in_an_alias() -> TestResult {
+    let collector = collect_fixture("threatfox-full.csv", FeedFormat::AbuseChThreatfox, Mapping::default())?;
+    assert_eq!((collector.summary.parsed, collector.summary.skipped.len()), (REAL_SAMPLE_ROWS, 0));
+    let pure_rat: Vec<_> = collector
+        .iocs
+        .iter()
+        .filter(|ioc| ioc.tags.malware == vec!["PureRAT".to_owned()])
+        .collect();
+    assert_eq!(pure_rat.len(), PURE_RAT_ROWS);
+    assert!(pure_rat.iter().all(|ioc| ioc.confidence == PURE_RAT_CONFIDENCE));
+    assert_eq!(collector.iocs.first().map(|ioc| ioc.value.as_str()), Some("203.0.113.1"));
+    Ok(())
+}
+
+
+#[test]
+fn feodo_blocklist_header_line_is_not_a_row() -> TestResult {
+    let collector = collect_fixture("feodo-blocklist.csv", FeedFormat::AbuseChFeodo, Mapping::default())?;
+    assert_eq!((collector.summary.parsed, collector.summary.skipped.len()), (FEODO_SAMPLE_ROWS, 0));
+    assert_eq!(collector.iocs.first().map(|ioc| ioc.ioc_type), Some(IocType::Ipv6));
+    Ok(())
+}
+
+
+#[test]
+fn generic_csv_repeating_its_header_keeps_it_as_a_row() -> TestResult {
+    let mapping = Mapping {
+        value: Some("indicator".to_owned()),
+        ..Mapping::default()
+    };
+    let mut config = feed("generic", FeedFormat::Csv);
+    config.mapping = mapping;
+    let collector = parse_text(&config, "indicator\nindicator\n192.0.2.1\n")?;
+    assert_eq!(collector.iocs.len(), 1);
+    assert_eq!(skipped(&collector, "too_broad"), 1);
+    Ok(())
+}
