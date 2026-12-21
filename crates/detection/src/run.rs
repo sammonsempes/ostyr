@@ -83,26 +83,31 @@ pub fn run_detection_beating(
 }
 
 
-/// What an engine over the rule source watches: the service file, and for the rules engine the mapping and rule files; a pack is watched as a directory, so a new file name is seen.
+/// What an engine over the rule source watches: the service file, and for the rules engine the mapping, rule files and exceptions file; a pack is watched as a directory, so a new file name is seen.
 pub fn watch_source<Config: Send + Sync + 'static>(
     engine: &Arc<Engine<Config>>,
-    (source, service): (&RuleSource, &Path),
+    (source, service, exceptions): (&RuleSource, &Path, Option<&Path>),
     with_rule_files: bool,
 ) -> Result<Vec<WatchGuard>, DetectionError> {
+    let extra: Vec<PathBuf> = exceptions.filter(|_| with_rule_files).map(Path::to_path_buf).into_iter().collect();
     match source {
         RuleSource::Files { mapping_file, rule_files } => {
             let watched: Vec<PathBuf> = rule_files
                 .iter()
                 .filter(|_| with_rule_files)
                 .cloned()
+                .chain(extra)
                 .chain([mapping_file.clone(), service.to_path_buf()])
                 .collect();
             Ok(vec![watch_files(Arc::clone(engine), &watched, debounce())?])
         }
-        RuleSource::Pack(dir) => Ok(vec![
-            watch_files(Arc::clone(engine), &[service.to_path_buf()], debounce())?,
-            watch_directory(Arc::clone(engine), dir, debounce(), Arc::new(AtomicUsize::new(0)))?,
-        ]),
+        RuleSource::Pack(dir) => {
+            let watched: Vec<PathBuf> = std::iter::once(service.to_path_buf()).chain(extra).collect();
+            Ok(vec![
+                watch_files(Arc::clone(engine), &watched, debounce())?,
+                watch_directory(Arc::clone(engine), dir, debounce(), Arc::new(AtomicUsize::new(0)))?,
+            ])
+        }
     }
 }
 
@@ -188,7 +193,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         policy,
     ));
     let ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
-    let rules_watch = watch_source(&rules, (&source, path), true)?;
+    let rules_watch = watch_source(&rules, (&source, path, file.exceptions_file.as_deref()), true)?;
     let pg_watch = pg_engine
         .as_ref()
         .map(|engine| watch_files(Arc::clone(engine), &[path.to_path_buf()], debounce()))
@@ -196,7 +201,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
     let pg_watch_kept = pg_watch?;
     let retro_watch = retro_engine
         .as_ref()
-        .map(|engine| watch_source(engine, (&source, path), false))
+        .map(|engine| watch_source(engine, (&source, path, None), false))
         .transpose();
     let retro_watch_kept = retro_watch?;
     let reload_start = start_reloads(

@@ -42,6 +42,10 @@ pub type RenameFn = fn(&Path, &Path) -> io::Result<()>;
 pub type SharedStopFn = dyn Fn() -> bool + Send + Sync;
 
 
+/// Suppressed events per exception digest.
+pub type SuppressedCounts = BTreeMap<String, u64>;
+
+
 pub type EngineMap = BTreeMap<String, Arc<Engine>>;
 
 
