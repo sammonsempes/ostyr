@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 163] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 165] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -174,6 +174,8 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 163] = [
     ("ostyr.exec_probe.container_gone", ColumnType::UInt64),
     ("ostyr.exec_probe.container_unreadable", ColumnType::UInt64),
     ("process.executable_cut", ColumnType::UInt8),
+    ("service.name", ColumnType::Text),
+    ("event.ingested", ColumnType::Timestamp),
 ];
 
 

@@ -19,7 +19,7 @@ const SOFTWARE_COLUMN_COUNT: usize = 14;
 const SURICATA_COLUMN_COUNT: usize = 14;
 
 
-const EXEC_CONTAINER_COLUMN_COUNT: usize = 6;
+const EXEC_CONTAINER_COLUMN_COUNT: usize = 8;
 
 
 const MAX_ERROR_BYTES: usize = 200;
@@ -37,7 +37,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 113] = [
+const AGENT_FIELDS: [(&str, &str); 115] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -151,6 +151,8 @@ const AGENT_FIELDS: [(&str, &str); 113] = [
     ("ostyr.exec_probe.container_gone", "UInt64"),
     ("ostyr.exec_probe.container_unreadable", "UInt64"),
     ("process.executable_cut", "UInt8"),
+    ("service.name", "String"),
+    ("event.ingested", "DateTime64(3, 'UTC')"),
 ];
 
 
@@ -681,5 +683,29 @@ fn a_duplicate_command_column_is_refused() -> Result<(), SchemaError> {
     let mut columns = default_columns();
     columns.push(column("agent.command.kind", ColumnType::LowCardinalityText));
     assert!(render_create_table("events", &columns, &plain_ttl()).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn event_ingested_is_the_last_column_and_a_millisecond_timestamp() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let last = columns.last().ok_or(SchemaError::NoColumns)?;
+    assert_eq!("event.ingested", last.name);
+    assert_eq!(ColumnType::Timestamp, last.column_type);
+    assert_eq!("DateTime64(3, 'UTC')", last.column_type.to_string());
+    assert_eq!(1, columns.iter().filter(|candidate| candidate.name == "event.ingested").count());
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_before_event_ingested_adds_exactly_that_column() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(newer.len() - 1).cloned().collect();
+    assert_eq!(
+        "ALTER TABLE `events` ADD COLUMN `event.ingested` DateTime64(3, 'UTC')\n",
+        render_migration("events", &old, &newer)?
+    );
     Ok(())
 }

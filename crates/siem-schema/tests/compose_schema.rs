@@ -102,7 +102,7 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
-const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 20] = [
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 22] = [
     ("rule.id", "String"),
     ("rule.name", "String"),
     ("rule.category", "LowCardinality(String)"),
@@ -123,6 +123,8 @@ const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 20] = [
     ("ostyr.exec_probe.container_gone", "UInt64"),
     ("ostyr.exec_probe.container_unreadable", "UInt64"),
     ("process.executable_cut", "UInt8"),
+    ("service.name", "String"),
+    ("event.ingested", "DateTime64(3, \\'UTC\\')"),
 ];
 
 
