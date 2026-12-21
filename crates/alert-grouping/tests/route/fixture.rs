@@ -100,7 +100,11 @@ pub fn cursor_after(alerts: &[Alert]) -> Option<Cursor> {
 
 pub fn page_of(alerts: Vec<Alert>, more: bool) -> AlertPage {
     let next = more.then(|| cursor_after(&alerts)).flatten();
-    AlertPage { alerts, next }
+    AlertPage {
+        alerts,
+        next,
+        folds: std::collections::BTreeMap::new(),
+    }
 }
 
 

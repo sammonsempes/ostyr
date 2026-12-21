@@ -1,7 +1,7 @@
 use crate::error::StoreError;
 use crate::id::is_alert_id;
 use crate::model::{
-    Alert, AlertDetail, AlertDetailView, AlertListView, AlertView, AuditStamp, Backend, Cursor, ListQuery, NoQuery, Page, Summary, Triage,
+    Alert, AlertDetail, AlertDetailView, AlertListView, AlertView, AuditStamp, Backend, Cursor, Fold, ListQuery, NoQuery, Page, Summary, Triage,
     TriageChange, TriageRequest, TriageStatus, TriageView, Triaged,
 };
 use crate::store::{check_optional, format_cursor, is_readable, parse_cursor, MAX_NOTE_CHARS, MAX_PAGE_SIZE};
@@ -166,7 +166,7 @@ pub fn created_time(micros: u64) -> Result<String, StoreError> {
 }
 
 
-pub fn view_of(alert: &Alert) -> Result<AlertView, StoreError> {
+pub fn view_of(alert: &Alert, fold: Option<&Fold>) -> Result<AlertView, StoreError> {
     Ok(AlertView {
         id: alert.id.clone(),
         rule_id: alert.rule_id.clone(),
@@ -179,6 +179,8 @@ pub fn view_of(alert: &Alert) -> Result<AlertView, StoreError> {
         event_ids: alert.event_ids.clone(),
         summary: summary_value(&alert.summary),
         summary_truncated: alert.summary.truncated,
+        hit_count: fold.map(|seen| seen.hit_count),
+        last_seen: fold.map(|seen| created_time(seen.last_seen_micros)).transpose()?,
     })
 }
 
@@ -229,7 +231,11 @@ pub fn not_found() -> Response {
 
 pub fn list_view(page: &crate::model::AlertPage) -> Result<AlertListView, StoreError> {
     Ok(AlertListView {
-        items: page.alerts.iter().map(view_of).collect::<Result<Vec<AlertView>, StoreError>>()?,
+        items: page
+            .alerts
+            .iter()
+            .map(|alert| view_of(alert, page.folds.get(&alert.id)))
+            .collect::<Result<Vec<AlertView>, StoreError>>()?,
         next_cursor: page.next.as_ref().map(encode_cursor),
     })
 }
@@ -277,7 +283,7 @@ pub fn triage_view(triage: &Triage) -> Result<TriageView, StoreError> {
 
 pub fn detail_view(detail: &AlertDetail) -> Result<AlertDetailView, StoreError> {
     Ok(AlertDetailView {
-        alert: view_of(&detail.alert)?,
+        alert: view_of(&detail.alert, detail.fold.as_ref())?,
         triage: detail.triage.as_ref().map(triage_view).transpose()?,
     })
 }
