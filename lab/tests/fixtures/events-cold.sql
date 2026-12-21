@@ -182,5 +182,5 @@ CREATE TABLE `events_cold`
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
 ORDER BY (`tenant`, `@timestamp`)
-TTL toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'premium', toIntervalDay(2), toIntervalDay(1)) TO VOLUME 'cold', toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'premium', toIntervalDay(90), toIntervalDay(30)) DELETE
+TTL toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC')))) + multiIf(`tenant_tier` = 'premium', toIntervalDay(2), toIntervalDay(1)) TO VOLUME 'cold', toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC')))) + multiIf(`tenant_tier` = 'premium', toIntervalDay(90), toIntervalDay(30)) DELETE
 SETTINGS storage_policy = 'hot_cold'

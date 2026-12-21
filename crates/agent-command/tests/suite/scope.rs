@@ -187,6 +187,7 @@ fn all_actions() -> Vec<Action> {
             requester: "alice".to_owned(),
             max_seconds: 1,
         },
+        Action::AvScan { path: "/tmp".to_owned() },
     ]
 }
 

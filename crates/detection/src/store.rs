@@ -207,6 +207,7 @@ pub fn bound_record(record: &AlertRecord) -> AlertRecord {
         first_ms: record.first_ms,
         last_ms: record.last_ms,
         event_ids,
+        dedupe: record.dedupe.clone(),
     }
 }
 

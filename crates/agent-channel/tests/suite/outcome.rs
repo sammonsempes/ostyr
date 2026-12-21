@@ -55,7 +55,7 @@ const HOSTILE_REASONS: [&str; 9] = [
 ];
 
 
-const ALL_KINDS: [CommandKind; 16] = [
+const ALL_KINDS: [CommandKind; 17] = [
     CommandKind::Ping,
     CommandKind::CollectStatus,
     CommandKind::Isolate,
@@ -72,6 +72,7 @@ const ALL_KINDS: [CommandKind; 16] = [
     CommandKind::RestoreQuarantine,
     CommandKind::Scan,
     CommandKind::OpenDesktop,
+    CommandKind::AvScan,
 ];
 
 
@@ -151,6 +152,7 @@ fn actions() -> Vec<Action> {
             requester: "alice".to_owned(),
             max_seconds: 1,
         },
+        Action::AvScan { path: String::new() },
     ]
 }
 

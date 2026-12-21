@@ -338,7 +338,7 @@ fn the_pack_directory_is_watched_so_a_corpus_edit_reloads() -> TestResult {
     write_pack(&pack)?;
     let (engine, recorded, path) = engine_over(base.path(), &pack)?;
     let shared = Arc::new(engine);
-    let guards = watch_source(&shared, (&RuleSource::Pack(pack.clone()), &path), true)?;
+    let guards = watch_source(&shared, (&RuleSource::Pack(pack.clone()), &path, None), true)?;
     assert_eq!(guards.len(), WATCHERS);
     put(&pack, "whoami.jsonl", &format!("{EVENT}\n{}\n", EVENT.replace("\"e1\"", "\"e2\"")))?;
     let seen = wait_for(|| audited(&recorded).contains("count mismatch"));
@@ -361,8 +361,8 @@ fn the_files_source_is_watched_as_before() -> TestResult {
         mapping_file: base.path().join("m.yaml"),
         rule_files: vec![base.path().join("r.yaml")],
     };
-    let with_rules = watch_source(&shared, (&source, &path), true)?;
-    let without = watch_source(&shared, (&source, &path), false)?;
+    let with_rules = watch_source(&shared, (&source, &path, None), true)?;
+    let without = watch_source(&shared, (&source, &path, None), false)?;
     assert_eq!((with_rules.len(), without.len()), (1, 1));
     with_rules.into_iter().chain(without).for_each(stop_watcher);
     Ok(())

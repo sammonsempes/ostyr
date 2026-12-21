@@ -28,7 +28,7 @@ pub const MARKER: &str = "zq9marker";
 const LAST_VARIANT: u8 = 14;
 
 
-const UNKNOWN_VARIANT: u8 = LAST_VARIANT + 1;
+const UNKNOWN_VARIANT: u8 = LAST_VARIANT + 3;
 
 
 const SCAN_PAYLOAD: &[u8] = &[6, b'/', b't', b'm', b'p', b'/', b'a'];
@@ -132,7 +132,7 @@ fn the_four_names_are_appended_sensitive_and_unique() -> TestResult {
     });
     let names: Vec<&str> = actions.iter().map(action_name).collect();
     assert_eq!(names, vec!["stop", "quarantine", "restore_quarantine", "scan"]);
-    assert!(ACTION_NAMES.ends_with(&["stop", "quarantine", "restore_quarantine", "scan", "open_desktop"]));
+    assert!(ACTION_NAMES.ends_with(&["stop", "quarantine", "restore_quarantine", "scan", "open_desktop", "av_scan"]));
     Ok(())
 }
 

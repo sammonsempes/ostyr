@@ -50,6 +50,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "restore_quarantine",
     "scan",
     "open_desktop",
+    "av_scan",
 ];
 
 
@@ -68,6 +69,7 @@ pub const SENSITIVE_ACTION_NAMES: &[&str] = &[
     "restore_quarantine",
     "scan",
     "open_desktop",
+    "av_scan",
 ];
 
 
@@ -118,6 +120,18 @@ pub const MAX_DESKTOP_SECONDS: u32 = 28_800;
 
 
 pub const MAX_AGENT_PATH_BYTES: usize = 4_096;
+
+
+pub const WINDOWS_DRIVE_PREFIX_BYTES: usize = 3;
+
+
+pub const WINDOWS_COMPONENT_PUNCTUATION: &str = " ._-()~!#$&'+,;=@[]{}^";
+
+
+pub const WINDOWS_DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1",
+    "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
 
 
 pub const MAX_QUARANTINE_BYTES: u64 = 268_435_456;
@@ -237,6 +251,9 @@ pub enum Action {
         session_id: String,
         requester: String,
         max_seconds: u32,
+    },
+    AvScan {
+        path: String,
     },
 }
 

@@ -4,6 +4,9 @@ use crate::column::{Column, ColumnType};
 pub const TIMESTAMP_COLUMN: &str = "@timestamp";
 
 
+pub const INGESTED_COLUMN: &str = "event.ingested";
+
+
 pub const TENANT_COLUMN: &str = "tenant";
 
 
@@ -175,7 +178,7 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 178] = [
     ("ostyr.exec_probe.container_unreadable", ColumnType::UInt64),
     ("process.executable_cut", ColumnType::UInt8),
     ("service.name", ColumnType::Text),
-    ("event.ingested", ColumnType::Timestamp),
+    (INGESTED_COLUMN, ColumnType::Timestamp),
     ("ostyr.malware.name", ColumnType::Text),
     ("ostyr.malware.severity", ColumnType::LowCardinalityText),
     ("ostyr.malware.action", ColumnType::LowCardinalityText),

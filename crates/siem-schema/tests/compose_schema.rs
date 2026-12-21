@@ -185,3 +185,18 @@ fn bad_input_is_refused() -> Result<(), SchemaError> {
     ));
     Ok(())
 }
+
+
+#[test]
+fn a_chschema_run_never_alters_the_ttl_of_an_existing_table() -> Result<(), SchemaError> {
+    assert!(!COMPOSE_SCHEMA.contains("MODIFY TTL"));
+    assert!(!COMPOSE_SCHEMA.contains("materialize_ttl_after_modify"));
+    assert!(COMPOSE_SCHEMA.contains("CREATE TABLE IF NOT EXISTS `events`"));
+    assert_eq!(
+        1,
+        COMPOSE_SCHEMA
+            .matches("toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(")
+            .count()
+    );
+    Ok(())
+}

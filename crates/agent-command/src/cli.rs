@@ -67,6 +67,7 @@ pub fn parse_action(name: &str, parameter: Option<&str>) -> Result<Action, CliEr
         "restore_quarantine" => parse_restore_quarantine(&text),
         "scan" => Ok(Action::Scan { path: text }),
         "open_desktop" => parse_open_desktop(&text),
+        "av_scan" => Ok(Action::AvScan { path: text }),
         other => Err(CliError::UnknownAction(other.to_owned())),
     }
 }

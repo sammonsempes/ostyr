@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS `events`
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
 ORDER BY (`tenant`, `@timestamp`)
-TTL toDateTime(`@timestamp`) + toIntervalDay(90)
+TTL toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC')))) + toIntervalDay(90)
 ;
 ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `@timestamp` DateTime64(3, 'UTC'),
