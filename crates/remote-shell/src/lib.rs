@@ -28,6 +28,8 @@ pub mod open_api;
 pub mod open_api_model;
 pub mod open_store;
 pub mod policy;
+pub mod recorder;
+pub mod recorder_model;
 pub mod recording;
 pub mod recording_cli;
 pub mod request;

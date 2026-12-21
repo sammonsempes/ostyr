@@ -1,21 +1,23 @@
 use crate::bridge_model::{
-    BridgeEvent, BridgeOutcome, Ends, Live, RowClose, StaleSweep, AUDIT_CLOSE_UNRECORDED, MAX_BRIDGE_EVENTS, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE,
-    MIN_TERMINAL_SIDE, NOTE_OVERSIZED,
+    BridgeEvent, BridgeOutcome, Ends, Live, RecordingEnd, RowClose, Sealed, StaleSweep, AUDIT_CLOSE_UNRECORDED, MAX_BRIDGE_EVENTS,
+    MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, MIN_TERMINAL_SIDE, NOTE_OVERSIZED,
 };
 use crate::error::StoreError;
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
 use crate::open_store::close_without_recording;
 use crate::policy::{policy_of, ValidatedPolicy};
-use crate::recording::{close, new_writer, push, Direction, Header, Limits, Trailer, MAX_FRAME_BYTES};
+use crate::recorder::{recorder_finish, recorder_send};
+use crate::recorder_model::{FinishReport, Recorder, RecorderError, RECORDER_FINISH_DEADLINE_SECONDS, RECORDER_SEND_DEADLINE_SECONDS};
+use crate::recording::{chain_close, chain_open, chain_push, Direction, FrameChain, Header, Limits, Trailer, MAX_FRAME_BYTES};
 use crate::session::{session_step, CloseReason, SessionEvent, SessionState};
 use crate::sign::SIGN_LIFETIME_SECONDS;
 use crate::store::reason_token;
 use crate::store_model::{CloseRecord, SessionRow, Statement};
-use crate::types::{Row, Seconds};
+use crate::types::{ChainHash, Row, Seconds};
 use core_pg::scope::TenantScope;
 use std::future::Future;
-use std::io::Write;
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 
 pub fn session_event_of(event: &BridgeEvent) -> SessionEvent {
@@ -35,27 +37,37 @@ pub fn is_open(state: SessionState) -> bool {
 
 
 /// Ends the session with a terminal event; a session already closed keeps its first reason.
-pub fn fail(live: &mut Live<'_, '_>, event: SessionEvent, now: Seconds) {
+pub fn fail(live: &mut Live<'_>, event: SessionEvent, now: Seconds) {
     live.state = session_step(live.policy, live.state, event, now);
 }
 
 
-/// The recording takes the bytes first; only a recorded chunk is forwarded, and either failure ends the session.
-pub fn carry(live: &mut Live<'_, '_>, direction: Direction, bytes: &[u8], now: Seconds) {
+/// The recording queue takes the frame first (with a deadline); only a queued chunk is forwarded, and either failure ends the session.
+pub fn carry(live: &mut Live<'_>, direction: Direction, bytes: &[u8], now: Seconds) {
     if bytes.len() > MAX_FRAME_BYTES {
         live.note = Some(NOTE_OVERSIZED);
         fail(live, SessionEvent::ChannelDead, now);
-    } else if let Err(error) = push(&mut live.writer, direction, bytes, now) {
-        let cause = error.to_string();
-        tracing::warn!(recording_push_failed = cause);
-        fail(live, SessionEvent::RecordingFailed, now);
-    } else if forward(live, direction, bytes).is_err() {
-        fail(live, SessionEvent::ChannelDead, now);
+    } else {
+        let built = chain_push(&mut live.chain, direction, bytes, now).map_err(|error| error.to_string());
+        let recording = &live.recording;
+        let queued = built.and_then(|frame| (recording.send)(&recording.recorder, frame, recording.send_deadline).map_err(|fault| fault.to_string()));
+        match queued {
+            Err(cause) => {
+                tracing::warn!(recording_push_failed = cause);
+                live.recording.failed = true;
+                fail(live, SessionEvent::RecordingFailed, now);
+            }
+            Ok(()) => {
+                if forward(live, direction, bytes).is_err() {
+                    fail(live, SessionEvent::ChannelDead, now);
+                }
+            }
+        }
     }
 }
 
 
-pub fn forward(live: &mut Live<'_, '_>, direction: Direction, bytes: &[u8]) -> Result<(), crate::bridge_model::PeerGone> {
+pub fn forward(live: &mut Live<'_>, direction: Direction, bytes: &[u8]) -> Result<(), crate::bridge_model::PeerGone> {
     match direction {
         Direction::In => (live.ends.to_agent)(bytes),
         Direction::Out => (live.ends.to_browser)(bytes),
@@ -64,7 +76,7 @@ pub fn forward(live: &mut Live<'_, '_>, direction: Direction, bytes: &[u8]) -> R
 
 
 /// A size outside 1 to 1 000 per side is refused alone: counted, never forwarded, the session goes on.
-pub fn resize(live: &mut Live<'_, '_>, (cols, rows): (u32, u32), now: Seconds) {
+pub fn resize(live: &mut Live<'_>, (cols, rows): (u32, u32), now: Seconds) {
     let sides = MIN_TERMINAL_SIDE..=MAX_TERMINAL_SIDE;
     if !sides.contains(&cols) || !sides.contains(&rows) {
         live.resizes_refused = live.resizes_refused.saturating_add(1);
@@ -74,7 +86,7 @@ pub fn resize(live: &mut Live<'_, '_>, (cols, rows): (u32, u32), now: Seconds) {
 }
 
 
-pub fn relay(live: &mut Live<'_, '_>, event: &BridgeEvent, now: Seconds) {
+pub fn relay(live: &mut Live<'_>, event: &BridgeEvent, now: Seconds) {
     match event {
         BridgeEvent::AgentData(bytes) => carry(live, Direction::Out, bytes, now),
         BridgeEvent::BrowserInput(bytes) => carry(live, Direction::In, bytes, now),
@@ -85,7 +97,7 @@ pub fn relay(live: &mut Live<'_, '_>, event: &BridgeEvent, now: Seconds) {
 
 
 /// The session's own limits decide first (`session_step`); only a session still open relays the event.
-pub fn handle(live: &mut Live<'_, '_>, event: &BridgeEvent) {
+pub fn handle(live: &mut Live<'_>, event: &BridgeEvent) {
     let now = (live.ends.now)();
     live.state = session_step(live.policy, live.state, session_event_of(event), now);
     if is_open(live.state) {
@@ -95,7 +107,7 @@ pub fn handle(live: &mut Live<'_, '_>, event: &BridgeEvent) {
 
 
 /// Runs until the session closes; a bridge that outlives `MAX_BRIDGE_EVENTS` events ends `ChannelDead`.
-pub fn drive(live: &mut Live<'_, '_>, cap: u64) {
+pub fn drive(live: &mut Live<'_>, cap: u64) {
     let finished = (0..cap).try_for_each(|_event_number| {
         if is_open(live.state) {
             let event = (live.ends.next_event)();
@@ -158,53 +170,113 @@ pub fn bare_outcome(ends: &mut Ends<'_>, header: &Header, reason: CloseReason, c
         bytes: 0,
         row,
         resizes_refused: 0,
+        recorder_detached: false,
     }
 }
 
 
-/// The trailer, the final hash and the one close of the register row; no trailer means a recording-less close.
-pub fn finish(mut live: Live<'_, '_>) -> BridgeOutcome {
-    let reason = reason_of(live.state);
-    let trailer_reason = live.note.unwrap_or(reason_token(reason));
-    let at = (live.ends.now)().max(live.writer.last_at);
-    match close(&mut live.writer, trailer_reason, at) {
-        Ok(final_hash) => {
-            let frames = live.writer.next_seq;
-            let bytes = live.writer.bytes;
+/// A final hash is trusted only when the thread reports no error and exactly the bytes the chain produced.
+pub fn verdict(report: FinishReport, chain_bytes: u64, final_hash: ChainHash) -> Sealed {
+    match report {
+        FinishReport::Finished(written) if written.error.is_none() && written.bytes_written == chain_bytes => Sealed {
+            final_hash: Some(final_hash),
+            detached: false,
+        },
+        FinishReport::Finished(written) => {
+            let kind = written.error.map(|error| format!("{error:?}")).unwrap_or_else(|| "short".to_owned());
+            tracing::warn!(recording_file_untrusted = kind);
+            Sealed {
+                final_hash: None,
+                detached: false,
+            }
+        }
+        FinishReport::Detached => Sealed {
+            final_hash: None,
+            detached: true,
+        },
+        FinishReport::Lost => Sealed {
+            final_hash: None,
+            detached: false,
+        },
+    }
+}
+
+
+/// The trailer goes through the queue, then the thread is asked to finish; a recorder that already failed gets no trailer.
+pub fn seal(chain: &mut FrameChain, recording: RecordingEnd, trailer_reason: &str, at: Seconds) -> Sealed {
+    let closed = if recording.failed {
+        Err("recorder already failed".to_owned())
+    } else {
+        chain_close(chain, trailer_reason, at).map_err(|error| error.to_string())
+    };
+    let queued = closed.and_then(|(frame, hash)| {
+        (recording.send)(&recording.recorder, frame, recording.send_deadline)
+            .map(|()| hash)
+            .map_err(|fault| fault.to_string())
+    });
+    match queued {
+        Ok(final_hash) => verdict((recording.finish)(recording.recorder, recording.finish_deadline), chain.bytes, final_hash),
+        Err(cause) => {
+            tracing::warn!(recording_trailer_failed = cause);
+            Sealed {
+                final_hash: None,
+                detached: false,
+            }
+        }
+    }
+}
+
+
+/// The trailer, the final hash and the one close of the register row; no proved recording means a recording-less close.
+pub fn finish(live: Live<'_>) -> BridgeOutcome {
+    let Live {
+        header,
+        mut chain,
+        recording,
+        mut ends,
+        state,
+        note,
+        resizes_refused,
+        ..
+    } = live;
+    let reason = reason_of(state);
+    let trailer_reason = note.unwrap_or(reason_token(reason));
+    let at = (ends.now)().max(chain.last_at);
+    let sealed = seal(&mut chain, recording, trailer_reason, at);
+    match sealed.final_hash {
+        Some(final_hash) => {
             let record = CloseRecord {
-                header: live.header.clone(),
+                header: header.clone(),
                 reason,
                 trailer: Trailer {
-                    seq: frames.saturating_sub(1),
+                    seq: chain.next_seq.saturating_sub(1),
                     at,
                     reason: trailer_reason.to_owned(),
                 },
                 final_hash,
-                frames,
-                bytes,
+                frames: chain.next_seq,
+                bytes: chain.bytes,
             };
-            let attempts = close_with_retry(&mut || (live.ends.close_row)(&record));
-            let row = settled(&mut live.ends, &live.header.session_id, attempts);
+            let attempts = close_with_retry(&mut || (ends.close_row)(&record));
+            let row = settled(&mut ends, &header.session_id, attempts);
             BridgeOutcome {
                 reason,
                 trailer_reason: trailer_reason.to_owned(),
                 final_hash: Some(final_hash),
-                frames,
-                bytes,
+                frames: chain.next_seq,
+                bytes: chain.bytes,
                 row,
-                resizes_refused: live.resizes_refused,
+                resizes_refused,
+                recorder_detached: false,
             }
         }
-        Err(error) => {
-            let cause = error.to_string();
-            tracing::warn!(recording_trailer_failed = cause);
-            let frames = live.writer.next_seq;
-            let bytes = live.writer.bytes;
-            let bare = bare_outcome(&mut live.ends, &live.header, reason, at);
+        None => {
+            let bare = bare_outcome(&mut ends, &header, CloseReason::RecordingFailed, at);
             BridgeOutcome {
-                frames,
-                bytes,
-                resizes_refused: live.resizes_refused,
+                frames: chain.next_seq,
+                bytes: chain.bytes,
+                resizes_refused,
+                recorder_detached: sealed.detached,
                 ..bare
             }
         }
@@ -212,9 +284,37 @@ pub fn finish(mut live: Live<'_, '_>) -> BridgeOutcome {
 }
 
 
-/// Drives one session: header first, every byte recorded before it is forwarded, one close of the register row at the end.
-pub fn run_bridge<'run>(policy: &'run ValidatedPolicy, header: &Header, limits: Limits, write: &mut dyn Write, ends: Ends<'run>) -> BridgeOutcome {
-    run_bridge_capped(policy, header, limits, write, ends, MAX_BRIDGE_EVENTS)
+/// The production recording side: the real queue calls and the pinned deadlines.
+pub fn production_recording(recorder: Recorder) -> RecordingEnd {
+    RecordingEnd {
+        recorder,
+        send: recorder_send,
+        finish: recorder_finish,
+        send_deadline: Duration::from_secs(RECORDER_SEND_DEADLINE_SECONDS),
+        finish_deadline: Duration::from_secs(RECORDER_FINISH_DEADLINE_SECONDS),
+        failed: false,
+    }
+}
+
+
+/// The header frame is built and queued first; a recorder that did not start, or a header the queue refuses, ends the session before any event.
+pub fn begin(header: &Header, limits: Limits, started: Result<RecordingEnd, RecorderError>) -> Result<(FrameChain, RecordingEnd), String> {
+    let recording = started.map_err(|error| error.to_string())?;
+    let (chain, frame) = chain_open(header, limits).map_err(|error| error.to_string())?;
+    (recording.send)(&recording.recorder, frame, recording.send_deadline).map_err(|fault| fault.to_string())?;
+    Ok((chain, recording))
+}
+
+
+/// Drives one session: header first, every byte queued for the recording before it is forwarded, one close of the register row at the end.
+pub fn run_bridge<'run>(
+    policy: &'run ValidatedPolicy,
+    header: &Header,
+    limits: Limits,
+    started: Result<RecordingEnd, RecorderError>,
+    ends: Ends<'run>,
+) -> BridgeOutcome {
+    run_bridge_capped(policy, header, limits, started, ends, MAX_BRIDGE_EVENTS)
 }
 
 
@@ -223,16 +323,17 @@ pub fn run_bridge_capped<'run>(
     policy: &'run ValidatedPolicy,
     header: &Header,
     limits: Limits,
-    write: &mut dyn Write,
+    started: Result<RecordingEnd, RecorderError>,
     mut ends: Ends<'run>,
     cap: u64,
 ) -> BridgeOutcome {
-    match new_writer(write, header, limits) {
-        Ok(writer) => {
+    match begin(header, limits, started) {
+        Ok((chain, recording)) => {
             let mut live = Live {
                 policy,
                 header: header.clone(),
-                writer,
+                chain,
+                recording,
                 ends,
                 state: SessionState::Open {
                     opened_at: header.opened_at,
@@ -244,8 +345,7 @@ pub fn run_bridge_capped<'run>(
             drive(&mut live, cap);
             finish(live)
         }
-        Err(error) => {
-            let cause = error.to_string();
+        Err(cause) => {
             tracing::warn!(recording_header_failed = cause);
             let at = (ends.now)();
             bare_outcome(&mut ends, header, CloseReason::RecordingFailed, at)

@@ -6217,6 +6217,7 @@ dependencies = [
  "core-auth",
  "core-config",
  "core-pg",
+ "crossbeam-channel",
  "data-encoding",
  "ed25519-dalek 3.0.0",
  "futures-util",

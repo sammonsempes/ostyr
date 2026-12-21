@@ -178,3 +178,19 @@ pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds) -> Re
 
 /// Audits one named event of a session: `(action, session id)`.
 pub type SessionAudit<'run> = dyn FnMut(&str, &str) + 'run;
+
+
+pub type Job = Box<dyn FnOnce() + Send + 'static>;
+
+
+pub type SpawnFn = fn(Job) -> std::io::Result<()>;
+
+
+/// The durability hook of the recording file, run once by the writer thread after the last flush.
+pub type SyncFn = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
+
+pub type SendFn = fn(&crate::recorder_model::Recorder, Vec<u8>, std::time::Duration) -> Result<(), crate::recorder_model::SendFault>;
+
+
+pub type FinishFn = fn(crate::recorder_model::Recorder, std::time::Duration) -> crate::recorder_model::FinishReport;

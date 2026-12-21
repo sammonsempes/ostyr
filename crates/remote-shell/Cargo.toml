@@ -16,6 +16,7 @@ core-audit = { version = "0.0.0", path = "../core-audit" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+crossbeam-channel = "0.5"
 data-encoding = "2.11.1"
 futures-util = "0.3"
 getrandom = "0.4.3"
