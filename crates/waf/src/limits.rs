@@ -606,7 +606,7 @@ pub const SSO_EXCHANGE_PATH: &str = "/.ostyr/sso/exchange";
 
 
 /// The request header fields a client could use to impersonate the auth decision or to make the upstream serve another path.
-pub const SPOOFED_HEADERS: [&str; 8] = [
+pub const SPOOFED_HEADERS: [&str; 12] = [
     "Remote-User",
     "Remote-Groups",
     "Remote_User",
@@ -615,6 +615,10 @@ pub const SPOOFED_HEADERS: [&str; 8] = [
     "X-Forwarded-Uri",
     "X-Original-URL",
     "X-Rewrite-URL",
+    "Remote-Email",
+    "Remote-Name",
+    "Remote_Email",
+    "Remote_Name",
 ];
 
 

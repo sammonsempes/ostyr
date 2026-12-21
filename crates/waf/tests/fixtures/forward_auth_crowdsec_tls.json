@@ -161,7 +161,11 @@
                       "X-Forwarded-Method",
                       "X-Forwarded-Uri",
                       "X-Original-URL",
-                      "X-Rewrite-URL"
+                      "X-Rewrite-URL",
+                      "Remote-Email",
+                      "Remote-Name",
+                      "Remote_Email",
+                      "Remote_Name"
                     ]
                   }
                 },
@@ -262,7 +266,11 @@
                       "X-Forwarded-Method",
                       "X-Forwarded-Uri",
                       "X-Original-URL",
-                      "X-Rewrite-URL"
+                      "X-Rewrite-URL",
+                      "Remote-Email",
+                      "Remote-Name",
+                      "Remote_Email",
+                      "Remote_Name"
                     ]
                   }
                 },

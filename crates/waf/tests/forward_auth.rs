@@ -40,6 +40,9 @@ const PLAIN_UPSTREAMS: usize = 11;
 const PROTECTED_AT: usize = 2;
 
 
+const REMOTE_NAMES_AT_LEAST: usize = 6;
+
+
 const UPSTREAM_AT: usize = 3;
 
 
@@ -218,12 +221,52 @@ fn the_spoofed_fields_are_deleted_in_their_own_handler_never_in_the_upstream_pro
             "X-Forwarded-Method",
             "X-Forwarded-Uri",
             "X-Original-URL",
-            "X-Rewrite-URL"
+            "X-Rewrite-URL",
+            "Remote-Email",
+            "Remote-Name",
+            "Remote_Email",
+            "Remote_Name"
         ]
     );
     let upstream = steps.get(UPSTREAM_AT).ok_or("no upstream proxy")?;
     assert!(at(upstream, "/headers/request").get("delete") == Some(&json!(["X-Forwarded-For"])));
     assert!(!upstream.to_string().contains("Remote-User"));
+    Ok(())
+}
+
+
+#[test]
+fn every_spoofed_name_is_rendered_once_and_no_two_names_are_equal_ignoring_case() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let ca = ca_in(dir.path())?;
+    let config = config_of(&file(&ca, &[protected("a.test")]))?;
+    let route = routes_of(&config)?.get(PROTECTED_AT).ok_or("no protected route")?;
+    let rendered = route
+        .pointer("/handle/1/request/delete")
+        .and_then(Value::as_array)
+        .ok_or("no delete list")?;
+    assert_eq!(rendered.len(), SPOOFED_HEADERS.len());
+    SPOOFED_HEADERS
+        .iter()
+        .for_each(|name| assert_eq!(rendered.iter().filter(|value| value.as_str() == Some(*name)).count(), 1, "{name}"));
+    let folded: BTreeSet<String> = SPOOFED_HEADERS.iter().map(|name| name.to_ascii_lowercase()).collect();
+    assert_eq!(folded.len(), SPOOFED_HEADERS.len());
+    Ok(())
+}
+
+
+#[test]
+fn every_dashed_remote_name_has_its_underscore_form_in_the_list() -> Result<(), Box<dyn Error>> {
+    let remote: Vec<&str> = SPOOFED_HEADERS.iter().copied().filter(|name| name.starts_with("Remote")).collect();
+    assert!(remote.len() >= REMOTE_NAMES_AT_LEAST);
+    remote.iter().for_each(|name| {
+        let other = if name.contains('-') {
+            name.replace('-', "_")
+        } else {
+            name.replace('_', "-")
+        };
+        assert!(SPOOFED_HEADERS.contains(&other.as_str()), "{name} has no pair {other}");
+    });
     Ok(())
 }
 
