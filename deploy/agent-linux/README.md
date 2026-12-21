@@ -53,6 +53,12 @@ Suricata keeps running as root. A rerun changes nothing. A later `install.sh` wi
 
 ## Decoy files (R01F3B)
 
+## Docker container logs (R01CL5)
+
+`sudo deploy/agent-linux/docker-logs.sh [--containers-dir <abs path>]` (root, after `install.sh` with a bundle) turns the agent's `docker_logs` section on in `/etc/ostyr/linux.yaml` when Docker's `json-file` directory exists (default `/var/lib/docker/containers`; another data root is the flag: an absolute path of `[A-Za-z0-9._/-]`, no `..`, no component starting with `-`). It refuses by name, writing nothing, when the directory is missing. It appends `docker_logs: {enabled: true, containers_dir: <path>}` when the file has no `docker_logs` key (plain or quoted); an operator's section is kept as it is. The agent applies it by live reload, no restart. One `flock` on `/run/ostyr-docker-logs/lock` (0700 root) serialises runs; a rerun changes nothing. It never touches `/etc/docker/daemon.json` and never switches a log driver.
+
+Privacy: once on, the `message` of every container's log is collected as an event. Every run says so. To switch it off set `docker_logs.enabled: false` in `/etc/ostyr/linux.yaml` (applied on SIGHUP or live reload). A later `install.sh` with a bundle carries the `docker_logs` section over byte for byte. Tests (by hand, as root): `tests/docker-logs-test.sh` and `tests/docker-logs-test.sh mutants`.
+
 A bundle install plants three decoys, each root:root 0600 with fixed fake content: `/root/.aws/credentials`, `/root/.ssh/id_ed25519_backup` and `/root/passwords.kdbx` (their directories are created 0700 when absent). A decoy is created only when its path is absent; a symlink, a symlinked directory, an existing file that is not an earlier decoy, or a missing or unsafe `/root` is named ("decoy skipped (reason): path") and left untouched, and is not listed. The installer never opens a decoy (it only `stat`s it, then links a new file into place), so a rerun raises no alert and changes nothing. `linux.yaml` lists the decoys it holds under `exec_probe.decoys`; the rule `decoy-file-opened` in the platform's `detection-rules.yaml` raises a high alert on the probe's decoy flag. `install.sh` carries over an operator's `exec_probe.decoys` block and the whole `suricata` section of an existing `linux.yaml`. Tests: `tests/bundle-test.sh` (`ONLY="decoys:"` runs the decoy checks alone).
 
 ## Remote desktop endpoint (RD3B-S4D, optional)
