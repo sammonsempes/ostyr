@@ -4,10 +4,10 @@ use crate::atomic::write_zone_atomic;
 use crate::blocklist::sinkhole_hosts;
 use crate::error::ReloadError;
 use crate::limits::{
-    BROADCAST_ADDRESS, COMMAND_COUNT, DEFAULT_SPLIT_TTL, MAX_CNAME_CHAIN, MAX_SPLIT_BYTES, MAX_SPLIT_RECORDS, MAX_SPLIT_TTL, METADATA_ADDRESSES,
-    MIN_SPLIT_TTL, MIN_ZONE_LABELS, RESERVED_SUFFIXES, ROUND_FAILED_AUDIT_ACTION, SPLIT_COMMENT_BYTE, SPLIT_DATAS_COMMAND, SPLIT_INVALID_TEXT,
-    SPLIT_LIST_KEY, SPLIT_READBACK_COMMAND, SPLIT_RELOAD_AUDIT_ACTION, SPLIT_SHADOW_AUDIT_ACTION, SPLIT_SHADOW_KEY, SPLIT_ZONES_COMMAND,
-    SPLIT_ZONES_REMOVE_COMMAND, SPLIT_ZONE_TYPE, STAGE_SPLIT,
+    BROADCAST_ADDRESS, COMMAND_COUNT, DEFAULT_SPLIT_TTL, MAX_SPLIT_BYTES, MAX_SPLIT_RECORDS, MAX_SPLIT_TTL, METADATA_ADDRESSES, MIN_SPLIT_TTL,
+    MIN_ZONE_LABELS, RESERVED_SUFFIXES, ROUND_FAILED_AUDIT_ACTION, SPLIT_COMMENT_BYTE, SPLIT_DATAS_COMMAND, SPLIT_INVALID_TEXT, SPLIT_LIST_KEY,
+    SPLIT_READBACK_COMMAND, SPLIT_RELOAD_AUDIT_ACTION, SPLIT_SHADOW_AUDIT_ACTION, SPLIT_SHADOW_KEY, SPLIT_ZONES_COMMAND, SPLIT_ZONES_REMOVE_COMMAND,
+    SPLIT_ZONE_TYPE, STAGE_SPLIT,
 };
 use crate::model::{CommandStatus, ReloadVerdict, Reloader, SplitOutcome, SplitSession};
 use crate::name::{is_under, normalise_name};
@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -338,27 +337,36 @@ pub fn check_unique(records: &[SplitRecord]) -> Result<(), SplitError> {
 }
 
 
-/// Every CNAME ends in a name that is not itself a CNAME within `MAX_CNAME_CHAIN` links; a loop never ends, so it is refused too.
-pub fn check_chains(records: &[SplitRecord]) -> Result<(), SplitError> {
-    let targets: BTreeMap<&str, &str> = records
+/// Every CNAME points to a name that is not itself a CNAME and that holds an A or AAAA record; a self-alias, a loop and a chain are all refused.
+pub fn check_links(records: &[SplitRecord]) -> Result<(), SplitError> {
+    let cnames: BTreeSet<&str> = records
         .iter()
         .filter(|record| record.kind == RecordKind::Cname)
-        .map(|record| (record.name.as_str(), record.value.as_str()))
+        .map(|record| record.name.as_str())
         .collect();
-    targets.keys().try_for_each(|start| {
-        let walked = (0..=MAX_CNAME_CHAIN).try_fold(*start, |current, _link| match targets.get(current) {
-            Some(next) => ControlFlow::Continue(*next),
-            None => ControlFlow::Break(()),
-        });
-        match walked {
-            ControlFlow::Break(()) => Ok(()),
-            ControlFlow::Continue(_unended) => Err(SplitError::Invalid("CNAME chain too long or looping")),
-        }
-    })
+    let addressed: BTreeSet<&str> = records
+        .iter()
+        .filter(|record| record.kind != RecordKind::Cname)
+        .map(|record| record.name.as_str())
+        .collect();
+    let mut targets = records
+        .iter()
+        .filter(|record| record.kind == RecordKind::Cname)
+        .map(|record| record.value.as_str());
+    if targets.any(|target| cnames.contains(target)) {
+        Err(SplitError::Invalid("CNAME target is itself a CNAME"))
+    } else if records
+        .iter()
+        .any(|record| record.kind == RecordKind::Cname && !addressed.contains(record.value.as_str()))
+    {
+        Err(SplitError::Invalid("CNAME target has no address record"))
+    } else {
+        Ok(())
+    }
 }
 
 
-/// The file judged whole: the zone, the TTL, every record, uniqueness and chains; the records come back canonical and sorted by name then type.
+/// The file judged whole: the zone, the TTL, every record, uniqueness and CNAME links; the records come back canonical and sorted by name then type.
 pub fn validate_split(file: &SplitFile, policy: &Policy) -> Result<SplitFile, SplitError> {
     check_zone(&file.zone, policy)?;
     check_ttl(file.ttl)?;
@@ -368,7 +376,7 @@ pub fn validate_split(file: &SplitFile, policy: &Policy) -> Result<SplitFile, Sp
         .map(|record| check_record(record, &file.zone))
         .collect::<Result<Vec<SplitRecord>, SplitError>>()?;
     check_unique(&records)?;
-    check_chains(&records)?;
+    check_links(&records)?;
     records.sort();
     Ok(SplitFile { records, ..file.clone() })
 }
@@ -393,18 +401,73 @@ pub fn apply_shadow(records: Vec<SplitRecord>, triggers: &Triggers) -> (Vec<Spli
         .filter(|record| is_shadowed(&record.name, triggers))
         .map(|record| record.name.clone())
         .collect();
-    let closed = (0..MAX_CNAME_CHAIN).fold(shadowed, |dropped, _pass| {
-        let pointing: Vec<String> = records
-            .iter()
-            .filter(|record| record.kind == RecordKind::Cname && dropped.contains(&record.value))
-            .map(|record| record.name.clone())
-            .collect();
-        dropped.into_iter().chain(pointing).collect()
-    });
     let total = records.len();
-    let kept: Vec<SplitRecord> = records.into_iter().filter(|record| !closed.contains(&record.name)).collect();
+    let kept: Vec<SplitRecord> = records
+        .into_iter()
+        .filter(|record| !shadowed.contains(&record.name) && !(record.kind == RecordKind::Cname && shadowed.contains(&record.value)))
+        .collect();
     let skipped = (total - kept.len()) as u64;
     (kept, skipped)
+}
+
+
+/// The addresses of each name, as records.
+pub fn addresses_by_name(records: &[SplitRecord]) -> BTreeMap<&str, Vec<&SplitRecord>> {
+    let mut held: BTreeMap<&str, Vec<&SplitRecord>> = BTreeMap::new();
+    records
+        .iter()
+        .filter(|record| record.kind != RecordKind::Cname)
+        .for_each(|record| held.entry(record.name.as_str()).or_default().push(record));
+    held
+}
+
+
+/// The number of records `flatten` would build, refused above `cap`; counted from the per-target address counts before anything is built.
+pub fn count_flattened(records: &[SplitRecord], cap: usize) -> Result<usize, SplitError> {
+    let held = addresses_by_name(records);
+    let total: usize = records
+        .iter()
+        .map(|record| match record.kind {
+            RecordKind::Cname => held.get(record.value.as_str()).map_or(0, Vec::len),
+            RecordKind::Ipv4 | RecordKind::Ipv6 => 1,
+        })
+        .sum();
+    if total <= cap {
+        Ok(total)
+    } else {
+        Err(SplitError::Invalid("too many records once aliases are expanded"))
+    }
+}
+
+
+/// Each CNAME `alias -> target` becomes one record per address of the target under the alias name; the CNAME itself is dropped.
+pub fn flatten(records: &[SplitRecord]) -> Vec<SplitRecord> {
+    let held = addresses_by_name(records);
+    let mut flat: Vec<SplitRecord> = records
+        .iter()
+        .flat_map(|record| match record.kind {
+            RecordKind::Cname => held
+                .get(record.value.as_str())
+                .into_iter()
+                .flatten()
+                .map(|address| SplitRecord {
+                    name: record.name.clone(),
+                    kind: address.kind,
+                    value: address.value.clone(),
+                })
+                .collect::<Vec<SplitRecord>>(),
+            RecordKind::Ipv4 | RecordKind::Ipv6 => vec![record.clone()],
+        })
+        .collect();
+    flat.sort();
+    flat
+}
+
+
+/// Skips the shadowed names with their aliases, bounds the expanded count by `cap`, then flattens what is kept; returns the records and the skipped count.
+pub fn shadow_and_flatten(records: Vec<SplitRecord>, triggers: &Triggers, cap: usize) -> Result<(Vec<SplitRecord>, u64), SplitError> {
+    let (kept, skipped) = apply_shadow(records, triggers);
+    count_flattened(&kept, cap).map(|_count| (flatten(&kept), skipped))
 }
 
 
@@ -654,11 +717,13 @@ pub fn split_round(
     reloader: &Reloader,
     report: &mut dyn Write,
 ) -> io::Result<SplitOutcome> {
-    match read_split_file(session.source).and_then(|file| validate_split(&file, policy)) {
-        Ok(file) => {
-            let (kept, skipped) = apply_shadow(file.records.clone(), triggers);
+    let judged = read_split_file(session.source)
+        .and_then(|file| validate_split(&file, policy))
+        .and_then(|file| shadow_and_flatten(file.records.clone(), triggers, MAX_SPLIT_RECORDS).map(|(records, skipped)| (file, records, skipped)));
+    match judged {
+        Ok((file, records, skipped)) => {
             report_shadowed(reloader, &file.zone, skipped);
-            let published = SplitFile { records: kept, ..file };
+            let published = SplitFile { records, ..file };
             match publish_split(policy, reloader, session, &published, skipped) {
                 Ok((outcome, summary)) => {
                     serde_json::to_writer(&mut *report, &summary)?;

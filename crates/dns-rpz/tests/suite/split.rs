@@ -12,12 +12,12 @@ use core_config::error::ConfigError;
 use core_config::types::SharedAuditFn;
 #[cfg(unix)]
 use dns_rpz::limits::ZONE_FILE_MODE;
-use dns_rpz::limits::{COMMAND_COUNT, MAX_CNAME_CHAIN, MAX_SPLIT_BYTES, MAX_SPLIT_RECORDS};
+use dns_rpz::limits::{COMMAND_COUNT, MAX_SPLIT_BYTES, MAX_SPLIT_RECORDS};
 use dns_rpz::model::{CommandStatus, Reloader, SplitOutcome, SplitSession};
 use dns_rpz::policy::{Action, Policy};
 use dns_rpz::split::{
-    apply_shadow, check_chains, expected_records, listed_records, normal_rdata, position, read_split_file, read_split_text, render_commands,
-    render_include, split_round, validate_split, RecordKind, SplitError, SplitRecord,
+    apply_shadow, check_links, count_flattened, expected_records, flatten, listed_records, normal_rdata, position, read_split_file, read_split_text,
+    render_commands, render_include, shadow_and_flatten, split_round, validate_split, RecordKind, SplitError, SplitRecord,
 };
 use dns_rpz::types::{InputRunnerFn, Triggers};
 use std::fs;
@@ -40,10 +40,31 @@ const FIRST_COMMAND: usize = 1;
 const BAD_BYTE: u8 = 0xff;
 
 
+const TTL: u32 = 60;
+
+
+const THREE: usize = 3;
+
+
+const TWO: usize = 2;
+
+
+const FIRST_HOST: usize = 10;
+
+
+const NAS_SET_SIZE: u64 = 4;
+
+
+const SMALL_CAP: usize = 5;
+
+
+const ALIASES: usize = 999;
+
+
 const LISTED_COUNT: usize = 4;
 
 
-const SKIPPED_BY_SHADOW: u64 = 5;
+const SKIPPED_BY_SHADOW: u64 = 4;
 
 
 const INTERVAL: u64 = 60;
@@ -91,10 +112,16 @@ fn assert_refused(text: &str, expected: &str) -> TestResult {
 fn the_fixture_renders_to_its_snapshot_twice_with_the_same_bytes() -> TestResult {
     let file = read_split_file(&fixture("split-horizon.yaml"))?;
     let valid = validate_split(&file, &sample_policy())?;
-    let lines: Vec<String> = valid.records.iter().map(|item| dns_rpz::split::record_line(item, valid.ttl)).collect();
+    let lines: Vec<String> = flatten(&valid.records)
+        .iter()
+        .map(|item| dns_rpz::split::record_line(item, valid.ttl))
+        .collect();
     let first = render_include(&valid.zone, &lines);
     let again = validate_split(&read_split_file(&fixture("split-horizon.yaml"))?, &sample_policy())?;
-    let again_lines: Vec<String> = again.records.iter().map(|item| dns_rpz::split::record_line(item, again.ttl)).collect();
+    let again_lines: Vec<String> = flatten(&again.records)
+        .iter()
+        .map(|item| dns_rpz::split::record_line(item, again.ttl))
+        .collect();
     assert_eq!(first, render_include(&again.zone, &again_lines));
     assert_eq!(first, fs::read_to_string(fixture("expected.split.conf"))?);
     Ok(())
@@ -290,7 +317,31 @@ fn the_refusal_table_names_each_refusal() -> TestResult {
                 record("a.home.example.org", "cname", "b.home.example.org"),
                 record("b.home.example.org", "cname", "a.home.example.org")
             )),
-            "too long or looping",
+            "itself a CNAME",
+        ),
+        (
+            "cname self alias",
+            file_of(&record("a.home.example.org", "cname", "a.home.example.org")),
+            "itself a CNAME",
+        ),
+        (
+            "cname chain",
+            file_of(&format!(
+                "{}{}{}",
+                record("a.home.example.org", "cname", "b.home.example.org"),
+                record("b.home.example.org", "cname", "nas.home.example.org"),
+                record("nas.home.example.org", "a", "192.0.2.10")
+            )),
+            "itself a CNAME",
+        ),
+        (
+            "cname to a name with no address",
+            file_of(&format!(
+                "{}{}",
+                record("a.home.example.org", "cname", "nas.home.example.org"),
+                record("other.home.example.org", "a", "192.0.2.10")
+            )),
+            "no address record",
         ),
         (
             "ttl zero",
@@ -312,24 +363,15 @@ fn the_refusal_table_names_each_refusal() -> TestResult {
 }
 
 
-fn chain(links: usize) -> String {
-    let body: String = (0..links)
-        .map(|index| {
-            record(
-                &format!("c{index}.home.example.org"),
-                "cname",
-                &format!("c{}.home.example.org", index + 1),
-            )
-        })
-        .collect();
-    file_of(&body)
-}
-
-
 #[test]
-fn a_chain_of_eight_links_passes_and_nine_is_refused() -> TestResult {
-    assert_eq!(refusal_of(&chain(MAX_CNAME_CHAIN), &sample_policy())?, "");
-    assert_refused(&chain(MAX_CNAME_CHAIN + 1), "too long or looping")
+fn an_alias_of_an_addressed_name_passes() -> TestResult {
+    let alias = format!(
+        "{}{}",
+        record("a.home.example.org", "cname", "nas.home.example.org"),
+        record("nas.home.example.org", "aaaa", "'fd00::10'")
+    );
+    assert_eq!(refusal_of(&file_of(&alias), &sample_policy())?, "");
+    Ok(())
 }
 
 
@@ -434,7 +476,6 @@ fn shadowed_names_are_skipped_alone_and_their_cnames_with_them() -> TestResult {
         rec("alias.home.example.org", RecordKind::Cname, "bad.home.example.org"),
         rec("bad.home.example.org", RecordKind::Ipv4, "192.0.2.1"),
         rec("bad.home.example.org", RecordKind::Ipv6, "fd00::1"),
-        rec("indirect.home.example.org", RecordKind::Cname, "alias.home.example.org"),
         rec("nas.home.example.org", RecordKind::Ipv4, "192.0.2.10"),
         rec("x.wild.home.example.org", RecordKind::Ipv4, "192.0.2.3"),
         rec("x.plain.home.example.org", RecordKind::Ipv4, "192.0.2.4"),
@@ -486,8 +527,8 @@ v.home.example.org.\t60\tIN\tAAAA\tFD00:0:0:0:0:0:0:10\nc.home.example.org.\t60\
 
 
 #[test]
-fn a_chain_check_on_a_plain_list_passes() -> TestResult {
-    assert!(check_chains(&[]).is_ok());
+fn a_link_check_on_an_empty_list_passes() -> TestResult {
+    assert!(check_links(&[]).is_ok());
     Ok(())
 }
 
@@ -597,7 +638,7 @@ fn a_round_publishes_the_file_and_reads_the_records_back() -> TestResult {
         .first()
         .is_some_and(|call| call.starts_with("local_zones_remove:home.example.org.")));
     assert!(
-        round.report.contains("\"records\":4") && round.report.contains("\"skipped\":{}"),
+        round.report.contains("\"records\":5") && round.report.contains("\"skipped\":{}"),
         "{}",
         round.report
     );
@@ -606,7 +647,7 @@ fn a_round_publishes_the_file_and_reads_the_records_back() -> TestResult {
     assert!(
         results(&round)
             .iter()
-            .all(|line| line.starts_with("applied: Unbound serves the 4 records; sha256 ")),
+            .all(|line| line.starts_with("applied: Unbound serves the 5 records; sha256 ")),
         "{:?}",
         results(&round)
     );
@@ -640,7 +681,7 @@ fn a_stale_or_unreadable_readback_or_a_failed_command_is_a_failed_reload() -> Te
     assert_eq!(stale.outcome, SplitOutcome::ReloadFailed);
     assert!(results(&stale)
         .iter()
-        .all(|line| line.starts_with("failed: Unbound serves 0 records, not the 4 expected")));
+        .all(|line| line.starts_with("failed: Unbound serves 0 records, not the 5 expected")));
     let unknown = run_one(&text, &Triggers::new(), &succeed, &|_path| Err(io::Error::other("no answer")))?;
     assert_eq!(unknown.outcome, SplitOutcome::ReloadFailed);
     assert!(results(&unknown)
@@ -1034,5 +1075,145 @@ fn an_invalid_allowlist_is_a_failed_generation_and_report_failures_propagate() -
     assert!(plain_round(&sample_policy(), &mut LimitedWriter { remaining: summary_size + 1 }, true).is_err());
     let (stale_outcome, _split) = plain_round(&sample_policy(), &mut Vec::new(), true)?;
     assert_eq!(stale_outcome, RoundOutcome::ReloadFailed);
+    Ok(())
+}
+
+
+fn nas_set() -> Vec<SplitRecord> {
+    vec![
+        rec("nas.home.example.org", RecordKind::Ipv4, "192.0.2.10"),
+        rec("nas.home.example.org", RecordKind::Ipv4, "192.0.2.11"),
+        rec("nas.home.example.org", RecordKind::Ipv6, "fd00::10"),
+        rec("files.home.example.org", RecordKind::Cname, "nas.home.example.org"),
+    ]
+}
+
+
+#[test]
+fn an_alias_is_flattened_to_the_addresses_of_its_target() -> TestResult {
+    let flat = flatten(&nas_set());
+    let lines: Vec<String> = flat.iter().map(|item| dns_rpz::split::record_line(item, TTL)).collect();
+    assert_eq!(
+        render_include("home.example.org", &lines),
+        "local-zone: \"home.example.org.\" transparent\n\
+local-data: \"files.home.example.org. 60 IN A 192.0.2.10\"\n\
+local-data: \"files.home.example.org. 60 IN A 192.0.2.11\"\n\
+local-data: \"files.home.example.org. 60 IN AAAA fd00::10\"\n\
+local-data: \"nas.home.example.org. 60 IN A 192.0.2.10\"\n\
+local-data: \"nas.home.example.org. 60 IN A 192.0.2.11\"\n\
+local-data: \"nas.home.example.org. 60 IN AAAA fd00::10\"\n"
+    );
+    assert!(!lines.iter().any(|line| line.contains("CNAME")));
+    let only_a = flatten(&[
+        rec("nas.home.example.org", RecordKind::Ipv4, "192.0.2.10"),
+        rec("files.home.example.org", RecordKind::Cname, "nas.home.example.org"),
+    ]);
+    assert!(only_a.iter().all(|item| item.kind == RecordKind::Ipv4));
+    assert_eq!(only_a.len(), TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_blocklisted_target_drops_its_alias_before_flattening() -> TestResult {
+    let triggers: Triggers = [("nas.home.example.org".to_owned(), false)].into_iter().collect();
+    let (flat, skipped) = shadow_and_flatten(nas_set(), &triggers, MAX_SPLIT_RECORDS)?;
+    assert!(flat.is_empty(), "{flat:?}");
+    assert_eq!(skipped, NAS_SET_SIZE);
+    Ok(())
+}
+
+
+#[test]
+fn a_blocklisted_alias_name_is_skipped_alone() -> TestResult {
+    let triggers: Triggers = [("files.home.example.org".to_owned(), false)].into_iter().collect();
+    let (flat, skipped) = shadow_and_flatten(nas_set(), &triggers, MAX_SPLIT_RECORDS)?;
+    assert_eq!(flat.len(), THREE);
+    assert!(flat.iter().all(|item| item.name == "nas.home.example.org"));
+    assert_eq!(skipped, 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_expanded_count_is_refused_above_the_cap_and_accepted_at_it() -> TestResult {
+    let records = nas_set();
+    assert_eq!(count_flattened(&records, SMALL_CAP + 1)?, SMALL_CAP + 1);
+    assert!(count_flattened(&records, SMALL_CAP + 1).is_ok());
+    assert!(matches!(count_flattened(&records, SMALL_CAP), Err(SplitError::Invalid(_))));
+    assert!(shadow_and_flatten(records, &Triggers::new(), SMALL_CAP).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn three_addresses_and_many_aliases_are_refused_as_a_whole_file_at_the_real_cap() -> TestResult {
+    let addresses: String = (0..THREE)
+        .map(|index| record("nas.home.example.org", "a", &format!("192.0.2.{}", FIRST_HOST + index)))
+        .collect();
+    let aliases: String = (0..ALIASES)
+        .map(|index| record(&format!("a{index}.home.example.org"), "cname", "nas.home.example.org"))
+        .collect();
+    let text = file_of(&format!("{addresses}{aliases}"));
+    assert_eq!(refusal_of(&text, &sample_policy())?, "");
+    let round = run_one(&text, &Triggers::new(), &succeed, &include_listing)?;
+    assert_eq!(round.outcome, SplitOutcome::Refused);
+    assert!(round.calls.is_empty());
+    assert!(round.report.contains("too many records once aliases are expanded"), "{}", round.report);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_chain_keeps_the_previous_zone_with_a_fixed_text() -> TestResult {
+    init_logging();
+    let dir = tempdir()?;
+    let source = dir.path().join("split-horizon.yaml");
+    let output = dir.path().join("split.conf");
+    fs::copy(fixture("split-horizon.yaml"), &source)?;
+    run_in(&source, &output, &Triggers::new(), &succeed, &include_listing)?;
+    let before = fs::read(&output)?;
+    let marker = format!("chain{}", std::process::id());
+    let chained = format!(
+        "{}{}{}",
+        record(&format!("{marker}.home.example.org"), "cname", "b.home.example.org"),
+        record("b.home.example.org", "cname", "nas.home.example.org"),
+        record("nas.home.example.org", "a", "192.0.2.10")
+    );
+    fs::write(&source, file_of(&chained))?;
+    let round = run_in(&source, &output, &Triggers::new(), &succeed, &include_listing)?;
+    assert_eq!(round.outcome, SplitOutcome::Refused);
+    assert!(round.calls.is_empty());
+    assert_eq!(fs::read(&output)?, before);
+    let everything = format!("{:?}{}", round.audits, round.report);
+    assert!(!everything.contains(&marker) && everything.contains("itself a CNAME"), "{everything}");
+    Ok(())
+}
+
+
+#[test]
+fn a_changed_target_address_changes_the_alias_at_the_next_round() -> TestResult {
+    init_logging();
+    let dir = tempdir()?;
+    let source = dir.path().join("split-horizon.yaml");
+    let output = dir.path().join("split.conf");
+    let body = |address: &str| {
+        file_of(&format!(
+            "{}{}",
+            record("nas.home.example.org", "a", address),
+            record("files.home.example.org", "cname", "nas.home.example.org")
+        ))
+    };
+    fs::write(&source, body("192.0.2.10"))?;
+    run_in(&source, &output, &Triggers::new(), &succeed, &include_listing)?;
+    assert!(fs::read_to_string(&output)?.contains("files.home.example.org. 60 IN A 192.0.2.10"));
+    fs::write(&source, body("192.0.2.20"))?;
+    let second = run_in(&source, &output, &Triggers::new(), &succeed, &include_listing)?;
+    assert_eq!(second.outcome, SplitOutcome::Published);
+    let text = fs::read_to_string(&output)?;
+    assert!(
+        text.contains("files.home.example.org. 60 IN A 192.0.2.20") && !text.contains("192.0.2.10"),
+        "{text}"
+    );
     Ok(())
 }
