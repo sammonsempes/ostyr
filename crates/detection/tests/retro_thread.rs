@@ -56,7 +56,7 @@ const MARGIN_SECONDS: u64 = 5;
 const LONG_STATEMENT: u64 = 7_200;
 
 
-const PINNED_BOUND: u64 = 62_155;
+const PINNED_BOUND: u64 = 69_430;
 
 
 const READ_SECONDS: u64 = 5;

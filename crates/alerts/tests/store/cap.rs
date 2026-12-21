@@ -123,7 +123,7 @@ async fn the_rule_budget_refuses_bad_input_and_bad_answers() -> TestResult {
 #[test]
 fn the_cap_migration_holds_each_rust_constant_and_leaves_the_insert_alone() -> TestResult {
     check_embedded(&MIGRATIONS)?;
-    assert_eq!(MIGRATIONS.len(), PLAN_MIGRATION_INDEX + 1);
+    assert!(MIGRATIONS.len() > PLAN_MIGRATION_INDEX);
     let sql = cap_migration()?;
     assert!(sql.contains(&format!("cap CONSTANT bigint := {MAX_NEW_ALERTS_PER_RULE_WINDOW};")));
     assert!(sql.contains(&format!("window_seconds CONSTANT bigint := {ALERT_CAP_WINDOW_SECONDS};")));

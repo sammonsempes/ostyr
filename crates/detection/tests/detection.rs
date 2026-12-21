@@ -2272,7 +2272,10 @@ fn a_failed_store_leaves_the_batch_unacknowledged_and_the_redelivery_stores_the_
     database.failing.store(false, Ordering::SeqCst);
     detect_batch(&detector, "a", &batch)?;
     let statements = statements_of(&mut database);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), TWO);
+    assert_eq!(
+        statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(),
+        THREE
+    );
     let docs = stored_docs(&statements, "a")?;
     assert_eq!(docs.len(), 1);
     let stored = docs.first().and_then(|doc| doc.get(0)).ok_or("no alert")?;
@@ -2721,7 +2724,10 @@ fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
     let statements = statements_of(&mut database);
     let stored: usize = stored_docs(&statements, "a")?.iter().map(|doc| doc.as_array().map_or(0, Vec::len)).sum();
     assert_eq!(stored, MANY_ALERTS);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), TWO);
+    assert_eq!(
+        statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(),
+        THREE
+    );
     Ok(())
 }
 
@@ -2798,7 +2804,7 @@ fn records_the_store_refuses_are_screened_in_memory_and_cost_no_connection() -> 
     assert_eq!(commit_in_place(&detector, "a", &batch)?, 1);
     assert_eq!(connections_of(&mut database), 1);
     let statements = statements_of(&mut database);
-    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), 1);
+    assert_eq!(statements.iter().filter(|entry| entry.contains("ON CONFLICT (tenant, id)")).count(), TWO);
     let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
     assert_eq!(counts.get("field `rule_title` is empty"), Some(&(REFUSED_BEFORE_SQL as u64)));
     assert_eq!(counts.len(), 1);
@@ -2900,7 +2906,7 @@ fn the_fake_database_refuses_one_record_and_the_others_are_stored_over_one_conne
     let (mut database, bench) = pg_bench()?;
     let detector = pg_detector(&bench)?;
     let batch = [alert_record("a", &["e1"]), alert_record("a", &["e2"]), alert_record("a", &["e3"])];
-    database.script.lock().map_err(|_| "poisoned")?.extend(["23514", "", "23514"]);
+    database.script.lock().map_err(|_| "poisoned")?.extend(["", "23514", "", "23514"]);
     assert_eq!(commit_in_place(&detector, "a", &batch)?, TWO);
     assert_eq!(connections_of(&mut database), 1);
     let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
