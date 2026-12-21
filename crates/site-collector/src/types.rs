@@ -18,6 +18,15 @@ use std::time::Duration;
 pub type Millis = u64;
 
 
+pub type UnixMillis = u64;
+
+
+pub type UnixMillisFn = fn() -> Option<UnixMillis>;
+
+
+pub type DecodedSyslogFrame<'a> = (Option<IpAddr>, Option<UnixMillis>, &'a [u8]);
+
+
 pub type SourceId = IpAddr;
 
 

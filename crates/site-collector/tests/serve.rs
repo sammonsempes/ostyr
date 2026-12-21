@@ -246,11 +246,16 @@ fn a_forward_pass_logs_by_outcome_and_never_quotes_a_value() -> TestResult {
         forwarded: THREE_FORWARDED,
         time_substituted: 1,
         unframed: 1,
+        no_receipt: THREE_FORWARDED,
         ..ForwardReport::default()
     };
     let (_sent, info) = logging::captured(|| log_forward(&Ok(sent), TEMPLATES));
     assert!(
-        info.contains("forward pass") && info.contains("INFO") && info.contains("unframed=1") && info.contains("no_template_sets"),
+        info.contains("forward pass")
+            && info.contains("INFO")
+            && info.contains("unframed=1")
+            && info.contains("no_receipt=3")
+            && info.contains("no_template_sets"),
         "{info}"
     );
     let skipped = ForwardReport {

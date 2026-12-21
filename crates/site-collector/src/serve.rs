@@ -13,7 +13,7 @@ use crate::serve_model::{
 };
 use crate::spool::{open_spool, spool_stats, sync_range};
 use crate::spool_model::{Spool, SpoolConfig};
-use crate::types::{AuditOpenFn, CursorWriter, DropsFn, EventFn, HookFn, Millis, NonblockingFn, NowFn, PendingFn, SyncFn};
+use crate::types::{AuditOpenFn, CursorWriter, DropsFn, EventFn, HookFn, Millis, NonblockingFn, NowFn, PendingFn, SyncFn, UnixMillis, UnixMillisFn};
 use core_audit::log::{append_declared, open_file_log};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::load::load_file;
@@ -51,6 +51,15 @@ pub fn current_year() -> i32 {
 }
 
 
+/// The wall clock in unix milliseconds, none before the epoch or past `u64`.
+pub fn unix_millis_now() -> Option<UnixMillis> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| UnixMillis::try_from(elapsed.as_millis()).ok())
+}
+
+
 pub fn forward_due(now: Millis, last: Option<Millis>) -> bool {
     last.is_none_or(|at| now.saturating_sub(at) >= FORWARD_INTERVAL_MS)
 }
@@ -66,13 +75,14 @@ pub fn log_forward(outcome: &Result<ForwardReport, ForwardError>, templates: &st
                 refused_full,
                 time_substituted,
                 unframed,
+                no_receipt,
                 ..
             } = *report;
             let problems = report.skipped_unparsable + report.skipped_unknown_version + refused_full;
             if problems > 0 {
                 warn!(forwarded, problems, refused_full, templates, "forward pass with skipped records");
             } else {
-                info!(forwarded, time_substituted, unframed, templates, "forward pass");
+                info!(forwarded, time_substituted, unframed, no_receipt, templates, "forward pass");
             }
         }
         Err(failure) => {
@@ -180,14 +190,14 @@ pub fn name_kernel_losses(bound: &Bound, marks: &mut TickMarks, counted: &Result
 
 
 /// Reads what the kernel queued at the stop; a socket that cannot go non-blocking is not read, so the stop stays bounded.
-pub fn drain_at_stop(runtime: &mut Runtime, shared: &SharedSocket, hooks: (NonblockingFn, PendingFn), now: &NowFn, max: usize) {
+pub fn drain_at_stop(runtime: &mut Runtime, shared: &SharedSocket, hooks: (NonblockingFn, PendingFn), clocks: (&NowFn, UnixMillisFn), max: usize) {
     let (set_nonblocking, pending_of) = hooks;
     let bound = shared.bound.load_full();
     match set_nonblocking(&bound.socket, true) {
         Ok(()) => {
             let mut buffer = vec![0u8; receive_buffer_len(runtime.applied.kind)];
             let mut recv = |target: &mut [u8]| bound.socket.recv_from(target);
-            let reads = drain_queue(runtime, &mut buffer, &mut recv, now, &current_year, max);
+            let reads = drain_queue(runtime, &mut buffer, &mut recv, clocks, &current_year, max);
             if reads >= max {
                 let pending =
                     pending_of(&bound.socket).map_or_else(|failure| format!("unknown ({})", error_chain(&failure)), |bytes| bytes.to_string());
@@ -227,7 +237,7 @@ pub fn receive_and_forward(
         ..TickMarks::default()
     };
     (0..MAX_CYCLES).take_while(|_| !shutdown.load(Ordering::Relaxed)).for_each(|_| {
-        receive_cycle(runtime, engine, &mut buffer, &mut recv, &now, &current_year);
+        receive_cycle(runtime, engine, &mut buffer, &mut recv, (&now, unix_millis_now), &current_year);
         if forward_due(now(), last_forward) {
             before_forward();
             let current = shared.bound.load_full();
@@ -368,7 +378,7 @@ pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<L
         &mut stopped,
         &shared,
         (UdpSocket::set_nonblocking, socket_pending),
-        &|| elapsed_millis(started),
+        (&|| elapsed_millis(started), unix_millis_now),
         MAX_DRAIN_READS,
     );
     log_losses(&stopped, &mut marks, (&shared.bound.load_full(), socket_drops));

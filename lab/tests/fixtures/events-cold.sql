@@ -162,7 +162,9 @@ CREATE TABLE `events_cold`
     `ostyr.exec_probe.recursion_went_down` UInt64,
     `ostyr.exec_probe.container_gone` UInt64,
     `ostyr.exec_probe.container_unreadable` UInt64,
-    `process.executable_cut` UInt8
+    `process.executable_cut` UInt8,
+    `service.name` String,
+    `event.ingested` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
