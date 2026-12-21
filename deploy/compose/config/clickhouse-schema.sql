@@ -162,7 +162,9 @@ CREATE TABLE IF NOT EXISTS `events`
     `ostyr.exec_probe.recursion_went_down` UInt64,
     `ostyr.exec_probe.container_gone` UInt64,
     `ostyr.exec_probe.container_unreadable` UInt64,
-    `process.executable_cut` UInt8
+    `process.executable_cut` UInt8,
+    `service.name` String,
+    `event.ingested` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
@@ -332,7 +334,9 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.recursion_went_down` UInt64,
     ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_gone` UInt64,
     ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_unreadable` UInt64,
-    ADD COLUMN IF NOT EXISTS `process.executable_cut` UInt8
+    ADD COLUMN IF NOT EXISTS `process.executable_cut` UInt8,
+    ADD COLUMN IF NOT EXISTS `service.name` String,
+    ADD COLUMN IF NOT EXISTS `event.ingested` DateTime64(3, 'UTC')
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -497,7 +501,9 @@ SELECT
     throwIf(countIf(name = 'ostyr.exec_probe.recursion_went_down' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.recursion_went_down is missing or not UInt64'),
     throwIf(countIf(name = 'ostyr.exec_probe.container_gone' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_gone is missing or not UInt64'),
     throwIf(countIf(name = 'ostyr.exec_probe.container_unreadable' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_unreadable is missing or not UInt64'),
-    throwIf(countIf(name = 'process.executable_cut' AND type = 'UInt8') != 1, 'events column process.executable_cut is missing or not UInt8')
+    throwIf(countIf(name = 'process.executable_cut' AND type = 'UInt8') != 1, 'events column process.executable_cut is missing or not UInt8'),
+    throwIf(countIf(name = 'service.name' AND type = 'String') != 1, 'events column service.name is missing or not String'),
+    throwIf(countIf(name = 'event.ingested' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column event.ingested is missing or not DateTime64(3, \'UTC\')')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`

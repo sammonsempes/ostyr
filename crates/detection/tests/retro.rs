@@ -1177,6 +1177,8 @@ fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> T
         "rule.name",
         "rule.category",
         "process.executable_cut",
+        "service.name",
+        "event.ingested",
     ];
     let schema: Vec<String> = default_columns()
         .into_iter()
