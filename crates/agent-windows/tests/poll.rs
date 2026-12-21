@@ -4,8 +4,8 @@ mod types;
 
 use agent_windows::error::{PollError, RunError};
 use agent_windows::model::{
-    Channel, ChannelState, PollEnv, PollTotals, RunEnd, RunRequest, CHANNEL_NOT_FOUND_EXIT, MAX_EVENTS_PER_POLL, MAX_ITEM_BYTES, SECURITY, SYSMON,
-    WEVTUTIL_PATH,
+    Channel, ChannelState, PollEnv, PollTotals, RunEnd, RunRequest, CHANNEL_NOT_FOUND_EXIT, DEFENDER_CHANNEL, MAX_EVENTS_PER_POLL, MAX_ITEM_BYTES,
+    SECURITY, SYSMON, WEVTUTIL_PATH,
 };
 use agent_windows::newest::newest_args;
 use agent_windows::poll::{poll_channel, query_args};
@@ -61,6 +61,9 @@ const SEC_PROVIDER: &str = "Microsoft-Windows-Security-Auditing";
 
 
 const SECURITY_DATA: &str = "<Data Name='TargetUserName'>bob</Data><Data Name='Status'>0xC000006D</Data><Data Name='IpAddress'>10.0.0.9</Data>";
+
+
+const DEFENDER_DATA: &str = "<Data Name='Threat Name'>Virus:DOS/EICAR_Test_File</Data><Data Name='Path'>file:_C:\\eicar.txt</Data>";
 
 
 const SYSMON_DATA: &str = "<Data Name='UtcTime'>2026-11-03 10:00:00.123</Data><Data Name='Image'>C:\\Windows\\notepad.exe</Data>";
@@ -238,11 +241,10 @@ fn script(newest: u64, main: Vec<Reply>) -> Script {
 
 
 fn event(source: &str, event_id: u32, record: u64, data: &str) -> String {
-    let provider = if source == "sysmon" { "Microsoft-Windows-Sysmon" } else { SEC_PROVIDER };
-    let channel = if source == "sysmon" {
-        "Microsoft-Windows-Sysmon/Operational"
-    } else {
-        "Security"
+    let (provider, channel) = match source {
+        "sysmon" => ("Microsoft-Windows-Sysmon", "Microsoft-Windows-Sysmon/Operational"),
+        "defender" => ("Microsoft-Windows-Windows Defender", DEFENDER_CHANNEL.name),
+        _ => (SEC_PROVIDER, "Security"),
     };
     format!(
         "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='{provider}'/><EventID>{event_id}</EventID>\
@@ -258,6 +260,11 @@ fn channel_event(channel: &Channel, record: u64) -> String {
     } else {
         security(record)
     }
+}
+
+
+fn defender(event_id: u32, record: u64) -> String {
+    event("defender", event_id, record, DEFENDER_DATA)
 }
 
 
@@ -1661,3 +1668,152 @@ const PAIR_STATE: u32 = 2;
 
 
 const NEARLY_FULL: usize = 990;
+
+
+const DEFENDER_IDS: [u32; 4] = [1116, 1117, 1118, 1119];
+
+
+const EVENT_DETECTED: u32 = 1116;
+
+
+const FOUR: u64 = 4;
+
+
+const UNKNOWN_PAIR: u64 = 2;
+
+
+const OTHER_DEFENDER_ID: u32 = 1150;
+
+
+const FAR_DEFENDER_ID: u32 = 2000;
+
+
+const FLOOD: u64 = 10_000;
+
+
+const FLOOD_BATCH: u32 = 500;
+
+
+#[test]
+fn each_defender_id_is_spooled_as_a_malware_line() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let text: String = DEFENDER_IDS.iter().zip(FIRST..).map(|(id, record)| defender(*id, record)).collect();
+    let counts = totals(run_poll(&lab, &DEFENDER_CHANNEL, &mut state, script(FOURTH, vec![ok(&text)])).0)?;
+    assert_eq!((counts.spooled, counts.unknown, counts.forged), (FOUR, 0, 0));
+    let lines = spool_lines(&lab)?;
+    assert_eq!(lines.len(), DEFENDER_IDS.len());
+    assert!(lines.iter().all(|line| line.contains("\"malware\"")));
+    assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), expected_cursor(FOURTH));
+    Ok(())
+}
+
+
+#[test]
+fn defender_ids_outside_the_four_are_skipped_without_a_hole_and_the_cursor_advances() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let text = format!(
+        "{}{}{}",
+        defender(OTHER_DEFENDER_ID, FIRST),
+        defender(EVENT_DETECTED, SECOND),
+        defender(FAR_DEFENDER_ID, THIRD)
+    );
+    let (result, requests) = run_poll(&lab, &DEFENDER_CHANNEL, &mut state, script(THIRD, vec![ok(&text)]));
+    let counts = totals(result)?;
+    assert_eq!((counts.spooled, counts.unknown, counts.forged, counts.malformed), (1, UNKNOWN_PAIR, 0, 0));
+    let lines = spool_lines(&lab)?;
+    assert_eq!(lines.len(), 1);
+    assert!(lines.iter().all(|line| !line.contains("hole") && !line.contains("forged")));
+    assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), expected_cursor(THIRD));
+    assert!(main_queries(&requests)
+        .iter()
+        .all(|args| query_arg(args).is_some_and(|query| !query.contains("EventID"))));
+    Ok(())
+}
+
+
+#[test]
+fn a_malformed_defender_event_is_refused_not_skipped() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let text = defender(EVENT_DETECTED, FIRST).replace("Microsoft-Windows-Windows Defender'", "Other-Provider'");
+    let counts = totals(run_poll(&lab, &DEFENDER_CHANNEL, &mut state, script(FIRST, vec![ok(&text)])).0)?;
+    assert_eq!((counts.unknown, counts.malformed), (0, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_defender_channel_is_absent_and_keeps_the_cursor() -> TestResult {
+    let lab = lab()?;
+    set_cursor(&lab, &DEFENDER_CHANNEL, FIRST)?;
+    let mut state = ChannelState::default();
+    let absent = Script {
+        probes: Probes::default(),
+        newest: broken(RunEnd::Failed(Some(CHANNEL_NOT_FOUND_EXIT))),
+        main: VecDeque::new(),
+    };
+    let counts = totals(run_poll(&lab, &DEFENDER_CHANNEL, &mut state, absent).0)?;
+    assert_eq!((counts.channel_absent, counts.query_failed), (1, 0));
+    assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), expected_cursor(FIRST));
+    let failing = Script {
+        probes: Probes::default(),
+        newest: broken(RunEnd::Failed(Some(FAILED_EXIT))),
+        main: VecDeque::new(),
+    };
+    let other = totals(run_poll(&lab, &DEFENDER_CHANNEL, &mut state, failing).0)?;
+    assert_eq!((other.channel_absent, other.query_failed), (0, 1));
+    assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), expected_cursor(FIRST));
+    Ok(())
+}
+
+
+#[test]
+fn a_flood_of_detections_is_taken_in_capped_batches() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let text: String = (1..=u64::from(FLOOD_BATCH)).map(|record| defender(EVENT_DETECTED, record)).collect();
+    let counts = totals(run_poll(&lab, &DEFENDER_CHANNEL, &mut state, script(FLOOD, vec![ok(&text)])).0)?;
+    assert_eq!(counts.spooled, u64::from(FLOOD_BATCH));
+    assert_eq!(spool_lines(&lab)?.len(), FLOOD_BATCH as usize);
+    assert!(state.batch <= MAX_EVENTS_PER_POLL);
+    Ok(())
+}
+
+
+const SYSMON_AND_DEFENDER_SPOOL: u64 = 6_000;
+
+
+#[test]
+fn sysmon_spools_before_a_defender_flood_takes_the_rest_of_the_spool() -> TestResult {
+    let lab = lab()?;
+    let mut sysmon_state = ChannelState::default();
+    let sysmon_counts = totals(
+        run_poll_capped(
+            &lab,
+            &SYSMON,
+            &mut sysmon_state,
+            script(FIRST, vec![ok(&sysmon(FIRST))]),
+            SYSMON_AND_DEFENDER_SPOOL,
+        )
+        .0,
+    )?;
+    assert_eq!(sysmon_counts.spooled, 1);
+    let mut state = ChannelState::default();
+    let text: String = (1..=u64::from(FLOOD_BATCH)).map(|record| defender(EVENT_DETECTED, record)).collect();
+    let counts = totals(
+        run_poll_capped(
+            &lab,
+            &DEFENDER_CHANNEL,
+            &mut state,
+            script(u64::from(FLOOD_BATCH), vec![ok(&text)]),
+            SYSMON_AND_DEFENDER_SPOOL,
+        )
+        .0,
+    )?;
+    assert_eq!((counts.spool_full, counts.spooled), (1, 0));
+    assert_eq!(spool_lines(&lab)?.len(), 1);
+    assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), None);
+    Ok(())
+}

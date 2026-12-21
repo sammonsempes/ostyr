@@ -331,13 +331,16 @@ fn a_round_polls_both_channels_runs_the_defender_once_and_waits_once() -> TestRe
     );
     let reports = outcome.reports.as_ref().map_err(|error| error.to_string())?;
     let report = reports.first().ok_or("no report")?;
-    assert_eq!(report.polled.iter().map(|(key, _)| *key).collect::<Vec<_>>(), vec!["sysmon", "security"]);
+    assert_eq!(
+        report.polled.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+        vec!["sysmon", "security", "defender"]
+    );
     assert!(report.defender);
     assert_eq!(outcome.waits, vec![DEFAULT_POLL]);
     assert_eq!(targets(&outcome, 0).first().map(String::as_str), Some(SYSMON.name));
     assert!(targets(&outcome, 0).iter().any(|target| target == DEFENDER_TARGET));
     assert_eq!(spool_text(&lab).matches("ostyr.windows.defender").count(), 1);
-    assert_eq!(outcome.round.channels.len(), BOTH);
+    assert_eq!(outcome.round.channels.len(), BOTH + 1);
     Ok(())
 }
 

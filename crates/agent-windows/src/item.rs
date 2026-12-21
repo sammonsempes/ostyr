@@ -6,7 +6,8 @@ use crate::model::{
 };
 use crate::system::scan_system;
 use core_export::ecs::EcsEvent;
-use ecs_normalise::error::WinSecError;
+use ecs_normalise::defender_events::normalise_defender;
+use ecs_normalise::error::{DefenderEventError, WinSecError};
 use ecs_normalise::sysmon::normalise_sysmon;
 use ecs_normalise::sysmon_input::MAX_EVENT_BYTES;
 use ecs_normalise::types::SeenIds;
@@ -39,6 +40,11 @@ pub fn normalise(text: &str, context: &ItemContext<'_>, seen: &mut SeenIds, repl
         Source::Security => match normalise_security(text) {
             Ok(event) => encode_event(event, context, replaced),
             Err(WinSecError::Unknown(_)) => Outcome::Skipped,
+            Err(_) => Outcome::Refused(Refusal::Malformed),
+        },
+        Source::Defender => match normalise_defender(text) {
+            Ok(event) => encode_event(event, context, replaced),
+            Err(DefenderEventError::Unknown(_)) => Outcome::Skipped,
             Err(_) => Outcome::Refused(Refusal::Malformed),
         },
     }
