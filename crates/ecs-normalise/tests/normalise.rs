@@ -70,7 +70,14 @@ const RULE: &str = include_str!("rules/linux_curl_download.yml");
 const WINDOWS_ONLY_COLUMNS: [&str; 1] = ["process.pe.original_file_name"];
 
 
-const NOT_IN_TETRAGON_COLUMNS: [&str; 3] = ["user.name", "destination.domain", "ostyr.file.decoy"];
+const NOT_IN_TETRAGON_COLUMNS: [&str; 6] = [
+    "user.name",
+    "destination.domain",
+    "ostyr.file.decoy",
+    "rule.id",
+    "rule.name",
+    "container.id",
+];
 
 
 const TIME: &str = r#""time":"2026-11-03T10:00:00Z""#;
