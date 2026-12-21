@@ -114,7 +114,11 @@ fn array_fields_cover_every_siem_schema_array_column() -> TestResult {
         .filter(|column| matches!(column.column_type, ColumnType::ArrayText | ColumnType::ArrayLowCardinalityText))
         .map(|column| column.name.as_str())
         .collect();
-    assert!(array_columns.contains(&"host.ip") && array_columns.contains(&"agent.capabilities.missing"));
+    assert!(
+        array_columns.contains(&"host.ip")
+            && array_columns.contains(&"agent.capabilities.missing")
+            && array_columns.contains(&"ostyr.clamav.findings")
+    );
     assert!(array_columns.iter().all(|name| is_array_field(name)));
     Ok(())
 }
