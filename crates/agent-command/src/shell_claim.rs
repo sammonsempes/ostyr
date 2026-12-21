@@ -76,7 +76,7 @@ pub struct ParsedShellClaim {
 }
 
 
-#[doc = "The 32-byte session secret, wiped on drop; no `Debug`, `Display` or `Clone`, and no way to read the bytes outside this module.\n\n```compile_fail\nfn show(secret: &agent_command::shell_claim::ShellSecret) -> String {\n    format!(\"{secret:?}\")\n}\n```\n\n```compile_fail\nfn copy(secret: &agent_command::shell_claim::ShellSecret) -> agent_command::shell_claim::ShellSecret {\n    secret.clone()\n}\n```\n\n```compile_fail\nfn read(secret: &agent_command::shell_claim::ShellSecret) -> u8 {\n    secret.0[0]\n}\n```\n"]
+#[doc = "The 32-byte session secret, wiped on drop; no `Debug`, `Display` or `Clone`; the bytes are read only by this module and the frame codec, but `seal_secret` then `open_secret` on a claim the caller builds clones a secret.\n\n```compile_fail\nfn show(secret: &agent_command::shell_claim::ShellSecret) -> String {\n    format!(\"{secret:?}\")\n}\n```\n\n```compile_fail\nfn copy(secret: &agent_command::shell_claim::ShellSecret) -> agent_command::shell_claim::ShellSecret {\n    secret.clone()\n}\n```\n\n```compile_fail\nfn read(secret: &agent_command::shell_claim::ShellSecret) -> u8 {\n    secret.0[0]\n}\n```\n"]
 pub struct ShellSecret(Zeroizing<[u8; SHELL_SECRET_BYTES]>);
 
 

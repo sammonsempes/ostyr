@@ -1,10 +1,10 @@
 //! Lab proof of the shell relay. `shell_attach_live <address> <server_name> <certificate> <key> <platform_ca> <session_id> <hello> <hold_seconds>` waits for its order, attaches the session, sends `hello` as agent output, prints what the platform sends and ends after the hold; `SHELL_LIVE_DELAY` seconds before `hello` (default 3) and `SHELL_LIVE_FLOOD` frames of 65 536 bytes after it.
 use agent_channel::client::{connect_channel, subscribe};
 use agent_channel::model::ClientTlsPaths;
-use agent_channel::shell_client::{attach_shell, detached_resize};
+use agent_channel::shell_client::attach_shell;
 use agent_channel::tls::client_config;
-use agent_channel::types::{ShellReader, ShellWriter};
-use futures_util::{stream, TryStreamExt};
+use agent_channel::types::ShellReader;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use std::error::Error;
 use std::io::{stdout, Write};
 use std::net::SocketAddr;
@@ -19,7 +19,7 @@ const USAGE: &str = "usage: shell_attach_live <address> <server_name> <certifica
 const ARGUMENTS: usize = 9;
 
 
-const PIPE_BYTES: usize = 65_536;
+const PIPE_FRAMES: usize = 64;
 
 
 const ORDER_WAIT_SECONDS: u64 = 60;
@@ -83,12 +83,10 @@ async fn attach(arguments: &[String]) -> Result<(), Box<dyn Error + Send + Sync>
             let orders = subscribe(channel.clone()).await?;
             let delivered: Vec<_> = timeout(Duration::from_secs(ORDER_WAIT_SECONDS), orders.try_collect()).await??;
             writeln!(stdout(), "orders delivered: {}", delivered.len())?;
-            let (writer_end, mut display) = tokio::io::duplex(PIPE_BYTES);
-            let writer: ShellWriter = Box::new(writer_end);
+            let (sink, frames) = tokio::sync::mpsc::channel::<Vec<u8>>(PIPE_FRAMES);
             let printing = tokio::spawn(async move {
-                let mut received = Vec::new();
-                tokio::io::AsyncReadExt::read_to_end(&mut display, &mut received).await?;
-                stdout().write_all(&received)
+                let received: Vec<Vec<u8>> = tokio_stream::wrappers::ReceiverStream::new(frames).collect().await;
+                stdout().write_all(&received.concat())
             });
             let ended = attach_shell(
                 channel,
@@ -101,8 +99,7 @@ async fn attach(arguments: &[String]) -> Result<(), Box<dyn Error + Send + Sync>
                         hold: hold.parse()?,
                     },
                 ),
-                writer,
-                detached_resize(),
+                sink,
             )
             .await?;
             printing.await??;

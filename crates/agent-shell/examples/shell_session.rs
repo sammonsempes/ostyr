@@ -1,14 +1,16 @@
-//! Drives agent-shell sessions over a fake PTY and the real `attach_shell` against a loopback T749 shell route, and prints each end reason.
-
+//! Drives agent-shell sessions over a fake PTY and the real `attach_shell` against a loopback T749 shell route, the platform holding the secret, and prints each end reason.
 
 #[path = "../tests/suite/rig.rs"]
 mod rig;
 
 
-use agent_channel::model::{ShellInput, ShellSinkEvent};
+use agent_channel::error::ChannelError;
+use agent_channel::model::{ClaimedShell, ShellInput, ShellSinkEvent};
 use agent_channel::proto::ShellCloseReason;
 use agent_channel::shell_client::detached_resize;
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
+use agent_command::shell_claim::new_shell_secret;
+use agent_command::shell_frame::{open, open_channel, seal, Channel as Frames, Message, Outgoing, Role};
 use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell};
 use agent_shell::session::{attach_fn, run_shell_session};
 use rig::{approve, start_platform, Platform, LOOPBACK_NOW};
@@ -17,12 +19,19 @@ use std::io::{self, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+#[cfg(unix)]
 use tokio::time::sleep;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 
 
 const SESSION: &str = "demo-session";
+
+
+const SECRET_FILL: u8 = 3;
+
+
+const GUARD_SECONDS: u64 = 30;
 
 
 const LONG_LIMIT: u32 = 600;
@@ -32,12 +41,6 @@ const SHORT_LIMIT: u32 = 1;
 
 
 const QUEUE_DEPTH: usize = 16;
-
-
-const FLOOD_TURNS: u32 = 40;
-
-
-const FLOOD_STEP_MILLIS: u64 = 100;
 
 
 const LIFETIME: u64 = 300;
@@ -52,11 +55,11 @@ const FLOOD_BASE: u32 = 1;
 
 
 #[cfg(target_os = "linux")]
-const FINAL_COLUMNS: u32 = 132;
+const FINAL_COLUMNS: u16 = 132;
 
 
 #[cfg(target_os = "linux")]
-const FINAL_ROWS: u32 = 43;
+const FINAL_ROWS: u16 = 43;
 
 
 #[cfg(target_os = "linux")]
@@ -65,10 +68,6 @@ const SETTLE_MILLIS: u64 = 500;
 
 #[cfg(target_os = "linux")]
 const MAX_EVENTS: u32 = 40;
-
-
-#[cfg(target_os = "linux")]
-const EVENT_GUARD_SECONDS: u64 = 5;
 
 
 #[cfg(unix)]
@@ -106,6 +105,43 @@ fn order_with(limits: (u32, u32)) -> Result<VerifiedOpenShell, Box<dyn Error>> {
 }
 
 
+fn fixed_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+    buffer.fill(SECRET_FILL);
+    Ok(())
+}
+
+
+fn platform_frames() -> Result<Frames, Box<dyn Error>> {
+    Ok(open_channel(new_shell_secret(fixed_fill)?, Role::Platform, "acme", "agent-1", SESSION)?)
+}
+
+
+async fn send_sealed(platform: &Platform, frames: &mut Frames, outgoing: &Outgoing<'_>) -> Result<(), Box<dyn Error>> {
+    Ok(platform.input.send(ShellInput::Data(seal(&mut frames.send, outgoing)?)).await?)
+}
+
+
+fn shown(message: &Message) -> String {
+    match message {
+        Message::Data(bytes) => format!("data {:?}", String::from_utf8_lossy(bytes)),
+        Message::End { reason, frames, bytes } => format!("end reason={reason} frames={frames} bytes={bytes}"),
+        Message::Resize { cols, rows } => format!("resize {cols}x{rows}"),
+        Message::Tick => "tick".to_owned(),
+    }
+}
+
+
+async fn next_message(platform: &mut Platform, frames: &mut Frames) -> Result<Message, Box<dyn Error>> {
+    let event = tokio::time::timeout(Duration::from_secs(GUARD_SECONDS), platform.events.recv())
+        .await?
+        .ok_or("the platform sink closed")?;
+    match event {
+        ShellSinkEvent::Output(bytes) => Ok(open(&mut frames.receive, &bytes)?),
+        other => Err(format!("unexpected event {other:?}").into()),
+    }
+}
+
+
 fn fake_pty() -> (PtyHandle, Fake) {
     let (feed, output) = mpsc::channel(QUEUE_DEPTH);
     let (input, typed) = mpsc::channel(QUEUE_DEPTH);
@@ -137,6 +173,15 @@ async fn run(channel: Channel, handle: PtyHandle, limits: (u32, u32)) -> Result<
             let dialled = channel.clone();
             Box::pin(async move { Ok(dialled) })
         },
+        claim: &|_channel, _key_id, _session| {
+            Box::pin(async {
+                Ok(ClaimedShell {
+                    secret: new_shell_secret(fixed_fill).map_err(|_error| ChannelError::ShellClaim)?,
+                    tenant: "acme".to_owned(),
+                    agent_id: "agent-1".to_owned(),
+                })
+            })
+        },
         spawn: &move |_order| {
             let taken = slot
                 .lock()
@@ -166,35 +211,21 @@ fn owner_of(_path: &std::path::Path) -> Result<u32, Box<dyn Error>> {
 }
 
 
-fn shown(event: &ShellSinkEvent) -> String {
-    match event {
-        ShellSinkEvent::Output(bytes) => format!("output {:?}", String::from_utf8_lossy(bytes)),
-        other => format!("{other:?}"),
-    }
-}
-
-
-async fn next_event(platform: &mut Platform) -> Result<String, Box<dyn Error>> {
-    let event = platform.events.recv().await.ok_or("the platform sink closed")?;
-    Ok(shown(&event))
-}
-
-
 async fn echo_and_exit(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut platform = start_platform().await?;
     approve(&platform, SESSION)?;
     let (handle, mut fake) = fake_pty();
-    let input = platform.input.clone();
     let session = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT));
     let driver = async {
-        let banner = next_event(&mut platform).await?;
-        writeln!(out, "platform sees: {banner}")?;
+        let mut frames = platform_frames()?;
+        send_sealed(&platform, &mut frames, &Outgoing::Tick).await?;
+        writeln!(out, "platform sees: {}", shown(&next_message(&mut platform, &mut frames).await?))?;
         fake.feed.send(Ok(b"hello from the shell\n".to_vec())).await?;
-        writeln!(out, "platform sees: {}", next_event(&mut platform).await?)?;
-        input.send(ShellInput::Data(b"ls\n".to_vec())).await?;
+        writeln!(out, "platform sees: {}", shown(&next_message(&mut platform, &mut frames).await?))?;
+        send_sealed(&platform, &mut frames, &Outgoing::Data(b"ls\n")).await?;
         writeln!(out, "shell typed: {:?}", fake.typed.recv().await)?;
         drop(fake.feed);
-        writeln!(out, "platform sees: {}", next_event(&mut platform).await?)?;
+        writeln!(out, "platform sees: {}", shown(&next_message(&mut platform, &mut frames).await?))?;
         Ok::<_, Box<dyn Error>>(())
     };
     let (outcome, driven) = tokio::join!(session, driver);
@@ -212,7 +243,7 @@ async fn platform_close(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let closing = async { Ok::<_, Box<dyn Error>>(platform.input.send(ShellInput::Close(ShellCloseReason::UserClose)).await?) };
     let (outcome, closed) = tokio::join!(session, closing);
     closed?;
-    writeln!(out, "platform close: {:?}", outcome?.reason)?;
+    writeln!(out, "platform close with no sealed end: {:?}", outcome?.reason)?;
     Ok(())
 }
 
@@ -230,27 +261,14 @@ async fn max_seconds(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let platform = start_platform().await?;
     approve(&platform, SESSION)?;
     let (handle, _fake) = fake_pty();
-    let outcome = run(platform.channel.clone(), handle, (SHORT_LIMIT, LONG_LIMIT)).await?;
-    writeln!(out, "max seconds: {:?}", outcome.reason)?;
-    Ok(())
-}
-
-
-async fn idle_with_output_flood(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let platform = start_platform().await?;
-    approve(&platform, SESSION)?;
-    let (handle, fake) = fake_pty();
-    let session = run(platform.channel.clone(), handle, (LONG_LIMIT, SHORT_LIMIT));
-    let flood = async {
-        for _turn in 0..FLOOD_TURNS {
-            sleep(Duration::from_millis(FLOOD_STEP_MILLIS)).await;
-            if fake.feed.send(Ok(b"noise\n".to_vec())).await.is_err() {
-                tracing::info!("the session no longer reads the output");
-            }
-        }
+    let session = run(platform.channel.clone(), handle, (SHORT_LIMIT, LONG_LIMIT));
+    let ticking = async {
+        let mut frames = platform_frames()?;
+        send_sealed(&platform, &mut frames, &Outgoing::Tick).await
     };
-    let (outcome, ()) = tokio::join!(session, flood);
-    writeln!(out, "idle while the shell floods output: {:?}", outcome?.reason)?;
+    let (outcome, ticked) = tokio::join!(session, ticking);
+    ticked?;
+    writeln!(out, "max seconds: {:?}", outcome?.reason)?;
     Ok(())
 }
 
@@ -263,39 +281,37 @@ async fn real_resize(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let environment = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "xterm".to_owned())];
     let handle = agent_shell::spawn::spawn_pty("/bin/sh", &[], &environment, home.path())?;
     let dropped = std::sync::Arc::clone(&handle.resize.dropped);
-    let input = platform.input.clone();
     let session = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT));
     let driver = async {
-        input.send(ShellInput::Data(b"stty size\n".to_vec())).await?;
+        let mut frames = platform_frames()?;
+        send_sealed(&platform, &mut frames, &Outgoing::Tick).await?;
+        send_sealed(&platform, &mut frames, &Outgoing::Data(b"stty size\n")).await?;
         for turn in 0..RESIZE_FLOOD {
-            input
-                .send(ShellInput::Resize {
-                    cols: FLOOD_BASE + turn,
-                    rows: FLOOD_BASE + turn,
-                })
-                .await?;
+            let side = u16::try_from(FLOOD_BASE + turn)?;
+            send_sealed(&platform, &mut frames, &Outgoing::Resize { cols: side, rows: side }).await?;
         }
-        input
-            .send(ShellInput::Resize {
+        send_sealed(
+            &platform,
+            &mut frames,
+            &Outgoing::Resize {
                 cols: FINAL_COLUMNS,
                 rows: FINAL_ROWS,
-            })
-            .await?;
+            },
+        )
+        .await?;
         sleep(Duration::from_millis(SETTLE_MILLIS)).await;
-        input.send(ShellInput::Data(b"stty size\n".to_vec())).await?;
-        let mut seen = String::new();
+        send_sealed(&platform, &mut frames, &Outgoing::Data(b"stty size\n")).await?;
         let wanted = format!("{FINAL_ROWS} {FINAL_COLUMNS}");
-        let mut events = 0;
-        while !seen.contains(&wanted) && events < MAX_EVENTS {
-            if let Ok(Some(ShellSinkEvent::Output(bytes))) =
-                tokio::time::timeout(Duration::from_secs(EVENT_GUARD_SECONDS), platform.events.recv()).await
-            {
-                seen.push_str(&String::from_utf8_lossy(&bytes));
+        let mut seen = String::new();
+        for _event in 0..MAX_EVENTS {
+            if !seen.contains(&wanted) {
+                if let Message::Data(bytes) = next_message(&mut platform, &mut frames).await? {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                }
             }
-            events += 1;
         }
         writeln!(out, "terminal output after the resize flood: {seen:?}")?;
-        input.send(ShellInput::Close(ShellCloseReason::UserClose)).await?;
+        send_sealed(&platform, &mut frames, &Outgoing::End { reason: 1 }).await?;
         Ok::<_, Box<dyn Error>>(())
     };
     let (outcome, driven) = tokio::join!(session, driver);
@@ -317,7 +333,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     platform_close(&mut out).await?;
     refused_attach(&mut out).await?;
     max_seconds(&mut out).await?;
-    idle_with_output_flood(&mut out).await?;
     #[cfg(target_os = "linux")]
     real_resize(&mut out).await?;
     Ok(())

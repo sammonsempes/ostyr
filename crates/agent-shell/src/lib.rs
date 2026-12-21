@@ -14,6 +14,7 @@ pub mod error;
 pub mod hooks;
 pub mod model;
 pub mod queue;
+pub mod sealed;
 pub mod session;
 #[cfg(target_os = "linux")]
 pub mod spawn;

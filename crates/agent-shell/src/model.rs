@@ -1,11 +1,16 @@
-use crate::types::{AttachFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn};
+use crate::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn};
+use agent_channel::error::ChannelError;
 use agent_channel::model::{ResizeHook, ShellClientEnd};
 use agent_channel::types::ShellReader;
+use agent_command::shell_frame::{Channel as Frames, Role};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 
 /// Live window of the one-use store: an id is refused when this many unexpired ids are already recorded.
@@ -37,8 +42,48 @@ pub const SHELL_ROWS: u16 = 24;
 pub const SHELL_QUEUE_CAPACITY: usize = 1;
 
 
-/// Bytes of terminal input waiting between the attach writer and the shell input.
-pub const SHELL_INPUT_BYTES: usize = 65_536;
+/// Sealed frames the session may have queued for the attach; a full queue holds the shell output back.
+pub const OUTBOUND_FRAMES: usize = 8;
+
+
+/// Sealed frames of the platform waiting for the session: one, so a frame is read only when the session asks.
+pub const INBOUND_FRAMES: usize = 1;
+
+
+/// The agent seals a tick when it has sent nothing for this long.
+pub const TICK_SECONDS: u64 = 15;
+
+
+/// The most waits before the first tick: the dead timer ends the wait long before.
+pub const GATE_STEPS: u64 = 64;
+
+
+/// The session is dead after this long with no valid frame from the platform; also the wait for the first tick.
+pub const TICK_DEAD_SECONDS: u64 = 45;
+
+
+/// Upper bound of the steps of one session's frame loop; a session that reaches it ends as `Exhausted`.
+pub const MAX_SESSION_STEPS: u64 = 1 << 34;
+
+
+/// The reason byte of the agent's sealed end: the shell exited.
+pub const END_EXITED: u8 = 1;
+
+
+pub const END_MAX_SECONDS: u8 = 2;
+
+
+pub const END_IDLE: u8 = 3;
+
+
+pub const END_PLATFORM: u8 = 4;
+
+
+pub const END_SHELL_GONE: u8 = 5;
+
+
+/// The role the agent opens its frame channel with, fixed in the binary.
+pub const AGENT_ROLE: Role = Role::Agent;
 
 
 /// Sizes applied to the PTY per second; the last size of a busier second is applied at the end of its window.
@@ -59,6 +104,7 @@ pub const BANNER_TITLE: &str = "OSTYR REMOTE SHELL SESSION";
 #[doc = "A signed `OpenShell` command that passed every grammar again; only `TryFrom<Command>` builds it and its fields are read through accessors.\n\n```compile_fail,E0451\nlet _forged = agent_shell::model::VerifiedOpenShell {\n    session_id: String::new(),\n    asset: String::new(),\n    ticket: String::new(),\n    requester: String::new(),\n    approvers: Vec::new(),\n    max_seconds: 1,\n    idle_seconds: 1,\n    expires_at: 1,\n};\n```\n\n```compile_fail,E0616\nfn forge(order: &mut agent_shell::model::VerifiedOpenShell) {\n    order.session_id = String::from(\"a\\nb\");\n}\n```\n"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOpenShell {
+    key_id: String,
     session_id: String,
     asset: String,
     ticket: String,
@@ -87,6 +133,12 @@ pub enum EndReason {
     AttachFailed,
     ShellExited,
     ShellGone,
+    ClaimFailed,
+    FrameError,
+    Dead,
+    UnauthenticatedEnd,
+    PlatformEnded,
+    Exhausted,
 }
 
 
@@ -111,6 +163,7 @@ pub struct PtyHandle {
 pub struct SharedHooks<'env> {
     pub clock: &'env ClockFn,
     pub dial: &'env DialFn,
+    pub claim: &'env ClaimFn,
     pub attach: &'env AttachFn,
     pub enabled: &'env EnabledFn,
 }
@@ -133,6 +186,7 @@ pub struct ShellShared<'env> {
     pub store_lock: Mutex<()>,
     pub clock: &'env ClockFn,
     pub dial: &'env DialFn,
+    pub claim: &'env ClaimFn,
     pub attach: &'env AttachFn,
     pub enabled: &'env EnabledFn,
 }
@@ -146,16 +200,23 @@ pub struct ShellEnv<'env> {
     pub store_lock: &'env Mutex<()>,
     pub clock: &'env ClockFn,
     pub dial: &'env DialFn,
+    pub claim: &'env ClaimFn,
     pub spawn: &'env SpawnFn,
     pub attach: &'env AttachFn,
     pub cleanup: &'env CleanupFn,
 }
 
 
-pub(crate) fn verified_open_shell(fields: (String, String, String, String, Vec<String>), limits: (u32, u32), expires_at: u64) -> VerifiedOpenShell {
+pub(crate) fn verified_open_shell(
+    fields: (String, String, String, String, Vec<String>),
+    limits: (u32, u32),
+    expiry: (u64, String),
+) -> VerifiedOpenShell {
+    let (expires_at, key_id) = expiry;
     let (session_id, asset, ticket, requester, approvers) = fields;
     let (max_seconds, idle_seconds) = limits;
     VerifiedOpenShell {
+        key_id,
         session_id,
         asset,
         ticket,
@@ -165,6 +226,11 @@ pub(crate) fn verified_open_shell(fields: (String, String, String, String, Vec<S
         idle_seconds,
         expires_at,
     }
+}
+
+
+pub fn key_id_of(order: &VerifiedOpenShell) -> &str {
+    &order.key_id
 }
 
 
@@ -205,4 +271,40 @@ pub fn idle_seconds_of(order: &VerifiedOpenShell) -> u32 {
 
 pub fn expires_at_of(order: &VerifiedOpenShell) -> u64 {
     order.expires_at
+}
+
+
+/// The reason a send gives up and the instant it does: the end of the first-tick wait, then `max_seconds` from the PTY start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub at: Instant,
+    pub reason: EndReason,
+}
+
+
+/// The sealed link of one session: both frame directions, the queues to and from the attach, the attach task and the next tick.
+pub struct Wire {
+    pub frames: Frames,
+    pub outbound: mpsc::Sender<Vec<u8>>,
+    pub inbound: mpsc::Receiver<Vec<u8>>,
+    pub attach: AbortOnDropHandle<Result<ShellClientEnd, ChannelError>>,
+    pub tick_at: Instant,
+    pub limit: Limit,
+}
+
+
+/// A session whose shell runs: the link, the PTY, the idle length and the two timers only valid platform frames move.
+pub struct Live {
+    pub wire: Wire,
+    pub pty: PtyHandle,
+    pub idle: Duration,
+    pub idle_at: Instant,
+    pub dead_at: Instant,
+}
+
+
+/// A session that has ended and still holds its link, so an end can be sealed and flushed.
+pub struct Stopped {
+    pub reason: EndReason,
+    pub wire: Wire,
 }
