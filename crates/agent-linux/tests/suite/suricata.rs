@@ -116,6 +116,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         lock: Default::default(),
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
+        host: None,
     };
     let eve = dir.path().join("eve.json");
     Ok(Rig { dir, env, eve })
@@ -613,7 +614,7 @@ fn classification_counts_each_type_and_never_keeps_text() -> TestResult {
         other("tls", r#","tls":{"sni":"a.example"}"#),
         "nope".to_owned(),
     ];
-    let (kept, counts) = classify(&lines, LINE_LIMIT)?;
+    let (kept, counts) = classify(&lines, LINE_LIMIT, None)?;
     assert_eq!(kept.len(), 1);
     assert_eq!(
         (counts.skipped_anomaly, counts.skipped_drop, counts.skipped_other, counts.unparsed),
@@ -986,5 +987,24 @@ fn a_tick_carrying_lost_bytes_adds_them_to_the_round_counts() -> TestResult {
     };
     let done = commit(&rig.env, &names, BIG_SPOOL, start, ticked)?;
     assert_eq!((done.counts.rotated_unread_bytes, done.counts.missed_bytes), (UNREAD_BYTES, MISSED_BYTES));
+    Ok(())
+}
+
+
+#[test]
+fn classification_stamps_the_host_name() -> TestResult {
+    let (kept, _) = classify(&[alert(1)], LINE_LIMIT, Some("web-1"))?;
+    let event: serde_json::Value = serde_json::from_str(kept.first().ok_or("no event")?)?;
+    assert_eq!(event.pointer("/host/name").and_then(|name| name.as_str()), Some("web-1"));
+    assert_eq!(event.pointer("/host/hostname").and_then(|name| name.as_str()), Some("web-1"));
+    Ok(())
+}
+
+
+#[test]
+fn classification_without_a_host_name_adds_none() -> TestResult {
+    let (kept, _) = classify(&[alert(1)], LINE_LIMIT, None)?;
+    let event: serde_json::Value = serde_json::from_str(kept.first().ok_or("no event")?)?;
+    assert!(event.pointer("/host/name").is_none());
     Ok(())
 }
