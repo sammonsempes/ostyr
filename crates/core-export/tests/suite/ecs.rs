@@ -1,8 +1,8 @@
 use crate::types::TestResult;
 use core_export::ecs::{
-    blank_event, to_json, DnsFields, DnsQuestion, EndpointFields, EventFields, FileFields, HashFields, HostFields, HttpBodyFields, HttpFields,
-    HttpRequestFields, HttpResponseFields, JaHash, NetworkFields, OsFields, ParentFields, PeFields, ProcessFields, RegistryFields, RuleFields,
-    TlsClientFields, TlsFields, TlsServerFields, UrlFields, UserAgentFields, UserFields, ECS_VERSION,
+    blank_event, to_json, ContainerFields, DnsFields, DnsQuestion, EndpointFields, EventFields, FileFields, HashFields, HostFields, HttpBodyFields,
+    HttpFields, HttpRequestFields, HttpResponseFields, JaHash, NetworkFields, OsFields, ParentFields, PeFields, ProcessFields, RegistryFields,
+    RuleFields, ServiceFields, TlsClientFields, TlsFields, TlsServerFields, UrlFields, UserAgentFields, UserFields, ECS_VERSION,
 };
 use core_export::error::ExportError;
 use time::OffsetDateTime;
@@ -285,5 +285,41 @@ fn mac_and_hostname_are_serialised_only_when_set() -> TestResult {
     assert!(!without.contains("mac") && !without.contains("hostname"));
     assert_eq!(with.pointer("/source/mac"), Some(&serde_json::Value::from("AA-BB-CC-DD-EE-FF")));
     assert_eq!(with.pointer("/host/hostname"), Some(&serde_json::Value::from("pc1.example")));
+    Ok(())
+}
+
+
+#[test]
+fn container_and_service_are_serialised_nested_under_the_ecs_keys() -> TestResult {
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    event.container = Some(ContainerFields {
+        id: text("abc123"),
+        name: text("web"),
+        runtime: text("docker"),
+    });
+    event.service = Some(ServiceFields { name: text("nginx") });
+    let json: serde_json::Value = serde_json::from_str(&to_json(&event)?)?;
+    assert_eq!(json.pointer("/container/id"), Some(&serde_json::Value::from("abc123")));
+    assert_eq!(json.pointer("/container/name"), Some(&serde_json::Value::from("web")));
+    assert_eq!(json.pointer("/container/runtime"), Some(&serde_json::Value::from("docker")));
+    assert_eq!(json.pointer("/service/name"), Some(&serde_json::Value::from("nginx")));
+    Ok(())
+}
+
+
+#[test]
+fn absent_container_and_service_are_omitted() -> TestResult {
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    let without = to_json(&event)?;
+    assert!(!without.contains("container") && !without.contains("service"));
+    event.container = Some(ContainerFields::default());
+    event.service = Some(ServiceFields::default());
+    assert!(to_json(&event)?.contains(r#""container":{},"service":{}"#));
+    event.container = Some(ContainerFields {
+        id: text("c1"),
+        ..ContainerFields::default()
+    });
+    let json = to_json(&event)?;
+    assert!(json.contains(r#""container":{"id":"c1"}"#) && !json.contains("runtime") && !json.contains(r#""name""#));
     Ok(())
 }

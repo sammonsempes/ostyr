@@ -5,7 +5,7 @@ work="$(mktemp -d "$root/target/fetch-feeds-static.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/config"
 failures=0
-for name in fetch_feeds_cgroup_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount; do
+for name in fetch_feeds_cgroup_is_pinned fetch_feeds_sandbox_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount; do
     sed -n "/^${name}() {/,/^}/p" "$root/deploy/compose/tests/static-test.sh" >>"$work/functions.sh"
 done
 run() {
@@ -37,7 +37,7 @@ fresh; sed -i "s|^readonly EPSS_LOCATION_RE=.*\$|readonly EPSS_LOCATION_RE='^eps
 fresh; sed -i '/^        \[\[ "\$digest" == "\$current_digest" \]\] || publish/{N;s/\(.*\)\n\(.*\)/\2\n\1/}' "$work/fetch-feeds.sh"; run "pin published before the archive"
 fresh; printf '\n%s\n' 'root_read() { head -c 1 <"$STAGE_DIR/body"; }' >>"$work/fetch-feeds.sh"; run "root reads the stage"
 fresh; printf '\n%s\n' 'root_test() { [[ -f "$STAGE_DIR/body" ]]; }' >>"$work/fetch-feeds.sh"; run "root tests a stage path"
-fresh; sed -i 's|"\$TIMEOUT" -s KILL "\$seconds" "\$SETSID" |"$TIMEOUT" -s KILL "$seconds" |' "$work/fetch-feeds.sh"; run "setsid dropped"
+fresh; sed -i 's|^            "\$SETSID" "\$SETPRIV"|            "$SETPRIV"|' "$work/fetch-feeds.sh"; run "setsid dropped"
 fresh; sed -i 's|"\$TIMEOUT" -s KILL "\$seconds" ||' "$work/fetch-feeds.sh"; run "timeout dropped"
 fresh; sed -i 's|ulimit -u "\$FETCH_PROCESS_LIMIT" ||' "$work/fetch-feeds.sh"; run "process limit dropped"
 fresh; sed -i 's|^refuse_shared_uid .*$|true|' "$work/fetch-feeds.sh"; run "shared uid check dropped"
@@ -70,4 +70,14 @@ fresh; sed -i 's|^    reap_leaf \|\| failed=1$|    true|' "$work/fetch-feeds.sh"
 fresh; sed -i 's|^    new_leaf \|\| return 1$|    true|' "$work/fetch-feeds.sh"; run "no leaf per child"
 fresh; printf '\n%s\n' 'sweep_kill() { kill -KILL -1; }' >>"$work/fetch-feeds.sh"; run "a kill of every process"
 fresh; printf '\n%s\n' 'sweep_pkill() { pkill -KILL -u 61199; }' >>"$work/fetch-feeds.sh"; run "a pkill by uid"
+fresh; sed -i 's| --ipc||' "$work/fetch-feeds.sh"; run "ipc namespace dropped"
+fresh; sed -i 's| --propagation private||' "$work/fetch-feeds.sh"; run "propagation private dropped"
+fresh; sed -i 's|size=\$SANDBOX_TMPFS_SIZE,||' "$work/fetch-feeds.sh"; run "tmpfs size dropped"
+fresh; sed -i 's|nr_inodes=\$SANDBOX_TMPFS_INODES,||' "$work/fetch-feeds.sh"; run "tmpfs inodes dropped"
+fresh; sed -i 's|^readonly SANDBOX_TARGETS=.*$|readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm)|' "$work/fetch-feeds.sh"; run "run lock not covered"
+fresh; sed -i 's|^    \[\[ "\$(sandbox_mount_type "\$MQUEUE_TARGET")" == mqueue \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "mqueue type unchecked"
+fresh; sed -i 's|^    sandbox_preflight \|\| return 1$|    true|' "$work/fetch-feeds.sh"; run "preflight dropped"
+fresh; sed -i 's|^    \[\[ -z "\$unexpected" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "unexpected writable directory ignored"
+fresh; sed -i 's|^\[\[ "\${1:-}" != "\$SANDBOX_MODE" \]\] .*$|true|; s|^trap cleanup EXIT$|trap cleanup EXIT; [[ "${1:-}" != "$SANDBOX_MODE" ]] \|\| sandbox_child "$@" \|\| exit 1|' "$work/fetch-feeds.sh"; run "sandbox dispatch after the trap"
+fresh; sed -i 's|^readonly UNSHARE=.*$|readonly UNSHARE=unshare|' "$work/fetch-feeds.sh"; run "unshare by name"
 [[ "$failures" -eq 0 ]]

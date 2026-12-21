@@ -3346,6 +3346,20 @@ fetch_feeds_cgroup_is_pinned() {
         && ! grep -qE -e 'kill (-[A-Za-z0-9]+ )*(-- )?-1' -e 'pkill|killall' "$file"
 }
 
+fetch_feeds_sandbox_is_pinned() {
+    local file="$1"
+    grep -qxF 'readonly UNSHARE=/usr/bin/unshare' "$file" && grep -qxF 'readonly MOUNT=/usr/bin/mount' "$file" && grep -qxF 'readonly FIND=/usr/bin/find' "$file" \
+        && grep -qxF 'readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm /run/lock)' "$file" && grep -qxF 'readonly MQUEUE_TARGET=/dev/mqueue' "$file" \
+        && grep -qF -e 'size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec' "$file" \
+        && grep -qF -e '"$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET"' "$file" \
+        && grep -qxF '    [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    sandbox_preflight || return 1' "$file" && grep -qxF '    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    child_accepted_status=1' "$file" \
+        && grep -qxF '[[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1' "$file" \
+        && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'refuse_shared_uid || exit 1' "$file" | cut -d: -f1)" ]] \
+        && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'trap cleanup EXIT' "$file" | cut -d: -f1)" ]]
+}
+
 fetch_feeds_is_pinned() {
     local file="$COMPOSE_DIR/fetch-feeds.sh"
     [[ -f "$file" ]] && ! grep -qE -e 'sh -c' -e ' -k( |$)' -e '--insecure' -e '--max-redirs [1-9]' -e '--location' "$file" \
@@ -3353,7 +3367,8 @@ fetch_feeds_is_pinned() {
         && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
         && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
         && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 5 ]] \
-        && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$SETSID" "$SETPRIV"' "$file" \
+        && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" --' "$file" \
+        && grep -qF -e '"$SETSID" "$SETPRIV" --reuid="$FETCH_UID"' "$file" && fetch_feeds_sandbox_is_pinned "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
         && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 1 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
         && [[ "$(grep -A1 -xF '    if reap_leaf; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
@@ -3444,7 +3459,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
