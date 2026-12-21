@@ -16,7 +16,7 @@ use crate::template::set_declared;
 use crate::template::{age_limit_ms, prune_expired};
 use crate::template_model::TemplateCache;
 use crate::trap_listen::handle_trap_datagram;
-use crate::types::{Millis, NowFn, RecvFn, YearFn};
+use crate::types::{Millis, NowFn, RecvFn, UnixMillis, UnixMillisFn, YearFn};
 use core_config::reload::{current_config, ReloadEngine};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -102,9 +102,10 @@ pub fn receive_buffer_len(kind: ListenerKind) -> usize {
 
 
 /// One datagram of a listener: a syslog one is stored as received, a flow one is parsed first and stored as one frame per record.
-pub fn handle_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8], now: Millis, year: i32) {
+pub fn handle_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8], clocks: (Millis, Option<UnixMillis>), year: i32) {
+    let (now, received) = clocks;
     match runtime.applied.kind {
-        ListenerKind::Syslog => handle_syslog_datagram(runtime, source, payload, now, year),
+        ListenerKind::Syslog => handle_syslog_datagram(runtime, source, payload, (now, received), year),
         ListenerKind::Netflow => handle_flow_datagram(runtime, source, payload, now),
         ListenerKind::SnmpTrap => handle_trap_datagram(runtime, source, payload, now),
     }
@@ -112,13 +113,14 @@ pub fn handle_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8]
 
 
 /// Admission, parsing, then the spool: only an admitted and well-formed message is stored, as received.
-pub fn handle_syslog_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8], now: Millis, year: i32) {
+pub fn handle_syslog_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8], clocks: (Millis, Option<UnixMillis>), year: i32) {
+    let (now, received) = clocks;
     bump(&mut runtime.stats.received);
     match process_datagram(&mut runtime.collector, source_key(source.ip()), payload, now, year) {
         Outcome::Accepted(record) => match append(
             &mut runtime.spool,
             priority_of(record.priority),
-            &encode_syslog_frame(source.ip(), payload),
+            &encode_syslog_frame(source.ip(), received, payload),
         ) {
             Ok(_) => bump(&mut runtime.stats.accepted),
             Err(error) => {
@@ -149,16 +151,17 @@ pub fn receive_cycle(
     engine: &ReloadEngine<ListenerSettings>,
     buffer: &mut [u8],
     recv: &mut RecvFn,
-    now: &NowFn,
+    clocks: (&NowFn, UnixMillisFn),
     year: &YearFn,
 ) {
+    let (now, unix) = clocks;
     sync_settings(runtime, engine);
     let received = recv(buffer);
     let now_ms = now();
     match received {
         Ok((length, source)) => {
             let (payload, _rest) = buffer.split_at(length.min(buffer.len()));
-            handle_datagram(runtime, source, payload, now_ms, year());
+            handle_datagram(runtime, source, payload, (now_ms, unix()), year());
         }
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
         Err(error) => {
@@ -172,12 +175,13 @@ pub fn receive_cycle(
 
 
 /// Reads what is already queued on the socket, at most `max` reads, without waiting: returns the reads made, `max` meaning the queue may hold more.
-pub fn drain_queue(runtime: &mut Runtime, buffer: &mut [u8], recv: &mut RecvFn, now: &NowFn, year: &YearFn, max: usize) -> usize {
+pub fn drain_queue(runtime: &mut Runtime, buffer: &mut [u8], recv: &mut RecvFn, clocks: (&NowFn, UnixMillisFn), year: &YearFn, max: usize) -> usize {
+    let (now, unix) = clocks;
     (0..max)
         .map_while(|_| match recv(buffer) {
             Ok((length, source)) => {
                 let (payload, _rest) = buffer.split_at(length.min(buffer.len()));
-                handle_datagram(runtime, source, payload, now(), year());
+                handle_datagram(runtime, source, payload, (now(), unix()), year());
                 Some(())
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => Some(()),
@@ -193,10 +197,17 @@ pub fn drain_queue(runtime: &mut Runtime, buffer: &mut [u8], recv: &mut RecvFn, 
 
 
 /// Receives until `shutdown` is raised; the flag is read once per cycle and a cycle lasts at most the socket read timeout.
-pub fn run(runtime: &mut Runtime, engine: &ReloadEngine<ListenerSettings>, shared: &SharedSocket, shutdown: &AtomicBool, now: &NowFn, year: &YearFn) {
+pub fn run(
+    runtime: &mut Runtime,
+    engine: &ReloadEngine<ListenerSettings>,
+    shared: &SharedSocket,
+    shutdown: &AtomicBool,
+    clocks: (&NowFn, UnixMillisFn),
+    year: &YearFn,
+) {
     let mut buffer = vec![0u8; receive_buffer_len(runtime.applied.kind)];
     let mut recv = |target: &mut [u8]| shared.bound.load().socket.recv_from(target);
     (0..MAX_CYCLES)
         .take_while(|_| !shutdown.load(Ordering::Relaxed))
-        .for_each(|_| receive_cycle(runtime, engine, &mut buffer, &mut recv, now, year));
+        .for_each(|_| receive_cycle(runtime, engine, &mut buffer, &mut recv, clocks, year));
 }

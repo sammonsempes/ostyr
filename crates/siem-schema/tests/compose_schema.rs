@@ -102,7 +102,7 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
-const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 20] = [
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 35] = [
     ("rule.id", "String"),
     ("rule.name", "String"),
     ("rule.category", "LowCardinality(String)"),
@@ -123,6 +123,21 @@ const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 20] = [
     ("ostyr.exec_probe.container_gone", "UInt64"),
     ("ostyr.exec_probe.container_unreadable", "UInt64"),
     ("process.executable_cut", "UInt8"),
+    ("service.name", "String"),
+    ("event.ingested", "DateTime64(3, \\'UTC\\')"),
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
 ];
 
 
@@ -168,5 +183,20 @@ fn bad_input_is_refused() -> Result<(), SchemaError> {
         render_column_check("Bad;", &timestamp_and_text()),
         Err(SchemaError::InvalidIdentifier(_))
     ));
+    Ok(())
+}
+
+
+#[test]
+fn a_chschema_run_never_alters_the_ttl_of_an_existing_table() -> Result<(), SchemaError> {
+    assert!(!COMPOSE_SCHEMA.contains("MODIFY TTL"));
+    assert!(!COMPOSE_SCHEMA.contains("materialize_ttl_after_modify"));
+    assert!(COMPOSE_SCHEMA.contains("CREATE TABLE IF NOT EXISTS `events`"));
+    assert_eq!(
+        1,
+        COMPOSE_SCHEMA
+            .matches("toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(")
+            .count()
+    );
     Ok(())
 }

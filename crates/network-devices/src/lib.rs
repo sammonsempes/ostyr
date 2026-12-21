@@ -15,4 +15,5 @@ pub mod snmp_error;
 pub mod snmp_random;
 pub mod snmp_text;
 pub mod snmp_usm;
+pub mod sync;
 pub mod types;

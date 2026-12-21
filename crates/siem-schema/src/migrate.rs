@@ -5,6 +5,9 @@ use crate::identifier::quote_identifier;
 use crate::ttl::{has_move, render_ttl, TtlSettings};
 
 
+const NO_MATERIALIZE: &str = "materialize_ttl_after_modify = 0";
+
+
 fn check_kept(old_column: &Column, newer: &[Column]) -> Result<(), SchemaError> {
     match newer.iter().find(|candidate| candidate.name == old_column.name) {
         None => Err(SchemaError::RemovedColumn(old_column.name.clone())),
@@ -35,7 +38,7 @@ pub fn render_migration(table: &str, old: &[Column], newer: &[Column]) -> Result
 
 /// Renders `ALTER TABLE … MODIFY TTL` when the TTL changed; empty otherwise; removing a cold move or changing the storage policy is refused.
 pub fn render_ttl_migration(table: &str, old: &TtlSettings, newer: &TtlSettings) -> Result<String, SchemaError> {
-    let table_name = quote_identifier(table)?;
+    quote_identifier(table)?;
     let old_expression = render_ttl(old)?;
     let new_expression = render_ttl(newer)?;
     if old.storage_policy != newer.storage_policy {
@@ -45,6 +48,14 @@ pub fn render_ttl_migration(table: &str, old: &TtlSettings, newer: &TtlSettings)
     } else if old_expression == new_expression {
         Ok(String::new())
     } else {
-        Ok(format!("ALTER TABLE {table_name} MODIFY TTL {new_expression}\n"))
+        render_modify_ttl(table, newer)
     }
+}
+
+
+/// Renders the one-off `ALTER TABLE … MODIFY TTL` of a live table: metadata only, no part is rewritten (`materialize_ttl_after_modify = 0`).
+pub fn render_modify_ttl(table: &str, settings: &TtlSettings) -> Result<String, SchemaError> {
+    let table_name = quote_identifier(table)?;
+    let expression = render_ttl(settings)?;
+    Ok(format!("ALTER TABLE {table_name} MODIFY TTL {expression} SETTINGS {NO_MATERIALIZE}\n"))
 }
