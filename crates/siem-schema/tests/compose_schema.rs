@@ -102,7 +102,7 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
-const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 22] = [
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 35] = [
     ("rule.id", "String"),
     ("rule.name", "String"),
     ("rule.category", "LowCardinality(String)"),
@@ -125,6 +125,19 @@ const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 22] = [
     ("process.executable_cut", "UInt8"),
     ("service.name", "String"),
     ("event.ingested", "DateTime64(3, \\'UTC\\')"),
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
 ];
 
 

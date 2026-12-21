@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 165] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 178] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -176,6 +176,19 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 165] = [
     ("process.executable_cut", ColumnType::UInt8),
     ("service.name", ColumnType::Text),
     ("event.ingested", ColumnType::Timestamp),
+    ("ostyr.malware.name", ColumnType::Text),
+    ("ostyr.malware.severity", ColumnType::LowCardinalityText),
+    ("ostyr.malware.action", ColumnType::LowCardinalityText),
+    ("ostyr.malware.error_code", ColumnType::LowCardinalityText),
+    ("ostyr.malware.raw_path", ColumnType::Text),
+    ("ostyr.scan.engine", ColumnType::LowCardinalityText),
+    ("ostyr.scan.source", ColumnType::LowCardinalityText),
+    ("ostyr.clamav.findings", ColumnType::ArrayLowCardinalityText),
+    ("ostyr.clamav.engine_version", ColumnType::Text),
+    ("ostyr.clamav.database_version", ColumnType::Text),
+    ("ostyr.clamav.signature_age_seconds", ColumnType::UInt64),
+    ("ostyr.clamav.freshclam_state", ColumnType::LowCardinalityText),
+    ("file.hash.sha256", ColumnType::Text),
 ];
 
 

@@ -19,7 +19,7 @@ const SOFTWARE_COLUMN_COUNT: usize = 14;
 const SURICATA_COLUMN_COUNT: usize = 14;
 
 
-const EXEC_CONTAINER_COLUMN_COUNT: usize = 8;
+const EXEC_CONTAINER_COLUMN_COUNT: usize = 21;
 
 
 const MAX_ERROR_BYTES: usize = 200;
@@ -37,7 +37,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 115] = [
+const AGENT_FIELDS: [(&str, &str); 128] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -153,6 +153,19 @@ const AGENT_FIELDS: [(&str, &str); 115] = [
     ("process.executable_cut", "UInt8"),
     ("service.name", "String"),
     ("event.ingested", "DateTime64(3, 'UTC')"),
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
 ];
 
 
@@ -687,25 +700,67 @@ fn a_duplicate_command_column_is_refused() -> Result<(), SchemaError> {
 }
 
 
+const MALWARE_COLUMNS: [(&str, &str); 13] = [
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
+];
+
+
 #[test]
-fn event_ingested_is_the_last_column_and_a_millisecond_timestamp() -> Result<(), SchemaError> {
+fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_columns() -> Result<(), SchemaError> {
     let columns = default_columns();
-    let last = columns.last().ok_or(SchemaError::NoColumns)?;
-    assert_eq!("event.ingested", last.name);
-    assert_eq!(ColumnType::Timestamp, last.column_type);
-    assert_eq!("DateTime64(3, 'UTC')", last.column_type.to_string());
+    let position = columns
+        .iter()
+        .position(|candidate| candidate.name == "event.ingested")
+        .ok_or(SchemaError::NoColumns)?;
+    let found = columns.get(position).ok_or(SchemaError::NoColumns)?;
+    assert_eq!(ColumnType::Timestamp, found.column_type);
+    assert_eq!("DateTime64(3, 'UTC')", found.column_type.to_string());
+    assert_eq!(MALWARE_COLUMNS.len(), columns.len() - position - 1);
     assert_eq!(1, columns.iter().filter(|candidate| candidate.name == "event.ingested").count());
     Ok(())
 }
 
 
 #[test]
-fn migration_from_before_event_ingested_adds_exactly_that_column() -> Result<(), SchemaError> {
+fn the_malware_columns_come_last_in_order_with_their_types() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let tail: Vec<(String, String)> = columns
+        .iter()
+        .skip(columns.len() - MALWARE_COLUMNS.len())
+        .map(|column| (column.name.clone(), column.column_type.to_string()))
+        .collect();
+    let expected: Vec<(String, String)> = MALWARE_COLUMNS
+        .iter()
+        .map(|(name, type_sql)| (name.to_string(), type_sql.to_string()))
+        .collect();
+    assert_eq!(expected, tail);
+    MALWARE_COLUMNS
+        .iter()
+        .for_each(|(name, _)| assert_eq!(1, columns.iter().filter(|candidate| candidate.name == *name).count(), "{name}"));
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_before_the_malware_columns_adds_exactly_those_columns() -> Result<(), SchemaError> {
     let newer = default_columns();
-    let old: Vec<Column> = newer.iter().take(newer.len() - 1).cloned().collect();
-    assert_eq!(
-        "ALTER TABLE `events` ADD COLUMN `event.ingested` DateTime64(3, 'UTC')\n",
-        render_migration("events", &old, &newer)?
-    );
+    let old: Vec<Column> = newer.iter().take(newer.len() - MALWARE_COLUMNS.len()).cloned().collect();
+    let migration = render_migration("events", &old, &newer)?;
+    assert_eq!(MALWARE_COLUMNS.len(), migration.matches("ADD COLUMN").count());
+    MALWARE_COLUMNS
+        .iter()
+        .for_each(|(name, type_sql)| assert!(migration.contains(&format!("ADD COLUMN `{name}` {type_sql}")), "{name}"));
     Ok(())
 }
