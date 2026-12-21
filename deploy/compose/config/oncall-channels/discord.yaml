@@ -1,0 +1,5 @@
+name: discord
+tenant: default
+kind: discord
+target: https://discord.com/api/webhooks
+secret_file: discord

@@ -64,7 +64,12 @@ readonly ATTACK_HARD="the attackpaths service is hardened, runs as 65522, waits 
 readonly GRC_GRACE="the grc stop grace period is the round bound of its shipped settings plus 30 seconds"
 readonly ATTACK_GRACE="the attackpaths stop grace period is the round bound of its shipped settings plus 30 seconds"
 readonly HUNT_HARD="the hunt service is hardened, runs as 65521, waits for postgres, clickhouse and chschema and holds only the CA and its two password copies"
-readonly ONCALL_HARD="the oncall service is hardened, runs as 65520, waits for postgres and holds only the CA and its password copy"
+readonly ONCALL_HARD="the oncall service is hardened, runs as 65520, waits for postgres and holds only the CA, its password copy and the read-only webhook secret mounted at /run/secrets/oncall-channels/discord"
+readonly ONCALL_SHIPS_DISABLED="the oncall notify section ships disabled"
+readonly ONCALL_NEEDS_SECRET="a notify section that is enabled needs the discord webhook secret entry"
+readonly ONCALL_CHANNEL="the discord channel file is the fixed target, the tenant and the secret file name, with no token and no secret key"
+readonly ONCALL_OUTSIDE_CONFIG="no webhook secret sits under config"
+readonly ONCALL_WEBHOOK_INIT="init.sh refuses a full webhook URL or a malformed id and token, writes an empty, then the owner's 0400 file owned by 65520, and keeps it when unset"
 readonly HUNT_GRACE="the hunt stop grace period is the stop bound of its shipped settings plus 30 seconds"
 readonly ONCALL_GRACE="the oncall stop grace period is the statement timeout plus 30 seconds"
 readonly HUNT_SETTINGS="the hunt and oncall settings files are exactly the shipped ones: module tenant, events user, own password files, no stat hunt or intel trigger, the heartbeat file on its own tmpfs"
@@ -285,6 +290,7 @@ declare -A STATIC_REFUSAL=(
     [hunt_user_dropped]="$UIDS" [hunt_writable]="$HARDENED" [hunt_cap_add]="$CAPS" [hunt_bind_secrets]="$BINDS" [hunt_state_shared]="$BINDS" [hunt_uid_shared]="$UIDS"
     [hunt_stop_grace_dropped]="$HUNT_GRACE" [hunt_stop_grace_shortened]="$HUNT_GRACE" [hunt_clickhouse_wait_dropped]="$HUNT_HARD" [hunt_chschema_wait_dropped]="$HUNT_HARD"
     [oncall_key_secret]="$ONCALL_HARD" [oncall_secret_other]="$ONCALL_HARD" [oncall_root]="$ONCALL_HARD" [oncall_publish]="$ONCALL_HARD" [oncall_user_dropped]="$UIDS"
+    [oncall_webhook_dropped]="$ONCALL_HARD" [oncall_webhook_target_moved]="$ONCALL_HARD" [oncall_webhook_under_config]="$DEFINITIONS" [oncall_webhook_bind_writable]="$ONCALL_HARD" [oncall_webhook_to_hunt]="$HUNT_HARD"
     [oncall_writable]="$HARDENED" [oncall_cap_add]="$CAPS" [oncall_bind_secrets]="$BINDS" [oncall_state_shared]="$BINDS" [oncall_uid_reuses_65521]="$UIDS" [waf_uid_on_other_service]="$UIDS" [waf_uid_below_waf_floor]="$UIDS" [waf_uid_in_range_not_top]="$UIDS"
     [synthetic_key_secret]="$SYNTH_HARD" [synthetic_secret_other]="$SYNTH_HARD" [synthetic_secret_statuspage]="$SYNTH_HARD" [synthetic_root]="$SYNTH_HARD" [synthetic_publish]="$SYNTH_HARD"
     [synthetic_user_dropped]="$UIDS" [synthetic_writable]="$HARDENED" [synthetic_cap_add]="$CAPS" [synthetic_bind_secrets]="$BINDS" [synthetic_state_shared]="$BINDS" [synthetic_uid_shared]="$UIDS"
@@ -570,6 +576,27 @@ config_static_run() {
     fi
 }
 
+enabled_without_secret_run() {
+    local name="$1" expected="$2" output
+    selected "$1" || return 0
+    rm -rf "${scratch:?}/config-$name"
+    cp -r "$COMPOSE_DIR/config" "$scratch/config-$name"
+    sed -i 's|^  enabled: false$|  enabled: true|' "$scratch/config-$name/oncall.yaml"
+    sed '/^      - source: oncall_discord_webhook$/,/^        target: \/run\/secrets\/oncall-channels\/discord$/d' "$COMPOSE_DIR/compose.yaml" >"$scratch/$name.yaml"
+    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" STATIC_TEST_COMPOSE_FILE="$scratch/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
+    report "static $name" "$output" "$expected"
+}
+
+webhook_in_config_run() {
+    local name="$1" expected="$2" output
+    selected "$1" || return 0
+    rm -rf "${scratch:?}/config-$name"
+    cp -r "$COMPOSE_DIR/config" "$scratch/config-$name"
+    printf '1234/abcd-EFGH' >"$scratch/config-$name/oncall-webhook"
+    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" "$TESTS_DIR/static-test.sh" 2>&1)"
+    report "static $name" "$output" "$expected"
+}
+
 file_static_runs() {
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
@@ -685,7 +712,7 @@ file_static_runs() {
     launch file_static_run synthetic_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    synthetic_pg_password | clickhouse_synthetic_password) printf .*$#    synthetic_pg_password | clickhouse_synthetic_password) printf "0:0" ;;#' "$STATUS_INIT"
     launch file_static_run synthetic_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly SYNTHETIC_UID=61181$|readonly SYNTHETIC_UID=61179|' "$STATUS_INIT"
     launch file_static_run statuspage_pg_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file statuspage_pg_password pg_service_password$|make_copy_file statuspage_pg_password pg_password|' "$STATUS_INIT"
-    launch file_static_run synthetic_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password#| oncall_pg_password | statuspage_pg_password | sla_pg_password#' "$STATUS_INIT"
+    launch file_static_run synthetic_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password#| oncall_discord_webhook | statuspage_pg_password | sla_pg_password#' "$STATUS_INIT"
     launch file_static_run synthetic_ch_select_grant STATIC_TEST_INIT_FILE "$init" '/^        <synthetic>$/,/^        <\/synthetic>$/ s#GRANT INSERT ON#GRANT SELECT, INSERT ON#' "$STATUS_CH"
     launch file_static_run synthetic_ch_whole_database STATIC_TEST_INIT_FILE "$init" '/^        <synthetic>$/,/^        <\/synthetic>$/ s#metric_samples</query>#*</query>#' "$STATUS_CH"
     launch file_static_run statuspage_ch_filter_dropped STATIC_TEST_INIT_FILE "$init" '/^        <statuspage>$/,/^        <\/statuspage>$/ s#<filter>tenant = .*</filter>#<filter>1</filter>#' "$STATUS_CH"
@@ -726,8 +753,15 @@ file_static_runs() {
     launch file_static_run hunt_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password |#| attack_paths_pg_password |#' "$HUNT_INIT"
     launch file_static_run hunt_clickhouse_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file hunt_clickhouse_password clickhouse_events_password$|make_copy_file hunt_clickhouse_password clickhouse_reader_password|' "$HUNT_INIT"
     launch file_static_run hunt_pg_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file hunt_pg_password pg_service_password$|make_copy_file hunt_pg_password pg_password|' "$HUNT_INIT"
-    launch file_static_run oncall_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    oncall_pg_password) printf .*$#    oncall_pg_password) printf "0:0" ;;#' "$HUNT_INIT"
-    launch file_static_run oncall_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password#| hunt_clickhouse_password | synthetic_pg_password#' "$HUNT_INIT"
+    launch file_static_run oncall_webhook_check_removed STATIC_TEST_INIT_FILE "$init" 's|^check_discord_webhook$|:|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_token_cap_widened STATIC_TEST_INIT_FILE "$init" 's|_-\]{1,128}\$|_-]{1,129}$|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_slash_free STATIC_TEST_INIT_FILE "$init" 's|^readonly DISCORD_WEBHOOK_PATTERN=.*$|readonly DISCORD_WEBHOOK_PATTERN="^[0123456789]{1,32}/.{1,128}$"|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_mode_widened STATIC_TEST_INIT_FILE "$init" '/^make_webhook_file() {$/,/^}$/ s|chmod 0400|chmod 0644|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_owner_moved STATIC_TEST_INIT_FILE "$init" 's#oncall_pg_password | oncall_discord_webhook) printf#oncall_pg_password) printf#' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_empty_not_made STATIC_TEST_INIT_FILE "$init" 's|^make_webhook_file$|:|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_webhook_overwritten_when_unset STATIC_TEST_INIT_FILE "$init" 's|if \[\[ -n "$wanted" \&\& "$wanted" != "$current" \]\]; then|if [[ "$wanted" != "$current" ]]; then|' "$ONCALL_WEBHOOK_INIT"
+    launch file_static_run oncall_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    oncall_pg_password | oncall_discord_webhook) printf .*$#    oncall_pg_password | oncall_discord_webhook) printf "0:0" ;;#' "$HUNT_INIT"
+    launch file_static_run oncall_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| hunt_clickhouse_password | oncall_pg_password | oncall_discord_webhook | synthetic_pg_password#| hunt_clickhouse_password | oncall_discord_webhook | synthetic_pg_password#' "$HUNT_INIT"
     launch file_static_run oncall_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file oncall_pg_password pg_service_password$|make_copy_file oncall_pg_password pg_password|' "$HUNT_INIT"
     launch file_static_run hunt_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly HUNT_UID=65521$|readonly HUNT_UID=65524|' "$HUNT_INIT"
     launch file_static_run hunt_state_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0700 "$OUT_DIR\/hunt-state"/d' "$HUNT_STATE"
@@ -1030,6 +1064,17 @@ file_static_runs() {
     launch config_static_run hunt_foreign_pg_secret hunt-pg.yaml 's|/run/secrets/hunt_pg_password|/run/secrets/pg_service_password|' "$HUNT_SETTINGS"
     launch config_static_run oncall_statement_timeout_raised oncall-pg.yaml 's|^statement_timeout_secs: 10|statement_timeout_secs: 30|' "$ONCALL_GRACE"
     launch config_static_run oncall_foreign_secret oncall-pg.yaml 's|/run/secrets/oncall_pg_password|/run/secrets/hunt_pg_password|' "$HUNT_SETTINGS"
+    launch config_static_run oncall_notify_enabled_shipped oncall.yaml 's|^  enabled: false$|  enabled: true|' "$ONCALL_SHIPS_DISABLED"
+    launch config_static_run oncall_notify_target_widened oncall-channels/discord.yaml 's|^target: https://discord.com/api/webhooks$|target: https://discord.com|' "$ONCALL_CHANNEL"
+    launch config_static_run oncall_notify_other_host oncall-channels/discord.yaml 's|^target: https://discord.com/api/webhooks$|target: https://discord.example/api/webhooks|' "$ONCALL_CHANNEL"
+    launch config_static_run oncall_channel_token_inline oncall-channels/discord.yaml '$a token: 1234/abcd' "$ONCALL_CHANNEL"
+    launch config_static_run oncall_channel_secret_in_target oncall-channels/discord.yaml 's|^target: https://discord.com/api/webhooks$|target: https://discord.com/api/webhooks/12345678/abcdefghijklmnopqrstuvwxyz|' "$ONCALL_CHANNEL"
+    launch config_static_run oncall_webhook_file_in_config oncall-channels/discord.yaml 's|^secret_file: discord$|secret_file: /etc/ostyr/oncall-channels/webhook|' "$ONCALL_CHANNEL"
+    launch config_static_run oncall_notify_raised_age_kept oncall.yaml 's|^  max_per_round: 5$|  max_per_round: 50|' "$HB_PINNED"
+    launch config_static_run oncall_secret_dir_moved oncall.yaml 's|^      default: /run/secrets/oncall-channels$|      default: /etc/ostyr/oncall-channels|' "$HUNT_SETTINGS"
+    launch config_static_run oncall_notify_channel_added oncall.yaml 's|^  channels: \[discord.yaml\]$|  channels: [discord.yaml, other.yaml]|' "$HUNT_SETTINGS"
+    launch enabled_without_secret_run oncall_enabled_without_secret "$ONCALL_NEEDS_SECRET"
+    launch webhook_in_config_run oncall_webhook_in_config "$ONCALL_OUTSIDE_CONFIG"
     launch config_static_run oncall_tenant_moved oncall.yaml 's|tenants: \[default\]|tenants: [other]|' "$HUNT_SETTINGS"
     launch config_static_run oncall_severity_changed oncall.yaml 's|^    critical: page-now$|    critical: info|' "$HUNT_SETTINGS"
     launch config_static_run oncall_heartbeat_added oncall.yaml '$a heartbeat_file: /var/lib/ostyr-oncall/beat' "$HUNT_SETTINGS"

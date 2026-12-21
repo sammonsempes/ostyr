@@ -54,7 +54,8 @@ ATTACK_SECRETS = "    secrets: [pg_ca, attack_paths_pg_password]\n"
 ATTACK_VOLUME = "      - attackpathsstate:/var/lib/ostyr-attack-paths\n"
 HUNT_SECRETS = "    secrets: [pg_ca, hunt_pg_password, hunt_clickhouse_password]\n"
 HUNT_VOLUME = "      - huntstate:/var/lib/ostyr-hunt\n"
-ONCALL_SECRETS = "    secrets: [pg_ca, oncall_pg_password]\n"
+ONCALL_SECRETS = "      - oncall_pg_password\n      - source: oncall_discord_webhook\n        target: /run/secrets/oncall-channels/discord\n"
+ONCALL_WEBHOOK_DEFINITION = "  oncall_discord_webhook:\n    file: ./secrets/oncall_discord_webhook\n"
 ONCALL_VOLUME = "      - oncallstate:/var/lib/ostyr-oncall\n"
 RELAY_NETWORKS = "      relay_edge:\n        ipv4_address: 172.29.65.10\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
@@ -321,8 +322,15 @@ MUTANTS = {
     "hunt_chschema_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  hunt:\n", "      chschema:\n        condition: service_completed_successfully\n", ""
     ),
-    "oncall_key_secret": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS.replace("]", ", api_tls_key]")),
-    "oncall_secret_other": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS.replace("]", ", hunt_pg_password]")),
+    "oncall_key_secret": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS + "      - api_tls_key\n"),
+    "oncall_secret_other": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS + "      - hunt_pg_password\n"),
+    "oncall_webhook_dropped": lambda text: replace_once(text, ONCALL_SECRETS, "      - oncall_pg_password\n"),
+    "oncall_webhook_target_moved": lambda text: replace_once(text, "target: /run/secrets/oncall-channels/discord", "target: /run/secrets/discord"),
+    "oncall_webhook_under_config": lambda text: replace_once(text, ONCALL_WEBHOOK_DEFINITION, "  oncall_discord_webhook:\n    file: ./config/oncall_discord_webhook\n"),
+    "oncall_webhook_bind_writable": lambda text: replace_once(
+        text, ONCALL_VOLUME, ONCALL_VOLUME + "      - ./secrets/oncall_discord_webhook:/run/secrets/oncall-channels/discord\n"
+    ),
+    "oncall_webhook_to_hunt": lambda text: replace_once(text, HUNT_SECRETS, HUNT_SECRETS.replace("]", ", oncall_discord_webhook]")),
     "oncall_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65520:65520\n", "    user: 65520:65520\n"),
     "oncall_root": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 0:0\n"),
     "oncall_user_dropped": lambda text: replace_once(text, "    user: 65520:65520\n", ""),
@@ -522,8 +530,8 @@ HEARTBEAT_SERVICES = {
     "grc": (65523, 845, 11695),
     "attackpaths": (65522, 150, 10945),
     "hunt": (65521, 5165, 162165),
-    "oncall": (65520, 2875, 43390),
-    "metricalerts": (65527, 395, 263950),
+    "oncall": (65520, 3135, 46995),
+    "metricalerts": (65527, 545, 264100),
     "synthetic": (61181, 1100, 43390),
     "statuspage": (61180, 600, 600),
     "sla": (61179, 5130, 4965),
