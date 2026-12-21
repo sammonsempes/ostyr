@@ -574,11 +574,12 @@ pub struct SuricataCounts {
 }
 
 
-/// The followed file kept between rounds, with the path it was opened from.
+/// The followed file kept between rounds, with the path it was opened from and the position its cursor file holds.
 #[derive(Clone, Debug)]
 pub struct SuricataHeld {
     pub path: PathBuf,
     pub follower: ndr::model::Follower,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -601,6 +602,7 @@ pub struct SuricataEnv {
     pub line_limit: usize,
     pub spawn: SpawnFn,
     pub host: Option<String>,
+    pub store: crate::types::StoreCursorFn,
 }
 
 

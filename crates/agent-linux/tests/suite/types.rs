@@ -50,3 +50,9 @@ pub type GatedUpdate = (
 
 
 pub type Behaviour = fn(&str, u64, &std::path::Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError>;
+
+
+pub type CursorPreparation = (
+    fn(&crate::suricata::Rig) -> std::io::Result<()>,
+    fn(&agent_linux::model::SuricataCounts) -> u64,
+);
