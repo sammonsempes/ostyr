@@ -1720,6 +1720,7 @@ fn the_record_id_is_the_alert_store_id_and_matches_the_t163_vector() -> TestResu
             first_ms: 0,
             last_ms: 1,
             event_ids: vec!["e2".to_owned(), "e1".to_owned()],
+            dedupe: None,
         },
     );
     assert_eq!(record.id, vector);
