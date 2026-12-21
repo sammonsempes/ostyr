@@ -30,8 +30,14 @@ readonly OUT_RE='^/[A-Za-z0-9._/-]+$'
 readonly MAX_OCTET=255
 readonly BUNDLE_FILES=(agent.crt agent.key platform-ca.pem enrol.yaml command-keys.yaml)
 readonly KEYS_NAME=command-keys.yaml
-readonly MAX_KEYS_BYTES=512
-readonly KEYS_LINE_COUNT=7
+readonly MAX_KEYS_BYTES=1024
+readonly KEY_IDS=(routine-1 update-1 policy-1)
+readonly KEY_CLASSES=(routine sensitive sensitive)
+readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')
+readonly KEY_COUNT=3
+readonly KEY_LINES=6
+readonly KEYS_LINE_COUNT=19
+readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_RE='^    public_key: [0-9a-f]{64}$'
 readonly KEYS_NOT_BEFORE_RE='^    not_before: ([1-9][0-9]{0,18})$'
@@ -116,23 +122,30 @@ number_is_below() {
 }
 
 check_keys_text() {
-    local text="$1" lf_only not_before not_after i
-    local -a lines fixed=('keys:' '  - id: routine-1' '    class: routine')
+    local text="$1" lf_only not_before not_after j base
+    local -a lines public_keys=()
     [ "${#text}" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes: rerun init.sh"
     [ -z "$(printf '%s' "$text" | tr -d "$KEYS_ALLOWED_BYTES")" ] || fail "$KEYS_NAME holds a byte outside the allowed set: rerun init.sh"
     lf_only="${text//[!$'\n']/}"
+    [ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh to upgrade it to three keys, then reissue"
     [ "${#lf_only}" -eq "$KEYS_LINE_COUNT" ] && [ "${text%$'\n'}" != "$text" ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines: rerun init.sh"
     mapfile -t lines < <(printf '%s' "$text")
-    for i in 0 1 2; do
-        [ "${lines[i]}" = "${fixed[i]}" ] || fail "$KEYS_NAME line $((i + 1)) is not '${fixed[i]}': rerun init.sh"
+    [ "${lines[0]}" = 'keys:' ] || fail "$KEYS_NAME line 1 is not 'keys:': rerun init.sh"
+    for ((j = 0; j < KEY_COUNT; j++)); do
+        base=$((1 + j * KEY_LINES))
+        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$KEYS_NAME line $((base + 1)) is not the id ${KEY_IDS[j]}: rerun init.sh"
+        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$KEYS_NAME line $((base + 2)) is not the class ${KEY_CLASSES[j]}: rerun init.sh"
+        [[ ${lines[base + 2]} =~ $KEYS_PUBLIC_KEY_RE ]] || fail "$KEYS_NAME line $((base + 3)) is not a 64 hex digit public_key: rerun init.sh"
+        public_keys[j]="${lines[base + 2]}"
+        [[ ${lines[base + 3]} =~ $KEYS_NOT_BEFORE_RE ]] || fail "$KEYS_NAME line $((base + 4)) is not a not_before: rerun init.sh"
+        not_before="${BASH_REMATCH[1]}"
+        [[ ${lines[base + 4]} =~ $KEYS_NOT_AFTER_RE ]] || fail "$KEYS_NAME line $((base + 5)) is not a not_after: rerun init.sh"
+        not_after="${BASH_REMATCH[1]}"
+        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$KEYS_NAME line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}: rerun init.sh"
+        number_is_below "$not_before" "$not_after" || fail "$KEYS_NAME not_before is not before not_after for ${KEY_IDS[j]}: rerun init.sh"
     done
-    [[ ${lines[3]} =~ $KEYS_PUBLIC_KEY_RE ]] || fail "$KEYS_NAME line 4 is not a 64 hex digit public_key: rerun init.sh"
-    [[ ${lines[4]} =~ $KEYS_NOT_BEFORE_RE ]] || fail "$KEYS_NAME line 5 is not a not_before: rerun init.sh"
-    not_before="${BASH_REMATCH[1]}"
-    [[ ${lines[5]} =~ $KEYS_NOT_AFTER_RE ]] || fail "$KEYS_NAME line 6 is not a not_after: rerun init.sh"
-    not_after="${BASH_REMATCH[1]}"
-    [ "${lines[6]}" = '    actions: [ping, collect_status]' ] || fail "$KEYS_NAME line 7 is not the scope [ping, collect_status]: rerun init.sh"
-    number_is_below "$not_before" "$not_after" || fail "$KEYS_NAME not_before is not before not_after: rerun init.sh"
+    [ "${public_keys[0]}" != "${public_keys[1]}" ] && [ "${public_keys[0]}" != "${public_keys[2]}" ] && [ "${public_keys[1]}" != "${public_keys[2]}" ] ||
+        fail "$KEYS_NAME names one public key twice: rerun init.sh"
 }
 
 [ -d "$SECRETS_DIR" ] && [ ! -L "$SECRETS_DIR" ] && [ "$(stat -c %u:%a "$SECRETS_DIR")" = 0:700 ] || fail "$SECRETS_DIR must be a root-owned directory, mode 0700"

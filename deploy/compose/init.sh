@@ -39,6 +39,14 @@ readonly ROUTINE_KEYS_NAME=command-keys.yaml
 readonly ROUTINE_KEY_ID=routine-1
 readonly ROUTINE_ACTIONS='[ping, collect_status]'
 readonly ROUTINE_SEED_SIZE=65
+readonly COMMAND_KEY_IDS=(routine-1 update-1 policy-1)
+readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)
+readonly COMMAND_KEY_ACTIONS=("$ROUTINE_ACTIONS" '[update]' '[change_policy]')
+readonly COMMAND_SEED_NAMES=("$ROUTINE_SEED_NAME" command_update_seed command_policy_seed)
+readonly COMMAND_KEY_COUNT=3
+readonly COMMAND_KEY_LINES=19
+readonly LEGACY_KEY_LINES=7
+readonly COMMAND_KEY_LINE_COUNT=6
 readonly OPENSSL_BINARY=/usr/bin/openssl
 readonly ED25519_PKCS8_PREFIX=302e020100300506032b657004220420
 readonly PUBLIC_KEY_BYTES=32
@@ -86,7 +94,7 @@ readonly NATS_CLAIM_SUBJECT='desktop.claim.*.*'
 readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -209,7 +217,7 @@ is_present() {
 
 expected_owner() {
     case "$1" in
-    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password | command_routine_seed) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    api_tls.key | pg_service_password | store.key | enrol_store.key | nats_platform_password | command_update_seed | command_policy_seed | command_routine_seed) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
@@ -239,7 +247,7 @@ expected_mode() {
     case "$1" in
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
-    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_routine_seed) printf '400' ;;
+    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -265,8 +273,8 @@ check_present() {
 }
 
 declare -A secret_text=()
-routine_seed=
-routine_expiry=
+declare -a command_seeds=() command_seed_temporaries=() command_not_before=() command_not_after=()
+command_keys_upgraded=0
 
 check_base64_text() {
     local name="$1" content
@@ -629,65 +637,180 @@ render_routine_keys() {
         "$ROUTINE_KEY_ID" "$1" "$2" "$3" "$ROUTINE_ACTIONS"
 }
 
-check_routine_seed() {
-    local content
-    check_present "$ROUTINE_SEED_NAME" "$ROUTINE_SEED_SIZE"
-    content="$(cat "$SECRETS_DIR/$ROUTINE_SEED_NAME"; printf x)"
-    content="${content%x}"
-    if [[ ! "$content" =~ $ROUTINE_SEED_PATTERN ]]; then
-        printf 'error: %s is not the 64 lowercase hex characters and one newline init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$ROUTINE_SEED_NAME" >&2
-        exit 1
-    fi
-    routine_seed="${content%$'\n'}"
+render_command_keys() {
+    local j
+    local -a derived_keys=()
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        derived_keys[j]="$(derive_public_key "${command_seeds[j]}")"
+    done
+    printf 'keys:\n'
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        printf '  - id: %s\n    class: %s\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
+            "${COMMAND_KEY_IDS[j]}" "${COMMAND_KEY_CLASSES[j]}" "${derived_keys[j]}" "${command_not_before[j]}" "${command_not_after[j]}" "${COMMAND_KEY_ACTIONS[j]}"
+    done
 }
 
-check_routine_keys() {
-    local content expected not_before not_after derived_key
-    check_present "$ROUTINE_KEYS_NAME"
-    content="$(cat "$SECRETS_DIR/$ROUTINE_KEYS_NAME"; printf x)"
+check_command_seed() {
+    local index="$1" name content
+    name="${COMMAND_SEED_NAMES[index]}"
+    check_present "$name" "$ROUTINE_SEED_SIZE"
+    content="$(cat "$SECRETS_DIR/$name"; printf x)"
     content="${content%x}"
+    if [[ ! "$content" =~ $ROUTINE_SEED_PATTERN ]]; then
+        printf 'error: %s is not the 64 lowercase hex characters and one newline init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$name" >&2
+        exit 1
+    fi
+    command_seeds[index]="${content%$'\n'}"
+}
+
+check_distinct_seeds() {
+    local i j
+    for ((i = 0; i < COMMAND_KEY_COUNT; i++)); do
+        for ((j = i + 1; j < COMMAND_KEY_COUNT; j++)); do
+            if [[ "${command_seeds[i]}" == "${command_seeds[j]}" ]]; then
+                printf 'error: %s and %s hold the same seed, remove the one init.sh made last and rerun\n' "${COMMAND_SEED_NAMES[i]}" "${COMMAND_SEED_NAMES[j]}" >&2
+                exit 1
+            fi
+        done
+    done
+}
+
+check_legacy_keys() {
+    local content="$1" not_before not_after expected
     if [[ ! "$content" =~ $ROUTINE_KEYS_PATTERN ]]; then
         printf 'error: %s is not the keys file init.sh writes, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
         exit 1
     fi
     not_before="${BASH_REMATCH[1]}"
     not_after="${BASH_REMATCH[2]}"
-    derived_key="$(derive_public_key "$routine_seed")"
-    expected="$(render_routine_keys "$derived_key" "$not_before" "$not_after"; printf x)"
+    expected="$(render_routine_keys "$(derive_public_key "${command_seeds[0]}")" "$not_before" "$not_after"; printf x)"
     if [[ "${content}x" != "$expected" || "$not_after" -ne $((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
         printf 'error: %s is not the keys file init.sh writes for the seed, remove it and the seed and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
         exit 1
     fi
-    routine_expiry="$not_after"
+    command_not_before[0]="$not_before"
+    command_not_after[0]="$not_after"
 }
 
-make_routine_pair() {
-    local seed_file="$SECRETS_DIR/$ROUTINE_SEED_NAME" keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" seed_temporary keys_temporary not_before derived_key
-    if is_present "$seed_file" && is_present "$keys_file"; then
-        check_routine_seed
-        check_routine_keys
-    elif is_present "$seed_file" || is_present "$keys_file"; then
-        printf 'error: only one of %s and %s exists: remove both and rerun, then every enrolled agent refuses orders until its bundle is reissued\n' \
-            "$seed_file" "$keys_file" >&2
+check_three_keys() {
+    local content="$1" j base expected
+    local -a lines
+    mapfile -t lines < <(printf '%s' "$content")
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        base=$((1 + j * COMMAND_KEY_LINE_COUNT))
+        if [[ ! "${lines[base + 3]:-}" =~ ^'    not_before: '($ROUTINE_TIME_PATTERN)$ ]]; then
+            printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
+            exit 1
+        fi
+        command_not_before[j]="${BASH_REMATCH[1]}"
+        if [[ ! "${lines[base + 4]:-}" =~ ^'    not_after: '($ROUTINE_TIME_PATTERN)$ ]]; then
+            printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
+            exit 1
+        fi
+        command_not_after[j]="${BASH_REMATCH[1]}"
+    done
+    expected="$(render_command_keys; printf x)"
+    if [[ "${content}x" != "$expected" ]]; then
+        printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
         exit 1
+    fi
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        if [[ "${command_not_after[j]}" -ne $((command_not_before[j] + ROUTINE_KEY_DAYS * SECONDS_PER_DAY)) ]]; then
+            printf 'error: %s is not the keys file init.sh writes for the three seeds: key %s has a window that is not %s days, remove it and the seeds and rerun\n' "$SECRETS_DIR/$ROUTINE_KEYS_NAME" \
+                "${COMMAND_KEY_IDS[j]}" "$ROUTINE_KEY_DAYS" >&2
+            exit 1
+        fi
+    done
+}
+
+make_command_seed_temporary() {
+    local index="$1" name temporary
+    name="${COMMAND_SEED_NAMES[index]}"
+    temporary="$(mktemp "$scratch/$name.XXXXXX")"
+    "$OPENSSL_BINARY" rand -hex "$KEY_BYTES" >"$temporary"
+    chown -h "$(expected_owner "$name")" "$temporary"
+    chmod "$(expected_mode "$name")" "$temporary"
+    command_seed_temporaries[index]="$temporary"
+    command_seeds[index]="$(head -c "$((ROUTINE_SEED_SIZE - 1))" "$temporary")"
+}
+
+check_command_keys_state() {
+    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" content lf_only j missing=0
+    local -a seed_present=()
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        seed_present[j]=0
+        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then seed_present[j]=1; fi
+    done
+    check_present "$ROUTINE_KEYS_NAME"
+    check_command_seed 0
+    for ((j = 1; j < COMMAND_KEY_COUNT; j++)); do
+        if [[ "${seed_present[j]}" -eq 1 ]]; then check_command_seed "$j"; else missing=1; fi
+    done
+    content="$(cat "$keys_file"; printf x)"
+    content="${content%x}"
+    lf_only="${content//[!$'\n']/}"
+    if [[ "${#lf_only}" -eq "$LEGACY_KEY_LINES" ]]; then
+        check_legacy_keys "$content"
+        command_keys_upgraded=1
+    elif [[ "${#lf_only}" -eq "$COMMAND_KEY_LINES" && "$missing" -eq 1 ]]; then
+        printf 'error: %s holds three keys but %s or %s is missing, remove the keys file and rerun (a missing seed is never redrawn)\n' "$keys_file" \
+            "${COMMAND_SEED_NAMES[1]}" "${COMMAND_SEED_NAMES[2]}" >&2
+        exit 1
+    elif [[ "${#lf_only}" -eq "$COMMAND_KEY_LINES" ]]; then
+        check_three_keys "$content"
     else
-        seed_temporary="$(mktemp "$scratch/$ROUTINE_SEED_NAME.XXXXXX")"
+        printf 'error: %s is not the keys file init.sh writes for the three seeds, remove it and the seeds and rerun\n' "$keys_file" >&2
+        exit 1
+    fi
+}
+
+make_command_keys() {
+    local keys_file="$SECRETS_DIR/$ROUTINE_KEYS_NAME" keys_temporary not_before j any_seed=0
+    local -a seed_missing=()
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        if is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; then any_seed=1; fi
+    done
+    if is_present "$keys_file" && is_present "$SECRETS_DIR/${COMMAND_SEED_NAMES[0]}"; then
+        check_command_keys_state
+    elif is_present "$keys_file" || [[ "$any_seed" -eq 1 ]]; then
+        printf 'error: only one of %s and %s exists: remove both and rerun, then every enrolled agent refuses orders until its bundle is reissued\n' \
+            "$SECRETS_DIR/${COMMAND_SEED_NAMES[0]}" "$keys_file" >&2
+        exit 1
+    fi
+    not_before="$(date +%s)"
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        seed_missing[j]=0
+        if [[ -z "${command_seeds[j]:-}" ]]; then
+            seed_missing[j]=1
+            make_command_seed_temporary "$j"
+        fi
+        if [[ "${seed_missing[j]}" -eq 1 || ! -v 'command_not_before[j]' ]]; then
+            command_not_before[j]="$not_before"
+            command_not_after[j]="$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))"
+        fi
+    done
+    check_distinct_seeds
+    if [[ "$command_keys_upgraded" -eq 1 || "${seed_missing[0]}" -eq 1 ]]; then
         keys_temporary="$(mktemp "$scratch/$ROUTINE_KEYS_NAME.XXXXXX")"
-        "$OPENSSL_BINARY" rand -hex "$KEY_BYTES" >"$seed_temporary"
-        chown -h "$(expected_owner "$ROUTINE_SEED_NAME")" "$seed_temporary"
-        chmod "$(expected_mode "$ROUTINE_SEED_NAME")" "$seed_temporary"
-        not_before="$(date +%s)"
-        routine_seed="$(head -c "$((ROUTINE_SEED_SIZE - 1))" "$seed_temporary")"
-        derived_key="$(derive_public_key "$routine_seed")"
-        render_routine_keys "$derived_key" "$not_before" "$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))" >"$keys_temporary"
+        render_command_keys >"$keys_temporary"
         chown -h "$(expected_owner "$ROUTINE_KEYS_NAME")" "$keys_temporary"
         chmod "$(expected_mode "$ROUTINE_KEYS_NAME")" "$keys_temporary"
-        ln "$seed_temporary" "$seed_file"
-        ln "$keys_temporary" "$keys_file"
-        routine_expiry="$((not_before + ROUTINE_KEY_DAYS * SECONDS_PER_DAY))"
+        for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+            if [[ "${seed_missing[j]}" -eq 1 ]]; then ln "${command_seed_temporaries[j]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[j]}"; fi
+        done
+        if [[ "$command_keys_upgraded" -eq 1 ]]; then
+            mv -fT "$keys_temporary" "$keys_file"
+        else
+            ln "$keys_temporary" "$keys_file"
+        fi
     fi
-    printf 'routine command key %s expires on %s: after that the platform refuses to issue orders and to start\n' "$ROUTINE_KEY_ID" \
-        "$(date -u -d "@$routine_expiry" +%Y-%m-%d)"
+    for ((j = 0; j < COMMAND_KEY_COUNT; j++)); do
+        printf 'command key %s expires on %s: after that the platform refuses to issue orders and to start\n' "${COMMAND_KEY_IDS[j]}" \
+            "$(date -u -d "@${command_not_after[j]}" +%Y-%m-%d)"
+    done
+    if [[ "$command_keys_upgraded" -eq 1 ]]; then
+        printf 'command keys upgraded to three keys: run docker compose up -d --force-recreate platform (a plain up -d keeps the old file bind mount), then reissue every agent bundle\n'
+    fi
 }
 
 make_masterkey() {
@@ -1114,7 +1237,7 @@ make_random_file nats_metrics_password base64
 make_random_file nats_detection_password base64
 make_random_file nats_platform_password base64
 make_nats_conf
-make_routine_pair
+make_command_keys
 for clickhouse_user in "${CLICKHOUSE_USERS[@]}"; do
     make_random_file "clickhouse_${clickhouse_user}_password" base64
 done

@@ -5,3 +5,15 @@ keys:
     not_before: NOT_BEFORE
     not_after: NOT_AFTER
     actions: [ping, collect_status]
+  - id: update-1
+    class: sensitive
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [update]
+  - id: policy-1
+    class: sensitive
+    public_key: PUBLIC_KEY
+    not_before: NOT_BEFORE
+    not_after: NOT_AFTER
+    actions: [change_policy]

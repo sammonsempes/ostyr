@@ -9,9 +9,9 @@ RUN echo "5c1160c656454c03a1c61152de5e8313af76bacb009c37d8e72203c1da6b660a  /tmp
 RUN cscli collections install crowdsecurity/appsec-generic-rules crowdsecurity/appsec-crs-inband crowdsecurity/appsec-virtual-patching crowdsecurity/base-http-scenarios crowdsecurity/http-cve crowdsecurity/http-dos crowdsecurity/http-extended-context crowdsecurity/caddy
 RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-baseline.raw
 RUN { find /var/lib/crowdsec/data -type f -print0; find /etc/crowdsec/hub -type f ! -name .index.json ! -name '*.yaml' ! -name '*.yml' -print0; } | sort -z | xargs -0 sha256sum | diff -u /tmp/data-files.sha256 - && rm /tmp/data-files.sha256 && chmod -R u=rwX,go=rX /etc/crowdsec/hub /var/lib/crowdsec/data
-COPY --chown=0:0 config/appsec.yaml config/caddy.yaml /etc/crowdsec/acquis.d/
+COPY --chown=0:0 config/appsec.yaml config/caddy.yaml config/caddy-own.yaml /etc/crowdsec/acquis.d/
 COPY --chown=0:0 config/non-syslog.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml
-RUN chmod 0644 /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml
-RUN groupadd --gid 61182 crowdsec && useradd --system --uid 61182 --gid 61182 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin crowdsec && install -d -m 0700 -o 61182 -g 61182 /var/lib/ostyr-crowdsec-state/db && install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer && chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer
+RUN chmod 0644 /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/acquis.d/caddy-own.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml
+RUN groupadd --gid 61182 crowdsec && useradd --system --uid 61182 --gid 61182 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin crowdsec && install -d -m 0700 -o 61182 -g 61182 /var/lib/ostyr-crowdsec-state/db && install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer && chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer && install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer-own && chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer-own
 USER 61182:61182
 CMD ["/usr/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]

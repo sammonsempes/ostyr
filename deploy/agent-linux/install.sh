@@ -93,8 +93,14 @@ readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml, plus a
 readonly BUNDLE_REQUIRED='agent.crt agent.key platform-ca.pem enrol.yaml'
 readonly KEYS_NAME=command-keys.yaml
 readonly KEYS_MARKER_NAME=command-keys.issued
-readonly MAX_KEYS_BYTES=512
-readonly KEYS_LINE_COUNT=7
+readonly MAX_KEYS_BYTES=1024
+readonly KEY_IDS=(routine-1 update-1 policy-1)
+readonly KEY_CLASSES=(routine sensitive sensitive)
+readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')
+readonly KEY_COUNT=3
+readonly KEY_LINES=6
+readonly KEYS_LINE_COUNT=19
+readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
 readonly MARKER_RE='^[0-9a-f]{64}$'
@@ -223,23 +229,30 @@ number_is_below() {
 
 check_bundle_keys() {
     local file="$1"
-    local i
-    local -a lines
-    local -a fixed=('keys:' '  - id: routine-1' '    class: routine')
+    local j base lines_in_file
+    local -a lines public_keys=()
     [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes"
     [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$KEYS_NAME holds a byte outside the allowed set"
-    [ "$(wc -l <"$file")" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
+    lines_in_file="$(wc -l <"$file")"
+    [ "$lines_in_file" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh on the compose host and reissue the bundle"
+    [ "$lines_in_file" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
     mapfile -t lines <"$file"
-    for i in 0 1 2; do
-        [ "${lines[i]}" = "${fixed[i]}" ] || fail "$KEYS_NAME line $((i + 1)) is not '${fixed[i]}'"
+    [ "${lines[0]}" = 'keys:' ] || fail "$KEYS_NAME line 1 is not 'keys:'"
+    for ((j = 0; j < KEY_COUNT; j++)); do
+        base=$((1 + j * KEY_LINES))
+        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$KEYS_NAME line $((base + 1)) is not the id ${KEY_IDS[j]}"
+        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$KEYS_NAME line $((base + 2)) is not the class ${KEY_CLASSES[j]}"
+        [[ ${lines[base + 2]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$KEYS_NAME line $((base + 3)) is not a 64 hex digit public_key"
+        public_keys[j]="${lines[base + 2]}"
+        [[ ${lines[base + 3]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 4)) is not a not_before"
+        KEYS_NOT_BEFORE="${BASH_REMATCH[1]}"
+        [[ ${lines[base + 4]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 5)) is not a not_after"
+        KEYS_NOT_AFTER="${BASH_REMATCH[1]}"
+        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$KEYS_NAME line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}"
+        number_is_below "$KEYS_NOT_BEFORE" "$KEYS_NOT_AFTER" || fail "$KEYS_NAME not_before is not before not_after for ${KEY_IDS[j]}"
     done
-    [[ ${lines[3]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$KEYS_NAME line 4 is not a 64 hex digit public_key"
-    [[ ${lines[4]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line 5 is not a not_before"
-    KEYS_NOT_BEFORE="${BASH_REMATCH[1]}"
-    [[ ${lines[5]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line 6 is not a not_after"
-    KEYS_NOT_AFTER="${BASH_REMATCH[1]}"
-    [ "${lines[6]}" = '    actions: [ping, collect_status]' ] || fail "$KEYS_NAME line 7 is not the scope [ping, collect_status]"
-    number_is_below "$KEYS_NOT_BEFORE" "$KEYS_NOT_AFTER" || fail "$KEYS_NAME not_before is not before not_after"
+    [ "${public_keys[0]}" != "${public_keys[1]}" ] && [ "${public_keys[0]}" != "${public_keys[2]}" ] && [ "${public_keys[1]}" != "${public_keys[2]}" ] ||
+        fail "$KEYS_NAME names one public key twice"
 }
 
 check_server() {
