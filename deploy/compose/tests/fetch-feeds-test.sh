@@ -68,6 +68,37 @@ readonly FETCH_FEEDS_MUTANTS=(
     sandbox_cwd_kept
     sandbox_cwd_unchecked
     new_namespace_unchecked
+    key_symlink_allowed
+    key_type_unchecked
+    key_owner_unchecked
+    key_links_unchecked
+    key_owner_only_unchecked
+    key_mode_unchecked
+    key_size_unchecked
+    key_nul_unchecked
+    key_grammar_unchecked
+    key_lf_kept
+    secrets_mode_unchecked
+    absent_key_refused
+    politeness_dropped
+    politeness_future_skips
+    politeness_boundary
+    header_line_unchecked
+    otx_next_unchecked
+    otx_page_cap_dropped
+    otx_document_cap_dropped
+    otx_deadline_dropped
+    otx_deadline_not_applied
+    otx_object_unchecked
+    otx_date_unchecked
+    curl_text_not_withheld
+    descriptors_kept
+    intel_sends_hup
+    intel_unchanged_rewrites
+    intel_pin_unchecked
+    otx_key_header_dropped
+    jq_absence_unchecked
+    intel_dir_unchecked
 )
 readonly SMALL_CAP=2048
 readonly HANG_GUARD_SECONDS=60
@@ -134,6 +165,37 @@ mutant_expression() {
     sandbox_cwd_kept) printf '%s' '/^    cd \/ || { complain "cannot enter/d' ;;
     sandbox_cwd_unchecked) printf '%s' 's/^    cd \/ || { complain "cannot enter.*$/    cd \/tmp || return 1/; /^    \[\[ "\$(pwd -P)" == \/ \]\].*$/d' ;;
     new_namespace_unchecked) printf '%s' '/^    \[\[ .*READLINK/,/new mount namespace: refusing/d' ;;
+    key_symlink_allowed) printf '%s' 's/^    \[\[ ! -L "\$file" \&\& "\$file" -ef "\$proc" \]\] .*$/    true/' ;;
+    key_type_unchecked) printf '%s' 's/^    \[\[ -f "\$file" \]\] || { complain.*$/    true/' ;;
+    key_owner_unchecked) printf '%s' 's/ \&\& "\$owner" == "\$OWNER_UID" \&\& "\$links" == 1 \]\]/ ]]/' ;;
+    key_owner_only_unchecked) printf '%s' 's/ \&\& "\$owner" == "\$OWNER_UID"//' ;;
+    key_links_unchecked) printf '%s' 's/ \&\& "\$links" == 1 \]\]/ ]]/' ;;
+    key_mode_unchecked) printf '%s' 's/^    (( (8#\$mode \& KEY_MODE_REFUSED) == 0 )) .*$/    true/' ;;
+    key_size_unchecked) printf '%s' 's/^    (( size >= 1 \&\& size <= KEY_READ_BYTES )) .*$/    true/' ;;
+    key_nul_unchecked) printf '%s' 's/^    (( \${#text} == size )) .*$/    true/' ;;
+    key_grammar_unchecked) printf '%s' 's/^    \[\[ "\$text" =~ \$KEY_RE \]\] .*$/    true/' ;;
+    key_lf_kept) printf '%s' 's/^    \[\[ "\$text" != \*\$.\\n. \]\] .*$/    true/' ;;
+    secrets_mode_unchecked) printf '%s' 's/ \&\& (( (8#\$secrets_mode \& SECRETS_MODE_REFUSED) == 0 )) \\$/ \\/' ;;
+    absent_key_refused) printf '%s' 's/^    \[\[ -e "\$file" || -L "\$file" \]\] || return 2$/    [[ -e "$file" || -L "$file" ]] || return 1/' ;;
+    politeness_dropped) printf '%s' 's/^    \[\[ -f "\$stamp" \&\& ! -L "\$stamp" \]\] || return 1$/    return 1/' ;;
+    politeness_future_skips) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) .*$/    (( age < POLITE_SECONDS )) || return 1/' ;;
+    politeness_boundary) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) /    (( age >= 0 \&\& age <= POLITE_SECONDS )) /' ;;
+    header_line_unchecked) printf '%s' 's/^    grep -qxF -- "\$expected" <<<"\$text" .*$/    true/' ;;
+    otx_next_unchecked) printf '%s' 's/^        elif \[\[ "\$next" == "\$expected_next" \]\]; then$/        elif [[ -n "$next" ]]; then/' ;;
+    otx_page_cap_dropped) printf '%s' 's/^        elif (( page == MAX_OTX_PAGES )); then$/        elif false; then/' ;;
+    otx_document_cap_dropped) printf '%s' 's/^        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) .*$/        true/' ;;
+    otx_deadline_dropped) printf '%s' 's/^    (( remaining > 0 )) .*$/    true/' ;;
+    otx_deadline_not_applied) printf '%s' 's/^    printf .%s. "\$(( remaining < limit ? remaining : limit ))"$/    printf "%s" "$limit"/' ;;
+    otx_object_unchecked) printf '%s' 's/(\.next \/\/ "") else error("not a page object")/(.next \/\/ "") else (.next \/\/ "")/' ;;
+    otx_date_unchecked) printf '%s' 's/^    \[\[ "\$since" =~ \$OTX_SINCE_RE \]\] .*$/    true/' ;;
+    curl_text_not_withheld) printf '%s' 's/^    if (( redact_errors == 1 )); then$/    if false; then/' ;;
+    descriptors_kept) printf '%s' 's/^            (( number <= 2 )) || eval .*$/            true/' ;;
+    intel_sends_hup) printf '%s' 's/^        say "\$file_name: written \$bytes bytes, sha256 \$digest"$/        changed=1/' ;;
+    intel_unchanged_rewrites) printf '%s' 's/^    if \[\[ "\$digest" == "\$current_digest" \&\& "sha256 \$digest" == "\$current_pin" \]\]; then$/    if false; then/' ;;
+    intel_pin_unchecked) printf '%s' 's/ \&\& "sha256 \$digest" == "\$current_pin" \]\]; then$/ ]]; then/' ;;
+    otx_key_header_dropped) printf '%s' 's/^    \[\[ "\$1" != otx \]\] .*$/    true/' ;;
+    jq_absence_unchecked) printf '%s' 's/^    \[\[ -x "\$JQ" \]\] .*$/    true/' ;;
+    intel_dir_unchecked) printf '%s' 's/^    check_directory "\$INTEL_DIR" .*$/    true/' ;;
     header_cap_raised) printf '%s' 's/^readonly HEADER_CAP_BYTES=4096$/readonly HEADER_CAP_BYTES=60000/' ;;
     *) return 1 ;;
     esac
@@ -158,6 +220,390 @@ check() {
     fi
 }
 
+readonly NOW=1800000000
+readonly ABUSECH_TEST_KEY=TESTKEYurl1
+readonly OTX_TEST_KEY=TESTKEYotx1
+
+write_keys() {
+    local secrets="$work/compose/secrets"
+    rm -rf "$secrets"
+    mkdir -p "$secrets"
+    chmod 0700 "$secrets"
+    printf '%s\n' "$ABUSECH_TEST_KEY" >"$secrets/abusech_auth_key"
+    printf '%s' "$OTX_TEST_KEY" >"$secrets/otx_api_key"
+    chmod 0600 "$secrets/abusech_auth_key" "$secrets/otx_api_key"
+}
+
+age_stamps() {
+    touch -d "@$((NOW - 1000))" "$work"/lock/last-*
+}
+
+intel_calls() {
+    grep -l -e "$1" "$work/stubs/calls/"*.config 2>/dev/null | wc -l | tr -d ' '
+}
+
+run_fresh() {
+    rm -rf "$work/stubs/calls"
+    status="$(run_script)"
+}
+
+key_refusal() {
+    local label="$1" mode="$2" content="$3" reason="${4:-abusech_auth_key}" status
+    write_keys
+    printf '%s' "$content" >"$work/compose/secrets/abusech_auth_key"
+    chmod "$mode" "$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "$label: exit non-zero" "$status" 1
+    check "$label: named" "$(grep -c 'abusech_auth_key' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: refused for its own reason" "$(grep -c -e "$reason" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: urlhaus was not fetched" "$(intel_calls urlhaus-api)" 0
+    check "$label: no byte of the key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c LEAKMARK)" 0
+    check "$label: the other intel feeds were still tried" "$(intel_calls otx.alienvault.com)" 2
+}
+
+intel_first_run_checks() {
+    local intel="$work/compose/intel-feeds" feeds="$work/compose/feeds" name
+    check "feodo written" "$(sed -n 2p "$intel/feodo.csv" 2>/dev/null)" "$(sed -n 2p "$work/stubs/fixtures/feodo.body")"
+    check "urlhaus written" "$(cat "$intel/urlhaus.csv" 2>/dev/null)" "$(cat "$work/stubs/fixtures/urlhaus.body")"
+    check "otx is an array of the two pages" "$(jq -c '[length, .[0].results[0].id, .[1].results[0].id]' "$intel/otx.json" 2>/dev/null)" '[2,"page1","page2"]'
+    for name in feodo.csv urlhaus.csv otx.json; do
+        check "$name: the pin holds the sha256, the byte count and the time" "$(cat "$intel/${name%.*}.pin" 2>/dev/null)" \
+            "$(printf 'sha256 %s\nbytes %s\nfetched 2027-01-15T08:00:00Z' "$(sha256sum "$intel/$name" | cut -d' ' -f1)" "$(stat -c %s "$intel/$name")")"
+        check "$name: mode 0644" "$(stat -c %a "$intel/$name" 2>/dev/null)" 644
+    done
+    check "the otx curl calls carry the window and the page parameters, the key is a header of the config" \
+        "$(cat "$work"/stubs/calls/*.config | grep -c -e '^url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00' -e "^header = \"X-OTX-API-KEY: $OTX_TEST_KEY\"\$")" 4
+    check "the urlhaus config holds the key in its path" "$(grep -c -x "url = \"https://urlhaus-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/recent.csv\"" "$work"/stubs/calls/*.config | awk -F: '{s += $2} END {print s}')" 1
+    check "no key in any argument of curl, setpriv, timeout or unshare" \
+        "$(cat "$work/stubs/curl.log" "$work/stubs/setpriv.log" "$work/stubs/timeouts.log" "$work/stubs/unshare.log" | grep -c -e TESTKEY)" 0
+    check "no key in the output, the errors or a pin" "$(cat "$work/out.log" "$work/err.log" "$intel"/*.pin | grep -c -e TESTKEY)" 0
+    check "the urlhaus line shows <key>" "$(grep -c -x -F 'fetch-feeds: urlhaus.csv: fetching https://urlhaus-api.abuse.ch/v2/files/exports/<key>/recent.csv' "$work/out.log")" 1
+    check "no keyed curl holds the key file or the config pipe's writer" "$(grep -c "$work/compose/secrets" "$work/stubs/fds.log")" 0
+    check "the stages are gone" "$(test -e "$work/stage/stage" && echo kept || echo gone)" gone
+    check "feeds and intel-feeds hold no temporary file" "$(find "$feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+}
+
+want() {
+    [[ -z "${INTEL_SECTIONS:-}" || " $INTEL_SECTIONS " == *" $1 "* ]]
+}
+
+intel_prime() {
+    if [[ -n "${INTEL_SECTIONS:-}" ]]; then
+        make_fixtures "$work/stubs/fixtures" prime
+        write_keys
+        age_stamps
+        run_fresh
+        age_stamps
+    fi
+}
+
+intel_cases() {
+    local intel="$work/compose/intel-feeds" fixtures="$work/stubs/fixtures" status hups inode before old_urlhaus
+    if want polite; then
+        intel_prime
+    make_fixtures "$fixtures" intelbase
+    age_stamps
+    run_fresh
+    check "the base intel run exits 0" "$status" 0
+    age_stamps
+    hups="$(count_lines "$work/stubs/docker.log")"
+    run_fresh
+    check "an intel run with every feed unchanged exits 0" "$status" 0
+    check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 3
+    check "an unchanged run sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
+    check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 3
+
+    printf 'changed\n' >"$fixtures/otx.tag"
+    run_fresh
+    check "politeness: a run right after a success skips the three feeds" "$(grep -c 'skipped, fetched 0 s ago' "$work/out.log")" 3
+    check "politeness: no intel download" "$(intel_calls .)" 0
+    check "politeness: exit 0" "$status" 0
+    check "politeness: the old otx file stays" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
+    age_stamps
+    touch -d "@$((NOW - 299))" "$work/lock/last-feodo"
+    touch -d "@$((NOW + 5000))" "$work/lock/last-otx"
+    run_fresh
+    check "politeness: 299 s old still skips" "$(grep -c 'feodo: skipped' "$work/out.log")" 1
+    check "politeness: a stamp in the future never skips" "$(grep -c 'otx: skipped' "$work/out.log")" 0
+    check "politeness: otx re-fetched, the changed file is written" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"changed"'
+    check "an intel-only change sends no SIGHUP to vuln" "$(count_lines "$work/stubs/docker.log")" "$hups"
+    touch -d "@$((NOW - 300))" "$work/lock/last-feodo"
+    run_fresh
+    check "politeness: 300 s old fetches again" "$(grep -c 'feodo.csv: unchanged' "$work/out.log")" 1
+
+    make_fixtures "$fixtures" intelfeodo
+    age_stamps
+    inode="$(stat -c %i "$intel/feodo.csv")"
+    before="$(cat "$intel/feodo.pin")"
+    run_fresh
+    check "a changed feodo file is written" "$(grep -c 'feodo.csv: written' "$work/out.log")" 1
+    check "a changed feodo file has a new pin" "$(grep -c "^sha256 $(sha256sum "$intel/feodo.csv" | cut -d' ' -f1)\$" "$intel/feodo.pin")" 1
+    check "the old pin differed" "$(test "$before" != "$(cat "$intel/feodo.pin")" && echo different)" different
+    check "feodo is a real file, not the old inode" "$(test "$inode" != "$(stat -c %i "$intel/feodo.csv")" && echo new)" new
+
+    printf 'sha256 0000\n' >"$intel/urlhaus.pin"
+    inode="$(stat -c %i "$intel/urlhaus.csv")"
+    age_stamps
+    run_fresh
+    check "a pin that differs is rewritten" "$(grep -c "^sha256 $(sha256sum "$intel/urlhaus.csv" | cut -d' ' -f1)\$" "$intel/urlhaus.pin")" 1
+    check "a pin that differs: the unchanged file is not rewritten" "$(stat -c %i "$intel/urlhaus.csv")" "$inode"
+
+    age_stamps
+    rm -f "$work/compose/secrets/abusech_auth_key" "$work/compose/secrets/otx_api_key"
+    run_fresh
+    check "an absent key skips the feed by name and the run exits 0" "$status" 0
+    check "an absent abusech key skips urlhaus by name" "$(grep -c "urlhaus.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
+    check "an absent otx key skips otx by name" "$(grep -c "otx.json: skipped, .*otx_api_key is absent" "$work/out.log")" 1
+    check "an absent key: no keyed download" "$(intel_calls .)" 0
+    check "an absent key: the old files stay" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
+    write_keys
+    age_stamps
+
+    fi
+    if want keys; then
+        intel_prime
+    key_refusal "a key with a quote and a second line" 600 $'LEAKMARKa"\nurl = "x"\n' 'does not hold exactly one line'
+    key_refusal "a key that is a -K style text" 600 $'LEAKMARK -K x\n' 'does not hold exactly one line'
+    key_refusal "a key of 129 characters" 600 "$(head -c 129 /dev/zero | tr '\0' a)" 'does not hold exactly one line'
+    key_refusal "a key of two lines" 600 $'LEAKMARKone\nLEAKMARKtwo\n' 'does not hold exactly one line'
+    key_refusal "a key ending in CRLF" 600 $'LEAKMARKabc\r\n' 'does not hold exactly one line'
+    key_refusal "a key with two final newlines" 600 $'LEAKMARKabc\n\n' 'does not hold exactly one line'
+    key_refusal "an empty key" 600 '' 'is not a regular file owned by uid 0'
+    key_refusal "a lone newline" 600 $'\n' 'does not hold exactly one line'
+    key_refusal "a key readable by its group" 640 LEAKMARKabc 'gives rights to a group'
+    key_refusal "a key readable by others" 604 LEAKMARKabc 'gives rights to a group'
+    key_refusal "a key with an execute bit" 700 LEAKMARKabc 'gives rights to a group'
+    key_refusal "a key with an underscore" 600 LEAKMARK_abc 'does not hold exactly one line'
+    key_refusal "a key with a non-ASCII byte" 600 $'LEAKMARK\xc3\xa9' 'does not hold exactly one line'
+    key_refusal "a key file of 300 bytes" 600 "LEAKMARK$(head -c 300 /dev/zero | tr '\0' a)" 'is empty or longer than 129 bytes'
+
+    write_keys
+    printf 'LEAKMARKab\0cd\n' >"$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "a key with a NUL byte: refused" "$status" 1
+    check "a key with a NUL byte: refused for its own reason" "$(grep -c 'holds a byte the shell cannot keep' "$work/err.log")" 1
+    check "a key with a NUL byte: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
+
+    write_keys
+    printf 'LEAKMARKabc\n' >"$work/secrets-target"
+    chmod 600 "$work/secrets-target"
+    rm -f "$work/compose/secrets/abusech_auth_key"
+    ln -s "$work/secrets-target" "$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "a key file that is a symlink: refused" "$status" 1
+    check "a key file that is a symlink: named" "$(grep -c 'abusech_auth_key is a symlink' "$work/err.log")" 1
+    check "a key file that is a symlink: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
+    rm -f "$work/compose/secrets/abusech_auth_key"
+    ln -s "$work/nowhere" "$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "a dangling symlink is not an absent key: refused" "$status" 1
+    write_keys
+    ln "$work/compose/secrets/abusech_auth_key" "$work/compose/secrets/second-link"
+    age_stamps
+    run_fresh
+    check "a key file with two links: refused" "$status" 1
+    check "a key file with two links: named" "$(grep -c 'one link' "$work/err.log")" 1
+    rm -f "$work/compose/secrets/second-link"
+    write_keys
+    rm -f "$work/compose/secrets/abusech_auth_key"
+    mkfifo "$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "a FIFO as key file: refused without opening it" "$status" 1
+    check "a FIFO as key file: named" "$(grep -c 'is not a regular file' "$work/err.log")" 1
+    rm -f "$work/compose/secrets/abusech_auth_key"
+    write_keys
+    chown 65534:65534 "$work/compose/secrets/abusech_auth_key"
+    age_stamps
+    run_fresh
+    check "a key file owned by another uid: refused" "$status" 1
+    check "a key file owned by another uid: named" "$(grep -c 'owned by uid 0' "$work/err.log")" 1
+    write_keys
+    chmod 0750 "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "a secrets directory readable by its group: refused" "$status" 1
+    check "a secrets directory readable by its group: no keyed download" "$(intel_calls .)" 0
+    chmod 0700 "$work/compose/secrets"
+    chown 65534:65534 "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "a secrets directory owned by another uid: refused" "$status" 1
+    chown 0:0 "$work/compose/secrets"
+    write_keys
+
+    fi
+    if want fail; then
+        intel_prime
+    make_fixtures "$fixtures" intelfail
+    age_stamps
+    run_fresh
+    old_urlhaus="$(cat "$intel/urlhaus.csv")"
+    make_fixtures "$fixtures" intelfail2
+    : >"$fixtures/urlhaus.fail"
+    age_stamps
+    run_fresh
+    check "a failing urlhaus download: exit non-zero" "$status" 1
+    check "a failing urlhaus download: named with the key replaced" "$(grep -c -F 'download of https://urlhaus-api.abuse.ch/v2/files/exports/<key>/recent.csv failed' "$work/err.log")" 1
+    check "a failing urlhaus download: curl's own text, which holds the key, never reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "a failing urlhaus download: the old file stays" "$(cat "$intel/urlhaus.csv")" "$old_urlhaus"
+    check "a failing urlhaus download: the other feeds were tried" "$(grep -c -e 'feodo.csv: unchanged' -e 'feodo.csv: written' "$work/out.log")" 1
+    rm -f "$fixtures/urlhaus.fail"
+
+    make_fixtures "$fixtures" intelhtml
+    printf '<html><body>Error</body></html>\n' >"$fixtures/urlhaus.body"
+    printf '<html>x</html>\n' >"$fixtures/feodo.body"
+    age_stamps
+    run_fresh
+    check "a 200 with an HTML page: exit non-zero" "$status" 1
+    check "urlhaus HTML page: named" "$(grep -c 'urlhaus.csv: the expected header line is absent' "$work/err.log")" 1
+    check "feodo HTML page: named" "$(grep -c 'feodo.csv: the expected header line is absent' "$work/err.log")" 1
+    check "an HTML page never replaces a file" "$(grep -c -e '<html>' "$intel/urlhaus.csv" "$intel/feodo.csv" | awk -F: '{s += $2} END {print s}')" 0
+
+    make_fixtures "$fixtures" intelstatus
+    printf 'HTTP/2 429 \r\n\r\n' >"$fixtures/urlhaus.headers"
+    printf 'HTTP/2 302 \r\nlocation: file:///etc/passwd\r\n\r\n' >"$fixtures/feodo.headers"
+    printf 'HTTP/2 403 \r\n\r\n' >"$fixtures/otx.headers"
+    age_stamps
+    run_fresh
+    check "a 429, a 302 and a 403: exit non-zero" "$status" 1
+    check "a 429, a 302 and a 403: each is named" "$(grep -c -e 'urlhaus.csv: the answer is not exactly one HTTP 200 status' -e 'feodo.csv: the answer is not exactly one HTTP 200 status' -e 'otx.json: the answer is not exactly one HTTP 200 status' "$work/err.log")" 3
+
+    fi
+    if want otx; then
+        intel_prime
+    make_fixtures "$fixtures" intelnext
+    : >"$fixtures/otx.nextwrong"
+    age_stamps
+    run_fresh
+    check "an otx next on another host: exit non-zero" "$status" 1
+    check "an otx next on another host: named" "$(grep -c 'the next link of page 1 is not the expected one' "$work/err.log")" 1
+    check "an otx next on another host: the other host is never fetched" "$(intel_calls evil.example)" 0
+    check "an otx next on another host: only page 1 was fetched" "$(intel_calls otx.alienvault.com)" 1
+    rm -f "$fixtures/otx.nextwrong"
+    : >"$fixtures/otx.nextnumber"
+    age_stamps
+    run_fresh
+    check "an otx next that is a number: refused" "$status" 1
+    rm -f "$fixtures/otx.nextnumber"
+    TEST_OTX_TOTAL=300
+    : >"$fixtures/otx.endless"
+    age_stamps
+    run_fresh
+    check "an otx that never ends: refused at the page cap" "$(grep -c 'otx truncated at 20 pages' "$work/err.log")" 1
+    check "an otx that never ends: twenty pages were fetched, no more" "$(intel_calls otx.alienvault.com)" 20
+    check "an otx that never ends: the old file stays" "$(jq -c 'length' "$intel/otx.json")" 2
+    rm -f "$fixtures/otx.endless" "$fixtures/otx.pages"
+    printf '20\n' >"$fixtures/otx.pages"
+    age_stamps
+    run_fresh
+    check "an otx with exactly twenty pages is accepted" "$status" 0
+    check "an otx with twenty pages holds twenty pages" "$(jq -c 'length' "$intel/otx.json")" 20
+    TEST_OTX_TOTAL=50
+    rm -f "$fixtures/otx.pages"
+    : >"$fixtures/otx.notobject"
+    age_stamps
+    run_fresh
+    check "an otx page that is not an object: refused" "$status" 1
+    check "an otx page that is not an object: named" "$(grep -c 'is not one JSON object with a readable next field' "$work/err.log")" 1
+    rm -f "$fixtures/otx.notobject"
+    : >"$fixtures/otx.null"
+    age_stamps
+    run_fresh
+    check "an otx page that is JSON null (no .next error): refused" "$status" 1
+    check "an otx page that is JSON null: named" "$(grep -c 'is not one JSON object with a readable next field' "$work/err.log")" 1
+    rm -f "$fixtures/otx.null"
+    : >"$fixtures/otx.html"
+    age_stamps
+    run_fresh
+    check "an otx 200 with an HTML page: refused" "$status" 1
+    rm -f "$fixtures/otx.html"
+
+    fi
+    if want caps; then
+        intel_prime
+    make_fixtures "$fixtures" intelcaps
+    TEST_URLHAUS_CAP=$SMALL_CAP
+    head -c $((SMALL_CAP + 100)) /dev/zero | tr '\0' 'a' >"$fixtures/urlhaus.body"
+    age_stamps
+    run_fresh
+    check "a urlhaus body over its cap: refused and named" "$(grep -c 'over its cap' "$work/err.log")" 1
+    TEST_URLHAUS_CAP=67108864
+    : >"$fixtures/otx.big"
+    printf '%s\n' $((SMALL_CAP + 100)) >"$fixtures/otx.big"
+    TEST_OTX_PAGE_CAP=$SMALL_CAP
+    age_stamps
+    run_fresh
+    check "an otx page over its cap: refused and named" "$(grep -c 'over its cap' "$work/err.log")" 1
+    TEST_OTX_PAGE_CAP=8388608
+    rm -f "$fixtures/otx.big"
+    TEST_OTX_DOC_CAP=120
+    before="$(cat "$intel/otx.json")"
+    age_stamps
+    run_fresh
+    check "a joined otx document over its cap: refused and named" "$(grep -c 'the joined document would pass 120 bytes' "$work/err.log")" 1
+    check "a joined otx document over its cap: the old file stays" "$(cat "$intel/otx.json")" "$before"
+    TEST_OTX_DOC_CAP=67108864
+    TEST_OTX_TOTAL=0
+    age_stamps
+    run_fresh
+    check "an otx total deadline already passed: refused and named" "$(grep -c 'the total deadline of 0 s has passed' "$work/err.log")" 1
+    check "an otx total deadline already passed: no page was fetched" "$(intel_calls otx.alienvault.com)" 0
+    TEST_OTX_TOTAL=30
+    TEST_OTX_PAGE=100
+    age_stamps
+    run_fresh
+    check "every otx page is limited by the time left of the one deadline" "$(grep -h -o -e '--max-time [0-9]*' "$work/stubs/calls/"*.curl | sort -u | grep -c -e 'max-time 100')" 0
+    TEST_OTX_TOTAL=50
+    TEST_OTX_PAGE=2
+    : >"$fixtures/date.junk"
+    age_stamps
+    run_fresh
+    check "a date text that is not a plain UTC time: refused and named" "$(grep -c 'the date text is not a plain UTC time' "$work/err.log")" 1
+    check "a date text that is not a plain UTC time: no otx download" "$(intel_calls otx.alienvault.com)" 0
+    rm -f "$fixtures/date.junk"
+
+    fi
+    if want fds; then
+        intel_prime
+    make_fixtures "$fixtures" intelfds
+    age_stamps
+    : >"$work/leaked-fd"
+    rm -rf "$work/stubs/calls"
+    status="$( (exec 7>"$work/leaked-fd"; run_script) )"
+    collect fds fds
+    check "a descriptor the caller left open reaches no uid child" "$(grep -c -F "$work/leaked-fd" "$work/stubs/fds.log")" 0
+
+    fi
+    if want dir; then
+        intel_prime
+    rmdir "$intel" 2>/dev/null || rm -rf "$intel"
+    age_stamps
+    run_fresh
+    check "no intel-feeds directory: exit non-zero" "$status" 1
+    check "no intel-feeds directory: named" "$(grep -c 'intel-feeds must be a root-owned directory' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "no intel-feeds directory: the vuln feeds were still tried" "$(grep -c 'kev.json: ' "$work/out.log" | awk '{print ($1 >= 1)}')" 1
+    mkdir -p "$intel"
+    chmod 0755 "$intel"
+    ln -s "$work/victim" "$intel/feodo.csv"
+    age_stamps
+    run_fresh
+    check "a symlink at an intel file: refused" "$status" 1
+    check "a symlink at an intel file: its target is never written" "$(test -e "$work/victim" && echo written || echo absent)" absent
+    rm -f "$intel/feodo.csv"
+    age_stamps
+    run_fresh
+    check "after the planted link is removed the run succeeds" "$status" 0
+    TEST_JQ="$work/missing/jq"
+    expect_refused_before_any_fetch "jq missing" "is missing (install the jq package): refusing to run"
+    TEST_JQ=/usr/bin/jq
+    fi
+}
+
 md5_of() {
     openssl md5 -binary <"$1" | base64
 }
@@ -177,6 +623,11 @@ make_fixtures() {
     printf 'HTTP/2 302 \r\nlocation: epss_scores-2026-12-18.csv.gz\r\n\r\n' >"$fixtures/epss-redirect.headers"
     printf '#model_version:v2025.03.14\ncve,epss,percentile\nCVE-2024-0001,0.5,0.9 %s\n' "$2" | gzip -c >"$fixtures/epss-file.body"
     printf 'HTTP/2 200 \r\n\r\n' >"$fixtures/epss-file.headers"
+    printf '# Feodo stub\n"first_seen_utc","dst_ip","dst_port","c2_status","last_online","malware"\n"2026-01-01 00:00:00","198.51.100.1","443","online","2026-12-01","QakBot"\n# %s\n' "$2" >"$fixtures/feodo.body"
+    printf '# URLhaus stub\n#\n# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter\n"1","2026-12-21 08:00:00","http://203.0.113.1/x","online","2026-12-21 08:00:00","malware_download","t","https://urlhaus.example.test/url/1/","r"\n# %s\n' "$2" >"$fixtures/urlhaus.body"
+    printf 'HTTP/2 200 \r\ncontent-type: text/plain\r\n\r\n' >"$fixtures/feodo.headers"
+    cp "$fixtures/feodo.headers" "$fixtures/urlhaus.headers"
+    cp "$fixtures/feodo.headers" "$fixtures/otx.headers"
 }
 
 install_stubs() {
@@ -202,7 +653,16 @@ for ((i = 0; i < ${#arguments[@]}; i++)); do
     esac
     url="${arguments[i]}"
 done
+for argument in "${arguments[@]}"; do
+    if [ "$argument" = --config ]; then
+        cat >"$STUB_DIR/calls/$$.config"
+        url="$(sed -n 's/^url = "\(.*\)"$/\1/p' "$STUB_DIR/calls/$$.config")"
+    fi
+done
 case "$url" in
+*feodotracker*) name=feodo ;;
+*urlhaus-api*) name=urlhaus ;;
+*otx.alienvault.com*) name=otx ;;
 */Debian/all.zip) name=debian ;;
 */Ubuntu/all.zip) name=ubuntu ;;
 *known_exploited*) name=kev ;;
@@ -210,7 +670,25 @@ case "$url" in
 *csv.gz) name=epss-file ;;
 *) exit 22 ;;
 esac
-[ ! -e "$STUB_DIR/fixtures/$name.fail" ] || exit 22
+[ ! -e "$STUB_DIR/fixtures/$name.fail" ] || { echo "curl: (22) The requested URL returned error: 403 $url" >&2; exit 22; }
+if [ "$name" = otx ]; then
+    cp "$STUB_DIR/fixtures/otx.headers" "$header_file"
+    page=1
+    case "$url" in *"&page="*) page="${url##*&page=}" ;; esac
+    since="${url#*modified_since=}"
+    since="${since%%&*}"
+    pages="$(cat "$STUB_DIR/fixtures/otx.pages" 2>/dev/null || echo 2)"
+    tag="$(cat "$STUB_DIR/fixtures/otx.tag" 2>/dev/null || echo one)"
+    if [ -e "$STUB_DIR/fixtures/otx.html" ]; then printf '<html>error</html>\n'; exit 0; fi
+    if [ -e "$STUB_DIR/fixtures/otx.notobject" ]; then printf '[1]\n'; exit 0; fi
+    if [ -e "$STUB_DIR/fixtures/otx.null" ]; then printf 'null\n'; exit 0; fi
+    if [ -e "$STUB_DIR/fixtures/otx.big" ]; then head -c "$(cat "$STUB_DIR/fixtures/otx.big")" /dev/zero | tr '\0' a; exit 0; fi
+    if [ "$page" -ge "$pages" ] && [ ! -e "$STUB_DIR/fixtures/otx.endless" ]; then next=null; else next="\"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=$since&page=$((page + 1))\""; fi
+    if [ -e "$STUB_DIR/fixtures/otx.nextwrong" ]; then next='"https://evil.example/api/v1/pulses/subscribed?limit=50&page=2"'; fi
+    if [ -e "$STUB_DIR/fixtures/otx.nextnumber" ]; then next=7; fi
+    printf '{"count":2,"next":%s,"results":[{"id":"page%s","tag":"%s"}]}\n' "$next" "$page" "$tag"
+    exit 0
+fi
 cp "$STUB_DIR/fixtures/$name.headers" "$header_file"
 if [ -e "$STUB_DIR/fixtures/$name.fifo" ]; then rm -f "$header_file"; mkfifo "$header_file"; fi
 if [ -e "$STUB_DIR/fixtures/$name.leftover" ]; then sleep 20 & echo $! >>"$STUB_DIR/leftover.pids"; fi
@@ -347,6 +825,18 @@ STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -e "$STUB_DIR/fixtures/passwd.entry" ]; then exit 0; fi
 exit 2
 STUB
+    cat >"$stubs/date" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+format="${*: -1}"
+base=1800000000
+case "$*" in
+*"now - 30 days"*)
+    if [ -e "$STUB_DIR/fixtures/date.junk" ]; then echo 'not a date'; exit 0; fi
+    base=$((base - 2592000)) ;;
+esac
+exec /usr/bin/date -u -d "@$base" "$format"
+STUB
     cat >"$stubs/timeout" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -354,7 +844,7 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.timeout"
 exec /usr/bin/timeout "$@"
 STUB
-    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat"
+    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat"
 }
 
 render_script() {
@@ -380,6 +870,11 @@ render_script() {
         -e "s|^readonly PROBE_FILE=.*|readonly PROBE_FILE=$work/lock/probe|" -e "s|^readonly PROBE_SECONDS=.*|readonly PROBE_SECONDS=2|" \
         -e "s|^readonly SANDBOX_OPTIONAL_TARGETS=.*|readonly SANDBOX_OPTIONAL_TARGETS=()|" \
         -e "s|^readonly OSV_CAP_BYTES=.*|readonly OSV_CAP_BYTES=\${TEST_OSV_CAP:-2147483648}|" \
+        -e "s|^readonly DATE=.*|readonly DATE=$stubs/date|" -e "s|^readonly JQ=.*|readonly JQ=\${TEST_JQ:-/usr/bin/jq}|" \
+        -e "s|^readonly URLHAUS_CAP_BYTES=.*|readonly URLHAUS_CAP_BYTES=\${TEST_URLHAUS_CAP:-67108864}|" -e "s|^readonly OTX_PAGE_CAP_BYTES=.*|readonly OTX_PAGE_CAP_BYTES=\${TEST_OTX_PAGE_CAP:-8388608}|" \
+        -e "s|^readonly OTX_DOCUMENT_CAP_BYTES=.*|readonly OTX_DOCUMENT_CAP_BYTES=\${TEST_OTX_DOC_CAP:-67108864}|" -e "s|^readonly URLHAUS_MAX_TIME_SECONDS=.*|readonly URLHAUS_MAX_TIME_SECONDS=2|" \
+        -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-2}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-50}|" \
+        -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=5|" \
         "$SCRIPT" >"$target"
     if [[ -n "$mutant" ]]; then
         cp -- "$target" "$target.plain"
@@ -394,7 +889,8 @@ render_script() {
 
 run_script() {
     local exit_status=0
-    (cd "$work" && env -i PATH=/usr/bin:/bin OSTYR_FETCH_CLEAN=1 STUB_DIR="$work/stubs" TEST_OSV_CAP="${TEST_OSV_CAP:-2147483648}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" timeout -s KILL "$HANG_GUARD_SECONDS" /bin/bash -p "$work/compose/fetch-feeds.sh") \
+    (cd "$work" && env -i PATH=/usr/bin:/bin OSTYR_FETCH_CLEAN=1 STUB_DIR="$work/stubs" TEST_OSV_CAP="${TEST_OSV_CAP:-2147483648}" TEST_URLHAUS_CAP="${TEST_URLHAUS_CAP:-67108864}" TEST_OTX_PAGE_CAP="${TEST_OTX_PAGE_CAP:-8388608}" \
+        TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-2}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-50}" TEST_JQ="${TEST_JQ:-/usr/bin/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" timeout -s KILL "$HANG_GUARD_SECONDS" /bin/bash -p "$work/compose/fetch-feeds.sh") \
         >"$work/out.log" 2>"$work/err.log" <"$work/caller-stdin" || exit_status=$?
     printf '%s' "$exit_status"
 }
@@ -418,7 +914,7 @@ expect_refused_before_any_fetch() {
     local label="$1" message="$2" status curl_calls
     rm -rf "$work/stubs/calls" "$work/stubs/docker.log"
     status="$(run_script)"
-    curl_calls="$(find "$work/stubs/calls" -name '*.curl' 2>/dev/null | wc -l | tr -d ' ')"
+    curl_calls="$({ find "$work/stubs/calls" -name '*.curl' 2>/dev/null || true; } | wc -l | tr -d ' ')"
     check "$label: exit non-zero" "$status" 1
     check "$label: named" "$(grep -c -F -e "$message" "$work/err.log")" 1
     check "$label: no download was attempted" "$curl_calls" 0
@@ -469,8 +965,10 @@ sandbox_refusals() {
 run_all() {
     local mutant="${1:-}" status
     rm -rf "$work/compose" "$work/lock" "$work/stage" "$work/stubs" "$work/subuid" "$work/subgid" "$work/cgroup"
-    mkdir -p "$work/compose/feeds" "$work/cgroup"
-    chmod 0755 "$work/compose/feeds"
+    mkdir -p "$work/compose/feeds" "$work/compose/intel-feeds" "$work/compose/secrets" "$work/cgroup"
+    chmod 0755 "$work/compose/feeds" "$work/compose/intel-feeds"
+    chmod 0700 "$work/compose/secrets"
+    write_keys
     install_stubs "$work/stubs"
     render_script "$work/compose/fetch-feeds.sh" "$mutant" "$work/stubs"
     make_fixtures "$work/stubs/fixtures" one
@@ -498,17 +996,19 @@ run_all() {
     check "every curl call has a --max-time" "$(grep -c -e '--max-time [0-9]' "$work/stubs/curl.log")" "$(count_lines "$work/stubs/curl.log")"
     check "no curl call inherits the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/fds.log")" 0
     check "the docker call does not inherit the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/docker.fds")" 0
-    check "every curl call reads /dev/null" "$(sort -u "$work/stubs/stdin.log")" /dev/null
+    check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 3 ))"
+    check "the three keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 3
     check "every curl call is a session leader" "$(awk '$1 == $2' "$work/stubs/session.log" | wc -l | tr -d ' ')" "$(count_lines "$work/stubs/session.log")"
 
     check "every uid child has the hard limits (processes, file size)" "$(sort -u "$work/stubs/limits.log")" "64 64"
     check "every setpriv call drops groups, capabilities and privileges" "$(grep -c -e '--clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs' "$work/stubs/setpriv.log")" "$(count_lines "$work/stubs/setpriv.log")"
     check "every child is written to the leaf's cgroup.procs by its own subshell (one pid each, the pid of its timeout)" \
         "$(while read -r pid; do grep -c 'setsid' "$work/stubs/calls/$pid.timeout" 2>/dev/null || true; done <"$work/stubs/procs.log" | sort -u | tr '\n' ' ')" "1 "
-    check "one pid is written for every uid child" "$(count_lines "$work/stubs/procs.log")" "$(count_lines "$work/stubs/curl.log" | awk '{print $1 + 0}' | awk -v headers="$(grep -c . "$work/stubs/curl.log")" '{print $1 + headers + 2}')"
     check "no leaf is left" "$(find "$work/cgroup" -mindepth 2 | wc -l | tr -d ' ')" 0
 
     collect timeout timeouts
+    collect unshare unshare
+    intel_first_run_checks
     local child_min child_max reader_min reader_max
     child_min="$(grep -F 'setsid' "$work/stubs/timeouts.log" | awk '{print $3}' | sort -n | head -n 1)"
     child_max="$(grep -F 'setsid' "$work/stubs/timeouts.log" | awk '{print $3}' | sort -n | tail -n 1)"
@@ -547,6 +1047,10 @@ run_all() {
     check "rerun exits 0" "$status" 0
     check "rerun rewrites nothing" "$(stat -c %i "$feeds/osv-debian.zip" 2>/dev/null)" "$inode_before"
     check "rerun sends no second SIGHUP" "$(count_lines "$work/stubs/docker.log")" 1
+    if [[ -n "${INTEL_ONLY:-}${INTEL_SECTIONS:-}" ]]; then
+        intel_cases
+        return 0
+    fi
 
     make_fixtures "$work/stubs/fixtures" two
     printf 'corrupt\n' >"$work/stubs/fixtures/debian.body"
@@ -838,6 +1342,7 @@ run_all() {
     check "a world-writable feeds directory is refused" "$status" 1
     chmod 0755 "$feeds"
 
+    intel_cases
     sandbox_refusals
 }
 

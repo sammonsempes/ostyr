@@ -28,6 +28,7 @@ readonly ONCALL_UID=65520
 readonly SLA_UID=61179
 readonly VULN_UID=61178
 readonly FEEDS_DIR="$COMPOSE_DIR/feeds"
+readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"
 readonly SYNTHETIC_UID=61181
 readonly STATUSPAGE_UID=61180
 readonly WAF_UID=61183
@@ -208,6 +209,11 @@ if [[ -L "$FEEDS_DIR" || (-e "$FEEDS_DIR" && ! -d "$FEEDS_DIR") ]]; then
     exit 1
 fi
 install -d -m 0755 -o 0 -g 0 "$FEEDS_DIR"
+if [[ -L "$INTEL_DIR" || (-e "$INTEL_DIR" && ! -d "$INTEL_DIR") ]]; then
+    printf 'error: %s must be a directory, not a symlink or a file\n' "$INTEL_DIR" >&2
+    exit 1
+fi
+install -d -m 0755 -o 0 -g 0 "$INTEL_DIR"
 exec 9>>"$LOCK_FILE"
 if ! flock -w "$LOCK_WAIT_SECONDS" "$LOCK_FD"; then
     printf 'error: another init.sh holds the lock on %s, wait for it and rerun\n' "$SECRETS_DIR" >&2
