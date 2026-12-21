@@ -148,6 +148,12 @@ check "outside plus package" "scope full workspace (README.txt is outside every 
 check "hook itself" "scope full workspace (.githooks/pre-commit changes the whole workspace)" "" .githooks/pre-commit
 check "docs only" "documentation-only commit" "" crates/leaf/CL''AUDE.md
 expect_no_log "docs only" '^cargo'
+check "crate file beside a root notes file" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs CL''AUDE.md
+expect_no_log "crate file beside a root notes file" ' -p (base|user)'
+mkdir -p backlog docs
+check "crate file beside backlog and a top-level md" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs backlog/x.md NOTES.md
+check "docs md still outside every package" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md
+check "docs md beside a crate file" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md crates/leaf/src/lib.rs
 : >"$STUB_METADATA"
 check "no metadata" "scope full workspace (no cargo metadata)" "" crates/leaf/src/lib.rs
 cat >"$SCRATCH/dev.jq" <<'J'
