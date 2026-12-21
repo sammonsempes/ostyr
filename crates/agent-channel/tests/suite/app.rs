@@ -97,6 +97,9 @@ const THIRD: usize = 3;
 const THIRD_SEQUENCE: u64 = 3;
 
 
+const AV_SCAN_CALLS: u32 = 3;
+
+
 const WORKER_ROOM: usize = 4;
 
 
@@ -1588,6 +1591,7 @@ fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_a
         reboot: Some(other),
         stop: Some(other),
         quarantine: Some(other),
+        av_scan: None,
         update: None,
         change_policy: None,
         restart: None,
@@ -1639,6 +1643,7 @@ fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_othe
         reboot: Some(admit),
         stop: Some(admit),
         quarantine: Some(admit),
+        av_scan: None,
         update: None,
         change_policy: None,
         restart: None,
@@ -1748,6 +1753,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         reboot: None,
         stop: None,
         quarantine: None,
+        av_scan: None,
         update: None,
         change_policy: None,
         restart: None,
@@ -1809,7 +1815,6 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
-        Action::AvScan { path: "C:\\".to_owned() },
     ];
     unsupported.into_iter().for_each(|action| {
         assert_eq!(
@@ -1876,6 +1881,7 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
         reboot: Some(reboot_admit),
         stop: Some(stop_admit),
         quarantine: Some(quarantine_admit),
+        av_scan: None,
         update: None,
         change_policy: None,
         restart: None,
@@ -2112,6 +2118,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         reboot: None,
         stop: None,
         quarantine: None,
+        av_scan: None,
         update: None,
         change_policy: None,
         restart: None,
@@ -2441,5 +2448,58 @@ async fn the_server_serves_the_injected_source_and_never_reads_the_directory() -
     assert_eq!((outcome.run.accepted, outcome.run.refused, outcome.executed), (1, TWICE_COUNT, 1));
     stop.send(()).map_err(|()| "server already stopped")?;
     bounded(handle).await???;
+    Ok(())
+}
+
+
+#[test]
+fn av_scan_reaches_only_its_executor_once_and_its_verdict_is_unchanged() -> TestResult {
+    let calls = AtomicU32::new(0);
+    let quarantine_calls = AtomicU32::new(0);
+    let av_scan: &ExecuteFn<'_> = &|command| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        match command.sequence {
+            FIRST => Ok(()),
+            SECOND => Err(ExecuteRefusal::Busy),
+            _ => Err(ExecuteRefusal::Invalid),
+        }
+    };
+    let quarantine: &ExecuteFn<'_> = &|_command| {
+        quarantine_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let executors = Executors {
+        av_scan: Some(av_scan),
+        quarantine: Some(quarantine),
+        ..Executors::default()
+    };
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let action = Action::AvScan { path: "C:\\".to_owned() };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, action.clone())), Ok(()));
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(SECOND, action.clone())),
+        Err(ExecuteRefusal::Busy)
+    );
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(THIRD_SEQUENCE, action.clone())),
+        Err(ExecuteRefusal::Invalid)
+    );
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        (calls.load(Ordering::SeqCst), quarantine_calls.load(Ordering::SeqCst)),
+        (AV_SCAN_CALLS, 0)
+    );
+    let without = Executors {
+        quarantine: Some(quarantine),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &without, action_command(FIRST, action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), AV_SCAN_CALLS);
+    assert!(receiver.try_recv().is_err());
     Ok(())
 }

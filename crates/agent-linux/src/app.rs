@@ -267,6 +267,7 @@ pub fn production_executors<'a>(
         reboot: Some(admin),
         stop: Some(admin),
         quarantine: Some(admin),
+        av_scan: None,
         update: Some(admin),
         change_policy: Some(admin),
         restart: Some(restart),
