@@ -308,9 +308,6 @@ pub const MAX_SPLIT_RECORDS: usize = 2_000;
 pub const MAX_SPLIT_BYTES: u64 = 262_144;
 
 
-pub const MAX_CNAME_CHAIN: usize = 8;
-
-
 pub const MIN_SPLIT_TTL: u32 = 1;
 
 
