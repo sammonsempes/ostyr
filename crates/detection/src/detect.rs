@@ -1,8 +1,10 @@
 use crate::error::{DetectionError, SinkError};
 use crate::id::event_identity;
-use crate::model::{AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, HOST_FIELD, USER_FIELD};
-use crate::pg::{entity_refused, screen_records};
-use crate::types::{AlertSinkFn, EngineMap, KindCounts};
+use crate::model::{
+    AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND, EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, USER_FIELD,
+};
+use crate::pg::{dedupe_input, entity_refused, screen_records};
+use crate::types::{AlertSinkFn, EngineMap, KindCounts, SuppressedCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use core_config::heartbeat::StoreName;
@@ -15,6 +17,7 @@ use siem_ingest::batcher::backoff_delay;
 use siem_ingest::heartbeat::note;
 use siem_ingest::model::Document;
 use siem_ingest::types::SinkFn;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,11 +25,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use stream_correlation::checkpoint::{load_checkpoint, save_checkpoint};
 use stream_correlation::cli::EVENT_ID_FIELD;
-use stream_correlation::engine::{new_engine, process_event, snapshot, Engine};
+use stream_correlation::engine::{new_engine, snapshot, step, Engine};
 use stream_correlation::field::{lookup, scalar_text};
 use stream_correlation::ruleset::RuleSet;
 use stream_correlation::window::{Alert, State};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 
 pub const PERMANENT_SQLSTATE_CLASSES: [&str; 2] = ["22", "23"];
@@ -54,6 +57,8 @@ pub fn new_detector(
         invalid: AtomicU64::new(0),
         permanent: Mutex::new(KindCounts::new()),
         dirty: AtomicBool::new(false),
+        suppressed_logged: AtomicU64::new(0),
+        exceptions_reported: Mutex::new(None),
     }
 }
 
@@ -101,12 +106,20 @@ pub fn identity_of(event: &Value, payload: &[u8]) -> String {
 }
 
 
+/// One event through the engine's windows under the batch's rules snapshot (`process_event` would read the live rules again for every event).
+pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, event: &Value) -> Vec<Alert> {
+    let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
+    step(&mut state, rules, event_id, event)
+}
+
+
 /// The alerts of every document; a payload that is not JSON is counted and skipped (the bus adapter already refuses those). The payload's own `tenant` is never read.
 pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU64) -> Vec<Alert> {
+    let rules = current_config(&engine.rules);
     documents
         .iter()
         .flat_map(|document| match serde_json::from_slice::<Value>(&document.payload) {
-            Ok(event) => process_event(engine, &identity_of(&event, &document.payload), &event),
+            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), &event),
             Err(error) => {
                 warn!(%error, "document ignored: not JSON");
                 invalid.fetch_add(1, Ordering::SeqCst);
@@ -128,6 +141,7 @@ pub fn record_of(tenant: &str, alert: Alert) -> AlertRecord {
         first_ms: alert.first_ms,
         last_ms: alert.last_ms,
         event_ids: alert.event_ids,
+        dedupe: alert.dedupe,
     }
 }
 
@@ -171,6 +185,8 @@ pub fn is_permanent(error: &SinkError) -> bool {
             | StoreError::BadCreated
             | StoreError::BadOriginalBytes
             | StoreError::BadSummary
+            | StoreError::BadDedupeKey
+            | StoreError::BadDedupeWindow { .. }
             | StoreError::BadId
             | StoreError::Document(_) => true,
             StoreError::Pg(PgError::Server { code, .. }) => is_permanent_sqlstate(code),
@@ -221,6 +237,19 @@ pub fn count_entity_refusals(detector: &Detector, records: &[AlertRecord]) {
 }
 
 
+/// Counts the alerts whose dedupe key or window the store would refuse: they are stored without folding, never dropped (R01G2C), in one warning with counts only.
+pub fn count_dedupe_refusals(detector: &Detector, records: &[AlertRecord]) {
+    let refused = records
+        .iter()
+        .filter(|record| record.dedupe.is_some() && dedupe_input(record).is_none())
+        .count();
+    if refused > 0 {
+        let total = add_count(detector, DEDUPE_REFUSED_KIND, refused);
+        warn!(kind = DEDUPE_REFUSED_KIND, refused, total, "alert dedupe refused, stored without folding");
+    }
+}
+
+
 pub fn refuse_permanent(detector: &Detector, refused: usize, error: &SinkError) {
     count_refused(detector, &kind_of(error), refused);
 }
@@ -243,6 +272,7 @@ pub fn screen_batch(detector: &Detector, tenant: &str, records: &[AlertRecord]) 
             let (valid, refused) = screen_records(tenant, records)?;
             count_refusals(detector, &refused);
             count_entity_refusals(detector, &valid);
+            count_dedupe_refusals(detector, &valid);
             Ok(valid)
         }
         AlertStore::File(_) => Ok(records.to_vec()),
@@ -369,6 +399,7 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
             detector.late.fetch_add(late, Ordering::SeqCst);
             detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
             detector.dirty.store(true, Ordering::SeqCst);
+            report_suppressed(detector);
             debug!(tenant, stored, "batch committed");
             Ok(())
         }
@@ -376,6 +407,55 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
             restore_state(engine, saved);
             Err(BoxError::from(error))
         }
+    }
+}
+
+
+/// The per-exception suppression counts of every tenant engine, summed by exception digest (read from each engine's state, never kept apart: a failed batch rolls them back with the windows).
+pub fn suppressed_counts(detector: &Detector) -> SuppressedCounts {
+    let engines: Vec<Arc<Engine>> = detector
+        .engines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .map(Arc::clone)
+        .collect();
+    engines.iter().fold(BTreeMap::new(), |mut sums, engine| {
+        snapshot(engine).suppressed.into_iter().for_each(|(digest, count)| {
+            let sum: &mut u64 = sums.entry(digest).or_insert(0);
+            *sum = sum.saturating_add(count);
+        });
+        sums
+    })
+}
+
+
+/// True when no report was made yet or a full period has passed since the last one.
+pub fn report_due(last: Option<Instant>, now: Instant, period: Duration) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= period)
+}
+
+
+/// One `info` line with the total when it changed since the last line (digests and counts only, never an event field); the per-exception counts go to `debug` at most once a period.
+pub fn report_suppressed(detector: &Detector) {
+    let counts = suppressed_counts(detector);
+    let total = counts.values().fold(0u64, |sum, count| sum.saturating_add(*count));
+    let exceptions = counts.len();
+    if detector.suppressed_logged.swap(total, Ordering::SeqCst) != total {
+        info!(total, exceptions, "events suppressed by exceptions");
+        report_each(detector, &counts);
+    }
+}
+
+
+fn report_each(detector: &Detector, counts: &SuppressedCounts) {
+    let mut last = detector.exceptions_reported.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if report_due(*last, now, Duration::from_secs(EXCEPTIONS_REPORT_SECONDS)) {
+        *last = Some(now);
+        counts
+            .iter()
+            .for_each(|(digest, suppressed)| debug!(digest, suppressed, "exception suppression count"));
     }
 }
 
