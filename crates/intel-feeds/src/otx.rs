@@ -364,7 +364,7 @@ pub fn indicator_iocs(feed: &FeedConfig, now: OffsetDateTime, context: &PulseCon
 
 
 /// Every counted indicator in order, numbered from 1; a skip is counted apart and the other refusals are reported with a sample.
-pub fn collect(feed: &FeedConfig, now: OffsetDateTime, gathered: Gathered) -> Result<Collector, FeedError> {
+pub fn collect(feed: &FeedConfig, now: OffsetDateTime, byte_cap: u64, gathered: Gathered) -> Result<Collector, FeedError> {
     let mut start = new_collector(feed);
     start.summary.skipped = gathered.skips;
     gathered
@@ -378,8 +378,8 @@ pub fn collect(feed: &FeedConfig, now: OffsetDateTime, gathered: Gathered) -> Re
                     count(&mut collector.summary.skipped, reason);
                     Ok(())
                 }
-                Err(Refusal::Entry(error)) => record_bounded(&mut collector, feed_ioc_cap(feed.format), number, Err(error)),
-                Ok(iocs) => record_bounded(&mut collector, feed_ioc_cap(feed.format), number, Ok(iocs)),
+                Err(Refusal::Entry(error)) => record_bounded(&mut collector, feed_ioc_cap(feed.format), byte_cap, number, Err(error)),
+                Ok(iocs) => record_bounded(&mut collector, feed_ioc_cap(feed.format), byte_cap, number, Ok(iocs)),
             }
             .map(|()| collector)
         })
@@ -387,9 +387,9 @@ pub fn collect(feed: &FeedConfig, now: OffsetDateTime, gathered: Gathered) -> Re
 
 
 /// OTX subscribed pulses: counted first (pages, pulses, indicators), then read; a pulse or an indicator is refused alone.
-pub fn parse_otx(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+pub fn parse_otx(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
     let bytes = read_document(reader)?;
     let pages = pages_of(root_value(&bytes)?)?;
     let gathered = pages.into_iter().try_fold(Gathered::default(), add_page)?;
-    collect(feed, now, gathered).map(flag_empty)
+    collect(feed, now, byte_cap, gathered).map(flag_empty)
 }

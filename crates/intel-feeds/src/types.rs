@@ -30,7 +30,8 @@ pub type IocKey = (IocType, String);
 pub type IocIndex = BTreeMap<IocKey, Ioc>;
 
 
-pub type OpenFn<'a> = dyn Fn(&Path) -> io::Result<Box<dyn BufRead>> + 'a;
+/// The path and the bytes the round has room for: a file over the room is refused unread as `ErrorKind::QuotaExceeded`.
+pub type OpenFn<'a> = dyn Fn(&Path, u64) -> io::Result<Box<dyn BufRead>> + 'a;
 
 
 pub type ClockFn<'a> = dyn Fn() -> OffsetDateTime + 'a;

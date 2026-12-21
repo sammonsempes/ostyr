@@ -184,7 +184,7 @@ fn beating(path: &Path) -> Heartbeat {
 }
 
 
-fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
+fn open(path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
     if path == Path::new("good.txt") {
         Ok(Box::new(Cursor::new("192.0.2.1\n")))
     } else {

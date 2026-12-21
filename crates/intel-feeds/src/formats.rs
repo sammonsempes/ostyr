@@ -2,11 +2,11 @@ use crate::config::{FeedConfig, FeedFormat, Mapping};
 use crate::entry::build_ioc;
 use crate::error::{reason_key, EntryError, FeedError};
 use crate::limits::{
-    ABUSECH_FEED_IOCS, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS, MAX_STIX_OBJECTS,
+    ABUSECH_FEED_IOCS, FEED_HELD_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS, MAX_STIX_OBJECTS,
 };
 use crate::lines::numbered_lines;
 use crate::misp::{parse_misp, NO_TLP};
-use crate::model::{Collector, FeedSummary, Ioc, RawEntry, SkipSample};
+use crate::model::{held_bytes, Collector, FeedSummary, Ioc, RawEntry, SkipSample};
 use crate::otx::parse_otx;
 use crate::sample::bounded_text;
 use crate::scan::{raw_elements, ScanError};
@@ -134,6 +134,7 @@ pub fn new_collector(feed: &FeedConfig) -> Collector {
             feed: feed.name.clone(),
             ..FeedSummary::default()
         },
+        held_bytes: 0,
     }
 }
 
@@ -174,12 +175,30 @@ pub fn feed_ioc_cap(format: FeedFormat) -> usize {
 }
 
 
-/// `record` after the count: an outcome that would take the feed over `cap` fails the feed before its IOCs are kept.
-pub fn record_bounded(collector: &mut Collector, cap: usize, line: u64, outcome: Result<Vec<Ioc>, EntryError>) -> Result<(), FeedError> {
+/// The bytes of the IOCs of an outcome, one copy each.
+pub fn outcome_bytes(outcome: &Result<Vec<Ioc>, EntryError>) -> u64 {
+    outcome
+        .as_ref()
+        .map_or(0, |iocs| iocs.iter().map(held_bytes).fold(0, u64::saturating_add))
+}
+
+
+/// `record` after the checks: an outcome that would take the feed over `cap` IOCs (checked first) or over `byte_cap` held bytes fails the feed before its IOCs are kept.
+pub fn record_bounded(
+    collector: &mut Collector,
+    cap: usize,
+    byte_cap: u64,
+    line: u64,
+    outcome: Result<Vec<Ioc>, EntryError>,
+) -> Result<(), FeedError> {
     let over = outcome.as_ref().is_ok_and(|iocs| collector.iocs.len().saturating_add(iocs.len()) > cap);
+    let bytes = collector.held_bytes.saturating_add(outcome_bytes(&outcome));
     if over {
         Err(FeedError::TooManyIocs(cap))
+    } else if bytes > byte_cap {
+        Err(FeedError::TooManyHeldBytes(byte_cap))
     } else {
+        collector.held_bytes = bytes;
         record(collector, line, outcome);
         Ok(())
     }
@@ -205,13 +224,19 @@ pub fn line_outcome(feed: &FeedConfig, now: OffsetDateTime, handler: &mut LineHa
 
 
 /// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip.
-pub fn parse_lines(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, handler: &mut LineHandler) -> Result<Collector, FeedError> {
+pub fn parse_lines(
+    feed: &FeedConfig,
+    reader: &mut dyn BufRead,
+    now: OffsetDateTime,
+    byte_cap: u64,
+    handler: &mut LineHandler,
+) -> Result<Collector, FeedError> {
     let mut collector = new_collector(feed);
     let cap = feed_ioc_cap(feed.format);
     numbered_lines(reader).try_for_each(|line| {
         let numbered = line?;
         let outcome = numbered.text.and_then(|text| line_outcome(feed, now, handler, &text));
-        record_bounded(&mut collector, cap, numbered.number, outcome)
+        record_bounded(&mut collector, cap, byte_cap, numbered.number, outcome)
     })?;
     Ok(collector)
 }
@@ -278,11 +303,11 @@ pub fn compact_separators(text: &str) -> String {
 
 
 /// Generic CSV starts without a header: the first data line names the columns. abuse.ch layouts are fixed.
-pub fn parse_csv(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+pub fn parse_csv(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
     let layout = abusech_layout(feed.format);
     let fixed = layout.is_some();
     let (mut header, mapping) = layout.map_or_else(|| (None, feed.mapping.clone()), |(names, fixed_mapping)| (Some(names), fixed_mapping));
-    parse_lines(feed, reader, now, &mut |text| {
+    parse_lines(feed, reader, now, byte_cap, &mut |text| {
         let prepared = if fixed { compact_separators(text) } else { text.to_owned() };
         let record = csv_record(&mut prepared.as_bytes())?;
         match &header {
@@ -297,8 +322,8 @@ pub fn parse_csv(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTim
 }
 
 
-pub fn parse_crowdsec(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
-    parse_lines(feed, reader, now, &mut |text| {
+pub fn parse_crowdsec(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
+    parse_lines(feed, reader, now, byte_cap, &mut |text| {
         Ok(Some(RawEntry {
             value: text.trim().to_owned(),
             ..RawEntry::default()
@@ -361,14 +386,14 @@ pub fn value_of(text: &str) -> Result<Value, EntryError> {
 
 
 /// Items are numbered from 1 in the skip reports and handed to `handler` with their TLP floor; each is parsed alone and dropped after its handler.
-pub fn parse_raw_items(feed: &FeedConfig, items: &[Tagged], handler: &ItemHandler) -> Result<Collector, FeedError> {
+pub fn parse_raw_items(feed: &FeedConfig, items: &[Tagged], byte_cap: u64, handler: &ItemHandler) -> Result<Collector, FeedError> {
     let cap = feed_ioc_cap(feed.format);
     items
         .iter()
         .zip(1..)
         .try_fold(new_collector(feed), |mut collector, ((item, level), number)| {
             let outcome = value_of(item.get()).and_then(|value| handler(&value, *level));
-            record_bounded(&mut collector, cap, number, outcome).map(|()| collector)
+            record_bounded(&mut collector, cap, byte_cap, number, outcome).map(|()| collector)
         })
 }
 
@@ -427,11 +452,11 @@ pub fn indicator_iocs(feed: &FeedConfig, now: OffsetDateTime, object: &Value) ->
 }
 
 
-pub fn parse_json_list(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+pub fn parse_json_list(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
     let bytes = read_document(reader)?;
     let root = opening(root_value(&bytes)?, '[').ok_or(FeedError::NotAnArray)?;
     let items = raw_elements(root, MAX_DOCUMENT_ITEMS).map_err(|error| list_error(error, FeedError::TooManyObjects))?;
-    parse_raw_items(feed, &untagged(&items), &|item, _level| json_item(feed, now, item)).map(flag_empty)
+    parse_raw_items(feed, &untagged(&items), byte_cap, &|item, _level| json_item(feed, now, item)).map(flag_empty)
 }
 
 
@@ -442,25 +467,33 @@ pub struct Bundle<'a> {
 }
 
 
-pub fn parse_stix(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+pub fn parse_stix(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
     let bytes = read_document(reader)?;
     let root = opening(root_value(&bytes)?, '{').ok_or(FeedError::NotABundle)?;
     let bundle: Bundle = serde_json::from_str(root.get()).map_err(|error| json_failure(&error))?;
     let objects = bundle.objects.and_then(|list| opening(list, '[')).ok_or(FeedError::NotABundle)?;
     let items = raw_elements(objects, MAX_STIX_OBJECTS).map_err(|error| list_error(error, FeedError::TooManyObjects))?;
-    parse_raw_items(feed, &untagged(&items), &|object, _level| indicator_iocs(feed, now, object)).map(flag_empty)
+    parse_raw_items(feed, &untagged(&items), byte_cap, &|object, _level| indicator_iocs(feed, now, object)).map(flag_empty)
 }
 
 
-/// Parses one feed from `reader`; nothing here touches the network or the file system.
+/// Parses one feed from `reader` under the per-feed byte cap; nothing here touches the network or the file system.
 pub fn parse_feed(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+    parse_feed_within(feed, reader, now, FEED_HELD_BYTES)
+}
+
+
+/// `parse_feed` with the held bytes the feed's IOCs may take.
+pub fn parse_feed_within(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, byte_cap: u64) -> Result<Collector, FeedError> {
     match feed.format {
-        FeedFormat::Crowdsec => parse_crowdsec(feed, reader, now),
-        FeedFormat::AbuseChUrlhaus | FeedFormat::AbuseChThreatfox | FeedFormat::AbuseChFeodo | FeedFormat::Csv => parse_csv(feed, reader, now),
-        FeedFormat::Json => parse_json_list(feed, reader, now),
-        FeedFormat::Stix => parse_stix(feed, reader, now),
-        FeedFormat::Misp => parse_misp(feed, reader, now),
-        FeedFormat::OtxPulses => parse_otx(feed, reader, now),
+        FeedFormat::Crowdsec => parse_crowdsec(feed, reader, now, byte_cap),
+        FeedFormat::AbuseChUrlhaus | FeedFormat::AbuseChThreatfox | FeedFormat::AbuseChFeodo | FeedFormat::Csv => {
+            parse_csv(feed, reader, now, byte_cap)
+        }
+        FeedFormat::Json => parse_json_list(feed, reader, now, byte_cap),
+        FeedFormat::Stix => parse_stix(feed, reader, now, byte_cap),
+        FeedFormat::Misp => parse_misp(feed, reader, now, byte_cap),
+        FeedFormat::OtxPulses => parse_otx(feed, reader, now, byte_cap),
         FeedFormat::Taxii21 => Err(FeedError::PollOnly),
     }
 }

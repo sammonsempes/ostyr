@@ -427,7 +427,7 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
     let service = open_service(args)?;
     migrate_start(&service.engine)?;
     let base = service.settings.feeds_file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
-    let open = move |path: &Path| open_file(&base.join(path));
+    let open = move |path: &Path, room: u64| open_file(&base.join(path), room);
     let reload_thread = reload_from(hangup, Arc::clone(&service.engine));
     let stopped = Arc::clone(&reload_thread.stopped);
     let recorder = Arc::clone(&reload_thread.stopped);

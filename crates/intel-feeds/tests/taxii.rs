@@ -743,6 +743,7 @@ fn has_room_needs_more_a_usable_next_and_a_free_slot() -> TestResult {
         collector: Collector {
             iocs: Vec::new(),
             summary: FeedSummary::default(),
+            held_bytes: 0,
         },
         next: None,
         more,

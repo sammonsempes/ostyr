@@ -3,13 +3,18 @@ use crate::config::{FeedConfig, FeedsFile};
 use crate::dedup::{insert_ioc, is_expired};
 use crate::error::FeedError;
 use crate::export::export_bundle;
-use crate::formats::parse_feed;
-use crate::limits::{MAX_FEED_FILE_BYTES, MAX_READ_ROWS, MAX_ROUND_IOCS, MAX_STORED_IOCS, READ_BYTES_BOUND};
-use crate::model::{Collector, FeedSummary, Ioc, IocType, Merged, Tags, Tlp};
+use crate::formats::parse_feed_within;
+use crate::limits::{
+    COPIES_PER_KEPT_IOC, FEED_HELD_BYTES, MAX_FEED_FILE_BYTES, MAX_READ_ROWS, MAX_ROUND_IOCS, MAX_STORED_IOCS, READ_BYTES_BOUND, ROUND_HELD_BYTES,
+    TLP_RANK_BITS, TLP_RANK_MASK,
+};
+use crate::model::{held_bytes, Collector, FeedSummary, Ioc, IocType, Merged, Tlp};
 use crate::store::{replacement_bytes, row_bytes};
 use crate::types::{ExportRun, IocIndex, IocKey, OpenFn};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
 use std::path::Path;
 use time::OffsetDateTime;
@@ -25,33 +30,41 @@ pub const TOO_LARGE: &str = "the feed file is larger than the byte cap";
 pub const SYMLINK: &str = "the feed file is a symlink";
 
 
+pub const ROOM_EXCEEDED: &str = "the feed file does not fit the bytes the round has left";
+
+
 pub const PROC_SELF_FD: &str = "/proc/self/fd";
 
 
-/// A feed file opened without blocking, judged on the handle: a regular file, read through that handle only; more than the byte cap read is `TOO_LARGE`.
-pub fn open_file(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    open_file_with(path, File::metadata)
+/// A feed file opened without blocking, judged on the handle: a regular file, read through that handle only; more than the byte cap read is `TOO_LARGE`, more than `room` is `QuotaExceeded`.
+pub fn open_file(path: &Path, room: u64) -> io::Result<Box<dyn BufRead>> {
+    open_file_with(path, room, File::metadata)
 }
 
 
 /// `inspect` is injected so that a failing inspection can be tested; the size is judged on the handle that is read.
-pub fn open_file_with(path: &Path, inspect: fn(&File) -> io::Result<Metadata>) -> io::Result<Box<dyn BufRead>> {
+pub fn open_file_with(path: &Path, room: u64, inspect: fn(&File) -> io::Result<Metadata>) -> io::Result<Box<dyn BufRead>> {
     let handle = open_handle(path, inspect)?;
     let metadata = inspect(&handle)?;
     if metadata.len() > MAX_FEED_FILE_BYTES {
         Err(io::Error::new(ErrorKind::InvalidInput, TOO_LARGE))
+    } else if metadata.len() > room {
+        Err(io::Error::new(ErrorKind::QuotaExceeded, ROOM_EXCEEDED))
     } else {
-        read_within_cap(handle)
+        read_within_cap(handle, room)
     }
 }
 
 
 /// Reads one byte past the cap so a file grown after the check is refused, never cut inside its last line.
-pub fn read_within_cap(handle: File) -> io::Result<Box<dyn BufRead>> {
+pub fn read_within_cap(handle: File, room: u64) -> io::Result<Box<dyn BufRead>> {
     let mut bytes = Vec::new();
-    handle.take(MAX_FEED_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FEED_FILE_BYTES {
+    handle.take(room.min(MAX_FEED_FILE_BYTES).saturating_add(1)).read_to_end(&mut bytes)?;
+    let read = bytes.len() as u64;
+    if read > MAX_FEED_FILE_BYTES {
         Err(io::Error::new(ErrorKind::InvalidInput, TOO_LARGE))
+    } else if read > room {
+        Err(io::Error::new(ErrorKind::QuotaExceeded, ROOM_EXCEEDED))
     } else {
         Ok(Box::new(Cursor::new(bytes)))
     }
@@ -163,8 +176,23 @@ pub fn union_bytes(stored: &Stored, index: &IocIndex, added: u64) -> u64 {
 }
 
 
-/// Why a feed that would add `fresh` keys (`rows` feed records in all with the round's, and `added` read bytes) to the round may not be merged: the table already over its cap, the round total, the stored bounds; stored rows are per feed and value, so the records are counted, not the merged keys.
-pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, added: u64, rows: usize) -> Option<String> {
+/// The text of a feed left out for the round's held bytes.
+pub fn round_bytes_text() -> String {
+    format!("round_ioc_bytes: the round would hold more than {ROUND_HELD_BYTES} bytes of IOCs, feed left out")
+}
+
+
+/// The bytes a kept IOC holds in the round: the record and the index copy, and the index key.
+pub fn merge_charge(iocs: &[Ioc], now: OffsetDateTime) -> u64 {
+    iocs.iter()
+        .filter(|ioc| !is_expired(ioc, now))
+        .map(|ioc| held_bytes(ioc).saturating_mul(COPIES_PER_KEPT_IOC).saturating_add(ioc.value.len() as u64))
+        .fold(0, u64::saturating_add)
+}
+
+
+/// Why a feed that would add `fresh` keys (`rows` feed records in all with the round's, `added` read bytes, `bytes` held bytes in all with the round's) to the round may not be merged: the table already over its cap, the round total, the held bytes, the stored bounds; stored rows are per feed and value, so the records are counted, not the merged keys.
+pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, added: u64, rows: usize, bytes: u64) -> Option<String> {
     let round = index.len().saturating_add(fresh.len());
     let live = stored.live;
     if stored.exceeded {
@@ -175,6 +203,8 @@ pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, adde
         Some(format!(
             "round_ioc_cap: the round would hold more than {MAX_ROUND_IOCS} IOCs, feed left out"
         ))
+    } else if bytes > ROUND_HELD_BYTES {
+        Some(round_bytes_text())
     } else if read_union(stored, index, fresh) > MAX_READ_ROWS || live.saturating_add(rows) > MAX_STORED_IOCS {
         Some(format!(
             "stored_ioc_cap: {live} live rows stored, the feed would take the tenant past the stored bound, feed left out"
@@ -190,13 +220,14 @@ pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, adde
 }
 
 
-/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates, and keeps each one's own record in `records` for the writer (one row per feed and value); a feed over the round or the stored bound is left out whole.
+/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates, and keeps each one's own record in `records` for the writer (one row per feed and value); a feed over the round, the byte or the stored bound is left out whole, its values kept as keyed digests with their TLP.
 pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut Merged, stored: &Stored) -> FeedSummary {
-    let Collector { iocs, mut summary } = collector;
+    let Collector { iocs, mut summary, .. } = collector;
     let rows = merged
         .records
         .len()
         .saturating_add(iocs.iter().filter(|ioc| !is_expired(ioc, now)).count());
+    let charge = merge_charge(&iocs, now);
     let index = &merged.index;
     let reason = refusal(
         stored,
@@ -204,14 +235,18 @@ pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut M
         &fresh_keys(&iocs, now, index),
         fresh_bytes(stored, &iocs, now, index),
         rows,
+        merged.held_bytes.saturating_add(charge),
     );
     if let Some(text) = reason {
-        iocs.iter().filter(|ioc| !is_expired(ioc, now)).for_each(|ioc| {
-            let slot = merged.held.entry((ioc.ioc_type, ioc.value.clone())).or_insert(ioc.tlp);
-            *slot = (*slot).max(ioc.tlp);
-        });
+        let state = &merged.state;
+        let digests = iocs
+            .iter()
+            .filter(|ioc| !is_expired(ioc, now))
+            .map(|ioc| held_digest(state, ioc.ioc_type, &ioc.value, ioc.tlp));
+        merged.held.extend(digests);
         left_out(&summary.feed, &text)
     } else {
+        merged.held_bytes = merged.held_bytes.saturating_add(charge);
         iocs.into_iter().for_each(|ioc| {
             if is_expired(&ioc, now) {
                 summary.expired += 1;
@@ -227,31 +262,69 @@ pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut M
 }
 
 
-/// One sourceless record per value a left-out feed carried: the writer stores no row for it, but the TLP it held restricts the same value's rows of the other feeds in this round.
-pub fn held_records(held: &BTreeMap<IocKey, Tlp>, now: OffsetDateTime) -> Vec<Ioc> {
-    held.iter()
-        .map(|((ioc_type, value), tlp)| Ioc {
-            ioc_type: *ioc_type,
-            value: value.clone(),
-            sources: Vec::new(),
-            first_seen: now,
-            last_seen: now,
-            confidence: 0,
-            tlp: *tlp,
-            expires_at: None,
-            tags: Tags::default(),
-        })
-        .collect()
+/// The per-round keyed digest of a value with the TLP rank in its low bits; a collision can only raise a TLP, and the key changes each round.
+pub fn held_digest(state: &RandomState, ioc_type: IocType, value: &str, tlp: Tlp) -> u64 {
+    (state.hash_one((ioc_type, value)) & !TLP_RANK_MASK) | tlp_rank(tlp)
+}
+
+
+pub fn tlp_rank(tlp: Tlp) -> u64 {
+    TLP_BY_RANK.iter().position(|candidate| *candidate == tlp).map_or(0, |rank| rank as u64)
+}
+
+
+pub const TLP_BY_RANK: [Tlp; 5] = [Tlp::Clear, Tlp::Green, Tlp::Amber, Tlp::AmberStrict, Tlp::Red];
+
+
+/// Sorted, one digest per value holding its highest TLP rank.
+pub fn settle_held(held: &mut Vec<u64>) {
+    held.sort_unstable();
+    let settled = held.iter().fold(Vec::<u64>::new(), |mut kept, digest| {
+        match kept.last_mut().filter(|last| **last >> TLP_RANK_BITS == *digest >> TLP_RANK_BITS) {
+            Some(last) => *last = *digest,
+            None => kept.push(*digest),
+        }
+        kept
+    });
+    *held = settled;
+}
+
+
+/// Raises each record to the highest TLP a left-out feed held for its value; `held` is settled first.
+pub fn raise_held(records: &mut [Ioc], held: &mut Vec<u64>, state: &RandomState) {
+    settle_held(held);
+    records.iter_mut().for_each(|ioc| {
+        let wanted = held_digest(state, ioc.ioc_type, &ioc.value, Tlp::Clear);
+        let at = held.partition_point(|digest| *digest < wanted);
+        let restricting = held
+            .get(at)
+            .filter(|digest| **digest >> TLP_RANK_BITS == wanted >> TLP_RANK_BITS)
+            .and_then(|digest| TLP_BY_RANK.get((*digest & TLP_RANK_MASK) as usize));
+        if let Some(held_tlp) = restricting {
+            ioc.tlp = ioc.tlp.max(*held_tlp);
+        }
+    });
 }
 
 
 /// A feed that cannot be read is reported in its summary and does not stop the others.
 pub fn ingest(feed: &FeedConfig, now: OffsetDateTime, open: &OpenFn, merged: &mut Merged, stored: &Stored) -> FeedSummary {
-    match open(&feed.path)
-        .map_err(FeedError::Io)
-        .and_then(|mut reader| parse_feed(feed, &mut reader, now))
-    {
+    ingest_within(feed, now, open, merged, stored, (ROUND_HELD_BYTES, FEED_HELD_BYTES))
+}
+
+
+/// `ingest` under the byte caps `(round, feed)`: the file may take the room the round has left, the collector what the file leaves; a feed that does not fit a round that already holds IOCs is left out as `round_ioc_bytes`.
+pub fn ingest_within(feed: &FeedConfig, now: OffsetDateTime, open: &OpenFn, merged: &mut Merged, stored: &Stored, caps: (u64, u64)) -> FeedSummary {
+    let (round_cap, feed_cap) = caps;
+    let room = round_cap.saturating_sub(merged.held_bytes);
+    let shared = merged.held_bytes > 0;
+    match open(&feed.path, room).map_err(FeedError::Io).and_then(|mut reader| {
+        let file_bytes = reader.fill_buf().map_or(0, |buffered| buffered.len() as u64);
+        parse_feed_within(feed, &mut reader, now, room.saturating_sub(file_bytes).min(feed_cap))
+    }) {
         Ok(collector) => merge_collected(collector, now, merged, stored),
+        Err(FeedError::Io(failure)) if failure.kind() == ErrorKind::QuotaExceeded => left_out_for_bytes(feed),
+        Err(FeedError::TooManyHeldBytes(cap)) if shared && cap < feed_cap => left_out_for_bytes(feed),
         Err(failure) => {
             error!(feed = feed.name, %failure, "feed skipped");
             FeedSummary {
@@ -261,6 +334,14 @@ pub fn ingest(feed: &FeedConfig, now: OffsetDateTime, open: &OpenFn, merged: &mu
             }
         }
     }
+}
+
+
+/// The feed does not fit what the round has left: named, logged, none of it kept.
+pub fn left_out_for_bytes(feed: &FeedConfig) -> FeedSummary {
+    let reason = round_bytes_text();
+    error!(feed = feed.name, reason, "feed left out");
+    left_out(&feed.name, &reason)
 }
 
 
