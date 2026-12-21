@@ -4,7 +4,7 @@ use ebpf_probes::drain::{KernelDropped, RecursionMisses, MAX_DRAIN_PER_POLL};
 use ebpf_probes::loader::{attach_probes, drain_exec, drain_probes, prepare_exec_probe_from_bytes, Probe, ProbeDrained};
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use ebpf_probes::record::FileRecord;
-use ebpf_probes::shape::{EXEC_PROBE, FILE_PROBE};
+use ebpf_probes::shape::{CGROUP_PROBE, EXEC_PROBE, FILE_PROBE};
 use std::error::Error;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -82,7 +82,7 @@ fn probe() -> Result<Probe, Box<dyn Error>> {
 fn file_records(loaded: &mut Probe) -> Result<Vec<FileRecord>, Box<dyn Error>> {
     let drains = drain_probes(loaded, MAX_DRAIN_PER_POLL);
     let names: Vec<&str> = drains.iter().map(|entry| entry.name).collect();
-    assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name]);
+    assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name, CGROUP_PROBE.name]);
     let records = drains.into_iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(drained) => Some(drained.records),
         ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
@@ -377,9 +377,21 @@ fn a_denied_open_is_not_recorded_and_the_next_allowed_open_is() -> Result<(), Bo
     let paths: Vec<&str> = records.iter().map(|record| record.path.as_str()).collect();
     let denied_text = denied.to_string_lossy().to_string();
     let allowed_text = allowed.to_string_lossy().to_string();
-    assert!(!paths.contains(&denied_text.as_str()), "{paths:?}");
+    assert_eq!(paths.contains(&denied_text.as_str()), fanotify_runs_after_the_hook()?, "{paths:?}");
     assert!(paths.contains(&allowed_text.as_str()), "{paths:?}");
     Ok(())
+}
+
+
+const FIRST_RELEASE_WITH_OPEN_PERM_AFTER_THE_HOOK: (u32, u32) = (6, 12);
+
+
+fn fanotify_runs_after_the_hook() -> Result<bool, Box<dyn Error>> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let mut numbers = release.trim().split(['.', '-']).map(|part| part.parse::<u32>());
+    let major = numbers.next().ok_or("no major")??;
+    let minor = numbers.next().ok_or("no minor")??;
+    Ok((major, minor) >= FIRST_RELEASE_WITH_OPEN_PERM_AFTER_THE_HOOK)
 }
 
 
