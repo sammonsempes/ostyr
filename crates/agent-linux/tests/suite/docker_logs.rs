@@ -402,6 +402,23 @@ fn a_directory_of_ten_thousand_entries_is_read_to_the_cap_and_counted() -> TestR
 
 
 #[test]
+fn a_listing_is_truncated_only_when_more_than_the_cap_is_left() -> TestResult {
+    let rig = rig()?;
+    let listed = rig.dir.path().join("listed");
+    fs::create_dir(&listed)?;
+    (0..THREE).try_for_each(|number| fs::write(listed.join(format!("entry{number}")), ""))?;
+    let handle = std::os::fd::OwnedFd::from(File::open(&listed)?);
+    let shape = |cap: u64| -> io::Result<(usize, bool)> {
+        agent_linux::docker_logs::list_names(&handle, cap as usize).map(|(names, truncated)| (names.len(), truncated))
+    };
+    assert_eq!(shape(TWO)?, (TWO as usize, true));
+    assert_eq!(shape(THREE)?, (THREE as usize, false));
+    assert_eq!(shape(FOUR)?, (THREE as usize, false));
+    Ok(())
+}
+
+
+#[test]
 fn a_containers_handle_that_cannot_be_listed_is_counted_refused() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
@@ -630,6 +647,42 @@ fn a_busy_container_does_not_starve_a_quiet_one() -> TestResult {
         .count();
     assert_eq!(quiet, 1);
     Ok(())
+}
+
+
+#[test]
+fn the_round_budget_is_split_between_the_followers_in_whole_ticks() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    container(&rig, &id_of('a'), &records(MANY_LINES))?;
+    container(&rig, &id_of('b'), &[record(MANY_LINES)])?;
+    let two_ticks = DOCKER_TICK_LINES as u64 * TWO;
+    let shared = DockerLogsSettings {
+        max_events_per_round: two_ticks,
+        ..enabled(&rig)
+    };
+    assert_eq!(share_ticks(&shared, 1), TWO);
+    assert_eq!(share_ticks(&shared, TWO as usize), 1);
+    let (counts, _held) = round(&rig, &shared, None)?;
+    assert_eq!(counts.spooled, DOCKER_TICK_LINES as u64 + 1);
+    let alone = rig_with_one_busy_container()?;
+    let (counts_alone, _held_alone) = round(
+        &alone,
+        &DockerLogsSettings {
+            max_events_per_round: two_ticks,
+            ..enabled(&alone)
+        },
+        None,
+    )?;
+    assert_eq!(counts_alone.spooled, two_ticks);
+    Ok(())
+}
+
+
+fn rig_with_one_busy_container() -> Result<Rig, Box<dyn std::error::Error>> {
+    let rig = rig()?;
+    container(&rig, &id_of('a'), &records(MANY_LINES))?;
+    Ok(rig)
 }
 
 
@@ -909,6 +962,56 @@ fn a_lossy_round_is_logged_with_numbers_only() -> TestResult {
         }
     })?;
     assert!(!traced.contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn every_lost_count_alone_is_logged_and_nothing_else_is() -> TestResult {
+    let lost: &[fn(&mut DockerCounts)] = &[
+        |counts| counts.unparsed = 1,
+        |counts| counts.too_long = 1,
+        |counts| counts.malformed = 1,
+        |counts| counts.oversized = 1,
+        |counts| counts.spool_full = 1,
+        |counts| counts.open_refused = 1,
+        |counts| counts.cursor_invalid = 1,
+        |counts| counts.cursor_failed = 1,
+        |counts| counts.successors_refused = 1,
+        |counts| counts.successors_missed = 1,
+        |counts| counts.read_failed = 1,
+        |counts| counts.dir_refused = 1,
+        |counts| counts.files_over_cap = 1,
+        |counts| counts.scan_truncated = 1,
+    ];
+    lost.iter().try_for_each(|set| -> TestResult {
+        let mut counts = DockerCounts::default();
+        set(&mut counts);
+        let logs = captured_logs(|| log_counts(&counts))?;
+        assert!(logs.contains("docker round lost lines") && !logs.contains("bytes never read") && !logs.contains("round totals"));
+        Ok(())
+    })?;
+    let bytes: &[fn(&mut DockerCounts)] = &[|counts| counts.rotated_unread_bytes = 1, |counts| counts.missed_bytes = 1];
+    bytes.iter().try_for_each(|set| -> TestResult {
+        let mut counts = DockerCounts::default();
+        set(&mut counts);
+        let logs = captured_logs(|| log_counts(&counts))?;
+        assert!(logs.contains("bytes never read") && !logs.contains("lost lines") && !logs.contains("round totals"));
+        Ok(())
+    })?;
+    let totals: &[fn(&mut DockerCounts)] = &[
+        |counts| counts.spooled = 1,
+        |counts| counts.no_log = 1,
+        |counts| counts.excluded = 1,
+        |counts| counts.cursors_dropped = 1,
+    ];
+    totals.iter().try_for_each(|set| -> TestResult {
+        let mut counts = DockerCounts::default();
+        set(&mut counts);
+        let logs = captured_logs(|| log_counts(&counts))?;
+        assert!(logs.contains("docker round totals") && !logs.contains("lost lines") && !logs.contains("bytes never read"));
+        Ok(())
+    })?;
     Ok(())
 }
 
