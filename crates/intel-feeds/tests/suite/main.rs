@@ -28,6 +28,7 @@ mod misp;
 mod noload;
 #[path = "../common/nostored.rs"]
 mod nostored;
+mod otx;
 #[path = "../common/parsing.rs"]
 mod parsing;
 mod properties;

@@ -290,3 +290,18 @@ pub const MAX_EXPORT_NEXT_BYTES: usize = 8_192;
 
 /// The bytes one export reply may hold: one probe row more than the page limit, each at the line cap.
 pub const MAX_EXPORT_REPLY_BYTES: u64 = (MAX_EXPORT_LIMIT as u64 + 1) * MAX_LINE_BYTES as u64;
+
+
+pub const MAX_OTX_PAGES: usize = 20;
+
+
+pub const MAX_OTX_PULSES: usize = 1_000;
+
+
+pub const MAX_OTX_INDICATORS: usize = 100_000;
+
+
+pub const OTX_FRACTION_DIGITS: usize = 6;
+
+
+pub const NANOSECOND_DIGITS: usize = 9;
