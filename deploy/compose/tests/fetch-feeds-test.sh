@@ -85,6 +85,15 @@ readonly FETCH_FEEDS_MUTANTS=(
     politeness_boundary
     header_line_unchecked
     otx_next_unchecked
+    otx_limit_dropped
+    otx_length_unchecked
+    otx_has_next_dropped
+    otx_expected_arg_dropped
+    otx_verdict_unchecked
+    otx_verdict_last_unchecked
+    secrets_dir_after_absence
+    secrets_symlink_allowed
+    secrets_missing_is_failure
     otx_page_cap_dropped
     otx_document_cap_dropped
     otx_deadline_dropped
@@ -181,12 +190,21 @@ mutant_expression() {
     politeness_future_skips) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) .*$/    (( age < POLITE_SECONDS )) || return 1/' ;;
     politeness_boundary) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) /    (( age >= 0 \&\& age <= POLITE_SECONDS )) /' ;;
     header_line_unchecked) printf '%s' 's/^    grep -qxF -- "\$expected" <<<"\$text" .*$/    true/' ;;
-    otx_next_unchecked) printf '%s' 's/^        elif \[\[ "\$next" == "\$expected_next" \]\]; then$/        elif [[ -n "$next" ]]; then/' ;;
+    otx_next_unchecked) printf '%s' 's/elif \.\[0\]\.next == \$expected then "more"/elif true then "more"/' ;;
+    otx_limit_dropped) printf '%s' 's/\[limit(2; inputs)\]/[inputs]/' ;;
+    otx_length_unchecked) printf '%s' 's/if length != 1 then error("not exactly one JSON value") elif/if false then error("x") elif/' ;;
+    otx_has_next_dropped) printf '%s' 's/elif (\.\[0\] | has("next") | not) then/elif false then/' ;;
+    otx_expected_arg_dropped) printf '%s' 's/\.\[0\]\.next == \$expected then/.[0].next == "const" then/' ;;
+    otx_verdict_unchecked) printf '%s' 's/^        elif \[\[ "\$verdict" == more \]\]; then$/        elif [[ -n "$verdict" ]]; then/' ;;
+    otx_verdict_last_unchecked) printf '%s' 's/^        if \[\[ "\$verdict" == last \]\]; then$/        if [[ "$verdict" != more ]]; then/' ;;
+    secrets_dir_after_absence) printf '%s' 's/^    \[\[ -e "\$SECRETS_DIR" || -L "\$SECRETS_DIR" \]\] || return 2$/    [[ -e "$file" || -L "$file" ]] || return 2/' ;;
+    secrets_symlink_allowed) printf '%s' '/^    \[\[ ! -L "\$SECRETS_DIR" \]\] || /d' ;;
+    secrets_missing_is_failure) printf '%s' 's/^    \[\[ -e "\$SECRETS_DIR" || -L "\$SECRETS_DIR" \]\] || return 2$/    [[ -e "$SECRETS_DIR" || -L "$SECRETS_DIR" ]] || return 1/' ;;
     otx_page_cap_dropped) printf '%s' 's/^        elif (( page == MAX_OTX_PAGES )); then$/        elif false; then/' ;;
     otx_document_cap_dropped) printf '%s' 's/^        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) .*$/        true/' ;;
     otx_deadline_dropped) printf '%s' 's/^    (( remaining > 0 )) .*$/    true/' ;;
     otx_deadline_not_applied) printf '%s' 's/^    printf .%s. "\$(( remaining < limit ? remaining : limit ))"$/    printf "%s" "$limit"/' ;;
-    otx_object_unchecked) printf '%s' 's/(\.next \/\/ "") else error("not a page object")/(.next \/\/ "") else (.next \/\/ "")/' ;;
+    otx_object_unchecked) printf '%s' 's/elif (\.\[0\] | type) != "object" then error("not a page object")/elif false then error("not a page object")/' ;;
     otx_date_unchecked) printf '%s' 's/^    \[\[ "\$since" =~ \$OTX_SINCE_RE \]\] .*$/    true/' ;;
     curl_text_not_withheld) printf '%s' 's/^    if (( redact_errors == 1 )); then$/    if false; then/' ;;
     descriptors_kept) printf '%s' 's/^            (( number <= 2 )) || eval .*$/            true/' ;;
@@ -242,6 +260,10 @@ intel_calls() {
     grep -l -e "$1" "$work/stubs/calls/"*.config 2>/dev/null | wc -l | tr -d ' '
 }
 
+feodo_calls() {
+    grep -l -e feodotracker "$work/stubs/calls/"*.curl 2>/dev/null | wc -l | tr -d ' '
+}
+
 run_fresh() {
     rm -rf "$work/stubs/calls"
     status="$(run_script)"
@@ -260,6 +282,37 @@ key_refusal() {
     check "$label: urlhaus was not fetched" "$(intel_calls urlhaus-api)" 0
     check "$label: no byte of the key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c LEAKMARK)" 0
     check "$label: the other intel feeds were still tried" "$(intel_calls otx.alienvault.com)" 2
+}
+
+otx_body() {
+    printf '%s' "$1" >"$work/stubs/fixtures/otx.body.1"
+}
+
+otx_refusal() {
+    local label="$1" reason="$2" body="$3" intel="$work/compose/intel-feeds" before
+    before="$(sha256sum "$intel/otx.json" | cut -d' ' -f1)"
+    otx_body "$body"
+    age_stamps
+    run_fresh
+    check "$label: exit non-zero" "$status" 1
+    check "$label: the page check is named" "$(grep -c 'is not one JSON object with a readable next field' "$work/err.log")" 1
+    check "$label: the fixed jq text is shown" "$(grep -c -F -e "$reason" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: the old otx file stays" "$(sha256sum "$intel/otx.json" | cut -d' ' -f1)" "$before"
+    check "$label: no temporary file is left" "$(find "$work/compose/feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+    check "$label: the other intel feeds were still tried" "$(intel_calls urlhaus-api)$(feodo_calls)" 11
+    check "$label: only page 1 was requested" "$(intel_calls otx.alienvault.com)" 1
+    check "$label: no byte of a key or a page marker reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c -e TESTKEY -e LEAKMARK)" 0
+}
+
+secrets_refusal() {
+    local label="$1"
+    age_stamps
+    run_fresh
+    check "$label: exit non-zero" "$status" 1
+    check "$label: named" "$(grep -c "secrets must be a root-owned directory" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    check "$label: no byte of a key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "$label: the unkeyed feed was still tried" "$(feodo_calls)" 1
 }
 
 intel_first_run_checks() {
@@ -435,6 +488,54 @@ intel_cases() {
     check "a secrets directory owned by another uid: refused" "$status" 1
     chown 0:0 "$work/compose/secrets"
     write_keys
+    rm -rf "$work/compose/secrets"
+    printf 'x\n' >"$work/compose/secrets"
+    secrets_refusal "a secrets path that is a regular file"
+    rm -f "$work/compose/secrets"
+    write_keys
+    mv "$work/compose/secrets" "$work/real-secrets"
+    ln -s "$work/real-secrets" "$work/compose/secrets"
+    secrets_refusal "a secrets path that is a symlink to a good directory"
+    rm -f "$work/compose/secrets"
+    ln -s secrets "$work/compose/secrets"
+    secrets_refusal "a secrets path that is a symlink loop"
+    rm -rf "$work/compose/secrets" "$work/real-secrets"
+    write_keys
+    chmod 0755 "$work/compose/secrets"
+    secrets_refusal "a secrets directory with mode 0755"
+    chmod 0700 "$work/compose/secrets"
+    chown 1:1 "$work/compose/secrets"
+    secrets_refusal "a secrets directory owned by uid 1"
+    chown 0:0 "$work/compose/secrets"
+    write_keys
+    rm -f "$work/compose/secrets/otx_api_key"
+    ln -s otx_api_key "$work/compose/secrets/otx_api_key"
+    age_stamps
+    run_fresh
+    check "an otx key that is a symlink loop: refused" "$status" 1
+    check "an otx key that is a symlink loop: named" "$(grep -c 'otx_api_key is not a regular file' "$work/err.log")" 1
+    check "an otx key that is a symlink loop: the other feeds were still tried" "$(intel_calls urlhaus-api)$(feodo_calls)" 11
+    rm -f "$work/compose/secrets/otx_api_key"
+    ln -s "$work/nowhere" "$work/compose/secrets/otx_api_key"
+    age_stamps
+    run_fresh
+    check "an otx key that is a dangling symlink: refused" "$status" 1
+    check "an otx key that is a dangling symlink: named" "$(grep -c 'otx_api_key is not a regular file' "$work/err.log")" 1
+    write_keys
+    rm -rf "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "no secrets directory at all: exit 0" "$status" 0
+    check "no secrets directory: urlhaus skipped by name" "$(grep -c "urlhaus.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
+    check "no secrets directory: otx skipped by name" "$(grep -c "otx.json: skipped, .*otx_api_key is absent" "$work/out.log")" 1
+    check "no secrets directory: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    mkdir "$work/compose/secrets"
+    chmod 0700 "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "a good secrets directory without the keys: exit 0" "$status" 0
+    check "a good secrets directory without the keys: both keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 2
+    write_keys
 
     fi
     if want fail; then
@@ -481,7 +582,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "an otx next on another host: exit non-zero" "$status" 1
-    check "an otx next on another host: named" "$(grep -c 'the next link of page 1 is not the expected one' "$work/err.log")" 1
+    check "an otx next on another host: named" "$(grep -c -e 'unexpected next' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "an otx next on another host: the other host is never fetched" "$(intel_calls evil.example)" 0
     check "an otx next on another host: only page 1 was fetched" "$(intel_calls otx.alienvault.com)" 1
     rm -f "$fixtures/otx.nextwrong"
@@ -490,6 +591,74 @@ intel_cases() {
     run_fresh
     check "an otx next that is a number: refused" "$status" 1
     rm -f "$fixtures/otx.nextnumber"
+    GOOD='{"count":1,"next":null,"results":[{"id":"page1","tag":"one"}]}'
+    NEXT='{"count":2,"next":"https://@TAIL@","results":[{"id":"page1","tag":"one"}]}'
+    otx_refusal "two concatenated objects" 'not exactly one JSON value' "$GOOD$GOOD"
+    otx_refusal "an array then a page" 'not exactly one JSON value' "[]$GOOD"
+    otx_refusal "three objects" 'not exactly one JSON value' "$GOOD$GOOD$GOOD"
+    otx_refusal "two objects then garbage: the third value is never read" 'not exactly one JSON value' "$GOOD$GOOD"garbage
+    otx_refusal "an empty body" 'not exactly one JSON value' ''
+    otx_refusal "a blank body" 'not exactly one JSON value' $'\n  \n'
+    otx_refusal "a page then garbage" 'Invalid numeric literal' "$GOOD"garbage
+    otx_refusal "a page then a bracket" "Unmatched ']'" "$GOOD]"
+    otx_refusal "garbage then a page" 'Invalid numeric literal' garbage"$GOOD"
+    otx_refusal "a page then a second page whose next is the expected one" 'not exactly one JSON value' "$NEXT$GOOD"
+    otx_refusal "a lone string" 'not a page object' '"LEAKMARK"'
+    otx_refusal "a lone true" 'not a page object' 'true'
+    otx_refusal "a lone number" 'not a page object' '5'
+    otx_refusal "an object without next" 'no next field' '{"count":1,"results":[]}'
+    otx_refusal "a next of false" 'unexpected next' '{"next":false}'
+    otx_refusal "an empty next" 'unexpected next' '{"next":""}'
+    otx_refusal "a next that is a number" 'unexpected next' '{"next":7}'
+    otx_refusal "a next that is an array" 'unexpected next' '{"next":["x"]}'
+    otx_refusal "a next with a trailing LF" 'unexpected next' '{"next":"https://@TAIL@\n"}'
+    otx_refusal "a next with a trailing CR" 'unexpected next' '{"next":"https://@TAIL@\r"}'
+    otx_refusal "a next with a trailing NUL" 'unexpected next' '{"next":"https://@TAIL@\u0000"}'
+    otx_refusal "a next with a trailing space" 'unexpected next' '{"next":"https://@TAIL@ "}'
+    otx_refusal "a next with a trailing tab" 'unexpected next' '{"next":"https://@TAIL@\t"}'
+    otx_refusal "a next with a leading space" 'unexpected next' '{"next":" https://@TAIL@"}'
+    otx_refusal "a next in upper case" 'unexpected next' '{"next":"HTTPS://@TAIL@"}'
+    otx_refusal "a next with an extra parameter" 'unexpected next' '{"next":"https://@TAIL@&x=1"}'
+    otx_refusal "a next with another page number" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=3"}'
+    otx_refusal "a next with another parameter order" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?modified_since=@SINCE@&limit=50&page=2"}'
+    otx_refusal "a next with a lower case percent encoding" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3a00%3a00&page=2"}'
+    otx_refusal "a next with a fragment" 'unexpected next' '{"next":"https://@TAIL@#x"}'
+    otx_refusal "a next with a userinfo" 'unexpected next' '{"next":"https://x@@TAIL@"}'
+    otx_refusal "a next with a dot-dot" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/../v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=2"}'
+    otx_refusal "a next on a look-alike host" 'unexpected next' '{"next":"https://otx.alienvault.com.evil.example/api/v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=2"}'
+    check "a refused next is never requested" "$(intel_calls evil.example)" 0
+    otx_refusal "a duplicate next key whose last value is wrong" 'unexpected next' '{"next":null,"next":"https://evil.example/"}'
+    otx_body '{"next":"https://evil.example/","next":null}'
+    age_stamps
+    run_fresh
+    check "a duplicate next key whose last value is null: the last wins, the run ends" "$status" 0
+    check "a duplicate next key: one page joined" "$(jq -c length "$intel/otx.json")" 1
+    otx_body "   $GOOD   "$'\n'
+    age_stamps
+    run_fresh
+    check "a page with spaces and a trailing LF around it: accepted" "$status" 0
+    check "a page with spaces and a trailing LF: one page joined" "$(jq -c length "$intel/otx.json")" 1
+    otx_body "$GOOD"$'\n'
+    age_stamps
+    run_fresh
+    check "a single page with next null: accepted, one request" "$(jq -c length "$intel/otx.json")$(intel_calls otx.alienvault.com)" 11
+    otx_body '{"next":"\u0068ttps://@TAIL@","results":[{"id":"page1"}]}'
+    age_stamps
+    run_fresh
+    check "a next whose decoded text equals the expected one is accepted" "$status" 0
+    check "a next written with an escape: both pages joined" "$(jq -c '[length, .[1].results[0].id]' "$intel/otx.json")" '[2,"page2"]'
+    check "a next written with an escape: root fetched its own page 2 URL" \
+        "$(grep -h '^url = ' "$work"/stubs/calls/*.config | grep -c -x -e 'url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00&page=2"')" 1
+    check "a next written with an escape: no peer escape reaches a request" "$(cat "$work"/stubs/calls/*.config | grep -c -F '\u0068')" 0
+    rm -f "$fixtures/otx.body.1"
+    printf '#!/bin/bash\ncat >/dev/null\nprintf "weird\\n"\n' >"$work/stubs/jq-weird"
+    chmod 0755 "$work/stubs/jq-weird"
+    TEST_JQ="$work/stubs/jq-weird"
+    age_stamps
+    run_fresh
+    check "an unknown verdict: exit non-zero" "$status" 1
+    check "an unknown verdict: named" "$(grep -c 'is neither last nor more' "$work/err.log")" 1
+    TEST_JQ=/usr/bin/jq
     TEST_OTX_TOTAL=300
     : >"$fixtures/otx.endless"
     age_stamps
@@ -686,6 +855,16 @@ if [ "$name" = otx ]; then
     if [ "$page" -ge "$pages" ] && [ ! -e "$STUB_DIR/fixtures/otx.endless" ]; then next=null; else next="\"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=$since&page=$((page + 1))\""; fi
     if [ -e "$STUB_DIR/fixtures/otx.nextwrong" ]; then next='"https://evil.example/api/v1/pulses/subscribed?limit=50&page=2"'; fi
     if [ -e "$STUB_DIR/fixtures/otx.nextnumber" ]; then next=7; fi
+    if [ -e "$STUB_DIR/fixtures/otx.body.$page" ]; then
+        shopt -u patsub_replacement 2>/dev/null || true
+        tail_text="otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=$since&page=$((page + 1))"
+        body="$(cat "$STUB_DIR/fixtures/otx.body.$page"; printf x)"
+        body="${body%x}"
+        body="${body//@TAIL@/"$tail_text"}"
+        body="${body//@SINCE@/"$since"}"
+        printf '%s' "$body"
+        exit 0
+    fi
     printf '{"count":2,"next":%s,"results":[{"id":"page%s","tag":"%s"}]}\n' "$next" "$page" "$tag"
     exit 0
 fi
