@@ -283,6 +283,95 @@ pub fn find_exec_filename_offset(data: &[u8]) -> Result<u32, Unsupported> {
 }
 
 
+pub const CGROUP_STRUCT: &str = "trace_event_raw_cgroup";
+
+
+pub const REASON_CGROUP_MISSING: &str = "BTF has no struct trace_event_raw_cgroup";
+
+
+pub const REASON_CGROUP_DUPLICATE: &str = "duplicate struct trace_event_raw_cgroup";
+
+
+pub const CGROUP_GLOBAL_COUNT: usize = 4;
+
+
+pub const CGROUP_ROOT: MemberSpec = MemberSpec {
+    structure: CGROUP_STRUCT,
+    member: "root",
+    rule: Rule::Int(INT_BYTES),
+    missing: "struct trace_event_raw_cgroup has no root member",
+    bad: "struct trace_event_raw_cgroup root is not a 4-byte aligned integer inside the struct",
+};
+
+
+pub const CGROUP_LEVEL: MemberSpec = MemberSpec {
+    structure: CGROUP_STRUCT,
+    member: "level",
+    rule: Rule::Int(INT_BYTES),
+    missing: "struct trace_event_raw_cgroup has no level member",
+    bad: "struct trace_event_raw_cgroup level is not a 4-byte aligned integer inside the struct",
+};
+
+
+pub const CGROUP_ID: MemberSpec = MemberSpec {
+    structure: CGROUP_STRUCT,
+    member: "id",
+    rule: Rule::Int(LONG_BYTES),
+    missing: "struct trace_event_raw_cgroup has no id member",
+    bad: "struct trace_event_raw_cgroup id is not an 8-byte aligned integer inside the struct",
+};
+
+
+pub const CGROUP_PATH_LOC: MemberSpec = MemberSpec {
+    structure: CGROUP_STRUCT,
+    member: "__data_loc_path",
+    rule: Rule::Int(INT_BYTES),
+    missing: "struct trace_event_raw_cgroup has no __data_loc_path member",
+    bad: "struct trace_event_raw_cgroup __data_loc_path is not a 4-byte aligned integer inside the struct",
+};
+
+
+/// Offsets in bytes of the `cgroup_mkdir` tracepoint's own members inside its raw event struct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CgroupOffsets {
+    pub root: u32,
+    pub level: u32,
+    pub id: u32,
+    pub path_loc: u32,
+}
+
+
+/// The tracepoint member offsets the cgroup program reads; a struct defined twice, missing, or a member of another shape is a fixed refusal (the cgroup probe is then unavailable, never the exec probe).
+pub fn find_cgroup_offsets(data: &[u8]) -> Result<CgroupOffsets, Unsupported> {
+    let parsed = parse_structs(data, &[CGROUP_STRUCT])?;
+    let lookup = lookup_of(&parsed);
+    let repeated = parsed.duplicated.first().copied().unwrap_or(false);
+    (!repeated).then_some(()).ok_or(Unsupported(REASON_CGROUP_DUPLICATE))?;
+    let body = parsed.found.first().copied().flatten().ok_or(Unsupported(REASON_CGROUP_MISSING))?;
+    let members = members_of(lookup.types, &body);
+    let read = |spec: &MemberSpec| {
+        member_offset(&lookup, &members, &body, (spec.member, spec.missing), spec.rule).map_err(|error| shape_reason(error, spec))
+    };
+    Ok(CgroupOffsets {
+        root: read(&CGROUP_ROOT)?,
+        level: read(&CGROUP_LEVEL)?,
+        id: read(&CGROUP_ID)?,
+        path_loc: read(&CGROUP_PATH_LOC)?,
+    })
+}
+
+
+/// The rodata globals of the cgroup program, as name and value; the names are the `static` items of `ebpf/src/main.rs`.
+pub fn cgroup_globals(offsets: &CgroupOffsets) -> [(&'static str, u64); CGROUP_GLOBAL_COUNT] {
+    [
+        ("CGROUP_ROOT_OFFSET", u64::from(offsets.root)),
+        ("CGROUP_LEVEL_OFFSET", u64::from(offsets.level)),
+        ("CGROUP_ID_OFFSET", u64::from(offsets.id)),
+        ("CGROUP_PATH_LOC_OFFSET", u64::from(offsets.path_loc)),
+    ]
+}
+
+
 /// Opens the BTF file once and reads the exec filename offset from that handle.
 pub fn read_exec_filename_offset(path: &Path) -> Result<u32, Unsupported> {
     let file = open_btf(path)?;

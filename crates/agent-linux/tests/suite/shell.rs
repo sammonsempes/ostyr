@@ -2,8 +2,9 @@ use crate::support::{captured_logs, scoped_logging};
 use crate::types::TestResult;
 use agent_channel::agent_app::AgentFile;
 use agent_linux::shell::{
-    broken_dial, fault_of, judge_bytes, prepared_dial, read_switch, read_switch_bytes, read_switch_with, shell_dial, store_path, switch_enabled,
-    switch_fn, switch_path, SwitchCause, SwitchState, DISABLED_BYTES, ENABLED_BYTES, MAX_SWITCH_BYTES, SWITCH_FILE,
+    broken_claim, broken_dial, fault_of, judge_bytes, prepared_claim, prepared_dial, read_switch, read_switch_bytes, read_switch_with, shell_claim,
+    shell_dial, store_path, switch_enabled, switch_fn, switch_path, SwitchCause, SwitchState, DISABLED_BYTES, ENABLED_BYTES, MAX_SWITCH_BYTES,
+    SWITCH_FILE,
 };
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use std::fs::{self, File};
@@ -289,6 +290,33 @@ async fn the_shell_dial_is_built_once_from_the_agent_file() -> TestResult {
     assert!(matches!(broken().await, Err(agent_channel::error::ChannelError::Io { .. })));
     let direct = broken_dial(&missing);
     assert!(direct().await.is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_shell_claim_is_built_once_and_refuses_without_readable_keys() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let agent = agent_with(directory.path(), "127.0.0.1:1")?;
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let prepared = prepared_claim(&agent)?;
+    assert!(matches!(
+        prepared(channel.clone(), "key".to_owned(), "session".to_owned()).await,
+        Err(agent_channel::error::ChannelError::ShellClaim)
+    ));
+    let missing = AgentFile {
+        certificate: directory.path().join("absent.crt"),
+        ..agent_with(directory.path(), "127.0.0.1:1")?
+    };
+    assert!(prepared_claim(&missing).is_err());
+    let fallback = shell_claim(&missing);
+    assert!(matches!(
+        fallback(channel.clone(), "key".to_owned(), "session".to_owned()).await,
+        Err(agent_channel::error::ChannelError::ShellClaim)
+    ));
+    let direct = broken_claim();
+    assert!(direct(channel, "key".to_owned(), "session".to_owned()).await.is_err());
     Ok(())
 }
 

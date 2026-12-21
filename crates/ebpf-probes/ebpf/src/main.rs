@@ -3,7 +3,7 @@
 #![feature(asm_experimental_arch)]
 
 use aya_ebpf::bindings::path;
-use aya_ebpf::helpers::generated::bpf_probe_read_kernel_str;
+use aya_ebpf::helpers::generated::{bpf_get_current_cgroup_id, bpf_probe_read_kernel_str};
 use aya_ebpf::helpers::{
     bpf_d_path, bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_ns,
     bpf_probe_read_kernel,
@@ -30,7 +30,7 @@ const COMM_WORD_BYTES: usize = 4;
 const COMM_WORDS: usize = 4;
 
 
-const EXEC_HEADER_WORDS: usize = 12;
+const EXEC_HEADER_WORDS: usize = 14;
 
 
 const EXEC_PATH_BYTES: usize = 256;
@@ -57,7 +57,28 @@ const FILENAME_READ_ERROR: u32 = 2;
 const FILENAME_UNAVAILABLE_STATUS: u32 = 4;
 
 
+const CGROUP_RING_BYTES: u32 = 64 * 1024;
+
+
+const CGROUP_HEADER_WORDS: usize = 5;
+
+
+const CGROUP_PATH_BYTES: usize = 256;
+
+
+const CGROUP_RECORD_BYTES: usize = CGROUP_HEADER_WORDS * COMM_WORD_BYTES + CGROUP_PATH_BYTES;
+
+
+const DEFAULT_HIERARCHY_ROOT: u32 = 0;
+
+
+const ROOT_UID: u32 = 0;
+
+
 const FILE_RING_BYTES: u32 = 256 * 1024;
+
+
+const DECOY_RING_BYTES: u32 = 16 * 1024;
 
 
 const FILE_RECORD_KIND: u32 = 3;
@@ -115,6 +136,22 @@ static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
 
 #[no_mangle]
 static EXEC_FILENAME_LOC_OFFSET: u64 = FILENAME_UNAVAILABLE;
+
+
+#[no_mangle]
+static CGROUP_ROOT_OFFSET: u64 = FILENAME_UNAVAILABLE;
+
+
+#[no_mangle]
+static CGROUP_LEVEL_OFFSET: u64 = FILENAME_UNAVAILABLE;
+
+
+#[no_mangle]
+static CGROUP_ID_OFFSET: u64 = FILENAME_UNAVAILABLE;
+
+
+#[no_mangle]
+static CGROUP_PATH_LOC_OFFSET: u64 = FILENAME_UNAVAILABLE;
 
 
 #[no_mangle]
@@ -190,11 +227,27 @@ static EXEC_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 
 #[map]
+static CGROUP_EVENTS: RingBuf = RingBuf::with_byte_size(CGROUP_RING_BYTES, 0);
+
+
+#[map]
+static CGROUP_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+
+#[map]
 static FILE_EVENTS: RingBuf = RingBuf::with_byte_size(FILE_RING_BYTES, 0);
 
 
 #[map]
 static FILE_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+
+#[map]
+static DECOY_EVENTS: RingBuf = RingBuf::with_byte_size(DECOY_RING_BYTES, 0);
+
+
+#[map]
+static DECOY_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 
 #[map]
@@ -256,6 +309,8 @@ fn build_record(status: u32, length: u32) -> [u32; EXEC_HEADER_WORDS] {
     let uid_gid = bpf_get_current_uid_gid();
     // SAFETY: the helper takes no argument and returns the monotonic clock.
     let monotonic_ns = unsafe { bpf_ktime_get_ns() };
+    // SAFETY: the helper takes no argument and returns an integer; no pointer is passed or read.
+    let cgroup_id = unsafe { bpf_get_current_cgroup_id() };
     let [comm_0, comm_1, comm_2, comm_3] = comm_words();
     [
         pid_tgid.wrapping_shr(WORD_BITS) as u32,
@@ -270,6 +325,8 @@ fn build_record(status: u32, length: u32) -> [u32; EXEC_HEADER_WORDS] {
         comm_3,
         status,
         length,
+        cgroup_id as u32,
+        cgroup_id.wrapping_shr(WORD_BITS) as u32,
     ]
 }
 
@@ -307,22 +364,31 @@ fn copy_filename(context: &TracePointContext, name: &mut [u8], location: u32) ->
 }
 
 
-fn location_word(context: &TracePointContext, at: usize) -> Option<u32> {
-    // SAFETY: read_at copies four bytes from the context through bpf_probe_read_kernel, which faults safely, so an offset that is not readable gives Err and never a crash.
-    unsafe { context.read_at::<u32>(at) }.ok()
+fn tracepoint_word<Word>(context: &TracePointContext, global: &'static u64) -> Option<Word> {
+    let offset = global_value(global);
+    if offset == FILENAME_UNAVAILABLE {
+        None
+    } else {
+        // SAFETY: read_at copies size_of::<Word>() bytes from the context through bpf_probe_read_kernel, which faults safely, so an offset that is not readable gives Err and never a crash; Word is only ever u32 or u64, which accept any bit pattern.
+        usize::try_from(offset).ok().and_then(|at| unsafe { context.read_at::<Word>(at) }.ok())
+    }
 }
 
 
-fn read_filename(context: &TracePointContext, name: &mut [u8]) -> (u32, u32) {
-    let offset = global_value(&EXEC_FILENAME_LOC_OFFSET);
-    if offset == FILENAME_UNAVAILABLE {
+fn read_name(context: &TracePointContext, name: &mut [u8], global: &'static u64) -> (u32, u32) {
+    if global_value(global) == FILENAME_UNAVAILABLE {
         (FILENAME_UNAVAILABLE_STATUS, 0)
     } else {
-        match usize::try_from(offset).ok().and_then(|at| location_word(context, at)) {
+        match tracepoint_word::<u32>(context, global) {
             Some(word) => copy_filename(context, name, word),
             None => (FILENAME_READ_ERROR, 0),
         }
     }
+}
+
+
+fn read_filename(context: &TracePointContext, name: &mut [u8]) -> (u32, u32) {
+    read_name(context, name, &EXEC_FILENAME_LOC_OFFSET)
 }
 
 
@@ -357,6 +423,56 @@ fn emit_exec(context: &TracePointContext) {
 #[tracepoint(name = "sched_process_exec", category = "sched")]
 pub fn sched_process_exec(context: TracePointContext) -> u32 {
     emit_exec(&context);
+    0
+}
+
+
+fn cgroup_header(id: u64, level: u32, status: u32, length: u32) -> [u32; CGROUP_HEADER_WORDS] {
+    [id as u32, id.wrapping_shr(WORD_BITS) as u32, level, status, length]
+}
+
+
+fn fill_cgroup_record(bytes: &mut [u8], context: &TracePointContext, id: u64, level: u32) -> Option<()> {
+    bytes.fill(0);
+    let (header, path_bytes) = bytes.split_at_mut_checked(CGROUP_HEADER_WORDS * COMM_WORD_BYTES)?;
+    let (status, length) = read_name(context, path_bytes, &CGROUP_PATH_LOC_OFFSET);
+    if status & (FILENAME_READ_ERROR | FILENAME_UNAVAILABLE_STATUS) != 0 {
+        path_bytes.fill(0);
+    }
+    let words = cgroup_header(id, level, status, length).map(u32::to_le_bytes);
+    header.iter_mut().zip(words.as_flattened()).for_each(|(slot, byte)| *slot = *byte);
+    Some(())
+}
+
+
+fn emit_cgroup(context: &TracePointContext, id: u64, level: u32) {
+    match CGROUP_EVENTS.reserve_bytes(CGROUP_RECORD_BYTES, 0) {
+        Some(mut entry) => {
+            if fill_cgroup_record(&mut entry, context, id, level).is_some() {
+                entry.submit(0);
+            } else {
+                entry.discard(0);
+                count_drop(&CGROUP_DROPS);
+            }
+        }
+        None => count_drop(&CGROUP_DROPS),
+    }
+}
+
+
+#[tracepoint(name = "cgroup_mkdir", category = "cgroup")]
+pub fn cgroup_mkdir(context: TracePointContext) -> u32 {
+    let default_hierarchy = tracepoint_word::<u32>(&context, &CGROUP_ROOT_OFFSET) == Some(DEFAULT_HIERARCHY_ROOT);
+    let creator_is_root = bpf_get_current_uid_gid() as u32 == ROOT_UID;
+    if default_hierarchy && creator_is_root {
+        match (
+            tracepoint_word::<u64>(&context, &CGROUP_ID_OFFSET),
+            tracepoint_word::<u32>(&context, &CGROUP_LEVEL_OFFSET),
+        ) {
+            (Some(id), Some(level)) => emit_cgroup(&context, id, level),
+            _ => count_drop(&CGROUP_DROPS),
+        }
+    }
     0
 }
 
@@ -399,6 +515,7 @@ fn is_unlinked(dentry: *const u8) -> bool {
 }
 
 
+#[inline(always)]
 fn file_header(file: *const u8, flags: u32, mode: u32, status: u32, identity: &[u32; DECOY_KEY_WORDS]) -> [u32; FILE_HEADER_WORDS] {
     let [device, inode_low, inode_high, _] = *identity;
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -424,6 +541,7 @@ fn file_header(file: *const u8, flags: u32, mode: u32, status: u32, identity: &[
 }
 
 
+#[inline(always)]
 fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) -> Option<()> {
     bytes.fill(0);
     let (header, path_bytes) = bytes.split_at_mut_checked(FILE_HEADER_WORDS * COMM_WORD_BYTES)?;
@@ -453,16 +571,28 @@ fn is_own_tgid() -> bool {
 }
 
 
-fn record_file(file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) {
-    match FILE_EVENTS.reserve_bytes(FILE_RECORD_BYTES, 0) {
+#[inline(always)]
+fn record_file(
+    (ring, drops): (&RingBuf, &PerCpuArray<u64>),
+    file: *const u8,
+    flags: u32,
+    mode: u32,
+    status_bits: u32,
+    identity: &[u32; DECOY_KEY_WORDS],
+) {
+    let count_discard = status_bits & STATUS_DECOY != 0;
+    match ring.reserve_bytes(FILE_RECORD_BYTES, 0) {
         Some(mut entry) => {
             if fill_file_record(&mut entry, file, flags, mode, status_bits, identity).is_some() {
                 entry.submit(0);
             } else {
                 entry.discard(0);
+                if count_discard {
+                    count_drop(drops);
+                }
             }
         }
-        None => count_drop(&FILE_DROPS),
+        None => count_drop(drops),
     }
 }
 
@@ -493,7 +623,12 @@ fn emit_file(file: *const u8) {
         } else {
             decoy.iter().for_each(|slot| count_decoy_hit(*slot));
             let status_bits = if decoy.is_some() { STATUS_DECOY } else { 0 };
-            record_file(file, flags, mode, status_bits, &identity);
+            let target = if decoy.is_some() {
+                (&DECOY_EVENTS, &DECOY_DROPS)
+            } else {
+                (&FILE_EVENTS, &FILE_DROPS)
+            };
+            record_file(target, file, flags, mode, status_bits, &identity);
         }
     }
 }

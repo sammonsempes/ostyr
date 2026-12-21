@@ -35,6 +35,7 @@ pub struct DecoyLosses {
     pub kept: u64,
     pub skipped_lines: u64,
     pub lost: u64,
+    pub ring_dropped: u64,
 }
 
 
@@ -176,7 +177,7 @@ pub fn kernel_own_tgid(own: &OwnProcess) -> u32 {
 pub fn file_own_skipped(drains: &[ProbeDrain]) -> Option<KernelDropped> {
     drains.iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(_) => entry.own_skipped,
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 
@@ -299,6 +300,7 @@ pub fn file_status_line(
                 "decoy_kept": losses.decoy.kept,
                 "decoy_skipped_lines": losses.decoy.skipped_lines,
                 "decoy_lost": losses.decoy.lost,
+                "decoy_ring_dropped": losses.decoy.ring_dropped,
                 "own_agent": own_agent,
                 "own_agent_kernel": own_kernel.skipped,
                 "own_agent_kernel_unknown": own_kernel.unknown,
@@ -413,6 +415,13 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
 }
 
 
+/// Sets the probe thread's stop flag and sends the error to the controller; a controller already gone is logged.
+pub fn stop_with_error(stop: &AtomicBool, failures: &Sender<io::Error>, error: io::Error) {
+    stop.store(true, Ordering::Relaxed);
+    failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+}
+
+
 /// `deliver_file` for the probe thread: a failing write sets `stop` and reports the error, and the state keeps the drain's report counts.
 pub fn deliver_file_or_stop(
     sink: &ExecSink,
@@ -423,8 +432,7 @@ pub fn deliver_file_or_stop(
 ) -> FileDelivery {
     deliver_file(sink, state.clone(), drained).unwrap_or_else(|error| {
         tracing::error!(%error, "file spool write failed, the probe stops");
-        stop.store(true, Ordering::Relaxed);
-        failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+        stop_with_error(stop, failures, error);
         FileDelivery {
             losses: add_file_report(state.losses, &drained.report),
             ..state
@@ -437,7 +445,7 @@ pub fn deliver_file_or_stop(
 pub fn file_hits(drains: &[ProbeDrain]) -> Option<&Vec<DecoyHit>> {
     drains.iter().find_map(|entry| match entry.drained {
         ProbeDrained::File(_) => entry.decoy_hits.as_ref(),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 
@@ -458,11 +466,67 @@ pub fn decoy_lost_line(text: &str, timestamp: &str, host: Option<&str>) -> Strin
 }
 
 
+/// What one decoy-ring drain left after its own spool write: the records that reached the spool (the only ones the ledger may count as delivered) and its own losses.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DecoyRingOutcome {
+    pub delivered: Vec<FileRecord>,
+    pub batch: FileBatch,
+    pub spool_full: u64,
+    pub ring_dropped: u64,
+}
+
+
+/// The decoy ring of a poll's file entry (none when the probe has no decoy ring).
+pub fn decoy_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
+    drains.iter().find_map(|entry| match entry.drained {
+        ProbeDrained::File(_) => entry.decoy_drained.as_ref(),
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
+    })
+}
+
+
+/// How many decoy records the ring lost in a poll: the delta, or one for a counter that could not be read or went down (loud, never 0).
+pub fn ring_loss_count(dropped: KernelDropped) -> u64 {
+    match dropped {
+        KernelDropped::Counted(count) => count,
+        KernelDropped::Unknown | KernelDropped::CounterWentDown => 1,
+    }
+}
+
+
+/// The text of the decoy line written when the decoy ring overflowed: the ring and the count, never a path or a decoy.
+pub fn ring_lost_text(count: u64) -> String {
+    format!("decoy ring dropped {count} records")
+}
+
+
+/// Writes one poll's decoy-ring records, and the ring-overflow line when the kernel counted a drop, in their own `append_within` against the whole `max_spool_bytes`, before the file batch; a refused write leaves the records undelivered for the ledger and counts them `spool_full`.
+pub fn deliver_decoy_ring(sink: &ExecSink, drained: &Drained<FileRecord>, now: u64) -> io::Result<DecoyRingOutcome> {
+    let batch = file_lines(&drained.records, (sink.offset)(), sink.line_limit, &sink.own, sink.host.as_deref());
+    let ring_dropped = ring_loss_count(drained.report.kernel_dropped);
+    let loss: Vec<String> = status_timestamp((sink.offset)(), now)
+        .iter()
+        .filter(|_| ring_dropped > 0)
+        .map(|stamp| decoy_lost_line(&ring_lost_text(ring_dropped), stamp, sink.host.as_deref()))
+        .collect();
+    let lines: Vec<String> = batch.lines.iter().cloned().chain(loss).collect();
+    let written = append_within(&sink.lock, &sink.spool, &sink.sending, sink.settings.load().max_spool_bytes, &lines)?;
+    let delivered = if written { drained.records.clone() } else { Vec::new() };
+    let spool_full = if written { 0 } else { count(lines.len()) };
+    Ok(DecoyRingOutcome {
+        delivered,
+        batch,
+        spool_full,
+        ring_dropped,
+    })
+}
+
+
 /// The file drain of a poll, when the file probe is attached.
 pub fn file_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
     drains.iter().find_map(|entry| match &entry.drained {
         ProbeDrained::File(drained) => Some(drained),
-        ProbeDrained::Exec(_) => None,
+        ProbeDrained::Exec(_) | ProbeDrained::Cgroup(_) => None,
     })
 }
 

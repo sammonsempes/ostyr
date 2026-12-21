@@ -11,6 +11,8 @@ pub mod attach_ticket;
 pub mod attach_ticket_model;
 pub mod audit;
 pub mod backend;
+pub mod bridge;
+pub mod bridge_model;
 pub mod claim_check;
 pub mod claim_model;
 pub mod claim_responder;

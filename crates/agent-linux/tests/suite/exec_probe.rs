@@ -42,6 +42,12 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 
+const THREE_RECORDS: u64 = 3;
+
+
+const TWO_BAD_TIMES: u64 = 2;
+
+
 const SPIN_CAP: u32 = 60_000;
 
 
@@ -131,6 +137,7 @@ fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
         drained: ProbeDrained::Exec(drained),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -264,6 +271,7 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
         spawn: spawn_thread,
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: base.with_extension("spool"),
             sending: base.with_extension("sending"),
             lock: SpoolLock::default(),
@@ -702,6 +710,7 @@ async fn a_failing_spool_write_of_the_probe_ends_the_controller_with_the_error()
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -805,6 +814,7 @@ fn fresh_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
     ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: directory.join("spool"),
             sending: directory.join("sending"),
             ..base.sink
@@ -908,6 +918,7 @@ async fn a_spool_failure_joins_the_probe_and_audits_its_unload_before_the_agent_
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_held_until_released).sink
         },
@@ -1419,6 +1430,7 @@ fn file_poll_skipping(own_skipped: Option<KernelDropped>) -> Vec<ProbeDrain> {
         }),
         own_skipped,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -1446,6 +1458,7 @@ fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, B
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1514,6 +1527,7 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1567,6 +1581,7 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1694,6 +1709,7 @@ fn failure_after_the_stop_reaches_the_controller(probe: ProbeFn) -> TestResult {
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -1907,6 +1923,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     let full = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: 1,
                 ..SourceSettings::default()
@@ -1923,6 +1940,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     let far = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             offset: far_offset,
             ..env.sink.clone()
         },
@@ -1934,6 +1952,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
     let broken = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..env.sink.clone()
         },
@@ -1965,8 +1984,8 @@ fn canary_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
 }
 
 
-fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
-    let drained = Drained {
+fn file_drained_of(records: Vec<FileRecord>) -> Drained<FileRecord> {
+    Drained {
         records,
         report: DrainReport {
             delivered: 0,
@@ -1977,12 +1996,18 @@ fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
             recursion_misses: RecursionMisses::Unsupported,
             more_pending: false,
         },
-    };
+    }
+}
+
+
+fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
+    let drained = file_drained_of(records);
     vec![ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -2113,6 +2138,7 @@ fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_contro
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -2198,17 +2224,30 @@ fn decoy_record() -> FileRecord {
 }
 
 
-fn decoy_poll(records: Vec<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
-    file_poll_of(records)
+fn ring_drained(records: Vec<FileRecord>, dropped: KernelDropped) -> Drained<FileRecord> {
+    let mut drained = file_drained_of(records);
+    drained.report.kernel_dropped = dropped;
+    drained
+}
+
+
+fn decoy_poll_with(file_records: Vec<FileRecord>, ring: Drained<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
+    file_poll_of(file_records)
         .into_iter()
         .map(|entry| ProbeDrain {
             decoy_hits: Some(vec![DecoyHit {
                 key: [DECOY_DEVICE, u32::try_from(DECOY_INODE).unwrap_or(0), 0, 0],
                 hits,
             }]),
+            decoy_drained: Some(ring.clone()),
             ..entry
         })
         .collect()
+}
+
+
+fn decoy_poll(records: Vec<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
+    decoy_poll_with(Vec::new(), ring_drained(records, KernelDropped::Counted(0)), hits)
 }
 
 
@@ -2224,6 +2263,7 @@ fn decoy_step_env(directory: &Path, clock: fn() -> u64) -> ProbeEnv {
         },
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             monotonic: clock,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
@@ -2336,6 +2376,244 @@ fn a_decoy_read_that_was_delivered_is_never_reported_lost() -> TestResult {
 }
 
 
+const SMALL_SPOOL_BYTES: u64 = 16_000;
+
+
+const FLOOD_RECORDS: usize = 12;
+
+
+const BACKLOG_LINES: usize = 100;
+
+
+const RING_DROPPED: u64 = 5;
+
+
+fn thread_for(env: &ProbeEnv) -> ThreadDelivery {
+    ThreadDelivery {
+        sink: env.sink.clone(),
+        state: Delivery::default(),
+        file_state: FileDelivery::default(),
+        canary: CanaryState::default(),
+        decoy: DecoyBook::default(),
+    }
+}
+
+
+fn attached_report() -> Attached {
+    Attached {
+        unavailable: Vec::new(),
+        create_unseen: true,
+    }
+}
+
+
+fn one_step(env: &ProbeEnv, thread: &mut ThreadDelivery, stop: &AtomicBool, drains: &[ProbeDrain]) -> std::sync::mpsc::Receiver<std::io::Error> {
+    let (state_sender, _states) = channel();
+    let (failure_sender, failures) = channel();
+    let step = FileStep {
+        env,
+        stop,
+        failures: &failure_sender,
+        states: &state_sender,
+    };
+    file_step(&step, thread, &attached_report(), drains);
+    failures
+}
+
+
+fn small_spool_env(directory: &Path) -> ProbeEnv {
+    let base = decoy_step_env(directory, fixed_clock);
+    ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: SMALL_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..base.sink.clone()
+        },
+        ..base
+    }
+}
+
+
+fn status_total(env: &ProbeEnv, field: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(spooled_datasets(env)?
+        .iter()
+        .filter_map(|event| event.pointer(&format!("/ostyr/file_probe/{field}")).and_then(serde_json::Value::as_u64))
+        .sum())
+}
+
+
+fn decoy_ring_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    Ok(spooled_datasets(env)?
+        .into_iter()
+        .filter(|event| event.pointer("/ostyr/file/decoy") == Some(&1.into()))
+        .collect())
+}
+
+
+#[test]
+fn a_decoy_record_reaches_the_spool_before_a_file_batch_the_file_cap_refuses() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = small_spool_env(directory.path());
+    fs::write(&env.sink.spool, "{\"backlog\":1}\n".repeat(BACKLOG_LINES))?;
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let flood: Vec<FileRecord> = (0..FLOOD_RECORDS).map(|_| file_record()).collect();
+    let drains = decoy_poll_with(flood, ring_drained(vec![decoy_record()], KernelDropped::Counted(0)), 1);
+    one_step(&env, &mut thread, &stop, &drains);
+    let events = spooled_datasets(&env)?;
+    let decoy_position = events.iter().position(|event| event.pointer("/ostyr/file/decoy") == Some(&1.into()));
+    assert_eq!(decoy_position, Some(BACKLOG_LINES), "{events:?}");
+    assert_eq!(
+        events.iter().filter(|event| event.pointer("/file/inode").is_some()).count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(status_total(&env, "spool_full")?, u64::try_from(FLOOD_RECORDS)?);
+    assert_eq!(status_total(&env, "decoy_ring_dropped")?, 0);
+    assert!(!stop.load(Ordering::Relaxed));
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_write_the_spool_refuses_is_not_counted_delivered_and_is_counted_spool_full() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = small_spool_env(directory.path());
+    let tiny = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: 1,
+                ..SourceSettings::default()
+            })),
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&tiny);
+    let stop = AtomicBool::new(false);
+    let drains = decoy_poll(vec![decoy_record()], 1);
+    one_step(&tiny, &mut thread, &stop, &drains);
+    let ledger = thread.decoy.ledgers.values().map(|ledger| ledger.delivered).sum::<u64>();
+    assert_eq!(ledger, 0);
+    assert_eq!(thread.file_state.losses.base.spool_full, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_record_left_on_the_file_ring_is_never_counted_delivered() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = decoy_step_env(directory.path(), fixed_clock);
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let drains = decoy_poll_with(vec![decoy_record()], ring_drained(Vec::new(), KernelDropped::Counted(0)), 1);
+    one_step(&env, &mut thread, &stop, &drains);
+    let ledger = thread.decoy.ledgers.values().map(|ledger| ledger.delivered).sum::<u64>();
+    assert_eq!(ledger, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_ring_drop_writes_one_named_decoy_line_and_counts_it() -> TestResult {
+    let _log = scoped_logging();
+    let cases = [
+        (KernelDropped::Counted(RING_DROPPED), RING_DROPPED),
+        (KernelDropped::Unknown, 1),
+        (KernelDropped::CounterWentDown, 1),
+    ];
+    cases.into_iter().try_for_each(|(dropped, count)| -> TestResult {
+        let directory = tempdir()?;
+        let env = decoy_step_env(directory.path(), fixed_clock);
+        let mut thread = thread_for(&env);
+        let stop = AtomicBool::new(false);
+        let drains = decoy_poll_with(Vec::new(), ring_drained(Vec::new(), dropped), 0);
+        one_step(&env, &mut thread, &stop, &drains);
+        let lines = decoy_ring_lines(&env)?;
+        let messages: Vec<&str> = lines
+            .iter()
+            .filter_map(|event| event.pointer("/message").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(messages, [format!("decoy ring dropped {count} records")]);
+        assert_eq!(status_total(&env, "decoy_ring_dropped")?, count);
+        assert_eq!(status_total(&env, "kernel_dropped")?, 0);
+        assert_eq!(status_total(&env, "counter_unknown")?, 0);
+        Ok(())
+    })
+}
+
+
+fn offset_out_of_range() -> i128 {
+    i128::MAX
+}
+
+
+#[test]
+fn the_decoy_ring_counts_its_own_agent_records_and_its_bad_times_apart() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = decoy_step_env(directory.path(), fixed_clock);
+    let env = ProbeEnv {
+        sink: ExecSink {
+            offset: offset_out_of_range,
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let own = FileRecord {
+        pid: OWN_PID,
+        ..decoy_record()
+    };
+    let drains = decoy_poll(vec![own, decoy_record(), decoy_record()], THREE_RECORDS);
+    one_step(&env, &mut thread, &stop, &drains);
+    assert_eq!(thread.file_state.own_agent, 1);
+    assert_eq!(thread.file_state.losses.base.bad_time, TWO_BAD_TIMES);
+    Ok(())
+}
+
+
+#[test]
+fn a_quiet_decoy_ring_writes_nothing_and_counts_no_drop() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = decoy_step_env(directory.path(), fixed_clock);
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    one_step(&env, &mut thread, &stop, &decoy_poll(Vec::new(), 0));
+    assert!(decoy_ring_lines(&env).is_err() || decoy_ring_lines(&env)?.is_empty());
+    assert_eq!(status_total(&env, "decoy_ring_dropped")?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_decoy_ring_write_stops_the_probe_and_reports_the_error() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = decoy_step_env(directory.path(), fixed_clock);
+    let broken = ProbeEnv {
+        sink: ExecSink {
+            spool: directory.path().to_path_buf(),
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&broken);
+    let stop = AtomicBool::new(false);
+    let failures = one_step(&broken, &mut thread, &stop, &decoy_poll(vec![decoy_record()], 1));
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(failures.try_recv().is_ok());
+    Ok(())
+}
+
+
 fn probe_asking_for_decoys(
     stop: &AtomicBool,
     _max_polls: u32,
@@ -2391,6 +2669,7 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
     let env = ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
+            cgroup: crate::support::no_cgroup_env(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -2412,5 +2691,177 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
     assert!(failures.try_recv().is_ok());
     drop(failures);
     deliver_decoy_losses(&step, &[(None, 1)], 0);
+    Ok(())
+}
+
+
+const WIRED_SCOPE: &str = "/system.slice/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope";
+
+
+const WIRED_SHOWN: &str = "0123456789ab";
+
+
+const WIRED_LEVEL: u32 = 2;
+
+
+const WIRED_ID: u64 = crate::cgroup::STREAM_ONLY_ID;
+
+
+const UNRESOLVED_KEY: &str = "/ostyr/exec_probe/cgroup/unresolved";
+
+
+fn wired_poll(with_mkdir: bool) -> Result<Vec<ProbeDrain>, Box<dyn std::error::Error>> {
+    let exec = Drained {
+        records: vec![ExecRecord {
+            pid: 1,
+            cgroup_id: WIRED_ID,
+            ..decode_exec(&[0; EXEC_RECORD_BYTES])?
+        }],
+        report: drained(1)?.report,
+    };
+    let mkdir = Drained {
+        records: if with_mkdir {
+            vec![ebpf_probes::record::CgroupRecord {
+                id: WIRED_ID,
+                level: WIRED_LEVEL,
+                path_status: ebpf_probes::record::FilenameStatus::Complete,
+                path_length: u32::try_from(WIRED_SCOPE.len() + 1)?,
+                path: WIRED_SCOPE.to_owned(),
+            }]
+        } else {
+            Vec::new()
+        },
+        report: drained(1)?.report,
+    };
+    Ok(vec![
+        ProbeDrain {
+            name: "exec",
+            drained: ProbeDrained::Exec(exec),
+            own_skipped: None,
+            decoy_hits: None,
+            decoy_drained: None,
+        },
+        ProbeDrain {
+            name: "cgroup",
+            drained: ProbeDrained::Cgroup(mkdir),
+            own_skipped: None,
+            decoy_hits: None,
+            decoy_drained: None,
+        },
+    ])
+}
+
+
+fn wired_run(
+    stop: &AtomicBool,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+    (unavailable, mkdir): (bool, bool),
+) -> ProbeResult {
+    let lost = [FileProbeUnavailable {
+        probe: "cgroup",
+        reason: LoadError::NotBuilt,
+    }];
+    attached(if unavailable { &lost } else { &[] }, false);
+    wired_poll(mkdir).into_iter().for_each(&mut *deliver);
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+fn probe_host(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (false, false))
+}
+
+
+fn probe_with_mkdir(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (false, true))
+}
+
+
+fn probe_without_the_cgroup_probe(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    wired_run(stop, attached, deliver, (true, false))
+}
+
+
+fn wired_lines(probe: ProbeFn, directory: &Path, tree: &crate::cgroup::Tree) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let base = fresh_environment(probe, directory);
+    let env = ProbeEnv {
+        sink: ExecSink {
+            cgroup: tree.env.clone(),
+            ..base.sink
+        },
+        ..base
+    };
+    let run = start(&env, 0)?;
+    let spool = env.sink.spool.clone();
+    wait_until(|| fs::read_to_string(&spool).is_ok_and(|text| text.contains("ostyr.exec")))?;
+    run.guard.stop.store(true, Ordering::Relaxed);
+    wait_until(|| run.handle.is_finished())?;
+    run.handle.join().map_err(|_| "the probe thread panicked")??;
+    Ok(fs::read_to_string(&spool)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+
+fn exec_rows(lines: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    lines
+        .iter()
+        .filter(|event| event.pointer("/event/dataset").and_then(serde_json::Value::as_str) == Some("ostyr.exec"))
+        .collect()
+}
+
+
+#[test]
+fn the_probe_thread_labels_an_exec_through_the_mkdir_stream_and_reports_a_blind_cgroup_probe() -> TestResult {
+    let tree = crate::cgroup::tree_parts()?;
+    let host_dir = tempdir()?;
+    let host = wired_lines(probe_host, host_dir.path(), &tree)?;
+    assert_eq!(exec_rows(&host).first().and_then(|line| line.pointer("/container/id")), None);
+    let streamed_dir = tempdir()?;
+    let streamed = wired_lines(probe_with_mkdir, streamed_dir.path(), &tree)?;
+    assert_eq!(
+        exec_rows(&streamed)
+            .first()
+            .and_then(|line| line.pointer("/container/id"))
+            .and_then(serde_json::Value::as_str),
+        Some(WIRED_SHOWN)
+    );
+    let blind_dir = tempdir()?;
+    let blind = wired_lines(probe_without_the_cgroup_probe, blind_dir.path(), &tree)?;
+    assert_eq!(exec_rows(&blind).first().and_then(|line| line.pointer("/container/id")), None);
+    let status = blind
+        .iter()
+        .filter_map(|line| line.pointer(UNRESOLVED_KEY).and_then(serde_json::Value::as_u64))
+        .max();
+    assert_eq!(status, Some(1));
+    let quiet = host
+        .iter()
+        .filter_map(|line| line.pointer(UNRESOLVED_KEY).and_then(serde_json::Value::as_u64))
+        .max();
+    assert_eq!(quiet.unwrap_or(0), 0);
     Ok(())
 }

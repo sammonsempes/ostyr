@@ -1,9 +1,9 @@
 use crate::types::TestResult;
 use axum::http::{HeaderMap, HeaderValue};
-use forward_auth::limits::{LOGIN_CONTEXTS_MAX, LOGIN_CONTEXTS_PER_SOURCE};
+use forward_auth::limits::{LOGIN_BINDING_ENCODED, LOGIN_CONTEXTS_MAX, LOGIN_CONTEXTS_PER_SOURCE, MAX_HEADER_BYTES};
 use forward_auth::login_state::{
-    attach_challenge, clear_login_cookie_text, has_context, insert_context, login_cookie_text, login_cookie_value, prune_contexts, refusal_reason,
-    take_context, ContextRefusal,
+    attach_challenge, clear_login_cookie_text, encoded_cookie, has_context, insert_context, login_cookie_text, login_cookie_value, prune_contexts,
+    refusal_reason, take_context, ContextRefusal,
 };
 use forward_auth::types::LoginContext;
 use std::collections::BTreeMap;
@@ -132,5 +132,22 @@ fn the_bounds_name_which_one_refused_and_pruning_reports_the_ceremonies() -> Tes
     map.insert("new".to_owned(), context("s", now));
     assert_eq!(prune_contexts(&mut map, now), ["c".to_owned()]);
     assert_eq!(map.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn cookie_fields_over_the_header_bound_are_never_parsed() -> TestResult {
+    let good = "A".repeat(LOGIN_BINDING_ENCODED);
+    let padded = format!("pad={}; __Host-ostyr-login={good}", "x".repeat(MAX_HEADER_BYTES));
+    assert_eq!(login_cookie_value(&headers(&[&padded])?), None);
+    assert_eq!(
+        encoded_cookie(&headers(&[&format!("__Host-ostyr-sso-start={good}")])?, "__Host-ostyr-sso-start"),
+        Some(good.as_str())
+    );
+    assert_eq!(
+        encoded_cookie(&headers(&[&format!("__Host-ostyr-sso-start={good}")])?, "__Host-ostyr-login"),
+        None
+    );
     Ok(())
 }

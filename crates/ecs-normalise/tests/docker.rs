@@ -273,7 +273,7 @@ fn the_time_edges() -> TestResult {
     assert_eq!(text(&utc("9999-12-31T23:59:59Z")?, "/@timestamp"), Some("9999-12-31T23:59:59Z"));
     assert_eq!(text(&utc("0000-01-01T00:00:00Z")?, "/@timestamp"), Some("0000-01-01T00:00:00Z"));
     assert_eq!(text(&utc("2026-12-20T23:32:06+02:00")?, "/@timestamp"), Some("2026-12-20T21:32:06Z"));
-    assert!(utc("2016-12-31T23:59:60Z").is_ok() || matches!(refused("2016-12-31T23:59:60Z"), Some(DockerFault::BadTime)));
+    assert_eq!(text(&utc("2016-12-31T23:59:60Z")?, "/@timestamp"), Some("2016-12-31T23:59:59.999999999Z"));
     Ok(())
 }
 

@@ -1,31 +1,17 @@
 use crate::support::{
-    default_order, env_of, failing_dial, failing_spawn, fake_pty, fakes_with, forbidden_spawn, hold_script, once_spawn, order_of, recorded,
-    scripted_cleanup, Fakes, Script, IDLE_SECONDS, MAX_SECONDS, NOW, SESSION,
+    default_order, env_of, failing_dial, failing_spawn, fake_pty, fakes_with, forbidden_spawn, once_spawn, order_of, recorded, scripted_cleanup,
+    Fakes, Script, IDLE_SECONDS, MAX_SECONDS, NOW, SESSION,
 };
 use crate::types::TestResult;
 use agent_channel::model::ShellClientEnd;
-use agent_shell::banner::shell_banner;
 use agent_shell::error::{AccountError, ShellError, StoreError};
 use agent_shell::model::{EndReason, PtyHandle, SessionHooks, ShellShared, StoreEntry, VerifiedOpenShell, MAX_SHELL_SESSION_IDS, STORE_FILE_NAME};
 use agent_shell::queue::{new_slot, shell_execute_fn};
-use agent_shell::session::{
-    cleanup_verdict, clear_previous, forward_input, input_pipe, run_shell_session, run_shell_worker, run_shell_worker_with, shell_queue,
-};
+use agent_shell::session::{cleanup_verdict, clear_previous, run_shell_session, run_shell_worker, run_shell_worker_with, shell_queue};
 use agent_shell::store::write_entries;
-use futures_util::StreamExt;
-use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::time::{sleep, Instant};
 use tonic::Code;
-
-
-const SHORT_MAX: u32 = 100;
-
-
-const EXPECTED_TYPED: u32 = 3;
 
 
 const LATE: u64 = 10_000;
@@ -44,30 +30,6 @@ const THREE: u64 = 3;
 const OPEN_DIRECTORY_MODE: u32 = 0o755;
 
 
-const SHORT_IDLE: u32 = 60;
-
-
-const TYPING_STEP: u64 = 30;
-
-
-const TYPING_TURNS: u64 = 6;
-
-
-const FLOOD_STEP: u64 = 10;
-
-
-const FLOOD_TURNS: u64 = 10;
-
-
-const FLUSH_WAIT: u64 = 5;
-
-
-const EARLY_INPUT: u64 = 50;
-
-
-const PAUSE: u64 = 1;
-
-
 const LEFTOVERS: usize = 2;
 
 
@@ -77,20 +39,8 @@ const FUTURE: u64 = NOW + 10_000;
 const SECOND_SESSION: &str = "session-2";
 
 
-fn seconds(count: u64) -> Duration {
-    Duration::from_secs(count)
-}
-
-
-async fn timed<Output>(work: impl Future<Output = Output>) -> (Output, Duration) {
-    let started = Instant::now();
-    let output = work.await;
-    (output, started.elapsed())
-}
-
-
 fn finishing(end: ShellClientEnd) -> Script {
-    Script::Finish(Ok(end))
+    Script::TickThenFinish(end)
 }
 
 
@@ -110,113 +60,9 @@ async fn a_session_cleans_up_before_and_after_and_names_its_end() -> TestResult 
     let fakes = holding_fakes(pty.handle, finishing(ShellClientEnd::ServerClosed))?;
     let outcome = run_shell_session(default_order()?, &env_of(&fakes)?).await?;
     assert_eq!(outcome.session_id, SESSION);
-    assert_eq!(outcome.reason, EndReason::Attached(ShellClientEnd::ServerClosed));
+    assert_eq!(outcome.reason, EndReason::UnauthenticatedEnd);
     assert!(outcome.cleanup_clean);
-    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "spawn", "attach", "cleanup"]);
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn the_banner_leads_the_stream_and_data_goes_both_ways() -> TestResult {
-    let mut pty = fake_pty();
-    let (script, handover) = hold_script();
-    let fakes = holding_fakes(pty.handle, script)?;
-    let order = default_order()?;
-    let banner = shell_banner(&order, "agent-1");
-    let env = env_of(&fakes)?;
-    let session = run_shell_session(order, &env);
-    let feed = pty.feed;
-    let driver = async {
-        let (mut reader, mut writer) = handover.await?;
-        let first = reader.next().await.ok_or("no banner")??;
-        assert_eq!(first, banner);
-        feed.send(Ok(b"hello".to_vec())).await?;
-        let second = reader.next().await.ok_or("no output")??;
-        assert_eq!(second, b"hello".to_vec());
-        writer.write_all(b"ls\n").await?;
-        writer.flush().await?;
-        let typed = pty.typed.recv().await.ok_or("no input")?;
-        assert_eq!(typed, b"ls\n".to_vec());
-        pty.exit.send(()).map_err(|()| "exit receiver gone")?;
-        Ok::<_, Box<dyn std::error::Error>>(())
-    };
-    let (outcome, driven) = tokio::join!(session, driver);
-    driven?;
-    assert_eq!(outcome?.reason, EndReason::ShellExited);
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn max_seconds_ends_the_session_while_the_platform_keeps_typing() -> TestResult {
-    let pty = fake_pty();
-    let (script, handover) = hold_script();
-    let fakes = holding_fakes(pty.handle, script)?;
-    let env = env_of(&fakes)?;
-    let session = timed(run_shell_session(order_of(SESSION, SHORT_MAX, SHORT_IDLE)?, &env));
-    let driver = async {
-        let (_reader, mut writer) = handover.await?;
-        let mut accepted = 0;
-        let mut open = true;
-        for _turn in 0..TYPING_TURNS {
-            sleep(seconds(TYPING_STEP)).await;
-            open = open && writer.write_all(b"x").await.is_ok();
-            accepted += u32::from(open);
-        }
-        Ok::<_, Box<dyn std::error::Error>>(accepted)
-    };
-    let ((outcome, elapsed), accepted) = tokio::join!(session, driver);
-    assert_eq!(outcome?.reason, EndReason::MaxSeconds);
-    assert_eq!(elapsed, seconds(u64::from(SHORT_MAX)));
-    assert_eq!(accepted?, EXPECTED_TYPED);
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn idle_seconds_ends_the_session_while_the_shell_floods_output() -> TestResult {
-    let pty = fake_pty();
-    let sink = Arc::new(Mutex::new(Vec::new()));
-    let fakes = holding_fakes(pty.handle, Script::Drain(Arc::clone(&sink)))?;
-    let env = env_of(&fakes)?;
-    let session = timed(run_shell_session(order_of(SESSION, MAX_SECONDS, SHORT_IDLE)?, &env));
-    let feed = pty.feed;
-    let flood = async {
-        for _turn in 0..FLOOD_TURNS {
-            sleep(seconds(FLOOD_STEP)).await;
-            if feed.send(Ok(b"noise".to_vec())).await.is_err() {
-                tracing::info!("the session no longer reads the output");
-            }
-        }
-    };
-    let ((outcome, elapsed), ()) = tokio::join!(session, flood);
-    assert_eq!(outcome?.reason, EndReason::Idle);
-    assert_eq!(elapsed, seconds(u64::from(SHORT_IDLE)));
-    assert!(sink.lock().map_err(|_poisoned| "poisoned")?.ends_with(b"noise"));
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn only_the_platform_input_refreshes_the_idle_timer() -> TestResult {
-    let pty = fake_pty();
-    let (script, handover) = hold_script();
-    let fakes = holding_fakes(pty.handle, script)?;
-    let env = env_of(&fakes)?;
-    let session = run_shell_session(order_of(SESSION, MAX_SECONDS, SHORT_IDLE)?, &env);
-    let started = Instant::now();
-    let driver = async {
-        let (_reader, mut writer) = handover.await?;
-        sleep(seconds(EARLY_INPUT)).await;
-        writer.write_all(b"x").await?;
-        writer.flush().await?;
-        Ok::<_, Box<dyn std::error::Error>>(writer)
-    };
-    let (outcome, writer) = tokio::join!(session, driver);
-    drop(writer?);
-    assert_eq!(outcome?.reason, EndReason::Idle);
-    assert_eq!(started.elapsed(), seconds(EARLY_INPUT + u64::from(SHORT_IDLE)));
+    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "claim", "attach", "spawn", "cleanup"]);
     Ok(())
 }
 
@@ -228,7 +74,7 @@ async fn a_refused_attach_ends_the_session_cleans_up_and_burns_the_id() -> TestR
     let outcome = run_shell_session(default_order()?, &env_of(&fakes)?).await?;
     assert_eq!(outcome.reason, EndReason::AttachFailed);
     assert!(outcome.cleanup_clean);
-    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "spawn", "attach", "cleanup"]);
+    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "claim", "attach", "cleanup"]);
     let mut again = fakes_with(forbidden_spawn_of, finishing(ShellClientEnd::Dead))?;
     again.directory = fakes.directory;
     let refused = run_shell_session(default_order()?, &env_of(&again)?).await;
@@ -246,85 +92,10 @@ fn forbidden_spawn_of(calls: &crate::types::Calls) -> Box<agent_shell::types::Sp
 #[tokio::test(start_paused = true)]
 async fn a_dead_stream_is_named_and_cleaned_up() -> TestResult {
     let pty = fake_pty();
-    let fakes = holding_fakes(pty.handle, finishing(ShellClientEnd::Dead))?;
+    let fakes = holding_fakes(pty.handle, Script::Finish(Ok(ShellClientEnd::Dead)))?;
     let outcome = run_shell_session(default_order()?, &env_of(&fakes)?).await?;
     assert_eq!(outcome.reason, EndReason::Attached(ShellClientEnd::Dead));
     assert_eq!(calls_of(&fakes)?.last(), Some(&"cleanup"));
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn the_shell_exit_lets_the_last_output_reach_the_attach() -> TestResult {
-    let pty = fake_pty();
-    let sink = Arc::new(Mutex::new(Vec::new()));
-    let fakes = holding_fakes(pty.handle, Script::Drain(Arc::clone(&sink)))?;
-    let env = env_of(&fakes)?;
-    let session = run_shell_session(default_order()?, &env);
-    let started = Instant::now();
-    let driver = async {
-        pty.feed.send(Ok(b"last words".to_vec())).await?;
-        pty.exit.send(()).map_err(|()| "exit receiver gone")?;
-        sleep(seconds(PAUSE)).await;
-        drop(pty.feed);
-        Ok::<_, Box<dyn std::error::Error>>(())
-    };
-    let (outcome, driven) = tokio::join!(session, driver);
-    driven?;
-    assert_eq!(outcome?.reason, EndReason::ShellExited);
-    assert_eq!(started.elapsed(), seconds(PAUSE));
-    assert!(sink.lock().map_err(|_poisoned| "poisoned")?.ends_with(b"last words"));
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn an_attach_that_outlives_the_exit_is_cut_after_the_flush_time() -> TestResult {
-    let pty = fake_pty();
-    let (script, _handover) = hold_script();
-    let fakes = holding_fakes(pty.handle, script)?;
-    let env = env_of(&fakes)?;
-    let session = run_shell_session(default_order()?, &env);
-    let started = Instant::now();
-    pty.exit.send(()).map_err(|()| "exit receiver gone")?;
-    let outcome = session.await?;
-    assert_eq!(outcome.reason, EndReason::ShellExited);
-    assert_eq!(started.elapsed(), seconds(FLUSH_WAIT));
-    drop(pty.feed);
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn a_shell_that_no_longer_takes_input_ends_the_session() -> TestResult {
-    let pty = fake_pty();
-    let (script, handover) = hold_script();
-    let fakes = holding_fakes(pty.handle, script)?;
-    let env = env_of(&fakes)?;
-    let session = run_shell_session(default_order()?, &env);
-    let driver = async {
-        let (_reader, mut writer) = handover.await?;
-        drop(pty.typed);
-        writer.write_all(b"x").await?;
-        writer.flush().await?;
-        Ok::<_, Box<dyn std::error::Error>>(writer)
-    };
-    let (outcome, writer) = tokio::join!(session, driver);
-    drop(writer?);
-    assert_eq!(outcome?.reason, EndReason::ShellGone);
-    Ok(())
-}
-
-
-#[tokio::test(start_paused = true)]
-async fn a_closed_input_does_not_end_the_session_by_itself() -> TestResult {
-    let pty = fake_pty();
-    let fakes = holding_fakes(pty.handle, Script::DropWriterThenPend)?;
-    let started = Instant::now();
-    let outcome = run_shell_session(order_of(SESSION, SHORT_MAX, SHORT_IDLE)?, &env_of(&fakes)?).await?;
-    assert_eq!(outcome.reason, EndReason::MaxSeconds);
-    assert_eq!(started.elapsed(), seconds(u64::from(SHORT_MAX)));
-    drop(pty.feed);
     Ok(())
 }
 
@@ -436,7 +207,7 @@ async fn a_failed_spawn_is_named_and_cleaned_up() -> TestResult {
     let fakes = fakes_with(failing_spawn_of, finishing(ShellClientEnd::Dead))?;
     let refused = run_shell_session(default_order()?, &env_of(&fakes)?).await;
     assert!(matches!(refused, Err(ShellError::Spawn(_))));
-    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "spawn", "cleanup"]);
+    assert_eq!(calls_of(&fakes)?, vec!["cleanup", "dial", "claim", "attach", "spawn", "cleanup"]);
     Ok(())
 }
 
@@ -463,7 +234,7 @@ async fn a_poisoned_store_lock_does_not_stop_the_next_session() -> TestResult {
     assert!(failed);
     assert!(env.store_lock.is_poisoned());
     let outcome = run_shell_session(default_order()?, &env).await?;
-    assert_eq!(outcome.reason, EndReason::Attached(ShellClientEnd::ServerClosed));
+    assert_eq!(outcome.reason, EndReason::UnauthenticatedEnd);
     Ok(())
 }
 
@@ -527,25 +298,6 @@ fn the_cleanup_verdict_names_each_outcome() -> TestResult {
     assert!(cleanup_verdict(Ok(0)).is_ok());
     assert!(matches!(cleanup_verdict(Ok(LEFTOVERS)), Err(ShellError::Leftover(LEFTOVERS))));
     assert!(matches!(cleanup_verdict(Err(io::Error::other("x"))), Err(ShellError::Cleanup(_))));
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn the_input_pipe_reports_a_shell_input_that_is_gone() -> TestResult {
-    let (mut writer, chunks) = input_pipe();
-    drop(chunks);
-    let failed = writer.write_all(b"x").await;
-    assert_eq!(failed.err().map(|error| error.kind()), Some(io::ErrorKind::BrokenPipe));
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn an_input_that_cannot_be_read_ends_the_session_as_gone() -> TestResult {
-    let (input, _typed) = tokio::sync::mpsc::channel(1);
-    let ended = forward_input(&input, Ok(Err(io::Error::other("broken")))).await;
-    assert_eq!(ended, Err(EndReason::ShellGone));
     Ok(())
 }
 
@@ -648,6 +400,7 @@ async fn worker_log(
         store_lock: Mutex::new(()),
         clock: &*fakes.clock,
         dial: &*dial,
+        claim: &*fakes.claim,
         attach: &*fakes.attach,
         enabled: &move || enabled,
     };
@@ -857,20 +610,3 @@ async fn the_refusal_names_the_previous_uid_and_a_failed_scan_refuses_too() -> T
     assert!(matches!(clear_previous(Some(&cut), &next).await, Err(ShellError::Cleanup(_))));
     Ok(())
 }
-
-
-#[tokio::test(start_paused = true)]
-async fn the_resize_hook_of_the_spawned_pty_is_the_one_the_attach_receives() -> TestResult {
-    let pty = fake_pty();
-    let fakes = holding_fakes(pty.handle, Script::Resize(RESIZED_COLUMNS, RESIZED_ROWS))?;
-    let outcome = run_shell_session(default_order()?, &env_of(&fakes)?).await?;
-    assert_eq!(outcome.reason, EndReason::Attached(ShellClientEnd::ServerClosed));
-    assert_eq!(crate::support::latest_size(&pty.latest), Some((RESIZED_COLUMNS, RESIZED_ROWS)));
-    Ok(())
-}
-
-
-const RESIZED_COLUMNS: u16 = 132;
-
-
-const RESIZED_ROWS: u16 = 43;

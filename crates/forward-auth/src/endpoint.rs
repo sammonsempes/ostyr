@@ -4,15 +4,16 @@ use crate::admission::{admit, note_word, Admission, Busy, WORD_BUSY_GLOBAL, WORD
 use crate::keyfile::keys_loaded;
 use crate::load::rights_loaded;
 use crate::service_settings::ServiceSettings;
-use crate::types::{ClockFn, Context, Counts, Rights, SessionKeys, SessionSettings, Verdict};
+use crate::types::{ClockFn, Codes, Context, Counts, Rights, SessionKeys, SessionSettings, Verdict};
 use crate::verify::verdict;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, LOCATION, TRANSFER_ENCODING};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, LOCATION, SET_COOKIE, TRANSFER_ENCODING};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use core_api::model::ForwardedBy;
+use core_auth::types::RandomFn;
 use core_config::reload::{current_config, ReloadEngine};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -53,6 +54,8 @@ pub struct Runtime {
     pub admission: Admission,
     pub counts: Counts,
     pub clock: ClockFn,
+    pub random: RandomFn,
+    pub codes: Codes,
 }
 
 
@@ -94,11 +97,16 @@ pub fn client_address(request: &Request) -> Result<std::net::IpAddr, Verdict> {
 }
 
 
-/// The checks, the one snapshot and the decision; an error is the answer already.
-pub fn guarded(runtime: &Runtime, request: &Request) -> Result<Verdict, Verdict> {
-    trusted(request)?;
-    let _slot = admit(&runtime.admission, client_address(request)?).map_err(busy_verdict)?;
-    unread_body(request.headers())?;
+/// One snapshot of the three engines.
+pub struct Snapshot {
+    pub rights: Arc<Rights>,
+    pub keys: Arc<SessionKeys>,
+    pub settings: Arc<ServiceSettings>,
+}
+
+
+/// One snapshot of the three engines; any that never loaded is a 503.
+pub fn snapshot_of(runtime: &Runtime) -> Result<Snapshot, Verdict> {
     let rights = runtime
         .rights
         .as_ref()
@@ -116,15 +124,26 @@ pub fn guarded(runtime: &Runtime, request: &Request) -> Result<Verdict, Verdict>
         .as_ref()
         .map(|engine| current_config(engine))
         .ok_or(Verdict::Unavailable)?;
+    Ok(Snapshot { rights, keys, settings })
+}
+
+
+/// The checks, the one snapshot and the decision; an error is the answer already.
+pub fn guarded(runtime: &Runtime, request: &Request) -> Result<Verdict, Verdict> {
+    trusted(request)?;
+    let _slot = admit(&runtime.admission, client_address(request)?).map_err(busy_verdict)?;
+    unread_body(request.headers())?;
+    let snapshot = snapshot_of(runtime)?;
     let session = SessionSettings {
-        session_seconds: settings.session_seconds,
+        session_seconds: snapshot.settings.session_seconds,
     };
     let context = Context {
-        rights: &rights,
-        keys: &keys,
+        rights: &snapshot.rights,
+        keys: &snapshot.keys,
         session: &session,
-        login: &settings.login_url,
+        login: &snapshot.settings.login_url,
         clock: &runtime.clock,
+        random: runtime.random,
     };
     Ok(verdict(&context, request.headers()))
 }
@@ -134,8 +153,9 @@ pub fn guarded(runtime: &Runtime, request: &Request) -> Result<Verdict, Verdict>
 pub fn word_of(answer: &Verdict) -> Option<&'static str> {
     match answer {
         Verdict::Allow { .. } => None,
-        Verdict::Login(_) | Verdict::Unauthorized(_) => Some(WORD_NO_SESSION),
-        Verdict::Forbidden(word) | Verdict::BadRequest(word) | Verdict::TooMany(word) => Some(word),
+        Verdict::Login { .. } | Verdict::Unauthorized(_) => Some(WORD_NO_SESSION),
+        Verdict::Redeemed { .. } => None,
+        Verdict::Forbidden(word) | Verdict::BadRequest(word) | Verdict::TooMany(word) | Verdict::NotAllowed(word) => Some(word),
         Verdict::Unavailable => Some(WORD_UNAVAILABLE),
     }
 }
@@ -145,7 +165,14 @@ pub fn word_of(answer: &Verdict) -> Option<&'static str> {
 pub fn parts_of(answer: &Verdict) -> (StatusCode, Vec<(HeaderName, &str)>) {
     match answer {
         Verdict::Allow { user, groups } => (StatusCode::OK, vec![(REMOTE_USER, user), (REMOTE_GROUPS, groups)]),
-        Verdict::Login(location) => (StatusCode::FOUND, vec![(LOCATION, location)]),
+        Verdict::Login { location, cookie } => (StatusCode::FOUND, vec![(LOCATION, location), (SET_COOKIE, cookie)]),
+        Verdict::Redeemed { location, cookies } => (
+            StatusCode::FOUND,
+            std::iter::once((LOCATION, location.as_str()))
+                .chain(cookies.iter().map(|cookie| (SET_COOKIE, cookie.as_str())))
+                .collect(),
+        ),
+        Verdict::NotAllowed(_) => (StatusCode::METHOD_NOT_ALLOWED, Vec::new()),
         Verdict::Unauthorized(login) => (StatusCode::UNAUTHORIZED, vec![(AUTH_LOGIN, login)]),
         Verdict::Forbidden(_) => (StatusCode::FORBIDDEN, Vec::new()),
         Verdict::BadRequest(_) => (StatusCode::BAD_REQUEST, Vec::new()),

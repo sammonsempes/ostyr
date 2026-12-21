@@ -62,3 +62,7 @@ jobs:
         run: |
           sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_file touch_and_tee_make_two_write_records_and_a_cat_makes_none -- --test-threads=1 | tee live_file.log
           grep -q '^test result: ok. 1 passed;' live_file.log || { echo "::error::the firing test did not run exactly once (a renamed test matches none)"; exit 1; }
+      - name: Prove the cgroup probe and its kernel filter on the runner kernel, failing unless 3 tests pass
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_cgroup -- --test-threads=1 | tee live_cgroup.log
+          grep -q '^test result: ok. 3 passed;' live_cgroup.log || { echo "::error::the cgroup tests did not run as 3 passed (a renamed test matches fewer)"; exit 1; }

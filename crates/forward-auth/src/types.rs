@@ -1,5 +1,5 @@
-use crate::limits::DEFAULT_SESSION_SECONDS;
-use core_auth::types::StoreKey;
+use crate::limits::{DEFAULT_SESSION_SECONDS, REDEEMED_COOKIES};
+use core_auth::types::{RandomFn, StoreKey};
 use core_config::error::ConfigError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -188,6 +188,7 @@ pub struct Context<'a> {
     pub session: &'a SessionSettings,
     pub login: &'a str,
     pub clock: &'a WallFn,
+    pub random: RandomFn,
 }
 
 
@@ -195,7 +196,9 @@ pub struct Context<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Allow { user: String, groups: String },
-    Login(String),
+    Login { location: String, cookie: String },
+    Redeemed { location: String, cookies: [String; REDEEMED_COOKIES] },
+    NotAllowed(&'static str),
     Unauthorized(String),
     Forbidden(&'static str),
     BadRequest(&'static str),
@@ -233,7 +236,7 @@ pub type StopFn = fn() -> std::io::Result<core_config::types::InterruptWait>;
 /// One browser's login: the validated `rd` text, the folded source, its creation time and the challenge of its ceremony.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginContext {
-    pub rd: Option<String>,
+    pub rd: Option<RdTarget>,
     pub source: String,
     pub created: time::OffsetDateTime,
     pub challenge_id: Option<String>,
@@ -242,3 +245,37 @@ pub struct LoginContext {
 
 /// The contexts by SHA-256 of the login cookie value.
 pub type LoginContexts = std::sync::Mutex<BTreeMap<String, LoginContext>>;
+
+
+/// The checked `rd` of a login (the target host, its path and query) and the `sb` binding value (the digest of that host's start cookie).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdTarget {
+    pub host: String,
+    pub target: String,
+    pub sb: String,
+}
+
+
+/// One single-use code: what it was minted for, never the code itself (the table key is its digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeEntry {
+    pub host: String,
+    pub subject: String,
+    pub groups: Vec<String>,
+    pub binding: String,
+    pub target: String,
+    pub source: String,
+    pub expires: u64,
+}
+
+
+/// The live codes by digest of the code.
+pub type Codes = std::sync::Mutex<BTreeMap<String, CodeEntry>>;
+
+
+/// What a finished login hands back: the auth-host cookie and, when the login came with an `rd`, the exchange address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub cookie: String,
+    pub next: Option<String>,
+}

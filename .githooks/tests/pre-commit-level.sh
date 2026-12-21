@@ -273,7 +273,8 @@ EXPECTED="cargo metadata --offline --format-version 1
 cargo +nightly fmt --check -p leaf
 cargo clippy --offline -p leaf --all-targets -- -D warnings
 tool $R
-cargo +nightly llvm-cov --offline --branch -p leaf --fail-under-lines 100 --json --output-path $SCRATCH/cov.json
+cargo +nightly llvm-cov --offline --branch -p leaf --no-report
+cargo +nightly llvm-cov report --offline --branch -p leaf --fail-under-lines 100 --json --output-path $SCRATCH/cov.json
 tool $SCRATCH/cov.json $R --deps-dir=$R/target/gates/CKSUM/llvm-cov-target crates/leaf
 cargo test --doc --offline -p leaf
 tool kernel-declared $R"
@@ -309,7 +310,7 @@ cov_allowed() {
   run_hook
   if [ "$RC" != 0 ]; then fail "$label: expected exit 0, got $RC"; fi
   if ! grep -qF -- "pre-commit: level: light-cov ($want)" "$SCRATCH/out"; then fail "$label: level line lacks ($want)"; fi
-  if ! grep -qE -- "^cargo \+nightly llvm-cov --offline --branch $LAST_P--fail-under-lines 100" "$STUB_LOG"; then fail "$label: llvm-cov call differs"; fi
+  if ! grep -qE -- "^cargo \+nightly llvm-cov report --offline --branch $LAST_P--fail-under-lines 100" "$STUB_LOG" || ! grep -qE -- "^cargo \+nightly llvm-cov --offline --branch $LAST_P--no-report" "$STUB_LOG"; then fail "$label: llvm-cov call differs"; fi
   if ! grep -qE -- '^tool .*--deps-dir=' "$STUB_LOG"; then fail "$label: coverage_gate not run"; fi
   if grep -qE -- '^cargo test|--doc' "$STUB_LOG"; then fail "$label: a separate test run or doc tests"; fi
   for step in "1/5 cargo +nightly fmt --check" "2/5 cargo clippy" "3/5 custom_lint" "4/5 cargo llvm-cov" "5/5 coverage_gate"; do
@@ -374,7 +375,7 @@ if ! grep -qF "Cargo.lock changed the closure of leaf" "$SCRATCH/out"; then fail
 reset_repo
 edit Cargo.toml
 run_hook
-if [ "$RC" != 0 ] || ! grep -qF "level: light-cov (packages: whole workspace)" "$SCRATCH/out" || ! grep -qE '^cargo \+nightly llvm-cov --offline --branch --fail-under-lines' "$STUB_LOG"; then fail "light-cov with root Cargo.toml keeps full scope"; fi
+if [ "$RC" != 0 ] || ! grep -qF "level: light-cov (packages: whole workspace)" "$SCRATCH/out" || ! grep -qE '^cargo \+nightly llvm-cov report --offline --branch --fail-under-lines' "$STUB_LOG"; then fail "light-cov with root Cargo.toml keeps full scope"; fi
 
 reset_repo
 edit crates/waf/src/lib.rs

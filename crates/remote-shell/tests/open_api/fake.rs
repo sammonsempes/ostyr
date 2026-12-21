@@ -330,9 +330,9 @@ pub fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result
 }
 
 
-/// The first two reads of a test that sets `reads_to_hold` answer, then wait for each other, so two requests both see the request pending.
+/// The first two approval reads of a test that sets `reads_to_hold` answer, then wait for each other: both requests hold a pending request and its proof.
 pub async fn hold_if_wanted(fake: &Fake, sql: &str) {
-    let wanted = sql == READ_SQL
+    let wanted = sql == APPROVALS_SQL
         && fake
             .reads_to_hold
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))

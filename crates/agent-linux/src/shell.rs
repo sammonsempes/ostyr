@@ -1,11 +1,13 @@
 use crate::types::InspectFn;
-use agent_channel::agent_app::{dialer, AgentFile};
+use agent_channel::agent_app::{dialer, now_seconds, AgentFile};
 use agent_channel::error::{AppError, ChannelError};
 use agent_channel::model::ClientTlsPaths;
+use agent_channel::shell_claim_client::production_claim;
 use agent_channel::tls::client_config;
-use agent_channel::types::DialFn;
+use agent_channel::types::{DialFn, KeysFn};
+use agent_command::keys::keys_loader;
 use agent_shell::model::ROOT_UID;
-use agent_shell::types::EnabledFn;
+use agent_shell::types::{ClaimFn, EnabledFn};
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::net::SocketAddr;
@@ -188,5 +190,33 @@ pub fn shell_dial(agent: &AgentFile) -> Box<DialFn> {
     prepared_dial(agent).unwrap_or_else(|error| {
         tracing::warn!(%error, "the shell dial could not be prepared, sessions will be refused");
         broken_dial(agent)
+    })
+}
+
+
+/// The shell claim hook: the TLS config of the agent and a fresh read of the command keys file per claim.
+pub fn prepared_claim(agent: &AgentFile) -> Result<Box<ClaimFn>, AppError> {
+    let config = client_config(&ClientTlsPaths {
+        certificate: agent.certificate.clone(),
+        key: agent.key.clone(),
+        platform_ca: agent.platform_ca.clone(),
+    })?;
+    let loader = keys_loader(agent.keys_file.clone());
+    let load: Arc<KeysFn> = Arc::new(move || loader().map_err(|_refused| io::Error::other("the command keys file is refused")));
+    Ok(production_claim(config, load, Arc::new(now_seconds)))
+}
+
+
+/// A claim that always fails: the shell claim could not be prepared at start.
+pub fn broken_claim() -> Box<ClaimFn> {
+    Box::new(|_channel, _key_id, _session_id| Box::pin(async { Err(ChannelError::ShellClaim) }))
+}
+
+
+/// The shell claim, built once from the agent file; a failure is logged and every session is then refused at its claim.
+pub fn shell_claim(agent: &AgentFile) -> Box<ClaimFn> {
+    prepared_claim(agent).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the shell claim could not be prepared, sessions will be refused");
+        broken_claim()
     })
 }

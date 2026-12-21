@@ -3,7 +3,7 @@
 use crate::decoy::DecoyHit;
 use crate::fdinfo::FdinfoRead;
 use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, NANOS_PER_SECOND};
-use crate::record::{decode_exec, decode_file, exec_time, file_time, ExecRecord, FileRecord};
+use crate::record::{cgroup_time, decode_cgroup, decode_exec, decode_file, exec_time, file_time, CgroupRecord, ExecRecord, FileRecord};
 use crate::types::{DecodeFn, TimeFn};
 use std::fmt;
 use std::io::ErrorKind;
@@ -49,6 +49,42 @@ pub const FILE_DECODER: Decoder<FileRecord> = Decoder {
     time_of: file_time,
     per_second: MAX_FILE_EVENTS_PER_SECOND,
 };
+
+
+pub const CGROUP_DECODER: Decoder<CgroupRecord> = Decoder {
+    decode: decode_cgroup,
+    time_of: cgroup_time,
+    per_second: u32::MAX,
+};
+
+
+pub const DECOY_DECODER: Decoder<FileRecord> = Decoder {
+    decode: decode_file,
+    time_of: file_time,
+    per_second: u32::MAX,
+};
+
+
+/// The decoy ring's size in bytes, the same as `DECOY_RING_BYTES` in the kernel object (a test pins both).
+pub const DECOY_RING_BYTES: usize = 16 * 1024;
+
+
+/// The bytes one ring entry takes: the 304-byte file record plus the 8-byte ring header.
+pub const FILE_RING_ENTRY_BYTES: usize = 312;
+
+
+/// The most decoy records one drain reads: above the ring's capacity in records, so every poll empties the ring.
+pub const MAX_DECOY_DRAIN_PER_POLL: usize = 64;
+
+
+pub const DECOY_PROBE_NAME: &str = "decoy";
+
+
+pub const DECOY_EVENTS_TEXT: &str = "decoy opens";
+
+
+/// The most cgroup records one drain reads: above the ring's capacity in records (64 KiB of 288-byte entries), so a drain that reaches it was overtaken by the writers.
+pub const MAX_CGROUP_DRAIN_PER_POLL: usize = 256;
 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -362,6 +398,7 @@ pub fn unknown_line(
 pub enum ProbeDrained {
     Exec(Drained<ExecRecord>),
     File(Drained<FileRecord>),
+    Cgroup(Drained<CgroupRecord>),
 }
 
 
@@ -371,6 +408,7 @@ pub struct ProbeDrain {
     pub drained: ProbeDrained,
     pub own_skipped: Option<KernelDropped>,
     pub decoy_hits: Option<Vec<DecoyHit>>,
+    pub decoy_drained: Option<Drained<FileRecord>>,
 }
 
 
@@ -400,6 +438,7 @@ pub fn with_exec(drains: Vec<ProbeDrain>) -> Vec<ProbeDrain> {
             drained: ProbeDrained::Exec(missing_exec_drain()),
             own_skipped: None,
             decoy_hits: None,
+            decoy_drained: None,
         })
         .chain(drains)
         .collect()

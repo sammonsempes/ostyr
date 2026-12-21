@@ -1,11 +1,14 @@
 #![cfg(target_os = "linux")]
 
 use ebpf_probes::shape::{
-    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, DROPS_NAME, EXEC_PROBE, FILE_DECOYS_NAME,
-    FILE_DROPS_NAME, FILE_OWN_SKIPPED_NAME, FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME,
-    RODATA_NAME,
+    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, CGROUP_DROPS_NAME, CGROUP_PROBE, CGROUP_PROGRAM_NAME,
+    CGROUP_RING_NAME, DECOY_DROPS_NAME, DECOY_RING_NAME, DROPS_NAME, EXEC_PROBE, FILE_DECOYS_NAME, FILE_DROPS_NAME, FILE_OWN_SKIPPED_NAME,
+    FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
 };
 use std::error::Error;
+
+
+const TABLE_ENTRIES: usize = 3;
 
 
 const ELF_HEADER_BYTES: usize = 64;
@@ -467,6 +470,7 @@ fn second_probe() -> ProbeSpec {
         drops: SECOND_DROPS,
         skipped: None,
         decoys: None,
+        decoy_ring: None,
         events: "second events",
         attach: AttachKind::TracePoint {
             category: "sched",
@@ -477,8 +481,8 @@ fn second_probe() -> ProbeSpec {
 
 
 #[test]
-fn the_production_table_is_the_exec_and_file_probes() -> Result<(), Box<dyn Error>> {
-    assert_eq!(PROBE_TABLE, [EXEC_PROBE, FILE_PROBE]);
+fn the_production_table_is_exec_then_file_then_cgroup() -> Result<(), Box<dyn Error>> {
+    assert_eq!(PROBE_TABLE, [EXEC_PROBE, FILE_PROBE, CGROUP_PROBE]);
     assert_eq!(EXEC_PROBE.program, PROGRAM_NAME);
     assert_eq!(
         (FILE_PROBE.program, FILE_PROBE.ring, FILE_PROBE.drops),
@@ -514,12 +518,20 @@ fn the_probe_names_and_every_ring_drops_and_program_name_of_the_table_are_unique
 const FILE_SECTION: &str = "fexit/security_file_open";
 
 
+const CGROUP_SECTION: &str = "tracepoint/cgroup/cgroup_mkdir";
+
+
 fn both_spec() -> Spec {
     let mut both = good_spec();
+    both.maps.push((CGROUP_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
+    both.maps.push((CGROUP_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
+    both.programs.push((CGROUP_SECTION.to_string(), CGROUP_PROGRAM_NAME.to_string()));
     both.maps.push((FILE_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
     both.maps.push((FILE_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
+    both.maps.push((DECOY_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
+    both.maps.push((DECOY_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.programs.push((FILE_SECTION.to_string(), FILE_PROGRAM_NAME.to_string()));
     both
 }
@@ -529,6 +541,15 @@ fn both_spec() -> Spec {
 fn the_production_object_needs_both_probes() -> Result<(), Box<dyn Error>> {
     assert_eq!(check_object_bytes(&elf_of(&both_spec())?), Ok(()));
     assert_eq!(check_object_bytes(&elf_of(&good_spec())?), Err(ShapeError::MissingMap(FILE_RING_NAME)));
+    let mut old_two_probe_object = both_spec();
+    old_two_probe_object
+        .maps
+        .retain(|(name, _, _)| name != CGROUP_RING_NAME && name != CGROUP_DROPS_NAME);
+    old_two_probe_object.programs.retain(|(_, name)| name != CGROUP_PROGRAM_NAME);
+    assert_eq!(
+        check_object_bytes(&elf_of(&old_two_probe_object)?),
+        Err(ShapeError::MissingMap(CGROUP_RING_NAME))
+    );
     let mut no_program = both_spec();
     no_program.programs.pop();
     assert_eq!(
@@ -652,5 +673,80 @@ fn the_file_probe_names_its_decoy_map_which_must_exist_be_a_hash_and_belong_to_t
     let mut stray = good_spec();
     stray.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
     assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
+    Ok(())
+}
+
+
+#[test]
+fn the_file_probe_names_its_decoy_ring_and_drop_counter_which_must_exist_have_their_types_and_belong_to_the_table() -> Result<(), Box<dyn Error>> {
+    assert_eq!((DECOY_RING_NAME, DECOY_DROPS_NAME), ("DECOY_EVENTS", "DECOY_DROPS"));
+    assert_eq!(FILE_PROBE.decoy_ring, Some((DECOY_RING_NAME, DECOY_DROPS_NAME)));
+    assert_eq!((EXEC_PROBE.decoy_ring, CGROUP_PROBE.decoy_ring), (None, None));
+    assert_eq!(PROBE_TABLE.len(), TABLE_ENTRIES);
+    [DECOY_RING_NAME, DECOY_DROPS_NAME]
+        .into_iter()
+        .try_for_each(|name| -> Result<(), Box<dyn Error>> {
+            let mut missing = both_spec();
+            missing.maps.retain(|(held, _, _)| held != name);
+            assert_eq!(check_object_bytes(&elf_of(&missing)?), Err(ShapeError::MissingMap(name)));
+            let mut wrong = both_spec();
+            wrong.maps.retain(|(held, _, _)| held != name);
+            wrong.maps.push((name.to_string(), MAP_TYPE_HASH, 0));
+            assert!(matches!(check_object_bytes(&elf_of(&wrong)?), Err(ShapeError::WrongMapType(_))));
+            Ok(())
+        })?;
+    let mut stray = good_spec();
+    stray.maps.push((DECOY_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
+    assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
+    Ok(())
+}
+
+
+#[test]
+fn the_cgroup_probe_is_the_last_of_the_table_with_its_own_ring_and_drop_counter() -> Result<(), Box<dyn Error>> {
+    assert_eq!(PROBE_TABLE.last(), Some(&CGROUP_PROBE));
+    assert_eq!(PROBE_TABLE.iter().position(|spec| spec.kind == RecordKind::Exec), Some(0));
+    assert_eq!(CGROUP_PROBE.kind, RecordKind::Cgroup);
+    assert_eq!((CGROUP_PROBE.ring, CGROUP_PROBE.drops), (CGROUP_RING_NAME, CGROUP_DROPS_NAME));
+    assert_eq!((CGROUP_PROBE.skipped, CGROUP_PROBE.decoys), (None, None));
+    assert_eq!(CGROUP_PROBE.events, "cgroup creations");
+    assert_eq!(
+        CGROUP_PROBE.attach,
+        AttachKind::TracePoint {
+            category: "cgroup",
+            name: CGROUP_PROGRAM_NAME
+        }
+    );
+    assert_ne!(CGROUP_PROBE.ring, EXEC_PROBE.ring);
+    assert_ne!(CGROUP_PROBE.drops, EXEC_PROBE.drops);
+    Ok(())
+}
+
+
+#[test]
+fn a_cgroup_program_of_another_attach_type_or_a_missing_cgroup_map_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    let mut wrong_type = both_spec();
+    wrong_type.programs.retain(|(_, name)| name != CGROUP_PROGRAM_NAME);
+    wrong_type
+        .programs
+        .push(("kprobe/cgroup_mkdir".to_string(), CGROUP_PROGRAM_NAME.to_string()));
+    assert_eq!(
+        check_object_bytes(&elf_of(&wrong_type)?),
+        Err(ShapeError::WrongProgramType(CGROUP_PROGRAM_NAME))
+    );
+    let mut no_drops = both_spec();
+    no_drops.maps.retain(|(name, _, _)| name != CGROUP_DROPS_NAME);
+    assert_eq!(check_object_bytes(&elf_of(&no_drops)?), Err(ShapeError::MissingMap(CGROUP_DROPS_NAME)));
+    let mut no_program = both_spec();
+    no_program.programs.retain(|(_, name)| name != CGROUP_PROGRAM_NAME);
+    assert_eq!(
+        check_object_bytes(&elf_of(&no_program)?),
+        Err(ShapeError::MissingProgram(CGROUP_PROGRAM_NAME))
+    );
+    let object_of_the_old_agent = [EXEC_PROBE, FILE_PROBE];
+    assert_eq!(
+        check_object_bytes_for(&elf_of(&both_spec())?, &object_of_the_old_agent),
+        Err(ShapeError::ExtraMap)
+    );
     Ok(())
 }
