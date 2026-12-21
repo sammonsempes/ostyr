@@ -21,6 +21,7 @@ pub mod lines;
 pub mod load;
 pub mod misp;
 pub mod model;
+pub mod otx;
 pub mod read;
 pub mod retro;
 pub mod retro_alerts;

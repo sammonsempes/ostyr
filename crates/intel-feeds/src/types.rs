@@ -109,3 +109,11 @@ pub type StopWaitFn<'a> = dyn Fn(Duration) -> bool + 'a;
 
 /// The blocking read of one page: the tenant's reader, the tenant, the clock and the checked request.
 pub type IocReadFn = fn(&ExportReader, &str, OffsetDateTime, &IocRequest) -> Result<IocPage, ReadError>;
+
+
+/// A normalised UTC instant and its RFC 3339 text.
+pub type Stamp = (OffsetDateTime, String);
+
+
+/// Skip counters by fixed reason.
+pub type Skips = BTreeMap<&'static str, u64>;

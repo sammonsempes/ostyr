@@ -1,0 +1,8 @@
+# Feodo Tracker ipblocklist, every row of the day, values replaced by documentation addresses
+"first_seen_utc","dst_ip","dst_port","c2_status","last_online","malware"
+"2022-06-04 21:24:53","2001:db8::1","8080","offline","2026-03-07","Emotet"
+"2025-12-30 13:56:31","198.51.100.2","443","online","2026-03-12","QakBot"
+"2026-01-13 21:41:15","203.0.113.3","443","offline","2026-03-01","QakBot"
+"2026-02-17 05:41:23","198.51.100.4","443","offline","2026-02-18","QakBot"
+"2026-03-04 14:28:39","2001:db8::5","443","offline","2026-03-05","QakBot"
+# END 5 entries

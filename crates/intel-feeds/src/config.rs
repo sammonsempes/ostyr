@@ -46,6 +46,7 @@ pub enum FeedFormat {
     Csv,
     Json,
     Misp,
+    OtxPulses,
     Taxii21,
 }
 
