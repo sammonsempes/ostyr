@@ -159,6 +159,23 @@ pub struct Alert {
 }
 
 
+/// The group a repeat of an alert folds into: a 64-hex digest the producer computed and the window in milliseconds, fixed from the opening alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupeInput {
+    pub key: String,
+    pub window_ms: i64,
+}
+
+
+/// What one deduped insert did: alerts written, repeats folded, alerts stored without a window because the tenant's window table was full.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DedupeReport {
+    pub inserted: u64,
+    pub folded: u64,
+    pub uncapped: u64,
+}
+
+
 /// A decoded `playbook_outbox` row: its `seq`, the seconds since it was queued, and the alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedRow {

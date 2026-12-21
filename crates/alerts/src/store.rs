@@ -1,8 +1,8 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, Cursor, FeedItem, FeedRow, Page, RuleBudget, Severity, Summary, Triage, TriageChange, TriageStatus, Triaged,
-    SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Page, RuleBudget, Severity, Summary, Triage, TriageChange,
+    TriageStatus, Triaged, SEVERITY_COLUMN,
 };
 use crate::types::{Executor, Row};
 use core_pg::migrate::Migration;
@@ -16,7 +16,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 8] = [
+pub const MIGRATIONS: [Migration; 9] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -48,6 +48,10 @@ pub const MIGRATIONS: [Migration; 8] = [
     Migration {
         version: "008_alert_cap_generic_plan",
         sql: include_str!("../migrations/008_alert_cap_generic_plan.sql"),
+    },
+    Migration {
+        version: "009_alert_dedupe",
+        sql: include_str!("../migrations/009_alert_dedupe.sql"),
     },
 ];
 
@@ -167,6 +171,30 @@ pub const MAX_ALERTS_PER_INSERT: usize = 500;
 
 
 pub const MAX_PAGE_SIZE: usize = 100;
+
+
+/// Shortest dedupe window a producer may ask for, in milliseconds.
+pub const MIN_DEDUPE_WINDOW_MS: i64 = 1_000;
+
+
+/// Longest dedupe window a producer may ask for, in milliseconds.
+pub const MAX_DEDUPE_WINDOW_MS: i64 = 86_400_000;
+
+
+/// Open dedupe windows one tenant may hold; past it an alert is stored without a window and counted as `uncapped`.
+pub const MAX_DEDUPE_ROWS_PER_TENANT: u64 = 10_000;
+
+
+/// A dedupe key is a 64-character lowercase hexadecimal digest, as an alert id.
+pub const DEDUPE_KEY_CHARS: usize = 64;
+
+
+pub const MICROS_PER_MILLI: i64 = 1_000;
+
+
+/// One call of the plpgsql fold in `009_alert_dedupe.sql`: answers (inserted, folded, uncapped).
+pub const DEDUPE_SQL: &str =
+    "SELECT inserted::text, folded::text, uncapped::text FROM alerts_insert_deduped($1::text, $2::text::jsonb, $3::text::bigint)";
 
 
 pub const MAX_RULE_ID_CHARS: usize = 128;
@@ -507,6 +535,87 @@ pub async fn insert_alerts(exec: Executor<'_, '_>, scope: &TenantScope, alerts: 
         }
     }
 }
+
+
+/// True for a dedupe key the store accepts: exactly 64 lowercase hexadecimal characters.
+pub fn is_dedupe_key(key: &str) -> bool {
+    key.len() == DEDUPE_KEY_CHARS && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+
+pub fn check_dedupe(input: &DedupeInput) -> Result<(), StoreError> {
+    if !is_dedupe_key(&input.key) {
+        Err(StoreError::BadDedupeKey)
+    } else if !(MIN_DEDUPE_WINDOW_MS..=MAX_DEDUPE_WINDOW_MS).contains(&input.window_ms) {
+        Err(StoreError::BadDedupeWindow {
+            min_ms: MIN_DEDUPE_WINDOW_MS,
+            max_ms: MAX_DEDUPE_WINDOW_MS,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+
+pub fn dedupe_doc(alert: &Alert, dedupe: Option<&DedupeInput>) -> Value {
+    json!({
+        "alert": alert_doc(alert),
+        "dedupe_key": dedupe.map(|input| input.key.as_str()),
+        "window_micros": dedupe.map(|input| input.window_ms * MICROS_PER_MILLI),
+    })
+}
+
+
+/// As `insert_alerts_deduped_with` at `MAX_DEDUPE_ROWS_PER_TENANT`.
+pub async fn insert_alerts_deduped(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    items: &[(Alert, Option<DedupeInput>)],
+) -> Result<DedupeReport, StoreError> {
+    insert_alerts_deduped_with(exec, scope, items, MAX_DEDUPE_ROWS_PER_TENANT).await
+}
+
+
+/// Stores the alerts in order in ONE call under the tenant lock, folding repeats of an open window (the crate coding notes, Dedupe).
+pub async fn insert_alerts_deduped_with(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    items: &[(Alert, Option<DedupeInput>)],
+    max_rows: u64,
+) -> Result<DedupeReport, StoreError> {
+    if items.len() > MAX_ALERTS_PER_INSERT {
+        Err(StoreError::TooManyAlerts {
+            limit: MAX_ALERTS_PER_INSERT,
+        })
+    } else {
+        items.iter().try_for_each(|(alert, dedupe)| {
+            check_alert(scope, alert)?;
+            dedupe.as_ref().map_or(Ok(()), check_dedupe)
+        })?;
+        if items.is_empty() {
+            Ok(DedupeReport::default())
+        } else {
+            let docs: Vec<Value> = items.iter().map(|(alert, dedupe)| dedupe_doc(alert, dedupe.as_ref())).collect();
+            let document = serde_json::to_string(&docs).map_err(StoreError::Document)?;
+            let rows = exec(scope.clone(), DEDUPE_SQL, vec![document, max_rows.min(MAX_BIGINT).to_string()]).await?;
+            let answer = rows.first().ok_or(StoreError::BadRow { column: 0 })?;
+            Ok(DedupeReport {
+                inserted: number(answer, DEDUPE_INSERTED_COLUMN)?,
+                folded: number(answer, DEDUPE_FOLDED_COLUMN)?,
+                uncapped: number(answer, DEDUPE_UNCAPPED_COLUMN)?,
+            })
+        }
+    }
+}
+
+
+pub const DEDUPE_INSERTED_COLUMN: usize = 0;
+
+
+pub const DEDUPE_FOLDED_COLUMN: usize = 1;
+
+
+pub const DEDUPE_UNCAPPED_COLUMN: usize = 2;
 
 
 /// The id of the "cap reached" alert of one (tenant, rule, window): `alert_id` over the rule id and the window start in microseconds.

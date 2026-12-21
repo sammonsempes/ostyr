@@ -36,6 +36,7 @@ pub struct Db {
     pub triage: Mutex<BTreeMap<TriageKey, TriageRow>>,
     pub forced: Mutex<VecDeque<Forced>>,
     pub statements: Mutex<Vec<(String, &'static str)>>,
+    pub params: Mutex<Vec<Vec<String>>>,
 }
 
 
@@ -188,6 +189,7 @@ pub fn triage_statement(
 
 pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]) -> Result<Vec<Row>, PgError> {
     lock(&db.statements).push((tenant_of(scope).to_owned(), sql));
+    lock(&db.params).push(params.to_vec());
     match lock(&db.forced).pop_front() {
         Some(Forced::Fail) => Err(PgError::Server {
             code: "XX000".to_owned(),
