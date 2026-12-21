@@ -42,6 +42,12 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 
+const THREE_RECORDS: u64 = 3;
+
+
+const TWO_BAD_TIMES: u64 = 2;
+
+
 const SPIN_CAP: u32 = 60_000;
 
 
@@ -131,6 +137,7 @@ fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
         drained: ProbeDrained::Exec(drained),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -1423,6 +1430,7 @@ fn file_poll_skipping(own_skipped: Option<KernelDropped>) -> Vec<ProbeDrain> {
         }),
         own_skipped,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -1976,8 +1984,8 @@ fn canary_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
 }
 
 
-fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
-    let drained = Drained {
+fn file_drained_of(records: Vec<FileRecord>) -> Drained<FileRecord> {
+    Drained {
         records,
         report: DrainReport {
             delivered: 0,
@@ -1988,12 +1996,18 @@ fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
             recursion_misses: RecursionMisses::Unsupported,
             more_pending: false,
         },
-    };
+    }
+}
+
+
+fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
+    let drained = file_drained_of(records);
     vec![ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     }]
 }
 
@@ -2210,17 +2224,30 @@ fn decoy_record() -> FileRecord {
 }
 
 
-fn decoy_poll(records: Vec<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
-    file_poll_of(records)
+fn ring_drained(records: Vec<FileRecord>, dropped: KernelDropped) -> Drained<FileRecord> {
+    let mut drained = file_drained_of(records);
+    drained.report.kernel_dropped = dropped;
+    drained
+}
+
+
+fn decoy_poll_with(file_records: Vec<FileRecord>, ring: Drained<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
+    file_poll_of(file_records)
         .into_iter()
         .map(|entry| ProbeDrain {
             decoy_hits: Some(vec![DecoyHit {
                 key: [DECOY_DEVICE, u32::try_from(DECOY_INODE).unwrap_or(0), 0, 0],
                 hits,
             }]),
+            decoy_drained: Some(ring.clone()),
             ..entry
         })
         .collect()
+}
+
+
+fn decoy_poll(records: Vec<FileRecord>, hits: u64) -> Vec<ProbeDrain> {
+    decoy_poll_with(Vec::new(), ring_drained(records, KernelDropped::Counted(0)), hits)
 }
 
 
@@ -2345,6 +2372,244 @@ fn a_decoy_read_that_was_delivered_is_never_reported_lost() -> TestResult {
     let text = fs::read_to_string(&first.sink.spool)?;
     assert!(!text.contains("records lost"), "{text}");
     assert_eq!(thread.file_state.losses.decoy.lost, 0);
+    Ok(())
+}
+
+
+const SMALL_SPOOL_BYTES: u64 = 16_000;
+
+
+const FLOOD_RECORDS: usize = 12;
+
+
+const BACKLOG_LINES: usize = 100;
+
+
+const RING_DROPPED: u64 = 5;
+
+
+fn thread_for(env: &ProbeEnv) -> ThreadDelivery {
+    ThreadDelivery {
+        sink: env.sink.clone(),
+        state: Delivery::default(),
+        file_state: FileDelivery::default(),
+        canary: CanaryState::default(),
+        decoy: DecoyBook::default(),
+    }
+}
+
+
+fn attached_report() -> Attached {
+    Attached {
+        unavailable: Vec::new(),
+        create_unseen: true,
+    }
+}
+
+
+fn one_step(env: &ProbeEnv, thread: &mut ThreadDelivery, stop: &AtomicBool, drains: &[ProbeDrain]) -> std::sync::mpsc::Receiver<std::io::Error> {
+    let (state_sender, _states) = channel();
+    let (failure_sender, failures) = channel();
+    let step = FileStep {
+        env,
+        stop,
+        failures: &failure_sender,
+        states: &state_sender,
+    };
+    file_step(&step, thread, &attached_report(), drains);
+    failures
+}
+
+
+fn small_spool_env(directory: &Path) -> ProbeEnv {
+    let base = decoy_step_env(directory, fixed_clock);
+    ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: SMALL_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..base.sink.clone()
+        },
+        ..base
+    }
+}
+
+
+fn status_total(env: &ProbeEnv, field: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(spooled_datasets(env)?
+        .iter()
+        .filter_map(|event| event.pointer(&format!("/ostyr/file_probe/{field}")).and_then(serde_json::Value::as_u64))
+        .sum())
+}
+
+
+fn decoy_ring_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    Ok(spooled_datasets(env)?
+        .into_iter()
+        .filter(|event| event.pointer("/ostyr/file/decoy") == Some(&1.into()))
+        .collect())
+}
+
+
+#[test]
+fn a_decoy_record_reaches_the_spool_before_a_file_batch_the_file_cap_refuses() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = small_spool_env(directory.path());
+    fs::write(&env.sink.spool, "{\"backlog\":1}\n".repeat(BACKLOG_LINES))?;
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let flood: Vec<FileRecord> = (0..FLOOD_RECORDS).map(|_| file_record()).collect();
+    let drains = decoy_poll_with(flood, ring_drained(vec![decoy_record()], KernelDropped::Counted(0)), 1);
+    one_step(&env, &mut thread, &stop, &drains);
+    let events = spooled_datasets(&env)?;
+    let decoy_position = events.iter().position(|event| event.pointer("/ostyr/file/decoy") == Some(&1.into()));
+    assert_eq!(decoy_position, Some(BACKLOG_LINES), "{events:?}");
+    assert_eq!(
+        events.iter().filter(|event| event.pointer("/file/inode").is_some()).count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(status_total(&env, "spool_full")?, u64::try_from(FLOOD_RECORDS)?);
+    assert_eq!(status_total(&env, "decoy_ring_dropped")?, 0);
+    assert!(!stop.load(Ordering::Relaxed));
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_write_the_spool_refuses_is_not_counted_delivered_and_is_counted_spool_full() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = small_spool_env(directory.path());
+    let tiny = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: 1,
+                ..SourceSettings::default()
+            })),
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&tiny);
+    let stop = AtomicBool::new(false);
+    let drains = decoy_poll(vec![decoy_record()], 1);
+    one_step(&tiny, &mut thread, &stop, &drains);
+    let ledger = thread.decoy.ledgers.values().map(|ledger| ledger.delivered).sum::<u64>();
+    assert_eq!(ledger, 0);
+    assert_eq!(thread.file_state.losses.base.spool_full, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_record_left_on_the_file_ring_is_never_counted_delivered() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = decoy_step_env(directory.path(), fixed_clock);
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let drains = decoy_poll_with(vec![decoy_record()], ring_drained(Vec::new(), KernelDropped::Counted(0)), 1);
+    one_step(&env, &mut thread, &stop, &drains);
+    let ledger = thread.decoy.ledgers.values().map(|ledger| ledger.delivered).sum::<u64>();
+    assert_eq!(ledger, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_decoy_ring_drop_writes_one_named_decoy_line_and_counts_it() -> TestResult {
+    let _log = scoped_logging();
+    let cases = [
+        (KernelDropped::Counted(RING_DROPPED), RING_DROPPED),
+        (KernelDropped::Unknown, 1),
+        (KernelDropped::CounterWentDown, 1),
+    ];
+    cases.into_iter().try_for_each(|(dropped, count)| -> TestResult {
+        let directory = tempdir()?;
+        let env = decoy_step_env(directory.path(), fixed_clock);
+        let mut thread = thread_for(&env);
+        let stop = AtomicBool::new(false);
+        let drains = decoy_poll_with(Vec::new(), ring_drained(Vec::new(), dropped), 0);
+        one_step(&env, &mut thread, &stop, &drains);
+        let lines = decoy_ring_lines(&env)?;
+        let messages: Vec<&str> = lines
+            .iter()
+            .filter_map(|event| event.pointer("/message").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(messages, [format!("decoy ring dropped {count} records")]);
+        assert_eq!(status_total(&env, "decoy_ring_dropped")?, count);
+        assert_eq!(status_total(&env, "kernel_dropped")?, 0);
+        assert_eq!(status_total(&env, "counter_unknown")?, 0);
+        Ok(())
+    })
+}
+
+
+fn offset_out_of_range() -> i128 {
+    i128::MAX
+}
+
+
+#[test]
+fn the_decoy_ring_counts_its_own_agent_records_and_its_bad_times_apart() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = decoy_step_env(directory.path(), fixed_clock);
+    let env = ProbeEnv {
+        sink: ExecSink {
+            offset: offset_out_of_range,
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    let own = FileRecord {
+        pid: OWN_PID,
+        ..decoy_record()
+    };
+    let drains = decoy_poll(vec![own, decoy_record(), decoy_record()], THREE_RECORDS);
+    one_step(&env, &mut thread, &stop, &drains);
+    assert_eq!(thread.file_state.own_agent, 1);
+    assert_eq!(thread.file_state.losses.base.bad_time, TWO_BAD_TIMES);
+    Ok(())
+}
+
+
+#[test]
+fn a_quiet_decoy_ring_writes_nothing_and_counts_no_drop() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = decoy_step_env(directory.path(), fixed_clock);
+    let mut thread = thread_for(&env);
+    let stop = AtomicBool::new(false);
+    one_step(&env, &mut thread, &stop, &decoy_poll(Vec::new(), 0));
+    assert!(decoy_ring_lines(&env).is_err() || decoy_ring_lines(&env)?.is_empty());
+    assert_eq!(status_total(&env, "decoy_ring_dropped")?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_decoy_ring_write_stops_the_probe_and_reports_the_error() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let base = decoy_step_env(directory.path(), fixed_clock);
+    let broken = ProbeEnv {
+        sink: ExecSink {
+            spool: directory.path().to_path_buf(),
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let mut thread = thread_for(&broken);
+    let stop = AtomicBool::new(false);
+    let failures = one_step(&broken, &mut thread, &stop, &decoy_poll(vec![decoy_record()], 1));
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(failures.try_recv().is_ok());
     Ok(())
 }
 
@@ -2474,12 +2739,14 @@ fn wired_poll(with_mkdir: bool) -> Result<Vec<ProbeDrain>, Box<dyn std::error::E
             drained: ProbeDrained::Exec(exec),
             own_skipped: None,
             decoy_hits: None,
+            decoy_drained: None,
         },
         ProbeDrain {
             name: "cgroup",
             drained: ProbeDrained::Cgroup(mkdir),
             own_skipped: None,
             decoy_hits: None,
+            decoy_drained: None,
         },
     ])
 }

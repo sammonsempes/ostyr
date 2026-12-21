@@ -2,10 +2,13 @@
 
 use ebpf_probes::shape::{
     check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, CGROUP_DROPS_NAME, CGROUP_PROBE, CGROUP_PROGRAM_NAME,
-    CGROUP_RING_NAME, DROPS_NAME, EXEC_PROBE, FILE_DECOYS_NAME, FILE_DROPS_NAME, FILE_OWN_SKIPPED_NAME, FILE_PROBE, FILE_PROGRAM_NAME,
-    FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
+    CGROUP_RING_NAME, DECOY_DROPS_NAME, DECOY_RING_NAME, DROPS_NAME, EXEC_PROBE, FILE_DECOYS_NAME, FILE_DROPS_NAME, FILE_OWN_SKIPPED_NAME,
+    FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
 };
 use std::error::Error;
+
+
+const TABLE_ENTRIES: usize = 3;
 
 
 const ELF_HEADER_BYTES: usize = 64;
@@ -467,6 +470,7 @@ fn second_probe() -> ProbeSpec {
         drops: SECOND_DROPS,
         skipped: None,
         decoys: None,
+        decoy_ring: None,
         events: "second events",
         attach: AttachKind::TracePoint {
             category: "sched",
@@ -526,6 +530,8 @@ fn both_spec() -> Spec {
     both.maps.push((FILE_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
+    both.maps.push((DECOY_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
+    both.maps.push((DECOY_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.programs.push((FILE_SECTION.to_string(), FILE_PROGRAM_NAME.to_string()));
     both
 }
@@ -666,6 +672,31 @@ fn the_file_probe_names_its_decoy_map_which_must_exist_be_a_hash_and_belong_to_t
     assert_eq!(check_object_bytes(&elf_of(&wrong)?), Err(ShapeError::WrongMapType(FILE_DECOYS_NAME)));
     let mut stray = good_spec();
     stray.maps.push((FILE_DECOYS_NAME.to_string(), MAP_TYPE_HASH, 0));
+    assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
+    Ok(())
+}
+
+
+#[test]
+fn the_file_probe_names_its_decoy_ring_and_drop_counter_which_must_exist_have_their_types_and_belong_to_the_table() -> Result<(), Box<dyn Error>> {
+    assert_eq!((DECOY_RING_NAME, DECOY_DROPS_NAME), ("DECOY_EVENTS", "DECOY_DROPS"));
+    assert_eq!(FILE_PROBE.decoy_ring, Some((DECOY_RING_NAME, DECOY_DROPS_NAME)));
+    assert_eq!((EXEC_PROBE.decoy_ring, CGROUP_PROBE.decoy_ring), (None, None));
+    assert_eq!(PROBE_TABLE.len(), TABLE_ENTRIES);
+    [DECOY_RING_NAME, DECOY_DROPS_NAME]
+        .into_iter()
+        .try_for_each(|name| -> Result<(), Box<dyn Error>> {
+            let mut missing = both_spec();
+            missing.maps.retain(|(held, _, _)| held != name);
+            assert_eq!(check_object_bytes(&elf_of(&missing)?), Err(ShapeError::MissingMap(name)));
+            let mut wrong = both_spec();
+            wrong.maps.retain(|(held, _, _)| held != name);
+            wrong.maps.push((name.to_string(), MAP_TYPE_HASH, 0));
+            assert!(matches!(check_object_bytes(&elf_of(&wrong)?), Err(ShapeError::WrongMapType(_))));
+            Ok(())
+        })?;
+    let mut stray = good_spec();
+    stray.maps.push((DECOY_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
     assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
     Ok(())
 }
