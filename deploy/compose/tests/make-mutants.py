@@ -87,6 +87,12 @@ def replace_in_whole_service(text, marker, old, new):
     return text[:start] + replace_once(text[start:end], old, new) + text[end:]
 
 
+def remove_service(text, name):
+    start = text.index("\n  " + name + ":\n") + 1
+    end = start + re.search(r"\n  [a-z]|\n[a-z]", text[start:]).start() + 1
+    return text[:start] + text[end:]
+
+
 def with_platform_ports(replacement):
     return lambda text: replace_once(text, PLATFORM_PORT, replacement)
 
@@ -367,8 +373,10 @@ MUTANTS = {
         text, "\n  waf:\n", "      crowdsecinit:\n        condition: service_completed_successfully\n", ""
     ),
     "waflog_rw_in_crowdsec": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "        target: /var/log/caddy\n        read_only: true\n", "        target: /var/log/caddy\n"),
-    "waflog_not_tmpfs": lambda text: replace_once(text, "      type: tmpfs\n      device: tmpfs\n      o: size=40m", "      type: none\n      device: tmpfs\n      o: size=40m"),
-    "waflog_size_removed": lambda text: replace_once(text, "      o: size=40m,uid=61183,gid=61183,mode=0750\n", "      o: uid=61183,gid=61183,mode=0750\n"),
+    "waflog_not_tmpfs": lambda text: replace_once(text, "  waflog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n", "  waflog:\n    driver: local\n    driver_opts:\n      type: none\n"),
+    "waflog_size_removed": lambda text: replace_once(text, "  waflog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: size=40m,", "  waflog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: "),
+    "wafownlog_not_tmpfs": lambda text: replace_once(text, "  wafownlog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n", "  wafownlog:\n    driver: local\n    driver_opts:\n      type: none\n"),
+    "wafownlog_size_removed": lambda text: replace_once(text, "  wafownlog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: size=40m,", "  wafownlog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: "),
     "waflog_copy_up": lambda text: replace_in_whole_service(text, "\n  waf:\n", "        target: /var/log/caddy\n        volume:\n          nocopy: true\n", "        target: /var/log/caddy\n"),
     "waflog_in_wafapply": lambda text: replace_in_whole_service(
         text, "\n  wafapply:\n", "      - wafstate:/var/lib/ostyr-waf\n    tmpfs:\n      - /var/log/caddy:uid=61183,mode=0700,size=1m", "      - wafstate:/var/lib/ostyr-waf\n      - waflog:/var/log/caddy"
@@ -523,7 +531,7 @@ HEARTBEAT_SERVICES = {
     "attackpaths": (65522, 150, 10945),
     "hunt": (65521, 5165, 162165),
     "oncall": (65520, 2875, 43390),
-    "metricalerts": (65527, 395, 263950),
+    "metricalerts": (65527, 545, 264100),
     "synthetic": (61181, 1100, 43390),
     "statuspage": (61180, 600, 600),
     "sla": (61179, 5130, 4965),
@@ -821,6 +829,21 @@ MUTANTS.update(
         "vuln_secret_reader_copy": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("vuln_clickhouse_password", "metricalerts_clickhouse_password")),
         "vuln_secret_events_source": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("vuln_clickhouse_password", "clickhouse_events_password")),
         "vuln_secret_sla_copy": lambda text: replace_once(text, VULN_SECRETS, VULN_SECRETS.replace("]", ", sla_clickhouse_password]")),
+        "wafownlogkeep_removed": lambda text: remove_service(text, "wafownlogkeep"),
+        "crowdsec_own_wait_dropped": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "      wafownlogkeep:\n        condition: service_healthy\n", ""),
+        "crowdsec_own_log_writable": lambda text: replace_in_whole_service(
+            text, "\n  crowdsec:\n", "        target: /var/log/caddy-own\n        read_only: true\n", "        target: /var/log/caddy-own\n"
+        ),
+        "wafownlogkeep_on_waflog": lambda text: replace_in_whole_service(text, "\n  wafownlogkeep:\n", "source: wafownlog\n", "source: waflog\n"),
+        "own_key_as_subpath": lambda text: replace_in_whole_service(
+            text,
+            "\n  crowdsecinit:\n",
+            "      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own\n",
+            "      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/bouncer-own\n        volume:\n          subpath: bouncer-own\n",
+        ),
+        "own_key_volume_dropped": lambda text: replace_in_whole_service(
+            text, "\n  crowdsecinit:\n", "      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own\n", ""
+        ),
         "vuln_command_other_settings": lambda text: replace_once(text, '"/etc/ostyr/vuln.yaml"]', '"/etc/ostyr/sla.yaml"]'),
     }
 )

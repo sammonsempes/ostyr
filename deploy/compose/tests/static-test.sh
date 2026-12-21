@@ -21,7 +21,7 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password nats_platform_password command_routine_seed command_keys RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password clickhouse_metricsread_password synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafownlogkeep wafadmin wafstate waflog wafownlog crowdsecownkey group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs waf_status synthetic statuspage syntheticstate statusstate synthetic_pg_password statuspage_pg_password clickhouse_synthetic_password clickhouse_statuspage_password sla slastate sla_pg_password sla_clickhouse_password vuln vulnstate vuln_pg_password vuln_clickhouse_password network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
 readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -293,7 +293,7 @@ readonly UID_FLOOR=65520
 readonly UID_CEILING=65534
 readonly WAF_UID_FLOOR=60706
 readonly WAF_UID_CEILING=61183
-readonly GROUP_WAF="waf wafapply waflogkeep"
+readonly GROUP_WAF="waf wafapply waflogkeep wafownlogkeep"
 readonly GROUP_CROWDSEC="crowdsec crowdsecinit"
 readonly CROWDSEC_UID=61182
 readonly WAF_UID=61183
@@ -363,7 +363,7 @@ readonly CROWDSEC_DEB_DIGEST=d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0eb
 readonly CROWDSEC_HUB_INDEX_DIGEST=abc4bde160ca96f202587b80c4d85ca915804660aa0717013379bbcfca68e5ce
 readonly CROWDSEC_HUB_TREE_DIGEST=5c1160c656454c03a1c61152de5e8313af76bacb009c37d8e72203c1da6b660a
 readonly CROWDSEC_HUB_TREE_FILE="${STATIC_TEST_CROWDSEC_HUB_TREE:-$CROWDSEC_CONFIG_DIR/hub-tree.tar}"
-readonly CROWDSEC_DOCKERFILE_DIGEST=d80d42b54c2723e0cb1a044a97c7a538ddf12ae419193b49af8dc2bd1ebb68b5
+readonly CROWDSEC_DOCKERFILE_DIGEST=8bb1b8fe1c08faf25bf7e5651c40db82dc89ae313af30735bf665c6e0152c19c
 readonly CROWDSEC_CONFIG_DIGEST=090e082956cda7334c2e3885b6052672a1c126fdb2de509a33a8019ab2bc00b2
 readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
 readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
@@ -408,7 +408,7 @@ crowdsec_copies_have_a_mode() {
     last_copy="$(grep -n '^COPY .*/etc/crowdsec/' "$CROWDSEC_DOCKERFILE" | tail -n 1 | cut -d: -f1)"
     chmod_at="$(grep -n '^RUN chmod 0644 ' "$CROWDSEC_DOCKERFILE" | cut -d: -f1)"
     [[ "$(grep -c '^RUN chmod 0644 ' "$CROWDSEC_DOCKERFILE")" -eq 1 && "$(grep -c '^COPY .*/etc/crowdsec/' "$CROWDSEC_DOCKERFILE")" -eq 3 && "$chmod_at" -gt "$last_copy" ]] \
-        && for name in /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml; do
+        && for name in /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/acquis.d/caddy-own.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml; do
             [[ " $chmod_line " == *" $name "* ]] || return 1
         done
 }
@@ -452,7 +452,7 @@ crowdsec_offline() {
     local dir="$CROWDSEC_CONFIG_DIR"
     [[ "$(sha256sum <"$dir/config.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONFIG_DIGEST" && "$(sha256sum <"$dir/profiles.yaml" | cut -d' ' -f1)" == "$CROWDSEC_PROFILES_DIGEST" \
         && "$(sha256sum <"$dir/console.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONSOLE_DIGEST" && "$(sha256sum <"$dir/appsec.yaml" | cut -d' ' -f1)" == "$CROWDSEC_APPSEC_DIGEST" ]] \
-        && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name caddy.yaml ! -name non-syslog.yaml ! -name hub-baseline.raw ! -name data-files.sha256 ! -name hub-tree.tar ! -path "$dir/LICENSES" ! -path "$dir/LICENSES/CrowdSec-hub-MIT.txt" ! -path "$dir/LICENSES/OWASP-CRS-Apache-2.0.txt" -print)" ]] \
+        && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name caddy.yaml ! -name caddy-own.yaml ! -name non-syslog.yaml ! -name hub-baseline.raw ! -name data-files.sha256 ! -name hub-tree.tar ! -path "$dir/LICENSES" ! -path "$dir/LICENSES/CrowdSec-hub-MIT.txt" ! -path "$dir/LICENSES/OWASP-CRS-Apache-2.0.txt" -print)" ]] \
         && [[ -z "$(grep -rE --exclude-dir=LICENSES 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
         && grep -qxF '  log_media: stdout' "$dir/config.yaml" && grep -qxF '    use_forwarded_for_headers: false' "$dir/config.yaml" && grep -qxF '    listen_uri: 172.29.75.11:8081' "$dir/config.yaml" \
         && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF 'routines: 2' "$dir/appsec.yaml" && [[ "$(grep -c '^routines:' "$dir/appsec.yaml")" -eq 1 ]] \
@@ -470,9 +470,10 @@ readonly CROWDSEC_MODE_BLOCK_FILE="${STATIC_TEST_CROWDSEC_MODE_BLOCK_FILE:-$CONF
 readonly WAFLOG_KEEP_FILE="${STATIC_TEST_WAFLOG_KEEP_FILE:-$CONFIG_DIR/waflog-keep.sh}"
 readonly WAF_LIMITS_FILE="${STATIC_TEST_WAF_LIMITS_FILE:-$COMPOSE_DIR/../../crates/waf/src/limits.rs}"
 readonly WAFLOG_KEEP_SUM=f7847c0ad799e4ed18bb781123bc908eb9410f7ce99c97025211c6970b8cc8e0
+readonly CROWDSEC_CADDY_OWN_DIGEST=c62001ffb1b2478522be99729e1c961e4bd3b9550898961c71a10b9d7fb99c53
 readonly CROWDSEC_CADDY_DIGEST=c301ed1b22e6e9cfca451b331bc6de29a82142cc0b483a061f066ab21021ae43
-readonly CROWDSEC_NON_SYSLOG_DIGEST=c6bedb0ece5b5ff6db07a4babee4d5e936e161898432bfaf754743bb936845bf
-readonly CROWDSEC_INIT_SUM=240477446a952b0688c55d3f377e10310b973a7ffb022214a09290ea5938ddc9
+readonly CROWDSEC_NON_SYSLOG_DIGEST=c4c621846d51818b463cac9d2f6f6cc25fd64506d7b3aa45e4cf286f395425de
+readonly CROWDSEC_INIT_SUM=9d5127d935f5b75edefacac7346de85953277ec7aa1b01e311b0fa4354768ce6
 readonly CROWDSEC_HEALTH_SUM=1319d4d1679ade4c02d4dd7eb89307933e1651b7503f402c5327fb13579538b1
 
 crowdsec_has() {
@@ -486,9 +487,9 @@ crowdsecinit_has() {
 crowdsec_is_hardened() {
     crowdsec_has '^    image: ostyr-crowdsec:local$' && crowdsec_has '^    pull_policy: never$' && crowdsec_has '^    restart: unless-stopped$' && crowdsec_has '^    read_only: true$' \
         && crowdsec_has '^    user: 61182:61182$' && crowdsec_has '^    cap_drop: \[ALL\]$' && crowdsec_has '^    security_opt: \["no-new-privileges:true"\]$' \
-        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n      wafownlogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(service_items crowdsec sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items crowdsec tmpfs)" == '      - /tmp' ]] \
-        && [[ "$(named_service crowdsec | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == $'    volumes:\n      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro\n      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/db\n        volume:\n          subpath: db\n      - type: volume\n        source: waflog\n        target: /var/log/caddy\n        read_only: true\n        volume:\n          nocopy: true\n    tmpfs:' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == $'    volumes:\n      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro\n      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/db\n        volume:\n          subpath: db\n      - type: volume\n        source: waflog\n        target: /var/log/caddy\n        read_only: true\n        volume:\n          nocopy: true\n      - type: volume\n        source: wafownlog\n        target: /var/log/caddy-own\n        read_only: true\n        volume:\n          nocopy: true\n    tmpfs:' ]] \
         && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/usr/bin/timeout", "-k", "1", "7", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
         && ! crowdsec_has 'cap_add' && ! crowdsec_has '^    secrets:' && ! crowdsec_has '^    ports:' && ! crowdsec_has 'network_mode' && ! crowdsec_has 'extra_hosts' && ! crowdsec_has 'privileged' \
         && ! crowdsec_has 'environment' && ! crowdsec_has 'profiles' && ! crowdsec_has 'command' && ! crowdsec_has '^      default:'
@@ -498,8 +499,8 @@ crowdsecinit_is_hardened() {
     crowdsecinit_has '^    image: ostyr-crowdsec:local$' && crowdsecinit_has '^    pull_policy: never$' && crowdsecinit_has '^    read_only: true$' && crowdsecinit_has '^    user: 61182:61182$' \
         && crowdsecinit_has '^    cap_drop: \[ALL\]$' && crowdsecinit_has '^    security_opt: \["no-new-privileges:true"\]$' && crowdsecinit_has '^    network_mode: none$' \
         && crowdsecinit_has '^    command: \["/bin/sh", "/etc/ostyr-crowdsec/init.sh"\]$' \
-        && [[ "$(service_items crowdsecinit volumes)" == $'      - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro\n      - crowdsecstate:/var/lib/ostyr-crowdsec-state' && "$(service_items crowdsecinit tmpfs)" == '      - /tmp' ]] \
-        && [[ "$(grep -c 'network_mode' "$COMPOSE_FILE")" -eq 2 ]] && [[ -z "$(service_networks crowdsecinit)" ]] \
+        && [[ "$(service_items crowdsecinit volumes)" == $'      - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro\n      - crowdsecstate:/var/lib/ostyr-crowdsec-state\n      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own' && "$(service_items crowdsecinit tmpfs)" == '      - /tmp' ]] \
+        && [[ "$(grep -c 'network_mode' "$COMPOSE_FILE")" -eq 3 ]] && [[ -z "$(service_networks crowdsecinit)" ]] \
         && ! crowdsecinit_has 'restart' && ! crowdsecinit_has 'cap_add' && ! crowdsecinit_has '^    secrets:' && ! crowdsecinit_has '^    ports:' && ! crowdsecinit_has '^    networks:' \
         && ! crowdsecinit_has 'environment' && ! crowdsecinit_has 'extra_hosts' && ! crowdsecinit_has 'privileged' && ! crowdsecinit_has 'depends_on' && ! crowdsecinit_has 'profiles'
 }
@@ -514,7 +515,8 @@ crowdsec_network_is_isolated() {
 bouncer_key_mounts() {
     local waf_mount=$'    volumes:\n      - wafadmin:/var/lib/ostyr-waf-admin\n      - type: volume\n        source: crowdsecstate\n        target: /etc/ostyr-waf/crowdsec\n        read_only: true\n        volume:\n          subpath: bouncer\n      - type: volume\n        source: waflog\n        target: /var/log/caddy\n        volume:\n          nocopy: true\n    tmpfs:'
     [[ "$(named_service waf | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == "$waf_mount" ]] \
-        && [[ "$(grep -c 'crowdsecstate' "$COMPOSE_FILE")" -eq 4 && "$(grep -c 'subpath: bouncer' "$COMPOSE_FILE")" -eq 1 && "$(grep -c 'bouncer' "$COMPOSE_FILE")" -eq 2 ]] \
+        && [[ "$(grep -c 'crowdsecstate' "$COMPOSE_FILE")" -eq 4 && "$(grep -c 'subpath: bouncer' "$COMPOSE_FILE")" -eq 1 && "$(grep -c 'bouncer' "$COMPOSE_FILE")" -eq 3 ]] \
+        && [[ "$(grep -c 'crowdsecownkey' "$COMPOSE_FILE")" -eq 2 && "$(grep -c '^      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own$' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '^  crowdsecownkey: {}$' "$COMPOSE_FILE")" -eq 1 ]] \
         && ! named_service wafapply | grep -q 'crowdsecstate' && grep -qxF '      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro' <<<"$(named_service wafapply)" \
         && [[ "$(cat "$KEY_STAND_IN_FILE")" == "$KEY_STAND_IN_TEXT" && "$(stat -c %s "$KEY_STAND_IN_FILE")" -eq "${#KEY_STAND_IN_TEXT}" ]] \
         && ! grep -qi -e 'api_key' -e 'CROWDSEC_' "$COMPOSE_FILE" && ! grep -q 'bouncer.key' <<<"$(named_service waf)$(named_service crowdsec)" \
@@ -545,7 +547,9 @@ crowdsec_scripts_are_pinned() {
     init="$(cat "$CROWDSEC_INIT_FILE")"
     health="$(cat "$CROWDSEC_HEALTH_FILE")"
     [[ "$(sha256sum <"$CROWDSEC_INIT_FILE" | cut -d' ' -f1)" == "$CROWDSEC_INIT_SUM" && "$(sha256sum <"$CROWDSEC_HEALTH_FILE" | cut -d' ' -f1)" == "$CROWDSEC_HEALTH_SUM" ]] \
-        && grep -qxF 'umask 0277' <<<"$init" && grep -qxF '    cscli bouncers add "$BOUNCER" -o raw >"$KEY_NEW"' <<<"$init" && grep -qxF '    chmod 0440 "$KEY_NEW"' <<<"$init" \
+        && grep -qxF 'umask 0277' <<<"$init" && grep -qxF '        cscli bouncers add "$1" -o raw >"$2.new"' <<<"$init" && grep -qxF '        chmod 0440 "$2.new"' <<<"$init" \
+        && [[ "$(grep '^ensure_bouncer ' <<<"$init")" == $'ensure_bouncer caddy "$STATE/bouncer/bouncer.key" "remove the volume crowdsecstate to start again"\nensure_bouncer caddy-own "$STATE/bouncer-own/bouncer.key" "remove the volumes crowdsecstate and crowdsecownkey to start again"' ]] \
+        && [[ "$(grep -c 'bouncer-own' <<<"$init")" -eq 1 && "$(grep -c 'bouncer/bouncer.key' <<<"$init")" -eq 1 ]] \
         && [[ "$(grep -c 'cscli bouncers add' <<<"$init")" -eq 1 && "$(grep -c 'machines add --auto 2>&1 >/dev/null' <<<"$init")" -eq 1 ]] \
         && grep -qF 'refusing to register it again' <<<"$init" && ! grep -q -e 'echo.*KEY' -e 'cat "\$KEY' -e '--key' -e 'printf' -e 'set -x' <<<"$init" \
         && [[ "$(sed -n '2p' "$CROWDSEC_HEALTH_FILE")" == 'exec >/dev/null 2>&1' ]] && ! grep -q -e 'bouncer.key' -e 'bouncers add' -e 'cat ' -e 'set -x' <<<"$health" \
@@ -568,6 +572,12 @@ waflogkeep_is_hardened() {
         && ! waflogkeep_has 'environment' && ! waflogkeep_has 'extra_hosts' && ! waflogkeep_has 'privileged' && ! waflogkeep_has 'depends_on' && ! waflogkeep_has 'profiles' && ! waflogkeep_has 'tmpfs'
 }
 
+wafownlogkeep_is_hardened() {
+    [[ "$(named_service wafownlogkeep)" == "$(named_service waflogkeep | sed -e 's/waflogkeep/wafownlogkeep/g' -e 's/^        source: waflog$/        source: wafownlog/')" ]] \
+        && [[ "$(named_service wafownlogkeep | grep -c '^        source: wafownlog$')" -eq 1 ]] && [[ "$(named_service wafownlogkeep | grep -c 'waflog$')" -eq 0 ]] \
+        && ! named_service wafownlogkeep | grep -q -e 'profiles' -e 'ports' -e 'networks'
+}
+
 waflog_is_pinned() {
     local members="" name logging=$'    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    ports:'
     for name in $(compose_service_names); do
@@ -575,20 +585,37 @@ waflog_is_pinned() {
             members+="$name "
         fi
     done
-    [[ "$members" == 'crowdsec waf waflogkeep ' && "$(grep -c '^        source: waflog$' "$COMPOSE_FILE")" -eq 3 && "$(grep -c '^  waflog:$' "$COMPOSE_FILE")" -eq 1 ]] \
+    [[ "$members" == 'crowdsec waf waflogkeep wafownlogkeep ' && "$(grep -c '^        source: waflog$' "$COMPOSE_FILE")" -eq 3 && "$(grep -c '^  waflog:$' "$COMPOSE_FILE")" -eq 1 ]] \
         && [[ "$(grep -c 'logging:' "$COMPOSE_FILE")" -eq 2 && "$(named_service waf | sed -n '/^    logging:$/,/^    ports:$/p')" == "$logging" ]] \
         && [[ "$(named_service crowdsec | sed -n '/^    logging:$/,/^    sysctls:$/p')" == $'    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(grep -c 'group_add' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '^    group_add: \["61183"\]$' "$COMPOSE_FILE")" -eq 1 ]] \
-        && [[ "$(grep -c 'waflog-keep' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '/var/log/caddy' "$COMPOSE_FILE")" -eq 5 ]]
+        && [[ "$(grep -c 'waflog-keep' "$COMPOSE_FILE")" -eq 2 && "$(grep -c '/var/log/caddy' "$COMPOSE_FILE")" -eq 8 ]] && wafownlog_is_pinned
+}
+
+wafownlog_is_pinned() {
+    local members="" name
+    for name in $(compose_service_names); do
+        if named_service "$name" | grep -q 'wafownlog'; then
+            members+="$name "
+        fi
+    done
+    [[ "$members" == 'crowdsec wafownlogkeep ' && "$(grep -c '^        source: wafownlog$' "$COMPOSE_FILE")" -eq 2 && "$(grep -c '^  wafownlog:$' "$COMPOSE_FILE")" -eq 1 ]] \
+        && [[ "$(sed -n '/^  wafownlog:$/,/^secrets:$/p' "$COMPOSE_FILE" | head -n 7)" == $'  wafownlog:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: size=40m,uid=61183,gid=61183,mode=0750\nsecrets:' ]] \
+        && [[ "$(named_service crowdsec | grep -c 'source: wafownlog$')" -eq 1 && "$(named_service crowdsec | grep -c 'target: /var/log/caddy-own$')" -eq 1 ]] \
+        && [[ "$(named_service crowdsec | sed -n '/source: wafownlog$/,/nocopy: true$/p')" == $'        source: wafownlog\n        target: /var/log/caddy-own\n        read_only: true\n        volume:\n          nocopy: true' ]] \
+        && wafownlogkeep_is_hardened
 }
 
 crowdsec_reads_the_access_log() {
     local dir="$CROWDSEC_CONFIG_DIR" logged_path
     logged_path="$(sed -n 's/^pub const ACCESS_LOG_FILE: &str = "\(.*\)";$/\1/p' "$WAF_LIMITS_FILE")"
     [[ -n "$logged_path" && "$(cat "$dir/caddy.yaml")" == $'source: file\nfilenames:\n  - '"$logged_path"$'\nlabels:\n  type: caddy' ]] \
+        && [[ "$(cat "$dir/caddy-own.yaml")" == $'source: file\nfilenames:\n  - /var/log/caddy-own/access.log\nlabels:\n  type: caddy-own' && "$(dirname "$logged_path")-own/$(basename "$logged_path")" == /var/log/caddy-own/access.log ]] \
+        && [[ "$(sha256sum <"$dir/caddy-own.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CADDY_OWN_DIGEST" ]] \
         && [[ "$(sha256sum <"$dir/caddy.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CADDY_DIGEST" && "$(sha256sum <"$dir/non-syslog.yaml" | cut -d' ' -f1)" == "$CROWDSEC_NON_SYSLOG_DIGEST" ]] \
-        && [[ "$(cat "$dir/non-syslog.yaml")" == $'filter: "evt.Line.Labels.type == \'caddy\'"\nonsuccess: next_stage\nname: ostyr/non-syslog\ndescription: "Set the program of a Caddy access line from the acquisition label"\nstatics:\n  - parsed: message\n    expression: evt.Line.Raw\n  - parsed: program\n    expression: evt.Line.Labels.type' ]] \
-        && grep -qxF 'COPY --chown=0:0 config/appsec.yaml config/caddy.yaml /etc/crowdsec/acquis.d/' "$CROWDSEC_DOCKERFILE" \
+        && [[ "$(cat "$dir/non-syslog.yaml")" == $'filter: "evt.Line.Labels.type in [\'caddy\', \'caddy-own\']"\nonsuccess: next_stage\nname: ostyr/non-syslog\ndescription: "Set the program of a Caddy access line from the acquisition label"\nstatics:\n  - parsed: message\n    expression: evt.Line.Raw\n  - parsed: program\n    expression: evt.Line.Labels.type' ]] \
+        && grep -qxF 'COPY --chown=0:0 config/appsec.yaml config/caddy.yaml config/caddy-own.yaml /etc/crowdsec/acquis.d/' "$CROWDSEC_DOCKERFILE" \
+        && grep -qF 'install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer-own && chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer-own' "$CROWDSEC_DOCKERFILE" \
         && grep -qxF 'COPY --chown=0:0 config/non-syslog.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml' "$CROWDSEC_DOCKERFILE" \
         && [[ "$(grep -c 'crowdsecurity/caddy$' "$CROWDSEC_DOCKERFILE")" -eq 1 ]] && ! grep -qi 'whitelist' "$CROWDSEC_DOCKERFILE" && ! grep -qi 'whitelist' "$CROWDSEC_BASELINE_FILE" \
         && grep -qxF 'crowdsecurity/caddy-logs,enabled,1.1,Parse caddy logs,parsers' "$CROWDSEC_BASELINE_FILE" && grep -qxF 'crowdsecurity/http-dos,enabled,0.3,,collections' "$CROWDSEC_BASELINE_FILE" \
@@ -2888,7 +2915,7 @@ only_postgres_adds_capabilities_listed() {
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  slastate: {}' '  vulnstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  syntheticstate: {}' '  statusstate: {}' '  slastate: {}' '  vulnstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' '  crowdsecownkey: {}' '  waflog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' '  wafownlog:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=40m,uid=61183,gid=61183,mode=0750' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -3506,7 +3533,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*", "$NATS_JS_PREFIX.DIRECT.GET.orders", "$NATS_CLAIM_SUBJECT"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
