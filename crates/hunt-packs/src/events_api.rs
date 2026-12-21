@@ -1,5 +1,6 @@
 use crate::events::{
-    fetch_events, first_cursor, next_page, parse_query, render_cursor, EventView, EventsError, EventsRequest, LimitKind, MAX_TIE_SKIP, PAGE_ROWS,
+    fetch_events, first_cursor, next_page, parse_query, render_cursor, EventView, EventsError, EventsRequest, Filter, LimitKind, Paging,
+    MAX_TIE_SKIP, PAGE_ROWS,
 };
 use crate::types::{EventsFn, NowMsFn, SettingsFn};
 use axum::extract::RawQuery;
@@ -135,12 +136,23 @@ pub async fn events_flow(identity: &ApiIdentity, read: &EventsFn, now_ms: &NowMs
     let scope = tenant_scope(&identity.tenant).map_err(|_source| EventsError::Tenant)?;
     let query = parse_query(raw.as_deref())?;
     let cursor = query.cursor.map_or_else(|| first_cursor(query.window_ms, now_ms()), Ok)?;
-    let request = EventsRequest { cursor, host: query.host };
+    let by_ip = matches!(query.filter, Filter::Ip(_));
+    let request = EventsRequest {
+        cursor,
+        filter: query.filter,
+    };
     let rows = read(scope, request).await?;
     let more = rows.len() > PAGE_ROWS;
     let items: Vec<EventView> = rows.into_iter().take(PAGE_ROWS).collect();
     let times: Vec<i64> = items.iter().map(|item| item.time_ms).collect();
-    let paging = next_page(&cursor, &times, more, MAX_TIE_SKIP);
+    let paging = if by_ip {
+        Paging {
+            next: None,
+            tie_overflow: false,
+        }
+    } else {
+        next_page(&cursor, &times, more, MAX_TIE_SKIP)
+    };
     Ok(EventsView {
         items,
         next_cursor: paging.next.as_ref().map(render_cursor),
@@ -162,6 +174,7 @@ pub fn events_reply(result: Result<EventsView, EventsError>) -> Response {
     params(
         ("window" = Option<String>, Query, description = "15m, 1h (default), 6h or 24h"),
         ("host" = Option<String>, Query, description = "Exact host name"),
+        ("ip" = Option<String>, Query, description = "Exact canonical address of host.ip; not with host or cursor; one page, newest receipt first"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor from next_cursor")
     ),
     security(("bearer" = [])),
