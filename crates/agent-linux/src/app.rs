@@ -1,5 +1,6 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
+use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
@@ -7,8 +8,9 @@ use crate::desktop_unit::announce_desktop;
 use crate::dispatch::{
     admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
 };
+use crate::docker_logs::{run_docker, DOCKER_CURSOR_SUFFIX};
 use crate::error::SourceError;
-use crate::exec_events::{now_text, system_offset, ExecSink};
+use crate::exec_events::{now_text, system_offset, ExecSink, NANOS_PER_SECOND_U64};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_decoy::{real_resolve, DecoyEnv};
@@ -18,8 +20,8 @@ use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSO
 use crate::kill::{pid_namespace_inode, production_kill_env, read_proc_file, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{
-    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv, HEALTH_DEADLINE_SECONDS,
-    LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH,
+    DockerEnv, EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, SuricataEnv, Totals, UpdateEnv,
+    HEALTH_DEADLINE_SECONDS, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH,
 };
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
@@ -29,8 +31,8 @@ use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
-use crate::settings::{add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
-use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
+use crate::settings::{add_docker_subscriber, add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
+use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, SURICATA_CURSOR_SUFFIX};
@@ -211,6 +213,27 @@ pub async fn run_linux_rooted(path: &Path, max_polls: u64, pause: &PauseFn, run:
 pub const PRODUCTION_READ_CGROUP: ReadProcFn = read_proc_file;
 
 
+/// The cgroup side of the exec sink in production: the real cgroup2 mount, owned by root, on the monotonic clock.
+pub fn production_cgroup_env() -> CgroupEnv {
+    CgroupEnv {
+        root: PathBuf::from(CGROUP_ROOT_PATH),
+        fs_magic: CGROUP2_SUPER_MAGIC,
+        trusted_uid: ROOT_UID,
+        now_ns: monotonic_nanos,
+    }
+}
+
+
+/// Monotonic nanoseconds from the kernel clock the exec records use.
+pub fn monotonic_nanos(_root: &std::path::Path) -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec
+        .unsigned_abs()
+        .saturating_mul(NANOS_PER_SECOND_U64)
+        .saturating_add(now.tv_nsec.unsigned_abs())
+}
+
+
 /// The production injections `run_linux_rooted` hands to `run_linux_with`.
 pub fn production_injected(desktop_root: PathBuf) -> Injected {
     Injected {
@@ -285,6 +308,7 @@ pub async fn run_linux_with(
         open_settings_engine(path.to_path_buf(), shared_log_audit(&log), context)?;
     let journal_settings = add_journal_subscriber(&mut engine);
     let suricata_settings = add_suricata_subscriber(&mut engine);
+    let docker_settings = add_docker_subscriber(&mut engine);
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
@@ -308,6 +332,7 @@ pub async fn run_linux_with(
     });
     let enabled = switch_fn(switch_path(path));
     let dial = shell_dial(&agent);
+    let claim = shell_claim(&agent);
     let attach = attach_fn();
     let slot = new_slot();
     let (queue, orders) = shell_queue();
@@ -318,6 +343,7 @@ pub async fn run_linux_with(
         SharedHooks {
             clock: &now_seconds,
             dial: dial.as_ref(),
+            claim: claim.as_ref(),
             attach: attach.as_ref(),
             enabled: enabled.as_ref(),
         },
@@ -418,6 +444,9 @@ pub async fn run_linux_with(
         handle: state.handle.try_clone()?,
     };
     let suricata_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
+    let docker_state = StateDir {
         handle: state.handle.try_clone()?,
     };
     let policy_state = StateDir {
@@ -589,9 +618,25 @@ pub async fn run_linux_with(
         lock: Arc::clone(&paths.lock),
         line_limit: line_limit(&agent),
         spawn,
+        host: host.clone(),
     };
     let suricata_source = Box::pin(async {
         run_suricata(&suricata_settings, &shared, &suricata_env, max_polls, pause, &monotonic_seconds)
+            .await
+            .map(|_| ())
+    });
+    let docker_env = DockerEnv {
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        cursor_file: suffixed(&file.cursor_file, DOCKER_CURSOR_SUFFIX),
+        state: Arc::new(docker_state),
+        lock: Arc::clone(&paths.lock),
+        line_limit: line_limit(&agent),
+        spawn,
+        host: host.clone(),
+    };
+    let docker_source = Box::pin(async {
+        run_docker(&docker_settings, &shared, &docker_env, max_polls, pause, &monotonic_seconds)
             .await
             .map(|_| ())
     });
@@ -643,6 +688,7 @@ pub async fn run_linux_with(
             own: own_process(pid_namespace_inode, std::process::id()),
             host: host.clone(),
             read_cgroup,
+            cgroup: production_cgroup_env(),
         },
     };
     let exec_audit = shared_log_audit(&log);
@@ -670,6 +716,7 @@ pub async fn run_linux_with(
             packages,
             journal_source,
             suricata_source,
+            docker_source,
             metrics,
             shell,
             desktop,
@@ -683,7 +730,7 @@ pub async fn run_linux_with(
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
         Some(joined) => {
-            joined.map(|(totals, runs, (), (), (), (), (), (), _handled, _desktop_handled, (), (), ())| Totals { agent_runs: runs, ..totals })
+            joined.map(|(totals, runs, (), (), (), (), (), (), (), _handled, _desktop_handled, (), (), ())| Totals { agent_runs: runs, ..totals })
         }
         None => {
             tracing::info!("terminated, the agent stops");

@@ -6,6 +6,10 @@ pub mod app;
 pub mod blocking;
 #[cfg(unix)]
 pub mod capabilities;
+#[cfg(target_os = "linux")]
+pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod cgroup_walk;
 #[cfg(unix)]
 pub mod container;
 #[cfg(unix)]
@@ -26,6 +30,8 @@ pub mod desktop_session;
 pub mod desktop_unit;
 #[cfg(target_os = "linux")]
 pub mod dispatch;
+#[cfg(unix)]
+pub mod docker_logs;
 #[cfg(unix)]
 pub mod error;
 #[cfg(target_os = "linux")]

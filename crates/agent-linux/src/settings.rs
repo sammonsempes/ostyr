@@ -1,21 +1,24 @@
+use crate::docker_logs::is_container_id;
 use crate::error::SourceError;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    ExecProbeSettings, JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings,
-    SuricataSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND,
-    MAX_JOURNAL_INTERVAL_SECONDS, MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS,
-    MAX_OSQUERY_MEMORY_BYTES, MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS,
-    MAX_POLL_MILLIS, MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING,
-    MAX_SURICATA_EVENTS_PER_ROUND, MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS,
-    MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS,
-    MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS,
-    MIN_SURICATA_EVENTS_PER_ROUND, MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
+    DockerLogsSettings, ExecProbeSettings, JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings,
+    SourceSettings, SuricataSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_DOCKER_EVENTS_PER_ROUND, MAX_DOCKER_EXCLUDE_IDS, MAX_DOCKER_FILES,
+    MAX_DOCKER_INTERVAL_SECONDS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS,
+    MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
+    MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
+    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_SURICATA_EVENTS_PER_ROUND,
+    MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_DOCKER_EVENTS_PER_ROUND, MIN_DOCKER_FILES,
+    MIN_DOCKER_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS,
+    MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS,
+    MIN_PACKAGES_INTERVAL_SECONDS, MIN_SURICATA_EVENTS_PER_ROUND, MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION,
+    TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::policy::{load_with_policy, ABSENT_DIGEST};
 use crate::trusted::read_trusted_capped;
 use crate::types::{
-    SettingsEngine, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedSuricata,
-    SharedUpdates,
+    SettingsEngine, SharedDocker, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource,
+    SharedSuricata, SharedUpdates,
 };
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
@@ -151,6 +154,36 @@ pub fn invalid_suricata_settings(settings: &SuricataSettings) -> Vec<&'static st
 }
 
 
+/// Names of the Docker log settings out of range: a directory that is not absolute or holds `..`, an interval, a line count or a follower count outside its range, too many or malformed excluded ids.
+pub fn invalid_docker_logs_settings(settings: &DockerLogsSettings) -> Vec<&'static str> {
+    [
+        (
+            "docker_logs.containers_dir",
+            !settings.containers_dir.is_absolute() || settings.containers_dir.components().any(|part| part == Component::ParentDir),
+        ),
+        (
+            "docker_logs.interval_seconds",
+            !(MIN_DOCKER_INTERVAL_SECONDS..=MAX_DOCKER_INTERVAL_SECONDS).contains(&settings.interval_seconds),
+        ),
+        (
+            "docker_logs.max_events_per_round",
+            !(MIN_DOCKER_EVENTS_PER_ROUND..=MAX_DOCKER_EVENTS_PER_ROUND).contains(&settings.max_events_per_round),
+        ),
+        (
+            "docker_logs.max_files",
+            !(MIN_DOCKER_FILES..=MAX_DOCKER_FILES).contains(&settings.max_files),
+        ),
+        (
+            "docker_logs.exclude_ids",
+            settings.exclude_ids.len() > MAX_DOCKER_EXCLUDE_IDS || !settings.exclude_ids.iter().all(|id| is_container_id(id)),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, invalid)| invalid.then_some(name))
+    .collect()
+}
+
+
 /// Names of the metric settings out of range: an interval outside its range, too many mounts, or a mount that is not an absolute path.
 pub fn invalid_metrics_settings(settings: &MetricsSettings) -> Vec<&'static str> {
     [
@@ -258,6 +291,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .chain(invalid_packages_settings(&file.packages))
         .chain(invalid_journal_settings(&file.journal))
         .chain(invalid_suricata_settings(&file.suricata))
+        .chain(invalid_docker_logs_settings(&file.docker_logs))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
         .chain(invalid_exec_probe_settings(&file.exec_probe))
@@ -293,6 +327,9 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         ("journal_max_entries_per_round", file.journal.max_entries_per_round),
         ("suricata_interval_seconds", file.suricata.interval_seconds),
         ("suricata_max_events_per_round", file.suricata.max_events_per_round),
+        ("docker_logs_interval_seconds", file.docker_logs.interval_seconds),
+        ("docker_logs_max_events_per_round", file.docker_logs.max_events_per_round),
+        ("docker_logs_max_files", file.docker_logs.max_files),
         ("metrics_interval_seconds", file.metrics.interval_seconds),
         ("osquery_deadline_seconds", file.osquery.deadline_seconds),
         ("osquery_max_memory_bytes", file.osquery.max_memory_bytes),
@@ -308,6 +345,15 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     .chain([(
         format!("{SETTINGS_SECTION}.suricata_eve_path"),
         file.suricata.eve_path.display().to_string(),
+    )])
+    .chain([(format!("{SETTINGS_SECTION}.docker_logs_enabled"), file.docker_logs.enabled.to_string())])
+    .chain([(
+        format!("{SETTINGS_SECTION}.docker_logs_containers_dir"),
+        file.docker_logs.containers_dir.display().to_string(),
+    )])
+    .chain([(
+        format!("{SETTINGS_SECTION}.docker_logs_exclude_ids"),
+        file.docker_logs.exclude_ids.join(","),
     )])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_decoys"), file.exec_probe.decoys.len().to_string())])
@@ -419,6 +465,19 @@ pub fn add_suricata_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedSu
         section: SETTINGS_SECTION.to_owned(),
         validate: Box::new(|_| Ok(())),
         apply: Box::new(move |file| applied.store(Arc::new(file.suricata.clone()))),
+    });
+    shared
+}
+
+
+/// Keeps the shared Docker log settings current, like the Suricata ones.
+pub fn add_docker_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedDocker {
+    let shared: SharedDocker = Arc::new(ArcSwap::from_pointee(current_config(engine).docker_logs.clone()));
+    let applied = Arc::clone(&shared);
+    engine.subscribers.push(Subscriber {
+        section: SETTINGS_SECTION.to_owned(),
+        validate: Box::new(|_| Ok(())),
+        apply: Box::new(move |file| applied.store(Arc::new(file.docker_logs.clone()))),
     });
     shared
 }

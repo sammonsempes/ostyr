@@ -3,7 +3,7 @@ use crate::fixture::{cookie_for, NOW};
 use crate::login_lab::{
     audit_text, body_of, build, call, cookie_value, engine_of, failing_random, header_of, json_of, lab, lab_over, lab_unloaded, lab_with_broken_keys,
     lab_with_full_audit, lab_with_pool, lab_with_random, lab_without_engines, oidc_runtime, post_json, send, set_cookies, with_header,
-    without_header, Call, Endpoint, Lab, AUTH_HOST, AUTH_ORIGIN, FORWARDER,
+    without_header, Call, Endpoint, Lab, AUTH_HOST, AUTH_ORIGIN, FORWARDER, SB,
 };
 use crate::login_zit::{calls_of, hold_authorize, lock, wait_deletes, Patch, Read, CHALLENGE, CREDENTIAL_ID, ORGANISATION, RP_ID, RP_ORIGIN};
 use crate::types::TestResult;
@@ -200,7 +200,7 @@ pub async fn refused_finish(lab: &Lab, binding: &str, id: &str, assertion: &Valu
 #[tokio::test]
 async fn the_page_sets_a_host_only_lax_cookie_and_holds_nothing_of_the_request() -> TestResult {
     let lab = lab()?;
-    let (binding, page) = open_page(&lab, "?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fpath%3Fq%3D1").await?;
+    let (binding, page) = open_page(&lab, &format!("?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fpath%3Fq%3D1&sb={SB}")).await?;
     assert_eq!(binding.len(), BINDING_LENGTH);
     let cookie = set_cookies(&page).pop().ok_or("no cookie")?;
     assert!(cookie.ends_with("; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"));
@@ -208,7 +208,10 @@ async fn the_page_sets_a_host_only_lax_cookie_and_holds_nothing_of_the_request()
     assert_eq!(header_of(&page, "content-security-policy").as_deref(), Some(PAGE_CSP));
     assert!(calls_of(&lab.zit).is_empty());
     let stored = lock(&lab.login.contexts).values().next().cloned().ok_or("no context")?;
-    assert_eq!(stored.rd.as_deref(), Some("https://wiki.example.org/path?q=1"));
+    assert_eq!(
+        stored.rd.as_ref().map(|found| (found.host.as_str(), found.target.as_str())),
+        Some(("wiki.example.org", "/path?q=1"))
+    );
     let text = String::from_utf8(body_of(page).await?)?;
     assert!(!text.contains("wiki") && text.contains("login.js"));
     Ok(())
@@ -1051,7 +1054,7 @@ async fn a_context_taken_between_the_peek_and_the_steps_is_a_counted_refusal() -
         source: "198.51.100.9".to_owned(),
         request_id: "race".to_owned(),
     };
-    let refused = forward_auth::login_flow::finish_steps(&lab.app, &lab.login, &gated, lab.runtime.clock, &finish);
+    let refused = forward_auth::login_flow::finish_steps(&lab.app, &lab.login, (&lab.runtime, &gated), &finish);
     assert!(refused.is_err());
     assert!(audit_text(&lab)?.contains("no_context"));
     Ok(())

@@ -1,12 +1,12 @@
-use crate::types::{Calls, Handover};
+use crate::types::{Calls, ClaimLog, PlatformHandover};
 use agent_channel::error::ChannelError;
-use agent_channel::model::{ResizeHook, ShellClientEnd};
-use agent_channel::shell_client::forward_resize;
-use agent_channel::types::{ShellReader, ShellWriter};
+use agent_channel::model::{ClaimedShell, ResizeHook, ShellClientEnd};
+use agent_channel::types::{ShellFrameSink, ShellReader};
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
+use agent_command::shell_claim::new_shell_secret;
+use agent_command::shell_frame::{open_channel, seal, Channel as Frames, Outgoing, Role};
 use agent_shell::model::{PtyHandle, ShellEnv, VerifiedOpenShell};
-use agent_shell::types::{AttachFn, CleanupFn, ClockFn, DialFn, SpawnFn};
-use futures_util::StreamExt;
+use agent_shell::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, SpawnFn};
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -17,6 +17,21 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 use tonic::Code;
+
+
+pub const TENANT: &str = "acme";
+
+
+pub const SECRET_FILL: u8 = 7;
+
+
+pub const SMALL_COLS: u16 = 80;
+
+
+pub const SMALL_ROWS: u16 = 24;
+
+
+pub const TICK_GAP_SECONDS: u64 = 1;
 
 
 pub const NOW: u64 = 1_000_000;
@@ -238,64 +253,159 @@ pub fn clean_cleanup(calls: &Calls) -> Box<CleanupFn> {
 
 #[derive(Clone)]
 pub enum Script {
-    Hold(Handover),
+    Peer(PlatformHandover),
     Finish(Result<ShellClientEnd, Code>),
-    DropWriterThenPend,
-    Drain(Arc<Mutex<Vec<u8>>>),
-    Resize(u16, u16),
+    TickThenFinish(ShellClientEnd),
+    TickAndGo(ShellClientEnd),
+    BufferedThenFinish(Vec<u8>),
+    Panic,
 }
 
 
-pub fn hold_script() -> (Script, oneshot::Receiver<(ShellReader, ShellWriter)>) {
+pub struct Platform {
+    pub frames: Frames,
+    pub from_agent: ShellReader,
+    pub to_agent: ShellFrameSink,
+}
+
+
+pub fn fixed_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+    buffer.fill(SECRET_FILL);
+    Ok(())
+}
+
+
+/// The platform end of the frames the fake claim hands the agent: the same secret, the other role.
+pub fn platform_frames() -> Result<Frames, Box<dyn Error>> {
+    platform_frames_for(SESSION)
+}
+
+
+pub fn platform_frames_for(session_id: &str) -> Result<Frames, Box<dyn Error>> {
+    Ok(open_channel(new_shell_secret(fixed_fill)?, Role::Platform, TENANT, AGENT, session_id)?)
+}
+
+
+pub fn sealed(frames: &mut Frames, outgoing: &Outgoing<'_>) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(seal(&mut frames.send, outgoing)?)
+}
+
+
+pub fn hold_script() -> (Script, oneshot::Receiver<Platform>) {
     let (sender, receiver) = oneshot::channel();
-    (Script::Hold(Arc::new(Mutex::new(Some(sender)))), receiver)
+    (Script::Peer(Arc::new(Mutex::new(Some(sender)))), receiver)
 }
 
 
 pub fn scripted_attach(calls: &Calls, script: Script) -> Box<AttachFn> {
     let attached = Arc::clone(calls);
-    Box::new(move |_channel, _session, reader, writer, resize| {
+    Box::new(move |_channel, session, reader, sink| {
         note(&attached, "attach");
         let behaviour = script.clone();
-        Box::pin(async move { play(behaviour, reader, writer, resize).await })
+        Box::pin(async move { play(behaviour, &session, reader, sink).await })
     })
 }
 
 
-pub async fn play(script: Script, reader: ShellReader, writer: ShellWriter, resize: ResizeHook) -> Result<ShellClientEnd, ChannelError> {
+pub async fn play(script: Script, session: &str, reader: ShellReader, sink: ShellFrameSink) -> Result<ShellClientEnd, ChannelError> {
     match script {
-        Script::Hold(handover) => {
+        Script::Peer(handover) => {
             let sender = handover.lock().ok().and_then(|mut held| held.take());
+            let frames = platform_frames_for(session).map_err(|_error| ChannelError::ShellClaim)?;
             if let Some(taker) = sender {
-                if taker.send((reader, writer)).is_err() {
+                let platform = Platform {
+                    frames,
+                    from_agent: reader,
+                    to_agent: sink,
+                };
+                if taker.send(platform).is_err() {
                     tracing::warn!("handover receiver gone");
                 }
             }
             std::future::pending::<Result<ShellClientEnd, ChannelError>>().await
         }
         Script::Finish(Ok(end)) => Ok(end),
-        Script::Resize(cols, rows) => {
-            forward_resize(&resize, cols, rows);
+        Script::Finish(Err(code)) => Err(ChannelError::Status(Box::new(tonic::Status::new(code, "refused")))),
+        Script::TickThenFinish(end) => {
+            let mut frames = platform_frames_for(session).map_err(|_error| ChannelError::ShellClaim)?;
+            let tick = sealed(&mut frames, &Outgoing::Tick).map_err(|_error| ChannelError::ShellClaim)?;
+            if sink.send(tick).await.is_err() {
+                tracing::warn!("the session is gone");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(TICK_GAP_SECONDS)).await;
+            drop(reader);
+            Ok(end)
+        }
+        Script::TickAndGo(end) => {
+            let mut frames = platform_frames_for(session).map_err(|_error| ChannelError::ShellClaim)?;
+            let tick = sealed(&mut frames, &Outgoing::Tick).map_err(|_error| ChannelError::ShellClaim)?;
+            if sink.send(tick).await.is_err() {
+                tracing::warn!("the session is gone");
+            }
+            drop(reader);
+            std::future::pending::<()>().await;
+            Ok(end)
+        }
+        Script::BufferedThenFinish(frame) => {
+            let mut frames = platform_frames_for(session).map_err(|_error| ChannelError::ShellClaim)?;
+            let tick = sealed(&mut frames, &Outgoing::Tick).map_err(|_error| ChannelError::ShellClaim)?;
+            if sink.send(tick).await.is_err() {
+                tracing::warn!("the session is gone");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(TICK_GAP_SECONDS)).await;
+            if sink.send(frame).await.is_err() {
+                tracing::warn!("the session is gone");
+            }
+            drop(reader);
             Ok(ShellClientEnd::ServerClosed)
         }
-        Script::Finish(Err(code)) => Err(ChannelError::Status(Box::new(tonic::Status::new(code, "refused")))),
-        Script::DropWriterThenPend => {
-            drop(writer);
-            std::future::pending::<Result<ShellClientEnd, ChannelError>>().await
-        }
-        Script::Drain(sink) => {
-            reader
-                .for_each(|chunk| {
-                    if let (Ok(bytes), Ok(mut held)) = (chunk, sink.lock()) {
-                        held.extend(bytes);
-                    }
-                    std::future::ready(())
-                })
-                .await;
-            drop(writer);
-            Ok(ShellClientEnd::StreamEnded)
-        }
+        Script::Panic => std::panic::resume_unwind(Box::new("the attach task panics")),
     }
+}
+
+
+/// Records the key id and session id of each claim and answers with the secret the platform end of `platform_frames` holds.
+pub fn claiming(calls: &Calls, log: &ClaimLog) -> Box<ClaimFn> {
+    let claimed = Arc::clone(calls);
+    let seen = Arc::clone(log);
+    Box::new(move |_channel, key_id, session_id| {
+        note(&claimed, "claim");
+        if let Ok(mut held) = seen.lock() {
+            held.push((key_id, session_id));
+        }
+        Box::pin(async {
+            Ok(ClaimedShell {
+                secret: new_shell_secret(fixed_fill).map_err(|_error| ChannelError::ShellClaim)?,
+                tenant: TENANT.to_owned(),
+                agent_id: AGENT.to_owned(),
+            })
+        })
+    })
+}
+
+
+pub fn failing_claim(calls: &Calls) -> Box<ClaimFn> {
+    let claimed = Arc::clone(calls);
+    Box::new(move |_channel, _key_id, _session_id| {
+        note(&claimed, "claim");
+        Box::pin(async { Err(ChannelError::ShellClaim) })
+    })
+}
+
+
+/// A claim whose tenant the frame grammar refuses, so the frames cannot be opened.
+pub fn unopenable_claim(calls: &Calls) -> Box<ClaimFn> {
+    let claimed = Arc::clone(calls);
+    Box::new(move |_channel, _key_id, _session_id| {
+        note(&claimed, "claim");
+        Box::pin(async {
+            Ok(ClaimedShell {
+                secret: new_shell_secret(fixed_fill).map_err(|_error| ChannelError::ShellClaim)?,
+                tenant: String::new(),
+                agent_id: AGENT.to_owned(),
+            })
+        })
+    })
 }
 
 
@@ -303,6 +413,8 @@ pub struct Fakes {
     pub calls: Calls,
     pub clock: Box<ClockFn>,
     pub dial: Box<DialFn>,
+    pub claim: Box<ClaimFn>,
+    pub claim_log: ClaimLog,
     pub spawn: Box<SpawnFn>,
     pub attach: Box<AttachFn>,
     pub cleanup: Box<CleanupFn>,
@@ -313,9 +425,12 @@ pub struct Fakes {
 
 pub fn fakes_with(spawn: impl FnOnce(&Calls) -> Box<SpawnFn>, script: Script) -> Result<Fakes, Box<dyn Error>> {
     let calls = new_calls();
+    let claim_log: ClaimLog = Arc::new(Mutex::new(Vec::new()));
     Ok(Fakes {
         clock: fixed_clock(NOW),
         dial: lazy_dial(&calls),
+        claim: claiming(&calls, &claim_log),
+        claim_log,
         spawn: spawn(&calls),
         attach: scripted_attach(&calls, script),
         cleanup: clean_cleanup(&calls),
@@ -334,6 +449,7 @@ pub fn env_of<'env>(fakes: &'env Fakes) -> Result<ShellEnv<'env>, Box<dyn Error>
         store_lock: &fakes.store_lock,
         clock: &*fakes.clock,
         dial: &*fakes.dial,
+        claim: &*fakes.claim,
         spawn: &*fakes.spawn,
         attach: &*fakes.attach,
         cleanup: &*fakes.cleanup,

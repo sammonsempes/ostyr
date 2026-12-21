@@ -1,9 +1,11 @@
 use crate::support::no_cgroup;
 use crate::types::TestResult;
+use agent_linux::cgroup::CgroupIndex;
+use agent_linux::cgroup::CgroupInput;
 use agent_linux::container::Container;
 use agent_linux::exec_events::{
-    add_report, deliver, deliver_or_stop, epoch_unless, exec_cap, exec_drain, exec_line, exec_lines, final_status, log_final_status, now_text,
-    own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC,
+    add_report, deliver, deliver_or_stop, deliver_with, epoch_unless, exec_cap, exec_drain, exec_line, exec_lines, final_status, log_final_status,
+    now_text, own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC,
     DATASET_STATUS, EPOCH_TEXT, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
 };
 use agent_linux::file_events::OwnProcess;
@@ -157,6 +159,7 @@ fn record(pid: u32, uid: u32, comm: &str) -> ExecRecord {
         filename_status: FilenameStatus::Unavailable,
         filename_length: 0,
         filename: String::new(),
+        cgroup_id: 0,
     }
 }
 
@@ -192,6 +195,7 @@ fn fixture(monotonic: fn() -> u64) -> Result<Fixture, Box<dyn std::error::Error>
     let dir = tempdir()?;
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: dir.path().join("spool"),
         sending: dir.path().join("sending"),
         lock: SpoolLock::default(),
@@ -370,6 +374,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(second.losses.kernel_dropped, 1);
     let later = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         monotonic: clock_sixty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -392,6 +397,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(quiet.losses, Losses::default());
     let halfway = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         monotonic: clock_thirty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -500,6 +506,7 @@ fn a_time_refusal_is_counted_and_no_line_is_written_while_the_status_cannot_be_s
     let fixture = fixture(clock_zero)?;
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -520,6 +527,7 @@ fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
     let fixture = fixture(clock_zero)?;
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -559,6 +567,7 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
     fs::create_dir(fixture.dir.path().join("blocked"))?;
     let broken = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         spool: fixture.dir.path().join("blocked"),
         ..fixture.sink.clone()
     };
@@ -575,6 +584,7 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
             ..Losses::default()
         },
         last_status: Some(LAST_STATUS),
+        cgroup: CgroupIndex::default(),
     };
     let kept = Delivery {
         losses: Losses {
@@ -640,6 +650,7 @@ fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult
         drained: ProbeDrained::Exec(drained(Vec::new(), KernelDropped::Counted(KERNEL_DROPPED))),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     };
     let file = ProbeDrain {
         name: "file",
@@ -649,6 +660,7 @@ fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult
         }),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     };
     let found = exec_drain(vec![file, entry]);
     assert_eq!(found.report.kernel_dropped, KernelDropped::Counted(KERNEL_DROPPED));
@@ -686,6 +698,7 @@ fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
     let named = fixture(clock_zero)?;
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
+        cgroup: crate::support::no_cgroup_env(),
         host: Some(HOST_NAME.to_owned()),
         ..named.sink.clone()
     };
@@ -850,7 +863,7 @@ const RAW_STATUS_WORD: usize = 10;
 const RAW_LENGTH_WORD: usize = 11;
 
 
-const RAW_NAME_BYTE: usize = 48;
+const RAW_NAME_BYTE: usize = 56;
 
 
 const RAW_WORD_BYTES: usize = 4;
@@ -898,5 +911,32 @@ fn an_executable_the_kernel_could_not_name_writes_no_executable_field() -> TestR
     let named = raw_exec(0, u32::try_from(name.len() + 1)?, name)?;
     let event: Value = serde_json::from_str(&exec_line(&named, STATUS_STAMP, None, None))?;
     assert_eq!(at(&event, "/process/executable"), "/tmp/gone (deleted)");
+    Ok(())
+}
+
+
+#[test]
+fn a_record_without_a_cgroup_id_is_labelled_through_proc_even_when_the_mkdir_stream_is_read() -> TestResult {
+    let mut fixture = fixture(clock_zero)?;
+    fixture.sink.read_cgroup = container_read;
+    fixture.sink.settings = Arc::new(ArcSwap::from_pointee(SourceSettings {
+        max_spool_bytes: ROOMY_SPOOL,
+        ..SourceSettings::default()
+    }));
+    let report = report(KernelDropped::Counted(0), 0, 0);
+    let input = CgroupInput {
+        report: Some(&report),
+        records: &[],
+        attached: true,
+    };
+    let state = deliver_with(
+        &fixture.sink,
+        Delivery::default(),
+        &drained(vec![record(CONTAINER_PID, 0, "a")], KernelDropped::Counted(0)),
+        &input,
+    )?;
+    let events = spooled(&fixture.sink.spool)?;
+    assert_eq!(events.first().map(|event| at(event, "/container/id")), Some(&"0123456789ab".into()));
+    assert!(state.cgroup.probe_attached);
     Ok(())
 }

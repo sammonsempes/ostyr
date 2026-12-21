@@ -1,11 +1,9 @@
 use crate::error::ShellError;
 use crate::model::{PtyHandle, SessionHooks, VerifiedOpenShell};
 use agent_channel::error::ChannelError;
-use agent_channel::model::{ResizeHook, ShellClientEnd};
+use agent_channel::model::{ClaimedShell, ShellClientEnd};
 pub use agent_channel::types::DialFn;
-use agent_channel::types::{ShellReader, ShellWriter};
-use bytes::Bytes;
-use futures_util::Stream;
+use agent_channel::types::{ShellFrameSink, ShellReader};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -40,15 +38,18 @@ pub type EnabledFn = dyn Fn() -> bool + Send + Sync;
 pub type BuildFn = fn(&str) -> Result<SessionHooks, ShellError>;
 
 
-/// The terminal input of the platform, as the chunks its writer delivered.
-pub type InputChunks = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+pub type ClaimFuture = Pin<Box<dyn Future<Output = Result<ClaimedShell, ChannelError>> + Send>>;
+
+
+/// Claims the secret of one session over the channel the session dialled: the channel, the key id of the verified order and its session id.
+pub type ClaimFn = dyn Fn(Channel, String, String) -> ClaimFuture + Send + Sync;
 
 
 pub type AttachFuture = Pin<Box<dyn Future<Output = Result<ShellClientEnd, ChannelError>> + Send>>;
 
 
-/// Attaches the shell to the platform: the channel, the session id, the shell output, the terminal input writer and the resize hook.
-pub type AttachFn = dyn Fn(Channel, String, ShellReader, ShellWriter, ResizeHook) -> AttachFuture + Send + Sync;
+/// Attaches the session to the platform: the channel, the session id, the sealed frames to send and where the sealed frames received go, whole.
+pub type AttachFn = dyn Fn(Channel, String, ShellReader, ShellFrameSink) -> AttachFuture + Send + Sync;
 
 
 /// True from the admission of an `OpenShell` until its session has ended and cleaned up: a second one is refused by name.

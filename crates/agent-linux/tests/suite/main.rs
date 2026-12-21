@@ -1,6 +1,8 @@
 #![cfg(unix)]
 mod capabilities;
 mod carrier;
+#[cfg(target_os = "linux")]
+mod cgroup;
 mod container;
 mod cursor;
 mod cycles;
@@ -17,6 +19,7 @@ mod desktop_session;
 mod desktop_unit;
 #[cfg(target_os = "linux")]
 mod dispatch;
+mod docker_logs;
 mod exec_events;
 mod exec_probe;
 mod file_canary;

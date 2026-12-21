@@ -4,7 +4,7 @@ use crate::model::{SourceSettings, SuricataCounts, SuricataEnv, SuricataHeld, Su
 use crate::spool::append_within;
 use crate::types::{SharedSource, SharedSuricata};
 use agent_channel::types::{ClockFn, PauseFn};
-use core_export::ecs::to_json;
+use core_export::ecs::{to_json, EcsEvent, HostFields};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::suricata::parse_eve;
 use ndr::error::NdrError;
@@ -72,13 +72,20 @@ pub struct SuricataProgress {
 }
 
 
-/// The follower bounds: ticks of `SURICATA_TICK_LINES` lines, lines of at most `SURICATA_LINE_BYTES`.
-pub fn eve_limits() -> Limits {
+/// The follower bounds: ticks of `lines` lines, lines of at most `SURICATA_LINE_BYTES`.
+pub fn eve_limits(lines: usize) -> Limits {
     Limits {
-        max_lines_per_tick: SURICATA_TICK_LINES,
+        max_lines_per_tick: lines,
         max_line_bytes: SURICATA_LINE_BYTES,
         ..Limits::default()
     }
+}
+
+
+/// The lines of one tick: as many spool lines of at most `line_limit` bytes as fit an empty share of `cap` bytes, at most `share` and `SURICATA_TICK_LINES`, never fewer than one.
+pub fn tick_lines(cap: u64, line_limit: usize, share: usize) -> usize {
+    let fitting = usize::try_from(cap / (line_limit as u64 + 1)).unwrap_or(usize::MAX);
+    fitting.min(share).clamp(1, SURICATA_TICK_LINES)
 }
 
 
@@ -178,14 +185,30 @@ pub fn note_skipped(counts: &mut SuricataCounts, kind: &str) {
 }
 
 
+/// Sets `host.name` and `host.hostname` (agent-asserted) like the other sources; nothing when the host name is unknown.
+pub fn stamp_host(event: EcsEvent, host: Option<&str>) -> EcsEvent {
+    match host {
+        Some(name) => EcsEvent {
+            host: Some(HostFields {
+                name: Some(name.to_owned()),
+                hostname: Some(name.to_owned()),
+                ..HostFields::default()
+            }),
+            ..event
+        },
+        None => event,
+    }
+}
+
+
 /// Maps each line: an alert becomes one spool line, every other type is counted skipped, a line the mapper refuses is counted alone.
-pub fn classify(lines: &[String], line_limit: usize) -> Result<(Vec<String>, SuricataCounts), SourceError> {
+pub fn classify(lines: &[String], line_limit: usize, host: Option<&str>) -> Result<(Vec<String>, SuricataCounts), SourceError> {
     let mut kept = Vec::new();
     let mut counts = SuricataCounts::default();
     for line in lines {
         match parse_eve(line) {
             Ok(Outcome::Event(event)) if event.event.dataset.as_deref() == Some(ALERT_DATASET) => {
-                let json = to_json(&event)?;
+                let json = to_json(&stamp_host(*event, host))?;
                 if json.len() > line_limit {
                     counts.oversized += 1;
                 } else {
@@ -294,7 +317,7 @@ pub fn store_cursor(env: &SuricataEnv, names: &StateNames, follower: &Follower) 
 
 /// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again), else the cursor is stored.
 pub fn commit(env: &SuricataEnv, names: &StateNames, cap: u64, state: SuricataProgress, ticked: Ticked) -> Result<SuricataProgress, SourceError> {
-    let (chunk, found) = classify(&ticked.lines, env.line_limit)?;
+    let (chunk, found) = classify(&ticked.lines, env.line_limit, env.host.as_deref())?;
     let moved = position(&state.follower) != position(&ticked.follower);
     let written = chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?;
     if written {
@@ -348,15 +371,22 @@ pub fn tick(
 }
 
 
-/// The ticks one round may run: `max_events_per_round` lines in ticks of `SURICATA_TICK_LINES`.
-pub fn round_ticks(settings: &SuricataSettings) -> u64 {
-    settings.max_events_per_round.div_ceil(SURICATA_TICK_LINES as u64)
+/// The ticks one round may run: `max_events_per_round` lines in ticks of `lines` lines.
+pub fn round_ticks(settings: &SuricataSettings, lines: usize) -> u64 {
+    settings.max_events_per_round.div_ceil(lines as u64)
+}
+
+
+/// The lines of one tick of this round, from the spool share, the spool line limit and the round's line budget.
+pub fn round_tick_lines(env: &SuricataEnv, settings: &SuricataSettings, cap: u64) -> usize {
+    tick_lines(cap, env.line_limit, usize::try_from(settings.max_events_per_round).unwrap_or(usize::MAX))
 }
 
 
 /// One round on the thread that runs it: the follower (held, or opened from the saved cursor), then ticks until the end of the file, the line budget, a full spool or a failed read.
 pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, held: Option<SuricataHeld>) -> Result<SuricataRound, SourceError> {
-    let limits = eve_limits();
+    let lines = round_tick_lines(env, settings, cap);
+    let limits = eve_limits(lines);
     validate_limits(&limits)?;
     let names = state_names(env)?;
     let (attached, opened) = attach(env, settings, &limits, &names, held)?;
@@ -367,7 +397,7 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
     });
     let finished = first
         .map(|start| {
-            (0..round_ticks(settings)).try_fold(start, |state, _| {
+            (0..round_ticks(settings, lines)).try_fold(start, |state, _| {
                 if state.done {
                     Ok(state)
                 } else {

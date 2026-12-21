@@ -291,10 +291,24 @@ keep_export() {
   fi
 }
 
+drop_empty_profiles() {
+  local file names=() count=0
+  while IFS= read -r -d '' file; do
+    names+=("$(basename "$file")")
+    rm -f "$file"
+    count=$((count + 1))
+  done < <(find "$CARGO_LLVM_COV_TARGET_DIR" -name '*.profraw' -size 0 -print0 2>/dev/null)
+  if [ "$count" -gt 0 ]; then echo "pre-commit: dropped $count empty profile(s): ${names[*]}" >&2; fi
+}
+
 covered_tests() {
   local status=0
   pick_scratch
-  TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
+  TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --no-report || status=$?
+  if [ "$status" = 0 ]; then
+    drop_empty_profiles
+    TMPDIR="$SCRATCH" low cargo +nightly llvm-cov report --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
+  fi
   rm -rf "$SCRATCH"
   if [ "$status" != 0 ]; then report_uncovered; keep_export; fi
   return "$status"
@@ -400,18 +414,29 @@ check_published_migrations() {
 
 if ! check_published_migrations; then exit 1; fi
 
+doc_path() {
+  case "$1" in
+    backlog/* | .cache/* | NOTES.md | */NOTES.md) return 0 ;;
+    crates/* | tools/* | lab/* | docs/* | android/*) return 1 ;;
+    *.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+code_paths() {
+  local path
+  while IFS= read -r path; do
+    if [ -n "$path" ] && ! doc_path "$path"; then printf '%s\n' "$path"; fi
+  done <<<"$1"
+}
+
 docs_only() {
   local path
   local -a staged
   mapfile -d '' staged < <(changed --name-only -z --no-renames)
   [ "${#staged[@]}" -gt 0 ] || return 1
   for path in "${staged[@]}"; do
-    case "$path" in
-      backlog/* | .cache/* | NOTES.md | */NOTES.md) ;;
-      crates/* | tools/* | lab/* | docs/* | android/*) return 1 ;;
-      *.md) ;;
-      *) return 1 ;;
-    esac
+    doc_path "$path" || return 1
   done
 }
 
@@ -511,6 +536,7 @@ compute_scope() {
   else
     if grep -qxF Cargo.lock <<<"$staged"; then lock_changed=1; fi
     staged=$(grep -vxF Cargo.lock <<<"$staged" || true)
+    staged=$(code_paths "$staged")
     while IFS= read -r path; do
       if [ -z "$SCOPE_REASON" ] && forced_full_path "$path"; then SCOPE_REASON="$path changes the whole workspace"; fi
     done <<<"$staged"

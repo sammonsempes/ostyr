@@ -640,8 +640,8 @@ pub const FORWARDED_HOST_VALUE: &str = "{http.request.host}";
 pub const COOKIE_HEADER: &str = "Cookie";
 
 
-/// Removes every `__Host-ostyr-sso` pair as `ostyr-forward-auth` counts it (a space before `=` included) and keeps the other cookies.
-pub const SSO_COOKIE_PATTERN: &str = "(^|;)[ \\t]*__Host-ostyr-sso[ \\t]*=[^;]*";
+/// Removes every `__Host-ostyr-sso` and `__Host-ostyr-sso-start` pair as `ostyr-forward-auth` counts it (a space before `=` included) and keeps the other cookies.
+pub const SSO_COOKIE_PATTERN: &str = "(^|;)[ \\t]*__Host-ostyr-sso(-start)?[ \\t]*=[^;]*";
 
 
 pub const HEADERS_HANDLER: &str = "headers";

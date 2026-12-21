@@ -1,17 +1,20 @@
 //! `POST /login/start` and `POST /login/finish`: the server-side Zitadel passkey flow on this service's own ceremony map and runtime.
 
-use crate::endpoint::Runtime;
+use crate::endpoint::{Runtime, NO_STORE};
 use crate::limits::{MAX_LOGIN_BODY_BYTES, MAX_SESSION_GROUPS};
-use crate::login::{end_challenges, fixed, gate, is_json, origin_is_auth, request_id_of, Gated, LoginRuntime, WORD_BAD_ORIGIN, WORD_NO_CONTEXT};
+use crate::login::{
+    end_challenges, fixed, gate, is_json, issue_code, origin_is_auth, request_id_of, Gated, LoginRuntime, NO_REFERRER, WORD_BAD_ORIGIN,
+    WORD_NO_CONTEXT,
+};
 use crate::login_state::{attach_challenge, clear_login_cookie_text, has_context, login_cookie_value, take_context};
 use crate::rights::valid_group;
 use crate::session::{mint_cookie, set_cookie_text};
 use crate::session_error::SessionError;
-use crate::types::{ClockFn, MintRequest, Rights, SessionSettings};
+use crate::types::{Finished, MintRequest, RdTarget, Rights, SessionSettings};
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::header::SET_COOKIE;
-use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, REFERRER_POLICY, SET_COOKIE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::{Extension, Json};
 use core_api::failure::{auth_failure, error_response};
@@ -394,8 +397,13 @@ pub fn mint_refusal(app: &ApiState, call: &FinishCall, error: &SessionError) -> 
 }
 
 
-/// The session cookie of the auth host, minted from the verified identity.
-pub fn mint_session(app: &ApiState, gated: &Gated, clock: ClockFn, call: &FinishCall, identity: &Identity) -> Result<String, ApiError> {
+/// The session cookie of the auth host, minted from the verified identity, and the exchange address when the login came with an `rd`.
+pub fn mint_session(
+    app: &ApiState,
+    (runtime, gated): (&Runtime, &Gated),
+    call: &FinishCall,
+    (identity, rd): (&Identity, Option<&RdTarget>),
+) -> Result<Finished, ApiError> {
     let groups = session_groups(app, (&call.request_id, &call.source), &gated.runtime, &gated.rights, identity)?;
     let settings = SessionSettings {
         session_seconds: gated.settings.session_seconds,
@@ -405,14 +413,22 @@ pub fn mint_session(app: &ApiState, gated: &Gated, clock: ClockFn, call: &Finish
         groups: &groups,
         host: &gated.login.auth_host,
     };
-    let minted = mint_cookie(&gated.keys, &settings, &request, &clock, app.random).map_err(|error| mint_refusal(app, call, &error))?;
+    let minted = mint_cookie(&gated.keys, &settings, &request, &runtime.clock, app.random).map_err(|error| mint_refusal(app, call, &error))?;
+    let who = (call.request_id.as_str(), call.source.as_str());
+    let next = rd
+        .map(|target| issue_code(app, runtime, &gated.rights, who, (target, &identity.subject, &groups)))
+        .transpose()?;
     audit_login(app, &call.request_id, &call.source, (&identity.subject, groups.len()))?;
-    Ok(set_cookie_text(&minted, &settings))
+    Ok(Finished {
+        cookie: set_cookie_text(&minted, &settings),
+        next,
+    })
 }
 
 
 /// The context is removed before anything is checked, then the ceremony, then Zitadel, then the rights.
-pub fn finish_steps(app: &ApiState, login: &LoginRuntime, gated: &Gated, clock: ClockFn, call: &FinishCall) -> Result<String, ApiError> {
+pub fn finish_steps(app: &ApiState, login: &LoginRuntime, parts: (&Runtime, &Gated), call: &FinishCall) -> Result<Finished, ApiError> {
+    let gated = parts.1;
     let now = (app.clock)();
     let who = (call.request_id.as_str(), call.source.as_str());
     let context = take_context(&login.contexts, &call.key, now).ok_or_else(|| denied(app, who, WORD_NO_CONTEXT))?;
@@ -422,7 +438,7 @@ pub fn finish_steps(app: &ApiState, login: &LoginRuntime, gated: &Gated, clock: 
         expire_stale(app, who.0, stale, now);
         let entry = checked_entry(app, who.0, who.1, (taken, live), now)?;
         let identity = finish_entry(app, who.0, who.1, entry, &call.response)?;
-        mint_session(app, gated, clock, call, &identity)
+        mint_session(app, parts, call, (&identity, context.rd.as_ref()))
     } else {
         end_challenges(login, context.challenge_id.as_slice());
         Err(denied(app, who, REASON_BAD_BINDING))
@@ -431,8 +447,8 @@ pub fn finish_steps(app: &ApiState, login: &LoginRuntime, gated: &Gated, clock: 
 
 
 /// The whole finish on a blocking thread; a refused one counts one `source:` failure.
-pub fn finish_worker(app: &ApiState, login: &LoginRuntime, gated: &Gated, clock: ClockFn, call: &FinishCall) -> Result<String, ApiError> {
-    let outcome = finish_steps(app, login, gated, clock, call);
+pub fn finish_worker(app: &ApiState, login: &LoginRuntime, parts: (&Runtime, &Gated), call: &FinishCall) -> Result<Finished, ApiError> {
+    let outcome = finish_steps(app, login, parts, call);
     if matches!(outcome, Err(ApiError::InvalidCredentials)) {
         count_callback_failure(app, &call.request_id, &call.source);
     }
@@ -441,17 +457,23 @@ pub fn finish_worker(app: &ApiState, login: &LoginRuntime, gated: &Gated, clock:
 
 
 /// The reply of a login: the new session cookie, the login cookie cleared, and where to go.
-pub fn finished_reply(session_cookie: String) -> Response {
-    (
+pub fn finished_reply(finished: Finished) -> Response {
+    let mut response = (
         StatusCode::OK,
-        AppendHeaders([(SET_COOKIE, session_cookie), (SET_COOKIE, clear_login_cookie_text())]),
-        Json(serde_json::json!({ "next": NEXT_ROOT })),
+        AppendHeaders([(SET_COOKIE, finished.cookie), (SET_COOKIE, clear_login_cookie_text())]),
+        Json(serde_json::json!({ "next": finished.next.as_deref().unwrap_or(NEXT_ROOT) })),
     )
-        .into_response()
+        .into_response();
+    finished.next.iter().for_each(|_| {
+        response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+        response.headers_mut().insert(REFERRER_POLICY, HeaderValue::from_static(NO_REFERRER));
+    });
+    response
 }
 
 
-pub async fn finish_flow(app: &SharedState, login: Arc<LoginRuntime>, gated: Gated, clock: ClockFn, request: Request) -> Result<Response, ApiError> {
+pub async fn finish_flow(app: &SharedState, login: Arc<LoginRuntime>, shared: (Arc<Runtime>, Gated), request: Request) -> Result<Response, ApiError> {
+    let (runtime, gated) = shared;
     let (parts, body) = request.into_parts();
     post_checks(&gated, &parts)?;
     let key = known_context(app, &login, &gated, &parts)?;
@@ -470,7 +492,7 @@ pub async fn finish_flow(app: &SharedState, login: Arc<LoginRuntime>, gated: Gat
     let worker = app.clone();
     spawn_blocking(move || {
         let held = admitted;
-        let reply = finish_worker(&worker, &login, &gated, clock, &call);
+        let reply = finish_worker(&worker, &login, (&runtime, &gated), &call);
         drop(held);
         reply
     })
@@ -493,7 +515,7 @@ pub async fn finish_endpoint(
     let (parts, body) = request.into_parts();
     match gate(&runtime, &login, &parts) {
         Err(status) => fixed(status),
-        Ok(gated) => finish_flow(&app, login, gated, runtime.clock, Request::from_parts(parts, body))
+        Ok(gated) => finish_flow(&app, login, (runtime, gated), Request::from_parts(parts, body))
             .await
             .unwrap_or_else(|error| error_response(&error)),
     }

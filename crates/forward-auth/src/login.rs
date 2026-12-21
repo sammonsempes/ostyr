@@ -1,6 +1,7 @@
 //! The login routes of the auth host: the checks every route shares, and the pages (`GET /`, `GET /login`, the script, `POST /logout`).
 
-use crate::endpoint::Runtime;
+use crate::codes::{exchange_url, host_groups, mint_code, refusal_word, CodeRefusal, NewCode};
+use crate::endpoint::{Runtime, NO_STORE};
 use crate::keyfile::keys_loaded;
 use crate::limits::LOGIN_BINDING_BYTES;
 use crate::load::rights_loaded;
@@ -10,17 +11,17 @@ use crate::login_rd::{check_rd, rd_from_query};
 use crate::login_state::{insert_context, login_cookie_text, login_cookie_value, refusal_reason};
 use crate::service_settings::ServiceSettings;
 use crate::session::{clear_cookie_text, cookie_from_fields, verify_cookie};
-use crate::types::{LoginContext, LoginContexts, Rights, SessionKeys, SessionSettings};
+use crate::types::{Claims, LoginContext, LoginContexts, RdTarget, Rights, SessionKeys, SessionSettings};
 use crate::verify::{forwarded_host, single};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use core_api::failure::reply;
 use core_api::middleware::{rate_key, PAGE_CSP};
-use core_api::model::{ApiError, ForwardedBy, OidcRuntime, RequestId};
+use core_api::model::{ApiError, ApiState, ForwardedBy, OidcRuntime, RequestId};
 use core_api::oidc::refusal;
 use core_api::types::Ceremonies;
 use core_api::types::SharedState;
@@ -32,6 +33,7 @@ use core_config::reload::{current_config, ReloadEngine};
 use data_encoding::BASE64URL_NOPAD;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use url::Url;
 
 
 pub const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -53,6 +55,12 @@ pub const WORD_NO_CONTEXT: &str = "no_context";
 
 
 pub const WORD_BAD_ORIGIN: &str = "bad_origin";
+
+
+pub const WORD_NO_GROUP: &str = "no_group";
+
+
+pub const NO_REFERRER: &str = "no-referrer";
 
 
 /// What the login routes share: the live login engine, the contexts and the ceremonies of this service (never core-api's own map).
@@ -200,15 +208,8 @@ pub fn end_challenges(login: &LoginRuntime, ids: &[String]) {
 }
 
 
-/// A fresh context and its cookie; the browser's old context (if its cookie was valid) goes first.
-pub fn open_login(app: &SharedState, login: &LoginRuntime, gated: &Gated, parts: &Parts) -> Result<Response, ApiError> {
-    let rd = rd_from_query(parts.uri.query())
-        .and_then(|found| {
-            found
-                .map(|raw| check_rd(&raw, &gated.rights).map(|url| url.as_str().to_owned()))
-                .transpose()
-        })
-        .map_err(|_| ApiError::BadRequest)?;
+/// The login page and its context; the browser's old context (if its cookie was valid) goes first.
+pub fn login_page(app: &SharedState, login: &LoginRuntime, gated: &Gated, parts: &Parts, rd: Option<RdTarget>) -> Result<Response, ApiError> {
     let source = rate_key(gated.peer).to_string();
     let binding = BASE64URL_NOPAD.encode(&random_array::<LOGIN_BINDING_BYTES>(app.random).map_err(|_| ApiError::Internal)?);
     let now = (app.clock)();
@@ -228,7 +229,96 @@ pub fn open_login(app: &SharedState, login: &LoginRuntime, gated: &Gated, parts:
 }
 
 
-/// `GET /login?rd=`: a fixed page and a context cookie; no network call.
+/// The `rd` and `sb` of the query, `rd` checked against the rights snapshot: a bad one is a 400.
+pub fn checked_rd(gated: &Gated, query: Option<&str>) -> Result<Option<RdTarget>, ApiError> {
+    rd_from_query(query)
+        .and_then(|found| {
+            found
+                .map(|(raw, sb)| check_rd(&raw, &gated.rights).map(|url| rd_target(&url, sb)))
+                .transpose()
+        })
+        .map_err(|_| ApiError::BadRequest)
+}
+
+
+/// The host and the path with its query of a checked `rd`: the only parts the exchange ever uses.
+pub fn rd_target(url: &Url, sb: String) -> RdTarget {
+    RdTarget {
+        host: url.host_str().map_or_else(String::new, str::to_owned),
+        target: format!("{}{}", url.path(), url.query().map_or_else(String::new, |query| format!("?{query}"))),
+        sb,
+    }
+}
+
+
+/// 503 for a table or random failure, 429 for the per-source cap: named and audited, before any cookie.
+pub fn code_refusal(app: &ApiState, who: (&str, &str), failure: CodeRefusal) -> ApiError {
+    let error = match failure {
+        CodeRefusal::TableFull => ApiError::Busy,
+        CodeRefusal::SourceFull => ApiError::TooManyRequests,
+        CodeRefusal::Random => ApiError::Internal,
+    };
+    refusal(app, who.0, who.1, refusal_word(failure), Outcome::Denied, error)
+}
+
+
+/// A code for the rd host: the groups are filtered by that host's rules, none left is a 403, and the answer is the exchange address.
+pub fn issue_code(
+    app: &ApiState,
+    runtime: &Runtime,
+    rights: &Rights,
+    who: (&str, &str),
+    grant: (&RdTarget, &str, &[String]),
+) -> Result<String, ApiError> {
+    let (rd, subject, held) = grant;
+    let groups = host_groups(rights, &rd.host, held);
+    if groups.is_empty() {
+        Err(refusal(app, who.0, who.1, WORD_NO_GROUP, Outcome::Denied, ApiError::Forbidden))
+    } else {
+        let new = NewCode {
+            host: &rd.host,
+            subject,
+            groups: &groups,
+            binding: &rd.sb,
+            target: &rd.target,
+            source: who.1,
+        };
+        mint_code(&runtime.codes, app.random, (runtime.clock)(), &new)
+            .map(|code| exchange_url(&rd.host, &code))
+            .map_err(|failure| code_refusal(app, who, failure))
+    }
+}
+
+
+/// The redirect of a code: never cached, never leaked in a `Referer`.
+pub fn code_redirect(location: &str) -> Response {
+    (
+        StatusCode::FOUND,
+        [(LOCATION, location), (CACHE_CONTROL, NO_STORE), (REFERRER_POLICY, NO_REFERRER)],
+    )
+        .into_response()
+}
+
+
+/// A valid auth-host session and a valid `rd` need no passkey: a code for the target host, or a 403 when no group reaches it.
+pub fn sso_redirect(app: &SharedState, runtime: &Runtime, gated: &Gated, rd: &RdTarget, claims: &Claims) -> Result<Response, ApiError> {
+    let source = rate_key(gated.peer).to_string();
+    let grant = (rd, claims.subject.as_str(), claims.groups.as_slice());
+    issue_code(app, runtime, &gated.rights, (&gated.request_id, &source), grant).map(|location| code_redirect(&location))
+}
+
+
+/// A fresh context and its cookie, or the code redirect when the browser already holds a session.
+pub fn open_login(app: &SharedState, runtime: &Runtime, login: &LoginRuntime, gated: &Gated, parts: &Parts) -> Result<Response, ApiError> {
+    let rd = checked_rd(gated, parts.uri.query())?;
+    match (rd, auth_claims(runtime, gated, &parts.headers)) {
+        (Some(target), Some(claims)) => sso_redirect(app, runtime, gated, &target, &claims),
+        (other, _) => login_page(app, login, gated, parts, other),
+    }
+}
+
+
+/// `GET /login?rd=&sb=`: a fixed page and a context cookie, or a code redirect; no network call.
 pub async fn login_endpoint(
     State(app): State<SharedState>,
     Extension(runtime): Extension<Arc<Runtime>>,
@@ -238,7 +328,7 @@ pub async fn login_endpoint(
     let (parts, _) = request.into_parts();
     match gate(&runtime, &login, &parts) {
         Err(status) => fixed(status),
-        Ok(gated) => reply(open_login(&app, &login, &gated, &parts)),
+        Ok(gated) => reply(open_login(&app, &runtime, &login, &gated, &parts)),
     }
 }
 
@@ -260,14 +350,20 @@ pub async fn index_endpoint(
 }
 
 
-pub fn signed_in(runtime: &Runtime, gated: &Gated, headers: &HeaderMap) -> bool {
+/// The claims of the valid auth-host session the request carries, if any.
+pub fn auth_claims(runtime: &Runtime, gated: &Gated, headers: &HeaderMap) -> Option<Claims> {
     let fields: Option<Vec<&str>> = headers.get_all(COOKIE).iter().map(|value| value.to_str().ok()).collect();
     let session = SessionSettings {
         session_seconds: gated.settings.session_seconds,
     };
     fields
         .and_then(|found| cookie_from_fields(&found).ok().map(str::to_owned))
-        .is_some_and(|text| verify_cookie(&gated.keys, &session, &gated.login.auth_host, &text, &runtime.clock).is_ok())
+        .and_then(|text| verify_cookie(&gated.keys, &session, &gated.login.auth_host, &text, &runtime.clock).ok())
+}
+
+
+pub fn signed_in(runtime: &Runtime, gated: &Gated, headers: &HeaderMap) -> bool {
+    auth_claims(runtime, gated, headers).is_some()
 }
 
 

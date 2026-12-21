@@ -10,6 +10,12 @@ use std::path::Path;
 use url::Url;
 
 
+pub const DISCORD_HOST: &str = "discord.com";
+
+
+pub const DISCORD_PATH: &str = "/api/webhooks";
+
+
 pub fn invalid(channel: &Channel, reason: &'static str) -> OncallError {
     OncallError::InvalidChannel {
         channel: channel.name.clone(),
@@ -27,6 +33,31 @@ pub fn check_https(channel: &Channel) -> Result<(), OncallError> {
     match Url::parse(&channel.target) {
         Ok(url) if url.scheme() == "https" => Ok(()),
         _ => Err(invalid(channel, "target must be an https:// URL")),
+    }
+}
+
+
+/// The parsed URL must be exactly `https://<host>[:port]/api/webhooks`: no userinfo, query, fragment or other path.
+pub fn check_discord_target(url: &Url, host: &str, port: Option<u16>) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port() == port
+        && url.path() == DISCORD_PATH
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+
+/// The target is the fixed prefix and the secret file holds `<id>/<token>`: the channel file in Git never holds the token.
+pub fn check_discord(channel: &Channel) -> Result<(), OncallError> {
+    match Url::parse(&channel.target) {
+        Ok(url) if check_discord_target(&url, DISCORD_HOST, None) && channel.secret_file.is_some() => Ok(()),
+        _ => Err(invalid(
+            channel,
+            "target must be https://discord.com/api/webhooks and a secret_file is required",
+        )),
     }
 }
 
@@ -50,6 +81,7 @@ pub fn validate_channel(channel: &Channel) -> Result<(), OncallError> {
     match channel.kind {
         ChannelKind::Smtp if is_address(&channel.target) => Ok(()),
         ChannelKind::Smtp => Err(invalid(channel, "target must be an address without CR, LF or spaces")),
+        ChannelKind::Discord => check_discord(channel),
         _ => check_https(channel),
     }
 }

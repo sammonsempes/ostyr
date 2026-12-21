@@ -1,20 +1,22 @@
+use crate::cgroup::CgroupInput;
 use crate::error::SourceError;
-use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::exec_events::{add_report, cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, Losses, ThreadDelivery};
 use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
 use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
 use crate::file_events::{
-    add_own_kernel, decoy_lost_line, deliver_file_or_stop, empty_file_drain, file_drain, file_hits, file_own_skipped, kernel_own_tgid, state_name,
-    write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState,
+    add_own_kernel, decoy_drain, decoy_lost_line, deliver_decoy_ring, deliver_file_or_stop, empty_file_drain, file_drain, file_hits,
+    file_own_skipped, kernel_own_tgid, state_name, stop_with_error, write_health_status, DecoyLosses, DecoyRingOutcome, FileDelivery, FileHealth,
+    FileLosses, FileState,
 };
 use crate::spool::append_within;
 use crate::types::{DecoyWanted, ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
-use ebpf_probes::drain::ProbeDrain;
+use ebpf_probes::drain::{DrainReport, KernelDropped, ProbeDrain};
 use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
-use ebpf_probes::shape::{RecordKind, FILE_PROBE, PROBE_TABLE};
+use ebpf_probes::shape::{RecordKind, CGROUP_PROBE, FILE_PROBE, PROBE_TABLE};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -95,6 +97,12 @@ pub const CAUSE_SPAWN: &str = "Spawn";
 
 
 pub const CAUSE_DEADLINE: &str = "LoadDeadline";
+
+
+pub const ACTION_CGROUP_LOAD: &str = "cgroup_probe.load";
+
+
+pub const ACTION_CGROUP_UNLOAD: &str = "cgroup_probe.unload";
 
 
 pub const ACTION_FILE_STATE: &str = "file_probe.state";
@@ -296,10 +304,25 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                     .get()
                     .iter()
                     .for_each(|report| file_step(&step, &mut thread_state, report, &drains));
+                let mkdir = cgroup_drain(&drains).cloned();
+                let probe_attached = job_attached
+                    .get()
+                    .is_some_and(|report| !report.unavailable.iter().any(|entry| entry.probe == CGROUP_PROBE.name));
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
-                thread_state.state = deliver_or_stop(&sink, std::mem::take(&mut thread_state.state), &drained, &job_stop, &failure_sender);
+                let input = CgroupInput {
+                    report: mkdir.as_ref().map(|found| &found.report),
+                    records: mkdir.as_ref().map_or(&[], |found| found.records.as_slice()),
+                    attached: probe_attached,
+                };
+                thread_state.state = deliver_or_stop_with(
+                    &sink,
+                    std::mem::take(&mut thread_state.state),
+                    (&drained, &input),
+                    &job_stop,
+                    &failure_sender,
+                );
             },
         )
     });
@@ -333,7 +356,8 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
     };
     let published = publish_transition(judged, step.states);
     let index = step.env.decoys.index.load();
-    let (book, lost) = book_drain(std::mem::take(&mut thread.decoy), file_hits(drains), &others.records, &index, now);
+    let ring = decoy_ring_step(step, drains, now);
+    let (book, lost) = book_drain(std::mem::take(&mut thread.decoy), file_hits(drains), &ring.delivered, &index, now);
     thread.decoy = book;
     deliver_decoy_losses(step, &lost, now);
     let prior = std::mem::take(&mut thread.file_state);
@@ -351,18 +375,51 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
         lost: lost
             .iter()
             .fold(prior.losses.decoy.lost, |total, (_, count)| total.saturating_add(*count)),
+        ring_dropped: prior.losses.decoy.ring_dropped,
     };
+    let ring_report = decoy_drain(drains).map(|found| found.report);
+    let ring_losses = ring_report.map_or(prior.losses.base.clone(), |ring_counts| {
+        add_report(
+            prior.losses.base.clone(),
+            &DrainReport {
+                kernel_dropped: KernelDropped::Counted(0),
+                ..ring_counts
+            },
+        )
+    });
     let delivery = FileDelivery {
         health: published.health.unwrap_or_else(|| file_health(report)),
         losses: FileLosses {
+            base: Losses {
+                spool_full: ring_losses.spool_full.saturating_add(ring.spool_full),
+                bad_time: ring_losses.bad_time.saturating_add(ring.batch.bad_time),
+                ..ring_losses
+            },
+            oversized: prior.losses.oversized.saturating_add(ring.batch.oversized),
+            pid_namespace: prior.losses.pid_namespace.saturating_add(ring.batch.pid_namespace),
             canary: prior.losses.canary.saturating_add(seen),
-            decoy,
-            ..prior.losses.clone()
+            decoy: DecoyLosses {
+                ring_dropped: decoy.ring_dropped.saturating_add(ring.ring_dropped),
+                ..decoy
+            },
         },
+        own_agent: prior.own_agent.saturating_add(ring.batch.own_agent),
         ..prior
     };
     thread.canary = published;
     thread.file_state = deliver_file_or_stop(&step.env.sink, delivery, &others, step.stop, step.failures);
+}
+
+
+/// Writes the decoy ring of this poll before anything of the file ring; a failing write stops the probe like every file write and nothing counts as delivered.
+pub fn decoy_ring_step(step: &FileStep, drains: &[ProbeDrain], now: u64) -> DecoyRingOutcome {
+    decoy_drain(drains).map_or_else(DecoyRingOutcome::default, |drained| {
+        deliver_decoy_ring(&step.env.sink, drained, now).unwrap_or_else(|error| {
+            tracing::error!(%error, "decoy ring spool write failed, the probe stops");
+            stop_with_error(step.stop, step.failures, error);
+            DecoyRingOutcome::default()
+        })
+    })
 }
 
 
@@ -379,8 +436,7 @@ pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now:
     if !lines.is_empty() {
         if let Err(error) = append_within(&sink.lock, &sink.spool, &sink.sending, sink.settings.load().max_spool_bytes, &lines) {
             tracing::error!(%error, "decoy loss line not written, the probe stops");
-            step.stop.store(true, Ordering::Relaxed);
-            step.failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+            stop_with_error(step.stop, step.failures, error);
         }
     }
 }
@@ -464,9 +520,29 @@ pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &Prob
 pub fn file_probe_names() -> Vec<&'static str> {
     PROBE_TABLE
         .iter()
-        .filter(|spec| spec.kind == RecordKind::File)
+        .filter(|spec| matches!(spec.kind, RecordKind::File | RecordKind::Cgroup))
         .map(|spec| spec.name)
         .collect()
+}
+
+
+/// The audit action of an optional probe's load: the cgroup probe has its own.
+pub fn load_action(name: &str) -> &'static str {
+    if name == CGROUP_PROBE.name {
+        ACTION_CGROUP_LOAD
+    } else {
+        ACTION_FILE_LOAD
+    }
+}
+
+
+/// The audit action of an optional probe's unload.
+pub fn unload_action(name: &str) -> &'static str {
+    if name == CGROUP_PROBE.name {
+        ACTION_CGROUP_UNLOAD
+    } else {
+        ACTION_FILE_UNLOAD
+    }
 }
 
 
@@ -480,12 +556,15 @@ pub fn audit_file_loads(controller: Controller, attached: &Attached, env: &Probe
                 let key = format!("{RESULT_FAILED}:{reason}");
                 if causes.get(name) != Some(&key) {
                     tracing::warn!(probe = name, reason, "file probe is not running");
-                    record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_FAILED, Some(reason), None));
+                    record(
+                        audit,
+                        named_entry(&env.tenant, name, load_action(name), RESULT_FAILED, Some(reason), None),
+                    );
                 }
                 causes.insert(name.to_owned(), key);
             }
             None => {
-                record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_LOADED, None, None));
+                record(audit, named_entry(&env.tenant, name, load_action(name), RESULT_LOADED, None, None));
                 causes.remove(name);
             }
         }
@@ -516,7 +595,7 @@ pub fn settle_file(
             file_probe_names()
                 .into_iter()
                 .filter(|name| !report.unavailable.iter().any(|entry| entry.probe == *name))
-                .for_each(|name| record(audit, named_entry(&env.tenant, name, ACTION_FILE_UNLOAD, result, None, None)));
+                .for_each(|name| record(audit, named_entry(&env.tenant, name, unload_action(name), result, None, None)));
             current
         }
         None => controller,

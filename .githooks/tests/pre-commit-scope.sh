@@ -107,7 +107,8 @@ expect_no_log() {
 check "leaf only" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs
 expect_log "leaf fmt" '^cargo \+nightly fmt --check -p leaf$'
 expect_log "leaf clippy" '^cargo clippy --offline -p leaf --all-targets -- -D warnings$'
-expect_log "leaf coverage" '^cargo \+nightly llvm-cov --offline --branch -p leaf --fail-under-lines 100'
+expect_log "leaf coverage run" '^cargo \+nightly llvm-cov --offline --branch -p leaf --no-report$'
+expect_log "leaf coverage report" '^cargo \+nightly llvm-cov report --offline --branch -p leaf --fail-under-lines 100'
 expect_log "leaf doc tests" '^cargo test --doc --offline -p leaf$'
 expect_log "leaf gate" '^tool .*cov.json .* crates/leaf$'
 expect_no_log "leaf only" '-p (base|user)'
@@ -147,6 +148,12 @@ check "outside plus package" "scope full workspace (README.txt is outside every 
 check "hook itself" "scope full workspace (.githooks/pre-commit changes the whole workspace)" "" .githooks/pre-commit
 check "docs only" "documentation-only commit" "" crates/leaf/CL''AUDE.md
 expect_no_log "docs only" '^cargo'
+check "crate file beside a root notes file" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs CL''AUDE.md
+expect_no_log "crate file beside a root notes file" ' -p (base|user)'
+mkdir -p backlog docs
+check "crate file beside backlog and a top-level md" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs backlog/x.md NOTES.md
+check "docs md still outside every package" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md
+check "docs md beside a crate file" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md crates/leaf/src/lib.rs
 : >"$STUB_METADATA"
 check "no metadata" "scope full workspace (no cargo metadata)" "" crates/leaf/src/lib.rs
 cat >"$SCRATCH/dev.jq" <<'J'
