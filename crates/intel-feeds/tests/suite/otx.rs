@@ -624,6 +624,9 @@ fn a_depth_bomb_costs_no_stack_and_a_read_field_that_is_one_is_refused() -> Test
 fn a_positional_array_is_never_read_as_a_page_a_pulse_or_an_indicator() -> TestResult {
     let page_array = r#"[["white"]]"#;
     assert_eq!(skipped(&parse_text(&otx_feed(), page_array)?, "bad_page"), 1);
+    let nested_page = r#"[[[{"tlp":"white","indicators":[{"indicator":"192.0.2.77","type":"IPv4","is_active":1}]}]]]"#;
+    let nested = parse_text(&otx_feed(), nested_page)?;
+    assert_eq!((nested.summary.parsed, skipped(&nested, "bad_page")), (0, 1));
     let pulse_array = page_text(r#"["white",null,null,null,[]]"#);
     assert_eq!(skipped(&parse_text(&otx_feed(), &pulse_array)?, "bad_pulse"), 1);
     let indicator_array = page_text(&pulse_text(r#""tlp":"white","#, r#"["a.example.test","domain",null,null,1]"#));
