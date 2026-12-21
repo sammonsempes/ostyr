@@ -160,6 +160,105 @@ static_shellcheck() {
     shellcheck -x "$FILE_SCRIPT" >"$HARNESS/last.out" 2>&1
 }
 
+not_root_refused() {
+    make_root
+    local status=0
+    AGENT_INSTALL_ROOT="$ROOT" setpriv --reuid 65534 --regid 65534 --clear-groups "$FILE_SCRIPT" >"$HARNESS/last.out" 2>&1 || status=$?
+    [ "$status" -ne 0 ] && grep -q 'run as root' "$HARNESS/last.out" && untouched && [ ! -e "$ROOT/run/ostyr-docker-logs" ]
+}
+
+conf_refused() {
+    ! run_script && grep -q 'is not a regular root-owned file' "$HARNESS/last.out" && ! grep -rq 'docker_logs' "$ROOT/etc/ostyr"
+}
+
+conf_two_links_refused() {
+    make_root
+    ln "$AGENT_CONF" "$HARNESS/second-link.yaml"
+    conf_refused
+}
+
+conf_wrong_owner_refused() {
+    make_root
+    chown 65534:0 "$AGENT_CONF"
+    conf_refused
+}
+
+conf_group_writable_refused() {
+    make_root
+    chmod 0664 "$AGENT_CONF"
+    conf_refused
+}
+
+conf_other_writable_refused() {
+    make_root
+    chmod 0646 "$AGENT_CONF"
+    conf_refused
+}
+
+conf_not_regular_refused() {
+    make_root
+    rm -f "$AGENT_CONF"
+    mknod "$AGENT_CONF" c 1 3
+    chmod 0644 "$AGENT_CONF"
+    conf_refused
+}
+
+conf_directory_not_directory_refused() {
+    make_root
+    rm -rf "$ROOT/etc/ostyr"
+    : >"$ROOT/etc/ostyr"
+    ! run_script && grep -q 'is not a root directory' "$HARNESS/last.out"
+}
+
+lock_dir_symlink_refused() {
+    make_root
+    mkdir -m 0700 "$HARNESS/elsewhere"
+    ln -s "$HARNESS/elsewhere" "$ROOT/run/ostyr-docker-logs"
+    ! run_script && grep -q 'is a symbolic link' "$HARNESS/last.out" && untouched && [ ! -e "$HARNESS/elsewhere/lock" ]
+}
+
+lock_file_symlink_refused() {
+    make_root
+    mkdir -m 0700 "$ROOT/run/ostyr-docker-logs"
+    (umask 077 && : >"$HARNESS/elsewhere.lock")
+    ln -s "$HARNESS/elsewhere.lock" "$ROOT/run/ostyr-docker-logs/lock"
+    ! run_script && grep -q 'is a symbolic link' "$HARNESS/last.out" && untouched
+}
+
+lock_file_bad_refused() {
+    make_root
+    mkdir -m 0700 "$ROOT/run/ostyr-docker-logs"
+    (umask 077 && : >"$ROOT/run/ostyr-docker-logs/lock")
+    case "$1" in
+        mode) chmod 0644 "$ROOT/run/ostyr-docker-logs/lock" ;;
+        owner) chown 65534:0 "$ROOT/run/ostyr-docker-logs/lock" ;;
+    esac
+    ! run_script && grep -q 'is not a regular file owned by root with mode 600' "$HARNESS/last.out" && untouched
+}
+
+no_final_newline_gains_one() {
+    make_root
+    printf 'journal:\n  enabled: true' >"$AGENT_CONF"
+    run_script && [ "$(cat "$AGENT_CONF")" = "journal:"$'\n'"  enabled: true"$'\n'"${SECTION%$'\n'}" ]
+}
+
+replaced_not_in_place() {
+    make_root
+    local before after
+    before="$(stat -c %i "$AGENT_CONF")"
+    run_script
+    after="$(stat -c %i "$AGENT_CONF")"
+    [ "$before" != "$after" ] && grep -q '^docker_logs:' "$AGENT_CONF"
+}
+
+long_dir_accepted() {
+    make_root
+    local name
+    name="/$(printf 'a%.0s' {1..199})"
+    mkdir -p "$ROOT$name"
+    run_script --containers-dir "$name" && grep -qx "  containers_dir: $name" "$AGENT_CONF"
+}
+
 run_checks() {
     local value
     expect "a first run writes the section, the agent line stays, the privacy fact is printed" first_run_writes_section
@@ -168,7 +267,7 @@ run_checks() {
     expect "an existing section with enabled: false is kept" existing_section_kept
     expect "a quoted docker_logs key counts as the operator section" quoted_key_kept
     expect "a custom --containers-dir is written" custom_dir_written
-    for value in '../x' '/a/../b' '/a/..' '-x' '/a/-x' 'relative/path' '/srv/other root/c' $'/a\nb' '/a;id' '/a$(id)' '/a b' ''; do
+    for value in '../x' '/a/../b' '/a/..' '-x' '/a/-x' 'relative/path' '/srv/other root/c' $'/a\nb' '/a;id' '/a$(id)' '/a b' '' "/$(printf 'a%.0s' {1..200})"; do
         expect "containers dir '${value//$'\n'/\\n}' is refused, nothing written" refused_dir "$value"
     done
     expect "a missing value or extra arguments are refused" refused_usage
@@ -178,6 +277,20 @@ run_checks() {
     expect "two concurrent runs leave one section and no temporary file" two_runs_one_section
     expect "a symlinked linux.yaml is refused and its target untouched" symlink_conf_refused
     expect "the Docker daemon configuration is never created" no_daemon_json_touched
+    expect "a run by a user other than root is refused by name" not_root_refused
+    expect "a linux.yaml with two links is refused" conf_two_links_refused
+    expect "a linux.yaml with the wrong owner is refused" conf_wrong_owner_refused
+    expect "a group-writable linux.yaml is refused" conf_group_writable_refused
+    expect "an other-writable linux.yaml is refused" conf_other_writable_refused
+    expect "a linux.yaml that is not a regular file is refused" conf_not_regular_refused
+    expect "an /etc/ostyr that is not a directory is refused" conf_directory_not_directory_refused
+    expect "a symlinked lock directory is refused" lock_dir_symlink_refused
+    expect "a symlinked lock file is refused" lock_file_symlink_refused
+    expect "a lock file with the wrong mode is refused" lock_file_bad_refused mode
+    expect "a lock file with the wrong owner is refused" lock_file_bad_refused owner
+    expect "a file with no final newline gains one before the section" no_final_newline_gains_one
+    expect "linux.yaml is replaced by a new inode, never written in place" replaced_not_in_place
+    expect "a containers dir of 200 bytes is accepted" long_dir_accepted
     expect "the script never uses a shell -c or eval" static_no_shell_c
     expect "shellcheck is clean" static_shellcheck
 }
@@ -185,7 +298,7 @@ run_checks() {
 mutant_is_caught() {
     local name="$1" pattern="$2" replacement="$3"
     local copy="$HARNESS/mutant-$name.sh"
-    sed "s#$pattern#$replacement#" "$AGENT_DIR/docker-logs.sh" >"$copy"
+    sed "s@$pattern@$replacement@" "$AGENT_DIR/docker-logs.sh" >"$copy"
     if cmp -s "$copy" "$AGENT_DIR/docker-logs.sh"; then echo "mutant $name did not change the script" >&2; return 1; fi
     chmod 0755 "$copy"
     ! env "FILE_SCRIPT=$copy" "$TESTS_DIR/docker-logs-test.sh" >"$HARNESS/mutant-$name.out" 2>&1
@@ -199,6 +312,19 @@ if [ "${1:-}" = mutants ]; then
     expect "mutant: a restart on a no-op rerun is caught" mutant_is_caught restart '^echo "docker-logs: the message' '"$DEST/usr/bin/systemctl" restart x; echo "docker-logs: the message'
     expect "mutant: the lock dropped is caught" mutant_is_caught no-lock '^"\$FLOCK_PROGRAM" -n 9 ||' ': ||'
     expect "mutant: the linux.yaml chmod dropped is caught" mutant_is_caught no-chmod 'chmod "\$agent_mode" "\$new_agent_conf"' ':'
+    expect "mutant: the root check dropped is caught" mutant_is_caught no-root '^\[ "\$(id -u)" -eq 0 \] ||' ': ||'
+    expect "mutant: the link count check dropped is caught" mutant_is_caught no-links "\[ \"\$(stat -c '%u %h' \"\$1\")\" = \"0 1\" \]" '[ "$(stat -c %h "$1")" = "1" ]'
+    expect "mutant: the owner check dropped is caught" mutant_is_caught no-owner "\[ \"\$(stat -c '%u %h' \"\$1\")\" = \"0 1\" \]" '[ "$(stat -c %u "$1")" = "0" ]'
+    expect "mutant: the group and other write check dropped is caught" mutant_is_caught no-write 'eq 0 \]; } ||$' 'eq 0 ] || :; } ||'
+    expect "mutant: the regular file check dropped is caught" mutant_is_caught no-regular '{ \[ -f "\$1" \] \&\& ' '{ '
+    expect "mutant: the directory check dropped is caught" mutant_is_caught no-dir '{ \[ -d "\$1" \] \&\& ' '{ '
+    expect "mutant: the lock directory link check dropped is caught" mutant_is_caught no-lockdir-link '^refuse_link "\$LOCK_DIR"$' ':'
+    expect "mutant: the lock file link check dropped is caught" mutant_is_caught no-lockfile-link '^refuse_link "\$LOCK_FILE"$' ':'
+    expect "mutant: the lock file owner and mode check dropped is caught" mutant_is_caught no-lockfile-mode '= "0:600" \]' '!= "" ]'
+    expect "mutant: the final newline added dropped is caught" mutant_is_caught no-newline 'if \[ -n "\$(tail -c 1 "\$AGENT_CONF")" \]; then echo; fi;' ':;'
+    expect "mutant: the replace in place is caught" mutant_is_caught in-place 'mv -fT "\$new_agent_conf" "\$AGENT_CONF"' 'cat "$new_agent_conf" >"$AGENT_CONF"'
+    expect "mutant: the path length check dropped is caught" mutant_is_caught no-length '\[ "\${#1}" -le "\$MAX_PATH_BYTES" \] \&\& ' ''
+    expect "mutant: the path length off by one is caught" mutant_is_caught length-off-by-one '-le "\$MAX_PATH_BYTES"' '-lt "$MAX_PATH_BYTES"'
 else
     run_checks
 fi
