@@ -115,6 +115,46 @@ fn cases() -> Vec<Case> {
             positive: process("u3", "crontab", "/usr/bin/crontab", CONTAINER),
             negative: process("u4", "cron", "/usr/sbin/cron", ""),
         },
+        Case {
+            rule: "container-escape-tool-seen",
+            positive: process("v1", "chroot", "/usr/bin/chroot", CONTAINER),
+            negative: process("m1", "chrootx", bin, CONTAINER),
+        },
+        Case {
+            rule: "container-escape-tool-seen",
+            positive: process("v2", "apt", "/usr/bin/apt", CONTAINER),
+            negative: process("m2", "aptx", bin, CONTAINER),
+        },
+        Case {
+            rule: "container-escape-tool-seen",
+            positive: process("v3", "dpkg", "/usr/bin/dpkg", CONTAINER),
+            negative: process("m3", "dpkgx", bin, CONTAINER),
+        },
+        Case {
+            rule: "container-escape-tool-seen",
+            positive: process("v4", "pip", "/usr/bin/pip", CONTAINER),
+            negative: process("m4", "pipx", bin, CONTAINER),
+        },
+        Case {
+            rule: "container-shell-seen",
+            positive: process("v5", "sh", "/usr/bin/sh", CONTAINER),
+            negative: process("m5", "shx", bin, CONTAINER),
+        },
+        Case {
+            rule: "account-change-seen",
+            positive: process("v6", "usermod", "/usr/bin/usermod", ""),
+            negative: process("m6", "usermodx", bin, ""),
+        },
+        Case {
+            rule: "account-change-seen",
+            positive: process("v7", "adduser", "/usr/bin/adduser", ""),
+            negative: process("m7", "adduserx", bin, ""),
+        },
+        Case {
+            rule: "account-change-seen",
+            positive: process("v8", "at", "/usr/bin/at", ""),
+            negative: process("m8", "atx", bin, ""),
+        },
     ]
 }
 
@@ -199,7 +239,7 @@ fn a_rule_that_ignores_the_container_is_caught() -> TestResult {
 #[test]
 fn a_dropped_rule_is_caught() -> TestResult {
     let start = SHIPPED_RULES.find("---\ntitle: Account or scheduled").ok_or("account rule missing")?;
-    let mutant = &SHIPPED_RULES[..start];
+    let mutant = SHIPPED_RULES.get(..start).ok_or("cut")?;
     assert!(!loads(mutant, SHIPPED_MAPPING)?);
     Ok(())
 }

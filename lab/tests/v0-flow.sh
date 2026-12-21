@@ -35,6 +35,7 @@ readonly SERVER_DOWNLOADS=/srv/ostyr/target/deploy-compose/downloads
 readonly CLIENT_DIR=/home/ubuntu/v0
 readonly AGENT_HOST_NAME=client
 readonly IDS_PORT=8088
+readonly IDS_WEB_DIR=/home/ubuntu/v0/ids-web
 readonly IDS_PROBE_URI=/ostyr-r01g-probe
 readonly IDS_BENIGN_URI=/benign-r01g
 readonly IDS_ALERT_TITLE='Suricata intrusion detection alert seen'
@@ -378,7 +379,8 @@ ids_setup() {
 }
 
 ids_serve() {
-    server "nohup timeout $IDS_SERVER_SECONDS python3 -m http.server $IDS_PORT --bind $server_ip --directory /tmp </dev/null >/dev/null 2>&1 &"
+    server "mkdir -p $IDS_WEB_DIR"
+    server "nohup timeout $IDS_SERVER_SECONDS python3 -m http.server $IDS_PORT --bind $server_ip --directory $IDS_WEB_DIR </dev/null >/dev/null 2>&1 &"
     sleep "$POLL_PAUSE_SECONDS"
 }
 
