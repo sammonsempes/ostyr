@@ -459,7 +459,7 @@
                       "replace": {
                         "Cookie": [
                           {
-                            "search_regexp": "(^|;)[ \\t]*__Host-ostyr-sso[ \\t]*=[^;]*",
+                            "search_regexp": "(^|;)[ \\t]*__Host-ostyr-sso(-start)?[ \\t]*=[^;]*",
                             "replace": ""
                           }
                         ]

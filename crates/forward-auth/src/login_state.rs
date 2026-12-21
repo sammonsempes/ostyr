@@ -1,6 +1,6 @@
 //! The login contexts: one per browser, created at `GET /login`, keyed by the SHA-256 of the `__Host-ostyr-login` cookie, removed on first use.
 
-use crate::limits::{LOGIN_BINDING_ENCODED, LOGIN_CONTEXTS_MAX, LOGIN_CONTEXTS_PER_SOURCE};
+use crate::limits::{LOGIN_BINDING_ENCODED, LOGIN_CONTEXTS_MAX, LOGIN_CONTEXTS_PER_SOURCE, MAX_HEADER_BYTES};
 use crate::types::{LoginContext, LoginContexts};
 use axum::http::header::COOKIE;
 use axum::http::HeaderMap;
@@ -57,23 +57,30 @@ pub fn clear_login_cookie_text() -> String {
 }
 
 
-/// The one `__Host-ostyr-login` value over every `Cookie` field, of the shape this service mints; none, two or a bad shape give `None`.
-pub fn login_cookie_value(headers: &HeaderMap) -> Option<&str> {
+/// The one 43-character value of the cookie `name` over every `Cookie` field; none, two, a bad shape or oversized fields give `None`.
+pub fn encoded_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let fields = headers
         .get_all(COOKIE)
         .iter()
         .map(|value| value.to_str().ok())
-        .collect::<Option<Vec<&str>>>()?;
+        .collect::<Option<Vec<&str>>>()
+        .filter(|found| found.iter().map(|field| field.len()).sum::<usize>() <= MAX_HEADER_BYTES)?;
     let mut found = fields
         .into_iter()
         .flat_map(|field| field.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(name, _)| name.trim_end() == LOGIN_COOKIE)
+        .filter(|(cookie, _)| cookie.trim_end() == name)
         .map(|(_, value)| value);
     match (found.next(), found.next()) {
         (Some(value), None) if is_encoded(value, LOGIN_BINDING_ENCODED, LOGIN_BINDING_ENCODED) => Some(value),
         _ => None,
     }
+}
+
+
+/// The one `__Host-ostyr-login` value, of the shape this service mints.
+pub fn login_cookie_value(headers: &HeaderMap) -> Option<&str> {
+    encoded_cookie(headers, LOGIN_COOKIE)
 }
 
 

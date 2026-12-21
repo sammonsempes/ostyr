@@ -2,6 +2,7 @@
 
 use crate::admission::default_admission;
 use crate::endpoint::{verify_endpoint, Runtime};
+use crate::exchange::exchange_endpoint;
 use crate::keyfile::{keys_loader, keys_state, unloaded_keys};
 use crate::limits::VERIFY_PERMITS;
 use crate::load::{rights_loader, unloaded_rights};
@@ -24,6 +25,7 @@ use core_api::server::{listening_address, new_listener, run_loaded, stop_listene
 use core_api::types::{AccessTable, LogLevelHandle, SharedListener, SharedState, StartupReloadFn};
 use core_audit::error::AuditError;
 use core_audit::log::append_declared;
+use core_auth::random::os_random;
 use core_config::error::ConfigError;
 use core_config::load::load_module;
 use core_config::reload::{reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -39,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use waf::limits::SSO_EXCHANGE_PATH;
 
 
 pub const VERIFY_PATH: &str = "/verify";
@@ -89,6 +92,18 @@ pub fn unix_now() -> u64 {
 /// The one route and no other; core-api's own routes stay mounted and refuse without a session.
 pub fn verify_router() -> Router<SharedState> {
     Router::new().route(VERIFY_PATH, get(verify_endpoint))
+}
+
+
+/// The reserved exchange route of every protected host: `GET` only.
+pub fn exchange_router() -> Router<SharedState> {
+    Router::new().route(SSO_EXCHANGE_PATH, get(exchange_endpoint))
+}
+
+
+/// The exchange route is `Public` and `sensitive`: the single-use code and the start cookie are the credentials.
+pub fn exchange_access() -> AccessTable {
+    std::iter::once((route_key("GET", SSO_EXCHANGE_PATH), SENSITIVE_PUBLIC_RULE)).collect()
 }
 
 
@@ -316,6 +331,8 @@ pub async fn serve_with(arguments: &[String], listener: SharedListener, log: Opt
         admission: default_admission(VERIFY_PERMITS),
         counts: Mutex::new(BTreeMap::new()),
         clock: unix_now,
+        random: os_random,
+        codes: Mutex::new(BTreeMap::new()),
     });
     let login = Arc::new(LoginRuntime {
         config: login_engine,
@@ -327,8 +344,12 @@ pub async fn serve_with(arguments: &[String], listener: SharedListener, log: Opt
         module_file,
         loaded,
         (
-            verify_router().merge(login_router()).layer(Extension(runtime)).layer(Extension(login)),
-            verify_access().into_iter().chain(login_access()).collect(),
+            verify_router()
+                .merge(exchange_router())
+                .merge(login_router())
+                .layer(Extension(runtime))
+                .layer(Extension(login)),
+            verify_access().into_iter().chain(exchange_access()).chain(login_access()).collect(),
             Vec::new(),
         ),
         &[],

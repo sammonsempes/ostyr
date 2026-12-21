@@ -6,6 +6,12 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use url::Url;
 
 
+pub const SB: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+
+pub const SB_SHORT: usize = 42;
+
+
 pub const LONG_RD: usize = 3_000;
 
 
@@ -81,9 +87,21 @@ fn every_open_redirect_form_is_refused() -> TestResult {
 fn the_query_has_one_rd_and_nothing_else() -> TestResult {
     let encoded = utf8_percent_encode("https://wiki.example.org/a b", NON_ALPHANUMERIC).to_string();
     assert_eq!(
-        rd_from_query(Some(&format!("rd={encoded}")))?.as_deref(),
-        Some("https://wiki.example.org/a b")
+        rd_from_query(Some(&format!("rd={encoded}&sb={SB}")))?,
+        Some(("https://wiki.example.org/a b".to_owned(), SB.to_owned()))
     );
+    assert_eq!(
+        rd_from_query(Some(&format!("sb={SB}&rd={encoded}")))?.map(|found| found.1),
+        Some(SB.to_owned())
+    );
+    assert!(rd_from_query(Some(&format!("rd={encoded}"))).is_err());
+    assert!(rd_from_query(Some(&format!("sb={SB}"))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&sb={SB}&sb={SB}"))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&rd={encoded}"))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&sb={}", "A".repeat(SB_SHORT)))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&sb={SB}x"))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&sb={}%2F", "A".repeat(SB_SHORT - 1)))).is_err());
+    assert!(rd_from_query(Some(&format!("rd={encoded}&other={SB}"))).is_err());
     assert_eq!(rd_from_query(None)?, None);
     assert_eq!(rd_from_query(Some(""))?, None);
     assert!(rd_from_query(Some("rd=a&rd=b")).is_err());

@@ -209,6 +209,9 @@ pub fn lab_over(rights: &str) -> Result<Lab, Box<dyn std::error::Error>> {
 }
 
 
+pub const SB: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+
 pub struct Options {
     pub rights: String,
     pub random: Option<RandomFn>,
@@ -314,6 +317,8 @@ pub fn build_lab(options: Options) -> Result<Lab, Box<dyn std::error::Error>> {
         admission: base.admission,
         counts: base.counts,
         clock: base.clock,
+        random: base.random,
+        codes: base.codes,
     });
     let api_dir = tempdir()?;
     let config = api_config(&api_dir)?;
