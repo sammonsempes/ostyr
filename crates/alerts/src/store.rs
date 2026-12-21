@@ -1,14 +1,15 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Page, RuleBudget, Severity, Summary, Triage, TriageChange,
-    TriageStatus, Triaged, SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RuleBudget, Severity, Summary, Triage,
+    TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
 };
 use crate::types::{Executor, Row};
 use core_pg::migrate::Migration;
 use core_pg::scope::{tenant_of, TenantScope};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
@@ -86,14 +87,33 @@ pub const BUDGET_REFUSED_COLUMN: usize = 2;
 pub const INSERT_SQL: &str = include_str!("../migrations/insert.sql");
 
 
-pub const FIRST_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
-                             event_ids::text, summary, summary_truncated::text, summary_original_bytes::text FROM alerts WHERE tenant = $1 \
-                             ORDER BY alerts.created DESC, alerts.id DESC LIMIT $2::text::bigint";
+pub const FIRST_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
+                             COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
+                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, '') \
+                             FROM (SELECT * FROM alerts WHERE tenant = $1 ORDER BY alerts.created DESC, alerts.id DESC LIMIT $2::text::bigint) a \
+                             LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                             ORDER BY a.created DESC, a.id DESC";
 
 
-pub const NEXT_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
-                            event_ids::text, summary, summary_truncated::text, summary_original_bytes::text FROM alerts WHERE tenant = $1 \
-                            AND (created, id) < ($2::text::bigint, $3::text) ORDER BY alerts.created DESC, alerts.id DESC LIMIT $4::text::bigint";
+/// As `FIRST_SQL` after the keyset: `$2` created, `$3` id, `$4` fetch size.
+pub const NEXT_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
+                            COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
+                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, '') \
+                            FROM (SELECT * FROM alerts WHERE tenant = $1 AND (created, id) < ($2::text::bigint, $3::text) \
+                            ORDER BY alerts.created DESC, alerts.id DESC LIMIT $4::text::bigint) a \
+                            LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                            ORDER BY a.created DESC, a.id DESC";
+
+
+/// `$1` tenant, `$2` alert id: the fold of one alert by its whole primary key, or no row.
+pub const FOLD_GET_SQL: &str = "SELECT hit_count::text, last_seen_micros::text FROM alert_fold WHERE tenant = $1 AND alert_id = $2::text";
+
+
+/// Where `FIRST_SQL` and `NEXT_SQL` append the fold: after the twelve alert columns, empty text when the alert has none.
+pub const FOLD_COUNT_COLUMN: usize = 12;
+
+
+pub const FOLD_SEEN_COLUMN: usize = 13;
 
 
 pub const GET_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
@@ -463,6 +483,24 @@ pub fn alert_from_row(scope: &TenantScope, row: &Row) -> Result<Alert, StoreErro
 }
 
 
+/// Empty count text means no fold; a count or a time outside the database's bigint is a bad row, never a wrapped value.
+pub fn fold_from_row(row: &Row, count_column: usize, seen_column: usize) -> Result<Option<Fold>, StoreError> {
+    if cell(row, count_column)?.is_empty() {
+        Ok(None)
+    } else {
+        let hit_count = number(row, count_column)?;
+        let last_seen_micros = number(row, seen_column)?;
+        if hit_count > MAX_BIGINT {
+            Err(StoreError::BadRow { column: count_column })
+        } else if last_seen_micros > MAX_BIGINT {
+            Err(StoreError::BadRow { column: seen_column })
+        } else {
+            Ok(Some(Fold { hit_count, last_seen_micros }))
+        }
+    }
+}
+
+
 pub fn check_id(id: &str) -> Result<(), StoreError> {
     if is_alert_id(id) {
         Ok(())
@@ -652,13 +690,20 @@ pub async fn list_alerts(exec: Executor<'_, '_>, scope: &TenantScope, page: &Pag
         .iter()
         .map(|row| alert_from_row(scope, row))
         .collect::<Result<Vec<Alert>, StoreError>>()?;
+    let mut folds = BTreeMap::new();
+    for (alert, row) in alerts.iter().zip(rows.iter()) {
+        if let Some(fold) = fold_from_row(row, FOLD_COUNT_COLUMN, FOLD_SEEN_COLUMN)? {
+            folds.insert(alert.id.clone(), fold);
+        }
+    }
     let more = alerts.len() > page.size;
     alerts.truncate(page.size);
+    folds.retain(|id, _fold| alerts.iter().any(|alert| alert.id == *id));
     let next = alerts.last().filter(|_last| more).map(|last| Cursor {
         created_micros: last.created_micros,
         id: last.id.clone(),
     });
-    Ok(AlertPage { alerts, next })
+    Ok(AlertPage { alerts, next, folds })
 }
 
 
@@ -747,13 +792,21 @@ pub async fn get_triage(exec: Executor<'_, '_>, scope: &TenantScope, alert_id: &
 }
 
 
+pub async fn get_fold(exec: Executor<'_, '_>, scope: &TenantScope, alert_id: &str) -> Result<Option<Fold>, StoreError> {
+    check_id(alert_id)?;
+    let rows = exec(scope.clone(), FOLD_GET_SQL, vec![alert_id.to_owned()]).await?;
+    rows.first().map(|row| fold_from_row(row, 0, 1)).transpose().map(Option::flatten)
+}
+
+
 /// The alert and its triage under one scope, for one lease.
 pub async fn get_detail(exec: Executor<'_, '_>, scope: &TenantScope, id: &str) -> Result<Option<AlertDetail>, StoreError> {
     match get_alert(exec, scope, id).await? {
         None => Ok(None),
         Some(alert) => {
             let triage = get_triage(exec, scope, &alert.id).await?;
-            Ok(Some(AlertDetail { alert, triage }))
+            let fold = get_fold(exec, scope, &alert.id).await?;
+            Ok(Some(AlertDetail { alert, triage, fold }))
         }
     }
 }

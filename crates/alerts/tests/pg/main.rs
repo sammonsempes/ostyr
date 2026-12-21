@@ -267,7 +267,11 @@ pub fn alert_handler() -> Handler {
         if sql.contains("INSERT INTO alert_triage") {
             Reply::Rows(vec![vec!["1".to_owned(), "1".to_owned(), "r1".to_owned()]])
         } else if sql.contains("FROM alerts") {
-            Reply::Rows(vec![alert_row(&id)])
+            let mut row = alert_row(&id);
+            if sql.contains("LEFT JOIN LATERAL") {
+                row.extend([String::new(), String::new()]);
+            }
+            Reply::Rows(vec![row])
         } else {
             Reply::Done
         }

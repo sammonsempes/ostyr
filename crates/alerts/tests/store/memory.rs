@@ -1,5 +1,7 @@
 use crate::types::{Table, TriageKey, TriageRow};
-use alerts::store::{GET_SQL, INSERT_SQL, NEXT_SQL, RULE_BUDGET_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
+use alerts::store::{
+    FOLD_COUNT_COLUMN, FOLD_GET_SQL, GET_SQL, INSERT_SQL, NEXT_SQL, RULE_BUDGET_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL,
+};
 use alerts::types::Row;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -34,6 +36,7 @@ pub enum Forced {
 pub struct Db {
     pub tenants: Mutex<BTreeMap<String, Table>>,
     pub triage: Mutex<BTreeMap<TriageKey, TriageRow>>,
+    pub folds: Mutex<BTreeMap<TriageKey, (u64, u64)>>,
     pub forced: Mutex<VecDeque<Forced>>,
     pub statements: Mutex<Vec<(String, &'static str)>>,
     pub params: Mutex<Vec<Vec<String>>>,
@@ -76,6 +79,8 @@ pub fn row_of(doc: &Value) -> Result<(u64, Row), PgError> {
         text(doc, "summary")?,
         flag.to_string(),
         original.to_string(),
+        String::new(),
+        String::new(),
     ];
     Ok((created, row))
 }
@@ -187,6 +192,17 @@ pub fn triage_statement(
 }
 
 
+pub fn with_fold(db: &Db, tenant: &str, mut row: Row) -> Row {
+    let found = row.first().and_then(|id| lock(&db.folds).get(&(tenant.to_owned(), id.clone())).copied());
+    if let Some((hits, seen)) = found {
+        row.truncate(FOLD_COUNT_COLUMN);
+        row.push(hits.to_string());
+        row.push(seen.to_string());
+    }
+    row
+}
+
+
 pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]) -> Result<Vec<Row>, PgError> {
     lock(&db.statements).push((tenant_of(scope).to_owned(), sql));
     lock(&db.params).push(params.to_vec());
@@ -205,6 +221,13 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
                 triage_statement(db, &tenants, scope, sql, params)
             } else if sql == RULE_BUDGET_SQL {
                 Ok(Vec::new())
+            } else if sql == FOLD_GET_SQL {
+                let key = (tenant_of(scope).to_owned(), params.first().ok_or_else(malformed)?.clone());
+                Ok(lock(&db.folds)
+                    .get(&key)
+                    .map(|(hits, seen)| vec![hits.to_string(), seen.to_string()])
+                    .into_iter()
+                    .collect())
             } else if sql == GET_SQL {
                 Ok(table
                     .get(params.first().map_or("", String::as_str))
@@ -212,7 +235,10 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
                     .into_iter()
                     .collect())
             } else {
-                select(table, sql, params)
+                Ok(select(table, sql, params)?
+                    .into_iter()
+                    .map(|row| with_fold(db, tenant_of(scope), row))
+                    .collect())
             }
         }
     }
