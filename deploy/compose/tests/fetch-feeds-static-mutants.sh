@@ -5,17 +5,23 @@ work="$(mktemp -d "$root/target/fetch-feeds-static.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/config"
 failures=0
-for name in fetch_feeds_cgroup_is_pinned fetch_feeds_sandbox_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount; do
+for name in fetch_feeds_cgroup_is_pinned fetch_feeds_sandbox_is_pinned fetch_feeds_intel_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount init_makes_the_vuln_secrets_and_feeds_directory; do
     sed -n "/^${name}() {/,/^}/p" "$root/deploy/compose/tests/static-test.sh" >>"$work/functions.sh"
 done
 run() {
     local label="$1"
     (
-        export COMPOSE_DIR="$work" CONFIG_DIR="$work/config"
+        export COMPOSE_DIR="$work" CONFIG_DIR="$work/config" CH_INIT_FILE="$work/init.sh"
         # shellcheck source=/dev/null
         source "$work/functions.sh"
-        fetch_feeds_is_pinned && vuln_pins_lie_under_the_read_only_feeds_mount
+        fetch_feeds_is_pinned && vuln_pins_lie_under_the_read_only_feeds_mount && init_makes_the_vuln_secrets_and_feeds_directory
     ) && result=pass || result=refused
+    if [[ "$label" != unmutated ]] && cmp -s "$work/fetch-feeds.sh" "$root/deploy/compose/fetch-feeds.sh" && cmp -s "$work/init.sh" "$root/deploy/compose/init.sh" \
+        && cmp -s "$work/.gitignore" "$root/deploy/compose/.gitignore" && cmp -s "$work/config/vuln.yaml" "$root/deploy/compose/config/vuln.yaml" \
+        && cmp -s "$work/compose.yaml" "$root/deploy/compose/compose.yaml"; then
+        echo "FAIL: $label changed nothing" >&2
+        failures=$((failures + 1))
+    fi
     if [[ "$label" == unmutated && "$result" == pass ]] || [[ "$label" != unmutated && "$result" == refused ]]; then
         echo "ok: $label ($result)"
     else
@@ -23,7 +29,7 @@ run() {
         failures=$((failures + 1))
     fi
 }
-fresh() { cp "$root/deploy/compose/fetch-feeds.sh" "$work/fetch-feeds.sh"; cp "$root/deploy/compose/config/vuln.yaml" "$work/config/vuln.yaml"; cp "$root/deploy/compose/compose.yaml" "$work/compose.yaml"; }
+fresh() { cp "$root/deploy/compose/fetch-feeds.sh" "$work/fetch-feeds.sh"; cp "$root/deploy/compose/config/vuln.yaml" "$work/config/vuln.yaml"; cp "$root/deploy/compose/compose.yaml" "$work/compose.yaml"; cp "$root/deploy/compose/init.sh" "$work/init.sh"; cp "$root/deploy/compose/.gitignore" "$work/.gitignore"; }
 fresh; run "unmutated"
 fresh; sed -i 's|^    \[\[ "\$actual_md5" == "\$expected_md5" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "md5 compare dropped"
 fresh; sed -i 's|--max-redirs 0|--max-redirs 3|' "$work/fetch-feeds.sh"; run "redirects allowed"
@@ -80,4 +86,51 @@ fresh; sed -i 's|^    sandbox_preflight \|\| return 1$|    true|' "$work/fetch-f
 fresh; sed -i 's|^    \[\[ -z "\$unexpected" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "unexpected writable directory ignored"
 fresh; sed -i 's|^\[\[ "\${1:-}" != "\$SANDBOX_MODE" \]\] .*$|true|; s|^trap cleanup EXIT$|trap cleanup EXIT; [[ "${1:-}" != "$SANDBOX_MODE" ]] \|\| sandbox_child "$@" \|\| exit 1|' "$work/fetch-feeds.sh"; run "sandbox dispatch after the trap"
 fresh; sed -i 's|^readonly UNSHARE=.*$|readonly UNSHARE=unshare|' "$work/fetch-feeds.sh"; run "unshare by name"
+fresh; sed -i 's|^readonly JQ=/usr/bin/jq$|readonly JQ=jq|' "$work/fetch-feeds.sh"; run "jq by name"
+fresh; sed -i 's|^readonly DATE=/usr/bin/date$|readonly DATE=date|' "$work/fetch-feeds.sh"; run "date by name"
+fresh; sed -i 's|^    \[\[ -x "\$JQ" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "jq absence unchecked"
+fresh; sed -i 's|^    \[\[ -f "\$file" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "key file type unchecked before the open"
+fresh; sed -i 's|^    \[\[ ! -L "\$file" \&\& "\$file" -ef "\$proc" \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "key symlink and swap unchecked"
+fresh; sed -i "s/ \&\& \"\\\$owner\" == \"\\\$OWNER_UID\" \&\& \"\\\$links\" == 1 \]\]/ ]]/" "$work/fetch-feeds.sh"; run "key owner and link count unchecked"
+fresh; sed -i 's|^    (( (8#\$mode \& KEY_MODE_REFUSED) == 0 )) .*$|    true|' "$work/fetch-feeds.sh"; run "key mode unchecked"
+fresh; sed -i 's|^readonly KEY_MODE_REFUSED=.*$|readonly KEY_MODE_REFUSED=$((8#077))|' "$work/fetch-feeds.sh"; run "key execute bit allowed"
+fresh; sed -i 's|^    (( size >= 1 \&\& size <= KEY_READ_BYTES )) .*$|    true|' "$work/fetch-feeds.sh"; run "key size unchecked"
+fresh; sed -i 's|^    (( \${#text} == size )) .*$|    true|' "$work/fetch-feeds.sh"; run "key NUL byte unchecked"
+fresh; sed -i 's|^    \[\[ "\$text" != \*\$.\\n. \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "key line feed kept"
+fresh; sed -i 's|^readonly KEY_RE=.*$|readonly KEY_RE="^[A-Za-z0-9_ \\"-]{1,128}$"|' "$work/fetch-feeds.sh"; run "key grammar loosened"
+fresh; sed -i 's|^    \[\[ "\$text" =~ \$KEY_RE \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "key grammar unchecked"
+fresh; sed -i 's|(( (8#\$secrets_mode \& SECRETS_MODE_REFUSED) == 0 ))|true|' "$work/fetch-feeds.sh"; run "secrets directory mode unchecked"
+fresh; sed -i 's|^readonly KEY_READ_BYTES=129$|readonly KEY_READ_BYTES=4096|' "$work/fetch-feeds.sh"; run "key read cap raised"
+fresh; sed -i 's|^        say "\$label: skipped, \$file is absent"$|        true|; s|^    return "\$status"$|    return 0|' "$work/fetch-feeds.sh"; run "key status lost"
+fresh; sed -i 's| --config - | -- "$display_url" |' "$work/fetch-feeds.sh"; run "key not sent through a config"
+fresh; sed -i 's|--output - < <(curl_config "\$kind" "\$template")|--output - <<<"$key_text"|' "$work/fetch-feeds.sh"; run "key through a here-string"
+fresh; sed -i 's|^    \[\[ "\$1" != otx \]\] .*$|    printf "header = %s\\n" "$key_text"|' "$work/fetch-feeds.sh"; run "key printed by another line"
+fresh; sed -i 's|^    if (( redact_errors == 1 )); then$|    if false; then|' "$work/fetch-feeds.sh"; run "curl messages not withheld"
+fresh; sed -i 's|^        redact_errors=1$|        true|; s|^    redact_errors=1$|    true|' "$work/fetch-feeds.sh"; run "redaction never switched on"
+fresh; sed -i 's|^            (( number <= 2 )) .*$|            true|' "$work/fetch-feeds.sh"; run "descriptors above 2 kept"
+fresh; sed -i 's|^        say "\$file_name: written \$bytes bytes, sha256 \$digest"$|        changed=1|; s|^        publish "\$pin_temp" "\$pin" .*$|        publish "$pin_temp" "$pin" \|\| return 1; changed=1|' "$work/fetch-feeds.sh"; run "intel change sends SIGHUP"
+fresh; sed -i 's|^    (( age >= 0 \&\& age < POLITE_SECONDS )) .*$|    true|' "$work/fetch-feeds.sh"; run "politeness unchecked"
+fresh; sed -i 's|^readonly POLITE_SECONDS=300$|readonly POLITE_SECONDS=0|' "$work/fetch-feeds.sh"; run "politeness window zero"
+fresh; sed -i 's|^    touch -d "@\$now" -- "\$LOCK_DIR/last-\$1"$|    true|' "$work/fetch-feeds.sh"; run "stamp never written"
+fresh; sed -i 's|^    grep -qxF -- "\$expected" <<<"\$text" .*$|    true|' "$work/fetch-feeds.sh"; run "header line unchecked"
+fresh; sed -i 's|^        elif \[\[ "\$next" == "\$expected_next" \]\]; then$|        elif [[ "$next" == https://* ]]; then|' "$work/fetch-feeds.sh"; run "otx next any https link"
+fresh; sed -i 's|^        elif (( page == MAX_OTX_PAGES )); then$|        elif false; then|' "$work/fetch-feeds.sh"; run "otx page cap dropped"
+fresh; sed -i 's|^readonly MAX_OTX_PAGES=20$|readonly MAX_OTX_PAGES=2000|' "$work/fetch-feeds.sh"; run "otx page cap raised"
+fresh; sed -i 's|^    for page in \$(seq 1 "\$MAX_OTX_PAGES"); do$|    for page in $(seq 1 1000); do|' "$work/fetch-feeds.sh"; run "otx loop bound changed"
+fresh; sed -i 's|^        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) .*$|        true|' "$work/fetch-feeds.sh"; run "otx document cap unchecked"
+fresh; sed -i 's|^    (( remaining > 0 )) .*$|    true|' "$work/fetch-feeds.sh"; run "otx deadline unchecked"
+fresh; sed -i 's|^    printf .%s. "\$(( remaining < limit ? remaining : limit ))"$|    printf "%s" "$limit"|' "$work/fetch-feeds.sh"; run "otx page time ignores the deadline"
+fresh; sed -i 's|(\.next // "") else error("not a page object")|(.next // "") else (.next // "")|' "$work/fetch-feeds.sh"; run "otx page object unchecked"
+fresh; sed -i 's|^    since="\${since//:/%3A}"$|    since="$since"|' "$work/fetch-feeds.sh"; run "otx colons not encoded"
+fresh; sed -i 's|^    \[\[ "\$since" =~ \$OTX_SINCE_RE \]\] .*$|    true|' "$work/fetch-feeds.sh"; run "otx date text unchecked"
+fresh; sed -i 's|stage_fetch_keyed "\$url" "\$OTX_PAGE_CAP_BYTES" "\$seconds" "\$page_copy" otx "\$url"|stage_fetch_keyed "$next" "$OTX_PAGE_CAP_BYTES" "$seconds" "$page_copy" otx "$next"|' "$work/fetch-feeds.sh"; run "otx fetches the next link as given"
+fresh; sed -i 's|^readonly URLHAUS_CAP_BYTES=67108864$|readonly URLHAUS_CAP_BYTES=2147483648|' "$work/fetch-feeds.sh"; run "urlhaus cap raised"
+fresh; sed -i 's|^readonly OTX_PAGE_CAP_BYTES=8388608$|readonly OTX_PAGE_CAP_BYTES=67108864|' "$work/fetch-feeds.sh"; run "otx page cap raised in bytes"
+fresh; sed -i 's|^readonly FEODO_URL=https://feodotracker|readonly FEODO_URL=http://feodotracker|' "$work/fetch-feeds.sh"; run "feodo over plain http"
+fresh; printf 'readonly MORE_URL=https://example.org/x\n' >>"$work/fetch-feeds.sh"; run "ninth URL const"
+fresh; sed -i 's|^    run_feed fetch_otx$|    true|; s|^run_feed fetch_otx$|true|' "$work/fetch-feeds.sh"; run "otx never run"
+fresh; sed -i 's|^readonly INTEL_DIR="\$COMPOSE_DIR/intel-feeds"$|readonly INTEL_DIR="/tmp/intel-feeds"|' "$work/fetch-feeds.sh"; run "intel directory moved"
+fresh; sed -i 's|^install -d -m 0755 -o 0 -g 0 "\$INTEL_DIR"$|true|' "$work/init.sh"; run "init does not make the intel directory"
+fresh; sed -i 's|^install -d -m 0755 -o 0 -g 0 "\$INTEL_DIR"$|install -d -m 0777 "$INTEL_DIR"|' "$work/init.sh"; run "init makes the intel directory writable"
+fresh; sed -i '/^intel-feeds\/$/d' "$work/.gitignore"; run "intel directory not ignored"
 [[ "$failures" -eq 0 ]]

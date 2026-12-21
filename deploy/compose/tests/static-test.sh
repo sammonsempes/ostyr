@@ -3428,13 +3428,57 @@ fetch_feeds_sandbox_is_pinned() {
         && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'trap cleanup EXIT' "$file" | cut -d: -f1)" ]]
 }
 
+fetch_feeds_intel_is_pinned() {
+    local file="$1"
+    grep -qxF 'readonly JQ=/usr/bin/jq' "$file" && grep -qxF 'readonly DATE=/usr/bin/date' "$file" \
+        && grep -qxF 'readonly FEODO_URL=https://feodotracker.abuse.ch/downloads/ipblocklist.csv' "$file" \
+        && grep -qxF 'readonly URLHAUS_KEYED_URL=https://urlhaus-api.abuse.ch/v2/files/exports/@KEY@/recent.csv' "$file" \
+        && grep -qxF 'readonly OTX_BASE_URL=https://otx.alienvault.com/api/v1/pulses/subscribed' "$file" \
+        && grep -qxF "readonly KEY_RE='^[A-Za-z0-9]{1,128}\$'" "$file" && grep -qxF 'readonly KEY_READ_BYTES=129' "$file" \
+        && grep -qxF 'readonly KEY_MODE_REFUSED=$((8#177))' "$file" && grep -qxF 'readonly SECRETS_MODE_REFUSED=$((8#077))' "$file" \
+        && grep -qxF 'readonly FEODO_CAP_BYTES=8388608' "$file" && grep -qxF 'readonly URLHAUS_CAP_BYTES=67108864' "$file" && grep -qxF 'readonly OTX_PAGE_CAP_BYTES=8388608' "$file" \
+        && grep -qxF 'readonly OTX_DOCUMENT_CAP_BYTES=67108864' "$file" && grep -qxF 'readonly NEXT_CAP_BYTES=2048' "$file" && grep -qxF 'readonly MAX_OTX_PAGES=20' "$file" \
+        && grep -qxF 'readonly POLITE_SECONDS=300' "$file" && grep -qxF 'readonly URLHAUS_MAX_TIME_SECONDS=600' "$file" && grep -qxF 'readonly OTX_TOTAL_SECONDS=900' "$file" \
+        && grep -qxF '    [[ -x "$JQ" ]] || { complain "$JQ is missing (install the jq package): refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    [[ -f "$file" ]] || { complain "$file is not a regular file: refused"; return 1; }' "$file" \
+        && grep -qxF '    exec {descriptor}<"$file" || { complain "cannot open $file"; return 1; }' "$file" \
+        && grep -qxF '    [[ ! -L "$file" && "$file" -ef "$proc" ]] || { complain "$file is a symlink or is not the file that was opened: refused"; return 1; }' "$file" \
+        && grep -qF -e "[[ \"\$kind\" == 'regular file' && \"\$owner\" == \"\$OWNER_UID\" && \"\$links\" == 1 ]] ||" "$file" \
+        && grep -qxF '    (( (8#$mode & KEY_MODE_REFUSED) == 0 )) || { complain "$file gives rights to a group or to others, or an execute bit: refused"; return 1; }' "$file" \
+        && grep -qxF '    (( size >= 1 && size <= KEY_READ_BYTES )) || { complain "$file is empty or longer than $KEY_READ_BYTES bytes: refused"; return 1; }' "$file" \
+        && grep -qxF '    (( ${#text} == size )) || { complain "$file holds a byte the shell cannot keep: refused"; return 1; }' "$file" \
+        && grep -qxF '    [[ "$text" != *$'"'"'\n'"'"' ]] || text="${text%$'"'"'\n'"'"'}"' "$file" \
+        && grep -qxF '    [[ "$text" =~ $KEY_RE ]] || { complain "$file does not hold exactly one line of 1 to 128 letters and digits: refused"; return 1; }' "$file" \
+        && grep -qF -e '(( (8#$secrets_mode & SECRETS_MODE_REFUSED) == 0 ))' "$file" \
+        && [[ "$(grep -c -x '    return "$status"' "$file")" -eq 2 ]] && grep -qxF '        say "$label: skipped, $file is absent"' "$file" \
+        && ! grep -F 'key_text' "$file" | grep -qvF -e 'key_text=""' -e 'key_text="$text"' -e '${2//@KEY@/$key_text}' -e 'X-OTX-API-KEY: %s"\n'"'"' "$key_text"' \
+        && [[ "$(grep -c -e '--config -' "$file")" -eq 1 ]] && grep -qF -e '--output - < <(curl_config "$kind" "$template")' "$file" \
+        && [[ "$(grep -c -e 'printf .*url = ' -e 'printf .*X-OTX-API-KEY' "$file")" -eq 2 ]] && ! grep -qE -e '<<<.*key_text' -e 'key_text.*>>?[ ]*"?\$' "$file" \
+        && grep -qF -e "if (( redact_errors == 1 )); then" "$file" && [[ "$(grep -c -e 'redact_errors=1' "$file")" -eq 1 ]] \
+        && grep -qxF '            (( number <= 2 )) || eval "exec $number>&-"' "$file" \
+        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|otx)' -e 'publish_intel.*changed' "$file" \
+        && grep -qxF '    (( age >= 0 && age < POLITE_SECONDS )) || return 1' "$file" && grep -qxF '    touch -d "@$now" -- "$LOCK_DIR/last-$1"' "$file" \
+        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
+        && grep -qF -e "\"\$JQ\" -er 'if type == \"object\" then (.next // \"\") else error(\"not a page object\") end'" "$file" \
+        && grep -qxF '    (( remaining > 0 )) || { complain "otx.json: the total deadline of $OTX_TOTAL_SECONDS s has passed"; return 1; }' "$file" \
+        && grep -qxF '    printf '"'"'%s'"'"' "$(( remaining < limit ? remaining : limit ))"' "$file" \
+        && grep -qxF '        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) || { complain "otx.json: the joined document would pass $OTX_DOCUMENT_CAP_BYTES bytes: the old file stays"; return 1; }' "$file" \
+        && grep -qxF '        elif [[ "$next" == "$expected_next" ]]; then' "$file" && grep -qxF '        elif (( page == MAX_OTX_PAGES )); then' "$file" \
+        && grep -qxF '    for page in $(seq 1 "$MAX_OTX_PAGES"); do' "$file" \
+        && grep -qxF '        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"' "$file" \
+        && grep -qxF '    since="${since//:/%3A}"' "$file" && grep -qxF '    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }' "$file" \
+        && ! grep -qE -e '"\$next"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$next' "$file" \
+        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 2 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
+        && grep -qxF 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$file"
+}
+
 fetch_feeds_is_pinned() {
     local file="$COMPOSE_DIR/fetch-feeds.sh"
     [[ -f "$file" ]] && ! grep -qE -e 'sh -c' -e ' -k( |$)' -e '--insecure' -e '--max-redirs [1-9]' -e '--location' "$file" \
         && grep -qF -e '--disable' "$file" && grep -qF -e '--proto =https --tlsv1.2 --max-redirs 0' "$file" \
         && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
         && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
-        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 5 ]] \
+        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 8 ]] && fetch_feeds_intel_is_pinned "$file" \
         && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" --' "$file" \
         && grep -qF -e '"$SETSID" "$SETPRIV" --reuid="$FETCH_UID"' "$file" && fetch_feeds_sandbox_is_pinned "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
@@ -3466,6 +3510,9 @@ init_makes_the_vuln_secrets_and_feeds_directory() {
         && grep -qF '| sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file vuln_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file vuln_clickhouse_password clickhouse_events_password' "$CH_INIT_FILE" \
         && grep -qx 'readonly FEEDS_DIR="$COMPOSE_DIR/feeds"' "$CH_INIT_FILE" && grep -qxF 'install -d -m 0755 -o 0 -g 0 "$FEEDS_DIR"' "$CH_INIT_FILE" \
+        && grep -qx 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$CH_INIT_FILE" && grep -qxF 'install -d -m 0755 -o 0 -g 0 "$INTEL_DIR"' "$CH_INIT_FILE" \
+        && grep -qxF 'if [[ -L "$INTEL_DIR" || (-e "$INTEL_DIR" && ! -d "$INTEL_DIR") ]]; then' "$CH_INIT_FILE" && [[ "$(grep -c 'INTEL_DIR' "$CH_INIT_FILE")" -eq 4 ]] \
+        && grep -qxF 'intel-feeds/' "$COMPOSE_DIR/.gitignore" \
         && grep -qxF 'if [[ -L "$FEEDS_DIR" || (-e "$FEEDS_DIR" && ! -d "$FEEDS_DIR") ]]; then' "$CH_INIT_FILE" \
         && [[ "$(grep -c 'FEEDS_DIR' "$CH_INIT_FILE")" -eq 4 ]] && grep -qxF 'feeds/' "$COMPOSE_DIR/.gitignore" && grep -qxF 'secrets/' "$COMPOSE_DIR/.gitignore"
 }
@@ -3514,7 +3561,7 @@ expect "the vuln service is hardened, runs as 61178, joins no network but defaul
 expect "the vuln stop grace period is the scan deadline plus the ClickHouse read timeout plus 30 seconds" vuln_stop_grace_is_the_scan_bound
 expect "the vuln service files are exactly the shipped ones: module tenant, user events, two pin files, the six releases, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
 expect "every vuln pin file lies under the read-only feeds mount and no inline sha256 is shipped" vuln_pins_lie_under_the_read_only_feeds_mount
-expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks and names its five URLs as consts" fetch_feeds_is_pinned
+expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its eight keyed or plain URLs as consts, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
@@ -3527,7 +3574,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi

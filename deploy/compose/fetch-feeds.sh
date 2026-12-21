@@ -5,6 +5,9 @@
 # staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
 # An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
 # A feed that fails leaves its files and the others untouched; every feed is tried and the exit status is non-zero if one failed. A rerun with unchanged content rewrites nothing and sends no SIGHUP.
+# Threat-intel feeds (R01TI3): Feodo, URLhaus (abuse.ch Auth-Key) and the OTX subscribed pulses go to intel-feeds/ with a .pin (sha256, bytes, fetch time) each, no SIGHUP (the intel service re-reads its files).
+# No feed publishes a SHA-256 for these either: the pin proves the file is the one this script fetched. A key file is root 0600 under secrets/, read once through its descriptor; the key reaches the
+# unprivileged curl only as a --config on a pipe (never argv, environment, a log line or the pin), every curl message of a keyed download is replaced by a fixed text, and a feed with no key file is skipped by name.
 set -euo pipefail
 PATH=/usr/bin:/bin
 source_path="${BASH_SOURCE[0]}"
@@ -20,6 +23,10 @@ ulimit -c 0
 COMPOSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly COMPOSE_DIR
 readonly FEEDS_DIR="$COMPOSE_DIR/feeds"
+readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"
+readonly SECRETS_DIR="$COMPOSE_DIR/secrets"
+readonly ABUSECH_KEY_FILE="$SECRETS_DIR/abusech_auth_key"
+readonly OTX_KEY_FILE="$SECRETS_DIR/otx_api_key"
 readonly LOCK_DIR=/run/ostyr-fetch-feeds
 readonly LOCK_FILE=/run/ostyr-fetch-feeds/lock
 readonly STAGE_PARENT=/var/lib/ostyr-fetch-feeds
@@ -49,6 +56,8 @@ readonly FLOCK=/usr/bin/flock
 readonly MKDIR=/usr/bin/mkdir
 readonly RMDIR=/usr/bin/rmdir
 readonly TEE=/usr/bin/tee
+readonly JQ=/usr/bin/jq
+readonly DATE=/usr/bin/date
 readonly UNSHARE=/usr/bin/unshare
 readonly MOUNT=/usr/bin/mount
 readonly FIND=/usr/bin/find
@@ -75,12 +84,36 @@ readonly KEV_URL=https://www.cisa.gov/sites/default/files/feeds/known_exploited_
 readonly EPSS_BASE_URL=https://epss.empiricalsecurity.com
 readonly EPSS_CURRENT_URL=https://epss.empiricalsecurity.com/epss_scores-current.csv.gz
 readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.gz$'
+readonly FEODO_URL=https://feodotracker.abuse.ch/downloads/ipblocklist.csv
+readonly URLHAUS_KEYED_URL=https://urlhaus-api.abuse.ch/v2/files/exports/@KEY@/recent.csv
+readonly OTX_BASE_URL=https://otx.alienvault.com/api/v1/pulses/subscribed
+readonly FEODO_HEADER_LINE='"first_seen_utc","dst_ip","dst_port","c2_status","last_online","malware"'
+readonly URLHAUS_HEADER_LINE='# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter'
+readonly KEY_RE='^[A-Za-z0-9]{1,128}$'
+readonly OTX_SINCE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$'
 readonly BROWSER_AGENT='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 readonly OSV_CAP_BYTES=2147483648
 readonly KEV_CAP_BYTES=8388608
 readonly EPSS_GZ_CAP_BYTES=33554432
 readonly EPSS_CAP_BYTES=134217728
 readonly REDIRECT_CAP_BYTES=4096
+readonly FEODO_CAP_BYTES=8388608
+readonly URLHAUS_CAP_BYTES=67108864
+readonly OTX_PAGE_CAP_BYTES=8388608
+readonly OTX_DOCUMENT_CAP_BYTES=67108864
+readonly NEXT_CAP_BYTES=2048
+readonly KEY_READ_BYTES=129
+readonly KEY_MODE_REFUSED=$((8#177))
+readonly SECRETS_MODE_REFUSED=$((8#077))
+readonly HEADER_SCAN_BYTES=8192
+readonly OTX_PAGE_LIMIT=50
+readonly MAX_OTX_PAGES=20
+readonly OTX_WINDOW_DAYS=30
+readonly URLHAUS_MAX_TIME_SECONDS=600
+readonly OTX_PAGE_SECONDS=120
+readonly OTX_TOTAL_SECONDS=900
+readonly JQ_SECONDS=60
+readonly POLITE_SECONDS=300
 readonly CONNECT_TIMEOUT_SECONDS=20
 readonly SPEED_LIMIT_BYTES=10240
 readonly SPEED_TIME_SECONDS=60
@@ -103,6 +136,8 @@ readonly CRC_TOKEN_RE='^crc32c=[A-Za-z0-9+/]{6}==$'
 
 changed=0
 failures=0
+redact_errors=0
+key_text=""
 child_accepted_status=0
 
 say() {
@@ -277,6 +312,7 @@ prepare_directories() {
     install -d -m 0711 -o "$OWNER_UID" -g "$OWNER_UID" "$STAGE_PARENT" || return 1
     check_directory "$STAGE_PARENT" || { complain "$STAGE_PARENT is not a root-owned directory"; return 1; }
     check_directory "$FEEDS_DIR" || { complain "$FEEDS_DIR must be a root-owned directory, not a symlink, not group or other writable (run init.sh)"; return 1; }
+    [[ -x "$JQ" ]] || { complain "$JQ is missing (install the jq package): refusing to run"; return 1; }
     require_cgroup2 || return 1
     new_leaf || return 1
     reap_leaf || return 1
@@ -306,6 +342,11 @@ fetch_uid_command() {
     shift
     (
         exec {lock_descriptor}>&-
+        local descriptor number
+        for descriptor in /proc/self/fd/*; do
+            number="${descriptor##*/}"
+            (( number <= 2 )) || eval "exec $number>&-"
+        done
         printf '%s\n' "$BASHPID" >"$CGROUP_LEAF/cgroup.procs" || exit 1
         ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"
         cd / || exit 1
@@ -334,6 +375,10 @@ stop_watchdog() {
 }
 
 error_text() {
+    if (( redact_errors == 1 )); then
+        printf '%s' 'the output of a keyed download is withheld'
+        return 0
+    fi
     "$HEAD" -c "$ERROR_CAP_BYTES" <"$ERROR_FILE" | tr -c '[:print:]' '?'
 }
 
@@ -365,6 +410,27 @@ stage_fetch() {
     run_capped "$max_time" "$DEV_NULL" "$body" "$cap" "$CURL" --disable --proto =https --tlsv1.2 --max-redirs 0 --silent --show-error --max-filesize "$cap" \
         --connect-timeout "$CONNECT_TIMEOUT_SECONDS" --speed-limit "$SPEED_LIMIT_BYTES" --speed-time "$SPEED_TIME_SECONDS" --max-time "$max_time" \
         "${agent_arguments[@]}" --dump-header "$STAGE_DIR/headers" --output - -- "$url" || { complain "download of $url failed"; return 1; }
+    read_headers "$url"
+}
+
+curl_config() {
+    printf 'url = "%s"\n' "${2//@KEY@/$key_text}"
+    [[ "$1" != otx ]] || printf 'header = "X-OTX-API-KEY: %s"\n' "$key_text"
+}
+
+stage_fetch_keyed() {
+    local display_url="$1" cap="$2" max_time="$3" body="$4" kind="$5" template="$6"
+    new_stage || return 1
+    redact_errors=1
+    run_capped "$max_time" /dev/stdin "$body" "$cap" "$CURL" --disable --proto =https --tlsv1.2 --max-redirs 0 --silent --show-error --max-filesize "$cap" \
+        --connect-timeout "$CONNECT_TIMEOUT_SECONDS" --speed-limit "$SPEED_LIMIT_BYTES" --speed-time "$SPEED_TIME_SECONDS" --max-time "$max_time" \
+        --config - --dump-header "$STAGE_DIR/headers" --output - < <(curl_config "$kind" "$template") || { redact_errors=0; complain "download of $display_url failed"; return 1; }
+    redact_errors=0
+    read_headers "$display_url"
+}
+
+read_headers() {
+    local url="$1"
     run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers" \
         || { complain "the headers of $url could not be read"; return 1; }
 }
@@ -482,6 +548,182 @@ fetch_epss() {
     publish_if_different epss.csv "$own_copy"
 }
 
+require_intel_dir() {
+    check_directory "$INTEL_DIR" || { complain "$INTEL_DIR must be a root-owned directory, not a symlink, not group or other writable (run init.sh)"; return 1; }
+}
+
+read_key_descriptor() {
+    local file="$1" descriptor="$2" proc="/proc/self/fd/$2" facts kind owner mode links size text
+    [[ ! -L "$file" && "$file" -ef "$proc" ]] || { complain "$file is a symlink or is not the file that was opened: refused"; return 1; }
+    facts="$(stat -L -c '%F|%u|%a|%h|%s' -- "$proc")" || return 1
+    IFS='|' read -r kind owner mode links size <<<"$facts"
+    [[ "$kind" == 'regular file' && "$owner" == "$OWNER_UID" && "$links" == 1 ]] || { complain "$file is not a regular file owned by uid $OWNER_UID with one link: refused"; return 1; }
+    (( (8#$mode & KEY_MODE_REFUSED) == 0 )) || { complain "$file gives rights to a group or to others, or an execute bit: refused"; return 1; }
+    (( size >= 1 && size <= KEY_READ_BYTES )) || { complain "$file is empty or longer than $KEY_READ_BYTES bytes: refused"; return 1; }
+    text="$("$HEAD" -c "$KEY_READ_BYTES" <&"$descriptor"; printf x)"
+    text="${text%x}"
+    (( ${#text} == size )) || { complain "$file holds a byte the shell cannot keep: refused"; return 1; }
+    [[ "$text" != *$'\n' ]] || text="${text%$'\n'}"
+    [[ "$text" =~ $KEY_RE ]] || { complain "$file does not hold exactly one line of 1 to 128 letters and digits: refused"; return 1; }
+    key_text="$text"
+}
+
+read_key() {
+    local file="$1" descriptor status=0 secrets_facts secrets_kind secrets_owner secrets_mode
+    key_text=""
+    [[ -e "$file" || -L "$file" ]] || return 2
+    [[ -f "$file" ]] || { complain "$file is not a regular file: refused"; return 1; }
+    secrets_facts="$(stat -c '%F|%u|%a' -- "$SECRETS_DIR")" || return 1
+    IFS='|' read -r secrets_kind secrets_owner secrets_mode <<<"$secrets_facts"
+    [[ "$secrets_kind" == directory && "$secrets_owner" == "$OWNER_UID" ]] && (( (8#$secrets_mode & SECRETS_MODE_REFUSED) == 0 )) \
+        || { complain "$SECRETS_DIR must be a root-owned directory with no group or other rights: refused"; return 1; }
+    exec {descriptor}<"$file" || { complain "cannot open $file"; return 1; }
+    read_key_descriptor "$file" "$descriptor" || status=1
+    exec {descriptor}<&-
+    return "$status"
+}
+
+load_key_or_skip() {
+    local label="$1" file="$2" status=0
+    read_key "$file" || status=$?
+    if (( status == 2 )); then
+        say "$label: skipped, $file is absent"
+    fi
+    return "$status"
+}
+
+polite_skip() {
+    local stamp="$LOCK_DIR/last-$1" now modified age
+    [[ -f "$stamp" && ! -L "$stamp" ]] || return 1
+    now="$("$DATE" +%s)" || return 1
+    modified="$(stat -c '%Y' -- "$stamp")" || return 1
+    age=$((now - modified))
+    (( age >= 0 && age < POLITE_SECONDS )) || return 1
+    say "$1: skipped, fetched $age s ago (at most one fetch every $POLITE_SECONDS s)"
+}
+
+stamp_success() {
+    local now
+    now="$("$DATE" +%s)" || return 1
+    touch -d "@$now" -- "$LOCK_DIR/last-$1"
+}
+
+require_header_line() {
+    local label="$1" file="$2" expected="$3" text
+    text="$("$HEAD" -c "$HEADER_SCAN_BYTES" -- "$file" | tr -d '\r')" || return 1
+    grep -qxF -- "$expected" <<<"$text" || { complain "$label: the expected header line is absent (an error page?): the old file stays"; return 1; }
+}
+
+publish_intel() {
+    local file_name="$1" own_copy="$3" file="$INTEL_DIR/$1" pin="$INTEL_DIR/$2" digest bytes fetched current_digest="" current_pin="" pin_temp
+    digest="$(digest_of "$own_copy")" || return 1
+    [[ ! -f "$file" ]] || current_digest="$(digest_of "$file")" || return 1
+    [[ ! -f "$pin" ]] || current_pin="$("$HEAD" -n 1 <"$pin" | tr -d '\n')" || true
+    if [[ "$digest" == "$current_digest" && "sha256 $digest" == "$current_pin" ]]; then
+        say "$file_name: unchanged ($digest)"
+    else
+        bytes="$(stat -c '%s' -- "$own_copy")" || return 1
+        fetched="$("$DATE" -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
+        pin_temp="$(new_temp)" || return 1
+        printf 'sha256 %s\nbytes %s\nfetched %s\n' "$digest" "$bytes" "$fetched" >"$pin_temp"
+        [[ "$digest" == "$current_digest" ]] || publish "$own_copy" "$file" || return 1
+        publish "$pin_temp" "$pin" || return 1
+        say "$file_name: written $bytes bytes, sha256 $digest"
+    fi
+}
+
+fetch_feodo() {
+    local own_copy
+    polite_skip feodo && return 0
+    say "feodo.csv: fetching $FEODO_URL"
+    require_intel_dir || return 1
+    refuse_unsafe_destination "$INTEL_DIR/feodo.csv" && refuse_unsafe_destination "$INTEL_DIR/feodo.pin" || return 1
+    own_copy="$(new_temp)" || return 1
+    stage_fetch "$FEODO_URL" "$FEODO_CAP_BYTES" "$SMALL_MAX_TIME_SECONDS" "$own_copy" || return 1
+    require_status 200 feodo.csv || return 1
+    require_header_line feodo.csv "$own_copy" "$FEODO_HEADER_LINE" || return 1
+    publish_intel feodo.csv feodo.pin "$own_copy" || return 1
+    stamp_success feodo
+}
+
+fetch_urlhaus() {
+    local own_copy status=0 display_url="${URLHAUS_KEYED_URL//@KEY@/<key>}"
+    polite_skip urlhaus && return 0
+    load_key_or_skip urlhaus.csv "$ABUSECH_KEY_FILE" || status=$?
+    (( status != 2 )) || return 0
+    (( status == 0 )) || return 1
+    say "urlhaus.csv: fetching $display_url"
+    require_intel_dir || return 1
+    refuse_unsafe_destination "$INTEL_DIR/urlhaus.csv" && refuse_unsafe_destination "$INTEL_DIR/urlhaus.pin" || return 1
+    own_copy="$(new_temp)" || return 1
+    stage_fetch_keyed "$display_url" "$URLHAUS_CAP_BYTES" "$URLHAUS_MAX_TIME_SECONDS" "$own_copy" abusech "$URLHAUS_KEYED_URL" || return 1
+    require_status 200 urlhaus.csv || return 1
+    require_header_line urlhaus.csv "$own_copy" "$URLHAUS_HEADER_LINE" || return 1
+    publish_intel urlhaus.csv urlhaus.pin "$own_copy" || return 1
+    stamp_success urlhaus
+}
+
+otx_seconds() {
+    local started="$1" limit="$2" remaining
+    remaining=$((OTX_TOTAL_SECONDS - (SECONDS - started)))
+    (( remaining > 0 )) || { complain "otx.json: the total deadline of $OTX_TOTAL_SECONDS s has passed"; return 1; }
+    printf '%s' "$(( remaining < limit ? remaining : limit ))"
+}
+
+otx_page() {
+    local url="$1" page_copy="$2" next_copy="$3" started="$4" seconds
+    seconds="$(otx_seconds "$started" "$OTX_PAGE_SECONDS")" || return 1
+    stage_fetch_keyed "$url" "$OTX_PAGE_CAP_BYTES" "$seconds" "$page_copy" otx "$url" || return 1
+    require_status 200 otx.json || return 1
+    seconds="$(otx_seconds "$started" "$JQ_SECONDS")" || return 1
+    run_capped "$seconds" "$page_copy" "$next_copy" "$NEXT_CAP_BYTES" "$JQ" -er 'if type == "object" then (.next // "") else error("not a page object") end' \
+        || { complain "otx.json: the page is not one JSON object with a readable next field: the old file stays"; return 1; }
+}
+
+fetch_otx() {
+    local status=0 since page=1 finished=0 started="$SECONDS" total=1 size reserve url expected_next next joined page_copy next_copy
+    polite_skip otx && return 0
+    load_key_or_skip otx.json "$OTX_KEY_FILE" || status=$?
+    (( status != 2 )) || return 0
+    (( status == 0 )) || return 1
+    say "otx.json: fetching $OTX_BASE_URL"
+    require_intel_dir || return 1
+    refuse_unsafe_destination "$INTEL_DIR/otx.json" && refuse_unsafe_destination "$INTEL_DIR/otx.pin" || return 1
+    since="$("$DATE" -u -d "now - $OTX_WINDOW_DAYS days" +%Y-%m-%dT%H:%M:%S)" || return 1
+    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }
+    since="${since//:/%3A}"
+    url="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since"
+    joined="$(new_temp)" && page_copy="$(new_temp)" && next_copy="$(new_temp)" || return 1
+    printf '[' >"$joined"
+    for page in $(seq 1 "$MAX_OTX_PAGES"); do
+        (( finished == 0 )) || continue
+        otx_page "$url" "$page_copy" "$next_copy" "$started" || return 1
+        next="$(<"$next_copy")"
+        size="$(stat -c '%s' -- "$page_copy")" || return 1
+        reserve=1
+        (( page == 1 )) || reserve=2
+        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) || { complain "otx.json: the joined document would pass $OTX_DOCUMENT_CAP_BYTES bytes: the old file stays"; return 1; }
+        (( page == 1 )) || printf ',' >>"$joined"
+        cat -- "$page_copy" >>"$joined"
+        total=$((total + size + reserve - 1))
+        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"
+        if [[ -z "$next" ]]; then
+            finished=1
+        elif (( page == MAX_OTX_PAGES )); then
+            complain "otx.json: otx truncated at $MAX_OTX_PAGES pages: the old file stays"
+            return 1
+        elif [[ "$next" == "$expected_next" ]]; then
+            url="$expected_next"
+        else
+            complain "otx.json: the next link of page $page is not the expected one: the old file stays"
+            return 1
+        fi
+    done
+    printf ']' >>"$joined"
+    publish_intel otx.json otx.pin "$joined" || return 1
+    stamp_success otx
+}
+
 run_feed() {
     if "$@"; then
         :
@@ -489,6 +731,8 @@ run_feed() {
         failures=$((failures + 1))
         complain "$* failed; the other feeds are still tried"
     fi
+    key_text=""
+    redact_errors=0
     remove_temps
 }
 
@@ -508,6 +752,9 @@ run_feed fetch_osv osv-debian "$OSV_DEBIAN_URL"
 run_feed fetch_osv osv-ubuntu "$OSV_UBUNTU_URL"
 run_feed fetch_kev
 run_feed fetch_epss
+run_feed fetch_feodo
+run_feed fetch_urlhaus
+run_feed fetch_otx
 if [[ "$changed" -eq 1 ]]; then
     run_feed reload_vuln
 else
