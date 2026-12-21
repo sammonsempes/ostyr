@@ -12,6 +12,7 @@ pub fn production_shared(agent_id: String, store_directory: PathBuf, hooks: Shar
         store_lock: Mutex::new(()),
         clock: hooks.clock,
         dial: hooks.dial,
+        claim: hooks.claim,
         attach: hooks.attach,
         enabled: hooks.enabled,
     }

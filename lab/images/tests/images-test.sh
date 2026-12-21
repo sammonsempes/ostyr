@@ -51,6 +51,9 @@ for template in "$IMAGES_DIR"/*.pkr.hcl; do
     check "packer validate $(basename "$template")" packer validate \
         -var "ssh_private_key_file=$work_dir/key" -var "ssh_public_key=$(cat "$work_dir/key.pub")" "${extra_vars[@]}" "$template"
 done
+for template in "$IMAGES_DIR"/ubuntu-*.pkr.hcl; do
+    check "$(basename "$template") image_base_url is https" grep -Eq '^ +default += "https://cloud-images\.ubuntu\.com/[a-z]+/current"$' <(sed -n '/variable "image_base_url"/,/^}/p' "$template")
+done
 check "pins file is well formed" awk -F'\t' 'NF != 5 || $2 !~ /^[0-9a-f]{64}$/ {bad = 1} END {exit bad}' "$IMAGES_DIR/pins.tsv"
 for pin in win11-26300 ws2022 virtio-win cloudbase-init; do
     check "pin $pin present" grep -q "^$pin"$'\t' "$IMAGES_DIR/pins.tsv"
@@ -74,7 +77,7 @@ if [[ "${1:-}" != "--static" && "${1:-}" != "--oidc-only" ]]; then
     check "base volume untouched" virsh_lab vol-info --pool "$LAB_POOL" ubuntu-2404.qcow2
 
     export LAB_PROFILE="linux-matrix"
-    for image in rocky-9 rocky-8 debian-12; do
+    for image in ubuntu-2604 rocky-9 rocky-8 debian-12; do
         check "build $image" "$IMAGES_DIR/build.sh" "$image"
     done
     "$LAB_DIR/up.sh" "$TEST_TASK"

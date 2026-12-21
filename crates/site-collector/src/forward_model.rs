@@ -31,6 +31,9 @@ pub const MAX_RAW_HOST_BYTES: usize = 64;
 pub const UNKNOWN_FACILITY: &str = "unknown";
 
 
+pub const NANOS_PER_MILLI: i128 = 1_000_000;
+
+
 pub const MODULE: &str = "syslog";
 
 
@@ -53,6 +56,7 @@ pub struct ForwardReport {
     pub refused_full: u64,
     pub time_substituted: u64,
     pub unframed: u64,
+    pub no_receipt: u64,
 }
 
 
@@ -62,6 +66,7 @@ pub struct EventLines {
     pub lines: Vec<String>,
     pub time_substituted: u64,
     pub unframed: u64,
+    pub no_receipt: u64,
 }
 
 

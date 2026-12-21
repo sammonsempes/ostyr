@@ -133,6 +133,8 @@ pub fn runtime_of(world: &World) -> Result<Runtime, Box<dyn Error>> {
         admission: default_admission(VERIFY_PERMITS),
         counts: Mutex::new(BTreeMap::new()),
         clock: now,
+        random: os_random,
+        codes: Mutex::new(BTreeMap::new()),
     })
 }
 

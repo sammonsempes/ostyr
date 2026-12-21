@@ -8,7 +8,9 @@ use agent_channel::model::{
     ShellClaimInput, ShellOrder, CLAIM_SIGNATURE_SCHEME, SHELL_CLAIM_CLIENT_REFUSED_TEXT, SHELL_CLAIM_PATH, SHELL_CLAIM_SECONDS,
 };
 use agent_channel::proto::{ShellClaimReply, ShellClaimRequest};
-use agent_channel::shell_claim_client::{build_shell_claim, claim_shell, shell_expectation_of, shell_unready_failure};
+use agent_channel::shell_claim_client::{
+    build_shell_claim, claim_shell, claim_shell_identified, claim_shell_with_keys, production_claim, shell_expectation_of, shell_unready_failure,
+};
 use agent_channel::tls::provider;
 use agent_command::desktop_claim::{new_claim_keypair, MAX_CLAIM_CERT_BYTES};
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys};
@@ -433,6 +435,69 @@ async fn a_good_reply_returns_the_secrets_for_a_claim_the_server_could_verify() 
     assert_eq!(claim.fields.session_id, SESSION);
     assert_eq!(claim.fields.issued_at, NOW);
     served.handle.abort();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_identified_claim_returns_the_tenant_and_agent_of_the_one_certificate_read() -> TestResult {
+    init_logging()?;
+    let fixture = fixture()?;
+    let served = serve(Mode::Good).await?;
+    let channel = bounded(dial(served.address)).await??;
+    let keys = command_keys(REPLY_SEED)?;
+    let input = ShellClaimInput {
+        config: &fixture.config,
+        keys: &keys,
+        fill: os_random,
+        sign: sign_message,
+        clock: &clock,
+    };
+    let claimed = bounded(claim_shell_identified(channel, &input, &order())).await??;
+    assert_eq!((claimed.tenant.as_str(), claimed.agent_id.as_str()), (TENANT, AGENT));
+    assert_eq!(proof_of(claimed.secret)?, expected_proof()?);
+    let claims = seen_claims(&served)?;
+    let claim = claims.first().ok_or("no claim")?;
+    assert_eq!((claim.fields.tenant.as_str(), claim.fields.agent.as_str()), (TENANT, AGENT));
+    served.handle.abort();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_claim_reads_the_keys_afresh_for_each_call_and_refuses_unreadable_ones() -> TestResult {
+    init_logging()?;
+    let fixture = fixture()?;
+    let served = serve(Mode::Good).await?;
+    let channel = bounded(dial(served.address)).await??;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let counting = Arc::clone(&reads);
+    let load = move || {
+        counting.lock().map_err(|_| std::io::Error::other("poisoned"))?.push(());
+        command_keys(REPLY_SEED).map_err(|error| std::io::Error::other(error.to_string()))
+    };
+    let claimed = bounded(claim_shell_with_keys(channel.clone(), &fixture.config, &load, &clock, &order())).await??;
+    assert_eq!((claimed.tenant.as_str(), claimed.agent_id.as_str()), (TENANT, AGENT));
+    assert_eq!(proof_of(claimed.secret)?, expected_proof()?);
+    assert_eq!(reads.lock().map_err(|_| "poisoned")?.len(), 1);
+    let unreadable = || Err(std::io::Error::other("keys unreadable MARKER-KEYS"));
+    let refused = bounded(claim_shell_with_keys(channel.clone(), &fixture.config, &unreadable, &clock, &order())).await?;
+    assert!(matches!(refused, Err(ChannelError::ShellClaim)));
+    assert_eq!(seen_claims(&served)?.len(), 1);
+    let hook = production_claim(Arc::new(fixture.config), Arc::new(load), Arc::new(clock));
+    let hooked = bounded(hook(channel, KEY_ID.to_owned(), SESSION.to_owned())).await??;
+    assert_eq!((hooked.tenant.as_str(), hooked.agent_id.as_str()), (TENANT, AGENT));
+    served.handle.abort();
+    Ok(())
+}
+
+
+fn needs_zeroize_on_drop<Key: zeroize::ZeroizeOnDrop>() {}
+
+
+#[test]
+fn the_claim_key_type_keeps_its_zeroize_on_drop_bound() -> TestResult {
+    needs_zeroize_on_drop::<x25519_dalek::StaticSecret>();
     Ok(())
 }
 

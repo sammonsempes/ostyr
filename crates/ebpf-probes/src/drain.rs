@@ -3,7 +3,7 @@
 use crate::decoy::DecoyHit;
 use crate::fdinfo::FdinfoRead;
 use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, NANOS_PER_SECOND};
-use crate::record::{decode_exec, decode_file, exec_time, file_time, ExecRecord, FileRecord};
+use crate::record::{cgroup_time, decode_cgroup, decode_exec, decode_file, exec_time, file_time, CgroupRecord, ExecRecord, FileRecord};
 use crate::types::{DecodeFn, TimeFn};
 use std::fmt;
 use std::io::ErrorKind;
@@ -49,6 +49,17 @@ pub const FILE_DECODER: Decoder<FileRecord> = Decoder {
     time_of: file_time,
     per_second: MAX_FILE_EVENTS_PER_SECOND,
 };
+
+
+pub const CGROUP_DECODER: Decoder<CgroupRecord> = Decoder {
+    decode: decode_cgroup,
+    time_of: cgroup_time,
+    per_second: u32::MAX,
+};
+
+
+/// The most cgroup records one drain reads: above the ring's capacity in records (64 KiB of 288-byte entries), so a drain that reaches it was overtaken by the writers.
+pub const MAX_CGROUP_DRAIN_PER_POLL: usize = 256;
 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -362,6 +373,7 @@ pub fn unknown_line(
 pub enum ProbeDrained {
     Exec(Drained<ExecRecord>),
     File(Drained<FileRecord>),
+    Cgroup(Drained<CgroupRecord>),
 }
 
 

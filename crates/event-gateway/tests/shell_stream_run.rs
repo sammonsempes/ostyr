@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-
 mod common;
 #[path = "../../siem-ingest/tests/nats_stub/mod.rs"]
 mod nats_stub;
@@ -13,9 +12,9 @@ use agent_channel::client::subscribe;
 use agent_channel::error::ChannelError;
 use agent_channel::model::ClientTlsPaths;
 use agent_channel::server_app::ServerFile;
-use agent_channel::shell_client::{attach_shell, detached_resize};
+use agent_channel::shell_client::attach_shell;
 use agent_channel::tls::client_config;
-use agent_channel::types::{ShellReader, ShellWriter};
+use agent_channel::types::ShellReader;
 use agent_command::model::{Action, Command, Envelope, KeyClass, NONCE_LENGTH};
 use common::types::TestResult;
 use event_gateway::model::GatewayFile;
@@ -31,7 +30,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::io::{duplex, AsyncReadExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -81,7 +79,7 @@ const SUBJECT_OUT: &str = "shell.out.lab.agent-1.s1";
 const CHANNEL_DEPTH: usize = 8;
 
 
-const PIPE_BYTES: usize = 4096;
+const PIPE_FRAMES: usize = 4;
 
 
 const LIFETIME: u64 = 60;
@@ -234,12 +232,8 @@ async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_a
     let unused: ShellReader = Box::pin(stream::unfold(unused_receiver, |mut inbox| async move {
         inbox.recv().await.map(|item| (item, inbox))
     }));
-    let (unused_writer, _unused_reader) = duplex(PIPE_BYTES);
-    let refused = timeout(
-        HANG_GUARD,
-        attach_shell(channel.clone(), "s1", unused, Box::new(unused_writer), detached_resize()),
-    )
-    .await?;
+    let (unused_sink, _unused_frames) = mpsc::channel::<Vec<u8>>(1);
+    let refused = timeout(HANG_GUARD, attach_shell(channel.clone(), "s1", unused, unused_sink)).await?;
     assert!(matches!(refused, Err(ChannelError::Status(status)) if status.code() == Code::PermissionDenied));
     let mut orders = timeout(HANG_GUARD, subscribe(channel.clone())).await??;
     assert!(timeout(HANG_GUARD, orders.message()).await??.is_some());
@@ -247,9 +241,8 @@ async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_a
     let reader: ShellReader = Box::pin(stream::unfold(agent_receiver, |mut inbox| async move {
         inbox.recv().await.map(|item| (item, inbox))
     }));
-    let (writer_end, mut display) = duplex(PIPE_BYTES);
-    let writer: ShellWriter = Box::new(writer_end);
-    let attaching = tokio::spawn(attach_shell(channel, "s1", reader, writer, detached_resize()));
+    let (sink, mut display) = mpsc::channel::<Vec<u8>>(PIPE_FRAMES);
+    let attaching = tokio::spawn(attach_shell(channel, "s1", reader, sink));
     until(&stub, |state| {
         !state.published.is_empty() && state.subscribed.iter().any(|subject| subject == SUBJECT_IN)
     })
@@ -263,9 +256,8 @@ async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_a
     let mut sealed = vec![1];
     sealed.extend_from_slice(INPUT);
     assert_eq!(deliver_to_subscribers(&stub, SUBJECT_IN, None, &sealed)?, 1);
-    let mut received = vec![0; INPUT.len()];
-    timeout(HANG_GUARD, display.read_exact(&mut received)).await??;
-    assert_eq!(received, INPUT);
+    let received = timeout(HANG_GUARD, display.recv()).await?;
+    assert_eq!(received, Some(INPUT.to_vec()));
     let mut expected = vec![1];
     expected.extend_from_slice(OUTPUT);
     assert_eq!(lock(&stub.hub).published.get(1).map(|sent| sent.payload.clone()), Some(expected));

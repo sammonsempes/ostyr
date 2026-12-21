@@ -2,6 +2,8 @@ use crate::common::{base, names, rights};
 use crate::types::TestResult;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use core_auth::random::os_random;
+use data_encoding::BASE64URL_NOPAD;
+use forward_auth::codes::{digest_text, start_cookie_text};
 use forward_auth::key::session_keys;
 use forward_auth::session::{mint_cookie, seal_payload, COOKIE_NAME};
 use forward_auth::types::{
@@ -122,6 +124,7 @@ fn decide_over(rights_text: &Rights, key_set: &SessionKeys, headers: &HeaderMap)
         session: &settings(),
         login: LOGIN,
         clock: &|| NOW,
+        random: fixed_random,
     };
     verdict(&context, headers)
 }
@@ -137,7 +140,27 @@ fn forbidden(word: &'static str) -> Verdict {
 }
 
 
-fn login_for(uri: &str) -> String {
+pub const FILL: u8 = 9;
+
+
+pub const START_BYTES: usize = 32;
+
+
+pub const OTHER_FILL: u8 = 4;
+
+
+pub fn fixed_random(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    bytes.fill(FILL);
+    Ok(())
+}
+
+
+pub fn start_text() -> String {
+    BASE64URL_NOPAD.encode(&[FILL; START_BYTES])
+}
+
+
+fn login_text(uri: &str) -> String {
     login_location(
         LOGIN,
         &Target {
@@ -145,7 +168,16 @@ fn login_for(uri: &str) -> String {
             path: uri.to_owned(),
             uri: uri.to_owned(),
         },
+        &digest_text(&start_text()),
     )
+}
+
+
+fn login_for(uri: &str) -> Verdict {
+    Verdict::Login {
+        location: login_text(uri),
+        cookie: start_cookie_text(&start_text()),
+    }
 }
 
 
@@ -202,10 +234,10 @@ fn a_host_or_path_no_rule_covers_is_a_403_before_any_cookie_or_redirect() -> Tes
 
 #[test]
 fn no_or_a_bad_session_is_a_redirect_for_a_navigation_and_a_401_for_the_rest() -> TestResult {
-    assert_eq!(run(&request(&[])?)?, Verdict::Login(login_for("/")));
+    assert_eq!(run(&request(&[])?)?, login_for("/"));
     let mut head = request(&[])?;
     head.insert(FORWARDED_METHOD, HeaderValue::from_static("HEAD"));
-    assert_eq!(run(&head)?, Verdict::Login(login_for("/")));
+    assert_eq!(run(&head)?, login_for("/"));
     for method in ["POST", "get", "OPTIONS"] {
         let mut other = request(&[])?;
         other.insert(FORWARDED_METHOD, HeaderValue::from_str(method)?);
@@ -227,10 +259,13 @@ fn the_redirect_names_the_checked_host_and_the_raw_uri_percent_encoded() -> Test
     let mut headers = request(&[])?;
     headers.insert(FORWARDED_URI, HeaderValue::from_static("/docs/a?x=1&y=https://evil"));
     match run(&headers)? {
-        Verdict::Login(location) => {
+        Verdict::Login { location, .. } => {
             assert_eq!(
                 location,
-                format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fdocs%2Fa%3Fx%3D1%26y%3Dhttps%3A%2F%2Fevil")
+                format!(
+                    "{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fdocs%2Fa%3Fx%3D1%26y%3Dhttps%3A%2F%2Fevil&sb={}",
+                    digest_text(&start_text())
+                )
             );
             Ok(())
         }
@@ -257,7 +292,7 @@ fn every_cookie_failure_is_no_session_never_an_allow() -> TestResult {
     let expired = cookie_at("alice", &["staff"], WIKI, NOW - LIFETIME - 1)?;
     let other_host = cookie_at("alice", &["staff"], API, NOW)?;
     for text in [forged, expired, other_host, "garbage".to_owned(), String::new()] {
-        assert_eq!(run(&with_cookie(&text)?)?, Verdict::Login(login_for("/")), "{text}");
+        assert_eq!(run(&with_cookie(&text)?)?, login_for("/"), "{text}");
     }
     let two_fields = request(&[("cookie", "a=b"), ("cookie", &format!("{COOKIE_NAME}={good}"))])?;
     assert!(matches!(run(&two_fields)?, Verdict::Allow { .. }));
@@ -265,15 +300,15 @@ fn every_cookie_failure_is_no_session_never_an_allow() -> TestResult {
         ("cookie", &format!("{COOKIE_NAME}={good}")),
         ("cookie", &format!("x=1; {COOKIE_NAME}={good}")),
     ])?;
-    assert_eq!(run(&duplicate)?, Verdict::Login(login_for("/")));
+    assert_eq!(run(&duplicate)?, login_for("/"));
     let spaced = request(&[
         ("cookie", &format!("{COOKIE_NAME}={good}")),
         ("cookie", &format!("{COOKIE_NAME} ={good}")),
     ])?;
-    assert_eq!(run(&spaced)?, Verdict::Login(login_for("/")));
+    assert_eq!(run(&spaced)?, login_for("/"));
     let mut odd = request(&[])?;
     odd.append("cookie", HeaderValue::from_bytes(&[ODD_BYTE])?);
-    assert_eq!(run(&odd)?, Verdict::Login(login_for("/")));
+    assert_eq!(run(&odd)?, login_for("/"));
     Ok(())
 }
 
@@ -289,10 +324,7 @@ fn a_subject_with_a_line_break_never_reaches_a_header() -> TestResult {
         host: WIKI.to_owned(),
     };
     let sealed = seal_payload(&key_set.current, &payload, os_random)?;
-    assert_eq!(
-        decide_over(&rights(&base())?, &key_set, &with_cookie(&sealed)?),
-        Verdict::Login(login_for("/"))
-    );
+    assert_eq!(decide_over(&rights(&base())?, &key_set, &with_cookie(&sealed)?), login_for("/"));
     let claims = Claims {
         subject: "a b".to_owned(),
         groups: names(&["staff"]),
@@ -446,6 +478,98 @@ fn the_pure_helpers_pin_their_branches() -> TestResult {
     let rule_set = rights(&base())?;
     assert_eq!(granted_groups(&rule_set, "wiki", &claims), "staff");
     assert_eq!(granted_groups(&rule_set, "missing", &claims), "");
-    assert_eq!(login_for("/x?a=b"), format!("{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fx%3Fa%3Db"));
+    assert_eq!(
+        login_text("/x?a=b"),
+        format!(
+            "{LOGIN}?rd=https%3A%2F%2Fwiki%2Eexample%2Eorg%2Fx%3Fa%3Db&sb={}",
+            digest_text(&start_text())
+        )
+    );
+    Ok(())
+}
+
+
+fn failing_random(_bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    Err(getrandom::Error::UNSUPPORTED)
+}
+
+
+fn run_with(headers: &HeaderMap, random: fn(&mut [u8]) -> Result<(), getrandom::Error>) -> Result<Verdict, Box<dyn Error>> {
+    let rule_set = rights(&base())?;
+    let key_set = keys()?;
+    let context = Context {
+        rights: &rule_set,
+        keys: &key_set,
+        session: &settings(),
+        login: LOGIN,
+        clock: &|| NOW,
+        random,
+    };
+    Ok(verdict(&context, headers))
+}
+
+
+#[test]
+fn the_redirect_sets_the_start_cookie_and_names_its_digest() -> TestResult {
+    let answer = run(&request(&[])?)?;
+    assert_eq!(answer, login_for("/"));
+    match answer {
+        Verdict::Login { location, cookie } => {
+            assert!(cookie.starts_with(&format!("__Host-ostyr-sso-start={}; ", start_text())));
+            assert!(cookie.ends_with("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600"));
+            assert!(location.ends_with(&format!("&sb={}", digest_text(&start_text()))));
+            Ok(())
+        }
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+
+#[test]
+fn a_start_cookie_the_request_holds_is_reused_and_a_bad_one_is_replaced() -> TestResult {
+    let held = BASE64URL_NOPAD.encode(&[OTHER_FILL; START_BYTES]);
+    let reused = run(&request(&[("cookie", &format!("__Host-ostyr-sso-start={held}"))])?)?;
+    let (location, cookie) = match reused {
+        Verdict::Login { location, cookie } => Ok((location, cookie)),
+        other => Err(format!("{other:?}")),
+    }?;
+    assert!(cookie.starts_with(&format!("__Host-ostyr-sso-start={held}; ")));
+    assert!(location.ends_with(&format!("&sb={}", digest_text(&held))));
+    for text in [
+        "__Host-ostyr-sso-start=short".to_owned(),
+        format!("__Host-ostyr-sso-start={held}; __Host-ostyr-sso-start={held}"),
+        format!("__Host-ostyr-sso-start={held}; __Host-ostyr-sso-start ={held}"),
+        format!("__Host-ostyr-sso-start={held}{held}"),
+    ] {
+        assert_eq!(run(&request(&[("cookie", &text)])?)?, login_for("/"), "{text}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_random_source_is_a_503_never_a_redirect_without_the_cookie() -> TestResult {
+    assert_eq!(run_with(&request(&[])?, failing_random)?, Verdict::Unavailable);
+    let held = BASE64URL_NOPAD.encode(&[OTHER_FILL; START_BYTES]);
+    assert!(matches!(
+        run_with(&request(&[("cookie", &format!("__Host-ostyr-sso-start={held}"))])?, failing_random)?,
+        Verdict::Login { .. }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn only_the_redirect_sets_the_start_cookie() -> TestResult {
+    let good = cookie(&["staff"])?;
+    let mut post = request(&[])?;
+    post.insert(FORWARDED_METHOD, HeaderValue::from_static("POST"));
+    assert_eq!(run(&post)?, Verdict::Unauthorized(LOGIN.to_owned()));
+    assert!(matches!(run(&with_cookie(&good)?)?, Verdict::Allow { .. }));
+    assert_eq!(run(&with_cookie(&cookie(&["other"])?)?)?, forbidden("no_right"));
+    let mut unknown = request(&[])?;
+    unknown.insert(FORWARDED_HOST, HeaderValue::from_static("evil.example.org"));
+    assert!(matches!(run(&unknown)?, Verdict::Forbidden(_)));
+    assert_eq!(run_with(&post, failing_random)?, Verdict::Unauthorized(LOGIN.to_owned()));
     Ok(())
 }

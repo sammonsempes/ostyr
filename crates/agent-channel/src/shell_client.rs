@@ -1,13 +1,13 @@
 use crate::client::{status_error, within_deadline};
 use crate::error::ChannelError;
 use crate::model::{
-    ResizeHook, ServerFrame, ShellClientEnd, WireScan, MAX_SHELL_FRAME_BYTES, MAX_SHELL_MESSAGE_BYTES, MAX_TERMINAL_CELLS, SHELL_DEAD_SECONDS,
-    SHELL_KEEPALIVE_SECONDS, SHELL_PATH, SHELL_REFUSED_TEXT, SHELL_WRITE_SECONDS,
+    ResizeHook, ServerFrame, ShellClientEnd, WireScan, MAX_SHELL_FRAME_BYTES, MAX_SHELL_MESSAGE_BYTES, SHELL_DEAD_SECONDS, SHELL_KEEPALIVE_SECONDS,
+    SHELL_PATH, SHELL_REFUSED_TEXT, SHELL_WRITE_SECONDS,
 };
 use crate::proto::shell_frame::Frame;
 use crate::proto::{ShellClose, ShellCloseReason, ShellFrame, ShellKeepalive, ShellOpen};
 use crate::shell_wire::{new_wire_lengths, pop_wire_length, scan_chunk};
-use crate::types::{ShellInbound, ShellReader, ShellWriter, WireLengths};
+use crate::types::{ShellFrameSink, ShellInbound, ShellReader, WireLengths};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use http::uri::PathAndQuery;
 use http_body_util::BodyExt;
@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::Elapsed;
@@ -82,24 +81,13 @@ pub fn outbound_frames(session_id: &str, reader: ShellReader) -> impl Stream<Ite
 }
 
 
-/// The frames a server may send: data of 1 to `MAX_SHELL_FRAME_BYTES`, a size of 1 to `MAX_TERMINAL_CELLS` cells each way, a close with a known reason.
+/// The frames a server may send: one sealed frame as data of 1 to `MAX_SHELL_FRAME_BYTES`, a close with a known reason; a plaintext resize is refused.
 pub fn server_frame(frame: ShellFrame) -> Option<ServerFrame> {
     match frame.frame {
         Some(Frame::Data(bytes)) if (1..=MAX_SHELL_FRAME_BYTES).contains(&bytes.len()) => Some(ServerFrame::Data(bytes)),
-        Some(Frame::Resize(size)) => cells_of(size.cols, size.rows).map(|(cols, rows)| ServerFrame::Resize { cols, rows }),
         Some(Frame::Close(close)) if is_known_reason(close.reason) => Some(ServerFrame::Close),
         _ => None,
     }
-}
-
-
-/// A terminal size of 1 to `MAX_TERMINAL_CELLS` cells each way, as the `u16` pair a PTY takes.
-pub fn cells_of(cols: u32, rows: u32) -> Option<(u16, u16)> {
-    let cells = 1..=MAX_TERMINAL_CELLS;
-    u16::try_from(cols)
-        .ok()
-        .zip(u16::try_from(rows).ok())
-        .filter(|(width, height)| cells.contains(&u32::from(*width)) && cells.contains(&u32::from(*height)))
 }
 
 
@@ -147,20 +135,16 @@ pub fn scan_response(response: http::Response<tonic::body::Body>, lengths: WireL
 }
 
 
-/// Writes the bytes within `SHELL_WRITE_SECONDS`.
-pub async fn write_bounded(writer: &mut ShellWriter, bytes: &[u8]) -> Result<(), ShellClientEnd> {
-    let written = timeout(Duration::from_secs(SHELL_WRITE_SECONDS), async {
-        writer.write_all(bytes).await?;
-        writer.flush().await
-    })
-    .await;
-    match written {
+/// Hands one whole frame to the session within `SHELL_WRITE_SECONDS`; a session that does not read applies backpressure and then ends.
+pub async fn deliver_bounded(sink: &ShellFrameSink, bytes: Vec<u8>) -> Result<(), ShellClientEnd> {
+    let delivered = timeout(Duration::from_secs(SHELL_WRITE_SECONDS), sink.send(bytes)).await;
+    match delivered {
         Err(_elapsed) => {
-            tracing::warn!(seconds = SHELL_WRITE_SECONDS, "shell writer did not take the input, closed");
+            tracing::warn!(seconds = SHELL_WRITE_SECONDS, "shell session did not take the frame, closed");
             Err(ShellClientEnd::WriteTimeout)
         }
-        Ok(Err(error)) => {
-            tracing::warn!(kind = ?error.kind(), "shell writer failed, closed");
+        Ok(Err(_closed)) => {
+            tracing::warn!("shell session gone, closed");
             Err(ShellClientEnd::WriteFailed)
         }
         Ok(Ok(())) => Ok(()),
@@ -177,45 +161,37 @@ pub fn transport_end(status: &Status) -> ShellClientEnd {
 }
 
 
-/// Applies one server frame: data to the writer, a size noted, a close ends; a decoded frame shorter than its wire length carried unknown fields.
-pub async fn apply_frame(writer: &mut ShellWriter, resize: &ResizeHook, frame: ShellFrame, wire: usize) -> Result<(), ShellClientEnd> {
+/// Applies one server frame: a sealed frame goes whole to the session, a close ends; a decoded frame shorter than its wire length carried unknown fields.
+pub async fn apply_frame(sink: &ShellFrameSink, frame: ShellFrame, wire: usize) -> Result<(), ShellClientEnd> {
     let exact = frame.encoded_len() == wire;
     let accepted = server_frame(frame).filter(|_| exact).ok_or_else(|| {
         tracing::warn!("shell frame from the server malformed, closed");
         ShellClientEnd::Malformed
     })?;
     match accepted {
-        ServerFrame::Data(bytes) => write_bounded(writer, &bytes).await,
-        ServerFrame::Resize { cols, rows } => {
-            forward_resize(resize, cols, rows);
-            Ok(())
-        }
+        ServerFrame::Data(bytes) => deliver_bounded(sink, bytes).await,
         ServerFrame::Close => Err(ShellClientEnd::ServerClosed),
     }
 }
 
 
-pub async fn step(
-    writer: &mut ShellWriter,
-    resize: &ResizeHook,
-    item: Result<Result<(ShellFrame, usize), Status>, Elapsed>,
-) -> Result<(), ShellClientEnd> {
+pub async fn step(sink: &ShellFrameSink, item: Result<Result<(ShellFrame, usize), Status>, Elapsed>) -> Result<(), ShellClientEnd> {
     match item {
         Err(_elapsed) => {
             tracing::warn!(seconds = SHELL_DEAD_SECONDS, "shell stream silent, closed");
             Err(ShellClientEnd::Dead)
         }
         Ok(Err(status)) => Err(transport_end(&status)),
-        Ok(Ok((frame, wire))) => apply_frame(writer, resize, frame, wire).await,
+        Ok(Ok((frame, wire))) => apply_frame(sink, frame, wire).await,
     }
 }
 
 
 /// Reads the server frames, each wait under `SHELL_DEAD_SECONDS`, until the first end.
-pub async fn pump(inbound: ShellInbound, writer: &mut ShellWriter, resize: &ResizeHook) -> ShellClientEnd {
+pub async fn pump(inbound: ShellInbound, sink: &ShellFrameSink) -> ShellClientEnd {
     let ended = tokio_stream::StreamExt::timeout(inbound, Duration::from_secs(SHELL_DEAD_SECONDS))
         .map(Ok)
-        .try_fold(writer, |output, item| async move { step(output, resize, item).await.map(|()| output) })
+        .try_fold(sink, |output, item| async move { step(output, item).await.map(|()| output) })
         .await;
     ended.err().unwrap_or(ShellClientEnd::StreamEnded)
 }
@@ -227,14 +203,8 @@ pub fn refusal(status: Status) -> ChannelError {
 }
 
 
-/// Attaches the shell of an `OpenShell` the agent verified and accepted: `Open` goes first, never on a server frame; ends at the first end of the session.
-pub async fn attach_shell(
-    channel: Channel,
-    session_id: &str,
-    reader: ShellReader,
-    mut writer: ShellWriter,
-    resize: ResizeHook,
-) -> Result<ShellClientEnd, ChannelError> {
+/// Attaches the shell of an `OpenShell` the agent verified and accepted: `Open` goes first, never on a server frame; `reader` yields one sealed frame per item and `sink` receives each server frame whole.
+pub async fn attach_shell(channel: Channel, session_id: &str, reader: ShellReader, sink: ShellFrameSink) -> Result<ShellClientEnd, ChannelError> {
     let lengths = new_wire_lengths();
     let announced = lengths.clone();
     let scanned = channel.map_response(move |response| scan_response(response, announced.clone()));
@@ -251,5 +221,5 @@ pub async fn attach_shell(
     })
     .await?;
     let inbound = opened.into_inner().map_ok(move |frame| (frame, pop_wire_length(&lengths)));
-    Ok(pump(Box::pin(inbound), &mut writer, &resize).await)
+    Ok(pump(Box::pin(inbound), &sink).await)
 }

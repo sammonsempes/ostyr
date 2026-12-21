@@ -1,0 +1,98 @@
+use crate::policy::ValidatedPolicy;
+use crate::recording::{Header, RecordingWriter};
+use crate::session::{CloseReason, SessionState};
+use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, ResizeSink, SessionAudit, TerminalSink};
+use thiserror::Error;
+
+
+/// Close attempts of the register row before the session is logged and audited as closed without its row.
+pub const MAX_CLOSE_ATTEMPTS: u32 = 3;
+
+
+pub const MIN_TERMINAL_SIDE: u32 = 1;
+
+
+pub const MAX_TERMINAL_SIDE: u32 = 1_000;
+
+
+/// Events one bridge handles at most: a hard cap on the loop, whatever the peers do.
+pub const MAX_BRIDGE_EVENTS: u64 = 1_000_000_000;
+
+
+pub const STALE_SWEEP_SECONDS: u64 = 300;
+
+
+pub const AUDIT_CLOSE_UNRECORDED: &str = "shell.close_unrecorded";
+
+
+pub const NOTE_OVERSIZED: &str = "oversized";
+
+
+/// What the platform's select over the two peers hands the bridge; a wait that hit its deadline is `Tick`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeEvent {
+    AgentData(Vec<u8>),
+    AgentEnded,
+    BrowserInput(Vec<u8>),
+    BrowserResize { cols: u32, rows: u32 },
+    BrowserClose,
+    BrowserDead,
+    ChannelDead,
+    Tick,
+}
+
+
+#[derive(Debug, Error)]
+#[error("peer unavailable")]
+pub struct PeerGone;
+
+
+/// Everything the bridge touches outside itself, injected: one instantiation for production and tests.
+pub struct Ends<'run> {
+    pub next_event: &'run mut EventSource<'run>,
+    pub now: &'run mut Clock<'run>,
+    pub to_agent: &'run mut TerminalSink<'run>,
+    pub to_browser: &'run mut BrowserSink<'run>,
+    pub resize: &'run mut ResizeSink<'run>,
+    pub close_row: &'run mut CloseRow<'run>,
+    pub close_bare: &'run mut CloseBare<'run>,
+    pub audit: &'run mut SessionAudit<'run>,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowClose {
+    Closed { attempts: u32 },
+    Unrecorded,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeOutcome {
+    pub reason: CloseReason,
+    pub trailer_reason: String,
+    pub final_hash: Option<ChainHash>,
+    pub frames: u64,
+    pub bytes: u64,
+    pub row: RowClose,
+    pub resizes_refused: u32,
+}
+
+
+pub struct Live<'run, 'sink> {
+    pub policy: &'run ValidatedPolicy,
+    pub header: Header,
+    pub writer: RecordingWriter<'sink>,
+    pub ends: Ends<'run>,
+    pub state: SessionState,
+    pub note: Option<&'static str>,
+    pub resizes_refused: u32,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleSweep {
+    pub closed: u32,
+    pub already_closed: u32,
+    pub failed: u32,
+}

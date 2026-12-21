@@ -411,6 +411,9 @@ async fn the_fim_line_of_the_running_agent_names_its_host() -> TestResult {
 }
 
 
+const FIXTURE_PACKAGE: &str = "tzdata";
+
+
 const APT_LISTING: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/apt-security.txt");
 
 
@@ -449,6 +452,7 @@ async fn the_update_event_of_the_running_agent_names_its_host_through_the_inject
     let updates: Vec<&String> = spooled.iter().filter(|line| line.contains("\"dataset\":\"ostyr.updates\"")).collect();
     assert!(!updates.is_empty());
     assert!(updates.iter().all(|line| line.contains(&hosted)));
+    assert!(updates.iter().any(|line| line.contains(FIXTURE_PACKAGE)));
     Ok(())
 }
 

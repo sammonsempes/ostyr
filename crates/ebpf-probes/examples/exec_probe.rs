@@ -1,6 +1,6 @@
 use ebpf_probes::drain::MAX_DRAIN_PER_POLL;
-use ebpf_probes::loader::{load_exec_probe, poll_exec, ProbeDrained};
-use ebpf_probes::object::EXEC_OBJECT_PATH;
+use ebpf_probes::loader::{attach_probes, poll_exec, prepare_exec_probe_from_bytes, ProbeDrained};
+use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
@@ -18,7 +18,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
     let path = arguments.next().unwrap_or_else(|| EXEC_OBJECT_PATH.to_string());
     let polls = arguments.next().map_or(Ok(DEFAULT_POLLS), |text| text.parse())?;
-    let mut probe = load_exec_probe(Path::new(&path))?;
+    let bytes = read_object(Path::new(&path))?;
+    let mut probe = prepare_exec_probe_from_bytes(&bytes, 0)?;
+    attach_probes(&mut probe)?;
     let stop = AtomicBool::new(false);
     let mut stdout = std::io::stdout();
     writeln!(stdout, "loaded {path}, {polls} polls")?;
@@ -31,8 +33,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .take(SHOWN_RECORDS)
                     .map(|record| {
                         format!(
-                            " [pid={} ppid={} uid={} comm={} filename_status={:?} filename_length={} filename={}]",
-                            record.pid, record.ppid, record.uid, record.comm, record.filename_status, record.filename_length, record.filename
+                            " [pid={} ppid={} uid={} comm={} filename_status={:?} filename_length={} filename={} cgroup_id={}]",
+                            record.pid,
+                            record.ppid,
+                            record.uid,
+                            record.comm,
+                            record.filename_status,
+                            record.filename_length,
+                            record.filename,
+                            record.cgroup_id
                         )
                     })
                     .collect();
@@ -41,6 +50,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             ProbeDrained::File(_) => (),
+            ProbeDrained::Cgroup(drained) => {
+                drained.records.iter().take(SHOWN_RECORDS).for_each(|record| {
+                    if let Err(error) = writeln!(
+                        std::io::stdout(),
+                        "cgroup id={} level={} status={:?} length={} path={} report={:?}",
+                        record.id,
+                        record.level,
+                        record.path_status,
+                        record.path_length,
+                        record.path,
+                        drained.report
+                    ) {
+                        tracing::warn!("stdout closed: {error}");
+                    }
+                });
+            }
         });
     });
     writeln!(stdout, "polled {done} times")?;

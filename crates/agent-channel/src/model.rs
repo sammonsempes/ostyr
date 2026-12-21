@@ -1045,11 +1045,10 @@ pub enum ShellClientEnd {
 }
 
 
-/// A validated frame from the server: terminal input, a terminal size or the end.
+/// A validated frame from the server: one sealed frame or the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerFrame {
     Data(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
     Close,
 }
 
@@ -1185,6 +1184,14 @@ pub const SHELL_CLAIM_CLIENT_REFUSED_TEXT: &str = "the shell claim was refused";
 pub struct ShellOrder<'order> {
     pub key_id: &'order str,
     pub session_id: &'order str,
+}
+
+
+/// A claimed shell session: the secret, and the tenant and agent id of the one certificate read that built the claim (they feed the frame key derivation).
+pub struct ClaimedShell {
+    pub secret: agent_command::shell_claim::ShellSecret,
+    pub tenant: String,
+    pub agent_id: String,
 }
 
 

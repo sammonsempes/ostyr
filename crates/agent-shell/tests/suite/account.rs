@@ -225,6 +225,7 @@ fn the_composer_pins_the_store_owner_to_root() -> TestResult {
     let hooks = SharedHooks {
         clock: &*fakes.clock,
         dial: &*fakes.dial,
+        claim: &*fakes.claim,
         attach: &*fakes.attach,
         enabled: &|| true,
     };

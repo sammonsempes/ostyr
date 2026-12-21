@@ -1,7 +1,9 @@
 //! The verify decision on the forwarded headers and the session cookie: pure, no I/O, one snapshot in.
 
+use crate::codes::{digest_text, new_start_value, start_cookie_text, START_COOKIE};
 use crate::decide::{decide, reason_word};
 use crate::limits::{HTTPS_PORT_SUFFIX, MAX_HOST_HEADER_BYTES, MAX_URI_HEADER_BYTES};
+use crate::login_state::encoded_cookie;
 use crate::session::{cookie_from_fields, valid_subject, verify_cookie};
 use crate::session_error::SessionError;
 use crate::types::{Claims, Context, Decision, Reason, Rights, Target, Verdict};
@@ -92,10 +94,10 @@ pub fn denied_reason(decision: &Decision) -> Reason {
 }
 
 
-/// The login address with `rd` naming the checked host and the raw URI, percent-encoded.
-pub fn login_location(login: &str, target: &Target) -> String {
+/// The login address with `rd` naming the checked host and the raw URI, percent-encoded, and `sb` the digest of the start cookie.
+pub fn login_location(login: &str, target: &Target, binding: &str) -> String {
     let back = format!("https://{}{}", target.host, target.uri);
-    format!("{login}?rd={}", utf8_percent_encode(&back, NON_ALPHANUMERIC))
+    format!("{login}?rd={}&sb={binding}", utf8_percent_encode(&back, NON_ALPHANUMERIC))
 }
 
 
@@ -146,10 +148,21 @@ pub fn granted(context: &Context<'_>, target: &Target, claims: &Claims) -> Verdi
 }
 
 
-/// No usable session: a redirect for a navigation, a 401 for anything else.
+/// The start cookie the request already holds, else a fresh one: none if the random source fails.
+pub fn start_value(context: &Context<'_>, headers: &HeaderMap) -> Option<String> {
+    encoded_cookie(headers, START_COOKIE)
+        .map(str::to_owned)
+        .or_else(|| new_start_value(context.random))
+}
+
+
+/// No usable session: a redirect with the start cookie for a navigation, a 401 for anything else.
 pub fn unauthenticated(context: &Context<'_>, headers: &HeaderMap, target: &Target) -> Verdict {
     if navigates(headers) {
-        Verdict::Login(login_location(context.login, target))
+        start_value(context, headers).map_or(Verdict::Unavailable, |value| Verdict::Login {
+            location: login_location(context.login, target, &digest_text(&value)),
+            cookie: start_cookie_text(&value),
+        })
     } else {
         Verdict::Unauthorized(context.login.to_owned())
     }

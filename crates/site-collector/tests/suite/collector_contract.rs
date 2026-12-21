@@ -138,8 +138,14 @@ fn the_worst_syslog_line_passes() -> TestResult {
         message: "\"".repeat(MESSAGE_CHARACTERS),
         structured_data: Vec::new(),
     };
-    accepted(CollectorKind::Syslog, &build_event(SEQUENCE, EPOCH, &record, Some(PEER_V6), now()?))?;
-    accepted(CollectorKind::Syslog, &build_event(SEQUENCE, EPOCH, &record, Some(PEER_MAPPED), now()?))
+    accepted(
+        CollectorKind::Syslog,
+        &build_event(SEQUENCE, EPOCH, &record, (Some(PEER_V6), None), now()?),
+    )?;
+    accepted(
+        CollectorKind::Syslog,
+        &build_event(SEQUENCE, EPOCH, &record, (Some(PEER_MAPPED), None), now()?),
+    )
 }
 
 
@@ -155,7 +161,7 @@ fn every_facility_and_the_unknown_one_pass_or_are_refused_as_the_producer_names_
                 message: "m".to_owned(),
                 structured_data: Vec::new(),
             };
-            let line = to_json(&build_event(1, EPOCH, &record, Some(PEER), now()?))?;
+            let line = to_json(&build_event(1, EPOCH, &record, (Some(PEER), None), now()?))?;
             Ok(check_collector_line(CollectorKind::Syslog, line.as_bytes()).is_ok())
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
@@ -211,7 +217,7 @@ fn a_line_of_one_kind_is_refused_by_another() -> TestResult {
         message: "m".to_owned(),
         structured_data: Vec::new(),
     };
-    let line = to_json(&build_event(1, EPOCH, &record, Some(PEER), now()?))?;
+    let line = to_json(&build_event(1, EPOCH, &record, (Some(PEER), None), now()?))?;
     assert_eq!(
         check_collector_line(CollectorKind::Netflow, line.as_bytes()).err(),
         Some(CollectorLineError::DatasetNotAllowed)

@@ -149,3 +149,32 @@ pub type RandomFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
 /// SHA-256 of a ticket's 32 random bytes: the only form of a ticket the table keeps.
 pub type TicketDigest = [u8; HASH_LEN];
+
+
+pub type EventSource<'run> = dyn FnMut() -> crate::bridge_model::BridgeEvent + 'run;
+
+
+pub type Clock<'run> = dyn FnMut() -> Seconds + 'run;
+
+
+/// Bytes to the agent's shell.
+pub type TerminalSink<'run> = dyn FnMut(&[u8]) -> Result<(), crate::bridge_model::PeerGone> + 'run;
+
+
+/// Bytes to the browser's terminal.
+pub type BrowserSink<'run> = dyn FnMut(&[u8]) -> Result<(), crate::bridge_model::PeerGone> + 'run;
+
+
+pub type ResizeSink<'run> = dyn FnMut(u32, u32) -> Result<(), crate::bridge_model::PeerGone> + 'run;
+
+
+/// Closes the register row with the recording's identity.
+pub type CloseRow<'run> = dyn FnMut(&crate::store_model::CloseRecord) -> Result<(), StoreError> + 'run;
+
+
+/// Closes the register row with no recording: `(reason, closed_at)`.
+pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds) -> Result<(), StoreError> + 'run;
+
+
+/// Audits one named event of a session: `(action, session id)`.
+pub type SessionAudit<'run> = dyn FnMut(&str, &str) + 'run;
