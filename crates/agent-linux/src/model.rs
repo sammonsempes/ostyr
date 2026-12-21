@@ -566,6 +566,7 @@ pub struct SuricataEnv {
     pub lock: SpoolLock,
     pub line_limit: usize,
     pub spawn: SpawnFn,
+    pub host: Option<String>,
 }
 
 

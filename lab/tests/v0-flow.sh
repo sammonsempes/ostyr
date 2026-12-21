@@ -33,6 +33,14 @@ readonly DOWNLOAD_ROWS=(waf-go waf-crowdsec-deb)
 readonly HOST_DOWNLOADS="$REPO_DIR/target/v0-flow-downloads"
 readonly SERVER_DOWNLOADS=/srv/ostyr/target/deploy-compose/downloads
 readonly CLIENT_DIR=/home/ubuntu/v0
+readonly AGENT_HOST_NAME=client
+readonly IDS_PORT=8088
+readonly IDS_PROBE_URI=/ostyr-r01g-probe
+readonly IDS_BENIGN_URI=/benign-r01g
+readonly IDS_ALERT_TITLE='Suricata intrusion detection alert seen'
+readonly IDS_RULES_FILE=/var/lib/suricata/rules/suricata.rules
+readonly IDS_RULE='alert http any any -> any any (msg:"ET LAB Ostyr R01G probe"; flow:established,to_server; http.uri; content:"/ostyr-r01g-probe"; sid:9001601; rev:1;)'
+readonly IDS_SERVER_SECONDS=900
 readonly EVENT_MARKER="${V0_EVENT_MARKER:-whoami}"
 readonly COMPOSE_DIR=/srv/ostyr/deploy/compose
 readonly REFUSED_LINE='revoked agent certificate refused serial='
@@ -349,6 +357,66 @@ revoked_attack() {
     server "printf 'revoked_serials: []\n' | sudo tee $COMPOSE_DIR/config/revoked.yaml >/dev/null"
 }
 
+ids_interface() {
+    client "ip -o route get $server_ip" | sed -n 's/.* dev \([a-z0-9._-]*\) .*/\1/p' | head -n 1
+}
+
+ids_setup() {
+    local interface
+    interface="$(ids_interface)"
+    expect "the client interface towards the server is named" test -n "$interface"
+    client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq suricata ethtool >/dev/null"
+    client "sudo ethtool -K $interface rx off tx off gro off lro off gso off tso off >/dev/null"
+    client "sudo install -d -m 0755 /var/lib/suricata/rules"
+    printf '%s\n' "$IDS_RULE" | client_stdin "sudo tee $IDS_RULES_FILE >/dev/null"
+    client_stdin "cat >$CLIENT_DIR/suricata.sh" <"$REPO_DIR/deploy/agent-linux/suricata.sh"
+    client "sudo /bin/bash -p $CLIENT_DIR/suricata.sh --interface $interface"
+    expect "suricata is active" test "$(client 'systemctl is-active suricata')" = active
+    expect "the agent suricata section is on" client "sudo grep -q 'enabled: true' /etc/ostyr/linux.yaml"
+    sleep "$POLL_PAUSE_SECONDS"
+    ids_serve
+}
+
+ids_serve() {
+    server "nohup timeout $IDS_SERVER_SECONDS python3 -m http.server $IDS_PORT --bind $server_ip --directory /tmp </dev/null >/dev/null 2>&1 &"
+    sleep "$POLL_PAUSE_SECONDS"
+}
+
+ids_request() {
+    client "curl -sS --noproxy '*' -o /dev/null -w '%{http_code}\\n' http://$server_ip:$IDS_PORT$1 || true"
+}
+
+ids_rows() {
+    { web get /alerts | grep -o "$IDS_ALERT_TITLE" || true; } | wc -l
+}
+
+ids_alert() {
+    local before after
+    before="$(ids_rows)"
+    expect "no Suricata alert row exists before the probe" test "$before" = 0
+    ids_request "$IDS_BENIGN_URI"
+    sleep "$((POLL_PAUSE_SECONDS * 3))"
+    expect "a benign request raises no ids-alert row" test "$(ids_rows)" = 0
+    ids_request "$IDS_PROBE_URI"
+    poll "the web-ui /alerts lists the ids-alert row" page_has /alerts "$IDS_ALERT_TITLE"
+    page_rows /alerts "$IDS_ALERT_TITLE"
+    after="$(ids_rows)"
+    expect "exactly one row for the one rule name" test "$after" = 1
+}
+
+ids_host_rows() {
+    local query="SELECT count() FROM ostyr.events WHERE \"event.dataset\" = 'suricata.alert' AND \"host.name\" = '$AGENT_HOST_NAME'"
+    server "cd $COMPOSE_DIR && ip=\$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \$(sudo docker compose ps -q clickhouse) | cut -d' ' -f1) && sudo curl -sS --noproxy '*' --max-time 20 --cacert secrets/ca.crt --resolve clickhouse:8443:\$ip -u events:\$(sudo cat secrets/clickhouse_events_password) --data-binary \"$query\" https://clickhouse:8443/"
+}
+
+ids_host_found() {
+    [[ "$(ids_host_rows)" =~ ^[1-9][0-9]*$ ]]
+}
+
+ids_host() {
+    poll "a suricata.alert row in ClickHouse carries host.name $AGENT_HOST_NAME" ids_host_found
+}
+
 secret_scan() {
     local code
     code="${admin_link##*.}"
@@ -373,6 +441,9 @@ step "4 register the administrator passkey" passkey_enrol
 step "4 sign in" web_login
 step "4 read the three pages" read_pages
 step "4 triage the alert" triage_alert
+step "5 install suricata on the agent" ids_setup
+step "5 ids alert" ids_alert
+step "5 ids host name" ids_host
 step "attack: second tenant" second_tenant
 step "attack: revoked serial" revoked_attack
 step "attack: secrets in the transcript" secret_scan

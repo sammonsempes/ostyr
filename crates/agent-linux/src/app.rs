@@ -611,6 +611,7 @@ pub async fn run_linux_with(
         lock: Arc::clone(&paths.lock),
         line_limit: line_limit(&agent),
         spawn,
+        host: host.clone(),
     };
     let suricata_source = Box::pin(async {
         run_suricata(&suricata_settings, &shared, &suricata_env, max_polls, pause, &monotonic_seconds)

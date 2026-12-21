@@ -4,7 +4,7 @@ use crate::model::{SourceSettings, SuricataCounts, SuricataEnv, SuricataHeld, Su
 use crate::spool::append_within;
 use crate::types::{SharedSource, SharedSuricata};
 use agent_channel::types::{ClockFn, PauseFn};
-use core_export::ecs::to_json;
+use core_export::ecs::{to_json, EcsEvent, HostFields};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::suricata::parse_eve;
 use ndr::error::NdrError;
@@ -178,14 +178,30 @@ pub fn note_skipped(counts: &mut SuricataCounts, kind: &str) {
 }
 
 
+/// Sets `host.name` and `host.hostname` (agent-asserted) like the other sources; nothing when the host name is unknown.
+pub fn stamp_host(event: EcsEvent, host: Option<&str>) -> EcsEvent {
+    match host {
+        Some(name) => EcsEvent {
+            host: Some(HostFields {
+                name: Some(name.to_owned()),
+                hostname: Some(name.to_owned()),
+                ..HostFields::default()
+            }),
+            ..event
+        },
+        None => event,
+    }
+}
+
+
 /// Maps each line: an alert becomes one spool line, every other type is counted skipped, a line the mapper refuses is counted alone.
-pub fn classify(lines: &[String], line_limit: usize) -> Result<(Vec<String>, SuricataCounts), SourceError> {
+pub fn classify(lines: &[String], line_limit: usize, host: Option<&str>) -> Result<(Vec<String>, SuricataCounts), SourceError> {
     let mut kept = Vec::new();
     let mut counts = SuricataCounts::default();
     for line in lines {
         match parse_eve(line) {
             Ok(Outcome::Event(event)) if event.event.dataset.as_deref() == Some(ALERT_DATASET) => {
-                let json = to_json(&event)?;
+                let json = to_json(&stamp_host(*event, host))?;
                 if json.len() > line_limit {
                     counts.oversized += 1;
                 } else {
@@ -294,7 +310,7 @@ pub fn store_cursor(env: &SuricataEnv, names: &StateNames, follower: &Follower) 
 
 /// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again), else the cursor is stored.
 pub fn commit(env: &SuricataEnv, names: &StateNames, cap: u64, state: SuricataProgress, ticked: Ticked) -> Result<SuricataProgress, SourceError> {
-    let (chunk, found) = classify(&ticked.lines, env.line_limit)?;
+    let (chunk, found) = classify(&ticked.lines, env.line_limit, env.host.as_deref())?;
     let moved = position(&state.follower) != position(&ticked.follower);
     let written = chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?;
     if written {
