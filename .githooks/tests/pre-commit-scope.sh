@@ -14,6 +14,16 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 [[ " $* " != *" kernel-declared "* ]] || echo absent
 echo "cargo $*" >>"$STUB_LOG"
+if [ "${1:-}" = -vV ]; then echo "host: x86_64-unknown-linux-gnu"; fi
+if [ "${1:-}" = tree ]; then
+  if [[ "$PWD" == *lock-base* ]]; then
+    [ -z "${STUB_TREE_FAIL_BASE:-}" ] || exit 1
+    cat "${STUB_TREE_BASE:-$STUB_TREE}"
+  else
+    [ -z "${STUB_TREE_FAIL:-}" ] || exit 1
+    cat "$STUB_TREE"
+  fi
+fi
 if [ "${1:-}" = metadata ]; then
   if [[ "$PWD" == *lock-base* ]]; then
     [ -z "${STUB_BASE_FAIL:-}" ] || exit 1
@@ -123,7 +133,6 @@ check "root manifest" "scope full workspace (Cargo.toml changes the whole worksp
 expect_no_log "root manifest" ' -p '
 expect_log "root doc tests" '^cargo test --doc --offline$'
 expect_log "root gate" '^tool .*cov.json [^ ]* --deps-dir=[^ ]*$'
-check "member manifest" "scope full workspace (crates/leaf/Cargo.toml changes the whole workspace)" "" crates/leaf/Cargo.toml
 mkdir -p crates/leaf/tests
 echo '{}' >crates/leaf/tests/snap.json
 git add -A
@@ -196,4 +205,76 @@ check "lock base metadata unparsable" "scope full workspace (Cargo.lock: cargo m
 cp "$SCRATCH/new.json" "$STUB_METADATA_BASE"
 echo "not json" >"$STUB_METADATA"
 check "lock new metadata unparsable" "scope full workspace (Cargo.lock: cargo metadata failed or timed out on the new tree)" "" Cargo.lock
+cp "$SCRATCH/new.json" "$STUB_METADATA"
+cp "$SCRATCH/new.json" "$STUB_METADATA_BASE"
+export STUB_TREE="$SCRATCH/tree.txt"
+export STUB_TREE_BASE="$SCRATCH/tree-base.txt"
+printf 'base v0.0.0 (/x/base)\nuser v0.0.0 (/x/user) \noutside v1.0.0 default,std\n' >"$STUB_TREE_BASE"
+cp "$STUB_TREE_BASE" "$STUB_TREE"
+mkdir -p tools/custom_lint tools/coverage_gate crates/zz crates/ebpf-probes/ebpf
+check "manifest of a leaf" "scope 1 packages: leaf" "" crates/leaf/Cargo.toml
+expect_no_log "manifest of a leaf" '-p (base|user)'
+check "manifest of a leaf, lock fixed" "scope 1 packages: leaf" "" crates/leaf/Cargo.toml
+check "root manifest again" "scope full workspace (Cargo.toml changes the whole workspace)" "" Cargo.toml
+check "kernel manifest" "scope full workspace (crates/ebpf-probes/ebpf/Cargo.toml changes the whole workspace)" "" crates/ebpf-probes/ebpf/Cargo.toml
+check "custom_lint manifest" "scope full workspace (tools/custom_lint/Cargo.toml changes the whole workspace)" "" tools/custom_lint/Cargo.toml
+check "coverage_gate manifest" "scope full workspace (tools/coverage_gate/Cargo.toml changes the whole workspace)" "" tools/coverage_gate/Cargo.toml
+check "manifest of a non-member" "scope full workspace (crates/zz/Cargo.toml: not a workspace member)" "" crates/zz/Cargo.toml
+printf 'base v0.0.0 (/y/base)\nuser v0.0.0 (/y/user) (*)\noutside v1.0.0 default,std,extra\n' >"$STUB_TREE"
+check "manifest enabling a feature of a shared crate" "scope 3 packages: base leaf user" "" crates/leaf/Cargo.toml
+expect_log "feature guard clippy" '^cargo clippy --offline -p base -p leaf -p user --all-targets'
+cp "$STUB_TREE_BASE" "$STUB_TREE"
+printf '[package]\nname = "leaf"\n[workspace]\n' >crates/leaf/Cargo.toml
+check "manifest declaring a workspace" "scope full workspace (crates/leaf/Cargo.toml: declares its own workspace)" "" crates/leaf/Cargo.toml
+printf '[package]\nname = "leaf"\nworkspace = "../.."\n' >crates/leaf/Cargo.toml
+check "manifest pointing at another workspace" "scope full workspace (crates/leaf/Cargo.toml: declares its own workspace)" "" crates/leaf/Cargo.toml
+printf '[package]\nname = "leaf"\n[lints]\nworkspace = true\n' >crates/leaf/Cargo.toml
+check "manifest inheriting workspace lints" "scope 1 packages: leaf" "" crates/leaf/Cargo.toml
+STUB_TREE_FAIL_BASE=1 check "cargo tree failing on the base" "scope full workspace (crates/leaf/Cargo.toml: cargo tree failed on the base tree)" "" crates/leaf/Cargo.toml
+STUB_TREE_FAIL=1 check "cargo tree failing on the new tree" "scope full workspace (crates/leaf/Cargo.toml: cargo tree failed on the new tree)" "" crates/leaf/Cargo.toml
+: >"$STUB_TREE"
+check "cargo tree empty" "scope full workspace (crates/leaf/Cargo.toml: cargo tree failed on the new tree)" "" crates/leaf/Cargo.toml
+cp "$STUB_TREE_BASE" "$STUB_TREE"
+git rm -q crates/leaf/Cargo.toml
+check "deleted member manifest" "scope full workspace (crates/leaf/Cargo.toml: the manifest is deleted)" ""
+echo "[package]" >crates/leaf/Cargo.toml
+git add -A
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m restore
+
+cat >"$SCRATCH/ext.jq" <<J
+.packages += [
+  {"id": "mid 1.0.0", "name": "mid", "version": "1.0.0", "manifest_path": "/elsewhere/mid/Cargo.toml"},
+  {"id": "deep 1.0.0", "name": "deep", "version": "1.0.0", "manifest_path": "/elsewhere/deep/Cargo.toml"},
+  {"id": "custom_lint 0.0.0", "name": "custom_lint", "manifest_path": "$R/tools/custom_lint/Cargo.toml"},
+  {"id": "agent-channel 0.0.0", "name": "agent-channel", "manifest_path": "$R/crates/agent-channel/Cargo.toml"}
+]
+| .workspace_members += ["custom_lint 0.0.0", "agent-channel 0.0.0"]
+| .resolve.nodes |= map(if .id == "leaf 0.0.0" then .deps = [{"pkg": "mid 1.0.0"}] else . end)
+| .resolve.nodes += [{"id": "mid 1.0.0", "deps": [{"pkg": "deep 1.0.0"}]}, {"id": "deep 1.0.0", "deps": []}, {"id": "custom_lint 0.0.0", "deps": []}, {"id": "agent-channel 0.0.0", "deps": []}]
+J
+jq -f "$SCRATCH/ext.jq" "$SCRATCH/new.json" >"$STUB_METADATA"
+cp "$STUB_METADATA" "$STUB_METADATA_BASE"
+printf 'deep v1.0.0 a\n' >"$STUB_TREE_BASE"
+printf 'deep v1.0.0 a,b\n' >"$STUB_TREE"
+check "manifest of a user, changed crate reached through a registry crate" "scope 4 packages: leaf user custom_lint agent-channel" "" crates/user/Cargo.toml
+check "manifest readers are in scope" "custom_lint agent-channel" "" crates/user/Cargo.toml
+
+pin_offenders() {
+  local repo=$1 file dir name
+  git -C "$repo" grep -l -E 'args\(\["(metadata|tree)"' -- 'crates/*.rs' 'tools/*.rs' | while IFS= read -r file; do
+    dir=$(cut -d/ -f1-2 <<<"$file")
+    name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$repo/$dir/Cargo.toml" | head -1)
+    [ "$name" = coverage_gate ] || grep -qE "^MANIFEST_READERS=\(.*\b$name\b.*\)" "$repo/.githooks/pre-commit" || echo "$file ($name)"
+  done
+}
+OFFENDERS=$(pin_offenders "$HERE")
+if [ -n "$OFFENDERS" ]; then echo "FAIL: a test runs cargo metadata or tree outside MANIFEST_READERS: $OFFENDERS"; FAILS=$((FAILS + 1)); fi
+PINREPO="$SCRATCH/pinrepo"
+mkdir -p "$PINREPO/crates/zz/tests" "$PINREPO/.githooks"
+cp "${HOOK_UNDER_TEST:-$HERE/.githooks/pre-commit}" "$PINREPO/.githooks/pre-commit"
+printf '[package]\nname = "zz"\n' >"$PINREPO/crates/zz/Cargo.toml"
+printf 'fn t() { Command::new("cargo").args(["metadata"]); }\n' >"$PINREPO/crates/zz/tests/x.rs"
+git -C "$PINREPO" init -q
+git -C "$PINREPO" add -A
+if [ -z "$(pin_offenders "$PINREPO")" ]; then echo "FAIL: the MANIFEST_READERS pin accepted a scratch test outside the list"; FAILS=$((FAILS + 1)); fi
 exit "$FAILS"
