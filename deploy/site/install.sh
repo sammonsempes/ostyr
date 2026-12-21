@@ -8,6 +8,9 @@
 # The agent must be installed first (its spool is the contract). 0.0.0.0 is refused unless --any is given. A rerun with the same arguments changes nothing,
 # a rerun with other arguments is refused by name. The kind kea installs ostyr-site-kea as the single unit ostyr-site-kea.service (no network, no capability,
 # state and outbox only, no health timer) on the lease files of the local Kea (default /var/lib/kea/kea-leases4.csv), and refuses --listen, --source and --any.
+#        deploy/site/install.sh <stage dir> --kind opencanary --address <LAN IPv4> --config <file>
+# The kind opencanary installs ostyr-site-opencanary.service: the pinned OpenCanary image in an unprivileged, read-only, egress-free container that publishes the
+# services of the Git-held --config file on --address (README "OpenCanary network canary"). It installs no binary: the stage is still checked.
 # SITE_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -19,9 +22,10 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any] | --kind kea [--lease-file <path>]..."
+readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any] | --kind kea [--lease-file <path>]... | --kind opencanary --address <IPv4> --config <file>"
 readonly DEST="${SITE_INSTALL_ROOT:-}"
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
+readonly DOCKER="$DEST/usr/bin/docker"
 readonly WORK_PARENT=/run
 readonly MAX_ENTRY_BYTES=134217728
 readonly MAX_SOURCES=64
@@ -77,6 +81,193 @@ readonly SUMS_LINE='[0-9a-f]{64}  usr/local/bin/[A-Za-z0-9._-]+'
 readonly EXPECTED_SUMS="usr/local/bin/$HEALTH_BINARY
 usr/local/bin/$COLLECTOR_BINARY
 usr/local/bin/$KEA_BINARY"
+readonly OPENCANARY_INSTANCE=opencanary
+readonly OPENCANARY_ACCOUNT=ostyr-opencanary
+readonly OPENCANARY_UNIT=ostyr-site-opencanary.service
+readonly OPENCANARY_IMAGE=docker.io/thinkst/opencanary@sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960ddb7c73551e4
+readonly OPENCANARY_REPO_DIGEST=thinkst/opencanary@sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960ddb7c73551e4
+readonly DOCKER_PATH=/usr/bin/docker
+readonly IPTABLES_PATH=/usr/sbin/iptables
+readonly OPENCANARY_NETWORK=ostyr-canary
+readonly OPENCANARY_BRIDGE=ocbr0
+readonly OPENCANARY_SUBNET=172.29.250.0/24
+readonly OPENCANARY_SUBNET_PREFIX=172.29.250.
+readonly OPENCANARY_CONTAINER=ostyr-opencanary
+readonly OPENCANARY_PYTHON=/opencanary/.venv/bin/python
+readonly OPENCANARY_TWISTD=/opencanary/.venv/bin/twistd
+readonly OPENCANARY_DNS=192.0.2.1
+readonly OPENCANARY_MAX_CONFIG_BYTES=65536
+readonly OPENCANARY_MAX_PORT_LINES=10
+readonly OPENCANARY_PULL_TIMEOUT_SECONDS=600
+readonly OPENCANARY_VALIDATOR_USER=65534:65534
+readonly OPENCANARY_CONF=opencanary.conf
+readonly OPENCANARY_ADDRESS_FILE=opencanary.address
+readonly OPENCANARY_RECORD_FILE=opencanary.applied
+readonly OPENCANARY_PORT_LINE_RE='^port (tcp|udp) [1-9][0-9]{0,4}$'
+readonly OPENCANARY_NETWORK_CHECK='{{if and (eq .Driver "bridge") (eq (index .Options "com.docker.network.bridge.name") "ocbr0") (eq (index .Options "com.docker.network.bridge.enable_ip_masquerade") "false") (eq (index .IPAM.Config 0).Subnet "172.29.250.0/24") (not .EnableIPv6)}}{{else}}{{.Missing}}{{end}}'
+IFS= read -r -d '' OPENCANARY_VALIDATOR <<'PYTHON' || true
+import json
+import os
+import re
+import sys
+
+MAX_INPUT_BYTES = 65536
+MAX_TEXT = 128
+MAX_LIMIT = 100000
+MAX_CREDS = 16
+SKIN_ROOT = "/opencanary/opencanary/modules/data/http/skin"
+SKIN_RE = re.compile(r"[a-zA-Z0-9_]{1,32}")
+SSH_VERSION_RE = r"(SSH-(2.0|1.5|1.99|1.0)-([!-,\-./0-~]+(:?$|\s))(?:[ -~]*)){1,253}$"
+ORDER = ["ssh", "telnet", "http", "rdp", "vnc", "mysql", "mssql", "redis", "git", "snmp"]
+DEFAULT_PORT = {"ssh": 22, "telnet": 23, "http": 80, "rdp": 3389, "vnc": 5900, "mysql": 3306, "mssql": 1433, "redis": 6379, "git": 9418, "snmp": 161}
+EXTRA = {
+    "ssh": {"version": "ssh_version"},
+    "telnet": {"banner": "text", "log_tcp_connection": "bool", "honeycreds": "creds", "max_connections": "limit1", "timeout": "limit1"},
+    "http": {"banner": "text", "skin": "skin"},
+    "rdp": {"max_connections": "limit1", "idle_timeout": "limit1", "max_duration": "limit0"},
+    "vnc": {"max_connections": "limit1", "idle_timeout": "limit1", "max_duration": "limit0"},
+    "mysql": {"banner": "text", "log_connection_made": "bool"},
+    "mssql": {"version": "text"},
+    "redis": {"max_connections": "limit0", "timeout": "limit1"},
+    "git": {"max_connections": "limit1", "timeout": "limit1"},
+    "snmp": {},
+}
+LOGGER = {
+    "class": "PyLogger",
+    "kwargs": {
+        "formatters": {"plain": {"format": "%(message)s"}},
+        "handlers": {
+            "file": {
+                "class": "logging.handlers.RotatingFileHandler",
+                "filename": "/var/log/opencanary/opencanary.log",
+                "maxBytes": 10485760,
+                "backupCount": 3,
+                "formatter": "plain",
+            }
+        },
+    },
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def shown(text):
+    return "".join(c if " " <= c <= "~" and c != "\\" else "?" for c in str(text))[:64]
+
+
+def pairs(items):
+    keys = [key for key, _ in items]
+    if len(set(keys)) != len(keys):
+        raise Refused("duplicate key")
+    return dict(items)
+
+
+def refuse_constant(name):
+    raise Refused("constant " + shown(name))
+
+
+def check_text(key, value):
+    if type(value) is not str or len(value) > MAX_TEXT:
+        raise Refused(key + " is not a string of at most %d characters" % MAX_TEXT)
+    if any(not " " <= c <= "~" or c in "$\\" for c in value):
+        raise Refused(key + " holds a character outside printable ASCII, or a dollar sign or a backslash")
+
+
+def check_limit(key, value, low):
+    if type(value) is not int or value < low or value > MAX_LIMIT:
+        raise Refused("%s is not an integer from %d to %d" % (key, low, MAX_LIMIT))
+
+
+def check_creds(key, value):
+    if type(value) is not list or len(value) > MAX_CREDS:
+        raise Refused(key + " is not a list of at most %d objects" % MAX_CREDS)
+    for item in value:
+        if type(item) is not dict or sorted(item) != ["password", "username"]:
+            raise Refused(key + " holds an entry that is not exactly username and password")
+        check_text(key, item["username"])
+        check_text(key, item["password"])
+
+
+def check_field(key, kind, value):
+    if kind == "bool" and type(value) is not bool:
+        raise Refused(key + " is not a boolean")
+    if kind == "port" and (type(value) is not int or value < 1 or value > 65535):
+        raise Refused(key + " is not an integer port from 1 to 65535")
+    if kind in ("text", "ssh_version", "skin"):
+        check_text(key, value)
+    if kind == "ssh_version" and not re.match(SSH_VERSION_RE, value):
+        raise Refused(key + " is not an SSH version string")
+    if kind == "skin" and not (SKIN_RE.fullmatch(value) and os.path.isdir(os.path.join(SKIN_ROOT, value))):
+        raise Refused(key + " does not name a skin of the image")
+    if kind == "limit1":
+        check_limit(key, value, 1)
+    if kind == "limit0":
+        check_limit(key, value, 0)
+    if kind == "creds":
+        check_creds(key, value)
+
+
+def check_key(key, value):
+    service, _, field = key.partition(".")
+    if key == "device.node_id":
+        check_text(key, value)
+    elif service not in ORDER:
+        raise Refused("key " + shown(key) + " is not allowed")
+    elif field in ("enabled", "port"):
+        check_field(key, "bool" if field == "enabled" else "port", value)
+    elif field in EXTRA[service]:
+        check_field(key, EXTRA[service][field], value)
+    else:
+        raise Refused("key " + shown(key) + " is not valid for " + service)
+
+
+def merge(config):
+    for key, value in config.items():
+        check_key(key, value)
+    merged = dict(config)
+    merged.setdefault("device.node_id", "ostyr-canary")
+    ports = []
+    for service in ORDER:
+        merged.setdefault(service + ".enabled", False)
+        if merged[service + ".enabled"]:
+            port = merged.setdefault(service + ".port", DEFAULT_PORT[service])
+            ports.append((service, port))
+    if not ports:
+        raise Refused("no service is enabled")
+    numbers = [port for _, port in ports]
+    if len(set(numbers)) != len(numbers):
+        raise Refused("two enabled services share a port")
+    merged["logger"] = LOGGER
+    merged["ip.ignorelist"] = []
+    merged["logtype.ignorelist"] = []
+    return merged, ports
+
+
+def run():
+    raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise Refused("config is larger than %d bytes" % MAX_INPUT_BYTES)
+    config = json.loads(raw.decode("ascii"), object_pairs_hook=pairs, parse_constant=refuse_constant)
+    if type(config) is not dict:
+        raise Refused("config is not a JSON object")
+    merged, ports = merge(config)
+    lines = [json.dumps(merged, sort_keys=True, ensure_ascii=True, separators=(",", ":"))]
+    lines += ["port %s %d" % ("udp" if service == "snmp" else "tcp", port) for service, port in ports]
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+try:
+    run()
+except Refused as error:
+    sys.stderr.write("refused: %s\n" % error)
+    sys.exit(1)
+except Exception as error:
+    sys.stderr.write("refused: %s\n" % type(error).__name__)
+    sys.exit(1)
+PYTHON
+readonly OPENCANARY_VALIDATOR
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly IPV4_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'
 readonly LISTEN_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})$'
@@ -129,9 +320,11 @@ instance_of_kind() {
         netflow) INSTANCE=netflow ;;
         snmp_trap) INSTANCE=snmp-trap ;;
         kea) INSTANCE="$KEA_INSTANCE" ;;
-        *) fail "--kind is not syslog, netflow, snmp_trap or kea" ;;
+        opencanary) INSTANCE="$OPENCANARY_INSTANCE" ;;
+        *) fail "--kind is not syslog, netflow, snmp_trap, kea or opencanary" ;;
     esac
     ACCOUNT="$ACCOUNT_PREFIX$INSTANCE"
+    [ "$INSTANCE" != "$OPENCANARY_INSTANCE" ] || ACCOUNT="$OPENCANARY_ACCOUNT"
 }
 
 check_listen() {
@@ -524,6 +717,8 @@ check_destinations() {
     [ -d "$DEST$AGENT_STATE_DIR" ] && [ ! -L "$DEST$AGENT_STATE_DIR" ] || fail "$AGENT_STATE_DIR is missing: install the Linux agent first"
     if [ "$KIND" = kea ]; then
         refuse_planted_kea_units
+    elif [ "$KIND" = opencanary ]; then
+        refuse_planted_opencanary_units
     else
         refuse_planted_units
     fi
@@ -597,6 +792,252 @@ check_loaded_units() {
     check_property "$health" CapabilityBoundingSet ""
 }
 
+check_opencanary_address() {
+    local first_octet
+    check_ipv4 "$ADDRESS" "--address"
+    [ "$ADDRESS" != 0.0.0.0 ] || fail "--address is 0.0.0.0: give the LAN address of this host"
+    [ "$ADDRESS" != 255.255.255.255 ] || fail "--address is the broadcast address"
+    first_octet="${ADDRESS%%.*}"
+    [ "$first_octet" -lt "$MULTICAST_FIRST_OCTET_MIN" ] || [ "$first_octet" -gt "$MULTICAST_FIRST_OCTET_MAX" ] || fail "--address is a multicast address"
+    "$DEST/usr/bin/ip" -4 -o addr show | awk '{ sub(/\/.*/, "", $4); print $4 }' | grep -Fxq -- "$ADDRESS" ||
+        fail "--address $ADDRESS is not an address of this host (ip -4 -o addr)"
+}
+
+check_opencanary_arguments() {
+    [ -z "$LISTEN" ] || fail "--listen is refused for the kind opencanary: it publishes the services of --config on --address"
+    [ "${#SOURCES[@]}" -eq 0 ] || fail "--source is refused for the kind opencanary: OpenCanary admits every peer"
+    [ "$ANY" -eq 0 ] || fail "--any is refused for the kind opencanary: give --address"
+    [ "${#LEASE_FILES[@]}" -eq 0 ] || fail "--lease-file is for the kind kea only"
+    [ -n "$ADDRESS" ] || fail "--address is required for the kind opencanary"
+    [ -n "$CONFIG_ARG" ] || fail "--config is required for the kind opencanary"
+    check_opencanary_address
+    [ -f "$DOCKER" ] && [ ! -L "$DOCKER" ] && [ -x "$DOCKER" ] && [ "$(stat -c %u "$DOCKER")" -eq 0 ] && [ $((8#$(stat -c %a "$DOCKER") & 8#022)) -eq 0 ] ||
+        fail "$DOCKER_PATH is missing or not a root-owned executable file that only root can write: install Docker first"
+}
+
+refuse_planted_opencanary_units() {
+    local unit_directory
+    for unit_directory in "${OTHER_UNIT_DIRS[@]}" "$SYSTEM_UNIT_DIR"; do
+        ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT.d" || fail "$OPENCANARY_UNIT.d already exists in $unit_directory"
+        if [ "$unit_directory" = "$SYSTEM_UNIT_DIR" ]; then
+            ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT" || { [ -f "$DEST$unit_directory/$OPENCANARY_UNIT" ] && [ ! -L "$DEST$unit_directory/$OPENCANARY_UNIT" ]; } ||
+                fail "$OPENCANARY_UNIT in $unit_directory is not a regular file"
+        else
+            ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT" || fail "$OPENCANARY_UNIT already exists in $unit_directory"
+        fi
+    done
+}
+
+read_opencanary_config() {
+    local size
+    [ ! -L "$CONFIG_ARG" ] || fail "--config is a symbolic link"
+    [ -f "$CONFIG_ARG" ] || fail "--config is not a regular file"
+    dd if="$CONFIG_ARG" of="$WORK/candidate.json" bs=$((OPENCANARY_MAX_CONFIG_BYTES + 1)) count=1 iflag=nofollow,nonblock,fullblock status=none ||
+        fail "--config could not be read"
+    size="$(stat -c %s "$WORK/candidate.json")"
+    [ "$size" -gt 0 ] || fail "--config is empty"
+    [ "$size" -le "$OPENCANARY_MAX_CONFIG_BYTES" ] || fail "--config is larger than $OPENCANARY_MAX_CONFIG_BYTES bytes"
+    [ "$(tr -d '\n -~' <"$WORK/candidate.json" | wc -c)" -eq 0 ] || fail "--config holds a byte outside printable ASCII and LF (a tab included)"
+    ! grep -qF '$' "$WORK/candidate.json" || fail "--config holds a dollar sign: OpenCanary expands variables in its values"
+}
+
+check_opencanary_daemon() {
+    local info
+    info="$("$DOCKER" info --format '{{range .SecurityOptions}}{{println .}}{{end}}')" || fail "docker info failed: is the Docker daemon running"
+    case "$info" in
+        *rootless* | *userns*) fail "the Docker daemon runs rootless or with userns-remap: the egress rules of the canary cannot be proved there" ;;
+    esac
+    "$DEST$IPTABLES_PATH" -w 5 -S DOCKER-USER >/dev/null 2>&1 ||
+        fail "the chain DOCKER-USER does not exist: the Docker daemon runs with iptables off or the nftables backend, so the canary cannot be given no egress"
+}
+
+ensure_opencanary_image() {
+    local digests
+    if ! "$DOCKER" image inspect "$OPENCANARY_IMAGE" >/dev/null 2>&1; then
+        timeout "$OPENCANARY_PULL_TIMEOUT_SECONDS" "$DOCKER" pull "$OPENCANARY_IMAGE" >/dev/null || fail "docker pull of $OPENCANARY_IMAGE failed"
+    fi
+    digests="$("$DOCKER" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$OPENCANARY_IMAGE")" || fail "docker image inspect of the pinned image failed"
+    grep -Fxq -- "$OPENCANARY_REPO_DIGEST" <<<"$digests" || fail "the local image does not carry the pinned digest $OPENCANARY_REPO_DIGEST"
+}
+
+validate_opencanary_config() {
+    local first count
+    "$DOCKER" run --rm -i --pull never --network none --read-only --cap-drop ALL --user "$OPENCANARY_VALIDATOR_USER" --security-opt no-new-privileges \
+        --log-driver none --memory 64m --pids-limit 16 --entrypoint "$OPENCANARY_PYTHON" "$OPENCANARY_IMAGE" -I -c "$OPENCANARY_VALIDATOR" \
+        <"$WORK/candidate.json" 2>"$WORK/validator.err" | head -c $((OPENCANARY_MAX_CONFIG_BYTES + 1)) >"$WORK/validator.out" ||
+        fail "--config refused by the image validator: $(head -c 300 "$WORK/validator.err" | tr '\n' ' ' | tr -c ' -~' '?')"
+    [ "$(stat -c %s "$WORK/validator.out")" -le "$OPENCANARY_MAX_CONFIG_BYTES" ] || fail "the image validator printed more than $OPENCANARY_MAX_CONFIG_BYTES bytes"
+    first="$(sed -n 1p "$WORK/validator.out")"
+    [[ $first == \{* ]] || fail "the image validator did not print a configuration"
+    tail -n +2 "$WORK/validator.out" >"$WORK/ports"
+    count="$(wc -l <"$WORK/ports")"
+    [ "$count" -ge 1 ] && [ "$count" -le "$OPENCANARY_MAX_PORT_LINES" ] || fail "the image validator printed $count port lines"
+    ! grep -qvE "$OPENCANARY_PORT_LINE_RE" "$WORK/ports" || fail "the image validator printed a line that is not '<port tcp|udp> <number>'"
+    [ "$(awk '$3 > 65535' "$WORK/ports" | wc -l)" -eq 0 ] || fail "the image validator printed a port above $MAX_PORT"
+    printf '%s\n' "$first" >"$WORK/opencanary.conf"
+}
+
+render_opencanary_unit() {
+    local ports="$1"
+    local proto number
+    cat <<UNIT
+[Unit]
+Description=Ostyr OpenCanary network canary
+After=docker.service network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+ExecStartPre=-$DOCKER_PATH rm -f $OPENCANARY_CONTAINER
+ExecStartPre=-$DOCKER_PATH network create -o com.docker.network.bridge.enable_ip_masquerade=false -o com.docker.network.bridge.name=$OPENCANARY_BRIDGE --subnet $OPENCANARY_SUBNET $OPENCANARY_NETWORK
+ExecStartPre=$DOCKER_PATH network inspect $OPENCANARY_NETWORK --format '$OPENCANARY_NETWORK_CHECK'
+ExecStartPre=-$IPTABLES_PATH -w 5 -D DOCKER-USER -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+ExecStartPre=$IPTABLES_PATH -w 5 -I DOCKER-USER -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+ExecStartPre=-$IPTABLES_PATH -w 5 -D INPUT -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+ExecStartPre=$IPTABLES_PATH -w 5 -I INPUT -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+ExecStart=$DOCKER_PATH run --rm --pull never --name $OPENCANARY_CONTAINER --network $OPENCANARY_NETWORK --user $ACCOUNT_UID:$ACCOUNT_GID \\
+UNIT
+    cat <<UNIT
+ --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:size=1m --tmpfs /var/tmp:size=1m,mode=1777 \\
+ --dns $OPENCANARY_DNS --memory 256m --pids-limit 64 --ulimit fsize=16777216 --sysctl net.ipv6.conf.all.disable_ipv6=1 --log-driver none \\
+ -v $CONFIG_DIR/$OPENCANARY_CONF:/etc/opencanaryd/opencanary.conf:ro -v $STATE_ROOT/$OPENCANARY_INSTANCE/log:/var/log/opencanary \\
+UNIT
+    while read -r _ proto number; do
+        case "$proto" in
+            udp) echo " -p $ADDRESS:$number:$number/udp \\" ;;
+            *) echo " -p $ADDRESS:$number:$number \\" ;;
+        esac
+    done <"$ports"
+    cat <<UNIT
+ --entrypoint $OPENCANARY_TWISTD $OPENCANARY_IMAGE -noy /opencanary/bin/opencanary.tac --pidfile /tmp/oc.pid
+ExecStop=-$DOCKER_PATH stop -t 10 $OPENCANARY_CONTAINER
+ExecStopPost=-$DOCKER_PATH rm -f $OPENCANARY_CONTAINER
+ExecStopPost=$DOCKER_PATH rm -f $OPENCANARY_CONTAINER
+ExecStopPost=-$IPTABLES_PATH -w 5 -D DOCKER-USER -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+ExecStopPost=-$IPTABLES_PATH -w 5 -D INPUT -i $OPENCANARY_BRIDGE -m conntrack --ctstate NEW -j DROP
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+installed_opencanary_ports() {
+    local unit="$DEST$UNIT_DIR/$OPENCANARY_UNIT"
+    if [ -f "$unit" ]; then
+        sed -nE 's#^ -p [0-9.]+:([0-9]+):[0-9]+/udp \\$#udp \1#p; s#^ -p [0-9.]+:([0-9]+):[0-9]+ \\$#tcp \1#p' "$unit"
+    fi
+}
+
+refuse_busy_opencanary_ports() {
+    local proto number listening
+    listening="$("$DEST/usr/bin/ss" -H -ltnu)" || fail "ss could not list the listening sockets"
+    installed_opencanary_ports >"$WORK/installed-ports"
+    while read -r _ proto number; do
+        if ! grep -Fxq -- "$proto $number" "$WORK/installed-ports"; then
+            ! awk -v proto="$proto" -v number="$number" -v address="$ADDRESS" '
+                $1 == proto {
+                    count = split($5, parts, ":")
+                    local_port = parts[count]
+                    local_address = substr($5, 1, length($5) - length(local_port) - 1)
+                    if (local_port == number && (local_address == address || local_address == "0.0.0.0" || local_address == "*" || local_address == "[::]")) found = 1
+                }
+                END { exit !found }' <<<"$listening" ||
+                fail "the port $number/$proto is already bound on $ADDRESS or on every address: move that service to another port or address, or choose another --address, before installing"
+        fi
+    done <"$WORK/ports"
+}
+
+refuse_overlapping_opencanary_network() {
+    local routes
+    routes="$("$DEST/usr/bin/ip" -4 -o route show)" || fail "ip could not list the routes"
+    ! grep -E "^${OPENCANARY_SUBNET_PREFIX//./\\.}" <<<"$routes" | grep -qv "dev $OPENCANARY_BRIDGE" ||
+        fail "a route overlaps the canary network $OPENCANARY_SUBNET: free that range first"
+}
+
+check_loaded_opencanary_unit() {
+    check_loaded_unit "$OPENCANARY_UNIT" "$OPENCANARY_UNIT"
+    check_property "$OPENCANARY_UNIT" Restart "on-failure "
+}
+
+opencanary_record() {
+    {
+        cat "$WORK/candidate.json"
+        printf '%s\n%s\n%s:%s\n' "$OPENCANARY_IMAGE" "$ADDRESS" "$ACCOUNT_UID" "$ACCOUNT_GID"
+        printf 'port tcp 1\n' >"$WORK/dummy-ports"
+        render_opencanary_unit "$WORK/dummy-ports"
+    } | sha256sum | cut -d' ' -f1
+}
+
+check_opencanary_installed_files() {
+    local name
+    for name in "$OPENCANARY_CONF" "$OPENCANARY_ADDRESS_FILE" "$OPENCANARY_RECORD_FILE"; do
+        if exists_or_link "$DEST$CONFIG_DIR/$name"; then
+            { [ -f "$DEST$CONFIG_DIR/$name" ] && [ ! -L "$DEST$CONFIG_DIR/$name" ]; } || fail "$CONFIG_DIR/$name is not a regular file"
+        fi
+    done
+    if [ -f "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE" ]; then
+        [ "$(cat "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE")" = "$ADDRESS" ] ||
+            fail "$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE names another address than --address $ADDRESS: remove $CONFIG_DIR/$OPENCANARY_ADDRESS_FILE deliberately to change it"
+    fi
+}
+
+install_opencanary() {
+    local unit="$DEST$UNIT_DIR/$OPENCANARY_UNIT"
+    local conf="$DEST$CONFIG_DIR/$OPENCANARY_CONF"
+    local record="$DEST$CONFIG_DIR/$OPENCANARY_RECORD_FILE"
+    local digest first_install=0 unit_changed=0 config_changed=0
+    read_opencanary_config
+    check_opencanary_installed_files
+    ensure_account
+    check_instance_directory
+    digest="$(opencanary_record)"
+    if [ -f "$record" ] && [ "$(cat "$record")" = "$digest" ] && [ -f "$unit" ] && [ -f "$conf" ]; then
+        cp "$unit" "$WORK/render/$OPENCANARY_UNIT"
+        if service_managed && ! "$SYSTEMCTL" is-active --quiet "$OPENCANARY_UNIT"; then
+            check_opencanary_daemon
+            ensure_opencanary_image
+        fi
+    else
+        check_opencanary_daemon
+        ensure_opencanary_image
+        validate_opencanary_config
+        render_opencanary_unit "$WORK/ports" >"$WORK/render/$OPENCANARY_UNIT"
+        refuse_busy_opencanary_ports
+        refuse_overlapping_opencanary_network
+        [ -f "$unit" ] || first_install=1
+        cmp -s "$WORK/render/$OPENCANARY_UNIT" "$unit" || unit_changed=1
+        cmp -s "$WORK/opencanary.conf" "$conf" || config_changed=1
+        [ -d "$DEST$BIN_DIR" ] || install -d -o root -g root -m 0755 "$DEST$BIN_DIR"
+        [ -d "$DEST$UNIT_DIR" ] || install -d -o root -g root -m 0755 "$DEST$UNIT_DIR"
+        [ -d "$DEST$CONFIG_DIR" ] || install -d -o root -g root -m 0755 "$DEST$CONFIG_DIR"
+        [ -d "$DEST$STATE_ROOT" ] || install -d -o root -g root -m 0755 "$DEST$STATE_ROOT"
+        [ -d "$DEST$STATE_ROOT/$INSTANCE" ] || install -d -o root -g root -m 0755 "$DEST$STATE_ROOT/$INSTANCE"
+        [ -d "$DEST$STATE_ROOT/$INSTANCE/log" ] || install -d -o "$ACCOUNT_UID" -g "$ACCOUNT_GID" -m 0755 "$DEST$STATE_ROOT/$INSTANCE/log"
+        printf '%s\n' "$ADDRESS" >"$WORK/address"
+        printf '%s\n' "$digest" >"$WORK/record"
+        place_file "$WORK/opencanary.conf" "$conf" 644
+        place_file "$WORK/address" "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE" 644
+        place_file "$WORK/render/$OPENCANARY_UNIT" "$unit" 644
+        place_file "$WORK/record" "$record" 644
+    fi
+    stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$conf" "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE" "$unit"
+    if service_managed; then
+        "$SYSTEMCTL" daemon-reload
+        check_loaded_opencanary_unit
+        "$SYSTEMCTL" enable "$OPENCANARY_UNIT"
+        if [ "$first_install" -eq 1 ]; then
+            "$SYSTEMCTL" start "$OPENCANARY_UNIT"
+        elif [ "$unit_changed" -eq 1 ] || [ "$config_changed" -eq 1 ]; then
+            "$SYSTEMCTL" restart "$OPENCANARY_UNIT"
+        else
+            "$SYSTEMCTL" start "$OPENCANARY_UNIT"
+        fi
+    fi
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ $# -ge 1 ] || fail "$USAGE"
 readonly STAGE_ARG="$1"
@@ -606,6 +1047,8 @@ LISTEN=""
 ANY=0
 SOURCES=()
 LEASE_FILES=()
+ADDRESS=""
+CONFIG_ARG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --kind) [ $# -ge 2 ] || fail "$USAGE"; KIND="$2"; shift 2 ;;
@@ -613,14 +1056,21 @@ while [ $# -gt 0 ]; do
         --source) [ $# -ge 2 ] || fail "$USAGE"; SOURCES+=("$2"); shift 2 ;;
         --any) ANY=1; shift ;;
         --lease-file) [ $# -ge 2 ] || fail "$USAGE"; LEASE_FILES+=("$2"); shift 2 ;;
+        --address) [ $# -ge 2 ] || fail "$USAGE"; ADDRESS="$2"; shift 2 ;;
+        --config) [ $# -ge 2 ] || fail "$USAGE"; CONFIG_ARG="$2"; shift 2 ;;
+        --tenant) fail "--tenant is refused: the tenant is the one of $AGENT_CONFIG" ;;
         *) fail "$USAGE" ;;
     esac
 done
 instance_of_kind "$KIND"
 LEAVES=("${STATE_LEAVES[@]}")
+[ "$KIND" = opencanary ] || [ -z "$ADDRESS$CONFIG_ARG" ] || fail "--address and --config are for the kind opencanary only"
 if [ "$KIND" = kea ]; then
     LEAVES=("${KEA_STATE_LEAVES[@]}")
     check_kea_arguments
+elif [ "$KIND" = opencanary ]; then
+    LEAVES=(log)
+    check_opencanary_arguments
 else
     [ "${#LEASE_FILES[@]}" -eq 0 ] || fail "--lease-file is for the kind kea only"
     [ -n "$LISTEN" ] || fail "$USAGE"
@@ -651,7 +1101,9 @@ refuse_unsafe_entries "$WORK/stage"
 [ "$(sed -E 's/^[0-9a-f]{64}  //' "$WORK/stage/SHA256SUMS" | sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
 (cd "$WORK/stage" && sha256sum -c --strict --quiet SHA256SUMS) || fail "the stage does not match its SHA256SUMS"
 
-if [ "$KIND" = kea ]; then
+if [ "$KIND" = opencanary ]; then
+    : >"$WORK/settings.yaml"
+elif [ "$KIND" = kea ]; then
     render_kea_settings >"$WORK/settings.yaml"
     render_kea_unit >"$WORK/render/$KEA_UNIT"
 else
@@ -661,6 +1113,10 @@ else
     render_health_timer >"$WORK/render/$HEALTH_TIMER"
 fi
 check_destinations
+if [ "$KIND" = opencanary ]; then
+    install_opencanary
+    exit 0
+fi
 ensure_account
 check_instance_directory
 

@@ -1,0 +1,40 @@
+[Unit]
+Description=Ostyr OpenCanary network canary
+After=docker.service network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+ExecStartPre=-/usr/bin/docker rm -f ostyr-opencanary
+ExecStartPre=-/usr/bin/docker network create -o com.docker.network.bridge.enable_ip_masquerade=false -o com.docker.network.bridge.name=ocbr0 --subnet 172.29.250.0/24 ostyr-canary
+ExecStartPre=/usr/bin/docker network inspect ostyr-canary --format '{{if and (eq .Driver "bridge") (eq (index .Options "com.docker.network.bridge.name") "ocbr0") (eq (index .Options "com.docker.network.bridge.enable_ip_masquerade") "false") (eq (index .IPAM.Config 0).Subnet "172.29.250.0/24") (not .EnableIPv6)}}{{else}}{{.Missing}}{{end}}'
+ExecStartPre=-/usr/sbin/iptables -w 5 -D DOCKER-USER -i ocbr0 -m conntrack --ctstate NEW -j DROP
+ExecStartPre=/usr/sbin/iptables -w 5 -I DOCKER-USER -i ocbr0 -m conntrack --ctstate NEW -j DROP
+ExecStartPre=-/usr/sbin/iptables -w 5 -D INPUT -i ocbr0 -m conntrack --ctstate NEW -j DROP
+ExecStartPre=/usr/sbin/iptables -w 5 -I INPUT -i ocbr0 -m conntrack --ctstate NEW -j DROP
+ExecStart=/usr/bin/docker run --rm --pull never --name ostyr-opencanary --network ostyr-canary --user 991:991 \
+ --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:size=1m --tmpfs /var/tmp:size=1m,mode=1777 \
+ --dns 192.0.2.1 --memory 256m --pids-limit 64 --ulimit fsize=16777216 --sysctl net.ipv6.conf.all.disable_ipv6=1 --log-driver none \
+ -v /etc/ostyr-site/opencanary.conf:/etc/opencanaryd/opencanary.conf:ro -v /var/lib/ostyr-site/opencanary/log:/var/log/opencanary \
+ -p 10.0.0.5:22:22 \
+ -p 10.0.0.5:23:23 \
+ -p 10.0.0.5:80:80 \
+ -p 10.0.0.5:3389:3389 \
+ -p 10.0.0.5:5900:5900 \
+ -p 10.0.0.5:3306:3306 \
+ -p 10.0.0.5:1433:1433 \
+ -p 10.0.0.5:6379:6379 \
+ -p 10.0.0.5:9418:9418 \
+ -p 10.0.0.5:161:161/udp \
+ --entrypoint /opencanary/.venv/bin/twistd docker.io/thinkst/opencanary@sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960ddb7c73551e4 -noy /opencanary/bin/opencanary.tac --pidfile /tmp/oc.pid
+ExecStop=-/usr/bin/docker stop -t 10 ostyr-opencanary
+ExecStopPost=-/usr/bin/docker rm -f ostyr-opencanary
+ExecStopPost=/usr/bin/docker rm -f ostyr-opencanary
+ExecStopPost=-/usr/sbin/iptables -w 5 -D DOCKER-USER -i ocbr0 -m conntrack --ctstate NEW -j DROP
+ExecStopPost=-/usr/sbin/iptables -w 5 -D INPUT -i ocbr0 -m conntrack --ctstate NEW -j DROP
+
+[Install]
+WantedBy=multi-user.target
