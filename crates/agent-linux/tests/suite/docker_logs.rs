@@ -5,14 +5,15 @@ use agent_channel::blocking::spawn_named;
 use agent_channel::types::PauseFuture;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::docker_logs::{
-    add_counts, admit, age_cursors, cursor_base, cursor_names, docker_limits, docker_pause, docker_round, docker_spool_cap, follow_counts,
-    handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, release_idle, run_docker, scan_dir, share_ticks,
-    CURSOR_GRACE_ROUNDS, DOCKER_CURSOR_SUFFIX, DOCKER_DISABLED_RECHECK_SECONDS, DOCKER_IDLE_RELEASE_ROUNDS, DOCKER_LINE_BYTES, DOCKER_SPOOL_DIVISOR,
-    DOCKER_TICK_LINES, MAX_DIR_ENTRIES, MAX_STATE_ENTRIES,
+    add_counts, admit, age_cursors, cursor_base, cursor_names, docker_limits, docker_pause, docker_round, docker_spool_cap, first_follower,
+    follow_counts, handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, release_idle, run_docker, scan_dir,
+    share_lines, tick_budgets, CURSOR_GRACE_ROUNDS, DOCKER_CURSOR_SUFFIX, DOCKER_DISABLED_RECHECK_SECONDS, DOCKER_IDLE_RELEASE_ROUNDS,
+    DOCKER_LINE_BYTES, DOCKER_SPOOL_DIVISOR, MAX_DIR_ENTRIES, MAX_STATE_ENTRIES,
 };
 use agent_linux::error::SourceError;
 use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, SourceSettings};
 use agent_linux::settings::{add_docker_subscriber, invalid_docker_logs_settings, open_settings_engine};
+use agent_linux::suricata::{tick_lines, SURICATA_TICK_LINES as DOCKER_TICK_LINES};
 use agent_linux::types::{SharedDocker, SharedSource};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
@@ -33,10 +34,31 @@ use tempfile::{tempdir, TempDir};
 const BIG_SPOOL: u64 = 100_000_000;
 
 
-const LINE_LIMIT: usize = 1_000_000;
+const LINE_LIMIT: usize = 100_000;
 
 
-const TINY_CAP: u64 = 10;
+const MODEST_CAP: u64 = 10_000;
+
+
+const FILLER_BYTES: usize = 9_900;
+
+
+const SECOND_ROUNDS: usize = 12;
+
+
+const FLEET: usize = 128;
+
+
+const BIG_MESSAGE_BYTES: usize = 2_000;
+
+
+const CAP_BELOW_BIG: u64 = 1_000;
+
+
+const WIDE_LINE_LIMIT: usize = 20_000;
+
+
+const TENS: usize = 10;
 
 
 const TWO: u64 = 2;
@@ -516,7 +538,7 @@ fn release_idle_keeps_growing_followers_and_frees_only_the_deficit() -> TestResu
     container(&rig, &id_of('c'), &records(1))?;
     let (found, _counts, scanned_parent) = scan_dir(&enabled(&rig), 0);
     let parent = scanned_parent.ok_or("no parent")?;
-    let limits = docker_limits();
+    let limits = docker_limits(1);
     let followers: BTreeMap<String, DockerFollowed> = found
         .iter()
         .enumerate()
@@ -607,9 +629,11 @@ fn a_full_spool_leaves_the_cursor_and_the_next_round_reads_the_same_lines() -> T
     let _log = scoped_logging();
     let rig = rig()?;
     container(&rig, &id_of('a'), &records(THREE as usize))?;
-    let full = docker_round(&rig.env, &enabled(&rig), TINY_CAP, None)?;
+    fs::write(&rig.env.spool, "x".repeat(FILLER_BYTES))?;
+    let full = docker_round(&rig.env, &enabled(&rig), MODEST_CAP, None)?;
     assert_eq!((full.counts.spooled, full.counts.spool_full), (0, 1));
     assert!(cursor_files(&rig)?.is_empty());
+    fs::remove_file(&rig.env.spool)?;
     let (later, _held) = round(&rig, &enabled(&rig), Some(full.held))?;
     assert_eq!(later.spooled, THREE);
     assert_eq!(messages(&rig)?.len(), THREE as usize);
@@ -623,7 +647,8 @@ fn a_full_spool_ends_the_round_for_every_container() -> TestResult {
     let rig = rig()?;
     container(&rig, &id_of('a'), &records(THREE as usize))?;
     container(&rig, &id_of('b'), &records(THREE as usize))?;
-    let full = docker_round(&rig.env, &enabled(&rig), TINY_CAP, None)?;
+    fs::write(&rig.env.spool, "x".repeat(FILLER_BYTES))?;
+    let full = docker_round(&rig.env, &enabled(&rig), MODEST_CAP, None)?;
     assert_eq!((full.counts.spooled, full.counts.spool_full), (0, 1));
     Ok(())
 }
@@ -640,7 +665,7 @@ fn a_busy_container_does_not_starve_a_quiet_one() -> TestResult {
         ..enabled(&rig)
     };
     let (counts, _held) = round(&rig, &settings, None)?;
-    assert_eq!(counts.spooled, DOCKER_TICK_LINES as u64 + 1);
+    assert_eq!(counts.spooled, EVENTS_SHARE / TWO + 1);
     let quiet = spooled(&rig)?
         .iter()
         .filter(|event| event.pointer("/container/id").and_then(|text| text.as_str()) == Some(id_of('b').as_str()))
@@ -661,8 +686,8 @@ fn the_round_budget_is_split_between_the_followers_in_whole_ticks() -> TestResul
         max_events_per_round: two_ticks,
         ..enabled(&rig)
     };
-    assert_eq!(share_ticks(&shared, 1), TWO);
-    assert_eq!(share_ticks(&shared, TWO as usize), 1);
+    assert_eq!(share_lines(&shared, 1), two_ticks as usize);
+    assert_eq!(share_lines(&shared, TWO as usize), DOCKER_TICK_LINES);
     let (counts, _held) = round(&rig, &shared, None)?;
     assert_eq!(counts.spooled, DOCKER_TICK_LINES as u64 + 1);
     let alone = rig_with_one_busy_container()?;
@@ -813,12 +838,9 @@ fn the_pure_rules_follow_the_task() -> TestResult {
         (0, THREE as u32, FOUR as u32)
     );
     let settings = DockerLogsSettings::default();
+    assert_eq!(share_lines(&settings, 0), settings.max_events_per_round as usize);
     assert_eq!(
-        share_ticks(&settings, 0),
-        settings.max_events_per_round.div_ceil(DOCKER_TICK_LINES as u64)
-    );
-    assert_eq!(
-        share_ticks(
+        share_lines(
             &DockerLogsSettings {
                 max_events_per_round: 1,
                 ..settings.clone()
@@ -827,6 +849,30 @@ fn the_pure_rules_follow_the_task() -> TestResult {
         ),
         1
     );
+    assert_eq!(
+        tick_budgets(DOCKER_TICK_LINES * TWO as usize + THREE as usize, DOCKER_TICK_LINES),
+        vec![DOCKER_TICK_LINES, DOCKER_TICK_LINES, THREE as usize]
+    );
+    assert_eq!(tick_budgets(THREE as usize, DOCKER_TICK_LINES), vec![THREE as usize]);
+    assert_eq!(tick_budgets(1, 1), vec![1]);
+    assert_eq!(
+        (
+            first_follower(FIVE, THREE as usize),
+            first_follower(THREE, THREE as usize),
+            first_follower(1, 0)
+        ),
+        (TWO as usize, 0, 0)
+    );
+    assert_eq!(
+        (
+            tick_lines(BIG_SPOOL, LINE_LIMIT, usize::MAX),
+            tick_lines(BIG_SPOOL, LINE_LIMIT, THREE as usize),
+            tick_lines(1, LINE_LIMIT, usize::MAX)
+        ),
+        (DOCKER_TICK_LINES, THREE as usize, 1)
+    );
+    assert_eq!(tick_lines(THREE * (LINE_LIMIT as u64 + 1), LINE_LIMIT, usize::MAX), THREE as usize);
+    assert_eq!(tick_lines(THREE * LINE_LIMIT as u64 + TWO, LINE_LIMIT, usize::MAX), TWO as usize);
     assert_eq!(
         docker_pause(
             &DockerLogsSettings {
@@ -842,8 +888,8 @@ fn the_pure_rules_follow_the_task() -> TestResult {
         docker_spool_cap(&SourceSettings::default()),
         SourceSettings::default().max_spool_bytes / DOCKER_SPOOL_DIVISOR
     );
-    let limits = docker_limits();
-    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (DOCKER_TICK_LINES, DOCKER_LINE_BYTES));
+    let limits = docker_limits(THREE as usize);
+    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, DOCKER_LINE_BYTES));
     let names = cursor_names("cur", "id");
     assert_eq!((names.name.as_str(), names.temporary.as_str()), ("cur.id", "cur.id.tmp"));
     assert!(DOCKER_CURSOR_SUFFIX.starts_with('.') && THREAD_NAME_LIMIT > "docker-logs-round".len() - THREE as usize);
@@ -858,6 +904,7 @@ fn ones() -> DockerCounts {
         too_long: 1,
         malformed: 1,
         oversized: 1,
+        over_cap: 1,
         spool_full: 1,
         dir_missing: 1,
         dir_refused: 1,
@@ -890,6 +937,7 @@ fn counts_add_field_by_field() -> TestResult {
         too_long: TWO,
         malformed: TWO,
         oversized: TWO,
+        over_cap: TWO,
         spool_full: TWO,
         dir_missing: TWO,
         dir_refused: TWO,
@@ -973,6 +1021,7 @@ fn every_lost_count_alone_is_logged_and_nothing_else_is() -> TestResult {
         |counts| counts.too_long = 1,
         |counts| counts.malformed = 1,
         |counts| counts.oversized = 1,
+        |counts| counts.over_cap = 1,
         |counts| counts.spool_full = 1,
         |counts| counts.open_refused = 1,
         |counts| counts.cursor_invalid = 1,
@@ -1220,7 +1269,7 @@ fn a_container_that_vanishes_between_the_scan_and_the_open_is_counted_refused() 
     let (followers, counts) = admit(
         &rig.env,
         &cursor_base(&rig.env)?,
-        &docker_limits(),
+        &docker_limits(1),
         &enabled(&rig),
         &found,
         parent.as_ref(),
@@ -1276,5 +1325,136 @@ fn a_state_directory_over_the_listing_cap_is_counted_truncated() -> TestResult {
     (0..=MAX_STATE_ENTRIES).try_for_each(|number| fs::write(rig.dir.path().join(format!("junk-{number}")), ""))?;
     let (_gone, counts) = age_cursors(&rig.env, &cursor_base(&rig.env)?, &Default::default(), &BTreeMap::new(), &BTreeMap::new())?;
     assert_eq!(counts.scan_truncated, 1);
+    Ok(())
+}
+
+
+fn numbered(first: usize, count: usize) -> Vec<String> {
+    (first..first + count).map(record).collect()
+}
+
+
+fn event_bytes() -> Result<usize, Box<dyn std::error::Error>> {
+    let probe = rig()?;
+    container(&probe, &id_of('f'), &numbered(TENS, 1))?;
+    round(&probe, &enabled(&probe), None)?;
+    let line = fs::read_to_string(&probe.env.spool)?;
+    Ok(line.trim_end().len())
+}
+
+
+fn take_messages(rig: &Rig) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let found = messages(rig)?;
+    fs::remove_file(&rig.env.spool).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
+    Ok(found)
+}
+
+
+#[test]
+fn a_tick_that_exceeds_the_share_arrives_whole_over_several_rounds_with_no_line_lost_or_doubled() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    let width = event_bytes()?;
+    rig.env.line_limit = width;
+    let cap = THREE * (width as u64 + 1);
+    container(&rig, &id_of('a'), &numbered(TENS, TENS))?;
+    let (first, held) = round_capped(&rig, cap, None)?;
+    assert_eq!((first.spooled, first.spool_full), (THREE, 1));
+    let (mut seen, mut current, mut counted) = (take_messages(&rig)?, held, first.spooled);
+    for _ in 0..SECOND_ROUNDS {
+        let (counts, next) = round_capped(&rig, cap, Some(current))?;
+        assert!(counts.spooled <= THREE);
+        counted += counts.spooled;
+        seen.extend(take_messages(&rig)?);
+        current = next;
+    }
+    let expected: Vec<String> = (TENS..TENS * TWO as usize).map(|number| format!("hello {number}")).collect();
+    assert_eq!((seen, counted), (expected, TENS as u64));
+    Ok(())
+}
+
+
+fn round_capped(rig: &Rig, cap: u64, held: Option<DockerHeld>) -> Result<(DockerCounts, DockerHeld), SourceError> {
+    let done = docker_round(&rig.env, &enabled(rig), cap, held)?;
+    Ok((done.counts, done.held))
+}
+
+
+#[test]
+fn a_full_spool_lets_the_other_follower_go_first_within_two_rounds() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    let width = event_bytes()?;
+    rig.env.line_limit = width;
+    let cap = THREE * (width as u64 + 1);
+    container(&rig, &id_of('a'), &numbered(TENS, TENS))?;
+    container(&rig, &id_of('b'), &numbered(TENS, THREE as usize))?;
+    let (first, held) = round_capped(&rig, cap, None)?;
+    assert_eq!(first.spool_full, 1);
+    let first_ids = take_ids(&rig)?;
+    assert_eq!(first_ids, vec![id_of('a'); THREE as usize]);
+    let (second, next) = round_capped(&rig, cap, Some(held))?;
+    assert_eq!(second.spool_full, 1);
+    assert_eq!(take_ids(&rig)?, vec![id_of('b'); THREE as usize]);
+    assert_eq!(next.rounds, TWO);
+    Ok(())
+}
+
+
+fn take_ids(rig: &Rig) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let ids = spooled(rig)?
+        .iter()
+        .filter_map(|event| event.pointer("/container/id").and_then(|text| text.as_str()).map(str::to_owned))
+        .collect();
+    fs::remove_file(&rig.env.spool)?;
+    Ok(ids)
+}
+
+
+#[test]
+fn a_line_that_can_never_fit_the_share_is_passed_and_counted_and_the_next_line_is_spooled() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    rig.env.line_limit = WIDE_LINE_LIMIT;
+    let big = format!(
+        r#"{{"log":"{}\n","stream":"stdout","time":"2026-12-20T21:32:06Z"}}"#,
+        "z".repeat(BIG_MESSAGE_BYTES)
+    );
+    container(&rig, &id_of('a'), &[big, record(1)])?;
+    let (counts, held) = round_capped(&rig, CAP_BELOW_BIG, None)?;
+    assert_eq!((counts.over_cap, counts.spooled, counts.spool_full), (1, 1, 0));
+    assert_eq!(messages(&rig)?, vec!["hello 1".to_owned()]);
+    let (again, _held) = round_capped(&rig, CAP_BELOW_BIG, Some(held))?;
+    assert_eq!((again.over_cap, again.spooled), (0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_fleet_reads_at_most_one_line_each_when_the_round_budget_is_smaller_than_the_fleet() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    (0..FLEET).try_for_each(|number| container(&rig, &hex_id(number), &records(THREE as usize)))?;
+    let settings = DockerLogsSettings {
+        max_events_per_round: 1,
+        ..enabled(&rig)
+    };
+    let (counts, held) = round(&rig, &settings, None)?;
+    assert_eq!((counts.spooled, held.followers.len()), (FLEET as u64, FLEET));
+    let (next, _held) = round(&rig, &settings, Some(held))?;
+    assert_eq!(next.spooled, FLEET as u64);
+    Ok(())
+}
+
+
+#[test]
+fn a_line_one_byte_over_the_share_with_its_newline_is_over_cap_and_never_a_full_spool() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    let width = event_bytes()?;
+    rig.env.line_limit = width;
+    container(&rig, &id_of('a'), &numbered(TENS, 1))?;
+    let (counts, _held) = round_capped(&rig, width as u64, None)?;
+    assert_eq!((counts.over_cap, counts.spool_full, counts.spooled), (1, 0, 0));
     Ok(())
 }

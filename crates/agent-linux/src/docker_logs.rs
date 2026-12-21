@@ -2,7 +2,7 @@ use crate::blocking::{on_thread, DOCKER_SITE, DOCKER_THREAD};
 use crate::error::SourceError;
 use crate::model::{DockerCounts, DockerEnv, DockerFollowed, DockerFound, DockerHeld, DockerLogsSettings, DockerRound, SourceSettings};
 use crate::spool::append_within;
-use crate::suricata::{owner_trusted, position, stamp_host};
+use crate::suricata::{owner_trusted, position, stamp_host, tick_lines};
 use crate::types::{SharedDocker, SharedSource};
 use agent_channel::types::{ClockFn, PauseFn};
 use core_export::ecs::to_json;
@@ -40,10 +40,6 @@ pub const DOCKER_RUNTIME: &str = "docker";
 
 /// The directory handle of a followed container is reached through this path, so a swap of the directory by a symlink is never followed.
 pub const PROC_FD_ROOT: &str = "/proc/self/fd";
-
-
-/// Lines read by one follower tick (32 MiB at the line bound), a round of many lines is a series of ticks.
-pub const DOCKER_TICK_LINES: usize = 500;
 
 
 /// Docker splits output at 16 KiB and JSON-escapes control bytes and markup as six bytes each, so a real line reaches about 98 KiB.
@@ -127,10 +123,10 @@ pub fn handle_trusted(owner: u32, effective: u32, device: u64, parent_device: u6
 }
 
 
-/// The follower bounds: ticks of `DOCKER_TICK_LINES` lines, lines of at most `DOCKER_LINE_BYTES`.
-pub fn docker_limits() -> Limits {
+/// The follower bounds: ticks of `lines` lines, lines of at most `DOCKER_LINE_BYTES`.
+pub fn docker_limits(lines: usize) -> Limits {
     Limits {
-        max_lines_per_tick: DOCKER_TICK_LINES,
+        max_lines_per_tick: lines,
         max_line_bytes: DOCKER_LINE_BYTES,
         ..Limits::default()
     }
@@ -153,10 +149,22 @@ pub fn docker_pause(settings: &DockerLogsSettings, elapsed: u64) -> u64 {
 }
 
 
-/// The ticks one follower may run for its share of the round's lines.
-pub fn share_ticks(settings: &DockerLogsSettings, followers: usize) -> u64 {
+/// The lines one follower may read in a round: its fair share of `max_events_per_round`, at least one.
+pub fn share_lines(settings: &DockerLogsSettings, followers: usize) -> usize {
     let share = (settings.max_events_per_round / (followers as u64).max(1)).max(1);
-    share.div_ceil(DOCKER_TICK_LINES as u64)
+    usize::try_from(share).unwrap_or(usize::MAX)
+}
+
+
+/// The line budgets of the ticks one follower runs: whole ticks of `tick` lines and a last tick of the remainder, so the share is never passed.
+pub fn tick_budgets(share: usize, tick: usize) -> Vec<usize> {
+    (0..share.div_ceil(tick.max(1))).map(|index| tick.min(share - index * tick)).collect()
+}
+
+
+/// The first follower of a round: the round counter modulo the followers, so a follower held behind a full spool goes first within as many rounds as there are followers.
+pub fn first_follower(rounds: u64, followers: usize) -> usize {
+    usize::try_from(rounds % (followers as u64).max(1)).unwrap_or(0)
 }
 
 
@@ -324,6 +332,7 @@ pub fn add_counts(first: DockerCounts, second: DockerCounts) -> DockerCounts {
         too_long: first.too_long + second.too_long,
         malformed: first.malformed + second.malformed,
         oversized: first.oversized + second.oversized,
+        over_cap: first.over_cap + second.over_cap,
         spool_full: first.spool_full + second.spool_full,
         dir_missing: first.dir_missing + second.dir_missing,
         dir_refused: first.dir_refused + second.dir_refused,
@@ -453,14 +462,17 @@ pub fn store_cursor(env: &DockerEnv, base: &str, id: &str, follower: &Follower) 
 }
 
 
-/// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (the next round reads the tick again).
+/// One tick's lines mapped and appended under the cap. A tick always fits an empty share (`tick_lines`), so a full spool leaves the follower where it was (the next round reads the tick again); lines that could never fit even an empty share (`over_cap`) are passed and counted.
 pub fn commit(env: &DockerEnv, id: &str, cap: u64, state: DockerProgress, ticked: Ticked) -> Result<DockerProgress, SourceError> {
     let (chunk, found) = classify(&ticked.lines, id, env.line_limit, env.host.as_deref())?;
     let advanced = position(&state.follower) != position(&ticked.follower);
-    let written = chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?;
-    if written {
+    let over = chunk.iter().map(|line| line.len() as u64 + 1).sum::<u64>() > cap;
+    let written = !over && (chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?);
+    if written || over {
+        let lines = chunk.len() as u64;
         let this_tick = DockerCounts {
-            spooled: chunk.len() as u64,
+            spooled: if written { lines } else { 0 },
+            over_cap: if over { lines } else { 0 },
             ..add_counts(found, follow_counts(&ticked.counts))
         };
         Ok(DockerProgress {
@@ -529,8 +541,7 @@ pub fn drain_one(
     base: &str,
     id: &str,
     cap: u64,
-    limits: &Limits,
-    ticks: u64,
+    budgets: &[usize],
     followed: DockerFollowed,
 ) -> Result<(DockerFollowed, DockerCounts, bool), SourceError> {
     let start = DockerProgress {
@@ -540,11 +551,11 @@ pub fn drain_one(
         done: false,
         full: false,
     };
-    let end = (0..ticks).try_fold(start, |state, _| {
+    let end = budgets.iter().try_fold(start, |state, budget| {
         if state.done {
             Ok(state)
         } else {
-            tick(env, &followed, id, cap, limits, state)
+            tick(env, &followed, id, cap, &docker_limits(*budget), state)
         }
     })?;
     let failed = if end.moved { store_cursor(env, base, id, &end.follower)? } else { 0 };
@@ -569,8 +580,7 @@ pub fn drain_next(
     env: &DockerEnv,
     base: &str,
     cap: u64,
-    limits: &Limits,
-    ticks: u64,
+    budgets: &[usize],
     state: DrainState,
     entry: (String, DockerFollowed),
 ) -> Result<DrainState, SourceError> {
@@ -580,7 +590,7 @@ pub fn drain_next(
         followers.insert(id, followed);
         Ok(DrainState { followers, ..state })
     } else {
-        let (drained, counts, full) = drain_one(env, base, &id, cap, limits, ticks, followed)?;
+        let (drained, counts, full) = drain_one(env, base, &id, cap, budgets, followed)?;
         followers.insert(id, drained);
         Ok(DrainState {
             followers,
@@ -725,24 +735,29 @@ pub fn age_cursors(
 }
 
 
-/// One round on the thread that runs it: the scan, the followers (held, or opened from their saved cursors), a fair share of ticks for each, then the cursors of vanished containers aged.
+/// One round on the thread that runs it: the scan, the followers (held, or opened from their saved cursors), a fair share of ticks for each starting from a rotating follower, then the cursors of vanished containers aged.
 pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, held: Option<DockerHeld>) -> Result<DockerRound, SourceError> {
-    let limits = docker_limits();
-    validate_limits(&limits)?;
+    let open_limits = docker_limits(1);
+    validate_limits(&open_limits)?;
     let base = cursor_base(env)?;
     let (found, scanned, parent) = scan_dir(settings, geteuid().as_raw());
-    let (prior_followers, prior_gone) = held
+    let (prior_followers, prior_gone, rounds) = held
         .filter(|kept| kept.containers_dir == settings.containers_dir)
-        .map_or_else(|| (BTreeMap::new(), BTreeMap::new()), |kept| (kept.followers, kept.gone));
-    let (followers, opened) = admit(env, &base, &limits, settings, &found, parent.as_ref(), prior_followers)?;
-    let ticks = share_ticks(settings, followers.len());
-    let drained = followers.into_iter().try_fold(
+        .map_or_else(|| (BTreeMap::new(), BTreeMap::new(), 0), |kept| (kept.followers, kept.gone, kept.rounds));
+    let (followers, opened) = admit(env, &base, &open_limits, settings, &found, parent.as_ref(), prior_followers)?;
+    let share = share_lines(settings, followers.len());
+    let budgets = tick_budgets(share, tick_lines(cap, env.line_limit, share));
+    let mut entries: Vec<(String, DockerFollowed)> = followers.into_iter().collect();
+    let next_rounds = rounds.saturating_add(u64::from(!entries.is_empty()));
+    let start = first_follower(rounds, entries.len());
+    entries.rotate_left(start);
+    let drained = entries.into_iter().try_fold(
         DrainState {
             followers: BTreeMap::new(),
             counts: add_counts(scanned, opened),
             full: false,
         },
-        |state, entry| drain_next(env, &base, cap, &limits, ticks, state, entry),
+        |state, entry| drain_next(env, &base, cap, &budgets, state, entry),
     )?;
     let present: BTreeSet<&str> = found.iter().map(|container| container.id.as_str()).collect();
     let staying: BTreeMap<String, DockerFollowed> = drained.followers.into_iter().filter(|(id, _)| present.contains(id.as_str())).collect();
@@ -751,6 +766,7 @@ pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, he
         counts: add_counts(drained.counts, aged),
         held: DockerHeld {
             containers_dir: settings.containers_dir.clone(),
+            rounds: next_rounds,
             followers: staying,
             gone,
         },
@@ -764,6 +780,7 @@ pub fn log_counts(counts: &DockerCounts) {
         + counts.too_long
         + counts.malformed
         + counts.oversized
+        + counts.over_cap
         + counts.spool_full
         + counts.open_refused
         + counts.cursor_invalid
@@ -779,8 +796,14 @@ pub fn log_counts(counts: &DockerCounts) {
         tracing::warn!(rotated_unread_bytes, missed_bytes, "docker logs lost, bytes never read");
     }
     if lost > 0 {
-        let (unparsed, too_long, malformed, oversized, spool_full) =
-            (counts.unparsed, counts.too_long, counts.malformed, counts.oversized, counts.spool_full);
+        let (unparsed, too_long, malformed, oversized, over_cap, spool_full) = (
+            counts.unparsed,
+            counts.too_long,
+            counts.malformed,
+            counts.oversized,
+            counts.over_cap,
+            counts.spool_full,
+        );
         let (dir_refused, files_over_cap, scan_truncated, open_refused) =
             (counts.dir_refused, counts.files_over_cap, counts.scan_truncated, counts.open_refused);
         let (cursor_failed, successors_refused, successors_missed, read_failed) = (
@@ -789,7 +812,7 @@ pub fn log_counts(counts: &DockerCounts) {
             counts.successors_missed,
             counts.read_failed,
         );
-        tracing::warn!(unparsed, too_long, malformed, oversized, spool_full, "docker round lost lines");
+        tracing::warn!(unparsed, too_long, malformed, oversized, over_cap, spool_full, "docker round lost lines");
         tracing::warn!(dir_refused, files_over_cap, scan_truncated, open_refused, "docker refusals");
         tracing::warn!(cursor_failed, successors_refused, successors_missed, read_failed, "docker round faults");
     }

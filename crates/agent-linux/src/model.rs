@@ -639,6 +639,7 @@ pub struct DockerCounts {
     pub too_long: u64,
     pub malformed: u64,
     pub oversized: u64,
+    pub over_cap: u64,
     pub spool_full: u64,
     pub dir_missing: u64,
     pub dir_refused: u64,
@@ -670,10 +671,11 @@ pub struct DockerFollowed {
 }
 
 
-/// The followers kept between rounds by container id, the containers directory they came from and the rounds a cursor file has had no container.
+/// The followers kept between rounds by container id, the containers directory they came from, the rounds a cursor file has had no container and the rounds run (the drain start rotates by it).
 #[derive(Clone, Debug)]
 pub struct DockerHeld {
     pub containers_dir: PathBuf,
+    pub rounds: u64,
     pub followers: BTreeMap<String, DockerFollowed>,
     pub gone: BTreeMap<String, u32>,
 }
