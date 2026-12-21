@@ -263,6 +263,7 @@ fn alert(tenant: &str) -> AlertRecord {
         first_ms: 0,
         last_ms: 0,
         event_ids: vec!["e".to_owned()],
+        dedupe: None,
     }
 }
 

@@ -2,7 +2,7 @@ use crate::error::DetectionError;
 use crate::model::{DetectionFile, FixedPaths, RetroConfig, RuleSource, SinkKind, MAX_TENANTS};
 use crate::retro::validate_retro;
 use crate::retro_round::MAX_RETRO_RULES;
-use crate::retro_rules::{select_retro_rules, LOSS_ID_PREFIX, RETRO_ID_PREFIX};
+use crate::retro_rules::{is_retro_tagged, select_retro_rules, LOSS_ID_PREFIX, RETRO_ID_PREFIX};
 use crate::types::PackLoaderFn;
 use core_config::error::ConfigError;
 use core_config::heartbeat::check_heartbeat_path;
@@ -22,6 +22,9 @@ use sigma_sql::mapping::parse_mapping;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use stream_correlation::exceptions::read_exceptions;
+use stream_correlation::exceptions::Exceptions;
 use stream_correlation::pack::{validate_manifest, PackError, MANIFEST_NAME, MAX_PACK_FILE_BYTES, MAX_PACK_YAML_BYTES};
 use stream_correlation::pack_files::{open_pack_dir, read_pack_file};
 use stream_correlation::pack_reload::{pack_loader, pack_refusal, parse_manifest};
@@ -267,6 +270,7 @@ pub fn heartbeat_others(file: &DetectionFile) -> Vec<&Path> {
         .into_iter()
         .chain(file.mapping_file.as_deref())
         .chain(file.rule_files.iter().flatten().map(PathBuf::as_path))
+        .chain(file.exceptions_file.as_deref())
         .collect()
 }
 
@@ -378,6 +382,69 @@ pub fn open_ingest(
 }
 
 
+pub const EXCEPTIONS_FILE_KEY: &str = "exceptions_file";
+
+
+pub const EXCEPTION_KEY_PREFIX: &str = "exception.";
+
+
+pub fn exceptions_refusal(reason: &str) -> ConfigError {
+    ConfigError::WatchedFile {
+        file: EXCEPTIONS_FILE_KEY.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+
+/// The file read once and parsed against these rules (Unix: owner, mode and size judged on the handle).
+#[cfg(unix)]
+pub fn read_exceptions_file(path: &Path, rules: &RuleSet) -> Result<Exceptions, ConfigError> {
+    read_exceptions(path, &path.display().to_string(), rules)
+}
+
+
+#[cfg(not(unix))]
+pub fn read_exceptions_file(_path: &Path, _rules: &RuleSet) -> Result<Exceptions, ConfigError> {
+    Err(exceptions_refusal(PACK_PLATFORM_TEXT))
+}
+
+
+/// An exception on a base rule tagged for retro is refused: retro alerts are raised from stored events and never see the exceptions, so the operator must not believe one applies.
+pub fn check_exceptions_apply(rules: &RuleSet, exceptions: &Exceptions) -> Result<(), ConfigError> {
+    if exceptions
+        .entries
+        .iter()
+        .any(|entry| rules.bases.get(entry.rule).is_some_and(is_retro_tagged))
+    {
+        Err(exceptions_refusal("exceptions do not apply to retro rules"))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The exceptions file read against the rules just loaded and attached to that same `RuleSet`, so rules and exceptions swap as one snapshot; the audited state names the file and each entry's digest.
+pub fn attach_exceptions(rules: RuleSet, exceptions_file: Option<&Path>) -> Result<RuleSet, ConfigError> {
+    match exceptions_file {
+        None => Ok(rules),
+        Some(path) => {
+            let exceptions = read_exceptions_file(path, &rules)?;
+            check_exceptions_apply(&rules, &exceptions)?;
+            let mut evidence = rules.evidence.clone();
+            evidence.insert(EXCEPTIONS_FILE_KEY.to_owned(), path.display().to_string());
+            exceptions.entries.iter().for_each(|entry| {
+                evidence.insert(format!("{EXCEPTION_KEY_PREFIX}{}", entry.digest), entry.digest.clone());
+            });
+            Ok(RuleSet {
+                evidence,
+                exceptions,
+                ..rules
+            })
+        }
+    }
+}
+
+
 /// Reads the service file, then the rules on each reload: the mapping and every rule file it names (the list changes live too), or the rule pack through the corpus gate.
 pub fn rules_loader(path: PathBuf, baseline: FixedPaths) -> Box<LoaderFn<RuleSet>> {
     rules_loader_with(path, baseline, pack_loader)
@@ -393,7 +460,8 @@ pub fn rules_loader_with(path: PathBuf, baseline: FixedPaths, make_pack: PackLoa
             RuleSource::Files { mapping_file, rule_files } => load_rules(&mapping_file, &rule_files)?,
             RuleSource::Pack(_) => pack()?,
         };
-        check_rules(&rules).map(|()| rules)
+        check_rules(&rules)?;
+        attach_exceptions(rules, file.exceptions_file.as_deref())
     })
 }
 
