@@ -1,5 +1,6 @@
 use crate::clock::now;
 use crate::engine::{audit, context, engine_for, policy_text, replace_file};
+use crate::logging::init_logging;
 use crate::memory::LimitedWriter;
 use crate::readback::{stale_readback, zone_listing};
 use crate::runner::{failing_runner, succeeding_runner};
@@ -36,6 +37,7 @@ fn open_missing(_now: OffsetDateTime) -> io::Result<Opened> {
 
 #[test]
 fn a_session_generates_reloads_and_stops_at_quit() -> TestResult {
+    init_logging();
     let dir = tempdir()?;
     let path = dir.path().join("policy.yaml");
     replace_file(&path, &policy_text(""))?;
@@ -53,6 +55,7 @@ fn a_session_generates_reloads_and_stops_at_quit() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -81,6 +84,7 @@ fn a_session_generates_reloads_and_stops_at_quit() -> TestResult {
 
 #[test]
 fn a_failed_run_is_reported_and_the_session_goes_on() -> TestResult {
+    init_logging();
     let dir = tempdir()?;
     let path = dir.path().join("policy.yaml");
     replace_file(&path, &policy_text(""))?;
@@ -98,6 +102,7 @@ fn a_failed_run_is_reported_and_the_session_goes_on() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -118,6 +123,7 @@ fn a_failed_run_is_reported_and_the_session_goes_on() -> TestResult {
 
 #[test]
 fn failures_of_the_report_and_the_input_propagate() -> TestResult {
+    init_logging();
     let dir = tempdir()?;
     let path = dir.path().join("policy.yaml");
     replace_file(&path, &policy_text(""))?;
@@ -136,6 +142,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
     let attempt = |command: &str, room: usize, open: &dyn Fn(OffsetDateTime) -> io::Result<Opened>| {
         let mut report = LimitedWriter { remaining: room };
         let mut session = Session {
+            split: None,
             blocklists: &mut BlocklistMemory::new(),
             engine: &policy,
             clock: &now,
@@ -154,6 +161,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
     assert!(attempt("bogus", 0, &open_iocs).is_err());
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -172,6 +180,7 @@ fn failures_of_the_report_and_the_input_propagate() -> TestResult {
 
 #[test]
 fn a_failed_zone_reload_is_reported_after_the_summary() -> TestResult {
+    init_logging();
     let dir = tempdir()?;
     let path = dir.path().join("policy.yaml");
     replace_file(&path, &policy_text(""))?;
@@ -189,6 +198,7 @@ fn a_failed_zone_reload_is_reported_after_the_summary() -> TestResult {
     let rejected = AtomicU64::new(0);
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &now,
@@ -209,6 +219,7 @@ fn a_failed_zone_reload_is_reported_after_the_summary() -> TestResult {
 
 #[test]
 fn one_run_reads_the_clock_once_and_the_source_and_the_zone_share_it() -> TestResult {
+    init_logging();
     let dir = tempdir()?;
     let path = dir.path().join("policy.yaml");
     replace_file(&path, &policy_text(""))?;
@@ -236,6 +247,7 @@ fn one_run_reads_the_clock_once_and_the_source_and_the_zone_share_it() -> TestRe
     };
     let mut report = Vec::new();
     let mut session = Session {
+        split: None,
         blocklists: &mut BlocklistMemory::new(),
         engine: &policy,
         clock: &counting_clock,

@@ -36,6 +36,12 @@ pub const FILE_OWN_SKIPPED_NAME: &str = "FILE_OWN_SKIPPED";
 pub const FILE_DECOYS_NAME: &str = "DECOY_INODES";
 
 
+pub const DECOY_RING_NAME: &str = "DECOY_EVENTS";
+
+
+pub const DECOY_DROPS_NAME: &str = "DECOY_DROPS";
+
+
 pub const CGROUP_PROGRAM_NAME: &str = "cgroup_mkdir";
 
 
@@ -75,6 +81,7 @@ pub struct ProbeSpec {
     pub drops: &'static str,
     pub skipped: Option<&'static str>,
     pub decoys: Option<&'static str>,
+    pub decoy_ring: Option<(&'static str, &'static str)>,
     pub events: &'static str,
     pub attach: AttachKind,
 }
@@ -88,6 +95,7 @@ pub const EXEC_PROBE: ProbeSpec = ProbeSpec {
     drops: DROPS_NAME,
     skipped: None,
     decoys: None,
+    decoy_ring: None,
     events: EXEC_EVENTS_TEXT,
     attach: AttachKind::TracePoint {
         category: "sched",
@@ -104,6 +112,7 @@ pub const FILE_PROBE: ProbeSpec = ProbeSpec {
     drops: FILE_DROPS_NAME,
     skipped: Some(FILE_OWN_SKIPPED_NAME),
     decoys: Some(FILE_DECOYS_NAME),
+    decoy_ring: Some((DECOY_RING_NAME, DECOY_DROPS_NAME)),
     events: "file opens",
     attach: AttachKind::FExit { function: FILE_FUNCTION },
 };
@@ -117,6 +126,7 @@ pub const CGROUP_PROBE: ProbeSpec = ProbeSpec {
     drops: CGROUP_DROPS_NAME,
     skipped: None,
     decoys: None,
+    decoy_ring: None,
     events: "cgroup creations",
     attach: AttachKind::TracePoint {
         category: "cgroup",
@@ -183,7 +193,11 @@ fn probe_maps_ok(object: &Object, spec: &ProbeSpec) -> Result<(), ShapeError> {
         .try_for_each(|name| map_type_is(&object.maps, name, BPF_MAP_TYPE_PERCPU_ARRAY as u32))?;
     spec.decoys
         .iter()
-        .try_for_each(|name| map_type_is(&object.maps, name, BPF_MAP_TYPE_HASH as u32))
+        .try_for_each(|name| map_type_is(&object.maps, name, BPF_MAP_TYPE_HASH as u32))?;
+    spec.decoy_ring.iter().try_for_each(|(ring, drops)| {
+        map_type_is(&object.maps, ring, BPF_MAP_TYPE_RINGBUF as u32)?;
+        map_type_is(&object.maps, drops, BPF_MAP_TYPE_PERCPU_ARRAY as u32)
+    })
 }
 
 
@@ -201,9 +215,13 @@ pub fn check_shape_for(object: &Object, table: &[ProbeSpec]) -> Result<(), Shape
     unpinned.then_some(()).ok_or(ShapeError::PinnedMap)?;
     let known = object.maps.keys().all(|name| {
         name == RODATA_NAME
-            || table
-                .iter()
-                .any(|spec| spec.ring == name || spec.drops == name || spec.skipped == Some(name.as_str()) || spec.decoys == Some(name.as_str()))
+            || table.iter().any(|spec| {
+                spec.ring == name
+                    || spec.drops == name
+                    || spec.skipped == Some(name.as_str())
+                    || spec.decoys == Some(name.as_str())
+                    || spec.decoy_ring.is_some_and(|(ring, drops)| ring == name || drops == name)
+            })
     });
     known.then_some(()).ok_or(ShapeError::ExtraMap)?;
     table.iter().try_for_each(|spec| probe_maps_ok(object, spec))?;

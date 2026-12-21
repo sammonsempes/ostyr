@@ -1,3 +1,4 @@
+use crate::dedupe::{DedupeRule, RawDedupe};
 use crate::error::CorrelationError;
 use crate::field::MILLIS_PER_SECOND;
 use crate::level::Level;
@@ -71,6 +72,7 @@ pub struct CorrelationRule {
     pub group_by: Vec<String>,
     pub timespan_ms: i64,
     pub generate: bool,
+    pub dedupe: Option<DedupeRule>,
     pub source: String,
     pub fingerprint: String,
 }
@@ -88,6 +90,7 @@ pub struct RawCorrelation {
     pub condition: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     pub generate: bool,
+    pub dedupe: Option<RawDedupe>,
 }
 
 

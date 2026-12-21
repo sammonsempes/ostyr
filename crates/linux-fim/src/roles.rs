@@ -10,9 +10,16 @@ const ALLOWED_PUNCTUATION: &[u8] = b"._/-+@";
 pub fn load_roles(text: &str, limits: &Limits) -> Result<RoleTable, TableError> {
     check_size(text, limits)?;
     let options = serde_saphyr::options! { with_snippet: false };
-    let table: RoleTable = serde_saphyr::from_str_with_options(text, options).map_err(|source| TableError::Parse(Box::new(source)))?;
+    let table: RoleTable = serde_saphyr::from_str_with_options(text, options).map_err(|source| parse_refusal(&source))?;
     check_table(&table, limits)?;
     Ok(table)
+}
+
+
+/// A parse error as its position only: the parser message repeats document text (a key, a scalar), which never reaches an error.
+pub fn parse_refusal(source: &serde_saphyr::Error) -> TableError {
+    let (line, column) = source.location().map_or((0, 0), |location| (location.line(), location.column()));
+    TableError::Parse { line, column }
 }
 
 

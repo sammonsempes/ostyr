@@ -6,8 +6,13 @@ mod checkpoint;
 mod cli;
 #[path = "stream/correlation.rs"]
 mod correlation;
+#[path = "stream/dedupe.rs"]
+mod dedupe;
 #[path = "stream/entity.rs"]
 mod entity;
+#[cfg(unix)]
+#[path = "stream/exceptions.rs"]
+mod exceptions;
 #[path = "stream/level.rs"]
 mod level;
 #[cfg(unix)]

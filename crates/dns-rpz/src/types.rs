@@ -58,3 +58,19 @@ pub type BlocklistMemory = BTreeMap<String, Vec<u8>>;
 
 /// Opens a blocklist file; production passes `open_list`, a test counts the calls.
 pub type OpenListFn<'a> = dyn Fn(&std::path::Path, &str) -> Result<std::fs::File, core_config::error::ConfigError> + 'a;
+
+
+/// The runner of a control command that reads standard input: the command, its arguments, the input bytes and the deadline.
+pub type InputRunnerFn<'a> = dyn Fn(&str, &[String], &[u8], Duration) -> io::Result<CommandStatus> + 'a;
+
+
+/// The production input runner, a function pointer so tests and production pass different ones.
+pub type InputRunnerPtr = fn(&str, &[String], &[u8], Duration) -> io::Result<CommandStatus>;
+
+
+/// Every domain trigger the RPZ zone publishes, with whether it also covers its subdomains.
+pub type Triggers = BTreeMap<String, bool>;
+
+
+/// One resource record as compared with what Unbound lists: owner name, type and data.
+pub type ListedRecord = (String, String, String);

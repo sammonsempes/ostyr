@@ -78,6 +78,9 @@ const ROOT_UID: u32 = 0;
 const FILE_RING_BYTES: u32 = 256 * 1024;
 
 
+const DECOY_RING_BYTES: u32 = 16 * 1024;
+
+
 const FILE_RECORD_KIND: u32 = 3;
 
 
@@ -237,6 +240,14 @@ static FILE_EVENTS: RingBuf = RingBuf::with_byte_size(FILE_RING_BYTES, 0);
 
 #[map]
 static FILE_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+
+#[map]
+static DECOY_EVENTS: RingBuf = RingBuf::with_byte_size(DECOY_RING_BYTES, 0);
+
+
+#[map]
+static DECOY_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 
 #[map]
@@ -504,6 +515,7 @@ fn is_unlinked(dentry: *const u8) -> bool {
 }
 
 
+#[inline(always)]
 fn file_header(file: *const u8, flags: u32, mode: u32, status: u32, identity: &[u32; DECOY_KEY_WORDS]) -> [u32; FILE_HEADER_WORDS] {
     let [device, inode_low, inode_high, _] = *identity;
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -529,6 +541,7 @@ fn file_header(file: *const u8, flags: u32, mode: u32, status: u32, identity: &[
 }
 
 
+#[inline(always)]
 fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) -> Option<()> {
     bytes.fill(0);
     let (header, path_bytes) = bytes.split_at_mut_checked(FILE_HEADER_WORDS * COMM_WORD_BYTES)?;
@@ -558,16 +571,28 @@ fn is_own_tgid() -> bool {
 }
 
 
-fn record_file(file: *const u8, flags: u32, mode: u32, status_bits: u32, identity: &[u32; DECOY_KEY_WORDS]) {
-    match FILE_EVENTS.reserve_bytes(FILE_RECORD_BYTES, 0) {
+#[inline(always)]
+fn record_file(
+    (ring, drops): (&RingBuf, &PerCpuArray<u64>),
+    file: *const u8,
+    flags: u32,
+    mode: u32,
+    status_bits: u32,
+    identity: &[u32; DECOY_KEY_WORDS],
+) {
+    let count_discard = status_bits & STATUS_DECOY != 0;
+    match ring.reserve_bytes(FILE_RECORD_BYTES, 0) {
         Some(mut entry) => {
             if fill_file_record(&mut entry, file, flags, mode, status_bits, identity).is_some() {
                 entry.submit(0);
             } else {
                 entry.discard(0);
+                if count_discard {
+                    count_drop(drops);
+                }
             }
         }
-        None => count_drop(&FILE_DROPS),
+        None => count_drop(drops),
     }
 }
 
@@ -598,7 +623,12 @@ fn emit_file(file: *const u8) {
         } else {
             decoy.iter().for_each(|slot| count_decoy_hit(*slot));
             let status_bits = if decoy.is_some() { STATUS_DECOY } else { 0 };
-            record_file(file, flags, mode, status_bits, &identity);
+            let target = if decoy.is_some() {
+                (&DECOY_EVENTS, &DECOY_DROPS)
+            } else {
+                (&FILE_EVENTS, &FILE_DROPS)
+            };
+            record_file(target, file, flags, mode, status_bits, &identity);
         }
     }
 }

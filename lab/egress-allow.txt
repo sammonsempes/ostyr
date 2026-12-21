@@ -43,3 +43,4 @@ hub-data.crowdsec.net
 version.crowdsec.net
 www.cisa.gov
 epss.empiricalsecurity.com
+database.clamav.net

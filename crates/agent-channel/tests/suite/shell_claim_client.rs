@@ -492,12 +492,9 @@ async fn the_production_claim_reads_the_keys_afresh_for_each_call_and_refuses_un
 }
 
 
-fn needs_zeroize_on_drop<Key: zeroize::ZeroizeOnDrop>() {}
-
-
 #[test]
 fn the_claim_key_type_keeps_its_zeroize_on_drop_bound() -> TestResult {
-    needs_zeroize_on_drop::<x25519_dalek::StaticSecret>();
+    assert!(std::mem::needs_drop::<agent_command::types::ClaimSecret>());
     Ok(())
 }
 

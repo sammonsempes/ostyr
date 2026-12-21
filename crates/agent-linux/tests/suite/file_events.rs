@@ -504,6 +504,7 @@ fn exec_entry() -> ProbeDrain {
         }),
         own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
         decoy_hits: None,
+        decoy_drained: None,
     }
 }
 
@@ -514,6 +515,7 @@ fn file_entry(own_skipped: Option<KernelDropped>) -> ProbeDrain {
         drained: ProbeDrained::File(drained(Vec::new())),
         own_skipped,
         decoy_hits: None,
+        decoy_drained: None,
     }
 }
 
@@ -927,12 +929,14 @@ fn the_file_drain_of_a_poll_is_its_file_entry_or_none() -> TestResult {
         }),
         own_skipped: None,
         decoy_hits: None,
+        decoy_drained: None,
     };
     let file = ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained(vec![record(SOME_PID, "/a")])),
         own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
         decoy_hits: None,
+        decoy_drained: None,
     };
     let only_exec = vec![exec.clone()];
     let polled = vec![exec, file];
@@ -1023,6 +1027,7 @@ fn the_status_line_names_every_decoy_counter() -> TestResult {
             kept: DECOY_HIT_COUNT + TWO,
             skipped_lines: DECOY_HIT_COUNT + THREE_MORE,
             lost: DECOY_HIT_COUNT + 1,
+            ring_dropped: DECOY_HIT_COUNT + THREE_MORE + TWO,
         },
         ..FileLosses::default()
     };
@@ -1034,7 +1039,7 @@ fn the_status_line_names_every_decoy_counter() -> TestResult {
         &stamp(),
         None,
     ))?;
-    let counted: Vec<Option<u64>> = ["set_changed", "refused", "duplicates", "kept", "skipped_lines", "lost"]
+    let counted: Vec<Option<u64>> = ["set_changed", "refused", "duplicates", "kept", "skipped_lines", "lost", "ring_dropped"]
         .iter()
         .map(|name| line.pointer(&format!("/ostyr/file_probe/decoy_{name}")).and_then(Value::as_u64))
         .collect();
@@ -1046,7 +1051,8 @@ fn the_status_line_names_every_decoy_counter() -> TestResult {
             Some(DECOY_HIT_COUNT),
             Some(DECOY_HIT_COUNT + TWO),
             Some(DECOY_HIT_COUNT + THREE_MORE),
-            Some(DECOY_HIT_COUNT + 1)
+            Some(DECOY_HIT_COUNT + 1),
+            Some(DECOY_HIT_COUNT + THREE_MORE + TWO)
         ]
     );
     assert!(file_pending(&FileDelivery {
@@ -1065,6 +1071,7 @@ fn the_decoy_hits_of_a_poll_come_from_the_file_entry_only_and_the_loss_line_name
         ..file_entry(None)
     };
     let exec_with_hits = ProbeDrain {
+        decoy_drained: None,
         name: "exec",
         drained: ProbeDrained::Exec(missing_exec_drain()),
         own_skipped: None,

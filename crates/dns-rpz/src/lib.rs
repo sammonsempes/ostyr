@@ -18,6 +18,7 @@ pub mod serve;
 pub mod service;
 pub mod sinkhole;
 pub mod source;
+pub mod split;
 pub mod trigger;
 pub mod types;
 pub mod unbound;

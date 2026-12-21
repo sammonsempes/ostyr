@@ -40,20 +40,26 @@ pub fn open_list(path: &Path, label: &str) -> Result<File, ConfigError> {
 }
 
 
-/// The names no blocklist may block: `arpa`, the zone, every sinkhole host and the policy's own `never_block` entries.
-pub fn never_block_names(policy: &Policy) -> Vec<String> {
+/// Every sinkhole host the actions and the unbound override redirect to.
+pub fn sinkhole_hosts(policy: &Policy) -> Vec<String> {
     let actions = [&policy.actions.domain, &policy.actions.ipv4, &policy.actions.ipv6, &policy.actions.cidr];
-    let sinkholes = actions
+    actions
         .into_iter()
         .map(|rule| &rule.action)
         .chain(policy.unbound.action_override.iter())
         .filter_map(|action| match action {
             Action::Cname(host) => Some(host.clone()),
             _ => None,
-        });
+        })
+        .collect()
+}
+
+
+/// The names no blocklist may block: `arpa`, the zone, every sinkhole host and the policy's own `never_block` entries.
+pub fn never_block_names(policy: &Policy) -> Vec<String> {
     [BUILTIN_NEVER_BLOCK.to_owned(), policy.zone.clone()]
         .into_iter()
-        .chain(sinkholes)
+        .chain(sinkhole_hosts(policy))
         .chain(policy.never_block.iter().cloned())
         .collect()
 }

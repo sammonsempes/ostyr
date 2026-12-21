@@ -12,3 +12,14 @@ source:
     medium: ticket
     high: page
     critical: page-now
+notify:
+  enabled: false
+  channels_dir: /etc/ostyr/oncall-channels
+  channels: [discord.yaml]
+  send_names: [page, page-now]
+  max_per_round: 5
+  max_attempts: 3
+  transport:
+    timeout_millis: 2000
+    secret_dirs:
+      default: /run/secrets/oncall-channels

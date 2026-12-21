@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "ostyr-fim"
+path = "src/bin/ostyr-fim.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"

@@ -41,7 +41,7 @@ const THREE: usize = 3;
 const MANY_ENTRIES: usize = 10_000;
 
 
-const FULL_EVENT_ROWS: usize = 14;
+const FULL_EVENT_ROWS: usize = 18;
 
 
 const BYTES_VALUE: f64 = 8_589_934_592.0;
@@ -107,6 +107,7 @@ fn dropped(outcome: &Outcome, reason: DropReason) -> u64 {
 const FULL_METRICS: &str = r#"{"system.cpu.utilization":0.25,"system.memory.limit":8589934592,"system.memory.available":4294967296,
 "system.paging.limit":2147483648,"system.paging.free":1073741824,"system.cpu.load_average.1m":0.5,"system.cpu.load_average.5m":0.4,
 "system.cpu.load_average.15m":0.3,"system.oom_kills":3,"system.uptime":3600,
+"system.network.interfaces_up":2,"system.network.interfaces_down":1,"system.network.receive_bytes":123456789,"system.network.transmit_bytes":987654321,
 "system.filesystem.limit":[{"mountpoint":"/","value":107374182400}],"system.filesystem.free":[{"mountpoint":"/","value":53687091200}]}"#;
 
 
@@ -418,5 +419,122 @@ fn the_descriptive_host_keys_are_not_identity_claims() -> TestResult {
         )
     });
     assert_eq!(counts, [0, 0, CLAIM_COUNT]);
+    Ok(())
+}
+
+
+const NETWORK_KEYS: [(&str, &str, MetricKind, bool); 4] = [
+    ("system.network.interfaces_up", "{interface}", MetricKind::Gauge, false),
+    ("system.network.interfaces_down", "{interface}", MetricKind::Gauge, false),
+    ("system.network.receive_bytes", "By", MetricKind::Counter, true),
+    ("system.network.transmit_bytes", "By", MetricKind::Counter, true),
+];
+
+
+const OLD_EVENT_ROWS: usize = 14;
+
+
+const HUGE_VALUE: f64 = 1e300;
+
+
+const UP_VALUE: f64 = 2.0;
+
+
+const RECEIVE_VALUE: f64 = 123_456_789.0;
+
+
+const TRANSMIT_VALUE: f64 = 987_654_321.0;
+
+
+#[test]
+fn the_four_network_keys_give_exact_rows() -> TestResult {
+    let outcome = simple(FULL_METRICS);
+    assert_eq!(dropped(&outcome, DropReason::UnknownMetric), 0);
+    NETWORK_KEYS.iter().try_for_each(|(name, unit, kind, monotonic)| -> TestResult {
+        let row = find(&outcome, name)?;
+        assert_eq!((row.unit.as_str(), row.kind, row.monotonic), (*unit, *kind, *monotonic));
+        assert_eq!(row.labels, vec![("host.id".to_string(), AGENT.to_string())]);
+        Ok(())
+    })?;
+    assert_eq!(find(&outcome, "system.network.interfaces_up")?.value, UP_VALUE);
+    assert_eq!(find(&outcome, "system.network.interfaces_down")?.value, ONE_F);
+    assert_eq!(find(&outcome, "system.network.receive_bytes")?.value, RECEIVE_VALUE);
+    assert_eq!(find(&outcome, "system.network.transmit_bytes")?.value, TRANSMIT_VALUE);
+    Ok(())
+}
+
+
+#[test]
+fn each_malformed_network_value_drops_only_its_row() -> TestResult {
+    NETWORK_KEYS.iter().try_for_each(|(name, _, _, _)| -> TestResult {
+        let cases = [
+            ("null", DropReason::NotANumber),
+            ("\"5\"", DropReason::NotANumber),
+            ("\"NaN\"", DropReason::NotANumber),
+        ];
+        cases.iter().try_for_each(|(raw, reason)| -> TestResult {
+            let outcome = simple(&format!(r#"{{"system.uptime":1,"{name}":{raw}}}"#));
+            assert_eq!(dropped(&outcome, *reason), ONE);
+            assert!(find(&outcome, name).is_err());
+            assert_eq!(find(&outcome, "system.uptime")?.value, ONE_F);
+            Ok(())
+        })?;
+        let range = [
+            ("-1", DropReason::OutOfRange),
+            ("-0", DropReason::OutOfRange),
+            ("1e999", DropReason::OutOfRange),
+        ];
+        range.iter().try_for_each(|(raw, reason)| -> TestResult {
+            let outcome = simple(&format!(r#"{{"system.uptime":1,"{name}":{raw}}}"#));
+            assert_eq!(dropped(&outcome, *reason), ONE);
+            assert!(find(&outcome, name).is_err());
+            assert_eq!(find(&outcome, "system.uptime")?.value, ONE_F);
+            Ok(())
+        })?;
+        let huge = simple(&format!(r#"{{"{name}":1e300}}"#));
+        assert_eq!(find(&huge, name)?.value, HUGE_VALUE);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_repeated_network_key_refuses_the_event() -> TestResult {
+    NETWORK_KEYS.iter().try_for_each(|(name, _, _, _)| -> TestResult {
+        let outcome = simple(&format!(r#"{{"{name}":1,"{name}":2}}"#));
+        assert_eq!(outcome.refusal, Some(Refusal::BadEvent));
+        assert!(outcome.rows.is_empty());
+        Ok(())
+    })
+}
+
+
+#[test]
+fn an_old_event_without_the_network_keys_gives_the_old_rows() -> TestResult {
+    let old = FULL_METRICS
+        .lines()
+        .filter(|line| !line.contains("system.network"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let outcome = simple(&old);
+    assert_eq!(outcome.rows.len(), OLD_EVENT_ROWS);
+    assert!(NETWORK_KEYS.iter().all(|(name, _, _, _)| find(&outcome, name).is_err()));
+    Ok(())
+}
+
+
+#[test]
+fn many_unknown_network_keys_are_counted_unknown() -> TestResult {
+    let keys = (0..MANY_ENTRIES)
+        .map(|i| format!(r#""system.network.x{i}":1"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let outcome = simple(&format!("{{{keys}}}"));
+    assert_eq!(dropped(&outcome, DropReason::UnknownMetric), MANY_ENTRIES as u64);
+    let big = simple(&format!(
+        r#"{{"system.network.interfaces_up":1,"pad":"{}"}}"#,
+        "a".repeat(MAX_HOST_EVENT_BYTES)
+    ));
+    assert!(matches!(big.refusal, Some(Refusal::TooLarge { bytes }) if bytes > MAX_HOST_EVENT_BYTES));
     Ok(())
 }

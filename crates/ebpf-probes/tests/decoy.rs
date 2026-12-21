@@ -364,3 +364,40 @@ fn a_shortfall_is_confirmed_lost_only_when_it_persists_to_a_second_settle_and_is
     assert_eq!(overshoot.1, 0);
     Ok(())
 }
+
+
+const EXPECTED_RING_BYTES: usize = 16 * 1024;
+
+
+const KERNEL_DECOY_RING: &str = "const DECOY_RING_BYTES: u32 = 16 * 1024;";
+
+
+#[test]
+fn the_decoy_ring_is_sized_in_the_kernel_and_the_host_drains_all_of_it_every_poll() -> Result<(), Box<dyn Error>> {
+    use ebpf_probes::drain::{DECOY_DECODER, DECOY_RING_BYTES, FILE_RING_ENTRY_BYTES, MAX_DECOY_DRAIN_PER_POLL};
+    use ebpf_probes::record::FILE_RECORD_BYTES;
+    assert!(KERNEL_SOURCE.contains(KERNEL_DECOY_RING));
+    assert_eq!(DECOY_RING_BYTES, EXPECTED_RING_BYTES);
+    assert!(DECOY_RING_BYTES.is_power_of_two());
+    assert_eq!(FILE_RING_ENTRY_BYTES, FILE_RECORD_BYTES + RING_ENTRY_HEADER_BYTES);
+    assert!(DECOY_RING_BYTES / FILE_RING_ENTRY_BYTES <= std::hint::black_box(MAX_DECOY_DRAIN_PER_POLL));
+    assert_eq!(DECOY_DECODER.per_second, u32::MAX);
+    Ok(())
+}
+
+
+const RING_ENTRY_HEADER_BYTES: usize = 8;
+
+
+#[test]
+fn the_kernel_picks_the_ring_from_the_decoy_lookup_and_counts_every_decoy_loss() -> Result<(), Box<dyn Error>> {
+    assert!(KERNEL_SOURCE.contains("static DECOY_EVENTS: RingBuf = RingBuf::with_byte_size(DECOY_RING_BYTES, 0);"));
+    assert!(KERNEL_SOURCE.contains("static DECOY_DROPS: PerCpuArray<u64>"));
+    assert!(KERNEL_SOURCE.contains("let target = if decoy.is_some() {"));
+    assert!(KERNEL_SOURCE.contains("(&DECOY_EVENTS, &DECOY_DROPS)"));
+    assert!(KERNEL_SOURCE.contains("(&FILE_EVENTS, &FILE_DROPS)"));
+    assert!(KERNEL_SOURCE.contains("record_file(target, file, flags, mode, status_bits, &identity);"));
+    assert!(KERNEL_SOURCE.contains("let count_discard = status_bits & STATUS_DECOY != 0;"));
+    assert!(KERNEL_SOURCE.contains("None => count_drop(drops),"));
+    Ok(())
+}

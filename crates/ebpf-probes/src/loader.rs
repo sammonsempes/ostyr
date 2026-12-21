@@ -10,7 +10,8 @@ use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::decoy::{plan_update, DecoyHit};
 use crate::drain::{
     classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, own_skipped, poll_loop, run_steps, sum_per_cpu, unknown_line,
-    unsupported_text, Decoder, Drained, UnknownLog, CGROUP_DECODER, EXEC_DECODER, FILE_DECODER, MAX_CGROUP_DRAIN_PER_POLL, MAX_DRAIN_PER_POLL,
+    unsupported_text, Decoder, Drained, UnknownLog, CGROUP_DECODER, DECOY_DECODER, DECOY_EVENTS_TEXT, DECOY_PROBE_NAME, EXEC_DECODER, FILE_DECODER,
+    MAX_CGROUP_DRAIN_PER_POLL, MAX_DECOY_DRAIN_PER_POLL, MAX_DRAIN_PER_POLL,
 };
 pub use crate::drain::{ProbeDrain, ProbeDrained};
 use crate::error::{
@@ -19,6 +20,7 @@ use crate::error::{
 use crate::fdinfo::{read_fdinfo, FdinfoRead};
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
+use crate::record::FileRecord;
 use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EXEC_PROBE, OWN_TGID_GLOBAL, PROBE_TABLE};
 use crate::types::DecoyKey;
 use aya::maps::{HashMap, MapData, MapError, PerCpuArray, RingBuf};
@@ -47,12 +49,21 @@ pub struct ProgramHandle {
 }
 
 
+pub struct DecoyRing {
+    pub ring: RingBuf<MapData>,
+    pub drops: PerCpuArray<MapData, u64>,
+    pub limiter: Limiter,
+    pub baseline: u64,
+}
+
+
 pub struct ProbeState {
     pub spec: ProbeSpec,
     pub ring: RingBuf<MapData>,
     pub drops: PerCpuArray<MapData, u64>,
     pub skipped: Option<PerCpuArray<MapData, u64>>,
     pub decoys: Option<HashMap<MapData, DecoyKey, u64>>,
+    pub decoy_ring: Option<DecoyRing>,
     pub skipped_baseline: u64,
     pub limiter: Limiter,
     pub baseline: u64,
@@ -126,6 +137,10 @@ fn take_state(
                 .and_then(|map| HashMap::try_from(map).map_err(|_| LoadError::TakeMap(name)))
         })
         .transpose()?;
+    let decoy_ring = spec
+        .decoy_ring
+        .map(|(ring_name, drops_name)| take_decoy_ring(ebpf, ring_name, drops_name))
+        .transpose()?;
     let handle = program_handle(ebpf, spec);
     let (first, _) = classify_read(read_recursion_misses(handle.as_ref()));
     let recursion_unsupported = first == FdinfoRead::Unsupported;
@@ -138,6 +153,7 @@ fn take_state(
         drops,
         skipped,
         decoys,
+        decoy_ring,
         skipped_baseline: 0,
         limiter: Limiter::default(),
         baseline: 0,
@@ -146,6 +162,24 @@ fn take_state(
         unknown_log: UnknownLog::default(),
         started: Instant::now(),
         handle,
+    })
+}
+
+
+fn take_decoy_ring(ebpf: &mut Ebpf, ring_name: &'static str, drops_name: &'static str) -> Result<DecoyRing, LoadError> {
+    let ring = ebpf
+        .take_map(ring_name)
+        .ok_or(LoadError::TakeMap(ring_name))
+        .and_then(|map| RingBuf::try_from(map).map_err(|_| LoadError::TakeMap(ring_name)))?;
+    let drops = ebpf
+        .take_map(drops_name)
+        .ok_or(LoadError::TakeMap(drops_name))
+        .and_then(|map| PerCpuArray::try_from(map).map_err(|_| LoadError::TakeMap(drops_name)))?;
+    Ok(DecoyRing {
+        ring,
+        drops,
+        limiter: Limiter::default(),
+        baseline: 0,
     })
 }
 
@@ -387,6 +421,28 @@ fn drain_ring<Item>(state: &mut ProbeState, max_records: usize, decoder: &Decode
 }
 
 
+/// Drains the decoy ring of the file probe before anything else of that probe: its own cap, its own limiter that never limits, its own kernel drop count; nothing here touches the file ring.
+fn drain_decoy_ring(state: &mut ProbeState) -> Option<Drained<FileRecord>> {
+    let held = state.decoy_ring.as_mut()?;
+    let ring = &mut held.ring;
+    let mut raw = std::iter::from_fn(|| ring.next().map(|item| item.to_vec()));
+    let batch = decode_batch(&mut raw, &mut held.limiter, MAX_DECOY_DRAIN_PER_POLL, &DECOY_DECODER);
+    let current = read_dropped(&held.drops).ok();
+    let recursion = (&mut 0, FdinfoRead::Unsupported);
+    let (drained, warning) = finish_drain(
+        DECOY_PROBE_NAME,
+        batch,
+        MAX_DECOY_DRAIN_PER_POLL,
+        &mut held.baseline,
+        current,
+        DECOY_EVENTS_TEXT,
+        recursion,
+    );
+    warning.iter().for_each(|text| tracing::warn!("{DECOY_PROBE_NAME}: {text}"));
+    Some(drained)
+}
+
+
 fn drain_state(state: &mut ProbeState, max_records: usize) -> ProbeDrained {
     match state.spec.kind {
         RecordKind::Exec => ProbeDrained::Exec(drain_ring(state, max_records, &EXEC_DECODER)),
@@ -403,6 +459,7 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
         .iter_mut()
         .map(|state| {
             let decoy_hits = read_hits(state);
+            let decoy_drained = drain_decoy_ring(state);
             let drained = drain_state(state, max_records);
             let skipped = state
                 .skipped
@@ -413,6 +470,7 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
                 drained,
                 own_skipped: skipped,
                 decoy_hits,
+                decoy_drained,
             }
         })
         .collect()

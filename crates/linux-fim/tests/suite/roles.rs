@@ -19,8 +19,18 @@ fn table_with(roles: &str) -> String {
 fn default_table_loads() -> TestResult {
     let table = load_roles(&fs::read_to_string(DEFAULT_TABLE)?, &default_limits())?;
     let names: Vec<&str> = table.roles.iter().map(|role| role.name.as_str()).collect();
-    assert_eq!(names, ["server", "workstation"]);
-    assert!(table.roles.iter().all(|role| !role.watched.is_empty() && !role.honeytokens.is_empty()));
+    assert_eq!(names, ["server", "workstation", "homelab"]);
+    assert!(table.roles.iter().all(|role| !role.watched.is_empty()));
+    assert!(table
+        .roles
+        .iter()
+        .filter(|role| role.name != "homelab")
+        .all(|role| !role.honeytokens.is_empty()));
+    assert!(table
+        .roles
+        .iter()
+        .filter(|role| role.name == "homelab")
+        .all(|role| role.honeytokens.is_empty()));
     Ok(())
 }
 
@@ -58,8 +68,8 @@ fn a_table_at_the_cap_is_accepted() -> TestResult {
 #[test]
 fn invalid_yaml_and_unknown_keys_are_refused() -> TestResult {
     let unknown_key = format!("{VALID}    surprise: 1\n");
-    assert!(matches!(load_roles("version: [", &default_limits()), Err(TableError::Parse(_))));
-    assert!(matches!(load_roles(&unknown_key, &default_limits()), Err(TableError::Parse(_))));
+    assert!(matches!(load_roles("version: [", &default_limits()), Err(TableError::Parse { .. })));
+    assert!(matches!(load_roles(&unknown_key, &default_limits()), Err(TableError::Parse { .. })));
     Ok(())
 }
 

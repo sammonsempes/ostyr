@@ -91,3 +91,11 @@ pub type SilencesFn = std::sync::Arc<dyn Fn() -> std::sync::Arc<crate::model::Si
 
 /// Device and inode of a file: two index entries with the same pair name one file.
 pub type FileIdentity = (u64, u64);
+
+
+/// One send with one settings snapshot: `send_one` in production.
+pub type SendFn = fn(&crate::settings::TransportSettings, &crate::model::Channel, &crate::model::Message) -> Result<(), crate::error::TransportError>;
+
+
+/// The dispatch of one round, run after the poll while the lease is held.
+pub type DispatchHook<'hook> = &'hook dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'hook>>;

@@ -205,11 +205,18 @@ pub fn render_policy(role: &Role, limits: &Limits) -> Result<String, PolicyError
 
 /// Renders with an injected serialiser, so a test can make it fail.
 pub fn render_with(role: &Role, limits: &Limits, serialize: SerializeFn) -> Result<String, PolicyError> {
-    let documents = build_policies(role, limits)?
-        .iter()
-        .map(serialize)
-        .collect::<Result<Vec<String>, SerializeError>>()?;
+    let documents: Vec<String> = render_each_with(role, limits, serialize)?.into_iter().map(|(_, text)| text).collect();
     Ok(documents.join(DOCUMENT_SEPARATOR))
+}
+
+
+/// Each policy of the role as its name and its YAML document, with an injected serialiser.
+pub fn render_each_with(role: &Role, limits: &Limits, serialize: SerializeFn) -> Result<Vec<(String, String)>, PolicyError> {
+    let rendered = build_policies(role, limits)?
+        .iter()
+        .map(|policy| serialize(policy).map(|text| (policy.metadata.name.clone(), text)))
+        .collect::<Result<Vec<(String, String)>, SerializeError>>()?;
+    Ok(rendered)
 }
 
 

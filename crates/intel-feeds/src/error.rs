@@ -79,6 +79,10 @@ pub enum EntryError {
     Deleted,
     #[error("value holds a control character")]
     ControlCharacter,
+    #[error("a field holds a value of the wrong kind")]
+    BadValue,
+    #[error("timestamp is not in a form the feed writes, or out of range")]
+    OtxTimestamp,
 }
 
 
@@ -116,7 +120,7 @@ pub fn reason_key(error: &EntryError) -> &'static str {
         EntryError::Csv(_) => "malformed_csv",
         EntryError::NotAnObject => "not_an_object",
         EntryError::MissingField(_) => "missing_field",
-        EntryError::Timestamp { .. } | EntryError::TimestampRange { .. } => "invalid_timestamp",
+        EntryError::Timestamp { .. } | EntryError::TimestampRange { .. } | EntryError::OtxTimestamp => "invalid_timestamp",
         EntryError::Confidence { .. } => "invalid_confidence",
         EntryError::Canon(CanonError::TooBroad) => "too_broad",
         EntryError::Canon(_) => "invalid_value",
@@ -124,6 +128,7 @@ pub fn reason_key(error: &EntryError) -> &'static str {
         EntryError::NotForDetection => "not_for_detection",
         EntryError::Deleted => "deleted",
         EntryError::ControlCharacter => "control_character",
+        EntryError::BadValue => "bad_value",
     }
 }
 

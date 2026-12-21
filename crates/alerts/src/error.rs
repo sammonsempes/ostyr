@@ -29,6 +29,10 @@ pub enum StoreError {
     BadOriginalBytes,
     #[error("summary size fields are inconsistent")]
     BadSummary,
+    #[error("a dedupe key is 64 lowercase hexadecimal characters")]
+    BadDedupeKey,
+    #[error("a dedupe window is between {min_ms} and {max_ms} milliseconds")]
+    BadDedupeWindow { min_ms: i64, max_ms: i64 },
     #[error("alert id must be 64 lowercase hexadecimal characters")]
     BadId,
     #[error("page size must be between 1 and {limit}")]
