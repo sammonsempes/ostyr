@@ -10,7 +10,7 @@ use crate::limits::{
 use crate::model::AlertNotice;
 use crate::rows::{cell_int, cell_text};
 use crate::store::{run, valid_text};
-use crate::types::{AuditPurgeFn, BeatFn, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
+use crate::types::{AuditPurgeFn, BeatFn, DispatchHook, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
 use crate::validate::{check_between, check_name};
 use alerts::error::StoreError as AlertsError;
 use alerts::id::is_alert_id;
@@ -141,6 +141,7 @@ pub struct RoundHooks<'audit> {
     pub report: ReportFn,
     pub audit_purge: AuditPurgeFn<'audit>,
     pub beat: BeatFn<'audit>,
+    pub dispatch: DispatchHook<'audit>,
     pub record: &'audit Mutex<RoundRecord>,
     pub verdict: &'audit Cell<VerdictState>,
 }
@@ -550,6 +551,9 @@ pub async fn run_rounds<Executor, Pending>(
             (hooks.audit_purge)(counts);
         }
         (hooks.report)(&round);
+        if matches!(round.leased, Ok(true)) {
+            (hooks.dispatch)().await;
+        }
         let finished = *hooks.record.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = hooks.verdict.get();
         let state = next_verdict(previous, round_verdict(&finished, previous.verdict));

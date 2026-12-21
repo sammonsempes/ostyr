@@ -1,0 +1,209 @@
+use chrono::Utc;
+use core_pg::connect::connect;
+use core_pg::migrate::migrate;
+use core_pg::scope::{tenant_scope, TenantScope};
+use core_pg::settings::parse_settings;
+use oncall::alert::{Cell, FailureReason, Outcome, Param, Statement};
+use oncall::alert_source::SourceSettings;
+use oncall::backend::execute;
+use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySettings};
+use oncall::error::TransportError;
+use oncall::model::{Channel, Message};
+use oncall::rows::cell_int;
+use oncall::settings::TransportSettings;
+use oncall::store::{record_notification, MIGRATIONS, MIGRATION_NAMESPACE};
+use oncall::types::SendFn;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::io::{stderr, stdout, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio_postgres::Client;
+
+
+const USAGE: &str = "usage: oncall_ledger <pg.yaml>";
+
+
+const LEDGER_HOLDER: &str = "ledger-proof";
+
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+
+const ATTEMPTS: usize = 2;
+
+
+const PAGE: usize = 5;
+
+
+const INTERVAL_SECONDS: u64 = 10;
+
+
+const TIMEOUT_MILLIS: u64 = 1_000;
+
+
+const OPEN_SQL: &str = "INSERT INTO oncall_alerts (tenant, fingerprint, state, opened_at) VALUES ($1, $2, 'open', now()) RETURNING id";
+
+
+const DETAILS_SQL: &str = "INSERT INTO oncall_alert_details (tenant, alert, severity, title, source_alert) VALUES ($1, $2, 'page', 'disk', $3)";
+
+
+const COUNT_SQL: &str = "SELECT count(*) FROM oncall_notifications WHERE tenant = $1 AND alert = $2 AND outcome = $3";
+
+
+fn ok_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+    Ok(())
+}
+
+
+fn fail_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+    Err(TransportError::Status)
+}
+
+
+struct Lab {
+    client: Client,
+    tenant: String,
+    scope: TenantScope,
+    dir: tempfile::TempDir,
+}
+
+
+async fn open_lab(path: &Path, name: &str) -> Result<Lab, Box<dyn Error>> {
+    let settings = parse_settings(&std::fs::read_to_string(path)?, &path.display().to_string())?;
+    let client = connect(&settings).await?;
+    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, DEADLINE).await?;
+    let tenant = format!("ledger{}{}", Utc::now().timestamp_micros(), name);
+    let dir = tempdir()?;
+    std::fs::write(
+        dir.path().join("hook.yaml"),
+        format!("name: pager\ntenant: {tenant}\nkind: webhook\ntarget: https://localhost:1/hook\n"),
+    )?;
+    let scope = tenant_scope(&tenant)?;
+    Ok(Lab { client, tenant, scope, dir })
+}
+
+
+async fn run(lab: &Lab, sql: &'static str, params: Vec<Param>) -> Result<Vec<Vec<Cell>>, Box<dyn Error>> {
+    Ok(execute(&lab.client, DEADLINE, lab.scope.clone(), Statement { sql, params }).await?)
+}
+
+
+async fn seed_alert(lab: &Lab) -> Result<i64, Box<dyn Error>> {
+    let fingerprint = format!("alert:{}", lab.tenant);
+    let rows = run(lab, OPEN_SQL, vec![Param::Text(fingerprint.clone())]).await?;
+    let id = cell_int(rows.first().ok_or("no id")?, 0, "id")?;
+    run(lab, DETAILS_SQL, vec![Param::Int(id), Param::Text(fingerprint)]).await?;
+    Ok(id)
+}
+
+
+async fn count(lab: &Lab, alert: i64, outcome: &str) -> Result<i64, Box<dyn Error>> {
+    let rows = run(lab, COUNT_SQL, vec![Param::Int(alert), Param::Text(outcome.to_owned())]).await?;
+    Ok(cell_int(rows.first().ok_or("no count")?, 0, "count")?)
+}
+
+
+async fn round(lab: &Lab, send: SendFn) -> DispatchCounts {
+    let source = SourceSettings {
+        tenants: vec![lab.tenant.clone()],
+        max_per_poll: PAGE,
+        interval_seconds: INTERVAL_SECONDS,
+        severity_map: BTreeMap::from([("high".to_owned(), "page".to_owned())]),
+        added_at: BTreeMap::new(),
+    };
+    let notify = NotifySettings {
+        enabled: true,
+        channels_dir: lab.dir.path().to_path_buf(),
+        channels: vec!["hook.yaml".to_owned()],
+        send_names: vec!["page".to_owned()],
+        max_per_round: PAGE,
+        max_attempts: ATTEMPTS,
+        transport: TransportSettings {
+            timeout_millis: TIMEOUT_MILLIS,
+            ca_file: None,
+            secret_dirs: BTreeMap::new(),
+            smtp: None,
+        },
+    };
+    let holder = LEDGER_HOLDER.to_owned();
+    let context = DispatchContext {
+        notify: &notify,
+        source: &source,
+        holder: &holder,
+        send,
+        now: Utc::now,
+        still_enabled: &|| true,
+        audit: &|_entry| Ok(()),
+    };
+    let client = &lab.client;
+    let mut exec = |scope: &TenantScope, statement: Statement| execute(client, DEADLINE, scope.clone(), statement);
+    dispatch_round(&mut exec, &context).await
+}
+
+
+fn check(held: bool, what: &str) -> Result<(), Box<dyn Error>> {
+    if held {
+        writeln!(stdout(), "ok: {what}")?;
+        Ok(())
+    } else {
+        Err(format!("FAILED: {what}").into())
+    }
+}
+
+
+async fn sent_once(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "sent").await?;
+    let alert = seed_alert(&lab).await?;
+    check(round(&lab, ok_send).await.sent == 1, "the first round sends the alert")?;
+    check(round(&lab, ok_send).await.sent == 0, "a sent alert is not due again")?;
+    check(count(&lab, alert, "sent").await? == 1, "one sent row")
+}
+
+
+async fn capped(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "capped").await?;
+    let alert = seed_alert(&lab).await?;
+    check(round(&lab, fail_send).await.failed == 1, "the first failure is recorded")?;
+    check(round(&lab, fail_send).await.gave_up == 1, "the failure at the cap gives up")?;
+    check(round(&lab, fail_send).await.failed == 0, "an alert at the cap is not due again")?;
+    check(count(&lab, alert, "failed").await? == ATTEMPTS as i64, "max_attempts failed rows")
+}
+
+
+async fn below_cap(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "below").await?;
+    let alert = seed_alert(&lab).await?;
+    let reason = Outcome::Failed {
+        reason: FailureReason::SenderFailed,
+    };
+    let client = &lab.client;
+    let mut exec = |scope: &TenantScope, statement: Statement| execute(client, DEADLINE, scope.clone(), statement);
+    record_notification(&mut exec, &lab.scope, alert, "pager", &reason, Utc::now()).await?;
+    check(round(&lab, ok_send).await.sent == 1, "an alert below the cap is due again")?;
+    check(count(&lab, alert, "sent").await? == 1, "one sent row")
+}
+
+
+async fn scenario(path: &Path) -> Result<(), Box<dyn Error>> {
+    sent_once(path).await?;
+    capped(path).await?;
+    below_cap(path).await
+}
+
+
+fn main() -> std::io::Result<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [settings] => {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            match runtime.block_on(scenario(Path::new(settings))) {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(error) => writeln!(stderr(), "{error}").map(|()| ExitCode::FAILURE),
+            }
+        }
+        _ => writeln!(stderr(), "{USAGE}").map(|()| ExitCode::FAILURE),
+    }
+}
