@@ -180,6 +180,10 @@ pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds, Optio
 pub type SessionAudit<'run> = dyn FnMut(&str, &str) + 'run;
 
 
+/// Tells the caller that the session is over, before the disk is waited for: it must return at once.
+pub type EndNotice<'run> = dyn FnMut(crate::session::CloseReason) + 'run;
+
+
 pub type Job = Box<dyn FnOnce() + Send + 'static>;
 
 
