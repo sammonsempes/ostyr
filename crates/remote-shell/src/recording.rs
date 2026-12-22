@@ -206,6 +206,12 @@ pub enum RecordingError {
 
 pub struct RecordingWriter<'a> {
     pub(crate) write: &'a mut dyn Write,
+    pub(crate) chain: FrameChain,
+}
+
+
+/// The hash chain alone, with no file: it returns the bytes of each frame for whoever writes them.
+pub struct FrameChain {
     pub(crate) prev: ChainHash,
     pub(crate) next_seq: u64,
     pub(crate) last_at: i64,
@@ -323,41 +329,38 @@ pub fn encode_frame(prev: &ChainHash, seq: u64, at: i64, payload: &FramePayload)
 }
 
 
-fn append_frame(writer: &mut RecordingWriter<'_>, payload: &FramePayload, at: i64) -> Result<ChainHash, RecordingError> {
-    if writer.closed {
+fn chain_append(chain: &mut FrameChain, payload: &FramePayload, at: i64) -> Result<(Vec<u8>, ChainHash), RecordingError> {
+    if chain.closed {
         Err(RecordingError::Closed)
-    } else if at < writer.last_at {
+    } else if at < chain.last_at {
         Err(RecordingError::TimeWentBack)
     } else {
-        let frame = encode_frame(&writer.prev, writer.next_seq, at, payload)?;
-        let total = writer.bytes + frame.len() as u64;
-        if total > writer.limits.max_recording_bytes || writer.next_seq >= writer.limits.max_frames {
+        let frame = encode_frame(&chain.prev, chain.next_seq, at, payload)?;
+        let total = chain.bytes + frame.len() as u64;
+        if total > chain.limits.max_recording_bytes || chain.next_seq >= chain.limits.max_frames {
             Err(RecordingError::Full)
         } else {
-            writer.write.write_all(&frame).map_err(RecordingError::Write)?;
-            writer.write.flush().map_err(RecordingError::Write)?;
-            writer.prev = frame_hash(&frame);
-            writer.next_seq += 1;
-            writer.last_at = at;
-            writer.bytes = total;
-            Ok(writer.prev)
+            chain.prev = frame_hash(&frame);
+            chain.next_seq += 1;
+            chain.last_at = at;
+            chain.bytes = total;
+            Ok((frame, chain.prev))
         }
     }
 }
 
 
-fn append(writer: &mut RecordingWriter<'_>, payload: &FramePayload, at: i64) -> Result<ChainHash, RecordingError> {
-    let result = append_frame(writer, payload, at);
-    writer.closed = writer.closed || result.is_err();
+fn chain_step(chain: &mut FrameChain, payload: &FramePayload, at: i64) -> Result<(Vec<u8>, ChainHash), RecordingError> {
+    let result = chain_append(chain, payload, at);
+    chain.closed = chain.closed || result.is_err();
     result
 }
 
 
-/// Writes and flushes the header frame at once, as `push` does each frame; any error means the caller must end the session (`RecordingFailed`).
-pub fn new_writer<'a>(write: &'a mut dyn Write, header: &Header, limits: Limits) -> Result<RecordingWriter<'a>, RecordingError> {
+/// The chain and its header frame; any error means the caller must end the session (`RecordingFailed`).
+pub fn chain_open(header: &Header, limits: Limits) -> Result<(FrameChain, Vec<u8>), RecordingError> {
     check_limits(&limits)?;
-    let mut writer = RecordingWriter {
-        write,
+    let mut chain = FrameChain {
         prev: GENESIS_HASH,
         next_seq: 0,
         last_at: header.opened_at,
@@ -365,32 +368,67 @@ pub fn new_writer<'a>(write: &'a mut dyn Write, header: &Header, limits: Limits)
         limits,
         closed: false,
     };
-    append(&mut writer, &FramePayload::Header(header.clone()), header.opened_at)?;
-    Ok(writer)
+    let (frame, _hash) = chain_step(&mut chain, &FramePayload::Header(header.clone()), header.opened_at)?;
+    Ok((chain, frame))
 }
 
 
-pub fn push(writer: &mut RecordingWriter<'_>, direction: Direction, bytes: &[u8], at: i64) -> Result<(), RecordingError> {
-    if writer.closed {
+pub fn chain_push(chain: &mut FrameChain, direction: Direction, bytes: &[u8], at: i64) -> Result<Vec<u8>, RecordingError> {
+    if chain.closed {
         Err(RecordingError::Closed)
     } else if bytes.len() > MAX_FRAME_BYTES {
-        writer.closed = true;
+        chain.closed = true;
         Err(RecordingError::FrameTooLarge)
     } else {
         let payload = FramePayload::Data {
             direction,
             bytes: bytes.to_vec(),
         };
-        append(writer, &payload, at).map(|_hash| ())
+        chain_step(chain, &payload, at).map(|(frame, _hash)| frame)
     }
+}
+
+
+/// The trailer frame and the final hash, which the storage slice records in the audit.
+pub fn chain_close(chain: &mut FrameChain, reason: &str, at: i64) -> Result<(Vec<u8>, ChainHash), RecordingError> {
+    let payload = FramePayload::Trailer { reason: reason.to_string() };
+    let result = chain_step(chain, &payload, at)?;
+    chain.closed = true;
+    Ok(result)
+}
+
+
+/// Writes and flushes one frame; a write error latches the chain, so every later frame is refused.
+fn write_frame(writer: &mut RecordingWriter<'_>, frame: &[u8]) -> Result<(), RecordingError> {
+    let result = writer
+        .write
+        .write_all(frame)
+        .and_then(|()| writer.write.flush())
+        .map_err(RecordingError::Write);
+    writer.chain.closed = writer.chain.closed || result.is_err();
+    result
+}
+
+
+/// Writes and flushes the header frame at once, as `push` does each frame; any error means the caller must end the session (`RecordingFailed`).
+pub fn new_writer<'a>(write: &'a mut dyn Write, header: &Header, limits: Limits) -> Result<RecordingWriter<'a>, RecordingError> {
+    let (chain, frame) = chain_open(header, limits)?;
+    let mut writer = RecordingWriter { write, chain };
+    write_frame(&mut writer, &frame)?;
+    Ok(writer)
+}
+
+
+pub fn push(writer: &mut RecordingWriter<'_>, direction: Direction, bytes: &[u8], at: i64) -> Result<(), RecordingError> {
+    let frame = chain_push(&mut writer.chain, direction, bytes, at)?;
+    write_frame(writer, &frame)
 }
 
 
 /// Writes and flushes the trailer, and returns the final hash, which the storage slice records in the audit.
 pub fn close(writer: &mut RecordingWriter<'_>, reason: &str, at: i64) -> Result<ChainHash, RecordingError> {
-    let payload = FramePayload::Trailer { reason: reason.to_string() };
-    let hash = append(writer, &payload, at)?;
-    writer.closed = true;
+    let (frame, hash) = chain_close(&mut writer.chain, reason, at)?;
+    write_frame(writer, &frame)?;
     Ok(hash)
 }
 
