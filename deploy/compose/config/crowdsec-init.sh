@@ -3,12 +3,9 @@ set -eu
 umask 0277
 readonly STATE=/var/lib/ostyr-crowdsec-state
 readonly CREDENTIALS="$STATE/db/local_api_credentials.yaml"
-readonly KEY="$STATE/bouncer/bouncer.key"
-readonly KEY_NEW="$STATE/bouncer/bouncer.key.new"
-readonly BOUNCER=caddy
 
 bouncer_registered() {
-    cscli bouncers list -o raw | cut -d, -f1 | grep -qxF "$BOUNCER"
+    cscli bouncers list -o raw | cut -d, -f1 | grep -qxF "$1"
 }
 
 machine_registered() {
@@ -27,17 +24,22 @@ else
         exit 1
     fi
 fi
-if [ -f "$KEY" ]; then
-    if ! bouncer_registered; then
-        echo "crowdsecinit: bouncer.key exists but the bouncer $BOUNCER is not in the database: refusing to register it again, remove the volume crowdsecstate to start again" >&2
-        exit 1
+ensure_bouncer() {
+    if [ -f "$2" ]; then
+        if ! bouncer_registered "$1"; then
+            echo "crowdsecinit: bouncer.key exists but the bouncer $1 is not in the database: refusing to register it again, $3" >&2
+            exit 1
+        fi
+    else
+        if bouncer_registered "$1"; then
+            cscli bouncers delete "$1" >/dev/null
+        fi
+        rm -f "$2.new"
+        cscli bouncers add "$1" -o raw >"$2.new"
+        chmod 0440 "$2.new"
+        mv "$2.new" "$2"
     fi
-else
-    if bouncer_registered; then
-        cscli bouncers delete "$BOUNCER" >/dev/null
-    fi
-    rm -f "$KEY_NEW"
-    cscli bouncers add "$BOUNCER" -o raw >"$KEY_NEW"
-    chmod 0440 "$KEY_NEW"
-    mv "$KEY_NEW" "$KEY"
-fi
+}
+
+ensure_bouncer caddy "$STATE/bouncer/bouncer.key" "remove the volume crowdsecstate to start again"
+ensure_bouncer caddy-own "$STATE/bouncer-own/bouncer.key" "remove the volumes crowdsecstate and crowdsecownkey to start again"
