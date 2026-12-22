@@ -119,11 +119,22 @@ fn write_executables() -> Result<PathBuf, String> {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .map_err(|error| error.to_string())?
         .keep();
-    fs::copy("/usr/bin/echo", dir.join("echo")).map_err(|error| error.to_string())?;
-    let broken = dir.join("broken");
-    fs::write(&broken, "#!/nonexistent/interpreter\n").map_err(|error| error.to_string())?;
-    fs::set_permissions(&broken, fs::Permissions::from_mode(WORLD_READABLE)).map_err(|error| error.to_string())?;
+    install_executable(Path::new("/usr/bin/echo"), &dir.join("echo"))?;
+    let source = dir.join("broken.source");
+    fs::write(&source, "#!/nonexistent/interpreter\n").map_err(|error| error.to_string())?;
+    install_executable(&source, &dir.join("broken"))?;
     Ok(dir)
+}
+
+
+fn install_executable(source: &Path, target: &Path) -> Result<(), String> {
+    let status = Command::new("/usr/bin/install")
+        .args(["-m", "755"])
+        .arg(source)
+        .arg(target)
+        .status()
+        .map_err(|error| error.to_string())?;
+    status.success().then_some(()).ok_or(format!("install failed: {status}"))
 }
 
 
@@ -133,7 +144,6 @@ pub fn executable(name: &str) -> Result<PathBuf, Box<dyn Error>> {
 
 
 pub fn tree() -> Result<TempDir, Box<dyn Error>> {
-    executable("echo")?;
     Ok(tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
 }
 
@@ -936,7 +946,6 @@ fn the_listing_counts_only_ostyr_fim_names() -> TestResult {
 
 #[test]
 fn the_real_listing_runs_the_binary_and_fails_closed() -> TestResult {
-    executable("echo")?;
     assert_eq!(list_from("/bin/echo", TEST_DEADLINE)?, "tracingpolicy list\n");
     assert!(list_from("/bin/false", TEST_DEADLINE).is_err());
     assert!(list_from("/nonexistent/tetra", TEST_DEADLINE).is_err());
@@ -947,7 +956,6 @@ fn the_real_listing_runs_the_binary_and_fails_closed() -> TestResult {
 
 #[test]
 fn a_listing_that_never_returns_is_cut_at_the_deadline_and_fails_closed() -> TestResult {
-    executable("echo")?;
     let hang = format!("{}/tests/fixtures/tetra-hang.sh", env!("CARGO_MANIFEST_DIR"));
     let failure = list_from(&hang, Duration::ZERO).err().ok_or("a hanging listing succeeded")?;
     assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
@@ -957,7 +965,6 @@ fn a_listing_that_never_returns_is_cut_at_the_deadline_and_fails_closed() -> Tes
 
 #[test]
 fn an_endless_listing_is_refused_as_too_long() -> TestResult {
-    executable("echo")?;
     let failure = list_from("/usr/bin/yes", TEST_DEADLINE).err().ok_or("an endless listing succeeded")?;
     assert!(failure.to_string().contains("too long"));
     Ok(())
@@ -984,7 +991,6 @@ fn a_failed_output_rename_leaves_no_staged_file() -> TestResult {
 
 #[test]
 fn the_os_listing_reads_the_host_without_failing_on_a_missing_tetra() -> TestResult {
-    executable("echo")?;
     let listing = os_list_policies();
     assert!(listing.map_or(true, |text| loaded_count(&text) < usize::MAX));
     Ok(())
@@ -1067,7 +1073,6 @@ fn a_failed_cleanup_keeps_the_refusal_that_started_it() -> TestResult {
 
 #[test]
 fn a_group_already_gone_or_a_child_already_reaped_is_not_a_failure() -> TestResult {
-    executable("echo")?;
     assert!(group_outcome(Ok(())).is_none());
     assert!(group_outcome(Err(Errno::SRCH)).is_none());
     assert!(group_outcome(Err(Errno::PERM)).is_some());
@@ -1122,7 +1127,6 @@ fn drain_to_end(held: &mut File) -> io::Result<bool> {
 
 #[test]
 fn waiting_for_an_exit_stops_at_the_deadline_and_sees_an_exit() -> TestResult {
-    executable("echo")?;
     let mut running = Command::new("/bin/sleep").arg("3600").spawn()?;
     let timed_out = wait_until(&mut running, Instant::now()).err().ok_or("a running child exited")?;
     assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);

@@ -662,7 +662,6 @@ fn a_tool_runs_with_its_output_and_exit_code() -> TestResult {
 
 #[test]
 fn a_tool_that_hangs_or_floods_is_cut() -> TestResult {
-    executable("echo")?;
     let hang = format!("{}/tests/fixtures/tetra-hang.sh", env!("CARGO_MANIFEST_DIR"));
     let hung = run_tool(&hang, &[], Duration::ZERO).err().ok_or("a hanging tool succeeded")?;
     assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
