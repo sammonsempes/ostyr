@@ -229,6 +229,10 @@ fn the_readme_gives_the_retention_upgrade_that_works() -> Result<(), Box<dyn std
         "drops the whole part when that date passes",
         "past the old retention may be deleted by a background merge",
         "`schema` can delete any event",
+        "inside both retentions",
+        "redo step 3 first",
+        "Replace the 10 of `sleep 10` by `insert_timeout_ms`",
+        "also allows `REMOVE TTL`",
         "check that its store answers",
         "do not send it again",
         "`insert_timeout_ms`",
@@ -248,6 +252,7 @@ fn the_readme_gives_the_retention_upgrade_that_works() -> Result<(), Box<dyn std
         "SHOW GRANTS FOR",
         "SHOW CREATE USER",
         "STOP TTL MERGES",
+        "inside the old retention are kept",
         "`MATERIALIZE TTL` is not needed",
         "no row is deleted before its new expiry",
     ]
@@ -303,6 +308,126 @@ fn the_readme_runs_the_statements_in_order_and_reads_back() -> Result<(), Box<dy
             "ttl-4.sql",
         ],
         runs
+    );
+    Ok(())
+}
+
+
+fn bash_blocks(step: &str) -> Result<Vec<&'static str>, Box<dyn std::error::Error>> {
+    let (_, after) = COMPOSE_README
+        .split_once(RETENTION_HEADING)
+        .ok_or("the README lacks the retention section")?;
+    let section = after.split("\n### ").next().ok_or("the retention section is empty")?;
+    let (_, from_step) = section.split_once(&format!("\nStep {step}. ")).ok_or("the README lacks a step")?;
+    let body = from_step.split("\nStep ").next().ok_or("the step is empty")?;
+    body.split("\n```bash\n")
+        .skip(1)
+        .map(|block| {
+            block
+                .split_once("```\n")
+                .map(|(code, _)| code)
+                .ok_or_else(|| "unclosed bash block".into())
+        })
+        .collect()
+}
+
+
+#[test]
+fn step_1_defines_the_runner_and_the_read_only_statements() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        vec![concat!(
+            "run_as_schema() {\n",
+            "    docker compose run --rm --no-deps -T -v \"$PWD/$1:/etc/ostyr-schema/statement.sql:ro\" --entrypoint /bin/bash chschema -s ",
+            "<<'SCRIPT'\n",
+            "set -euo pipefail\n",
+            "umask 077\n",
+            "printf 'http_user=schema\\nhttp_password=%s\\nauth_no_challenge=on\\nca_certificate=/run/secrets/pg_ca\\n' \"$(cat ",
+            "/run/secrets/clickhouse_schema_password)\" >/tmp/wgetrc\n",
+            "export WGETRC=/tmp/wgetrc\n",
+            "wget --content-on-error --no-verbose --tries=1 --output-document=- --post-file=/etc/ostyr-schema/statement.sql ",
+            "'https://clickhouse:8443/?database=ostyr'\n",
+            "SCRIPT\n",
+            "}\n",
+            "for name in show grants undone upgrade 1 2 3 4; do install -m 0644 /dev/null \"ttl-$name.sql\"; done\n",
+            "printf 'SHOW CREATE TABLE events FORMAT TSVRaw\\n' >ttl-show.sql\n",
+            "printf 'SHOW GRANTS\\n' >ttl-grants.sql\n",
+            "printf \"SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = 'events' AND NOT is_done\\n\" ",
+            ">ttl-undone.sql\n",
+            "run_as_schema ttl-show.sql | grep '^TTL '\n",
+        ),],
+        bash_blocks("1")?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn step_3_adds_exactly_the_four_grants_and_recreates_clickhouse() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        vec![concat!(
+            "cat >ttl-grants.xml <<'GRANTS'\n",
+            "                <query>GRANT ALTER TTL ON ostyr.events</query>\n",
+            "                <query>GRANT ALTER MATERIALIZE TTL ON ostyr.events</query>\n",
+            "                <query>GRANT SELECT ON system.parts</query>\n",
+            "                <query>GRANT SELECT ON system.mutations</query>\n",
+            "GRANTS\n",
+            "sed -i '\\|<query>GRANT ALTER ADD COLUMN ON ostyr.events</query>|r ttl-grants.xml' secrets/clickhouse_users\n",
+            "docker compose up -d --force-recreate --wait clickhouse\n",
+        ),],
+        bash_blocks("3")?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn step_4_checks_each_statement_and_waits_for_inserts() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        vec![
+            concat!(
+                "install -m 0644 /dev/null ttl-cold.sql\n",
+                "printf \"SELECT max(\\`event.ingested\\`) FROM events WHERE _part IN (SELECT name FROM system.parts WHERE database = ",
+                "currentDatabase() AND table = 'events' AND active AND disk_name != 'default')\\n\" >ttl-cold.sql\n",
+                "run_as_schema ttl-cold.sql\n",
+            ),
+            concat!(
+                "run_as_schema ttl-1.sql\n",
+                "run_as_schema ttl-show.sql | grep -o 'materialize_ttl_recalculate_only = 1'\n",
+            ),
+            concat!("run_as_schema ttl-2.sql\n", "run_as_schema ttl-show.sql | grep '^TTL '\n",),
+            concat!("run_as_schema ttl-3.sql\n", "run_as_schema ttl-undone.sql\n",),
+            concat!("sleep 10\n", "run_as_schema ttl-4.sql\n",),
+        ],
+        bash_blocks("4")?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn step_5_removes_the_grants_and_recreates_clickhouse() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        vec![concat!(
+            "sed -i -e '\\|<query>GRANT ALTER TTL ON ostyr.events</query>|d' -e '\\|<query>GRANT ALTER MATERIALIZE TTL ON ",
+            "ostyr.events</query>|d' -e '\\|<query>GRANT SELECT ON system.parts</query>|d' -e '\\|<query>GRANT SELECT ON ",
+            "system.mutations</query>|d' secrets/clickhouse_users\n",
+            "docker compose up -d --force-recreate --wait clickhouse\n",
+        ),],
+        bash_blocks("5")?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn step_6_checks_the_grants_on_disk_and_on_the_server() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        vec![concat!(
+            "./init.sh <public-host>\n",
+            "run_as_schema ttl-grants.sql\n",
+            "rm -f ttl-*.sql ttl-grants.xml\n",
+        ),],
+        bash_blocks("6")?
     );
     Ok(())
 }

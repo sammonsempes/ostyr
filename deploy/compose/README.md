@@ -180,9 +180,9 @@ Changing the TTL alone is not enough: every part already written keeps the expir
 
 Before you start:
 
-- Rows already past the old retention may be deleted by a background merge at any time until the third statement ends, as the old policy asked. Rows still inside the old retention are kept.
+- Rows already past the old retention may be deleted by a background merge at any time until the third statement ends, as the old policy asked. Rows still inside both retentions are kept.
 - While the temporary grants of step 3 are in place, `schema` can delete any event, or those of one tenant only: do steps 3 to 6 in one go.
-- The whole procedure can be run twice. If it stops between the second and the third statement, the old dates are still in place: run the third statement again.
+- The whole procedure can be run twice. If it stops between the second and the third statement, the old dates are still in place: run the third statement again; if the grants were already removed, redo step 3 first.
 
 Run every step as root in this directory, in one shell, in order. If step 3 or 4 fails, still do steps 5 and 6.
 
@@ -256,7 +256,7 @@ run_as_schema ttl-3.sql
 run_as_schema ttl-undone.sql
 ```
 
-Then wait `insert_timeout_ms` of `config/siem-ingest.yaml` (10 s when the file does not set it, 300 s at most), because an insert that began before the new TTL may still land with the old expiry, and read back the number of parts whose expiry is not the new one:
+Then wait `insert_timeout_ms` of `config/siem-ingest.yaml` (10 s when the file does not set it, 300 s at most), because an insert that began before the new TTL may still land with the old expiry, and read back the number of parts whose expiry is not the new one. Replace the 10 of `sleep 10` by `insert_timeout_ms` in seconds when it is higher (300 at most):
 
 ```bash
 sleep 10
@@ -285,7 +285,7 @@ GRANT SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW ON ostyr.* TO s
 GRANT ALTER ADD COLUMN, ALTER SETTINGS ON ostyr.events TO schema
 ```
 
-Do not skip this step: Compose loads `secrets/clickhouse_users` without checking it and `chschema` starts as usual with a grant too many, so nothing warns about a grant left behind, and `schema`, the account `chschema` uses at every start, could then shorten the retention and have events deleted.
+Do not skip this step: Compose loads `secrets/clickhouse_users` without checking it and `chschema` starts as usual with a grant too many, so nothing warns about a grant left behind, and `schema`, the account `chschema` uses at every start, could then shorten the retention and have events deleted. `ALTER TTL` also allows `REMOVE TTL`: a grant left behind can stop expiry as well as delete events.
 
 ### Vulnerability feeds
 
