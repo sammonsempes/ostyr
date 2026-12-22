@@ -2,7 +2,7 @@ use crate::support::{captured_logs, scoped_logging};
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_linux::cursor::open_state_dir;
-use agent_linux::docker_logs::{docker_round, log_counts, DIR_FLAGS};
+use agent_linux::docker_logs::{docker_round, log_counts, store_cursor, DIR_FLAGS};
 use agent_linux::docker_names::{
     config_judged, count_keys, fault_counts, label_of, next_names, open_config, parse_names, read_bounded, read_names, NamesFault, CONFIG_FILE,
     MAX_CONFIG_BYTES, MAX_LABELS, NAME_REFRESH_ROUNDS,
@@ -23,7 +23,7 @@ use tempfile::{tempdir, TempDir};
 const ID_CHARS: usize = 64;
 
 
-const SECRET: &str = "SECRETMARK";
+pub const SECRET: &str = "SECRETMARK";
 
 
 const OVER_BYTES: usize = 300;
@@ -35,7 +35,7 @@ const OVER_CHARS: usize = 65;
 const LABEL_FLOOD: usize = 100_000;
 
 
-const LABEL_EDGE: usize = 257;
+pub const LABEL_EDGE: usize = 257;
 
 
 const BIG_FILE: u64 = 2_097_152;
@@ -131,6 +131,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
         host: None,
+        store: store_cursor,
     };
     Ok(Rig { dir, env, containers })
 }
@@ -145,7 +146,7 @@ fn enabled(rig: &Rig) -> DockerLogsSettings {
 }
 
 
-fn id_of(letter: char) -> String {
+pub fn id_of(letter: char) -> String {
     letter.to_string().repeat(ID_CHARS)
 }
 
@@ -155,13 +156,18 @@ fn line(number: usize) -> String {
 }
 
 
-fn config(id: &str, name: &str, labels: &str) -> String {
+pub fn config(id: &str, name: &str, labels: &str) -> String {
     format!(r#"{{"ID":"{id}","Name":{name},"Config":{{"Env":["PASSWORD={SECRET}"],"Labels":{labels}}},"Path":"sleep"}}"#)
 }
 
 
 fn container(rig: &Rig, id: &str, text: &str) -> io::Result<PathBuf> {
-    let directory = rig.containers.join(id);
+    container_in(&rig.containers, id, text)
+}
+
+
+pub fn container_in(containers: &Path, id: &str, text: &str) -> io::Result<PathBuf> {
+    let directory = containers.join(id);
     fs::create_dir_all(&directory)?;
     fs::write(directory.join(format!("{id}-json.log")), format!("{}\n", line(0)))?;
     let path = directory.join(CONFIG_FILE);
