@@ -51,6 +51,12 @@ const OVER_LOCAL_BYTES: usize = 65;
 const HALF: usize = 2;
 
 
+const LEADING_ROUTES: usize = 2;
+
+
+const UNPROXIED_ROUTES: usize = 3;
+
+
 const PROXIED_ROUTES: usize = 2;
 
 
@@ -146,7 +152,8 @@ fn hsts_is_on_proxied_routes_only() -> Result<(), Box<dyn Error>> {
     let headers: Vec<Option<&Value>> = routes.iter().map(|route| route.pointer("/handle/0/headers/response/set")).collect();
     assert_eq!(headers.first(), Some(&None));
     assert_eq!(headers.last(), Some(&None));
-    let proxied: Vec<&Option<&Value>> = headers.iter().skip(1).take(headers.len() - HALF).collect();
+    assert_eq!(headers.get(1), Some(&None));
+    let proxied: Vec<&Option<&Value>> = headers.iter().skip(LEADING_ROUTES).take(headers.len() - UNPROXIED_ROUTES).collect();
     assert_eq!(proxied.len(), PROXIED_ROUTES);
     assert!(proxied
         .iter()

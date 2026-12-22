@@ -9,15 +9,16 @@ use crate::error::WafError;
 use crate::limits::{
     ACCESS_LOGGER, ACCESS_LOGGER_FULL, ACCESS_LOG_FILE, ACCESS_LOG_LEVEL, ACCESS_LOG_MODE, ACCESS_LOG_OUTPUT, ACME_MODULE, ANY_VALUE,
     API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, AUTH_DIAL_TIMEOUT, AUTH_FORWARDED_PLACEHOLDER,
-    AUTH_HEALTH_INTERVAL, AUTH_HEALTH_PATH, AUTH_RESPONSE_TIMEOUT, AUTH_REWRITE_METHOD, COOKIE_HEADER, CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE,
-    FILTER_REGEXP, FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FORWARDED_HOST_HEADER, FORWARDED_HOST_VALUE,
-    FORWARDED_METHOD_HEADER, FORWARDED_URI_HEADER, FRONT_KEY_PLACEHOLDER, HEADERS_HANDLER, HSTS_HEADER, HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE,
-    IPV6_FORWARDED, IPV6_PATTERN, LAPI_URL, LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAP_HANDLER, MAX_FILE_BYTES,
-    MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PEER_PLACEHOLDER, PORT_SERVER_PREFIX, PROTOCOL_MIN,
-    PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS,
-    REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER, REMOTE_USER_HEADER, REMOTE_USER_PLACEHOLDER, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD,
-    RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS, SPOOFED_HEADERS, SSO_COOKIE_PATTERN,
-    SSO_EXCHANGE_PATH, STATIC_RESPONSE, STATUS_CLASS_SUCCESS, TRANSPORT_PROTOCOL, VARS_HANDLER, VERIFY_PATH, WRITE_TIMEOUT,
+    AUTH_HEALTH_INTERVAL, AUTH_HEALTH_PATH, AUTH_RESPONSE_TIMEOUT, AUTH_REWRITE_METHOD, CONNECTION_HEADER, CONNECTION_REMOTE_PATTERN, COOKIE_HEADER,
+    CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE, FILTER_REGEXP, FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH,
+    FORWARDED_HOST_HEADER, FORWARDED_HOST_VALUE, FORWARDED_METHOD_HEADER, FORWARDED_URI_HEADER, FRONT_KEY_PLACEHOLDER, HEADERS_HANDLER, HSTS_HEADER,
+    HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE, IPV6_FORWARDED, IPV6_PATTERN, LAPI_URL, LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT,
+    LOOP_DETECTED, MAP_HANDLER, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND,
+    PEER_PLACEHOLDER, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT,
+    REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS, REMOTE_GROUPS_HEADER, REMOTE_GROUPS_PLACEHOLDER, REMOTE_USER_HEADER,
+    REMOTE_USER_PLACEHOLDER, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD, RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME,
+    SERVER_PROTOCOLS, SPOOFED_HEADERS, SSO_COOKIE_PATTERN, SSO_EXCHANGE_PATH, STATIC_RESPONSE, STATUS_CLASS_SUCCESS, TRANSPORT_PROTOCOL,
+    UPGRADE_HEADER, UPGRADE_KEPT, UPGRADE_PATTERN, VARS_HANDLER, VERIFY_PATH, WRITE_TIMEOUT,
 };
 use crate::model::{Budget, ForwardAuth, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -122,14 +123,29 @@ pub fn forwarded_map() -> Handle {
 }
 
 
-/// Deletes from the client request every field that could pose as the auth decision, before the auth call and the upstream call.
+/// Before the auth call: deletes every client field that could pose as its decision, cleans `Connection` and keeps no `Upgrade` but `websocket`.
 pub fn spoof_guard() -> Handle {
     Handle::Edit(HeadersHandler {
         handler: HEADERS_HANDLER,
         request: RequestHeaders {
             set: BTreeMap::new(),
             delete: SPOOFED_HEADERS.iter().map(|name| (*name).to_string()).collect(),
-            replace: BTreeMap::new(),
+            replace: BTreeMap::from([
+                (
+                    CONNECTION_HEADER.to_string(),
+                    vec![Replacement {
+                        search_regexp: CONNECTION_REMOTE_PATTERN,
+                        replace: "",
+                    }],
+                ),
+                (
+                    UPGRADE_HEADER.to_string(),
+                    vec![Replacement {
+                        search_regexp: UPGRADE_PATTERN,
+                        replace: UPGRADE_KEPT,
+                    }],
+                ),
+            ]),
         },
     })
 }
@@ -392,6 +408,28 @@ pub fn loop_route() -> CaddyRoute {
 }
 
 
+/// The second route, on every request: no `Upgrade` but `websocket` reaches the guards or an upstream, so no other protocol opens a tunnel.
+pub fn upgrade_route() -> CaddyRoute {
+    CaddyRoute {
+        matchers: Vec::new(),
+        handle: vec![Handle::Edit(HeadersHandler {
+            handler: HEADERS_HANDLER,
+            request: RequestHeaders {
+                set: BTreeMap::new(),
+                delete: Vec::new(),
+                replace: BTreeMap::from([(
+                    UPGRADE_HEADER.to_string(),
+                    vec![Replacement {
+                        search_regexp: UPGRADE_PATTERN,
+                        replace: UPGRADE_KEPT,
+                    }],
+                )]),
+            },
+        })],
+    }
+}
+
+
 /// The final route: whatever no route matched gets an explicit 404.
 pub fn not_found_route() -> CaddyRoute {
     CaddyRoute {
@@ -465,7 +503,7 @@ pub fn no_trust_install() -> PkiApp {
 }
 
 
-/// The server of one listen port: the loop route, then the routes with longer path keys first and ties in file order, then the 404.
+/// The server of one listen port: the loop route, the upgrade route, then the routes with longer path keys first and ties in file order, then the 404.
 pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowdsec: bool) -> Server {
     let hsts = tls.and_then(|value| value.hsts.as_deref());
     let secured = tls.is_some();
@@ -475,7 +513,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         .flat_map(|route| route_keys(route).into_iter().map(move |key| (*route, key)))
         .collect();
     entries.sort_by_key(|(_, key)| Reverse(key.len()));
-    let mut ordered: Vec<CaddyRoute> = vec![loop_route()];
+    let mut ordered: Vec<CaddyRoute> = vec![loop_route(), upgrade_route()];
     ordered.extend(exchange_for(routes, crowdsec));
     ordered.extend(entries.into_iter().map(|(route, key)| caddy_route(route, key, hsts, crowdsec)));
     ordered.push(not_found_route());
