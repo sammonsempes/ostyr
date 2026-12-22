@@ -2,6 +2,7 @@
 # Usage: tools/mutants-diff.sh <base> [package ...]
 # Runs cargo-mutants on the mutants that touch lines changed between <base> and HEAD, in each touched package, and prints one line per survivor.
 # JOBS=N (default 2) runs N parallel jobs, each in its own copy of the tree with its own target directory: one shared CARGO_TARGET_DIR gave false survivors (C11).
+# TMPDIR is set to target/mt: the copies under /tmp fail the trusted-program checks (world-writable ancestor), and a short name keeps unix socket paths under their limit.
 # With no package given, every package with a changed src file is used. Output goes to target/mutants-diff/. Install the tool with lab/install-cargo-mutants.sh.
 set -euo pipefail
 
@@ -32,6 +33,9 @@ fi
 out="$root/target/mutants-diff"
 rm -rf "$out"
 mkdir -p "$out"
+export TMPDIR="$root/target/mt"
+rm -rf "$TMPDIR"
+mkdir -p "$TMPDIR"
 git diff "$base...HEAD" -- '*.rs' >"$out/diff.patch"
 
 mapfile -t crate_dirs < <(git diff --name-only "$base...HEAD" -- 'crates/*/src/*' 'tools/*/src/*' | sed -n 's#^\(\(crates\|tools\)/[^/]*\)/.*#\1#p' | sort -u)
@@ -52,7 +56,7 @@ if [[ ${#packages[@]} -eq 0 ]]; then
 fi
 
 status=0
-"${wrap[@]+"${wrap[@]}"}" cargo mutants --in-diff "$out/diff.patch" "${packages[@]}" --jobs "$JOBS" --timeout "$TEST_TIMEOUT_SECONDS" \
+"${wrap[@]+"${wrap[@]}"}" cargo mutants --in-diff "$out/diff.patch" "${packages[@]}" --jobs "$JOBS" --gitignore true --timeout "$TEST_TIMEOUT_SECONDS" \
     --no-shuffle --output "$out" >"$out/run.log" 2>&1 || status=$?
 tail -n 3 "$out/run.log" >&2
 if [[ -f "$out/mutants.out/missed.txt" ]]; then
