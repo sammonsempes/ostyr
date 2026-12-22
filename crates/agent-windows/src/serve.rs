@@ -2,6 +2,7 @@
 
 use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platform_openers, read_agent_file, AgentFileError, Openers};
 use crate::agent_log::{log_lost_line, log_paths, unreported};
+use crate::av_scan::{av_scan_execute_fn, run_scan_worker, scan_permit, scan_queue};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::desktop::{desktop_execute_fn, desktop_queue, production_desktop, run_desktop_worker};
 use crate::desktop_handoff::SWEEP_FN;
@@ -936,13 +937,13 @@ pub fn start_watch(stage: &Arc<StageEnv>, spool: &Path, spawn: SpawnFn, receiver
 }
 
 
-/// The ping, status, isolate, kill, change-policy, update and open-desktop calls a session routes.
-pub const SESSION_CALLS: usize = 7;
+/// The ping, status, isolate, kill, change-policy, update, open-desktop and av-scan calls a session routes.
+pub const SESSION_CALLS: usize = 8;
 
 
 /// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
 pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify, healthy: &'a Notify) -> Executors<'a> {
-    let [ping, status, isolate, kill, change_policy, update, desktop] = calls;
+    let [ping, status, isolate, kill, change_policy, update, desktop, av_scan] = calls;
     Executors {
         ping: Some(ping),
         collect_status: Some(status),
@@ -951,6 +952,7 @@ pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart:
         change_policy: Some(change_policy),
         update: Some(update),
         desktop: Some(desktop),
+        av_scan: Some(av_scan),
         restart: Some(restart),
         healthy: Some(healthy),
         version: AGENT_WINDOWS_VERSION,
@@ -1008,6 +1010,8 @@ pub async fn start_with_isolation(
     .map_err(rounds_failed)?;
     let (queue, orders) = admin_queue();
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
+    let (scan_sender, scan_jobs) = scan_queue();
+    let scanning = run_scan_worker(scan_jobs, &env, run_fn, &stopping, MAX_ORDER_POLLS);
     let (desktop_sender, desktop_orders) = desktop_queue();
     let desktop_worker = tokio::spawn(run_desktop_worker(
         desktop_orders,
@@ -1021,6 +1025,7 @@ pub async fn start_with_isolation(
         let kill = kill_execute_fn(queue.clone());
         let policy = policy_execute_fn(queue.clone(), Arc::clone(&env.policy));
         let update = update_execute_fn(queue, Arc::clone(&env.update));
+        let av_scan = av_scan_execute_fn(scan_permit(), scan_sender);
         let desktop = desktop_execute_fn(
             Arc::new(AtomicBool::new(false)),
             desktop_sender,
@@ -1035,6 +1040,7 @@ pub async fn start_with_isolation(
                 policy.as_ref(),
                 update.as_ref(),
                 desktop.as_ref(),
+                av_scan.as_ref(),
             ],
             restart.as_ref(),
             healthy.as_ref(),
@@ -1051,7 +1057,7 @@ pub async fn start_with_isolation(
         .await;
         conclude(ended, worker, &stopping, stop_sender, hooks).await
     };
-    let concluded = tokio::join!(guarded, admin).0;
+    let concluded = tokio::join!(guarded, admin, scanning).0;
     relay.abort();
     desktop_worker.abort();
     update_exit(concluded, &update_ended)

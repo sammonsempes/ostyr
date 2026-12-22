@@ -1,7 +1,7 @@
 use crate::column::Column;
 use crate::error::SchemaError;
 use crate::identifier::{quote_identifier, validate_identifier};
-use crate::schema::{TENANT_COLUMN, TENANT_TIER_COLUMN, TIMESTAMP_COLUMN};
+use crate::schema::{INGESTED_COLUMN, TENANT_COLUMN, TENANT_TIER_COLUMN, TIMESTAMP_COLUMN};
 use crate::ttl::{render_ttl, TtlSettings};
 
 
@@ -48,7 +48,7 @@ fn render_settings(ttl: &TtlSettings) -> Result<String, SchemaError> {
 /// Renders the `CREATE TABLE` statement of the events table.
 pub fn render_create_table(table: &str, columns: &[Column], ttl: &TtlSettings) -> Result<String, SchemaError> {
     let table_name = quote_identifier(table)?;
-    [TIMESTAMP_COLUMN, TENANT_COLUMN, TENANT_TIER_COLUMN]
+    [TIMESTAMP_COLUMN, TENANT_COLUMN, TENANT_TIER_COLUMN, INGESTED_COLUMN]
         .iter()
         .try_for_each(|required| check_required(columns, required))?;
     check_unique(columns)?;

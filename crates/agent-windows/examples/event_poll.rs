@@ -1,7 +1,7 @@
 use agent_channel::model::DEFAULT_MAX_MESSAGE_BYTES;
 use agent_windows::cycle::{poll_cycle, sleep_seconds};
 use agent_windows::model::{
-    ChannelState, PollEnv, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, SECURITY, SYSMON, WEVTUTIL_PATH,
+    ChannelState, PollEnv, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
 use agent_windows::run::run_process;
 use core_export::ecs::to_json;
@@ -49,19 +49,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         seen: &mut seen,
     };
     let mut stdout = std::io::stdout();
-    let mut states = [ChannelState::default(), ChannelState::default()];
+    let mut states = [ChannelState::default(), ChannelState::default(), ChannelState::default()];
     (0..cycles).try_for_each(|cycle| {
         if drain_at == Some(cycle) {
             std::fs::remove_file(&spool)?;
         }
-        [SYSMON, SECURITY].iter().zip(states.iter_mut()).try_for_each(|(channel, state)| {
-            match poll_cycle(&mut env, channel, state, &mut |_| ()) {
+        KNOWN_CHANNELS
+            .iter()
+            .zip(states.iter_mut())
+            .try_for_each(|(channel, state)| match poll_cycle(&mut env, channel, state, &mut |_| ()) {
                 Ok(polls) => polls
                     .iter()
                     .try_for_each(|totals| writeln!(stdout, "cycle {cycle} {}: {totals:?}", channel.name)),
                 Err(error) => writeln!(stdout, "cycle {cycle} {}: error: {error:?}", channel.name),
-            }
-        })?;
+            })?;
         sleep_seconds(INTERVAL_SECONDS);
         Ok::<(), std::io::Error>(())
     })?;

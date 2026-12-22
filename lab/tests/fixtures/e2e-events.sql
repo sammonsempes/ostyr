@@ -163,9 +163,23 @@ CREATE TABLE IF NOT EXISTS ostyr.`events`
     `ostyr.exec_probe.container_gone` UInt64,
     `ostyr.exec_probe.container_unreadable` UInt64,
     `process.executable_cut` UInt8,
-    `service.name` String
+    `service.name` String,
+    `event.ingested` DateTime64(3, 'UTC'),
+    `ostyr.malware.name` String,
+    `ostyr.malware.severity` LowCardinality(String),
+    `ostyr.malware.action` LowCardinality(String),
+    `ostyr.malware.error_code` LowCardinality(String),
+    `ostyr.malware.raw_path` String,
+    `ostyr.scan.engine` LowCardinality(String),
+    `ostyr.scan.source` LowCardinality(String),
+    `ostyr.clamav.findings` Array(LowCardinality(String)),
+    `ostyr.clamav.engine_version` String,
+    `ostyr.clamav.database_version` String,
+    `ostyr.clamav.signature_age_seconds` UInt64,
+    `ostyr.clamav.freshclam_state` LowCardinality(String),
+    `file.hash.sha256` String
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
 ORDER BY (`tenant`, `@timestamp`)
-TTL toDateTime(`@timestamp`) + toIntervalDay(30) DELETE
+TTL toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC')))) + toIntervalDay(30) DELETE

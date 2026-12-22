@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use core_api::model::ApiIdentity;
 use fixture::{fixture, Fixture, NOBODY, READER, TENANT};
 use http::{body_json, get, login};
-use hunt_packs::events::{Cursor, EventView, EventsError, LimitKind, FETCH_ROWS, MAX_TIE_SKIP, PAGE_ROWS};
+use hunt_packs::events::{Cursor, EventView, EventsError, Filter, LimitKind, FETCH_ROWS, MAX_TIE_SKIP, PAGE_ROWS};
 use hunt_packs::events_api::{clickhouse_backend, events_access, events_document, events_failure, events_flow, joined, EVENTS_PATH};
 use hunt_packs::types::{EventsFn, NowMsFn};
 use metric_alerts::fetch::FetchSettings;
@@ -89,6 +89,7 @@ impl Write for Sink {
 fn event(time_ms: i64) -> EventView {
     EventView {
         time_ms,
+        ingested_ms: 0,
         host: "web-01".to_owned(),
         host_omitted: 0,
         kind: "event".to_owned(),
@@ -164,7 +165,7 @@ async fn a_full_page_names_the_next_cursor_and_the_identity_tenant_is_the_only_o
     let seen = lock(&calls).clone();
     assert_eq!(seen.len(), 1);
     let (tenant, request) = seen.first().ok_or("no call")?;
-    assert_eq!((tenant.as_str(), request.host.as_deref()), (TENANT, Some("web-01")));
+    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &Filter::Host("web-01".to_owned())));
     assert_eq!(
         request.cursor,
         Cursor {
@@ -421,5 +422,26 @@ async fn the_clickhouse_backend_sends_the_identity_tenant_and_hides_every_server
     assert!(!text.contains(MARKER) && !text.contains("CH-PASSWORD-1"));
     let logged = String::from_utf8(lock(&sink.0).clone())?;
     assert!(!logged.contains(MARKER) && !logged.contains("CH-PASSWORD-1"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_ip_read_is_one_first_page_with_no_cursor_whatever_the_reply_holds() -> TestResult {
+    let (fx, calls, token) = served(Ok(descending(FETCH_ROWS as usize, NOW_MS))).await?;
+    let response = get(&fx.router, "/events/search?window=15m&ip=192.0.2.1", Some(&token)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    assert_eq!(json.get("items").and_then(Value::as_array).map(Vec::len), Some(PAGE_ROWS));
+    assert_eq!(json.get("next_cursor"), Some(&Value::Null));
+    assert_eq!(json.get("tie_overflow"), Some(&Value::from(false)));
+    let seen = lock(&calls).clone();
+    let (tenant, request) = seen.first().ok_or("no call")?;
+    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &Filter::Ip("192.0.2.1".to_owned())));
+    let hosted = get(&fx.router, "/events/search?window=15m&ip=192.0.2.1&host=web-01", Some(&token)).await?;
+    assert_eq!(hosted.status(), StatusCode::BAD_REQUEST);
+    let walked = get(&fx.router, "/events/search?ip=192.0.2.1&cursor=1.2.3", Some(&token)).await?;
+    assert_eq!(walked.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(lock(&calls).len(), 1);
     Ok(())
 }

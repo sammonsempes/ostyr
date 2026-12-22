@@ -4617,6 +4617,8 @@ dependencies = [
  "hmac 0.12.1",
  "ipnet",
  "md-5",
+ "pg-fake",
+ "rcgen",
  "rustix 1.1.6",
  "serde",
  "serde-untagged",

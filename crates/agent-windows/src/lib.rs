@@ -2,6 +2,7 @@
 
 pub mod agent_file;
 pub mod agent_log;
+pub mod av_scan;
 pub mod created;
 pub mod cursor;
 pub mod cut;
