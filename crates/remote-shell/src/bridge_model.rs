@@ -1,7 +1,9 @@
 use crate::policy::ValidatedPolicy;
-use crate::recording::{Header, RecordingWriter};
+use crate::recorder_model::{Recorder, RecorderError, SendFault};
+use crate::recording::{FrameChain, Header, RecordingError};
 use crate::session::{CloseReason, SessionState};
-use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, ResizeSink, SessionAudit, TerminalSink};
+use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink};
+use std::time::Duration;
 use thiserror::Error;
 
 
@@ -76,13 +78,58 @@ pub struct BridgeOutcome {
     pub bytes: u64,
     pub row: RowClose,
     pub resizes_refused: u32,
+    pub recorder_detached: bool,
 }
 
 
-pub struct Live<'run, 'sink> {
+/// The recording side of one session: the writer thread's end, the two calls that reach it (injected) and their deadlines.
+pub struct RecordingEnd {
+    pub recorder: Recorder,
+    pub send: SendFn,
+    pub finish: FinishFn,
+    pub send_deadline: Duration,
+    pub finish_deadline: Duration,
+    pub failed: bool,
+    pub detached: bool,
+}
+
+
+/// Why a frame is not in the recording; the typed cause is kept.
+#[derive(Debug, Error)]
+pub enum RecordingFault {
+    #[error(transparent)]
+    Start(#[from] RecorderError),
+    #[error(transparent)]
+    Chain(#[from] RecordingError),
+    #[error(transparent)]
+    Send(#[from] SendFault),
+    #[error("recorder already failed")]
+    AlreadyFailed,
+}
+
+
+/// A session refused at its header: `frames` and `bytes` are what the chain handed to the recorder, at least what the file holds.
+#[derive(Debug)]
+pub struct BeginFault {
+    pub cause: RecordingFault,
+    pub frames: u64,
+    pub bytes: u64,
+}
+
+
+/// What closing the recording gave: the final hash only when the file is proved complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sealed {
+    pub final_hash: Option<ChainHash>,
+    pub detached: bool,
+}
+
+
+pub struct Live<'run> {
     pub policy: &'run ValidatedPolicy,
     pub header: Header,
-    pub writer: RecordingWriter<'sink>,
+    pub chain: FrameChain,
+    pub recording: RecordingEnd,
     pub ends: Ends<'run>,
     pub state: SessionState,
     pub note: Option<&'static str>,

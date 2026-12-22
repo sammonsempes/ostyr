@@ -3,9 +3,9 @@ mod common;
 
 use common::types::TestResult;
 use remote_shell::recording::{
-    check_limits, close, encode_frame, frame_hash, new_writer, parse_body, parse_payload, push, read_recording, Check, Direction, FramePayload,
-    Header, Limits, Recording, RecordingError, DEFAULT_MAX_FRAMES, FIXED_BODY_BYTES, GENESIS_HASH, MAX_BODY_BYTES, MAX_FIELD_BYTES,
-    MAX_FRAMES_CEILING, MAX_FRAME_BYTES, MAX_REASON_BYTES, MAX_RECORDING_BYTES_CEILING, PREFIX_BYTES,
+    chain_close, chain_open, chain_push, check_limits, close, encode_frame, frame_hash, new_writer, parse_body, parse_payload, push, read_recording,
+    Check, Direction, FramePayload, Header, Limits, Recording, RecordingError, DEFAULT_MAX_FRAMES, FIXED_BODY_BYTES, GENESIS_HASH, MAX_BODY_BYTES,
+    MAX_FIELD_BYTES, MAX_FRAMES_CEILING, MAX_FRAME_BYTES, MAX_REASON_BYTES, MAX_RECORDING_BYTES_CEILING, PREFIX_BYTES,
 };
 use remote_shell::types::ChainHash;
 use std::io::{self, Read, Write};
@@ -922,5 +922,43 @@ fn hostile_recordings_do_not_allocate_under_a_memory_limit() -> TestResult {
         .output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child test did not run");
+    Ok(())
+}
+
+
+#[test]
+fn the_chain_alone_gives_the_same_bytes_and_hash_as_the_writer() -> TestResult {
+    let (written, written_hash) = sample()?;
+    let (mut chain, mut bytes) = chain_open(&header(), Limits::default())?;
+    bytes.extend(chain_push(&mut chain, Direction::In, b"ls\n", AT_LS)?);
+    bytes.extend(chain_push(&mut chain, Direction::Out, b"file-a\n", AT_FILE)?);
+    bytes.extend(chain_push(&mut chain, Direction::In, b"exit\n", AT_EXIT)?);
+    let (trailer, hash) = chain_close(&mut chain, "user", AT_CLOSE)?;
+    bytes.extend(trailer);
+    assert_eq!(bytes, written);
+    assert_eq!(hash, written_hash);
+    assert_eq!(read(&bytes, &Limits::default())?.final_hash, hash);
+    assert!(matches!(
+        chain_push(&mut chain, Direction::In, b"x", AT_CLOSE),
+        Err(RecordingError::Closed)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_chain_latches_on_a_frame_error_and_refuses_bad_limits() -> TestResult {
+    let (mut chain, _header) = chain_open(&header(), Limits::default())?;
+    let huge = vec![0; MAX_FRAME_BYTES + 1];
+    assert!(matches!(
+        chain_push(&mut chain, Direction::In, &huge, AT_LS),
+        Err(RecordingError::FrameTooLarge)
+    ));
+    assert!(matches!(chain_close(&mut chain, "user", AT_LS), Err(RecordingError::Closed)));
+    let bad = Limits {
+        max_frames: 0,
+        ..Limits::default()
+    };
+    assert!(matches!(chain_open(&header(), bad), Err(RecordingError::Limits)));
     Ok(())
 }
