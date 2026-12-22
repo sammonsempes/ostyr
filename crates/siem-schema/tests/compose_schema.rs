@@ -195,8 +195,114 @@ fn a_chschema_run_never_alters_the_ttl_of_an_existing_table() -> Result<(), Sche
     assert_eq!(
         1,
         COMPOSE_SCHEMA
-            .matches("toDateTime(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(")
+            .matches("toDateTime(least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), ")
             .count()
+    );
+    Ok(())
+}
+
+
+const COMPOSE_README: &str = include_str!("../../../deploy/compose/README.md");
+
+
+const RETENTION_HEADING: &str = "### Upgrading the `events` retention\n";
+
+
+#[test]
+fn the_readme_gives_the_retention_upgrade_that_works() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, after) = COMPOSE_README
+        .split_once(RETENTION_HEADING)
+        .ok_or("the README lacks the retention section")?;
+    let section = after.split("\n### ").next().ok_or("the retention section is empty")?;
+    [
+        "SHOW CREATE TABLE events",
+        "--example print_modify_ttl -- --days ",
+        "--move-after ",
+        "--cold-volume ",
+        "--tier ",
+        "falls back to `--days`",
+        "for line in 1 2 3 4; do sed -n \"${line}p\" ttl-upgrade.sql >\"ttl-$line.sql\"; done",
+        "up -d --force-recreate --wait clickhouse",
+        "--entrypoint /bin/bash",
+        ":/etc/ostyr-schema/statement.sql:ro",
+        "chschema -s",
+        "drops the whole part when that date passes",
+        "past the old retention may be deleted by a background merge",
+        "`schema` can delete any event",
+        "check that its store answers",
+        "do not send it again",
+        "`insert_timeout_ms`",
+        "at most 5 times",
+        "SHOW GRANTS",
+        "GRANT ALTER ADD COLUMN, ALTER SETTINGS ON ostyr.events TO schema",
+        "./init.sh ",
+        "even if a statement failed",
+        "rm -f ttl-*.sql",
+    ]
+    .iter()
+    .for_each(|wanted| assert!(section.contains(wanted), "the retention section lacks {wanted}"));
+    [
+        "ALTER MODIFY TTL",
+        "even after a merge",
+        "restart clickhouse",
+        "SHOW GRANTS FOR",
+        "SHOW CREATE USER",
+        "STOP TTL MERGES",
+        "`MATERIALIZE TTL` is not needed",
+        "no row is deleted before its new expiry",
+    ]
+    .iter()
+    .for_each(|refused| assert!(!COMPOSE_README.contains(refused), "the README holds {refused}"));
+    Ok(())
+}
+
+
+#[test]
+fn the_readme_adds_and_removes_the_four_temporary_grants() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, after) = COMPOSE_README.split_once("\nStep 3. ").ok_or("the README lacks step 3")?;
+    let (added, rest) = after.split_once("\nStep 4. ").ok_or("the README lacks step 4")?;
+    let (_, last) = rest.split_once("\nStep 5. ").ok_or("the README lacks step 5")?;
+    let (removed, _) = last.split_once("\nStep 6. ").ok_or("the README lacks step 6")?;
+    [
+        "GRANT ALTER TTL ON ostyr.events",
+        "GRANT ALTER MATERIALIZE TTL ON ostyr.events",
+        "GRANT SELECT ON system.parts",
+        "GRANT SELECT ON system.mutations",
+    ]
+    .iter()
+    .for_each(|grant| {
+        assert_eq!(
+            1,
+            added.matches(&format!("\n                <query>{grant}</query>\n")).count(),
+            "step 3: {grant}"
+        );
+        assert_eq!(
+            1,
+            removed.matches(&format!("-e '\\|<query>{grant}</query>|d'")).count(),
+            "step 5: {grant}"
+        );
+    });
+    Ok(())
+}
+
+
+#[test]
+fn the_readme_runs_the_statements_in_order_and_reads_back() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, after) = COMPOSE_README.split_once("\nStep 4. ").ok_or("the README lacks step 4")?;
+    let (step, _) = after.split_once("\nStep 5. ").ok_or("the README lacks step 5")?;
+    let runs: Vec<&str> = step.lines().filter_map(|line| line.strip_prefix("run_as_schema ")).collect();
+    assert_eq!(
+        vec![
+            "ttl-cold.sql",
+            "ttl-1.sql",
+            "ttl-show.sql | grep -o 'materialize_ttl_recalculate_only = 1'",
+            "ttl-2.sql",
+            "ttl-show.sql | grep '^TTL '",
+            "ttl-3.sql",
+            "ttl-undone.sql",
+            "ttl-4.sql",
+        ],
+        runs
     );
     Ok(())
 }

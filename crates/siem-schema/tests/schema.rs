@@ -4,7 +4,7 @@ use siem_schema::error::SchemaError;
 use siem_schema::identifier::{quote_identifier, validate_identifier, MAX_IDENTIFIER_BYTES};
 use siem_schema::migrate::{render_migration, render_modify_ttl, render_ttl_migration};
 use siem_schema::schema::default_columns;
-use siem_schema::ttl::{render_base, render_ttl, TierRetention, TtlSettings, MAX_RETENTION_DAYS, MAX_TIERS};
+use siem_schema::ttl::{render_base, render_ttl, TierRetention, TtlSettings, INGESTED_CEILING, INGESTED_FLOOR, MAX_RETENTION_DAYS, MAX_TIERS};
 
 
 const HOSTILE_BYTES: usize = 10_000;
@@ -183,7 +183,7 @@ fn column(name: &str, column_type: ColumnType) -> Column {
 }
 
 
-const BASE: &str = "if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC')))";
+const BASE: &str = "least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC'))";
 
 
 const BASE_USES_WITH_MOVE: usize = 2;
@@ -804,9 +804,21 @@ fn ttl_base_is_the_clamped_receipt_time_pinned() -> Result<(), SchemaError> {
 
 
 #[test]
+fn base_clamps_the_timestamp_branch() -> Result<(), SchemaError> {
+    let base = render_base()?;
+    assert_eq!(BASE, base);
+    assert_eq!(1, base.matches(INGESTED_FLOOR).count());
+    assert_eq!(1, base.matches(INGESTED_CEILING).count());
+    assert_eq!(1, base.matches("greatest(if(").count());
+    assert_eq!(1, base.matches("`@timestamp`").count());
+    Ok(())
+}
+
+
+#[test]
 fn ttl_base_clamps_without_depending_on_overflow_settings() -> Result<(), SchemaError> {
     let base = render_base()?;
-    assert!(base.starts_with("if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, least(greatest(`event.ingested`, "));
+    assert!(base.starts_with("least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), "));
     assert!(base.contains("toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')"));
     assert!(base.contains("toDateTime64('2096-02-09 00:00:00', 3, 'UTC')"));
     Ok(())
