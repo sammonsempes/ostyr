@@ -1,0 +1,338 @@
+#![cfg(unix)]
+
+
+mod common;
+
+
+use common::types::TestResult;
+use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
+use remote_shell::error::StoreError;
+use remote_shell::recorder::{recorder_finish, recorder_send};
+use remote_shell::recorder_model::{FinishReport, RecorderError, RecorderSlots, WriteReport};
+use remote_shell::recording::{Limits, DEFAULT_MAX_RECORDING_BYTES};
+use remote_shell::recording_files::{open_recording_dir, recording_name};
+use remote_shell::recording_files_model::{FilesError, RecordingDir, RecordingUsage, StartFault, RECORDING_BUDGET_BYTES_PER_TENANT};
+use remote_shell::recording_start::{
+    check_budget, open_recording, open_recording_with, recording_used, reserve_recording, sync_recording, RECORDING_USED_SQL,
+};
+use remote_shell::store_model::{Cell, Param, Statement};
+use remote_shell::types::{Job, Row};
+use std::cell::Cell as Counter;
+use std::fs::{self, File, Permissions};
+use std::future::{ready, Ready};
+use std::io::{self, ErrorKind};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tempfile::TempDir;
+
+
+const ID: &str = "0123456789abcdef0123456789abcdef";
+
+
+const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
+
+
+const TENANT: &str = "acme";
+
+
+const PRIVATE: u32 = 0o700;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+
+const SLOTS: usize = 2;
+
+
+const SESSIONS_IN_BUDGET: u64 = 64;
+
+
+const TWO_SESSIONS: u64 = 2;
+
+
+const PARAM_MAX: usize = 0;
+
+
+const PARAM_ID: usize = 1;
+
+
+#[derive(Clone)]
+struct Session {
+    tenant: &'static str,
+    id: &'static str,
+    open: bool,
+    file_bytes: Option<u64>,
+    deleted: bool,
+}
+
+
+fn open_row(tenant: &'static str, id: &'static str) -> Session {
+    Session {
+        tenant,
+        id,
+        open: true,
+        file_bytes: None,
+        deleted: false,
+    }
+}
+
+
+fn closed_row(file_bytes: Option<u64>) -> Session {
+    Session {
+        open: false,
+        file_bytes,
+        ..open_row(TENANT, "closed")
+    }
+}
+
+
+/// Answers the budget statement as its text says: a predicate dropped from the SQL is dropped here too.
+fn usage_row(rows: &[Session], tenant: &str, statement: &Statement) -> Result<Row, StoreError> {
+    let bad = StoreError::BadRow { column: "params" };
+    let (Some(Param::Int(most)), Some(Param::Text(id))) = (statement.params.get(PARAM_MAX), statement.params.get(PARAM_ID)) else {
+        Err(bad)?
+    };
+    let scoped = statement.sql.contains("WHERE tenant = $1 AND");
+    let kept_only = statement.sql.contains("recording_deleted_at IS NULL");
+    let reserved = statement
+        .sql
+        .contains("(count(*) FILTER (WHERE closed_at IS NULL))::numeric * $2::bigint");
+    let seen: Vec<&Session> = rows
+        .iter()
+        .filter(|row| (!scoped || row.tenant == tenant) && (!kept_only || !row.deleted))
+        .collect();
+    let used: i64 = seen
+        .iter()
+        .map(|row| match (row.open, reserved) {
+            (true, true) => *most,
+            (true, false) => 0,
+            (false, _) => row.file_bytes.unwrap_or(0) as i64,
+        })
+        .fold(0, i64::saturating_add);
+    let own = seen.iter().filter(|row| row.open && row.id == id).count();
+    Ok(vec![Cell::Int(used), Cell::Int(own as i64)])
+}
+
+
+fn register(rows: Vec<Session>) -> impl FnMut(&TenantScope, Statement) -> Ready<Result<Vec<Row>, StoreError>> {
+    move |scope, statement| ready(usage_row(&rows, tenant_of(scope), &statement).map(|row| vec![row]))
+}
+
+
+fn slots() -> RecorderSlots {
+    RecorderSlots {
+        held: Arc::new(Mutex::new(0)),
+        cap: SLOTS,
+    }
+}
+
+
+fn held(slots: &RecorderSlots) -> usize {
+    *slots.held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+fn recordings() -> Result<(TempDir, RecordingDir), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    fs::set_permissions(root.path(), Permissions::from_mode(PRIVATE))?;
+    let dir = open_recording_dir(root.path())?;
+    Ok((root, dir))
+}
+
+
+fn files(root: &TempDir) -> io::Result<usize> {
+    Ok(fs::read_dir(root.path())?.count())
+}
+
+
+#[tokio::test]
+async fn a_session_takes_its_slot_and_budget_then_its_file_and_gives_the_slot_back_at_the_end() -> TestResult {
+    let (root, dir) = recordings()?;
+    let slots = slots();
+    let mut exec = register(vec![open_row(TENANT, ID)]);
+    let reserved = reserve_recording(&mut exec, &tenant_scope(TENANT)?, &slots, ID, &Limits::default()).await?;
+    assert_eq!((held(&slots), files(&root)?), (1, 0));
+    let recording = open_recording(&dir, reserved)?;
+    recorder_send(&recording.recorder, b"abc".to_vec(), HANG_GUARD)?;
+    assert_eq!(fs::read(root.path().join(recording_name(ID)?))?, b"abc");
+    let report = WriteReport {
+        bytes_written: b"abc".len() as u64,
+        error: None,
+    };
+    assert_eq!(recorder_finish(recording.recorder, HANG_GUARD), FinishReport::Finished(report));
+    assert_eq!(held(&slots), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn no_free_slot_or_a_bad_id_is_refused_before_the_register_is_read() -> TestResult {
+    let calls = Counter::new(0);
+    let mut exec = |_scope: &TenantScope, _statement: Statement| {
+        calls.set(calls.get() + 1);
+        ready(Err::<Vec<Row>, StoreError>(StoreError::BadCursor))
+    };
+    let scope = tenant_scope(TENANT)?;
+    let none_free = RecorderSlots { cap: 0, ..slots() };
+    let refused = reserve_recording(&mut exec, &scope, &none_free, ID, &Limits::default()).await;
+    assert!(matches!(refused.err(), Some(StartFault::Recorder(RecorderError::TooMany))));
+    let slots = slots();
+    let hostile = reserve_recording(&mut exec, &scope, &slots, "a/../../x", &Limits::default()).await;
+    assert!(matches!(hostile.err(), Some(StartFault::Files(FilesError::BadSessionId))));
+    assert_eq!(calls.get(), 0);
+    let failed = reserve_recording(&mut exec, &scope, &slots, ID, &Limits::default()).await;
+    assert!(matches!(failed.err(), Some(StartFault::Store(StoreError::BadCursor))));
+    assert_eq!((calls.get(), held(&slots)), (1, 0));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_budget_refuses_strictly_above_its_limit_and_only_that_tenant() -> TestResult {
+    let room = RECORDING_BUDGET_BYTES_PER_TENANT - DEFAULT_MAX_RECORDING_BYTES;
+    let scope = tenant_scope(TENANT)?;
+    for (stored, admitted) in [(room - 1, true), (room, true), (room + 1, false)] {
+        let slots = slots();
+        let mut exec = register(vec![
+            open_row(TENANT, ID),
+            closed_row(Some(stored)),
+            closed_row(None),
+            open_row("globex", OTHER_ID),
+        ]);
+        let outcome = reserve_recording(&mut exec, &scope, &slots, ID, &Limits::default()).await;
+        assert_eq!(outcome.is_ok(), admitted, "{stored}");
+        if let Err(refusal) = outcome {
+            let budget = RECORDING_BUDGET_BYTES_PER_TENANT;
+            assert!(matches!(refusal, StartFault::BudgetFull { used, budget: allowed } if used == budget + 1 && allowed == budget));
+            assert_eq!(held(&slots), 0);
+        }
+        assert!(
+            reserve_recording(&mut exec, &tenant_scope("globex")?, &slots, OTHER_ID, &Limits::default())
+                .await
+                .is_ok()
+        );
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn open_sessions_reserve_their_worst_case_and_a_deleted_file_stops_counting() -> TestResult {
+    let scope = tenant_scope(TENANT)?;
+    let limits = Limits::default();
+    let both = vec![open_row(TENANT, ID), open_row(TENANT, OTHER_ID)];
+    for id in [ID, OTHER_ID] {
+        let usage = recording_used(&mut register(both.clone()), &scope, id, &limits).await?;
+        assert_eq!(usage.used, DEFAULT_MAX_RECORDING_BYTES * TWO_SESSIONS);
+        assert!(usage.session_open);
+    }
+    let deleted = Session {
+        deleted: true,
+        ..closed_row(Some(RECORDING_BUDGET_BYTES_PER_TENANT))
+    };
+    let after = recording_used(&mut register(vec![open_row(TENANT, ID), deleted]), &scope, ID, &limits).await?;
+    assert_eq!(after.used, DEFAULT_MAX_RECORDING_BYTES);
+    assert_eq!(RECORDING_BUDGET_BYTES_PER_TENANT, SESSIONS_IN_BUDGET * DEFAULT_MAX_RECORDING_BYTES);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_session_without_its_own_open_row_never_gets_a_file() -> TestResult {
+    let slots = slots();
+    let closed = Session { id: ID, ..closed_row(None) };
+    for rows in [Vec::new(), vec![closed], vec![open_row("globex", ID)], vec![open_row(TENANT, OTHER_ID)]] {
+        let outcome = reserve_recording(&mut register(rows), &tenant_scope(TENANT)?, &slots, ID, &Limits::default()).await;
+        assert!(matches!(outcome.err(), Some(StartFault::NotOpen)));
+        assert_eq!(held(&slots), 0);
+    }
+    let usage = RecordingUsage { used: 1, session_open: true };
+    assert!(check_budget(usage, 1).is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_answer_of_the_wrong_shape_and_a_limit_out_of_range_are_errors() -> TestResult {
+    let scope = tenant_scope(TENANT)?;
+    let limits = Limits::default();
+    let answers: Vec<Vec<Row>> = vec![
+        Vec::new(),
+        vec![vec![Cell::Null, Cell::Int(1)]],
+        vec![vec![Cell::Int(-1), Cell::Int(1)]],
+        vec![vec![Cell::Int(1)]],
+    ];
+    for answer in answers {
+        let mut exec = |_scope: &TenantScope, _statement: Statement| ready(Ok(answer.clone()));
+        assert!(matches!(
+            recording_used(&mut exec, &scope, ID, &limits).await,
+            Err(StoreError::BadRow { .. })
+        ));
+    }
+    let huge = Limits {
+        max_recording_bytes: u64::MAX,
+        ..limits
+    };
+    assert!(matches!(
+        recording_used(&mut register(Vec::new()), &scope, ID, &huge).await,
+        Err(StoreError::OutOfRange { .. })
+    ));
+    assert!(RECORDING_USED_SQL.contains("tenant = $1"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_second_start_of_one_session_is_refused_and_the_first_file_is_intact() -> TestResult {
+    let (root, dir) = recordings()?;
+    let slots = slots();
+    let scope = tenant_scope(TENANT)?;
+    let mut exec = register(vec![open_row(TENANT, ID)]);
+    let first = reserve_recording(&mut exec, &scope, &slots, ID, &Limits::default()).await?;
+    let second = reserve_recording(&mut exec, &scope, &slots, ID, &Limits::default()).await?;
+    let recording = open_recording(&dir, first)?;
+    recorder_send(&recording.recorder, b"first".to_vec(), HANG_GUARD)?;
+    let refused = open_recording(&dir, second).err();
+    assert!(matches!(refused, Some(StartFault::Files(FilesError::AlreadyRecorded))));
+    assert_eq!(held(&slots), 1);
+    assert_eq!(fs::read(root.path().join(recording_name(ID)?))?, b"first");
+    recorder_finish(recording.recorder, HANG_GUARD);
+    Ok(())
+}
+
+
+fn refuse_job(job: Job) -> io::Result<()> {
+    drop(job);
+    Err(ErrorKind::WouldBlock.into())
+}
+
+
+#[tokio::test]
+async fn a_refused_thread_gives_back_the_slot_and_the_empty_file() -> TestResult {
+    let (root, dir) = recordings()?;
+    let slots = slots();
+    let mut exec = register(vec![open_row(TENANT, ID)]);
+    let reserved = reserve_recording(&mut exec, &tenant_scope(TENANT)?, &slots, ID, &Limits::default()).await?;
+    let refused = open_recording_with(refuse_job, &dir, reserved).err();
+    assert!(matches!(refused, Some(StartFault::Recorder(RecorderError::Spawn(ErrorKind::WouldBlock)))));
+    assert_eq!((held(&slots), files(&root)?), (0, 0));
+    Ok(())
+}
+
+
+/// A socket refuses `fsync`: the hook reports the file's error and the directory's.
+#[test]
+fn the_durability_hook_syncs_the_file_and_its_directory() -> TestResult {
+    let root = TempDir::new()?;
+    let good = File::create(root.path().join("file"))?;
+    let entry = File::open(root.path())?;
+    let (left, _right) = UnixStream::pair()?;
+    let unsyncable = File::from(OwnedFd::from(left));
+    assert!(sync_recording(&good, &entry).is_ok());
+    assert!(sync_recording(&unsyncable, &entry).is_err());
+    assert!(sync_recording(&good, &unsyncable).is_err());
+    Ok(())
+}

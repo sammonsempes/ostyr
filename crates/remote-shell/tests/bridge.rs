@@ -1,24 +1,39 @@
 mod common;
+#[path = "common/disk.rs"]
+mod disk;
+#[path = "common/gate.rs"]
+mod gate;
 
 
 use common::types::{TestError, TestResult};
 use core_pg::scope::{tenant_scope, TenantScope};
-use remote_shell::bridge::{close_stale, is_stale, reason_of, run_bridge, run_bridge_capped};
+use disk::{disk_with, stored, Disk, DiskState, Plan};
+use gate::{new_gate, open_gate, Gate, HANG_GUARD};
+use remote_shell::bridge::{close_stale, is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
 use remote_shell::bridge_model::{
-    BridgeEvent, BridgeOutcome, Ends, PeerGone, RowClose, AUDIT_CLOSE_UNRECORDED, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, NOTE_OVERSIZED,
+    BridgeEvent, BridgeOutcome, Ends, PeerGone, RecordingEnd, RowClose, AUDIT_CLOSE_UNRECORDED, AUDIT_RECORDING_REFUSED, MAX_CLOSE_ATTEMPTS,
+    MAX_TERMINAL_SIDE,
 };
 use remote_shell::error::{PolicyError, StoreError};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
 use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy};
+use remote_shell::recorder::{recorder_send, start_recorder, start_recorder_with};
+use remote_shell::recorder_model::{
+    FinishReport, Recorder, RecorderError, RecorderSlots, SendFault, WriteReport, RECORDER_CHANNEL_FRAMES, RECORDER_FINISH_DEADLINE_SECONDS,
+    RECORDER_SEND_DEADLINE_SECONDS,
+};
 use remote_shell::recording::{read_recording, Direction, Header, Limits, Recording, MAX_FRAME_BYTES, MIN_FRAMES};
+use remote_shell::recording_files_model::{FilesError, StartFault};
 use remote_shell::session::{CloseReason, SessionState};
 use remote_shell::sign::SIGN_LIFETIME_SECONDS;
 use remote_shell::store_model::{Cell, CloseRecord, Param, SessionRow, Statement};
-use remote_shell::types::{Row, Seconds};
+use remote_shell::types::{FinishFn, Job, Row, Seconds, SyncFn};
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::VecDeque;
-use std::io::{self, Write};
-use std::sync::LazyLock;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 
 const START: Seconds = 10_000;
@@ -78,7 +93,49 @@ const COLS: u32 = 80;
 const ROWS: u32 = 24;
 
 
-const WRITES_BEFORE_FAILURE: usize = 2;
+/// Write and flush 0 are the header's, 1 the first chunk's, 2 the second chunk's (or the trailer's).
+const STUCK_FRAME: usize = 2;
+
+
+/// Header, one chunk and the trailer flush once each, then the thread flushes at the close.
+const FLUSH_AT_CLOSE: usize = 3;
+
+
+const OVERSIZED: &str = "oversized";
+
+
+const STUCK: &[u8] = b"stuck-chunk";
+
+
+const TRAILER_TOKEN: &[u8] = b"user_close";
+
+
+/// Two events, then the reading of the close.
+const LAST_READING: u32 = 3;
+
+
+const BUDGET: u64 = 10;
+
+
+const OVER_BUDGET: u64 = BUDGET + 1;
+
+
+const FLOOD: usize = 50;
+
+
+const PINNED_SEND_SECONDS: u64 = 5;
+
+
+const PINNED_FINISH_SECONDS: u64 = 10;
+
+
+const TWO_SECONDS: Seconds = 2;
+
+
+const SLOT_POLLS: u32 = 3000;
+
+
+const SLOT_POLL_PAUSE: Duration = Duration::from_millis(10);
 
 
 const REFUSED_RESIZES: u32 = 4;
@@ -114,44 +171,30 @@ fn header() -> Header {
 }
 
 
-struct Disk<'rig> {
-    rig: &'rig Rig,
-}
-
-
-impl Write for Disk<'_> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.rig.writes_left.get() == 0 {
-            Err(io::Error::other("disk"))
-        } else {
-            self.rig.writes_left.set(self.rig.writes_left.get() - 1);
-            self.rig.bytes.borrow_mut().extend_from_slice(buffer);
-            self.rig.log.borrow_mut().push("record".to_owned());
-            Ok(buffer.len())
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+/// At the clock reading `at_reading` the disk opens again, and the reading waits until it has flushed `flushes` times.
+struct Recovery {
+    at_reading: u32,
+    gate: Arc<Gate>,
+    flushes: usize,
 }
 
 
 struct Rig {
     events: RefCell<VecDeque<(Seconds, BridgeEvent)>>,
     clock: Counter<Seconds>,
-    bytes: RefCell<Vec<u8>>,
-    log: RefCell<Vec<String>>,
-    writes_left: Counter<usize>,
+    disk: Arc<DiskState>,
+    held: Arc<Mutex<usize>>,
     to_agent: RefCell<Vec<Vec<u8>>>,
     to_browser: RefCell<Vec<Vec<u8>>>,
     resizes: RefCell<Vec<(u32, u32)>>,
     rows: RefCell<Vec<CloseRecord>>,
-    bare: RefCell<Vec<(CloseReason, Seconds)>>,
+    bare: RefCell<Vec<(CloseReason, Seconds, Option<u64>)>>,
     audits: RefCell<Vec<(String, String)>>,
     close_failures: Counter<u32>,
     close_calls: Counter<u32>,
     peers_down: Counter<bool>,
+    clock_reads: Counter<u32>,
+    recovery: Option<Recovery>,
 }
 
 
@@ -160,13 +203,17 @@ static LOGGING: LazyLock<bool> =
 
 
 fn rig(events: Vec<(Seconds, BridgeEvent)>) -> Rig {
+    rig_with(events, Plan::default())
+}
+
+
+fn rig_with(events: Vec<(Seconds, BridgeEvent)>, plan: Plan) -> Rig {
     assert!(*LOGGING);
     Rig {
         events: RefCell::new(events.into()),
         clock: Counter::new(START),
-        bytes: RefCell::new(Vec::new()),
-        log: RefCell::new(Vec::new()),
-        writes_left: Counter::new(usize::MAX),
+        disk: disk_with(plan),
+        held: Arc::new(Mutex::new(0)),
         to_agent: RefCell::new(Vec::new()),
         to_browser: RefCell::new(Vec::new()),
         resizes: RefCell::new(Vec::new()),
@@ -176,6 +223,8 @@ fn rig(events: Vec<(Seconds, BridgeEvent)>) -> Rig {
         close_failures: Counter::new(0),
         close_calls: Counter::new(0),
         peers_down: Counter::new(false),
+        clock_reads: Counter::new(0),
+        recovery: None,
     }
 }
 
@@ -191,8 +240,7 @@ fn closed(rig: &Rig) -> Result<(), StoreError> {
 }
 
 
-fn peer(rig: &Rig, side: &str, bytes: &[u8], store: &RefCell<Vec<Vec<u8>>>) -> Result<(), PeerGone> {
-    rig.log.borrow_mut().push(format!("forward-{side}"));
+fn peer(rig: &Rig, bytes: &[u8], store: &RefCell<Vec<Vec<u8>>>) -> Result<(), PeerGone> {
     if rig.peers_down.get() {
         Err(PeerGone)
     } else {
@@ -202,16 +250,85 @@ fn peer(rig: &Rig, side: &str, bytes: &[u8], store: &RefCell<Vec<Vec<u8>>>) -> R
 }
 
 
-fn play_session(rig: &Rig, limits: Limits, cap: u64) -> Result<BridgeOutcome, PolicyError> {
+const TINY_DEADLINE: Duration = Duration::from_millis(50);
+
+
+const SLOT_CAP: usize = 4;
+
+
+fn sync_ok() -> SyncFn {
+    Box::new(|| Ok(()))
+}
+
+
+fn disk_of(rig: &Rig) -> Disk {
+    Disk {
+        state: rig.disk.clone(),
+        error_text: "disk",
+    }
+}
+
+
+/// The frame that carries `STUCK`, or a trailer, meets a tiny deadline; every other frame has the hang guard's.
+fn send_stuck(recorder: &Recorder, frame: Vec<u8>, deadline: Duration) -> Result<(), SendFault> {
+    let stuck = [STUCK, TRAILER_TOKEN]
+        .iter()
+        .any(|mark| frame.windows(mark.len()).any(|window| window == *mark));
+    recorder_send(recorder, frame, if stuck { TINY_DEADLINE } else { deadline })
+}
+
+
+fn read_clock(rig: &Rig) -> Seconds {
+    rig.clock_reads.set(rig.clock_reads.get() + 1);
+    if let Some(recovery) = rig.recovery.as_ref().filter(|recovery| recovery.at_reading == rig.clock_reads.get()) {
+        open_gate(&recovery.gate);
+        assert!(polled(|| rig.disk.flushes.load(Ordering::SeqCst) >= recovery.flushes));
+    }
+    rig.clock.get()
+}
+
+
+fn polled(reached: impl Fn() -> bool) -> bool {
+    (0..SLOT_POLLS).any(|_attempt| {
+        let now = reached();
+        if !now {
+            std::thread::sleep(SLOT_POLL_PAUSE);
+        }
+        now
+    })
+}
+
+
+fn recording_of(rig: &Rig, capacity: usize, deadlines: (Duration, Duration), sync: SyncFn) -> Result<RecordingEnd, StartFault> {
+    let slots = RecorderSlots {
+        held: rig.held.clone(),
+        cap: SLOT_CAP,
+    };
+    let recorder = start_recorder(&slots, Box::new(disk_of(rig)), sync, capacity)?;
+    Ok(RecordingEnd {
+        send_deadline: deadlines.0,
+        finish_deadline: deadlines.1,
+        ..production_recording(recorder)
+    })
+}
+
+
+fn play_session(rig: &Rig, limits: Limits, cap: u64) -> Result<BridgeOutcome, TestError> {
+    let started = recording_of(rig, RECORDER_CHANNEL_FRAMES, (HANG_GUARD, HANG_GUARD), sync_ok());
+    play_started(rig, limits, cap, started)
+}
+
+
+fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEnd, StartFault>) -> Result<BridgeOutcome, TestError> {
     let policy = policy()?;
     let mut next = || {
         let (delay, event) = rig.events.borrow_mut().pop_front().unwrap_or((ADVANCE_WHEN_EMPTY, BridgeEvent::Tick));
         rig.clock.set(rig.clock.get() + delay);
         event
     };
-    let mut now = || rig.clock.get();
-    let mut to_agent = |bytes: &[u8]| peer(rig, "agent", bytes, &rig.to_agent);
-    let mut to_browser = |bytes: &[u8]| peer(rig, "browser", bytes, &rig.to_browser);
+    let mut now = || read_clock(rig);
+    let mut to_agent = |bytes: &[u8]| peer(rig, bytes, &rig.to_agent);
+    let mut to_browser = |bytes: &[u8]| peer(rig, bytes, &rig.to_browser);
     let mut resize = |cols: u32, rows: u32| {
         rig.resizes.borrow_mut().push((cols, rows));
         if rig.peers_down.get() {
@@ -224,8 +341,8 @@ fn play_session(rig: &Rig, limits: Limits, cap: u64) -> Result<BridgeOutcome, Po
         rig.rows.borrow_mut().push(record.clone());
         closed(rig)
     };
-    let mut close_bare = |reason: CloseReason, at: Seconds| {
-        rig.bare.borrow_mut().push((reason, at));
+    let mut close_bare = |reason: CloseReason, at: Seconds, file_bytes: Option<u64>| {
+        rig.bare.borrow_mut().push((reason, at, file_bytes));
         closed(rig)
     };
     let mut audit = |action: &str, session: &str| rig.audits.borrow_mut().push((action.to_owned(), session.to_owned()));
@@ -239,13 +356,12 @@ fn play_session(rig: &Rig, limits: Limits, cap: u64) -> Result<BridgeOutcome, Po
         close_bare: &mut close_bare,
         audit: &mut audit,
     };
-    let mut disk = Disk { rig };
-    Ok(run_bridge_capped(&policy, &header(), limits, &mut disk, ends, cap))
+    Ok(run_bridge_capped(&policy, &header(), limits, started, ends, cap))
 }
 
 
 fn play_default(rig: &Rig) -> Result<BridgeOutcome, TestError> {
-    Ok(play_session(rig, Limits::default(), u64::MAX)?)
+    play_session(rig, Limits::default(), u64::MAX)
 }
 
 
@@ -260,7 +376,7 @@ fn output(bytes: &[u8]) -> BridgeEvent {
 
 
 fn recorded(rig: &Rig) -> Result<Recording, TestError> {
-    let bytes = rig.bytes.borrow().clone();
+    let bytes = stored(&rig.disk);
     Ok(read_recording(&mut bytes.as_slice(), &Limits::default())?)
 }
 
@@ -315,7 +431,7 @@ fn only_input_refreshes_the_idle_timer() -> TestResult {
 
 
 #[test]
-fn every_byte_is_recorded_before_it_is_forwarded_and_read_back_verbatim() -> TestResult {
+fn every_byte_is_recorded_and_forwarded_and_read_back_verbatim() -> TestResult {
     let fixture = rig(vec![
         (STEP, input(b"ls\n")),
         (STEP, output(ESCAPES)),
@@ -323,21 +439,7 @@ fn every_byte_is_recorded_before_it_is_forwarded_and_read_back_verbatim() -> Tes
         (STEP, BridgeEvent::BrowserClose),
     ]);
     let outcome = play_default(&fixture)?;
-    let log = fixture.log.borrow().clone();
-    let order: Vec<&str> = log.iter().map(String::as_str).collect();
-    assert_eq!(
-        order,
-        [
-            "record",
-            "record",
-            "forward-agent",
-            "record",
-            "forward-browser",
-            "record",
-            "forward-agent",
-            "record"
-        ]
-    );
+    assert_eq!(fixture.to_agent.borrow().clone(), vec![b"ls\n".to_vec(), b"secret\n".to_vec()]);
     assert_eq!(fixture.to_browser.borrow().first().map(Vec::as_slice), Some(ESCAPES));
     let recording = recorded(&fixture)?;
     assert_eq!(recording.frames.len(), DATA_FRAMES);
@@ -348,41 +450,431 @@ fn every_byte_is_recorded_before_it_is_forwarded_and_read_back_verbatim() -> Tes
     let rows = fixture.rows.borrow();
     let close = rows.first().ok_or("row")?;
     assert_eq!(close.final_hash, recording.final_hash);
-    assert_eq!(close.bytes, fixture.bytes.borrow().len() as u64);
+    assert_eq!(close.bytes, stored(&fixture.disk).len() as u64);
     assert_eq!(close.frames, recording.frames.len() as u64 + FRAMING_FRAMES);
     assert_eq!(close.header, header());
     assert_eq!(close.trailer.seq, recording.trailer.seq);
+    assert!(!outcome.recorder_detached);
     Ok(())
 }
 
 
-#[test]
-fn a_failing_recording_write_forwards_nothing_and_ends_the_session() -> TestResult {
-    let fixture = rig(vec![(STEP, input(b"first")), (STEP, input(b"second"))]);
-    fixture.writes_left.set(WRITES_BEFORE_FAILURE);
-    let outcome = play_default(&fixture)?;
-    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
-    assert_eq!(fixture.to_agent.borrow().len(), 1);
-    assert_eq!(fixture.to_agent.borrow().first().map(Vec::as_slice), Some(b"first".as_slice()));
-    assert!(fixture.to_browser.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
-    assert!(fixture.rows.borrow().is_empty());
-    assert_eq!(outcome.final_hash, None);
+fn flood() -> Vec<(Seconds, BridgeEvent)> {
+    (0..FLOOD).map(|_number| (TWO_SECONDS, input(b"x"))).collect()
+}
+
+
+/// The file size each recording-less close reported to the register.
+fn bare_bytes(rig: &Rig) -> Vec<Option<u64>> {
+    rig.bare.borrow().iter().map(|(_reason, _at, file_bytes)| *file_bytes).collect()
+}
+
+
+fn assert_unrecorded(fixture: &Rig, outcome: &BridgeOutcome) {
+    assert_eq!((outcome.reason, outcome.final_hash), (CloseReason::RecordingFailed, None));
     assert_eq!(outcome.row, RowClose::Closed { attempts: 1 });
+    assert_eq!(bare_bytes(fixture), vec![Some(outcome.bytes)]);
+    assert!(outcome.bytes > 0 && outcome.start_refusal.is_none());
+    assert!(fixture.rows.borrow().is_empty());
+}
+
+
+#[test]
+fn a_disk_that_dies_after_the_header_lets_no_input_reach_the_agent() -> TestResult {
+    let fixture = rig_with(
+        flood(),
+        Plan {
+            failing_writes: 1..usize::MAX,
+            ..Plan::default()
+        },
+    );
+    let outcome = play_default(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert!(fixture.to_agent.borrow().is_empty());
+    assert_eq!(fixture.events.borrow().len(), FLOOD - 1);
+    assert!(!outcome.recorder_detached);
     Ok(())
 }
 
 
 #[test]
-fn a_header_that_cannot_be_written_ends_the_session_before_any_event() -> TestResult {
-    let fixture = rig(vec![(STEP, input(b"never"))]);
-    fixture.writes_left.set(0);
+fn a_write_or_flush_error_at_one_frame_ends_the_session_there_even_when_the_disk_recovers() -> TestResult {
+    let write = Plan {
+        failing_writes: STUCK_FRAME..STUCK_FRAME + 1,
+        ..Plan::default()
+    };
+    let flush = Plan {
+        failing_flushes: STUCK_FRAME..STUCK_FRAME + 1,
+        ..Plan::default()
+    };
+    for plan in [write, flush] {
+        let fixture = rig_with(vec![(STEP, input(b"first")), (STEP, output(b"second")), (STEP, input(b"third"))], plan);
+        let outcome = play_default(&fixture)?;
+        assert_unrecorded(&fixture, &outcome);
+        assert_eq!(fixture.to_agent.borrow().clone(), vec![b"first".to_vec()]);
+        assert!(fixture.to_browser.borrow().is_empty());
+        assert_eq!(fixture.events.borrow().len(), 1);
+        assert_eq!(fixture.disk.writes.load(Ordering::SeqCst), STUCK_FRAME + 1);
+        assert!(!outcome.recorder_detached);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_header_the_disk_refuses_ends_the_session_before_any_event_and_reports_its_bytes() -> TestResult {
+    let whole = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+    play_default(&whole)?;
+    let fixture = rig_with(
+        flood(),
+        Plan {
+            failing_flushes: 0..1,
+            ..Plan::default()
+        },
+    );
     let outcome = play_default(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(fixture.events.borrow().len(), FLOOD);
+    assert!(fixture.to_agent.borrow().is_empty());
+    let header_bytes = stored(&fixture.disk);
+    assert!(!header_bytes.is_empty() && stored(&whole.disk).starts_with(&header_bytes));
+    assert_eq!((outcome.frames, outcome.bytes), (1, header_bytes.len() as u64));
+    assert!(!outcome.recorder_detached);
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_blocked_at_the_header_ends_the_session_before_any_event_and_detaches_the_thread() -> TestResult {
+    let gate = new_gate();
+    let fixture = rig_with(
+        flood(),
+        Plan {
+            blocked_write: Some((0, gate.clone())),
+            ..Plan::default()
+        },
+    );
+    let started = recording_of(&fixture, RECORDER_CHANNEL_FRAMES, (TINY_DEADLINE, HANG_GUARD), sync_ok());
+    let outcome = play_started(&fixture, Limits::default(), u64::MAX, started)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(fixture.events.borrow().len(), FLOOD);
+    assert!(fixture.to_agent.borrow().is_empty());
+    assert!(outcome.recorder_detached);
+    assert_eq!(*fixture.held.lock().map_err(|_poison| "lock")?, 1);
+    open_gate(&gate);
+    wait_slots(&fixture.held, 0)?;
+    assert_eq!((outcome.frames, outcome.bytes), (1, stored(&fixture.disk).len() as u64));
+    Ok(())
+}
+
+
+fn stuck_session(gate: &Arc<Gate>) -> Rig {
+    rig_with(
+        vec![(STEP, input(b"first")), (STEP, input(STUCK)), (STEP, input(b"third"))],
+        Plan {
+            blocked_write: Some((STUCK_FRAME, gate.clone())),
+            ..Plan::default()
+        },
+    )
+}
+
+
+fn play_stuck(fixture: &Rig) -> Result<BridgeOutcome, TestError> {
+    let started = recording_of(fixture, RECORDER_CHANNEL_FRAMES, (HANG_GUARD, HANG_GUARD), sync_ok()).map(|recording| RecordingEnd {
+        send: send_stuck,
+        ..recording
+    });
+    play_started(fixture, Limits::default(), u64::MAX, started)
+}
+
+
+#[test]
+fn a_disk_blocked_at_one_frame_forwards_the_frames_before_it_and_not_that_one() -> TestResult {
+    let gate = new_gate();
+    let fixture = stuck_session(&gate);
+    let outcome = play_stuck(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(fixture.to_agent.borrow().clone(), vec![b"first".to_vec()]);
+    assert_eq!(fixture.events.borrow().len(), 1);
+    assert!(outcome.recorder_detached);
+    assert_eq!(*fixture.held.lock().map_err(|_poison| "lock")?, 1);
+    open_gate(&gate);
+    wait_slots(&fixture.held, 0)
+}
+
+
+#[test]
+fn a_disk_that_answers_after_the_timeout_gets_no_trailer_and_the_row_no_hash() -> TestResult {
+    let gate = new_gate();
+    let fixture = Rig {
+        recovery: Some(Recovery {
+            at_reading: LAST_READING,
+            gate: gate.clone(),
+            flushes: STUCK_FRAME + 1,
+        }),
+        ..stuck_session(&gate)
+    };
+    let outcome = play_stuck(&fixture)?;
+    assert_eq!(fixture.clock_reads.get(), LAST_READING);
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(fixture.to_agent.borrow().clone(), vec![b"first".to_vec()]);
+    assert!(outcome.recorder_detached);
+    wait_slots(&fixture.held, 0)?;
+    assert_eq!(fixture.disk.writes.load(Ordering::SeqCst), STUCK_FRAME + 1);
+    Ok(())
+}
+
+
+fn wait_slots(held: &Mutex<usize>, expected: usize) -> TestResult {
+    assert!(polled(|| *held.lock().unwrap_or_else(PoisonError::into_inner) == expected));
+    Ok(())
+}
+
+
+#[test]
+fn a_trailer_the_blocked_disk_cannot_store_closes_the_row_without_a_hash_and_detaches_the_thread() -> TestResult {
+    let gate = new_gate();
+    let fixture = rig_with(
+        vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)],
+        Plan {
+            blocked_write: Some((STUCK_FRAME, gate.clone())),
+            ..Plan::default()
+        },
+    );
+    let outcome = play_stuck(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert!(outcome.recorder_detached);
+    assert_eq!(fixture.to_agent.borrow().len(), 1);
+    open_gate(&gate);
+    wait_slots(&fixture.held, 0)
+}
+
+
+#[test]
+fn a_trailer_the_chain_refuses_at_its_frame_cap_closes_the_row_without_a_hash() -> TestResult {
+    let limits = Limits {
+        max_frames: MIN_FRAMES,
+        ..Limits::default()
+    };
+    let fixture = rig(vec![(STEP, input(b"one")), (STEP, BridgeEvent::BrowserClose)]);
+    let outcome = play_session(&fixture, limits, u64::MAX)?;
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert_eq!(outcome.final_hash, None);
+    assert_eq!(outcome.frames, MIN_FRAMES);
+    assert!(!outcome.recorder_detached);
+    assert_eq!(fixture.to_agent.borrow().len(), 1);
+    assert!(fixture.rows.borrow().is_empty());
+    assert_eq!(fixture.bare.borrow().len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn limits_the_chain_refuses_end_the_session_before_any_event() -> TestResult {
+    let fixture = rig(vec![(STEP, input(b"never"))]);
+    let limits = Limits {
+        max_frames: 0,
+        ..Limits::default()
+    };
+    let outcome = play_session(&fixture, limits, u64::MAX)?;
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.events.borrow().len(), 1);
     assert!(fixture.to_agent.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().clone(), vec![(CloseReason::RecordingFailed, START)]);
-    assert_eq!(fixture.close_calls.get(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![Some(0)]);
+    assert!(fixture.audits.borrow().is_empty() && outcome.start_refusal.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn a_disk_that_hangs_at_the_flush_detaches_the_thread_and_keeps_its_slot() -> TestResult {
+    let gate = new_gate();
+    let fixture = rig_with(
+        vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)],
+        Plan {
+            blocked_flush: Some((FLUSH_AT_CLOSE, gate.clone())),
+            ..Plan::default()
+        },
+    );
+    let started = recording_of(&fixture, RECORDER_CHANNEL_FRAMES, (HANG_GUARD, TINY_DEADLINE), sync_ok());
+    let outcome = play_started(&fixture, Limits::default(), u64::MAX, started)?;
+    assert!(outcome.recorder_detached);
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert_eq!(outcome.final_hash, None);
+    assert!(fixture.rows.borrow().is_empty());
+    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(*fixture.held.lock().map_err(|_poison| "lock")?, 1);
+    open_gate(&gate);
+    wait_slots(&fixture.held, 0)
+}
+
+
+#[test]
+fn a_refused_recording_still_reports_the_frames_bytes_and_refused_resizes_it_saw() -> TestResult {
+    let events = vec![
+        (STEP, BridgeEvent::BrowserResize { cols: 0, rows: ROWS }),
+        (STEP, input(b"ls")),
+        (STEP, BridgeEvent::BrowserClose),
+    ];
+    let fixture = rig_with(
+        events,
+        Plan {
+            failing_flushes: FLUSH_AT_CLOSE..usize::MAX,
+            ..Plan::default()
+        },
+    );
+    let outcome = play_default(&fixture)?;
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert_eq!(outcome.resizes_refused, 1);
+    assert_eq!(outcome.frames, FRAMING_FRAMES + 1);
+    assert_eq!(outcome.bytes, stored(&fixture.disk).len() as u64);
+    assert!(outcome.bytes > 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_flush_or_sync_error_closes_the_row_without_a_hash() -> TestResult {
+    let flush = rig_with(
+        vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)],
+        Plan {
+            failing_flushes: FLUSH_AT_CLOSE..usize::MAX,
+            ..Plan::default()
+        },
+    );
+    let flushed = play_default(&flush)?;
+    assert_eq!((flushed.reason, flushed.final_hash), (CloseReason::RecordingFailed, None));
+    let sync = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+    let started = recording_of(
+        &sync,
+        RECORDER_CHANNEL_FRAMES,
+        (HANG_GUARD, HANG_GUARD),
+        Box::new(|| Err(io::Error::other("sync"))),
+    );
+    let synced = play_started(&sync, Limits::default(), u64::MAX, started)?;
+    assert_eq!((synced.reason, synced.final_hash), (CloseReason::RecordingFailed, None));
+    assert!(flush.rows.borrow().is_empty() && sync.rows.borrow().is_empty());
+    assert_eq!(sync.bare.borrow().len(), 1);
+    Ok(())
+}
+
+
+fn short_report(recorder: Recorder, _deadline: Duration) -> FinishReport {
+    drop(recorder);
+    FinishReport::Finished(WriteReport {
+        bytes_written: 1,
+        error: None,
+    })
+}
+
+
+fn lost_report(recorder: Recorder, _deadline: Duration) -> FinishReport {
+    drop(recorder);
+    FinishReport::Lost
+}
+
+
+#[test]
+fn a_file_shorter_than_the_chain_or_a_lost_report_never_closes_the_row_with_a_hash() -> TestResult {
+    for finish in [short_report as FinishFn, lost_report] {
+        let fixture = rig(vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)]);
+        let started = recording_of(&fixture, RECORDER_CHANNEL_FRAMES, (HANG_GUARD, HANG_GUARD), sync_ok())
+            .map(|recording| RecordingEnd { finish, ..recording });
+        let outcome = play_started(&fixture, Limits::default(), u64::MAX, started)?;
+        assert_eq!(
+            (outcome.reason, outcome.final_hash, outcome.recorder_detached),
+            (CloseReason::RecordingFailed, None, false)
+        );
+        assert!(fixture.rows.borrow().is_empty());
+        assert_eq!(fixture.bare.borrow().len(), 1);
+    }
+    Ok(())
+}
+
+
+fn drop_job(job: Job) -> io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+
+#[test]
+fn a_recorder_thread_that_is_gone_ends_the_session_before_any_event() -> TestResult {
+    let fixture = rig(vec![(STEP, input(b"never"))]);
+    let slots = RecorderSlots {
+        held: fixture.held.clone(),
+        cap: SLOT_CAP,
+    };
+    let recorder = start_recorder_with(drop_job, &slots, Box::new(disk_of(&fixture)), sync_ok(), RECORDER_CHANNEL_FRAMES)?;
+    let outcome = play_started(&fixture, Limits::default(), u64::MAX, Ok(production_recording(recorder)))?;
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert_eq!(fixture.events.borrow().len(), 1);
+    assert!(fixture.to_agent.borrow().is_empty());
+    assert_eq!(bare_bytes(&fixture), vec![Some(outcome.bytes)]);
+    assert!(outcome.bytes > 0);
+    assert_eq!(*fixture.held.lock().map_err(|_poison| "lock")?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_session_over_the_thread_cap_ends_recording_failed_before_any_event_and_the_next_one_is_served() -> TestResult {
+    let fixture = rig(vec![(STEP, input(b"never"))]);
+    let slots = RecorderSlots {
+        held: fixture.held.clone(),
+        cap: 0,
+    };
+    let refused = start_recorder(&slots, Box::new(disk_of(&fixture)), sync_ok(), RECORDER_CHANNEL_FRAMES).map(production_recording);
+    assert_eq!(refused.as_ref().err(), Some(&RecorderError::TooMany));
+    let outcome = play_started(&fixture, Limits::default(), u64::MAX, refused.map_err(StartFault::from))?;
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert_eq!(fixture.events.borrow().len(), 1);
+    assert!(fixture.to_agent.borrow().is_empty());
+    assert_eq!(bare_bytes(&fixture), vec![None]);
+    let next = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+    assert_eq!(play_default(&next)?.reason, CloseReason::UserClose);
+    Ok(())
+}
+
+
+#[test]
+fn two_bridges_for_one_session_close_the_row_once() -> TestResult {
+    let closes: Mutex<u32> = Mutex::default();
+    let mut closed = 0;
+    for _number in 0..TWICE {
+        let fixture = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+        let policy = policy()?;
+        let started = recording_of(&fixture, RECORDER_CHANNEL_FRAMES, (HANG_GUARD, HANG_GUARD), sync_ok());
+        let mut next = || BridgeEvent::BrowserClose;
+        let mut now = || START;
+        let mut agent = |_bytes: &[u8]| Ok(());
+        let mut browser = |_bytes: &[u8]| Ok(());
+        let mut resize = |_cols: u32, _rows: u32| Ok(());
+        let mut close_row = |_record: &CloseRecord| {
+            let mut count = closes.lock().unwrap_or_else(PoisonError::into_inner);
+            *count += 1;
+            if *count == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::BadCursor)
+            }
+        };
+        let mut close_bare = |_reason: CloseReason, _at: Seconds, _bytes: Option<u64>| Ok(());
+        let mut audit = |_action: &str, _session: &str| {};
+        let ends = Ends {
+            next_event: &mut next,
+            now: &mut now,
+            to_agent: &mut agent,
+            to_browser: &mut browser,
+            resize: &mut resize,
+            close_row: &mut close_row,
+            close_bare: &mut close_bare,
+            audit: &mut audit,
+        };
+        let outcome = run_bridge(&policy, &header(), Limits::default(), started, ends);
+        closed += usize::from(matches!(outcome.row, RowClose::Closed { .. }));
+    }
+    assert_eq!(closed, 1);
     Ok(())
 }
 
@@ -398,9 +890,69 @@ fn a_recording_at_its_cap_loses_its_trailer_and_the_row_closes_without_a_recordi
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.to_agent.borrow().len(), 1);
     assert!(fixture.rows.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![Some(outcome.bytes)]);
+    assert_eq!(outcome.bytes, stored(&fixture.disk).len() as u64);
     assert_eq!(outcome.final_hash, None);
     assert_eq!(outcome.frames, MIN_FRAMES);
+    Ok(())
+}
+
+
+#[test]
+fn a_recording_that_cannot_start_is_audited_and_named_and_reads_no_event() -> TestResult {
+    let refusals = [
+        (
+            StartFault::BudgetFull {
+                used: OVER_BUDGET,
+                budget: BUDGET,
+            },
+            None,
+            "recording budget full: 11 bytes used or reserved, 10 allowed",
+        ),
+        (StartFault::NotOpen, None, "the session has no open row in the register"),
+        (
+            StartFault::Files(FilesError::AlreadyRecorded),
+            None,
+            "the session already has a recording file",
+        ),
+        (StartFault::Store(StoreError::BadCursor), None, "the page cursor is malformed"),
+        (StartFault::Recorder(RecorderError::TooMany), None, "too many recorder threads"),
+        (
+            StartFault::Recorder(RecorderError::Spawn(io::ErrorKind::WouldBlock)),
+            Some(0),
+            "recorder thread did not start: WouldBlock",
+        ),
+    ];
+    for (refusal, file_bytes, text) in refusals {
+        let fixture = rig(vec![(STEP, input(b"never"))]);
+        let outcome = play_started(&fixture, Limits::default(), u64::MAX, Err(refusal))?;
+        assert_eq!((outcome.reason, outcome.bytes), (CloseReason::RecordingFailed, 0));
+        assert_eq!(outcome.start_refusal.as_deref(), Some(text));
+        assert_eq!(
+            fixture.audits.borrow().clone(),
+            vec![(AUDIT_RECORDING_REFUSED.to_owned(), SESSION.to_owned())]
+        );
+        assert_eq!(bare_bytes(&fixture), vec![file_bytes], "{text}");
+        assert_eq!(fixture.events.borrow().len(), 1);
+        assert!(fixture.to_agent.borrow().is_empty());
+    }
+    assert_eq!(AUDIT_RECORDING_REFUSED, "shell.recording_refused");
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_chunk_whose_trailer_then_fails_is_recorded_recording_failed() -> TestResult {
+    let fixture = rig_with(
+        vec![(STEP, input(&vec![b'a'; HOSTILE_LEN]))],
+        Plan {
+            failing_writes: 1..usize::MAX,
+            ..Plan::default()
+        },
+    );
+    let outcome = play_default(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(outcome.trailer_reason, "recording_failed");
     Ok(())
 }
 
@@ -410,11 +962,12 @@ fn an_oversized_message_from_either_side_ends_the_session_and_is_never_recorded_
     for hostile in [input(&vec![b'a'; HOSTILE_LEN]), output(&vec![b'a'; HOSTILE_LEN])] {
         let fixture = rig(vec![(STEP, hostile)]);
         let outcome = play_default(&fixture)?;
-        assert_eq!(outcome.reason, CloseReason::ChannelDead);
-        assert_eq!(outcome.trailer_reason, NOTE_OVERSIZED);
+        assert_eq!(outcome.reason, CloseReason::Oversized);
+        assert_eq!(outcome.trailer_reason, OVERSIZED);
+        assert_eq!(fixture.rows.borrow().first().map(|record| record.reason), Some(CloseReason::Oversized));
         assert!(fixture.to_agent.borrow().is_empty() && fixture.to_browser.borrow().is_empty());
         assert!(recorded(&fixture)?.frames.is_empty());
-        assert_eq!(recorded(&fixture)?.trailer.reason, NOTE_OVERSIZED);
+        assert_eq!(recorded(&fixture)?.trailer.reason, OVERSIZED);
     }
     let exact = rig(vec![(STEP, input(&vec![b'a'; MAX_FRAME_BYTES])), (STEP, BridgeEvent::BrowserClose)]);
     assert_eq!(play_default(&exact)?.reason, CloseReason::UserClose);
@@ -486,9 +1039,14 @@ fn a_close_that_fails_is_retried_at_most_the_cap_then_audited_and_the_recording_
         fixture.audits.borrow().clone(),
         vec![(AUDIT_CLOSE_UNRECORDED.to_owned(), SESSION.to_owned())]
     );
-    assert!(!fixture.bytes.borrow().is_empty());
-    let bare = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
-    bare.writes_left.set(0);
+    assert!(!stored(&fixture.disk).is_empty());
+    let bare = rig_with(
+        vec![(STEP, BridgeEvent::BrowserClose)],
+        Plan {
+            failing_writes: 0..1,
+            ..Plan::default()
+        },
+    );
     bare.close_failures.set(u32::MAX);
     assert_eq!(play_default(&bare)?.row, RowClose::Unrecorded);
     assert_eq!(bare.close_calls.get(), MAX_CLOSE_ATTEMPTS);
@@ -528,14 +1086,26 @@ fn a_bridge_that_outlives_its_event_cap_ends_channel_dead() -> TestResult {
 #[test]
 fn the_production_entry_point_runs_the_same_session() -> TestResult {
     let policy = policy()?;
-    let mut sink = Vec::new();
+    let fixture = rig(Vec::new());
+    let slots = RecorderSlots {
+        held: fixture.held.clone(),
+        cap: SLOT_CAP,
+    };
+    let recorder = start_recorder(&slots, Box::new(disk_of(&fixture)), sync_ok(), RECORDER_CHANNEL_FRAMES)?;
+    let started = production_recording(recorder);
+    assert_eq!(started.send_deadline, Duration::from_secs(RECORDER_SEND_DEADLINE_SECONDS));
+    assert_eq!(started.finish_deadline, Duration::from_secs(RECORDER_FINISH_DEADLINE_SECONDS));
+    assert_eq!(
+        (RECORDER_SEND_DEADLINE_SECONDS, RECORDER_FINISH_DEADLINE_SECONDS),
+        (PINNED_SEND_SECONDS, PINNED_FINISH_SECONDS)
+    );
     let mut next = || BridgeEvent::BrowserClose;
     let mut now = || START;
     let mut agent = |_bytes: &[u8]| Ok(());
     let mut browser = |_bytes: &[u8]| Ok(());
     let mut resize = |_cols: u32, _rows: u32| Ok(());
     let mut close_row = |_record: &CloseRecord| Ok(());
-    let mut close_bare = |_reason: CloseReason, _at: Seconds| Ok(());
+    let mut close_bare = |_reason: CloseReason, _at: Seconds, _bytes: Option<u64>| Ok(());
     let mut audit = |_action: &str, _session: &str| {};
     let ends = Ends {
         next_event: &mut next,
@@ -547,9 +1117,9 @@ fn the_production_entry_point_runs_the_same_session() -> TestResult {
         close_bare: &mut close_bare,
         audit: &mut audit,
     };
-    let outcome = run_bridge(&policy, &header(), Limits::default(), &mut sink, ends);
+    let outcome = run_bridge(&policy, &header(), Limits::default(), Ok(started), ends);
     assert_eq!(outcome.reason, CloseReason::UserClose);
-    assert!(!sink.is_empty());
+    assert!(!stored(&fixture.disk).is_empty());
     Ok(())
 }
 

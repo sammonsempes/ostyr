@@ -13,7 +13,7 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "remote_shell";
 
 
-pub const MIGRATIONS: [Migration; 12] = [
+pub const MIGRATIONS: [Migration; 13] = [
     Migration {
         version: "rshell_0001",
         sql: include_str!("../migrations/rshell_0001.sql"),
@@ -61,6 +61,10 @@ pub const MIGRATIONS: [Migration; 12] = [
     Migration {
         version: "rshell_0012",
         sql: include_str!("../migrations/rshell_0012.sql"),
+    },
+    Migration {
+        version: "rshell_0013",
+        sql: include_str!("../migrations/rshell_0013.sql"),
     },
 ];
 
@@ -126,7 +130,7 @@ pub const OPEN_SQL: &str = "INSERT INTO remote_shell_sessions (tenant, session_i
 
 /// Params `$2` to `$7`: id, closed_at, reason, frames, hash, bytes; `$8` to `$11`: the header's requester, asset, ticket, opened_at.
 pub const CLOSE_SQL: &str = "UPDATE remote_shell_sessions SET closed_at = $3, close_reason = $4, recording_frames = $5, recording_hash = $6, \
-    recording_bytes = $7 WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 \
+    recording_bytes = $7, recording_file_bytes = $7 WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 \
     AND requester = $8 AND asset = $9 AND ticket = $10 AND opened_at = $11 RETURNING session_id";
 
 
@@ -168,6 +172,7 @@ pub fn reason_token(reason: CloseReason) -> &'static str {
         CloseReason::UnauthenticatedEnd => "unauthenticated_end",
         CloseReason::FrameError => "frame_error",
         CloseReason::CountMismatch => "count_mismatch",
+        CloseReason::Oversized => "oversized",
     }
 }
 

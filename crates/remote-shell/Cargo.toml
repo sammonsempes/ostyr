@@ -16,6 +16,7 @@ core-audit = { version = "0.0.0", path = "../core-audit" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+crossbeam-channel = "0.5"
 data-encoding = "2.11.1"
 futures-util = "0.3"
 getrandom = "0.4.3"
@@ -34,6 +35,9 @@ tokio-postgres = "0.7"
 tracing = "0.1"
 utoipa = { version = "5", features = ["axum_extras"] }
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
 agent-channel = { version = "0.0.0", path = "../agent-channel" }

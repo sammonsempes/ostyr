@@ -11,6 +11,7 @@ pub enum SessionEvent {
     RecordingFailed,
     ChannelDead,
     UserClose,
+    Oversized,
 }
 
 
@@ -30,6 +31,7 @@ pub enum CloseReason {
     UnauthenticatedEnd,
     FrameError,
     CountMismatch,
+    Oversized,
 }
 
 
@@ -51,6 +53,7 @@ pub fn terminal_reason(event: SessionEvent) -> Option<CloseReason> {
         SessionEvent::RecordingFailed => Some(CloseReason::RecordingFailed),
         SessionEvent::ChannelDead => Some(CloseReason::ChannelDead),
         SessionEvent::UserClose => Some(CloseReason::UserClose),
+        SessionEvent::Oversized => Some(CloseReason::Oversized),
         SessionEvent::Input | SessionEvent::Output | SessionEvent::Tick => None,
     }
 }
@@ -74,9 +77,12 @@ pub fn expiry(policy: &ValidatedPolicy, opened_at: Seconds, last_activity: Secon
 pub fn refreshed(event: SessionEvent, last_activity: Seconds, now: Seconds) -> Seconds {
     match event {
         SessionEvent::Input => now,
-        SessionEvent::Output | SessionEvent::Tick | SessionEvent::RecordingFailed | SessionEvent::ChannelDead | SessionEvent::UserClose => {
-            last_activity
-        }
+        SessionEvent::Output
+        | SessionEvent::Tick
+        | SessionEvent::RecordingFailed
+        | SessionEvent::ChannelDead
+        | SessionEvent::UserClose
+        | SessionEvent::Oversized => last_activity,
     }
 }
 

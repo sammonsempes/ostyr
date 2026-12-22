@@ -1,7 +1,10 @@
 use crate::policy::ValidatedPolicy;
-use crate::recording::{Header, RecordingWriter};
+use crate::recorder_model::{Recorder, SendFault};
+use crate::recording::{FrameChain, Header, RecordingError};
+use crate::recording_files_model::StartFault;
 use crate::session::{CloseReason, SessionState};
-use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, ResizeSink, SessionAudit, TerminalSink};
+use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink};
+use std::time::Duration;
 use thiserror::Error;
 
 
@@ -25,7 +28,8 @@ pub const STALE_SWEEP_SECONDS: u64 = 300;
 pub const AUDIT_CLOSE_UNRECORDED: &str = "shell.close_unrecorded";
 
 
-pub const NOTE_OVERSIZED: &str = "oversized";
+/// Audited when a session ends because no recording could start: slot, budget, file or thread.
+pub const AUDIT_RECORDING_REFUSED: &str = "shell.recording_refused";
 
 
 /// What the platform's select over the two peers hands the bridge; a wait that hit its deadline is `Tick`.
@@ -76,16 +80,62 @@ pub struct BridgeOutcome {
     pub bytes: u64,
     pub row: RowClose,
     pub resizes_refused: u32,
+    pub recorder_detached: bool,
+    pub start_refusal: Option<String>,
 }
 
 
-pub struct Live<'run, 'sink> {
+/// The recording side of one session: the writer thread's end, the two calls that reach it (injected) and their deadlines.
+pub struct RecordingEnd {
+    pub recorder: Recorder,
+    pub send: SendFn,
+    pub finish: FinishFn,
+    pub send_deadline: Duration,
+    pub finish_deadline: Duration,
+    pub failed: bool,
+    pub detached: bool,
+}
+
+
+/// Why a frame is not in the recording; the typed cause is kept.
+#[derive(Debug, Error)]
+pub enum RecordingFault {
+    #[error(transparent)]
+    Start(#[from] StartFault),
+    #[error(transparent)]
+    Chain(#[from] RecordingError),
+    #[error(transparent)]
+    Send(#[from] SendFault),
+    #[error("recorder already failed")]
+    AlreadyFailed,
+}
+
+
+/// A session refused at its header: `frames` and `bytes` are what the chain handed to the recorder, at least what the file holds; `file_bytes` is `None` when no file was made.
+#[derive(Debug)]
+pub struct BeginFault {
+    pub cause: RecordingFault,
+    pub frames: u64,
+    pub bytes: u64,
+    pub file_bytes: Option<u64>,
+}
+
+
+/// What closing the recording gave: the final hash only when the file is proved complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sealed {
+    pub final_hash: Option<ChainHash>,
+    pub detached: bool,
+}
+
+
+pub struct Live<'run> {
     pub policy: &'run ValidatedPolicy,
     pub header: Header,
-    pub writer: RecordingWriter<'sink>,
+    pub chain: FrameChain,
+    pub recording: RecordingEnd,
     pub ends: Ends<'run>,
     pub state: SessionState,
-    pub note: Option<&'static str>,
     pub resizes_refused: u32,
 }
 

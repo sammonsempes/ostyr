@@ -27,13 +27,14 @@ const STEPS: Seconds = 40;
 const HALF: Seconds = 40;
 
 
-const ALL_EVENTS: [SessionEvent; 6] = [
+const ALL_EVENTS: [SessionEvent; 7] = [
     SessionEvent::Input,
     SessionEvent::Output,
     SessionEvent::Tick,
     SessionEvent::RecordingFailed,
     SessionEvent::ChannelDead,
     SessionEvent::UserClose,
+    SessionEvent::Oversized,
 ];
 
 
@@ -152,6 +153,7 @@ fn recording_failure_channel_death_and_user_close_end_the_session_at_once() -> T
     assert_eq!(closed(SessionEvent::RecordingFailed), SessionState::Closed(CloseReason::RecordingFailed));
     assert_eq!(closed(SessionEvent::ChannelDead), SessionState::Closed(CloseReason::ChannelDead));
     assert_eq!(closed(SessionEvent::UserClose), SessionState::Closed(CloseReason::UserClose));
+    assert_eq!(closed(SessionEvent::Oversized), SessionState::Closed(CloseReason::Oversized));
     Ok(())
 }
 
