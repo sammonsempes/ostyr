@@ -67,7 +67,7 @@ const THREE_KEYS: usize = 3;
 const FIVE_KEYS: usize = 5;
 
 
-const ROUTES_WITH_CATCH_ALL: usize = 3;
+const ROUTES_WITH_CATCH_ALL: usize = 4;
 
 
 const NOT_A_LIST: u8 = 3;
@@ -263,7 +263,7 @@ fn routes_beyond_the_upstream_budget_are_refused_in_file_order() -> Result<(), B
     assert_eq!(refusals(&rendered), vec![(THIRD, TOO_MANY_RENDERED), (FOURTH, TOO_MANY_RENDERED)]);
     let value = serde_json::to_value(&rendered.config)?;
     let count = value.pointer("/apps/http/servers/main/routes").and_then(Value::as_array).map(Vec::len);
-    assert_eq!(count, Some(FIVE_KEYS + EXTRA));
+    assert_eq!(count, Some(FIVE_KEYS + EXTRA + EXTRA));
     Ok(())
 }
 
@@ -391,7 +391,7 @@ fn the_first_route_stops_a_proxied_request_and_every_proxy_sets_the_marker() -> 
         Some(&json!(LOOP_DETECTED))
     );
     assert!(first.is_some_and(|route| route.pointer("/handle/0/body").is_none() && route.pointer("/match/0/host").is_none()));
-    let proxy = value.pointer("/apps/http/servers/main/routes/1/handle/0");
+    let proxy = value.pointer("/apps/http/servers/main/routes/2/handle/0");
     assert_eq!(
         proxy.and_then(|handler| handler.pointer("/headers/request/set/X-Ostyr-Proxied/0")),
         Some(&json!("1"))
@@ -404,7 +404,7 @@ fn the_first_route_stops_a_proxied_request_and_every_proxy_sets_the_marker() -> 
 fn every_proxy_replaces_the_forwarded_header_and_deletes_the_legacy_one_and_checks_send_a_fixed_value() -> Result<(), Box<dyn Error>> {
     let rendered = render_text(&json!({ "routes": [good_route()] }).to_string())?;
     let value: Value = serde_json::to_value(&rendered.config)?;
-    let proxy = value.pointer("/apps/http/servers/main/routes/1/handle/0");
+    let proxy = value.pointer("/apps/http/servers/main/routes/2/handle/0");
     assert_eq!(
         proxy.and_then(|handler| handler.pointer("/headers/request/set/Forwarded")),
         Some(&json!(["for={http.request.remote.host}"]))
@@ -419,7 +419,7 @@ fn every_proxy_replaces_the_forwarded_header_and_deletes_the_legacy_one_and_chec
     );
     let first = value.pointer("/apps/http/servers/main/routes/0");
     assert!(first.is_some_and(|route| !route.to_string().contains("Forwarded")));
-    let last = value.pointer("/apps/http/servers/main/routes/2");
+    let last = value.pointer("/apps/http/servers/main/routes/3");
     assert!(last.is_some_and(|route| !route.to_string().contains("Forwarded")));
     Ok(())
 }

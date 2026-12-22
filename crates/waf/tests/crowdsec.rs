@@ -16,7 +16,10 @@ const PROXIED_HANDLERS: [&str; 3] = ["crowdsec", "appsec", "reverse_proxy"];
 const PROXIED_ROUTES: usize = 2;
 
 
-const ANSWER_ROUTES: usize = 2;
+const LEADING_ROUTES: usize = 2;
+
+
+const UNPROXIED_ROUTES: usize = 3;
 
 
 const THIRD_ROUTE: usize = 2;
@@ -107,7 +110,8 @@ fn proxied_routes_run_the_bouncer_then_appsec_then_the_proxy_and_the_answer_rout
     let last = listed.last().ok_or("no routes")?;
     assert_eq!(first, &vec!["static_response"]);
     assert_eq!(last, &vec!["static_response"]);
-    let proxied: Vec<&Vec<&str>> = listed.iter().skip(1).take(listed.len() - ANSWER_ROUTES).collect();
+    assert_eq!(listed.get(1), Some(&vec!["headers"]));
+    let proxied: Vec<&Vec<&str>> = listed.iter().skip(LEADING_ROUTES).take(listed.len() - UNPROXIED_ROUTES).collect();
     assert_eq!(proxied.len(), PROXIED_ROUTES);
     assert!(proxied.iter().all(|handlers| **handlers == PROXIED_HANDLERS));
     Ok(())

@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-8be1b8ae97510babbe33f2cedb0a7876",
+    "@id": "ostyr-394d8e1f2226de1a12df3835c4ceab6f",
     "config": {
       "persist": false
     }
@@ -64,6 +64,23 @@
                 {
                   "handler": "static_response",
                   "status_code": 508
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "replace": {
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
+                  }
                 }
               ]
             },
