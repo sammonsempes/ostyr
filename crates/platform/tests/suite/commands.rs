@@ -426,7 +426,11 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         let settings = core_config::load::load_module(&module_file)?.settings;
         let modules = [Module::RemoteShell, Module::Commands];
         let shell_files = shell_open_files_of(&settings, &modules)?.ok_or("no shell files")?;
-        Some(open_shell_open(&shell_files, &runtime, "acme", "platform", &listener)?)
+        let fresh = open_shell_open(&shell_files, &runtime, "acme", "platform", &listener)?;
+        Some(ShellOpenRuntime {
+            confirm: crate::terminal_bridge::plain_subscribe,
+            ..fresh
+        })
     } else {
         None
     };

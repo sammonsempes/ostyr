@@ -126,3 +126,16 @@ pub type ShellSessionFn = fn(Arc<remote_shell::claim_model::ClaimContext>, Arc<c
 /// Spawns the shell claim responder; injected so a test sees when it is called.
 #[cfg(unix)]
 pub type ShellSpawnFn = fn(Arc<remote_shell::claim_model::ClaimContext>, Arc<crate::commands_nats::Publisher>) -> crate::desktop_claim::ClaimTask;
+
+
+/// The terminal bridge's clock: wall seconds at its start plus the monotonic time since, so it never goes back.
+pub type TerminalClock = dyn Fn() -> u64 + Send + Sync;
+
+
+/// The step that waits until the server has processed the `shell.out` subscription: production probes it, a test with a server double that cannot echo passes a plain subscribe.
+#[cfg(unix)]
+pub type ConfirmFn = for<'a> fn(
+    &'a async_nats::Client,
+    String,
+    std::time::Duration,
+) -> Pin<Box<dyn Future<Output = Result<async_nats::Subscriber, crate::terminal_bridge::BridgeError>> + Send + 'a>>;

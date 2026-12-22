@@ -37,5 +37,9 @@ pub mod shell_open;
 pub mod shell_open_unsupported;
 pub mod sla;
 pub mod software;
+#[cfg(unix)]
+pub mod terminal_bridge;
+#[cfg(unix)]
+pub mod terminal_caps;
 pub mod traces;
 pub mod types;
