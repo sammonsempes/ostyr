@@ -6,8 +6,8 @@ use ecs_normalise::cli::{parse_format, run_reporting};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::error::{JournalFault, NormaliseError};
 use ecs_normalise::journald::{
-    basename, clean_to, digits, field_of, is_cursor, is_hex, journal_cursor, parse_journal, shape, time_from_micros, Field, MAX_MESSAGE_CHARS,
-    TRANSPORTS,
+    basename, clean_bytes_with, clean_to, digits, field_of, is_cursor, is_hex, joined_values, journal_cursor, parse_journal, shape, time_from_micros,
+    Field, MAX_MESSAGE_CHARS, MAX_MESSAGE_VALUES, MAX_VALUE_BYTES, OVERLONG_VALUE, TERMINAL_CODE_PATTERN, TERMINAL_CODE_RULE, TRANSPORTS,
 };
 use ecs_normalise::stream::{decode_journald, normalise_stream_capped, normalise_stream_format, Counts, Format, RawLine, MAX_LINE_BYTES};
 use serde_json::value::RawValue;
@@ -140,6 +140,24 @@ const HEX_LONG: usize = 300;
 const DIGITS_LONG: usize = 100_000;
 
 
+const LINE_START: usize = 60;
+
+
+const JOURNALD_LIMIT_BYTES: usize = 4_096;
+
+
+const JOURNALD_LIMIT_FIELDS: usize = 1_024;
+
+
+const LONGEST_SENT: usize = 4_087;
+
+
+const HIDDEN_BYTES: usize = 4_000;
+
+
+const MANY_CODES: usize = 1_000;
+
+
 const MESSAGE_ESCAPES: &str = "a\\u001bb\\u0000c\\u202ed\\u3164e";
 
 
@@ -182,6 +200,41 @@ fn refused(line: &str) -> Result<(), Box<dyn Error>> {
         "{line}"
     );
     Ok(())
+}
+
+
+/// Bytes the way `journalctl` prints an unprintable value.
+fn numbers(bytes: &[u8]) -> String {
+    format!("[{}]", bytes.iter().map(u8::to_string).collect::<Vec<String>>().join(","))
+}
+
+
+fn sent(json: &str) -> Result<Value, Box<dyn Error>> {
+    one(&entry(&format!("\"MESSAGE\":{json}")))
+}
+
+
+fn assert_clean_texts(cases: &[(&[u8], &str)]) -> TestResult {
+    for (bytes, expected) in cases {
+        let value = sent(&numbers(bytes))?;
+        assert_eq!(text(&value, "/message"), Some(*expected), "{bytes:?}");
+        assert!(value.pointer("/labels").is_none(), "{bytes:?}");
+    }
+    Ok(())
+}
+
+
+fn assert_shown(json: &str, message: Option<&str>, label: Option<&str>) -> TestResult {
+    let value = sent(json)?;
+    let start: String = json.chars().take(LINE_START).collect();
+    assert_eq!(text(&value, "/message"), message, "{start}");
+    assert_eq!(text(&value, "/labels/journal_bad_message"), label, "{start}");
+    Ok(())
+}
+
+
+fn repeated(json: &str, count: usize) -> String {
+    format!("[{}]", vec![json; count].join(","))
 }
 
 
@@ -265,8 +318,6 @@ fn the_message_is_cleaned_and_cut_at_its_own_limit() -> TestResult {
 #[test]
 fn a_message_of_another_shape_is_an_event_with_a_label() -> TestResult {
     let cases = [
-        ("[98,105,110,1,255]", "array"),
-        ("null", "null"),
         ("{\"a\":1}", "object"),
         ("12", "number"),
         ("true", "bool"),
@@ -560,6 +611,8 @@ fn no_error_holds_peer_text() -> TestResult {
         format!("[\"{MARKER}\"]"),
         MARKER.to_string(),
         entry(&format!("\"MESSAGE\":{{\"{MARKER}\":[{MARKER}]}}")),
+        entry(&format!("\"MESSAGE\":[\"{MARKER}\",{MARKER}]")),
+        entry(&format!("\"MESSAGE\":{},\"MESSAGE\":\"{MARKER}\"", numbers(MARKER.as_bytes()))),
     ];
     for line in lines {
         let error = parse_journal(&line).err().ok_or("no error")?;
@@ -765,5 +818,271 @@ fn an_entry_is_never_unknown_and_a_bad_utf8_line_is_malformed() -> TestResult {
             ..Counts::default()
         }
     );
+    Ok(())
+}
+
+
+#[test]
+fn a_message_of_bytes_keeps_its_text() -> TestResult {
+    assert_clean_texts(&[
+        (b"bin\x01\xff", "bin\u{FFFD}\u{FFFD}"),
+        (b"\x1b[33m WARN \x1b[0m disk full", " WARN  disk full"),
+        (b"Failed pass\x00word", "Failed pass\u{FFFD}word"),
+        (b"Failed pass\xffword", "Failed pass\u{FFFD}word"),
+        (b"a\xc0\xafb", "a\u{FFFD}\u{FFFD}b"),
+        (b"evil command\rok", "evil command\u{FFFD}ok"),
+        (b"pass\x1bword", "pass\u{FFFD}word"),
+        (b"{\"event\":{\"kind\":\"alert\"}}\x1b[0m", "{\"event\":{\"kind\":\"alert\"}}"),
+        ("d\u{e9}j\u{e0}\u{1b}[0m vu".as_bytes(), "d\u{e9}j\u{e0} vu"),
+    ])?;
+    let forged = sent(&numbers(b"{\"event\":{\"kind\":\"alert\"}}"))?;
+    assert_eq!(text(&forged, "/event/kind"), Some("event"));
+    Ok(())
+}
+
+
+#[test]
+fn a_message_empty_after_cleaning_is_absent() -> TestResult {
+    assert_shown(&numbers(b"\x1b[0m"), None, None)?;
+    assert_shown("\"\\u001b[0m\"", None, None)?;
+    assert_shown(&numbers(b"\x1b]\x07"), None, None)
+}
+
+
+#[test]
+fn a_value_of_bytes_has_a_bound() -> TestResult {
+    assert_eq!((MAX_VALUE_BYTES, MAX_MESSAGE_VALUES), (JOURNALD_LIMIT_BYTES, JOURNALD_LIMIT_FIELDS));
+    let longest = "a".repeat(JOURNALD_LIMIT_BYTES);
+    assert_shown(&numbers(longest.as_bytes()), Some(&longest), None)?;
+    assert_shown(&numbers("a".repeat(JOURNALD_LIMIT_BYTES + 1).as_bytes()), None, Some("array"))?;
+    assert_shown("[97]", Some("a"), None)?;
+    for json in ["[]", "[256]", "[-1]", "[1.5]", "[97,256]", "[\"a\"]", "[null]", "[true,97]"] {
+        assert_shown(json, None, Some("array"))?;
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_colour_code_never_splits_a_word() -> TestResult {
+    assert_clean_texts(&[
+        (b"Failed pass\x1b[mword for root", "Failed password for root"),
+        (b"Failed pass\x1b[0mword for root", "Failed password for root"),
+        (b"Failed pass\x1b[1;31mword\x1b[0m for root", "Failed password for root"),
+        (b"pass\x1b[38:5:1mword", "password"),
+        (b"\x1b[8mevil\x1b[0mgood", "evilgood"),
+        (b"a\x1b[malware", "aalware"),
+    ])?;
+    assert_shown("\"Failed pass\\u001b[0mword\"", Some("Failed password"), None)
+}
+
+
+#[test]
+fn a_colour_code_never_splits_a_character() -> TestResult {
+    assert_clean_texts(&[
+        (b"\xc3\x1b[0m\xa9", "\u{e9}"),
+        (b"\xe2\x80\x1b[0m\xae", "\u{FFFD}"),
+        (b"\xc3\x1b]0;x\x07\xa9chec", "\u{e9}chec[hidden: 0;x]"),
+        (b"a\x1b]0;\xc3\xa9\x07", "a[hidden: 0;\u{e9}]"),
+    ])
+}
+
+
+#[test]
+fn a_title_code_never_hides_its_text() -> TestResult {
+    assert_clean_texts(&[
+        (b"Failed pass\x1b]0;HIDDEN\x07word", "Failed password[hidden: 0;HIDDEN]"),
+        (b"Failed pass\x1b]0;HIDDEN\x1b\\word", "Failed password[hidden: 0;HIDDEN]"),
+        (b"\x1b]8;;http://x\x1b\\text\x1b]8;;\x1b\\", "text[hidden: 8;;http://x 8;;]"),
+        (b"pass\x1b]\x07word", "password"),
+        (b"a\x1b]\x07b\x1b]1\x07c", "abc[hidden: 1]"),
+        (b"Failed pass\x1b]0;HIDDENword", "Failed pass\u{FFFD}]0;HIDDENword"),
+        (b"a\x1b]x\xe2\x80\xae\xff\x07b", "ab[hidden: x\u{FFFD}\u{FFFD}]"),
+    ])
+}
+
+
+#[test]
+fn a_long_visible_text_never_hides_the_title() -> TestResult {
+    let visible = "v".repeat(LONG_TEXT);
+    let value = sent(&format!("\"{visible}\\u001b]evil\\u0007\""))?;
+    let message = text(&value, "/message").ok_or("no message")?;
+    assert!(message.ends_with(&format!("[cut, {LONG_TEXT} chars][hidden: evil]")), "{}", message.len());
+    let hidden = "h".repeat(HIDDEN_BYTES);
+    assert_shown(
+        &numbers(format!("a\u{1b}]{hidden}\u{7}b").as_bytes()),
+        Some(&format!("ab[hidden: {hidden}]")),
+        None,
+    )?;
+    let long_body = sent(&format!("\"a\\u001b]{}\\u0007b\"", "h".repeat(LONG_TEXT)))?;
+    let bounded = format!("ab[hidden: {}[cut, {LONG_TEXT} chars]]", "h".repeat(MAX_MESSAGE_CHARS));
+    assert_eq!(text(&long_body, "/message"), Some(bounded.as_str()));
+    let many = numbers("\u{1b}]x\u{7}".repeat(MANY_CODES).as_bytes());
+    assert_shown(&many, Some(&format!("[hidden: {}]", vec!["x"; MANY_CODES].join(" "))), None)
+}
+
+
+#[test]
+fn a_sequence_formed_by_the_removal_is_not_removed() -> TestResult {
+    assert_clean_texts(&[
+        (b"pass\x1b[3\x1b[0m1mword", "pass\u{FFFD}[31mword"),
+        (b"pass\x1b\x1b[0m[31mword", "pass\u{FFFD}[31mword"),
+        (b"pass\x1b\x1b[0mword", "pass\u{FFFD}word"),
+    ])
+}
+
+
+#[test]
+fn other_sequences_stay_visible() -> TestResult {
+    assert_clean_texts(&[
+        (b"evil\x1b[4Dgood", "evil\u{FFFD}[4Dgood"),
+        (b"a\x1b[2Kb", "a\u{FFFD}[2Kb"),
+        (b"a\x1b[?25lb", "a\u{FFFD}[?25lb"),
+        (b"a\x1b(Bb", "a\u{FFFD}(Bb"),
+        (b"\x1b[root", "\u{FFFD}[root"),
+    ])
+}
+
+
+#[test]
+fn a_repeated_message_shows_its_first_and_last_value() -> TestResult {
+    assert_shown("[\"first text\",\"second text\"]", Some("first text[next value]second text"), None)?;
+    assert_shown("[\"first text\",[115,101,99,27,91,48,109]]", Some("first text[next value]sec"), None)?;
+    assert_shown("[[1,97],[2,98]]", Some("\u{FFFD}a[next value]\u{FFFD}b"), None)?;
+    assert_shown("[\"\",\"evil\"]", Some("[next value]evil"), None)?;
+    assert_shown("[ \"a\" , \"b\" ]", Some("a[next value]b"), None)?;
+    assert_shown("[\"a\",\"b\",\"c\"]", Some("a[values omitted: 1]c"), Some("omitted"))?;
+    assert_shown("[null,\"b\",\"c\"]", Some("[value over 4 KiB][values omitted: 1]c"), Some("omitted"))?;
+    assert_shown("[\"a\",{\"b\":1},\"c\"]", Some("a[values omitted: 1]c"), Some("omitted"))?;
+    let most = format!("a[values omitted: {}]a", JOURNALD_LIMIT_FIELDS - TWO);
+    assert_shown(&repeated("\"a\"", JOURNALD_LIMIT_FIELDS), Some(&most), Some("omitted"))?;
+    assert_shown(&repeated("\"a\"", JOURNALD_LIMIT_FIELDS + 1), None, Some("array"))
+}
+
+
+#[test]
+fn an_overlong_value_is_named_in_the_text_and_the_label() -> TestResult {
+    assert_shown("null", Some(OVERLONG_VALUE), Some("null"))?;
+    assert_eq!(OVERLONG_VALUE, "[value over 4 KiB]");
+    assert_shown("[\"evil text\",null]", Some("evil text[next value][value over 4 KiB]"), Some("null"))?;
+    assert_shown("[null,\"evil text\"]", Some("[value over 4 KiB][next value]evil text"), Some("null"))?;
+    assert_shown("[null,null]", Some("[value over 4 KiB][next value][value over 4 KiB]"), Some("null"))
+}
+
+
+#[test]
+fn a_long_first_value_never_hides_the_last() -> TestResult {
+    let first = "\u{1}".repeat(LONGEST_SENT);
+    let expected = format!("{}[next value]evil", "\u{FFFD}".repeat(LONGEST_SENT));
+    assert_shown(&format!("[{},\"evil\"]", numbers(first.as_bytes())), Some(&expected), None)?;
+    let cut = format!("{}[cut, {LONG_TEXT} chars][next value]evil", "m".repeat(MAX_MESSAGE_CHARS));
+    assert_shown(&format!("[\"{}\",\"evil\"]", "m".repeat(LONG_TEXT)), Some(&cut), None)
+}
+
+
+#[test]
+fn a_repeated_message_of_another_shape_is_named() -> TestResult {
+    let over = format!("[\"a\",{}]", numbers("a".repeat(JOURNALD_LIMIT_BYTES + 1).as_bytes()));
+    let nested = format!("[\"a\",{}1{}]", "[".repeat(NESTING), "]".repeat(NESTING));
+    let cases = [
+        "[{\"a\":1},\"b\"]",
+        "[\"b\",{\"a\":1}]",
+        "[[[1]],\"a\"]",
+        "[1,\"a\"]",
+        "[\"a\",[]]",
+        "[\"a\",true]",
+        "[\"a\",\"\\ud800\"]",
+        over.as_str(),
+        nested.as_str(),
+    ];
+    for json in cases {
+        assert_shown(json, None, Some("array"))?;
+    }
+    assert_eq!(joined_values(&[]), None);
+    Ok(())
+}
+
+
+#[test]
+fn a_command_line_of_bytes_keeps_its_text() -> TestResult {
+    let value = one(&entry("\"_CMDLINE\":[99,32,255,100]"))?;
+    assert_eq!(text(&value, "/process/command_line"), Some("c \u{FFFD}d"));
+    assert!(value.pointer("/labels").is_none());
+    let code = one(&entry(&format!("\"_CMDLINE\":{}", numbers(b"a\x1b[0mb"))))?;
+    assert_eq!(text(&code, "/process/command_line"), Some("a\u{FFFD}[0mb"));
+    for json in ["[\"a\",\"b\"]", "[]", "[256]", "[[97],[98]]"] {
+        let refused_shape = one(&entry(&format!("\"_CMDLINE\":{json}")))?;
+        assert!(refused_shape.pointer("/process").is_none(), "{json}");
+        assert_eq!(text(&refused_shape, "/labels/journal_bad_cmdline"), Some("array"), "{json}");
+    }
+    let overlong = one(&entry("\"_CMDLINE\":null"))?;
+    assert!(overlong.pointer("/process").is_none());
+    assert_eq!(text(&overlong, "/labels/journal_bad_cmdline"), Some("null"));
+    Ok(())
+}
+
+
+#[test]
+fn an_identity_of_bytes_stays_refused() -> TestResult {
+    for (key, name, bytes) in [
+        ("_EXE", "exe", "/usr/sbin/sshd"),
+        ("_HOSTNAME", "hostname", "dc"),
+        ("_PID", "pid", "1"),
+        ("_COMM", "comm", "sshd"),
+        ("_SYSTEMD_UNIT", "unit", "ssh.service"),
+        ("SYSLOG_IDENTIFIER", "syslogidentifier", "sshd"),
+    ] {
+        let value = one(&entry(&format!("\"{key}\":{}", numbers(bytes.as_bytes()))))?;
+        assert!(value.pointer("/process").is_none() && value.pointer("/host").is_none(), "{key}");
+        let labels = value.pointer("/labels").and_then(Value::as_object).ok_or("no labels")?;
+        assert_eq!(labels.len(), 1, "{key} {labels:?}");
+        assert_eq!(text(&value, &format!("/labels/journal_bad_{name}")), Some("array"), "{key}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn no_control_character_reaches_the_event() -> TestResult {
+    let every: Vec<u8> = (0..=u8::MAX).collect();
+    let body: Vec<u8> = b"\x1b]"
+        .iter()
+        .copied()
+        .chain((b' '..=u8::MAX).filter(|byte| *byte != b'\x7f'))
+        .chain(*b"\x07")
+        .collect();
+    let c1: Vec<u8> = "\u{1b}]\u{85}\u{9b}\u{202e}\u{7}".bytes().collect();
+    for bytes in [&every, &body, &c1] {
+        let (out, counts) = run(&format!("{}\n", entry(&format!("\"MESSAGE\":{}", numbers(bytes)))), BIG_CAP)?;
+        assert_eq!(counts.processed, 1);
+        let value: Value = serde_json::from_str(&out)?;
+        let message = text(&value, "/message").ok_or("no message")?;
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(!message.contains('\u{202e}') && message.contains('\u{FFFD}'), "{message:?}");
+    }
+    let hidden = sent(&numbers(&c1))?;
+    assert_eq!(text(&hidden, "/message"), Some("[hidden: \u{FFFD}\u{FFFD}\u{FFFD}]"));
+    Ok(())
+}
+
+
+#[test]
+fn a_pattern_that_does_not_compile_keeps_the_old_rule() -> TestResult {
+    let broken = regex::bytes::Regex::new(&TERMINAL_CODE_PATTERN.replace(')', ""));
+    assert!(broken.is_err());
+    assert_eq!(clean_bytes_with(&broken, b"pass\x1b[0mword\xff"), "pass\u{FFFD}[0mword\u{FFFD}");
+    assert!(TERMINAL_CODE_RULE.is_ok());
+    assert_eq!(clean_bytes_with(&TERMINAL_CODE_RULE, b"pass\x1b[0mword"), "password");
+    Ok(())
+}
+
+
+#[test]
+fn many_unfinished_codes_are_kept_as_text() -> TestResult {
+    let openers = sent(&format!("\"{}\"", "\\u001b]".repeat(LONG_TEXT)))?;
+    let message = text(&openers, "/message").ok_or("no message")?;
+    assert!(message.starts_with("\u{FFFD}]\u{FFFD}]") && message.ends_with(&format!("[cut, {} chars]", LONG_TEXT * TWO)));
+    let digits_open = sent(&format!("\"\\u001b[{}\"", "1".repeat(LONG_TEXT)))?;
+    assert!(text(&digits_open, "/message").is_some_and(|found| found.starts_with("\u{FFFD}[111")));
     Ok(())
 }

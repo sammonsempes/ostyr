@@ -94,7 +94,7 @@ fn every_real_line_maps_with_the_callers_identity() -> TestResult {
         ("a", "stdout", "2026-12-20T21:32:06.601088994Z"),
         ("b", "stdout", "2026-12-20T21:32:06.652072738Z"),
         ("bad\u{fffd}\u{fffd} end", "stdout", "2026-12-20T21:32:06.940580935Z"),
-        ("esc\u{fffd}[31m rlo\u{fffd} end", "stdout", "2026-12-20T21:32:07.257095028Z"),
+        ("esc rlo\u{fffd} end", "stdout", "2026-12-20T21:32:07.257095028Z"),
         ("nul\u{fffd} tab\u{fffd}here\u{fffd}", "stdout", "2026-12-20T21:32:07.577153954Z"),
         ("err", "stderr", "2026-12-20T21:32:07.861161704Z"),
         ("tagged", "stdout", "2026-12-20T21:32:08.223196170Z"),
@@ -117,6 +117,21 @@ fn every_real_line_maps_with_the_callers_identity() -> TestResult {
         assert_eq!(text(&event, "/service/name"), Some("web"));
         let stamp = text(&event, "/@timestamp").ok_or("no time")?;
         assert!(stamp.starts_with(time.get(..SECONDS_PREFIX).ok_or("short time")?), "{stamp}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_colour_code_in_a_container_line_never_splits_a_word() -> TestResult {
+    let cases = [
+        ("\"pass\\u001b[0mword\\n\"", "password"),
+        ("\"pass\\u001b]0;x\\u0007word\\n\"", "password[hidden: 0;x]"),
+        ("\"pass\\u001b[4Dword\\n\"", "pass\u{fffd}[4Dword"),
+        ("\"\\u001b[0m\\n\"", ""),
+    ];
+    for (log, message) in cases {
+        assert_eq!(text(&map(&good_record(log))?, "/message"), Some(message), "{log}");
     }
     Ok(())
 }
