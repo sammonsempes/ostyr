@@ -46,13 +46,15 @@ case "$subcommand" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web waf wafapply waflogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln; do
+        for service in postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""
             [ "$service" != postgres ] || health=healthy
             [ "$service" != crowdsec ] || health=healthy
             [ "$service" != waflogkeep ] || health=healthy
+            [ "$service" != wafownlogkeep ] || health=healthy
+            [ "$fail:$service" != wafownlogkeepunhealthy:wafownlogkeep ] || health=unhealthy
             [ "$fail:$service" != waflogkeepunhealthy:waflogkeep ] || health=unhealthy
             [ "$fail:$service" != crowdsecunhealthy:crowdsec ] || health=unhealthy
             [ "$service" != vuln ] || health=unhealthy
@@ -341,7 +343,7 @@ init_and_ipv4_patterns_agree() {
 
 crowdsec_is_waited_for() {
     local ok=0 log name
-    for name in crowdsecunhealthy crowdsecinitfail waflogkeepunhealthy; do
+    for name in crowdsecunhealthy crowdsecinitfail waflogkeepunhealthy wafownlogkeepunhealthy; do
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
         printf '%s' "$name" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
@@ -999,13 +1001,14 @@ run_mutants() {
         'admin_user_reread@@the admin-user file is written from the text that was checked@@user_id="${content##*user_id: }"@@user_id="$(sed -n '"'"'s/^user_id: //p'"'"' "$ADMIN_WORK_FILE")"'
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@cp "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1'
         'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
-        'crowdsec_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep '
+        'crowdsec_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep '
         'vuln_running_wait_dropped@@vuln is waited for as running only@@for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do@@for service in; do'
         'vuln_health_exception_widened@@vuln is waited for as running only@@synthetic statuspage sla)
 readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)@@synthetic statuspage)
 readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln sla)'
         'crowdsecinit_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
-        'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply crowdsec '
+        'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply wafownlogkeep crowdsec '
+        'wafownlogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec '
         'passkey_wait_dropped@@the passkey profile, the passkeyenrol wait@@extra_services=("$PASSKEY_SERVICE")@@extra_services=()'
         'passkey_probe_dropped@@the passkey profile, the passkeyenrol wait@@clean "$CURL" -q --noproxy '"'*'"' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null@@true'
         'rp_file_check_removed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if false; then'
