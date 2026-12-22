@@ -43,6 +43,10 @@ use utoipa::openapi::OpenApi as OpenApiDocument;
 pub const ALPN_PROTOCOLS: [&[u8]; 1] = [b"http/1.1"];
 
 
+/// Streams an HTTP/2 peer may open: none, so no HTTP/2 request reaches the router.
+pub const HTTP2_STREAMS: u32 = 0;
+
+
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 
@@ -152,14 +156,16 @@ pub fn connection_service(router: Router, peer: SocketAddr, guard: ConnectionGua
 }
 
 
+/// Serves HTTP/1.1 with upgrades: the header timeout also bounds the first request of a peer that sends nothing or speaks HTTP/2.
 pub fn with_timeouts<Acceptor>(server: Server<SocketAddr, Acceptor>, header_read_timeout: Duration) -> Server<SocketAddr, Acceptor> {
-    let mut http1_server = server.http1_only();
-    http1_server
+    let mut timed_server = server.first_request_timeout(header_read_timeout);
+    timed_server.http_builder().http2().max_concurrent_streams(HTTP2_STREAMS);
+    timed_server
         .http_builder()
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout);
-    http1_server
+    timed_server
 }
 
 

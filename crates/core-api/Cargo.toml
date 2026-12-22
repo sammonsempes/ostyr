@@ -9,7 +9,7 @@ description = "Ostyr example core module: REST API skeleton with TLS, local acco
 [dependencies]
 arc-swap = "1.9.3"
 axum = "0.8"
-axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
 core-audit = { path = "../core-audit" }
 core-auth = { path = "../core-auth" }
 core-config = { path = "../core-config" }
@@ -44,6 +44,7 @@ signal-hook = "0.4.6"
 
 [dev-dependencies]
 getrandom = "0.4.3"
+hyper = { version = "1", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

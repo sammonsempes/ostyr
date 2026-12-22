@@ -196,12 +196,18 @@ pub fn note_refused_page_policy(app: &ApiState) -> u64 {
 }
 
 
+/// A 2xx reply, or the 101 of a completed upgrade; no other 1xx is a success.
+pub fn is_served(status: StatusCode) -> bool {
+    status.is_success() || status == StatusCode::SWITCHING_PROTOCOLS
+}
+
+
 pub fn result_label(status: StatusCode) -> &'static str {
     if status == StatusCode::TOO_MANY_REQUESTS {
         "rate_limited"
     } else if DENIED_STATUSES.contains(&status) {
         "denied"
-    } else if status.is_success() {
+    } else if is_served(status) {
         "success"
     } else {
         "failure"
@@ -504,7 +510,7 @@ pub fn needs_audit(exchange: &Exchange) -> bool {
 pub fn exchange_outcome(status: StatusCode) -> Outcome {
     if DENIED_STATUSES.contains(&status) {
         Outcome::Denied
-    } else if status.is_success() {
+    } else if is_served(status) {
         Outcome::Success
     } else {
         Outcome::Failure

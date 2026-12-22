@@ -2,28 +2,37 @@ use super::host_flows::{api_router, doubles_of, full, plain_rules};
 use crate::harness::{fire_body, post_form};
 use crate::stub::{start_stub, Mode};
 use crate::types::{TestError, TestResult};
+use arc_swap::ArcSwap;
 use axum::body::Body;
+use axum::extract::Request;
 use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::get;
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
-use core_api::types::ServerHandle;
+use core_api::server::{bind_socket, serve_socket};
+use core_api::types::{ConnectionTable, ServerHandle};
 use core_auth::random::os_random;
 use core_config::reload::{reload, ReloadEngine, ReloadOutcome};
+use hyper_util::rt::TokioIo;
 use rcgen::generate_simple_self_signed;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
-use tokio::net::TcpListener;
+use tokio::io::{copy, split, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use web_ui::client::{client_tls, prepare};
 use web_ui::config::{load_web_config, DEFAULT_LIMITS};
 use web_ui::error::WebError;
 use web_ui::model::{TlsSection, WebConfig, WebState};
 use web_ui::routes::build_router;
-use web_ui::server::{audit_into, build_engine, monotonic_seconds, new_state, reload_subscriber, serve_web};
+use web_ui::server::{audit_into, build_engine, monotonic_seconds, new_state, reload_subscriber, serve_web, CONNECTION_LIMITS, HEADER_READ_TIMEOUT};
 use web_ui::types::PendingRuntime;
 
 
@@ -453,5 +462,185 @@ async fn a_served_config_lists_its_workstations_from_the_start() -> TestResult {
     serving.await??;
     assert!(page.contains("name%3Aagent%3Aaaa") && !page.contains("name%3Aagent%3Asrv"), "{page}");
     assert!(!page.contains("No listed workstation"), "{page}");
+    Ok(())
+}
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+
+const MAX_HEAD_BYTES: usize = 16_384;
+
+
+const ECHO_REQUEST: &[u8] = b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
+
+
+const ECHOED: &[u8] = b"bytes past the upgrade";
+
+
+async fn echo(request: Request) -> Result<Response, StatusCode> {
+    let pending = hyper::upgrade::on(request);
+    tokio::spawn(async move {
+        let upgraded = pending.await.map_err(io::Error::other)?;
+        let (mut reader, mut writer) = split(TokioIo::new(upgraded));
+        copy(&mut reader, &mut writer).await
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", "echo")
+        .body(Body::empty())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+
+#[tokio::test]
+async fn an_upgrade_completes_on_the_web_listener() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let file = settings_with(&dir, &format!("http://{}/", api.address), "")?;
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn(serve_socket(
+        bind_socket("127.0.0.1:0".parse()?)?,
+        None,
+        open_running(&file)?.router.merge(Router::new().route("/echo", get(echo))),
+        handle.clone(),
+        HEADER_READ_TIMEOUT,
+        ConnectionTable::default(),
+        Arc::new(ArcSwap::from_pointee(CONNECTION_LIMITS)),
+    ));
+    let mut stream = TcpStream::connect(handle.listening().await.ok_or("not listening")?).await?;
+    stream.write_all(ECHO_REQUEST).await?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") && head.len() < MAX_HEAD_BYTES {
+        head.push(tokio::time::timeout(HANG_GUARD, stream.read_u8()).await??);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    stream.write_all(ECHOED).await?;
+    let mut back = vec![0; ECHOED.len()];
+    tokio::time::timeout(HANG_GUARD, stream.read_exact(&mut back)).await??;
+    assert_eq!(back, ECHOED);
+    handle.graceful_shutdown(None);
+    serving.await??;
+    Ok(())
+}
+
+
+/// The preface, an empty SETTINGS frame, then `GET /login` in one HEADERS frame that ends the headers and the stream.
+const HTTP2_LOGIN_REQUEST: &[u8] =
+    b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x0d\x01\x05\x00\x00\x00\x01\x82\x86\x04\x06/login\x41\x01x";
+
+
+const FRAME_HEAD_BYTES: usize = 9;
+
+
+const FRAME_TYPE_OFFSET: usize = 3;
+
+
+const HEADERS_FRAME: u8 = 1;
+
+
+const SETTINGS_FRAME: u8 = 4;
+
+
+/// The bytes after the first HTTP/2 frame of `bytes`, unless no whole frame is left.
+fn after_frame(bytes: &[u8]) -> Option<&[u8]> {
+    let (head, rest) = bytes.split_at_checked(FRAME_HEAD_BYTES)?;
+    let length = head
+        .iter()
+        .take(FRAME_TYPE_OFFSET)
+        .fold(0, |total, byte| (total << u8::BITS) | usize::from(*byte));
+    rest.get(length..)
+}
+
+
+#[tokio::test]
+async fn an_http2_request_gets_no_reply_from_the_web_listener() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let file = settings_with(&dir, &format!("http://{}/", api.address), "")?;
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn({
+        let stopping = handle.clone();
+        async move { serve_web(&file, stopping).await }
+    });
+    let mut stream = TcpStream::connect(handle.listening().await.ok_or("not listening")?).await?;
+    stream.write_all(HTTP2_LOGIN_REQUEST).await?;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut bytes)).await??;
+    let kinds: Vec<u8> = std::iter::successors(Some(bytes.as_slice()), |left| after_frame(left))
+        .filter_map(|left| left.get(FRAME_TYPE_OFFSET).copied())
+        .collect();
+    assert_eq!(kinds.first(), Some(&SETTINGS_FRAME));
+    assert!(!kinds.contains(&HEADERS_FRAME), "{kinds:?}");
+    handle.graceful_shutdown(None);
+    serving.await??;
+    Ok(())
+}
+
+
+const SOURCE_CONNECTION_CAP: usize = 64;
+
+
+const LOGIN_PAGE_KEPT: &[u8] = b"GET /login HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+
+const LOGIN_PAGE_CLOSING: &[u8] = b"GET /login HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+
+const SECOND_SOURCE: &str = "127.0.0.2:0";
+
+
+/// Pauses the tokio clock and keeps it from advancing by itself until the sender is dropped, or `HANG_GUARD` of real time has passed.
+fn frozen_clock() -> Sender<()> {
+    tokio::time::pause();
+    let (release, held) = channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv_timeout(HANG_GUARD));
+    release
+}
+
+
+/// The reply to one request, empty when the server refused the connection, whether it then closed or reset it.
+async fn page_or_refusal(mut stream: TcpStream) -> Result<String, TestError> {
+    stream.write_all(LOGIN_PAGE_CLOSING).await?;
+    let mut bytes = Vec::new();
+    let outcome = tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut bytes)).await?;
+    assert!(outcome.map_or_else(|error| error.kind() == io::ErrorKind::ConnectionReset, |_| true));
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+
+/// The clock never moves, so no timeout frees a slot; accepts follow the connect order, so the last held reply proves all are admitted.
+#[tokio::test]
+async fn the_web_listener_refuses_the_connection_past_the_cap_of_one_source() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let file = settings_with(&dir, &format!("http://{}/", api.address), "")?;
+    let _frozen = frozen_clock();
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn({
+        let stopping = handle.clone();
+        async move { serve_web(&file, stopping).await }
+    });
+    let address = handle.listening().await.ok_or("not listening")?;
+    let mut held = Vec::new();
+    for _ in 1..SOURCE_CONNECTION_CAP {
+        held.push(TcpStream::connect(address).await?);
+    }
+    let mut last = TcpStream::connect(address).await?;
+    last.write_all(LOGIN_PAGE_KEPT).await?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") && head.len() < MAX_HEAD_BYTES {
+        head.push(tokio::time::timeout(HANG_GUARD, last.read_u8()).await??);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    let refused = page_or_refusal(TcpStream::connect(address).await?).await?;
+    assert!(refused.is_empty(), "{refused}");
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SECOND_SOURCE.parse()?)?;
+    let other = page_or_refusal(socket.connect(address).await?).await?;
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    handle.shutdown();
+    assert!(serving.await?.is_ok());
     Ok(())
 }
