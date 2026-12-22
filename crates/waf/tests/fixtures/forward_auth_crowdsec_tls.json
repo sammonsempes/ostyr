@@ -154,15 +154,40 @@
                   "handler": "headers",
                   "request": {
                     "delete": [
-                      "Remote-User",
-                      "Remote-Groups",
-                      "Remote_User",
-                      "Remote_Groups",
+                      "Remote*",
                       "X-Forwarded-Method",
                       "X-Forwarded-Uri",
                       "X-Original-URL",
-                      "X-Rewrite-URL"
-                    ]
+                      "X-Rewrite-URL",
+                      "*!*",
+                      "*#*",
+                      "*$*",
+                      "*%*",
+                      "*&*",
+                      "*'*",
+                      "***",
+                      "*+*",
+                      "*^*",
+                      "*`*",
+                      "*|*",
+                      "*~*",
+                      "*_*",
+                      "*.*"
+                    ],
+                    "replace": {
+                      "Connection": [
+                        {
+                          "search_regexp": "(?i)remote[^,]*",
+                          "replace": ""
+                        }
+                      ],
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
                   }
                 },
                 {
@@ -255,15 +280,40 @@
                   "handler": "headers",
                   "request": {
                     "delete": [
-                      "Remote-User",
-                      "Remote-Groups",
-                      "Remote_User",
-                      "Remote_Groups",
+                      "Remote*",
                       "X-Forwarded-Method",
                       "X-Forwarded-Uri",
                       "X-Original-URL",
-                      "X-Rewrite-URL"
-                    ]
+                      "X-Rewrite-URL",
+                      "*!*",
+                      "*#*",
+                      "*$*",
+                      "*%*",
+                      "*&*",
+                      "*'*",
+                      "***",
+                      "*+*",
+                      "*^*",
+                      "*`*",
+                      "*|*",
+                      "*~*",
+                      "*_*",
+                      "*.*"
+                    ],
+                    "replace": {
+                      "Connection": [
+                        {
+                          "search_regexp": "(?i)remote[^,]*",
+                          "replace": ""
+                        }
+                      ],
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
                   }
                 },
                 {

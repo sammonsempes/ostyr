@@ -605,17 +605,45 @@ pub const AUTH_RESPONSE_TIMEOUT: &str = "5s";
 pub const SSO_EXCHANGE_PATH: &str = "/.ostyr/sso/exchange";
 
 
-/// The request header fields a client could use to impersonate the auth decision or to make the upstream serve another path.
-pub const SPOOFED_HEADERS: [&str; 8] = [
-    "Remote-User",
-    "Remote-Groups",
-    "Remote_User",
-    "Remote_Groups",
+/// Caddy delete patterns of the client fields that could pose as the auth decision or change the path: a prefix, four names, one per odd character.
+pub const SPOOFED_HEADERS: [&str; 19] = [
+    "Remote*",
     "X-Forwarded-Method",
     "X-Forwarded-Uri",
     "X-Original-URL",
     "X-Rewrite-URL",
+    "*!*",
+    "*#*",
+    "*$*",
+    "*%*",
+    "*&*",
+    "*'*",
+    "***",
+    "*+*",
+    "*^*",
+    "*`*",
+    "*|*",
+    "*~*",
+    "*_*",
+    "*.*",
 ];
+
+
+pub const CONNECTION_HEADER: &str = "Connection";
+
+
+/// A `Connection` token naming an identity field, which Caddy would otherwise strip as hop-by-hop after the auth call.
+pub const CONNECTION_REMOTE_PATTERN: &str = "(?i)remote[^,]*";
+
+
+pub const UPGRADE_HEADER: &str = "Upgrade";
+
+
+/// Any `Upgrade` value, `websocket` alone captured: replaced by the capture, every other protocol becomes empty and no tunnel opens.
+pub const UPGRADE_PATTERN: &str = "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$";
+
+
+pub const UPGRADE_KEPT: &str = "$1";
 
 
 pub const REMOTE_USER_HEADER: &str = "Remote-User";
