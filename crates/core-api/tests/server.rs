@@ -4,26 +4,44 @@ mod fixture;
 mod types;
 
 
+use arc_swap::ArcSwap;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{from_fn, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
 use core_api::error::StartupError;
+use core_api::example::example_document;
 use core_api::middleware::rate_key;
-use core_api::model::{ApiConfig, TlsFiles};
-use core_api::server::{admit_connection, check_transport, listening_address, new_listener, run_module, serve, stop_listener, tls_server_config};
-use core_api::types::{ConnectionTable, ServerHandle};
-use fixture::{extra_access, extra_router, fixture, private_file, set_mode};
+use core_api::model::{ApiConfig, Requirement, Rule, TlsFiles};
+use core_api::routes::build_router;
+use core_api::server::{
+    admit_connection, bind_socket, check_transport, listening_address, new_listener, run_module, serve, serve_socket, stop_listener,
+    tls_server_config,
+};
+use core_api::state::{build_state_from_files, MAX_DETACHED_READS};
+use core_api::types::{ConnectionTable, ServerHandle, SharedState};
+use fixture::{config_in, extra_access, extra_router, fixture, private_file, seed_reader, set_mode, Fixture, PASSWORD, READER};
+use hyper_util::rt::TokioIo;
 use rcgen::generate_simple_self_signed;
 use rustls::crypto::ring::default_provider;
 use rustls::version::{TLS12, TLS13};
 use rustls::{ClientConfig, ProtocolVersion, RootCertStore};
 use rustls_pki_types::ServerName;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy, split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use types::{TestError, TestResult};
 
@@ -407,23 +425,364 @@ async fn a_dual_stack_listener_keys_an_ipv4_client_by_its_ipv4_address() -> Test
 }
 
 
-const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
-
-
 const SLOW_BODY_REQUEST: &str =
     "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"user";
 
 
+/// The preface, an empty SETTINGS frame, then `GET /health` in one HEADERS frame that ends the headers and the stream.
+const HTTP2_HEALTH_REQUEST: &[u8] =
+    b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x04\x07/health\x41\x01x";
+
+
+const KEPT_ALIVE_HEALTH: &str = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+
+const CLOSING_HEALTH: &str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+
+const PARTIAL_PREFACE: &[u8] = b"PRI * HT";
+
+
+const HEALTH_BODY: &str = "{\"status\":\"ok\"}";
+
+
+const SECOND_REQUEST_START: &str = "GET /health HTTP/1.1\r\nHost: ";
+
+
+const MAX_HEAD_BYTES: usize = 16_384;
+
+
+const ECHO_ROUTE: &str = "/example/echo";
+
+
+const ECHOED: &[u8] = b"bytes past the upgrade";
+
+
+const POLL_PAUSE: Duration = Duration::from_millis(10);
+
+
+const MAX_POLLS: usize = 12_000;
+
+
+async fn echo(request: Request) -> Result<Response, StatusCode> {
+    let pending = hyper::upgrade::on(request);
+    tokio::spawn(async move {
+        let upgraded = pending.await.map_err(io::Error::other)?;
+        let (mut reader, mut writer) = split(TokioIo::new(upgraded));
+        copy(&mut reader, &mut writer).await
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", "echo")
+        .body(Body::empty())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+
+fn echo_fixture() -> Result<Fixture, TestError> {
+    let dir = tempdir()?;
+    let config = ApiConfig {
+        header_read_timeout: LONG_HEADER_TIMEOUT,
+        ..config_in(&dir)?
+    };
+    seed_reader(&config)?;
+    let mut access = extra_access();
+    access.insert(
+        format!("GET {ECHO_ROUTE}"),
+        Rule {
+            requirement: Requirement::Session,
+            sensitive: true,
+        },
+    );
+    let state: SharedState = Arc::new(build_state_from_files(&config, access, vec![example_document()])?);
+    let router = build_router(state.clone(), extra_router().route(ECHO_ROUTE, get(echo)));
+    Ok(Fixture { dir, state, router, config })
+}
+
+
+async fn connect_tls(address: SocketAddr, pki: &Pki, protocols: &[&[u8]]) -> Result<TlsStream<TcpStream>, TestError> {
+    let mut client = client_config(pki, &TLS13)?;
+    client.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+    let stream = TlsConnector::from(Arc::new(client))
+        .connect(ServerName::try_from(LOCALHOST_NAME)?, TcpStream::connect(address).await?)
+        .await?;
+    Ok(stream)
+}
+
+
+async fn read_head<Stream: AsyncReadExt + Unpin>(stream: &mut Stream) -> Result<String, TestError> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") && head.len() < MAX_HEAD_BYTES {
+        head.push(tokio::time::timeout(HANG_GUARD, stream.read_u8()).await??);
+    }
+    Ok(String::from_utf8(head)?)
+}
+
+
+async fn skip_health_body(stream: &mut TcpStream) -> TestResult {
+    let mut body = vec![0; HEALTH_BODY.len()];
+    tokio::time::timeout(HANG_GUARD, stream.read_exact(&mut body)).await??;
+    assert_eq!(body, HEALTH_BODY.as_bytes());
+    Ok(())
+}
+
+
+/// Everything the peer sent until it closed; a TLS peer that leaves without `close_notify` has closed too.
+async fn read_to_close<Stream: AsyncReadExt + Unpin>(stream: &mut Stream) -> Result<Vec<u8>, TestError> {
+    let mut bytes = Vec::new();
+    let outcome = tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut bytes)).await?;
+    assert!(outcome.map_or_else(|error| error.kind() == ErrorKind::UnexpectedEof, |_| true));
+    Ok(bytes)
+}
+
+
+async fn exchange<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(mut stream: Stream, request: &str) -> Result<String, TestError> {
+    stream.write_all(request.as_bytes()).await?;
+    Ok(String::from_utf8_lossy(&read_to_close(&mut stream).await?).into_owned())
+}
+
+
+async fn session_token<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(stream: Stream) -> Result<String, TestError> {
+    let body = serde_json::json!({ "username": READER, "password": PASSWORD }).to_string();
+    let login = format!(
+        "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let reply = exchange(stream, &login).await?;
+    let (_, json) = reply.split_once("\r\n\r\n").ok_or("no body")?;
+    let parsed: serde_json::Value = serde_json::from_str(json)?;
+    Ok(parsed.get("token").and_then(serde_json::Value::as_str).ok_or("no token")?.to_owned())
+}
+
+
+async fn ask_upgrade<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut Stream, token: &str) -> Result<String, TestError> {
+    let request =
+        format!("GET {ECHO_ROUTE} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\nAuthorization: Bearer {token}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    read_head(stream).await
+}
+
+
+async fn echoes<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut Stream) -> TestResult {
+    stream.write_all(ECHOED).await?;
+    stream.flush().await?;
+    let mut back = vec![0; ECHOED.len()];
+    tokio::time::timeout(HANG_GUARD, stream.read_exact(&mut back)).await??;
+    assert_eq!(back, ECHOED);
+    Ok(())
+}
+
+
+async fn upgrades<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut Stream, token: &str) -> TestResult {
+    let head = ask_upgrade(stream, token).await?;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    echoes(stream).await
+}
+
+
 #[tokio::test]
-async fn an_http2_preface_is_not_served() -> TestResult {
-    let fx = fixture()?;
+async fn an_upgrade_completes_through_the_detached_guard() -> TestResult {
+    let fx = echo_fixture()?;
     let (handle, running) = start(&fx.config, fx.router.clone());
     let address = listening(&handle).await?;
-    let mut prior = TcpStream::connect(address).await?;
-    prior.write_all(HTTP2_PREFACE).await?;
-    let mut first = [0; 1];
-    let read = tokio::time::timeout(SETTLE_PAUSE, prior.read(&mut first)).await;
-    assert!(read.map_or(true, |bytes| bytes.map_or(true, |count| count == 0 || first != [0])));
+    let token = session_token(TcpStream::connect(address).await?).await?;
+    upgrades(&mut TcpStream::connect(address).await?, &token).await?;
+    let refused = ask_upgrade(&mut TcpStream::connect(address).await?, "not-a-token").await?;
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    handle.shutdown();
+    assert!(running.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_upgrade_completes_over_tls() -> TestResult {
+    let fx = echo_fixture()?;
+    let pki = pki()?;
+    let config = ApiConfig {
+        tls: Some(tls_files_in(fx.dir.path(), &pki)?),
+        ..fx.config.clone()
+    };
+    let (handle, running) = start(&config, fx.router.clone());
+    let address = listening(&handle).await?;
+    let protocols: [&[u8]; 1] = [b"http/1.1"];
+    let token = session_token(connect_tls(address, &pki, &protocols).await?).await?;
+    upgrades(&mut connect_tls(address, &pki, &protocols).await?, &token).await?;
+    handle.shutdown();
+    assert!(running.await?.is_ok());
+    Ok(())
+}
+
+
+/// True once no read permit, read source slot or connection slot is held.
+fn nothing_held(state: &SharedState, connections: &ConnectionTable) -> Result<bool, TestError> {
+    let sources = state.detached_read_sources.lock().map_err(|_| "poisoned")?.len();
+    let slots = connections.lock().map_err(|_| "poisoned")?.len();
+    Ok(state.detached_reads.permits.available_permits() == usize::from(MAX_DETACHED_READS) && sources + slots == 0)
+}
+
+
+#[tokio::test]
+async fn an_upgrade_leaves_no_read_permit_and_no_connection_slot() -> TestResult {
+    let fx = echo_fixture()?;
+    let connections = ConnectionTable::default();
+    let handle = ServerHandle::new();
+    let running = tokio::spawn(serve_socket(
+        bind_socket(fx.config.address)?,
+        None,
+        fx.router.clone(),
+        handle.clone(),
+        fx.config.header_read_timeout,
+        connections.clone(),
+        Arc::new(ArcSwap::from_pointee(fx.config.limits)),
+    ));
+    let address = listening(&handle).await?;
+    let token = session_token(TcpStream::connect(address).await?).await?;
+    let mut held = TcpStream::connect(address).await?;
+    held.write_all(KEPT_ALIVE_HEALTH.as_bytes()).await?;
+    assert!(read_head(&mut held).await?.starts_with("HTTP/1.1 200"));
+    skip_health_body(&mut held).await?;
+    let source = rate_key(held.local_addr()?.ip());
+    assert!(connections.lock().map_err(|_| "poisoned")?.contains_key(&source));
+    upgrades(&mut held, &token).await?;
+    let mut polls = 0;
+    while !nothing_held(&fx.state, &connections)? && polls < MAX_POLLS {
+        polls += 1;
+        tokio::time::sleep(POLL_PAUSE).await;
+    }
+    assert!(nothing_held(&fx.state, &connections)?);
+    echoes(&mut held).await?;
+    handle.shutdown();
+    assert!(running.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_graceful_stop_does_not_wait_for_an_upgraded_socket() -> TestResult {
+    let fx = echo_fixture()?;
+    let (handle, running) = start(&fx.config, fx.router.clone());
+    let address = listening(&handle).await?;
+    let token = session_token(TcpStream::connect(address).await?).await?;
+    let mut held = TcpStream::connect(address).await?;
+    upgrades(&mut held, &token).await?;
+    handle.graceful_shutdown(None);
+    assert!(tokio::time::timeout(HANG_GUARD, running).await??.is_ok());
+    echoes(&mut held).await
+}
+
+
+/// `router` behind a layer that counts every request it is given.
+fn counted(router: Router) -> (Router, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let layered = router.layer(from_fn(move |request: Request, next: Next| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        next.run(request)
+    }));
+    (layered, hits)
+}
+
+
+async fn sent_then_closed<Stream: AsyncReadExt + AsyncWriteExt + Unpin>(mut stream: Stream, first: &[u8]) -> Result<Vec<u8>, TestError> {
+    stream.write_all(first).await?;
+    stream.flush().await?;
+    read_to_close(&mut stream).await
+}
+
+
+#[tokio::test]
+async fn an_http2_request_reaches_no_handler() -> TestResult {
+    let fx = fixture()?;
+    let pki = pki()?;
+    let secured = ApiConfig {
+        tls: Some(tls_files_in(fx.dir.path(), &pki)?),
+        ..fx.config.clone()
+    };
+    let (router, hits) = counted(fx.router.clone());
+    let (handle, running) = start(&fx.config, router.clone());
+    let (tls_handle, tls_running) = start(&secured, router);
+    let address = listening(&handle).await?;
+    let tls_address = listening(&tls_handle).await?;
+    sent_then_closed(TcpStream::connect(address).await?, HTTP2_HEALTH_REQUEST).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    sent_then_closed(connect_tls(tls_address, &pki, &[]).await?, HTTP2_HEALTH_REQUEST).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let served = exchange(TcpStream::connect(address).await?, CLOSING_HEALTH).await?;
+    assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    handle.shutdown();
+    tls_handle.shutdown();
+    assert!(running.await?.is_ok() && tls_running.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_silent_peer_and_a_partial_preface_are_closed() -> TestResult {
+    let fx = fixture()?;
+    let pki = pki()?;
+    let secured = ApiConfig {
+        tls: Some(tls_files_in(fx.dir.path(), &pki)?),
+        ..fx.config.clone()
+    };
+    let (handle, running) = start(&fx.config, fx.router.clone());
+    let (tls_handle, tls_running) = start(&secured, fx.router.clone());
+    let address = listening(&handle).await?;
+    let tls_address = listening(&tls_handle).await?;
+    for first in [b"".as_slice(), PARTIAL_PREFACE] {
+        assert!(sent_then_closed(TcpStream::connect(address).await?, first).await?.is_empty());
+        let secure = connect_tls(tls_address, &pki, &[]).await?;
+        assert!(sent_then_closed(secure, first).await?.is_empty());
+    }
+    handle.shutdown();
+    tls_handle.shutdown();
+    assert!(running.await?.is_ok() && tls_running.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_running_module_closes_a_silent_peer_and_a_partial_preface() -> TestResult {
+    let dir = tempdir()?;
+    let path = module_yaml(dir.path(), "127.0.0.1:0")?;
+    let timed = format!("{}  header_read_timeout_seconds: 1\n", fs::read_to_string(&path)?);
+    fs::write(&path, timed)?;
+    let listener = new_listener();
+    let running = listener.clone();
+    let task = tokio::spawn(async move { run_module(&[path], extra_router(), extra_access(), vec![], &[], running, None).await });
+    let address = listening_address(&listener).await.ok_or("server did not start")?;
+    for first in [b"".as_slice(), PARTIAL_PREFACE] {
+        assert!(sent_then_closed(TcpStream::connect(address).await?, first).await?.is_empty());
+    }
+    stop_listener(&listener, None);
+    assert!(task.await?.is_ok());
+    Ok(())
+}
+
+
+/// The client writes its whole first request before the server accepts, so the first-request timer cannot close the connection first.
+#[tokio::test]
+async fn a_second_request_header_keeps_its_deadline() -> TestResult {
+    let fx = fixture()?;
+    let socket = bind_socket(fx.config.address)?;
+    let mut late = TcpStream::connect(socket.local_addr()?).await?;
+    late.write_all(KEPT_ALIVE_HEALTH.as_bytes()).await?;
+    let handle = ServerHandle::new();
+    let running = tokio::spawn(serve_socket(
+        socket,
+        None,
+        fx.router.clone(),
+        handle.clone(),
+        fx.config.header_read_timeout,
+        ConnectionTable::default(),
+        Arc::new(ArcSwap::from_pointee(fx.config.limits)),
+    ));
+    assert!(read_head(&mut late).await?.starts_with("HTTP/1.1 200"));
+    skip_health_body(&mut late).await?;
+    late.write_all(SECOND_REQUEST_START.as_bytes()).await?;
+    assert!(!read_to_close(&mut late).await?.starts_with(b"HTTP/1.1 200"));
     handle.shutdown();
     assert!(running.await?.is_ok());
     Ok(())

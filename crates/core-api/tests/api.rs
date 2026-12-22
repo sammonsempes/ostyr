@@ -18,14 +18,16 @@ mod types;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, StatusCode};
+use axum::routing::get;
+use axum::Router;
 use core_api::example::{example_document, PING_REPLY};
 use core_api::failure::{auth_failure, error_parts};
 use core_api::middleware::{admit_source, audit_exchange, authenticate, count_request, rate_key, MAX_LOGGED_PATH_CHARS, SECURITY_HEADERS};
 use core_api::model::Window;
-use core_api::model::{ApiError, ApiIdentity, ApiState, Exchange, Requirement};
+use core_api::model::{ApiError, ApiIdentity, ApiState, Exchange, Requirement, Rule};
 use core_api::reload::replace_identity;
-use core_api::routes::{admit_login, commit_login, core_access, BODY_LIMIT_BYTES};
-use core_api::state::{lock_auth, prune_attempts, MAX_CONCURRENT_HASHES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS};
+use core_api::routes::{admit_login, build_router, commit_login, core_access, BODY_LIMIT_BYTES};
+use core_api::state::{build_state_from_files, lock_auth, prune_attempts, MAX_CONCURRENT_HASHES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS};
 use core_audit::log::{new_log, sync_file};
 use core_audit::model::GENESIS_HASH;
 use core_audit::verify::verify;
@@ -37,7 +39,7 @@ use core_auth::service::LoginRequest;
 use core_auth::session::{create_session, mark_sessions_revoked};
 use core_auth::store::{load_store_file, update_store_file};
 use core_config::reload::MAX_VALUE_CHARS;
-use fixture::{fixture, fixture_with, set_mode, Fixture, PASSWORD, READER};
+use fixture::{config_in, fixture, fixture_with, seed_reader, set_mode, Fixture, PASSWORD, READER};
 use http::{audit_lines, body_json, call, client, login_body, login_token, request, send, send_from};
 use limits::with_limits;
 use logging::capture_dispatch;
@@ -702,6 +704,53 @@ async fn request_logs_carry_the_constant_fields() -> TestResult {
         .collect();
     assert_eq!(results, ["success", "success", "denied"]);
     assert_eq!(events.len(), EXPECTED_EVENTS);
+    Ok(())
+}
+
+
+const SENSITIVE_SESSION: Rule = Rule {
+    requirement: Requirement::Session,
+    sensitive: true,
+};
+
+
+/// The audit outcome and the log result of a session route that answers `status`.
+async fn recorded(status: StatusCode) -> Result<(Option<String>, Option<String>), TestError> {
+    let dir = tempfile::tempdir()?;
+    let log_path = dir.path().join("platform.log");
+    let config = config_in(&dir)?;
+    seed_reader(&config)?;
+    let access = [("GET /example/status".to_owned(), SENSITIVE_SESSION)].into_iter().collect();
+    let state = Arc::new(ApiState {
+        dispatch: capture_dispatch(BoxMakeWriter::new(Mutex::new(File::create(&log_path)?))),
+        ..build_state_from_files(&config, access, vec![example_document()])?
+    });
+    let router = build_router(state.clone(), Router::new().route("/example/status", get(move || async move { status })));
+    let token = login_token(&router).await?;
+    assert_eq!(call(&router, "GET", "/example/status", Some(&token)).await?.status(), status);
+    let fx = Fixture { dir, state, router, config };
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&log_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let result = logged.last().and_then(|line| line.get("result")).and_then(serde_json::Value::as_str);
+    let audited = audit_lines(&fx)?;
+    let outcome = audited.last().and_then(|line| line.get("outcome")).and_then(serde_json::Value::as_str);
+    Ok((outcome.map(str::to_owned), result.map(str::to_owned)))
+}
+
+
+#[tokio::test]
+async fn a_switching_protocols_reply_is_a_success() -> TestResult {
+    for (status, expected) in [
+        (StatusCode::SWITCHING_PROTOCOLS, "success"),
+        (StatusCode::OK, "success"),
+        (StatusCode::CONTINUE, "failure"),
+        (StatusCode::PROCESSING, "failure"),
+    ] {
+        let wanted = Some(expected.to_owned());
+        assert_eq!(recorded(status).await?, (wanted.clone(), wanted), "{status}");
+    }
     Ok(())
 }
 
