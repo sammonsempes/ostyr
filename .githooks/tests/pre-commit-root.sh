@@ -53,6 +53,12 @@ env PATH="$SCRATCH/bin:/usr/bin:/bin" "$HERE/.githooks/pre-commit" >/dev/null 2>
 expect "clippy plain" '^cargo clippy'
 expect "llvm-cov plain" '^cargo \+nightly llvm-cov'
 expect "doc tests plain" '^cargo test --doc --offline$'
+expect "lint optimised" '^cargo run --offline -q --release -p custom_lint -- '
+if [ "$(grep -c -- '--release' "$STUB_LOG")" != 1 ]; then
+  echo "FAIL: --release on another step than custom_lint"
+  cat "$STUB_LOG"
+  FAILS=$((FAILS + 1))
+fi
 if grep -qE '^(nice|ionice)' "$STUB_LOG"; then
   echo "FAIL: low priority wrapper used"
   FAILS=$((FAILS + 1))
@@ -66,7 +72,7 @@ fi
 env STUB_UID=0 PATH="$SCRATCH/bin:/usr/bin:/bin" "$HERE/.githooks/pre-commit" >/dev/null 2>&1
 expect "root clippy" '^setpriv --bounding-set -dac_override,-dac_read_search,-fowner cargo clippy'
 expect "root llvm-cov" '^setpriv --bounding-set -dac_override,-dac_read_search,-fowner cargo \+nightly llvm-cov'
-expect "root lint" '^setpriv .* cargo run --offline -q -p custom_lint'
+expect "root lint" '^setpriv .* cargo run --offline -q --release -p custom_lint -- '
 expect "root gate" '^setpriv .* cargo run --offline -q -p coverage_gate'
 
 : >"$STUB_LOG"
