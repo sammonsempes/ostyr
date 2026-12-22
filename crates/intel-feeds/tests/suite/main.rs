@@ -33,6 +33,7 @@ mod otx;
 mod parsing;
 mod properties;
 mod read;
+mod restrict;
 mod retro;
 mod retro_alerts;
 mod retro_http;

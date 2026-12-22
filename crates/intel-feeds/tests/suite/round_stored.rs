@@ -7,7 +7,7 @@ use intel_feeds::limits::MAX_READ_ROWS;
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::{FeedSummary, Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::read::ReadError;
-use intel_feeds::round::{cursor_key, log_stored_cap, run_round, RoundHooks};
+use intel_feeds::round::{cursor_key, log_round_bytes, log_stored_cap, run_round, RoundHooks};
 use intel_feeds::taxii::{CursorStatus, PollOutcome};
 use intel_feeds::types::{CursorKey, Cursors};
 use std::cell::Cell;
@@ -62,7 +62,7 @@ fn tx_key(config: &FeedsFile) -> Result<CursorKey, Box<dyn std::error::Error>> {
 }
 
 
-fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
+fn open(path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
     if path == Path::new("good.txt") {
         Ok(Box::new(Cursor::new("192.0.2.1\n198.51.100.0/24\n")))
     } else {
@@ -213,9 +213,9 @@ fn a_table_already_over_its_cap_admits_no_feed_and_holds_every_cursor() -> TestR
 #[test]
 fn an_unreadable_stored_count_is_a_failed_round_that_reads_polls_and_loads_nothing() -> TestResult {
     let touched = Cell::new(0);
-    let counting_open = |path: &Path| {
+    let counting_open = |path: &Path, room: u64| {
         touched.set(touched.get() + 1);
-        open(path)
+        open(path, room)
     };
     let counting_poll = |feed: &FeedConfig, cursor: Option<OffsetDateTime>, now: OffsetDateTime| {
         touched.set(touched.get() + 1);
@@ -281,7 +281,7 @@ fn nothing_is_logged_when_no_feed_was_left_out_for_the_stored_bound() -> TestRes
 }
 
 
-fn open_empty(_path: &Path) -> io::Result<Box<dyn BufRead>> {
+fn open_empty(_path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
     Ok(Box::new(Cursor::new("[]")))
 }
 
@@ -339,5 +339,39 @@ fn a_byte_refusal_is_named_in_the_stored_bound_warning() -> TestResult {
     tracing::subscriber::with_default(subscriber, || log_stored_cap(&left, &stored));
     let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("names=\"heavy\"") && logged.contains("bytes=9"), "{logged}");
+    Ok(())
+}
+
+
+#[test]
+fn the_feeds_left_out_for_the_round_bytes_are_logged_with_numbers_and_bounded_names_only() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let summary = |name: &str, failed: Option<&str>| FeedSummary {
+        feed: name.to_owned(),
+        failed: failed.map(str::to_owned),
+        ..FeedSummary::default()
+    };
+    let summaries = vec![
+        summary("kept", None),
+        summary(
+            HOSTILE_NAME,
+            Some("round_ioc_bytes: the round would hold more than 1 bytes of IOCs, feed left out"),
+        ),
+        summary("other", Some("round_ioc_cap: x")),
+    ];
+    tracing::subscriber::with_default(subscriber, || {
+        log_round_bytes(&summaries, LIVE_BIG);
+        log_round_bytes(&summaries.iter().take(1).cloned().collect::<Vec<_>>(), LIVE_BIG);
+    });
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(logged.matches("intel feeds left out: round bytes").count(), 1, "{logged}");
+    assert!(
+        logged.contains("held_bytes=9") && logged.contains("cap=301989888") && logged.contains("u{1b}"),
+        "{logged}"
+    );
+    assert!(!logged.contains("other") && !logged.contains('\u{1b}'));
     Ok(())
 }

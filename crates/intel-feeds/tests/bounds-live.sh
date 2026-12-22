@@ -2,7 +2,7 @@
 # Usage: crates/intel-feeds/tests/bounds-live.sh <lab-state-dir> [scenario...]
 # Live check of the document counts and the stored budget on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>): the musl release binary and the
 # intel_read example run on the client VM against the datastore VM; peak RSS is read from /proc, rows are read back from ClickHouse and by intel_read.
-# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), abusech (the URLhaus layout at its 249999 cap; /tmp/urlhaus_recent.csv is the real export when present), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), all (default).
+# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), abusech (the URLhaus layout at its 249999 cap; /tmp/urlhaus_recent.csv is the real export when present), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), heldbytes (the held-bytes budget: wide rows refused, the round byte cap, a reload at the cap), heldattacks (hostile rows, 32 feeds at the byte cap, a TLP held by a left-out feed), tlpbytes (a red feed left out unread, while parsing or by its own byte cap, in both orders, then one export), all (default).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -13,8 +13,8 @@ read -r _ client_user client_address < <(awk '$1 == "client"' "$lab_state/vms.tx
 [[ -n "$client_address" ]] || { echo "a client VM is required in $lab_state/vms.txt" >&2; exit 2; }
 ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 musl="$here/target/x86_64-unknown-linux-musl/release"
-[[ -x "$musl/ostyr-intel" && -x "$musl/examples/intel_read" ]] || { echo "build first: cargo build --release --target x86_64-unknown-linux-musl -p intel-feeds --bins --examples" >&2; exit 2; }
-scp "${ssh_options[@]}" "$musl/ostyr-intel" "$musl/examples/intel_read" "$client_user@$client_address:/tmp/" >/dev/null
+[[ -x "$musl/ostyr-intel" && -x "$musl/examples/intel_read" && -x "$musl/examples/intel_export" ]] || { echo "build first: cargo build --release --target x86_64-unknown-linux-musl -p intel-feeds --bins --examples" >&2; exit 2; }
+scp "${ssh_options[@]}" "$musl/ostyr-intel" "$musl/examples/intel_read" "$musl/examples/intel_export" "$client_user@$client_address:/tmp/" >/dev/null
 
 ssh "${ssh_options[@]}" "$client_user@$client_address" "SCENARIOS='$scenarios' bash -s" <<'REMOTE'
 set -euo pipefail
@@ -80,7 +80,7 @@ one_round() {
     local dir=$1 pid peak=0 rss
     /tmp/ostyr-intel "$dir/service.yaml" 2>"$dir/run.log" &
     pid=$!
-    for _ in $(seq 1 600); do
+    for _ in $(seq 1 3600); do
         rss="$(awk '/^VmHWM:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)"
         [[ "${rss:-0}" -gt "$peak" ]] && peak="$rss"
         grep -q 'intel round' "$dir/run.log" && break
@@ -257,7 +257,8 @@ if wanted abusech; then
     write_feeds "$d" "$(feed_entry wide abuse_ch_urlhaus wide.csv)"
     reset_table
     timed_round "$d"
-    echo "RESIDUAL (R01TI1C bounds it) wide rows: peak RSS $(cat "$d/peak_mb") MB, not a failure of this script"
+    check "wide rows are refused as too_many_held_bytes" 1 "$([[ "$(grep -c 'too_many_held_bytes' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "peak RSS under 512 MB (wide)" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
     rm -f "$d/wide.csv"
     urlhaus_rows 249999 0 "" >"$d/short.csv"
     write_feeds "$d" "$(feed_entry short abuse_ch_urlhaus short.csv)"
@@ -279,6 +280,183 @@ if wanted abusech; then
     timed_round "$d"
     check "the 249999 feed loads beside 31 others" 1 "$([[ "$(live_rows)" -ge 249999 ]] && echo 1 || echo 0)"
     echo "left out: $(grep -c 'round_ioc_cap' "$d/run.log") lines name round_ioc_cap"
+fi
+
+if wanted heldbytes; then
+    echo "=== heldbytes: wide rows beside a good feed, a realistic export, the round byte cap, a reload at the cap"
+    d="$work/heldbytes"
+    settings_for "$d"
+    wide_rows() {
+        awk -v n="$1" -v o="$2" -v pad="$(head -c "$3" /dev/zero | tr '\0' 'a')" 'BEGIN { for (i = 0; i < n; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://h.example/%s%d\",\"online\",\"None\",\"malware_download\",\"t\",\"l\",\"r\"\r\n", i + o, pad, i + o }'
+    }
+    realistic_rows() {
+        awk 'BEGIN { srand(7); for (i = 0; i < 181811; i++) { n = 20 + int(rand() * 110); p = ""; for (j = 0; j < n; j++) p = p substr("abcdefghijklmnopqrstuvwxyz0123456789/._-", 1 + int(rand() * 39), 1); printf "\"%d\",\"2026-12-21 00:00:00\",\"http://%d.%d.%d.%d:%d/%s\",\"online\",\"None\",\"malware_download\",\"32-bit,elf,mips,Mozi\",\"https://urlhaus.abuse.ch/url/%d/\",\"reporter\"\r\n", i, i % 250, (i / 250) % 250, (i / 62500) % 250, 1 + i % 200, 80 + i % 9000, p, i } }'
+    }
+    echo "-- 1: 127400 rows of 2048-byte URLs beside a good feed"
+    wide_rows 127400 0 2000 >"$d/wide.csv"
+    ls -l "$d/wide.csv" | awk '{ print $5, $9 }'
+    write_feeds "$d" "$(feed_entry wide abuse_ch_urlhaus wide.csv)" "$(feed_entry good crowdsec good.txt)"
+    reset_table
+    one_round "$d"
+    check "wide feed named too_many_held_bytes" 1 "$([[ "$(grep -c 'too_many_held_bytes' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "good feed loaded beside it" 2 "$(live_rows)"
+    check "peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    rm -f "$d/wide.csv"
+    echo "-- 2: a realistic export (the real one needs an abuse.ch Auth-Key) and 249999 short URLs"
+    if [[ -s /tmp/urlhaus_recent.csv ]]; then cp /tmp/urlhaus_recent.csv "$d/real.csv"; else realistic_rows >"$d/real.csv"; fi
+    write_feeds "$d" "$(feed_entry real abuse_ch_urlhaus real.csv)"
+    reset_table
+    started=$SECONDS
+    one_round "$d"
+    echo "round wall time $((SECONDS - started)) s, live rows $(live_rows)"
+    check "the export loads" 1 "$([[ "$(live_rows)" -gt 100000 ]] && echo 1 || echo 0)"
+    check "peak RSS within 10 percent of 330 MB" 1 "$([[ "$(cat "$d/peak_mb")" -le 363 ]] && echo 1 || echo 0)"
+    wide_rows 249999 0 0 >"$d/short.csv"
+    write_feeds "$d" "$(feed_entry short abuse_ch_urlhaus short.csv)"
+    reset_table
+    started=$SECONDS
+    one_round "$d"
+    echo "round wall time $((SECONDS - started)) s"
+    check "249999 short rows load" 249999 "$(live_rows)"
+    check "peak RSS within 10 percent of 338 MB" 1 "$([[ "$(cat "$d/peak_mb")" -le 372 ]] && echo 1 || echo 0)"
+    echo "-- 3: three feeds of 60000 rows of 1000-byte URLs (each about 59 percent of the round bytes): the first loads, the others are left out"
+    for n in 1 2 3; do wide_rows 60000 "$((n * 100000))" 1000 >"$d/r$n.csv"; done
+    write_feeds "$d" "$(feed_entry r1 abuse_ch_urlhaus r1.csv)" "$(feed_entry r2 abuse_ch_urlhaus r2.csv)" "$(feed_entry r3 abuse_ch_urlhaus r3.csv)"
+    reset_table
+    one_round "$d"
+    check "r2 and r3 named round_ioc_bytes" 2 "$(grep -c 'intel feed failed.*reason="round_ioc_bytes' "$d/run.log")"
+    check "only r1 is in ClickHouse" 60000 "$(live_rows)"
+    check "peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    echo "-- 4: a SIGHUP reload during a round at the cap"
+    reset_table
+    /tmp/ostyr-intel "$d/service.yaml" 2>"$d/run.log" &
+    pid=$!
+    sleep 3
+    write_feeds "$d" "$(feed_entry r1 abuse_ch_urlhaus r1.csv)" "$(feed_entry good crowdsec good.txt)"
+    kill -HUP "$pid"
+    for _ in $(seq 1 400); do [[ "$(grep -c 'intel round' "$d/run.log")" -ge 2 ]] && break; sleep 0.5; done
+    alive=0
+    kill -0 "$pid" 2>/dev/null && alive=1
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    { grep -E 'intel (round|feed failed|feeds left)|reload' "$d/run.log" || true; } | cut -c1-300
+    check "the service survived the reload" 1 "$alive"
+    check "two rounds ran" 1 "$([[ "$(grep -c 'intel round' "$d/run.log")" -ge 2 ]] && echo 1 || echo 0)"
+fi
+
+if wanted heldattacks; then
+    echo "=== heldattacks: 2 KB URLs with 16 tags of 64 bytes, 32 feeds near the byte cap, a TLP held by a left-out feed, a left-out feed of 249999 short values"
+    d="$work/heldattacks"
+    settings_for "$d"
+    tag64="$(head -c 64 /dev/zero | tr '\0' 't')"
+    tags="$(for _ in $(seq 1 16); do printf '%s,' "$tag64"; done)"
+    tags="${tags%,}"
+    pad="$(head -c 2000 /dev/zero | tr '\0' 'a')"
+    echo "-- 1 and 2: wide URLs with 16 tags of 64 bytes, then short URLs with the same tags"
+    awk -v n=80000 -v pad="$pad" -v tags="$tags" 'BEGIN { for (i = 0; i < n; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://h.example/%s%d\",\"online\",\"None\",\"malware_download\",\"%s\",\"l\",\"r\"\r\n", i, pad, i, tags }' >"$d/hostile.csv"
+    ls -l "$d/hostile.csv" | awk '{ print $5, $9 }'
+    write_feeds "$d" "$(feed_entry hostile abuse_ch_urlhaus hostile.csv)" "$(feed_entry good crowdsec good.txt)"
+    reset_table
+    one_round "$d"
+    check "the hostile feed is named too_many_held_bytes" 1 "$([[ "$(grep -c 'too_many_held_bytes' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "the good feed loaded" 2 "$(live_rows)"
+    check "peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    awk -v n=150000 -v tags="$tags" 'BEGIN { for (i = 0; i < n; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://h.example/%d\",\"online\",\"None\",\"malware_download\",\"%s\",\"l\",\"r\"\r\n", i, i, tags }' >"$d/tagged.csv"
+    write_feeds "$d" "$(feed_entry tagged abuse_ch_urlhaus tagged.csv)"
+    reset_table
+    one_round "$d"
+    check "peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+    echo "tagged short rows: $(grep -c 'too_many_held_bytes' "$d/run.log") refused, live rows $(live_rows)"
+    rm -f "$d/hostile.csv" "$d/tagged.csv"
+    echo "-- 4: 32 feeds (hard links of one file of 100000 rows of 300-byte URLs), two rounds in one process"
+    awk -v n=100000 -v pad="$(head -c 300 /dev/zero | tr '\0' 'a')" 'BEGIN { for (i = 0; i < n; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://h.example/%s%d\",\"online\",\"None\",\"malware_download\",\"t\",\"l\",\"r\"\r\n", i, pad, i }' >"$d/f0.csv"
+    entries=()
+    for k in $(seq 0 31); do [[ "$k" -gt 0 ]] && ln -f "$d/f0.csv" "$d/f$k.csv"; entries+=("$(feed_entry "f$k" abuse_ch_urlhaus "f$k.csv")"); done
+    write_feeds "$d" "${entries[@]}"
+    reset_table
+    /tmp/ostyr-intel "$d/service.yaml" 2>"$d/run.log" &
+    pid=$!
+    peak=0
+    for _ in $(seq 1 3600); do
+        rss="$(awk '/^VmHWM:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)"
+        [[ "${rss:-0}" -gt "$peak" ]] && peak="$rss"
+        [[ "$(grep -c 'intel round' "$d/run.log")" -ge 1 ]] && break
+        sleep 0.5
+    done
+    echo "peak RSS $((peak / 1024)) MB, live rows $(live_rows)"
+    { grep -E 'intel (round|feeds left)' "$d/run.log" || true; } | cut -c1-300
+    check "peak RSS under 512 MB" 1 "$([[ "$((peak / 1024))" -lt 512 ]] && echo 1 || echo 0)"
+    check "the first feed loaded and the others are named" 1 "$([[ "$(grep -c 'reason="round_ioc_bytes' "$d/run.log")" -ge 30 ]] && echo 1 || echo 0)"
+    kill -0 "$pid" 2>/dev/null && echo "PASS the process is alive" || { echo "FAIL the process died"; failures=$((failures + 1)); }
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    echo "-- 6: a TLP red value in a feed left out by the byte cap, the same values in a loaded amber feed"
+    cp "$d/f0.csv" "$d/amber.csv"
+    ln -f "$d/f0.csv" "$d/red.csv"
+    write_feeds "$d" "$(feed_entry amber abuse_ch_urlhaus amber.csv)" "$(feed_entry red abuse_ch_urlhaus red.csv)"
+    sed -i 's/^    path: red.csv$/    path: red.csv\n    tlp: red/' "$d/feeds.yaml"
+    reset_table
+    one_round "$d"
+    check "red is left out by name" 1 "$([[ "$(grep -c 'reason="round_ioc_bytes' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "every loaded row carries tlp red" 100000 "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND tlp = 'red' AND feed = 'amber'")"
+    check "no amber row is stored" 0 "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND tlp = 'amber'")"
+    echo "-- 5: a feed of 249999 short values left out by the round count, beside a loaded one"
+    awk 'BEGIN { for (i = 0; i < 249999; i++) printf "\"%d\",\"2026-12-21 00:00:00\",\"http://s.example/%d\",\"online\",\"None\",\"malware_download\",\"t\",\"l\",\"r\"\r\n", i, i }' >"$d/s.csv"
+    write_feeds "$d" "$(feed_entry amber abuse_ch_urlhaus amber.csv)" "$(feed_entry s abuse_ch_urlhaus s.csv)"
+    reset_table
+    one_round "$d"
+    check "s is left out by name" 1 "$([[ "$(grep -c 'reason="round_ioc_' "$d/run.log")" -ge 1 ]] && echo 1 || echo 0)"
+    check "the loaded feed stays" 100000 "$(live_rows)"
+    check "peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+fi
+
+if wanted tlpbytes; then
+    echo "=== tlpbytes: a red feed sharing 5000 values with a 186000-row amber export, left out three ways, in both orders"
+    d="$work/tlpbytes"
+    settings_for "$d"
+    awk 'BEGIN { srand(7); for (i = 0; i < 186000; i++) { n = 20 + int(rand() * 110); p = ""; for (j = 0; j < n; j++) p = p substr("abcdefghijklmnopqrstuvwxyz0123456789", 1 + int(rand() * 36), 1); printf "http://%d.%d.%d.%d:%d/%s\n", 1 + i % 220, (i / 220) % 250, (i / 55000) % 250, 1 + i % 200, 8000 + i % 999, p } }' >"$d/urls.txt"
+    awk '{ printf "\"%d\",\"2026-12-21 00:00:00\",\"%s\",\"online\",\"None\",\"malware_download\",\"32-bit,elf,mips,Mozi\",\"https://urlhaus.abuse.ch/url/%d/\",\"reporter\"\r\n", NR, $0, NR }' "$d/urls.txt" >"$d/urlhaus.csv"
+    head -n 5000 "$d/urls.txt" >"$d/shared.txt"
+    { cat "$d/shared.txt"; awk 'BEGIN { s = sprintf("%0500d", 0); for (i = 0; i < 240000; i++) print "#" s }'; } >"$d/unread.txt"
+    { awk 'BEGIN { s = sprintf("%0500d", 0); for (i = 0; i < 56000; i++) print "#" s; for (i = 0; i < 15000; i++) printf "http://partner-%d.example/some/path/%d\n", i, i }'; cat "$d/shared.txt"; } >"$d/parsing.txt"
+    { awk -v pad="$(head -c 1990 /dev/zero | tr '\0' 'a')" 'BEGIN { for (i = 0; i < 80000; i++) printf "http://w.example/%s%d\n", pad, i }'; cat "$d/shared.txt"; } >"$d/feedcap.txt"
+    ls -l "$d"/*.txt "$d/urlhaus.csv" | awk '{ print $5, $9 }'
+    ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
+    ch "DROP TABLE IF EXISTS ostyr.shared_values" >/dev/null
+    ch "CREATE TABLE ostyr.shared_values (value String) ENGINE = Memory" >/dev/null
+    curl -sS --fail-with-body --cacert /etc/ostyr-lab/ca.pem -u "$CLICKHOUSE_USER:$CLICKHOUSE_PASSWORD" "$url/?query=INSERT%20INTO%20ostyr.shared_values%20FORMAT%20TSV" --data-binary "@$d/shared.txt"
+    for how in unread parsing feedcap; do
+        for order in "urlhaus red" "red urlhaus"; do
+            echo "-- $how, order: $order"
+            entries=()
+            for name in $order; do
+                if [[ "$name" == red ]]; then entries+=("$(feed_entry red crowdsec "$how.txt")" "    tlp: red"); else entries+=("$(feed_entry urlhaus abuse_ch_urlhaus urlhaus.csv)" "    tlp: amber"); fi
+            done
+            write_feeds "$d" "${entries[@]}"
+            reset_table
+            one_round "$d"
+            check "$how, $order: urlhaus rows stored" 186000 "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND feed = 'urlhaus'")"
+            check "$how, $order: shared values whose strictest stored row is below red" 0 "$(ch "SELECT count() FROM (SELECT value, max(tlp = 'red') AS is_red FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND value IN (SELECT value FROM ostyr.shared_values) GROUP BY value) WHERE is_red = 0")"
+            check "$how, $order: red urlhaus rows are the shared ones" 5000 "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND feed = 'urlhaus' AND tlp = 'red'")"
+            check "$how, $order: peak RSS under 512 MB" 1 "$([[ "$(cat "$d/peak_mb")" -lt 512 ]] && echo 1 || echo 0)"
+            if [[ "$order" == "urlhaus red" || "$how" == feedcap ]]; then left=1; else left=0; fi
+            check "$how, $order: red left out by name" "$left" "$(grep -c 'intel feed failed feed="red" reason="\(round_ioc_bytes\|too_many_held_bytes\)' "$d/run.log" || true)"
+        done
+    done
+    echo "-- one export of the last round, at the default amber ceiling"
+    reader_password="rd-$RANDOM-$RANDOM-$RANDOM"
+    printf '%s' "$reader_password" >"$d/reader.pw"
+    ch "DROP USER IF EXISTS tlpbytes_reader" >/dev/null
+    ch "CREATE USER tlpbytes_reader IDENTIFIED WITH sha256_password BY '$reader_password'" >/dev/null
+    ch "GRANT SELECT ON ostyr.iocs_v2 TO tlpbytes_reader" >/dev/null
+    printf 'clickhouse:\n  url: %s\n  user: tlpbytes_reader\n  password_file: %s/reader.pw\n  ca_file: /etc/ostyr-lab/ca.pem\n  database: ostyr\n  table: iocs\n  timeout_ms: 60000\n' "$url" "$d" >"$d/export.yaml"
+    timeout 1800 /tmp/intel_export "$d/export.yaml" tenant-a 500 2>"$d/export.err" | cut -f2 | sort -u >"$d/export.out" || true
+    tail -n 1 "$d/export.err" | cut -c1-200
+    check "the export ran to its end" 1 "$(grep -c 'complete=true' "$d/export.err" || true)"
+    check "the export serves every value but the shared ones" 181000 "$(wc -l <"$d/export.out")"
+    check "no shared value is exported" 0 "$(sort -u "$d/shared.txt" | comm -12 - "$d/export.out" | wc -l)"
+    ch "DROP USER IF EXISTS tlpbytes_reader" >/dev/null
+    ch "DROP TABLE IF EXISTS ostyr.shared_values" >/dev/null
 fi
 
 echo "failures: $failures"

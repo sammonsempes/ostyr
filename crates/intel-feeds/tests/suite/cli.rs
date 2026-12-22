@@ -42,7 +42,7 @@ fn a_session_runs_reloads_lists_and_stops_at_quit() -> TestResult {
     replace_file(&path, &feeds_text(""))?;
     let feeding = engine_for(&path)?;
     let files = BTreeMap::from([("base.txt", "192.0.2.1\n"), ("extra.txt", "192.0.2.2\n")]);
-    let open = |file: &std::path::Path| open_from(&files, file);
+    let open = |file: &std::path::Path, room: u64| open_from(&files, file, room);
     let mut out = Vec::new();
     let mut report = Vec::new();
     let mut session = Session {
@@ -74,7 +74,7 @@ fn failures_of_the_streams_propagate() -> TestResult {
     replace_file(&path, &feeds_text(""))?;
     let feeding = engine_for(&path)?;
     let files = BTreeMap::from([("base.txt", "192.0.2.1\n")]);
-    let open = |file: &std::path::Path| open_from(&files, file);
+    let open = |file: &std::path::Path, room: u64| open_from(&files, file, room);
     let mut report = Vec::new();
     let mut session = Session {
         engine: &feeding,
@@ -134,7 +134,7 @@ fn run_loads_into_clickhouse_when_configured_and_reports_the_summary() -> TestRe
     replace_file(&path, &feeds_text(CLICKHOUSE_SECTION))?;
     let feeding = engine_for(&path)?;
     let files = BTreeMap::from([("base.txt", "192.0.2.1\n192.0.2.2\n")]);
-    let open = |file: &std::path::Path| open_from(&files, file);
+    let open = |file: &std::path::Path, room: u64| open_from(&files, file, room);
     let loaded = std::cell::RefCell::new(Vec::new());
     let load = |config: &ClickhouseConfig, iocs: &[Ioc], _feeds: &[FeedConfig], _now: OffsetDateTime| {
         loaded.borrow_mut().push((config.tenant.clone(), iocs.len()));

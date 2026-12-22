@@ -367,7 +367,7 @@ fn the_exported_bundle_parses_back_to_the_same_iocs() -> TestResult {
 fn fixture_bundle() -> Result<String, Box<dyn std::error::Error>> {
     let config: FeedsFile = load_file(&fixture("feeds.yaml"))?;
     let base = fixture("feeds.yaml").parent().map(Path::to_path_buf).ok_or("no parent")?;
-    let (index, _) = collect_feeds(&config, now(), &|path| open_file(&base.join(path)));
+    let (index, _) = collect_feeds(&config, now(), &|path, room| open_file(&base.join(path), room));
     Ok(exported_text(&index, &config.export)?.0)
 }
 
@@ -430,7 +430,7 @@ fn the_export_command_follows_the_live_policy() -> TestResult {
     replace_file(&path, &format!("feeds:\n{text}"))?;
     let running = engine_for(&path)?;
     let files = BTreeMap::from([("base.txt", "192.0.2.1\n")]);
-    let open = |file: &Path| open_from(&files, file);
+    let open = |file: &Path, room: u64| open_from(&files, file, room);
     let run_export = |out: &mut Vec<u8>, report: &mut Vec<u8>| -> io::Result<()> {
         let mut session = Session {
             engine: &running,

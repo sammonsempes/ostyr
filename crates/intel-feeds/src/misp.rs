@@ -3,7 +3,7 @@ use crate::entry::build_ioc;
 use crate::error::{EntryError, FeedError};
 use crate::formats::{flag_empty, json_failure, list_error, opening, parse_raw_items, read_document, root_value, value_of, value_text};
 use crate::limits::{MAX_MISP_ATTRIBUTES, MAX_MISP_OBJECTS, MAX_MISP_TAGS, MAX_OBJECT_BYTES};
-use crate::model::{Collector, Ioc, RawEntry, Tlp};
+use crate::model::{Collector, Ioc, RawEntry, Sink, Tlp};
 use crate::scan::raw_elements;
 use crate::types::Tagged;
 use serde::Deserialize;
@@ -312,7 +312,7 @@ pub fn gather<'a>(event: &Parts<'a>, reading: TlpReading) -> Result<Gathered<'a>
 
 
 /// One MISP event file; the feed's TLP is the floor, event, object and attribute `tlp:` tags can only raise it.
-pub fn parse_misp(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime) -> Result<Collector, FeedError> {
+pub fn parse_misp(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTime, sink: &mut Sink) -> Result<Collector, FeedError> {
     let bytes = read_document(reader)?;
     let root = opening(root_value(&bytes)?, '{').ok_or(FeedError::NotAnEvent)?;
     let document: Document = serde_json::from_str(root.get()).map_err(|error| json_failure(&error))?;
@@ -320,7 +320,7 @@ pub fn parse_misp(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTi
     let event: Parts = serde_json::from_str(event_text.get()).map_err(|error| json_failure(&error))?;
     let gathered = gather(&event, raw_tags_tlp(event.tag))?;
     let unknown = Cell::new(0);
-    let mut collector = parse_raw_items(feed, &gathered.items, &|attribute, floor| {
+    let mut collector = parse_raw_items(feed, &gathered.items, sink, &|attribute, floor| {
         misp_item(feed, now, floor, &unknown, attribute)
     })?;
     collector.summary.unknown_tlp = unknown.get();

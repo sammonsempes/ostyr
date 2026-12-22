@@ -17,7 +17,7 @@ impl Write for FailingWriter {
 }
 
 
-pub fn open_from(files: &BTreeMap<&str, &str>, path: &Path) -> io::Result<Box<dyn BufRead>> {
+pub fn open_from(files: &BTreeMap<&str, &str>, path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
     files
         .get(path.to_string_lossy().as_ref())
         .map(|text| Box::new(Cursor::new(text.as_bytes().to_vec())) as Box<dyn BufRead>)
