@@ -3,10 +3,11 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
     AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView,
     DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
-    HostCell, HostOs, HostRow, HostSeen, LookupView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView,
-    OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView,
-    SeriesPointView, SeriesReplyView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView,
-    StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
+    HostCell, HostOs, HostRow, HostSeen, LookupView, NetworkDetail, NetworkListing, NetworkRow, NetworkSeen, NetworkView, NewObservable,
+    NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan,
+    PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView, ShellListView, ShellQuery,
+    ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView,
+    VulnCell, VulnListView, WorkstationRow,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -612,7 +613,7 @@ pub const WORKSTATION_CALLS_PER_ROW: usize = 7;
 pub const HOST_WORD_OS_UNKNOWN: &str = "os unknown";
 
 
-/// One deadline for every series read of one hosts page.
+/// One deadline for every read of one hosts, workstations or network page.
 pub const HOSTS_DEADLINE: Duration = Duration::from_secs(10);
 
 
@@ -1057,6 +1058,223 @@ pub async fn read_workstations(run: &HostsRun<'_>, listed: &[String], assets: &[
         rows.push(read_workstation(run, &mut stopped, &mut vuln_stopped, asset, host).await?);
     }
     Ok(rows)
+}
+
+
+/// The CMDB kind word of a switch, router, firewall or access point.
+pub const NETWORK_KIND: &str = "network_device";
+
+
+pub const NETWORK_NAME_KEY: &str = "name";
+
+
+/// The prefix the declared network devices carry in their `name` key (`network-devices` `NAME_PREFIX`).
+pub const NETWORK_NAME_PREFIX: &str = "netdev:";
+
+
+/// The CMDB attribute with the comma-separated addresses of a device (`network-devices` `ADDRESSES_ATTRIBUTE`).
+pub const NETWORK_ADDRESSES: &str = "network.addresses";
+
+
+/// The largest page the CMDB serves (`cmdb` `MAX_LIST_LIMIT`).
+pub const NETWORK_ASSET_PAGE: u32 = 100;
+
+
+pub const NETWORK_MAX_ASSET_PAGES: u32 = 5;
+
+
+pub const NETWORK_MAX_DEVICES: usize = 50;
+
+
+pub const NETWORK_MAX_ADDRESSES: usize = 2;
+
+
+pub const NETWORK_SEEN_SECONDS: u64 = 900;
+
+
+pub const NETWORK_WINDOW: &str = "24h";
+
+
+const NETWORK_MILLISECONDS: u64 = 1_000;
+
+
+/// One read of the network page: the held word without a call, a `401` as an error that ends the session, any other failure as its word.
+pub async fn read_network_bytes(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    path: &str,
+) -> Result<Result<Vec<u8>, &'static str>, ApiFailure> {
+    match held_word(run, stopped) {
+        Some(word) => Ok(Err(word)),
+        None => match call_until(run.client, run.until, run.source, Method::GET, path, Some(run.token), None).await {
+            Ok(bytes) => Ok(Ok(bytes)),
+            Err(ApiFailure::Unauthorized) => Err(ApiFailure::Unauthorized),
+            Err(failure) => Ok(Err(failure_noted(run, stopped, &failure))),
+        },
+    }
+}
+
+
+pub fn network_assets(bytes: &[u8]) -> Result<AssetPageView, ApiFailure> {
+    let page: AssetPageView = serde_json::from_slice(bytes)?;
+    check_asset_page(&page).map(|()| page)
+}
+
+
+/// The network devices of the first `NETWORK_MAX_ASSET_PAGES` asset pages; a page that cannot be read ends the search and is named.
+pub async fn list_network_devices(run: &HostsRun<'_>, stopped: &mut Option<&'static str>) -> Result<NetworkListing, ApiFailure> {
+    let mut listing = NetworkListing {
+        devices: Vec::new(),
+        unsearched: true,
+        failed: None,
+    };
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    while listing.unsearched && pages < NETWORK_MAX_ASSET_PAGES {
+        let path = assets_path(cursor.as_deref(), Some(NETWORK_ASSET_PAGE));
+        let read = read_network_bytes(run, stopped, &path)
+            .await?
+            .and_then(|bytes| network_assets(&bytes).map_err(|failure| failure_word(&failure)));
+        match read {
+            Ok(page) => {
+                listing.devices.extend(page.items.into_iter().filter(|asset| asset.kind == NETWORK_KIND));
+                listing.unsearched = page.next_cursor.is_some();
+                cursor = page.next_cursor;
+            }
+            Err(word) => {
+                listing.unsearched = false;
+                listing.failed = Some(word);
+            }
+        }
+        pages += 1;
+    }
+    Ok(listing)
+}
+
+
+/// The canonical text of an address, the form the collector writes into `host.ip`.
+pub fn network_address(text: &str) -> Option<String> {
+    text.parse::<IpAddr>().ok().map(|address| address.to_canonical().to_string())
+}
+
+
+/// The declared name without its prefix, or the asset id when no such key exists; the addresses are cut before any is parsed.
+pub fn network_detail(asset: &AssetDetailView) -> NetworkDetail {
+    let addresses = asset
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == NETWORK_ADDRESSES)
+        .map_or("", |attribute| attribute.value.as_str());
+    NetworkDetail {
+        name: asset
+            .keys
+            .iter()
+            .filter(|key| key.key == NETWORK_NAME_KEY)
+            .find_map(|key| key.value.strip_prefix(NETWORK_NAME_PREFIX))
+            .unwrap_or(&asset.summary.id)
+            .to_owned(),
+        addresses: addresses.split(',').take(NETWORK_MAX_ADDRESSES).map(network_address).collect(),
+        listed: addresses.split(',').count(),
+    }
+}
+
+
+pub fn network_asset(bytes: &[u8], id: &str) -> Result<NetworkDetail, ApiFailure> {
+    let asset: AssetDetailView = serde_json::from_slice(bytes)?;
+    check_asset_detail(&asset, id).map(|()| network_detail(&asset))
+}
+
+
+pub fn network_events_path(address: &str) -> String {
+    let mut query = Serializer::new(String::new());
+    query.append_pair("window", NETWORK_WINDOW);
+    query.append_pair("ip", address);
+    format!("events/search?{}", query.finish())
+}
+
+
+/// The receipt time (Unix seconds) of the first row, which an `ip` read serves newest first; the device's own clock is never read.
+pub fn newest_receipt(bytes: &[u8]) -> Result<Option<u64>, ApiFailure> {
+    scan_events(bytes)?;
+    let page: EventsPageView = serde_json::from_slice(bytes)?;
+    check_events(&page).map(|()| {
+        page.items
+            .first()
+            .and_then(|event| u64::try_from(event.ingested_ms).ok())
+            .filter(|received| *received > 0)
+            .map(|received| received / NETWORK_MILLISECONDS)
+    })
+}
+
+
+pub fn network_seen(newest: Option<u64>, now: u64) -> NetworkSeen {
+    match newest {
+        Some(received) if now.saturating_sub(received) <= NETWORK_SEEN_SECONDS => NetworkSeen::Seen(received),
+        Some(received) => NetworkSeen::Silent(received),
+        None => NetworkSeen::NoEvents,
+    }
+}
+
+
+/// One events read per address, the newest receipt of all kept; the first failed read is the answer of the device.
+pub async fn read_network_seen(
+    run: &HostsRun<'_>,
+    stopped: &mut Option<&'static str>,
+    addresses: &[Option<String>],
+) -> Result<NetworkSeen, ApiFailure> {
+    let mut newest: Result<Option<u64>, &'static str> = Ok(None);
+    for address in addresses.iter().flatten() {
+        if let Ok(found) = newest {
+            newest = read_network_bytes(run, stopped, &network_events_path(address))
+                .await?
+                .and_then(|bytes| newest_receipt(&bytes).map_err(|failure| failure_word(&failure)))
+                .map(|received| received.max(found));
+        }
+    }
+    Ok(match newest {
+        Err(word) => NetworkSeen::Failed(word),
+        Ok(_) if addresses.iter().all(Option::is_none) => NetworkSeen::Missing,
+        Ok(received) => network_seen(received, run.to),
+    })
+}
+
+
+/// The asset read of a device, then its events; an id outside the asset grammar makes no read.
+pub async fn read_network_device(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id: &str) -> Result<NetworkRow, ApiFailure> {
+    let detail = if valid_asset_id(id) {
+        read_network_bytes(run, stopped, &format!("assets/{}", encode_asset_id(id)))
+            .await?
+            .and_then(|bytes| network_asset(&bytes, id).map_err(|failure| failure_word(&failure)))
+    } else {
+        Err(HOST_WORD_BOUND)
+    };
+    let seen = match &detail {
+        Ok(found) => read_network_seen(run, stopped, &found.addresses).await?,
+        Err(word) => NetworkSeen::Failed(word),
+    };
+    Ok(NetworkRow {
+        id: id.to_owned(),
+        detail,
+        seen,
+    })
+}
+
+
+/// The asset pages, then at most `NETWORK_MAX_DEVICES` devices one after the other, all under one deadline and one stop state.
+pub async fn read_network(run: &HostsRun<'_>) -> Result<NetworkView, ApiFailure> {
+    let mut stopped: Option<&'static str> = None;
+    let listing = list_network_devices(run, &mut stopped).await?;
+    let mut rows = Vec::with_capacity(NETWORK_MAX_DEVICES);
+    for asset in listing.devices.iter().take(NETWORK_MAX_DEVICES) {
+        rows.push(read_network_device(run, &mut stopped, &asset.id).await?);
+    }
+    Ok(NetworkView {
+        rows,
+        over_cap: listing.devices.len() > NETWORK_MAX_DEVICES,
+        unsearched: listing.unsearched,
+        list_failed: listing.failed,
+        stopped,
+    })
 }
 
 

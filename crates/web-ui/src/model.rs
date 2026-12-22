@@ -335,6 +335,54 @@ pub enum VulnCell {
 }
 
 
+/// The last syslog of a network device (receipt time, Unix seconds): recent, old, none in the window, no address to ask for, or the word of a failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkSeen {
+    Seen(u64),
+    Silent(u64),
+    NoEvents,
+    Missing,
+    Failed(&'static str),
+}
+
+
+/// What the asset read gives: the declared name, the first addresses (`None` for one that is not an address) and how many the asset lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDetail {
+    pub name: String,
+    pub addresses: Vec<Option<String>>,
+    pub listed: usize,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkRow {
+    pub id: String,
+    pub detail: Result<NetworkDetail, &'static str>,
+    pub seen: NetworkSeen,
+}
+
+
+/// The network devices found, whether the page cap left assets unsearched, and the word of the asset page that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkListing {
+    pub devices: Vec<AssetSummaryView>,
+    pub unsearched: bool,
+    pub failed: Option<&'static str>,
+}
+
+
+/// The network page: its rows and every bound or stop the reader must be told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkView {
+    pub rows: Vec<NetworkRow>,
+    pub over_cap: bool,
+    pub unsearched: bool,
+    pub list_failed: Option<&'static str>,
+    pub stopped: Option<&'static str>,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkstationRow {
     pub row: HostRow,
@@ -673,6 +721,8 @@ pub struct FindingsView {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EventRowView {
     pub time_ms: i64,
+    #[serde(default)]
+    pub ingested_ms: i64,
     pub host: String,
     pub host_omitted: u64,
     pub kind: String,

@@ -12,6 +12,8 @@ mod group_flows;
 mod host_flows;
 #[path = "../support/link_flows.rs"]
 mod link_flows;
+#[path = "../support/network_flows.rs"]
+mod network_flows;
 #[path = "../support/observable_flows.rs"]
 mod observable_flows;
 #[path = "../support/oncall_flows.rs"]

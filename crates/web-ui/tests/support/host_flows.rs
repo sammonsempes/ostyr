@@ -324,7 +324,12 @@ pub async fn rig(assets: &[&str], rule: fn(&Ask) -> Behaviour) -> Result<Rig, Te
 pub async fn rig_with(assets: &[&str], rule: fn(&Ask) -> Behaviour, rules: &Rules) -> Result<Rig, TestError> {
     LazyLock::force(&logging::ANCHOR);
     let doubles = doubles_of(assets, rule, rules);
-    let router = api_router(doubles.clone());
+    let harness = harness_over(api_router(doubles.clone())).await?;
+    Ok(Rig { harness, doubles })
+}
+
+
+pub async fn harness_over(router: Router) -> Result<Harness, TestError> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address: SocketAddr = listener.local_addr()?;
     tokio::spawn(async move { axum::serve(listener, router).await });
@@ -344,13 +349,12 @@ pub async fn rig_with(assets: &[&str], rule: fn(&Ask) -> Behaviour, rules: &Rule
         os_random,
     ));
     state.sessions_max.store(TWO, Ordering::SeqCst);
-    let harness = Harness {
+    Ok(Harness {
         router: build_router(state.clone()),
         state,
         stub: start_stub(Mode::Normal).await?,
         clock,
-    };
-    Ok(Rig { harness, doubles })
+    })
 }
 
 
