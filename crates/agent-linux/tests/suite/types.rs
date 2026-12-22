@@ -56,3 +56,6 @@ pub type CursorPreparation = (
     fn(&crate::suricata::Rig) -> std::io::Result<()>,
     fn(&agent_linux::model::SuricataCounts) -> u64,
 );
+
+
+pub type EvePreparation = (fn(&std::path::Path) -> std::io::Result<()>, u64);

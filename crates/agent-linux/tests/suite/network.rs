@@ -56,6 +56,9 @@ const ENTRIES: u64 = 5;
 const ENTRY_LIMIT: usize = 3;
 
 
+const FAILED_PROBES: u64 = 2;
+
+
 const FILE_ENTRIES: usize = 5;
 
 
@@ -412,7 +415,9 @@ fn the_real_calls_behave() -> TestResult {
     assert!(!path_exists(&dir.path().join("absent"))?);
     std::os::unix::fs::symlink(dir.path().join("absent"), dir.path().join("dangling"))?;
     assert!(path_exists(&dir.path().join("dangling"))?);
-    assert!(path_exists(&dir.path().join("f0/below")).is_err());
+    assert!(!path_exists(&dir.path().join("f0/below"))?);
+    std::os::unix::fs::symlink("loop", dir.path().join("loop"))?;
+    assert!(path_exists(&dir.path().join("loop/below")).is_err());
     Ok(())
 }
 
@@ -483,5 +488,52 @@ fn the_refused_or_unread_line_needs_a_count_of_either_kind() -> TestResult {
         read_interfaces(root.path(), read_bounded, exists_failing, list_names);
     })?;
     assert!(unread_only.contains("refused or unread"), "{unread_only}");
+    Ok(())
+}
+
+
+#[test]
+fn a_regular_file_beside_an_interface_is_not_an_unread_interface() -> TestResult {
+    let root = root_of(&[("eth0", Some("up"), true)], &dev_text(&[("eth0", ETH0_RX, ETH0_TX)]))?;
+    fs::write(root.path().join("sys/class/net/bonding_masters"), "bond0\n")?;
+    let mut found = InterfaceSurvey::default();
+    let logged = captured_logs(|| found = survey(&root))?;
+    assert_eq!((found.refused, found.unread, found.over_cap), (0, 0, false));
+    assert_eq!((found.up, found.down), (Some(1), Some(0)));
+    assert_eq!((found.receive_bytes, found.transmit_bytes), (Some(ETH0_RX), Some(ETH0_TX)));
+    assert!(!logged.contains("WARN"), "{logged}");
+    Ok(())
+}
+
+
+fn list_three(_: &Path, _: usize) -> std::io::Result<Vec<OsString>> {
+    Ok(vec![OsString::from("eth0"), OsString::from("eth1"), OsString::from("eth2")])
+}
+
+
+fn exists_denied_then_timed_out(path: &Path) -> std::io::Result<bool> {
+    match path.parent().and_then(Path::file_name).and_then(|name| name.to_str()) {
+        Some("eth0") => Ok(true),
+        Some("eth1") => Err(Error::new(ErrorKind::PermissionDenied, "no")),
+        _ => Err(Error::new(ErrorKind::TimedOut, "late")),
+    }
+}
+
+
+#[test]
+fn a_failed_probe_is_unread_and_the_warning_names_the_first_kind_only() -> TestResult {
+    let root = standard()?;
+    let mut found = InterfaceSurvey::default();
+    let logged = captured_logs(|| found = read_interfaces(root.path(), read_bounded, exists_denied_then_timed_out, list_three))?;
+    assert_eq!((found.refused, found.unread, found.up), (0, FAILED_PROBES, Some(1)));
+    assert!(logged.contains("unread=2 probe_error=PermissionDenied"), "{logged}");
+    assert!(!logged.contains("TimedOut") && !logged.contains("eth"), "{logged}");
+    let refused_only = captured_logs(|| {
+        read_interfaces(root.path(), read_bounded, path_exists, list_one_bad);
+    })?;
+    assert!(
+        refused_only.contains("refused=1 unread=0") && !refused_only.contains("probe_error"),
+        "{refused_only}"
+    );
     Ok(())
 }

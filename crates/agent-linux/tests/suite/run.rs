@@ -529,7 +529,7 @@ const PRIVATE: u32 = 0o700;
 const MARKER_SHA_LEN: usize = 64;
 
 
-const NO_INSTALL_ROOT: &str = "/nonexistent-install-root";
+pub const NO_INSTALL_ROOT: &str = "/nonexistent-install-root";
 
 
 #[tokio::test]
@@ -2067,4 +2067,84 @@ async fn the_entry_point_spools_docker_logs_and_keeps_the_cursor() -> TestResult
     );
     assert!(dir.path().join(format!("cursor.docker-cursor.{id}")).exists());
     Ok(())
+}
+
+
+const NET_CHILD_ENV: &str = "AGENT_LINUX_R01NW3D_NET_CHILD";
+
+
+const NET_CHILD_TEST: &str = "run::the_running_agent_probes_and_lists_the_interfaces_of_the_system_root";
+
+
+const NET_HANG_GUARD_SECONDS: &str = "600";
+
+
+/// Hides the host's `/sys/class/net` under a directory of three entries; only valid in a private mount namespace.
+fn mount_three_interfaces(dir: &std::path::Path) -> TestResult {
+    for (name, state, device) in [("wired0", "up", true), ("wired1", "down", true), ("virtual0", "up", false)] {
+        let nic = dir.join(name);
+        fs::create_dir_all(&nic)?;
+        fs::write(nic.join("operstate"), format!("{state}\n"))?;
+        if device {
+            symlink(dir, nic.join("device"))?;
+        }
+    }
+    rustix::mount::mount_bind(dir, "/sys/class/net")?;
+    Ok(())
+}
+
+
+async fn interfaces_child_arm() -> TestResult {
+    let _log = scoped_logging();
+    let interfaces = tempdir()?;
+    mount_three_interfaces(interfaces.path())?;
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_active,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    let sample = spooled.iter().find(|line| line.contains("ostyr.host_metrics")).ok_or("no metrics line")?;
+    assert!(sample.contains("\"system.network.interfaces_up\":1"), "{sample}");
+    assert!(sample.contains("\"system.network.interfaces_down\":1"), "{sample}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_running_agent_probes_and_lists_the_interfaces_of_the_system_root() -> TestResult {
+    if std::env::var_os(NET_CHILD_ENV).is_some() {
+        interfaces_child_arm().await
+    } else {
+        let output = Command::new("/usr/bin/timeout")
+            .args(["--signal=KILL", NET_HANG_GUARD_SECONDS, "/usr/bin/unshare", "--mount"])
+            .arg(std::env::current_exe()?)
+            .args([NET_CHILD_TEST, "--exact", "--test-threads=1"])
+            .env(NET_CHILD_ENV, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout} {stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        Ok(())
+    }
 }
