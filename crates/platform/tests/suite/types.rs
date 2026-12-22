@@ -38,3 +38,8 @@ pub type Cells = Vec<Vec<Option<Vec<u8>>>>;
 
 #[cfg(unix)]
 pub type Statements = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str, Vec<remote_shell::store_model::Param>)>>>;
+
+
+/// The session id and the reason token of each row close a store double received.
+#[cfg(unix)]
+pub type ClosedRows = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;

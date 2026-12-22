@@ -32,6 +32,7 @@ pub struct Wire {
     pub subscriptions: Vec<Subscription>,
     pub published: Vec<(String, Vec<u8>)>,
     pub sockets: Vec<TcpStream>,
+    pub echo: bool,
 }
 
 
@@ -91,13 +92,35 @@ fn step(reader: &mut BufReader<TcpStream>, socket: &Arc<Mutex<TcpStream>>, hub: 
                 let mut body = vec![0; size + TERMINATOR];
                 reader.read_exact(&mut body)?;
                 body.truncate(size);
-                lock(hub).published.push((part(&parts, 1)?.to_owned(), body));
+                let subject = part(&parts, 1)?.to_owned();
+                let echoing = lock(hub).echo;
+                lock(hub).published.push((subject.clone(), body.clone()));
                 hub.changed.notify_all();
-                Ok(())
+                if echoing {
+                    echo_to_subscribers(hub, &subject, &body)
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }
     }
+}
+
+
+fn echo_to_subscribers(hub: &Hub, subject: &str, body: &[u8]) -> io::Result<()> {
+    let targets: Vec<(Arc<Mutex<TcpStream>>, String)> = lock(hub)
+        .subscriptions
+        .iter()
+        .filter(|held| matches(&held.pattern, subject))
+        .map(|held| (Arc::clone(&held.socket), held.sid.clone()))
+        .collect();
+    targets.iter().try_for_each(|(socket, sid)| {
+        let mut bytes = format!("MSG {subject} {sid} {}\r\n", body.len()).into_bytes();
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(b"\r\n");
+        write_line(socket, &bytes)
+    })
 }
 
 
@@ -115,7 +138,7 @@ fn serve(stream: TcpStream, hub: &Hub) -> io::Result<()> {
 }
 
 
-pub fn start() -> io::Result<Server> {
+pub fn start_wire() -> io::Result<Server> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let hub = Arc::new(Hub {
@@ -210,4 +233,16 @@ pub fn drop_connections(server: &Server) {
             tracing::debug!(%error, "the claim wire socket was already closed");
         }
     });
+}
+
+
+pub fn inject_raw(server: &Server, subject: &str, build: &dyn Fn(&str) -> Vec<u8>) -> Result<usize, TestError> {
+    let targets: Vec<(Arc<Mutex<TcpStream>>, String)> = lock(&server.hub)
+        .subscriptions
+        .iter()
+        .filter(|held| matches(&held.pattern, subject))
+        .map(|held| (Arc::clone(&held.socket), held.sid.clone()))
+        .collect();
+    targets.iter().try_for_each(|(socket, sid)| write_line(socket, &build(sid)))?;
+    Ok(targets.len())
 }

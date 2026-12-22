@@ -1,4 +1,4 @@
-use crate::claim_wire::{drop_connections, inject, inject_burst, lock as lock_wire, start, subjects, wait_for, wait_within, Server};
+use crate::claim_wire::{drop_connections, inject, inject_burst, lock as lock_wire, start_wire, subjects, wait_for, wait_within, Server};
 use crate::commands::{audit_text, SHELL_MODULES};
 use crate::desktop_claim::{authority, issue_leaf, issue_leaf_with, make_authority, settings_for, wait_audit, Leaf};
 use crate::shell_open::{shell_lines, shell_site, POOL, SESSION_ID, SHELL_KEY_ID, SHELL_SEED_BYTE};
@@ -383,7 +383,7 @@ fn the_authority_and_the_revocation_list_are_read_and_bad_files_are_refused() ->
 async fn a_valid_claim_is_answered_and_the_stored_secret_is_the_one_the_reply_seals() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     assert_eq!(subjects(&server.hub), [SHELL_CLAIM_SUBJECT]);
@@ -409,7 +409,7 @@ async fn a_valid_claim_is_answered_and_the_stored_secret_is_the_one_the_reply_se
 async fn a_second_claim_of_the_same_session_is_refused_with_no_reply() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let leaf = issue_leaf(authority()?, AGENT)?;
@@ -428,7 +428,7 @@ async fn a_second_claim_of_the_same_session_is_refused_with_no_reply() -> TestRe
 async fn every_refusal_publishes_nothing_and_is_counted_under_its_word() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let good = issue_leaf(authority()?, AGENT)?;
@@ -475,7 +475,7 @@ async fn every_refusal_publishes_nothing_and_is_counted_under_its_word() -> Test
 async fn an_oversized_claim_is_cut_and_refused_by_size_before_any_parse() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let built = build_claim(&issue_leaf(authority()?, AGENT)?, AGENT, SESSION_ID, now_seconds())?;
@@ -495,7 +495,7 @@ async fn a_register_row_signed_under_another_key_gets_no_reply_and_frees_its_slo
     let rig = rig().await?;
     let context = Arc::new(context_with(&rig, register_store(open_register(), OTHER_KEY_ID))?);
     assert_eq!(context.reply_key_id, SHELL_KEY_ID);
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let built = build_claim(&issue_leaf(authority()?, AGENT)?, AGENT, SESSION_ID, now_seconds())?;
@@ -516,7 +516,7 @@ async fn a_claim_with_the_audit_log_closed_gets_no_reply_and_keeps_no_secret() -
     let mut closed = context_with(&rig, register_store(open_register(), SHELL_KEY_ID))?;
     closed.audit = shell_claim_audit(core_api::server::new_listener());
     let context = Arc::new(closed);
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let built = build_claim(&issue_leaf(authority()?, AGENT)?, AGENT, SESSION_ID, now_seconds())?;
@@ -543,7 +543,7 @@ async fn claims_beyond_the_responders_own_cap_are_counted_and_dropped_while_eigh
     let rig = rig().await?;
     let register = held_register();
     let context = Arc::new(context_with(&rig, register_store(Arc::clone(&register), SHELL_KEY_ID))?);
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let leaf = issue_leaf(authority()?, AGENT)?;
@@ -569,7 +569,7 @@ async fn claims_beyond_the_responders_own_cap_are_counted_and_dropped_while_eigh
 async fn two_claims_are_sealed_with_two_different_os_random_secrets() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let leaf = issue_leaf(authority()?, AGENT)?;
@@ -661,7 +661,7 @@ async fn a_request_without_a_reply_subject_never_claims_the_row() -> TestResult 
     let rig = rig().await?;
     let register = open_register();
     let context = Arc::new(context_with(&rig, register_store(Arc::clone(&register), SHELL_KEY_ID))?);
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     let built = build_claim(&issue_leaf(authority()?, AGENT)?, AGENT, SESSION_ID, now_seconds())?;
@@ -746,7 +746,7 @@ pub fn scripted_session(context: Arc<ClaimContext>, _settings: Arc<NatsSettings>
 async fn every_ended_or_failed_session_waits_its_backoff_before_the_next_and_failures_are_counted() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let publisher = nats_file_for(&rig, &start()?)?;
+    let publisher = nats_file_for(&rig, &start_wire()?)?;
     let session: ShellSessionFn = scripted_session;
     let task = tokio::spawn(run_shell_claims(Arc::clone(&context), publisher, session, SCRIPTED_SESSIONS));
     spin().await;
@@ -778,7 +778,7 @@ async fn every_ended_or_failed_session_waits_its_backoff_before_the_next_and_fai
 #[tokio::test(flavor = "multi_thread")]
 async fn the_production_entry_subscribes_on_its_own_connection_and_resubscribes_after_a_drop() -> TestResult {
     let rig = rig().await?;
-    let server = start()?;
+    let server = start_wire()?;
     let context = open_context(&rig)?;
     let task: ClaimTask = spawn_shell_claims(Arc::clone(&context), nats_file_for(&rig, &server)?);
     subscribed(&server).await?;
@@ -816,7 +816,7 @@ pub fn counting_spawn(context: Arc<ClaimContext>, _publisher: Arc<platform::comm
 async fn the_responder_is_spawned_only_after_the_audit_log_opens() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let publisher = nats_file_for(&rig, &start()?)?;
+    let publisher = nats_file_for(&rig, &start_wire()?)?;
     let (open, opened) = tokio::sync::oneshot::channel::<()>();
     let waiting: OpenFuture = Box::pin(async move {
         if let Err(error) = opened.await {
@@ -861,7 +861,7 @@ pub fn inject_until_audited(server: &Server, path: &Path, marker: &str, payload:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_served_binary_subscribes_with_the_shell_pair_and_to_nothing_without_it() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     for with_pair in [true, false] {
         let dir = tempfile::tempdir()?;
         let (fake, ca_pem) = crate::binary::fake_with(crate::binary::accepting()).await?;
@@ -893,7 +893,7 @@ async fn the_served_binary_subscribes_with_the_shell_pair_and_to_nothing_without
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_file_rewritten_on_disk_refuses_the_next_claim_through_the_served_binary() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     let dir = tempfile::tempdir()?;
     let (fake, ca_pem) = crate::binary::fake_with(crate::binary::accepting()).await?;
     let lines = format!(
@@ -953,7 +953,7 @@ const SENTINEL_POLLS: usize = 500;
 
 #[tokio::test]
 async fn the_payload_of_a_request_is_cut_one_byte_past_the_claim_limit_before_any_copy() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     let client = async_nats::connect(format!("nats://127.0.0.1:{}", server.port)).await?;
     let mut message = message_of(SUBJECT, Some(REPLY_SUBJECT));
     message.payload = bytes::Bytes::from(vec![u8::MIN; MAX_SHELL_CLAIM_BYTES + EXTRA_PAYLOAD_BYTES]);
@@ -1016,7 +1016,7 @@ pub async fn run_listener(listener: &core_api::types::SharedListener, dir: &Path
 #[tokio::test(flavor = "multi_thread")]
 async fn the_production_start_subscribes_only_once_the_listener_listens() -> TestResult {
     let rig = rig().await?;
-    let server = start()?;
+    let server = start_wire()?;
     let mut runtime = runtime_of(&rig)?.clone();
     runtime.commands.publisher = nats_file_for(&rig, &server)?;
     let listener = core_api::server::new_listener();
@@ -1041,7 +1041,7 @@ async fn the_production_start_subscribes_only_once_the_listener_listens() -> Tes
 async fn a_burst_far_larger_than_the_small_subscription_capacity_is_cut_by_the_client_buffer() -> TestResult {
     let rig = rig().await?;
     let context = open_context(&rig)?;
-    let server = start()?;
+    let server = start_wire()?;
     let _session = start_session(&context, &settings_for(server.port));
     subscribed(&server).await?;
     inject_burst(&server, SUBJECT, REPLY_SUBJECT, b"x", BURST_FRAMES)?;
