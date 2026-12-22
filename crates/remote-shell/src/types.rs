@@ -57,6 +57,10 @@ pub type StoreFuture = Pin<Box<dyn Future<Output = Result<Vec<Row>, StoreError>>
 pub type StoreExec<'run> = dyn FnMut(&TenantScope, Statement) -> StoreFuture + Send + 'run;
 
 
+/// Held for the length of one retention sweep: the platform keeps one for its whole life.
+pub type SweepGate = tokio::sync::Mutex<()>;
+
+
 /// One statement of one tenant, run on its own lease: the open route holds no connection across its steps.
 pub type StoreFn = dyn Fn(TenantScope, Statement) -> StoreFuture + Send + Sync;
 
@@ -178,6 +182,10 @@ pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds, Optio
 
 /// Audits one named event of a session: `(action, session id)`.
 pub type SessionAudit<'run> = dyn FnMut(&str, &str) + 'run;
+
+
+/// Tells the caller that the session is over, before the disk is waited for: it must return at once.
+pub type EndNotice<'run> = dyn FnMut(crate::session::CloseReason) + 'run;
 
 
 pub type Job = Box<dyn FnOnce() + Send + 'static>;

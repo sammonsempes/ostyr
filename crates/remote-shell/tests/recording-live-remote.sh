@@ -67,6 +67,23 @@ check "a full tenant is refused by name" "1" "$(starts "session full $(printf '%
 check "a full tenant got no file" "absent" "$([[ -e "$WORK/rec/$(printf '%032x' 3).rec" ]] && echo present || echo absent)"
 check "another tenant is served meanwhile" "1" "$(starts "session acme $(printf '%032x' 4) reason=UserClose")"
 check "a deleted file gives its room back" "1" "$(starts "session full $(printf '%032x' 5) reason=UserClose")"
+ended() {
+    local id file
+    id="$(printf '%032x' "$1")"
+    file="$WORK/rec/$id.rec"
+    check "$2 ends $3" "1" "$(starts "session ends $id reason=$3 row=Closed { attempts: 1 } bytes=$(stat -c %s "$file") refusal=None audits=\[\]$")"
+    check "$2 is announced once as $3" "1" "$(starts "announced ends $id \[$3\]$")"
+    check "$2 leaves a valid file" "1" "$("$WORK/shell_record" verify "$file" | grep -c '^valid frames=4 ')"
+    echo "$2: $("$WORK/shell_record" verify "$file")"
+}
+ended 8 "a frame error" FrameError
+ended 9 "a browser close before a frame error" UserClose
+ended 10 "an agent side oversized" ChannelDead
+ended 11 "an agent side recording failure" ChannelDead
+ended 12 "an agent side user close" ChannelDead
+ended 13 "an agent exit" AgentExit
+check "a second close is refused by the crate" "1" "$(starts 'second_close Some(.*closed')"
+check "a second close is refused by the trigger" "1" "$(starts "second_close_by_hand $closed_refused")"
 check "every slot is given back" "1" "$(starts 'slots_held 0$')"
 
 echo "directory and link attacks:"

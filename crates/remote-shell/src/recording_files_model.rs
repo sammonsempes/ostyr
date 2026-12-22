@@ -1,5 +1,6 @@
 use crate::error::StoreError;
 use crate::recorder_model::{RecorderError, SlotGuard};
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -63,8 +64,35 @@ pub enum FilesError {
     Create(ErrorKind),
     #[error("the recording file cannot be removed: {0:?}")]
     Remove(ErrorKind),
+    #[error("the recording file cannot be read: {0:?}")]
+    Read(ErrorKind),
+    #[error("the recordings directory cannot be synced: {0:?}")]
+    Sync(ErrorKind),
+    #[error("the recordings directory cannot be listed: {0:?}")]
+    List(ErrorKind),
+    #[error("the recordings directory holds more than {cap} entries")]
+    DirTooLarge { cap: usize },
     #[error("recording files are not supported on this system")]
     Unsupported,
+}
+
+
+/// What stands under a session's file name. `Foreign`: a whole header names another tenant or session. `NoHeader`: a file cut before its header was whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryState {
+    Absent,
+    Own,
+    NoHeader,
+    NotRegular,
+    Foreign,
+}
+
+
+/// The directory's entries: the session ids of the recording names, and the count of every other name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirEntries {
+    pub ids: BTreeSet<String>,
+    pub others: usize,
 }
 
 

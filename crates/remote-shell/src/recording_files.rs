@@ -1,11 +1,15 @@
 #[cfg(unix)]
+use crate::recording::{recording_header, RecordingError};
+#[cfg(unix)]
 use crate::recording_files_model::RECORDING_FILE_MODE;
-use crate::recording_files_model::{DirFault, FilesError, RecordingDir, FORBIDDEN_DIR_MODE, RECORDING_SUFFIX};
+use crate::recording_files_model::{DirEntries, DirFault, EntryState, FilesError, RecordingDir, FORBIDDEN_DIR_MODE, RECORDING_SUFFIX};
 use crate::request::valid_request_id;
 #[cfg(unix)]
 use crate::types::OpenAtFn;
 #[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
+#[cfg(unix)]
+use rustix::io::Errno;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -113,6 +117,92 @@ pub fn create_recording(_dir: &RecordingDir, _session_id: &str) -> Result<File, 
 pub fn remove_recording(dir: &RecordingDir, session_id: &str) -> Result<(), FilesError> {
     let name = recording_name(session_id)?;
     rustix::fs::unlinkat(&*dir.handle, &name, rustix::fs::AtFlags::empty()).map_err(|error| FilesError::Remove(error.kind()))
+}
+
+
+#[cfg(not(unix))]
+pub fn remove_recording(_dir: &RecordingDir, _session_id: &str) -> Result<(), FilesError> {
+    Err(unsupported())
+}
+
+
+/// The held file is judged, never its name: a directory cannot be unlinked and is an error, any other thing that is no file is `NotRegular`.
+#[cfg(unix)]
+pub fn judge_opened(mut file: File, tenant: &str, session_id: &str) -> Result<EntryState, FilesError> {
+    let kind = file.metadata().map_err(|error| FilesError::Read(error.kind()))?.file_type();
+    if kind.is_dir() {
+        Err(FilesError::Remove(ErrorKind::IsADirectory))
+    } else if kind.is_file() {
+        match recording_header(&mut file) {
+            Ok(header) if header.tenant == tenant && header.session_id == session_id => Ok(EntryState::Own),
+            Ok(_other) => Ok(EntryState::Foreign),
+            Err(RecordingError::Read { source, .. }) => Err(FilesError::Read(source.kind())),
+            Err(_cut) => Ok(EntryState::NoHeader),
+        }
+    } else {
+        Ok(EntryState::NotRegular)
+    }
+}
+
+
+/// Whose file stands under the session's name; no link is followed and a pipe or a socket never blocks.
+#[cfg(unix)]
+pub fn judge_recording(dir: &RecordingDir, tenant: &str, session_id: &str) -> Result<EntryState, FilesError> {
+    let name = recording_name(session_id)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(&*dir.handle, &name, flags, Mode::empty()) {
+        Ok(handle) => judge_opened(File::from(handle), tenant, session_id),
+        Err(Errno::NOENT) => Ok(EntryState::Absent),
+        Err(Errno::LOOP | Errno::NXIO) => Ok(EntryState::NotRegular),
+        Err(error) => Err(FilesError::Read(error.kind())),
+    }
+}
+
+
+#[cfg(not(unix))]
+pub fn judge_recording(_dir: &RecordingDir, _tenant: &str, _session_id: &str) -> Result<EntryState, FilesError> {
+    Err(unsupported())
+}
+
+
+/// Makes an unlink last: without it a host crash brings back a file whose row is already marked deleted.
+pub fn sync_directory(dir: &RecordingDir) -> Result<(), FilesError> {
+    dir.handle.sync_all().map_err(|error| FilesError::Sync(error.kind()))
+}
+
+
+/// Reads at most `cap` entries of the held directory; one more is a refusal, never a short count.
+#[cfg(unix)]
+pub fn recording_entries(dir: &RecordingDir, cap: usize) -> Result<DirEntries, FilesError> {
+    let refused = |error: Errno| FilesError::List(error.kind());
+    let mut found = DirEntries::default();
+    let listing = rustix::fs::Dir::read_from(&*dir.handle).map_err(refused)?;
+    let named = listing.filter(|entry| {
+        entry
+            .as_ref()
+            .map_or(true, |read| ![&b"."[..], b".."].contains(&read.file_name().to_bytes()))
+    });
+    for entry in named.take(cap.saturating_add(1)) {
+        let read = entry.map_err(refused)?;
+        let id = read.file_name().to_str().ok().and_then(|name| name.strip_suffix(RECORDING_SUFFIX));
+        match id.filter(|text| valid_request_id(text)) {
+            Some(text) => {
+                found.ids.insert(text.to_owned());
+            }
+            None => found.others += 1,
+        }
+    }
+    if found.ids.len() + found.others > cap {
+        Err(FilesError::DirTooLarge { cap })
+    } else {
+        Ok(found)
+    }
+}
+
+
+#[cfg(not(unix))]
+pub fn recording_entries(_dir: &RecordingDir, _cap: usize) -> Result<DirEntries, FilesError> {
+    Err(unsupported())
 }
 
 
