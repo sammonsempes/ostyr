@@ -1,7 +1,7 @@
 use crate::types::TestResult;
 use agent_linux::capabilities::read_bounded;
 use agent_linux::error::CapabilityError;
-use agent_linux::hostmetrics::{parse_hostname, read_identity, statvfs_path};
+use agent_linux::hostmetrics::{list_names, parse_hostname, path_exists, read_identity, statvfs_path};
 use agent_linux::metrics::{metrics_round, IDENTITY_REFRESH_SECONDS};
 use agent_linux::model::{HostIdentity, MetricsEnv, MetricsMemory, MetricsSettings, SourceSettings};
 use agent_linux::types::SpoolLock;
@@ -66,6 +66,8 @@ fn env_of(root: &Path, spool: &Path) -> MetricsEnv {
         line_limit: LINE_LIMIT,
         read: read_bounded,
         stat: statvfs_path,
+        exists: path_exists,
+        list: list_names,
     }
 }
 

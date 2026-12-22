@@ -81,6 +81,14 @@ pub type NftFn = fn(PathBuf, Vec<String>) -> NftFuture;
 pub type StatFn = fn(&Path) -> rustix::io::Result<rustix::fs::StatVfs>;
 
 
+/// Tells whether a path exists without following a final symlink; a test double injects a canned answer or a failure.
+pub type ExistsFn = fn(&Path) -> std::io::Result<bool>;
+
+
+/// Lists at most the given number of entry names of a directory; a test double injects a canned list or a failure.
+pub type ListFn = fn(&Path, usize) -> std::io::Result<Vec<std::ffi::OsString>>;
+
+
 pub type SharedUpdates = Arc<ArcSwap<UpdateSettings>>;
 
 

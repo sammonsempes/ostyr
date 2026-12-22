@@ -1,6 +1,6 @@
 use crate::blocking::{on_thread, METRICS_SITE, METRICS_THREAD};
 use crate::error::SourceError;
-use crate::hostmetrics::{cpu_busy_ratio, read_identity, read_sample, stat_mounts};
+use crate::hostmetrics::{cpu_busy_ratio, read_identity, read_interfaces, read_sample, stat_mounts};
 use crate::model::{HostIdentity, HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, MountStat, SourceSettings};
 use crate::spool::append_within;
 use crate::types::{SharedMetrics, SharedSource};
@@ -57,6 +57,10 @@ pub fn metrics_line(sample: &HostSample, identity: &HostIdentity, ratio: Option<
         ("system.uptime", sample.uptime_seconds.map(|value| json!(value))),
         ("system.filesystem.limit", per_mount(&sample.survey.mounts, |mount| mount.total_bytes)),
         ("system.filesystem.free", per_mount(&sample.survey.mounts, |mount| mount.free_bytes)),
+        ("system.network.interfaces_up", sample.network.up.map(|value| json!(value))),
+        ("system.network.interfaces_down", sample.network.down.map(|value| json!(value))),
+        ("system.network.receive_bytes", sample.network.receive_bytes.map(|value| json!(value))),
+        ("system.network.transmit_bytes", sample.network.transmit_bytes.map(|value| json!(value))),
     ]);
     let os = present(vec![
         ("type", Some(json!("linux"))),
@@ -103,7 +107,11 @@ pub fn metrics_round(
     now: u64,
 ) -> Result<(&'static str, MetricsMemory), SourceError> {
     let survey = stat_mounts(&settings.mounts, env.stat);
-    let sample = read_sample(&env.root, env.read, &survey);
+    let network = read_interfaces(&env.root, env.read, env.exists, env.list);
+    let sample = HostSample {
+        network,
+        ..read_sample(&env.root, env.read, &survey)
+    };
     let (identity, identity_read_at) = current_identity(env, memory, now);
     let line = metrics_line(&sample, &identity, busy_ratio(memory, &sample));
     let next = MetricsMemory {

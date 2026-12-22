@@ -3,7 +3,7 @@ use crate::types::TestResult;
 use agent_channel::types::PauseFuture;
 use agent_linux::capabilities::read_bounded;
 use agent_linux::error::SourceError;
-use agent_linux::hostmetrics::MAX_MOUNTS;
+use agent_linux::hostmetrics::{list_names, path_exists, MAX_MOUNTS};
 use agent_linux::metrics::{busy_ratio, metrics_line, run_metrics};
 use agent_linux::model::{HostIdentity, HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, SourceSettings};
 use agent_linux::settings::invalid_metrics_settings;
@@ -179,6 +179,8 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
         line_limit: LINE_LIMIT,
         read: read_bounded,
         stat: stat_ok,
+        exists: path_exists,
+        list: list_names,
     };
     Ok(Fixture { dir, env })
 }
@@ -538,5 +540,47 @@ async fn a_lost_round_spools_nothing() -> TestResult {
     let totals = run_metrics(&metrics_of(INTERVAL), &source_of(BIG_SPOOL), &env, 1, &quiet, &|| 0).await?;
     assert_eq!(totals.published, 0);
     assert!(!env.spool.exists());
+    Ok(())
+}
+
+
+const EMPTY_LINE: &str = concat!(
+    r#"{"event":{"category":["host"],"dataset":"ostyr.host_metrics","kind":"metric","type":["info"]},"#,
+    r#""host":{"os":{"type":"linux"}},"metrics":{},"metrics_failed":0,"metrics_omitted":0}"#
+);
+
+
+#[test]
+fn a_sample_without_interfaces_keeps_the_old_line_byte_for_byte() -> TestResult {
+    assert_eq!(metrics_line(&HostSample::default(), &HostIdentity::default(), None), EMPTY_LINE);
+    Ok(())
+}
+
+
+const NIC_RX: u64 = 1_000;
+
+
+const NIC_TX: u64 = 2_000;
+
+
+const NET_DEV: &str = "Inter-|\n face |\n  eth0:1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n    lo:9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0\n";
+
+
+#[tokio::test]
+async fn a_round_spools_the_four_network_keys() -> TestResult {
+    let fixture = fixture()?;
+    let nic = fixture.dir.path().join("sys/class/net/eth0");
+    fs::create_dir_all(nic.join("device"))?;
+    fs::write(nic.join("operstate"), "up\n")?;
+    fs::create_dir_all(fixture.dir.path().join("sys/class/net/lo"))?;
+    fs::create_dir_all(fixture.dir.path().join("proc/net"))?;
+    fs::write(fixture.dir.path().join("proc/net/dev"), NET_DEV)?;
+    run_metrics(&metrics_of(INTERVAL), &source_of(BIG_SPOOL), &fixture.env, 1, &quiet, &|| 0).await?;
+    let lines = spooled(&fixture)?;
+    let line = lines.first().ok_or("no line")?;
+    assert_eq!(value(line, "system.network.interfaces_up"), Some(&Value::from(1)));
+    assert_eq!(value(line, "system.network.interfaces_down"), Some(&Value::from(0)));
+    assert_eq!(value(line, "system.network.receive_bytes"), Some(&Value::from(NIC_RX)));
+    assert_eq!(value(line, "system.network.transmit_bytes"), Some(&Value::from(NIC_TX)));
     Ok(())
 }
