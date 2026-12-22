@@ -47,11 +47,13 @@ pub const RUNTIME_PREFIXES: [(&str, &str); 4] = [
 ];
 
 
-/// The container of a process: the first `CONTAINER_ID_SHOWN` characters of its id and its runtime.
+/// The container of a process: the first `CONTAINER_ID_SHOWN` characters of its id, its runtime, the whole id when the anchored kernel path vouches for it, and the name Docker gave it once looked up.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Container {
     pub id: String,
     pub runtime: &'static str,
+    pub full_id: Option<String>,
+    pub name: Option<String>,
 }
 
 
@@ -84,15 +86,18 @@ pub fn segment_container(segment: &str, parent: Option<&str>) -> Option<Containe
     scoped.or(bare).map(|(id, runtime)| Container {
         id: id.chars().take(CONTAINER_ID_SHOWN).collect(),
         runtime,
+        full_id: Some(id.to_owned()),
+        name: None,
     })
 }
 
 
-/// The container of one cgroup path: only its last segment counts.
+/// The container of one `/proc` cgroup path: only its last segment counts, so any local user can forge it and the whole id is never kept.
 pub fn path_container(path: &str) -> Option<Container> {
     let mut segments = path.rsplit('/');
     let last = segments.next();
     last.and_then(|segment| segment_container(segment, segments.next()))
+        .map(|found| Container { full_id: None, ..found })
 }
 
 

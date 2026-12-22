@@ -1975,7 +1975,7 @@ fn the_production_injections_read_the_cgroup_with_the_production_reader() -> Tes
 }
 
 
-const APP_SOURCE: &str = include_str!("../../src/app.rs");
+pub const APP_SOURCE: &str = include_str!("../../src/app.rs");
 
 
 const ROOTED_FN: &str = "run_linux_rooted";

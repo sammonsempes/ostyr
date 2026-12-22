@@ -4,7 +4,7 @@ use agent_channel::blocking::spawn_named;
 #[cfg(unix)]
 use agent_linux::cursor::open_state_dir;
 #[cfg(unix)]
-use agent_linux::docker_logs::docker_round;
+use agent_linux::docker_logs::{docker_round, store_cursor};
 #[cfg(unix)]
 use agent_linux::model::{DockerEnv, DockerLogsSettings};
 #[cfg(unix)]
@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
         host: None,
+        store: store_cursor,
     };
     let round = docker_round(&env, &settings, SPOOL_CAP, None)?;
     writeln!(stdout(), "{}", fs::read_to_string(&env.spool)?)?;
