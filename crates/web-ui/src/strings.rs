@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 584;
+pub const TEXT_COUNT: usize = 600;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -162,6 +162,28 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("hosts_not_seen", "not seen in 15 min"),
     ("hosts_na", "n/a"),
     ("hosts_more", "More assets exist than this page read."),
+    ("nav_network", "Network"),
+    ("title_network", "Network devices"),
+    ("network_empty", "No network device among the assets read."),
+    ("col_addresses", "Addresses"),
+    ("col_last_syslog", "Last syslog"),
+    ("network_seen", "seen"),
+    ("network_silent", "silent"),
+    ("network_no_events", "no events"),
+    ("network_addresses_cut", " (first {shown} of {count})"),
+    ("network_stopped", "reads stopped: {word}; {unread} of {total} devices not read"),
+    ("network_list_incomplete", "device list incomplete: {word}"),
+    ("network_unsearched", "only the first {count} assets were searched"),
+    ("network_over_cap", "first {count} devices shown"),
+    ("network_not_collected", "interface state and traffic are not collected yet"),
+    (
+        "network_syslog_only",
+        "Only syslog counts: a device that sends only flows or traps shows no events.",
+    ),
+    (
+        "network_claimed",
+        "A syslog source address can be forged on the LAN or reused at another site: seen is not proof that the device is reachable.",
+    ),
     ("nav_workstations", "Workstations"),
     ("title_workstations", "Workstations"),
     ("workstations_empty", "No listed workstation among the assets read."),
@@ -783,6 +805,28 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("hosts_not_seen", "pas vu depuis 15 min"),
     ("hosts_na", "n/d"),
     ("hosts_more", "Il existe plus d'actifs que cette page n'en a lu."),
+    ("nav_network", "Réseau"),
+    ("title_network", "Équipements réseau"),
+    ("network_empty", "Aucun équipement réseau parmi les actifs lus."),
+    ("col_addresses", "Adresses"),
+    ("col_last_syslog", "Dernier syslog"),
+    ("network_seen", "vu"),
+    ("network_silent", "silencieux"),
+    ("network_no_events", "aucun événement"),
+    ("network_addresses_cut", " ({shown} premières sur {count})"),
+    ("network_stopped", "lectures arrêtées : {word} ; {unread} équipements sur {total} non lus"),
+    ("network_list_incomplete", "liste des équipements incomplète : {word}"),
+    ("network_unsearched", "seuls les {count} premiers actifs ont été parcourus"),
+    ("network_over_cap", "{count} premiers équipements affichés"),
+    ("network_not_collected", "l'état des interfaces et le trafic ne sont pas encore collectés"),
+    (
+        "network_syslog_only",
+        "Seul syslog compte : un équipement qui n'envoie que des flux ou des traps n'affiche aucun événement.",
+    ),
+    (
+        "network_claimed",
+        "Une adresse source syslog peut être usurpée sur le LAN ou réutilisée sur un autre site : vu ne prouve pas que l'équipement répond.",
+    ),
     ("nav_workstations", "Postes"),
     ("title_workstations", "Postes"),
     ("workstations_empty", "Aucun poste déclaré parmi les actifs lus."),
