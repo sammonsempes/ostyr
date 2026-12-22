@@ -1,0 +1,836 @@
+use crate::claim_wire::{inject, inject_burst, inject_raw, lock, start_wire, Server, Wire};
+use crate::commands::Site;
+use crate::shell_open::{point_nats_at, production_path_of, shell_site, ANSWERED_PROBE_MS, SILENT_PROBE_MS};
+use crate::types::{ClosedRows, TestError, TestResult};
+use agent_command::shell_claim::new_shell_secret;
+use agent_command::shell_frame::{open_channel, seal, Channel, Outgoing, Role};
+use agent_command::types::FillFn;
+use async_nats::{Client, ConnectOptions};
+use command_issue::issue::IssueAction;
+use futures_util::{FutureExt, StreamExt};
+use platform::commands_nats::NatsSettings;
+use platform::shell_open::{ShellOpenRuntime, ShellPath};
+use platform::terminal_bridge::{
+    apply, bridge_ends, bridge_request_of, confirm_subscription, connect_terminal, deliver, demoted, elapsed_seconds, publish_all, row_close,
+    run_session, session_clock, settle_bridge, spawn_session, subject_of, subscribe_confirmed, BridgeError, BridgeGuard, BridgeRequest, SessionEnds,
+    Wiring, ABANDON_SECONDS, ITEMS_CAPACITY, MAX_SESSION_STEPS, SUBJECT_IN, SUBJECT_OUT,
+};
+use platform::terminal_caps::{join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, STATE_CLOSING, STATE_JOINED};
+use remote_shell::claim_model::SecretStore;
+use remote_shell::error::StoreError;
+use remote_shell::frames_model::{AgentItem, Closed, Identity, Step};
+use remote_shell::secret_store::{keep_secret, reserve_secret};
+use remote_shell::session::CloseReason;
+use remote_shell::sign_model::OrderRequest;
+use remote_shell::store_model::{Param, Statement};
+use remote_shell::types::{SharedStore, StoreFuture};
+use std::future::{pending, Future};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc::{channel, Receiver};
+use tokio::time::{timeout, Instant};
+use tracing::Dispatch;
+
+
+const TENANT: &str = "acme";
+
+
+const AGENT: &str = "agent1";
+
+
+const SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+
+const START: u64 = 1_000;
+
+
+const POLL: Duration = Duration::from_millis(5);
+
+
+const EARLY_FRAME: &[u8] = &[1, 2, 3];
+
+
+const SECOND: usize = 2;
+
+
+const SEVEN: u64 = 7;
+
+
+const PRODUCTION_CAPACITY: usize = 8;
+
+
+const BURST: usize = 100;
+
+
+const MARKER_SUBJECT: &str = "marker";
+
+
+const PRODUCTION_POLL: Duration = Duration::from_secs(1);
+
+
+const PRODUCTION_STEPS: u64 = 10_000_000;
+
+
+const MAX_SECONDS: u32 = 600;
+
+
+const IDLE_SECONDS: u32 = 300;
+
+
+const CONNECT_MS: u64 = 2_000;
+
+
+const SLOW_CONNECT_MS: u64 = 50;
+
+
+const PROBE_MS: u64 = 100;
+
+
+const POLLS: u32 = 2_000;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+
+const FILL_BYTE: u8 = 0x5a;
+
+
+const OVER_MAX_PAYLOAD: usize = 1_048_577;
+
+
+const FILL: FillFn = |buffer| {
+    buffer.fill(FILL_BYTE);
+    Ok(())
+};
+
+
+const LIMITS: CapLimits = CapLimits {
+    per_subject: 2,
+    per_tenant: 8,
+    global: 64,
+};
+
+
+pub fn plain_subscribe<'a>(
+    client: &'a Client,
+    subject: String,
+    _limit: Duration,
+) -> Pin<Box<dyn Future<Output = Result<async_nats::Subscriber, BridgeError>> + Send + 'a>> {
+    Box::pin(async move {
+        client
+            .subscribe(subject)
+            .await
+            .map_err(|error| BridgeError::Subscribe(siem_ingest::error::NatsError::Request(error.into())))
+    })
+}
+
+
+async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult {
+    let mut reached = false;
+    for _poll in 0..POLLS {
+        reached = reached || condition(&lock(&server.hub));
+        if !reached {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    if reached {
+        Ok(())
+    } else {
+        Err("the wire condition was not reached".into())
+    }
+}
+
+
+struct Rig {
+    server: Server,
+    table: Arc<CapTable>,
+    secrets: Arc<SecretStore>,
+    clock: Arc<AtomicU64>,
+    closed_rows: ClosedRows,
+    client: Client,
+}
+
+
+fn identity() -> Identity {
+    Identity {
+        tenant: TENANT.to_owned(),
+        agent: AGENT.to_owned(),
+        session_id: SESSION.to_owned(),
+    }
+}
+
+
+fn out_subject() -> String {
+    subject_of(SUBJECT_OUT, &identity())
+}
+
+
+fn in_subject() -> String {
+    subject_of(SUBJECT_IN, &identity())
+}
+
+
+fn store_of(closed: &ClosedRows, rows: usize) -> SharedStore {
+    let recorder = Arc::clone(closed);
+    Arc::new(move |_scope, statement: Statement| -> StoreFuture {
+        if let [Param::Text(session), Param::Int(_closed_at), Param::Text(reason)] = statement.params.as_slice() {
+            if let Ok(mut held) = recorder.lock() {
+                held.push((session.clone(), reason.clone()));
+            }
+        }
+        Box::pin(async move { Ok(vec![Vec::new(); rows]) })
+    })
+}
+
+
+pub fn anchored() {
+    LazyLock::force(&ANCHOR);
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+async fn new_rig() -> Result<Rig, TestError> {
+    anchored();
+    let server = start_wire()?;
+    let client = async_nats::connect(format!("127.0.0.1:{}", server.port)).await?;
+    Ok(Rig {
+        server,
+        table: new_table(LIMITS),
+        secrets: Arc::new(SecretStore::default()),
+        clock: Arc::new(AtomicU64::new(START)),
+        closed_rows: Arc::new(Mutex::new(Vec::new())),
+        client,
+    })
+}
+
+
+async fn ends_of(rig: &Rig, rows: usize, max_steps: u64) -> Result<SessionEnds, TestError> {
+    let (items, receiver) = channel(ITEMS_CAPACITY);
+    let key = LiveKey {
+        tenant: TENANT.to_owned(),
+        subject: "alice".to_owned(),
+        session: SESSION.to_owned(),
+    };
+    let reservation = reserve(&rig.table, key, receiver)?;
+    let subscription = rig.client.subscribe(out_subject()).await?;
+    let subject = out_subject();
+    until(&rig.server, |wire| wire.subscriptions.iter().any(|held| held.pattern == subject)).await?;
+    let ticking = Arc::clone(&rig.clock);
+    Ok(SessionEnds {
+        wiring: Wiring {
+            client: rig.client.clone(),
+            identity: identity(),
+            secrets: Arc::clone(&rig.secrets),
+            clock: Arc::new(move || ticking.load(Ordering::SeqCst)),
+            items,
+            store: store_of(&rig.closed_rows, rows),
+            state: Arc::clone(&reservation.state),
+        },
+        subscription,
+        poll: POLL,
+        max_steps,
+        reservation,
+    })
+}
+
+
+async fn finished(handle: tokio::task::JoinHandle<CloseReason>) -> Result<CloseReason, TestError> {
+    Ok(timeout(HANG_GUARD, handle).await??)
+}
+
+
+fn closed_sessions(rig: &Rig) -> Result<Vec<String>, TestError> {
+    let held = rig.closed_rows.lock().map_err(|_| "poisoned")?;
+    Ok(held.iter().map(|(session, _reason)| session.clone()).collect())
+}
+
+
+fn closed_rows(rig: &Rig) -> Result<Vec<(String, String)>, TestError> {
+    Ok(rig.closed_rows.lock().map_err(|_| "poisoned")?.clone())
+}
+
+
+fn keep(rig: &Rig) -> TestResult {
+    reserve_secret(&rig.secrets, TENANT, SESSION, START)?;
+    keep_secret(&rig.secrets, TENANT, SESSION, new_shell_secret(FILL)?, START);
+    Ok(())
+}
+
+
+fn agent_channel() -> Result<Channel, TestError> {
+    Ok(open_channel(new_shell_secret(FILL)?, Role::Agent, TENANT, AGENT, SESSION)?)
+}
+
+
+fn published_on(rig: &Rig, subject: &str) -> usize {
+    lock(&rig.server.hub).published.iter().filter(|(seen, _body)| seen == subject).count()
+}
+
+
+async fn wait_published(rig: &Rig, count: usize) -> TestResult {
+    let subject = in_subject();
+    until(&rig.server, |wire| {
+        wire.published.iter().filter(|(seen, _body)| *seen == subject).count() >= count
+    })
+    .await
+}
+
+
+async fn live(rig: &Rig, ends: SessionEnds) -> Result<tokio::task::JoinHandle<CloseReason>, TestError> {
+    keep(rig)?;
+    let handle = tokio::spawn(run_session(ends));
+    inject(&rig.server, &out_subject(), None, &[0])?;
+    wait_published(rig, 1).await?;
+    Ok(handle)
+}
+
+
+#[tokio::test]
+async fn a_frame_before_the_attach_ends_the_session_and_closes_the_unrecorded_row() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let handle = tokio::spawn(run_session(ends));
+    inject(&rig.server, &out_subject(), None, EARLY_FRAME)?;
+    assert_eq!(finished(handle).await?, CloseReason::FrameError);
+    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    assert_eq!(live_count(&rig.table), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_empty_message_and_a_flagged_one_are_frame_errors() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let handle = tokio::spawn(run_session(ends));
+    inject(&rig.server, &out_subject(), None, &[])?;
+    assert_eq!(finished(handle).await?, CloseReason::FrameError);
+    let flagged = new_rig().await?;
+    let flagged_ends = ends_of(&flagged, 1, MAX_SESSION_STEPS).await?;
+    let waiting = tokio::spawn(run_session(flagged_ends));
+    let headers = b"NATS/1.0\r\nX: y\r\n\r\n";
+    inject_raw(&flagged.server, &out_subject(), &|sid| {
+        let mut bytes = format!("HMSG {} {sid} {} {}\r\n", out_subject(), headers.len(), headers.len() + 1).into_bytes();
+        bytes.extend_from_slice(headers);
+        bytes.extend_from_slice(&[0]);
+        bytes.extend_from_slice(b"\r\n");
+        bytes
+    })?;
+    assert_eq!(finished(waiting).await?, CloseReason::FrameError);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_attach_with_no_secret_ends_secret_expired() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let handle = tokio::spawn(run_session(ends));
+    inject(&rig.server, &out_subject(), None, &[0])?;
+    assert_eq!(finished(handle).await?, CloseReason::SecretExpired);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_closed_stream_ends_claim_failed_and_a_row_already_closed_is_only_logged() -> TestResult {
+    let rig = new_rig().await?;
+    let mut ends = ends_of(&rig, 0, MAX_SESSION_STEPS).await?;
+    ends.subscription.unsubscribe().await?;
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ClaimFailed);
+    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn no_attach_within_the_deadline_ends_claim_failed() -> TestResult {
+    let rig = new_rig().await?;
+    let mut ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let calls = AtomicU64::new(0);
+    ends.wiring.clock = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            START
+        } else {
+            START + remote_shell::frames_model::ATTACH_DEADLINE_SECONDS
+        }
+    });
+    let handle = tokio::spawn(run_session(ends));
+    assert_eq!(finished(handle).await?, CloseReason::ClaimFailed);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_step_cap_ends_the_session_and_still_closes_the_row() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, 0).await?;
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ChannelDead);
+    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_live_bridge_with_no_browser_ticks_delivers_agent_data_and_never_closes_a_joined_row() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let mut items: Receiver<AgentItem> = join(&rig.table, TENANT, SESSION)?;
+    let handle = live(&rig, ends).await?;
+    let mut agent = agent_channel()?;
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Data(b"hello"))?);
+    inject(&rig.server, &out_subject(), None, &message)?;
+    let attached = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
+    assert!(matches!(attached, AgentItem::Attached));
+    let item = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
+    assert!(matches!(&item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
+    rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
+    wait_published(&rig, SECOND).await?;
+    rig.clock
+        .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    assert!(closed_sessions(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unjoined_live_bridge_is_abandoned_once_and_closes_its_row() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let state = Arc::clone(&ends.wiring.state);
+    let handle = live(&rig, ends).await?;
+    rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
+    wait_published(&rig, SECOND).await?;
+    assert_eq!(state.load(Ordering::SeqCst), STATE_CLOSING);
+    assert_eq!(
+        join(&rig.table, TENANT, SESSION).err().map(|refusal| refusal.to_string()),
+        Some("bridge_closing".to_owned())
+    );
+    rig.clock
+        .store(START + ABANDON_SECONDS + remote_shell::frames_model::END_WAIT_SECONDS, Ordering::SeqCst);
+    assert_eq!(finished(handle).await?, CloseReason::UnauthenticatedEnd);
+    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    assert_eq!(published_on(&rig, &in_subject()), SECOND);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unjoined_live_bridge_whose_agent_ends_in_time_is_recorded_abandoned() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let handle = live(&rig, ends).await?;
+    rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
+    wait_published(&rig, SECOND).await?;
+    let mut agent = agent_channel()?;
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
+    inject(&rig.server, &out_subject(), None, &message)?;
+    assert_eq!(finished(handle).await?, CloseReason::Abandoned);
+    assert_eq!(closed_rows(&rig)?, [(SESSION.to_owned(), "abandoned".to_owned())]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_browser_that_joined_first_is_never_abandoned() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let state = Arc::clone(&ends.wiring.state);
+    let _items = join(&rig.table, TENANT, SESSION)?;
+    let handle = live(&rig, ends).await?;
+    rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
+    wait_published(&rig, SECOND).await?;
+    assert_eq!(state.load(Ordering::SeqCst), STATE_JOINED);
+    rig.clock
+        .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_items_queue_or_a_failed_publish_ends_the_session_and_never_as_agent_exit() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let wiring = &ends.wiring;
+    let ticks = |count: usize| Step {
+        items: (0..count).map(|_| AgentItem::Tick).collect(),
+        ..Step::default()
+    };
+    assert!(deliver(wiring, Vec::new()));
+    assert!(deliver(wiring, (0..ITEMS_CAPACITY).map(|_| AgentItem::Tick).collect()));
+    assert!(!deliver(wiring, vec![AgentItem::Tick]));
+    assert!(!deliver(wiring, vec![AgentItem::Tick, AgentItem::Tick]));
+    let after_full = apply(wiring, ticks(1)).await;
+    assert_eq!(
+        after_full,
+        Some(Closed {
+            reason: CloseReason::ChannelDead,
+            end: None
+        })
+    );
+    let exit = Closed {
+        reason: CloseReason::AgentExit,
+        end: None,
+    };
+    let kept = Closed {
+        reason: CloseReason::CountMismatch,
+        end: None,
+    };
+    assert_eq!(
+        apply(
+            wiring,
+            Step {
+                closed: Some(exit),
+                ..ticks(1)
+            }
+        )
+        .await,
+        Some(Closed {
+            reason: CloseReason::ChannelDead,
+            end: None
+        })
+    );
+    assert_eq!(
+        apply(
+            wiring,
+            Step {
+                closed: Some(kept),
+                ..ticks(1)
+            }
+        )
+        .await,
+        Some(kept)
+    );
+    assert_eq!(demoted(CloseReason::AgentExit), CloseReason::ChannelDead);
+    assert_eq!(demoted(CloseReason::UserClose), CloseReason::UserClose);
+    assert!(apply(wiring, Step::default()).await.is_none());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_close_whose_platform_end_cannot_be_published_is_not_agent_exit() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let wiring = &ends.wiring;
+    assert!(publish_all(wiring, vec![vec![1]]).await);
+    assert!(!publish_all(wiring, vec![vec![0; OVER_MAX_PAYLOAD]]).await);
+    let exit = Closed {
+        reason: CloseReason::AgentExit,
+        end: None,
+    };
+    let step = Step {
+        publish: vec![vec![0; OVER_MAX_PAYLOAD]],
+        closed: Some(exit),
+        ..Step::default()
+    };
+    assert_eq!(apply(wiring, step).await.map(|closed| closed.reason), Some(CloseReason::ChannelDead));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_row_close_names_each_refusal() -> TestResult {
+    let rig = new_rig().await?;
+    let store = store_of(&rig.closed_rows, 1);
+    row_close(&store, &identity(), CloseReason::Abandoned, START).await?;
+    row_close(&store, &identity(), CloseReason::Abandoned, u64::MAX).await?;
+    let bad_tenant = Identity {
+        tenant: "-x".to_owned(),
+        ..identity()
+    };
+    assert!(matches!(
+        row_close(&store, &bad_tenant, CloseReason::Abandoned, START).await,
+        Err(BridgeError::Scope(_))
+    ));
+    let none = store_of(&rig.closed_rows, 0);
+    assert!(matches!(
+        row_close(&none, &identity(), CloseReason::Abandoned, START).await,
+        Err(BridgeError::Row(_))
+    ));
+    let refusing: SharedStore = Arc::new(|_scope, _statement| -> StoreFuture { Box::pin(async { Err(StoreError::Invalid { field: "x" }) }) });
+    assert!(matches!(
+        row_close(&refusing, &identity(), CloseReason::Abandoned, START).await,
+        Err(BridgeError::Row(_))
+    ));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_clock_is_wall_time_at_the_start_plus_the_monotonic_time_since() -> TestResult {
+    let origin = Instant::now();
+    let clock = session_clock(START, origin);
+    assert_eq!(clock(), START);
+    tokio::time::advance(Duration::from_secs(SEVEN)).await;
+    assert_eq!(elapsed_seconds(origin), SEVEN);
+    assert_eq!(clock(), START + SEVEN);
+    assert_eq!(session_clock(u64::MAX, origin)(), u64::MAX);
+    Ok(())
+}
+
+
+#[test]
+fn only_an_open_shell_order_has_a_bridge_and_its_ids_come_from_the_order() -> TestResult {
+    let order = OrderRequest {
+        tenant: TENANT.to_owned(),
+        agent_id: AGENT.to_owned(),
+        action: agent_command::model::Action::Ping,
+        issued_at: START,
+    };
+    let open = IssueAction::OpenShell {
+        session_id: SESSION.to_owned(),
+        asset: "web01".to_owned(),
+        ticket: "INC-1".to_owned(),
+        requester: "alice".to_owned(),
+        approvers: Vec::new(),
+        max_seconds: MAX_SECONDS,
+        idle_seconds: IDLE_SECONDS,
+    };
+    assert_eq!(
+        bridge_request_of(&order, &open),
+        Some(BridgeRequest {
+            tenant: TENANT.to_owned(),
+            agent: AGENT.to_owned(),
+            session: SESSION.to_owned(),
+            requester: "alice".to_owned(),
+        })
+    );
+    assert!(bridge_request_of(&order, &IssueAction::Ping).is_none());
+    assert_eq!(subject_of("shell.in", &identity()), format!("shell.in.{TENANT}.{AGENT}.{SESSION}"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_guard_aborts_its_task_unless_the_order_went_out() -> TestResult {
+    let waiting = || BridgeGuard {
+        handle: Some(tokio::spawn(async {
+            pending::<()>().await;
+            CloseReason::ChannelDead
+        })),
+    };
+    let dropped = waiting();
+    let watcher = dropped.handle.as_ref().map(tokio::task::JoinHandle::abort_handle).ok_or("no handle")?;
+    settle_bridge(dropped, false);
+    for _poll in 0..POLLS {
+        if !watcher.is_finished() {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    assert!(watcher.is_finished());
+    let kept = waiting();
+    let keeper = kept.handle.as_ref().map(tokio::task::JoinHandle::abort_handle).ok_or("no handle")?;
+    settle_bridge(kept, true);
+    assert!(!keeper.is_finished());
+    keeper.abort();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_spawned_session_frees_its_reservation_when_it_ends() -> TestResult {
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, 0).await?;
+    let mut guard = spawn_session(ends);
+    let handle = guard.handle.take().ok_or("no handle")?;
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    assert_eq!(live_count(&rig.table), 0);
+    Ok(())
+}
+
+
+fn settings_for(port: u16) -> NatsSettings {
+    NatsSettings {
+        url: format!("nats://127.0.0.1:{port}"),
+        connect_timeout_ms: CONNECT_MS,
+        ..NatsSettings::default()
+    }
+}
+
+
+#[tokio::test]
+async fn the_connection_has_its_own_deadline_and_names_each_refusal() -> TestResult {
+    let server = start_wire()?;
+    let client = connect_terminal(&settings_for(server.port)).await?;
+    drop(client);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    let slow = NatsSettings {
+        connect_timeout_ms: SLOW_CONNECT_MS,
+        ..settings_for(port)
+    };
+    assert!(matches!(connect_terminal(&slow).await, Err(BridgeError::Connect(_))));
+    let bad_file = NatsSettings {
+        user: Some("platform".to_owned()),
+        password_file: Some("/nonexistent/ostyr-password".into()),
+        ..settings_for(port)
+    };
+    assert!(matches!(connect_terminal(&bad_file).await, Err(BridgeError::Options(_))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_subscription_is_on_the_server_only_after_the_probe_comes_back() -> TestResult {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let client = async_nats::connect(format!("127.0.0.1:{}", server.port)).await?;
+    let subscription = subscribe_confirmed(&client, out_subject(), HANG_GUARD).await?;
+    let subject = out_subject();
+    assert!(lock(&server.hub).subscriptions.iter().any(|held| held.pattern == subject));
+    drop(subscription);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_probe_that_never_comes_back_and_a_closed_client_are_named_failures() -> TestResult {
+    let server = start_wire()?;
+    let client = async_nats::connect(format!("127.0.0.1:{}", server.port)).await?;
+    let silent = subscribe_confirmed(&client, out_subject(), Duration::from_millis(PROBE_MS)).await;
+    assert!(matches!(silent, Err(BridgeError::Subscribe(_))));
+    let options = ConnectOptions::new();
+    let closed = options.connect(format!("127.0.0.1:{}", server.port)).await?;
+    closed.drain().await?;
+    let refused = subscribe_confirmed(&closed, out_subject(), HANG_GUARD).await;
+    assert!(matches!(refused, Err(BridgeError::Subscribe(_))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_confirmation_is_the_probe_and_waits_for_it() -> TestResult {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let client = async_nats::connect(format!("127.0.0.1:{}", server.port)).await?;
+    let subscription = confirm_subscription(&client, out_subject(), HANG_GUARD).await?;
+    let subject = out_subject();
+    assert!(lock(&server.hub).subscriptions.iter().any(|held| held.pattern == subject));
+    drop(subscription);
+    Ok(())
+}
+
+
+fn session_request() -> BridgeRequest {
+    BridgeRequest {
+        tenant: TENANT.to_owned(),
+        agent: AGENT.to_owned(),
+        session: SESSION.to_owned(),
+        requester: "alice".to_owned(),
+    }
+}
+
+
+/// The production path of a shell site, its NATS settings reloaded to point at `port`.
+async fn production_path(port: u16, publish_ms: u64) -> Result<(Site, Arc<ShellPath>), TestError> {
+    let site = shell_site().await?;
+    point_nats_at(&site, port, publish_ms)?;
+    let path = production_path_of(&site)?;
+    Ok((site, path))
+}
+
+
+#[tokio::test]
+async fn the_production_ends_carry_the_responders_secrets_and_the_production_limits() -> TestResult {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    let ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
+    assert!(Arc::ptr_eq(&ends.wiring.secrets, &path.runtime.claims.secrets));
+    assert_eq!(ends.poll, PRODUCTION_POLL);
+    assert_eq!(ends.max_steps, PRODUCTION_STEPS);
+    assert_eq!(live_count(&path.runtime.terminal), 1);
+    let limits = path.runtime.terminal.limits;
+    assert_eq!(
+        (limits.per_subject, limits.per_tenant, limits.global),
+        (LIMITS.per_subject, LIMITS.per_tenant, LIMITS.global)
+    );
+    drop(ends);
+    assert_eq!(live_count(&path.runtime.terminal), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_subscription_keeps_eight_messages_of_a_burst_and_drops_the_rest() -> TestResult {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
+    let client = ends.wiring.client.clone();
+    let mut marker = confirm_subscription(&client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+    assert_eq!(inject_burst(&server, &out_subject(), "reply", EARLY_FRAME, BURST)?, 1);
+    inject(&server, MARKER_SUBJECT, None, &[])?;
+    timeout(HANG_GUARD, marker.next()).await?.ok_or("no marker")?;
+    let kept = (0..BURST)
+        .filter(|_index| matches!(ends.subscription.next().now_or_never(), Some(Some(_message))))
+        .count();
+    assert_eq!(kept, PRODUCTION_CAPACITY);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_bridge_waits_for_the_probe_and_ends_at_the_publish_deadline() -> TestResult {
+    let server = start_wire()?;
+    let (_site, path) = production_path(server.port, SILENT_PROBE_MS).await?;
+    let silent = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await?;
+    assert!(matches!(silent, Err(BridgeError::Subscribe(_))));
+    let subject = out_subject();
+    until(&server, |wire| wire.subscriptions.iter().any(|held| held.pattern == subject)).await?;
+    assert_eq!(live_count(&path.runtime.terminal), 0);
+    Ok(())
+}
+
+
+/// Subscribes only when it is handed the publish timeout of the settings file.
+fn subscribe_under_the_publish_limit<'a>(
+    client: &'a Client,
+    subject: String,
+    limit: Duration,
+) -> Pin<Box<dyn Future<Output = Result<async_nats::Subscriber, BridgeError>> + Send + 'a>> {
+    if limit == Duration::from_millis(ANSWERED_PROBE_MS) {
+        plain_subscribe(client, subject, limit)
+    } else {
+        Box::pin(async { Err(BridgeError::Cap(CapRefusal::GlobalFull)) })
+    }
+}
+
+
+#[tokio::test]
+async fn the_probe_deadline_is_the_publish_timeout_of_the_settings() -> TestResult {
+    let server = start_wire()?;
+    let (_site, production) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    let path = ShellPath {
+        runtime: ShellOpenRuntime {
+            confirm: subscribe_under_the_publish_limit,
+            ..production.runtime.clone()
+        },
+        ..ShellPath::clone(&production)
+    };
+    assert!(bridge_ends(&path, &session_request()).await.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_item_is_logged_and_an_earlier_success_never_hides_a_later_failure() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let rig = new_rig().await?;
+    let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let wiring = &ends.wiring;
+    assert!(deliver(wiring, (0..ITEMS_CAPACITY - 1).map(|_| AgentItem::Tick).collect()));
+    assert!(!crate::commands_site::logged(&buffer).contains("terminal_items_refused"));
+    assert!(!deliver(wiring, vec![AgentItem::Tick, AgentItem::Tick]));
+    assert!(crate::commands_site::logged(&buffer).contains("terminal_items_refused"));
+    Ok(())
+}

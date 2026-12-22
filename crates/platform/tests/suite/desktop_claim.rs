@@ -1,4 +1,4 @@
-use crate::claim_wire::{drop_connections, inject, lock as lock_wire, start, subjects, wait_for, wait_within, Server};
+use crate::claim_wire::{drop_connections, inject, lock as lock_wire, start_wire, subjects, wait_for, wait_within, Server};
 use crate::commands::{audit_text, desktop_of, Site};
 use crate::commands_site::{private_text, public_hex, seed_hex};
 use crate::remote_desktop::{desk, plant, POOL};
@@ -516,7 +516,7 @@ async fn a_claim_on_the_subject_is_answered_once_on_its_reply_subject_with_the_d
     let runtime = desktop_of(&rig.site)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let context = context_with_store(&rig, &calls)?;
-    let server = start()?;
+    let server = start_wire()?;
     let session = start_session(&context, &settings_for(server.port));
     tokio::task::block_in_place(|| wait_for(&server, |wire| !wire.subscriptions.is_empty()))?;
     assert_eq!(subjects(&server.hub), [CLAIM_SUBJECT]);
@@ -555,7 +555,7 @@ async fn a_forged_a_garbage_and_an_oversized_claim_are_refused_counted_audited_a
     let runtime = desktop_of(&rig.site)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let context = context_with_store(&rig, &calls)?;
-    let server = start()?;
+    let server = start_wire()?;
     let session = start_session(&context, &settings_for(server.port));
     tokio::task::block_in_place(|| wait_for(&server, |wire| !wire.subscriptions.is_empty()))?;
     let foreign = issue_leaf(&make_authority()?, "agent1")?;
@@ -590,7 +590,7 @@ async fn a_request_with_no_reply_subject_is_refused_counted_and_audited_and_the_
     let rig = rig().await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let context = context_with_store(&rig, &calls)?;
-    let server = start()?;
+    let server = start_wire()?;
     let session = start_session(&context, &settings_for(server.port));
     tokio::task::block_in_place(|| wait_for(&server, |wire| !wire.subscriptions.is_empty()))?;
     let leaf = issue_leaf(rig.authority, "agent1")?;
@@ -662,7 +662,7 @@ async fn the_responder_is_spawned_only_after_the_audit_log_opens() -> TestResult
     let rig = rig().await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let context = context_with_store(&rig, &calls)?;
-    let server = start()?;
+    let server = start_wire()?;
     let publisher = nats_file_for(&rig, &server)?;
     let (open, opened) = tokio::sync::oneshot::channel::<()>();
     let waiting: OpenFuture = Box::pin(async move {
@@ -721,7 +721,7 @@ async fn every_ended_or_failed_session_waits_its_backoff_before_the_next_and_fai
     let rig = rig().await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let context = context_with_store(&rig, &calls)?;
-    let publisher = nats_file_for(&rig, &start()?)?;
+    let publisher = nats_file_for(&rig, &start_wire()?)?;
     let session: SessionFn = scripted_session;
     let task = tokio::spawn(run_claims(Arc::clone(&context), publisher, session, SCRIPTED_SESSIONS));
     spin().await;
@@ -753,7 +753,7 @@ async fn every_ended_or_failed_session_waits_its_backoff_before_the_next_and_fai
 #[tokio::test(flavor = "multi_thread")]
 async fn the_production_entry_subscribes_on_its_own_connection_and_resubscribes_after_a_drop() -> TestResult {
     let rig = rig().await?;
-    let server = start()?;
+    let server = start_wire()?;
     let mut runtime = desktop_of(&rig.site)?.clone();
     let mut commands = runtime.commands.clone();
     commands.publisher = nats_file_for(&rig, &server)?;
@@ -816,7 +816,7 @@ async fn the_credentials_route_is_chained_mounted_and_shares_one_store_and_one_r
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_served_binary_subscribes_when_the_module_is_on_and_subscribes_to_nothing_when_it_is_off() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     for (modules, subscribes) in [(crate::commands::DESKTOP_MODULES, true), ("remote_shell, commands", false)] {
         let dir = tempfile::tempdir()?;
         let (fake, ca_pem) = crate::binary::fake_with(crate::binary::accepting()).await?;
@@ -872,7 +872,7 @@ pub fn inject_until_audited(server: &Server, path: &Path, marker: &str, payload:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_file_rewritten_on_disk_refuses_the_next_claim_through_the_served_binary() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     let dir = tempfile::tempdir()?;
     let (fake, ca_pem) = crate::binary::fake_with(crate::binary::accepting()).await?;
     let lines = format!(
@@ -1106,7 +1106,7 @@ pub fn start_held(module_file: &Path) -> Result<Held, TestError> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_served_platform_opens_the_claim_wire_only_once_its_listener_listens() -> TestResult {
-    let server = start()?;
+    let server = start_wire()?;
     let dir = tempfile::tempdir()?;
     let (fake, ca_pem) = crate::binary::fake_with(crate::binary::accepting()).await?;
     let lines = format!(
