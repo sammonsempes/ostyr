@@ -408,6 +408,28 @@ pub fn loop_route() -> CaddyRoute {
 }
 
 
+/// The second route, on every request: no `Upgrade` but `websocket` reaches the guards or an upstream, so no other protocol opens a tunnel.
+pub fn upgrade_route() -> CaddyRoute {
+    CaddyRoute {
+        matchers: Vec::new(),
+        handle: vec![Handle::Edit(HeadersHandler {
+            handler: HEADERS_HANDLER,
+            request: RequestHeaders {
+                set: BTreeMap::new(),
+                delete: Vec::new(),
+                replace: BTreeMap::from([(
+                    UPGRADE_HEADER.to_string(),
+                    vec![Replacement {
+                        search_regexp: UPGRADE_PATTERN,
+                        replace: UPGRADE_KEPT,
+                    }],
+                )]),
+            },
+        })],
+    }
+}
+
+
 /// The final route: whatever no route matched gets an explicit 404.
 pub fn not_found_route() -> CaddyRoute {
     CaddyRoute {
@@ -481,7 +503,7 @@ pub fn no_trust_install() -> PkiApp {
 }
 
 
-/// The server of one listen port: the loop route, then the routes with longer path keys first and ties in file order, then the 404.
+/// The server of one listen port: the loop route, the upgrade route, then the routes with longer path keys first and ties in file order, then the 404.
 pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowdsec: bool) -> Server {
     let hsts = tls.and_then(|value| value.hsts.as_deref());
     let secured = tls.is_some();
@@ -491,7 +513,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         .flat_map(|route| route_keys(route).into_iter().map(move |key| (*route, key)))
         .collect();
     entries.sort_by_key(|(_, key)| Reverse(key.len()));
-    let mut ordered: Vec<CaddyRoute> = vec![loop_route()];
+    let mut ordered: Vec<CaddyRoute> = vec![loop_route(), upgrade_route()];
     ordered.extend(exchange_for(routes, crowdsec));
     ordered.extend(entries.into_iter().map(|(route, key)| caddy_route(route, key, hsts, crowdsec)));
     ordered.push(not_found_route());

@@ -87,7 +87,7 @@ pub fn cap_listen_ports(placed: Vec<(usize, Route)>) -> (Vec<(usize, Route)>, Ve
 }
 
 
-/// The bytes each placed route adds through its server: the two fixed routes and the framing of a port not seen before, in order.
+/// The bytes each placed route adds through its server: the three fixed routes and the framing of a port not seen before, in order.
 pub fn server_extras(placed: &[(usize, Route)], (tls, crowdsec): (Option<&Tls>, bool)) -> Result<Vec<usize>, WafError> {
     let mut seen: BTreeSet<Option<u16>> = BTreeSet::new();
     placed

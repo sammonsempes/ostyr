@@ -6,7 +6,7 @@ use waf::render::render_text;
 use waf::validate::SHADOWED;
 
 
-const LOOP_ROUTES: usize = 1;
+const LEADING_ROUTES: usize = 2;
 
 
 const THIRD_BACKEND: usize = 2;
@@ -52,7 +52,7 @@ fn rendered_routes(routes: &[Value]) -> Result<(Vec<Value>, Vec<Refusal>), Box<d
         .and_then(Value::as_array)
         .ok_or("no routes")?
         .iter()
-        .skip(LOOP_ROUTES)
+        .skip(LEADING_ROUTES)
         .cloned()
         .collect();
     Ok((listed, rendered.refused))

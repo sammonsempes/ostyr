@@ -59,7 +59,7 @@ const INTERVAL: u64 = 10;
 const FOUR_ROUTES: usize = 4;
 
 
-const THREE_ROUTES: usize = 3;
+const FIVE_ROUTES: usize = 5;
 
 
 const TWO_SERVERS: usize = 2;
@@ -195,7 +195,7 @@ fn a_route_with_a_port_gets_its_own_server_between_the_fixed_routes() -> Result<
     let server = server_value(&rendered, "port9443")?;
     assert_eq!(server.pointer("/listen"), Some(&json!([":9443"])));
     let routes = route_list(&server)?;
-    assert_eq!(routes.len(), FOUR_ROUTES);
+    assert_eq!(routes.len(), FIVE_ROUTES);
     assert_eq!(
         routes.first().and_then(|route| route.pointer("/handle/0/status_code")),
         Some(&json!(LOOP_DETECTED))
@@ -205,15 +205,15 @@ fn a_route_with_a_port_gets_its_own_server_between_the_fixed_routes() -> Result<
         Some(&json!(NOT_FOUND))
     );
     assert_eq!(
-        routes.get(SECOND).and_then(|route| route.pointer("/match/0/host/0")),
+        routes.get(THIRD).and_then(|route| route.pointer("/match/0/host/0")),
         Some(&json!("b.test"))
     );
     assert_eq!(
-        routes.get(THIRD).and_then(|route| route.pointer("/match/0/host/0")),
+        routes.get(FOURTH).and_then(|route| route.pointer("/match/0/host/0")),
         Some(&json!("c.test"))
     );
     let main = server_value(&rendered, "main")?;
-    assert_eq!(route_list(&main)?.len(), THREE_ROUTES);
+    assert_eq!(route_list(&main)?.len(), FOUR_ROUTES);
     assert!(!main.to_string().contains("b.test"));
     Ok(())
 }

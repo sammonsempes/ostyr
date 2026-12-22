@@ -36,10 +36,13 @@ const MAIN_ROUTES: &str = "/apps/http/servers/main/routes";
 const PLAIN_UPSTREAMS: usize = 11;
 
 
-const PROTECTED_AT: usize = 2;
+const EXCHANGE_AT: usize = 2;
 
 
-const GUARDED_ROUTES: usize = 4;
+const PROTECTED_AT: usize = 3;
+
+
+const GUARDED_ROUTES: usize = 5;
 
 
 const GUARD_AT: usize = 3;
@@ -66,7 +69,7 @@ const THIRD_PORT: u16 = 9091;
 const AUTH_PORT: u16 = 9443;
 
 
-const ROUTES_WITH_FIXED: usize = 4;
+const ROUTES_WITH_FIXED: usize = 5;
 
 
 const NOT_A_HOST: u8 = 7;
@@ -196,7 +199,7 @@ fn a_protected_route_runs_guards_then_the_auth_call_then_the_upstream() -> Resul
         )
     );
     assert_eq!(
-        names.get(1),
+        names.get(EXCHANGE_AT),
         Some(&["crowdsec", "appsec", "map", "headers", "reverse_proxy"].map(str::to_owned).to_vec())
     );
     Ok(())
@@ -238,7 +241,13 @@ fn every_protected_route_and_exchange_route_holds_the_whole_spoof_guard_before_t
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let ca = ca_in(dir.path())?;
     let elsewhere = json!({"hosts": ["b.test"], "backends": ["10.0.0.1:9001"], "listen_port": SECOND_PORT, "forward_auth": true});
-    let routes = [protected("a.test"), elsewhere, open("o.test")];
+    let pinned = json!({
+        "hosts": ["c.test"],
+        "backends": ["10.0.0.3:9003"],
+        "forward_auth": true,
+        "upstream_tls": {"ca_file": ca, "server_name": "backend.test"}
+    });
+    let routes = [protected("a.test"), elsewhere, pinned, open("o.test")];
     let config = config_of(&json!({"crowdsec": {"enabled": true}, "forward_auth": section(&ca), "routes": routes}).to_string())?;
     let expected = json!({
         "handler": "headers",
@@ -253,7 +262,7 @@ fn every_protected_route_and_exchange_route_holds_the_whole_spoof_guard_before_t
             }
         }
     });
-    let guarded = routes_naming(&config, &["a.test", "b.test"]);
+    let guarded = routes_naming(&config, &["a.test", "b.test", "c.test"]);
     assert_eq!(guarded.len(), GUARDED_ROUTES);
     guarded.iter().for_each(|route| {
         let names = handler_names(route);
@@ -327,7 +336,7 @@ fn the_ipv6_form_is_a_quoted_bracketed_address_and_the_default_is_the_ipv4_form(
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let ca = ca_in(dir.path())?;
     let config = config_of(&file(&ca, &[protected("a.test")]))?;
-    let map = config.pointer("/apps/http/servers/main/routes/2/handle/0").ok_or("no map")?;
+    let map = config.pointer("/apps/http/servers/main/routes/3/handle/0").ok_or("no map")?;
     assert_eq!(
         map,
         &json!({
@@ -338,7 +347,7 @@ fn the_ipv6_form_is_a_quoted_bracketed_address_and_the_default_is_the_ipv4_form(
             "defaults": ["for={http.request.remote.host}"]
         })
     );
-    let upstream = config.pointer("/apps/http/servers/main/routes/2/handle/3").ok_or("no upstream")?;
+    let upstream = config.pointer("/apps/http/servers/main/routes/3/handle/3").ok_or("no upstream")?;
     assert_eq!(*at(upstream, "/headers/request/set/Forwarded"), json!(["for={http.request.remote.host}"]));
     Ok(())
 }
@@ -370,13 +379,13 @@ fn the_session_cookie_is_stripped_from_the_upstream_request_of_a_protected_route
 
 
 #[test]
-fn the_exchange_route_sits_right_after_the_loop_route_and_never_sends_the_client_path() -> Result<(), Box<dyn Error>> {
+fn the_exchange_route_sits_right_after_the_upgrade_route_and_never_sends_the_client_path() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let ca = ca_in(dir.path())?;
     let routes = [protected("B.test"), protected("a.test"), open("c.test")];
     let text = json!({"crowdsec": {"enabled": true}, "forward_auth": section(&ca), "routes": routes}).to_string();
     let config = config_of(&text)?;
-    let exchange = routes_of(&config)?.get(1).ok_or("no exchange route")?;
+    let exchange = routes_of(&config)?.get(EXCHANGE_AT).ok_or("no exchange route")?;
     assert_eq!(
         *at(exchange, "/match"),
         json!([{"host": ["a.test", "b.test"], "path": [SSO_EXCHANGE_PATH]}])
@@ -410,7 +419,7 @@ fn a_server_without_a_protected_route_gets_no_exchange_route_and_each_port_gets_
     assert!(main
         .iter()
         .all(|route| route.pointer("/match/0/path/0") != Some(&json!(SSO_EXCHANGE_PATH))));
-    let other = config.pointer("/apps/http/servers/port9090/routes/1").ok_or("no exchange on the port")?;
+    let other = config.pointer("/apps/http/servers/port9090/routes/2").ok_or("no exchange on the port")?;
     assert_eq!(*at(other, "/match"), json!([{"host": ["p.test"], "path": [SSO_EXCHANGE_PATH]}]));
     Ok(())
 }

@@ -61,6 +61,23 @@
               ]
             },
             {
+              "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "replace": {
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            {
               "match": [
                 {
                   "host": [
@@ -815,6 +832,23 @@
                 {
                   "handler": "static_response",
                   "status_code": 508
+                }
+              ]
+            },
+            {
+              "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "replace": {
+                      "Upgrade": [
+                        {
+                          "search_regexp": "(?i)^(?:[ \\t]*(websocket)[ \\t]*|.*)$",
+                          "replace": "$1"
+                        }
+                      ]
+                    }
+                  }
                 }
               ]
             },
