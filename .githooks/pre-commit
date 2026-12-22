@@ -226,7 +226,7 @@ step() {
 }
 
 lint() {
-  if [ -n "${CUSTOM_LINT:-}" ]; then "$CUSTOM_LINT" "$ROOT"; else low cargo run --offline -q -p custom_lint -- "$ROOT"; fi
+  if [ -n "${CUSTOM_LINT:-}" ]; then "$CUSTOM_LINT" "$ROOT"; else low cargo run --offline -q --release -p custom_lint -- "$ROOT"; fi
 }
 
 coverage_gate_tool() {
