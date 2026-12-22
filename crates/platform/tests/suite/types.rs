@@ -43,3 +43,8 @@ pub type Statements = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str,
 /// The session id and the reason token of each row close a store double received.
 #[cfg(unix)]
 pub type ClosedRows = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+
+/// The closing time of each try of a row close.
+#[cfg(unix)]
+pub type RowTries = std::sync::Arc<std::sync::Mutex<Vec<i64>>>;

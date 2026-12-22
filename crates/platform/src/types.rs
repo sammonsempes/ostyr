@@ -139,3 +139,13 @@ pub type ConfirmFn = for<'a> fn(
     String,
     std::time::Duration,
 ) -> Pin<Box<dyn Future<Output = Result<async_nats::Subscriber, crate::terminal_bridge::BridgeError>> + Send + 'a>>;
+
+
+/// One try of a register row close.
+#[cfg(unix)]
+pub type RowFuture<'run> = Pin<Box<dyn Future<Output = Result<(), crate::terminal_bridge::BridgeError>> + Send + 'run>>;
+
+
+/// Starts one more try of a row close; a trait object, so production and tests share one set of coverage regions.
+#[cfg(unix)]
+pub type RowAttempt<'run> = dyn FnMut() -> RowFuture<'run> + Send + 'run;

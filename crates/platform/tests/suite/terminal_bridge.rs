@@ -1,21 +1,25 @@
-use crate::claim_wire::{inject, inject_burst, inject_raw, lock, start_wire, Server, Wire};
+use crate::claim_wire::{drop_connections, inject, inject_burst, inject_raw, lock, refuse_connections, start_wire, Server, Wire};
 use crate::commands::Site;
 use crate::shell_open::{point_nats_at, production_path_of, shell_site, ANSWERED_PROBE_MS, SILENT_PROBE_MS};
-use crate::types::{ClosedRows, TestError, TestResult};
+use crate::types::{ClosedRows, RowTries, TestError, TestResult};
 use agent_command::shell_claim::new_shell_secret;
-use agent_command::shell_frame::{open_channel, seal, Channel, Outgoing, Role};
+use agent_command::shell_frame::{open, open_channel, seal, Channel, Message, Outgoing, Role};
 use agent_command::types::FillFn;
-use async_nats::{Client, ConnectOptions};
+use async_nats::connection::State;
+use async_nats::{Client, ConnectOptions, Event, Subscriber};
 use command_issue::issue::IssueAction;
 use futures_util::{FutureExt, StreamExt};
 use platform::commands_nats::NatsSettings;
 use platform::shell_open::{ShellOpenRuntime, ShellPath};
 use platform::terminal_bridge::{
-    apply, bridge_ends, bridge_request_of, confirm_subscription, connect_terminal, deliver, demoted, elapsed_seconds, publish_all, row_close,
-    run_session, session_clock, settle_bridge, spawn_session, subject_of, subscribe_confirmed, BridgeError, BridgeGuard, BridgeRequest, SessionEnds,
-    Wiring, ABANDON_SECONDS, ITEMS_CAPACITY, MAX_SESSION_STEPS, SUBJECT_IN, SUBJECT_OUT,
+    apply, bridge_ends, bridge_request_of, confirm_subscription, connect_terminal, deliver, demoted, elapsed_seconds, final_reason, flush_end,
+    next_loss, note_loss, publish_all, row_close, run_session, session_clock, settle_bridge, spawn_session, subject_of, subscribe_confirmed,
+    BridgeError, BridgeGuard, BridgeRequest, NatsLoss, SessionEnds, Wiring, ABANDON_SECONDS, ITEMS_BYTES, ITEMS_CAPACITY, MAX_SESSION_STEPS,
+    SUBJECT_IN, SUBJECT_OUT,
 };
-use platform::terminal_caps::{join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, STATE_CLOSING, STATE_JOINED};
+use platform::terminal_caps::{
+    join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, QueuedItem, STATE_CLOSING, STATE_JOINED,
+};
 use remote_shell::claim_model::SecretStore;
 use remote_shell::error::StoreError;
 use remote_shell::frames_model::{AgentItem, Closed, Identity, Step};
@@ -29,9 +33,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::{watch, Semaphore};
+use tokio::task::unconstrained;
 use tokio::time::{timeout, Instant};
 use tracing::Dispatch;
+use zeroize::Zeroizing;
 
 
 const TENANT: &str = "acme";
@@ -62,13 +69,59 @@ const SEVEN: u64 = 7;
 const FIXED_WALL: u64 = 4_000_000_000;
 
 
-const PRODUCTION_CAPACITY: usize = 8;
+const PRODUCTION_SUBSCRIPTION: usize = 512;
 
 
-const BURST: usize = 100;
+const PRODUCTION_CLIENT: usize = 256;
+
+
+const PRODUCTION_ITEMS: usize = 2_048;
+
+
+const PRODUCTION_BYTES: usize = 8_388_608;
+
+
+/// `LARGE_ITEMS` items of `LARGE_BYTES` fill the bytes of one session exactly.
+const LARGE_ITEMS: usize = 128;
+
+
+const LARGE_BYTES: usize = 65_536;
+
+
+/// What a chatty login profile printed before any browser joined (lab `R04T8BW`).
+const CHATTY_FRAMES: usize = 88;
+
+
+const CHATTY_BYTES: usize = 19_781;
+
+
+const BURST: usize = 600;
 
 
 const MARKER_SUBJECT: &str = "marker";
+
+
+const AN_HOUR: Duration = Duration::from_secs(3_600);
+
+
+/// What an ended session leaves on a dead link, in this order: its tick, its end, the end of its subscription, its flush.
+const TICK_END_UNSUBSCRIBE_FLUSH: usize = 4;
+
+
+const BUSY_ANSWERS: usize = 3;
+
+
+/// Agent ticks queued ahead of the agent's end: far under the cooperative budget, so a ready frame never yields to a timer by itself.
+const QUEUED_TICKS: usize = 8;
+
+
+const ROW_TRIES: u32 = 40;
+
+
+const ROW_PAUSE: Duration = Duration::from_millis(250);
+
+
+const ROW_LIMIT: Duration = Duration::from_secs(20);
 
 
 const PRODUCTION_POLL: Duration = Duration::from_secs(1);
@@ -131,19 +184,24 @@ pub fn plain_subscribe<'a>(
 }
 
 
-async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult {
-    let mut reached = false;
+async fn reached(condition: impl Fn() -> bool) -> TestResult {
+    let mut met = false;
     for _poll in 0..POLLS {
-        reached = reached || condition(&lock(&server.hub));
-        if !reached {
+        met = met || condition();
+        if !met {
             tokio::time::sleep(POLL).await;
         }
     }
-    if reached {
+    if met {
         Ok(())
     } else {
-        Err("the wire condition was not reached".into())
+        Err("the condition was not reached".into())
     }
+}
+
+
+async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult {
+    reached(|| condition(&lock(&server.hub))).await
 }
 
 
@@ -154,6 +212,7 @@ struct Rig {
     clock: Arc<AtomicU64>,
     closed_rows: ClosedRows,
     client: Client,
+    losses: watch::Sender<Option<NatsLoss>>,
 }
 
 
@@ -208,6 +267,7 @@ async fn new_rig() -> Result<Rig, TestError> {
         clock: Arc::new(AtomicU64::new(START)),
         closed_rows: Arc::new(Mutex::new(Vec::new())),
         client,
+        losses: watch::channel(None).0,
     })
 }
 
@@ -231,10 +291,13 @@ async fn ends_of(rig: &Rig, rows: usize, max_steps: u64) -> Result<SessionEnds, 
             secrets: Arc::clone(&rig.secrets),
             clock: Arc::new(move || ticking.load(Ordering::SeqCst)),
             items,
+            room: Arc::new(Semaphore::new(ITEMS_BYTES)),
+            publish_limit: HANG_GUARD,
             store: store_of(&rig.closed_rows, rows),
             state: Arc::clone(&reservation.state),
         },
         subscription,
+        loss: rig.losses.subscribe(),
         poll: POLL,
         max_steps,
         reservation,
@@ -383,16 +446,16 @@ async fn the_step_cap_ends_the_session_and_still_closes_the_row() -> TestResult 
 async fn a_live_bridge_with_no_browser_ticks_delivers_agent_data_and_never_closes_a_joined_row() -> TestResult {
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
-    let mut items: Receiver<AgentItem> = join(&rig.table, TENANT, SESSION)?;
+    let mut items: Receiver<QueuedItem> = join(&rig.table, TENANT, SESSION)?;
     let handle = live(&rig, ends).await?;
     let mut agent = agent_channel()?;
     let mut message = vec![1];
     message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Data(b"hello"))?);
     inject(&rig.server, &out_subject(), None, &message)?;
     let attached = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
-    assert!(matches!(attached, AgentItem::Attached));
-    let item = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
-    assert!(matches!(&item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
+    assert!(matches!(attached.item, AgentItem::Attached));
+    let queued = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
+    assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     rig.clock
@@ -664,7 +727,8 @@ fn settings_for(port: u16) -> NatsSettings {
 #[tokio::test]
 async fn the_connection_has_its_own_deadline_and_names_each_refusal() -> TestResult {
     let server = start_wire()?;
-    let client = connect_terminal(&settings_for(server.port)).await?;
+    let (client, loss) = connect_terminal(&settings_for(server.port)).await?;
+    assert_eq!(*loss.borrow(), None);
     drop(client);
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = silent.local_addr()?.port();
@@ -743,6 +807,16 @@ async fn production_path(port: u16, publish_ms: u64) -> Result<(Site, Arc<ShellP
 }
 
 
+/// What `bridge_ends` builds for `main`, over a double that answers the probe.
+async fn production_ends() -> Result<(Server, Arc<ShellPath>, SessionEnds), TestError> {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    let ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
+    Ok((server, path, ends))
+}
+
+
 fn fixed_wall() -> u64 {
     FIXED_WALL
 }
@@ -760,6 +834,9 @@ async fn the_production_ends_carry_the_responders_secrets_and_the_production_lim
     let _items = join(&path.runtime.terminal, TENANT, SESSION)?;
     assert_eq!(ends.wiring.state.load(Ordering::SeqCst), STATE_JOINED);
     assert!(Arc::ptr_eq(&ends.wiring.secrets, &path.runtime.claims.secrets));
+    assert_eq!(ends.wiring.items.max_capacity(), PRODUCTION_ITEMS);
+    assert_eq!(ends.wiring.room.available_permits(), PRODUCTION_BYTES);
+    assert_eq!(ends.wiring.publish_limit, Duration::from_millis(ANSWERED_PROBE_MS));
     assert_eq!(ends.poll, PRODUCTION_POLL);
     assert_eq!(ends.max_steps, PRODUCTION_STEPS);
     assert_eq!(live_count(&path.runtime.terminal), 1);
@@ -775,20 +852,119 @@ async fn the_production_ends_carry_the_responders_secrets_and_the_production_lim
 
 
 #[tokio::test]
-async fn the_production_subscription_keeps_eight_messages_of_a_burst_and_drops_the_rest() -> TestResult {
-    let server = start_wire()?;
-    lock(&server.hub).echo = true;
-    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
-    let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
-    let client = ends.wiring.client.clone();
-    let mut marker = confirm_subscription(&client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+async fn the_production_subscription_keeps_its_capacity_of_a_burst() -> TestResult {
+    let (server, _path, ends) = production_ends().await?;
+    let SessionEnds {
+        mut subscription, wiring, ..
+    } = ends;
+    let mut marker = confirm_subscription(&wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
     assert_eq!(inject_burst(&server, &out_subject(), "reply", EARLY_FRAME, BURST)?, 1);
     inject(&server, MARKER_SUBJECT, None, &[])?;
     timeout(HANG_GUARD, marker.next()).await?.ok_or("no marker")?;
     let kept = (0..BURST)
-        .filter(|_index| matches!(ends.subscription.next().now_or_never(), Some(Some(_message))))
+        .filter(|_index| matches!(unconstrained(subscription.next()).now_or_never(), Some(Some(_message))))
         .count();
-    assert_eq!(kept, PRODUCTION_CAPACITY);
+    assert_eq!(kept, PRODUCTION_SUBSCRIPTION);
+    Ok(())
+}
+
+
+fn data(length: usize) -> AgentItem {
+    AgentItem::Data(Zeroizing::new(vec![FILL_BYTE; length]))
+}
+
+
+fn data_items(count: usize, length: usize) -> Vec<AgentItem> {
+    (0..count).map(|_| data(length)).collect()
+}
+
+
+fn waiting_items(items: &Sender<QueuedItem>) -> usize {
+    items.max_capacity() - items.capacity()
+}
+
+
+#[tokio::test]
+async fn the_item_queue_is_bounded_in_frames_and_in_bytes() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, path, ends) = production_ends().await?;
+    let (_frames_server, _frames_path, frames) = production_ends().await?;
+    assert!(deliver(&frames.wiring, data_items(PRODUCTION_ITEMS, 1)));
+    assert!(!deliver(&frames.wiring, vec![data(1)]));
+    let after_frames = crate::commands_site::logged(&buffer);
+    assert!(after_frames.contains("queue_full") && !after_frames.contains("queue_bytes"));
+    assert_eq!(frames.wiring.room.available_permits(), PRODUCTION_BYTES - PRODUCTION_ITEMS);
+
+    let mut receiver = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let wiring = &ends.wiring;
+    assert!(deliver(wiring, data_items(LARGE_ITEMS, LARGE_BYTES)));
+    assert_eq!(waiting_items(&wiring.items), LARGE_ITEMS);
+    assert!(!deliver(wiring, vec![data(1), AgentItem::Tick]));
+    assert_eq!(waiting_items(&wiring.items), LARGE_ITEMS);
+    assert!(crate::commands_site::logged(&buffer).contains("queue_bytes"));
+    assert!(deliver(wiring, vec![AgentItem::Tick]));
+    let taken = receiver.recv().await.ok_or("no item")?;
+    assert!(!deliver(wiring, vec![data(1)]));
+    drop(taken);
+    assert!(deliver(wiring, vec![data(LARGE_BYTES)]));
+    assert!(!deliver(wiring, vec![data(1)]));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_chatty_unjoined_shell_is_still_joinable() -> TestResult {
+    let (server, path, mut ends) = production_ends().await?;
+    ends.wiring.clock = Arc::new(fixed_wall);
+    let secrets = Arc::clone(&path.runtime.claims.secrets);
+    reserve_secret(&secrets, TENANT, SESSION, FIXED_WALL)?;
+    keep_secret(&secrets, TENANT, SESSION, new_shell_secret(FILL)?, FIXED_WALL);
+    let queue = ends.wiring.items.clone();
+    let _guard = spawn_session(ends);
+    inject(&server, &out_subject(), None, &[0])?;
+    let mut agent = agent_channel()?;
+    let sizes: Vec<usize> = (0..CHATTY_FRAMES)
+        .map(|index| CHATTY_BYTES / CHATTY_FRAMES + usize::from(index < CHATTY_BYTES % CHATTY_FRAMES))
+        .collect();
+    assert_eq!(sizes.iter().sum::<usize>(), CHATTY_BYTES);
+    let chunks: Vec<Vec<u8>> = (u8::MIN..).zip(&sizes).map(|(index, size)| vec![index; *size]).collect();
+    for chunk in &chunks {
+        let mut message = vec![1];
+        message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Data(chunk))?);
+        inject(&server, &out_subject(), None, &message)?;
+    }
+    reached(|| waiting_items(&queue) == CHATTY_FRAMES + 1).await?;
+    let mut items = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let first = items.recv().await.ok_or("no attach")?;
+    assert!(matches!(first.item, AgentItem::Attached));
+    for chunk in &chunks {
+        let queued = items.recv().await.ok_or("no data")?;
+        assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == chunk.as_slice()));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_publish_that_cannot_leave_is_cut() -> TestResult {
+    let (server, _path, mut ends) = production_ends().await?;
+    refuse_connections(&server);
+    let client = ends.wiring.client.clone();
+    reached(|| client.connection_state() == State::Disconnected).await?;
+    ends.wiring.publish_limit = Duration::from_millis(PROBE_MS);
+    let wiring = &ends.wiring;
+    assert!(timeout(HANG_GUARD, publish_all(wiring, vec![vec![1]; PRODUCTION_CLIENT])).await?);
+    assert!(!timeout(HANG_GUARD, publish_all(wiring, vec![vec![1]])).await?);
+    let step = Step {
+        publish: vec![vec![1]],
+        closed: Some(Closed {
+            reason: CloseReason::AgentExit,
+            end: None,
+        }),
+        ..Step::default()
+    };
+    let closed = timeout(HANG_GUARD, apply(wiring, step)).await?;
+    assert_eq!(closed.map(|ended| ended.reason), Some(CloseReason::ChannelDead));
     Ok(())
 }
 
@@ -846,5 +1022,503 @@ async fn a_refused_item_is_logged_and_an_earlier_success_never_hides_a_later_fai
     assert!(!crate::commands_site::logged(&buffer).contains("terminal_items_refused"));
     assert!(!deliver(wiring, vec![AgentItem::Tick, AgentItem::Tick]));
     assert!(crate::commands_site::logged(&buffer).contains("terminal_items_refused"));
+    Ok(())
+}
+
+
+/// The production ends with the agent's secret kept and a clock that never moves.
+async fn ready_ends() -> Result<(Server, Arc<ShellPath>, SessionEnds), TestError> {
+    let (server, path, mut ends) = production_ends().await?;
+    ends.wiring.clock = Arc::new(fixed_wall);
+    let secrets = &path.runtime.claims.secrets;
+    reserve_secret(secrets, TENANT, SESSION, FIXED_WALL)?;
+    keep_secret(secrets, TENANT, SESSION, new_shell_secret(FILL)?, FIXED_WALL);
+    Ok((server, path, ends))
+}
+
+
+/// The attach and the agent's sealed end, waiting in the bridge's own subscription; the marker is kept so nothing else is queued on the client.
+async fn agent_already_ended(server: &Server, ends: &SessionEnds) -> Result<Subscriber, TestError> {
+    let mut agent = agent_channel()?;
+    let mut end = vec![1];
+    end.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
+    let mut marker = confirm_subscription(&ends.wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+    inject(server, &out_subject(), None, &[0])?;
+    inject(server, &out_subject(), None, &end)?;
+    inject(server, MARKER_SUBJECT, None, &[])?;
+    timeout(HANG_GUARD, marker.next()).await?.ok_or("no marker")?;
+    Ok(marker)
+}
+
+
+/// A dead link that nothing reports: the connection and every later one end at once, and the injected receiver stays silent.
+async fn silently_cut(server: &Server, ends: &mut SessionEnds) -> Result<watch::Sender<Option<NatsLoss>>, TestError> {
+    refuse_connections(server);
+    let client = ends.wiring.client.clone();
+    reached(|| client.connection_state() == State::Disconnected).await?;
+    let (losses, loss) = watch::channel(None);
+    ends.loss = loss;
+    Ok(losses)
+}
+
+
+/// What the platform sent on `shell.in`, opened by the agent: a tick, or its end.
+fn platform_words(server: &Server) -> Result<Vec<&'static str>, TestError> {
+    let subject = in_subject();
+    let mut agent = agent_channel()?;
+    let sent: Vec<Vec<u8>> = lock(&server.hub)
+        .published
+        .iter()
+        .filter(|(seen, _body)| *seen == subject)
+        .map(|(_seen, body)| body.clone())
+        .collect();
+    sent.iter()
+        .map(|body| {
+            let (_kind, frame) = body.split_first().ok_or("an empty message")?;
+            Ok(match open(&mut agent.receive, frame)? {
+                Message::Tick => "tick",
+                Message::End { .. } => "end",
+                _other => "other",
+            })
+        })
+        .collect()
+}
+
+
+/// Records the `closed_at` of each try and answers by the number of the tries before it.
+fn counting_store(tries: &RowTries, answer: fn(usize) -> Result<Vec<remote_shell::types::Row>, StoreError>) -> SharedStore {
+    let recorder = Arc::clone(tries);
+    Arc::new(move |_scope, statement: Statement| -> StoreFuture {
+        let mut held = recorder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = held.len();
+        held.extend(statement.params.iter().filter_map(|param| match param {
+            Param::Int(closed_at) => Some(*closed_at),
+            _other => None,
+        }));
+        Box::pin(async move { answer(before) })
+    })
+}
+
+
+fn busy() -> StoreError {
+    StoreError::Lease(alerts::error::StoreError::Busy)
+}
+
+
+fn tries_of(tries: &RowTries) -> Vec<i64> {
+    tries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+
+/// Runs a session whose connection was lost before its first step, so that only its row close is left: no socket is waited for on the paused clock.
+async fn only_the_row_close(mut ends: SessionEnds) -> Result<Duration, TestError> {
+    let (losses, loss) = watch::channel(Some(NatsLoss::Disconnected));
+    ends.loss = loss;
+    tokio::time::pause();
+    let begun = Instant::now();
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ChannelDead);
+    let spent = begun.elapsed();
+    tokio::time::resume();
+    drop(losses);
+    Ok(spent)
+}
+
+
+/// On the paused clock each pause may round up by a millisecond: less than one more pause in all.
+fn took(spent: Duration, expected: Duration) -> bool {
+    spent >= expected && spent < expected + ROW_PAUSE
+}
+
+
+#[tokio::test]
+async fn the_last_platform_end_reaches_the_server() -> TestResult {
+    let (server, _path, mut ends) = ready_ends().await?;
+    let rows = ClosedRows::default();
+    ends.wiring.store = store_of(&rows, 1);
+    drop(agent_already_ended(&server, &ends).await?);
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::AgentExit);
+    let subject = in_subject();
+    until(&server, |wire| {
+        wire.published.iter().filter(|(seen, _body)| *seen == subject).count() == SECOND
+    })
+    .await?;
+    assert_eq!(platform_words(&server)?, ["tick", "end"]);
+    assert_eq!(*rows.lock().map_err(|_| "poisoned")?, [(SESSION.to_owned(), "agent_exit".to_owned())]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_flush_that_never_returns_is_cut_and_is_never_agent_exit() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (server, _path, mut ends) = ready_ends().await?;
+    let rows = ClosedRows::default();
+    ends.wiring.store = store_of(&rows, 1);
+    let _marker = agent_already_ended(&server, &ends).await?;
+    let _losses = silently_cut(&server, &mut ends).await?;
+    ends.wiring.publish_limit = Duration::from_millis(PROBE_MS);
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ChannelDead);
+    assert_eq!(*rows.lock().map_err(|_| "poisoned")?, [(SESSION.to_owned(), "channel_dead".to_owned())]);
+    assert!(crate::commands_site::logged(&buffer).contains("terminal_flush_failed"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_joined_client_learns_the_end_only_once_the_reason_is_final() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (server, path, mut ends) = ready_ends().await?;
+    let rows = ClosedRows::default();
+    ends.wiring.store = store_of(&rows, 1);
+    let mut items = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let _marker = agent_already_ended(&server, &ends).await?;
+    let _losses = silently_cut(&server, &mut ends).await?;
+    ends.wiring.publish_limit = Duration::from_millis(PROBE_MS);
+    let handle = tokio::spawn(run_session(ends));
+    assert!(matches!(
+        timeout(HANG_GUARD, items.recv()).await?.map(|queued| queued.item),
+        Some(AgentItem::Attached)
+    ));
+    assert!(matches!(
+        timeout(HANG_GUARD, items.recv()).await?.map(|queued| queued.item),
+        Some(AgentItem::Ended { .. })
+    ));
+    assert!(timeout(HANG_GUARD, items.recv()).await?.is_none());
+    assert!(crate::commands_site::logged(&buffer).contains("terminal_flush_failed"));
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    assert!(rows.lock().map_err(|_| "poisoned")?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_subscription_ends_before_the_flush() -> TestResult {
+    let (server, _path, mut ends) = ready_ends().await?;
+    let _marker = agent_already_ended(&server, &ends).await?;
+    let _losses = silently_cut(&server, &mut ends).await?;
+    ends.wiring.publish_limit = HANG_GUARD;
+    let (client, state) = (ends.wiring.client.clone(), Arc::clone(&ends.wiring.state));
+    let handle = tokio::spawn(run_session(ends));
+    reached(|| state.load(Ordering::SeqCst) == STATE_CLOSING).await?;
+    let free = (0..PRODUCTION_CLIENT)
+        .filter(|_index| matches!(unconstrained(client.publish("free", bytes::Bytes::new())).now_or_never(), Some(Ok(()))))
+        .count();
+    assert_eq!(free, PRODUCTION_CLIENT - TICK_END_UNSUBSCRIBE_FLUSH);
+    handle.abort();
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_connection_lost_during_the_flush_or_before_it_is_never_agent_exit() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, ends) = ready_ends().await?;
+    let (losses, loss) = watch::channel(None);
+    assert!(flush_end(&ends.wiring, &loss).await.is_ok());
+    assert_eq!(final_reason(&ends.wiring, &loss, CloseReason::AgentExit).await, CloseReason::AgentExit);
+    assert_eq!(
+        final_reason(&ends.wiring, &loss, CloseReason::ChannelDead).await,
+        CloseReason::ChannelDead
+    );
+    let (flushed, _before) = timeout(HANG_GUARD, async {
+        tokio::join!(biased; flush_end(&ends.wiring, &loss), async { losses.send_replace(Some(NatsLoss::Disconnected)) })
+    })
+    .await?;
+    assert!(matches!(flushed, Err(BridgeError::Lost)));
+    assert!(!crate::commands_site::logged(&buffer).contains("terminal_flush_failed"));
+    assert_eq!(final_reason(&ends.wiring, &loss, CloseReason::AgentExit).await, CloseReason::ChannelDead);
+    assert!(crate::commands_site::logged(&buffer).contains("terminal_flush_failed"));
+    Ok(())
+}
+
+
+/// A production session whose connection really drops, its timers an hour away: the reason, and the log.
+async fn dropped_session(attached: bool) -> Result<(CloseReason, String), TestError> {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (server, _path, mut ends) = ready_ends().await?;
+    ends.wiring.store = store_of(&ClosedRows::default(), 1);
+    ends.poll = AN_HOUR;
+    let handle = tokio::spawn(run_session(ends));
+    if attached {
+        inject(&server, &out_subject(), None, &[0])?;
+        let subject = in_subject();
+        until(&server, |wire| wire.published.iter().any(|(seen, _body)| *seen == subject)).await?;
+    }
+    drop_connections(&server);
+    let reason = finished(handle).await?;
+    Ok((reason, crate::commands_site::logged(&buffer)))
+}
+
+
+#[tokio::test]
+async fn a_dropped_connection_ends_the_session_at_once() -> TestResult {
+    for attached in [false, true] {
+        let (reason, log) = dropped_session(attached).await?;
+        assert_eq!(reason, CloseReason::ChannelDead);
+        assert_eq!(log.matches("nats_disconnected").count(), 1);
+        assert!(!log.contains("terminal_flush_failed"));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_disconnect_publishes_nothing_and_a_slow_consumer_sends_the_platform_end_then_closes() -> TestResult {
+    for (loss, words) in [
+        (NatsLoss::Disconnected, ["tick"].as_slice()),
+        (NatsLoss::SlowConsumer, ["tick", "end"].as_slice()),
+    ] {
+        let (_guard, buffer) = crate::commands_site::capture();
+        let (server, _path, mut ends) = ready_ends().await?;
+        ends.wiring.store = store_of(&ClosedRows::default(), 1);
+        ends.poll = AN_HOUR;
+        let (losses, injected) = watch::channel(None);
+        ends.loss = injected;
+        let handle = tokio::spawn(run_session(ends));
+        inject(&server, &out_subject(), None, &[0])?;
+        let subject = in_subject();
+        until(&server, |wire| wire.published.iter().any(|(seen, _body)| *seen == subject)).await?;
+        losses.send_replace(Some(loss));
+        assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+        until(&server, |wire| wire.closed == 1).await?;
+        assert_eq!(platform_words(&server)?, words);
+        assert_eq!(crate::commands_site::logged(&buffer).matches(&loss.to_string()).count(), 1);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_burst_the_production_subscription_drops_ends_the_session_as_a_slow_consumer() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (server, _path, mut ends) = ready_ends().await?;
+    ends.wiring.store = store_of(&ClosedRows::default(), 1);
+    inject_burst(&server, &out_subject(), "reply", EARLY_FRAME, BURST)?;
+    assert_eq!(timeout(HANG_GUARD, next_loss(&mut ends.loss)).await?, NatsLoss::SlowConsumer);
+    assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ChannelDead);
+    assert_eq!(crate::commands_site::logged(&buffer).matches("slow_consumer").count(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_first_loss_wins() -> TestResult {
+    for (events, first) in [
+        ([Event::Disconnected, Event::SlowConsumer(1)], NatsLoss::Disconnected),
+        ([Event::SlowConsumer(1), Event::Disconnected], NatsLoss::SlowConsumer),
+    ] {
+        let (losses, mut loss) = watch::channel(None);
+        note_loss(&losses, &Event::Connected);
+        assert!(!loss.has_changed()? && loss.borrow().is_none());
+        events.iter().for_each(|event| note_loss(&losses, event));
+        assert!(loss.has_changed()?);
+        assert_eq!(next_loss(&mut loss).await, first);
+        note_loss(&losses, &Event::Disconnected);
+        assert!(!loss.has_changed()?);
+        assert_eq!(next_loss(&mut loss).await, first);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_connection_that_can_report_nothing_more_counts_as_disconnected() -> TestResult {
+    let (losses, mut loss) = watch::channel(None);
+    drop(losses);
+    assert_eq!(timeout(HANG_GUARD, next_loss(&mut loss)).await?, NatsLoss::Disconnected);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_join_after_the_end_is_refused_while_the_row_close_retries() -> TestResult {
+    let (server, path, mut ends) = ready_ends().await?;
+    let (losses, loss) = watch::channel(Some(NatsLoss::Disconnected));
+    ends.loss = loss;
+    let (asked, gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let (seen, held) = (Arc::clone(&asked), Arc::clone(&gate));
+    ends.wiring.store = Arc::new(move |_scope, _statement| -> StoreFuture {
+        seen.add_permits(1);
+        let opened = Arc::clone(&held);
+        Box::pin(async move {
+            let _opened = opened.acquire_owned().await.map_err(|_closed| busy())?;
+            Ok(vec![Vec::new()])
+        })
+    });
+    let handle = tokio::spawn(run_session(ends));
+    let _asked = timeout(HANG_GUARD, asked.acquire()).await??;
+    assert_eq!(
+        join(&path.runtime.terminal, TENANT, SESSION).err().map(|refusal| refusal.to_string()),
+        Some("bridge_closing".to_owned())
+    );
+    until(&server, |wire| wire.closed == 1).await?;
+    assert_eq!(live_count(&path.runtime.terminal), 1);
+    gate.add_permits(1);
+    assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
+    assert_eq!(live_count(&path.runtime.terminal), 0);
+    drop(losses);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_row_close_waits_for_a_busy_pool() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let tries = RowTries::default();
+    ends.wiring.store = counting_store(&tries, |before| if before < BUSY_ANSWERS { Err(busy()) } else { Ok(vec![Vec::new()]) });
+    let ticking = Arc::new(AtomicU64::new(START));
+    let read = Arc::clone(&ticking);
+    ends.wiring.clock = Arc::new(move || read.fetch_add(1, Ordering::SeqCst));
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE * u32::try_from(BUSY_ANSWERS)?));
+    let closed_at = tries_of(&tries);
+    assert_eq!(closed_at.len(), BUSY_ANSWERS + 1);
+    let at_the_close = i64::try_from(ticking.load(Ordering::SeqCst) - 1)?;
+    assert!(at_the_close > i64::try_from(START)?);
+    assert!(
+        closed_at.iter().all(|at| *at == at_the_close),
+        "closed_at: {closed_at:?}, clock at the close: {at_the_close}"
+    );
+    assert!(!crate::commands_site::logged(&buffer).contains("terminal_row"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_row_already_closed_is_never_tried_again() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let tries = RowTries::default();
+    ends.wiring.store = counting_store(&tries, |_before| Ok(Vec::new()));
+    assert!(took(only_the_row_close(ends).await?, Duration::ZERO));
+    assert_eq!(tries_of(&tries).len(), 1);
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("already_closed") && !log.contains("terminal_row_left_open"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn forty_refusals_leave_the_row_open_with_one_error_line() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let tries = RowTries::default();
+    ends.wiring.store = counting_store(&tries, |_before| Err(busy()));
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE * (ROW_TRIES - 1)));
+    assert_eq!(tries_of(&tries).len(), usize::try_from(ROW_TRIES)?);
+    let log = crate::commands_site::logged(&buffer);
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains("terminal_row")).collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines.iter().all(|line| line.contains("ERROR") && line.contains(SESSION)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_row_close_waits_while_every_connection_of_the_module_is_held() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, path, ends) = ready_ends().await?;
+    let every = u32::try_from(path.permits.available_permits())?;
+    let _held = Arc::clone(&path.permits).try_acquire_many_owned(every)?;
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE * (ROW_TRIES - 1)));
+    assert!(crate::commands_site::logged(&buffer).contains("terminal_row_left_open"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_row_close_that_never_answers_is_cut_at_its_one_limit() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, path, mut ends) = ready_ends().await?;
+    ends.wiring.store = Arc::new(|_scope, _statement| -> StoreFuture { Box::pin(pending()) });
+    assert!(took(only_the_row_close(ends).await?, ROW_LIMIT));
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("terminal_row_left_open") && log.contains("ran out of time"));
+    assert_eq!(live_count(&path.runtime.terminal), 0);
+    Ok(())
+}
+
+
+/// A live session polled by hand, so nothing is read between the queueing of frames and the moment a timer is due.
+struct HeldSession {
+    server: Server,
+    agent: Channel,
+    marker: Subscriber,
+    now: Arc<AtomicU64>,
+    session: Pin<Box<dyn Future<Output = CloseReason>>>,
+}
+
+
+async fn published_while_driven(held: &mut HeldSession, count: usize) -> TestResult {
+    let subject = in_subject();
+    tokio::select! {
+        biased;
+        reason = held.session.as_mut() => Err(format!("the session ended early: {reason:?}").into()),
+        seen = until(&held.server, |wire| wire.published.iter().filter(|(on, _body)| *on == subject).count() >= count) => seen,
+    }
+}
+
+
+async fn held_live_session() -> Result<HeldSession, TestError> {
+    let (server, _path, mut ends) = ready_ends().await?;
+    ends.wiring.store = store_of(&ClosedRows::default(), 1);
+    let now = Arc::new(AtomicU64::new(FIXED_WALL));
+    let read = Arc::clone(&now);
+    ends.wiring.clock = Arc::new(move || read.load(Ordering::SeqCst));
+    let marker = confirm_subscription(&ends.wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+    let mut held = HeldSession {
+        server,
+        agent: agent_channel()?,
+        marker,
+        now,
+        session: Box::pin(run_session(ends)),
+    };
+    inject(&held.server, &out_subject(), None, &[0])?;
+    published_while_driven(&mut held, 1).await?;
+    Ok(held)
+}
+
+
+/// Agent ticks then the agent's end, all waiting in the bridge's subscription while the session is not polled.
+async fn queue_frames(held: &mut HeldSession) -> TestResult {
+    let parts = (0..QUEUED_TICKS).map(|_| Outgoing::Tick).chain([Outgoing::End { reason: 0 }]);
+    for part in parts {
+        let mut message = vec![1];
+        message.extend_from_slice(&seal(&mut held.agent.send, &part)?);
+        inject(&held.server, &out_subject(), None, &message)?;
+    }
+    inject(&held.server, MARKER_SUBJECT, None, &[])?;
+    timeout(HANG_GUARD, held.marker.next()).await?.ok_or("no marker")?;
+    Ok(())
+}
+
+
+/// Moves the session clock to `seconds` after the start and makes the next tick of the session due.
+async fn tick_due_at(held: &HeldSession, seconds: u64) {
+    held.now.store(FIXED_WALL + seconds, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(PRODUCTION_POLL).await;
+    tokio::time::resume();
+}
+
+
+#[tokio::test]
+async fn a_queued_frame_never_beats_the_due_abandon_timer() -> TestResult {
+    let mut held = held_live_session().await?;
+    queue_frames(&mut held).await?;
+    tick_due_at(&held, ABANDON_SECONDS).await;
+    assert_eq!(timeout(HANG_GUARD, held.session.as_mut()).await?, CloseReason::Abandoned);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_queued_frame_never_beats_the_due_end_wait() -> TestResult {
+    let mut held = held_live_session().await?;
+    tick_due_at(&held, ABANDON_SECONDS).await;
+    published_while_driven(&mut held, SECOND).await?;
+    queue_frames(&mut held).await?;
+    tick_due_at(&held, ABANDON_SECONDS + remote_shell::frames_model::END_WAIT_SECONDS).await;
+    assert_eq!(timeout(HANG_GUARD, held.session.as_mut()).await?, CloseReason::UnauthenticatedEnd);
     Ok(())
 }
