@@ -1,9 +1,8 @@
 use crate::types::TestResult;
 use platform::terminal_caps::{
-    held, join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, JoinRefusal, LiveKey, Reservation, MAX_SESSIONS_PER_SUBJECT,
-    MAX_SESSIONS_PER_TENANT, MAX_SHELL_SESSIONS, STATE_CLOSING, STATE_JOINED, STATE_WAITING,
+    held, join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, JoinRefusal, LiveKey, QueuedItem, Reservation,
+    MAX_SESSIONS_PER_SUBJECT, MAX_SESSIONS_PER_TENANT, MAX_SHELL_SESSIONS, STATE_CLOSING, STATE_JOINED, STATE_WAITING,
 };
-use remote_shell::frames_model::AgentItem;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc::channel;
@@ -41,7 +40,7 @@ fn key(tenant: &str, subject: &str, session: &str) -> LiveKey {
 
 
 fn take(table: &Arc<CapTable>, tenant: &str, subject: &str, session: &str) -> Result<Reservation, CapRefusal> {
-    let (_sender, receiver) = channel::<AgentItem>(1);
+    let (_sender, receiver) = channel::<QueuedItem>(1);
     reserve(table, key(tenant, subject, session), receiver)
 }
 

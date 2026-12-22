@@ -1,10 +1,11 @@
-use crate::claim_wire::{inject, inject_burst, inject_raw, lock, start_wire, Server, Wire};
+use crate::claim_wire::{inject, inject_burst, inject_raw, lock, refuse_connections, start_wire, Server, Wire};
 use crate::commands::Site;
 use crate::shell_open::{point_nats_at, production_path_of, shell_site, ANSWERED_PROBE_MS, SILENT_PROBE_MS};
 use crate::types::{ClosedRows, TestError, TestResult};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open_channel, seal, Channel, Outgoing, Role};
 use agent_command::types::FillFn;
+use async_nats::connection::State;
 use async_nats::{Client, ConnectOptions};
 use command_issue::issue::IssueAction;
 use futures_util::{FutureExt, StreamExt};
@@ -13,9 +14,11 @@ use platform::shell_open::{ShellOpenRuntime, ShellPath};
 use platform::terminal_bridge::{
     apply, bridge_ends, bridge_request_of, confirm_subscription, connect_terminal, deliver, demoted, elapsed_seconds, publish_all, row_close,
     run_session, session_clock, settle_bridge, spawn_session, subject_of, subscribe_confirmed, BridgeError, BridgeGuard, BridgeRequest, SessionEnds,
-    Wiring, ABANDON_SECONDS, ITEMS_CAPACITY, MAX_SESSION_STEPS, SUBJECT_IN, SUBJECT_OUT,
+    Wiring, ABANDON_SECONDS, ITEMS_BYTES, ITEMS_CAPACITY, MAX_SESSION_STEPS, SUBJECT_IN, SUBJECT_OUT,
 };
-use platform::terminal_caps::{join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, STATE_CLOSING, STATE_JOINED};
+use platform::terminal_caps::{
+    join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, QueuedItem, STATE_CLOSING, STATE_JOINED,
+};
 use remote_shell::claim_model::SecretStore;
 use remote_shell::error::StoreError;
 use remote_shell::frames_model::{AgentItem, Closed, Identity, Step};
@@ -29,9 +32,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::Semaphore;
+use tokio::task::unconstrained;
 use tokio::time::{timeout, Instant};
 use tracing::Dispatch;
+use zeroize::Zeroizing;
 
 
 const TENANT: &str = "acme";
@@ -62,10 +68,33 @@ const SEVEN: u64 = 7;
 const FIXED_WALL: u64 = 4_000_000_000;
 
 
-const PRODUCTION_CAPACITY: usize = 8;
+const PRODUCTION_SUBSCRIPTION: usize = 512;
 
 
-const BURST: usize = 100;
+const PRODUCTION_CLIENT: usize = 256;
+
+
+const PRODUCTION_ITEMS: usize = 2_048;
+
+
+const PRODUCTION_BYTES: usize = 8_388_608;
+
+
+/// `LARGE_ITEMS` items of `LARGE_BYTES` fill the bytes of one session exactly.
+const LARGE_ITEMS: usize = 128;
+
+
+const LARGE_BYTES: usize = 65_536;
+
+
+/// What a chatty login profile printed before any browser joined (lab `R04T8BW`).
+const CHATTY_FRAMES: usize = 88;
+
+
+const CHATTY_BYTES: usize = 19_781;
+
+
+const BURST: usize = 600;
 
 
 const MARKER_SUBJECT: &str = "marker";
@@ -131,19 +160,24 @@ pub fn plain_subscribe<'a>(
 }
 
 
-async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult {
-    let mut reached = false;
+async fn reached(condition: impl Fn() -> bool) -> TestResult {
+    let mut met = false;
     for _poll in 0..POLLS {
-        reached = reached || condition(&lock(&server.hub));
-        if !reached {
+        met = met || condition();
+        if !met {
             tokio::time::sleep(POLL).await;
         }
     }
-    if reached {
+    if met {
         Ok(())
     } else {
-        Err("the wire condition was not reached".into())
+        Err("the condition was not reached".into())
     }
+}
+
+
+async fn until(server: &Server, condition: impl Fn(&Wire) -> bool) -> TestResult {
+    reached(|| condition(&lock(&server.hub))).await
 }
 
 
@@ -231,6 +265,8 @@ async fn ends_of(rig: &Rig, rows: usize, max_steps: u64) -> Result<SessionEnds, 
             secrets: Arc::clone(&rig.secrets),
             clock: Arc::new(move || ticking.load(Ordering::SeqCst)),
             items,
+            room: Arc::new(Semaphore::new(ITEMS_BYTES)),
+            publish_limit: HANG_GUARD,
             store: store_of(&rig.closed_rows, rows),
             state: Arc::clone(&reservation.state),
         },
@@ -383,16 +419,16 @@ async fn the_step_cap_ends_the_session_and_still_closes_the_row() -> TestResult 
 async fn a_live_bridge_with_no_browser_ticks_delivers_agent_data_and_never_closes_a_joined_row() -> TestResult {
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
-    let mut items: Receiver<AgentItem> = join(&rig.table, TENANT, SESSION)?;
+    let mut items: Receiver<QueuedItem> = join(&rig.table, TENANT, SESSION)?;
     let handle = live(&rig, ends).await?;
     let mut agent = agent_channel()?;
     let mut message = vec![1];
     message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Data(b"hello"))?);
     inject(&rig.server, &out_subject(), None, &message)?;
     let attached = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
-    assert!(matches!(attached, AgentItem::Attached));
-    let item = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
-    assert!(matches!(&item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
+    assert!(matches!(attached.item, AgentItem::Attached));
+    let queued = timeout(HANG_GUARD, items.recv()).await?.ok_or("no item")?;
+    assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     rig.clock
@@ -743,6 +779,16 @@ async fn production_path(port: u16, publish_ms: u64) -> Result<(Site, Arc<ShellP
 }
 
 
+/// What `bridge_ends` builds for `main`, over a double that answers the probe.
+async fn production_ends() -> Result<(Server, Arc<ShellPath>, SessionEnds), TestError> {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    let ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
+    Ok((server, path, ends))
+}
+
+
 fn fixed_wall() -> u64 {
     FIXED_WALL
 }
@@ -760,6 +806,9 @@ async fn the_production_ends_carry_the_responders_secrets_and_the_production_lim
     let _items = join(&path.runtime.terminal, TENANT, SESSION)?;
     assert_eq!(ends.wiring.state.load(Ordering::SeqCst), STATE_JOINED);
     assert!(Arc::ptr_eq(&ends.wiring.secrets, &path.runtime.claims.secrets));
+    assert_eq!(ends.wiring.items.max_capacity(), PRODUCTION_ITEMS);
+    assert_eq!(ends.wiring.room.available_permits(), PRODUCTION_BYTES);
+    assert_eq!(ends.wiring.publish_limit, Duration::from_millis(ANSWERED_PROBE_MS));
     assert_eq!(ends.poll, PRODUCTION_POLL);
     assert_eq!(ends.max_steps, PRODUCTION_STEPS);
     assert_eq!(live_count(&path.runtime.terminal), 1);
@@ -775,20 +824,119 @@ async fn the_production_ends_carry_the_responders_secrets_and_the_production_lim
 
 
 #[tokio::test]
-async fn the_production_subscription_keeps_eight_messages_of_a_burst_and_drops_the_rest() -> TestResult {
-    let server = start_wire()?;
-    lock(&server.hub).echo = true;
-    let (_site, path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
-    let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &session_request())).await??;
-    let client = ends.wiring.client.clone();
-    let mut marker = confirm_subscription(&client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+async fn the_production_subscription_keeps_its_capacity_of_a_burst() -> TestResult {
+    let (server, _path, ends) = production_ends().await?;
+    let SessionEnds {
+        mut subscription, wiring, ..
+    } = ends;
+    let mut marker = confirm_subscription(&wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
     assert_eq!(inject_burst(&server, &out_subject(), "reply", EARLY_FRAME, BURST)?, 1);
     inject(&server, MARKER_SUBJECT, None, &[])?;
     timeout(HANG_GUARD, marker.next()).await?.ok_or("no marker")?;
     let kept = (0..BURST)
-        .filter(|_index| matches!(ends.subscription.next().now_or_never(), Some(Some(_message))))
+        .filter(|_index| matches!(unconstrained(subscription.next()).now_or_never(), Some(Some(_message))))
         .count();
-    assert_eq!(kept, PRODUCTION_CAPACITY);
+    assert_eq!(kept, PRODUCTION_SUBSCRIPTION);
+    Ok(())
+}
+
+
+fn data(length: usize) -> AgentItem {
+    AgentItem::Data(Zeroizing::new(vec![FILL_BYTE; length]))
+}
+
+
+fn data_items(count: usize, length: usize) -> Vec<AgentItem> {
+    (0..count).map(|_| data(length)).collect()
+}
+
+
+fn waiting_items(items: &Sender<QueuedItem>) -> usize {
+    items.max_capacity() - items.capacity()
+}
+
+
+#[tokio::test]
+async fn the_item_queue_is_bounded_in_frames_and_in_bytes() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, path, ends) = production_ends().await?;
+    let (_frames_server, _frames_path, frames) = production_ends().await?;
+    assert!(deliver(&frames.wiring, data_items(PRODUCTION_ITEMS, 1)));
+    assert!(!deliver(&frames.wiring, vec![data(1)]));
+    let after_frames = crate::commands_site::logged(&buffer);
+    assert!(after_frames.contains("queue_full") && !after_frames.contains("queue_bytes"));
+    assert_eq!(frames.wiring.room.available_permits(), PRODUCTION_BYTES - PRODUCTION_ITEMS);
+
+    let mut receiver = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let wiring = &ends.wiring;
+    assert!(deliver(wiring, data_items(LARGE_ITEMS, LARGE_BYTES)));
+    assert_eq!(waiting_items(&wiring.items), LARGE_ITEMS);
+    assert!(!deliver(wiring, vec![data(1), AgentItem::Tick]));
+    assert_eq!(waiting_items(&wiring.items), LARGE_ITEMS);
+    assert!(crate::commands_site::logged(&buffer).contains("queue_bytes"));
+    assert!(deliver(wiring, vec![AgentItem::Tick]));
+    let taken = receiver.recv().await.ok_or("no item")?;
+    assert!(!deliver(wiring, vec![data(1)]));
+    drop(taken);
+    assert!(deliver(wiring, vec![data(LARGE_BYTES)]));
+    assert!(!deliver(wiring, vec![data(1)]));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_chatty_unjoined_shell_is_still_joinable() -> TestResult {
+    let (server, path, mut ends) = production_ends().await?;
+    ends.wiring.clock = Arc::new(fixed_wall);
+    let secrets = Arc::clone(&path.runtime.claims.secrets);
+    reserve_secret(&secrets, TENANT, SESSION, FIXED_WALL)?;
+    keep_secret(&secrets, TENANT, SESSION, new_shell_secret(FILL)?, FIXED_WALL);
+    let queue = ends.wiring.items.clone();
+    let _guard = spawn_session(ends);
+    inject(&server, &out_subject(), None, &[0])?;
+    let mut agent = agent_channel()?;
+    let sizes: Vec<usize> = (0..CHATTY_FRAMES)
+        .map(|index| CHATTY_BYTES / CHATTY_FRAMES + usize::from(index < CHATTY_BYTES % CHATTY_FRAMES))
+        .collect();
+    assert_eq!(sizes.iter().sum::<usize>(), CHATTY_BYTES);
+    let chunks: Vec<Vec<u8>> = (u8::MIN..).zip(&sizes).map(|(index, size)| vec![index; *size]).collect();
+    for chunk in &chunks {
+        let mut message = vec![1];
+        message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Data(chunk))?);
+        inject(&server, &out_subject(), None, &message)?;
+    }
+    reached(|| waiting_items(&queue) == CHATTY_FRAMES + 1).await?;
+    let mut items = join(&path.runtime.terminal, TENANT, SESSION)?;
+    let first = items.recv().await.ok_or("no attach")?;
+    assert!(matches!(first.item, AgentItem::Attached));
+    for chunk in &chunks {
+        let queued = items.recv().await.ok_or("no data")?;
+        assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == chunk.as_slice()));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_publish_that_cannot_leave_is_cut() -> TestResult {
+    let (server, _path, mut ends) = production_ends().await?;
+    refuse_connections(&server);
+    let client = ends.wiring.client.clone();
+    reached(|| client.connection_state() == State::Disconnected).await?;
+    ends.wiring.publish_limit = Duration::from_millis(PROBE_MS);
+    let wiring = &ends.wiring;
+    assert!(timeout(HANG_GUARD, publish_all(wiring, vec![vec![1]; PRODUCTION_CLIENT])).await?);
+    assert!(!timeout(HANG_GUARD, publish_all(wiring, vec![vec![1]])).await?);
+    let step = Step {
+        publish: vec![vec![1]],
+        closed: Some(Closed {
+            reason: CloseReason::AgentExit,
+            end: None,
+        }),
+        ..Step::default()
+    };
+    let closed = timeout(HANG_GUARD, apply(wiring, step)).await?;
+    assert_eq!(closed.map(|ended| ended.reason), Some(CloseReason::ChannelDead));
     Ok(())
 }
 

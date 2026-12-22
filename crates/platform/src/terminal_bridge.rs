@@ -4,7 +4,7 @@
 
 use crate::commands_nats::{connect_options, NatsSettings};
 use crate::shell_open::ShellPath;
-use crate::terminal_caps::{reserve, CapRefusal, LiveKey, Reservation, STATE_CLOSING, STATE_JOINED, STATE_WAITING};
+use crate::terminal_caps::{reserve, CapRefusal, LiveKey, QueuedItem, Reservation, STATE_CLOSING, STATE_JOINED, STATE_WAITING};
 use crate::types::TerminalClock;
 use agent_command::types::BoxError;
 use async_nats::{Client, Subscriber};
@@ -34,16 +34,31 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Instant};
 
 
-/// The queue of the `shell.out` subscription, as the gateway's own `SHELL_SUBSCRIPTION_CAPACITY`: a slow bridge loses messages and ends on the sequence gap, never memory.
-pub const SUBSCRIPTION_CAPACITY: usize = 8;
+/// Messages of `shell.out` waiting for the bridge: half a second of the gateway's frame budget; past it messages are lost and the session ends on the sequence gap.
+pub const SUBSCRIPTION_CAPACITY: usize = 512;
+
+
+/// Commands waiting in the NATS client, as the gateway's own `SHELL_CLIENT_CAPACITY`: a publish on a dead link fills it, then waits under `publish_limit`.
+pub const TERMINAL_CLIENT_CAPACITY: usize = 256;
 
 
 /// Agent items waiting for the browser; a full queue ends the session.
-pub const ITEMS_CAPACITY: usize = 8;
+pub const ITEMS_CAPACITY: usize = 2_048;
+
+
+/// Bytes of agent data one session may hold for its browser, queued or being recorded; past it the session ends.
+pub const ITEMS_BYTES: usize = 8_388_608;
+
+
+pub const QUEUE_FULL: &str = "queue_full";
+
+
+pub const QUEUE_BYTES: &str = "queue_bytes";
 
 
 /// How often the timers of the frame session are read.
@@ -100,7 +115,9 @@ pub struct Wiring {
     pub identity: Identity,
     pub secrets: Arc<SecretStore>,
     pub clock: Arc<TerminalClock>,
-    pub items: Sender<AgentItem>,
+    pub items: Sender<QueuedItem>,
+    pub room: Arc<Semaphore>,
+    pub publish_limit: Duration,
     pub store: SharedStore,
     pub state: Arc<AtomicU8>,
 }
@@ -161,12 +178,15 @@ pub fn bridge_request_of(order: &OrderRequest, action: &IssueAction) -> Option<B
 }
 
 
-/// Connects under the connect deadline with the subscription queue bounded.
+/// Connects under the connect deadline with the subscription and command queues bounded.
 pub async fn connect_terminal(settings: &NatsSettings) -> Result<Client, BridgeError> {
     let options = connect_options(settings, Arc::new(AtomicBool::new(false))).map_err(BridgeError::Options)?;
     bounded(
         millis(settings.connect_timeout_ms),
-        options.subscription_capacity(SUBSCRIPTION_CAPACITY).connect(settings.url.as_str()),
+        options
+            .subscription_capacity(SUBSCRIPTION_CAPACITY)
+            .client_capacity(TERMINAL_CLIENT_CAPACITY)
+            .connect(settings.url.as_str()),
     )
     .await
     .map_err(BridgeError::Connect)
@@ -219,13 +239,16 @@ pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<Se
         agent: request.agent.clone(),
         session_id: request.session.clone(),
     };
-    let subscription = (runtime.confirm)(&client, subject_of(SUBJECT_OUT, &identity), millis(settings.publish_timeout_ms)).await?;
+    let publish_limit = millis(settings.publish_timeout_ms);
+    let subscription = (runtime.confirm)(&client, subject_of(SUBJECT_OUT, &identity), publish_limit).await?;
     let wiring = Wiring {
         client,
         identity,
         secrets: Arc::clone(&runtime.claims.secrets),
         clock: session_clock((runtime.commands.clock)(), Instant::now()),
         items,
+        room: Arc::new(Semaphore::new(ITEMS_BYTES)),
+        publish_limit,
         store: pg_store_fn(&path.engine, &path.permits),
         state: Arc::clone(&reservation.state),
     };
@@ -272,12 +295,12 @@ pub fn demoted(reason: CloseReason) -> CloseReason {
 }
 
 
-/// Publishes the sealed messages on `shell.in`; false when any publish failed.
+/// Publishes the sealed messages on `shell.in`, each under `publish_limit`; false when any publish failed or expired.
 pub async fn publish_all(wiring: &Wiring, messages: Vec<Vec<u8>>) -> bool {
     let subject = subject_of(SUBJECT_IN, &wiring.identity);
     let mut sent = true;
     for message in messages {
-        if let Err(error) = wiring.client.publish(subject.clone(), Bytes::from(message)).await {
+        if let Err(error) = bounded(wiring.publish_limit, wiring.client.publish(subject.clone(), Bytes::from(message))).await {
             let cause = error.to_string();
             tracing::warn!(terminal_publish_failed = cause);
             sent = false;
@@ -287,15 +310,37 @@ pub async fn publish_all(wiring: &Wiring, messages: Vec<Vec<u8>>) -> bool {
 }
 
 
-/// Queues the agent items for the browser; false when the queue is full or gone.
-pub fn deliver(wiring: &Wiring, items: Vec<AgentItem>) -> bool {
-    items.into_iter().fold(true, |delivered, item| {
-        let queued = wiring.items.try_send(item).is_ok();
-        if !queued {
-            tracing::warn!(terminal_items_refused = "queue_full");
+/// The room of an item: agent data takes its length out of `ITEMS_BYTES`, the fixed-size items take none.
+pub fn room_of(room: &Arc<Semaphore>, item: &AgentItem) -> Result<Option<OwnedSemaphorePermit>, &'static str> {
+    match item {
+        AgentItem::Data(bytes) => {
+            let wanted = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            Arc::clone(room)
+                .try_acquire_many_owned(wanted)
+                .map(Some)
+                .map_err(|_closed_or_short| QUEUE_BYTES)
         }
-        delivered && queued
-    })
+        AgentItem::Attached | AgentItem::Tick | AgentItem::Ended { .. } => Ok(None),
+    }
+}
+
+
+/// Queues one item with its room; the word of the refusal when the bytes or the queue are full, or the queue is gone.
+pub fn queue_item(wiring: &Wiring, item: AgentItem) -> Result<(), &'static str> {
+    let room = room_of(&wiring.room, &item)?;
+    wiring.items.try_send(QueuedItem { item, room }).map_err(|_full_or_gone| QUEUE_FULL)
+}
+
+
+/// Queues the agent items for the browser up to the first refusal; false when one was refused.
+pub fn deliver(wiring: &Wiring, items: Vec<AgentItem>) -> bool {
+    match items.into_iter().try_for_each(|item| queue_item(wiring, item)) {
+        Ok(()) => true,
+        Err(word) => {
+            tracing::warn!(terminal_items_refused = word);
+            false
+        }
+    }
 }
 
 

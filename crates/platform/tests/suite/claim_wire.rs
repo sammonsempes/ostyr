@@ -33,6 +33,7 @@ pub struct Wire {
     pub published: Vec<(String, Vec<u8>)>,
     pub sockets: Vec<TcpStream>,
     pub echo: bool,
+    pub refusing: bool,
 }
 
 
@@ -132,6 +133,9 @@ fn serve(stream: TcpStream, hub: &Hub) -> io::Result<()> {
         state.sockets.push(stream.try_clone()?);
     }
     hub.changed.notify_all();
+    if lock(hub).refusing {
+        stream.shutdown(Shutdown::Both)?;
+    }
     write_line(&socket, INFO_LINE.as_bytes())?;
     let mut reader = BufReader::new(stream);
     (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, &socket, hub))
@@ -222,6 +226,13 @@ pub fn inject_burst(server: &Server, subject: &str, reply: &str, payload: &[u8],
         write_line(socket, &one.repeat(count))
     })?;
     Ok(targets.len())
+}
+
+
+/// Ends every connection and every later one before its first line: the client stays disconnected and the port stays held.
+pub fn refuse_connections(server: &Server) {
+    lock(&server.hub).refusing = true;
+    drop_connections(server);
 }
 
 
