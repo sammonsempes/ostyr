@@ -6,8 +6,8 @@ use sys_windows::types::{Answer, CodeDialogError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetDlgItem, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, PostMessageW, SetDlgItemTextW, GUITHREADINFO, GUITHREADINFO_FLAGS,
-    GUI_INMENUMODE, GUI_INMOVESIZE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_SYSCOMMAND, WM_TIMER,
+    FindWindowW, GetDlgItem, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, PostMessageW, SetDlgItemTextW, GUITHREADINFO,
+    GUITHREADINFO_FLAGS, GUI_INMENUMODE, GUI_INMOVESIZE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_SYSCOMMAND, WM_TIMER,
 };
 
 
@@ -288,19 +288,50 @@ fn the_right_code_with_a_menu_open_at_the_deadline_is_a_timeout() -> TestResult 
 const SC_MOVE_KEYBOARD: usize = 0xF010;
 
 
+const MOVE_DEADLINE_SECONDS: u32 = 10;
+
+
+const MOVE_ATTEMPTS: u32 = 100;
+
+
+fn foreground_report(window: HWND) -> String {
+    // SAFETY: the call takes no argument and only reads the foreground window handle.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..GUITHREADINFO::default()
+    };
+    // SAFETY: `window` is the dialog found by title; the call only reads the window's thread id.
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    // SAFETY: `info` is a live structure with its size set, filled by the call.
+    let read = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+    format!(
+        "dialog is foreground: {}, a foreground window exists: {}, thread info read: {read}, thread active window is the dialog: {}",
+        foreground == window,
+        !foreground.0.is_null(),
+        info.hwndActive == window
+    )
+}
+
+
+fn start_move_loop(window: HWND) -> TestResult {
+    (0..MOVE_ATTEMPTS)
+        .find_map(|_| {
+            // SAFETY: `window` is the dialog found by title; the message carries no pointer.
+            let posted = unsafe { PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(SC_MOVE_KEYBOARD), LPARAM(0)) };
+            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
+            (posted.is_ok() && in_mode(window, GUI_INMOVESIZE)).then_some(())
+        })
+        .ok_or_else(|| format!("the move loop never started: {}", foreground_report(window)).into())
+}
+
+
 #[test]
 fn a_keyboard_move_loop_open_at_the_deadline_does_not_keep_the_dialog_alive() -> TestResult {
     let unique = format!("code-move-deadline {}", std::process::id());
-    let receiver = show(&unique, MENU_DEADLINE_SECONDS);
+    let receiver = show(&unique, MOVE_DEADLINE_SECONDS);
     let window = find(&unique, &receiver)?;
-    // SAFETY: `window` is the dialog found by title; the message carries no pointer.
-    unsafe { PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(SC_MOVE_KEYBOARD), LPARAM(0)) }.map_err(|error| error.message())?;
-    (0..FIND_ATTEMPTS)
-        .find_map(|_| {
-            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
-            in_mode(window, GUI_INMOVESIZE).then_some(())
-        })
-        .ok_or("the move loop never started")?;
+    start_move_loop(window)?;
     assert_eq!(answer(&receiver)?, Answer::Timeout);
     assert!(gone(&unique, window));
     Ok(())
