@@ -56,3 +56,12 @@ pub type CursorPreparation = (
     fn(&crate::suricata::Rig) -> std::io::Result<()>,
     fn(&agent_linux::model::SuricataCounts) -> u64,
 );
+
+
+pub type EvePreparation = (fn(&std::path::Path) -> std::io::Result<()>, u64);
+
+
+pub type PrepareDockerFn = fn(&crate::docker_logs::Rig, &str) -> TestResult;
+
+
+pub type DockerPreparation = (PrepareDockerFn, fn(&agent_linux::model::DockerCounts) -> u64);

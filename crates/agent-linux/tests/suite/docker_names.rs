@@ -2,7 +2,7 @@ use crate::support::{captured_logs, scoped_logging};
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_linux::cursor::open_state_dir;
-use agent_linux::docker_logs::{docker_round, log_counts, DIR_FLAGS};
+use agent_linux::docker_logs::{docker_round, log_counts, store_cursor, DIR_FLAGS};
 use agent_linux::docker_names::{
     config_judged, count_keys, fault_counts, label_of, next_names, open_config, parse_names, read_bounded, read_names, NamesFault, CONFIG_FILE,
     MAX_CONFIG_BYTES, MAX_LABELS, NAME_REFRESH_ROUNDS,
@@ -131,6 +131,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
         host: None,
+        store: store_cursor,
     };
     Ok(Rig { dir, env, containers })
 }
