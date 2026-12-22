@@ -3,11 +3,14 @@
 use crate::convert::Outcome;
 use crate::error::JournalFault;
 use crate::suricata::{clean, clean_identity, cut_text, is_unsafe, non_empty, with_labels, REPLACEMENT};
-use crate::types::{Cursor, Label};
+use crate::types::{ByteRule, Cursor, Label};
 use core_export::ecs::{blank_event, EcsEvent, EventFields, HostFields, ProcessFields, UserFields};
+use regex::bytes::Regex;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::from_str;
 use serde_json::value::RawValue;
+use std::sync::LazyLock;
 use time::{OffsetDateTime, UtcOffset};
 use tracing::warn;
 
@@ -30,10 +33,43 @@ pub const BAD_LABEL_PREFIX: &str = "journal_bad_";
 pub const TEXT_SHAPE: &str = "text";
 
 
+pub const ARRAY_SHAPE: &str = "array";
+
+
+pub const NULL_SHAPE: &str = "null";
+
+
+pub const OMITTED_SHAPE: &str = "omitted";
+
+
 pub const MAX_MESSAGE_CHARS: usize = 4_096;
 
 
 pub const MAX_COMMAND_LINE_CHARS: usize = 4_096;
+
+
+/// The most byte numbers one value may hold: journald prints a field of 4 096 bytes or more as `null`.
+pub const MAX_VALUE_BYTES: usize = 4_096;
+
+
+pub const MIN_REPEATED_VALUES: usize = 2;
+
+
+/// The most values one repeated field may hold: journald keeps at most 1 024 fields per entry.
+pub const MAX_MESSAGE_VALUES: usize = 1_024;
+
+
+pub const VALUE_BREAK: &str = "[next value]";
+
+
+pub const OVERLONG_VALUE: &str = "[value over 4 KiB]";
+
+
+/// Colour codes (SGR), and title or hyperlink codes (OSC) with their body captured: what `journalctl` hides from its reader.
+pub const TERMINAL_CODE_PATTERN: &str = r"(?-u)\x1b\[[0-9;:]*m|\x1b\]([^\x00-\x1f\x7f]*)(?:\x07|\x1b\\)";
+
+
+pub static TERMINAL_CODE_RULE: LazyLock<ByteRule> = LazyLock::new(|| Regex::new(TERMINAL_CODE_PATTERN));
 
 
 pub const MAX_DIGITS: usize = 20;
@@ -119,9 +155,9 @@ pub fn present<'de, Source: Deserializer<'de>>(source: Source) -> Result<Option<
 /// The shape word of a raw JSON value, from its first byte only.
 pub fn shape(raw: &str) -> &'static str {
     match raw.bytes().next() {
-        Some(b'[') => "array",
+        Some(b'[') => ARRAY_SHAPE,
         Some(b'{') => "object",
-        Some(b'n') => "null",
+        Some(b'n') => NULL_SHAPE,
         Some(b't' | b'f') => "bool",
         Some(b'"') => TEXT_SHAPE,
         _ => "number",
@@ -169,13 +205,129 @@ pub fn clean_to(text: &str, max: usize) -> String {
 }
 
 
+/// Bytes decoded, made safe and cut at `MAX_MESSAGE_CHARS`.
+pub fn clean_decoded(bytes: &[u8]) -> String {
+    clean_to(&String::from_utf8_lossy(bytes), MAX_MESSAGE_CHARS)
+}
+
+
+/// The bodies of the title codes joined by a space, cleaned and cut apart from the visible text; nothing when every body is empty.
+pub fn hidden_suffix(bodies: &[&[u8]]) -> String {
+    if bodies.is_empty() {
+        String::new()
+    } else {
+        format!("[hidden: {}]", clean_decoded(&bodies.join(&b' ')))
+    }
+}
+
+
+/// Message bytes with the terminal codes removed in one pass before any decoding; a rule that did not compile removes nothing.
+pub fn clean_bytes_with(compiled: &ByteRule, bytes: &[u8]) -> String {
+    match compiled {
+        Ok(rule) => {
+            let bodies: Vec<&[u8]> = rule
+                .captures_iter(bytes)
+                .filter_map(|found| found.get(1))
+                .map(|body| body.as_bytes())
+                .filter(|body| !body.is_empty())
+                .collect();
+            let visible = rule.replace_all(bytes, b"".as_slice());
+            format!("{}{}", clean_decoded(&visible), hidden_suffix(&bodies))
+        }
+        Err(error) => {
+            tracing::error!(%error, "terminal code pattern did not compile, codes kept");
+            clean_decoded(bytes)
+        }
+    }
+}
+
+
+pub fn clean_message_bytes(bytes: &[u8]) -> String {
+    clean_bytes_with(&TERMINAL_CODE_RULE, bytes)
+}
+
+
 pub fn clean_message(text: &str) -> String {
-    clean_to(text, MAX_MESSAGE_CHARS)
+    clean_message_bytes(text.as_bytes())
 }
 
 
 pub fn clean_command_line(text: &str) -> String {
     clean_to(text, MAX_COMMAND_LINE_CHARS)
+}
+
+
+/// The raw text of a JSON array whose element count is in the range, counted without storing any element.
+pub fn array_within(raw: &str, minimum: usize, maximum: usize) -> Option<&str> {
+    from_str::<Vec<IgnoredAny>>(raw)
+        .ok()
+        .filter(|elements| (minimum..=maximum).contains(&elements.len()))
+        .map(|_| raw)
+}
+
+
+/// One journald value printed as an array of 1 to `MAX_VALUE_BYTES` byte numbers.
+pub fn bytes_of(raw: &str) -> Option<Vec<u8>> {
+    array_within(raw, 1, MAX_VALUE_BYTES).and_then(|counted| from_str(counted).ok())
+}
+
+
+/// One value of a repeated `MESSAGE`, cleaned and cut alone; nothing for a shape journald does not write.
+pub fn message_value(raw: &RawValue) -> Option<String> {
+    match field_of(Some(raw)) {
+        Field::Text(text) => Some(clean_message(&text)),
+        Field::Bad(NULL_SHAPE) => Some(OVERLONG_VALUE.to_string()),
+        Field::Bad(_) | Field::Absent => bytes_of(raw.get()).map(|bytes| clean_message_bytes(&bytes)),
+    }
+}
+
+
+/// The first and the last value of a repeated `MESSAGE`, with the label word of what is missing from them.
+pub fn joined_values(values: &[&RawValue]) -> Option<(String, Option<&'static str>)> {
+    let omitted = values.len().saturating_sub(MIN_REPEATED_VALUES);
+    let shown = values.first().copied().zip(values.last().copied());
+    let overlong = shown.is_some_and(|(first, last)| shape(first.get()) == NULL_SHAPE || shape(last.get()) == NULL_SHAPE);
+    let (separator, missing) = if omitted > 0 {
+        (format!("[values omitted: {omitted}]"), Some(OMITTED_SHAPE))
+    } else {
+        (VALUE_BREAK.to_string(), overlong.then_some(NULL_SHAPE))
+    };
+    shown
+        .and_then(|(first, last)| message_value(first).zip(message_value(last)))
+        .map(|(first, last)| (format!("{first}{separator}{last}"), missing))
+}
+
+
+/// A `MESSAGE` printed as an array: one value of bytes, else a repeated field.
+pub fn array_message(raw: &str) -> Option<(String, Option<&'static str>)> {
+    bytes_of(raw).map(|bytes| (clean_message_bytes(&bytes), None)).or_else(|| {
+        array_within(raw, MIN_REPEATED_VALUES, MAX_MESSAGE_VALUES)
+            .and_then(|counted| from_str::<Vec<&RawValue>>(counted).ok())
+            .and_then(|values| joined_values(&values))
+    })
+}
+
+
+/// The text of `MESSAGE` in every shape journald prints, and the label `journal_bad_message` when some of it is missing; an empty text is absent.
+pub fn message_of(raw: Option<&RawValue>) -> (Option<String>, Option<Label>) {
+    let (found, missing) = match field_of(raw) {
+        Field::Absent => (None, None),
+        Field::Text(text) => (Some(clean_message(&text)), None),
+        Field::Bad(NULL_SHAPE) => (Some(OVERLONG_VALUE.to_string()), Some(NULL_SHAPE)),
+        Field::Bad(word) => raw
+            .and_then(|value| array_message(value.get()))
+            .map_or((None, Some(word)), |(text, omitted)| (Some(text), omitted)),
+    };
+    (found.filter(|text| !text.is_empty()), missing.map(|word| bad_label("message", word)))
+}
+
+
+/// `_CMDLINE`: a string, or one value of bytes (journald leaves an invalid byte raw); it is never a repeated field.
+pub fn command_line_of(raw: Option<&RawValue>) -> (Option<String>, Option<Label>) {
+    raw.and_then(|found| bytes_of(found.get())).map_or_else(
+        || cleaned("cmdline", raw, clean_command_line),
+        |bytes| (Some(clean_command_line(&String::from_utf8_lossy(&bytes))), None),
+    )
 }
 
 
@@ -291,14 +443,14 @@ pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
     let (word, bad_transport) = transport_of(line.transport.as_deref());
     let (severity, bad_priority) = priority_of(line.priority.as_deref());
     let (sequence, bad_sequence) = number_of("seqnum", line.sequence.as_deref(), u64::MAX);
-    let (message, bad_message) = cleaned("message", line.message.as_deref(), clean_message);
+    let (message, bad_message) = message_of(line.message.as_deref());
     let (hostname, bad_hostname) = cleaned("hostname", line.hostname.as_deref(), clean_identity);
     let (machine_id, bad_machine_id) = hex_id_of("machineid", line.machine_id.as_deref());
     let (boot_id, bad_boot_id) = hex_id_of("bootid", line.boot_id.as_deref());
     let (pid, bad_pid) = small_of("pid", line.pid.as_deref());
     let (uid, bad_uid) = small_of("uid", line.uid.as_deref());
     let (exe_text, bad_exe) = text_of("exe", line.exe.as_deref());
-    let (command_line, bad_command_line) = cleaned("cmdline", line.cmdline.as_deref(), clean_command_line);
+    let (command_line, bad_command_line) = command_line_of(line.cmdline.as_deref());
     let (comm, bad_comm) = cleaned("comm", line.comm.as_deref(), clean);
     let (unit, bad_unit) = cleaned("unit", line.unit.as_deref(), clean);
     let (identifier, bad_identifier) = cleaned("syslogidentifier", line.syslog_identifier.as_deref(), clean);

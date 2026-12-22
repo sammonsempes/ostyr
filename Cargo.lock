@@ -2539,6 +2539,7 @@ version = "0.0.0"
 dependencies = [
  "core-export",
  "quick-xml",
+ "regex",
  "serde",
  "serde_json",
  "serde_with",

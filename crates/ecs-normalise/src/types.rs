@@ -25,3 +25,6 @@ pub type Objects = BTreeMap<String, Box<RawValue>>;
 
 
 pub type Cursor = String;
+
+
+pub type ByteRule = Result<regex::bytes::Regex, regex::Error>;
