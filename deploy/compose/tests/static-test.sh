@@ -3459,15 +3459,21 @@ fetch_feeds_intel_is_pinned() {
         && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|otx)' -e 'publish_intel.*changed' "$file" \
         && grep -qxF '    (( age >= 0 && age < POLITE_SECONDS )) || return 1' "$file" && grep -qxF '    touch -d "@$now" -- "$LOCK_DIR/last-$1"' "$file" \
         && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
-        && grep -qF -e "\"\$JQ\" -er 'if type == \"object\" then (.next // \"\") else error(\"not a page object\") end'" "$file" \
+        && grep -qxF "readonly OTX_PAGE_PROGRAM='[limit(2; inputs)] | if length != 1 then error(\"not exactly one JSON value\") elif (.[0] | type) != \"object\" then error(\"not a page object\") elif (.[0] | has(\"next\") | not) then error(\"no next field\") elif .[0].next == null then \"last\" elif .[0].next == \$expected then \"more\" else error(\"unexpected next\") end'" "$file" \
+        && grep -qF -e '"$JQ" -ner --arg expected "$expected_next" "$OTX_PAGE_PROGRAM"' "$file" && ! grep -qF -e 'next="$(<' "$file" \
+        && grep -qxF '        if [[ "$verdict" == last ]]; then' "$file" \
+        && [[ "$(grep -n -m1 -F -e 'expected_next="$OTX_BASE_URL' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'otx_page "$url" "$page_copy"' "$file" | cut -d: -f1)" ]] \
+        && grep -qxF '    [[ ! -L "$SECRETS_DIR" ]] || { complain "$SECRETS_DIR must be a root-owned directory with no group or other rights: refused"; return 1; }' "$file" \
+        && grep -qxF '    [[ -e "$SECRETS_DIR" || -L "$SECRETS_DIR" ]] || return 2' "$file" \
+        && [[ "$(grep -n -m1 -F -e '[[ -e "$SECRETS_DIR" || -L "$SECRETS_DIR" ]] || return 2' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e '[[ -e "$file" || -L "$file" ]] || return 2' "$file" | cut -d: -f1)" ]] \
         && grep -qxF '    (( remaining > 0 )) || { complain "otx.json: the total deadline of $OTX_TOTAL_SECONDS s has passed"; return 1; }' "$file" \
         && grep -qxF '    printf '"'"'%s'"'"' "$(( remaining < limit ? remaining : limit ))"' "$file" \
         && grep -qxF '        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) || { complain "otx.json: the joined document would pass $OTX_DOCUMENT_CAP_BYTES bytes: the old file stays"; return 1; }' "$file" \
-        && grep -qxF '        elif [[ "$next" == "$expected_next" ]]; then' "$file" && grep -qxF '        elif (( page == MAX_OTX_PAGES )); then' "$file" \
+        && grep -qxF '        elif [[ "$verdict" == more ]]; then' "$file" && grep -qxF '        elif (( page == MAX_OTX_PAGES )); then' "$file" \
         && grep -qxF '    for page in $(seq 1 "$MAX_OTX_PAGES"); do' "$file" \
         && grep -qxF '        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"' "$file" \
         && grep -qxF '    since="${since//:/%3A}"' "$file" && grep -qxF '    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }' "$file" \
-        && ! grep -qE -e '"\$next"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$next' "$file" \
+        && ! grep -qE -e '"\$(next|verdict)"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$(next|verdict)' "$file" \
         && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 2 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
         && grep -qxF 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$file"
 }

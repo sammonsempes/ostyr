@@ -102,6 +102,7 @@ readonly URLHAUS_CAP_BYTES=67108864
 readonly OTX_PAGE_CAP_BYTES=8388608
 readonly OTX_DOCUMENT_CAP_BYTES=67108864
 readonly NEXT_CAP_BYTES=2048
+readonly OTX_PAGE_PROGRAM='[limit(2; inputs)] | if length != 1 then error("not exactly one JSON value") elif (.[0] | type) != "object" then error("not a page object") elif (.[0] | has("next") | not) then error("no next field") elif .[0].next == null then "last" elif .[0].next == $expected then "more" else error("unexpected next") end'
 readonly KEY_READ_BYTES=129
 readonly KEY_MODE_REFUSED=$((8#177))
 readonly SECRETS_MODE_REFUSED=$((8#077))
@@ -571,12 +572,14 @@ read_key_descriptor() {
 read_key() {
     local file="$1" descriptor status=0 secrets_facts secrets_kind secrets_owner secrets_mode
     key_text=""
-    [[ -e "$file" || -L "$file" ]] || return 2
-    [[ -f "$file" ]] || { complain "$file is not a regular file: refused"; return 1; }
+    [[ -e "$SECRETS_DIR" || -L "$SECRETS_DIR" ]] || return 2
+    [[ ! -L "$SECRETS_DIR" ]] || { complain "$SECRETS_DIR must be a root-owned directory with no group or other rights: refused"; return 1; }
     secrets_facts="$(stat -c '%F|%u|%a' -- "$SECRETS_DIR")" || return 1
     IFS='|' read -r secrets_kind secrets_owner secrets_mode <<<"$secrets_facts"
     [[ "$secrets_kind" == directory && "$secrets_owner" == "$OWNER_UID" ]] && (( (8#$secrets_mode & SECRETS_MODE_REFUSED) == 0 )) \
         || { complain "$SECRETS_DIR must be a root-owned directory with no group or other rights: refused"; return 1; }
+    [[ -e "$file" || -L "$file" ]] || return 2
+    [[ -f "$file" ]] || { complain "$file is not a regular file: refused"; return 1; }
     exec {descriptor}<"$file" || { complain "cannot open $file"; return 1; }
     read_key_descriptor "$file" "$descriptor" || status=1
     exec {descriptor}<&-
@@ -671,17 +674,17 @@ otx_seconds() {
 }
 
 otx_page() {
-    local url="$1" page_copy="$2" next_copy="$3" started="$4" seconds
+    local url="$1" page_copy="$2" verdict_copy="$3" started="$4" expected_next="$5" seconds
     seconds="$(otx_seconds "$started" "$OTX_PAGE_SECONDS")" || return 1
     stage_fetch_keyed "$url" "$OTX_PAGE_CAP_BYTES" "$seconds" "$page_copy" otx "$url" || return 1
     require_status 200 otx.json || return 1
     seconds="$(otx_seconds "$started" "$JQ_SECONDS")" || return 1
-    run_capped "$seconds" "$page_copy" "$next_copy" "$NEXT_CAP_BYTES" "$JQ" -er 'if type == "object" then (.next // "") else error("not a page object") end' \
+    run_capped "$seconds" "$page_copy" "$verdict_copy" "$NEXT_CAP_BYTES" "$JQ" -ner --arg expected "$expected_next" "$OTX_PAGE_PROGRAM" \
         || { complain "otx.json: the page is not one JSON object with a readable next field: the old file stays"; return 1; }
 }
 
 fetch_otx() {
-    local status=0 since page=1 finished=0 started="$SECONDS" total=1 size reserve url expected_next next joined page_copy next_copy
+    local status=0 since page=1 finished=0 started="$SECONDS" total=1 size reserve url expected_next verdict joined page_copy next_copy
     polite_skip otx && return 0
     load_key_or_skip otx.json "$OTX_KEY_FILE" || status=$?
     (( status != 2 )) || return 0
@@ -697,8 +700,9 @@ fetch_otx() {
     printf '[' >"$joined"
     for page in $(seq 1 "$MAX_OTX_PAGES"); do
         (( finished == 0 )) || continue
-        otx_page "$url" "$page_copy" "$next_copy" "$started" || return 1
-        next="$(<"$next_copy")"
+        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"
+        otx_page "$url" "$page_copy" "$next_copy" "$started" "$expected_next" || return 1
+        verdict="$(<"$next_copy")"
         size="$(stat -c '%s' -- "$page_copy")" || return 1
         reserve=1
         (( page == 1 )) || reserve=2
@@ -706,16 +710,15 @@ fetch_otx() {
         (( page == 1 )) || printf ',' >>"$joined"
         cat -- "$page_copy" >>"$joined"
         total=$((total + size + reserve - 1))
-        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"
-        if [[ -z "$next" ]]; then
+        if [[ "$verdict" == last ]]; then
             finished=1
         elif (( page == MAX_OTX_PAGES )); then
             complain "otx.json: otx truncated at $MAX_OTX_PAGES pages: the old file stays"
             return 1
-        elif [[ "$next" == "$expected_next" ]]; then
+        elif [[ "$verdict" == more ]]; then
             url="$expected_next"
         else
-            complain "otx.json: the next link of page $page is not the expected one: the old file stays"
+            complain "otx.json: the verdict of page $page is neither last nor more: the old file stays"
             return 1
         fi
     done
