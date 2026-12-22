@@ -1,6 +1,7 @@
 use crate::policy::ValidatedPolicy;
-use crate::recorder_model::{Recorder, RecorderError, SendFault};
+use crate::recorder_model::{Recorder, SendFault};
 use crate::recording::{FrameChain, Header, RecordingError};
+use crate::recording_files_model::StartFault;
 use crate::session::{CloseReason, SessionState};
 use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink};
 use std::time::Duration;
@@ -27,7 +28,8 @@ pub const STALE_SWEEP_SECONDS: u64 = 300;
 pub const AUDIT_CLOSE_UNRECORDED: &str = "shell.close_unrecorded";
 
 
-pub const NOTE_OVERSIZED: &str = "oversized";
+/// Audited when a session ends because no recording could start: slot, budget, file or thread.
+pub const AUDIT_RECORDING_REFUSED: &str = "shell.recording_refused";
 
 
 /// What the platform's select over the two peers hands the bridge; a wait that hit its deadline is `Tick`.
@@ -79,6 +81,7 @@ pub struct BridgeOutcome {
     pub row: RowClose,
     pub resizes_refused: u32,
     pub recorder_detached: bool,
+    pub start_refusal: Option<String>,
 }
 
 
@@ -98,7 +101,7 @@ pub struct RecordingEnd {
 #[derive(Debug, Error)]
 pub enum RecordingFault {
     #[error(transparent)]
-    Start(#[from] RecorderError),
+    Start(#[from] StartFault),
     #[error(transparent)]
     Chain(#[from] RecordingError),
     #[error(transparent)]
@@ -108,12 +111,13 @@ pub enum RecordingFault {
 }
 
 
-/// A session refused at its header: `frames` and `bytes` are what the chain handed to the recorder, at least what the file holds.
+/// A session refused at its header: `frames` and `bytes` are what the chain handed to the recorder, at least what the file holds; `file_bytes` is `None` when no file was made.
 #[derive(Debug)]
 pub struct BeginFault {
     pub cause: RecordingFault,
     pub frames: u64,
     pub bytes: u64,
+    pub file_bytes: Option<u64>,
 }
 
 
@@ -132,7 +136,6 @@ pub struct Live<'run> {
     pub recording: RecordingEnd,
     pub ends: Ends<'run>,
     pub state: SessionState,
-    pub note: Option<&'static str>,
     pub resizes_refused: u32,
 }
 

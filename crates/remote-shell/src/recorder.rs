@@ -107,7 +107,22 @@ pub fn spawn_named(job: Job) -> io::Result<()> {
 }
 
 
-/// The slot is reserved first, then the thread spawned (an OS refusal is an error, never a panic); a refusal gives the slot back.
+/// Spawns the thread for a slot the caller already holds (an OS refusal is an error, never a panic); a refusal gives the slot back.
+pub fn start_recorder_held(
+    spawn: SpawnFn,
+    guard: SlotGuard,
+    file: Box<dyn Write + Send>,
+    sync: SyncFn,
+    capacity: usize,
+) -> Result<Recorder, RecorderError> {
+    let (sender, frames) = bounded(capacity);
+    let (done_sender, done) = bounded(1);
+    spawn(Box::new(move || recorder_main(frames, file, sync, done_sender, guard))).map_err(|error| RecorderError::Spawn(error.kind()))?;
+    Ok(Recorder { sender, done })
+}
+
+
+/// The slot is reserved first, then the thread spawned.
 pub fn start_recorder_with(
     spawn: SpawnFn,
     slots: &RecorderSlots,
@@ -115,11 +130,7 @@ pub fn start_recorder_with(
     sync: SyncFn,
     capacity: usize,
 ) -> Result<Recorder, RecorderError> {
-    let guard = reserve_slot(slots)?;
-    let (sender, frames) = bounded(capacity);
-    let (done_sender, done) = bounded(1);
-    spawn(Box::new(move || recorder_main(frames, file, sync, done_sender, guard))).map_err(|error| RecorderError::Spawn(error.kind()))?;
-    Ok(Recorder { sender, done })
+    start_recorder_held(spawn, reserve_slot(slots)?, file, sync, capacity)
 }
 
 

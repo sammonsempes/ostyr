@@ -172,8 +172,8 @@ pub type ResizeSink<'run> = dyn FnMut(u32, u32) -> Result<(), crate::bridge_mode
 pub type CloseRow<'run> = dyn FnMut(&crate::store_model::CloseRecord) -> Result<(), StoreError> + 'run;
 
 
-/// Closes the register row with no recording: `(reason, closed_at)`.
-pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds) -> Result<(), StoreError> + 'run;
+/// Closes the register row with no proved recording: `(reason, closed_at, bytes of the file left on disk)`, `None` when no file was made.
+pub type CloseBare<'run> = dyn FnMut(crate::session::CloseReason, Seconds, Option<u64>) -> Result<(), StoreError> + 'run;
 
 
 /// Audits one named event of a session: `(action, session id)`.
@@ -198,3 +198,8 @@ pub type SendFn = fn(&crate::recorder_model::Recorder, Vec<u8>, std::time::Durat
 
 
 pub type FinishFn = fn(crate::recorder_model::Recorder, std::time::Duration) -> crate::recorder_model::FinishReport;
+
+
+/// Opens a name relative to a directory handle: `openat` in production, a double in a test.
+#[cfg(unix)]
+pub type OpenAtFn = fn(&std::fs::File, &str, rustix::fs::OFlags, rustix::fs::Mode) -> std::io::Result<std::fs::File>;

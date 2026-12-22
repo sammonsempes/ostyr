@@ -64,7 +64,7 @@ const LONG_SUBJECT: usize = 256;
 const FRAMES_IN_RECORDING: usize = 3;
 
 
-const TOKENS: usize = 14;
+const TOKENS: usize = 15;
 
 
 const IDX2: usize = 2;
@@ -748,14 +748,14 @@ fn the_second_migration_refuses_truncate_and_pins_the_reason_tokens() -> TestRes
 const THIRD_MIGRATION: usize = 2;
 
 
-const LAST_MIGRATION: usize = 11;
+const LAST_MIGRATION: usize = 12;
 
 
 #[test]
 fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
     let last = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?;
-    assert_eq!(last.version, "rshell_0012");
-    assert!(last.sql.contains("DROP CONSTRAINT remote_shell_sessions_close_reason_token"));
+    assert_eq!(last.version, "rshell_0013");
+    assert!(last.sql.contains("DROP CONSTRAINT IF EXISTS remote_shell_sessions_close_reason_token"));
     let listed = last
         .sql
         .split("IN (")
@@ -768,6 +768,31 @@ fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestRe
     in_rust.sort();
     assert_eq!(in_sql, in_rust);
     assert!(in_rust.contains(&"issue_failed".to_owned()) && in_rust.contains(&"abandoned".to_owned()));
+    Ok(())
+}
+
+
+/// The statements themselves run on a real PostgreSQL in `tests/recording-live.sh`.
+#[test]
+fn the_recording_migration_can_run_twice_and_compares_whole_rows_after_the_close() -> TestResult {
+    let sql = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?.sql;
+    let count = |text: &str| sql.matches(text).count();
+    assert_eq!(count("ADD COLUMN"), count("ADD COLUMN IF NOT EXISTS"));
+    assert_eq!(count("CREATE INDEX"), count("CREATE INDEX IF NOT EXISTS"));
+    assert_eq!(count("DROP CONSTRAINT"), count("DROP CONSTRAINT IF EXISTS"));
+    assert_eq!(count("ADD CONSTRAINT"), count("DROP CONSTRAINT"));
+    for column in [
+        "recording_partial_hash",
+        "recording_partial_bytes",
+        "recording_deleted_at",
+        "recording_file_bytes",
+    ] {
+        assert_eq!(count(&format!("ADD COLUMN IF NOT EXISTS {column} ")), 1, "{column}");
+    }
+    assert!(sql.contains("(to_jsonb(NEW) - 'recording_deleted_at') IS DISTINCT FROM (to_jsonb(OLD) - 'recording_deleted_at')"));
+    assert!(sql.contains("close_reason IS NOT DISTINCT FROM 'abandoned'"));
+    assert!(sql.contains("SET search_path = pg_catalog, public, pg_temp"));
+    assert!(CLOSE_SQL.contains("recording_bytes = $7, recording_file_bytes = $7 WHERE"));
     Ok(())
 }
 
@@ -789,7 +814,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0009",
             "rshell_0010",
             "rshell_0011",
-            "rshell_0012"
+            "rshell_0012",
+            "rshell_0013"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());
@@ -850,6 +876,7 @@ fn each_close_reason_has_its_own_lowercase_token() -> TestResult {
         reason_token(CloseReason::UnauthenticatedEnd),
         reason_token(CloseReason::FrameError),
         reason_token(CloseReason::CountMismatch),
+        reason_token(CloseReason::Oversized),
     ];
     let distinct: std::collections::BTreeSet<&str> = tokens.iter().copied().collect();
     assert_eq!(distinct.len(), TOKENS);
@@ -1097,5 +1124,17 @@ fn every_statement_is_scoped_by_the_tenant() -> TestResult {
         assert!(sql.contains("WHERE tenant = $1 AND"), "{sql}");
     }
     assert!(OPEN_SQL.contains("VALUES ($1,"));
+    Ok(())
+}
+
+
+#[test]
+fn the_recording_migration_keeps_the_size_check_and_refuses_a_mark_on_an_open_row() -> TestResult {
+    let migration = MIGRATIONS.iter().find(|found| found.version == "rshell_0013").ok_or("rshell_0013")?;
+    let range = "ADD CONSTRAINT remote_shell_sessions_file_bytes_range CHECK (recording_file_bytes >= 0);";
+    assert!(migration.sql.contains(range));
+    assert!(migration
+        .sql
+        .contains("ELSIF NEW.recording_deleted_at IS NOT NULL\n        OR NEW.tenant"));
     Ok(())
 }

@@ -2,7 +2,7 @@ use crate::types::FailPlan;
 use core_pg::scope::{tenant_of, TenantScope};
 use remote_shell::approval::LIST_SQL as APPROVALS_SQL;
 use remote_shell::error::StoreError;
-use remote_shell::open_store::{CLOSE_WITHOUT_RECORDING_SQL, OPEN_FROM_REQUEST_SQL};
+use remote_shell::open_store::{CLOSE_UNPROVED_SQL, CLOSE_WITHOUT_RECORDING_SQL, OPEN_FROM_REQUEST_SQL};
 use remote_shell::request::{kind_token, READ_SQL};
 use remote_shell::request_model::{RequestRow, RequestState};
 use remote_shell::sign::{CLAIM_SQL, SEQUENCE_SQL, SIGN_STATE_SQL};
@@ -39,6 +39,9 @@ const PARAM_EXPIRES_AT: usize = 10;
 
 
 const PARAM_KEY: usize = 11;
+
+
+const PARAM_FILE_BYTES: usize = 3;
 
 
 const PARAM_REASON: usize = 2;
@@ -301,6 +304,9 @@ pub fn close(db: &mut Db, tenant: &str, params: &[Param]) -> Result<Vec<Row>, St
     let session = text(params, 0)?;
     let at = int(params, 1)?;
     let reason = text(params, PARAM_REASON)?;
+    if params.len() > PARAM_FILE_BYTES {
+        int(params, PARAM_FILE_BYTES)?;
+    }
     let found = db
         .sessions
         .iter_mut()
@@ -324,7 +330,7 @@ pub fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result
         _ if statement.sql == CLAIM_SQL => claim(db, tenant, &statement.params),
         _ if statement.sql == SIGN_STATE_SQL => state(db, tenant, &statement.params),
         _ if statement.sql == SEQUENCE_SQL => sequence(db, tenant, &statement.params),
-        _ if statement.sql == CLOSE_WITHOUT_RECORDING_SQL => close(db, tenant, &statement.params),
+        _ if [CLOSE_WITHOUT_RECORDING_SQL, CLOSE_UNPROVED_SQL].contains(&statement.sql) => close(db, tenant, &statement.params),
         _ => Err(poisoned()),
     }
 }
