@@ -1,11 +1,14 @@
+use crate::run::{no_systemctl, unit_reads_inactive, NO_INSTALL_ROOT};
+use crate::support::{scoped_logging, unused_root};
 use crate::types::TestResult;
 use agent_channel::agent_app::{AgentFile, ResetMemory};
+use agent_channel::blocking::spawn_named;
 use agent_channel::model::Executors;
 use agent_channel::relay::HoldDown;
 use agent_channel::server_app::{bind_server, file_sources, run_server, ServerFile};
 use agent_channel::spool_dirs::open_spool_dirs;
 use agent_channel::types::PauseFuture;
-use agent_linux::app::{run_agent_cycles, run_once};
+use agent_linux::app::{run_agent_cycles, run_linux_with, run_once, Injected, UpdateInjection};
 use agent_linux::dispatch::AGENT_LINUX_VERSION;
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
@@ -238,4 +241,83 @@ fn versioned() -> Executors<'static> {
         version: AGENT_LINUX_VERSION,
         ..Executors::default()
     }
+}
+
+
+fn agent_yaml(agent: &AgentFile) -> String {
+    format!(
+        "server: {}\nserver_name: {}\ncertificate: {}\nkey: {}\nplatform_ca: {}\ntenant: {}\nagent_id: {}\nkeys_file: {}\nstate_file: {}\naudit_file: {}\nspool_file: {}\nsequence_file: {}\nexecuted_file: {}\n",
+        agent.server,
+        agent.server_name,
+        agent.certificate.display(),
+        agent.key.display(),
+        agent.platform_ca.display(),
+        agent.tenant,
+        agent.agent_id,
+        agent.keys_file.display(),
+        agent.state_file.display(),
+        agent.audit_file.display(),
+        agent.spool_file.display(),
+        agent.sequence_file.display(),
+        agent.executed_file.display()
+    )
+}
+
+
+#[tokio::test]
+async fn the_successful_agent_runs_reach_the_totals_of_the_linux_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let Carrier { server, mut agent } = carrier(dir.path())?;
+    let listener = bind_server(&server).await?;
+    agent.server = listener.local_addr()?.to_string();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(run_server(
+        server.clone(),
+        listener,
+        None,
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "stop sender dropped");
+            }
+        }),
+        file_sources(&server)?,
+        None,
+    ));
+    let agent_file = write_file(dir.path(), "agent.yaml", &agent_yaml(&agent), PRIVATE_MODE)?;
+    let root = dir.path().display();
+    let settings = format!(
+        "agent_file: {}\nexport_path: {root}/export.json\ncursor_file: {root}/cursor\naudit_file: {root}/linux-audit\ncredentials_path: {root}/process-cred\n",
+        agent_file.display()
+    );
+    let config = write_file(dir.path(), "linux.yaml", &settings, PRIVATE_MODE)?;
+    let totals = timeout(
+        Duration::from_secs(HANG_GUARD_SECONDS),
+        run_linux_with(
+            &config,
+            CYCLE_RUNS,
+            &instant_pause,
+            no_systemctl,
+            std::future::pending(),
+            Injected {
+                desktop_root: unused_root(),
+                desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+                read_cgroup: agent_linux::kill::read_proc_file,
+                probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+                spawn: spawn_named,
+                site: agent_linux::site_drain::production_site_config(),
+                journal: agent_linux::journal::run_journalctl,
+                install_root: PathBuf::from(NO_INSTALL_ROOT),
+                update: UpdateInjection {
+                    unit_run: unit_reads_inactive,
+                    ..agent_linux::app::production_update()
+                },
+            },
+        ),
+    )
+    .await??;
+    stop.send(()).map_err(|()| "server already stopped")?;
+    timeout(Duration::from_secs(HANG_GUARD_SECONDS), handle).await???;
+    assert_eq!(totals.agent_runs, CYCLE_RUNS);
+    Ok(())
 }

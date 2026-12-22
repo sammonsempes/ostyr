@@ -303,11 +303,11 @@ pub fn read_identity(root: &Path, read: ReadFn) -> HostIdentity {
 }
 
 
-/// The real call, for production: whether a path exists, a final symlink not followed; any error but a missing path is returned.
+/// The real call, for production: whether a path exists, a final symlink not followed; a path below something that is not a directory does not exist, any other error is returned.
 pub fn path_exists(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -384,8 +384,12 @@ pub fn read_interfaces(root: &Path, read: ReadFn, exists: ExistsFn, list: ListFn
     if over_cap {
         tracing::warn!(entries, physical_count, "network interface cap exceeded, no network keys");
     }
+    let probe_error = probes
+        .iter()
+        .find_map(|(_, probe)| probe.as_ref().err())
+        .map(|error| tracing::field::debug(error.kind()));
     if refused + unread > 0 {
-        tracing::warn!(refused, unread, "network interfaces refused or unread");
+        tracing::warn!(refused, unread, probe_error, "network interfaces refused or unread");
     }
     InterfaceSurvey {
         refused,
