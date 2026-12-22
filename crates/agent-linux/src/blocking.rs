@@ -107,3 +107,9 @@ pub const OBSERVE_SITE: &str = "relay_observe";
 
 
 pub const OBSERVE_THREAD: &str = "relay-observe";
+
+
+pub const DOCKER_SITE: &str = "docker_logs_round";
+
+
+pub const DOCKER_THREAD: &str = "docker-logs-round";

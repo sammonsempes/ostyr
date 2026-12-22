@@ -32,6 +32,8 @@ pub enum NormaliseError {
     Journal(#[source] JournalFault),
     #[error("invalid Unbound log line: {0}")]
     Dns(#[source] DnsError),
+    #[error("invalid Docker log line: {0}")]
+    Docker(#[source] DockerFault),
     #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy|journald|dns]")]
     Usage,
     #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec, caddy, journald or dns)")]
@@ -150,4 +152,23 @@ pub enum DnsError {
     BadTimestamp,
     #[error("the line does not hold the exact field count of its kind")]
     BadFieldCount,
+}
+
+
+#[derive(Debug, Error)]
+pub enum DockerFault {
+    #[error("bad_json")]
+    BadJson,
+    #[error("duplicate_key")]
+    DuplicateKey,
+    #[error("missing_log")]
+    MissingLog,
+    #[error("bad_time")]
+    BadTime,
+    #[error("bad_stream")]
+    BadStream,
+    #[error("too_long")]
+    TooLong,
+    #[error("bad_container_id")]
+    BadContainerId,
 }

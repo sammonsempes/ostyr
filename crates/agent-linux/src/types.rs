@@ -3,9 +3,9 @@ use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::model::{
-    CommandSpec, Cursor, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LinuxFile, MetricsSettings, OsquerySettings,
-    Package, PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, SensorSettings, SourceSettings, StateDir, SuricataSettings,
-    UpdateSettings,
+    CommandSpec, Cursor, DockerLogsSettings, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LinuxFile,
+    MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, SensorSettings, SourceSettings,
+    StateDir, SuricataSettings, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -91,6 +91,13 @@ pub type SharedJournal = Arc<ArcSwap<JournalSettings>>;
 
 
 pub type SharedSuricata = Arc<ArcSwap<SuricataSettings>>;
+
+
+pub type SharedDocker = Arc<ArcSwap<DockerLogsSettings>>;
+
+
+/// Stores the cursor of an EVE follower and returns 1 when the store failed, 0 when it held.
+pub type StoreCursorFn = fn(&crate::model::SuricataEnv, &crate::suricata::StateNames, &ndr::model::Follower) -> Result<u64, SourceError>;
 
 
 /// Receives each line of a `journalctl` run; `Ok(false)` stops the run, an error ends it and is returned.

@@ -19,6 +19,8 @@ mod desktop_session;
 mod desktop_unit;
 #[cfg(target_os = "linux")]
 mod dispatch;
+mod docker_logs;
+mod docker_names;
 mod exec_events;
 mod exec_probe;
 mod file_canary;

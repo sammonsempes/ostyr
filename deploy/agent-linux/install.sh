@@ -393,6 +393,7 @@ DECOY_WHY=""
 DECOY_STATE=""
 DECOY_CARRY=""
 SURICATA_CARRY=""
+DOCKER_CARRY=""
 LINUX_EXISTING=""
 
 is_closed_root_dir() {
@@ -442,6 +443,7 @@ carry_existing_sections() {
     LINUX_EXISTING="$BUNDLE_COPY/render/linux.existing"
     DECOY_CARRY="$BUNDLE_COPY/render/decoys.carried"
     SURICATA_CARRY="$BUNDLE_COPY/render/suricata.carried"
+    DOCKER_CARRY="$BUNDLE_COPY/render/docker.carried"
     : >"$LINUX_EXISTING"
     if [ -e "$existing" ]; then cat "$existing" >"$LINUX_EXISTING"; fi
     awk '
@@ -456,6 +458,11 @@ carry_existing_sections() {
         section && /^[^ \t]/ { section = 0 }
         section { print }
     ' "$LINUX_EXISTING" >"$SURICATA_CARRY"
+    awk '
+        /^["'"'"']?docker_logs["'"'"']? *:/ && !done { section = 1; done = 1; print; next }
+        section && /^[^ \t]/ { section = 0 }
+        section { print }
+    ' "$LINUX_EXISTING" >"$DOCKER_CARRY"
 }
 
 decoys_block() {
@@ -490,6 +497,7 @@ sensor:
   max_restarts_per_hour: 0
 YAML
     cat "$SURICATA_CARRY"
+    cat "$DOCKER_CARRY"
 }
 
 plant_decoys() {

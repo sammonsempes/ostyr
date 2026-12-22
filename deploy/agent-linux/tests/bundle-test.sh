@@ -1064,6 +1064,14 @@ decoy_suricata_section_carried_twice() {
     install_into_root && install_into_root && [ "$(grep -c '^suricata:' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] && ! grep -q '^other' "$ROOT/etc/ostyr/linux.yaml"
 }
 
+decoy_docker_logs_section_carried() {
+    local section=$'docker_logs:\n  enabled: true\n  containers_dir: /srv/docker/containers\n'
+    root_with_linux_yaml "suricata:\n  enabled: true\n$section"
+    install_into_root && install_into_root || return 1
+    [ "$(sed -n '/^docker_logs:/,$p' "$ROOT/etc/ostyr/linux.yaml")" = "${section%$'\n'}" ] && [ "$(grep -c '^docker_logs:' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ] &&
+        [ "$(grep -c '^suricata:' "$ROOT/etc/ostyr/linux.yaml")" -eq 1 ]
+}
+
 decoy_operator_setting_carried() {
     root_with_linux_yaml 'exec_probe:\n  enabled: true\n  decoys:\n    - /opt/operator-decoy\n    - /opt/second\njournal:\n  enabled: false\n'
     install_into_root || return 1
@@ -1309,6 +1317,7 @@ expect "decoys: a real file at a decoy path is kept and not listed" decoy_real_f
 expect "decoys: an absent home is skipped by name and not created" decoys_absent_home_is_skipped
 expect "decoys: the suricata section is carried over byte for byte, once" decoy_suricata_section_carried
 expect "decoys: the suricata section survives a second run" decoy_suricata_section_carried_twice
+expect "decoys: the docker_logs section is carried over byte for byte, once" decoy_docker_logs_section_carried
 expect "decoys: an operator's exec_probe.decoys is carried over and ours not listed" decoy_operator_setting_carried
 expect "decoys: a symlinked linux.yaml is refused by name before any write" decoy_linux_yaml_symlink_refused
 expect "decoys: the classification never opens a decoy" decoy_installer_never_opens_a_decoy

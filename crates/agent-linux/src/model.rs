@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::net::IpAddr;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -224,6 +225,39 @@ pub const MAX_SURICATA_EVENTS_PER_ROUND: u64 = 100_000;
 
 
 pub const DEFAULT_SURICATA_EVE_PATH: &str = "/var/log/suricata/eve.json";
+
+
+pub const MIN_DOCKER_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_DOCKER_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const MAX_DOCKER_INTERVAL_SECONDS: u64 = 3_600;
+
+
+pub const MIN_DOCKER_EVENTS_PER_ROUND: u64 = 1;
+
+
+pub const DEFAULT_DOCKER_EVENTS_PER_ROUND: u64 = 5_000;
+
+
+pub const MAX_DOCKER_EVENTS_PER_ROUND: u64 = 100_000;
+
+
+pub const MIN_DOCKER_FILES: u64 = 1;
+
+
+pub const DEFAULT_DOCKER_FILES: u64 = 128;
+
+
+pub const MAX_DOCKER_FILES: u64 = 512;
+
+
+pub const MAX_DOCKER_EXCLUDE_IDS: usize = 64;
+
+
+pub const DEFAULT_DOCKER_CONTAINERS_DIR: &str = "/var/lib/docker/containers";
 
 
 pub const MIN_UPDATE_INTERVAL_SECONDS: u64 = 300;
@@ -540,11 +574,12 @@ pub struct SuricataCounts {
 }
 
 
-/// The followed file kept between rounds, with the path it was opened from.
+/// The followed file kept between rounds, with the path it was opened from and the position its cursor file holds.
 #[derive(Clone, Debug)]
 pub struct SuricataHeld {
     pub path: PathBuf,
     pub follower: ndr::model::Follower,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -559,6 +594,131 @@ pub struct SuricataRound {
 /// Where the EVE source writes: the cursor lives in the held state directory under the file name of `cursor_file`.
 #[derive(Clone, Debug)]
 pub struct SuricataEnv {
+    pub spool: PathBuf,
+    pub sending: PathBuf,
+    pub cursor_file: PathBuf,
+    pub state: Arc<StateDir>,
+    pub lock: SpoolLock,
+    pub line_limit: usize,
+    pub spawn: SpawnFn,
+    pub host: Option<String>,
+    pub store: crate::types::StoreCursorFn,
+}
+
+
+/// The live-reloaded Docker log source: off until an operator turns it on, the containers directory, seconds between rounds, lines per round, followers kept and container ids never followed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct DockerLogsSettings {
+    pub enabled: bool,
+    pub containers_dir: PathBuf,
+    pub interval_seconds: u64,
+    pub max_events_per_round: u64,
+    pub max_files: u64,
+    pub exclude_ids: Vec<String>,
+}
+
+
+impl Default for DockerLogsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            containers_dir: PathBuf::from(DEFAULT_DOCKER_CONTAINERS_DIR),
+            interval_seconds: DEFAULT_DOCKER_INTERVAL_SECONDS,
+            max_events_per_round: DEFAULT_DOCKER_EVENTS_PER_ROUND,
+            max_files: DEFAULT_DOCKER_FILES,
+            exclude_ids: Vec::new(),
+        }
+    }
+}
+
+
+/// What the Docker log source counted; nothing here holds log text, a path or a name a container chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockerCounts {
+    pub spooled: u64,
+    pub unparsed: u64,
+    pub too_long: u64,
+    pub malformed: u64,
+    pub oversized: u64,
+    pub over_cap: u64,
+    pub spool_full: u64,
+    pub dir_missing: u64,
+    pub dir_refused: u64,
+    pub scan_truncated: u64,
+    pub files_over_cap: u64,
+    pub excluded: u64,
+    pub no_log: u64,
+    pub open_refused: u64,
+    pub cursor_invalid: u64,
+    pub cursor_failed: u64,
+    pub cursors_dropped: u64,
+    pub rotations: u64,
+    pub truncated: u64,
+    pub rotated_while_down: u64,
+    pub successors_refused: u64,
+    pub successors_missed: u64,
+    pub rotated_unread_bytes: u64,
+    pub missed_bytes: u64,
+    pub read_failed: u64,
+    pub names_unreadable: u64,
+    pub names_too_big: u64,
+    pub names_bad_json: u64,
+    pub names_mismatch: u64,
+    pub names_too_many_labels: u64,
+    pub names_refused: u64,
+}
+
+
+/// The name and the Compose service a container's creator chose, the rounds since they were read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockerNames {
+    pub container: Option<String>,
+    pub service: Option<String>,
+    pub age: u32,
+}
+
+
+/// One followed container: its log follower, the directory handle every open of its log goes through, and the rounds it has not grown.
+#[derive(Clone, Debug)]
+pub struct DockerFollowed {
+    pub follower: ndr::model::Follower,
+    pub dir: Arc<OwnedFd>,
+    pub idle_rounds: u32,
+    pub names: DockerNames,
+}
+
+
+/// The followers kept between rounds by container id, the containers directory they came from, the rounds a cursor file has had no container and the rounds run (the drain start rotates by it).
+#[derive(Clone, Debug)]
+pub struct DockerHeld {
+    pub containers_dir: PathBuf,
+    pub rounds: u64,
+    pub followers: BTreeMap<String, DockerFollowed>,
+    pub gone: BTreeMap<String, u32>,
+}
+
+
+/// What one round gave: its counts and what to keep for the next round.
+#[derive(Debug)]
+pub struct DockerRound {
+    pub counts: DockerCounts,
+    pub held: DockerHeld,
+}
+
+
+/// A container directory the scan accepted: its id, its device and modification time (the handle is closed again, so a scan holds one descriptor at a time).
+#[derive(Debug)]
+pub struct DockerFound {
+    pub id: String,
+    pub device: u64,
+    pub modified: i64,
+}
+
+
+/// Where the Docker source writes: one cursor file per container, named after `cursor_file` and the container id, in the held state directory.
+#[derive(Clone, Debug)]
+pub struct DockerEnv {
     pub spool: PathBuf,
     pub sending: PathBuf,
     pub cursor_file: PathBuf,
@@ -915,6 +1075,8 @@ pub struct LinuxFile {
     pub journal: JournalSettings,
     #[serde(default)]
     pub suricata: SuricataSettings,
+    #[serde(default)]
+    pub docker_logs: DockerLogsSettings,
     #[serde(default)]
     pub osquery: OsquerySettings,
     #[serde(default)]

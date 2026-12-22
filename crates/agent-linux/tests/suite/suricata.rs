@@ -1,5 +1,5 @@
 use crate::support::{captured_logs, captured_logs_at, scoped_logging};
-use crate::types::TestResult;
+use crate::types::{CursorPreparation, TestResult};
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::PauseFuture;
@@ -11,16 +11,17 @@ use agent_linux::model::{
 };
 use agent_linux::settings::{add_suricata_subscriber, invalid_suricata_settings, open_settings_engine};
 use agent_linux::suricata::{
-    add_counts, check_owner, classify, commit, eve_limits, follow_counts, log_counts, note_skipped, open_owned_eve, owner_trusted, round_ticks,
-    run_suricata, state_names, suricata_pause, suricata_round, suricata_spool_cap, SuricataProgress, ALERT_DATASET,
-    SURICATA_DISABLED_RECHECK_SECONDS, SURICATA_LINE_BYTES, SURICATA_SPOOL_DIVISOR, SURICATA_TICK_LINES,
+    add_counts, check_owner, classify, commit, eve_limits, follow_counts, log_counts, note_skipped, open_followed, open_owned_eve, owner_trusted,
+    position, round_tick_lines, round_ticks, run_suricata, state_names, store_cursor, suricata_pause, suricata_round, suricata_spool_cap, tick,
+    tick_lines, StateNames, SuricataProgress, ALERT_DATASET, SURICATA_DISABLED_RECHECK_SECONDS, SURICATA_LINE_BYTES, SURICATA_SPOOL_DIVISOR,
+    SURICATA_TICK_LINES,
 };
 use agent_linux::types::{SharedSource, SharedSuricata};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::reload::{reload, ReloadOutcome};
 use ndr::follow::{follow_tick_with, resume};
-use ndr::model::FollowCounts;
+use ndr::model::{FollowCounts, Follower};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -35,7 +36,7 @@ use tempfile::{tempdir, TempDir};
 const BIG_SPOOL: u64 = 100_000_000;
 
 
-const LINE_LIMIT: usize = 1_000_000;
+const LINE_LIMIT: usize = 100_000;
 
 
 const SMALL_LINE_LIMIT: usize = 100;
@@ -98,7 +99,20 @@ const WORLD_READABLE: u32 = 0o644;
 const IMPOSSIBLE_CURSOR: &str = r#"{"inode":1,"device":1,"head_len":5,"head_sha256":"x","offset":0,"tail_len":0,"tail_sha256":"x"}"#;
 
 
-struct Rig {
+const STORE_MARKER: &str = "stores";
+
+
+fn counting_store(env: &SuricataEnv, names: &StateNames, follower: &Follower) -> Result<u64, SourceError> {
+    let mut marker = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(env.cursor_file.with_file_name(STORE_MARKER))?;
+    writeln!(marker, "store")?;
+    store_cursor(env, names, follower)
+}
+
+
+pub struct Rig {
     dir: TempDir,
     env: SuricataEnv,
     eve: PathBuf,
@@ -117,6 +131,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
         host: None,
+        store: counting_store,
     };
     let eve = dir.path().join("eve.json");
     Ok(Rig { dir, env, eve })
@@ -594,9 +609,11 @@ fn a_read_failure_ends_the_round_counted_and_keeps_the_follower() -> TestResult 
     let _log = scoped_logging();
     let rig = rig()?;
     let follower = ndr::follow::follower_on(Arc::new(File::open(rig.dir.path())?))?;
+    let stored = position(&follower);
     let held = SuricataHeld {
         path: rig.eve.clone(),
         follower,
+        stored,
     };
     let (counts, kept) = next_round(&rig, &enabled(&rig.eve), Some(held))?;
     assert_eq!((counts.read_failed, counts.spooled), (1, 0));
@@ -687,23 +704,39 @@ fn counts_add_field_by_field() -> TestResult {
 
 #[test]
 fn the_bounds_pause_and_spool_share_follow_the_settings() -> TestResult {
-    let limits = eve_limits();
+    let limits = eve_limits(THREE as usize);
+    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, SURICATA_LINE_BYTES));
     assert_eq!(
-        (limits.max_lines_per_tick, limits.max_line_bytes),
-        (SURICATA_TICK_LINES, SURICATA_LINE_BYTES)
+        (
+            tick_lines(BIG_SPOOL, LINE_LIMIT, usize::MAX),
+            tick_lines(BIG_SPOOL, LINE_LIMIT, THREE as usize),
+            tick_lines(1, LINE_LIMIT, usize::MAX),
+            tick_lines(THREE * (LINE_LIMIT as u64 + 1), LINE_LIMIT, usize::MAX)
+        ),
+        (SURICATA_TICK_LINES, THREE as usize, 1, THREE as usize)
     );
+    assert_eq!(tick_lines(THREE * LINE_LIMIT as u64 + TWO, LINE_LIMIT, usize::MAX), TWO as usize);
+    let rig = rig()?;
+    assert_eq!(
+        round_tick_lines(&rig.env, &SuricataSettings::default(), THREE * (LINE_LIMIT as u64 + 1)),
+        THREE as usize
+    );
+    assert_eq!(round_tick_lines(&rig.env, &SuricataSettings::default(), BIG_SPOOL), SURICATA_TICK_LINES);
     let defaults = SuricataSettings::default();
     assert!(!defaults.enabled);
     assert_eq!(defaults.eve_path, PathBuf::from(DEFAULT_SURICATA_EVE_PATH));
     assert_eq!(
-        round_ticks(&defaults),
+        round_ticks(&defaults, SURICATA_TICK_LINES),
         DEFAULT_SURICATA_EVENTS_PER_ROUND.div_ceil(SURICATA_TICK_LINES as u64)
     );
     assert_eq!(
-        round_ticks(&SuricataSettings {
-            max_events_per_round: 1,
-            ..defaults.clone()
-        }),
+        round_ticks(
+            &SuricataSettings {
+                max_events_per_round: 1,
+                ..defaults.clone()
+            },
+            SURICATA_TICK_LINES
+        ),
         1
     );
     assert_eq!(
@@ -975,15 +1008,17 @@ fn a_tick_carrying_lost_bytes_adds_them_to_the_round_counts() -> TestResult {
     let rig = rig()?;
     write_lines(&rig.eve, &[alert(1)])?;
     let names = state_names(&rig.env)?;
-    let limits = eve_limits();
+    let limits = eve_limits(SURICATA_TICK_LINES);
     let (follower, _) = resume(&rig.eve, None, &limits)?;
     let mut ticked = follow_tick_with(&rig.eve, &follower, &limits, open_owned_eve)?;
     ticked.counts.rotated_unread_bytes = UNREAD_BYTES;
     ticked.counts.missed_bytes = MISSED_BYTES;
+    let stored = position(&follower);
     let start = SuricataProgress {
         follower,
         counts: SuricataCounts::default(),
         done: false,
+        stored,
     };
     let done = commit(&rig.env, &names, BIG_SPOOL, start, ticked)?;
     assert_eq!((done.counts.rotated_unread_bytes, done.counts.missed_bytes), (UNREAD_BYTES, MISSED_BYTES));
@@ -1006,5 +1041,465 @@ fn classification_without_a_host_name_adds_none() -> TestResult {
     let (kept, _) = classify(&[alert(1)], LINE_LIMIT, None)?;
     let event: serde_json::Value = serde_json::from_str(kept.first().ok_or("no event")?)?;
     assert!(event.pointer("/host/name").is_none());
+    Ok(())
+}
+
+
+const PAYLOAD_BYTES: usize = 10_240;
+
+
+const ALERT_COUNT: u64 = 20;
+
+
+const FIRST_ALERT: u64 = 10;
+
+
+const ROUNDS: usize = 12;
+
+
+fn heavy_alert(id: u64) -> String {
+    let mut line = alert(id);
+    line.pop();
+    format!(r#"{line},"payload_printable":"{}"}}"#, "p".repeat(PAYLOAD_BYTES))
+}
+
+
+#[test]
+fn ticks_of_large_alerts_that_exceed_the_share_arrive_whole_over_several_rounds() -> TestResult {
+    let _log = scoped_logging();
+    let probe = rig()?;
+    write_lines(&probe.eve, &[heavy_alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let width = fs::read_to_string(&probe.env.spool)?.trim_end().len();
+    let mut rig = rig()?;
+    rig.env.line_limit = width;
+    let cap = FOUR * (width as u64 + 1);
+    let alerts: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(heavy_alert).collect();
+    write_lines(&rig.eve, &alerts)?;
+    let settings = enabled(&rig.eve);
+    let first = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!((first.counts.spooled, first.counts.spool_full), (FOUR, 1));
+    let (mut seen, mut held) = (rule_ids(&rig)?, first.held);
+    fs::remove_file(&rig.env.spool)?;
+    for _ in 0..ROUNDS {
+        let done = suricata_round(&rig.env, &settings, cap, held)?;
+        assert!(done.counts.spooled <= FOUR);
+        seen.extend(rule_ids(&rig)?);
+        fs::remove_file(&rig.env.spool).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
+        held = done.held;
+    }
+    let expected: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(|id| id.to_string()).collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_round_reads_exactly_the_round_budget_in_ticks_sized_to_the_share() -> TestResult {
+    let _log = scoped_logging();
+    let probe = rig()?;
+    write_lines(&probe.eve, &[alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let width = fs::read_to_string(&probe.env.spool)?.trim_end().len();
+    let mut rig = rig()?;
+    rig.env.line_limit = width * FOUR as usize;
+    let cap = THREE * (rig.env.line_limit as u64 + 1);
+    let alerts: Vec<String> = (FIRST_ALERT..FIRST_ALERT + ALERT_COUNT).map(alert).collect();
+    write_lines(&rig.eve, &alerts)?;
+    let settings = SuricataSettings {
+        max_events_per_round: NINE,
+        ..enabled(&rig.eve)
+    };
+    let done = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!(done.counts.spooled, NINE);
+    assert_eq!(rule_ids(&rig)?.len(), NINE as usize);
+    Ok(())
+}
+
+
+const SMALL_TICK_LINE_LIMIT: usize = 1_000_000;
+
+
+const SMALL_TICK_CAP: u64 = 3_000_003;
+
+
+const ALL_ALERTS: u64 = 18;
+
+
+const SIX_TICKS: usize = 6;
+
+
+fn small_tick_rig() -> Result<Rig, Box<dyn std::error::Error>> {
+    let mut rig = rig()?;
+    rig.env.line_limit = SMALL_TICK_LINE_LIMIT;
+    Ok(rig)
+}
+
+
+fn alert_range(first: u64, last: u64) -> Vec<String> {
+    (first..=last).map(alert).collect()
+}
+
+
+fn stores(rig: &Rig) -> usize {
+    fs::read_to_string(rig.dir.path().join(STORE_MARKER)).map_or(0, |text| text.lines().count())
+}
+
+
+fn stored_cursor(rig: &Rig) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(rig.dir.path().join(CURSOR_NAME))?)?)
+}
+
+
+fn cursor_number(rig: &Rig, key: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    stored_cursor(rig)?.get(key).and_then(Value::as_u64).ok_or_else(|| "no number".into())
+}
+
+
+fn ids(first: u64, last: u64) -> Vec<String> {
+    (first..=last).map(|id| id.to_string()).collect()
+}
+
+
+#[test]
+fn a_round_of_six_ticks_stores_the_cursor_once_at_the_end_of_the_file() -> TestResult {
+    let _log = scoped_logging();
+    let rig = small_tick_rig()?;
+    assert_eq!(round_tick_lines(&rig.env, &SuricataSettings::default(), SMALL_TICK_CAP), THREE as usize);
+    write_lines(&rig.eve, &alert_range(1, ALL_ALERTS))?;
+    let done = suricata_round(&rig.env, &enabled(&rig.eve), SMALL_TICK_CAP, None)?;
+    assert_eq!(done.counts.spooled, ALL_ALERTS);
+    assert_eq!(stores(&rig), 1);
+    assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    assert_eq!(rule_ids(&rig)?, ids(1, ALL_ALERTS));
+    Ok(())
+}
+
+
+#[test]
+fn a_rotation_inside_a_round_stores_once_at_the_switch_and_once_at_the_end() -> TestResult {
+    let _log = scoped_logging();
+    let rig = small_tick_rig()?;
+    let settings = enabled(&rig.eve);
+    write_lines(&rig.eve, &alert_range(1, NINE))?;
+    let first = suricata_round(&rig.env, &settings, SMALL_TICK_CAP, None)?;
+    assert_eq!(stores(&rig), 1);
+    let rotated = rig.dir.path().join("eve.json.1");
+    fs::rename(&rig.eve, &rotated)?;
+    append_lines(&rotated, &alert_range(NINE + 1, ALL_ALERTS - THREE))?;
+    write_lines(&rig.eve, &alert_range(ALL_ALERTS - TWO, ALL_ALERTS + NINE))?;
+    let done = suricata_round(&rig.env, &settings, SMALL_TICK_CAP, first.held)?;
+    assert_eq!(done.counts.rotations, 1);
+    assert_eq!(stores(&rig), THREE as usize);
+    assert_eq!(
+        cursor_number(&rig, "inode")?,
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(&rig.eve)?)
+    );
+    assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    assert_eq!(rule_ids(&rig)?, ids(1, ALL_ALERTS + NINE));
+    Ok(())
+}
+
+
+#[test]
+fn a_crash_between_ticks_replays_what_was_appended_since_the_last_store_and_loses_none() -> TestResult {
+    let _log = scoped_logging();
+    let rig = small_tick_rig()?;
+    let settings = enabled(&rig.eve);
+    write_lines(&rig.eve, &alert_range(1, SIX_TICKS as u64))?;
+    suricata_round(&rig.env, &settings, SMALL_TICK_CAP, None)?;
+    let stored_offset = cursor_number(&rig, "offset")?;
+    append_lines(&rig.eve, &alert_range(SEVEN, ALL_ALERTS - THREE))?;
+    let names = state_names(&rig.env)?;
+    let limits = eve_limits(THREE as usize);
+    let (opened, _counts) = open_followed(&rig.env, &settings, &limits, &names)?;
+    let open = opened.ok_or("no follower")?;
+    let mut progress = SuricataProgress {
+        follower: open.follower,
+        counts: SuricataCounts::default(),
+        done: false,
+        stored: open.stored,
+    };
+    for _ in 0..THREE {
+        progress = tick(&rig.env, &settings, &names, SMALL_TICK_CAP, &limits, progress)?;
+    }
+    assert_eq!(progress.counts.spooled, NINE);
+    assert_eq!(cursor_number(&rig, "offset")?, stored_offset);
+    drop(progress);
+    let restarted = suricata_round(&rig.env, &settings, SMALL_TICK_CAP, None)?;
+    assert_eq!(restarted.counts.spooled, NINE);
+    let mut expected = ids(1, ALL_ALERTS - THREE);
+    expected.extend(ids(SEVEN, ALL_ALERTS - THREE));
+    assert_eq!(rule_ids(&rig)?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_kill_after_any_tick_of_a_round_replays_at_most_the_ticks_appended_and_loses_none() -> TestResult {
+    let _log = scoped_logging();
+    let lines = alert_range(1, ALL_ALERTS);
+    for appended in 0..=SIX_TICKS {
+        let rig = small_tick_rig()?;
+        let settings = enabled(&rig.eve);
+        write_lines(&rig.eve, &lines)?;
+        let names = state_names(&rig.env)?;
+        let limits = eve_limits(THREE as usize);
+        let (opened, _counts) = open_followed(&rig.env, &settings, &limits, &names)?;
+        let open = opened.ok_or("no follower")?;
+        let mut progress = SuricataProgress {
+            follower: open.follower,
+            counts: SuricataCounts::default(),
+            done: false,
+            stored: open.stored,
+        };
+        for _ in 0..appended {
+            progress = tick(&rig.env, &settings, &names, SMALL_TICK_CAP, &limits, progress)?;
+        }
+        drop(progress);
+        suricata_round(&rig.env, &settings, SMALL_TICK_CAP, None)?;
+        let seen = rule_ids(&rig)?;
+        assert_eq!(seen.len(), ALL_ALERTS as usize + appended * THREE as usize);
+        let mut unique = seen.clone();
+        unique.sort_by_key(|id| id.parse::<u64>().unwrap_or(0));
+        unique.dedup();
+        assert_eq!(unique, ids(1, ALL_ALERTS));
+    }
+    Ok(())
+}
+
+
+fn width_of_one_alert() -> Result<usize, Box<dyn std::error::Error>> {
+    let probe = rig()?;
+    write_lines(&probe.eve, &[alert(FIRST_ALERT)])?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    Ok(fs::read_to_string(&probe.env.spool)?.trim_end().len())
+}
+
+
+#[test]
+fn a_full_spool_after_two_ticks_keeps_the_cursor_at_the_second_tick_and_the_third_is_read_once() -> TestResult {
+    let _log = scoped_logging();
+    let width = width_of_one_alert()?;
+    let mut rig = rig()?;
+    rig.env.line_limit = TWO as usize * (width + 1);
+    let cap = FIVE * (rig.env.line_limit as u64 + 1);
+    let settings = enabled(&rig.eve);
+    write_lines(&rig.eve, &alert_range(1, FIVE * THREE))?;
+    let full = suricata_round(&rig.env, &settings, cap, None)?;
+    assert_eq!((full.counts.spooled, full.counts.spool_full), (FIVE * TWO, 1));
+    assert_eq!(stores(&rig), 1);
+    let two_ticks: usize = fs::read_to_string(&rig.eve)?
+        .lines()
+        .take(FIVE as usize * TWO as usize)
+        .map(|line| line.len() + 1)
+        .sum();
+    assert_eq!(cursor_number(&rig, "offset")?, two_ticks as u64);
+    let mut seen = rule_ids(&rig)?;
+    fs::remove_file(&rig.env.spool)?;
+    let later = suricata_round(&rig.env, &settings, cap, full.held)?;
+    assert_eq!((later.counts.spooled, later.counts.spool_full), (FIVE, 0));
+    seen.extend(rule_ids(&rig)?);
+    assert_eq!(seen, ids(1, FIVE * THREE));
+    assert_eq!(stores(&rig), TWO as usize);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_read_still_stores_the_cursor_that_was_not_stored_yet() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let follower = ndr::follow::follower_on(Arc::new(File::open(rig.dir.path())?))?;
+    let held = SuricataHeld {
+        path: rig.eve.clone(),
+        follower,
+        stored: agent_linux::suricata::UNSTORED,
+    };
+    let (counts, kept) = next_round(&rig, &enabled(&rig.eve), Some(held))?;
+    assert_eq!((counts.read_failed, counts.cursor_failed), (1, 0));
+    assert_eq!(stores(&rig), 1);
+    assert_eq!(
+        kept.map(|round| round.stored),
+        Some((rig.dir.path().metadata().map(|meta| std::os::unix::fs::MetadataExt::ino(&meta))?, 0, 0))
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_line_budget_ends_the_round_after_whole_ticks_with_one_store() -> TestResult {
+    let _log = scoped_logging();
+    let rig = small_tick_rig()?;
+    let settings = SuricataSettings {
+        max_events_per_round: FOUR,
+        ..enabled(&rig.eve)
+    };
+    write_lines(&rig.eve, &alert_range(1, ALL_ALERTS))?;
+    let done = suricata_round(&rig.env, &settings, SMALL_TICK_CAP, None)?;
+    assert_eq!(done.counts.spooled, THREE * TWO);
+    assert_eq!(stores(&rig), 1);
+    let six_lines: usize = fs::read_to_string(&rig.eve)?.lines().take(SIX_TICKS).map(|line| line.len() + 1).sum();
+    assert_eq!(cursor_number(&rig, "offset")?, six_lines as u64);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_store_is_retried_by_the_next_round_even_when_no_line_moved() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let settings = enabled(&rig.eve);
+    let blocker = rig.dir.path().join(format!("{CURSOR_NAME}.tmp"));
+    fs::create_dir(&blocker)?;
+    write_lines(&rig.eve, &[alert(1)])?;
+    let (first, held) = first_round(&rig, &settings)?;
+    assert_eq!((first.spooled, first.cursor_failed), (1, 1));
+    assert!(!rig.dir.path().join(CURSOR_NAME).exists());
+    fs::remove_dir(&blocker)?;
+    let (second, _held) = next_round(&rig, &settings, held)?;
+    assert_eq!((second.spooled, second.cursor_failed), (0, 0));
+    assert_eq!(stores(&rig), TWO as usize);
+    assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    let (third, _held_third) = next_round(&rig, &settings, None)?;
+    assert_eq!(third.spooled, 0);
+    assert_eq!(stores(&rig), TWO as usize);
+    Ok(())
+}
+
+
+#[test]
+fn a_file_that_never_moves_stores_nothing() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    fs::write(&rig.eve, "")?;
+    let (counts, held) = first_round(&rig, &enabled(&rig.eve))?;
+    let (again, _held) = next_round(&rig, &enabled(&rig.eve), held)?;
+    assert_eq!((counts.spooled, again.spooled), (0, 0));
+    assert_eq!(stores(&rig), 0);
+    assert!(!rig.dir.path().join(CURSOR_NAME).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_cursor_used_as_is_is_not_stored_again_until_the_file_moves() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let settings = enabled(&rig.eve);
+    write_lines(&rig.eve, &[alert(1)])?;
+    first_round(&rig, &settings)?;
+    assert_eq!(stores(&rig), 1);
+    next_round(&rig, &settings, None)?;
+    assert_eq!(stores(&rig), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_replaced_cursor_is_stored_again_at_the_end_of_the_first_round() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let settings = enabled(&rig.eve);
+    write_lines(&rig.eve, &[alert(1)])?;
+    first_round(&rig, &settings)?;
+    fs::write(rig.dir.path().join(CURSOR_NAME), "garbage")?;
+    fs::remove_file(rig.dir.path().join(STORE_MARKER))?;
+    let (counts, _held) = next_round(&rig, &settings, None)?;
+    assert_eq!(counts.cursor_invalid, 1);
+    assert_eq!(stores(&rig), 1);
+    assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_loop_stores_once_per_round_through_the_injected_store() -> TestResult {
+    let _log = scoped_logging();
+    let rig = small_tick_rig()?;
+    write_lines(&rig.eve, &alert_range(1, NINE))?;
+    let (suricata, source) = shared(enabled(&rig.eve));
+    source.store(Arc::new(SourceSettings {
+        max_spool_bytes: SMALL_TICK_CAP * SURICATA_SPOOL_DIVISOR,
+        ..SourceSettings::default()
+    }));
+    let eve = rig.eve.clone();
+    let pause = move |_delay: Duration| -> PauseFuture {
+        let appended = append_lines(&eve, &alert_range(NINE + 1, ALL_ALERTS));
+        assert!(appended.is_ok());
+        Box::pin(async {})
+    };
+    let total = run_suricata(&suricata, &source, &rig.env, TWO, &pause, &clock_zero).await?;
+    assert_eq!(total, ALL_ALERTS);
+    assert_eq!(stores(&rig), TWO as usize);
+    Ok(())
+}
+
+
+fn refusing_store(env: &SuricataEnv, _names: &StateNames, _follower: &Follower) -> Result<u64, SourceError> {
+    Err(SourceError::Cursor(env.cursor_file.clone()))
+}
+
+
+#[test]
+fn a_store_that_errors_ends_the_round_after_the_lines_were_appended() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    rig.env.store = refusing_store;
+    write_lines(&rig.eve, &[alert(1), alert(TWO)])?;
+    let ended = first_round(&rig, &enabled(&rig.eve));
+    assert!(matches!(ended, Err(SourceError::Cursor(_))));
+    assert_eq!(rule_ids(&rig)?, vec!["1".to_owned(), "2".to_owned()]);
+    assert!(!rig.dir.path().join(CURSOR_NAME).exists());
+    Ok(())
+}
+
+
+fn garbage_cursor(rig: &Rig) -> io::Result<()> {
+    fs::write(rig.dir.path().join(CURSOR_NAME), "garbage")
+}
+
+
+fn impossible_cursor(rig: &Rig) -> io::Result<()> {
+    fs::write(rig.dir.path().join(CURSOR_NAME), IMPOSSIBLE_CURSOR)
+}
+
+
+fn cursor_of_a_rotated_file(rig: &Rig) -> io::Result<()> {
+    fs::write(&rig.eve, format!("{}\n", alert(1)))?;
+    let (_counts, _held) = first_round(rig, &enabled(&rig.eve)).map_err(io::Error::other)?;
+    fs::rename(&rig.eve, rig.dir.path().join("eve.json.1"))?;
+    fs::write(&rig.eve, "")
+}
+
+
+fn cursor_of_a_rewritten_file(rig: &Rig) -> io::Result<()> {
+    fs::write(&rig.eve, format!("{}\n", alert(1)))?;
+    let (_counts, _held) = first_round(rig, &enabled(&rig.eve)).map_err(io::Error::other)?;
+    fs::write(&rig.eve, "")
+}
+
+
+#[test]
+fn every_refused_cursor_is_replaced_at_the_end_of_the_round_even_when_the_file_never_moves() -> TestResult {
+    let _log = scoped_logging();
+    let preparations: [CursorPreparation; FOUR as usize] = [
+        (garbage_cursor, |counts| counts.cursor_invalid),
+        (impossible_cursor, |counts| counts.cursor_invalid),
+        (cursor_of_a_rotated_file, |counts| counts.rotated_while_down),
+        (cursor_of_a_rewritten_file, |counts| counts.truncated),
+    ];
+    for (prepare, counter) in preparations {
+        let rig = rig()?;
+        fs::write(&rig.eve, "")?;
+        prepare(&rig)?;
+        fs::remove_file(rig.dir.path().join(STORE_MARKER))
+            .or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
+        let (counts, _held) = first_round(&rig, &enabled(&rig.eve))?;
+        assert_eq!(counter(&counts), 1);
+        assert_eq!(counts.spooled, 0);
+        assert_eq!(stores(&rig), 1);
+        assert_eq!(cursor_number(&rig, "offset")?, 0);
+    }
     Ok(())
 }
