@@ -85,6 +85,15 @@ readonly FETCH_FEEDS_MUTANTS=(
     politeness_boundary
     header_line_unchecked
     otx_next_unchecked
+    otx_limit_dropped
+    otx_length_unchecked
+    otx_has_next_dropped
+    otx_expected_arg_dropped
+    otx_verdict_unchecked
+    otx_verdict_last_unchecked
+    otx_verdict_more_as_last
+    secrets_dir_after_absence
+    secrets_missing_is_failure
     otx_page_cap_dropped
     otx_document_cap_dropped
     otx_deadline_dropped
@@ -101,7 +110,9 @@ readonly FETCH_FEEDS_MUTANTS=(
     intel_dir_unchecked
 )
 readonly SMALL_CAP=2048
-readonly HANG_GUARD_SECONDS=60
+readonly HANG_GUARD_SECONDS=300
+readonly PAGED_HANG_GUARD_SECONDS=900
+readonly PAGED_TOTAL_SECONDS=600
 readonly READER_GRACE=4
 
 mutant_expression() {
@@ -181,12 +192,22 @@ mutant_expression() {
     politeness_future_skips) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) .*$/    (( age < POLITE_SECONDS )) || return 1/' ;;
     politeness_boundary) printf '%s' 's/^    (( age >= 0 \&\& age < POLITE_SECONDS )) /    (( age >= 0 \&\& age <= POLITE_SECONDS )) /' ;;
     header_line_unchecked) printf '%s' 's/^    grep -qxF -- "\$expected" <<<"\$text" .*$/    true/' ;;
-    otx_next_unchecked) printf '%s' 's/^        elif \[\[ "\$next" == "\$expected_next" \]\]; then$/        elif [[ -n "$next" ]]; then/' ;;
+    otx_next_unchecked) printf '%s' 's/elif \.\[0\]\.next == \$expected then "more"/elif true then "more"/' ;;
+    otx_limit_dropped) printf '%s' 's/\[limit(2; inputs)\]/[inputs]/' ;;
+    otx_length_unchecked) printf '%s' 's/if length != 1 then error("not exactly one JSON value") elif/if false then error("x") elif/' ;;
+    otx_has_next_dropped) printf '%s' 's/elif (\.\[0\] | has("next") | not) then/elif false then/' ;;
+    otx_expected_arg_dropped) printf '%s' 's/\.\[0\]\.next == \$expected then/.[0].next == "const" then/' ;;
+    otx_verdict_unchecked) printf '%s' 's/^        elif \[\[ "\$verdict" == more \]\]; then$/        elif [[ -n "$verdict" ]]; then/' ;;
+    otx_verdict_last_unchecked) printf '%s' 's/^        if \[\[ "\$verdict" == last \]\]; then$/        if [[ "$verdict" != more ]]; then/' ;;
+    otx_verdict_more_as_last) printf '%s' 's/^        if \[\[ "\$verdict" == last \]\]; then$/        if [[ "$verdict" == last || "$verdict" == more ]]; then/' ;;
+    secrets_dir_after_absence) printf '%s' 's/^    \[\[ -e "\$SECRETS_DIR" || -L "\$SECRETS_DIR" \]\] || return 2$/    [[ -e "$file" || -L "$file" ]] || return 2/' ;;
+    secrets_symlink_allowed) printf '%s' '/^    \[\[ ! -L "\$SECRETS_DIR" \]\] || /d' ;;
+    secrets_missing_is_failure) printf '%s' 's/^    \[\[ -e "\$SECRETS_DIR" || -L "\$SECRETS_DIR" \]\] || return 2$/    [[ -e "$SECRETS_DIR" || -L "$SECRETS_DIR" ]] || return 1/' ;;
     otx_page_cap_dropped) printf '%s' 's/^        elif (( page == MAX_OTX_PAGES )); then$/        elif false; then/' ;;
     otx_document_cap_dropped) printf '%s' 's/^        (( total + size + reserve <= OTX_DOCUMENT_CAP_BYTES )) .*$/        true/' ;;
     otx_deadline_dropped) printf '%s' 's/^    (( remaining > 0 )) .*$/    true/' ;;
     otx_deadline_not_applied) printf '%s' 's/^    printf .%s. "\$(( remaining < limit ? remaining : limit ))"$/    printf "%s" "$limit"/' ;;
-    otx_object_unchecked) printf '%s' 's/(\.next \/\/ "") else error("not a page object")/(.next \/\/ "") else (.next \/\/ "")/' ;;
+    otx_object_unchecked) printf '%s' 's/elif (\.\[0\] | type) != "object" then error("not a page object")/elif false then error("not a page object")/' ;;
     otx_date_unchecked) printf '%s' 's/^    \[\[ "\$since" =~ \$OTX_SINCE_RE \]\] .*$/    true/' ;;
     curl_text_not_withheld) printf '%s' 's/^    if (( redact_errors == 1 )); then$/    if false; then/' ;;
     descriptors_kept) printf '%s' 's/^            (( number <= 2 )) || eval .*$/            true/' ;;
@@ -198,6 +219,23 @@ mutant_expression() {
     intel_dir_unchecked) printf '%s' 's/^    check_directory "\$INTEL_DIR" .*$/    true/' ;;
     header_cap_raised) printf '%s' 's/^readonly HEADER_CAP_BYTES=4096$/readonly HEADER_CAP_BYTES=60000/' ;;
     *) return 1 ;;
+    esac
+}
+
+mutant_check() {
+    case "$1" in
+    absent_key_refused) printf '%s' 'a good secrets directory without the keys: exit 0' ;;
+    otx_next_unchecked) printf '%s' 'an otx next on another host: named' ;;
+    otx_limit_dropped) printf '%s' 'two objects then garbage: the third value is never read: the fixed jq text is shown' ;;
+    otx_length_unchecked) printf '%s' 'two concatenated objects: exit non-zero' ;;
+    otx_has_next_dropped) printf '%s' 'an object without next: exit non-zero' ;;
+    otx_expected_arg_dropped | otx_verdict_more_as_last) printf '%s' 'otx is an array of the two pages' ;;
+    otx_verdict_unchecked) printf '%s' 'an unknown verdict: named' ;;
+    otx_verdict_last_unchecked) printf '%s' 'an unknown verdict: exit non-zero' ;;
+    secrets_dir_after_absence) printf '%s' 'a secrets path that is a regular file: exit non-zero' ;;
+    secrets_missing_is_failure) printf '%s' 'no secrets directory at all: exit 0' ;;
+    otx_object_unchecked) printf '%s' 'a lone string: the fixed jq text is shown' ;;
+    *) printf '' ;;
     esac
 }
 
@@ -242,6 +280,10 @@ intel_calls() {
     grep -l -e "$1" "$work/stubs/calls/"*.config 2>/dev/null | wc -l | tr -d ' '
 }
 
+feodo_calls() {
+    grep -l -e feodotracker "$work/stubs/calls/"*.curl 2>/dev/null | wc -l | tr -d ' '
+}
+
 run_fresh() {
     rm -rf "$work/stubs/calls"
     status="$(run_script)"
@@ -262,6 +304,37 @@ key_refusal() {
     check "$label: the other intel feeds were still tried" "$(intel_calls otx.alienvault.com)" 2
 }
 
+otx_body() {
+    printf '%s' "$1" >"$work/stubs/fixtures/otx.body.1"
+}
+
+otx_refusal() {
+    local label="$1" reason="$2" body="$3" intel="$work/compose/intel-feeds" before
+    before="$(sha256sum "$intel/otx.json" | cut -d' ' -f1)"
+    otx_body "$body"
+    age_stamps
+    run_fresh
+    check "$label: exit non-zero" "$status" 1
+    check "$label: the page check is named" "$(grep -c 'is not one JSON object with a readable next field' "$work/err.log")" 1
+    check "$label: the fixed jq text is shown" "$(grep -c -F -e "$reason" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: the old otx file stays" "$(sha256sum "$intel/otx.json" | cut -d' ' -f1)" "$before"
+    check "$label: no temporary file is left" "$(find "$work/compose/feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+    check "$label: the other intel feeds were still tried" "$(intel_calls urlhaus-api)$(feodo_calls)" 11
+    check "$label: only page 1 was requested" "$(intel_calls otx.alienvault.com)" 1
+    check "$label: no byte of a key or a page marker reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c -e TESTKEY -e LEAKMARK)" 0
+}
+
+secrets_refusal() {
+    local label="$1"
+    age_stamps
+    run_fresh
+    check "$label: exit non-zero" "$status" 1
+    check "$label: named" "$(grep -c "secrets must be a root-owned directory" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    check "$label: no byte of a key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "$label: the unkeyed feed was still tried" "$(feodo_calls)" 1
+}
+
 intel_first_run_checks() {
     local intel="$work/compose/intel-feeds" feeds="$work/compose/feeds" name
     check "feodo written" "$(sed -n 2p "$intel/feodo.csv" 2>/dev/null)" "$(sed -n 2p "$work/stubs/fixtures/feodo.body")"
@@ -275,8 +348,9 @@ intel_first_run_checks() {
     check "the otx curl calls carry the window and the page parameters, the key is a header of the config" \
         "$(cat "$work"/stubs/calls/*.config | grep -c -e '^url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00' -e "^header = \"X-OTX-API-KEY: $OTX_TEST_KEY\"\$")" 4
     check "the urlhaus config holds the key in its path" "$(grep -c -x "url = \"https://urlhaus-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/recent.csv\"" "$work"/stubs/calls/*.config | awk -F: '{s += $2} END {print s}')" 1
-    check "no key in any argument of curl, setpriv, timeout or unshare" \
-        "$(cat "$work/stubs/curl.log" "$work/stubs/setpriv.log" "$work/stubs/timeouts.log" "$work/stubs/unshare.log" | grep -c -e TESTKEY)" 0
+    check "the jq arguments of the page checks were logged" "$(grep -c -e '--arg expected https://otx' "$work/stubs/jq.log" | awk '{print ($1 >= 1)}')" 1
+    check "no key in any argument of curl, setpriv, timeout, unshare or jq" \
+        "$(cat "$work/stubs/curl.log" "$work/stubs/setpriv.log" "$work/stubs/timeouts.log" "$work/stubs/unshare.log" "$work/stubs/jq.log" | grep -c -e TESTKEY)" 0
     check "no key in the output, the errors or a pin" "$(cat "$work/out.log" "$work/err.log" "$intel"/*.pin | grep -c -e TESTKEY)" 0
     check "the urlhaus line shows <key>" "$(grep -c -x -F 'fetch-feeds: urlhaus.csv: fetching https://urlhaus-api.abuse.ch/v2/files/exports/<key>/recent.csv' "$work/out.log")" 1
     check "no keyed curl holds the key file or the config pipe's writer" "$(grep -c "$work/compose/secrets" "$work/stubs/fds.log")" 0
@@ -435,6 +509,56 @@ intel_cases() {
     check "a secrets directory owned by another uid: refused" "$status" 1
     chown 0:0 "$work/compose/secrets"
     write_keys
+    rm -rf "$work/compose/secrets"
+    printf 'x\n' >"$work/compose/secrets"
+    secrets_refusal "a secrets path that is a regular file"
+    rm -f "$work/compose/secrets"
+    write_keys
+    mv "$work/compose/secrets" "$work/real-secrets"
+    ln -s "$work/real-secrets" "$work/compose/secrets"
+    secrets_refusal "a secrets path that is a symlink to a good directory"
+    rm -f "$work/compose/secrets"
+    ln -s secrets "$work/compose/secrets"
+    secrets_refusal "a secrets path that is a symlink loop"
+    rm -rf "$work/compose/secrets" "$work/real-secrets"
+    write_keys
+    chmod 0755 "$work/compose/secrets"
+    secrets_refusal "a secrets directory with mode 0755"
+    chmod 0700 "$work/compose/secrets"
+    chown 1:1 "$work/compose/secrets"
+    secrets_refusal "a secrets directory owned by uid 1"
+    chown 0:0 "$work/compose/secrets"
+    write_keys
+    rm -f "$work/compose/secrets/otx_api_key"
+    ln -s otx_api_key "$work/compose/secrets/otx_api_key"
+    age_stamps
+    run_fresh
+    check "an otx key that is a symlink loop: refused" "$status" 1
+    check "an otx key that is a symlink loop: named" "$(grep -c 'otx_api_key is not a regular file' "$work/err.log")" 1
+    check "an otx key that is a symlink loop: the other feeds were still tried" "$(intel_calls urlhaus-api)$(feodo_calls)" 11
+    rm -f "$work/compose/secrets/otx_api_key"
+    ln -s "$work/nowhere" "$work/compose/secrets/otx_api_key"
+    age_stamps
+    run_fresh
+    check "an otx key that is a dangling symlink: refused" "$status" 1
+    check "an otx key that is a dangling symlink: named" "$(grep -c 'otx_api_key is not a regular file' "$work/err.log")" 1
+    check "an otx key that is a dangling symlink: no byte of a key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "an otx key that is a dangling symlink: the other feeds were still tried" "$(intel_calls urlhaus-api)$(feodo_calls)" 11
+    write_keys
+    rm -rf "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "no secrets directory at all: exit 0" "$status" 0
+    check "no secrets directory: urlhaus skipped by name" "$(grep -c "urlhaus.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
+    check "no secrets directory: otx skipped by name" "$(grep -c "otx.json: skipped, .*otx_api_key is absent" "$work/out.log")" 1
+    check "no secrets directory: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    mkdir "$work/compose/secrets"
+    chmod 0700 "$work/compose/secrets"
+    age_stamps
+    run_fresh
+    check "a good secrets directory without the keys: exit 0" "$status" 0
+    check "a good secrets directory without the keys: both keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 2
+    write_keys
 
     fi
     if want fail; then
@@ -481,7 +605,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "an otx next on another host: exit non-zero" "$status" 1
-    check "an otx next on another host: named" "$(grep -c 'the next link of page 1 is not the expected one' "$work/err.log")" 1
+    check "an otx next on another host: named" "$(grep -c -e 'unexpected next' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "an otx next on another host: the other host is never fetched" "$(intel_calls evil.example)" 0
     check "an otx next on another host: only page 1 was fetched" "$(intel_calls otx.alienvault.com)" 1
     rm -f "$fixtures/otx.nextwrong"
@@ -490,7 +614,90 @@ intel_cases() {
     run_fresh
     check "an otx next that is a number: refused" "$status" 1
     rm -f "$fixtures/otx.nextnumber"
-    TEST_OTX_TOTAL=300
+    GOOD='{"count":1,"next":null,"results":[{"id":"page1","tag":"one"}]}'
+    NEXT='{"count":2,"next":"https://@TAIL@","results":[{"id":"page1","tag":"one"}]}'
+    otx_refusal "two concatenated objects" 'not exactly one JSON value' "$GOOD$GOOD"
+    otx_refusal "an array then a page" 'not exactly one JSON value' "[]$GOOD"
+    otx_refusal "three objects" 'not exactly one JSON value' "$GOOD$GOOD$GOOD"
+    otx_refusal "two objects then garbage: the third value is never read" 'not exactly one JSON value' "$GOOD$GOOD"garbage
+    otx_refusal "an empty body" 'not exactly one JSON value' ''
+    otx_refusal "a blank body" 'not exactly one JSON value' $'\n  \n'
+    otx_refusal "a page then garbage" 'Invalid numeric literal' "$GOOD"garbage
+    otx_refusal "a page then a bracket" "Unmatched ']'" "$GOOD]"
+    otx_refusal "garbage then a page" 'Invalid numeric literal' garbage"$GOOD"
+    otx_refusal "a page then a second page whose next is the expected one" 'not exactly one JSON value' "$NEXT$GOOD"
+    otx_refusal "a lone string" 'not a page object' '"LEAKMARK"'
+    otx_refusal "a lone true" 'not a page object' 'true'
+    otx_refusal "a lone number" 'not a page object' '5'
+    otx_refusal "an object without next" 'no next field' '{"count":1,"results":[]}'
+    otx_refusal "a next of false" 'unexpected next' '{"next":false}'
+    otx_refusal "an empty next" 'unexpected next' '{"next":""}'
+    otx_refusal "a next that is a number" 'unexpected next' '{"next":7}'
+    otx_refusal "a next that is an array" 'unexpected next' '{"next":["x"]}'
+    otx_refusal "a next with a trailing LF" 'unexpected next' '{"next":"https://@TAIL@\n"}'
+    otx_refusal "a next with a trailing CR" 'unexpected next' '{"next":"https://@TAIL@\r"}'
+    otx_refusal "a next with a trailing NUL" 'unexpected next' '{"next":"https://@TAIL@\u0000"}'
+    otx_refusal "a next with a trailing space" 'unexpected next' '{"next":"https://@TAIL@ "}'
+    otx_refusal "a next with a trailing tab" 'unexpected next' '{"next":"https://@TAIL@\t"}'
+    otx_refusal "a next with a leading space" 'unexpected next' '{"next":" https://@TAIL@"}'
+    otx_refusal "a next in upper case" 'unexpected next' '{"next":"HTTPS://@TAIL@"}'
+    otx_refusal "a next with an extra parameter" 'unexpected next' '{"next":"https://@TAIL@&x=1"}'
+    otx_refusal "a next with another page number" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=3"}'
+    otx_refusal "a next with another parameter order" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?modified_since=@SINCE@&limit=50&page=2"}'
+    otx_refusal "a next with a lower case percent encoding" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3a00%3a00&page=2"}'
+    otx_refusal "a next with a fragment" 'unexpected next' '{"next":"https://@TAIL@#x"}'
+    otx_refusal "a next with a userinfo" 'unexpected next' '{"next":"https://x@@TAIL@"}'
+    otx_refusal "a next with a dot-dot" 'unexpected next' '{"next":"https://otx.alienvault.com/api/v1/../v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=2"}'
+    otx_refusal "a next on a look-alike host" 'unexpected next' '{"next":"https://otx.alienvault.com.evil.example/api/v1/pulses/subscribed?limit=50&modified_since=@SINCE@&page=2"}'
+    check "a refused next is never requested" "$(intel_calls evil.example)" 0
+    otx_refusal "a marker as the next value" 'unexpected next' '{"next":"https://LEAKMARK.example/"}'
+    otx_refusal "a marker as a key name" 'no next field' '{"LEAKMARK":1}'
+    otx_refusal "a marker in the results beside a wrong next" 'unexpected next' '{"results":[{"LEAKMARK":"LEAKMARK"}],"next":"LEAKMARK"}'
+    otx_refusal "a marker before a page" 'Invalid numeric literal' LEAKMARK"$GOOD"
+    otx_refusal "a marker after a page" 'Invalid numeric literal' "$GOOD"LEAKMARK
+    otx_refusal "a marker in a second value" 'not exactly one JSON value' "$GOOD"'{"LEAKMARK":"LEAKMARK"}'
+    otx_refusal "a marker in a top-level array" 'not a page object' '["LEAKMARK"]'
+    otx_refusal "a marker in an unterminated string" 'Unfinished string' '{"next":"LEAKMARK'
+    otx_refusal "a marker before a bad escape" 'Invalid escape' '{"LEAKMARK":"LEAKMARK\q"}'
+    otx_body '{"next":null,"LEAKMARK":"LEAKMARK","results":[{"id":"LEAKMARK"}]}'
+    age_stamps
+    run_fresh
+    check "an accepted page holding a marker: exit 0" "$status" 0
+    check "an accepted page holding a marker: it reaches no log and no pin" "$(cat "$work/out.log" "$work/err.log" "$intel"/*.pin | grep -c LEAKMARK)" 0
+    otx_refusal "a duplicate next key whose last value is wrong" 'unexpected next' '{"next":null,"next":"https://evil.example/"}'
+    otx_body '{"next":"https://evil.example/","next":null}'
+    age_stamps
+    run_fresh
+    check "a duplicate next key whose last value is null: the last wins, the run ends" "$status" 0
+    check "a duplicate next key: one page joined" "$(jq -c length "$intel/otx.json")" 1
+    otx_body "   $GOOD   "$'\n'
+    age_stamps
+    run_fresh
+    check "a page with spaces and a trailing LF around it: accepted" "$status" 0
+    check "a page with spaces and a trailing LF: one page joined" "$(jq -c length "$intel/otx.json")" 1
+    otx_body "$GOOD"$'\n'
+    age_stamps
+    run_fresh
+    check "a single page with next null: accepted, one request" "$(jq -c length "$intel/otx.json")$(intel_calls otx.alienvault.com)" 11
+    otx_body '{"next":"\u0068ttps://@TAIL@","results":[{"id":"page1"}]}'
+    age_stamps
+    run_fresh
+    check "a next whose decoded text equals the expected one is accepted" "$status" 0
+    check "a next written with an escape: both pages joined" "$(jq -c '[length, .[1].results[0].id]' "$intel/otx.json")" '[2,"page2"]'
+    check "a next written with an escape: root fetched its own page 2 URL" \
+        "$(grep -h '^url = ' "$work"/stubs/calls/*.config | grep -c -x -e 'url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00&page=2"')" 1
+    check "a next written with an escape: no peer escape reaches a request" "$(cat "$work"/stubs/calls/*.config | grep -c -F '\u0068')" 0
+    rm -f "$fixtures/otx.body.1"
+    printf '#!/bin/bash\ncat >/dev/null\nprintf "weird\\n"\n' >"$work/stubs/jq-weird"
+    chmod 0755 "$work/stubs/jq-weird"
+    TEST_JQ="$work/stubs/jq-weird"
+    age_stamps
+    run_fresh
+    check "an unknown verdict: exit non-zero" "$status" 1
+    check "an unknown verdict: named" "$(grep -c 'is neither last nor more' "$work/err.log")" 1
+    TEST_JQ=
+    TEST_OTX_TOTAL=$PAGED_TOTAL_SECONDS
+    TEST_HANG_GUARD=$PAGED_HANG_GUARD_SECONDS
     : >"$fixtures/otx.endless"
     age_stamps
     run_fresh
@@ -503,7 +710,8 @@ intel_cases() {
     run_fresh
     check "an otx with exactly twenty pages is accepted" "$status" 0
     check "an otx with twenty pages holds twenty pages" "$(jq -c 'length' "$intel/otx.json")" 20
-    TEST_OTX_TOTAL=50
+    TEST_HANG_GUARD=
+    TEST_OTX_TOTAL=
     rm -f "$fixtures/otx.pages"
     : >"$fixtures/otx.notobject"
     age_stamps
@@ -558,8 +766,8 @@ intel_cases() {
     age_stamps
     run_fresh
     check "every otx page is limited by the time left of the one deadline" "$(grep -h -o -e '--max-time [0-9]*' "$work/stubs/calls/"*.curl | sort -u | grep -c -e 'max-time 100')" 0
-    TEST_OTX_TOTAL=50
-    TEST_OTX_PAGE=2
+    TEST_OTX_TOTAL=
+    TEST_OTX_PAGE=
     : >"$fixtures/date.junk"
     age_stamps
     run_fresh
@@ -600,7 +808,7 @@ intel_cases() {
     check "after the planted link is removed the run succeeds" "$status" 0
     TEST_JQ="$work/missing/jq"
     expect_refused_before_any_fetch "jq missing" "is missing (install the jq package): refusing to run"
-    TEST_JQ=/usr/bin/jq
+    TEST_JQ=
     fi
 }
 
@@ -686,6 +894,16 @@ if [ "$name" = otx ]; then
     if [ "$page" -ge "$pages" ] && [ ! -e "$STUB_DIR/fixtures/otx.endless" ]; then next=null; else next="\"https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=$since&page=$((page + 1))\""; fi
     if [ -e "$STUB_DIR/fixtures/otx.nextwrong" ]; then next='"https://evil.example/api/v1/pulses/subscribed?limit=50&page=2"'; fi
     if [ -e "$STUB_DIR/fixtures/otx.nextnumber" ]; then next=7; fi
+    if [ -e "$STUB_DIR/fixtures/otx.body.$page" ]; then
+        shopt -u patsub_replacement 2>/dev/null || true
+        tail_text="otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=$since&page=$((page + 1))"
+        body="$(cat "$STUB_DIR/fixtures/otx.body.$page"; printf x)"
+        body="${body%x}"
+        body="${body//@TAIL@/"$tail_text"}"
+        body="${body//@SINCE@/"$since"}"
+        printf '%s' "$body"
+        exit 0
+    fi
     printf '{"count":2,"next":%s,"results":[{"id":"page%s","tag":"%s"}]}\n' "$next" "$page" "$tag"
     exit 0
 fi
@@ -696,6 +914,13 @@ if [ -e "$STUB_DIR/fixtures/$name.holdpipes" ]; then sleep 20 & echo $! >>"$STUB
 if [ -e "$STUB_DIR/fixtures/$name.pgrephang" ]; then : >"$STUB_DIR/fixtures/pgrep.hang"; fi
 if [ -e "$STUB_DIR/fixtures/$name.stuck" ]; then sleep 20 >/dev/null 2>&1 </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
 cat "$STUB_DIR/fixtures/$name.body"
+STUB
+    cat >"$stubs/jq" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$$.jq"
+exec /usr/bin/jq "$@"
 STUB
     cat >"$stubs/setpriv" <<'STUB'
 #!/bin/bash
@@ -844,7 +1069,7 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.timeout"
 exec /usr/bin/timeout "$@"
 STUB
-    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat"
+    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat" "$stubs/jq"
 }
 
 render_script() {
@@ -858,23 +1083,23 @@ render_script() {
         -e "s|^readonly PGREP=.*|readonly PGREP=$stubs/pgrep|" -e "s|^readonly GETENT=.*|readonly GETENT=$stubs/getent|" \
         -e "s|^readonly SUBUID_FILE=.*|readonly SUBUID_FILE=$work/subuid|" -e "s|^readonly SUBGID_FILE=.*|readonly SUBGID_FILE=$work/subgid|" \
         -e "s|^readonly HEADERS_FILE=.*|readonly HEADERS_FILE=$work/lock/headers|" -e "s|^readonly ERROR_FILE=.*|readonly ERROR_FILE=$work/lock/errors|" \
-        -e "s|^readonly HEADER_TIMEOUT_SECONDS=.*|readonly HEADER_TIMEOUT_SECONDS=1|" -e "s|^readonly WATCHDOG_GRACE_SECONDS=.*|readonly WATCHDOG_GRACE_SECONDS=1|" \
-        -e "s|^readonly OSV_MAX_TIME_SECONDS=.*|readonly OSV_MAX_TIME_SECONDS=2|" -e "s|^readonly SMALL_MAX_TIME_SECONDS=.*|readonly SMALL_MAX_TIME_SECONDS=2|" \
+        -e "s|^readonly HEADER_TIMEOUT_SECONDS=.*|readonly HEADER_TIMEOUT_SECONDS=\${TEST_HEADER_SECONDS:-30}|" -e "s|^readonly WATCHDOG_GRACE_SECONDS=.*|readonly WATCHDOG_GRACE_SECONDS=1|" \
+        -e "s|^readonly OSV_MAX_TIME_SECONDS=.*|readonly OSV_MAX_TIME_SECONDS=\${TEST_OSV_SECONDS:-30}|" -e "s|^readonly SMALL_MAX_TIME_SECONDS=.*|readonly SMALL_MAX_TIME_SECONDS=\${TEST_SMALL_SECONDS:-30}|" \
         -e "s|^readonly CGROUP_WAIT_ATTEMPTS=.*|readonly CGROUP_WAIT_ATTEMPTS=3|" -e "s|^readonly CGROUP_WAIT_PAUSE_SECONDS=.*|readonly CGROUP_WAIT_PAUSE_SECONDS=0.05|" \
         -e "s|^readonly CGROUP_ROOT=.*|readonly CGROUP_ROOT=$work/cgroup|" -e "s|^readonly CGROUP_FS_TYPE=.*|readonly CGROUP_FS_TYPE=\${TEST_FS_TYPE:-$(stat -f -c %T "$work")}|" \
         -e "s|^readonly MKDIR=.*|readonly MKDIR=$stubs/mkdir|" -e "s|^readonly RMDIR=.*|readonly RMDIR=$stubs/rmdir|" -e "s|^readonly TEE=.*|readonly TEE=$stubs/tee|" \
-        -e "s|^readonly PGREP_SECONDS=.*|readonly PGREP_SECONDS=1|" -e "s|^readonly READER_GRACE_SECONDS=.*|readonly READER_GRACE_SECONDS=$READER_GRACE|" \
-        -e "s|^readonly DOCKER_RELOAD_SECONDS=.*|readonly DOCKER_RELOAD_SECONDS=1|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
+        -e "s|^readonly PGREP_SECONDS=.*|readonly PGREP_SECONDS=\${TEST_PGREP_SECONDS:-30}|" -e "s|^readonly READER_GRACE_SECONDS=.*|readonly READER_GRACE_SECONDS=$READER_GRACE|" \
+        -e "s|^readonly DOCKER_RELOAD_SECONDS=.*|readonly DOCKER_RELOAD_SECONDS=\${TEST_DOCKER_SECONDS:-30}|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
         -e "s|^readonly UNSHARE=.*|readonly UNSHARE=$stubs/unshare|" -e "s|^readonly MOUNT=.*|readonly MOUNT=$stubs/mount|" \
         -e "s|^readonly FIND=.*|readonly FIND=$stubs/find|" -e "s|^readonly STAT=.*|readonly STAT=$stubs/stat|" \
-        -e "s|^readonly PROBE_FILE=.*|readonly PROBE_FILE=$work/lock/probe|" -e "s|^readonly PROBE_SECONDS=.*|readonly PROBE_SECONDS=2|" \
+        -e "s|^readonly PROBE_FILE=.*|readonly PROBE_FILE=$work/lock/probe|" -e "s|^readonly PROBE_SECONDS=.*|readonly PROBE_SECONDS=\${TEST_PROBE_SECONDS:-30}|" \
         -e "s|^readonly SANDBOX_OPTIONAL_TARGETS=.*|readonly SANDBOX_OPTIONAL_TARGETS=()|" \
         -e "s|^readonly OSV_CAP_BYTES=.*|readonly OSV_CAP_BYTES=\${TEST_OSV_CAP:-2147483648}|" \
         -e "s|^readonly DATE=.*|readonly DATE=$stubs/date|" -e "s|^readonly JQ=.*|readonly JQ=\${TEST_JQ:-/usr/bin/jq}|" \
         -e "s|^readonly URLHAUS_CAP_BYTES=.*|readonly URLHAUS_CAP_BYTES=\${TEST_URLHAUS_CAP:-67108864}|" -e "s|^readonly OTX_PAGE_CAP_BYTES=.*|readonly OTX_PAGE_CAP_BYTES=\${TEST_OTX_PAGE_CAP:-8388608}|" \
-        -e "s|^readonly OTX_DOCUMENT_CAP_BYTES=.*|readonly OTX_DOCUMENT_CAP_BYTES=\${TEST_OTX_DOC_CAP:-67108864}|" -e "s|^readonly URLHAUS_MAX_TIME_SECONDS=.*|readonly URLHAUS_MAX_TIME_SECONDS=2|" \
-        -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-2}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-50}|" \
-        -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=5|" \
+        -e "s|^readonly OTX_DOCUMENT_CAP_BYTES=.*|readonly OTX_DOCUMENT_CAP_BYTES=\${TEST_OTX_DOC_CAP:-67108864}|" -e "s|^readonly URLHAUS_MAX_TIME_SECONDS=.*|readonly URLHAUS_MAX_TIME_SECONDS=30|" \
+        -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-30}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-600}|" \
+        -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=60|" \
         "$SCRIPT" >"$target"
     if [[ -n "$mutant" ]]; then
         cp -- "$target" "$target.plain"
@@ -890,7 +1115,9 @@ render_script() {
 run_script() {
     local exit_status=0
     (cd "$work" && env -i PATH=/usr/bin:/bin OSTYR_FETCH_CLEAN=1 STUB_DIR="$work/stubs" TEST_OSV_CAP="${TEST_OSV_CAP:-2147483648}" TEST_URLHAUS_CAP="${TEST_URLHAUS_CAP:-67108864}" TEST_OTX_PAGE_CAP="${TEST_OTX_PAGE_CAP:-8388608}" \
-        TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-2}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-50}" TEST_JQ="${TEST_JQ:-/usr/bin/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" timeout -s KILL "$HANG_GUARD_SECONDS" /bin/bash -p "$work/compose/fetch-feeds.sh") \
+        TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-30}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-600}" TEST_JQ="${TEST_JQ:-$work/stubs/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" \
+        TEST_HEADER_SECONDS="${TEST_HEADER_SECONDS:-30}" TEST_OSV_SECONDS="${TEST_OSV_SECONDS:-30}" TEST_SMALL_SECONDS="${TEST_SMALL_SECONDS:-30}" TEST_PGREP_SECONDS="${TEST_PGREP_SECONDS:-30}" \
+        TEST_DOCKER_SECONDS="${TEST_DOCKER_SECONDS:-30}" TEST_PROBE_SECONDS="${TEST_PROBE_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
         >"$work/out.log" 2>"$work/err.log" <"$work/caller-stdin" || exit_status=$?
     printf '%s' "$exit_status"
 }
@@ -953,8 +1180,10 @@ sandbox_refusals() {
     : >"$fixtures/find.fail"
     expect_refused_before_any_fetch "a probe that fails" "or its writable directories could not be listed: refusing to run"
     rm -f "$fixtures/find.fail"
+    TEST_PROBE_SECONDS=2
     : >"$fixtures/find.hang"
     expect_refused_before_any_fetch "a probe that hangs" "or its writable directories could not be listed: refusing to run"
+    TEST_PROBE_SECONDS=
     rm -f "$fixtures/find.hang"
     printf 'weird\001dir\n' >"$fixtures/find.extra"
     expect_refused_before_any_fetch "an unprintable path is shown with a placeholder" "uid 0 can write weird?dir outside its private mounts: refusing to run"
@@ -1008,6 +1237,7 @@ run_all() {
 
     collect timeout timeouts
     collect unshare unshare
+    collect jq jq
     intel_first_run_checks
     local child_min child_max reader_min reader_max
     child_min="$(grep -F 'setsid' "$work/stubs/timeouts.log" | awk '{print $3}' | sort -n | head -n 1)"
@@ -1132,6 +1362,7 @@ run_all() {
     rm -f "$feeds/.fetch-feeds.keep"
 
     local old_kev
+    TEST_HEADER_SECONDS=1
     make_fixtures "$work/stubs/fixtures" ten
     old_kev="$(cat "$feeds/kev.json")"
     : >"$work/stubs/fixtures/kev.fifo"
@@ -1142,7 +1373,9 @@ run_all() {
     rm -f "$work/stubs/fixtures/kev.fifo"
     status="$(run_script)"
     check "after a FIFO the lock is free again" "$status" 0
+    TEST_HEADER_SECONDS=
 
+    TEST_SMALL_SECONDS=2
     make_fixtures "$work/stubs/fixtures" eleven
     : >"$work/stubs/fixtures/kev.leftover"
     rm -f "$work/stubs/leftover.pids" "$work/stubs/killed.log"
@@ -1151,6 +1384,7 @@ run_all() {
     check "a child left holding the pipe: it was killed by the leaf write" "$(count_lines "$work/stubs/killed.log" | awk '{print ($1 >= 1)}')" 1
     check "a child left holding the pipe: none is left" "$("$work/stubs/pgrep" >/dev/null && echo alive || echo gone)" gone
     rm -f "$work/stubs/fixtures/kev.leftover"
+    TEST_SMALL_SECONDS=
 
     make_fixtures "$work/stubs/fixtures" twelve
     old_kev="$(cat "$feeds/kev.json")"
@@ -1273,6 +1507,7 @@ run_all() {
     check "a group or other writable cgroup parent: named" "$(grep -c 'is not a root-owned directory' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     chmod 0700 "$work/cgroup/ostyr-fetch-feeds"
 
+    TEST_SMALL_SECONDS=2
     make_fixtures "$work/stubs/fixtures" held
     old_kev="$(cat "$feeds/kev.json")"
     : >"$work/stubs/fixtures/kev.holdpipes"
@@ -1289,7 +1524,9 @@ run_all() {
     rm -f "$work/stubs/fixtures/kev.holdpipes" "$work/stubs/fixtures/kill.ineffective" "$work/stubs/leftover.pids"
     status="$(run_script)"
     check "after a held pipe the lock is free again" "$status" 0
+    TEST_SMALL_SECONDS=
 
+    TEST_SMALL_SECONDS=2
     make_fixtures "$work/stubs/fixtures" heldkilled
     : >"$work/stubs/fixtures/kev.holdpipes"
     rm -f "$work/stubs/leftover.pids" "$work/stubs/killed.log"
@@ -1297,8 +1534,10 @@ run_all() {
     check "a survivor holding the pipes is killed by the leaf write: the feed succeeds" "$status" 0
     check "a survivor holding the pipes is killed by the leaf write: kev written" "$(cat "$feeds/kev.json")" "$(cat "$work/stubs/fixtures/kev.body")"
     rm -f "$work/stubs/fixtures/kev.holdpipes" "$work/stubs/leftover.pids"
+    TEST_SMALL_SECONDS=
 
 
+    TEST_PGREP_SECONDS=1
     make_fixtures "$work/stubs/fixtures" pgreph
     old_kev="$(cat "$feeds/kev.json")"
     : >"$work/stubs/fixtures/kev.pgrephang"
@@ -1309,13 +1548,16 @@ run_all() {
     rm -f "$work/stubs/fixtures/pgrep.hang" "$work/stubs/fixtures/kev.pgrephang"
     status="$(run_script)"
     check "after a stopped pgrep the lock is free again" "$status" 0
+    TEST_PGREP_SECONDS=
 
+    TEST_DOCKER_SECONDS=1
     make_fixtures "$work/stubs/fixtures" dockerh
     : >"$work/stubs/fixtures/docker.hang"
     status="$(run_script)"
     check "a stopped docker reload: exit non-zero" "$status" 1
     check "a stopped docker reload: named" "$(grep -c 'docker compose kill -s HUP vuln failed' "$work/err.log")" 1
     rm -f "$work/stubs/fixtures/docker.hang"
+    TEST_DOCKER_SECONDS=
 
     make_fixtures "$work/stubs/fixtures" twelvec
     old_debian="$(cat "$feeds/osv-debian.zip")"
@@ -1352,11 +1594,17 @@ if [[ "${1:-}" == mutants ]]; then
         [[ -z "${ONLY_MUTANT:-}" || " $ONLY_MUTANT " == *" $mutant "* ]] || continue
         failures=0
         run_all "$mutant" >"$work/mutant.log" 2>&1 || true
-        if [[ "$failures" -eq 0 && "$(grep -c '^FAIL' "$work/mutant.log" || true)" -eq 0 ]]; then
-            printf 'SURVIVED: %s\n' "$mutant" >&2
+        meant="$(mutant_check "$mutant")"
+        if [[ -n "$meant" ]]; then
+            line="$(grep -m1 -F "FAIL: $meant (got" "$work/mutant.log" || true)"
+        else
+            line="$(grep -m1 '^FAIL' "$work/mutant.log" || true)"
+        fi
+        if [[ -z "$line" ]]; then
+            printf 'SURVIVED: %s%s\n' "$mutant" "${meant:+ (the check \"$meant\" did not fail)}" >&2
             survivors=$((survivors + 1))
         else
-            printf 'killed: %s by %s\n' "$mutant" "$(grep -m1 '^FAIL' "$work/mutant.log" | cut -c1-90)"
+            printf 'killed: %s by %s\n' "$mutant" "$(cut -c1-130 <<<"$line")"
         fi
     done
     [[ "$survivors" -eq 0 ]]
