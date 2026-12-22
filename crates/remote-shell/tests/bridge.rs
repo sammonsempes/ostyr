@@ -11,7 +11,8 @@ use disk::{disk_with, stored, Disk, DiskState, Plan};
 use gate::{new_gate, open_gate, Gate, HANG_GUARD};
 use remote_shell::bridge::{close_stale, is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
 use remote_shell::bridge_model::{
-    BridgeEvent, BridgeOutcome, Ends, PeerGone, RecordingEnd, RowClose, AUDIT_CLOSE_UNRECORDED, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, NOTE_OVERSIZED,
+    BridgeEvent, BridgeOutcome, Ends, PeerGone, RecordingEnd, RowClose, AUDIT_CLOSE_UNRECORDED, AUDIT_RECORDING_REFUSED, MAX_CLOSE_ATTEMPTS,
+    MAX_TERMINAL_SIDE,
 };
 use remote_shell::error::{PolicyError, StoreError};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
@@ -22,6 +23,7 @@ use remote_shell::recorder_model::{
     RECORDER_SEND_DEADLINE_SECONDS,
 };
 use remote_shell::recording::{read_recording, Direction, Header, Limits, Recording, MAX_FRAME_BYTES, MIN_FRAMES};
+use remote_shell::recording_files_model::{FilesError, StartFault};
 use remote_shell::session::{CloseReason, SessionState};
 use remote_shell::sign::SIGN_LIFETIME_SECONDS;
 use remote_shell::store_model::{Cell, CloseRecord, Param, SessionRow, Statement};
@@ -99,6 +101,9 @@ const STUCK_FRAME: usize = 2;
 const FLUSH_AT_CLOSE: usize = 3;
 
 
+const OVERSIZED: &str = "oversized";
+
+
 const STUCK: &[u8] = b"stuck-chunk";
 
 
@@ -107,6 +112,12 @@ const TRAILER_TOKEN: &[u8] = b"user_close";
 
 /// Two events, then the reading of the close.
 const LAST_READING: u32 = 3;
+
+
+const BUDGET: u64 = 10;
+
+
+const OVER_BUDGET: u64 = BUDGET + 1;
 
 
 const FLOOD: usize = 50;
@@ -177,7 +188,7 @@ struct Rig {
     to_browser: RefCell<Vec<Vec<u8>>>,
     resizes: RefCell<Vec<(u32, u32)>>,
     rows: RefCell<Vec<CloseRecord>>,
-    bare: RefCell<Vec<(CloseReason, Seconds)>>,
+    bare: RefCell<Vec<(CloseReason, Seconds, Option<u64>)>>,
     audits: RefCell<Vec<(String, String)>>,
     close_failures: Counter<u32>,
     close_calls: Counter<u32>,
@@ -288,7 +299,7 @@ fn polled(reached: impl Fn() -> bool) -> bool {
 }
 
 
-fn recording_of(rig: &Rig, capacity: usize, deadlines: (Duration, Duration), sync: SyncFn) -> Result<RecordingEnd, RecorderError> {
+fn recording_of(rig: &Rig, capacity: usize, deadlines: (Duration, Duration), sync: SyncFn) -> Result<RecordingEnd, StartFault> {
     let slots = RecorderSlots {
         held: rig.held.clone(),
         cap: SLOT_CAP,
@@ -308,7 +319,7 @@ fn play_session(rig: &Rig, limits: Limits, cap: u64) -> Result<BridgeOutcome, Te
 }
 
 
-fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEnd, RecorderError>) -> Result<BridgeOutcome, TestError> {
+fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEnd, StartFault>) -> Result<BridgeOutcome, TestError> {
     let policy = policy()?;
     let mut next = || {
         let (delay, event) = rig.events.borrow_mut().pop_front().unwrap_or((ADVANCE_WHEN_EMPTY, BridgeEvent::Tick));
@@ -330,8 +341,8 @@ fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEn
         rig.rows.borrow_mut().push(record.clone());
         closed(rig)
     };
-    let mut close_bare = |reason: CloseReason, at: Seconds| {
-        rig.bare.borrow_mut().push((reason, at));
+    let mut close_bare = |reason: CloseReason, at: Seconds, file_bytes: Option<u64>| {
+        rig.bare.borrow_mut().push((reason, at, file_bytes));
         closed(rig)
     };
     let mut audit = |action: &str, session: &str| rig.audits.borrow_mut().push((action.to_owned(), session.to_owned()));
@@ -453,10 +464,17 @@ fn flood() -> Vec<(Seconds, BridgeEvent)> {
 }
 
 
+/// The file size each recording-less close reported to the register.
+fn bare_bytes(rig: &Rig) -> Vec<Option<u64>> {
+    rig.bare.borrow().iter().map(|(_reason, _at, file_bytes)| *file_bytes).collect()
+}
+
+
 fn assert_unrecorded(fixture: &Rig, outcome: &BridgeOutcome) {
     assert_eq!((outcome.reason, outcome.final_hash), (CloseReason::RecordingFailed, None));
     assert_eq!(outcome.row, RowClose::Closed { attempts: 1 });
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(fixture), vec![Some(outcome.bytes)]);
+    assert!(outcome.bytes > 0 && outcome.start_refusal.is_none());
     assert!(fixture.rows.borrow().is_empty());
 }
 
@@ -662,7 +680,8 @@ fn limits_the_chain_refuses_end_the_session_before_any_event() -> TestResult {
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.events.borrow().len(), 1);
     assert!(fixture.to_agent.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![Some(0)]);
+    assert!(fixture.audits.borrow().is_empty() && outcome.start_refusal.is_none());
     Ok(())
 }
 
@@ -791,7 +810,8 @@ fn a_recorder_thread_that_is_gone_ends_the_session_before_any_event() -> TestRes
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.events.borrow().len(), 1);
     assert!(fixture.to_agent.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![Some(outcome.bytes)]);
+    assert!(outcome.bytes > 0);
     assert_eq!(*fixture.held.lock().map_err(|_poison| "lock")?, 0);
     Ok(())
 }
@@ -806,11 +826,11 @@ fn a_session_over_the_thread_cap_ends_recording_failed_before_any_event_and_the_
     };
     let refused = start_recorder(&slots, Box::new(disk_of(&fixture)), sync_ok(), RECORDER_CHANNEL_FRAMES).map(production_recording);
     assert_eq!(refused.as_ref().err(), Some(&RecorderError::TooMany));
-    let outcome = play_started(&fixture, Limits::default(), u64::MAX, refused)?;
+    let outcome = play_started(&fixture, Limits::default(), u64::MAX, refused.map_err(StartFault::from))?;
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.events.borrow().len(), 1);
     assert!(fixture.to_agent.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![None]);
     let next = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
     assert_eq!(play_default(&next)?.reason, CloseReason::UserClose);
     Ok(())
@@ -839,7 +859,7 @@ fn two_bridges_for_one_session_close_the_row_once() -> TestResult {
                 Err(StoreError::BadCursor)
             }
         };
-        let mut close_bare = |_reason: CloseReason, _at: Seconds| Ok(());
+        let mut close_bare = |_reason: CloseReason, _at: Seconds, _bytes: Option<u64>| Ok(());
         let mut audit = |_action: &str, _session: &str| {};
         let ends = Ends {
             next_event: &mut next,
@@ -870,9 +890,69 @@ fn a_recording_at_its_cap_loses_its_trailer_and_the_row_closes_without_a_recordi
     assert_eq!(outcome.reason, CloseReason::RecordingFailed);
     assert_eq!(fixture.to_agent.borrow().len(), 1);
     assert!(fixture.rows.borrow().is_empty());
-    assert_eq!(fixture.bare.borrow().len(), 1);
+    assert_eq!(bare_bytes(&fixture), vec![Some(outcome.bytes)]);
+    assert_eq!(outcome.bytes, stored(&fixture.disk).len() as u64);
     assert_eq!(outcome.final_hash, None);
     assert_eq!(outcome.frames, MIN_FRAMES);
+    Ok(())
+}
+
+
+#[test]
+fn a_recording_that_cannot_start_is_audited_and_named_and_reads_no_event() -> TestResult {
+    let refusals = [
+        (
+            StartFault::BudgetFull {
+                used: OVER_BUDGET,
+                budget: BUDGET,
+            },
+            None,
+            "recording budget full: 11 bytes used or reserved, 10 allowed",
+        ),
+        (StartFault::NotOpen, None, "the session has no open row in the register"),
+        (
+            StartFault::Files(FilesError::AlreadyRecorded),
+            None,
+            "the session already has a recording file",
+        ),
+        (StartFault::Store(StoreError::BadCursor), None, "the page cursor is malformed"),
+        (StartFault::Recorder(RecorderError::TooMany), None, "too many recorder threads"),
+        (
+            StartFault::Recorder(RecorderError::Spawn(io::ErrorKind::WouldBlock)),
+            Some(0),
+            "recorder thread did not start: WouldBlock",
+        ),
+    ];
+    for (refusal, file_bytes, text) in refusals {
+        let fixture = rig(vec![(STEP, input(b"never"))]);
+        let outcome = play_started(&fixture, Limits::default(), u64::MAX, Err(refusal))?;
+        assert_eq!((outcome.reason, outcome.bytes), (CloseReason::RecordingFailed, 0));
+        assert_eq!(outcome.start_refusal.as_deref(), Some(text));
+        assert_eq!(
+            fixture.audits.borrow().clone(),
+            vec![(AUDIT_RECORDING_REFUSED.to_owned(), SESSION.to_owned())]
+        );
+        assert_eq!(bare_bytes(&fixture), vec![file_bytes], "{text}");
+        assert_eq!(fixture.events.borrow().len(), 1);
+        assert!(fixture.to_agent.borrow().is_empty());
+    }
+    assert_eq!(AUDIT_RECORDING_REFUSED, "shell.recording_refused");
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_chunk_whose_trailer_then_fails_is_recorded_recording_failed() -> TestResult {
+    let fixture = rig_with(
+        vec![(STEP, input(&vec![b'a'; HOSTILE_LEN]))],
+        Plan {
+            failing_writes: 1..usize::MAX,
+            ..Plan::default()
+        },
+    );
+    let outcome = play_default(&fixture)?;
+    assert_unrecorded(&fixture, &outcome);
+    assert_eq!(outcome.trailer_reason, "recording_failed");
     Ok(())
 }
 
@@ -882,11 +962,12 @@ fn an_oversized_message_from_either_side_ends_the_session_and_is_never_recorded_
     for hostile in [input(&vec![b'a'; HOSTILE_LEN]), output(&vec![b'a'; HOSTILE_LEN])] {
         let fixture = rig(vec![(STEP, hostile)]);
         let outcome = play_default(&fixture)?;
-        assert_eq!(outcome.reason, CloseReason::ChannelDead);
-        assert_eq!(outcome.trailer_reason, NOTE_OVERSIZED);
+        assert_eq!(outcome.reason, CloseReason::Oversized);
+        assert_eq!(outcome.trailer_reason, OVERSIZED);
+        assert_eq!(fixture.rows.borrow().first().map(|record| record.reason), Some(CloseReason::Oversized));
         assert!(fixture.to_agent.borrow().is_empty() && fixture.to_browser.borrow().is_empty());
         assert!(recorded(&fixture)?.frames.is_empty());
-        assert_eq!(recorded(&fixture)?.trailer.reason, NOTE_OVERSIZED);
+        assert_eq!(recorded(&fixture)?.trailer.reason, OVERSIZED);
     }
     let exact = rig(vec![(STEP, input(&vec![b'a'; MAX_FRAME_BYTES])), (STEP, BridgeEvent::BrowserClose)]);
     assert_eq!(play_default(&exact)?.reason, CloseReason::UserClose);
@@ -1024,7 +1105,7 @@ fn the_production_entry_point_runs_the_same_session() -> TestResult {
     let mut browser = |_bytes: &[u8]| Ok(());
     let mut resize = |_cols: u32, _rows: u32| Ok(());
     let mut close_row = |_record: &CloseRecord| Ok(());
-    let mut close_bare = |_reason: CloseReason, _at: Seconds| Ok(());
+    let mut close_bare = |_reason: CloseReason, _at: Seconds, _bytes: Option<u64>| Ok(());
     let mut audit = |_action: &str, _session: &str| {};
     let ends = Ends {
         next_event: &mut next,

@@ -29,7 +29,9 @@ use remote_shell::open_api::{
     NOT_REQUESTER, NO_KEY, PUBLISH_UNCONFIRMED, SEQUENCE_GAP, TENANT_FULL, TICKET_BUSY, TICKET_UNAVAILABLE,
 };
 use remote_shell::open_api_model::Failure;
-use remote_shell::open_store::{close_without_recording, open_from_request, CLOSE_WITHOUT_RECORDING_SQL, OPEN_FROM_REQUEST_SQL};
+use remote_shell::open_store::{
+    close_unproved, close_without_recording, open_from_request, CLOSE_UNPROVED_SQL, CLOSE_WITHOUT_RECORDING_SQL, OPEN_FROM_REQUEST_SQL,
+};
 use remote_shell::request::{READ_SQL, REQUEST_LIFETIME_SECONDS};
 use remote_shell::request_model::{RequestKind, RequestState};
 use remote_shell::session::CloseReason;
@@ -889,6 +891,38 @@ async fn the_store_functions_refuse_bad_input_before_any_statement_and_bind_the_
     ));
     assert!(OPEN_FROM_REQUEST_SQL.matches("tenant = $1").count() >= 1 && OPEN_FROM_REQUEST_SQL.contains("$1::text"));
     assert!(CLOSE_WITHOUT_RECORDING_SQL.contains("tenant = $1"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unproved_close_carries_the_size_of_the_file_it_leaves() -> TestResult {
+    let fx = fixture()?;
+    let shared = Arc::clone(&fx.knobs.fake);
+    let scope = scoped(TENANT)?;
+    let mut exec = |found: &core_pg::scope::TenantScope, statement: Statement| fake::execute(Arc::clone(&shared), found.clone(), statement);
+    let now = fixture::now_seconds();
+    let failed = CloseReason::RecordingFailed;
+    assert!(matches!(
+        close_unproved(&mut exec, &scope, "s-1", failed, now, Some(u64::MAX)).await,
+        Err(StoreError::OutOfRange {
+            field: "recording_file_bytes"
+        })
+    ));
+    assert!(statements(&fx)?.is_empty());
+    for (request, file_bytes, sql) in [(1, Some(0), CLOSE_UNPROVED_SQL), (TWO, None, CLOSE_WITHOUT_RECORDING_SQL)] {
+        let id = seed_request(&fx, request, ALICE)?;
+        open_from_request(&mut exec, &scope, &id, ALICE, now).await?;
+        close_unproved(&mut exec, &scope, &id, failed, now, file_bytes).await?;
+        assert_eq!(statements(&fx)?.last(), Some(&sql));
+        assert_eq!(session_of(&fx, &id)?.close_reason.as_deref(), Some("recording_failed"));
+        assert!(matches!(
+            close_unproved(&mut exec, &scope, &id, failed, now, file_bytes).await,
+            Err(StoreError::AlreadyClosed { .. })
+        ));
+    }
+    assert!(CLOSE_UNPROVED_SQL.contains("recording_file_bytes = $5"));
+    assert!(CLOSE_UNPROVED_SQL.contains("WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3"));
     Ok(())
 }
 

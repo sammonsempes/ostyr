@@ -1,6 +1,6 @@
 use crate::bridge_model::{
     BeginFault, BridgeEvent, BridgeOutcome, Ends, Live, RecordingEnd, RecordingFault, RowClose, Sealed, StaleSweep, AUDIT_CLOSE_UNRECORDED,
-    MAX_BRIDGE_EVENTS, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, MIN_TERMINAL_SIDE, NOTE_OVERSIZED,
+    AUDIT_RECORDING_REFUSED, MAX_BRIDGE_EVENTS, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, MIN_TERMINAL_SIDE,
 };
 use crate::error::StoreError;
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
@@ -9,11 +9,12 @@ use crate::policy::{policy_of, ValidatedPolicy};
 use crate::recorder::{recorder_finish, recorder_send};
 use crate::recorder_model::{FinishReport, Recorder, RecorderError, SendFault, RECORDER_FINISH_DEADLINE_SECONDS, RECORDER_SEND_DEADLINE_SECONDS};
 use crate::recording::{chain_close, chain_open, chain_push, Direction, FrameChain, Header, Limits, Trailer, MAX_FRAME_BYTES};
+use crate::recording_files_model::StartFault;
 use crate::session::{session_step, CloseReason, SessionEvent, SessionState};
 use crate::sign::SIGN_LIFETIME_SECONDS;
 use crate::store::reason_token;
 use crate::store_model::{CloseRecord, SessionRow, Statement};
-use crate::types::{ChainHash, Row, Seconds};
+use crate::types::{ChainHash, Row, Seconds, SessionAudit};
 use core_pg::scope::TenantScope;
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -59,8 +60,7 @@ pub fn record(live: &mut Live<'_>, direction: Direction, bytes: &[u8], now: Seco
 /// Only a chunk whose frame is stored is forwarded; a failure on either side ends the session.
 pub fn carry(live: &mut Live<'_>, direction: Direction, bytes: &[u8], now: Seconds) {
     if bytes.len() > MAX_FRAME_BYTES {
-        live.note = Some(NOTE_OVERSIZED);
-        fail(live, SessionEvent::ChannelDead, now);
+        fail(live, SessionEvent::Oversized, now);
     } else {
         match record(live, direction, bytes, now) {
             Err(fault) => {
@@ -171,9 +171,10 @@ pub fn reason_of(state: SessionState) -> CloseReason {
 }
 
 
-pub fn bare_outcome(ends: &mut Ends<'_>, header: &Header, reason: CloseReason, closed_at: Seconds) -> BridgeOutcome {
+/// Closes with no proved recording; `file_bytes` is what the file may hold on disk, which the tenant's budget counts.
+pub fn bare_outcome(ends: &mut Ends<'_>, header: &Header, reason: CloseReason, closed_at: Seconds, file_bytes: Option<u64>) -> BridgeOutcome {
     let at = closed_at.max(header.opened_at);
-    let attempts = close_with_retry(&mut || (ends.close_bare)(reason, at));
+    let attempts = close_with_retry(&mut || (ends.close_bare)(reason, at, file_bytes));
     let row = settled(ends, &header.session_id, attempts);
     BridgeOutcome {
         reason,
@@ -184,6 +185,7 @@ pub fn bare_outcome(ends: &mut Ends<'_>, header: &Header, reason: CloseReason, c
         row,
         resizes_refused: 0,
         recorder_detached: false,
+        start_refusal: None,
     }
 }
 
@@ -251,12 +253,11 @@ pub fn finish(live: Live<'_>) -> BridgeOutcome {
         recording,
         mut ends,
         state,
-        note,
         resizes_refused,
         ..
     } = live;
     let reason = reason_of(state);
-    let trailer_reason = note.unwrap_or(reason_token(reason));
+    let trailer_reason = reason_token(reason);
     let at = (ends.now)().max(chain.last_at);
     let sealed = seal(&mut chain, recording, trailer_reason, at);
     match sealed.final_hash {
@@ -284,10 +285,11 @@ pub fn finish(live: Live<'_>) -> BridgeOutcome {
                 row,
                 resizes_refused,
                 recorder_detached: false,
+                start_refusal: None,
             }
         }
         None => {
-            let bare = bare_outcome(&mut ends, &header, CloseReason::RecordingFailed, at);
+            let bare = bare_outcome(&mut ends, &header, CloseReason::RecordingFailed, at, Some(chain.bytes));
             BridgeOutcome {
                 frames: chain.next_seq,
                 bytes: chain.bytes,
@@ -314,15 +316,42 @@ pub fn production_recording(recorder: Recorder) -> RecordingEnd {
 }
 
 
+/// Only a refused thread comes after the file was made, still empty.
+pub fn left_on_disk(refused: &StartFault) -> Option<u64> {
+    matches!(refused, StartFault::Recorder(RecorderError::Spawn(_kind))).then_some(0)
+}
+
+
+/// A session that no recording could start for is audited; any other header fault has its own trace.
+pub fn refusal_of(cause: &RecordingFault, audit: &mut SessionAudit<'_>, session_id: &str) -> Option<String> {
+    match cause {
+        RecordingFault::Start(refused) => {
+            audit(AUDIT_RECORDING_REFUSED, session_id);
+            Some(refused.to_string())
+        }
+        RecordingFault::Chain(_) | RecordingFault::Send(_) | RecordingFault::AlreadyFailed => None,
+    }
+}
+
+
 /// The header frame is stored first; a recorder that did not start, or a header it cannot store, ends the session before any event.
-pub fn begin(header: &Header, limits: Limits, started: Result<RecordingEnd, RecorderError>) -> Result<(FrameChain, RecordingEnd), BeginFault> {
-    let unsent = |cause: RecordingFault| BeginFault { cause, frames: 0, bytes: 0 };
-    let recording = started.map_err(|error| unsent(error.into()))?;
-    let (chain, frame) = chain_open(header, limits).map_err(|error| unsent(error.into()))?;
+pub fn begin(header: &Header, limits: Limits, started: Result<RecordingEnd, StartFault>) -> Result<(FrameChain, RecordingEnd), BeginFault> {
+    let unsent = |cause: RecordingFault, file_bytes: Option<u64>| BeginFault {
+        cause,
+        frames: 0,
+        bytes: 0,
+        file_bytes,
+    };
+    let recording = started.map_err(|error| {
+        let file_bytes = left_on_disk(&error);
+        unsent(error.into(), file_bytes)
+    })?;
+    let (chain, frame) = chain_open(header, limits).map_err(|error| unsent(error.into(), Some(0)))?;
     (recording.send)(&recording.recorder, frame, recording.send_deadline).map_err(|fault| BeginFault {
         cause: fault.into(),
         frames: chain.next_seq,
         bytes: chain.bytes,
+        file_bytes: Some(chain.bytes),
     })?;
     Ok((chain, recording))
 }
@@ -333,7 +362,7 @@ pub fn run_bridge<'run>(
     policy: &'run ValidatedPolicy,
     header: &Header,
     limits: Limits,
-    started: Result<RecordingEnd, RecorderError>,
+    started: Result<RecordingEnd, StartFault>,
     ends: Ends<'run>,
 ) -> BridgeOutcome {
     run_bridge_capped(policy, header, limits, started, ends, MAX_BRIDGE_EVENTS)
@@ -345,7 +374,7 @@ pub fn run_bridge_capped<'run>(
     policy: &'run ValidatedPolicy,
     header: &Header,
     limits: Limits,
-    started: Result<RecordingEnd, RecorderError>,
+    started: Result<RecordingEnd, StartFault>,
     mut ends: Ends<'run>,
     cap: u64,
 ) -> BridgeOutcome {
@@ -361,7 +390,6 @@ pub fn run_bridge_capped<'run>(
                     opened_at: header.opened_at,
                     last_activity: header.opened_at,
                 },
-                note: None,
                 resizes_refused: 0,
             };
             drive(&mut live, cap);
@@ -371,11 +399,13 @@ pub fn run_bridge_capped<'run>(
             let cause = refused.cause.to_string();
             tracing::warn!(recording_header_failed = cause);
             let at = (ends.now)();
-            let bare = bare_outcome(&mut ends, header, CloseReason::RecordingFailed, at);
+            let start_refusal = refusal_of(&refused.cause, ends.audit, &header.session_id);
+            let bare = bare_outcome(&mut ends, header, CloseReason::RecordingFailed, at, refused.file_bytes);
             BridgeOutcome {
                 frames: refused.frames,
                 bytes: refused.bytes,
                 recorder_detached: left_behind(&refused.cause),
+                start_refusal,
                 ..bare
             }
         }

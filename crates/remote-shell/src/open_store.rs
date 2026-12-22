@@ -4,7 +4,7 @@ use crate::open::MAX_CLOCK_SKEW_SECONDS;
 use crate::request::{check_now, check_request_id, check_requester_of, REQUEST_LIFETIME_SECONDS};
 use crate::serve::serve_row;
 use crate::session::CloseReason;
-use crate::store::{check_reference, reason_token, run};
+use crate::store::{check_reference, reason_token, run, to_i64};
 use crate::store_model::{Param, SessionRow, Statement};
 use crate::types::{Row, Seconds};
 use core_pg::scope::TenantScope;
@@ -22,6 +22,11 @@ pub const OPEN_FROM_REQUEST_SQL: &str = "WITH used AS (UPDATE remote_shell_reque
 
 /// Params `$2` session id, `$3` closed_at, `$4` reason; a documented recording-less close: the recording columns stay null.
 pub const CLOSE_WITHOUT_RECORDING_SQL: &str = "UPDATE remote_shell_sessions SET closed_at = $3, close_reason = $4 \
+    WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 RETURNING session_id";
+
+
+/// As `CLOSE_WITHOUT_RECORDING_SQL` plus `$5`, the bytes of a file that no hash vouches for: the budget counts it while it is on disk.
+pub const CLOSE_UNPROVED_SQL: &str = "UPDATE remote_shell_sessions SET closed_at = $3, close_reason = $4, recording_file_bytes = $5 \
     WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 RETURNING session_id";
 
 
@@ -57,6 +62,43 @@ where
 }
 
 
+/// The bridge's `close_bare`: an open row closes with no proved recording, and with the size of its file when one was made.
+pub async fn close_unproved<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    session_id: &str,
+    reason: CloseReason,
+    now: Seconds,
+    file_bytes: Option<u64>,
+) -> Result<(), StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    check_reference("session_id", session_id)?;
+    let mut params = vec![
+        Param::Text(session_id.to_owned()),
+        Param::Int(now),
+        Param::Text(reason_token(reason).to_owned()),
+    ];
+    let sql = match file_bytes {
+        Some(bytes) => {
+            params.push(Param::Int(to_i64("recording_file_bytes", bytes)?));
+            CLOSE_UNPROVED_SQL
+        }
+        None => CLOSE_WITHOUT_RECORDING_SQL,
+    };
+    let rows = run(exec, scope, sql, params).await?;
+    if rows.is_empty() {
+        Err(StoreError::AlreadyClosed {
+            session_id: escape_cut(session_id),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+
 /// Closes an open row with no recording; a row already closed or unknown is `AlreadyClosed`.
 pub async fn close_without_recording<Executor, Pending>(
     exec: &mut Executor,
@@ -69,18 +111,5 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    check_reference("session_id", session_id)?;
-    let params = vec![
-        Param::Text(session_id.to_owned()),
-        Param::Int(now),
-        Param::Text(reason_token(reason).to_owned()),
-    ];
-    let rows = run(exec, scope, CLOSE_WITHOUT_RECORDING_SQL, params).await?;
-    if rows.is_empty() {
-        Err(StoreError::AlreadyClosed {
-            session_id: escape_cut(session_id),
-        })
-    } else {
-        Ok(())
-    }
+    close_unproved(exec, scope, session_id, reason, now, None).await
 }
