@@ -55,7 +55,7 @@ pub const SURICATA_SPOOL_DIVISOR: u64 = 16;
 pub const SURICATA_DISABLED_RECHECK_SECONDS: u64 = 60;
 
 
-/// The position no follower has: a cursor that was refused or replaced is stored again at the end of the first round.
+/// The position no follower has: a cursor that was refused or replaced is stored again at the end of the first round, a missing one at the open.
 pub const UNSTORED: (u64, u64, u64) = (u64::MAX, u64::MAX, u64::MAX);
 
 
@@ -259,9 +259,9 @@ pub fn suricata_pause(settings: &SuricataSettings, elapsed: u64) -> u64 {
 }
 
 
-/// The position the cursor file holds after an open: the follower's own when there was no cursor or it was used as is (`refused` is 0), else `UNSTORED`.
-pub fn stored_after_open(follower: &Follower, refused: u64) -> (u64, u64, u64) {
-    if refused > 0 {
+/// The position the cursor file holds after an open: the follower's own when the cursor was used as is (`unused` is 0), else `UNSTORED`.
+pub fn stored_after_open(follower: &Follower, unused: u64) -> (u64, u64, u64) {
+    if unused > 0 {
         UNSTORED
     } else {
         position(follower)
@@ -269,7 +269,7 @@ pub fn stored_after_open(follower: &Follower, refused: u64) -> (u64, u64, u64) {
 }
 
 
-/// Opens the file at the first round, or after the path setting changed: the saved cursor when the bytes it fingerprints are there, else from the start. A refusal is counted, never fatal.
+/// Opens the file at the first round, or after the path setting changed: the saved cursor when the bytes it fingerprints are there, else from the start. With no cursor file the cursor is stored before any line is read, so a crash in the first round leaves a trace of the file. A refusal is counted, never fatal.
 pub fn open_followed(
     env: &SuricataEnv,
     settings: &SuricataSettings,
@@ -277,11 +277,11 @@ pub fn open_followed(
     names: &StateNames,
 ) -> Result<(Option<Opened>, SuricataCounts), SourceError> {
     let fd = state_fd(env)?;
-    let (saved, unreadable) = match load_state(&fd, &names.name) {
-        Ok(found) => (found, 0),
+    let (absent, saved, unreadable) = match load_state(&fd, &names.name) {
+        Ok(found) => (found.is_none(), found, 0),
         Err(_) => {
             tracing::warn!("eve cursor refused, reading from the start");
-            (None, 1)
+            (false, None, 1)
         }
     };
     let (resumed, replaced) = match resume(&settings.eve_path, saved.as_ref(), limits) {
@@ -294,17 +294,27 @@ pub fn open_followed(
     };
     let judged = resumed.and_then(|(follower, seen)| check_owner(&follower.file, geteuid().as_raw()).map(|()| (follower, seen)));
     Ok(match judged {
-        Ok((follower, seen)) => (
-            Some(Opened {
-                stored: stored_after_open(&follower, unreadable + replaced + seen.rotated_while_down + seen.eve_truncated),
+        Ok((follower, seen)) => {
+            let unused = u64::from(absent) + unreadable + replaced + seen.rotated_while_down + seen.eve_truncated;
+            let placed = SuricataProgress {
+                stored: stored_after_open(&follower, unused),
                 follower,
-            }),
-            SuricataCounts {
-                rotated_while_down: seen.rotated_while_down,
-                truncated: seen.eve_truncated,
-                ..base
-            },
-        ),
+                counts: SuricataCounts {
+                    rotated_while_down: seen.rotated_while_down,
+                    truncated: seen.eve_truncated,
+                    ..base
+                },
+                done: false,
+            };
+            let opened = if absent { store_position(env, names, placed)? } else { placed };
+            (
+                Some(Opened {
+                    follower: opened.follower,
+                    stored: opened.stored,
+                }),
+                opened.counts,
+            )
+        }
         Err(NdrError::EveMissing) => (None, SuricataCounts { missing: 1, ..base }),
         Err(error) => {
             tracing::debug!(%error, "eve file refused");
