@@ -34,7 +34,7 @@ const SHORT_TTL: u32 = 60;
 
 fn run_text(config: &FeedsFile, files: &BTreeMap<&str, &str>) -> Result<(Vec<Value>, Vec<Value>), Box<dyn std::error::Error>> {
     let mut out = Vec::new();
-    let summaries = run_feeds(config, now(), &|path| open_from(files, path), &mut out)?;
+    let summaries = run_feeds(config, now(), &|path, room| open_from(files, path, room), &mut out)?;
     let mut report = Vec::new();
     write_summaries(&summaries, &mut report)?;
     let parse =
@@ -139,7 +139,7 @@ fn a_failing_output_is_an_error() -> TestResult {
         ..FeedsFile::default()
     };
     let files = BTreeMap::from([("present", "192.0.2.1\n")]);
-    assert!(run_feeds(&config, now(), &|path| open_from(&files, path), &mut FailingWriter).is_err());
+    assert!(run_feeds(&config, now(), &|path, room| open_from(&files, path, room), &mut FailingWriter).is_err());
     assert!(write_iocs(&IocIndex::new(), &mut FailingWriter).is_ok());
     Ok(())
 }
@@ -173,12 +173,12 @@ fn merging_keeps_the_extremes_and_never_expires_without_a_ttl() -> TestResult {
 fn fixture_feeds_produce_the_committed_snapshots() -> TestResult {
     let config: FeedsFile = load_file(&fixture("feeds.yaml"))?;
     let mut out = Vec::new();
-    let summaries = run_feeds(&config, now(), &|path| open_file(&fixture(&path.to_string_lossy())), &mut out)?;
+    let summaries = run_feeds(&config, now(), &|path, room| open_file(&fixture(&path.to_string_lossy()), room), &mut out)?;
     let mut report = Vec::new();
     write_summaries(&summaries, &mut report)?;
     assert_eq!(String::from_utf8(out)?, fs::read_to_string(fixture("expected.jsonl"))?);
     assert_eq!(String::from_utf8(report)?, fs::read_to_string(fixture("expected-summary.jsonl"))?);
-    assert!(open_file(&fixture("absent.csv")).is_err());
+    assert!(open_file(&fixture("absent.csv"), u64::MAX).is_err());
     Ok(())
 }
 
@@ -189,7 +189,7 @@ const TWO_GIB: u64 = 2_147_483_648;
 
 #[cfg(unix)]
 fn refusal(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(open_file(path).err().ok_or("the file was opened")?.to_string())
+    Ok(open_file(path, u64::MAX).err().ok_or("the file was opened")?.to_string())
 }
 
 
@@ -209,8 +209,8 @@ fn a_feed_file_that_is_not_a_regular_file_within_the_cap_is_refused_by_name() ->
     assert_eq!(refusal(&big)?, intel_feeds::run::TOO_LARGE);
     let small = dir.path().join("small.csv");
     fs::write(&small, "192.0.2.1\n")?;
-    assert!(open_file(&small).is_ok());
-    let failing = intel_feeds::run::open_file_with(&small, |_| Err(std::io::Error::other("inspect")));
+    assert!(open_file(&small, u64::MAX).is_ok());
+    let failing = intel_feeds::run::open_file_with(&small, u64::MAX, |_| Err(std::io::Error::other("inspect")));
     assert!(failing.is_err());
     Ok(())
 }
@@ -222,12 +222,47 @@ fn a_file_grown_past_the_cap_after_the_size_check_is_refused_not_cut() -> TestRe
     let dir = tempfile::tempdir()?;
     let grown = dir.path().join("grown.csv");
     fs::File::create(&grown)?.set_len(intel_feeds::limits::MAX_FEED_FILE_BYTES + 1)?;
-    let refused = intel_feeds::run::read_within_cap(fs::File::open(&grown)?)
+    let refused = intel_feeds::run::read_within_cap(fs::File::open(&grown)?, u64::MAX)
         .err()
         .ok_or("the grown file was read")?;
     assert_eq!(refused.to_string(), intel_feeds::run::TOO_LARGE);
     let small = dir.path().join("small.csv");
     fs::write(&small, "192.0.2.1\n")?;
-    assert!(intel_feeds::run::read_within_cap(fs::File::open(&small)?).is_ok());
+    assert!(intel_feeds::run::read_within_cap(fs::File::open(&small)?, u64::MAX).is_ok());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_file_over_the_room_is_refused_unread_and_one_grown_past_it_is_refused_not_cut() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hundred.csv");
+    fs::write(&path, "x".repeat(ROOM_BYTES))?;
+    let quota = |result: std::io::Result<Box<dyn std::io::BufRead>>| result.err().map(|error| (error.kind(), error.to_string()));
+    let expected = Some((std::io::ErrorKind::QuotaExceeded, intel_feeds::run::ROOM_EXCEEDED.to_owned()));
+    assert_eq!(quota(open_file(&path, ROOM_BYTES as u64 - 1)), expected);
+    assert!(open_file(&path, ROOM_BYTES as u64).is_ok());
+    assert_eq!(
+        quota(intel_feeds::run::read_within_cap(fs::File::open(&path)?, ROOM_BYTES as u64 - 1)),
+        expected
+    );
+    assert!(intel_feeds::run::read_within_cap(fs::File::open(&path)?, ROOM_BYTES as u64).is_ok());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+const ROOM_BYTES: usize = 100;
+
+
+#[cfg(unix)]
+#[test]
+fn a_file_of_exactly_the_byte_cap_is_read() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let exact = dir.path().join("exact.csv");
+    fs::File::create(&exact)?.set_len(intel_feeds::limits::MAX_FEED_FILE_BYTES)?;
+    assert!(intel_feeds::run::read_within_cap(fs::File::open(&exact)?, u64::MAX).is_ok());
+    assert!(open_file(&exact, u64::MAX).is_ok());
     Ok(())
 }

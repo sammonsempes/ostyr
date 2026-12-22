@@ -548,6 +548,7 @@ fn feed_of(name: &str, iocs: Vec<Ioc>) -> Collector {
             feed: name.to_owned(),
             ..FeedSummary::default()
         },
+        held_bytes: 0,
     }
 }
 
@@ -638,9 +639,9 @@ fn a_table_already_over_its_cap_leaves_every_feed_out_and_the_order_of_reasons_i
     assert!(left.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap_exceeded")));
     assert!(merged.index.is_empty());
     let fresh = BTreeSet::new();
-    assert_eq!(refusal(&Stored::default(), &merged.index, &fresh, 0, 0), None);
+    assert_eq!(refusal(&Stored::default(), &merged.index, &fresh, 0, 0, 0), None);
     let round: BTreeSet<(IocType, String)> = (0..=MAX_READ_ROWS).map(|number| (IocType::Url, format!("http://x/{number}"))).collect();
-    assert!(refusal(&Stored::default(), &merged.index, &round, 0, 0).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
+    assert!(refusal(&Stored::default(), &merged.index, &round, 0, 0, 0).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
     Ok(())
 }
 
@@ -652,7 +653,11 @@ fn a_collector_summary_survives_a_refusal_untouched() -> TestResult {
         parsed: THREE as u64,
         ..FeedSummary::default()
     };
-    let collector = Collector { iocs: addresses(1), summary };
+    let collector = Collector {
+        iocs: addresses(1),
+        summary,
+        held_bytes: 0,
+    };
     let stored = Stored {
         exceeded: true,
         ..Stored::default()
@@ -893,9 +898,9 @@ fn many_feeds_carrying_one_value_count_as_rows_against_the_stored_bound() -> Tes
     let second = merge_collected(feed_of("b", addresses(1)), now(), &mut merged, &stored);
     assert!(second.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
     assert_eq!((merged.index.len(), merged.records.len()), (1, 1));
-    let same_key = refusal(&stored, &merged.index, &BTreeSet::new(), 0, TWO_ROWS);
+    let same_key = refusal(&stored, &merged.index, &BTreeSet::new(), 0, TWO_ROWS, 0);
     assert!(same_key.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
-    assert_eq!(refusal(&stored, &merged.index, &BTreeSet::new(), 0, 1), None);
+    assert_eq!(refusal(&stored, &merged.index, &BTreeSet::new(), 0, 1, 0), None);
     Ok(())
 }
 

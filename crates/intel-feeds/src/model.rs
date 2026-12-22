@@ -1,4 +1,6 @@
+use crate::limits::{HELD_IOC_OVERHEAD, HELD_STRING_OVERHEAD};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
@@ -105,12 +107,14 @@ pub struct FeedSummary {
 }
 
 
-/// What a round has merged so far: one IOC per value (the budget and the exports), every feed's own record (what the writer stores) and the TLP of each value a left-out feed carried (it restricts, it is never stored).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What a round has merged so far: one IOC per value (the budget and the exports), every feed's own record (what the writer stores), the keyed digest of each value a left-out feed carried with its TLP in the low bits (it restricts, it is never stored) and the bytes the kept IOCs are charged.
+#[derive(Debug, Clone, Default)]
 pub struct Merged {
     pub index: BTreeMap<(IocType, String), Ioc>,
     pub records: Vec<Ioc>,
-    pub held: BTreeMap<(IocType, String), Tlp>,
+    pub held: Vec<u64>,
+    pub held_bytes: u64,
+    pub state: RandomState,
 }
 
 
@@ -118,4 +122,44 @@ pub struct Merged {
 pub struct Collector {
     pub iocs: Vec<Ioc>,
     pub summary: FeedSummary,
+    pub held_bytes: u64,
+}
+
+
+/// What a restriction pass keeps of a feed: the digest of every value it restricts, and why the feed could not be read to its end.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Restrictions {
+    pub digests: Vec<u64>,
+    pub failed: Option<String>,
+}
+
+
+/// The digests being gathered, the round's hash key and the round's clock.
+#[derive(Debug)]
+pub struct Digesting<'a> {
+    pub digests: &'a mut Vec<u64>,
+    pub state: &'a RandomState,
+    pub now: OffsetDateTime,
+}
+
+
+/// What becomes of the IOCs a parser yields: kept under a byte cap, or reduced to digests.
+#[derive(Debug)]
+pub enum Sink<'a> {
+    Keep(u64),
+    Digest(Digesting<'a>),
+}
+
+
+/// The estimate of the memory one copy of `ioc` holds: the fixed overhead, the value, for each source its overhead, feed and version, and for each tag its overhead and bytes; saturating.
+pub fn held_bytes(ioc: &Ioc) -> u64 {
+    let tags = ioc.tags.malware.iter().chain(ioc.tags.actor.iter()).chain(ioc.tags.campaign.iter());
+    let sources = ioc.sources.iter().map(|source| {
+        HELD_STRING_OVERHEAD
+            .saturating_add(source.feed.len() as u64)
+            .saturating_add(source.version.len() as u64)
+    });
+    tags.map(|tag| HELD_STRING_OVERHEAD.saturating_add(tag.len() as u64))
+        .chain(sources)
+        .fold(HELD_IOC_OVERHEAD.saturating_add(ioc.value.len() as u64), u64::saturating_add)
 }
