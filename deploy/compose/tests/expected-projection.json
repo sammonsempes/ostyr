@@ -641,6 +641,10 @@
         {
           "source": "clickhouse_users",
           "target": "/run/secrets/clickhouse_users"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
         }
       ],
       "security_opt": [

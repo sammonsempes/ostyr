@@ -3,13 +3,15 @@
 # `crowdsec` builds only the image ostyr-crowdsec:local (the CrowdSec package is downloaded and checked against lab/images/pins.tsv; the hub index, items and data files come from the committed config/crowdsec/hub-tree.tar, checked by digest).
 # Builds ostyr-platform, ostyr-web-ui, ostyr-playbooks, ostyr-event-gateway, ostyr-relay, ostyr-siem-ingest, ostyr-metrics-ingest, ostyr-metric-alerts, ostyr-detect, ostyr-certs, ostyr-grc, ostyr-attack-paths, ostyr-hunt, ostyr-oncall, ostyr-passkey-enrol, ostyr-synthetic, ostyr-status-page, ostyr-sla-report, ostyr-vuln and ostyr-healthcheck and the container build context under target/deploy-compose/image; then, when Docker is here, the image
 # ostyr-platform:local. Without Docker the context is left for a host that has it (the lab copies it).
+# ostyr-stack-watch is built too, outside every image: target/deploy-compose/host/ostyr-stack-watch, which stack-watch.sh installs on this host.
 set -euo pipefail
 
 COMPOSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$(dirname "$COMPOSE_DIR")")"
 OUT_DIR="$REPO_DIR/target/deploy-compose/image"
 DOWNLOAD_DIR="$REPO_DIR/target/deploy-compose/downloads"
-readonly COMPOSE_DIR REPO_DIR OUT_DIR DOWNLOAD_DIR
+HOST_DIR="$REPO_DIR/target/deploy-compose/host"
+readonly COMPOSE_DIR REPO_DIR OUT_DIR DOWNLOAD_DIR HOST_DIR
 readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
 readonly GO_PIN_ROW=waf-go
 readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb
@@ -105,9 +107,12 @@ fi
 
 cargo build --release --locked -p platform --bin ostyr-platform -p web-ui --bin ostyr-web-ui -p response-playbooks --bin ostyr-playbooks \
     -p event-gateway --bin ostyr-event-gateway -p relay --bin ostyr-relay -p siem-ingest --bin ostyr-siem-ingest -p metrics-ingest --bin ostyr-metrics-ingest \
-    -p metric-alerts --bin ostyr-metric-alerts -p detection --bin ostyr-detect -p cert-inventory --bin ostyr-certs -p grc --bin ostyr-grc -p attack-paths --bin ostyr-attack-paths -p hunt-packs --bin ostyr-hunt -p oncall --bin ostyr-oncall -p passkey-enrol --bin ostyr-passkey-enrol -p healthcheck --bin ostyr-healthcheck \
+    -p metric-alerts --bin ostyr-metric-alerts -p detection --bin ostyr-detect -p cert-inventory --bin ostyr-certs -p grc --bin ostyr-grc -p attack-paths --bin ostyr-attack-paths -p hunt-packs --bin ostyr-hunt -p oncall --bin ostyr-oncall --bin ostyr-stack-watch -p passkey-enrol --bin ostyr-passkey-enrol -p healthcheck --bin ostyr-healthcheck \
     -p synthetic-checks --bin ostyr-synthetic -p status-page --bin ostyr-status-page -p sla-report --bin ostyr-sla-report -p vuln-match --bin ostyr-vuln \
     -p waf --bin ostyr-waf
+
+mkdir -p "$HOST_DIR"
+install -m 0755 target/release/ostyr-stack-watch "$HOST_DIR/ostyr-stack-watch"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/state"

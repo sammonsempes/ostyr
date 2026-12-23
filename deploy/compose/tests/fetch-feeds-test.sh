@@ -79,6 +79,7 @@ readonly FETCH_FEEDS_MUTANTS=(
     table_superblock_read
     table_option_substring
     table_target_prefix
+    table_target_unquoted
     table_unlisted_ignored
     table_count_any
     table_count_two
@@ -259,6 +260,7 @@ mutant_expression() {
     table_superblock_read) printf '%s' 's/^        options="\${BASH_REMATCH\[2\]}"$/        options="${line##* }"/' ;;
     table_option_substring) printf '%s' 's/\[\[ ",\$options," == \*,ro,\* \]\]/[[ "$options" == *ro* ]]/' ;;
     table_target_prefix) printf '%s' 's/^        \[\[ "\$entry" != "\$wanted" \]\] || unlisted=0$/        [[ "$wanted" != "$entry"* ]] || unlisted=0/' ;;
+    table_target_unquoted) printf '%s' 's/^        \[\[ "\$entry" != "\$wanted" \]\] || unlisted=0$/        [[ "$entry" != $wanted ]] || unlisted=0/' ;;
     table_unlisted_ignored) printf '%s' '/^            complain "a mount is still writable/,/^            return 1$/c\            true' ;;
     table_count_any) printf '%s' 's/^        (( count == 1 )) || .*$/        true/' ;;
     table_count_two) printf '%s' 's/^        (( count == 1 )) /        (( count >= 1 )) /' ;;
@@ -385,6 +387,7 @@ mutant_check() {
     table_superblock_read) printf '%s' 'first run exits 0' ;;
     table_option_substring) printf '%s' 'an option that only holds the letters ro: exit non-zero' ;;
     table_target_prefix) printf '%s' 'a writable mount whose name starts like a private one: exit non-zero' ;;
+    table_target_unquoted) printf '%s' 'a writable mount whose name is a pattern of a private one: exit non-zero' ;;
     table_unlisted_ignored) printf '%s' 'a mount left writable: exit non-zero' ;;
     table_count_any | table_count_none) printf '%s' 'a private mount that never appears: exit non-zero' ;;
     table_count_two) printf '%s' 'a second writable mount at /tmp: exit non-zero' ;;
@@ -1694,6 +1697,7 @@ sandbox_refusals() {
     late_mount_refused "a writable mount on a read-only file system" '60 22 0:70 / /srv/left rw,relatime - ext4 /dev/vdd1 ro' "a mount is still writable in the sandbox, refusing to run: /srv/left"
     late_mount_refused "a mount stacked on a read-only one" '60 22 0:70 / /mnt/stacked rw,relatime - tmpfs top rw' "a mount is still writable in the sandbox, refusing to run: /mnt/stacked"
     late_mount_refused "a writable mount whose name starts like a private one" '60 22 0:70 / /tmpx rw,relatime - ext4 /dev/vdd1 rw' "a mount is still writable in the sandbox, refusing to run: /tmpx"
+    late_mount_refused "a writable mount whose name is a pattern of a private one" '60 22 0:70 / /[t]mp rw,relatime - ext4 /dev/vdd1 rw' "a mount is still writable in the sandbox, refusing to run: /[t]mp"
     late_mount_refused "a writable mount with a space in its name" '60 22 0:70 / /tmp\040x rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /tmp\040x'
     late_mount_refused "a writable mount with a backslash in its name" '60 22 0:70 / /srv/a\134b rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /srv/a\134b'
     late_mount_refused "a writable mount with a line feed in its name" '60 22 0:70 / /tmp\012 rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /tmp\012'

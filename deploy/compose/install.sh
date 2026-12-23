@@ -1,6 +1,7 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link]      (root, on a fresh Ubuntu 24.04 host with Docker)
-# One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
+# One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, install the watch of the
+# platform services (stack-watch.sh, whose refusals are checked before anything is changed), create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
 # (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
 # Every run first installs config/waf-conncap.nft as /etc/ostyr/waf-conncap.nft, binds it to Docker's start (a docker.service drop-in whose ExecStartPre loads it, so a failed load
@@ -368,6 +369,7 @@ run_admin_link() {
 }
 
 [ -x "$NFT" ] || fail "nft is missing (apt install nftables)"
+[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
 run_conncap
 
 if [ "$installed" -eq 1 ]; then
@@ -396,6 +398,10 @@ run_init() {
 
 run_build() {
     clean "$BASH_BIN" -p "$COMPOSE_DIR/build.sh" >/dev/null
+}
+
+run_stack_watch() {
+    clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh"
 }
 
 service_line() {
@@ -471,10 +477,12 @@ step init run_init
 step build run_build
 step up compose up -d
 step wait-healthy wait_ready
+step stack-watch run_stack_watch
 step decoy run_decoy
 step bootstrap-admin bootstrap_admin
 printf 'host: %s\ndate: %s\n' "$PUBLIC_HOST" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DONE_FILE"
 chmod 0600 "$DONE_FILE"
 run_admin_link
 echo "install: done"
+echo "install: run fetch-feeds.sh, or vuln is reported"
 show_summary
