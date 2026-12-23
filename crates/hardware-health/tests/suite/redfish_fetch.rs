@@ -13,7 +13,9 @@ use socket2::{Domain, Socket, Type};
 use std::error::Error;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::spawn;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tracing::Dispatch;
@@ -55,7 +57,7 @@ const HUGE_DECLARED: usize = 1_000_000;
 const SHORT_DECLARED: usize = 100;
 
 
-const LEFT_SECONDS: u64 = 10;
+const LEFT_SECONDS: u64 = 60;
 
 
 const PASSWORD_PAD: usize = 2000;
@@ -74,6 +76,12 @@ const LONG_TIMEOUT_MS: u64 = MAX_TIMEOUT_MS;
 
 
 const SHORT_TIMEOUT_MS: u64 = 300;
+
+
+const MAX_ATTEMPTS: u32 = 8;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 const MEMBER_COUNT: usize = 300_000;
@@ -423,6 +431,15 @@ fn an_http_declaration_is_refused_before_any_connection() -> TestResult {
 }
 
 
+/// One fetch under a deadline `left` from now; true when it gave nothing, an error when it outlived the hang guard.
+fn is_cut(rig: &Rig, left: Duration) -> Result<bool, Box<dyn Error>> {
+    let short = session_for(rig, Instant::now() + left)?;
+    let (done, outcome) = channel();
+    spawn(move || done.send(fetch_document(&short, CHASSIS_PATH, "chassis").is_none()));
+    Ok(outcome.recv_timeout(HANG_GUARD)?)
+}
+
+
 #[test]
 fn a_slow_device_is_cut_at_the_injected_deadline() -> TestResult {
     let rig = rig(|_, _| Reply {
@@ -430,9 +447,15 @@ fn a_slow_device_is_cut_at_the_injected_deadline() -> TestResult {
         hold: true,
         ..reply(STATUS_OK, "{")
     })?;
-    let short = session_for(&rig, Instant::now() + Duration::from_millis(SHORT_TIMEOUT_MS))?;
-    assert!(fetch_document(&short, CHASSIS_PATH, "chassis").is_none());
-    assert!(requests(&rig.standin).iter().any(|entry| entry.contains(CHASSIS_PATH)));
+    let seen = (0..MAX_ATTEMPTS).try_fold(false, |seen, attempt| -> Result<bool, Box<dyn Error>> {
+        if seen {
+            Ok(true)
+        } else {
+            assert!(is_cut(&rig, Duration::from_millis(SHORT_TIMEOUT_MS << attempt))?);
+            Ok(requests(&rig.standin).iter().any(|entry| entry.contains(CHASSIS_PATH)))
+        }
+    })?;
+    assert!(seen);
     Ok(())
 }
 

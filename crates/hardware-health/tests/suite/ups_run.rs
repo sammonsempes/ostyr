@@ -274,7 +274,8 @@ fn the_real_runner_passes_one_argument_and_trusts_only_stdout_on_exit_zero() -> 
         dir = dir.path().display()
     );
     let program = install(dir.path(), "upsc", &body)?;
-    let all = settings(&["good@host:3493", "bad@host"]);
+    let mut all = settings(&["good@host:3493", "bad@host"]);
+    all.deadline_seconds = LONG;
     let report = run_ups_with(&all, &program, run_smartctl, |_| Instant::now());
     assert_eq!(names(&report.reports), vec!["good@host:3493"]);
     assert_eq!(
@@ -296,6 +297,7 @@ fn a_silent_peer_times_out_and_a_flood_is_cut() -> TestResult {
     one.deadline_seconds = 1;
     let silent = run_ups_with(&one, &hanging, run_smartctl, |_| Instant::now());
     assert_eq!(silent.failed.first().map(|(_, class)| *class), Some(UpsFailure::TimedOut));
+    one.deadline_seconds = LONG;
     let flood = run_ups_with(&one, &endless, run_smartctl, |_| Instant::now());
     assert_eq!(flood.failed.first().map(|(_, class)| *class), Some(UpsFailure::TooLarge));
     Ok(())

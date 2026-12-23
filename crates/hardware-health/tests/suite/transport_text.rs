@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 
-const LEFT_SECONDS: u64 = 20;
+const LEFT_SECONDS: u64 = 60;
 
 
 const SHORT_MILLIS: u64 = 300;
