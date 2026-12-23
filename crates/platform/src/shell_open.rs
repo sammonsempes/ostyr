@@ -11,7 +11,7 @@ use crate::merge::{SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_KEY_ID, SETTING_SHEL
 use crate::model::Module;
 use crate::remote_desktop::{audit_failure, AUDIT_CLOSED, NO_SUBJECT};
 use crate::shell_claim::{open_claim_setup, shell_claim_files_of, ShellClaimFiles, ShellClaimSetup};
-use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge};
+use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge, OrderFate};
 use crate::terminal_caps::{new_table, CapLimits, CapTable};
 use crate::traces::context_of;
 use crate::types::ConfirmFn;
@@ -200,6 +200,16 @@ pub fn failure_of(error: &IssueError) -> IssueFailure {
 }
 
 
+/// Only an unconfirmed order may run with nobody to close its row: the open route closes the row of a refused one.
+pub fn fate_of(issued: &Result<Issued, IssueError>) -> OrderFate {
+    match issued.as_ref().map_err(failure_of) {
+        Ok(_issued) => OrderFate::Published,
+        Err(IssueFailure::Unconfirmed) => OrderFate::Unconfirmed,
+        Err(_refused) => OrderFate::Refused,
+    }
+}
+
+
 /// Signs and publishes one shell order with the given pair snapshot on its own lease; the hook writes the `command.issue` record before the publish.
 pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: OrderRequest, action: IssueAction) -> Result<Issued, IssueError> {
     let held = lease(&path.engine, &path.permits)
@@ -254,7 +264,8 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
         action,
     };
     let issued = issue_order(&issuer, &request).await;
-    bridge.into_iter().for_each(|guard| settle_bridge(guard, issued.is_ok()));
+    let fate = fate_of(&issued);
+    bridge.into_iter().for_each(|guard| settle_bridge(guard, fate));
     if let Err(error) = &issued {
         audit_failure(error, slot.lock().unwrap_or_else(PoisonError::into_inner).take());
     }

@@ -1,11 +1,12 @@
 use crate::types::TestResult;
+use platform::terminal_bridge::claim_row;
 use platform::terminal_caps::{
-    held, join, live_count, new_table, reserve, CapLimits, CapRefusal, CapTable, JoinRefusal, LiveKey, QueuedItem, Reservation,
-    MAX_SESSIONS_PER_SUBJECT, MAX_SESSIONS_PER_TENANT, MAX_SHELL_SESSIONS, STATE_CLOSING, STATE_JOINED, STATE_WAITING,
+    close_unrecorded, held, join, live_count, new_table, reserve, session_sides, start_recording, CapLimits, CapRefusal, CapTable, JoinRefusal,
+    LiveKey, Reservation, MAX_SESSIONS_PER_SUBJECT, MAX_SESSIONS_PER_TENANT, MAX_SHELL_SESSIONS, STATE_CLOSING, STATE_JOINED, STATE_RECORDED,
+    STATE_WAITING,
 };
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use tokio::sync::mpsc::channel;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
 
 
 const TWO: usize = 2;
@@ -39,9 +40,9 @@ fn key(tenant: &str, subject: &str, session: &str) -> LiveKey {
 }
 
 
-fn take(table: &Arc<CapTable>, tenant: &str, subject: &str, session: &str) -> Result<Reservation, CapRefusal> {
-    let (_sender, receiver) = channel::<QueuedItem>(1);
-    reserve(table, key(tenant, subject, session), receiver)
+fn take(table: &Arc<CapTable>, tenant: &str, subject: &str, session: &str) -> Result<Arc<Reservation>, CapRefusal> {
+    let (_agent, client) = session_sides();
+    reserve(table, key(tenant, subject, session), client)
 }
 
 
@@ -114,8 +115,13 @@ fn a_browser_joins_once_and_a_closing_bridge_refuses_it() -> TestResult {
     assert_eq!(waiting.state.load(Ordering::SeqCst), STATE_WAITING);
     assert_eq!(join(&table, "b", "s1").err(), Some(JoinRefusal::Unknown));
     assert_eq!(join(&table, "a", "other").err(), Some(JoinRefusal::Unknown));
-    assert!(join(&table, "a", "s1").is_ok());
+    let joined = join(&table, "a", "s1")?;
+    assert_eq!((joined.tenant.as_str(), joined.session.as_str()), ("a", "s1"));
+    assert!(Arc::ptr_eq(&joined.reservation, &waiting));
+    assert!(Arc::ptr_eq(&joined.state, &waiting.state));
     assert_eq!(waiting.state.load(Ordering::SeqCst), STATE_JOINED);
+    assert_eq!(join(&table, "a", "s1").err(), Some(JoinRefusal::Taken));
+    assert!(start_recording(&joined.state));
     assert_eq!(join(&table, "a", "s1").err(), Some(JoinRefusal::Taken));
     let closing = take(&table, "a", "alice", "s2")?;
     closing.state.store(STATE_CLOSING, Ordering::SeqCst);
@@ -125,10 +131,59 @@ fn a_browser_joins_once_and_a_closing_bridge_refuses_it() -> TestResult {
 
 
 #[test]
-fn a_taken_items_queue_is_refused_even_while_the_state_is_waiting() -> TestResult {
+fn a_bridge_whose_halves_or_slot_are_gone_is_refused_even_while_the_state_is_waiting() -> TestResult {
     let table = new_table(SMALL);
-    let _waiting = take(&table, "a", "alice", "s1")?;
-    held(&table).iter_mut().for_each(|entry| entry.items = None);
+    let _taken = take(&table, "a", "alice", "s1")?;
+    held(&table).iter_mut().for_each(|entry| entry.client = None);
     assert_eq!(join(&table, "a", "s1").err(), Some(JoinRefusal::Taken));
+    let _ended = take(&table, "a", "alice", "s2")?;
+    held(&table).iter_mut().for_each(|entry| entry.reservation = Weak::new());
+    assert_eq!(join(&table, "a", "s2").err(), Some(JoinRefusal::Unknown));
+    Ok(())
+}
+
+
+#[test]
+fn the_slot_is_held_until_the_bridge_and_its_recorder_are_both_gone() -> TestResult {
+    let table = new_table(SMALL);
+    for recorder_last in [true, false] {
+        let bridge = take(&table, "a", "alice", "s1")?;
+        let joined = join(&table, "a", "s1")?;
+        let last = if recorder_last {
+            drop(bridge);
+            joined.reservation
+        } else {
+            drop(joined);
+            bridge
+        };
+        assert_eq!(live_count(&table), 1);
+        assert_eq!(take(&table, "a", "alice", "s1").err(), Some(CapRefusal::SessionBusy));
+        drop(last);
+        assert_eq!(live_count(&table), 0);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_recorder_and_the_abandon_timer_never_both_win() -> TestResult {
+    let recorded = AtomicU8::new(STATE_JOINED);
+    assert!(start_recording(&recorded));
+    assert_eq!(close_unrecorded(&recorded), Err(STATE_RECORDED));
+    assert!(!claim_row(&recorded));
+    assert!(!start_recording(&recorded));
+    assert_eq!(recorded.load(Ordering::SeqCst), STATE_RECORDED);
+    for unrecorded in [STATE_WAITING, STATE_JOINED] {
+        let closing = AtomicU8::new(unrecorded);
+        assert_eq!(close_unrecorded(&closing), Ok(unrecorded));
+        assert!(!start_recording(&closing));
+        assert_eq!(close_unrecorded(&closing), Err(STATE_CLOSING));
+        assert!(claim_row(&closing));
+        assert_eq!(closing.load(Ordering::SeqCst), STATE_CLOSING);
+        assert!(claim_row(&AtomicU8::new(unrecorded)));
+    }
+    let waiting = AtomicU8::new(STATE_WAITING);
+    assert!(!start_recording(&waiting));
+    assert_eq!(waiting.load(Ordering::SeqCst), STATE_WAITING);
     Ok(())
 }

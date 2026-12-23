@@ -27,8 +27,9 @@ use platform::merge::{
 };
 use platform::model::Module;
 use platform::shell_open::{
-    failure_of, open_shell_open, shell_action_of, shell_issuer, shell_open_backend, shell_open_files_of, subject_of, ShellPath,
+    failure_of, fate_of, open_shell_open, shell_action_of, shell_issuer, shell_open_backend, shell_open_files_of, subject_of, ShellPath,
 };
+use platform::terminal_bridge::{OrderFate, ROW_UNSETTLED};
 use remote_shell::error::IssueFailure;
 use remote_shell::sign_model::{OrderRequest, Ordered};
 use serde_json::json;
@@ -881,13 +882,32 @@ async fn aborted_at_once(site: &Site) -> TestResult {
 
 #[tokio::test]
 async fn an_unconfirmed_order_drops_its_bridge_at_once() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
     let site = shell_site().await?;
     lock(&site.nats.hub).publish_body = Some(json!("not an acknowledgement"));
     let issuer = shell_issuer(&path_of(&site, POOL)?);
     assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Unconfirmed));
     assert_eq!(published(&site).len(), 1);
     assert!(wire_subjects(&site).contains(&format!("shell.out.acme.agent1.{SESSION_ID}")));
-    aborted_at_once(&site).await
+    aborted_at_once(&site).await?;
+    assert_eq!(crate::commands_site::logged(&buffer).matches(ROW_UNSETTLED).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn only_an_unconfirmed_order_leaves_a_row_nobody_closes() -> TestResult {
+    let refused = |refusal: PublishRefusal| -> Result<Issued, IssueError> {
+        Err(IssueError::Publish {
+            issued: Box::new(issued()),
+            refusal,
+        })
+    };
+    assert_eq!(fate_of(&Ok(issued())), OrderFate::Published);
+    assert_eq!(fate_of(&refused(PublishRefusal::Unconfirmed)), OrderFate::Unconfirmed);
+    assert_eq!(fate_of(&refused(PublishRefusal::TimedOut)), OrderFate::Unconfirmed);
+    assert_eq!(fate_of(&Err(IssueError::NoKey)), OrderFate::Refused);
+    Ok(())
 }
 
 
@@ -908,12 +928,13 @@ async fn the_production_open_publishes_no_order_while_the_probe_is_silent() -> T
 
 #[tokio::test]
 async fn a_refused_order_tears_its_bridge_down_and_frees_the_slot() -> TestResult {
-    crate::terminal_bridge::anchored();
+    let (_guard, buffer) = crate::commands_site::capture();
     let site = shell_site().await?;
     crate::nats_stub::lock(&site.nats.hub).fail_publish = true;
     let issuer = shell_issuer(&path_of(&site, POOL)?);
     assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
     until_bridges(&site, 0).await?;
+    assert!(!crate::commands_site::logged(&buffer).contains(ROW_UNSETTLED));
     crate::nats_stub::lock(&site.nats.hub).fail_publish = false;
     assert!((issuer.issue)(with_session(open_order(NOW), OTHER_SESSION)).await.is_ok());
     assert_eq!(live_bridges(&site).await?, 1);

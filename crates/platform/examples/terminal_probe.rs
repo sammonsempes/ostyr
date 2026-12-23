@@ -1,12 +1,12 @@
-//! Usage: `terminal_probe confirm <nats.yaml> <iterations> <confirmed|plain> | caps | denied <nats.yaml>`: lab proofs of the terminal bridge's confirmed subscription and caps.
+//! Usage: `terminal_probe confirm <nats.yaml> <iterations> <confirmed|plain> | caps | denied <nats.yaml> | giveup <nats.yaml> <seconds>`: lab proofs of the terminal bridge's confirmed subscription, caps and reconnection bound.
 #[cfg(unix)]
 mod body {
     use async_nats::ConnectOptions;
     use bytes::Bytes;
     use core_config::load::load_file;
     use platform::commands_nats::{connect_options, NatsSettings};
-    use platform::terminal_bridge::{confirmed_subscription, subscribe_confirmed};
-    use platform::terminal_caps::{new_table, reserve, CapLimits, CapRefusal, CapTable, LiveKey, Reservation};
+    use platform::terminal_bridge::{confirmed_subscription, connect_terminal, subscribe_confirmed};
+    use platform::terminal_caps::{new_table, reserve, session_sides, CapLimits, CapRefusal, CapTable, LiveKey, Reservation};
     use std::error::Error;
     use std::io::{stderr, stdout, Write};
     use std::path::Path;
@@ -14,11 +14,11 @@ mod body {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::mpsc::channel;
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
 
-    const USAGE: &str = "usage: terminal_probe confirm <nats.yaml> <iterations> <confirmed|plain> | caps | denied <nats.yaml>";
+    const USAGE: &str =
+        "usage: terminal_probe confirm <nats.yaml> <iterations> <confirmed|plain> | caps | denied <nats.yaml> | giveup <nats.yaml> <seconds>";
 
 
     const CONFIRM_ARGUMENTS: usize = 3;
@@ -28,9 +28,6 @@ mod body {
 
 
     const DENIED_LIMIT_MILLIS: u64 = 3_000;
-
-
-    const ITEMS_CAPACITY: usize = 1;
 
 
     const SUBJECTS_PER_TENANT_PROBE: usize = 3;
@@ -96,13 +93,13 @@ mod body {
     }
 
 
-    fn take(table: &Arc<CapTable>, key: LiveKey) -> Result<Reservation, CapRefusal> {
-        let (_sender, receiver) = channel(ITEMS_CAPACITY);
-        reserve(table, key, receiver)
+    fn take(table: &Arc<CapTable>, key: LiveKey) -> Result<Arc<Reservation>, CapRefusal> {
+        let (_agent, client) = session_sides();
+        reserve(table, key, client)
     }
 
 
-    fn refusal_word(outcome: &Result<Reservation, CapRefusal>) -> String {
+    fn refusal_word(outcome: &Result<Arc<Reservation>, CapRefusal>) -> String {
         match outcome {
             Ok(_held) => "ok".to_owned(),
             Err(refusal) => refusal.to_string(),
@@ -112,7 +109,7 @@ mod body {
 
     fn caps_report() -> String {
         let table = new_table(CapLimits::default());
-        let global: Vec<Result<Reservation, CapRefusal>> = (0..=table.limits.global)
+        let global: Vec<Result<Arc<Reservation>, CapRefusal>> = (0..=table.limits.global)
             .map(|index| take(&table, key_of(&format!("tenant{index}"), &format!("user{index}"), index)))
             .collect();
         let global_last = global.last().map_or_else(|| "none".to_owned(), refusal_word);
@@ -122,13 +119,13 @@ mod body {
         let after_drop = refusal_word(&take(&table, key_of("tenant-after", "user-after", usize::MAX)));
 
         let subject_table = new_table(CapLimits::default());
-        let subject_outcomes: Vec<Result<Reservation, CapRefusal>> = (0..SUBJECTS_PER_TENANT_PROBE)
+        let subject_outcomes: Vec<Result<Arc<Reservation>, CapRefusal>> = (0..SUBJECTS_PER_TENANT_PROBE)
             .map(|index| take(&subject_table, key_of("t", "same-user", index)))
             .collect();
         let subject_words: Vec<String> = subject_outcomes.iter().map(refusal_word).collect();
 
         let tenant_table = new_table(CapLimits::default());
-        let tenant_outcomes: Vec<Result<Reservation, CapRefusal>> = (0..TENANT_PROBE_SESSIONS)
+        let tenant_outcomes: Vec<Result<Arc<Reservation>, CapRefusal>> = (0..TENANT_PROBE_SESSIONS)
             .map(|index| take(&tenant_table, key_of("t", &format!("user{index}"), index)))
             .collect();
         let tenant_words: Vec<String> = tenant_outcomes.iter().map(refusal_word).collect();
@@ -154,11 +151,33 @@ mod body {
     }
 
 
+    /// One line a second: the connection's state, its first loss, and whether the client's task still takes a command.
+    async fn giveup(arguments: &[String]) -> Result<String, Box<dyn Error>> {
+        const GIVEUP_ARGUMENTS: usize = 2;
+        let [nats, seconds] = <&[String; GIVEUP_ARGUMENTS]>::try_from(arguments).map_err(|_mismatch| USAGE)?;
+        let settings: NatsSettings = load_file(Path::new(nats))?;
+        let (client, loss) = connect_terminal(&settings).await?;
+        let count: u64 = seconds.parse()?;
+        for second in 0..count {
+            let taken = timeout(Duration::from_secs(1), client.publish("probe.giveup", Bytes::new())).await;
+            let (state, first) = (client.connection_state(), *loss.borrow());
+            writeln!(
+                stdout(),
+                "second={second} state={state} loss={first:?} command_taken={}",
+                matches!(taken, Ok(Ok(())))
+            )?;
+            sleep(Duration::from_secs(1)).await;
+        }
+        Ok("end".to_owned())
+    }
+
+
     async fn dispatch(arguments: &[String]) -> Result<String, Box<dyn Error>> {
         match arguments.split_first() {
             Some((command, rest)) if command == "confirm" => confirm(rest).await,
             Some((command, _rest)) if command == "caps" => Ok(caps_report()),
             Some((command, rest)) if command == "denied" => denied(rest).await,
+            Some((command, rest)) if command == "giveup" => giveup(rest).await,
             _other => Err(USAGE.into()),
         }
     }

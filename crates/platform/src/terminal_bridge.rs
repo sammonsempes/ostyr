@@ -4,10 +4,11 @@
 
 use crate::commands_nats::{connect_options, NatsSettings};
 use crate::shell_open::ShellPath;
-use crate::terminal_caps::{reserve, CapRefusal, LiveKey, QueuedItem, Reservation, STATE_CLOSING, STATE_WAITING};
+use crate::terminal_caps::{close_unrecorded, reserve, session_sides, AgentSide, CapRefusal, LiveKey, QueuedItem, Reservation, STATE_CLOSING};
+use crate::terminal_wire::ClientItem;
 use crate::types::{RowAttempt, TerminalClock};
 use agent_command::types::BoxError;
-use async_nats::{Client, Event, Subscriber};
+use async_nats::{Client, Event, Message, Subscriber};
 use bytes::Bytes;
 use command_issue::issue::IssueAction;
 use core_config::reload::current_config;
@@ -19,7 +20,7 @@ use remote_shell::backend::pg_store_fn;
 use remote_shell::claim_model::SecretStore;
 use remote_shell::error::StoreError;
 use remote_shell::frames::{on_browser, on_clock, on_nats, on_stream_closed, start};
-use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Step};
+use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Phase, Step};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
 use remote_shell::open_store::close_without_recording;
 use remote_shell::session::CloseReason;
@@ -34,8 +35,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::mpsc::{channel, Sender};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::{interval, sleep, timeout_at, Instant};
@@ -47,6 +49,10 @@ pub const SUBSCRIPTION_CAPACITY: usize = 512;
 
 /// Commands waiting in the NATS client, as the gateway's own `SHELL_CLIENT_CAPACITY`: a publish on a dead link fills it, then waits under `publish_limit`.
 pub const TERMINAL_CLIENT_CAPACITY: usize = 256;
+
+
+/// Failed reconnections in a row before the NATS client gives up for good (async-nats counts the tries before each one, and 0 means no limit): a session ends at its first disconnect, so nothing waits for a later one.
+pub const TERMINAL_MAX_RECONNECTS: usize = 1;
 
 
 /// Agent items waiting for the browser; a full queue ends the session.
@@ -67,7 +73,7 @@ pub const QUEUE_BYTES: &str = "queue_bytes";
 pub const POLL_MILLIS: u64 = 1_000;
 
 
-/// A bridge that no browser joined within the ticket's life plus the clock skew is closed `abandoned`.
+/// A bridge that no recorder owns within the ticket's life plus the clock skew is closed `abandoned`.
 pub const ABANDON_SECONDS: u64 = (TICKET_SECONDS + MAX_CLOCK_SKEW_SECONDS).unsigned_abs();
 
 
@@ -87,6 +93,10 @@ pub const ROW_CLOSE_LIMIT_SECONDS: u64 = 20;
 
 
 pub const PROBE_LOST: &str = "the subscription probe never came back";
+
+
+/// The cause of a row left open by a session that ended without its row close: a panic or an abort, never told apart and never quoted.
+pub const ROW_UNSETTLED: &str = "the session ended before its row close";
 
 
 pub const SUBJECT_IN: &str = "shell.in";
@@ -121,14 +131,16 @@ pub enum BridgeError {
     Row(#[source] StoreError),
     #[error("terminal row close ran out of time")]
     RowLimit(#[source] Elapsed),
+    #[error("terminal publish failed: {0}")]
+    Publish(#[source] NatsError),
     #[error("terminal flush failed")]
     Flush(#[source] NatsError),
-    #[error("terminal connection lost before the flush was proved")]
+    #[error("terminal connection lost")]
     Lost,
 }
 
 
-/// Why the NATS connection of a session can no longer be trusted; the first one is kept.
+/// Why the NATS connection of a session can no longer be trusted; the first one is kept, but a disconnect replaces a slow consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NatsLoss {
     Disconnected,
@@ -166,13 +178,52 @@ pub struct SessionEnds {
     pub loss: watch::Receiver<Option<NatsLoss>>,
     pub poll: Duration,
     pub max_steps: u64,
-    pub reservation: Reservation,
+    pub input: Receiver<ClientItem>,
+    pub agent_end: oneshot::Receiver<CloseReason>,
+    pub client_end: oneshot::Sender<CloseReason>,
+    pub row: RowWatch,
+    pub reservation: Arc<Reservation>,
+}
+
+
+/// Names the row left open when a session ends without its row close (a panic, an abort, a runtime stop); it is made before the task is, so an abort before the first poll is named too.
+pub struct RowWatch {
+    pub session: String,
+    pub state: Arc<AtomicU8>,
+    pub owed: Arc<AtomicBool>,
+}
+
+
+impl Drop for RowWatch {
+    fn drop(&mut self) {
+        if self.owed.load(Ordering::SeqCst) && claim_row(&self.state) {
+            let session = self.session.as_str();
+            tracing::error!(session, terminal_row_left_open = ROW_UNSETTLED);
+        }
+    }
+}
+
+
+/// What became of the order a bridge was opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderFate {
+    Published,
+    Refused,
+    Unconfirmed,
+}
+
+
+/// One turn of the traffic: what the agent's subscription gave, or one item of the client.
+pub enum Traffic {
+    Agent(Option<Message>),
+    Client(ClientItem),
 }
 
 
 /// Aborts the task of a bridge whose order was not published; dropping it frees the reservation.
 pub struct BridgeGuard {
     pub handle: Option<JoinHandle<CloseReason>>,
+    pub owed: Arc<AtomicBool>,
 }
 
 
@@ -216,7 +267,7 @@ pub fn bridge_request_of(order: &OrderRequest, action: &IssueAction) -> Option<B
 }
 
 
-/// Stores the first loss of a connection; every other event, and every later loss, changes nothing.
+/// Stores the first loss of a connection, then only a disconnect that follows a slow consumer: the check after the flush must see it.
 pub fn note_loss(losses: &watch::Sender<Option<NatsLoss>>, event: &Event) {
     let seen = match event {
         Event::Disconnected => Some(NatsLoss::Disconnected),
@@ -224,9 +275,14 @@ pub fn note_loss(losses: &watch::Sender<Option<NatsLoss>>, event: &Event) {
         _other => None,
     };
     losses.send_if_modified(|held| {
-        let first = held.is_none() && seen.is_some();
-        *held = held.or(seen);
-        first
+        let kept = if *held == Some(NatsLoss::SlowConsumer) {
+            seen.or(*held)
+        } else {
+            held.or(seen)
+        };
+        let changed = *held != kept;
+        *held = kept;
+        changed
     });
 }
 
@@ -240,6 +296,7 @@ pub async fn connect_terminal(settings: &NatsSettings) -> Result<(Client, watch:
         options
             .subscription_capacity(SUBSCRIPTION_CAPACITY)
             .client_capacity(TERMINAL_CLIENT_CAPACITY)
+            .max_reconnects(TERMINAL_MAX_RECONNECTS)
             .event_callback(move |event| {
                 note_loss(&losses, &event);
                 ready(())
@@ -284,13 +341,21 @@ pub fn confirm_subscription<'a>(
 /// Reserves every cap, connects, subscribes to `shell.out` and confirms it; what it returns is all the production session runs on.
 pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<SessionEnds, BridgeError> {
     let runtime = &path.runtime;
-    let (items, receiver) = channel(ITEMS_CAPACITY);
+    let (
+        AgentSide {
+            items,
+            input,
+            agent_end,
+            client_end,
+        },
+        client_side,
+    ) = session_sides();
     let key = LiveKey {
         tenant: request.tenant.clone(),
         subject: request.requester.clone(),
         session: request.session.clone(),
     };
-    let reservation = reserve(&runtime.terminal, key, receiver)?;
+    let reservation = reserve(&runtime.terminal, key, client_side)?;
     let settings = current_config(&runtime.commands.publisher.settings);
     let (client, loss) = connect_terminal(&settings).await?;
     let identity = Identity {
@@ -317,6 +382,14 @@ pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<Se
         loss,
         poll: millis(POLL_MILLIS),
         max_steps: MAX_SESSION_STEPS,
+        input,
+        agent_end,
+        client_end,
+        row: RowWatch {
+            session: request.session.clone(),
+            state: Arc::clone(&reservation.state),
+            owed: Arc::new(AtomicBool::new(true)),
+        },
         reservation,
     })
 }
@@ -329,19 +402,20 @@ pub async fn open_bridge(path: &ShellPath, request: &BridgeRequest) -> Result<Br
 
 
 pub fn spawn_session(ends: SessionEnds) -> BridgeGuard {
+    let owed = Arc::clone(&ends.row.owed);
     BridgeGuard {
         handle: Some(tokio::spawn(run_session(ends))),
+        owed,
     }
 }
 
 
-/// The order went out: the bridge outlives the guard. The order failed, `Unconfirmed` included: it is aborted and its reservation freed.
-pub fn settle_bridge(guard: BridgeGuard, published: bool) {
-    if published {
-        let mut kept = guard;
-        kept.handle.take();
-    } else {
-        drop(guard);
+/// The order went out: the bridge outlives the guard. The order failed: it is aborted and its reservation freed; the open route closes the row of a refused order, and nobody that of an unconfirmed one.
+pub fn settle_bridge(mut guard: BridgeGuard, fate: OrderFate) {
+    match fate {
+        OrderFate::Published => drop(guard.handle.take()),
+        OrderFate::Refused => guard.owed.store(false, Ordering::SeqCst),
+        OrderFate::Unconfirmed => {}
     }
 }
 
@@ -355,18 +429,29 @@ pub fn demoted(reason: CloseReason) -> CloseReason {
 }
 
 
-/// Publishes the sealed messages on `shell.in`, each under `publish_limit`; false when any publish failed or expired.
-pub async fn publish_all(wiring: &Wiring, messages: Vec<Vec<u8>>) -> bool {
+/// One sealed message on `shell.in` under `publish_limit`; nothing leaves on a connection that was lost, even one opened again since.
+pub async fn publish_one(wiring: &Wiring, loss: &watch::Receiver<Option<NatsLoss>>, subject: &str, message: Vec<u8>) -> Result<(), BridgeError> {
+    still_connected(loss)?;
+    bounded(wiring.publish_limit, wiring.client.publish(subject.to_owned(), Bytes::from(message)))
+        .await
+        .map_err(BridgeError::Publish)
+}
+
+
+/// Publishes the sealed messages up to the first failure; false when one failed or expired.
+pub async fn publish_all(wiring: &Wiring, loss: &watch::Receiver<Option<NatsLoss>>, messages: Vec<Vec<u8>>) -> bool {
     let subject = subject_of(SUBJECT_IN, &wiring.identity);
-    let mut sent = true;
+    let mut failed = None;
     for message in messages {
-        if let Err(error) = bounded(wiring.publish_limit, wiring.client.publish(subject.clone(), Bytes::from(message))).await {
-            let cause = error.to_string();
-            tracing::warn!(terminal_publish_failed = cause);
-            sent = false;
+        if failed.is_none() {
+            failed = publish_one(wiring, loss, &subject, message).await.err();
         }
     }
-    sent
+    if let Some(error) = &failed {
+        let cause = error.to_string();
+        tracing::warn!(terminal_publish_failed = cause);
+    }
+    failed.is_none()
 }
 
 
@@ -405,8 +490,8 @@ pub fn deliver(wiring: &Wiring, items: Vec<AgentItem>) -> bool {
 
 
 /// One step's effects, then its close: a close that rests on a publish that failed is never `agent_exit`, and a failed effect alone ends the session.
-pub async fn apply(wiring: &Wiring, step: Step) -> Option<Closed> {
-    let published = publish_all(wiring, step.publish).await;
+pub async fn apply(wiring: &Wiring, loss: &watch::Receiver<Option<NatsLoss>>, step: Step) -> Option<Closed> {
+    let published = publish_all(wiring, loss, step.publish).await;
     let delivered = deliver(wiring, step.items);
     match (step.closed, published && delivered) {
         (Some(closed), true) => Some(closed),
@@ -423,20 +508,53 @@ pub async fn apply(wiring: &Wiring, step: Step) -> Option<Closed> {
 }
 
 
-/// The abandon timer fires once, and only if the one compare and swap from waiting to closing wins against a joining browser.
-pub fn tick_step(wiring: &Wiring, session: &mut FrameSession, started: u64, abandoned: &mut bool) -> Step {
+/// The abandon timer fires once, and only if its swap to closing wins against the recorder: a browser that joined and never recorded is abandoned too.
+pub fn tick_step(wiring: &Wiring, session: &mut FrameSession, started: u64) -> Step {
     let now = (wiring.clock)();
-    let due = !*abandoned && now.saturating_sub(started) >= ABANDON_SECONDS;
-    if due
-        && wiring
-            .state
-            .compare_exchange(STATE_WAITING, STATE_CLOSING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    {
-        *abandoned = true;
+    if now.saturating_sub(started) >= ABANDON_SECONDS && close_unrecorded(&wiring.state).is_ok() {
         on_browser(session, now, BrowserItem::Close(CloseReason::Abandoned))
     } else {
         on_clock(session, now)
+    }
+}
+
+
+/// The client's side is over: its reason closes the agent's side. A side that vanished without one is `channel_dead`, and it can never vouch for the agent's own end.
+pub fn end_step(session: &mut FrameSession, now: u64, told: Result<CloseReason, RecvError>) -> Step {
+    let reason = told.map_or(CloseReason::ChannelDead, demoted);
+    on_browser(session, now, BrowserItem::Close(reason))
+}
+
+
+pub fn client_step(session: &mut FrameSession, now: u64, item: &ClientItem) -> Step {
+    let borrowed = match item {
+        ClientItem::Data(bytes) => BrowserItem::Data(bytes),
+        ClientItem::Resize { cols, rows } => BrowserItem::Resize { cols: *cols, rows: *rows },
+    };
+    on_browser(session, now, borrowed)
+}
+
+
+/// The next message of the agent or item of the client, at random when both are ready, so a flood of one never starves the other; the client is read only once the agent is attached.
+pub async fn next_traffic(subscription: &mut Subscriber, input: &mut Receiver<ClientItem>, attached: bool) -> Traffic {
+    tokio::select! {
+        message = subscription.next() => Traffic::Agent(message),
+        Some(item) = input.recv(), if attached => Traffic::Client(item),
+    }
+}
+
+
+pub fn agent_step(wiring: &Wiring, session: &mut FrameSession, message: Option<Message>) -> Step {
+    match message {
+        Some(received) => {
+            let flagged = received.headers.is_some();
+            let shown = NatsMessage {
+                payload: &received.payload,
+                flagged,
+            };
+            on_nats(session, &wiring.secrets, (wiring.clock)(), &shown)
+        }
+        None => on_stream_closed(session),
     }
 }
 
@@ -495,11 +613,11 @@ pub async fn settle_row(store: &SharedStore, identity: &Identity, reason: CloseR
 }
 
 
-/// The first act after the loop: the one compare and swap from waiting to closing. True when the row is this task's to close, false when it is the recorder's.
+/// The first act after the loop. A swap won, or a state already closing: the row is this task's to close. Both swaps lost: it is the recorder's.
 pub fn claim_row(state: &AtomicU8) -> bool {
-    match state.compare_exchange(STATE_WAITING, STATE_CLOSING, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_waiting) => true,
-        Err(held) => held == STATE_CLOSING,
+    match close_unrecorded(state) {
+        Ok(_waiting_or_joined) => true,
+        Err(standing) => standing == STATE_CLOSING,
     }
 }
 
@@ -569,7 +687,15 @@ pub fn closed_of(closed: &Mutex<Option<Closed>>) -> Option<Closed> {
 }
 
 
-/// Runs the frame session with no browser needed, until it closes; the reservation is freed when this returns.
+/// Hands the final reason to the client's side; it may be gone already.
+pub fn tell_client(client_end: oneshot::Sender<CloseReason>, reason: CloseReason) {
+    if client_end.send(reason).is_err() {
+        tracing::debug!("no client side is left to hear the end of the session");
+    }
+}
+
+
+/// Runs the frame session with no browser needed, until it closes; its share of the reservation is dropped when this returns.
 pub async fn run_session(ends: SessionEnds) -> CloseReason {
     let SessionEnds {
         wiring,
@@ -577,32 +703,39 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
         mut loss,
         poll,
         max_steps,
+        mut input,
+        mut agent_end,
+        client_end,
+        row,
         reservation: _reservation,
     } = ends;
     let started = (wiring.clock)();
     let mut session = start(wiring.identity.clone(), started);
     let mut ticker = interval(poll);
-    let mut abandoned = false;
+    let mut told = false;
     let closed: Mutex<Option<Closed>> = Mutex::new(None);
     for _step in (0..max_steps).take_while(|_step| closed_of(&closed).is_none()) {
+        let attached = matches!(session.phase, Phase::Live(_));
         let step = tokio::select! {
             biased;
             first = next_loss(&mut loss) => loss_step(&mut session, (wiring.clock)(), first),
-            _tick = ticker.tick() => tick_step(&wiring, &mut session, started, &mut abandoned),
-            message = subscription.next() => match message {
-                Some(received) => {
-                    let flagged = received.headers.is_some();
-                    on_nats(&mut session, &wiring.secrets, (wiring.clock)(), &NatsMessage { payload: &received.payload, flagged })
-                }
-                None => on_stream_closed(&mut session),
+            end = &mut agent_end, if !told => {
+                told = true;
+                end_step(&mut session, (wiring.clock)(), end)
+            }
+            _tick = ticker.tick() => tick_step(&wiring, &mut session, started),
+            traffic = next_traffic(&mut subscription, &mut input, attached) => match traffic {
+                Traffic::Agent(message) => agent_step(&wiring, &mut session, message),
+                Traffic::Client(item) => client_step(&mut session, (wiring.clock)(), &item),
             },
         };
-        let ended = apply(&wiring, step).await;
+        let ended = apply(&wiring, &loss, step).await;
         *closed.lock().unwrap_or_else(PoisonError::into_inner) = ended;
     }
     let reason = closed_of(&closed).map_or(CloseReason::ChannelDead, |ended| ended.reason);
     let unrecorded = claim_row(&wiring.state);
     drop(subscription);
+    drop(input);
     drop(session);
     let last = final_reason(&wiring, &loss, reason).await;
     let Wiring {
@@ -613,10 +746,12 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
         store,
         ..
     } = wiring;
+    tell_client(client_end, last);
     drop(items);
     drop(client);
     if unrecorded {
         settle_row(&store, &identity, last, clock()).await;
     }
+    row.owed.store(false, Ordering::SeqCst);
     last
 }

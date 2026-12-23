@@ -425,9 +425,8 @@ async fn a_failing_migration_fails_the_start() -> TestResult {
     }))
     .await?;
     let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts", "")?;
-    let output = tokio::task::block_in_place(|| run_to_end(&[&module_file]))?;
-    assert!(!output.status.success());
-    assert!(!output.stderr.is_empty());
+    let status = tokio::task::block_in_place(|| -> Result<_, TestError> { Ok(guarded_start(&module_file)?.child.wait()?) })?;
+    assert_eq!(status.code(), Some(1));
     Ok(())
 }
 
