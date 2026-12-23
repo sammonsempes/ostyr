@@ -49,6 +49,8 @@ fn found(runtime: &'static str) -> Option<Container> {
     Some(Container {
         id: SHOWN_ID.to_owned(),
         runtime,
+        full_id: None,
+        name: None,
     })
 }
 
@@ -128,7 +130,9 @@ fn a_lookup_names_what_it_found() -> TestResult {
         lookup_container(fake_read, SCOPE_ONLY),
         Lookup::Found(Container {
             id: SHOWN_ID.to_owned(),
-            runtime: "docker"
+            runtime: "docker",
+            full_id: None,
+            name: None,
         })
     );
     assert_eq!(lookup_container(fake_read, 1), Lookup::Absent);
@@ -149,7 +153,9 @@ fn the_read_is_capped_at_4096_bytes() -> TestResult {
         lookup_container(fake_read, CAP_PID),
         Lookup::Found(Container {
             id: SHOWN_ID.to_owned(),
-            runtime: "cri-o"
+            runtime: "cri-o",
+            full_id: None,
+            name: None,
         })
     );
     Ok(())

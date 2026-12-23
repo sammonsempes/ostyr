@@ -1,3 +1,5 @@
+#[path = "common/logging.rs"]
+mod logging;
 #[path = "common/types.rs"]
 mod types;
 
@@ -10,10 +12,15 @@ use ecs_normalise::journald::{
     Field, MAX_MESSAGE_CHARS, MAX_MESSAGE_VALUES, MAX_VALUE_BYTES, OVERLONG_VALUE, TERMINAL_CODE_PATTERN, TERMINAL_CODE_RULE, TRANSPORTS,
 };
 use ecs_normalise::stream::{decode_journald, normalise_stream_capped, normalise_stream_format, Counts, Format, RawLine, MAX_LINE_BYTES};
+use logging::{capture_dispatch, ANCHOR};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::error::Error;
+use std::io::Write;
 use std::process::ExitCode;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use tracing::{Dispatch, Level};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use types::TestResult;
 
 
@@ -1084,5 +1091,58 @@ fn many_unfinished_codes_are_kept_as_text() -> TestResult {
     assert!(message.starts_with("\u{FFFD}]\u{FFFD}]") && message.ends_with(&format!("[cut, {} chars]", LONG_TEXT * TWO)));
     let digits_open = sent(&format!("\"\\u001b[{}\"", "1".repeat(LONG_TEXT)))?;
     assert!(text(&digits_open, "/message").is_some_and(|found| found.starts_with("\u{FFFD}[111")));
+    Ok(())
+}
+
+
+#[derive(Clone)]
+struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for SharedBuffer {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+/// What normalising the input logs under the dispatcher `build` makes over a captured writer.
+fn logged(input: &str, build: fn(BoxMakeWriter) -> Dispatch) -> Result<String, Box<dyn Error>> {
+    let captured = SharedBuffer(Arc::new(Mutex::new(Vec::new())));
+    let sink = captured.clone();
+    let dispatch = build(BoxMakeWriter::new(move || sink.clone()));
+    let (_, counts) = tracing::dispatcher::with_default(&dispatch, || run(input, MAX_LINE_BYTES))?;
+    assert_eq!((counts.processed, counts.malformed), (1, 0));
+    let bytes = captured.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Ok(String::from_utf8(bytes)?)
+}
+
+
+fn debug_dispatch(writer: BoxMakeWriter) -> Dispatch {
+    LazyLock::force(&ANCHOR);
+    Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(Level::DEBUG)
+            .with_writer(writer)
+            .finish(),
+    )
+}
+
+
+#[test]
+fn a_bad_field_is_logged_at_debug_only() -> TestResult {
+    let input = format!("{}\n", entry("\"PRIORITY\":\"MARKER-7f3a91\""));
+    assert_eq!(logged(&input, capture_dispatch)?, "");
+    let shown = logged(&input, debug_dispatch)?;
+    assert_eq!(shown.lines().count(), 1, "{shown}");
+    assert!(shown.contains("DEBUG") && shown.contains("a journal field is unusable"), "{shown}");
+    assert!(shown.contains("name=\"priority\"") && shown.contains("shown=\"text\""), "{shown}");
+    assert!(!shown.contains("MARKER"), "{shown}");
     Ok(())
 }

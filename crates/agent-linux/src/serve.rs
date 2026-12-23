@@ -86,7 +86,7 @@ pub fn exit_code(result: Result<Totals, ServeError>, out: &mut impl Write, err: 
 
 /// `main_exit` over injected output handles and the environment of the `rollback-check` mode.
 pub async fn main_exit_with(args: Vec<String>, out: &mut impl Write, err: &mut impl Write, check: &CheckEnv) -> ExitCode {
-    let subscriber = tracing_subscriber::fmt().with_writer(io::stderr).finish();
+    let subscriber = tracing_subscriber::fmt().with_writer(io::stderr).with_ansi(false).finish();
     let installed = tracing::subscriber::set_global_default(subscriber).is_ok();
     tracing::debug!(installed, "log subscriber");
     match parse_invocation(&args) {
