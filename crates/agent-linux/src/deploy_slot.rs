@@ -1,14 +1,17 @@
 //! The single deploy slot and the thread that holds it: the admin worker claims, starts and returns.
-use crate::deploy_words::{WORD_APPLY_FAILED, WORD_BUSY, WORD_UNSUPPORTED};
+use crate::deploy::deploy_body;
+use crate::deploy_state::{forget_deploy_state, previous_text, DeployState};
+use crate::deploy_words::{WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_KILLED, WORD_OK};
 use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
-use crate::model::{OutcomeSink, OutcomeTicket};
+use crate::model::{OutcomeSink, OutcomeTicket, StateDir};
 use crate::spool::append_within;
-use crate::types::DeployBodyFn;
+use crate::types::{DeployBodyFn, DeployEnded, DeployRunFn, DeploySleepFn};
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::{kind_word, outcome_line};
 use agent_command::model::{KeyClass, PackageManager};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +19,9 @@ use time::OffsetDateTime;
 
 
 pub const DEPLOY_THREAD: &str = "deploy";
+
+
+const STARTED_STEP: &str = "deploy.started";
 
 
 /// One deploy at a time: true while a thread holds it.
@@ -65,40 +71,54 @@ pub struct DeployOrder {
 }
 
 
-/// What the deploy thread needs; every handle is shared, so the thread outlives the admin worker's borrow. `directory` is the agent state directory.
+/// How far a run went, kept outside the body so that it survives a panic there.
+#[derive(Debug, Default)]
+pub struct DeployProgress {
+    /// This run created the state file, so this run deletes it.
+    pub state_created: AtomicBool,
+    /// The installer is about to be started or was started: the package state is no longer known.
+    pub install_started: AtomicBool,
+}
+
+
+/// What the deploy thread needs; every handle is shared, so the thread outlives the admin worker's borrow. `directory` is the agent state directory, `state` the same one held open.
 pub struct DeployEnv {
     pub tenant: String,
     pub audit: Arc<SharedAuditFn>,
     pub sink: Arc<OutcomeSink>,
     pub slot: DeploySlot,
     pub directory: PathBuf,
+    pub state: StateDir,
     pub body: DeployBodyFn,
+    pub run: DeployRunFn,
+    pub sleep: DeploySleepFn,
 }
 
 
-pub fn production_deploy_env(tenant: String, audit: Arc<SharedAuditFn>, sink: Arc<OutcomeSink>, directory: PathBuf) -> DeployEnv {
+pub fn production_deploy_env(
+    tenant: String,
+    audit: Arc<SharedAuditFn>,
+    sink: Arc<OutcomeSink>,
+    directory: PathBuf,
+    state: StateDir,
+    run: DeployRunFn,
+) -> DeployEnv {
     DeployEnv {
         tenant,
         audit,
         sink,
         slot: DeploySlot::default(),
         directory,
-        body: unsupported_body,
+        state,
+        body: deploy_body,
+        run,
+        sleep: Box::new(std::thread::sleep),
     }
 }
 
 
-/// The body shipped until an executor exists: nothing is run.
-pub fn unsupported_body(_env: &DeployEnv, _order: &DeployOrder) -> Result<(), &'static str> {
-    Err(WORD_UNSUPPORTED)
-}
-
-
-/// The settled record: the sequence and the fixed word, never a byte of a package manager's output.
-pub fn settled_entry(env: &DeployEnv, sequence: u64, result: Result<(), &'static str>) -> NewEntry {
+fn entry(env: &DeployEnv, step: &str, sequence: u64, outcome: Outcome, parameters: &[(&str, &str)]) -> NewEntry {
     let kind = kind_word(CommandKind::DeployPackage);
-    let (outcome, word) = result.map_or_else(|reason| (Outcome::Failure, Some(reason)), |()| (Outcome::Success, None));
-    let verdict = if word.is_none() { "ok" } else { "failed" };
     NewEntry {
         timestamp: OffsetDateTime::now_utc(),
         actor: Actor {
@@ -107,22 +127,42 @@ pub fn settled_entry(env: &DeployEnv, sequence: u64, result: Result<(), &'static
         },
         tenant: env.tenant.clone(),
         module: COMMAND_MODULE.to_owned(),
-        action: format!("command.{kind}"),
+        action: format!("command.{step}"),
         target: format!("sequence {sequence}"),
         outcome,
         request_id: format!("command-{kind}-{sequence}"),
         justification: None,
-        parameters: std::iter::once(("result", verdict))
-            .chain(word.map(|reason| ("reason", reason)))
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect(),
+        parameters: parameters.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
     }
 }
 
 
+/// The intent record, written before the install; the package and the previous version are in the justification, whose text the audit keeps.
+pub fn started_entry(env: &DeployEnv, state: &DeployState) -> NewEntry {
+    let previous = previous_text(state.previous.as_deref());
+    NewEntry {
+        justification: Some(format!("package={} previous={previous}", state.package)),
+        ..entry(env, STARTED_STEP, state.sequence, Outcome::Success, &[("version", &state.version)])
+    }
+}
+
+
+/// The settled record: the sequence and the fixed word, never a byte of a package manager's output.
+pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded) -> NewEntry {
+    let (outcome, verdict, word) = match ended {
+        Ok(note) => (Outcome::Success, "ok", Some(note).filter(|text| *text != WORD_OK)),
+        Err(reason) => (Outcome::Failure, "failed", Some(reason)),
+    };
+    let parameters: Vec<(&str, &str)> = std::iter::once(("result", verdict))
+        .chain(word.map(|reason| ("reason", reason)))
+        .collect();
+    entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
+}
+
+
 /// Appends the settled record; a failed append is logged and changes nothing else.
-fn audit_settled(env: &DeployEnv, sequence: u64, result: Result<(), &'static str>) {
-    (env.audit)(settled_entry(env, sequence, result))
+fn audit_settled(env: &DeployEnv, sequence: u64, ended: DeployEnded) {
+    (env.audit)(settled_entry(env, sequence, ended))
         .inspect_err(|error| tracing::error!(%error, "deploy audit failed"))
         .ok();
 }
@@ -143,14 +183,29 @@ pub fn spool_outcome(env: &DeployEnv, order: &DeployOrder, result: Result<(), &'
 }
 
 
-/// What the deploy thread runs: the body, the settled record, then the outcome line.
+/// What the deploy thread runs: the body, the settled record, the outcome line, then the end of the state file this run created.
 pub fn run_deploy_order(env: &DeployEnv, order: &DeployOrder) {
-    let result = (env.body)(env, order);
-    let sequence = order.sequence;
-    let word = result.err().unwrap_or("ok");
-    tracing::info!(sequence, word, "deploy_package settled");
-    audit_settled(env, sequence, result);
-    spool_outcome(env, order, result);
+    let progress = DeployProgress::default();
+    if let Some(ended) = caught_body(env, order, &progress) {
+        let sequence = order.sequence;
+        let word = ended.unwrap_or_else(|reason| reason);
+        tracing::info!(sequence, word, "deploy_package settled");
+        audit_settled(env, sequence, ended);
+        spool_outcome(env, order, ended.map(|_note| ()));
+    }
+    if progress.state_created.load(Ordering::SeqCst) {
+        forget_deploy_state(&env.state);
+    }
+}
+
+
+/// Runs the body and nothing else under the catch, so that no order settles twice; a panic becomes the word of the step it came from.
+fn caught_body(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgress) -> Option<DeployEnded> {
+    catch_unwind(AssertUnwindSafe(|| (env.body)(env, order, progress))).unwrap_or_else(|_payload| {
+        let started = progress.install_started.load(Ordering::SeqCst);
+        tracing::error!(started, "deploy body panicked");
+        Some(Err(if started { WORD_INSTALL_KILLED } else { WORD_APPLY_FAILED }))
+    })
 }
 
 

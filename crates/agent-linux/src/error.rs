@@ -78,6 +78,8 @@ pub enum SourceError {
     Counter(PathBuf),
     #[error("cursor file {} does not hold `<dev> <ino> <offset>`", .0.display())]
     Cursor(PathBuf),
+    #[error("deploy state file {} does not hold one valid line", .0.display())]
+    DeployState(PathBuf),
     #[error(transparent)]
     Follow(#[from] ndr::error::NdrError),
 }

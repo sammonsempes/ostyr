@@ -1,0 +1,381 @@
+//! The apt executor of a verified `DeployPackage`: exact name, previous version, install, health check. It never rolls back.
+use crate::deploy_run::{
+    run_deploy_step, CaptureMode, DeploySpec, StepResult, APT_LOCK_TIMEOUT_SECONDS, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES,
+    PROBE_DEADLINE_SECONDS,
+};
+use crate::deploy_slot::{started_entry, DeployEnv, DeployOrder, DeployProgress, DeployTarget};
+use crate::deploy_state::{create_deploy_state, DeployState};
+use crate::deploy_words::{
+    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DPKG_INTERRUPTED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_HELD_PACKAGE,
+    WORD_INSTALL_DEADLINE, WORD_INSTALL_FAILED, WORD_INSTALL_KILLED, WORD_INSTALL_UNRECOGNISED, WORD_LOCK_BUSY, WORD_NAME_UNVERIFIED, WORD_OK,
+    WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WOULD_DOWNGRADE, WORD_WOULD_REMOVE,
+    WORD_WRONG_MANAGER,
+};
+use crate::error::DeployRunError;
+use crate::model::SYSTEMCTL_PATH;
+use crate::sensor::kill_group;
+use crate::types::DeployEnded;
+use agent_command::action::valid_apt_version;
+use agent_command::model::PackageManager;
+use secrecy::ExposeSecret;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+
+pub const APT_GET_PATH: &str = "/usr/bin/apt-get";
+
+
+pub const APT_CACHE_PATH: &str = "/usr/bin/apt-cache";
+
+
+pub const DPKG_QUERY_PATH: &str = "/usr/bin/dpkg-query";
+
+
+/// Everything a deploy child finds in its environment.
+pub const DEPLOY_ENVIRONMENT: &[(&str, &str)] = &[
+    ("LC_ALL", "C"),
+    ("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+];
+
+
+/// Cap of a package name listing: twice the longest one measured, the whole index of the lab's Ubuntu 24.04.
+pub const PKGNAMES_CAP_BYTES: usize = 4_113_534;
+
+
+/// Prefix of every package of this agent.
+pub const OWN_PACKAGE_PREFIX: &str = "ostyr-agent";
+
+
+/// Packages no order touches: another version of one blinds detection, breaks isolation or cuts the device off.
+pub const PROTECTED_PACKAGES: [&str; 10] = [
+    "apt",
+    "dpkg",
+    "libc6",
+    "systemd",
+    "openssh-server",
+    "tetragon",
+    "auditd",
+    "nftables",
+    "osquery",
+    "suricata",
+];
+
+
+/// One line per package and architecture: the three characters of its state, its version, its architecture.
+const STATE_FORMAT: &str = "-f=${db:Status-Abbrev}|${Version}|${Architecture}\n";
+
+
+const FIELD_MARK: char = '|';
+
+
+const INSTALLED_MARK: &str = "ii ";
+
+
+const REMOVED_MARK: &str = "rc ";
+
+
+/// A name another package mentions, with nothing of it on this machine.
+const MENTIONED_LINE: &str = "un ||";
+
+
+/// The architecture word of a package that fits every machine.
+const ANY_ARCHITECTURE: &str = "all";
+
+
+/// What dpkg-query answers, with exit 1, for a name it has no record of.
+const NOT_FOUND_TEXT: &str = "dpkg-query: no packages found matching ";
+
+
+const NOT_FOUND_EXIT: i32 = 1;
+
+
+const ACTIVE_TEXT: &[u8] = b"active\n";
+
+
+/// Starts every error line of apt.
+const APT_ERROR_MARK: &str = "E: ";
+
+
+/// dpkg ran and failed. Searched anywhere in the output: a script that prints without a newline has it glued to its own text.
+const DPKG_FAILED_TEXT: &str = "Sub-process /usr/bin/dpkg returned an error code";
+
+
+/// What apt says when dpkg ended by a signal or without a status.
+const DPKG_KILLED_TEXTS: [&str; 2] = ["Sub-process /usr/bin/dpkg exited unexpectedly", "Sub-process /usr/bin/dpkg received"];
+
+
+/// How the error lines of apt that change nothing begin under `LC_ALL=C`, right after the mark.
+const APT_REFUSALS: [(&str, &str); 7] = [
+    ("dpkg was interrupted", WORD_DPKG_INTERRUPTED),
+    ("Could not get lock", WORD_LOCK_BUSY),
+    ("Unable to acquire the dpkg frontend lock", WORD_LOCK_BUSY),
+    ("Packages need to be removed but remove is disabled", WORD_WOULD_REMOVE),
+    ("Packages were downgraded and -y was used", WORD_WOULD_DOWNGRADE),
+    ("Held packages were changed and -y was used", WORD_HELD_PACKAGE),
+    ("Unable to locate package", WORD_UNKNOWN_PACKAGE),
+];
+
+
+/// A dependency that cannot be met.
+const BROKEN_TEXT: &str = "Unable to correct problems, you have held broken packages";
+
+
+/// What dpkg knows of a package for this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageState {
+    Installed(String),
+    Absent,
+    Unreadable,
+}
+
+
+/// Why an installer that ran to its end did not install: a refusal claims that nothing changed, which is checked before it is believed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallFault {
+    Refused(&'static str),
+    Failed(&'static str),
+}
+
+
+/// The production runner of a step: the deploy runner with the real group kill.
+pub fn run_step(spec: &DeploySpec, mode: CaptureMode) -> Result<StepResult, DeployRunError> {
+    run_deploy_step(spec, mode, kill_group)
+}
+
+
+/// The body of the deploy thread; none when the install could not be announced in the audit, so nothing was run and nothing may be reported.
+pub fn deploy_body(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgress) -> Option<DeployEnded> {
+    let target = &order.target;
+    match judge_target(env, target) {
+        Err(word) => Some(Err(word)),
+        Ok(Some(present)) if present == target.version => Some(check_service(env, target).map(|()| WORD_ALREADY_INSTALLED)),
+        Ok(previous) => install_announced(env, order, progress, previous),
+    }
+}
+
+
+/// Every check before a change, then the previous version.
+fn judge_target(env: &DeployEnv, target: &DeployTarget) -> Result<Option<String>, &'static str> {
+    (target.manager == PackageManager::Apt).then_some(()).ok_or(WORD_WRONG_MANAGER)?;
+    (!is_protected(&target.package)).then_some(()).ok_or(WORD_PROTECTED_PACKAGE)?;
+    check_name(env, &target.package)?;
+    known_version(package_state(env, &target.package)).ok_or(WORD_PREVIOUS_UNREADABLE)
+}
+
+
+pub fn is_protected(package: &str) -> bool {
+    package.starts_with(OWN_PACKAGE_PREFIX) || PROTECTED_PACKAGES.contains(&package)
+}
+
+
+fn spec(env: &DeployEnv, program: &'static str, arguments: &[&str], seconds: u64) -> DeploySpec {
+    DeploySpec {
+        program,
+        arguments: arguments.iter().map(Into::into).collect(),
+        environment: DEPLOY_ENVIRONMENT,
+        directory: env.directory.clone(),
+        deadline: Duration::from_secs(seconds),
+    }
+}
+
+
+/// A run that only reads; none when it gave no exit code or when its output may be cut short.
+fn probe(env: &DeployEnv, program: &'static str, arguments: &[&str], cap: usize) -> Option<StepResult> {
+    (env.run)(&spec(env, program, arguments, PROBE_DEADLINE_SECONDS), CaptureMode::Probe(cap))
+        .inspect_err(|error| tracing::warn!(program, %error, "deploy probe failed"))
+        .ok()
+        .filter(|step| !step.pipe_held)
+}
+
+
+/// The only barrier against apt reading an unknown name as a regular expression: one line of the listing must equal the name.
+fn check_name(env: &DeployEnv, package: &str) -> Result<(), &'static str> {
+    let listing = probe(env, APT_CACHE_PATH, &["pkgnames", "--", package], PKGNAMES_CAP_BYTES)
+        .filter(|step| step.exit == 0)
+        .ok_or(WORD_NAME_UNVERIFIED)?;
+    listing
+        .head
+        .expose_secret()
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == package.as_bytes())
+        .then_some(())
+        .ok_or(WORD_UNKNOWN_PACKAGE)
+}
+
+
+/// The one reading of dpkg's records: before the install, after a refusal and in the health check.
+fn package_state(env: &DeployEnv, package: &str) -> PackageState {
+    probe(env, DPKG_QUERY_PATH, &["-W", STATE_FORMAT, "--", package], PROBE_CAP_BYTES).map_or(PackageState::Unreadable, |step| {
+        let text = String::from_utf8_lossy(step.head.expose_secret());
+        parse_package_state(step.exit, &text, package, dpkg_architecture(std::env::consts::ARCH))
+    })
+}
+
+
+/// The name dpkg gives to the architecture this agent was built for; any other keeps its own name.
+pub fn dpkg_architecture(machine: &str) -> &str {
+    match machine {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+
+/// Exactly one line: installed, removed with its files left, or no record of the name; anything else, another architecture included, is unreadable.
+pub fn parse_package_state(exit: i32, text: &str, package: &str, native: &str) -> PackageState {
+    match (exit, text.strip_suffix('\n')) {
+        (0, Some(MENTIONED_LINE)) => PackageState::Absent,
+        (0, Some(line)) => recorded_state(line, native),
+        (NOT_FOUND_EXIT, Some(line)) if line.strip_prefix(NOT_FOUND_TEXT) == Some(package) => PackageState::Absent,
+        _ => PackageState::Unreadable,
+    }
+}
+
+
+fn recorded_state(line: &str, native: &str) -> PackageState {
+    let fits = |architecture: &str| architecture == native || architecture == ANY_ARCHITECTURE;
+    let fields: Vec<&str> = line.split(FIELD_MARK).collect();
+    match fields.as_slice() {
+        [INSTALLED_MARK, version, architecture] if fits(architecture) && valid_apt_version(version) => PackageState::Installed((*version).to_owned()),
+        [REMOVED_MARK, _version, architecture] if fits(architecture) => PackageState::Absent,
+        _ => PackageState::Unreadable,
+    }
+}
+
+
+/// The installed version, `None` inside when absent; none when the state is unreadable.
+fn known_version(state: PackageState) -> Option<Option<String>> {
+    match state {
+        PackageState::Installed(version) => Some(Some(version)),
+        PackageState::Absent => Some(None),
+        PackageState::Unreadable => None,
+    }
+}
+
+
+/// Writes the state file, then the intent record, then installs; without the record nothing is run.
+fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgress, previous: Option<String>) -> Option<DeployEnded> {
+    let state = DeployState {
+        sequence: order.sequence,
+        issued_at: order.issued_at,
+        package: order.target.package.clone(),
+        version: order.target.version.clone(),
+        previous,
+    };
+    match create_deploy_state(&env.state, &state, &progress.state_created) {
+        Err(word) => Some(Err(word)),
+        Ok(()) => (env.audit)(started_entry(env, &state))
+            .inspect_err(|error| tracing::error!(%error, "deploy intent not audited"))
+            .ok()
+            .map(|_record| install_and_check(env, &order.target, progress, state.previous)),
+    }
+}
+
+
+fn install_and_check(env: &DeployEnv, target: &DeployTarget, progress: &DeployProgress, previous: Option<String>) -> DeployEnded {
+    install(env, target, progress, previous)?;
+    (env.sleep)(Duration::from_secs(u64::from(target.settle_seconds)));
+    (package_state(env, &target.package) == PackageState::Installed(target.version.clone()))
+        .then_some(())
+        .ok_or(WORD_HEALTH_VERSION)?;
+    check_service(env, target).map(|()| WORD_OK)
+}
+
+
+/// One `apt-get install` of the exact version: nothing is removed, downgraded or killed at the output cap. The text is read only after a failed exit.
+fn install(env: &DeployEnv, target: &DeployTarget, progress: &DeployProgress, previous: Option<String>) -> Result<(), &'static str> {
+    let lock = format!("DPkg::Lock::Timeout={APT_LOCK_TIMEOUT_SECONDS}");
+    let wanted = format!("{}={}", target.package, target.version);
+    let arguments = [
+        "install",
+        "-y",
+        "--no-install-recommends",
+        "--no-remove",
+        "-o",
+        lock.as_str(),
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "-o",
+        "Dpkg::Use-Pty=0",
+        "--",
+        wanted.as_str(),
+    ];
+    let step = spec(env, APT_GET_PATH, &arguments, DEPLOY_INSTALL_SECONDS);
+    progress.install_started.store(true, Ordering::SeqCst);
+    match (env.run)(&step, CaptureMode::Mutating(MUTATING_CAP_BYTES)) {
+        Ok(done) if done.exit == 0 => Ok(()),
+        Ok(failed) => Err(confirmed_word(env, target, previous, install_fault(&failed, target))),
+        Err(error) => {
+            tracing::warn!(%error, "deploy install gave no exit code");
+            Err(lost_install_word(&error))
+        }
+    }
+}
+
+
+/// A refusal is believed only when dpkg still records the previous state: any package script can print the text of one.
+fn confirmed_word(env: &DeployEnv, target: &DeployTarget, previous: Option<String>, fault: InstallFault) -> &'static str {
+    match fault {
+        InstallFault::Failed(word) => word,
+        InstallFault::Refused(word) if known_version(package_state(env, &target.package)) == Some(previous) => word,
+        InstallFault::Refused(_) => WORD_INSTALL_UNRECOGNISED,
+    }
+}
+
+
+/// The word of an install that gave no exit code: never started, killed at its deadline, or ended without a result.
+pub fn lost_install_word(error: &DeployRunError) -> &'static str {
+    match error {
+        DeployRunError::Program(_) | DeployRunError::Pipe(_) | DeployRunError::Spawn(_) => WORD_APPLY_FAILED,
+        DeployRunError::Deadline => WORD_INSTALL_DEADLINE,
+        DeployRunError::Signalled(_) | DeployRunError::Wait(_) | DeployRunError::TooLarge(_) => WORD_INSTALL_KILLED,
+    }
+}
+
+
+/// Reads the output of a failed install: dpkg's own end first, then, in an output read to its end only, the refusals of apt.
+pub fn install_fault(step: &StepResult, target: &DeployTarget) -> InstallFault {
+    let text = String::from_utf8_lossy(step.head.expose_secret());
+    if text.contains(DPKG_FAILED_TEXT) {
+        InstallFault::Failed(WORD_INSTALL_FAILED)
+    } else if DPKG_KILLED_TEXTS.iter().any(|part| text.contains(part)) {
+        InstallFault::Failed(WORD_INSTALL_KILLED)
+    } else if step.dropped > 0 || step.pipe_held {
+        InstallFault::Failed(WORD_INSTALL_UNRECOGNISED)
+    } else {
+        refusal(&text, target)
+    }
+}
+
+
+/// A refusal is matched from the start of its line: a fetch error carries text the repository chose.
+fn refusal(text: &str, target: &DeployTarget) -> InstallFault {
+    let errors: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix(APT_ERROR_MARK)).collect();
+    let begins = |start: &str| errors.iter().any(|error| error.starts_with(start));
+    let no_version = format!("Version '{}' for '{}' was not found", target.version, target.package);
+    if let Some((_start, word)) = APT_REFUSALS.iter().find(|(start, _word)| begins(start)) {
+        InstallFault::Refused(word)
+    } else if errors.contains(&no_version.as_str()) {
+        InstallFault::Refused(WORD_UNKNOWN_VERSION)
+    } else if begins(BROKEN_TEXT) {
+        InstallFault::Failed(WORD_INSTALL_FAILED)
+    } else {
+        InstallFault::Failed(WORD_INSTALL_UNRECOGNISED)
+    }
+}
+
+
+/// The optional service must be active; its state is read, the unit is never started nor restarted.
+fn check_service(env: &DeployEnv, target: &DeployTarget) -> Result<(), &'static str> {
+    target
+        .service
+        .as_deref()
+        .is_none_or(|service| {
+            probe(env, SYSTEMCTL_PATH, &["is-active", "--", service], PROBE_CAP_BYTES)
+                .is_some_and(|step| step.exit == 0 && step.head.expose_secret() == ACTIVE_TEXT)
+        })
+        .then_some(())
+        .ok_or(WORD_HEALTH_SERVICE)
+}

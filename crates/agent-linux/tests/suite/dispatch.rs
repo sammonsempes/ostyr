@@ -5,7 +5,7 @@ use agent_channel::app::shared_log_audit;
 use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Action, Command, KeyClass, PackageManager, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
-use agent_linux::deploy_slot::{production_deploy_env, DeployEnv, DeployOrder, DeployTarget};
+use agent_linux::deploy_slot::{production_deploy_env, DeployEnv, DeployOrder, DeployProgress, DeployTarget};
 use agent_linux::dispatch::{
     admin_execute_fn, admin_queue, channel_listed, command_entry, command_kind, endpoint_socket, kind_name, note_lost_outcome, order_of,
     outcome_result, outcome_sink, publish_outcome, queue_order, read_settings, reason_of, run_admin_worker, run_order, run_with_admin, ticket_of,
@@ -159,6 +159,8 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         Arc::clone(&policy_audit),
         Arc::new(crate::support::same_sink(&outcomes)),
         dir.path().to_path_buf(),
+        open_state_dir(&dir.path().join("cursor"))?,
+        crate::deploy_machine::machine_run,
     ));
     Ok(Rig {
         policy,
@@ -2333,24 +2335,37 @@ fn file_appears(path: &Path) -> bool {
 
 
 /// Adds its sequence to the entered file, then waits for the release file.
-fn held_body(env: &DeployEnv, order: &DeployOrder) -> Result<(), &'static str> {
-    crate::support::append(&env.directory.join(ENTERED_FILE), &format!("{}\n", order.sequence)).map_err(|_| "state_unwritable")?;
-    file_appears(&env.directory.join(RELEASE_FILE)).then_some(()).ok_or("interrupted")
+fn held_body(env: &DeployEnv, order: &DeployOrder, _progress: &DeployProgress) -> Option<agent_linux::types::DeployEnded> {
+    let entered = crate::support::append(&env.directory.join(ENTERED_FILE), &format!("{}\n", order.sequence));
+    Some(if entered.is_err() {
+        Err("state_unwritable")
+    } else {
+        file_appears(&env.directory.join(RELEASE_FILE)).then_some("ok").ok_or("interrupted")
+    })
 }
 
 
-fn deploying(rig: &Rig, spawn: agent_channel::types::SpawnFn) -> Arc<DeployEnv> {
-    Arc::new(DeployEnv {
+fn held_env(rig: &Rig) -> Result<DeployEnv, Box<dyn std::error::Error>> {
+    let base = production_deploy_env(
+        "t1".to_owned(),
+        Arc::clone(&rig.deploy.audit),
+        Arc::clone(&rig.deploy.sink),
+        rig.dir.path().to_path_buf(),
+        open_state_dir(&rig.dir.path().join("cursor"))?,
+        crate::deploy_machine::machine_run,
+    );
+    Ok(DeployEnv { body: held_body, ..base })
+}
+
+
+fn deploying(rig: &Rig, spawn: agent_channel::types::SpawnFn) -> Result<Arc<DeployEnv>, Box<dyn std::error::Error>> {
+    Ok(Arc::new(DeployEnv {
         sink: Arc::new(OutcomeSink {
             spawn,
             ..crate::support::same_sink(&rig.outcomes)
         }),
-        tenant: "t1".to_owned(),
-        audit: Arc::clone(&rig.deploy.audit),
-        slot: agent_linux::deploy_slot::DeploySlot::default(),
-        directory: rig.dir.path().to_path_buf(),
-        body: held_body,
-    })
+        ..held_env(rig)?
+    }))
 }
 
 
@@ -2407,7 +2422,7 @@ async fn an_isolate_settles_during_a_held_deploy_and_a_second_deploy_is_busy() -
     let _logging = scoped_logging();
     let rig = rig(GOOD)?;
     let channel = addresses(&[PLATFORM_CHANNEL])?;
-    let deploy = deploying(&rig, agent_channel::blocking::spawn_named);
+    let deploy = deploying(&rig, agent_channel::blocking::spawn_named)?;
     let held = AdminEnv {
         deploy: &deploy,
         ..env(&rig, fake_nft, &channel)
@@ -2456,7 +2471,7 @@ async fn a_refused_deploy_thread_is_apply_failed_runs_nothing_and_frees_the_slot
     let _logging = scoped_logging();
     let rig = rig(GOOD)?;
     let channel = addresses(&[PLATFORM_CHANNEL])?;
-    let deploy = deploying(&rig, refusing_spawn);
+    let deploy = deploying(&rig, refusing_spawn)?;
     let refused = AdminEnv {
         deploy: &deploy,
         ..env(&rig, never_called, &channel)
@@ -2483,11 +2498,8 @@ async fn a_refusal_whose_audit_append_fails_still_gets_its_line() -> TestResult 
     let channel = addresses(&[PLATFORM_CHANNEL])?;
     let deploy = Arc::new(DeployEnv {
         audit: Arc::new(|_entry| Err(core_audit::error::AuditError::LogPoisoned)),
-        tenant: "t1".to_owned(),
-        sink: Arc::clone(&rig.deploy.sink),
         slot: agent_linux::deploy_slot::DeploySlot(Arc::new(AtomicBool::new(true))),
-        directory: rig.dir.path().to_path_buf(),
-        body: held_body,
+        ..held_env(&rig)?
     });
     let broken = AdminEnv {
         deploy: &deploy,
