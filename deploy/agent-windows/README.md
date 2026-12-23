@@ -49,7 +49,23 @@ An installer killed on the way can also leave a staging directory `.ostyr-instal
 
 `Running` says nothing about the command keys: the agent reads them at each run, before it connects. Read `C:\ProgramData\Ostyr\state\agent.log`: a line `agent run failed` that names `command-keys.yaml` means the agent refused the keys and is deaf; one that says `cannot connect` means the keys were read and the relay was not reached.
 
-## 4. Remove (`-Uninstall`, on the endpoint, elevated)
+## 4. Read the software list
+
+The agent lists the installed programs with winget at its first round, then every `updates_interval_seconds` (6 hours by default). No page shows the list yet: read it with SQL, on the platform host, in `deploy/compose`. Replace `win01` (twice) with the agent id and `default` (twice) with the tenant:
+
+    cat >/root/software.sql <<'SQL'
+    SELECT DISTINCT "package.name", "package.version" FROM ostyr.events WHERE tenant = 'default' AND "agent.id" = 'win01' AND "event.dataset" = 'ostyr.software' AND "ostyr.software.run_id" = (SELECT max("ostyr.software.run_id") FROM ostyr.events WHERE tenant = 'default' AND "agent.id" = 'win01' AND "event.dataset" = 'ostyr.software.summary' AND "ostyr.software.outcome" = 'ok' AND "@timestamp" <= now() + INTERVAL 10 MINUTE) ORDER BY 1
+    SQL
+    ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(docker compose ps -q clickhouse)" | cut -d' ' -f1)"
+    curl -sS --noproxy '*' --cacert secrets/ca.crt --resolve "clickhouse:8443:$ip" -u "events:$(cat secrets/clickhouse_events_password)" --data-binary @/root/software.sql https://clickhouse:8443/
+
+It gives the list of the last good run. The number of rows equals that summary's `count`; fewer means the run is still arriving. A failed run keeps the last good list; read the newest summary for its reason:
+
+    SELECT "@timestamp", "ostyr.software.run_id", "ostyr.software.count", "ostyr.software.outcome" FROM ostyr.events WHERE tenant = 'default' AND "agent.id" = 'win01' AND "event.dataset" = 'ostyr.software.summary' ORDER BY "@timestamp" DESC LIMIT 5
+
+A PC whose clock is wrong dates its rows wrongly: after a clock some hours ahead was set right, the list can be an old one until the next run.
+
+## 5. Remove (`-Uninstall`, on the endpoint, elevated)
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Uninstall
 

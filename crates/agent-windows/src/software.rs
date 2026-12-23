@@ -1,5 +1,6 @@
 //! The winget list run: one fixed command as SYSTEM, its table parsed by `patch-inventory`, spooled as software lines and one summary line.
 
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::types::Runner;
 use crate::winget::{capture, error_exit_code, error_name, WingetLines, ORIGIN, SKIP_EVENT_TOO_LONG};
 use crate::winget_find::{FindError, Located};
@@ -66,12 +67,10 @@ pub fn software_line(run_id: u64, software: &Software) -> String {
     if let Some(version) = &software.version {
         package.insert("version".to_owned(), json!(version));
     }
-    json!({
-        "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_SOFTWARE},
-        "package": package,
-        "ostyr": {"software": {"run_id": run_id, "source": ORIGIN}},
-    })
-    .to_string()
+    let mut fields = Map::new();
+    fields.insert("package".to_owned(), Value::Object(package));
+    fields.insert("ostyr".to_owned(), json!({"software": {"run_id": run_id, "source": ORIGIN}}));
+    own_line(OwnLine::Software, run_stamp(run_id), fields)
 }
 
 
@@ -99,11 +98,9 @@ pub fn software_summary_line(facts: &SoftwareFacts) -> String {
         let rows: Vec<String> = facts.malformed_rows.iter().map(usize::to_string).collect();
         details.insert("malformed_rows".to_owned(), json!(rows.join(",")));
     }
-    json!({
-        "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_SOFTWARE_SUMMARY},
-        "ostyr": {"software": details},
-    })
-    .to_string()
+    let mut fields = Map::new();
+    fields.insert("ostyr".to_owned(), json!({"software": details}));
+    own_line(OwnLine::SoftwareSummary, run_stamp(facts.run_id), fields)
 }
 
 

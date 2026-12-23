@@ -5,8 +5,8 @@ use agent_windows::model::{PollEnv, RunEnd, RunRequest, MAX_EVENTS_PER_POLL, WEV
 use agent_windows::round::{run_winget_step, DefenderStep, RoundState, WingetHooks};
 use agent_windows::settings::{Settings, MIN_SPOOL_BYTES};
 use agent_windows::software::{
-    list_arguments, skip_key, software_failure_lines, software_full_line, software_line, software_lines, software_summary_line, SoftwareFacts,
-    DATASET_SOFTWARE, DATASET_SOFTWARE_SUMMARY, LIST_ARGUMENTS,
+    list_arguments, skip_key, software_failure_lines, software_full_line, software_inventory_lines, software_line, software_lines,
+    software_summary_line, SoftwareFacts, DATASET_SOFTWARE, DATASET_SOFTWARE_SUMMARY, LIST_ARGUMENTS,
 };
 use agent_windows::winget::{WingetLines, WINGET_DEADLINE_SECONDS};
 use agent_windows::winget_find::{FindError, Located};
@@ -15,7 +15,8 @@ use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
 use patch_inventory::limits::{default_limits, MAX_INPUT_BYTES, MAX_WINGET_LIST_ROWS};
 use patch_inventory::model::WingetSkip;
-use patch_inventory::winget_list::Software;
+use patch_inventory::types::WingetSkipCounts;
+use patch_inventory::winget_list::{Software, SoftwareList};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -370,6 +371,25 @@ fn an_event_line_over_the_limit_is_skipped_and_counted() -> TestResult {
         summary.pointer("/skipped/event_too_long").and_then(Value::as_u64),
         Some(THREE_PROGRAMS as u64)
     );
+    Ok(())
+}
+
+
+#[test]
+fn a_line_at_the_limit_with_its_envelope_is_kept_and_one_over_is_refused() -> TestResult {
+    let program = Software {
+        id: "A.B".to_owned(),
+        version: None,
+    };
+    let whole = software_line(RUN_ID, &program).len();
+    let list = SoftwareList {
+        items: vec![program],
+        skipped: WingetSkipCounts::new(),
+        malformed_rows: Vec::new(),
+        preamble_lines: 0,
+    };
+    let lines_at = |limit: usize| software_inventory_lines(RUN_ID, limit, &list).updates;
+    assert_eq!((lines_at(whole), lines_at(whole - 1)), (1, 0));
     Ok(())
 }
 

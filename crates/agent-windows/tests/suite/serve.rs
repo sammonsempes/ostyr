@@ -18,7 +18,9 @@ use agent_windows::serve::{
 use agent_windows::serve::{serve_rounds, Stop};
 use agent_windows::settings::SettingsError;
 use agent_windows::types::InterruptWait;
+use serde_json::Value;
 use session::idle_session;
+use siem_ingest::parse::check_message;
 use std::fs;
 use std::future::{pending, ready};
 use std::io;
@@ -39,6 +41,15 @@ const OPEN_TO_ALL: u32 = 0o777;
 
 
 const DEFENDER_WINGET_SOFTWARE_LINES: usize = 3;
+
+
+const WINGET_SUMMARIES: usize = 2;
+
+
+const LINE_LIMIT: usize = 524_288;
+
+
+const YEAR_2026: i64 = 1_767_225_600;
 
 
 const TWO_ROUNDS: u64 = 2;
@@ -258,6 +269,19 @@ fn the_round_cap_is_a_named_error_with_its_own_exit_code() -> TestResult {
         spooled.contains("ostyr.updates.summary") && spooled.contains("ostyr.software.summary"),
         "{spooled}"
     );
+    let summaries: Vec<&str> = spooled.lines().filter(|line| line.contains(".summary\"")).collect();
+    assert_eq!(summaries.len(), WINGET_SUMMARIES, "{spooled}");
+    summaries.iter().try_for_each(|line| -> TestResult {
+        let taken = check_message(line.as_bytes(), LINE_LIMIT)?;
+        let parsed: Value = serde_json::from_str(line)?;
+        let run_id = ["/ostyr/update/run_id", "/ostyr/software/run_id"]
+            .iter()
+            .find_map(|pointer| parsed.pointer(pointer).and_then(Value::as_i64))
+            .ok_or("no run id")?;
+        assert!(run_id > YEAR_2026, "the production run id is the clock: {line}");
+        assert_eq!(taken.unix_timestamp(), run_id, "{line}");
+        Ok(())
+    })?;
     Ok(())
 }
 
