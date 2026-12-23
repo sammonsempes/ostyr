@@ -4,12 +4,14 @@ use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platfor
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::av_scan::{av_scan_execute_fn, run_scan_worker, scan_permit, scan_queue};
 use crate::cursor::{cursor_path, cursor_temporary_path};
+use crate::deploy_slot::{deploy_execute_fn, unsupported_body, DeployEnv};
 use crate::desktop::{desktop_execute_fn, desktop_queue, production_desktop, run_desktop_worker};
 use crate::desktop_handoff::SWEEP_FN;
 use crate::dispatch::{
     admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS,
     STATUS_FN, TERMINATE_FN,
 };
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::error::RunError;
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
@@ -28,12 +30,12 @@ use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionC
 use crate::settings::{audit_file_of, check_entries, observed_start_load, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{
-    InterruptWait, IsolateWithFn, ListingFn, MetricsSource, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn, SharedGauge,
-    SharedObserved, StageHook, SweepFn,
+    DeployBodyFn, InterruptWait, IsolateWithFn, ListingFn, MetricsSource, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn,
+    SharedGauge, SharedObserved, StageHook, SweepFn, WingetLock,
 };
 use crate::update_confirm::{watch_job, watched_marker, WATCH_THREAD};
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
-use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, StageEnv, PROTECT_FN};
+use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, wall_seconds, StageEnv, PROTECT_FN};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -51,6 +53,7 @@ use core_config::reload::{current_config, ReloadContext, ReloadEngine, RELOAD_DE
 use core_config::types::SharedAuditFn;
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
@@ -161,6 +164,7 @@ pub struct SiteOpens {
     pub protect: ProtectFn,
     pub program: &'static str,
     pub sweep: SweepFn,
+    pub now: fn() -> u64,
 }
 
 
@@ -172,6 +176,7 @@ pub const CREATING_OPENS: SiteOpens = SiteOpens {
     protect: PROTECT_FN,
     program: PROGRAM_PATH,
     sweep: SWEEP_FN,
+    now: wall_seconds,
 };
 
 
@@ -477,7 +482,10 @@ pub fn start_site_locked(
     note_absent_state(&agent.state_file);
     let log = Arc::new((opens.audit)(&state_dir.join(audit_name))?);
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
-    let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
+    let mut spool_line = |kind: OwnLine, fields: Map<String, Value>| {
+        let line = own_line(kind, run_stamp((opens.now)()), fields);
+        append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts)
+    };
     policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
     update_start((state_dir, opens.program), (openers.trusted, opens.protect), &image, &mut spool_line);
     (opens.sweep)(state_dir);
@@ -565,15 +573,15 @@ pub fn stoppable_run(run_fn: RunFn, stopping: &AtomicBool, request: &RunRequest<
 }
 
 
-/// Rounds until a stop arrives or `max_rounds` rounds ran; `metrics` gives the host-metrics hooks (production passes `production_metrics`, `None` off Windows).
+/// Rounds until a stop arrives or `max_rounds` rounds ran; `metrics` gives the host-metrics hooks (production passes `production_metrics`, `None` off Windows), `winget` is the lock shared with the deploy thread.
 pub fn serve_rounds(
     started: &Started,
     site: (&Path, &Path),
     limits: (u64, RunFn, Pace),
     stop: (&Receiver<()>, &AtomicBool),
-    extras: (Option<&SharedGauge>, MetricsSource),
+    extras: (Option<&SharedGauge>, MetricsSource, &WingetLock),
 ) -> Stop {
-    let (lost, metrics) = extras;
+    let (lost, metrics, winget) = extras;
     let (max_rounds, run_fn, pace) = limits;
     let (state_dir, spool) = site;
     let (stop_receiver, stopping) = stop;
@@ -594,7 +602,10 @@ pub fn serve_rounds(
         seen: &mut seen,
         now: OffsetDateTime::now_utc,
     };
-    let mut round = round_with(metrics());
+    let mut round = RoundState {
+        winget_lock: Arc::clone(winget),
+        ..round_with(metrics())
+    };
     let mut stopped = false;
     (0..max_rounds)
         .find_map(|_| {
@@ -703,7 +714,7 @@ pub async fn start(
         max_rounds,
         (run_fn, pace, judge),
         (interrupt, &NO_HOOKS, None, session, None),
-        (keep_stage, no_metrics),
+        (keep_stage, no_metrics, unsupported_body),
     )
     .await
 }
@@ -811,12 +822,29 @@ pub fn policy_env(started: &Arc<Started>, state_dir: &Path) -> PolicyEnv {
 }
 
 
+/// The deploy thread's environment: `stop` is the flag every other worker of the service watches, the winget lock is the one the rounds take.
+pub fn deploy_env(state_dir: &Path, stop: &Arc<AtomicBool>) -> DeployEnv {
+    DeployEnv {
+        state_dir: state_dir.to_path_buf(),
+        slot: AtomicBool::new(false),
+        pending: std::sync::Mutex::new(VecDeque::new()),
+        winget: WingetLock::default(),
+        stop: Arc::clone(stop),
+        clock: Arc::new(monotonic_millis),
+        pause: Arc::new(pause_policy_poll),
+        body: unsupported_body,
+    }
+}
+
+
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
 pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
     let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
         warn!(%failure, "the channel endpoints are unreadable, an isolation will be refused");
         Vec::new()
     });
+    let policy = policy_env(started, state_dir);
+    let deploy = deploy_env(state_dir, &policy.stop);
     AdminEnv {
         state_dir: state_dir.to_path_buf(),
         status: STATUS_FN,
@@ -844,13 +872,14 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
         last_isolate: Mutex::new(None),
         outcomes: Arc::new(outcome_sink(started, spool)),
         terminate: TERMINATE_FN,
-        policy: Arc::new(policy_env(started, state_dir)),
+        policy: Arc::new(policy),
         update: Arc::new(production_stage_env(
             state_dir,
             platform_openers().trusted,
             update_dial(&started.agent),
             Arc::clone(&started.image),
         )),
+        deploy: Arc::new(deploy),
     }
 }
 
@@ -862,16 +891,16 @@ pub async fn start_with(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
-    extras: (StageHook, MetricsSource),
+    extras: (StageHook, MetricsSource, DeployBodyFn),
 ) -> Result<(), ServeError> {
-    let (stage, metrics) = extras;
+    let (stage, metrics, deploy) = extras;
     start_with_isolation(
         state_dir,
         spool,
         max_rounds,
         parts,
         wiring,
-        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named, stage, metrics),
+        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named, stage, metrics, deploy),
     )
     .await
 }
@@ -938,13 +967,13 @@ pub fn start_watch(stage: &Arc<StageEnv>, spool: &Path, spawn: SpawnFn, receiver
 }
 
 
-/// The ping, status, isolate, kill, change-policy, update, open-desktop and av-scan calls a session routes.
-pub const SESSION_CALLS: usize = 8;
+/// The ping, status, isolate, kill, change-policy, update, open-desktop, av-scan and deploy calls a session routes.
+pub const SESSION_CALLS: usize = 9;
 
 
 /// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
 pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify, healthy: &'a Notify) -> Executors<'a> {
-    let [ping, status, isolate, kill, change_policy, update, desktop, av_scan] = calls;
+    let [ping, status, isolate, kill, change_policy, update, desktop, av_scan, deploy] = calls;
     Executors {
         ping: Some(ping),
         collect_status: Some(status),
@@ -954,6 +983,7 @@ pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart:
         update: Some(update),
         desktop: Some(desktop),
         av_scan: Some(av_scan),
+        deploy: Some(deploy),
         restart: Some(restart),
         healthy: Some(healthy),
         version: AGENT_WINDOWS_VERSION,
@@ -962,14 +992,14 @@ pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart:
 }
 
 
-/// `start_with` with the isolate and status calls and the metrics source given: production passes `ISOLATE_FN`, `LISTING_FN`, `RANGE_FN` and `production_metrics`, a test passes fakes.
+/// `start_with` with the isolate and status calls and the metrics source given: production passes `ISOLATE_FN`, `LISTING_FN`, `RANGE_FN` and `production_metrics`, the last one is the deploy body, `unsupported_body` in production; a test passes fakes.
 pub async fn start_with_isolation(
     state_dir: &Path,
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig, Option<File>),
-    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource, DeployBodyFn),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session, held_lock) = wiring;
@@ -988,6 +1018,7 @@ pub async fn start_with_isolation(
     env.isolation.range = calls.2;
     env.isolation.spawn = calls.3;
     Arc::get_mut(&mut env.update).iter_mut().for_each(|stage| (calls.4)(stage));
+    Arc::get_mut(&mut env.deploy).iter_mut().for_each(|deploy| deploy.body = calls.6);
     state_at_start(&env.isolation, &started.audit).await;
     info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
@@ -999,13 +1030,14 @@ pub async fn start_with_isolation(
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
     let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
     let worker_started = Arc::clone(&started);
+    let winget = Arc::clone(&env.deploy.winget);
     let mut worker = start_on_thread(calls.3, ROUNDS_THREAD, move || {
         serve_rounds(
             &worker_started,
             (&state_owned, &spool_owned),
             (max_rounds, run_fn, pace),
             (&stop_receiver, &worker_flag),
-            (lost.as_ref(), calls.5),
+            (lost.as_ref(), calls.5, &winget),
         )
     })
     .map_err(rounds_failed)?;
@@ -1025,7 +1057,8 @@ pub async fn start_with_isolation(
         let isolate = admin_execute_fn(queue.clone(), AdminKind::Isolate);
         let kill = kill_execute_fn(queue.clone());
         let policy = policy_execute_fn(queue.clone(), Arc::clone(&env.policy));
-        let update = update_execute_fn(queue, Arc::clone(&env.update));
+        let update = update_execute_fn(queue.clone(), Arc::clone(&env.update));
+        let deploy = deploy_execute_fn(queue, Arc::clone(&env.deploy));
         let av_scan = av_scan_execute_fn(scan_permit(), scan_sender);
         let desktop = desktop_execute_fn(
             Arc::new(AtomicBool::new(false)),
@@ -1042,6 +1075,7 @@ pub async fn start_with_isolation(
                 update.as_ref(),
                 desktop.as_ref(),
                 av_scan.as_ref(),
+                deploy.as_ref(),
             ],
             restart.as_ref(),
             healthy.as_ref(),

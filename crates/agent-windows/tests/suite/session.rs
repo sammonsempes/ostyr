@@ -12,6 +12,7 @@ use agent_channel::error::BlockingError;
 use agent_channel::model::{ExecuteRefusal, Executors};
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_channel::types::{ExecuteFn, PauseFuture, SpawnFn};
+use agent_windows::deploy_slot::{unsupported_body, DeployEnd, DeployEnv, DeployOrder};
 use agent_windows::error::RunError;
 use agent_windows::install::hex_text;
 use agent_windows::metrics::MetricsHooks;
@@ -23,7 +24,7 @@ use agent_windows::session::{
     boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, FAILURE_CUT_MARKER,
     MAX_FAILURE_CHARS,
 };
-use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, MetricsSource, RangeReadFn, StageHook};
+use agent_windows::types::{DeployBodyFn, InterruptWait, IsolateWithFn, ListingFn, MetricsSource, RangeReadFn, StageHook};
 use serde_json::json;
 use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
@@ -567,7 +568,7 @@ fn update_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, exe
 fn run_isolation(
     made: &Site,
     config: SessionConfig,
-    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource, DeployBodyFn),
 ) -> TestResult {
     run_isolation_with(made, config, calls, empty_output)
 }
@@ -576,7 +577,7 @@ fn run_isolation(
 fn run_isolation_with(
     made: &Site,
     config: SessionConfig,
-    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource, DeployBodyFn),
     runner: agent_windows::types::RunFn,
 ) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
@@ -610,7 +611,15 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
     run_isolation(
         &made,
         config_with(isolate_then_wait_for_restart),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            no_metrics,
+            unsupported_body,
+        ),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -630,7 +639,15 @@ fn start_with_gives_the_session_a_kill_executor_that_runs_the_production_termina
     run_isolation(
         &made,
         config_with(kill_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            no_metrics,
+            unsupported_body,
+        ),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
@@ -650,7 +667,15 @@ fn start_with_gives_the_session_a_change_policy_executor_that_applies_through_th
     run_isolation(
         &made,
         config_with(change_policy_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            no_metrics,
+            unsupported_body,
+        ),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let applied: Vec<serde_json::Value> = spooled
@@ -735,7 +760,15 @@ fn a_service_stop_ends_a_held_confirmation_as_unconfirmed_through_the_production
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(held_change_then_stop), None),
-                (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+                (
+                    applied_fake,
+                    active_fake,
+                    range_fake,
+                    spawn_named,
+                    keep_stage,
+                    no_metrics,
+                    unsupported_body,
+                ),
             ),
         )
         .await
@@ -777,7 +810,7 @@ fn start_with_spawn(spawn: SpawnFn) -> Result<Result<(), ServeError>, Box<dyn st
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session), None),
-                (applied_fake, active_fake, range_fake, spawn, keep_stage, no_metrics),
+                (applied_fake, active_fake, range_fake, spawn, keep_stage, no_metrics, unsupported_body),
             ),
         )
         .await
@@ -973,7 +1006,15 @@ fn start_with_gives_the_session_an_update_executor_that_stages_through_the_produ
     run_isolation(
         &made,
         config_with(update_then_wait_for_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            no_metrics,
+            unsupported_body,
+        ),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     let commands: Vec<serde_json::Value> = spooled
@@ -1064,7 +1105,15 @@ fn start_with_isolation_hands_the_metrics_source_it_is_given_to_the_rounds() -> 
     run_isolation(
         &made,
         config_with(wait_for_host_line),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, fake_hooks),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            fake_hooks,
+            unsupported_body,
+        ),
     )?;
     let spooled = fs::read_to_string(&made.spool)?;
     assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
@@ -1076,6 +1125,20 @@ fn start_with_isolation_hands_the_metrics_source_it_is_given_to_the_rounds() -> 
 fn the_production_service_config_wires_production_metrics() -> TestResult {
     assert!(fn_addr_eq(PRODUCTION.metrics, production_metrics as MetricsSource));
     assert!(!fn_addr_eq(PRODUCTION.metrics, fake_hooks as MetricsSource));
+    Ok(())
+}
+
+
+fn other_body(_env: &DeployEnv, _deploy: &DeployOrder) -> DeployEnd {
+    DeployEnd::Stopped
+}
+
+
+#[test]
+fn the_production_service_config_wires_the_shipped_deploy_body() -> TestResult {
+    let shipped = agent_windows::service::PRODUCTION.deploy;
+    assert!(std::ptr::fn_addr_eq(shipped, unsupported_body as DeployBodyFn));
+    assert!(!std::ptr::fn_addr_eq(shipped, other_body as DeployBodyFn));
     Ok(())
 }
 
@@ -1171,7 +1234,15 @@ fn a_held_scan_does_not_hold_a_ping_or_the_runtime_through_the_production_start(
     run_isolation_with(
         &made,
         config_with(scan_held_then_ping),
-        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        (
+            applied_fake,
+            active_fake,
+            range_fake,
+            spawn_named,
+            keep_stage,
+            no_metrics,
+            unsupported_body,
+        ),
         held_scan_runner,
     )?;
     assert_eq!(fs::read_to_string(scan_marker(".seen"))?, "(true, true, true, true, true, true)");

@@ -30,6 +30,7 @@ use agent_windows::service::{
 use agent_windows::types::{Runner, SharedGauge};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use serde_json::{json, Value};
 use session::idle_session;
 use siem_ingest::parse::check_message;
 use std::fs;
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use sys_windows::types::StopReason;
@@ -51,6 +52,12 @@ use types::TestResult;
 
 static LOGGING: LazyLock<bool> =
     LazyLock::new(|| tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_writer(io::sink).finish()).is_ok());
+
+
+const BODY_POLLS: u32 = 6_000;
+
+
+const BODY_POLL: Duration = Duration::from_millis(5);
 
 
 const OWNER_ONLY: u32 = 0o700;
@@ -194,6 +201,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         location: || Ok(()),
         stage: agent_windows::serve::keep_stage,
         metrics: agent_windows::metrics_system::no_metrics,
+        deploy: agent_windows::deploy_slot::unsupported_body,
         confirm: agent_windows::service::PRODUCTION.confirm,
     }
 }
@@ -820,6 +828,10 @@ const GATED_OLD: &[u8] = b"the previous image under the gate";
 const GATED_CREATED: u64 = 1_700_000_000;
 
 
+/// `GATED_CREATED` plus `THIRTY`, the gate's clock.
+const GATED_TIME: &str = "2023-11-14T22:13:50Z";
+
+
 const GATED_STARTS: u32 = 2;
 
 
@@ -917,7 +929,16 @@ fn the_service_start_counts_and_rolls_back_before_its_log_and_holds_the_lock_it_
     assert_eq!(fs::read(program)?, GATED_OLD);
     assert!(!update.join("pending").exists() && !made.state.join("agent.log").exists());
     assert_eq!(fs::read_to_string(update.join("rolled_back"))?, "0.2.0\n");
-    assert!(fs::read_to_string(&made.spool)?.contains("update_rolled_back"));
+    let spooled: Value = serde_json::from_str(&fs::read_to_string(&made.spool)?)?;
+    assert_eq!(
+        spooled,
+        json!({
+            "@timestamp": GATED_TIME,
+            "ecs": {"version": "8.11"},
+            "event": {"kind": "state", "dataset": "ostyr.agent.update"},
+            "agent": {"update": {"state": "update_rolled_back", "reason": "starts", "version": "0.2.0"}},
+        })
+    );
     let prepared = prepare(&arguments(&made), &gated_config(program))?;
     let second = agent_windows::lock::take_lock(&made.state).err().ok_or("the lock was not held")?;
     assert!(matches!(second, agent_windows::lock::LockError::AgentRunning));
@@ -1022,5 +1043,75 @@ fn service_run_with_no_metrics_source_spools_no_host_metrics_line() -> TestResul
         _ => Err(error),
     })?;
     assert!(!spooled.contains("ostyr.host_metrics"), "{spooled}");
+    Ok(())
+}
+
+
+fn deploy_command() -> agent_command::model::Command {
+    agent_command::model::Command {
+        key_id: "k".to_owned(),
+        key_class: agent_command::model::KeyClass::Sensitive,
+        agent_id: "pc01".to_owned(),
+        tenant: "lab".to_owned(),
+        issued_at: 1,
+        expires_at: u64::MAX,
+        sequence: 1,
+        nonce: Default::default(),
+        action: agent_command::model::Action::DeployPackage {
+            manager: agent_command::model::PackageManager::Winget,
+            package: "Git.Git".to_owned(),
+            version: "2.56.1".to_owned(),
+            service: None,
+            settle_seconds: 1,
+        },
+    }
+}
+
+
+/// Hands one deploy to the production executor and ends once the body of the config left its file.
+fn one_deploy<'a>(
+    agent: &'a agent_channel::agent_app::AgentFile,
+    dirs: &'a agent_channel::spool_dirs::SpoolDirs,
+    executors: &'a agent_channel::model::Executors<'a>,
+    config: &'a agent_windows::session::SessionConfig,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + 'a>> {
+    let handed = executors.deploy.map(|deploy| deploy(deploy_command()));
+    assert_eq!(handed, Some(Ok(())));
+    (idle_session().cycles)(agent, dirs, executors, config)
+}
+
+
+static BODY_RAN: OnceLock<()> = OnceLock::new();
+
+
+fn marking_body(
+    _env: &agent_windows::deploy_slot::DeployEnv,
+    _deploy: &agent_windows::deploy_slot::DeployOrder,
+) -> agent_windows::deploy_slot::DeployEnd {
+    BODY_RAN.get_or_init(|| ());
+    agent_windows::deploy_slot::DeployEnd::Settled(Ok(()))
+}
+
+
+fn wait_for_the_body(_seconds: u64) -> Duration {
+    (0..BODY_POLLS).any(|_| {
+        std::thread::sleep(BODY_POLL);
+        BODY_RAN.get().is_some()
+    });
+    Duration::ZERO
+}
+
+
+#[test]
+fn service_run_hands_its_config_deploy_body_down_to_the_deploy_thread() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let mut deploying = config(TWO_ROUNDS, wait_for_the_body);
+    deploying.session.cycles = one_deploy;
+    deploying.deploy = marking_body;
+    assert_eq!(run_hooked(&made, deploying, &hooked, stops)?, u32::from(EXIT_ROUND_CAP));
+    assert!(BODY_RAN.get().is_some(), "hang guard: the body of the config never ran");
     Ok(())
 }

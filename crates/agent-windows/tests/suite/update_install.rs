@@ -6,21 +6,24 @@ use crate::types;
 use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::agent_file::{open_plain, platform_openers};
+use agent_windows::envelope::OwnLine;
 use agent_windows::install::hex_text;
 use agent_windows::install::PROGRAM_PATH;
 use agent_windows::lock::{open_existing_lock_file, open_lock_file};
 use agent_windows::release::{open_existing_audit_file, RELEASE_OPENS};
-use agent_windows::serve::{start_site_opening, ServeError, StartError, CREATING_OPENS};
+use agent_windows::serve::{start_site_locked, start_site_opening, ServeError, StartError, CREATING_OPENS};
 use agent_windows::service::{check_location, service_location, PRODUCTION};
 use agent_windows::types::{IdentityFn, ReopenFn};
 use agent_windows::update_install::{
     abandon_pending, check_same_image, held_identity, image_digest, location_matches, open_current_image, open_held, parse_pending, read_pending,
-    reap_program_temp, record_install, recover_pending, render_pending, restore_highest, settle_pending, update_line, update_start, write_state,
-    HeldImage, PendingMarker, Recovery, StateFiles, MAX_PENDING_BYTES, UPDATE_TEMP_FILE, WORD_IMAGE_UNREADABLE, WORD_STATE_UNWRITABLE,
-    WORD_UNEXPECTED_LOCATION, WORD_UPDATE_ABORTED,
+    reap_program_temp, record_install, recover_pending, render_pending, restore_highest, settle_pending, update_start, write_state, HeldImage,
+    PendingMarker, Recovery, StateFiles, MAX_PENDING_BYTES, UPDATE_TEMP_FILE, WORD_IMAGE_UNREADABLE, WORD_STATE_UNWRITABLE, WORD_UNEXPECTED_LOCATION,
+    WORD_UPDATE_ABORTED,
 };
-use agent_windows::update_stage::PROTECT_FN;
+use agent_windows::update_stage::{wall_seconds, PROTECT_FN};
 use core_audit::log::open_file_log;
+use serde_json::{json, Map, Value};
+use siem_ingest::parse::check_message;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -56,6 +59,15 @@ const STATE_UNREADABLE: &str = "state_unreadable";
 
 
 const MARKER_LINES: usize = 6;
+
+
+const START_SECOND: u64 = 1_766_448_123;
+
+
+const START_TIME: &str = "2025-12-23T00:02:03Z";
+
+
+const LINE_LIMIT: usize = 524_288;
 
 
 const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
@@ -472,11 +484,16 @@ fn the_start_decides_from_the_digest_of_the_held_image() -> TestResult {
 }
 
 
-fn collect(lines: &mut Vec<String>) -> impl FnMut(String) -> io::Result<bool> + '_ {
-    |line| {
-        lines.push(line);
+fn collect(lines: &mut Vec<(OwnLine, Value)>) -> impl FnMut(OwnLine, Map<String, Value>) -> io::Result<bool> + '_ {
+    |kind, fields| {
+        lines.push((kind, Value::Object(fields)));
         Ok(true)
     }
+}
+
+
+fn state_of(word: &str) -> (OwnLine, Value) {
+    (OwnLine::AgentUpdate, json!({"agent": {"update": {"state": word}}}))
 }
 
 
@@ -492,7 +509,7 @@ fn the_start_step_undoes_an_install_that_never_happened_and_names_it() -> TestRe
     let program = image.path.to_string_lossy().into_owned();
     let mut lines = Vec::new();
     update_start((&state, &program), (open_plain, held_directory), &image, &mut collect(&mut lines));
-    assert_eq!(lines, vec![update_line(WORD_UPDATE_ABORTED)]);
+    assert_eq!(lines, vec![state_of(WORD_UPDATE_ABORTED)]);
     assert!(!update.join("pending").exists());
     assert_eq!(fs::read_to_string(update.join("highest"))?, format!("{PRIOR}\n"));
     let mut quiet = Vec::new();
@@ -539,7 +556,7 @@ fn a_marker_that_cannot_be_settled_is_spooled_by_name_and_a_failed_spool_is_logg
     let program = image.path.to_string_lossy().into_owned();
     let mut lines = Vec::new();
     update_start((&state, &program), (open_plain, held_directory), &image, &mut collect(&mut lines));
-    assert_eq!(lines, vec![update_line(STATE_UNREADABLE)]);
+    assert_eq!(lines, vec![state_of(STATE_UNREADABLE)]);
     let mut refused = Vec::new();
     update_start(
         (&state, &program),
@@ -547,14 +564,14 @@ fn a_marker_that_cannot_be_settled_is_spooled_by_name_and_a_failed_spool_is_logg
         &image,
         &mut collect(&mut refused),
     );
-    assert_eq!(refused, vec![update_line(STATE_UNREADABLE)]);
+    assert_eq!(refused, vec![state_of(STATE_UNREADABLE)]);
     let blocked = root.path().join("blocked");
     fs::create_dir(&blocked)?;
     fs::write(blocked.join("update"), "x")?;
     let mut unreadable = Vec::new();
     update_start((&blocked, &program), (open_plain, held_directory), &image, &mut collect(&mut unreadable));
-    assert_eq!(unreadable, vec![update_line(STATE_UNREADABLE)]);
-    let mut failing = |_line: String| Err(io::Error::from(io::ErrorKind::StorageFull));
+    assert_eq!(unreadable, vec![state_of(STATE_UNREADABLE)]);
+    let mut failing = |_kind: OwnLine, _fields: Map<String, Value>| Err(io::Error::from(io::ErrorKind::StorageFull));
     update_start((&state, &program), (open_plain, held_directory), &image, &mut failing);
     assert!(settle_pending(&update, (open_plain, held_directory), &image.file).is_err());
     Ok(())
@@ -625,6 +642,56 @@ fn the_start_recovers_before_the_reaper_and_reaps_the_program_temporary() -> Tes
 }
 
 
+fn start_clock() -> u64 {
+    START_SECOND
+}
+
+
+#[test]
+fn a_start_spools_a_refused_overlay_then_an_unreadable_marker_with_the_time_of_its_own_clock() -> TestResult {
+    let root = tempdir()?;
+    let (state, spool) = site(root.path())?;
+    let program = INSTALLED
+        .as_ref()
+        .map(|(_holder, path)| path)
+        .map_err(|text| io::Error::other(text.clone()))?;
+    fs::create_dir_all(state.join("update"))?;
+    fs::write(state.join("policy.yaml"), "poll_interval_seconds: \u{e9}\n")?;
+    fs::write(state.join("update").join("pending"), "garbage")?;
+    let opens = agent_windows::serve::SiteOpens {
+        image: installed_image,
+        protect: held_directory,
+        program: leaked(program),
+        now: start_clock,
+        ..CREATING_OPENS
+    };
+    let started = start_site_locked(&state, &spool, accept_any_entries, (&platform_openers(), &opens), None)?;
+    let text = fs::read_to_string(&spool)?;
+    let lines: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let expected = |dataset: &str, agent: Value| {
+        json!({
+            "@timestamp": START_TIME,
+            "ecs": {"version": "8.11"},
+            "event": {"kind": "state", "dataset": dataset},
+            "agent": agent,
+        })
+    };
+    assert_eq!(
+        lines,
+        vec![
+            expected("ostyr.agent.policy", json!({"policy": {"state": "policy_refused", "reason": "charset"}})),
+            expected("ostyr.agent.update", json!({"update": {"state": STATE_UNREADABLE}})),
+        ]
+    );
+    text.lines()
+        .try_for_each(|line| check_message(line.as_bytes(), LINE_LIMIT).map(|_time| ()))?;
+    assert!(fs::read_to_string(state.join("audit-log"))?.contains("policy.refused_at_start"));
+    assert!(state.join("policy.yaml.refused").is_file() && !state.join("policy.yaml").exists());
+    drop(started);
+    Ok(())
+}
+
+
 fn no_image() -> io::Result<HeldImage> {
     Err(io::Error::from(io::ErrorKind::NotFound))
 }
@@ -651,6 +718,7 @@ fn the_creating_opens_are_the_production_ones() -> TestResult {
     assert!(fn_addr_eq(CREATING_OPENS.protect, PROTECT_FN));
     assert!(fn_addr_eq(CREATING_OPENS.lock, open_lock_file as fn(&Path) -> io::Result<fs::File>));
     assert!(fn_addr_eq(CREATING_OPENS.audit, open_file_log as fn(&Path) -> _));
+    assert!(fn_addr_eq(CREATING_OPENS.now, wall_seconds as fn() -> u64));
     Ok(())
 }
 
@@ -665,6 +733,7 @@ fn the_release_opens_are_the_production_ones() -> TestResult {
         open_existing_lock_file as fn(&Path) -> io::Result<fs::File>
     ));
     assert!(fn_addr_eq(RELEASE_OPENS.audit, open_existing_audit_file as fn(&Path) -> _));
+    assert!(fn_addr_eq(RELEASE_OPENS.now, wall_seconds as fn() -> u64));
     Ok(())
 }
 

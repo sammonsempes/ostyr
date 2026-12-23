@@ -3,11 +3,12 @@
 
 use crate::types::TestResult;
 use agent_windows::agent_file::open_plain;
+use agent_windows::envelope::{own_line, run_stamp, OwnLine};
 use agent_windows::install::hex_text;
 use agent_windows::lock::open_lock_file;
 use agent_windows::types::OpenFn;
 use agent_windows::update_confirm::{
-    clear_marker, count_and_decide, detail_line, early_state, gate_image, open_previous, reap_failed, record_rolled_back, rename_images, roll_back,
+    clear_marker, count_and_decide, detail_fields, early_state, gate_image, open_previous, reap_failed, record_rolled_back, rename_images, roll_back,
     settle_rollback, start_gate, start_trigger, verified_previous, ConfirmOps, Early, Gate, RollbackOutcome, FAILED_FILE, HEALTH_DEADLINE_SECONDS,
     MAX_PENDING_STARTS, PRODUCTION_CONFIRM, REASON_AGE, REASON_STARTS, RESTART_MARGIN_SECONDS, STATE_ROLLBACK_BROKEN, STATE_ROLLBACK_FAILED,
     STATE_ROLLBACK_IMPOSSIBLE, STATE_ROLLED_BACK, STATE_UNWRITABLE, WORD_NO_PREVIOUS, WORD_PREVIOUS_CHANGED,
@@ -17,6 +18,7 @@ use agent_windows::update_install::{
     WORD_STATE_UNWRITABLE, WORD_UPDATE_ABORTED,
 };
 use agent_windows::update_swap::{create_temp, free_bytes, SwapEnv, PROGRAM_FILE, WORD_INSTALL_FAILED, WORD_PROGRAM_REFUSED};
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -329,9 +331,10 @@ fn ops(rig: &Rig, swap: fn(Arc<HeldImage>) -> SwapEnv, now: fn() -> u64) -> Conf
 }
 
 
-fn collect(lines: &mut Vec<String>) -> impl FnMut(String) -> io::Result<bool> + '_ {
-    move |line| {
-        lines.push(line);
+/// Each line in its envelope, so a test reads the kind and the fields the gate gave to its closure.
+fn collect(lines: &mut Vec<String>) -> impl FnMut(OwnLine, Map<String, Value>) -> io::Result<bool> + '_ {
+    move |kind, fields| {
+        lines.push(own_line(kind, run_stamp(CREATED), fields));
         Ok(true)
     }
 }
@@ -361,9 +364,18 @@ fn pending_starts(rig: &Rig) -> Result<Option<u32>, Box<dyn std::error::Error>> 
 
 fn only_line(lines: &[String]) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     match lines {
-        [line] => Ok(serde_json::from_str(line)?),
+        [line] => {
+            let parsed: Value = serde_json::from_str(line)?;
+            assert_eq!(parsed.pointer("/event/dataset"), Some(&json!("ostyr.agent.update")), "{line}");
+            Ok(parsed)
+        }
         other => Err(format!("{} lines", other.len()).into()),
     }
+}
+
+
+fn update_of(line: &Value) -> Value {
+    line.pointer("/agent/update").cloned().unwrap_or(Value::Null)
 }
 
 
@@ -401,17 +413,14 @@ fn a_start_rolls_back_at_the_cap_or_past_the_window_and_a_clock_set_back_reads_a
 
 #[test]
 fn a_state_line_holds_fixed_fields_only() -> TestResult {
-    let line: serde_json::Value = serde_json::from_str(&detail_line("update_x", &[("reason", "starts"), ("version", VERSION)]))?;
-    assert_eq!(state_of(&line), Some("update_x"));
-    assert_eq!(field_of(&line, "reason"), Some("starts"));
+    let given = [("reason", "starts"), ("detail", WORD_NO_PREVIOUS), ("version", VERSION)];
     assert_eq!(
-        line.pointer("/event/dataset").and_then(serde_json::Value::as_str),
-        Some("ostyr.agent.update")
+        Value::Object(detail_fields("update_x", &given)),
+        json!({"agent": {"update": {"state": "update_x", "reason": "starts", "detail": WORD_NO_PREVIOUS, "version": VERSION}}})
     );
-    assert_eq!(
-        detail_line(WORD_UPDATE_ABORTED, &[]),
-        agent_windows::update_install::update_line(WORD_UPDATE_ABORTED)
-    );
+    let bare = json!({"agent": {"update": {"state": WORD_UPDATE_ABORTED}}});
+    assert_eq!(Value::Object(detail_fields(WORD_UPDATE_ABORTED, &[])), bare);
+    assert_eq!(Value::Object(agent_windows::update_install::update_fields(WORD_UPDATE_ABORTED)), bare);
     Ok(())
 }
 
@@ -667,26 +676,28 @@ fn each_rollback_outcome_is_one_named_line_and_only_a_finished_rollback_restarts
     let site = rig()?;
     let (gate, lines) = settled(&site, swap_of, &marker(MAX_PENDING_STARTS))?;
     let line = only_line(&lines)?;
+    assert_eq!(gate, Gate::Restart);
     assert_eq!(
-        (gate, state_of(&line), field_of(&line, "reason")),
-        (Gate::Restart, Some(STATE_ROLLED_BACK), Some(REASON_STARTS))
+        update_of(&line),
+        json!({"state": STATE_ROLLED_BACK, "reason": REASON_STARTS, "version": VERSION})
     );
-    assert_eq!(field_of(&line, "version"), Some(VERSION));
 
     let failed = rig()?;
     let (gate_failed, lines_failed) = settled(&failed, swap_second_refused, &marker(MAX_PENDING_STARTS))?;
     let line_failed = only_line(&lines_failed)?;
+    assert_eq!(gate_failed, Gate::Go);
     assert_eq!(
-        (gate_failed, state_of(&line_failed), field_of(&line_failed, "detail")),
-        (Gate::Go, Some(STATE_ROLLBACK_FAILED), Some(STATE_ROLLBACK_FAILED))
+        update_of(&line_failed),
+        json!({"state": STATE_ROLLBACK_FAILED, "reason": REASON_STARTS, "detail": STATE_ROLLBACK_FAILED, "version": VERSION})
     );
     assert!(failed.update.join("pending").exists());
 
     let broken = rig()?;
     let (gate_broken, lines_broken) = settled(&broken, swap_no_way_back, &marker(MAX_PENDING_STARTS))?;
+    assert_eq!(gate_broken, Gate::Go);
     assert_eq!(
-        (gate_broken, state_of(&only_line(&lines_broken)?).map(str::to_owned)),
-        (Gate::Go, Some(STATE_ROLLBACK_BROKEN.to_owned()))
+        update_of(&only_line(&lines_broken)?),
+        json!({"state": STATE_ROLLBACK_BROKEN, "reason": REASON_STARTS, "version": VERSION})
     );
     assert!(broken.update.join("pending").exists());
 
@@ -694,9 +705,10 @@ fn each_rollback_outcome_is_one_named_line_and_only_a_finished_rollback_restarts
     fs::remove_file(impossible.program_dir.join(PREVIOUS_FILE))?;
     let (gate_impossible, lines_impossible) = settled(&impossible, swap_of, &marker(MAX_PENDING_STARTS))?;
     let line_impossible = only_line(&lines_impossible)?;
+    assert_eq!(gate_impossible, Gate::Go);
     assert_eq!(
-        (gate_impossible, state_of(&line_impossible), field_of(&line_impossible, "detail")),
-        (Gate::Go, Some(STATE_ROLLBACK_IMPOSSIBLE), Some(WORD_NO_PREVIOUS))
+        update_of(&line_impossible),
+        json!({"state": STATE_ROLLBACK_IMPOSSIBLE, "reason": REASON_STARTS, "detail": WORD_NO_PREVIOUS, "version": VERSION})
     );
     assert!(!impossible.update.join("pending").exists());
     assert_eq!(text(&impossible.update.join("highest"))?, format!("{VERSION}\n"));
@@ -711,7 +723,7 @@ fn a_line_that_cannot_be_spooled_changes_no_decision() -> TestResult {
     let site = rig()?;
     put_marker(&site, &marker(MAX_PENDING_STARTS))?;
     let rename = plain_rename(&site);
-    let mut refusing = |_line: String| Err(io::Error::from(io::ErrorKind::StorageFull));
+    let mut refusing = |_kind: OwnLine, _fields: Map<String, Value>| Err(io::Error::from(io::ErrorKind::StorageFull));
     let gate = settle_rollback(
         &swap_of(Arc::new(image_of(&site)?)),
         open_plain,
@@ -938,8 +950,11 @@ fn a_start_that_cannot_be_counted_rolls_back_and_names_the_state_when_it_cannot(
         .iter()
         .map(|entry| serde_json::from_str::<serde_json::Value>(entry))
         .collect::<Result<Vec<_>, _>>()?;
-    assert!(named.iter().any(|entry| state_of(entry) == Some(STATE_UNWRITABLE)));
-    assert!(named.iter().any(|entry| state_of(entry) == Some(STATE_ROLLBACK_IMPOSSIBLE)));
+    let impossible = json!({
+        "state": STATE_ROLLBACK_IMPOSSIBLE, "reason": WORD_STATE_UNWRITABLE, "detail": WORD_NO_PREVIOUS, "version": VERSION,
+    });
+    let states: Vec<Value> = named.iter().map(update_of).collect();
+    assert_eq!(states, vec![impossible, json!({"state": STATE_UNWRITABLE, "version": VERSION})]);
     Ok(())
 }
 

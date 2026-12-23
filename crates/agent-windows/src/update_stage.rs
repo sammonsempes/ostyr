@@ -3,13 +3,14 @@
 use crate::dispatch::{
     command_entry, finish_order, queue_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, AGENT_WINDOWS_VERSION, COMMAND_DECLARED_KEYS,
 };
+use crate::envelope::{own_line, OwnLine};
 use crate::install::hex_text;
 use crate::isolation::{REASON_AUDIT_UNAVAILABLE, REASON_WORKER_UNAVAILABLE};
 use crate::outcome::{append_line, line_of, note_loss, OutcomeSink};
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::policy_change::WORD_BUSY;
 use crate::types::{OpenFn, OpenStagedFn, ProtectFn, StageFetchFn};
-use crate::update_install::{update_line, HeldImage};
+use crate::update_install::{update_fields, HeldImage};
 use crate::update_swap::{
     install_staged, production_swap, Sinks, SwapEnv, INSTALLING_ACTION, WORD_INSTALLING, WORD_INSTALL_BROKEN, WORD_SPOOL_UNAVAILABLE,
     WORD_UPDATE_INSTALLING,
@@ -785,7 +786,7 @@ pub fn started_update_entry(context: &ReloadContext, order: AdminOrder, update: 
 /// Appends an audit record; a failure is logged and the answer says whether it was written.
 pub fn audit_logged(audit: &AuditLog<File>, entry: NewEntry) -> bool {
     append_declared(audit, entry, &COMMAND_DECLARED_KEYS)
-        .inspect_err(|failure| error!(%failure, "update audit failed"))
+        .inspect_err(|failure| error!(%failure, "command audit failed"))
         .is_ok()
 }
 
@@ -804,7 +805,8 @@ pub fn installing_entry(context: &ReloadContext, order: AdminOrder, update: &Upd
 pub fn record_intent(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder) -> Result<(), &'static str> {
     let (audit, context, outcomes) = sinks;
     if audit_logged(audit, installing_entry(context, order, update)) {
-        append_line(outcomes, update_line(WORD_UPDATE_INSTALLING)).map_err(|loss| {
+        let line = own_line(OwnLine::AgentUpdate, (outcomes.now)(), update_fields(WORD_UPDATE_INSTALLING));
+        append_line(outcomes, line).map_err(|loss| {
             note_loss(outcomes, order, &loss);
             WORD_SPOOL_UNAVAILABLE
         })
@@ -816,15 +818,26 @@ pub fn record_intent(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), ord
 
 /// The report of a broken install: one state line; a lost one is counted.
 pub fn report_broken(outcomes: &OutcomeSink, order: AdminOrder) {
-    if let Err(loss) = append_line(outcomes, update_line(WORD_INSTALL_BROKEN)) {
+    let line = own_line(OwnLine::AgentUpdate, (outcomes.now)(), update_fields(WORD_INSTALL_BROKEN));
+    if let Err(loss) = append_line(outcomes, line) {
         note_loss(outcomes, order, &loss);
     }
 }
 
 
+/// The settled audit record, then the outcome line, of an order a thread of its own ran; a lost one is logged and changes nothing else.
+pub fn settle_records(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, outcome: &Result<String, &'static str>) {
+    let (audit, context, outcomes) = sinks;
+    let written = audit_logged(audit, command_entry(context, order, outcome, None));
+    let line = line_of(outcomes, order, outcome.as_ref().map(|_text| ()).map_err(|word| *word));
+    let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
+    debug!(written, appended, "order records settled");
+}
+
+
 /// What the update thread runs: the stage, the install, the settled audit record, the outcome line, then the end of the service.
 pub fn run_update(env: &StageEnv, sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder, runtime: &Handle) {
-    let (audit, context, outcomes) = sinks;
+    let outcomes = sinks.2;
     let intent = || record_intent(sinks, order, update);
     let broken = || report_broken(outcomes, order);
     let result = stage_checked(env, update, runtime).and_then(|(update_dir, stage_dir)| {
@@ -842,10 +855,7 @@ pub fn run_update(env: &StageEnv, sinks: (&AuditLog<File>, &ReloadContext, &Outc
     let sequence = order.sequence;
     info!(sequence, installed, "update settled");
     let outcome = result.map(|()| WORD_INSTALLING.to_owned());
-    let written = audit_logged(audit, command_entry(context, order, &outcome, None));
-    let line = line_of(outcomes, order, outcome.as_ref().map(|_text| ()).map_err(|word| *word));
-    let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
-    debug!(written, appended, "update records settled");
+    settle_records(sinks, order, &outcome);
     if installed {
         env.end.notify_one();
     }

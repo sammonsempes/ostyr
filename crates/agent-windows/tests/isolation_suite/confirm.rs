@@ -10,6 +10,7 @@ use agent_channel::blocking::spawn_named;
 use agent_channel::model::Executors;
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
+use agent_windows::envelope::OwnLine;
 use agent_windows::install::hex_text;
 use agent_windows::metrics_system::no_metrics;
 use agent_windows::serve::{forward_healthy, spawn_relay, start_watch, start_with_isolation, ServeError, NO_HOOKS};
@@ -20,13 +21,15 @@ use agent_windows::update_confirm::{
 };
 use agent_windows::update_install::{render_pending, HeldImage, PendingMarker, PREVIOUS_FILE};
 use agent_windows::update_stage::StageEnv;
+use serde_json::{json, Map, Value};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
 
 
 const PREVIOUS_IMAGE: &[u8] = b"the previous image";
@@ -50,7 +53,29 @@ const MAX_BLOCKS: u32 = 400;
 const CREATED: u64 = 1_700_000_000;
 
 
+const WATCH_SECOND: u64 = 1_766_448_123;
+
+
+const WATCH_TIME: &str = "2025-12-23T00:02:03Z";
+
+
 const OTHER_VERSION: &str = "999.9.9";
+
+
+const OWNER_ONLY: u32 = 0o700;
+
+
+const OPEN_TO_ALL: u32 = 0o777;
+
+
+/// The program image, the failed image, whether the marker stays, and the rolled back list.
+#[derive(Debug, PartialEq)]
+struct RollbackFiles {
+    program: Vec<u8>,
+    failed: Vec<u8>,
+    pending: bool,
+    rolled_back: String,
+}
 
 
 fn digest(bytes: &[u8]) -> String {
@@ -79,8 +104,36 @@ fn plant(state: &Path, marker: &PendingMarker) -> TestResult {
 }
 
 
+fn watch_clock() -> u64 {
+    WATCH_SECOND
+}
+
+
+/// The only `ostyr.agent.update` line of the spool, whole.
+fn update_line_of(spool: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    let lines: Vec<Value> = fs::read_to_string(spool)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let mut found = lines
+        .into_iter()
+        .filter(|line| line.pointer("/event/dataset") == Some(&json!("ostyr.agent.update")));
+    let line = found.next().ok_or("no update line")?;
+    assert!(found.next().is_none(), "more than one update line");
+    Ok(line)
+}
+
+
+fn dated_update(update: Value) -> Value {
+    json!({
+        "@timestamp": WATCH_TIME,
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "state", "dataset": "ostyr.agent.update"},
+        "agent": {"update": update},
+    })
+}
+
+
 fn plain_stage(stage: &mut StageEnv) {
     stage.protect = isolation::protect_plain;
+    stage.now = watch_clock;
     match isolation::fake_swap(&stage.state_dir) {
         Ok(swap) => stage.swap = swap,
         Err(error) => tracing::error!(%error, "the fixture program directory was not made"),
@@ -168,6 +221,7 @@ fn run_with(
                     spawn_named,
                     stage,
                     no_metrics,
+                    agent_windows::deploy_slot::unsupported_body,
                 ),
             ),
         )
@@ -190,7 +244,10 @@ fn the_first_answered_heartbeat_confirms_the_install_through_the_production_wiri
         isolation::OLD_IMAGE
     );
     assert!(made.state.join("program").join(PREVIOUS_FILE).is_file());
-    assert!(fs::read_to_string(&made.spool)?.contains(STATE_CONFIRMED));
+    assert_eq!(
+        update_line_of(&made.spool)?,
+        dated_update(json!({"state": STATE_CONFIRMED, "version": AGENT_WINDOWS_VERSION}))
+    );
     Ok(())
 }
 
@@ -210,8 +267,10 @@ fn a_silent_channel_rolls_back_from_the_watchdog_thread_while_the_runtime_is_hun
         fs::read_to_string(made.state.join("update").join("rolled_back"))?,
         format!("{AGENT_WINDOWS_VERSION}\n")
     );
-    let spooled = fs::read_to_string(&made.spool)?;
-    assert!(spooled.contains("update_rolled_back") && spooled.contains(REASON_WATCHDOG), "{spooled}");
+    assert_eq!(
+        update_line_of(&made.spool)?,
+        dated_update(json!({"state": "update_rolled_back", "reason": REASON_WATCHDOG, "version": AGENT_WINDOWS_VERSION}))
+    );
     Ok(())
 }
 
@@ -226,6 +285,58 @@ fn a_running_version_that_is_not_the_markers_is_rolled_back_at_once() -> TestRes
     assert_eq!(fs::read(made.state.join("program").join(isolation::PROGRAM_FILE_NAME))?, PREVIOUS_IMAGE);
     let spooled = fs::read_to_string(&made.spool)?;
     assert!(spooled.contains(REASON_VERSION_MISMATCH), "{spooled}");
+    Ok(())
+}
+
+
+struct RolledBack {
+    gate: Option<Gate>,
+    files: RollbackFiles,
+    spool: PathBuf,
+    _root: TempDir,
+}
+
+
+/// The gate of a watch that rolls back, and the files it leaves, with its state line sent to a spool in a directory of the given mode.
+fn rolled_back_into(mode: u32) -> Result<RolledBack, Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let mut stage = stage_with(root.path(), Some(&marker_for(OTHER_VERSION, isolation::OLD_IMAGE)))?;
+    plain_stage(&mut stage);
+    let directory = root.path().join("channel");
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(mode))?;
+    let spool = directory.join("spool");
+    let (held, marker) = watched_marker(&stage).ok_or("no watch")?;
+    let (_sender, receiver) = channel::<()>();
+    let gate = run_watch(&stage, &spool, held, marker, receiver);
+    let program = root.path().join("program");
+    let files = RollbackFiles {
+        program: fs::read(program.join(isolation::PROGRAM_FILE_NAME))?,
+        failed: fs::read(program.join(".ostyr-agent-windows.failed"))?,
+        pending: root.path().join("update").join("pending").exists(),
+        rolled_back: fs::read_to_string(root.path().join("update").join("rolled_back"))?,
+    };
+    Ok(RolledBack {
+        gate,
+        files,
+        spool,
+        _root: root,
+    })
+}
+
+
+#[test]
+fn a_spool_directory_the_judge_refuses_gets_no_line_and_the_rollback_is_the_same() -> TestResult {
+    let accepted = rolled_back_into(OWNER_ONLY)?;
+    assert_eq!(accepted.gate, Some(Gate::Restart));
+    assert_eq!(
+        update_line_of(&accepted.spool)?.pointer("/agent/update/state"),
+        Some(&json!("update_rolled_back"))
+    );
+    let refused = rolled_back_into(OPEN_TO_ALL)?;
+    assert!(!refused.spool.exists());
+    assert_eq!(refused.gate, accepted.gate);
+    assert_eq!(refused.files, accepted.files);
     Ok(())
 }
 
@@ -339,8 +450,8 @@ fn a_confirm_that_cannot_clear_the_marker_says_nothing_and_keeps_running() -> Te
     fs::remove_file(root.path().join("update").join("pending"))?;
     fs::create_dir(root.path().join("update").join("pending"))?;
     let mut lines = Vec::new();
-    let mut spool_line = |line: String| {
-        lines.push(line);
+    let mut spool_line = |kind: OwnLine, _fields: Map<String, Value>| {
+        lines.push(kind);
         Ok(true)
     };
     assert_eq!(settle_verdict(&stage, &held, &marker, Verdict::Confirm, &mut spool_line), Gate::Go);
@@ -422,6 +533,7 @@ fn a_service_whose_watch_thread_cannot_start_ends_with_a_named_error_before_runn
                     refusing_the_watch,
                     plain_stage,
                     no_metrics,
+                    agent_windows::deploy_slot::unsupported_body,
                 ),
             ),
         )

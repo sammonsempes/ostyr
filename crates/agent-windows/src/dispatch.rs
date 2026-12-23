@@ -1,14 +1,16 @@
 //! The admin command worker: `Ping` and `CollectStatus` run here, one order at a time, each audited once.
 
 use crate::agent_file::platform_openers;
+use crate::deploy_slot::{settle_deploy, DeployEnv};
 use crate::desktop_unit::{capability_text, SERVICE_READ_FN};
+use crate::envelope::{own_line, OwnLine};
 use crate::install::hex_text;
 use crate::isolation::{
     apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE, REASON_WORKER_LOST,
     REASON_WORKER_UNAVAILABLE,
 };
 use crate::outcome::{result_of, write_line, write_outcome, OutcomeSink};
-use crate::policy_change::{applied_text, begin_policy, policy_line, PolicyEnv};
+use crate::policy_change::{applied_text, begin_policy, policy_fields, PolicyEnv};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
 use crate::types::{LastIsolate, OpenFn, PolicyDone, PolicyRun, Settled, StatusFn, TerminateFn};
 use crate::update_stage::{settle_update, StageEnv};
@@ -74,7 +76,7 @@ pub const COMMAND_DECLARED_KEYS: [&str; 11] = [
 pub const PING_STATUS: &str = "pong";
 
 
-/// `run_settled` never runs an `Update`: the thread of `settle_update` does.
+/// `run_settled` never runs an `Update` nor a `DeployPackage`: the threads of `settle_update` and `settle_deploy` do.
 pub const REASON_USAGE: &str = "usage";
 
 
@@ -110,6 +112,7 @@ pub enum AdminKind {
     ChangePolicy,
     Update,
     AvScan,
+    DeployPackage,
 }
 
 
@@ -136,6 +139,7 @@ pub struct AdminEnv {
     pub terminate: TerminateFn,
     pub policy: Arc<PolicyEnv>,
     pub update: Arc<StageEnv>,
+    pub deploy: Arc<DeployEnv>,
 }
 
 
@@ -163,6 +167,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::ChangePolicy => "change_policy",
         AdminKind::Update => "update",
         AdminKind::AvScan => "av_scan",
+        AdminKind::DeployPackage => "deploy_package",
     }
 }
 
@@ -177,6 +182,7 @@ pub fn command_kind(kind: AdminKind) -> CommandKind {
         AdminKind::ChangePolicy => CommandKind::ChangePolicy,
         AdminKind::Update => CommandKind::Update,
         AdminKind::AvScan => CommandKind::AvScan,
+        AdminKind::DeployPackage => CommandKind::DeployPackage,
     }
 }
 
@@ -369,7 +375,7 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
         AdminKind::Isolate => isolate_order(&env.isolation).await,
         AdminKind::Kill(target) => kill_order(env, target).await,
         AdminKind::ChangePolicy => policy_settled(begin_policy(env, order).await),
-        AdminKind::Update | AdminKind::AvScan => (Err(REASON_USAGE), None),
+        AdminKind::Update | AdminKind::AvScan | AdminKind::DeployPackage => (Err(REASON_USAGE), None),
     }
 }
 
@@ -389,7 +395,13 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
     };
     let justification = match order.kind {
         AdminKind::Kill(target) => Some(target.process_id.to_string()),
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate | AdminKind::ChangePolicy | AdminKind::Update | AdminKind::AvScan => status,
+        AdminKind::Ping
+        | AdminKind::CollectStatus
+        | AdminKind::Isolate
+        | AdminKind::ChangePolicy
+        | AdminKind::Update
+        | AdminKind::AvScan
+        | AdminKind::DeployPackage => status,
     };
     let base = reload_entry(
         context,
@@ -472,6 +484,7 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     match order.kind {
         AdminKind::Isolate => settle_isolate(env, order).await,
         AdminKind::Update => settle_update(env, order).await,
+        AdminKind::DeployPackage => settle_deploy(env, order).await,
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) | AdminKind::ChangePolicy | AdminKind::AvScan => {
             finish_order(env, order, run_settled(env, order).await).await
         }
@@ -486,11 +499,12 @@ pub fn policy_settled(done: PolicyDone) -> Settled {
 }
 
 
-/// Audits a finished policy change like any order, then spools its `policy_applied` or `policy_refused` line.
+/// Audits a finished policy change like any order, then spools its `policy_applied` or `policy_refused` line, dated by its own append.
 pub async fn finish_policy(env: &AdminEnv, done: PolicyDone) {
     let order = done.0;
-    let line = policy_line(&done);
+    let fields = policy_fields(&done);
     finish_order(env, order, policy_settled(done)).await;
+    let line = own_line(OwnLine::AgentPolicy, (env.outcomes.now)(), fields);
     write_line(&env.outcomes, env.isolation.spawn, order, line).await;
 }
 

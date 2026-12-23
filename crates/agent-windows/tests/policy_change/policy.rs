@@ -7,16 +7,17 @@ use agent_channel::blocking::spawn_named;
 use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Command, KeyClass};
 use agent_windows::dispatch::{
-    admin_queue, command_entry, run_admin_worker, run_order, settle_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_MODULE,
-    MAX_ORDER_POLLS,
+    admin_queue, command_entry, finish_policy, run_admin_worker, run_order, settle_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
+    COMMAND_MODULE, MAX_ORDER_POLLS,
 };
 use agent_windows::install::hex_text;
+use agent_windows::outcome::OutcomeSink;
 use agent_windows::policy::{
     MAX_POLICY_BYTES, WORD_CHARSET, WORD_INVALID, WORD_NOT_MAPPING, WORD_SECTION_NOT_ALLOWED, WORD_STATE_UNREADABLE, WORD_TOO_LARGE,
 };
 use agent_windows::policy::{POLICY_FILE, POLICY_NEW_FILE, POLICY_PREV_FILE};
 use agent_windows::policy_change::{
-    change_policy, check_target, confirmed, install, keep_request, make_directory, parse_version, policy_execute_fn, policy_line, read_base,
+    change_policy, check_target, confirmed, install, keep_request, make_directory, parse_version, policy_execute_fn, policy_fields, read_base,
     read_version, replace_write_through, restore, stage_file, store_version, take_request, validated, version_path, Applied, PolicyEnv,
     PolicyRequest, MAX_CONFIRM_POLLS, MAX_VERSION_BYTES, POLICY_DIR, POLICY_POLL_MILLIS, POLICY_THREAD, VERSION_FILE, VERSION_NEW_FILE,
     WORD_APPLY_FAILED, WORD_BUSY, WORD_STALE_VERSION, WORD_UNCONFIRMED,
@@ -28,6 +29,7 @@ use agent_windows::types::{OpenFn, SharedObserved};
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, ReloadContext, ReloadEngine};
 use serde_json::json;
+use siem_ingest::parse::check_message;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,7 @@ use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
 use sys_windows::types::DirAclError;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 
 
 const GOOD: &str = "audit_file: audit-log\n";
@@ -55,6 +58,15 @@ const NINE_SECONDS: u64 = 9;
 
 
 const FIRST_VERSION: u64 = 3;
+
+
+const SINK_SECOND: i64 = 1_766_448_123;
+
+
+const SINK_TIME: &str = "2025-12-23T00:02:03Z";
+
+
+const LINE_LIMIT: usize = 524_288;
 
 
 const SECOND_VERSION: u64 = 5;
@@ -753,23 +765,91 @@ fn the_spool_line_names_the_applied_version_and_digest_or_the_closed_word() -> T
         sequence: SEQUENCE,
         issued_at: ISSUED_AT,
     };
-    let applied = serde_json::from_str::<serde_json::Value>(&policy_line(&(
+    let applied = policy_fields(&(
         order,
         FIRST_VERSION,
         Ok(Applied {
             version: SECOND_VERSION,
             sha256: "abc".to_owned(),
         }),
-    )))?;
-    assert_eq!(applied.pointer("/agent/policy/state"), Some(&json!("policy_applied")));
-    assert_eq!(applied.pointer("/agent/policy/version"), Some(&json!(SECOND_VERSION)));
-    assert_eq!(applied.pointer("/agent/policy/sha256"), Some(&json!("abc")));
-    assert_eq!(applied.pointer("/event/dataset"), Some(&json!("ostyr.agent.policy")));
-    let refused = serde_json::from_str::<serde_json::Value>(&policy_line(&(order, FIRST_VERSION, Err(WORD_BUSY))))?;
-    assert_eq!(refused.pointer("/agent/policy/state"), Some(&json!("policy_refused")));
-    assert_eq!(refused.pointer("/agent/policy/reason"), Some(&json!("busy")));
-    assert_eq!(refused.pointer("/agent/policy/version"), Some(&json!(FIRST_VERSION)));
-    assert!(refused.pointer("/agent/policy/sha256").is_none());
+    ));
+    assert_eq!(
+        serde_json::Value::Object(applied),
+        json!({"agent": {"policy": {"state": "policy_applied", "version": SECOND_VERSION, "sha256": "abc"}}})
+    );
+    let refused = policy_fields(&(order, FIRST_VERSION, Err(WORD_BUSY)));
+    assert_eq!(
+        serde_json::Value::Object(refused),
+        json!({"agent": {"policy": {"state": "policy_refused", "reason": "busy", "version": FIRST_VERSION}}})
+    );
+    Ok(())
+}
+
+
+fn sink_clock() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(SINK_SECOND).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+fn sink_dated(spool: &Path, now: fn() -> OffsetDateTime) -> Arc<OutcomeSink> {
+    Arc::new(OutcomeSink {
+        spool: spool.to_path_buf(),
+        limit: Arc::new(|| isolation::SINK_LIMIT),
+        lock_attempts: isolation::SINK_ATTEMPTS,
+        pause: Arc::new(isolation::no_pause),
+        now,
+        failed: AtomicU64::new(0),
+    })
+}
+
+
+#[tokio::test]
+async fn a_finished_policy_change_is_one_line_with_the_time_of_the_sinks_clock() -> TestResult {
+    let mut made = site()?;
+    made.env.outcomes = sink_dated(&made.spool, sink_clock);
+    let done = (change_order(SEQUENCE), FIRST_VERSION, Err(WORD_STALE_VERSION));
+    finish_policy(&made.env, done).await;
+    assert_eq!(
+        policy_lines(&made),
+        vec![json!({
+            "@timestamp": SINK_TIME,
+            "ecs": {"version": "8.11"},
+            "event": {"kind": "state", "dataset": "ostyr.agent.policy"},
+            "agent": {"policy": {"state": "policy_refused", "reason": WORD_STALE_VERSION, "version": FIRST_VERSION}},
+        })]
+    );
+    assert_eq!(outcome_lines(&made).len(), 1);
+    Ok(())
+}
+
+
+const DATED_SPOOL: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/dated-after-the-outcome.spool");
+
+
+/// One second later for each line already in `DATED_SPOOL`.
+fn written_lines_clock() -> OffsetDateTime {
+    let second = SINK_SECOND + read_or_empty(Path::new(DATED_SPOOL)).lines().count() as i64;
+    OffsetDateTime::from_unix_timestamp(second).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+#[tokio::test]
+async fn a_policy_line_is_dated_after_the_outcome_line_it_follows() -> TestResult {
+    let mut made = site()?;
+    made.spool = PathBuf::from(DATED_SPOOL);
+    if made.spool.exists() {
+        fs::remove_file(&made.spool)?;
+    }
+    made.env.outcomes = sink_dated(&made.spool, written_lines_clock);
+    finish_policy(&made.env, (change_order(SEQUENCE), FIRST_VERSION, Err(WORD_BUSY))).await;
+    let times: Vec<OffsetDateTime> = read_or_empty(&made.spool)
+        .lines()
+        .map(|line| check_message(line.as_bytes(), LINE_LIMIT))
+        .collect::<Result<_, _>>()?;
+    let lines = lines_of(&made);
+    let datasets: Vec<_> = lines.iter().filter_map(|line| line.pointer("/event/dataset")).collect();
+    assert_eq!(datasets, vec![&json!("ostyr.agent.command"), &json!("ostyr.agent.policy")]);
+    assert!(times.is_sorted() && times.first() != times.last(), "{times:?}");
     Ok(())
 }
 
@@ -803,6 +883,7 @@ fn site_with(env_of: impl FnOnce(&Path, &Live) -> PolicyEnv) -> Result<Site, Box
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy,
             update: isolation::update_env(root.path())?,
+            deploy: isolation::deploy_env(root.path()),
         },
         root,
         live: engine,

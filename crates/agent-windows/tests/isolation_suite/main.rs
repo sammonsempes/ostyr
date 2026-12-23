@@ -4,6 +4,8 @@
 mod agent;
 mod av_scan;
 mod confirm;
+mod deploy;
+mod deploy_wiring;
 mod desktop;
 mod dispatch;
 mod isolation;

@@ -90,6 +90,7 @@ fn site() -> Result<Site, Box<dyn std::error::Error>> {
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy: isolation::policy_env(root.path()),
             update: isolation::update_env(root.path())?,
+            deploy: isolation::deploy_env(root.path()),
         },
         log_path,
         spool,

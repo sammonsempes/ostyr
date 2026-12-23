@@ -1,6 +1,8 @@
 //! The service mode: the bridge from the Service Control Manager's stop to the rounds, the stop budget and the exit code.
 
 use crate::agent_log::{install_agent_log, LogGauge, MAX_LOG_BYTES};
+use crate::deploy_slot::unsupported_body;
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::install::PROGRAM_PATH;
 use crate::lock::{lock_path, take_lock_with, try_lock_exclusive};
 use crate::metrics_system::production_metrics;
@@ -11,12 +13,13 @@ use crate::serve::{
     StartError, MAX_ROUNDS,
 };
 use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
-use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, LocationFn, MetricsSource, Pace, RunFn, SpawnBridgeFn, StageHook};
+use crate::types::{BuildRuntimeFn, DeployBodyFn, InstallLogFn, InterruptWait, LocationFn, MetricsSource, Pace, RunFn, SpawnBridgeFn, StageHook};
 use crate::update_confirm::{append_state_line, start_gate, ConfirmOps, Gate, PRODUCTION_CONFIRM};
 use crate::update_install::location_matches;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
+use serde_json::{Map, Value};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,6 +110,7 @@ pub struct ServiceConfig {
     pub location: LocationFn,
     pub stage: StageHook,
     pub metrics: MetricsSource,
+    pub deploy: DeployBodyFn,
     pub confirm: ConfirmOps,
 }
 
@@ -135,6 +139,7 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
     location: service_location,
     stage: keep_stage,
     metrics: production_metrics,
+    deploy: unsupported_body,
     confirm: PRODUCTION_CONFIRM,
 };
 
@@ -182,7 +187,7 @@ pub fn stop_budget() -> Duration {
 }
 
 
-/// Two children (round and scan) killed and reaped, the appends a stop can still make, each with its lock budget, and the order in flight.
+/// Two children (round and scan) killed and reaped, the appends a stop can still make, each with its lock budget, and the order in flight. The deploy thread is not waited for: the end of the process closes its job.
 pub fn computed_stop_budget() -> Duration {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
     Duration::from_secs(KILL_AND_REAP_SECONDS)
@@ -245,7 +250,8 @@ pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared,
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
     let lock = take_lock_with(&lock_path(&state_dir), config.confirm.lock, try_lock_exclusive).map_err(StartError::Lock)?;
-    let mut spool_line = |line: String| append_state_line(&spool, line);
+    let mut spool_line =
+        |kind: OwnLine, fields: Map<String, Value>| append_state_line(&spool, own_line(kind, run_stamp((config.confirm.now)()), fields));
     match start_gate(&config.confirm, &state_dir, &mut spool_line) {
         Gate::Restart => Err(ServeError::UpdateRestart),
         Gate::Go => Ok(()),
@@ -285,7 +291,7 @@ pub fn run_prepared(prepared: Prepared, stops: Receiver<StopReason>, hooks: &Hoo
         config.max_rounds,
         (config.run_fn, config.pace, config.judge),
         (stop_wait(notified), hooks, Some(gauge), config.session, Some(lock)),
-        (config.stage, config.metrics),
+        (config.stage, config.metrics, config.deploy),
     ));
     done.store(true, Ordering::SeqCst);
     join_bridge(bridge);

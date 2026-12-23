@@ -1,16 +1,28 @@
 use crate::types;
 use crate::winget::support::Answer;
+use agent_command::model::KeyClass;
 use agent_windows::agent_log::log_lost_line;
 use agent_windows::defender::MAX_ASR_RULES;
 use agent_windows::defender_run::{defender_line, defender_refused_line, parsed_line};
+use agent_windows::dispatch::{AdminKind, AdminOrder};
 use agent_windows::envelope::{event_of, own_line, run_stamp, OwnLine};
 use agent_windows::lines::{forged_line, gap_line, refused_line};
 use agent_windows::model::{GapReason, PollEnv, Refusal, RunEnd, RunRequest, SystemInfo, MAX_EVENTS_PER_POLL, SECURITY, WEVTUTIL_PATH};
+use agent_windows::policy;
+use agent_windows::policy_change::{policy_fields, Applied, WORD_APPLY_FAILED};
 use agent_windows::round::{run_winget_step, RoundState, WingetHooks};
 use agent_windows::settings::{Settings, MIN_SPOOL_BYTES};
 use agent_windows::software::{parsed_software, software_failure_lines, software_full_line, software_line, software_summary_line, SoftwareFacts};
+use agent_windows::types::PolicyDone;
+use agent_windows::update_confirm::{
+    detail_fields, REASON_AGE, STATE_CONFIRMED, STATE_ROLLBACK_BROKEN, STATE_ROLLBACK_FAILED, STATE_ROLLBACK_IMPOSSIBLE, STATE_ROLLED_BACK,
+    STATE_UNWRITABLE, WORD_NO_PREVIOUS,
+};
+use agent_windows::update_install::{update_fields, WORD_IMAGE_UNREADABLE, WORD_STATE_UNWRITABLE, WORD_UPDATE_ABORTED};
+use agent_windows::update_swap::{WORD_INSTALL_BROKEN, WORD_UPDATE_INSTALLING};
 use agent_windows::winget::{failure_lines, parsed_lines, spool_full_line, summary_line, update_line, SummaryFacts};
 use agent_windows::winget_find::{FindError, Located};
+use agent_windows::winget_round::{deferral_fields, STATE_DEFERRED, STATE_RESUMED};
 use agent_windows::{software, winget};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
@@ -64,6 +76,9 @@ const FULL_COUNT: usize = 7;
 const LONG_ID: usize = 128;
 
 
+const DIGEST_CHARS: usize = 64;
+
+
 const STEP_LINES: usize = 7;
 
 
@@ -83,13 +98,39 @@ const SKIPS: [WingetSkip; 6] = [
 ];
 
 
-const BUILDERS: [(&str, usize); 6] = [
-    ("envelope.rs", 1),
-    ("metrics.rs", 1),
-    ("policy.rs", 1),
-    ("policy_change.rs", 2),
-    ("update_confirm.rs", 1),
-    ("update_install.rs", 1),
+const BUILDERS: [(&str, usize); 2] = [("envelope.rs", 1), ("metrics.rs", 1)];
+
+
+const RELEASE: &str = "999999999.999999999.999999999";
+
+
+const POLICY_WORDS: [&str; 6] = [
+    policy::WORD_TOO_LARGE,
+    policy::WORD_CHARSET,
+    policy::WORD_NOT_MAPPING,
+    policy::WORD_SECTION_NOT_ALLOWED,
+    policy::WORD_INVALID,
+    policy::WORD_STATE_UNREADABLE,
+];
+
+
+const UPDATE_WORDS: [&str; 6] = [
+    WORD_UPDATE_ABORTED,
+    policy::WORD_STATE_UNREADABLE,
+    WORD_STATE_UNWRITABLE,
+    WORD_IMAGE_UNREADABLE,
+    WORD_UPDATE_INSTALLING,
+    WORD_INSTALL_BROKEN,
+];
+
+
+const UPDATE_STATES: [&str; 6] = [
+    STATE_CONFIRMED,
+    STATE_ROLLED_BACK,
+    STATE_ROLLBACK_FAILED,
+    STATE_ROLLBACK_BROKEN,
+    STATE_ROLLBACK_IMPOSSIBLE,
+    STATE_UNWRITABLE,
 ];
 
 
@@ -130,7 +171,10 @@ fn next(kind: OwnLine) -> Option<OwnLine> {
         OwnLine::Defender => Some(OwnLine::EventGap),
         OwnLine::EventGap => Some(OwnLine::EventRefused),
         OwnLine::EventRefused => Some(OwnLine::AgentLog),
-        OwnLine::AgentLog => None,
+        OwnLine::AgentLog => Some(OwnLine::AgentPolicy),
+        OwnLine::AgentPolicy => Some(OwnLine::AgentUpdate),
+        OwnLine::AgentUpdate => Some(OwnLine::AgentWinget),
+        OwnLine::AgentWinget => None,
     }
 }
 
@@ -145,6 +189,9 @@ fn dataset(kind: OwnLine) -> &'static str {
         OwnLine::EventGap => "ostyr.agent.event_gap",
         OwnLine::EventRefused => "ostyr.agent.event_refused",
         OwnLine::AgentLog => "ostyr.agent.log",
+        OwnLine::AgentPolicy => "ostyr.agent.policy",
+        OwnLine::AgentUpdate => "ostyr.agent.update",
+        OwnLine::AgentWinget => "ostyr.agent.winget",
     }
 }
 
@@ -154,7 +201,9 @@ fn expected_event(kind: OwnLine) -> Value {
         OwnLine::Software | OwnLine::SoftwareSummary | OwnLine::Updates | OwnLine::UpdatesSummary => {
             json!({"kind": "state", "category": ["package"], "type": ["info"], "dataset": dataset(kind)})
         }
-        OwnLine::Defender | OwnLine::AgentLog => json!({"kind": "state", "dataset": dataset(kind)}),
+        OwnLine::Defender | OwnLine::AgentLog | OwnLine::AgentPolicy | OwnLine::AgentUpdate | OwnLine::AgentWinget => {
+            json!({"kind": "state", "dataset": dataset(kind)})
+        }
         OwnLine::EventGap => json!({"kind": "agent.event_gap", "dataset": dataset(kind)}),
         OwnLine::EventRefused => json!({"kind": "agent.event_refused", "dataset": dataset(kind)}),
     }
@@ -346,6 +395,59 @@ fn refused_samples() -> Vec<String> {
 }
 
 
+fn policy_done(version: u64, result: Result<Applied, &'static str>) -> PolicyDone {
+    let order = AdminOrder {
+        kind: AdminKind::ChangePolicy,
+        key_class: KeyClass::Sensitive,
+        sequence: 1,
+        issued_at: RUN_ID,
+    };
+    (order, version, result)
+}
+
+
+fn policy_samples() -> Vec<String> {
+    let applied = Applied {
+        version: u64::MAX,
+        sha256: "a".repeat(DIGEST_CHARS),
+    };
+    POLICY_WORDS
+        .iter()
+        .map(|word| policy::refused_fields(word))
+        .chain([
+            policy_fields(&policy_done(1, Ok(applied))),
+            policy_fields(&policy_done(u64::MAX, Err(WORD_APPLY_FAILED))),
+            policy_fields(&policy_done(0, Err(policy::WORD_STATE_UNREADABLE))),
+        ])
+        .map(|fields| own_line(OwnLine::AgentPolicy, run_stamp(RUN_ID), fields))
+        .collect()
+}
+
+
+fn update_state_samples() -> Vec<String> {
+    let full = [("reason", REASON_AGE), ("detail", WORD_NO_PREVIOUS), ("version", RELEASE)];
+    let detailed = UPDATE_STATES.iter().flat_map(|state| {
+        (0..=full.len())
+            .filter_map(|kept| full.get(kept..))
+            .map(|details| detail_fields(state, details))
+    });
+    UPDATE_WORDS
+        .iter()
+        .map(|word| update_fields(word))
+        .chain(detailed)
+        .map(|fields| own_line(OwnLine::AgentUpdate, run_stamp(RUN_ID), fields))
+        .collect()
+}
+
+
+fn winget_state_samples() -> Vec<String> {
+    [STATE_DEFERRED, STATE_RESUMED]
+        .iter()
+        .flat_map(|state| [1, u64::MAX].map(|rounds| own_line(OwnLine::AgentWinget, run_stamp(RUN_ID), deferral_fields(state, rounds))))
+        .collect()
+}
+
+
 fn samples(kind: OwnLine) -> Vec<String> {
     match kind {
         OwnLine::Software => software_samples(),
@@ -356,6 +458,9 @@ fn samples(kind: OwnLine) -> Vec<String> {
         OwnLine::EventGap => gap_samples(),
         OwnLine::EventRefused => refused_samples(),
         OwnLine::AgentLog => vec![log_lost_line(1, run_stamp(RUN_ID)), log_lost_line(u64::MAX, run_stamp(RUN_ID))],
+        OwnLine::AgentPolicy => policy_samples(),
+        OwnLine::AgentUpdate => update_state_samples(),
+        OwnLine::AgentWinget => winget_state_samples(),
     }
 }
 

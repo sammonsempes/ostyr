@@ -12,7 +12,7 @@ use crate::lock::{open_existing_lock_file, LockError};
 use crate::serve::{judged_state_directory, start_site_opening, ServeError, SiteOpens, StartError, Started};
 use crate::types::{ListingFn, RangeReadFn, ReleaseFn};
 use crate::update_install::open_current_image;
-use crate::update_stage::PROTECT_FN;
+use crate::update_stage::{wall_seconds, PROTECT_FN};
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
 use agent_channel::relay::endpoint_addresses;
@@ -201,6 +201,7 @@ pub const RELEASE_OPENS: SiteOpens = SiteOpens {
     protect: PROTECT_FN,
     program: PROGRAM_PATH,
     sweep: SWEEP_FN,
+    now: wall_seconds,
 };
 
 

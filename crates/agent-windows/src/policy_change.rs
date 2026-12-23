@@ -16,7 +16,7 @@ use core_audit::model::{NewEntry, Outcome};
 use core_config::error::ConfigError;
 use core_config::parse::read_bytes_capped;
 use core_config::reload::{reload_entry, ReloadContext};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::fs::{create_dir, hard_link, remove_file, symlink_metadata, OpenOptions};
 use std::future::ready;
@@ -470,18 +470,12 @@ pub fn applied_text(applied: &Applied) -> String {
 }
 
 
-/// The spool line of the end of a change: `policy_applied` with the read-back version and digest, or `policy_refused` with the closed word.
-pub fn policy_line(done: &PolicyDone) -> String {
+/// The fields of the end of a change: `policy_applied` with the read-back version and digest, or `policy_refused` with the closed word.
+pub fn policy_fields(done: &PolicyDone) -> Map<String, Value> {
     let (_, version, result) = done;
-    match result {
-        Ok(applied) => json!({
-            "event": {"kind": "state", "dataset": POLICY_DATASET},
-            "agent": {"policy": {"state": STATE_APPLIED, "version": applied.version, "sha256": applied.sha256}},
-        }),
-        Err(word) => json!({
-            "event": {"kind": "state", "dataset": POLICY_DATASET},
-            "agent": {"policy": {"state": STATE_REFUSED, "reason": word, "version": version}},
-        }),
-    }
-    .to_string()
+    let policy = match result {
+        Ok(applied) => json!({"state": STATE_APPLIED, "version": applied.version, "sha256": applied.sha256}),
+        Err(word) => json!({"state": STATE_REFUSED, "reason": word, "version": version}),
+    };
+    Map::from_iter([("agent".to_owned(), json!({"policy": policy}))])
 }
