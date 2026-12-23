@@ -1,4 +1,5 @@
 use crate::blocking::{on_thread, OUTCOME_SITE, OUTCOME_THREAD};
+use crate::deploy_slot::{settle_deploy, DeployEnv, DeployOrder, DeployTarget};
 use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
 use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, Refusal, INVALID_PID, WORD_KILLED};
@@ -93,6 +94,7 @@ pub enum AdminKind {
         size: u64,
         signature: [u8; RELEASE_SIGNATURE_BYTES],
     },
+    DeployPackage(DeployTarget),
 }
 
 
@@ -123,6 +125,7 @@ pub struct AdminEnv<'a> {
     pub outcomes: &'a OutcomeSink,
     pub policy: &'a Arc<PolicyEnv>,
     pub update: &'a Arc<StageEnv>,
+    pub deploy: &'a Arc<DeployEnv>,
 }
 
 
@@ -138,6 +141,7 @@ pub fn kind_name(kind: &AdminKind) -> &'static str {
         AdminKind::RestoreQuarantine(_) => "restore_quarantine",
         AdminKind::ChangePolicy { .. } => "change_policy",
         AdminKind::Update { .. } => "update",
+        AdminKind::DeployPackage(_) => "deploy_package",
     }
 }
 
@@ -197,6 +201,19 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             size: *size,
             signature: *release_signature,
         }),
+        Action::DeployPackage {
+            manager,
+            package,
+            version,
+            service,
+            settle_seconds,
+        } => Some(AdminKind::DeployPackage(DeployTarget {
+            manager: *manager,
+            package: package.clone(),
+            version: version.clone(),
+            service: service.clone(),
+            settle_seconds: *settle_seconds,
+        })),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -293,7 +310,8 @@ pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String,
         | AdminKind::Quarantine(_)
         | AdminKind::RestoreQuarantine(_)
         | AdminKind::ChangePolicy { .. }
-        | AdminKind::Update { .. } => Err(IsolationError::Usage),
+        | AdminKind::Update { .. }
+        | AdminKind::DeployPackage(_) => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -348,6 +366,7 @@ pub fn command_kind(kind: &AdminKind) -> CommandKind {
         AdminKind::RestoreQuarantine(_) => CommandKind::RestoreQuarantine,
         AdminKind::ChangePolicy { .. } => CommandKind::ChangePolicy,
         AdminKind::Update { .. } => CommandKind::Update,
+        AdminKind::DeployPackage(_) => CommandKind::DeployPackage,
     }
 }
 
@@ -553,6 +572,15 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
                 signature,
             };
             settle_update(env.update, update_order, &ticket).await
+        }
+        AdminKind::DeployPackage(target) => {
+            let deploy_order = DeployOrder {
+                sequence: order.sequence,
+                key_class: order.key_class,
+                issued_at: order.issued_at,
+                target,
+            };
+            settle_deploy(env.deploy, deploy_order, &ticket).await
         }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }

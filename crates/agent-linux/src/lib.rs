@@ -21,6 +21,12 @@ pub mod cursor;
 #[cfg(unix)]
 pub mod dedup;
 #[cfg(target_os = "linux")]
+pub mod deploy_run;
+#[cfg(target_os = "linux")]
+pub mod deploy_slot;
+#[cfg(unix)]
+pub mod deploy_words;
+#[cfg(target_os = "linux")]
 pub mod desktop;
 #[cfg(target_os = "linux")]
 pub mod desktop_consent;

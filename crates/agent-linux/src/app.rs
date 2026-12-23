@@ -2,6 +2,7 @@ use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
+use crate::deploy_slot::production_deploy_env;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
 use crate::desktop_unit::announce_desktop;
@@ -271,6 +272,7 @@ pub fn production_executors<'a>(
         av_scan: None,
         update: Some(admin),
         change_policy: Some(admin),
+        deploy: Some(admin),
         restart: Some(restart),
         healthy: Some(healthy),
         version: AGENT_LINUX_VERSION,
@@ -478,6 +480,12 @@ pub async fn run_linux_with(
         Arc::new(outcome_sink(&paths, &shared)),
     ));
     let update_state_path = file.cursor_file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let deploy_env = Arc::new(production_deploy_env(
+        agent.tenant.clone(),
+        Arc::from(shared_log_audit(&log)),
+        Arc::new(outcome_sink(&paths, &shared)),
+        update_state_path.clone(),
+    ));
     let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)
@@ -535,6 +543,7 @@ pub async fn run_linux_with(
         outcomes: &outcomes,
         policy: &policy_env,
         update: &stage_env,
+        deploy: &deploy_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

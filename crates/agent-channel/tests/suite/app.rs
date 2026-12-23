@@ -1594,6 +1594,7 @@ fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_a
         av_scan: None,
         update: None,
         change_policy: None,
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
@@ -1646,6 +1647,7 @@ fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_othe
         av_scan: None,
         update: None,
         change_policy: None,
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
@@ -1756,6 +1758,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         av_scan: None,
         update: None,
         change_policy: None,
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
@@ -1884,6 +1887,7 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
         av_scan: None,
         update: None,
         change_policy: None,
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
@@ -2121,6 +2125,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         av_scan: None,
         update: None,
         change_policy: None,
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
@@ -2527,17 +2532,12 @@ fn a_deploy_order_is_unsupported_beside_every_other_executor_and_never_recorded(
         av_scan: Some(other),
         update: Some(other),
         change_policy: Some(other),
+        deploy: None,
         restart: None,
         healthy: None,
         version: TEST_VERSION,
     };
-    let deploy = Action::DeployPackage {
-        manager: PackageManager::Apt,
-        package: "nginx".to_owned(),
-        version: "1.24.0-2".to_owned(),
-        service: Some("nginx.service".to_owned()),
-        settle_seconds: 1,
-    };
+    let deploy = deploy_action();
     assert_eq!(agent_channel::agent_app::action_kind(&deploy), "deploy_package");
     assert_eq!(
         dispatch_command(&sender, &executors, action_command(FIRST, deploy)),
@@ -2548,5 +2548,61 @@ fn a_deploy_order_is_unsupported_beside_every_other_executor_and_never_recorded(
     assert_eq!(dispatch_command(&sender, &executors, action_command(SECOND, Action::Ping)), Ok(()));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(receiver.try_recv()?.sequence, SECOND);
+    Ok(())
+}
+
+
+fn deploy_action() -> Action {
+    Action::DeployPackage {
+        manager: PackageManager::Apt,
+        package: "nginx".to_owned(),
+        version: "1.24.0-2".to_owned(),
+        service: Some("nginx.service".to_owned()),
+        settle_seconds: 1,
+    }
+}
+
+
+#[test]
+fn a_deploy_order_reaches_only_its_executor_once_and_is_recorded_after_it_admits() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let others = AtomicU32::new(0);
+    let deploys = AtomicU32::new(0);
+    let other: &ExecuteFn<'_> = &|_command| {
+        others.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let busy_after_one: &ExecuteFn<'_> = &|_command| {
+        let earlier = deploys.fetch_add(1, Ordering::SeqCst);
+        (earlier == 0).then_some(()).ok_or(ExecuteRefusal::Busy)
+    };
+    let executors = Executors {
+        shell: Some(other),
+        desktop: Some(other),
+        ping: Some(other),
+        collect_status: Some(other),
+        isolate: Some(other),
+        kill: Some(other),
+        reboot: Some(other),
+        stop: Some(other),
+        quarantine: Some(other),
+        av_scan: Some(other),
+        update: Some(other),
+        change_policy: Some(other),
+        deploy: Some(busy_after_one),
+        restart: None,
+        healthy: None,
+        version: TEST_VERSION,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, deploy_action())), Ok(()));
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(SECOND, deploy_action())),
+        Err(ExecuteRefusal::Busy)
+    );
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(u64::from(deploys.load(Ordering::SeqCst)), SECOND);
+    assert_eq!(others.load(Ordering::SeqCst), 0);
     Ok(())
 }

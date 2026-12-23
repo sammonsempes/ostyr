@@ -559,3 +559,8 @@ pub type DesktopWorker<'env> = Pin<Box<dyn Future<Output = Result<u64, SourceErr
 /// Reads the start time of one process under a proc root (production: `desktop_indicator::start_time`).
 #[cfg(target_os = "linux")]
 pub type StartFn = fn(&Path, u32) -> Option<u64>;
+
+
+/// What the deploy thread runs for one order: success, or a word of `deploy_words`; a test double passes its own function.
+#[cfg(target_os = "linux")]
+pub type DeployBodyFn = fn(&crate::deploy_slot::DeployEnv, &crate::deploy_slot::DeployOrder) -> Result<(), &'static str>;

@@ -11,6 +11,12 @@ mod cursor;
 mod cycles;
 mod dedup;
 #[cfg(target_os = "linux")]
+mod deploy_child;
+#[cfg(target_os = "linux")]
+mod deploy_run;
+#[cfg(target_os = "linux")]
+mod deploy_slot;
+#[cfg(target_os = "linux")]
 mod desktop;
 mod desktop_consent;
 #[cfg(target_os = "linux")]
