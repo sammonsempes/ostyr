@@ -1,6 +1,7 @@
 use crate::common::{deployment_of, entry, file_of, refusal, wave_of, with, EXAMPLE};
 use crate::types::TestResult;
 use agent_command::deploy::MAX_SETTLE_SECONDS;
+use patch_rollout::count::count_bounds;
 use patch_rollout::deploy_file::parse_deployments;
 use patch_rollout::limits::{
     MAX_DEPLOYMENTS, MAX_DEPLOYMENT_DEVICES, MAX_DEPLOYMENT_FILE_BYTES, MAX_SOAK_SECONDS, MAX_STOP_AFTER_FAILURES, MAX_WAVES, MAX_WAVE_DEVICES,
@@ -32,6 +33,9 @@ const SMALL_FLOOD: usize = 2_000;
 
 
 const TWO: usize = 2;
+
+
+const TEN: u32 = 10;
 
 
 const TEN_MEGABYTES: usize = 10_485_760;
@@ -180,6 +184,60 @@ fn a_number_below_zero_or_not_a_number_is_refused() -> TestResult {
             "{value}"
         );
     }
+    Ok(())
+}
+
+
+#[test]
+fn a_number_is_written_in_plain_decimal_digits_only() -> TestResult {
+    let fields = [
+        ("settle_seconds: 30", "deployments[0].settle_seconds"),
+        ("stop_after_failures: 1", "deployments[0].stop_after_failures"),
+        ("soak_seconds: 3600", "deployments[0].waves[0].soak_seconds"),
+    ];
+    for (written, place) in fields {
+        let (key, _) = written.split_once(' ').ok_or("no value")?;
+        for value in [
+            "0x10", "0X10", "0o17", "0b11", "1_000", "+30", "-1", "1e1", "1.0", "\"30\"", "'30'", "3\n 0", "", "~", "\n - 30",
+        ] {
+            assert_eq!(
+                refusal(&with(written, &format!("{key} {}", value.replace('\n', "\n            ")))?)?,
+                format!("watched file `deployments` refused: {place}: not_a_plain_decimal_number"),
+                "{value}"
+            );
+        }
+    }
+    let last = with(
+        "          - PC01\n",
+        "          - PC01\n      - soak_seconds: 0x1\n        devices:\n          - PC02\n",
+    )?;
+    assert!(refusal(&last)?.ends_with("refused: deployments[1].waves[1].soak_seconds: not_a_plain_decimal_number"));
+    let quoted_key = with("settle_seconds: 30", "\"settle_seconds\": 10")?;
+    assert_eq!(entry(&parse_deployments(quoted_key.as_bytes())?, 0)?.settle_seconds, TEN);
+    assert!(refusal(&with("settle_seconds: 30", "settle_seconds: 010")?)?.ends_with("settle_seconds: the document is not a valid deployment file"));
+    Ok(())
+}
+
+
+#[test]
+fn the_count_refuses_a_text_the_scanner_refuses() -> TestResult {
+    let shown = count_bounds("tenant: \"acme\n").err().ok_or("accepted")?.to_string();
+    assert!(shown.ends_with("refused: the document is not a valid deployment file"), "{shown}");
+    Ok(())
+}
+
+
+#[test]
+fn a_value_that_spells_a_number_key_is_a_value() -> TestResult {
+    let service = with("service: nginx.service", "service: settle_seconds")?;
+    assert_eq!(
+        entry(&parse_deployments(service.as_bytes())?, 0)?.service.as_deref(),
+        Some("settle_seconds")
+    );
+    let device = with("          - pilot-1\n", "          - soak_seconds\n")?;
+    assert!(parse_deployments(device.as_bytes()).is_ok());
+    let complex = with("    settle_seconds: 30\n", "    ? - a\n    : settle_seconds\n")?;
+    assert!(refusal(&complex)?.ends_with("the document is not a valid deployment file"));
     Ok(())
 }
 

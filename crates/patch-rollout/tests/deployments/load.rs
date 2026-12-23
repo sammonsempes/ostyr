@@ -1,11 +1,11 @@
-use crate::common::{with, EXAMPLE};
+use crate::common::{deployment_of, entry, file_of, wave_of, with, EXAMPLE};
 use crate::types::{Recorded, TestResult};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use core_config::types::SharedAuditFn;
-use patch_rollout::deploy_file::digest_of;
+use patch_rollout::deploy_file::{digest_of, file_key, parse_deployments};
 use patch_rollout::deploy_load::{load_deployments, open_deployments_engine};
 use patch_rollout::types::LoadedDeployments;
 use std::fs;
@@ -25,6 +25,18 @@ const GROUP_WRITABLE: u32 = 0o664;
 const OVER_BYTES: usize = 65_537;
 
 
+const WIDE_WAVE: usize = 256;
+
+
+const WIDE_REST: usize = 44;
+
+
+const NEW_ENTRY: &str = "entry_sha256=";
+
+
+const CUT: &str = "[diff truncated, ";
+
+
 fn context() -> ReloadContext {
     ReloadContext {
         actor_id: "platform".to_owned(),
@@ -41,8 +53,9 @@ fn engine_with_audit(path: &Path) -> (ReloadEngine<LoadedDeployments>, Recorded)
     let sink = Arc::clone(&recorded);
     let log = genesis_log(io::sink());
     let audit: Box<SharedAuditFn> = Box::new(move |entry: NewEntry| {
-        sink.lock().map_err(|_| AuditError::LogPoisoned)?.push(entry.clone());
-        append(&log, entry)
+        let sealed = append(&log, entry)?;
+        sink.lock().map_err(|_| AuditError::LogPoisoned)?.push(sealed.clone());
+        Ok(sealed)
     });
     (open_deployments_engine(path.to_path_buf(), audit, context()), recorded)
 }
@@ -158,23 +171,164 @@ fn a_changed_byte_is_an_audited_reload_and_a_held_snapshot_does_not_move() -> Te
     let path = write_in(dir.path(), EXAMPLE)?;
     let (engine, _) = engine_with_audit(&path);
     let held = current_config(&engine);
+    let first = digest_of(EXAMPLE.as_bytes());
+    let spaced = digest_of(format!("{EXAMPLE}\n").as_bytes());
     fs::write(&path, format!("{EXAMPLE}\n"))?;
     assert_eq!(
         reload(&engine),
         ReloadOutcome::Applied {
-            keys: vec!["file_digest".to_owned()]
+            keys: vec![file_key(&spaced), file_key(&first)]
         }
     );
-    fs::write(&path, with("package: nginx", "package: apache2")?)?;
+    let apache = with("package: nginx", "package: apache2")?;
+    fs::write(&path, &apache)?;
     assert_eq!(
         reload(&engine),
         ReloadOutcome::Applied {
-            keys: vec!["deployments.nginx-security".to_owned(), "file_digest".to_owned()]
+            keys: vec![
+                file_key(&digest_of(apache.as_bytes())),
+                "deployments.nginx-security".to_owned(),
+                file_key(&spaced)
+            ]
         }
     );
     assert_eq!(
         held.as_ref().as_ref().map(|file| file.file_digest.clone()),
         Some(digest_of(EXAMPLE.as_bytes()))
     );
+    Ok(())
+}
+
+
+fn first_entry_digest(text: &str) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(entry(&parse_deployments(text.as_bytes())?, 0)?.entry_digest.clone())
+}
+
+
+fn wide_file(package: &str, version: &str) -> String {
+    let waves = [
+        wave_of("workstation-of-the-first-floor-", WIDE_WAVE),
+        wave_of("workstation-of-the-other-floor-", WIDE_REST),
+    ];
+    file_of(&[deployment_of("a", &waves)])
+        .replace("package: nginx", &format!("package: {package}"))
+        .replace("version: 1.2.3", &format!("version: {version}"))
+}
+
+
+#[test]
+fn the_sealed_record_of_a_first_load_says_what_will_be_installed() -> TestResult {
+    let dir = tempdir()?;
+    let (_, recorded) = engine_with_audit(&write_in(dir.path(), EXAMPLE)?);
+    let diff = last_parameter(&recorded, "diff")?;
+    assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(EXAMPLE.as_bytes())))));
+    assert!(diff.contains(&format!(
+        "+{NEW_ENTRY}{} manager=apt package=nginx version=1.26.3-3+deb13u1 service=nginx.service settle_seconds=30 stop_after_failures=1\n\
+         +waves:\n+devices=pilot-1,pilot-2 soak_seconds=3600\n+devices=srv-1,srv-2,srv-3 soak_seconds=0\n",
+        first_entry_digest(EXAMPLE)?
+    )));
+    assert!(diff.contains("+devices=PC01 soak_seconds=0\n"));
+    assert!(diff.contains("+acme\n"));
+    assert!(!diff.contains("REDACTED"), "{diff}");
+    Ok(())
+}
+
+
+#[test]
+fn the_sealed_record_of_a_reload_says_the_old_and_the_new_install() -> TestResult {
+    let dir = tempdir()?;
+    let path = write_in(dir.path(), EXAMPLE)?;
+    let (engine, recorded) = engine_with_audit(&path);
+    let edited = with("package: nginx\n    version: 1.26.3-3+deb13u1", "package: apache2\n    version: 2.4.65-2")?.replace("pilot-2", "pilot-3");
+    fs::write(&path, &edited)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    let key = file_key(&digest_of(edited.as_bytes()));
+    let old_key = file_key(&digest_of(EXAMPLE.as_bytes()));
+    let expected = format!(
+        "--- a/{key}\n+++ b/{key}\n@@ -0,0 +1 @@\n+loaded\n\
+         --- a/deployments.nginx-security\n+++ b/deployments.nginx-security\n@@ -1,4 +1,4 @@\n\
+         -{NEW_ENTRY}{} manager=apt package=nginx version=1.26.3-3+deb13u1 service=nginx.service settle_seconds=30 stop_after_failures=1\n\
+         +{NEW_ENTRY}{} manager=apt package=apache2 version=2.4.65-2 service=nginx.service settle_seconds=30 stop_after_failures=1\n \
+         waves:\n-devices=pilot-1,pilot-2 soak_seconds=3600\n+devices=pilot-1,pilot-3 soak_seconds=3600\n \
+         devices=srv-1,srv-2,srv-3 soak_seconds=0\n\
+         --- a/{old_key}\n+++ b/{old_key}\n@@ -1 +0,0 @@\n-loaded\n",
+        first_entry_digest(EXAMPLE)?,
+        first_entry_digest(&edited)?
+    );
+    assert_eq!(last_parameter(&recorded, "diff")?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_of_300_devices_is_visible_and_hides_neither_a_digest_nor_the_install() -> TestResult {
+    let dir = tempdir()?;
+    let first = wide_file("nginx", "1.2.3");
+    let path = write_in(dir.path(), &first)?;
+    let (engine, recorded) = engine_with_audit(&path);
+    let shown = |text: &str, install: &str| -> TestResult {
+        let diff = last_parameter(&recorded, "diff")?;
+        assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(text.as_bytes())))));
+        assert!(diff.contains(&format!("+{NEW_ENTRY}{} manager=apt {install} service=- ", first_entry_digest(text)?)));
+        assert!(diff.contains("devices=workstation-of-the-first-floor-0,"));
+        assert!(diff.contains(CUT));
+        assert!(diff.ends_with(" characters omitted]"));
+        assert!(!diff.contains("REDACTED"));
+        Ok(())
+    };
+    shown(&first, "package=nginx version=1.2.3")?;
+    let second = wide_file("backdoor", "6.6.6")
+        .replace("first-floor-0\n", "first-floor-0\n          - added\n")
+        .replace(&format!("          - workstation-of-the-first-floor-{}\n", WIDE_WAVE - 1), "");
+    fs::write(&path, &second)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    shown(&second, "package=backdoor version=6.6.6")?;
+    Ok(())
+}
+
+
+#[test]
+fn a_wide_new_deployment_never_cuts_the_file_digest() -> TestResult {
+    let dir = tempdir()?;
+    let path = write_in(dir.path(), EXAMPLE)?;
+    let (engine, recorded) = engine_with_audit(&path);
+    let wide = [wave_of("workstation-of-the-first-floor-", WIDE_WAVE)];
+    let grown = format!("{EXAMPLE}{}", deployment_of("a", &wide));
+    fs::write(&path, &grown)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    let diff = last_parameter(&recorded, "diff")?;
+    assert!(diff.contains(CUT));
+    assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(grown.as_bytes())))));
+    Ok(())
+}
+
+
+#[test]
+fn a_name_read_as_a_secret_loses_its_own_line_and_nothing_else() -> TestResult {
+    let dir = tempdir()?;
+    let text = with("package: nginx", "package: token")?
+        .replace("name: nginx-security", "name: basic")
+        .replace("srv-3", "ws-digest");
+    let (_, recorded) = engine_with_audit(&write_in(dir.path(), &text)?);
+    let diff = last_parameter(&recorded, "diff")?;
+    assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(text.as_bytes())))));
+    assert!(diff.contains(&format!(
+        "+{NEW_ENTRY}{} manager=apt package=token [REDACTED]\n+waves:\n\
+         +devices=pilot-1,pilot-2 soak_seconds=3600\n+devices=srv-1,srv-2,ws-digest [REDACTED]\n--- a/tenant\n",
+        first_entry_digest(&text)?
+    )));
+    assert!(diff.contains(" package=7zip.7zip version=24.09 "));
+    Ok(())
+}
+
+
+#[test]
+fn a_name_read_as_a_private_key_never_erases_the_file_digest() -> TestResult {
+    let dir = tempdir()?;
+    let text = with("name: 7zip", "name: a-----begin")?;
+    let (_, recorded) = engine_with_audit(&write_in(dir.path(), &text)?);
+    let diff = last_parameter(&recorded, "diff")?;
+    assert!(diff.starts_with(&format!("--- a/{}\n", file_key(&digest_of(text.as_bytes())))));
+    assert!(diff.ends_with("--- a/deployments.a[REDACTED]"));
     Ok(())
 }

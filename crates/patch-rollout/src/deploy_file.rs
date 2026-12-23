@@ -26,6 +26,17 @@ use std::collections::BTreeSet;
 pub const DEPLOYMENTS_KEY: &str = "deployments";
 
 
+/// It sorts before `deployments.`, so no cut of the audited diff reaches it.
+pub const FILE_KEY_PREFIX: &str = "bytes_sha256.";
+
+
+pub const FILE_KEY_VALUE: &str = "loaded\n";
+
+
+/// Never empty and never changed: the audited diff puts the old and the new values of a deployment before its waves.
+pub const WAVES_LINE: &str = "waves:\n";
+
+
 pub const RULES: Rules<'static> = Rules {
     list_key: DEPLOYMENTS_KEY,
     invalid_text: INVALID_DOCUMENT,
@@ -252,16 +263,17 @@ pub fn parse_deployments(bytes: &[u8]) -> Result<DeploymentFile, ConfigError> {
 }
 
 
+/// One wave as one line; its last word is a number, so a device name read as a secret by the redaction never erases the next line.
 pub fn wave_text(wave: &Wave) -> String {
-    format!("{}/{}", wave.devices.join(","), wave.soak_seconds)
+    format!("devices={} soak_seconds={}\n", wave.devices.join(","), wave.soak_seconds)
 }
 
 
-/// One deployment as the audited diff shows it.
+/// One deployment as the audited diff shows it: what is installed, then a line that never changes, so the diff gives it before any wave.
 pub fn deployment_text(entry: &Deployment) -> String {
-    let waves: Vec<String> = entry.waves.iter().map(wave_text).collect();
+    let waves: String = entry.waves.iter().map(wave_text).collect();
     format!(
-        "digest={} manager={} package={} version={} service={} settle_seconds={} stop_after_failures={} waves={}",
+        "entry_sha256={} manager={} package={} version={} service={} settle_seconds={} stop_after_failures={}\n{WAVES_LINE}{waves}",
         entry.entry_digest,
         manager_word(entry.manager),
         entry.package,
@@ -269,19 +281,24 @@ pub fn deployment_text(entry: &Deployment) -> String {
         entry.service.as_deref().unwrap_or(NO_SERVICE),
         entry.settle_seconds,
         entry.stop_after_failures,
-        waves.join(";")
     )
 }
 
 
-/// The tenant, the file digest (so every changed byte is an audited reload) and one key per deployment; nothing when no file is loaded.
+/// The key that carries the file digest: new for every changed byte, and a diff gives new keys first, in order.
+pub fn file_key(file_digest: &str) -> String {
+    format!("{FILE_KEY_PREFIX}{file_digest}")
+}
+
+
+/// The file digest (so every changed byte is an audited reload), one key per deployment and the tenant; nothing when no file is loaded.
 pub fn deployments_state(loaded: &LoadedDeployments) -> ConfigState {
     loaded
         .iter()
         .flat_map(|file| {
             [
                 ("tenant".to_owned(), file.tenant.clone()),
-                ("file_digest".to_owned(), file.file_digest.clone()),
+                (file_key(&file.file_digest), FILE_KEY_VALUE.to_owned()),
             ]
             .into_iter()
             .chain(

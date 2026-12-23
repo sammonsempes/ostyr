@@ -75,18 +75,19 @@ fn the_example_file_loads_with_every_value() -> TestResult {
     let state = deployments_state(&Some(file.clone()));
     assert_eq!(state.len(), EXAMPLE_KEYS);
     assert_eq!(state.get("tenant").map(String::as_str), Some("acme"));
-    assert_eq!(state.get("file_digest"), Some(&file.file_digest));
+    assert_eq!(state.keys().next(), Some(&format!("bytes_sha256.{}", file.file_digest)));
     assert_eq!(
         state.get("deployments.nginx-security").cloned(),
         Some(format!(
-            "digest={FIRST_DIGEST} manager=apt package=nginx version=1.26.3-3+deb13u1 service=nginx.service settle_seconds=30 \
-             stop_after_failures=1 waves=pilot-1,pilot-2/3600;srv-1,srv-2,srv-3/0"
+            "entry_sha256={FIRST_DIGEST} manager=apt package=nginx version=1.26.3-3+deb13u1 service=nginx.service settle_seconds=30 \
+             stop_after_failures=1\nwaves:\ndevices=pilot-1,pilot-2 soak_seconds=3600\ndevices=srv-1,srv-2,srv-3 soak_seconds=0\n"
         ))
     );
     assert_eq!(
         state.get("deployments.7zip").cloned(),
         Some(format!(
-            "digest={SECOND_DIGEST} manager=winget package=7zip.7zip version=24.09 service=- settle_seconds=0 stop_after_failures=0 waves=PC01/0"
+            "entry_sha256={SECOND_DIGEST} manager=winget package=7zip.7zip version=24.09 service=- settle_seconds=0 stop_after_failures=0\n\
+             waves:\ndevices=PC01 soak_seconds=0\n"
         ))
     );
     assert!(deployments_state(&None).is_empty());
@@ -150,7 +151,9 @@ fn a_change_of_layout_changes_the_file_digest_and_no_entry_digest() -> TestResul
 fn a_changed_byte_changes_the_reload_state() -> TestResult {
     let file = parse_deployments(EXAMPLE.as_bytes())?;
     let spaced = parse_deployments(format!("{EXAMPLE}\n").as_bytes())?;
-    assert_ne!(state_value(&file, "file_digest"), state_value(&spaced, "file_digest"));
+    let key = format!("bytes_sha256.{}", file.file_digest);
+    assert!(state_value(&file, &key).is_some());
+    assert_eq!(state_value(&spaced, &key), None);
     Ok(())
 }
 
@@ -399,6 +402,16 @@ fn every_yaml_feature_that_hides_text_is_refused() -> TestResult {
 
 
 #[test]
+fn a_refused_feature_is_named_by_its_entry_and_no_line() -> TestResult {
+    assert_eq!(
+        refusal(&with("package: 7zip.7zip", "package: !!str 7zip.7zip")?)?,
+        "watched file `deployments` refused: deployments[1]: tags are not allowed"
+    );
+    Ok(())
+}
+
+
+#[test]
 fn an_alias_bomb_is_refused_at_its_first_anchor() -> TestResult {
     let bomb = "a: &a\n  - x\nb: &b\n  - *a\n  - *a\nc: &c\n  - *b\n  - *b\n";
     assert!(refusal(bomb)?.ends_with("anchors, aliases and merge keys are not allowed"));
@@ -425,6 +438,7 @@ fn an_unknown_repeated_or_missing_key_refuses_the_file() -> TestResult {
         ("        soak_seconds: 3600\n", "        groups: 3600\n", "not a valid deployment file"),
         ("    package: nginx\n", "", "not a valid deployment file"),
         ("    manager: apt\n", "", "not a valid deployment file"),
+        ("    version: 1.26.3-3+deb13u1\n", "", "not a valid deployment file"),
         ("manager: apt", "manager: APT", "not a valid deployment file"),
         ("manager: apt", "manager: dnf", "not a valid deployment file"),
         ("tenant: acme\n", "tenant: acme\n---\ntenant: acme\n", "not a valid deployment file"),

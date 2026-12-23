@@ -23,6 +23,9 @@ pub const INVALID_DOCUMENT: &str = "the document is not a valid deployment file"
 pub const DUPLICATE_KEY: &str = "duplicate_key";
 
 
+pub const NOT_DECIMAL: &str = "not_a_plain_decimal_number";
+
+
 pub const TOO_DEEP: &str = "too_deep";
 
 
