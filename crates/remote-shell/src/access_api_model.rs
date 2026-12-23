@@ -1,6 +1,6 @@
 use crate::open::AccessKind;
 use crate::request_model::RequestKind;
-use crate::types::{AppendFn, ApproveFn, CommandPendingFn, CreateFn, PendingFn, ReadFn};
+use crate::types::{AppendFn, ApproveFn, CommandPendingFn, CreateDeploymentFn, CreateFn, PendingFn, ReadFn};
 use axum::http::StatusCode;
 use core_api::model::ApiIdentity;
 use core_api::types::SharedState;
@@ -13,6 +13,7 @@ use utoipa::ToSchema;
 #[derive(Clone)]
 pub struct AccessBackend {
     pub create: CreateFn,
+    pub create_deployment: CreateDeploymentFn,
     pub approve: ApproveFn,
     pub pending: PendingFn,
     pub command_pending: CommandPendingFn,
@@ -39,6 +40,15 @@ pub struct NewAccess {
     pub kind: RequestKind,
     pub asset: String,
     pub ticket: String,
+}
+
+
+/// An owned deployment request to register: the requester is `Authenticated.user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDeployment {
+    pub requester: String,
+    pub deployment: String,
+    pub digest: String,
 }
 
 
@@ -75,6 +85,15 @@ pub struct CreateBody {
 }
 
 
+/// `POST /access-requests/deployment` body: the deployment name and its entry digest only, an unknown key is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentBody {
+    pub deployment: String,
+    pub digest: String,
+}
+
+
 /// `POST .../approve` body: empty or `{}`, any key is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +105,13 @@ pub struct CreatedView {
     pub request_id: String,
     pub created_at: String,
     pub expires_at: String,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DeploymentCreatedView {
+    pub request_id: String,
+    pub created_at: String,
 }
 
 

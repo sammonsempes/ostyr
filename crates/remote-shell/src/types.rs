@@ -1,4 +1,4 @@
-use crate::access_api_model::{ApproveInput, NewAccess, PendingInput};
+use crate::access_api_model::{ApproveInput, NewAccess, NewDeployment, PendingInput};
 use crate::agent_map::AgentMap;
 use crate::approval_model::ApproverStanding;
 use crate::command_request_model::CommandPendingPage;
@@ -113,6 +113,9 @@ pub type ReadFn = Arc<dyn Fn(TenantScope, String) -> ReadFuture + Send + Sync>;
 
 
 pub type CreateFn = Arc<dyn Fn(TenantScope, NewAccess, Seconds) -> CreateFuture + Send + Sync>;
+
+
+pub type CreateDeploymentFn = Arc<dyn Fn(TenantScope, NewDeployment, Seconds) -> CreateFuture + Send + Sync>;
 
 
 pub type ApproveFn = Arc<dyn Fn(TenantScope, ApproveInput, Seconds) -> ApproveFuture + Send + Sync>;

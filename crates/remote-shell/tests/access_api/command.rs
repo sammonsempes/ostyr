@@ -80,7 +80,7 @@ const PAIR: usize = 2;
 const FAILURE_CASES: usize = 3;
 
 
-async fn login_totp(router: &axum::Router, user: &str) -> Result<String, TestError> {
+pub async fn login_totp(router: &axum::Router, user: &str) -> Result<String, TestError> {
     let code = code_for_step(
         &[TOTP_SECRET_FILL; TOTP_SECRET_BYTES],
         unix_seconds(OffsetDateTime::now_utc())? / TOTP_STEP_SECONDS,

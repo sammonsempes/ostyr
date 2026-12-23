@@ -7,9 +7,9 @@ use core_auth::types::{RoleCatalog, RoleSet};
 use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use remote_shell::approval::{
-    access_kind_of, check_approver, decode_approval, evidence_of, purge_approvals, record_approval, request_kind_of, roles_at, state_refusal,
-    LIST_LIMIT, LIST_SQL, MAX_APPROVALS_STORED, PURGE_BATCH, PURGE_HORIZON_SECONDS, PURGE_SIGN_DELAY_SECONDS, PURGE_SQL, RECORD_SQL, STATE_SQL,
-    STORED_CAP_PARAM,
+    access_kind_of, check_approvable, check_approver, decode_approval, evidence_of, purge_approvals, record_approval, request_kind_of, roles_at,
+    state_refusal, LIST_LIMIT, LIST_SQL, MAX_APPROVALS_STORED, PURGE_BATCH, PURGE_HORIZON_SECONDS, PURGE_SIGN_DELAY_SECONDS, PURGE_SQL, RECORD_SQL,
+    STATE_SQL, STORED_CAP_PARAM,
 };
 use remote_shell::approval_model::ApproverStanding;
 use remote_shell::error::{ApprovalError, StoreError};
@@ -855,6 +855,29 @@ async fn evidence_refuses_a_request_of_another_kind_and_the_command_kind() -> Te
     assert_eq!(request_kind_of(AccessKind::Desktop), RequestKind::Desktop);
     assert_eq!(access_kind_of(RequestKind::Shell), Some(AccessKind::Shell));
     assert_eq!(access_kind_of(RequestKind::Desktop), Some(AccessKind::Desktop));
+    assert_eq!(access_kind_of(RequestKind::Deployment), Some(AccessKind::Deployment));
+    assert_eq!(request_kind_of(AccessKind::Deployment), RequestKind::Deployment);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_deployment_request_is_never_approvable_by_anyone() -> TestResult {
+    let own_kind = seeded(ACME, ID_A, RequestKind::Deployment, RequestState::Pending, NOW - AGE);
+    assert!(matches!(
+        record_in(&own_kind, ACME, ID_A, AccessKind::Deployment, BOB, NOW).await,
+        Err(ApprovalError::NotAvailable)
+    ));
+    assert!(own_kind.borrow().statements.is_empty());
+    for kind in [AccessKind::Shell, AccessKind::Desktop, AccessKind::Command] {
+        let db = seeded(ACME, ID_A, RequestKind::Deployment, RequestState::Pending, NOW - AGE);
+        assert!(matches!(
+            record_in(&db, ACME, ID_A, kind, BOB, NOW).await,
+            Err(ApprovalError::NotAvailable)
+        ));
+        assert!(db.borrow().approvals.is_empty());
+        assert!(check_approvable(kind).is_ok());
+    }
     Ok(())
 }
 

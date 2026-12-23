@@ -19,6 +19,8 @@ pub mod claim_responder;
 pub mod cli;
 pub mod command_request;
 pub mod command_request_model;
+pub mod deployment_request;
+pub mod deployment_request_model;
 pub mod error;
 pub mod frames;
 pub mod frames_model;
