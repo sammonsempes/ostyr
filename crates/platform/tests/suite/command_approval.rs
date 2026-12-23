@@ -3,7 +3,7 @@ use crate::commands_sensitive::{admin_post, policies, policy_body, sensitive_lin
 use crate::commands_site::{capture, logged};
 use crate::fixture::{APPROVER, COMMANDER, READER};
 use crate::types::{TestError, TestResult};
-use agent_command::model::Action;
+use agent_command::model::{Action, PackageManager};
 use cmdb::model::Criticality;
 use command_issue::issue::{action_of, IssueAction};
 use command_issue::limits::Limits;
@@ -236,7 +236,7 @@ async fn update_with(site: &Site, id: Option<&str>) -> Result<(u16, String), Tes
 
 
 #[test]
-fn only_update_and_change_policy_can_need_an_approval() -> TestResult {
+fn only_update_change_policy_and_deploy_package_can_need_an_approval() -> TestResult {
     let desktop = IssueAction::OpenDesktop {
         session_id: "s".to_owned(),
         requester: "r".to_owned(),
@@ -252,6 +252,14 @@ fn only_update_and_change_policy_can_need_an_approval() -> TestResult {
         idle_seconds: 1,
     };
     assert!(!requires_approval(&shell));
+    let deploy = IssueAction::DeployPackage {
+        manager: PackageManager::Apt,
+        package: "nginx".to_owned(),
+        version: "1.0".to_owned(),
+        service: None,
+        settle_seconds: 0,
+    };
+    assert!(requires_approval(&deploy));
     assert_eq!(
         [
             requires_approval(&IssueAction::Ping),

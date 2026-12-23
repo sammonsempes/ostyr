@@ -448,6 +448,7 @@ pub fn key_id_setting(role: Role) -> &'static str {
         Role::Policy => SETTING_POLICY_KEY_ID,
         Role::Desktop => "commands.desktop_key_id",
         Role::Shell => "commands.shell_key_id",
+        Role::Deploy => "commands.deploy_key_id",
     }
 }
 
@@ -587,6 +588,7 @@ pub fn action_text(action: &IssueAction) -> &'static str {
         IssueAction::ChangePolicy { .. } => "change_policy",
         IssueAction::OpenDesktop { .. } => "open_desktop",
         IssueAction::OpenShell { .. } => "open_shell",
+        IssueAction::DeployPackage { .. } => "deploy_package",
     }
 }
 
@@ -886,6 +888,7 @@ pub async fn run_issue(
         policy: policy.as_ref(),
         desktop: None,
         shell: None,
+        deploy: None,
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,

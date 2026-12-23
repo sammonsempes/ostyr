@@ -240,6 +240,7 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
         policy: None,
         desktop: None,
         shell: Some(&shell),
+        deploy: None,
         limits: commands.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,
