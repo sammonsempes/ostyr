@@ -86,9 +86,11 @@ readonly MAX_DNS_BYTES=253
 readonly MAX_OCTET=255
 readonly MAX_PORT=65535
 readonly START_WAIT_SECONDS=3
+readonly START_ATTEMPTS=10
 readonly RESTART_WAIT_ATTEMPTS=20
 readonly RESTART_POLL_SECONDS=1
 readonly OLD_BINARY_LINE="ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop"
+readonly NOT_STARTED_LINE="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
 readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml, plus an optional command-keys.yaml'
 readonly BUNDLE_REQUIRED='agent.crt agent.key platform-ca.pem enrol.yaml'
 readonly KEYS_NAME=command-keys.yaml
@@ -105,6 +107,8 @@ readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
 readonly MARKER_RE='^[0-9a-f]{64}$'
 HAS_KEYS=0
+READ_PUBLIC_KEYS=()
+READ_NOT_BEFORE=()
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
 readonly EXPECTED_SUMS='usr/lib/ostyr/ebpf/LICENSE-exec.o
 usr/lib/ostyr/ebpf/exec.o
@@ -227,31 +231,45 @@ number_is_below() {
     [ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ $1 < $2 ]]; }
 }
 
+check_keys_bytes() {
+    local file="$1" label="$2"
+    [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$label is larger than $MAX_KEYS_BYTES bytes"
+    [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$label holds a byte outside the allowed set"
+}
+
+read_keys() {
+    local file="$1" label="$2" count="$3"
+    local j base not_before not_after
+    local -a lines
+    READ_PUBLIC_KEYS=()
+    READ_NOT_BEFORE=()
+    mapfile -t lines <"$file"
+    [ "${lines[0]}" = 'keys:' ] || fail "$label line 1 is not 'keys:'"
+    for ((j = 0; j < count; j++)); do
+        base=$((1 + j * KEY_LINES))
+        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$label line $((base + 1)) is not the id ${KEY_IDS[j]}"
+        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$label line $((base + 2)) is not the class ${KEY_CLASSES[j]}"
+        [[ ${lines[base + 2]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$label line $((base + 3)) is not a 64 hex digit public_key"
+        READ_PUBLIC_KEYS[j]="${lines[base + 2]}"
+        [[ ${lines[base + 3]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$label line $((base + 4)) is not a not_before"
+        not_before="${BASH_REMATCH[1]}"
+        READ_NOT_BEFORE[j]="$not_before"
+        [[ ${lines[base + 4]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$label line $((base + 5)) is not a not_after"
+        not_after="${BASH_REMATCH[1]}"
+        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$label line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}"
+        number_is_below "$not_before" "$not_after" || fail "$label not_before is not before not_after for ${KEY_IDS[j]}"
+    done
+}
+
 check_bundle_keys() {
     local file="$1"
-    local j base lines_in_file
-    local -a lines public_keys=()
-    [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes"
-    [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$KEYS_NAME holds a byte outside the allowed set"
+    local lines_in_file
+    check_keys_bytes "$file" "$KEYS_NAME"
     lines_in_file="$(wc -l <"$file")"
     [ "$lines_in_file" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh on the compose host and reissue the bundle"
     [ "$lines_in_file" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
-    mapfile -t lines <"$file"
-    [ "${lines[0]}" = 'keys:' ] || fail "$KEYS_NAME line 1 is not 'keys:'"
-    for ((j = 0; j < KEY_COUNT; j++)); do
-        base=$((1 + j * KEY_LINES))
-        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$KEYS_NAME line $((base + 1)) is not the id ${KEY_IDS[j]}"
-        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$KEYS_NAME line $((base + 2)) is not the class ${KEY_CLASSES[j]}"
-        [[ ${lines[base + 2]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$KEYS_NAME line $((base + 3)) is not a 64 hex digit public_key"
-        public_keys[j]="${lines[base + 2]}"
-        [[ ${lines[base + 3]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 4)) is not a not_before"
-        KEYS_NOT_BEFORE="${BASH_REMATCH[1]}"
-        [[ ${lines[base + 4]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 5)) is not a not_after"
-        KEYS_NOT_AFTER="${BASH_REMATCH[1]}"
-        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$KEYS_NAME line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}"
-        number_is_below "$KEYS_NOT_BEFORE" "$KEYS_NOT_AFTER" || fail "$KEYS_NAME not_before is not before not_after for ${KEY_IDS[j]}"
-    done
-    [ "${public_keys[0]}" != "${public_keys[1]}" ] && [ "${public_keys[0]}" != "${public_keys[2]}" ] && [ "${public_keys[1]}" != "${public_keys[2]}" ] ||
+    read_keys "$file" "$KEYS_NAME" "$KEY_COUNT"
+    [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[1]}" ] && [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[2]}" ] && [ "${READ_PUBLIC_KEYS[1]}" != "${READ_PUBLIC_KEYS[2]}" ] ||
         fail "$KEYS_NAME names one public key twice"
 }
 
@@ -628,6 +646,29 @@ agent_is_replaced() {
         [ "$(readlink "$PROC_DIR/$pid/exe" || true)" = "$BINARY" ]
 }
 
+agent_reading() {
+    "$SYSTEMCTL" show -p ActiveState -p MainPID -p NRestarts "$UNIT_NAME" || true
+}
+
+reading_is_active() {
+    local reading=$'\n'"$1"$'\n'
+    [[ $reading == *$'\nActiveState=active\n'* ]] && [[ $reading =~ $'\nMainPID='[1-9][0-9]*$'\n' ]] && [[ $reading =~ $'\nNRestarts='[0-9]+$'\n' ]]
+}
+
+start_agent() {
+    local current previous attempt
+    local stable=0
+    "$SYSTEMCTL" start "$UNIT_NAME" || fail "$NOT_STARTED_LINE"
+    current="$(agent_reading)"
+    for ((attempt = 0; attempt < START_ATTEMPTS && stable == 0; attempt++)); do
+        sleep "$START_WAIT_SECONDS"
+        previous="$current"
+        current="$(agent_reading)"
+        if [ "$current" = "$previous" ] && reading_is_active "$current"; then stable=1; fi
+    done
+    [ "$stable" -eq 1 ] || fail "$NOT_STARTED_LINE"
+}
+
 restart_running_agent() {
     local restart drop_ins old_pid old_restarts
     local attempt=0 replaced=0
@@ -662,12 +703,43 @@ place_file() {
     fi
 }
 
+keys_are_empty() {
+    cmp -s "$1" <(printf 'keys: []\n')
+}
+
 keys_may_be_replaced() {
     local keys="$1" marker="$2"
-    local installed_digest
-    installed_digest="$(sha256sum <"$keys" | cut -d' ' -f1)"
-    [ "$installed_digest" = "$(printf 'keys: []\n' | sha256sum | cut -d' ' -f1)" ] ||
-        { [ -e "$marker" ] && [ "$installed_digest" = "$(head -n 1 "$marker")" ]; }
+    keys_are_empty "$keys" || { [ -e "$marker" ] && [ "$(sha256sum <"$keys" | cut -d' ' -f1)" = "$(head -n 1 "$marker")" ]; }
+}
+
+issued_date() {
+    date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'second %s' "$1"
+}
+
+refuse_older_keys() {
+    local keys="$DEST$CONFIG_DIR/$KEYS_NAME" marker="$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
+    local label lines_in_file count j
+    local -a installed_keys installed_not_before
+    if [ "$HAS_KEYS" -eq 1 ] && [ -e "$keys" ] && ! keys_are_empty "$keys" && keys_may_be_replaced "$keys" "$marker"; then
+        label="the installed $(quoted "$keys")"
+        check_keys_bytes "$keys" "$label"
+        lines_in_file="$(wc -l <"$keys")"
+        [ "$(tail -c 1 "$keys" | wc -l)" -eq 1 ] || lines_in_file=0
+        case "$lines_in_file" in
+            "$LEGACY_KEYS_LINE_COUNT") count=1 ;;
+            "$KEYS_LINE_COUNT") count="$KEY_COUNT" ;;
+            *) fail "$label is not $LEGACY_KEYS_LINE_COUNT or $KEYS_LINE_COUNT LF-terminated lines" ;;
+        esac
+        read_keys "$keys" "$label" "$count"
+        installed_keys=("${READ_PUBLIC_KEYS[@]}")
+        installed_not_before=("${READ_NOT_BEFORE[@]}")
+        read_keys "$BUNDLE_COPY/$KEYS_NAME" "$KEYS_NAME" "$KEY_COUNT"
+        for ((j = 0; j < count; j++)); do
+            { [ "${READ_PUBLIC_KEYS[j]}" = "${installed_keys[j]}" ] && [ "${READ_NOT_BEFORE[j]}" = "${installed_not_before[j]}" ]; } ||
+                number_is_below "${installed_not_before[j]}" "${READ_NOT_BEFORE[j]}" ||
+                fail "$KEYS_NAME: the bundle's key ${KEY_IDS[j]} (issued $(issued_date "${READ_NOT_BEFORE[j]}")) is not newer than the installed one (issued $(issued_date "${installed_not_before[j]}")): issue a new bundle"
+        done
+    fi
 }
 
 place_keys() {
@@ -679,6 +751,8 @@ place_keys() {
         if [ "$HAS_KEYS" -eq 1 ]; then place_file "$BUNDLE_COPY/render/$KEYS_MARKER_NAME" "$marker" 644; fi
     elif ! cmp -s "$BUNDLE_COPY/render/$KEYS_NAME" "$keys"; then
         echo "agent-linux-install: warning: $(quoted "$keys") holds keys this bundle did not issue, it was kept" >&2
+    elif [ "$HAS_KEYS" -eq 1 ]; then
+        place_file "$BUNDLE_COPY/render/$KEYS_MARKER_NAME" "$marker" 644
     fi
 }
 
@@ -1016,6 +1090,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     check_enrol "$BUNDLE_COPY"
     check_credentials "$BUNDLE_COPY" "$ENROL_TENANT" "$ENROL_AGENT_ID"
     check_destinations
+    refuse_older_keys
     mkdir "$BUNDLE_COPY/render"
     if [ "$RD_ENABLED" -eq 1 ]; then
         RD_RENDER="$BUNDLE_COPY/render/rd"
@@ -1074,9 +1149,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     if service_managed; then
         "$SYSTEMCTL" daemon-reload
         "$SYSTEMCTL" enable "$UNIT_NAME"
-        "$SYSTEMCTL" start "$UNIT_NAME"
-        sleep "$START_WAIT_SECONDS"
-        "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" || fail "ostyr-agent-linux did not start, see journalctl -u ostyr-agent-linux"
+        start_agent
         if [ "$RUNNING_OLD" -eq 1 ] && [ "$RESTART_RUNNING" -eq 1 ]; then
             restart_running_agent
         elif [ "$RUNNING_OLD" -eq 1 ]; then
