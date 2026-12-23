@@ -118,9 +118,11 @@ settings:
 $2
 EOT
 }
+mkdir -m 700 "$WORK/recordings"
 SHELL_SETTINGS="  commands.shell_seed_file: $WORK/shell.seed
   commands.shell_key_id: shell-1
   remote_shell.agents_file: $WORK/shell-agents.yaml
+  remote_shell.recordings_dir: $WORK/recordings
   remote_shell.policy_file: $WORK/policy.yaml"
 refusal() {
     module "$2" "$3"
@@ -135,6 +137,7 @@ refusal seed-without-key-id "remote_shell, commands" "  commands.shell_seed_file
 refusal key-id-without-seed "remote_shell, commands" "  commands.shell_key_id: shell-1" "commands.shell_seed_file"
 refusal no-agents-file "remote_shell, commands" "$(grep -v agents_file <<<"$SHELL_SETTINGS")" "remote_shell.agents_file"
 refusal no-policy-file "remote_shell, commands" "$(grep -v policy_file <<<"$SHELL_SETTINGS")" "remote_shell.policy_file"
+refusal no-recordings-dir "remote_shell, commands" "$(grep -v recordings_dir <<<"$SHELL_SETTINGS")" "remote_shell.recordings_dir"
 refusal routine-seed-in-the-shell-slot "remote_shell, commands" "$(sed "s#$WORK/shell.seed#$WORK/routine.seed#; s#shell-1#routine-1#" <<<"$SHELL_SETTINGS")" "commands.shell_seed_file"
 refusal other-seed-for-the-shell-key "remote_shell, commands" "$(sed "s#$WORK/shell.seed#$WORK/other.seed#" <<<"$SHELL_SETTINGS")" "commands.shell_seed_file"
 echo "--- start without the pair: remote_shell and commands start and the open route is not routed"

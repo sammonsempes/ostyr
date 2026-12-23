@@ -141,6 +141,18 @@ pub type ConfirmFn = for<'a> fn(
 ) -> Pin<Box<dyn Future<Output = Result<async_nats::Subscriber, crate::terminal_bridge::BridgeError>> + Send + 'a>>;
 
 
+/// Makes the recording file and its writer: production passes `open_recording`, a test a recorder it holds.
+#[cfg(unix)]
+pub type OpenRecordingFn = Arc<
+    dyn Fn(
+            &remote_shell::recording_files_model::RecordingDir,
+            remote_shell::recording_files_model::ReservedRecording,
+        ) -> Result<remote_shell::bridge_model::RecordingEnd, remote_shell::recording_files_model::StartFault>
+        + Send
+        + Sync,
+>;
+
+
 /// One try of a register row close.
 #[cfg(unix)]
 pub type RowFuture<'run> = Pin<Box<dyn Future<Output = Result<(), crate::terminal_bridge::BridgeError>> + Send + 'run>>;

@@ -7,11 +7,13 @@ use crate::commands::{
     action_parameters, audit_record, counter_for, issued_parameters, publisher_of, Caller, CommandsRuntime, RolePair, ACTION_ISSUE,
 };
 use crate::error::PlatformError;
-use crate::merge::{SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_SEED_FILE};
+use crate::merge::{
+    SETTING_SHELL_AGENTS_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_RECORDINGS_DIR, SETTING_SHELL_SEED_FILE,
+};
 use crate::model::Module;
 use crate::remote_desktop::{audit_failure, AUDIT_CLOSED, NO_SUBJECT};
 use crate::shell_claim::{open_claim_setup, shell_claim_files_of, ShellClaimFiles, ShellClaimSetup};
-use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge};
+use crate::terminal_bridge::{bridge_request_of, confirm_subscription, open_bridge, settle_bridge, OrderFate};
 use crate::terminal_caps::{new_table, CapLimits, CapTable};
 use crate::traces::context_of;
 use crate::types::ConfirmFn;
@@ -28,7 +30,7 @@ use command_issue::order::{issue_order, OrderIssuer, PublishRefusal, MAX_ORDER_B
 use core_api::types::{AccessTable, SharedListener, SharedState};
 use core_audit::model::Outcome;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
-use core_config::types::SettingsMap;
+use core_config::types::{ConfigState, SettingsMap};
 use core_pg::settings::PgSettings;
 use remote_shell::agent_map::{open_agent_engine, AgentMap};
 use remote_shell::attach_ticket::production_table;
@@ -37,7 +39,10 @@ use remote_shell::backend::pg_store_fn;
 use remote_shell::error::IssueFailure;
 use remote_shell::open_api::{append_open, open_access, open_document, open_router};
 use remote_shell::open_api_model::{Issuer, OpenBackend};
-use remote_shell::policy::ValidatedPolicy;
+use remote_shell::policy::{policy_of, ValidatedPolicy};
+use remote_shell::recorder_model::{RecorderSlots, MAX_RECORDER_THREADS};
+use remote_shell::recording_files::open_recording_dir;
+use remote_shell::recording_files_model::RecordingDir;
 use remote_shell::sign_model::{OrderRequest, Ordered};
 use std::error::Error;
 use std::io;
@@ -47,16 +52,17 @@ use tokio::sync::Semaphore;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 
 
-/// The two operator files of the route; the shell pair itself is read by the commands runtime.
+/// The operator files of the route and the recordings directory; the shell pair itself is read by the commands runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellOpenFiles {
     pub agents: PathBuf,
     pub policy: PathBuf,
     pub claims: ShellClaimFiles,
+    pub recordings: PathBuf,
 }
 
 
-/// The live engines of the route and the commands runtime that publishes; `shell` is the engine of the shell slot only.
+/// The live engines of the route and the commands runtime that publishes; `shell` is the engine of the shell slot only. `recordings` and `slots` are made once for the process.
 #[derive(Clone)]
 pub struct ShellOpenRuntime {
     pub agents: Arc<ReloadEngine<AgentMap>>,
@@ -68,6 +74,8 @@ pub struct ShellOpenRuntime {
     pub tickets: Arc<TicketTable>,
     pub terminal: Arc<CapTable>,
     pub confirm: ConfirmFn,
+    pub recordings: Arc<RecordingDir>,
+    pub slots: RecorderSlots,
 }
 
 
@@ -94,12 +102,31 @@ pub fn shell_open_files_of(settings: &SettingsMap, modules: &[Module]) -> Result
             agents: PathBuf::from(value_of(SETTING_SHELL_AGENTS_FILE)?),
             policy: PathBuf::from(value_of(SETTING_SHELL_POLICY_FILE)?),
             claims: shell_claim_files_of(settings)?,
+            recordings: PathBuf::from(value_of(SETTING_SHELL_RECORDINGS_DIR)?),
         })),
     }
 }
 
 
-/// Opens the two live engines (a bad first file refuses the start) and takes the shell slot of the commands runtime.
+/// Every field of the policy: the engine keeps the old policy when its state shows no change, so a field left out would never reload.
+pub fn shell_policy_state(policy: &ValidatedPolicy) -> ConfigState {
+    let fields = policy_of(policy);
+    policy_state(policy)
+        .into_iter()
+        .chain(
+            [
+                ("policy.idle_timeout_seconds", fields.idle_timeout_seconds),
+                ("policy.max_duration_seconds", fields.max_duration_seconds),
+                ("policy.mfa_max_age_seconds", fields.mfa_max_age_seconds),
+                ("policy.approval_max_age_seconds", fields.approval_max_age_seconds),
+            ]
+            .map(|(key, seconds)| (key.to_owned(), seconds.to_string())),
+        )
+        .collect()
+}
+
+
+/// Opens the two live engines and the recordings directory (a bad one refuses the start) and takes the shell slot of the commands runtime.
 pub fn open_shell_open(
     files: &ShellOpenFiles,
     commands: &CommandsRuntime,
@@ -118,11 +145,15 @@ pub fn open_shell_open(
     )?;
     let policy = open_engine(
         policy_loader(files.policy.clone()),
-        policy_state,
+        shell_policy_state,
         Vec::new(),
         module_audit(listener.clone()),
         context_of(tenant, module, &files.policy),
     )?;
+    let recordings = open_recording_dir(&files.recordings).map_err(|source| PlatformError::ShellRecordings {
+        key: SETTING_SHELL_RECORDINGS_DIR,
+        source,
+    })?;
     let claims = open_claim_setup(&files.claims, tenant, module, listener)?;
     Ok(ShellOpenRuntime {
         agents: Arc::new(agents),
@@ -134,6 +165,11 @@ pub fn open_shell_open(
         tickets: Arc::new(production_table()),
         terminal: new_table(CapLimits::default()),
         confirm: confirm_subscription,
+        recordings: Arc::new(recordings),
+        slots: RecorderSlots {
+            held: Arc::new(Mutex::new(0)),
+            cap: MAX_RECORDER_THREADS,
+        },
     })
 }
 
@@ -200,6 +236,16 @@ pub fn failure_of(error: &IssueError) -> IssueFailure {
 }
 
 
+/// Only an unconfirmed order may run with nobody to close its row: the open route closes the row of a refused one.
+pub fn fate_of(issued: &Result<Issued, IssueError>) -> OrderFate {
+    match issued.as_ref().map_err(failure_of) {
+        Ok(_issued) => OrderFate::Published,
+        Err(IssueFailure::Unconfirmed) => OrderFate::Unconfirmed,
+        Err(_refused) => OrderFate::Refused,
+    }
+}
+
+
 /// Signs and publishes one shell order with the given pair snapshot on its own lease; the hook writes the `command.issue` record before the publish.
 pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: OrderRequest, action: IssueAction) -> Result<Issued, IssueError> {
     let held = lease(&path.engine, &path.permits)
@@ -254,7 +300,8 @@ pub async fn issue_with_pair(path: Arc<ShellPath>, pair: Arc<Pair>, order: Order
         action,
     };
     let issued = issue_order(&issuer, &request).await;
-    bridge.into_iter().for_each(|guard| settle_bridge(guard, issued.is_ok()));
+    let fate = fate_of(&issued);
+    bridge.into_iter().for_each(|guard| settle_bridge(guard, fate));
     if let Err(error) = &issued {
         audit_failure(error, slot.lock().unwrap_or_else(PoisonError::into_inner).take());
     }

@@ -35,6 +35,7 @@ pub struct Wire {
     pub sockets: Vec<TcpStream>,
     pub echo: bool,
     pub refusing: bool,
+    pub mute: bool,
 }
 
 
@@ -137,7 +138,9 @@ fn serve(stream: TcpStream, hub: &Hub) -> io::Result<()> {
     if lock(hub).refusing {
         stream.shutdown(Shutdown::Both)?;
     }
-    write_line(&socket, INFO_LINE.as_bytes())?;
+    if !lock(hub).mute {
+        write_line(&socket, INFO_LINE.as_bytes())?;
+    }
     let mut reader = BufReader::new(stream);
     (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, &socket, hub))
 }
@@ -229,6 +232,13 @@ pub fn inject_burst(server: &Server, subject: &str, reply: &str, payload: &[u8],
         write_line(socket, &one.repeat(count))
     })?;
     Ok(targets.len())
+}
+
+
+/// Ends every connection, and leaves every later one without a word: the client waits its whole connect timeout, and reads no command meanwhile.
+pub fn mute_connections(server: &Server) {
+    lock(&server.hub).mute = true;
+    drop_connections(server);
 }
 
 
