@@ -305,3 +305,34 @@ pub const MAX_PER_ROUND_CAP: u64 = 100;
 
 /// Failed attempts per alert and channel before it is given up, at most.
 pub const MAX_ATTEMPTS_CAP: u64 = 10;
+
+
+/// Container lines read per run of the stack watch; every further line counts as refused.
+pub const MAX_CONTAINERS: usize = 128;
+
+
+/// Longest Compose service name, bytes.
+pub const MAX_SERVICE_NAME: usize = 64;
+
+
+/// Hex digits of a full container id.
+pub const CONTAINER_ID_LEN: usize = 64;
+
+
+/// A service that reads `unhealthy` this long is reported: two tries of a service that retries its store every 300 s.
+pub const UNHEALTHY_AFTER_SECONDS: u64 = 600;
+
+
+/// A service that does not serve for this long is reported: above the start period of 1 800 s and its failed checks.
+pub const NOT_SERVING_AFTER_SECONDS: u64 = 2_100;
+
+
+/// Steady service that forgets the past failures.
+pub const SETTLED_AFTER_SECONDS: u64 = 1_800;
+
+
+/// A problem that lasts is reported again after this long.
+pub const REPEAT_AFTER_SECONDS: u64 = 86_400;
+
+
+pub const SECONDS_PER_MINUTE: u64 = 60;

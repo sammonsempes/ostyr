@@ -1,0 +1,142 @@
+use crate::limits::{NOT_SERVING_AFTER_SECONDS, REPEAT_AFTER_SECONDS, SETTLED_AFTER_SECONDS, UNHEALTHY_AFTER_SECONDS};
+use crate::types::StackRecords;
+use serde::{Deserialize, Serialize};
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerState {
+    Created,
+    Running,
+    Paused,
+    Restarting,
+    Removing,
+    Exited,
+    Dead,
+}
+
+
+/// `Absent` is a container without a health check, printed `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Absent,
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPolicy {
+    No,
+    OnFailure,
+    Always,
+    UnlessStopped,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    pub id: String,
+    pub state: ContainerState,
+    pub health: Health,
+    pub exit_code: i64,
+    pub restarts: u64,
+    pub policy: RestartPolicy,
+    pub service: String,
+}
+
+
+/// The lines Docker printed: the containers of the good ones, the count of the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub containers: Vec<Container>,
+    pub refused: usize,
+}
+
+
+/// What one run saw; `docker` is `None` when Docker's state could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackView {
+    pub docker: Option<Parsed>,
+    pub settings_refused: bool,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackSettings {
+    pub expected: Vec<String>,
+    pub ignored: Vec<String>,
+    pub unhealthy_after_seconds: u64,
+    pub not_serving_after_seconds: u64,
+    pub settled_after_seconds: u64,
+    pub repeat_after_seconds: u64,
+}
+
+
+impl Default for StackSettings {
+    fn default() -> Self {
+        Self {
+            expected: Vec::new(),
+            ignored: Vec::new(),
+            unhealthy_after_seconds: UNHEALTHY_AFTER_SECONDS,
+            not_serving_after_seconds: NOT_SERVING_AFTER_SECONDS,
+            settled_after_seconds: SETTLED_AFTER_SECONDS,
+            repeat_after_seconds: REPEAT_AFTER_SECONDS,
+        }
+    }
+}
+
+
+/// What is remembered of one service between two runs; every time is in seconds since boot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRecord {
+    pub container: Option<String>,
+    pub restarts: u64,
+    pub not_serving_since: Option<u64>,
+    pub unhealthy_since: Option<u64>,
+    pub serving_since: Option<u64>,
+    pub reported_at: Option<u64>,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Unhealthy,
+    NotSteady,
+    NoContainer,
+    DockerUnread,
+    LinesRefused,
+    SettingsRefused,
+}
+
+
+/// One name to report now: why, for how many seconds, and the restart count of its container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub name: String,
+    pub cause: Cause,
+    pub seconds: u64,
+    pub restarts: u64,
+}
+
+
+/// The records to store before the send, and what the message tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged {
+    pub records: StackRecords,
+    pub problems: Vec<Problem>,
+    pub recovered: Vec<String>,
+}
+
+
+/// One name as this run sees it, once its record has taken the container of the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub name: String,
+    pub record: ServiceRecord,
+    pub bad: bool,
+    pub unhealthy: bool,
+    pub cause: Cause,
+}
