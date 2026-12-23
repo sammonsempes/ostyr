@@ -16,6 +16,32 @@ pub const MAX_WINDOW_SECONDS: u64 = 604_800;
 pub const PERCENT: usize = 100;
 
 
+/// The deployment file, in bytes; also the cap of its read.
+pub const MAX_DEPLOYMENT_FILE_BYTES: usize = 65_536;
+
+
+pub const MAX_DEPLOYMENTS: usize = 64;
+
+
+pub const MAX_WAVES: usize = 8;
+
+
+pub const MAX_WAVE_DEVICES: usize = 256;
+
+
+pub const MAX_DEPLOYMENT_DEVICES: usize = 1_024;
+
+
+/// The longest soak between two waves: one week.
+pub const MAX_SOAK_SECONDS: u32 = 604_800;
+
+
+pub const MAX_STOP_AFTER_FAILURES: usize = 16;
+
+
+pub const MAX_DEPLOYMENT_NAME_BYTES: usize = 64;
+
+
 /// Caps checked when a policy loads (`max_groups`, and `max_devices` over all groups) and on every call (`max_rings`, `max_devices`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RolloutLimits {
