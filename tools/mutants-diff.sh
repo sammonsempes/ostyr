@@ -5,6 +5,8 @@
 # TMPDIR is set to target/mt: the copies under /tmp fail the trusted-program checks (world-writable ancestor), and a short name keeps unix socket paths under their limit.
 # TEST_TIMEOUT_SECONDS=N (default 300, 60 to 3600) limits the unmutated baseline's tests and each mutant's tests.
 # Exit: 0 series run (survivors included), 1 no mutant tested for a non-empty diff, 2 bad setting, else the cargo-mutants failure (4 baseline).
+# cargo-mutants runs in its own systemd scope: whatever is left in it is killed when it returns or when the script gets INT, TERM or HUP.
+# Its timeout only sends SIGTERM to one process group. The last line says how many processes were ended. Needs root.
 # With no package given, every package with a changed src file is used. Output goes to target/mutants-diff/. Install the tool with lab/install-cargo-mutants.sh.
 set -euo pipefail
 
@@ -12,6 +14,8 @@ readonly TEST_TIMEOUT_SECONDS="${TEST_TIMEOUT_SECONDS:-300}"
 readonly JOBS="${JOBS:-2}"
 readonly MIN_TIMEOUT_SECONDS=60
 readonly MAX_TIMEOUT_SECONDS=3600
+readonly END_ATTEMPTS=100
+readonly END_PAUSE_SECONDS=0.1
 readonly NOTHING_TESTED="mutants-diff: 0 mutants tested for a non-empty diff: not a clean result"
 
 if [[ ! "$JOBS" =~ ^[1-9][0-9]?$ ]]; then
@@ -69,9 +73,56 @@ if [[ ${#packages[@]} -eq 0 ]]; then
     exit 0
 fi
 
+unit="mutants-diff-$$-$EPOCHSECONDS.scope"
+job=""
+declare -A ended=()
+
+unit_procs() {
+    [[ "$1" != */"$unit" || ! -d "/sys/fs/cgroup$1" ]] || find "/sys/fs/cgroup$1" -name cgroup.procs -exec cat {} +
+}
+end_unit() {
+    local attempt cgroup pid procs running
+    for ((attempt = 0; attempt < END_ATTEMPTS; attempt++)); do
+        cgroup=$(systemctl show -p ControlGroup --value "$unit") || return 1
+        procs=$(unit_procs "$cgroup") || procs=unread
+        running=$(jobs -rp)
+        if [[ -z "$procs" && -z "$running" ]]; then
+            return 0
+        fi
+        for pid in $procs; do
+            [[ "$pid" = unread ]] || ended[$pid]=1
+        done
+        # A job signalled before it entered its scope is not in the unit yet.
+        [[ -z "$running" ]] || kill -KILL "$job" || echo "mutants-diff: the series ended on its own" >&2
+        [[ -z "$procs" ]] || echo 1 >"/sys/fs/cgroup$cgroup/cgroup.kill" || echo "mutants-diff: cannot kill $unit" >&2
+        sleep "$END_PAUSE_SECONDS"
+    done
+    return 1
+}
+finish() {
+    local code=$?
+    trap '' INT TERM HUP
+    if ! end_unit; then
+        echo "mutants-diff: cannot end every process of $unit" >&2
+        code=1
+    fi
+    echo "mutants-diff: ended ${#ended[@]} leftover process(es)" >&2
+    exit "$code"
+}
+# Bash also runs the EXIT trap on INT, TERM and HUP.
+trap finish EXIT
+
 status=0
-"${wrap[@]+"${wrap[@]}"}" cargo mutants --in-diff "$out/diff.patch" "${packages[@]}" --jobs "$JOBS" --gitignore true --timeout "$TEST_TIMEOUT_SECONDS" \
-    --no-shuffle --output "$out" >"$out/run.log" 2>&1 || status=$?
+# In the background so that a signal reaches the EXIT trap at once; env gives back the INT and QUIT a background job ignores.
+systemd-run --quiet --scope --collect --slice-inherit --property=OOMPolicy=continue --unit="$unit" -- \
+    env --default-signal=INT,QUIT "${wrap[@]+"${wrap[@]}"}" cargo mutants --in-diff "$out/diff.patch" "${packages[@]}" --jobs "$JOBS" --gitignore true --timeout "$TEST_TIMEOUT_SECONDS" \
+    --no-shuffle --output "$out" >"$out/run.log" 2>&1 &
+job=$!
+wait "$job" || status=$?
+if ! end_unit; then
+    echo "mutants-diff: cannot end every process of $unit" >&2
+    exit 1
+fi
 tail -n 3 "$out/run.log" >&2
 if [[ -f "$out/mutants.out/missed.txt" ]]; then
     sed 's/^/SURVIVOR /' "$out/mutants.out/missed.txt"
