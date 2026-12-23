@@ -51,6 +51,15 @@ const REQUESTS_PER_ROUND: usize = 21;
 const COPY_AT: usize = 7;
 
 
+const WIDE_ROWS: usize = 6_500;
+
+
+const TAGS_PER_FIELD: usize = 16;
+
+
+const SPARSE_BYTES: u64 = 268_435_456;
+
+
 const TAXII_PASSWORD: &str = "TAXIIPW-41d0be66";
 
 
@@ -363,5 +372,24 @@ fn a_healthy_round_touches_the_configured_heartbeat_file_before_the_stop() -> Te
     server.join().map_err(|_| "server panicked")??;
     assert!(fs::metadata(&beat)?.is_file());
     assert!(!running.seen.iter().any(|line| line.contains("intel round failed")));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_over_the_room_the_round_has_left_is_refused_unread_by_the_service() -> TestResult {
+    let lab = lab()?;
+    let field = vec!["a"; TAGS_PER_FIELD].join(",");
+    let row = format!("192.0.2.1,\"{field}\",\"{field}\",\"{field}\"\n");
+    fs::write(lab.dir.path().join("wide.csv"), format!("value,m,a,c\n{}", row.repeat(WIDE_ROWS)))?;
+    fs::File::create(lab.dir.path().join("sparse.txt"))?.set_len(SPARSE_BYTES)?;
+    let extra = "  - name: wide\n    format: csv\n    path: wide.csv\n    mapping:\n      value: value\n      malware: m\n      actor: a\n      campaign: c\n  \
+        - name: sparse\n    format: crowdsec\n    path: sparse.txt\n";
+    let settings = write_files(&lab, &feeds_text(&lab, "tenant-a", extra)?, INTERVAL_SECONDS)?;
+    let server = serve(lab.listener.try_clone()?, REQUESTS_PER_ROUND);
+    let mut running = start(&settings)?;
+    let left = wait_for(&mut running, "intel feeds left out: round bytes")?;
+    assert!(left.contains("feeds=\"sparse\""), "{left}");
+    server.join().map_err(|_| "server panicked")??;
     Ok(())
 }

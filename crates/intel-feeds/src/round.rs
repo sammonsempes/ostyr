@@ -2,10 +2,11 @@
 
 use crate::budget::Stored;
 use crate::config::{FeedConfig, FeedFormat, FeedsFile};
-use crate::limits::MAX_LOGGED_FEED_NAMES;
+use crate::limits::{MAX_LOGGED_FEED_NAMES, ROUND_HELD_BYTES};
 use crate::load::{summarise, LoadSummary};
 use crate::model::{Collector, FeedSummary, Merged};
-use crate::run::{held_records, ingest, merge_collected};
+use crate::restrict::restriction_pass;
+use crate::run::{ingest, merge_collected, raise_held};
 use crate::sample::bounded_text;
 use crate::taxii::PollOutcome;
 use crate::types::{ClockFn, CursorKey, Cursors, LoadFn, OpenFn, PollFn, StoredFn};
@@ -63,6 +64,7 @@ pub fn poll_into(
                 Collector {
                     iocs: outcome.iocs,
                     summary: outcome.summary,
+                    held_bytes: 0,
                 },
                 now,
                 merged,
@@ -187,6 +189,25 @@ pub fn log_stored_cap(summaries: &[FeedSummary], stored: &Stored) {
 }
 
 
+pub const ROUND_BYTES_PREFIX: &str = "round_ioc_bytes";
+
+
+/// The feeds left out for the round's held bytes: the bytes kept, the cap and the first feed names, each bounded; numbers and names only.
+pub fn log_round_bytes(summaries: &[FeedSummary], held_bytes: u64) {
+    let names = summaries
+        .iter()
+        .filter(|summary| summary.failed.as_deref().is_some_and(|reason| reason.starts_with(ROUND_BYTES_PREFIX)))
+        .take(MAX_LOGGED_FEED_NAMES)
+        .map(|summary| bounded_text(&summary.feed))
+        .collect::<Vec<_>>();
+    let cap = ROUND_HELD_BYTES;
+    if !names.is_empty() {
+        let feeds = names.join(",");
+        warn!(held_bytes, cap, feeds, "intel feeds left out: round bytes");
+    }
+}
+
+
 /// A round whose stored rows cannot be read touches nothing: no feed is read or polled, nothing is loaded, every cursor stays.
 pub fn unreadable_round(config: &FeedsFile) -> RoundReport {
     let report = RoundReport {
@@ -213,25 +234,28 @@ pub fn run_round(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks) 
 }
 
 
-/// Every feed runs whatever the others did, then one load of the merged IOCs; the TAXII cursors move only when the load stored every batch.
+/// Every file feed is read once for its restrictions while the round holds nothing, then every feed runs whatever the others did, then one load of the merged IOCs; the TAXII cursors move only when the load stored every batch.
 pub fn run_with(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks, now: OffsetDateTime, stored: &Stored) -> RoundReport {
     let mut merged = Merged::default();
     let mut advanced = Cursors::new();
+    let restrictions = restriction_pass(&config.feeds, now, hooks.open, &merged.state);
     let summaries: Vec<FeedSummary> = config
         .feeds
         .iter()
-        .map(|feed| {
+        .zip(restrictions)
+        .map(|(feed, first)| {
             if feed.format == FeedFormat::Taxii21 {
                 poll_into(feed, now, hooks, cursors, &mut merged, &mut advanced, stored)
             } else {
-                ingest(feed, now, hooks.open, &mut merged, stored)
+                ingest(feed, first, now, hooks.open, &mut merged, stored)
             }
         })
         .collect();
     summaries.iter().for_each(log_feed);
     log_stored_cap(&summaries, stored);
+    log_round_bytes(&summaries, merged.held_bytes);
     let ioc_count = merged.index.len();
-    merged.records.extend(held_records(&merged.held, now));
+    raise_held(&mut merged.records, merged.held, &merged.state);
     let load = config
         .clickhouse
         .as_ref()

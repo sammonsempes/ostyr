@@ -23,6 +23,7 @@ pub mod misp;
 pub mod model;
 pub mod otx;
 pub mod read;
+pub mod restrict;
 pub mod retro;
 pub mod retro_alerts;
 pub mod retro_schedule;

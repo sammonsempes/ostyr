@@ -83,6 +83,7 @@ fn collector(name: &str, range: Range<usize>) -> Collector {
             feed: name.to_owned(),
             ..FeedSummary::default()
         },
+        held_bytes: 0,
     }
 }
 
@@ -139,7 +140,7 @@ fn config() -> Result<FeedsFile, Box<dyn std::error::Error>> {
 }
 
 
-fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
+fn open(path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
     if path == Path::new("big.txt") {
         Ok(Box::new(Cursor::new(lines(MAX_FEED_IOCS + 1))))
     } else if path == Path::new("good.txt") {
@@ -189,7 +190,7 @@ fn a_round_names_the_feeds_left_out_keeps_the_others_and_holds_the_cursor_back()
     let report = run_round(&loaded, &mut cursors, &hooks);
     assert_eq!(report.failed_feeds, vec!["big".to_owned(), "tx".to_owned()]);
     assert_eq!(report.iocs, TWO);
-    assert_eq!(rows.get(), TWO + MAX_ROUND_IOCS);
+    assert_eq!(rows.get(), TWO);
     assert_eq!(report.load_error, None);
     let key = loaded.feeds.iter().find_map(cursor_key).ok_or("no tx key")?;
     assert_eq!(cursors.get(&key), None);

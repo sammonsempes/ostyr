@@ -309,3 +309,29 @@ pub const OTX_FRACTION_DIGITS: usize = 6;
 
 
 pub const NANOSECOND_DIGITS: usize = 9;
+
+
+/// An `Ioc` is 176 bytes plus up to 176 of `Vec` slack plus allocator rounding (measured with a counting allocator, R01TI1C).
+pub const HELD_IOC_OVERHEAD: u64 = 300;
+
+
+/// A `String` header (24 bytes) plus its allocator rounding.
+pub const HELD_STRING_OVERHEAD: u64 = 48;
+
+
+/// One feed's IOCs, one copy each: the URLhaus layout (119 MiB) and 249 999 short URLs (104 MiB) fit, 127 400 rows of 2 KB URLs (295 MiB) do not.
+pub const FEED_HELD_BYTES: u64 = 167_772_160;
+
+
+/// What a round retains (two copies and the key per kept IOC), the file buffer and the collector being parsed included; peak derivation in the crate notes.
+pub const ROUND_HELD_BYTES: u64 = 301_989_888;
+
+
+/// The record and the index copy of a kept IOC.
+pub const COPIES_PER_KEPT_IOC: u64 = 2;
+
+
+pub const TLP_RANK_BITS: u32 = 3;
+
+
+pub const TLP_RANK_MASK: u64 = 7;

@@ -336,7 +336,7 @@ fn the_count_is_checked_before_the_iocs_are_kept() -> TestResult {
     };
     collector.iocs = outcome(MAX_FEED_IOCS)?;
     collector.summary.parsed = MAX_FEED_IOCS as u64;
-    let refused = record_bounded(&mut collector, MAX_FEED_IOCS, 1, Ok(outcome(1)?));
+    let refused = record_bounded(&mut collector, MAX_FEED_IOCS, intel_feeds::limits::FEED_HELD_BYTES, 1, Ok(outcome(1)?));
     assert!(matches!(refused, Err(FeedError::TooManyIocs(MAX_FEED_IOCS))));
     assert_eq!(collector.iocs.len(), MAX_FEED_IOCS);
     assert_eq!(collector.summary.parsed, MAX_FEED_IOCS as u64);

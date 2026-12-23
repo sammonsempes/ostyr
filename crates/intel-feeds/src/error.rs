@@ -109,6 +109,8 @@ pub enum FeedError {
     PollOnly,
     #[error("too_many_iocs: more than {0} IOCs in the feed, none kept")]
     TooManyIocs(usize),
+    #[error("too_many_held_bytes: the feed's IOCs would hold more than {0} bytes, none kept")]
+    TooManyHeldBytes(u64),
 }
 
 
