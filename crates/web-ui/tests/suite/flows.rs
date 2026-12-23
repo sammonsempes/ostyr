@@ -54,6 +54,7 @@ use harness::{
     set_cookie_of, sign_in, without_tokens, Harness, Reply, Req, LIMITS, WALL_NOW,
 };
 use secrecy::SecretString;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
@@ -537,6 +538,57 @@ async fn detail_failures_and_bad_ids() -> TestResult {
     *rig.stub.state.mode.lock().map_err(|_| "poisoned")? = Mode::BadId;
     let swapped = fire(&rig, get_with(&format!("/alerts/{}", id_of('a')), &session)).await?;
     assert_eq!(swapped.status, StatusCode::BAD_GATEWAY);
+    Ok(())
+}
+
+
+const LISTED_ALERTS: usize = 2;
+
+
+const FRACTION: f64 = 1.5;
+
+
+const NUMERIC_TIME: u64 = 5;
+
+
+#[tokio::test]
+async fn a_folded_alert_shows_its_count_and_last_time_on_both_pages() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    let detail_path = format!("/alerts/{}", id_of('a'));
+    let once_list = fire(&rig, get_with("/alerts", &session)).await?;
+    let once_detail = fire(&rig, get_with(&detail_path, &session)).await?;
+    assert_eq!(once_list.body.matches("<td>1</td></tr>").count(), LISTED_ALERTS);
+    assert!(once_detail.body.contains("<dt>Count</dt><dd>1</dd></dl>") && !once_detail.body.contains("Last seen"));
+    *rig.stub.state.folded.lock().map_err(|_| "poisoned")? = json!({"hit_count": u64::MAX, "last_seen": "2026-12-23T11:18:22.388766Z"});
+    let list = fire(&rig, get_with("/alerts", &session)).await?;
+    let detail = fire(&rig, get_with(&detail_path, &session)).await?;
+    assert_eq!(list.body.matches("<td>18446744073709551615</td></tr>").count(), 1);
+    assert_eq!(list.body.matches("<td>1</td></tr>").count(), 1);
+    assert!(detail
+        .body
+        .contains("<dt>Count</dt><dd>18446744073709551615</dd><dt>Last seen</dt><dd>2026-12-23T11:18:22.388766Z</dd></dl>"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_fold_of_the_wrong_type_is_a_malformed_answer_on_both_pages() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    for wrong in [
+        json!({ "hit_count": -1 }),
+        json!({"hit_count": "5<b>"}),
+        json!({ "hit_count": FRACTION }),
+        json!({ "last_seen": NUMERIC_TIME }),
+    ] {
+        *rig.stub.state.folded.lock().map_err(|_| "poisoned")? = wrong.clone();
+        for path in ["/alerts".to_owned(), format!("/alerts/{}", id_of('a'))] {
+            let reply = fire(&rig, get_with(&path, &session)).await?;
+            assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{path} {wrong}");
+            assert_hardened(&reply);
+        }
+    }
     Ok(())
 }
 

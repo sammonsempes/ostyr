@@ -46,6 +46,9 @@ pub struct Alert {
     pub event_ids: Vec<String>,
     pub summary: Map<String, Value>,
     pub summary_truncated: bool,
+    /// Absent while no repeat was folded into the alert, like `last_seen`.
+    pub hit_count: Option<u64>,
+    pub last_seen: Option<String>,
 }
 
 

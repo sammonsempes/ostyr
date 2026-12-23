@@ -294,6 +294,12 @@ pub fn error_page(language: Language, csrf: Option<&str>, message_key: &str) -> 
 }
 
 
+/// An alert that never folded a repeat was seen once.
+pub fn alert_hits(alert: &Alert) -> u64 {
+    alert.hit_count.unwrap_or(1)
+}
+
+
 pub fn alert_row(language: Language, alert: &Alert) -> Markup {
     html! {
         tr {
@@ -302,6 +308,7 @@ pub fn alert_row(language: Language, alert: &Alert) -> Markup {
             td { (optional_identity(language, alert.host_name.as_ref())) }
             td { (optional_identity(language, alert.user_name.as_ref())) }
             td { (clip(language, &alert.event_time, MAX_FIELD_CHARS)) }
+            td { (alert_hits(alert)) }
         }
     }
 }
@@ -325,6 +332,7 @@ pub fn alerts_page(language: Language, csrf: &str, page: &AlertPage) -> Markup {
                             th { (text(language, "col_host")) }
                             th { (text(language, "col_user")) }
                             th { (text(language, "col_time")) }
+                            th { (text(language, "col_count")) }
                         }
                     }
                     tbody {
@@ -439,6 +447,12 @@ pub fn alert_page(language: Language, csrf: &str, detail: &AlertDetailView) -> M
                 dd { (clip(language, &alert.event_time, MAX_FIELD_CHARS)) }
                 dt { (text(language, "alert_created")) }
                 dd { (clip(language, &alert.created, MAX_FIELD_CHARS)) }
+                dt { (text(language, "col_count")) }
+                dd { (alert_hits(alert)) }
+                @if let Some(last_seen) = &alert.last_seen {
+                    dt { (text(language, "col_last_seen")) }
+                    dd { (clip(language, last_seen, MAX_FIELD_CHARS)) }
+                }
             }
             h2 { (text(language, "alert_events")) }
             (event_list(language, &alert.event_ids))

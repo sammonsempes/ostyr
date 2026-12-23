@@ -112,6 +112,7 @@ pub struct StubState {
     pub read_fault: Mutex<Option<ReadFault>>,
     pub stored: AtomicBool,
     pub triage: Mutex<Option<Value>>,
+    pub folded: Mutex<Value>,
     pub linked: Mutex<Vec<String>>,
     pub link_paths: Mutex<Vec<String>>,
     pub groups_reply: Mutex<Option<Value>>,
@@ -262,6 +263,12 @@ pub fn stream_body() -> Body {
 }
 
 
+/// The alert plus the keys a test put in `folded`; the untouched stub answers like a core-api that never sends them.
+pub fn folded_alert(state: &StubState, id: &str, title: &str) -> Value {
+    merged(alert(id, title), state.folded.lock().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
+
 pub async fn alerts_handler(
     State(state): State<Arc<StubState>>,
     headers: HeaderMap,
@@ -289,7 +296,7 @@ pub async fn alerts_handler(
             Mode::BadCursor => Json(page(vec![alert(&id_of('a'), "t")], Some("a b"))).into_response(),
             Mode::Normal => match query.get("cursor").map(String::as_str) {
                 None => Json(page(
-                    vec![alert(&id_of('a'), "Brute force"), alert(&id_of('b'), "Malware")],
+                    vec![folded_alert(&state, &id_of('a'), "Brute force"), alert(&id_of('b'), "Malware")],
                     Some(FIRST_CURSOR),
                 ))
                 .into_response(),
@@ -320,7 +327,7 @@ pub async fn detail_handler(State(state): State<Arc<StubState>>, headers: Header
             _ if id == id_of('d') => error_reply(StatusCode::NOT_FOUND),
             _ => {
                 let triage = state.triage.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or(Value::Null);
-                Json(merged(alert(&id, "Brute force"), json!({ "triage": triage }))).into_response()
+                Json(merged(folded_alert(&state, &id, "Brute force"), json!({ "triage": triage }))).into_response()
             }
         }
     } else {
@@ -2311,6 +2318,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         read_fault: Mutex::new(None),
         stored: AtomicBool::new(false),
         triage: Mutex::new(None),
+        folded: Mutex::new(json!({})),
         linked: Mutex::new(Vec::new()),
         link_paths: Mutex::new(Vec::new()),
         groups_reply: Mutex::new(None),
