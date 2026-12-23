@@ -1,6 +1,7 @@
 use crate::error::ShellError;
 use crate::model::{
-    expires_at_of, key_id_of, session_id_of, EndReason, SessionHooks, ShellEnv, ShellOutcome, ShellShared, VerifiedOpenShell, SHELL_QUEUE_CAPACITY,
+    expires_at_of, key_id_of, session_id_of, EndReason, SessionHooks, ShellEnv, ShellOutcome, ShellShared, VerifiedOpenShell, PRODUCTION_BOUNDS,
+    SHELL_QUEUE_CAPACITY,
 };
 use crate::queue::release_slot;
 use crate::sealed::drive;
@@ -114,6 +115,7 @@ pub fn session_env<'env>(shared: &'env ShellShared<'_>, hooks: &'env SessionHook
         spawn: hooks.spawn.as_ref(),
         attach: shared.attach,
         cleanup: hooks.cleanup.as_ref(),
+        bounds: PRODUCTION_BOUNDS,
     }
 }
 

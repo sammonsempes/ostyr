@@ -15,7 +15,7 @@ mod pace {
     use agent_command::shell_claim::new_shell_secret;
     use agent_command::shell_frame::{open, open_channel, seal, Channel as Frames, Message, Outgoing, ReceiveState, Role, SendState};
     use agent_shell::hooks::production_hooks;
-    use agent_shell::model::{ShellEnv, VerifiedOpenShell, SHELL_ACCOUNT};
+    use agent_shell::model::{ShellEnv, VerifiedOpenShell, PRODUCTION_BOUNDS, SHELL_ACCOUNT};
     use agent_shell::session::{attach_fn, run_shell_session};
     use std::collections::VecDeque;
     use std::error::Error;
@@ -168,6 +168,7 @@ mod pace {
             spawn: hooks.spawn.as_ref(),
             attach: &*attach_fn(),
             cleanup: hooks.cleanup.as_ref(),
+            bounds: PRODUCTION_BOUNDS,
         };
         let outcome = run_shell_session(order(limits)?, &env).await;
         shared.done.store(true, Ordering::SeqCst);

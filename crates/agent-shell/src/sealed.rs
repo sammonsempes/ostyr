@@ -3,8 +3,7 @@ use crate::error::ShellError;
 use crate::model::{
     idle_seconds_of, max_seconds_of, session_id_of, Bounds, EndReason, Limit, Live, PtyHandle, ShellEnv, Stopped, VerifiedOpenShell, Wire,
     AGENT_ROLE, END_EXITED, END_IDLE, END_MAX_SECONDS, END_OUTPUT_TOTAL, END_PLATFORM, END_SHELL_GONE, GATE_STEPS, INBOUND_FRAMES, MAX_SESSION_STEPS,
-    OUTBOUND_FRAMES, OUTPUT_TOTAL_NOTICE, PACE_FRAME_BYTES, PACE_INTERVAL_MILLIS, PRODUCTION_BOUNDS, SHELL_EXIT_FLUSH_SECONDS, TICK_DEAD_SECONDS,
-    TICK_SECONDS,
+    OUTBOUND_FRAMES, OUTPUT_TOTAL_NOTICE, PACE_FRAME_BYTES, PACE_INTERVAL_MILLIS, SHELL_EXIT_FLUSH_SECONDS, TICK_DEAD_SECONDS, TICK_SECONDS,
 };
 use crate::session::attach_end;
 use agent_channel::error::ChannelError;
@@ -493,5 +492,5 @@ pub async fn drive_limited(
 
 /// The production entry of one session after its claim.
 pub async fn drive(order: &VerifiedOpenShell, channel: Channel, claimed: ClaimedShell, env: &ShellEnv<'_>) -> Result<EndReason, ShellError> {
-    drive_limited(order, channel, claimed, env, PRODUCTION_BOUNDS).await
+    drive_limited(order, channel, claimed, env, env.bounds).await
 }

@@ -229,6 +229,7 @@ pub struct ShellEnv<'env> {
     pub spawn: &'env SpawnFn,
     pub attach: &'env AttachFn,
     pub cleanup: &'env CleanupFn,
+    pub bounds: Bounds,
 }
 
 

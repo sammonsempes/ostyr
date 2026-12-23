@@ -5,7 +5,7 @@ use agent_channel::types::{ShellFrameSink, ShellReader};
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open_channel, seal, Channel as Frames, Outgoing, Role};
-use agent_shell::model::{PtyHandle, ShellEnv, VerifiedOpenShell};
+use agent_shell::model::{PtyHandle, ShellEnv, VerifiedOpenShell, PRODUCTION_BOUNDS};
 use agent_shell::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, SpawnFn};
 use std::error::Error;
 use std::io;
@@ -453,6 +453,7 @@ pub fn env_of<'env>(fakes: &'env Fakes) -> Result<ShellEnv<'env>, Box<dyn Error>
         spawn: &*fakes.spawn,
         attach: &*fakes.attach,
         cleanup: &*fakes.cleanup,
+        bounds: PRODUCTION_BOUNDS,
     })
 }
 

@@ -596,7 +596,7 @@ async fn an_exit_whose_output_never_ends_is_cut_after_the_flush_time() -> TestRe
     })
     .await?;
     assert_eq!(outcome.reason, EndReason::ShellExited);
-    assert!(started.elapsed() >= seconds(FLUSH));
+    assert_eq!(started.elapsed(), seconds(FLUSH + FLUSH));
     drop(pty.feed);
     Ok(())
 }
@@ -1907,5 +1907,38 @@ fn a_session_in_production_gets_the_step_bound_and_the_output_total() -> TestRes
 #[test]
 fn the_reads_the_reserve_counts_are_the_real_ones() -> TestResult {
     assert_eq!(agent_shell::spawn::OUTPUT_CHUNK_BYTES, READ_BYTES);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_session_ends_at_the_total_of_its_environment() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let mut env = env_of(&fakes)?;
+    let order = default_order()?;
+    env.bounds.total = cost(&shell_banner(&order, AGENT))?;
+    let session = run_shell_session(order, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        pty.feed.send(Ok(LAST_WORDS.to_vec())).await?;
+        let (_shown, reason, _bytes) = timeout(seconds(FLUSH), read_to_the_end(&mut platform)).await??;
+        assert_eq!(reason, END_OUTPUT_TOTAL);
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::OutputTotal);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn only_an_opened_frame_moves_the_dead_timer() -> TestResult {
+    let (mut live, _platform, mut pty) = live_session().await?;
+    let dead_at = Instant::now() + seconds(1);
+    live.dead_at = dead_at;
+    live.typed = Some(Box::new(b"x".to_vec()));
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!((pty.typed.try_recv()?, live.dead_at), (b"x".to_vec(), dead_at));
     Ok(())
 }

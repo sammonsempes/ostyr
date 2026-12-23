@@ -12,7 +12,7 @@ use agent_channel::shell_client::detached_resize;
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open, open_channel, seal, Channel as Frames, Message, Outgoing, Role};
-use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell};
+use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell, PRODUCTION_BOUNDS};
 use agent_shell::session::{attach_fn, run_shell_session};
 use rig::{approve, start_platform, Platform, LOOPBACK_NOW};
 use std::error::Error;
@@ -193,6 +193,7 @@ async fn run(channel: Channel, handle: PtyHandle, limits: (u32, u32)) -> Result<
         },
         attach: &*attach_fn(),
         cleanup: &|| Box::pin(std::future::ready(Ok(0))),
+        bounds: PRODUCTION_BOUNDS,
     };
     Ok(run_shell_session(order_with(limits)?, &env).await?)
 }

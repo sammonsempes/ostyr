@@ -7,7 +7,7 @@ use agent_channel::model::ShellClientEnd;
 use agent_shell::error::{AccountError, ShellError, StoreError};
 use agent_shell::model::{EndReason, PtyHandle, SessionHooks, ShellShared, StoreEntry, VerifiedOpenShell, MAX_SHELL_SESSION_IDS, STORE_FILE_NAME};
 use agent_shell::queue::{new_slot, shell_execute_fn};
-use agent_shell::session::{cleanup_verdict, clear_previous, run_shell_session, run_shell_worker, run_shell_worker_with, shell_queue};
+use agent_shell::session::{cleanup_verdict, clear_previous, run_shell_session, run_shell_worker, run_shell_worker_with, session_env, shell_queue};
 use agent_shell::store::write_entries;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,12 @@ const TWICE: u64 = 2;
 
 
 const PREVIOUS_UID: u32 = 7;
+
+
+const PINNED_STEPS: u64 = 17_179_869_184;
+
+
+const PINNED_TOTAL: u64 = 199_737_856;
 
 
 const THREE: u64 = 3;
@@ -608,5 +614,26 @@ async fn the_refusal_names_the_previous_uid_and_a_failed_scan_refuses_too() -> T
         ..logging_hooks(&directory, PREVIOUS_UID)
     };
     assert!(matches!(clear_previous(Some(&cut), &next).await, Err(ShellError::Cleanup(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_session_of_the_worker_gets_the_production_bounds() -> TestResult {
+    let fakes = holding_fakes(fake_pty().handle, finishing(ShellClientEnd::ServerClosed))?;
+    let shared = ShellShared {
+        agent_id: "agent-1".to_owned(),
+        store_directory: fakes.directory.path().to_path_buf(),
+        store_owner: 0,
+        store_lock: Mutex::new(()),
+        clock: &*fakes.clock,
+        dial: &*fakes.dial,
+        claim: &*fakes.claim,
+        attach: &*fakes.attach,
+        enabled: &|| true,
+    };
+    let hooks = logging_hooks(fakes.directory.path(), PREVIOUS_UID);
+    let bounds = session_env(&shared, &hooks).bounds;
+    assert_eq!((bounds.max_steps, bounds.total), (PINNED_STEPS, PINNED_TOTAL));
     Ok(())
 }
