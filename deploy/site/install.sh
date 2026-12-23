@@ -11,6 +11,9 @@
 #        deploy/site/install.sh <stage dir> --kind opencanary --address <LAN IPv4> --config <file>
 # The kind opencanary installs ostyr-site-opencanary.service: the pinned OpenCanary image in an unprivileged, read-only, egress-free container that publishes the
 # services of the Git-held --config file on --address (README "OpenCanary network canary"). It installs no binary: the stage is still checked.
+#        deploy/site/install.sh <stage dir> --kind canary
+# The kind canary installs ostyr-site-canary as ostyr-site-canary.service (no network, no capability, state and outbox only, no health timer): it reads the log of the
+# kind opencanary, which must be installed first. It takes no argument: the address is the one of /etc/ostyr-site/opencanary.address. It is restarted only when a file changed.
 # SITE_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -22,7 +25,7 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any] | --kind kea [--lease-file <path>]... | --kind opencanary --address <IPv4> --config <file>"
+readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> --listen <IPv4:port> [--source <IPv4>]... [--any] | --kind kea [--lease-file <path>]... | --kind opencanary --address <IPv4> --config <file> | --kind canary"
 readonly DEST="${SITE_INSTALL_ROOT:-}"
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly DOCKER="$DEST/usr/bin/docker"
@@ -53,6 +56,17 @@ readonly KEA_INTERVAL_SECONDS=5
 readonly KEA_IP_DENY='0.0.0.0/0 ::/0'
 readonly LEASE_PATH_RE='^/[A-Za-z0-9._/-]+$'
 readonly LEASE_DOT_COMPONENT_RE='/\.\.?/'
+readonly CANARY_INSTANCE=canary
+readonly CANARY_BINARY=ostyr-site-canary
+readonly CANARY_UNIT=ostyr-site-canary.service
+readonly CANARY_STATE_LEAVES=(state outbox)
+readonly CANARY_STATE_ANCESTORS=(/ /var /var/lib)
+readonly CANARY_ADDRESS_MAX_BYTES=16
+readonly CANARY_INTERVAL_SECONDS=5
+readonly CANARY_IP_DENY='0.0.0.0/0 ::/0'
+readonly CANARY_MEMORY_MAX=256M
+readonly CANARY_TASKS_MAX=16
+readonly CANARY_NOFILE=64
 readonly KNOWN_INSTANCES=(syslog netflow snmp-trap)
 readonly STANDARD_PORT_SYSLOG=514
 readonly STANDARD_PORT_SNMP_TRAP=162
@@ -79,9 +93,12 @@ readonly OTHER_UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.contro
     /usr/lib/systemd/system /run/systemd/generator.late)
 readonly SUMS_LINE='[0-9a-f]{64}  usr/local/bin/[A-Za-z0-9._-]+'
 readonly EXPECTED_SUMS="usr/local/bin/$HEALTH_BINARY
+usr/local/bin/$CANARY_BINARY
 usr/local/bin/$COLLECTOR_BINARY
 usr/local/bin/$KEA_BINARY"
 readonly OPENCANARY_INSTANCE=opencanary
+readonly OPENCANARY_LOG_DIR="$STATE_ROOT/$OPENCANARY_INSTANCE/log"
+readonly OPENCANARY_FIRST="install --kind opencanary first"
 readonly OPENCANARY_ACCOUNT=ostyr-opencanary
 readonly OPENCANARY_UNIT=ostyr-site-opencanary.service
 readonly OPENCANARY_IMAGE=docker.io/thinkst/opencanary@sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960ddb7c73551e4
@@ -123,7 +140,7 @@ DEFAULT_PORT = {"ssh": 22, "telnet": 23, "http": 80, "rdp": 3389, "vnc": 5900, "
 EXTRA = {
     "ssh": {"version": "ssh_version"},
     "telnet": {"banner": "text", "log_tcp_connection": "bool", "honeycreds": "creds", "max_connections": "limit1", "timeout": "limit1"},
-    "http": {"banner": "text", "skin": "skin"},
+    "http": {"banner": "text", "skin": "skin", "log_redirect_request": "bool"},
     "rdp": {"max_connections": "limit1", "idle_timeout": "limit1", "max_duration": "limit0"},
     "vnc": {"max_connections": "limit1", "idle_timeout": "limit1", "max_duration": "limit0"},
     "mysql": {"banner": "text", "log_connection_made": "bool"},
@@ -313,6 +330,14 @@ check_ipv4() {
     done
 }
 
+refuse_special_address() {
+    local value="$1" what="$2"
+    local first_octet="${value%%.*}"
+    [ "$value" != 0.0.0.0 ] || fail "$what is 0.0.0.0: give the LAN address of this host"
+    [ "$value" != 255.255.255.255 ] || fail "$what is the broadcast address"
+    [ "$first_octet" -lt "$MULTICAST_FIRST_OCTET_MIN" ] || [ "$first_octet" -gt "$MULTICAST_FIRST_OCTET_MAX" ] || fail "$what is a multicast address"
+}
+
 
 instance_of_kind() {
     case "$1" in
@@ -321,7 +346,8 @@ instance_of_kind() {
         snmp_trap) INSTANCE=snmp-trap ;;
         kea) INSTANCE="$KEA_INSTANCE" ;;
         opencanary) INSTANCE="$OPENCANARY_INSTANCE" ;;
-        *) fail "--kind is not syslog, netflow, snmp_trap, kea or opencanary" ;;
+        canary) INSTANCE="$CANARY_INSTANCE" ;;
+        *) fail "--kind is not syslog, netflow, snmp_trap, kea, opencanary or canary" ;;
     esac
     ACCOUNT="$ACCOUNT_PREFIX$INSTANCE"
     [ "$INSTANCE" != "$OPENCANARY_INSTANCE" ] || ACCOUNT="$OPENCANARY_ACCOUNT"
@@ -392,6 +418,48 @@ check_kea_arguments() {
         other="${LEASE_FILES[1]}"
         [ "${LEASE_FILES[0]}" != "$other" ] || fail "the two --lease-file values are the same path"
     fi
+}
+
+check_canary_arguments() {
+    [ -z "$LISTEN" ] || fail "--listen is refused for the kind canary: it listens on nothing"
+    [ "${#SOURCES[@]}" -eq 0 ] || fail "--source is refused for the kind canary: it listens on nothing"
+    [ "$ANY" -eq 0 ] || fail "--any is refused for the kind canary: it listens on nothing"
+    [ "${#LEASE_FILES[@]}" -eq 0 ] || fail "--lease-file is for the kind kea only"
+}
+
+read_canary_address() {
+    local name="$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE"
+    local file="$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE"
+    { [ ! -L "$DEST$CONFIG_DIR" ] && [ -d "$DEST$CONFIG_DIR" ] && [ "$(stat -c '%u %a' "$DEST$CONFIG_DIR")" = "0 755" ]; } ||
+        fail "$CONFIG_DIR is missing or not a root 0755 directory: $OPENCANARY_FIRST"
+    [ -f "$file" ] && [ ! -L "$file" ] || fail "$name is missing or not a regular file: $OPENCANARY_FIRST"
+    [ "$(stat -c '%u %h' "$file")" = "0 1" ] || fail "$name is not a root-owned file with one link: $OPENCANARY_FIRST"
+    [ $((8#$(stat -c %a "$file") & 8#022)) -eq 0 ] || fail "$name is group- or other-writable: $OPENCANARY_FIRST"
+    dd if="$file" of="$WORK/canary-address" bs=$((CANARY_ADDRESS_MAX_BYTES + 1)) count=1 iflag=nofollow,nonblock,fullblock status=none || fail "$name could not be read"
+    [ "$(stat -c %s "$WORK/canary-address")" -le "$CANARY_ADDRESS_MAX_BYTES" ] || fail "$name is larger than $CANARY_ADDRESS_MAX_BYTES bytes: $OPENCANARY_FIRST"
+    ADDRESS="$(head -n 1 "$WORK/canary-address" | tr -cd '0-9.')"
+    printf '%s\n' "$ADDRESS" | cmp -s - "$WORK/canary-address" || fail "$name is not one line with an IPv4 address: $OPENCANARY_FIRST"
+    check_ipv4 "$ADDRESS" "the content of $name"
+    refuse_special_address "$ADDRESS" "the address of $name"
+}
+
+check_canary_log_directory() {
+    local parent="$DEST$STATE_ROOT/$OPENCANARY_INSTANCE" log="$DEST$OPENCANARY_LOG_DIR"
+    local uid
+    { [ ! -L "$parent" ] && [ -d "$parent" ] && [ "$(stat -c '%u:%g %a' "$parent")" = "0:0 755" ]; } ||
+        fail "$STATE_ROOT/$OPENCANARY_INSTANCE is not a real directory owned by root:root with mode 0755: $OPENCANARY_FIRST"
+    uid="$(passwd_line "$OPENCANARY_ACCOUNT" | cut -d: -f3)"
+    { [ ! -L "$log" ] && [ -d "$log" ] && [ "$(stat -c '%u %a' "$log")" = "$uid 755" ]; } ||
+        fail "$OPENCANARY_LOG_DIR is not a real directory owned by $OPENCANARY_ACCOUNT with mode 0755: $OPENCANARY_FIRST"
+}
+
+check_canary_state_ancestors() {
+    local directory mode
+    refuse_unsafe_ancestors "$(dirname "$DEST$STATE_ROOT")"
+    for directory in "${CANARY_STATE_ANCESTORS[@]}"; do
+        mode="$(stat -L -c %a "$DEST$directory")"
+        [ $((8#$mode & 8#005)) -eq 5 ] || fail "$directory is not readable and searchable by every account (mode $mode): $CANARY_BINARY would refuse to start"
+    done
 }
 
 read_tenant() {
@@ -562,6 +630,75 @@ WantedBy=multi-user.target
 UNIT
 }
 
+render_canary_settings() {
+    cat <<YAML
+tenant: "$TENANT"
+address: "$ADDRESS"
+log_file: $OPENCANARY_LOG_DIR/opencanary.log
+agent_spool_file: $STATE_ROOT/$INSTANCE/outbox/events
+audit_file: $STATE_ROOT/$INSTANCE/state/audit.log
+state_dir: $STATE_ROOT/$INSTANCE/state
+interval_seconds: $CANARY_INTERVAL_SECONDS
+YAML
+}
+
+render_canary_unit() {
+    cat <<UNIT
+[Unit]
+Description=Ostyr site network canary reader
+After=ostyr-agent-linux.service
+StartLimitIntervalSec=0
+
+[Service]
+User=$ACCOUNT
+Group=$ACCOUNT
+SupplementaryGroups=
+ExecStart=$BIN_DIR/$CANARY_BINARY $CONFIG_DIR/$INSTANCE.yaml
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+StateDirectory=ostyr-site/$INSTANCE/state ostyr-site/$INSTANCE/outbox
+StateDirectoryMode=0700
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/run /dev/shm $OPENCANARY_LOG_DIR
+InaccessiblePaths=/etc/ostyr $AGENT_STATE_DIR
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register kill tkill tgkill rt_sigqueueinfo rt_tgsigqueueinfo pidfd_send_signal
+SystemCallErrorNumber=EPERM
+MemoryMax=$CANARY_MEMORY_MAX
+TasksMax=$CANARY_TASKS_MAX
+LimitNOFILE=$CANARY_NOFILE
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
 render_collector_unit() {
     cat <<UNIT
 [Unit]
@@ -700,17 +837,26 @@ refuse_planted_units() {
     done
 }
 
-refuse_planted_kea_units() {
+refuse_planted_single_unit() {
+    local unit="$1"
     local unit_directory
     for unit_directory in "${OTHER_UNIT_DIRS[@]}" "$SYSTEM_UNIT_DIR"; do
-        ! exists_or_link "$DEST$unit_directory/$KEA_UNIT.d" || fail "$KEA_UNIT.d already exists in $unit_directory"
+        ! exists_or_link "$DEST$unit_directory/$unit.d" || fail "$unit.d already exists in $unit_directory"
         if [ "$unit_directory" = "$SYSTEM_UNIT_DIR" ]; then
-            ! exists_or_link "$DEST$unit_directory/$KEA_UNIT" || { [ -f "$DEST$unit_directory/$KEA_UNIT" ] && [ ! -L "$DEST$unit_directory/$KEA_UNIT" ]; } ||
-                fail "$KEA_UNIT in $unit_directory is not a regular file"
+            ! exists_or_link "$DEST$unit_directory/$unit" || { [ -f "$DEST$unit_directory/$unit" ] && [ ! -L "$DEST$unit_directory/$unit" ]; } ||
+                fail "$unit in $unit_directory is not a regular file"
         else
-            ! exists_or_link "$DEST$unit_directory/$KEA_UNIT" || fail "$KEA_UNIT already exists in $unit_directory"
+            ! exists_or_link "$DEST$unit_directory/$unit" || fail "$unit already exists in $unit_directory"
         fi
     done
+}
+
+refuse_planted_kea_units() {
+    refuse_planted_single_unit "$KEA_UNIT"
+}
+
+refuse_planted_canary_units() {
+    refuse_planted_single_unit "$CANARY_UNIT"
 }
 
 check_destinations() {
@@ -719,6 +865,8 @@ check_destinations() {
         refuse_planted_kea_units
     elif [ "$KIND" = opencanary ]; then
         refuse_planted_opencanary_units
+    elif [ "$KIND" = canary ]; then
+        refuse_planted_canary_units
     else
         refuse_planted_units
     fi
@@ -732,6 +880,8 @@ check_destinations() {
     fi
     if exists_or_link "$DEST$CONFIG_DIR/$INSTANCE.yaml"; then
         [ -f "$DEST$CONFIG_DIR/$INSTANCE.yaml" ] && [ ! -L "$DEST$CONFIG_DIR/$INSTANCE.yaml" ] || fail "$CONFIG_DIR/$INSTANCE.yaml is not a regular file"
+        [ "$KIND" != canary ] || grep -Fxq -- "address: \"$ADDRESS\"" "$DEST$CONFIG_DIR/$INSTANCE.yaml" ||
+            fail "$CONFIG_DIR/$INSTANCE.yaml holds another address than $CONFIG_DIR/$OPENCANARY_ADDRESS_FILE ($ADDRESS): remove $CONFIG_DIR/$INSTANCE.yaml deliberately to change it"
         cmp -s "$WORK/settings.yaml" "$DEST$CONFIG_DIR/$INSTANCE.yaml" ||
             fail "$CONFIG_DIR/$INSTANCE.yaml exists with other settings than these arguments: remove it deliberately to change them"
     fi
@@ -775,6 +925,19 @@ check_loaded_kea_unit() {
     check_property "$KEA_UNIT" IPAddressDeny "$KEA_IP_DENY "
 }
 
+check_loaded_canary_unit() {
+    check_loaded_unit "$CANARY_UNIT" "$CANARY_UNIT"
+    check_property "$CANARY_UNIT" User "$ACCOUNT "
+    check_property "$CANARY_UNIT" Group "$ACCOUNT "
+    check_property "$CANARY_UNIT" SupplementaryGroups ""
+    check_property "$CANARY_UNIT" CapabilityBoundingSet ""
+    check_property "$CANARY_UNIT" AmbientCapabilities ""
+    check_property "$CANARY_UNIT" ReadOnlyPaths "/dev/shm /run $OPENCANARY_LOG_DIR "
+    check_property "$CANARY_UNIT" PrivateNetwork "yes "
+    check_property "$CANARY_UNIT" RestrictAddressFamilies "af_unix "
+    check_property "$CANARY_UNIT" IPAddressDeny "$CANARY_IP_DENY "
+}
+
 check_loaded_units() {
     local collector="ostyr-site-collector@$INSTANCE.service"
     local health="ostyr-site-collector-health@$INSTANCE.service"
@@ -793,12 +956,8 @@ check_loaded_units() {
 }
 
 check_opencanary_address() {
-    local first_octet
     check_ipv4 "$ADDRESS" "--address"
-    [ "$ADDRESS" != 0.0.0.0 ] || fail "--address is 0.0.0.0: give the LAN address of this host"
-    [ "$ADDRESS" != 255.255.255.255 ] || fail "--address is the broadcast address"
-    first_octet="${ADDRESS%%.*}"
-    [ "$first_octet" -lt "$MULTICAST_FIRST_OCTET_MIN" ] || [ "$first_octet" -gt "$MULTICAST_FIRST_OCTET_MAX" ] || fail "--address is a multicast address"
+    refuse_special_address "$ADDRESS" "--address"
     "$DEST/usr/bin/ip" -4 -o addr show | awk '{ sub(/\/.*/, "", $4); print $4 }' | grep -Fxq -- "$ADDRESS" ||
         fail "--address $ADDRESS is not an address of this host (ip -4 -o addr)"
 }
@@ -816,16 +975,7 @@ check_opencanary_arguments() {
 }
 
 refuse_planted_opencanary_units() {
-    local unit_directory
-    for unit_directory in "${OTHER_UNIT_DIRS[@]}" "$SYSTEM_UNIT_DIR"; do
-        ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT.d" || fail "$OPENCANARY_UNIT.d already exists in $unit_directory"
-        if [ "$unit_directory" = "$SYSTEM_UNIT_DIR" ]; then
-            ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT" || { [ -f "$DEST$unit_directory/$OPENCANARY_UNIT" ] && [ ! -L "$DEST$unit_directory/$OPENCANARY_UNIT" ]; } ||
-                fail "$OPENCANARY_UNIT in $unit_directory is not a regular file"
-        else
-            ! exists_or_link "$DEST$unit_directory/$OPENCANARY_UNIT" || fail "$OPENCANARY_UNIT already exists in $unit_directory"
-        fi
-    done
+    refuse_planted_single_unit "$OPENCANARY_UNIT"
 }
 
 read_opencanary_config() {
@@ -1038,6 +1188,22 @@ install_opencanary() {
     fi
 }
 
+install_canary() {
+    local binary="$DEST$BIN_DIR/$CANARY_BINARY" settings="$DEST$CONFIG_DIR/$INSTANCE.yaml" unit="$DEST$UNIT_DIR/$CANARY_UNIT"
+    local action=start
+    { cmp -s "$WORK/stage$BIN_DIR/$CANARY_BINARY" "$binary" && cmp -s "$WORK/settings.yaml" "$settings" && cmp -s "$WORK/render/$CANARY_UNIT" "$unit"; } || action=restart
+    place_file "$WORK/stage$BIN_DIR/$CANARY_BINARY" "$binary" 755
+    place_file "$WORK/settings.yaml" "$settings" 640 "$ACCOUNT_GID"
+    place_file "$WORK/render/$CANARY_UNIT" "$unit" 644
+    stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$settings" "$binary" "$unit"
+    if service_managed; then
+        "$SYSTEMCTL" daemon-reload
+        check_loaded_canary_unit
+        "$SYSTEMCTL" enable "$CANARY_UNIT"
+        "$SYSTEMCTL" "$action" "$CANARY_UNIT"
+    fi
+}
+
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ $# -ge 1 ] || fail "$USAGE"
 readonly STAGE_ARG="$1"
@@ -1058,6 +1224,7 @@ while [ $# -gt 0 ]; do
         --lease-file) [ $# -ge 2 ] || fail "$USAGE"; LEASE_FILES+=("$2"); shift 2 ;;
         --address) [ $# -ge 2 ] || fail "$USAGE"; ADDRESS="$2"; shift 2 ;;
         --config) [ $# -ge 2 ] || fail "$USAGE"; CONFIG_ARG="$2"; shift 2 ;;
+        --port) fail "--port is refused: --listen holds the port of a listener, and the ports of the canary are in the --config file of the kind opencanary" ;;
         --tenant) fail "--tenant is refused: the tenant is the one of $AGENT_CONFIG" ;;
         *) fail "$USAGE" ;;
     esac
@@ -1071,6 +1238,9 @@ if [ "$KIND" = kea ]; then
 elif [ "$KIND" = opencanary ]; then
     LEAVES=(log)
     check_opencanary_arguments
+elif [ "$KIND" = canary ]; then
+    LEAVES=("${CANARY_STATE_LEAVES[@]}")
+    check_canary_arguments
 else
     [ "${#LEASE_FILES[@]}" -eq 0 ] || fail "--lease-file is for the kind kea only"
     [ -n "$LISTEN" ] || fail "$USAGE"
@@ -1098,7 +1268,7 @@ mkdir "$WORK/stage" "$WORK/render"
 cp -a "$SOURCE/." "$WORK/stage/"
 refuse_unsafe_entries "$WORK/stage"
 ! grep -qvxE "$SUMS_LINE" "$WORK/stage/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
-[ "$(sed -E 's/^[0-9a-f]{64}  //' "$WORK/stage/SHA256SUMS" | sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
+[ "$(sed -E 's/^[0-9a-f]{64}  //' "$WORK/stage/SHA256SUMS" | sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the four installed files"
 (cd "$WORK/stage" && sha256sum -c --strict --quiet SHA256SUMS) || fail "the stage does not match its SHA256SUMS"
 
 if [ "$KIND" = opencanary ]; then
@@ -1106,6 +1276,12 @@ if [ "$KIND" = opencanary ]; then
 elif [ "$KIND" = kea ]; then
     render_kea_settings >"$WORK/settings.yaml"
     render_kea_unit >"$WORK/render/$KEA_UNIT"
+elif [ "$KIND" = canary ]; then
+    read_canary_address
+    check_canary_log_directory
+    check_canary_state_ancestors
+    render_canary_settings >"$WORK/settings.yaml"
+    render_canary_unit >"$WORK/render/$CANARY_UNIT"
 else
     render_settings >"$WORK/settings.yaml"
     render_collector_unit >"$WORK/render/$COLLECTOR_UNIT"
@@ -1136,6 +1312,8 @@ if [ "$KIND" = kea ]; then
         "$SYSTEMCTL" enable "$KEA_UNIT"
         "$SYSTEMCTL" start "$KEA_UNIT"
     fi
+elif [ "$KIND" = canary ]; then
+    install_canary
 else
     place_file "$WORK/stage$BIN_DIR/$COLLECTOR_BINARY" "$DEST$BIN_DIR/$COLLECTOR_BINARY" 755
     place_file "$WORK/stage$BIN_DIR/$HEALTH_BINARY" "$DEST$BIN_DIR/$HEALTH_BINARY" 755

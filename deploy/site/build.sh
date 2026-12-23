@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: deploy/site/build.sh <stage dir>
-# Builds the musl ostyr-site-collector, ostyr-site-kea and ostyr-healthcheck (cargo under env -i with a fixed environment, into a fresh target directory) and stages them as
+# Builds the musl ostyr-site-collector, ostyr-site-kea, ostyr-site-canary and ostyr-healthcheck (cargo under env -i with a fixed environment, into a fresh target directory) and stages them as
 # <stage>/usr/local/bin/<name> with SHA256SUMS, the input of install.sh. The stage must not exist. RESIDUAL: the builder's passwd home (cargo, rustup) is trusted.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -8,7 +8,7 @@ umask 022
 LC_ALL=C
 
 readonly MUSL_TARGET=x86_64-unknown-linux-musl
-readonly BINARIES=(ostyr-site-collector ostyr-site-kea ostyr-healthcheck)
+readonly BINARIES=(ostyr-site-collector ostyr-site-kea ostyr-site-canary ostyr-healthcheck)
 
 fail() {
     echo "site-build: $1" >&2

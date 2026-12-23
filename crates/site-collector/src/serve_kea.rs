@@ -3,13 +3,14 @@ use crate::dirfs::{directory_facts, open_directory, write_text_atomic};
 use crate::error::KeaServeError;
 use crate::kea::{append_lines, kea_round, log_counts, start_follower};
 use crate::kea_model::{KeaIo, KeaLimits, KeaRuntime, KeaSettings, MAX_INTERVAL_SECONDS, MAX_LEASE_FILES, MAX_ROUNDS, MIN_INTERVAL_SECONDS};
+use crate::listen_settings::is_subject_tenant;
 use crate::serve::{absolute_target, error_chain, signal_events};
 use crate::serve_model::ServiceEvent;
 use crate::spool::check_directory;
 use crate::types::{ClockFn, DirHandle, EventFn};
 use arc_swap::ArcSwap;
 use core_audit::log::{append_declared, open_file_log};
-use core_audit::tenant::{is_reserved_tenant, is_valid_tenant_grammar, AUDIT_TENANT};
+use core_audit::tenant::AUDIT_TENANT;
 use core_config::load::load_file;
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, Subscriber, RELOAD_DECLARED_KEYS};
 use core_config::types::{BoxError, ConfigState, SharedAuditFn};
@@ -57,14 +58,15 @@ fn check_absolute(name: &'static str, path: &str) -> Result<(), KeaServeError> {
 
 /// Every setting checked before anything is opened: tenant grammar with no dot (a NATS subject token), absolute paths, one or two distinct lease files.
 pub fn validate_settings(settings: &KeaSettings) -> Result<(), KeaServeError> {
-    let tenant_ok = is_valid_tenant_grammar(&settings.tenant) && !is_reserved_tenant(&settings.tenant) && !settings.tenant.contains('.');
     let files = settings.lease_files.len();
     let distinct = settings
         .lease_files
         .iter()
         .enumerate()
         .all(|(index, file)| settings.lease_files.iter().skip(index + 1).all(|other| other != file));
-    tenant_ok.then_some(()).ok_or(KeaServeError::Invalid("tenant"))?;
+    is_subject_tenant(&settings.tenant)
+        .then_some(())
+        .ok_or(KeaServeError::Invalid("tenant"))?;
     (1..=MAX_LEASE_FILES)
         .contains(&files)
         .then_some(())

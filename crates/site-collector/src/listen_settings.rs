@@ -58,6 +58,12 @@ pub fn parse_listen(text: &str) -> Result<SocketAddr, ListenError> {
 }
 
 
+/// A customer tenant name that is also one NATS subject token: no dot.
+pub fn is_subject_tenant(name: &str) -> bool {
+    is_customer_tenant(name) && !name.contains('.')
+}
+
+
 /// The socket address when the whole snapshot is acceptable: a tenant, valid limits, a parsable address.
 pub fn validate_settings(settings: &ListenerSettings) -> Result<SocketAddr, ListenError> {
     is_customer_tenant(&settings.tenant).then_some(()).ok_or(ListenError::BadTenant)?;
