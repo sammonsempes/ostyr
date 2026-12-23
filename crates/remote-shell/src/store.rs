@@ -13,7 +13,7 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "remote_shell";
 
 
-pub const MIGRATIONS: [Migration; 13] = [
+pub const MIGRATIONS: [Migration; 14] = [
     Migration {
         version: "rshell_0001",
         sql: include_str!("../migrations/rshell_0001.sql"),
@@ -65,6 +65,10 @@ pub const MIGRATIONS: [Migration; 13] = [
     Migration {
         version: "rshell_0013",
         sql: include_str!("../migrations/rshell_0013.sql"),
+    },
+    Migration {
+        version: "rshell_0014",
+        sql: include_str!("../migrations/rshell_0014.sql"),
     },
 ];
 

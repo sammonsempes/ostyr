@@ -60,6 +60,31 @@ pub struct SessionRow {
 }
 
 
+/// What the signed order allows one session, whatever the policy says since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedBounds {
+    pub expires_at: i64,
+    pub max_seconds: i64,
+}
+
+
+/// An open row with its own bounds; `None` when no order was ever signed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRow {
+    pub row: SessionRow,
+    pub bounds: Option<SignedBounds>,
+}
+
+
+/// The tenant's open rows, oldest first; `skipped` rows were refused by the serving check, `truncated` says more rows exist than were read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenRows {
+    pub rows: Vec<OpenRow>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListFilter {
     pub asset: Option<String>,

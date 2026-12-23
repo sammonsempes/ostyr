@@ -8,11 +8,13 @@ use common::types::{TestError, TestResult};
 use core_audit::log::{new_log, no_sync, AuditLog};
 use core_audit::model::{ActorKind, Outcome, Record, GENESIS_HASH};
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
-use remote_shell::bridge::{close_stale, is_stale};
+use remote_shell::bridge::close_stale;
 use remote_shell::bridge_model::{StaleParts, StaleSweep};
 use remote_shell::error::StoreError;
-use remote_shell::open_store::{CLOSE_ABANDONED_SQL, CLOSE_UNPROVED_SQL, CLOSE_WITHOUT_RECORDING_SQL};
-use remote_shell::policy::ValidatedPolicy;
+use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
+use remote_shell::open_store::{
+    open_rows, CEILING_SECONDS, CLOSE_ABANDONED_SQL, CLOSE_UNPROVED_SQL, CLOSE_WITHOUT_RECORDING_SQL, MAX_OPEN_ROWS, OPEN_ROWS_SQL,
+};
 use remote_shell::recording::{
     chain_close, chain_open, chain_push, encode_frame, frame_hash, read_good_part, Direction, FramePayload, Header, Limits,
     DEFAULT_MAX_RECORDING_BYTES, MAX_FRAME_BYTES, MAX_RECORDING_BYTES_CEILING,
@@ -21,8 +23,9 @@ use remote_shell::recording_files::open_recording_dir;
 use remote_shell::recording_files_model::{FilesError, RecordingDir};
 use remote_shell::recording_read::{prove_recording, read_recording_file};
 use remote_shell::recording_read_model::{HashVerdict, OpenedRecording, ReadError, ReadParts, READ_LIMITS};
-use remote_shell::store::SESSION_SQL;
-use remote_shell::store_model::{Cell, Param, SessionRow, Statement};
+use remote_shell::sign::SIGN_LIFETIME_SECONDS;
+use remote_shell::store::{MIGRATIONS, SESSION_SQL};
+use remote_shell::store_model::{Cell, OpenRow, OpenRows, Param, SessionRow, SignedBounds, Statement};
 use remote_shell::types::{ChainHash, Row, Seconds, StoreFuture};
 use rustix::fs::{mknodat, FileType, Mode, CWD};
 use rustix::io::{fcntl_getfd, FdFlags};
@@ -134,6 +137,28 @@ const ASKED: usize = 3;
 const LINE_PARTS: usize = 3;
 
 
+const HOUR: Seconds = 3_600;
+
+
+const REFUSED: usize = 2;
+
+
+const SIGNED_WELL: u32 = 2;
+
+
+const EIGHT_HOURS: Seconds = 28_800;
+
+
+const LOWERED_MAX: Seconds = 600;
+
+
+const SIGNED_AFTER: Seconds = 10;
+
+
+/// Written out: a changed bound fails here.
+const OPEN_ROWS_BOUND: usize = 4_096;
+
+
 /// The dispatcher every test registers first: a callsite is then never cached as unwanted before the capture below.
 static LOGGING: LazyLock<bool> =
     LazyLock::new(|| tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_writer(io::sink).finish()).is_ok());
@@ -164,10 +189,21 @@ struct Kept {
 }
 
 
+/// One signed record: its tenant, session and the two values the sweep reads, each possibly missing.
+#[derive(Clone, Debug)]
+struct Signed {
+    tenant: String,
+    id: String,
+    expires_at: Option<i64>,
+    max_seconds: Option<i64>,
+}
+
+
 /// The register: it applies the parameters it was given.
 #[derive(Default)]
 struct Register {
     rows: Mutex<Vec<Kept>>,
+    signed: Mutex<Vec<Signed>>,
     asked: Mutex<Vec<&'static str>>,
     failing: Mutex<Option<String>>,
 }
@@ -366,8 +402,51 @@ fn apply_close(entry: &mut Kept, sql: &str, rest: &[Param]) -> Result<(), StoreE
 }
 
 
+fn sign(bench: &Bench, tenant: &str, id: &str, max_seconds: Seconds) {
+    locked(&bench.register.signed).push(Signed {
+        tenant: tenant.to_owned(),
+        id: id.to_owned(),
+        expires_at: Some(OPENED + SIGNED_AFTER + SIGN_LIFETIME_SECONDS),
+        max_seconds: Some(max_seconds),
+    });
+}
+
+
+/// `OPEN_ROWS_SQL` over the fake's rows: open, of the tenant, oldest first, each beside its own tenant's signed record, cut at the limit.
+fn list_open(register: &Register, tenant: &str, limit: i64) -> Result<Vec<Row>, StoreError> {
+    let wanted = usize::try_from(limit).map_err(|_negative| StoreError::BadRow { column: "limit" })?;
+    let mut open: Vec<SessionRow> = locked(&register.rows)
+        .iter()
+        .filter(|entry| entry.tenant == tenant && entry.row.closed_at.is_none())
+        .map(|entry| entry.row.clone())
+        .collect();
+    open.sort_by(|left, right| (left.opened_at, &left.session_id).cmp(&(right.opened_at, &right.session_id)));
+    let signed = locked(&register.signed);
+    let int = |value: Option<i64>| value.map_or(Cell::Null, Cell::Int);
+    Ok(open
+        .iter()
+        .take(wanted)
+        .map(|row| {
+            let record = signed.iter().find(|record| record.tenant == tenant && record.id == row.session_id);
+            let mut cells = session_cells(row);
+            cells.push(int(record.and_then(|found| found.expires_at)));
+            cells.push(int(record.and_then(|found| found.max_seconds)));
+            cells
+        })
+        .collect())
+}
+
+
 fn register_reply(register: &Register, tenant: &str, wanted: &Statement) -> Result<Vec<Row>, StoreError> {
     locked(&register.asked).push(wanted.sql);
+    match (wanted.sql, wanted.params.as_slice()) {
+        (OPEN_ROWS_SQL, [Param::Int(limit)]) => list_open(register, tenant, *limit),
+        _other => session_reply(register, tenant, wanted),
+    }
+}
+
+
+fn session_reply(register: &Register, tenant: &str, wanted: &Statement) -> Result<Vec<Row>, StoreError> {
     let Some(Param::Text(id)) = wanted.params.first() else {
         Err(StoreError::BadRow { column: "params" })?
     };
@@ -396,24 +475,30 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 
-fn stale_rows(bench: &Bench, rows: &[SessionRow]) -> Result<StaleSweep, TestError> {
+fn listed_open(bench: &Bench) -> Result<OpenRows, TestError> {
+    let mut exec = fake_register(&bench.register);
+    Ok(runtime()?.block_on(open_rows(&mut exec, &tenant_scope(TENANT)?))?)
+}
+
+
+fn stale_rows(bench: &Bench, rows: &[OpenRow], now: Seconds) -> Result<StaleSweep, TestError> {
     let mut exec = fake_register(&bench.register);
     let parts = StaleParts {
         dir: &bench.dir,
         exec: &mut exec,
     };
-    Ok(runtime()?.block_on(close_stale(parts, &tenant_scope(TENANT)?, rows, &ValidatedPolicy::default(), NOW)))
+    Ok(runtime()?.block_on(close_stale(parts, &tenant_scope(TENANT)?, rows, now)))
 }
 
 
-/// The sweep over the tenant's own rows, as the platform lists them.
+/// The sweep over the tenant's own open rows, as the platform's tick does it.
+fn stale_at(bench: &Bench, now: Seconds) -> Result<StaleSweep, TestError> {
+    stale_rows(bench, &listed_open(bench)?.rows, now)
+}
+
+
 fn stale(bench: &Bench) -> Result<StaleSweep, TestError> {
-    let rows: Vec<SessionRow> = locked(&bench.register.rows)
-        .iter()
-        .filter(|entry| entry.tenant == TENANT)
-        .map(|entry| entry.row.clone())
-        .collect();
-    stale_rows(bench, &rows)
+    stale_at(bench, NOW)
 }
 
 
@@ -693,8 +778,7 @@ fn a_live_row_is_left_alone_and_one_failure_never_stops_the_sweep() -> TestResul
         opened_at: NOW - 1,
         ..open_row(THIRD_ID)
     };
-    assert!(!is_stale(&live, &ValidatedPolicy::default(), NOW));
-    let listed = [open_row(ID), open_row(OTHER_ID), live.clone(), closed_row(FOURTH_ID), open_row(FIFTH_ID)];
+    let listed = [open_row(ID), open_row(OTHER_ID), live.clone(), closed_row(FOURTH_ID), open_row(FIFTH_ID)].map(|row| OpenRow { row, bounds: None });
     let bench = bench(vec![
         kept(TENANT, open_row(ID)),
         kept(TENANT, closed_row(OTHER_ID)),
@@ -709,10 +793,181 @@ fn a_live_row_is_left_alone_and_one_failure_never_stops_the_sweep() -> TestResul
         failed: 1,
         ..StaleSweep::default()
     };
-    assert_eq!(stale_rows(&bench, &listed)?, expected);
+    assert_eq!(stale_rows(&bench, &listed, NOW)?, expected);
     assert_eq!(found(&bench, OTHER_ID)?, kept(TENANT, closed_row(OTHER_ID)));
     assert_eq!(found(&bench, THIRD_ID)?, kept(TENANT, live));
     assert_eq!(locked(&bench.register.asked).len(), ASKED);
+    Ok(())
+}
+
+
+/// The deadline of a row signed `SIGNED_AFTER` its opening for `max_seconds`.
+fn signed_deadline(max_seconds: Seconds) -> Seconds {
+    OPENED + SIGNED_AFTER + SIGN_LIFETIME_SECONDS + max_seconds + MAX_CLOCK_SKEW_SECONDS
+}
+
+
+/// Two sessions signed before and after a reload of the policy: whichever of the two maxima is live, each row keeps its own.
+#[test]
+fn a_reload_of_the_policy_never_moves_the_deadline_of_an_open_session() -> TestResult {
+    let bench = bench(vec![kept(TENANT, open_row(ID)), kept(TENANT, open_row(OTHER_ID))])?;
+    sign(&bench, TENANT, ID, EIGHT_HOURS);
+    sign(&bench, TENANT, OTHER_ID, LOWERED_MAX);
+    assert_eq!(stale_at(&bench, signed_deadline(LOWERED_MAX))?, StaleSweep::default());
+    let first = StaleSweep {
+        abandoned_no_file: 1,
+        ..one_closed()
+    };
+    assert_eq!(stale_at(&bench, signed_deadline(LOWERED_MAX) + 1)?, first);
+    assert!(found(&bench, OTHER_ID)?.row.closed_at.is_some());
+    assert_eq!(stale_at(&bench, OPENED + HOUR)?, StaleSweep::default());
+    assert_eq!(stale_at(&bench, signed_deadline(EIGHT_HOURS))?, StaleSweep::default());
+    assert_eq!(found(&bench, ID)?.row, open_row(ID));
+    assert_eq!(stale_at(&bench, signed_deadline(EIGHT_HOURS) + 1)?, first);
+    assert_eq!(found(&bench, ID)?.row.closed_at, Some(signed_deadline(EIGHT_HOURS) + 1));
+    Ok(())
+}
+
+
+#[test]
+fn another_tenants_signed_record_under_the_same_id_is_never_read() -> TestResult {
+    let bench = bench(vec![kept(TENANT, open_row(ID)), kept(OTHER_TENANT, open_row(ID))])?;
+    sign(&bench, OTHER_TENANT, ID, LOWERED_MAX);
+    let bounds: Vec<Option<SignedBounds>> = listed_open(&bench)?.rows.iter().map(|open| open.bounds).collect();
+    assert_eq!(bounds, vec![None]);
+    let largest = OPENED + SIGN_LIFETIME_SECONDS + CEILING_SECONDS + MAX_CLOCK_SKEW_SECONDS;
+    assert_eq!(stale_at(&bench, largest)?, StaleSweep::default());
+    assert_eq!(stale_at(&bench, largest + 1)?.closed, 1);
+    let foreign = locked(&bench.register.rows).iter().find(|entry| entry.tenant == OTHER_TENANT).cloned();
+    assert_eq!(foreign, Some(kept(OTHER_TENANT, open_row(ID))));
+    Ok(())
+}
+
+
+fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    (captured, tracing::subscriber::set_default(subscriber))
+}
+
+
+fn flood(count: i64) -> Vec<Kept> {
+    (0..count)
+        .map(|age| {
+            let row = SessionRow {
+                opened_at: OPENED - age,
+                ..open_row(&format!("{age:032x}"))
+            };
+            kept(TENANT, row)
+        })
+        .collect()
+}
+
+
+#[test]
+fn a_flood_of_open_rows_is_cut_at_the_bound_oldest_first_and_named() -> TestResult {
+    assert_eq!(usize::try_from(MAX_OPEN_ROWS)?, OPEN_ROWS_BOUND);
+    let bound = i64::from(MAX_OPEN_ROWS);
+    let (captured, _capturing) = capture();
+    let full = listed_open(&bench(flood(bound))?)?;
+    assert_eq!((full.rows.len(), full.skipped, full.truncated), (OPEN_ROWS_BOUND, 0, false));
+    assert!(locked(&captured.text).is_empty());
+    let cut = listed_open(&bench(flood(bound + 1))?)?;
+    assert_eq!((cut.rows.len(), cut.skipped, cut.truncated), (OPEN_ROWS_BOUND, 0, true));
+    assert_eq!(cut.rows.first().map(|open| open.row.opened_at), Some(OPENED - bound));
+    assert_eq!(cut.rows.last().map(|open| open.row.opened_at), Some(OPENED - 1));
+    let text = String::from_utf8_lossy(&locked(&captured.text)).into_owned();
+    assert!(
+        text.contains("ERROR") && text.contains("max_open_rows=4096") && text.contains(TENANT),
+        "{text}"
+    );
+    assert_eq!(text.lines().count(), 1, "{text}");
+    Ok(())
+}
+
+
+/// A half record, a maximum outside the table's CHECK and a row outside the grammar: each is refused alone, counted, logged and never closed.
+#[test]
+fn a_row_or_a_signed_record_no_writer_makes_is_refused_alone_and_counted() -> TestResult {
+    let expiry = Some(OPENED + SIGN_LIFETIME_SECONDS);
+    let refused = [
+        (expiry, None),
+        (None, Some(LOWERED_MAX)),
+        (expiry, Some(0)),
+        (expiry, Some(CEILING_SECONDS + 1)),
+    ];
+    for (expires_at, max_seconds) in refused {
+        let hostile = SessionRow {
+            requester: "al ice".to_owned(),
+            ..open_row(THIRD_ID)
+        };
+        let bench = bench(vec![
+            kept(TENANT, open_row(ID)),
+            kept(TENANT, open_row(OTHER_ID)),
+            kept(TENANT, hostile),
+            kept(TENANT, open_row(FOURTH_ID)),
+        ])?;
+        locked(&bench.register.signed).push(Signed {
+            tenant: TENANT.to_owned(),
+            id: ID.to_owned(),
+            expires_at,
+            max_seconds,
+        });
+        sign(&bench, TENANT, OTHER_ID, 1);
+        sign(&bench, TENANT, FOURTH_ID, CEILING_SECONDS);
+        let (captured, capturing) = capture();
+        let open = listed_open(&bench)?;
+        drop(capturing);
+        let bounds: Vec<Option<i64>> = open.rows.iter().map(|kept| kept.bounds.map(|signed| signed.max_seconds)).collect();
+        assert_eq!(bounds, vec![Some(CEILING_SECONDS), Some(1)], "{expires_at:?} {max_seconds:?}");
+        assert_eq!((open.skipped, open.truncated), (REFUSED, false));
+        let text = String::from_utf8_lossy(&locked(&captured.text)).into_owned();
+        assert!(text.contains("ERROR") && text.contains("skipped=2") && !text.contains("al ice"), "{text}");
+        assert_eq!(stale(&bench)?.closed, SIGNED_WELL);
+        assert_eq!(found(&bench, ID)?.row, open_row(ID));
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_register_that_fails_gives_no_list_of_open_rows() -> TestResult {
+    let mut failing = |_scope: &TenantScope, _wanted: Statement| -> StoreFuture { Box::pin(ready(Err(StoreError::BadCursor))) };
+    let listed = runtime()?.block_on(open_rows(&mut failing, &tenant_scope(TENANT)?));
+    assert!(matches!(listed, Err(StoreError::BadCursor)));
+    let mut wrong = |_scope: &TenantScope, _wanted: Statement| -> StoreFuture {
+        let mut cells = session_cells(&open_row(ID));
+        cells.push(Cell::Text("soon".to_owned()));
+        cells.push(Cell::Int(1));
+        let short = session_cells(&open_row(OTHER_ID));
+        let mut unreadable = session_cells(&open_row(THIRD_ID));
+        unreadable.push(Cell::Int(1));
+        unreadable.push(Cell::Unreadable);
+        Box::pin(ready(Ok(vec![cells, short, unreadable])))
+    };
+    let odd = runtime()?.block_on(open_rows(&mut wrong, &tenant_scope(TENANT)?))?;
+    assert_eq!((odd.rows.len(), odd.skipped), (0, ASKED));
+    Ok(())
+}
+
+
+#[test]
+fn the_open_rows_statement_and_its_index_are_pinned_whole() -> TestResult {
+    assert_eq!(
+        OPEN_ROWS_SQL,
+        "SELECT s.session_id, s.requester, s.asset, s.ticket, s.opened_at, s.closed_at, s.close_reason, s.recording_frames, s.recording_hash, \
+         s.recording_bytes, s.recording_partial_hash, s.recording_partial_bytes, s.recording_deleted_at, b.expires_at, b.max_seconds \
+         FROM remote_shell_sessions s LEFT JOIN LATERAL (SELECT g.expires_at, g.max_seconds FROM remote_shell_signed g \
+         WHERE g.tenant = s.tenant AND g.session_id = s.session_id LIMIT 1) b ON true \
+         WHERE (s.tenant || '') = $1 AND s.closed_at IS NULL ORDER BY s.opened_at, s.session_id LIMIT $2"
+    );
+    let migration = MIGRATIONS.last().ok_or("no migration")?;
+    assert_eq!(migration.version, "rshell_0014");
+    assert_eq!(
+        migration.sql,
+        "CREATE INDEX IF NOT EXISTS remote_shell_sessions_open ON remote_shell_sessions ((tenant || ''), opened_at, session_id) WHERE closed_at IS NULL;\n"
+    );
     Ok(())
 }
 

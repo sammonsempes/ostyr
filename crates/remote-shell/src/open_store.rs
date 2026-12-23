@@ -1,15 +1,37 @@
 use crate::audit::escape_cut;
 use crate::error::{RequestError, StoreError};
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
+use crate::policy::CEILING_MAX_DURATION_SECONDS;
 use crate::recording::GoodPart;
 use crate::request::{check_now, check_request_id, check_requester_of, REQUEST_LIFETIME_SECONDS};
-use crate::serve::serve_row;
+use crate::serve::{refuse_unless, serve_row};
 use crate::session::CloseReason;
-use crate::store::{check_reference, reason_token, run, to_i64};
-use crate::store_model::{Param, SessionRow, Statement};
-use crate::types::{Row, Seconds};
-use core_pg::scope::TenantScope;
+use crate::store::{check_reference, optional_int, reason_token, run, to_i64};
+use crate::store_model::{OpenRow, OpenRows, Param, SessionRow, SignedBounds, Statement};
+use crate::types::{Row, Seconds, StoreExec};
+use core_pg::scope::{tenant_of, TenantScope};
 use std::future::Future;
+
+
+pub const CEILING_SECONDS: Seconds = CEILING_MAX_DURATION_SECONDS as Seconds;
+
+
+/// Open rows one sweep reads at most: twice the sessions a tenant can open in a day, so live rows never hide a stale one.
+pub const MAX_OPEN_ROWS: u32 = 4_096;
+
+
+pub const COL_SIGNED_EXPIRES_AT: usize = 13;
+
+
+pub const COL_SIGNED_MAX_SECONDS: usize = 14;
+
+
+/// Params `$2` limit: the open rows, oldest first, in the columns of `LIST_SQL`, each with the bounds of its own signed order; `tenant || ''` leaves the planner the index of `rshell_0014` alone.
+pub const OPEN_ROWS_SQL: &str = "SELECT s.session_id, s.requester, s.asset, s.ticket, s.opened_at, s.closed_at, s.close_reason, s.recording_frames, \
+    s.recording_hash, s.recording_bytes, s.recording_partial_hash, s.recording_partial_bytes, s.recording_deleted_at, b.expires_at, b.max_seconds \
+    FROM remote_shell_sessions s LEFT JOIN LATERAL (SELECT g.expires_at, g.max_seconds FROM remote_shell_signed g \
+    WHERE g.tenant = s.tenant AND g.session_id = s.session_id LIMIT 1) b ON true \
+    WHERE (s.tenant || '') = $1 AND s.closed_at IS NULL ORDER BY s.opened_at, s.session_id LIMIT $2";
 
 
 /// Params `$2` request id, `$3` requester, `$4` now, `$5` lifetime, `$6` clock skew: the request moves to used and the register row opens in one statement, or neither does.
@@ -149,4 +171,47 @@ where
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     close_unproved(exec, scope, session_id, reason, now, None).await
+}
+
+
+/// Half a signed record, or a maximum no signer can write, is refused: it would close a running session early.
+pub fn signed_bounds(row: &Row) -> Result<Option<SignedBounds>, StoreError> {
+    let expires_at = optional_int(row, COL_SIGNED_EXPIRES_AT, "expires_at")?;
+    let max_seconds = optional_int(row, COL_SIGNED_MAX_SECONDS, "max_seconds")?;
+    refuse_unless("max_seconds", expires_at.is_some() == max_seconds.is_some())?;
+    refuse_unless("max_seconds", max_seconds.is_none_or(|seconds| (1..=CEILING_SECONDS).contains(&seconds)))?;
+    Ok(expires_at.zip(max_seconds).map(|(expires, longest)| SignedBounds {
+        expires_at: expires,
+        max_seconds: longest,
+    }))
+}
+
+
+pub fn open_row(row: &Row) -> Result<OpenRow, StoreError> {
+    Ok(OpenRow {
+        row: serve_row(row)?,
+        bounds: signed_bounds(row)?,
+    })
+}
+
+
+/// The tenant's open rows for the stale sweep; a row refused alone is counted, and a list cut at `MAX_OPEN_ROWS` is never silent.
+pub async fn open_rows(mut exec: &mut StoreExec<'_>, scope: &TenantScope) -> Result<OpenRows, StoreError> {
+    let fetched = run(&mut exec, scope, OPEN_ROWS_SQL, vec![Param::Int(i64::from(MAX_OPEN_ROWS) + 1)]).await?;
+    let wanted = MAX_OPEN_ROWS as usize;
+    let truncated = fetched.len() > wanted;
+    let served: Vec<Result<OpenRow, StoreError>> = fetched.iter().take(wanted).map(open_row).collect();
+    let skipped = served.iter().filter(|outcome| outcome.is_err()).count();
+    let tenant = tenant_of(scope);
+    if truncated {
+        tracing::error!(tenant, max_open_rows = MAX_OPEN_ROWS, "open sessions left unread");
+    }
+    if skipped > 0 {
+        tracing::error!(tenant, skipped, "open sessions refused");
+    }
+    Ok(OpenRows {
+        rows: served.into_iter().flatten().collect(),
+        skipped,
+        truncated,
+    })
 }

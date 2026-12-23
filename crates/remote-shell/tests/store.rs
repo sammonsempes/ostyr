@@ -751,12 +751,12 @@ fn the_second_migration_refuses_truncate_and_pins_the_reason_tokens() -> TestRes
 const THIRD_MIGRATION: usize = 2;
 
 
-const LAST_MIGRATION: usize = 12;
+const RECORDING_MIGRATION: usize = 12;
 
 
 #[test]
-fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
-    let last = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?;
+fn the_recording_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
+    let last = MIGRATIONS.get(RECORDING_MIGRATION).ok_or("no recording migration")?;
     assert_eq!(last.version, "rshell_0013");
     assert!(last.sql.contains("DROP CONSTRAINT IF EXISTS remote_shell_sessions_close_reason_token"));
     let listed = last
@@ -778,7 +778,7 @@ fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestRe
 /// The statements themselves run on a real PostgreSQL in `tests/recording-live.sh`.
 #[test]
 fn the_recording_migration_can_run_twice_and_compares_whole_rows_after_the_close() -> TestResult {
-    let sql = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?.sql;
+    let sql = MIGRATIONS.get(RECORDING_MIGRATION).ok_or("no recording migration")?.sql;
     let count = |text: &str| sql.matches(text).count();
     assert_eq!(count("ADD COLUMN"), count("ADD COLUMN IF NOT EXISTS"));
     assert_eq!(count("CREATE INDEX"), count("CREATE INDEX IF NOT EXISTS"));
@@ -818,7 +818,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0010",
             "rshell_0011",
             "rshell_0012",
-            "rshell_0013"
+            "rshell_0013",
+            "rshell_0014"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());

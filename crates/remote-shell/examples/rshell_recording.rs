@@ -36,6 +36,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const BEFORE_RECORDING_MIGRATIONS: usize = 12;
 
 
+const THROUGH_RECORDING_MIGRATIONS: usize = 13;
+
+
 const KEPT_ID: &str = "00000000000000000000000000000001";
 
 
@@ -176,10 +179,11 @@ async fn prove_migration(client: &Client) -> Result<(), Box<dyn std::error::Erro
     let mut out = stdout();
     migrate(client, MIGRATION_NAMESPACE, &MIGRATIONS[..BEFORE_RECORDING_MIGRATIONS], DEADLINE).await?;
     client.batch_execute(SEED).await?;
-    let applied = migrate(client, MIGRATION_NAMESPACE, &MIGRATIONS, DEADLINE).await?;
+    let applied = migrate(client, MIGRATION_NAMESPACE, &MIGRATIONS[..THROUGH_RECORDING_MIGRATIONS], DEADLINE).await?;
     writeln!(out, "migrated_populated applied={applied:?}")?;
-    let sql = MIGRATIONS.last().ok_or("no migration")?.sql;
+    let sql = MIGRATIONS.get(BEFORE_RECORDING_MIGRATIONS).ok_or("no migration")?.sql;
     client.batch_execute(sql).await?;
+    migrate(client, MIGRATION_NAMESPACE, &MIGRATIONS, DEADLINE).await?;
     writeln!(out, "applied_again ok")?;
     for (name, session, columns) in EDITS {
         let text = format!("UPDATE remote_shell_sessions SET {columns} WHERE tenant = 'old' AND session_id = '{session}'");

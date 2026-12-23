@@ -5,8 +5,8 @@ use crate::bridge_model::{
 };
 use crate::error::StoreError;
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
-use crate::open_store::{close_abandoned, close_unproved};
-use crate::policy::{policy_of, ValidatedPolicy};
+use crate::open_store::{close_abandoned, close_unproved, CEILING_SECONDS};
+use crate::policy::ValidatedPolicy;
 use crate::recorder::{recorder_finish, recorder_send};
 use crate::recorder_model::{FinishReport, Recorder, RecorderError, SendFault, RECORDER_FINISH_DEADLINE_SECONDS, RECORDER_SEND_DEADLINE_SECONDS};
 use crate::recording::{chain_close, chain_open, chain_push, Direction, FrameChain, Header, Limits, Trailer, MAX_FRAME_BYTES};
@@ -16,7 +16,7 @@ use crate::recording_read_model::AbandonedFile;
 use crate::session::{session_step, CloseReason, SessionEvent, SessionState};
 use crate::sign::SIGN_LIFETIME_SECONDS;
 use crate::store::reason_token;
-use crate::store_model::{CloseRecord, SessionRow};
+use crate::store_model::{CloseRecord, OpenRow, SessionRow};
 use crate::types::{ChainHash, Seconds, SessionAudit};
 use core_pg::scope::TenantScope;
 use std::ops::ControlFlow;
@@ -444,14 +444,21 @@ pub fn run_bridge_capped<'run>(
 }
 
 
-/// An open row older than its order's lifetime, the longest session and the clock skew is a crashed bridge's; overflow is never stale.
-pub fn is_stale(row: &SessionRow, policy: &ValidatedPolicy, now: Seconds) -> bool {
-    let longest = i64::try_from(policy_of(policy).max_duration_seconds).ok();
-    let deadline = longest
-        .and_then(|seconds| row.opened_at.checked_add(seconds))
-        .and_then(|time| time.checked_add(SIGN_LIFETIME_SECONDS))
-        .and_then(|time| time.checked_add(MAX_CLOCK_SKEW_SECONDS));
-    row.closed_at.is_none() && deadline.is_some_and(|limit| now > limit)
+/// The last second the session may still run: its own signed bounds, or the largest possible when no order was signed; `None` on overflow.
+pub fn deadline_of(open: &OpenRow) -> Option<Seconds> {
+    let (latest_start, longest) = match open.bounds {
+        Some(signed) => (Some(signed.expires_at), signed.max_seconds),
+        None => (open.row.opened_at.checked_add(SIGN_LIFETIME_SECONDS), CEILING_SECONDS),
+    };
+    latest_start
+        .and_then(|time| time.checked_add(longest))
+        .and_then(|time| time.checked_add(MAX_CLOCK_SKEW_SECONDS))
+}
+
+
+/// An open row past its own deadline is a crashed bridge's; the live policy has no say.
+pub fn is_stale(open: &OpenRow, now: Seconds) -> bool {
+    open.row.closed_at.is_none() && deadline_of(open).is_some_and(|limit| now > limit)
 }
 
 
@@ -493,16 +500,10 @@ pub fn tally_kept(sweep: &mut StaleSweep, error: &StaleError) {
 }
 
 
-/// Closes every stale open row `abandoned`, once each, on a blocking thread; a row that fails is counted and the sweep goes on.
-pub async fn close_stale(
-    mut parts: StaleParts<'_, '_>,
-    scope: &TenantScope,
-    rows: &[SessionRow],
-    policy: &ValidatedPolicy,
-    now: Seconds,
-) -> StaleSweep {
+/// Closes every stale row of `open_rows` as `abandoned`, once each, on a blocking thread; a row that fails is counted and the sweep goes on.
+pub async fn close_stale(mut parts: StaleParts<'_, '_>, scope: &TenantScope, rows: &[OpenRow], now: Seconds) -> StaleSweep {
     let mut sweep = StaleSweep::default();
-    for row in rows.iter().filter(|row| is_stale(row, policy, now)) {
+    for row in rows.iter().filter(|open| is_stale(open, now)).map(|open| &open.row) {
         let shell = escape_cut(&row.session_id);
         match close_stale_row(&mut parts, scope, row, now).await {
             Ok(file) => {
