@@ -641,6 +641,7 @@ fn e2e_fixture_matches_the_renderer() -> Result<(), SchemaError> {
 fn field_adds() -> String {
     AGENT_FIELDS
         .iter()
+        .chain(WINDOWS_OWN_COLUMNS.iter())
         .map(|(name, sql)| format!("ADD COLUMN `{name}` {sql}"))
         .collect::<Vec<_>>()
         .join(", ")
@@ -660,7 +661,11 @@ fn agent_fields_have_their_columns() -> Result<(), SchemaError> {
 #[test]
 fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), SchemaError> {
     let newer = default_columns();
-    let old: Vec<Column> = newer.iter().take(newer.len() - AGENT_FIELDS.len()).cloned().collect();
+    let old: Vec<Column> = newer
+        .iter()
+        .take(newer.len() - AGENT_FIELDS.len() - WINDOWS_OWN_COLUMNS.len())
+        .cloned()
+        .collect();
     assert_eq!(
         render_migration("events", &old, &newer)?,
         format!("ALTER TABLE `events` {}\n", field_adds())
@@ -674,7 +679,14 @@ fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_column
     let newer = default_columns();
     let old: Vec<Column> = newer
         .iter()
-        .take(newer.len() - COMMAND_COLUMN_COUNT - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT)
+        .take(
+            newer.len()
+                - COMMAND_COLUMN_COUNT
+                - SOFTWARE_COLUMN_COUNT
+                - SURICATA_COLUMN_COUNT
+                - EXEC_CONTAINER_COLUMN_COUNT
+                - WINDOWS_OWN_COLUMNS.len(),
+        )
         .cloned()
         .collect();
     let migration = render_migration("events", &old, &newer)?;
@@ -685,7 +697,7 @@ fn migration_from_the_74_field_list_adds_the_command_outcome_and_software_column
     ));
     assert_eq!(
         migration.matches("ADD COLUMN").count(),
-        COMMAND_COLUMN_COUNT + SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT
+        COMMAND_COLUMN_COUNT + SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT + WINDOWS_OWN_COLUMNS.len()
     );
     Ok(())
 }
@@ -696,13 +708,13 @@ fn migration_from_the_89_field_list_adds_only_the_software_columns() -> Result<(
     let newer = default_columns();
     let old: Vec<Column> = newer
         .iter()
-        .take(newer.len() - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT)
+        .take(newer.len() - SOFTWARE_COLUMN_COUNT - SURICATA_COLUMN_COUNT - EXEC_CONTAINER_COLUMN_COUNT - WINDOWS_OWN_COLUMNS.len())
         .cloned()
         .collect();
     let migration = render_migration("events", &old, &newer)?;
     assert_eq!(
         migration.matches("ADD COLUMN").count(),
-        SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT
+        SOFTWARE_COLUMN_COUNT + SURICATA_COLUMN_COUNT + EXEC_CONTAINER_COLUMN_COUNT + WINDOWS_OWN_COLUMNS.len()
     );
     assert!(migration.contains("ADD COLUMN `ostyr.software.skipped.event_too_long` UInt64") && !migration.contains("agent.command"));
     Ok(())
@@ -736,7 +748,7 @@ const MALWARE_COLUMNS: [(&str, &str); 13] = [
 
 
 #[test]
-fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_columns() -> Result<(), SchemaError> {
+fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_and_windows_columns() -> Result<(), SchemaError> {
     let columns = default_columns();
     let position = columns
         .iter()
@@ -745,18 +757,19 @@ fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_column
     let found = columns.get(position).ok_or(SchemaError::NoColumns)?;
     assert_eq!(ColumnType::Timestamp, found.column_type);
     assert_eq!("DateTime64(3, 'UTC')", found.column_type.to_string());
-    assert_eq!(MALWARE_COLUMNS.len(), columns.len() - position - 1);
+    assert_eq!(MALWARE_COLUMNS.len() + WINDOWS_OWN_COLUMNS.len(), columns.len() - position - 1);
     assert_eq!(1, columns.iter().filter(|candidate| candidate.name == "event.ingested").count());
     Ok(())
 }
 
 
 #[test]
-fn the_malware_columns_come_last_in_order_with_their_types() -> Result<(), SchemaError> {
+fn the_malware_columns_come_just_before_the_windows_ones_in_order_with_their_types() -> Result<(), SchemaError> {
     let columns = default_columns();
     let tail: Vec<(String, String)> = columns
         .iter()
-        .skip(columns.len() - MALWARE_COLUMNS.len())
+        .skip(columns.len() - WINDOWS_OWN_COLUMNS.len() - MALWARE_COLUMNS.len())
+        .take(MALWARE_COLUMNS.len())
         .map(|column| (column.name.clone(), column.column_type.to_string()))
         .collect();
     let expected: Vec<(String, String)> = MALWARE_COLUMNS
@@ -773,13 +786,134 @@ fn the_malware_columns_come_last_in_order_with_their_types() -> Result<(), Schem
 
 #[test]
 fn migration_from_before_the_malware_columns_adds_exactly_those_columns() -> Result<(), SchemaError> {
-    let newer = default_columns();
+    let current = default_columns();
+    let newer: Vec<Column> = current.iter().take(current.len() - WINDOWS_OWN_COLUMNS.len()).cloned().collect();
     let old: Vec<Column> = newer.iter().take(newer.len() - MALWARE_COLUMNS.len()).cloned().collect();
     let migration = render_migration("events", &old, &newer)?;
     assert_eq!(MALWARE_COLUMNS.len(), migration.matches("ADD COLUMN").count());
     MALWARE_COLUMNS
         .iter()
         .for_each(|(name, type_sql)| assert!(migration.contains(&format!("ADD COLUMN `{name}` {type_sql}")), "{name}"));
+    Ok(())
+}
+
+
+const WINDOWS_OWN_COLUMNS: [(&str, &str); 42] = [
+    ("ostyr.update.preamble_lines", "UInt64"),
+    ("ostyr.update.skipped.duplicate", "UInt64"),
+    ("ostyr.update.skipped.unknown_version", "UInt64"),
+    ("ostyr.update.skipped.truncated", "UInt64"),
+    ("ostyr.defender.service", "LowCardinality(String)"),
+    ("ostyr.defender.antivirus", "LowCardinality(String)"),
+    ("ostyr.defender.real_time", "LowCardinality(String)"),
+    ("ostyr.defender.behavior_monitor", "LowCardinality(String)"),
+    ("ostyr.defender.ioav", "LowCardinality(String)"),
+    ("ostyr.defender.tamper", "LowCardinality(String)"),
+    ("ostyr.defender.running_mode", "LowCardinality(String)"),
+    ("ostyr.defender.folder_access", "LowCardinality(String)"),
+    ("ostyr.defender.refused", "LowCardinality(String)"),
+    ("ostyr.defender.signature_updated", "String"),
+    ("ostyr.defender.signature_age_days", "UInt64"),
+    ("ostyr.defender.asr_refused", "UInt64"),
+    ("ostyr.defender.asr_over_limit", "UInt64"),
+    ("ostyr.defender.asr_rules", "String"),
+    ("ostyr.defender.unknown", "String"),
+    ("agent.event_gap.channel", "LowCardinality(String)"),
+    ("agent.event_gap.reason", "LowCardinality(String)"),
+    ("agent.event_gap.first_missing", "UInt64"),
+    ("agent.event_gap.last_missing", "UInt64"),
+    ("agent.event_gap.count", "UInt64"),
+    ("agent.event_gap.first_id", "UInt64"),
+    ("agent.event_gap.breaking_id", "UInt64"),
+    ("agent.event_refused.channel", "LowCardinality(String)"),
+    ("agent.event_refused.reason", "LowCardinality(String)"),
+    ("agent.event_refused.record_id", "UInt64"),
+    ("agent.event_refused.event_id", "UInt64"),
+    ("agent.event_refused.bytes", "UInt64"),
+    ("agent.event_refused.time", "String"),
+    ("agent.log_lost", "UInt64"),
+    ("agent.policy.state", "LowCardinality(String)"),
+    ("agent.policy.reason", "LowCardinality(String)"),
+    ("agent.policy.version", "UInt64"),
+    ("agent.policy.sha256", "String"),
+    ("agent.update.state", "LowCardinality(String)"),
+    ("agent.update.reason", "LowCardinality(String)"),
+    ("agent.update.detail", "LowCardinality(String)"),
+    ("agent.update.version", "String"),
+    ("agent.update.sha256", "String"),
+];
+
+
+const COLUMNS_BEFORE_THE_WINDOWS_ONES: usize = 178;
+
+
+const MAX_COLUMN_NAME_BYTES: usize = 40;
+
+
+const ARRAY_COLUMNS: [&str; 6] = [
+    "event.category",
+    "event.type",
+    "host.ip",
+    "process.args",
+    "agent.capabilities.missing",
+    "ostyr.clamav.findings",
+];
+
+
+#[test]
+fn the_windows_own_columns_come_last_in_order_with_their_types() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let tail: Vec<(String, String)> = columns
+        .iter()
+        .skip(COLUMNS_BEFORE_THE_WINDOWS_ONES)
+        .map(|column| (column.name.clone(), column.column_type.to_string()))
+        .collect();
+    let expected: Vec<(String, String)> = WINDOWS_OWN_COLUMNS
+        .iter()
+        .map(|(name, type_sql)| (name.to_string(), type_sql.to_string()))
+        .collect();
+    assert_eq!(expected, tail);
+    WINDOWS_OWN_COLUMNS
+        .iter()
+        .for_each(|(name, _)| assert_eq!(1, columns.iter().filter(|candidate| candidate.name == *name).count(), "{name}"));
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_178_column_list_adds_exactly_the_windows_own_columns() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(COLUMNS_BEFORE_THE_WINDOWS_ONES).cloned().collect();
+    assert_eq!(Some("file.hash.sha256"), old.last().map(|column| column.name.as_str()));
+    let additions: Vec<String> = WINDOWS_OWN_COLUMNS
+        .iter()
+        .map(|(name, type_sql)| format!("ADD COLUMN `{name}` {type_sql}"))
+        .collect();
+    assert_eq!(
+        format!("ALTER TABLE `events` {}\n", additions.join(", ")),
+        render_migration("events", &old, &newer)?
+    );
+    Ok(())
+}
+
+
+#[test]
+fn every_column_name_fits_the_flat_key_limit_of_the_ingester() -> Result<(), SchemaError> {
+    default_columns()
+        .iter()
+        .for_each(|column| assert!(column.name.len() <= MAX_COLUMN_NAME_BYTES, "{}", column.name));
+    Ok(())
+}
+
+
+#[test]
+fn no_array_column_joins_the_existing_ones() -> Result<(), SchemaError> {
+    let arrays: Vec<String> = default_columns()
+        .into_iter()
+        .filter(|column| column.column_type.to_string().starts_with("Array("))
+        .map(|column| column.name)
+        .collect();
+    assert_eq!(ARRAY_COLUMNS.to_vec(), arrays);
     Ok(())
 }
 
