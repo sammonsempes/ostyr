@@ -3643,15 +3643,67 @@ fetch_feeds_cgroup_is_pinned() {
         && ! grep -qE -e 'kill (-[A-Za-z0-9]+ )*(-- )?-1' -e 'pkill|killall' "$file"
 }
 
+function_text() {
+    sed -n "/^$2() {\$/,/^}\$/p" "$1"
+}
+
+lines_come_in_this_order() {
+    local text="$1" wanted found previous=0
+    shift
+    for wanted in "$@"; do
+        [[ "$(grep -c -xF -e "$wanted" <<<"$text")" -eq 1 ]] || return 1
+        found="$(grep -n -xF -e "$wanted" <<<"$text" | cut -d: -f1)"
+        [[ "$found" -gt "$previous" ]] || return 1
+        previous="$found"
+    done
+}
+
+fetch_feeds_readonly_call_is_pinned() {
+    local file="$1" child code
+    child="$(function_text "$file" sandbox_child)"
+    code="$(grep -v '^ *#' "$file")"
+    grep -qxF 'readonly READONLY_PROGRAM='"'"'my $attr = pack("Q4", 1, 0, 0, 0); my $path = "/"; my $done = syscall(442, -100, $path, 0x8000, $attr, length $attr); $done == 0 or die "mount_setattr: $!\n";'"'" "$file" \
+        && [[ "$(grep -c -F 'READONLY_PROGRAM' <<<"$code")" -eq 2 && "$(grep -c -F '"$PERL"' <<<"$code")" -eq 2 && "$(grep -c -F 'syscall' <<<"$code")" -eq 1 ]] \
+        && grep -qF -e '[[ -x "$UNSHARE" && -x "$MOUNT" && -x "$PERL" ]]' "$file" \
+        && [[ "$(grep -o -e 'remount[^ ]*' <<<"$code")" == 'remount,bind,rw,nosuid,nodev,noexec' ]] && ! grep -q -F -e 'umount' <<<"$code" \
+        && lines_come_in_this_order "$child" \
+            '    own_namespace="$("$READLINK" -- /proc/self/ns/mnt)" && first_namespace="$("$READLINK" -- /proc/1/ns/mnt)" || { complain "cannot read the mount namespaces: refusing to run"; return 1; }' \
+            '    [[ "$own_namespace" != "$first_namespace" ]] || { complain "the sandbox mode runs outside a new mount namespace: refusing to run"; return 1; }' \
+            '    refuse_shared_mounts || return 1' \
+            '    writable=("${targets[@]}" "$MQUEUE_TARGET")' \
+            '    clean "$PERL" -e "$READONLY_PROGRAM" || { complain "cannot make every mount of the sandbox read-only: refusing to run"; return 1; }' \
+            '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' \
+            '        "$MOUNT" -n --bind "$STAGE_DIR" "$STAGE_DIR" || { complain "cannot bind the staging directory in the sandbox: refusing to run"; return 1; }' \
+            '        "$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "$STAGE_DIR" || { complain "cannot make the staging directory writable in the sandbox: refusing to run"; return 1; }' \
+            '        writable+=("$STAGE_DIR")' \
+            '    "$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET" || { complain "cannot mount a private mqueue over $MQUEUE_TARGET: refusing to run"; return 1; }' \
+            '    require_private_mounts "${writable[@]}" || return 1' \
+        && [[ "$(tail -n 3 <<<"$child" | head -n 2)" == $'    require_private_mounts "${writable[@]}" || return 1\n    exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$@"' ]]
+}
+
+fetch_feeds_mount_check_is_pinned() {
+    local file="$1" check
+    check="$(function_text "$file" require_private_mounts)"
+    grep -qxF 'readonly MOUNTINFO=/proc/self/mountinfo' "$file" && grep -qxF 'readonly MAX_MOUNTS=8192' "$file" && grep -qxF 'readonly PREFLIGHT_SECONDS=60' "$file" \
+        && grep -qxF "readonly MOUNT_LINE_RE='^[^ ]+ [^ ]+ [^ ]+ [^ ]+ ([^ ]+) ([^ ]+) '" "$file" && grep -qxF "readonly SHARED_MOUNT_RE=' (shared|master):'" "$file" \
+        && grep -qxF '    mapfile -t -n "$((MAX_MOUNTS + 1))" mount_lines <"$MOUNTINFO" || { complain "cannot read $MOUNTINFO: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    (( ${#mount_lines[@]} > 0 )) || { complain "$MOUNTINFO is empty: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    (( ${#mount_lines[@]} <= MAX_MOUNTS )) || { complain "$MOUNTINFO holds more than $MAX_MOUNTS mounts: refusing to run"; return 1; }' "$file" \
+        && lines_come_in_this_order "$check" '    load_mounts || return 1' '        options="${BASH_REMATCH[2]}"' '        if [[ ",$options," == *,ro,* ]]; then' '        elif is_listed "$point" "$@"; then' \
+            '            complain "a mount is still writable in the sandbox, refusing to run: $point"' '            return 1' \
+            '    (( root_is_readonly == 1 )) || { complain "$MOUNTINFO holds no read-only entry for /: refusing to run"; return 1; }' \
+            '        (( count == 1 )) || { complain "the private mount over $target is seen writable $count times, not once: refusing to run"; return 1; }' \
+        && lines_come_in_this_order "$(function_text "$file" prepare_directories)" '    new_stage || return 1' '    sandbox_preflight || return 1'
+}
+
 fetch_feeds_sandbox_is_pinned() {
     local file="$1"
-    grep -qxF 'readonly UNSHARE=/usr/bin/unshare' "$file" && grep -qxF 'readonly MOUNT=/usr/bin/mount' "$file" && grep -qxF 'readonly FIND=/usr/bin/find' "$file" \
+    grep -qxF 'readonly UNSHARE=/usr/bin/unshare' "$file" && grep -qxF 'readonly MOUNT=/usr/bin/mount' "$file" && grep -qxF 'readonly PERL=/usr/bin/perl' "$file" \
         && grep -qxF 'readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm /run/lock)' "$file" && grep -qxF 'readonly MQUEUE_TARGET=/dev/mqueue' "$file" \
         && grep -qF -e 'size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec' "$file" \
         && grep -qF -e '"$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET"' "$file" \
         && grep -qxF '    [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }' "$file" \
-        && grep -qxF '    sandbox_preflight || return 1' "$file" && grep -qxF '    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }' "$file" \
-        && grep -qxF '    child_accepted_status=1' "$file" \
+        && grep -qxF '    sandbox_preflight || return 1' "$file" && fetch_feeds_readonly_call_is_pinned "$file" && fetch_feeds_mount_check_is_pinned "$file" \
         && grep -qxF '[[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1' "$file" \
         && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'refuse_shared_uid || exit 1' "$file" | cut -d: -f1)" ]] \
         && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'trap cleanup EXIT' "$file" | cut -d: -f1)" ]]
@@ -3685,9 +3737,9 @@ fetch_feeds_intel_is_pinned() {
         && [[ "$(grep -c -e 'printf .*url = ' -e 'printf .*X-OTX-API-KEY' "$file")" -eq 2 ]] && ! grep -qE -e '<<<.*key_text' -e 'key_text.*>>?[ ]*"?\$' "$file" \
         && grep -qF -e "if (( redact_errors == 1 )); then" "$file" && [[ "$(grep -c -e 'redact_errors=1' "$file")" -eq 1 ]] \
         && grep -qxF '            (( number <= 2 )) || eval "exec $number>&-"' "$file" \
-        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|otx)' -e 'publish_intel.*changed' "$file" \
+        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|threatfox|otx)' -e 'publish_intel.*changed' "$file" \
         && grep -qxF '    (( age >= 0 && age < POLITE_SECONDS )) || return 1' "$file" && grep -qxF '    touch -d "@$now" -- "$LOCK_DIR/last-$1"' "$file" \
-        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
+        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && fetch_feeds_threatfox_is_pinned "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
         && grep -qxF "readonly OTX_PAGE_PROGRAM='[limit(2; inputs)] | if length != 1 then error(\"not exactly one JSON value\") elif (.[0] | type) != \"object\" then error(\"not a page object\") elif (.[0] | has(\"next\") | not) then error(\"no next field\") elif .[0].next == null then \"last\" elif .[0].next == \$expected then \"more\" else error(\"unexpected next\") end'" "$file" \
         && grep -qF -e '"$JQ" -ner --arg expected "$expected_next" "$OTX_PAGE_PROGRAM"' "$file" && ! grep -qF -e 'next="$(<' "$file" \
         && grep -qxF '        if [[ "$verdict" == last ]]; then' "$file" \
@@ -3703,8 +3755,57 @@ fetch_feeds_intel_is_pinned() {
         && grep -qxF '        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"' "$file" \
         && grep -qxF '    since="${since//:/%3A}"' "$file" && grep -qxF '    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }' "$file" \
         && ! grep -qE -e '"\$(next|verdict)"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$(next|verdict)' "$file" \
-        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 2 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
+        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 3 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
         && grep -qxF 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$file"
+}
+
+fetch_feeds_threatfox_is_pinned() {
+    local file="$1" line previous=0 current
+    local pinned=(
+        'readonly TAIL=/usr/bin/tail'
+        'readonly OD=/usr/bin/od'
+        'readonly GZIP=/usr/bin/gzip'
+        'readonly THREATFOX_KEYED_URL=https://threatfox-api.abuse.ch/v2/files/exports/@KEY@/full.csv.zip'
+        "readonly THREATFOX_HEADER_LINE='# \"first_seen_utc\",\"ioc_id\",\"ioc_value\",\"ioc_type\",\"threat_type\",\"fk_malware\",\"malware_alias\",\"malware_printable\",\"last_seen_utc\",\"confidence_level\",\"is_compromised\",\"reference\",\"tags\",\"anonymous\",\"reporter\"'"
+        'readonly ZIP_START_BYTES=4'
+        'readonly ZIP_START_HEX=504b0304'
+        'readonly ZIP_END_BYTES=22'
+        "readonly ZIP_END_RE='^504b05060000000001000100[0-9a-f]{16}0000\$'"
+        'readonly THREATFOX_ZIP_CAP_BYTES=67108864'
+        'readonly THREATFOX_CAP_BYTES=134217728'
+        'readonly THREATFOX_MAX_TIME_SECONDS=600'
+        'readonly SMALL_MAX_TIME_SECONDS=300'
+        '    start="$("$HEAD" -c "$ZIP_START_BYTES" -- "$file" | hex_text)" || return 1'
+        '    end="$("$TAIL" -c "$ZIP_END_BYTES" -- "$file" | hex_text)" || return 1'
+        '    [[ "$start" == "$ZIP_START_HEX" && "$end" =~ $ZIP_END_RE ]] || { complain "$label: the download is not a whole zip archive of exactly one member: the old file stays"; return 1; }'
+        '    run_capped "$SMALL_MAX_TIME_SECONDS" "$zip_copy" "$own_copy" "$THREATFOX_CAP_BYTES" "$GZIP" -dc || status=1'
+        '        if (( size > THREATFOX_CAP_BYTES )); then'
+    )
+    local ordered=(
+        '    polite_skip threatfox && return 0'
+        '    load_key_or_skip threatfox.csv "$ABUSECH_KEY_FILE" || status=$?'
+        '    refuse_unsafe_destination "$INTEL_DIR/threatfox.csv" && refuse_unsafe_destination "$INTEL_DIR/threatfox.pin" || return 1'
+        '    stage_fetch_keyed "$display_url" "$THREATFOX_ZIP_CAP_BYTES" "$THREATFOX_MAX_TIME_SECONDS" "$zip_copy" abusech "$THREATFOX_KEYED_URL" || return 1'
+        '    require_status 200 threatfox.csv || return 1'
+        '    require_single_member_zip threatfox.csv "$zip_copy" || return 1'
+        '    unpack_threatfox "$zip_copy" "$own_copy" || return 1'
+        '    require_header_line threatfox.csv "$own_copy" "$THREATFOX_HEADER_LINE" || return 1'
+        '    publish_intel threatfox.csv threatfox.pin "$own_copy" || return 1'
+        '    stamp_success threatfox'
+        'run_feed fetch_urlhaus'
+        'run_feed fetch_threatfox'
+        'run_feed fetch_otx'
+    )
+    for line in "${pinned[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+    done
+    for line in "${ordered[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+        current="$(grep -n -xF -e "$line" "$file" | cut -d: -f1)"
+        (( current > previous )) || return 1
+        previous="$current"
+    done
+    [[ "$(grep -c -F -e '@KEY@/' "$file")" -eq 5 && "$(grep -c -F -e '"$GZIP" -' "$file")" -eq 2 ]]
 }
 
 fetch_feeds_is_pinned() {
@@ -3713,21 +3814,24 @@ fetch_feeds_is_pinned() {
         && grep -qF -e '--disable' "$file" && grep -qF -e '--proto =https --tlsv1.2 --max-redirs 0' "$file" \
         && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
         && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
-        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 8 ]] && fetch_feeds_intel_is_pinned "$file" \
+        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 9 ]] && fetch_feeds_intel_is_pinned "$file" \
         && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" --' "$file" \
         && grep -qF -e '"$SETSID" "$SETPRIV" --reuid="$FETCH_UID"' "$file" && fetch_feeds_sandbox_is_pinned "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
         && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 1 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
         && [[ "$(grep -A1 -xF '    if reap_leaf; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
         && fetch_feeds_cgroup_is_pinned "$file" \
-        && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' | wc -l)" -eq 0 ]] \
-        && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
+        && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' \
+            -e '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' -e '        "$MOUNT" -n --bind "$STAGE_DIR" "$STAGE_DIR" ||' -e '        "$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "$STAGE_DIR" ||' -e '        writable+=("$STAGE_DIR")' | wc -l)" -eq 0 ]] \
+        && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] \
+        && grep -qF -e '3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1' "$file" \
+        && grep -qxF 'readonly ERROR_CAP_BYTES=4096' "$file" && grep -qF -e '    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1;' "$file" && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
         && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER"' "$file" \
         && grep -qxF '        cgroup_kill || true' "$file" \
         && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
         && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" \
         && grep -qF -e "readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv\\.gz\$'" "$file" \
-        && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' "$file" \
+        && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' <(grep -vxF '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' "$file") \
         && [[ "$(grep -n -m1 -F -e 'publish "$own_copy" "$archive"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'publish "$pin_temp" "$pin"' "$file" | cut -d: -f1)" ]] \
         && ! grep -v -e '^readonly [A-Z_]*URL=' -e '^#' "$file" | grep -q 'https://'
 }
@@ -3796,7 +3900,7 @@ expect "the vuln service is hardened, runs as 61178, joins no network but defaul
 expect "the vuln stop grace period is the scan deadline plus the ClickHouse read timeout plus 30 seconds" vuln_stop_grace_is_the_scan_bound
 expect "the vuln service files are exactly the shipped ones: module tenant, user events, two pin files, the six releases, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
 expect "every vuln pin file lies under the read-only feeds mount and no inline sha256 is shipped" vuln_pins_lie_under_the_read_only_feeds_mount
-expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its eight keyed or plain URLs as consts, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
+expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its nine keyed or plain URLs as consts, checks and caps the ThreatFox archive, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
@@ -3809,7 +3913,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi

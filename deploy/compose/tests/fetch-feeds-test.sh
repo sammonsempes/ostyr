@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: sudo fetch-feeds-test.sh [mutants]
 # Runs a copy of fetch-feeds.sh in a scratch directory under target/ against a stub curl (fixtures with and without a good x-goog-hash), a stub setpriv, a stub docker and a scratch directory standing for the cgroup v2 root (stub mkdir, rmdir and tee).
-# `mutants` runs the same checks against copies with one guard removed; each copy must fail at least one check.
+# The read-only call of the sandbox is never made: a stub perl runs the program of the script with syscall() replaced by a double that edits a table standing for /proc/self/mountinfo, which the mount stub edits too.
+# `SANDBOX_ONLY=1` runs only the first runs, the error output cases and the sandbox cases. `mutants` runs the same checks against copies with one guard removed; each copy must fail at least one check.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,12 +58,53 @@ readonly FETCH_FEEDS_MUTANTS=(
     tmpfs_inodes_dropped
     tmpfs_mount_unchecked
     mqueue_type_unchecked
-    probe_dropped
-    probe_extra_ignored
-    probe_missing_ignored
-    probe_status_any
+    preflight_dropped
+    preflight_times_1000
+    perl_check_dropped
+    readonly_call_dropped
+    readonly_call_ignored
+    readonly_die_dropped
+    readonly_not_recursive
+    readonly_after_private
+    shared_check_dropped
+    shared_master_ignored
+    shared_reads_source
+    shared_after_call
+    namespaces_unreadable_ignored
+    table_check_dropped
+    table_check_preflight_only
+    table_check_before_mqueue
+    table_root_unchecked
+    table_unknown_line_ignored
+    table_superblock_read
+    table_option_substring
+    table_target_prefix
+    table_unlisted_ignored
+    table_count_any
+    table_count_two
+    table_count_none
+    table_empty_accepted
+    table_unreadable_ignored
+    mounts_bound_dropped
+    mounts_bound_boundary
+    mounts_bound_times_1000
+    stage_bind_dropped
+    stage_remount_dropped
+    stage_not_listed
+    stage_bind_ignored
+    stage_remount_ignored
+    stage_remount_without_bind
+    stage_after_preflight
+    error_drop_removed
+    error_drop_deadline_dropped
+    error_drop_ends_early
+    error_reader_ignored
+    error_readers_ignored
+    child_status_141_accepted
+    error_cap_times_1000
     dispatch_after_trap
     unshare_check_dropped
+    mount_check_dropped
     lock_target_dropped
     unshare_cwd_kept
     sandbox_cwd_kept
@@ -108,12 +150,43 @@ readonly FETCH_FEEDS_MUTANTS=(
     otx_key_header_dropped
     jq_absence_unchecked
     intel_dir_unchecked
+    tf_shape_unchecked
+    tf_start_unchecked
+    tf_end_unchecked
+    tf_entry_count_loosened
+    tf_comment_allowed
+    tf_shape_after_inflate
+    tf_gzip_status_ignored
+    tf_cap_times_1000
+    tf_zip_cap_times_1000
+    tf_max_time_times_1000
+    tf_cap_message_other_value
+    tf_cap_message_dropped
+    tf_cap_message_always
+    tf_header_unchecked
+    tf_header_after_publish
+    tf_publishes_the_zip
+    tf_status_unchecked
+    tf_stamp_before_publish
+    tf_stamp_dropped
+    tf_polite_name_urlhaus
+    tf_display_url_with_key
+    tf_absent_key_fails
+    tf_key_failure_ignored
+    tf_intel_dir_unchecked
+    tf_file_destination_unchecked
+    tf_pin_destination_unchecked
+    tf_polite_dropped
+    tf_download_status_ignored
 )
+readonly TF_ZIP_CAP=400000
+readonly TF_CAP=300000
 readonly SMALL_CAP=2048
 readonly HANG_GUARD_SECONDS=300
 readonly PAGED_HANG_GUARD_SECONDS=900
 readonly PAGED_TOTAL_SECONDS=600
 readonly READER_GRACE=4
+readonly MOUNTS_BOUND=8192
 
 mutant_expression() {
     case "$1" in
@@ -165,17 +238,58 @@ mutant_expression() {
     tmpfs_inodes_dropped) printf '%s' 's/nr_inodes=\$SANDBOX_TMPFS_INODES,//' ;;
     tmpfs_mount_unchecked) printf '%s' 's/^        \[\[ "\$(sandbox_mount_type "\$target")" == tmpfs \]\] .*$/        true/' ;;
     mqueue_type_unchecked) printf '%s' 's/^    \[\[ "\$(sandbox_mount_type "\$MQUEUE_TARGET")" == mqueue \]\] .*$/    true/' ;;
-    probe_dropped) printf '%s' 's/^    sandbox_preflight || return 1$/    true/' ;;
-    probe_extra_ignored) printf '%s' 's/^    \[\[ -z "\$unexpected" \]\] .*$/    true/' ;;
-    probe_missing_ignored) printf '%s' 's/grep -qxF -- "\$target" <<<"\$listing" || {.*$/true/' ;;
-    probe_status_any) printf '%s' 's/^    child_accepted_status=1$/    child_accepted_status=2/' ;;
+    preflight_dropped) printf '%s' 's/^    sandbox_preflight || return 1$/    true/' ;;
+    preflight_times_1000) printf '%s' 's/run_capped "\$PREFLIGHT_SECONDS"/run_capped "$((PREFLIGHT_SECONDS * 1000))"/' ;;
+    perl_check_dropped) printf '%s' 's/ \&\& -x "\$PERL" \]\]/ ]]/' ;;
+    readonly_call_dropped) printf '%s' '/^    clean "\$PERL" -e /d' ;;
+    readonly_call_ignored) printf '%s' 's/^    clean "\$PERL" -e "\$READONLY_PROGRAM" || .*$/    clean "$PERL" -e "$READONLY_PROGRAM" || true/' ;;
+    readonly_die_dropped) printf '%s' '/^readonly READONLY_PROGRAM=/s/ \$done == 0 or die .*$/'"'"'/' ;;
+    readonly_not_recursive) printf '%s' '/^readonly READONLY_PROGRAM=/s/0x8000/0/' ;;
+    readonly_after_private) printf '%s' '/^    clean "\$PERL" -e /{h;d};/^    "\$MOUNT" -n -t mqueue /{G}' ;;
+    shared_check_dropped) printf '%s' 's/^    refuse_shared_mounts || return 1$/    true/' ;;
+    shared_master_ignored) printf '%s' 's/^readonly SHARED_MOUNT_RE=.*$/readonly SHARED_MOUNT_RE=" (shared):"/' ;;
+    shared_reads_source) printf '%s' 's/\[\[ ! "\${line%% - \*}" =~/[[ ! "$line" =~/' ;;
+    shared_after_call) printf '%s' '/^    refuse_shared_mounts || return 1$/{h;d};/^    clean "\$PERL" -e /{G}' ;;
+    namespaces_unreadable_ignored) printf '%s' 's/ || { complain "cannot read the mount namespaces.*$/ || true/' ;;
+    table_check_dropped) printf '%s' 's/^    require_private_mounts "\${writable\[@\]}" || return 1$/    true/' ;;
+    table_check_preflight_only) printf '%s' 's/^    require_private_mounts "\${writable\[@\]}" || return 1$/    [[ "${*: -1}" != "$TRUE_BIN" ]] || require_private_mounts "${writable[@]}" || return 1/' ;;
+    table_check_before_mqueue) printf '%s' '/^    require_private_mounts "/d;s/^    "\$MOUNT" -n -t mqueue /    require_private_mounts "${writable[@]}" || return 1\n&/' ;;
+    table_root_unchecked) printf '%s' 's/^    (( root_is_readonly == 1 )) || .*$/    true/' ;;
+    table_unknown_line_ignored) printf '%s' 's/^        \[\[ "\$line" =~ \$MOUNT_LINE_RE \]\] || .*$/        [[ "$line" =~ $MOUNT_LINE_RE ]] || continue/' ;;
+    table_superblock_read) printf '%s' 's/^        options="\${BASH_REMATCH\[2\]}"$/        options="${line##* }"/' ;;
+    table_option_substring) printf '%s' 's/\[\[ ",\$options," == \*,ro,\* \]\]/[[ "$options" == *ro* ]]/' ;;
+    table_target_prefix) printf '%s' 's/^        \[\[ "\$entry" != "\$wanted" \]\] || unlisted=0$/        [[ "$wanted" != "$entry"* ]] || unlisted=0/' ;;
+    table_unlisted_ignored) printf '%s' '/^            complain "a mount is still writable/,/^            return 1$/c\            true' ;;
+    table_count_any) printf '%s' 's/^        (( count == 1 )) || .*$/        true/' ;;
+    table_count_two) printf '%s' 's/^        (( count == 1 )) /        (( count >= 1 )) /' ;;
+    table_count_none) printf '%s' 's/^        (( count == 1 )) /        (( count <= 1 )) /' ;;
+    table_empty_accepted) printf '%s' 's/^    (( \${#mount_lines\[@\]} > 0 )) || .*$/    true/' ;;
+    table_unreadable_ignored) printf '%s' 's/ <"\$MOUNTINFO" || .*$/ <"$MOUNTINFO" || true/' ;;
+    mounts_bound_dropped) printf '%s' 's/^    (( \${#mount_lines\[@\]} <= MAX_MOUNTS )) || .*$/    true/' ;;
+    mounts_bound_boundary) printf '%s' 's/^    (( \${#mount_lines\[@\]} <= MAX_MOUNTS )) /    (( ${#mount_lines[@]} < MAX_MOUNTS )) /' ;;
+    mounts_bound_times_1000) printf '%s' 's/^readonly MAX_MOUNTS=8192$/readonly MAX_MOUNTS=8192000/' ;;
+    stage_bind_dropped) printf '%s' '/^        "\$MOUNT" -n --bind /d;/^        "\$MOUNT" -n -o remount,bind,rw/d' ;;
+    stage_remount_dropped) printf '%s' '/^        "\$MOUNT" -n -o remount,bind,rw/d' ;;
+    stage_not_listed) printf '%s' '/^        writable+=("\$STAGE_DIR")$/d' ;;
+    stage_bind_ignored) printf '%s' 's/^\(        "\$MOUNT" -n --bind "\$STAGE_DIR" "\$STAGE_DIR"\) || .*$/\1 || true/' ;;
+    stage_remount_ignored) printf '%s' 's/^\(        "\$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "\$STAGE_DIR"\) || .*$/\1 || true/' ;;
+    stage_remount_without_bind) printf '%s' 's/remount,bind,rw/remount,rw/' ;;
+    stage_after_preflight) printf '%s' '/^    new_stage || return 1$/{N;s/^\(    new_stage || return 1\)\n\(    sandbox_preflight || return 1\)$/\2\n\1/}' ;;
+    error_drop_removed) printf '%s' 's/| "\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p "\$DEV_NULL" |/|/' ;;
+    error_drop_deadline_dropped) printf '%s' 's/| "\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p/| "$TEE" -p/' ;;
+    error_drop_ends_early) printf '%s' 's/"\$TEE" -p "\$DEV_NULL" |/"$TEE" "$DEV_NULL" |/' ;;
+    error_reader_ignored) printf '%s' 's/| "\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p "\$DEV_NULL" |/| { "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" || true; } |/' ;;
+    error_readers_ignored) printf '%s' 's/| \("\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p "\$DEV_NULL"\) | \("\$TIMEOUT" -s KILL "\$reader_seconds" "\$HEAD" -c "\$ERROR_CAP_BYTES" >"\$ERROR_FILE"\); }/| { \1 || true; } | { \2 || true; }; }/' ;;
+    child_status_141_accepted) printf '%s' 's/\[\[ "\${statuses\[0\]}" -eq 0 \&\&/[[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq 141 ) \&\&/' ;;
+    error_cap_times_1000) printf '%s' 's/^readonly ERROR_CAP_BYTES=4096$/readonly ERROR_CAP_BYTES=4096000/' ;;
     dispatch_after_trap) printf '%s' 's/^\[\[ "\${1:-}" != "\$SANDBOX_MODE" \]\] .*$/true/; s/^trap cleanup EXIT$/trap cleanup EXIT; [[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1/' ;;
-    unshare_check_dropped) printf '%s' 's/^    \[\[ -x "\$UNSHARE" .*$/    true/' ;;
+    unshare_check_dropped) printf '%s' 's/\[\[ -x "\$UNSHARE" \&\& /[[ /' ;;
+    mount_check_dropped) printf '%s' 's/ \&\& -x "\$MOUNT" \&\& / \&\& /' ;;
     lock_target_dropped) printf '%s' 's/^readonly SANDBOX_TARGETS=.*$/readonly SANDBOX_TARGETS=(\/tmp \/var\/tmp \/dev\/shm)/' ;;
     unshare_cwd_kept) printf '%s' '/^        cd \/ || exit 1$/d' ;;
     sandbox_cwd_kept) printf '%s' '/^    cd \/ || { complain "cannot enter/d' ;;
     sandbox_cwd_unchecked) printf '%s' 's/^    cd \/ || { complain "cannot enter.*$/    cd \/tmp || return 1/; /^    \[\[ "\$(pwd -P)" == \/ \]\].*$/d' ;;
-    new_namespace_unchecked) printf '%s' '/^    \[\[ .*READLINK/,/new mount namespace: refusing/d' ;;
+    new_namespace_unchecked) printf '%s' '/^    \[\[ "\$own_namespace" != "\$first_namespace" \]\] || /d' ;;
     key_symlink_allowed) printf '%s' 's/^    \[\[ ! -L "\$file" \&\& "\$file" -ef "\$proc" \]\] .*$/    true/' ;;
     key_type_unchecked) printf '%s' 's/^    \[\[ -f "\$file" \]\] || { complain.*$/    true/' ;;
     key_owner_unchecked) printf '%s' 's/ \&\& "\$owner" == "\$OWNER_UID" \&\& "\$links" == 1 \]\]/ ]]/' ;;
@@ -217,6 +331,34 @@ mutant_expression() {
     otx_key_header_dropped) printf '%s' 's/^    \[\[ "\$1" != otx \]\] .*$/    true/' ;;
     jq_absence_unchecked) printf '%s' 's/^    \[\[ -x "\$JQ" \]\] .*$/    true/' ;;
     intel_dir_unchecked) printf '%s' 's/^    check_directory "\$INTEL_DIR" .*$/    true/' ;;
+    tf_shape_unchecked) printf '%s' 's/^    \[\[ "\$start" == "\$ZIP_START_HEX" \&\& "\$end" =~ \$ZIP_END_RE \]\] .*$/    true/' ;;
+    tf_start_unchecked) printf '%s' 's/\[\[ "\$start" == "\$ZIP_START_HEX" \&\& /[[ /' ;;
+    tf_end_unchecked) printf '%s' 's/ \&\& "\$end" =~ \$ZIP_END_RE \]\]/ ]]/' ;;
+    tf_entry_count_loosened) printf '%s' 's/^\(readonly ZIP_END_RE=.*\)01000100\[/\1[0-9a-f]{8}[/' ;;
+    tf_comment_allowed) printf '%s' '/^readonly ZIP_END_RE=/s/}0000\$/}[0-9a-f]{4}$/' ;;
+    tf_shape_after_inflate) printf '%s' '/^    require_single_member_zip threatfox.csv /{h;d};/^    unpack_threatfox "\$zip_copy" /{G}' ;;
+    tf_gzip_status_ignored) printf '%s' 's/^    unpack_threatfox "\$zip_copy" "\$own_copy" || return 1$/    unpack_threatfox "$zip_copy" "$own_copy" || true/' ;;
+    tf_cap_times_1000) printf '%s' 's/"\$THREATFOX_CAP_BYTES" "\$GZIP" -dc/"$((THREATFOX_CAP_BYTES * 1000))" "$GZIP" -dc/' ;;
+    tf_zip_cap_times_1000) printf '%s' 's/"\$display_url" "\$THREATFOX_ZIP_CAP_BYTES"/"$display_url" "$((THREATFOX_ZIP_CAP_BYTES * 1000))"/' ;;
+    tf_max_time_times_1000) printf '%s' 's/"\$THREATFOX_ZIP_CAP_BYTES" "\$THREATFOX_MAX_TIME_SECONDS"/"$THREATFOX_ZIP_CAP_BYTES" "$((THREATFOX_MAX_TIME_SECONDS * 1000))"/' ;;
+    tf_cap_message_other_value) printf '%s' 's/passes its cap of \$THREATFOX_CAP_BYTES bytes/passes its cap of $THREATFOX_ZIP_CAP_BYTES bytes/' ;;
+    tf_cap_message_dropped) printf '%s' 's/^        if (( size > THREATFOX_CAP_BYTES )); then$/        if false; then/' ;;
+    tf_cap_message_always) printf '%s' 's/^        if (( size > THREATFOX_CAP_BYTES )); then$/        if true; then/' ;;
+    tf_header_unchecked) printf '%s' '/^    require_header_line threatfox.csv /d' ;;
+    tf_header_after_publish) printf '%s' '/^    require_header_line threatfox.csv /{h;d};/^    publish_intel threatfox.csv /{G}' ;;
+    tf_publishes_the_zip) printf '%s' 's/^    publish_intel threatfox.csv threatfox.pin "\$own_copy"/    publish_intel threatfox.csv threatfox.pin "$zip_copy"/' ;;
+    tf_status_unchecked) printf '%s' '/^    require_status 200 threatfox.csv /d' ;;
+    tf_stamp_before_publish) printf '%s' '/^    stamp_success threatfox$/d;s/^    require_status 200 threatfox.csv || return 1$/&; stamp_success threatfox/' ;;
+    tf_stamp_dropped) printf '%s' 's/^    stamp_success threatfox$/    true/' ;;
+    tf_polite_name_urlhaus) printf '%s' 's/^    polite_skip threatfox /    polite_skip urlhaus /' ;;
+    tf_display_url_with_key) printf '%s' 's/^    say "threatfox.csv: fetching \$display_url"$/    display_url="${THREATFOX_KEYED_URL\/\/@KEY@\/$key_text}"; say "threatfox.csv: fetching $display_url"/' ;;
+    tf_absent_key_fails) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    (( status != 2 )) || return 0$/    true/' ;;
+    tf_key_failure_ignored) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    (( status == 0 )) || return 1$/    true/' ;;
+    tf_intel_dir_unchecked) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    require_intel_dir || return 1$/    true/' ;;
+    tf_file_destination_unchecked) printf '%s' 's/refuse_unsafe_destination "\$INTEL_DIR\/threatfox.csv" \&\& //' ;;
+    tf_pin_destination_unchecked) printf '%s' 's/ \&\& refuse_unsafe_destination "\$INTEL_DIR\/threatfox.pin"//' ;;
+    tf_polite_dropped) printf '%s' '/^    polite_skip threatfox /d' ;;
+    tf_download_status_ignored) printf '%s' 's/ abusech "\$THREATFOX_KEYED_URL" || return 1$/ abusech "$THREATFOX_KEYED_URL" || true/' ;;
     header_cap_raised) printf '%s' 's/^readonly HEADER_CAP_BYTES=4096$/readonly HEADER_CAP_BYTES=60000/' ;;
     *) return 1 ;;
     esac
@@ -224,6 +366,42 @@ mutant_expression() {
 
 mutant_check() {
     case "$1" in
+    preflight_dropped) printf '%s' 'unshare failing: no feed was started' ;;
+    preflight_times_1000) printf '%s' 'a preflight that hangs: exit non-zero' ;;
+    perl_check_dropped) printf '%s' 'perl missing: named' ;;
+    unshare_check_dropped) printf '%s' 'unshare missing: named' ;;
+    mount_check_dropped) printf '%s' 'mount missing: named' ;;
+    readonly_call_dropped | readonly_not_recursive | readonly_after_private | shared_reads_source | table_check_before_mqueue | stage_bind_dropped | stage_remount_dropped | stage_not_listed) printf '%s' 'first run exits 0' ;;
+    readonly_call_ignored | readonly_die_dropped) printf '%s' 'a failing read-only call: named' ;;
+    shared_check_dropped) printf '%s' 'a shared mount: named' ;;
+    shared_master_ignored) printf '%s' 'a slave mount: named' ;;
+    shared_after_call) printf '%s' 'a shared mount: the read-only call was never made' ;;
+    new_namespace_unchecked) printf '%s' 'a sandbox mode outside a new mount namespace: the read-only call was never made' ;;
+    namespaces_unreadable_ignored) printf '%s' 'an unreadable namespace of process 1: the read-only call was never made' ;;
+    table_check_dropped) printf '%s' 'a call that succeeds and changes only /: exit non-zero' ;;
+    table_check_preflight_only) printf '%s' 'a mount left writable for the later children only: exit 1' ;;
+    table_root_unchecked) printf '%s' 'a table without /: exit non-zero' ;;
+    table_unknown_line_ignored) printf '%s' 'a line of an unknown form: exit non-zero' ;;
+    table_superblock_read) printf '%s' 'first run exits 0' ;;
+    table_option_substring) printf '%s' 'an option that only holds the letters ro: exit non-zero' ;;
+    table_target_prefix) printf '%s' 'a writable mount whose name starts like a private one: exit non-zero' ;;
+    table_unlisted_ignored) printf '%s' 'a mount left writable: exit non-zero' ;;
+    table_count_any | table_count_none) printf '%s' 'a private mount that never appears: exit non-zero' ;;
+    table_count_two) printf '%s' 'a second writable mount at /tmp: exit non-zero' ;;
+    table_empty_accepted) printf '%s' 'an empty table before the call: the read-only call was never made' ;;
+    table_unreadable_ignored) printf '%s' 'a table that cannot be read: named' ;;
+    mounts_bound_dropped | mounts_bound_times_1000) printf '%s' 'one mount over the bound: exit non-zero' ;;
+    mounts_bound_boundary) printf '%s' 'exactly the bound of mounts: exit 0' ;;
+    stage_bind_ignored) printf '%s' 'a staging directory that cannot be bound: named' ;;
+    stage_remount_ignored) printf '%s' 'a staging directory that stays read-only: named' ;;
+    stage_remount_without_bind) printf '%s' 'no remount without bind (it would reach the host)' ;;
+    stage_after_preflight) printf '%s' 'every child, the preflight included, binds the staging directory' ;;
+    error_drop_removed | error_drop_ends_early) printf '%s' 'a child that floods its error output and succeeds: exit 0' ;;
+    error_drop_deadline_dropped) printf '%s' 'every reader runs under a timeout' ;;
+    error_reader_ignored) printf '%s' 'a failing reader of the error output: exit non-zero' ;;
+    error_readers_ignored) printf '%s' 'a leftover that holds only the error output: the deadline of its reader is named' ;;
+    child_status_141_accepted) printf '%s' 'a child ending 141: exit 1' ;;
+    error_cap_times_1000) printf '%s' 'a child that floods its error output and fails: the first 4096 bytes are shown' ;;
     absent_key_refused) printf '%s' 'a good secrets directory without the keys: exit 0' ;;
     otx_next_unchecked) printf '%s' 'an otx next on another host: named' ;;
     otx_limit_dropped) printf '%s' 'two objects then garbage: the third value is never read: the fixed jq text is shown' ;;
@@ -235,6 +413,34 @@ mutant_check() {
     secrets_dir_after_absence) printf '%s' 'a secrets path that is a regular file: exit non-zero' ;;
     secrets_missing_is_failure) printf '%s' 'no secrets directory at all: exit 0' ;;
     otx_object_unchecked) printf '%s' 'a lone string: the fixed jq text is shown' ;;
+    tf_shape_unchecked) printf '%s' 'threatfox two_gap: exit 1' ;;
+    tf_start_unchecked) printf '%s' 'threatfox gz_ending_as_a_zip: exit 1' ;;
+    tf_end_unchecked) printf '%s' 'threatfox trailing_junk: exit 1' ;;
+    tf_entry_count_loosened) printf '%s' 'threatfox two_gap: exit 1' ;;
+    tf_comment_allowed) printf '%s' 'threatfox comment_cut: exit 1' ;;
+    tf_shape_after_inflate) printf '%s' 'threatfox two_gap: gzip never started' ;;
+    tf_gzip_status_ignored) printf '%s' 'threatfox bad_crc: the old file stays' ;;
+    tf_cap_times_1000) printf '%s' 'threatfox cap_plus_one: exit 1' ;;
+    tf_zip_cap_times_1000) printf '%s' 'threatfox zip over its cap: named as a failed download' ;;
+    tf_max_time_times_1000) printf '%s' 'the threatfox curl call carries its cap and its time' ;;
+    tf_cap_message_other_value) printf '%s' 'threatfox bomb: the exact line' ;;
+    tf_cap_message_dropped) printf '%s' 'threatfox bomb: the exact line' ;;
+    tf_cap_message_always) printf '%s' 'threatfox bad_crc: the exact line' ;;
+    tf_header_unchecked) printf '%s' 'threatfox symlink: exit 1' ;;
+    tf_header_after_publish) printf '%s' 'threatfox symlink: the old file stays' ;;
+    tf_publishes_the_zip) printf '%s' 'threatfox good: the published bytes are the member' ;;
+    tf_status_unchecked) printf '%s' 'threatfox 404 with a good archive: exit 1' ;;
+    tf_stamp_before_publish) printf '%s' 'threatfox two_gap: no stamp' ;;
+    tf_stamp_dropped) printf '%s' 'threatfox good: a stamp' ;;
+    tf_polite_name_urlhaus) printf '%s' 'a stamp of urlhaus never skips threatfox' ;;
+    tf_display_url_with_key) printf '%s' 'no key in the output, the errors or a pin' ;;
+    tf_absent_key_fails) printf '%s' 'an absent key skips the feed by name and the run exits 0' ;;
+    tf_key_failure_ignored) printf '%s' 'a key with a quote and a second line: threatfox was not fetched' ;;
+    tf_intel_dir_unchecked) printf '%s' 'no intel-feeds directory: threatfox was not fetched' ;;
+    tf_file_destination_unchecked) printf '%s' 'threatfox file is a symlink: refused before the download' ;;
+    tf_pin_destination_unchecked) printf '%s' 'threatfox pin is a symlink: refused before the download' ;;
+    tf_polite_dropped) printf '%s' 'a stamp of threatfox skips threatfox alone' ;;
+    tf_download_status_ignored) printf '%s' 'a threatfox download that fails after a whole archive: the old file stays' ;;
     *) printf '' ;;
     esac
 }
@@ -247,6 +453,7 @@ trap 'if [[ -z "${KEEP:-}" ]]; then rm -rf "$work"; fi' EXIT
 chmod 0755 "$work"
 failures=0
 : >"$work/caller-stdin"
+python3 -I "$TESTS_DIR/make-threatfox-zips.py" "$work/threatfox"
 
 check() {
     if [[ "$2" == "$3" ]]; then
@@ -300,6 +507,7 @@ key_refusal() {
     check "$label: named" "$(grep -c 'abusech_auth_key' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "$label: refused for its own reason" "$(grep -c -e "$reason" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "$label: urlhaus was not fetched" "$(intel_calls urlhaus-api)" 0
+    check "$label: threatfox was not fetched" "$(intel_calls threatfox-api)" 0
     check "$label: no byte of the key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c LEAKMARK)" 0
     check "$label: the other intel feeds were still tried" "$(intel_calls otx.alienvault.com)" 2
 }
@@ -330,7 +538,7 @@ secrets_refusal() {
     run_fresh
     check "$label: exit non-zero" "$status" 1
     check "$label: named" "$(grep -c "secrets must be a root-owned directory" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
-    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls threatfox-api)$(intel_calls otx.alienvault.com)" 000
     check "$label: no byte of a key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
     check "$label: the unkeyed feed was still tried" "$(feodo_calls)" 1
 }
@@ -339,8 +547,9 @@ intel_first_run_checks() {
     local intel="$work/compose/intel-feeds" feeds="$work/compose/feeds" name
     check "feodo written" "$(sed -n 2p "$intel/feodo.csv" 2>/dev/null)" "$(sed -n 2p "$work/stubs/fixtures/feodo.body")"
     check "urlhaus written" "$(cat "$intel/urlhaus.csv" 2>/dev/null)" "$(cat "$work/stubs/fixtures/urlhaus.body")"
+    check "threatfox written: the member of the archive, not the archive" "$(digest_of "$intel/threatfox.csv")" "$(digest_of "$work/threatfox/good.csv")"
     check "otx is an array of the two pages" "$(jq -c '[length, .[0].results[0].id, .[1].results[0].id]' "$intel/otx.json" 2>/dev/null)" '[2,"page1","page2"]'
-    for name in feodo.csv urlhaus.csv otx.json; do
+    for name in feodo.csv urlhaus.csv threatfox.csv otx.json; do
         check "$name: the pin holds the sha256, the byte count and the time" "$(cat "$intel/${name%.*}.pin" 2>/dev/null)" \
             "$(printf 'sha256 %s\nbytes %s\nfetched 2027-01-15T08:00:00Z' "$(sha256sum "$intel/$name" | cut -d' ' -f1)" "$(stat -c %s "$intel/$name")")"
         check "$name: mode 0644" "$(stat -c %a "$intel/$name" 2>/dev/null)" 644
@@ -348,14 +557,159 @@ intel_first_run_checks() {
     check "the otx curl calls carry the window and the page parameters, the key is a header of the config" \
         "$(cat "$work"/stubs/calls/*.config | grep -c -e '^url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00' -e "^header = \"X-OTX-API-KEY: $OTX_TEST_KEY\"\$")" 4
     check "the urlhaus config holds the key in its path" "$(grep -c -x "url = \"https://urlhaus-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/recent.csv\"" "$work"/stubs/calls/*.config | awk -F: '{s += $2} END {print s}')" 1
+    check "the threatfox config holds the key in its path" "$(cat "$work"/stubs/calls/*.config | grep -c -x "url = \"https://threatfox-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/full.csv.zip\"")" 1
+    check "the threatfox curl call carries its cap and its time" "$(grep -c -e "--max-filesize $TF_ZIP_CAP .*--max-time 30 " "$work/stubs/curl.log")" 1
+    check "gzip got exactly -dc, once for epss and once for threatfox" "$(cat "$work"/stubs/calls/*.gzip | sort | uniq -c | tr -s ' ')" " 2 -dc"
     check "the jq arguments of the page checks were logged" "$(grep -c -e '--arg expected https://otx' "$work/stubs/jq.log" | awk '{print ($1 >= 1)}')" 1
     check "no key in any argument of curl, setpriv, timeout, unshare or jq" \
         "$(cat "$work/stubs/curl.log" "$work/stubs/setpriv.log" "$work/stubs/timeouts.log" "$work/stubs/unshare.log" "$work/stubs/jq.log" | grep -c -e TESTKEY)" 0
     check "no key in the output, the errors or a pin" "$(cat "$work/out.log" "$work/err.log" "$intel"/*.pin | grep -c -e TESTKEY)" 0
     check "the urlhaus line shows <key>" "$(grep -c -x -F 'fetch-feeds: urlhaus.csv: fetching https://urlhaus-api.abuse.ch/v2/files/exports/<key>/recent.csv' "$work/out.log")" 1
+    check "the threatfox line shows <key>" "$(grep -c -x -F 'fetch-feeds: threatfox.csv: fetching https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip' "$work/out.log")" 1
     check "no keyed curl holds the key file or the config pipe's writer" "$(grep -c "$work/compose/secrets" "$work/stubs/fds.log")" 0
     check "the stages are gone" "$(test -e "$work/stage/stage" && echo kept || echo gone)" gone
     check "feeds and intel-feeds hold no temporary file" "$(find "$feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+}
+
+digest_of() {
+    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+threatfox_run() {
+    local intel="$work/compose/intel-feeds"
+    printf 'old\n' >"$intel/threatfox.csv"
+    printf 'old pin\n' >"$intel/threatfox.pin"
+    age_stamps
+    rm -f "$work/lock/last-threatfox"
+    run_fresh
+}
+
+threatfox_refused() {
+    local label="threatfox $1" line="$2" intel="$work/compose/intel-feeds"
+    check "$label: exit 1" "$status" 1
+    check "$label: the exact line" "$(grep -c -x -F "fetch-feeds: error: threatfox.csv: $line: the old file stays" "$work/err.log")" 1
+    check "$label: the old file stays" "$(cat "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')" 'old old pin '
+    check "$label: no temporary file is left" "$(find "$work/compose/feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+    check "$label: no stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" none
+    check "$label: the other intel feeds were still tried" "$(feodo_calls)$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 112
+    check "$label: no key in a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+}
+
+threatfox_row() {
+    local name="$1" outcome="$2" expected="$3" intel="$work/compose/intel-feeds"
+    cp "$work/threatfox/$name.zip" "$work/stubs/fixtures/threatfox.body"
+    threatfox_run
+    case "$outcome" in
+    publish)
+        check "threatfox $name: exit 0" "$status" 0
+        check "threatfox $name: the published bytes are the member" "$(digest_of "$intel/threatfox.csv")" "$(digest_of "$work/threatfox/$expected")"
+        check "threatfox $name: the pin is over the CSV" "$(cat "$intel/threatfox.pin")" \
+            "$(printf 'sha256 %s\nbytes %s\nfetched 2027-01-15T08:00:00Z' "$(digest_of "$work/threatfox/$expected")" "$(stat -c %s "$work/threatfox/$expected")")"
+        check "threatfox $name: a stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" stamp
+        ;;
+    shape)
+        threatfox_refused "$name" 'the download is not a whole zip archive of exactly one member'
+        check "threatfox $name: gzip never started" "$(find "$work/stubs/calls" -name '*.gzip' | wc -l | tr -d ' ')" 1
+        ;;
+    gzip) threatfox_refused "$name" 'the archive was not unpacked (gzip refused it, or its deadline passed)' ;;
+    cap) threatfox_refused "$name" "the unpacked export passes its cap of $TF_CAP bytes" ;;
+    header) threatfox_refused "$name" 'the expected header line is absent (an error page?)' ;;
+    *) check "threatfox $name: a known outcome" "$outcome" known ;;
+    esac
+}
+
+threatfox_destination() {
+    local label="threatfox $1 is a $2" path="$work/compose/intel-feeds/threatfox.$3"
+    age_stamps
+    rm -f "$path" "$work/tf-victim"
+    if [[ "$2" == FIFO ]]; then mkfifo "$path"; else ln -s "$work/tf-victim" "$path"; fi
+    run_fresh
+    check "$label: exit 1" "$status" 1
+    check "$label: named" "$(grep -c "intel-feeds/threatfox.$3 is a symlink, not a regular file" "$work/err.log")" 1
+    check "$label: refused before the download" "$(intel_calls threatfox-api)" 0
+    check "$label: the target is never written" "$(test -e "$work/tf-victim" && echo written || echo absent)" absent
+    rm -f "$path"
+}
+
+threatfox_cases() {
+    local intel="$work/compose/intel-feeds" fixtures="$work/stubs/fixtures" status row rows name outcome expected hups before
+    make_fixtures "$fixtures" threatfox
+    age_stamps
+    run_fresh
+    check "the base threatfox run exits 0" "$status" 0
+    mapfile -t rows <"$work/threatfox/rows.txt"
+    check "the threatfox archives were made" "${#rows[@]}" 38
+    for row in "${rows[@]}"; do
+        read -r name outcome expected <<<"$row"
+        [[ -z "${THREATFOX_ROWS:-}" || " $THREATFOX_ROWS " == *" $name "* ]] || continue
+        threatfox_row "$name" "$outcome" "$expected"
+    done
+
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
+    printf 'HTTP/2 404 \r\n\r\n' >"$fixtures/threatfox.headers"
+    threatfox_run
+    check "threatfox 404 with a good archive: exit 1" "$status" 1
+    check "threatfox 404 with a good archive: named" "$(grep -c -x -F 'fetch-feeds: error: threatfox.csv: the answer is not exactly one HTTP 200 status' "$work/err.log")" 1
+    check "threatfox 404 with a good archive: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    cp "$fixtures/feodo.headers" "$fixtures/threatfox.headers"
+
+    head -c $((TF_ZIP_CAP + 1)) /dev/zero >"$fixtures/threatfox.body"
+    threatfox_run
+    check "threatfox zip over its cap: exit 1" "$status" 1
+    check "threatfox zip over its cap: named as a failed download" "$(grep -c -x -F 'fetch-feeds: error: download of https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip failed' "$work/err.log")" 1
+    check "threatfox zip over its cap: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
+
+    : >"$fixtures/threatfox.fail"
+    threatfox_run
+    check "a failing threatfox download: exit 1" "$status" 1
+    check "a failing threatfox download: named with the key replaced" "$(grep -c -F 'download of https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip failed' "$work/err.log")" 1
+    check "a failing threatfox download: curl's own text never reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "a failing threatfox download: no stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" none
+    rm -f "$fixtures/threatfox.fail"
+
+    : >"$fixtures/threatfox.short"
+    threatfox_run
+    check "a threatfox download that fails after a whole archive: exit 1" "$status" 1
+    check "a threatfox download that fails after a whole archive: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    rm -f "$fixtures/threatfox.short"
+
+    TEST_SMALL_SECONDS=3
+    : >"$fixtures/gzip.hang"
+    threatfox_run
+    threatfox_refused "with a hanging gzip" 'the archive was not unpacked (gzip refused it, or its deadline passed)'
+    rm -f "$fixtures/gzip.hang"
+    TEST_SMALL_SECONDS=
+
+    age_stamps
+    touch -d "@$NOW" "$work/lock/last-urlhaus"
+    run_fresh
+    check "a stamp of urlhaus never skips threatfox" "$(grep -c 'urlhaus: skipped' "$work/out.log")$(intel_calls threatfox-api)" 11
+    age_stamps
+    touch -d "@$NOW" "$work/lock/last-threatfox"
+    run_fresh
+    check "a stamp of threatfox skips threatfox alone" "$(grep -c 'threatfox: skipped' "$work/out.log")$(intel_calls threatfox-api)$(intel_calls urlhaus-api)" 101
+
+    hups="$(count_lines "$work/stubs/docker.log")"
+    touch -d '2020-01-01 00:00:00' "$intel/threatfox.csv" "$intel/threatfox.pin"
+    before="$(stat -c '%i %Y' "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')"
+    age_stamps
+    run_fresh
+    check "an unchanged threatfox file: named" "$(grep -c 'threatfox.csv: unchanged' "$work/out.log")" 1
+    check "an unchanged threatfox file and pin are not rewritten" "$(stat -c '%i %Y' "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')" "$before"
+    printf 'old\n' >"$intel/threatfox.csv"
+    age_stamps
+    run_fresh
+    check "a changed threatfox file is written" "$(grep -c 'threatfox.csv: written' "$work/out.log")" 1
+    check "a threatfox change sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
+
+    threatfox_destination file symlink csv
+    threatfox_destination file FIFO csv
+    threatfox_destination pin symlink pin
+    threatfox_destination pin FIFO pin
+    age_stamps
+    run_fresh
+    check "after the planted names are removed threatfox is published" "$status$(digest_of "$intel/threatfox.csv")" "0$(digest_of "$work/threatfox/good.csv")"
 }
 
 want() {
@@ -384,13 +738,13 @@ intel_cases() {
     hups="$(count_lines "$work/stubs/docker.log")"
     run_fresh
     check "an intel run with every feed unchanged exits 0" "$status" 0
-    check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 3
+    check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'threatfox.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 4
     check "an unchanged run sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
-    check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 3
+    check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 4
 
     printf 'changed\n' >"$fixtures/otx.tag"
     run_fresh
-    check "politeness: a run right after a success skips the three feeds" "$(grep -c 'skipped, fetched 0 s ago' "$work/out.log")" 3
+    check "politeness: a run right after a success skips the four feeds" "$(grep -c 'skipped, fetched 0 s ago' "$work/out.log")" 4
     check "politeness: no intel download" "$(intel_calls .)" 0
     check "politeness: exit 0" "$status" 0
     check "politeness: the old otx file stays" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
@@ -428,6 +782,7 @@ intel_cases() {
     run_fresh
     check "an absent key skips the feed by name and the run exits 0" "$status" 0
     check "an absent abusech key skips urlhaus by name" "$(grep -c "urlhaus.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
+    check "an absent abusech key skips threatfox by name" "$(grep -c "threatfox.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
     check "an absent otx key skips otx by name" "$(grep -c "otx.json: skipped, .*otx_api_key is absent" "$work/out.log")" 1
     check "an absent key: no keyed download" "$(intel_calls .)" 0
     check "an absent key: the old files stay" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
@@ -457,7 +812,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key with a NUL byte: refused" "$status" 1
-    check "a key with a NUL byte: refused for its own reason" "$(grep -c 'holds a byte the shell cannot keep' "$work/err.log")" 1
+    check "a key with a NUL byte: refused for its own reason" "$(grep -c 'holds a byte the shell cannot keep' "$work/err.log")" 2
     check "a key with a NUL byte: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
 
     write_keys
@@ -468,7 +823,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key file that is a symlink: refused" "$status" 1
-    check "a key file that is a symlink: named" "$(grep -c 'abusech_auth_key is a symlink' "$work/err.log")" 1
+    check "a key file that is a symlink: named" "$(grep -c 'abusech_auth_key is a symlink' "$work/err.log")" 2
     check "a key file that is a symlink: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
     rm -f "$work/compose/secrets/abusech_auth_key"
     ln -s "$work/nowhere" "$work/compose/secrets/abusech_auth_key"
@@ -480,7 +835,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key file with two links: refused" "$status" 1
-    check "a key file with two links: named" "$(grep -c 'one link' "$work/err.log")" 1
+    check "a key file with two links: named" "$(grep -c 'one link' "$work/err.log")" 2
     rm -f "$work/compose/secrets/second-link"
     write_keys
     rm -f "$work/compose/secrets/abusech_auth_key"
@@ -488,14 +843,14 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a FIFO as key file: refused without opening it" "$status" 1
-    check "a FIFO as key file: named" "$(grep -c 'is not a regular file' "$work/err.log")" 1
+    check "a FIFO as key file: named" "$(grep -c 'is not a regular file' "$work/err.log")" 2
     rm -f "$work/compose/secrets/abusech_auth_key"
     write_keys
     chown 65534:65534 "$work/compose/secrets/abusech_auth_key"
     age_stamps
     run_fresh
     check "a key file owned by another uid: refused" "$status" 1
-    check "a key file owned by another uid: named" "$(grep -c 'owned by uid 0' "$work/err.log")" 1
+    check "a key file owned by another uid: named" "$(grep -c 'owned by uid 0' "$work/err.log")" 2
     write_keys
     chmod 0750 "$work/compose/secrets"
     age_stamps
@@ -557,7 +912,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a good secrets directory without the keys: exit 0" "$status" 0
-    check "a good secrets directory without the keys: both keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 2
+    check "a good secrets directory without the keys: the three keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'threatfox.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 3
     write_keys
 
     fi
@@ -776,6 +1131,10 @@ intel_cases() {
     rm -f "$fixtures/date.junk"
 
     fi
+    if want threatfox; then
+        intel_prime
+        threatfox_cases
+    fi
     if want fds; then
         intel_prime
     make_fixtures "$fixtures" intelfds
@@ -794,6 +1153,7 @@ intel_cases() {
     run_fresh
     check "no intel-feeds directory: exit non-zero" "$status" 1
     check "no intel-feeds directory: named" "$(grep -c 'intel-feeds must be a root-owned directory' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "no intel-feeds directory: threatfox was not fetched" "$(intel_calls threatfox-api)" 0
     check "no intel-feeds directory: the vuln feeds were still tried" "$(grep -c 'kev.json: ' "$work/out.log" | awk '{print ($1 >= 1)}')" 1
     mkdir -p "$intel"
     chmod 0755 "$intel"
@@ -836,6 +1196,8 @@ make_fixtures() {
     printf 'HTTP/2 200 \r\ncontent-type: text/plain\r\n\r\n' >"$fixtures/feodo.headers"
     cp "$fixtures/feodo.headers" "$fixtures/urlhaus.headers"
     cp "$fixtures/feodo.headers" "$fixtures/otx.headers"
+    cp "$fixtures/feodo.headers" "$fixtures/threatfox.headers"
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
 }
 
 install_stubs() {
@@ -870,6 +1232,7 @@ done
 case "$url" in
 *feodotracker*) name=feodo ;;
 *urlhaus-api*) name=urlhaus ;;
+*threatfox-api*) name=threatfox ;;
 *otx.alienvault.com*) name=otx ;;
 */Debian/all.zip) name=debian ;;
 */Ubuntu/all.zip) name=ubuntu ;;
@@ -913,7 +1276,18 @@ if [ -e "$STUB_DIR/fixtures/$name.leftover" ]; then sleep 20 & echo $! >>"$STUB_
 if [ -e "$STUB_DIR/fixtures/$name.holdpipes" ]; then sleep 20 & echo $! >>"$STUB_DIR/leftover.pids"; fi
 if [ -e "$STUB_DIR/fixtures/$name.pgrephang" ]; then : >"$STUB_DIR/fixtures/pgrep.hang"; fi
 if [ -e "$STUB_DIR/fixtures/$name.stuck" ]; then sleep 20 >/dev/null 2>&1 </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
+chunk="$(head -c 4096 /dev/zero | tr '\0' E)"
+if [ -e "$STUB_DIR/fixtures/$name.flood" ] || [ -e "$STUB_DIR/fixtures/$name.floodfail" ]; then
+    printf 'BEGINFLOOD' >&2
+    for ((i = 0; i < 256; i++)); do printf '%s' "$chunk" >&2; done
+    printf 'ENDFLOOD' >&2
+fi
+if [ -e "$STUB_DIR/fixtures/$name.floodfail" ]; then exit 3; fi
+if [ -e "$STUB_DIR/fixtures/$name.floodforever" ]; then for ((i = 0; i >= 0; i++)); do printf '%s' "$chunk" >&2; done; fi
+if [ -e "$STUB_DIR/fixtures/$name.holderr" ]; then sleep 20 >/dev/null </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
 cat "$STUB_DIR/fixtures/$name.body"
+if [ -e "$STUB_DIR/fixtures/$name.status141" ]; then exit 141; fi
+if [ -e "$STUB_DIR/fixtures/$name.short" ]; then echo "curl: (18) transfer closed with outstanding read data remaining $url" >&2; exit 18; fi
 STUB
     cat >"$stubs/jq" <<'STUB'
 #!/bin/bash
@@ -962,6 +1336,8 @@ STUB
     cat >"$stubs/tee" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ "$1" = -p ] && [ -e "$STUB_DIR/fixtures/tee.failerrors" ]; then /usr/bin/tee "$@"; exit 1; fi
+if [ "$1" = -p ] || [ "$1" = /dev/null ]; then exec /usr/bin/tee "$@"; fi
 file="$1"
 if [ -e "$STUB_DIR/fixtures/tee.fail" ]; then exit 1; fi
 cat >"$file"
@@ -987,6 +1363,10 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.unshare"
 pwd -P >"$STUB_DIR/calls/$$.unsharecwd"
 if [ -e "$STUB_DIR/fixtures/unshare.fail" ]; then echo 'unshare: unshare failed: Operation not permitted' >&2; exit 1; fi
+if [ "${*: -1}" = "$STUB_DIR/true" ]; then echo preflight >"$STUB_DIR/child.kind"; else echo fetch >"$STUB_DIR/child.kind"; fi
+rm -f "$STUB_DIR/mountinfo"
+if [ -e "$STUB_DIR/fixtures/mountinfo.base" ]; then cat "$STUB_DIR/fixtures/mountinfo.base" >"$STUB_DIR/mountinfo"; else cat "$STUB_DIR/mountinfo.default" >"$STUB_DIR/mountinfo"; fi
+if [ -e "$STUB_DIR/fixtures/mountinfo.missing" ]; then rm -f "$STUB_DIR/mountinfo"; fi
 position=0
 for argument in "$@"; do
     position=$((position + 1))
@@ -996,23 +1376,104 @@ cd "$STUB_DIR"
 if [ -e "$STUB_DIR/fixtures/unshare.nons" ]; then exec "${@:$((position + 1))}"; fi
 exec /usr/bin/unshare --mount --propagation private -- "${@:$((position + 1))}"
 STUB
+    cat >"$stubs/mountinfo.default" <<'STUB'
+22 1 252:1 / / rw,relatime - ext4 /dev/vda1 rw,errors=remount-ro
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+24 22 0:22 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw,size=1024k
+25 22 0:4 mnt:[4026532000] /run/snapd/ns/x.mnt rw - nsfs nsfs rw
+26 22 0:30 / /srv/with\040space rw,relatime - ext4 /dev/vdb1 rw
+27 22 0:31 / /srv/back\134slash ro,relatime - ext4 /dev/vdc1 rw
+28 22 0:32 / /mnt/share rw,relatime - nfs4 master:/shared:1 rw,addr=192.0.2.1
+29 22 0:33 / /mnt/stacked rw,relatime - tmpfs low rw
+30 29 0:34 / /mnt/stacked rw,relatime - tmpfs high rw
+STUB
     cat >"$stubs/mount" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+TABLE="$STUB_DIR/mountinfo"
+target="${*: -1}"
 mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$BASHPID.mount"
-if [ -e "$STUB_DIR/fixtures/mount.fail" ] && [ "${*: -1}" = /var/tmp ]; then exit 1; fi
-if [ -e "$STUB_DIR/fixtures/mount.failmq" ] && [ "${*: -1}" = /dev/mqueue ]; then exit 1; fi
+has() { [ -e "$STUB_DIR/fixtures/$1" ]; }
+if has mount.fail && [ "$target" = /var/tmp ]; then exit 1; fi
+if has mount.failmq && [ "$target" = /dev/mqueue ]; then exit 1; fi
+if has mount.lost && [ "$target" = /run/lock ]; then exit 0; fi
+case "$*" in
+*remount*)
+    if has mount.failremount; then exit 32; fi
+    if has mount.lostremount; then exit 0; fi
+    sed -i "s|^\([^ ]* [^ ]* [^ ]* [^ ]* $target \)[^ ]* |\1rw,nosuid,nodev,noexec,relatime |" "$TABLE"
+    ;;
+*--bind*)
+    if has mount.failbind; then exit 32; fi
+    printf '40 22 252:1 /stage %s %s - ext4 /dev/vda1 rw\n' "$target" "$(awk '$5 == "/" {print $6}' "$TABLE")" >>"$TABLE"
+    ;;
+*) printf '41 22 0:50 / %s rw,nosuid,nodev,noexec,relatime - %s %s rw\n' "$target" "$3" "$3" >>"$TABLE" ;;
+esac
+if [ "$target" = /dev/mqueue ]; then
+    if has mountinfo.late; then cat "$STUB_DIR/fixtures/mountinfo.late" >>"$TABLE"; fi
+    if has mountinfo.latefetch && [ "$(cat "$STUB_DIR/child.kind")" = fetch ]; then cat "$STUB_DIR/fixtures/mountinfo.latefetch" >>"$TABLE"; fi
+    if has mountinfo.noroot; then sed -i '/^22 /d' "$TABLE"; fi
+    if has mountinfo.emptied; then : >"$TABLE"; fi
+    if has mountinfo.whole; then ln -sf "$STUB_DIR/fixtures/mountinfo.whole" "$TABLE"; fi
+fi
 exit 0
 STUB
-    cat >"$stubs/find" <<'STUB'
+    cat >"$stubs/perl" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -e "$STUB_DIR/fixtures/find.hang" ]; then sleep 20 >/dev/null 2>&1 </dev/null; fi
-if [ -e "$STUB_DIR/fixtures/find.fail" ]; then exit 2; fi
-if [ -e "$STUB_DIR/fixtures/find.nomq" ]; then printf '%s\n' /tmp /var/tmp /dev/shm /run/lock; else printf '%s\n' /tmp /var/tmp /dev/shm /run/lock /dev/mqueue; fi
-if [ -e "$STUB_DIR/fixtures/find.extra" ]; then cat "$STUB_DIR/fixtures/find.extra"; fi
-exit 1
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$$.perl"
+env | grep -v -e '^PATH=' -e '^HOME=' -e '^PWD=' -e '^SHLVL=' -e '^_=' >"$STUB_DIR/calls/$$.perlenv"
+case "$*" in *CORE*) echo 'the double refuses a program that can reach the real syscall' >&2; exit 65 ;; esac
+if [ "$#" -ne 2 ] || [ "$1" != -e ]; then exit 64; fi
+exec /usr/bin/perl "$STUB_DIR/syscall-double.pl" "$STUB_DIR" "$2" "$$"
+STUB
+    cat >"$stubs/syscall-double.pl" <<'STUB'
+use strict;
+my ($dir, $program, $id) = @ARGV;
+sub flip {
+    my ($recursive) = @_;
+    open(my $in, '<', "$dir/mountinfo") or die "double: $!\n";
+    my @lines = <$in>;
+    close($in);
+    for my $line (@lines) {
+        my @fields = split(/ /, $line);
+        $fields[5] =~ s/^rw/ro/ if $recursive || $fields[4] eq '/';
+        $line = join(' ', @fields);
+    }
+    open(my $out, '>', "$dir/mountinfo") or die "double: $!\n";
+    print $out @lines;
+    close($out) or die "double: $!\n";
+}
+BEGIN {
+    *CORE::GLOBAL::syscall = sub {
+        my ($number, $directory, $path, $flags, $attributes, $size) = @_;
+        my @values = unpack('Q*', $attributes);
+        open(my $log, '>', "$dir/calls/$id.syscall") or die "double: $!\n";
+        print $log "$number $directory $path $flags @values $size\n";
+        close($log);
+        if ($number != 442) { $! = 38; return -1; }
+        if (-e "$dir/fixtures/perl.fail" || $size != 32 || "@values" ne '1 0 0 0') { $! = 22; return -1; }
+        flip(($flags & 0x8000) && !-e "$dir/fixtures/perl.onlyroot");
+        return 0;
+    };
+}
+my $result = eval "$program; 1";
+if (!$result) { print STDERR $@; exit 1; }
+STUB
+    cat >"$stubs/true" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -e "$STUB_DIR/fixtures/true.hang" ]; then exec sleep 20 </dev/null; fi
+if [ -e "$STUB_DIR/fixtures/true.fail" ]; then exit 3; fi
+exit 0
+STUB
+    cat >"$stubs/readlink" <<'STUB'
+#!/bin/bash
+STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -e "$STUB_DIR/fixtures/readlink.fail" ] && [ "${*: -1}" = /proc/1/ns/mnt ]; then exit 1; fi
+exec /usr/bin/readlink "$@"
 STUB
     cat >"$stubs/stat" <<'STUB'
 #!/bin/bash
@@ -1027,6 +1488,9 @@ STUB
     cat >"$stubs/gzip" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$$.gzip"
+if [ -e "$STUB_DIR/fixtures/gzip.hang" ] && [ "$(head -c 2)" = PK ]; then sleep 20; fi
 if [ -e "$STUB_DIR/fixtures/gzip.stuck" ]; then sleep 20 >/dev/null 2>&1 </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
 exec /usr/bin/gzip "$@"
 STUB
@@ -1069,7 +1533,7 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.timeout"
 exec /usr/bin/timeout "$@"
 STUB
-    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/find" "$stubs/stat" "$stubs/jq"
+    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/perl" "$stubs/true" "$stubs/readlink" "$stubs/stat" "$stubs/jq"
 }
 
 render_script() {
@@ -1091,16 +1555,23 @@ render_script() {
         -e "s|^readonly PGREP_SECONDS=.*|readonly PGREP_SECONDS=\${TEST_PGREP_SECONDS:-30}|" -e "s|^readonly READER_GRACE_SECONDS=.*|readonly READER_GRACE_SECONDS=$READER_GRACE|" \
         -e "s|^readonly DOCKER_RELOAD_SECONDS=.*|readonly DOCKER_RELOAD_SECONDS=\${TEST_DOCKER_SECONDS:-30}|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
         -e "s|^readonly UNSHARE=.*|readonly UNSHARE=$stubs/unshare|" -e "s|^readonly MOUNT=.*|readonly MOUNT=$stubs/mount|" \
-        -e "s|^readonly FIND=.*|readonly FIND=$stubs/find|" -e "s|^readonly STAT=.*|readonly STAT=$stubs/stat|" \
-        -e "s|^readonly PROBE_FILE=.*|readonly PROBE_FILE=$work/lock/probe|" -e "s|^readonly PROBE_SECONDS=.*|readonly PROBE_SECONDS=\${TEST_PROBE_SECONDS:-30}|" \
+        -e "s|^readonly PERL=.*|readonly PERL=$stubs/perl|" -e "s|^readonly STAT=.*|readonly STAT=$stubs/stat|" \
+        -e "s|^readonly TRUE_BIN=.*|readonly TRUE_BIN=$stubs/true|" -e "s|^readonly READLINK=.*|readonly READLINK=$stubs/readlink|" \
+        -e "s|^readonly MOUNTINFO=.*|readonly MOUNTINFO=$stubs/mountinfo|" -e "s|^readonly PREFLIGHT_SECONDS=.*|readonly PREFLIGHT_SECONDS=\${TEST_PREFLIGHT_SECONDS:-30}|" \
         -e "s|^readonly SANDBOX_OPTIONAL_TARGETS=.*|readonly SANDBOX_OPTIONAL_TARGETS=()|" \
         -e "s|^readonly OSV_CAP_BYTES=.*|readonly OSV_CAP_BYTES=\${TEST_OSV_CAP:-2147483648}|" \
         -e "s|^readonly DATE=.*|readonly DATE=$stubs/date|" -e "s|^readonly JQ=.*|readonly JQ=\${TEST_JQ:-/usr/bin/jq}|" \
         -e "s|^readonly URLHAUS_CAP_BYTES=.*|readonly URLHAUS_CAP_BYTES=\${TEST_URLHAUS_CAP:-67108864}|" -e "s|^readonly OTX_PAGE_CAP_BYTES=.*|readonly OTX_PAGE_CAP_BYTES=\${TEST_OTX_PAGE_CAP:-8388608}|" \
         -e "s|^readonly OTX_DOCUMENT_CAP_BYTES=.*|readonly OTX_DOCUMENT_CAP_BYTES=\${TEST_OTX_DOC_CAP:-67108864}|" -e "s|^readonly URLHAUS_MAX_TIME_SECONDS=.*|readonly URLHAUS_MAX_TIME_SECONDS=30|" \
+        -e "s|^readonly THREATFOX_ZIP_CAP_BYTES=.*|readonly THREATFOX_ZIP_CAP_BYTES=\${TEST_THREATFOX_ZIP_CAP:-67108864}|" -e "s|^readonly THREATFOX_CAP_BYTES=.*|readonly THREATFOX_CAP_BYTES=\${TEST_THREATFOX_CAP:-134217728}|" \
+        -e "s|^readonly THREATFOX_MAX_TIME_SECONDS=.*|readonly THREATFOX_MAX_TIME_SECONDS=30|" \
         -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-30}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-600}|" \
         -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=60|" \
         "$SCRIPT" >"$target"
+    if ! grep -qxF "readonly PERL=$stubs/perl" "$target" || ! grep -qxF "readonly MOUNT=$stubs/mount" "$target" || ! grep -qxF "readonly UNSHARE=$stubs/unshare" "$target"; then
+        printf 'FAIL: the rendered script would reach the real perl, mount or unshare: nothing was run\n' >&3
+        exit 1
+    fi
     if [[ -n "$mutant" ]]; then
         cp -- "$target" "$target.plain"
         sed -i -e "$(mutant_expression "$mutant")" "$target"
@@ -1116,8 +1587,9 @@ run_script() {
     local exit_status=0
     (cd "$work" && env -i PATH=/usr/bin:/bin OSTYR_FETCH_CLEAN=1 STUB_DIR="$work/stubs" TEST_OSV_CAP="${TEST_OSV_CAP:-2147483648}" TEST_URLHAUS_CAP="${TEST_URLHAUS_CAP:-67108864}" TEST_OTX_PAGE_CAP="${TEST_OTX_PAGE_CAP:-8388608}" \
         TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-30}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-600}" TEST_JQ="${TEST_JQ:-$work/stubs/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" \
+        TEST_THREATFOX_ZIP_CAP="$TF_ZIP_CAP" TEST_THREATFOX_CAP="$TF_CAP" \
         TEST_HEADER_SECONDS="${TEST_HEADER_SECONDS:-30}" TEST_OSV_SECONDS="${TEST_OSV_SECONDS:-30}" TEST_SMALL_SECONDS="${TEST_SMALL_SECONDS:-30}" TEST_PGREP_SECONDS="${TEST_PGREP_SECONDS:-30}" \
-        TEST_DOCKER_SECONDS="${TEST_DOCKER_SECONDS:-30}" TEST_PROBE_SECONDS="${TEST_PROBE_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
+        TEST_DOCKER_SECONDS="${TEST_DOCKER_SECONDS:-30}" TEST_PREFLIGHT_SECONDS="${TEST_PREFLIGHT_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
         >"$work/out.log" 2>"$work/err.log" <"$work/caller-stdin" || exit_status=$?
     printf '%s' "$exit_status"
 }
@@ -1145,6 +1617,24 @@ expect_refused_before_any_fetch() {
     check "$label: exit non-zero" "$status" 1
     check "$label: named" "$(grep -c -F -e "$message" "$work/err.log")" 1
     check "$label: no download was attempted" "$curl_calls" 0
+    check "$label: no feed was started" "$(grep -c 'fetching' "$work/out.log")" 0
+}
+
+readonly_calls() {
+    find "$work/stubs/calls" -name '*.perl' 2>/dev/null | wc -l | tr -d ' '
+}
+
+late_mount_refused() {
+    local label="$1" line="$2" message="$3" file="$work/stubs/fixtures/mountinfo.late"
+    printf '%s\n' "$line" >"$file"
+    expect_refused_before_any_fetch "$label" "$message"
+    rm -f "$file"
+}
+
+whole_table() {
+    local whole="$work/stubs/fixtures/mountinfo.whole"
+    { cat "$work/final-table"; seq 1 "$(($1 - $(wc -l <"$work/final-table")))" | sed 's|.*|50 22 0:60 / /mnt/fill& ro - tmpfs fill rw|'; } >"$whole"
+    check "the table of $1 mounts was made" "$(wc -l <"$whole" | tr -d ' ')" "$1"
 }
 
 sandbox_refusals() {
@@ -1158,6 +1648,7 @@ sandbox_refusals() {
     sed -i "s|^readonly UNSHARE=.*|readonly UNSHARE=$work/stubs/unshare|" "$work/compose/fetch-feeds.sh"
     : >"$fixtures/unshare.nons"
     expect_refused_before_any_fetch "a sandbox mode outside a new mount namespace" "the sandbox mode runs outside a new mount namespace: refusing to run"
+    check "a sandbox mode outside a new mount namespace: the read-only call was never made" "$(readonly_calls)" 0
     rm -f "$fixtures/unshare.nons"
     : >"$fixtures/mount.fail"
     expect_refused_before_any_fetch "a failing tmpfs mount" "cannot mount a private tmpfs over /var/tmp: refusing to run"
@@ -1171,24 +1662,135 @@ sandbox_refusals() {
     : >"$fixtures/stat.wrongmq"
     expect_refused_before_any_fetch "a mqueue that is not an mqueue after the mount" "is not a private mqueue after the mount: refusing to run"
     rm -f "$fixtures/stat.wrongmq"
-    printf '%s\n' '/srv/other' >"$fixtures/find.extra"
-    expect_refused_before_any_fetch "a directory the uid can write outside the mounts" "uid 0 can write /srv/other outside its private mounts: refusing to run"
-    rm -f "$fixtures/find.extra"
-    : >"$fixtures/find.nomq"
-    expect_refused_before_any_fetch "a private mount the probe does not see" "the private mount over /dev/mqueue is not seen by uid"
-    rm -f "$fixtures/find.nomq"
-    : >"$fixtures/find.fail"
-    expect_refused_before_any_fetch "a probe that fails" "or its writable directories could not be listed: refusing to run"
-    rm -f "$fixtures/find.fail"
-    TEST_PROBE_SECONDS=2
-    : >"$fixtures/find.hang"
-    expect_refused_before_any_fetch "a probe that hangs" "or its writable directories could not be listed: refusing to run"
-    TEST_PROBE_SECONDS=
-    rm -f "$fixtures/find.hang"
-    printf 'weird\001dir\n' >"$fixtures/find.extra"
-    expect_refused_before_any_fetch "an unprintable path is shown with a placeholder" "uid 0 can write weird?dir outside its private mounts: refusing to run"
-    rm -f "$fixtures/find.extra"
-    check "a clean probe lets the run through" "$(run_script)" 0
+    sed -i "s|^readonly PERL=.*|readonly PERL=$work/missing/perl|" "$work/compose/fetch-feeds.sh"
+    expect_refused_before_any_fetch "perl missing" "missing/perl is missing: cannot create a private mount and IPC namespace for uid"
+    sed -i "s|^readonly PERL=.*|readonly PERL=$work/stubs/perl|" "$work/compose/fetch-feeds.sh"
+    sed -i "s|^readonly MOUNT=.*|readonly MOUNT=$work/missing/mount|" "$work/compose/fetch-feeds.sh"
+    expect_refused_before_any_fetch "mount missing" "or $work/stubs/perl is missing: cannot create a private mount and IPC namespace for uid"
+    sed -i "s|^readonly MOUNT=.*|readonly MOUNT=$work/stubs/mount|" "$work/compose/fetch-feeds.sh"
+    : >"$fixtures/readlink.fail"
+    expect_refused_before_any_fetch "an unreadable namespace of process 1" "cannot read the mount namespaces: refusing to run"
+    check "an unreadable namespace of process 1: the read-only call was never made" "$(readonly_calls)" 0
+    rm -f "$fixtures/readlink.fail"
+    sed '1s| - | shared:1 - |' "$work/stubs/mountinfo.default" >"$fixtures/mountinfo.base"
+    expect_refused_before_any_fetch "a shared mount" "a mount of the sandbox is still tied to the host, refusing to run: 22 1 252:1 / / rw,relatime shared:1"
+    check "a shared mount: the read-only call was never made" "$(readonly_calls)" 0
+    sed '2s| - | master:7 - |' "$work/stubs/mountinfo.default" >"$fixtures/mountinfo.base"
+    expect_refused_before_any_fetch "a slave mount" "a mount of the sandbox is still tied to the host, refusing to run: 23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime master:7"
+    : >"$fixtures/mountinfo.base"
+    expect_refused_before_any_fetch "an empty table before the call" "mountinfo is empty: refusing to run"
+    check "an empty table before the call: the read-only call was never made" "$(readonly_calls)" 0
+    rm -f "$fixtures/mountinfo.base"
+    : >"$fixtures/mountinfo.missing"
+    expect_refused_before_any_fetch "a table that cannot be read" "cannot read $work/stubs/mountinfo: refusing to run"
+    rm -f "$fixtures/mountinfo.missing"
+    : >"$fixtures/perl.fail"
+    expect_refused_before_any_fetch "a failing read-only call" "mount_setattr: Invalid argument?fetch-feeds: error: cannot make every mount of the sandbox read-only: refusing to run"
+    rm -f "$fixtures/perl.fail"
+    : >"$fixtures/perl.onlyroot"
+    expect_refused_before_any_fetch "a call that succeeds and changes only /" "a mount is still writable in the sandbox, refusing to run: /proc"
+    rm -f "$fixtures/perl.onlyroot"
+    late_mount_refused "a mount left writable" '60 22 0:70 / /srv/left rw,relatime - ext4 /dev/vdd1 rw' "a mount is still writable in the sandbox, refusing to run: /srv/left"
+    late_mount_refused "a writable mount on a read-only file system" '60 22 0:70 / /srv/left rw,relatime - ext4 /dev/vdd1 ro' "a mount is still writable in the sandbox, refusing to run: /srv/left"
+    late_mount_refused "a mount stacked on a read-only one" '60 22 0:70 / /mnt/stacked rw,relatime - tmpfs top rw' "a mount is still writable in the sandbox, refusing to run: /mnt/stacked"
+    late_mount_refused "a writable mount whose name starts like a private one" '60 22 0:70 / /tmpx rw,relatime - ext4 /dev/vdd1 rw' "a mount is still writable in the sandbox, refusing to run: /tmpx"
+    late_mount_refused "a writable mount with a space in its name" '60 22 0:70 / /tmp\040x rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /tmp\040x'
+    late_mount_refused "a writable mount with a backslash in its name" '60 22 0:70 / /srv/a\134b rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /srv/a\134b'
+    late_mount_refused "a writable mount with a line feed in its name" '60 22 0:70 / /tmp\012 rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /tmp\012'
+    late_mount_refused "a writable mount with a digit after its space" '60 22 0:70 / /mnt/a\0401 rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /mnt/a\0401'
+    late_mount_refused "a writable mount with an unprintable name" $'60 22 0:70 / /srv/weird\001dir rw,relatime - ext4 /dev/vdd1 rw' 'a mount is still writable in the sandbox, refusing to run: /srv/weird?dir'
+    late_mount_refused "an option that only holds the letters ro" '60 22 0:70 / /srv/left rw,prorata - ext4 /dev/vdd1 rw' "a mount is still writable in the sandbox, refusing to run: /srv/left"
+    late_mount_refused "a second writable mount at /tmp" '60 22 0:70 / /tmp rw,relatime - ext4 /dev/vdd1 rw' "the private mount over /tmp is seen writable 2 times, not once: refusing to run"
+    late_mount_refused "a second writable mount at the staging directory" "60 22 0:70 / $work/stage/stage rw,relatime - ext4 /dev/vdd1 rw" "the private mount over $work/stage/stage is seen writable 2 times, not once: refusing to run"
+    late_mount_refused "a line of an unknown form" 'garbage' "holds a line of an unknown form: refusing to run"
+    : >"$fixtures/mountinfo.noroot"
+    expect_refused_before_any_fetch "a table without /" "holds no read-only entry for /: refusing to run"
+    rm -f "$fixtures/mountinfo.noroot"
+    : >"$fixtures/mountinfo.emptied"
+    expect_refused_before_any_fetch "an empty table after the mounts" "mountinfo is empty: refusing to run"
+    rm -f "$fixtures/mountinfo.emptied"
+    : >"$fixtures/mount.lost"
+    expect_refused_before_any_fetch "a private mount that never appears" "the private mount over /run/lock is seen writable 0 times, not once: refusing to run"
+    rm -f "$fixtures/mount.lost"
+    check "a clean run before the bound: exit 0" "$(run_script)" 0
+    cp "$work/stubs/mountinfo" "$work/final-table"
+    whole_table $((MOUNTS_BOUND + 1))
+    expect_refused_before_any_fetch "one mount over the bound" "holds more than $MOUNTS_BOUND mounts: refusing to run"
+    whole_table "$MOUNTS_BOUND"
+    check "exactly the bound of mounts: exit 0" "$(run_script)" 0
+    rm -f "$fixtures/mountinfo.whole"
+    : >"$fixtures/mount.failbind"
+    expect_refused_before_any_fetch "a staging directory that cannot be bound" "cannot bind the staging directory in the sandbox: refusing to run"
+    rm -f "$fixtures/mount.failbind"
+    : >"$fixtures/mount.failremount"
+    expect_refused_before_any_fetch "a staging directory that stays read-only" "cannot make the staging directory writable in the sandbox: refusing to run"
+    rm -f "$fixtures/mount.failremount"
+    : >"$fixtures/mount.lostremount"
+    expect_refused_before_any_fetch "a remount that succeeds and does nothing" "the private mount over $work/stage/stage is seen writable 0 times, not once: refusing to run"
+    rm -f "$fixtures/mount.lostremount"
+    printf '%s\n' '60 22 0:70 / /srv/later rw,relatime - ext4 /dev/vdd1 rw' >"$fixtures/mountinfo.latefetch"
+    rm -rf "$work/stubs/calls"
+    check "a mount left writable for the later children only: exit 1" "$(run_script)" 1
+    check "a mount left writable for the later children only: named" "$(grep -c 'refusing to run: /srv/later' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "a mount left writable for the later children only: the feeds were tried and no curl ran" \
+        "$(grep -c 'kev.json: fetching' "$work/out.log")$(find "$work/stubs/calls" -name '*.curl' | wc -l | tr -d ' ')" 10
+    rm -f "$fixtures/mountinfo.latefetch"
+    : >"$fixtures/true.fail"
+    expect_refused_before_any_fetch "a preflight that fails" "cannot be made: refusing to run"
+    rm -f "$fixtures/true.fail"
+    TEST_PREFLIGHT_SECONDS=2
+    : >"$fixtures/true.hang"
+    expect_refused_before_any_fetch "a preflight that hangs" "child or reader failed (status 137, 0; 124 or 137 is a deadline)"
+    TEST_PREFLIGHT_SECONDS=
+    rm -f "$fixtures/true.hang"
+    check "a clean table lets the run through" "$(run_script)" 0
+}
+
+error_output_cases() {
+    local fixtures="$work/stubs/fixtures" feeds="$work/compose/feeds" status old_kev shown pid
+    make_fixtures "$fixtures" errorflood
+    : >"$fixtures/kev.flood"
+    status="$(run_script)"
+    check "a child that floods its error output and succeeds: exit 0" "$status" 0
+    check "a child that floods its error output and succeeds: the feed is written" "$(cat "$feeds/kev.json")" "$(cat "$fixtures/kev.body")"
+    rm -f "$fixtures/kev.flood"
+    old_kev="$(cat "$feeds/kev.json")"
+    printf '{"vulnerabilities":["never"]}\n' >"$fixtures/kev.body"
+    : >"$fixtures/kev.floodfail"
+    status="$(run_script)"
+    shown="$(sed -n 's/^fetch-feeds: error: child or reader failed (status 3, 0; 124 or 137 is a deadline): //p' "$work/err.log")"
+    check "a child that floods its error output and fails: exit 1" "$status" 1
+    check "a child that floods its error output and fails: the first 4096 bytes are shown" "${#shown}/${shown:0:12}/$(grep -c ENDFLOOD "$work/err.log")" "4096/BEGINFLOODEE/0"
+    check "a child that floods its error output and fails: the old file stays" "$(cat "$feeds/kev.json")" "$old_kev"
+    rm -f "$fixtures/kev.floodfail"
+    : >"$fixtures/kev.status141"
+    status="$(run_script)"
+    check "a child ending 141: exit 1" "$status" 1
+    check "a child ending 141: named" "$(grep -c 'child or reader failed (status 141, 0;' "$work/err.log")" 1
+    check "a child ending 141: the old file stays" "$(cat "$feeds/kev.json")" "$old_kev"
+    rm -f "$fixtures/kev.status141"
+    : >"$fixtures/tee.failerrors"
+    expect_refused_before_any_fetch "a failing reader of the error output" "child or reader failed (status 1, 0;"
+    rm -f "$fixtures/tee.failerrors"
+    TEST_SMALL_SECONDS=2
+    : >"$fixtures/kev.floodforever"
+    status="$(run_script)"
+    check "a child that writes errors for ever: exit 1" "$status" 1
+    check "a child that writes errors for ever: ended at its own deadline" "$(grep -c 'child or reader failed (status 137, 0;' "$work/err.log")" 1
+    check "a child that writes errors for ever: the next feed is still tried" "$(grep -c 'epss.csv: fetching' "$work/out.log")" 1
+    rm -f "$fixtures/kev.floodforever"
+    : >"$fixtures/kev.holderr"
+    : >"$fixtures/kill.ineffective"
+    rm -f "$work/stubs/leftover.pids" "$work/stubs/killed.log"
+    status="$(run_script)"
+    check "a leftover that holds only the error output: exit 1" "$status" 1
+    check "a leftover that holds only the error output: the deadline of its reader is named" "$(grep -cE 'child or reader failed \(status (124|137), ' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "a leftover that holds only the error output: the old file stays" "$(cat "$feeds/kev.json")" "$old_kev"
+    for pid in $(cat "$work/stubs/leftover.pids" 2>/dev/null); do kill -KILL "$pid" 2>/dev/null || true; done
+    rm -f "$fixtures/kev.holderr" "$fixtures/kill.ineffective" "$work/stubs/leftover.pids"
+    TEST_SMALL_SECONDS=
+    status="$(run_script)"
+    check "after the error floods the next run succeeds" "$status" 0
 }
 
 run_all() {
@@ -1225,8 +1827,8 @@ run_all() {
     check "every curl call has a --max-time" "$(grep -c -e '--max-time [0-9]' "$work/stubs/curl.log")" "$(count_lines "$work/stubs/curl.log")"
     check "no curl call inherits the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/fds.log")" 0
     check "the docker call does not inherit the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/docker.fds")" 0
-    check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 3 ))"
-    check "the three keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 3
+    check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 4 ))"
+    check "the four keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 4
     check "every curl call is a session leader" "$(awk '$1 == $2' "$work/stubs/session.log" | wc -l | tr -d ' ')" "$(count_lines "$work/stubs/session.log")"
 
     check "every uid child has the hard limits (processes, file size)" "$(sort -u "$work/stubs/limits.log")" "64 64"
@@ -1242,11 +1844,11 @@ run_all() {
     local child_min child_max reader_min reader_max
     child_min="$(grep -F 'setsid' "$work/stubs/timeouts.log" | awk '{print $3}' | sort -n | head -n 1)"
     child_max="$(grep -F 'setsid' "$work/stubs/timeouts.log" | awk '{print $3}' | sort -n | tail -n 1)"
-    reader_min="$(awk '$4 ~ /\/head$/ {print $3}' "$work/stubs/timeouts.log" | sort -n | head -n 1)"
-    reader_max="$(awk '$4 ~ /\/head$/ {print $3}' "$work/stubs/timeouts.log" | sort -n | tail -n 1)"
+    reader_min="$(awk '$4 ~ /\/(head|tee)$/ {print $3}' "$work/stubs/timeouts.log" | sort -n | head -n 1)"
+    reader_max="$(awk '$4 ~ /\/(head|tee)$/ {print $3}' "$work/stubs/timeouts.log" | sort -n | tail -n 1)"
     check "every reader deadline is its child's max-time plus the grace (min)" "$reader_min" "$((child_min + READER_GRACE))"
     check "every reader deadline is its child's max-time plus the grace (max)" "$reader_max" "$((child_max + READER_GRACE))"
-    check "every reader runs under a timeout" "$(awk '$4 ~ /\/head$/' "$work/stubs/timeouts.log" | wc -l | tr -d ' ')" "$(( $(grep -F 'setsid' "$work/stubs/timeouts.log" | wc -l) * 2 ))"
+    check "every reader runs under a timeout" "$(awk '$4 ~ /\/(head|tee)$/' "$work/stubs/timeouts.log" | wc -l | tr -d ' ')" "$(( $(grep -F 'setsid' "$work/stubs/timeouts.log" | wc -l) * 3 ))"
 
     local placed_pid placed_count placed_ok=0 children
     children="$(grep -F 'setsid' "$work/stubs/timeouts.log" | wc -l | tr -d ' ')"
@@ -1266,10 +1868,17 @@ run_all() {
     collect mount mount
     local all_children_namespaced
     all_children_namespaced="$(grep -c -x -e '--mount --ipc --propagation private -- /bin/bash -p .*/compose/fetch-feeds.sh --sandbox-child -- /usr/bin/setsid .*setpriv .*' "$work/stubs/unshare.log" 2>/dev/null || true)"
-    check "every uid child (probe included) runs through unshare --mount --ipc --propagation private" "$all_children_namespaced" "$children"
+    check "every uid child (preflight included) runs through unshare --mount --ipc --propagation private" "$all_children_namespaced" "$children"
     check "no uid child is started outside the sandbox mode" "$(count_lines "$work/stubs/unshare.log")" "$children"
     check "every child mounts a capped tmpfs over each of the four targets" "$(grep -c -x -e '-n -t tmpfs -o size=64m,nr_inodes=4096,mode=1777,nosuid,nodev,noexec tmpfs /\(tmp\|var/tmp\|dev/shm\|run/lock\)' "$work/stubs/mount.log")" "$((children * 4))"
     check "every child mounts a private mqueue" "$(grep -c -x -e '-n -t mqueue -o nosuid,nodev,noexec mqueue /dev/mqueue' "$work/stubs/mount.log")" "$children"
+    collect syscall syscall
+    collect perlenv perlenv
+    check "every child makes one read-only call: number 442, the root directory, recursive, read-only and nothing else, size 32" "$(sort "$work/stubs/syscall.log" | uniq -c | tr -s ' ')" " $children 442 -100 / 32768 1 0 0 0 32"
+    check "the read-only call gets no variable of the environment but PATH and HOME" "$(count_lines "$work/stubs/perlenv.log")" 0
+    check "every child, the preflight included, binds the staging directory" "$(grep -c -x -e "-n --bind $work/stage/stage $work/stage/stage" "$work/stubs/mount.log")" "$children"
+    check "every child makes that bind alone writable" "$(grep -c -x -e "-n -o remount,bind,rw,nosuid,nodev,noexec none $work/stage/stage" "$work/stubs/mount.log")" "$children"
+    check "no remount without bind (it would reach the host)" "$(grep remount "$work/stubs/mount.log" | grep -v -c -e 'remount,bind,')" 0
 
     local inode_before
     inode_before="$(stat -c %i "$feeds/osv-debian.zip" 2>/dev/null)"
@@ -1279,6 +1888,12 @@ run_all() {
     check "rerun sends no second SIGHUP" "$(count_lines "$work/stubs/docker.log")" 1
     if [[ -n "${INTEL_ONLY:-}${INTEL_SECTIONS:-}" ]]; then
         intel_cases
+        return 0
+    fi
+
+    if [[ -n "${SANDBOX_ONLY:-}" ]]; then
+        error_output_cases
+        sandbox_refusals
         return 0
     fi
 
@@ -1584,6 +2199,7 @@ run_all() {
     check "a world-writable feeds directory is refused" "$status" 1
     chmod 0755 "$feeds"
 
+    error_output_cases
     intel_cases
     sandbox_refusals
 }
