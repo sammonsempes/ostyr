@@ -126,6 +126,45 @@ service_control_words_are_known() {
     [ "$(LC_ALL=C sort <<<"$words" | tr '\n' ' ')" = 'delete start stop ' ] && [ "$(wc -l <<<"$lines")" -eq "$(wc -l <<<"$words")" ]
 }
 
+event_log_calls_are_known() {
+    local expected
+    expected="\$WEVTUTIL_PATH = 'C:\\Windows\\System32\\wevtutil.exe'
+    \$text = (Invoke-Native 'wevtutil.exe gl' \$WEVTUTIL_PATH @('gl', \$DEFENDER_LOG, '/f:xml')) -join \"\`n\"
+        Stop-Install 'wevtutil.exe gl did not answer with exactly one maximum size'
+            \$null = Invoke-Native 'wevtutil.exe sl' \$WEVTUTIL_PATH @('sl', \$DEFENDER_LOG, \"/ms:\$DEFENDER_LOG_BYTES\")
+        Write-Line 'defender event log size was NOT raised: wevtutil.exe could not be run'"
+    [ "$(grep -iE 'wevtutil' "$FILE_INSTALL")" = "$expected" ]
+}
+
+log_step_is_last() {
+    local expected
+    expected="    Remove-Leftovers
+}
+if (\$exitCode -eq 0 -and -not \$Uninstall) {
+    Set-DefenderLogSize
+}
+exit \$exitCode"
+    [ "$(tail -n 6 "$FILE_INSTALL")" = "$expected" ]
+}
+
+ps_function() {
+    sed -n "/^function $1[ (]/,/^}/p" "$FILE_INSTALL"
+}
+
+no_log_step_in() {
+    local name body
+    for name in "$@"; do
+        body="$(ps_function "$name")"
+        [ -n "$body" ] && ! grep -Fq 'DefenderLogSize' <<<"$body" || return 1
+    done
+}
+
+log_refusals_are_caught() {
+    [ "$(ps_function Set-DefenderLogSize | grep -c '^    } catch')" -eq 2 ] &&
+        ps_after_in_function Set-DefenderLogSize '} catch [System.InvalidOperationException] {' 'NOT raised: $($_.Exception.Message)"' &&
+        ps_after_in_function Set-DefenderLogSize '    } catch {' "NOT raised: wevtutil.exe could not be run'"
+}
+
 rust_const() {
     sed -n "s/^pub const $2: &str = \"\(.*\)\";/\1/p" "$REPO_DIR/crates/$1" | head -n 1
 }
@@ -246,6 +285,20 @@ expect "install.ps1 refuses an unknown argument before it installs or removes" p
 expect "install.ps1 names no value of an unknown argument" test "$(grep -c '\$args' "$FILE_INSTALL")" -eq 1
 expect "install.ps1 calls sc.exe with start, stop and delete only" service_control_words_are_known
 expect "install.ps1 never writes the recovery actions or the configuration of the service" ps_absent "(?i)\bfailure(flag)?\b|'config'|sc\.exe config"
+expect "install.ps1 wevtutil.exe is an absolute constant" ps_has "\$WEVTUTIL_PATH = 'C:\\Windows\\System32\\wevtutil.exe'"
+expect "install.ps1 calls wevtutil.exe with gl and sl /ms: only" event_log_calls_are_known
+expect "install.ps1 the log is the channel the agent reads" grep -Fxq "\$DEFENDER_LOG = '$(sed -n 's/^ *name: "\(.*Defender.*\)",$/\1/p' "$REPO_DIR/crates/agent-windows/src/model.rs")'" "$FILE_INSTALL"
+expect "install.ps1 the log target is 64 MiB" grep -Fxq '$DEFENDER_LOG_BYTES = 67108864' "$FILE_INSTALL"
+expect "install.ps1 the log step comes last, after a finished install only" log_step_is_last
+expect "install.ps1 the log step has one call" test "$(grep -c 'Set-DefenderLogSize' "$FILE_INSTALL")" -eq 2
+expect "install.ps1 neither the install nor -Uninstall touches the log size" no_log_step_in Invoke-Install Invoke-Uninstall
+expect "install.ps1 takes exactly one size of at most 19 digits" ps_has "\$LOG_SIZE_RE = '<maxSize>([0-9]{1,19})</maxSize>'"
+expect "install.ps1 refuses an answer without exactly one size" ps_after_in_function Read-DefenderLogSize 'if ($sizes.Count -ne 1) {' '[decimal]$sizes[0].Groups[1].Value'
+expect "install.ps1 never lowers the log size" ps_after_in_function Set-DefenderLogSize '        if ($size -lt $DEFENDER_LOG_BYTES) {' "'wevtutil.exe sl'"
+expect "install.ps1 reads the log size back after the write" ps_after_in_function Set-DefenderLogSize "'wevtutil.exe sl'" '$readBack = Read-DefenderLogSize'
+expect "install.ps1 judges the log size it read back" ps_after_in_function Set-DefenderLogSize '$readBack = Read-DefenderLogSize' 'if ($readBack -lt $DEFENDER_LOG_BYTES) {'
+expect "install.ps1 prints the log size it read back" ps_after_in_function Set-DefenderLogSize '$size = $readBack' 'Write-Line "defender event log size is $size bytes ($outcome)"'
+expect "install.ps1 a log size that cannot be raised never fails the install" log_refusals_are_caught
 expect "install.ps1 enrol.yaml is read capped at 1024 bytes" ps_has '$MAX_ENROL_BYTES = 1024'
 expect "install.ps1 tenant grammar has no dot" ps_has "\$NAME_RE = '\\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z'"
 expect "install.ps1 refuses the reserved tenants" ps_has "@('all', 'platform') -cnotcontains \$Value.ToLowerInvariant()"

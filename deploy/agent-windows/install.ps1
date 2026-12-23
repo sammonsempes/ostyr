@@ -49,6 +49,9 @@ $DATA_LEFTOVER = 'C:\ProgramData\Ostyr.leftover'
 $DATA_LEFTOVER_SECOND = 'C:\ProgramData\Ostyr.leftover2'
 $SC_PATH = 'C:\Windows\System32\sc.exe'
 $SERVICE_NAME = 'OstyrAgent'
+$WEVTUTIL_PATH = 'C:\Windows\System32\wevtutil.exe'
+$DEFENDER_LOG = 'Microsoft-Windows-Windows Defender/Operational'
+$DEFENDER_LOG_BYTES = 67108864
 $EXE_NAME = 'ostyr-agent-windows.exe'
 $SUMS_NAME = 'SHA256SUMS'
 $BUNDLE_NAMES = @('agent.crt', 'agent.key', 'platform-ca.pem', 'enrol.yaml', 'command-keys.yaml')
@@ -88,6 +91,7 @@ $IPV4_PORT_RE = '\A(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})
 $DNS_RE = '\A[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z'
 $NUMERIC_TAIL_RE = '(\A|\.)[0-9]+\z'
 $NAME_RE = '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z'
+$LOG_SIZE_RE = '<maxSize>([0-9]{1,19})</maxSize>'
 $ENROL_KEYS = @('server', 'server_name', 'tenant', 'agent_id')
 
 $script:Success = $false
@@ -492,7 +496,7 @@ function Copy-StageToProtectedDirectory {
 function Invoke-Native([string]$Label, [string]$Program, [string[]]$Arguments) {
     $output = @(& $Program @Arguments)
     if ($LASTEXITCODE -ne 0) {
-        Stop-Install "$Label failed with exit code $LASTEXITCODE (the installer says why on stderr)"
+        Stop-Install "$Label failed with exit code $LASTEXITCODE (its own message is on stderr)"
     }
     , $output
 }
@@ -758,6 +762,38 @@ function Invoke-Install {
 }
 
 
+function Read-DefenderLogSize {
+    $text = (Invoke-Native 'wevtutil.exe gl' $WEVTUTIL_PATH @('gl', $DEFENDER_LOG, '/f:xml')) -join "`n"
+    $sizes = [regex]::Matches($text, $LOG_SIZE_RE)
+    if ($sizes.Count -ne 1) {
+        Stop-Install 'wevtutil.exe gl did not answer with exactly one maximum size'
+    }
+    [decimal]$sizes[0].Groups[1].Value
+}
+
+
+function Set-DefenderLogSize {
+    try {
+        $size = Read-DefenderLogSize
+        $outcome = 'kept'
+        if ($size -lt $DEFENDER_LOG_BYTES) {
+            $null = Invoke-Native 'wevtutil.exe sl' $WEVTUTIL_PATH @('sl', $DEFENDER_LOG, "/ms:$DEFENDER_LOG_BYTES")
+            $readBack = Read-DefenderLogSize
+            if ($readBack -lt $DEFENDER_LOG_BYTES) {
+                Stop-Install 'the size read back is still too small'
+            }
+            $size = $readBack
+            $outcome = 'raised'
+        }
+        Write-Line "defender event log size is $size bytes ($outcome)"
+    } catch [System.InvalidOperationException] {
+        Write-Line "defender event log size was NOT raised: $($_.Exception.Message)"
+    } catch {
+        Write-Line 'defender event log size was NOT raised: wevtutil.exe could not be run'
+    }
+}
+
+
 $exitCode = 1
 try {
     if ($args.Count -ne 0) {
@@ -774,5 +810,8 @@ try {
     [Console]::Error.WriteLine('ostyr-install: ' + $_.Exception.Message)
 } finally {
     Remove-Leftovers
+}
+if ($exitCode -eq 0 -and -not $Uninstall) {
+    Set-DefenderLogSize
 }
 exit $exitCode

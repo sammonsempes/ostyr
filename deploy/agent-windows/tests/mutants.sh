@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: deploy/agent-windows/tests/mutants.sh      (by hand, as root on the build host; it is not part of the gate)
-# Mutants of install.ps1 (W14A3, W13C1): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
+# Mutants of install.ps1 (W14A3, W13C1, R02M4C): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
 # test accepts, or that fails another check than the one named, fails this script.
 set -euo pipefail
 
@@ -122,6 +122,38 @@ mutate keys_other_content_placed 's/New-ProtectedFile \$STATE_DIRECTORY \$KEYS_N
 mutate unknown_argument_printed "s/'an argument this script does not know was given/\\\"\\\$args is not known/" 'install.ps1 names no value of an unknown argument'
 mutate sc_failure_added "s/(    \\\$status = ''\n    \\\$attempt = 0\n)/    \\\$null = Invoke-Native 'sc.exe failure' \\\$SC_PATH @('failure', \\\$SERVICE_NAME)\n\$1/" 'install.ps1 calls sc.exe with start, stop and delete only'
 mutate sc_config_added "s/(    \\\$status = ''\n    \\\$attempt = 0\n)/    \\\$null = Invoke-Native 'sc.exe stop' \\\$SC_PATH @('config', \\\$SERVICE_NAME)\n\$1/" 'install.ps1 never writes the recovery actions or the configuration of the service'
+
+mutate log_disabled 's/(            \$null = Invoke-Native .wevtutil.exe sl.[^\n]*)"\)/$1", "\/e:false")/' 'install.ps1 calls wevtutil.exe with gl and sl /ms: only'
+mutate log_cleared "s/(            \\\$readBack = Read-DefenderLogSize\n)/            \\\$null = Invoke-Native 'clear' \\\$WEVTUTIL_PATH @('cl', \\\$DEFENDER_LOG)\n\$1/" \
+    'install.ps1 calls wevtutil.exe with gl and sl /ms: only'
+mutate wevtutil_bare "s/'wevtutil.exe sl' \\\$WEVTUTIL_PATH/'wevtutil.exe sl' 'wevtutil.exe'/" 'install.ps1 calls wevtutil.exe with gl and sl /ms: only'
+mutate wevtutil_path_relative "s/\\\$WEVTUTIL_PATH = 'C:\\\\Windows\\\\System32\\\\/\\\$WEVTUTIL_PATH = '/" 'install.ps1 wevtutil.exe is an absolute constant'
+mutate log_step_before_success 's/if \(\$exitCode -eq 0 -and -not \$Uninstall\) \{\n    Set-DefenderLogSize\n\}\n//; s/(    \$script:Success = \$true\n)/    Set-DefenderLogSize\n$1/' \
+    'install.ps1 the log step comes last, after a finished install only'
+mutate log_step_before_cleanup 's/if \(\$exitCode -eq 0 -and -not \$Uninstall\) \{\n    Set-DefenderLogSize\n\}\n//; s/(    \$exitCode = 0\n)/$1    Set-DefenderLogSize\n/' \
+    'install.ps1 the log step comes last, after a finished install only'
+mutate log_step_in_install 's/if \(\$exitCode -eq 0 -and -not \$Uninstall\) \{\n    Set-DefenderLogSize\n\}\n//; s/(    Install-Files\n    Start-AgentService\n)/$1    Set-DefenderLogSize\n/' \
+    'install.ps1 neither the install nor -Uninstall touches the log size'
+mutate log_step_on_uninstall 's/if \(\$exitCode -eq 0 -and -not \$Uninstall\) \{/if (\$exitCode -eq 0) {/' 'install.ps1 the log step comes last, after a finished install only'
+mutate log_step_after_a_refusal 's/if \(\$exitCode -eq 0 -and -not \$Uninstall\) \{/if (-not \$Uninstall) {/' 'install.ps1 the log step comes last, after a finished install only'
+mutate log_step_dropped 's/    Set-DefenderLogSize\n\}\nexit/    \$null = 0\n}\nexit/' 'install.ps1 the log step has one call'
+mutate log_target_one_mib 's/\$DEFENDER_LOG_BYTES = 67108864/\$DEFENDER_LOG_BYTES = 1052672/' 'install.ps1 the log target is 64 MiB'
+mutate log_target_times_1000 's/\$DEFENDER_LOG_BYTES = 67108864/\$DEFENDER_LOG_BYTES = 67108864000/' 'install.ps1 the log target is 64 MiB'
+mutate log_other_channel "s/\\\$DEFENDER_LOG = '[^']*'/\\\$DEFENDER_LOG = 'Security'/" 'install.ps1 the log is the channel the agent reads'
+mutate log_catch_dropped 's/    \} catch \{\n        Write-Line .defender event log size was NOT raised: wevtutil.exe could not be run.\n    \}\n/    }\n/' \
+    'install.ps1 a log size that cannot be raised never fails the install'
+mutate log_named_catch_dropped 's/    \} catch \[System.InvalidOperationException\] \{\n        Write-Line "defender[^\n]*\n//' 'install.ps1 a log size that cannot be raised never fails the install'
+mutate log_always_written 's/        if \(\$size -lt \$DEFENDER_LOG_BYTES\) \{/        if (\$true) {/' 'install.ps1 never lowers the log size'
+mutate log_never_written 's/        if \(\$size -lt \$DEFENDER_LOG_BYTES\) \{/        if (\$false) {/' 'install.ps1 never lowers the log size'
+mutate log_write_dropped 's/            \$null = Invoke-Native .wevtutil.exe sl.[^\n]*\n//' 'install.ps1 calls wevtutil.exe with gl and sl /ms: only'
+mutate log_read_back_dropped 's/\$readBack = Read-DefenderLogSize/\$readBack = \$DEFENDER_LOG_BYTES/' 'install.ps1 reads the log size back after the write'
+mutate log_read_back_first 's/(            \$null = Invoke-Native .wevtutil.exe sl.[^\n]*\n)(            \$readBack = Read-DefenderLogSize\n)/$2$1/' \
+    'install.ps1 reads the log size back after the write'
+mutate log_read_back_unjudged 's/if \(\$readBack -lt \$DEFENDER_LOG_BYTES\) \{/if (\$false) {/' 'install.ps1 judges the log size it read back'
+mutate log_former_size_printed 's/            \$size = \$readBack\n//' 'install.ps1 prints the log size it read back'
+mutate log_line_dropped 's/        Write-Line "defender event log size is[^\n]*\n//' 'install.ps1 prints the log size it read back'
+mutate log_any_answer_taken 's/if \(\$sizes.Count -ne 1\) \{/if (\$false) {/' 'install.ps1 refuses an answer without exactly one size'
+mutate log_long_number_taken 's/\[0-9\]\{1,19\}\)<\/maxSize>/[0-9]+)<\/maxSize>/' 'install.ps1 takes exactly one size of at most 19 digits'
 
 if [ "$failures" -ne 0 ]; then
     echo "mutants: $failures mutant(s) not refused as named" >&2
