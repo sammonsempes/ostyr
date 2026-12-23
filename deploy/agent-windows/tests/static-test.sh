@@ -11,6 +11,8 @@ AGENT_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
 readonly FILE_BUILD="${FILE_BUILD:-$AGENT_DIR/build.sh}"
 readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.ps1}"
+readonly ISSUE_AGENT="$REPO_DIR/deploy/compose/issue-agent.sh"
+readonly LINUX_INSTALL="$REPO_DIR/deploy/agent-linux/install.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
 failures=0
 
@@ -63,6 +65,65 @@ ps_after_in_function() {
         inside && index($0, first) && !seen_first { seen_first = NR }
         inside && index($0, second) && !seen_second { seen_second = NR }
         END { exit !(seen_first && seen_second && seen_first < seen_second) }' "$FILE_INSTALL"
+}
+
+ps_list() {
+    sed -n "s/^\$$1 = @('\(.*\)')\$/\1/p" "$FILE_INSTALL" | sed "s/', '/\n/g"
+}
+
+ps_value() {
+    sed -n "s/^\$$1 = //p" "$FILE_INSTALL"
+}
+
+sh_list() {
+    sed -n "s/^readonly $2=(\(.*\))\$/\1/p" "$1" | xargs -n 1 printf '%s\n'
+}
+
+sh_value() {
+    sed -n "s/^readonly $2=//p" "$1"
+}
+
+same_text() {
+    [ -n "$1" ] && [ "$1" = "$2" ]
+}
+
+keys_table_equals() {
+    local other="$1" name
+    for name in KEY_IDS KEY_CLASSES KEY_ACTIONS; do
+        same_text "$(ps_list "$name")" "$(sh_list "$other" "$name")" || return 1
+    done
+    for name in MAX_KEYS_BYTES KEY_LINES KEYS_LINE_COUNT LEGACY_KEYS_LINE_COUNT; do
+        same_text "$(ps_value "$name")" "$(sh_value "$other" "$name")" || return 1
+    done
+    same_text "$(ps_list KEY_IDS | wc -l)" "$(sh_value "$other" KEY_COUNT)"
+}
+
+keys_bytes_equal() {
+    local set written
+    set="$(sh_value "$1" KEYS_ALLOWED_BYTES)"
+    set="${set#\'}"
+    set="${set%\'}"
+    written="$(ps_value KEYS_ALLOWED_CHARACTERS)"
+    written="${written#\"}"
+    written="${written%\"}"
+    [ -n "$set" ] && [ -n "$written" ] && [ "$(all_bytes | LC_ALL=C tr -cd "$set" | sha256sum)" = "$(printf '%s' "${written/\`n/$'\n'}" | bytes_sorted | sha256sum)" ]
+}
+
+all_bytes() {
+    local i
+    for ((i = 0; i < 256; i++)); do printf '%b' "\\x$(printf '%02x' "$i")"; done
+}
+
+bytes_sorted() {
+    local code
+    od -An -v -tx1 -w1 | tr -d ' ' | LC_ALL=C sort | while read -r code; do printf '%b' "\\x$code"; done
+}
+
+service_control_words_are_known() {
+    local lines words
+    lines="$(grep -F "\$SC_PATH" "$FILE_INSTALL" | grep -vF "\$SC_PATH = 'C:\\Windows\\System32\\sc.exe'")"
+    words="$(sed -n "s/^ *\$null = Invoke-Native 'sc\.exe \([a-z]*\)' \$SC_PATH @('\([a-z]*\)', \$SERVICE_NAME)\$/\2/p" <<<"$lines")"
+    [ "$(LC_ALL=C sort <<<"$words" | tr '\n' ' ')" = 'delete start stop ' ] && [ "$(wc -l <<<"$lines")" -eq "$(wc -l <<<"$words")" ]
 }
 
 rust_const() {
@@ -151,10 +212,39 @@ expect "install.ps1 checks the bundle digest" ps_has "if (\$manifestDigest -cne 
 expect "install.ps1 hashes the staged copies" ps_has "if ((Get-HexDigest \$copy) -cne \$pair[1]) {"
 expect "install.ps1 compares the printed install digest" ps_has "if (\$Matches[2] -cne \$script:Parsed['exe_digest']) {"
 expect "install.ps1 refuses a stage with an unlisted file" ps_has "Assert-ExactEntries \$Stage @(\$EXE_NAME, \$SUMS_NAME) 'stage'"
-expect "install.ps1 refuses a bundle with an unlisted file" ps_has "Assert-ExactEntries \$Enrol \$BUNDLE_NAMES 'enrolment'"
+expect "install.ps1 refuses a bundle with an unlisted file" ps_has "Assert-ExactEntries \$Enrol \$names 'enrolment'"
+expect "install.ps1 only the keys file is optional, by its presence" ps_after_in_function Read-Bundle 'if (-not (Test-PathTaken ([System.IO.Path]::Combine($Enrol, $KEYS_NAME)))) {' \
+    '$names = @($BUNDLE_NAMES -cne $KEYS_NAME)'
+expect "install.ps1 the manifest covers the names present" ps_has '    foreach ($name in $names) {'
 expect "install.ps1 digests are anchored lowercase hex" ps_has "\$HEX_RE = '\\A[0-9a-f]{64}\\z'"
 expect "install.ps1 manifest is the sha256sum text form" ps_has "\$manifest += (Get-HexDigest \$bytes) + '  ' + \$name + \"\`n\""
-expect "install.ps1 bundle order is the manifest order" ps_has "\$BUNDLE_NAMES = @('agent.crt', 'agent.key', 'platform-ca.pem', 'enrol.yaml')"
+expect "install.ps1 bundle order is the manifest order of issue-agent.sh" same_text "$(ps_list BUNDLE_NAMES)" "$(sh_list "$ISSUE_AGENT" BUNDLE_FILES)"
+expect "install.ps1 keys file name is the one of issue-agent.sh" same_text "$(ps_value KEYS_NAME | tr -d "'")" "$(sh_value "$ISSUE_AGENT" KEYS_NAME)"
+expect "install.ps1 command key table equals the one of issue-agent.sh" keys_table_equals "$ISSUE_AGENT"
+expect "install.ps1 command key table equals the one of agent-linux install.sh" keys_table_equals "$LINUX_INSTALL"
+expect "install.ps1 keys byte allowlist equals the one of issue-agent.sh" keys_bytes_equal "$ISSUE_AGENT"
+expect "install.ps1 keys byte allowlist equals the one of agent-linux install.sh" keys_bytes_equal "$LINUX_INSTALL"
+expect "install.ps1 keys file is read under its cap" ps_after_in_function Read-Bundle '} elseif ($name -ceq $KEYS_NAME) {' '$cap = $MAX_KEYS_BYTES'
+expect "install.ps1 checks the keys bytes against the allowlist before it decodes them" ps_after_in_function Assert-BundleKeys \
+    'if ($KEYS_ALLOWED_CHARACTERS.IndexOf([char]$byte) -lt 0) {' '[System.Text.Encoding]::ASCII.GetString($Bytes)'
+expect "install.ps1 checks the keys that were hashed, after the digest" ps_after_in_function Read-Bundle 'if ($manifestDigest -cne $BundleDigest) {' 'Assert-BundleKeys $script:Content[$KEYS_NAME]'
+expect "install.ps1 public_key line is 64 lowercase hex digits" ps_has "\$KEYS_PUBLIC_KEY_RE = '\\A    public_key: [0-9a-f]{64}\\z'"
+expect "install.ps1 not_before line has at most 19 digits" ps_has "\$KEYS_NOT_BEFORE_RE = '\\A    not_before: ([1-9][0-9]{0,18})\\z'"
+expect "install.ps1 not_after line has at most 19 digits" ps_has "\$KEYS_NOT_AFTER_RE = '\\A    not_after: ([1-9][0-9]{0,18})\\z'"
+expect "install.ps1 checks the id of each key" ps_has '($lines[$base] -ceq "  - id: $id")'
+expect "install.ps1 checks the class of each key" ps_has '($lines[$base + 1] -ceq "    class: $($KEY_CLASSES[$index])")'
+expect "install.ps1 checks the scope of each key" ps_has '($lines[$base + 5] -ceq "    actions: $($KEY_ACTIONS[$index])")'
+expect "install.ps1 refuses a public key named twice" ps_has 'if ($publicKeys -ccontains $lines[$base + 2]) {'
+expect "install.ps1 checks the order of the two times" ps_has 'if (-not (Test-NumberBelow $notBefore $notAfter)) {'
+expect "install.ps1 compares times as digit strings" ps_has '$First.Length -lt $Second.Length -or ($First.Length -eq $Second.Length -and [string]::CompareOrdinal($First, $Second) -lt 0)'
+expect "install.ps1 requires exactly the lines of the table" ps_has 'if ($lineFeeds -ne $KEYS_LINE_COUNT -or $lines[$lineFeeds].Length -ne 0) {'
+expect "install.ps1 names a routine-only keys file" ps_has 'holds the routine key only: rerun init.sh on the compose host and reissue the bundle, nothing was changed'
+expect "install.ps1 writes keys: [] only without a keys file" ps_after_in_function Build-Rendered 'if (-not $script:Content.ContainsKey($KEYS_NAME)) {' 'keys: []'
+expect "install.ps1 places the keys content it checked" ps_has '    New-ProtectedFile $STATE_DIRECTORY $KEYS_NAME $KEYS_NAME'
+expect "install.ps1 refuses an unknown argument before it installs or removes" ps_before '    if ($args.Count -ne 0) {' '    if ($Uninstall) {'
+expect "install.ps1 names no value of an unknown argument" test "$(grep -c '\$args' "$FILE_INSTALL")" -eq 1
+expect "install.ps1 calls sc.exe with start, stop and delete only" service_control_words_are_known
+expect "install.ps1 never writes the recovery actions or the configuration of the service" ps_absent "(?i)\bfailure(flag)?\b|'config'|sc\.exe config"
 expect "install.ps1 enrol.yaml is read capped at 1024 bytes" ps_has '$MAX_ENROL_BYTES = 1024'
 expect "install.ps1 tenant grammar has no dot" ps_has "\$NAME_RE = '\\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z'"
 expect "install.ps1 refuses the reserved tenants" ps_has "@('all', 'platform') -cnotcontains \$Value.ToLowerInvariant()"
