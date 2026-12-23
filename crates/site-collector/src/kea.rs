@@ -181,7 +181,8 @@ fn batch_len(lines: &[String], max_bytes: usize) -> usize {
 }
 
 
-fn outbox_bytes(spool: &Path) -> io::Result<u64> {
+/// The bytes waiting in the outbox: the file and the one the agent is sending.
+pub fn outbox_bytes(spool: &Path) -> io::Result<u64> {
     Ok(file_bytes(spool)?.saturating_add(file_bytes(&suffixed(spool, SENDING_SUFFIX))?))
 }
 
