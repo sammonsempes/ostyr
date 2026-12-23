@@ -42,7 +42,7 @@ fn chain<'a>(error: &'a (dyn Error + 'a)) -> String {
 fn show(outcome: &RoundOutcome) {
     let line = match outcome {
         RoundOutcome::Done { summary, report } => format!(
-            "done groups={} not_an_ip={} truncated={} gap={} built={} refused={} inserted={} known={}",
+            "done groups={} not_an_ip={} truncated={} gap={} built={} refused={} inserted={} known={} cut={} matched={:?} shown={} ignored={:?}",
             summary.groups,
             summary.not_an_ip,
             summary.truncated,
@@ -50,7 +50,11 @@ fn show(outcome: &RoundOutcome) {
             report.built,
             report.refused,
             report.inserted,
-            report.known
+            report.known,
+            summary.cut.len(),
+            summary.indicators_matched,
+            summary.indicators_shown,
+            summary.ignored
         ),
         RoundOutcome::Failed(failure) => format!("failed {}", chain(failure)),
     };
@@ -90,9 +94,9 @@ fn start(feeds_file: &str, audit_file: &str, state_file: &str, max_passes: u64) 
     let clock = OffsetDateTime::now_utc;
     let wait = std::thread::sleep;
     let stop = || false;
-    let run = |settings: &_, start, end, previous| {
+    let run = |settings: &_, ignored: &_, start, end, previous| {
         let started = Instant::now();
-        run_retro(settings, start, end, previous, &|| started.elapsed())
+        run_retro(settings, ignored, start, end, previous, &|| started.elapsed())
     };
     let insert = |scope: &_, batch: &_| {
         let stored = {

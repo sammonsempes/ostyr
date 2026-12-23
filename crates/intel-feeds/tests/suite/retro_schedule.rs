@@ -1,15 +1,21 @@
+use crate::retro_ignore::logged_during;
 use crate::types::TestResult;
+use alerts::error::StoreError;
+use core_pg::error::PgError;
 use intel_feeds::config::{ClickhouseConfig, FeedsFile, RetroSection};
-use intel_feeds::retro::{Gap, RetroError, RetroRun, RetroSummary};
+use intel_feeds::limits::MAX_CAUSE_LINKS;
+use intel_feeds::retro::{retro_run, Gap, RetroError, RetroReply, RetroRun, RetroSummary};
 use intel_feeds::retro_alerts::AlertsError;
 use intel_feeds::retro_schedule::{
-    due_in, pass, round, run_schedule, window_of, Hooks, RoundFailure, RoundOutcome, ScheduleState, WAIT_SLICE_SECONDS,
+    cause_text, due_in, pass, round, run_schedule, window_of, Hooks, RoundFailure, RoundOutcome, ScheduleState, WAIT_SLICE_SECONDS,
 };
 use std::cell::{Cell, RefCell};
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 use time::macros::datetime;
 use time::OffsetDateTime;
+use ureq::http::StatusCode;
 
 
 const DICTIONARY_PORT: u16 = 9440;
@@ -85,6 +91,7 @@ fn section() -> RetroSection {
         window_seconds: WINDOW,
         margin_seconds: MARGIN,
         pg_settings: "pg.yaml".into(),
+        ignore_networks: Vec::new(),
     }
 }
 
@@ -101,6 +108,10 @@ fn run_of(start: OffsetDateTime, end: OffsetDateTime, gap: Option<Gap>) -> Retro
             truncated: false,
             not_an_ip: 0,
             gap,
+            cut: Vec::new(),
+            indicators_matched: Some(0),
+            indicators_shown: 0,
+            ignored: Some(0),
         },
     }
 }
@@ -144,7 +155,7 @@ fn a_round_is_due_when_the_interval_since_the_last_start_has_passed() -> TestRes
 #[test]
 fn a_good_round_moves_the_cursor_and_a_failed_one_does_not() -> TestResult {
     let calls = RefCell::new(Vec::new());
-    let ok = |_settings: &_, start, end, previous: Option<OffsetDateTime>| {
+    let ok = |_settings: &_, _: &_, start, end, previous: Option<OffsetDateTime>| {
         calls.borrow_mut().push((start, end, previous));
         Ok(run_of(start, end, None))
     };
@@ -154,7 +165,7 @@ fn a_good_round_moves_the_cursor_and_a_failed_one_does_not() -> TestResult {
     assert!(matches!(outcome, RoundOutcome::Done { report, .. } if report.inserted == 0));
     let (_second, _) = round(&section(), first.clone(), after(INTERVAL as i64), &ok, &|_, _| Ok(0));
     assert_eq!(calls.borrow().get(1).map(|call| call.2), Some(Some(T0)));
-    let failing = |_: &_, _, _, _| Err(RetroError::Timeout);
+    let failing = |_: &_, _: &_, _, _, _| Err(RetroError::Timeout);
     let (kept, failed) = round(&section(), first.clone(), after(INTERVAL as i64), &failing, &|_, _| Ok(0));
     assert_eq!(kept.previous_end, Some(T0));
     assert_eq!(kept.last_started, Some(after(INTERVAL as i64)));
@@ -178,7 +189,7 @@ fn a_gap_is_logged_and_the_summary_keeps_it() -> TestResult {
         from: after(-HOUR),
         to: after(-(WINDOW as i64)),
     };
-    let found = |_: &_, start, end, _| Ok(run_of(start, end, Some(gap)));
+    let found = |_: &_, _: &_, start, end, _| Ok(run_of(start, end, Some(gap)));
     let (_, outcome) = round(&section(), ScheduleState::default(), T0, &found, &|_, _| Ok(0));
     assert!(matches!(outcome, RoundOutcome::Done { summary, .. } if summary.gap == Some(gap)));
     Ok(())
@@ -233,7 +244,7 @@ fn passes_wait_when_idle_or_not_due_and_run_when_due() -> TestResult {
     let clock = || now.get();
     let wait = |span: Duration| waited.borrow_mut().push(span);
     let stop = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         runs.set(runs.get() + 1);
         Ok(run_of(start, end, None))
     };
@@ -277,7 +288,7 @@ fn the_schedule_stops_on_the_stop_test_or_after_its_pass_cap_and_picks_up_a_relo
     let clock = || now.get();
     let wait = |span: Duration| now.set(now.get() + time::Duration::try_from(span).unwrap_or(time::Duration::ZERO));
     let never = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         runs.set(runs.get() + 1);
         if runs.get() == PAIR_RUNS {
             let mut faster = section();
@@ -323,7 +334,7 @@ fn a_good_round_saves_its_end_a_failed_round_saves_nothing_and_a_failed_save_doe
     let clock = || T0;
     let wait = |_: Duration| ();
     let never = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         if failing.get() {
             Err(RetroError::Timeout)
         } else {
@@ -371,7 +382,7 @@ fn the_first_round_after_a_restart_gets_the_saved_end_as_its_previous_end() -> T
         passes.set(passes.get() + 1);
         passes.get() > 1
     };
-    let run = |_: &_, start, end, previous| {
+    let run = |_: &_, _: &_, start, end, previous| {
         seen.borrow_mut().push(previous);
         Ok(run_of(start, end, None))
     };
@@ -408,7 +419,7 @@ fn a_reload_that_changes_the_tenant_drops_the_previous_end_and_saves_under_the_n
     let clock = || now.get();
     let wait = |_: Duration| ();
     let never = || false;
-    let run = |_: &_, start, end, previous| {
+    let run = |_: &_, _: &_, start, end, previous| {
         seen.borrow_mut().push(previous);
         Ok(run_of(start, end, None))
     };
@@ -432,5 +443,264 @@ fn a_reload_that_changes_the_tenant_drops_the_previous_end_and_saves_under_the_n
     assert_eq!(seen.borrow().as_slice(), [Some(after(-HOUR)), None, Some(after(INTERVAL as i64))]);
     let tenants: Vec<String> = saved.borrow().iter().map(|(tenant, _)| tenant.clone()).collect();
     assert_eq!(tenants, ["tenant-a", "tenant-b", "tenant-b"]);
+    Ok(())
+}
+
+
+const RETRY: i64 = 300;
+
+
+const LASTS: i64 = 40;
+
+
+const MINUTE: u64 = 60;
+
+
+const DAY: i64 = 86_400;
+
+
+const SLICES: i64 = 10;
+
+
+const JUMP_WAIT: usize = 2;
+
+
+const HOURLY: u64 = 3_600;
+
+
+const LONG_CODE: usize = 300;
+
+
+const FITTING_CODE: usize = 105;
+
+
+const CODE_UNKNOWN: u32 = 1_002;
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    Good,
+    RunFails,
+    StoreFails,
+}
+
+
+/// What a scripted schedule did: the start of each round and the previous end it received, in seconds from `T0`, and its log.
+struct Played {
+    starts: Vec<i64>,
+    previous: Vec<Option<i64>>,
+    logged: String,
+}
+
+
+fn offset_of(at: OffsetDateTime) -> i64 {
+    (at - T0).whole_seconds()
+}
+
+
+/// Plays the script (how each round ends, how many seconds the clock moves in it) until one more good round has started; `jump` moves the clock in one wait.
+fn play(interval: u64, script: &[(Ends, i64)], jump: Option<i64>) -> Result<Played, Box<dyn std::error::Error>> {
+    let config = Arc::new(FeedsFile {
+        retro: Some(RetroSection {
+            interval_seconds: interval,
+            ..section()
+        }),
+        ..FeedsFile::default()
+    });
+    let now = Cell::new(T0);
+    let waits = Cell::new(0);
+    let calls = RefCell::new(Vec::new());
+    let ending = Cell::new(Ends::Good);
+    let hooks = Hooks {
+        snapshot: &|| Some(Arc::clone(&config)),
+        clock: &|| now.get(),
+        wait: &|span| {
+            waits.set(waits.get() + 1);
+            let moved = jump.filter(|_| waits.get() == JUMP_WAIT).unwrap_or(0);
+            now.set(now.get() + span + time::Duration::seconds(moved));
+        },
+        stop: &|| calls.borrow().len() > script.len(),
+        run: &|_, _, start, end, previous: Option<OffsetDateTime>| {
+            let (ends, moves) = script.get(calls.borrow().len()).copied().unwrap_or((Ends::Good, 0));
+            calls.borrow_mut().push((offset_of(end), previous.map(offset_of)));
+            ending.set(ends);
+            now.set(now.get() + time::Duration::seconds(moves));
+            if ends == Ends::RunFails {
+                Err(RetroError::Timeout)
+            } else {
+                Ok(run_of(start, end, None))
+            }
+        },
+        insert: &|_, _| {
+            if ending.get() == Ends::StoreFails {
+                Err(StoreError::Busy)
+            } else {
+                Ok(0)
+            }
+        },
+        save: &|_, _| Ok(()),
+    };
+    let logged = logged_during(&|| {
+        run_schedule(&hooks, ScheduleState::default(), PASS_CAP * SLICES as u64, &mut |_| ());
+    })?;
+    let (starts, previous) = calls.into_inner().into_iter().unzip();
+    Ok(Played { starts, previous, logged })
+}
+
+
+#[test]
+fn a_failed_round_is_retried_five_minutes_after_it_ended() -> TestResult {
+    let run_failed = play(HOURLY, &[(Ends::RunFails, LASTS)], None)?;
+    assert_eq!(run_failed.starts, [0, LASTS + RETRY]);
+    let store_failed = play(HOURLY, &[(Ends::Good, 0), (Ends::StoreFails, LASTS), (Ends::RunFails, 0)], None)?;
+    assert_eq!(store_failed.starts, [0, HOUR, HOUR + LASTS + RETRY, HOUR + LASTS + RETRY + RETRY]);
+    assert_eq!(store_failed.previous, [None, Some(0), Some(0), Some(0)]);
+    assert!(!store_failed.logged.contains("clock_set_back"));
+    Ok(())
+}
+
+
+#[test]
+fn a_short_interval_is_never_lengthened_by_the_retry() -> TestResult {
+    let played = play(MINUTE, &[(Ends::RunFails, LASTS)], None)?;
+    assert_eq!(played.starts, [0, LASTS + MINUTE as i64]);
+    Ok(())
+}
+
+
+#[test]
+fn a_good_round_clears_the_failure() -> TestResult {
+    let played = play(HOURLY, &[(Ends::RunFails, 0), (Ends::Good, LASTS)], None)?;
+    assert_eq!(played.starts, [0, RETRY, RETRY + HOUR]);
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_set_back_makes_the_round_due_once() -> TestResult {
+    let back = SLICES - DAY;
+    let after_good = play(HOURLY, &[(Ends::Good, 0), (Ends::Good, 0)], Some(-DAY))?;
+    assert_eq!(after_good.starts, [0, back, back + HOUR]);
+    assert_eq!(after_good.logged.matches("clock_set_back").count(), 1);
+    let after_failure = play(HOURLY, &[(Ends::RunFails, 0), (Ends::Good, 0)], Some(-DAY))?;
+    assert_eq!(after_failure.starts, [0, back, back + HOUR]);
+    assert_eq!(after_failure.logged.matches("clock_set_back").count(), 1);
+    let failing_again = play(HOURLY, &[(Ends::RunFails, 0), (Ends::RunFails, 0)], Some(-DAY))?;
+    assert_eq!(failing_again.starts, [0, back, back + RETRY]);
+    assert_eq!(failing_again.logged.matches("clock_set_back").count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_set_back_during_a_round_is_seen_from_the_time_the_round_kept() -> TestResult {
+    let good = play(HOURLY, &[(Ends::Good, -DAY), (Ends::Good, 0)], None)?;
+    assert_eq!(good.starts, [0, -DAY, HOUR - DAY]);
+    assert_eq!(good.logged.matches("clock_set_back").count(), 1);
+    let failed = play(HOURLY, &[(Ends::RunFails, -DAY)], None)?;
+    assert_eq!(failed.starts, [0, RETRY - DAY]);
+    assert_eq!(failed.logged.matches("clock_set_back").count(), 0);
+    Ok(())
+}
+
+
+fn cause_logged(run: &intel_feeds::types::RunRetroFn, insert: &intel_feeds::types::AlertInsertFn) -> Result<String, Box<dyn std::error::Error>> {
+    let config = Arc::new(FeedsFile {
+        retro: Some(section()),
+        ..FeedsFile::default()
+    });
+    let snapshot = || Some(Arc::clone(&config));
+    let hooks = hooks_run(&snapshot, &|| T0, &|_| (), &|| false, run, insert);
+    logged_during(&|| {
+        run_schedule(&hooks, ScheduleState::default(), 1, &mut |_| ());
+    })
+}
+
+
+fn server_error(code: String) -> StoreError {
+    StoreError::Pg(PgError::Server { code, class: "other" })
+}
+
+
+#[test]
+fn the_cause_of_a_failed_round_is_logged_bounded_and_escaped() -> TestResult {
+    let answered = |code: Option<u32>| {
+        cause_logged(
+            &|settings, ignored, start, end, previous| {
+                retro_run(settings, ignored, start, end, previous, &|| Duration::ZERO, &|_| {
+                    Ok(RetroReply {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        code,
+                        body: Box::new(Cursor::new(b"secret-marker".to_vec())),
+                    })
+                })
+            },
+            &|_, _| Ok(0),
+        )
+    };
+    let refused = answered(Some(CODE_UNKNOWN))?;
+    let line = refused.lines().last().ok_or("no line")?;
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.ends_with("retro round failed cause=\"the retro run failed: the read was refused: Unavailable\""),
+        "{line}"
+    );
+    assert!(!refused.contains("secret-marker"));
+    let good = |_: &_, _: &_, start, end, _| Ok(run_of(start, end, None));
+    let stored = cause_logged(&good, &|_, _| Err(server_error("23505".to_owned())))?;
+    assert!(
+        stored.contains("cause=\"the alerts could not be stored: the alert insert failed: database: server error 23505: other\""),
+        "{stored}"
+    );
+    let hostile = cause_logged(&good, &|_, _| Err(server_error(format!("\u{1b}[31m{}", "x".repeat(LONG_CODE)))))?;
+    assert!(!hostile.contains('\u{1b}'));
+    assert!(hostile.contains("u{1b}[31mxxx") && hostile.contains("omitted]"), "{hostile}");
+    assert!(!hostile.contains(&"x".repeat(LONG_CODE)));
+    Ok(())
+}
+
+
+#[test]
+fn a_cause_cut_from_one_link_is_read_in_the_next() -> TestResult {
+    let long = server_error("7".repeat(FITTING_CODE));
+    let text = cause_text(&long);
+    assert!(text.contains("omitted]: server error 777"), "{text}");
+    assert!(text.ends_with("7: other"), "{text}");
+    Ok(())
+}
+
+
+#[derive(Debug, thiserror::Error)]
+#[error("{text}")]
+struct Link {
+    text: String,
+    source: Option<Box<Link>>,
+}
+
+
+fn chain_of(texts: &[&str]) -> Result<Link, Box<dyn std::error::Error>> {
+    let head = texts.iter().rev().fold(None, |source, text| {
+        Some(Box::new(Link {
+            text: (*text).to_owned(),
+            source,
+        }))
+    });
+    Ok(*head.ok_or("no link")?)
+}
+
+
+#[test]
+fn the_cause_chain_is_cut_at_eight_links() -> TestResult {
+    let texts = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    assert_eq!(MAX_CAUSE_LINKS, "abcdefgh".len());
+    assert_eq!(cause_text(&chain_of(&texts)?), "a: b: c: d: e: f: g: h");
+    Ok(())
+}
+
+
+#[test]
+fn a_link_is_compared_with_the_last_printed_one() -> TestResult {
+    assert_eq!(cause_text(&chain_of(&["x: y", "y", "x", "z"])?), "x: y: z");
+    assert_eq!(cause_text(&chain_of(&["x", "z", "x"])?), "x: z: x");
     Ok(())
 }

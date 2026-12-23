@@ -196,6 +196,28 @@ pub const HEX_CHARS_PER_BYTE: usize = 2;
 pub const MAX_RETRO_SCALAR_BYTES: u64 = 64;
 
 
+/// Operator networks of one feeds file: 64 keep the worst measured match (10 s on 5 000 000 events) under the default reader timeout.
+pub const MAX_RETRO_IGNORED_NETWORKS: usize = 64;
+
+
+pub const MIN_IGNORED_IPV4_PREFIX: u8 = 16;
+
+
+pub const MIN_IGNORED_IPV6_PREFIX: u8 = 32;
+
+
+/// Inside an IPv4-embedding `/96` range: the `/16` of the embedded IPv4 address.
+pub const MIN_IGNORED_EMBEDDED_PREFIX: u8 = 112;
+
+
+/// Groups one indicator keeps per event day in a scheduled run.
+pub const MAX_RETRO_GROUPS_PER_INDICATOR_DAY: u32 = 20;
+
+
+/// Cut indicators named in one truncation alert, the rest counted.
+pub const MAX_NAMED_CUTS: usize = 10;
+
+
 pub const RETRO_HOST_CHARS: usize = 256;
 
 
@@ -335,3 +357,7 @@ pub const TLP_RANK_BITS: u32 = 3;
 
 
 pub const TLP_RANK_MASK: u64 = 7;
+
+
+/// Links of an error chain written in one log line.
+pub const MAX_CAUSE_LINKS: usize = 8;

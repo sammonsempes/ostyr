@@ -5,7 +5,7 @@ use crate::limits::{
     MAX_RETRO_WINDOW_SECONDS, MAX_TAXII_COLLECTION_BYTES, MAX_TIMEOUT_MS, MAX_USER_BYTES, MIN_RETRO_INTERVAL_SECONDS,
 };
 use crate::model::{IocType, Tlp};
-use crate::retro::{validate_retro, RetroError, RetroSettings};
+use crate::retro::{mapped_networks, validate_retro, NetworksRefusal, RetroError, RetroSettings};
 use crate::sample::bounded_text;
 use crate::store::{ioc_table, quote_identifier, StoreError, LEGACY_FEED_PREFIX, STAGING_SUFFIX};
 use core_config::error::ConfigError;
@@ -213,6 +213,8 @@ pub struct RetroSection {
     #[serde(default = "default_retro_margin")]
     pub margin_seconds: u64,
     pub pg_settings: PathBuf,
+    #[serde(default)]
+    pub ignore_networks: Vec<String>,
 }
 
 
@@ -252,6 +254,8 @@ pub enum ClickhouseError {
 pub enum RetroSectionError {
     #[error("retro reader or budget refused")]
     Settings(#[from] RetroError),
+    #[error("retro.ignore_networks refused: {0}")]
+    IgnoreNetworks(#[source] NetworksRefusal),
     #[error("retro.interval_seconds must be within {MIN_RETRO_INTERVAL_SECONDS}..={MAX_RETRO_INTERVAL_SECONDS}")]
     Interval,
     #[error("retro.margin_seconds must be within 1..={MAX_RETRO_MARGIN_SECONDS}")]
@@ -302,7 +306,7 @@ pub enum FeedsError {
     ExportConfidence,
     #[error("clickhouse settings invalid")]
     Clickhouse(#[from] ClickhouseError),
-    #[error("retro section invalid")]
+    #[error("retro section invalid: {0}")]
     Retro(#[from] RetroSectionError),
 }
 
@@ -396,9 +400,10 @@ pub fn retro_settings(section: &RetroSection) -> RetroSettings {
 }
 
 
-/// The reader and budget by `validate_retro`; the interval and margin bounded; the window covers the interval plus the ingest-lag margin; nothing is sent here.
+/// The reader and budget by `validate_retro`, the ignored networks by `mapped_networks`; the interval and margin bounded; the window covers the interval plus the ingest-lag margin; nothing is sent here.
 pub fn validate_retro_section(section: &RetroSection) -> Result<(), RetroSectionError> {
     validate_retro(&retro_settings(section))?;
+    mapped_networks(&section.ignore_networks).map_err(RetroSectionError::IgnoreNetworks)?;
     let covered = section.interval_seconds.saturating_add(section.margin_seconds);
     if !(MIN_RETRO_INTERVAL_SECONDS..=MAX_RETRO_INTERVAL_SECONDS).contains(&section.interval_seconds) {
         Err(RetroSectionError::Interval)

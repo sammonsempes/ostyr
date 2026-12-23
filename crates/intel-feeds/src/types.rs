@@ -73,7 +73,13 @@ pub type RefusalFn = fn(StatusCode, Option<u32>) -> Option<RetroError>;
 pub type AlertInsertFn<'a> = dyn Fn(&TenantScope, &[Alert]) -> Result<usize, StoreError> + 'a;
 
 
-pub type RunRetroFn<'a> = dyn Fn(&RetroSettings, OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+/// The settings, the operator's ignored networks, the window start and end, and the end of the previous good window.
+pub type RunRetroFn<'a> =
+    dyn Fn(&RetroSettings, &[String], OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+
+
+/// One retro run over the real sender it is given.
+pub type RetroCallFn<'a> = dyn Fn(&RetroSendFn) -> Result<RetroRun, RetroError> + 'a;
 
 
 pub type WaitFn<'a> = dyn Fn(Duration) + 'a;

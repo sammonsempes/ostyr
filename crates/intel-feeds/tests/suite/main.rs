@@ -37,6 +37,7 @@ mod restrict;
 mod retro;
 mod retro_alerts;
 mod retro_http;
+mod retro_ignore;
 mod retro_schedule;
 mod retro_section;
 mod retro_state;
