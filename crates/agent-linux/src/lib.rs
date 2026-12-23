@@ -11,6 +11,8 @@ pub mod cgroup;
 #[cfg(target_os = "linux")]
 pub mod cgroup_walk;
 #[cfg(unix)]
+pub mod clamd;
+#[cfg(unix)]
 pub mod container;
 #[cfg(target_os = "linux")]
 pub mod container_names;

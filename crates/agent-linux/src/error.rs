@@ -259,3 +259,29 @@ pub enum DesktopError {
     #[error("the handoff thread did not run")]
     HandoffThread(#[source] SourceError),
 }
+
+
+/// A refused or failed exchange with clamd: fixed words and an error kind only, never reply text.
+#[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
+pub enum ClamdError {
+    #[error("the file is larger than the scan limit")]
+    TooLarge,
+    #[error("the file changed size while it was sent")]
+    SizeChanged,
+    #[error("clamd closed the stream at its own size limit")]
+    SizeLimit,
+    #[error("the file could not be read: {0}")]
+    Source(io::ErrorKind),
+    #[error("clamd could not be written to: {0}")]
+    Write(io::ErrorKind),
+    #[error("the clamd reply could not be read: {0}")]
+    Read(io::ErrorKind),
+    #[error("the clamd reply is longer than its limit")]
+    ReplyTooLong,
+    #[error("the clamd reply ended before its terminator")]
+    ReplyCut,
+    #[error("clamd answered with an error")]
+    Clamd,
+    #[error("the clamd reply is not in a known form")]
+    Unrecognised,
+}

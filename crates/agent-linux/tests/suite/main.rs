@@ -3,6 +3,7 @@ mod capabilities;
 mod carrier;
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod clamd;
 mod container;
 #[cfg(target_os = "linux")]
 mod container_names;
@@ -61,6 +62,7 @@ mod settings;
 mod shell;
 #[cfg(target_os = "linux")]
 mod site_canary;
+#[cfg(target_os = "linux")]
 mod site_drain;
 mod spawn;
 mod spool;
