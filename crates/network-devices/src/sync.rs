@@ -14,7 +14,7 @@ use cmdb::pg::pg_executor;
 use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use cmdb::types::Executor;
 use core_config::load::load_module;
-use core_pg::migrate::migrate;
+use core_pg::migrate::migrate_now;
 use std::io::{stderr, stdout, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -30,8 +30,8 @@ pub async fn open_lease(module_file: &str) -> Result<Lease, SyncError> {
     let engine = Arc::new(opened);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let held = lease(&engine, &permits).await?;
-    migrate(&held.client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, held.deadline).await?;
-    migrate(&held.client, MIGRATION_NAMESPACE, &MIGRATIONS, held.deadline).await?;
+    migrate_now(&held.client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, held.deadline).await?;
+    migrate_now(&held.client, MIGRATION_NAMESPACE, &MIGRATIONS, held.deadline).await?;
     Ok(held)
 }
 

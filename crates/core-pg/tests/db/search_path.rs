@@ -5,12 +5,20 @@ use crate::query::client_with;
 use crate::types::Handler;
 use core_pg::error::PgError;
 use core_pg::migrate::{
-    check_search_paths, cut_signature, cut_sql, digest_of, functions_sql, migrate, read_search_paths, Migration, CUT_MARKER, MAX_APPLIED_ROWS,
-    MAX_ROW_CHARS, MAX_SIGNATURE_CHARS,
+    check_search_paths, cut_signature, cut_sql, digest_of, functions_sql, migrate, migrate_now, read_search_paths, real_pause, wait_for_search_paths,
+    Migration, CUT_MARKER, MAX_APPLIED_ROWS, MAX_ROW_CHARS, MAX_SIGNATURE_CHARS,
 };
+use core_pg::types::{PauseFn, PauseFuture, SearchPathFuture};
 use std::error::Error;
-use std::sync::Arc;
+use std::future::ready;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::{advance, pause, resume, sleep, timeout, Instant};
+use tracing::dispatcher::set_default;
+use tracing::Dispatch;
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -65,6 +73,11 @@ fn function(signature: &str, setting: &str) -> Vec<String> {
 
 
 fn handler(applied: bool, functions: Reply) -> Handler {
+    handler_of(applied, move || functions.clone())
+}
+
+
+fn handler_of(applied: bool, functions: impl Fn() -> Reply + Send + Sync + 'static) -> Handler {
     committed(Arc::new(move |sql| {
         if sql.contains("information_schema.columns") {
             Reply::Rows(vec![vec!["namespace".to_owned()]])
@@ -75,7 +88,7 @@ fn handler(applied: bool, functions: Reply) -> Handler {
                 Vec::new()
             })
         } else if sql.contains("FROM pg_catalog.pg_proc") {
-            functions.clone()
+            functions()
         } else {
             Reply::Done
         }
@@ -85,7 +98,7 @@ fn handler(applied: bool, functions: Reply) -> Handler {
 
 async fn run(applied: bool, functions: Reply) -> Result<Result<Vec<String>, PgError>, Box<dyn Error>> {
     let (client, _fake, _dir) = client_with(handler(applied, functions)).await?;
-    Ok(migrate(&client, NAMESPACE, &[FIRST], DEADLINE).await)
+    Ok(migrate_now(&client, NAMESPACE, &[FIRST], DEADLINE).await)
 }
 
 
@@ -206,5 +219,309 @@ async fn a_cut_row_ends_with_a_visible_marker() -> Result<(), Box<dyn Error>> {
     let sql = cut_sql("x");
     assert!(sql.contains("pg_catalog.char_length(x) OPERATOR(pg_catalog.>) 256") && sql.contains("pg_catalog.left(x, 255)"));
     assert!(sql.contains("OPERATOR(pg_catalog.||) '…' ELSE x END"));
+    Ok(())
+}
+
+
+const HOUR_SECONDS: u64 = 3600;
+
+
+const HOUR: Duration = Duration::from_secs(HOUR_SECONDS);
+
+
+const PAUSE: Duration = Duration::from_secs(5);
+
+
+const HOUR_READS: usize = 721;
+
+
+const SLOW_READ: Duration = Duration::from_secs(60);
+
+
+const SLOW_READS: usize = 56;
+
+
+const SLOW_SECONDS: u64 = 3635;
+
+
+const SLOW_END: Duration = Duration::from_secs(SLOW_SECONDS);
+
+
+const EXACT_READ: Duration = Duration::from_secs(98);
+
+
+const EXACT_READS: usize = 35;
+
+
+const REPAIRED_READ: usize = 4;
+
+
+const REPAIRED_END: Duration = Duration::from_secs(15);
+
+
+const LOGGED_READS: usize = 25;
+
+
+const LOGGED_LINES: usize = 3;
+
+
+const TWO_READS: usize = 2;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+struct Waited {
+    result: Result<(), PgError>,
+    reads: usize,
+    elapsed: Duration,
+}
+
+
+struct Capture {
+    text: Arc<Mutex<String>>,
+    waiting: Arc<Notify>,
+}
+
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes);
+        self.text.lock().unwrap_or_else(PoisonError::into_inner).push_str(&line);
+        if line.contains("not started") {
+            self.waiting.notify_one();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn capture() -> (Dispatch, Arc<Mutex<String>>, Arc<Notify>) {
+    LazyLock::force(&ANCHOR);
+    let text = Arc::new(Mutex::new(String::new()));
+    let waiting = Arc::new(Notify::new());
+    let (shared_text, shared_waiting) = (Arc::clone(&text), Arc::clone(&waiting));
+    let writer = move || Capture {
+        text: Arc::clone(&shared_text),
+        waiting: Arc::clone(&shared_waiting),
+    };
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(writer).finish());
+    (dispatch, text, waiting)
+}
+
+
+fn text_of(text: &Mutex<String>) -> String {
+    text.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+
+fn refused(signature: &str) -> Result<(), PgError> {
+    check_search_paths(&[(signature.to_owned(), String::new())])
+}
+
+
+fn clean_from(first_clean: usize) -> impl Fn(usize) -> Result<(), PgError> + Send + Sync {
+    move |read| if read < first_clean { refused("f()") } else { Ok(()) }
+}
+
+
+fn frozen_pause(_length: Duration) -> PauseFuture {
+    Box::pin(ready(()))
+}
+
+
+async fn waited(answer: impl Fn(usize) -> Result<(), PgError> + Send + Sync, cost: Option<Duration>, pause_with: PauseFn) -> Waited {
+    let started = Instant::now();
+    let mut reads = 0;
+    let mut read = || -> SearchPathFuture<'_> {
+        reads += 1;
+        let outcome = answer(reads);
+        Box::pin(async move {
+            if let Some(length) = cost {
+                sleep(length).await;
+            }
+            outcome
+        })
+    };
+    let result = wait_for_search_paths(NAMESPACE, &mut read, pause_with).await;
+    Waited {
+        result,
+        reads,
+        elapsed: started.elapsed(),
+    }
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn an_unrepaired_function_ends_the_wait_at_the_deadline_by_name() -> Result<(), Box<dyn Error>> {
+    let end = waited(|_read| refused("f(text)"), None, real_pause).await;
+    assert_eq!((end.reads, end.elapsed), (HOUR_READS, HOUR));
+    let error = end.result.err().ok_or("expected a refusal")?;
+    assert!(matches!(&error, PgError::SearchPathWait { seconds: HOUR_SECONDS, total: 1, functions } if functions == "f(text)"));
+    assert_eq!(
+        error.to_string(),
+        "after 3600 s, 1 function(s) of any module in public still lack exactly `SET search_path = pg_catalog, public, pg_temp`: f(text)"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn slow_reads_count_against_the_deadline() -> Result<(), Box<dyn Error>> {
+    let end = waited(|_read| refused("f()"), Some(SLOW_READ), real_pause).await;
+    assert_eq!((end.reads, end.elapsed), (SLOW_READS, SLOW_END));
+    assert!(matches!(end.result, Err(PgError::SearchPathWait { seconds: SLOW_SECONDS, .. })));
+    let exact = waited(|_read| refused("f()"), Some(EXACT_READ), real_pause).await;
+    assert_eq!((exact.reads, exact.elapsed), (EXACT_READS, HOUR));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_that_does_not_move_still_ends() -> Result<(), Box<dyn Error>> {
+    let end = waited(|_read| refused("f()"), None, frozen_pause).await;
+    assert_eq!((end.reads, end.elapsed), (HOUR_READS, Duration::ZERO));
+    assert!(matches!(end.result, Err(PgError::SearchPathWait { seconds: 0, .. })));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_repair_ends_the_wait_at_the_next_read() -> Result<(), Box<dyn Error>> {
+    let first = waited(clean_from(1), None, real_pause).await;
+    assert_eq!((first.reads, first.elapsed), (1, Duration::ZERO));
+    first.result?;
+    let early = waited(clean_from(REPAIRED_READ), None, real_pause).await;
+    assert_eq!((early.reads, early.elapsed), (REPAIRED_READ, REPAIRED_END));
+    early.result?;
+    let last = waited(clean_from(HOUR_READS), None, real_pause).await;
+    assert_eq!((last.reads, last.elapsed), (HOUR_READS, HOUR));
+    last.result?;
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_changing_list_does_not_restart_the_deadline() -> Result<(), Box<dyn Error>> {
+    let end = waited(|read| refused(&format!("f{read}()")), None, real_pause).await;
+    assert_eq!((end.reads, end.elapsed), (HOUR_READS, HOUR));
+    assert!(matches!(&end.result, Err(PgError::SearchPathWait { functions, .. }) if functions == "f721()"));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn another_error_while_waiting_is_returned_at_once() -> Result<(), Box<dyn Error>> {
+    let stopped = |read| {
+        if read == 1 {
+            refused("f()")
+        } else {
+            Err(PgError::Server {
+                code: "57P01".to_owned(),
+                class: "operator intervention",
+            })
+        }
+    };
+    let server = waited(stopped, None, real_pause).await;
+    assert_eq!((server.reads, server.elapsed), (TWO_READS, PAUSE));
+    assert!(matches!(&server.result, Err(PgError::Server { code, .. }) if code == "57P01"));
+    let crowded = |read| {
+        if read == 1 {
+            refused("f()")
+        } else {
+            Err(PgError::TooManyRecords { limit: MAX_APPLIED_ROWS })
+        }
+    };
+    let many = waited(crowded, None, real_pause).await;
+    assert_eq!((many.reads, many.elapsed), (TWO_READS, PAUSE));
+    assert!(matches!(many.result, Err(PgError::TooManyRecords { limit: MAX_APPLIED_ROWS })));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_is_logged_once_a_minute_and_its_end_once() -> Result<(), Box<dyn Error>> {
+    let (dispatch, text, _waiting) = capture();
+    let _guard = set_default(&dispatch);
+    let answer = |read| if read < LOGGED_READS { refused("\u{1b}[31m\nforged()") } else { Ok(()) };
+    waited(answer, None, real_pause).await.result?;
+    let log = text_of(&text);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), LOGGED_LINES, "{log}");
+    assert!(!log.contains('\u{1b}'), "{log:?}");
+    let warned = "not started: waiting for these functions to be repaired, see the log of the service that owns them namespace=\"store\"";
+    let named = "refusal=1 function(s) of any module in public lack exactly";
+    [(0, " reads=1 "), (1, " reads=13 ")].iter().for_each(|(index, reads)| {
+        let line = lines.get(*index).copied().unwrap_or("");
+        assert!(line.contains("WARN") && line.contains(warned) && line.contains(reads), "{line}");
+        assert!(line.contains(named) && line.contains("forged()"), "{line}");
+    });
+    let end = lines.last().copied().unwrap_or("");
+    assert!(
+        end.contains("INFO") && end.contains("function search paths repaired, starting namespace=\"store\" reads=25 waited_secs=120"),
+        "{end}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_first_clean_read_logs_nothing_and_a_failed_wait_never_says_repaired() -> Result<(), Box<dyn Error>> {
+    let (dispatch, text, _waiting) = capture();
+    let _guard = set_default(&dispatch);
+    waited(clean_from(1), None, real_pause).await.result?;
+    assert_eq!(text_of(&text), "");
+    let end = waited(|_read| refused("f()"), None, real_pause).await;
+    assert!(end.result.is_err());
+    let log = text_of(&text);
+    assert!(log.contains("not started") && !log.contains("starting"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn migrate_waits_and_starts_after_the_repair() -> Result<(), Box<dyn Error>> {
+    let (dispatch, text, waiting) = capture();
+    let _guard = set_default(&dispatch);
+    let seen = AtomicUsize::new(0);
+    let repaired_later = move || {
+        let setting = if seen.fetch_add(1, Ordering::SeqCst) == 0 { "" } else { GOOD };
+        Reply::Rows(vec![function("f(text)", setting)])
+    };
+    let (client, mut fake, _dir) = client_with(handler_of(false, repaired_later)).await?;
+    let embedded = [FIRST];
+    let starting = migrate(&client, NAMESPACE, &embedded, DEADLINE);
+    let moving = async {
+        waiting.notified().await;
+        pause();
+        advance(PAUSE).await;
+        resume();
+    };
+    let (applied, ()) = timeout(HANG_GUARD, async { tokio::join!(starting, moving) }).await?;
+    assert_eq!(applied?, ["0001_init"]);
+    let sql = functions_sql();
+    assert_eq!(
+        drain(&mut fake.statements).iter().filter(|statement| *statement == &sql).count(),
+        TWO_READS
+    );
+    assert!(text_of(&text).contains("function search paths repaired, starting namespace=\"store\" reads=2"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn migrate_now_refuses_at_the_first_read() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(handler(false, Reply::Rows(vec![function("f(text)", "")]))).await?;
+    let result = timeout(HANG_GUARD, migrate_now(&client, NAMESPACE, &[FIRST], DEADLINE)).await?;
+    assert!(matches!(&result, Err(PgError::FunctionSearchPath { total: 1, functions }) if functions == "f(text)"));
+    let sql = functions_sql();
+    assert_eq!(drain(&mut fake.statements).iter().filter(|statement| *statement == &sql).count(), 1);
     Ok(())
 }
