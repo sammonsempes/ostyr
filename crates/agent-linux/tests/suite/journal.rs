@@ -111,6 +111,16 @@ const WRONG_SETTING_COUNT: usize = 3;
 const FAKE_CURSOR_DIGITS: u64 = 255;
 
 
+/// Enough wide entries for more than twice `MAX_JOURNAL_CHUNK_BYTES`.
+const THREE_CHUNK_ENTRIES: u64 = 3_000;
+
+
+const LOST_ENTRIES: &str = "journal round lost entries";
+
+
+const UNUSABLE_FIELDS: &str = "journal round kept entries with unusable fields";
+
+
 struct Rig {
     dir: TempDir,
     env: JournalEnv,
@@ -840,8 +850,248 @@ async fn a_lossy_round_is_logged_with_numbers_only() -> TestResult {
         });
         agent_linux::journal::log_counts(&JournalCounts::default());
     })?;
-    assert_eq!(logs.matches("journal round lost entries").count(), 1);
+    assert_eq!(logs.matches(LOST_ENTRIES).count(), 1);
+    assert_eq!(logs.matches(UNUSABLE_FIELDS).count(), 0);
     assert!(!logs.contains("secret-marker"));
+    let alone = captured_logs(|| {
+        agent_linux::journal::log_counts(&JournalCounts {
+            unusable: SEVEN,
+            ..JournalCounts::default()
+        });
+    })?;
+    assert_eq!((alone.matches(LOST_ENTRIES).count(), alone.matches(UNUSABLE_FIELDS).count()), (0, 1));
+    assert!(alone.contains("WARN") && alone.contains("unusable=7"));
+    let both = captured_logs(|| {
+        agent_linux::journal::log_counts(&JournalCounts {
+            refused: 1,
+            unusable: TWO,
+            ..JournalCounts::default()
+        });
+    })?;
+    assert_eq!((both.matches(LOST_ENTRIES).count(), both.matches(UNUSABLE_FIELDS).count()), (1, 1));
+    assert!(both.contains("refused=1") && both.contains("unusable=2"));
+    Ok(())
+}
+
+
+/// An entry with the given extra members beside its cursor and its time.
+fn entry_of(index: u64, members: &str) -> String {
+    format!(
+        r#"{{"__CURSOR":"{}","__REALTIME_TIMESTAMP":"1797096084055697",{members}}}"#,
+        cursor_of(index)
+    )
+}
+
+
+fn bad_priority(index: u64) -> String {
+    entry_of(index, r#""PRIORITY":"secret-marker","MESSAGE":"kept""#)
+}
+
+
+/// Five unusable fields in one entry, a marker in each that can hold one.
+fn five_bad_fields(index: u64) -> String {
+    entry_of(
+        index,
+        concat!(
+            r#""PRIORITY":"secret-marker","MESSAGE":{"secret-marker":1},"SYSLOG_IDENTIFIER":["secret-marker","b"],"#,
+            r#""SYSLOG_PID":"secret-marker","SYSLOG_FACILITY":"secret-marker""#
+        ),
+    )
+}
+
+
+/// One round on this thread, with what it logged.
+fn logged_round(rig: &Rig) -> Result<(Result<JournalCounts, SourceError>, String), Box<dyn std::error::Error>> {
+    let mut ended = Ok(JournalCounts::default());
+    let logs = captured_logs(|| ended = round(rig, BIG_SPOOL))?;
+    Ok((ended, logs))
+}
+
+
+#[test]
+fn each_unusable_shape_counts_its_event_once() -> TestResult {
+    let rig = rig()?;
+    let shapes = [
+        r#""MESSAGE":null"#,
+        r#""MESSAGE":["a","b","c"]"#,
+        r#""MESSAGE":["a",null]"#,
+        r#""MESSAGE":{"a":1}"#,
+        r#""_PID":"x","MESSAGE":"m""#,
+        r#""_EXE":["/bin/a","/bin/b"],"MESSAGE":"m""#,
+    ];
+    let lines: Vec<String> = (1..)
+        .zip(shapes)
+        .map(|(index, members)| entry_of(index, members))
+        .chain([five_bad_fields(SEVEN), trailer(SEVEN)])
+        .collect();
+    script(&rig, "exit0", &lines)?;
+    let (ended, logs) = logged_round(&rig)?;
+    let counts = ended?;
+    assert_eq!((counts.unusable, counts.spooled), (SEVEN, SEVEN));
+    assert_eq!(spooled(&rig)?.iter().filter(|line| line.contains("journal_bad_")).count() as u64, SEVEN);
+    assert_eq!(stored(&rig)?, Some(cursor_of(SEVEN)));
+    assert_eq!((logs.lines().count(), logs.matches("unusable=7").count()), (1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_label_value_or_another_label_is_never_unusable() -> TestResult {
+    let rig = rig()?;
+    let named = entry_of(
+        1,
+        r#""_COMM":"journal_bad_message","SYSLOG_IDENTIFIER":"journal_bad_message","journal_bad_message":"x","labels":{"journal_bad_pid":"x"},"MESSAGE":"\"journal_bad_message\"""#,
+    );
+    let coloured = entry_of(TWO, r#""MESSAGE":[27,91,51,49,109,104,105,27,91,48,109]"#);
+    script(&rig, "exit0", &[named, coloured, trailer(TWO)])?;
+    let (ended, logs) = logged_round(&rig)?;
+    let counts = ended?;
+    assert_eq!((counts.unusable, counts.spooled), (0, TWO));
+    assert!(spooled(&rig)?.iter().any(|line| line.contains(r#""journal_comm":"journal_bad_message""#)));
+    assert_eq!(logs, "");
+    Ok(())
+}
+
+
+#[test]
+fn an_entry_lost_whole_is_not_also_unusable() -> TestResult {
+    let mut small = rig()?;
+    small.env.line_limit = SMALL_LINE_LIMIT;
+    script(&small, "exit0", &[bad_priority(1), trailer(1)])?;
+    let oversized = round(&small, BIG_SPOOL)?;
+    assert_eq!((oversized.oversized, oversized.unusable, oversized.spooled), (1, 0, 0));
+    let other = rig()?;
+    let no_cursor = r#"{"__REALTIME_TIMESTAMP":"1797096084055697","PRIORITY":"x"}"#.to_owned();
+    let no_time = format!(r#"{{"__CURSOR":"{}","PRIORITY":"x"}}"#, cursor_of(1));
+    script(&other, "exit0", &[no_cursor, no_time, trailer(1)])?;
+    let counts = round(&other, BIG_SPOOL)?;
+    assert_eq!((counts.no_cursor, counts.refused, counts.unusable), (1, 1, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_round_logs_its_counts_before_its_error() -> TestResult {
+    let mut rig = rig()?;
+    fs::create_dir(&rig.env.spool)?;
+    script(&rig, "exit0", &[bad_priority(1), trailer(1)])?;
+    let (ended, logs) = logged_round(&rig)?;
+    assert!(ended.is_err());
+    assert_eq!((logs.lines().count(), logs.matches("unusable=1").count()), (1, 1));
+    rig.env.spawn = run_inline;
+    let (journal, source) = shared(enabled());
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let mut looped: Result<u64, SourceError> = Ok(0);
+    let loop_logs = captured_logs(|| {
+        looped = runtime.block_on(run_journal(
+            &journal,
+            &source,
+            &rig.env,
+            FOUR,
+            &|_| immediate(ONE_SECOND),
+            &clock_zero,
+            &clock_now,
+        ));
+    })?;
+    assert!(looped.is_err());
+    let shown: Vec<&str> = loop_logs.lines().collect();
+    assert_eq!(shown.len(), LEN_TWO);
+    assert!(shown
+        .first()
+        .is_some_and(|line| line.contains("unusable=1") && line.contains(UNUSABLE_FIELDS)));
+    assert!(shown
+        .last()
+        .is_some_and(|line| line.contains("journal events not spooled, the agent stops")));
+    Ok(())
+}
+
+
+fn run_inline(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+
+/// Feeds the script and moves the spool away for a directory as soon as it exists; the file `fed` says no line was refused.
+fn spool_lost_after_its_first_chunk(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+    let spool = spec.program.with_file_name("spool");
+    fs::read_to_string(&spec.program)?.lines().skip(1).try_for_each(|line| {
+        sink(line_entry(line.as_bytes())?)?;
+        if spool.is_file() {
+            fs::rename(&spool, spec.program.with_file_name("first-chunk"))?;
+            fs::create_dir(&spool)?;
+        }
+        Ok::<(), SourceError>(())
+    })?;
+    fs::write(spec.program.with_file_name("fed"), "")?;
+    Ok(JournalEnd::Exited(Some(0)))
+}
+
+
+#[test]
+fn the_counts_are_logged_once_the_round_is_settled() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "deadline", &[bad_priority(1)])?;
+    let (late, logs) = logged_round(&rig)?;
+    assert_eq!(late.map(|counts| (counts.deadline, counts.unusable))?, (1, 1));
+    assert_eq!(logs.lines().count(), LEN_TWO);
+    assert!(logs
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(LOST_ENTRIES) && line.contains("deadline=1")));
+    assert!(logs
+        .lines()
+        .last()
+        .is_some_and(|line| line.contains(UNUSABLE_FIELDS) && line.contains("unusable=1")));
+    let mut full = Ok(JournalCounts::default());
+    let full_logs = captured_logs(|| full = round(&rig, 0))?;
+    assert_eq!(full.map(|counts| (counts.spool_full, counts.unusable))?, (1, 1));
+    assert!(full_logs.contains("spool_full=1") && full_logs.contains("unusable=1"));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_second_chunk_reports_the_first() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.run = spool_lost_after_its_first_chunk;
+    let message = "m".repeat(WIDE_MESSAGE);
+    let lines: Vec<String> = [bad_priority(1)]
+        .into_iter()
+        .chain((TWO..=THREE_CHUNK_ENTRIES).map(|index| entry_with(index, &message)))
+        .collect();
+    script(&rig, "exit0", &lines)?;
+    let (ended, logs) = logged_round(&rig)?;
+    assert!(ended.is_err());
+    assert!(!rig.dir.path().join("fed").exists());
+    let first = fs::read_to_string(rig.dir.path().join("first-chunk"))?.lines().count() as u64;
+    assert_eq!(stored(&rig)?, Some(cursor_of(first)));
+    assert_eq!((logs.lines().count(), logs.matches("unusable=1").count()), (1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_round_never_logs_per_field_nor_the_entry() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "exit0", &[five_bad_fields(1), trailer(1)])?;
+    let (ended, logs) = logged_round(&rig)?;
+    assert_eq!(ended?.unusable, 1);
+    assert_eq!((logs.lines().count(), logs.matches("unusable=1").count()), (1, 1));
+    let lowered = logs.to_ascii_lowercase();
+    [
+        "secret-marker",
+        "priority",
+        "message",
+        "syslog",
+        "facility",
+        "array",
+        "object",
+        "text",
+        "a journal field",
+    ]
+    .iter()
+    .for_each(|word| assert!(!lowered.contains(word), "{word}: {logs}"));
     Ok(())
 }
 

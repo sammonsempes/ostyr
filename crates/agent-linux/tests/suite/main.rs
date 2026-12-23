@@ -4,6 +4,8 @@ mod carrier;
 #[cfg(target_os = "linux")]
 mod cgroup;
 mod container;
+#[cfg(target_os = "linux")]
+mod container_names;
 mod cursor;
 mod cycles;
 mod dedup;
@@ -58,6 +60,7 @@ mod sensor;
 mod settings;
 mod shell;
 #[cfg(target_os = "linux")]
+mod site_canary;
 mod site_drain;
 mod spawn;
 mod spool;

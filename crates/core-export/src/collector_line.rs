@@ -70,6 +70,51 @@ pub const KEA_TYPE: &str = "info";
 pub const REDFISH_HEALTH_DATASET: &str = "collector.redfish_health";
 
 
+pub const CANARY_HIT_DATASET: &str = "collector.canary_hit";
+
+
+pub const CANARY_SUMMARY_DATASET: &str = "collector.canary_summary";
+
+
+pub const CANARY_HIT_ACTION: &str = "canary_hit";
+
+
+pub const CANARY_SUMMARY_ACTION: &str = "canary_summary";
+
+
+pub const CANARY_SERVICE_LABEL: &str = "canary_service";
+
+
+pub const CANARY_LOGTYPE_LABEL: &str = "canary_logtype";
+
+
+pub const CANARY_REPEATS_LABEL: &str = "canary_repeats";
+
+
+pub const CANARY_HIT_REQUIRED_LABELS: [&str; 3] = [CANARY_SERVICE_LABEL, CANARY_LOGTYPE_LABEL, CANARY_REPEATS_LABEL];
+
+
+pub const CANARY_USERNAME_LABEL: &str = "canary_username";
+
+
+pub const CANARY_CREDENTIAL_LABEL: &str = "canary_credential";
+
+
+pub const CANARY_DETAIL_LABEL: &str = "canary_detail";
+
+
+pub const CANARY_SUMMARY_LABELS: [&str; 5] = ["canary_suppressed", "canary_skipped", "canary_oversize", "canary_capped", "canary_missed"];
+
+
+pub const CANARY_SERVICES: [&str; 11] = ["ssh", "telnet", "http", "mysql", "mssql", "redis", "git", "snmp", "rdp", "vnc", "other"];
+
+
+pub const CANARY_VALUE_MAX_CHARS: usize = 128;
+
+
+pub const CANARY_LOGTYPE_MAX_DIGITS: usize = 6;
+
+
 const QUOTE: char = '"';
 
 
@@ -98,6 +143,7 @@ pub enum CollectorKind {
     SnmpTrap,
     KeaLease,
     RedfishHealth,
+    Canary,
 }
 
 
@@ -224,7 +270,7 @@ pub struct CollectorNetwork {
 }
 
 
-/// The only fields the three collector producers emit; `agent`, `process`, `file`, `user`, `rule`, `sysmon` and `ostyr` are absent by type.
+/// The only fields the collector producers emit; `agent`, `process`, `file`, `user`, `rule`, `sysmon` and `ostyr` are absent by type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectorEvent {
@@ -400,6 +446,7 @@ pub fn dataset_allowed(kind: CollectorKind, dataset: &str) -> bool {
         CollectorKind::SnmpTrap => dataset == SNMP_TRAP_DATASET,
         CollectorKind::KeaLease => dataset == KEA_DATASET,
         CollectorKind::RedfishHealth => dataset == REDFISH_HEALTH_DATASET,
+        CollectorKind::Canary => dataset == CANARY_HIT_DATASET || dataset == CANARY_SUMMARY_DATASET,
     }
 }
 
@@ -411,6 +458,14 @@ pub fn only_ip(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
         bytes: None,
         packets: None,
         mac: None,
+    }
+}
+
+
+pub fn only_ip_port(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
+    CollectorEndpoint {
+        port: endpoint.port,
+        ..only_ip(endpoint)
     }
 }
 
@@ -433,11 +488,17 @@ pub fn only_host_ip(host: &CollectorHost) -> CollectorHost {
 }
 
 
-/// True when `ip` is empty or exactly one address in the canonical text a collector writes (an IPv4-mapped IPv6 address is the IPv4 text).
+/// True when `text` is an address in the canonical text a collector writes (an IPv4-mapped IPv6 address is the IPv4 text).
+pub fn ip_canonical(text: &str) -> bool {
+    text.parse::<IpAddr>().is_ok_and(|parsed| parsed.to_canonical().to_string() == text)
+}
+
+
+/// True when `ip` is empty or exactly one canonical address.
 pub fn host_ip_canonical(ip: &[String]) -> bool {
     match ip {
         [] => true,
-        [text] => text.parse::<IpAddr>().is_ok_and(|parsed| parsed.to_canonical().to_string() == *text),
+        [text] => ip_canonical(text),
         _ => false,
     }
 }
@@ -455,6 +516,43 @@ pub fn kea_source(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
     CollectorEndpoint {
         mac: endpoint.mac.clone(),
         ..only_ip(endpoint)
+    }
+}
+
+
+pub fn is_canary_hit(event: &CollectorEvent) -> bool {
+    event.event.dataset.as_deref() == Some(CANARY_HIT_DATASET)
+}
+
+
+/// The canary arm of `kind_skeleton`: a hit keeps both endpoints with their ports, a summary the canary's own address alone.
+pub fn canary_skeleton(event: &CollectorEvent, base: CollectorEvent) -> CollectorEvent {
+    let fields = CollectorEventFields {
+        module: Some(COLLECTOR_MODULE.to_owned()),
+        category: vec![NETFLOW_CATEGORY.to_owned()],
+        ..base.event.clone()
+    };
+    if is_canary_hit(event) {
+        CollectorEvent {
+            event: CollectorEventFields {
+                action: Some(CANARY_HIT_ACTION.to_owned()),
+                types: vec![NETFLOW_TYPE.to_owned()],
+                ..fields
+            },
+            source: event.source.as_ref().map(only_ip_port),
+            destination: event.destination.as_ref().map(only_ip_port),
+            ..base
+        }
+    } else {
+        CollectorEvent {
+            event: CollectorEventFields {
+                action: Some(CANARY_SUMMARY_ACTION.to_owned()),
+                types: vec![KEA_TYPE.to_owned()],
+                ..fields
+            },
+            destination: event.destination.as_ref().map(only_ip),
+            ..base
+        }
     }
 }
 
@@ -543,6 +641,61 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
             },
             ..base
         },
+        CollectorKind::Canary => canary_skeleton(event, base),
+    }
+}
+
+
+pub fn has_ip(endpoint: Option<&CollectorEndpoint>) -> bool {
+    endpoint.and_then(|found| found.ip.as_deref()).is_some_and(ip_canonical)
+}
+
+
+pub fn has_port(endpoint: Option<&CollectorEndpoint>) -> bool {
+    endpoint.and_then(|found| found.port).is_some_and(|port| port != 0)
+}
+
+
+/// Presence and form of the canary's addresses and ports, which the skeleton comparison leaves open.
+pub fn canary_endpoints_valid(event: &CollectorEvent) -> bool {
+    let source = event.source.as_ref();
+    let destination = event.destination.as_ref();
+    has_ip(destination) && (!is_canary_hit(event) || (has_ip(source) && has_port(source) && has_port(destination)))
+}
+
+
+/// A `u64` in decimal with no sign and no leading zero.
+pub fn count_canonical(text: &str) -> bool {
+    text.parse::<u64>().is_ok_and(|parsed| parsed.to_string() == text)
+}
+
+
+pub fn printable_value(text: &str) -> bool {
+    text.len() <= CANARY_VALUE_MAX_CHARS && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+}
+
+
+pub fn canary_hit_label_valid(key: &str, value: &str) -> bool {
+    match key {
+        CANARY_SERVICE_LABEL => CANARY_SERVICES.contains(&value),
+        CANARY_LOGTYPE_LABEL => value.len() <= CANARY_LOGTYPE_MAX_DIGITS && count_canonical(value),
+        CANARY_REPEATS_LABEL => count_canonical(value),
+        CANARY_USERNAME_LABEL | CANARY_CREDENTIAL_LABEL | CANARY_DETAIL_LABEL => printable_value(value),
+        _ => false,
+    }
+}
+
+
+/// A hit holds its required labels and only known ones; a summary holds exactly its five counters.
+pub fn canary_labels_valid(event: &CollectorEvent) -> bool {
+    let labels = &event.labels;
+    if is_canary_hit(event) {
+        CANARY_HIT_REQUIRED_LABELS.iter().all(|key| labels.contains_key(*key)) && labels.iter().all(|(key, value)| canary_hit_label_valid(key, value))
+    } else {
+        labels.len() == CANARY_SUMMARY_LABELS.len()
+            && CANARY_SUMMARY_LABELS
+                .iter()
+                .all(|key| labels.get(*key).is_some_and(|value| count_canonical(value)))
     }
 }
 
@@ -559,7 +712,7 @@ pub fn label_fault(key: &str) -> Option<CollectorLineError> {
 }
 
 
-/// One outbox line of a collector kind, refused or decoded: size, UTF-8, shape counts, typed decode, dataset, label keys, in that order.
+/// One outbox line of a collector kind, checked in order: size, UTF-8, shape counts, typed decode, dataset, fields, label keys, canary labels.
 pub fn check_collector_line(kind: CollectorKind, bytes: &[u8]) -> Result<CollectorEvent, CollectorLineError> {
     (bytes.len() <= MAX_COLLECTOR_LINE_BYTES)
         .then_some(())
@@ -576,8 +729,15 @@ pub fn check_collector_line(kind: CollectorKind, bytes: &[u8]) -> Result<Collect
         .is_some_and(|dataset| dataset_allowed(kind, dataset))
         .then_some(())
         .ok_or(CollectorLineError::DatasetNotAllowed)?;
+    let is_canary = kind == CollectorKind::Canary;
     (kind_skeleton(kind, &event) == event && event.host.as_ref().is_none_or(|host| host_ip_canonical(&host.ip)))
         .then_some(())
         .ok_or(CollectorLineError::FieldNotAllowed)?;
-    event.labels.keys().find_map(|key| label_fault(key)).map_or(Ok(event), Err)
+    (!is_canary || canary_endpoints_valid(&event))
+        .then_some(())
+        .ok_or(CollectorLineError::FieldNotAllowed)?;
+    event.labels.keys().find_map(|key| label_fault(key)).map_or(Ok(()), Err)?;
+    (!is_canary || canary_labels_valid(&event))
+        .then_some(event)
+        .ok_or(CollectorLineError::FieldNotAllowed)
 }

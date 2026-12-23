@@ -272,6 +272,7 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: base.with_extension("spool"),
             sending: base.with_extension("sending"),
             lock: SpoolLock::default(),
@@ -711,6 +712,7 @@ async fn a_failing_spool_write_of_the_probe_ends_the_controller_with_the_error()
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },
@@ -815,6 +817,7 @@ fn fresh_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: directory.join("spool"),
             sending: directory.join("sending"),
             ..base.sink
@@ -919,6 +922,7 @@ async fn a_spool_failure_joins_the_probe_and_audits_its_unload_before_the_agent_
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_held_until_released).sink
         },
@@ -1459,6 +1463,7 @@ fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, B
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1528,6 +1533,7 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1582,6 +1588,7 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
                 ..SourceSettings::default()
@@ -1710,6 +1717,7 @@ fn failure_after_the_stop_reaches_the_controller(probe: ProbeFn) -> TestResult {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -1924,6 +1932,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: 1,
                 ..SourceSettings::default()
@@ -1941,6 +1950,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             offset: far_offset,
             ..env.sink.clone()
         },
@@ -1953,6 +1963,7 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked,
             ..env.sink.clone()
         },
@@ -2139,6 +2150,7 @@ fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_contro
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked,
             ..base.sink.clone()
         },
@@ -2264,6 +2276,7 @@ fn decoy_step_env(directory: &Path, clock: fn() -> u64) -> ProbeEnv {
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             monotonic: clock,
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
                 max_spool_bytes: FILE_SPOOL_BYTES,
@@ -2670,6 +2683,7 @@ fn a_refused_decoy_loss_write_stops_the_probe_and_tells_the_controller_and_an_em
         sink: ExecSink {
             read_cgroup: crate::support::no_cgroup,
             cgroup: crate::support::no_cgroup_env(),
+            docker: Default::default(),
             spool: blocked.path().to_path_buf(),
             ..environment(probe_loaded).sink
         },

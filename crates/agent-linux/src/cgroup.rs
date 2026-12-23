@@ -482,16 +482,21 @@ pub fn resolve_all(
 }
 
 
-/// Adds one set of counts to another.
-pub fn add_losses(total: CgroupLosses, more: CgroupLosses) -> CgroupLosses {
-    let mut causes = total.causes;
-    more.causes.into_iter().for_each(|(cause, count)| {
+/// Adds one set of counts by cause to another.
+pub fn add_causes(total: BTreeMap<&'static str, u64>, more: BTreeMap<&'static str, u64>) -> BTreeMap<&'static str, u64> {
+    more.into_iter().fold(total, |mut causes, (cause, count)| {
         let slot = causes.entry(cause).or_insert(0);
         *slot = slot.saturating_add(count);
-    });
+        causes
+    })
+}
+
+
+/// Adds one set of counts to another.
+pub fn add_losses(total: CgroupLosses, more: CgroupLosses) -> CgroupLosses {
     CgroupLosses {
         unresolved: total.unresolved.saturating_add(more.unresolved),
-        causes,
+        causes: add_causes(total.causes, more.causes),
         walk_truncated: total.walk_truncated.saturating_add(more.walk_truncated),
         walk_failed: total.walk_failed.saturating_add(more.walk_failed),
         mode_other: total.mode_other.saturating_add(more.mode_other),

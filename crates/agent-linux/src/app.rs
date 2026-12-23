@@ -636,6 +636,7 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         spawn,
         host: host.clone(),
+        store: crate::docker_logs::store_cursor,
     };
     let docker_source = Box::pin(async {
         run_docker(&docker_settings, &shared, &docker_env, max_polls, pause, &monotonic_seconds)
@@ -693,6 +694,7 @@ pub async fn run_linux_with(
             host: host.clone(),
             read_cgroup,
             cgroup: production_cgroup_env(),
+            docker: Arc::clone(&docker_settings),
         },
     };
     let exec_audit = shared_log_audit(&log);

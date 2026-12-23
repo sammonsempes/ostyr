@@ -5,7 +5,7 @@ use agent_linux::serve::{exit_code, main_exit, parse_args, sleep_pause};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -15,6 +15,9 @@ const WAIT_ATTEMPTS: u32 = 6_000;
 
 
 const WAIT_STEP: Duration = Duration::from_millis(10);
+
+
+const ESCAPE: u8 = 0x1b;
 
 
 static TRACE_ANCHOR: LazyLock<bool> = LazyLock::new(|| {
@@ -206,6 +209,44 @@ fn the_binary_serves_until_sigterm_and_ends_cleanly() -> Result<(), Box<dyn std:
     let output = child.wait_with_output()?;
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout)?.contains("Totals"));
+    Ok(())
+}
+
+
+struct KillOnDrop(Child);
+
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let ended = self.0.kill().and_then(|()| self.0.wait());
+        tracing::debug!(?ended, "agent under test ended");
+    }
+}
+
+
+#[test]
+fn the_binary_never_writes_a_colour_code() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let shown = dir.path().join("stderr");
+    let mut agent = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_ostyr-agent-linux"))
+            .arg(&config)
+            .env_remove("NO_COLOR")
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&shown)?)
+            .spawn()?,
+    );
+    let started = (0..WAIT_ATTEMPTS).any(|_| {
+        std::thread::sleep(WAIT_STEP);
+        fs::read_to_string(&shown).is_ok_and(|text| text.contains("agent started"))
+    });
+    assert!(started);
+    assert!(Command::new("kill").args(["-TERM", &agent.0.id().to_string()]).status()?.success());
+    assert!(agent.0.wait()?.success());
+    let bytes = fs::read(&shown)?;
+    assert!(String::from_utf8_lossy(&bytes).contains(" INFO agent_linux::app: agent started"));
+    assert!(!bytes.contains(&ESCAPE));
     Ok(())
 }
 

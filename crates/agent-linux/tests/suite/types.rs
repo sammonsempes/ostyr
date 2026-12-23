@@ -59,3 +59,9 @@ pub type CursorPreparation = (
 
 
 pub type EvePreparation = (fn(&std::path::Path) -> std::io::Result<()>, u64);
+
+
+pub type PrepareDockerFn = fn(&crate::docker_logs::Rig, &str) -> TestResult;
+
+
+pub type DockerPreparation = (PrepareDockerFn, fn(&agent_linux::model::DockerCounts) -> u64);
