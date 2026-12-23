@@ -64,6 +64,22 @@ pub fn writable_time(seconds: i64) -> bool {
 }
 
 
+/// The partial hash is an abandoned session's alone, so it is never read as the hash of a whole recording.
+pub fn check_partial(row: &SessionRow) -> Result<(), StoreError> {
+    let abandoned = row.close_reason.as_deref() == Some(reason_token(CloseReason::Abandoned)) && row.recording_hash.is_none();
+    refuse_unless("recording_partial_hash", row.recording_partial_hash.is_none() || abandoned)?;
+    refuse_unless(
+        "recording_partial_hash",
+        row.recording_partial_hash.as_ref().is_none_or(|hash| hash.len() == HASH_LEN),
+    )?;
+    refuse_unless(
+        "recording_partial_bytes",
+        row.recording_partial_bytes.is_some() == row.recording_partial_hash.is_some(),
+    )?;
+    refuse_unless("recording_partial_bytes", row.recording_partial_bytes.is_none_or(|bytes| bytes >= 0))
+}
+
+
 /// The serving check: a decoded row is served only if it still holds the grammar and the table CHECKs, so a dropped constraint never reaches a reader.
 pub fn check_served(row: &SessionRow) -> Result<(), StoreError> {
     refuse_unless("session_id", valid_reference(&row.session_id))?;
@@ -84,7 +100,13 @@ pub fn check_served(row: &SessionRow) -> Result<(), StoreError> {
     refuse_unless("recording_bytes", row.recording_bytes.is_none_or(|bytes| bytes >= 0))?;
     refuse_unless("closed_at", row.closed_at.is_none_or(|closed| closed >= row.opened_at))?;
     refuse_unless("opened_at", writable_time(row.opened_at))?;
-    refuse_unless("closed_at", row.closed_at.is_none_or(writable_time))
+    refuse_unless("closed_at", row.closed_at.is_none_or(writable_time))?;
+    check_partial(row)?;
+    refuse_unless(
+        "recording_deleted_at",
+        row.recording_deleted_at
+            .is_none_or(|deleted| writable_time(deleted) && row.closed_at.is_some_and(|closed| deleted >= closed)),
+    )
 }
 
 

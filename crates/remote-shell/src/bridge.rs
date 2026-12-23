@@ -1,22 +1,24 @@
+use crate::audit::escape_cut;
 use crate::bridge_model::{
-    BeginFault, BridgeEvent, BridgeOutcome, Ends, Live, RecordingEnd, RecordingFault, RowClose, Sealed, StaleSweep, AUDIT_CLOSE_UNRECORDED,
-    AUDIT_RECORDING_REFUSED, MAX_BRIDGE_EVENTS, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, MIN_TERMINAL_SIDE,
+    BeginFault, BridgeEvent, BridgeOutcome, Ends, Live, RecordingEnd, RecordingFault, RowClose, Sealed, StaleError, StaleParts, StaleSweep,
+    AUDIT_CLOSE_UNRECORDED, AUDIT_RECORDING_REFUSED, MAX_BRIDGE_EVENTS, MAX_CLOSE_ATTEMPTS, MAX_TERMINAL_SIDE, MIN_TERMINAL_SIDE,
 };
 use crate::error::StoreError;
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
-use crate::open_store::close_without_recording;
+use crate::open_store::{close_abandoned, close_unproved};
 use crate::policy::{policy_of, ValidatedPolicy};
 use crate::recorder::{recorder_finish, recorder_send};
 use crate::recorder_model::{FinishReport, Recorder, RecorderError, SendFault, RECORDER_FINISH_DEADLINE_SECONDS, RECORDER_SEND_DEADLINE_SECONDS};
 use crate::recording::{chain_close, chain_open, chain_push, Direction, FrameChain, Header, Limits, Trailer, MAX_FRAME_BYTES};
-use crate::recording_files_model::StartFault;
+use crate::recording_files_model::{FilesError, StartFault};
+use crate::recording_read::{abandoned_file, header_of};
+use crate::recording_read_model::AbandonedFile;
 use crate::session::{session_step, CloseReason, SessionEvent, SessionState};
 use crate::sign::SIGN_LIFETIME_SECONDS;
 use crate::store::reason_token;
-use crate::store_model::{CloseRecord, SessionRow, Statement};
-use crate::types::{ChainHash, Row, Seconds, SessionAudit};
+use crate::store_model::{CloseRecord, SessionRow};
+use crate::types::{ChainHash, Seconds, SessionAudit};
 use core_pg::scope::TenantScope;
-use std::future::Future;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -453,31 +455,67 @@ pub fn is_stale(row: &SessionRow, policy: &ValidatedPolicy, now: Seconds) -> boo
 }
 
 
-/// Closes every stale open row `abandoned`, once each; a row that fails is counted and the sweep goes on.
-pub async fn close_stale<Executor, Pending>(
-    exec: &mut Executor,
+/// Closes one stale row with what its file proves; a file that is not this session's gives the row neither hash nor size.
+async fn close_stale_row(parts: &mut StaleParts<'_, '_>, scope: &TenantScope, row: &SessionRow, now: Seconds) -> Result<AbandonedFile, StaleError> {
+    let file = abandoned_file(parts.dir, &header_of(scope, row))?;
+    match &file {
+        AbandonedFile::Proved { part, size } => close_abandoned(&mut parts.exec, scope, &row.session_id, part, *size, now).await?,
+        AbandonedFile::NoHeader { size } => {
+            close_unproved(&mut parts.exec, scope, &row.session_id, CloseReason::Abandoned, now, Some(*size)).await?;
+        }
+        AbandonedFile::Absent | AbandonedFile::NotRegular | AbandonedFile::Foreign => {
+            close_unproved(&mut parts.exec, scope, &row.session_id, CloseReason::Abandoned, now, None).await?;
+        }
+    }
+    Ok(file)
+}
+
+
+pub fn tally_closed(sweep: &mut StaleSweep, file: &AbandonedFile) {
+    sweep.closed += 1;
+    match file {
+        AbandonedFile::Proved { .. } => {}
+        AbandonedFile::NoHeader { .. } => sweep.no_header += 1,
+        AbandonedFile::Absent => sweep.abandoned_no_file += 1,
+        AbandonedFile::NotRegular => sweep.not_regular += 1,
+        AbandonedFile::Foreign => sweep.foreign += 1,
+    }
+}
+
+
+pub fn tally_kept(sweep: &mut StaleSweep, error: &StaleError) {
+    let count = match error {
+        StaleError::Store(StoreError::AlreadyClosed { .. }) => &mut sweep.already_closed,
+        StaleError::Files(FilesError::BadSessionId) => &mut sweep.bad_id,
+        _other => &mut sweep.failed,
+    };
+    *count += 1;
+}
+
+
+/// Closes every stale open row `abandoned`, once each, on a blocking thread; a row that fails is counted and the sweep goes on.
+pub async fn close_stale(
+    mut parts: StaleParts<'_, '_>,
     scope: &TenantScope,
     rows: &[SessionRow],
     policy: &ValidatedPolicy,
     now: Seconds,
-) -> StaleSweep
-where
-    Executor: FnMut(&TenantScope, Statement) -> Pending,
-    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
-{
-    let mut sweep = StaleSweep {
-        closed: 0,
-        already_closed: 0,
-        failed: 0,
-    };
+) -> StaleSweep {
+    let mut sweep = StaleSweep::default();
     for row in rows.iter().filter(|row| is_stale(row, policy, now)) {
-        match close_without_recording(exec, scope, &row.session_id, CloseReason::Abandoned, now).await {
-            Ok(()) => sweep.closed = sweep.closed.saturating_add(1),
-            Err(StoreError::AlreadyClosed { .. }) => sweep.already_closed = sweep.already_closed.saturating_add(1),
+        let shell = escape_cut(&row.session_id);
+        match close_stale_row(&mut parts, scope, row, now).await {
+            Ok(file) => {
+                if matches!(file, AbandonedFile::Foreign | AbandonedFile::NotRegular) {
+                    let found = format!("{file:?}");
+                    tracing::error!(shell_id = shell, abandoned_file_refused = found);
+                }
+                tally_closed(&mut sweep, &file);
+            }
             Err(error) => {
                 let cause = error.to_string();
-                tracing::warn!(stale_close_failed = cause);
-                sweep.failed = sweep.failed.saturating_add(1);
+                tracing::error!(shell_id = shell, stale_close_failed = cause);
+                tally_kept(&mut sweep, &error);
             }
         }
     }

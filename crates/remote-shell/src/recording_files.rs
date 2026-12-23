@@ -2,7 +2,7 @@
 use crate::recording::{recording_header, RecordingError};
 #[cfg(unix)]
 use crate::recording_files_model::RECORDING_FILE_MODE;
-use crate::recording_files_model::{DirEntries, DirFault, EntryState, FilesError, RecordingDir, FORBIDDEN_DIR_MODE, RECORDING_SUFFIX};
+use crate::recording_files_model::{DirEntries, DirFault, EntryState, FilesError, HeldEntry, RecordingDir, FORBIDDEN_DIR_MODE, RECORDING_SUFFIX};
 use crate::request::valid_request_id;
 #[cfg(unix)]
 use crate::types::OpenAtFn;
@@ -12,6 +12,8 @@ use rustix::fs::{Mode, OFlags};
 #[cfg(unix)]
 use rustix::io::Errno;
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -137,11 +139,43 @@ pub fn aged(state: EntryState, file_time: Seconds, cutoff: Seconds) -> EntryStat
 }
 
 
+/// Opens what stands under the session's name; no link is followed, and a pipe or a socket never blocks.
+#[cfg(unix)]
+pub fn open_entry(dir: &RecordingDir, session_id: &str) -> Result<HeldEntry, FilesError> {
+    let name = recording_name(session_id)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::openat(&*dir.handle, &name, flags, Mode::empty()) {
+        Ok(handle) => {
+            let file = File::from(handle);
+            let metadata = file.metadata().map_err(|error| FilesError::Read(error.kind()))?;
+            Ok(HeldEntry::Opened(file, metadata))
+        }
+        Err(Errno::NOENT) => Ok(HeldEntry::Absent),
+        Err(Errno::LOOP | Errno::NXIO) => Ok(HeldEntry::NotRegular),
+        Err(error) => Err(FilesError::Read(error.kind())),
+    }
+}
+
+
+#[cfg(not(unix))]
+pub fn open_entry(_dir: &RecordingDir, _session_id: &str) -> Result<HeldEntry, FilesError> {
+    Err(unsupported())
+}
+
+
+/// As `open_entry`, judged on the handle: only a regular file stays `Opened`.
+pub fn open_regular(dir: &RecordingDir, session_id: &str) -> Result<HeldEntry, FilesError> {
+    Ok(match open_entry(dir, session_id)? {
+        HeldEntry::Opened(_other, metadata) if !metadata.is_file() => HeldEntry::NotRegular,
+        held => held,
+    })
+}
+
+
 /// The held file is judged, never its name: a directory cannot be unlinked and is an error, any other thing that is no file is `NotRegular`.
 #[cfg(unix)]
-pub fn judge_opened(mut file: File, tenant: &str, session_id: &str, cutoff: Seconds) -> Result<EntryState, FilesError> {
+pub fn judge_opened(mut file: File, metadata: &Metadata, tenant: &str, session_id: &str, cutoff: Seconds) -> Result<EntryState, FilesError> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata().map_err(|error| FilesError::Read(error.kind()))?;
     let kind = metadata.file_type();
     if kind.is_dir() {
         Err(FilesError::Remove(ErrorKind::IsADirectory))
@@ -158,16 +192,13 @@ pub fn judge_opened(mut file: File, tenant: &str, session_id: &str, cutoff: Seco
 }
 
 
-/// Whose file stands under the session's name, and whether it proves its own age; no link is followed and a pipe or a socket never blocks.
+/// Whose file stands under the session's name, and whether it proves its own age.
 #[cfg(unix)]
 pub fn judge_recording(dir: &RecordingDir, tenant: &str, session_id: &str, cutoff: Seconds) -> Result<EntryState, FilesError> {
-    let name = recording_name(session_id)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    match rustix::fs::openat(&*dir.handle, &name, flags, Mode::empty()) {
-        Ok(handle) => judge_opened(File::from(handle), tenant, session_id, cutoff),
-        Err(Errno::NOENT) => Ok(EntryState::Absent),
-        Err(Errno::LOOP | Errno::NXIO) => Ok(EntryState::NotRegular),
-        Err(error) => Err(FilesError::Read(error.kind())),
+    match open_entry(dir, session_id)? {
+        HeldEntry::Opened(file, metadata) => judge_opened(file, &metadata, tenant, session_id, cutoff),
+        HeldEntry::Absent => Ok(EntryState::Absent),
+        HeldEntry::NotRegular => Ok(EntryState::NotRegular),
     }
 }
 

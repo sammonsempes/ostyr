@@ -1,4 +1,4 @@
-use crate::audit::escape_cut;
+use crate::audit::{audit_time, escape_cut};
 use crate::error::StoreError;
 use crate::recording_files::{judge_recording, recording_entries, remove_recording, sync_directory};
 use crate::recording_files_model::{EntryState, FilesError};
@@ -66,10 +66,7 @@ pub const KEPT_IDS_SQL: &str = "SELECT wanted.id FROM unnest(string_to_array($2,
 
 /// The time of the audit records, and the cutoff a due row closed before; a clock that no audit record can hold is refused.
 pub fn sweep_times(now: Seconds) -> Result<(OffsetDateTime, Seconds), SweepError> {
-    let at = OffsetDateTime::from_unix_timestamp(now)
-        .ok()
-        .filter(|_time| now >= 0)
-        .ok_or(SweepError::Clock)?;
+    let at = audit_time(now).ok_or(SweepError::Clock)?;
     Ok((at, now - RECORDING_RETENTION_DAYS * DAY_SECONDS))
 }
 

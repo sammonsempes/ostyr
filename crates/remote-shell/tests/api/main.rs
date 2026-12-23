@@ -53,7 +53,7 @@ const DETAIL_READS: usize = 3;
 const NIBBLE_MAX: u8 = 15;
 
 
-const COLUMNS: usize = 10;
+const COLUMNS: usize = 13;
 
 
 const HUGE_CURSOR: usize = 20_000;
@@ -404,6 +404,9 @@ fn stored(opened: i64, closed: Option<i64>) -> SessionRow {
         recording_frames: None,
         recording_hash: closed.map(|_at| vec![HASH_FILL; HASH_BYTES]),
         recording_bytes: None,
+        recording_partial_hash: None,
+        recording_partial_bytes: None,
+        recording_deleted_at: None,
     }
 }
 
@@ -416,6 +419,17 @@ fn times_outside_rfc_3339_are_refused_and_counted() -> TestResult {
     assert!(session_view(&stored(OPENED, Some(CLOSED))).is_some());
     assert!(session_view(&stored(YEAR_10000, None)).is_none());
     assert!(session_view(&stored(OPENED, Some(YEAR_10000))).is_none());
+    let deleted_at = |time: i64| SessionRow {
+        recording_partial_hash: Some(vec![HASH_FILL; HASH_BYTES]),
+        recording_partial_bytes: Some(fake::BYTES),
+        recording_deleted_at: Some(time),
+        ..stored(OPENED, Some(CLOSED))
+    };
+    assert!(session_view(&deleted_at(YEAR_10000)).is_none());
+    let shown = serde_json::to_value(session_view(&deleted_at(CLOSED + 1)).ok_or("no view")?)?;
+    assert_eq!(shown.get("recording_deleted_at"), Some(&json!("2027-01-15T08:10:01Z")));
+    assert_eq!(shown.get("recording_partial_hash"), Some(&json!("ab".repeat(HASH_BYTES))));
+    assert_eq!(shown.get("recording_partial_bytes"), Some(&json!(fake::BYTES)));
     let page = Page {
         rows: vec![stored(OPENED, None), stored(YEAR_10000, None)],
         skipped: PAIR,

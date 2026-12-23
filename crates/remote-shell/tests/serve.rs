@@ -116,6 +116,15 @@ const IDX_HASH: usize = 8;
 const IDX_BYTES: usize = 9;
 
 
+const IDX_PARTIAL_HASH: usize = 10;
+
+
+const IDX_PARTIAL_BYTES: usize = 11;
+
+
+const IDX_DELETED: usize = 12;
+
+
 const MARKER_REQUESTER: &str = "ev\u{1b}il\u{202e}MARK";
 
 
@@ -129,6 +138,9 @@ fn open_row(session: &str, opened_at: i64) -> Row {
         Cell::Text("host-7".to_owned()),
         Cell::Text("INC-1".to_owned()),
         Cell::Int(opened_at),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
         Cell::Null,
         Cell::Null,
         Cell::Null,
@@ -215,6 +227,65 @@ fn a_good_open_and_a_good_closed_row_are_served() -> TestResult {
         let recording_less = with(with(open_row("s-4", OPENED), IDX_CLOSED, Cell::Int(OPENED)), IDX_REASON, text(token));
         let served = serve_row(&recording_less)?;
         assert_eq!((served.close_reason.as_deref(), served.recording_hash), (Some(token), None), "{token}");
+    }
+    Ok(())
+}
+
+
+fn abandoned_row(session: &str) -> Row {
+    let mut row = open_row(session, OPENED);
+    set(&mut row, IDX_CLOSED, Cell::Int(CLOSED));
+    set(&mut row, IDX_REASON, text("abandoned"));
+    set(&mut row, IDX_PARTIAL_HASH, Cell::Bytes(vec![HASH_FILL; HASH_BYTES]));
+    set(&mut row, IDX_PARTIAL_BYTES, Cell::Int(0));
+    row
+}
+
+
+#[test]
+fn a_partial_hash_and_a_deletion_time_are_served() -> TestResult {
+    let served = serve_row(&with(abandoned_row("s-1"), IDX_DELETED, Cell::Int(CLOSED)))?;
+    assert_eq!(served.recording_partial_hash, Some(vec![HASH_FILL; HASH_BYTES]));
+    assert_eq!((served.recording_partial_bytes, served.recording_deleted_at), (Some(0), Some(CLOSED)));
+    assert_eq!((served.recording_hash, served.recording_bytes), (None, None));
+    assert_eq!(
+        serve_row(&with(closed_row("s-2"), IDX_DELETED, Cell::Int(LAST_YEAR_9999)))?.recording_deleted_at,
+        Some(LAST_YEAR_9999)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_partial_hash_or_a_deletion_time_out_of_place_is_unservable() -> TestResult {
+    let partial = |row: Row| {
+        with(
+            with(row, IDX_PARTIAL_HASH, Cell::Bytes(vec![HASH_FILL; HASH_BYTES])),
+            IDX_PARTIAL_BYTES,
+            Cell::Int(1),
+        )
+    };
+    let mut both = partial(closed_row("s-1"));
+    set(&mut both, IDX_REASON, text("abandoned"));
+    let mut bare_close = abandoned_row("s-1");
+    set(&mut bare_close, IDX_REASON, text("recording_failed"));
+    let cases = [
+        (both, "recording_partial_hash"),
+        (bare_close, "recording_partial_hash"),
+        (partial(open_row("s-1", OPENED)), "recording_partial_hash"),
+        (
+            with(abandoned_row("s-1"), IDX_PARTIAL_HASH, Cell::Bytes(vec![HASH_FILL; SHORT_HASH])),
+            "recording_partial_hash",
+        ),
+        (with(abandoned_row("s-1"), IDX_PARTIAL_HASH, Cell::Null), "recording_partial_bytes"),
+        (with(abandoned_row("s-1"), IDX_PARTIAL_BYTES, Cell::Null), "recording_partial_bytes"),
+        (with(abandoned_row("s-1"), IDX_PARTIAL_BYTES, Cell::Int(-1)), "recording_partial_bytes"),
+        (with(closed_row("s-1"), IDX_DELETED, Cell::Int(CLOSED - 1)), "recording_deleted_at"),
+        (with(closed_row("s-1"), IDX_DELETED, Cell::Int(YEAR_10000)), "recording_deleted_at"),
+        (with(open_row("s-1", OPENED), IDX_DELETED, Cell::Int(CLOSED)), "recording_deleted_at"),
+    ];
+    for (row, field) in cases {
+        assert_eq!(field_of(serve_row(&row).err()), Some(field), "{row:?}");
     }
     Ok(())
 }

@@ -181,6 +181,9 @@ pub fn session_view(row: &SessionRow) -> Option<SessionView> {
         recording_frames: row.recording_frames,
         recording_hash: row.recording_hash.as_deref().map(hex),
         recording_bytes: row.recording_bytes,
+        recording_partial_hash: row.recording_partial_hash.as_deref().map(hex),
+        recording_partial_bytes: row.recording_partial_bytes,
+        recording_deleted_at: row.recording_deleted_at.map_or(Some(None), |deleted| rfc3339(deleted).map(Some))?,
     })
 }
 

@@ -112,7 +112,7 @@ fn text(value: &str) -> Option<Vec<u8>> {
 
 fn columns() -> Vec<i32> {
     vec![
-        TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID, BYTEA_OID, INT8_OID,
+        TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, TEXT_OID, INT8_OID, BYTEA_OID, INT8_OID, BYTEA_OID, INT8_OID, INT8_OID,
     ]
 }
 
@@ -129,6 +129,9 @@ pub fn session_cells(session: &str, requester: &str) -> Vec<Option<Vec<u8>>> {
         int8_cell(FRAMES),
         Some(vec![1; HASH_LEN]),
         int8_cell(0),
+        None,
+        None,
+        None,
     ]
 }
 

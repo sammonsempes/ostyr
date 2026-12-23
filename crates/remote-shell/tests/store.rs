@@ -10,7 +10,7 @@ use remote_shell::serve::{cursor_text, list_page, CLOSE_REASONS};
 use remote_shell::session::CloseReason;
 use remote_shell::store::{
     bytes_of, check_asset, close_of, decode_session, int_of, list_statement, reason_token, register_close, register_open, text_of, to_i64, CLOSE_SQL,
-    COL_BYTES, COL_HASH, COL_OPENED_AT, LIST_AFTER_SQL, LIST_SQL, MAX_PAGE, MIGRATIONS, MIGRATION_NAMESPACE, OPEN_SQL, STATE_SQL,
+    COL_BYTES, COL_HASH, COL_OPENED_AT, COL_PARTIAL_HASH, LIST_AFTER_SQL, LIST_SQL, MAX_PAGE, MIGRATIONS, MIGRATION_NAMESPACE, OPEN_SQL, STATE_SQL,
 };
 use remote_shell::store_model::{Cell, CloseRecord, Cursor, ListFilter, Param, SessionRow, Statement};
 use remote_shell::types::{ChainHash, Row, HASH_LEN};
@@ -49,7 +49,7 @@ const MEDIUM_PAGE: u32 = 7;
 const MAX_ROUNDS: usize = 40;
 
 
-const COLUMNS: usize = 10;
+const COLUMNS: usize = 13;
 
 
 const FIRST_OPTIONAL_COLUMN: usize = 5;
@@ -262,6 +262,9 @@ fn session_cells(row: &Stored) -> Row {
         optional_int_cell(row.frames),
         row.hash.clone().map_or(Cell::Null, Cell::Bytes),
         optional_int_cell(row.bytes),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 
@@ -922,6 +925,9 @@ fn good_row() -> Row {
         Cell::Null,
         Cell::Null,
         Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 
@@ -940,7 +946,11 @@ fn a_row_of_the_wrong_shape_is_a_bad_row() -> TestResult {
     assert!(decode_session(&good_row()).is_ok());
     assert!(matches!(decode_session(&Vec::new()), Err(StoreError::BadRow { .. })));
     for index in 0..COLUMNS {
-        let wrong = if index == COL_HASH { Cell::Int(1) } else { Cell::Bytes(Vec::new()) };
+        let wrong = if [COL_HASH, COL_PARTIAL_HASH].contains(&index) {
+            Cell::Int(1)
+        } else {
+            Cell::Bytes(Vec::new())
+        };
         assert!(matches!(decode_session(&replaced(index, wrong)), Err(StoreError::BadRow { .. })));
         let nulled = decode_session(&replaced(index, Cell::Null));
         assert_eq!(nulled.is_err(), index < FIRST_OPTIONAL_COLUMN);

@@ -238,6 +238,16 @@ pub struct RawFrame {
 }
 
 
+/// What a read proved of a recording: its header, and the chain up to the last good frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoodPart {
+    pub header: Header,
+    pub frames: u64,
+    pub hash: ChainHash,
+    pub bytes: u64,
+}
+
+
 #[derive(PartialEq, Eq)]
 pub struct ParsedBody<'a> {
     pub kind: u8,
@@ -669,6 +679,44 @@ fn first_state() -> ReadState {
 /// The header alone, one frame read: whose recording this is.
 pub fn recording_header(reader: &mut dyn Read) -> Result<Header, RecordingError> {
     read_header(reader, &mut first_state(), &Limits::default())
+}
+
+
+/// Whether the read frame belongs to the good part, and whether another one may follow.
+fn frame_step(read: Result<RawFrame, RecordingError>) -> Result<(bool, bool), RecordingError> {
+    match read {
+        Ok(raw) => Ok(match raw.payload {
+            FramePayload::Data { .. } => (true, true),
+            FramePayload::Trailer { .. } => (true, false),
+            FramePayload::Header(_) => (false, false),
+        }),
+        Err(RecordingError::Read { frame, source }) => Err(RecordingError::Read { frame, source }),
+        Err(_torn) => Ok((false, false)),
+    }
+}
+
+
+/// Streams a recording, one frame in memory, up to its trailer or its last good frame; a failed read is an error, never a shorter part.
+pub fn read_good_part(reader: &mut dyn Read, limits: &Limits) -> Result<GoodPart, RecordingError> {
+    let mut state = first_state();
+    let header = read_header(reader, &mut state, limits)?;
+    let mut good = GoodPart {
+        header,
+        frames: state.expected_seq,
+        hash: state.prev,
+        bytes: state.bytes,
+    };
+    let mut more = true;
+    while more && state.expected_seq < limits.max_frames.min(MAX_FRAMES_CEILING) {
+        let (kept, follows) = frame_step(read_raw_frame(reader, &mut state, limits))?;
+        if kept {
+            good.frames = state.expected_seq;
+            good.hash = state.prev;
+            good.bytes = state.bytes;
+        }
+        more = follows;
+    }
+    Ok(good)
 }
 
 
