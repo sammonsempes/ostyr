@@ -436,7 +436,7 @@ services:
     environment:
       CLICKHOUSE_WATCHDOG_ENABLE: 0
     command: ["clickhouse-server", "--config-file=/etc/clickhouse-server/ostyr-config.xml"]
-    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users]
+    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca]
     volumes:
       - chdata:/var/lib/clickhouse
       - ./config/clickhouse-config.xml:/etc/clickhouse-server/ostyr-config.xml:ro

@@ -34,7 +34,7 @@ GATEWAY_SECRETS = "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent
 GATEWAY_VOLUME = "      - gatewaystate:/var/lib/ostyr-gateway\n"
 RELAY_VOLUME = "      - relaystate:/var/lib/ostyr-relay\n"
 CH_IMAGE = "    image: clickhouse/clickhouse-server:26.8.46@sha256:%s\n"
-CH_SECRETS = "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users]\n"
+CH_SECRETS = "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca]\n"
 CH_VOLUME = "      - chdata:/var/lib/clickhouse\n"
 CHSCHEMA_SECRETS = "    secrets: [pg_ca, clickhouse_schema_password]\n"
 CHSCHEMA_VOLUME = "      - ./config/clickhouse-schema.sql:/etc/ostyr-schema/schema.sql:ro\n"
@@ -227,7 +227,8 @@ MUTANTS = {
     "relay_subnet_overlap": lambda text: replace_once(text, "        - subnet: 172.29.64.0/24\n          ip_range: 172.29.64.128/25\n", "        - subnet: 172.29.64.0/24\n"),
     "clickhouse_cap_add": lambda text: replace_once(text, CH_SECRETS, CH_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "clickhouse_publish": lambda text: replace_once(text, CH_SECRETS, CH_SECRETS + '    ports:\n      - "0.0.0.0:8123:8123"\n'),
-    "clickhouse_secret_extra": lambda text: replace_once(text, CH_SECRETS, "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, zitadel_db_password]\n"),
+    "clickhouse_secret_extra": lambda text: replace_once(text, CH_SECRETS, "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca, zitadel_db_password]\n"),
+    "clickhouse_ca_dropped": lambda text: replace_once(text, CH_SECRETS, "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users]\n"),
     "clickhouse_bind_secrets": lambda text: replace_once(text, CH_VOLUME, CH_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "clickhouse_state_shared": lambda text: replace_once(text, CH_VOLUME, "      - pgdata:/var/lib/clickhouse\n"),
     "clickhouse_unpinned": lambda text: replace_in_service(text, "  clickhouse:\n", CH_IMAGE % DIGEST, "    image: clickhouse/clickhouse-server:26.8.46\n"),

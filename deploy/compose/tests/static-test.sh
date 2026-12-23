@@ -2687,7 +2687,7 @@ init_refuses_planted_secrets() {
     chmod 0700 "$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
     bash "$work/init.sh" planted.example >"$work/first.log" 2>&1 || outcome=1
-    for user in schema ingest reader metrics events; do
+    for user in schema ingest reader metrics events intelload intelread; do
         names+=("clickhouse_${user}_password")
     done
     for name in "${names[@]}"; do
@@ -2739,10 +2739,10 @@ clickhouse_is_hardened() {
     clickhouse_has '^    read_only: true$' && clickhouse_has '^    cap_drop: \[ALL\]$' && clickhouse_has 'no-new-privileges:true' \
         && clickhouse_has '^    user: 101:101$' \
         && clickhouse_has '^    image: clickhouse/clickhouse-server:26.8.46@sha256:[0-9a-f]\{64\}$' \
-        && clickhouse_has '^    secrets: \[clickhouse_server_key, clickhouse_server_cert, clickhouse_users\]$' \
+        && clickhouse_has '^    secrets: \[clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca\]$' \
         && clickhouse_has '^    command: \["clickhouse-server", "--config-file=/etc/clickhouse-server/ostyr-config.xml"\]$' \
         && ! clickhouse_has '^    ports:' && ! clickhouse_has 'cap_add' && ! clickhouse_has 'store_key' && ! clickhouse_has 'pg_service_password' \
-        && ! clickhouse_has 'pg_ca' && ! clickhouse_has 'network_mode' && ! clickhouse_has 'schema_password'
+        && ! clickhouse_has 'intel' && ! clickhouse_has 'network_mode' && ! clickhouse_has 'schema_password'
 }
 
 chschema_is_hardened() {
@@ -2763,13 +2763,160 @@ clickhouse_config_has() {
     grep -qxF -- "$1" "$CH_CONFIG_FILE"
 }
 
+clickhouse_config_section() {
+    sed -n "/^    <$1>\$/,/^    <\/$1>\$/p" "$CH_CONFIG_FILE"
+}
+
 clickhouse_serves_https_only() {
     clickhouse_config_has '    <https_port>8443</https_port>' && ! grep -q -e 'http_port' -e 'tcp_port' -e 'mysql_port' -e 'postgresql_port' -e 'interserver' \
         -e 'grpc' -e 'prometheus' "$CH_CONFIG_FILE" \
+        && [[ "$(grep -o '<[a-z_]*port[a-z_]*>' "$CH_CONFIG_FILE" | tr -d '\n')" == '<https_port><port>' && "$(grep -c 'listen_host' "$CH_CONFIG_FILE")" -eq 1 ]] \
         && clickhouse_config_has '            <verificationMode>none</verificationMode>' && clickhouse_config_has '            <loadDefaultCAFile>false</loadDefaultCAFile>' \
         && clickhouse_config_has '            <certificateFile>/run/secrets/clickhouse_server_cert</certificateFile>' \
         && clickhouse_config_has '            <privateKeyFile>/run/secrets/clickhouse_server_key</privateKeyFile>' \
         && clickhouse_config_has '            <path>/run/secrets/clickhouse_users</path>'
+}
+
+clickhouse_dictionary_listener_is_loopback() {
+    [[ "$(grep -c 'protocols>' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section protocols)" == '    <protocols>
+        <dictionary_native>
+            <type>tcp</type>
+        </dictionary_native>
+        <dictionary_tls>
+            <type>tls</type>
+            <impl>dictionary_native</impl>
+            <host>127.0.0.1</host>
+            <port>9440</port>
+            <description>native protocol over TLS, loopback, for the dictionary</description>
+        </dictionary_tls>
+    </protocols>' ]]
+}
+
+clickhouse_client_verifies_the_chain() {
+    [[ "$(grep -c 'openSSL>' "$CH_CONFIG_FILE")" -eq 2 && "$(grep -c 'client>' "$CH_CONFIG_FILE")" -eq 2 \
+        && "$(clickhouse_config_section openSSL | sed -n '/^        <client>$/,/^        <\/client>$/p')" == '        <client>
+            <caConfig>/run/secrets/pg_ca</caConfig>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <verificationMode>strict</verificationMode>
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <invalidCertificateHandler>
+                <name>RejectCertificateHandler</name>
+            </invalidCertificateHandler>
+        </client>' ]]
+}
+
+clickhouse_allow_list_is_loopback() {
+    [[ "$(grep -c 'remote_url_allow_hosts>' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section remote_url_allow_hosts)" == '    <remote_url_allow_hosts>
+        <host>127.0.0.1:9440</host>
+    </remote_url_allow_hosts>' ]]
+}
+
+clickhouse_config_is_golden() {
+    cmp -s "$CH_CONFIG_FILE" "$TESTS_DIR/expected/clickhouse-config.xml"
+}
+
+rendered_profiles_are_pinned() {
+    [[ "$(sed -n '/^    <users>$/,/^    <\/users>$/{s/^        <\([a-z_]*\)>$/\1/p;s/^ *<profile>\(.*\)<\/profile>$/\1/p}' <<<"$rendered_users" | tr '\n' ' ')" \
+        == 'schema readwrite ingest readwrite reader reader metrics readwrite events reader synthetic readwrite statuspage reader slametrics reader metricsread reader intelload readwrite intelread reader ostyr_dict dictionary ' ]]
+}
+
+render_clickhouse_users() {
+    local work user
+    rendered_users="" rendered_passwords="" rendered_hashes="" rendered_rerun=""
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/clickhouse-users.XXXXXX")"
+    mkdir "$work/secrets"
+    chmod 0700 "$work/secrets"
+    cp "$CH_INIT_FILE" "$work/init.sh"
+    if bash "$work/init.sh" users.example >"$work/init.log" 2>&1; then
+        rendered_users="$(sed 's|<password_sha256_hex>[0-9a-f]\{64\}</password_sha256_hex>|<password_sha256_hex>HASH</password_sha256_hex>|' "$work/secrets/clickhouse_users")"
+        rendered_passwords="$(cd "$work/secrets" && stat -c '%n %u:%g:%a:%s' clickhouse_intelload_password clickhouse_intelread_password)"
+        rendered_hashes="$(for user in intelload intelread; do
+            [[ "$(sed -n "/^        <$user>\$/,/^        <\/$user>\$/s|^ *<password_sha256_hex>\([0-9a-f]\{64\}\)</password_sha256_hex>\$|\1|p" "$work/secrets/clickhouse_users")" == "$(sha256sum "$work/secrets/clickhouse_${user}_password" | cut -d' ' -f1)" ]] && printf 'own '
+        done
+        sha256sum "$work"/secrets/clickhouse_*_password | cut -d' ' -f1 | sort -u | wc -l)"
+        rendered_rerun="$(clickhouse_users_rerun "$work")"
+    fi
+    rm -rf "$work"
+}
+
+secret_digests() {
+    find "$1" -type f -print0 | sort -z | xargs -0 sha256sum
+}
+
+clickhouse_users_rerun() {
+    local work="$1" before edited
+    before="$(secret_digests "$work/secrets")"
+    bash "$work/init.sh" users.example >"$work/same.log" 2>&1 || printf 'refused '
+    [[ "$(secret_digests "$work/secrets")" == "$before" ]] && printf 'unchanged '
+    sed -i '/^        <intelload>$/,/^        <\/intelload>$/d' "$work/secrets/clickhouse_users"
+    edited="$(sha256sum "$work/secrets/clickhouse_users")"
+    bash "$work/init.sh" users.example >"$work/old.log" 2>&1 || grep -o 'clickhouse_users is not the file init.sh renders from the eleven password files' "$work/old.log"
+    [[ "$(sha256sum "$work/secrets/clickhouse_users")" == "$edited" ]] && printf 'kept'
+    true
+}
+
+rendered_user_is() {
+    [[ "$(sed -n "/^        <$1>\$/,/^        <\/$1>\$/p" <<<"$rendered_users")" == "$2" ]]
+}
+
+rendered_users_are_the_twelve() {
+    [[ "$(sed -n 's/^        <\([a-z_]*\)>$/\1/p' <<<"$rendered_users" | tr '\n' ' ')" == 'readwrite reader dictionary schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread ostyr_dict ' \
+        && "$(sed -n '/<profiles>/,/<\/profiles>/p' <<<"$rendered_users" | tr -d ' \n')" == '<profiles><readwrite><readonly>0</readonly></readwrite><reader><readonly>2</readonly></reader><dictionary><readonly>1</readonly></dictionary></profiles>' ]]
+}
+
+rendered_intelload_is_exact() {
+    rendered_user_is intelload '        <intelload>
+            <password_sha256_hex>HASH</password_sha256_hex>
+            <networks><ip>172.29.63.0/24</ip></networks>
+            <profile>readwrite</profile>
+            <grants>
+                <query>GRANT CREATE DATABASE ON ostyr.*</query>
+                <query>GRANT SELECT, CREATE TABLE, ALTER ADD COLUMN ON ostyr.iocs</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE, DROP TABLE ON ostyr.iocs_v2_staging_*</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE ON ostyr.iocs_v2</query>
+                <query>GRANT CREATE DICTIONARY, DROP DICTIONARY ON ostyr.ioc_trie</query>
+            </grants>
+        </intelload>'
+}
+
+rendered_intelread_is_exact() {
+    rendered_user_is intelread "        <intelread>
+            <password_sha256_hex>HASH</password_sha256_hex>
+            <networks><ip>172.29.63.0/24</ip></networks>
+            <profile>reader</profile>
+            <grants>
+                <query>GRANT SELECT ON ostyr.events</query>
+                <query>GRANT SELECT ON ostyr.iocs_v2</query>
+                <query>GRANT dictGet ON ostyr.ioc_trie</query>
+            </grants>
+            <databases>
+                <ostyr>
+                    <events>
+                        <filter>tenant = 'default'</filter>
+                    </events>
+                </ostyr>
+            </databases>
+        </intelread>"
+}
+
+rendered_ostyr_dict_is_exact() {
+    [[ "$(grep -c 'no_password' <<<"$rendered_users")" -eq 1 ]] && rendered_user_is ostyr_dict '        <ostyr_dict>
+            <no_password/>
+            <networks><ip>127.0.0.1</ip><ip>::1</ip></networks>
+            <profile>dictionary</profile>
+            <grants>
+                <query>GRANT SELECT ON ostyr.iocs_v2</query>
+            </grants>
+        </ostyr_dict>'
+}
+
+rendered_intel_passwords_are_private() {
+    [[ "$rendered_passwords" == $'clickhouse_intelload_password 61170:61170:400:44\nclickhouse_intelread_password 61170:61170:400:44' && "$rendered_hashes" == 'own own 11' ]]
+}
+
+rendered_users_rerun_is_checked() {
+    [[ "$rendered_rerun" == $'unchanged clickhouse_users is not the file init.sh renders from the eleven password files\nkept' ]]
 }
 
 clickhouse_is_bounded() {
@@ -2781,18 +2928,19 @@ clickhouse_is_bounded() {
 clickhouse_users_are_least_privilege() {
     local users
     users="$(sed -n '/^<clickhouse>$/,/^<\/clickhouse>$/p' "$CH_INIT_FILE")"
-    ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e 'no_password' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
-        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 9 ]] \
-        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 9 ]] \
+    ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
+        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 11 ]] \
+        && [[ "$(grep -c 'no_password' <<<"$users")" -eq 1 && "$(grep -c '<networks>' <<<"$users")" -eq 12 ]] \
+        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 11 ]] \
         && grep -qF 'readonly CLICKHOUSE_SUBNET=172.29.63.0/24' "$CH_INIT_FILE" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 17 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 26 ]] \
         && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
-        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 10 ]] \
+        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 11 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \
         && grep -qF 'GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, SELECT, INSERT ON $CLICKHOUSE_DATABASE.*' <<<"$users"
 }
@@ -2840,7 +2988,7 @@ database: ostyr' ]]
 metricsread_secret_is_private() {
     grep -qF "    clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' \"\$SERVICE_UID\" \"\$SERVICE_UID\" ;;" "$CH_INIT_FILE" \
         && grep -qF "    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;" "$CH_INIT_FILE" \
-        && grep -qF 'statuspage slametrics metricsread)' "$CH_INIT_FILE" \
+        && grep -qF 'statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
         && [[ "$(grep -c 'clickhouse_metricsread_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -2860,7 +3008,7 @@ platform_holds_only_the_events_password() {
 
 clickhouse_init_refuses_other_users() {
     grep -qF 'if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then' "$CH_INIT_FILE" \
-        && grep -qF 'is not the file init.sh renders from the nine password files' "$CH_INIT_FILE"
+        && grep -qF 'is not the file init.sh renders from the eleven password files' "$CH_INIT_FILE"
 }
 
 nats_has() {
@@ -3435,7 +3583,7 @@ init_makes_the_status_secrets() {
         && grep -qF 'statuspage_pg_password | clickhouse_statuspage_password) printf '"'"'%s:%s'"'"' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file synthetic_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file statuspage_pg_password pg_service_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE"
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE"
 }
 
 clickhouse_status_users_are_least_privilege() {
@@ -3536,7 +3684,7 @@ init_makes_the_sla_secrets() {
         && grep -qF 'sla_pg_password | sla_clickhouse_password) printf '"'"'%s:%s'"'"' "$SLA_UID" "$SLA_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file sla_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file sla_clickhouse_password clickhouse_slametrics_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE" \
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
         && grep -qF 'crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
 }
 
@@ -3913,7 +4061,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4049,13 +4197,25 @@ else
 fi
 expect "make_nats_conf and make_clickhouse_users render from the text check_base64_text checked, never a second read" init_renders_from_checked_text
 expect "mark-nats-passwords.sh refuses a password that is not the generated format" mark_refuses_planted_password
-expect "the clickhouse service is hardened, pinned by digest, publishes no port and holds only its three secrets" clickhouse_is_hardened
+expect "the clickhouse service is hardened, pinned by digest, publishes no port and holds only its four secrets" clickhouse_is_hardened
 expect "the chschema service is hardened, runs as 65530 and holds only the CA and its password" chschema_is_hardened
 expect "both ClickHouse services use one pinned image" clickhouse_one_image
-expect "ClickHouse serves HTTPS 8443 only, with its own certificate and users file" clickhouse_serves_https_only
+expect "ClickHouse serves HTTPS 8443 and one loopback TLS port only, with its own certificate and users file" clickhouse_serves_https_only
+expect "ClickHouse listens for the dictionary on 127.0.0.1 port 9440 with TLS and nowhere else" clickhouse_dictionary_listener_is_loopback
+expect "the ClickHouse client checks the certificate chain against the compose CA only" clickhouse_client_verifies_the_chain
+expect "the ClickHouse remote_url_allow_hosts list names its own loopback TLS port only" clickhouse_allow_list_is_loopback
+expect "the ClickHouse settings file is byte for byte tests/expected/clickhouse-config.xml" clickhouse_config_is_golden
+render_clickhouse_users
+expect "every rendered ClickHouse user has its pinned profile" rendered_profiles_are_pinned
+expect "the rendered users file holds the twelve named users and three profiles only" rendered_users_are_the_twelve
+expect "the rendered intelload user is exactly the feed loader: its indicator tables and dictionary, nothing on events" rendered_intelload_is_exact
+expect "the rendered intelread user is exactly the match reader: events of the module tenant, the indicators, the dictionary" rendered_intelread_is_exact
+expect "the rendered ostyr_dict user has no password, two loopback addresses, readonly 1 and the indicator table only" rendered_ostyr_dict_is_exact
+expect "the two intel passwords are made for uid 61170 with mode 0400, each its own and the one its user is checked against" rendered_intel_passwords_are_private
+expect "a second init.sh run changes no secret and a users file without the intel users is refused and kept" rendered_users_rerun_is_checked
 expect "ClickHouse bounds its memory and keeps free disk space" clickhouse_is_bounded
 expect "compose never lowers max_partitions_per_insert_block, which siem-ingest PARTITION_CHUNK relies on" absent grep -n max_partitions_per_insert_block "$CH_CONFIG_FILE" "$CH_INIT_FILE" "$CH_SCHEMA_FILE" "$COMPOSE_FILE"
-expect "ClickHouse has no default user, nine hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
+expect "ClickHouse has no default user, eleven hashed users on the compose subnet, one loopback user without a password and a readonly=2 reader" clickhouse_users_are_least_privilege
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema
 expect "ClickHouse answers only POST / and GET /ping, no web page" clickhouse_serves_no_web_page

@@ -740,6 +740,21 @@ expect "another name fails the certificate check" test "$(clickhouse_value wrong
 expect "plain HTTP 8123 is refused inside the network (curl exit 7)" test "$(clickhouse_value plain_http_8123)" = 7
 expect "the native, TLS native, MySQL and PostgreSQL ports are refused (curl exit 7)" test "$(clickhouse_value native_9000)$(clickhouse_value native_tls_9440)$(clickhouse_value mysql_9004)$(clickhouse_value postgres_9005)" = 7777
 expect "plain HTTP on the TLS port gets no answer (curl exit not 0)" test "$(clickhouse_value plain_on_tls_port)" != 0
+intel_clickhouse_proofs="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/intel-clickhouse-proof.sh")"
+printf '%s\n' "$intel_clickhouse_proofs"
+intel_clickhouse_values() {
+    local name
+    for name in "$@"; do
+        printf '%s\n' "$intel_clickhouse_proofs" | sed -n "s/^$name //p"
+    done | xargs
+}
+expect "ClickHouse listens on port 9440 on 127.0.0.1 only" test "$(intel_clickhouse_values dictionary_listeners)" = "0100007F:24E0"
+expect "intelread sees no event of another tenant, writes nothing, cannot lift readonly and reads no metric" test "$(intel_clickhouse_values intelread_events intelread_insert_code intelread_lift_readonly_code intelread_metrics_code)" = "0 497 164 497"
+expect "intelload signs in and can neither read, write nor drop events, nor make another table" \
+    test "$(intel_clickhouse_values intelload_login intelload_events_select_code intelload_events_insert_code intelload_events_drop_code intelload_other_table_code)" = "intelload 497 497 497 497"
+expect "ostyr_dict is refused from another container whatever way it is named (516)" test "$(intel_clickhouse_values dict_outside_code dict_outside_header_code dict_outside_parameter_code)" = "516 516 516"
+expect "ostyr_dict is refused from another container that claims the loopback address, with and without a password (516)" test "$(intel_clickhouse_values dict_forwarded_code dict_forwarded_password_code)" = "516 516"
+expect "inside the ClickHouse container ostyr_dict signs in, reads no event and cannot lift readonly" test "$(intel_clickhouse_values dict_inside dict_inside_events_code dict_inside_lift_readonly_code)" = "ostyr_dict 497 164"
 remote "sudo ss -ltnp"
 zitadel_proofs="$(remote "cd compose && sudo bash tests/zitadel-proof.sh $vm_address")"
 printf '%s\n' "$zitadel_proofs"
