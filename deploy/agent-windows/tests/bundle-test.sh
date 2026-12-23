@@ -17,6 +17,14 @@ readonly REAL_STAGE="${2:?usage: bundle-test.sh <lab id> <built stage> <digest f
 REAL_DIGEST="$(cat "${3:?usage: bundle-test.sh <lab id> <built stage> <digest file>}")"
 readonly REAL_DIGEST
 readonly LAB_DIR="$REPO_DIR/lab/state/$LAB_ID"
+readonly COMPOSE_DIR="$REPO_DIR/deploy/compose"
+readonly UNREACHABLE_RELAY=10.20.30.40
+readonly RUN_LOG_ATTEMPTS=90
+readonly UNKNOWN_ARGUMENT='an argument this script does not know was given, nothing was changed'
+readonly CONNECTION_FAILURE='cannot connect: transport error'
+readonly KEYS_FAILURE='command-keys.yaml'
+mapfile -t BUNDLE_FILES < <(sed -n 's/^readonly BUNDLE_FILES=(\(.*\))$/\1/p' "$COMPOSE_DIR/issue-agent.sh" | tr ' ' '\n')
+readonly BUNDLE_FILES
 readonly REMOTE_ROOT='C:\ostyr-install'
 readonly REMOTE_TEST="$REMOTE_ROOT\\bt$$"
 readonly REMOTE_UNSAFE='C:\Windows\Temp\ostyr-bt'"$$"
@@ -65,7 +73,49 @@ sums_digest() {
 }
 
 bundle_digest() {
-    (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+    local name
+    local -a present=()
+    for name in "${BUNDLE_FILES[@]}"; do
+        if [ -e "$1/$name" ]; then present+=("$name"); fi
+    done
+    (cd "$1" && sha256sum "${present[@]}") | sha256sum | cut -d' ' -f1
+}
+
+issue_real_bundle() {
+    mkdir -p "$HARNESS/compose/secrets" "$HARNESS/tree/bundles"
+    chmod 0700 "$HARNESS/compose/secrets"
+    cp "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$HARNESS/compose/"
+    "$HARNESS/compose/init.sh" issue.example >"$HARNESS/init.log" 2>&1 || { tail -n 5 "$HARNESS/init.log" >&2; exit 1; }
+    "$HARNESS/compose/issue-agent.sh" acme win-1 "$HARNESS/tree/bundles/issued" "$UNREACHABLE_RELAY" >"$HARNESS/issue.log"
+    ISSUED_DIGEST="$(sed -n 's/^manifest_digest: //p' "$HARNESS/issue.log")"
+    readonly ISSUED_DIGEST
+}
+
+make_keys_bundle() {
+    local name="$1"
+    shift
+    make_bundle "$name"
+    "$@" <"$HARNESS/tree/bundles/issued/command-keys.yaml" >"$HARNESS/tree/bundles/$name/command-keys.yaml"
+}
+
+fourth_key() {
+    cat
+    printf '  - id: shell-1\n    class: sensitive\n    public_key: %s\n    not_before: 1\n    not_after: 2\n    actions: [update]\n' "$ZERO_DIGEST"
+}
+
+with_bom() {
+    printf '\357\273\277'
+    cat
+}
+
+padded_to_1025() {
+    local text
+    text="$(cat)"
+    printf '%s\n%*s' "$text" $((1025 - ${#text} - 1)) ''
+}
+
+duplicate_public_key() {
+    awk '/public_key/ && !seen { seen = $0 } /public_key/ { print seen; next } { print }'
 }
 
 make_stage() {
@@ -120,6 +170,39 @@ make_enrol_bundle non_ascii 'server: 10.20.30.40:7443\nserver_name: gateway\nten
 make_enrol_bundle tab 'server: 10.20.30.40:7443\nserver_name: gateway\ntenant: acme\tx\nagent_id: host1\n'
 make_enrol_bundle swapped 'server_name: gateway\nserver: 10.20.30.40:7443\ntenant: acme\nagent_id: host1\n'
 make_enrol_bundle oversize "server: 10.20.30.40:7443\\nserver_name: gateway\\ntenant: acme\\nagent_id: host1\\n$(head -c 1100 /dev/zero | tr '\0' '#')\\n"
+issue_real_bundle
+make_keys_bundle keys_routine_only head -n 7
+make_keys_bundle keys_fourth fourth_key
+make_keys_bundle keys_header sed '1s/^keys:$/keyz:/'
+make_keys_bundle keys_routine_scope sed 's/\[ping, collect_status\]/[update]/'
+make_keys_bundle keys_routine_wider sed 's/\[ping, collect_status\]/[ping, collect_status, update]/'
+make_keys_bundle keys_policy_scope sed 's/\[change_policy\]/[update]/'
+make_keys_bundle keys_class sed '9s/sensitive/routine/'
+make_keys_bundle keys_bom with_bom
+make_keys_bundle keys_crlf sed 's/$/\r/'
+make_keys_bundle keys_utf16 iconv -f UTF-8 -t UTF-16LE
+make_keys_bundle keys_nul sed '1s/$/\x00/'
+make_keys_bundle keys_comment sed '1s/$/ #/'
+make_keys_bundle keys_no_final_lf head -c -1
+make_keys_bundle keys_extra_lf sed '$a\\'
+printf '\n' >>"$HARNESS/tree/bundles/keys_extra_lf/command-keys.yaml"
+make_keys_bundle keys_uppercase sed '4s/: .*/: '"$(printf 'A%.0s' {1..64})"'/'
+make_keys_bundle keys_short_hex sed '4s/.$//'
+make_keys_bundle keys_swapped sed 's/update-1/x/; s/policy-1/update-1/; s/- id: x/- id: policy-1/'
+make_keys_bundle keys_duplicate duplicate_public_key
+make_keys_bundle keys_equal_times sed '11s/: .*/: 1800000000/; 12s/: .*/: 1800000000/'
+make_keys_bundle keys_shorter_after sed '11s/: .*/: 10/; 12s/: .*/: 9/'
+make_keys_bundle keys_long_time sed '12s/: .*/: 10000000000000000000/'
+make_keys_bundle keys_zero_time sed '11s/: .*/: 01/'
+make_keys_bundle keys_oversize padded_to_1025
+make_keys_bundle keys_empty head -c 0
+make_keys_bundle keys_case cat
+mv "$HARNESS/tree/bundles/keys_case/command-keys.yaml" "$HARNESS/tree/bundles/keys_case/Command-Keys.yaml"
+make_keys_bundle keys_link cat
+cp -r "$HARNESS/tree/bundles/issued" "$HARNESS/tree/bundles/keys_removed"
+rm "$HARNESS/tree/bundles/keys_removed/command-keys.yaml"
+cp -r "$HARNESS/tree/bundles/issued" "$HARNESS/tree/bundles/weak_key"
+sed -i "10s/: .*/: $ZERO_DIGEST/" "$HARNESS/tree/bundles/weak_key/command-keys.yaml"
 cp -r "$REAL_STAGE" "$HARNESS/tree/stages/real"
 cp "$FILE_INSTALL" "$HARNESS/tree/install.ps1"
 
@@ -585,6 +668,90 @@ script_behind_junction_refused() {
     grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'is a reparse point' "$HARNESS/last.out"
 }
 
+install_with() {
+    local bundle="$1" digest="$2" script="${3:-install.ps1}"
+    run_ps "$REMOTE_TEST\\$script" "$(arguments real "$bundle" "$REAL_DIGEST" "$digest")"
+}
+
+remote_keys_digest() {
+    vm_ps '(Get-FileHash "C:\ProgramData\Ostyr\state\command-keys.yaml").Hash.ToLower()'
+}
+
+run_failure() {
+    vm_ps '$line = ""; for ($i = 0; $i -lt '"$RUN_LOG_ATTEMPTS"' -and $line -eq ""; $i++) { Start-Sleep 1; $f = [System.IO.FileStream]::new("C:\ProgramData\Ostyr\state\agent.log", "Open", "Read", "ReadWrite, Delete"); $r = [System.IO.StreamReader]::new($f); $line = [string](@($r.ReadToEnd() -split "`n" | Where-Object { $_ -like "*agent run failed*" })[0]); $r.Dispose() }; [string](Get-Service OstyrAgent).Status; $line'
+}
+
+issued_bundle_installs() {
+    local copy
+    cleared || return 1
+    install_with issued "$ISSUED_DIGEST"
+    grep -Fq 'exit=0' "$HARNESS/last.out" || return 1
+    copy="$(sha256sum <"$HARNESS/tree/bundles/issued/command-keys.yaml" | cut -d' ' -f1)"
+    [ "$(remote_keys_digest)" = "$copy" ] || return 1
+    [ "$(vm_ps '[System.IO.File]::GetAccessControl("C:\ProgramData\Ostyr\state\command-keys.yaml").GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]"Owner,Access")')" = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)' ] || return 1
+    run_failure >"$HARNESS/last.out"
+    sed 's/^/     issued keys: /' "$HARNESS/last.out"
+    grep -Fxq Running "$HARNESS/last.out" && grep -Fq 'agent run failed' "$HARNESS/last.out" && grep -Fq "$CONNECTION_FAILURE" "$HARNESS/last.out" &&
+        ! grep -Fq "$KEYS_FAILURE" "$HARNESS/last.out"
+}
+
+recovery_actions_are_registered() {
+    cleared || return 1
+    install_real
+    vm_ps 'sc.exe qfailure OstyrAgent; sc.exe qfailureflag OstyrAgent' >"$HARNESS/last.out"
+    sed 's/^/     /' "$HARNESS/last.out"
+    [ "$(grep -cF 'RESTART -- Delay = 60000 milliseconds.' "$HARNESS/last.out")" -eq 3 ] && [ "$(grep -c 'Delay = ' "$HARNESS/last.out")" -eq 3 ] &&
+        grep -Eq 'RESET_PERIOD \(in seconds\) *: 86400$' "$HARNESS/last.out" && grep -Eq 'FAILURE_ACTIONS_ON_NONCRASH_FAILURES: *TRUE' "$HARNESS/last.out"
+}
+
+weak_key_is_named_by_the_agent() {
+    cleared || return 1
+    install_with weak_key "$(bundle_digest "$HARNESS/tree/bundles/weak_key")"
+    grep -Fq 'exit=0' "$HARNESS/last.out" || return 1
+    run_failure >"$HARNESS/last.out"
+    sed 's/^/     weak key: /' "$HARNESS/last.out"
+    grep -Fxq Running "$HARNESS/last.out" && grep -Fq "$KEYS_FAILURE" "$HARNESS/last.out" && ! grep -Fq "$CONNECTION_FAILURE" "$HARNESS/last.out" && cleared
+}
+
+four_files_install_no_key() {
+    cleared || return 1
+    install_with good "$GOOD_BUNDLE_DIGEST"
+    grep -Fq 'exit=0' "$HARNESS/last.out" && [ "$(remote_keys_digest)" = "$(printf 'keys: []\n' | sha256sum | cut -d' ' -f1)" ] && cleared
+}
+
+swapped_keys_are_not_installed() {
+    cleared || return 1
+    vm_ps 'Copy-Item -Recurse "$t\bundles\issued" "$t\bundles\swap"; (Get-Content "$t\install.ps1") | ForEach-Object { if ($_ -ceq "    Build-Rendered") { "    [System.IO.File]::WriteAllText(`"$t\bundles\swap\command-keys.yaml`", `"planted`")" }; $_ } | Set-Content "$t\install-swap.ps1"' >/dev/null
+    install_with swap "$ISSUED_DIGEST" install-swap.ps1
+    grep -Fq 'exit=0' "$HARNESS/last.out" && [ "$(vm_ps '[System.IO.File]::ReadAllText("$t\bundles\swap\command-keys.yaml")')" = planted ] &&
+        [ "$(remote_keys_digest)" = "$(sha256sum <"$HARNESS/tree/bundles/issued/command-keys.yaml" | cut -d' ' -f1)" ] && cleared
+}
+
+linked_keys_refused() {
+    vm "Remove-Item '$REMOTE_TEST\\bundles\\keys_link\\command-keys.yaml'; \
+cmd.exe /c mklink '$REMOTE_TEST\\bundles\\keys_link\\command-keys.yaml' '$REMOTE_TEST\\bundles\\issued\\command-keys.yaml' | Out-Null" >/dev/null
+    enrol_case keys_link 'an input file is a reparse point'
+}
+
+unknown_argument_refused() {
+    refuses "$UNKNOWN_ARGUMENT" "$(arguments good good "$GOOD_STAGE_DIGEST" "$GOOD_BUNDLE_DIGEST") $1"
+}
+
+uninstall_refuses() {
+    local fragment="$1"
+    shift
+    run_ps "$REMOTE_TEST\\install.ps1" "$@"
+    grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq -- "$fragment" "$HARNESS/last.out" && [ "$(state_line)" = True,True,True,False ]
+}
+
+uninstall_refuses_other_arguments() {
+    cleared || return 1
+    install_real
+    uninstall_refuses "$UNKNOWN_ARGUMENT" -Uninstall -ReleaseKeys 'C:\none.yaml' && uninstall_refuses "$UNKNOWN_ARGUMENT" -Uninstall --release-keys x &&
+        uninstall_refuses '-Uninstall takes no other argument' -Uninstall stray &&
+        uninstall_refuses '-Uninstall takes no other argument' "$(real_arguments)" -Unins && cleared
+}
+
 script_file_link_refused() {
     cleared || return 1
     vm_ps 'cmd.exe /c mklink "$t\linked.ps1" "$t\install.ps1" | Out-Null' >/dev/null
@@ -592,6 +759,46 @@ script_file_link_refused() {
     grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'the script file is a reparse point' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ]
 }
 
+expect "a routine-only keys file is refused by name" enrol_case keys_routine_only 'holds the routine key only: rerun init.sh on the compose host and reissue the bundle'
+expect "a keys file whose first line is not keys: is refused" enrol_case keys_header 'command-keys.yaml line 1 is not keys:'
+expect "a keys file with a fourth key is refused" enrol_case keys_fourth 'command-keys.yaml is not exactly 19 LF-terminated lines'
+expect "a keys file giving the routine key update is refused" enrol_case keys_routine_scope 'command-keys.yaml line 7 is not the scope [ping, collect_status]'
+expect "a keys file widening the routine key is refused" enrol_case keys_routine_wider 'command-keys.yaml line 7 is not the scope [ping, collect_status]'
+expect "a keys file giving the policy key update is refused" enrol_case keys_policy_scope 'command-keys.yaml line 19 is not the scope [change_policy]'
+expect "a keys file with the update key of the routine class is refused" enrol_case keys_class 'command-keys.yaml line 9 is not the class sensitive'
+expect "a keys file with a byte order mark is refused" enrol_case keys_bom 'command-keys.yaml holds a byte outside the allowed set'
+expect "a keys file with CRLF is refused" enrol_case keys_crlf 'command-keys.yaml holds a byte outside the allowed set'
+expect "a keys file in UTF-16 (over the cap) is refused" enrol_case keys_utf16 'an input file is larger than its cap'
+expect "a keys file with a NUL is refused" enrol_case keys_nul 'command-keys.yaml holds a byte outside the allowed set'
+expect "a keys file with a comment is refused" enrol_case keys_comment 'command-keys.yaml holds a byte outside the allowed set'
+expect "a keys file without a final LF is refused" enrol_case keys_no_final_lf 'command-keys.yaml is not exactly 19 LF-terminated lines'
+expect "a keys file with one more LF is refused" enrol_case keys_extra_lf 'command-keys.yaml is not exactly 19 LF-terminated lines'
+expect "a keys file with uppercase hex is refused" enrol_case keys_uppercase 'command-keys.yaml holds a byte outside the allowed set'
+expect "a keys file with 63 hex digits is refused" enrol_case keys_short_hex 'command-keys.yaml line 4 is not a 64 hex digit public_key'
+expect "a keys file with two keys swapped is refused" enrol_case keys_swapped 'command-keys.yaml line 8 is not the id update-1'
+expect "a keys file naming one public key twice is refused" enrol_case keys_duplicate 'command-keys.yaml names one public key twice'
+expect "a keys file with not_before equal to not_after is refused" enrol_case keys_equal_times 'command-keys.yaml not_before is not before not_after for update-1'
+expect "a keys file with a shorter not_after is refused" enrol_case keys_shorter_after 'command-keys.yaml not_before is not before not_after for update-1'
+expect "a keys file with a 20-digit time is refused" enrol_case keys_long_time 'command-keys.yaml line 12 is not a not_after'
+expect "a keys file with a leading zero in a time is refused" enrol_case keys_zero_time 'command-keys.yaml line 11 is not a not_before'
+expect "an empty keys file is refused" enrol_case keys_empty 'command-keys.yaml is not exactly 19 LF-terminated lines'
+expect "a keys file named in another case is refused" enrol_case keys_case 'the enrolment directory does not hold exactly its expected files'
+expect "a keys file of 1025 bytes is refused" enrol_case keys_oversize 'an input file is larger than its cap'
+expect "a keys file that is a symbolic link is refused" linked_keys_refused
+expect "a five-file bundle whose keys file was removed is refused" refuses 'the enrolment bundle does not match the -BundleDigest given' \
+    "$(arguments good keys_removed "$GOOD_STAGE_DIGEST" "$ISSUED_DIGEST")"
+expect "a keys file added to a four-file bundle is refused" refuses 'the enrolment bundle does not match the -BundleDigest given' \
+    "$(arguments good issued "$GOOD_STAGE_DIGEST" "$(bundle_digest "$HARNESS/tree/bundles/keys_removed")")"
+expect "an unknown -ReleaseKeysFile is refused" unknown_argument_refused '-ReleaseKeysFile x'
+expect "an unknown -ReleaseKeys is refused" unknown_argument_refused '-ReleaseKeys C:\none.yaml'
+expect "the Linux spelling --release-keys is refused" unknown_argument_refused '--release-keys x'
+expect "a stray value is refused" unknown_argument_refused stray
+expect "-Uninstall with an unknown name, a stray value or as an abbreviation beside the install arguments is refused, nothing removed" uninstall_refuses_other_arguments
+expect "the bundle of issue-agent.sh installs, its keys file is placed byte for byte and the agent fails on the connection, not on the keys" issued_bundle_installs
+expect "the service restarts three times 60 s apart with a reset period of a day, non-crash failures included" recovery_actions_are_registered
+expect "a weak public key passes the installer, the service runs and agent.log names the keys file" weak_key_is_named_by_the_agent
+expect "a four-file bundle installs keys: []" four_files_install_no_key
+expect "a keys file swapped after the digest check is not the one installed" swapped_keys_are_not_installed
 expect "the real agent installs, a rerun is refused and changes nothing, -Uninstall leaves nothing" lifecycle_ok
 expect "an install after -Uninstall works and is removed again" reinstall_after_uninstall
 expect "-Uninstall on a clean machine succeeds" uninstall_clean_machine
