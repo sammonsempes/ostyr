@@ -124,6 +124,7 @@ unit="${*: -1}"
 case "$1" in
     show)
         case "$unit:$3" in
+            ostyr-agent-linux.service:ActiveState) if [ -e "$root/active-$unit" ]; then printf 'MainPID=111\nNRestarts=0\nActiveState=active\n'; else printf 'MainPID=0\nNRestarts=0\nActiveState=inactive\n'; fi ;;
             ostyr-rd-endpoint.service:LoadState) if [ -e "$root/etc/systemd/system/ostyr-rd-endpoint.service" ]; then echo loaded; else echo not-found; fi ;;
             ostyr-rd-endpoint.service:FragmentPath) echo /etc/systemd/system/ostyr-rd-endpoint.service ;;
             *:NeedDaemonReload) echo no ;;

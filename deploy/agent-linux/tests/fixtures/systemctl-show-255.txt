@@ -1,0 +1,32 @@
+[stable]
+MainPID=3120 NRestarts=0 ActiveState=active
+MainPID=3120 NRestarts=0 ActiveState=active
+[crash-after-2s]
+MainPID=3178 NRestarts=0 ActiveState=active
+MainPID=0 NRestarts=0 ActiveState=activating
+MainPID=3190 NRestarts=1 ActiveState=active
+MainPID=3198 NRestarts=2 ActiveState=active
+MainPID=0 NRestarts=2 ActiveState=activating
+MainPID=0 NRestarts=3 ActiveState=activating
+MainPID=3217 NRestarts=4 ActiveState=active
+MainPID=3224 NRestarts=5 ActiveState=active
+MainPID=0 NRestarts=5 ActiveState=activating
+MainPID=3235 NRestarts=6 ActiveState=active
+MainPID=3243 NRestarts=7 ActiveState=active
+[crash-at-once]
+MainPID=3298 NRestarts=0 ActiveState=active
+MainPID=0 NRestarts=1 ActiveState=activating
+MainPID=0 NRestarts=2 ActiveState=activating
+MainPID=0 NRestarts=4 ActiveState=activating
+MainPID=0 NRestarts=5 ActiveState=activating
+MainPID=0 NRestarts=6 ActiveState=activating
+MainPID=0 NRestarts=8 ActiveState=activating
+MainPID=0 NRestarts=9 ActiveState=activating
+MainPID=0 NRestarts=10 ActiveState=activating
+MainPID=0 NRestarts=12 ActiveState=activating
+MainPID=0 NRestarts=13 ActiveState=activating
+[old-process-dies]
+MainPID=3435 NRestarts=0 ActiveState=active
+MainPID=0 NRestarts=0 ActiveState=activating
+MainPID=3445 NRestarts=1 ActiveState=active
+MainPID=3445 NRestarts=1 ActiveState=active
