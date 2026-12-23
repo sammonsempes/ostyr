@@ -412,8 +412,9 @@ fn an_unhealthy_pause_never_touches() -> TestResult {
     old_beat(&path)?;
     let mut heartbeat = beating(&path);
     let wait = |_step: Duration| false;
-    assert!(!pause_beating(&wait, &no_retro, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
+    assert!(!pause_beating(&wait, &|| RetroHealth::Failed, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
     assert!(!touched(&path)?);
+    assert_eq!(heartbeat.retro, RetroHealth::Failed);
     Ok(())
 }
 
