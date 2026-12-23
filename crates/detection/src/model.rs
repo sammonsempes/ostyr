@@ -75,6 +75,17 @@ pub const MAX_STORED_EVENT_IDS: usize = 100;
 pub const MICROS_PER_SECOND: u64 = 1_000_000;
 
 
+pub const MICROS_PER_MILLI: u64 = 1000;
+
+
+/// An alert whose event is older than this at the commit is late; apart from the engine's `LATENESS_MS`.
+pub const LATE_ALERT_MS: i64 = 60_000;
+
+
+/// Starts a late key's digest: never the length of a text, which starts every engine key's.
+pub const LATE_KEY_DOMAIN: [u8; 8] = u64::MAX.to_be_bytes();
+
+
 pub const NANOS_PER_MILLI: i128 = 1_000_000;
 
 

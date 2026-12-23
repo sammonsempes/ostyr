@@ -4,9 +4,16 @@
 mod types;
 
 
+use serde_json::{json, Value};
+use sigma_sql::mapping::parse_mapping;
 use std::fs;
 use std::path::Path;
+use stream_correlation::engine::step;
+use stream_correlation::field::event_time_ms;
 use stream_correlation::pack_reload::load_pack;
+use stream_correlation::ruleset::{parse_ruleset, RuleSet};
+use stream_correlation::types::RuleTexts;
+use stream_correlation::window::State;
 use tempfile::{tempdir_in, TempDir};
 use types::TestResult;
 
@@ -252,5 +259,61 @@ fn the_ids_correlation_groups_by_host_and_rule() -> TestResult {
     let end = block.find("\n---").unwrap_or(block.len());
     let group = block.get(..end).ok_or("cut")?;
     assert!(group.contains("  group-by:\n    - host.name\n    - rule.name\n"));
+    Ok(())
+}
+
+
+fn parsed(rules: &str) -> Result<RuleSet, Box<dyn std::error::Error + Send + Sync>> {
+    let texts = RuleTexts::from([("detection-rules.yaml".to_owned(), rules.to_owned())]);
+    Ok(parse_ruleset(&texts, &parse_mapping(SHIPPED_MAPPING)?)?)
+}
+
+
+fn judged_late(rules: &RuleSet, rule: &str, positive: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let mut state = State::default();
+    let far = json!({"@timestamp": "9999-12-31T23:59:59Z", "host": {"name": "other"}});
+    let quiet = step(&mut state, rules, "far", &far).is_empty();
+    let event: Value = serde_json::from_str(positive)?;
+    let time = event_time_ms(&event)?;
+    let alerts = step(&mut state, rules, "late", &event);
+    let own_time = alerts.iter().any(|alert| alert.rule_id == rule && alert.last_ms == time);
+    Ok(quiet && own_time && state.counters.late == 0)
+}
+
+
+fn rules_blind_to_a_late_event(rules: &RuleSet) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let all = cases();
+    rules.correlations.iter().try_fold(Vec::new(), |mut blind, rule| {
+        let verdicts = all
+            .iter()
+            .filter(|case| case.rule == rule.id)
+            .map(|case| judged_late(rules, &rule.id, &case.positive))
+            .collect::<Result<Vec<bool>, _>>()?;
+        if verdicts.is_empty() || verdicts.contains(&false) {
+            blind.push(rule.id.clone());
+        }
+        Ok(blind)
+    })
+}
+
+
+#[test]
+fn every_shipped_rule_judges_a_late_event() -> TestResult {
+    let rules = parsed(SHIPPED_RULES)?;
+    assert_eq!(rules.correlations.len(), CORRELATION_COUNT);
+    assert_eq!(rules_blind_to_a_late_event(&rules)?, Vec::<String>::new());
+    Ok(())
+}
+
+
+#[test]
+fn a_shipped_rule_over_several_events_or_without_a_case_is_named() -> TestResult {
+    let start = SHIPPED_RULES.find("id: account-change-seen").ok_or("account rule missing")?;
+    let (before, block) = SHIPPED_RULES.split_at(start);
+    let several = format!("{before}{}", block.replacen("gte: 1", "gte: 2", 1));
+    assert_ne!(several, SHIPPED_RULES);
+    assert_eq!(rules_blind_to_a_late_event(&parsed(&several)?)?, ["account-change-seen"]);
+    let renamed = SHIPPED_RULES.replace("id: whoami-run-seen", "id: whoami-new-seen");
+    assert_eq!(rules_blind_to_a_late_event(&parsed(&renamed)?)?, ["whoami-new-seen"]);
     Ok(())
 }

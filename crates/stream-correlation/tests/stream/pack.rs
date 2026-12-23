@@ -85,6 +85,16 @@ fn a_rule_absent_from_expect_must_raise_nothing() -> TestResult {
 
 
 #[test]
+fn a_late_event_that_one_hit_rules_judged_alone_does_not_refuse_the_case() -> TestResult {
+    let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
+    let dir = pack_with(&replaced_manifest("count: 1", "count: 2"), &[("brute.jsonl", &late)])?;
+    put(dir.path(), "rules.yml", &[LOGIN, BRUTE_FORCE].join("\n---\n").replace("gte: 3", "gte: 1"))?;
+    assert_eq!(build_pack(dir.path())?.cases.first().map(|case| case.alerts), Some(TWO_LINES as u64));
+    Ok(())
+}
+
+
+#[test]
 fn a_late_event_and_a_missing_timestamp_refuse_the_case_with_its_line() -> TestResult {
     let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
     let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &late)])?;
