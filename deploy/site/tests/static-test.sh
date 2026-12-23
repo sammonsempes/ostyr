@@ -15,6 +15,7 @@ readonly COLLECTOR_UNIT=etc/systemd/system/ostyr-site-collector@.service
 readonly HEALTH_UNIT=etc/systemd/system/ostyr-site-collector-health@.service
 readonly HEALTH_TIMER=etc/systemd/system/ostyr-site-collector-health@.timer
 readonly KEA_UNIT=etc/systemd/system/ostyr-site-kea.service
+readonly CANARY_UNIT=etc/systemd/system/ostyr-site-canary.service
 readonly OC_UNIT=etc/systemd/system/ostyr-site-opencanary.service
 readonly OC_EXAMPLE="$SITE_DIR/opencanary.example.conf"
 readonly OC_ALT="$TESTS_DIR/opencanary-alt.conf"
@@ -50,6 +51,7 @@ make_stage() {
     printf '#!/bin/sh\nexit 0\n' >"$HARNESS/stage/usr/local/bin/ostyr-site-collector"
     printf '#!/bin/sh\nexit 0\n' >"$HARNESS/stage/usr/local/bin/ostyr-healthcheck"
     printf '#!/bin/sh\nexit 0\n' >"$HARNESS/stage/usr/local/bin/ostyr-site-kea"
+    printf '#!/bin/sh\nexit 0\n' >"$HARNESS/stage/usr/local/bin/ostyr-site-canary"
     chmod 0755 "$HARNESS/stage/usr/local/bin/"*
     (cd "$HARNESS/stage" && sha256sum usr/local/bin/* >SHA256SUMS)
     chmod 0644 "$HARNESS/stage/SHA256SUMS"
@@ -74,6 +76,9 @@ fi
 if [ "\$1" = daemon-reload ] && [ -f "$ROOT/stub/rewrite-opencanary-unit" ]; then
     printf '[Service]\nUser=root\n' >"$ROOT/etc/systemd/system/ostyr-site-opencanary.service"
 fi
+if [ "\$1" = daemon-reload ] && [ -f "$ROOT/stub/rewrite-canary-unit" ]; then
+    printf '[Service]\nUser=root\n' >"$ROOT/etc/systemd/system/ostyr-site-canary.service"
+fi
 if [ "\$1" = show ]; then
     property="\$3"
     unit="\$5"
@@ -86,9 +91,9 @@ if [ "\$1" = show ]; then
             LoadState) echo loaded ;;
             FragmentPath) echo "/etc/systemd/system/\$(echo "\$unit" | sed 's/@[^.]*\\./@./')" ;;
             NeedDaemonReload) echo no ;;
-            User | Group) case "\$unit" in ostyr-site-kea.service) echo ostyr-site-kea ;; *) echo "ostyr-site-\$instance" ;; esac ;;
-            CapabilityBoundingSet | AmbientCapabilities) case "\$unit" in *health* | ostyr-site-kea.service) echo ;; *) echo cap_net_bind_service ;; esac ;;
-            ReadOnlyPaths) echo "/run /dev/shm" ;;
+            User | Group) case "\$unit" in ostyr-site-kea.service | ostyr-site-canary.service) echo "\${unit%.service}" ;; *) echo "ostyr-site-\$instance" ;; esac ;;
+            CapabilityBoundingSet | AmbientCapabilities) case "\$unit" in *health* | ostyr-site-kea.service | ostyr-site-canary.service) echo ;; *) echo cap_net_bind_service ;; esac ;;
+            ReadOnlyPaths) case "\$unit" in ostyr-site-canary.service) echo "/run /dev/shm /var/lib/ostyr-site/opencanary/log" ;; *) echo "/run /dev/shm" ;; esac ;;
             Restart) echo on-failure ;;
             PrivateNetwork) echo yes ;;
             RestrictAddressFamilies) echo AF_UNIX ;;
@@ -735,6 +740,19 @@ kea_leaves_are_checked() {
     refused_naming "/var/lib/ostyr-site/kea is not a real directory owned by root:root with mode 0755" run_install --kind kea
 }
 
+unit_link_to_a_file_refused() {
+    local unit="$1"
+    local target="$ROOT/elsewhere.service" link="$ROOT/etc/systemd/system/$1"
+    local before
+    shift
+    mkdir -p "$ROOT/etc/systemd/system"
+    printf '[Unit]\nDescription=elsewhere\n' >"$target"
+    before="$(stat -c '%u:%g %a %y' "$target" && cat "$target")"
+    rm -f "$link"
+    ln -s "$target" "$link"
+    refused_naming "$unit in /etc/systemd/system is not a regular file" "$@" && [ -L "$link" ] && [ "$(stat -c '%u:%g %a %y' "$target" && cat "$target")" = "$before" ]
+}
+
 kea_planted_units_refused() {
     local directory
     for directory in "${UNIT_PATHS[@]}"; do
@@ -753,7 +771,9 @@ kea_planted_units_refused() {
     new_kea_root
     mkdir -p "$ROOT/etc/systemd/system"
     ln -s /dev/null "$ROOT/etc/systemd/system/ostyr-site-kea.service"
-    refused_naming "ostyr-site-kea.service in /etc/systemd/system is not a regular file" run_install --kind kea
+    refused_naming "ostyr-site-kea.service in /etc/systemd/system is not a regular file" run_install --kind kea || { echo "link to nothing"; return 1; }
+    new_kea_root
+    unit_link_to_a_file_refused ostyr-site-kea.service run_install --kind kea || { echo "link to a file"; return 1; }
 }
 
 kea_loaded_unit_is_read_back() {
@@ -772,13 +792,16 @@ kea_loaded_unit_is_read_back() {
     done
 }
 
-sums_must_name_three_files() {
-    local copy="$HARNESS/two-files"
-    cp -a "$HARNESS/stage" "$copy"
-    rm "$copy/usr/local/bin/ostyr-site-kea"
-    (cd "$copy" && sha256sum usr/local/bin/* >SHA256SUMS)
-    new_kea_root
-    ! SITE_INSTALL_ROOT="$ROOT" /bin/bash -p "$INSTALL" "$copy" --kind kea >"$HARNESS/last.out" 2>&1 && grep -Fq "does not name exactly the three installed files" "$HARNESS/last.out"
+sums_must_name_four_files() {
+    local copy name
+    for name in kea canary; do
+        copy="$HARNESS/without-$name"
+        cp -a "$HARNESS/stage" "$copy"
+        rm "$copy/usr/local/bin/ostyr-site-$name"
+        (cd "$copy" && sha256sum usr/local/bin/* >SHA256SUMS)
+        new_kea_root
+        refused_naming "does not name exactly the four installed files" run_install_stage "$copy" --kind kea || { echo "$name"; return 1; }
+    done
 }
 
 oc_run() {
@@ -983,7 +1006,9 @@ opencanary_planted_units_refused() {
     oc_new
     mkdir -p "$ROOT/etc/systemd/system"
     ln -s /dev/null "$ROOT/etc/systemd/system/ostyr-site-opencanary.service"
-    refused_naming "is not a regular file" oc_run "$OC_EXAMPLE"
+    refused_naming "is not a regular file" oc_run "$OC_EXAMPLE" || { echo "link to nothing"; return 1; }
+    oc_new
+    unit_link_to_a_file_refused ostyr-site-opencanary.service oc_run "$OC_EXAMPLE" || { echo "link to a file"; return 1; }
 }
 
 opencanary_busy_ports_refused() {
@@ -1147,6 +1172,330 @@ run_install_stage() {
     SITE_INSTALL_ROOT="$ROOT" /bin/bash -p "$INSTALL" "$stage" "$@" >"$HARNESS/last.out" 2>&1
 }
 
+new_canary_root() {
+    new_root "${1:-default}"
+    oc_run "$OC_EXAMPLE" || return 1
+    rm -f "$ROOT/systemctl.log" "$ROOT/useradd.log"
+}
+
+canary_installs() {
+    new_canary_root && run_install --kind canary
+}
+
+canary_untouched() {
+    [ ! -e "$ROOT/etc/ostyr-site/canary.yaml" ] && [ ! -e "$ROOT/$CANARY_UNIT" ] && [ ! -e "$ROOT/usr/local/bin/ostyr-site-canary" ] && [ ! -e "$ROOT/useradd.log" ] &&
+        [ ! -e "$ROOT/systemctl.log" ]
+}
+
+canary_refused() {
+    refused_naming "$1" run_install --kind canary && canary_untouched
+}
+
+canary_files_match_golden() {
+    canary_installs || { cat "$HARNESS/last.out"; return 1; }
+    cmp -s "$ROOT/$CANARY_UNIT" "$EXPECTED_DIR/ostyr-site-canary.service" || { echo unit; return 1; }
+    cmp -s "$ROOT/etc/ostyr-site/canary.yaml" "$EXPECTED_DIR/canary.yaml" || { echo settings; return 1; }
+}
+
+canary_unit_differs_from_kea_only_where_said() {
+    local differences
+    differences="$(diff "$EXPECTED_DIR/ostyr-site-kea.service" "$EXPECTED_DIR/ostyr-site-canary.service" | sed -n 's/^> //p')"
+    [ "$differences" = 'Description=Ostyr site network canary reader
+User=ostyr-site-canary
+Group=ostyr-site-canary
+ExecStart=/usr/local/bin/ostyr-site-canary /etc/ostyr-site/canary.yaml
+StateDirectory=ostyr-site/canary/state ostyr-site/canary/outbox
+ReadOnlyPaths=/run /dev/shm /var/lib/ostyr-site/opencanary/log
+MemoryMax=256M
+TasksMax=16
+LimitNOFILE=64' ]
+}
+
+canary_install_layout() {
+    local gid
+    canary_installs || return 1
+    gid="$(awk -F: '$1 == "ostyr-site-canary" { print $3 }' "$ROOT/etc/passwd")"
+    [ "$(cat "$ROOT/useradd.log")" = '--system --user-group --no-create-home --shell /usr/sbin/nologin ostyr-site-canary' ] || { echo account; return 1; }
+    [ "$gid" != "$(awk -F: '$1 == "ostyr-opencanary" { print $3 }' "$ROOT/etc/passwd")" ] || { echo "same uid"; return 1; }
+    [ "$(stat -c '%u:%g %a' "$ROOT/etc/ostyr-site/canary.yaml")" = "0:$gid 640" ] && [ "$(stat -c '%u:%g %a' "$ROOT/etc/ostyr-site")" = "0:0 755" ] &&
+        [ "$(stat -c '%u:%g %a' "$ROOT/var/lib/ostyr-site/canary")" = "0:0 755" ] && [ -z "$(ls "$ROOT/var/lib/ostyr-site/canary")" ] &&
+        [ "$(stat -c '%u:%g %a' "$ROOT/$CANARY_UNIT")" = "0:0 644" ] && [ "$(stat -c '%u:%g %a' "$ROOT/usr/local/bin/ostyr-site-canary")" = "0:0 755" ] || { echo modes; return 1; }
+    cmp -s "$HARNESS/stage/usr/local/bin/ostyr-site-canary" "$ROOT/usr/local/bin/ostyr-site-canary" || { echo binary; return 1; }
+    grep -Fxq 'enable ostyr-site-canary.service' "$ROOT/systemctl.log" && [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] &&
+        ! grep -q 'timer\|opencanary' "$ROOT/systemctl.log" && [ ! -e "$ROOT/usr/local/bin/ostyr-healthcheck" ] && [ ! -e "$ROOT/usr/local/bin/ostyr-site-collector" ] &&
+        [ ! -e "$ROOT/usr/local/bin/ostyr-site-kea" ]
+}
+
+canary_tenant_and_address_are_the_installed_ones() {
+    local tenant
+    new_canary_root acme && run_install --kind canary && grep -Fxq 'tenant: "acme"' "$ROOT/etc/ostyr-site/canary.yaml" || { echo acme; return 1; }
+    new_canary_root && printf '192.168.77.8\n' >"$ROOT/etc/ostyr-site/opencanary.address" && run_install --kind canary &&
+        grep -Fxq 'address: "192.168.77.8"' "$ROOT/etc/ostyr-site/canary.yaml" || { echo address; return 1; }
+    for tenant in a.b -x all; do
+        new_canary_root
+        sed -i "s/^tenant: .*/tenant: \"$tenant\"/" "$ROOT/etc/ostyr/agent.yaml"
+        canary_refused "of /etc/ostyr/agent.yaml" || { echo "tenant $tenant"; return 1; }
+    done
+    new_canary_root
+    rm "$ROOT/etc/ostyr/agent.yaml"
+    canary_refused "/etc/ostyr/agent.yaml is missing" || { echo "no agent settings"; return 1; }
+    new_canary_root
+    rmdir "$ROOT/var/lib/ostyr-agent"
+    canary_refused "/var/lib/ostyr-agent is missing: install the Linux agent first"
+}
+
+canary_arguments_refused() {
+    local line
+    local -a arguments
+    for line in '--tenant other' '--address 10.0.0.5' '--config /etc/ostyr-site/opencanary.conf' '--listen 10.0.0.5:514' '--source 10.0.0.9' --any \
+        '--lease-file /var/lib/kea/kea-leases4.csv' '--port 22'; do
+        read -r -a arguments <<<"$line"
+        new_canary_root
+        refused_naming "${arguments[0]}" run_install --kind canary "${arguments[@]}" && canary_untouched || { echo "accepted: $line"; return 1; }
+        ! grep -q '^site-install: usage' "$HARNESS/last.out" || { echo "not by name: $line"; return 1; }
+    done
+}
+
+canary_address_file_refusals() {
+    local content file
+    local name=/etc/ostyr-site/opencanary.address
+    new_root
+    canary_refused "/etc/ostyr-site is missing or not a root 0755 directory: install --kind opencanary first" || { echo "no directory"; return 1; }
+    new_canary_root
+    file="$ROOT$name"
+    rm "$file"
+    canary_refused "$name is missing or not a regular file: install --kind opencanary first" || { echo missing; return 1; }
+    printf '10.0.0.5\n' >"$ROOT/elsewhere"
+    ln -s "$ROOT/elsewhere" "$file"
+    canary_refused "$name is missing or not a regular file" || { echo link; return 1; }
+    rm "$file"
+    mkfifo "$file"
+    canary_refused "$name is missing or not a regular file" || { echo fifo; return 1; }
+    rm "$file"
+    printf '10.0.0.5\n' >"$file"
+    chown 65534 "$file"
+    canary_refused "$name is not a root-owned file with one link" || { echo owner; return 1; }
+    chown 0 "$file"
+    ln "$file" "$ROOT/second-name"
+    canary_refused "$name is not a root-owned file with one link" || { echo "hard link"; return 1; }
+    rm "$ROOT/second-name"
+    chmod 0666 "$file"
+    canary_refused "$name is group- or other-writable" || { echo mode; return 1; }
+    chmod 0644 "$file"
+    printf '10.0.0.5\n10.0.0.6 and more\n' >"$file"
+    canary_refused "$name is larger than 16 bytes" || { echo large; return 1; }
+    for content in '10.0.0.5' '1.0.0.5\n\n' '1.0.0.5\n2.0.0' '10.0.0.1; rm\n' '1.0.0.5\0\n' ' 10.0.0.5\n' '10.0.0.5\r\n' '' '"1.0.0.5"\n'; do
+        printf "$content" >"$file"
+        canary_refused "$name is not one line with an IPv4 address" || { echo "accepted: $content"; return 1; }
+    done
+    for content in 10.0.0.256 10.0.0.05 10.0.0 1.2.3.4.5 ''; do
+        printf '%s\n' "$content" >"$file"
+        canary_refused "the content of $name is not an IPv4 address" || { echo "accepted: $content"; return 1; }
+    done
+    for content in '0.0.0.0 is 0.0.0.0' '255.255.255.255 is the broadcast' '224.0.0.1 is a multicast' '239.1.1.1 is a multicast'; do
+        printf '%s\n' "${content%% *}" >"$file"
+        canary_refused "the address of $name ${content#* }" || { echo "accepted: $content"; return 1; }
+    done
+    chmod 0775 "$ROOT/etc/ostyr-site"
+    canary_refused "/etc/ostyr-site is missing or not a root 0755 directory" || { echo "directory mode"; return 1; }
+    new_canary_root
+    mv "$ROOT/etc/ostyr-site" "$ROOT/etc/real"
+    ln -s real "$ROOT/etc/ostyr-site"
+    canary_refused "/etc/ostyr-site is missing or not a root 0755 directory" || { echo "directory link"; return 1; }
+}
+
+canary_log_directory_refusals() {
+    local base
+    new_canary_root
+    base="$ROOT/var/lib/ostyr-site/opencanary"
+    mv "$base/log" "$base/real"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory owned by ostyr-opencanary with mode 0755: install --kind opencanary first" || { echo missing; return 1; }
+    ln -s real "$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo link; return 1; }
+    rm "$base/log"
+    : >"$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo file; return 1; }
+    chown --reference="$base/real" "$base/log"
+    chmod 0755 "$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo "owned file"; return 1; }
+    rm "$base/log"
+    mv "$base/real" "$base/log"
+    chmod 0700 "$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo mode; return 1; }
+    chmod 0755 "$base/log"
+    chown 0 "$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo owner; return 1; }
+    new_canary_root
+    base="$ROOT/var/lib/ostyr-site/opencanary"
+    chmod 0711 "$base"
+    canary_refused "/var/lib/ostyr-site/opencanary is not a real directory owned by root:root with mode 0755" || { echo "parent mode"; return 1; }
+    chmod 0755 "$base"
+    chown 997:997 "$base"
+    canary_refused "/var/lib/ostyr-site/opencanary is not a real directory owned by root:root with mode 0755" || { echo "parent owner"; return 1; }
+    chown 0:0 "$base"
+    mv "$base" "$ROOT/var/lib/ostyr-site/moved"
+    ln -s moved "$base"
+    canary_refused "/var/lib/ostyr-site/opencanary is not a real directory" || { echo "parent link"; return 1; }
+}
+
+canary_state_ancestors_are_checked() {
+    local directory
+    for directory in / /var /var/lib; do
+        new_canary_root
+        chmod 0711 "$ROOT$directory"
+        canary_refused "$directory is not readable and searchable by every account (mode 711): ostyr-site-canary would refuse to start" || { echo "0711: $directory"; return 1; }
+        chmod 0754 "$ROOT$directory"
+        canary_refused "$directory is not readable and searchable by every account (mode 754)" || { echo "0754: $directory"; return 1; }
+    done
+    new_canary_root
+    chmod 0777 "$ROOT/var"
+    canary_refused "is group- or other-writable" || { echo writable; return 1; }
+    new_canary_root
+    chmod 0711 "$ROOT/var/lib/ostyr-site"
+    canary_refused "/var/lib/ostyr-site is not a real root 0755 directory" || { echo "state root"; return 1; }
+    new_canary_root
+    mkdir -m 0711 "$ROOT/var/lib/ostyr-site/canary"
+    refused_naming "/var/lib/ostyr-site/canary is not a real directory owned by root:root with mode 0755" run_install --kind canary || { echo "own directory"; return 1; }
+}
+
+canary_leaves_are_checked() {
+    local leaf uid
+    canary_installs || return 1
+    uid="$(awk -F: '$1 == "ostyr-site-canary" { print $3 }' "$ROOT/etc/passwd")"
+    for leaf in state outbox; do
+        mkdir "$ROOT/var/lib/ostyr-site/canary/$leaf"
+        chown "$uid:$uid" "$ROOT/var/lib/ostyr-site/canary/$leaf"
+    done
+    run_install --kind canary || { echo "good leaves refused"; return 1; }
+    for leaf in state outbox; do
+        chown 0:0 "$ROOT/var/lib/ostyr-site/canary/$leaf"
+        refused_naming "/var/lib/ostyr-site/canary/$leaf is not a real directory owned by ostyr-site-canary" run_install --kind canary || { echo "root-owned $leaf"; return 1; }
+        chown "$uid:$uid" "$ROOT/var/lib/ostyr-site/canary/$leaf"
+    done
+}
+
+canary_account_is_checked() {
+    new_canary_root
+    add_account ostyr-site-canary 970 /bin/bash
+    refused_naming "the account ostyr-site-canary has the shell /bin/bash, not nologin" run_install --kind canary || { echo shell; return 1; }
+    new_canary_root
+    add_account ostyr-site-canary "$(awk -F: '$1 == "ostyr-opencanary" { print $3 }' "$ROOT/etc/passwd")"
+    refused_naming "of the account ostyr-site-canary is shared with another account" run_install --kind canary || { echo "uid of opencanary"; return 1; }
+    [ ! -e "$ROOT/etc/ostyr-site/canary.yaml" ]
+}
+
+canary_hostile_settings_file() {
+    new_canary_root
+    printf 'secret\n' >"$ROOT/shadow"
+    ln -s "$ROOT/shadow" "$ROOT/etc/ostyr-site/canary.yaml"
+    refused_naming "/etc/ostyr-site/canary.yaml is not a regular file" run_install --kind canary || { echo link; return 1; }
+    [ "$(cat "$ROOT/shadow")" = secret ] || { echo followed; return 1; }
+    rm "$ROOT/etc/ostyr-site/canary.yaml"
+    mkfifo "$ROOT/etc/ostyr-site/canary.yaml"
+    refused_naming "/etc/ostyr-site/canary.yaml is not a regular file" run_install --kind canary || { echo fifo; return 1; }
+    canary_installs || return 1
+    chmod 0666 "$ROOT/etc/ostyr-site/canary.yaml"
+    run_install --kind canary && [ "$(stat -c '%a' "$ROOT/etc/ostyr-site/canary.yaml")" = 640 ]
+}
+
+canary_rerun_changes_nothing() {
+    local before after
+    canary_installs || return 1
+    find "$ROOT/etc/ostyr-site" "$ROOT/etc/systemd" "$ROOT/usr/local" -type f -exec touch -d '2001-01-01' {} +
+    before="$(oc_files_snapshot)"
+    : >"$ROOT/systemctl.log"
+    run_install --kind canary || { cat "$HARNESS/last.out"; return 1; }
+    after="$(oc_files_snapshot)"
+    [ "$before" = "$after" ] && [ "$(wc -l <"$ROOT/useradd.log")" -eq 1 ] && ! grep -q '^restart\|^stop' "$ROOT/systemctl.log" &&
+        [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'start ostyr-site-canary.service' ]
+}
+
+canary_rerun_restarts_for_a_changed_file() {
+    local changed
+    for changed in usr/local/bin/ostyr-site-canary "$CANARY_UNIT"; do
+        canary_installs || return 1
+        printf '\n' >>"$ROOT/$changed"
+        : >"$ROOT/systemctl.log"
+        run_install --kind canary || { cat "$HARNESS/last.out"; return 1; }
+        [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] || { echo "not restarted: $changed"; return 1; }
+    done
+    canary_installs || return 1
+    rm "$ROOT/etc/ostyr-site/canary.yaml"
+    printf '10.0.0.7\n' >"$ROOT/etc/ostyr-site/opencanary.address"
+    : >"$ROOT/systemctl.log"
+    run_install --kind canary && [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] && grep -Fxq 'address: "10.0.0.7"' "$ROOT/etc/ostyr-site/canary.yaml"
+}
+
+canary_changed_settings_refused() {
+    local before
+    canary_installs || return 1
+    printf '10.0.0.7\n' >"$ROOT/etc/ostyr-site/opencanary.address"
+    before="$(oc_files_snapshot)"
+    : >"$ROOT/systemctl.log"
+    refused_naming "/etc/ostyr-site/canary.yaml holds another address than /etc/ostyr-site/opencanary.address (10.0.0.7): remove /etc/ostyr-site/canary.yaml deliberately" \
+        run_install --kind canary || { echo address; return 1; }
+    [ "$before" = "$(oc_files_snapshot)" ] && [ ! -s "$ROOT/systemctl.log" ] || { echo changed; return 1; }
+    canary_installs || return 1
+    sed -i 's/^tenant: .*/tenant: "other"/' "$ROOT/etc/ostyr/agent.yaml"
+    refused_naming "/etc/ostyr-site/canary.yaml exists with other settings" run_install --kind canary
+}
+
+canary_planted_units_refused() {
+    local directory
+    for directory in "${UNIT_PATHS[@]}"; do
+        new_canary_root
+        mkdir -p "$ROOT$directory/ostyr-site-canary.service.d"
+        refused_naming "ostyr-site-canary.service.d already exists in $directory" run_install --kind canary && [ ! -e "$ROOT/systemctl.log" ] || { echo "drop-in: $directory"; return 1; }
+        rmdir "$ROOT$directory/ostyr-site-canary.service.d"
+        : >"$ROOT$directory/ostyr-site-canary.service"
+        if [ "$directory" = /etc/systemd/system ]; then
+            run_install --kind canary || { echo "own unit refused"; return 1; }
+        else
+            refused_naming "ostyr-site-canary.service already exists in $directory" run_install --kind canary || { echo "unit: $directory"; return 1; }
+        fi
+    done
+    new_canary_root
+    ln -s /dev/null "$ROOT/$CANARY_UNIT"
+    refused_naming "ostyr-site-canary.service in /etc/systemd/system is not a regular file" run_install --kind canary || { echo "link to nothing"; return 1; }
+    new_canary_root
+    unit_link_to_a_file_refused ostyr-site-canary.service run_install --kind canary || { echo "link to a file"; return 1; }
+}
+
+canary_loaded_unit_is_read_back() {
+    local property needle
+    for property in DropInPaths=/run/systemd/system/ostyr-site-canary.service.d/x.conf FragmentPath=/run/systemd/system/ostyr-site-canary.service SourcePath=/x \
+        NeedDaemonReload=yes LoadState=masked User=root Group=root SupplementaryGroups=docker CapabilityBoundingSet=cap_net_bind_service \
+        AmbientCapabilities=cap_net_bind_service 'ReadOnlyPaths=/run /dev/shm' PrivateNetwork=no 'RestrictAddressFamilies=AF_INET AF_UNIX' IPAddressDeny=; do
+        case "$property" in
+            DropInPaths=*) needle="ostyr-site-canary.service has drop-in files" ;;
+            FragmentPath=*) needle="ostyr-site-canary.service was loaded from" ;;
+            SourcePath=*) needle="ostyr-site-canary.service has a SourcePath" ;;
+            NeedDaemonReload=*) needle="ostyr-site-canary.service changed on disk" ;;
+            LoadState=*) needle="ostyr-site-canary.service is not loaded" ;;
+            *) needle="${property%%=*} of ostyr-site-canary.service" ;;
+        esac
+        new_canary_root
+        printf '%s\n' "${property#*=}" >"$ROOT/stub/ostyr-site-canary.service.${property%%=*}"
+        refused_naming "$needle" run_install --kind canary || { echo "accepted: $property"; return 1; }
+        ! grep -q '^enable\|^start\|^restart' "$ROOT/systemctl.log" || { echo "started before the check: $property"; return 1; }
+    done
+    new_canary_root
+    : >"$ROOT/stub/rewrite-canary-unit"
+    refused_naming "is not the rendered unit" run_install --kind canary && ! grep -q '^enable\|^start\|^restart' "$ROOT/systemctl.log"
+}
+
+opencanary_example_logs_the_root_page() {
+    oc_new
+    oc_run "$OC_EXAMPLE" && grep -Fq '"http.log_redirect_request":true' "$ROOT/etc/ostyr-site/opencanary.conf" || return 1
+    oc_refused "http.log_redirect_request is not a boolean" '{"http.enabled": true, "http.log_redirect_request": 1}'
+}
+
+build_stages_the_expected_files() {
+    local staged
+    staged="$(sed -n 's/^readonly BINARIES=(\(.*\))$/\1/p' "$SITE_DIR/build.sh" | tr ' ' '\n' | sort)"
+    [ "$staged" = "$(cd "$HARNESS/stage/usr/local/bin" && printf '%s\n' * | sort)" ]
+}
+
 
 run_checks() {
     make_stage
@@ -1162,7 +1511,7 @@ run_checks() {
     expect kea_leaves_are_checked kea_leaves_are_checked
     expect kea_planted_units_refused kea_planted_units_refused
     expect kea_loaded_unit_is_read_back kea_loaded_unit_is_read_back
-    expect sums_must_name_three_files sums_must_name_three_files
+    expect sums_must_name_four_files sums_must_name_four_files
     expect unit_is_hardened unit_is_hardened
     expect units_match_golden_files units_match_golden_files
     expect capability_bound_is_pinned capability_bound_is_pinned
@@ -1218,6 +1567,24 @@ run_checks() {
     expect opencanary_directory_refusals opencanary_directory_refusals
     expect opencanary_loaded_unit_is_read_back opencanary_loaded_unit_is_read_back
     expect opencanary_tests_are_gated_by_the_stage opencanary_tests_are_gated_by_the_stage
+    expect canary_files_match_golden canary_files_match_golden
+    expect canary_unit_differs_from_kea_only_where_said canary_unit_differs_from_kea_only_where_said
+    expect canary_install_layout canary_install_layout
+    expect canary_tenant_and_address_are_the_installed_ones canary_tenant_and_address_are_the_installed_ones
+    expect canary_arguments_refused canary_arguments_refused
+    expect canary_address_file_refusals canary_address_file_refusals
+    expect canary_log_directory_refusals canary_log_directory_refusals
+    expect canary_state_ancestors_are_checked canary_state_ancestors_are_checked
+    expect canary_leaves_are_checked canary_leaves_are_checked
+    expect canary_account_is_checked canary_account_is_checked
+    expect canary_hostile_settings_file canary_hostile_settings_file
+    expect canary_rerun_changes_nothing canary_rerun_changes_nothing
+    expect canary_rerun_restarts_for_a_changed_file canary_rerun_restarts_for_a_changed_file
+    expect canary_changed_settings_refused canary_changed_settings_refused
+    expect canary_planted_units_refused canary_planted_units_refused
+    expect canary_loaded_unit_is_read_back canary_loaded_unit_is_read_back
+    expect opencanary_example_logs_the_root_page opencanary_example_logs_the_root_page
+    expect build_stages_the_expected_files build_stages_the_expected_files
     printf 'static-test: %d failure(s)\n' "$failures"
     [ "$failures" -eq 0 ]
 }
@@ -1288,6 +1655,76 @@ run_opencanary_mutants() {
     ocmutant oc_invalid_apply_writes_first "opencanary_invalid_apply_changes_nothing" 's/^        validate_opencanary_config$/        cp "$WORK\/candidate.json" "$DEST$CONFIG_DIR\/$OPENCANARY_CONF"; validate_opencanary_config/'
     ocmutant oc_rerun_restarts "opencanary_rerun_changes_nothing" 's/^            "\$SYSTEMCTL" start "\$OPENCANARY_UNIT"$/            "$SYSTEMCTL" restart "$OPENCANARY_UNIT"/'
     ocmutant oc_log_leaf_unchecked "opencanary_directory_refusals" 's/^    LEAVES=(log)$/    LEAVES=()/'
+}
+
+canarymutant() {
+    local name="$1" check="$2"
+    shift 2
+    MUTANT_CHECKS="^$check\$" mutant "$name" "$@"
+}
+
+run_canary_mutants() {
+    local golden=canary_files_match_golden loaded=canary_loaded_unit_is_read_back address=canary_address_file_refusals
+    local unit='/^render_canary_unit()/,/^}/'
+    canarymutant canary_user_root "$golden" "$unit"'s/^User=\$ACCOUNT$/User=root/'
+    canarymutant canary_network_open "$golden" "$unit"'{/^PrivateNetwork=yes$/d}'
+    canarymutant canary_ambient_added "$golden" "$unit"'s/^AmbientCapabilities=$/AmbientCapabilities=CAP_NET_BIND_SERVICE/'
+    canarymutant canary_inet_allowed "$golden" "$unit"'s/^RestrictAddressFamilies=AF_UNIX$/RestrictAddressFamilies=AF_INET/'
+    canarymutant canary_state_parent_added "$golden" "$unit"'s/^StateDirectory=/StateDirectory=ostyr-site\/$INSTANCE /'
+    canarymutant canary_log_writable "$golden" "$unit"'s/^\(ReadOnlyPaths=\/run \/dev\/shm\) \$OPENCANARY_LOG_DIR$/\1\nReadWritePaths=$OPENCANARY_LOG_DIR/'
+    canarymutant canary_ip_deny_dropped "$golden" "$unit"'{/^IPAddressDeny=any$/d}'
+    canarymutant canary_inaccessible_dropped "$golden" "$unit"'{/^InaccessiblePaths=/d}'
+    canarymutant canary_memory_unbounded "$golden" 's/^readonly CANARY_MEMORY_MAX=256M$/readonly CANARY_MEMORY_MAX=256G/'
+    canarymutant canary_tasks_unbounded "$golden" 's/^readonly CANARY_TASKS_MAX=16$/readonly CANARY_TASKS_MAX=16000/'
+    canarymutant canary_nofile_unbounded "$golden" 's/^readonly CANARY_NOFILE=64$/readonly CANARY_NOFILE=64000/'
+    canarymutant canary_interval_changed "$golden" 's/^readonly CANARY_INTERVAL_SECONDS=5$/readonly CANARY_INTERVAL_SECONDS=3600/'
+    canarymutant canary_address_from_an_argument canary_arguments_refused -e 's/^\[ "\$KIND" = opencanary \] || \[ -z "\$ADDRESS\$CONFIG_ARG" \] ||.*/true/' \
+        -e 's/^    read_canary_address$/    [ -n "$ADDRESS" ] || read_canary_address/'
+    canarymutant canary_not_in_sums sums_must_name_four_files -e '/^usr\/local\/bin\/\$CANARY_BINARY$/d'
+    canarymutant canary_listen_accepted canary_arguments_refused 's/^    \[ -z "\$LISTEN" \] || fail "--listen is refused for the kind canary.*/    true/'
+    canarymutant canary_source_accepted canary_arguments_refused 's/^    \[ "\${#SOURCES\[@\]}" -eq 0 \] || fail "--source is refused for the kind canary.*/    true/'
+    canarymutant canary_any_accepted canary_arguments_refused 's/^    \[ "\$ANY" -eq 0 \] || fail "--any is refused for the kind canary.*/    true/'
+    canarymutant canary_lease_accepted canary_arguments_refused '/^check_canary_arguments()/,/^}/s/^    \[ "\${#LEASE_FILES\[@\]}" -eq 0 \] ||.*/    true/'
+    canarymutant canary_port_unnamed canary_arguments_refused '/^        --port) fail/d'
+    canarymutant canary_config_directory_unchecked "$address" '/^read_canary_address()/,/^}/s/^        fail "\$CONFIG_DIR is missing or not a root 0755 directory.*/        true/'
+    canarymutant canary_address_link_followed "$address" 's/^    \[ -f "\$file" \] \&\& \[ ! -L "\$file" \] || fail "\$name is missing.*/    [ -f "$file" ] || fail "$name is missing or not a regular file: $OPENCANARY_FIRST"/'
+    canarymutant canary_address_type_unchecked "$address" 's/^    \[ -f "\$file" \] \&\& \[ ! -L "\$file" \] || fail "\$name is missing.*/    [ ! -L "$file" ] || fail "$name is missing or not a regular file: $OPENCANARY_FIRST"/'
+    canarymutant canary_address_owner_unchecked "$address" 's/^    \[ "\$(stat -c .%u %h. "\$file")" = "0 1" \] || fail "\$name is not.*/    true/'
+    canarymutant canary_address_mode_unchecked "$address" 's/^    \[ \$((8#\$(stat -c %a "\$file") \& 8#022)) -eq 0 \] ||.*/    true/'
+    canarymutant canary_address_size_unchecked "$address" 's/^readonly CANARY_ADDRESS_MAX_BYTES=16$/readonly CANARY_ADDRESS_MAX_BYTES=16000/'
+    canarymutant canary_address_bytes_unchecked "$address" 's/^    printf .%s\\n. "\$ADDRESS" | cmp -s - "\$WORK\/canary-address" ||.*/    true/'
+    canarymutant canary_address_grammar_unchecked "$address" 's/^    check_ipv4 "\$ADDRESS" "the content of \$name"$/    true/'
+    canarymutant canary_address_special_accepted "$address" 's/^    refuse_special_address "\$ADDRESS" "the address of \$name"$/    true/'
+    canarymutant canary_log_parent_unchecked canary_log_directory_refusals 's/^        fail "\$STATE_ROOT\/\$OPENCANARY_INSTANCE is not a real directory.*/        true/'
+    canarymutant canary_log_directory_unchecked canary_log_directory_refusals 's/^        fail "\$OPENCANARY_LOG_DIR is not a real directory.*/        true/'
+    canarymutant canary_log_link_accepted canary_log_directory_refusals 's/^    { \[ ! -L "\$log" \] \&\& \[ -d "\$log" \] \&\& \[ "\$(stat -c /    { [ "$(stat -L -c /'
+    canarymutant canary_log_owner_unchecked canary_log_directory_refusals 's/"\$(stat -c .%u %a. "\$log")" = "\$uid 755"/"$(stat -c %a "$log")" = 755/'
+    canarymutant canary_log_mode_unchecked canary_log_directory_refusals 's/"\$(stat -c .%u %a. "\$log")" = "\$uid 755"/"$(stat -c %u "$log")" = "$uid"/'
+    canarymutant canary_log_not_a_directory_accepted canary_log_directory_refusals '/^check_canary_log_directory()/,/^}/s/ \[ -d "\$log" \] \&\&//'
+    canarymutant canary_ancestor_dropped canary_state_ancestors_are_checked 's/^readonly CANARY_STATE_ANCESTORS=.*/readonly CANARY_STATE_ANCESTORS=(\/ \/var)/'
+    canarymutant canary_ancestor_search_only canary_state_ancestors_are_checked 's/ \& 8#005)) -eq 5 \]/ \& 8#001)) -eq 1 ]/'
+    canarymutant canary_ancestor_read_only canary_state_ancestors_are_checked 's/ \& 8#005)) -eq 5 \]/ \& 8#004)) -eq 4 ]/'
+    canarymutant canary_ancestor_writable canary_state_ancestors_are_checked 's/^    refuse_unsafe_ancestors "\$(dirname "\$DEST\$STATE_ROOT")"$/    true/'
+    canarymutant canary_leaves_unchecked canary_leaves_are_checked 's/^    LEAVES=("\${CANARY_STATE_LEAVES\[@\]}")$/    LEAVES=()/'
+    canarymutant canary_outbox_leaf_unchecked canary_leaves_are_checked 's/^readonly CANARY_STATE_LEAVES=(state outbox)$/readonly CANARY_STATE_LEAVES=(state)/'
+    canarymutant canary_planted_unit_ignored canary_planted_units_refused 's/^        refuse_planted_canary_units$/        true/'
+    canarymutant canary_planted_drop_in_ignored canary_planted_units_refused '/^refuse_planted_single_unit()/,/^}/{/"\$DEST\$unit_directory\/\$unit.d"/d}'
+    canarymutant canary_changed_address_unnamed canary_changed_settings_refused '/^        \[ "\$KIND" != canary \] || grep -Fxq/,/^            fail/d'
+    canarymutant canary_other_settings_accepted canary_changed_settings_refused 's/^        cmp -s "\$WORK\/settings.yaml" "\$DEST\$CONFIG_DIR\/\$INSTANCE.yaml" ||$/        true ||/'
+    canarymutant canary_loaded_unit_unchecked "$loaded" '/^        check_loaded_canary_unit$/d'
+    canarymutant canary_enabled_before_the_check "$loaded" '/^install_canary()/,/^}/s/^        check_loaded_canary_unit$/        "$SYSTEMCTL" enable "$CANARY_UNIT"\n        check_loaded_canary_unit/'
+    for property in User Group SupplementaryGroups CapabilityBoundingSet AmbientCapabilities ReadOnlyPaths PrivateNetwork RestrictAddressFamilies IPAddressDeny; do
+        canarymutant "canary_loaded_${property}_unchecked" "$loaded" '/^    check_property "\$CANARY_UNIT" '"$property"' /d'
+    done
+    canarymutant canary_loaded_file_unchecked "$loaded" '/^    check_loaded_unit "\$CANARY_UNIT" "\$CANARY_UNIT"$/d'
+    canarymutant canary_rerun_restarts canary_rerun_changes_nothing 's/^    local action=start$/    local action=restart/'
+    canarymutant canary_rerun_rewrites canary_rerun_changes_nothing 's/^    if \[ -f "\$target" \] \&\& \[ ! -L "\$target" \] \&\& cmp -s .*/    if false; then/'
+    canarymutant canary_new_binary_not_started canary_rerun_restarts_for_a_changed_file 's/{ cmp -s "\$WORK\/stage\$BIN_DIR\/\$CANARY_BINARY" "\$binary" \&\& /{ /'
+    canarymutant canary_new_settings_not_started canary_rerun_restarts_for_a_changed_file 's/ \&\& cmp -s "\$WORK\/settings.yaml" "\$settings" \&\& / \&\& /'
+    canarymutant canary_new_unit_not_started canary_rerun_restarts_for_a_changed_file 's/ \&\& cmp -s "\$WORK\/render\/\$CANARY_UNIT" "\$unit"; }/; }/'
+    canarymutant canary_restart_decided_after_the_change canary_rerun_restarts_for_a_changed_file -e '/^    { cmp -s "\$WORK\/stage\$BIN_DIR\/\$CANARY_BINARY"/{h;d}' \
+        -e '/^    place_file "\$WORK\/render\/\$CANARY_UNIT" "\$unit" 644$/{G}'
+    canarymutant oc_redirect_key_untyped opencanary_example_logs_the_root_page 's/"log_redirect_request": "bool"/"log_redirect_request": "any"/'
 }
 
 run_mutants() {
@@ -1367,6 +1804,12 @@ run_mutants() {
     mutant kea_rw_path_added 's/^StateDirectoryMode=0700$/&\nReadWritePaths=\/var\/lib\/kea/'
     mutant kea_user_root '/^render_kea_unit()/,/^}/{s/^User=\$ACCOUNT$/User=root/}'
     mutant lease_basename_unchecked 's/^    \[ "\$matched" -eq 1 \] ||.*/    true/'
+    canarymutant canary_log_parent_owner_unchecked canary_log_directory_refusals \
+        '/^check_canary_log_directory()/,/^}/s/stat -c .%u:%g %a. "\$parent")" = "0:0 755"/stat -c %a "$parent")" = 755/'
+    local link_followed='/^refuse_planted_single_unit()/,/^}/s/ \&\& \[ ! -L "\$DEST\$unit_directory\/\$unit" \]//'
+    canarymutant kea_unit_link_followed kea_planted_units_refused "$link_followed"
+    canarymutant opencanary_unit_link_followed opencanary_planted_units_refused "$link_followed"
+    canarymutant canary_unit_link_followed canary_planted_units_refused "$link_followed"
     mutant lease_dot_component_accepted 's/^    \[\[ ! "\$value\/" =~ \$LEASE_DOT_COMPONENT_RE \]\] ||.*/    true/'
     mutant lease_charset_widened "s/^readonly LEASE_PATH_RE=.*/readonly LEASE_PATH_RE='^\/.+\$'/"
     mutant lease_trailing_slash_accepted 's/^    \[\[ \$value != \*\/ \]\] ||.*/    true/'
@@ -1387,6 +1830,7 @@ run_mutants() {
     mutant kea_settings_tenant_changed 's/^tenant: "\$TENANT"$/tenant: "all"/'
     mutant kea_interval_changed 's/^readonly KEA_INTERVAL_SECONDS=5$/readonly KEA_INTERVAL_SECONDS=9999/'
     run_opencanary_mutants
+    run_canary_mutants
     printf 'mutants: %d surviving\\n' "$mutant_failures"
     [ "$mutant_failures" -eq 0 ]
 }

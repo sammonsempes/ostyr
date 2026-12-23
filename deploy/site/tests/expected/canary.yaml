@@ -1,0 +1,7 @@
+tenant: "default"
+address: "10.0.0.5"
+log_file: /var/lib/ostyr-site/opencanary/log/opencanary.log
+agent_spool_file: /var/lib/ostyr-site/canary/outbox/events
+audit_file: /var/lib/ostyr-site/canary/state/audit.log
+state_dir: /var/lib/ostyr-site/canary/state
+interval_seconds: 5
