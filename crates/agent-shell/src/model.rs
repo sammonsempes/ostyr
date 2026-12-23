@@ -1,8 +1,9 @@
-use crate::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn};
+use crate::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn, TypedInput};
 use agent_channel::error::ChannelError;
 use agent_channel::model::{ResizeHook, ShellClientEnd};
 use agent_channel::types::ShellReader;
 use agent_command::shell_frame::{Channel as Frames, Role};
+use bytes::BytesMut;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -48,6 +49,14 @@ pub const OUTBOUND_FRAMES: usize = 8;
 
 /// Sealed frames of the platform waiting for the session: one, so a frame is read only when the session asks.
 pub const INBOUND_FRAMES: usize = 1;
+
+
+/// Most output bytes in one data frame, and the pending bytes from which the PTY is no longer read.
+pub const PACE_FRAME_BYTES: usize = 16_384;
+
+
+/// Least time between two data frames: 20 a second, so even all the frames of the longest stall a session survives (`TICK_DEAD_SECONDS`) pass the gateway's meter at once.
+pub const PACE_INTERVAL_MILLIS: u64 = 50;
 
 
 /// The agent seals a tick when it has sent nothing for this long.
@@ -282,7 +291,7 @@ pub struct Limit {
 }
 
 
-/// The sealed link of one session: both frame directions, the queues to and from the attach, the attach task and the next tick.
+/// The sealed link of one session: both frame directions, the queues to and from the attach, the attach task, the next tick, and the output read but not sent with the earliest instant of its next frame.
 pub struct Wire {
     pub frames: Frames,
     pub outbound: mpsc::Sender<Vec<u8>>,
@@ -290,13 +299,16 @@ pub struct Wire {
     pub attach: AbortOnDropHandle<Result<ShellClientEnd, ChannelError>>,
     pub tick_at: Instant,
     pub limit: Limit,
+    pub pending: BytesMut,
+    pub send_at: Instant,
 }
 
 
-/// A session whose shell runs: the link, the PTY, the idle length and the two timers only valid platform frames move.
+/// A session whose shell runs: the link, the PTY, the platform input the shell has not taken yet, the idle length and the two timers only valid platform frames move.
 pub struct Live {
     pub wire: Wire,
     pub pty: PtyHandle,
+    pub typed: Option<TypedInput>,
     pub idle: Duration,
     pub idle_at: Instant,
     pub dead_at: Instant,

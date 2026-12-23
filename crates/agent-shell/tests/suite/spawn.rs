@@ -42,6 +42,12 @@ const ENV_PROGRAM: &str = "/usr/bin/env";
 const SPILL_FACTOR: usize = 2;
 
 
+const ZEROS: usize = 20_000;
+
+
+const ZEROS_ARGS: [&str; 3] = ["-c", "20000", "/dev/zero"];
+
+
 const JOIN_PREFIX: usize = 6;
 
 
@@ -219,6 +225,21 @@ async fn a_program_runs_on_a_pty_with_a_cleared_environment_and_the_given_direct
     let handle = spawn_pty(SHELL, &texts(&ECHO_ARGS), &[("FOO".to_owned(), "bar".to_owned())], &real)?;
     let output = String::from_utf8(transcript(handle).await)?;
     assert!(output.contains(&format!("bar:unset:{}", real.display())), "{output}");
+    Ok(())
+}
+
+
+/// What the fake PTY of the session tests imitates: reads of 1 to `OUTPUT_CHUNK_BYTES`, still readable after the exit, then an end that stays one.
+#[tokio::test]
+async fn the_real_output_comes_in_small_reads_and_ends_after_the_exit() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let PtyHandle { mut output, exit, input, .. } = spawn_pty("/usr/bin/head", &texts(&ZEROS_ARGS), &[], directory.path())?;
+    exit.await;
+    let reads = output.by_ref().collect::<Vec<_>>().await.into_iter().collect::<io::Result<Vec<_>>>()?;
+    assert!(reads.iter().all(|read| (1..=OUTPUT_CHUNK_BYTES).contains(&read.len())));
+    assert_eq!(reads.concat(), vec![u8::MIN; ZEROS]);
+    assert!(output.next().await.is_none());
+    drop(input);
     Ok(())
 }
 

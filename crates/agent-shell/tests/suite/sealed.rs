@@ -1,26 +1,31 @@
 use crate::support::{
     command_of, default_order, env_of, failing_claim, fake_pty, fakes_with, fixed_fill, forbidden_spawn, hold_script, once_spawn, open_action,
-    order_of, platform_frames, recorded, sealed, unopenable_claim, Fakes, Platform, Pty, Script, AGENT, IDLE_SECONDS, MAX_SECONDS, SESSION,
-    SMALL_COLS, SMALL_ROWS, TENANT,
+    order_of, platform_frames, recorded, sealed, unopenable_claim, Fakes, Platform, Pty, Script, AGENT, FEED_DEPTH, IDLE_SECONDS, MAX_SECONDS,
+    SESSION, SMALL_COLS, SMALL_ROWS, TENANT,
 };
 use crate::types::TestResult;
-use agent_channel::model::{ClaimedShell, ShellClientEnd};
+use agent_channel::model::{ClaimedShell, ShellClientEnd, MAX_SHELL_FRAMES_PER_SECOND, MAX_SHELL_FRAMES_PER_SESSION, SHELL_KEEPALIVE_SECONDS};
 use agent_command::error::FrameError;
+use agent_command::model::MAX_SHELL_SECONDS;
 use agent_command::shell_claim::new_shell_secret;
-use agent_command::shell_frame::{open, Message, Outgoing, Role, MAX_SHELL_DATA_BYTES};
+use agent_command::shell_frame::{open, Message, Outgoing, Role};
 use agent_shell::banner::shell_banner;
 use agent_shell::model::{
-    EndReason, ShellOutcome, VerifiedOpenShell, AGENT_ROLE, END_EXITED, END_IDLE, END_MAX_SECONDS, END_PLATFORM, END_SHELL_GONE,
-    SHELL_EXIT_FLUSH_SECONDS, TICK_DEAD_SECONDS, TICK_SECONDS,
+    EndReason, Limit, Live, ShellOutcome, Stopped, VerifiedOpenShell, AGENT_ROLE, END_EXITED, END_IDLE, END_MAX_SECONDS, END_PLATFORM,
+    END_SHELL_GONE, INBOUND_FRAMES, OUTBOUND_FRAMES, PACE_FRAME_BYTES, PACE_INTERVAL_MILLIS, SHELL_EXIT_FLUSH_SECONDS, TICK_DEAD_SECONDS,
+    TICK_SECONDS,
 };
-use agent_shell::sealed::{attach_wire, await_first_tick_limited, drive_limited, end_byte, open_frames, seal_refused};
+use agent_shell::sealed::{
+    attach_wire, await_first_tick_limited, drive_limited, end_byte, finish, flush_step, hand_over, last_words, open_frames, put, queue_frame,
+    seal_refused, step,
+};
 use agent_shell::session::run_shell_session;
 use futures_util::StreamExt;
 use std::error::Error;
 use std::future::Future;
 use std::io;
 use std::time::Duration;
-use tokio::time::{sleep, Instant};
+use tokio::time::{advance, sleep, timeout, Instant};
 use tonic::transport::Endpoint;
 
 
@@ -34,6 +39,75 @@ const NEAR_DEAD: u64 = 40;
 
 
 const FLOOD_FRAMES: usize = 24;
+
+
+const EARLY_LIMIT: u32 = 30;
+
+
+const LATE_LIMIT: u32 = 100;
+
+
+const SINGLE_READS: usize = 100;
+
+
+const READ_BYTES: usize = 4_096;
+
+
+const FLOOD_READS: usize = 1 << 16;
+
+
+const FLOOD_SECONDS: u64 = 10;
+
+
+const STALL_SECONDS: u64 = 2;
+
+
+const PACE_BYTES_PINNED: usize = 16_384;
+
+
+const PACE_MILLIS_PINNED: u64 = 50;
+
+
+const MARGIN: u64 = 10;
+
+
+const FLUSH_PINNED: u64 = 5;
+
+
+const TICK_PINNED: u64 = 15;
+
+
+const DEAD_PINNED: u64 = 45;
+
+
+const QUEUES_PINNED: (usize, usize) = (8, 1);
+
+
+const MIXED_BYTES: usize = 1_048_576;
+
+
+const MIXED_READS: [usize; 6] = [1, 4_096, 17, 1_000, 4_095, 2];
+
+
+const PATTERN_PERIOD: usize = 251;
+
+
+const OUTPUT_TURNS: usize = 60;
+
+
+const PASTE_ITEMS: usize = 40;
+
+
+const EXIT_READS: usize = 10;
+
+
+const MANY_FRAMES: usize = 2_000;
+
+
+const QUIET_TICKS: usize = 4;
+
+
+const LAST_FRAMES: usize = 2;
 
 
 const LAZY: &str = "http://127.0.0.1:1";
@@ -578,61 +652,103 @@ async fn a_shell_that_no_longer_takes_input_ends_the_session() -> TestResult {
 }
 
 
-#[tokio::test(start_paused = true)]
-async fn a_shell_that_never_reads_its_input_ends_at_max_seconds() -> TestResult {
+async fn fill_the_input(platform: &mut Platform) {
+    for _turn in 0..FLOOD_FRAMES {
+        if send(platform, &Outgoing::Data(b"x")).await.is_err() {
+            tracing::info!("the session no longer reads");
+        }
+    }
+}
+
+
+async fn never_read_input(limits: (u32, u32)) -> Result<(EndReason, Duration), Box<dyn Error>> {
     let (script, handover) = hold_script();
     let (fakes, pty) = holding(fake_pty(), script)?;
     let env = env_of(&fakes)?;
     let started = Instant::now();
-    let session = run_shell_session(order_of(SESSION, SHORT_MAX, IDLE_SECONDS)?, &env);
+    let session = run_shell_session(order_of(SESSION, limits.0, limits.1)?, &env);
     let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
-        for _turn in 0..FLOOD_FRAMES {
-            if send(&mut platform, &Outgoing::Data(b"x")).await.is_err() {
-                tracing::info!("the session no longer reads");
-            }
-        }
+        fill_the_input(&mut platform).await;
         Ok(platform)
     })
     .await?;
-    assert_eq!(outcome.reason, EndReason::MaxSeconds);
-    assert_eq!(started.elapsed(), seconds(u64::from(SHORT_MAX) + FLUSH));
     drop(pty.typed);
+    Ok((outcome.reason, started.elapsed()))
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_shell_that_never_reads_its_input_ends_at_its_limits() -> TestResult {
+    let limited = seconds(u64::from(EARLY_LIMIT) + FLUSH);
+    assert_eq!(never_read_input((EARLY_LIMIT, LATE_LIMIT)).await?, (EndReason::MaxSeconds, limited));
+    assert_eq!(never_read_input((LATE_LIMIT, EARLY_LIMIT)).await?, (EndReason::Idle, limited));
     Ok(())
 }
 
 
 #[tokio::test(start_paused = true)]
-async fn an_attach_that_takes_no_frames_holds_the_output_back_until_max_seconds() -> TestResult {
+async fn a_paste_nobody_takes_ends_dead_when_the_platform_is_silent() -> TestResult {
+    assert_eq!(
+        never_read_input((MAX_SECONDS, LATE_LIMIT)).await?,
+        (EndReason::Dead, seconds(TICK_DEAD_SECONDS))
+    );
+    Ok(())
+}
+
+
+async fn output_nobody_takes(ticking: bool) -> Result<(EndReason, Duration), Box<dyn Error>> {
     let (script, handover) = hold_script();
     let (fakes, pty) = holding(fake_pty(), script)?;
     let env = env_of(&fakes)?;
     let started = Instant::now();
-    let session = run_shell_session(order_of(SESSION, SHORT_MAX, IDLE_SECONDS)?, &env);
-    let (outcome, _platform) = ended_with_tick(session, handover, async |platform| {
-        for _turn in 0..FLOOD_FRAMES {
-            if pty.feed.send(Ok(b"noise".to_vec())).await.is_err() {
-                tracing::info!("the session no longer reads the output");
+    let session = run_shell_session(order_of(SESSION, LATE_LIMIT, MAX_SECONDS)?, &env);
+    let flood = tokio::spawn(feed_reads(pty.feed, FLOOD_READS, vec![PATTERN; READ_BYTES]));
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        for _turn in 0..TYPING_TURNS {
+            sleep(seconds(TICK_SECONDS)).await;
+            if ticking {
+                send(&mut platform, &Outgoing::Tick).await?;
             }
         }
         Ok(platform)
     })
     .await?;
-    assert_eq!(outcome.reason, EndReason::MaxSeconds);
-    assert!(started.elapsed() >= seconds(u64::from(SHORT_MAX)));
-    Ok(())
+    flood.abort();
+    Ok((outcome.reason, started.elapsed()))
 }
 
 
 #[tokio::test(start_paused = true)]
-async fn data_over_the_frame_size_is_sealed_in_frames_of_at_most_the_codec_bound() -> TestResult {
+async fn an_attach_that_takes_no_frames_ends_at_max_seconds_or_dead_when_the_platform_is_silent() -> TestResult {
+    let limited = seconds(u64::from(LATE_LIMIT) + FLUSH + FLUSH);
+    assert_eq!(output_nobody_takes(true).await?, (EndReason::MaxSeconds, limited));
+    assert_eq!(output_nobody_takes(false).await?.0, EndReason::Dead);
+    Ok(())
+}
+
+
+/// Feeds the same read `count` times and returns how many the session took before it was gone.
+async fn feed_reads(feed: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>, count: usize, read: Vec<u8>) -> usize {
+    let mut taken = 0;
+    for _turn in 0..count {
+        if feed.send(Ok(read.clone())).await.is_ok() {
+            taken += 1;
+        }
+    }
+    taken
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn data_over_the_pace_is_sealed_in_frames_of_at_most_the_pace() -> TestResult {
     let (script, handover) = hold_script();
     let (fakes, pty) = holding(fake_pty(), script)?;
     let env = env_of(&fakes)?;
     let session = run_shell_session(default_order()?, &env);
     let (outcome, mut platform) = ended_with_tick(session, handover, async |mut platform| {
         recv_data(&mut platform).await?;
-        pty.feed.send(Ok(vec![PATTERN; MAX_SHELL_DATA_BYTES + REST_BYTES])).await?;
-        assert_eq!(recv_data(&mut platform).await?.len(), MAX_SHELL_DATA_BYTES);
+        pty.feed.send(Ok(vec![PATTERN; PACE_FRAME_BYTES + REST_BYTES])).await?;
+        assert_eq!(recv_data(&mut platform).await?.len(), PACE_FRAME_BYTES);
         assert_eq!(recv_data(&mut platform).await?.len(), REST_BYTES);
         send(&mut platform, &Outgoing::End { reason: 1 }).await?;
         Ok(platform)
@@ -905,5 +1021,659 @@ async fn a_platform_that_goes_silent_after_the_first_tick_ends_dead() -> TestRes
     let (outcome, platform) = ended_with_tick(session, handover, async |platform| Ok(platform)).await?;
     drop(platform);
     assert_eq!(outcome.reason, EndReason::Dead);
+    Ok(())
+}
+
+
+fn interval() -> Duration {
+    Duration::from_millis(PACE_INTERVAL_MILLIS)
+}
+
+
+/// The data frames that arrive within `length`, each with its instant and size; the platform ticks every `TICK_SECONDS`.
+async fn frames_during(platform: &mut Platform, length: Duration) -> Result<Vec<(Instant, usize)>, Box<dyn Error>> {
+    let until = Instant::now() + length;
+    let mut ticked = Instant::now();
+    let mut found = Vec::new();
+    while Instant::now() < until && found.len() < FLOOD_READS {
+        if ticked.elapsed() >= seconds(TICK_SECONDS) {
+            send(platform, &Outgoing::Tick).await?;
+            ticked = Instant::now();
+        }
+        if let Ok(Message::Data(bytes)) = timeout(seconds(1), recv(platform)).await.unwrap_or_else(|_quiet| Err("quiet".into())) {
+            found.push((Instant::now(), bytes.len()));
+        }
+    }
+    Ok(found)
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn one_byte_reads_are_sent_as_one_frame_per_interval() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        sleep(seconds(1)).await;
+        let fed = Instant::now();
+        for i in 0..SINGLE_READS {
+            pty.feed.send(Ok(vec![u8::try_from(i)?])).await?;
+        }
+        let mut shown = recv_data(&mut platform).await?;
+        assert_eq!(fed.elapsed(), Duration::ZERO);
+        shown.extend(recv_data(&mut platform).await?);
+        assert_eq!(fed.elapsed(), interval());
+        assert_eq!(shown, (0..SINGLE_READS).map(u8::try_from).collect::<Result<Vec<_>, _>>()?);
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_never_passes_the_pace() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let flood = tokio::spawn(feed_reads(pty.feed, FLOOD_READS, vec![PATTERN; READ_BYTES]));
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        let steady = frames_during(&mut platform, seconds(FLOOD_SECONDS)).await?;
+        assert!(steady.len() > OUTBOUND_FRAMES);
+        assert!(steady.iter().all(|(_at, size)| *size <= PACE_BYTES_PINNED));
+        assert!(steady
+            .iter()
+            .zip(steady.iter().skip(1))
+            .all(|((before, _), (after, _))| after.duration_since(*before) >= interval()));
+        sleep(seconds(STALL_SECONDS)).await;
+        let resumed = Instant::now();
+        let after_stall = frames_during(&mut platform, seconds(1)).await?;
+        let bunched = after_stall.iter().filter(|(at, _size)| at.duration_since(resumed) < interval()).count();
+        assert_eq!(bunched, OUTBOUND_FRAMES + 1);
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        Ok(platform)
+    })
+    .await?;
+    flood.abort();
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+#[test]
+fn the_limits_the_pace_rests_on_are_pinned() -> TestResult {
+    assert_eq!(SHELL_EXIT_FLUSH_SECONDS, FLUSH_PINNED);
+    assert_eq!(TICK_SECONDS, TICK_PINNED);
+    assert_eq!(TICK_DEAD_SECONDS, DEAD_PINNED);
+    assert_eq!((OUTBOUND_FRAMES, INBOUND_FRAMES), QUEUES_PINNED);
+    Ok(())
+}
+
+
+#[test]
+fn the_pace_stays_far_below_the_limits_of_the_gateway() -> TestResult {
+    assert_eq!(PACE_FRAME_BYTES, PACE_BYTES_PINNED);
+    assert_eq!(PACE_INTERVAL_MILLIS, PACE_MILLIS_PINNED);
+    let millis = u64::try_from(seconds(1).as_millis())?;
+    let frames = millis / PACE_INTERVAL_MILLIS;
+    let rate = u64::from(MAX_SHELL_FRAMES_PER_SECOND);
+    assert!(frames <= rate / MARGIN);
+    assert!(frames * TICK_DEAD_SECONDS < rate);
+    let longest = u64::from(MAX_SHELL_SECONDS);
+    let unpaced = longest / TICK_SECONDS + longest / SHELL_KEEPALIVE_SECONDS;
+    assert!(frames * longest + unpaced < MAX_SHELL_FRAMES_PER_SESSION);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_pty_is_not_read_while_a_frame_is_pending() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        let mut taken = 0;
+        for _turn in 0..SINGLE_READS {
+            if timeout(Duration::from_secs(1), pty.feed.send(Ok(vec![PATTERN; READ_BYTES])))
+                .await
+                .is_ok()
+            {
+                taken += 1;
+            } else {
+                send(&mut platform, &Outgoing::Tick).await?;
+            }
+        }
+        let reads_per_frame = PACE_FRAME_BYTES / READ_BYTES;
+        assert_eq!(taken, 1 + (OUTBOUND_FRAMES - 1) * reads_per_frame + reads_per_frame + FEED_DEPTH);
+        send(&mut platform, &Outgoing::Data(b"x")).await?;
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+/// Output whose every position is told apart from its neighbours.
+fn pattern(length: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok((0..length)
+        .map(|i| u8::try_from((i + i / PATTERN_PERIOD) % PATTERN_PERIOD))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+
+async fn feed_mixed(feed: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>, whole: Vec<u8>) {
+    let mut rest = whole.as_slice();
+    for size in MIXED_READS.iter().cycle().take(MIXED_BYTES) {
+        if !rest.is_empty() {
+            let (read, after) = rest.split_at(rest.len().min(*size));
+            rest = after;
+            if feed.send(Ok(read.to_vec())).await.is_err() {
+                tracing::info!("the session no longer reads the output");
+            }
+        }
+    }
+}
+
+
+/// Every data byte until the sealed end, then the counts of that end; the queue is closed behind it.
+async fn read_to_the_end(platform: &mut Platform) -> Result<(Vec<u8>, u8, u64), Box<dyn Error>> {
+    let mut shown = Vec::new();
+    let mut end = None;
+    for _frame in 0..MANY_FRAMES {
+        if end.is_none() {
+            match timeout(seconds(TICK_SECONDS + 1), recv(platform)).await?? {
+                Message::Data(bytes) => shown.extend_from_slice(&bytes),
+                Message::End { reason, bytes, .. } => end = Some((reason, bytes)),
+                Message::Tick => {}
+                Message::Resize { .. } => Err("a resize from the agent")?,
+            }
+        }
+    }
+    let (reason, bytes) = end.ok_or("no end")?;
+    assert!(platform.from_agent.next().await.is_none());
+    Ok((shown, reason, bytes))
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn every_byte_read_reaches_the_platform_in_order() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let order = default_order()?;
+    let mut expected = shell_banner(&order, AGENT);
+    let whole = pattern(MIXED_BYTES)?;
+    expected.extend_from_slice(&whole);
+    let session = run_shell_session(order, &env);
+    let feeder = tokio::spawn(feed_mixed(pty.feed, whole));
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        let (shown, reason, bytes) = read_to_the_end(&mut platform).await?;
+        assert_eq!(reason, END_EXITED);
+        assert_eq!(bytes, u64::try_from(expected.len())?);
+        assert!(shown == expected);
+        Ok(platform)
+    })
+    .await?;
+    feeder.await?;
+    assert_eq!(outcome.reason, EndReason::ShellExited);
+    Ok(())
+}
+
+
+/// A session past its gate and its banner, to be driven one step at a time.
+async fn live_session() -> Result<(Live, Platform, Rest), Box<dyn Error>> {
+    let (script, handover) = hold_script();
+    let fakes = fakes_with(forbidden_spawn, script)?;
+    let env = env_of(&fakes)?;
+    let claimed = ClaimedShell {
+        secret: new_shell_secret(fixed_fill)?,
+        tenant: TENANT.to_owned(),
+        agent_id: AGENT.to_owned(),
+    };
+    let channel = Endpoint::from_static(LAZY).connect_lazy();
+    let mut wire = attach_wire(channel, SESSION, open_frames(claimed, SESSION)?, &env);
+    let platform = handover.await?;
+    let Pty {
+        handle,
+        feed,
+        typed,
+        exit,
+        latest,
+        wakes: _wakes,
+    } = fake_pty();
+    let far = Instant::now() + seconds(u64::from(MAX_SECONDS));
+    wire.tick_at = far;
+    wire.limit = Limit {
+        at: far,
+        reason: EndReason::MaxSeconds,
+    };
+    let live = Live {
+        wire,
+        pty: handle,
+        typed: None,
+        idle: seconds(u64::from(MAX_SECONDS)),
+        idle_at: far,
+        dead_at: far,
+    };
+    sleep(seconds(1)).await;
+    Ok((live, platform, Rest { feed, typed, exit, latest }))
+}
+
+
+fn type_now(platform: &mut Platform, text: &[u8]) -> TestResult {
+    let frame = sealed(&mut platform.frames, &Outgoing::Data(text))?;
+    Ok(platform.to_agent.try_send(frame)?)
+}
+
+
+fn free_places(live: &Live) -> usize {
+    live.wire.outbound.capacity()
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_byte_goes_before_waiting_output() -> TestResult {
+    let (mut live, mut platform, mut pty) = live_session().await?;
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    type_now(&mut platform, b"x")?;
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!((live.typed.is_some(), free_places(&live)), (true, OUTBOUND_FRAMES));
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!(pty.typed.try_recv()?, b"x");
+    assert_eq!((live.typed.is_some(), free_places(&live)), (false, OUTBOUND_FRAMES));
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!((live.wire.pending.is_empty(), free_places(&live)), (true, OUTBOUND_FRAMES - 1));
+    assert_eq!(recv_data(&mut platform).await?, LAST_WORDS);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn waiting_output_goes_before_a_read_and_a_read_before_a_tick() -> TestResult {
+    let (mut live, mut platform, pty) = live_session().await?;
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    pty.feed.try_send(Ok(b"later".to_vec()))?;
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!((live.wire.pending.is_empty(), free_places(&live)), (true, OUTBOUND_FRAMES - 1));
+    assert_eq!(recv_data(&mut platform).await?, LAST_WORDS);
+    live.wire.tick_at = Instant::now() - seconds(1);
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert_eq!((live.wire.pending.to_vec(), free_places(&live)), (b"later".to_vec(), OUTBOUND_FRAMES));
+    assert_eq!(step(&mut live).await, Ok(()));
+    assert!(matches!(recv(&mut platform).await?, Message::Tick));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn each_end_goes_before_the_next_one_and_before_the_typed_input() -> TestResult {
+    let (mut live, mut platform, mut pty) = live_session().await?;
+    let past = Instant::now() - seconds(1);
+    let far = live.idle_at;
+    live.wire.limit.at = past;
+    live.idle_at = past;
+    live.dead_at = past;
+    live.wire.attach = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async { Ok(ShellClientEnd::Dead) }));
+    pty.exit.send(()).map_err(|()| "exit receiver gone")?;
+    type_now(&mut platform, b"x")?;
+    sleep(seconds(1)).await;
+    assert_eq!(step(&mut live).await, Err(EndReason::MaxSeconds));
+    live.wire.limit.at = far;
+    assert_eq!(step(&mut live).await, Err(EndReason::Idle));
+    live.idle_at = far;
+    assert_eq!(step(&mut live).await, Err(EndReason::Dead));
+    live.dead_at = far;
+    assert_eq!(step(&mut live).await, Err(EndReason::Attached(ShellClientEnd::Dead)));
+    assert!(pty.typed.try_recv().is_err());
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_exit_goes_before_a_typed_item_that_has_room() -> TestResult {
+    let (mut live, _platform, mut pty) = live_session().await?;
+    live.typed = Some(Box::new(b"x".to_vec()));
+    pty.exit.send(()).map_err(|()| "exit receiver gone")?;
+    drop(pty.feed);
+    assert_eq!(step(&mut live).await, Err(EndReason::ShellExited));
+    assert!(pty.typed.try_recv().is_err());
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_step_with_nothing_ready_waits() -> TestResult {
+    let (mut live, _platform, _pty) = live_session().await?;
+    assert!(timeout(seconds(1), step(&mut live)).await.is_err());
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_flush_with_nothing_left_to_read_or_send_is_over_at_once() -> TestResult {
+    let (mut live, mut platform, pty) = live_session().await?;
+    drop(pty.feed);
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    assert_eq!(flush_step(&mut live, true).await, Ok(true));
+    assert_eq!(recv_data(&mut platform).await?, LAST_WORDS);
+    assert_eq!(flush_step(&mut live, true).await, Ok(false));
+    assert_eq!(flush_step(&mut live, false).await, Err(EndReason::ShellExited));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_flush_does_not_read_while_a_frame_is_pending() -> TestResult {
+    let (mut live, _platform, pty) = live_session().await?;
+    live.wire.pending.resize(PACE_FRAME_BYTES, PATTERN);
+    live.wire.send_at = Instant::now() + interval();
+    pty.feed.try_send(Ok(LAST_WORDS.to_vec()))?;
+    assert_eq!(flush_step(&mut live, true).await, Ok(true));
+    assert_eq!((live.wire.pending.len(), free_places(&live)), (0, OUTBOUND_FRAMES - 1));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_refuses_an_item_ends_the_session() -> TestResult {
+    let (mut live, platform, pty) = live_session().await?;
+    for _frame in 0..OUTBOUND_FRAMES {
+        assert_eq!(queue_frame(&mut live.wire, &Outgoing::Tick), Ok(()));
+    }
+    assert_eq!(queue_frame(&mut live.wire, &Outgoing::Tick), Err(EndReason::AttachFailed));
+    drop(platform.from_agent);
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    assert_eq!(step(&mut live).await, Err(EndReason::AttachFailed));
+    drop(pty.typed);
+    live.typed = Some(Box::new(b"x".to_vec()));
+    assert_eq!(step(&mut live).await, Err(EndReason::ShellGone));
+    assert_eq!(hand_over(&mut live), Err(EndReason::ShellGone));
+    assert_eq!(hand_over(&mut live), Ok(()));
+    assert_eq!(put(&live.pty.input, Vec::new(), EndReason::ShellGone), Err(EndReason::ShellGone));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_paste_into_a_program_that_echoes_does_not_stop_the_output() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, mut pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |platform| {
+        let Platform {
+            mut frames,
+            mut from_agent,
+            to_agent,
+        } = platform;
+        from_agent.next().await.ok_or("no banner")??;
+        let paste = (0..PASTE_ITEMS)
+            .map(|i| sealed(&mut frames, &Outgoing::Data(format!("item {i}").as_bytes())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sink = to_agent.clone();
+        let paster = tokio::spawn(async move {
+            for frame in paste {
+                sink.send(frame).await?;
+            }
+            Ok::<_, tokio::sync::mpsc::error::SendError<Vec<u8>>>(())
+        });
+        sleep(seconds(1)).await;
+        assert!(!paster.is_finished());
+        for _turn in 0..EXIT_READS {
+            pty.feed.send(Ok(b"echo".to_vec())).await?;
+            timeout(seconds(1), from_agent.next()).await?.ok_or("no output")??;
+        }
+        assert!(!paster.is_finished());
+        for i in 0..PASTE_ITEMS {
+            assert_eq!(pty.typed.recv().await, Some(format!("item {i}").into_bytes()));
+        }
+        paster.await??;
+        to_agent.send(sealed(&mut frames, &Outgoing::End { reason: 1 })?).await?;
+        Ok(Platform {
+            frames,
+            from_agent,
+            to_agent,
+        })
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+/// Floods the output until neither the frame queue nor the pending output has room.
+async fn fill_the_output(feed: &tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>) -> TestResult {
+    let mut full = false;
+    for _turn in 0..SINGLE_READS {
+        if !full {
+            full = timeout(seconds(1), feed.send(Ok(vec![PATTERN; READ_BYTES])))
+                .await
+                .map(|sent| sent.is_err())
+                .unwrap_or(true);
+        }
+    }
+    assert!(full);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn output_that_cannot_leave_does_not_stop_the_input() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, mut pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        fill_the_output(&pty.feed).await?;
+        send(&mut platform, &Outgoing::Data(b"x")).await?;
+        assert_eq!(timeout(seconds(1), pty.typed.recv()).await?, Some(b"x".to_vec()));
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+async fn both_queues_full(limits: (u32, u32)) -> Result<(EndReason, Duration), Box<dyn Error>> {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let started = Instant::now();
+    let session = run_shell_session(order_of(SESSION, limits.0, limits.1)?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        for _item in 0..FEED_DEPTH + INBOUND_FRAMES + 1 {
+            send(&mut platform, &Outgoing::Data(b"x")).await?;
+        }
+        fill_the_output(&pty.feed).await?;
+        Ok(platform)
+    })
+    .await?;
+    drop(pty.typed);
+    Ok((outcome.reason, started.elapsed()))
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_limits_end_a_session_whose_two_queues_are_full() -> TestResult {
+    let given_up = seconds(u64::from(EARLY_LIMIT) + FLUSH + FLUSH);
+    assert_eq!(both_queues_full((EARLY_LIMIT, LATE_LIMIT)).await?, (EndReason::MaxSeconds, given_up));
+    assert_eq!(both_queues_full((LATE_LIMIT, EARLY_LIMIT)).await?, (EndReason::Idle, given_up));
+    Ok(())
+}
+
+
+async fn input_ready_at_the_limit(limits: (u32, u32)) -> Result<EndReason, Box<dyn Error>> {
+    let (script, handover) = hold_script();
+    let (fakes, mut pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(order_of(SESSION, limits.0, limits.1)?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        type_now(&mut platform, b"x")?;
+        advance(seconds(u64::from(EARLY_LIMIT) + 1)).await;
+        Ok(platform)
+    })
+    .await?;
+    assert!(pty.typed.try_recv().is_err());
+    Ok(outcome.reason)
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_reached_with_input_ready_wins() -> TestResult {
+    assert_eq!(input_ready_at_the_limit((EARLY_LIMIT, LATE_LIMIT)).await?, EndReason::MaxSeconds);
+    assert_eq!(input_ready_at_the_limit((LATE_LIMIT, EARLY_LIMIT)).await?, EndReason::Idle);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_platform_still_ends_dead_while_output_flows() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let started = Instant::now();
+    let session = run_shell_session(order_of(SESSION, MAX_SECONDS, LATE_LIMIT)?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        for _turn in 0..NEAR_DEAD {
+            sleep(seconds(1)).await;
+            pty.feed.send(Ok(LAST_WORDS.to_vec())).await?;
+            assert_eq!(recv_data(&mut platform).await?, LAST_WORDS);
+        }
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::Dead);
+    assert_eq!(started.elapsed(), seconds(TICK_DEAD_SECONDS));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_exit_sends_everything_read_before_the_end() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let order = default_order()?;
+    let banner = shell_banner(&order, AGENT);
+    let whole = pattern(EXIT_READS * READ_BYTES)?;
+    let session = run_shell_session(order, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        assert_eq!(recv_data(&mut platform).await?, banner);
+        for read in whole.chunks(READ_BYTES) {
+            pty.feed.try_send(Ok(read.to_vec()))?;
+        }
+        pty.exit.send(()).map_err(|()| "exit receiver gone")?;
+        drop(pty.feed);
+        let exited = Instant::now();
+        let (shown, reason, bytes) = read_to_the_end(&mut platform).await?;
+        assert!(shown == whole);
+        assert_eq!(reason, END_EXITED);
+        assert_eq!(bytes, u64::try_from(banner.len() + whole.len())?);
+        assert!(exited.elapsed() >= interval() + interval());
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::ShellExited);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_forced_end_sends_the_pending_bytes_first() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(default_order()?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        pty.feed.send(Ok(b"first".to_vec())).await?;
+        assert_eq!(recv_data(&mut platform).await?, b"first");
+        let left = Instant::now();
+        pty.feed.send(Ok(LAST_WORDS.to_vec())).await?;
+        sleep(Duration::from_millis(1)).await;
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        let (shown, reason, _bytes) = read_to_the_end(&mut platform).await?;
+        assert_eq!((shown.as_slice(), reason), (LAST_WORDS, END_PLATFORM));
+        assert!(left.elapsed() < interval());
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_last_words_are_the_pending_output_then_one_end() -> TestResult {
+    let (mut live, mut platform, _pty) = live_session().await?;
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    live.wire.send_at = Instant::now() + seconds(1);
+    assert_eq!(last_words(&mut live.wire, EndReason::Idle, END_IDLE).await, Ok(()));
+    assert_eq!(free_places(&live), OUTBOUND_FRAMES - LAST_FRAMES);
+    assert_eq!(recv_data(&mut platform).await?, LAST_WORDS);
+    assert!(matches!(recv(&mut platform).await?, Message::End { reason: END_IDLE, .. }));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn an_end_that_cannot_be_sent_gives_up_after_the_flush_time() -> TestResult {
+    let (mut live, platform, _pty) = live_session().await?;
+    for _frame in 0..OUTBOUND_FRAMES {
+        assert_eq!(queue_frame(&mut live.wire, &Outgoing::Tick), Ok(()));
+    }
+    live.wire.pending.extend_from_slice(LAST_WORDS);
+    let started = Instant::now();
+    let reason = finish(Stopped {
+        reason: EndReason::Idle,
+        wire: live.wire,
+    })
+    .await;
+    assert_eq!(reason, EndReason::Idle);
+    assert_eq!(started.elapsed(), seconds(FLUSH + FLUSH));
+    drop(platform);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_tick_leaves_when_nothing_else_does() -> TestResult {
+    let (script, handover) = hold_script();
+    let (fakes, pty) = holding(fake_pty(), script)?;
+    let env = env_of(&fakes)?;
+    let session = run_shell_session(order_of(SESSION, MAX_SECONDS, MAX_SECONDS)?, &env);
+    let (outcome, _platform) = ended_with_tick(session, handover, async |mut platform| {
+        recv_data(&mut platform).await?;
+        for _tick in 0..QUIET_TICKS {
+            let quiet = Instant::now();
+            assert!(matches!(recv(&mut platform).await?, Message::Tick));
+            assert_eq!(quiet.elapsed(), seconds(TICK_SECONDS));
+            send(&mut platform, &Outgoing::Tick).await?;
+        }
+        for _turn in 0..OUTPUT_TURNS {
+            sleep(seconds(1)).await;
+            pty.feed.send(Ok(LAST_WORDS.to_vec())).await?;
+            assert!(matches!(recv(&mut platform).await?, Message::Data(_output)));
+            send(&mut platform, &Outgoing::Tick).await?;
+        }
+        send(&mut platform, &Outgoing::End { reason: 1 }).await?;
+        Ok(platform)
+    })
+    .await?;
+    assert_eq!(outcome.reason, EndReason::PlatformEnded);
     Ok(())
 }
