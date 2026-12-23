@@ -99,3 +99,7 @@ pub type SendFn = fn(&crate::settings::TransportSettings, &crate::model::Channel
 
 /// The dispatch of one round, run after the poll while the lease is held.
 pub type DispatchHook<'hook> = &'hook dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'hook>>;
+
+
+/// The records of the stack watch, by service name or reserved name.
+pub type StackRecords = std::collections::BTreeMap<String, crate::stack_model::ServiceRecord>;
