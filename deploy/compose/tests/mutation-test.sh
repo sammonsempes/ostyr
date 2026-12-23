@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/mutation-test.sh static
 #        deploy/compose/tests/mutation-test.sh parsed
+#        deploy/compose/tests/mutation-test.sh drift   (seconds, no Docker: every expected check name, mutation anchor and compose-lab.sh mount list)
 # MUTATION_TEST_ONLY=<regex on the mutant name> runs only the matching mutants and does not print the full-proof line.
 # MUTATION_TEST_JOBS=<n> runs n mutants at once (default: online CPUs halved, 1 to 16); the output is printed in the fixed mutant order.
 # MUTATION_TEST_TIMEOUT=<seconds> is the hang guard of each mutant (default 600): a mutant over it is "FAIL <name>: timed out".
@@ -42,7 +43,7 @@ readonly DETECTION_HARD="the detection service is hardened, runs as 65526 and ho
 readonly DETECTION_SECRETS="the detection settings file names only its own secrets and state directory"
 readonly DETECTION_USER="the detection settings file names its own NATS user, durable and the postgres sink"
 readonly DETECTION_MAPPING="the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation"
-readonly DETECTION_V0="the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by"
+readonly DETECTION_V0="the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by, and five group-by lines in all"
 readonly NATSINIT_HARD="the natsinit service is hardened, runs as 65525 and holds only the CA and its admin password copy"
 readonly NATSINIT_DRIFT="natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing"
 readonly PLATFORM_PW_ONLY="the platform NATS password is mounted only into the platform service and init.sh makes it"
@@ -89,6 +90,9 @@ readonly INGEST_SECRETS="the ingest settings files name only their own secrets a
 readonly INGEST_USERS="the ingest settings files name their own ClickHouse and NATS users"
 readonly ROUTINE_WIRING="the routine seed and keys file reach only the platform and the module file and NATS settings name them"
 readonly ROUTINE_RERUN="the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun"
+readonly ROUTINE_UPGRADE="an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched"
+readonly COMMAND_RECOVERY="a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed"
+readonly PG_SIZED="PostgreSQL max_connections is 200, once, above the sum of every client budget (the table names every client of compose.yaml, the platform and zitadel rows are read from their files)"
 readonly ROUTINE_DERIVE="the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text"
 readonly NATS_GOLDEN="the nats.conf written by the real init.sh equals the committed golden file"
 readonly NATS_REFUSES="init.sh refuses an existing nats.conf that is not its own rendering, by name"
@@ -219,7 +223,7 @@ readonly ENTRYPOINT="the entrypoint script lines appear once, right after its -e
 readonly STRAY="no other compose file or .env is in the project directory"
 readonly INTERPOLATION="compose.yaml interpolates no variable outside the entrypoint script"
 readonly EXTRA_PORT=$'services:\n  postgres:\n    ports:\n      - "5000:5000"\n'
-readonly MODE="${1:?usage: mutation-test.sh static|parsed}"
+readonly MODE="${1:?usage: mutation-test.sh static|parsed|drift}"
 readonly MUTANT_PREFIX="mutant-"
 readonly TIMED_OUT_MARK="@@mutant timed out@@"
 readonly REJECTED_MARK="@@compose rejected the mutant@@"
@@ -242,6 +246,10 @@ mkdir -p "$COMPOSE_DIR/../../target"
 RUN_ROOT="$(mktemp -d "$COMPOSE_DIR/../../target/mutants.$$.XXXXXX")"
 readonly RUN_ROOT
 trap 'rm -rf "$RUN_ROOT"' EXIT
+if [[ "$MODE" != static && "$MODE" != parsed && "$MODE" != drift ]]; then
+    printf 'usage: mutation-test.sh static|parsed|drift\n' >&2
+    exit 2
+fi
 sequence=0
 job_ids=()
 job_names=()
@@ -342,12 +350,15 @@ declare -A STATIC_REFUSAL=(
     [crowdsec_on_default]="$CROWDSEC_NETS" [crowdsec_extra_network]="$CROWDSEC_NETS" [waf_cs_not_internal]="$CROWDSEC_NETS" [crowdsec_published_port]="$CROWDSEC_NETS"
     [key_in_environment]="$BOUNCER_MOUNTS" [key_mounted_in_wafapply]="$BOUNCER_MOUNTS" [bouncer_mount_writable]="$BOUNCER_MOUNTS" [waf_init_wait_dropped]="$BOUNCER_MOUNTS"
     [crowdsecinit_has_network]="$CROWDSECINIT_HARD" [crowdsecinit_restart]="$CROWDSECINIT_HARD" [crowdsec_writable_rootfs]="$CROWDSEC_HARD" [crowdsec_cap_added]="$CROWDSEC_HARD"
-    [waflog_rw_in_crowdsec]="$CROWDSEC_HARD" [waflog_not_tmpfs]="the volume and secret definitions are exactly the expected ones" [waflog_size_removed]="the volume and secret definitions are exactly the expected ones"
+    [waflog_rw_in_crowdsec]="$CROWDSEC_HARD" [waflog_not_tmpfs]="the volume and secret definitions are exactly the expected ones" [waflog_size_removed]="the volume and secret definitions are exactly the expected ones" [wafownlog_not_tmpfs]="the volume and secret definitions are exactly the expected ones" [wafownlog_size_removed]="the volume and secret definitions are exactly the expected ones"
     [waflog_copy_up]="$BOUNCER_MOUNTS" [waflog_in_wafapply]="$WAFAPPLY_HARD" [wafapply_stand_in_dropped]="$WAFAPPLY_HARD" [waflog_in_other_service]="$WAFLOG_PINNED"
     [crowdsec_group_add_extra]="$CROWDSEC_HARD" [crowdsec_group_add_dropped]="$CROWDSEC_HARD" [waf_log_cap_dropped]="$WAFLOG_PINNED" [waf_log_cap_raised]="$WAFLOG_PINNED"
     [crowdsec_start_unordered]="$CROWDSEC_HARD" [waf_start_unordered]="$BOUNCER_MOUNTS" [waflogkeep_root]="$WAFLOGKEEP_HARD" [waflogkeep_crowdsec_uid]="$WAFLOGKEEP_HARD"
     [waflogkeep_has_network]="$WAFLOGKEEP_HARD" [waflogkeep_restart_dropped]="$WAFLOGKEEP_HARD" [waflogkeep_unhealthy_check_dropped]="$WAFLOGKEEP_HARD" [waflogkeep_writable_rootfs]="$WAFLOGKEEP_HARD"
     [crowdsec_mode_mount_dropped]="$CROWDSEC_HARD" [crowdsec_mode_mount_rw]="$CROWDSEC_HARD" [crowdsec_root_user]="$CROWDSEC_HARD" [crowdsec_health_tuned]="$CROWDSEC_HARD" [crowdsec_probe_timeout_wrapper_dropped]="$CROWDSEC_HARD" [crowdsec_probe_compose_timeout_short]="$CROWDSEC_HARD" [crowdsec_logging_dropped]="$CROWDSEC_HARD" [wafapply_depends_on_crowdsec_healthy]="$WAFAPPLY_HARD" [waf_health_needs_crowdsec]="$BOUNCER_MOUNTS"
+    [wafownlogkeep_removed]="$WAFLOG_PINNED" [crowdsec_own_wait_dropped]="$CROWDSEC_HARD" [crowdsec_own_log_writable]="$CROWDSEC_HARD" [wafownlogkeep_on_waflog]="$WAFLOG_PINNED"
+    [max_connections_dropped]="$PG_SIZED" [max_connections_lowered]="$PG_SIZED" [max_connections_later_override]="$PG_SIZED" [max_connections_later_dash]="$PG_SIZED" [max_connections_short_option]="$PG_SIZED"
+    [own_key_as_subpath]="$CROWDSECINIT_HARD" [own_key_volume_dropped]="$CROWDSECINIT_HARD"
     [chschema_image_other]="$CH_ONE_IMAGE" [chschema_anonymous_volume]="the chschema service keeps its data and log directories on tmpfs"
 )
 for heartbeat_service in playbooks certs grc attackpaths hunt oncall metricalerts synthetic statuspage sla vuln; do
@@ -408,7 +419,7 @@ declare -A PARSED_REFUSAL=()
 for mutant in "${!STATIC_REFUSAL[@]}"; do
     PARSED_REFUSAL[$mutant]="$PARSED"
 done
-unset 'PARSED_REFUSAL[sla_secret_clickhouse_slametrics]' 'PARSED_REFUSAL[relay_network_mode_host]' 'PARSED_REFUSAL[network_mode_host]' 'PARSED_REFUSAL[dollar_default]' 'PARSED_REFUSAL[esc_secopt]' 'PARSED_REFUSAL[esc_pgcmd]' 'PARSED_REFUSAL[esc_tmpfs]' 'PARSED_REFUSAL[env_passthrough]' 'PARSED_REFUSAL[bin_capadd]' 'PARSED_REFUSAL[bin_pgsecret]' 'PARSED_REFUSAL[bin_platform_cmd]' 'PARSED_REFUSAL[flow_anchor]' 'PARSED_REFUSAL[flow_alias]' 'PARSED_REFUSAL[healthcheck_argument_interpolated]'
+unset 'PARSED_REFUSAL[sla_secret_clickhouse_slametrics]' 'PARSED_REFUSAL[relay_network_mode_host]' 'PARSED_REFUSAL[network_mode_host]' 'PARSED_REFUSAL[dollar_default]' 'PARSED_REFUSAL[esc_secopt]' 'PARSED_REFUSAL[esc_pgcmd]' 'PARSED_REFUSAL[esc_tmpfs]' 'PARSED_REFUSAL[env_passthrough]' 'PARSED_REFUSAL[bin_capadd]' 'PARSED_REFUSAL[bin_pgsecret]' 'PARSED_REFUSAL[bin_platform_cmd]' 'PARSED_REFUSAL[flow_anchor]' 'PARSED_REFUSAL[flow_alias]' 'PARSED_REFUSAL[healthcheck_argument_interpolated]' 'PARSED_REFUSAL[wafownlogkeep_removed]'
 for mutant in "${!STRAY_REFUSAL[@]}"; do
     PARSED_REFUSAL[$mutant]="$PARSED"
 done
@@ -492,8 +503,13 @@ report() {
 static_run() {
     local name="$1" output
     selected "$1" || return 0
-    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_COMPOSE_FILE="$2/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
-    report "static $name" "$output" "${STATIC_REFUSAL[$name]}"
+    if [[ ! -s "$2/$name.yaml" ]] || cmp -s "$COMPOSE_DIR/compose.yaml" "$2/$name.yaml"; then
+        printf 'FAIL static %s: the mutation changed nothing\n' "$name"
+        failures=$((failures + 1))
+    else
+        output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_COMPOSE_FILE="$2/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
+        report "static $name" "$output" "${STATIC_REFUSAL[$name]}"
+    fi
 }
 
 stray_static_run() {
@@ -583,8 +599,13 @@ enabled_without_secret_run() {
     cp -r "$COMPOSE_DIR/config" "$scratch/config-$name"
     sed -i 's|^  enabled: false$|  enabled: true|' "$scratch/config-$name/oncall.yaml"
     sed '/^      - source: oncall_discord_webhook$/,/^        target: \/run\/secrets\/oncall-channels\/discord$/d' "$COMPOSE_DIR/compose.yaml" >"$scratch/$name.yaml"
-    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" STATIC_TEST_COMPOSE_FILE="$scratch/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
-    report "static $name" "$output" "$expected"
+    if cmp -s "$COMPOSE_DIR/config/oncall.yaml" "$scratch/config-$name/oncall.yaml" || cmp -s "$COMPOSE_DIR/compose.yaml" "$scratch/$name.yaml"; then
+        printf 'FAIL config %s: the mutation changed nothing\n' "$name"
+        failures=$((failures + 1))
+    else
+        output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" STATIC_TEST_COMPOSE_FILE="$scratch/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
+        report "static $name" "$output" "$expected"
+    fi
 }
 
 webhook_in_config_run() {
@@ -633,7 +654,7 @@ file_static_runs() {
     launch file_static_run natsinit_orders_age_changed STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^readonly ORDERS_MAX_AGE=330s|readonly ORDERS_MAX_AGE=600s|' "$NATSINIT_DRIFT"
     launch file_static_run natsinit_max_consumers_dropped STATIC_TEST_NATS_INIT_FILE "$natsinit" 's| --max-consumers="$max_consumers"||' "$NATSINIT_DRIFT"
     launch file_static_run nats_platform_publish_widened STATIC_TEST_INIT_FILE "$init" 's|publish: { allow: \["$NATS_ORDERS_SUBJECT"\] }|publish: { allow: ["orders.>"] }|' "$NATS_GOLDEN"
-    launch file_static_run nats_platform_owner_dropped STATIC_TEST_INIT_FILE "$init" 's/ | nats_platform_password | command_routine_seed)/ | command_routine_seed)/' "$NATS_GOLDEN"
+    launch file_static_run nats_platform_owner_dropped STATIC_TEST_INIT_FILE "$init" 's/ | nats_platform_password | command_update_seed/ | command_update_seed/' "$NATS_GOLDEN"
     launch file_static_run routine_actions_emptied STATIC_TEST_INIT_FILE "$init" "s|^readonly ROUTINE_ACTIONS=.*|readonly ROUTINE_ACTIONS='[]'|" "$ROUTINE_WIRING"
     launch file_static_run routine_actions_widened STATIC_TEST_INIT_FILE "$init" "s|^readonly ROUTINE_ACTIONS=.*|readonly ROUTINE_ACTIONS='[ping, collect_status, isolate]'|" "$ROUTINE_WIRING"
     launch file_static_run routine_actions_line_dropped STATIC_TEST_INIT_FILE "$init" 's|    actions: %s\\n||' "$ROUTINE_RERUN"
@@ -645,13 +666,30 @@ file_static_runs() {
     launch file_static_run routine_prefix_byte_wrong STATIC_TEST_INIT_FILE "$init" 's|^readonly ED25519_PKCS8_PREFIX=302e|readonly ED25519_PKCS8_PREFIX=302f|' "$ROUTINE_DERIVE"
     launch file_static_run routine_bad_seed_accepted STATIC_TEST_INIT_FILE "$init" "s|^readonly ROUTINE_SEED_PATTERN=.*|readonly ROUTINE_SEED_PATTERN=\$'^.*\$'|" "$ROUTINE_RERUN"
     launch file_static_run routine_key_unchecked STATIC_TEST_INIT_FILE "$init" 's|"${content}x" != "$expected"|false|' "$ROUTINE_RERUN"
-    launch file_static_run routine_lone_file_accepted STATIC_TEST_INIT_FILE "$init" 's/^    elif is_present "$seed_file" || is_present "$keys_file"; then$/    elif false; then/' "$ROUTINE_RERUN"
+    launch file_static_run routine_lone_file_accepted STATIC_TEST_INIT_FILE "$init" 's/^    elif is_present "$keys_file" || \[\[ "$any_seed" -eq 1 \]\]; then$/    elif false; then/' "$ROUTINE_RERUN"
+    launch file_static_run update_seed_owner_dropped STATIC_TEST_INIT_FILE "$init" 's/ | command_update_seed | command_policy_seed | command_routine_seed)/ | command_policy_seed | command_routine_seed)/' "$ROUTINE_RERUN"
+    launch file_static_run policy_seed_mode_dropped STATIC_TEST_INIT_FILE "$init" 's/ | command_policy_seed | command_routine_seed) printf '"'"'400'"'"'/ | command_routine_seed) printf '"'"'400'"'"'/' "$ROUTINE_RERUN"
+    launch file_static_run command_seed_regenerated STATIC_TEST_INIT_FILE "$init" 's/^        if \[\[ -z "${command_seeds\[j\]:-}" \]\]; then$/        if true; then/' "$ROUTINE_RERUN"
+    launch file_static_run command_equal_seeds_accepted STATIC_TEST_INIT_FILE "$init" 's/^    check_distinct_seeds$/    true/' "$ROUTINE_RERUN"
+    launch file_static_run command_keys_in_place STATIC_TEST_INIT_FILE "$init" 's|mv -fT "$keys_temporary" "$keys_file"|cat "$keys_temporary" >"$keys_file"|' "$ROUTINE_UPGRADE"
+    launch file_static_run command_upgrade_any_old_file STATIC_TEST_INIT_FILE "$init" 's/"${content}x" != "$expected" || "$not_after" -ne/false || "$not_after" -ne/' "$ROUTINE_UPGRADE"
+    launch file_static_run command_update_key_from_routine_seed STATIC_TEST_INIT_FILE "$init" 's/derived_keys\[j\]="$(derive_public_key "${command_seeds\[j\]}")"/derived_keys[j]="$(derive_public_key "${command_seeds[0]}")"/' "$ROUTINE_RERUN"
+    launch file_static_run command_keys_not_replaced STATIC_TEST_INIT_FILE "$init" 's/^        if \[\[ "$command_keys_upgraded" -eq 1 \]\]; then$/        if false; then/' "$ROUTINE_UPGRADE"
+    launch file_static_run command_missing_seed_accepted STATIC_TEST_INIT_FILE "$init" 's/ \&\& "$missing" -eq 1 \]\]; then$/ \&\& "$missing" -eq 2 ]]; then/' "$ROUTINE_RERUN"
+    launch file_static_run command_update_seed_unchecked STATIC_TEST_INIT_FILE "$init" 's/if \[\[ "${seed_present\[j\]}" -eq 1 \]\]; then check_command_seed "$j"; else missing=1; fi/if [[ "${seed_present[j]}" -eq 1 ]]; then true; else missing=1; fi/' "$ROUTINE_RERUN"
+    launch file_static_run command_update_seed_printed_on_rerun STATIC_TEST_INIT_FILE "$init" '/^make_command_keys() {$/,/^}/s/^    not_before="$(date +%s)"$/    printf "debug %s\\n" "${command_seeds[1]:-}"\n&/' "$ROUTINE_RERUN"
+    launch file_static_run command_policy_seed_printed_at_end STATIC_TEST_INIT_FILE "$init" '/^make_command_keys() {$/,/^}/s/^    if \[\[ "$command_keys_upgraded" -eq 1 \]\]; then$/    if [[ "$command_keys_upgraded" -eq 1 ]]; then printf "debug %s\\n" "${command_seeds[2]}"; fi\n&/' "$ROUTINE_UPGRADE"
+    launch file_static_run command_recovery_names_two_files STATIC_TEST_INIT_FILE "$init" 's# "$SECRETS_DIR/${COMMAND_SEED_NAMES\[1\]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES\[2\]}" "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2# "" "" "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >\&2#' "$COMMAND_RECOVERY"
+    launch file_static_run command_recovery_exits_zero STATIC_TEST_INIT_FILE "$init" '/^refuse_command_files() {$/,/^}/s/^    exit 1$/    exit 0/' "$COMMAND_RECOVERY"
+    launch file_static_run command_recovery_recreate_unsaid STATIC_TEST_INIT_FILE "$init" '/^refuse_command_files() {$/,/^}/s/ --force-recreate platform/ platform/' "$COMMAND_RECOVERY"
+    launch file_static_run command_recovery_bundles_unsaid STATIC_TEST_INIT_FILE "$init" '/^refuse_command_files() {$/,/^}/s/, then issue and install every agent bundle again//' "$COMMAND_RECOVERY"
+    launch file_static_run command_force_recreate_unsaid STATIC_TEST_INIT_FILE "$init" 's/--force-recreate platform/up platform/' "$ROUTINE_UPGRADE"
     launch config_static_run commands_tls_first_dropped commands-nats.yaml '/^tls_first:/d' "$ROUTINE_WIRING"
     launch file_static_run nats_gateway_direct_get_widened STATIC_TEST_INIT_FILE "$init" 's|^readonly NATS_ORDERS_DIRECT_GET=.*$|readonly NATS_ORDERS_DIRECT_GET='"'"'$JS.API.DIRECT.GET.>'"'"'|' "$NATS_GOLDEN"
     launch file_static_run natsinit_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly NATSINIT_UID=65525$|readonly NATSINIT_UID=65526|' "$NATSINIT_INIT"
     launch file_static_run natsinit_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file nats_init_password nats_admin_password$|make_copy_file nats_init_password nats_gateway_password|' "$NATSINIT_INIT"
     launch file_static_run gateway_san_widened STATIC_TEST_INIT_FILE "$init" 's|DNS:gateway "$scratch"|DNS:gateway,DNS:platform "$scratch"|' "$GATEWAY_SAN"
-    launch file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
+    launch file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
     launch file_static_run compose_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  state:\n    image: x\n&|' "$INIT_SERVICES"
     launch file_static_run compose_digit_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  redis2:\n    image: x\n&|' "$INIT_SERVICES" redis2
     launch file_static_run gateway_condition_disabled STATIC_TEST_INIT_FILE "$init" 's|if \[\[ "$actual" != "$expected" \]\]; then|if false; then|' "$INIT_BEHAVES"
@@ -840,7 +878,7 @@ file_static_runs() {
     launch file_static_run zitadelinit_enrol_before_decoy STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^ensure_decoy$|ensure_enrol|' "$ZITADEL_ENROL_INIT"
     launch file_static_run zitadelinit_enrol_response_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's| --max-filesize "\$MAX_RESPONSE_BYTES"||' "$ZITADEL_ENROL_INIT"
     launch file_static_run zitadelinit_enrol_kept_with_extra_token STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's#(\$found | length) == 1 and \$found\[0\].id#($found | length) >= 1 and $found[0].id#' "$ZITADEL_ENROL_INIT"
-    launch file_static_run passkey_service_name_zitadeladmin_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| passkeyenrol waf wafapply waflogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
+    launch file_static_run passkey_service_name_zitadeladmin_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)| passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)|' "$INIT_SERVICES"
     launch config_static_run forwarder_address_changed module.yaml 's|trusted_forwarders: 172.29.63.10, 172.29.71.10|trusted_forwarders: 172.29.63.10, 172.29.71.12|' "$FORWARDERS"
     launch config_static_run web_forwarder_dropped web-ui.yaml '/^trusted_forwarders:/d' "$FORWARDERS"
     launch config_static_run passkey_forwarder_added passkey-enrol-module.yaml 's|^  trusted_forwarders: 172.29.73.10$|  trusted_forwarders: 172.29.73.10, 172.29.63.10|' "$PASSKEY_HARD"
@@ -870,8 +908,8 @@ file_static_runs() {
     launch file_static_run passkey_rp_newline_unchecked STATIC_TEST_INIT_FILE "$init" 's#"\$content" != "\$expected".*x \]\]#"$(cat "$path")" != "$expected" ]]#' "$PASSKEY_INIT"
     launch file_static_run passkey_rp_ipv4_leftover_allowed STATIC_TEST_INIT_FILE "$init" 's|^        if is_present "\$directory" .*then$|        if false; then|' "$PASSKEY_INIT"
     launch file_static_run passkey_rp_dir_link_allowed STATIC_TEST_INIT_FILE "$init" '/^make_passkey_rp() {$/,/^}$/s|if \[\[ -L "\$directory" \]\]; then|if false; then|' "$PASSKEY_INIT"
-    launch file_static_run passkey_store_key_mode_widened STATIC_TEST_INIT_FILE "$init" "s#clickhouse_events_password | enrol_store.key | command_routine_seed) printf '400'#clickhouse_events_password | command_routine_seed) printf '400'#" "$PASSKEY_INIT"
-    launch file_static_run passkey_store_key_owner_moved STATIC_TEST_INIT_FILE "$init" 's#store.key | enrol_store.key | nats_platform_password | command_routine_seed) printf#store.key | nats_platform_password | command_routine_seed) printf#' "$PASSKEY_INIT"
+    launch file_static_run passkey_store_key_mode_widened STATIC_TEST_INIT_FILE "$init" "/^expected_mode() {\$/,/^}/s# | enrol_store.key | command_update_seed# | command_update_seed#" "$PASSKEY_INIT"
+    launch file_static_run passkey_store_key_owner_moved STATIC_TEST_INIT_FILE "$init" '/^expected_owner() {$/,/^}/s# | enrol_store.key | nats_platform_password# | nats_platform_password#' "$PASSKEY_INIT"
     launch file_static_run passkey_dir_not_made STATIC_TEST_INIT_FILE "$init" 's|"\$ZITADEL_SETTINGS_DIR" "\$ZITADEL_PASSKEY_DIR"; do|"$ZITADEL_SETTINGS_DIR"; do|' "$PASSKEY_INIT"
     launch file_static_run passkey_rp_call_dropped STATIC_TEST_INIT_FILE "$init" '/^make_passkey_rp$/d' "$PASSKEY_INIT"
     launch file_static_run image_passkey_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-passkey-enrol ostyr-synthetic | ostyr-synthetic |' "$IMAGE_BINARIES"
@@ -1071,6 +1109,7 @@ file_static_runs() {
     launch config_static_run oncall_channel_secret_in_target oncall-channels/discord.yaml 's|^target: https://discord.com/api/webhooks$|target: https://discord.com/api/webhooks/12345678/abcdefghijklmnopqrstuvwxyz|' "$ONCALL_CHANNEL"
     launch config_static_run oncall_webhook_file_in_config oncall-channels/discord.yaml 's|^secret_file: discord$|secret_file: /etc/ostyr/oncall-channels/webhook|' "$ONCALL_CHANNEL"
     launch config_static_run oncall_notify_raised_age_kept oncall.yaml 's|^  max_per_round: 5$|  max_per_round: 50|' "$HB_PINNED"
+    launch config_static_run oncall_channel_added_age_kept oncall.yaml 's|^  channels: \[discord.yaml\]$|  channels: [discord.yaml, other.yaml]|' "$HB_PINNED"
     launch config_static_run oncall_secret_dir_moved oncall.yaml 's|^      default: /run/secrets/oncall-channels$|      default: /etc/ostyr/oncall-channels|' "$HUNT_SETTINGS"
     launch config_static_run oncall_notify_channel_added oncall.yaml 's|^  channels: \[discord.yaml\]$|  channels: [discord.yaml, other.yaml]|' "$HUNT_SETTINGS"
     launch enabled_without_secret_run oncall_enabled_without_secret "$ONCALL_NEEDS_SECRET"
@@ -1203,10 +1242,20 @@ file_static_runs() {
     launch config_static_run blocking_by_default crowdsec-mode.yaml 's#allow#ban#' "$CROWDSEC_MODE"
     launch config_static_run block_file_differs crowdsec-mode-block.yaml 's#ban#captcha#' "$CROWDSEC_MODE"
     launch config_static_run mode_config_not_last crowdsec/appsec.yaml 's#^  - ostyr/mode$#  - ostyr/mode\n  - crowdsecurity/appsec-default#' "$CROWDSEC_MODE"
+    launch config_static_run second_bouncer_dropped crowdsec-init.sh '/^ensure_bouncer caddy-own /d' "$CROWDSEC_SCRIPTS"
+    launch config_static_run second_key_in_first_path crowdsec-init.sh 's#bouncer-own/bouncer.key#bouncer/bouncer.key#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run second_bouncer_name_other crowdsec-init.sh 's#^ensure_bouncer caddy-own #ensure_bouncer caddy-two #' "$CROWDSEC_SCRIPTS"
+    launch config_static_run second_refusal_names_one_volume crowdsec-init.sh 's#the volumes crowdsecstate and crowdsecownkey#the volume crowdsecstate#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run own_tag_equals_first crowdsec/caddy-own.yaml 's#type: caddy-own#type: caddy#' "$CROWDSEC_LOG_DESC"
+    launch config_static_run own_tag_not_caddy_prefixed crowdsec/caddy-own.yaml 's#type: caddy-own#type: wafown#' "$CROWDSEC_LOG_DESC"
+    launch config_static_run own_path_changed crowdsec/caddy-own.yaml 's#/var/log/caddy-own/#/var/log/caddy/#' "$CROWDSEC_LOG_DESC"
+    launch config_static_run non_syslog_not_extended crowdsec/non-syslog.yaml "s#, 'caddy-own'##" "$CROWDSEC_LOG_DESC"
+    launch file_static_run own_acquisition_copy_dropped STATIC_TEST_CROWDSEC_DOCKERFILE "$crowdsec_dockerfile" 's# config/caddy-own.yaml##' "$CROWDSEC_LOG_DESC"
+    launch file_static_run own_key_directory_dropped STATIC_TEST_CROWDSEC_DOCKERFILE "$crowdsec_dockerfile" 's# \&\& install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer-own \&\& chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer-own##' "$CROWDSEC_LOG_DESC"
     launch config_static_run key_mode_0444 crowdsec-init.sh 's#chmod 0440#chmod 0444#' "$CROWDSEC_SCRIPTS"
-    launch config_static_run key_printed_by_init crowdsec-init.sh 's#^readonly BOUNCER=caddy$#readonly BOUNCER=caddy\ncat "$KEY"#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run key_printed_by_init crowdsec-init.sh 's#^umask 0277$#umask 0277\ncat "$STATE/bouncer/bouncer.key"#' "$CROWDSEC_SCRIPTS"
     launch config_static_run bouncer_reregistered crowdsec-init.sh 's#refusing to register it again#registering it again#' "$CROWDSEC_SCRIPTS"
-    launch config_static_run key_in_argv crowdsec-init.sh 's#cscli bouncers add "$BOUNCER" -o raw#cscli bouncers add "$BOUNCER" --key fixed -o raw#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run key_in_argv crowdsec-init.sh 's#cscli bouncers add "$1" -o raw#cscli bouncers add "$1" --key fixed -o raw#' "$CROWDSEC_SCRIPTS"
     launch config_static_run healthcheck_prints_key crowdsec-health.sh 's#^exec >/dev/null 2>&1$#cat /var/lib/ostyr-crowdsec-state/bouncer/bouncer.key#' "$CROWDSEC_SCRIPTS"
     launch config_static_run healthcheck_probe_removed crowdsec-health.sh '/^echo -n /d' "$CROWDSEC_SCRIPTS"
     launch config_static_run healthcheck_probe_host_removed crowdsec-health.sh 's#Host: 172.29.75.11\\r\\n##' "$CROWDSEC_SCRIPTS"
@@ -1257,7 +1306,24 @@ file_static_runs() {
     launch file_static_run platform_copy_from_other STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's|^USER 65532:65532$|COPY --from=prlimit-source /usr/bin/bash /usr/bin/bash\n&|' "$HB_PRLIMIT"
 }
 
-if [[ "$MODE" == static ]]; then
+if [[ "$MODE" == drift ]]; then
+    launch() {
+        if selected "$2"; then
+            "${@}" || failures=$((failures + 1))
+        fi
+    }
+    run_guarded() {
+        :
+    }
+    report() {
+        if ! grep -qF -- "expect \"$3\" " "$TESTS_DIR/static-test.sh"; then
+            printf 'FAIL %s: static-test.sh has no check named: %s\n' "$1" "$3"
+            failures=$((failures + 1))
+        fi
+    }
+fi
+
+if [[ "$MODE" == static || "$MODE" == drift ]]; then
     scratch="$RUN_ROOT/scratch"
     mkdir -p "$scratch"
     python3 -I "$TESTS_DIR/make-mutants.py" "$COMPOSE_DIR/compose.yaml" "$scratch"
@@ -1269,6 +1335,9 @@ if [[ "$MODE" == static ]]; then
         launch stray_static_run "$name" "$scratch"
     done
     collect
+    if [[ "$MODE" == drift ]]; then
+        python3 -I "$TESTS_DIR/mounts-check.py" "$COMPOSE_DIR/compose.yaml" "$TESTS_DIR/compose-lab.sh" || failures=$((failures + 1))
+    fi
 else
     python3 -I "$TESTS_DIR/make-mutants.py" "$COMPOSE_DIR/compose.yaml" "$COMPOSE_DIR" "$MUTANT_PREFIX"
     for name in "${!STATIC_REFUSAL[@]}"; do
@@ -1285,11 +1354,17 @@ else
 fi
 
 if [[ "$failures" -ne 0 ]]; then
-    printf '%s mutant(s) not refused\n' "$failures" >&2
+    if [[ "$MODE" == drift ]]; then
+        printf '%s drift(s) between the proof scripts and the files they check\n' "$failures" >&2
+    else
+        printf '%s mutant(s) not refused\n' "$failures" >&2
+    fi
     exit 1
 fi
 if [[ -n "${MUTATION_TEST_ONLY:-}" ]]; then
     printf 'selected mutants refused (MUTATION_TEST_ONLY=%s): not a full proof\n' "$MUTATION_TEST_ONLY"
+elif [[ "$MODE" == drift ]]; then
+    printf 'no drift: check names, mutation anchors and mount lists agree\n'
 else
     printf 'all mutants refused\n'
 fi

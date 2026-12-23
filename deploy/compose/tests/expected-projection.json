@@ -461,7 +461,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "12h6m30s",
+        "start_period": "13h6m35s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -681,6 +681,10 @@
         "waflogkeep": {
           "condition": "service_healthy",
           "required": true
+        },
+        "wafownlogkeep": {
+          "condition": "service_healthy",
+          "required": true
         }
       },
       "entrypoint": null,
@@ -763,6 +767,15 @@
           "volume": {
             "nocopy": true
           }
+        },
+        {
+          "read_only": true,
+          "source": "wafownlog",
+          "target": "/var/log/caddy-own",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
         }
       ]
     },
@@ -799,6 +812,12 @@
         {
           "source": "crowdsecstate",
           "target": "/var/lib/ostyr-crowdsec-state",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "crowdsecownkey",
+          "target": "/var/lib/ostyr-crowdsec-state/bouncer-own",
           "type": "volume",
           "volume": {}
         }
@@ -1152,7 +1171,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "73h21m40s",
+        "start_period": "91h21m45s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1405,13 +1424,13 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "13h3m15s",
+        "start_period": "14h3m20s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
           "file-age",
           "/run/ostyr-heartbeat/oncall",
-          "3135"
+          "3160"
         ],
         "timeout": "5s"
       },
@@ -1718,7 +1737,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "9h6m55s",
+        "start_period": "10h7m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1790,7 +1809,9 @@
         "-c",
         "ssl_key_file=/run/pgtls/server.key",
         "-c",
-        "hba_file=/etc/postgresql/pg_hba.conf"
+        "hba_file=/etc/postgresql/pg_hba.conf",
+        "-c",
+        "max_connections=200"
       ],
       "entrypoint": [
         "/bin/bash",
@@ -2262,7 +2283,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "12h3m10s",
+        "start_period": "13h3m15s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2349,7 +2370,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "36m45s",
+        "start_period": "37m50s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2658,6 +2679,55 @@
         },
         {
           "source": "waflog",
+          "target": "/var/log/caddy",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
+        }
+      ]
+    },
+    "wafownlogkeep": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-waf/log-keep.sh"
+      ],
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "5s",
+        "retries": 6,
+        "test": [
+          "CMD",
+          "/usr/bin/test",
+          "-f",
+          "/var/log/caddy/access.log"
+        ],
+        "timeout": "3s"
+      },
+      "image": "ostyr-crowdsec:local",
+      "network_mode": "none",
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "user": "61183:61183",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/waflog-keep.sh",
+          "target": "/etc/ostyr-waf/log-keep.sh",
+          "type": "bind"
+        },
+        {
+          "source": "wafownlog",
           "target": "/var/log/caddy",
           "type": "volume",
           "volume": {
@@ -3149,6 +3219,9 @@
     "chdata": {
       "name": "ostyr_chdata"
     },
+    "crowdsecownkey": {
+      "name": "ostyr_crowdsecownkey"
+    },
     "crowdsecstate": {
       "name": "ostyr_crowdsecstate"
     },
@@ -3223,6 +3296,15 @@
         "type": "tmpfs"
       },
       "name": "ostyr_waflog"
+    },
+    "wafownlog": {
+      "driver": "local",
+      "driver_opts": {
+        "device": "tmpfs",
+        "o": "size=40m,uid=61183,gid=61183,mode=0750",
+        "type": "tmpfs"
+      },
+      "name": "ostyr_wafownlog"
     },
     "wafstate": {
       "name": "ostyr_wafstate"
