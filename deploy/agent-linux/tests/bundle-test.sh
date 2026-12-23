@@ -394,7 +394,7 @@ User=root
 Delegate=yes
 KillMode=control-group
 LimitNOFILE=8192
-ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start
+ExecStartPre=-/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
@@ -473,7 +473,7 @@ rerun_changes_nothing() {
 }
 
 changed_file_alone_is_replaced() {
-    local change="$1" path="$2" mode="$3" changed before after
+    local change="$1" path="$2" mode="$3" source="${4:-$STAGE$2}" changed before after
     install_good || return 1
     changed="$ROOT$path"
     case "$change" in
@@ -486,7 +486,7 @@ changed_file_alone_is_replaced() {
     install_into_root || return 1
     after="$(file_state)"
     [ "$(comm -13 <(echo "$before") <(echo "$after") | cut -d' ' -f1)" = "$changed" ] && [ "$(echo "$before" | wc -l)" = "$(echo "$after" | wc -l)" ] &&
-        cmp -s "$STAGE$path" "$changed" && [ "$(stat -c '%U:%G %a' "$changed")" = "root:root $mode" ]
+        cmp -s "$source" "$changed" && [ "$(stat -c '%U:%G %a' "$changed")" = "root:root $mode" ]
 }
 
 other_bundle_replaces() {
@@ -1661,8 +1661,8 @@ update_paths_follow_the_cursor_file() {
     directory="$(dirname "$(sed -n 's/^cursor_file: //p' "$ROOT/etc/ostyr/linux.yaml")")"
     unit_directory="$ROOT/etc/systemd/system"
     [[ $directory == /*/* ]] && [ "$(grep -c 'rollback-check' "$unit_directory/$MAIN_UNIT")" -eq 1 ] || return 1
-    grep -Fxq "ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory start" "$unit_directory/$MAIN_UNIT" || return 1
-    grep -Fxq "ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory timer" "$unit_directory/ostyr-agent-linux-rollback.service" || return 1
+    grep -Fxq "ExecStartPre=-/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory start" "$unit_directory/$MAIN_UNIT" || return 1
+    grep -Fxq "ExecStart=/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory timer" "$unit_directory/ostyr-agent-linux-rollback.service" || return 1
     mkdir -m 0700 "$ROOT$directory/update"
     (umask 077 && : >"$ROOT$directory/update/lock")
     exec {held}<"$ROOT$directory/update/lock"
@@ -1718,7 +1718,7 @@ ConditionPathExists=/usr/local/lib/ostyr/ostyr-agent-linux.previous
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer
+ExecStart=/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer
 TimeoutStartSec=60
 UNIT
 }
@@ -1744,6 +1744,28 @@ three_units_are_exact() {
     directory="$ROOT/etc/systemd/system"
     unit_holds && cmp -s <(expected_rollback_service) "$directory/ostyr-agent-linux-rollback.service" && cmp -s <(expected_rollback_timer) "$directory/$TIMER_UNIT" &&
         [ "$(stat -c '%U:%G %a' "$directory"/ostyr-agent-linux* | uniq -c | tr -s ' ')" = ' 3 root:root 644' ]
+}
+
+changed_unit_alone_is_replaced() {
+    expected_rollback_service >"$HARNESS/rollback-service"
+    changed_file_alone_is_replaced "$1" /etc/systemd/system/ostyr-agent-linux-rollback.service 644 "$HARNESS/rollback-service"
+}
+
+units_of_before_are_replaced() {
+    local form="$1" last_call="$2" directory before
+    prepare_plain
+    plant_previous good
+    touch -d @1600000000 "$PREVIOUS"
+    before="$(previous_state)"
+    install_as bundle || return 1
+    directory="$ROOT/etc/systemd/system"
+    expected_unit | sed 's#^ExecStartPre=-/usr/bin/env #ExecStartPre=-#' >"$directory/$MAIN_UNIT"
+    expected_rollback_service | sed 's#^ExecStart=/usr/bin/env #ExecStart=#' >"$directory/ostyr-agent-linux-rollback.service"
+    grep -Fxq 'ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start' "$directory/$MAIN_UNIT" &&
+        grep -Fxq 'ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer' "$directory/ostyr-agent-linux-rollback.service" || return 1
+    rm "$STUB_DIR/calls"
+    install_as "$form" && unit_holds && cmp -s <(expected_rollback_service) "$directory/ostyr-agent-linux-rollback.service" && [ "$before" = "$(previous_state)" ] &&
+        [ "$(grep -E '^(daemon-reload|enable|start|stop|restart|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" ${last_call:+"$last_call"})" ]
 }
 
 timer_starts_before_the_agent() {
@@ -2016,6 +2038,378 @@ decoy_paths_are_consts() {
         grep -Fxq 'readonly APT_PROGRAM=/usr/bin/apt' "$FILE_INSTALL" && ! grep -Fq 'apt-get' "$FILE_INSTALL"
 }
 
+readonly COMMAND_TOOL="${COMMAND_TOOL:-$REPO_DIR/target/debug/examples/command_tool}"
+readonly RELEASE_DIR="$HARNESS/release"
+readonly RELEASE_BUILD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+readonly NO_DIGEST=0000000000000000000000000000000000000000000000000000000000000000
+readonly RELEASE_PLAIN='printable ASCII or LF'
+readonly RELEASE_ONE_ID='does not hold one valid, unquoted id for each key'
+readonly RELEASE_ONE_KEY='does not hold one valid, unquoted public_key for each key'
+readonly RELEASE_COUNT='does not hold 1 to 16 keys'
+readonly RELEASE_ESC=$'\033'
+
+sha_of() {
+    sha256sum <"$1" | cut -d' ' -f1
+}
+
+release_key() {
+    install -d -m 0700 "$RELEASE_DIR"
+    [ -s "$RELEASE_DIR/key-$1" ] || openssl genpkey -algorithm ed25519 | openssl pkey -pubout -outform DER | tail -c 32 | base64 -w0 >"$RELEASE_DIR/key-$1"
+    cat "$RELEASE_DIR/key-$1"
+}
+
+release_entry() {
+    printf '  - id: %s\n    public_key: %s\n    not_before: 1700000000\n    not_after: 4000000000\n    revoked: false\n' "$1" "$2"
+}
+
+release_text() {
+    local i
+    printf 'keys:\n'
+    for ((i = 1; i <= $1; i++)); do release_entry "key-$i" "$(release_key "$i")"; done
+}
+
+release_file() {
+    install -d -m 0700 "$RELEASE_DIR"
+    RELEASE_FILE="$RELEASE_DIR/release-keys.yaml"
+    rm -rf "$RELEASE_FILE"
+    cat >"$RELEASE_FILE"
+    chmod 0600 "$RELEASE_FILE"
+}
+
+release_run() {
+    local digest="$1"
+    shift
+    run_fast --release-keys "$RELEASE_FILE" --release-keys-digest "$digest" "${@:-$STAGE}" "$GOOD" "$(digest_of "$GOOD")"
+}
+
+release_installed() {
+    local placed="$ROOT/etc/ostyr/release-keys.yaml"
+    [ "$(stat -c '%u:%g %a %h %F' "$placed")" = '0:0 600 1 regular file' ] && cmp -s "$RELEASE_FILE" "$placed" &&
+        grep -Fxq "release keys: $placed SHA-256 $(sha_of "$RELEASE_FILE"), key ids: $1" "$HARNESS/last.out"
+}
+
+release_first_install() {
+    release_file < <(release_text 2)
+    prepare_running 'no\n'
+    release_run "$(sha_of "$RELEASE_FILE")" && release_installed 'key-1 key-2' && agent_yaml_holds
+}
+
+release_rerun_adds_the_file() {
+    release_file < <(release_text 1)
+    prepare_running 'no\n'
+    install_as bundle && [ ! -e "$ROOT/etc/ostyr/release-keys.yaml" ] && release_run "$(sha_of "$RELEASE_FILE")" && release_installed key-1
+}
+
+release_rerun_keeps_the_inode() {
+    local before
+    release_first_install || return 1
+    set_dates_back
+    before="$(file_state)"
+    release_run "$(sha_of "$RELEASE_FILE")" && [ "$before" = "$(file_state)" ] && release_installed 'key-1 key-2'
+}
+
+release_open_mode_is_closed() {
+    release_first_install || return 1
+    chmod 0644 "$ROOT/etc/ostyr/release-keys.yaml"
+    release_run "$(sha_of "$RELEASE_FILE")" && release_installed 'key-1 key-2'
+}
+
+release_absent_without_the_option() {
+    prepare_running 'no\n'
+    install_as bundle && [ ! -e "$ROOT/etc/ostyr/release-keys.yaml" ] && ! grep -Fiq release "$HARNESS/last.out" &&
+        mkfifo -m 0622 "$ROOT/etc/ostyr/release-keys.yaml" && install_as bundle && [ -p "$ROOT/etc/ostyr/release-keys.yaml" ] && ! grep -Fiq release "$HARNESS/last.out"
+}
+
+release_passes_with() {
+    release_file < <(release_text 1)
+    prepare_running 'yes\n'
+    run_fast "${@:2}" --release-keys "$RELEASE_FILE" --release-keys-digest "$(sha_of "$RELEASE_FILE")" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && release_installed key-1 && grep -Fq "$1" "$HARNESS/last.out"
+}
+
+release_before_remote_desktop() {
+    release_file < <(release_text 1)
+    prepare_running 'no\n'
+    ! run_fast --release-keys "$RELEASE_FILE" --release-keys-digest "$(sha_of "$RELEASE_FILE")" --with-remote-desktop b nohost r k "$STAGE" "$GOOD" "$(digest_of "$GOOD")" &&
+        grep -Fq 'the rendezvous server is not' "$HARNESS/last.out" && nothing_written
+}
+
+release_usage() {
+    local needle="$1"
+    shift
+    prepare_running 'no\n'
+    ! run_fast "$@" && grep -Fq -- "$needle" "$HARNESS/last.out" && nothing_written && [ ! -e "$WORK" ] && [ ! -e "$STUB_DIR/calls" ]
+}
+
+release_refused() {
+    local needle="$1" digest="${2:-}" status=0
+    [ -n "$digest" ] || digest="$(sha_of "$RELEASE_FILE")"
+    prepare_running 'no\n'
+    release_run "$digest" || status=$?
+    [ "$status" -eq 1 ] && grep -Fq -- "$needle" "$HARNESS/last.out" && nothing_written && never_called 'stop ' && never_called kill && never_called daemon-reload &&
+        ! grep -Fq ZZMARK "$HARNESS/last.out"
+}
+
+release_content_refused() {
+    release_file < <(printf '%b' "$2")
+    release_refused "$1"
+}
+
+release_line_refused() {
+    release_file < <(release_text 1; printf '    note: ZZMARK%bx\n' "$2")
+    release_refused "$1"
+}
+
+release_text_refused() {
+    release_file < <("${@:2}")
+    release_refused "$1"
+}
+
+release_path_refused() {
+    local needle="$1" digest
+    release_file < <(release_text 1)
+    digest="$(sha_of "$RELEASE_FILE")"
+    "$2" "$RELEASE_FILE"
+    release_refused "$needle" "$digest"
+}
+
+path_link() { mv "$1" "$RELEASE_DIR/target"; ln -s "$RELEASE_DIR/target" "$1"; }
+path_hard_link() { rm -f "$RELEASE_DIR/second"; ln "$1" "$RELEASE_DIR/second"; }
+path_foreign() { chown 1000:1000 "$1"; }
+path_group() { chmod 0620 "$1"; }
+path_other() { chmod 0602 "$1"; }
+path_fifo() { rm "$1"; mkfifo -m 0600 "$1"; }
+path_device() { rm "$1"; mknod -m 0600 "$1" c 1 3; }
+path_directory() { rm "$1"; mkdir -m 0700 "$1"; }
+path_missing() { rm "$1"; }
+
+release_open_parent_refused() {
+    local parent="$HARNESS/release-open"
+    release_file < <(release_text 1)
+    install -d "$parent"
+    chmod 0770 "$parent"
+    cp "$RELEASE_FILE" "$parent/keys.yaml"
+    RELEASE_FILE="$parent/keys.yaml"
+    release_refused 'is group- or other-writable (mode 770)'
+}
+
+wrong_digest_refused() {
+    release_file < <(release_text 1)
+    release_refused 'the release keys file does not match the digest given' "$NO_DIGEST"
+}
+
+release_padded_text() {
+    release_text 1
+    head -c $(($1 - $(release_text 1 | wc -c))) /dev/zero | tr '\0' '\n'
+}
+
+release_flat_text() {
+    release_text "$1" | sed "s/^  -/$2-/; s/^    /$2  /"
+}
+
+entry_with() {
+    printf 'keys:\n'
+    release_entry "$1" "${2:-$(release_key 1)}"
+}
+
+base64_of_bytes() { head -c "$1" /dev/zero | tr '\0' 'k' | base64 -w0; }
+
+not_canonical_key() {
+    local key
+    key="$(base64_of_bytes 32)"
+    printf '%sF=' "${key:0:42}"
+}
+
+with_quoted_line() {
+    release_text 1
+    printf '    %s: "x"\n' "$1"
+}
+
+without_line() { release_text 1 | grep -v "$1"; }
+
+with_two_ids() {
+    release_text 1
+    printf '    id: key-2\n'
+}
+
+cut_after() {
+    local line="$1" insert="$2" back="${3:-0}" cut="$HARNESS/install-cut.sh" found
+    found="$(grep -nxF -- "$line" "$FAST_INSTALL" | cut -d: -f1)"
+    [[ $found =~ ^[0-9]+$ ]] || return 1
+    found=$((found - back))
+    { head -n "$found" "$FAST_INSTALL"; printf '%s\n' "$insert"; tail -n +$((found + 1)) "$FAST_INSTALL"; } >"$cut"
+    cp "$cut" "$FAST_INSTALL"
+}
+
+readonly PATH_CHECK='    refuse_untrusted_input_file "$RELEASE_LABEL" "$RELEASE_FILE_ARG" "$RELEASE_MAX_BYTES"'
+readonly PATH_COPY='    "$RD_HEAD" -c $((RELEASE_MAX_BYTES + 1)) "$(realpath "$RELEASE_FILE_ARG")" >"$copy"'
+readonly PLACED_LINE='    place_file "$BUNDLE_COPY/render/$RELEASE_NAME" "$installed" 600'
+
+release_swapped_after_the_check() {
+    local needle="$1" digest status=0
+    release_file < <(release_text 1)
+    digest="$(sha_of "$RELEASE_FILE")"
+    prepare_running 'no\n'
+    if [ "$2" = big ]; then truncate -s 8M "$STUB_DIR/swap"; else release_text 2 >"$STUB_DIR/swap"; fi
+    cut_after "$PATH_CHECK" '    cat "$STUB_STATE/swap" >"$RELEASE_FILE_ARG"' || return 1
+    release_run "$digest" || status=$?
+    [ "$status" -eq 1 ] && grep -Fq -- "$needle" "$HARNESS/last.out" && nothing_written && never_called 'stop '
+}
+
+release_copy_is_capped() {
+    local digest
+    release_file < <(release_text 1)
+    digest="$(sha_of "$RELEASE_FILE")"
+    prepare_running 'no\n'
+    truncate -s 8M "$STUB_DIR/swap"
+    cut_after "$PATH_CHECK" '    cat "$STUB_STATE/swap" >"$RELEASE_FILE_ARG"' && cut_after '    check_release_text "$copy"' '    stat -c "copied %s bytes" "$copy"' 1 || return 1
+    ! release_run "$digest" && grep -Fxq 'copied 16385 bytes' "$HARNESS/last.out"
+}
+
+release_path_unread_after_the_copy() {
+    local digest
+    release_file < <(release_text 1)
+    digest="$(sha_of "$RELEASE_FILE")"
+    prepare_running 'no\n'
+    cp "$RELEASE_FILE" "$STUB_DIR/original"
+    cut_after "$PATH_COPY" '    echo garbage >"$RELEASE_FILE_ARG"' || return 1
+    release_run "$digest" && cmp -s "$STUB_DIR/original" "$ROOT/etc/ostyr/release-keys.yaml"
+}
+
+release_prints_the_placed_file() {
+    local placed
+    release_file < <(release_text 1)
+    prepare_running 'no\n'
+    placed="$ROOT/etc/ostyr/release-keys.yaml"
+    cut_after "$PLACED_LINE" '    printf "  - id: late-1\n  - id: -late\n" >>"$installed"' || return 1
+    release_run "$(sha_of "$RELEASE_FILE")" && ! cmp -s "$RELEASE_FILE" "$placed" && grep -Fxq "release keys: $placed SHA-256 $(sha_of "$placed"), key ids: key-1 late-1" "$HARNESS/last.out"
+}
+
+release_placed_under_both_locks() {
+    release_file < <(release_text 1)
+    prepare_running 'yes\n'
+    plant_update good
+    cut_after "$PLACED_LINE" '    for held in "$LOCK_FILE" "$DEST$UPDATE_DIR/lock"; do if /usr/bin/flock -n "$held" true; then echo "lock free"; else echo "lock held"; fi; done' || return 1
+    release_run "$(sha_of "$RELEASE_FILE")" && [ "$(grep -Fxc 'lock held' "$HARNESS/last.out")" -eq 2 ] && ! grep -Fxq 'lock free' "$HARNESS/last.out"
+}
+
+release_placed_after_the_command_keys() {
+    [ "$(grep -A1 -Fx '    place_keys' "$FILE_INSTALL" | tail -n 1)" = '    if [ "$RELEASE_ENABLED" -eq 1 ]; then place_release_keys; fi' ]
+}
+
+existing_release_refused() {
+    local needle="$1" installed before status=0
+    prepare_running 'no\n'
+    install_as bundle || return 1
+    installed="$ROOT/etc/ostyr/release-keys.yaml"
+    "${@:2}" "$installed" || return 1
+    release_file < <(release_text 1)
+    make_second_stage
+    find "$ROOT/etc" "$ROOT/usr" "$ROOT/var" -exec touch -h -d @1600000000 {} +
+    : >"$STUB_DIR/calls"
+    before="$(tree_state)"
+    (ulimit -f 4096; run_fast --release-keys "$RELEASE_FILE" --release-keys-digest "$(sha_of "$RELEASE_FILE")" "$SECOND_STAGE" "$GOOD" "$(digest_of "$GOOD")") || status=$?
+    [ "$status" -eq 1 ] && [ "$before" = "$(tree_state)" ] && grep -Fq -- "$needle" "$HARNESS/last.out" && ! grep -Eq '^(stop|kill|start|enable|daemon-reload)' "$STUB_DIR/calls"
+}
+
+place_other() { release_entry other-1 "$(release_key 3)" >"$1" && chmod 0600 "$1"; }
+place_same() { release_text 1 >"$1" && chmod 0600 "$1"; }
+place_link() { place_same "$RELEASE_DIR/linked"; ln -s "$RELEASE_DIR/linked" "$1"; }
+place_group() { place_same "$1"; chmod 0620 "$1"; }
+place_foreign() { place_same "$1"; chown 1000:1000 "$1"; }
+place_two_links() { place_same "$1"; rm -f "$RELEASE_DIR/second"; ln "$1" "$RELEASE_DIR/second"; }
+place_fifo() { mkfifo -m 0600 "$1"; }
+place_hostile() { printf '  - id: %s[31mred\n  - id: -bad\n  - id: "quoted"\n\0\n  - id: good-1\n  - id: x;reboot\n' "$RELEASE_ESC" >"$1"; }
+place_many() { seq -f '  - id: many-%g' 19 >"$1"; }
+place_huge() { { place_other /dev/stdout 2>/dev/null; } >"$1"; truncate -s 8M "$1"; }
+place_empty() { : >"$1"; }
+
+different_release_file_is_refused() {
+    existing_release_refused 'nothing was changed: review it, run rm' place_other && grep -Fq "is another release keys file (SHA-256 $(sha_of "$ROOT/etc/ostyr/release-keys.yaml"), key ids: other-1)" "$HARNESS/last.out" &&
+        grep -Fq "run rm $ROOT/etc/ostyr/release-keys.yaml, then run the same command again" "$HARNESS/last.out" && ! grep -Fq "$(release_key 3)" "$HARNESS/last.out"
+}
+
+hostile_release_file_is_never_printed() {
+    existing_release_refused 'key ids: good-1)' place_hostile && ! grep -Fq -e "$RELEASE_ESC" -e red -e quoted -e bad -e reboot "$HARNESS/last.out"
+}
+
+release_replaced_after_rm() {
+    different_release_file_is_refused && rm "$ROOT/etc/ostyr/release-keys.yaml" && release_run "$(sha_of "$RELEASE_FILE")" "$SECOND_STAGE" && release_installed key-1
+}
+
+older_command_keys_come_first() {
+    install_issued_keys < <(recovered_keys_text) || return 1
+    release_file < <("$1" 1)
+    make_second_bundle "$HARNESS/bundle-order" "$(keys_text)"
+    local before
+    before="$(tree_state)"
+    ! run_fast --release-keys "$RELEASE_FILE" --release-keys-digest "$(sha_of "$RELEASE_FILE")" "$SECOND_STAGE" "$HARNESS/bundle-order" "$(digest_of "$HARNESS/bundle-order")" &&
+        grep -Fq 'is not newer than the installed one' "$HARNESS/last.out" && [ "$before" = "$(tree_state)" ] && [ ! -e "$ROOT/etc/ostyr/release-keys.yaml" ]
+}
+
+readme_recipe() {
+    sed -n '/^### Make the keys /,/^### The file$/s/^    //p' "$AGENT_DIR/README.md"
+}
+
+run_recipe() {
+    [ -x "$COMMAND_TOOL" ] || { echo "no $COMMAND_TOOL: run cargo build --locked -p agent-command --example command_tool" >"$HARNESS/last.out"; return 1; }
+    rm -rf "$HARNESS/recipe"
+    mkdir -m 0700 "$HARNESS/recipe"
+    ln -s "$COMMAND_TOOL" "$HARNESS/recipe/command_tool"
+    { echo 'set -euo pipefail'; readme_recipe; } >"$HARNESS/recipe.sh"
+    (cd "$HARNESS/recipe" && PATH="$HARNESS/recipe:$PATH" bash "$HARNESS/recipe.sh") >"$HARNESS/last.out" 2>&1
+}
+
+agent_accepts() {
+    local signature
+    signature="$("$COMMAND_TOOL" release-sign "$HARNESS/recipe/release.seed" linux 9.8.7 "$RELEASE_BUILD_SHA" 4096)" &&
+        [ "$("$COMMAND_TOOL" release-verify "$1" linux 9.8.7 "$RELEASE_BUILD_SHA" 4096 "$signature" 2>>"$HARNESS/last.out")" = 'accepted owner-2026' ]
+}
+
+recipe_reaches_the_agent() {
+    local seed
+    run_recipe || return 1
+    [ "$(sed -n 1p "$HARNESS/last.out")" = 'accepted owner-2026' ] && [ "$(sed -n 2p "$HARNESS/last.out")" = "$(sha_of "$HARNESS/recipe/release-keys.yaml")  release-keys.yaml" ] &&
+        [ "$(wc -l <"$HARNESS/last.out")" -eq 2 ] && [ ! -e "$HARNESS/recipe/keygen.out" ] && [ "$(stat -c '%a %s' "$HARNESS/recipe/release.seed")" = '600 65' ] || return 1
+    seed="$(cat "$HARNESS/recipe/release.seed")"
+    release_file <"$HARNESS/recipe/release-keys.yaml"
+    prepare_running 'no\n'
+    release_run "$(sha_of "$RELEASE_FILE")" && release_installed owner-2026 && ! grep -Fq "$seed" "$HARNESS/last.out" && agent_accepts "$ROOT/etc/ostyr/release-keys.yaml"
+}
+
+recipe_text() { cat "$HARNESS/recipe/release-keys.yaml"; }
+recipe_and_others() { recipe_text; release_text 15 | sed 1d; }
+recipe_padded() { recipe_text; head -c $((16384 - $(recipe_text | wc -c))) /dev/zero | tr '\0' '\n'; }
+recipe_flat() { recipe_text | sed 's/^  //'; }
+recipe_deep() { recipe_text | sed 's/^  /        /'; }
+recipe_dash_alone() { recipe_text | sed 's/^  - id/  -\n    id/'; }
+recipe_dash_wide() { recipe_text | sed 's/^    /      /; s/^  - id/  -   id/'; }
+recipe_two_spaces() { recipe_text | sed 's/: /:  /'; }
+recipe_trailing_space() { recipe_text | sed 's/$/ /'; }
+recipe_long_id() { recipe_text; printf '  - id: %s\n    public_key: %s\n    not_before: 1\n    not_after: 2\n' "$(printf 'a%.0s' $(seq 64))" "$(release_key 1)"; }
+
+both_accept() {
+    [ -e "$HARNESS/recipe/release-keys.yaml" ] || run_recipe || return 1
+    release_file < <("$@")
+    prepare_running 'no\n'
+    release_run "$(sha_of "$RELEASE_FILE")" && cmp -s "$RELEASE_FILE" "$ROOT/etc/ostyr/release-keys.yaml" && agent_accepts "$ROOT/etc/ostyr/release-keys.yaml"
+}
+
+with_spaced_colon_id() {
+    release_text 1
+    printf '    id : zz\n'
+}
+
+release_sixteen_ids_are_not_counted() {
+    release_file < <(release_text 16)
+    prepare_running 'no\n'
+    release_run "$(sha_of "$RELEASE_FILE")" && release_installed "$(seq -s ' ' -f 'key-%g' 16)"
+}
+
+release_without_id() {
+    printf 'keys:\n  -\n'
+    release_text 1 | sed 1,2d
+}
+
 mutant_is_caught() {
     local name="$1" check="$2" expression="$3"
     local mutated="$HARNESS/mutant-$name.sh" output="$HARNESS/mutant-$name.out"
@@ -2031,6 +2425,79 @@ mutant_is_caught() {
     else
         printf 'ok   mutant %s is caught by: %s\n' "$name" "$check"
     fi
+}
+
+run_release_mutants() {
+    local swapped='release: a file swapped after the check is refused by its digest' first='release: a first install places the file root 0600 with one link and prints its digest and ids'
+    local other='release: a different installed file is refused with its digest, its ids and the fix, nothing changes' link='release: an installed file as link is refused by name, nothing changes'
+    mutant_is_caught release_digest_form 'release: a digest in upper case is refused' 's/^        \[\[ \$RELEASE_DIGEST_ARG =~ .*$/        :/'
+    mutant_is_caught release_pair 'release: another word in the place of the digest option is a usage refusal' 's/\{ \[ \$# -ge 4 \] && \[ "\$3" = --release-keys-digest \]; \}/[ $# -ge 4 ]/'
+    mutant_is_caught release_pair_count 'release: --release-keys alone with three arguments is a usage refusal' 's/\[ \$# -ge 4 \] && \[ "\$3" = --release-keys-digest \]/:/'
+    mutant_is_caught release_scan 'release: the options as the values of --with-remote-desktop are a usage refusal' 's/^        \[\[ \$argument != --release-key\* \]\] .*$/        :/'
+    mutant_is_caught release_dash_scan 'release: the options before --restart-running are a usage refusal' 's/^        \[\[ \$argument != --\* \]\] .*$/        :/'
+    mutant_is_caught release_without_bundle 'release: the options without a bundle are a usage refusal' 's/ \|\| \[ "\$RELEASE_ENABLED" -eq 1 \] \|\| / || /'
+    mutant_is_caught release_path_link 'release: a file that is a link is refused' 's/^    \[ ! -L "\$path" \] \|\| fail "the \$label .*$/    :/'
+    mutant_is_caught release_path_regular 'release: a fifo is refused, never opened' 's/^    \[ -f "\$path" \] \|\| fail "the \$label .*$/    :/'
+    mutant_is_caught release_path_parent 'release: a file in a group-writable directory is refused' 's/^    refuse_unsafe_ancestors "\$\(dirname "\$resolved"\)"$/    :/'
+    mutant_is_caught release_path_owner 'release: a file of uid 1000 is refused' 's/"\$\(stat -c .%u %h. "\$resolved"\)" = "0 1"/"$(stat -c %h "$resolved")" = 1/'
+    mutant_is_caught release_path_links 'release: a file with two links is refused' 's/"\$\(stat -c .%u %h. "\$resolved"\)" = "0 1"/"$(stat -c %u "$resolved")" = 0/'
+    mutant_is_caught release_path_group 'release: a 0620 file is refused' 's/(stat -c %a "\$resolved"\) & 8#0)22/\102/'
+    mutant_is_caught release_path_other 'release: a 0602 file is refused' 's/(stat -c %a "\$resolved"\) & 8#0)22/\120/'
+    mutant_is_caught release_path_size 'release: 16385 bytes are refused' 's/^    \[ "\$\(stat -c %s "\$resolved"\)" -le "\$max_bytes" \] .*$/    :/'
+    mutant_is_caught release_copy_uncapped 'release: at most 16385 bytes are copied' 's/^    "\$RD_HEAD" -c \$\(\(RELEASE_MAX_BYTES \+ 1\)\) "\$\(realpath/    cat "$(realpath/'
+    mutant_is_caught release_copy_size 'release: a file that grew after the check is refused by its size' 's/^    \[ "\$\(stat -c %s "\$file"\)" -le "\$RELEASE_MAX_BYTES" \] .*$/    :/'
+    mutant_is_caught release_digest 'release: another digest is refused' 's/^    \[ "\$\(sha256sum <"\$file" .* = "\$RELEASE_DIGEST_ARG" \] .*$/    :/'
+    mutant_is_caught release_digest_swap "$swapped" 's/^    \[ "\$\(sha256sum <"\$file" .* = "\$RELEASE_DIGEST_ARG" \] .*$/    :/'
+    mutant_is_caught release_plain 'release: a NUL is refused' 's/^    \[ .* fail "the \$RELEASE_LABEL holds a byte that .*$/    :/'
+    mutant_is_caught release_bytes 'release: the byte ! is refused' 's/^        .* fail "the \$RELEASE_LABEL holds a character .*$/        :/'
+    mutant_is_caught release_sequences 'release: the sequence << is refused' 's/^        .* fail "the \$RELEASE_LABEL holds a sequence .*$/        :/'
+    mutant_is_caught release_one_byte_less 'release: the byte ? is refused' "s/^(readonly RELEASE_FORBIDDEN_BYTES=.*) '\\?'\\)\$/\\1)/"
+    mutant_is_caught release_one_sequence_less 'release: the sequence --- is refused' "s/^(readonly RELEASE_FORBIDDEN_SEQUENCES=.*) '---'/\\1/"
+    mutant_is_caught release_no_key 'release: no key is refused' 's/\[ "\$key_lines" -ge 1 \] && //'
+    mutant_is_caught release_too_many_keys 'release: 17 keys are refused' 's/ && \[ "\$key_lines" -le "\$RELEASE_MAX_KEYS" \]//'
+    mutant_is_caught release_count_two_columns 'release: recipe deep passes' "s/'\\^ \\*-'\\)/'^( {2})?-')/"
+    mutant_is_caught release_id 'release: a missing id line is refused' '/^    check_release_field "\$file" id /d'
+    mutant_is_caught release_public_key 'release: a key of 31 bytes is refused' '/^    check_release_field "\$file" public_key /d'
+    mutant_is_caught release_loose_count 'release: an extra quoted id line is refused' 's/^    \{ \[ .*\$field \*:"\)" -eq "\$expected" \] && /    { /'
+    mutant_is_caught release_strict_count 'release: the id "key-1" (7 characters) is refused' 's/^(    \{ \[ .*\$field \*:"\)" -eq "\$expected" \]) && .*; \} \|\|$/\1; } ||/'
+    mutant_is_caught release_id_dash 'release: the id -key (4 characters) is refused' "s/^readonly RELEASE_ID_VALUE='\\[/&-/"
+    mutant_is_caught release_id_length 'release: the id aaaaaaaaaaaaaaaaaaaa (65 characters) is refused' '/^readonly RELEASE_ID_VALUE=/s/63/64/'
+    mutant_is_caught release_id_shorter 'release: recipe long id passes' '/^readonly RELEASE_ID_VALUE=/s/63/62/'
+    mutant_is_caught release_key_canonical 'release: a key with a last character that is not canonical is refused' "s/^(readonly RELEASE_KEY_VALUE=).*\$/\\1'[A-Za-z0-9+\\/]{43}='/"
+    mutant_is_caught release_cap_thousand 'release: 16385 bytes are refused' '/^readonly RELEASE_MAX_BYTES=/s/$/000/'
+    mutant_is_caught release_cap_above 'release: 16385 bytes are refused' '/^readonly RELEASE_MAX_BYTES=/s/16384/16385/'
+    mutant_is_caught release_cap_below 'release: recipe padded passes' '/^readonly RELEASE_MAX_BYTES=/s/16384/16383/'
+    mutant_is_caught release_keys_thousand 'release: 17 keys are refused' '/^readonly RELEASE_MAX_KEYS=/s/$/000/'
+    mutant_is_caught release_keys_above 'release: 17 keys are refused' '/^readonly RELEASE_MAX_KEYS=/s/16/17/'
+    mutant_is_caught release_keys_below 'release: recipe and others passes' '/^readonly RELEASE_MAX_KEYS=/s/16/15/'
+    mutant_is_caught release_loose_colon 'release: an extra id line with a space before its colon is refused' 's/\$field \*:/$field:/'
+    mutant_is_caught release_key_longer 'release: a key of 35 bytes is refused' '/^readonly RELEASE_KEY_VALUE=/s/\{42\}/{42,}/'
+    mutant_is_caught release_del 'release: a DEL is refused' "s/tr -d ' -~\\\\n'/tr -d ' -\\\\177\\\\n'/"
+    mutant_is_caught release_one_dash_space 'release: recipe dash wide passes' 's/\(- \+\)\?\$field/(- )?$field/g'
+    mutant_is_caught release_one_colon_space 'release: recipe two spaces passes' 's/\$field: \+\$value/$field: $value/'
+    mutant_is_caught release_no_trailing_space 'release: recipe trailing space passes' 's/\$value \*\\\$"/$value\\$"/'
+    mutant_is_caught release_count_at_sixteen 'release: exactly 16 ids are printed with no count of others' 's/-gt "\$RELEASE_MAX_KEYS" \]/-ge "$RELEASE_MAX_KEYS" ]/'
+    mutant_is_caught release_after_stop 'release: another digest is refused' '/then prepare_release_keys; fi$/d; s/^        stop_if_allowed$/&\n        if [ "$RELEASE_ENABLED" -eq 1 ]; then prepare_release_keys; fi/'
+    mutant_is_caught release_compared_after_stop "$other" '/^    refuse_other_release_keys$/d; s/^        stop_if_allowed$/&\n        if [ "$RELEASE_ENABLED" -eq 1 ]; then refuse_other_release_keys; fi/'
+    mutant_is_caught release_compared_late "$other" '/^    refuse_other_release_keys$/d; s/^(.*then )(place_release_keys; fi)$/\1refuse_other_release_keys; \2/'
+    mutant_is_caught release_digest_of_path 'release: the path is not read again after the copy' 's/^(    \[ "\$\(sha256sum <)"\$file"(.* = "\$RELEASE_DIGEST_ARG" \])/\1"$RELEASE_FILE_ARG"\2/'
+    mutant_is_caught release_grammar_of_path 'release: the path is not read again after the copy' 's/^    key_lines="\$\(count_release_lines "\$file"/    key_lines="$(count_release_lines "$RELEASE_FILE_ARG"/'
+    mutant_is_caught release_placed_from_path 'release: the path is not read again after the copy' 's/^    place_file "\$BUNDLE_COPY\/render\/\$RELEASE_NAME"/    place_file "$RELEASE_FILE_ARG"/'
+    mutant_is_caught release_after_command_keys_check 'release: older command keys are refused before a bad release keys file' '/^    refuse_older_keys$/d; s/^    render_agent_yaml >.*$/    refuse_older_keys\n&/'
+    mutant_is_caught release_existing_unjudged "$link" '/^    check_keys_file "\$installed"$/d'
+    mutant_is_caught release_other_overwritten "$other" 's/^        cmp -s "\$copy" "\$BUNDLE_COPY\/render\/\$RELEASE_NAME" \|\|$/        true ||/'
+    mutant_is_caught release_other_kept "$other" 's/^( +)fail ("\$\(quoted "\$installed"\) is another)/\1echo \2/; s/then place_release_keys; fi$/then [ -e "$DEST$CONFIG_DIR\/$RELEASE_NAME" ] || place_release_keys; fi/'
+    mutant_is_caught release_other_uncapped 'release: an installed file over the cap is named as such' 's/^        "\$RD_HEAD" -c \$\(\(RELEASE_MAX_BYTES \+ 1\)\) "\$installed"/        cat "$installed"/'
+    mutant_is_caught release_other_size 'release: an installed file over the cap is named as such' '/^        \[ "\$\(stat -c %s "\$copy"\)" -le "\$RELEASE_MAX_BYTES" \] /d'
+    mutant_is_caught release_equal_rewritten 'release: an identical rerun keeps every inode and date' 's/^    place_file ("\$BUNDLE_COPY\/render\/\$RELEASE_NAME" "\$installed") 600$/    install -m 600 \1/'
+    mutant_is_caught release_mode "$first" 's/^(    place_file "\$BUNDLE_COPY\/render\/\$RELEASE_NAME" "\$installed") 600$/\1 644/'
+    mutant_is_caught release_printed_argument 'release: the printed digest and ids are those of the placed file' '/^    echo "release keys: /s/\$\(sha256sum .* -f1\)/$RELEASE_DIGEST_ARG/'
+    mutant_is_caught release_ids_unchecked 'release: hostile text of an installed file is never printed' 's/\(\$RELEASE_ID_VALUE\)/(.*)/'
+    mutant_is_caught release_ids_uncapped 'release: at most 16 ids of an installed file are printed, the rest counted' 's/\$\{ids\[\*\]:0:RELEASE_MAX_KEYS\}/${ids[*]}/'
+    mutant_is_caught release_always 'release: without the option the file is neither made, opened nor named' 's/^RELEASE_ENABLED=0$/RELEASE_ENABLED=1/'
+    mutant_is_caught release_read_always 'release: without the option the file is neither made, opened nor named' 's/^    measure_sources$/&\n    cat "$DEST$CONFIG_DIR\/$RELEASE_NAME" >"$BUNDLE_COPY\/render\/seen" || true/'
+    mutant_is_caught release_never_placed "$first" '/then place_release_keys; fi$/d'
+    mutant_is_caught release_after_the_locks 'release: the file is placed under both locks' 's/then place_release_keys; fi$/then exec 8<\&- 9>\&-; place_release_keys; fi/'
 }
 
 run_mutants() {
@@ -2230,12 +2697,27 @@ run_mutants() {
     mutant_is_caught bytes_not_compared 'dirs: one changed byte of the binary' 's/ && cmp -s "\$source" "\$target" && / \&\& /'
     mutant_is_caught owner_not_compared 'dirs: one changed owner of the binary' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%a \"\$target\")\" = \"\$mode\"/"
     mutant_is_caught mode_not_compared 'dirs: one changed mode of the binary' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%U:%G \"\$target\")\" = \"root:root\"/"
-    local start_line='^ExecStartPre=-(\/usr\/local\/lib\/ostyr\/ostyr-agent-linux\.previous rollback-check \$AGENT_STATE_DIR) start$'
+    local start_line='^ExecStartPre=-(\/usr\/bin\/env \/usr\/local\/lib\/ostyr\/ostyr-agent-linux\.previous rollback-check \$AGENT_STATE_DIR) start$'
     mutant_is_caught unit_line_dropped "$exact" "/$start_line/d"
     mutant_is_caught unit_line_without_start "$exact" "s/$start_line/ExecStartPre=-\\1/"
     mutant_is_caught unit_line_says_timer "$exact" "s/$start_line/ExecStartPre=-\\1 timer/"
     mutant_is_caught unit_line_without_dash "$exact" "s/$start_line/ExecStartPre=\\1 start/"
-    mutant_is_caught unit_line_last "$exact" "/$start_line/d; s/^ExecStartPre=\\/usr\\/bin\\/install .*\$/&\\nExecStartPre=-\\/usr\\/local\\/lib\\/ostyr\\/ostyr-agent-linux.previous rollback-check \$AGENT_STATE_DIR start/"
+    mutant_is_caught unit_line_last "$exact" "/$start_line/d; s/^ExecStartPre=\\/usr\\/bin\\/install .*\$/&\\nExecStartPre=-\\/usr\\/bin\\/env \\/usr\\/local\\/lib\\/ostyr\\/ostyr-agent-linux.previous rollback-check \$AGENT_STATE_DIR start/"
+    local env='\/usr\/bin\/env ' old_units='units: a rerun replaces the units of the version before' rerun='a rerun with the same bundle, then the stage alone' unit
+    mutant_is_caught unit_line_without_env "$exact" "s/^(ExecStartPre=-)$env/\\1/"
+    mutant_is_caught service_without_env "$exact" "s/^(ExecStart=)$env/\\1/"
+    mutant_is_caught unit_line_dash_moved "$exact" "s/^ExecStartPre=-$env/ExecStartPre=${env}-/"
+    mutant_is_caught service_condition_on_env "$exact" "s/^(ConditionPathExists=).*\$/\\1\/usr\/bin\/env/"
+    mutant_is_caught start_and_timer_swapped "$exact" 's/( rollback-check \$AGENT_STATE_DIR) start$/\1 swapped/; s/( rollback-check \$AGENT_STATE_DIR) timer$/\1 start/; s/ swapped$/ timer/'
+    mutant_is_caught unit_line_clears_the_environment "$exact" "s/^(ExecStartPre=-\/usr\/bin\/env) /\\1 -i /"
+    mutant_is_caught service_clears_the_environment "$exact" "s/^(ExecStart=\/usr\/bin\/env) /\\1 -i /"
+    for unit in UNIT_NAME ROLLBACK_SERVICE_NAME; do
+        mutant_is_caught "old_unit_kept_$unit" "$old_units" "s/^    (place_file \"\\\$BUNDLE_COPY\/render\/\\\$$unit\" (\"[^ ]*\") 644)\$/    [ -e \\2 ] || \\1/"
+        mutant_is_caught "always_replaced_$unit" "$rerun" "s/^    place_file (\"\\\$BUNDLE_COPY\/render\/\\\$$unit\") (\"[^ ]*\") 644\$/    install -o root -g root -m 0644 \\1 \\2.new; mv -f \\2.new \\2/"
+    done
+    mutant_is_caught unit_bytes_not_compared 'units: one changed byte of the rollback service' 's/ && cmp -s "\$source" "\$target" && / \&\& /'
+    mutant_is_caught unit_owner_not_compared 'units: one changed owner of the rollback service' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%a \"\$target\")\" = \"\$mode\"/"
+    mutant_is_caught unit_mode_not_compared 'units: one changed mode of the rollback service' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%U:%G \"\$target\")\" = \"root:root\"/"
     mutant_is_caught update_exit_not_restarted "$exact" 's/^RestartPreventExitStatus=78$/RestartPreventExitStatus=78 75/'
     mutant_is_caught update_exit_a_success "$exact" 's/^SuccessExitStatus=78$/SuccessExitStatus=78 75/'
     mutant_is_caught start_limit_added "$exact" 's/^StartLimitIntervalSec=0$/StartLimitIntervalSec=10/'
@@ -2265,6 +2747,7 @@ plant_evil_tools
 
 if [ "${1:-}" = mutants ]; then
     run_mutants
+    run_release_mutants
     [ "$failures" -eq 0 ] || { echo "$failures mutant(s) not caught" >&2; exit 1; }
     echo "all mutants caught"
     exit 0
@@ -2638,6 +3121,11 @@ expect "path: a group-writable /etc/ostyr is refused by name, nothing changes" r
 expect "path: another cursor_file is refused before the marker and the bundle are read" settings_refused_first
 expect "units: the agent unit and the timer pair are exact, root 0644" three_units_are_exact
 expect "units: daemon-reload, the timer, then the agent" timer_starts_before_the_agent
+expect "units: a rerun replaces the units of the version before, reloads once first and restarts no agent" units_of_before_are_replaced bundle ''
+expect "units: a rerun with --restart-running over the units of the version before restarts the agent last" units_of_before_are_replaced restart "$STUB_KILL_LINE"
+for change in byte owner mode; do
+    expect "units: one changed $change of the rollback service replaces that file only" changed_unit_alone_is_replaced "$change"
+done
 expect "units: the stage alone writes no unit and calls no systemctl" stage_form_has_no_unit
 expect "stub: it answers like systemd 255, unit by unit" stub_answers_like_systemd
 expect "stub: one that ignores the unit is caught" blind_stub_is_caught
@@ -2645,6 +3133,86 @@ expect "restart: a new process stable at once passes" restart_stable_after 0
 expect "restart: stable on the last try passes" restart_stable_after 9
 expect "restart: a pid and NRestarts that change at every reading fail" restart_never_stable
 expect "restart: a process that dies after the stable reading fails" restart_dies_after_the_stable_reading
+expect "release: a first install places the file root 0600 with one link and prints its digest and ids" release_first_install
+expect "release: a rerun with the option adds the file" release_rerun_adds_the_file
+expect "release: an identical rerun keeps every inode and date" release_rerun_keeps_the_inode
+expect "release: an equal 0644 file becomes 0600" release_open_mode_is_closed
+expect "release: without the option the file is neither made, opened nor named" release_absent_without_the_option
+expect "release: the option follows --restart-running" release_passes_with 'restarted with the new binary' --restart-running
+expect "release: the option comes before --with-remote-desktop" release_before_remote_desktop
+expect "release: the README recipe gives a file the agent's parser accepts once placed" recipe_reaches_the_agent
+for text in recipe_padded recipe_and_others recipe_flat recipe_deep recipe_dash_alone recipe_long_id recipe_dash_wide recipe_two_spaces recipe_trailing_space; do expect "release: ${text//_/ } passes the installer and the agent's parser" both_accept "$text"; done
+release_file < <(release_text 1)
+release_digest="$(sha_of "$RELEASE_FILE")"
+good_digest="$(digest_of "$GOOD")"
+expect "release: --release-keys alone is a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" "$STAGE" "$GOOD" "$good_digest"
+expect "release: --release-keys alone with three arguments is a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" "$STAGE"
+expect "release: another word in the place of the digest option is a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" --digest "$release_digest" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the digest option alone is a usage refusal" release_usage 'usage: install.sh' --release-keys-digest "$release_digest" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the digest option as the first of three arguments is a usage refusal" release_usage 'usage: install.sh' --release-keys-digest "$release_digest" "$STAGE"
+expect "release: swapped options are a usage refusal" release_usage 'usage: install.sh' --release-keys-digest "$release_digest" --release-keys "$RELEASE_FILE" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the options twice are a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the options twice and no bundle are a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" --release-keys "$RELEASE_FILE" "$STAGE"
+expect "release: the options after --with-remote-desktop are a usage refusal" release_usage 'usage: install.sh' --with-remote-desktop b h:1 r:1 k --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the options as the values of --with-remote-desktop are a usage refusal" release_usage 'usage: install.sh' --with-remote-desktop --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" "$STAGE" "$GOOD" "$good_digest"
+expect "release: the options before --restart-running are a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" --restart-running "$STAGE" "$GOOD"
+expect "release: the options after the stage are a usage refusal" release_usage 'usage: install.sh' "$STAGE" --release-keys "$RELEASE_FILE"
+expect "release: the options without a bundle are a usage refusal" release_usage 'usage: install.sh' --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest" "$STAGE"
+expect "release: --release-keys=<file> is a usage refusal" release_usage 'usage: install.sh' "--release-keys=$RELEASE_FILE" "$STAGE" "$GOOD"
+expect "release: the options with the uninstall are a usage refusal" release_usage 'usage: install.sh' --uninstall-remote-desktop --release-keys "$RELEASE_FILE" --release-keys-digest "$release_digest"
+expect "release: a digest in upper case is refused" release_usage 'the release keys digest is not 64 lowercase hex digits' --release-keys "$RELEASE_FILE" --release-keys-digest "${NO_DIGEST/0/A}" "$STAGE" "$GOOD" "$good_digest"
+for text in "${release_digest:1}" "${release_digest}0" ''; do
+    expect "release: a digest of ${#text} characters is refused" release_usage 'the release keys digest is not 64 lowercase hex digits' --release-keys "$RELEASE_FILE" --release-keys-digest "$text" "$STAGE" "$GOOD" "$good_digest"
+done
+expect "release: a file that is a link is refused" release_path_refused 'is a symbolic link' path_link
+expect "release: a file with two links is refused" release_path_refused 'is not root-owned with one link' path_hard_link
+expect "release: a file of uid 1000 is refused" release_path_refused 'is not root-owned with one link' path_foreign
+expect "release: a 0620 file is refused" release_path_refused 'is group- or other-writable' path_group
+expect "release: a 0602 file is refused" release_path_refused 'is group- or other-writable' path_other
+for text in fifo device directory missing; do expect "release: a $text is refused, never opened" release_path_refused 'is not a regular file' "path_$text"; done
+expect "release: a file in a group-writable directory is refused" release_open_parent_refused
+expect "release: another digest is refused" wrong_digest_refused
+expect "release: 16385 bytes are refused" release_text_refused 'release-keys.yaml is larger than 16384 bytes' release_padded_text 16385
+expect "release: a file swapped after the check is refused by its digest" release_swapped_after_the_check 'the release keys file does not match the digest given' other
+expect "release: a file that grew after the check is refused by its size" release_swapped_after_the_check 'the release keys file is larger than 16384 bytes' big
+expect "release: at most 16385 bytes are copied" release_copy_is_capped
+expect "release: the path is not read again after the copy" release_path_unread_after_the_copy
+expect "release: a NUL is refused" release_line_refused "$RELEASE_PLAIN" '\0'
+expect "release: a tab is refused" release_line_refused "$RELEASE_PLAIN" '\t'
+expect "release: a DEL is refused" release_line_refused "$RELEASE_PLAIN" '\0177'
+expect "release: a CR is refused" release_line_refused "$RELEASE_PLAIN" '\r'
+expect "release: an ESC is refused" release_line_refused "$RELEASE_PLAIN" '\033'
+expect "release: a non-ASCII byte is refused" release_line_refused "$RELEASE_PLAIN" '\0303\0251'
+for text in '!' '&' '*' '|' '>' "\\" '#' '[' ']' '{' '}' '?'; do expect "release: the byte $text is refused" release_line_refused 'holds a character the agent refuses' "${text/\\/\\\\}"; done
+for text in '<<' '---' '...'; do expect "release: the sequence $text is refused" release_line_refused 'holds a sequence the agent refuses' "$text"; done
+expect "release: no key is refused" release_text_refused "$RELEASE_COUNT" release_text 0
+expect "release: 17 keys are refused" release_text_refused "$RELEASE_COUNT" release_text 17
+expect "release: 17 keys with the dash in the first column are refused" release_text_refused "$RELEASE_COUNT" release_flat_text 17 ''
+expect "release: 17 keys with the dash in the seventh column are refused" release_text_refused "$RELEASE_COUNT" release_flat_text 17 '      '
+expect "release: a key of 31 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 31)"
+expect "release: a key of 33 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 33)"
+expect "release: a key of 35 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 35)"
+expect "release: a key with a last character that is not canonical is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(not_canonical_key)"
+expect "release: a quoted key is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "\"$(release_key 1)\""
+expect "release: a missing public_key line is refused" release_text_refused "$RELEASE_ONE_KEY" without_line public_key
+for text in '-key' '.key' '"key-1"' "'key-1'" 'key 1' 'key;1' '' "$(printf 'a%.0s' $(seq 65))"; do expect "release: the id ${text:0:20} (${#text} characters) is refused" release_text_refused "$RELEASE_ONE_ID" entry_with "$text"; done
+expect "release: a missing id line is refused" release_text_refused "$RELEASE_ONE_ID" release_without_id
+expect "release: a second id line is refused" release_text_refused "$RELEASE_ONE_ID" with_two_ids
+for text in id public_key; do expect "release: an extra quoted $text line is refused" release_text_refused "valid, unquoted $text for each key" with_quoted_line "$text"; done
+expect "release: an extra id line with a space before its colon is refused" release_text_refused "$RELEASE_ONE_ID" with_spaced_colon_id
+expect "release: exactly 16 ids are printed with no count of others" release_sixteen_ids_are_not_counted
+expect "release: a different installed file is refused with its digest, its ids and the fix, nothing changes" different_release_file_is_refused
+expect "release: rm, then the same command installs the new file" release_replaced_after_rm
+expect "release: hostile text of an installed file is never printed" hostile_release_file_is_never_printed
+expect "release: at most 16 ids of an installed file are printed, the rest counted" existing_release_refused 'many-15 many-16 and 3 more)' place_many
+expect "release: an installed file over the cap is named as such" existing_release_refused '(larger than 16384 bytes, key ids: other-1)' place_huge
+expect "release: an empty installed file is another file" existing_release_refused 'key ids: none)' place_empty
+for text in link group foreign two_links fifo; do expect "release: an installed file as $text is refused by name, nothing changes" existing_release_refused 'release-keys.yaml is not a regular root-owned file with one link' "place_$text"; done
+expect "release: older command keys are refused first, no release keys file is written" older_command_keys_come_first release_text
+expect "release: older command keys are refused before a bad release keys file" older_command_keys_come_first echo
+expect "release: the printed digest and ids are those of the placed file" release_prints_the_placed_file
+expect "release: the file is placed under both locks" release_placed_under_both_locks
+expect "release: the file is placed right after the command keys" release_placed_after_the_command_keys
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2
