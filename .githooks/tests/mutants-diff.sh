@@ -21,7 +21,7 @@ trap cleanup EXIT
 export STARTED
 export HOME="$SCRATCH/home"
 export STUB_LOG="$SCRATCH/log"
-unset CARGO_TARGET_DIR TEST_TIMEOUT_SECONDS JOBS STUB_LEFTOVERS STUB_HANG RUSTC_WRAPPER
+unset CARGO_TARGET_DIR TEST_TIMEOUT_SECONDS JOBS STUB_LEFTOVERS STUB_HANG RUSTC_WRAPPER STUB_SCENE STUB_NO_PAUSE
 mkdir -p "$HOME/.cargo/bin"
 cat >"$HOME/.cargo/bin/cargo" <<'S'
 #!/usr/bin/env bash
@@ -57,6 +57,9 @@ if [[ -n "${STUB_LEFTOVERS:-}" ]]; then
     )
     sed -n 's/^left=//p' "$STUB_LOG" >>"$STARTED"
 fi
+if [[ -n "${STUB_SCENE:-}" ]]; then
+    source "$STUB_SCENE"
+fi
 if [[ -n "${STUB_HANG:-}" ]]; then
     echo "self=$$" >>"$STUB_LOG"
     echo "$$" >>"$STARTED"
@@ -90,6 +93,99 @@ fi
 exec "$REAL_SYSTEMD_RUN" "$@"
 S
 chmod +x "$HOME/.cargo/bin/systemd-run"
+# The pause between two looks: in a scene it lasts until the scene asks for a look, with STUB_NO_PAUSE it ends at once.
+cat >"$HOME/.cargo/bin/sleep" <<'S'
+#!/usr/bin/env bash
+if [[ "$1" = 30 ]]; then
+    echo pause >>"$STUB_LOG.pauses"
+    [[ -z "${STUB_NO_PAUSE:-}" ]] || exit 0
+    if [[ -n "${STUB_SCENE:-}" ]]; then
+        mine=$(wc -l <"$STUB_LOG.pauses")
+        for ((i = 0; i < 3000; i++)); do
+            [[ "$(wc -l <"$STUB_LOG.asked")" -lt "$mine" ]] || exit 0
+            /usr/bin/sleep 0.02
+        done
+    fi
+fi
+exec /usr/bin/sleep "$@"
+S
+chmod +x "$HOME/.cargo/bin/sleep"
+cat >"$SCRATCH/scene-tools" <<'S'
+# A group of its own for each background job, as cargo-mutants gives each cargo.
+set -m
+WAIT_STEPS=1500
+wait_for() {
+    local i
+    for ((i = 0; i < WAIT_STEPS; i++)); do
+        ! "$@" || return 0
+        /usr/bin/sleep 0.02
+    done
+    echo "guard: $*" >>"$STUB_LOG"
+    exit 99
+}
+logged() { grep -q -- "$1" "$STUB_LOG"; }
+pid_of() { sed -n "s/^left=$1 //p" "$STUB_LOG"; }
+lives() { [[ -r /proc/$1/stat ]] && [[ "$(sed 's/.*) //' "/proc/$1/stat")" != Z* ]]; }
+gone() { ! lives "$1"; }
+[[ -p "$STUB_LOG.wait" ]] || mkfifo "$STUB_LOG.wait"
+# Exactly one look: the script is in its next pause when this returns. Builtins only: a child of this stub would pass for a running cargo.
+look() {
+    local i asked pauses
+    echo asked >>"$STUB_LOG.asked"
+    mapfile -t asked <"$STUB_LOG.asked"
+    for ((i = 0; i < WAIT_STEPS; i++)); do
+        mapfile -t pauses <"$STUB_LOG.pauses"
+        [[ ${#pauses[@]} -le ${#asked[@]} ]] || return 0
+        read -rt 0.02 <>"$STUB_LOG.wait" || true
+    done
+    echo "guard: look ${#asked[@]}" >>"$STUB_LOG"
+    exit 99
+}
+# Leaves a process that ignores TERM; "detach" also ends its parent at once.
+leave() {
+    local name=$1
+    shift
+    env --ignore-signal=TERM "$@" &
+    echo "$!" >>"$STARTED"
+    echo "left=$name $!" >>"$STUB_LOG"
+}
+detach() { (leave "$@"); }
+# Starts a cargo, a direct child of cargo-mutants, whose test runs the given function.
+cargo_runs() {
+    (
+        set +m
+        "$@"
+        echo "cargo-ready=$BASHPID" >>"$STUB_LOG"
+        exec /usr/bin/sleep 300
+    ) &
+    CARGO=$!
+    echo "$CARGO" >>"$STARTED"
+    wait_for logged "^cargo-ready=$CARGO\$"
+}
+ends() {
+    kill -KILL "$1"
+    wait_for gone "$1"
+}
+# Like says, once each named process has ended or a guard of 5 s has passed: SIGKILL takes effect after the look.
+says_ended() {
+    local name i
+    for name in "${@:2}"; do
+        for ((i = 0; i < 250; i++)); do
+            lives "$(pid_of "$name")" || break
+            /usr/bin/sleep 0.02
+        done
+    done
+    says "$@"
+}
+says() {
+    local name state
+    for name in "${@:2}"; do
+        state=gone
+        ! lives "$(pid_of "$name")" || state=alive
+        echo "state=$1 $name $state" >>"$STUB_LOG"
+    done
+}
+S
 R="$SCRATCH/repo"
 mkdir -p "$R/crates/a/src" "$R/crates/a/tests"
 cd "$R"
@@ -151,6 +247,8 @@ run() {
   local base="$1"
   shift
   : >"$STUB_LOG"
+  : >"$STUB_LOG.pauses"
+  : >"$STUB_LOG.asked"
   STATUS=0
   timeout "$GUARD_SECONDS" env "$@" "$SCRIPT" "$base" "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" >"$SCRATCH/out" 2>&1 || STATUS=$?
 }
@@ -246,6 +344,165 @@ ignored=$(sed -n 's/^ignored=//p' "$STUB_LOG")
 
 run HEAD~1 STUB_CAUGHT=1
 [[ "$(last_line)" = "mutants-diff: ended 0 leftover process(es)" ]] || fail "clean series: wrong last line"
+
+# expect <scene> <when> <state> <name ...>: what the scene saw at that moment.
+expect() {
+  local name
+  for name in "${@:4}"; do
+    grep -qx "state=$2 $name $3" "$STUB_LOG" || fail "$1: $name is not $3 at $2"
+  done
+}
+# scene <name> <processes ended> [setting ...]: the scene on stdin plays cargo-mutants and the cargos it starts.
+scene() {
+  local pid
+  {
+    echo "source '$SCRATCH/scene-tools'"
+    cat
+  } >"$SCRATCH/scene"
+  run HEAD~1 STUB_CAUGHT=1 "STUB_SCENE=$SCRATCH/scene" "${@:3}"
+  [[ $STATUS -eq 0 ]] || fail "$1: exit $STATUS, expected 0"
+  [[ "$(summary)" = "mutants-diff: 1 mutants tested (1 caught, 0 missed, 0 timed out, 0 unviable)" ]] || fail "$1: the verdict changed"
+  for pid in $(sed -n 's/^left=.* //p' "$STUB_LOG"); do
+    ! alive "$pid" || fail "$1: process $pid is still alive"
+  done
+  [[ "$(last_line)" = "mutants-diff: ended $2 leftover process(es)" ]] || fail "$1: wrong last line"
+  alive "$ORPHAN_BYSTANDER" || fail "$1: an orphan started before the series, in the same session, was ended"
+}
+(
+  sleep 300 &
+  echo "$!" >"$SCRATCH/orphan"
+)
+ORPHAN_BYSTANDER=$(cat "$SCRATCH/orphan")
+echo "$ORPHAN_BYSTANDER" >>"$STARTED"
+
+# "older" runs all along (JOBS=2), so only the group of the finished cargo tells what that one left.
+scene "finished group" 6 <<'S'
+family() {
+    trap '' TERM
+    leave family-child setsid sleep 300
+    wait
+}
+test_of_first() {
+    leave survivor sleep 300
+    detach detached sleep 300
+    detach server setsid sleep 300
+    family &
+    echo "$!" >>"$STARTED"
+    echo "left=family $!" >>"$STUB_LOG"
+}
+cargo_runs detach older-detached sleep 300
+older=$CARGO
+cargo_runs test_of_first
+wait_for logged "^left=family-child "
+look
+look
+look
+says while-running survivor detached server family family-child older-detached
+ends "$CARGO"
+look
+says first-look survivor family family-child
+look
+says_ended second-look survivor detached family family-child
+says second-look server older-detached
+look
+says last-look server older-detached
+ends "$older"
+S
+expect "finished group" while-running alive survivor detached server family family-child older-detached
+expect "finished group" first-look alive survivor family family-child
+expect "finished group" second-look gone survivor detached family family-child
+expect "finished group" second-look alive server older-detached
+expect "finished group" last-look alive server older-detached
+
+# A cargo that started and ended between two looks: its leftover is ended once every running cargo is younger.
+scene "unseen cargo" 2 <<'S'
+cargo_runs true
+older=$CARGO
+cargo_runs leave survivor sleep 300
+ends "$CARGO"
+/usr/bin/sleep 0.05
+cargo_runs detach detached sleep 300
+look
+look
+look
+says older-runs survivor detached
+ends "$older"
+look
+look
+says_ended older-ended survivor
+says older-ended detached
+ends "$CARGO"
+S
+expect "unseen cargo" older-runs alive survivor detached
+expect "unseen cargo" older-ended gone survivor
+expect "unseen cargo" older-ended alive detached
+
+# Between two mutants no cargo runs, so none can own an orphan; a server the series started is spared by its own session alone.
+scene "no cargo" 2 <<'S'
+test_of_first() {
+    leave survivor sleep 300
+    detach server setsid sleep 300
+}
+cargo_runs test_of_first
+ends "$CARGO"
+look
+says first-look survivor
+look
+says_ended second-look survivor
+look
+says third-look server
+S
+expect "no cargo" first-look alive survivor
+expect "no cargo" second-look gone survivor
+expect "no cargo" third-look alive server
+
+# Between two looks an orphan ends and its pid goes to another process, which has then been seen only once.
+cat >"$SCRATCH/with-pid.pl" <<'S'
+use strict;
+use warnings;
+my ($pid, @command) = @ARGV;
+my $wanted = pack('l', $pid);
+my $arguments = pack('Q10', 0, 0, 0, 0, 17, 0, 0, 0, unpack('Q', pack('P', $wanted)), 1);
+my $clone3 = 435;
+my $made = syscall($clone3, $arguments, length $arguments);
+die "clone3: $!" if $made < 0;
+exec @command if $made == 0;
+S
+scene "reused pid" 1 "WITH_PID=$SCRATCH/with-pid.pl" <<'S'
+cargo_runs detach first sleep 300
+look
+reused=$(pid_of first)
+ends "$CARGO"
+ends "$reused"
+wait_for test ! -e "/proc/$reused"
+perl "$WITH_PID" "$reused" sleep 300
+echo "left=second $reused" >>"$STUB_LOG"
+says before-look second
+look
+says first-look second
+look
+says_ended second-look second
+S
+expect "reused pid" before-look alive second
+expect "reused pid" first-look alive second
+expect "reused pid" second-look gone second
+
+# Past the last look the series goes on, the script says so once, and what is left is ended with the series. Played on a copy with 3 looks.
+[[ "$(grep -cx 'readonly LOOKS=2880' "$SCRIPT")" -eq 1 ]] || fail "last look: the cap is not 2880 looks"
+sed 's/^readonly LOOKS=.*/readonly LOOKS=3/' "$SCRIPT" >"$SCRATCH/three-looks"
+chmod +x "$SCRATCH/three-looks"
+WHOLE="$SCRIPT"
+SCRIPT="$SCRATCH/three-looks"
+scene "last look" 1 STUB_NO_PAUSE=1 "STUB_OUT=$SCRATCH/out" <<'S'
+unwatched() { grep -q "goes on unwatched" "$STUB_OUT"; }
+detach server setsid sleep 300
+wait_for unwatched
+says unwatched server
+S
+SCRIPT="$WHOLE"
+expect "last look" unwatched alive server
+[[ "$(wc -l <"$STUB_LOG.pauses")" -eq 3 ]] || fail "last look: $(wc -l <"$STUB_LOG.pauses") looks, expected 3"
+[[ "$(grep -c "3 looks done: the series goes on unwatched" "$SCRATCH/out")" -eq 1 ]] || fail "last look: not said once"
 
 # Stopped while cargo-mutants runs: the stub, hanging, and its 3 processes are ended.
 for stop in TERM:143 INT:130 HUP:129; do

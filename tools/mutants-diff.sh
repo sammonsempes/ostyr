@@ -7,6 +7,7 @@
 # Exit: 0 series run (survivors included), 1 no mutant tested for a non-empty diff, 2 bad setting, else the cargo-mutants failure (4 baseline).
 # cargo-mutants runs in its own systemd scope: whatever is left in it is killed when it returns or when the script gets INT, TERM or HUP.
 # Its timeout only sends SIGTERM to one process group. The last line says how many processes were ended. Needs root.
+# While it runs, the unit is looked at every 30 s and what a finished mutant left in the series' session is killed at the second look (C22).
 # With no package given, every package with a changed src file is used. Output goes to target/mutants-diff/. Install the tool with lab/install-cargo-mutants.sh.
 set -euo pipefail
 
@@ -17,6 +18,8 @@ readonly MAX_TIMEOUT_SECONDS=3600
 readonly END_ATTEMPTS=100
 readonly END_PAUSE_SECONDS=0.1
 readonly CACHE_DEADLINE_SECONDS=120
+readonly LOOKS=2880
+readonly LOOK_PAUSE_SECONDS=30
 readonly NOTHING_TESTED="mutants-diff: 0 mutants tested for a non-empty diff: not a clean result"
 
 if [[ ! "$JOBS" =~ ^[1-9][0-9]?$ ]]; then
@@ -83,12 +86,14 @@ fi
 unit="mutants-diff-$$-$EPOCHSECONDS.scope"
 job=""
 declare -A ended=()
+# Of the last look: the orphans, as pid to start time. Of every look: the direct children of cargo-mutants, each the leader of its process group.
+declare -A orphans=() mutant_groups=()
 
 unit_procs() {
     [[ "$1" != */"$unit" || ! -d "/sys/fs/cgroup$1" ]] || find "/sys/fs/cgroup$1" -name cgroup.procs -exec cat {} +
 }
 end_unit() {
-    local attempt cgroup pid procs running
+    local attempt cgroup pid procs running signal
     for ((attempt = 0; attempt < END_ATTEMPTS; attempt++)); do
         cgroup=$(systemctl show -p ControlGroup --value "$unit") || return 1
         procs=$(unit_procs "$cgroup") || procs=unread
@@ -99,12 +104,84 @@ end_unit() {
         for pid in $procs; do
             [[ "$pid" = unread ]] || ended[$pid]=1
         done
-        # A job signalled before it entered its scope is not in the unit yet.
-        [[ -z "$running" ]] || kill -KILL "$job" || echo "mutants-diff: the series ended on its own" >&2
+        # A job signalled before it entered its scope is not in the unit yet. The other job is the pause between two looks.
+        for pid in $running; do
+            signal=TERM
+            [[ "$pid" != "$job" ]] || signal=KILL
+            kill -s "$signal" "$pid" || echo "mutants-diff: job $pid ended on its own" >&2
+        done
         [[ -z "$procs" ]] || echo 1 >"/sys/fs/cgroup$cgroup/cgroup.kill" || echo "mutants-diff: cannot kill $unit" >&2
         sleep "$END_PAUSE_SECONDS"
     done
     return 1
+}
+# Kills the orphans (parent chain not reaching cargo-mutants) seen at two looks in a row that no running mutant can own, and their descendants.
+# An orphan in a session of its own is left for the end: it may be a compile cache server the series started.
+end_orphans() {
+    local cgroup procs pid line up step oldest="" fields
+    local -A parent=() group=() session=() start=() seen=() doomed=()
+    for pid in "${!orphans[@]}"; do
+        seen[$pid]=${orphans[$pid]}
+    done
+    orphans=()
+    cgroup=$(systemctl show -p ControlGroup --value "$unit") || return 1
+    procs=$(unit_procs "$cgroup") || return 1
+    for pid in $procs; do
+        line=""
+        # A process that ended since the listing has no stat any more.
+        { IFS= read -r -d '' line <"/proc/$pid/stat"; } 2>/dev/null || [[ -n "$line" ]] || continue
+        read -ra fields <<<"${line##*) }"
+        parent[$pid]=${fields[1]}
+        group[$pid]=${fields[2]}
+        session[$pid]=${fields[3]}
+        start[$pid]=${fields[19]}
+    done
+    [[ -n "${parent[$job]:-}" ]] || return 0
+    for pid in "${!parent[@]}"; do
+        [[ "${parent[$pid]}" = "$job" ]] || continue
+        mutant_groups[$pid]=1
+        [[ -n "$oldest" ]] && ((oldest <= start[$pid])) || oldest=${start[$pid]}
+    done
+    for pid in "${!parent[@]}"; do
+        up=$pid
+        for ((step = 0; step < ${#parent[@]}; step++)); do
+            [[ "$up" != "$job" && -n "${parent[$up]:-}" ]] || break
+            up=${parent[$up]}
+        done
+        [[ "$up" != "$job" ]] || continue
+        orphans[$pid]=${start[$pid]}
+        [[ "${seen[$pid]:-}" = "${start[$pid]}" && "${session[$pid]}" = "${session[$job]}" ]] || continue
+        if [[ -n "${mutant_groups[${group[$pid]}]:-}" && -z "${parent[${group[$pid]}]:-}" ]] || [[ -z "$oldest" ]] || ((start[$pid] < oldest)); then
+            doomed[$pid]=1
+        fi
+    done
+    for pid in "${!orphans[@]}"; do
+        up=$pid
+        for ((step = 0; step < ${#parent[@]}; step++)); do
+            [[ -z "${doomed[$up]:-}" && -n "${parent[$up]:-}" ]] || break
+            up=${parent[$up]}
+        done
+        [[ -n "${doomed[$up]:-}" ]] || continue
+        if kill -KILL "$pid"; then
+            ended[$pid]=1
+        else
+            echo "mutants-diff: orphan $pid ended on its own" >&2
+        fi
+    done
+}
+series_runs() {
+    [[ $'\n'"$(jobs -rp)"$'\n' = *$'\n'"$job"$'\n'* ]]
+}
+watch_series() {
+    local look
+    for ((look = 0; look < LOOKS; look++)); do
+        sleep "$LOOK_PAUSE_SECONDS" &
+        # Its status says nothing: the job's own is read by the caller.
+        wait -n "$job" "$!" || true
+        series_runs || return 0
+        end_orphans || echo "mutants-diff: one look at $unit failed" >&2
+    done
+    echo "mutants-diff: $LOOKS looks done: the series goes on unwatched, what it leaves is ended with it" >&2
 }
 finish() {
     local code=$?
@@ -125,6 +202,7 @@ systemd-run --quiet --scope --collect --slice-inherit --property=OOMPolicy=conti
     env --default-signal=INT,QUIT "${wrap[@]+"${wrap[@]}"}" cargo mutants --in-diff "$out/diff.patch" "${packages[@]}" --jobs "$JOBS" --gitignore true --timeout "$TEST_TIMEOUT_SECONDS" \
     --no-shuffle --output "$out" >"$out/run.log" 2>&1 &
 job=$!
+watch_series
 wait "$job" || status=$?
 if ! end_unit; then
     echo "mutants-diff: cannot end every process of $unit" >&2
