@@ -7,10 +7,15 @@ publish = false
 
 [dependencies]
 agent-command = { path = "../agent-command" }
+arc-swap = "1.9.3"
 getrandom = "0.4.3"
 core-config = { version = "0.0.0", path = "../core-config" }
 response-breakers = { version = "0.0.0", path = "../response-breakers" }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 thiserror = "2"
 time = "0.3"
 
