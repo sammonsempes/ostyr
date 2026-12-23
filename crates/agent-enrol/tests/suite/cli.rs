@@ -1,9 +1,11 @@
-use crate::support::{drain, fill_failing, fill_pattern, locked, pg_text, rig, Rig, CODE, DEADLINE, TENANT};
+use crate::support::{answer, count_of, drain, fill_failing, fill_pattern, locked, pg_text, rig, rig_with, Rig, CODE, DEADLINE, TENANT};
 use agent_enrol::cli::{check_tenant, finish_code, issue_audited, issue_entry, parse_arguments, parse_ttl, run_with, IssueRequest, Tools};
 use agent_enrol::error::CliError;
 use agent_enrol::store::{COUNT_SQL, INSERT_SQL};
 use core_audit::log::{append_declared, genesis_log};
+use core_pg::error::PgError;
 use data_encoding::HEXLOWER;
+use pg_fake::fake::Reply;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
@@ -11,6 +13,8 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::timeout;
 
 
 const MAX_MINUTES: &str = "1440";
@@ -41,6 +45,12 @@ const SECOND_LINE_BYTES: usize = 33;
 
 
 const FAILURE: &str = "XX000";
+
+
+const FUNCTIONS_MARKER: &str = "FROM pg_catalog.pg_proc";
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
 pub struct FailAfter {
@@ -398,5 +408,29 @@ fn the_exit_status_is_zero_or_one_with_the_fixed_text_on_the_error_stream() -> R
     assert_eq!(String::from_utf8_lossy(&text), "--ttl is an integer from 1 to 1440 minutes\n");
     let mut closed = FailAfter { limit: 0, written: 0 };
     assert!(finish_code(Err(CliError::Ttl), &mut closed).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unrepaired_function_ends_the_command_at_the_first_read() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig_with(|script, sql| {
+        if sql.contains(FUNCTIONS_MARKER) {
+            Reply::Rows(vec![vec!["planted()".to_owned(), String::new()]])
+        } else {
+            answer(script, sql)
+        }
+    })
+    .await?;
+    let files = files(&rig)?;
+    let (result, printed) = timeout(HANG_GUARD, ran(&files, &["issue-code", TENANT])).await?;
+    assert!(matches!(
+        result,
+        Err(CliError::Pg(PgError::FunctionSearchPath { total: 1, functions })) if functions == "planted()"
+    ));
+    assert!(printed.is_empty());
+    let statements = drain(&mut rig.fake.statements);
+    assert_eq!(count_of(&statements, FUNCTIONS_MARKER), 1);
+    assert_eq!(count_of(&statements, INSERT_SQL), 0);
     Ok(())
 }

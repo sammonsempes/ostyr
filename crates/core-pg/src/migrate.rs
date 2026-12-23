@@ -2,11 +2,13 @@ use crate::error::reduce;
 use crate::error::PgError;
 use crate::query::{column_text, execute_script, global_query, timed_script, timeout_millis};
 use crate::settings::MAX_DEADLINE_SECS;
+use crate::types::{AppliedPlan, PauseFn, PauseFuture, PlanEntry, SearchPathRead};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tokio::time::{timeout, Instant};
+use tokio::time::{sleep, timeout, Instant};
 use tokio_postgres::Client;
-use tracing::info;
+use tracing::field::display;
+use tracing::{info, warn};
 
 
 pub const MIGRATION_DEADLINE: Duration = Duration::from_secs(MAX_DEADLINE_SECS);
@@ -16,6 +18,22 @@ pub const MIGRATION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 
 pub const MIGRATION_CLIENT_MARGIN: Duration = Duration::from_secs(5);
+
+
+pub const SEARCH_PATH_WAIT: Duration = MIGRATION_DEADLINE;
+
+
+pub const SEARCH_PATH_PAUSE: Duration = Duration::from_secs(5);
+
+
+pub const MAX_SEARCH_PATH_READS: u64 = SEARCH_PATH_WAIT.as_secs() / SEARCH_PATH_PAUSE.as_secs() + 1;
+
+
+/// One line a minute while waiting: the first read, then every twelfth.
+pub const SEARCH_PATH_LOG_READS: u64 = 12;
+
+
+pub const UNREPAIRED_TEXT: &str = "not started: waiting for these functions to be repaired, see the log of the service that owns them";
 
 
 pub const MIGRATION_LOCK_KEY: i64 = 7_021_103_100;
@@ -312,7 +330,7 @@ pub fn cut_signature(signature: &str) -> String {
 }
 
 
-/// Refuses every function whose stored `search_path` is not exactly the required text; at most `MAX_NAMED_FUNCTIONS` are named, the count is exact.
+/// Refuses every function whose stored `search_path` is not the required text; names `MAX_NAMED_FUNCTIONS` at most, the count is exact.
 pub fn check_search_paths(functions: &[(String, String)]) -> Result<(), PgError> {
     let bad: Vec<String> = functions
         .iter()
@@ -339,6 +357,43 @@ pub async fn read_search_paths(client: &Client, deadline: Duration) -> Result<()
         .map(|row| Ok((column_text(row, 0)?, column_text(row, 1)?)))
         .collect::<Result<Vec<(String, String)>, PgError>>()?;
     check_search_paths(&functions)
+}
+
+
+/// The production pause between two reads of the function search paths.
+pub fn real_pause(length: Duration) -> PauseFuture {
+    Box::pin(sleep(length))
+}
+
+
+/// A refusal that outlived the wait gets its own name, so a caller that retries `FunctionSearchPath` never repeats the wait; any other error is kept.
+pub fn name_search_path_wait(error: PgError, seconds: u64) -> PgError {
+    match error {
+        PgError::FunctionSearchPath { total, functions } => PgError::SearchPathWait { seconds, total, functions },
+        other => other,
+    }
+}
+
+
+/// Reads until every function is repaired, for `SEARCH_PATH_WAIT` at most and without any lock; the last read decides, and any other error ends the wait.
+pub async fn wait_for_search_paths(namespace: &str, read: &mut SearchPathRead<'_>, pause: PauseFn) -> Result<(), PgError> {
+    let started = Instant::now();
+    let mut reads = 1;
+    let mut outcome = read().await;
+    while matches!(outcome, Err(PgError::FunctionSearchPath { .. })) && reads < MAX_SEARCH_PATH_READS && started.elapsed() < SEARCH_PATH_WAIT {
+        if reads % SEARCH_PATH_LOG_READS == 1 {
+            let refusal = outcome.as_ref().err().map(display);
+            warn!(namespace, reads, refusal, "{UNREPAIRED_TEXT}");
+        }
+        pause(SEARCH_PATH_PAUSE).await;
+        reads += 1;
+        outcome = read().await;
+    }
+    let waited_secs = started.elapsed().as_secs();
+    if outcome.is_ok() && reads > 1 {
+        info!(namespace, reads, waited_secs, "function search paths repaired, starting");
+    }
+    outcome.map_err(|error| name_search_path_wait(error, waited_secs))
 }
 
 
@@ -455,7 +510,7 @@ pub async fn ensure_record_table(client: &Client, deadline: Duration) -> Result<
 }
 
 
-/// One migration under the migration deadline, which the server enforces; the client waits `MIGRATION_CLIENT_MARGIN` longer, only to name the failure.
+/// One migration under the deadline the server enforces; the client waits `MIGRATION_CLIENT_MARGIN` longer, only to name the failure.
 pub async fn run_migration(client: &Client, namespace: &str, migration: &Migration, deadline: Duration) -> Result<(), PgError> {
     let limit = migration_deadline(deadline);
     let script = timed_script(&migration_script(namespace, migration, deadline)?, limit);
@@ -496,7 +551,7 @@ pub async fn apply_pending(
 
 
 /// Applies the pending migrations in order; a unique violation is retried only on foreign progress, `embedded.len() + 1` attempts at most.
-pub async fn migrate(client: &Client, namespace: &str, embedded: &[Migration], deadline: Duration) -> Result<Vec<String>, PgError> {
+async fn apply_migrations(client: &Client, namespace: &str, embedded: &[Migration], deadline: Duration) -> Result<Vec<String>, PgError> {
     check_namespace(namespace)?;
     check_embedded(embedded)?;
     read_isolation(client, deadline).await?;
@@ -519,6 +574,32 @@ pub async fn migrate(client: &Client, namespace: &str, embedded: &[Migration], d
         applied = latest;
     }
     outcome?;
+    Ok(done)
+}
+
+
+/// For a service's start: applies every namespace in order, then waits once, so a repair that a later namespace holds always runs first.
+pub async fn migrate_plan<'a>(client: &Client, plan: &[PlanEntry<'a>], deadline: Duration) -> Result<AppliedPlan<'a>, PgError> {
+    let mut applied = Vec::with_capacity(plan.len());
+    for (namespace, embedded) in plan {
+        applied.push((*namespace, apply_migrations(client, namespace, embedded, deadline).await?));
+    }
+    let namespaces = plan.iter().map(|(namespace, _embedded)| *namespace).collect::<Vec<&str>>().join(",");
+    wait_for_search_paths(&namespaces, &mut || Box::pin(read_search_paths(client, deadline)), real_pause).await?;
+    Ok(applied)
+}
+
+
+/// `migrate_plan` for a service of one namespace.
+pub async fn migrate(client: &Client, namespace: &str, embedded: &[Migration], deadline: Duration) -> Result<Vec<String>, PgError> {
+    let applied = migrate_plan(client, &[(namespace, embedded)], deadline).await?;
+    Ok(applied.into_iter().flat_map(|(_namespace, versions)| versions).collect())
+}
+
+
+/// For a caller that must have an answer (an event loop, an operator's command): as `migrate`, but an unrepaired function is refused at the first read.
+pub async fn migrate_now(client: &Client, namespace: &str, embedded: &[Migration], deadline: Duration) -> Result<Vec<String>, PgError> {
+    let done = apply_migrations(client, namespace, embedded, deadline).await?;
     read_search_paths(client, deadline).await?;
     Ok(done)
 }

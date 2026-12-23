@@ -74,6 +74,7 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stream_correlation::engine::{process_event, snapshot};
@@ -1794,6 +1795,12 @@ const BEFORE_YEAR_ZERO_MS: i64 = -62_167_222_800_000;
 const POLL_ATTEMPTS: usize = 2000;
 
 
+const COMMIT_HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const FUNCTIONS_MARKER: &str = "FROM pg_catalog.pg_proc";
+
+
 const POLL_STEP: Duration = Duration::from_millis(5);
 
 
@@ -1807,7 +1814,7 @@ fn next_scripted(script: &Script) -> Option<&'static str> {
 }
 
 
-fn pg_handler(failing: Arc<AtomicBool>, hangup: Arc<AtomicBool>, script: Script, migrate: MigrateRefusal) -> Handler {
+fn pg_handler(failing: Arc<AtomicBool>, hangup: Arc<AtomicBool>, script: Script, migrate: MigrateRefusal, unpinned: Arc<AtomicBool>) -> Handler {
     Arc::new(move |sql| {
         if sql.contains("alerts_insert_deduped") {
             if hangup.load(Ordering::SeqCst) {
@@ -1822,6 +1829,8 @@ fn pg_handler(failing: Arc<AtomicBool>, hangup: Arc<AtomicBool>, script: Script,
             }
         } else if sql.contains("INSERT INTO public.schema_migrations") {
             migrate.lock().ok().and_then(|code| *code).map_or(Reply::Done, Reply::Error)
+        } else if sql.contains(FUNCTIONS_MARKER) && unpinned.load(Ordering::SeqCst) {
+            Reply::Rows(vec![vec!["planted()".to_owned(), String::new()]])
         } else {
             Reply::Done
         }
@@ -1836,6 +1845,7 @@ struct Database {
     hangup: Arc<AtomicBool>,
     script: Script,
     migrate: MigrateRefusal,
+    unpinned: Arc<AtomicBool>,
     files: TempDir,
     section: String,
 }
@@ -1848,7 +1858,14 @@ fn database() -> Result<Database, Box<dyn Error + Send + Sync>> {
     let hangup = Arc::new(AtomicBool::new(false));
     let script: Script = Arc::default();
     let migrate: MigrateRefusal = Arc::default();
-    let handler = pg_handler(Arc::clone(&failing), Arc::clone(&hangup), Arc::clone(&script), Arc::clone(&migrate));
+    let unpinned = Arc::new(AtomicBool::new(false));
+    let handler = pg_handler(
+        Arc::clone(&failing),
+        Arc::clone(&hangup),
+        Arc::clone(&script),
+        Arc::clone(&migrate),
+        Arc::clone(&unpinned),
+    );
     let fake = runtime.block_on(fake::start(Mode::Tls(pki.server), "p", handler))?;
     let files = tempdir()?;
     write_secret(files.path().join("pg.pass"), "p")?;
@@ -1866,6 +1883,7 @@ fn database() -> Result<Database, Box<dyn Error + Send + Sync>> {
         hangup,
         script,
         migrate,
+        unpinned,
         files,
         section,
     })
@@ -2136,6 +2154,24 @@ fn a_closed_connection_is_replaced_and_an_unreachable_database_is_an_error() -> 
     assert!(closed);
     assert!(matches!(commit_pg(&store, "a", &batch), Err(SinkError::Database(_))));
     assert!(store.link.lock().map_err(|_| "poisoned")?.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn an_unrepaired_function_fails_the_commit_at_the_first_read() -> TestResult {
+    let (mut database, bench) = pg_bench()?;
+    database.unpinned.store(true, Ordering::SeqCst);
+    let store = pg_store_over(&bench)?;
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || sender.send(commit_pg(&store, "a", &[alert_record("a", &["e1"])])));
+    let result = receiver.recv_timeout(COMMIT_HANG_GUARD)?;
+    assert!(matches!(
+        result,
+        Err(SinkError::Database(PgError::FunctionSearchPath { total: 1, functions })) if functions == "planted()"
+    ));
+    let statements = statements_of(&mut database);
+    assert_eq!(statements.iter().filter(|entry| entry.contains(FUNCTIONS_MARKER)).count(), 1);
     Ok(())
 }
 
