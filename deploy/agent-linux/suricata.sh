@@ -6,6 +6,7 @@
 # The new configuration is built beside suricata.yaml, checked with `suricata -T`, and only then moved over it; the original is kept once as suricata.yaml.ostyr-orig.
 # The service restarts when the file changed in this run or is newer than the service's ActiveEnterTimestamp (the running config may differ). One flock, in a root-only 0700 directory under /run, serialises runs.
 # The service also restarts when this run wrote a new rules file (the running Suricata would not load it), or when the rules file is newer than the service start (a restart that failed after an earlier fetch).
+# R01CL3H: /etc/logrotate.d/ostyr-suricata renames eve.json (the package's rule copies and truncates it, which loses alerts); an operator's rule wins and is named.
 # A rerun changes nothing. AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the test only. The EVE content is never read or printed here.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -19,6 +20,11 @@ readonly SURICATA_PROGRAM="$DEST/usr/bin/suricata"
 readonly SYSTEMCTL_PROGRAM="$DEST/usr/bin/systemctl"
 readonly SURICATA_UPDATE_PROGRAM="$DEST/usr/bin/suricata-update"
 readonly FLOCK_PROGRAM=/usr/bin/flock
+readonly LOGROTATE_PROGRAM="$DEST/usr/sbin/logrotate"
+readonly DPKG_QUERY_PROGRAM="$DEST/usr/bin/dpkg-query"
+readonly TIMEOUT_PROGRAM=/usr/bin/timeout
+readonly LOGROTATE_SECONDS=60
+readonly TIMED_OUT_STATUS=124
 readonly SERVICE_NAME=suricata.service
 readonly CONF_DIR="$DEST/etc/suricata"
 readonly CONF="$CONF_DIR/suricata.yaml"
@@ -34,6 +40,12 @@ readonly INTERFACE_RE='^[a-z0-9._-]{1,15}$'
 readonly EVE_PATH_TEXT=/var/log/suricata/eve.json
 readonly EVE_MODE=640
 readonly TEST_LOG_LINES=5
+readonly LOGROTATE_CONF="$DEST/etc/logrotate.conf"
+readonly LOGROTATE_DIR="$DEST/etc/logrotate.d"
+readonly PACKAGE_RULE="$LOGROTATE_DIR/suricata"
+readonly PACKAGE_RULE_TEXT=/etc/logrotate.d/suricata
+readonly LOG_RULE="$LOGROTATE_DIR/ostyr-suricata"
+readonly LOG_RULE_PATTERN='^rotating pattern: /var/log/suricata/eve[.]json +weekly .*[(]14 rotations[)]'
 temporary_files=()
 rules_fetched=false
 MADE_TEMPORARY=""
@@ -225,6 +237,82 @@ if [ -x "$SYSTEMCTL_PROGRAM" ]; then
         "$SYSTEMCTL_PROGRAM" restart "$SERVICE_NAME" || fail "systemctl restart $SERVICE_NAME failed, see journalctl -u suricata"
     fi
     "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || fail "$SERVICE_NAME is not active, see journalctl -u suricata"
+fi
+
+log_rule_text() {
+    cat <<'RULE'
+# Written by suricata.sh: a rerun replaces this file. To use your own rule, edit /etc/logrotate.d/suricata and run suricata.sh again.
+/var/log/suricata/eve.json {
+    ignoreduplicates
+    weekly
+    maxsize 100M
+    rotate 14
+    nodateext
+    missingok
+    notifempty
+    nocopytruncate
+    create
+    compress
+    delaycompress
+    prerotate
+        /usr/bin/systemctl kill --signal=CONT suricata.service
+    endscript
+    postrotate
+        /usr/bin/systemctl kill --signal=HUP suricata.service
+    endscript
+}
+RULE
+}
+
+package_rule_changed() {
+    local recorded
+    [ -e "$PACKAGE_RULE" ] || return 1
+    recorded="$("$DPKG_QUERY_PROGRAM" -W -f="\${Conffiles}\n" suricata 2>/dev/null | awk -v path="$PACKAGE_RULE_TEXT" '$1 == path { print $2 }')" || return 0
+    [ -z "$recorded" ] || [ "$recorded" != "$(md5sum <"$PACKAGE_RULE" | cut -d ' ' -f 1)" ]
+}
+
+keep_operator_rule() {
+    rm -f -- "$LOG_RULE"
+    echo "warning: log rotation: $1, Ostyr's rule is not installed; if that rule uses copytruncate, alerts are lost at each rotation and not counted" >&2
+}
+
+withdraw_rule() {
+    rm -f -- "$LOG_RULE"
+    fail "log rotation: $1, Ostyr's rule was removed and eve.json keeps the package's rule"
+}
+
+named_twice() {
+    awk '/duplicate log entry for \/var\/log\/suricata\/eve[.]json$/ && !/^suricata:[0-9]+ ignore / { found = 1 } END { exit !found }' <<<"$1"
+}
+
+place_log_rule() {
+    make_temporary "$(dirname "$AGENT_CONF")" ostyr-suricata
+    log_rule_text >"$MADE_TEMPORARY"
+    chmod 0644 "$MADE_TEMPORARY"
+    if ! cmp -s "$MADE_TEMPORARY" "$LOG_RULE" || [ "$(stat -c %a "$LOG_RULE")" != 644 ]; then mv -fT "$MADE_TEMPORARY" "$LOG_RULE"; fi
+}
+
+install_log_rule() {
+    local report status=0
+    if [ -d "$LOG_DIR" ] && [ ! -e "$EVE_FILE" ]; then (umask 027 && : >>"$EVE_FILE"); fi
+    place_log_rule
+    report="$("$TIMEOUT_PROGRAM" "$LOGROTATE_SECONDS" "$LOGROTATE_PROGRAM" -d "$LOGROTATE_CONF" 2>&1 </dev/null)" || status=$?
+    if [ "$status" -eq "$TIMED_OUT_STATUS" ]; then withdraw_rule "logrotate -d gave no answer in $LOGROTATE_SECONDS seconds"; fi
+    if named_twice "$report"; then
+        keep_operator_rule "logrotate sees two rules for eve.json (logrotate -d $LOGROTATE_CONF names the files)"
+    elif ! grep -aqE "$LOG_RULE_PATTERN" <<<"$report"; then
+        withdraw_rule "logrotate does not use $LOG_RULE"
+    else
+        echo "log rotation: $LOG_RULE renames eve.json weekly, or at the daily run once it is over 100M; 14 files kept"
+    fi
+}
+
+if [ ! -x "$LOGROTATE_PROGRAM" ]; then
+    echo "warning: log rotation: $LOGROTATE_PROGRAM is missing, eve.json grows without limit" >&2
+else
+    check_root_dir "$LOGROTATE_DIR"
+    if [ -e "$LOG_RULE" ] || [ -L "$LOG_RULE" ]; then check_root_file "$LOG_RULE"; fi
+    if package_rule_changed; then keep_operator_rule "$PACKAGE_RULE differs from the package's file"; else install_log_rule; fi
 fi
 
 echo "suricata: interface=$interface alert-only eve=$EVE_PATH_TEXT mode=$EVE_MODE (Suricata keeps running as root, as the agent requires)"

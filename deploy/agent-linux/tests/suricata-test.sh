@@ -1,7 +1,7 @@
 #!/bin/bash -p
 # Usage: deploy/agent-linux/tests/suricata-test.sh [mutants]      (by hand, as root; it is not part of the gate)
 # R01N: checks of suricata.sh by behaviour in a scratch root (AGENT_INSTALL_ROOT) with stub suricata, suricata-update, apt-get and systemctl, and a stock-shaped
-# suricata.yaml. FILE_SCRIPT points the checks at a mutated copy, which must fail named checks; `mutants` runs the mutants and expects each to be caught.
+# suricata.yaml. R01CL3H: the stub logrotate prints a canned report, taken from the real tool (3.21; 3.22, whose pattern line differs; 3.19, which lacks ignoreduplicates). FILE_SCRIPT points the checks at a mutated copy, which must fail named checks; `mutants` runs the mutants and expects each to be caught.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,11 +34,81 @@ readonly CONF="$ROOT/etc/suricata/suricata.yaml"
 readonly AGENT_CONF="$ROOT/etc/ostyr/linux.yaml"
 readonly EVE="$ROOT/var/log/suricata/eve.json"
 readonly CALLS="$HARNESS/calls"
+readonly RULES_DIR="$ROOT/etc/logrotate.d"
+readonly PACKAGE_RULE="$RULES_DIR/suricata"
+readonly LOG_RULE="$RULES_DIR/ostyr-suricata"
+readonly REPORT="$HARNESS/report"
+readonly PROBE_LINE='        /usr/bin/systemctl kill --signal=CONT suricata.service'
+readonly REOPEN_LINE='        /usr/bin/systemctl kill --signal=HUP suricata.service'
+readonly PATTERN_LINE='rotating pattern: /var/log/suricata/eve.json  weekly (14 rotations)'
+readonly PATTERN_LINE_322='rotating pattern: /var/log/suricata/eve.json weekly empty log files are not rotated, log files >= 104857600 are rotated earlier, (14 rotations), old logs are removed'
+readonly WARNING_TAIL="Ostyr's rule is not installed; if that rule uses copytruncate, alerts are lost at each rotation and not counted"
 readonly AGENT_BASE=$'agent_file: /etc/ostyr/agent.yaml\njournal:\n  enabled: true\n'
+
+expected_rule() {
+    cat <<RULE
+# Written by suricata.sh: a rerun replaces this file. To use your own rule, edit /etc/logrotate.d/suricata and run suricata.sh again.
+/var/log/suricata/eve.json {
+    ignoreduplicates
+    weekly
+    maxsize 100M
+    rotate 14
+    nodateext
+    missingok
+    notifempty
+    nocopytruncate
+    create
+    compress
+    delaycompress
+    prerotate
+$PROBE_LINE
+    endscript
+    postrotate
+$REOPEN_LINE
+    endscript
+}
+RULE
+}
+
+report_ours() {
+    printf '%s\n' 'reading config file ostyr-suricata' 'reading config file suricata' \
+        'suricata:1 ignore duplicate log entry for /var/log/suricata/eve.json' "$PATTERN_LINE" >"$REPORT"
+}
+
+report_other_before() {
+    printf '%s\n' 'reading config file local-ids' 'reading config file ostyr-suricata' \
+        'error: ostyr-suricata:2 duplicate log entry for /var/log/suricata/eve.json' 'error: found error in file ostyr-suricata, skipping' \
+        'error: suricata:1 duplicate log entry for /var/log/suricata/eve.json' 'error: found error in file suricata, skipping' \
+        'rotating pattern: /var/log/suricata/eve.json  after 1 days (4 rotations)' "$PATTERN_LINE" 'No logs found. Rotation not needed.' >"$REPORT"
+}
+
+report_other_ignoring() {
+    printf '%s\n' 'reading config file local-ids' 'ostyr-suricata:2 ignore duplicate log entry for /var/log/suricata/eve.json' \
+        'suricata:1 ignore duplicate log entry for /var/log/suricata/eve.json' "$PATTERN_LINE" >"$REPORT"
+}
+
+report_319() {
+    printf '%s\n' "error: ostyr-suricata:3 unknown option 'ignoreduplicates' -- ignoring line" \
+        'error: suricata:1 duplicate log entry for /var/log/suricata/eve.json' 'error: found error in file suricata, skipping' "$PATTERN_LINE" >"$REPORT"
+}
+
+report_other_after() {
+    printf '%s\n' 'suricata:1 ignore duplicate log entry for /var/log/suricata/eve.json' 'reading config file zz-late' \
+        'zz-late:1 ignore duplicate log entry for /var/log/suricata/eve.json' "$PATTERN_LINE" >"$REPORT"
+}
+
+report_of_322() {
+    sed -i -e "s#^rotating pattern: .* weekly (14 rotations)\$#$PATTERN_LINE_322#" \
+        -e 's#^\(rotating pattern: .*eve.json\)  after 1 days (4 rotations)$#\1 after 1 days empty log files are rotated, (4 rotations), old logs are removed#' "$REPORT"
+}
+
+record_package_rule() {
+    printf ' /etc/suricata/suricata.yaml 0123456789abcdef0123456789abcdef\n /etc/logrotate.d/suricata %s\n' "$(md5sum <"$PACKAGE_RULE" | cut -d ' ' -f 1)" >"$HARNESS/conffiles"
+}
 
 make_root() {
     rm -rf "$ROOT"
-    mkdir -p "$ROOT/etc/suricata" "$ROOT/etc/ostyr" "$ROOT/usr/bin" "$ROOT/var/log/suricata" "$ROOT/sys/class/net/eth0" "$ROOT/var/lib/suricata/rules" "$ROOT/run"
+    mkdir -p "$ROOT/etc/suricata" "$ROOT/etc/ostyr" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$RULES_DIR" "$ROOT/var/log/suricata" "$ROOT/sys/class/net/eth0" "$ROOT/var/lib/suricata/rules" "$ROOT/run"
     chmod -R 0755 "$ROOT"
     cp "$STOCK" "$CONF"
     chmod 0644 "$CONF"
@@ -66,7 +136,24 @@ case "\$1" in restart|start) touch "$HARNESS/running"; date -u '+%a %Y-%m-%d %H:
 [ "\$1" != show ] || { cat "$HARNESS/started" 2>/dev/null || true; exit 0; }
 [ "\$1" != is-active ] || [ -f "$HARNESS/running" ]
 STUB
-    chmod 0755 "$ROOT/usr/bin/suricata" "$ROOT/usr/bin/suricata-update" "$ROOT/usr/bin/systemctl"
+    cat >"$ROOT/usr/sbin/logrotate" <<STUB
+#!/bin/bash
+echo "logrotate \$*" >>"$CALLS"
+echo "parent \$(tr '\\0' ' ' </proc/\$PPID/cmdline)" >>"$CALLS"
+[ ! -e "$EVE" ] || echo "eve.json seen" >>"$CALLS"
+cat "$REPORT"
+exit "\$(cat "$HARNESS/logrotate-status")"
+STUB
+    cat >"$ROOT/usr/bin/dpkg-query" <<STUB
+#!/bin/bash
+echo "dpkg-query \$*" >>"$CALLS"
+cat "$HARNESS/conffiles"
+STUB
+    printf '/var/log/suricata/*.log\n/var/log/suricata/*.json\n{\n\trotate 14\n\tmissingok\n\tcompress\n\tcopytruncate\n}\n' >"$PACKAGE_RULE"
+    record_package_rule
+    report_ours
+    echo 0 >"$HARNESS/logrotate-status"
+    chmod 0755 "$ROOT/usr/bin/suricata" "$ROOT/usr/bin/suricata-update" "$ROOT/usr/bin/systemctl" "$ROOT/usr/sbin/logrotate" "$ROOT/usr/bin/dpkg-query"
     rm -f "$HARNESS/t-fails" "$HARNESS/update-fails" "$HARNESS/running" "$HARNESS/started"
 }
 
@@ -299,6 +386,201 @@ service_started() {
     good_run && grep -q 'systemctl enable suricata.service' "$CALLS" && grep -q 'systemctl restart suricata.service' "$CALLS"
 }
 
+rule_withdrawn() {
+    [ ! -e "$LOG_RULE" ] && [ ! -L "$LOG_RULE" ]
+}
+
+rule_kept_for_operator() {
+    run_script --interface eth0 && rule_withdrawn && grep -q "^warning: log rotation: $1.*, $WARNING_TAIL\$" "$HARNESS/last.out"
+}
+
+log_rule_installed() {
+    good_run && cmp -s "$LOG_RULE" <(expected_rule) && [ "$(stat -c '%a %u:%g %h' "$LOG_RULE")" = "644 0:0 1" ] &&
+        ! grep -q 'warning: log rotation' "$HARNESS/last.out"
+}
+
+log_rule_report_322() {
+    make_root
+    report_of_322
+    grep -qxF "$PATTERN_LINE_322" "$REPORT" && run_script --interface eth0 && cmp -s "$LOG_RULE" <(expected_rule) && ! grep -q 'warning: log rotation' "$HARNESS/last.out"
+}
+
+log_rule_report_319() {
+    make_root
+    report_319
+    echo 1 >"$HARNESS/logrotate-status"
+    rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_rerun_changes_nothing() {
+    good_run || return 1
+    local before
+    before="$(stat -c '%i %Y %Z' "$LOG_RULE")"
+    : >"$CALLS"
+    run_script --interface eth0 && [ "$before" = "$(stat -c '%i %Y %Z' "$LOG_RULE")" ] && ! grep -q 'systemctl restart' "$CALLS"
+}
+
+log_rule_mode_restored() {
+    good_run && chmod 0600 "$LOG_RULE" && run_script --interface eth0 && [ "$(stat -c %a "$LOG_RULE")" = 644 ]
+}
+
+log_rule_package_file_untouched() {
+    make_root
+    local before
+    before="$(stat -c '%i %Y %Z' "$PACKAGE_RULE") $(sha256sum <"$PACKAGE_RULE")"
+    run_script --interface eth0 && [ "$before" = "$(stat -c '%i %Y %Z' "$PACKAGE_RULE") $(sha256sum <"$PACKAGE_RULE")" ]
+}
+
+log_rule_operator_edit_kept() {
+    good_run && [ -f "$LOG_RULE" ] || return 1
+    sed -i 's/rotate 14/rotate 30/' "$PACKAGE_RULE"
+    rule_kept_for_operator '.*differs from the package' && grep -q 'rotate 30' "$PACKAGE_RULE"
+}
+
+log_rule_no_dpkg_record_kept() {
+    good_run && [ -f "$LOG_RULE" ] || return 1
+    echo ' /etc/suricata/suricata.yaml 0123456789abcdef0123456789abcdef' >"$HARNESS/conffiles"
+    rule_kept_for_operator '.*differs from the package' || return 1
+    record_package_rule
+    run_script --interface eth0 && [ -f "$LOG_RULE" ] || return 1
+    printf '#!/bin/bash\ncat "%s"\nexit 1\n' "$HARNESS/conffiles" >"$ROOT/usr/bin/dpkg-query"
+    rule_kept_for_operator '.*differs from the package' || return 1
+    rm "$ROOT/usr/bin/dpkg-query"
+    rule_kept_for_operator '.*differs from the package'
+}
+
+log_rule_package_file_absent() {
+    make_root
+    rm "$PACKAGE_RULE"
+    run_script --interface eth0 && cmp -s "$LOG_RULE" <(expected_rule)
+}
+
+log_rule_other_file_before() {
+    good_run || return 1
+    report_other_before
+    echo 1 >"$HARNESS/logrotate-status"
+    rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_other_file_before_322() {
+    good_run || return 1
+    report_other_before
+    report_of_322
+    echo 1 >"$HARNESS/logrotate-status"
+    grep -qxF "$PATTERN_LINE_322" "$REPORT" && rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_other_file_before_without_pattern() {
+    make_root
+    report_other_before
+    sed -i '/weekly (14 rotations)/d' "$REPORT"
+    echo 1 >"$HARNESS/logrotate-status"
+    rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_other_file_ignoring() {
+    make_root
+    report_other_ignoring
+    rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_other_file_after() {
+    make_root
+    report_other_after
+    rule_kept_for_operator 'logrotate sees two rules for eve.json'
+}
+
+log_rule_other_error_ignored() {
+    make_root
+    printf '%s\n' 'error: nginx:3 unknown option' 'error: rsyslog:1 duplicate log entry for /var/log/syslog' >>"$REPORT"
+    echo 1 >"$HARNESS/logrotate-status"
+    run_script --interface eth0 && [ -f "$LOG_RULE" ]
+}
+
+not_read_with() {
+    make_root
+    sed -i '/weekly (14 rotations)/d' "$REPORT"
+    printf '%s\n' "$1" >>"$REPORT"
+    ! run_script --interface eth0 && rule_withdrawn && grep -q 'logrotate does not use .*/ostyr-suricata, .*rule was removed' "$HARNESS/last.out"
+}
+
+log_rule_not_read() {
+    not_read_with 'No logs found. Rotation not needed.' && not_read_with 'rotating pattern: /var/log/suricata/eve.json  weekly (4 rotations)' &&
+        not_read_with 'rotating pattern: /var/log/suricata/eve.json  after 1 days (14 rotations)' &&
+        not_read_with 'rotating pattern: /var/log/suricata/eve2json  weekly (14 rotations)' &&
+        not_read_with 'considering rotating pattern: /var/log/suricata/eve.json  weekly (14 rotations)'
+}
+
+log_rule_check_timed_out() {
+    make_root
+    echo 124 >"$HARNESS/logrotate-status"
+    ! run_script --interface eth0 && rule_withdrawn && grep -q 'gave no answer in 60 seconds, .*rule was removed' "$HARNESS/last.out"
+}
+
+log_rule_check_is_bounded() {
+    good_run && grep -qxF "logrotate -d $ROOT/etc/logrotate.conf" "$CALLS" &&
+        grep -qxF "parent /usr/bin/timeout 60 $ROOT/usr/sbin/logrotate -d $ROOT/etc/logrotate.conf " "$CALLS"
+}
+
+log_rule_eve_made_for_the_check() {
+    good_run && grep -qx 'eve.json seen' "$CALLS" && [ "$(stat -c '%a %u:%g %s' "$EVE")" = "640 0:0 0" ]
+}
+
+log_rule_link_refused() {
+    make_root
+    echo untouched >"$HARNESS/target"
+    ln -s "$HARNESS/target" "$LOG_RULE"
+    ! run_script --interface eth0 && grep -q 'ostyr-suricata is a symbolic link' "$HARNESS/last.out" && [ -L "$LOG_RULE" ] && [ "$(cat "$HARNESS/target")" = untouched ]
+}
+
+log_rule_hard_link_refused() {
+    make_root
+    echo untouched >"$HARNESS/target"
+    ln "$HARNESS/target" "$LOG_RULE"
+    ! run_script --interface eth0 && grep -q 'ostyr-suricata is not a regular root-owned file' "$HARNESS/last.out" && [ "$(cat "$HARNESS/target")" = untouched ]
+}
+
+log_rule_open_mode_refused() {
+    good_run && chmod 0664 "$LOG_RULE" && ! run_script --interface eth0 && grep -q 'ostyr-suricata is not a regular root-owned file' "$HARNESS/last.out" &&
+        [ "$(stat -c %a "$LOG_RULE")" = 664 ]
+}
+
+log_rule_open_directory_refused() {
+    make_root
+    chmod 0775 "$RULES_DIR"
+    ! run_script --interface eth0 && grep -q 'logrotate.d is not a root directory' "$HARNESS/last.out" && rule_withdrawn
+}
+
+log_rule_temporary_outside() {
+    good_run && touch -d '2000-01-01 UTC' "$RULES_DIR" && run_script --interface eth0 && [ "$(stat -c %Y "$RULES_DIR")" = "$(date -d '2000-01-01 UTC' +%s)" ]
+}
+
+log_rule_no_logrotate() {
+    make_root
+    rm "$ROOT/usr/sbin/logrotate"
+    run_script --interface eth0 && rule_withdrawn && grep -q '^warning: log rotation: .*/usr/sbin/logrotate is missing, eve.json grows without limit$' "$HARNESS/last.out"
+}
+
+log_rule_report_never_printed() {
+    make_root
+    echo 'MARKER-REPORT-LINE' >>"$REPORT"
+    run_script --interface eth0 && ! grep -q MARKER-REPORT-LINE "$HARNESS/last.out"
+}
+
+log_rule_real_tool() {
+    good_run || return 1
+    local real="$HARNESS/real"
+    mkdir -p "$real"
+    echo '{}' >"$real/eve.json"
+    sed "s#^/var/log/suricata/#$real/#" "$LOG_RULE" >"$real/rule"
+    chmod 0644 "$real/rule"
+    /usr/sbin/logrotate -d -s "$real/state" "$real/rule" >"$real/report" 2>&1 || return 1
+    ! grep '^error' "$real/report" || return 1
+    make_root
+    sed "s#$real/#/var/log/suricata/#g" "$real/report" >"$REPORT"
+    run_script --interface eth0 && cmp -s "$LOG_RULE" <(expected_rule)
+}
+
 static_no_shell_c() {
     ! grep -Eq '(sh|bash)[ ]-c|eval ' "$FILE_SCRIPT"
 }
@@ -307,7 +589,10 @@ static_programs_are_consts() {
     grep -q '^readonly APT_GET_PROGRAM="\$DEST/usr/bin/apt-get"$' "$FILE_SCRIPT" && grep -q '^readonly SURICATA_PROGRAM="\$DEST/usr/bin/suricata"$' "$FILE_SCRIPT" &&
         grep -q '^readonly SYSTEMCTL_PROGRAM="\$DEST/usr/bin/systemctl"$' "$FILE_SCRIPT" &&
         grep -q '^readonly SURICATA_UPDATE_PROGRAM="\$DEST/usr/bin/suricata-update"$' "$FILE_SCRIPT" &&
-        ! grep -v '^readonly\|^#' "$FILE_SCRIPT" | grep -Eq '/usr/bin/(apt-get|suricata|systemctl|suricata-update)'
+        grep -q '^readonly LOGROTATE_PROGRAM="\$DEST/usr/sbin/logrotate"$' "$FILE_SCRIPT" && grep -q '^readonly DPKG_QUERY_PROGRAM="\$DEST/usr/bin/dpkg-query"$' "$FILE_SCRIPT" &&
+        grep -q '^readonly TIMEOUT_PROGRAM=/usr/bin/timeout$' "$FILE_SCRIPT" &&
+        [ -z "$(grep -v '^readonly\|^#' "$FILE_SCRIPT" | grep -vxF -e "$PROBE_LINE" -e "$REOPEN_LINE" |
+            grep -E '/usr/s?bin/(apt-get|suricata|systemctl|suricata-update|logrotate|dpkg-query|timeout)')" ]
 }
 
 static_shellcheck() {
@@ -349,8 +634,35 @@ run_checks() {
     for name in ';id' '$(id)' '-x' 'a b' 'ETH0' '..' 'a/b' 'abcdefghijklmnop' ''; do
         expect "interface '$name' is refused before any call" refused_interface "$name"
     done
+    expect "log_rule_installed: the rename rule is the fixed text, 0644 root" log_rule_installed
+    expect "log_rule_report_322: the report of logrotate 3.22 is accepted" log_rule_report_322
+    expect "log_rule_report_319: logrotate 3.18 and 3.19 lack ignoreduplicates, the package's rule stays and the run says so" log_rule_report_319
+    expect "log_rule_rerun_changes_nothing: a rerun keeps the rule file and restarts nothing" log_rule_rerun_changes_nothing
+    expect "log_rule_mode_restored: a narrower mode is set back to 0644" log_rule_mode_restored
+    expect "log_rule_package_file_untouched: the package's rule file is never written" log_rule_package_file_untouched
+    expect "log_rule_operator_edit_kept: an edited package rule wins, Ostyr's rule is removed and the run says so" log_rule_operator_edit_kept
+    expect "log_rule_no_dpkg_record_kept: no dpkg record of the package rule counts as an edit" log_rule_no_dpkg_record_kept
+    expect "log_rule_package_file_absent: a deleted package rule is no operator rule" log_rule_package_file_absent
+    expect "log_rule_other_file_before: a rule that sorts first wins and is named (real report)" log_rule_other_file_before
+    expect "log_rule_other_file_before_322: the same with the report of logrotate 3.22" log_rule_other_file_before_322
+    expect "log_rule_other_file_before_without_pattern: the same when the report lacks our pattern line" log_rule_other_file_before_without_pattern
+    expect "log_rule_other_file_ignoring: a rule that sorts first with ignoreduplicates wins and is named" log_rule_other_file_ignoring
+    expect "log_rule_other_file_after: a rule that sorts after is named" log_rule_other_file_after
+    expect "log_rule_other_error_ignored: another file's error changes nothing" log_rule_other_error_ignored
+    expect "log_rule_not_read: a rule logrotate does not use is a named failure and is removed" log_rule_not_read
+    expect "log_rule_check_timed_out: a check that times out is a named failure and the rule is removed" log_rule_check_timed_out
+    expect "log_rule_check_is_bounded: the check runs under timeout with the constant" log_rule_check_is_bounded
+    expect "log_rule_eve_made_for_the_check: an absent eve.json is made root 0640 before the check" log_rule_eve_made_for_the_check
+    expect "log_rule_link_refused: a symbolic link at the rule is refused" log_rule_link_refused
+    expect "log_rule_hard_link_refused: a hard link at the rule is refused" log_rule_hard_link_refused
+    expect "log_rule_open_mode_refused: a group-writable rule is refused, never repaired" log_rule_open_mode_refused
+    expect "log_rule_open_directory_refused: a group-writable logrotate.d is refused" log_rule_open_directory_refused
+    expect "log_rule_temporary_outside: no temporary file is made in logrotate.d" log_rule_temporary_outside
+    expect "log_rule_no_logrotate: a host without logrotate gets the warning" log_rule_no_logrotate
+    expect "log_rule_report_never_printed: the logrotate report is never printed" log_rule_report_never_printed
+    expect "log_rule_real_tool: the host's real logrotate accepts the rule" log_rule_real_tool
     expect "the script never uses a shell -c or eval" static_no_shell_c
-    expect "every program is a readonly const" static_programs_are_consts
+    expect "static_programs_are_consts: every program is a readonly const" static_programs_are_consts
     expect "shellcheck is clean" static_shellcheck
 }
 
@@ -361,6 +673,20 @@ mutant_is_caught() {
     if cmp -s "$copy" "$AGENT_DIR/suricata.sh"; then echo "mutant $name did not change the script" >&2; return 1; fi
     chmod 0755 "$copy"
     ! env "FILE_SCRIPT=$copy" "$TESTS_DIR/suricata-test.sh" >"$HARNESS/mutant-$name.out" 2>&1
+}
+
+rule_mutant() {
+    local name="$1" check="$2" copy="$HARNESS/mutant-$1.sh"
+    shift 2
+    sed "$@" "$AGENT_DIR/suricata.sh" >"$copy"
+    if cmp -s "$copy" "$AGENT_DIR/suricata.sh"; then echo "mutant $name did not change the script" >&2; return 1; fi
+    chmod 0755 "$copy"
+    if env "FILE_SCRIPT=$copy" "$TESTS_DIR/suricata-test.sh" >"$HARNESS/mutant-$name.out" 2>&1; then return 1; fi
+    grep -q "^FAIL $check:" "$HARNESS/mutant-$name.out"
+}
+
+expect_rule_mutant() {
+    expect "mutant $1 is caught by $2" rule_mutant "$@"
 }
 
 if [ "${1:-}" = mutants ]; then
@@ -381,6 +707,48 @@ if [ "${1:-}" = mutants ]; then
     expect "mutant: the mtime restart dropped is caught" mutant_is_caught no-mtime ' || file_newer_than_service "\$CONF"' ''
     expect "mutant: the rules mtime restart dropped is caught" mutant_is_caught no-rules-mtime ' || file_newer_than_service "\$RULES_FILE"' ''
     expect "mutant: the rules fetch on every run is caught" mutant_is_caught always-update 'if ! has_et_rules; then' 'if true; then'
+    expect_rule_mutant no-ignoreduplicates log_rule_installed '/^    ignoreduplicates$/d'
+    expect_rule_mutant copytruncate log_rule_installed 's/^    nocopytruncate$/    copytruncate/'
+    expect_rule_mutant create-root log_rule_installed 's/^    create$/    create 0640 root root/'
+    expect_rule_mutant no-delaycompress log_rule_installed '/^    delaycompress$/d'
+    expect_rule_mutant no-prerotate log_rule_installed '/^    prerotate$/,/^    endscript$/d'
+    expect_rule_mutant no-postrotate log_rule_installed '/^    postrotate$/,/^    endscript$/d'
+    expect_rule_mutant probe-is-hup log_rule_installed 's/--signal=CONT/--signal=HUP/'
+    expect_rule_mutant reopen-is-cont log_rule_installed 's/--signal=HUP/--signal=CONT/'
+    expect_rule_mutant rotate-14000 log_rule_installed 's/^    rotate 14$/    rotate 14000/'
+    expect_rule_mutant maxsize-100G log_rule_installed 's/^    maxsize 100M$/    maxsize 100G/'
+    expect_rule_mutant probe-or-true log_rule_installed 's/--signal=CONT suricata.service$/& || true/'
+    expect_rule_mutant reopen-or-true log_rule_installed 's/--signal=HUP suricata.service$/& || true/'
+    expect_rule_mutant digest-equal log_rule_operator_edit_kept 's/^    \[ -z "\$recorded" \] || .*/    [ -z "$recorded" ]/'
+    expect_rule_mutant no-record-is-unchanged log_rule_no_dpkg_record_kept 's/\[ -z "\$recorded" \] || //; s/\[ "\$recorded" != /[ -n "$recorded" ] \&\& &/'
+    expect_rule_mutant dpkg-failure-is-unchanged log_rule_no_dpkg_record_kept 's/print \$2 }'\'')\" || return 0/print $2 }'\'')\" || return 1/'
+    expect_rule_mutant no-duplicate-check log_rule_other_file_before 's/if named_twice "\$report"; then/if false; then/'
+    expect_rule_mutant duplicate-errors-only log_rule_other_file_after 's/!\/^suricata:\[0-9\]+ ignore \//\/^error:\//'
+    expect_rule_mutant duplicate-any-ignore log_rule_other_file_ignoring 's/!\/^suricata:/!\/^[a-z-]+:/'
+    expect_rule_mutant pattern-check-first log_rule_other_file_before_without_pattern 's/^    if named_twice "\$report"; then/    grep -aqE "$LOG_RULE_PATTERN" <<<"$report" || withdraw_rule "logrotate does not use $LOG_RULE"\n&/'
+    expect_rule_mutant no-pattern-check log_rule_not_read 's/elif ! grep -aqE "\$LOG_RULE_PATTERN".*/elif false; then/'
+    expect_rule_mutant pattern-of-321-only log_rule_report_322 's/ +weekly \.\*\[(\]14/  weekly [(]14/'
+    expect_rule_mutant pattern-any-count log_rule_not_read 's/\[(\]14 rotations\[)\]/rotations[)]/'
+    expect_rule_mutant pattern-any-period log_rule_not_read 's/ +weekly \.\*/ .*/'
+    expect_rule_mutant pattern-any-character log_rule_not_read '/^readonly LOG_RULE_PATTERN/s/\[\.\]/./'
+    expect_rule_mutant pattern-not-anchored log_rule_not_read "s/^readonly LOG_RULE_PATTERN='^/readonly LOG_RULE_PATTERN='/"
+    expect_rule_mutant operator-rule-left log_rule_operator_edit_kept '/^keep_operator_rule/,/^}/{/rm -f/d}'
+    expect_rule_mutant rule-left-when-not-read log_rule_not_read '/^withdraw_rule/,/^}/{/rm -f/d}'
+    expect_rule_mutant rule-left-on-timeout log_rule_check_timed_out 's/then withdraw_rule "logrotate -d gave/then fail "logrotate -d gave/'
+    expect_rule_mutant timeout-status-ignored log_rule_check_timed_out 's/^readonly TIMED_OUT_STATUS=124/readonly TIMED_OUT_STATUS=125/'
+    expect_rule_mutant temporary-in-logrotate-d log_rule_temporary_outside 's/make_temporary "\$(dirname "\$AGENT_CONF")" ostyr-suricata/make_temporary "$LOGROTATE_DIR" ostyr-suricata/'
+    expect_rule_mutant no-rule-chmod log_rule_installed 's/^    chmod 0644 "\$MADE_TEMPORARY"/    :/'
+    expect_rule_mutant always-moved log_rule_rerun_changes_nothing 's/^    if ! cmp -s "\$MADE_TEMPORARY" "\$LOG_RULE" ||/    if true ||/'
+    expect_rule_mutant mode-not-compared log_rule_mode_restored 's/ || \[ "\$(stat -c %a "\$LOG_RULE")" != 644 \]//'
+    expect_rule_mutant no-file-check log_rule_link_refused 's/then check_root_file "\$LOG_RULE"; fi/then :; fi/'
+    expect_rule_mutant no-directory-check log_rule_open_directory_refused 's/^    check_root_dir "\$LOGROTATE_DIR"/    :/'
+    expect_rule_mutant step-dropped log_rule_installed 's/else install_log_rule; fi/else :; fi/'
+    expect_rule_mutant no-timeout log_rule_check_is_bounded 's/"\$TIMEOUT_PROGRAM" "\$LOGROTATE_SECONDS" //'
+    expect_rule_mutant timeout-x1000 log_rule_check_is_bounded 's/^readonly LOGROTATE_SECONDS=60/readonly LOGROTATE_SECONDS=60000/'
+    expect_rule_mutant no-eve-for-the-check log_rule_eve_made_for_the_check 's/(umask 027 \&\& : >>"\$EVE_FILE")/:/'
+    expect_rule_mutant warning-dropped log_rule_operator_edit_kept '/if that rule uses copytruncate/s#>&2#>/dev/null#'
+    expect_rule_mutant report-printed log_rule_report_never_printed 's/^    if named_twice "\$report"; then/    echo "$report"\n&/'
+    expect_rule_mutant third-systemctl static_programs_are_consts 's#^echo "suricata: interface=#/usr/bin/systemctl daemon-reload || true\n&#'
 else
     run_checks
 fi
