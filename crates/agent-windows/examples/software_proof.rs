@@ -9,6 +9,7 @@ use std::env;
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
+use time::OffsetDateTime;
 
 
 const USAGE: &str = "usage: software_proof <state dir> <spool>";
@@ -37,6 +38,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_spool_bytes: MIN_SPOOL_BYTES.saturating_mul(MAX_EVENTS_PER_POLL.into()),
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: OffsetDateTime::now_utc,
     };
     let mut round = RoundState {
         winget: Some(production_winget()),

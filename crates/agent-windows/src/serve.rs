@@ -542,7 +542,7 @@ pub fn report_log_loss(env: &PollEnv<'_>, gauge: Option<&SharedGauge>) {
     if let Some(shared) = gauge {
         let missed = unreported(&shared.lost, &shared.spooled);
         if missed > 0 {
-            let line = log_lost_line(missed);
+            let line = log_lost_line(missed, (env.now)());
             let appended = append_locked(std::iter::once(Ok(line)), env.spool, env.lock_attempts, &mut pause_between_lock_attempts);
             if let Err(error) = appended {
                 shared.spooled.fetch_sub(missed, Ordering::SeqCst);
@@ -592,6 +592,7 @@ pub fn serve_rounds(
         max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: OffsetDateTime::now_utc,
     };
     let mut round = round_with(metrics());
     let mut stopped = false;

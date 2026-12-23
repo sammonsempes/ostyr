@@ -12,6 +12,7 @@ use ecs_normalise::sysmon::normalise_sysmon;
 use ecs_normalise::sysmon_input::MAX_EVENT_BYTES;
 use ecs_normalise::types::SeenIds;
 use ecs_normalise::winsec::normalise_security;
+use time::OffsetDateTime;
 
 
 const NO_TIME: &str = "-";
@@ -103,7 +104,7 @@ pub fn handle_item(batch: &mut Batch, context: &ItemContext<'_>, seen: &mut Seen
 }
 
 
-pub fn apply(lines: &mut Vec<String>, totals: &mut PollTotals, channel: &Channel, pending: Pending) {
+pub fn apply(lines: &mut Vec<String>, totals: &mut PollTotals, channel: &Channel, pending: Pending, stamp: OffsetDateTime) {
     match pending.outcome {
         Outcome::Line(line) => {
             lines.push(line);
@@ -116,7 +117,7 @@ pub fn apply(lines: &mut Vec<String>, totals: &mut PollTotals, channel: &Channel
         }
         Outcome::Skipped => totals.unknown += 1,
         Outcome::Refused(reason) => {
-            lines.push(refused_line(channel, &pending.info, reason, pending.size));
+            lines.push(refused_line(channel, &pending.info, reason, pending.size, stamp));
             match reason {
                 Refusal::Oversized => totals.oversized += 1,
                 Refusal::Malformed => totals.malformed += 1,
@@ -137,24 +138,24 @@ pub fn cursor_of(info: &SystemInfo, id: u64) -> (u64, String) {
 }
 
 
-pub fn accept_all(settled: &mut Settled, batch: &mut Batch, channel: &Channel, pending: Vec<Pending>) {
+pub fn accept_all(settled: &mut Settled, batch: &mut Batch, channel: &Channel, pending: Vec<Pending>, stamp: OffsetDateTime) {
     settled.last = pending.last().map(|last| cursor_of(&last.info, last.id));
     pending
         .first()
         .and_then(|first| hole_range(batch.cursor, first.id))
         .iter()
         .for_each(|range| {
-            settled.lines.push(gap_line(channel, GapReason::Hole, Some(*range)));
+            settled.lines.push(gap_line(channel, GapReason::Hole, Some(*range), stamp));
             batch.totals.holes += 1;
         });
     batch.totals.utf16_replaced += pending.iter().map(|entry| u64::from(entry.replaced)).sum::<u64>();
     pending
         .into_iter()
-        .for_each(|entry| apply(&mut settled.lines, &mut batch.totals, channel, entry));
+        .for_each(|entry| apply(&mut settled.lines, &mut batch.totals, channel, entry, stamp));
 }
 
 
-pub fn refuse_forged(settled: &mut Settled, batch: &mut Batch, channel: &Channel, found: ForgedAt, pending: Vec<Pending>) {
+pub fn refuse_forged(settled: &mut Settled, batch: &mut Batch, channel: &Channel, found: ForgedAt, pending: Vec<Pending>, stamp: OffsetDateTime) {
     let extra = batch.seen.saturating_sub(u64::try_from(pending.len()).unwrap_or(0));
     batch.totals.forged += extra;
     match (batch.limit > 1, found.count_only, pending.into_iter().next()) {
@@ -162,28 +163,28 @@ pub fn refuse_forged(settled: &mut Settled, batch: &mut Batch, channel: &Channel
             first.outcome = Outcome::Refused(Refusal::Forged);
             settled.last = Some(cursor_of(&first.info, first.id));
             hole_range(batch.cursor, first.id).iter().for_each(|range| {
-                settled.lines.push(gap_line(channel, GapReason::Hole, Some(*range)));
+                settled.lines.push(gap_line(channel, GapReason::Hole, Some(*range), stamp));
                 batch.totals.holes += 1;
             });
-            apply(&mut settled.lines, &mut batch.totals, channel, first);
+            apply(&mut settled.lines, &mut batch.totals, channel, first, stamp);
         }
         (multiple, _, _) => {
-            settled.lines.push(forged_line(channel, found.first, found.breaking));
+            settled.lines.push(forged_line(channel, found.first, found.breaking, stamp));
             settled.refetch = multiple;
         }
     }
 }
 
 
-pub fn settle(batch: &mut Batch, channel: &Channel) -> Settled {
+pub fn settle(batch: &mut Batch, channel: &Channel, stamp: OffsetDateTime) -> Settled {
     let mut settled = Settled {
         lines: std::mem::take(&mut batch.lead),
         ..Settled::default()
     };
     let pending = std::mem::take(&mut batch.pending);
     match batch.forged {
-        None => accept_all(&mut settled, batch, channel, pending),
-        Some(found) => refuse_forged(&mut settled, batch, channel, found, pending),
+        None => accept_all(&mut settled, batch, channel, pending, stamp),
+        Some(found) => refuse_forged(&mut settled, batch, channel, found, pending, stamp),
     }
     settled
 }

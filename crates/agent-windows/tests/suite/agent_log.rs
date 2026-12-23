@@ -222,10 +222,11 @@ fn the_note_and_the_spool_line_hold_only_fixed_text_and_the_count() -> TestResul
         log_lost_note(SEVEN_LOSSES),
         format!("agent.log lost {SEVEN_LOSSES} writes while the disk refused them\n")
     );
-    let line: serde_json::Value = serde_json::from_str(&log_lost_line(SEVEN_LOSSES))?;
+    let line: serde_json::Value = serde_json::from_str(&log_lost_line(SEVEN_LOSSES, time::OffsetDateTime::UNIX_EPOCH))?;
     assert_eq!(line.pointer("/agent/log_lost"), Some(&serde_json::json!(SEVEN_LOSSES)));
     assert_eq!(line.pointer("/event/dataset"), Some(&serde_json::json!("ostyr.agent.log")));
     assert_eq!(line.pointer("/event/kind"), Some(&serde_json::json!("state")));
+    assert_eq!(line.pointer("/@timestamp"), Some(&serde_json::json!("1970-01-01T00:00:00Z")));
     Ok(())
 }
 

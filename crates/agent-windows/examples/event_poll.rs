@@ -10,6 +10,7 @@ use std::env;
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
+use time::OffsetDateTime;
 
 
 const USAGE: &str = "usage: event_poll <state-dir> <spool> [cycles] [max-spool-bytes] [drain-at-cycle]";
@@ -47,6 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_spool_bytes,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: OffsetDateTime::now_utc,
     };
     let mut stdout = std::io::stdout();
     let mut states = [ChannelState::default(), ChannelState::default(), ChannelState::default()];

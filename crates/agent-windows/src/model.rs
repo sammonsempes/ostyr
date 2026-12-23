@@ -2,6 +2,7 @@ use crate::types::{EncodeFn, Runner};
 use ecs_normalise::types::SeenIds;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use time::OffsetDateTime;
 
 
 pub const WEVTUTIL_PATH: &str = r"C:\Windows\System32\wevtutil.exe";
@@ -474,6 +475,7 @@ pub struct PollEnv<'a> {
     pub max_spool_bytes: u64,
     pub max_batch: u32,
     pub seen: &'a mut SeenIds,
+    pub now: fn() -> OffsetDateTime,
 }
 
 

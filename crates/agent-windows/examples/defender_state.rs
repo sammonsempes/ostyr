@@ -8,6 +8,7 @@ use std::env;
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
+use time::OffsetDateTime;
 
 
 const USAGE: &str = "usage: defender_state <spool> [interval-seconds] [runs]";
@@ -31,6 +32,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .map(|_| ())
     };
-    run_defender_rounds(interval, runs, &mut run, &mut sleep_seconds, &mut sink)?;
+    run_defender_rounds(interval, runs, &mut run, &mut sleep_seconds, &mut sink, OffsetDateTime::now_utc)?;
     Ok(())
 }

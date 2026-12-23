@@ -18,6 +18,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use sys_windows::host_metrics::{CpuTimes, DiskSpace, MemoryStatus, DRIVE_FIXED};
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -502,6 +503,7 @@ fn env_of<'a>(state: &'a PathBuf, spool: &'a std::path::Path, run: agent_windows
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     }
 }
 

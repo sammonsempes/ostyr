@@ -13,6 +13,7 @@ use crate::room::{fits, note_pause, pending_bytes, refused_bytes};
 use crate::stream::{feed_bytes, flawed, partial_item};
 use crate::types::Found;
 use agent_channel::spool::{append_locked, pause_between_lock_attempts};
+use time::OffsetDateTime;
 use tracing::warn;
 
 
@@ -32,7 +33,7 @@ pub fn query_args(channel: &Channel, after: u64, newest: u64, count: u32) -> Vec
 }
 
 
-pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut PollTotals) -> Plan {
+pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut PollTotals, stamp: OffsetDateTime) -> Plan {
     match cursor {
         CursorState::Valid { record_id, .. } if *record_id <= newest => Plan {
             after: *record_id,
@@ -46,7 +47,7 @@ pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut P
             Plan {
                 after: 0,
                 cursor: None,
-                lines: vec![gap_line(channel, GapReason::CursorAhead, None)],
+                lines: vec![gap_line(channel, GapReason::CursorAhead, None, stamp)],
             }
         }
         CursorState::Recreated => {
@@ -56,7 +57,7 @@ pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut P
             Plan {
                 after: 0,
                 cursor: None,
-                lines: vec![gap_line(channel, GapReason::LogRecreated, None)],
+                lines: vec![gap_line(channel, GapReason::LogRecreated, None, stamp)],
             }
         }
         CursorState::Invalid => {
@@ -66,7 +67,7 @@ pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut P
             Plan {
                 after: 0,
                 cursor: None,
-                lines: vec![gap_line(channel, GapReason::CursorInvalid, None)],
+                lines: vec![gap_line(channel, GapReason::CursorInvalid, None, stamp)],
             }
         }
         CursorState::Missing => Plan {
@@ -78,10 +79,10 @@ pub fn plan(cursor: &CursorState, channel: &Channel, newest: u64, totals: &mut P
 }
 
 
-pub fn note_end(end: RunEnd, batch: &mut Batch, stream: &Stream, channel: &Channel) {
+pub fn note_end(end: RunEnd, batch: &mut Batch, stream: &Stream, channel: &Channel, stamp: OffsetDateTime) {
     match end {
         RunEnd::Done if flawed(stream) => {
-            batch.lead.push(gap_line(channel, GapReason::Utf16, None));
+            batch.lead.push(gap_line(channel, GapReason::Utf16, None, stamp));
             batch.totals.utf16 += 1;
         }
         RunEnd::Failed(code) => {
@@ -96,9 +97,15 @@ pub fn note_end(end: RunEnd, batch: &mut Batch, stream: &Stream, channel: &Chann
 }
 
 
-pub fn settle_end(end: RunEnd, batch: &mut Batch, stream: &mut Stream, target: (&mut ChannelState, &Channel), max_batch: u32) -> Option<Item> {
-    let (state, channel) = target;
-    note_end(end, batch, stream, channel);
+pub fn settle_end(
+    end: RunEnd,
+    batch: &mut Batch,
+    stream: &mut Stream,
+    target: (&mut ChannelState, &Channel, OffsetDateTime),
+    max_batch: u32,
+) -> Option<Item> {
+    let (state, channel, stamp) = target;
+    note_end(end, batch, stream, channel, stamp);
     let drained = match end {
         RunEnd::Capped => Some(Drained::Capped),
         RunEnd::Deadline => Some(Drained::Deadline),
@@ -158,6 +165,7 @@ pub fn announce_absent(channel: &Channel, state: &mut ChannelState, absent: bool
 }
 
 
+/// The clock is read once, first: every line of the poll carries that time.
 pub fn run_main(
     env: &mut PollEnv<'_>,
     channel: &Channel,
@@ -166,8 +174,9 @@ pub fn run_main(
     found: Found<'_>,
 ) -> Result<bool, PollError> {
     let (cursor, newest, created) = found;
+    let stamp = (env.now)();
     let before = totals.clone();
-    let planned = plan(cursor, channel, newest, totals);
+    let planned = plan(cursor, channel, newest, totals, stamp);
     let caught_up = planned.after >= newest;
     let args = query_args(channel, planned.after, newest, state.batch);
     let request = RunRequest {
@@ -202,9 +211,9 @@ pub fn run_main(
     };
     let full = batch.forged.is_none() && u32::try_from(batch.pending.len()) == Ok(batch.limit);
     batch.totals.full_batches += u64::from(full);
-    let partial = settle_end(end, &mut batch, &mut stream, (state, channel), env.max_batch);
+    let partial = settle_end(end, &mut batch, &mut stream, (state, channel, stamp), env.max_batch);
     partial.iter().for_each(|item| handle_item(&mut batch, &context, env.seen, item));
-    let settled = settle(&mut batch, channel);
+    let settled = settle(&mut batch, channel, stamp);
     let pending = pending_bytes(env.spool).map_err(PollError::SpoolSize)?;
     let room = fits(pending, &settled.lines, env.max_spool_bytes);
     let refused = refused_bytes(&settled.lines);

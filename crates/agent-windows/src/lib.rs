@@ -17,6 +17,7 @@ pub mod desktop_session;
 pub mod desktop_switch;
 pub mod desktop_unit;
 pub mod dispatch;
+pub mod envelope;
 pub mod error;
 pub mod install;
 pub mod isolation;

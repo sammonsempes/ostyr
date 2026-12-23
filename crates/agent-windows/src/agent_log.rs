@@ -1,19 +1,25 @@
 //! The service log: a capped `agent.log` in the judged state directory, one previous generation, one marker line at the cap.
 
+use crate::envelope::{own_line, OwnLine};
 use crate::serve::{judged_path, JudgedDirectory, ServeError};
 use crate::settings::{check_entries, EntryCheck};
 use crate::types::{LogCloneFn, LogLengthFn, SharedGauge};
 use agent_channel::spool::suffixed;
 use agent_channel::types::EntriesJudge;
 use core_audit::log::restrict_sharing;
+use serde_json::{json, Map};
 use std::fs::{rename, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 
 pub const AGENT_LOG: &str = "agent.log";
+
+
+pub const DATASET_AGENT_LOG: &str = "ostyr.agent.log";
 
 
 pub const PREVIOUS_SUFFIX: &str = ".1";
@@ -52,8 +58,10 @@ pub fn log_lost_note(missed: u64) -> String {
 
 
 /// The spool line that reports the lost log writes to the platform.
-pub fn log_lost_line(missed: u64) -> String {
-    serde_json::json!({"event": {"kind": "state", "dataset": "ostyr.agent.log"}, "agent": {"log_lost": missed}}).to_string()
+pub fn log_lost_line(missed: u64, stamp: OffsetDateTime) -> String {
+    let mut fields = Map::new();
+    fields.insert("agent".to_owned(), json!({"log_lost": missed}));
+    own_line(OwnLine::AgentLog, stamp, fields)
 }
 
 

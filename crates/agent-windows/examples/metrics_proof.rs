@@ -10,6 +10,7 @@ use std::error::Error;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
+use time::OffsetDateTime;
 
 
 const USAGE: &str = "usage: metrics_proof <state dir> <spool> <rounds> <mounts, e.g. cd>";
@@ -43,6 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: OffsetDateTime::now_utc,
     };
     let settings = Settings {
         metrics: MetricsSettings {

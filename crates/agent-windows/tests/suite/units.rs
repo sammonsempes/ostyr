@@ -9,6 +9,8 @@ use agent_windows::model::{
 };
 use agent_windows::stream::{feed_bytes, flawed, partial_item};
 use agent_windows::system::{digits, scan_system};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -425,26 +427,40 @@ fn only_data_values_are_cut_and_the_rest_is_kept() -> TestResult {
 
 #[test]
 fn the_gap_and_refusal_lines_are_fixed_json() -> TestResult {
-    let hole = gap_line(&SECURITY, GapReason::Hole, Some((ID_THREE, ID_FIVE)));
+    let hole = gap_line(&SECURITY, GapReason::Hole, Some((ID_THREE, ID_FIVE)), OffsetDateTime::UNIX_EPOCH);
     assert!(hole.contains("\"first_missing\":3") && hole.contains("\"last_missing\":5") && hole.contains("\"count\":3"));
-    let invalid = gap_line(&SECURITY, GapReason::CursorInvalid, None);
+    let invalid = gap_line(&SECURITY, GapReason::CursorInvalid, None, OffsetDateTime::UNIX_EPOCH);
     assert!(invalid.contains("\"count\":null") && invalid.contains("cursor_invalid"));
     let info = SystemInfo {
         record_id: Some(ID_SEVEN),
         event_id: Some(1),
         time: Some("t".to_string()),
     };
-    let malformed = refused_line(&SECURITY, &info, Refusal::Malformed, SMALL_CHUNK);
+    let malformed = refused_line(&SECURITY, &info, Refusal::Malformed, SMALL_CHUNK, OffsetDateTime::UNIX_EPOCH);
     assert!(malformed.contains("\"reason\":\"malformed\"") && malformed.contains("\"bytes\":7") && malformed.contains("\"record_id\":7"));
-    let ahead = gap_line(&SECURITY, GapReason::CursorAhead, None);
-    let stream = gap_line(&SECURITY, GapReason::Utf16, None);
+    let ahead = gap_line(&SECURITY, GapReason::CursorAhead, None, OffsetDateTime::UNIX_EPOCH);
+    let stream = gap_line(&SECURITY, GapReason::Utf16, None, OffsetDateTime::UNIX_EPOCH);
     assert!(ahead.contains("cursor_ahead") && stream.contains("\"reason\":\"utf16\""));
-    let forged = forged_line(&SECURITY, Some(ID_THREE), None);
+    let forged = forged_line(&SECURITY, Some(ID_THREE), None, OffsetDateTime::UNIX_EPOCH);
     assert!(forged.contains("\"reason\":\"forged\"") && forged.contains("\"first_id\":3") && forged.contains("\"breaking_id\":null"));
-    let stub = refused_line(&SECURITY, &SystemInfo::default(), Refusal::Forged, 0);
+    let stub = refused_line(&SECURITY, &SystemInfo::default(), Refusal::Forged, 0, OffsetDateTime::UNIX_EPOCH);
     assert!(stub.contains("\"reason\":\"forged\""));
-    let oversized = refused_line(&SECURITY, &SystemInfo::default(), Refusal::Oversized, 0);
+    let oversized = refused_line(&SECURITY, &SystemInfo::default(), Refusal::Oversized, 0, OffsetDateTime::UNIX_EPOCH);
     assert!(oversized.contains("oversized") && oversized.contains("\"record_id\":null"));
+    let whole = json!({
+        "@timestamp": "1970-01-01T00:00:00Z",
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "agent.event_refused", "dataset": "ostyr.agent.event_refused"},
+        "agent": {"event_refused": {"channel": "Security", "record_id": ID_SEVEN, "event_id": 1, "time": "t", "reason": "malformed", "bytes": SMALL_CHUNK}},
+    });
+    assert_eq!(serde_json::from_str::<Value>(&malformed)?, whole);
+    let gap = json!({
+        "@timestamp": "1970-01-01T00:00:00Z",
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "agent.event_gap", "dataset": "ostyr.agent.event_gap"},
+        "agent": {"event_gap": {"channel": "Security", "reason": "hole", "first_missing": ID_THREE, "last_missing": ID_FIVE, "count": ID_THREE}},
+    });
+    assert_eq!(serde_json::from_str::<Value>(&hole)?, gap);
     Ok(())
 }
 

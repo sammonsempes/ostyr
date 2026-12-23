@@ -12,6 +12,7 @@ use ecs_normalise::types::SeenIds;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -152,6 +153,7 @@ fn cycle(harness: &Harness, state: &mut ChannelState, newest: u64, fail_at: usiz
         max_spool_bytes: MAX_SPOOL,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     let mut waits: Vec<u64> = Vec::new();
     let result = poll_cycle(&mut env, &SECURITY, state, &mut |seconds| waits.push(seconds));

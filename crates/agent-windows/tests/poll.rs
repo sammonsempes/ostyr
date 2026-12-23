@@ -13,6 +13,8 @@ use agent_windows::types::EncodeFn;
 use core_export::ecs::{to_json, EcsEvent};
 use core_export::error::ExportError;
 use ecs_normalise::types::SeenIds;
+use serde_json::Value;
+use siem_ingest::parse::check_message;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs;
@@ -20,7 +22,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use tempfile::TempDir;
-use types::{Requests, TestResult};
+use time::OffsetDateTime;
+use types::{Clock, Requests, TestResult};
 
 
 static LOGGING: LazyLock<bool> =
@@ -187,6 +190,11 @@ pub struct Script {
     pub probes: Probes,
     pub newest: Reply,
     pub main: VecDeque<Reply>,
+}
+
+
+fn no_time() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
 }
 
 
@@ -425,6 +433,19 @@ fn run_poll_in(
     state: &mut ChannelState,
     scripted: (Script, EncodeFn, usize, u64),
 ) -> (Result<PollTotals, PollError>, Requests) {
+    run_poll_clocked(state_dir, spool, channel, state, scripted, (no_time, &mut || ()))
+}
+
+
+fn run_poll_clocked(
+    state_dir: &Path,
+    spool: &Path,
+    channel: &Channel,
+    state: &mut ChannelState,
+    scripted: (Script, EncodeFn, usize, u64),
+    clock: Clock<'_>,
+) -> (Result<PollTotals, PollError>, Requests) {
+    let (now, on_main) = clock;
     LazyLock::force(&LOGGING);
     let (mut remaining, encode, line_limit, max_spool) = scripted;
     let mut requests: Requests = Vec::new();
@@ -446,6 +467,7 @@ fn run_poll_in(
         } else if query.contains("EventRecordID>0)") {
             remaining.probes.oldest.clone().unwrap_or_else(|| ok(&channel_event(channel, 1)))
         } else {
+            on_main();
             remaining.main.pop_front().unwrap_or_else(|| ok(""))
         };
         served.chunks.iter().for_each(|chunk| sink(chunk));
@@ -465,6 +487,7 @@ fn run_poll_in(
         max_spool_bytes: max_spool,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now,
     };
     let result = poll_channel(&mut env, channel, state);
     (result, requests)
@@ -980,6 +1003,40 @@ fn a_failed_query_is_counted_and_keeps_the_cursor() -> TestResult {
 
 
 #[test]
+fn a_failed_query_with_a_cursor_ahead_writes_no_gap_line_on_any_poll() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    set_cursor(&lab, &SECURITY, FAR)?;
+    (0..THREE).try_for_each(|_| -> TestResult {
+        let failing = script(FIFTH, vec![broken(RunEnd::Failed(Some(FAILED_EXIT)))]);
+        let counts = totals(run_poll(&lab, &SECURITY, &mut state, failing).0)?;
+        assert_eq!((counts.cursor_ahead, counts.query_failed), (1, 1));
+        Ok(())
+    })?;
+    assert!(spool_lines(&lab)?.is_empty());
+    assert_eq!(cursor_text(&lab, &SECURITY), expected_cursor(FAR));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_query_with_gapped_ids_spools_nothing_on_any_poll() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let gapped = format!("{}{}", security(FIRST), security(FOURTH));
+    (0..THREE).try_for_each(|_| -> TestResult {
+        let failing = reply(&gapped, RunEnd::Failed(Some(FAILED_EXIT)));
+        let counts = totals(run_poll(&lab, &SECURITY, &mut state, script(FIFTH, vec![failing.clone(), failing])).0)?;
+        assert_eq!((counts.query_failed, counts.forged), (1, 0));
+        Ok(())
+    })?;
+    assert!(spool_lines(&lab)?.is_empty());
+    assert_eq!(cursor_text(&lab, &SECURITY), None);
+    Ok(())
+}
+
+
+#[test]
 fn a_bad_newest_answer_is_a_failed_query_and_an_empty_channel_skips_the_main_query() -> TestResult {
     let lab = lab()?;
     let half = security(FIRST);
@@ -1477,6 +1534,7 @@ fn a_spool_that_becomes_unreadable_during_the_query_is_an_error() -> TestResult 
         max_spool_bytes: MAX_SPOOL,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     assert!(matches!(poll_channel(&mut env, &SECURITY, &mut state), Err(PollError::SpoolSize(_))));
     Ok(())
@@ -1816,4 +1874,103 @@ fn sysmon_spools_before_a_defender_flood_takes_the_rest_of_the_spool() -> TestRe
     assert_eq!(spool_lines(&lab)?.len(), 1);
     assert_eq!(cursor_text(&lab, &DEFENDER_CHANNEL), None);
     Ok(())
+}
+
+
+const POLL_TIME: &str = "2025-12-23T00:02:03Z";
+
+
+const POLL_SECOND: i64 = 1_766_448_123;
+
+
+fn poll_time() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(POLL_SECOND).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+fn malformed(record: u64) -> String {
+    event("security", EVENT_LOGON_FAILED, record, "<Data Name='a' Name='b'>v</Data>")
+}
+
+
+fn times(lines: &[String]) -> Result<Vec<String>, Box<dyn Error>> {
+    lines
+        .iter()
+        .map(|line| {
+            let parsed: Value = serde_json::from_str(line)?;
+            let time = parsed.get("@timestamp").and_then(Value::as_str).ok_or("no time")?;
+            Ok(time.to_owned())
+        })
+        .collect()
+}
+
+
+fn clocked(lab: &Lab, state: &mut ChannelState, scripted: Script, clock: Clock<'_>) -> Result<Vec<String>, Box<dyn Error>> {
+    let parts = (scripted, to_json as EncodeFn, LINE_LIMIT, MAX_SPOOL);
+    totals(run_poll_clocked(&state_dir(lab), &spool_path(lab), &SECURITY, state, parts, clock).0)?;
+    Ok(spool_lines(lab)?)
+}
+
+
+#[test]
+fn a_poll_with_a_hole_and_two_refused_events_gives_three_lines_with_one_time() -> TestResult {
+    let lab = lab()?;
+    set_cursor(&lab, &SECURITY, FIRST)?;
+    let text = format!("{}{}", malformed(FIFTH), malformed(FIFTH + 1));
+    let scripted = script(FIFTH + 1, vec![ok(&text)]);
+    let clock: Clock<'_> = (OffsetDateTime::now_utc, &mut || ());
+    let found = times(&clocked(&lab, &mut ChannelState::default(), scripted, clock)?)?;
+    let first = found.first().ok_or("no line")?.clone();
+    assert_eq!(found, vec![first; THREE_LINES]);
+    Ok(())
+}
+
+
+#[test]
+fn the_clock_is_read_before_the_main_query() -> TestResult {
+    let lab = lab()?;
+    let scripted = script(FIRST, vec![ok(&malformed(FIRST))]);
+    let mut queried: Option<OffsetDateTime> = None;
+    let before = OffsetDateTime::now_utc();
+    let mut on_main = || queried = Some(OffsetDateTime::now_utc());
+    let lines = clocked(&lab, &mut ChannelState::default(), scripted, (OffsetDateTime::now_utc, &mut on_main))?;
+    let taken = check_message(lines.first().ok_or("no line")?.as_bytes(), LINE_LIMIT)?;
+    let main_query = queried.ok_or("no main query")?;
+    assert!(before <= taken && taken <= main_query, "{before} {taken} {main_query}");
+    Ok(())
+}
+
+
+#[test]
+fn every_gap_and_refused_line_has_the_time_of_its_poll() -> TestResult {
+    let mut torn = wide("");
+    torn.push(0);
+    let torn_reply = Reply {
+        chunks: vec![torn],
+        end: Ok(RunEnd::Done),
+    };
+    let three = format!("{}{}{}", security(FIFTH), security(FIFTH + 1), security(FIFTH + PAIR));
+    let gapped = format!("{}{}", security(SECOND), security(FOURTH));
+    let cursor = |record: u64, created: &str| format!("{record} {TIME} {created}\n");
+    let whole = MAX_EVENTS_PER_POLL;
+    let cases = [
+        ("cursor_ahead", cursor(FAR, CREATED), script(SECOND, vec![ok("")]), whole, 1),
+        ("cursor_invalid", "abc".to_owned(), script(SECOND, vec![ok("")]), whole, 1),
+        ("log_recreated", cursor(FIRST, NEW_CREATED), script(SECOND, vec![ok("")]), whole, 1),
+        ("utf16", cursor(FIRST, CREATED), script(SECOND, vec![torn_reply]), whole, 1),
+        ("first_id", cursor(FIRST, CREATED), script(FIFTH, vec![ok(&gapped), ok("")]), whole, 1),
+        ("forged", cursor(FIRST, CREATED), script(FAR, vec![ok(&three)]), SINGLE, TWO_LINES),
+    ];
+    cases.into_iter().try_for_each(|(word, text, scripted, batch, wanted)| -> TestResult {
+        let made = lab()?;
+        fs::write(state_dir(&made).join(SECURITY.cursor_file), text)?;
+        let mut state = ChannelState {
+            batch,
+            ..ChannelState::default()
+        };
+        let lines = clocked(&made, &mut state, scripted, (poll_time, &mut || ()))?;
+        assert!(lines.last().is_some_and(|line| line.contains(word)), "{word}: {lines:?}");
+        assert_eq!(times(&lines)?, vec![POLL_TIME; wanted], "{word}");
+        Ok(())
+    })
 }
