@@ -363,16 +363,45 @@ pub struct NetworkRow {
 }
 
 
-/// The network devices found, whether the page cap left assets unsearched, and the word of the asset page that could not be read.
+/// The interface counts of an agent host, no shared bucket to show, or the word of a failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfacesCell {
+    Counts { up: u32, down: u32 },
+    Missing,
+    Failed(&'static str),
+}
+
+
+/// The traffic of an agent host in one direction: whole bytes per second, a counter that went down, a bucket missing, or the word of a failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficCell {
+    PerSecond(u64),
+    Reset,
+    Missing,
+    Failed(&'static str),
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkHostRow {
+    pub id: String,
+    pub interfaces: InterfacesCell,
+    pub receive: TrafficCell,
+    pub transmit: TrafficCell,
+}
+
+
+/// The network devices and the agent hosts (ids) found, whether the page cap left assets unsearched, and the word of the asset page that could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkListing {
     pub devices: Vec<AssetSummaryView>,
+    pub hosts: Vec<String>,
     pub unsearched: bool,
     pub failed: Option<&'static str>,
 }
 
 
-/// The network page: its rows and every bound or stop the reader must be told about.
+/// The network page: its device rows, its host rows and every bound or stop the reader must be told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkView {
     pub rows: Vec<NetworkRow>,
@@ -380,6 +409,9 @@ pub struct NetworkView {
     pub unsearched: bool,
     pub list_failed: Option<&'static str>,
     pub stopped: Option<&'static str>,
+    pub hosts: Vec<NetworkHostRow>,
+    pub hosts_found: usize,
+    pub hosts_stopped: Option<&'static str>,
 }
 
 

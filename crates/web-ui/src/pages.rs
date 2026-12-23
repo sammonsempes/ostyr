@@ -1,22 +1,23 @@
 use crate::api::{
-    encode_asset_id, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id,
-    valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject,
-    valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH,
-    MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE,
-    MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS,
-    MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS,
-    OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX,
-    VULN_EPSS_MAX,
+    encode_asset_id, host_of_asset, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id,
+    valid_case_id, valid_desktop_id, valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference,
+    valid_shell_subject, valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS,
+    EVENTS_WINDOWS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES,
+    MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS,
+    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES,
+    NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY,
+    STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
     DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
-    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, NetworkDetail, NetworkRow,
-    NetworkSeen, NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
-    PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
-    ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
-    StateListView, StateView, StatusIncidentView, TraceStepView, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, InterfacesCell, Language, LeaseView, LinksPanel, LookupView, NetworkDetail,
+    NetworkHostRow, NetworkRow, NetworkSeen, NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView,
+    PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView,
+    RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView,
+    SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView,
+    VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
@@ -708,6 +709,16 @@ pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow], more: bool) 
 }
 
 
+const KIB: u64 = 1_024;
+
+
+const MIB: u64 = 1_048_576;
+
+
+/// The word of a counter that went down between the two buckets of a rate.
+pub const NETWORK_WORD_RESET: &str = "reset";
+
+
 pub fn network_failed_text(language: Language, word: &str) -> String {
     format!("{} {word}", text(language, "hosts_na"))
 }
@@ -803,6 +814,118 @@ pub fn network_notices(language: Language, view: &NetworkView) -> Markup {
 }
 
 
+/// The interface counts and the word that says whether one is down.
+pub fn interfaces_texts(language: Language, cell: &InterfacesCell) -> (String, String) {
+    let missing = || text(language, "hosts_na").to_owned();
+    match cell {
+        InterfacesCell::Counts { up, down } => (
+            text(language, "network_interfaces")
+                .replace("{up}", &up.to_string())
+                .replace("{down}", &down.to_string()),
+            text(language, if *down > 0 { "network_interface_down" } else { "network_none_down" }).to_owned(),
+        ),
+        InterfacesCell::Missing => (missing(), missing()),
+        InterfacesCell::Failed(word) => (network_failed_text(language, word), network_failed_text(language, word)),
+    }
+}
+
+
+/// A rate in the largest unit it fills, rounded down.
+pub fn rate_text(rate: u64) -> String {
+    if rate >= MIB {
+        format!("{} MiB/s", rate / MIB)
+    } else if rate >= KIB {
+        format!("{} KiB/s", rate / KIB)
+    } else {
+        format!("{rate} B/s")
+    }
+}
+
+
+pub fn traffic_text(language: Language, cell: &TrafficCell) -> String {
+    match cell {
+        TrafficCell::PerSecond(rate) => rate_text(*rate),
+        TrafficCell::Reset => network_failed_text(language, NETWORK_WORD_RESET),
+        TrafficCell::Missing => text(language, "hosts_na").to_owned(),
+        TrafficCell::Failed(word) => network_failed_text(language, word),
+    }
+}
+
+
+pub fn network_host_row(language: Language, row: &NetworkHostRow) -> Markup {
+    if host_of_asset(&row.id).is_some() {
+        let (interfaces, state) = interfaces_texts(language, &row.interfaces);
+        html! {
+            tr {
+                td { (go(&format!("/assets/{}", encode_asset_id(&row.id)), &row.id)) }
+                td { (interfaces) }
+                td { (state) }
+                td { (traffic_text(language, &row.receive)) }
+                td { (traffic_text(language, &row.transmit)) }
+            }
+        }
+    } else {
+        html! {
+            tr { td colspan="5" { (text(language, "asset_unreadable")) } }
+        }
+    }
+}
+
+
+/// The line of a stop reached by the host table; a host counts as not read when any of its cells holds the word that stopped the page.
+pub fn network_hosts_stopped_text(language: Language, word: &'static str, hosts: &[NetworkHostRow]) -> String {
+    let unread = hosts
+        .iter()
+        .filter(|row| {
+            row.interfaces == InterfacesCell::Failed(word) || row.receive == TrafficCell::Failed(word) || row.transmit == TrafficCell::Failed(word)
+        })
+        .count();
+    text(language, "network_hosts_stopped")
+        .replace("{word}", word)
+        .replace("{unread}", &unread.to_string())
+        .replace("{total}", &hosts.len().to_string())
+}
+
+
+/// The agent hosts under the devices, with their own stop line and cap line.
+pub fn network_hosts(language: Language, view: &NetworkView) -> Markup {
+    html! {
+        h2 { (text(language, "network_hosts")) }
+        @if let Some(word) = view.hosts_stopped {
+            div class="notice" { (network_hosts_stopped_text(language, word, &view.hosts)) }
+        }
+        @if view.hosts_found > view.hosts.len() {
+            div class="notice" {
+                (text(language, "network_hosts_over_cap")
+                    .replace("{shown}", &view.hosts.len().to_string())
+                    .replace("{count}", &view.hosts_found.to_string()))
+            }
+        }
+        div { (text(language, "network_interfaces_note")) }
+        div { (text(language, "network_traffic_note")) }
+        div { (text(language, "network_members_note")) }
+        @if view.hosts.is_empty() {
+            div { (text(language, "network_hosts_empty")) }
+        } @else {
+            table {
+                thead {
+                    tr {
+                        th { (text(language, "col_asset_id")) }
+                        th { (text(language, "col_interfaces")) }
+                        th { (text(language, "col_status")) }
+                        th { (text(language, "col_traffic_in")) }
+                        th { (text(language, "col_traffic_out")) }
+                    }
+                }
+                tbody {
+                    @for row in &view.hosts { (network_host_row(language, row)) }
+                }
+            }
+        }
+    }
+}
+
+
 pub fn network_page(language: Language, csrf: &str, view: &NetworkView) -> Markup {
     layout(
         language,
@@ -811,7 +934,6 @@ pub fn network_page(language: Language, csrf: &str, view: &NetworkView) -> Marku
         html! {
             h1 { (text(language, "title_network")) }
             (network_notices(language, view))
-            div { (text(language, "network_not_collected")) }
             div { (text(language, "network_syslog_only")) }
             div { (text(language, "network_claimed")) }
             @if view.rows.is_empty() {
@@ -833,6 +955,7 @@ pub fn network_page(language: Language, csrf: &str, view: &NetworkView) -> Marku
                     }
                 }
             }
+            (network_hosts(language, view))
         },
     )
 }

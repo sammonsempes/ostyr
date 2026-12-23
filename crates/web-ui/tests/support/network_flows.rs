@@ -38,7 +38,7 @@ const TWO_HOURS: i64 = 7_200;
 const EDGE: i64 = NETWORK_SEEN_SECONDS as i64;
 
 
-const RECENT_TEXT: &str = "2023-11-14 22:08";
+pub const RECENT_TEXT: &str = "2023-11-14 22:08";
 
 
 const OLD_TEXT: &str = "2023-11-14 20:13";
@@ -68,7 +68,7 @@ const NO_QUERY: &str = "";
 const LAST_PAGE: &str = "p6";
 
 
-const NOT_COLLECTED: &str = "interface state and traffic are not collected yet";
+const NO_HOSTS: &str = "No agent host among the assets read.";
 
 
 pub struct NetRules {
@@ -95,7 +95,7 @@ fn note(doubles: &NetDoubles, call: String) {
 }
 
 
-fn value_of(raw: &str, name: &str) -> String {
+pub fn value_of(raw: &str, name: &str) -> String {
     form_urlencoded::parse(raw.as_bytes())
         .find(|(key, _)| key == name)
         .map_or_else(String::new, |(_, value)| value.into_owned())
@@ -155,7 +155,7 @@ fn calls_of(rig: &NetRig) -> Vec<String> {
 }
 
 
-fn count_of(calls: &[String], prefix: &str) -> usize {
+pub fn count_of(calls: &[String], prefix: &str) -> usize {
     calls.iter().filter(|call| call.starts_with(prefix)).count()
 }
 
@@ -173,17 +173,17 @@ async fn network_body(rig: &NetRig) -> Result<String, TestError> {
 }
 
 
-fn asset_page(items: Vec<Value>, next: Option<&str>) -> Behaviour {
+pub fn asset_page(items: Vec<Value>, next: Option<&str>) -> Behaviour {
     Behaviour::Raw(json!({"items": items, "next_cursor": next}).to_string())
 }
 
 
-fn device(name: &str) -> Value {
+pub fn device(name: &str) -> Value {
     asset(&format!("name:netdev:{name}"), NETWORK_KIND)
 }
 
 
-fn devices(names: &[&str]) -> Behaviour {
+pub fn devices(names: &[&str]) -> Behaviour {
     asset_page(names.iter().map(|name| device(name)).collect(), None)
 }
 
@@ -220,7 +220,7 @@ fn addresses_by_name(name: &str) -> &'static str {
 }
 
 
-fn detail_by_name(id: &str) -> Behaviour {
+pub fn detail_by_name(id: &str) -> Behaviour {
     let key_value = id.strip_prefix("name:").unwrap_or(id);
     detail_of(id, key_value, addresses_by_name(key_value.strip_prefix("netdev:").unwrap_or("")))
 }
@@ -244,7 +244,7 @@ fn received(ages: &[i64], device_age: i64) -> Behaviour {
 }
 
 
-fn events_by_address(address: &str) -> Behaviour {
+pub fn events_by_address(address: &str) -> Behaviour {
     match address {
         "192.0.2.1" | "2001:db8::1" => received(&[FIVE_MINUTES, TWO_HOURS], -ONE_HOUR),
         "192.0.2.2" => received(&[TWO_HOURS], 0),
@@ -257,12 +257,12 @@ fn events_by_address(address: &str) -> Behaviour {
 }
 
 
-fn cells(name: &str, addresses: &str, time: &str, state: &str) -> String {
+pub fn cells(name: &str, addresses: &str, time: &str, state: &str) -> String {
     format!("<td>{name}</td><td>network_device</td><td>{addresses}</td><td>{time}</td><td>{state}</td>")
 }
 
 
-fn held(word: &str) -> String {
+pub fn held(word: &str) -> String {
     let text = format!("n/a {word}");
     cells(&text, &text, &text, &text)
 }
@@ -278,7 +278,7 @@ async fn a_recent_device_is_seen_and_an_old_one_silent_by_receipt_time_only() ->
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
     assert!(body.contains(&cells("old", "192.0.2.2", OLD_TEXT, "silent")), "{body}");
     assert!(body.contains("action=\"/assets/name%3Anetdev%3Arecent\""), "{body}");
-    assert!(body.contains(NOT_COLLECTED) && body.contains("<th>Last syslog</th>"), "{body}");
+    assert!(body.contains(NO_HOSTS) && body.contains("<th>Last syslog</th>"), "{body}");
     assert!(
         body.contains("only flows or traps shows no events") && body.contains("forged on the LAN"),
         "{body}"
@@ -332,18 +332,12 @@ async fn the_newest_receipt_of_two_addresses_wins_in_either_order() -> TestResul
 
 #[tokio::test]
 async fn an_asset_of_another_kind_is_not_listed_and_gets_no_read() -> TestResult {
-    let rig = plain_rig(|_| {
-        asset_page(
-            vec![asset("name:agent:srv", "server"), device("recent"), asset("name:p1", "printer")],
-            None,
-        )
-    })
-    .await?;
+    let rig = plain_rig(|_| asset_page(vec![asset("name:srv", "server"), device("recent"), asset("name:p1", "printer")], None)).await?;
     let body = network_body(&rig).await?;
     assert!(body.contains(&cells("recent", "192.0.2.1", RECENT_TEXT, "seen")), "{body}");
-    assert!(!body.contains("name%3Aagent%3Asrv") && !body.contains("name%3Ap1"), "{body}");
+    assert!(!body.contains("name%3Asrv") && !body.contains("name%3Ap1"), "{body}");
     assert_eq!(count_of(&calls_of(&rig), "asset:"), 1, "{:?}", calls_of(&rig));
-    let empty = plain_rig(|_| asset_page(vec![asset("name:agent:srv", "server")], None)).await?;
+    let empty = plain_rig(|_| asset_page(vec![asset("name:srv", "server")], None)).await?;
     assert!(network_body(&empty).await?.contains("No network device among the assets read."));
     Ok(())
 }
@@ -561,6 +555,18 @@ async fn a_listing_stopped_on_its_second_page_shows_the_first_and_says_so() -> T
         !broken_body.contains("reads stopped") && !broken_body.contains("were searched"),
         "{broken_body}"
     );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_403_on_the_first_asset_page_is_a_named_stop_and_not_the_permission_page() -> TestResult {
+    let rig = plain_rig(|_| Behaviour::Status(StatusCode::FORBIDDEN)).await?;
+    let body = network_body(&rig).await?;
+    assert!(body.contains("device list incomplete: forbidden"), "{body}");
+    assert!(body.contains("reads stopped: forbidden; 0 of 0 devices not read"), "{body}");
+    assert!(body.contains("reads stopped: forbidden; 0 of 0 hosts not read"), "{body}");
+    assert_eq!(calls_of(&rig), ["assets?limit=100"]);
     Ok(())
 }
 

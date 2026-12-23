@@ -3,11 +3,11 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
     AttackListView, AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DesktopListView,
     DesktopListWire, DesktopRowView, DhcpQuery, EventsPageView, EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView,
-    HostCell, HostOs, HostRow, HostSeen, LookupView, NetworkDetail, NetworkListing, NetworkRow, NetworkSeen, NetworkView, NewObservable,
-    NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan,
-    PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView, ShellListView, ShellQuery,
-    ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView,
-    VulnCell, VulnListView, WorkstationRow,
+    HostCell, HostOs, HostRow, HostSeen, InterfacesCell, LookupView, NetworkDetail, NetworkHostRow, NetworkListing, NetworkRow, NetworkSeen,
+    NetworkView, NewObservable, NewStatusIncident, ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView,
+    PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView, RiskListView, SeriesPointView, SeriesReplyView,
+    ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, StatusIncidentView,
+    TraceStepView, TrafficCell, VulnAssetView, VulnCell, VulnListView, WorkstationRow,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -654,9 +654,21 @@ const RATIO_MAX: f64 = 1.0;
 const RATIO_MIN: f64 = 0.0;
 
 
-/// A series the hosts page reads: the metric, the bucket and the `mountpoint` label to ask for, if any.
+/// The aggregates of `GET /metrics/series` the pages ask for (`metric-alerts` `aggregate_of_name`).
+pub const AGGREGATE_AVG: &str = "avg";
+
+
+pub const AGGREGATE_MIN: &str = "min";
+
+
+pub const AGGREGATE_MAX: &str = "max";
+
+
+/// A series a page reads: the metric, the aggregate, the window and bucket in seconds and the `mountpoint` label to ask for, if any.
 pub struct SeriesRead {
     pub metric: &'static str,
+    pub aggregate: &'static str,
+    pub window: u64,
     pub step: u64,
     pub mount: Option<&'static str>,
 }
@@ -664,6 +676,8 @@ pub struct SeriesRead {
 
 pub const CPU_READ: SeriesRead = SeriesRead {
     metric: "system.cpu.utilization",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_CPU_STEP_SECONDS,
     mount: None,
 };
@@ -671,6 +685,8 @@ pub const CPU_READ: SeriesRead = SeriesRead {
 
 pub const MEMORY_LIMIT_READ: SeriesRead = SeriesRead {
     metric: "system.memory.limit",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: None,
 };
@@ -678,6 +694,8 @@ pub const MEMORY_LIMIT_READ: SeriesRead = SeriesRead {
 
 pub const MEMORY_FREE_READ: SeriesRead = SeriesRead {
     metric: "system.memory.available",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: None,
 };
@@ -685,6 +703,8 @@ pub const MEMORY_FREE_READ: SeriesRead = SeriesRead {
 
 pub const DISK_LIMIT_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.limit",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: Some(HOST_ROOT_MOUNT),
 };
@@ -692,6 +712,8 @@ pub const DISK_LIMIT_READ: SeriesRead = SeriesRead {
 
 pub const WINDOWS_DISK_LIMIT_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.limit",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: Some(HOST_WINDOWS_MOUNT),
 };
@@ -699,6 +721,8 @@ pub const WINDOWS_DISK_LIMIT_READ: SeriesRead = SeriesRead {
 
 pub const DISK_FREE_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.free",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: Some(HOST_ROOT_MOUNT),
 };
@@ -706,6 +730,8 @@ pub const DISK_FREE_READ: SeriesRead = SeriesRead {
 
 pub const WINDOWS_DISK_FREE_READ: SeriesRead = SeriesRead {
     metric: "system.filesystem.free",
+    aggregate: AGGREGATE_AVG,
+    window: HOSTS_WINDOW_SECONDS,
     step: HOSTS_WINDOW_SECONDS,
     mount: Some(HOST_WINDOWS_MOUNT),
 };
@@ -739,10 +765,10 @@ pub fn host_of_asset(id: &str) -> Option<&str> {
 pub fn series_path(read: &SeriesRead, host: &str, to: u64) -> String {
     let mut query = Serializer::new(String::new());
     query.append_pair("metric", read.metric);
-    query.append_pair("from", &to.saturating_sub(HOSTS_WINDOW_SECONDS).to_string());
+    query.append_pair("from", &to.saturating_sub(read.window).to_string());
     query.append_pair("to", &to.to_string());
     query.append_pair("step", &read.step.to_string());
-    query.append_pair("agg", "avg");
+    query.append_pair("agg", read.aggregate);
     query.append_pair("label", &format!("{HOST_LABEL}={host}"));
     read.mount.iter().for_each(|mount| {
         query.append_pair("label", mount);
@@ -806,7 +832,7 @@ pub async fn fetch_series(
     host: &str,
 ) -> Result<SeriesOutcome, ApiFailure> {
     let path = series_path(read, host, run.to);
-    let lower = run.to.saturating_sub(HOSTS_WINDOW_SECONDS).saturating_sub(read.step);
+    let lower = run.to.saturating_sub(read.window).saturating_sub(read.step);
     match call_until(run.client, run.until, run.source, Method::GET, &path, Some(run.token), None).await {
         Ok(bytes) => {
             Ok(series_points(&bytes, lower, run.to).map_or_else(|failure| SeriesOutcome::Failed(failure_word(&failure)), SeriesOutcome::Points))
@@ -1098,6 +1124,54 @@ pub const NETWORK_WINDOW: &str = "24h";
 const NETWORK_MILLISECONDS: u64 = 1_000;
 
 
+pub const NETWORK_HOST_MAX: usize = 50;
+
+
+/// The bucket of the traffic counters: the rate is over one complete bucket.
+pub const NETWORK_TRAFFIC_STEP: u64 = 900;
+
+
+/// Two steps back from any moment always hold two complete buckets, since the store rounds the start down.
+pub const NETWORK_TRAFFIC_WINDOW: u64 = 2 * NETWORK_TRAFFIC_STEP;
+
+
+/// The lowest `up` and the highest `down` of one bucket never add up to more interfaces than one sample held.
+pub const INTERFACES_UP_READ: SeriesRead = SeriesRead {
+    metric: "system.network.interfaces_up",
+    aggregate: AGGREGATE_MIN,
+    window: HOSTS_WINDOW_SECONDS,
+    step: HOSTS_CPU_STEP_SECONDS,
+    mount: None,
+};
+
+
+pub const INTERFACES_DOWN_READ: SeriesRead = SeriesRead {
+    metric: "system.network.interfaces_down",
+    aggregate: AGGREGATE_MAX,
+    window: HOSTS_WINDOW_SECONDS,
+    step: HOSTS_CPU_STEP_SECONDS,
+    mount: None,
+};
+
+
+pub const RECEIVE_READ: SeriesRead = SeriesRead {
+    metric: "system.network.receive_bytes",
+    aggregate: AGGREGATE_MAX,
+    window: NETWORK_TRAFFIC_WINDOW,
+    step: NETWORK_TRAFFIC_STEP,
+    mount: None,
+};
+
+
+pub const TRANSMIT_READ: SeriesRead = SeriesRead {
+    metric: "system.network.transmit_bytes",
+    aggregate: AGGREGATE_MAX,
+    window: NETWORK_TRAFFIC_WINDOW,
+    step: NETWORK_TRAFFIC_STEP,
+    mount: None,
+};
+
+
 /// One read of the network page: the held word without a call, a `401` as an error that ends the session, any other failure as its word.
 pub async fn read_network_bytes(
     run: &HostsRun<'_>,
@@ -1121,10 +1195,11 @@ pub fn network_assets(bytes: &[u8]) -> Result<AssetPageView, ApiFailure> {
 }
 
 
-/// The network devices of the first `NETWORK_MAX_ASSET_PAGES` asset pages; a page that cannot be read ends the search and is named.
+/// The network devices and the agent hosts of the first `NETWORK_MAX_ASSET_PAGES` asset pages; a page that cannot be read ends the search and is named.
 pub async fn list_network_devices(run: &HostsRun<'_>, stopped: &mut Option<&'static str>) -> Result<NetworkListing, ApiFailure> {
     let mut listing = NetworkListing {
         devices: Vec::new(),
+        hosts: Vec::new(),
         unsearched: true,
         failed: None,
     };
@@ -1137,6 +1212,8 @@ pub async fn list_network_devices(run: &HostsRun<'_>, stopped: &mut Option<&'sta
             .and_then(|bytes| network_assets(&bytes).map_err(|failure| failure_word(&failure)));
         match read {
             Ok(page) => {
+                let hosts = page.items.iter().filter(|asset| asset.id.starts_with(HOST_ASSET_PREFIX));
+                listing.hosts.extend(hosts.map(|asset| asset.id.clone()));
                 listing.devices.extend(page.items.into_iter().filter(|asset| asset.kind == NETWORK_KIND));
                 listing.unsearched = page.next_cursor.is_some();
                 cursor = page.next_cursor;
@@ -1260,7 +1337,82 @@ pub async fn read_network_device(run: &HostsRun<'_>, stopped: &mut Option<&'stat
 }
 
 
-/// The asset pages, then at most `NETWORK_MAX_DEVICES` devices one after the other, all under one deadline and one stop state.
+/// The value of the bucket that starts exactly at `ts`.
+pub fn value_at(points: &[SeriesPointView], ts: u64) -> Option<f64> {
+    points.iter().find(|point| point.ts == ts).map(|point| point.value)
+}
+
+
+const COUNT_MIN: f64 = 0.0;
+
+
+/// A gauge value as an interface count; a value that is not a whole count is not shown.
+pub fn interface_count(value: f64) -> Option<u32> {
+    Some(value)
+        .filter(|found| (COUNT_MIN..=f64::from(u32::MAX)).contains(found) && found.fract() == COUNT_MIN)
+        .map(|found| found as u32)
+}
+
+
+/// Both gauges from the newest bucket they share, so one cell never mixes two moments.
+pub fn interfaces_cell(up: &SeriesOutcome, down: &SeriesOutcome) -> InterfacesCell {
+    match (up, down) {
+        (SeriesOutcome::Failed(word), _) | (_, SeriesOutcome::Failed(word)) => InterfacesCell::Failed(word),
+        (SeriesOutcome::Points(ups), SeriesOutcome::Points(downs)) => ups
+            .iter()
+            .filter_map(|point| value_at(downs, point.ts).map(|value| (point, value)))
+            .max_by_key(|(point, _)| point.ts)
+            .and_then(|(point, value)| interface_count(point.value).zip(interface_count(value)))
+            .map_or(InterfacesCell::Missing, |(up_count, down_count)| InterfacesCell::Counts {
+                up: up_count,
+                down: down_count,
+            }),
+    }
+}
+
+
+/// The rate over the last complete bucket: the newest bucket is still filling, and a counter that went down was reset.
+pub fn traffic_cell(outcome: &SeriesOutcome, to: u64) -> TrafficCell {
+    let filling = to - to % NETWORK_TRAFFIC_STEP;
+    let last = filling.saturating_sub(NETWORK_TRAFFIC_STEP);
+    let previous = last.saturating_sub(NETWORK_TRAFFIC_STEP);
+    match outcome {
+        SeriesOutcome::Failed(word) => TrafficCell::Failed(word),
+        SeriesOutcome::Points(points) => match value_at(points, last).zip(value_at(points, previous)) {
+            Some((after, before)) if after < before => TrafficCell::Reset,
+            Some((after, before)) => TrafficCell::PerSecond(((after - before) / NETWORK_TRAFFIC_STEP as f64) as u64),
+            None => TrafficCell::Missing,
+        },
+    }
+}
+
+
+/// The four reads of an agent host, one after the other; an id outside the agent form makes no read.
+pub async fn read_network_host(run: &HostsRun<'_>, stopped: &mut Option<&'static str>, id: &str) -> Result<NetworkHostRow, ApiFailure> {
+    match host_of_asset(id) {
+        None => Ok(NetworkHostRow {
+            id: id.to_owned(),
+            interfaces: InterfacesCell::Missing,
+            receive: TrafficCell::Missing,
+            transmit: TrafficCell::Missing,
+        }),
+        Some(host) => {
+            let up = read_series(run, stopped, &INTERFACES_UP_READ, host).await?;
+            let down = read_series(run, stopped, &INTERFACES_DOWN_READ, host).await?;
+            let receive = read_series(run, stopped, &RECEIVE_READ, host).await?;
+            let transmit = read_series(run, stopped, &TRANSMIT_READ, host).await?;
+            Ok(NetworkHostRow {
+                id: id.to_owned(),
+                interfaces: interfaces_cell(&up, &down),
+                receive: traffic_cell(&receive, run.to),
+                transmit: traffic_cell(&transmit, run.to),
+            })
+        }
+    }
+}
+
+
+/// The asset pages, then at most `NETWORK_MAX_DEVICES` devices and `NETWORK_HOST_MAX` hosts one after the other, all under one deadline and one stop state.
 pub async fn read_network(run: &HostsRun<'_>) -> Result<NetworkView, ApiFailure> {
     let mut stopped: Option<&'static str> = None;
     let listing = list_network_devices(run, &mut stopped).await?;
@@ -1268,12 +1420,20 @@ pub async fn read_network(run: &HostsRun<'_>) -> Result<NetworkView, ApiFailure>
     for asset in listing.devices.iter().take(NETWORK_MAX_DEVICES) {
         rows.push(read_network_device(run, &mut stopped, &asset.id).await?);
     }
+    let devices_stopped = stopped;
+    let mut hosts = Vec::with_capacity(NETWORK_HOST_MAX);
+    for id in listing.hosts.iter().take(NETWORK_HOST_MAX) {
+        hosts.push(read_network_host(run, &mut stopped, id).await?);
+    }
     Ok(NetworkView {
         rows,
         over_cap: listing.devices.len() > NETWORK_MAX_DEVICES,
         unsearched: listing.unsearched,
         list_failed: listing.failed,
-        stopped,
+        stopped: devices_stopped,
+        hosts,
+        hosts_found: listing.hosts.len(),
+        hosts_stopped: stopped,
     })
 }
 
