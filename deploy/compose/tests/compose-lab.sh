@@ -753,6 +753,7 @@ expect "intelread sees no event of another tenant, writes nothing, cannot lift r
 expect "intelload signs in and can neither read, write nor drop events, nor make another table" \
     test "$(intel_clickhouse_values intelload_login intelload_events_select_code intelload_events_insert_code intelload_events_drop_code intelload_other_table_code)" = "intelload 497 497 497 497"
 expect "ostyr_dict is refused from another container whatever way it is named (516)" test "$(intel_clickhouse_values dict_outside_code dict_outside_header_code dict_outside_parameter_code)" = "516 516 516"
+expect "ostyr_dict is refused from another container that claims the loopback address, with and without a password (516)" test "$(intel_clickhouse_values dict_forwarded_code dict_forwarded_password_code)" = "516 516"
 expect "inside the ClickHouse container ostyr_dict signs in, reads no event and cannot lift readonly" test "$(intel_clickhouse_values dict_inside dict_inside_events_code dict_inside_lift_readonly_code)" = "ostyr_dict 497 164"
 remote "sudo ss -ltnp"
 zitadel_proofs="$(remote "cd compose && sudo bash tests/zitadel-proof.sh $vm_address")"

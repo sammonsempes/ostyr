@@ -2805,10 +2805,19 @@ clickhouse_client_verifies_the_chain() {
         </client>' ]]
 }
 
-clickhouse_reaches_only_itself() {
+clickhouse_allow_list_is_loopback() {
     [[ "$(grep -c 'remote_url_allow_hosts>' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section remote_url_allow_hosts)" == '    <remote_url_allow_hosts>
         <host>127.0.0.1:9440</host>
     </remote_url_allow_hosts>' ]]
+}
+
+clickhouse_config_is_golden() {
+    cmp -s "$CH_CONFIG_FILE" "$TESTS_DIR/expected/clickhouse-config.xml"
+}
+
+rendered_profiles_are_pinned() {
+    [[ "$(sed -n '/^    <users>$/,/^    <\/users>$/{s/^        <\([a-z_]*\)>$/\1/p;s/^ *<profile>\(.*\)<\/profile>$/\1/p}' <<<"$rendered_users" | tr '\n' ' ')" \
+        == 'schema readwrite ingest readwrite reader reader metrics readwrite events reader synthetic readwrite statuspage reader slametrics reader metricsread reader intelload readwrite intelread reader ostyr_dict dictionary ' ]]
 }
 
 render_clickhouse_users() {
@@ -4194,8 +4203,10 @@ expect "both ClickHouse services use one pinned image" clickhouse_one_image
 expect "ClickHouse serves HTTPS 8443 and one loopback TLS port only, with its own certificate and users file" clickhouse_serves_https_only
 expect "ClickHouse listens for the dictionary on 127.0.0.1 port 9440 with TLS and nowhere else" clickhouse_dictionary_listener_is_loopback
 expect "the ClickHouse client checks the certificate chain against the compose CA only" clickhouse_client_verifies_the_chain
-expect "ClickHouse may open a connection to its own loopback TLS port only" clickhouse_reaches_only_itself
+expect "the ClickHouse remote_url_allow_hosts list names its own loopback TLS port only" clickhouse_allow_list_is_loopback
+expect "the ClickHouse settings file is byte for byte tests/expected/clickhouse-config.xml" clickhouse_config_is_golden
 render_clickhouse_users
+expect "every rendered ClickHouse user has its pinned profile" rendered_profiles_are_pinned
 expect "the rendered users file holds the twelve named users and three profiles only" rendered_users_are_the_twelve
 expect "the rendered intelload user is exactly the feed loader: its indicator tables and dictionary, nothing on events" rendered_intelload_is_exact
 expect "the rendered intelread user is exactly the match reader: events of the module tenant, the indicators, the dictionary" rendered_intelread_is_exact

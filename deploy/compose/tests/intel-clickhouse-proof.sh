@@ -40,6 +40,8 @@ printf 'intelload_other_table_code %s\n' "$(ch intelload 'CREATE TABLE other (a 
 printf 'dict_outside_code %s\n' "$(outside -u ostyr_dict: https://clickhouse:8443/ | code_of)"
 printf 'dict_outside_header_code %s\n' "$(outside -H 'X-ClickHouse-User: ostyr_dict' https://clickhouse:8443/ | code_of)"
 printf 'dict_outside_parameter_code %s\n' "$(outside 'https://clickhouse:8443/?user=ostyr_dict' | code_of)"
+printf 'dict_forwarded_code %s\n' "$(outside -H 'X-Forwarded-For: 127.0.0.1' -H 'X-ClickHouse-User: ostyr_dict' https://clickhouse:8443/ | code_of)"
+printf 'dict_forwarded_password_code %s\n' "$(outside -H 'X-Forwarded-For: 127.0.0.1' -u ostyr_dict:forged https://clickhouse:8443/ | code_of)"
 printf 'dict_inside %s\n' "$(inside 'SELECT currentUser()')"
 printf 'dict_inside_events_code %s\n' "$(inside 'SELECT tenant FROM ostyr.events' | code_of)"
 printf 'dict_inside_lift_readonly_code %s\n' "$(inside 'SELECT 1 SETTINGS readonly = 0' | code_of)"
