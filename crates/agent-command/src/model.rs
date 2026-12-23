@@ -51,6 +51,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "scan",
     "open_desktop",
     "av_scan",
+    "deploy_package",
 ];
 
 
@@ -70,11 +71,12 @@ pub const SENSITIVE_ACTION_NAMES: &[&str] = &[
     "scan",
     "open_desktop",
     "av_scan",
+    "deploy_package",
 ];
 
 
 /// Kinds that only a key scoped to exactly that one kind may sign.
-pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell", "open_desktop", "update", "change_policy"];
+pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell", "open_desktop", "update", "change_policy", "deploy_package"];
 
 
 /// Largest agent package an `Update` may name: 128 MiB.
@@ -255,6 +257,20 @@ pub enum Action {
     AvScan {
         path: String,
     },
+    DeployPackage {
+        manager: PackageManager,
+        package: String,
+        version: String,
+        service: Option<String>,
+        settle_seconds: u32,
+    },
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackageManager {
+    Apt,
+    Winget,
 }
 
 

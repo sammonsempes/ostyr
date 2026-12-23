@@ -2,8 +2,11 @@ use crate::harness::init_logging;
 use crate::spool_refused::captured_log;
 use crate::types::TestResult;
 use agent_channel::model::CommandKind;
-use agent_channel::outcome::{kind_of, kind_word, outcome_line, timestamp_text, valid_reason, EPOCH_TEXT, MAX_OUTCOME_LINE_BYTES};
-use agent_command::model::{Action, KeyClass, PackageSelection, RebootPolicy};
+use agent_channel::outcome::{
+    kind_of, kind_word, outcome_line, timestamp_text, valid_reason, EPOCH_TEXT, INVALID_REASON, MAX_OUTCOME_LINE_BYTES, OK_REASON,
+};
+use agent_command::deploy::{DEPLOY_FAILURE_WORDS, DEPLOY_SUCCESS_WORDS};
+use agent_command::model::{Action, KeyClass, PackageManager, PackageSelection, RebootPolicy};
 use agent_command::verify::action_name;
 use serde_json::Value;
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
@@ -55,7 +58,7 @@ const HOSTILE_REASONS: [&str; 9] = [
 ];
 
 
-const ALL_KINDS: [CommandKind; 17] = [
+const ALL_KINDS: [CommandKind; 18] = [
     CommandKind::Ping,
     CommandKind::CollectStatus,
     CommandKind::Isolate,
@@ -73,6 +76,7 @@ const ALL_KINDS: [CommandKind; 17] = [
     CommandKind::Scan,
     CommandKind::OpenDesktop,
     CommandKind::AvScan,
+    CommandKind::DeployPackage,
 ];
 
 
@@ -153,6 +157,13 @@ fn actions() -> Vec<Action> {
             max_seconds: 1,
         },
         Action::AvScan { path: String::new() },
+        Action::DeployPackage {
+            manager: PackageManager::Apt,
+            package: String::new(),
+            version: String::new(),
+            service: None,
+            settle_seconds: 0,
+        },
     ]
 }
 
@@ -292,4 +303,37 @@ fn no_marker_reaches_an_accepted_line() -> TestResult {
     );
     assert!(!line.contains("SECRETPATH"));
     Ok(())
+}
+
+
+const DEPLOY_KIND_BYTES: usize = 14;
+
+
+#[test]
+fn every_deploy_word_is_written_unchanged_under_the_deploy_kind() -> TestResult {
+    init_logging()?;
+    assert_eq!(kind_word(CommandKind::DeployPackage), "deploy_package");
+    assert_eq!(kind_word(CommandKind::DeployPackage).len(), DEPLOY_KIND_BYTES);
+    assert_eq!(DEPLOY_SUCCESS_WORDS, [OK_REASON]);
+    assert!(DEPLOY_FAILURE_WORDS.contains(&INVALID_REASON));
+    let write = |result| -> Result<Value, Box<dyn std::error::Error>> {
+        parsed(&outcome_line(
+            CommandKind::DeployPackage,
+            KeyClass::Sensitive,
+            SEQUENCE,
+            ISSUED_AT,
+            result,
+            moment()?,
+        ))
+    };
+    let success = write(Ok(()))?;
+    assert_eq!(text_at(&success, "/agent/command/kind")?, "deploy_package");
+    assert!(DEPLOY_SUCCESS_WORDS.contains(&text_at(&success, "/agent/command/reason")?));
+    DEPLOY_FAILURE_WORDS.iter().try_for_each(|word| -> TestResult {
+        assert!(valid_reason(word), "{word}");
+        let line = write(Err(word))?;
+        assert_eq!(text_at(&line, "/agent/command/reason")?, *word);
+        assert_eq!(text_at(&line, "/event/outcome")?, "failure");
+        Ok(())
+    })
 }

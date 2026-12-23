@@ -1,12 +1,17 @@
+use crate::deploy::{
+    APT_PACKAGE_PUNCTUATION, APT_VERSION_PUNCTUATION, FLOATING_VERSIONS, MAX_APT_PACKAGE_BYTES, MAX_DEPLOY_VERSION_BYTES, MAX_SERVICE_BYTES,
+    MAX_SETTLE_SECONDS, MAX_WINGET_ID_BYTES, MAX_WINGET_ID_PARTS, MIN_APT_PACKAGE_BYTES, MIN_WINGET_ID_PARTS, SERVICE_PUNCTUATION,
+    WINGET_ID_PUNCTUATION, WINGET_VERSION_PUNCTUATION,
+};
 use crate::error::ActionError;
 use crate::lookalike::{has_mark_after_space, is_dot_like_component, is_separator_lookalike};
 use crate::model::{
-    Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, DESKTOP_SESSION_ID_HEX, FORBIDDEN_POLICY_BYTES, FORBIDDEN_POLICY_SEQUENCES,
-    MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES, MAX_PACKAGE_BYTES, MAX_PACKAGE_NAME_LENGTH, MAX_POLICY_BYTES, MAX_POLICY_VERSION,
-    MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS,
-    MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MAX_VERSION_DIGITS, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION,
-    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION, VERSION_PARTS, WINDOWS_COMPONENT_PUNCTUATION, WINDOWS_DEVICE_NAMES,
-    WINDOWS_DRIVE_PREFIX_BYTES,
+    Action, PackageManager, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, DESKTOP_SESSION_ID_HEX, FORBIDDEN_POLICY_BYTES,
+    FORBIDDEN_POLICY_SEQUENCES, MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES, MAX_PACKAGE_BYTES, MAX_PACKAGE_NAME_LENGTH,
+    MAX_POLICY_BYTES, MAX_POLICY_VERSION, MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS,
+    MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MAX_VERSION_DIGITS, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION,
+    REFERENCE_PUNCTUATION, SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION, VERSION_PARTS, WINDOWS_COMPONENT_PUNCTUATION,
+    WINDOWS_DEVICE_NAMES, WINDOWS_DRIVE_PREFIX_BYTES,
 };
 use unicode_normalization::char::canonical_combining_class;
 use visible_text::{is_invisible, is_mark, is_wide_space};
@@ -70,6 +75,13 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
         Action::AvScan { path } if !valid_agent_path(path) && !valid_windows_scan_path(path) => Err(ActionError::AvScanPath),
         Action::Update { version, sha256, size, .. } => validate_update(version, sha256, *size),
         Action::ChangePolicy { version, policy } => validate_change_policy(*version, policy),
+        Action::DeployPackage {
+            manager,
+            package,
+            version,
+            service,
+            settle_seconds,
+        } => validate_deploy_package(*manager, package, version, service.as_deref(), *settle_seconds),
         Action::Ping
         | Action::CollectStatus
         | Action::Isolate
@@ -340,4 +352,79 @@ pub fn validate_open_shell(
     } else {
         validate_approvers(requester, approvers)
     }
+}
+
+
+/// Package, version, service, then settle time; `manager` picks the first two grammars. A refusal names the field only.
+pub fn validate_deploy_package(
+    manager: PackageManager,
+    package: &str,
+    version: &str,
+    service: Option<&str>,
+    settle_seconds: u32,
+) -> Result<(), ActionError> {
+    let (package_valid, version_valid) = match manager {
+        PackageManager::Apt => (valid_apt_package(package), valid_apt_version(version)),
+        PackageManager::Winget => (valid_winget_id(package), valid_winget_version(version)),
+    };
+    if !package_valid {
+        Err(ActionError::DeployPackageName)
+    } else if !version_valid {
+        Err(ActionError::DeployVersion)
+    } else if !service.is_none_or(valid_service_name) {
+        Err(ActionError::DeployService)
+    } else if settle_seconds > MAX_SETTLE_SECONDS {
+        Err(ActionError::DeploySettleSeconds)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// `[a-z0-9][a-z0-9+.-]{1,63}`, never ending with `-`: apt-get reads `name-` as a removal.
+pub fn valid_apt_package(text: &str) -> bool {
+    (MIN_APT_PACKAGE_BYTES..=MAX_APT_PACKAGE_BYTES).contains(&text.len())
+        && starts_alphanumeric(text)
+        && !text.ends_with('-')
+        && text
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || APT_PACKAGE_PUNCTUATION.contains(character))
+}
+
+
+/// `[0-9][A-Za-z0-9.+~:-]{0,63}`, never ending with `-` or `+`: apt-get reads a trailing sign as an action.
+pub fn valid_apt_version(text: &str) -> bool {
+    ascii_grammar(text, MAX_DEPLOY_VERSION_BYTES, APT_VERSION_PUNCTUATION)
+        && text.starts_with(|first: char| first.is_ascii_digit())
+        && !text.ends_with(['-', '+'])
+}
+
+
+/// Two to four dot-separated parts of `[A-Za-z0-9][A-Za-z0-9_-]*`, at most `MAX_WINGET_ID_BYTES` in all.
+pub fn valid_winget_id(text: &str) -> bool {
+    text.len() <= MAX_WINGET_ID_BYTES
+        && (MIN_WINGET_ID_PARTS..=MAX_WINGET_ID_PARTS).contains(&text.split('.').count())
+        && text.split('.').all(valid_winget_id_part)
+}
+
+
+fn valid_winget_id_part(part: &str) -> bool {
+    starts_alphanumeric(part)
+        && part
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || WINGET_ID_PUNCTUATION.contains(character))
+}
+
+
+/// `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}`, none of `FLOATING_VERSIONS`.
+pub fn valid_winget_version(text: &str) -> bool {
+    ascii_grammar(text, MAX_DEPLOY_VERSION_BYTES, WINGET_VERSION_PUNCTUATION)
+        && starts_alphanumeric(text)
+        && !FLOATING_VERSIONS.iter().any(|word| text.eq_ignore_ascii_case(word))
+}
+
+
+/// A systemd unit or a Windows service name: `[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}`.
+pub fn valid_service_name(text: &str) -> bool {
+    ascii_grammar(text, MAX_SERVICE_BYTES, SERVICE_PUNCTUATION) && starts_alphanumeric(text)
 }

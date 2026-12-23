@@ -9,8 +9,8 @@ use agent_command::codec::signing_message;
 use agent_command::error::{ActionError, CliError, CommandError, KeyFileError, SignError};
 use agent_command::keys::trusted_key_with;
 use agent_command::model::{
-    Action, Envelope, KeyClass, PackageSelection, RawKey, RebootPolicy, Verifier, ACTION_NAMES, EXCLUSIVE_ACTIONS, MAX_SHELL_APPROVERS,
-    MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_SUBJECT_BYTES, SENSITIVE_ACTION_NAMES,
+    Action, Envelope, KeyClass, PackageManager, PackageSelection, RawKey, RebootPolicy, Verifier, ACTION_NAMES, EXCLUSIVE_ACTIONS,
+    MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_SUBJECT_BYTES, SENSITIVE_ACTION_NAMES,
 };
 use agent_command::sign::{memory_signer, os_random, sign_command};
 use agent_command::verify::{action_is_sensitive, action_name, verify_command};
@@ -284,7 +284,10 @@ fn open_shell_is_sensitive_exclusive_and_named() -> TestResult {
     assert!(action_is_sensitive(&action));
     assert_eq!(action_name(&action), "open_shell");
     assert!(ACTION_NAMES.contains(&"open_shell") && SENSITIVE_ACTION_NAMES.contains(&"open_shell"));
-    assert_eq!(EXCLUSIVE_ACTIONS, ["open_shell", "open_desktop", "update", "change_policy"]);
+    assert_eq!(
+        EXCLUSIVE_ACTIONS,
+        ["open_shell", "open_desktop", "update", "change_policy", "deploy_package"]
+    );
     Ok(())
 }
 
@@ -365,6 +368,13 @@ fn every_action_name_maps_to_exactly_one_variant() -> TestResult {
             max_seconds: 1,
         },
         Action::AvScan { path: "/tmp".to_owned() },
+        Action::DeployPackage {
+            manager: PackageManager::Apt,
+            package: "nginx".to_owned(),
+            version: "1.0".to_owned(),
+            service: None,
+            settle_seconds: 0,
+        },
     ];
     assert_eq!(actions.len(), ACTION_NAMES.len());
     ACTION_NAMES.iter().for_each(|name| {

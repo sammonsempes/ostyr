@@ -1,6 +1,7 @@
 mod av_scan;
 mod cli;
 mod common;
+mod deploy;
 mod desktop;
 mod desktop_claim;
 mod keys;

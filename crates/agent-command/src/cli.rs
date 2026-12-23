@@ -1,5 +1,5 @@
 use crate::error::CliError;
-use crate::model::{Action, Command, KeyClass, PackageSelection, RebootPolicy, Verifier, RELEASE_SIGNATURE_BYTES};
+use crate::model::{Action, Command, KeyClass, PackageManager, PackageSelection, RebootPolicy, Verifier, RELEASE_SIGNATURE_BYTES};
 use crate::sign::{memory_signer, new_nonce, sign_command};
 use crate::types::FillFn;
 use crate::verify::{action_name, verify_command};
@@ -68,6 +68,7 @@ pub fn parse_action(name: &str, parameter: Option<&str>) -> Result<Action, CliEr
         "scan" => Ok(Action::Scan { path: text }),
         "open_desktop" => parse_open_desktop(&text),
         "av_scan" => Ok(Action::AvScan { path: text }),
+        "deploy_package" => parse_deploy_package(&text),
         other => Err(CliError::UnknownAction(other.to_owned())),
     }
 }
@@ -222,6 +223,32 @@ pub fn parse_open_desktop(text: &str) -> Result<Action, CliError> {
             max_seconds: u32::try_from(parse_digits(max_seconds)?).map_err(|_| CliError::Number)?,
         }),
         _ => Err(CliError::Parameter("open_desktop takes <session>,<requester>,<max-seconds>")),
+    }
+}
+
+
+/// `<apt|winget>,<package>,<version>,<service or ->,<settle-seconds>`; `-` means no service.
+pub fn parse_deploy_package(text: &str) -> Result<Action, CliError> {
+    match text.split(',').collect::<Vec<&str>>().as_slice() {
+        [manager, package, version, service, settle_seconds] => Ok(Action::DeployPackage {
+            manager: parse_package_manager(manager)?,
+            package: (*package).to_owned(),
+            version: (*version).to_owned(),
+            service: (*service != "-").then(|| (*service).to_owned()),
+            settle_seconds: u32::try_from(parse_digits(settle_seconds)?).map_err(|_| CliError::Number)?,
+        }),
+        _ => Err(CliError::Parameter(
+            "deploy_package takes <apt|winget>,<package>,<version>,<service or ->,<settle-seconds>",
+        )),
+    }
+}
+
+
+pub fn parse_package_manager(text: &str) -> Result<PackageManager, CliError> {
+    match text {
+        "apt" => Ok(PackageManager::Apt),
+        "winget" => Ok(PackageManager::Winget),
+        _ => Err(CliError::Parameter("package manager must be apt or winget")),
     }
 }
 
