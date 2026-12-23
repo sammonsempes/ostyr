@@ -41,5 +41,9 @@ pub mod software;
 pub mod terminal_bridge;
 #[cfg(unix)]
 pub mod terminal_caps;
+#[cfg(unix)]
+pub mod terminal_socket;
+#[cfg(unix)]
+pub mod terminal_wire;
 pub mod traces;
 pub mod types;
