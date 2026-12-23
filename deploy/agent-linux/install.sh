@@ -331,6 +331,7 @@ RefuseManualStop=yes
 User=root
 Delegate=yes
 KillMode=control-group
+LimitNOFILE=8192
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always

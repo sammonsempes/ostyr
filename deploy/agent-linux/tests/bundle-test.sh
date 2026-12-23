@@ -375,6 +375,7 @@ RefuseManualStop=yes
 User=root
 Delegate=yes
 KillMode=control-group
+LimitNOFILE=8192
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
@@ -1136,6 +1137,8 @@ expect "the unit holds the prescribed settings and none of the refused ones" uni
 expect "the unit without RestartPreventExitStatus=78 is caught" unit_without_line_fails RestartPreventExitStatus=78
 expect "the unit without SuccessExitStatus=78 is caught" unit_without_line_fails SuccessExitStatus=78
 expect "the unit without RefuseManualStop=yes is caught" unit_without_line_fails RefuseManualStop=yes
+expect "the unit without LimitNOFILE=8192 is caught" unit_without_line_fails LimitNOFILE=8192
+expect "LimitNOFILE=infinity is caught" unit_mutant_fails 's/^LimitNOFILE=8192$/LimitNOFILE=infinity/'
 expect "RefuseManualStop=yes moved under [Service] is caught" unit_mutant_fails '/^RefuseManualStop=yes$/d; /^\[Service\]$/a RefuseManualStop=yes'
 expect "StartLimitIntervalSec=0 moved under [Service] is caught" unit_mutant_fails '/^StartLimitIntervalSec=0$/d; /^\[Service\]$/a StartLimitIntervalSec=0'
 expect "Restart=always moved under [Unit] is caught" unit_mutant_fails '/^Restart=always$/d; /^\[Unit\]$/a Restart=always'
