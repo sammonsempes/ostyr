@@ -268,13 +268,15 @@ fn only_hex_items_reach_the_statement() -> TestResult {
 
 #[test]
 fn the_statement_filters_by_hex_and_orders_the_prefix() -> TestResult {
-    let scheduled = statements(&settings())?;
+    let scheduled = statements(&settings(), 0)?;
     let restricted = statements_for(&settings(), &strings(&["312e322e332e34"]))?;
     assert!(restricted
         .matches
         .contains("WHERE dictHas('ostyr.ioc_trie', `key`) AND has(arrayMap(x -> unhex(x), {values_hex:Array(String)}), dictGet('ostyr.ioc_trie', 'indicator', `key`))"));
-    assert!(restricted.matches.contains(&format!("ORDER BY {ORDER_FOR_VALUES} LIMIT")));
-    assert!(scheduled.matches.contains(&format!("ORDER BY {ORDER_SCHEDULED} LIMIT")));
+    assert!(restricted
+        .matches
+        .contains(&format!("ORDER BY {ORDER_FOR_VALUES} LIMIT {{limit:UInt64}} SETTINGS")));
+    assert!(scheduled.matches.contains(&format!("ORDER BY {ORDER_SCHEDULED} LIMIT 20 BY")));
     assert_eq!(
         ORDER_FOR_VALUES,
         "`foreign` DESC, `indicator`, `first_time`, `matched_ip`, `direction`, `host`"
@@ -343,5 +345,26 @@ fn settings_out_of_range_are_refused_before_the_values() -> TestResult {
         Err(RetroError::Refused(InsertClass::Rejected))
     });
     assert!(matches!(result, Err(RetroError::Settings(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_hunt_ignores_no_network_and_sends_four_requests() -> TestResult {
+    let values = strings(&["31302e302e302e35"]);
+    let (result, seen) = run_for(&values, START, END);
+    let run = result?;
+    assert_eq!(seen.len(), FIFTH_REQUEST);
+    assert_eq!(
+        (run.summary.ignored, run.summary.indicators_matched, run.summary.cut.len()),
+        (Some(0), None, 0)
+    );
+    let found = statements_for(&settings(), &values)?;
+    assert_eq!(found.ignored, None);
+    let expected = include_str!("../fixtures/retro_hunt_match.sql").trim_end();
+    assert_eq!(found.matches, expected);
+    assert!(seen
+        .iter()
+        .all(|request| request.params.iter().all(|(name, _)| *name != "ignored") && !request.statement.contains("isIPAddressInRange")));
     Ok(())
 }

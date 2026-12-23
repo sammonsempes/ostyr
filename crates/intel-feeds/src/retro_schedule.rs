@@ -7,7 +7,7 @@ use crate::types::{AlertInsertFn, ClockFn, RunRetroFn, SaveEndFn, SnapshotFn, St
 use std::time::Duration;
 use thiserror::Error;
 use time::OffsetDateTime;
-use tracing::{info, warn};
+use tracing::{info, info_span, warn};
 
 
 pub const WAIT_SLICE_SECONDS: u64 = 5;
@@ -79,7 +79,7 @@ pub fn round(
         previous_end: state.previous_end,
     };
     let done = window_of(section, now).ok_or(RoundFailure::Window).and_then(|(start, end)| {
-        let found = run(&settings, start, end, started.previous_end).map_err(RoundFailure::Run)?;
+        let found = run(&settings, &section.ignore_networks, start, end, started.previous_end).map_err(RoundFailure::Run)?;
         let report = store_run(&settings, &found, now, insert).map_err(RoundFailure::Store)?;
         Ok((end, found.summary, report))
     });
@@ -87,7 +87,11 @@ pub fn round(
         Ok((end, summary, report)) => {
             summary.gap.iter().for_each(|gap| warn!(from = %gap.from, to = %gap.to, "retro gap"));
             let (groups, inserted, known) = (summary.groups, report.inserted, report.known);
-            info!(groups, inserted, known, "retro round done");
+            let (cut_indicators, indicators_matched) = (summary.cut.len(), summary.indicators_matched);
+            let (ignored, ignored_unknown) = (summary.ignored, summary.ignored.is_none());
+            let ignored_networks = section.ignore_networks.len();
+            let figures = info_span!("retro_round", groups, inserted, known, cut_indicators, indicators_matched);
+            figures.in_scope(|| info!(ignored, ignored_unknown, ignored_networks, "retro round done"));
             (
                 ScheduleState {
                     previous_end: Some(end),

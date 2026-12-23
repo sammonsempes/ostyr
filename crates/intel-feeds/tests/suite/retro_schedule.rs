@@ -85,6 +85,7 @@ fn section() -> RetroSection {
         window_seconds: WINDOW,
         margin_seconds: MARGIN,
         pg_settings: "pg.yaml".into(),
+        ignore_networks: Vec::new(),
     }
 }
 
@@ -101,6 +102,10 @@ fn run_of(start: OffsetDateTime, end: OffsetDateTime, gap: Option<Gap>) -> Retro
             truncated: false,
             not_an_ip: 0,
             gap,
+            cut: Vec::new(),
+            indicators_matched: Some(0),
+            indicators_shown: 0,
+            ignored: Some(0),
         },
     }
 }
@@ -144,7 +149,7 @@ fn a_round_is_due_when_the_interval_since_the_last_start_has_passed() -> TestRes
 #[test]
 fn a_good_round_moves_the_cursor_and_a_failed_one_does_not() -> TestResult {
     let calls = RefCell::new(Vec::new());
-    let ok = |_settings: &_, start, end, previous: Option<OffsetDateTime>| {
+    let ok = |_settings: &_, _: &_, start, end, previous: Option<OffsetDateTime>| {
         calls.borrow_mut().push((start, end, previous));
         Ok(run_of(start, end, None))
     };
@@ -154,7 +159,7 @@ fn a_good_round_moves_the_cursor_and_a_failed_one_does_not() -> TestResult {
     assert!(matches!(outcome, RoundOutcome::Done { report, .. } if report.inserted == 0));
     let (_second, _) = round(&section(), first.clone(), after(INTERVAL as i64), &ok, &|_, _| Ok(0));
     assert_eq!(calls.borrow().get(1).map(|call| call.2), Some(Some(T0)));
-    let failing = |_: &_, _, _, _| Err(RetroError::Timeout);
+    let failing = |_: &_, _: &_, _, _, _| Err(RetroError::Timeout);
     let (kept, failed) = round(&section(), first.clone(), after(INTERVAL as i64), &failing, &|_, _| Ok(0));
     assert_eq!(kept.previous_end, Some(T0));
     assert_eq!(kept.last_started, Some(after(INTERVAL as i64)));
@@ -178,7 +183,7 @@ fn a_gap_is_logged_and_the_summary_keeps_it() -> TestResult {
         from: after(-HOUR),
         to: after(-(WINDOW as i64)),
     };
-    let found = |_: &_, start, end, _| Ok(run_of(start, end, Some(gap)));
+    let found = |_: &_, _: &_, start, end, _| Ok(run_of(start, end, Some(gap)));
     let (_, outcome) = round(&section(), ScheduleState::default(), T0, &found, &|_, _| Ok(0));
     assert!(matches!(outcome, RoundOutcome::Done { summary, .. } if summary.gap == Some(gap)));
     Ok(())
@@ -233,7 +238,7 @@ fn passes_wait_when_idle_or_not_due_and_run_when_due() -> TestResult {
     let clock = || now.get();
     let wait = |span: Duration| waited.borrow_mut().push(span);
     let stop = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         runs.set(runs.get() + 1);
         Ok(run_of(start, end, None))
     };
@@ -277,7 +282,7 @@ fn the_schedule_stops_on_the_stop_test_or_after_its_pass_cap_and_picks_up_a_relo
     let clock = || now.get();
     let wait = |span: Duration| now.set(now.get() + time::Duration::try_from(span).unwrap_or(time::Duration::ZERO));
     let never = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         runs.set(runs.get() + 1);
         if runs.get() == PAIR_RUNS {
             let mut faster = section();
@@ -323,7 +328,7 @@ fn a_good_round_saves_its_end_a_failed_round_saves_nothing_and_a_failed_save_doe
     let clock = || T0;
     let wait = |_: Duration| ();
     let never = || false;
-    let run = |_: &_, start, end, _| {
+    let run = |_: &_, _: &_, start, end, _| {
         if failing.get() {
             Err(RetroError::Timeout)
         } else {
@@ -371,7 +376,7 @@ fn the_first_round_after_a_restart_gets_the_saved_end_as_its_previous_end() -> T
         passes.set(passes.get() + 1);
         passes.get() > 1
     };
-    let run = |_: &_, start, end, previous| {
+    let run = |_: &_, _: &_, start, end, previous| {
         seen.borrow_mut().push(previous);
         Ok(run_of(start, end, None))
     };
@@ -408,7 +413,7 @@ fn a_reload_that_changes_the_tenant_drops_the_previous_end_and_saves_under_the_n
     let clock = || now.get();
     let wait = |_: Duration| ();
     let never = || false;
-    let run = |_: &_, start, end, previous| {
+    let run = |_: &_, _: &_, start, end, previous| {
         seen.borrow_mut().push(previous);
         Ok(run_of(start, end, None))
     };
