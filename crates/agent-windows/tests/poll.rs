@@ -1003,6 +1003,40 @@ fn a_failed_query_is_counted_and_keeps_the_cursor() -> TestResult {
 
 
 #[test]
+fn a_failed_query_with_a_cursor_ahead_writes_no_gap_line_on_any_poll() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    set_cursor(&lab, &SECURITY, FAR)?;
+    (0..THREE).try_for_each(|_| -> TestResult {
+        let failing = script(FIFTH, vec![broken(RunEnd::Failed(Some(FAILED_EXIT)))]);
+        let counts = totals(run_poll(&lab, &SECURITY, &mut state, failing).0)?;
+        assert_eq!((counts.cursor_ahead, counts.query_failed), (1, 1));
+        Ok(())
+    })?;
+    assert!(spool_lines(&lab)?.is_empty());
+    assert_eq!(cursor_text(&lab, &SECURITY), expected_cursor(FAR));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_query_with_gapped_ids_spools_nothing_on_any_poll() -> TestResult {
+    let lab = lab()?;
+    let mut state = ChannelState::default();
+    let gapped = format!("{}{}", security(FIRST), security(FOURTH));
+    (0..THREE).try_for_each(|_| -> TestResult {
+        let failing = reply(&gapped, RunEnd::Failed(Some(FAILED_EXIT)));
+        let counts = totals(run_poll(&lab, &SECURITY, &mut state, script(FIFTH, vec![failing.clone(), failing])).0)?;
+        assert_eq!((counts.query_failed, counts.forged), (1, 0));
+        Ok(())
+    })?;
+    assert!(spool_lines(&lab)?.is_empty());
+    assert_eq!(cursor_text(&lab, &SECURITY), None);
+    Ok(())
+}
+
+
+#[test]
 fn a_bad_newest_answer_is_a_failed_query_and_an_empty_channel_skips_the_main_query() -> TestResult {
     let lab = lab()?;
     let half = security(FIRST);
