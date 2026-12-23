@@ -2,11 +2,12 @@ use crate::support::{captured_logs_at, scoped_logging};
 use crate::types::TestResult;
 use agent_linux::cursor::open_state_directory;
 use agent_linux::deploy_state::{
-    create_deploy_state, deploy_state_text, forget_deploy_state, not_placed, parse_deploy_state, read_deploy_state, DeployState, DEPLOY_STAGED_FILE,
-    DEPLOY_STATE_FILE, MAX_DEPLOY_STATE_BYTES,
+    create_deploy_state, deploy_state_text, forget_deploy_state, not_placed, open_staged, parse_deploy_state, read_deploy_state, DeployState,
+    DEPLOY_STAGED_FILE, DEPLOY_STATE_FILE, MAX_DEPLOY_STATE_BYTES,
 };
 use agent_linux::error::SourceError;
 use agent_linux::model::StateDir;
+use rustix::io::{fcntl_getfd, FdFlags};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -158,6 +159,18 @@ fn a_file_whose_name_was_not_flushed_is_unwritable_but_belongs_to_the_run() -> T
     let ended = captured_logs_at(tracing::Level::INFO, || forget_deploy_state(&directory))?;
     assert!(ended.contains("deploy state not deleted"));
     assert!(!dir.path().join(DEPLOY_STATE_FILE).exists());
+    Ok(())
+}
+
+
+#[test]
+fn the_staged_file_is_new_and_no_child_inherits_it() -> TestResult {
+    let dir = tempdir()?;
+    let directory = open_state_directory(dir.path())?;
+    let staged = open_staged(&directory)?;
+    assert!(fcntl_getfd(&staged)?.contains(FdFlags::CLOEXEC));
+    let refused = open_staged(&directory).map(|_file| ()).map_err(|error| error.kind());
+    assert_eq!(refused, Err(ErrorKind::AlreadyExists));
     Ok(())
 }
 

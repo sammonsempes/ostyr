@@ -121,18 +121,24 @@ fn unwritable(error: io::Error) -> &'static str {
 }
 
 
-/// A fresh private file: one left by an earlier run is removed first, never followed.
+/// Writes the text to a fresh staged file: one left by an earlier run is removed first.
 fn stage(directory: &StateDir, text: &str) -> io::Result<()> {
     remove_in(directory, DEPLOY_STAGED_FILE)?;
+    let mut file = open_staged(directory)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+
+/// A new private file, never one already there nor through a link, and never handed to a child process.
+pub fn open_staged(directory: &StateDir) -> io::Result<File> {
     let descriptor = openat(
         &directory.handle,
         DEPLOY_STAGED_FILE,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?;
-    let mut file = File::from(descriptor);
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+    Ok(File::from(descriptor))
 }
 
 
