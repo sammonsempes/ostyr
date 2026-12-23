@@ -9,7 +9,7 @@ use web_ui::model::{
 };
 use web_ui::pages::{
     alert_page, alerts_page, asset_page, assets_page, case_page, case_page_with, cases_page, clip, comment_notice, display_value, error_page,
-    format_time, login_page, optional, posture_time, risk_entity_page, risk_page, risk_row, MAX_COMMENT_LINES,
+    format_time, login_page, optional, posture_time, risk_entity_page, risk_page, risk_row, MAX_COMMENT_LINES, MAX_FIELD_CHARS,
 };
 use web_ui::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, checked_action, dhcp_action_key, language_tag, posture_severity_key,
@@ -51,6 +51,15 @@ const TRIAGE_VERSION: i64 = 2;
 const CLIP_LIMIT: usize = 5;
 
 
+const KEPT_EVENTS: usize = 7;
+
+
+const TWICE: u64 = 2;
+
+
+const EXTRA_CHARS: usize = 44;
+
+
 const ID_LENGTH: usize = 64;
 
 
@@ -89,6 +98,8 @@ fn sample(severity: Severity, host: Option<&str>) -> Alert {
         event_ids: vec!["e".to_owned()],
         summary: Map::new(),
         summary_truncated: false,
+        hit_count: None,
+        last_seen: None,
     }
 }
 
@@ -179,6 +190,61 @@ fn every_page_renders_in_both_languages_without_a_missing_text() -> TestResult {
     for severity in SEVERITIES {
         assert!(!severity_class(severity).is_empty());
         assert!(ENGLISH.iter().any(|(key, _)| *key == severity_key(severity)));
+    }
+    Ok(())
+}
+
+
+fn folded(hit_count: Option<u64>, last_seen: Option<&str>) -> Alert {
+    Alert {
+        hit_count,
+        last_seen: last_seen.map(str::to_owned),
+        ..sample(Severity::Low, None)
+    }
+}
+
+
+fn list_of(language: Language, alert: Alert) -> String {
+    let page = AlertPage {
+        items: vec![alert],
+        next_cursor: None,
+    };
+    alerts_page(language, "token", &page).into_string()
+}
+
+
+#[test]
+fn the_count_is_the_folded_hits_or_one_in_every_language() -> TestResult {
+    for (language, label) in [(Language::English, "Count"), (Language::French, "Nombre")] {
+        for (hits, shown) in [(None, "1"), (Some(1), "1"), (Some(TWICE), "2"), (Some(u64::MAX), "18446744073709551615")] {
+            let mut alert = folded(hits, None);
+            alert.event_ids = vec!["e".to_owned(); KEPT_EVENTS];
+            let list = list_of(language, alert.clone());
+            assert!(list.contains(&format!("<th>{label}</th></tr></thead>")), "{list}");
+            assert!(list.contains(&format!("<td>{shown}</td></tr>")), "{list}");
+            assert_eq!(list.matches("<th>").count(), list.matches("<td").count(), "{list}");
+            let page = alert_page(language, "token", &detail(alert, None)).into_string();
+            assert!(page.contains(&format!("<dt>{label}</dt><dd>{shown}</dd></dl>")), "{page}");
+        }
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_last_time_is_shown_only_when_present_cut_and_escaped() -> TestResult {
+    let long = "9".repeat(MAX_FIELD_CHARS + EXTRA_CHARS);
+    let cut = "9".repeat(MAX_FIELD_CHARS);
+    for (language, label, omitted) in [
+        (Language::English, "Last seen", text(Language::English, "omitted")),
+        (Language::French, "Dernière observation", text(Language::French, "omitted")),
+    ] {
+        let shown = |last_seen: Option<&str>| alert_page(language, "token", &detail(folded(Some(TWICE), last_seen), None)).into_string();
+        assert!(!shown(None).contains(label));
+        assert!(shown(Some("2026-12-23T11:18:22Z")).contains(&format!("<dt>{label}</dt><dd>2026-12-23T11:18:22Z</dd></dl>")));
+        assert!(shown(Some(&long)).contains(&format!("<dt>{label}</dt><dd>{cut}... [{EXTRA_CHARS} {omitted}]</dd></dl>")));
+        let marked = shown(Some("<b>now</b>"));
+        assert!(marked.contains(&format!("<dt>{label}</dt><dd>&lt;b&gt;now&lt;/b&gt;</dd></dl>")) && !marked.contains("<b>"));
     }
     Ok(())
 }

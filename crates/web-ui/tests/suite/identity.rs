@@ -59,6 +59,8 @@ fn alert_with(host: &str, user: &str, rule: &str, event: &str, name: &str, value
         event_ids: vec![event.to_owned()],
         summary,
         summary_truncated: false,
+        hit_count: None,
+        last_seen: None,
     }
 }
 
