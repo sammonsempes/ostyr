@@ -109,6 +109,7 @@ pub enum AdminKind {
     Kill(KillTarget),
     ChangePolicy,
     Update,
+    AvScan,
 }
 
 
@@ -161,6 +162,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Kill(_) => "kill",
         AdminKind::ChangePolicy => "change_policy",
         AdminKind::Update => "update",
+        AdminKind::AvScan => "av_scan",
     }
 }
 
@@ -174,6 +176,7 @@ pub fn command_kind(kind: AdminKind) -> CommandKind {
         AdminKind::Kill(_) => CommandKind::Kill,
         AdminKind::ChangePolicy => CommandKind::ChangePolicy,
         AdminKind::Update => CommandKind::Update,
+        AdminKind::AvScan => CommandKind::AvScan,
     }
 }
 
@@ -366,7 +369,7 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
         AdminKind::Isolate => isolate_order(&env.isolation).await,
         AdminKind::Kill(target) => kill_order(env, target).await,
         AdminKind::ChangePolicy => policy_settled(begin_policy(env, order).await),
-        AdminKind::Update => (Err(REASON_USAGE), None),
+        AdminKind::Update | AdminKind::AvScan => (Err(REASON_USAGE), None),
     }
 }
 
@@ -386,7 +389,7 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
     };
     let justification = match order.kind {
         AdminKind::Kill(target) => Some(target.process_id.to_string()),
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate | AdminKind::ChangePolicy | AdminKind::Update => status,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate | AdminKind::ChangePolicy | AdminKind::Update | AdminKind::AvScan => status,
     };
     let base = reload_entry(
         context,
@@ -469,7 +472,7 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     match order.kind {
         AdminKind::Isolate => settle_isolate(env, order).await,
         AdminKind::Update => settle_update(env, order).await,
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) | AdminKind::ChangePolicy => {
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) | AdminKind::ChangePolicy | AdminKind::AvScan => {
             finish_order(env, order, run_settled(env, order).await).await
         }
     }

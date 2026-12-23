@@ -569,6 +569,16 @@ fn run_isolation(
     config: SessionConfig,
     calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
 ) -> TestResult {
+    run_isolation_with(made, config, calls, empty_output)
+}
+
+
+fn run_isolation_with(
+    made: &Site,
+    config: SessionConfig,
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn, StageHook, MetricsSource),
+    runner: agent_windows::types::RunFn,
+) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
     let agent_path = made.state.join("agent.yaml");
@@ -580,7 +590,7 @@ fn run_isolation(
                 &made.state,
                 &made.spool,
                 MANY_ROUNDS,
-                (empty_output, parked, accept_any_entries),
+                (runner, parked, accept_any_entries),
                 (Box::pin(pending()), &NO_HOOKS, None, config, None),
                 calls,
             ),
@@ -1073,5 +1083,97 @@ fn the_production_service_config_wires_production_metrics() -> TestResult {
 #[test]
 fn no_metrics_gives_no_hooks() -> TestResult {
     assert!(no_metrics().is_none());
+    Ok(())
+}
+
+
+const SCAN_SECOND: u64 = 2;
+
+
+const SCAN_HELD: &str = r"C:\held-session-scan";
+
+
+fn scan_marker(suffix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("r02m5-session-{}{suffix}", std::process::id()))
+}
+
+
+fn held_scan_runner(request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    if request.args.last().is_some_and(|path| path == SCAN_HELD) {
+        let go = scan_marker(".go");
+        fs::File::create(scan_marker(".entered"))
+            .ok()
+            .and_then(|_entered| {
+                (0..KILL_LINE_POLLS).find(|_| {
+                    thread::sleep(KILL_LINE_POLL);
+                    go.exists()
+                })
+            })
+            .map_or(Ok(RunEnd::Failed(None)), |_released| Ok(RunEnd::Done))
+    } else {
+        Ok(RunEnd::Done)
+    }
+}
+
+
+fn scan_envelope(sequence: u64, action: serde_json::Value) -> serde_json::Value {
+    json!({
+        "key_id": "k", "key_class": "routine", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": sequence, "nonce": vec![ZERO_BYTE; NONCE_BYTES], "action": action,
+    })
+}
+
+
+fn spool_has(spool: &Path, needle: &str) -> bool {
+    fs::read_to_string(spool).is_ok_and(|text| text.contains(needle))
+}
+
+
+async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let mut polls = 0;
+    while !done() && polls < KILL_LINE_POLLS {
+        tokio::time::sleep(KILL_LINE_POLL).await;
+        polls += 1;
+    }
+    done()
+}
+
+
+fn scan_held_then_ping<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async move {
+        let scan = executors.av_scan.ok_or("no av_scan executor");
+        let ping = executors.ping.ok_or("no ping executor");
+        let queued = scan.and_then(|call| {
+            call(serde_json::from_value(scan_envelope(1, json!({ "AvScan": { "path": SCAN_HELD } }))).map_err(|_| "bad")?).map_err(|_| "refused")
+        });
+        let entered = wait_until(|| scan_marker(".entered").exists()).await;
+        let pinged =
+            ping.and_then(|call| call(serde_json::from_value(scan_envelope(SCAN_SECOND, json!("Ping"))).map_err(|_| "bad")?).map_err(|_| "refused"));
+        let ping_settled = wait_until(|| spool_has(&agent.spool_file, "\"kind\":\"ping\"")).await;
+        let scan_pending = !spool_has(&agent.spool_file, "\"kind\":\"av_scan\"");
+        if let Err(failure) = fs::File::create(scan_marker(".go")) {
+            tracing::error!(%failure, "the scan was not released");
+        }
+        let scan_settled = wait_until(|| spool_has(&agent.spool_file, "\"kind\":\"av_scan\"")).await;
+        let seen = (queued.is_ok(), entered, pinged.is_ok(), ping_settled, scan_pending, scan_settled);
+        if let Err(failure) = fs::write(scan_marker(".seen"), format!("{seen:?}")) {
+            tracing::error!(%failure, "the seen note was not written");
+        }
+        SESSION_CYCLES
+    })
+}
+
+
+#[test]
+fn a_held_scan_does_not_hold_a_ping_or_the_runtime_through_the_production_start() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation_with(
+        &made,
+        config_with(scan_held_then_ping),
+        (applied_fake, active_fake, range_fake, spawn_named, keep_stage, no_metrics),
+        held_scan_runner,
+    )?;
+    assert_eq!(fs::read_to_string(scan_marker(".seen"))?, "(true, true, true, true, true, true)");
     Ok(())
 }

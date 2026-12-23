@@ -2,6 +2,7 @@
 
 #[path = "../common/agent.rs"]
 mod agent;
+mod av_scan;
 mod confirm;
 mod desktop;
 mod dispatch;
