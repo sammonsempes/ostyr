@@ -1,6 +1,7 @@
 use crate::audit::escape_cut;
 use crate::error::{RequestError, StoreError};
 use crate::open::MAX_CLOCK_SKEW_SECONDS;
+use crate::recording::GoodPart;
 use crate::request::{check_now, check_request_id, check_requester_of, REQUEST_LIFETIME_SECONDS};
 use crate::serve::serve_row;
 use crate::session::CloseReason;
@@ -17,7 +18,8 @@ pub const OPEN_FROM_REQUEST_SQL: &str = "WITH used AS (UPDATE remote_shell_reque
     RETURNING request_id, requester, asset, ticket) \
     INSERT INTO remote_shell_sessions (tenant, session_id, requester, asset, ticket, opened_at) \
     SELECT $1::text, request_id, requester, asset, ticket, $4::bigint FROM used \
-    RETURNING session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, recording_bytes";
+    RETURNING session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, recording_bytes, \
+    recording_partial_hash, recording_partial_bytes, recording_deleted_at";
 
 
 /// Params `$2` session id, `$3` closed_at, `$4` reason; a documented recording-less close: the recording columns stay null.
@@ -27,6 +29,12 @@ pub const CLOSE_WITHOUT_RECORDING_SQL: &str = "UPDATE remote_shell_sessions SET 
 
 /// As `CLOSE_WITHOUT_RECORDING_SQL` plus `$5`, the bytes of a file that no hash vouches for: the budget counts it while it is on disk.
 pub const CLOSE_UNPROVED_SQL: &str = "UPDATE remote_shell_sessions SET closed_at = $3, close_reason = $4, recording_file_bytes = $5 \
+    WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 RETURNING session_id";
+
+
+/// Params `$2` session id, `$3` closed_at, `$4` reason, `$5` and `$6` the hash of the last good frame and the bytes up to it, `$7` the file's size.
+pub const CLOSE_ABANDONED_SQL: &str = "UPDATE remote_shell_sessions SET closed_at = $3, close_reason = $4, recording_partial_hash = $5, \
+    recording_partial_bytes = $6, recording_file_bytes = $7 \
     WHERE tenant = $1 AND session_id = $2 AND closed_at IS NULL AND opened_at <= $3 RETURNING session_id";
 
 
@@ -62,6 +70,17 @@ where
 }
 
 
+pub fn closed_once(rows: &[Row], session_id: &str) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        Err(StoreError::AlreadyClosed {
+            session_id: escape_cut(session_id),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+
 /// The bridge's `close_bare`: an open row closes with no proved recording, and with the size of its file when one was made.
 pub async fn close_unproved<Executor, Pending>(
     exec: &mut Executor,
@@ -88,14 +107,32 @@ where
         }
         None => CLOSE_WITHOUT_RECORDING_SQL,
     };
-    let rows = run(exec, scope, sql, params).await?;
-    if rows.is_empty() {
-        Err(StoreError::AlreadyClosed {
-            session_id: escape_cut(session_id),
-        })
-    } else {
-        Ok(())
-    }
+    closed_once(&run(exec, scope, sql, params).await?, session_id)
+}
+
+
+/// Closes a crashed bridge's open row with what its file proves: `part` up to the last good frame, `file_bytes` the size on disk.
+pub async fn close_abandoned<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    session_id: &str,
+    part: &GoodPart,
+    file_bytes: u64,
+    now: Seconds,
+) -> Result<(), StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let params = vec![
+        Param::Text(session_id.to_owned()),
+        Param::Int(now),
+        Param::Text(reason_token(CloseReason::Abandoned).to_owned()),
+        Param::Bytes(part.hash.to_vec()),
+        Param::Int(to_i64("recording_partial_bytes", part.bytes)?),
+        Param::Int(to_i64("recording_file_bytes", file_bytes)?),
+    ];
+    closed_once(&run(exec, scope, CLOSE_ABANDONED_SQL, params).await?, session_id)
 }
 
 
