@@ -13,6 +13,8 @@ mod entity;
 #[cfg(unix)]
 #[path = "stream/exceptions.rs"]
 mod exceptions;
+#[path = "stream/late.rs"]
+mod late;
 #[path = "stream/level.rs"]
 mod level;
 #[cfg(unix)]

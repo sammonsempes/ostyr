@@ -2,6 +2,7 @@
 # Usage: crates/detection/tests/exceptions-live.sh <lab-state-dir>
 # Live proof of R01G2D on a v0-pair lab (LAB_PROFILE=v0-pair lab/up.sh R01G2D): the musl ostyr-detect runs on the server VM against a NATS JetStream container
 # and a TLS PostgreSQL container; five events of one host fold into one alert, an excepted host is suppressed and counted, a broken exceptions file is refused.
+# R01LT2: a late repeat opens its own alert beside the live one, the next late one folds into it, and a closed late alert never takes a third.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -99,6 +100,25 @@ grep 'config.reload' "$work/state/audit.log" | tail -1 | cut -c1-400 || true
 nats_box pub events.a "$(event x2 excepted-host 10)" >/dev/null
 sleep 6
 check "old set still suppresses" 1 "$(pg "SELECT count(*) FROM alerts WHERE tenant='a' AND rule_id='whoami-seen'")"
+echo "--- late alerts fold apart from live ones"
+at() { event "$1" h2 0 | sed "s/2026-11-10T10:00:00Z/$(date -u -d "$2" +%Y-%m-%dT%H:%M:%SZ)/"; }
+h2_rows() { pg "SELECT count(*) FROM alerts WHERE tenant='a' AND host_name='h2'"; }
+late_id() { pg "SELECT id FROM alerts WHERE tenant='a' AND host_name='h2' AND summary::json->>'delay_seconds' IS NOT NULL ORDER BY created DESC LIMIT 1"; }
+hits_of() { pg "SELECT coalesce((SELECT hit_count FROM alert_fold WHERE tenant='a' AND alert_id='$1'), 1)"; }
+nats_box pub events.a "$(at l1 now)" >/dev/null
+wait_for "a live alert" 1 h2_rows 15
+check "a live alert names no delay" "" "$(pg "SELECT summary::json->>'delay_seconds' FROM alerts WHERE tenant='a' AND host_name='h2'")"
+nats_box pub events.a "$(at l2 '2 hours ago')" >/dev/null
+wait_for "a late repeat opens its own alert" 2 h2_rows 15
+first_late="$(late_id)"
+nats_box pub events.a "$(at l3 '1 hour ago')" >/dev/null
+wait_for "a second late repeat folds into the late alert" 2 "hits_of $first_late" 15
+check "still two alerts" 2 "$(h2_rows)"
+check "two windows for the key" 2 "$(pg "SELECT count(*) FROM alert_dedupe d JOIN alerts a ON a.tenant=d.tenant AND a.id=d.alert_id WHERE a.host_name='h2'")"
+pg "INSERT INTO alert_triage (tenant, alert_id, status, actor, updated_at, version) VALUES ('a', '$first_late', 'closed', 'lab', 1, 1)"
+nats_box pub events.a "$(at l4 '3 hours ago')" >/dev/null
+wait_for "a late repeat after the close opens a new alert" 3 h2_rows 15
+pg "SELECT event_time, to_timestamp(created / 1000000), summary::json->>'delay_seconds', left(id, 8) FROM alerts WHERE tenant='a' AND host_name='h2' ORDER BY created"
 pkill -TERM -x ostyr-detect || true
 docker rm -f pg nats >/dev/null 2>&1 || true
 echo "failures: $failures"

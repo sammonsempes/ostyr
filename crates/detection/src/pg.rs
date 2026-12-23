@@ -1,13 +1,15 @@
 use crate::error::SinkError;
 use crate::id::set_digest;
 use crate::model::{
-    AlertRecord, AlertStore, PgStore, HOST_FIELD, MAX_EVENT_MS, MICROS_PER_SECOND, MIN_EVENT_MS, NANOS_PER_MILLI, REPLACEMENT, USER_FIELD,
+    AlertRecord, AlertStore, PgStore, HOST_FIELD, LATE_ALERT_MS, LATE_KEY_DOMAIN, MAX_EVENT_MS, MICROS_PER_MILLI, MICROS_PER_SECOND, MIN_EVENT_MS,
+    NANOS_PER_MILLI, REPLACEMENT, USER_FIELD,
 };
+use crate::retro_step::MILLIS_PER_SECOND;
 use crate::store::bound_record;
 use crate::types::{MicrosFn, RuntimeBuildFn};
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
-use alerts::id::alert_id;
+use alerts::id::{absorb, alert_id};
 use alerts::model::{Alert, DedupeInput, DedupeReport, Severity};
 use alerts::pg::pg_executor;
 use alerts::store::{
@@ -23,6 +25,7 @@ use core_pg::migrate::migrate_now;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::PgSettings;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stream_correlation::level::Level;
@@ -124,6 +127,23 @@ pub fn stored_ids(mut sorted: Vec<String>) -> Vec<String> {
 }
 
 
+/// Milliseconds from the event's own time to the commit; negative when the event is dated after it.
+pub fn delay_ms(last_ms: i64, created_micros: u64) -> i64 {
+    ((created_micros / MICROS_PER_MILLI) as i64).saturating_sub(last_ms)
+}
+
+
+pub fn is_late(delay: i64) -> bool {
+    delay > LATE_ALERT_MS
+}
+
+
+/// Whole seconds between the event and the commit when they are more than `LATE_ALERT_MS` apart, negative for a future event, else `None`.
+pub fn delay_seconds(delay: i64) -> Option<i64> {
+    (is_late(delay) || delay < -LATE_ALERT_MS).then_some(delay / MILLIS_PER_SECOND)
+}
+
+
 /// The store's alert: texts bounded, at most `MAX_EVENT_IDS` event ids (the first sorted ones and a digest slot), and an id derived from what is stored.
 pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, SinkError> {
     let rule_id = bounded_text(&record.rule_id, MAX_RULE_ID_CHARS);
@@ -135,6 +155,7 @@ pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, Sink
     sorted_ids.sort();
     let event_ids = stored_ids(sorted_ids);
     let summary = summarise(&json!({
+        "delay_seconds": delay_seconds(delay_ms(record.last_ms, created_micros)),
         "group": bound_record(record).group,
         "first_ms": record.first_ms,
         "last_ms": record.last_ms,
@@ -201,6 +222,31 @@ pub fn dedupe_input(record: &AlertRecord) -> Option<DedupeInput> {
 }
 
 
+/// The key a late record folds on; an engine key's digest starts with a text's length, never `LATE_KEY_DOMAIN`, so no event can produce one.
+pub fn late_key(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(LATE_KEY_DOMAIN);
+    absorb(&mut hasher, key);
+    format!("{:x}", hasher.finalize())
+}
+
+
+/// As `dedupe_input` at the commit time: a late record folds only with other late ones, a record on time keeps its key.
+pub fn dedupe_input_at(record: &AlertRecord, created_micros: u64) -> Option<DedupeInput> {
+    let late = is_late(delay_ms(record.last_ms, created_micros));
+    dedupe_input(record).map(|input| {
+        if late {
+            DedupeInput {
+                key: late_key(&input.key),
+                ..input
+            }
+        } else {
+            input
+        }
+    })
+}
+
+
 /// The two counts worth a line, counts only: repeats folded into open windows and alerts stored without a window because the tenant's table was full.
 pub fn report_dedupe(report: &DedupeReport) {
     let (folded, uncapped) = (report.folded, report.uncapped);
@@ -224,7 +270,7 @@ pub fn commit_with(
     let scope = tenant_scope(tenant).map_err(SinkError::Database)?;
     let mapped: Vec<(Alert, Option<DedupeInput>)> = records
         .iter()
-        .map(|record| alert_of(record, created_micros).map(|alert| (alert, dedupe_input(record))))
+        .map(|record| alert_of(record, created_micros).map(|alert| (alert, dedupe_input_at(record, created_micros))))
         .collect::<Result<_, SinkError>>()?;
     let total = mapped.chunks(MAX_ALERTS_PER_INSERT).try_fold(DedupeReport::default(), |sum, chunk| {
         runtime
