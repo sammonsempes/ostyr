@@ -1241,13 +1241,13 @@ whole_root() {
 }
 
 lock_held_refuses() {
-    local form="$1" held status=0 before
+    local form="$1" mode="${2:---exclusive}" held status=0 before
     prepare_lock
     mkdir -m 0700 "$WORK/stage.live"
     echo live >"$WORK/stage.live/file"
     before="$(whole_root)"
     exec {held}<"$WORK/lock"
-    /usr/bin/flock -n "$held" || return 1
+    /usr/bin/flock -n "$mode" "$held" || return 1
     install_as "$form" || status=$?
     [ "$status" -eq 1 ] && [ "$(cat "$HARNESS/last.out")" = "$BUSY" ] && [ "$before" = "$(whole_root)" ] && [ ! -e "$STUB_DIR/calls" ] || status=99
     exec {held}<&-
@@ -1347,6 +1347,15 @@ old_directories_are_named_and_kept() {
     before="$(find "$one" "$two" -printf '%p %i %T@ %m\n')"
     expected="agent-linux-install: warning: left by an older install.sh, never removed here (see 'One run at a time' in README.md): $one $two"
     install_as "$form" && [ "$before" = "$(find "$one" "$two" -printf '%p %i %T@ %m\n')" ] && [ "$(grep -F 'left by an older' "$HARNESS/last.out")" = "$expected" ]
+}
+
+dangling_old_work_link_is_named() {
+    local form="$1" link expected
+    prepare_lock
+    link="$ROOT/run/ostyr-agent-install.Gh56Ij"
+    ln -s "$OUTSIDE/none" "$link"
+    expected="agent-linux-install: warning: left by an older install.sh, never removed here (see 'One run at a time' in README.md): $link"
+    install_as "$form" && [ "$(readlink "$link")" = "$OUTSIDE/none" ] && [ ! -e "$OUTSIDE/none" ] && [ "$(grep -F 'left by an older' "$HARNESS/last.out")" = "$expected" ]
 }
 
 no_old_directory_no_warning() {
@@ -2086,6 +2095,7 @@ run_mutants() {
     mutant_is_caught never_fails 'start: a program that crashes at once fails' 's/^(    wait_until_stable) \|\| fail .*$/\1 || true/'
     local held='lock: bundle is refused while another run holds the lock' dead='lock: what dead runs left is removed by bundle'
     mutant_is_caught lock_dropped "$held" '/^    "\$FLOCK_PROGRAM" -n 9 \|\| fail/d'
+    mutant_is_caught lock_taken_shared 'lock: bundle is refused while another process holds the lock shared' 's/^    "\$FLOCK_PROGRAM" -n 9 \|\|/    "$FLOCK_PROGRAM" -s -n 9 ||/'
     mutant_is_caught lock_after_the_uninstall 'lock: uninstall is refused while another run holds the lock' '/^take_install_lock$/d; s/^SOURCE="\$\(realpath .*$/take_install_lock\n&/'
     mutant_is_caught lock_after_the_first_copy "$held" '/^take_install_lock$/d; s/^BUNDLE_COPY=""$/take_install_lock\n&/'
     mutant_is_caught sweep_before_the_lock "$held" '/^remove_dead_runs$/d; s/^take_install_lock$/remove_dead_runs\n&/'
@@ -2114,6 +2124,7 @@ run_mutants() {
     mutant_is_caught bundle_copy_outside 'lock: a run killed in the bundle copy' 's/"\$WORK_DIR\/bundle\.XXXXXX"/"$DEST\/run\/ostyr-bundle-install.XXXXXX"/'
     mutant_is_caught old_stage_not_named 'lock: old directories are named once and kept by bundle' 's/^(readonly OLD_WORK_NAMES=\()ostyr-agent-install /\1/'
     mutant_is_caught old_bundle_not_named 'lock: old directories are named once and kept by bundle' 's/^(readonly OLD_WORK_NAMES=\(ostyr-agent-install) ostyr-bundle-install/\1/'
+    mutant_is_caught old_dangling_link_unnamed 'lock: a dangling link as an old work directory is named by bundle' 's/^( +if \[ -e "\$path" \]) \|\| \[ -L "\$path" \](; then names=)/\1\2/'
     mutant_is_caught old_directories_removed 'lock: old directories are named once and kept by bundle' 's/^( +)(if \[ -e "\$path" \].*)$/\1rm -rf -- "$DEST"\/run\/ostyr-bundle-install.??????; \2/'
     mutant_is_caught old_warning_always 'lock: no old directory, no warning' 's/^    if \[ -n "\$names" \]; then$/    if true; then/'
     local lost='state: always lost is refused after ten tries' never='busy: daemon-reload always lost is named after ten tries' word
@@ -2538,9 +2549,11 @@ expect "decoys: the paths are consts and apt is probed, not apt-get" decoy_paths
 
 for form in bundle stage uninstall; do
     expect "lock: $form is refused while another run holds the lock, nothing changes, then passes" lock_held_refuses "$form"
+    expect "lock: $form is refused while another process holds the lock shared, nothing changes, then passes" lock_held_refuses "$form" --shared
     expect "lock: a first $form makes the directory and the lock root-only and leaves nothing else" first_run_makes_the_lock "$form"
     expect "lock: what dead runs left is removed by $form, link targets and the lock stay" dead_runs_are_removed "$form"
     expect "lock: old directories are named once and kept by $form" old_directories_are_named_and_kept "$form"
+    expect "lock: a dangling link as an old work directory is named by $form and kept" dangling_old_work_link_is_named "$form"
 done
 expect "lock: a work directory that is a link is refused" work_directory_refused plant_work_link 'ostyr-agent-install is a symbolic link'
 expect "lock: a 0755 work directory is refused" work_directory_refused plant_work_open 'is not a root 0700 directory'
