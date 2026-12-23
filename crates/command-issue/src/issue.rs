@@ -2,7 +2,7 @@ use crate::error::IssueError;
 use crate::key::{class_of, lifetime_of, Pair, Role};
 use crate::sequence::{check_agent_cap, count_agents, lock_tenant, RowState};
 use agent_channel::identity::valid_component;
-use agent_command::model::{Action, Command, KeyClass, RELEASE_SIGNATURE_BYTES};
+use agent_command::model::{Action, Command, KeyClass, PackageManager, RELEASE_SIGNATURE_BYTES};
 use agent_command::sign::{memory_signer, new_nonce, os_random, sign_command};
 use core_pg::scope::{tenant_of, TenantScope};
 use core_pg::transaction::rollback;
@@ -14,7 +14,7 @@ use tokio_postgres::Client;
 use tracing::warn;
 
 
-/// The only six actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair), `OpenShell` (shell pair).
+/// The only seven actions this crate signs: two routine, `Update` (release pair), `ChangePolicy` (policy pair), `OpenDesktop` (desktop pair), `OpenShell` (shell pair), `DeployPackage` (deploy pair).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueAction {
     Ping,
@@ -42,6 +42,13 @@ pub enum IssueAction {
         approvers: Vec<String>,
         max_seconds: u32,
         idle_seconds: u32,
+    },
+    DeployPackage {
+        manager: PackageManager,
+        package: String,
+        version: String,
+        service: Option<String>,
+        settle_seconds: u32,
     },
 }
 
@@ -111,6 +118,19 @@ pub fn action_of(action: &IssueAction) -> Action {
             max_seconds: *max_seconds,
             idle_seconds: *idle_seconds,
         },
+        IssueAction::DeployPackage {
+            manager,
+            package,
+            version,
+            service,
+            settle_seconds,
+        } => Action::DeployPackage {
+            manager: *manager,
+            package: package.clone(),
+            version: version.clone(),
+            service: service.clone(),
+            settle_seconds: *settle_seconds,
+        },
     }
 }
 
@@ -123,6 +143,7 @@ pub fn role_of(action: &IssueAction) -> Role {
         IssueAction::ChangePolicy { .. } => Role::Policy,
         IssueAction::OpenDesktop { .. } => Role::Desktop,
         IssueAction::OpenShell { .. } => Role::Shell,
+        IssueAction::DeployPackage { .. } => Role::Deploy,
     }
 }
 

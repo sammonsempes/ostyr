@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod deploy;
 mod desktop;
 mod issue;
 mod key;
