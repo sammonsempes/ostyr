@@ -49,6 +49,12 @@ const THREE_KINDS: usize = 3;
 const FOUR_KINDS: usize = 4;
 
 
+const FIVE_KINDS: usize = 5;
+
+
+const SIX_KINDS: usize = 6;
+
+
 const LINKS: u64 = 2;
 
 
@@ -1031,7 +1037,8 @@ fn the_kind_order_turns_by_one_each_round_so_a_kind_that_lost_the_room_comes_fir
     assert_eq!(first_name(kind_order(accounts(), TWO_LINES))?, "snmp-trap");
     assert_eq!(first_name(kind_order(accounts(), THREE_KINDS))?, "kea");
     assert_eq!(first_name(kind_order(accounts(), FOUR_KINDS))?, "redfish");
-    assert_eq!(first_name(kind_order(accounts(), KINDS.len()))?, "syslog");
+    assert_eq!(first_name(kind_order(accounts(), FIVE_KINDS))?, "canary");
+    assert_eq!(first_name(kind_order(accounts(), SIX_KINDS))?, "syslog");
     Ok(())
 }
 

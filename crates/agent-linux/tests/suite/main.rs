@@ -60,6 +60,7 @@ mod sensor;
 mod settings;
 mod shell;
 #[cfg(target_os = "linux")]
+mod site_canary;
 mod site_drain;
 mod spawn;
 mod spool;
