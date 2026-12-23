@@ -40,4 +40,15 @@ pub enum SchemaError {
     RemovedColumn(String),
     #[error("column {0} cannot change type")]
     ChangedColumn(String),
+    #[error("{0}")]
+    InvalidArgument(&'static str),
+}
+
+
+#[derive(Debug, Error)]
+pub enum TtlArgsError {
+    #[error(transparent)]
+    Schema(#[from] SchemaError),
+    #[error("cannot write the statement")]
+    Write(#[from] std::io::Error),
 }

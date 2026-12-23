@@ -120,6 +120,8 @@ Orders (CP1): `natsinit` also creates the stream `orders` (subjects `orders.*.*`
 
 Upgrading ClickHouse columns: `chschema` runs on every start and adds the `events` columns a newer release defines (`ALTER TABLE events ADD COLUMN IF NOT EXISTS`), then checks that each column exists with its exact type. The ClickHouse user `schema` needs the grant `ALTER ADD COLUMN` on `ostyr.events` for that, which `init.sh` writes into `secrets/clickhouse_users`: after an upgrade, `init.sh` refuses the older file ("delete it and run init again"); delete `secrets/clickhouse_users` (it is rendered again from the five ClickHouse password files, nothing is lost), run `init.sh`, then `docker compose up -d --force-recreate clickhouse chschema siem`. If you skip `init.sh`, `chschema` fails with `ACCESS_DENIED` and `siem` stays down. A column that exists with another type stops `chschema` (HTTP 500, `events column <name> is missing or not <type>`) and so `siem`, never a warning: an administrator fixes the type by hand with `ALTER TABLE events MODIFY COLUMN <name> <type>` and restarts `chschema`.
 
+An existing `events` table keeps its TTL across releases: see "Upgrading the `events` retention" below.
+
 `siem` (`ostyr-siem-ingest`) stores the events in ClickHouse `ostyr.events`, `metrics` (`ostyr-metrics-ingest`) stores the host metrics of the agents in `ostyr.metric_samples`, and `metricalerts` (`ostyr-metric-alerts`) evaluates `config/metric-alerts-rules.yaml` for tenant `default` every 30 s and stores an alert row in PostgreSQL. `detection` (`ostyr-detect`, NATS user `detection`, durable `detection`) correlates the process events of every tenant with `config/detection-rules.yaml` (a base rule `tmp-process` and the `event_count` correlation `tmp-process-seen`, `gte: 1`, level high) and stores an alert row, with its outbox row, in PostgreSQL; the tenant is the one in the subject, never the payload. An existing stack: run `init.sh` again after deleting `secrets/nats.conf` (it is refused otherwise), `docker compose up -d --force-recreate nats`, then `docker compose up -d` (`natsinit` creates what is missing). Each reloads its files on a change or on `docker compose kill -s HUP <service>` and writes an audit log in its own volume.
 
 `grc` (`ostyr-grc`, uid 65523) evaluates the NIS2 framework for tenant `default` every hour and stores one report a day in PostgreSQL, read with `GET /grc/reports`; with no indicator producer every technical control reads "no evidence" and the organisational controls wait for manual evidence (`config/grc-manual.yaml`, empty). `attackpaths` (`ostyr-attack-paths`, uid 65522) builds the attack-path report of tenant `default` from the `ad-posture` snapshot `/var/lib/ostyr-attack-paths/default/snapshot.json`, which no service produces yet: every round logs `attack path report failed tenant="default" class="tenant_failed"` and `GET /attack-paths/reports` is an empty list until a producer writes the snapshot (by rename). Both wait for PostgreSQL, hold only the CA and their own copy of the service password, and have a `stop_grace_period` sized on their round (755 s and 60 s).
@@ -169,6 +171,121 @@ There is no disk forecast rule: a `Forecast` projects a growing series towards i
 **SLA reports** (`sla`, V5C5A1, tenant `default`). `sla` (`ostyr-sla-report`, uid 61179) writes one monthly report of `platform-health` and `relay-tcp` (`config/sla-reports.yaml`) from the synthetic samples, read as the ClickHouse user `slametrics` (SELECT on the four metric tables for the platform tenant only), and stores it for `GET /sla/reports` (permission `metrics.read`; `503 store` until the service has migrated). On a fresh install the last elapsed month is reported once as unknown if the prober has no samples for it. An install made before this change must delete `secrets/clickhouse_users` and rerun `init.sh` (the file gains the user `slametrics`).
 
 **Vulnerability findings** (`vuln`, V5C5A2, tenant `default`). `vuln` (`ostyr-vuln`, uid 61178) matches the package inventory of the platform tenant (read from ClickHouse as the user `events`, row policy for the tenant) against the OSV, KEV and EPSS files in `deploy/compose/feeds/`, mounted read-only, and stores findings for `GET /vulnerabilities/findings` (`cmdb.read`). The feed files are not in Git (the Debian OSV archive is 85 MB and changes with every export) and the stack has no egress for them: after `init.sh` the directory `feeds/` is empty, so `vuln` logs `feed not loaded` every round, scans nothing, matches nothing and reads `unhealthy` in `docker compose ps` once its start period (36 minutes) has passed; `install.sh` waits for it to be `running` only. To fetch the feeds run `sudo deploy/compose/fetch-feeds.sh` (below) once; before it has run, `vuln` scans nothing, as described. A device on a release that no archive entry covers is not scanned: its existing findings stay and the round line reads `round incomplete` with `device_gaps=release_not_in_feed=<n> first="<device>"`; it is never a silent clean scan. The shipped `config/vuln.yaml` covers `Debian:11`, `Debian:12`, `Debian:13`, `Ubuntu:22.04:LTS`, `Ubuntu:24.04:LTS` and `Ubuntu:26.04:LTS` through two archives; only the packages of your own fleet are kept in memory.
+
+### Upgrading the `events` retention
+
+A new volume gets a TTL that follows the receipt time (`event.ingested` when stamped, `@timestamp` otherwise; both are clamped to 1970-01-01 00:00:00.001 and 2096-02-09, so a far date never wraps). An existing `events` table keeps its old TTL: `chschema` creates the table only when it is absent, never runs `MODIFY TTL`, and its ClickHouse user `schema` has no grant for it. Until the table is upgraded, rows of a device whose clock is behind by the retention or more are deleted at insert. Upgrade it by hand, once per release that changes the expression (a table upgraded before `@timestamp` was clamped as well needs it once more), and in the same way to change the retention.
+
+Changing the TTL alone is not enough: every part already written keeps the expiry computed under the old TTL, and ClickHouse drops the whole part when that date passes. Going from 90 to 365 days would lose the stored events 275 days early. The upgrade is therefore three statements: a setting, the new TTL, then `MATERIALIZE TTL`, which gives every existing part its new expiry.
+
+Before you start:
+
+- Rows already past the old retention may be deleted by a background merge at any time until the third statement ends, as the old policy asked. Rows still inside both retentions are kept.
+- While the temporary grants of step 3 are in place, `schema` can delete any event, or those of one tenant only: do steps 3 to 6 in one go.
+- The whole procedure can be run twice. If it stops between the second and the third statement, the old dates are still in place: run the third statement again; if the grants were already removed, redo step 3 first.
+
+Run every step as root in this directory, in one shell, in order. If step 3 or 4 fails, still do steps 5 and 6.
+
+Step 1. Read the retention in use. The function runs one statement file as `schema` in a one-off `chschema` container, the only place that holds both the password and the CA; the password never leaves the container.
+
+```bash
+run_as_schema() {
+    docker compose run --rm --no-deps -T -v "$PWD/$1:/etc/ostyr-schema/statement.sql:ro" --entrypoint /bin/bash chschema -s <<'SCRIPT'
+set -euo pipefail
+umask 077
+printf 'http_user=schema\nhttp_password=%s\nauth_no_challenge=on\nca_certificate=/run/secrets/pg_ca\n' "$(cat /run/secrets/clickhouse_schema_password)" >/tmp/wgetrc
+export WGETRC=/tmp/wgetrc
+wget --content-on-error --no-verbose --tries=1 --output-document=- --post-file=/etc/ostyr-schema/statement.sql 'https://clickhouse:8443/?database=ostyr'
+SCRIPT
+}
+for name in show grants undone upgrade 1 2 3 4; do install -m 0644 /dev/null "ttl-$name.sql"; done
+printf 'SHOW CREATE TABLE events FORMAT TSVRaw\n' >ttl-show.sql
+printf 'SHOW GRANTS\n' >ttl-grants.sql
+printf "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = 'events' AND NOT is_done\n" >ttl-undone.sql
+run_as_schema ttl-show.sql | grep '^TTL '
+```
+
+Step 2. Print the statements from a checkout of this release, one per line, and put each in its own file: `ttl-1.sql` the setting, `ttl-2.sql` the new TTL, `ttl-3.sql` the recalculation, `ttl-4.sql` the read-back. `--days` is the retention of a row whose `tenant_tier` has no `--tier`; pass every tier and every move the `TTL` line shows, because a tier left out falls back to `--days` and a move left out is removed. There is no default: with no `--days` the command refuses.
+
+```bash
+cargo run -q -p siem-schema --example print_modify_ttl -- --days 90 >ttl-upgrade.sql
+for line in 1 2 3 4; do sed -n "${line}p" ttl-upgrade.sql >"ttl-$line.sql"; done
+```
+
+With tiers and a cold volume: `--days 90 --move-after 30 --tier gold=365:60 --tier basic=30 --cold-volume cold` (`NAME=DAYS`, or `NAME=DAYS:MOVE`). A tier whose move equals its retention in the `TTL` line has no move of its own: pass it as `NAME=DAYS`.
+
+Step 3. Give `schema` four temporary grants, two to change the TTL of `events` and two to check the result, and recreate `clickhouse` (a plain restart may keep the previous file: the mount follows the file, not its name):
+
+```bash
+cat >ttl-grants.xml <<'GRANTS'
+                <query>GRANT ALTER TTL ON ostyr.events</query>
+                <query>GRANT ALTER MATERIALIZE TTL ON ostyr.events</query>
+                <query>GRANT SELECT ON system.parts</query>
+                <query>GRANT SELECT ON system.mutations</query>
+GRANTS
+sed -i '\|<query>GRANT ALTER ADD COLUMN ON ostyr.events</query>|r ttl-grants.xml' secrets/clickhouse_users
+docker compose up -d --force-recreate --wait clickhouse
+```
+
+Step 4. Run the statements one at a time and check each before the next. Only if the table has a cold volume, first check that its store answers: while it is down the third statement waits without naming a reason, no part is recalculated, and rows that reach the old retention are deleted. This must print a date within a minute; an error or no answer means the store is down, so go to step 5 instead:
+
+```bash
+install -m 0644 /dev/null ttl-cold.sql
+printf "SELECT max(\`event.ingested\`) FROM events WHERE _part IN (SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND active AND disk_name != 'default')\n" >ttl-cold.sql
+run_as_schema ttl-cold.sql
+```
+
+The setting (it must print `materialize_ttl_recalculate_only = 1`). It stays set: it changes only how a TTL mutation recalculates, and expired rows are still deleted by the normal merges.
+
+```bash
+run_as_schema ttl-1.sql
+run_as_schema ttl-show.sql | grep -o 'materialize_ttl_recalculate_only = 1'
+```
+
+The new TTL (it must print the new retention):
+
+```bash
+run_as_schema ttl-2.sql
+run_as_schema ttl-show.sql | grep '^TTL '
+```
+
+The recalculation, then the number of unfinished ones, which must be 0. A client error or a timeout does not stop the third statement: do not send it again, repeat the second command until it prints 0.
+
+```bash
+run_as_schema ttl-3.sql
+run_as_schema ttl-undone.sql
+```
+
+Then wait `insert_timeout_ms` of `config/siem-ingest.yaml` (10 s when the file does not set it, 300 s at most), because an insert that began before the new TTL may still land with the old expiry, and read back the number of parts whose expiry is not the new one. Replace the 10 of `sleep 10` by `insert_timeout_ms` in seconds when it is higher (300 at most):
+
+```bash
+sleep 10
+run_as_schema ttl-4.sql
+```
+
+It must print 0; the 0 of `ttl-undone.sql` alone proves nothing, a cancelled recalculation disappears from that list. If it prints anything else, run the last two blocks again, at most 5 times. If it is still not 0, stop there, do steps 5 and 6 and report it: the parts it counts will be deleted at their old date.
+
+Step 5. Remove the four grants once the read-back printed 0, and even if a statement failed:
+
+```bash
+sed -i -e '\|<query>GRANT ALTER TTL ON ostyr.events</query>|d' -e '\|<query>GRANT ALTER MATERIALIZE TTL ON ostyr.events</query>|d' -e '\|<query>GRANT SELECT ON system.parts</query>|d' -e '\|<query>GRANT SELECT ON system.mutations</query>|d' secrets/clickhouse_users
+docker compose up -d --force-recreate --wait clickhouse
+```
+
+Step 6. Check that the grants are gone, even if a statement failed, and delete the files of this procedure. `init.sh`, with the public host name of the installation, refuses a `secrets/clickhouse_users` that still holds one of the lines, and the running server must print exactly the two lines below:
+
+```bash
+./init.sh <public-host>
+run_as_schema ttl-grants.sql
+rm -f ttl-*.sql ttl-grants.xml
+```
+
+```text
+GRANT SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW ON ostyr.* TO schema
+GRANT ALTER ADD COLUMN, ALTER SETTINGS ON ostyr.events TO schema
+```
+
+Do not skip this step: Compose loads `secrets/clickhouse_users` without checking it and `chschema` starts as usual with a grant too many, so nothing warns about a grant left behind, and `schema`, the account `chschema` uses at every start, could then shorten the retention and have events deleted. `ALTER TTL` also allows `REMOVE TTL`: a grant left behind can stop expiry as well as delete events.
 
 ### Vulnerability feeds
 

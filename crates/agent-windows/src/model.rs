@@ -171,6 +171,7 @@ pub const UNKNOWN_SYSMON_DATASET: &str = "sysmon.unknown";
 pub enum Source {
     Sysmon,
     Security,
+    Defender,
 }
 
 
@@ -199,7 +200,15 @@ pub const SECURITY: Channel = Channel {
 };
 
 
-pub const KNOWN_CHANNELS: [Channel; 2] = [SYSMON, SECURITY];
+pub const DEFENDER_CHANNEL: Channel = Channel {
+    key: "defender",
+    name: "Microsoft-Windows-Windows Defender/Operational",
+    cursor_file: "defender.cursor",
+    source: Source::Defender,
+};
+
+
+pub const KNOWN_CHANNELS: [Channel; 3] = [SYSMON, SECURITY, DEFENDER_CHANNEL];
 
 
 #[derive(Debug, Clone)]

@@ -2,9 +2,9 @@ use siem_schema::column::{Column, ColumnType};
 use siem_schema::create::render_create_table;
 use siem_schema::error::SchemaError;
 use siem_schema::identifier::{quote_identifier, validate_identifier, MAX_IDENTIFIER_BYTES};
-use siem_schema::migrate::{render_migration, render_ttl_migration};
+use siem_schema::migrate::{render_migration, render_modify_ttl, render_ttl_migration};
 use siem_schema::schema::default_columns;
-use siem_schema::ttl::{render_ttl, TierRetention, TtlSettings, MAX_RETENTION_DAYS, MAX_TIERS};
+use siem_schema::ttl::{render_base, render_ttl, TierRetention, TtlSettings, INGESTED_CEILING, INGESTED_FLOOR, MAX_RETENTION_DAYS, MAX_TIERS};
 
 
 const HOSTILE_BYTES: usize = 10_000;
@@ -19,7 +19,7 @@ const SOFTWARE_COLUMN_COUNT: usize = 14;
 const SURICATA_COLUMN_COUNT: usize = 14;
 
 
-const EXEC_CONTAINER_COLUMN_COUNT: usize = 7;
+const EXEC_CONTAINER_COLUMN_COUNT: usize = 21;
 
 
 const MAX_ERROR_BYTES: usize = 200;
@@ -37,7 +37,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 114] = [
+const AGENT_FIELDS: [(&str, &str); 128] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -152,6 +152,20 @@ const AGENT_FIELDS: [(&str, &str); 114] = [
     ("ostyr.exec_probe.container_unreadable", "UInt64"),
     ("process.executable_cut", "UInt8"),
     ("service.name", "String"),
+    ("event.ingested", "DateTime64(3, 'UTC')"),
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
 ];
 
 
@@ -169,11 +183,18 @@ fn column(name: &str, column_type: ColumnType) -> Column {
 }
 
 
+const BASE: &str = "least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC'))";
+
+
+const BASE_USES_WITH_MOVE: usize = 2;
+
+
 fn minimal() -> Vec<Column> {
     vec![
         column("@timestamp", ColumnType::Timestamp),
         column("tenant", ColumnType::LowCardinalityText),
         column("tenant_tier", ColumnType::LowCardinalityText),
+        column("event.ingested", ColumnType::Timestamp),
         column("event.category", ColumnType::ArrayLowCardinalityText),
     ]
 }
@@ -202,18 +223,21 @@ fn tier(name: &str, days: u32) -> TierRetention {
 #[test]
 fn golden_ddl() -> Result<(), SchemaError> {
     let sql = render_create_table("events", &minimal(), &plain_ttl())?;
-    let expected = "CREATE TABLE `events`
+    let expected = format!(
+        "CREATE TABLE `events`
 (
     `@timestamp` DateTime64(3, 'UTC'),
     `tenant` LowCardinality(String),
     `tenant_tier` LowCardinality(String),
+    `event.ingested` DateTime64(3, 'UTC'),
     `event.category` Array(LowCardinality(String))
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
 ORDER BY (`tenant`, `@timestamp`)
-TTL toDateTime(`@timestamp`) + toIntervalDay(30)
-";
+TTL toDateTime({BASE}) + toIntervalDay(30)
+"
+    );
     assert_eq!(sql, expected);
     Ok(())
 }
@@ -450,16 +474,19 @@ fn cold_ttl() -> TtlSettings {
 
 #[test]
 fn cold_move_renders_before_delete() -> Result<(), SchemaError> {
-    let expected = "toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'premium', toIntervalDay(30), toIntervalDay(7)) TO VOLUME 'cold', \
-toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'premium', toIntervalDay(90), toIntervalDay(30)) DELETE";
+    let expected = format!(
+        "toDateTime({BASE}) + multiIf(`tenant_tier` = 'premium', toIntervalDay(30), toIntervalDay(7)) TO VOLUME 'cold', \
+toDateTime({BASE}) + multiIf(`tenant_tier` = 'premium', toIntervalDay(90), toIntervalDay(30)) DELETE"
+    );
     assert_eq!(render_ttl(&cold_ttl())?, expected);
+    assert_eq!(BASE_USES_WITH_MOVE, expected.matches(BASE).count());
     let sql = render_create_table("events", &minimal(), &cold_ttl())?;
     assert!(sql.ends_with(&format!("TTL {expected}\nSETTINGS storage_policy = 'tiered'\n")));
     let mut no_tiers = cold_ttl();
     no_tiers.tiers = vec![];
     assert_eq!(
         render_ttl(&no_tiers)?,
-        "toDateTime(`@timestamp`) + toIntervalDay(7) TO VOLUME 'cold', toDateTime(`@timestamp`) + toIntervalDay(30) DELETE"
+        format!("toDateTime({BASE}) + toIntervalDay(7) TO VOLUME 'cold', toDateTime({BASE}) + toIntervalDay(30) DELETE")
     );
     Ok(())
 }
@@ -470,11 +497,14 @@ fn cold_move_defaults_to_retention_when_unset() -> Result<(), SchemaError> {
     let mut only_tier = cold_ttl();
     only_tier.default_move_after_days = None;
     let sql = render_ttl(&only_tier)?;
-    assert!(sql.starts_with("toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'premium', toIntervalDay(30), toIntervalDay(30)) TO VOLUME"));
+    assert!(sql.starts_with(&format!(
+        "toDateTime({BASE}) + multiIf(`tenant_tier` = 'premium', toIntervalDay(30), toIntervalDay(30)) TO VOLUME"
+    )));
     let mut tier_without_move = cold_ttl();
     tier_without_move.tiers = vec![tier("gold", PREMIUM_DAYS)];
-    assert!(render_ttl(&tier_without_move)?
-        .starts_with("toDateTime(`@timestamp`) + multiIf(`tenant_tier` = 'gold', toIntervalDay(90), toIntervalDay(7))"));
+    assert!(render_ttl(&tier_without_move)?.starts_with(&format!(
+        "toDateTime({BASE}) + multiIf(`tenant_tier` = 'gold', toIntervalDay(90), toIntervalDay(7))"
+    )));
     Ok(())
 }
 
@@ -484,7 +514,9 @@ fn storage_policy_alone_only_adds_settings() -> Result<(), SchemaError> {
     let mut policy_only = plain_ttl();
     policy_only.storage_policy = Some("tiered".to_string());
     let sql = render_create_table("events", &minimal(), &policy_only)?;
-    assert!(sql.ends_with("TTL toDateTime(`@timestamp`) + toIntervalDay(30)\nSETTINGS storage_policy = 'tiered'\n"));
+    assert!(sql.ends_with(&format!(
+        "TTL toDateTime({BASE}) + toIntervalDay(30)\nSETTINGS storage_policy = 'tiered'\n"
+    )));
     Ok(())
 }
 
@@ -529,8 +561,8 @@ fn ttl_migration() -> Result<(), SchemaError> {
     before.storage_policy = Some("tiered".to_string());
     let after = cold_ttl();
     let sql = render_ttl_migration("events", &before, &after)?;
-    assert!(sql.starts_with("ALTER TABLE `events` MODIFY TTL toDateTime(`@timestamp`) + multiIf("));
-    assert!(sql.ends_with(" DELETE\n"));
+    assert!(sql.starts_with(&format!("ALTER TABLE `events` MODIFY TTL toDateTime({BASE}) + multiIf(")));
+    assert!(sql.ends_with(" DELETE SETTINGS materialize_ttl_after_modify = 0\n"));
     assert_eq!(render_ttl_migration("events", &after, &after)?, "");
     assert_eq!(render_ttl_migration("events", &after, &before), Err(SchemaError::RemovedMove));
     assert_eq!(
@@ -686,24 +718,146 @@ fn a_duplicate_command_column_is_refused() -> Result<(), SchemaError> {
 }
 
 
+const MALWARE_COLUMNS: [(&str, &str); 13] = [
+    ("ostyr.malware.name", "String"),
+    ("ostyr.malware.severity", "LowCardinality(String)"),
+    ("ostyr.malware.action", "LowCardinality(String)"),
+    ("ostyr.malware.error_code", "LowCardinality(String)"),
+    ("ostyr.malware.raw_path", "String"),
+    ("ostyr.scan.engine", "LowCardinality(String)"),
+    ("ostyr.scan.source", "LowCardinality(String)"),
+    ("ostyr.clamav.findings", "Array(LowCardinality(String))"),
+    ("ostyr.clamav.engine_version", "String"),
+    ("ostyr.clamav.database_version", "String"),
+    ("ostyr.clamav.signature_age_seconds", "UInt64"),
+    ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
+    ("file.hash.sha256", "String"),
+];
+
+
 #[test]
-fn service_name_is_the_last_column_and_plain_text() -> Result<(), SchemaError> {
+fn event_ingested_is_a_millisecond_timestamp_followed_only_by_the_malware_columns() -> Result<(), SchemaError> {
     let columns = default_columns();
-    let last = columns.last().ok_or(SchemaError::NoColumns)?;
-    assert_eq!("service.name", last.name);
-    assert_eq!(ColumnType::Text, last.column_type);
-    assert_eq!(1, columns.iter().filter(|candidate| candidate.name == "service.name").count());
+    let position = columns
+        .iter()
+        .position(|candidate| candidate.name == "event.ingested")
+        .ok_or(SchemaError::NoColumns)?;
+    let found = columns.get(position).ok_or(SchemaError::NoColumns)?;
+    assert_eq!(ColumnType::Timestamp, found.column_type);
+    assert_eq!("DateTime64(3, 'UTC')", found.column_type.to_string());
+    assert_eq!(MALWARE_COLUMNS.len(), columns.len() - position - 1);
+    assert_eq!(1, columns.iter().filter(|candidate| candidate.name == "event.ingested").count());
     Ok(())
 }
 
 
 #[test]
-fn migration_from_before_service_name_adds_exactly_that_column() -> Result<(), SchemaError> {
+fn the_malware_columns_come_last_in_order_with_their_types() -> Result<(), SchemaError> {
+    let columns = default_columns();
+    let tail: Vec<(String, String)> = columns
+        .iter()
+        .skip(columns.len() - MALWARE_COLUMNS.len())
+        .map(|column| (column.name.clone(), column.column_type.to_string()))
+        .collect();
+    let expected: Vec<(String, String)> = MALWARE_COLUMNS
+        .iter()
+        .map(|(name, type_sql)| (name.to_string(), type_sql.to_string()))
+        .collect();
+    assert_eq!(expected, tail);
+    MALWARE_COLUMNS
+        .iter()
+        .for_each(|(name, _)| assert_eq!(1, columns.iter().filter(|candidate| candidate.name == *name).count(), "{name}"));
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_before_the_malware_columns_adds_exactly_those_columns() -> Result<(), SchemaError> {
     let newer = default_columns();
-    let old: Vec<Column> = newer.iter().take(newer.len() - 1).cloned().collect();
+    let old: Vec<Column> = newer.iter().take(newer.len() - MALWARE_COLUMNS.len()).cloned().collect();
+    let migration = render_migration("events", &old, &newer)?;
+    assert_eq!(MALWARE_COLUMNS.len(), migration.matches("ADD COLUMN").count());
+    MALWARE_COLUMNS
+        .iter()
+        .for_each(|(name, type_sql)| assert!(migration.contains(&format!("ADD COLUMN `{name}` {type_sql}")), "{name}"));
+    Ok(())
+}
+
+
+#[test]
+fn ttl_base_is_the_clamped_receipt_time_pinned() -> Result<(), SchemaError> {
+    assert_eq!(BASE, render_base()?);
+    assert_eq!(format!("toDateTime({BASE}) + toIntervalDay(30)"), render_ttl(&plain_ttl())?);
+    let mut tiered = plain_ttl();
+    tiered.tiers = vec![tier("premium", PREMIUM_DAYS)];
+    let rendered = render_ttl(&tiered)?;
+    assert_eq!(rendered.matches("toDateTime(").count(), rendered.matches(BASE).count());
+    assert_eq!(1, rendered.matches(BASE).count());
+    assert!(rendered.starts_with(&format!("toDateTime({BASE}) + multiIf(")));
+    let mut moved = cold_ttl();
+    moved.tiers = vec![tier("premium", PREMIUM_DAYS)];
+    let rendered_move = render_ttl(&moved)?;
+    assert_eq!(BASE_USES_WITH_MOVE, rendered_move.matches(BASE).count());
+    assert_eq!(rendered_move.matches("toDateTime(").count(), BASE_USES_WITH_MOVE);
+    Ok(())
+}
+
+
+#[test]
+fn base_clamps_the_timestamp_branch() -> Result<(), SchemaError> {
+    let base = render_base()?;
+    assert_eq!(BASE, base);
+    assert_eq!(1, base.matches(INGESTED_FLOOR).count());
+    assert_eq!(1, base.matches(INGESTED_CEILING).count());
+    assert_eq!(1, base.matches("greatest(if(").count());
+    assert_eq!(1, base.matches("`@timestamp`").count());
+    Ok(())
+}
+
+
+#[test]
+fn ttl_base_clamps_without_depending_on_overflow_settings() -> Result<(), SchemaError> {
+    let base = render_base()?;
+    assert!(base.starts_with("least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), "));
+    assert!(base.contains("toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')"));
+    assert!(base.contains("toDateTime64('2096-02-09 00:00:00', 3, 'UTC')"));
+    Ok(())
+}
+
+
+#[test]
+fn create_table_requires_the_receipt_column() -> Result<(), SchemaError> {
+    let without: Vec<Column> = minimal().into_iter().filter(|candidate| candidate.name != "event.ingested").collect();
     assert_eq!(
-        "ALTER TABLE `events` ADD COLUMN `service.name` String\n",
-        render_migration("events", &old, &newer)?
+        render_create_table("events", &without, &plain_ttl()),
+        Err(SchemaError::MissingColumn("event.ingested".to_string()))
+    );
+    assert!(render_create_table("events", &minimal(), &plain_ttl())?.contains(&format!("TTL toDateTime({BASE}) + toIntervalDay(30)\n")));
+    Ok(())
+}
+
+
+#[test]
+fn modify_ttl_is_metadata_only_and_validated() -> Result<(), SchemaError> {
+    let sql = render_modify_ttl("events", &plain_ttl())?;
+    assert_eq!(
+        format!("ALTER TABLE `events` MODIFY TTL toDateTime({BASE}) + toIntervalDay(30) SETTINGS materialize_ttl_after_modify = 0\n"),
+        sql
+    );
+    assert!(matches!(render_modify_ttl("a b", &plain_ttl()), Err(SchemaError::InvalidIdentifier(_))));
+    assert!(matches!(
+        render_modify_ttl("events;", &plain_ttl()),
+        Err(SchemaError::InvalidIdentifier(_))
+    ));
+    let mut zero = plain_ttl();
+    zero.default_days = 0;
+    assert_eq!(render_modify_ttl("events", &zero), Err(SchemaError::InvalidDays(0, MAX_RETENTION_DAYS)));
+    assert_eq!(render_ttl(&zero), Err(SchemaError::InvalidDays(0, MAX_RETENTION_DAYS)));
+    let mut many = plain_ttl();
+    many.tiers = (0..=MAX_TIERS).map(|index| tier(&format!("t{index}"), DEFAULT_DAYS)).collect();
+    assert_eq!(
+        render_modify_ttl("events", &many),
+        Err(SchemaError::TooManyTiers(MAX_TIERS + 1, MAX_TIERS))
     );
     Ok(())
 }

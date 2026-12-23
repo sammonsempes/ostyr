@@ -163,12 +163,26 @@ CREATE TABLE IF NOT EXISTS `events`
     `ostyr.exec_probe.container_gone` UInt64,
     `ostyr.exec_probe.container_unreadable` UInt64,
     `process.executable_cut` UInt8,
-    `service.name` String
+    `service.name` String,
+    `event.ingested` DateTime64(3, 'UTC'),
+    `ostyr.malware.name` String,
+    `ostyr.malware.severity` LowCardinality(String),
+    `ostyr.malware.action` LowCardinality(String),
+    `ostyr.malware.error_code` LowCardinality(String),
+    `ostyr.malware.raw_path` String,
+    `ostyr.scan.engine` LowCardinality(String),
+    `ostyr.scan.source` LowCardinality(String),
+    `ostyr.clamav.findings` Array(LowCardinality(String)),
+    `ostyr.clamav.engine_version` String,
+    `ostyr.clamav.database_version` String,
+    `ostyr.clamav.signature_age_seconds` UInt64,
+    `ostyr.clamav.freshclam_state` LowCardinality(String),
+    `file.hash.sha256` String
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
 ORDER BY (`tenant`, `@timestamp`)
-TTL toDateTime(`@timestamp`) + toIntervalDay(90)
+TTL toDateTime(least(greatest(if(`event.ingested` = toDateTime64(0, 3, 'UTC'), `@timestamp`, `event.ingested`), toDateTime64('1970-01-01 00:00:00.001', 3, 'UTC')), toDateTime64('2096-02-09 00:00:00', 3, 'UTC'))) + toIntervalDay(90)
 ;
 ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `@timestamp` DateTime64(3, 'UTC'),
@@ -334,7 +348,21 @@ ALTER TABLE `events`
     ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_gone` UInt64,
     ADD COLUMN IF NOT EXISTS `ostyr.exec_probe.container_unreadable` UInt64,
     ADD COLUMN IF NOT EXISTS `process.executable_cut` UInt8,
-    ADD COLUMN IF NOT EXISTS `service.name` String
+    ADD COLUMN IF NOT EXISTS `service.name` String,
+    ADD COLUMN IF NOT EXISTS `event.ingested` DateTime64(3, 'UTC'),
+    ADD COLUMN IF NOT EXISTS `ostyr.malware.name` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.malware.severity` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.malware.action` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.malware.error_code` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.malware.raw_path` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.scan.engine` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.scan.source` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `ostyr.clamav.findings` Array(LowCardinality(String)),
+    ADD COLUMN IF NOT EXISTS `ostyr.clamav.engine_version` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.clamav.database_version` String,
+    ADD COLUMN IF NOT EXISTS `ostyr.clamav.signature_age_seconds` UInt64,
+    ADD COLUMN IF NOT EXISTS `ostyr.clamav.freshclam_state` LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS `file.hash.sha256` String
 ;
 SELECT
     throwIf(countIf(name = '@timestamp' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column @timestamp is missing or not DateTime64(3, \'UTC\')'),
@@ -500,7 +528,21 @@ SELECT
     throwIf(countIf(name = 'ostyr.exec_probe.container_gone' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_gone is missing or not UInt64'),
     throwIf(countIf(name = 'ostyr.exec_probe.container_unreadable' AND type = 'UInt64') != 1, 'events column ostyr.exec_probe.container_unreadable is missing or not UInt64'),
     throwIf(countIf(name = 'process.executable_cut' AND type = 'UInt8') != 1, 'events column process.executable_cut is missing or not UInt8'),
-    throwIf(countIf(name = 'service.name' AND type = 'String') != 1, 'events column service.name is missing or not String')
+    throwIf(countIf(name = 'service.name' AND type = 'String') != 1, 'events column service.name is missing or not String'),
+    throwIf(countIf(name = 'event.ingested' AND type = 'DateTime64(3, \'UTC\')') != 1, 'events column event.ingested is missing or not DateTime64(3, \'UTC\')'),
+    throwIf(countIf(name = 'ostyr.malware.name' AND type = 'String') != 1, 'events column ostyr.malware.name is missing or not String'),
+    throwIf(countIf(name = 'ostyr.malware.severity' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.malware.severity is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.malware.action' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.malware.action is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.malware.error_code' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.malware.error_code is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.malware.raw_path' AND type = 'String') != 1, 'events column ostyr.malware.raw_path is missing or not String'),
+    throwIf(countIf(name = 'ostyr.scan.engine' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.scan.engine is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.scan.source' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.scan.source is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'ostyr.clamav.findings' AND type = 'Array(LowCardinality(String))') != 1, 'events column ostyr.clamav.findings is missing or not Array(LowCardinality(String))'),
+    throwIf(countIf(name = 'ostyr.clamav.engine_version' AND type = 'String') != 1, 'events column ostyr.clamav.engine_version is missing or not String'),
+    throwIf(countIf(name = 'ostyr.clamav.database_version' AND type = 'String') != 1, 'events column ostyr.clamav.database_version is missing or not String'),
+    throwIf(countIf(name = 'ostyr.clamav.signature_age_seconds' AND type = 'UInt64') != 1, 'events column ostyr.clamav.signature_age_seconds is missing or not UInt64'),
+    throwIf(countIf(name = 'ostyr.clamav.freshclam_state' AND type = 'LowCardinality(String)') != 1, 'events column ostyr.clamav.freshclam_state is missing or not LowCardinality(String)'),
+    throwIf(countIf(name = 'file.hash.sha256' AND type = 'String') != 1, 'events column file.hash.sha256 is missing or not String')
 FROM system.columns WHERE database = currentDatabase() AND table = 'events' FORMAT Null
 ;
 CREATE TABLE IF NOT EXISTS `metric_samples`

@@ -129,6 +129,13 @@ fn the_binary_serves_reloads_on_sighup_and_stops_on_sigterm_with_its_counters() 
     UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("{ip}:{port}"))?;
     let agent_spool = dir.path().join("agent/agent.spool");
     assert!(wait_until(|| fs::read_to_string(&agent_spool).is_ok_and(|text| text.contains("hello"))));
+    let stamped = fs::read_to_string(&agent_spool)?;
+    let event: serde_json::Value = serde_json::from_str(stamped.lines().next().ok_or("no event")?)?;
+    let ingested = event
+        .pointer("/event/ingested")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no ingested")?;
+    assert!(ingested > "2026-12-21", "{ingested}");
     let staging = dir.path().join("settings.staging");
     fs::write(&staging, settings_text(dir.path(), &ip, "rate_per_second: 7\n"))?;
     fs::rename(&staging, &settings)?;

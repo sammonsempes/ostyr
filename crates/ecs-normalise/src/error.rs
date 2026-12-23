@@ -117,6 +117,19 @@ pub enum WinSecError {
 
 
 #[derive(Debug, Error)]
+pub enum DefenderEventError {
+    #[error("invalid event: {0}")]
+    Event(#[from] SysmonError),
+    #[error("the provider is not Microsoft-Windows-Windows Defender")]
+    Provider,
+    #[error("the channel is not Microsoft-Windows-Windows Defender/Operational")]
+    Channel,
+    #[error("Defender event id {0} is not mapped")]
+    Unknown(u32),
+}
+
+
+#[derive(Debug, Error)]
 pub enum CaddyError {
     #[error("the line is not a valid Caddy access record ({category:?}, line {line}, column {column})")]
     Json { category: Category, line: usize, column: usize },
