@@ -7,14 +7,12 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::docker_logs::{
     add_counts, admit, age_cursors, cursor_base, cursor_names, docker_limits, docker_pause, docker_round, docker_spool_cap, first_follower,
     follow_counts, handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, progress_at, record_new, release_idle,
-    run_docker, scan_dir, share_lines, store_cursor, tick_budgets, tick_marked, DockerProgress, CURSOR_GRACE_ROUNDS, DOCKER_CURSOR_SUFFIX,
-    DOCKER_DISABLED_RECHECK_SECONDS, DOCKER_IDLE_RELEASE_ROUNDS, DOCKER_LINE_BYTES, DOCKER_SHORT_ID_CHARS, DOCKER_SPOOL_DIVISOR, MAX_DIR_ENTRIES,
-    MAX_STATE_ENTRIES, NO_CURSOR,
+    run_docker, scan_dir, share_lines, store_cursor, tick_budgets, tick_marked, DockerProgress, DOCKER_CURSOR_SUFFIX, NO_CURSOR,
 };
 use agent_linux::error::SourceError;
 use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, DockerNames, SourceSettings};
 use agent_linux::settings::{add_docker_subscriber, invalid_docker_logs_settings, open_settings_engine};
-use agent_linux::suricata::{tick_lines, SURICATA_TICK_LINES as DOCKER_TICK_LINES, UNSTORED};
+use agent_linux::suricata::{tick_lines, UNSTORED};
 use agent_linux::types::{SharedDocker, SharedSource};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
@@ -132,6 +130,33 @@ const MAX_EXCLUDED: usize = 64;
 
 
 const THREAD_NAME_LIMIT: usize = 15;
+
+
+const DOCKER_TICK_LINES: usize = 500;
+
+
+const SHORT_ID_CHARS: usize = 12;
+
+
+const DIR_ENTRY_CAP: usize = 4_096;
+
+
+const STATE_ENTRY_CAP: usize = 16_384;
+
+
+const IDLE_ROUNDS: u32 = 6;
+
+
+const GRACE_ROUNDS: u32 = 6;
+
+
+const DISABLED_RECHECK_SECONDS: u64 = 60;
+
+
+const SPOOL_DIVISOR: u64 = 16;
+
+
+const LINE_BYTES: usize = 131_072;
 
 
 pub struct Rig {
@@ -417,9 +442,9 @@ fn a_missing_containers_directory_a_symlinked_one_and_a_file_are_counted() -> Te
 fn a_directory_of_ten_thousand_entries_is_read_to_the_cap_and_counted() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
-    (0..MAX_DIR_ENTRIES + TWO as usize).try_for_each(|number| fs::write(rig.containers.join(format!("junk{number}")), ""))?;
+    (0..DIR_ENTRY_CAP + TWO as usize).try_for_each(|number| fs::write(rig.containers.join(format!("junk{number}")), ""))?;
     let (counts, held) = round(&rig, &enabled(&rig), None)?;
-    assert_eq!((counts.scan_truncated, counts.dir_refused), (1, MAX_DIR_ENTRIES as u64));
+    assert_eq!((counts.scan_truncated, counts.dir_refused), (1, DIR_ENTRY_CAP as u64));
     assert!(held.followers.is_empty());
     Ok(())
 }
@@ -509,7 +534,9 @@ fn an_idle_follower_gives_its_slot_to_a_waiting_container() -> TestResult {
     container(&rig, &id_of('a'), &records(1))?;
     let (_counts, first) = round(&rig, &settings, None)?;
     container(&rig, &id_of('b'), &records(1))?;
-    let held = (0..=DOCKER_IDLE_RELEASE_ROUNDS).try_fold(first, |kept, _| round(&rig, &settings, Some(kept)).map(|(_, next)| next))?;
+    let waited = (0..IDLE_ROUNDS).try_fold(first, |kept, _| round(&rig, &settings, Some(kept)).map(|(_, next)| next))?;
+    assert!(waited.followers.contains_key(&id_of('a')) && !waited.followers.contains_key(&id_of('b')));
+    let (_after, held) = round(&rig, &settings, Some(waited))?;
     assert!(held.followers.contains_key(&id_of('b')) && !held.followers.contains_key(&id_of('a')));
     let (counts, _held) = round(&rig, &settings, Some(held))?;
     assert_eq!(counts.files_over_cap, 1);
@@ -553,7 +580,7 @@ fn release_idle_keeps_growing_followers_and_frees_only_the_deficit() -> TestResu
                 DockerFollowed {
                     follower,
                     dir,
-                    idle_rounds: if index == 0 { 0 } else { DOCKER_IDLE_RELEASE_ROUNDS },
+                    idle_rounds: if index == 0 { 0 } else { IDLE_ROUNDS },
                     names: DockerNames::default(),
                     stored: UNSTORED,
                 },
@@ -579,7 +606,7 @@ fn a_removed_container_keeps_its_cursor_for_the_grace_rounds_then_loses_it() -> 
     fs::remove_dir_all(rig.containers.join(&id))?;
     let (_gone, mut kept) = round(&rig, &enabled(&rig), Some(held))?;
     assert!(kept.followers.is_empty());
-    (TWO..u64::from(CURSOR_GRACE_ROUNDS)).try_for_each(|_| {
+    (TWO..u64::from(GRACE_ROUNDS)).try_for_each(|_| {
         let (counts, next) = round(&rig, &enabled(&rig), Some(kept.clone()))?;
         kept = next;
         assert_eq!(counts.cursors_dropped, 0);
@@ -620,7 +647,7 @@ fn a_cursor_file_that_cannot_be_removed_is_counted() -> TestResult {
     let stuck = rig.dir.path().join(format!("{CURSOR_NAME}.{}", id_of('a')));
     fs::create_dir(&stuck)?;
     let state = BTreeMap::new();
-    let before: BTreeMap<String, u32> = BTreeMap::from([(id_of('a'), CURSOR_GRACE_ROUNDS)]);
+    let before: BTreeMap<String, u32> = BTreeMap::from([(id_of('a'), GRACE_ROUNDS)]);
     let (gone, counts) = age_cursors(&rig.env, &cursor_base(&rig.env)?, &Default::default(), &state, &before)?;
     assert_eq!((counts.cursor_failed, counts.cursors_dropped), (1, 0));
     assert!(gone.is_empty());
@@ -889,13 +916,13 @@ fn the_pure_rules_follow_the_task() -> TestResult {
         ),
         settings.interval_seconds - ELAPSED
     );
-    assert_eq!(docker_pause(&settings, ELAPSED), DOCKER_DISABLED_RECHECK_SECONDS);
+    assert_eq!(docker_pause(&settings, ELAPSED), DISABLED_RECHECK_SECONDS);
     assert_eq!(
         docker_spool_cap(&SourceSettings::default()),
-        SourceSettings::default().max_spool_bytes / DOCKER_SPOOL_DIVISOR
+        SourceSettings::default().max_spool_bytes / SPOOL_DIVISOR
     );
     let limits = docker_limits(THREE as usize);
-    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, DOCKER_LINE_BYTES));
+    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, LINE_BYTES));
     let names = cursor_names("cur", "id");
     assert_eq!((names.name.as_str(), names.temporary.as_str()), ("cur.id", "cur.id.tmp"));
     assert!(DOCKER_CURSOR_SUFFIX.starts_with('.') && THREAD_NAME_LIMIT > "docker-logs-round".len() - THREE as usize);
@@ -1324,7 +1351,7 @@ fn a_cursor_of_a_container_still_on_disk_is_never_aged_and_a_followed_one_neithe
     container(&rig, &id, &records(1))?;
     let (_counts, held) = round(&rig, &enabled(&rig), None)?;
     let base = cursor_base(&rig.env)?;
-    let before: BTreeMap<String, u32> = BTreeMap::from([(id.clone(), CURSOR_GRACE_ROUNDS)]);
+    let before: BTreeMap<String, u32> = BTreeMap::from([(id.clone(), GRACE_ROUNDS)]);
     let on_disk = std::collections::BTreeSet::from([id.as_str()]);
     let (gone, counts) = age_cursors(&rig.env, &base, &on_disk, &BTreeMap::new(), &before)?;
     assert!(gone.is_empty() && counts.cursors_dropped == 0);
@@ -1340,9 +1367,13 @@ fn a_cursor_of_a_container_still_on_disk_is_never_aged_and_a_followed_one_neithe
 fn a_state_directory_over_the_listing_cap_is_counted_truncated() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
-    (0..=MAX_STATE_ENTRIES).try_for_each(|number| fs::write(rig.dir.path().join(format!("junk-{number}")), ""))?;
-    let (_gone, counts) = age_cursors(&rig.env, &cursor_base(&rig.env)?, &Default::default(), &BTreeMap::new(), &BTreeMap::new())?;
-    assert_eq!(counts.scan_truncated, 1);
+    let junk = |number: usize| fs::write(rig.dir.path().join(format!("junk-{number}")), "");
+    let base = cursor_base(&rig.env)?;
+    let truncated = || age_cursors(&rig.env, &base, &Default::default(), &BTreeMap::new(), &BTreeMap::new()).map(|(_, counts)| counts.scan_truncated);
+    (1..STATE_ENTRY_CAP).try_for_each(junk)?;
+    assert_eq!(truncated()?, 0);
+    junk(0)?;
+    assert_eq!(truncated()?, 1);
     Ok(())
 }
 
@@ -2024,7 +2055,7 @@ fn a_replaced_log_is_named_before_its_cursor_is_overwritten() -> TestResult {
             .filter(|line| line.contains("docker log replaced, unread lines may be lost"))
             .collect();
         assert_eq!(named.len(), 1);
-        let short = id.get(..DOCKER_SHORT_ID_CHARS).ok_or("no short id")?;
+        let short = id.get(..SHORT_ID_CHARS).ok_or("no short id")?;
         assert!(named
             .iter()
             .all(|line| line.contains("WARN") && line.contains(&format!("container=\"{short}\" {numbers}"))));

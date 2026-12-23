@@ -5,7 +5,7 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::docker_logs::{docker_round, log_counts, store_cursor, DIR_FLAGS};
 use agent_linux::docker_names::{
     config_judged, count_keys, fault_counts, label_of, next_names, open_config, parse_names, read_bounded, read_names, NamesFault, CONFIG_FILE,
-    MAX_CONFIG_BYTES, MAX_LABELS, NAME_REFRESH_ROUNDS,
+    MAX_CONFIG_BYTES, MAX_LABELS,
 };
 use agent_linux::model::{DockerCounts, DockerEnv, DockerHeld, DockerLogsSettings, DockerNames};
 use rustix::fs::{open, Mode};
@@ -21,6 +21,12 @@ use tempfile::{tempdir, TempDir};
 
 
 const ID_CHARS: usize = 64;
+
+
+const REFRESH_ROUNDS: u32 = 30;
+
+
+const CONFIG_CAP: u64 = 1_048_576;
 
 
 pub const SECRET: &str = "SECRETMARK";
@@ -398,10 +404,7 @@ fn a_read_is_cut_at_the_cap_whatever_the_stream_holds() -> TestResult {
 
 #[test]
 fn the_handle_is_judged_on_kind_owner_links_device_and_size() -> TestResult {
-    assert_eq!(
-        config_judged(FILE_MODE, REGULAR, 1, (STORED_DEVICE, STORED_DEVICE), MAX_CONFIG_BYTES),
-        Ok(())
-    );
+    assert_eq!(config_judged(FILE_MODE, REGULAR, 1, (STORED_DEVICE, STORED_DEVICE), CONFIG_CAP), Ok(()));
     assert_eq!(config_judged(FILE_MODE, (NOBODY, NOBODY), 1, (STORED_DEVICE, STORED_DEVICE), 1), Ok(()));
     assert_eq!(
         config_judged(FIFO_MODE, REGULAR, 1, (STORED_DEVICE, STORED_DEVICE), 1),
@@ -420,7 +423,7 @@ fn the_handle_is_judged_on_kind_owner_links_device_and_size() -> TestResult {
         Err(NamesFault::Unreadable)
     );
     assert_eq!(
-        config_judged(FILE_MODE, REGULAR, 1, (STORED_DEVICE, STORED_DEVICE), MAX_CONFIG_BYTES + 1),
+        config_judged(FILE_MODE, REGULAR, 1, (STORED_DEVICE, STORED_DEVICE), CONFIG_CAP + 1),
         Err(NamesFault::TooBig)
     );
     Ok(())
@@ -530,7 +533,7 @@ fn names_are_read_again_every_refresh_round_and_a_failure_blanks_them() -> TestR
     let log = rig.containers.join(&id).join(format!("{id}-json.log"));
     let mut held = None;
     let mut seen = Vec::new();
-    for number in 1..=NAME_REFRESH_ROUNDS {
+    for number in 1..=REFRESH_ROUNDS {
         let (_counts, kept1) = round(&rig, held)?;
         held = Some(kept1);
         if number == 1 {
@@ -571,7 +574,7 @@ fn the_names_age_by_one_and_a_refresh_failure_leaves_them_empty() -> TestResult 
         (TWO as u32, Some("old"), DockerCounts::default())
     );
     let due = DockerNames {
-        age: NAME_REFRESH_ROUNDS - 1,
+        age: REFRESH_ROUNDS - 1,
         ..prior
     };
     let (fresh, _counts) = next_names(&directory, &id, due.clone());

@@ -10,7 +10,7 @@ use agent_linux::container_names::{
     MAX_CONTAINER_NAME_READS, NAME_BAD_JSON, NAME_DIR_REFUSED, NAME_DIR_UNREADABLE, NAME_MISMATCH, NAME_OVER_BUDGET, NAME_REFUSED, NAME_TOO_BIG,
     NAME_UNNAMED, NAME_UNREADABLE, NAME_UNVERIFIED,
 };
-use agent_linux::docker_names::{CONFIG_FILE, MAX_CONFIG_BYTES};
+use agent_linux::docker_names::CONFIG_FILE;
 use agent_linux::exec_events::{deliver_or_stop_with, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS};
 use agent_linux::file_events::OwnProcess;
 use agent_linux::model::{DockerLogsSettings, SourceSettings};
@@ -49,6 +49,9 @@ const SCOPE_LEVEL: u32 = 2;
 
 
 const ID_WIDTH: usize = 64;
+
+
+const CONFIG_CAP: u64 = 1_048_576;
 
 
 const SHOWN: usize = 12;
@@ -405,7 +408,7 @@ fn each_fault_is_one_word_and_the_event_is_still_written() -> TestResult {
         assert_eq!(text_fault(&rig, &text)?, word(expected), "{label}");
     }
     let path = rig.containers.join(&id).join(CONFIG_FILE);
-    File::create(&path)?.set_len(MAX_CONFIG_BYTES + 1)?;
+    File::create(&path)?.set_len(CONFIG_CAP + 1)?;
     assert_eq!(fault_of(&rig, &id)?, word(NAME_TOO_BIG));
     fs::remove_file(&path)?;
     assert_eq!(fault_of(&rig, &id)?, word(NAME_UNREADABLE));
