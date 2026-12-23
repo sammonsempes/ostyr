@@ -2,12 +2,12 @@ use crate::stage_support::{
     fake_hooks, fake_root, good, stage_keys_text, stage_now, stage_order, write_keys, RUNNING_CONTENT, STAGE_CONTENT, STAGE_FAR, STAGE_RUNNING,
     STAGE_SEED,
 };
-use crate::support::{append, lines, scoped_logging, setup, unused_root, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
+use crate::support::{append, captured_logs, lines, scoped_logging, setup, unused_root, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
 use agent_linux::app::{end_totals, run_linux_rooted, run_linux_with, source_paths, Injected, UpdateInjection};
-use agent_linux::blocking::CURSOR_THREAD;
+use agent_linux::blocking::{CURSOR_THREAD, JOURNAL_THREAD};
 use agent_linux::cursor::write_cursor;
 use agent_linux::dispatch::{AdminKind, AdminOrder, ADMIN_QUEUE};
 use agent_linux::error::{SensorError, SourceError};
@@ -984,6 +984,101 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
 "
         )
     );
+    Ok(())
+}
+
+
+fn canned_unusable_journal(
+    _spec: &agent_linux::model::JournalSpec,
+    sink: &mut agent_linux::types::JournalSink<'_>,
+) -> Result<agent_linux::model::JournalEnd, SourceError> {
+    [
+        r#""PRIORITY":"high","MESSAGE":"wired bad priority""#,
+        r#""MESSAGE":null"#,
+        r#""PRIORITY":"6","MESSAGE":"wired good entry""#,
+    ]
+    .iter()
+    .try_for_each(|members| {
+        let line = format!(r#"{{"__CURSOR":"{WIRED_CURSOR}","__REALTIME_TIMESTAMP":"1797096084055697","_TRANSPORT":"journal",{members}}}"#);
+        sink(crate::support::line_entry(line.as_bytes())?).map(|_| ())
+    })?;
+    Ok(agent_linux::model::JournalEnd::Exited(Some(0)))
+}
+
+
+/// The journal round on the caller's thread, where its log lines are captured; every other job on its own thread.
+fn journal_inline(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    if name == JOURNAL_THREAD {
+        job();
+        Ok(())
+    } else {
+        spawn_named(name, job)
+    }
+}
+
+
+#[test]
+fn the_entry_point_warns_once_for_a_round_with_unusable_fields() -> TestResult {
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{text}journal: {{enabled: true}}\n"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let mut ended = Err(SourceError::Settings("not run".to_owned()));
+    let logs = captured_logs(|| {
+        ended = runtime.block_on(run_linux_with(
+            &config,
+            1,
+            &|_| Box::pin(async {}),
+            no_systemctl,
+            std::future::pending(),
+            Injected {
+                desktop_root: unused_root(),
+                desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+                probe: probe_until_stopped,
+                spawn: journal_inline,
+                site: agent_linux::site_drain::production_site_config(),
+                journal: canned_unusable_journal,
+                install_root: PathBuf::from(NO_INSTALL_ROOT),
+                update: agent_linux::app::production_update(),
+                read_cgroup: agent_linux::kill::read_proc_file,
+            },
+        ));
+    })?;
+    ended?;
+    let warned: Vec<&str> = logs.lines().filter(|line| line.contains("journal round")).collect();
+    assert_eq!(warned.len(), 1);
+    assert!(warned
+        .iter()
+        .all(|line| line.contains("WARN") && line.contains("unusable=2") && line.contains("journal round kept entries with unusable fields")));
+    assert!(!logs.contains("a journal field is unusable"));
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(spooled.iter().filter(|line| line.contains("journald.journal")).count(), THREE as usize);
+    assert_eq!(spooled.iter().filter(|line| line.contains("journal_bad_")).count(), LEN_TWO);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_entry_point_holds_the_journal_round_to_its_literal_bounds() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let text = fs::read_to_string(&config)?;
+    for (bounds, accepted) in [
+        ("interval_seconds: 9", false),
+        ("max_entries_per_round: 10001", false),
+        ("interval_seconds: 10, max_entries_per_round: 10000", true),
+    ] {
+        fs::write(&config, format!("{text}journal: {{{bounds}}}\n"))?;
+        let ended = run_linux_rooted(&config, 1, &|_| Box::pin(async {}), no_systemctl, &unused_root()).await;
+        assert_eq!(ended.is_ok(), accepted, "{bounds}");
+        assert_eq!(
+            matches!(&ended, Err(SourceError::Settings(names)) if names.contains("journal.")),
+            !accepted,
+            "{bounds}: {ended:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1975,7 +2070,7 @@ fn the_production_injections_read_the_cgroup_with_the_production_reader() -> Tes
 }
 
 
-const APP_SOURCE: &str = include_str!("../../src/app.rs");
+pub const APP_SOURCE: &str = include_str!("../../src/app.rs");
 
 
 const ROOTED_FN: &str = "run_linux_rooted";

@@ -2,6 +2,9 @@
 
 pub mod admission;
 pub mod agent_dir;
+pub mod canary_line;
+pub mod canary_model;
+pub mod canary_visible;
 pub mod dirfs;
 pub mod epoch;
 pub mod error;

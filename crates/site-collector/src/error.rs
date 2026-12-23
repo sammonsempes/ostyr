@@ -244,3 +244,25 @@ pub enum KeaServeError {
     #[error("the round cap was reached")]
     RoundCap,
 }
+
+
+/// A refused canary line: fixed words only, never a byte of the line or a serde message, which repeats the peer's text.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CanaryLineError {
+    #[error("the canary line exceeds the line limit")]
+    Oversize,
+    #[error("the canary line nests too deep or holds too many elements")]
+    Shape,
+    #[error("the canary line is not an OpenCanary log line ({0:?})")]
+    NotJson(serde_json::error::Category),
+    #[error("the canary line holds a source that is not an address")]
+    BadAddress,
+    #[error("the canary line holds a port outside 1 to 65535")]
+    BadPort,
+    #[error("the canary line holds a logtype outside 1 to 999999")]
+    BadLogtype,
+    #[error("the canary event cannot be encoded")]
+    Encode,
+    #[error("the canary event is refused by the collector line contract")]
+    Contract(#[from] core_export::collector_line::CollectorLineError),
+}

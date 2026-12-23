@@ -108,6 +108,10 @@ pub type SharedDocker = Arc<ArcSwap<DockerLogsSettings>>;
 pub type StoreCursorFn = fn(&crate::model::SuricataEnv, &crate::suricata::StateNames, &ndr::model::Follower) -> Result<u64, SourceError>;
 
 
+/// Stores the cursor of a container's follower under the cursor base name and the container id, and returns 1 when the store failed, 0 when it held.
+pub type StoreDockerCursorFn = fn(&crate::model::DockerEnv, &str, &str, &ndr::model::Follower) -> Result<u64, SourceError>;
+
+
 /// Receives each line of a `journalctl` run; `Ok(false)` stops the run, an error ends it and is returned.
 pub type JournalSink<'sink> = dyn FnMut(crate::model::JournalEntry) -> Result<bool, SourceError> + 'sink;
 

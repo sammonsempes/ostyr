@@ -12,7 +12,7 @@ use serde_json::from_str;
 use serde_json::value::RawValue;
 use std::sync::LazyLock;
 use time::{OffsetDateTime, UtcOffset};
-use tracing::warn;
+use tracing::debug;
 
 
 pub const MODULE: &str = "journald";
@@ -176,7 +176,7 @@ pub fn field_of(raw: Option<&RawValue>) -> Field {
 
 /// A label for a mapped field that could not be used: its fixed name and the shape word, never its content.
 pub fn bad_label(name: &str, shown: &str) -> Label {
-    warn!(name, shown, "a journal field is unusable");
+    debug!(name, shown, "a journal field is unusable");
     (format!("{BAD_LABEL_PREFIX}{name}"), shown.to_string())
 }
 

@@ -49,6 +49,12 @@ const THREE_KINDS: usize = 3;
 const FOUR_KINDS: usize = 4;
 
 
+const FIVE_KINDS: usize = 5;
+
+
+const SIX_KINDS: usize = 6;
+
+
 const LINKS: u64 = 2;
 
 
@@ -910,6 +916,7 @@ fn collector_lines_never_take_the_spool_room_of_the_agents_own_exec_and_file_pro
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         spool: rig.env.spool.clone(),
         sending: rig.env.sending.clone(),
         lock: rig.env.lock.clone(),
@@ -1030,7 +1037,8 @@ fn the_kind_order_turns_by_one_each_round_so_a_kind_that_lost_the_room_comes_fir
     assert_eq!(first_name(kind_order(accounts(), TWO_LINES))?, "snmp-trap");
     assert_eq!(first_name(kind_order(accounts(), THREE_KINDS))?, "kea");
     assert_eq!(first_name(kind_order(accounts(), FOUR_KINDS))?, "redfish");
-    assert_eq!(first_name(kind_order(accounts(), KINDS.len()))?, "syslog");
+    assert_eq!(first_name(kind_order(accounts(), FIVE_KINDS))?, "canary");
+    assert_eq!(first_name(kind_order(accounts(), SIX_KINDS))?, "syslog");
     Ok(())
 }
 

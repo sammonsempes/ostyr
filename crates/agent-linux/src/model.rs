@@ -476,6 +476,7 @@ pub struct JournalCounts {
     pub refused: u64,
     pub oversized: u64,
     pub no_cursor: u64,
+    pub unusable: u64,
     pub spool_full: u64,
     pub deadline: u64,
     pub seek_failed: u64,
@@ -679,13 +680,14 @@ pub struct DockerNames {
 }
 
 
-/// One followed container: its log follower, the directory handle every open of its log goes through, and the rounds it has not grown.
+/// One followed container: its log follower, the directory handle every open of its log goes through, the rounds it has not grown and the position its cursor file holds.
 #[derive(Clone, Debug)]
 pub struct DockerFollowed {
     pub follower: ndr::model::Follower,
     pub dir: Arc<OwnedFd>,
     pub idle_rounds: u32,
     pub names: DockerNames,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -727,6 +729,7 @@ pub struct DockerEnv {
     pub line_limit: usize,
     pub spawn: SpawnFn,
     pub host: Option<String>,
+    pub store: crate::types::StoreDockerCursorFn,
 }
 
 

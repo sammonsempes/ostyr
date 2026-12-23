@@ -9,7 +9,7 @@ use crate::types::{JournalSink, SharedJournal, SharedSource};
 use agent_channel::types::{ClockFn, PauseFn};
 use core_export::ecs::to_json;
 use ecs_normalise::convert::Outcome;
-use ecs_normalise::journald::{is_cursor, parse_journal, MAX_CURSOR_BYTES};
+use ecs_normalise::journald::{is_cursor, parse_journal, BAD_LABEL_PREFIX, MAX_CURSOR_BYTES};
 use ecs_normalise::stream::MAX_LINE_BYTES;
 use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
 use std::ffi::OsString;
@@ -143,6 +143,7 @@ pub fn take_entry(round: &mut JournalRound, env: &JournalEnv, cap: u64, text: &s
                 round.counts.oversized += 1;
                 Ok(true)
             } else {
+                round.counts.unusable += u64::from(event.labels.keys().any(|key| key.starts_with(BAD_LABEL_PREFIX)));
                 round.chunk_bytes += json.len() + 1;
                 round.chunk.push(json);
                 if round.chunk_bytes >= MAX_JOURNAL_CHUNK_BYTES {
@@ -236,7 +237,7 @@ pub fn settle_round(env: &JournalEnv, round: &mut JournalRound, cap: u64, end: J
 }
 
 
-/// One round on the thread that runs it: the stored cursor, one `journalctl` run (one entry while the source is stalled), the chunks appended, the cursor stored after each append.
+/// One round on the thread that runs it: the stored cursor, one `journalctl` run (one entry while the source is stalled), the chunks appended, the cursor stored after each append, the counts logged once whatever the end.
 pub fn journal_round(env: &JournalEnv, settings: &JournalSettings, cap: u64, seconds: u64, stalled: bool) -> Result<JournalCounts, SourceError> {
     let (stored, invalid) = load_cursor(env, seconds);
     let entries = if stalled { 1 } else { settings.max_entries_per_round };
@@ -249,9 +250,10 @@ pub fn journal_round(env: &JournalEnv, settings: &JournalSettings, cap: u64, sec
         },
         ..JournalRound::default()
     };
-    let end = (env.run)(&spec, &mut |entry| feed(&mut round, env, cap, entry))?;
-    settle_round(env, &mut round, cap, end)?;
-    Ok(round.counts)
+    let ended = (env.run)(&spec, &mut |entry| feed(&mut round, env, cap, entry));
+    let settled = ended.and_then(|end| settle_round(env, &mut round, cap, end));
+    log_counts(&round.counts);
+    settled.map(|()| round.counts)
 }
 
 
@@ -297,7 +299,7 @@ pub fn note_faults(memory: JournalMemory, counts: &JournalCounts) -> JournalMemo
 }
 
 
-/// The counts of a round that lost something, as one warning with numbers only.
+/// The counts of a round, numbers only: one warning when it lost entries, one when it kept entries with unusable fields.
 pub fn log_counts(counts: &JournalCounts) {
     let lost = counts.refused
         + counts.oversized
@@ -311,6 +313,10 @@ pub fn log_counts(counts: &JournalCounts) {
         let (refused, oversized, no_cursor, spool_full) = (counts.refused, counts.oversized, counts.no_cursor, counts.spool_full);
         let (deadline, overrun) = (counts.deadline, counts.overrun);
         tracing::warn!(refused, oversized, no_cursor, spool_full, deadline, overrun, "journal round lost entries");
+    }
+    if counts.unusable > 0 {
+        let unusable = counts.unusable;
+        tracing::warn!(unusable, "journal round kept entries with unusable fields");
     }
 }
 
@@ -341,7 +347,6 @@ pub async fn run_journal(
             .ok()
             .transpose()
             .inspect_err(|error| tracing::error!(%error, "journal events not spooled, the agent stops"))?;
-            counts.iter().for_each(log_counts);
             spooled += counts.iter().map(|found| found.spooled).sum::<u64>();
             memory = counts.iter().fold(memory, note_faults);
         }
