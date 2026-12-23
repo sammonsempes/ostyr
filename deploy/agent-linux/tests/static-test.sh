@@ -12,6 +12,8 @@ AGENT_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
 readonly FILE_BUILD="${FILE_BUILD:-$AGENT_DIR/build.sh}"
 readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.sh}"
+readonly FILE_ISSUE="${FILE_ISSUE:-$REPO_DIR/deploy/compose/issue-agent.sh}"
+readonly FILE_INIT="${FILE_INIT:-$REPO_DIR/deploy/compose/init.sh}"
 readonly FILE_PROFILE="${FILE_PROFILE:-$REPO_DIR/lab/profiles/e2e-linux.setup.sh}"
 readonly PINNED_NIGHTLY=nightly-2026-11-08
 readonly STAGE_MARKER=.ostyr-agent-linux-stage
@@ -775,6 +777,63 @@ expect "mutant: the key line printed is caught" rd_mutant_is_caught print-key pr
 expect "mutant: an endpoint --option call added is caught" rd_mutant_is_caught option-call add_endpoint_option_call
 expect "mutant: an endpoint --password call added is caught" rd_mutant_is_caught password-call add_endpoint_password_call
 expect "mutant: a quoted --config endpoint call added is caught" rd_mutant_is_caught config-call add_endpoint_quoted_call
+
+keys_pins_hold() {
+    local install="$1" issue="$2" init="$3" file
+    for file in "$install" "$issue"; do
+        grep -qxF 'readonly MAX_KEYS_BYTES=1024' "$file" && grep -qxF 'readonly KEY_IDS=(routine-1 update-1 policy-1)' "$file" &&
+            grep -qxF 'readonly KEY_CLASSES=(routine sensitive sensitive)' "$file" &&
+            grep -qxF "readonly KEY_ACTIONS=('[ping, collect_status]' '[update]' '[change_policy]')" "$file" &&
+            grep -qxF 'readonly KEY_COUNT=3' "$file" && grep -qxF 'readonly KEYS_LINE_COUNT=19' "$file" && grep -qxF 'readonly LEGACY_KEYS_LINE_COUNT=7' "$file" || return 1
+    done
+    grep -qxF 'readonly COMMAND_KEY_IDS=(routine-1 update-1 policy-1)' "$init" && grep -qxF 'readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)' "$init" &&
+        grep -qxF "readonly COMMAND_KEY_ACTIONS=(\"\$ROUTINE_ACTIONS\" '[update]' '[change_policy]')" "$init" &&
+        grep -qxF "readonly ROUTINE_ACTIONS='[ping, collect_status]'" "$init" && grep -qxF 'readonly COMMAND_KEY_COUNT=3' "$init" &&
+        grep -qxF 'readonly COMMAND_KEY_LINES=19' "$init"
+}
+
+keys_mutant_is_caught() {
+    local name="$1" file="$2" expression="$3" mutated
+    mutated="$HARNESS/keys-mutant-$name.sh"
+    sed "$expression" "$REPO_DIR/deploy/$file" >"$mutated"
+    ! cmp -s "$mutated" "$REPO_DIR/deploy/$file" || return 1
+    case "$file" in
+    agent-linux/install.sh) ! keys_pins_hold "$mutated" "$FILE_ISSUE" "$FILE_INIT" ;;
+    compose/issue-agent.sh) ! keys_pins_hold "$FILE_INSTALL" "$mutated" "$FILE_INIT" ;;
+    *) ! keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$mutated" ;;
+    esac
+}
+
+expect "the three-key table and the 1024 cap are the same in install.sh, issue-agent.sh and init.sh" keys_pins_hold "$FILE_INSTALL" "$FILE_ISSUE" "$FILE_INIT"
+expect "mutant: the cap raised in install.sh only is caught" keys_mutant_is_caught cap-install agent-linux/install.sh 's/^readonly MAX_KEYS_BYTES=1024$/readonly MAX_KEYS_BYTES=2048/'
+expect "mutant: the cap raised in issue-agent.sh only is caught" keys_mutant_is_caught cap-issue compose/issue-agent.sh 's/^readonly MAX_KEYS_BYTES=1024$/readonly MAX_KEYS_BYTES=2048/'
+expect "mutant: the routine scope widened in install.sh is caught" keys_mutant_is_caught routine-wide agent-linux/install.sh "s/^readonly KEY_ACTIONS=('\[ping, collect_status\]'/readonly KEY_ACTIONS=('[ping, collect_status, update]'/"
+expect "mutant: the routine scope widened in init.sh is caught" keys_mutant_is_caught routine-wide-init compose/init.sh "s/^readonly ROUTINE_ACTIONS='\[ping, collect_status\]'/readonly ROUTINE_ACTIONS='[ping, collect_status, update]'/"
+expect "mutant: the update scope widened in issue-agent.sh is caught" keys_mutant_is_caught update-wide compose/issue-agent.sh "s/'\[update\]' '\[change_policy\]')/'[update, change_policy]' '[change_policy]')/"
+expect "mutant: a fourth key added to install.sh is caught" keys_mutant_is_caught fourth agent-linux/install.sh 's/^readonly KEY_COUNT=3$/readonly KEY_COUNT=4/'
+expect "mutant: update-1 class changed in init.sh is caught" keys_mutant_is_caught class-init compose/init.sh 's/^readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)$/readonly COMMAND_KEY_CLASSES=(routine routine sensitive)/'
+expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught swapped agent-linux/install.sh 's/^readonly KEY_IDS=(routine-1 update-1 policy-1)$/readonly KEY_IDS=(routine-1 policy-1 update-1)/'
+
+unit_text() {
+    sed -n "/<<'UNIT'/,/^UNIT\$/p" "$1" | sed '1d;$d'
+}
+
+unit_limits_open_files() {
+    [ "$(grep -c '^LimitNOFILE' "$1")" -eq 1 ] && unit_text "$1" | sed -n '/^\[Service\]$/,/^\[Install\]$/p' | grep -qx 'LimitNOFILE=8192'
+}
+
+unit_limit_mutant_is_caught() {
+    local name="$1" expression="$2" mutated
+    mutated="$HARNESS/unit-mutant-$name.sh"
+    sed "$expression" "$FILE_INSTALL" >"$mutated"
+    ! cmp -s "$mutated" "$FILE_INSTALL" && ! unit_limits_open_files "$mutated"
+}
+
+expect "the agent unit sets LimitNOFILE=8192 once, under [Service]" unit_limits_open_files "$FILE_INSTALL"
+expect "mutant: the unit without LimitNOFILE is caught" unit_limit_mutant_is_caught removed '/^LimitNOFILE=/d'
+expect "mutant: LimitNOFILE=infinity is caught" unit_limit_mutant_is_caught infinity 's/^LimitNOFILE=.*/LimitNOFILE=infinity/'
+expect "mutant: a second LimitNOFILE line is caught" unit_limit_mutant_is_caught twice '/^LimitNOFILE=/p'
+expect "mutant: LimitNOFILE added to the remote desktop unit is caught" unit_limit_mutant_is_caught rd-unit '/^PrivateTmp=yes$/i LimitNOFILE=8192'
 
 if [ "${1:-}" = "--built" ]; then
     stage="${2:?usage: static-test.sh --built <stage dir>}"

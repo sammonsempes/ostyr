@@ -38,6 +38,8 @@ readonly TENANT=acme
 readonly AGENT=host-1
 readonly SERVER=10.20.30.40:7443
 readonly KEY_ONE=1111111111111111111111111111111111111111111111111111111111111111
+readonly KEY_UPDATE=4444444444444444444444444444444444444444444444444444444444444444
+readonly KEY_POLICY=5555555555555555555555555555555555555555555555555555555555555555
 readonly KEY_TWO=2222222222222222222222222222222222222222222222222222222222222222
 readonly GOOD5="$HARNESS/bundle-good5"
 readonly MARKER_NAME=command-keys.issued
@@ -130,6 +132,8 @@ digest_of() {
 keys_text() {
     printf 'keys:\n  - id: routine-1\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
         "${1:-$KEY_ONE}" "${2:-1700000000}" "${3:-1800000000}" "${4:-[ping, collect_status]}"
+    printf '  - id: update-1\n    class: sensitive\n    public_key: %s\n    not_before: 1700000000\n    not_after: 1800000000\n    actions: [update]\n' "$KEY_UPDATE"
+    printf '  - id: policy-1\n    class: sensitive\n    public_key: %s\n    not_before: 1700000000\n    not_after: 1800000000\n    actions: [change_policy]\n' "$KEY_POLICY"
 }
 
 make_bundle_keys() {
@@ -371,6 +375,7 @@ RefuseManualStop=yes
 User=root
 Delegate=yes
 KillMode=control-group
+LimitNOFILE=8192
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
@@ -1132,6 +1137,8 @@ expect "the unit holds the prescribed settings and none of the refused ones" uni
 expect "the unit without RestartPreventExitStatus=78 is caught" unit_without_line_fails RestartPreventExitStatus=78
 expect "the unit without SuccessExitStatus=78 is caught" unit_without_line_fails SuccessExitStatus=78
 expect "the unit without RefuseManualStop=yes is caught" unit_without_line_fails RefuseManualStop=yes
+expect "the unit without LimitNOFILE=8192 is caught" unit_without_line_fails LimitNOFILE=8192
+expect "LimitNOFILE=infinity is caught" unit_mutant_fails 's/^LimitNOFILE=8192$/LimitNOFILE=infinity/'
 expect "RefuseManualStop=yes moved under [Service] is caught" unit_mutant_fails '/^RefuseManualStop=yes$/d; /^\[Service\]$/a RefuseManualStop=yes'
 expect "StartLimitIntervalSec=0 moved under [Service] is caught" unit_mutant_fails '/^StartLimitIntervalSec=0$/d; /^\[Service\]$/a StartLimitIntervalSec=0'
 expect "Restart=always moved under [Unit] is caught" unit_mutant_fails '/^Restart=always$/d; /^\[Unit\]$/a Restart=always'
@@ -1270,10 +1277,25 @@ expect "a 19-digit not_before above not_after is refused by name" keys5_mutant w
 expect "a CR in the keys file is refused by name" keys5_raw_mutant cr 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\r/')"
 expect "a tab in the keys file is refused by name" keys5_raw_mutant tab 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys:\t/')"
 expect "a comment in the keys file is refused by name" keys5_raw_mutant comment 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed 's/^keys:$/keys: # c/')"
-expect "a keys file without its last LF is refused by name" keys5_raw_mutant no_lf 'command-keys.yaml is not exactly 7 LF-terminated lines' "$(keys_text | head -c -1)"
-expect "a keys file with an eighth line is refused by name" keys5_raw_mutant eight_lines 'command-keys.yaml is not exactly 7 LF-terminated lines' "$(keys_text)\n\n"
-expect "a keys file over 512 bytes is refused by name" keys5_raw_mutant big 'command-keys.yaml is larger than 512 bytes' "$(keys_text)$(head -c 600 /dev/zero | tr '\0' ' ')"
+expect "a keys file without its last LF is refused by name" keys5_raw_mutant no_lf 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text | head -c -1)"
+expect "a keys file with a twentieth line is refused by name" keys5_raw_mutant eight_lines 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text)\n\n"
+expect "a keys file over 1024 bytes is refused by name" keys5_raw_mutant big 'command-keys.yaml is larger than 1024 bytes' "$(keys_text)$(head -c 1100 /dev/zero | tr '\0' ' ')"
 expect "a keys file with another id is refused by name" keys5_raw_mutant other_id 'command-keys.yaml line 2 is not' "$(keys_text | sed 's/routine-1/routine-2/')\n"
+expect "the routine-only keys file is refused by name with the rerun hint" keys5_raw_mutant legacy 'command-keys.yaml holds the routine key only: rerun init.sh' "$(keys_text | head -n 7)\n"
+expect "update-1 widened to update and change_policy is refused by name" keys5_raw_mutant update_wide 'command-keys.yaml line 13 is not the scope [update]' "$(keys_text | sed '13s/.*/    actions: [update, change_policy]/')\n"
+expect "update-1 with an empty scope is refused by name" keys5_raw_mutant update_empty 'command-keys.yaml line 13 is not the scope [update]' "$(keys_text | sed '13s/.*/    actions: []/')\n"
+expect "policy-1 with a wildcard scope is refused by name" keys5_raw_mutant policy_star 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '19s/.*/    actions: [*]/')\n"
+expect "the routine key carrying update is refused by name" keys5_mutant routine_update 'command-keys.yaml line 7 is not the scope [ping, collect_status]' "$KEY_ONE" 1700000000 1800000000 '[ping, collect_status, update]'
+expect "policy-1 carrying update is refused by name" keys5_raw_mutant policy_update 'command-keys.yaml line 19 is not the scope [change_policy]' "$(keys_text | sed '19s/.*/    actions: [update]/')\n"
+expect "update-1 and policy-1 swapped is refused by name" keys5_raw_mutant swapped 'command-keys.yaml line 8 is not the id update-1' "$(keys_text | sed '8s/.*/  - id: policy-1/;14s/.*/  - id: update-1/')\n"
+expect "a class changed to routine is refused by name" keys5_raw_mutant class_changed 'command-keys.yaml line 9 is not the class sensitive' "$(keys_text | sed '9s/.*/    class: routine/')\n"
+expect "the routine class changed to sensitive is refused by name" keys5_raw_mutant class_routine 'command-keys.yaml line 3 is not the class routine' "$(keys_text | sed '3s/.*/    class: sensitive/')\n"
+expect "a duplicate public key is refused by name" keys5_raw_mutant dup_key 'command-keys.yaml names one public key twice' "$(keys_text | sed "16s/.*/    public_key: $KEY_UPDATE/")\n"
+expect "a duplicate id is refused by name" keys5_raw_mutant dup_id 'command-keys.yaml line 14 is not the id policy-1' "$(keys_text | sed '14s/.*/  - id: update-1/')\n"
+expect "a fourth key is refused by name" keys5_raw_mutant fourth_key 'command-keys.yaml is not exactly 19 LF-terminated lines' "$(keys_text)\n  - id: fourth-1\n    class: sensitive\n    public_key: $KEY_ONE\n    not_before: 1\n    not_after: 2\n    actions: [update]\n"
+expect "a YAML alias in the keys file is refused by name" keys5_raw_mutant alias 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    class: *c/')\n"
+expect "a merge key in the keys file is refused by name" keys5_raw_mutant merge 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    <<: x/')\n"
+expect "a non-ASCII byte in the keys file is refused by name" keys5_raw_mutant non_ascii 'command-keys.yaml holds a byte outside the allowed set' "$(keys_text | sed '9s/.*/    class: sensitivé/')\n"
 expect "RefuseManualStop yes and no flag: no stop, the fixed line, exit 0, files staged" running_yes_no_flag
 expect "RefuseManualStop no: stop is called, no kill" running_no_stops
 expect "RefuseManualStop no and a failing stop is fatal, nothing replaced" running_no_stop_fails

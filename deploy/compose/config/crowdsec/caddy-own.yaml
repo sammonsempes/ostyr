@@ -1,0 +1,5 @@
+source: file
+filenames:
+  - /var/log/caddy-own/access.log
+labels:
+  type: caddy-own
