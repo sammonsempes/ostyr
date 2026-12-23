@@ -85,6 +85,9 @@ pub fn row_of(session: &str, requester: &str, asset: &str, opened: i64, closed: 
         frames,
         hash,
         bytes,
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 

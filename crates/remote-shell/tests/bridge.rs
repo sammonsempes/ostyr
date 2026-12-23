@@ -6,17 +6,17 @@ mod gate;
 
 
 use common::types::{TestError, TestResult};
-use core_pg::scope::{tenant_scope, TenantScope};
 use disk::{disk_with, stored, Disk, DiskState, Plan};
 use gate::{new_gate, open_gate, Gate, HANG_GUARD};
-use remote_shell::bridge::{close_stale, is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
+use remote_shell::bridge::{is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
 use remote_shell::bridge_model::{
     BridgeEvent, BridgeOutcome, Ends, PeerGone, RecordingEnd, RowClose, AUDIT_CLOSE_UNRECORDED, AUDIT_RECORDING_REFUSED, MAX_CLOSE_ATTEMPTS,
     MAX_TERMINAL_SIDE,
 };
 use remote_shell::error::{PolicyError, StoreError};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
-use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy};
+use remote_shell::open_store::CEILING_SECONDS;
+use remote_shell::policy::{policy_of, validate_policy, ShellPolicy, ValidatedPolicy};
 use remote_shell::recorder::{recorder_send, start_recorder, start_recorder_with};
 use remote_shell::recorder_model::{
     FinishReport, Recorder, RecorderError, RecorderSlots, SendFault, WriteReport, RECORDER_CHANNEL_FRAMES, RECORDER_FINISH_DEADLINE_SECONDS,
@@ -27,8 +27,8 @@ use remote_shell::recording_files_model::{FilesError, StartFault};
 use remote_shell::session::{session_step, CloseReason, SessionEvent, SessionState};
 use remote_shell::sign::SIGN_LIFETIME_SECONDS;
 use remote_shell::store::reason_token;
-use remote_shell::store_model::{Cell, CloseRecord, Param, SessionRow, Statement};
-use remote_shell::types::{FinishFn, Job, Row, Seconds, SyncFn};
+use remote_shell::store_model::{CloseRecord, OpenRow, SessionRow, SignedBounds};
+use remote_shell::types::{FinishFn, Job, Seconds, SyncFn};
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::VecDeque;
 use std::io;
@@ -84,9 +84,6 @@ const FRAMING_FRAMES: u64 = 2;
 
 
 const TWICE: i64 = 2;
-
-
-const STALE_CLOSED: u32 = 2;
 
 
 const COLS: u32 = 80;
@@ -146,7 +143,14 @@ const REFUSED_RESIZES: u32 = 4;
 const ESCAPES: &[u8] = b"\x1b[2J\x1b]0;title\x07\x1b[31mred";
 
 
-const LIMIT: Seconds = MAX + SIGN_LIFETIME_SECONDS + MAX_CLOCK_SKEW_SECONDS;
+const LOWERED_MAX: Seconds = 600;
+
+
+const EIGHT_HOURS: Seconds = 28_800;
+
+
+/// The ceiling of the policy and of the table's own CHECK, written out.
+const LARGEST_MAX: Seconds = 43_200;
 
 
 fn policy() -> Result<ValidatedPolicy, PolicyError> {
@@ -1440,59 +1444,57 @@ fn row(id: &str, opened_at: Seconds, closed_at: Option<Seconds>) -> SessionRow {
         recording_frames: None,
         recording_hash: None,
         recording_bytes: None,
+        recording_partial_hash: None,
+        recording_partial_bytes: None,
+        recording_deleted_at: None,
+    }
+}
+
+
+fn open(row: SessionRow, bounds: Option<(Seconds, Seconds)>) -> OpenRow {
+    OpenRow {
+        row,
+        bounds: bounds.map(|(expires_at, max_seconds)| SignedBounds { expires_at, max_seconds }),
     }
 }
 
 
 #[test]
-fn a_row_is_stale_only_when_open_and_strictly_past_its_longest_life() -> TestResult {
-    let policy = policy()?;
-    let open = row("a", START, None);
-    assert!(!is_stale(&open, &policy, START + LIMIT));
-    assert!(is_stale(&open, &policy, START + LIMIT + 1));
-    assert!(!is_stale(&row("b", START, Some(START + 1)), &policy, START + LIMIT * TWICE));
-    assert!(!is_stale(&row("c", i64::MAX - 1, None), &policy, i64::MAX));
+fn a_row_is_stale_strictly_past_its_own_signed_bounds() -> TestResult {
+    let expires_at = START + STEP + SIGN_LIFETIME_SECONDS;
+    for max_seconds in [1, LOWERED_MAX, EIGHT_HOURS, CEILING_SECONDS] {
+        let signed = open(row("a", START, None), Some((expires_at, max_seconds)));
+        let limit = expires_at + max_seconds + MAX_CLOCK_SKEW_SECONDS;
+        assert!(!is_stale(&signed, limit), "{max_seconds}");
+        assert!(is_stale(&signed, limit + 1), "{max_seconds}");
+        let closed = open(row("b", START, Some(START + 1)), Some((expires_at, max_seconds)));
+        assert!(!is_stale(&closed, limit + 1), "{max_seconds}");
+    }
     Ok(())
 }
 
 
-fn id_of(statement: &Statement) -> String {
-    match statement.params.first() {
-        Some(Param::Text(id)) => id.clone(),
-        _other => String::new(),
-    }
+#[test]
+fn a_row_with_no_signed_order_waits_for_the_largest_bounds() -> TestResult {
+    let unsigned = open(row("a", START, None), None);
+    let configured = validate_policy(&ShellPolicy::default(), "policy")?;
+    let policy_limit = START + i64::try_from(policy_of(&configured).max_duration_seconds)? + SIGN_LIFETIME_SECONDS + MAX_CLOCK_SKEW_SECONDS;
+    assert!(!is_stale(&unsigned, policy_limit + 1));
+    let limit = START + SIGN_LIFETIME_SECONDS + LARGEST_MAX + MAX_CLOCK_SKEW_SECONDS;
+    assert!(!is_stale(&unsigned, limit));
+    assert!(is_stale(&unsigned, limit + 1));
+    Ok(())
 }
 
 
-#[tokio::test]
-async fn the_sweep_closes_each_stale_row_once_abandoned_and_never_a_live_one() -> TestResult {
-    let policy = policy()?;
-    let scope: TenantScope = tenant_scope(TENANT)?;
-    let calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let now = START + LIMIT + 1;
-    let rows = vec![
-        row("stale-1", START, None),
-        row("live", now - 1, None),
-        row("done", START, Some(START + 1)),
-        row("stale-2", START, None),
-        row("stale-3", START, None),
-        row("stale-4", START, None),
-    ];
-    let mut exec = |_scope: &TenantScope, statement: Statement| {
-        let id = id_of(&statement);
-        calls.borrow_mut().push(id.clone());
-        let answer: Result<Vec<Row>, StoreError> = match id.as_str() {
-            "stale-3" => Ok(Vec::new()),
-            "stale-4" => Err(StoreError::BadCursor),
-            _other => Ok(vec![vec![Cell::Text(id)]]),
-        };
-        std::future::ready(answer)
-    };
-    let sweep = close_stale(&mut exec, &scope, &rows, &policy, now).await;
-    assert_eq!((sweep.closed, sweep.already_closed, sweep.failed), (STALE_CLOSED, 1, 1));
-    assert_eq!(calls.borrow().clone(), vec!["stale-1", "stale-2", "stale-3", "stale-4"]);
-    let again = close_stale(&mut exec, &scope, &[], &policy, now).await;
-    assert_eq!((again.closed, again.already_closed, again.failed), (0, 0, 0));
+#[test]
+fn a_deadline_that_overflows_is_never_stale() -> TestResult {
+    let late = |bounds| open(row("c", i64::MAX - 1, None), bounds);
+    let last_fitting = i64::MAX - LOWERED_MAX - MAX_CLOCK_SKEW_SECONDS;
+    assert!(!is_stale(&late(None), i64::MAX));
+    assert!(!is_stale(&late(Some((i64::MAX, LOWERED_MAX))), i64::MAX));
+    assert!(!is_stale(&late(Some((last_fitting + 1, LOWERED_MAX))), i64::MAX));
+    assert!(is_stale(&late(Some((last_fitting - 1, LOWERED_MAX))), i64::MAX));
     Ok(())
 }
 

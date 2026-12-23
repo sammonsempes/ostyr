@@ -10,7 +10,7 @@ use remote_shell::serve::{cursor_text, list_page, CLOSE_REASONS};
 use remote_shell::session::CloseReason;
 use remote_shell::store::{
     bytes_of, check_asset, close_of, decode_session, int_of, list_statement, reason_token, register_close, register_open, text_of, to_i64, CLOSE_SQL,
-    COL_BYTES, COL_HASH, COL_OPENED_AT, LIST_AFTER_SQL, LIST_SQL, MAX_PAGE, MIGRATIONS, MIGRATION_NAMESPACE, OPEN_SQL, STATE_SQL,
+    COL_BYTES, COL_HASH, COL_OPENED_AT, COL_PARTIAL_HASH, LIST_AFTER_SQL, LIST_SQL, MAX_PAGE, MIGRATIONS, MIGRATION_NAMESPACE, OPEN_SQL, STATE_SQL,
 };
 use remote_shell::store_model::{Cell, CloseRecord, Cursor, ListFilter, Param, SessionRow, Statement};
 use remote_shell::types::{ChainHash, Row, HASH_LEN};
@@ -49,7 +49,7 @@ const MEDIUM_PAGE: u32 = 7;
 const MAX_ROUNDS: usize = 40;
 
 
-const COLUMNS: usize = 10;
+const COLUMNS: usize = 13;
 
 
 const FIRST_OPTIONAL_COLUMN: usize = 5;
@@ -262,6 +262,9 @@ fn session_cells(row: &Stored) -> Row {
         optional_int_cell(row.frames),
         row.hash.clone().map_or(Cell::Null, Cell::Bytes),
         optional_int_cell(row.bytes),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 
@@ -748,12 +751,12 @@ fn the_second_migration_refuses_truncate_and_pins_the_reason_tokens() -> TestRes
 const THIRD_MIGRATION: usize = 2;
 
 
-const LAST_MIGRATION: usize = 12;
+const RECORDING_MIGRATION: usize = 12;
 
 
 #[test]
-fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
-    let last = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?;
+fn the_recording_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestResult {
+    let last = MIGRATIONS.get(RECORDING_MIGRATION).ok_or("no recording migration")?;
     assert_eq!(last.version, "rshell_0013");
     assert!(last.sql.contains("DROP CONSTRAINT IF EXISTS remote_shell_sessions_close_reason_token"));
     let listed = last
@@ -775,7 +778,7 @@ fn the_last_migration_relaxes_the_reason_tokens_to_every_rust_reason() -> TestRe
 /// The statements themselves run on a real PostgreSQL in `tests/recording-live.sh`.
 #[test]
 fn the_recording_migration_can_run_twice_and_compares_whole_rows_after_the_close() -> TestResult {
-    let sql = MIGRATIONS.get(LAST_MIGRATION).ok_or("no last migration")?.sql;
+    let sql = MIGRATIONS.get(RECORDING_MIGRATION).ok_or("no recording migration")?.sql;
     let count = |text: &str| sql.matches(text).count();
     assert_eq!(count("ADD COLUMN"), count("ADD COLUMN IF NOT EXISTS"));
     assert_eq!(count("CREATE INDEX"), count("CREATE INDEX IF NOT EXISTS"));
@@ -815,7 +818,8 @@ fn the_migrations_are_registered_in_order() -> TestResult {
             "rshell_0010",
             "rshell_0011",
             "rshell_0012",
-            "rshell_0013"
+            "rshell_0013",
+            "rshell_0014"
         ]
     );
     assert!(!MIGRATIONS.get(THIRD_MIGRATION).ok_or("no third migration")?.sql.is_empty());
@@ -922,6 +926,9 @@ fn good_row() -> Row {
         Cell::Null,
         Cell::Null,
         Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 
@@ -940,7 +947,11 @@ fn a_row_of_the_wrong_shape_is_a_bad_row() -> TestResult {
     assert!(decode_session(&good_row()).is_ok());
     assert!(matches!(decode_session(&Vec::new()), Err(StoreError::BadRow { .. })));
     for index in 0..COLUMNS {
-        let wrong = if index == COL_HASH { Cell::Int(1) } else { Cell::Bytes(Vec::new()) };
+        let wrong = if [COL_HASH, COL_PARTIAL_HASH].contains(&index) {
+            Cell::Int(1)
+        } else {
+            Cell::Bytes(Vec::new())
+        };
         assert!(matches!(decode_session(&replaced(index, wrong)), Err(StoreError::BadRow { .. })));
         let nulled = decode_session(&replaced(index, Cell::Null));
         assert_eq!(nulled.is_err(), index < FIRST_OPTIONAL_COLUMN);
@@ -1124,6 +1135,25 @@ fn every_statement_is_scoped_by_the_tenant() -> TestResult {
         assert!(sql.contains("WHERE tenant = $1 AND"), "{sql}");
     }
     assert!(OPEN_SQL.contains("VALUES ($1,"));
+    Ok(())
+}
+
+
+#[test]
+fn the_list_statements_are_pinned_whole() -> TestResult {
+    assert_eq!(
+        LIST_SQL,
+        "SELECT session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, recording_bytes, \
+         recording_partial_hash, recording_partial_bytes, recording_deleted_at FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) \
+         AND ($3 = '' OR requester = $3) AND (NOT $4 OR closed_at IS NULL) ORDER BY opened_at DESC, session_id DESC LIMIT $5"
+    );
+    assert_eq!(
+        LIST_AFTER_SQL,
+        "SELECT session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, recording_bytes, \
+         recording_partial_hash, recording_partial_bytes, recording_deleted_at FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) \
+         AND ($3 = '' OR requester = $3) AND (NOT $4 OR closed_at IS NULL) AND (opened_at, session_id) < ($6, $7) ORDER BY opened_at DESC, \
+         session_id DESC LIMIT $5"
+    );
     Ok(())
 }
 

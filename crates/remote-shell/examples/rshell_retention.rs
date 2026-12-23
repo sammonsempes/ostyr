@@ -1,9 +1,12 @@
-//! Usage: `rshell_retention sql <due | mark | kept> | sweep <pg.yaml> <dir> <audit.log> <now> <tenant>...`; one retention tick over the real store and audit log, for the live proof.
+//! Usage: `rshell_retention sql <due | mark | kept | open | abandoned> | sweep <pg.yaml> <dir> <audit.log> <now> <tenant>... | stale <pg.yaml> <dir> <now> <tenant>`; one retention tick, or one sweep of abandoned sessions, over the real store, for the live proof.
 use core_audit::log::open_file_log;
 use core_pg::connect::connect;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::parse_settings;
 use remote_shell::backend::pg_execute;
+use remote_shell::bridge::close_stale;
+use remote_shell::bridge_model::StaleParts;
+use remote_shell::open_store::{open_rows, CLOSE_ABANDONED_SQL, OPEN_ROWS_SQL};
 use remote_shell::recording_files::open_recording_dir;
 use remote_shell::retention::{sweep_recordings, DUE_SQL, KEPT_IDS_SQL, MARK_DELETED_SQL};
 use remote_shell::retention_model::SweepParts;
@@ -14,12 +17,42 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_postgres::Client;
 
 
-const USAGE: &str = "usage: rshell_retention sql <due | mark | kept> | sweep <pg.yaml> <dir> <audit.log> <now> <tenant>...";
+const USAGE: &str = "usage: rshell_retention sql <due | mark | kept | open | abandoned> | sweep <pg.yaml> <dir> <audit.log> <now> <tenant>... | stale <pg.yaml> <dir> <now> <tenant>";
 
 
 const DEADLINE: Duration = Duration::from_secs(30);
+
+
+fn register_link(client: Arc<Client>) -> impl FnMut(&TenantScope, Statement) -> StoreFuture + Send {
+    move |scope: &TenantScope, wanted: Statement| -> StoreFuture {
+        let (held, bound) = (Arc::clone(&client), scope.clone());
+        Box::pin(async move { pg_execute(&held, DEADLINE, bound, wanted).await })
+    }
+}
+
+
+/// Lists the tenant's open rows and closes the stale ones, as the platform's tick does.
+fn stale(settings_file: &str, directory: &str, now: Seconds, tenant: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = parse_settings(&std::fs::read_to_string(settings_file)?, settings_file)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let mut exec = register_link(Arc::new(runtime.block_on(connect(&settings))?));
+    let dir = open_recording_dir(Path::new(directory))?;
+    let scope = tenant_scope(tenant)?;
+    let open = runtime.block_on(open_rows(&mut exec, &scope))?;
+    writeln!(
+        stdout(),
+        "open {tenant} rows={} skipped={} truncated={}",
+        open.rows.len(),
+        open.skipped,
+        open.truncated
+    )?;
+    let parts = StaleParts { dir: &dir, exec: &mut exec };
+    let swept = runtime.block_on(close_stale(parts, &scope, &open.rows, now));
+    Ok(writeln!(stdout(), "stale {tenant} {swept:?}")?)
+}
 
 
 fn sweep(settings_file: &str, directory: &str, audit_file: &str, now: Seconds, tenants: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -33,10 +66,7 @@ fn sweep(settings_file: &str, directory: &str, audit_file: &str, now: Seconds, t
         .iter()
         .map(|tenant| tenant_scope(tenant))
         .collect::<Result<Vec<TenantScope>, _>>()?;
-    let mut exec = move |scope: &TenantScope, wanted: Statement| -> StoreFuture {
-        let (held, bound) = (Arc::clone(&client), scope.clone());
-        Box::pin(async move { pg_execute(&held, DEADLINE, bound, wanted).await })
-    };
+    let mut exec = register_link(client);
     let parts = SweepParts {
         gate: &gate,
         dir: &dir,
@@ -55,11 +85,18 @@ fn sweep(settings_file: &str, directory: &str, audit_file: &str, now: Seconds, t
 fn dispatch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args {
         [verb, name] if verb == "sql" => {
-            let found = [("due", DUE_SQL), ("mark", MARK_DELETED_SQL), ("kept", KEPT_IDS_SQL)];
+            let found = [
+                ("due", DUE_SQL),
+                ("mark", MARK_DELETED_SQL),
+                ("kept", KEPT_IDS_SQL),
+                ("open", OPEN_ROWS_SQL),
+                ("abandoned", CLOSE_ABANDONED_SQL),
+            ];
             let (_name, sql) = found.iter().find(|(known, _sql)| known == name).ok_or(USAGE)?;
             Ok(writeln!(stdout(), "{sql}")?)
         }
         [verb, settings, directory, audit, now, tenants @ ..] if verb == "sweep" => sweep(settings, directory, audit, now.parse()?, tenants),
+        [verb, settings, directory, now, tenant] if verb == "stale" => stale(settings, directory, now.parse()?, tenant),
         _ => Err(USAGE.into()),
     }
 }

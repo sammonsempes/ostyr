@@ -151,6 +151,9 @@ fn row_at(now: Seconds) -> SessionRow {
         recording_frames: None,
         recording_hash: None,
         recording_bytes: None,
+        recording_partial_hash: None,
+        recording_partial_bytes: None,
+        recording_deleted_at: None,
     }
 }
 

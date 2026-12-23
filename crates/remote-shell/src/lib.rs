@@ -34,6 +34,8 @@ pub mod recording;
 pub mod recording_cli;
 pub mod recording_files;
 pub mod recording_files_model;
+pub mod recording_read;
+pub mod recording_read_model;
 pub mod recording_start;
 pub mod request;
 pub mod request_model;

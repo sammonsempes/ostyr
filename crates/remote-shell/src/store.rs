@@ -13,7 +13,7 @@ use std::future::Future;
 pub const MIGRATION_NAMESPACE: &str = "remote_shell";
 
 
-pub const MIGRATIONS: [Migration; 13] = [
+pub const MIGRATIONS: [Migration; 14] = [
     Migration {
         version: "rshell_0001",
         sql: include_str!("../migrations/rshell_0001.sql"),
@@ -66,6 +66,10 @@ pub const MIGRATIONS: [Migration; 13] = [
         version: "rshell_0013",
         sql: include_str!("../migrations/rshell_0013.sql"),
     },
+    Migration {
+        version: "rshell_0014",
+        sql: include_str!("../migrations/rshell_0014.sql"),
+    },
 ];
 
 
@@ -105,6 +109,15 @@ pub const COL_HASH: usize = 8;
 pub const COL_BYTES: usize = 9;
 
 
+pub const COL_PARTIAL_HASH: usize = 10;
+
+
+pub const COL_PARTIAL_BYTES: usize = 11;
+
+
+pub const COL_DELETED_AT: usize = 12;
+
+
 pub const COL_STATE_CLOSED_AT: usize = 0;
 
 
@@ -140,19 +153,19 @@ pub const STATE_SQL: &str = "SELECT closed_at, opened_at, requester, asset, tick
 
 /// Params: `$2` asset or empty, `$3` requester or empty, `$4` open only, `$5` limit.
 pub const LIST_SQL: &str = "SELECT session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, \
-    recording_bytes FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) AND ($3 = '' OR requester = $3) \
+    recording_bytes, recording_partial_hash, recording_partial_bytes, recording_deleted_at FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) AND ($3 = '' OR requester = $3) \
     AND (NOT $4 OR closed_at IS NULL) ORDER BY opened_at DESC, session_id DESC LIMIT $5";
 
 
 /// Params: `$2` session id; one session of the tenant, in the columns of `LIST_SQL`.
 pub const SESSION_SQL: &str = "SELECT session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, \
-    recording_bytes FROM remote_shell_sessions WHERE tenant = $1 AND session_id = $2";
+    recording_bytes, recording_partial_hash, recording_partial_bytes, recording_deleted_at FROM remote_shell_sessions WHERE tenant = $1 AND session_id = $2";
 
 
 /// As `LIST_SQL` plus `$6` and `$7`, the opened_at and session id the page starts strictly after.
 pub const LIST_AFTER_SQL: &str =
     "SELECT session_id, requester, asset, ticket, opened_at, closed_at, close_reason, recording_frames, recording_hash, \
-    recording_bytes FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) AND ($3 = '' OR requester = $3) \
+    recording_bytes, recording_partial_hash, recording_partial_bytes, recording_deleted_at FROM remote_shell_sessions WHERE tenant = $1 AND ($2 = '' OR asset = $2) AND ($3 = '' OR requester = $3) \
     AND (NOT $4 OR closed_at IS NULL) AND (opened_at, session_id) < ($6, $7) ORDER BY opened_at DESC, session_id DESC LIMIT $5";
 
 
@@ -428,6 +441,11 @@ pub fn decode_session(row: &Row) -> Result<SessionRow, StoreError> {
             .map(|found| bytes_of(found, "recording_hash"))
             .transpose()?,
         recording_bytes: optional_int(row, COL_BYTES, "recording_bytes")?,
+        recording_partial_hash: cell(row, COL_PARTIAL_HASH, "recording_partial_hash")?
+            .map(|found| bytes_of(found, "recording_partial_hash"))
+            .transpose()?,
+        recording_partial_bytes: optional_int(row, COL_PARTIAL_BYTES, "recording_partial_bytes")?,
+        recording_deleted_at: optional_int(row, COL_DELETED_AT, "recording_deleted_at")?,
     })
 }
 

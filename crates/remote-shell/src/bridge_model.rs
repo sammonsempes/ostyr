@@ -1,10 +1,11 @@
+use crate::error::StoreError;
 use crate::policy::ValidatedPolicy;
 use crate::recorder_model::{Recorder, SendFault};
 use crate::recording::{FrameChain, Header, RecordingError};
-use crate::recording_files_model::StartFault;
+use crate::recording_files_model::{FilesError, RecordingDir, StartFault};
 use crate::session::{CloseReason, SessionState};
 use crate::types::{
-    BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EndNotice, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink,
+    BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EndNotice, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, StoreExec, TerminalSink,
 };
 use std::time::Duration;
 use thiserror::Error;
@@ -143,9 +144,32 @@ pub struct Live<'run> {
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What one stale sweep needs from the platform: the held directory and a store.
+pub struct StaleParts<'run, 'store> {
+    pub dir: &'run RecordingDir,
+    pub exec: &'run mut StoreExec<'store>,
+}
+
+
+/// Why a stale row stays open until the next sweep.
+#[derive(Debug, Error)]
+pub enum StaleError {
+    #[error(transparent)]
+    Files(#[from] FilesError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+
+/// `closed` counts every row closed; the next four say how many of them closed with no partial hash, and why. The last three stay as they were.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaleSweep {
     pub closed: u32,
+    pub abandoned_no_file: u32,
+    pub no_header: u32,
+    pub not_regular: u32,
+    pub foreign: u32,
     pub already_closed: u32,
+    pub bad_id: u32,
     pub failed: u32,
 }
