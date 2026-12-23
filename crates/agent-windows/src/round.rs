@@ -90,7 +90,7 @@ pub fn spool_defender_line(env: &mut PollEnv<'_>, blocked: &mut bool) -> Result<
         *blocked = true;
         Ok(DefenderStep::NoRoom)
     } else {
-        let line = defender_once(&mut *env.run);
+        let line = defender_once(&mut *env.run, env.now);
         let pending = pending_bytes(env.spool).map_err(PollError::SpoolSize)?;
         let lines = [line];
         let room = fits(pending, &lines, limit);

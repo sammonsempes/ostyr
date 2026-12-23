@@ -1,12 +1,13 @@
 //! The pending marker, the held image and the start recovery of the Windows update swap (W13B3B); nothing here swaps a file yet.
 
+use crate::envelope::OwnLine;
 use crate::install::hex_text;
 use crate::policy::WORD_STATE_UNREADABLE;
-use crate::types::{IdentityFn, OpenFn, ProtectFn, ReopenFn};
+use crate::types::{IdentityFn, OpenFn, ProtectFn, ReopenFn, SpoolLine};
 use crate::update_stage::{
     entry_exists, harden_create, read_capped, release_version_key, remove_if_present, HIGHEST_FILE, MAX_VERSION_FILE_BYTES, PENDING_FILE, UPDATE_DIR,
 };
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,9 @@ use sys_windows::pe_version::MAX_FILE_BYTES;
 use sys_windows::service_plan::executable_digest;
 use sys_windows::types::ProtectedDir;
 use tracing::{error, info, warn};
+
+
+pub const UPDATE_STATE_DATASET: &str = "ostyr.agent.update";
 
 
 pub const PREVIOUS_FILE: &str = "ostyr-agent-windows.previous.exe";
@@ -346,21 +350,21 @@ pub fn rename_in(held: &ProtectedDir, from: &str, to: &str) -> io::Result<()> {
 }
 
 
-/// The spool line of an update state at start; the word is a closed one.
-pub fn update_line(word: &str) -> String {
-    json!({"event": {"kind": "state", "dataset": "ostyr.agent.update"}, "agent": {"update": {"state": word}}}).to_string()
+/// The fields of an update state with no detail; the word is a closed one.
+pub fn update_fields(word: &str) -> Map<String, Value> {
+    Map::from_iter([("agent".to_owned(), json!({"update": {"state": word}}))])
 }
 
 
-fn spool_logged(spool_line: &mut dyn FnMut(String) -> io::Result<bool>, word: &str) {
-    if let Err(failure) = spool_line(update_line(word)) {
+fn spool_logged(spool_line: SpoolLine<'_>, word: &str) {
+    if let Err(failure) = spool_line(OwnLine::AgentUpdate, update_fields(word)) {
         error!(kind = ?failure.kind(), word, "update state line not spooled");
     }
 }
 
 
 /// Start recovery (binding 6), under the agent lock and before the reaper: only an image at the installed program path decides, so a console run or `isolation release` from another place never undoes an install.
-pub fn update_start(paths: (&Path, &str), tools: (OpenFn, ProtectFn), image: &HeldImage, spool_line: &mut dyn FnMut(String) -> io::Result<bool>) {
+pub fn update_start(paths: (&Path, &str), tools: (OpenFn, ProtectFn), image: &HeldImage, spool_line: SpoolLine<'_>) {
     let (state_dir, program) = paths;
     let update = state_dir.join(UPDATE_DIR);
     match entry_exists(&update.join(PENDING_FILE)) {

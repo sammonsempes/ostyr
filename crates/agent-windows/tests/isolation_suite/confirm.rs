@@ -10,6 +10,7 @@ use agent_channel::blocking::spawn_named;
 use agent_channel::model::Executors;
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
+use agent_windows::envelope::OwnLine;
 use agent_windows::install::hex_text;
 use agent_windows::metrics_system::no_metrics;
 use agent_windows::serve::{forward_healthy, spawn_relay, start_watch, start_with_isolation, ServeError, NO_HOOKS};
@@ -20,6 +21,7 @@ use agent_windows::update_confirm::{
 };
 use agent_windows::update_install::{render_pending, HeldImage, PendingMarker, PREVIOUS_FILE};
 use agent_windows::update_stage::StageEnv;
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -48,6 +50,12 @@ const MAX_BLOCKS: u32 = 400;
 
 
 const CREATED: u64 = 1_700_000_000;
+
+
+const WATCH_SECOND: u64 = 1_766_448_123;
+
+
+const WATCH_TIME: &str = "2025-12-23T00:02:03Z";
 
 
 const OTHER_VERSION: &str = "999.9.9";
@@ -79,8 +87,36 @@ fn plant(state: &Path, marker: &PendingMarker) -> TestResult {
 }
 
 
+fn watch_clock() -> u64 {
+    WATCH_SECOND
+}
+
+
+/// The only `ostyr.agent.update` line of the spool, whole.
+fn update_line_of(spool: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    let lines: Vec<Value> = fs::read_to_string(spool)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let mut found = lines
+        .into_iter()
+        .filter(|line| line.pointer("/event/dataset") == Some(&json!("ostyr.agent.update")));
+    let line = found.next().ok_or("no update line")?;
+    assert!(found.next().is_none(), "more than one update line");
+    Ok(line)
+}
+
+
+fn dated_update(update: Value) -> Value {
+    json!({
+        "@timestamp": WATCH_TIME,
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "state", "dataset": "ostyr.agent.update"},
+        "agent": {"update": update},
+    })
+}
+
+
 fn plain_stage(stage: &mut StageEnv) {
     stage.protect = isolation::protect_plain;
+    stage.now = watch_clock;
     match isolation::fake_swap(&stage.state_dir) {
         Ok(swap) => stage.swap = swap,
         Err(error) => tracing::error!(%error, "the fixture program directory was not made"),
@@ -190,7 +226,10 @@ fn the_first_answered_heartbeat_confirms_the_install_through_the_production_wiri
         isolation::OLD_IMAGE
     );
     assert!(made.state.join("program").join(PREVIOUS_FILE).is_file());
-    assert!(fs::read_to_string(&made.spool)?.contains(STATE_CONFIRMED));
+    assert_eq!(
+        update_line_of(&made.spool)?,
+        dated_update(json!({"state": STATE_CONFIRMED, "version": AGENT_WINDOWS_VERSION}))
+    );
     Ok(())
 }
 
@@ -210,8 +249,10 @@ fn a_silent_channel_rolls_back_from_the_watchdog_thread_while_the_runtime_is_hun
         fs::read_to_string(made.state.join("update").join("rolled_back"))?,
         format!("{AGENT_WINDOWS_VERSION}\n")
     );
-    let spooled = fs::read_to_string(&made.spool)?;
-    assert!(spooled.contains("update_rolled_back") && spooled.contains(REASON_WATCHDOG), "{spooled}");
+    assert_eq!(
+        update_line_of(&made.spool)?,
+        dated_update(json!({"state": "update_rolled_back", "reason": REASON_WATCHDOG, "version": AGENT_WINDOWS_VERSION}))
+    );
     Ok(())
 }
 
@@ -339,8 +380,8 @@ fn a_confirm_that_cannot_clear_the_marker_says_nothing_and_keeps_running() -> Te
     fs::remove_file(root.path().join("update").join("pending"))?;
     fs::create_dir(root.path().join("update").join("pending"))?;
     let mut lines = Vec::new();
-    let mut spool_line = |line: String| {
-        lines.push(line);
+    let mut spool_line = |kind: OwnLine, _fields: Map<String, Value>| {
+        lines.push(kind);
         Ok(true)
     };
     assert_eq!(settle_verdict(&stage, &held, &marker, Verdict::Confirm, &mut spool_line), Gate::Go);

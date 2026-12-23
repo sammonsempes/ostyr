@@ -1,5 +1,6 @@
 //! The winget update run: one fixed command as SYSTEM, its table parsed by `patch-inventory`, spooled as update lines and one summary line.
 
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::model::{RunEnd, RunRequest};
 use crate::types::Runner;
 use crate::winget_find::{finding_name, FindError, Located};
@@ -92,14 +93,15 @@ pub fn winget_environment(vclibs_dir: &str) -> [(&str, &str); ENVIRONMENT_PAIRS]
 }
 
 
+/// The column name of a skip reason under `ostyr.update.skipped.`.
 pub fn skip_name(skip: WingetSkip) -> &'static str {
     match skip {
-        WingetSkip::Malformed => "winget_malformed",
-        WingetSkip::UnknownInstalledVersion => "winget_unknown_installed_version",
-        WingetSkip::Duplicate => "winget_duplicate",
-        WingetSkip::Truncated => "winget_truncated",
-        WingetSkip::LineTooLong => "winget_line_too_long",
-        WingetSkip::ControlCharacters => "winget_control_characters",
+        WingetSkip::Malformed => "malformed",
+        WingetSkip::UnknownInstalledVersion => "unknown_version",
+        WingetSkip::Duplicate => "duplicate",
+        WingetSkip::Truncated => "truncated",
+        WingetSkip::LineTooLong => "line_too_long",
+        WingetSkip::ControlCharacters => "control_characters",
     }
 }
 
@@ -149,12 +151,10 @@ pub fn update_line(run_id: u64, update: &Update) -> String {
         "security": update.security,
         "origin": ORIGIN,
     });
-    json!({
-        "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_UPDATE},
-        "package": package,
-        "ostyr": {"update": details},
-    })
-    .to_string()
+    let mut fields = Map::new();
+    fields.insert("package".to_owned(), Value::Object(package));
+    fields.insert("ostyr".to_owned(), json!({"update": details}));
+    own_line(OwnLine::Updates, run_stamp(run_id), fields)
 }
 
 
@@ -177,13 +177,10 @@ pub fn summary_line(facts: &SummaryFacts) -> String {
     }
     if facts.preamble_lines > 0 {
         details.insert("preamble_lines".to_owned(), json!(facts.preamble_lines));
-        details.insert("stale_source".to_owned(), json!(true));
     }
-    json!({
-        "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_SUMMARY},
-        "ostyr": {"update": details},
-    })
-    .to_string()
+    let mut fields = Map::new();
+    fields.insert("ostyr".to_owned(), json!({"update": details}));
+    own_line(OwnLine::UpdatesSummary, run_stamp(facts.run_id), fields)
 }
 
 

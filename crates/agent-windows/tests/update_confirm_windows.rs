@@ -5,10 +5,12 @@
 mod types;
 
 
+use agent_windows::envelope::OwnLine;
 use agent_windows::install::hex_text;
 use agent_windows::update_confirm::{gate_image, reap_failed, ConfirmOps, Gate, FAILED_FILE, PRODUCTION_CONFIRM};
 use agent_windows::update_install::{open_held, read_pending, render_pending, HeldImage, PendingMarker, PREVIOUS_FILE};
 use agent_windows::update_swap::{production_swap, SwapEnv, PROGRAM_FILE};
+use serde_json::{Map, Value};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -127,8 +129,8 @@ fn the_real_calls_count_two_starts_then_roll_back_the_third_by_two_renames_in_a_
         ..PRODUCTION_CONFIRM
     };
     let mut lines = Vec::new();
-    let mut spool = |line: String| -> io::Result<bool> {
-        lines.push(line);
+    let mut spool = |kind: OwnLine, fields: Map<String, Value>| -> io::Result<bool> {
+        lines.push((kind, fields));
         Ok(true)
     };
     let held = |path: &Path| -> Result<HeldImage, Box<dyn std::error::Error>> {

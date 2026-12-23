@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -265,6 +266,7 @@ fn drive_in(lab: &Lab, engine: &ReloadEngine<Settings>, rounds: u32, hooks: Hook
         max_spool_bytes: 1,
         max_batch: 1,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     let mut round = previous;
     let mut waits: Vec<u64> = Vec::new();
@@ -600,6 +602,7 @@ fn run_round_applies_the_snapshot_to_the_environment() -> TestResult {
         max_spool_bytes: 1,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     let mut round = RoundState::default();
     let report = run_round(&engine, &mut env, &mut round, &mut |_| ())?;
@@ -665,6 +668,7 @@ fn the_defender_line_fits_again_once_the_spool_has_room() -> TestResult {
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     fs::write(&lab.spool, "x\n".repeat(OVER_CAP_FILL / BOTH))?;
     let mut blocked = false;
@@ -768,6 +772,7 @@ fn a_spool_whose_size_cannot_be_read_ends_the_defender_line_with_an_error() -> T
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen: &mut seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     };
     let mut blocked = false;
     assert!(matches!(spool_defender_line(&mut env, &mut blocked), Err(PollError::SpoolSize(_))));
@@ -856,6 +861,7 @@ fn defender_env<'a>(lab: &'a Lab, run: Runner<'a>, seen: &'a mut SeenIds) -> Pol
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     }
 }
 

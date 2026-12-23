@@ -1,6 +1,7 @@
 //! The service mode: the bridge from the Service Control Manager's stop to the rounds, the stop budget and the exit code.
 
 use crate::agent_log::{install_agent_log, LogGauge, MAX_LOG_BYTES};
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::install::PROGRAM_PATH;
 use crate::lock::{lock_path, take_lock_with, try_lock_exclusive};
 use crate::metrics_system::production_metrics;
@@ -17,6 +18,7 @@ use crate::update_install::location_matches;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
+use serde_json::{Map, Value};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,7 +247,8 @@ pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared,
     (config.location)()?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
     let lock = take_lock_with(&lock_path(&state_dir), config.confirm.lock, try_lock_exclusive).map_err(StartError::Lock)?;
-    let mut spool_line = |line: String| append_state_line(&spool, line);
+    let mut spool_line =
+        |kind: OwnLine, fields: Map<String, Value>| append_state_line(&spool, own_line(kind, run_stamp((config.confirm.now)()), fields));
     match start_gate(&config.confirm, &state_dir, &mut spool_line) {
         Gate::Restart => Err(ServeError::UpdateRestart),
         Gate::Go => Ok(()),

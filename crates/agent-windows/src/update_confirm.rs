@@ -1,11 +1,12 @@
 //! The start side of a Windows update (W13B4a): the start is counted, a bad install is rolled back to the previous image by two renames; the confirm side (W13B4b): the watchdog thread.
 
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::install::PROGRAM_PATH;
 use crate::lock::open_lock_file;
 use crate::model::LOCK_ATTEMPTS;
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::serve::judged_directory;
-use crate::types::{OpenFn, OpenImageFn, OpenLockFn, ProtectFn, SwapFn};
+use crate::types::{OpenFn, OpenImageFn, OpenLockFn, ProtectFn, SpoolLine, SwapFn};
 use crate::update_install::{
     abandon_pending, image_digest, location_matches, open_current_image, read_pending, write_pending, write_state, HeldImage, PendingMarker,
     StateFiles, PREVIOUS_FILE, WORD_STATE_UNWRITABLE, WORD_UPDATE_ABORTED,
@@ -153,19 +154,19 @@ pub fn start_trigger(marker: &PendingMarker, now: u64) -> Option<&'static str> {
 }
 
 
-/// The spool line of an update state with fixed fields only.
-pub fn detail_line(state: &str, fields: &[(&str, &str)]) -> String {
+/// The fields of an update state, fixed names only.
+pub fn detail_fields(state: &str, fields: &[(&str, &str)]) -> Map<String, Value> {
     let detail: Map<String, Value> = fields
         .iter()
         .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
         .chain(std::iter::once(("state".to_owned(), Value::from(state))))
         .collect();
-    json!({"event": {"kind": "state", "dataset": "ostyr.agent.update"}, "agent": {"update": detail}}).to_string()
+    Map::from_iter([("agent".to_owned(), json!({"update": detail}))])
 }
 
 
-fn spool_state(spool_line: &mut dyn FnMut(String) -> io::Result<bool>, state: &str, fields: &[(&str, &str)]) {
-    if let Err(failure) = spool_line(detail_line(state, fields)) {
+fn spool_state(spool_line: SpoolLine<'_>, state: &str, fields: &[(&str, &str)]) {
+    if let Err(failure) = spool_line(OwnLine::AgentUpdate, detail_fields(state, fields)) {
         error!(kind = ?failure.kind(), state, "update state line not spooled");
     }
 }
@@ -275,7 +276,7 @@ pub fn settle_rollback(
     files: &StateFiles<'_>,
     marker: &PendingMarker,
     reason: &str,
-    spool_line: &mut dyn FnMut(String) -> io::Result<bool>,
+    spool_line: SpoolLine<'_>,
 ) -> Gate {
     let version = marker.version.as_str();
     match roll_back(swap, open, files, marker) {
@@ -338,7 +339,7 @@ pub fn count_and_decide(
     swap: &SwapEnv,
     held: &sys_windows::types::ProtectedDir,
     marker: &PendingMarker,
-    spool_line: &mut dyn FnMut(String) -> io::Result<bool>,
+    spool_line: SpoolLine<'_>,
 ) -> Gate {
     let rename = |from: &str, to: &str| (swap.rename)(held, from, to);
     let files = StateFiles {
@@ -381,7 +382,7 @@ pub fn reap_failed(program: &str) -> usize {
 
 
 /// The gate of one installed image: only the image at the installed program path decides, so a console run from elsewhere never touches an install.
-pub fn gate_image(ops: &ConfirmOps, state_dir: &Path, image: HeldImage, spool_line: &mut dyn FnMut(String) -> io::Result<bool>) -> Gate {
+pub fn gate_image(ops: &ConfirmOps, state_dir: &Path, image: HeldImage, spool_line: SpoolLine<'_>) -> Gate {
     let update = state_dir.join(UPDATE_DIR);
     match entry_exists(&update.join(PENDING_FILE)) {
         Ok(true) if location_matches(&image.path, ops.program) => {
@@ -410,7 +411,7 @@ pub fn gate_image(ops: &ConfirmOps, state_dir: &Path, image: HeldImage, spool_li
 
 
 /// The start gate, under the agent lock and before anything else of the service: the failed image reaped, then the pending install counted and judged.
-pub fn start_gate(ops: &ConfirmOps, state_dir: &Path, spool_line: &mut dyn FnMut(String) -> io::Result<bool>) -> Gate {
+pub fn start_gate(ops: &ConfirmOps, state_dir: &Path, spool_line: SpoolLine<'_>) -> Gate {
     reap_failed(ops.program);
     match (ops.image)() {
         Ok(image) => gate_image(ops, state_dir, image, spool_line),
@@ -475,7 +476,7 @@ pub fn settle_verdict(
     held: &sys_windows::types::ProtectedDir,
     marker: &PendingMarker,
     verdict: Verdict,
-    spool_line: &mut dyn FnMut(String) -> io::Result<bool>,
+    spool_line: SpoolLine<'_>,
 ) -> Gate {
     let rename = |from: &str, to: &str| (stage.swap.rename)(held, from, to);
     let files = StateFiles {
@@ -505,7 +506,7 @@ pub fn run_watch(
 ) -> Option<Gate> {
     let early = (marker.version != stage.version).then_some(REASON_VERSION_MISMATCH);
     watch_verdict(&receiver, early, stage.health_deadline).map(|verdict| {
-        let mut spool_line = |line: String| append_state_line(spool, line);
+        let mut spool_line = |kind: OwnLine, fields: Map<String, Value>| append_state_line(spool, own_line(kind, run_stamp((stage.now)()), fields));
         let gate = settle_verdict(stage, &held, &marker, verdict, &mut spool_line);
         if gate == Gate::Restart {
             stage.end.notify_one();

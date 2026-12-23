@@ -7,6 +7,7 @@ use crate::types;
 use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::agent_file::platform_openers;
+use agent_windows::defender::POWERSHELL_PATH;
 use agent_windows::error::RunError;
 use agent_windows::lock::take_lock;
 use agent_windows::metrics::MetricsHooks;
@@ -17,18 +18,21 @@ use agent_windows::serve::{
 };
 use agent_windows::serve::{serve_rounds, Stop};
 use agent_windows::settings::SettingsError;
-use agent_windows::types::InterruptWait;
+use agent_windows::types::{InterruptWait, RunFn, SharedGauge};
+use serde_json::Value;
 use session::idle_session;
+use siem_ingest::parse::check_message;
 use std::fs;
 use std::future::{pending, ready};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -39,6 +43,15 @@ const OPEN_TO_ALL: u32 = 0o777;
 
 
 const DEFENDER_WINGET_SOFTWARE_LINES: usize = 3;
+
+
+const WINGET_SUMMARIES: usize = 2;
+
+
+const LINE_LIMIT: usize = 524_288;
+
+
+const YEAR_2026: i64 = 1_767_225_600;
 
 
 const TWO_ROUNDS: u64 = 2;
@@ -258,6 +271,19 @@ fn the_round_cap_is_a_named_error_with_its_own_exit_code() -> TestResult {
         spooled.contains("ostyr.updates.summary") && spooled.contains("ostyr.software.summary"),
         "{spooled}"
     );
+    let summaries: Vec<&str> = spooled.lines().filter(|line| line.contains(".summary\"")).collect();
+    assert_eq!(summaries.len(), WINGET_SUMMARIES, "{spooled}");
+    summaries.iter().try_for_each(|line| -> TestResult {
+        let taken = check_message(line.as_bytes(), LINE_LIMIT)?;
+        let parsed: Value = serde_json::from_str(line)?;
+        let run_id = ["/ostyr/update/run_id", "/ostyr/software/run_id"]
+            .iter()
+            .find_map(|pointer| parsed.pointer(pointer).and_then(Value::as_i64))
+            .ok_or("no run id")?;
+        assert!(run_id > YEAR_2026, "the production run id is the clock: {line}");
+        assert_eq!(taken.unix_timestamp(), run_id, "{line}");
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -440,5 +466,84 @@ fn serve_rounds_runs_the_metrics_hooks_it_is_given_in_its_rounds() -> TestResult
     assert_eq!(ended, Stop::RoundCap);
     let spooled = fs::read_to_string(&made.spool)?;
     assert!(spooled.contains("ostyr.host_metrics"), "{spooled}");
+    Ok(())
+}
+
+
+const DEFENDER_ANSWER: &[u8] = br#"{"status":{"AMServiceEnabled":true,"RealTimeProtectionEnabled":false},"preference":null}"#;
+
+
+const LOST_WRITES: u64 = 4;
+
+
+fn answers_as_defender(request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    if request.program == POWERSHELL_PATH {
+        sink(DEFENDER_ANSWER);
+    }
+    Ok(RunEnd::Done)
+}
+
+
+fn defender_fails(request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Ok(if request.program == POWERSHELL_PATH {
+        RunEnd::Failed(Some(1))
+    } else {
+        RunEnd::Done
+    })
+}
+
+
+fn no_hooks() -> Option<MetricsHooks> {
+    None
+}
+
+
+fn line_of_one_round(run: RunFn, dataset: &str, stopped: bool) -> Result<Value, Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    let (_keep, receiver) = channel::<()>();
+    let stopping = AtomicBool::new(stopped);
+    let gauge = SharedGauge::default();
+    gauge.lost.store(LOST_WRITES, Ordering::SeqCst);
+    let before = OffsetDateTime::now_utc();
+    serve_rounds(
+        &started,
+        (&made.state, &made.spool),
+        (1, run, instantly),
+        (&receiver, &stopping),
+        (Some(&gauge), no_hooks),
+    );
+    let after = OffsetDateTime::now_utc();
+    let spooled = fs::read_to_string(&made.spool)?;
+    let wanted = format!("\"dataset\":\"{dataset}\"");
+    let lines: Vec<&str> = spooled.lines().filter(|line| line.contains(&wanted)).collect();
+    assert_eq!(lines.len(), 1, "{spooled}");
+    let line = lines.first().ok_or("no line")?;
+    let taken = check_message(line.as_bytes(), LINE_LIMIT)?;
+    assert!(before <= taken && taken <= after, "{before} {taken} {after}");
+    Ok(serde_json::from_str(line)?)
+}
+
+
+#[test]
+fn the_rounds_spool_defender_and_log_lines_the_platform_accepts_with_the_time_of_the_clock() -> TestResult {
+    let good = line_of_one_round(answers_as_defender, "ostyr.windows.defender", false)?;
+    assert_eq!(good.pointer("/ostyr/defender/service"), Some(&Value::from("on")));
+    assert_eq!(good.pointer("/ostyr/defender/real_time"), Some(&Value::from("off")));
+    assert_eq!(good.pointer("/ostyr/defender/antivirus"), Some(&Value::from("unknown")));
+    let failed = line_of_one_round(defender_fails, "ostyr.windows.defender", false)?;
+    assert_eq!(failed.pointer("/ostyr/defender/refused"), Some(&Value::from("exit_nonzero")));
+    assert_eq!(failed.pointer("/ostyr/defender/service"), Some(&Value::from("unknown")));
+    let lost = line_of_one_round(answers_as_defender, "ostyr.agent.log", false)?;
+    assert_eq!(lost.pointer("/agent/log_lost"), Some(&Value::from(LOST_WRITES)));
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_during_the_defender_step_is_no_exit_code_not_a_defender_fault() -> TestResult {
+    let stopped = line_of_one_round(answers_as_defender, "ostyr.windows.defender", true)?;
+    assert_eq!(stopped.pointer("/ostyr/defender/refused"), Some(&Value::from("no_exit_code")));
     Ok(())
 }
