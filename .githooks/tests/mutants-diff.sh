@@ -21,12 +21,13 @@ trap cleanup EXIT
 export STARTED
 export HOME="$SCRATCH/home"
 export STUB_LOG="$SCRATCH/log"
-unset CARGO_TARGET_DIR TEST_TIMEOUT_SECONDS JOBS STUB_LEFTOVERS STUB_HANG
+unset CARGO_TARGET_DIR TEST_TIMEOUT_SECONDS JOBS STUB_LEFTOVERS STUB_HANG RUSTC_WRAPPER
 mkdir -p "$HOME/.cargo/bin"
 cat >"$HOME/.cargo/bin/cargo" <<'S'
 #!/usr/bin/env bash
 echo "args=$*" >>"$STUB_LOG"
 echo "tmp=${TMPDIR:-}" >>"$STUB_LOG"
+echo "wrapper=${RUSTC_WRAPPER:-none}" >>"$STUB_LOG"
 [[ -d "${TMPDIR:-}" ]] && echo "tmpdir-exists" >>"$STUB_LOG"
 previous=""
 out=""
@@ -65,6 +66,17 @@ fi
 exit "${STUB_EXIT:-0}"
 S
 chmod +x "$HOME/.cargo/bin/cargo"
+cat >"$SCRATCH/wrapper" <<'S'
+#!/usr/bin/env bash
+echo "cache=$* $(cut -d: -f3- /proc/self/cgroup)" >>"$STUB_LOG"
+exit "${STUB_WRAPPER_EXIT:-0}"
+S
+cat >"$HOME/.cargo/bin/timeout" <<'S'
+#!/usr/bin/env bash
+echo "deadline=$1 $2" >>"$STUB_LOG"
+exec /usr/bin/timeout "$@"
+S
+chmod +x "$SCRATCH/wrapper" "$HOME/.cargo/bin/timeout"
 REAL_SYSTEMD_RUN=$(command -v systemd-run)
 export REAL_SYSTEMD_RUN
 cat >"$HOME/.cargo/bin/systemd-run" <<'S'
@@ -202,6 +214,19 @@ run HEAD
 [[ $STATUS -eq 0 ]] || fail "empty diff with a package named: exit $STATUS, expected 0"
 grep -q -- "^args=mutants .* -p a " "$STUB_LOG" || fail "named package is not passed on"
 PACKAGE_ARGS=()
+
+# The compile cache server is started before the unit, so the unit's end does not kill it.
+run HEAD~1 STUB_CAUGHT=1
+if grep -q '^cache=' "$STUB_LOG" || ! grep -qx wrapper=none "$STUB_LOG"; then fail "no wrapper: the cache was asked"; fi
+run HEAD~1 STUB_CAUGHT=1 "RUSTC_WRAPPER=$SCRATCH/wrapper"
+[[ $STATUS -eq 0 ]] || fail "wrapper: exit $STATUS, expected 0"
+grep -qxF "cache=rustc --version $(cut -d: -f3- /proc/self/cgroup)" "$STUB_LOG" || fail "wrapper: the cache was not asked outside the unit"
+grep -qxF "deadline=--kill-after=5 120" "$STUB_LOG" || fail "wrapper: the cache is asked without the deadline"
+grep -qxF "wrapper=$SCRATCH/wrapper" "$STUB_LOG" || fail "wrapper: the series lost it"
+run HEAD~1 STUB_CAUGHT=1 "RUSTC_WRAPPER=$SCRATCH/wrapper" STUB_WRAPPER_EXIT=124
+[[ $STATUS -eq 0 ]] || fail "silent cache: exit $STATUS, expected 0"
+grep -qx wrapper=none "$STUB_LOG" || fail "silent cache: the series still uses it"
+grep -qF "gave no answer: this series goes on without it" "$SCRATCH/out" || fail "silent cache: not said"
 
 sleep 300 &
 BYSTANDER=$!

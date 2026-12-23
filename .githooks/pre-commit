@@ -152,33 +152,58 @@ if [ "$GATE_LIGHT" = light ]; then echo "pre-commit: level light (no coverage)" 
 if [ "$GATE_LIGHT" = light-cov ]; then GATE_REVERSE=false; fi
 
 SCCACHE_PROBE_PAUSE="${SCCACHE_PROBE_PAUSE:-2}"
+SCCACHE_PROBE_DEADLINE="${SCCACHE_PROBE_DEADLINE:-120}"
+SCCACHE_PROBE_DEADLINE_PATTERN='^[1-9][0-9]{0,3}$'
+SCCACHE_PROBE_SLOW_SECONDS=10
+
+if [[ ! "$SCCACHE_PROBE_DEADLINE" =~ $SCCACHE_PROBE_DEADLINE_PATTERN ]]; then
+  echo "pre-commit: SCCACHE_PROBE_DEADLINE must be 1 to 9999 seconds (refused)" >&2
+  exit 1
+fi
 
 sccache_probe() {
-  local dir="$1/probe-$$"
+  local dir="$SCCACHE_TMP/probe-$$" began waited
   mkdir -p "$dir"
   printf 'pub fn probe_%s() {}\n' "$$" >"$dir/probe.rs"
   PROBE_STATUS=0
-  PROBE_OUT=$(cd "$dir" && TMPDIR="$1" sccache rustc --crate-type=lib --crate-name "probe_$$" --emit=metadata --out-dir "$dir" probe.rs 2>&1) || PROBE_STATUS=$?
+  began=$(date +%s)
+  (cd "$dir" && TMPDIR="$SCCACHE_TMP" exec timeout --kill-after=5 "$SCCACHE_PROBE_DEADLINE" sccache rustc --crate-type=lib --crate-name "probe_$$" --emit=metadata --out-dir "$dir" probe.rs) >"$dir/output" 2>&1 || PROBE_STATUS=$?
+  waited=$(($(date +%s) - began))
+  PROBE_OUT=$(<"$dir/output")
+  if [ "$waited" -gt "$SCCACHE_PROBE_SLOW_SECONDS" ]; then echo "pre-commit: the sccache probe took $waited s" >&2; fi
   rm -rf "$dir"
 }
 
+sccache_unusable() {
+  SCCACHE_FAULT=""
+  case "$PROBE_STATUS:$PROBE_OUT" in
+    124:* | 137:*) SCCACHE_FAULT="gave no answer in $SCCACHE_PROBE_DEADLINE s" ;;
+    *"Failed to create temp dir"*) SCCACHE_FAULT="has lost its temp directory" ;;
+  esac
+  [ -n "$SCCACHE_FAULT" ]
+}
+
+leave_sccache() {
+  local pids
+  pids=$(ss -xlpH src "$SCCACHE_SERVER_UDS" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | paste -sd, -) || pids=unknown
+  echo "pre-commit: sccache server on $SCCACHE_SERVER_UDS (pid $pids) $SCCACHE_FAULT: this gate goes on without the compile cache" >&2
+  unset RUSTC_WRAPPER
+  SCCACHE_ACTIVE=""
+}
+
 start_sccache_server() {
-  local stable_tmp="$SCCACHE_DIR/tmp"
-  mkdir -p "$SCCACHE_DIR" && mkdir -p -m 0700 "$stable_tmp" || { echo "pre-commit: cannot create $stable_tmp" >&2; exit 1; }
-  sccache_probe "$stable_tmp"
-  if [ "$PROBE_STATUS" != 0 ]; then
-    case "$PROBE_OUT" in
-      *"Failed to create temp dir"*) TMPDIR="$stable_tmp" sccache --start-server >/dev/null 2>&1 || echo "pre-commit: sccache --start-server failed" >&2 ;;
-      *) sleep "$SCCACHE_PROBE_PAUSE" ;;
-    esac
-    sccache_probe "$stable_tmp"
+  mkdir -p "$SCCACHE_DIR" && mkdir -p -m 0700 "$SCCACHE_TMP" || { echo "pre-commit: cannot create $SCCACHE_TMP" >&2; exit 1; }
+  sccache_probe
+  if [ "$PROBE_STATUS" != 0 ] && ! sccache_unusable; then
+    sleep "$SCCACHE_PROBE_PAUSE"
+    sccache_probe
   fi
   if [ "$PROBE_STATUS" != 0 ]; then
-    case "$PROBE_OUT" in
-      *"Failed to create temp dir"*) echo "pre-commit: sccache server temp directory missing, restart it: sccache --stop-server" >&2 ;;
-      *) echo "pre-commit: sccache probe compile failed: $(printf '%s\n' "$PROBE_OUT" | head -n 3)" >&2 ;;
-    esac
-    exit 1
+    if ! sccache_unusable; then
+      echo "pre-commit: sccache probe compile failed: $(printf '%s\n' "$PROBE_OUT" | head -n 3)" >&2
+      exit 1
+    fi
+    leave_sccache
   fi
 }
 
@@ -193,9 +218,10 @@ SCCACHE_WRAPPER="$HOOK_DIR/sccache-wrapper.sh"
 if command -v sccache >/dev/null 2>&1; then
   SCCACHE_ACTIVE=1
   if [ -x "$SCCACHE_WRAPPER" ]; then export RUSTC_WRAPPER="$SCCACHE_WRAPPER"; else export RUSTC_WRAPPER=sccache; fi
-  export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
+  export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache-v022}"
   export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-200G}"
-  export SCCACHE_SERVER_UDS="${SCCACHE_SERVER_UDS:-/tmp/sccache-$(id -u).sock}"
+  export SCCACHE_SERVER_UDS="${SCCACHE_SERVER_UDS:-/tmp/sccache-v022-$(id -u).sock}"
+  SCCACHE_TMP="${SCCACHE_DIR%/}-tmp"
   start_sccache_server
 fi
 OWN_TARGET="$ROOT/target"
