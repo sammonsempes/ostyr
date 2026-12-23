@@ -85,7 +85,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 120s
+      start_period: 1800s
   web:
     image: ostyr-platform:local
     pull_policy: never
@@ -335,7 +335,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 36420s
+      start_period: 1800s
   nats:
     image: nats:2.15.2-scratch@sha256:965fc69c168a39f2bfd63a68361288beb0cc64ca60c8c308bf6c0eb74f463b1d
     restart: unless-stopped
@@ -546,7 +546,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 328905s
+      start_period: 1800s
   detection:
     image: ostyr-platform:local
     pull_policy: never
@@ -613,7 +613,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 47195s
+      start_period: 1800s
   grc:
     image: ostyr-platform:local
     pull_policy: never
@@ -638,7 +638,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 11695s
+      start_period: 1800s
   attackpaths:
     image: ostyr-platform:local
     pull_policy: never
@@ -663,7 +663,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10945s
+      start_period: 1800s
   hunt:
     image: ostyr-platform:local
     pull_policy: never
@@ -692,7 +692,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 162165s
+      start_period: 1800s
   oncall:
     image: ostyr-platform:local
     pull_policy: never
@@ -721,7 +721,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 50600s
+      start_period: 1800s
   synthetic:
     image: ostyr-platform:local
     pull_policy: never
@@ -759,7 +759,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 46995s
+      start_period: 1800s
   statuspage:
     image: ostyr-platform:local
     pull_policy: never
@@ -796,7 +796,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 600s
+      start_period: 1800s
   sla:
     image: ostyr-platform:local
     pull_policy: never
@@ -827,7 +827,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 4965s
+      start_period: 1800s
   vuln:
     image: ostyr-platform:local
     pull_policy: never
@@ -859,7 +859,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 2270s
+      start_period: 1800s
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never
@@ -892,7 +892,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 120s
+      start_period: 1800s
   zitadelschema:
     image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
     read_only: true

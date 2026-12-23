@@ -1,0 +1,17 @@
+exceptions:
+  - rule: container-shell
+    match:
+      - field: container.name
+        value: ostyr-postgres-1
+      - field: process.executable
+        value: /bin/sh
+      - field: process.real_user.id
+        value: "0"
+  - rule: container-shell
+    match:
+      - field: container.name
+        value: ostyr-clickhouse-1
+      - field: process.executable
+        value: /bin/sh
+      - field: process.real_user.id
+        value: "101"

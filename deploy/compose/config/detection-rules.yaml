@@ -89,6 +89,9 @@ correlation:
   timespan: 5m
   condition:
     gte: 1
+  dedupe:
+    key: [host.name, rule.name]
+    window_seconds: 3600
 ---
 title: nsenter, chroot or a package manager run inside a container
 id: container-escape-tool
@@ -122,6 +125,10 @@ correlation:
 ---
 title: Shell started inside a container
 id: container-shell
+description: >-
+  detection-exceptions.yaml hides the healthcheck shells of two containers by container.name, program and user, never by the name alone.
+  Whoever controls Docker chooses the name, so does a container holding the Docker socket or the host cgroup namespace with a writable /sys/fs/cgroup,
+  and after a rename a new container that takes the freed name shares it with the old one for up to 300 seconds.
 level: low
 logsource:
   category: process_creation
@@ -142,9 +149,13 @@ correlation:
     - container-shell
   group-by:
     - host.name
+    - container.id
   timespan: 5m
   condition:
     gte: 1
+  dedupe:
+    key: [host.name, container.id]
+    window_seconds: 3600
 ---
 title: Account or scheduled job tool run on a host
 id: account-change
