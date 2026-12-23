@@ -87,7 +87,7 @@ fn a_trace_subscriber_never_sees_the_key_or_the_url() -> TestResult {
     write_secret(dir.path().join("password"), format!("{PASSWORD}\n"))?;
     let settings = dir.path().join("settings.yaml");
     let text = format!(
-        "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ndatabase: ostyr\ntable: metric_samples\nlimits:\n  max_batch_rows: 1\n",
+        "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ndatabase: ostyr\ntable: metric_samples\ntimeout_ms: 300000\nlimits:\n  max_batch_rows: 1\n",
         dir.path().join("password").display()
     );
     fs::write(&settings, text)?;

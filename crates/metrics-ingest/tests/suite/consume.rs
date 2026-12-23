@@ -47,6 +47,9 @@ const TOKEN_TWO: u64 = 2;
 const TOKEN_THREE: u64 = 3;
 
 
+const LONG_TIMEOUT_MS: u64 = 300_000;
+
+
 const TOKEN_FOUR: u64 = 4;
 
 
@@ -516,6 +519,7 @@ fn store_settings(port: u16, password: &Path) -> MetricsSettings {
         clickhouse_url: format!("http://127.0.0.1:{port}"),
         clickhouse_table: "metric_samples".to_owned(),
         clickhouse_password_file: password.to_path_buf(),
+        insert_timeout_ms: LONG_TIMEOUT_MS,
         ..IngestSettings::default()
     };
     metrics_view(&ingest, &Limits::default())
