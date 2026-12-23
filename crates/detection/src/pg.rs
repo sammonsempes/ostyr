@@ -19,7 +19,7 @@ use core_config::main_helpers::checked_multi_thread_runtime;
 use core_config::reload::{current_config, ReloadEngine};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
-use core_pg::migrate::migrate;
+use core_pg::migrate::migrate_now;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::PgSettings;
 use serde_json::json;
@@ -245,7 +245,7 @@ pub fn commit_with(
 pub async fn open_client(settings: &PgSettings) -> Result<Client, SinkError> {
     let client = connect(settings).await.map_err(SinkError::Database)?;
     let deadline = Duration::from_secs(settings.statement_timeout_secs);
-    let applied = migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline)
+    let applied = migrate_now(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline)
         .await
         .map_err(SinkError::Database)?;
     debug!(applied = applied.len(), "alert schema ready");

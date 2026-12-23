@@ -17,7 +17,7 @@ use fake::{executor, init_logging, seed_retired_device, seed_server, Fake};
 use network_devices::error::SyncError;
 use network_devices::load::load_devices;
 use network_devices::model::{Device, DeviceKind, Volumes};
-use network_devices::sync::{exit_of, main_exit, micros_of, open_postgres, print_loaded, sync_command, sync_report};
+use network_devices::sync::{exit_of, main_exit, micros_of, open_lease, open_postgres, print_loaded, sync_command, sync_report};
 use network_devices::types::OpenFuture;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self as pg, Reply};
@@ -64,6 +64,12 @@ const FIRST_MIGRATION: usize = 1;
 
 
 const SECOND_MIGRATION: usize = 2;
+
+
+const FUNCTIONS_MARKER: &str = "FROM pg_catalog.pg_proc";
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
 const SAMPLE: &str = "tests/fixtures/sample";
@@ -558,6 +564,40 @@ async fn a_rejected_password_is_a_lease_error_and_each_migration_failure_is_name
         let broken = served(failing_nth_columns_read(nth)).await?;
         let error = open_postgres(&broken.module).await.err().ok_or("accepted")?;
         assert!(matches!(error, SyncError::Migrate(_)), "{nth}: {error}");
+    }
+    Ok(())
+}
+
+
+fn unpinned_from(nth: usize) -> pg_fake::types::Handler {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    Arc::new(move |sql| {
+        if sql.contains(FUNCTIONS_MARKER) && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= nth {
+            Reply::Rows(vec![vec!["planted()".to_owned(), String::new()]])
+        } else {
+            accepting()(sql)
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn an_unrepaired_function_ends_the_command_at_the_first_refused_read() -> TestResult {
+    init_logging()?;
+    for nth in [FIRST_MIGRATION, SECOND_MIGRATION] {
+        let mut broken = served(unpinned_from(nth)).await?;
+        let opened = tokio::time::timeout(HANG_GUARD, open_lease(&broken.module)).await?;
+        let error = opened.err().ok_or("accepted")?;
+        assert!(
+            matches!(&error, SyncError::Migrate(PgError::FunctionSearchPath { total: 1, functions }) if functions == "planted()"),
+            "{nth}: {error}"
+        );
+        let reads = std::iter::repeat_with(|| broken.fake.statements.try_recv())
+            .take_while(Result::is_ok)
+            .flatten()
+            .filter(|statement| statement.contains(FUNCTIONS_MARKER))
+            .count();
+        assert_eq!(reads, nth);
     }
     Ok(())
 }
