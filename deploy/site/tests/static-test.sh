@@ -1315,6 +1315,9 @@ canary_log_directory_refusals() {
     rm "$base/log"
     : >"$base/log"
     canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo file; return 1; }
+    chown --reference="$base/real" "$base/log"
+    chmod 0755 "$base/log"
+    canary_refused "/var/lib/ostyr-site/opencanary/log is not a real directory" || { echo "owned file"; return 1; }
     rm "$base/log"
     mv "$base/real" "$base/log"
     chmod 0700 "$base/log"
@@ -1697,6 +1700,7 @@ run_canary_mutants() {
     canarymutant canary_log_link_accepted canary_log_directory_refusals 's/^    { \[ ! -L "\$log" \] \&\& \[ -d "\$log" \] \&\& \[ "\$(stat -c /    { [ "$(stat -L -c /'
     canarymutant canary_log_owner_unchecked canary_log_directory_refusals 's/"\$(stat -c .%u %a. "\$log")" = "\$uid 755"/"$(stat -c %a "$log")" = 755/'
     canarymutant canary_log_mode_unchecked canary_log_directory_refusals 's/"\$(stat -c .%u %a. "\$log")" = "\$uid 755"/"$(stat -c %u "$log")" = "$uid"/'
+    canarymutant canary_log_not_a_directory_accepted canary_log_directory_refusals '/^check_canary_log_directory()/,/^}/s/ \[ -d "\$log" \] \&\&//'
     canarymutant canary_ancestor_dropped canary_state_ancestors_are_checked 's/^readonly CANARY_STATE_ANCESTORS=.*/readonly CANARY_STATE_ANCESTORS=(\/ \/var)/'
     canarymutant canary_ancestor_search_only canary_state_ancestors_are_checked 's/ \& 8#005)) -eq 5 \]/ \& 8#001)) -eq 1 ]/'
     canarymutant canary_ancestor_read_only canary_state_ancestors_are_checked 's/ \& 8#005)) -eq 5 \]/ \& 8#004)) -eq 4 ]/'
