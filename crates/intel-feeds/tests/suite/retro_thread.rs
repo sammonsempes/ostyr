@@ -1,21 +1,29 @@
 #![cfg(unix)]
 
 
+use crate::engine::{engine_for, feeds_text};
 use crate::retro_ignore::logged_during;
 use crate::types::TestResult;
 use core_config::heartbeat::HeartbeatState;
+use core_pg::settings::PgSettings;
 use intel_feeds::heartbeat::{heartbeat_for, touch_if_healthy, Health, Heartbeat};
 use intel_feeds::limits::{MAX_INTERVAL_SECONDS, MAX_ROUNDS};
 use intel_feeds::retro_schedule::WAIT_SLICE_SECONDS;
 use intel_feeds::retro_thread::{
-    log_retro_change, production_retro_edges, retro_health, retro_label, stop_retro, Pulse, RetroHealth, RetroThread, MAX_RETRO_PASSES,
-    RETRO_STALL_SECONDS,
+    first_state, log_retro_change, production_retro_edges, retro_health, retro_label, stop_retro, Pulse, RetroEdges, RetroHealth, RetroInputs,
+    RetroThread, MAX_RETRO_PASSES, RETRO_STALL_SECONDS,
 };
+use std::fs;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{current, sleep, spawn};
 use std::time::Duration;
 use tempfile::tempdir;
+use time::macros::datetime;
+use time::OffsetDateTime;
+
+
+const NOW: OffsetDateTime = datetime!(2026-11-03 12:00:00 UTC);
 
 
 const STALL_SECONDS: u64 = 780;
@@ -63,8 +71,8 @@ fn finished(retro: &RetroThread) -> bool {
 
 
 #[test]
-fn the_schedule_lasts_at_least_as_long_as_the_feed_loop() -> TestResult {
-    const { assert!(MAX_RETRO_PASSES * WAIT_SLICE_SECONDS >= MAX_ROUNDS * MAX_INTERVAL_SECONDS) };
+fn the_schedule_lasts_as_long_as_the_feed_loop_at_its_longest_interval() -> TestResult {
+    const { assert!(MAX_RETRO_PASSES * WAIT_SLICE_SECONDS == MAX_ROUNDS * MAX_INTERVAL_SECONDS) };
     assert_eq!(RETRO_STALL_SECONDS, STALL_SECONDS);
     Ok(())
 }
@@ -140,5 +148,36 @@ fn the_production_uptime_only_grows_and_its_wait_ends_on_an_unpark() -> TestResu
     });
     assert!(ended.recv_timeout(HANG_GUARD)?);
     waiting.join().map_err(|_| "the waiting thread panicked")??;
+    Ok(())
+}
+
+
+#[test]
+fn a_saved_end_starts_the_schedule_with_the_tenant_it_belongs_to() -> TestResult {
+    let dir = tempdir()?;
+    let (feeds, state_file) = (dir.path().join("feeds.yaml"), dir.path().join("retro.state"));
+    fs::write(&feeds, feeds_text(""))?;
+    fs::write(&state_file, format!("tenant-a {}", NOW.unix_timestamp()))?;
+    let state = first_state(&RetroInputs {
+        engine: Arc::new(engine_for(&feeds)?),
+        pg: PgSettings {
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            database: "ostyr".to_owned(),
+            user: "intel".to_owned(),
+            password_file: "pg.pw".to_owned(),
+            ca_file: "ca.pem".to_owned(),
+            connect_timeout_secs: 1,
+            statement_timeout_secs: 1,
+        },
+        state_file,
+        tenant: "tenant-a".to_owned(),
+        stopped: Arc::new(Mutex::new(false)),
+        edges: RetroEdges {
+            clock: Arc::new(|| NOW),
+            ..production_retro_edges()
+        },
+    });
+    assert_eq!((state.tenant.as_deref(), state.previous_end), (Some("tenant-a"), Some(NOW)));
     Ok(())
 }
