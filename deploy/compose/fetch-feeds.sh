@@ -5,7 +5,7 @@
 # staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
 # An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
 # A feed that fails leaves its files and the others untouched; every feed is tried and the exit status is non-zero if one failed. A rerun with unchanged content rewrites nothing and sends no SIGHUP.
-# Threat-intel feeds (R01TI3): Feodo, URLhaus (abuse.ch Auth-Key) and the OTX subscribed pulses go to intel-feeds/ with a .pin (sha256, bytes, fetch time) each, no SIGHUP (the intel service re-reads its files).
+# Threat-intel feeds (R01TI3): Feodo, URLhaus and ThreatFox (abuse.ch Auth-Key; ThreatFox is a zip of one member, inflated in the sandbox) and the OTX subscribed pulses go to intel-feeds/ with a .pin (sha256, bytes, fetch time) each, no SIGHUP (the intel service re-reads its files).
 # No feed publishes a SHA-256 for these either: the pin proves the file is the one this script fetched. A key file is root 0600 under secrets/, read once through its descriptor; the key reaches the
 # unprivileged curl only as a --config on a pipe (never argv, environment, a log line or the pin), every curl message of a keyed download is replaced by a fixed text, and a feed with no key file is skipped by name.
 set -euo pipefail
@@ -44,6 +44,8 @@ readonly TIMEOUT=/usr/bin/timeout
 readonly SETSID=/usr/bin/setsid
 readonly PGREP=/usr/bin/pgrep
 readonly HEAD=/usr/bin/head
+readonly TAIL=/usr/bin/tail
+readonly OD=/usr/bin/od
 readonly GETENT=/usr/bin/getent
 readonly AWK=/usr/bin/awk
 readonly SUBUID_FILE=/etc/subuid
@@ -86,9 +88,15 @@ readonly EPSS_CURRENT_URL=https://epss.empiricalsecurity.com/epss_scores-current
 readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.gz$'
 readonly FEODO_URL=https://feodotracker.abuse.ch/downloads/ipblocklist.csv
 readonly URLHAUS_KEYED_URL=https://urlhaus-api.abuse.ch/v2/files/exports/@KEY@/recent.csv
+readonly THREATFOX_KEYED_URL=https://threatfox-api.abuse.ch/v2/files/exports/@KEY@/full.csv.zip
 readonly OTX_BASE_URL=https://otx.alienvault.com/api/v1/pulses/subscribed
 readonly FEODO_HEADER_LINE='"first_seen_utc","dst_ip","dst_port","c2_status","last_online","malware"'
 readonly URLHAUS_HEADER_LINE='# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter'
+readonly THREATFOX_HEADER_LINE='# "first_seen_utc","ioc_id","ioc_value","ioc_type","threat_type","fk_malware","malware_alias","malware_printable","last_seen_utc","confidence_level","is_compromised","reference","tags","anonymous","reporter"'
+readonly ZIP_START_BYTES=4
+readonly ZIP_START_HEX=504b0304
+readonly ZIP_END_BYTES=22
+readonly ZIP_END_RE='^504b05060000000001000100[0-9a-f]{16}0000$'
 readonly KEY_RE='^[A-Za-z0-9]{1,128}$'
 readonly OTX_SINCE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$'
 readonly BROWSER_AGENT='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
@@ -99,6 +107,8 @@ readonly EPSS_CAP_BYTES=134217728
 readonly REDIRECT_CAP_BYTES=4096
 readonly FEODO_CAP_BYTES=8388608
 readonly URLHAUS_CAP_BYTES=67108864
+readonly THREATFOX_ZIP_CAP_BYTES=67108864
+readonly THREATFOX_CAP_BYTES=134217728
 readonly OTX_PAGE_CAP_BYTES=8388608
 readonly OTX_DOCUMENT_CAP_BYTES=67108864
 readonly NEXT_CAP_BYTES=2048
@@ -111,6 +121,7 @@ readonly OTX_PAGE_LIMIT=50
 readonly MAX_OTX_PAGES=20
 readonly OTX_WINDOW_DAYS=30
 readonly URLHAUS_MAX_TIME_SECONDS=600
+readonly THREATFOX_MAX_TIME_SECONDS=600
 readonly OTX_PAGE_SECONDS=120
 readonly OTX_TOTAL_SECONDS=900
 readonly JQ_SECONDS=60
@@ -666,6 +677,50 @@ fetch_urlhaus() {
     stamp_success urlhaus
 }
 
+hex_text() {
+    "$OD" -An -v -tx1 | tr -d ' \n'
+}
+
+require_single_member_zip() {
+    local label="$1" file="$2" start end
+    start="$("$HEAD" -c "$ZIP_START_BYTES" -- "$file" | hex_text)" || return 1
+    end="$("$TAIL" -c "$ZIP_END_BYTES" -- "$file" | hex_text)" || return 1
+    [[ "$start" == "$ZIP_START_HEX" && "$end" =~ $ZIP_END_RE ]] || { complain "$label: the download is not a whole zip archive of exactly one member: the old file stays"; return 1; }
+}
+
+unpack_threatfox() {
+    local zip_copy="$1" own_copy="$2" status=0 size
+    run_capped "$SMALL_MAX_TIME_SECONDS" "$zip_copy" "$own_copy" "$THREATFOX_CAP_BYTES" "$GZIP" -dc || status=1
+    if (( status != 0 )); then
+        size="$(stat -c '%s' -- "$own_copy")" || return 1
+        if (( size > THREATFOX_CAP_BYTES )); then
+            complain "threatfox.csv: the unpacked export passes its cap of $THREATFOX_CAP_BYTES bytes: the old file stays"
+        else
+            complain "threatfox.csv: the archive was not unpacked (gzip refused it, or its deadline passed): the old file stays"
+        fi
+    fi
+    (( status == 0 ))
+}
+
+fetch_threatfox() {
+    local zip_copy own_copy status=0 display_url="${THREATFOX_KEYED_URL//@KEY@/<key>}"
+    polite_skip threatfox && return 0
+    load_key_or_skip threatfox.csv "$ABUSECH_KEY_FILE" || status=$?
+    (( status != 2 )) || return 0
+    (( status == 0 )) || return 1
+    say "threatfox.csv: fetching $display_url"
+    require_intel_dir || return 1
+    refuse_unsafe_destination "$INTEL_DIR/threatfox.csv" && refuse_unsafe_destination "$INTEL_DIR/threatfox.pin" || return 1
+    zip_copy="$(new_temp)" && own_copy="$(new_temp)" || return 1
+    stage_fetch_keyed "$display_url" "$THREATFOX_ZIP_CAP_BYTES" "$THREATFOX_MAX_TIME_SECONDS" "$zip_copy" abusech "$THREATFOX_KEYED_URL" || return 1
+    require_status 200 threatfox.csv || return 1
+    require_single_member_zip threatfox.csv "$zip_copy" || return 1
+    unpack_threatfox "$zip_copy" "$own_copy" || return 1
+    require_header_line threatfox.csv "$own_copy" "$THREATFOX_HEADER_LINE" || return 1
+    publish_intel threatfox.csv threatfox.pin "$own_copy" || return 1
+    stamp_success threatfox
+}
+
 otx_seconds() {
     local started="$1" limit="$2" remaining
     remaining=$((OTX_TOTAL_SECONDS - (SECONDS - started)))
@@ -757,6 +812,7 @@ run_feed fetch_kev
 run_feed fetch_epss
 run_feed fetch_feodo
 run_feed fetch_urlhaus
+run_feed fetch_threatfox
 run_feed fetch_otx
 if [[ "$changed" -eq 1 ]]; then
     run_feed reload_vuln

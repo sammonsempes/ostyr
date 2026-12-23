@@ -140,7 +140,7 @@ chmod 0755 "$WORK/fake/curl" "$WORK/fake"
 chmod 0755 "$CASES"
 install -m 0666 /dev/null "$CASES/requests.log"
 sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$COMPOSE\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly DOCKER=.*|readonly DOCKER=/bin/true|" \
-    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' "$SCRIPT" >"$RENDERED"
+    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' "$SCRIPT" >"$RENDERED"
 chmod 0755 "$RENDERED"
 check "the lab copy runs only the otx feed" "$(grep -c '^run_feed fetch_' "$RENDERED")" 1
 install -d -m 0700 "$SECRETS"

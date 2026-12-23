@@ -108,7 +108,37 @@ readonly FETCH_FEEDS_MUTANTS=(
     otx_key_header_dropped
     jq_absence_unchecked
     intel_dir_unchecked
+    tf_shape_unchecked
+    tf_start_unchecked
+    tf_end_unchecked
+    tf_entry_count_loosened
+    tf_comment_allowed
+    tf_shape_after_inflate
+    tf_gzip_status_ignored
+    tf_cap_times_1000
+    tf_zip_cap_times_1000
+    tf_max_time_times_1000
+    tf_cap_message_other_value
+    tf_cap_message_dropped
+    tf_cap_message_always
+    tf_header_unchecked
+    tf_header_after_publish
+    tf_publishes_the_zip
+    tf_status_unchecked
+    tf_stamp_before_publish
+    tf_stamp_dropped
+    tf_polite_name_urlhaus
+    tf_display_url_with_key
+    tf_absent_key_fails
+    tf_key_failure_ignored
+    tf_intel_dir_unchecked
+    tf_file_destination_unchecked
+    tf_pin_destination_unchecked
+    tf_polite_dropped
+    tf_download_status_ignored
 )
+readonly TF_ZIP_CAP=400000
+readonly TF_CAP=300000
 readonly SMALL_CAP=2048
 readonly HANG_GUARD_SECONDS=300
 readonly PAGED_HANG_GUARD_SECONDS=900
@@ -217,6 +247,34 @@ mutant_expression() {
     otx_key_header_dropped) printf '%s' 's/^    \[\[ "\$1" != otx \]\] .*$/    true/' ;;
     jq_absence_unchecked) printf '%s' 's/^    \[\[ -x "\$JQ" \]\] .*$/    true/' ;;
     intel_dir_unchecked) printf '%s' 's/^    check_directory "\$INTEL_DIR" .*$/    true/' ;;
+    tf_shape_unchecked) printf '%s' 's/^    \[\[ "\$start" == "\$ZIP_START_HEX" \&\& "\$end" =~ \$ZIP_END_RE \]\] .*$/    true/' ;;
+    tf_start_unchecked) printf '%s' 's/\[\[ "\$start" == "\$ZIP_START_HEX" \&\& /[[ /' ;;
+    tf_end_unchecked) printf '%s' 's/ \&\& "\$end" =~ \$ZIP_END_RE \]\]/ ]]/' ;;
+    tf_entry_count_loosened) printf '%s' 's/^\(readonly ZIP_END_RE=.*\)01000100\[/\1[0-9a-f]{8}[/' ;;
+    tf_comment_allowed) printf '%s' '/^readonly ZIP_END_RE=/s/}0000\$/}[0-9a-f]{4}$/' ;;
+    tf_shape_after_inflate) printf '%s' '/^    require_single_member_zip threatfox.csv /{h;d};/^    unpack_threatfox "\$zip_copy" /{G}' ;;
+    tf_gzip_status_ignored) printf '%s' 's/^    unpack_threatfox "\$zip_copy" "\$own_copy" || return 1$/    unpack_threatfox "$zip_copy" "$own_copy" || true/' ;;
+    tf_cap_times_1000) printf '%s' 's/"\$THREATFOX_CAP_BYTES" "\$GZIP" -dc/"$((THREATFOX_CAP_BYTES * 1000))" "$GZIP" -dc/' ;;
+    tf_zip_cap_times_1000) printf '%s' 's/"\$display_url" "\$THREATFOX_ZIP_CAP_BYTES"/"$display_url" "$((THREATFOX_ZIP_CAP_BYTES * 1000))"/' ;;
+    tf_max_time_times_1000) printf '%s' 's/"\$THREATFOX_ZIP_CAP_BYTES" "\$THREATFOX_MAX_TIME_SECONDS"/"$THREATFOX_ZIP_CAP_BYTES" "$((THREATFOX_MAX_TIME_SECONDS * 1000))"/' ;;
+    tf_cap_message_other_value) printf '%s' 's/passes its cap of \$THREATFOX_CAP_BYTES bytes/passes its cap of $THREATFOX_ZIP_CAP_BYTES bytes/' ;;
+    tf_cap_message_dropped) printf '%s' 's/^        if (( size > THREATFOX_CAP_BYTES )); then$/        if false; then/' ;;
+    tf_cap_message_always) printf '%s' 's/^        if (( size > THREATFOX_CAP_BYTES )); then$/        if true; then/' ;;
+    tf_header_unchecked) printf '%s' '/^    require_header_line threatfox.csv /d' ;;
+    tf_header_after_publish) printf '%s' '/^    require_header_line threatfox.csv /{h;d};/^    publish_intel threatfox.csv /{G}' ;;
+    tf_publishes_the_zip) printf '%s' 's/^    publish_intel threatfox.csv threatfox.pin "\$own_copy"/    publish_intel threatfox.csv threatfox.pin "$zip_copy"/' ;;
+    tf_status_unchecked) printf '%s' '/^    require_status 200 threatfox.csv /d' ;;
+    tf_stamp_before_publish) printf '%s' '/^    stamp_success threatfox$/d;s/^    require_status 200 threatfox.csv || return 1$/&; stamp_success threatfox/' ;;
+    tf_stamp_dropped) printf '%s' 's/^    stamp_success threatfox$/    true/' ;;
+    tf_polite_name_urlhaus) printf '%s' 's/^    polite_skip threatfox /    polite_skip urlhaus /' ;;
+    tf_display_url_with_key) printf '%s' 's/^    say "threatfox.csv: fetching \$display_url"$/    display_url="${THREATFOX_KEYED_URL\/\/@KEY@\/$key_text}"; say "threatfox.csv: fetching $display_url"/' ;;
+    tf_absent_key_fails) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    (( status != 2 )) || return 0$/    true/' ;;
+    tf_key_failure_ignored) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    (( status == 0 )) || return 1$/    true/' ;;
+    tf_intel_dir_unchecked) printf '%s' '/^fetch_threatfox() {$/,/^}$/s/^    require_intel_dir || return 1$/    true/' ;;
+    tf_file_destination_unchecked) printf '%s' 's/refuse_unsafe_destination "\$INTEL_DIR\/threatfox.csv" \&\& //' ;;
+    tf_pin_destination_unchecked) printf '%s' 's/ \&\& refuse_unsafe_destination "\$INTEL_DIR\/threatfox.pin"//' ;;
+    tf_polite_dropped) printf '%s' '/^    polite_skip threatfox /d' ;;
+    tf_download_status_ignored) printf '%s' 's/ abusech "\$THREATFOX_KEYED_URL" || return 1$/ abusech "$THREATFOX_KEYED_URL" || true/' ;;
     header_cap_raised) printf '%s' 's/^readonly HEADER_CAP_BYTES=4096$/readonly HEADER_CAP_BYTES=60000/' ;;
     *) return 1 ;;
     esac
@@ -235,6 +293,34 @@ mutant_check() {
     secrets_dir_after_absence) printf '%s' 'a secrets path that is a regular file: exit non-zero' ;;
     secrets_missing_is_failure) printf '%s' 'no secrets directory at all: exit 0' ;;
     otx_object_unchecked) printf '%s' 'a lone string: the fixed jq text is shown' ;;
+    tf_shape_unchecked) printf '%s' 'threatfox two_gap: exit 1' ;;
+    tf_start_unchecked) printf '%s' 'threatfox gz_ending_as_a_zip: exit 1' ;;
+    tf_end_unchecked) printf '%s' 'threatfox trailing_junk: exit 1' ;;
+    tf_entry_count_loosened) printf '%s' 'threatfox two_gap: exit 1' ;;
+    tf_comment_allowed) printf '%s' 'threatfox comment_cut: exit 1' ;;
+    tf_shape_after_inflate) printf '%s' 'threatfox two_gap: gzip never started' ;;
+    tf_gzip_status_ignored) printf '%s' 'threatfox bad_crc: the old file stays' ;;
+    tf_cap_times_1000) printf '%s' 'threatfox cap_plus_one: exit 1' ;;
+    tf_zip_cap_times_1000) printf '%s' 'threatfox zip over its cap: named as a failed download' ;;
+    tf_max_time_times_1000) printf '%s' 'the threatfox curl call carries its cap and its time' ;;
+    tf_cap_message_other_value) printf '%s' 'threatfox bomb: the exact line' ;;
+    tf_cap_message_dropped) printf '%s' 'threatfox bomb: the exact line' ;;
+    tf_cap_message_always) printf '%s' 'threatfox bad_crc: the exact line' ;;
+    tf_header_unchecked) printf '%s' 'threatfox symlink: exit 1' ;;
+    tf_header_after_publish) printf '%s' 'threatfox symlink: the old file stays' ;;
+    tf_publishes_the_zip) printf '%s' 'threatfox good: the published bytes are the member' ;;
+    tf_status_unchecked) printf '%s' 'threatfox 404 with a good archive: exit 1' ;;
+    tf_stamp_before_publish) printf '%s' 'threatfox two_gap: no stamp' ;;
+    tf_stamp_dropped) printf '%s' 'threatfox good: a stamp' ;;
+    tf_polite_name_urlhaus) printf '%s' 'a stamp of urlhaus never skips threatfox' ;;
+    tf_display_url_with_key) printf '%s' 'no key in the output, the errors or a pin' ;;
+    tf_absent_key_fails) printf '%s' 'an absent key skips the feed by name and the run exits 0' ;;
+    tf_key_failure_ignored) printf '%s' 'a key with a quote and a second line: threatfox was not fetched' ;;
+    tf_intel_dir_unchecked) printf '%s' 'no intel-feeds directory: threatfox was not fetched' ;;
+    tf_file_destination_unchecked) printf '%s' 'threatfox file is a symlink: refused before the download' ;;
+    tf_pin_destination_unchecked) printf '%s' 'threatfox pin is a symlink: refused before the download' ;;
+    tf_polite_dropped) printf '%s' 'a stamp of threatfox skips threatfox alone' ;;
+    tf_download_status_ignored) printf '%s' 'a threatfox download that fails after a whole archive: the old file stays' ;;
     *) printf '' ;;
     esac
 }
@@ -247,6 +333,7 @@ trap 'if [[ -z "${KEEP:-}" ]]; then rm -rf "$work"; fi' EXIT
 chmod 0755 "$work"
 failures=0
 : >"$work/caller-stdin"
+python3 -I "$TESTS_DIR/make-threatfox-zips.py" "$work/threatfox"
 
 check() {
     if [[ "$2" == "$3" ]]; then
@@ -300,6 +387,7 @@ key_refusal() {
     check "$label: named" "$(grep -c 'abusech_auth_key' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "$label: refused for its own reason" "$(grep -c -e "$reason" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
     check "$label: urlhaus was not fetched" "$(intel_calls urlhaus-api)" 0
+    check "$label: threatfox was not fetched" "$(intel_calls threatfox-api)" 0
     check "$label: no byte of the key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c LEAKMARK)" 0
     check "$label: the other intel feeds were still tried" "$(intel_calls otx.alienvault.com)" 2
 }
@@ -330,7 +418,7 @@ secrets_refusal() {
     run_fresh
     check "$label: exit non-zero" "$status" 1
     check "$label: named" "$(grep -c "secrets must be a root-owned directory" "$work/err.log" | awk '{print ($1 >= 1)}')" 1
-    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 00
+    check "$label: no keyed download" "$(intel_calls urlhaus-api)$(intel_calls threatfox-api)$(intel_calls otx.alienvault.com)" 000
     check "$label: no byte of a key reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
     check "$label: the unkeyed feed was still tried" "$(feodo_calls)" 1
 }
@@ -339,8 +427,9 @@ intel_first_run_checks() {
     local intel="$work/compose/intel-feeds" feeds="$work/compose/feeds" name
     check "feodo written" "$(sed -n 2p "$intel/feodo.csv" 2>/dev/null)" "$(sed -n 2p "$work/stubs/fixtures/feodo.body")"
     check "urlhaus written" "$(cat "$intel/urlhaus.csv" 2>/dev/null)" "$(cat "$work/stubs/fixtures/urlhaus.body")"
+    check "threatfox written: the member of the archive, not the archive" "$(digest_of "$intel/threatfox.csv")" "$(digest_of "$work/threatfox/good.csv")"
     check "otx is an array of the two pages" "$(jq -c '[length, .[0].results[0].id, .[1].results[0].id]' "$intel/otx.json" 2>/dev/null)" '[2,"page1","page2"]'
-    for name in feodo.csv urlhaus.csv otx.json; do
+    for name in feodo.csv urlhaus.csv threatfox.csv otx.json; do
         check "$name: the pin holds the sha256, the byte count and the time" "$(cat "$intel/${name%.*}.pin" 2>/dev/null)" \
             "$(printf 'sha256 %s\nbytes %s\nfetched 2027-01-15T08:00:00Z' "$(sha256sum "$intel/$name" | cut -d' ' -f1)" "$(stat -c %s "$intel/$name")")"
         check "$name: mode 0644" "$(stat -c %a "$intel/$name" 2>/dev/null)" 644
@@ -348,14 +437,159 @@ intel_first_run_checks() {
     check "the otx curl calls carry the window and the page parameters, the key is a header of the config" \
         "$(cat "$work"/stubs/calls/*.config | grep -c -e '^url = "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50&modified_since=2026-12-16T08%3A00%3A00' -e "^header = \"X-OTX-API-KEY: $OTX_TEST_KEY\"\$")" 4
     check "the urlhaus config holds the key in its path" "$(grep -c -x "url = \"https://urlhaus-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/recent.csv\"" "$work"/stubs/calls/*.config | awk -F: '{s += $2} END {print s}')" 1
+    check "the threatfox config holds the key in its path" "$(cat "$work"/stubs/calls/*.config | grep -c -x "url = \"https://threatfox-api.abuse.ch/v2/files/exports/$ABUSECH_TEST_KEY/full.csv.zip\"")" 1
+    check "the threatfox curl call carries its cap and its time" "$(grep -c -e "--max-filesize $TF_ZIP_CAP .*--max-time 30 " "$work/stubs/curl.log")" 1
+    check "gzip got exactly -dc, once for epss and once for threatfox" "$(cat "$work"/stubs/calls/*.gzip | sort | uniq -c | tr -s ' ')" " 2 -dc"
     check "the jq arguments of the page checks were logged" "$(grep -c -e '--arg expected https://otx' "$work/stubs/jq.log" | awk '{print ($1 >= 1)}')" 1
     check "no key in any argument of curl, setpriv, timeout, unshare or jq" \
         "$(cat "$work/stubs/curl.log" "$work/stubs/setpriv.log" "$work/stubs/timeouts.log" "$work/stubs/unshare.log" "$work/stubs/jq.log" | grep -c -e TESTKEY)" 0
     check "no key in the output, the errors or a pin" "$(cat "$work/out.log" "$work/err.log" "$intel"/*.pin | grep -c -e TESTKEY)" 0
     check "the urlhaus line shows <key>" "$(grep -c -x -F 'fetch-feeds: urlhaus.csv: fetching https://urlhaus-api.abuse.ch/v2/files/exports/<key>/recent.csv' "$work/out.log")" 1
+    check "the threatfox line shows <key>" "$(grep -c -x -F 'fetch-feeds: threatfox.csv: fetching https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip' "$work/out.log")" 1
     check "no keyed curl holds the key file or the config pipe's writer" "$(grep -c "$work/compose/secrets" "$work/stubs/fds.log")" 0
     check "the stages are gone" "$(test -e "$work/stage/stage" && echo kept || echo gone)" gone
     check "feeds and intel-feeds hold no temporary file" "$(find "$feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+}
+
+digest_of() {
+    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+threatfox_run() {
+    local intel="$work/compose/intel-feeds"
+    printf 'old\n' >"$intel/threatfox.csv"
+    printf 'old pin\n' >"$intel/threatfox.pin"
+    age_stamps
+    rm -f "$work/lock/last-threatfox"
+    run_fresh
+}
+
+threatfox_refused() {
+    local label="threatfox $1" line="$2" intel="$work/compose/intel-feeds"
+    check "$label: exit 1" "$status" 1
+    check "$label: the exact line" "$(grep -c -x -F "fetch-feeds: error: threatfox.csv: $line: the old file stays" "$work/err.log")" 1
+    check "$label: the old file stays" "$(cat "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')" 'old old pin '
+    check "$label: no temporary file is left" "$(find "$work/compose/feeds" "$intel" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
+    check "$label: no stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" none
+    check "$label: the other intel feeds were still tried" "$(feodo_calls)$(intel_calls urlhaus-api)$(intel_calls otx.alienvault.com)" 112
+    check "$label: no key in a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+}
+
+threatfox_row() {
+    local name="$1" outcome="$2" expected="$3" intel="$work/compose/intel-feeds"
+    cp "$work/threatfox/$name.zip" "$work/stubs/fixtures/threatfox.body"
+    threatfox_run
+    case "$outcome" in
+    publish)
+        check "threatfox $name: exit 0" "$status" 0
+        check "threatfox $name: the published bytes are the member" "$(digest_of "$intel/threatfox.csv")" "$(digest_of "$work/threatfox/$expected")"
+        check "threatfox $name: the pin is over the CSV" "$(cat "$intel/threatfox.pin")" \
+            "$(printf 'sha256 %s\nbytes %s\nfetched 2027-01-15T08:00:00Z' "$(digest_of "$work/threatfox/$expected")" "$(stat -c %s "$work/threatfox/$expected")")"
+        check "threatfox $name: a stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" stamp
+        ;;
+    shape)
+        threatfox_refused "$name" 'the download is not a whole zip archive of exactly one member'
+        check "threatfox $name: gzip never started" "$(find "$work/stubs/calls" -name '*.gzip' | wc -l | tr -d ' ')" 1
+        ;;
+    gzip) threatfox_refused "$name" 'the archive was not unpacked (gzip refused it, or its deadline passed)' ;;
+    cap) threatfox_refused "$name" "the unpacked export passes its cap of $TF_CAP bytes" ;;
+    header) threatfox_refused "$name" 'the expected header line is absent (an error page?)' ;;
+    *) check "threatfox $name: a known outcome" "$outcome" known ;;
+    esac
+}
+
+threatfox_destination() {
+    local label="threatfox $1 is a $2" path="$work/compose/intel-feeds/threatfox.$3"
+    age_stamps
+    rm -f "$path" "$work/tf-victim"
+    if [[ "$2" == FIFO ]]; then mkfifo "$path"; else ln -s "$work/tf-victim" "$path"; fi
+    run_fresh
+    check "$label: exit 1" "$status" 1
+    check "$label: named" "$(grep -c "intel-feeds/threatfox.$3 is a symlink, not a regular file" "$work/err.log")" 1
+    check "$label: refused before the download" "$(intel_calls threatfox-api)" 0
+    check "$label: the target is never written" "$(test -e "$work/tf-victim" && echo written || echo absent)" absent
+    rm -f "$path"
+}
+
+threatfox_cases() {
+    local intel="$work/compose/intel-feeds" fixtures="$work/stubs/fixtures" status row rows name outcome expected hups before
+    make_fixtures "$fixtures" threatfox
+    age_stamps
+    run_fresh
+    check "the base threatfox run exits 0" "$status" 0
+    mapfile -t rows <"$work/threatfox/rows.txt"
+    check "the threatfox archives were made" "${#rows[@]}" 38
+    for row in "${rows[@]}"; do
+        read -r name outcome expected <<<"$row"
+        [[ -z "${THREATFOX_ROWS:-}" || " $THREATFOX_ROWS " == *" $name "* ]] || continue
+        threatfox_row "$name" "$outcome" "$expected"
+    done
+
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
+    printf 'HTTP/2 404 \r\n\r\n' >"$fixtures/threatfox.headers"
+    threatfox_run
+    check "threatfox 404 with a good archive: exit 1" "$status" 1
+    check "threatfox 404 with a good archive: named" "$(grep -c -x -F 'fetch-feeds: error: threatfox.csv: the answer is not exactly one HTTP 200 status' "$work/err.log")" 1
+    check "threatfox 404 with a good archive: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    cp "$fixtures/feodo.headers" "$fixtures/threatfox.headers"
+
+    head -c $((TF_ZIP_CAP + 1)) /dev/zero >"$fixtures/threatfox.body"
+    threatfox_run
+    check "threatfox zip over its cap: exit 1" "$status" 1
+    check "threatfox zip over its cap: named as a failed download" "$(grep -c -x -F 'fetch-feeds: error: download of https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip failed' "$work/err.log")" 1
+    check "threatfox zip over its cap: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
+
+    : >"$fixtures/threatfox.fail"
+    threatfox_run
+    check "a failing threatfox download: exit 1" "$status" 1
+    check "a failing threatfox download: named with the key replaced" "$(grep -c -F 'download of https://threatfox-api.abuse.ch/v2/files/exports/<key>/full.csv.zip failed' "$work/err.log")" 1
+    check "a failing threatfox download: curl's own text never reaches a log" "$(cat "$work/out.log" "$work/err.log" | grep -c TESTKEY)" 0
+    check "a failing threatfox download: no stamp" "$(test -e "$work/lock/last-threatfox" && echo stamp || echo none)" none
+    rm -f "$fixtures/threatfox.fail"
+
+    : >"$fixtures/threatfox.short"
+    threatfox_run
+    check "a threatfox download that fails after a whole archive: exit 1" "$status" 1
+    check "a threatfox download that fails after a whole archive: the old file stays" "$(cat "$intel/threatfox.csv")" old
+    rm -f "$fixtures/threatfox.short"
+
+    TEST_SMALL_SECONDS=3
+    : >"$fixtures/gzip.hang"
+    threatfox_run
+    threatfox_refused "with a hanging gzip" 'the archive was not unpacked (gzip refused it, or its deadline passed)'
+    rm -f "$fixtures/gzip.hang"
+    TEST_SMALL_SECONDS=
+
+    age_stamps
+    touch -d "@$NOW" "$work/lock/last-urlhaus"
+    run_fresh
+    check "a stamp of urlhaus never skips threatfox" "$(grep -c 'urlhaus: skipped' "$work/out.log")$(intel_calls threatfox-api)" 11
+    age_stamps
+    touch -d "@$NOW" "$work/lock/last-threatfox"
+    run_fresh
+    check "a stamp of threatfox skips threatfox alone" "$(grep -c 'threatfox: skipped' "$work/out.log")$(intel_calls threatfox-api)$(intel_calls urlhaus-api)" 101
+
+    hups="$(count_lines "$work/stubs/docker.log")"
+    touch -d '2020-01-01 00:00:00' "$intel/threatfox.csv" "$intel/threatfox.pin"
+    before="$(stat -c '%i %Y' "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')"
+    age_stamps
+    run_fresh
+    check "an unchanged threatfox file: named" "$(grep -c 'threatfox.csv: unchanged' "$work/out.log")" 1
+    check "an unchanged threatfox file and pin are not rewritten" "$(stat -c '%i %Y' "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')" "$before"
+    printf 'old\n' >"$intel/threatfox.csv"
+    age_stamps
+    run_fresh
+    check "a changed threatfox file is written" "$(grep -c 'threatfox.csv: written' "$work/out.log")" 1
+    check "a threatfox change sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
+
+    threatfox_destination file symlink csv
+    threatfox_destination file FIFO csv
+    threatfox_destination pin symlink pin
+    threatfox_destination pin FIFO pin
+    age_stamps
+    run_fresh
+    check "after the planted names are removed threatfox is published" "$status$(digest_of "$intel/threatfox.csv")" "0$(digest_of "$work/threatfox/good.csv")"
 }
 
 want() {
@@ -384,13 +618,13 @@ intel_cases() {
     hups="$(count_lines "$work/stubs/docker.log")"
     run_fresh
     check "an intel run with every feed unchanged exits 0" "$status" 0
-    check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 3
+    check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'threatfox.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 4
     check "an unchanged run sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
-    check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 3
+    check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 4
 
     printf 'changed\n' >"$fixtures/otx.tag"
     run_fresh
-    check "politeness: a run right after a success skips the three feeds" "$(grep -c 'skipped, fetched 0 s ago' "$work/out.log")" 3
+    check "politeness: a run right after a success skips the four feeds" "$(grep -c 'skipped, fetched 0 s ago' "$work/out.log")" 4
     check "politeness: no intel download" "$(intel_calls .)" 0
     check "politeness: exit 0" "$status" 0
     check "politeness: the old otx file stays" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
@@ -428,6 +662,7 @@ intel_cases() {
     run_fresh
     check "an absent key skips the feed by name and the run exits 0" "$status" 0
     check "an absent abusech key skips urlhaus by name" "$(grep -c "urlhaus.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
+    check "an absent abusech key skips threatfox by name" "$(grep -c "threatfox.csv: skipped, .*abusech_auth_key is absent" "$work/out.log")" 1
     check "an absent otx key skips otx by name" "$(grep -c "otx.json: skipped, .*otx_api_key is absent" "$work/out.log")" 1
     check "an absent key: no keyed download" "$(intel_calls .)" 0
     check "an absent key: the old files stay" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"one"'
@@ -457,7 +692,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key with a NUL byte: refused" "$status" 1
-    check "a key with a NUL byte: refused for its own reason" "$(grep -c 'holds a byte the shell cannot keep' "$work/err.log")" 1
+    check "a key with a NUL byte: refused for its own reason" "$(grep -c 'holds a byte the shell cannot keep' "$work/err.log")" 2
     check "a key with a NUL byte: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
 
     write_keys
@@ -468,7 +703,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key file that is a symlink: refused" "$status" 1
-    check "a key file that is a symlink: named" "$(grep -c 'abusech_auth_key is a symlink' "$work/err.log")" 1
+    check "a key file that is a symlink: named" "$(grep -c 'abusech_auth_key is a symlink' "$work/err.log")" 2
     check "a key file that is a symlink: urlhaus not fetched" "$(intel_calls urlhaus-api)" 0
     rm -f "$work/compose/secrets/abusech_auth_key"
     ln -s "$work/nowhere" "$work/compose/secrets/abusech_auth_key"
@@ -480,7 +715,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a key file with two links: refused" "$status" 1
-    check "a key file with two links: named" "$(grep -c 'one link' "$work/err.log")" 1
+    check "a key file with two links: named" "$(grep -c 'one link' "$work/err.log")" 2
     rm -f "$work/compose/secrets/second-link"
     write_keys
     rm -f "$work/compose/secrets/abusech_auth_key"
@@ -488,14 +723,14 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a FIFO as key file: refused without opening it" "$status" 1
-    check "a FIFO as key file: named" "$(grep -c 'is not a regular file' "$work/err.log")" 1
+    check "a FIFO as key file: named" "$(grep -c 'is not a regular file' "$work/err.log")" 2
     rm -f "$work/compose/secrets/abusech_auth_key"
     write_keys
     chown 65534:65534 "$work/compose/secrets/abusech_auth_key"
     age_stamps
     run_fresh
     check "a key file owned by another uid: refused" "$status" 1
-    check "a key file owned by another uid: named" "$(grep -c 'owned by uid 0' "$work/err.log")" 1
+    check "a key file owned by another uid: named" "$(grep -c 'owned by uid 0' "$work/err.log")" 2
     write_keys
     chmod 0750 "$work/compose/secrets"
     age_stamps
@@ -557,7 +792,7 @@ intel_cases() {
     age_stamps
     run_fresh
     check "a good secrets directory without the keys: exit 0" "$status" 0
-    check "a good secrets directory without the keys: both keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 2
+    check "a good secrets directory without the keys: the three keyed feeds skipped by name" "$(grep -c -e 'urlhaus.csv: skipped, .*abusech_auth_key is absent' -e 'threatfox.csv: skipped, .*abusech_auth_key is absent' -e 'otx.json: skipped, .*otx_api_key is absent' "$work/out.log")" 3
     write_keys
 
     fi
@@ -776,6 +1011,10 @@ intel_cases() {
     rm -f "$fixtures/date.junk"
 
     fi
+    if want threatfox; then
+        intel_prime
+        threatfox_cases
+    fi
     if want fds; then
         intel_prime
     make_fixtures "$fixtures" intelfds
@@ -794,6 +1033,7 @@ intel_cases() {
     run_fresh
     check "no intel-feeds directory: exit non-zero" "$status" 1
     check "no intel-feeds directory: named" "$(grep -c 'intel-feeds must be a root-owned directory' "$work/err.log" | awk '{print ($1 >= 1)}')" 1
+    check "no intel-feeds directory: threatfox was not fetched" "$(intel_calls threatfox-api)" 0
     check "no intel-feeds directory: the vuln feeds were still tried" "$(grep -c 'kev.json: ' "$work/out.log" | awk '{print ($1 >= 1)}')" 1
     mkdir -p "$intel"
     chmod 0755 "$intel"
@@ -836,6 +1076,8 @@ make_fixtures() {
     printf 'HTTP/2 200 \r\ncontent-type: text/plain\r\n\r\n' >"$fixtures/feodo.headers"
     cp "$fixtures/feodo.headers" "$fixtures/urlhaus.headers"
     cp "$fixtures/feodo.headers" "$fixtures/otx.headers"
+    cp "$fixtures/feodo.headers" "$fixtures/threatfox.headers"
+    cp "$work/threatfox/good.zip" "$fixtures/threatfox.body"
 }
 
 install_stubs() {
@@ -870,6 +1112,7 @@ done
 case "$url" in
 *feodotracker*) name=feodo ;;
 *urlhaus-api*) name=urlhaus ;;
+*threatfox-api*) name=threatfox ;;
 *otx.alienvault.com*) name=otx ;;
 */Debian/all.zip) name=debian ;;
 */Ubuntu/all.zip) name=ubuntu ;;
@@ -914,6 +1157,7 @@ if [ -e "$STUB_DIR/fixtures/$name.holdpipes" ]; then sleep 20 & echo $! >>"$STUB
 if [ -e "$STUB_DIR/fixtures/$name.pgrephang" ]; then : >"$STUB_DIR/fixtures/pgrep.hang"; fi
 if [ -e "$STUB_DIR/fixtures/$name.stuck" ]; then sleep 20 >/dev/null 2>&1 </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
 cat "$STUB_DIR/fixtures/$name.body"
+if [ -e "$STUB_DIR/fixtures/$name.short" ]; then echo "curl: (18) transfer closed with outstanding read data remaining $url" >&2; exit 18; fi
 STUB
     cat >"$stubs/jq" <<'STUB'
 #!/bin/bash
@@ -1027,6 +1271,9 @@ STUB
     cat >"$stubs/gzip" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$STUB_DIR/calls"
+printf '%s\n' "$*" >"$STUB_DIR/calls/$$.gzip"
+if [ -e "$STUB_DIR/fixtures/gzip.hang" ] && [ "$(head -c 2)" = PK ]; then sleep 20; fi
 if [ -e "$STUB_DIR/fixtures/gzip.stuck" ]; then sleep 20 >/dev/null 2>&1 </dev/null & echo $! >>"$STUB_DIR/leftover.pids"; fi
 exec /usr/bin/gzip "$@"
 STUB
@@ -1098,6 +1345,8 @@ render_script() {
         -e "s|^readonly DATE=.*|readonly DATE=$stubs/date|" -e "s|^readonly JQ=.*|readonly JQ=\${TEST_JQ:-/usr/bin/jq}|" \
         -e "s|^readonly URLHAUS_CAP_BYTES=.*|readonly URLHAUS_CAP_BYTES=\${TEST_URLHAUS_CAP:-67108864}|" -e "s|^readonly OTX_PAGE_CAP_BYTES=.*|readonly OTX_PAGE_CAP_BYTES=\${TEST_OTX_PAGE_CAP:-8388608}|" \
         -e "s|^readonly OTX_DOCUMENT_CAP_BYTES=.*|readonly OTX_DOCUMENT_CAP_BYTES=\${TEST_OTX_DOC_CAP:-67108864}|" -e "s|^readonly URLHAUS_MAX_TIME_SECONDS=.*|readonly URLHAUS_MAX_TIME_SECONDS=30|" \
+        -e "s|^readonly THREATFOX_ZIP_CAP_BYTES=.*|readonly THREATFOX_ZIP_CAP_BYTES=\${TEST_THREATFOX_ZIP_CAP:-67108864}|" -e "s|^readonly THREATFOX_CAP_BYTES=.*|readonly THREATFOX_CAP_BYTES=\${TEST_THREATFOX_CAP:-134217728}|" \
+        -e "s|^readonly THREATFOX_MAX_TIME_SECONDS=.*|readonly THREATFOX_MAX_TIME_SECONDS=30|" \
         -e "s|^readonly OTX_PAGE_SECONDS=.*|readonly OTX_PAGE_SECONDS=\${TEST_OTX_PAGE:-30}|" -e "s|^readonly OTX_TOTAL_SECONDS=.*|readonly OTX_TOTAL_SECONDS=\${TEST_OTX_TOTAL:-600}|" \
         -e "s|^readonly JQ_SECONDS=.*|readonly JQ_SECONDS=60|" \
         "$SCRIPT" >"$target"
@@ -1116,6 +1365,7 @@ run_script() {
     local exit_status=0
     (cd "$work" && env -i PATH=/usr/bin:/bin OSTYR_FETCH_CLEAN=1 STUB_DIR="$work/stubs" TEST_OSV_CAP="${TEST_OSV_CAP:-2147483648}" TEST_URLHAUS_CAP="${TEST_URLHAUS_CAP:-67108864}" TEST_OTX_PAGE_CAP="${TEST_OTX_PAGE_CAP:-8388608}" \
         TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-30}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-600}" TEST_JQ="${TEST_JQ:-$work/stubs/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" \
+        TEST_THREATFOX_ZIP_CAP="$TF_ZIP_CAP" TEST_THREATFOX_CAP="$TF_CAP" \
         TEST_HEADER_SECONDS="${TEST_HEADER_SECONDS:-30}" TEST_OSV_SECONDS="${TEST_OSV_SECONDS:-30}" TEST_SMALL_SECONDS="${TEST_SMALL_SECONDS:-30}" TEST_PGREP_SECONDS="${TEST_PGREP_SECONDS:-30}" \
         TEST_DOCKER_SECONDS="${TEST_DOCKER_SECONDS:-30}" TEST_PROBE_SECONDS="${TEST_PROBE_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
         >"$work/out.log" 2>"$work/err.log" <"$work/caller-stdin" || exit_status=$?
@@ -1225,8 +1475,8 @@ run_all() {
     check "every curl call has a --max-time" "$(grep -c -e '--max-time [0-9]' "$work/stubs/curl.log")" "$(count_lines "$work/stubs/curl.log")"
     check "no curl call inherits the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/fds.log")" 0
     check "the docker call does not inherit the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/docker.fds")" 0
-    check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 3 ))"
-    check "the three keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 3
+    check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 4 ))"
+    check "the four keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 4
     check "every curl call is a session leader" "$(awk '$1 == $2' "$work/stubs/session.log" | wc -l | tr -d ' ')" "$(count_lines "$work/stubs/session.log")"
 
     check "every uid child has the hard limits (processes, file size)" "$(sort -u "$work/stubs/limits.log")" "64 64"

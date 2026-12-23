@@ -3,6 +3,7 @@ checkpoint_dir: /var/lib/ostyr-detection/checkpoints
 alerts_file: /var/lib/ostyr-detection/alerts.jsonl
 mapping_file: /etc/ostyr/detection-mapping.yaml
 rule_files: [/etc/ostyr/detection-rules.yaml]
+exceptions_file: /etc/ostyr/detection-exceptions.yaml
 sink: postgres
 postgres:
   host: postgres

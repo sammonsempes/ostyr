@@ -5,7 +5,7 @@ work="$(mktemp -d "$root/target/fetch-feeds-static.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/config"
 failures=0
-for name in fetch_feeds_cgroup_is_pinned fetch_feeds_sandbox_is_pinned fetch_feeds_intel_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount init_makes_the_vuln_secrets_and_feeds_directory; do
+for name in fetch_feeds_cgroup_is_pinned fetch_feeds_sandbox_is_pinned fetch_feeds_intel_is_pinned fetch_feeds_threatfox_is_pinned fetch_feeds_is_pinned vuln_pins_lie_under_the_read_only_feeds_mount init_makes_the_vuln_secrets_and_feeds_directory; do
     sed -n "/^${name}() {/,/^}/p" "$root/deploy/compose/tests/static-test.sh" >>"$work/functions.sh"
 done
 run() {
@@ -135,7 +135,19 @@ fresh; sed -i 's|stage_fetch_keyed "\$url" "\$OTX_PAGE_CAP_BYTES" "\$seconds" "\
 fresh; sed -i 's|^readonly URLHAUS_CAP_BYTES=67108864$|readonly URLHAUS_CAP_BYTES=2147483648|' "$work/fetch-feeds.sh"; run "urlhaus cap raised"
 fresh; sed -i 's|^readonly OTX_PAGE_CAP_BYTES=8388608$|readonly OTX_PAGE_CAP_BYTES=67108864|' "$work/fetch-feeds.sh"; run "otx page cap raised in bytes"
 fresh; sed -i 's|^readonly FEODO_URL=https://feodotracker|readonly FEODO_URL=http://feodotracker|' "$work/fetch-feeds.sh"; run "feodo over plain http"
-fresh; printf 'readonly MORE_URL=https://example.org/x\n' >>"$work/fetch-feeds.sh"; run "ninth URL const"
+fresh; sed -i 's|^readonly THREATFOX_ZIP_CAP_BYTES=67108864$|readonly THREATFOX_ZIP_CAP_BYTES=67108864000|' "$work/fetch-feeds.sh"; run "threatfox zip cap times 1000"
+fresh; sed -i 's|^readonly THREATFOX_CAP_BYTES=134217728$|readonly THREATFOX_CAP_BYTES=134217728000|' "$work/fetch-feeds.sh"; run "threatfox csv cap times 1000"
+fresh; sed -i 's|^readonly THREATFOX_MAX_TIME_SECONDS=600$|readonly THREATFOX_MAX_TIME_SECONDS=600000|' "$work/fetch-feeds.sh"; run "threatfox download time times 1000"
+fresh; sed -i 's|^readonly SMALL_MAX_TIME_SECONDS=300$|readonly SMALL_MAX_TIME_SECONDS=300000|' "$work/fetch-feeds.sh"; run "threatfox inflate time times 1000"
+fresh; sed -i 's|"\$THREATFOX_CAP_BYTES" "\$GZIP" -dc |"$THREATFOX_CAP_BYTES" "$GZIP" -dcf |' "$work/fetch-feeds.sh"; run "threatfox gzip forced"
+fresh; sed -i 's|^run_feed fetch_threatfox$|true|' "$work/fetch-feeds.sh"; run "threatfox never run"
+fresh; sed -i 's|^readonly THREATFOX_KEYED_URL=https://|readonly THREATFOX_KEYED_URL=http://|' "$work/fetch-feeds.sh"; run "threatfox over plain http"
+fresh; sed -i 's|"\$start" == "\$ZIP_START_HEX" \&\&|true \&\&|' "$work/fetch-feeds.sh"; run "threatfox archive start unchecked"
+fresh; sed -i 's|\&\& "\$end" =~ \$ZIP_END_RE \]\]|\&\& true ]]|' "$work/fetch-feeds.sh"; run "threatfox archive end unchecked"
+fresh; sed -i '/^    require_single_member_zip threatfox.csv /{h;d};/^    unpack_threatfox "\$zip_copy" /{G}' "$work/fetch-feeds.sh"; run "threatfox shape checked after the inflate"
+fresh; sed -i 's|^        if (( size > THREATFOX_CAP_BYTES )); then$|        if false; then|' "$work/fetch-feeds.sh"; run "threatfox size not read after a failure"
+fresh; sed -i '/^    require_header_line threatfox.csv /{h;d};/^    publish_intel threatfox.csv /{G}' "$work/fetch-feeds.sh"; run "threatfox header checked after the publication"
+fresh; printf 'readonly MORE_URL=https://example.org/x\n' >>"$work/fetch-feeds.sh"; run "tenth URL const"
 fresh; sed -i 's|^    run_feed fetch_otx$|    true|; s|^run_feed fetch_otx$|true|' "$work/fetch-feeds.sh"; run "otx never run"
 fresh; sed -i 's|^readonly INTEL_DIR="\$COMPOSE_DIR/intel-feeds"$|readonly INTEL_DIR="/tmp/intel-feeds"|' "$work/fetch-feeds.sh"; run "intel directory moved"
 fresh; sed -i 's|^install -d -m 0755 -o 0 -g 0 "\$INTEL_DIR"$|true|' "$work/init.sh"; run "init does not make the intel directory"

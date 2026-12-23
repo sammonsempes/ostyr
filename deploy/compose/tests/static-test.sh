@@ -898,6 +898,28 @@ detection_mapping_is_the_ecs_mapping() {
         && grep -qx '    gte: 1' "$CONFIG_DIR/detection-rules.yaml"
 }
 
+shell_healthcheck_containers() {
+    awk '/^  [a-z0-9]+:$/ { sub(/:$/, "", $1); service = $1 } /^      test: \["CMD-SHELL"/ { print "ostyr-" service "-1" }' "$COMPOSE_FILE" | sort
+}
+
+exception_values() {
+    grep -A 1 -x "      - field: $1" "$CONFIG_DIR/detection-exceptions.yaml" | sed -n 's/^        value: //p' | sort
+}
+
+detection_exceptions_are_narrow() {
+    local file="$CONFIG_DIR/detection-exceptions.yaml"
+    grep -qx 'name: ostyr' "$COMPOSE_FILE" && grep -qx 'exceptions_file: /etc/ostyr/detection-exceptions.yaml' "$CONFIG_DIR/detection.yaml" \
+        && test -n "$(shell_healthcheck_containers)" && test "$(exception_values container.name)" == "$(shell_healthcheck_containers)" \
+        && test "$(exception_values process.executable | xargs)" == '/bin/sh /bin/sh' && test "$(exception_values process.real_user.id | xargs)" == '0 101' \
+        && test "$(grep -c '^  - rule: ' "$file")" -eq 2 && test "$(grep -cx '  - rule: container-shell' "$file")" -eq 2 && test "$(grep -c '      - field: ' "$file")" -eq 6
+}
+
+detection_dedupes_are_the_two_named() {
+    local rules="$CONFIG_DIR/detection-rules.yaml"
+    test "$(grep -A 2 -x '  dedupe:' "$rules" | xargs)" == 'dedupe: key: [host.name, rule.name] window_seconds: 3600 -- dedupe: key: [host.name, container.id] window_seconds: 3600' \
+        && test "$(grep -c 'dedupe:' "$rules")" -eq 2
+}
+
 detection_has_the_v0_rule() {
     local rules="$CONFIG_DIR/detection-rules.yaml"
     grep -qx '    ProcessName: whoami' "$rules" && grep -qx 'id: whoami-run' "$rules" && grep -qx 'id: whoami-run-seen' "$rules" && grep -qx '    - whoami-run' "$rules" \
@@ -2472,6 +2494,24 @@ command_recovery_message_works() {
     [[ "$outcome" -eq 0 ]]
 }
 
+change_last_digit() {
+    sed -i "$2{s/0\$/1/;t;s/[0-9a-f]\$/0/}" "$1"
+}
+
+last_digit_always_changes() {
+    local work digit changed outcome=0
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/last-digit.XXXXXX")"
+    for digit in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+        printf 'first: %s\n    public_key: ab%s\n' "$digit" "$digit" >"$work/key"
+        change_last_digit "$work/key" 2
+        changed="$(sed -n 's/^    public_key: ab\([0-9a-f]\)$/\1/p' "$work/key")"
+        [[ -n "$changed" && "$changed" != "$digit" && "$(head -n 1 "$work/key")" == "first: $digit" ]] || outcome=1
+    done
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
 routine_upgrade_is_checked() {
     local work outcome=0 secrets legacy_sum seed_sum before after old_inode log
     mkdir -p "$COMPOSE_DIR/../../target"
@@ -2517,7 +2557,7 @@ routine_upgrade_is_checked() {
     grep -qF 'is not the keys file init.sh writes for the seed' "$work/edited.log" || outcome=1
     [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" && ! -e "$secrets/command_policy_seed" ]] || outcome=1
     cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    sed -i '4s/[0-9a-f]$/0/' "$secrets/command-keys.yaml"
+    change_last_digit "$secrets/command-keys.yaml" 4
     legacy_sum="$(cksum "$secrets/command-keys.yaml")"
     ! bash "$work/init.sh" refuse.example >"$work/edited2.log" 2>&1 || outcome=1
     [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" ]] || outcome=1
@@ -3645,9 +3685,9 @@ fetch_feeds_intel_is_pinned() {
         && [[ "$(grep -c -e 'printf .*url = ' -e 'printf .*X-OTX-API-KEY' "$file")" -eq 2 ]] && ! grep -qE -e '<<<.*key_text' -e 'key_text.*>>?[ ]*"?\$' "$file" \
         && grep -qF -e "if (( redact_errors == 1 )); then" "$file" && [[ "$(grep -c -e 'redact_errors=1' "$file")" -eq 1 ]] \
         && grep -qxF '            (( number <= 2 )) || eval "exec $number>&-"' "$file" \
-        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|otx)' -e 'publish_intel.*changed' "$file" \
+        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|threatfox|otx)' -e 'publish_intel.*changed' "$file" \
         && grep -qxF '    (( age >= 0 && age < POLITE_SECONDS )) || return 1' "$file" && grep -qxF '    touch -d "@$now" -- "$LOCK_DIR/last-$1"' "$file" \
-        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
+        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && fetch_feeds_threatfox_is_pinned "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
         && grep -qxF "readonly OTX_PAGE_PROGRAM='[limit(2; inputs)] | if length != 1 then error(\"not exactly one JSON value\") elif (.[0] | type) != \"object\" then error(\"not a page object\") elif (.[0] | has(\"next\") | not) then error(\"no next field\") elif .[0].next == null then \"last\" elif .[0].next == \$expected then \"more\" else error(\"unexpected next\") end'" "$file" \
         && grep -qF -e '"$JQ" -ner --arg expected "$expected_next" "$OTX_PAGE_PROGRAM"' "$file" && ! grep -qF -e 'next="$(<' "$file" \
         && grep -qxF '        if [[ "$verdict" == last ]]; then' "$file" \
@@ -3663,8 +3703,57 @@ fetch_feeds_intel_is_pinned() {
         && grep -qxF '        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"' "$file" \
         && grep -qxF '    since="${since//:/%3A}"' "$file" && grep -qxF '    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }' "$file" \
         && ! grep -qE -e '"\$(next|verdict)"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$(next|verdict)' "$file" \
-        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 2 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
+        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 3 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
         && grep -qxF 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$file"
+}
+
+fetch_feeds_threatfox_is_pinned() {
+    local file="$1" line previous=0 current
+    local pinned=(
+        'readonly TAIL=/usr/bin/tail'
+        'readonly OD=/usr/bin/od'
+        'readonly GZIP=/usr/bin/gzip'
+        'readonly THREATFOX_KEYED_URL=https://threatfox-api.abuse.ch/v2/files/exports/@KEY@/full.csv.zip'
+        "readonly THREATFOX_HEADER_LINE='# \"first_seen_utc\",\"ioc_id\",\"ioc_value\",\"ioc_type\",\"threat_type\",\"fk_malware\",\"malware_alias\",\"malware_printable\",\"last_seen_utc\",\"confidence_level\",\"is_compromised\",\"reference\",\"tags\",\"anonymous\",\"reporter\"'"
+        'readonly ZIP_START_BYTES=4'
+        'readonly ZIP_START_HEX=504b0304'
+        'readonly ZIP_END_BYTES=22'
+        "readonly ZIP_END_RE='^504b05060000000001000100[0-9a-f]{16}0000\$'"
+        'readonly THREATFOX_ZIP_CAP_BYTES=67108864'
+        'readonly THREATFOX_CAP_BYTES=134217728'
+        'readonly THREATFOX_MAX_TIME_SECONDS=600'
+        'readonly SMALL_MAX_TIME_SECONDS=300'
+        '    start="$("$HEAD" -c "$ZIP_START_BYTES" -- "$file" | hex_text)" || return 1'
+        '    end="$("$TAIL" -c "$ZIP_END_BYTES" -- "$file" | hex_text)" || return 1'
+        '    [[ "$start" == "$ZIP_START_HEX" && "$end" =~ $ZIP_END_RE ]] || { complain "$label: the download is not a whole zip archive of exactly one member: the old file stays"; return 1; }'
+        '    run_capped "$SMALL_MAX_TIME_SECONDS" "$zip_copy" "$own_copy" "$THREATFOX_CAP_BYTES" "$GZIP" -dc || status=1'
+        '        if (( size > THREATFOX_CAP_BYTES )); then'
+    )
+    local ordered=(
+        '    polite_skip threatfox && return 0'
+        '    load_key_or_skip threatfox.csv "$ABUSECH_KEY_FILE" || status=$?'
+        '    refuse_unsafe_destination "$INTEL_DIR/threatfox.csv" && refuse_unsafe_destination "$INTEL_DIR/threatfox.pin" || return 1'
+        '    stage_fetch_keyed "$display_url" "$THREATFOX_ZIP_CAP_BYTES" "$THREATFOX_MAX_TIME_SECONDS" "$zip_copy" abusech "$THREATFOX_KEYED_URL" || return 1'
+        '    require_status 200 threatfox.csv || return 1'
+        '    require_single_member_zip threatfox.csv "$zip_copy" || return 1'
+        '    unpack_threatfox "$zip_copy" "$own_copy" || return 1'
+        '    require_header_line threatfox.csv "$own_copy" "$THREATFOX_HEADER_LINE" || return 1'
+        '    publish_intel threatfox.csv threatfox.pin "$own_copy" || return 1'
+        '    stamp_success threatfox'
+        'run_feed fetch_urlhaus'
+        'run_feed fetch_threatfox'
+        'run_feed fetch_otx'
+    )
+    for line in "${pinned[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+    done
+    for line in "${ordered[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+        current="$(grep -n -xF -e "$line" "$file" | cut -d: -f1)"
+        (( current > previous )) || return 1
+        previous="$current"
+    done
+    [[ "$(grep -c -F -e '@KEY@/' "$file")" -eq 5 && "$(grep -c -F -e '"$GZIP" -' "$file")" -eq 2 ]]
 }
 
 fetch_feeds_is_pinned() {
@@ -3673,7 +3762,7 @@ fetch_feeds_is_pinned() {
         && grep -qF -e '--disable' "$file" && grep -qF -e '--proto =https --tlsv1.2 --max-redirs 0' "$file" \
         && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
         && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
-        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 8 ]] && fetch_feeds_intel_is_pinned "$file" \
+        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 9 ]] && fetch_feeds_intel_is_pinned "$file" \
         && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" --' "$file" \
         && grep -qF -e '"$SETSID" "$SETPRIV" --reuid="$FETCH_UID"' "$file" && fetch_feeds_sandbox_is_pinned "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
@@ -3756,7 +3845,7 @@ expect "the vuln service is hardened, runs as 61178, joins no network but defaul
 expect "the vuln stop grace period is the scan deadline plus the ClickHouse read timeout plus 30 seconds" vuln_stop_grace_is_the_scan_bound
 expect "the vuln service files are exactly the shipped ones: module tenant, user events, two pin files, the six releases, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
 expect "every vuln pin file lies under the read-only feeds mount and no inline sha256 is shipped" vuln_pins_lie_under_the_read_only_feeds_mount
-expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its eight keyed or plain URLs as consts, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
+expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its nine keyed or plain URLs as consts, checks and caps the ThreatFox archive, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
@@ -3769,7 +3858,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -3864,6 +3953,8 @@ expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsi
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
 expect "the detection settings file names its own NATS user, durable and the postgres sink" detection_file_uses_its_own_nats_user
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping
+expect "the detection exceptions name exactly the containers whose healthcheck is a CMD-SHELL, each with its shell and user, on container-shell only" detection_exceptions_are_narrow
+expect "only ids-alert-seen and container-shell-seen fold repeats, by host and rule name and by host and container, for an hour" detection_dedupes_are_the_two_named
 expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by, and five group-by lines in all" detection_has_the_v0_rule
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
@@ -3891,6 +3982,7 @@ expect "the platform NATS password is mounted only into the platform service and
 expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text" routine_derivation_matches_rfc8032
 expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
 expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
+expect "the edited key of the upgrade check differs from the real one whatever its last digit" last_digit_always_changes
 expect "an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched" routine_upgrade_is_checked
 expect "a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed" command_recovery_message_works
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
