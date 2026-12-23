@@ -40,6 +40,7 @@ pub enum CommandKind {
     Scan,
     OpenDesktop,
     AvScan,
+    DeployPackage,
 }
 
 

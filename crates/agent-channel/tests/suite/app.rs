@@ -26,7 +26,7 @@ use agent_channel::spool_dirs::{open_spool_dirs_with, SpoolDirs};
 use agent_channel::tls::{client_config, plain_readers};
 use agent_channel::types::{DialFuture, ExecuteFn, PauseFuture};
 use agent_command::keys::open_keys_engine;
-use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, PackageManager, NONCE_LENGTH};
 use agent_command::sign::{memory_signer, sign_command};
 use agent_command::verify::open_verifier;
 use core_audit::error::AuditError;
@@ -2501,5 +2501,52 @@ fn av_scan_reaches_only_its_executor_once_and_its_verdict_is_unchanged() -> Test
     );
     assert_eq!(calls.load(Ordering::SeqCst), AV_SCAN_CALLS);
     assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_deploy_order_is_unsupported_beside_every_other_executor_and_never_recorded() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let calls = AtomicU32::new(0);
+    let other: &ExecuteFn<'_> = &|_command| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let executors = Executors {
+        shell: Some(other),
+        desktop: Some(other),
+        ping: Some(other),
+        collect_status: Some(other),
+        isolate: Some(other),
+        kill: Some(other),
+        reboot: Some(other),
+        stop: Some(other),
+        quarantine: Some(other),
+        av_scan: Some(other),
+        update: Some(other),
+        change_policy: Some(other),
+        restart: None,
+        healthy: None,
+        version: TEST_VERSION,
+    };
+    let deploy = Action::DeployPackage {
+        manager: PackageManager::Apt,
+        package: "nginx".to_owned(),
+        version: "1.24.0-2".to_owned(),
+        service: Some("nginx.service".to_owned()),
+        settle_seconds: 1,
+    };
+    assert_eq!(agent_channel::agent_app::action_kind(&deploy), "deploy_package");
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, deploy)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(dispatch_command(&sender, &executors, action_command(SECOND, Action::Ping)), Ok(()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(receiver.try_recv()?.sequence, SECOND);
     Ok(())
 }
