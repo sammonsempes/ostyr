@@ -10,7 +10,7 @@ use core_audit::log::{append_declared, continue_log, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::tenant::is_customer_tenant;
 use core_pg::connect::connect;
-use core_pg::migrate::migrate;
+use core_pg::migrate::migrate_now;
 use core_pg::settings::load_settings;
 use secrecy::ExposeSecret;
 use siem_ingest::tenant::is_tenant_char;
@@ -216,7 +216,7 @@ pub async fn run_deps<Output: Write>(arguments: &[String], out: &mut Output, dep
     };
     let client = connect(&pg).await?;
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
-    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    migrate_now(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
     issue_audited(&client, &audit, &request, &digest, out, tools, deadline).await
 }
 
