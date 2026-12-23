@@ -30,6 +30,8 @@ services:
       - ssl_key_file=/run/pgtls/server.key
       - -c
       - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - max_connections=200
     secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca, zitadel_db_password]
     sysctls:
       - net.ipv4.ip_forward=0
@@ -220,6 +222,28 @@ services:
       interval: 5s
       timeout: 3s
       retries: 6
+  wafownlogkeep:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-waf/log-keep.sh"]
+    volumes:
+      - ./config/waflog-keep.sh:/etc/ostyr-waf/log-keep.sh:ro
+      - type: volume
+        source: wafownlog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
+    healthcheck:
+      test: ["CMD", "/usr/bin/test", "-f", "/var/log/caddy/access.log"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
   crowdsecinit:
     image: ostyr-crowdsec:local
     pull_policy: never
@@ -232,6 +256,7 @@ services:
     volumes:
       - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro
       - crowdsecstate:/var/lib/ostyr-crowdsec-state
+      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own
     tmpfs:
       - /tmp
   crowdsec:
@@ -246,6 +271,8 @@ services:
       crowdsecinit:
         condition: service_completed_successfully
       waflogkeep:
+        condition: service_healthy
+      wafownlogkeep:
         condition: service_healthy
     group_add: ["61183"]
     logging:
@@ -269,6 +296,12 @@ services:
       - type: volume
         source: waflog
         target: /var/log/caddy
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: wafownlog
+        target: /var/log/caddy-own
         read_only: true
         volume:
           nocopy: true
@@ -302,7 +335,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 32815s
+      start_period: 36420s
   nats:
     image: nats:2.15.2-scratch@sha256:965fc69c168a39f2bfd63a68361288beb0cc64ca60c8c308bf6c0eb74f463b1d
     restart: unless-stopped
@@ -513,7 +546,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 264100s
+      start_period: 328905s
   detection:
     image: ostyr-platform:local
     pull_policy: never
@@ -580,7 +613,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 43590s
+      start_period: 47195s
   grc:
     image: ostyr-platform:local
     pull_policy: never
@@ -688,7 +721,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 46995s
+      start_period: 50600s
   synthetic:
     image: ostyr-platform:local
     pull_policy: never
@@ -726,7 +759,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 43390s
+      start_period: 46995s
   statuspage:
     image: ostyr-platform:local
     pull_policy: never
@@ -826,7 +859,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 2205s
+      start_period: 2270s
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never
@@ -1064,7 +1097,14 @@ volumes:
   wafadmin: {}
   wafstate: {}
   crowdsecstate: {}
+  crowdsecownkey: {}
   waflog:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=40m,uid=61183,gid=61183,mode=0750
+  wafownlog:
     driver: local
     driver_opts:
       type: tmpfs

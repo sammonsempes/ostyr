@@ -255,29 +255,54 @@ keys_with() {
 }
 
 refuses_bad_keys() {
-    local ok=0 good needle
+    local ok=0 good needle second_key
     good="$(cat "$work/secrets/command-keys.yaml")"
+    second_key="$(sed -n 10p <<<"$good")"
     refuses_keys() {
         needle="$1"
         plant_keys "$2"
         refused "$needle" "$issue" t a "$work/out/bk" 10.0.0.1 || { echo "not refused: $needle" >&2; ok=1; }
         [[ ! -e "$work/out/bk" ]] || ok=1
     }
-    refuses_keys 'scope [ping, collect_status]' "$(keys_with 1 2 '[open_shell]')"
-    refuses_keys 'scope [ping, collect_status]' "$(keys_with 1 2 '[ping, collect_status, open_shell]')"
-    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]' '&a 0000')"
-    refuses_keys 'public_key' "$(keys_with 1 2 '[ping, collect_status]' '0000')"
-    refuses_keys 'is not a not_before' "$(keys_with 01 2 '[ping, collect_status]')"
-    refuses_keys 'not_before is not before not_after' "$(keys_with 5 5 '[ping, collect_status]')"
-    refuses_keys 'not_before is not before not_after' "$(keys_with 10 9 '[ping, collect_status]')"
-    refuses_keys 'not_before is not before not_after' "$(keys_with 9999999999999999998 9999999999999999990 '[ping, collect_status]')"
-    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]')\r"
-    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]' '0000000000000000000000000000000000000000000000000000000000000000')\t"
-    refuses_keys 'outside the allowed set' "$(keys_with 1 2 '[ping, collect_status]')\n#c"
-    refuses_keys 'LF-terminated' "$(keys_with 1 2 '[ping, collect_status]')\n"
-    printf '%s' "$(keys_with 1 2 '[ping, collect_status]')" >"$work/secrets/command-keys.yaml"
+    refuses_keys 'holds the routine key only' "$(keys_with 1 2 '[ping, collect_status]')"
+    refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [ping, collect_status, update]/' <<<"$good")"
+    refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [ping, collect_status, change_policy]/' <<<"$good")"
+    refuses_keys 'scope [ping, collect_status]' "$(sed '7s/.*/    actions: [update]/' <<<"$good")"
+    refuses_keys 'scope [update]' "$(sed '13s/.*/    actions: [update, change_policy]/' <<<"$good")"
+    refuses_keys 'scope [update]' "$(sed '13s/.*/    actions: []/' <<<"$good")"
+    refuses_keys 'scope [change_policy]' "$(sed '19s/.*/    actions: [update]/' <<<"$good")"
+    refuses_keys 'scope [change_policy]' "$(sed '19s/.*/    actions: [ping, collect_status, update, change_policy]/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '13s/.*/    actions: [*]/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '13s/.*/    actions: [update, *]/' <<<"$good")"
+    refuses_keys 'is not the id update-1' "$(sed '8s/.*/  - id: routine-1/' <<<"$good")"
+    refuses_keys 'is not the id policy-1' "$(sed '14s/.*/  - id: update-1/' <<<"$good")"
+    refuses_keys 'is not the id update-1' "$(sed '8s/.*/  - id: policy-1/;14s/.*/  - id: update-1/' <<<"$good")"
+    refuses_keys 'is not the id policy-1' "$(sed '14s/.*/  - id: fourth-1/' <<<"$good")"
+    refuses_keys 'is not the class routine' "$(sed '3s/.*/    class: sensitive/' <<<"$good")"
+    refuses_keys 'is not the class sensitive' "$(sed '9s/.*/    class: routine/' <<<"$good")"
+    refuses_keys 'is not the class sensitive' "$(sed '15s/.*/    class: routine/' <<<"$good")"
+    refuses_keys 'names one public key twice' "$(sed "16s/.*/$second_key/" <<<"$good")"
+    refuses_keys 'names one public key twice' "$(sed "10s/.*/$(sed -n 4p <<<"$good")/" <<<"$good")"
+    refuses_keys 'names one public key twice' "$(sed "16s/.*/$(sed -n 4p <<<"$good")/" <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '13,19d' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '7,19d' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '19a\  - id: fourth-1' <<<"$good")"
+    refuses_keys 'LF-terminated' "$(sed '1a\  - id: routine-1' <<<"$good")"
+    refuses_keys 'larger than 1024 bytes' "$good\n$(head -c 1025 /dev/zero | tr '\0' ' ')"
+    refuses_keys 'outside the allowed set' "${good//$'\n'/\\r\\n}"
+    refuses_keys 'outside the allowed set' "$(sed '1s/.*/keys: !!map/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/$/ \&anchor/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/$/ *anchor/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/.*/    <<: *x/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/.*/\tclass: sensitive/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/.*/    class: sensitive#c/' <<<"$good")"
+    refuses_keys 'outside the allowed set' "$(sed '9s/.*/    class: sensitivé/' <<<"$good")"
+    refuses_keys 'is not a not_before' "$(sed '5s/.*/    not_before: 01/' <<<"$good")"
+    refuses_keys 'not_before is not before not_after for update-1' "$(sed '11s/.*/    not_before: 99999999999/' <<<"$good")"
+    refuses_keys 'public_key' "$(sed '16s/.*/    public_key: 0000/' <<<"$good")"
+    refuses_keys 'LF-terminated' "$good\n"
+    printf '%s' "$good" >"$work/secrets/command-keys.yaml"
     refused 'LF-terminated' "$issue" t a "$work/out/bk" 10.0.0.1 || { echo "not refused: no final LF" >&2; ok=1; }
-    refuses_keys 'larger than 512 bytes' "$(keys_with 1 2 '[ping, collect_status]')\n$(head -c 600 /dev/zero | tr '\0' ' ')"
     printf '%s\n' "$good" >"$work/secrets/command-keys.yaml"
     chmod 0600 "$work/secrets/command-keys.yaml"
     refused 'must be a regular file owned by root, mode 644' "$issue" t a "$work/out/bk" 10.0.0.1 || ok=1
@@ -306,7 +331,7 @@ run_checks() {
     expect "a failed issue leaves no out-dir" leaves_no_bundle_on_failure
     rm -rf "$work"
     setup
-    expect "a keys file with another scope, an anchor, a short key, a leading zero, a bad order, a CR, a tab, a comment, no final LF, 600 bytes, mode 0600 or absent makes no bundle" refuses_bad_keys
+    expect "a keys file with a widened, swapped, duplicated or missing key, another scope, an anchor, a short key, a leading zero, a bad order, a CR, a tab, a comment, no final LF, 1025 bytes, mode 0600 or absent makes no bundle" refuses_bad_keys
     rm -rf "$work"
     setup
     expect "a signing failure is named apart from a key mismatch, and a failure before the bundle is complete leaves no ledger line" leaves_no_ledger_line_on_failure
@@ -343,15 +368,26 @@ run_mutants() {
         'port@@the bundle holds exactly five files@@RELAY_PORT=7443@@RELAY_PORT=7444'
         'eku_server@@the bundle holds exactly five files@@extendedKeyUsage=clientAuth@@extendedKeyUsage=serverAuth'
         'digest_four_files@@the bundle holds exactly five files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum "${BUNDLE_FILES[@]:0:4}"'
-        'keys_scope_unchecked@@a keys file with another scope@@[ "${lines[6]}" = '"'"'    actions: [ping, collect_status]'"'"' ] || fail@@true || fail'
-        'keys_order_unchecked@@a keys file with another scope@@number_is_below "$not_before" "$not_after" || fail@@true || fail'
-        'keys_check_dropped@@a keys file with another scope@@check_keys_text "$keys_text"@@true'
-        'keys_mode_unchecked@@a keys file with another scope@@refuse_unsafe_file "$SECRETS_DIR/$KEYS_NAME" 644@@true'
+        'keys_scope_unchecked@@a keys file with a widened@@[ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail@@true || fail'
+        'keys_cap_raised@@a keys file with a widened@@readonly MAX_KEYS_BYTES=1024@@readonly MAX_KEYS_BYTES=2048'
+        'keys_routine_widened@@the bundle holds exactly five files@@readonly KEY_ACTIONS=('"'"'[ping, collect_status]'"'"'@@readonly KEY_ACTIONS=('"'"'[ping, collect_status, update]'"'"''
+        'keys_swapped@@the bundle holds exactly five files@@readonly KEY_IDS=(routine-1 update-1 policy-1)@@readonly KEY_IDS=(routine-1 policy-1 update-1)'
+        'keys_class_changed@@the bundle holds exactly five files@@readonly KEY_CLASSES=(routine sensitive sensitive)@@readonly KEY_CLASSES=(routine routine sensitive)'
+        'keys_class_unchecked@@a keys file with a widened@@[ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail@@true || fail'
+        'keys_id_unchecked@@a keys file with a widened@@[ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail@@true || fail'
+        'keys_duplicate_unchecked@@a keys file with a widened@@[ "${public_keys[0]}" != "${public_keys[1]}" ] && @@true && '
+        'keys_duplicate_zero_two_unchecked@@a keys file with a widened@@[ "${public_keys[0]}" != "${public_keys[2]}" ] && @@true && '
+        'keys_legacy_accepted@@a keys file with a widened@@[ "${#lf_only}" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail@@true || fail'
+        'keys_count_two@@the bundle holds exactly five files@@readonly KEY_COUNT=3@@readonly KEY_COUNT=2'
+        'keys_order_unchecked@@a keys file with a widened@@number_is_below "$not_before" "$not_after" || fail@@true || fail'
+        'keys_check_dropped@@a keys file with a widened@@check_keys_text "$keys_text"@@true'
+        'keys_mode_unchecked@@a keys file with a widened@@refuse_unsafe_file "$SECRETS_DIR/$KEYS_NAME" 644@@true'
         'ca_leaf@@the bundle holds exactly five files@@CA:FALSE@@CA:TRUE'
     )
     setup
     for entry in "${mutants[@]}"; do
         name="${entry%%@@*}"
+        [[ -z "${ISSUE_AGENT_MUTANT_ONLY:-}" || "$name" =~ $ISSUE_AGENT_MUTANT_ONLY ]] || continue
         entry="${entry#*@@}"
         check="${entry%%@@*}"
         entry="${entry#*@@}"
