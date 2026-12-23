@@ -10,22 +10,25 @@ use agent_windows::dispatch::{
     admin_queue, command_kind, kind_name, run_admin_worker, run_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_MODULE, MAX_ORDER_POLLS,
 };
 use agent_windows::isolation::{REASON_AUDIT_UNAVAILABLE, REASON_WORKER_UNAVAILABLE};
+use agent_windows::outcome::OutcomeSink;
 use agent_windows::policy::WORD_STATE_UNREADABLE;
 use agent_windows::policy_change::WORD_BUSY;
 use agent_windows::update_stage::{
     keep_order, take_order, update_execute_fn, StageEnv, UpdateOrder, STAGE_DIR, UPDATE_DIR, UPDATE_THREAD, WORD_NOT_NEWER,
 };
+use agent_windows::update_swap::WORD_SPOOL_UNAVAILABLE;
 use core_audit::log::genesis_log;
 use core_config::reload::ReloadContext;
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 
 
 const POLLS: u32 = 4_000;
@@ -47,6 +50,12 @@ const BOTH_LOSSES: u64 = 2;
 
 
 const OTHER_SEQUENCE: u64 = 8;
+
+
+const SINK_SECOND: i64 = 1_766_448_123;
+
+
+const SINK_TIME: &str = "2025-12-23T00:02:03Z";
 
 
 const THIRD_SEQUENCE: u64 = 9;
@@ -547,11 +556,43 @@ fn an_intent_whose_audit_cannot_be_written_is_audit_unavailable_and_spools_no_st
 }
 
 
+fn sink_clock() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(SINK_SECOND).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+fn dated_sink(spool: &Path) -> OutcomeSink {
+    OutcomeSink {
+        spool: spool.to_path_buf(),
+        limit: Arc::new(|| isolation::SINK_LIMIT),
+        lock_attempts: isolation::SINK_ATTEMPTS,
+        pause: Arc::new(isolation::no_pause),
+        now: sink_clock,
+        failed: AtomicU64::new(0),
+    }
+}
+
+
+#[test]
+fn an_intent_whose_line_cannot_be_spooled_is_spool_unavailable_with_its_audit_record_and_one_loss() -> TestResult {
+    let root = tempdir()?;
+    let (_content, order) = good_order()?;
+    let path = root.path().join("audit.log");
+    let audit = genesis_log(OpenOptions::new().create(true).append(true).open(&path)?);
+    let lost = dated_sink(&root.path().join("missing").join("spool"));
+    let verdict = agent_windows::update_stage::record_intent((&audit, &context(), &lost), update_order(SEQUENCE), &order);
+    assert_eq!(verdict, Err(WORD_SPOOL_UNAVAILABLE));
+    assert!(fs::read_to_string(&path)?.contains("update.installing"));
+    assert_eq!(lost.failed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
 #[test]
 fn an_intent_and_a_broken_report_are_one_state_line_each_and_a_lost_one_is_counted() -> TestResult {
     let root = tempdir()?;
     let spool = root.path().join("spool");
-    let sink = isolation::sink_at(&spool);
+    let sink = dated_sink(&spool);
     let (_content, order) = good_order()?;
     let audit = genesis_log(OpenOptions::new().create(true).append(true).open(root.path().join("audit.log"))?);
     assert_eq!(
@@ -559,8 +600,16 @@ fn an_intent_and_a_broken_report_are_one_state_line_each_and_a_lost_one_is_count
         Ok(())
     );
     agent_windows::update_stage::report_broken(&sink, update_order(SEQUENCE));
-    let text = read_or_empty(&spool);
-    assert!(text.contains("update_installing") && text.contains("install_broken"), "{text}");
+    let expected = |word: &str| {
+        json!({
+            "@timestamp": SINK_TIME,
+            "ecs": {"version": "8.11"},
+            "event": {"kind": "state", "dataset": "ostyr.agent.update"},
+            "agent": {"update": {"state": word}},
+        })
+    };
+    let lines: Vec<serde_json::Value> = read_or_empty(&spool).lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    assert_eq!(lines, vec![expected("update_installing"), expected("install_broken")]);
     let lost = isolation::sink_at(&root.path().join("missing").join("spool"));
     agent_windows::update_stage::report_broken(&lost, update_order(SEQUENCE));
     assert_eq!(lost.failed.load(Ordering::SeqCst), 1);

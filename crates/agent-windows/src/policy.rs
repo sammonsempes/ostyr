@@ -1,12 +1,15 @@
+use crate::envelope::OwnLine;
 use crate::install::hex_text;
+use crate::policy_change::STATE_REFUSED;
 use crate::settings::{alphabet_text, validate_settings, EntryCheck, Settings, NUMERIC_KEYS};
+use crate::types::SpoolLine;
 use core_audit::model::{NewEntry, Outcome};
 use core_config::error::ConfigError;
 use core_config::parse::{parse_document, read_bytes_capped};
 use core_config::reload::{reload_entry, ReloadContext};
 use core_config::types::SharedAuditFn;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::fs::{remove_file, rename};
 use std::io;
 use std::iter::once;
@@ -230,9 +233,9 @@ pub fn housekeep(state_dir: &Path, refused: bool) {
 }
 
 
-/// The spool line of a refusal at start; the word is the closed one.
-pub fn refused_line(word: &str) -> String {
-    json!({"event": {"kind": "state", "dataset": "ostyr.agent.policy"}, "agent": {"policy": {"state": "policy_refused", "reason": word}}}).to_string()
+/// The fields of a refusal at start; the word is the closed one.
+pub fn refused_fields(word: &str) -> Map<String, Value> {
+    Map::from_iter([("agent".to_owned(), json!({"policy": {"state": STATE_REFUSED, "reason": word}}))])
 }
 
 
@@ -248,20 +251,14 @@ pub fn refused_entry(context: &ReloadContext, word: &str) -> NewEntry {
 
 
 /// Start-time handling of the overlay: housekeeping, then for a refusal one audit record and one spool line (each failure logged, never fatal).
-pub fn policy_start(
-    state_dir: &Path,
-    refused: Option<&'static str>,
-    context: &ReloadContext,
-    audit: &SharedAuditFn,
-    spool_line: &mut dyn FnMut(String) -> io::Result<bool>,
-) {
+pub fn policy_start(state_dir: &Path, refused: Option<&'static str>, context: &ReloadContext, audit: &SharedAuditFn, spool_line: SpoolLine<'_>) {
     housekeep(state_dir, refused.is_some());
     if let Some(word) = refused {
         tracing::warn!(word, "policy overlay refused at start, the settings file alone is used");
         if let Err(error) = audit(refused_entry(context, word)) {
             tracing::error!(%error, "refused policy overlay not audited");
         }
-        if let Err(error) = spool_line(refused_line(word)) {
+        if let Err(error) = spool_line(OwnLine::AgentPolicy, refused_fields(word)) {
             tracing::error!(%error, "refused policy overlay not spooled");
         }
     }

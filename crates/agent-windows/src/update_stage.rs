@@ -3,13 +3,14 @@
 use crate::dispatch::{
     command_entry, finish_order, queue_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, AGENT_WINDOWS_VERSION, COMMAND_DECLARED_KEYS,
 };
+use crate::envelope::{own_line, OwnLine};
 use crate::install::hex_text;
 use crate::isolation::{REASON_AUDIT_UNAVAILABLE, REASON_WORKER_UNAVAILABLE};
 use crate::outcome::{append_line, line_of, note_loss, OutcomeSink};
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::policy_change::WORD_BUSY;
 use crate::types::{OpenFn, OpenStagedFn, ProtectFn, StageFetchFn};
-use crate::update_install::{update_line, HeldImage};
+use crate::update_install::{update_fields, HeldImage};
 use crate::update_swap::{
     install_staged, production_swap, Sinks, SwapEnv, INSTALLING_ACTION, WORD_INSTALLING, WORD_INSTALL_BROKEN, WORD_SPOOL_UNAVAILABLE,
     WORD_UPDATE_INSTALLING,
@@ -804,7 +805,8 @@ pub fn installing_entry(context: &ReloadContext, order: AdminOrder, update: &Upd
 pub fn record_intent(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder) -> Result<(), &'static str> {
     let (audit, context, outcomes) = sinks;
     if audit_logged(audit, installing_entry(context, order, update)) {
-        append_line(outcomes, update_line(WORD_UPDATE_INSTALLING)).map_err(|loss| {
+        let line = own_line(OwnLine::AgentUpdate, (outcomes.now)(), update_fields(WORD_UPDATE_INSTALLING));
+        append_line(outcomes, line).map_err(|loss| {
             note_loss(outcomes, order, &loss);
             WORD_SPOOL_UNAVAILABLE
         })
@@ -816,7 +818,8 @@ pub fn record_intent(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), ord
 
 /// The report of a broken install: one state line; a lost one is counted.
 pub fn report_broken(outcomes: &OutcomeSink, order: AdminOrder) {
-    if let Err(loss) = append_line(outcomes, update_line(WORD_INSTALL_BROKEN)) {
+    let line = own_line(OwnLine::AgentUpdate, (outcomes.now)(), update_fields(WORD_INSTALL_BROKEN));
+    if let Err(loss) = append_line(outcomes, line) {
         note_loss(outcomes, order, &loss);
     }
 }

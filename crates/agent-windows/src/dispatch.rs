@@ -2,13 +2,14 @@
 
 use crate::agent_file::platform_openers;
 use crate::desktop_unit::{capability_text, SERVICE_READ_FN};
+use crate::envelope::{own_line, OwnLine};
 use crate::install::hex_text;
 use crate::isolation::{
     apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE, REASON_WORKER_LOST,
     REASON_WORKER_UNAVAILABLE,
 };
 use crate::outcome::{result_of, write_line, write_outcome, OutcomeSink};
-use crate::policy_change::{applied_text, begin_policy, policy_line, PolicyEnv};
+use crate::policy_change::{applied_text, begin_policy, policy_fields, PolicyEnv};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
 use crate::types::{LastIsolate, OpenFn, PolicyDone, PolicyRun, Settled, StatusFn, TerminateFn};
 use crate::update_stage::{settle_update, StageEnv};
@@ -486,11 +487,12 @@ pub fn policy_settled(done: PolicyDone) -> Settled {
 }
 
 
-/// Audits a finished policy change like any order, then spools its `policy_applied` or `policy_refused` line.
+/// Audits a finished policy change like any order, then spools its `policy_applied` or `policy_refused` line, dated by its own append.
 pub async fn finish_policy(env: &AdminEnv, done: PolicyDone) {
     let order = done.0;
-    let line = policy_line(&done);
+    let fields = policy_fields(&done);
     finish_order(env, order, policy_settled(done)).await;
+    let line = own_line(OwnLine::AgentPolicy, (env.outcomes.now)(), fields);
     write_line(&env.outcomes, env.isolation.spawn, order, line).await;
 }
 

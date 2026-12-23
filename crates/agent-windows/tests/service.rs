@@ -30,6 +30,7 @@ use agent_windows::service::{
 use agent_windows::types::{Runner, SharedGauge};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use serde_json::{json, Value};
 use session::idle_session;
 use siem_ingest::parse::check_message;
 use std::fs;
@@ -820,6 +821,10 @@ const GATED_OLD: &[u8] = b"the previous image under the gate";
 const GATED_CREATED: u64 = 1_700_000_000;
 
 
+/// `GATED_CREATED` plus `THIRTY`, the gate's clock.
+const GATED_TIME: &str = "2023-11-14T22:13:50Z";
+
+
 const GATED_STARTS: u32 = 2;
 
 
@@ -917,7 +922,16 @@ fn the_service_start_counts_and_rolls_back_before_its_log_and_holds_the_lock_it_
     assert_eq!(fs::read(program)?, GATED_OLD);
     assert!(!update.join("pending").exists() && !made.state.join("agent.log").exists());
     assert_eq!(fs::read_to_string(update.join("rolled_back"))?, "0.2.0\n");
-    assert!(fs::read_to_string(&made.spool)?.contains("update_rolled_back"));
+    let spooled: Value = serde_json::from_str(&fs::read_to_string(&made.spool)?)?;
+    assert_eq!(
+        spooled,
+        json!({
+            "@timestamp": GATED_TIME,
+            "ecs": {"version": "8.11"},
+            "event": {"kind": "state", "dataset": "ostyr.agent.update"},
+            "agent": {"update": {"state": "update_rolled_back", "reason": "starts", "version": "0.2.0"}},
+        })
+    );
     let prepared = prepare(&arguments(&made), &gated_config(program))?;
     let second = agent_windows::lock::take_lock(&made.state).err().ok_or("the lock was not held")?;
     assert!(matches!(second, agent_windows::lock::LockError::AgentRunning));

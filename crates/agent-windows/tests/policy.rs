@@ -5,6 +5,7 @@ mod agent;
 mod types;
 
 
+use agent_windows::envelope::OwnLine;
 use agent_windows::policy::{
     apply_policy, combined_fingerprint, housekeep, parse_policy, policy_path, policy_start, read_policy, MAX_POLICY_BYTES, POLICY_FILE,
     POLICY_NEW_FILE, POLICY_PREV_FILE, POLICY_REFUSED_FILE,
@@ -22,6 +23,7 @@ use core_config::error::ConfigError;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::reload::{ReloadContext, ReloadEngine};
 use core_config::types::SharedAuditFn;
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -476,23 +478,29 @@ fn a_refusal_at_start_is_audited_and_spooled_and_each_failure_is_only_logged() -
     assert!(*LOGGING);
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let context = engine::context();
-    let mut lines: Vec<String> = Vec::new();
-    let mut spool = |line: String| {
-        lines.push(line);
+    let mut lines: Vec<(OwnLine, Value)> = Vec::new();
+    let mut spool = |kind: OwnLine, fields: Map<String, Value>| {
+        lines.push((kind, Value::Object(fields)));
         Ok(true)
     };
     policy_start(directory.path(), Some("charset"), &context, &sink_audit(), &mut spool);
-    assert_eq!(lines.len(), 1);
-    assert!(lines.iter().all(|line| line.contains("policy_refused") && line.contains("charset")));
-    let mut none: Vec<String> = Vec::new();
-    let mut quiet = |line: String| {
-        none.push(line);
+    let refusal = json!({"agent": {"policy": {"state": "policy_refused", "reason": "charset"}}});
+    assert_eq!(lines, vec![(OwnLine::AgentPolicy, refusal)]);
+    let mut none: Vec<OwnLine> = Vec::new();
+    let mut quiet = |kind: OwnLine, _fields: Map<String, Value>| {
+        none.push(kind);
         Ok(true)
     };
     policy_start(directory.path(), None, &context, &sink_audit(), &mut quiet);
     assert!(none.is_empty());
-    let mut failing = |_line: String| Err(io::Error::other("spool down"));
+    let mut tried: Vec<(OwnLine, Value)> = Vec::new();
+    let mut failing = |kind: OwnLine, fields: Map<String, Value>| {
+        tried.push((kind, Value::Object(fields)));
+        Err(io::Error::other("spool down"))
+    };
     policy_start(directory.path(), Some("invalid"), &context, &down_audit(), &mut failing);
+    let unaudited = json!({"agent": {"policy": {"state": "policy_refused", "reason": "invalid"}}});
+    assert_eq!(tried, vec![(OwnLine::AgentPolicy, unaudited)]);
     Ok(())
 }
 

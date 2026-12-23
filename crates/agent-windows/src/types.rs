@@ -1,13 +1,19 @@
+use crate::envelope::OwnLine;
 use crate::error::RunError;
 use crate::model::{CursorState, RunEnd, RunRequest};
 use core_export::ecs::EcsEvent;
 use core_export::error::ExportError;
+use serde_json::{Map, Value};
 
 
 pub type Runner<'a> = &'a mut dyn FnMut(&RunRequest<'_>, &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError>;
 
 
 pub type Sink<'a> = &'a mut dyn FnMut(&str) -> std::io::Result<()>;
+
+
+/// Stamps the fields of one state line with its own clock, puts them in the envelope and appends them to the spool.
+pub type SpoolLine<'a> = &'a mut dyn FnMut(OwnLine, Map<String, Value>) -> std::io::Result<bool>;
 
 
 pub type EncodeFn = fn(&EcsEvent) -> Result<String, ExportError>;

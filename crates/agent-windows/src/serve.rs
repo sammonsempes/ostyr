@@ -10,6 +10,7 @@ use crate::dispatch::{
     admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS,
     STATUS_FN, TERMINATE_FN,
 };
+use crate::envelope::{own_line, run_stamp, OwnLine};
 use crate::error::RunError;
 use crate::install::PROGRAM_PATH;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
@@ -33,7 +34,7 @@ use crate::types::{
 };
 use crate::update_confirm::{watch_job, watched_marker, WATCH_THREAD};
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
-use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, StageEnv, PROTECT_FN};
+use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, wall_seconds, StageEnv, PROTECT_FN};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -51,6 +52,7 @@ use core_config::reload::{current_config, ReloadContext, ReloadEngine, RELOAD_DE
 use core_config::types::SharedAuditFn;
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
@@ -161,6 +163,7 @@ pub struct SiteOpens {
     pub protect: ProtectFn,
     pub program: &'static str,
     pub sweep: SweepFn,
+    pub now: fn() -> u64,
 }
 
 
@@ -172,6 +175,7 @@ pub const CREATING_OPENS: SiteOpens = SiteOpens {
     protect: PROTECT_FN,
     program: PROGRAM_PATH,
     sweep: SWEEP_FN,
+    now: wall_seconds,
 };
 
 
@@ -477,7 +481,10 @@ pub fn start_site_locked(
     note_absent_state(&agent.state_file);
     let log = Arc::new((opens.audit)(&state_dir.join(audit_name))?);
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
-    let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
+    let mut spool_line = |kind: OwnLine, fields: Map<String, Value>| {
+        let line = own_line(kind, run_stamp((opens.now)()), fields);
+        append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts)
+    };
     policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
     update_start((state_dir, opens.program), (openers.trusted, opens.protect), &image, &mut spool_line);
     (opens.sweep)(state_dir);
