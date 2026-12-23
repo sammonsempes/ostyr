@@ -196,6 +196,7 @@ fn fixture(monotonic: fn() -> u64) -> Result<Fixture, Box<dyn std::error::Error>
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         spool: dir.path().join("spool"),
         sending: dir.path().join("sending"),
         lock: SpoolLock::default(),
@@ -375,6 +376,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     let later = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         monotonic: clock_sixty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -398,6 +400,7 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     let halfway = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         monotonic: clock_thirty,
         line_limit: ENVELOPE_LIMIT,
         host: None,
@@ -507,6 +510,7 @@ fn a_time_refusal_is_counted_and_no_line_is_written_while_the_status_cannot_be_s
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -528,6 +532,7 @@ fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
     let far = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         offset: far_offset,
         ..fixture.sink.clone()
     };
@@ -568,6 +573,7 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
     let broken = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         spool: fixture.dir.path().join("blocked"),
         ..fixture.sink.clone()
     };
@@ -585,6 +591,7 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
         },
         last_status: Some(LAST_STATUS),
         cgroup: CgroupIndex::default(),
+        names: Default::default(),
     };
     let kept = Delivery {
         losses: Losses {
@@ -699,6 +706,7 @@ fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         host: Some(HOST_NAME.to_owned()),
         ..named.sink.clone()
     };
@@ -793,6 +801,8 @@ fn a_container_is_written_only_when_found() -> TestResult {
     let container = Container {
         id: "0123456789ab".to_owned(),
         runtime: "docker",
+        full_id: None,
+        name: None,
     };
     let inside: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, None, Some(&container)))?;
     assert_eq!(at(&inside, "/container/id"), "0123456789ab");

@@ -1,15 +1,17 @@
-use crate::cgroup::{add_losses, ingest, proc_lookup_of, resolve_all, CgroupIndex, CgroupInput, CgroupLosses, NO_CGROUP_INPUT};
+use crate::cgroup::{add_causes, add_losses, ingest, proc_lookup_of, resolve_all, CgroupIndex, CgroupInput, CgroupLosses, NO_CGROUP_INPUT};
 use crate::cgroup_walk::CgroupEnv;
 use crate::container::{Container, Lookup};
+use crate::container_names::{name_containers, ContainerNames};
 use crate::file_canary::CanaryState;
 use crate::file_decoy::DecoyBook;
 use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
 use crate::spool::append_within;
-use crate::types::{MonotonicFn, OffsetFn, ReadProcFn, SharedSource, SpoolLock};
+use crate::types::{MonotonicFn, OffsetFn, ReadProcFn, SharedDocker, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::{CgroupRecord, ExecRecord, FilenameStatus};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +57,7 @@ pub struct ExecSink {
     pub host: Option<String>,
     pub read_cgroup: ReadProcFn,
     pub cgroup: CgroupEnv,
+    pub docker: SharedDocker,
 }
 
 
@@ -74,6 +77,7 @@ pub struct Losses {
     pub recursion_unknown: u64,
     pub recursion_went_down: u64,
     pub cgroup: CgroupLosses,
+    pub container_name: BTreeMap<&'static str, u64>,
 }
 
 
@@ -83,6 +87,7 @@ pub struct Delivery {
     pub losses: Losses,
     pub last_status: Option<u64>,
     pub cgroup: CgroupIndex,
+    pub names: ContainerNames,
 }
 
 
@@ -155,10 +160,14 @@ pub fn with_executable(mut event: Value, record: &ExecRecord) -> Value {
 }
 
 
-/// Adds `container.id` and `container.runtime` when the cgroup named a container.
+/// Adds `container.id` and `container.runtime` when the cgroup named a container, and `container.name` when Docker's name of it was read.
 pub fn with_container(mut event: Value, container: Option<&Container>) -> Value {
     if let (Some(found), Some(fields)) = (container, event.as_object_mut()) {
-        fields.insert("container".to_owned(), json!({"id": found.id, "runtime": found.runtime}));
+        let labels = found.name.as_ref().map_or_else(
+            || json!({"id": found.id, "runtime": found.runtime}),
+            |name| json!({"id": found.id, "runtime": found.runtime, "name": name}),
+        );
+        fields.insert("container".to_owned(), labels);
     }
     event
 }
@@ -278,6 +287,7 @@ pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> Stri
                     "mode_other": losses.cgroup.mode_other,
                     "path_cut": losses.cgroup.path_cut,
                 },
+                "container_name": losses.container_name,
             }},
         }),
         host,
@@ -327,7 +337,9 @@ pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: 
         let proc_lookups = wanted.iter().map(|record| proc_lookup_of(sink.read_cgroup, record)).collect();
         (ingested, proc_lookups, CgroupLosses::default())
     };
-    let batch = lines_of(drained.records.len(), &stamped, &lookups, sink.host.as_deref());
+    let now = (sink.monotonic)();
+    let (names, labelled, name_faults) = name_containers(state.names, &sink.docker.load().containers_dir, lookups, now);
+    let batch = lines_of(drained.records.len(), &stamped, &labelled, sink.host.as_deref());
     let lines = &batch.lines;
     let bound = sink.settings.load().max_spool_bytes;
     let cap = exec_cap(bound);
@@ -340,9 +352,9 @@ pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: 
         container_gone: reported.container_gone.saturating_add(batch.container_gone),
         container_unreadable: reported.container_unreadable.saturating_add(batch.container_unreadable),
         cgroup: add_losses(add_losses(reported.cgroup.clone(), ingest_losses), resolve_losses),
+        container_name: add_causes(reported.container_name.clone(), name_faults),
         ..reported
     };
-    let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
         .map(|text| status_line(&pending, text, sink.host.as_deref()))
@@ -355,12 +367,14 @@ pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: 
             losses: Losses::default(),
             last_status: Some(now),
             cgroup: resolved,
+            names,
         }
     } else {
         Delivery {
             losses: pending,
             last_status: state.last_status,
             cgroup: resolved,
+            names,
         }
     })
 }

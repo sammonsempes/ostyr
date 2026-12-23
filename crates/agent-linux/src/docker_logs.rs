@@ -3,7 +3,7 @@ use crate::docker_names::{next_names, read_names};
 use crate::error::SourceError;
 use crate::model::{DockerCounts, DockerEnv, DockerFollowed, DockerFound, DockerHeld, DockerLogsSettings, DockerNames, DockerRound, SourceSettings};
 use crate::spool::append_within;
-use crate::suricata::{owner_trusted, position, stamp_host, tick_lines};
+use crate::suricata::{owner_trusted, position, stamp_host, stored_after_open, tick_lines, UNSTORED};
 use crate::types::{SharedDocker, SharedSource};
 use agent_channel::types::{ClockFn, PauseFn};
 use core_export::ecs::to_json;
@@ -56,6 +56,14 @@ pub const DOCKER_DISABLED_RECHECK_SECONDS: u64 = 60;
 pub const DOCKER_ID_CHARS: usize = 64;
 
 
+/// The characters of a container id a log line names, as `docker ps` prints them.
+pub const DOCKER_SHORT_ID_CHARS: usize = 12;
+
+
+/// The stored position of a container that has no cursor file (inode 0 names no file): its cursor is stored before any line is read, unlike an `UNSTORED` one.
+pub const NO_CURSOR: (u64, u64, u64) = (0, 0, 0);
+
+
 /// Entries read from the containers directory in one scan.
 pub const MAX_DIR_ENTRIES: usize = 4_096;
 
@@ -84,7 +92,7 @@ pub enum ScanEntry {
 }
 
 
-/// The follower of one container between two ticks of a round, its counts so far and whether the round is over for it.
+/// The follower of one container between two ticks of a round, its counts so far, whether the round is over for it and the position last written to its cursor file.
 #[derive(Debug)]
 pub struct DockerProgress {
     pub follower: Follower,
@@ -92,6 +100,7 @@ pub struct DockerProgress {
     pub moved: bool,
     pub done: bool,
     pub full: bool,
+    pub stored: (u64, u64, u64),
 }
 
 
@@ -413,6 +422,16 @@ pub fn classify(
 }
 
 
+/// Names a container whose log is not the one its cursor describes, before any store replaces that cursor; the id is validated hexadecimal, a name is never logged.
+pub fn warn_replaced(id: &str, seen: &FollowCounts) {
+    let (rotated_while_down, truncated) = (seen.rotated_while_down, seen.eve_truncated);
+    if rotated_while_down + truncated > 0 {
+        let container: String = id.chars().take(DOCKER_SHORT_ID_CHARS).collect();
+        tracing::warn!(container, rotated_while_down, truncated, "docker log replaced, unread lines may be lost");
+    }
+}
+
+
 /// Opens a container's log at its first round or after it was released: the saved cursor when the bytes it fingerprints are there, else from the start. A refusal is counted, never fatal.
 pub fn open_follower(
     env: &DockerEnv,
@@ -430,6 +449,7 @@ pub fn open_follower(
             (None, 1)
         }
     };
+    let absent = saved.is_none() && unreadable == 0;
     let path = log_path(&dir, id);
     let (followed_names, name_counts) = read_names(&dir, id);
     let (resumed, replaced) = match resume(&path, saved.as_ref(), limits) {
@@ -442,19 +462,25 @@ pub fn open_follower(
     };
     let judged = resumed.and_then(|(follower, seen)| judge_log(&follower.file, &path).map(|()| (follower, seen)));
     Ok(match judged {
-        Ok((follower, seen)) => (
-            Some(DockerFollowed {
-                follower,
-                dir,
-                idle_rounds: 0,
-                names: followed_names,
-            }),
-            DockerCounts {
-                rotated_while_down: seen.rotated_while_down,
-                truncated: seen.eve_truncated,
-                ..start
-            },
-        ),
+        Ok((follower, seen)) => {
+            warn_replaced(id, &seen);
+            let unused = unreadable + replaced + seen.rotated_while_down + seen.eve_truncated;
+            let stored = if absent { NO_CURSOR } else { stored_after_open(&follower, unused) };
+            (
+                Some(DockerFollowed {
+                    follower,
+                    dir,
+                    idle_rounds: 0,
+                    names: followed_names,
+                    stored,
+                }),
+                DockerCounts {
+                    rotated_while_down: seen.rotated_while_down,
+                    truncated: seen.eve_truncated,
+                    ..start
+                },
+            )
+        }
         Err(NdrError::EveMissing) => (None, DockerCounts { no_log: 1, ..start }),
         Err(error) => {
             tracing::debug!(%error, "docker log refused");
@@ -474,6 +500,63 @@ pub fn store_cursor(env: &DockerEnv, base: &str, id: &str, follower: &Follower) 
     Ok(u64::from(
         stored.inspect_err(|error| tracing::warn!(%error, "docker cursor not stored")).is_err(),
     ))
+}
+
+
+/// The state of a container before a round's first tick.
+pub fn progress_at(followed: &DockerFollowed) -> DockerProgress {
+    DockerProgress {
+        follower: followed.follower.clone(),
+        counts: DockerCounts::default(),
+        moved: false,
+        done: false,
+        full: false,
+        stored: followed.stored,
+    }
+}
+
+
+/// Stores the cursor of the follower when its position is not the one last stored; a failure is counted and the stored position stays, so the next store retries.
+pub fn store_position(env: &DockerEnv, base: &str, id: &str, progress: DockerProgress) -> Result<DockerProgress, SourceError> {
+    let here = position(&progress.follower);
+    if here == progress.stored {
+        Ok(progress)
+    } else {
+        let failed = (env.store)(env, base, id, &progress.follower)?;
+        Ok(DockerProgress {
+            counts: DockerCounts {
+                cursor_failed: progress.counts.cursor_failed + failed,
+                ..progress.counts
+            },
+            stored: if failed == 0 { here } else { progress.stored },
+            ..progress
+        })
+    }
+}
+
+
+/// Stores the cursor of every container that has none, before any line is read, so a crash in the first round leaves a trace of the log; one that fails becomes `UNSTORED` and is retried at the end of the round.
+pub fn record_new(
+    env: &DockerEnv,
+    base: &str,
+    followers: BTreeMap<String, DockerFollowed>,
+) -> Result<(BTreeMap<String, DockerFollowed>, DockerCounts), SourceError> {
+    followers
+        .into_iter()
+        .try_fold((BTreeMap::new(), DockerCounts::default()), |(mut recorded, counts), (id, followed)| {
+            let (stored, seen) = if followed.stored == NO_CURSOR {
+                let unrecorded = DockerProgress {
+                    stored: UNSTORED,
+                    ..progress_at(&followed)
+                };
+                let progress = store_position(env, base, &id, unrecorded)?;
+                (progress.stored, progress.counts)
+            } else {
+                (followed.stored, DockerCounts::default())
+            };
+            recorded.insert(id, DockerFollowed { stored, ..followed });
+            Ok((recorded, add_counts(counts, seen)))
+        })
 }
 
 
@@ -503,6 +586,7 @@ pub fn commit(
             moved: state.moved || advanced,
             done: !advanced,
             full: false,
+            stored: state.stored,
         })
     } else {
         Ok(DockerProgress {
@@ -545,6 +629,27 @@ pub fn tick(
 }
 
 
+/// One tick, then a store at once when it is the first to leave the start of a file whose cursor, at offset 0, has no fingerprint: Docker's rotation gives inode numbers back.
+pub fn tick_marked(
+    env: &DockerEnv,
+    base: &str,
+    followed: &DockerFollowed,
+    id: &str,
+    cap: u64,
+    limits: &Limits,
+    state: DockerProgress,
+) -> Result<DockerProgress, SourceError> {
+    let (_, stored_offset, _) = state.stored;
+    let unmarked = state.follower.offset == 0 && stored_offset == 0 && state.stored != NO_CURSOR;
+    let ticked = tick(env, followed, id, cap, limits, state)?;
+    if unmarked && ticked.follower.offset > 0 {
+        store_position(env, base, id, ticked)
+    } else {
+        Ok(ticked)
+    }
+}
+
+
 /// The idle rounds after a round: reset by growth, kept by a full spool (nothing was read), else one more.
 pub fn idle_after(before: u32, moved: bool, full: bool) -> u32 {
     if moved {
@@ -557,7 +662,7 @@ pub fn idle_after(before: u32, moved: bool, full: bool) -> u32 {
 }
 
 
-/// Reads one container for its share of the round, then stores its cursor once if it moved.
+/// Reads one container for its share of the round, then stores its cursor once unless it is the one already stored.
 pub fn drain_one(
     env: &DockerEnv,
     base: &str,
@@ -568,35 +673,23 @@ pub fn drain_one(
 ) -> Result<(DockerFollowed, DockerCounts, bool), SourceError> {
     let (names, refreshed) = next_names(&held.dir, id, held.names.clone());
     let followed = DockerFollowed { names, ..held };
-    let start = DockerProgress {
-        follower: followed.follower.clone(),
-        counts: DockerCounts::default(),
-        moved: false,
-        done: false,
-        full: false,
-    };
-    let end = budgets.iter().try_fold(start, |state, budget| {
+    let drained = budgets.iter().try_fold(progress_at(&followed), |state, budget| {
         if state.done {
             Ok(state)
         } else {
-            tick(env, &followed, id, cap, &docker_limits(*budget), state)
+            tick_marked(env, base, &followed, id, cap, &docker_limits(*budget), state)
         }
     })?;
-    let failed = if end.moved { store_cursor(env, base, id, &end.follower)? } else { 0 };
+    let end = store_position(env, base, id, drained)?;
     let idle_rounds = idle_after(followed.idle_rounds, end.moved, end.full);
     Ok((
         DockerFollowed {
             follower: end.follower,
             idle_rounds,
+            stored: end.stored,
             ..followed
         },
-        add_counts(
-            refreshed,
-            DockerCounts {
-                cursor_failed: failed,
-                ..end.counts
-            },
-        ),
+        add_counts(refreshed, end.counts),
         end.full,
     ))
 }
@@ -762,7 +855,7 @@ pub fn age_cursors(
 }
 
 
-/// One round on the thread that runs it: the scan, the followers (held, or opened from their saved cursors), a fair share of ticks for each starting from a rotating follower, then the cursors of vanished containers aged.
+/// One round on the thread that runs it: the scan, the followers (held, or opened from their saved cursors), a cursor for each new one, a fair share of ticks for each starting from a rotating follower, then the cursors of vanished containers aged.
 pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, held: Option<DockerHeld>) -> Result<DockerRound, SourceError> {
     let open_limits = docker_limits(1);
     validate_limits(&open_limits)?;
@@ -771,7 +864,8 @@ pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, he
     let (prior_followers, prior_gone, rounds) = held
         .filter(|kept| kept.containers_dir == settings.containers_dir)
         .map_or_else(|| (BTreeMap::new(), BTreeMap::new(), 0), |kept| (kept.followers, kept.gone, kept.rounds));
-    let (followers, opened) = admit(env, &base, &open_limits, settings, &found, parent.as_ref(), prior_followers)?;
+    let (admitted, opened) = admit(env, &base, &open_limits, settings, &found, parent.as_ref(), prior_followers)?;
+    let (followers, recorded) = record_new(env, &base, admitted)?;
     let share = share_lines(settings, followers.len());
     let budgets = tick_budgets(share, tick_lines(cap, env.line_limit, share));
     let mut entries: Vec<(String, DockerFollowed)> = followers.into_iter().collect();
@@ -781,7 +875,7 @@ pub fn docker_round(env: &DockerEnv, settings: &DockerLogsSettings, cap: u64, he
     let drained = entries.into_iter().try_fold(
         DrainState {
             followers: BTreeMap::new(),
-            counts: add_counts(scanned, opened),
+            counts: add_counts(add_counts(scanned, opened), recorded),
             full: false,
         },
         |state, entry| drain_next(env, &base, cap, &budgets, state, entry),
@@ -821,6 +915,10 @@ pub fn log_counts(counts: &DockerCounts) {
     if counts.rotated_unread_bytes > 0 || counts.missed_bytes > 0 {
         let (rotated_unread_bytes, missed_bytes) = (counts.rotated_unread_bytes, counts.missed_bytes);
         tracing::warn!(rotated_unread_bytes, missed_bytes, "docker logs lost, bytes never read");
+    }
+    let (rotated_while_down, truncated) = (counts.rotated_while_down, counts.truncated);
+    if rotated_while_down + truncated > 0 {
+        tracing::warn!(rotated_while_down, truncated, "docker logs replaced, unread lines may be lost");
     }
     if lost > 0 {
         let (unparsed, too_long, malformed, oversized, over_cap, spool_full) = (

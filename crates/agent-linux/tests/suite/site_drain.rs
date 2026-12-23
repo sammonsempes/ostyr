@@ -910,6 +910,7 @@ fn collector_lines_never_take_the_spool_room_of_the_agents_own_exec_and_file_pro
     let sink = ExecSink {
         read_cgroup: crate::support::no_cgroup,
         cgroup: crate::support::no_cgroup_env(),
+        docker: Default::default(),
         spool: rig.env.spool.clone(),
         sending: rig.env.sending.clone(),
         lock: rig.env.lock.clone(),

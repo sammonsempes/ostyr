@@ -1,29 +1,28 @@
 use crate::support::{captured_logs, scoped_logging};
-use crate::types::TestResult;
+use crate::types::{DockerPreparation, PrepareDockerFn, TestResult};
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::PauseFuture;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::docker_logs::{
     add_counts, admit, age_cursors, cursor_base, cursor_names, docker_limits, docker_pause, docker_round, docker_spool_cap, first_follower,
-    follow_counts, handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, release_idle, run_docker, scan_dir,
-    share_lines, tick_budgets, CURSOR_GRACE_ROUNDS, DOCKER_CURSOR_SUFFIX, DOCKER_DISABLED_RECHECK_SECONDS, DOCKER_IDLE_RELEASE_ROUNDS,
-    DOCKER_LINE_BYTES, DOCKER_SPOOL_DIVISOR, MAX_DIR_ENTRIES, MAX_STATE_ENTRIES,
+    follow_counts, handle_trusted, idle_after, is_container_id, judge_dir, log_counts, log_path, newcomers, progress_at, record_new, release_idle,
+    run_docker, scan_dir, share_lines, store_cursor, tick_budgets, tick_marked, DockerProgress, DOCKER_CURSOR_SUFFIX, NO_CURSOR,
 };
 use agent_linux::error::SourceError;
 use agent_linux::model::{DockerCounts, DockerEnv, DockerFollowed, DockerHeld, DockerLogsSettings, DockerNames, SourceSettings};
 use agent_linux::settings::{add_docker_subscriber, invalid_docker_logs_settings, open_settings_engine};
-use agent_linux::suricata::{tick_lines, SURICATA_TICK_LINES as DOCKER_TICK_LINES};
+use agent_linux::suricata::{tick_lines, UNSTORED};
 use agent_linux::types::{SharedDocker, SharedSource};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::reload::{reload, ReloadOutcome};
-use ndr::model::FollowCounts;
+use ndr::model::{FollowCounts, Follower};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{chown, symlink};
+use std::os::unix::fs::{chown, symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -133,7 +132,34 @@ const MAX_EXCLUDED: usize = 64;
 const THREAD_NAME_LIMIT: usize = 15;
 
 
-struct Rig {
+const DOCKER_TICK_LINES: usize = 500;
+
+
+const SHORT_ID_CHARS: usize = 12;
+
+
+const DIR_ENTRY_CAP: usize = 4_096;
+
+
+const STATE_ENTRY_CAP: usize = 16_384;
+
+
+const IDLE_ROUNDS: u32 = 6;
+
+
+const GRACE_ROUNDS: u32 = 6;
+
+
+const DISABLED_RECHECK_SECONDS: u64 = 60;
+
+
+const SPOOL_DIVISOR: u64 = 16;
+
+
+const LINE_BYTES: usize = 131_072;
+
+
+pub struct Rig {
     dir: TempDir,
     env: DockerEnv,
     containers: PathBuf,
@@ -154,6 +180,7 @@ fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
         line_limit: LINE_LIMIT,
         spawn: spawn_named,
         host: None,
+        store: counting_store,
     };
     Ok(Rig { dir, env, containers })
 }
@@ -415,9 +442,9 @@ fn a_missing_containers_directory_a_symlinked_one_and_a_file_are_counted() -> Te
 fn a_directory_of_ten_thousand_entries_is_read_to_the_cap_and_counted() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
-    (0..MAX_DIR_ENTRIES + TWO as usize).try_for_each(|number| fs::write(rig.containers.join(format!("junk{number}")), ""))?;
+    (0..DIR_ENTRY_CAP + TWO as usize).try_for_each(|number| fs::write(rig.containers.join(format!("junk{number}")), ""))?;
     let (counts, held) = round(&rig, &enabled(&rig), None)?;
-    assert_eq!((counts.scan_truncated, counts.dir_refused), (1, MAX_DIR_ENTRIES as u64));
+    assert_eq!((counts.scan_truncated, counts.dir_refused), (1, DIR_ENTRY_CAP as u64));
     assert!(held.followers.is_empty());
     Ok(())
 }
@@ -507,7 +534,9 @@ fn an_idle_follower_gives_its_slot_to_a_waiting_container() -> TestResult {
     container(&rig, &id_of('a'), &records(1))?;
     let (_counts, first) = round(&rig, &settings, None)?;
     container(&rig, &id_of('b'), &records(1))?;
-    let held = (0..=DOCKER_IDLE_RELEASE_ROUNDS).try_fold(first, |kept, _| round(&rig, &settings, Some(kept)).map(|(_, next)| next))?;
+    let waited = (0..IDLE_ROUNDS).try_fold(first, |kept, _| round(&rig, &settings, Some(kept)).map(|(_, next)| next))?;
+    assert!(waited.followers.contains_key(&id_of('a')) && !waited.followers.contains_key(&id_of('b')));
+    let (_after, held) = round(&rig, &settings, Some(waited))?;
     assert!(held.followers.contains_key(&id_of('b')) && !held.followers.contains_key(&id_of('a')));
     let (counts, _held) = round(&rig, &settings, Some(held))?;
     assert_eq!(counts.files_over_cap, 1);
@@ -551,8 +580,9 @@ fn release_idle_keeps_growing_followers_and_frees_only_the_deficit() -> TestResu
                 DockerFollowed {
                     follower,
                     dir,
-                    idle_rounds: if index == 0 { 0 } else { DOCKER_IDLE_RELEASE_ROUNDS },
+                    idle_rounds: if index == 0 { 0 } else { IDLE_ROUNDS },
                     names: DockerNames::default(),
+                    stored: UNSTORED,
                 },
             ))
         })
@@ -576,7 +606,7 @@ fn a_removed_container_keeps_its_cursor_for_the_grace_rounds_then_loses_it() -> 
     fs::remove_dir_all(rig.containers.join(&id))?;
     let (_gone, mut kept) = round(&rig, &enabled(&rig), Some(held))?;
     assert!(kept.followers.is_empty());
-    (TWO..u64::from(CURSOR_GRACE_ROUNDS)).try_for_each(|_| {
+    (TWO..u64::from(GRACE_ROUNDS)).try_for_each(|_| {
         let (counts, next) = round(&rig, &enabled(&rig), Some(kept.clone()))?;
         kept = next;
         assert_eq!(counts.cursors_dropped, 0);
@@ -617,7 +647,7 @@ fn a_cursor_file_that_cannot_be_removed_is_counted() -> TestResult {
     let stuck = rig.dir.path().join(format!("{CURSOR_NAME}.{}", id_of('a')));
     fs::create_dir(&stuck)?;
     let state = BTreeMap::new();
-    let before: BTreeMap<String, u32> = BTreeMap::from([(id_of('a'), CURSOR_GRACE_ROUNDS)]);
+    let before: BTreeMap<String, u32> = BTreeMap::from([(id_of('a'), GRACE_ROUNDS)]);
     let (gone, counts) = age_cursors(&rig.env, &cursor_base(&rig.env)?, &Default::default(), &state, &before)?;
     assert_eq!((counts.cursor_failed, counts.cursors_dropped), (1, 0));
     assert!(gone.is_empty());
@@ -633,7 +663,7 @@ fn a_full_spool_leaves_the_cursor_and_the_next_round_reads_the_same_lines() -> T
     fs::write(&rig.env.spool, "x".repeat(FILLER_BYTES))?;
     let full = docker_round(&rig.env, &enabled(&rig), MODEST_CAP, None)?;
     assert_eq!((full.counts.spooled, full.counts.spool_full), (0, 1));
-    assert!(cursor_files(&rig)?.is_empty());
+    assert_eq!(cursor_place(&rig, &id_of('a'))?, (inode_of(&log_file(&rig, &id_of('a')))?, 0));
     fs::remove_file(&rig.env.spool)?;
     let (later, _held) = round(&rig, &enabled(&rig), Some(full.held))?;
     assert_eq!(later.spooled, THREE);
@@ -749,7 +779,7 @@ fn a_cursor_that_cannot_be_stored_is_counted_and_the_lines_are_still_spooled() -
     fs::create_dir(rig.dir.path().join(format!("{CURSOR_NAME}.{id}.tmp")))?;
     container(&rig, &id, &records(1))?;
     let (counts, _held) = round(&rig, &enabled(&rig), None)?;
-    assert_eq!((counts.spooled, counts.cursor_failed), (1, 1));
+    assert_eq!((counts.spooled, counts.cursor_failed), (1, TWO));
     Ok(())
 }
 
@@ -767,6 +797,7 @@ fn a_read_failure_ends_the_container_counted_and_keeps_the_follower() -> TestRes
         dir: Arc::clone(&entry.dir),
         idle_rounds: 0,
         names: DockerNames::default(),
+        stored: entry.stored,
     };
     let kept = DockerHeld {
         followers: BTreeMap::from([(id.clone(), broken)]),
@@ -885,13 +916,13 @@ fn the_pure_rules_follow_the_task() -> TestResult {
         ),
         settings.interval_seconds - ELAPSED
     );
-    assert_eq!(docker_pause(&settings, ELAPSED), DOCKER_DISABLED_RECHECK_SECONDS);
+    assert_eq!(docker_pause(&settings, ELAPSED), DISABLED_RECHECK_SECONDS);
     assert_eq!(
         docker_spool_cap(&SourceSettings::default()),
-        SourceSettings::default().max_spool_bytes / DOCKER_SPOOL_DIVISOR
+        SourceSettings::default().max_spool_bytes / SPOOL_DIVISOR
     );
     let limits = docker_limits(THREE as usize);
-    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, DOCKER_LINE_BYTES));
+    assert_eq!((limits.max_lines_per_tick, limits.max_line_bytes), (THREE as usize, LINE_BYTES));
     let names = cursor_names("cur", "id");
     assert_eq!((names.name.as_str(), names.temporary.as_str()), ("cur.id", "cur.id.tmp"));
     assert!(DOCKER_CURSOR_SUFFIX.starts_with('.') && THREAD_NAME_LIMIT > "docker-logs-round".len() - THREE as usize);
@@ -1320,7 +1351,7 @@ fn a_cursor_of_a_container_still_on_disk_is_never_aged_and_a_followed_one_neithe
     container(&rig, &id, &records(1))?;
     let (_counts, held) = round(&rig, &enabled(&rig), None)?;
     let base = cursor_base(&rig.env)?;
-    let before: BTreeMap<String, u32> = BTreeMap::from([(id.clone(), CURSOR_GRACE_ROUNDS)]);
+    let before: BTreeMap<String, u32> = BTreeMap::from([(id.clone(), GRACE_ROUNDS)]);
     let on_disk = std::collections::BTreeSet::from([id.as_str()]);
     let (gone, counts) = age_cursors(&rig.env, &base, &on_disk, &BTreeMap::new(), &before)?;
     assert!(gone.is_empty() && counts.cursors_dropped == 0);
@@ -1336,9 +1367,13 @@ fn a_cursor_of_a_container_still_on_disk_is_never_aged_and_a_followed_one_neithe
 fn a_state_directory_over_the_listing_cap_is_counted_truncated() -> TestResult {
     let _log = scoped_logging();
     let rig = rig()?;
-    (0..=MAX_STATE_ENTRIES).try_for_each(|number| fs::write(rig.dir.path().join(format!("junk-{number}")), ""))?;
-    let (_gone, counts) = age_cursors(&rig.env, &cursor_base(&rig.env)?, &Default::default(), &BTreeMap::new(), &BTreeMap::new())?;
-    assert_eq!(counts.scan_truncated, 1);
+    let junk = |number: usize| fs::write(rig.dir.path().join(format!("junk-{number}")), "");
+    let base = cursor_base(&rig.env)?;
+    let truncated = || age_cursors(&rig.env, &base, &Default::default(), &BTreeMap::new(), &BTreeMap::new()).map(|(_, counts)| counts.scan_truncated);
+    (1..STATE_ENTRY_CAP).try_for_each(junk)?;
+    assert_eq!(truncated()?, 0);
+    junk(0)?;
+    assert_eq!(truncated()?, 1);
     Ok(())
 }
 
@@ -1493,4 +1528,537 @@ fn the_last_tick_of_a_share_is_cut_to_the_round_budget() -> TestResult {
     assert_eq!(done.counts.spooled, SEVEN);
     assert_eq!(messages(&rig)?.len(), SEVEN as usize);
     Ok(())
+}
+
+
+const STORE_MARKER: &str = "stores";
+
+
+const IMPOSSIBLE_CURSOR: &str = r#"{"inode":1,"device":1,"head_len":5,"head_sha256":"x","offset":0,"tail_len":0,"tail_sha256":"x"}"#;
+
+
+fn note_store(env: &DockerEnv) -> Result<usize, SourceError> {
+    let marker = env.cursor_file.with_file_name(STORE_MARKER);
+    let mut file = OpenOptions::new().create(true).append(true).open(&marker)?;
+    writeln!(file, "store")?;
+    Ok(fs::read_to_string(marker)?.lines().count())
+}
+
+
+fn counting_store(env: &DockerEnv, base: &str, id: &str, follower: &Follower) -> Result<u64, SourceError> {
+    note_store(env)?;
+    store_cursor(env, base, id, follower)
+}
+
+
+fn refusing_store(env: &DockerEnv, _base: &str, _id: &str, _follower: &Follower) -> Result<u64, SourceError> {
+    Err(SourceError::Cursor(env.cursor_file.clone()))
+}
+
+
+fn store_dying_third(env: &DockerEnv, base: &str, id: &str, follower: &Follower) -> Result<u64, SourceError> {
+    if note_store(env)? < THREE as usize {
+        store_cursor(env, base, id, follower)
+    } else {
+        refusing_store(env, base, id, follower)
+    }
+}
+
+
+fn store_dying_third_and_rotating_first(env: &DockerEnv, base: &str, id: &str, follower: &Follower) -> Result<u64, SourceError> {
+    let first = !env.cursor_file.with_file_name(STORE_MARKER).exists();
+    let failed = store_dying_third(env, base, id, follower)?;
+    if first {
+        let log = env.cursor_file.with_file_name("containers").join(id).join(format!("{id}-json.log"));
+        rotate(&log, &numbered(TENS, TENS))?;
+    }
+    Ok(failed)
+}
+
+
+fn stores(rig: &Rig) -> usize {
+    fs::read_to_string(rig.dir.path().join(STORE_MARKER)).map_or(0, |text| text.lines().count())
+}
+
+
+fn cursor_path(rig: &Rig, id: &str) -> PathBuf {
+    rig.dir.path().join(format!("{CURSOR_NAME}.{id}"))
+}
+
+
+fn cursor_place(rig: &Rig, id: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
+    let cursor: Value = serde_json::from_slice(&fs::read(cursor_path(rig, id))?)?;
+    let number = |key: &str| cursor.get(key).and_then(|value| value.as_u64()).ok_or("not a cursor");
+    Ok((number("inode")?, number("offset")?))
+}
+
+
+fn inode_of(path: &Path) -> io::Result<u64> {
+    fs::metadata(path).map(|meta| meta.ino())
+}
+
+
+fn write_log(path: &Path, lines: &[String]) -> io::Result<()> {
+    fs::write(path, lines.iter().map(|line| format!("{line}\n")).collect::<String>())
+}
+
+
+fn rotate(path: &Path, lines: &[String]) -> io::Result<()> {
+    fs::rename(path, path.with_extension("log.1"))?;
+    write_log(path, lines)
+}
+
+
+fn admitted(rig: &Rig) -> Result<(BTreeMap<String, DockerFollowed>, DockerCounts), Box<dyn std::error::Error>> {
+    let settings = enabled(rig);
+    let (found, _counts, parent) = scan_dir(&settings, 0);
+    Ok(admit(
+        &rig.env,
+        &cursor_base(&rig.env)?,
+        &docker_limits(1),
+        &settings,
+        &found,
+        parent.as_ref(),
+        BTreeMap::new(),
+    )?)
+}
+
+
+fn recorded(rig: &Rig) -> Result<(BTreeMap<String, DockerFollowed>, DockerCounts), Box<dyn std::error::Error>> {
+    let (followers, _opened) = admitted(rig)?;
+    Ok(record_new(&rig.env, &cursor_base(&rig.env)?, followers)?)
+}
+
+
+fn ticked(rig: &Rig, id: &str, followed: &DockerFollowed, lines: usize, ticks: usize) -> Result<DockerProgress, Box<dyn std::error::Error>> {
+    let base = cursor_base(&rig.env)?;
+    let limits = docker_limits(lines);
+    Ok((0..ticks).try_fold(progress_at(followed), |state, _| {
+        tick_marked(&rig.env, &base, followed, id, BIG_SPOOL, &limits, state)
+    })?)
+}
+
+
+fn three_line_ticks(rig: &mut Rig) -> Result<(), Box<dyn std::error::Error>> {
+    rig.env.line_limit = usize::try_from(BIG_SPOOL / THREE)? - 1;
+    Ok(())
+}
+
+
+#[test]
+fn a_first_open_stores_every_new_cursor_before_any_line_is_read() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let ids: Vec<String> = ['a', 'b', 'c'].into_iter().map(id_of).collect();
+    ids.iter().try_for_each(|id| container(&rig, id, &records(THREE as usize)))?;
+    let (followers, counts) = recorded(&rig)?;
+    assert_eq!((stores(&rig), counts.cursor_failed), (THREE as usize, 0));
+    assert!(!rig.env.spool.exists());
+    ids.iter().try_for_each(|id| -> TestResult {
+        let inode = inode_of(&log_file(&rig, id))?;
+        assert_eq!(cursor_place(&rig, id)?, (inode, 0));
+        assert_eq!(followers.get(id).map(|followed| followed.stored), Some((inode, 0, 0)));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_crash_in_the_first_round_before_a_rotation_is_counted_at_the_restart() -> TestResult {
+    let _log = scoped_logging();
+    (0..=FOUR as usize).try_for_each(|ticks| -> TestResult {
+        let rig = rig()?;
+        let id = id_of('a');
+        container(&rig, &id, &records(THREE as usize))?;
+        let (followers, _counts) = recorded(&rig)?;
+        ticked(&rig, &id, followers.get(&id).ok_or("not followed")?, 1, ticks)?;
+        assert_eq!(stores(&rig), if ticks == 0 { 1 } else { TWO as usize });
+        drop(followers);
+        rotate(&log_file(&rig, &id), &[record(TENS)])?;
+        let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+        assert_eq!((counts.rotated_while_down, counts.truncated, counts.spooled), (1, 0, 1));
+        assert_eq!(messages(&rig)?.last(), Some(&format!("hello {TENS}")));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_crash_while_the_spool_is_full_is_counted_for_every_container() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let ids = [id_of('a'), id_of('b')];
+    ids.iter().try_for_each(|id| container(&rig, id, &records(THREE as usize)))?;
+    fs::write(&rig.env.spool, "x".repeat(FILLER_BYTES))?;
+    let full = docker_round(&rig.env, &enabled(&rig), MODEST_CAP, None)?;
+    assert_eq!((full.counts.spooled, full.counts.spool_full), (0, 1));
+    drop(full);
+    fs::remove_file(&rig.env.spool)?;
+    ids.iter().try_for_each(|id| rotate(&log_file(&rig, id), &[record(TENS)]))?;
+    let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!((counts.rotated_while_down, counts.spooled), (TWO, TWO));
+    Ok(())
+}
+
+
+#[test]
+fn a_crash_after_the_first_tick_is_counted_when_the_inode_comes_back() -> TestResult {
+    let _log = scoped_logging();
+    (0..=FOUR as usize).try_for_each(|ticks| -> TestResult {
+        let rig = rig()?;
+        let id = id_of('a');
+        container(&rig, &id, &records(THREE as usize))?;
+        let (followers, _counts) = recorded(&rig)?;
+        ticked(&rig, &id, followers.get(&id).ok_or("not followed")?, 1, ticks)?;
+        drop(followers);
+        let inode = inode_of(&log_file(&rig, &id))?;
+        write_log(&log_file(&rig, &id), &numbered(TENS, TENS))?;
+        assert_eq!(inode_of(&log_file(&rig, &id))?, inode);
+        let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+        assert_eq!((counts.truncated, counts.rotated_while_down), (u64::from(ticks > 0), 0));
+        assert_eq!(counts.spooled, TENS as u64);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_round_that_dies_after_its_first_tick_leaves_a_fingerprint_for_the_restart() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    three_line_ticks(&mut rig)?;
+    rig.env.store = store_dying_third;
+    let id = id_of('a');
+    container(&rig, &id, &records(TENS))?;
+    assert!(matches!(round(&rig, &enabled(&rig), None), Err(SourceError::Cursor(_))));
+    let first_tick: usize = records(THREE as usize).iter().map(|line| line.len() + 1).sum();
+    assert_eq!(cursor_place(&rig, &id)?, (inode_of(&log_file(&rig, &id))?, first_tick as u64));
+    write_log(&log_file(&rig, &id), &numbered(TENS, TENS))?;
+    rig.env.store = store_cursor;
+    let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!((counts.truncated, counts.spooled), (1, TENS as u64));
+    Ok(())
+}
+
+
+#[test]
+fn a_rotation_that_uses_up_the_first_tick_still_gets_a_fingerprint() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let id = id_of('a');
+    container(&rig, &id, &records(THREE as usize))?;
+    let (followers, _counts) = recorded(&rig)?;
+    let followed = followers.get(&id).ok_or("not followed")?;
+    let log = log_file(&rig, &id);
+    let old = inode_of(&log)?;
+    rotate(&log, &numbered(TENS, FIVE as usize))?;
+    let switched = ticked(&rig, &id, followed, THREE as usize, 1)?;
+    assert_eq!((switched.follower.inode, switched.follower.offset), (inode_of(&log)?, 0));
+    assert_eq!(switched.stored, (old, 0, 0));
+    let base = cursor_base(&rig.env)?;
+    let marked = tick_marked(&rig.env, &base, followed, &id, BIG_SPOOL, &docker_limits(THREE as usize), switched)?;
+    assert!(marked.follower.offset > 0);
+    assert_eq!(marked.stored, (inode_of(&log)?, marked.follower.offset, 0));
+    assert_eq!(cursor_place(&rig, &id)?, (inode_of(&log)?, marked.follower.offset));
+    Ok(())
+}
+
+
+#[test]
+fn a_rotation_during_the_first_stores_is_marked_by_the_production_round() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    three_line_ticks(&mut rig)?;
+    rig.env.store = store_dying_third_and_rotating_first;
+    let id = id_of('a');
+    container(&rig, &id, &records(THREE as usize))?;
+    assert!(matches!(round(&rig, &enabled(&rig), None), Err(SourceError::Cursor(_))));
+    let first_tick: usize = numbered(TENS, THREE as usize).iter().map(|line| line.len() + 1).sum();
+    assert_eq!(cursor_place(&rig, &id)?, (inode_of(&log_file(&rig, &id))?, first_tick as u64));
+    Ok(())
+}
+
+
+#[test]
+fn a_new_container_costs_three_stores_then_one_a_round_and_a_quiet_one_costs_one() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    three_line_ticks(&mut rig)?;
+    let id = id_of('a');
+    container(&rig, &id, &[])?;
+    let (_first, held) = round(&rig, &enabled(&rig), None)?;
+    let (_second, quiet) = round(&rig, &enabled(&rig), Some(held))?;
+    assert_eq!(stores(&rig), 1);
+    append(&log_file(&rig, &id), &records(TENS))?;
+    let (busy, moved) = round(&rig, &enabled(&rig), Some(quiet))?;
+    assert_eq!((busy.spooled, stores(&rig)), (TENS as u64, THREE as usize));
+    append(&log_file(&rig, &id), &[record(TENS)])?;
+    let (_last, _held) = round(&rig, &enabled(&rig), Some(moved))?;
+    assert_eq!(stores(&rig), FOUR as usize);
+    round(&rig, &enabled(&rig), None)?;
+    assert_eq!(stores(&rig), FOUR as usize);
+    Ok(())
+}
+
+
+#[test]
+fn an_over_long_first_line_is_marked_once_when_it_ends() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let id = id_of('a');
+    container(&rig, &id, &[])?;
+    fs::write(log_file(&rig, &id), "y".repeat(HUGE_RECORD_BYTES))?;
+    let (_skipping, held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!((stores(&rig), cursor_place(&rig, &id)?.1), (TWO as usize, 0));
+    append(&log_file(&rig, &id), &[String::new()])?;
+    let (ended, _held) = round(&rig, &enabled(&rig), Some(held))?;
+    assert_eq!((ended.malformed, stores(&rig)), (1, THREE as usize));
+    assert_eq!(cursor_place(&rig, &id)?.1, HUGE_RECORD_BYTES as u64 + 1);
+    Ok(())
+}
+
+
+fn run_inline(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    job();
+    Ok(())
+}
+
+
+#[test]
+fn a_first_round_that_dies_on_the_spool_is_counted_through_the_production_loop() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.spawn = run_inline;
+    rig.env.store = store_cursor;
+    let id = id_of('a');
+    container(&rig, &id, &records(1))?;
+    fs::create_dir(&rig.env.spool)?;
+    let (docker, source) = shared(enabled(&rig));
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let mut ended: Result<u64, SourceError> = Ok(0);
+    let first_logs = captured_logs(|| {
+        ended = runtime.block_on(run_docker(&docker, &source, &rig.env, 1, &|_| immediate(ONE_SECOND), &clock_zero));
+    })?;
+    assert!(ended.is_err());
+    assert!(first_logs.contains("docker events not spooled, the agent stops"));
+    assert!(!first_logs.contains("replaced"));
+    fs::remove_dir(&rig.env.spool)?;
+    rotate(&log_file(&rig, &id), &[record(TWO as usize)])?;
+    let logs = captured_logs(|| {
+        ended = runtime.block_on(run_docker(&docker, &source, &rig.env, 1, &|_| immediate(ONE_SECOND), &clock_zero));
+    })?;
+    assert_eq!(ended?, 1);
+    let total = logs
+        .lines()
+        .find(|line| line.contains("docker logs replaced, unread lines may be lost"))
+        .ok_or("no total")?;
+    assert!(total.contains("WARN") && total.contains("rotated_while_down=1") && total.contains("truncated=0"));
+    assert!(logs.contains("docker log replaced, unread lines may be lost"));
+    Ok(())
+}
+
+
+fn garbage_cursor(rig: &Rig, id: &str) -> TestResult {
+    Ok(fs::write(cursor_path(rig, id), "garbage")?)
+}
+
+
+fn impossible_cursor(rig: &Rig, id: &str) -> TestResult {
+    Ok(fs::write(cursor_path(rig, id), IMPOSSIBLE_CURSOR)?)
+}
+
+
+fn cursor_of_a_rotated_log(rig: &Rig, id: &str) -> TestResult {
+    round(rig, &enabled(rig), None)?;
+    Ok(rotate(&log_file(rig, id), &records(FIVE as usize))?)
+}
+
+
+fn cursor_of_a_rewritten_log(rig: &Rig, id: &str) -> TestResult {
+    round(rig, &enabled(rig), None)?;
+    Ok(write_log(&log_file(rig, id), &numbered(TENS, FIVE as usize))?)
+}
+
+
+#[test]
+fn a_refused_cursor_stays_on_disk_until_the_round_ends() -> TestResult {
+    let _log = scoped_logging();
+    let preparations: [DockerPreparation; FOUR as usize] = [
+        (garbage_cursor, |counts| counts.cursor_invalid),
+        (impossible_cursor, |counts| counts.cursor_invalid),
+        (cursor_of_a_rotated_log, |counts| counts.rotated_while_down),
+        (cursor_of_a_rewritten_log, |counts| counts.truncated),
+    ];
+    preparations.iter().try_for_each(|(prepare, counter)| -> TestResult {
+        let rig = rig()?;
+        let id = id_of('a');
+        container(&rig, &id, &records(FIVE as usize))?;
+        prepare(&rig, &id)?;
+        let (before, bytes) = (stores(&rig), fs::read(cursor_path(&rig, &id))?);
+        let (_followers, opened) = admitted(&rig)?;
+        assert_eq!(counter(&opened), 1);
+        let (followers, _counts) = recorded(&rig)?;
+        let followed = followers.get(&id).ok_or("not followed")?;
+        assert_eq!(followed.stored, UNSTORED);
+        let after = ticked(&rig, &id, followed, 1, TWO as usize)?;
+        assert_eq!((after.counts.spooled, after.stored), (TWO, UNSTORED));
+        assert_eq!((stores(&rig), fs::read(cursor_path(&rig, &id))?), (before, bytes));
+        let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+        assert_eq!((counter(&counts), stores(&rig)), (1, before + 1));
+        assert_eq!(cursor_place(&rig, &id)?.1, fs::metadata(log_file(&rig, &id))?.len());
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_refused_cursor_of_an_empty_log_is_replaced_at_the_end_of_the_round() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let id = id_of('a');
+    container(&rig, &id, &[])?;
+    garbage_cursor(&rig, &id)?;
+    let (counts, held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!((counts.cursor_invalid, stores(&rig)), (1, 1));
+    assert_eq!(cursor_place(&rig, &id)?, (inode_of(&log_file(&rig, &id))?, 0));
+    round(&rig, &enabled(&rig), Some(held))?;
+    assert_eq!(stores(&rig), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_store_is_retried_with_no_new_line_and_spares_the_other_containers() -> TestResult {
+    let _log = scoped_logging();
+    let (failing, spared) = (id_of('a'), id_of('b'));
+    let rig = rig()?;
+    container(&rig, &failing, &[])?;
+    container(&rig, &spared, &[])?;
+    let blocker = rig.dir.path().join(format!("{CURSOR_NAME}.{failing}.tmp"));
+    fs::create_dir(&blocker)?;
+    let (followers, passed) = recorded(&rig)?;
+    assert_eq!(passed.cursor_failed, 1);
+    assert_eq!(followers.get(&failing).map(|followed| followed.stored), Some(UNSTORED));
+    let inode = inode_of(&log_file(&rig, &spared))?;
+    assert_eq!(cursor_place(&rig, &spared)?, (inode, 0));
+    fs::remove_file(cursor_path(&rig, &spared))?;
+    let (first, held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!(first.cursor_failed, TWO);
+    assert_eq!(cursor_place(&rig, &spared)?, (inode, 0));
+    let (second, still) = round(&rig, &enabled(&rig), Some(held))?;
+    assert_eq!(second.cursor_failed, 1);
+    assert!(!cursor_path(&rig, &failing).exists());
+    fs::remove_dir(&blocker)?;
+    let (third, _held) = round(&rig, &enabled(&rig), Some(still))?;
+    assert_eq!(third.cursor_failed, 0);
+    assert_eq!(cursor_place(&rig, &failing)?, (inode_of(&log_file(&rig, &failing))?, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_store_that_errors_at_open_ends_the_round_before_any_line() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    rig.env.store = refusing_store;
+    container(&rig, &id_of('a'), &records(THREE as usize))?;
+    assert!(matches!(round(&rig, &enabled(&rig), None), Err(SourceError::Cursor(_))));
+    assert!(!rig.env.spool.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_follower_with_no_cursor_is_never_stored_by_a_tick() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    let id = id_of('a');
+    container(&rig, &id, &records(THREE as usize))?;
+    let (followers, _counts) = admitted(&rig)?;
+    let followed = followers.get(&id).ok_or("not followed")?;
+    assert_eq!(followed.stored, NO_CURSOR);
+    let after = ticked(&rig, &id, followed, 1, 1)?;
+    assert_eq!((after.counts.spooled, after.stored, stores(&rig)), (1, NO_CURSOR, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_or_missing_log_leaves_no_cursor() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    fs::create_dir(rig.containers.join(id_of('1')))?;
+    let linked = id_of('2');
+    let target = rig.dir.path().join("secret");
+    write_log(&target, &records(1))?;
+    fs::create_dir(rig.containers.join(&linked))?;
+    symlink(&target, log_file(&rig, &linked))?;
+    let fifo = id_of('3');
+    fs::create_dir(rig.containers.join(&fifo))?;
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        log_file(&rig, &fifo),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(OPEN_MODE),
+        0,
+    )?;
+    let foreign = id_of('4');
+    container(&rig, &foreign, &records(1))?;
+    chown(log_file(&rig, &foreign), Some(NOBODY), Some(NOBODY))?;
+    let (counts, _held) = round(&rig, &enabled(&rig), None)?;
+    assert_eq!((counts.no_log, counts.open_refused, stores(&rig)), (1, THREE, 0));
+    assert!(cursor_files(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_replaced_log_is_warned_in_docker_words() -> TestResult {
+    let replaced: &[fn(&mut DockerCounts)] = &[|counts| counts.rotated_while_down = 1, |counts| counts.truncated = 1];
+    replaced.iter().try_for_each(|set| -> TestResult {
+        let mut counts = DockerCounts::default();
+        set(&mut counts);
+        let logs = captured_logs(|| log_counts(&counts))?;
+        assert!(logs.contains("WARN") && logs.contains("docker logs replaced, unread lines may be lost"));
+        assert!(!logs.contains("docker round lost lines"));
+        Ok(())
+    })?;
+    let quiet = captured_logs(|| {
+        log_counts(&DockerCounts {
+            rotations: 1,
+            spooled: 1,
+            ..DockerCounts::default()
+        });
+    })?;
+    assert!(!quiet.contains("replaced"));
+    Ok(())
+}
+
+
+#[test]
+fn a_replaced_log_is_named_before_its_cursor_is_overwritten() -> TestResult {
+    let preparations: [(PrepareDockerFn, &str); TWO as usize] = [
+        (cursor_of_a_rotated_log, "rotated_while_down=1 truncated=0"),
+        (cursor_of_a_rewritten_log, "rotated_while_down=0 truncated=1"),
+    ];
+    preparations.iter().try_for_each(|(prepare, numbers)| -> TestResult {
+        let mut rig = rig()?;
+        let id = id_of('a');
+        container(&rig, &id, &records(FIVE as usize))?;
+        prepare(&rig, &id)?;
+        container(&rig, &id_of('b'), &records(1))?;
+        rig.env.store = refusing_store;
+        let mut ended: Option<bool> = None;
+        let logs = captured_logs(|| ended = Some(round(&rig, &enabled(&rig), None).is_err()))?;
+        assert_eq!(ended, Some(true));
+        let named: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("docker log replaced, unread lines may be lost"))
+            .collect();
+        assert_eq!(named.len(), 1);
+        let short = id.get(..SHORT_ID_CHARS).ok_or("no short id")?;
+        assert!(named
+            .iter()
+            .all(|line| line.contains("WARN") && line.contains(&format!("container=\"{short}\" {numbers}"))));
+        Ok(())
+    })
 }

@@ -189,6 +189,8 @@ fn container(shown: &str, runtime: &'static str) -> Container {
     Container {
         id: shown.to_owned(),
         runtime,
+        full_id: [ID_A, ID_B].into_iter().find(|id| id.starts_with(shown)).map(str::to_owned),
+        name: None,
     }
 }
 
@@ -198,7 +200,7 @@ fn docker_a() -> Container {
 }
 
 
-fn exec(id: u64, time: u64) -> Result<ExecRecord, Box<dyn Error>> {
+pub fn exec(id: u64, time: u64) -> Result<ExecRecord, Box<dyn Error>> {
     Ok(ExecRecord {
         pid: EXEC_PID,
         cgroup_id: id,
@@ -208,7 +210,7 @@ fn exec(id: u64, time: u64) -> Result<ExecRecord, Box<dyn Error>> {
 }
 
 
-fn report(dropped: u64, refused: u64, pending: bool) -> DrainReport {
+pub fn report(dropped: u64, refused: u64, pending: bool) -> DrainReport {
     DrainReport {
         delivered: 0,
         refused,
@@ -221,7 +223,7 @@ fn report(dropped: u64, refused: u64, pending: bool) -> DrainReport {
 }
 
 
-fn mkdir(id: u64, level: u32, path: &str, status: FilenameStatus) -> CgroupRecord {
+pub fn mkdir(id: u64, level: u32, path: &str, status: FilenameStatus) -> CgroupRecord {
     CgroupRecord {
         id,
         level,
