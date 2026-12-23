@@ -1,16 +1,17 @@
-use crate::support::{captured_logs_at, epoch_now, scoped_logging, LEN_TWO};
+use crate::support::{captured_logs_at, epoch_now, scoped_logging, slot_freed, LEN_TWO};
 use crate::types::TestResult;
 use agent_channel::app::shared_log_audit;
 use agent_channel::blocking::spawn_named;
-use agent_channel::outcome::valid_reason;
+use agent_channel::model::CommandKind;
+use agent_channel::outcome::{kind_word, valid_reason};
 use agent_command::deploy::DEPLOY_FAILURE_WORDS;
 use agent_command::model::{KeyClass, PackageManager};
 use agent_linux::deploy_slot::{
-    claim_slot, production_deploy_env, run_deploy_order, settled_entry, spool_outcome, unsupported_body, DeployEnv, DeployOrder, DeploySlot,
-    DeployTarget,
+    claim_slot, production_deploy_env, run_deploy_order, settle_deploy, settled_entry, spool_outcome, unsupported_body, DeployEnv, DeployOrder,
+    DeploySlot, DeployTarget,
 };
 use agent_linux::deploy_words::{DEPLOY_WORDS, WORD_APPLY_FAILED, WORD_BUSY, WORD_UNSUPPORTED};
-use agent_linux::model::{OutcomeSink, SourceSettings};
+use agent_linux::model::{OutcomeSink, OutcomeTicket, SourceSettings};
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
 use core_audit::error::AuditError;
@@ -26,6 +27,9 @@ use tempfile::tempdir;
 
 
 const SEQUENCE: u64 = 41;
+
+
+const NEXT_SEQUENCE: u64 = 42;
 
 
 const ISSUED_AT: u64 = 1_800_000_000;
@@ -195,6 +199,54 @@ fn a_finished_body_is_a_success_line_written_after_its_record() -> TestResult {
     let line = lines.first().ok_or("no line")?;
     assert_eq!(text_at(line, "/event/outcome"), Some("success"));
     assert_eq!(text_at(line, "/agent/command/reason"), Some("ok"));
+    Ok(())
+}
+
+
+fn unwinding_first_body(_env: &DeployEnv, order: &DeployOrder) -> Result<(), &'static str> {
+    if order.sequence == SEQUENCE {
+        std::panic::resume_unwind(Box::new("the deploy body unwinds"));
+    }
+    Ok(())
+}
+
+
+async fn hand_over(env: &Arc<DeployEnv>, sequence: u64) {
+    let ticket = OutcomeTicket {
+        sink: &env.sink,
+        command: CommandKind::DeployPackage,
+        kind: kind_word(CommandKind::DeployPackage),
+        key_class: KeyClass::Sensitive,
+        sequence,
+        issued_at: ISSUED_AT,
+    };
+    settle_deploy(env, DeployOrder { sequence, ..order() }, &ticket).await;
+}
+
+
+#[tokio::test]
+async fn a_body_that_panics_frees_the_slot_and_the_next_order_runs() -> TestResult {
+    let _logging = scoped_logging();
+    let dir = tempdir()?;
+    let env = Arc::new(DeployEnv {
+        body: unwinding_first_body,
+        ..env(dir.path())?
+    });
+    hand_over(&env, SEQUENCE).await;
+    assert!(slot_freed(&env.slot.0));
+    hand_over(&env, NEXT_SEQUENCE).await;
+    assert!(slot_freed(&env.slot.0));
+    let lines = json_lines(&dir.path().join("events"))?;
+    let settled: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            (
+                line.pointer("/agent/command/sequence").and_then(Value::as_u64),
+                text_at(line, "/agent/command/reason"),
+            )
+        })
+        .collect();
+    assert_eq!(settled, [(Some(NEXT_SEQUENCE), Some("ok"))]);
     Ok(())
 }
 

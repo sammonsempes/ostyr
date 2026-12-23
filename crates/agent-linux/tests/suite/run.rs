@@ -2327,5 +2327,6 @@ async fn a_deploy_order_through_the_production_entry_ends_unsupported_with_one_r
     let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"command.deploy_package\"")).collect();
     assert_eq!(rows.len(), 1);
     assert!(rows.iter().all(|row| row.contains("unsupported") && row.contains("sequence 1")));
+    assert!(rows.iter().all(|row| row.contains("\"tenant\":\"t1\"")));
     Ok(())
 }

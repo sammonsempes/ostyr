@@ -115,13 +115,18 @@ fn test_env(clock: PolicyClockFn) -> DeployRunEnv {
 }
 
 
-/// Runs the step on its own thread: a run that never returns fails the test instead of hanging it.
-fn guarded(step: DeploySpec, mode: CaptureMode, env: DeployRunEnv) -> Result<Result<StepResult, DeployRunError>, Box<dyn Error>> {
+/// Runs the work on its own thread: work that never returns fails the test instead of hanging it.
+fn within_hang_guard<Done: Send + 'static>(work: impl FnOnce() -> Done + Send + 'static) -> Result<Done, Box<dyn Error>> {
     let (sender, receiver) = channel();
-    std::thread::spawn(move || sender.send(run_deploy_step_with(&step, mode, &env)).is_ok());
+    std::thread::spawn(move || sender.send(work()).is_ok());
     receiver
         .recv_timeout(HANG_GUARD)
         .map_err(|_| "hang guard: the step never returned".into())
+}
+
+
+fn guarded(step: DeploySpec, mode: CaptureMode, env: DeployRunEnv) -> Result<Result<StepResult, DeployRunError>, Box<dyn Error>> {
+    within_hang_guard(move || run_deploy_step_with(&step, mode, &env))
 }
 
 
@@ -330,21 +335,21 @@ fn a_child_that_ignores_sigterm_ends_at_the_deadline_even_when_the_group_kill_fa
 }
 
 
-fn left_behind(place: &str, act: &str, mode: CaptureMode) -> Result<(StepResult, Reaper, TempDir), Box<dyn Error>> {
+fn left_behind(place: &str, act: &str, mode: CaptureMode) -> Result<(StepResult, TempDir, Reaper), Box<dyn Error>> {
     let dir = scratch()?;
     let holder = dir.path().join("holder");
     let own = dir.path().join("own");
     let reaper = Reaper(holder.clone());
     let step = child_spec(&["leave", place, act, &text(&holder)?, &text(&own)?]);
     let result = guarded(step, mode, test_env(clock_after_exit(own)))??;
-    Ok((result, reaper, dir))
+    Ok((result, dir, reaper))
 }
 
 
 #[test]
 fn a_finished_child_whose_group_still_holds_the_pipe_is_a_success_and_the_group_is_killed() -> TestResult {
     for mode in [CaptureMode::Mutating(CAP), CaptureMode::Probe(CAP)] {
-        let (result, reaper, _dir) = left_behind("group", "quiet", mode)?;
+        let (result, _dir, reaper) = left_behind("group", "quiet", mode)?;
         assert_eq!((result.exit, result.dropped, result.pipe_held), (0, 0, true));
         assert!(ends(&reaper.0));
     }
@@ -354,7 +359,7 @@ fn a_finished_child_whose_group_still_holds_the_pipe_is_a_success_and_the_group_
 
 #[test]
 fn a_holder_in_another_session_outlives_the_run_which_returns_after_the_grace() -> TestResult {
-    let (result, reaper, _dir) = left_behind("session", "quiet", CaptureMode::Mutating(CAP))?;
+    let (result, _dir, reaper) = left_behind("session", "quiet", CaptureMode::Mutating(CAP))?;
     assert_eq!((result.exit, result.pipe_held), (0, true));
     assert!(is_running(&reaper.0));
     Ok(())
@@ -363,7 +368,7 @@ fn a_holder_in_another_session_outlives_the_run_which_returns_after_the_grace() 
 
 #[test]
 fn a_grandchild_that_never_stops_writing_cannot_outlast_the_grace() -> TestResult {
-    let (result, reaper, _dir) = left_behind("group", "flood", CaptureMode::Mutating(CAP))?;
+    let (result, _dir, reaper) = left_behind("group", "flood", CaptureMode::Mutating(CAP))?;
     assert_eq!((result.exit, result.pipe_held), (0, true));
     assert_eq!(result.head.expose_secret().len(), CAP);
     assert!(ends(&reaper.0));
@@ -381,15 +386,19 @@ fn witnessed_kill(group: Pid) -> rustix::io::Result<()> {
 
 #[test]
 fn the_group_is_signalled_once_while_the_ended_child_is_still_a_zombie() -> TestResult {
-    let mut exits = Vec::new();
-    let logs = captured_logs_at(tracing::Level::WARN, || {
-        let env = DeployRunEnv {
-            kill: witnessed_kill,
-            ..test_env(paused_clock())
-        };
-        let result = run_deploy_step_with(&child_spec(&["print", "0", "", ""]), CaptureMode::Mutating(CAP), &env);
-        exits.push(result.map(|step| step.exit));
+    let (captured, exits) = within_hang_guard(|| {
+        let mut exits = Vec::new();
+        let captured = captured_logs_at(tracing::Level::WARN, || {
+            let env = DeployRunEnv {
+                kill: witnessed_kill,
+                ..test_env(paused_clock())
+            };
+            let result = run_deploy_step_with(&child_spec(&["print", "0", "", ""]), CaptureMode::Mutating(CAP), &env);
+            exits.push(result.map(|step| step.exit));
+        });
+        (captured.map_err(|error| error.to_string()), exits)
     })?;
+    let logs = captured?;
     assert_eq!(exits, [Ok(0)]);
     assert_eq!(logs.matches("deploy process group not killed").count(), 1);
     assert!(logs.contains(&format!("errno={}", Errno::EXIST)), "{logs}");
@@ -452,11 +461,13 @@ fn a_missing_directory_is_a_named_start_failure_after_the_clock_started() -> Tes
 
 #[test]
 fn the_production_runner_runs_a_program_that_root_owns() -> TestResult {
-    let real = run_deploy_step(
-        &spec("/usr/bin/dpkg-query", &["--version"]),
-        CaptureMode::Probe(PROBE_CAP_BYTES),
-        kill_group,
-    )?;
+    let real = within_hang_guard(|| {
+        run_deploy_step(
+            &spec("/usr/bin/dpkg-query", &["--version"]),
+            CaptureMode::Probe(PROBE_CAP_BYTES),
+            kill_group,
+        )
+    })??;
     assert_eq!(real.exit, 0);
     assert!(text_of(&real)?.contains("dpkg-query"));
     Ok(())
@@ -479,14 +490,18 @@ fn the_production_deadline_runs_on_a_clock_that_moves() -> TestResult {
 
 #[test]
 fn no_output_byte_reaches_a_debug_text_an_error_or_a_log() -> TestResult {
-    let mut seen = Vec::new();
-    let mut failures = Vec::new();
-    let logs = captured_logs_at(tracing::Level::TRACE, || {
-        let env = test_env(paused_clock());
-        let printed = child_spec(&["print", "7", MARKER, MARKER]);
-        seen.push(run_deploy_step_with(&printed, CaptureMode::Mutating(CAP), &env));
-        failures.push(run_deploy_step_with(&printed, CaptureMode::Probe(1), &env));
+    let (captured, mut seen, mut failures) = within_hang_guard(|| {
+        let mut seen = Vec::new();
+        let mut failures = Vec::new();
+        let captured = captured_logs_at(tracing::Level::TRACE, || {
+            let env = test_env(paused_clock());
+            let printed = child_spec(&["print", "7", MARKER, MARKER]);
+            seen.push(run_deploy_step_with(&printed, CaptureMode::Mutating(CAP), &env));
+            failures.push(run_deploy_step_with(&printed, CaptureMode::Probe(1), &env));
+        });
+        (captured.map_err(|error| error.to_string()), seen, failures)
     })?;
+    let logs = captured?;
     let result = seen.pop().ok_or("no result")??;
     assert!(text_of(&result)?.contains(MARKER));
     let shown = format!("{result:?}");
