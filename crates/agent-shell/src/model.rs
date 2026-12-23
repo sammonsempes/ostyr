@@ -1,8 +1,9 @@
-use crate::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn};
+use crate::types::{AttachFn, ClaimFn, CleanupFn, ClockFn, DialFn, EnabledFn, SpawnFn, TypedInput};
 use agent_channel::error::ChannelError;
-use agent_channel::model::{ResizeHook, ShellClientEnd};
+use agent_channel::model::{ResizeHook, ShellClientEnd, MAX_SHELL_BYTES_PER_SESSION};
 use agent_channel::types::ShellReader;
 use agent_command::shell_frame::{Channel as Frames, Role};
+use bytes::BytesMut;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -50,6 +51,26 @@ pub const OUTBOUND_FRAMES: usize = 8;
 pub const INBOUND_FRAMES: usize = 1;
 
 
+/// Most output bytes in one data frame, and the pending bytes from which the PTY is no longer read.
+pub const PACE_FRAME_BYTES: usize = 16_384;
+
+
+/// Least time between two data frames: 20 a second, so even all the frames of the longest stall a session survives (`TICK_DEAD_SECONDS`) pass the gateway's meter at once.
+pub const PACE_INTERVAL_MILLIS: u64 = 50;
+
+
+/// Bytes kept back from the gateway's session limit: keepalives and ticks of the longest session after its last data frame, the last pending output, the notice and the end.
+pub const OUTPUT_TOTAL_RESERVE_BYTES: u64 = 262_144;
+
+
+/// Bytes on the wire above which the next data frame of a running session is not sent: the session ends as `OutputTotal`.
+pub const OUTPUT_TOTAL_BYTES: u64 = MAX_SHELL_BYTES_PER_SESSION - OUTPUT_TOTAL_RESERVE_BYTES;
+
+
+/// The last output of a session that reached its total; it starts with CAN, so a terminal cut inside an escape sequence still prints it.
+pub const OUTPUT_TOTAL_NOTICE: &[u8] = b"\x18\r\n[session ended: output limit reached]\r\n";
+
+
 /// The agent seals a tick when it has sent nothing for this long.
 pub const TICK_SECONDS: u64 = 15;
 
@@ -80,6 +101,9 @@ pub const END_PLATFORM: u8 = 4;
 
 
 pub const END_SHELL_GONE: u8 = 5;
+
+
+pub const END_OUTPUT_TOTAL: u8 = 6;
 
 
 /// The role the agent opens its frame channel with, fixed in the binary.
@@ -138,6 +162,7 @@ pub enum EndReason {
     Dead,
     UnauthenticatedEnd,
     PlatformEnded,
+    OutputTotal,
     Exhausted,
 }
 
@@ -282,7 +307,7 @@ pub struct Limit {
 }
 
 
-/// The sealed link of one session: both frame directions, the queues to and from the attach, the attach task and the next tick.
+/// The sealed link of one session: both frame directions, the queues to and from the attach, the attach task, the next tick, the output read but not sent with the earliest instant of its next frame, and the wire bytes of every frame sealed so far.
 pub struct Wire {
     pub frames: Frames,
     pub outbound: mpsc::Sender<Vec<u8>>,
@@ -290,17 +315,36 @@ pub struct Wire {
     pub attach: AbortOnDropHandle<Result<ShellClientEnd, ChannelError>>,
     pub tick_at: Instant,
     pub limit: Limit,
+    pub pending: BytesMut,
+    pub send_at: Instant,
+    pub sent: u64,
 }
 
 
-/// A session whose shell runs: the link, the PTY, the idle length and the two timers only valid platform frames move.
+/// A session whose shell runs: the link, the PTY, the platform input the shell has not taken yet, the idle length, the two timers only valid platform frames move and the most wire bytes its output may reach.
 pub struct Live {
     pub wire: Wire,
     pub pty: PtyHandle,
+    pub typed: Option<TypedInput>,
     pub idle: Duration,
     pub idle_at: Instant,
     pub dead_at: Instant,
+    pub total: u64,
 }
+
+
+/// The bounds of one session that no order names: its most steps, and the most wire bytes its output may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub max_steps: u64,
+    pub total: u64,
+}
+
+
+pub const PRODUCTION_BOUNDS: Bounds = Bounds {
+    max_steps: MAX_SESSION_STEPS,
+    total: OUTPUT_TOTAL_BYTES,
+};
 
 
 /// A session that has ended and still holds its link, so an end can be sealed and flushed.
