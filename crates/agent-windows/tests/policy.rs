@@ -493,8 +493,14 @@ fn a_refusal_at_start_is_audited_and_spooled_and_each_failure_is_only_logged() -
     };
     policy_start(directory.path(), None, &context, &sink_audit(), &mut quiet);
     assert!(none.is_empty());
-    let mut failing = |_kind: OwnLine, _fields: Map<String, Value>| Err(io::Error::other("spool down"));
+    let mut tried: Vec<(OwnLine, Value)> = Vec::new();
+    let mut failing = |kind: OwnLine, fields: Map<String, Value>| {
+        tried.push((kind, Value::Object(fields)));
+        Err(io::Error::other("spool down"))
+    };
     policy_start(directory.path(), Some("invalid"), &context, &down_audit(), &mut failing);
+    let unaudited = json!({"agent": {"policy": {"state": "policy_refused", "reason": "invalid"}}});
+    assert_eq!(tried, vec![(OwnLine::AgentPolicy, unaudited)]);
     Ok(())
 }
 

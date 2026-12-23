@@ -23,12 +23,13 @@ use agent_windows::update_install::{render_pending, HeldImage, PendingMarker, PR
 use agent_windows::update_stage::StageEnv;
 use serde_json::{json, Map, Value};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
 
 
 const PREVIOUS_IMAGE: &[u8] = b"the previous image";
@@ -59,6 +60,22 @@ const WATCH_TIME: &str = "2025-12-23T00:02:03Z";
 
 
 const OTHER_VERSION: &str = "999.9.9";
+
+
+const OWNER_ONLY: u32 = 0o700;
+
+
+const OPEN_TO_ALL: u32 = 0o777;
+
+
+/// The program image, the failed image, whether the marker stays, and the rolled back list.
+#[derive(Debug, PartialEq)]
+struct RollbackFiles {
+    program: Vec<u8>,
+    failed: Vec<u8>,
+    pending: bool,
+    rolled_back: String,
+}
 
 
 fn digest(bytes: &[u8]) -> String {
@@ -267,6 +284,58 @@ fn a_running_version_that_is_not_the_markers_is_rolled_back_at_once() -> TestRes
     assert_eq!(fs::read(made.state.join("program").join(isolation::PROGRAM_FILE_NAME))?, PREVIOUS_IMAGE);
     let spooled = fs::read_to_string(&made.spool)?;
     assert!(spooled.contains(REASON_VERSION_MISMATCH), "{spooled}");
+    Ok(())
+}
+
+
+struct RolledBack {
+    gate: Option<Gate>,
+    files: RollbackFiles,
+    spool: PathBuf,
+    _root: TempDir,
+}
+
+
+/// The gate of a watch that rolls back, and the files it leaves, with its state line sent to a spool in a directory of the given mode.
+fn rolled_back_into(mode: u32) -> Result<RolledBack, Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let mut stage = stage_with(root.path(), Some(&marker_for(OTHER_VERSION, isolation::OLD_IMAGE)))?;
+    plain_stage(&mut stage);
+    let directory = root.path().join("channel");
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(mode))?;
+    let spool = directory.join("spool");
+    let (held, marker) = watched_marker(&stage).ok_or("no watch")?;
+    let (_sender, receiver) = channel::<()>();
+    let gate = run_watch(&stage, &spool, held, marker, receiver);
+    let program = root.path().join("program");
+    let files = RollbackFiles {
+        program: fs::read(program.join(isolation::PROGRAM_FILE_NAME))?,
+        failed: fs::read(program.join(".ostyr-agent-windows.failed"))?,
+        pending: root.path().join("update").join("pending").exists(),
+        rolled_back: fs::read_to_string(root.path().join("update").join("rolled_back"))?,
+    };
+    Ok(RolledBack {
+        gate,
+        files,
+        spool,
+        _root: root,
+    })
+}
+
+
+#[test]
+fn a_spool_directory_the_judge_refuses_gets_no_line_and_the_rollback_is_the_same() -> TestResult {
+    let accepted = rolled_back_into(OWNER_ONLY)?;
+    assert_eq!(accepted.gate, Some(Gate::Restart));
+    assert_eq!(
+        update_line_of(&accepted.spool)?.pointer("/agent/update/state"),
+        Some(&json!("update_rolled_back"))
+    );
+    let refused = rolled_back_into(OPEN_TO_ALL)?;
+    assert!(!refused.spool.exists());
+    assert_eq!(refused.gate, accepted.gate);
+    assert_eq!(refused.files, accepted.files);
     Ok(())
 }
 

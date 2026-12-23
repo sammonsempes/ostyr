@@ -823,10 +823,24 @@ async fn a_finished_policy_change_is_one_line_with_the_time_of_the_sinks_clock()
 }
 
 
+const DATED_SPOOL: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/dated-after-the-outcome.spool");
+
+
+/// One second later for each line already in `DATED_SPOOL`.
+fn written_lines_clock() -> OffsetDateTime {
+    let second = SINK_SECOND + read_or_empty(Path::new(DATED_SPOOL)).lines().count() as i64;
+    OffsetDateTime::from_unix_timestamp(second).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
 #[tokio::test]
 async fn a_policy_line_is_dated_after_the_outcome_line_it_follows() -> TestResult {
     let mut made = site()?;
-    made.env.outcomes = sink_dated(&made.spool, OffsetDateTime::now_utc);
+    made.spool = PathBuf::from(DATED_SPOOL);
+    if made.spool.exists() {
+        fs::remove_file(&made.spool)?;
+    }
+    made.env.outcomes = sink_dated(&made.spool, written_lines_clock);
     finish_policy(&made.env, (change_order(SEQUENCE), FIRST_VERSION, Err(WORD_BUSY))).await;
     let times: Vec<OffsetDateTime> = read_or_empty(&made.spool)
         .lines()
