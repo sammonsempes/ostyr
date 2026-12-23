@@ -1,9 +1,8 @@
-use agent_channel::limits::system_now;
 use agent_channel::model::{ChannelSettings, Counters, Identity, ServerState, ShellInput, ShellSinkEvent, ShellState};
 use agent_channel::settings::shared_settings;
 use agent_channel::shell::shell_router;
 use agent_channel::shell_gate::{gate_add, new_gate};
-use agent_channel::types::{ShellInputStream, ShellSink, ShellSource, SinkFuture};
+use agent_channel::types::{NowFn, ShellInputStream, ShellSink, ShellSource, SinkFuture};
 use axum::{Extension, Router};
 use core_audit::log::{append, genesis_log};
 use futures_util::StreamExt;
@@ -33,9 +32,13 @@ pub const GATE_MAX_SECONDS: u64 = 3_600;
 pub const INPUT_DEPTH: usize = 64;
 
 
+/// Events the sink holds unread: a platform that stops reading then holds the sink, as a slow relay would.
+pub const EVENT_DEPTH: usize = 64;
+
+
 pub struct Platform {
     pub channel: Channel,
-    pub events: mpsc::UnboundedReceiver<ShellSinkEvent>,
+    pub events: mpsc::Receiver<ShellSinkEvent>,
     pub input: mpsc::Sender<ShellInput>,
     pub shell: Arc<ShellState>,
 }
@@ -49,10 +52,10 @@ pub fn agent_identity() -> Identity {
 }
 
 
-pub fn recording_sink(events: mpsc::UnboundedSender<ShellSinkEvent>) -> ShellSink {
+pub fn recording_sink(events: mpsc::Sender<ShellSinkEvent>) -> ShellSink {
     Box::new(move |_identity: Identity, _session: String, event: ShellSinkEvent| {
-        let sent = events.send(event).map_err(|_gone| "events receiver gone".into());
-        let done: SinkFuture = Box::pin(ready(sent));
+        let taker = events.clone();
+        let done: SinkFuture = Box::pin(async move { taker.send(event).await.map_err(|_gone| "events receiver gone".into()) });
         done
     })
 }
@@ -96,8 +99,9 @@ pub async fn serve_plain(listener: TcpListener, router: Router) {
 }
 
 
-pub async fn start_platform() -> Result<Platform, Box<dyn Error>> {
-    let (events_sender, events) = mpsc::unbounded_channel();
+/// `now` is the clock of the server's meter: a frozen one puts every frame in one window.
+pub async fn start_platform(now: Box<NowFn>) -> Result<Platform, Box<dyn Error>> {
+    let (events_sender, events) = mpsc::channel(EVENT_DEPTH);
     let (input, feed) = mpsc::channel(INPUT_DEPTH);
     let shell = Arc::new(ShellState {
         gate: new_gate(Box::new(|| LOOPBACK_NOW)),
@@ -113,7 +117,7 @@ pub async fn start_platform() -> Result<Platform, Box<dyn Error>> {
         commands: Box::new(|_identity| Box::pin(futures_util::stream::empty())),
         presence: Mutex::new(HashMap::new()),
         audit: Box::new(move |entry| append(&log, entry)),
-        now: Box::new(system_now),
+        now,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

@@ -12,6 +12,10 @@ use std::sync::Arc;
 use tonic::transport::Channel;
 
 
+/// Platform input kept in the codec's own buffer, which is wiped on drop: it may hold a password.
+pub type TypedInput = Box<dyn AsRef<[u8]> + Send>;
+
+
 /// The agent clock in Unix seconds.
 pub type ClockFn = dyn Fn() -> u64 + Send + Sync;
 

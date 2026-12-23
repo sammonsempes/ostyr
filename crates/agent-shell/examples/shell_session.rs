@@ -5,13 +5,14 @@ mod rig;
 
 
 use agent_channel::error::ChannelError;
+use agent_channel::limits::system_now;
 use agent_channel::model::{ClaimedShell, ShellInput, ShellSinkEvent};
 use agent_channel::proto::ShellCloseReason;
 use agent_channel::shell_client::detached_resize;
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open, open_channel, seal, Channel as Frames, Message, Outgoing, Role};
-use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell};
+use agent_shell::model::{PtyHandle, ShellEnv, ShellOutcome, VerifiedOpenShell, PRODUCTION_BOUNDS};
 use agent_shell::session::{attach_fn, run_shell_session};
 use rig::{approve, start_platform, Platform, LOOPBACK_NOW};
 use std::error::Error;
@@ -192,6 +193,7 @@ async fn run(channel: Channel, handle: PtyHandle, limits: (u32, u32)) -> Result<
         },
         attach: &*attach_fn(),
         cleanup: &|| Box::pin(std::future::ready(Ok(0))),
+        bounds: PRODUCTION_BOUNDS,
     };
     Ok(run_shell_session(order_with(limits)?, &env).await?)
 }
@@ -212,7 +214,7 @@ fn owner_of(_path: &std::path::Path) -> Result<u32, Box<dyn Error>> {
 
 
 async fn echo_and_exit(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let mut platform = start_platform().await?;
+    let mut platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let (handle, mut fake) = fake_pty();
     let session = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT));
@@ -236,7 +238,7 @@ async fn echo_and_exit(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 
 
 async fn platform_close(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let (handle, _fake) = fake_pty();
     let session = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT));
@@ -249,7 +251,7 @@ async fn platform_close(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 
 
 async fn refused_attach(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     let (handle, _fake) = fake_pty();
     let outcome = run(platform.channel.clone(), handle, (LONG_LIMIT, LONG_LIMIT)).await?;
     writeln!(out, "refused attach: {:?}, cleanup clean: {}", outcome.reason, outcome.cleanup_clean)?;
@@ -258,7 +260,7 @@ async fn refused_attach(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 
 
 async fn max_seconds(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let (handle, _fake) = fake_pty();
     let session = run(platform.channel.clone(), handle, (SHORT_LIMIT, LONG_LIMIT));
@@ -275,7 +277,7 @@ async fn max_seconds(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
 
 #[cfg(target_os = "linux")]
 async fn real_resize(out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let mut platform = start_platform().await?;
+    let mut platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let home = tempfile::tempdir()?;
     let environment = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "xterm".to_owned())];

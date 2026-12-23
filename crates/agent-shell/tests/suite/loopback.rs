@@ -4,6 +4,7 @@ use crate::support::{
     IDLE_SECONDS, SESSION, SMALL_COLS, SMALL_ROWS,
 };
 use crate::types::TestResult;
+use agent_channel::limits::system_now;
 use agent_channel::model::{AgentCloseReason, ShellEnd, ShellInput, ShellSinkEvent};
 use agent_channel::proto::ShellCloseReason;
 use agent_command::shell_frame::{open, Channel as Frames, Message, Outgoing};
@@ -33,6 +34,12 @@ const TALL: u16 = 43;
 
 
 const EXITED: u8 = 1;
+
+
+const SMALL_READS: usize = 2_000;
+
+
+const FRAMES_ALLOWED: usize = 200;
 
 
 fn dial_to(platform: &Platform) -> Box<DialFn> {
@@ -91,7 +98,7 @@ async fn outcome_of(fakes: &Fakes, limits: (u32, u32)) -> Result<ShellOutcome, B
 
 #[tokio::test]
 async fn sealed_frames_cross_the_real_attach_both_ways_whole_and_in_order() -> TestResult {
-    let mut platform = start_platform().await?;
+    let mut platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let mut pty = fake_pty();
     let fakes = real_fakes(&platform, pty.handle)?;
@@ -130,7 +137,7 @@ async fn sealed_frames_cross_the_real_attach_both_ways_whole_and_in_order() -> T
 
 #[tokio::test]
 async fn a_plaintext_close_from_the_platform_is_an_unauthenticated_end() -> TestResult {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let pty = fake_pty();
     let fakes = real_fakes(&platform, pty.handle)?;
@@ -152,7 +159,7 @@ async fn a_plaintext_close_from_the_platform_is_an_unauthenticated_end() -> Test
 
 #[tokio::test]
 async fn a_plaintext_resize_from_the_platform_ends_the_session() -> TestResult {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let pty = fake_pty();
     let fakes = real_fakes(&platform, pty.handle)?;
@@ -180,7 +187,7 @@ async fn a_plaintext_resize_from_the_platform_ends_the_session() -> TestResult {
 
 #[tokio::test]
 async fn an_attach_the_platform_refuses_ends_as_failed_before_any_spawn() -> TestResult {
-    let platform = start_platform().await?;
+    let platform = start_platform(Box::new(system_now)).await?;
     let pty = fake_pty();
     let fakes = real_fakes(&platform, pty.handle)?;
     let outcome = outcome_of(&fakes, (LONG_LIMIT, IDLE_SECONDS)).await?;
@@ -194,7 +201,7 @@ async fn an_attach_the_platform_refuses_ends_as_failed_before_any_spawn() -> Tes
 
 #[tokio::test]
 async fn max_seconds_ends_a_real_attach_with_a_sealed_end() -> TestResult {
-    let mut platform = start_platform().await?;
+    let mut platform = start_platform(Box::new(system_now)).await?;
     approve(&platform, SESSION)?;
     let pty = fake_pty();
     let fakes = real_fakes(&platform, pty.handle)?;
@@ -213,5 +220,53 @@ async fn max_seconds_ends_a_real_attach_with_a_sealed_end() -> TestResult {
     driven?;
     assert_eq!(outcome?.reason, EndReason::MaxSeconds);
     drop(pty.feed);
+    Ok(())
+}
+
+
+/// The meter's clock is frozen, so every frame of the session falls in its one window, however slow the host is.
+#[tokio::test]
+async fn a_flood_through_the_real_meter_ends_by_its_own_exit() -> TestResult {
+    let frozen = system_now();
+    let mut platform = start_platform(Box::new(move || frozen)).await?;
+    approve(&platform, SESSION)?;
+    let pty = fake_pty();
+    let fakes = real_fakes(&platform, pty.handle)?;
+    let session = outcome_of(&fakes, (LONG_LIMIT, IDLE_SECONDS));
+    let feed = pty.feed;
+    let mut expected = shell_banner(&default_order()?, "agent-1");
+    (0..SMALL_READS).for_each(|i| expected.extend_from_slice(format!("{i} ").as_bytes()));
+    let feeder = tokio::spawn(async move {
+        for i in 0..SMALL_READS {
+            feed.send(Ok(format!("{i} ").into_bytes())).await?;
+        }
+        Ok::<_, tokio::sync::mpsc::error::SendError<std::io::Result<Vec<u8>>>>(())
+    });
+    let driver = async {
+        let mut frames = platform_frames()?;
+        send_sealed(&platform, &mut frames, &Outgoing::Tick).await?;
+        let mut shown = Vec::new();
+        let mut ended = false;
+        for _frame in 0..FRAMES_ALLOWED {
+            if !ended {
+                match next_message(&mut platform, &mut frames).await? {
+                    Message::Data(bytes) => shown.extend_from_slice(&bytes),
+                    Message::End { reason, .. } => ended = reason == EXITED,
+                    Message::Tick | Message::Resize { .. } => Err("unexpected frame")?,
+                }
+            }
+        }
+        assert!(ended);
+        assert!(shown == expected);
+        assert_eq!(
+            next_event(&mut platform).await?,
+            ShellSinkEvent::Ended(ShellEnd::AgentClosed(AgentCloseReason::Exited))
+        );
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (outcome, driven) = tokio::join!(session, driver);
+    driven?;
+    assert_eq!(outcome?.reason, EndReason::ShellExited);
+    feeder.await??;
     Ok(())
 }
