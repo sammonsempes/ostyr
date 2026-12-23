@@ -50,6 +50,9 @@ const LONG_TIMEOUT_MS: u64 = MAX_TIMEOUT_MS;
 const STALL_TIMEOUT_MS: u64 = 100;
 
 
+const STALL_DEADLINES_MS: [u64; 3] = [STALL_TIMEOUT_MS, 1_000, 10_000];
+
+
 const ONE_HOUR: Duration = Duration::from_secs(3600);
 
 
@@ -216,14 +219,26 @@ fn a_failed_second_batch_reports_one_sent() -> TestResult {
 }
 
 
-#[test]
-fn a_stalled_server_hits_the_deadline() -> TestResult {
-    let rig = rig(STALL_TIMEOUT_MS, 1)?;
+/// One send against a silent server; `None` when the deadline passed before the whole request reached it.
+fn stalled_attempt(timeout_ms: u64) -> Result<Option<RunReport>, Box<dyn std::error::Error>> {
+    let rig = rig(timeout_ms, 1)?;
     let (release, held) = channel();
     let server = stall(rig.listener.try_clone()?, held);
     let report = go(&rig, &request(1), "acme", STAMP, Duration::ZERO)?;
-    release.send(())?;
-    joined(server)?;
+    let released = release.send(());
+    drop(std::net::TcpStream::connect(rig.listener.local_addr()?)?);
+    let received = joined(server)?;
+    released?;
+    Ok(received.then_some(report))
+}
+
+
+#[test]
+fn a_stalled_server_hits_the_deadline() -> TestResult {
+    let report = STALL_DEADLINES_MS
+        .iter()
+        .find_map(|&deadline| stalled_attempt(deadline).transpose())
+        .ok_or("no request ever reached the server")??;
     assert_eq!((report.batches_sent, report.failed_batch), (0, Some(0)));
     Ok(())
 }
