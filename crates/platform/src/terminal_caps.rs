@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::OwnedSemaphorePermit;
 
 
 /// Live bridges of one subject (a user of a tenant).
@@ -62,10 +63,17 @@ pub const STATE_JOINED: u8 = 1;
 pub const STATE_CLOSING: u8 = 2;
 
 
+/// One agent item with the byte room it holds: the room comes back when the consumer drops this, so after the record and the forward.
+pub struct QueuedItem {
+    pub item: AgentItem,
+    pub room: Option<OwnedSemaphorePermit>,
+}
+
+
 /// One live bridge: its key, the agent items a joining browser takes once, and the one atomic state both sides move with a compare and swap.
 pub struct LiveEntry {
     pub key: LiveKey,
-    pub items: Option<Receiver<AgentItem>>,
+    pub items: Option<Receiver<QueuedItem>>,
     pub state: Arc<AtomicU8>,
 }
 
@@ -175,7 +183,7 @@ pub fn refusal_of(live: &[LiveEntry], key: &LiveKey, limits: &CapLimits) -> Opti
 
 
 /// Checks every cap and the session lock and takes the slot in one critical section.
-pub fn reserve(table: &Arc<CapTable>, key: LiveKey, items: Receiver<AgentItem>) -> Result<Reservation, CapRefusal> {
+pub fn reserve(table: &Arc<CapTable>, key: LiveKey, items: Receiver<QueuedItem>) -> Result<Reservation, CapRefusal> {
     let mut live = held(table);
     match refusal_of(&live, &key, &table.limits) {
         Some(refusal) => Err(refusal),
@@ -204,7 +212,7 @@ impl Drop for Reservation {
 
 
 /// A browser takes the bridge once, under the table lock: the receiver of its agent items, or the word of the refusal.
-pub fn join(table: &CapTable, tenant: &str, session: &str) -> Result<Receiver<AgentItem>, JoinRefusal> {
+pub fn join(table: &CapTable, tenant: &str, session: &str) -> Result<Receiver<QueuedItem>, JoinRefusal> {
     let mut live = held(table);
     let entry = live
         .iter_mut()

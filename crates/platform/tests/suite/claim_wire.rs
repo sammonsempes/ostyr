@@ -29,10 +29,12 @@ pub struct Subscription {
 #[derive(Default)]
 pub struct Wire {
     pub connections: usize,
+    pub closed: usize,
     pub subscriptions: Vec<Subscription>,
     pub published: Vec<(String, Vec<u8>)>,
     pub sockets: Vec<TcpStream>,
     pub echo: bool,
+    pub refusing: bool,
 }
 
 
@@ -132,6 +134,9 @@ fn serve(stream: TcpStream, hub: &Hub) -> io::Result<()> {
         state.sockets.push(stream.try_clone()?);
     }
     hub.changed.notify_all();
+    if lock(hub).refusing {
+        stream.shutdown(Shutdown::Both)?;
+    }
     write_line(&socket, INFO_LINE.as_bytes())?;
     let mut reader = BufReader::new(stream);
     (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, &socket, hub))
@@ -154,6 +159,8 @@ pub fn start_wire() -> io::Result<Server> {
                     if let Err(error) = serve(stream, &connection_hub) {
                         tracing::debug!(%error, "the claim wire connection ended");
                     }
+                    lock(&connection_hub).closed += 1;
+                    connection_hub.changed.notify_all();
                 });
             }
             Err(error) => tracing::debug!(%error, "the claim wire accept failed"),
@@ -222,6 +229,13 @@ pub fn inject_burst(server: &Server, subject: &str, reply: &str, payload: &[u8],
         write_line(socket, &one.repeat(count))
     })?;
     Ok(targets.len())
+}
+
+
+/// Ends every connection and every later one before its first line: the client stays disconnected and the port stays held.
+pub fn refuse_connections(server: &Server) {
+    lock(&server.hub).refusing = true;
+    drop_connections(server);
 }
 
 

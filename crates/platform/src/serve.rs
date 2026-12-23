@@ -74,6 +74,17 @@ const STARTUP_REQUEST: &str = "startup";
 const USAGE: &str = "usage: ostyr-platform <module.yaml>";
 
 
+/// More `log` targets never forwarded: tungstenite and tokio-tungstenite print the frames of a terminal at debug.
+pub const FRAME_LOG_TARGETS: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
+
+
+/// The one bridge from `log` to `tracing`, installed once per process.
+pub fn start_log_bridge() -> Result<(), log::SetLoggerError> {
+    let quiet = tracing_log::LogTracer::builder().ignore_all(FRAME_LOG_TARGETS);
+    quiet.ignore_crate(LOG_IGNORED_CRATE).init()
+}
+
+
 pub async fn stop_on(listener: SharedListener, wait: InterruptWait) {
     match wait.await {
         Ok(()) => stop_listener(&listener, Some(Duration::from_secs(SHUTDOWN_GRACE_SECONDS))),
@@ -171,7 +182,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
         .transpose()?;
     let (dispatch, log) = reloadable_dispatch(BoxMakeWriter::new(stdout), DEFAULT_LOG_LEVEL);
     tracing::dispatcher::set_global_default(dispatch)?;
-    tracing_log::LogTracer::builder().ignore_crate(LOG_IGNORED_CRATE).init()?;
+    start_log_bridge()?;
     let (opened, pg_file) = open_pg_engine_from(Path::new(module_file), &loaded, listener.clone(), ACTOR)?;
     let engine = Arc::new(opened);
     let _watch = watch_files(Arc::clone(&engine), &[PathBuf::from(module_file), pg_file], RELOAD_DEBOUNCE)?;

@@ -43,3 +43,18 @@ pub type Statements = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str,
 /// The session id and the reason token of each row close a store double received.
 #[cfg(unix)]
 pub type ClosedRows = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+
+/// The closing time of each try of a row close.
+#[cfg(unix)]
+pub type RowTries = std::sync::Arc<std::sync::Mutex<Vec<i64>>>;
+
+
+/// The run of one terminal socket under test.
+#[cfg(unix)]
+pub type Driven = std::pin::Pin<Box<dyn std::future::Future<Output = platform::terminal_socket::PumpEnd> + Send>>;
+
+
+/// What the test route runs on the socket: production's `pump`, or one step of it.
+#[cfg(unix)]
+pub type Driver = fn(axum::extract::ws::WebSocket, platform::terminal_socket::PumpEnds) -> Driven;

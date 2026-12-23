@@ -68,5 +68,9 @@ mod terminal_bridge;
 #[cfg(unix)]
 mod terminal_caps;
 #[cfg(unix)]
+mod terminal_socket;
+#[cfg(unix)]
+mod terminal_wire;
+#[cfg(unix)]
 mod traces;
 mod types;
