@@ -144,7 +144,7 @@ A signed `update` order names a build. Before it fetches that build, the agent c
 
 ### Make the keys (on the owner's own machine)
 
-`command_tool` is an example program of this repository: `cargo build --locked -p agent-command --example command_tool` makes `target/debug/examples/command_tool`; put its directory on `PATH`. In a new directory of your own:
+`command_tool` is an example program of this repository: `cargo build --locked -p agent-command --example command_tool` makes `target/debug/examples/command_tool`; put its directory on `PATH`. In a new, empty directory of your own (the recipe run again in the same one overwrites `release.seed`, and a lost seed means a new key on every host):
 
     umask 077
     id=owner-2026
@@ -194,7 +194,7 @@ On the owner's machine, for each build (`<sha256>` and `<size>` in bytes are tho
 
 ### Change or revoke a key
 
-`install.sh` never replaces a different file: it stops before any change and prints the SHA-256 and the key ids of the one in place. Make the new file on the owner's machine (for a revocation, set `revoked: true` on that key and keep the entry), prove it as above, then on each endpoint review the old file, run `sudo rm /etc/ostyr/release-keys.yaml` and the `install.sh` command with the new file. Between the two, updates are refused. Each host has its own copy: a key stays trusted on every host where this was not done.
+`install.sh` never replaces a different file: it stops before any change and prints the SHA-256 and the key ids of the one in place. Make the new file on the owner's machine, in a new, empty directory: the recipe run again where the old keys were made overwrites `release.seed`, and a lost seed means a new key on every host. For a new key, run the recipe there with another `id`; for a revocation, copy the old `release-keys.yaml` there, set `revoked: true` on that key and keep the entry. Prove the new file as above (`release-sign` takes the path of the seed of a key that stays valid), then on each endpoint review the old file, run `sudo rm /etc/ostyr/release-keys.yaml` and the `install.sh` command with the new file. Between the two, updates are refused. Each host has its own copy: a key stays trusted on every host where this was not done.
 
 ## Three command keys (LA4C0)
 

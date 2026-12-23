@@ -2360,6 +2360,9 @@ recipe_padded() { recipe_text; head -c $((16384 - $(recipe_text | wc -c))) /dev/
 recipe_flat() { recipe_text | sed 's/^  //'; }
 recipe_deep() { recipe_text | sed 's/^  /        /'; }
 recipe_dash_alone() { recipe_text | sed 's/^  - id/  -\n    id/'; }
+recipe_dash_wide() { recipe_text | sed 's/^    /      /; s/^  - id/  -   id/'; }
+recipe_two_spaces() { recipe_text | sed 's/: /:  /'; }
+recipe_trailing_space() { recipe_text | sed 's/$/ /'; }
 recipe_long_id() { recipe_text; printf '  - id: %s\n    public_key: %s\n    not_before: 1\n    not_after: 2\n' "$(printf 'a%.0s' $(seq 64))" "$(release_key 1)"; }
 
 both_accept() {
@@ -2367,6 +2370,17 @@ both_accept() {
     release_file < <("$@")
     prepare_running 'no\n'
     release_run "$(sha_of "$RELEASE_FILE")" && cmp -s "$RELEASE_FILE" "$ROOT/etc/ostyr/release-keys.yaml" && agent_accepts "$ROOT/etc/ostyr/release-keys.yaml"
+}
+
+with_spaced_colon_id() {
+    release_text 1
+    printf '    id : zz\n'
+}
+
+release_sixteen_ids_are_not_counted() {
+    release_file < <(release_text 16)
+    prepare_running 'no\n'
+    release_run "$(sha_of "$RELEASE_FILE")" && release_installed "$(seq -s ' ' -f 'key-%g' 16)"
 }
 
 release_without_id() {
@@ -2434,6 +2448,13 @@ run_release_mutants() {
     mutant_is_caught release_keys_thousand 'release: 17 keys are refused' '/^readonly RELEASE_MAX_KEYS=/s/$/000/'
     mutant_is_caught release_keys_above 'release: 17 keys are refused' '/^readonly RELEASE_MAX_KEYS=/s/16/17/'
     mutant_is_caught release_keys_below 'release: recipe and others passes' '/^readonly RELEASE_MAX_KEYS=/s/16/15/'
+    mutant_is_caught release_loose_colon 'release: an extra id line with a space before its colon is refused' 's/\$field \*:/$field:/'
+    mutant_is_caught release_key_longer 'release: a key of 35 bytes is refused' '/^readonly RELEASE_KEY_VALUE=/s/\{42\}/{42,}/'
+    mutant_is_caught release_del 'release: a DEL is refused' "s/tr -d ' -~\\\\n'/tr -d ' -\\\\177\\\\n'/"
+    mutant_is_caught release_one_dash_space 'release: recipe dash wide passes' 's/\(- \+\)\?\$field/(- )?$field/g'
+    mutant_is_caught release_one_colon_space 'release: recipe two spaces passes' 's/\$field: \+\$value/$field: $value/'
+    mutant_is_caught release_no_trailing_space 'release: recipe trailing space passes' 's/\$value \*\\\$"/$value\\$"/'
+    mutant_is_caught release_count_at_sixteen 'release: exactly 16 ids are printed with no count of others' 's/-gt "\$RELEASE_MAX_KEYS" \]/-ge "$RELEASE_MAX_KEYS" ]/'
     mutant_is_caught release_after_stop 'release: another digest is refused' '/then prepare_release_keys; fi$/d; s/^        stop_if_allowed$/&\n        if [ "$RELEASE_ENABLED" -eq 1 ]; then prepare_release_keys; fi/'
     mutant_is_caught release_compared_after_stop "$other" '/^    refuse_other_release_keys$/d; s/^        stop_if_allowed$/&\n        if [ "$RELEASE_ENABLED" -eq 1 ]; then refuse_other_release_keys; fi/'
     mutant_is_caught release_compared_late "$other" '/^    refuse_other_release_keys$/d; s/^(.*then )(place_release_keys; fi)$/\1refuse_other_release_keys; \2/'
@@ -3078,7 +3099,7 @@ expect "release: without the option the file is neither made, opened nor named" 
 expect "release: the option follows --restart-running" release_passes_with 'restarted with the new binary' --restart-running
 expect "release: the option comes before --with-remote-desktop" release_before_remote_desktop
 expect "release: the README recipe gives a file the agent's parser accepts once placed" recipe_reaches_the_agent
-for text in recipe_padded recipe_and_others recipe_flat recipe_deep recipe_dash_alone recipe_long_id; do expect "release: ${text//_/ } passes the installer and the agent's parser" both_accept "$text"; done
+for text in recipe_padded recipe_and_others recipe_flat recipe_deep recipe_dash_alone recipe_long_id recipe_dash_wide recipe_two_spaces recipe_trailing_space; do expect "release: ${text//_/ } passes the installer and the agent's parser" both_accept "$text"; done
 release_file < <(release_text 1)
 release_digest="$(sha_of "$RELEASE_FILE")"
 good_digest="$(digest_of "$GOOD")"
@@ -3116,6 +3137,7 @@ expect "release: at most 16385 bytes are copied" release_copy_is_capped
 expect "release: the path is not read again after the copy" release_path_unread_after_the_copy
 expect "release: a NUL is refused" release_line_refused "$RELEASE_PLAIN" '\0'
 expect "release: a tab is refused" release_line_refused "$RELEASE_PLAIN" '\t'
+expect "release: a DEL is refused" release_line_refused "$RELEASE_PLAIN" '\0177'
 expect "release: a CR is refused" release_line_refused "$RELEASE_PLAIN" '\r'
 expect "release: an ESC is refused" release_line_refused "$RELEASE_PLAIN" '\033'
 expect "release: a non-ASCII byte is refused" release_line_refused "$RELEASE_PLAIN" '\0303\0251'
@@ -3127,6 +3149,7 @@ expect "release: 17 keys with the dash in the first column are refused" release_
 expect "release: 17 keys with the dash in the seventh column are refused" release_text_refused "$RELEASE_COUNT" release_flat_text 17 '      '
 expect "release: a key of 31 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 31)"
 expect "release: a key of 33 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 33)"
+expect "release: a key of 35 bytes is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(base64_of_bytes 35)"
 expect "release: a key with a last character that is not canonical is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "$(not_canonical_key)"
 expect "release: a quoted key is refused" release_text_refused "$RELEASE_ONE_KEY" entry_with key-1 "\"$(release_key 1)\""
 expect "release: a missing public_key line is refused" release_text_refused "$RELEASE_ONE_KEY" without_line public_key
@@ -3134,6 +3157,8 @@ for text in '-key' '.key' '"key-1"' "'key-1'" 'key 1' 'key;1' '' "$(printf 'a%.0
 expect "release: a missing id line is refused" release_text_refused "$RELEASE_ONE_ID" release_without_id
 expect "release: a second id line is refused" release_text_refused "$RELEASE_ONE_ID" with_two_ids
 for text in id public_key; do expect "release: an extra quoted $text line is refused" release_text_refused "valid, unquoted $text for each key" with_quoted_line "$text"; done
+expect "release: an extra id line with a space before its colon is refused" release_text_refused "$RELEASE_ONE_ID" with_spaced_colon_id
+expect "release: exactly 16 ids are printed with no count of others" release_sixteen_ids_are_not_counted
 expect "release: a different installed file is refused with its digest, its ids and the fix, nothing changes" different_release_file_is_refused
 expect "release: rm, then the same command installs the new file" release_replaced_after_rm
 expect "release: hostile text of an installed file is never printed" hostile_release_file_is_never_printed
