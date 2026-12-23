@@ -27,6 +27,7 @@ readonly HUNT_UID=65521
 readonly ONCALL_UID=65520
 readonly SLA_UID=61179
 readonly VULN_UID=61178
+readonly INTEL_UID=61170
 readonly FEEDS_DIR="$COMPOSE_DIR/feeds"
 readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"
 readonly SYNTHETIC_UID=61181
@@ -96,7 +97,7 @@ readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
 readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)
-readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)
+readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
 readonly EVENTS_TENANT=default
@@ -254,6 +255,7 @@ expected_owner() {
     statuspage_pg_password | clickhouse_statuspage_password) printf '%s:%s' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;
     sla_pg_password | sla_clickhouse_password) printf '%s:%s' "$SLA_UID" "$SLA_UID" ;;
     vuln_pg_password | vuln_clickhouse_password) printf '%s:%s' "$VULN_UID" "$VULN_UID" ;;
+    clickhouse_intelload_password | clickhouse_intelread_password) printf '%s:%s' "$INTEL_UID" "$INTEL_UID" ;;
     waf/front.key) printf '%s:%s' "$WAF_UID" "$WAF_UID" ;;
     zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
@@ -265,6 +267,7 @@ expected_mode() {
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
     clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;
+    clickhouse_intelload_password | clickhouse_intelread_password) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -477,6 +480,9 @@ make_clickhouse_users() {
         <reader>
             <readonly>2</readonly>
         </reader>
+        <dictionary>
+            <readonly>1</readonly>
+        </dictionary>
     </profiles>
     <users>
         <schema>
@@ -605,13 +611,50 @@ make_clickhouse_users() {
                 </$CLICKHOUSE_DATABASE>
             </databases>
         </metricsread>
+        <intelload>
+            <password_sha256_hex>${hashes[intelload]}</password_sha256_hex>
+            <networks><ip>$CLICKHOUSE_SUBNET</ip></networks>
+            <profile>readwrite</profile>
+            <grants>
+                <query>GRANT CREATE DATABASE ON $CLICKHOUSE_DATABASE.*</query>
+                <query>GRANT SELECT, CREATE TABLE, ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.iocs</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE, DROP TABLE ON $CLICKHOUSE_DATABASE.iocs_v2_staging_*</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE ON $CLICKHOUSE_DATABASE.iocs_v2</query>
+                <query>GRANT CREATE DICTIONARY, DROP DICTIONARY ON $CLICKHOUSE_DATABASE.ioc_trie</query>
+            </grants>
+        </intelload>
+        <intelread>
+            <password_sha256_hex>${hashes[intelread]}</password_sha256_hex>
+            <networks><ip>$CLICKHOUSE_SUBNET</ip></networks>
+            <profile>reader</profile>
+            <grants>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.iocs_v2</query>
+                <query>GRANT dictGet ON $CLICKHOUSE_DATABASE.ioc_trie</query>
+            </grants>
+            <databases>
+                <$CLICKHOUSE_DATABASE>
+                    <events>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </events>
+                </$CLICKHOUSE_DATABASE>
+            </databases>
+        </intelread>
+        <ostyr_dict>
+            <no_password/>
+            <networks><ip>127.0.0.1</ip><ip>::1</ip></networks>
+            <profile>dictionary</profile>
+            <grants>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.iocs_v2</query>
+            </grants>
+        </ostyr_dict>
     </users>
 </clickhouse>
 CONF
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name"
         if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
-            printf 'error: %s is not the file init.sh renders from the nine password files, delete it and run init again\n' "$name" >&2
+            printf 'error: %s is not the file init.sh renders from the eleven password files, delete it and run init again\n' "$name" >&2
             exit 1
         fi
     else

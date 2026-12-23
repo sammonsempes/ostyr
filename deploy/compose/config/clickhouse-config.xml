@@ -5,6 +5,21 @@
     </logger>
     <listen_host>0.0.0.0</listen_host>
     <https_port>8443</https_port>
+    <protocols>
+        <dictionary_native>
+            <type>tcp</type>
+        </dictionary_native>
+        <dictionary_tls>
+            <type>tls</type>
+            <impl>dictionary_native</impl>
+            <host>127.0.0.1</host>
+            <port>9440</port>
+            <description>native protocol over TLS, loopback, for the dictionary</description>
+        </dictionary_tls>
+    </protocols>
+    <remote_url_allow_hosts>
+        <host>127.0.0.1:9440</host>
+    </remote_url_allow_hosts>
     <default_profile>readwrite</default_profile>
     <path>/var/lib/clickhouse/</path>
     <tmp_path>/var/lib/clickhouse/tmp/</tmp_path>
@@ -31,6 +46,15 @@
             <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
             <preferServerCiphers>true</preferServerCiphers>
         </server>
+        <client>
+            <caConfig>/run/secrets/pg_ca</caConfig>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <verificationMode>strict</verificationMode>
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <invalidCertificateHandler>
+                <name>RejectCertificateHandler</name>
+            </invalidCertificateHandler>
+        </client>
     </openSSL>
     <http_handlers>
         <rule>

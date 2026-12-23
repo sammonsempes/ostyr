@@ -2687,7 +2687,7 @@ init_refuses_planted_secrets() {
     chmod 0700 "$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
     bash "$work/init.sh" planted.example >"$work/first.log" 2>&1 || outcome=1
-    for user in schema ingest reader metrics events; do
+    for user in schema ingest reader metrics events intelload intelread; do
         names+=("clickhouse_${user}_password")
     done
     for name in "${names[@]}"; do
@@ -2739,10 +2739,10 @@ clickhouse_is_hardened() {
     clickhouse_has '^    read_only: true$' && clickhouse_has '^    cap_drop: \[ALL\]$' && clickhouse_has 'no-new-privileges:true' \
         && clickhouse_has '^    user: 101:101$' \
         && clickhouse_has '^    image: clickhouse/clickhouse-server:26.8.46@sha256:[0-9a-f]\{64\}$' \
-        && clickhouse_has '^    secrets: \[clickhouse_server_key, clickhouse_server_cert, clickhouse_users\]$' \
+        && clickhouse_has '^    secrets: \[clickhouse_server_key, clickhouse_server_cert, clickhouse_users, pg_ca\]$' \
         && clickhouse_has '^    command: \["clickhouse-server", "--config-file=/etc/clickhouse-server/ostyr-config.xml"\]$' \
         && ! clickhouse_has '^    ports:' && ! clickhouse_has 'cap_add' && ! clickhouse_has 'store_key' && ! clickhouse_has 'pg_service_password' \
-        && ! clickhouse_has 'pg_ca' && ! clickhouse_has 'network_mode' && ! clickhouse_has 'schema_password'
+        && ! clickhouse_has 'intel' && ! clickhouse_has 'network_mode' && ! clickhouse_has 'schema_password'
 }
 
 chschema_is_hardened() {
@@ -2763,13 +2763,151 @@ clickhouse_config_has() {
     grep -qxF -- "$1" "$CH_CONFIG_FILE"
 }
 
+clickhouse_config_section() {
+    sed -n "/^    <$1>\$/,/^    <\/$1>\$/p" "$CH_CONFIG_FILE"
+}
+
 clickhouse_serves_https_only() {
     clickhouse_config_has '    <https_port>8443</https_port>' && ! grep -q -e 'http_port' -e 'tcp_port' -e 'mysql_port' -e 'postgresql_port' -e 'interserver' \
         -e 'grpc' -e 'prometheus' "$CH_CONFIG_FILE" \
+        && [[ "$(grep -o '<[a-z_]*port[a-z_]*>' "$CH_CONFIG_FILE" | tr -d '\n')" == '<https_port><port>' && "$(grep -c 'listen_host' "$CH_CONFIG_FILE")" -eq 1 ]] \
         && clickhouse_config_has '            <verificationMode>none</verificationMode>' && clickhouse_config_has '            <loadDefaultCAFile>false</loadDefaultCAFile>' \
         && clickhouse_config_has '            <certificateFile>/run/secrets/clickhouse_server_cert</certificateFile>' \
         && clickhouse_config_has '            <privateKeyFile>/run/secrets/clickhouse_server_key</privateKeyFile>' \
         && clickhouse_config_has '            <path>/run/secrets/clickhouse_users</path>'
+}
+
+clickhouse_dictionary_listener_is_loopback() {
+    [[ "$(grep -c 'protocols>' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section protocols)" == '    <protocols>
+        <dictionary_native>
+            <type>tcp</type>
+        </dictionary_native>
+        <dictionary_tls>
+            <type>tls</type>
+            <impl>dictionary_native</impl>
+            <host>127.0.0.1</host>
+            <port>9440</port>
+            <description>native protocol over TLS, loopback, for the dictionary</description>
+        </dictionary_tls>
+    </protocols>' ]]
+}
+
+clickhouse_client_verifies_the_chain() {
+    [[ "$(grep -c 'openSSL>' "$CH_CONFIG_FILE")" -eq 2 && "$(grep -c 'client>' "$CH_CONFIG_FILE")" -eq 2 \
+        && "$(clickhouse_config_section openSSL | sed -n '/^        <client>$/,/^        <\/client>$/p')" == '        <client>
+            <caConfig>/run/secrets/pg_ca</caConfig>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <verificationMode>strict</verificationMode>
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <invalidCertificateHandler>
+                <name>RejectCertificateHandler</name>
+            </invalidCertificateHandler>
+        </client>' ]]
+}
+
+clickhouse_reaches_only_itself() {
+    [[ "$(grep -c 'remote_url_allow_hosts>' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section remote_url_allow_hosts)" == '    <remote_url_allow_hosts>
+        <host>127.0.0.1:9440</host>
+    </remote_url_allow_hosts>' ]]
+}
+
+render_clickhouse_users() {
+    local work user
+    rendered_users="" rendered_passwords="" rendered_hashes="" rendered_rerun=""
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/clickhouse-users.XXXXXX")"
+    mkdir "$work/secrets"
+    chmod 0700 "$work/secrets"
+    cp "$CH_INIT_FILE" "$work/init.sh"
+    if bash "$work/init.sh" users.example >"$work/init.log" 2>&1; then
+        rendered_users="$(sed 's|<password_sha256_hex>[0-9a-f]\{64\}</password_sha256_hex>|<password_sha256_hex>HASH</password_sha256_hex>|' "$work/secrets/clickhouse_users")"
+        rendered_passwords="$(cd "$work/secrets" && stat -c '%n %u:%g:%a:%s' clickhouse_intelload_password clickhouse_intelread_password)"
+        rendered_hashes="$(for user in intelload intelread; do
+            [[ "$(sed -n "/^        <$user>\$/,/^        <\/$user>\$/s|^ *<password_sha256_hex>\([0-9a-f]\{64\}\)</password_sha256_hex>\$|\1|p" "$work/secrets/clickhouse_users")" == "$(sha256sum "$work/secrets/clickhouse_${user}_password" | cut -d' ' -f1)" ]] && printf 'own '
+        done
+        sha256sum "$work"/secrets/clickhouse_*_password | cut -d' ' -f1 | sort -u | wc -l)"
+        rendered_rerun="$(clickhouse_users_rerun "$work")"
+    fi
+    rm -rf "$work"
+}
+
+secret_digests() {
+    find "$1" -type f -print0 | sort -z | xargs -0 sha256sum
+}
+
+clickhouse_users_rerun() {
+    local work="$1" before edited
+    before="$(secret_digests "$work/secrets")"
+    bash "$work/init.sh" users.example >"$work/same.log" 2>&1 || printf 'refused '
+    [[ "$(secret_digests "$work/secrets")" == "$before" ]] && printf 'unchanged '
+    sed -i '/^        <intelload>$/,/^        <\/intelload>$/d' "$work/secrets/clickhouse_users"
+    edited="$(sha256sum "$work/secrets/clickhouse_users")"
+    bash "$work/init.sh" users.example >"$work/old.log" 2>&1 || grep -o 'clickhouse_users is not the file init.sh renders from the eleven password files' "$work/old.log"
+    [[ "$(sha256sum "$work/secrets/clickhouse_users")" == "$edited" ]] && printf 'kept'
+    true
+}
+
+rendered_user_is() {
+    [[ "$(sed -n "/^        <$1>\$/,/^        <\/$1>\$/p" <<<"$rendered_users")" == "$2" ]]
+}
+
+rendered_users_are_the_twelve() {
+    [[ "$(sed -n 's/^        <\([a-z_]*\)>$/\1/p' <<<"$rendered_users" | tr '\n' ' ')" == 'readwrite reader dictionary schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread ostyr_dict ' \
+        && "$(sed -n '/<profiles>/,/<\/profiles>/p' <<<"$rendered_users" | tr -d ' \n')" == '<profiles><readwrite><readonly>0</readonly></readwrite><reader><readonly>2</readonly></reader><dictionary><readonly>1</readonly></dictionary></profiles>' ]]
+}
+
+rendered_intelload_is_exact() {
+    rendered_user_is intelload '        <intelload>
+            <password_sha256_hex>HASH</password_sha256_hex>
+            <networks><ip>172.29.63.0/24</ip></networks>
+            <profile>readwrite</profile>
+            <grants>
+                <query>GRANT CREATE DATABASE ON ostyr.*</query>
+                <query>GRANT SELECT, CREATE TABLE, ALTER ADD COLUMN ON ostyr.iocs</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE, DROP TABLE ON ostyr.iocs_v2_staging_*</query>
+                <query>GRANT SELECT, INSERT, CREATE TABLE ON ostyr.iocs_v2</query>
+                <query>GRANT CREATE DICTIONARY, DROP DICTIONARY ON ostyr.ioc_trie</query>
+            </grants>
+        </intelload>'
+}
+
+rendered_intelread_is_exact() {
+    rendered_user_is intelread "        <intelread>
+            <password_sha256_hex>HASH</password_sha256_hex>
+            <networks><ip>172.29.63.0/24</ip></networks>
+            <profile>reader</profile>
+            <grants>
+                <query>GRANT SELECT ON ostyr.events</query>
+                <query>GRANT SELECT ON ostyr.iocs_v2</query>
+                <query>GRANT dictGet ON ostyr.ioc_trie</query>
+            </grants>
+            <databases>
+                <ostyr>
+                    <events>
+                        <filter>tenant = 'default'</filter>
+                    </events>
+                </ostyr>
+            </databases>
+        </intelread>"
+}
+
+rendered_ostyr_dict_is_exact() {
+    [[ "$(grep -c 'no_password' <<<"$rendered_users")" -eq 1 ]] && rendered_user_is ostyr_dict '        <ostyr_dict>
+            <no_password/>
+            <networks><ip>127.0.0.1</ip><ip>::1</ip></networks>
+            <profile>dictionary</profile>
+            <grants>
+                <query>GRANT SELECT ON ostyr.iocs_v2</query>
+            </grants>
+        </ostyr_dict>'
+}
+
+rendered_intel_passwords_are_private() {
+    [[ "$rendered_passwords" == $'clickhouse_intelload_password 61170:61170:400:44\nclickhouse_intelread_password 61170:61170:400:44' && "$rendered_hashes" == 'own own 11' ]]
+}
+
+rendered_users_rerun_is_checked() {
+    [[ "$rendered_rerun" == $'unchanged clickhouse_users is not the file init.sh renders from the eleven password files\nkept' ]]
 }
 
 clickhouse_is_bounded() {
@@ -2781,18 +2919,19 @@ clickhouse_is_bounded() {
 clickhouse_users_are_least_privilege() {
     local users
     users="$(sed -n '/^<clickhouse>$/,/^<\/clickhouse>$/p' "$CH_INIT_FILE")"
-    ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e 'no_password' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
-        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 9 ]] \
-        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 9 ]] \
+    ! grep -q -e '<default>' -e 'access_management' -e 'GRANT ALL' -e '<password></password>' -e '<password>' -e '::/0' -e '0.0.0.0/0' <<<"$users" \
+        && grep -qF '<readonly>2</readonly>' <<<"$users" && [[ "$(grep -c '<password_sha256_hex>' <<<"$users")" -eq 11 ]] \
+        && [[ "$(grep -c 'no_password' <<<"$users")" -eq 1 && "$(grep -c '<networks>' <<<"$users")" -eq 12 ]] \
+        && [[ "$(grep -c '<networks><ip>$CLICKHOUSE_SUBNET</ip></networks>' <<<"$users")" -eq 11 ]] \
         && grep -qF 'readonly CLICKHOUSE_SUBNET=172.29.63.0/24' "$CH_INIT_FILE" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 17 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 26 ]] \
         && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT ALTER ADD COLUMN ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
-        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 10 ]] \
+        && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 11 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \
         && grep -qF 'GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, SELECT, INSERT ON $CLICKHOUSE_DATABASE.*' <<<"$users"
 }
@@ -2840,7 +2979,7 @@ database: ostyr' ]]
 metricsread_secret_is_private() {
     grep -qF "    clickhouse_events_password | clickhouse_metricsread_password) printf '%s:%s' \"\$SERVICE_UID\" \"\$SERVICE_UID\" ;;" "$CH_INIT_FILE" \
         && grep -qF "    clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;" "$CH_INIT_FILE" \
-        && grep -qF 'statuspage slametrics metricsread)' "$CH_INIT_FILE" \
+        && grep -qF 'statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
         && [[ "$(grep -c 'clickhouse_metricsread_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -2860,7 +2999,7 @@ platform_holds_only_the_events_password() {
 
 clickhouse_init_refuses_other_users() {
     grep -qF 'if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then' "$CH_INIT_FILE" \
-        && grep -qF 'is not the file init.sh renders from the nine password files' "$CH_INIT_FILE"
+        && grep -qF 'is not the file init.sh renders from the eleven password files' "$CH_INIT_FILE"
 }
 
 nats_has() {
@@ -3435,7 +3574,7 @@ init_makes_the_status_secrets() {
         && grep -qF 'statuspage_pg_password | clickhouse_statuspage_password) printf '"'"'%s:%s'"'"' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file synthetic_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file statuspage_pg_password pg_service_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE"
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE"
 }
 
 clickhouse_status_users_are_least_privilege() {
@@ -3536,7 +3675,7 @@ init_makes_the_sla_secrets() {
         && grep -qF 'sla_pg_password | sla_clickhouse_password) printf '"'"'%s:%s'"'"' "$SLA_UID" "$SLA_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF '| statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file sla_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file sla_clickhouse_password clickhouse_slametrics_password' "$CH_INIT_FILE" \
-        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread)' "$CH_INIT_FILE" \
+        && grep -qx 'readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)' "$CH_INIT_FILE" \
         && grep -qF 'crowdsec synthetic statuspage sla vuln)' "$CH_INIT_FILE"
 }
 
@@ -3643,15 +3782,67 @@ fetch_feeds_cgroup_is_pinned() {
         && ! grep -qE -e 'kill (-[A-Za-z0-9]+ )*(-- )?-1' -e 'pkill|killall' "$file"
 }
 
+function_text() {
+    sed -n "/^$2() {\$/,/^}\$/p" "$1"
+}
+
+lines_come_in_this_order() {
+    local text="$1" wanted found previous=0
+    shift
+    for wanted in "$@"; do
+        [[ "$(grep -c -xF -e "$wanted" <<<"$text")" -eq 1 ]] || return 1
+        found="$(grep -n -xF -e "$wanted" <<<"$text" | cut -d: -f1)"
+        [[ "$found" -gt "$previous" ]] || return 1
+        previous="$found"
+    done
+}
+
+fetch_feeds_readonly_call_is_pinned() {
+    local file="$1" child code
+    child="$(function_text "$file" sandbox_child)"
+    code="$(grep -v '^ *#' "$file")"
+    grep -qxF 'readonly READONLY_PROGRAM='"'"'my $attr = pack("Q4", 1, 0, 0, 0); my $path = "/"; my $done = syscall(442, -100, $path, 0x8000, $attr, length $attr); $done == 0 or die "mount_setattr: $!\n";'"'" "$file" \
+        && [[ "$(grep -c -F 'READONLY_PROGRAM' <<<"$code")" -eq 2 && "$(grep -c -F '"$PERL"' <<<"$code")" -eq 2 && "$(grep -c -F 'syscall' <<<"$code")" -eq 1 ]] \
+        && grep -qF -e '[[ -x "$UNSHARE" && -x "$MOUNT" && -x "$PERL" ]]' "$file" \
+        && [[ "$(grep -o -e 'remount[^ ]*' <<<"$code")" == 'remount,bind,rw,nosuid,nodev,noexec' ]] && ! grep -q -F -e 'umount' <<<"$code" \
+        && lines_come_in_this_order "$child" \
+            '    own_namespace="$("$READLINK" -- /proc/self/ns/mnt)" && first_namespace="$("$READLINK" -- /proc/1/ns/mnt)" || { complain "cannot read the mount namespaces: refusing to run"; return 1; }' \
+            '    [[ "$own_namespace" != "$first_namespace" ]] || { complain "the sandbox mode runs outside a new mount namespace: refusing to run"; return 1; }' \
+            '    refuse_shared_mounts || return 1' \
+            '    writable=("${targets[@]}" "$MQUEUE_TARGET")' \
+            '    clean "$PERL" -e "$READONLY_PROGRAM" || { complain "cannot make every mount of the sandbox read-only: refusing to run"; return 1; }' \
+            '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' \
+            '        "$MOUNT" -n --bind "$STAGE_DIR" "$STAGE_DIR" || { complain "cannot bind the staging directory in the sandbox: refusing to run"; return 1; }' \
+            '        "$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "$STAGE_DIR" || { complain "cannot make the staging directory writable in the sandbox: refusing to run"; return 1; }' \
+            '        writable+=("$STAGE_DIR")' \
+            '    "$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET" || { complain "cannot mount a private mqueue over $MQUEUE_TARGET: refusing to run"; return 1; }' \
+            '    require_private_mounts "${writable[@]}" || return 1' \
+        && [[ "$(tail -n 3 <<<"$child" | head -n 2)" == $'    require_private_mounts "${writable[@]}" || return 1\n    exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$@"' ]]
+}
+
+fetch_feeds_mount_check_is_pinned() {
+    local file="$1" check
+    check="$(function_text "$file" require_private_mounts)"
+    grep -qxF 'readonly MOUNTINFO=/proc/self/mountinfo' "$file" && grep -qxF 'readonly MAX_MOUNTS=8192' "$file" && grep -qxF 'readonly PREFLIGHT_SECONDS=60' "$file" \
+        && grep -qxF "readonly MOUNT_LINE_RE='^[^ ]+ [^ ]+ [^ ]+ [^ ]+ ([^ ]+) ([^ ]+) '" "$file" && grep -qxF "readonly SHARED_MOUNT_RE=' (shared|master):'" "$file" \
+        && grep -qxF '    mapfile -t -n "$((MAX_MOUNTS + 1))" mount_lines <"$MOUNTINFO" || { complain "cannot read $MOUNTINFO: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    (( ${#mount_lines[@]} > 0 )) || { complain "$MOUNTINFO is empty: refusing to run"; return 1; }' "$file" \
+        && grep -qxF '    (( ${#mount_lines[@]} <= MAX_MOUNTS )) || { complain "$MOUNTINFO holds more than $MAX_MOUNTS mounts: refusing to run"; return 1; }' "$file" \
+        && lines_come_in_this_order "$check" '    load_mounts || return 1' '        options="${BASH_REMATCH[2]}"' '        if [[ ",$options," == *,ro,* ]]; then' '        elif is_listed "$point" "$@"; then' \
+            '            complain "a mount is still writable in the sandbox, refusing to run: $point"' '            return 1' \
+            '    (( root_is_readonly == 1 )) || { complain "$MOUNTINFO holds no read-only entry for /: refusing to run"; return 1; }' \
+            '        (( count == 1 )) || { complain "the private mount over $target is seen writable $count times, not once: refusing to run"; return 1; }' \
+        && lines_come_in_this_order "$(function_text "$file" prepare_directories)" '    new_stage || return 1' '    sandbox_preflight || return 1'
+}
+
 fetch_feeds_sandbox_is_pinned() {
     local file="$1"
-    grep -qxF 'readonly UNSHARE=/usr/bin/unshare' "$file" && grep -qxF 'readonly MOUNT=/usr/bin/mount' "$file" && grep -qxF 'readonly FIND=/usr/bin/find' "$file" \
+    grep -qxF 'readonly UNSHARE=/usr/bin/unshare' "$file" && grep -qxF 'readonly MOUNT=/usr/bin/mount' "$file" && grep -qxF 'readonly PERL=/usr/bin/perl' "$file" \
         && grep -qxF 'readonly SANDBOX_TARGETS=(/tmp /var/tmp /dev/shm /run/lock)' "$file" && grep -qxF 'readonly MQUEUE_TARGET=/dev/mqueue' "$file" \
         && grep -qF -e 'size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec' "$file" \
         && grep -qF -e '"$MOUNT" -n -t mqueue -o nosuid,nodev,noexec mqueue "$MQUEUE_TARGET"' "$file" \
         && grep -qxF '    [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }' "$file" \
-        && grep -qxF '    sandbox_preflight || return 1' "$file" && grep -qxF '    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }' "$file" \
-        && grep -qxF '    child_accepted_status=1' "$file" \
+        && grep -qxF '    sandbox_preflight || return 1' "$file" && fetch_feeds_readonly_call_is_pinned "$file" && fetch_feeds_mount_check_is_pinned "$file" \
         && grep -qxF '[[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1' "$file" \
         && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'refuse_shared_uid || exit 1' "$file" | cut -d: -f1)" ]] \
         && [[ "$(grep -n -m1 -F -e 'sandbox_child "$@"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'trap cleanup EXIT' "$file" | cut -d: -f1)" ]]
@@ -3685,9 +3876,9 @@ fetch_feeds_intel_is_pinned() {
         && [[ "$(grep -c -e 'printf .*url = ' -e 'printf .*X-OTX-API-KEY' "$file")" -eq 2 ]] && ! grep -qE -e '<<<.*key_text' -e 'key_text.*>>?[ ]*"?\$' "$file" \
         && grep -qF -e "if (( redact_errors == 1 )); then" "$file" && [[ "$(grep -c -e 'redact_errors=1' "$file")" -eq 1 ]] \
         && grep -qxF '            (( number <= 2 )) || eval "exec $number>&-"' "$file" \
-        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|otx)' -e 'publish_intel.*changed' "$file" \
+        && [[ "$(grep -c -e '^        changed=1$' "$file")" -eq 2 ]] && ! grep -qE -e 'reload_vuln.*(feodo|urlhaus|threatfox|otx)' -e 'publish_intel.*changed' "$file" \
         && grep -qxF '    (( age >= 0 && age < POLITE_SECONDS )) || return 1' "$file" && grep -qxF '    touch -d "@$now" -- "$LOCK_DIR/last-$1"' "$file" \
-        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
+        && grep -qF -e "grep -qxF -- \"\$expected\" <<<\"\$text\" ||" "$file" && grep -qxF 'run_feed fetch_feodo' "$file" && grep -qxF 'run_feed fetch_urlhaus' "$file" && fetch_feeds_threatfox_is_pinned "$file" && grep -qxF 'run_feed fetch_otx' "$file" \
         && grep -qxF "readonly OTX_PAGE_PROGRAM='[limit(2; inputs)] | if length != 1 then error(\"not exactly one JSON value\") elif (.[0] | type) != \"object\" then error(\"not a page object\") elif (.[0] | has(\"next\") | not) then error(\"no next field\") elif .[0].next == null then \"last\" elif .[0].next == \$expected then \"more\" else error(\"unexpected next\") end'" "$file" \
         && grep -qF -e '"$JQ" -ner --arg expected "$expected_next" "$OTX_PAGE_PROGRAM"' "$file" && ! grep -qF -e 'next="$(<' "$file" \
         && grep -qxF '        if [[ "$verdict" == last ]]; then' "$file" \
@@ -3703,8 +3894,57 @@ fetch_feeds_intel_is_pinned() {
         && grep -qxF '        expected_next="$OTX_BASE_URL?limit=$OTX_PAGE_LIMIT&modified_since=$since&page=$((page + 1))"' "$file" \
         && grep -qxF '    since="${since//:/%3A}"' "$file" && grep -qxF '    [[ "$since" =~ $OTX_SINCE_RE ]] || { complain "otx.json: the date text is not a plain UTC time: refused"; return 1; }' "$file" \
         && ! grep -qE -e '"\$(next|verdict)"[^=]*(CURL|stage_fetch)' -e 'stage_fetch(_keyed)? "\$(next|verdict)' "$file" \
-        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 2 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
+        && [[ "$(grep -c -e 'stage_fetch_keyed "' "$file")" -eq 3 ]] && grep -qF -e 'refuse_unsafe_destination "$INTEL_DIR/feodo.csv"' "$file" \
         && grep -qxF 'readonly INTEL_DIR="$COMPOSE_DIR/intel-feeds"' "$file"
+}
+
+fetch_feeds_threatfox_is_pinned() {
+    local file="$1" line previous=0 current
+    local pinned=(
+        'readonly TAIL=/usr/bin/tail'
+        'readonly OD=/usr/bin/od'
+        'readonly GZIP=/usr/bin/gzip'
+        'readonly THREATFOX_KEYED_URL=https://threatfox-api.abuse.ch/v2/files/exports/@KEY@/full.csv.zip'
+        "readonly THREATFOX_HEADER_LINE='# \"first_seen_utc\",\"ioc_id\",\"ioc_value\",\"ioc_type\",\"threat_type\",\"fk_malware\",\"malware_alias\",\"malware_printable\",\"last_seen_utc\",\"confidence_level\",\"is_compromised\",\"reference\",\"tags\",\"anonymous\",\"reporter\"'"
+        'readonly ZIP_START_BYTES=4'
+        'readonly ZIP_START_HEX=504b0304'
+        'readonly ZIP_END_BYTES=22'
+        "readonly ZIP_END_RE='^504b05060000000001000100[0-9a-f]{16}0000\$'"
+        'readonly THREATFOX_ZIP_CAP_BYTES=67108864'
+        'readonly THREATFOX_CAP_BYTES=134217728'
+        'readonly THREATFOX_MAX_TIME_SECONDS=600'
+        'readonly SMALL_MAX_TIME_SECONDS=300'
+        '    start="$("$HEAD" -c "$ZIP_START_BYTES" -- "$file" | hex_text)" || return 1'
+        '    end="$("$TAIL" -c "$ZIP_END_BYTES" -- "$file" | hex_text)" || return 1'
+        '    [[ "$start" == "$ZIP_START_HEX" && "$end" =~ $ZIP_END_RE ]] || { complain "$label: the download is not a whole zip archive of exactly one member: the old file stays"; return 1; }'
+        '    run_capped "$SMALL_MAX_TIME_SECONDS" "$zip_copy" "$own_copy" "$THREATFOX_CAP_BYTES" "$GZIP" -dc || status=1'
+        '        if (( size > THREATFOX_CAP_BYTES )); then'
+    )
+    local ordered=(
+        '    polite_skip threatfox && return 0'
+        '    load_key_or_skip threatfox.csv "$ABUSECH_KEY_FILE" || status=$?'
+        '    refuse_unsafe_destination "$INTEL_DIR/threatfox.csv" && refuse_unsafe_destination "$INTEL_DIR/threatfox.pin" || return 1'
+        '    stage_fetch_keyed "$display_url" "$THREATFOX_ZIP_CAP_BYTES" "$THREATFOX_MAX_TIME_SECONDS" "$zip_copy" abusech "$THREATFOX_KEYED_URL" || return 1'
+        '    require_status 200 threatfox.csv || return 1'
+        '    require_single_member_zip threatfox.csv "$zip_copy" || return 1'
+        '    unpack_threatfox "$zip_copy" "$own_copy" || return 1'
+        '    require_header_line threatfox.csv "$own_copy" "$THREATFOX_HEADER_LINE" || return 1'
+        '    publish_intel threatfox.csv threatfox.pin "$own_copy" || return 1'
+        '    stamp_success threatfox'
+        'run_feed fetch_urlhaus'
+        'run_feed fetch_threatfox'
+        'run_feed fetch_otx'
+    )
+    for line in "${pinned[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+    done
+    for line in "${ordered[@]}"; do
+        [[ "$(grep -c -xF -e "$line" "$file")" -eq 1 ]] || return 1
+        current="$(grep -n -xF -e "$line" "$file" | cut -d: -f1)"
+        (( current > previous )) || return 1
+        previous="$current"
+    done
+    [[ "$(grep -c -F -e '@KEY@/' "$file")" -eq 5 && "$(grep -c -F -e '"$GZIP" -' "$file")" -eq 2 ]]
 }
 
 fetch_feeds_is_pinned() {
@@ -3713,21 +3953,24 @@ fetch_feeds_is_pinned() {
         && grep -qF -e '--disable' "$file" && grep -qF -e '--proto =https --tlsv1.2 --max-redirs 0' "$file" \
         && grep -qF -e '"$OPENSSL" md5 -binary' "$file" && grep -qF -e 'differs from x-goog-hash' "$file" && grep -qF -e 'no x-goog-hash header' "$file" \
         && grep -qF -e '"$FLOCK" -n' "$file" && grep -qF -e '--reuid="$FETCH_UID"' "$file" && grep -qF -e 'mv -fT' "$file" \
-        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 8 ]] && fetch_feeds_intel_is_pinned "$file" \
+        && [[ "$(grep -c '^readonly [A-Z_]*URL=https://' "$file")" -eq 9 ]] && fetch_feeds_intel_is_pinned "$file" \
         && grep -qF -e '--max-time "$max_time"' "$file" && grep -qF -e '"$TIMEOUT" -s KILL "$seconds" "$UNSHARE" --mount --ipc --propagation private -- "$BASH_BIN" -p "$SELF" "$SANDBOX_MODE" --' "$file" \
         && grep -qF -e '"$SETSID" "$SETPRIV" --reuid="$FETCH_UID"' "$file" && fetch_feeds_sandbox_is_pinned "$file" \
         && grep -qF -e 'ulimit -u "$FETCH_PROCESS_LIMIT" -f "$HEADER_FSIZE_BLOCKS"' "$file" \
         && [[ "$(grep -c -e '--no-new-privs' "$file")" -eq 1 ]] && grep -qxF 'readonly HEADER_CAP_BYTES=4096' "$file" \
         && [[ "$(grep -A1 -xF '    if reap_leaf; then' "$file" | grep -c 'rm -rf --one-file-system -- "$STAGE_DIR"')" -eq 1 ]] \
         && fetch_feeds_cgroup_is_pinned "$file" \
-        && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' | wc -l)" -eq 0 ]] \
-        && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
+        && [[ "$(grep -F 'STAGE_DIR' "$file" | grep -vF -e 'readonly STAGE_DIR=' -e 'rm -rf --one-file-system -- "$STAGE_DIR"' -e 'install -d -m 0700 -o "$FETCH_UID" -g "$FETCH_UID" "$STAGE_DIR"' -e '--dump-header "$STAGE_DIR/headers"' -e '"$HEAD" -c "$HEADER_CAP_BYTES" "$STAGE_DIR/headers"' \
+            -e '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' -e '        "$MOUNT" -n --bind "$STAGE_DIR" "$STAGE_DIR" ||' -e '        "$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "$STAGE_DIR" ||' -e '        writable+=("$STAGE_DIR")' | wc -l)" -eq 0 ]] \
+        && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] \
+        && grep -qF -e '3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1' "$file" \
+        && grep -qxF 'readonly ERROR_CAP_BYTES=4096' "$file" && grep -qF -e '    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1;' "$file" && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
         && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER"' "$file" \
         && grep -qxF '        cgroup_kill || true' "$file" \
         && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
         && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" \
         && grep -qF -e "readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv\\.gz\$'" "$file" \
-        && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' "$file" \
+        && ! grep -qE -e '<[ ]*"?\$\{?STAGE_DIR' -e '(-f|-r|-L|-e) +"?\$\{?STAGE_DIR' <(grep -vxF '    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then' "$file") \
         && [[ "$(grep -n -m1 -F -e 'publish "$own_copy" "$archive"' "$file" | cut -d: -f1)" -lt "$(grep -n -m1 -F -e 'publish "$pin_temp" "$pin"' "$file" | cut -d: -f1)" ]] \
         && ! grep -v -e '^readonly [A-Z_]*URL=' -e '^#' "$file" | grep -q 'https://'
 }
@@ -3796,7 +4039,7 @@ expect "the vuln service is hardened, runs as 61178, joins no network but defaul
 expect "the vuln stop grace period is the scan deadline plus the ClickHouse read timeout plus 30 seconds" vuln_stop_grace_is_the_scan_bound
 expect "the vuln service files are exactly the shipped ones: module tenant, user events, two pin files, the six releases, statement timeout 60, heartbeat on its own tmpfs" vuln_files_are_pinned
 expect "every vuln pin file lies under the read-only feeds mount and no inline sha256 is shipped" vuln_pins_lie_under_the_read_only_feeds_mount
-expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its eight keyed or plain URLs as consts, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
+expect "fetch-feeds.sh checks the md5, follows no redirect, takes no -k and no sh -c, runs curl as its own uid, locks, takes its nine keyed or plain URLs as consts, checks and caps the ThreatFox archive, reads its two keys through one checked descriptor and fetches the intel feeds with no SIGHUP" fetch_feeds_is_pinned
 expect "the vuln files hold no byte outside printable ASCII, no comment and no YAML tag, anchor, alias or block scalar character" vuln_files_are_plain_ascii
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
@@ -3809,7 +4052,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -3945,13 +4188,23 @@ else
 fi
 expect "make_nats_conf and make_clickhouse_users render from the text check_base64_text checked, never a second read" init_renders_from_checked_text
 expect "mark-nats-passwords.sh refuses a password that is not the generated format" mark_refuses_planted_password
-expect "the clickhouse service is hardened, pinned by digest, publishes no port and holds only its three secrets" clickhouse_is_hardened
+expect "the clickhouse service is hardened, pinned by digest, publishes no port and holds only its four secrets" clickhouse_is_hardened
 expect "the chschema service is hardened, runs as 65530 and holds only the CA and its password" chschema_is_hardened
 expect "both ClickHouse services use one pinned image" clickhouse_one_image
-expect "ClickHouse serves HTTPS 8443 only, with its own certificate and users file" clickhouse_serves_https_only
+expect "ClickHouse serves HTTPS 8443 and one loopback TLS port only, with its own certificate and users file" clickhouse_serves_https_only
+expect "ClickHouse listens for the dictionary on 127.0.0.1 port 9440 with TLS and nowhere else" clickhouse_dictionary_listener_is_loopback
+expect "the ClickHouse client checks the certificate chain against the compose CA only" clickhouse_client_verifies_the_chain
+expect "ClickHouse may open a connection to its own loopback TLS port only" clickhouse_reaches_only_itself
+render_clickhouse_users
+expect "the rendered users file holds the twelve named users and three profiles only" rendered_users_are_the_twelve
+expect "the rendered intelload user is exactly the feed loader: its indicator tables and dictionary, nothing on events" rendered_intelload_is_exact
+expect "the rendered intelread user is exactly the match reader: events of the module tenant, the indicators, the dictionary" rendered_intelread_is_exact
+expect "the rendered ostyr_dict user has no password, two loopback addresses, readonly 1 and the indicator table only" rendered_ostyr_dict_is_exact
+expect "the two intel passwords are made for uid 61170 with mode 0400, each its own and the one its user is checked against" rendered_intel_passwords_are_private
+expect "a second init.sh run changes no secret and a users file without the intel users is refused and kept" rendered_users_rerun_is_checked
 expect "ClickHouse bounds its memory and keeps free disk space" clickhouse_is_bounded
 expect "compose never lowers max_partitions_per_insert_block, which siem-ingest PARTITION_CHUNK relies on" absent grep -n max_partitions_per_insert_block "$CH_CONFIG_FILE" "$CH_INIT_FILE" "$CH_SCHEMA_FILE" "$COMPOSE_FILE"
-expect "ClickHouse has no default user, nine hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
+expect "ClickHouse has no default user, eleven hashed users on the compose subnet, one loopback user without a password and a readonly=2 reader" clickhouse_users_are_least_privilege
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema
 expect "ClickHouse answers only POST / and GET /ping, no web page" clickhouse_serves_no_web_page
