@@ -146,6 +146,9 @@ pub fn session_row(row: &SessionRow) -> Row {
         Cell::Null,
         Cell::Null,
         Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }
 
@@ -208,6 +211,9 @@ pub fn open(db: &mut Db, tenant: &str, params: &[Param]) -> Result<Vec<Row>, Sto
                 recording_frames: None,
                 recording_hash: None,
                 recording_bytes: None,
+                recording_partial_hash: None,
+                recording_partial_bytes: None,
+                recording_deleted_at: None,
             }
         });
     Ok(opened.map_or_else(Vec::new, |session| {

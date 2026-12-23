@@ -1,4 +1,6 @@
 use crate::open::{OpenDecision, OpenRequest};
+use crate::types::Seconds;
+use time::OffsetDateTime;
 
 
 pub const MAX_AUDIT_CHARS: usize = 256;
@@ -47,6 +49,12 @@ pub fn escape_cut(text: &str) -> String {
         true => format!("{kept}...[+{} chars]", total - kept.len()),
         false => kept,
     }
+}
+
+
+/// The time of an audit record; one before the epoch, or that no record can hold, is `None`.
+pub fn audit_time(now: Seconds) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(now).ok().filter(|_time| now >= 0)
 }
 
 

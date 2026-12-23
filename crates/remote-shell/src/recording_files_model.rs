@@ -2,7 +2,7 @@ use crate::error::StoreError;
 use crate::recorder_model::{RecorderError, SlotGuard};
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use thiserror::Error;
@@ -86,6 +86,15 @@ pub enum EntryState {
     NotRegular,
     Foreign,
     TooRecent,
+}
+
+
+/// What stands under a session's name, opened with no link followed; `NotRegular` was never opened, or is no file.
+#[derive(Debug)]
+pub enum HeldEntry {
+    Absent,
+    NotRegular,
+    Opened(File, Metadata),
 }
 
 

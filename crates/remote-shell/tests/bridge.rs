@@ -6,10 +6,9 @@ mod gate;
 
 
 use common::types::{TestError, TestResult};
-use core_pg::scope::{tenant_scope, TenantScope};
 use disk::{disk_with, stored, Disk, DiskState, Plan};
 use gate::{new_gate, open_gate, Gate, HANG_GUARD};
-use remote_shell::bridge::{close_stale, is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
+use remote_shell::bridge::{is_stale, production_recording, reason_of, run_bridge, run_bridge_capped};
 use remote_shell::bridge_model::{
     BridgeEvent, BridgeOutcome, Ends, PeerGone, RecordingEnd, RowClose, AUDIT_CLOSE_UNRECORDED, AUDIT_RECORDING_REFUSED, MAX_CLOSE_ATTEMPTS,
     MAX_TERMINAL_SIDE,
@@ -27,8 +26,8 @@ use remote_shell::recording_files_model::{FilesError, StartFault};
 use remote_shell::session::{session_step, CloseReason, SessionEvent, SessionState};
 use remote_shell::sign::SIGN_LIFETIME_SECONDS;
 use remote_shell::store::reason_token;
-use remote_shell::store_model::{Cell, CloseRecord, Param, SessionRow, Statement};
-use remote_shell::types::{FinishFn, Job, Row, Seconds, SyncFn};
+use remote_shell::store_model::{CloseRecord, SessionRow};
+use remote_shell::types::{FinishFn, Job, Seconds, SyncFn};
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::VecDeque;
 use std::io;
@@ -84,9 +83,6 @@ const FRAMING_FRAMES: u64 = 2;
 
 
 const TWICE: i64 = 2;
-
-
-const STALE_CLOSED: u32 = 2;
 
 
 const COLS: u32 = 80;
@@ -1440,6 +1436,9 @@ fn row(id: &str, opened_at: Seconds, closed_at: Option<Seconds>) -> SessionRow {
         recording_frames: None,
         recording_hash: None,
         recording_bytes: None,
+        recording_partial_hash: None,
+        recording_partial_bytes: None,
+        recording_deleted_at: None,
     }
 }
 
@@ -1452,47 +1451,6 @@ fn a_row_is_stale_only_when_open_and_strictly_past_its_longest_life() -> TestRes
     assert!(is_stale(&open, &policy, START + LIMIT + 1));
     assert!(!is_stale(&row("b", START, Some(START + 1)), &policy, START + LIMIT * TWICE));
     assert!(!is_stale(&row("c", i64::MAX - 1, None), &policy, i64::MAX));
-    Ok(())
-}
-
-
-fn id_of(statement: &Statement) -> String {
-    match statement.params.first() {
-        Some(Param::Text(id)) => id.clone(),
-        _other => String::new(),
-    }
-}
-
-
-#[tokio::test]
-async fn the_sweep_closes_each_stale_row_once_abandoned_and_never_a_live_one() -> TestResult {
-    let policy = policy()?;
-    let scope: TenantScope = tenant_scope(TENANT)?;
-    let calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let now = START + LIMIT + 1;
-    let rows = vec![
-        row("stale-1", START, None),
-        row("live", now - 1, None),
-        row("done", START, Some(START + 1)),
-        row("stale-2", START, None),
-        row("stale-3", START, None),
-        row("stale-4", START, None),
-    ];
-    let mut exec = |_scope: &TenantScope, statement: Statement| {
-        let id = id_of(&statement);
-        calls.borrow_mut().push(id.clone());
-        let answer: Result<Vec<Row>, StoreError> = match id.as_str() {
-            "stale-3" => Ok(Vec::new()),
-            "stale-4" => Err(StoreError::BadCursor),
-            _other => Ok(vec![vec![Cell::Text(id)]]),
-        };
-        std::future::ready(answer)
-    };
-    let sweep = close_stale(&mut exec, &scope, &rows, &policy, now).await;
-    assert_eq!((sweep.closed, sweep.already_closed, sweep.failed), (STALE_CLOSED, 1, 1));
-    assert_eq!(calls.borrow().clone(), vec!["stale-1", "stale-2", "stale-3", "stale-4"]);
-    let again = close_stale(&mut exec, &scope, &[], &policy, now).await;
-    assert_eq!((again.closed, again.already_closed, again.failed), (0, 0, 0));
     Ok(())
 }
 

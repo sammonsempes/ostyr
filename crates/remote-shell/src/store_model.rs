@@ -54,6 +54,9 @@ pub struct SessionRow {
     pub recording_frames: Option<i64>,
     pub recording_hash: Option<Vec<u8>>,
     pub recording_bytes: Option<i64>,
+    pub recording_partial_hash: Option<Vec<u8>>,
+    pub recording_partial_bytes: Option<i64>,
+    pub recording_deleted_at: Option<i64>,
 }
 
 

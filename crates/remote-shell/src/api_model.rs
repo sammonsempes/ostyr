@@ -41,6 +41,11 @@ pub struct SessionView {
     pub recording_frames: Option<i64>,
     pub recording_hash: Option<String>,
     pub recording_bytes: Option<i64>,
+    /// Hash of the last good frame of an `abandoned` session's file, never a whole recording's.
+    pub recording_partial_hash: Option<String>,
+    pub recording_partial_bytes: Option<i64>,
+    /// When the retention marked the session's recording deleted.
+    pub recording_deleted_at: Option<String>,
 }
 
 
