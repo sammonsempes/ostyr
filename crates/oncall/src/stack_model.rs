@@ -102,6 +102,9 @@ pub struct ServiceRecord {
     pub unhealthy_since: Option<u64>,
     pub serving_since: Option<u64>,
     pub reported_at: Option<u64>,
+    /// Steady for long enough since the last report, so a new failure is a new report even if the recovery was never told.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 

@@ -44,6 +44,10 @@ const CRASH_TICKS: u64 = 32;
 const LAST_TICK: u64 = 60;
 
 
+/// One bad reading in this many, so a flapping service is never steady for half an hour.
+const FLAP_TICKS: u64 = 5;
+
+
 fn id(number: u64) -> String {
     format!("{number:064x}")
 }
@@ -584,6 +588,114 @@ fn a_message_that_was_not_sent_is_due_again() -> TestResult {
 }
 
 
+/// The records of a reported service that was steady for half an hour, the run that says so, and its time.
+fn healed() -> Result<(StackRecords, Judged, u64), Box<dyn std::error::Error>> {
+    let mut records = reported(1)?;
+    let steady = BOOT + UNHEALTHY_AFTER + TICK;
+    assert!(is_quiet(&tick(&mut records, container(1, "running healthy", 0, "web"), steady)));
+    let now = steady + SETTLED_AFTER;
+    let judged = tick(&mut records, container(1, "running healthy", 0, "web"), now);
+    assert_eq!((judged.recovered.clone(), judged.problems.len()), (vec!["web".to_string()], 0));
+    Ok((records, judged, now))
+}
+
+
+/// A service that fails again after `healed` is told once at its threshold, then stays quiet for a day, recreated or not.
+fn fails_again(mut records: StackRecords, failing: u64) -> TestResult {
+    let line = || container(1, "running unhealthy", 0, "web");
+    let told = failing + UNHEALTHY_AFTER;
+    assert!(is_quiet(&tick(&mut records, line(), failing)));
+    assert!(is_quiet(&tick(&mut records, line(), told - 1)));
+    let refused = tick(&mut records, line(), told);
+    assert_eq!(refused.problems, vec![problem("web", Cause::Unhealthy, UNHEALTHY_AFTER, 0)]);
+    let judged = tick(&mut records, line(), told + TICK);
+    assert_eq!(judged.problems, vec![problem("web", Cause::Unhealthy, UNHEALTHY_AFTER + TICK, 0)]);
+    records = mark_sent(&records, &judged, told + TICK);
+    let mut recreated = records.clone();
+    assert!(is_quiet(&tick(&mut records, line(), told + TICK + TICK)));
+    assert!(is_quiet(&tick(&mut records, line(), told + TICK + REPEAT_AFTER - 1)));
+    let new = |now, seen: &mut StackRecords| tick(seen, container(EVEN, "running starting", 0, "web"), now);
+    assert!(is_quiet(&new(told + TICK + TICK, &mut recreated)));
+    assert!(is_quiet(&new(told + TICK + TICK + NOT_SERVING_AFTER, &mut recreated)));
+    Ok(())
+}
+
+
+#[test]
+fn a_failure_after_a_refused_recovery_is_told_once() -> TestResult {
+    let (records, _, now) = healed()?;
+    fails_again(records, now + TICK)
+}
+
+
+#[test]
+fn a_failure_after_a_sent_recovery_is_told_once() -> TestResult {
+    let (records, judged, now) = healed()?;
+    fails_again(mark_sent(&records, &judged, now), now + TICK)
+}
+
+
+#[test]
+fn a_container_made_after_a_refused_recovery_is_told_when_it_fails() -> TestResult {
+    let (mut records, _, now) = healed()?;
+    let line = || container(EVEN, "running starting", 0, "web");
+    assert!(is_quiet(&tick(&mut records, line(), now + TICK)));
+    assert!(is_quiet(&tick(&mut records, line(), now + TICK + NOT_SERVING_AFTER - 1)));
+    let judged = tick(&mut records, line(), now + TICK + NOT_SERVING_AFTER);
+    assert_eq!(judged.problems, vec![problem("web", Cause::NotSteady, NOT_SERVING_AFTER, 0)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_flapping_service_is_quiet_under_its_threshold_and_told_once_past_it() -> TestResult {
+    let (refused, judged, now) = healed()?;
+    let sent = mark_sent(&refused, &judged, now);
+    let flap = |i: u64| {
+        if i.is_multiple_of(FLAP_TICKS) {
+            "running unhealthy"
+        } else {
+            "running healthy"
+        }
+    };
+    let first = now + TICK;
+    [refused, sent].into_iter().try_for_each(|mut records| -> TestResult {
+        (0..NOT_SERVING_AFTER / TICK).try_for_each(|i| -> TestResult {
+            let seen = tick(&mut records, container(1, flap(i), 0, "web"), first + i * TICK);
+            assert!(is_quiet(&seen), "{i}: {seen:?}");
+            Ok(())
+        })?;
+        let told = (NOT_SERVING_AFTER / TICK..NOT_SERVING_AFTER)
+            .filter(|i| {
+                let at = first + i * TICK;
+                let seen = tick(&mut records, container(1, flap(*i), 0, "web"), at);
+                records = mark_sent(&records, &seen, at);
+                !is_quiet(&seen)
+            })
+            .count() as u64;
+        assert_eq!(told, 1 + NOT_SERVING_AFTER * TICK / REPEAT_AFTER);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_service_reported_and_never_steady_is_quiet_for_a_day() -> TestResult {
+    let mut records = reported(1)?;
+    let back = BOOT + UNHEALTHY_AFTER + TICK;
+    tick(&mut records, container(1, "running healthy", 0, "web"), back);
+    tick(&mut records, container(1, "running healthy", 0, "web"), back + SETTLED_AFTER - 1);
+    let failing = back + SETTLED_AFTER;
+    tick(&mut records, container(1, "running unhealthy", 0, "web"), failing);
+    assert!(is_quiet(&tick(
+        &mut records,
+        container(1, "running unhealthy", 0, "web"),
+        failing + NOT_SERVING_AFTER
+    )));
+    Ok(())
+}
+
+
 #[test]
 fn a_report_is_repeated_after_a_day() -> TestResult {
     let mut records = reported(1)?;
@@ -622,6 +734,9 @@ fn records_and_settings_survive_the_state_file() -> TestResult {
     let records = reported(1)?;
     let text = serde_json::to_string(&records)?;
     assert_eq!(serde_json::from_str::<StackRecords>(&text)?, records);
+    let older = text.replace(",\"settled\":false", "");
+    assert_ne!(older, text);
+    assert_eq!(serde_json::from_str::<StackRecords>(&older)?, records);
     let settings = expecting("sla");
     assert_eq!(serde_json::from_str::<StackSettings>(&serde_json::to_string(&settings)?)?, settings);
     assert!(serde_json::from_str::<StackSettings>("{\"expect\":[]}").is_err());

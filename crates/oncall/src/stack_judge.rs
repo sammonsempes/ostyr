@@ -52,6 +52,7 @@ pub fn take_container(record: &ServiceRecord, lines: &[&Container], container: &
     } else {
         ServiceRecord {
             reported_at: record.reported_at,
+            settled: record.settled,
             ..ServiceRecord::default()
         }
     };
@@ -124,7 +125,7 @@ pub fn is_settled(record: &ServiceRecord, settings: &StackSettings, now: u64) ->
 }
 
 
-/// Moves the three clocks of a record; `reported_at` belongs to `mark_sent`.
+/// Moves the three clocks of a record and notes a settled one; `reported_at` belongs to `mark_sent`.
 pub fn advance(reading: &Reading, settings: &StackSettings, now: u64) -> ServiceRecord {
     let record = reading.record.clone();
     if reading.bad {
@@ -140,31 +141,35 @@ pub fn advance(reading: &Reading, settings: &StackSettings, now: u64) -> Service
             unhealthy_since: None,
             ..record
         };
+        let settled = is_settled(&steady, settings, now);
         ServiceRecord {
-            not_serving_since: steady.not_serving_since.filter(|_| !is_settled(&steady, settings, now)),
+            not_serving_since: steady.not_serving_since.filter(|_| !settled),
+            settled: steady.settled || settled,
             ..steady
         }
     }
 }
 
 
-/// The problem to report now, if this bad name is over a limit and was not reported lately.
+/// The problem to report now, if this bad name is over a limit and this failure was not reported lately.
 pub fn due(reading: &Reading, record: &ServiceRecord, settings: &StackSettings, now: u64) -> Option<Problem> {
     let unhealthy = reached(record.unhealthy_since, settings.unhealthy_after_seconds, now);
     let not_serving = reached(record.not_serving_since, settings.not_serving_after_seconds, now);
-    let quiet = record.reported_at.is_none() || reached(record.reported_at, settings.repeat_after_seconds, now);
+    let untold = record.reported_at.is_none() || record.settled || reached(record.reported_at, settings.repeat_after_seconds, now);
     let since = if unhealthy { record.unhealthy_since } else { record.not_serving_since };
     let cause = if unhealthy && reading.cause == Cause::NotSteady {
         Cause::Unhealthy
     } else {
         reading.cause
     };
-    since.filter(|_| reading.bad && (unhealthy || not_serving) && quiet).map(|start| Problem {
-        name: reading.name.clone(),
-        cause,
-        seconds: now.saturating_sub(start),
-        restarts: record.restarts,
-    })
+    since
+        .filter(|_| reading.bad && (unhealthy || not_serving) && untold)
+        .map(|start| Problem {
+            name: reading.name.clone(),
+            cause,
+            seconds: now.saturating_sub(start),
+            restarts: record.restarts,
+        })
 }
 
 
@@ -206,6 +211,7 @@ pub fn mark_sent(records: &StackRecords, judged: &Judged, now: u64) -> StackReco
                 name.clone(),
                 ServiceRecord {
                     reported_at,
+                    settled: record.settled && !told,
                     ..record.clone()
                 },
             )

@@ -21,7 +21,7 @@ use oncall::model::{Channel, ChannelKind, Message};
 use oncall::settings::TransportSettings;
 use oncall::stack_docker::{exit_failure, production_tools, run_capped};
 use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools};
-use oncall::stack_run::{check_webhook, choose_settings, watch, watch_transport};
+use oncall::stack_run::{check_webhook, choose_settings, watch, watch_log, watch_transport};
 use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
 use oncall::transport::send_discord;
 use oncall::types::SendFn;
@@ -91,6 +91,20 @@ const SEND_MINUTES: [u64; 7] = [0, 1, 3, 7, 15, 30, 45];
 
 
 const SHORT_LIMIT: u64 = 1;
+
+
+/// The minutes after the third try of a message at which it is tried again.
+const LATER_TRIES: [u64; 4] = [4, 12, 27, 42];
+
+
+/// The directory of the host that the child of `a_log_line_that_cannot_be_written_never_stops_the_message` watches.
+const FULL_LOG_ROOT: &str = "OSTYR_TEST_FULL_LOG_ROOT";
+
+
+const FULL_LOG_TEST: &str = "a_log_line_that_cannot_be_written_never_stops_the_message";
+
+
+const CHILD_LIMIT: &str = "60";
 
 
 const TEST_LIMIT: u64 = 60;
@@ -526,6 +540,45 @@ fn an_unrecorded_delivery_is_not_repeated_every_minute() -> TestResult {
 
 
 #[test]
+fn a_failure_after_a_recovery_that_was_refused_is_sent_once() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    let first = BOOT + UNHEALTHY_AFTER;
+    assert_eq!(tick(&host, first)?, COMPLETE);
+    containers(&host, &[line(1, "running healthy", 0, "web")])?;
+    let steady = first + TICK;
+    tick(&host, steady)?;
+    put(&host, "answer", "timeout")?;
+    let settled = steady + SETTLED_AFTER;
+    assert_eq!(tick(&host, settled)?, NOT_SENT);
+    assert_eq!(tick(&host, settled + TICK)?, NOT_SENT);
+    assert_eq!(last_body(&host)?, "web: healthy again");
+
+    containers(&host, &[line(1, "running unhealthy", 0, "web")])?;
+    let failing = settled + TICK + TICK;
+    assert_eq!(tick(&host, failing)?, COMPLETE);
+    let due = failing + UNHEALTHY_AFTER;
+    put(&host, "sent", "")?;
+    assert_eq!(tick(&host, due - 1)?, COMPLETE);
+    assert!(sent(&host)?.is_empty());
+    assert_eq!(tick(&host, due)?, NOT_SENT);
+    assert!(last_body(&host)?.starts_with("web: unhealthy for 10 min"));
+    let tried = (1..HOUR_TICKS).try_fold(Vec::new(), |mut minutes, minute| {
+        let before = sent(&host)?.len();
+        if LATER_TRIES.last() == Some(&minute) {
+            put(&host, "answer", "ok")?;
+        }
+        tick(&host, due + minute * TICK)?;
+        if sent(&host)?.len() > before {
+            minutes.push(minute);
+        }
+        Ok::<_, Box<dyn Error>>(minutes)
+    })?;
+    assert_eq!(tried, LATER_TRIES);
+    Ok(())
+}
+
+
+#[test]
 fn a_message_that_waits_is_named_and_leaves_once_the_wait_is_over() -> TestResult {
     let host = host()?;
     put(&host, "answer", "timeout")?;
@@ -817,6 +870,7 @@ fn largest_state(records: usize) -> StackState {
                         unhealthy_since: Some(u64::from(u32::MAX)),
                         serving_since: Some(u64::from(u32::MAX)),
                         reported_at: Some(u64::from(u32::MAX)),
+                        settled: false,
                     },
                 )
             })
@@ -919,6 +973,17 @@ fn the_state_is_private_and_a_leftover_is_never_followed() -> TestResult {
     assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
     assert_eq!(fs::symlink_metadata(&path)?.permissions().mode() & PERMISSION_BITS, PRIVATE_BITS);
     assert_eq!(state(&host)?.records.len(), "dls".len());
+    Ok(())
+}
+
+
+#[test]
+fn a_leftover_that_cannot_be_removed_is_named_and_nothing_is_sent() -> TestResult {
+    let host = host()?;
+    fs::create_dir(new_state_path(&at(&host, "run/state.json")))?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert!(code == FAILED && sent(&host)?.is_empty());
+    assert!(log.contains("the state file cannot be written (is a directory)"), "{log}");
     Ok(())
 }
 
@@ -1059,11 +1124,61 @@ fn the_binary_refuses_wrong_arguments_before_it_reads_anything() -> TestResult {
 
 
 #[test]
+fn the_binary_ends_with_its_own_code_when_its_log_is_full() -> TestResult {
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let status = Command::new(PROGRAM).stderr(full).status()?;
+    assert_eq!(status.code(), Some(i32::from(FAILED)));
+    Ok(())
+}
+
+
+/// The run of the child: the log of the program on a full standard error, the doubles for the rest.
+fn watch_with_full_log(root: &Path) -> TestResult {
+    tracing::subscriber::set_global_default(watch_log())?;
+    let given: Vec<String> = ["settings.yaml", "run/state.json", "hook"]
+        .iter()
+        .map(|name| root.join(name).display().to_string())
+        .collect();
+    let tools = Tools {
+        timeout: PathBuf::from("/usr/bin/timeout"),
+        docker: root.join("docker"),
+        limit_seconds: TEST_LIMIT,
+        kill_after_seconds: SHORT_LIMIT,
+    };
+    let code = watch(&given, &tools, &root.join("clock"), double);
+    Ok(fs::write(root.join("code"), code.to_string())?)
+}
+
+
+#[test]
+fn a_log_line_that_cannot_be_written_never_stops_the_message() -> TestResult {
+    if let Some(root) = std::env::var_os(FULL_LOG_ROOT) {
+        watch_with_full_log(Path::new(&root))
+    } else {
+        let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+        put(&host, "clock", format!("{}.0 1.0\n", BOOT + UNHEALTHY_AFTER))?;
+        let status = Command::new("/usr/bin/timeout")
+            .arg(CHILD_LIMIT)
+            .arg(std::env::current_exe()?)
+            .args(["--exact", FULL_LOG_TEST, "--nocapture"])
+            .env(FULL_LOG_ROOT, host.directory.path())
+            .stdout(Stdio::null())
+            .stderr(OpenOptions::new().write(true).open("/dev/full")?)
+            .status()?;
+        assert!(last_body(&host)?.starts_with("web: unhealthy for 11 min"));
+        assert_eq!(text_of(&host, "code")?, COMPLETE.to_string());
+        assert!(status.success());
+        Ok(())
+    }
+}
+
+
+#[test]
 fn the_binary_uses_the_real_paths_and_the_real_sender() -> TestResult {
     let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ostyr-stack-watch.rs"))?;
     let body = source.split_once("fn main()").ok_or("no main")?.1;
     assert!(body.contains("    Ok(ExitCode::from(watch(&arguments, &production_tools(), Path::new(UPTIME_FILE), send_one)))\n}\n"));
-    assert!(source.contains("use oncall::stack_docker::production_tools;\nuse oncall::stack_run::{watch, UPTIME_FILE};\n"));
+    assert!(source.contains("use oncall::stack_docker::production_tools;\nuse oncall::stack_run::{watch, watch_log, UPTIME_FILE};\n"));
     assert!(source.contains("use oncall::transport::send_one;\n"));
     assert_eq!(source.matches("fn ").count(), 1);
     assert_eq!(oncall::stack_run::UPTIME_FILE, "/proc/uptime");

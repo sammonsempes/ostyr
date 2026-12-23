@@ -16,8 +16,9 @@ use crate::transport::discord_secret_parts;
 use crate::types::SendFn;
 use core_config::parse::read_bytes_capped;
 use std::collections::BTreeMap;
+use std::io::stderr;
 use std::path::Path;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Subscriber};
 
 
 pub const WATCH_USAGE: &str = "usage: ostyr-stack-watch <settings.yaml> <state.json> <webhook-dir>";
@@ -189,6 +190,16 @@ pub fn run_watch(settings_path: &Path, state_path: &Path, webhook_dir: &str, too
         (Ok(()), None) => Ok(waiting(due.as_ref())),
         (Ok(()), Some(text)) => settle_send(send(&transport, &watch_channel(), text), state_path, &sent_state(&clocks, &judged, now)),
     }
+}
+
+
+/// The log of the program; a line that cannot be written is dropped, because the default prints an error there and panics before the send.
+pub fn watch_log() -> impl Subscriber + Send + Sync {
+    tracing_subscriber::fmt()
+        .with_writer(stderr)
+        .with_ansi(false)
+        .log_internal_errors(false)
+        .finish()
 }
 
 
