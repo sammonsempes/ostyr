@@ -1,7 +1,7 @@
 #!/bin/bash -p
 # Usage: sudo fetch-feeds-otx-proof.sh <fetch-feeds.sh> <work-dir>      (root, inside a lab VM with cgroup v2, jq and /usr/bin/time; never on the host; every parent of <work-dir> must be traversable by uid 61199, so not under /root)
 # Live proof of R01TI3C: the page program of the production script run on every input of the table with the VM's jq, then full runs of a lab copy (fake curl, TEST key) for the OTX page cases and the secrets directory cases.
-# The key is a TEST key written by this script; it is never an argument value; the scans at the end look for it in ps, /proc, the journal, the logs and the work tree.
+# The key is a TEST key written by this script; it is never an argument value; every mount is read-only for the fake curl, so it reports its requests through a pipe; the scans at the end look for it in ps, /proc, the journal, the logs and the work tree.
 set -uo pipefail
 PATH=/usr/bin:/bin
 readonly SCRIPT="${1:?script}" WORK="${2:?work dir}"
@@ -11,6 +11,7 @@ readonly SAMPLE_ROUNDS=300
 readonly SAMPLE_PAUSE=0.2
 readonly DEEP=10000
 readonly BIG_PAGE_BYTES=8388608
+readonly READER_SECONDS=3600
 failures=0
 
 say() { printf '%s\n' "$*"; }
@@ -123,7 +124,7 @@ for ((i = 0; i < \${#args[@]}; i++)); do
 done
 config="\$(cat)"
 url="\$(sed -n 's/^url = "\(.*\)"\$/\1/p' <<<"\$config")"
-printf '%s\n' "\$url" >>"\$CASES/requests.log"
+printf '%s\n' "\$url" >"\$CASES/requests"
 page=1
 case "\$url" in *"&page="*) page="\${url##*&page=}" ;; esac
 since="\${url#*modified_since=}"
@@ -138,9 +139,14 @@ printf '%s' "\${body//@TAIL@/"\$tail_text"}"
 FAKE
 chmod 0755 "$WORK/fake/curl" "$WORK/fake"
 chmod 0755 "$CASES"
-install -m 0666 /dev/null "$CASES/requests.log"
+mkfifo "$CASES/requests"
+chmod 0666 "$CASES/requests"
+: >"$CASES/requests.log"
+timeout "$READER_SECONDS" cat <>"$CASES/requests" >>"$CASES/requests.log" &
+request_reader=$!
+trap 'kill "$request_reader" 2>/dev/null' EXIT
 sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$COMPOSE\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly DOCKER=.*|readonly DOCKER=/bin/true|" \
-    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' "$SCRIPT" >"$RENDERED"
+    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' "$SCRIPT" >"$RENDERED"
 chmod 0755 "$RENDERED"
 check "the lab copy runs only the otx feed" "$(grep -c '^run_feed fetch_' "$RENDERED")" 1
 install -d -m 0700 "$SECRETS"

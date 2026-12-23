@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: sudo fetch-feeds-intel-proof.sh <fetch-feeds.sh> <work-dir> <abusech-key-file> <otx-key-file> <proxy-url>      (root, inside a lab VM with cgroup v2, curl, jq and a proxy; never on the host)
-# Live proof of R01TI3: a lab copy of the script (the three vuln feeds and the reload removed, curl wrapped to use the lab proxy) runs the Feodo, URLhaus and OTX downloads with the owner's real keys.
+# Live proof of R01TI3: a lab copy of the script (the three vuln feeds, ThreatFox and the reload removed, curl wrapped to use the lab proxy) runs the Feodo, URLhaus and OTX downloads with the owner's real keys.
 # The keys are only ever read from the files named by the arguments (never printed, never an argument value); the scans at the end look for them in ps, /proc, the journal, the logs and the work tree.
 set -uo pipefail
 PATH=/usr/bin:/bin
@@ -36,7 +36,7 @@ exec /usr/bin/curl --proxy "$PROXY" --suppress-connect-headers "\$@"
 WRAP
 chmod 0755 "$CURL_WRAPPER"
 sed -e "s|^readonly CURL=.*|readonly CURL=$CURL_WRAPPER|" \
-    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' "$SCRIPT" >"$RENDERED"
+    -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_threatfox$/d' "$SCRIPT" >"$RENDERED"
 chmod 0755 "$RENDERED"
 check "the lab copy runs only the three intel feeds" "$(grep -c '^run_feed fetch_' "$RENDERED")" 3
 

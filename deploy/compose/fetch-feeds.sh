@@ -5,7 +5,7 @@
 # staging directory, kills every process of the child through a per-run cgroup v2 cgroup.kill written by root (a stopper of uid 61199 cannot stop it), hashes ITS OWN file and renames it.
 # An archive is accepted only if its x-goog-hash md5 (same response) matches. No feed publishes a SHA-256: the pin proves the file is the one this script fetched, not that the source is honest.
 # A feed that fails leaves its files and the others untouched; every feed is tried and the exit status is non-zero if one failed. A rerun with unchanged content rewrites nothing and sends no SIGHUP.
-# Threat-intel feeds (R01TI3): Feodo, URLhaus (abuse.ch Auth-Key) and the OTX subscribed pulses go to intel-feeds/ with a .pin (sha256, bytes, fetch time) each, no SIGHUP (the intel service re-reads its files).
+# Threat-intel feeds (R01TI3): Feodo, URLhaus and ThreatFox (abuse.ch Auth-Key; ThreatFox is a zip of one member, inflated in the sandbox) and the OTX subscribed pulses go to intel-feeds/ with a .pin (sha256, bytes, fetch time) each, no SIGHUP (the intel service re-reads its files).
 # No feed publishes a SHA-256 for these either: the pin proves the file is the one this script fetched. A key file is root 0600 under secrets/, read once through its descriptor; the key reaches the
 # unprivileged curl only as a --config on a pipe (never argv, environment, a log line or the pin), every curl message of a keyed download is replaced by a fixed text, and a feed with no key file is skipped by name.
 set -euo pipefail
@@ -44,6 +44,8 @@ readonly TIMEOUT=/usr/bin/timeout
 readonly SETSID=/usr/bin/setsid
 readonly PGREP=/usr/bin/pgrep
 readonly HEAD=/usr/bin/head
+readonly TAIL=/usr/bin/tail
+readonly OD=/usr/bin/od
 readonly GETENT=/usr/bin/getent
 readonly AWK=/usr/bin/awk
 readonly SUBUID_FILE=/etc/subuid
@@ -60,7 +62,8 @@ readonly JQ=/usr/bin/jq
 readonly DATE=/usr/bin/date
 readonly UNSHARE=/usr/bin/unshare
 readonly MOUNT=/usr/bin/mount
-readonly FIND=/usr/bin/find
+readonly PERL=/usr/bin/perl
+readonly TRUE_BIN=/usr/bin/true
 readonly STAT=/usr/bin/stat
 readonly READLINK=/usr/bin/readlink
 readonly BASH_BIN=/bin/bash
@@ -70,9 +73,12 @@ readonly SANDBOX_OPTIONAL_TARGETS=(/var/crash /run/screen /run/cloud-init/tmp)
 readonly MQUEUE_TARGET=/dev/mqueue
 readonly SANDBOX_TMPFS_SIZE=64m
 readonly SANDBOX_TMPFS_INODES=4096
-readonly PROBE_FILE=/run/ostyr-fetch-feeds/probe
-readonly PROBE_CAP_BYTES=8192
-readonly PROBE_SECONDS=60
+readonly PREFLIGHT_SECONDS=60
+readonly MOUNTINFO=/proc/self/mountinfo
+readonly MAX_MOUNTS=8192
+readonly MOUNT_LINE_RE='^[^ ]+ [^ ]+ [^ ]+ [^ ]+ ([^ ]+) ([^ ]+) '
+readonly SHARED_MOUNT_RE=' (shared|master):'
+readonly READONLY_PROGRAM='my $attr = pack("Q4", 1, 0, 0, 0); my $path = "/"; my $done = syscall(442, -100, $path, 0x8000, $attr, length $attr); $done == 0 or die "mount_setattr: $!\n";'
 readonly CGROUP_ROOT=/sys/fs/cgroup
 readonly CGROUP_PARENT="$CGROUP_ROOT/ostyr-fetch-feeds"
 readonly CGROUP_LEAF="$CGROUP_PARENT/run"
@@ -86,9 +92,15 @@ readonly EPSS_CURRENT_URL=https://epss.empiricalsecurity.com/epss_scores-current
 readonly EPSS_LOCATION_RE='^epss_scores-[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.gz$'
 readonly FEODO_URL=https://feodotracker.abuse.ch/downloads/ipblocklist.csv
 readonly URLHAUS_KEYED_URL=https://urlhaus-api.abuse.ch/v2/files/exports/@KEY@/recent.csv
+readonly THREATFOX_KEYED_URL=https://threatfox-api.abuse.ch/v2/files/exports/@KEY@/full.csv.zip
 readonly OTX_BASE_URL=https://otx.alienvault.com/api/v1/pulses/subscribed
 readonly FEODO_HEADER_LINE='"first_seen_utc","dst_ip","dst_port","c2_status","last_online","malware"'
 readonly URLHAUS_HEADER_LINE='# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter'
+readonly THREATFOX_HEADER_LINE='# "first_seen_utc","ioc_id","ioc_value","ioc_type","threat_type","fk_malware","malware_alias","malware_printable","last_seen_utc","confidence_level","is_compromised","reference","tags","anonymous","reporter"'
+readonly ZIP_START_BYTES=4
+readonly ZIP_START_HEX=504b0304
+readonly ZIP_END_BYTES=22
+readonly ZIP_END_RE='^504b05060000000001000100[0-9a-f]{16}0000$'
 readonly KEY_RE='^[A-Za-z0-9]{1,128}$'
 readonly OTX_SINCE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$'
 readonly BROWSER_AGENT='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
@@ -99,6 +111,8 @@ readonly EPSS_CAP_BYTES=134217728
 readonly REDIRECT_CAP_BYTES=4096
 readonly FEODO_CAP_BYTES=8388608
 readonly URLHAUS_CAP_BYTES=67108864
+readonly THREATFOX_ZIP_CAP_BYTES=67108864
+readonly THREATFOX_CAP_BYTES=134217728
 readonly OTX_PAGE_CAP_BYTES=8388608
 readonly OTX_DOCUMENT_CAP_BYTES=67108864
 readonly NEXT_CAP_BYTES=2048
@@ -111,6 +125,7 @@ readonly OTX_PAGE_LIMIT=50
 readonly MAX_OTX_PAGES=20
 readonly OTX_WINDOW_DAYS=30
 readonly URLHAUS_MAX_TIME_SECONDS=600
+readonly THREATFOX_MAX_TIME_SECONDS=600
 readonly OTX_PAGE_SECONDS=120
 readonly OTX_TOTAL_SECONDS=900
 readonly JQ_SECONDS=60
@@ -139,7 +154,6 @@ changed=0
 failures=0
 redact_errors=0
 key_text=""
-child_accepted_status=0
 
 say() {
     printf 'fetch-feeds: %s\n' "$*"
@@ -219,16 +233,73 @@ sandbox_mount_type() {
     "$STAT" -f -c '%T' -- "$1"
 }
 
+load_mounts() {
+    mapfile -t -n "$((MAX_MOUNTS + 1))" mount_lines <"$MOUNTINFO" || { complain "cannot read $MOUNTINFO: refusing to run"; return 1; }
+    (( ${#mount_lines[@]} > 0 )) || { complain "$MOUNTINFO is empty: refusing to run"; return 1; }
+    (( ${#mount_lines[@]} <= MAX_MOUNTS )) || { complain "$MOUNTINFO holds more than $MAX_MOUNTS mounts: refusing to run"; return 1; }
+}
+
+refuse_shared_mounts() {
+    local mount_lines line
+    load_mounts || return 1
+    for line in "${mount_lines[@]}"; do
+        [[ ! "${line%% - *}" =~ $SHARED_MOUNT_RE ]] || { complain "a mount of the sandbox is still tied to the host, refusing to run: ${line%% - *}"; return 1; }
+    done
+}
+
+is_listed() {
+    local wanted="$1" entry unlisted=1
+    shift
+    for entry in "$@"; do
+        [[ "$entry" != "$wanted" ]] || unlisted=0
+    done
+    return "$unlisted"
+}
+
+require_private_mounts() {
+    local mount_lines line point options target count root_is_readonly=0 writable=()
+    load_mounts || return 1
+    for line in "${mount_lines[@]}"; do
+        [[ "$line" =~ $MOUNT_LINE_RE ]] || { complain "$MOUNTINFO holds a line of an unknown form: refusing to run"; return 1; }
+        point="${BASH_REMATCH[1]}"
+        options="${BASH_REMATCH[2]}"
+        if [[ ",$options," == *,ro,* ]]; then
+            [[ "$point" != / ]] || root_is_readonly=1
+        elif is_listed "$point" "$@"; then
+            writable+=("$point")
+        else
+            complain "a mount is still writable in the sandbox, refusing to run: $point"
+            return 1
+        fi
+    done
+    (( root_is_readonly == 1 )) || { complain "$MOUNTINFO holds no read-only entry for /: refusing to run"; return 1; }
+    for target in "$@"; do
+        count=0
+        for point in "${writable[@]}"; do
+            [[ "$point" != "$target" ]] || count=$((count + 1))
+        done
+        (( count == 1 )) || { complain "the private mount over $target is seen writable $count times, not once: refusing to run"; return 1; }
+    done
+}
+
 sandbox_child() {
-    local target targets
+    local target targets writable own_namespace first_namespace
     shift
     [[ "${1:-}" == -- ]] || { complain "the sandbox mode needs -- before the command"; return 1; }
     shift
-    [[ "$("$READLINK" -- /proc/self/ns/mnt)" != "$("$READLINK" -- /proc/1/ns/mnt)" ]] \
-        || { complain "the sandbox mode runs outside a new mount namespace: refusing to run"; return 1; }
+    own_namespace="$("$READLINK" -- /proc/self/ns/mnt)" && first_namespace="$("$READLINK" -- /proc/1/ns/mnt)" || { complain "cannot read the mount namespaces: refusing to run"; return 1; }
+    [[ "$own_namespace" != "$first_namespace" ]] || { complain "the sandbox mode runs outside a new mount namespace: refusing to run"; return 1; }
     cd / || { complain "cannot enter the root directory: refusing to run"; return 1; }
     [[ "$(pwd -P)" == / ]] || { complain "the working directory is not the root directory: refusing to run"; return 1; }
+    refuse_shared_mounts || return 1
     mapfile -t targets < <(sandbox_targets)
+    writable=("${targets[@]}" "$MQUEUE_TARGET")
+    clean "$PERL" -e "$READONLY_PROGRAM" || { complain "cannot make every mount of the sandbox read-only: refusing to run"; return 1; }
+    if [[ -d "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then
+        "$MOUNT" -n --bind "$STAGE_DIR" "$STAGE_DIR" || { complain "cannot bind the staging directory in the sandbox: refusing to run"; return 1; }
+        "$MOUNT" -n -o remount,bind,rw,nosuid,nodev,noexec none "$STAGE_DIR" || { complain "cannot make the staging directory writable in the sandbox: refusing to run"; return 1; }
+        writable+=("$STAGE_DIR")
+    fi
     for target in "${targets[@]}"; do
         "$MOUNT" -n -t tmpfs -o "size=$SANDBOX_TMPFS_SIZE,nr_inodes=$SANDBOX_TMPFS_INODES,mode=1777,nosuid,nodev,noexec" tmpfs "$target" \
             || { complain "cannot mount a private tmpfs over $target: refusing to run"; return 1; }
@@ -238,6 +309,7 @@ sandbox_child() {
         [[ "$(sandbox_mount_type "$target")" == tmpfs ]] || { complain "$target is not a private tmpfs after the mount: refusing to run"; return 1; }
     done
     [[ "$(sandbox_mount_type "$MQUEUE_TARGET")" == mqueue ]] || { complain "$MQUEUE_TARGET is not a private mqueue after the mount: refusing to run"; return 1; }
+    require_private_mounts "${writable[@]}" || return 1
     exec "$ENV_BIN" -i PATH="$FIXED_PATH" "$@"
 }
 
@@ -246,7 +318,7 @@ cleanup() {
     if reap_leaf; then
         rm -rf --one-file-system -- "$STAGE_DIR"
     fi
-    rm -f -- "$HEADERS_FILE" "$ERROR_FILE" "$PROBE_FILE"
+    rm -f -- "$HEADERS_FILE" "$ERROR_FILE"
 }
 
 [ "$(id -u)" -eq 0 ] || { complain "run as root"; exit 1; }
@@ -292,21 +364,10 @@ prepare_lock() {
 }
 
 sandbox_preflight() {
-    local listing expected unexpected target targets
-    [[ -x "$UNSHARE" && -x "$MOUNT" && -x "$FIND" ]] \
-        || { complain "$UNSHARE, $MOUNT or $FIND is missing: cannot create a private mount and IPC namespace for uid $FETCH_UID: refusing to run"; return 1; }
-    child_accepted_status=1
-    run_capped "$PROBE_SECONDS" "$DEV_NULL" "$PROBE_FILE" "$PROBE_CAP_BYTES" "$FIND" / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print \
-        || { child_accepted_status=0; complain "cannot create a private mount and IPC namespace for uid $FETCH_UID, or its writable directories could not be listed: refusing to run"; return 1; }
-    child_accepted_status=0
-    listing="$(tr -c '[:print:]\n' '?' <"$PROBE_FILE")" || return 1
-    expected="$(sandbox_targets)"
-    unexpected="$(grep -vxF -f <(printf '%s\n%s\n' "$expected" "$MQUEUE_TARGET") <<<"$listing" | head -n 1)" || true
-    [[ -z "$unexpected" ]] || { complain "uid $FETCH_UID can write $unexpected outside its private mounts: refusing to run"; return 1; }
-    mapfile -t targets <<<"$expected"
-    for target in "${targets[@]}" "$MQUEUE_TARGET"; do
-        grep -qxF -- "$target" <<<"$listing" || { complain "the private mount over $target is not seen by uid $FETCH_UID (the sandbox said: $(error_text)): refusing to run"; return 1; }
-    done
+    [[ -x "$UNSHARE" && -x "$MOUNT" && -x "$PERL" ]] \
+        || { complain "$UNSHARE, $MOUNT or $PERL is missing: cannot create a private mount and IPC namespace for uid $FETCH_UID: refusing to run"; return 1; }
+    run_capped "$PREFLIGHT_SECONDS" "$DEV_NULL" "$DEV_NULL" 0 "$TRUE_BIN" \
+        || { complain "the sandbox of uid $FETCH_UID (private mounts, every other file system read-only) cannot be made: refusing to run"; return 1; }
 }
 
 prepare_directories() {
@@ -316,9 +377,8 @@ prepare_directories() {
     [[ -x "$JQ" ]] || { complain "$JQ is missing (install the jq package): refusing to run"; return 1; }
     require_cgroup2 || return 1
     new_leaf || return 1
-    reap_leaf || return 1
-    rm -rf --one-file-system -- "$STAGE_DIR"
     find "$FEEDS_DIR" -maxdepth 1 -name "${TEMP_PREFIX}*" -type f -delete
+    new_stage || return 1
     sandbox_preflight || return 1
 }
 
@@ -391,12 +451,12 @@ run_capped() {
     : >"$ERROR_FILE"
     start_watchdog "$seconds"
     set +e
-    { fetch_uid_command "$seconds" "$@" <"$input" 2>&1 1>&3 3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1 \
+    { fetch_uid_command "$seconds" "$@" <"$input" 2>&1 1>&3 3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1 \
         | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$((cap + 1))" >"$output"
     statuses=("${PIPESTATUS[@]}")
     set -e
     stop_watchdog
-    [[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq "$child_accepted_status" ) && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
+    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1; complain "child or reader failed (status ${statuses[0]}, ${statuses[1]}; 124 or 137 is a deadline): $(error_text)"; }
     reap_leaf || failed=1
     (( failed == 0 )) || return 1
     size="$(stat -c '%s' -- "$output")" || return 1
@@ -666,6 +726,50 @@ fetch_urlhaus() {
     stamp_success urlhaus
 }
 
+hex_text() {
+    "$OD" -An -v -tx1 | tr -d ' \n'
+}
+
+require_single_member_zip() {
+    local label="$1" file="$2" start end
+    start="$("$HEAD" -c "$ZIP_START_BYTES" -- "$file" | hex_text)" || return 1
+    end="$("$TAIL" -c "$ZIP_END_BYTES" -- "$file" | hex_text)" || return 1
+    [[ "$start" == "$ZIP_START_HEX" && "$end" =~ $ZIP_END_RE ]] || { complain "$label: the download is not a whole zip archive of exactly one member: the old file stays"; return 1; }
+}
+
+unpack_threatfox() {
+    local zip_copy="$1" own_copy="$2" status=0 size
+    run_capped "$SMALL_MAX_TIME_SECONDS" "$zip_copy" "$own_copy" "$THREATFOX_CAP_BYTES" "$GZIP" -dc || status=1
+    if (( status != 0 )); then
+        size="$(stat -c '%s' -- "$own_copy")" || return 1
+        if (( size > THREATFOX_CAP_BYTES )); then
+            complain "threatfox.csv: the unpacked export passes its cap of $THREATFOX_CAP_BYTES bytes: the old file stays"
+        else
+            complain "threatfox.csv: the archive was not unpacked (gzip refused it, or its deadline passed): the old file stays"
+        fi
+    fi
+    (( status == 0 ))
+}
+
+fetch_threatfox() {
+    local zip_copy own_copy status=0 display_url="${THREATFOX_KEYED_URL//@KEY@/<key>}"
+    polite_skip threatfox && return 0
+    load_key_or_skip threatfox.csv "$ABUSECH_KEY_FILE" || status=$?
+    (( status != 2 )) || return 0
+    (( status == 0 )) || return 1
+    say "threatfox.csv: fetching $display_url"
+    require_intel_dir || return 1
+    refuse_unsafe_destination "$INTEL_DIR/threatfox.csv" && refuse_unsafe_destination "$INTEL_DIR/threatfox.pin" || return 1
+    zip_copy="$(new_temp)" && own_copy="$(new_temp)" || return 1
+    stage_fetch_keyed "$display_url" "$THREATFOX_ZIP_CAP_BYTES" "$THREATFOX_MAX_TIME_SECONDS" "$zip_copy" abusech "$THREATFOX_KEYED_URL" || return 1
+    require_status 200 threatfox.csv || return 1
+    require_single_member_zip threatfox.csv "$zip_copy" || return 1
+    unpack_threatfox "$zip_copy" "$own_copy" || return 1
+    require_header_line threatfox.csv "$own_copy" "$THREATFOX_HEADER_LINE" || return 1
+    publish_intel threatfox.csv threatfox.pin "$own_copy" || return 1
+    stamp_success threatfox
+}
+
 otx_seconds() {
     local started="$1" limit="$2" remaining
     remaining=$((OTX_TOTAL_SECONDS - (SECONDS - started)))
@@ -757,6 +861,7 @@ run_feed fetch_kev
 run_feed fetch_epss
 run_feed fetch_feodo
 run_feed fetch_urlhaus
+run_feed fetch_threatfox
 run_feed fetch_otx
 if [[ "$changed" -eq 1 ]]; then
     run_feed reload_vuln
