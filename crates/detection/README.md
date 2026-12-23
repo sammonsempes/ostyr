@@ -2,6 +2,10 @@
 
 Stream detection service: events from NATS JetStream through the correlation rules into the alert store, and, with a `retro` section, a scheduled retro run over ClickHouse that raises alerts for the base rules tagged `ostyr.retro`.
 
+## Late events
+
+An event more than 60 s older than the newest event of its tenant is late: its host was cut off, held back by the rate limit, or another clock runs ahead. A rule that one event can satisfy (`event_count` with `gte: 1`, as every shipped rule) judges it like any other, whatever its age, and the alert carries the event's own time. A rule that needs several events misses it for now: the service counts it and logs `late events not judged by a rule over several events`.
+
 ## Retro settings
 
 ```yaml

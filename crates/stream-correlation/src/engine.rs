@@ -4,7 +4,7 @@ use crate::dedupe::dedupe_spec;
 use crate::exceptions::suppress;
 use crate::field::{entity_text, event_time_ms, field_texts, group_key, HOST_FIELD, USER_FIELD, VALUE_SEPARATOR};
 use crate::ruleset::RuleSet;
-use crate::window::{observe, Alert, Counters, Hit, RuleState, State, LATENESS_MS};
+use crate::window::{build_alert, holds, observe, Alert, Counters, DedupeSpec, Hit, RuleState, State, LATENESS_MS};
 use core_config::reload::{current_config, ReloadEngine};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -75,7 +75,15 @@ pub struct Observation<'a> {
 }
 
 
-fn observe_rule(rule: &CorrelationRule, observation: &Observation, state: &mut RuleState, counters: &mut Counters) -> Option<Alert> {
+struct RuleHit {
+    group: String,
+    hit: Hit,
+    dedupe: Option<DedupeSpec>,
+}
+
+
+/// What the event gives one correlation rule; `None` when no base rule matched or the event lacks a field the rule needs.
+fn hit_of(rule: &CorrelationRule, observation: &Observation) -> Option<RuleHit> {
     let positions: Vec<usize> = rule
         .rules
         .iter()
@@ -89,18 +97,44 @@ fn observe_rule(rule: &CorrelationRule, observation: &Observation, state: &mut R
         group_key(observation.event, &rule.group_by)
     };
     let measured = hit_value(rule, observation.event);
-    key.zip(measured).and_then(|(group, value)| {
-        let hit = Hit {
+    key.zip(measured).map(|(group, value)| RuleHit {
+        group,
+        hit: Hit {
             timestamp_ms: observation.timestamp_ms,
             event_id: observation.event_id.to_string(),
             rules: positions,
             value,
             host_name: entity_text(observation.event, HOST_FIELD),
             user_name: entity_text(observation.event, USER_FIELD),
-        };
-        let dedupe = rule.dedupe.as_ref().map(|dedupe| dedupe_spec(dedupe, observation.event));
-        observe(rule, state, counters, &group, hit, dedupe)
+        },
+        dedupe: rule.dedupe.as_ref().map(|dedupe| dedupe_spec(dedupe, observation.event)),
     })
+}
+
+
+fn observe_rule(rule: &CorrelationRule, observation: &Observation, state: &mut RuleState, counters: &mut Counters) -> Option<Alert> {
+    hit_of(rule, observation).and_then(|found| observe(rule, state, counters, &found.group, found.hit, found.dedupe))
+}
+
+
+/// One late event against one rule, no window read: `None` without a hit, `Some(None)` when this hit alone does not satisfy the rule.
+fn judge_alone(rule: &CorrelationRule, observation: &Observation) -> Option<Option<Alert>> {
+    hit_of(rule, observation).map(|found| {
+        let hits = [found.hit];
+        holds(rule, &hits).then(|| build_alert(rule, &found.group, &hits, found.dedupe))
+    })
+}
+
+
+/// Judges a late event alone, windows and watermark untouched; it counts as `late` once when a rule that needs several events had a hit.
+fn process_late(counters: &mut Counters, rules: &RuleSet, observation: &Observation) -> Vec<Alert> {
+    let verdicts: Vec<Option<Alert>> = rules.correlations.iter().filter_map(|rule| judge_alone(rule, observation)).collect();
+    if verdicts.iter().any(Option::is_none) {
+        counters.late = counters.late.saturating_add(1);
+    }
+    let alerts: Vec<Alert> = verdicts.into_iter().flatten().collect();
+    counters.alerts = counters.alerts.saturating_add(alerts.len() as u64);
+    alerts
 }
 
 
@@ -119,7 +153,7 @@ fn process_valid(state: &mut State, rules: &RuleSet, observation: &Observation) 
 }
 
 
-/// The one production step: syncs the windows with the rules, counts the event and feeds it to every correlation rule; the corpus replay runs it too.
+/// The one production step: syncs the windows with the rules, counts the event and feeds it to every correlation rule, a late event outside the windows; the corpus replay runs it too.
 pub fn step(state: &mut State, rules: &RuleSet, event_id: &str, event: &Value) -> Vec<Alert> {
     sync_state(state, rules);
     state.counters.processed = state.counters.processed.saturating_add(1);
@@ -127,11 +161,6 @@ pub fn step(state: &mut State, rules: &RuleSet, event_id: &str, event: &Value) -
         Err(error) => {
             warn!(%error, event_id, "event ignored: no usable timestamp");
             state.counters.invalid = state.counters.invalid.saturating_add(1);
-            Vec::new()
-        }
-        Ok(timestamp_ms) if is_late(state, timestamp_ms) => {
-            debug!(event_id, timestamp_ms, "event ignored: later than the allowed lateness");
-            state.counters.late = state.counters.late.saturating_add(1);
             Vec::new()
         }
         Ok(timestamp_ms) => {
@@ -143,13 +172,18 @@ pub fn step(state: &mut State, rules: &RuleSet, event_id: &str, event: &Value) -
                 timestamp_ms,
                 matched: &matched,
             };
-            process_valid(state, rules, &observation)
+            if is_late(state, timestamp_ms) {
+                debug!(event_id, timestamp_ms, "late event, judged alone");
+                process_late(&mut state.counters, rules, &observation)
+            } else {
+                process_valid(state, rules, &observation)
+            }
         }
     }
 }
 
 
-/// Feeds one ECS event to every correlation rule and returns the alerts it triggers; an event without a usable `@timestamp`, or older than the lateness, is counted and ignored.
+/// Feeds one ECS event to every correlation rule and returns the alerts it triggers; one without a usable `@timestamp` is counted and ignored, a late one is judged alone.
 pub fn process_event(engine: &Engine, event_id: &str, event: &Value) -> Vec<Alert> {
     let rules = current_config(&engine.rules);
     let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);

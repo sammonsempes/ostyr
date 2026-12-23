@@ -394,7 +394,7 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
                 warn!(tenant, refused, cap, "alerts over the per-batch cap were refused");
             }
             if late > 0 {
-                warn!(tenant, late, "events dropped as later than the allowed lateness");
+                warn!(tenant, late, "late events not judged by a rule over several events");
             }
             detector.late.fetch_add(late, Ordering::SeqCst);
             detector.refused.fetch_add(refused as u64, Ordering::SeqCst);

@@ -8,10 +8,7 @@ use std::collections::BTreeMap;
 use stream_correlation::correlation::{Comparison, Threshold};
 use stream_correlation::engine::snapshot;
 use stream_correlation::field::event_time_ms;
-use stream_correlation::window::{compare, LATENESS_MS, MAX_EVENTS_PER_GROUP, MAX_GROUPS_PER_RULE};
-
-
-const MILLIS_PER_SECOND: i64 = 1000;
+use stream_correlation::window::{compare, MAX_EVENTS_PER_GROUP, MAX_GROUPS_PER_RULE};
 
 
 const BELOW: u64 = 2;
@@ -31,9 +28,6 @@ const WIDE_THRESHOLD: &str = "title: Never\nid: never\ncorrelation:\n  type: eve
 
 const UNGROUPED: &str =
     "title: Global\nid: global\ncorrelation:\n  type: event_count\n  rules: [failed-login]\n  timespan: 5m\n  condition:\n    gte: 2\n";
-
-
-const LATE_SECONDS: i64 = 1000;
 
 
 fn brute() -> Result<Bench, Box<dyn std::error::Error>> {
@@ -196,24 +190,6 @@ fn temporal_ordered_needs_the_listed_order() -> TestResult {
     let alert = alerts.first().ok_or("no alert")?;
     assert_eq!(alert.rule_id, "dropper");
     assert_eq!(alert.event_ids, vec!["a", "b", "d"]);
-    Ok(())
-}
-
-
-#[test]
-fn late_events_are_counted_and_ignored() -> TestResult {
-    let bench = brute()?;
-    assert!(feed(&bench.engine, &failed_login(LATE_SECONDS, "a", "h1")).is_empty());
-    let lateness_seconds = LATENESS_MS / MILLIS_PER_SECOND;
-    assert!(feed(&bench.engine, &failed_login(LATE_SECONDS - lateness_seconds - 1, "late", "h1")).is_empty());
-    assert_eq!(snapshot(&bench.engine).counters.late, 1);
-    assert!(feed(&bench.engine, &failed_login(LATE_SECONDS - lateness_seconds, "edge", "h1")).is_empty());
-    assert_eq!(snapshot(&bench.engine).counters.late, 1);
-    let alerts = feed(&bench.engine, &failed_login(LATE_SECONDS, "b", "h1"));
-    assert_eq!(
-        alerts.first().map(|alert| alert.event_ids.clone()),
-        Some(vec!["edge".to_string(), "a".to_string(), "b".to_string()])
-    );
     Ok(())
 }
 

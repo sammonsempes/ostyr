@@ -75,13 +75,16 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use stream_correlation::engine::{process_event, snapshot};
 use stream_correlation::level::Level;
+use stream_correlation::window::Alert;
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 use tokio::runtime::{Builder, Runtime};
+use tracing::dispatcher::with_default;
+use tracing::Dispatch;
 use types::Handler;
 
 
@@ -154,6 +157,27 @@ correlation:
   condition:
     gte: 2
 ";
+
+
+const ID_TWICE: &str = "title: Id twice
+id: id-twice
+correlation:
+  type: event_count
+  rules:
+    - id-tool
+  timespan: 5m
+  condition:
+    gte: 2
+";
+
+
+const LATE_TEXT: &str = "late events not judged by a rule over several events";
+
+
+const TWO_HOURS_MS: i64 = 7_200_000;
+
+
+const SECOND_MS: i64 = 1000;
 
 
 const NOT_WHOAMI: &str = "title: Id
@@ -1300,6 +1324,25 @@ fn ids_of(path: &Path) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
 }
 
 
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+fn captured_logs(action: impl FnOnce() -> Result<(), core_config::types::BoxError>) -> Result<String, Box<dyn Error + Send + Sync>> {
+    LazyLock::force(&ANCHOR);
+    let captured = Shared::default();
+    let writer = captured.clone();
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    with_default(&dispatch, action)?;
+    text_of(&captured)
+}
+
+
 fn earlier(payload: &str) -> String {
     payload.replace("T10:00:", "T08:00:")
 }
@@ -1357,13 +1400,67 @@ fn a_retry_ends_when_the_service_stops_at_the_attempt_cap_or_with_no_attempt() -
 
 #[test]
 fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
-    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let late_batch = documents(&[earlier(&whoami("e2", 1)), earlier(&whoami("e3", TWO))]);
+    let once = bench(&[WHOAMI, SEEN_ONCE])?;
+    let judged = default_gear(&once);
+    detect_batch(&judged.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let quiet = captured_logs(|| detect_batch(&judged.detector, "a", &late_batch))?;
+    assert_eq!(judged.detector.late.load(Ordering::SeqCst), 0);
+    let records = records_of(&judged.output)?;
+    assert_eq!(records.len(), THREE);
+    let times: Vec<i64> = records.iter().map(|record| record.last_ms).collect();
+    let on_time = *times.first().ok_or("no record")?;
+    assert_eq!(
+        times,
+        [
+            on_time,
+            on_time - TWO_HOURS_MS + SECOND_MS,
+            on_time - TWO_HOURS_MS + SECOND_MS + SECOND_MS
+        ]
+    );
+    assert!(!quiet.contains(LATE_TEXT), "{quiet}");
+    let twice = bench(&[WHOAMI, SEEN_TWICE])?;
+    let missed = default_gear(&twice);
+    detect_batch(&missed.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    assert_eq!(missed.detector.late.load(Ordering::SeqCst), 0);
+    let warned = captured_logs(|| detect_batch(&missed.detector, "a", &late_batch))?;
+    assert_eq!(missed.detector.late.load(Ordering::SeqCst), TWO as u64);
+    assert!(records_of(&missed.output)?.is_empty());
+    let line = warned.lines().find(|line| line.contains(LATE_TEXT)).ok_or("no warning")?;
+    assert!(
+        line.contains("WARN") && line.contains("tenant=\"a\"") && line.contains("late=2"),
+        "{line}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_redelivered_late_batch_gives_the_same_alerts_and_a_failed_commit_restores_the_state() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE, NOT_WHOAMI, ID_TWICE])?;
     let gear = default_gear(&bench);
     detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let batch = documents(&[
+        earlier(&whoami("e2", 1)),
+        earlier(&whoami("e3", TWO)),
+        earlier(&event_text("e4", "/usr/bin/id", 1, "")),
+    ]);
+    let engine = engine_for(&gear.detector, "a")?;
+    let before = snapshot(&engine);
+    gear.fail.store(true, Ordering::SeqCst);
+    assert!(detect_batch(&gear.detector, "a", &batch).is_err());
+    assert_eq!(snapshot(&engine), before);
     assert_eq!(gear.detector.late.load(Ordering::SeqCst), 0);
-    detect_batch(&gear.detector, "a", &documents(&[earlier(&whoami("e2", 1)), earlier(&whoami("e3", TWO))]))?;
-    assert_eq!(gear.detector.late.load(Ordering::SeqCst), TWO as u64);
-    assert_eq!(records_of(&gear.output)?.len(), 1);
+    gear.fail.store(false, Ordering::SeqCst);
+    detect_batch(&gear.detector, "a", &batch)?;
+    let stored = records_of(&gear.output)?;
+    assert_eq!(stored.len(), THREE);
+    assert_eq!(gear.detector.late.load(Ordering::SeqCst), 1);
+    let ids = |alerts: Vec<Alert>| -> Vec<String> { alerts.into_iter().map(|alert| record_of("a", alert).id).collect() };
+    let again = ids(collect_alerts(&engine, &batch, &AtomicU64::new(0)));
+    assert_eq!(again, stored.iter().skip(1).map(|record| record.id.clone()).collect::<Vec<String>>());
+    detect_batch(&gear.detector, "a", &batch)?;
+    assert_eq!(records_of(&gear.output)?.len(), THREE);
     Ok(())
 }
 
