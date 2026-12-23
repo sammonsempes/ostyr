@@ -15,6 +15,7 @@ mkdir -p "$HOME" "$SCRATCH/bin"
 cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 echo "cargo $*" >>"$STUB_LOG"
+echo "cargo wrapper=${RUSTC_WRAPPER:-none} $*" >>"$WRAPPER_LOG"
 [ -z "${STUB_PLANT:-}" ] || mkdir -p .cargo
 [[ " $* " != *" --doc "* ]] || [ -z "${SCCACHE_POISON_AFTER_DOC:-}" ] || : >"$SCCACHE_POISONED"
 if [[ " $* " == *" clippy "* ]]; then
@@ -34,11 +35,8 @@ fi
 S
 cat >"$SCRATCH/bin/sccache" <<'S'
 #!/usr/bin/env bash
-if [ "${1:-}" = "--start-server" ]; then
-  echo "start tmpdir=${TMPDIR:-none}" >>"$SCCACHE_LOG"
-  : >"$SCCACHE_STARTED"
-fi
-if [ "${1:-}" = "rustc" ] && [ -e "${SCCACHE_POISONED:-/nonexistent}" ] && [ ! -e "$SCCACHE_STARTED" ]; then
+if [ "${1:-}" != rustc ]; then echo "sccache $*" >>"$SCCACHE_LOG"; fi
+if [ "${1:-}" = rustc ] && [ -e "${SCCACHE_POISONED:-/nonexistent}" ]; then
   echo "sccache: error: Failed to create temp dir /gone" >&2
   exit 2
 fi
@@ -46,7 +44,7 @@ exit 0
 S
 chmod +x "$SCRATCH/bin/cargo" "$SCRATCH/bin/sccache"
 export SCCACHE_LOG="$SCRATCH/sccache-log"
-export SCCACHE_STARTED="$SCRATCH/started"
+export WRAPPER_LOG="$SCRATCH/wrapper-log"
 export SCCACHE_POISONED="$SCRATCH/poisoned"
 export SCCACHE_PROBE_PAUSE=0
 cat >"$SCRATCH/bin/gate" <<S
@@ -503,11 +501,14 @@ declare_kernel
 echo y >plain.rs
 git add -A
 : >"$SCCACHE_LOG"
-rm -f "$SCCACHE_STARTED" "$SCCACHE_POISONED"
+: >"$WRAPPER_LOG"
+rm -f "$SCCACHE_POISONED"
 run_hook GATE_SCOPE=full SCCACHE_POISON_AFTER_DOC=1
-if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ] || ! grep -qE '^cargo \+nightly fmt --check --manifest-path' "$STUB_LOG"; then
-  echo "FAIL: a server whose temp dir vanished before the kernel step must be restarted once under the stable TMPDIR"
-  cat "$SCCACHE_LOG" "$SCRATCH/out"
+if [ -s "$SCCACHE_LOG" ] || [ "$(grep -cF 'has lost its temp directory: this gate goes on without the compile cache' "$SCRATCH/out")" != 1 ] ||
+  ! grep -qE '^cargo wrapper=none \+nightly fmt --check --manifest-path' "$WRAPPER_LOG" || ! grep -qE '^cargo wrapper=none .*clippy .*bpfel-unknown-none' "$WRAPPER_LOG" ||
+  ! grep -qE '^cargo wrapper=/.* --doc' "$WRAPPER_LOG" || ! grep -qF 'all steps passed' "$SCRATCH/out"; then
+  echo "FAIL: a server whose temp dir vanished before the kernel step must leave that step running without the wrapper"
+  cat "$SCCACHE_LOG" "$WRAPPER_LOG" "$SCRATCH/out"
   FAILS=$((FAILS + 1))
 fi
 

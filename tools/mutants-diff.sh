@@ -16,6 +16,7 @@ readonly MIN_TIMEOUT_SECONDS=60
 readonly MAX_TIMEOUT_SECONDS=3600
 readonly END_ATTEMPTS=100
 readonly END_PAUSE_SECONDS=0.1
+readonly CACHE_DEADLINE_SECONDS=120
 readonly NOTHING_TESTED="mutants-diff: 0 mutants tested for a non-empty diff: not a clean result"
 
 if [[ ! "$JOBS" =~ ^[1-9][0-9]?$ ]]; then
@@ -38,6 +39,12 @@ cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
 unset CARGO_TARGET_DIR
 unset RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_LLVM_COV CARGO_LLVM_COV_TARGET_DIR CARGO_LLVM_COV_BUILD_DIR LLVM_PROFILE_FILE
+
+# A compile cache server started here stays outside the series' unit, whose end would kill it under other trees' builds.
+if [[ -n "${RUSTC_WRAPPER:-}" ]] && ! timeout --kill-after=5 "$CACHE_DEADLINE_SECONDS" "$RUSTC_WRAPPER" rustc --version >/dev/null; then
+    echo "mutants-diff: $RUSTC_WRAPPER gave no answer: this series goes on without it" >&2
+    unset RUSTC_WRAPPER
+fi
 
 wrap=()
 if [[ "$(id -u)" = 0 ]] && command -v setpriv >/dev/null 2>&1; then
