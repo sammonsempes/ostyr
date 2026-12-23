@@ -7,12 +7,16 @@ use agent_windows::defender::{
     MIN_DEFENDER_INTERVAL_SECONDS, POWERSHELL_PATH, SCRIPT, STATUS_FIELDS,
 };
 use agent_windows::defender_parse::{action_name, parse_defender, refusal_reason};
-use agent_windows::defender_run::{defender_once, defender_refused_line, parsed_line, run_defender_rounds};
+use agent_windows::defender_run::{
+    defender_line, defender_once, defender_refused_line, finding_text, joined_parts, parsed_line, run_defender_rounds,
+};
 use agent_windows::error::{DefenderError, RunError};
 use agent_windows::model::{DefenderRefusal, RunEnd, RunRequest};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use siem_ingest::parse::check_message;
 use std::io;
 use std::sync::LazyLock;
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -90,6 +94,37 @@ const YEAR_2023: u32 = 2_023;
 
 
 const LINES: usize = 3;
+
+
+const DEFENDER_SECOND: i64 = 1_766_448_123;
+
+
+const DEFENDER_TIME: &str = "\"@timestamp\":\"2025-12-23T00:02:03Z\"";
+
+
+const FLAGS: [(&str, &str, &str); 6] = [
+    ("AMServiceEnabled", "am_service_enabled", "service"),
+    ("AntivirusEnabled", "antivirus_enabled", "antivirus"),
+    ("RealTimeProtectionEnabled", "real_time_protection_enabled", "real_time"),
+    ("BehaviorMonitorEnabled", "behavior_monitor_enabled", "behavior_monitor"),
+    ("IoavProtectionEnabled", "ioav_protection_enabled", "ioav"),
+    ("IsTamperProtected", "tamper_protected", "tamper"),
+];
+
+
+const LINE_LIMIT: usize = 524_288;
+
+
+const OUTPUT_CAP: usize = 65_536;
+
+
+const DEADLINE: u64 = 60;
+
+
+const LONG_MODE: usize = 41;
+
+
+const REFUSED_PAIRS: u64 = 3;
 
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -537,9 +572,9 @@ fn undecodable_and_malformed_output_is_refused_with_fixed_reasons() -> TestResul
     assert_eq!(refusal_of(format!("{}{MARKER}", base()).as_bytes())?, DefenderRefusal::Malformed);
     assert_eq!(refusal_reason(DefenderRefusal::Undecodable), "undecodable");
     assert_eq!(refusal_reason(DefenderRefusal::Malformed), "malformed");
-    let line = parsed_line(format!("{{{MARKER}").as_bytes());
+    let line = parsed_line(format!("{{{MARKER}").as_bytes(), OffsetDateTime::UNIX_EPOCH);
     assert!(!line.contains(MARKER));
-    assert!(line.contains("\"reason\":\"malformed\""));
+    assert!(line.contains("\"refused\":\"malformed\""));
     Ok(())
 }
 
@@ -559,6 +594,36 @@ fn action_names_follow_the_documented_numbers() -> TestResult {
 }
 
 
+fn no_time() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
+}
+
+
+fn defender_time() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(DEFENDER_SECOND).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+fn refused_state(reason: &str) -> Value {
+    json!({
+        "service": "unknown",
+        "antivirus": "unknown",
+        "real_time": "unknown",
+        "behavior_monitor": "unknown",
+        "ioav": "unknown",
+        "tamper": "unknown",
+        "folder_access": "unknown",
+        "refused": reason,
+    })
+}
+
+
+fn columns_of(root: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+    let line: Value = serde_json::from_str(&parsed_line(root.to_string().as_bytes(), OffsetDateTime::UNIX_EPOCH))?;
+    Ok(line.pointer("/ostyr/defender").ok_or("no defender columns")?.clone())
+}
+
+
 fn run_once(end: Result<RunEnd, RunError>, output: &[u8]) -> Result<Value, Box<dyn std::error::Error>> {
     let mut seen: Vec<(String, Vec<String>, usize, u64)> = Vec::new();
     assert!(*LOGGING);
@@ -573,7 +638,7 @@ fn run_once(end: Result<RunEnd, RunError>, output: &[u8]) -> Result<Value, Box<d
         sink(output);
         pending.take().unwrap_or(Err(RunError::Reader))
     };
-    let line = defender_once(&mut runner);
+    let line = defender_once(&mut runner, no_time);
     assert_eq!(seen.len(), 1);
     let (program, args, max_bytes, deadline) = seen.first().ok_or("no request")?;
     assert_eq!(program, POWERSHELL_PATH);
@@ -585,7 +650,7 @@ fn run_once(end: Result<RunEnd, RunError>, output: &[u8]) -> Result<Value, Box<d
 
 
 fn reason_of(line: &Value) -> Option<&str> {
-    line.pointer("/agent/event_refused/reason").and_then(Value::as_str)
+    line.pointer("/ostyr/defender/refused").and_then(Value::as_str)
 }
 
 
@@ -594,7 +659,8 @@ fn a_run_gives_one_state_line() -> TestResult {
     let line = run_once(Ok(RunEnd::Done), base().to_string().as_bytes())?;
     assert_eq!(line.pointer("/event/dataset"), Some(&json!("ostyr.windows.defender")));
     assert_eq!(line.pointer("/event/kind"), Some(&json!("state")));
-    assert_eq!(line.pointer("/defender/tamper_protected"), Some(&json!(true)));
+    assert_eq!(line.pointer("/ostyr/defender/tamper"), Some(&json!("on")));
+    assert!(line.pointer("/ostyr/defender/refused").is_none());
     Ok(())
 }
 
@@ -605,14 +671,19 @@ fn a_failed_run_is_one_refused_line_with_a_fixed_reason_and_no_values() -> TestR
     let cases = [
         (Ok(RunEnd::Deadline), "timeout"),
         (Ok(RunEnd::Failed(Some(1))), "exit_nonzero"),
-        (Ok(RunEnd::Failed(None)), "exit_nonzero"),
+        (Ok(RunEnd::Failed(None)), "no_exit_code"),
         (Ok(RunEnd::Capped), "oversized"),
         (Err(RunError::Reader), "run_failed"),
     ];
     cases.into_iter().try_for_each(|(end, reason)| {
         let line = run_once(end, partial.as_bytes())?;
         assert_eq!(reason_of(&line), Some(reason));
-        assert!(line.get("defender").is_none());
+        assert_eq!(line.pointer("/ostyr/defender"), Some(&refused_state(reason)));
+        assert_eq!(
+            line.pointer("/event"),
+            Some(&json!({"kind": "state", "dataset": "ostyr.windows.defender"}))
+        );
+        assert!(line.get("agent").is_none());
         Ok(())
     })
 }
@@ -622,7 +693,7 @@ fn a_failed_run_is_one_refused_line_with_a_fixed_reason_and_no_values() -> TestR
 fn an_unavailable_run_is_one_refused_line() -> TestResult {
     let line = run_once(Ok(RunEnd::Done), b"")?;
     assert_eq!(reason_of(&line), Some("defender_unavailable"));
-    assert!(defender_refused_line("x").contains("ostyr.windows.defender"));
+    assert!(defender_refused_line("x", OffsetDateTime::UNIX_EPOCH).contains("ostyr.windows.defender"));
     Ok(())
 }
 
@@ -639,7 +710,7 @@ fn an_interval_below_the_floor_is_refused_before_any_run() -> TestResult {
         lines += 1;
         Ok(())
     };
-    let refused = run_defender_rounds(SMALL_INTERVAL, 1, &mut runner, &mut |_| (), &mut sink);
+    let refused = run_defender_rounds(SMALL_INTERVAL, 1, &mut runner, &mut |_| (), &mut sink, no_time);
     assert!(matches!(refused, Err(DefenderError::IntervalBelowFloor)));
     assert_eq!(
         refused.err().map(|error| error.to_string()),
@@ -669,9 +740,11 @@ fn rounds_write_one_line_per_run_and_pause_between_runs_only() -> TestResult {
         &mut runner,
         &mut |seconds| pauses.push(seconds),
         &mut sink,
+        defender_time,
     )?;
     assert_eq!(done, RUNS);
     assert_eq!(written.len(), LINES);
+    assert!(written.iter().all(|line| line.contains(DEFENDER_TIME)), "{written:?}");
     assert_eq!(pauses, vec![MIN_DEFENDER_INTERVAL_SECONDS, MIN_DEFENDER_INTERVAL_SECONDS]);
     Ok(())
 }
@@ -681,11 +754,183 @@ fn rounds_write_one_line_per_run_and_pause_between_runs_only() -> TestResult {
 fn a_failing_sink_stops_the_rounds() -> TestResult {
     let mut runner = |_: &RunRequest<'_>, _: &mut dyn FnMut(&[u8])| Ok(RunEnd::Done);
     let mut sink = |_: &str| Err(io::Error::other("sink"));
-    let failed = run_defender_rounds(MIN_DEFENDER_INTERVAL_SECONDS, RUNS, &mut runner, &mut |_| (), &mut sink);
+    let failed = run_defender_rounds(MIN_DEFENDER_INTERVAL_SECONDS, RUNS, &mut runner, &mut |_| (), &mut sink, no_time);
     assert!(matches!(failed, Err(DefenderError::Sink(_))));
     assert_eq!(
         failed.err().map(|error| error.to_string()),
         Some("writing the defender line failed".to_string())
     );
+    Ok(())
+}
+
+
+#[test]
+fn a_whole_answer_gives_exactly_these_columns() -> TestResult {
+    let columns = columns_of(&rules_root(json!([GUID, GUID, "bad"]), json!([1, UNKNOWN_ACTION, 1]))?)?;
+    let expected = json!({
+        "service": "on",
+        "antivirus": "on",
+        "real_time": "off",
+        "behavior_monitor": "on",
+        "ioav": "on",
+        "tamper": "on",
+        "running_mode": "Normal",
+        "signature_updated": "2026-11-20T04:51:39.0000000Z",
+        "signature_age_days": SIGNATURE_AGE,
+        "folder_access": "disabled",
+        "asr_rules": format!("{GUID}:1:block,{GUID}:3:unknown"),
+        "asr_refused": 1,
+        "asr_over_limit": 0,
+        "unknown": "",
+    });
+    assert_eq!(columns, expected);
+    Ok(())
+}
+
+
+#[test]
+fn each_flag_fills_its_own_column_both_ways_and_a_missing_one_is_unknown() -> TestResult {
+    FLAGS.iter().try_for_each(|(source, field, column)| -> TestResult {
+        [true, false].into_iter().try_for_each(|alone| -> TestResult {
+            let mut root = base();
+            FLAGS
+                .iter()
+                .try_for_each(|(other, _, _)| set(&mut root, &format!("/status/{other}"), json!(alone ^ (other != source))))?;
+            let columns = columns_of(&root)?;
+            FLAGS.iter().for_each(|(_, _, name)| {
+                let word = if alone ^ (name != column) { "on" } else { "off" };
+                assert_eq!(columns.get(*name), Some(&json!(word)), "{name} for {source}");
+            });
+            Ok(())
+        })?;
+        let mut missing = base();
+        remove(&mut missing, "/status", source)?;
+        let unread = columns_of(&missing)?;
+        assert_eq!(unread.get(*column), Some(&json!("unknown")), "{source}");
+        assert_eq!(unread.get("unknown"), Some(&json!(format!("{field}:missing"))), "{source}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_value_that_was_not_read_is_absent_and_named() -> TestResult {
+    let cases = [
+        ("/status", "AMRunningMode", "running_mode", "am_running_mode:missing"),
+        (
+            "/status",
+            "AntivirusSignatureLastUpdated",
+            "signature_updated",
+            "antivirus_signature_last_updated:missing",
+        ),
+        (
+            "/status",
+            "AntivirusSignatureAge",
+            "signature_age_days",
+            "antivirus_signature_age:missing",
+        ),
+        ("/preference", "AttackSurfaceReductionRules_Ids", "asr_refused", "asr_rules:missing"),
+        ("/preference", "AttackSurfaceReductionRules_Ids", "asr_over_limit", "asr_rules:missing"),
+    ];
+    cases.into_iter().try_for_each(|(section, key, column, named)| -> TestResult {
+        let mut root = base();
+        remove(&mut root, section, key)?;
+        let columns = columns_of(&root)?;
+        assert!(columns.get(column).is_none(), "{key}");
+        assert_eq!(columns.get("unknown"), Some(&json!(named)), "{key}");
+        Ok(())
+    })?;
+    let mut folder = base();
+    remove(&mut folder, "/preference", "EnableControlledFolderAccess")?;
+    let columns = columns_of(&folder)?;
+    assert_eq!(columns.get("folder_access"), Some(&json!("unknown")));
+    assert_eq!(columns.get("unknown"), Some(&json!("controlled_folder_access:missing")));
+    set(&mut folder, "/preference", json!({"EnableControlledFolderAccess": AUDIT}))?;
+    assert_eq!(columns_of(&folder)?.get("folder_access"), Some(&json!("audit_mode")));
+    Ok(())
+}
+
+
+#[test]
+fn unread_fields_are_joined_by_commas() -> TestResult {
+    let mut root = base();
+    remove(&mut root, "/status", "AMServiceEnabled")?;
+    set(&mut root, "/status/AMRunningMode", json!("a\"b"))?;
+    let columns = columns_of(&root)?;
+    assert_eq!(columns.get("unknown"), Some(&json!("am_service_enabled:missing,am_running_mode:refused")));
+    Ok(())
+}
+
+
+#[test]
+fn a_mismatch_is_named_in_unknown_and_the_two_other_findings_are_their_counters() -> TestResult {
+    let mismatch = columns_of(&rules_root(json!([GUID, GUID]), json!([1]))?)?;
+    assert_eq!(mismatch.get("unknown"), Some(&json!("asr_rules:arrays_mismatch")));
+    assert_eq!(mismatch.get("asr_rules"), Some(&json!("")));
+    let over = columns_of(&rules_root(json!(vec![GUID; OVER_LIMIT]), json!(vec![1; OVER_LIMIT]))?)?;
+    assert_eq!(over.get("asr_over_limit"), Some(&json!(OVER_LIMIT)));
+    assert_eq!(over.get("unknown"), Some(&json!("")));
+    assert_eq!(finding_text(&json!("asr_rules_refused")), None);
+    assert_eq!(finding_text(&json!("another")), Some("findings:unmapped".to_owned()));
+    Ok(())
+}
+
+
+#[test]
+fn a_parser_field_without_a_column_is_named_unmapped() -> TestResult {
+    let mut fields: Map<String, Value> = parse_defender(base().to_string().as_bytes()).map_err(|refusal| format!("{refusal:?}"))?;
+    fields.insert("new_shield".to_owned(), json!(true));
+    let line: Value = serde_json::from_str(&defender_line(&fields, OffsetDateTime::UNIX_EPOCH))?;
+    assert_eq!(line.pointer("/ostyr/defender/unknown"), Some(&json!("new_shield:unmapped")));
+    assert!(!line.to_string().contains("\"new_shield\""));
+    assert_eq!(joined_parts(&json!({"id": "x"}), &["id", "action"]), "x:missing");
+    Ok(())
+}
+
+
+#[test]
+fn a_hostile_answer_leaves_no_text_of_its_own_in_the_line() -> TestResult {
+    let modes = [
+        format!("{MARKER}\"}},\"event\":{{\"kind\":\"alert\"}}"),
+        "M".repeat(LONG_MODE),
+        format!("{MARKER}\u{1b}[31m"),
+        format!("{MARKER},service:off"),
+    ];
+    modes.iter().try_for_each(|mode| -> TestResult {
+        let mut root = base();
+        set(&mut root, "/status/AMRunningMode", json!(mode))?;
+        let columns = columns_of(&root)?;
+        assert!(columns.get("running_mode").is_none());
+        assert_eq!(columns.get("unknown"), Some(&json!("am_running_mode:refused")));
+        assert!(!columns.to_string().contains(MARKER));
+        Ok(())
+    })?;
+    let ids = json!([format!("{GUID}:9"), "75668c1f-73b5-4cf0-bb93-3ecf5cb7cc8\u{0430}", GUID, GUID]);
+    let columns = columns_of(&rules_root(ids, json!([1, 1, OVER_ACTION, 1]))?)?;
+    assert_eq!(columns.get("asr_rules"), Some(&json!(format!("{GUID}:1:block"))));
+    assert_eq!(columns.get("asr_refused"), Some(&json!(REFUSED_PAIRS)));
+    Ok(())
+}
+
+
+#[test]
+fn the_time_of_a_defender_line_is_read_once_the_run_ended() -> TestResult {
+    let mut ended: Option<OffsetDateTime> = None;
+    let mut runner = |_: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| {
+        sink(base().to_string().as_bytes());
+        ended = Some(OffsetDateTime::now_utc());
+        Ok(RunEnd::Done)
+    };
+    let line = defender_once(&mut runner, OffsetDateTime::now_utc);
+    let taken = check_message(line.as_bytes(), LINE_LIMIT)?;
+    let run_end = ended.ok_or("no run")?;
+    assert!(run_end <= taken, "{run_end} {taken}");
+    Ok(())
+}
+
+
+#[test]
+fn the_run_is_bounded_by_64_kib_and_one_minute() -> TestResult {
+    assert_eq!((DEFENDER_MAX_OUTPUT_BYTES, DEFENDER_DEADLINE_SECONDS), (OUTPUT_CAP, DEADLINE));
     Ok(())
 }

@@ -11,6 +11,7 @@ mod desktop_unit;
 mod engine;
 #[cfg(unix)]
 mod entries;
+mod envelope;
 mod install;
 mod isolation_endpoints;
 #[cfg(unix)]

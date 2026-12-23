@@ -24,6 +24,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 use support::{Answer, Runs};
+use time::OffsetDateTime;
 use types::TestResult;
 
 
@@ -162,7 +163,7 @@ fn a_captured_table_gives_one_line_per_update_and_a_summary_with_the_same_count(
     assert_eq!(summary.get("count").and_then(Value::as_u64), Some(TWO_UPDATES as u64));
     assert_eq!(summary.get("outcome").and_then(Value::as_str), Some("ok"));
     assert_eq!(summary.get("run_id").and_then(Value::as_u64), Some(RUN_ID));
-    assert!(summary.get("stale_source").is_none());
+    assert!(summary.get("preamble_lines").is_none());
     let first = run.lines.first().ok_or("no update")?;
     let event = outcome_of(first)?;
     assert_eq!(event.pointer("/event/dataset").and_then(Value::as_str), Some("ostyr.updates"));
@@ -182,8 +183,8 @@ fn the_preamble_of_a_stale_source_is_reported_on_the_summary() -> TestResult {
     let mut runner = answer(leaked, Ok(RunEnd::Done));
     let run = winget_lines(&mut runner, &located(), RUN_ID, LINE_LIMIT);
     let summary = summary_of(&run.lines)?;
-    assert_eq!(summary.get("stale_source").and_then(Value::as_bool), Some(true));
-    assert!(summary.get("preamble_lines").and_then(Value::as_u64).is_some_and(|count| count > 0));
+    assert!(summary.get("stale_source").is_none());
+    assert_eq!(summary.get("preamble_lines").and_then(Value::as_u64), Some(1));
     assert_eq!(summary.get("outcome").and_then(Value::as_str), Some("ok"));
     Ok(())
 }
@@ -377,10 +378,7 @@ fn a_table_of_malformed_rows_only_is_never_ok() -> TestResult {
     let run = inventory_lines(RUN_ID, LINE_LIMIT, &inventory(Vec::new(), &[(WingetSkip::Malformed, TWO_UPDATES)], 0));
     let summary = summary_of(&run.lines)?;
     assert_eq!(summary.get("outcome").and_then(Value::as_str), Some("all_rows_malformed"));
-    assert_eq!(
-        summary.pointer("/skipped/winget_malformed").and_then(Value::as_u64),
-        Some(TWO_UPDATES as u64)
-    );
+    assert_eq!(summary.pointer("/skipped/malformed").and_then(Value::as_u64), Some(TWO_UPDATES as u64));
     let other = inventory_lines(RUN_ID, LINE_LIMIT, &inventory(Vec::new(), &[(WingetSkip::Duplicate, 1)], 0));
     assert_eq!(summary_of(&other.lines)?.get("outcome").and_then(Value::as_str), Some("ok"));
     let mixed = inventory_lines(
@@ -404,6 +402,15 @@ fn an_event_line_over_the_limit_is_skipped_and_counted() -> TestResult {
 
 
 #[test]
+fn a_line_at_the_limit_with_its_envelope_is_kept_and_one_over_is_refused() -> TestResult {
+    let whole = update_line(RUN_ID, &update("A.B", "1.0")).len();
+    let lines_at = |limit: usize| inventory_lines(RUN_ID, limit, &inventory(vec![update("A.B", "1.0")], &[], 0)).updates;
+    assert_eq!((lines_at(whole), lines_at(whole - 1)), (1, 0));
+    Ok(())
+}
+
+
+#[test]
 fn every_skip_and_error_has_its_own_name() -> TestResult {
     let skips = [
         WingetSkip::Malformed,
@@ -414,8 +421,15 @@ fn every_skip_and_error_has_its_own_name() -> TestResult {
         WingetSkip::ControlCharacters,
     ];
     let names: Vec<&str> = skips.iter().map(|skip| skip_name(*skip)).collect();
-    assert!(names.iter().all(|name| name.starts_with("winget_")));
-    assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), skips.len());
+    let columns = [
+        "malformed",
+        "unknown_version",
+        "duplicate",
+        "truncated",
+        "line_too_long",
+        "control_characters",
+    ];
+    assert_eq!(names, columns);
     let errors = [
         WingetError::Input(InventoryError::TooLarge { limit: 1 }),
         WingetError::Input(InventoryError::TooManyLines { limit: 1 }),
@@ -513,6 +527,7 @@ fn env_of<'a>(lab: &'a Lab, run: agent_windows::types::Runner<'a>, seen: &'a mut
         max_spool_bytes: MIN_SPOOL_BYTES,
         max_batch: MAX_EVENTS_PER_POLL,
         seen,
+        now: || OffsetDateTime::UNIX_EPOCH,
     }
 }
 
