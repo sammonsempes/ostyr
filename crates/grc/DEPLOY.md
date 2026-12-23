@@ -54,4 +54,4 @@ Plain text on stderr. Log records of the PostgreSQL driver are dropped.
 
 ## Heartbeat
 
-The optional `heartbeat_file` setting (start-only, absolute) names a file whose modification time the service updates once serving, after every round and every 60 seconds of the wait. Put it on a dedicated tmpfs owned by the service user and check it with `ostyr-healthcheck file-age <path> <max age>`; the max age is 60 seconds plus the round bound above plus a margin, and `start_period` covers the start bound.
+The optional `heartbeat_file` setting (start-only, absolute) names a file whose modification time the service updates once serving, after every round and every 60 seconds of the wait. Put it on a dedicated tmpfs owned by the service user and check it with `ostyr-healthcheck file-age <path> <max age>`; the max age is 60 seconds plus the round bound above plus a margin. `start_period` is how long a start may take before Docker reports the service `unhealthy`: 1800 seconds in `deploy/compose`, the same for every service that migrates the database at start. The start bound above is a theoretical worst case for `TimeoutStopSec`, not a value for `start_period`.
