@@ -1,10 +1,11 @@
 use crate::isolation::{exit, fake_absent, fake_denied, fake_nft, v4_settings};
 use crate::support::scoped_logging;
-use crate::types::{AuditSeen, TestResult};
+use crate::types::{AuditRow, AuditSeen, TestResult};
 use agent_channel::app::shared_log_audit;
 use agent_channel::model::ExecuteRefusal;
-use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, NONCE_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, PackageManager, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
+use agent_linux::deploy_slot::{production_deploy_env, DeployEnv, DeployOrder, DeployTarget};
 use agent_linux::dispatch::{
     admin_execute_fn, admin_queue, channel_listed, command_entry, command_kind, endpoint_socket, kind_name, note_lost_outcome, order_of,
     outcome_result, outcome_sink, publish_outcome, queue_order, read_settings, reason_of, run_admin_worker, run_order, run_with_admin, ticket_of,
@@ -47,7 +48,7 @@ const HANG_GUARD_OUTCOME_SECONDS: u64 = 120;
 const VARIANT_COUNT: usize = 15;
 
 
-const KIND_COUNT: usize = 10;
+const KIND_COUNT: usize = 11;
 
 
 const INVALID_UTF8_BYTE: u8 = 0xff;
@@ -114,6 +115,7 @@ struct Rig {
     outcomes: OutcomeSink,
     policy: Arc<agent_linux::policy_change::PolicyEnv>,
     update: Arc<agent_linux::update_stage::StageEnv>,
+    deploy: Arc<DeployEnv>,
 }
 
 
@@ -152,9 +154,16 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         &policy_audit,
         crate::stage_support::refusing_fetch(),
     )?);
+    let deploy = Arc::new(production_deploy_env(
+        "t1".to_owned(),
+        Arc::clone(&policy_audit),
+        Arc::new(crate::support::same_sink(&outcomes)),
+        dir.path().to_path_buf(),
+    ));
     Ok(Rig {
         policy,
         update,
+        deploy,
         settings: dir.path().join("linux.yaml"),
         dir,
         state,
@@ -216,6 +225,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         outcomes: &rig.outcomes,
         policy: &rig.policy,
         update: &rig.update,
+        deploy: &rig.deploy,
     }
 }
 
@@ -1584,6 +1594,7 @@ fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
             size: 1,
             signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
         },
+        AdminKind::DeployPackage(deploy_target()),
     ];
     assert_eq!(kinds.len(), KIND_COUNT);
     for kind in &kinds {
@@ -2270,3 +2281,223 @@ async fn a_refused_update_thread_start_is_fetch_failed_and_frees_the_slot() -> T
 
 
 const THREE_LINES: usize = 3;
+
+
+const SETTLE_SECONDS: u32 = 7;
+
+
+const HELD_POLLS: u64 = 12_000;
+
+
+const HELD_POLL_MILLIS: u64 = 10;
+
+
+const ENTERED_FILE: &str = "deploy-entered";
+
+
+const RELEASE_FILE: &str = "deploy-release";
+
+
+fn deploy_target() -> DeployTarget {
+    DeployTarget {
+        manager: PackageManager::Apt,
+        package: "tree".to_owned(),
+        version: "2.1.1-2".to_owned(),
+        service: Some("tree.service".to_owned()),
+        settle_seconds: SETTLE_SECONDS,
+    }
+}
+
+
+fn deploy_action() -> Action {
+    let target = deploy_target();
+    Action::DeployPackage {
+        manager: target.manager,
+        package: target.package,
+        version: target.version,
+        service: target.service,
+        settle_seconds: target.settle_seconds,
+    }
+}
+
+
+fn file_appears(path: &Path) -> bool {
+    (0..HELD_POLLS).any(|_| {
+        let present = path.exists();
+        if !present {
+            std::thread::sleep(Duration::from_millis(HELD_POLL_MILLIS));
+        }
+        present
+    })
+}
+
+
+/// Adds its sequence to the entered file, then waits for the release file.
+fn held_body(env: &DeployEnv, order: &DeployOrder) -> Result<(), &'static str> {
+    crate::support::append(&env.directory.join(ENTERED_FILE), &format!("{}\n", order.sequence)).map_err(|_| "state_unwritable")?;
+    file_appears(&env.directory.join(RELEASE_FILE)).then_some(()).ok_or("interrupted")
+}
+
+
+fn deploying(rig: &Rig, spawn: agent_channel::types::SpawnFn) -> Arc<DeployEnv> {
+    Arc::new(DeployEnv {
+        sink: Arc::new(OutcomeSink {
+            spawn,
+            ..crate::support::same_sink(&rig.outcomes)
+        }),
+        tenant: "t1".to_owned(),
+        audit: Arc::clone(&rig.deploy.audit),
+        slot: agent_linux::deploy_slot::DeploySlot::default(),
+        directory: rig.dir.path().to_path_buf(),
+        body: held_body,
+    })
+}
+
+
+fn settled_words(rig: &Rig) -> Result<Vec<AuditRow>, Box<dyn std::error::Error>> {
+    Ok(commands_of(&records(rig)?)
+        .into_iter()
+        .map(|(action, target, _result, reason)| (action, target, reason))
+        .collect())
+}
+
+
+fn settled(action: &str, sequence: u64, reason: &str) -> AuditRow {
+    (format!("command.{action}"), format!("sequence {sequence}"), reason.to_owned())
+}
+
+
+#[test]
+fn a_deploy_command_is_queued_as_its_own_target_with_its_own_kind() -> TestResult {
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    let sent = Command {
+        key_class: KeyClass::Sensitive,
+        issued_at: FOURTH,
+        ..command(deploy_action(), THIRD)
+    };
+    assert_eq!(execute(sent), Ok(()));
+    let received = receiver.try_recv()?;
+    assert_eq!(kind_name(&received.kind), "deploy_package");
+    let expected = AdminOrder {
+        kind: AdminKind::DeployPackage(deploy_target()),
+        sequence: THIRD,
+        key_class: KeyClass::Sensitive,
+        issued_at: FOURTH,
+    };
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_deploy_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let queued = order(AdminKind::DeployPackage(deploy_target()), FIRST);
+    assert!(matches!(run_order(&env, &queued).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_isolate_settles_during_a_held_deploy_and_a_second_deploy_is_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let deploy = deploying(&rig, agent_channel::blocking::spawn_named);
+    let held = AdminEnv {
+        deploy: &deploy,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(AdminOrder {
+        key_class: KeyClass::Sensitive,
+        issued_at: FIFTH,
+        ..order(AdminKind::DeployPackage(deploy_target()), FIRST)
+    })?;
+    sender.try_send(order(AdminKind::Isolate, SECOND))?;
+    sender.try_send(order(AdminKind::DeployPackage(deploy_target()), THIRD))?;
+    drop(sender);
+    let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
+    tokio::time::timeout(guard, run_admin_worker(receiver, &held, &AtomicBool::new(false))).await?;
+    assert!(file_appears(&rig.dir.path().join(ENTERED_FILE)));
+    assert!(deploy.slot.0.load(Ordering::SeqCst));
+    assert_eq!(
+        settled_words(&rig)?,
+        vec![settled("isolate", SECOND, "-"), settled("deploy_package", THIRD, "busy")]
+    );
+    assert_eq!(
+        event_lines(&rig)?,
+        vec![
+            expected_line("isolate", SECOND, "success", "ok"),
+            expected_line("deploy_package", THIRD, "failure", "busy"),
+        ]
+    );
+    fs::write(rig.dir.path().join(RELEASE_FILE), "")?;
+    assert!(crate::support::slot_freed(&deploy.slot.0));
+    assert_eq!(fs::read_to_string(rig.dir.path().join(ENTERED_FILE))?, "1\n");
+    assert_eq!(settled_words(&rig)?.last(), Some(&settled("deploy_package", FIRST, "-")));
+    let lines = event_lines(&rig)?;
+    assert_eq!(lines.len(), THREE_LINES);
+    let last = lines.last().and_then(|line| line.pointer("/agent/command")).ok_or("no deploy line")?;
+    let expected = serde_json::json!({
+        "kind": "deploy_package", "key_class": "sensitive", "sequence": FIRST, "issued_at": FIFTH, "reason": "ok"
+    });
+    assert_eq!(last, &expected);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_deploy_thread_is_apply_failed_runs_nothing_and_frees_the_slot() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let deploy = deploying(&rig, refusing_spawn);
+    let refused = AdminEnv {
+        deploy: &deploy,
+        ..env(&rig, never_called, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order(AdminKind::DeployPackage(deploy_target()), FIRST))?;
+    drop(sender);
+    run_admin_worker(receiver, &refused, &AtomicBool::new(false)).await;
+    assert!(!deploy.slot.0.load(Ordering::SeqCst));
+    assert!(!rig.dir.path().join(ENTERED_FILE).exists());
+    assert_eq!(settled_words(&rig)?, vec![settled("deploy_package", FIRST, "apply_failed")]);
+    assert_eq!(
+        event_lines(&rig)?,
+        vec![expected_line("deploy_package", FIRST, "failure", "apply_failed")]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refusal_whose_audit_append_fails_still_gets_its_line() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let deploy = Arc::new(DeployEnv {
+        audit: Arc::new(|_entry| Err(core_audit::error::AuditError::LogPoisoned)),
+        tenant: "t1".to_owned(),
+        sink: Arc::clone(&rig.deploy.sink),
+        slot: agent_linux::deploy_slot::DeploySlot(Arc::new(AtomicBool::new(true))),
+        directory: rig.dir.path().to_path_buf(),
+        body: held_body,
+    });
+    let broken = AdminEnv {
+        deploy: &deploy,
+        ..env(&rig, never_called, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order(AdminKind::DeployPackage(deploy_target()), FIRST))?;
+    drop(sender);
+    run_admin_worker(receiver, &broken, &AtomicBool::new(false)).await;
+    assert_eq!(event_lines(&rig)?, vec![expected_line("deploy_package", FIRST, "failure", "busy")]);
+    assert!(deploy.slot.0.load(Ordering::SeqCst));
+    Ok(())
+}

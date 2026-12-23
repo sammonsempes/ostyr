@@ -5,7 +5,9 @@ use crate::common::{
 };
 use agent_command::error::{CommandError, KeyFileError};
 use agent_command::keys::{keys_state, scope_of, trusted_key_with};
-use agent_command::model::{Action, KeyClass, PackageSelection, RawKey, RebootPolicy, Verifier, ACTION_NAMES, SENSITIVE_ACTION_NAMES};
+use agent_command::model::{
+    Action, KeyClass, PackageManager, PackageSelection, RawKey, RebootPolicy, Verifier, ACTION_NAMES, SENSITIVE_ACTION_NAMES,
+};
 use agent_command::verify::{action_is_sensitive, action_name, check_with, verify_command};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use std::path::Path;
@@ -144,7 +146,7 @@ fn reboot() -> Action {
 }
 
 
-fn all_actions() -> Vec<Action> {
+pub fn all_actions() -> Vec<Action> {
     vec![
         Action::Ping,
         Action::CollectStatus,
@@ -188,6 +190,13 @@ fn all_actions() -> Vec<Action> {
             max_seconds: 1,
         },
         Action::AvScan { path: "/tmp".to_owned() },
+        Action::DeployPackage {
+            manager: PackageManager::Apt,
+            package: "nginx".to_owned(),
+            version: "1.0".to_owned(),
+            service: None,
+            settle_seconds: 0,
+        },
     ]
 }
 

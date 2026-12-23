@@ -40,6 +40,7 @@ pub enum CommandKind {
     Scan,
     OpenDesktop,
     AvScan,
+    DeployPackage,
 }
 
 
@@ -199,6 +200,7 @@ pub struct Executors<'a> {
     pub av_scan: Option<&'a ExecuteFn<'a>>,
     pub update: Option<&'a ExecuteFn<'a>>,
     pub change_policy: Option<&'a ExecuteFn<'a>>,
+    pub deploy: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
     pub healthy: Option<&'a tokio::sync::Notify>,
     pub version: &'a str,

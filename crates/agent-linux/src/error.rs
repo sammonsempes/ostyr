@@ -149,6 +149,26 @@ pub enum OsqueryError {
 }
 
 
+/// Why a deploy step gave no exit code; sizes and fixed words only, never a byte the program wrote.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeployRunError {
+    #[error("the deploy program is refused")]
+    Program(#[source] OsqueryError),
+    #[error("the deploy output pipe could not be made: {0:?}")]
+    Pipe(io::ErrorKind),
+    #[error("the deploy program could not start: {0:?}")]
+    Spawn(io::ErrorKind),
+    #[error("the deploy program could not be reaped: {0:?}")]
+    Wait(io::ErrorKind),
+    #[error("the deploy program did not finish in time")]
+    Deadline,
+    #[error("the deploy probe wrote more than {0} bytes")]
+    TooLarge(usize),
+    #[error("the deploy program was ended by signal {0}")]
+    Signalled(i32),
+}
+
+
 /// Why a FIM plan was refused; a fixed reason, never the text of a file.
 #[derive(Debug, Error)]
 pub enum FimError {

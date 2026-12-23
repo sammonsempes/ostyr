@@ -87,6 +87,14 @@ pub enum ActionError {
     PolicySize,
     #[error("the policy holds a forbidden character")]
     PolicyCharset,
+    #[error("the deploy package name is invalid")]
+    DeployPackageName,
+    #[error("the deploy version is invalid")]
+    DeployVersion,
+    #[error("the deploy service name is invalid")]
+    DeployService,
+    #[error("the deploy settle time is invalid")]
+    DeploySettleSeconds,
 }
 
 

@@ -46,6 +46,7 @@ pub fn kind_of(action: &Action) -> CommandKind {
         Action::Scan { .. } => CommandKind::Scan,
         Action::OpenDesktop { .. } => CommandKind::OpenDesktop,
         Action::AvScan { .. } => CommandKind::AvScan,
+        Action::DeployPackage { .. } => CommandKind::DeployPackage,
     }
 }
 
@@ -70,6 +71,7 @@ pub fn kind_word(kind: CommandKind) -> &'static str {
         CommandKind::Scan => "scan",
         CommandKind::OpenDesktop => "open_desktop",
         CommandKind::AvScan => "av_scan",
+        CommandKind::DeployPackage => "deploy_package",
     }
 }
 

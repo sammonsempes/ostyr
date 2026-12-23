@@ -2243,3 +2243,89 @@ async fn the_running_agent_probes_and_lists_the_interfaces_of_the_system_root() 
         Ok(())
     }
 }
+
+
+const DEPLOY_LINE_POLLS: u64 = 12_000;
+
+
+const DEPLOY_LINE_POLL: Duration = Duration::from_millis(10);
+
+
+fn deploy_lines(dir: &std::path::Path) -> Vec<String> {
+    ["spool", "spool.sending"]
+        .iter()
+        .filter_map(|name| fs::read_to_string(dir.join(name)).ok())
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|line| line.contains("\"deploy_package\""))
+        .collect()
+}
+
+
+#[tokio::test]
+async fn a_deploy_order_through_the_production_entry_ends_unsupported_with_one_record_and_one_line() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let answer: agent_linux::types::HealthHookFn = Box::new(|executors| {
+        let command = agent_command::model::Command {
+            key_id: "k".to_owned(),
+            key_class: agent_command::model::KeyClass::Sensitive,
+            agent_id: "a1".to_owned(),
+            tenant: "t1".to_owned(),
+            issued_at: 0,
+            expires_at: 1,
+            sequence: 1,
+            nonce: [0; agent_command::model::NONCE_LENGTH],
+            action: agent_command::model::Action::DeployPackage {
+                manager: agent_command::model::PackageManager::Apt,
+                package: "tree".to_owned(),
+                version: "2.1.1-2".to_owned(),
+                service: None,
+                settle_seconds: 0,
+            },
+        };
+        let admitted = executors.deploy.is_some_and(|execute| execute(command).is_ok());
+        tracing::info!(admitted, "deploy order handed over");
+    });
+    run_linux_with(
+        &config,
+        TWO,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            desktop_root: unused_root(),
+            desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
+            read_cgroup: agent_linux::kill::read_proc_file,
+            probe: agent_linux::exec_probe::PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
+            update: UpdateInjection {
+                unit_run: unit_reads_inactive,
+                answer,
+                ..agent_linux::app::production_update()
+            },
+        },
+    )
+    .await?;
+    let written = (0..DEPLOY_LINE_POLLS).any(|_| {
+        let present = !deploy_lines(dir.path()).is_empty();
+        if !present {
+            std::thread::sleep(DEPLOY_LINE_POLL);
+        }
+        present
+    });
+    assert!(written);
+    let lines = deploy_lines(dir.path());
+    assert_eq!(lines.len(), 1);
+    assert!(lines
+        .iter()
+        .all(|line| line.contains("\"reason\":\"unsupported\"") && line.contains("\"key_class\":\"sensitive\"")));
+    let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
+    let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"command.deploy_package\"")).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row.contains("unsupported") && row.contains("sequence 1")));
+    Ok(())
+}

@@ -140,7 +140,8 @@ pub fn action_is_sensitive(action: &Action) -> bool {
         | Action::RestoreQuarantine { .. }
         | Action::Scan { .. }
         | Action::OpenDesktop { .. }
-        | Action::AvScan { .. } => true,
+        | Action::AvScan { .. }
+        | Action::DeployPackage { .. } => true,
     }
 }
 
@@ -164,6 +165,7 @@ pub fn action_name(action: &Action) -> &'static str {
         Action::Scan { .. } => "scan",
         Action::OpenDesktop { .. } => "open_desktop",
         Action::AvScan { .. } => "av_scan",
+        Action::DeployPackage { .. } => "deploy_package",
     }
 }
 
