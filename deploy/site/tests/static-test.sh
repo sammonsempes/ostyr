@@ -740,6 +740,19 @@ kea_leaves_are_checked() {
     refused_naming "/var/lib/ostyr-site/kea is not a real directory owned by root:root with mode 0755" run_install --kind kea
 }
 
+unit_link_to_a_file_refused() {
+    local unit="$1"
+    local target="$ROOT/elsewhere.service" link="$ROOT/etc/systemd/system/$1"
+    local before
+    shift
+    mkdir -p "$ROOT/etc/systemd/system"
+    printf '[Unit]\nDescription=elsewhere\n' >"$target"
+    before="$(stat -c '%u:%g %a %y' "$target" && cat "$target")"
+    rm -f "$link"
+    ln -s "$target" "$link"
+    refused_naming "$unit in /etc/systemd/system is not a regular file" "$@" && [ -L "$link" ] && [ "$(stat -c '%u:%g %a %y' "$target" && cat "$target")" = "$before" ]
+}
+
 kea_planted_units_refused() {
     local directory
     for directory in "${UNIT_PATHS[@]}"; do
@@ -758,7 +771,9 @@ kea_planted_units_refused() {
     new_kea_root
     mkdir -p "$ROOT/etc/systemd/system"
     ln -s /dev/null "$ROOT/etc/systemd/system/ostyr-site-kea.service"
-    refused_naming "ostyr-site-kea.service in /etc/systemd/system is not a regular file" run_install --kind kea
+    refused_naming "ostyr-site-kea.service in /etc/systemd/system is not a regular file" run_install --kind kea || { echo "link to nothing"; return 1; }
+    new_kea_root
+    unit_link_to_a_file_refused ostyr-site-kea.service run_install --kind kea || { echo "link to a file"; return 1; }
 }
 
 kea_loaded_unit_is_read_back() {
@@ -991,7 +1006,9 @@ opencanary_planted_units_refused() {
     oc_new
     mkdir -p "$ROOT/etc/systemd/system"
     ln -s /dev/null "$ROOT/etc/systemd/system/ostyr-site-opencanary.service"
-    refused_naming "is not a regular file" oc_run "$OC_EXAMPLE"
+    refused_naming "is not a regular file" oc_run "$OC_EXAMPLE" || { echo "link to nothing"; return 1; }
+    oc_new
+    unit_link_to_a_file_refused ostyr-site-opencanary.service oc_run "$OC_EXAMPLE" || { echo "link to a file"; return 1; }
 }
 
 opencanary_busy_ports_refused() {
@@ -1310,6 +1327,9 @@ canary_log_directory_refusals() {
     chmod 0711 "$base"
     canary_refused "/var/lib/ostyr-site/opencanary is not a real directory owned by root:root with mode 0755" || { echo "parent mode"; return 1; }
     chmod 0755 "$base"
+    chown 997:997 "$base"
+    canary_refused "/var/lib/ostyr-site/opencanary is not a real directory owned by root:root with mode 0755" || { echo "parent owner"; return 1; }
+    chown 0:0 "$base"
     mv "$base" "$ROOT/var/lib/ostyr-site/moved"
     ln -s moved "$base"
     canary_refused "/var/lib/ostyr-site/opencanary is not a real directory" || { echo "parent link"; return 1; }
@@ -1433,7 +1453,9 @@ canary_planted_units_refused() {
     done
     new_canary_root
     ln -s /dev/null "$ROOT/$CANARY_UNIT"
-    refused_naming "ostyr-site-canary.service in /etc/systemd/system is not a regular file" run_install --kind canary
+    refused_naming "ostyr-site-canary.service in /etc/systemd/system is not a regular file" run_install --kind canary || { echo "link to nothing"; return 1; }
+    new_canary_root
+    unit_link_to_a_file_refused ostyr-site-canary.service run_install --kind canary || { echo "link to a file"; return 1; }
 }
 
 canary_loaded_unit_is_read_back() {
@@ -1778,6 +1800,12 @@ run_mutants() {
     mutant kea_rw_path_added 's/^StateDirectoryMode=0700$/&\nReadWritePaths=\/var\/lib\/kea/'
     mutant kea_user_root '/^render_kea_unit()/,/^}/{s/^User=\$ACCOUNT$/User=root/}'
     mutant lease_basename_unchecked 's/^    \[ "\$matched" -eq 1 \] ||.*/    true/'
+    canarymutant canary_log_parent_owner_unchecked canary_log_directory_refusals \
+        '/^check_canary_log_directory()/,/^}/s/stat -c .%u:%g %a. "\$parent")" = "0:0 755"/stat -c %a "$parent")" = 755/'
+    local link_followed='/^refuse_planted_single_unit()/,/^}/s/ \&\& \[ ! -L "\$DEST\$unit_directory\/\$unit" \]//'
+    canarymutant kea_unit_link_followed kea_planted_units_refused "$link_followed"
+    canarymutant opencanary_unit_link_followed opencanary_planted_units_refused "$link_followed"
+    canarymutant canary_unit_link_followed canary_planted_units_refused "$link_followed"
     mutant lease_dot_component_accepted 's/^    \[\[ ! "\$value\/" =~ \$LEASE_DOT_COMPONENT_RE \]\] ||.*/    true/'
     mutant lease_charset_widened "s/^readonly LEASE_PATH_RE=.*/readonly LEASE_PATH_RE='^\/.+\$'/"
     mutant lease_trailing_slash_accepted 's/^    \[\[ \$value != \*\/ \]\] ||.*/    true/'
