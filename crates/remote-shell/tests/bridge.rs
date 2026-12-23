@@ -24,13 +24,15 @@ use remote_shell::recorder_model::{
 };
 use remote_shell::recording::{read_recording, Direction, Header, Limits, Recording, MAX_FRAME_BYTES, MIN_FRAMES};
 use remote_shell::recording_files_model::{FilesError, StartFault};
-use remote_shell::session::{CloseReason, SessionState};
+use remote_shell::session::{session_step, CloseReason, SessionEvent, SessionState};
 use remote_shell::sign::SIGN_LIFETIME_SECONDS;
+use remote_shell::store::reason_token;
 use remote_shell::store_model::{Cell, CloseRecord, Param, SessionRow, Statement};
 use remote_shell::types::{FinishFn, Job, Row, Seconds, SyncFn};
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::VecDeque;
 use std::io;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -179,6 +181,14 @@ struct Recovery {
 }
 
 
+/// One call of `ended`: its reason and how many writes the disk had seen by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Announced {
+    reason: CloseReason,
+    writes: usize,
+}
+
+
 struct Rig {
     events: RefCell<VecDeque<(Seconds, BridgeEvent)>>,
     clock: Counter<Seconds>,
@@ -190,11 +200,15 @@ struct Rig {
     rows: RefCell<Vec<CloseRecord>>,
     bare: RefCell<Vec<(CloseReason, Seconds, Option<u64>)>>,
     audits: RefCell<Vec<(String, String)>>,
+    announced: RefCell<Vec<Announced>>,
+    calls: RefCell<Vec<&'static str>>,
     close_failures: Counter<u32>,
     close_calls: Counter<u32>,
     peers_down: Counter<bool>,
     clock_reads: Counter<u32>,
     recovery: Option<Recovery>,
+    announcement_panics: Counter<bool>,
+    announcement_takes: Counter<Seconds>,
 }
 
 
@@ -220,11 +234,15 @@ fn rig_with(events: Vec<(Seconds, BridgeEvent)>, plan: Plan) -> Rig {
         rows: RefCell::new(Vec::new()),
         bare: RefCell::new(Vec::new()),
         audits: RefCell::new(Vec::new()),
+        announced: RefCell::new(Vec::new()),
+        calls: RefCell::new(Vec::new()),
         close_failures: Counter::new(0),
         close_calls: Counter::new(0),
         peers_down: Counter::new(false),
         clock_reads: Counter::new(0),
         recovery: None,
+        announcement_panics: Counter::new(false),
+        announcement_takes: Counter::new(0),
     }
 }
 
@@ -338,14 +356,30 @@ fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEn
         }
     };
     let mut close_row = |record: &CloseRecord| {
+        rig.calls.borrow_mut().push("row");
         rig.rows.borrow_mut().push(record.clone());
         closed(rig)
     };
     let mut close_bare = |reason: CloseReason, at: Seconds, file_bytes: Option<u64>| {
+        rig.calls.borrow_mut().push("bare");
         rig.bare.borrow_mut().push((reason, at, file_bytes));
         closed(rig)
     };
-    let mut audit = |action: &str, session: &str| rig.audits.borrow_mut().push((action.to_owned(), session.to_owned()));
+    let mut audit = |action: &str, session: &str| {
+        rig.calls.borrow_mut().push("audit");
+        rig.audits.borrow_mut().push((action.to_owned(), session.to_owned()));
+    };
+    let mut ended = |reason: CloseReason| {
+        rig.calls.borrow_mut().push("ended");
+        rig.announced.borrow_mut().push(Announced {
+            reason,
+            writes: rig.disk.writes.load(Ordering::SeqCst),
+        });
+        rig.clock.set(rig.clock.get() + rig.announcement_takes.get());
+        if rig.announcement_panics.get() {
+            resume_unwind(Box::new("announcement"));
+        }
+    };
     let ends = Ends {
         next_event: &mut next,
         now: &mut now,
@@ -355,6 +389,7 @@ fn play_started(rig: &Rig, limits: Limits, cap: u64, started: Result<RecordingEn
         close_row: &mut close_row,
         close_bare: &mut close_bare,
         audit: &mut audit,
+        ended: &mut ended,
     };
     Ok(run_bridge_capped(&policy, &header(), limits, started, ends, cap))
 }
@@ -385,7 +420,7 @@ fn recorded(rig: &Rig) -> Result<Recording, TestError> {
 fn every_end_reason_closes_the_session_once_with_its_token() -> TestResult {
     let cases: Vec<(Vec<(Seconds, BridgeEvent)>, CloseReason)> = vec![
         (vec![(STEP, BridgeEvent::BrowserClose)], CloseReason::UserClose),
-        (vec![(STEP, BridgeEvent::AgentEnded)], CloseReason::UserClose),
+        (vec![(STEP, BridgeEvent::AgentEnded(CloseReason::AgentExit))], CloseReason::AgentExit),
         (vec![(STEP, BridgeEvent::BrowserDead)], CloseReason::ChannelDead),
         (vec![(STEP, BridgeEvent::ChannelDead)], CloseReason::ChannelDead),
         (vec![(IDLE, BridgeEvent::Tick)], CloseReason::IdleTimeout),
@@ -870,6 +905,7 @@ fn two_bridges_for_one_session_close_the_row_once() -> TestResult {
             close_row: &mut close_row,
             close_bare: &mut close_bare,
             audit: &mut audit,
+            ended: &mut |_reason: CloseReason| {},
         };
         let outcome = run_bridge(&policy, &header(), Limits::default(), started, ends);
         closed += usize::from(matches!(outcome.row, RowClose::Closed { .. }));
@@ -1099,6 +1135,7 @@ fn the_production_entry_point_runs_the_same_session() -> TestResult {
         (RECORDER_SEND_DEADLINE_SECONDS, RECORDER_FINISH_DEADLINE_SECONDS),
         (PINNED_SEND_SECONDS, PINNED_FINISH_SECONDS)
     );
+    let mut announced = Vec::new();
     let mut next = || BridgeEvent::BrowserClose;
     let mut now = || START;
     let mut agent = |_bytes: &[u8]| Ok(());
@@ -1116,10 +1153,277 @@ fn the_production_entry_point_runs_the_same_session() -> TestResult {
         close_row: &mut close_row,
         close_bare: &mut close_bare,
         audit: &mut audit,
+        ended: &mut |reason: CloseReason| announced.push(reason),
     };
     let outcome = run_bridge(&policy, &header(), Limits::default(), Ok(started), ends);
     assert_eq!(outcome.reason, CloseReason::UserClose);
+    assert_eq!(announced, vec![CloseReason::UserClose]);
     assert!(!stored(&fixture.disk).is_empty());
+    Ok(())
+}
+
+
+/// Every reason a frame session gives, with its register token.
+const AGENT_SIDE: [(CloseReason, &str); 7] = [
+    (CloseReason::AgentExit, "agent_exit"),
+    (CloseReason::UnauthenticatedEnd, "unauthenticated_end"),
+    (CloseReason::FrameError, "frame_error"),
+    (CloseReason::CountMismatch, "count_mismatch"),
+    (CloseReason::ClaimFailed, "claim_failed"),
+    (CloseReason::SecretExpired, "secret_expired"),
+    (CloseReason::ChannelDead, "channel_dead"),
+];
+
+
+/// Every other reason: never the agent side's to give.
+const NOT_AGENT_SIDE: [CloseReason; 8] = [
+    CloseReason::IdleTimeout,
+    CloseReason::MaxDuration,
+    CloseReason::RecordingFailed,
+    CloseReason::UserClose,
+    CloseReason::ClockSkew,
+    CloseReason::IssueFailed,
+    CloseReason::Abandoned,
+    CloseReason::Oversized,
+];
+
+
+fn assert_ended(fixture: &Rig, outcome: &BridgeOutcome, reason: CloseReason, token: &str) -> TestResult {
+    assert_eq!((outcome.reason, outcome.trailer_reason.as_str()), (reason, token));
+    let recording = recorded(fixture)?;
+    assert_eq!(recording.trailer.reason, token);
+    let rows = fixture.rows.borrow();
+    assert_eq!(rows.len(), 1);
+    let close = rows.first().ok_or("row")?;
+    assert_eq!((close.reason, close.trailer.reason.as_str()), (reason, token));
+    assert_eq!(close.final_hash, recording.final_hash);
+    assert_eq!(announced(fixture), vec![reason]);
+    assert!(fixture.bare.borrow().is_empty());
+    Ok(())
+}
+
+
+fn announced(fixture: &Rig) -> Vec<CloseReason> {
+    fixture.announced.borrow().iter().map(|call| call.reason).collect()
+}
+
+
+#[test]
+fn each_agent_side_reason_reaches_the_trailer_and_the_row() -> TestResult {
+    for (reason, token) in AGENT_SIDE {
+        let fixture = rig(vec![(STEP, output(b"bye")), (STEP, BridgeEvent::AgentEnded(reason))]);
+        let outcome = play_default(&fixture)?;
+        assert_ended(&fixture, &outcome, reason, token)?;
+    }
+    Ok(())
+}
+
+
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+
+impl io::Write for LogSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn a_reason_no_agent_side_gives_becomes_channel_dead_with_one_error() -> TestResult {
+    for reason in NOT_AGENT_SIDE {
+        let log = LogSink::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let fixture = rig(vec![(STEP, BridgeEvent::AgentEnded(reason))]);
+        let outcome = tracing::subscriber::with_default(subscriber, || play_default(&fixture))?;
+        assert_ended(&fixture, &outcome, CloseReason::ChannelDead, "channel_dead")?;
+        let text = String::from_utf8(log.0.lock().map_err(|_poison| "log")?.clone())?;
+        assert_eq!(text.matches("ERROR").count(), 1, "{text}");
+        assert!(text.contains(reason_token(reason)), "{text}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_browser_close_is_still_user_close() -> TestResult {
+    let fixture = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+    let outcome = play_default(&fixture)?;
+    assert_ended(&fixture, &outcome, CloseReason::UserClose, "user_close")
+}
+
+
+#[test]
+fn an_end_after_the_idle_timeout_keeps_idle_timeout() -> TestResult {
+    let checked = policy()?;
+    let open = SessionState::Open {
+        opened_at: START,
+        last_activity: START,
+    };
+    let exit = SessionEvent::Ended(CloseReason::AgentExit);
+    let idle = session_step(&checked, open, SessionEvent::Tick, START + IDLE);
+    assert_eq!(idle, SessionState::Closed(CloseReason::IdleTimeout));
+    assert_eq!(session_step(&checked, idle, exit, START + IDLE), idle);
+    let exited = session_step(&checked, open, exit, START + STEP);
+    assert_eq!(exited, SessionState::Closed(CloseReason::AgentExit));
+    assert_eq!(session_step(&checked, exited, SessionEvent::Tick, START + IDLE), exited);
+    Ok(())
+}
+
+
+#[test]
+fn of_two_ends_in_one_batch_the_first_closes_the_row_once() -> TestResult {
+    let exit = || (STEP, BridgeEvent::AgentEnded(CloseReason::AgentExit));
+    let close = || (STEP, BridgeEvent::BrowserClose);
+    for (events, reason, token) in [
+        (vec![close(), exit()], CloseReason::UserClose, "user_close"),
+        (vec![exit(), close()], CloseReason::AgentExit, "agent_exit"),
+    ] {
+        let fixture = rig(events);
+        let outcome = play_default(&fixture)?;
+        assert_ended(&fixture, &outcome, reason, token)?;
+        assert_eq!(fixture.close_calls.get(), 1);
+        assert_eq!(fixture.events.borrow().len(), 1);
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_end_is_announced_before_the_trailer() -> TestResult {
+    let fixture = rig(vec![(STEP, input(b"ls")), (IDLE, BridgeEvent::Tick)]);
+    let outcome = play_default(&fixture)?;
+    assert_eq!(outcome.reason, CloseReason::IdleTimeout);
+    let expected = Announced {
+        reason: CloseReason::IdleTimeout,
+        writes: STUCK_FRAME,
+    };
+    assert_eq!(fixture.announced.borrow().clone(), vec![expected]);
+    assert_eq!(fixture.disk.writes.load(Ordering::SeqCst), STUCK_FRAME + 1);
+    assert_eq!(fixture.calls.borrow().clone(), vec!["ended", "row"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_start_announces_recording_failed_once() -> TestResult {
+    let refusals = [
+        StartFault::Recorder(RecorderError::TooMany),
+        StartFault::BudgetFull {
+            used: OVER_BUDGET,
+            budget: BUDGET,
+        },
+        StartFault::Files(FilesError::AlreadyRecorded),
+    ];
+    for refusal in refusals {
+        let fixture = rig(vec![(STEP, input(b"never"))]);
+        play_started(&fixture, Limits::default(), u64::MAX, Err(refusal))?;
+        assert_eq!(announced(&fixture), vec![CloseReason::RecordingFailed]);
+        assert_eq!(fixture.calls.borrow().clone(), vec!["ended", "audit", "bare"]);
+    }
+    Ok(())
+}
+
+
+fn failing_writes(from: usize) -> Plan {
+    Plan {
+        failing_writes: from..usize::MAX,
+        ..Plan::default()
+    }
+}
+
+
+#[test]
+fn the_end_is_announced_exactly_once() -> TestResult {
+    let close = || vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)];
+    let cases = [
+        (close(), Plan::default(), CloseReason::UserClose, CloseReason::UserClose),
+        (close(), failing_writes(0), CloseReason::RecordingFailed, CloseReason::RecordingFailed),
+        (close(), failing_writes(1), CloseReason::RecordingFailed, CloseReason::RecordingFailed),
+        (close(), failing_writes(STUCK_FRAME), CloseReason::UserClose, CloseReason::RecordingFailed),
+        (
+            vec![(STEP, BridgeEvent::BrowserDead)],
+            Plan::default(),
+            CloseReason::ChannelDead,
+            CloseReason::ChannelDead,
+        ),
+        (
+            vec![(IDLE, BridgeEvent::Tick)],
+            Plan::default(),
+            CloseReason::IdleTimeout,
+            CloseReason::IdleTimeout,
+        ),
+        (
+            vec![(MAX, BridgeEvent::Tick)],
+            Plan::default(),
+            CloseReason::MaxDuration,
+            CloseReason::MaxDuration,
+        ),
+        (
+            vec![(-IDLE, BridgeEvent::Tick)],
+            Plan::default(),
+            CloseReason::ClockSkew,
+            CloseReason::ClockSkew,
+        ),
+        (
+            vec![(STEP, output(&vec![b'a'; HOSTILE_LEN]))],
+            Plan::default(),
+            CloseReason::Oversized,
+            CloseReason::Oversized,
+        ),
+        (
+            vec![(STEP, BridgeEvent::AgentEnded(CloseReason::FrameError))],
+            Plan::default(),
+            CloseReason::FrameError,
+            CloseReason::FrameError,
+        ),
+    ];
+    for (events, plan, told, kept) in cases {
+        let fixture = rig_with(events, plan);
+        let outcome = play_default(&fixture)?;
+        assert_eq!((announced(&fixture), outcome.reason), (vec![told], kept));
+    }
+    let capped = rig(vec![(0, BridgeEvent::Tick); QUEUED_TICKS]);
+    play_session(&capped, Limits::default(), SMALL_CAP)?;
+    assert_eq!(announced(&capped), vec![CloseReason::ChannelDead]);
+    let unrecorded = rig(vec![(STEP, BridgeEvent::BrowserClose)]);
+    unrecorded.close_failures.set(u32::MAX);
+    assert_eq!(play_default(&unrecorded)?.row, RowClose::Unrecorded);
+    assert_eq!(announced(&unrecorded), vec![CloseReason::UserClose]);
+    Ok(())
+}
+
+
+#[test]
+fn a_slow_announcement_only_moves_the_close_time_of_the_trailer_and_the_row() -> TestResult {
+    let fixture = rig(vec![(STEP, BridgeEvent::AgentEnded(CloseReason::AgentExit))]);
+    fixture.announcement_takes.set(MAX);
+    let outcome = play_default(&fixture)?;
+    assert_ended(&fixture, &outcome, CloseReason::AgentExit, "agent_exit")?;
+    let closed_at = START + STEP + MAX;
+    assert_eq!(recorded(&fixture)?.trailer.at, closed_at);
+    assert_eq!(fixture.rows.borrow().first().map(|record| record.trailer.at), Some(closed_at));
+    Ok(())
+}
+
+
+#[test]
+fn a_panicking_announcement_leaves_no_trailer_and_an_open_row() -> TestResult {
+    let fixture = rig(vec![(STEP, input(b"ls")), (STEP, BridgeEvent::BrowserClose)]);
+    fixture.announcement_panics.set(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| play_default(&fixture))).is_err());
+    wait_slots(&fixture.held, 0)?;
+    assert_eq!(announced(&fixture), vec![CloseReason::UserClose]);
+    assert_eq!(fixture.close_calls.get(), 0);
+    assert_eq!(fixture.disk.writes.load(Ordering::SeqCst), STUCK_FRAME);
+    assert!(recorded(&fixture).is_err());
     Ok(())
 }
 

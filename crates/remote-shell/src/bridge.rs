@@ -21,12 +21,39 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 
+/// Only a reason the frame session gives is kept; any other is the caller's mistake and never reaches the evidence.
+pub fn agent_reason(reason: CloseReason) -> CloseReason {
+    match reason {
+        CloseReason::AgentExit
+        | CloseReason::UnauthenticatedEnd
+        | CloseReason::FrameError
+        | CloseReason::CountMismatch
+        | CloseReason::ClaimFailed
+        | CloseReason::SecretExpired
+        | CloseReason::ChannelDead => reason,
+        CloseReason::IdleTimeout
+        | CloseReason::MaxDuration
+        | CloseReason::RecordingFailed
+        | CloseReason::UserClose
+        | CloseReason::ClockSkew
+        | CloseReason::IssueFailed
+        | CloseReason::Abandoned
+        | CloseReason::Oversized => {
+            let token = reason_token(reason);
+            tracing::error!(agent_end_reason_refused = token);
+            CloseReason::ChannelDead
+        }
+    }
+}
+
+
 pub fn session_event_of(event: &BridgeEvent) -> SessionEvent {
     match event {
         BridgeEvent::BrowserInput(_bytes) => SessionEvent::Input,
         BridgeEvent::AgentData(_bytes) => SessionEvent::Output,
         BridgeEvent::BrowserResize { .. } | BridgeEvent::Tick => SessionEvent::Tick,
-        BridgeEvent::AgentEnded | BridgeEvent::BrowserClose => SessionEvent::UserClose,
+        BridgeEvent::AgentEnded(reason) => SessionEvent::Ended(agent_reason(*reason)),
+        BridgeEvent::BrowserClose => SessionEvent::UserClose,
         BridgeEvent::BrowserDead | BridgeEvent::ChannelDead => SessionEvent::ChannelDead,
     }
 }
@@ -104,7 +131,7 @@ pub fn relay(live: &mut Live<'_>, event: &BridgeEvent, now: Seconds) {
         BridgeEvent::AgentData(bytes) => carry(live, Direction::Out, bytes, now),
         BridgeEvent::BrowserInput(bytes) => carry(live, Direction::In, bytes, now),
         BridgeEvent::BrowserResize { cols, rows } => resize(live, (*cols, *rows), now),
-        BridgeEvent::AgentEnded | BridgeEvent::BrowserClose | BridgeEvent::BrowserDead | BridgeEvent::ChannelDead | BridgeEvent::Tick => {}
+        BridgeEvent::AgentEnded(_) | BridgeEvent::BrowserClose | BridgeEvent::BrowserDead | BridgeEvent::ChannelDead | BridgeEvent::Tick => {}
     }
 }
 
@@ -245,7 +272,7 @@ pub fn seal(chain: &mut FrameChain, recording: RecordingEnd, trailer_reason: &st
 }
 
 
-/// The trailer, the final hash and the one close of the register row; no proved recording means a recording-less close.
+/// The caller is told first, then the trailer, the final hash and the one close of the register row; no proved recording means a recording-less close.
 pub fn finish(live: Live<'_>) -> BridgeOutcome {
     let Live {
         header,
@@ -257,6 +284,7 @@ pub fn finish(live: Live<'_>) -> BridgeOutcome {
         ..
     } = live;
     let reason = reason_of(state);
+    (ends.ended)(reason);
     let trailer_reason = reason_token(reason);
     let at = (ends.now)().max(chain.last_at);
     let sealed = seal(&mut chain, recording, trailer_reason, at);
@@ -396,6 +424,7 @@ pub fn run_bridge_capped<'run>(
             finish(live)
         }
         Err(refused) => {
+            (ends.ended)(CloseReason::RecordingFailed);
             let cause = refused.cause.to_string();
             tracing::warn!(recording_header_failed = cause);
             let at = (ends.now)();

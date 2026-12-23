@@ -37,6 +37,8 @@ pub mod recording_files_model;
 pub mod recording_start;
 pub mod request;
 pub mod request_model;
+pub mod retention;
+pub mod retention_model;
 pub mod secret_store;
 pub mod serve;
 pub mod session;

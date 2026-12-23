@@ -656,15 +656,26 @@ fn read_header(reader: &mut dyn Read, state: &mut ReadState, limits: &Limits) ->
 }
 
 
-/// Reads and verifies a whole recording: header first, trailer last, chain, sequence, time and every cap.
-pub fn read_recording(reader: &mut dyn Read, limits: &Limits) -> Result<Recording, RecordingError> {
-    check_limits(limits)?;
-    let mut state = ReadState {
+fn first_state() -> ReadState {
+    ReadState {
         prev: GENESIS_HASH,
         expected_seq: 0,
         last_at: i64::MIN,
         bytes: 0,
-    };
+    }
+}
+
+
+/// The header alone, one frame read: whose recording this is.
+pub fn recording_header(reader: &mut dyn Read) -> Result<Header, RecordingError> {
+    read_header(reader, &mut first_state(), &Limits::default())
+}
+
+
+/// Reads and verifies a whole recording: header first, trailer last, chain, sequence, time and every cap.
+pub fn read_recording(reader: &mut dyn Read, limits: &Limits) -> Result<Recording, RecordingError> {
+    check_limits(limits)?;
+    let mut state = first_state();
     let header = read_header(reader, &mut state, limits)?;
     let mut frames = Vec::new();
     let mut trailer = None;

@@ -3,7 +3,9 @@ use crate::recorder_model::{Recorder, SendFault};
 use crate::recording::{FrameChain, Header, RecordingError};
 use crate::recording_files_model::StartFault;
 use crate::session::{CloseReason, SessionState};
-use crate::types::{BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink};
+use crate::types::{
+    BrowserSink, ChainHash, Clock, CloseBare, CloseRow, EndNotice, EventSource, FinishFn, ResizeSink, SendFn, SessionAudit, TerminalSink,
+};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -36,7 +38,7 @@ pub const AUDIT_RECORDING_REFUSED: &str = "shell.recording_refused";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeEvent {
     AgentData(Vec<u8>),
-    AgentEnded,
+    AgentEnded(CloseReason),
     BrowserInput(Vec<u8>),
     BrowserResize { cols: u32, rows: u32 },
     BrowserClose,
@@ -61,6 +63,7 @@ pub struct Ends<'run> {
     pub close_row: &'run mut CloseRow<'run>,
     pub close_bare: &'run mut CloseBare<'run>,
     pub audit: &'run mut SessionAudit<'run>,
+    pub ended: &'run mut EndNotice<'run>,
 }
 
 

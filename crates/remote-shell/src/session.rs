@@ -12,6 +12,7 @@ pub enum SessionEvent {
     ChannelDead,
     UserClose,
     Oversized,
+    Ended(CloseReason),
 }
 
 
@@ -54,6 +55,7 @@ pub fn terminal_reason(event: SessionEvent) -> Option<CloseReason> {
         SessionEvent::ChannelDead => Some(CloseReason::ChannelDead),
         SessionEvent::UserClose => Some(CloseReason::UserClose),
         SessionEvent::Oversized => Some(CloseReason::Oversized),
+        SessionEvent::Ended(reason) => Some(reason),
         SessionEvent::Input | SessionEvent::Output | SessionEvent::Tick => None,
     }
 }
@@ -82,7 +84,8 @@ pub fn refreshed(event: SessionEvent, last_activity: Seconds, now: Seconds) -> S
         | SessionEvent::RecordingFailed
         | SessionEvent::ChannelDead
         | SessionEvent::UserClose
-        | SessionEvent::Oversized => last_activity,
+        | SessionEvent::Oversized
+        | SessionEvent::Ended(_) => last_activity,
     }
 }
 

@@ -432,3 +432,17 @@ mod failing_sync {
         Ok(())
     }
 }
+
+
+/// The fake above reads fragments of the statement, so text added after them would be invisible: the whole text is pinned.
+#[test]
+fn the_budget_statement_is_pinned_whole() -> TestResult {
+    assert_eq!(
+        RECORDING_USED_SQL,
+        "SELECT least(coalesce(sum(coalesce(recording_file_bytes, 0)) FILTER (WHERE closed_at IS NOT NULL), 0) \
+         + (count(*) FILTER (WHERE closed_at IS NULL))::numeric * $2::bigint, 9223372036854775807)::bigint, \
+         count(*) FILTER (WHERE closed_at IS NULL AND session_id = $3) \
+         FROM remote_shell_sessions WHERE tenant = $1 AND recording_deleted_at IS NULL"
+    );
+    Ok(())
+}
