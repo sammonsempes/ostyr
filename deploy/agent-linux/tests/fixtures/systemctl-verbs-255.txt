@@ -1,0 +1,32 @@
+show -p LoadState --value ostyr-agent-linux.service	0 loaded
+show -p ActiveState --value ostyr-agent-linux.service	0 active
+show -p RefuseManualStop --value ostyr-agent-linux.service	0 yes
+show -p Restart --value ostyr-agent-linux.service	0 always
+show -p DropInPaths --value ostyr-agent-linux.service	0 
+show -p MainPID --value ostyr-agent-linux.service	0 N
+show -p NRestarts --value ostyr-agent-linux.service	0 N
+show -p ActiveState -p MainPID -p NRestarts ostyr-agent-linux.service	0 MainPID=N|NRestarts=8|ActiveState=active
+show -p LoadState --value ostyr-agent-linux-rollback.timer	0 loaded
+show -p ActiveState --value ostyr-agent-linux-rollback.timer	0 active
+show -p RefuseManualStop --value ostyr-agent-linux-rollback.timer	0 no
+show -p Restart --value ostyr-agent-linux-rollback.timer	0 
+show -p DropInPaths --value ostyr-agent-linux-rollback.timer	0 
+show -p MainPID --value ostyr-agent-linux-rollback.timer	0 
+show -p NRestarts --value ostyr-agent-linux-rollback.timer	0 
+show -p ActiveState -p MainPID -p NRestarts ostyr-agent-linux-rollback.timer	0 ActiveState=active
+show -p LoadState --value ostyr-linux-agent.service	0 not-found
+show -p ActiveState --value ostyr-linux-agent.service	0 inactive
+show -p RefuseManualStop --value ostyr-linux-agent.service	0 no
+show -p Restart --value ostyr-linux-agent.service	0 no
+show -p DropInPaths --value ostyr-linux-agent.service	0 
+show -p MainPID --value ostyr-linux-agent.service	0 0
+show -p NRestarts --value ostyr-linux-agent.service	0 0
+show -p ActiveState -p MainPID -p NRestarts ostyr-linux-agent.service	0 MainPID=0|NRestarts=0|ActiveState=inactive
+daemon-reload	0 
+enable --now ostyr-agent-linux-rollback.timer	0 
+enable ostyr-agent-linux.service	0 
+enable ostyr-linux-agent.service	1 
+start ostyr-agent-linux.service	0 
+start ostyr-agent-linux-rollback.timer	0 
+start ostyr-linux-agent.service	5 
+kill --kill-whom=main --signal=SIGTERM ostyr-agent-linux.service	0 

@@ -1,7 +1,8 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh [--restart-running] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+# Usage: deploy/agent-linux/install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
 #        deploy/agent-linux/install.sh --uninstall-remote-desktop
 # RD3B-S4D: --with-remote-desktop (bundle form only) also installs the patched RustDesk endpoint, its unit and root's endpoint configuration; see the "Remote desktop endpoint" section of README.md. Without the flag nothing about the endpoint is read or written.
+# LA4CR: --release-keys (bundle form only) also installs the owner's public release keys as /etc/ostyr/release-keys.yaml and never replaces a different file there; see the "Release keys" section of README.md. Without the option nothing about that file is read, written or printed.
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
@@ -9,8 +10,8 @@
 # path the agent checks is printed. The interpreter is /bin/bash -p and PATH is fixed first (no BASH_ENV, imported function or caller PATH reaches it). AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
 # With a bundle (T1054, backlog/V0.md) the bundle is checked like the stage and copied to its own root 0700 directory: exactly agent.crt agent.key
 # platform-ca.pem enrol.yaml, the manifest digest recomputed on the copy, enrol.yaml by regexes, certificate and key cross-checked with openssl. Only when
-# stage and bundle are valid is anything written: the settings, the credentials, /var/lib/ostyr-agent and the ostyr-agent-linux.service unit, and the
-# service is started; a running refuse-stop agent keeps its old binary unless --restart-running (first argument) kills it for systemd to restart. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
+# stage and bundle are valid is anything written: the settings, the credentials, /var/lib/ostyr-agent and the ostyr-agent-linux.service unit with its rollback timer, and the
+# service is started; one lock in /run/ostyr-agent-install serialises every run, the uninstall included (LA4CU1); nothing is changed while the agent's own update runs or waits for its confirmation (LA4CU2); a running refuse-stop agent keeps its old binary unless --restart-running (first argument) kills it for systemd to restart. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
@@ -21,9 +22,12 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh [--restart-running] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the flags need a bundle and come first)"
+readonly USAGE="usage: install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the options need a bundle and come first, in this order)"
 readonly UNINSTALL_USAGE="usage: install.sh --uninstall-remote-desktop (no other argument)"
 RESTART_RUNNING=0
+RELEASE_ENABLED=0
+RELEASE_FILE_ARG=""
+RELEASE_DIGEST_ARG=""
 RD_ENABLED=0
 RD_KEEP_PEER_ID=0
 RD_EXECUTABLE_ARG=""
@@ -39,6 +43,17 @@ else
         RESTART_RUNNING=1
         shift
     fi
+    if [ "${1:-}" = --release-keys ]; then
+        { [ $# -ge 4 ] && [ "$3" = --release-keys-digest ]; } || fail "$USAGE"
+        RELEASE_ENABLED=1
+        RELEASE_FILE_ARG="$2"
+        RELEASE_DIGEST_ARG="$4"
+        [[ $RELEASE_DIGEST_ARG =~ ^[0-9a-f]{64}$ ]] || fail "the release keys digest is not 64 lowercase hex digits"
+        shift 4
+    fi
+    for argument in "$@"; do
+        [[ $argument != --release-key* ]] || fail "$USAGE"
+    done
     if [ "${1:-}" = --with-remote-desktop ]; then
         [ $# -ge 5 ] || fail "$USAGE"
         RD_ENABLED=1
@@ -52,31 +67,46 @@ else
             shift
         fi
     fi
-    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
+    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RELEASE_ENABLED" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
         [ $# -eq 3 ] || fail "$USAGE"
     fi
     [ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
+    for argument in "$@"; do
+        [[ $argument != --* ]] || fail "$USAGE"
+    done
 fi
-readonly RESTART_RUNNING RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
+readonly RESTART_RUNNING RELEASE_ENABLED RELEASE_FILE_ARG RELEASE_DIGEST_ARG RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
 readonly STAGE_ARG="${1:-}"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
 readonly DEST="${AGENT_INSTALL_ROOT:-}"
-readonly WORK_PARENT=/run
+readonly WORK_DIR="$DEST/run/ostyr-agent-install"
+readonly LOCK_FILE="$WORK_DIR/lock"
+readonly OLD_WORK_NAMES=(ostyr-agent-install ostyr-bundle-install)
 readonly MAX_ENTRY_BYTES=134217728
 readonly OBJECT_DIR=/usr/lib/ostyr/ebpf
 readonly BINARY=/usr/local/bin/ostyr-agent-linux
+readonly LOCAL_DIRS=(/usr/local /usr/local/bin /usr/local/lib /usr/local/lib/ostyr)
+readonly UPDATE_TARGET_DIRS=(/usr/local/bin /usr/local/lib/ostyr)
+readonly PREVIOUS_BINARY=/usr/local/lib/ostyr/ostyr-agent-linux.previous
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly PROC_DIR="$DEST/proc"
+readonly FLOCK_PROGRAM=/usr/bin/flock
+readonly TIMEOUT_PROGRAM=/usr/bin/timeout
 readonly OPENSSL=/usr/bin/openssl
 readonly JOURNALCTL_PROGRAM=/usr/bin/journalctl
 readonly DPKG_QUERY_PROGRAM=/usr/bin/dpkg-query
 readonly APT_PROGRAM=/usr/bin/apt
 readonly DNF_PROGRAM=/usr/bin/dnf
 readonly UNIT_NAME=ostyr-agent-linux.service
+readonly ROLLBACK_SERVICE_NAME=ostyr-agent-linux-rollback.service
+readonly ROLLBACK_TIMER_NAME=ostyr-agent-linux-rollback.timer
 readonly LAB_UNIT_NAME=ostyr-linux-agent.service
 readonly CONFIG_DIR=/etc/ostyr
 readonly STATE_DIR=/var/lib/ostyr-agent
+readonly AGENT_STATE_DIR="$STATE_DIR/source"
+readonly UPDATE_DIR="$AGENT_STATE_DIR/update"
+readonly CURSOR_LINE="^cursor_file: +([\"']?)(\/[A-Za-z0-9._\/-]+)\1 *( #.*)?\$"
 readonly UNIT_DIR=/etc/systemd/system
 readonly OTHER_UNIT_DIRS=(/etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system /usr/local/lib/systemd/system
     /etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
@@ -89,6 +119,9 @@ readonly START_WAIT_SECONDS=3
 readonly START_ATTEMPTS=10
 readonly RESTART_WAIT_ATTEMPTS=20
 readonly RESTART_POLL_SECONDS=1
+readonly SYSTEMCTL_ATTEMPTS=10
+readonly SYSTEMCTL_WAIT_SECONDS=3
+readonly SYSTEMCTL_TIMEOUT_SECONDS=30
 readonly OLD_BINARY_LINE="ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop"
 readonly NOT_STARTED_LINE="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
 readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml, plus an optional command-keys.yaml'
@@ -105,8 +138,17 @@ readonly KEYS_LINE_COUNT=19
 readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
+readonly RELEASE_NAME=release-keys.yaml
+readonly RELEASE_LABEL="release keys file"
+readonly RELEASE_MAX_BYTES=16384
+readonly RELEASE_MAX_KEYS=16
+readonly RELEASE_FORBIDDEN_BYTES=('!' '&' '*' '|' '>' "\\" '#' '[' ']' '{' '}' '?')
+readonly RELEASE_FORBIDDEN_SEQUENCES=('<<' '---' '...')
+readonly RELEASE_ID_VALUE='[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
+readonly RELEASE_KEY_VALUE='[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]='
 readonly MARKER_RE='^[0-9a-f]{64}$'
 HAS_KEYS=0
+UNIT_RUNNING=0
 READ_PUBLIC_KEYS=()
 READ_NOT_BEFORE=()
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
@@ -169,6 +211,35 @@ RD_BYTES_OUT=()
 
 quoted() {
     printf '%q' "$1"
+}
+
+take_install_lock() {
+    [ ! -L "$WORK_DIR" ] || fail "$(quoted "$WORK_DIR") is a symbolic link"
+    [ -e "$WORK_DIR" ] || mkdir -m 0700 -- "$WORK_DIR" || [ -d "$WORK_DIR" ] || fail "cannot create $(quoted "$WORK_DIR")"
+    { [ -d "$WORK_DIR" ] && [ "$(stat -c '%u %a' "$WORK_DIR")" = '0 700' ]; } || fail "$(quoted "$WORK_DIR") is not a root 0700 directory"
+    [ ! -L "$LOCK_FILE" ] || fail "$(quoted "$LOCK_FILE") is a symbolic link"
+    [ -e "$LOCK_FILE" ] || (umask 077 && : >>"$LOCK_FILE") || fail "cannot create $(quoted "$LOCK_FILE")"
+    { [ -f "$LOCK_FILE" ] && [ "$(stat -c '%u %h %a' "$LOCK_FILE")" = '0 1 600' ]; } || fail "$(quoted "$LOCK_FILE") is not a regular root 0600 file with one link"
+    exec 9>>"$LOCK_FILE"
+    "$FLOCK_PROGRAM" -n 9 || fail "another install.sh is running: run the same command again later"
+}
+
+remove_dead_runs() {
+    find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf --one-file-system -- {} + ||
+        fail "cannot remove what an interrupted run left in $(quoted "$WORK_DIR")"
+}
+
+name_old_work_directories() {
+    local name path
+    local names=""
+    for name in "${OLD_WORK_NAMES[@]}"; do
+        for path in "$DEST/run/$name".??????; do
+            if [ -e "$path" ] || [ -L "$path" ]; then names="$names $(quoted "$path")"; fi
+        done
+    done
+    if [ -n "$names" ]; then
+        echo "agent-linux-install: warning: left by an older install.sh, never removed here (see 'One run at a time' in README.md):$names" >&2
+    fi
 }
 
 refuse_unsafe_ancestors() {
@@ -337,7 +408,7 @@ check_enrol() {
 }
 
 render_unit() {
-    cat <<'UNIT'
+    cat <<UNIT
 [Unit]
 Description=Ostyr Linux agent
 After=network-online.target
@@ -350,7 +421,8 @@ User=root
 Delegate=yes
 KillMode=control-group
 LimitNOFILE=8192
-ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
+ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR start
+ExecStartPre=/usr/bin/install -d -m 0700 $AGENT_STATE_DIR/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
 RestartSec=2
@@ -361,6 +433,34 @@ StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+}
+
+render_rollback_service() {
+    cat <<UNIT
+[Unit]
+Description=Ostyr Linux agent update rollback check
+ConditionPathExists=/usr/local/lib/ostyr/ostyr-agent-linux.previous
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR timer
+TimeoutStartSec=60
+UNIT
+}
+
+render_rollback_timer() {
+    cat <<'UNIT'
+[Unit]
+Description=Ostyr Linux agent update rollback timer
+
+[Timer]
+OnActiveSec=60
+OnUnitActiveSec=60
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
 UNIT
 }
 
@@ -510,7 +610,7 @@ render_linux_yaml() {
     cat <<YAML
 agent_file: /etc/ostyr/agent.yaml
 export_path: $STATE_DIR/tetragon-absent/tetragon.log
-cursor_file: $STATE_DIR/source/cursor
+cursor_file: $AGENT_STATE_DIR/cursor
 audit_file: $STATE_DIR/linux-audit.log
 exec_probe:
   enabled: true
@@ -593,6 +693,97 @@ check_marker() {
     fi
 }
 
+is_present() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+check_local_directories() {
+    local path component deepest
+    for path in "${LOCAL_DIRS[@]}"; do check_config_dir "$DEST$path"; done
+    for path in "${UPDATE_TARGET_DIRS[@]}"; do
+        deepest="$DEST/"
+        for component in /usr "${LOCAL_DIRS[@]}"; do
+            if [[ $path/ == "$component/"* ]] && is_present "$DEST$component"; then deepest="$DEST$component"; fi
+        done
+        refuse_unsafe_ancestors "$deepest"
+    done
+}
+
+create_local_directories() {
+    local path
+    for path in "${LOCAL_DIRS[@]}"; do ensure_config_dir "$DEST$path"; done
+    check_local_directories
+}
+
+refuse_other_state_directory() {
+    local file="$DEST$CONFIG_DIR/linux.yaml"
+    local cursor
+    check_config_dir "$DEST$CONFIG_DIR"
+    check_keys_file "$file"
+    if is_present "$file"; then
+        cursor="$(sed -nE "s/$CURSOR_LINE/\\2/p" "$file")"
+        [ -n "$cursor" ] || fail "$(quoted "$file") has no cursor_file line this installer can read: see 'Agent updates' in README.md"
+        [ "$(dirname "$cursor")" = "$AGENT_STATE_DIR" ] || fail "$(quoted "$file") has its cursor_file outside $AGENT_STATE_DIR: see 'Agent updates' in README.md"
+    fi
+}
+
+take_update_lock() {
+    local lock="$DEST$UPDATE_DIR/lock"
+    check_root_dir "$DEST$STATE_DIR" 700
+    check_root_dir "$DEST$AGENT_STATE_DIR" 700
+    check_root_dir "$DEST$UPDATE_DIR" 700
+    if is_present "$lock"; then
+        [ ! -L "$lock" ] || fail "$(quoted "$lock") is a symbolic link"
+        { [ -f "$lock" ] && [ "$(stat -c '%u %h %a' "$lock")" = '0 1 600' ]; } || fail "$(quoted "$lock") is not a regular root 0600 file with one link"
+        exec 8<"$lock"
+        "$FLOCK_PROGRAM" -n 8 || fail "update in progress: run the same command again later"
+    fi
+    ! is_present "$DEST$UPDATE_DIR/pending" || fail 'an update is waiting for its confirmation: see "Interrupted update" in README.md'
+}
+
+systemctl_once() {
+    "$TIMEOUT_PROGRAM" "$SYSTEMCTL_TIMEOUT_SECONDS" "$SYSTEMCTL" "$@"
+}
+
+repeat_until_accepted() {
+    local attempt
+    local accepted=0
+    for ((attempt = 1; attempt <= SYSTEMCTL_ATTEMPTS && accepted == 0; attempt++)); do
+        if "$@"; then
+            accepted=1
+        elif [ "$attempt" -lt "$SYSTEMCTL_ATTEMPTS" ]; then
+            sleep "$SYSTEMCTL_WAIT_SECONDS"
+        fi
+    done
+    [ "$accepted" -eq 1 ]
+}
+
+systemd_accepts() {
+    local facts="$1"
+    shift
+    repeat_until_accepted systemctl_once "$@" || fail "systemd did not accept $1 (a system update may be running): $facts, run the same command again"
+}
+
+files_in_place() {
+    if [ "$STOPPED_HERE" -eq 1 ]; then echo "the files are in place, the agent is stopped"; else echo "the files are in place"; fi
+}
+
+read_running_once() {
+    local state
+    state="$(systemctl_once show -p ActiveState --value "$1")" || state=""
+    case "$state" in
+        active | reloading | refreshing) UNIT_RUNNING=1 ;;
+        inactive | failed | activating | deactivating) UNIT_RUNNING=0 ;;
+        *) false ;;
+    esac
+}
+
+unit_is_running() {
+    local unit="$1" facts="$2"
+    repeat_until_accepted read_running_once "$unit" || fail "systemd did not give the state of $unit (a system update may be running): $facts, run the same command again"
+    [ "$UNIT_RUNNING" -eq 1 ]
+}
+
 check_destinations() {
     local directory unit_directory
     for directory in "$DEST/etc" "$DEST/var/lib"; do
@@ -600,8 +791,8 @@ check_destinations() {
     done
     check_config_dir "$DEST$CONFIG_DIR"
     check_root_dir "$DEST$STATE_DIR" 700
-    check_root_dir "$DEST$STATE_DIR/source" 700
-    check_root_dir "$DEST$STATE_DIR/source/shell" 700
+    check_root_dir "$DEST$AGENT_STATE_DIR" 700
+    check_root_dir "$DEST$AGENT_STATE_DIR/shell" 700
     if [ -e "$DEST$CONFIG_DIR/shell.yaml" ] || [ -L "$DEST$CONFIG_DIR/shell.yaml" ]; then
         fail "a shell.yaml from an earlier install is present: remove it or keep it deliberately"
     fi
@@ -631,7 +822,10 @@ stop_if_allowed() {
     refuse_manual_stop="$(unit_property RefuseManualStop)" || fail "RefuseManualStop unknown"
     case "$refuse_manual_stop" in
         yes) RUNNING_OLD=1 ;;
-        no) "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed" ;;
+        no)
+            "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed"
+            STOPPED_HERE=1
+            ;;
         *) fail "RefuseManualStop unknown" ;;
     esac
 }
@@ -655,10 +849,9 @@ reading_is_active() {
     [[ $reading == *$'\nActiveState=active\n'* ]] && [[ $reading =~ $'\nMainPID='[1-9][0-9]*$'\n' ]] && [[ $reading =~ $'\nNRestarts='[0-9]+$'\n' ]]
 }
 
-start_agent() {
+wait_until_stable() {
     local current previous attempt
     local stable=0
-    "$SYSTEMCTL" start "$UNIT_NAME" || fail "$NOT_STARTED_LINE"
     current="$(agent_reading)"
     for ((attempt = 0; attempt < START_ATTEMPTS && stable == 0; attempt++)); do
         sleep "$START_WAIT_SECONDS"
@@ -666,7 +859,12 @@ start_agent() {
         current="$(agent_reading)"
         if [ "$current" = "$previous" ] && reading_is_active "$current"; then stable=1; fi
     done
-    [ "$stable" -eq 1 ] || fail "$NOT_STARTED_LINE"
+    [ "$stable" -eq 1 ]
+}
+
+start_agent() {
+    "$SYSTEMCTL" start "$UNIT_NAME" || fail "$NOT_STARTED_LINE"
+    wait_until_stable || fail "$NOT_STARTED_LINE"
 }
 
 restart_running_agent() {
@@ -685,7 +883,8 @@ restart_running_agent() {
         attempt=$((attempt + 1))
         if agent_is_replaced "$old_pid" "$old_restarts"; then replaced=1; fi
     done
-    [ "$replaced" -eq 1 ] || fail "$UNIT_NAME did not come back with the new binary, see journalctl -u ostyr-agent-linux"
+    { [ "$replaced" -eq 1 ] && wait_until_stable && agent_is_replaced "$old_pid" "$old_restarts"; } ||
+        fail "$UNIT_NAME did not come back with the new binary, see journalctl -u ostyr-agent-linux"
     echo "ostyr-agent-linux restarted with the new binary (no agent.tamper and no audit line records the kill until T947D)"
 }
 
@@ -793,6 +992,69 @@ refuse_untrusted_input_file() {
     [ "$(stat -c %s "$resolved")" -le "$max_bytes" ] || fail "the $label $(quoted "$path") is larger than $max_bytes bytes"
 }
 
+count_release_lines() {
+    grep -acE "$2" "$1" || true
+}
+
+check_release_field() {
+    local file="$1" field="$2" value="$3" expected="$4"
+    { [ "$(count_release_lines "$file" "^ *(- +)?$field *:")" -eq "$expected" ] && [ "$(count_release_lines "$file" "^ *(- +)?$field: +$value *\$")" -eq "$expected" ]; } ||
+        fail "the $RELEASE_LABEL does not hold one valid, unquoted $field for each key"
+}
+
+check_release_text() {
+    local file="$1"
+    local text key_lines
+    [ "$(stat -c %s "$file")" -le "$RELEASE_MAX_BYTES" ] || fail "the $RELEASE_LABEL is larger than $RELEASE_MAX_BYTES bytes"
+    [ "$(sha256sum <"$file" | cut -d' ' -f1)" = "$RELEASE_DIGEST_ARG" ] || fail "the $RELEASE_LABEL does not match the digest given"
+    [ "$(tr -d ' -~\n' <"$file" | wc -c)" -eq 0 ] || fail "the $RELEASE_LABEL holds a byte that is not printable ASCII or LF"
+    for text in "${RELEASE_FORBIDDEN_BYTES[@]}"; do
+        ! grep -aqF -e "$text" "$file" || fail "the $RELEASE_LABEL holds a character the agent refuses"
+    done
+    for text in "${RELEASE_FORBIDDEN_SEQUENCES[@]}"; do
+        ! grep -aqF -e "$text" "$file" || fail "the $RELEASE_LABEL holds a sequence the agent refuses"
+    done
+    key_lines="$(count_release_lines "$file" '^ *-')"
+    { [ "$key_lines" -ge 1 ] && [ "$key_lines" -le "$RELEASE_MAX_KEYS" ]; } || fail "the $RELEASE_LABEL does not hold 1 to $RELEASE_MAX_KEYS keys"
+    check_release_field "$file" id "$RELEASE_ID_VALUE" "$key_lines"
+    check_release_field "$file" public_key "$RELEASE_KEY_VALUE" "$key_lines"
+}
+
+release_key_ids() {
+    local -a ids
+    mapfile -t ids < <(sed -nE "s/^ *(- +)?id: +($RELEASE_ID_VALUE) *\$/\2/p" "$1")
+    if [ "${#ids[@]}" -eq 0 ]; then ids=(none); fi
+    printf '%s' "${ids[*]:0:RELEASE_MAX_KEYS}"
+    if [ "${#ids[@]}" -gt "$RELEASE_MAX_KEYS" ]; then printf ' and %s more' $((${#ids[@]} - RELEASE_MAX_KEYS)); fi
+}
+
+refuse_other_release_keys() {
+    local installed="$DEST$CONFIG_DIR/$RELEASE_NAME" copy="$BUNDLE_COPY/render/release-keys.installed"
+    local digest
+    check_keys_file "$installed"
+    if [ -e "$installed" ]; then
+        "$RD_HEAD" -c $((RELEASE_MAX_BYTES + 1)) "$installed" >"$copy"
+        digest="SHA-256 $(sha256sum <"$copy" | cut -d' ' -f1)"
+        [ "$(stat -c %s "$copy")" -le "$RELEASE_MAX_BYTES" ] || digest="larger than $RELEASE_MAX_BYTES bytes"
+        cmp -s "$copy" "$BUNDLE_COPY/render/$RELEASE_NAME" ||
+            fail "$(quoted "$installed") is another $RELEASE_LABEL ($digest, key ids: $(release_key_ids "$copy")), nothing was changed: review it, run rm $(quoted "$installed"), then run the same command again"
+    fi
+}
+
+prepare_release_keys() {
+    local copy="$BUNDLE_COPY/render/$RELEASE_NAME"
+    refuse_untrusted_input_file "$RELEASE_LABEL" "$RELEASE_FILE_ARG" "$RELEASE_MAX_BYTES"
+    "$RD_HEAD" -c $((RELEASE_MAX_BYTES + 1)) "$(realpath "$RELEASE_FILE_ARG")" >"$copy"
+    check_release_text "$copy"
+    refuse_other_release_keys
+}
+
+place_release_keys() {
+    local installed="$DEST$CONFIG_DIR/$RELEASE_NAME"
+    place_file "$BUNDLE_COPY/render/$RELEASE_NAME" "$installed" 600
+    echo "release keys: $(quoted "$installed") SHA-256 $(sha256sum <"$installed" | cut -d' ' -f1), key ids: $(release_key_ids "$installed")"
+}
+
 check_rd_key_text() {
     local file="$1"
     local text
@@ -801,10 +1063,6 @@ check_rd_key_text() {
     text="${text%$'\n'}"
     [[ $text =~ $RD_KEY_RE ]] || fail "the hbbs key file does not hold one 44 character base64 key"
     RD_KEY="$text"
-}
-
-is_present() {
-    [ -e "$1" ] || [ -L "$1" ]
 }
 
 refuse_stock_rustdesk() {
@@ -973,14 +1231,15 @@ prepare_remote_desktop() {
 }
 
 stop_rd_unit() {
+    local facts="$1"
     local attempt=0
-    if service_managed && "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then
+    if service_managed && unit_is_running "$RD_UNIT_NAME" "$facts"; then
         "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"
-        while "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" && [ "$attempt" -lt "$RD_STOP_ATTEMPTS" ]; do
+        while unit_is_running "$RD_UNIT_NAME" "$facts" && [ "$attempt" -lt "$RD_STOP_ATTEMPTS" ]; do
             sleep "$RD_STOP_WAIT_SECONDS"
             attempt=$((attempt + 1))
         done
-        ! "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not stop"
+        ! unit_is_running "$RD_UNIT_NAME" "$facts" || fail "$RD_UNIT_NAME did not stop"
     fi
 }
 
@@ -1003,7 +1262,7 @@ check_rd_loaded_unit() {
 }
 
 install_remote_desktop() {
-    stop_rd_unit
+    stop_rd_unit "the agent is installed and the endpoint is unchanged"
     install -d -o root -g root -m 0755 "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR"
     place_file "$RD_RENDER/rustdesk" "$DEST$RD_BINARY" 755
     ensure_private_dir "$DEST$RD_CONFIG_PARENT"
@@ -1018,39 +1277,42 @@ install_remote_desktop() {
     stat -c '%n %U:%G %a' "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR" "$DEST$RD_BINARY" "$DEST$RD_CONFIG_DIR" "$DEST$RD_CONFIG_DIR/RustDesk.toml" \
         "$DEST$RD_CONFIG_DIR/RustDesk2.toml" "$DEST$RD_PEER_FILE" "$DEST$UNIT_DIR/$RD_UNIT_NAME"
     if service_managed; then
-        "$SYSTEMCTL" daemon-reload
+        systemd_accepts "the files are in place" daemon-reload
         check_rd_loaded_unit
-        "$SYSTEMCTL" enable "$RD_UNIT_NAME"
-        "$SYSTEMCTL" start "$RD_UNIT_NAME"
+        systemd_accepts "the files are in place" enable "$RD_UNIT_NAME"
+        "$SYSTEMCTL" start "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
         sleep "$START_WAIT_SECONDS"
-        "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
+        unit_is_running "$RD_UNIT_NAME" "the files are in place" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
     fi
     echo "remote desktop peer id: $RD_PEER_ID (enter it in the platform's peer map)"
 }
 
 uninstall_remote_desktop() {
     local path
-    [ "$(id -u)" -eq 0 ] || fail "run as root"
     if service_managed; then
-        if "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"; fi
+        if unit_is_running "$RD_UNIT_NAME" "nothing was removed"; then "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"; fi
         if "$SYSTEMCTL" is-enabled --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" disable "$RD_UNIT_NAME" || fail "systemctl disable $RD_UNIT_NAME failed"; fi
     fi
     rm -f "$DEST$UNIT_DIR/$RD_UNIT_NAME" "$DEST$RD_BINARY" "$DEST$RD_PEER_FILE"
     rm -rf "$DEST$RD_BINARY_DIR" "$DEST$RD_CONFIG_DIR" "$DEST$RD_LOG_DIR"
     if [ -d "$DEST$RD_OPT_DIR" ]; then rmdir --ignore-fail-on-non-empty "$DEST$RD_OPT_DIR"; fi
-    if service_managed; then "$SYSTEMCTL" daemon-reload; fi
+    if service_managed; then systemd_accepts "the endpoint is stopped and its files are removed" daemon-reload; fi
     for path in "$UNIT_DIR/$RD_UNIT_NAME" "$RD_BINARY" "$RD_BINARY_DIR" "$RD_PEER_FILE" "$RD_CONFIG_DIR" "$RD_LOG_DIR"; do
         ! is_present "$DEST$path" || fail "$path is still there after the uninstall"
     done
     echo "remote desktop endpoint removed"
 }
 
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+take_install_lock
+remove_dead_runs
+name_old_work_directories
+
 if [ "$MODE_UNINSTALL" -eq 1 ]; then
     uninstall_remote_desktop
     exit 0
 fi
 
-[ "$(id -u)" -eq 0 ] || fail "run as root"
 [ ! -L "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is a symbolic link"
 [ -d "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is not a directory"
 SOURCE="$(realpath "$STAGE_ARG")"
@@ -1058,10 +1320,11 @@ readonly SOURCE
 refuse_unsafe_ancestors "$SOURCE"
 refuse_unsafe_entries "$SOURCE"
 
-COPY="$(mktemp -d "$WORK_PARENT/ostyr-agent-install.XXXXXX")"
+COPY="$(mktemp -d "$WORK_DIR/stage.XXXXXX")"
 readonly COPY
 BUNDLE_COPY=""
 RUNNING_OLD=0
+STOPPED_HERE=0
 trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
@@ -1069,6 +1332,10 @@ refuse_unsafe_entries "$COPY"
 ! LC_ALL=C grep -qvxE "$SUMS_LINE" "$COPY/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
 [ "$(sed -E 's/^[0-9a-f]{64}  //' "$COPY/SHA256SUMS" | LC_ALL=C sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
 (cd "$COPY" && sha256sum -c --strict --quiet SHA256SUMS) || fail "the stage does not match its SHA256SUMS"
+check_local_directories
+check_keys_file "$DEST$PREVIOUS_BINARY"
+refuse_other_state_directory
+take_update_lock
 
 if [ -n "$BUNDLE_ARG" ]; then
     [ ! -L "$BUNDLE_ARG" ] || fail "the bundle $(quoted "$BUNDLE_ARG") is a symbolic link"
@@ -1079,7 +1346,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     refuse_unsafe_ancestors "$BUNDLE_SOURCE"
     refuse_unsafe_entries "$BUNDLE_SOURCE"
     refuse_bundle_shape "$BUNDLE_SOURCE"
-    BUNDLE_COPY="$(mktemp -d "$WORK_PARENT/ostyr-bundle-install.XXXXXX")"
+    BUNDLE_COPY="$(mktemp -d "$WORK_DIR/bundle.XXXXXX")"
     readonly BUNDLE_COPY
     chmod 0700 "$BUNDLE_COPY"
     cp -a "$BUNDLE_SOURCE/." "$BUNDLE_COPY/"
@@ -1092,6 +1359,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     check_destinations
     refuse_older_keys
     mkdir "$BUNDLE_COPY/render"
+    if [ "$RELEASE_ENABLED" -eq 1 ]; then prepare_release_keys; fi
     if [ "$RD_ENABLED" -eq 1 ]; then
         RD_RENDER="$BUNDLE_COPY/render/rd"
         prepare_remote_desktop
@@ -1109,22 +1377,21 @@ if [ -n "$BUNDLE_ARG" ]; then
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     echo "sources: journal=$(sources_word "$SOURCE_JOURNAL") packages=$(sources_word "$SOURCE_PACKAGES") updates=$SOURCE_UPDATES"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
-    if service_managed && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
+    render_rollback_service >"$BUNDLE_COPY/render/$ROLLBACK_SERVICE_NAME"
+    render_rollback_timer >"$BUNDLE_COPY/render/$ROLLBACK_TIMER_NAME"
+    if service_managed && unit_is_running "$UNIT_NAME" "nothing was changed"; then
         stop_if_allowed
     fi
 fi
 
+create_local_directories
 install -d -o root -g root -m 0755 "$DEST/usr/lib/ostyr"
 install -d -o root -g root -m 0755 "$DEST$OBJECT_DIR"
-install -o root -g root -m 0644 "$COPY/usr/lib/ostyr/ebpf/exec.o" "$DEST$OBJECT_DIR/.exec.o.new"
-mv -f "$DEST$OBJECT_DIR/.exec.o.new" "$DEST$OBJECT_DIR/exec.o"
-install -o root -g root -m 0644 "$COPY/usr/lib/ostyr/ebpf/LICENSE-exec.o" "$DEST$OBJECT_DIR/.LICENSE-exec.o.new"
-mv -f "$DEST$OBJECT_DIR/.LICENSE-exec.o.new" "$DEST$OBJECT_DIR/LICENSE-exec.o"
-[ -d "$DEST/usr/local/bin" ] || install -d -o root -g root -m 0755 "$DEST/usr/local/bin"
-install -o root -g root -m 0755 "$COPY/usr/local/bin/ostyr-agent-linux" "$DEST/usr/local/bin/.ostyr-agent-linux.new"
-mv -f "$DEST/usr/local/bin/.ostyr-agent-linux.new" "$DEST$BINARY"
+place_file "$COPY$OBJECT_DIR/exec.o" "$DEST$OBJECT_DIR/exec.o" 644
+place_file "$COPY$OBJECT_DIR/LICENSE-exec.o" "$DEST$OBJECT_DIR/LICENSE-exec.o" 644
+place_file "$COPY$BINARY" "$DEST$BINARY" 755
 (cd "$COPY" && sed -e "s# usr/# $DEST/usr/#" SHA256SUMS | sha256sum -c --strict --quiet) || fail "an installed file does not match the stage copy"
-stat -c '%n %U:%G %a' "$DEST/usr" "$DEST/usr/lib" "$DEST/usr/lib/ostyr" "$DEST$OBJECT_DIR" "$DEST$OBJECT_DIR/exec.o" "$DEST$BINARY"
+stat -c '%n %U:%G %a' "$DEST/usr" "$DEST/usr/lib" "$DEST/usr/lib/ostyr" "$DEST$OBJECT_DIR" "$DEST$OBJECT_DIR/exec.o" "${LOCAL_DIRS[@]/#/$DEST}" "$DEST$BINARY"
 
 if [ -n "$BUNDLE_ARG" ]; then
     [ -d "$DEST/etc" ] || install -d -o root -g root -m 0755 "$DEST/etc"
@@ -1134,21 +1401,26 @@ if [ -n "$BUNDLE_ARG" ]; then
     refuse_unsafe_ancestors "$DEST/var/lib"
     ensure_config_dir "$DEST$CONFIG_DIR"
     ensure_root_dir "$DEST$STATE_DIR" 700
-    ensure_root_dir "$DEST$STATE_DIR/source" 700
-    ensure_root_dir "$DEST$STATE_DIR/source/shell" 700
+    ensure_root_dir "$DEST$AGENT_STATE_DIR" 700
+    ensure_root_dir "$DEST$AGENT_STATE_DIR/shell" 700
     plant_decoys
     place_file "$BUNDLE_COPY/agent.key" "$DEST$CONFIG_DIR/agent.key" 600
     place_file "$BUNDLE_COPY/agent.crt" "$DEST$CONFIG_DIR/agent.crt" 644
     place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644
     place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
     place_keys
+    if [ "$RELEASE_ENABLED" -eq 1 ]; then place_release_keys; fi
     place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
     place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
+    place_file "$BUNDLE_COPY/render/$ROLLBACK_SERVICE_NAME" "$DEST$UNIT_DIR/$ROLLBACK_SERVICE_NAME" 644
+    place_file "$BUNDLE_COPY/render/$ROLLBACK_TIMER_NAME" "$DEST$UNIT_DIR/$ROLLBACK_TIMER_NAME" 644
     stat -c '%n %U:%G %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/agent.key" "$DEST$CONFIG_DIR/agent.crt" "$DEST$CONFIG_DIR/agent.yaml" \
-        "$DEST$CONFIG_DIR/command-keys.yaml" "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" "$DEST$STATE_DIR"
+        "$DEST$CONFIG_DIR/command-keys.yaml" "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" \
+        "$DEST$UNIT_DIR/$ROLLBACK_SERVICE_NAME" "$DEST$UNIT_DIR/$ROLLBACK_TIMER_NAME" "$DEST$STATE_DIR"
     if service_managed; then
-        "$SYSTEMCTL" daemon-reload
-        "$SYSTEMCTL" enable "$UNIT_NAME"
+        systemd_accepts "$(files_in_place)" daemon-reload
+        systemd_accepts "$(files_in_place)" enable --now "$ROLLBACK_TIMER_NAME"
+        systemd_accepts "$(files_in_place)" enable "$UNIT_NAME"
         start_agent
         if [ "$RUNNING_OLD" -eq 1 ] && [ "$RESTART_RUNNING" -eq 1 ]; then
             restart_running_agent

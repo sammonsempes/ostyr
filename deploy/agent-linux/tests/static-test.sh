@@ -486,12 +486,14 @@ rustup_symlink_refused() {
 }
 
 install_run() {
+    mkdir -p "$HARNESS/root/run"
     AGENT_INSTALL_ROOT="$HARNESS/root" "$FILE_INSTALL" "$@"
 }
 
 install_env() {
     local stage="$1"
     shift
+    mkdir -p "$HARNESS/root/run"
     env AGENT_INSTALL_ROOT="$HARNESS/root" "$@" "$FILE_INSTALL" "$stage"
 }
 
@@ -508,7 +510,7 @@ install_modes_hold() {
 
 existing_bin_dir_kept() {
     rm -rf "$HARNESS/root-keep"
-    mkdir -p "$HARNESS/root-keep/usr/local/bin"
+    mkdir -p "$HARNESS/root-keep/usr/local/bin" "$HARNESS/root-keep/run"
     chmod 0711 "$HARNESS/root-keep/usr/local/bin"
     AGENT_INSTALL_ROOT="$HARNESS/root-keep" "$FILE_INSTALL" "$HARNESS/stage-good" >/dev/null 2>&1 &&
         [ "$(stat -c %a "$HARNESS/root-keep/usr/local/bin")" = 711 ]
@@ -519,6 +521,7 @@ stage_swap_after_copy() {
     printf '#!/bin/bash\n%s "$@"\nprintf swapped >"%s/usr/lib/ostyr/ebpf/exec.o"\n' "$HARNESS/real-cp" "$HARNESS/stage-swap" >"$HARNESS/stub-cp"
     chmod 755 "$HARNESS/stub-cp"
     rm -rf "$HARNESS/root"
+    mkdir -p "$HARNESS/root/run"
     env AGENT_INSTALL_ROOT="$HARNESS/root" NS_MAP="$HARNESS/map-cp" unshare --mount --propagation private "$NS_RUN" "$FILE_INSTALL" "$HARNESS/stage-swap" >/dev/null 2>&1 &&
         cmp -s "$OBJECTS/good.o" "$HARNESS/root/usr/lib/ostyr/ebpf/exec.o" && grep -aq swapped "$HARNESS/stage-swap/usr/lib/ostyr/ebpf/exec.o"
 }
@@ -814,8 +817,66 @@ expect "mutant: a fourth key added to install.sh is caught" keys_mutant_is_caugh
 expect "mutant: update-1 class changed in init.sh is caught" keys_mutant_is_caught class-init compose/init.sh 's/^readonly COMMAND_KEY_CLASSES=(routine sensitive sensitive)$/readonly COMMAND_KEY_CLASSES=(routine routine sensitive)/'
 expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught swapped agent-linux/install.sh 's/^readonly KEY_IDS=(routine-1 update-1 policy-1)$/readonly KEY_IDS=(routine-1 policy-1 update-1)/'
 
+readonly RELEASE_SOURCE="$REPO_DIR/crates/agent-command/src/release.rs"
+readonly STAGE_SOURCE="$REPO_DIR/crates/agent-linux/src/update_stage.rs"
+readonly RELEASE_OPTIONS='[--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop'
+
+script_value() {
+    (eval "$(grep "^readonly $2=" "$1")" && declare -n value="$2" && printf '%s\n' "${value[@]}")
+}
+
+rust_number() {
+    sed -nE "s/^pub const $2: [a-z0-9]+ = ([0-9_]+);\$/\\1/p" "$1" | tr -d _
+}
+
+release_limits_agree() {
+    local install="$1" source="$2" bytes sequences longest
+    bytes="$(sed -n 's/^pub const FORBIDDEN_KEYS_BYTES: &\[u8\] = b"\(.*\)";$/\1/p' "$source" | sed 's/\\\\/\\/g' | grep -o .)"
+    sequences="$(sed -n 's/^pub const FORBIDDEN_KEYS_SEQUENCES: \[&str; 3\] = \["\(.*\)"\];$/\1/p' "$source" | sed 's/", "/\n/g')"
+    longest="$(rust_number "$source" MAX_RELEASE_KEY_ID_BYTES)"
+    [ "$(wc -l <<<"$bytes")" -eq 12 ] && [ "$(wc -l <<<"$sequences")" -eq 3 ] && [ -n "$longest" ] &&
+        [ "$(script_value "$install" RELEASE_MAX_BYTES)" = "$(rust_number "$source" MAX_RELEASE_KEYS_BYTES)" ] && [ "$(script_value "$install" RELEASE_MAX_KEYS)" = "$(rust_number "$source" MAX_RELEASE_KEYS)" ] &&
+        [ "$(script_value "$install" RELEASE_FORBIDDEN_BYTES)" = "$bytes" ] && [ "$(script_value "$install" RELEASE_FORBIDDEN_SEQUENCES)" = "$sequences" ] &&
+        [ "$(script_value "$install" RELEASE_ID_VALUE)" = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,$((longest - 1))}" ] &&
+        grep -Fqx "pub const RELEASE_KEYS_PATH: &str = \"$(script_value "$install" CONFIG_DIR)/$(script_value "$install" RELEASE_NAME)\";" "$STAGE_SOURCE"
+}
+
+usage_texts_hold() {
+    grep -Fqx "readonly USAGE=\"usage: install.sh $RELEASE_OPTIONS <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the options need a bundle and come first, in this order)\"" "$1" &&
+        grep -Fqx 'readonly UNINSTALL_USAGE="usage: install.sh --uninstall-remote-desktop (no other argument)"' "$1" &&
+        [[ $(sed -n 2p "$1") == "# Usage: deploy/agent-linux/install.sh $RELEASE_OPTIONS <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] "* ]] &&
+        [ "$(sed -n 3p "$1")" = '#        deploy/agent-linux/install.sh --uninstall-remote-desktop' ]
+}
+
+release_mutant_is_caught() {
+    local name="$1" file="$2" expression="$3" mutated="$HARNESS/release-mutant-$1"
+    sed -E "$expression" "$file" >"$mutated"
+    ! cmp -s "$mutated" "$file" || return 1
+    if [ "$file" = "$RELEASE_SOURCE" ]; then ! release_limits_agree "$FILE_INSTALL" "$mutated"; else ! { release_limits_agree "$mutated" "$RELEASE_SOURCE" && usage_texts_hold "$mutated"; }; fi
+}
+
+expect "the release keys size, count, bytes, sequences, id length and path are those of the agent" release_limits_agree "$FILE_INSTALL" "$RELEASE_SOURCE"
+expect "both usage texts and the head comment name the options in their order" usage_texts_hold "$FILE_INSTALL"
+expect "mutant: another release keys cap in install.sh is caught" release_mutant_is_caught cap "$FILE_INSTALL" '/^readonly RELEASE_MAX_BYTES=/s/16384/16385/'
+expect "mutant: another release keys cap in the agent is caught" release_mutant_is_caught cap-agent "$RELEASE_SOURCE" '/^pub const MAX_RELEASE_KEYS_BYTES/s/16_384/32_768/'
+expect "mutant: another number of release keys in install.sh is caught" release_mutant_is_caught count "$FILE_INSTALL" '/^readonly RELEASE_MAX_KEYS=/s/16/17/'
+expect "mutant: another number of release keys in the agent is caught" release_mutant_is_caught count-agent "$RELEASE_SOURCE" '/^pub const MAX_RELEASE_KEYS:/s/16/8/'
+for byte in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    expect "mutant: forbidden byte $byte dropped from install.sh is caught" release_mutant_is_caught "byte-$byte" "$FILE_INSTALL" "/^readonly RELEASE_FORBIDDEN_BYTES=/s/ ?('.'|\"..\")//$byte"
+done
+expect "mutant: a forbidden byte added to the agent is caught" release_mutant_is_caught byte-agent "$RELEASE_SOURCE" '/^pub const FORBIDDEN_KEYS_BYTES/s/!/!%/'
+for sequence in 1 2 3; do
+    expect "mutant: forbidden sequence $sequence dropped from install.sh is caught" release_mutant_is_caught "sequence-$sequence" "$FILE_INSTALL" "/^readonly RELEASE_FORBIDDEN_SEQUENCES=/s/ ?'[^']+'//$sequence"
+done
+expect "mutant: another forbidden sequence in the agent is caught" release_mutant_is_caught sequence-agent "$RELEASE_SOURCE" '/^pub const FORBIDDEN_KEYS_SEQUENCES/s/<</<<</'
+expect "mutant: a longer release key id in install.sh is caught" release_mutant_is_caught id "$FILE_INSTALL" '/^readonly RELEASE_ID_VALUE=/s/63/64/'
+expect "mutant: another release keys file name is caught" release_mutant_is_caught name "$FILE_INSTALL" '/^readonly RELEASE_NAME=/s/release-keys/releases/'
+expect "mutant: the usage text without the options is caught" release_mutant_is_caught usage "$FILE_INSTALL" '/^readonly USAGE=/s/ \[--release-keys [^]]*\]//'
+expect "mutant: the head comment without the options is caught" release_mutant_is_caught head "$FILE_INSTALL" '2s/ \[--release-keys [^]]*\]//'
+expect "mutant: a changed uninstall usage is caught" release_mutant_is_caught uninstall "$FILE_INSTALL" '/^readonly UNINSTALL_USAGE=/s/no other/one more/'
+
 unit_text() {
-    sed -n "/<<'UNIT'/,/^UNIT\$/p" "$1" | sed '1d;$d'
+    sed -n '/^render_unit() {$/,/^}$/p' "$1" | sed -n '/<<UNIT$/,/^UNIT$/p' | sed '1d;$d'
 }
 
 unit_limits_open_files() {
