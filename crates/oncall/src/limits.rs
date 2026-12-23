@@ -305,3 +305,83 @@ pub const MAX_PER_ROUND_CAP: u64 = 100;
 
 /// Failed attempts per alert and channel before it is given up, at most.
 pub const MAX_ATTEMPTS_CAP: u64 = 10;
+
+
+/// Container lines read per run of the stack watch; every further line counts as refused.
+pub const MAX_CONTAINERS: usize = 128;
+
+
+/// Longest Compose service name, bytes.
+pub const MAX_SERVICE_NAME: usize = 64;
+
+
+/// Hex digits of a full container id.
+pub const CONTAINER_ID_LEN: usize = 64;
+
+
+/// A service that reads `unhealthy` this long is reported: two tries of a service that retries its store every 300 s.
+pub const UNHEALTHY_AFTER_SECONDS: u64 = 600;
+
+
+/// A service that does not serve for this long is reported: above the start period of 1 800 s and its failed checks.
+pub const NOT_SERVING_AFTER_SECONDS: u64 = 2_100;
+
+
+/// Steady service that forgets the past failures.
+pub const SETTLED_AFTER_SECONDS: u64 = 1_800;
+
+
+/// A problem that lasts is reported again after this long.
+pub const REPEAT_AFTER_SECONDS: u64 = 86_400;
+
+
+pub const SECONDS_PER_MINUTE: u64 = 60;
+
+
+/// Output of one Docker command, bytes; more makes the state of the containers unread.
+pub const MAX_DOCKER_BYTES: u64 = 65_536;
+
+
+/// Seconds one Docker command gets before it is asked to end.
+pub const DOCKER_LIMIT_SECONDS: u64 = 10;
+
+
+/// Seconds after that before it is killed.
+pub const DOCKER_KILL_AFTER_SECONDS: u64 = 2;
+
+
+/// Settings file of the stack watch, bytes.
+pub const MAX_WATCH_SETTINGS_BYTES: u64 = 16_384;
+
+
+/// Names in `expected`, and in `ignored`.
+pub const MAX_WATCH_NAMES: u64 = 128;
+
+
+/// Bounds of the four times of the settings.
+pub const MIN_WATCH_SECONDS: u64 = 60;
+
+
+pub const MAX_WATCH_SECONDS: u64 = 604_800;
+
+
+/// State file of the stack watch, bytes; the largest state that is written is below it.
+pub const MAX_STATE_BYTES: u64 = 131_072;
+
+
+/// Records of a state: 128 expected names, 128 containers and the three reserved names.
+pub const MAX_STATE_RECORDS: usize = 259;
+
+
+pub const MAX_UPTIME_BYTES: u64 = 64;
+
+
+/// Deadline of the one send of a run.
+pub const WATCH_SEND_TIMEOUT_MILLIS: u64 = 10_000;
+
+
+/// Seconds to wait after the last try of a send, by the number of tries made; more tries wait `SEND_WAIT_MAX_SECONDS`.
+pub const SEND_WAIT_SECONDS: [u64; 5] = [0, 0, 120, 240, 480];
+
+
+pub const SEND_WAIT_MAX_SECONDS: u64 = 900;

@@ -1,0 +1,1117 @@
+#![cfg(target_os = "linux")]
+
+
+#[path = "common/capture.rs"]
+mod capture;
+#[path = "common/localhost.rs"]
+mod localhost;
+#[path = "common/private.rs"]
+mod private;
+#[path = "common/sink.rs"]
+mod sink;
+#[path = "common/types.rs"]
+mod types;
+
+
+use capture::{Capture, ANCHOR};
+use localhost::test_pki;
+use oncall::channel::validate_channel;
+use oncall::error::{StackError, TransportError, TransportKind};
+use oncall::model::{Channel, ChannelKind, Message};
+use oncall::settings::TransportSettings;
+use oncall::stack_docker::{exit_failure, production_tools, run_capped};
+use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools};
+use oncall::stack_run::{check_webhook, choose_settings, watch, watch_transport};
+use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
+use oncall::transport::send_discord;
+use oncall::types::SendFn;
+use private::write_private;
+use serde_json::{json, Value};
+use sink::spawn_sink;
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use tempfile::{tempdir, TempDir};
+use tracing::Level;
+use types::TestResult;
+
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-stack-watch");
+
+
+const GOOD_SECRET: &str = "123456789012345678/AbC-_9";
+
+
+const MARKER: &str = "TOKENMARKERzz9876";
+
+
+const COMPLETE: u8 = 0;
+
+
+const FAILED: u8 = 1;
+
+
+const NO_WEBHOOK: u8 = 3;
+
+
+const NOT_SENT: u8 = 4;
+
+
+const BOOT: u64 = 5_000;
+
+
+const TICK: u64 = 60;
+
+
+const HOUR_TICKS: u64 = 60;
+
+
+const UNHEALTHY_AFTER: u64 = 600;
+
+
+const NOT_SERVING_AFTER: u64 = 2_100;
+
+
+const SETTLED_AFTER: u64 = 1_800;
+
+
+const REPEAT_AFTER: u64 = 86_400;
+
+
+const SEND_TIMEOUT_MILLIS: u64 = 10_000;
+
+
+/// The minutes at which an unrecorded message leaves again: at once, then after 2, 4, 8 and 15 minutes.
+const SEND_MINUTES: [u64; 7] = [0, 1, 3, 7, 15, 30, 45];
+
+
+const SHORT_LIMIT: u64 = 1;
+
+
+const TEST_LIMIT: u64 = 60;
+
+
+const ID_WIDTH: usize = 64;
+
+
+const MAX_IDS: usize = 128;
+
+
+const MAX_RECORDS: usize = 259;
+
+
+const MAX_OUTPUT: usize = 65_536;
+
+
+const MAX_SETTINGS: usize = 16_384;
+
+
+const MAX_STATE: usize = 131_072;
+
+
+const MAX_CLOCK: usize = 64;
+
+
+const CHAIN_DEPTH: usize = 8;
+
+
+const PRIVATE_BITS: u32 = 0o600;
+
+
+const OPEN_BITS: u32 = 0o644;
+
+
+const PERMISSION_BITS: u32 = 0o777;
+
+
+const EXECUTABLE_BITS: u32 = 0o755;
+
+
+const KILL_SIGNAL: i32 = 9;
+
+
+/// Exit code of `timeout` when it ended the command itself.
+const TIMED_OUT: i32 = 124;
+
+
+const STATUS_NO_CONTENT: u16 = 204;
+
+
+const STATUS_BAD_REQUEST: u16 = 400;
+
+
+const SETTINGS: &str = "expected: []
+ignored: []
+unhealthy_after_seconds: 600
+not_serving_after_seconds: 2100
+settled_after_seconds: 1800
+repeat_after_seconds: 86400
+";
+
+
+/// Answers as `docker ps` and `docker inspect` do: an id that is gone prints no line and gives exit code 1, the others are printed.
+const DOCKER_STUB: &str = r#"#!/bin/sh
+here=${0%/*}
+printf '%s\n' "$@" -- >> "$here/calls"
+/usr/bin/cat "/proc/$$/environ" > "$here/environ"
+/usr/bin/readlink "/proc/$$/fd/0" "/proc/$$/fd/2" > "$here/streams"
+mode=$(/usr/bin/cat "$here/mode")
+[ "$mode" != hang ] || exec /usr/bin/sleep 600
+[ "$mode" != down ] || exit 1
+if [ "$3" = ps ]; then
+    exec /usr/bin/cat "$here/ids"
+fi
+if [ "$mode" = once ]; then
+    printf ok > "$here/mode"
+    exit 1
+fi
+shift 7
+status=0
+for id; do
+    /usr/bin/grep "^$id " "$here/lines" || status=1
+done
+[ "$mode" != padded ] || /usr/bin/cat "$here/pad"
+[ "$mode" != endless ] || exec /usr/bin/yes
+exit $status
+"#;
+
+
+const TIMEOUT_STUB: &str = r#"#!/bin/sh
+here=${0%/*}
+printf '%s\n' "$1" "$2" >> "$here/limits"
+shift 2
+exec "$@"
+"#;
+
+
+static EXECUTABLES: LazyLock<Result<TempDir, String>> = LazyLock::new(|| write_executables().map_err(|error| error.to_string()));
+
+
+fn write_executables() -> Result<TempDir, Box<dyn Error>> {
+    let directory = tempdir()?;
+    [("docker", DOCKER_STUB), ("timeout", TIMEOUT_STUB)]
+        .iter()
+        .try_for_each(|(name, text)| -> TestResult {
+            let path = directory.path().join(name);
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, PermissionsExt::from_mode(EXECUTABLE_BITS))?;
+            Ok(())
+        })?;
+    Ok(directory)
+}
+
+
+struct Host {
+    directory: TempDir,
+    tools: Tools,
+}
+
+
+fn at(host: &Host, name: &str) -> PathBuf {
+    host.directory.path().join(name)
+}
+
+
+fn put(host: &Host, name: &str, text: impl AsRef<[u8]>) -> TestResult {
+    Ok(fs::write(at(host, name), text)?)
+}
+
+
+fn text_of(host: &Host, name: &str) -> Result<String, Box<dyn Error>> {
+    Ok(fs::read_to_string(at(host, name))?)
+}
+
+
+fn host() -> Result<Host, Box<dyn Error>> {
+    let shared = EXECUTABLES.as_ref().map_err(Clone::clone)?;
+    let directory = tempdir()?;
+    symlink(shared.path().join("docker"), directory.path().join("docker"))?;
+    let made = Host {
+        tools: Tools {
+            timeout: PathBuf::from("/usr/bin/timeout"),
+            docker: directory.path().join("docker"),
+            limit_seconds: TEST_LIMIT,
+            kill_after_seconds: SHORT_LIMIT,
+        },
+        directory,
+    };
+    fs::create_dir(at(&made, "run"))?;
+    fs::create_dir(at(&made, "hook"))?;
+    write_private(&at(&made, "hook/discord"), GOOD_SECRET)?;
+    put(&made, "settings.yaml", SETTINGS)?;
+    put(&made, "mode", "ok")?;
+    put(&made, "answer", "ok")?;
+    put(&made, "sent", "")?;
+    containers(&made, &[])?;
+    Ok(made)
+}
+
+
+/// Sixty-four hex digits made from a small number.
+fn id(number: usize) -> String {
+    format!("{number:0>ID_WIDTH$x}")
+}
+
+
+fn line(number: usize, state: &str, restarts: u64, service: &str) -> String {
+    format!("{} {state} 0 {restarts} unless-stopped {service}\n", id(number))
+}
+
+
+fn containers(host: &Host, lines: &[String]) -> TestResult {
+    let ids: String = lines
+        .iter()
+        .filter_map(|text| text.split_once(' '))
+        .map(|(first, _)| format!("{first}\n"))
+        .collect();
+    put(host, "ids", ids)?;
+    put(host, "lines", lines.concat())
+}
+
+
+/// The sender double: it keeps what it was given and the state file it found, then answers as the file `answer` says.
+fn double(settings: &TransportSettings, channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    let hook = settings.secret_dirs.get("default").ok_or(TransportError::NoSecretsDir)?;
+    let root = Path::new(hook).parent().ok_or(TransportError::Target)?;
+    let state = root.join("run/state.json");
+    let entry = json!({
+        "subject": message.subject, "body": message.body, "timeout": settings.timeout_millis, "ca": settings.ca_file,
+        "channel": [channel.name.as_str(), channel.tenant.as_str(), channel.target.as_str()], "secret_file": channel.secret_file,
+        "discord": channel.kind == ChannelKind::Discord, "valid": validate_channel(channel).is_ok(),
+        "state": fs::read_to_string(&state).map_err(TransportError::Io)?,
+    });
+    OpenOptions::new()
+        .append(true)
+        .open(root.join("sent"))
+        .and_then(|mut sent| writeln!(sent, "{entry}"))
+        .map_err(TransportError::Io)?;
+    match fs::read_to_string(root.join("answer")).map_err(TransportError::Io)?.as_str() {
+        "limited" => Err(TransportError::RateLimited),
+        "timeout" => Err(TransportError::Request(TransportKind::Timeout)),
+        "format" => Err(TransportError::SecretFormat),
+        "drop" => fs::remove_dir_all(root.join("run")).map_err(TransportError::Io),
+        "block" => fs::create_dir(new_state_path(&state)).map_err(TransportError::Io),
+        _ => Ok(()),
+    }
+}
+
+
+/// The real Discord sender pointed at the local stub whose port is in the file `port`.
+fn local_send(settings: &TransportSettings, channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    let hook = settings.secret_dirs.get("default").ok_or(TransportError::NoSecretsDir)?;
+    let file = Path::new(hook).parent().ok_or(TransportError::Target)?.join("port");
+    let port: u16 = fs::read_to_string(file)
+        .map_err(TransportError::Io)?
+        .parse()
+        .map_err(|_error| TransportError::Target)?;
+    let local = Channel {
+        target: format!("https://localhost:{port}/api/webhooks"),
+        ..channel.clone()
+    };
+    send_discord(settings, &local, message, "localhost", Some(port))
+}
+
+
+fn arguments(host: &Host) -> Vec<String> {
+    ["settings.yaml", "run/state.json", "hook"]
+        .iter()
+        .map(|name| at(host, name).display().to_string())
+        .collect()
+}
+
+
+fn tick_with(host: &Host, now: u64, send: SendFn) -> Result<u8, Box<dyn Error>> {
+    put(host, "clock", format!("{now}.99 12.34\n"))?;
+    Ok(watch(&arguments(host), &host.tools, &at(host, "clock"), send))
+}
+
+
+fn tick(host: &Host, now: u64) -> Result<u8, Box<dyn Error>> {
+    tick_with(host, now, double)
+}
+
+
+fn sent(host: &Host) -> Result<Vec<Value>, Box<dyn Error>> {
+    Ok(text_of(host, "sent")?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
+}
+
+
+fn field(entry: &Value, name: &str) -> String {
+    entry.get(name).and_then(Value::as_str).map_or_else(String::new, str::to_string)
+}
+
+
+fn bodies(host: &Host) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(sent(host)?.iter().map(|entry| field(entry, "body")).collect())
+}
+
+
+fn last_body(host: &Host) -> Result<String, Box<dyn Error>> {
+    Ok(bodies(host)?.pop().ok_or("nothing was sent")?)
+}
+
+
+fn state(host: &Host) -> Result<StackState, Box<dyn Error>> {
+    Ok(load_state(&at(host, "run/state.json"))?)
+}
+
+
+fn record(host: &Host, name: &str) -> Result<ServiceRecord, Box<dyn Error>> {
+    Ok(state(host)?.records.get(name).cloned().ok_or("no such record")?)
+}
+
+
+/// A host whose start message is sent, one tick before `BOOT`.
+fn started(lines: &[String]) -> Result<Host, Box<dyn Error>> {
+    let made = host()?;
+    containers(&made, lines)?;
+    assert_eq!(tick(&made, BOOT - TICK)?, COMPLETE);
+    put(&made, "sent", "")?;
+    put(&made, "calls", "")?;
+    Ok(made)
+}
+
+
+fn logged(level: Level, run: impl FnOnce() -> Result<u8, Box<dyn Error>>) -> Result<(u8, String), Box<dyn Error>> {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let code = tracing::subscriber::with_default(subscriber, run)?;
+    let bytes = capture.0.lock().map_err(|error| error.to_string())?.clone();
+    Ok((code, String::from_utf8(bytes)?))
+}
+
+
+fn chain(error: &(dyn Error + 'static)) -> String {
+    std::iter::successors(Some(error), |inner| (*inner).source())
+        .take(CHAIN_DEPTH)
+        .map(|inner| format!("{inner} {inner:?} "))
+        .collect()
+}
+
+
+#[test]
+fn a_run_with_everything_serving_sends_only_the_start_message() -> TestResult {
+    let host = host()?;
+    containers(&host, &[line(1, "running healthy", 0, "web"), line(1 + 1, "running none", 0, "nats")])?;
+    assert_eq!(tick(&host, BOOT)?, COMPLETE);
+    assert_eq!(sent(&host)?.len(), 1);
+    assert!(last_body(&host)?.contains("the watch has started"));
+    assert!(state(&host)?.started_sent);
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT + TICK))?;
+    assert_eq!((code, log.as_str()), (COMPLETE, ""));
+    assert_eq!(sent(&host)?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_problem_is_sent_once_and_stored() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    assert_eq!(tick(&host, BOOT + UNHEALTHY_AFTER - TICK - 1)?, COMPLETE);
+    assert!(sent(&host)?.is_empty());
+    let now = BOOT + UNHEALTHY_AFTER - TICK;
+    let (code, log) = logged(Level::INFO, || tick(&host, now))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("WARN") && log.contains("web: unhealthy for 10 min"));
+    assert!(last_body(&host)?.starts_with("web: unhealthy for 10 min\nBefore any restart"));
+    assert_eq!(record(&host, "web")?.reported_at, Some(now));
+    let (_, quiet) = logged(Level::INFO, || tick(&host, now + TICK))?;
+    assert_eq!(quiet, "");
+    assert_eq!(sent(&host)?.len(), 1);
+    assert_eq!(tick(&host, now + REPEAT_AFTER)?, COMPLETE);
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_sender_gets_the_fixed_channel_the_deadline_and_the_ca_file() -> TestResult {
+    let host = host()?;
+    put(&host, "settings.yaml", format!("{SETTINGS}ca_file: /etc/lab/ca.pem\n"))?;
+    tick(&host, BOOT)?;
+    let entry = sent(&host)?.pop().ok_or("nothing was sent")?;
+    assert_eq!(entry.get("timeout"), Some(&json!(SEND_TIMEOUT_MILLIS)));
+    assert_eq!(field(&entry, "ca"), "/etc/lab/ca.pem");
+    assert_eq!(entry.get("valid"), Some(&json!(true)));
+    assert_eq!(entry.get("discord"), Some(&json!(true)));
+    assert_eq!(field(&entry, "secret_file"), "discord");
+    assert_eq!(
+        entry.get("channel"),
+        Some(&json!(["stack-watch", "default", "https://discord.com/api/webhooks"]))
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_send_is_tried_again_at_the_next_run() -> TestResult {
+    let host = host()?;
+    containers(&host, &[line(1, "running unhealthy", 0, "web")])?;
+    put(&host, "answer", "limited")?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, NOT_SENT);
+    assert!(log.contains("the message was not sent: the receiver rate-limited the request"));
+    assert!(!state(&host)?.started_sent);
+    put(&host, "answer", "ok")?;
+    assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
+    assert!(bodies(&host)?.iter().all(|body| body.contains("the watch has started")));
+    assert_eq!((state(&host)?.send_tries, state(&host)?.last_try), (0, 0));
+
+    let due = BOOT + UNHEALTHY_AFTER;
+    put(&host, "answer", "timeout")?;
+    assert_eq!(tick(&host, due)?, NOT_SENT);
+    assert_eq!(record(&host, "web")?.reported_at, None);
+    assert_eq!((state(&host)?.send_tries, state(&host)?.last_try), (1, due));
+    put(&host, "answer", "ok")?;
+    assert_eq!(tick(&host, due + TICK)?, COMPLETE);
+    assert!(last_body(&host)?.starts_with("web: unhealthy for 11 min"));
+
+    containers(&host, &[line(1, "running healthy", 0, "web")])?;
+    let steady = due + TICK + TICK;
+    tick(&host, steady)?;
+    put(&host, "answer", "timeout")?;
+    assert_eq!(tick(&host, steady + SETTLED_AFTER)?, NOT_SENT);
+    put(&host, "answer", "ok")?;
+    assert_eq!(tick(&host, steady + SETTLED_AFTER + TICK)?, COMPLETE);
+    assert_eq!(last_body(&host)?, "web: healthy again");
+    assert_eq!(record(&host, "web")?.reported_at, None);
+    let count = sent(&host)?.len();
+    tick(&host, steady + SETTLED_AFTER + TICK + TICK)?;
+    assert_eq!(sent(&host)?.len(), count);
+    Ok(())
+}
+
+
+/// The minutes of one hour at which a message left, one run a minute.
+fn send_minutes(host: &Host) -> Result<Vec<u64>, Box<dyn Error>> {
+    (0..HOUR_TICKS).try_fold(Vec::new(), |mut minutes, minute| {
+        let before = sent(host)?.len();
+        let leftover = new_state_path(&at(host, "run/state.json"));
+        if leftover.is_dir() {
+            fs::remove_dir(&leftover)?;
+        }
+        tick(host, BOOT + minute * TICK)?;
+        if sent(host)?.len() > before {
+            minutes.push(minute);
+        }
+        Ok(minutes)
+    })
+}
+
+
+#[test]
+fn an_unrecorded_delivery_is_not_repeated_every_minute() -> TestResult {
+    ["timeout", "block"].iter().try_for_each(|answer| -> TestResult {
+        let host = host()?;
+        put(&host, "answer", answer)?;
+        assert_eq!(send_minutes(&host)?, SEND_MINUTES, "{answer}");
+        Ok(())
+    })?;
+    let host = host()?;
+    put(&host, "answer", "drop")?;
+    assert_eq!(send_minutes(&host)?, [0]);
+    Ok(())
+}
+
+
+#[test]
+fn a_message_that_waits_is_named_and_leaves_once_the_wait_is_over() -> TestResult {
+    let host = host()?;
+    put(&host, "answer", "timeout")?;
+    tick(&host, BOOT)?;
+    tick(&host, BOOT + TICK)?;
+    put(&host, "answer", "ok")?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT + TICK + TICK))?;
+    assert_eq!(code, NOT_SENT);
+    assert!(log.contains("a message is due and waits for its next try"));
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    assert_eq!(tick(&host, BOOT + TICK + TICK + TICK)?, COMPLETE);
+    assert!(state(&host)?.started_sent);
+    Ok(())
+}
+
+
+#[test]
+fn nothing_is_sent_when_the_state_cannot_be_stored() -> TestResult {
+    let host = host()?;
+    fs::remove_dir(at(&host, "run"))?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, FAILED);
+    assert!(log.contains("the run failed: the state file cannot be written (entity not found)"));
+    assert!(sent(&host)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_clocks_are_stored_before_the_send_and_the_result_after_it() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    let now = BOOT + UNHEALTHY_AFTER;
+    assert_eq!(tick(&host, now)?, COMPLETE);
+    let entry = sent(&host)?.pop().ok_or("nothing was sent")?;
+    let seen: StackState = serde_json::from_str(&field(&entry, "state"))?;
+    let web = seen.records.get("web").ok_or("no record")?;
+    assert_eq!((web.unhealthy_since, web.reported_at), (Some(BOOT - TICK), None));
+    assert_eq!((seen.send_tries, seen.last_try), (1, now));
+    assert_eq!(record(&host, "web")?.reported_at, Some(now));
+    assert_eq!(state(&host)?.send_tries, 0);
+    Ok(())
+}
+
+
+#[test]
+fn docker_that_hangs_is_reported_and_the_services_keep_their_clocks() -> TestResult {
+    let mut host = started(&[line(1, "running starting", 0, "web")])?;
+    let before = record(&host, "web")?;
+    put(&host, "mode", "hang")?;
+    host.tools.limit_seconds = SHORT_LIMIT;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("the containers are read again") && log.contains("the state of the containers cannot be read"));
+    assert!(log.contains("a Docker command ended with exit code 124"));
+    put(&host, "mode", "down")?;
+    assert_eq!(tick(&host, BOOT + UNHEALTHY_AFTER)?, COMPLETE);
+    assert!(last_body(&host)?.starts_with("\\(docker\\): the state of the containers cannot be read for 10 min"));
+    assert_eq!(record(&host, "web")?, before);
+    Ok(())
+}
+
+
+#[test]
+fn a_container_that_goes_away_is_read_again() -> TestResult {
+    let host = started(&[line(1, "running healthy", 0, "web")])?;
+    put(&host, "mode", "once")?;
+    assert_eq!(tick(&host, BOOT)?, COMPLETE);
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, None);
+    let one_line = line(1, "running healthy", 0, "web");
+    put(&host, "ids", format!("{}\n{}\n", id(1), id(1 + 1)))?;
+    put(&host, "lines", one_line)?;
+    assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, Some(BOOT + TICK));
+    Ok(())
+}
+
+
+#[test]
+fn a_talkative_docker_is_cut() -> TestResult {
+    let one = line(1, "running healthy", 0, "web");
+    let host = started(std::slice::from_ref(&one))?;
+    put(&host, "mode", "padded")?;
+    put(&host, "pad", "x".repeat(MAX_OUTPUT - one.len()))?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, None);
+    assert_eq!(record(&host, "(lines)")?.not_serving_since, Some(BOOT));
+    put(&host, "pad", "x".repeat(MAX_OUTPUT - one.len() + 1))?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + TICK))?;
+    assert!(log.contains("a Docker command printed more than 65536 bytes"));
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, Some(BOOT + TICK));
+    put(&host, "mode", "endless")?;
+    let (_, endless) = logged(Level::INFO, || tick(&host, BOOT + TICK + TICK))?;
+    assert!(endless.contains("a Docker command printed more than 65536 bytes"));
+    let limit = TEST_LIMIT.to_string();
+    let (status, bytes) = run_capped(
+        Command::new("/usr/bin/timeout")
+            .args([limit.as_str(), "/usr/bin/yes"])
+            .stdout(Stdio::piped()),
+    )?;
+    assert_eq!(bytes.len(), MAX_OUTPUT + 1);
+    assert!(!status.success() && status.code() != Some(TIMED_OUT));
+    Ok(())
+}
+
+
+#[test]
+fn a_list_that_is_not_ids_or_too_long_is_not_read() -> TestResult {
+    let many: Vec<String> = (0..=MAX_IDS).map(|number| line(number, "running healthy", 0, "web")).collect();
+    let host = started(many.get(..MAX_IDS).ok_or("too few")?)?;
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, None);
+    assert_eq!(record(&host, "(lines)")?.not_serving_since, None);
+    let refused = [
+        many.iter().map(|text| text.split_at(ID_WIDTH).0).collect::<Vec<_>>().join("\n"),
+        "--privileged\n".to_string(),
+        format!("{}\r\n", id(1)),
+        format!("{}\n\n", id(1)),
+    ];
+    refused.iter().enumerate().try_for_each(|(index, ids)| -> TestResult {
+        put(&host, "ids", ids)?;
+        put(&host, "calls", "")?;
+        let now = BOOT + REPEAT_AFTER * (1 + index as u64);
+        let (_, log) = logged(Level::INFO, || tick(&host, now))?;
+        assert!(log.contains("the container list is not a list of at most 128 ids"), "{ids}");
+        assert!(!text_of(&host, "calls")?.contains("inspect"), "{ids}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn no_container_at_all_is_a_reading_and_an_expected_service_is_missing() -> TestResult {
+    let host = started(&[])?;
+    put(&host, "settings.yaml", SETTINGS.replace("expected: []", "expected: [web]"))?;
+    tick(&host, BOOT)?;
+    assert!(!text_of(&host, "calls")?.contains("inspect"));
+    assert_eq!(record(&host, "(docker)")?.not_serving_since, None);
+    assert_eq!(tick(&host, BOOT + NOT_SERVING_AFTER)?, COMPLETE);
+    assert!(last_body(&host)?.starts_with("web: no container for 35 min"));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_settings_file_keeps_the_last_accepted_one() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    put(&host, "settings.yaml", SETTINGS.replace(": 600", ": 60"))?;
+    let accepted = tick(&host, BOOT).and_then(|_code| state(&host))?.accepted;
+    assert_eq!(accepted.as_ref().map(|settings| settings.unhealthy_after_seconds), Some(TICK));
+    put(&host, "sent", "")?;
+    put(&host, "settings.yaml", "expected: [web\n")?;
+    fs::remove_file(at(&host, "run/state.json"))?;
+    let kept = StackState {
+        accepted: accepted.clone(),
+        started_sent: true,
+        ..StackState::default()
+    };
+    store_state(&at(&host, "run/state.json"), &kept)?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("the settings file is refused, the last accepted settings are used: settings:"));
+    assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
+    assert!(last_body(&host)?.starts_with("web: unhealthy for 1 min"));
+    assert_eq!(state(&host)?.accepted, accepted);
+    assert_eq!(record(&host, "(settings)")?.not_serving_since, Some(BOOT));
+    assert_eq!(tick(&host, BOOT + NOT_SERVING_AFTER)?, COMPLETE);
+    assert!(last_body(&host)?.starts_with("\\(settings\\): the settings file is refused for 35 min"));
+    Ok(())
+}
+
+
+#[test]
+fn without_an_accepted_settings_file_the_defaults_are_used() -> TestResult {
+    let host = host()?;
+    containers(&host, &[line(1, "running unhealthy", 0, "web")])?;
+    fs::remove_file(at(&host, "settings.yaml"))?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert!(log.contains("are used: cannot be read (entity not found)"));
+    assert_eq!(state(&host)?.accepted, None);
+    tick(&host, BOOT + UNHEALTHY_AFTER - 1)?;
+    assert_eq!(sent(&host)?.len(), 1);
+    tick(&host, BOOT + UNHEALTHY_AFTER)?;
+    assert_eq!(sent(&host)?.len(), 1 + 1);
+    let defaults = StackSettings {
+        expected: Vec::new(),
+        ignored: Vec::new(),
+        unhealthy_after_seconds: UNHEALTHY_AFTER,
+        not_serving_after_seconds: NOT_SERVING_AFTER,
+        settled_after_seconds: SETTLED_AFTER,
+        repeat_after_seconds: REPEAT_AFTER,
+        ca_file: None,
+    };
+    assert_eq!(choose_settings(Err(StackError::NotUtf8), None), (defaults, None));
+    Ok(())
+}
+
+
+#[test]
+fn a_settings_change_applies_at_the_next_run() -> TestResult {
+    let host = started(&[line(1, "running unhealthy", 0, "web")])?;
+    put(&host, "settings.yaml", SETTINGS.replace("ignored: []", "ignored: [web]"))?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("INFO") && log.contains("settings accepted, changed: ignored\n"));
+    assert!(sent(&host)?.is_empty() && !state(&host)?.records.contains_key("web"));
+    let every = "expected: [a]\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
+                 repeat_after_seconds: 64\nca_file: /ca\n";
+    put(&host, "settings.yaml", every)?;
+    let (_, all) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
+    let fields = "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file";
+    assert!(all.contains(&format!("changed: {fields}\n")));
+    Ok(())
+}
+
+
+fn names(count: usize) -> String {
+    (0..count).map(|number| format!("s{number}")).collect::<Vec<_>>().join(", ")
+}
+
+
+fn is_accepted(host: &Host, settings: &[u8]) -> Result<bool, Box<dyn Error>> {
+    put(host, "settings.yaml", settings)?;
+    store_state(&at(host, "run/state.json"), &StackState::default())?;
+    tick(host, BOOT)?;
+    Ok(state(host)?.accepted.is_some())
+}
+
+
+#[test]
+fn a_settings_file_past_a_bound_is_refused() -> TestResult {
+    let host = host()?;
+    let padded = |size: usize| format!("{SETTINGS}{}", " ".repeat(size - SETTINGS.len()));
+    let expected = |list: &str| SETTINGS.replace("expected: []", &format!("expected: [{list}]"));
+    let ignored = |list: &str| SETTINGS.replace("ignored: []", &format!("ignored: [{list}]"));
+    let good = [
+        padded(MAX_SETTINGS),
+        expected(&names(MAX_IDS)),
+        ignored(&names(MAX_IDS)),
+        SETTINGS.replace("86400", "604800"),
+        SETTINGS.replace("600", "60"),
+        format!("{SETTINGS}ca_file: /{}\n", "a".repeat(MAX_IDS)),
+    ];
+    good.iter().try_for_each(|text| -> TestResult {
+        assert!(is_accepted(&host, text.as_bytes())?, "{text}");
+        Ok(())
+    })?;
+    let times = ["600", "2100", "1800", "86400"];
+    let out_of_bounds = times.iter().flat_map(|time| {
+        ["59", "604801", "-1", "1e3"]
+            .iter()
+            .map(|bad| SETTINGS.replace(&format!(": {time}\n"), &format!(": {bad}\n")))
+            .collect::<Vec<_>>()
+    });
+    let refused = [
+        padded(MAX_SETTINGS + 1),
+        expected(&names(MAX_IDS + 1)),
+        ignored(&names(MAX_IDS + 1)),
+        expected("web, web"),
+        ignored("web, web"),
+        expected("\"(docker)\""),
+        ignored("\"a b\""),
+        expected("&a x, *a"),
+        format!("{SETTINGS}other: 1\n"),
+        format!("{SETTINGS}ca_file: ca.pem\n"),
+        format!("{SETTINGS}ca_file: \"\"\n"),
+        SETTINGS.replace("ignored: []\n", ""),
+        String::new(),
+    ];
+    refused.into_iter().chain(out_of_bounds).try_for_each(|text| -> TestResult {
+        assert!(!is_accepted(&host, text.as_bytes())?, "{text}");
+        Ok(())
+    })?;
+    assert!(!is_accepted(&host, b"\xff\xfe")?);
+    Ok(())
+}
+
+
+/// The largest state a run can store: every name and every container id at full length.
+fn largest_state(records: usize) -> StackState {
+    let long = |prefix: char, number: usize| format!("{prefix}{number:0>width$}", width = ID_WIDTH - 1);
+    StackState {
+        records: (0..records)
+            .map(|number| {
+                (
+                    long('r', number),
+                    ServiceRecord {
+                        container: Some(id(number)),
+                        restarts: i64::MAX as u64,
+                        not_serving_since: Some(u64::from(u32::MAX)),
+                        unhealthy_since: Some(u64::from(u32::MAX)),
+                        serving_since: Some(u64::from(u32::MAX)),
+                        reported_at: Some(u64::from(u32::MAX)),
+                    },
+                )
+            })
+            .collect(),
+        accepted: Some(StackSettings {
+            expected: (0..MAX_IDS).map(|number| long('e', number)).collect(),
+            ignored: (0..MAX_IDS).map(|number| long('i', number)).collect(),
+            ..StackSettings::default()
+        }),
+        started_sent: true,
+        send_tries: usize::MAX,
+        last_try: u64::from(u32::MAX),
+    }
+}
+
+
+#[test]
+fn a_broken_state_file_starts_again() -> TestResult {
+    let host = host()?;
+    let path = at(&host, "run/state.json");
+    let largest = largest_state(MAX_RECORDS);
+    store_state(&path, &largest)?;
+    assert_eq!(load_state(&path)?, largest);
+    let text = serde_json::to_string(&largest)?;
+    let spaces = MAX_STATE.checked_sub(text.len()).ok_or("the largest state does not fit")?;
+    fs::write(&path, format!("{text}{}", " ".repeat(spaces)))?;
+    assert_eq!(read_state(&path), largest);
+    let bad_settings = StackState {
+        accepted: Some(StackSettings {
+            expected: vec!["@everyone".to_string()],
+            ..StackSettings::default()
+        }),
+        ..StackState::default()
+    };
+    let refused: Vec<(Vec<u8>, &str)> = vec![
+        (format!("{text}{}", " ".repeat(spaces + 1)).into_bytes(), "larger than 131072 bytes"),
+        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 259 records"),
+        (b"not json".to_vec(), "not a state of this program"),
+        (b"\xff".to_vec(), "not a state of this program"),
+        (Vec::new(), "not a state of this program"),
+        (b"{\"records\":{},\"other\":1}".to_vec(), "not a state of this program"),
+        (serde_json::to_vec(&bad_settings)?, "the setting `expected` is not valid"),
+    ];
+    refused.iter().try_for_each(|(bytes, reason)| -> TestResult {
+        fs::write(&path, bytes)?;
+        let before = sent(&host)?.len();
+        let (code, log) = logged(Level::WARN, || tick(&host, BOOT))?;
+        assert_eq!(code, COMPLETE);
+        assert!(
+            log.contains("the state file is refused, every clock starts again") && log.contains(reason),
+            "{reason}: {log}"
+        );
+        assert!(sent(&host)?.len() == before + 1 && last_body(&host)?.contains("the watch has started"));
+        assert_eq!(record(&host, "(docker)")?.serving_since, Some(BOOT));
+        Ok(())
+    })?;
+    fs::remove_file(&path)?;
+    let (_, absent) = logged(Level::INFO, || Ok(u8::from(read_state(&path) == StackState::default())))?;
+    assert_eq!(absent, "");
+    let (_, unreadable) = logged(Level::INFO, || {
+        Ok(u8::from(read_state(&at(&host, "clock/state.json")) == StackState::default()))
+    })?;
+    assert!(unreadable.contains("the state file is refused"));
+    Ok(())
+}
+
+
+#[test]
+fn a_path_that_is_not_a_file_never_blocks_the_run() -> TestResult {
+    let host = host()?;
+    let path = at(&host, "run/state.json");
+    let fifo = |target: &Path| rustix::fs::mknodat(rustix::fs::CWD, target, rustix::fs::FileType::Fifo, PRIVATE_BITS.into(), 0);
+    fifo(&path)?;
+    fs::remove_file(at(&host, "settings.yaml"))?;
+    fifo(&at(&host, "settings.yaml"))?;
+    let (code, log) = logged(Level::WARN, || tick(&host, BOOT))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("not a regular file"));
+    assert!(fs::symlink_metadata(&path)?.is_file());
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    put(&host, "sent", "")?;
+    assert_eq!(tick(&host, BOOT)?, FAILED);
+    assert!(sent(&host)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_state_is_private_and_a_leftover_is_never_followed() -> TestResult {
+    let host = host()?;
+    let path = at(&host, "run/state.json");
+    put(&host, "victim", "untouched")?;
+    symlink(at(&host, "victim"), new_state_path(&path))?;
+    assert_eq!(tick(&host, BOOT)?, COMPLETE);
+    assert_eq!(text_of(&host, "victim")?, "untouched");
+    assert_eq!(fs::symlink_metadata(&path)?.permissions().mode() & PERMISSION_BITS, PRIVATE_BITS);
+    fs::write(new_state_path(&path), "x".repeat(MAX_STATE))?;
+    fs::set_permissions(new_state_path(&path), PermissionsExt::from_mode(OPEN_BITS))?;
+    assert_eq!(tick(&host, BOOT + TICK)?, COMPLETE);
+    assert_eq!(fs::symlink_metadata(&path)?.permissions().mode() & PERMISSION_BITS, PRIVATE_BITS);
+    assert_eq!(state(&host)?.records.len(), "dls".len());
+    Ok(())
+}
+
+
+#[test]
+fn the_uptime_is_the_first_number_and_nothing_is_done_without_it() -> TestResult {
+    let host = host()?;
+    let run = |clock: &[u8]| -> Result<u8, Box<dyn Error>> {
+        put(&host, "clock", clock)?;
+        Ok(watch(&arguments(&host), &host.tools, &at(&host, "clock"), double))
+    };
+    let refused: Vec<&[u8]> = vec![b"", b"\n", b"+5000.1 2.2\n", b"\xff.1 2\n", b"18446744073709551616.1 2\n", b".5 2\n"];
+    refused.iter().try_for_each(|clock| -> TestResult {
+        let (code, log) = logged(Level::INFO, || run(clock))?;
+        assert_eq!(code, FAILED);
+        assert!(log.contains("the run failed: the uptime cannot be read"));
+        Ok(())
+    })?;
+    let padded = |size: usize| format!("{:<size$}", "5000.99 12.34");
+    assert_eq!(run(padded(MAX_CLOCK + 1).as_bytes())?, FAILED);
+    assert!(sent(&host)?.is_empty() && !at(&host, "run/state.json").exists() && !at(&host, "calls").exists());
+    assert_eq!(run(padded(MAX_CLOCK).as_bytes())?, COMPLETE);
+    assert_eq!(state(&host)?.records.get("(docker)").and_then(|docker| docker.serving_since), Some(BOOT));
+    Ok(())
+}
+
+
+#[test]
+fn the_environment_of_docker_is_empty() -> TestResult {
+    let host = started(&[line(1, "running healthy", 0, "web")])?;
+    tick(&host, BOOT)?;
+    assert_eq!(text_of(&host, "environ")?, "");
+    assert_eq!(text_of(&host, "streams")?, "/dev/null\n/dev/null\n");
+    Ok(())
+}
+
+
+#[test]
+fn the_two_commands_are_the_measured_ones() -> TestResult {
+    let mut host = started(&[line(1, "running healthy", 0, "web"), line(1 + 1, "running none", 0, "nats")])?;
+    let shared = EXECUTABLES.as_ref().map_err(Clone::clone)?;
+    symlink(shared.path().join("timeout"), at(&host, "timeout"))?;
+    host.tools.timeout = at(&host, "timeout");
+    tick(&host, BOOT)?;
+    assert_eq!(text_of(&host, "limits")?, "--kill-after=1\n60\n--kill-after=1\n60\n");
+    let template = "{{.ID}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}} \
+                    {{.RestartCount}} {{or .HostConfig.RestartPolicy.Name \"no\"}} {{index .Config.Labels \"com.docker.compose.service\"}}";
+    let host_option = "--host\nunix:///var/run/docker.sock";
+    let filters = "--filter\nlabel=com.docker.compose.project=ostyr\n--filter\nlabel=com.docker.compose.oneoff=False";
+    assert_eq!(
+        text_of(&host, "calls")?,
+        format!(
+            "{host_option}\nps\n--all\n--no-trunc\n--quiet\n{filters}\n--\n{host_option}\ninspect\n--type\ncontainer\n--format\n{template}\n{}\n{}\n--\n",
+            id(1),
+            id(1 + 1)
+        )
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_production_tools_are_fixed() -> TestResult {
+    let expected = "Tools { timeout: \"/usr/bin/timeout\", docker: \"/usr/bin/docker\", limit_seconds: 10, kill_after_seconds: 2 }";
+    assert_eq!(format!("{:?}", production_tools()), expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_command_that_cannot_run_is_named_without_its_cause() -> TestResult {
+    let mut host = host()?;
+    host.tools.timeout = at(&host, "absent");
+    let (code, log) = logged(Level::TRACE, || tick(&host, BOOT))?;
+    assert_eq!(code, COMPLETE);
+    assert!(log.contains("a Docker command cannot be run (entity not found)") && !log.contains("os error"));
+    let no_pipe = run_capped(Command::new("/usr/bin/true").stdout(Stdio::null()));
+    assert_eq!(no_pipe.map(|_done| ()).map_err(|error| error.kind()), Err(ErrorKind::Other));
+    assert!(matches!(exit_failure(ExitStatus::from_raw(KILL_SIGNAL)), StackError::Killed));
+    Ok(())
+}
+
+
+#[test]
+fn a_webhook_that_cannot_be_used_is_told_at_every_run_and_the_message_waits() -> TestResult {
+    let host = host()?;
+    let hook = at(&host, "hook/discord");
+    let malformed = ["", "\n", "https://discord.com/api/webhooks/1/abc", "abc"];
+    malformed.iter().enumerate().try_for_each(|(index, secret)| -> TestResult {
+        write_private(&hook, secret)?;
+        let (code, log) = logged(Level::INFO, || tick(&host, BOOT + TICK * index as u64))?;
+        assert_eq!(code, NO_WEBHOOK);
+        assert!(log.contains("no usable Discord webhook: nobody is told"));
+        Ok(())
+    })?;
+    assert!(sent(&host)?.is_empty());
+    assert_eq!((state(&host)?.send_tries, state(&host)?.started_sent), (0, false));
+    fs::remove_file(&hook)?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT + HOUR_TICKS * TICK))?;
+    assert_eq!(code, FAILED);
+    assert!(log.contains("the run failed: nobody is told, the webhook file cannot be used"));
+    assert_eq!(record(&host, "(docker)")?.serving_since, Some(BOOT));
+    write_private(&hook, GOOD_SECRET)?;
+    assert_eq!(tick(&host, BOOT + HOUR_TICKS * TICK + 1)?, COMPLETE);
+    assert_eq!(sent(&host)?.len(), 1);
+    write_private(&hook, "")?;
+    assert_eq!(tick(&host, BOOT + HOUR_TICKS * TICK + TICK)?, NO_WEBHOOK);
+    Ok(())
+}
+
+
+#[test]
+fn a_webhook_emptied_before_the_send_ends_with_its_own_code() -> TestResult {
+    let host = host()?;
+    put(&host, "answer", "format")?;
+    let (code, log) = logged(Level::INFO, || tick(&host, BOOT))?;
+    assert_eq!(code, NO_WEBHOOK);
+    assert!(log.contains("no usable Discord webhook: nobody is told"));
+    assert!(!state(&host)?.started_sent);
+    Ok(())
+}
+
+
+#[test]
+fn the_binary_refuses_wrong_arguments_before_it_reads_anything() -> TestResult {
+    EXECUTABLES.as_ref().map_err(Clone::clone)?;
+    let cases: Vec<&[&str]> = vec![&[], &["a", "b"], &["a", "b", "c", "d"]];
+    cases.iter().try_for_each(|given| -> TestResult {
+        let output = Command::new(PROGRAM).args(*given).output()?;
+        assert_eq!(output.status.code(), Some(i32::from(FAILED)));
+        assert!(output.stdout.is_empty());
+        let told = String::from_utf8(output.stderr)?;
+        assert!(told.contains("ERROR") && told.contains("usage: ostyr-stack-watch <settings.yaml> <state.json> <webhook-dir>"));
+        assert_eq!(told.lines().count(), 1);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_binary_uses_the_real_paths_and_the_real_sender() -> TestResult {
+    let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ostyr-stack-watch.rs"))?;
+    let body = source.split_once("fn main()").ok_or("no main")?.1;
+    assert!(body.contains("    Ok(ExitCode::from(watch(&arguments, &production_tools(), Path::new(UPTIME_FILE), send_one)))\n}\n"));
+    assert!(source.contains("use oncall::stack_docker::production_tools;\nuse oncall::stack_run::{watch, UPTIME_FILE};\n"));
+    assert!(source.contains("use oncall::transport::send_one;\n"));
+    assert_eq!(source.matches("fn ").count(), 1);
+    assert_eq!(oncall::stack_run::UPTIME_FILE, "/proc/uptime");
+    Ok(())
+}
+
+
+#[test]
+fn no_line_and_no_error_holds_the_webhook() -> TestResult {
+    let pki = test_pki()?;
+    let sink = spawn_sink(
+        pki.server_config.clone(),
+        vec![(STATUS_BAD_REQUEST, String::new()), (STATUS_NO_CONTENT, String::new())],
+    )?;
+    let host = host()?;
+    write_private(&at(&host, "hook/discord"), format!("1/{MARKER}"))?;
+    put(&host, "port", sink.port.to_string())?;
+    put(&host, "ca.pem", &pki.ca_pem)?;
+    put(&host, "settings.yaml", format!("{SETTINGS}ca_file: {}\n", at(&host, "ca.pem").display()))?;
+    let (refused, first) = logged(Level::TRACE, || tick_with(&host, BOOT, local_send))?;
+    assert_eq!(refused, NOT_SENT);
+    let stored = text_of(&host, "run/state.json")?;
+    let (accepted, second) = logged(Level::TRACE, || tick_with(&host, BOOT + TICK, local_send))?;
+    assert_eq!(accepted, COMPLETE);
+    let seen = sink.seen.join().map_err(|_panic| "sink panicked")??;
+    assert_eq!(seen.iter().filter(|request| request.request_line.contains(MARKER)).count(), 1 + 1);
+
+    let transport = watch_transport(&at(&host, "hook").display().to_string(), &StackSettings::default());
+    write_private(&at(&host, "hook/discord"), format!("1/{MARKER}/x"))?;
+    let malformed = check_webhook(&transport).err().ok_or("a malformed webhook was accepted")?;
+    let (code, third) = logged(Level::TRACE, || tick(&host, BOOT + TICK + TICK))?;
+    assert_eq!(code, NO_WEBHOOK);
+    fs::set_permissions(at(&host, "hook/discord"), PermissionsExt::from_mode(OPEN_BITS))?;
+    let open = check_webhook(&transport).err().ok_or("an open webhook file was accepted")?;
+    let (_, fourth) = logged(Level::TRACE, || tick(&host, BOOT + TICK + TICK + TICK))?;
+    assert!(first.contains("the message was not sent") && third.contains("nobody is told") && fourth.contains("secret-file checks"));
+    let texts = [
+        first,
+        second,
+        third,
+        fourth,
+        stored,
+        text_of(&host, "run/state.json")?,
+        chain(&StackError::Webhook(malformed)),
+        chain(&StackError::Webhook(open)),
+    ];
+    texts.iter().for_each(|text| {
+        assert!(!text.contains(MARKER) && !text.contains("api/webhooks"), "{text}");
+    });
+    Ok(())
+}

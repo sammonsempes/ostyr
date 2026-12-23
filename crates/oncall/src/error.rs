@@ -243,3 +243,47 @@ pub enum ReadError {
     #[error("a stored alert cannot be shown")]
     Unrepresentable,
 }
+
+
+/// Refusals of the stack watch: an I/O failure shows its class only, and no text of the webhook, of Docker or of the system.
+#[derive(Debug, Error)]
+pub enum StackError {
+    #[error("cannot be read ({})", .0.kind())]
+    Read(#[source] std::io::Error),
+    #[error(transparent)]
+    Config(ConfigError),
+    #[error("not valid UTF-8")]
+    NotUtf8,
+    #[error(transparent)]
+    Setting(#[from] OncallError),
+    #[error("not a state of this program")]
+    State,
+    #[error("more than {max} records")]
+    Records { max: usize },
+    #[error("the uptime cannot be read")]
+    Uptime,
+    #[error("the state file cannot be written ({})", .0.kind())]
+    Store(#[source] std::io::Error),
+    #[error("nobody is told, the webhook file cannot be used: {0}")]
+    Webhook(#[source] TransportError),
+    #[error("a Docker command cannot be run ({})", .0.kind())]
+    Run(#[source] std::io::Error),
+    #[error("a Docker command ended with exit code {code}")]
+    Exit { code: i32 },
+    #[error("a Docker command was killed")]
+    Killed,
+    #[error("a Docker command printed more than {max} bytes")]
+    Output { max: u64 },
+    #[error("the container list is not a list of at most {max} ids")]
+    Ids { max: usize },
+}
+
+
+impl From<ConfigError> for StackError {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Io { source, .. } => Self::Read(source),
+            other => Self::Config(other),
+        }
+    }
+}
