@@ -400,9 +400,10 @@ fn a_line_over_the_limit_is_counted_and_the_next_one_is_read() -> TestResult {
     let file = File::create(&lab.log)?;
     file.set_len(TEN_MIB)?;
     let mut runtime = open_runtime(&canary_settings(&lab))?;
-    canary_round(&mut runtime, &io);
-    canary_round(&mut runtime, &io);
-    assert_eq!(runtime.window.counts.oversize, 1, "a line that never ends counts once per window");
+    (0..THREE).for_each(|_| {
+        canary_round(&mut runtime, &io);
+        assert_eq!(runtime.window.counts.oversize, 1, "a line that never ends counts once per window");
+    });
     write_log(&lab.log, &[String::new(), login("10.0.0.1")])?;
     canary_round(&mut runtime, &io);
     assert_eq!(runtime.window.counts.oversize, TWO as u64);
