@@ -7,8 +7,8 @@ use core_auth::rbac::valid_name;
 use core_auth::types::{RoleCatalog, RoleSet};
 use remote_shell::open::{
     age_of, approval_valid, check_role, decide_open, permissions_of, Access, AccessKind, Approval, Evidence, MfaProof, OpenDecision, OpenRefusal,
-    OpenRequest, MAX_APPROVALS, MAX_CLOCK_SKEW_SECONDS, PERMISSION_REMOTE_DESKTOP_APPROVE, PERMISSION_REMOTE_DESKTOP_OPEN,
-    PERMISSION_REMOTE_SHELL_APPROVE, PERMISSION_REMOTE_SHELL_OPEN,
+    OpenRequest, MAX_APPROVALS, MAX_CLOCK_SKEW_SECONDS, PERMISSION_DEPLOYMENT_READ, PERMISSION_REMOTE_DESKTOP_APPROVE,
+    PERMISSION_REMOTE_DESKTOP_OPEN, PERMISSION_REMOTE_SHELL_APPROVE, PERMISSION_REMOTE_SHELL_OPEN,
 };
 use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy, DEFAULT_APPROVAL_MAX_AGE_SECONDS, DEFAULT_MFA_MAX_AGE_SECONDS};
 use remote_shell::types::Seconds;
@@ -659,7 +659,20 @@ fn permission_names_are_distinct_and_valid_for_each_kind() -> TestResult {
     let command = permissions_of(AccessKind::Command);
     assert_ne!(command.open, command.approve);
     assert_eq!((command.open, command.approve), ("command.request", "command.approve"));
-    let names = [shell.open, shell.approve, desktop.open, desktop.approve, command.open, command.approve];
+    let deployment = permissions_of(AccessKind::Deployment);
+    assert_eq!((deployment.open, deployment.approve), ("deployment.run", "deployment.approve"));
+    assert_eq!(PERMISSION_DEPLOYMENT_READ, "deployment.read");
+    let names = [
+        shell.open,
+        shell.approve,
+        desktop.open,
+        desktop.approve,
+        command.open,
+        command.approve,
+        deployment.open,
+        deployment.approve,
+        PERMISSION_DEPLOYMENT_READ,
+    ];
     assert!(names.iter().all(|name| valid_name(name)));
     assert!(names
         .iter()

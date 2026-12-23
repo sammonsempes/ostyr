@@ -962,8 +962,7 @@ fn the_open_rows_statement_and_its_index_are_pinned_whole() -> TestResult {
          WHERE g.tenant = s.tenant AND g.session_id = s.session_id LIMIT 1) b ON true \
          WHERE (s.tenant || '') = $1 AND s.closed_at IS NULL ORDER BY s.opened_at, s.session_id LIMIT $2"
     );
-    let migration = MIGRATIONS.last().ok_or("no migration")?;
-    assert_eq!(migration.version, "rshell_0014");
+    let migration = MIGRATIONS.iter().find(|found| found.version == "rshell_0014").ok_or("no migration")?;
     assert_eq!(
         migration.sql,
         "CREATE INDEX IF NOT EXISTS remote_shell_sessions_open ON remote_shell_sessions ((tenant || ''), opened_at, session_id) WHERE closed_at IS NULL;\n"

@@ -11,7 +11,7 @@ use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use rcgen::SanType;
-use remote_shell::access_api_model::{ApproveInput, NewAccess, PendingInput};
+use remote_shell::access_api_model::{ApproveInput, NewAccess, NewDeployment, PendingInput};
 use remote_shell::api::{get_flow, list_flow};
 use remote_shell::api_model::ListQuery;
 use remote_shell::backend::{bound, pg_access_backend, pg_backend, pg_execute, pg_store_fn};
@@ -445,7 +445,7 @@ const APPROVE_TEXT_PARAMS: usize = 4;
 const REQUEST_ID_LEN: usize = 32;
 
 
-const ACCESS_STATEMENTS: usize = 5;
+const ACCESS_STATEMENTS: usize = 6;
 
 
 const COMMAND_COLUMNS: usize = 10;
@@ -459,7 +459,7 @@ const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 
 fn access_handler() -> Handler {
     Arc::new(|sql| {
-        if sql.contains("remote_shell_request_create") {
+        if is_create(sql) || is_deployment_create(sql) {
             Reply::Typed {
                 parameters: [vec![TEXT_OID; CREATE_TEXT_PARAMS], vec![INT8_OID; CREATE_INT8_PARAMS]].concat(),
                 columns: vec![TEXT_OID],
@@ -528,6 +528,15 @@ fn new_access() -> NewAccess {
 }
 
 
+fn new_deployment() -> NewDeployment {
+    NewDeployment {
+        requester: "alice".to_owned(),
+        deployment: "firefox-esr".to_owned(),
+        digest: DIGEST.to_owned(),
+    }
+}
+
+
 fn approve_input() -> ApproveInput {
     ApproveInput {
         request_id: REQUEST_ID.to_owned(),
@@ -553,6 +562,8 @@ async fn the_access_backend_creates_approves_and_lists_scoped_to_the_tenant_and_
     let scope = tenant_scope("acme")?;
     let created = (backend.create)(scope.clone(), new_access(), OPENED).await?;
     assert_eq!((created.request_id.len(), created.created_at), (REQUEST_ID_LEN, OPENED));
+    let deployment = (backend.create_deployment)(scope.clone(), new_deployment(), OPENED).await?;
+    assert_eq!((deployment.request_id.len(), deployment.created_at), (REQUEST_ID_LEN, OPENED));
     let approval = (backend.approve)(scope.clone(), approve_input(), OPENED).await?;
     assert_eq!(
         (approval.approver.as_str(), approval.tenant.as_str(), approval.approved_at),
@@ -572,6 +583,8 @@ async fn the_access_backend_creates_approves_and_lists_scoped_to_the_tenant_and_
         .collect();
     assert_eq!(bound.len(), ACCESS_STATEMENTS, "{bound:?}");
     assert!(bound.iter().all(|entry| entry.starts_with("PARAMS acme|")), "{bound:?}");
+    let deployment_params = format!("PARAMS acme|{}|alice|firefox-esr|deployment|{DIGEST}", deployment.request_id);
+    assert!(bound.iter().any(|entry| entry.starts_with(&deployment_params)), "{bound:?}");
     assert!(
         bound
             .iter()
@@ -590,6 +603,10 @@ async fn an_access_store_error_is_reduced_and_returns_the_permit() -> Result<(),
     let scope = tenant_scope("acme")?;
     assert!(matches!(
         (backend.create)(scope.clone(), new_access(), OPENED).await,
+        Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
+    ));
+    assert!(matches!(
+        (backend.create_deployment)(scope.clone(), new_deployment(), OPENED).await,
         Err(RequestError::Store(StoreError::Pg(PgError::Server { .. })))
     ));
     assert!(matches!(
@@ -625,6 +642,10 @@ async fn a_held_pool_is_busy_before_any_connection_and_serves_again_once_release
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
     assert!(matches!(
+        (backend.create_deployment)(scope.clone(), new_deployment(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
         (backend.approve)(scope.clone(), approve_input(), OPENED).await,
         Err(ApprovalError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
@@ -657,8 +678,16 @@ const HELD_PENDING: u8 = 2;
 const HELD_COMMAND_PENDING: u8 = 3;
 
 
+const HELD_DEPLOYMENT: u8 = 4;
+
+
 fn is_create(sql: &str) -> bool {
     sql.contains("remote_shell_request_create")
+}
+
+
+fn is_deployment_create(sql: &str) -> bool {
+    sql.contains("remote_shell_deployment_request_create")
 }
 
 
@@ -717,6 +746,10 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
                     .await
                     .map(|_approval| ())
                     .map_err(|error| error.to_string()),
+                HELD_DEPLOYMENT => (task_backend.create_deployment)(task_scope, new_deployment(), OPENED)
+                    .await
+                    .map(|_created| ())
+                    .map_err(|error| error.to_string()),
                 HELD_COMMAND_PENDING => (task_backend.command_pending)(task_scope, "bob".to_owned(), OPENED)
                     .await
                     .map(|_page| ())
@@ -731,6 +764,10 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
     tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(HANG_GUARD_SECS))).await??;
     assert!(matches!(
         (backend.create)(scope.clone(), new_access(), OPENED).await,
+        Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
+    ));
+    assert!(matches!(
+        (backend.create_deployment)(scope.clone(), new_deployment(), OPENED).await,
         Err(RequestError::Store(StoreError::Lease(LeaseError::Busy)))
     ));
     assert!(matches!(
@@ -750,6 +787,7 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
     assert_eq!(running.await?, Ok(()));
     assert_eq!(permits.available_permits(), 1);
     assert!((backend.create)(scope.clone(), new_access(), OPENED).await.is_ok());
+    assert!((backend.create_deployment)(scope.clone(), new_deployment(), OPENED).await.is_ok());
     assert!((backend.approve)(scope.clone(), approve_input(), OPENED).await.is_ok());
     assert!((backend.pending)(scope.clone(), pending_input(), OPENED).await.is_ok());
     assert!((backend.command_pending)(scope, "bob".to_owned(), OPENED).await.is_ok());
@@ -761,6 +799,12 @@ async fn busy_while_held(holds: fn(&str) -> bool, held_call: u8) -> Result<(), B
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_held_inside_the_pool_makes_every_other_call_busy_until_it_ends() -> Result<(), Box<dyn Error>> {
     busy_while_held(is_create, 0).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_create_held_inside_the_pool_makes_every_other_call_busy_until_it_ends() -> Result<(), Box<dyn Error>> {
+    busy_while_held(is_deployment_create, HELD_DEPLOYMENT).await
 }
 
 

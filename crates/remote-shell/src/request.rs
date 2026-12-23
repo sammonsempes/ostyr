@@ -103,12 +103,13 @@ pub fn kind_token(kind: RequestKind) -> &'static str {
         RequestKind::Shell => "shell",
         RequestKind::Desktop => "desktop",
         RequestKind::Command => "command",
+        RequestKind::Deployment => "deployment",
     }
 }
 
 
 pub fn kind_of(token: &str) -> Option<RequestKind> {
-    [RequestKind::Shell, RequestKind::Desktop, RequestKind::Command]
+    [RequestKind::Shell, RequestKind::Desktop, RequestKind::Command, RequestKind::Deployment]
         .into_iter()
         .find(|kind| kind_token(*kind) == token)
 }
@@ -156,6 +157,14 @@ pub fn check_requester_of(requester: &str) -> Result<(), RequestError> {
 }
 
 
+/// Only the kinds without a binding of their own pass the generic statements: a command or a deployment row carries a digest they would not check.
+pub fn check_plain_kind(kind: RequestKind) -> Result<(), RequestError> {
+    matches!(kind, RequestKind::Shell | RequestKind::Desktop)
+        .then_some(())
+        .ok_or(RequestError::Invalid { field: "kind" })
+}
+
+
 pub fn check_new(new: &NewRequest<'_>) -> Result<(), RequestError> {
     check_requester_of(new.requester)?;
     check_asset(new.asset).map_err(invalid_of)?;
@@ -200,7 +209,7 @@ pub fn refusal_of_status(status: &str) -> Result<(), RequestError> {
 }
 
 
-/// Registers a pending shell or desktop request (a command request carries a digest: `create_command_request`): the id is drawn here, the time is the injected `now`, and the caps are enforced by the store at commit.
+/// Registers a pending shell or desktop request (the other kinds carry a digest and have their own create): the id is drawn here, the time is the injected `now`, and the caps are enforced by the store at commit.
 pub async fn create_request<Executor, Pending>(
     exec: &mut Executor,
     scope: &TenantScope,
@@ -212,9 +221,7 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    (new.kind != RequestKind::Command)
-        .then_some(())
-        .ok_or(RequestError::Invalid { field: "kind" })?;
+    check_plain_kind(new.kind)?;
     check_new(new)?;
     check_now(now)?;
     let request_id = new_request_id(fill)?;
@@ -271,9 +278,7 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    (kind != RequestKind::Command)
-        .then_some(())
-        .ok_or(RequestError::Invalid { field: "kind" })?;
+    check_plain_kind(kind)?;
     check_request_id(request_id)?;
     check_requester_of(requester)?;
     check_now(now)?;
@@ -315,9 +320,7 @@ where
     Executor: FnMut(&TenantScope, Statement) -> Pending,
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
-    (kind != RequestKind::Command)
-        .then_some(())
-        .ok_or(RequestError::Invalid { field: "kind" })?;
+    check_plain_kind(kind)?;
     check_requester_of(caller)?;
     check_now(now)?;
     let params = vec![

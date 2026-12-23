@@ -27,12 +27,24 @@ pub const PERMISSION_COMMAND_REQUEST: &str = "command.request";
 pub const PERMISSION_COMMAND_APPROVE: &str = "command.approve";
 
 
+pub const PERMISSION_DEPLOYMENT_RUN: &str = "deployment.run";
+
+
+/// Reading deployments: it opens nothing here, and is never the approve name of the kind.
+pub const PERMISSION_DEPLOYMENT_READ: &str = "deployment.read";
+
+
+/// Never mounted and never in a built-in role: a deployment request is proved by its requester's step-up, not approved by another person.
+pub const PERMISSION_DEPLOYMENT_APPROVE: &str = "deployment.approve";
+
+
 /// The kind of access an open gates: closed, never read from an input, so no file or request chooses the permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessKind {
     Shell,
     Desktop,
     Command,
+    Deployment,
 }
 
 
@@ -65,6 +77,10 @@ pub fn permissions_of(kind: AccessKind) -> Permissions {
         AccessKind::Command => Permissions {
             open: PERMISSION_COMMAND_REQUEST,
             approve: PERMISSION_COMMAND_APPROVE,
+        },
+        AccessKind::Deployment => Permissions {
+            open: PERMISSION_DEPLOYMENT_RUN,
+            approve: PERMISSION_DEPLOYMENT_APPROVE,
         },
     }
 }

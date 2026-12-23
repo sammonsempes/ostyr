@@ -67,6 +67,13 @@ pub const SECOND_NUMBER: u32 = 10;
 pub const APPROVER_NUMBER: u32 = 11;
 
 
+pub const LOCAL_NUMBER: u32 = 12;
+
+
+/// A local account: its session carries no Zitadel binding.
+pub const LOCAL_USER: &str = "local-runner";
+
+
 pub const CONFIG_TEXT: &str =
     "issuer: https://idp.example\nclient_id: test-client\nclient_secret: vault://kv/oidc\nredirect_url: https://ostyr.example/auth/oidc/callback\n\
     groups_claim: urn:zitadel:iam:org:project:roles\norganisation_id: \"123\"\nmfa_amr: [mfa]\nrole_map:\n  soc-analysts: [analyst]\n";
@@ -174,22 +181,27 @@ pub fn roles() -> Vec<CustomRole> {
         role("shell-approver", &["remote_shell.approve"]),
         role("desktop-requester", &["remote_desktop.open"]),
         role("desktop-approver", &["remote_desktop.approve"]),
+        role("deployment-runner", &["deployment.run"]),
+        role("deployment-reader", &["deployment.read"]),
     ]
 }
 
 
-pub fn accounts() -> Vec<(u32, Vec<&'static str>)> {
+pub fn accounts() -> Vec<(String, Vec<&'static str>)> {
     vec![
-        (REQUESTER_NUMBER, vec!["shell-requester", "desktop-requester"]),
-        (SECOND_NUMBER, vec!["shell-requester", "desktop-requester"]),
-        (APPROVER_NUMBER, vec!["shell-approver", "desktop-approver"]),
+        (
+            user_of(REQUESTER_NUMBER),
+            vec!["shell-requester", "desktop-requester", "deployment-runner"],
+        ),
+        (user_of(SECOND_NUMBER), vec!["shell-requester", "desktop-requester"]),
+        (user_of(APPROVER_NUMBER), vec!["shell-approver", "desktop-approver", "deployment-reader"]),
+        (LOCAL_USER.to_owned(), vec!["deployment-runner"]),
     ]
 }
 
 
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
-    accounts().into_iter().try_for_each(|(number, held)| -> Result<(), TestError> {
-        let name = user_of(number);
+    accounts().into_iter().try_for_each(|(name, held)| -> Result<(), TestError> {
         let account = Account {
             username: name.clone(),
             password_hash: EXTERNAL_PASSWORD_HASH.to_owned(),
@@ -268,6 +280,17 @@ pub fn bind(state: &SharedState, number: u32, fingerprint: &str) {
 }
 
 
+pub fn bind_local(state: &SharedState) {
+    let session = Session {
+        user: LOCAL_USER.to_owned(),
+        created_at: fixed_clock(),
+        last_seen: fixed_clock(),
+        idp: None,
+    };
+    lock_auth(state).sessions.insert(hash_token(&token_of(LOCAL_NUMBER)), session);
+}
+
+
 pub fn build(options: &Options, backend: impl FnOnce(&Arc<Fake>) -> AccessBackend, fake: Arc<Fake>) -> Result<Fixture, TestError> {
     let dir = tempdir()?;
     let config = config_in(&dir, options.tenant)?;
@@ -286,6 +309,7 @@ pub fn build(options: &Options, backend: impl FnOnce(&Arc<Fake>) -> AccessBacken
     [REQUESTER_NUMBER, SECOND_NUMBER, APPROVER_NUMBER]
         .into_iter()
         .for_each(|number| bind(&state, number, FINGERPRINT));
+    bind_local(&state);
     let router = build_router(Arc::clone(&state), access_router(backend(&fake)));
     Ok(Fixture {
         dir,

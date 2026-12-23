@@ -34,6 +34,7 @@ fn kind_named(name: &str) -> Result<AccessKind, &'static str> {
         "shell" => Ok(AccessKind::Shell),
         "desktop" => Ok(AccessKind::Desktop),
         "command" => Ok(AccessKind::Command),
+        "deployment" => Ok(AccessKind::Deployment),
         _ => Err("unknown kind"),
     }
 }
