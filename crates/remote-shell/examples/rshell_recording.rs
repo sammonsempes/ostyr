@@ -57,6 +57,35 @@ const CLOSED_ID: &str = "00000000000000000000000000000006";
 const STILL_OPEN_ID: &str = "00000000000000000000000000000007";
 
 
+const FRAME_ID: &str = "00000000000000000000000000000008";
+
+
+/// Each session's id and its last events, first one first: the ends of the two sides in one batch, and reasons no agent side gives.
+const ENDS: [(&str, [BridgeEvent; 2]); 6] = [
+    (FRAME_ID, [BridgeEvent::AgentEnded(CloseReason::FrameError), BridgeEvent::BrowserClose]),
+    (
+        "00000000000000000000000000000009",
+        [BridgeEvent::BrowserClose, BridgeEvent::AgentEnded(CloseReason::FrameError)],
+    ),
+    (
+        "0000000000000000000000000000000a",
+        [BridgeEvent::AgentEnded(CloseReason::Oversized), BridgeEvent::Tick],
+    ),
+    (
+        "0000000000000000000000000000000b",
+        [BridgeEvent::AgentEnded(CloseReason::RecordingFailed), BridgeEvent::Tick],
+    ),
+    (
+        "0000000000000000000000000000000c",
+        [BridgeEvent::AgentEnded(CloseReason::UserClose), BridgeEvent::Tick],
+    ),
+    (
+        "0000000000000000000000000000000d",
+        [BridgeEvent::AgentEnded(CloseReason::AgentExit), BridgeEvent::Tick],
+    ),
+];
+
+
 const OPENED: Seconds = 1_800_000_000;
 
 
@@ -196,18 +225,24 @@ fn header(tenant: &str, session: &str) -> Header {
 }
 
 
-/// One whole session in the order the platform follows: row, slot, budget, file, recorder, bridge, close.
 fn bridged_session(bench: &Bench, tenant: &str, id: &str, limits: Limits) -> Result<BridgeOutcome, Box<dyn std::error::Error>> {
+    ended_session(bench, tenant, id, limits, &[BridgeEvent::BrowserClose])
+}
+
+
+/// One whole session in the order the platform follows: row, slot, budget, file, recorder, bridge, close; `last` ends it.
+fn ended_session(bench: &Bench, tenant: &str, id: &str, limits: Limits, last: &[BridgeEvent]) -> Result<BridgeOutcome, Box<dyn std::error::Error>> {
     let scope = tenant_scope(tenant)?;
     let head = header(tenant, id);
     let mut exec = |bound: &TenantScope, wanted: Statement| lab_statement(&bench.client, bound.clone(), wanted);
     let reserved = bench.runtime.block_on(reserve_recording(&mut exec, &scope, &bench.slots, id, &limits));
     let started = reserved.and_then(|slot| open_recording(&bench.dir, slot));
-    let mut events = vec![
-        BridgeEvent::BrowserClose,
-        BridgeEvent::AgentData(b"uid=1000\r\n".to_vec()),
+    let typed = [
         BridgeEvent::BrowserInput(b"id\n".to_vec()),
+        BridgeEvent::AgentData(b"uid=1000\r\n".to_vec()),
     ];
+    let mut events = typed.iter().chain(last).cloned();
+    let mut announced = Vec::new();
     let mut close_row = |record: &CloseRecord| {
         let mut run = |bound: &TenantScope, wanted: Statement| lab_statement(&bench.client, bound.clone(), wanted);
         bench.runtime.block_on(register_close(&mut run, &scope, id, record))
@@ -219,7 +254,7 @@ fn bridged_session(bench: &Bench, tenant: &str, id: &str, limits: Limits) -> Res
     let mut audits = Vec::new();
     let mut audit = |action: &str, target: &str| audits.push(format!("{action} {target}"));
     let ends = Ends {
-        next_event: &mut || events.pop().unwrap_or(BridgeEvent::BrowserClose),
+        next_event: &mut || events.next().unwrap_or(BridgeEvent::BrowserClose),
         now: &mut || OPENED + 1,
         to_agent: &mut |_bytes| Ok(()),
         to_browser: &mut |_bytes| Ok(()),
@@ -227,6 +262,7 @@ fn bridged_session(bench: &Bench, tenant: &str, id: &str, limits: Limits) -> Res
         close_row: &mut close_row,
         close_bare: &mut close_bare,
         audit: &mut audit,
+        ended: &mut |reason| announced.push(reason),
     };
     let outcome = run_bridge(&ValidatedPolicy::default(), &head, limits, started, ends);
     writeln!(
@@ -237,7 +273,26 @@ fn bridged_session(bench: &Bench, tenant: &str, id: &str, limits: Limits) -> Res
         outcome.bytes,
         outcome.start_refusal
     )?;
+    writeln!(stdout(), "announced {tenant} {id} {announced:?}")?;
     Ok(outcome)
+}
+
+
+/// The ends of a session on the real register, then a second close of a closed row, through the crate and by hand.
+fn prove_ends(bench: &Bench) -> Result<(), Box<dyn std::error::Error>> {
+    for (id, last) in &ENDS {
+        register_row(bench, "ends", id)?;
+        ended_session(bench, "ends", id, Limits::default(), last)?;
+    }
+    let second = close_without_recording(bench, "ends", FRAME_ID).err().map(|error| error.to_string());
+    writeln!(stdout(), "second_close {second:?}")?;
+    let by_hand = format!("UPDATE remote_shell_sessions SET close_reason = 'user_close' WHERE tenant = 'ends' AND session_id = '{FRAME_ID}'");
+    writeln!(
+        stdout(),
+        "second_close_by_hand {}",
+        bench.runtime.block_on(try_edit(&bench.client, &by_hand))
+    )?;
+    Ok(())
 }
 
 
@@ -312,6 +367,7 @@ fn prove_live(settings_file: &Path, directory: &Path) -> Result<(), Box<dyn std:
     writeln!(stdout(), "mark {}", bench.runtime.block_on(try_edit(&bench.client, marked)))?;
     register_row(&bench, "full", ROOM_ID)?;
     bridged_session(&bench, "full", ROOM_ID, Limits::default())?;
+    prove_ends(&bench)?;
     let held = *bench.slots.held.lock().map_err(|_poisoned| "slots")?;
     writeln!(stdout(), "slots_held {held}")?;
     Ok(())
