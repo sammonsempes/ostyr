@@ -1431,6 +1431,9 @@ fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
         line.contains("WARN") && line.contains("tenant=\"a\"") && line.contains("late=2"),
         "{line}"
     );
+    let after = captured_logs(|| detect_batch(&missed.detector, "a", &documents(&[whoami("e4", 1)])))?;
+    assert_eq!(missed.detector.late.load(Ordering::SeqCst), TWO as u64);
+    assert!(!after.contains(LATE_TEXT), "{after}");
     Ok(())
 }
 

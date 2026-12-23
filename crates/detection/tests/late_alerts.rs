@@ -35,6 +35,9 @@ const EDGE_MS: i64 = 60_000;
 const EDGE_SECONDS: i64 = 60;
 
 
+const TWO_MINUTES_MS: i64 = 120_000;
+
+
 const NINETY_MINUTES_MS: i64 = 5_400_000;
 
 
@@ -125,7 +128,12 @@ fn engine_key(record: &AlertRecord) -> Result<String, Box<dyn Error>> {
 
 
 fn delay_of(last_ms: i64) -> Result<Value, Box<dyn Error>> {
-    let items = sent(&[shell("e", VICTIM, CONTAINER, last_ms)], COMMIT_MICROS)?;
+    delay_in(shell("e", VICTIM, CONTAINER, last_ms))
+}
+
+
+fn delay_in(record: AlertRecord) -> Result<Value, Box<dyn Error>> {
+    let items = sent(&[record], COMMIT_MICROS)?;
     let text = items
         .iter()
         .flatten()
@@ -190,6 +198,18 @@ fn sixty_seconds_is_on_time_and_one_millisecond_more_is_late() -> TestResult {
     );
     assert_eq!(delay_of(COMMIT_MS - EDGE_MS)?, Value::Null);
     assert_eq!(delay_of(COMMIT_MS - EDGE_MS - 1)?, json!(EDGE_SECONDS));
+    Ok(())
+}
+
+
+#[test]
+fn the_newest_hit_decides_the_delay_of_an_alert_over_several_events() -> TestResult {
+    let record = AlertRecord {
+        first_ms: COMMIT_MS - TWO_MINUTES_MS,
+        ..aged("e1", 0)
+    };
+    assert_eq!(delay_in(record.clone())?, Value::Null);
+    assert_eq!(one_key(record.clone())?, engine_key(&record)?);
     Ok(())
 }
 
