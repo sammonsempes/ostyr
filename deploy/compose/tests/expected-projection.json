@@ -1430,7 +1430,7 @@
           "/usr/local/bin/ostyr-healthcheck",
           "file-age",
           "/run/ostyr-heartbeat/oncall",
-          "3135"
+          "3160"
         ],
         "timeout": "5s"
       },

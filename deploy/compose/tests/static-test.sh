@@ -1896,7 +1896,7 @@ hunt_round_bound() {
 }
 
 heartbeat_round_bound() {
-    local service="$1" pg_file settings_file connect statement tenants rules per_statement statements deadline per_poll sends interval
+    local service="$1" pg_file settings_file connect statement tenants rules per_statement statements deadline per_poll sends interval channels
     pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml" && settings_file="$CONFIG_DIR/$(heartbeat_settings_name "$service").yaml" || return 1
     connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" || return 1
     per_statement=$((2 * statement + STATEMENT_MARGIN_SECONDS))
@@ -1915,7 +1915,8 @@ heartbeat_round_bound() {
         ;;
     oncall)
         tenants="$(flow_list_count "$settings_file" tenants)" && per_poll="$(sed -n 's/^  max_per_poll: \([0-9]*\)$/\1/p' "$settings_file")" && [[ "$per_poll" =~ ^[0-9]+$ ]] || return 1
-        statements=$((3 * tenants + 1 + tenants * per_poll + ONCALL_PURGE_STATEMENTS))
+        channels="$(flow_list_count "$settings_file" channels)" || return 1
+        statements=$((3 * tenants + 1 + tenants * per_poll + ONCALL_PURGE_STATEMENTS + channels))
         sends="$(sed -n 's/^  max_per_round: \([0-9]*\)$/\1/p' "$settings_file")" && interval="$(sed -n 's/^  interval_seconds: \([0-9]*\)$/\1/p' "$settings_file")" \
             && [[ "$sends" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ ]] || return 1
         printf '%s' $((connect + (statements + ONCALL_STATEMENTS_PER_SEND * sends) * per_statement + interval))
@@ -2470,6 +2471,8 @@ routine_pair_is_checked_on_rerun() {
     [[ "$outcome" -eq 0 ]]
 }
 
+readonly COMMAND_RECOVERY_STEPS=", then in deploy/compose run docker compose up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)"
+
 command_recovery_case() {
     local secrets="$1" log="$2" removed="$3" name path
     local -a named
@@ -2481,6 +2484,7 @@ command_recovery_case() {
     ! bash "$secrets/../init.sh" refuse.example >"$log" 2>&1 || return 1
     mapfile -t named < <(sed -n 's/^error: .*: remove \(.*\) and rerun, then .*$/\1/p' "$log" | tr ' ' '\n')
     [[ "$(printf '%s\n' "${named[@]}" | sort)" == "$(printf "$secrets/%s\n" command-keys.yaml command_policy_seed command_routine_seed command_update_seed | sort)" ]] || return 1
+    [[ "$(sed -n 's/^error: .* and rerun\(, then .*\)$/\1/p' "$log")" == "$COMMAND_RECOVERY_STEPS" ]] || return 1
     for path in "${named[@]}"; do
         rm -f -- "$path"
     done
@@ -3921,7 +3925,7 @@ expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and ta
 expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
 expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
 expect "an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched" routine_upgrade_is_checked
-expect "a set of command files with one missing is refused by a message that names all four files, and removing exactly those files makes the next run succeed" command_recovery_message_works
+expect "a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed" command_recovery_message_works
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
 expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
