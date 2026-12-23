@@ -259,6 +259,20 @@ fn the_body_is_counted_before_it_is_parsed_and_only_two_actions_exist() -> TestR
         "open_shell"
     );
     assert_eq!(
+        action_text(&IssueAction::DeployPackage {
+            manager: agent_command::model::PackageManager::Apt,
+            package: "nginx".to_owned(),
+            version: "1.0".to_owned(),
+            service: None,
+            settle_seconds: 0,
+        }),
+        "deploy_package"
+    );
+    assert_eq!(
+        platform::commands::key_id_setting(command_issue::key::Role::Deploy),
+        "commands.deploy_key_id"
+    );
+    assert_eq!(
         platform::commands::key_id_setting(command_issue::key::Role::Shell),
         "commands.shell_key_id"
     );

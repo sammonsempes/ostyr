@@ -2,7 +2,7 @@
 pub const LIFETIME_SECONDS: u64 = 300;
 
 
-/// Lifetime of one sensitive envelope (`update`, `change_policy`): short, since each is a one-shot order.
+/// Lifetime of one sensitive envelope (every role but the routine one): short, since each is a one-shot order.
 pub const ISSUE_LIFETIME_SECONDS: u64 = 60;
 
 
@@ -38,6 +38,9 @@ pub const DESKTOP_ACTIONS: [&str; 1] = ["open_desktop"];
 
 
 pub const SHELL_ACTIONS: [&str; 1] = ["open_shell"];
+
+
+pub const DEPLOY_ACTIONS: [&str; 1] = ["deploy_package"];
 
 
 /// The caps one issue runs under; tests inject small ones.

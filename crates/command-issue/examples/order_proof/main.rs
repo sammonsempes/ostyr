@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod deploy;
+#[cfg(unix)]
 mod proof;
 #[cfg(unix)]
 mod sensitive;

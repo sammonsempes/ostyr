@@ -1,17 +1,17 @@
 use crate::key::{chain, seed_file, seed_hex};
 use crate::order::{logging_hook, new_log, recording};
 use crate::support::{
-    capture, count_of, drain, locked, logged, order_issuer_with, pair_of, request, rig, routine_key, sensitive_key, Rig, AGENT, DESKTOP_KEY_ID,
-    DESKTOP_SEED_BYTE, KEY_ID, POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SEED_BYTE, SHELL_KEY_ID, SHELL_SEED_BYTE, START,
-    TENANT,
+    capture, count_of, drain, locked, logged, order_issuer_with, pair_of, request, rig, routine_key, sensitive_key, Rig, AGENT, DEPLOY_KEY_ID,
+    DEPLOY_SEED_BYTE, DESKTOP_KEY_ID, DESKTOP_SEED_BYTE, KEY_ID, POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SEED_BYTE,
+    SHELL_KEY_ID, SHELL_SEED_BYTE, START, TENANT,
 };
 use crate::types::{Events, KeyChange, Orders};
 use agent_command::codec::decode_exact;
 use agent_command::error::CommandError;
 use agent_command::keys::{class_name, open_keys_engine};
 use agent_command::model::{
-    Command, Envelope, KeyClass, Sequences, TrustedKey, TrustedKeys, Verifier, MAX_PACKAGE_BYTES, MAX_POLICY_BYTES, MAX_POLICY_VERSION,
-    RELEASE_SIGNATURE_BYTES,
+    Command, Envelope, KeyClass, PackageManager, Sequences, TrustedKey, TrustedKeys, Verifier, MAX_PACKAGE_BYTES, MAX_POLICY_BYTES,
+    MAX_POLICY_VERSION, RELEASE_SIGNATURE_BYTES,
 };
 use agent_command::sign::{memory_signer, sign_command};
 use agent_command::verify::{check, open_verifier_with};
@@ -285,6 +285,34 @@ pub fn desktop_pair() -> Pair {
 }
 
 
+pub const DEPLOY_NAME: &str = "nginx";
+
+
+pub const DEPLOY_VERSION: &str = "1.24.0-2ubuntu7.5";
+
+
+pub const DEPLOY_SERVICE: &str = "nginx.service";
+
+
+pub const DEPLOY_SETTLE: u32 = 30;
+
+
+pub fn deploy_action() -> IssueAction {
+    IssueAction::DeployPackage {
+        manager: PackageManager::Apt,
+        package: DEPLOY_NAME.to_owned(),
+        version: DEPLOY_VERSION.to_owned(),
+        service: Some(DEPLOY_SERVICE.to_owned()),
+        settle_seconds: DEPLOY_SETTLE,
+    }
+}
+
+
+pub fn deploy_pair() -> Pair {
+    pair_of(DEPLOY_SEED_BYTE, DEPLOY_KEY_ID)
+}
+
+
 pub fn base_of(role: Role) -> (Pair, TrustedKey) {
     match role {
         Role::Routine => {
@@ -312,6 +340,11 @@ pub fn base_of(role: Role) -> (Pair, TrustedKey) {
             let key = sensitive_key(pair.public_key, "open_shell");
             (pair, key)
         }
+        Role::Deploy => {
+            let pair = deploy_pair();
+            let key = sensitive_key(pair.public_key, "deploy_package");
+            (pair, key)
+        }
     }
 }
 
@@ -332,7 +365,7 @@ pub fn scope_with(role: Role, extra: &str) -> Option<BTreeSet<String>> {
 
 #[test]
 fn every_key_refusal_is_named_for_each_role() -> Result<(), Box<dyn Error>> {
-    let roles = [Role::Routine, Role::Release, Role::Policy, Role::Desktop, Role::Shell];
+    let roles = [Role::Routine, Role::Release, Role::Policy, Role::Desktop, Role::Shell, Role::Deploy];
     roles.into_iter().try_for_each(|role| -> Result<(), Box<dyn Error>> {
         let foreign = if role == Role::Release { "change_policy" } else { "update" };
         let other_class = if role == Role::Routine { KeyClass::Sensitive } else { KeyClass::Routine };
@@ -408,6 +441,10 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
         key_id: RELEASE_KEY_ID.to_owned(),
         ..routine.clone()
     };
+    let routine_under_deploy_id = Pair {
+        key_id: DEPLOY_KEY_ID.to_owned(),
+        ..routine.clone()
+    };
     let cases = [
         (Role::Release, routine.clone(), update_action(), KeyRefusal::WrongClass),
         (Role::Release, routine_under_release_id, update_action(), KeyRefusal::PublicKeyMismatch),
@@ -428,6 +465,17 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
         (Role::Desktop, shell_pair(), desktop_action(), KeyRefusal::WrongScope),
         (Role::Release, shell_pair(), update_action(), KeyRefusal::WrongScope),
         (Role::Policy, shell_pair(), policy_action(), KeyRefusal::WrongScope),
+        (Role::Deploy, routine.clone(), deploy_action(), KeyRefusal::WrongClass),
+        (Role::Deploy, routine_under_deploy_id, deploy_action(), KeyRefusal::PublicKeyMismatch),
+        (Role::Deploy, release.clone(), deploy_action(), KeyRefusal::WrongScope),
+        (Role::Deploy, policy.clone(), deploy_action(), KeyRefusal::WrongScope),
+        (Role::Deploy, desktop_pair(), deploy_action(), KeyRefusal::WrongScope),
+        (Role::Deploy, shell_pair(), deploy_action(), KeyRefusal::WrongScope),
+        (Role::Routine, deploy_pair(), IssueAction::Ping, KeyRefusal::WrongClass),
+        (Role::Release, deploy_pair(), update_action(), KeyRefusal::WrongScope),
+        (Role::Policy, deploy_pair(), policy_action(), KeyRefusal::WrongScope),
+        (Role::Desktop, deploy_pair(), desktop_action(), KeyRefusal::WrongScope),
+        (Role::Shell, deploy_pair(), shell_action(), KeyRefusal::WrongScope),
     ];
     for (slot, pair, action, expected) in cases {
         let mut rig = rig().await?;
@@ -437,6 +485,7 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
             Role::Routine => rig.pairs = ArcSwap::from_pointee(pair),
             Role::Desktop => rig.desktop = Some(ArcSwap::from_pointee(pair)),
             Role::Shell => rig.shell = Some(ArcSwap::from_pointee(pair)),
+            Role::Deploy => rig.deploy = Some(ArcSwap::from_pointee(pair)),
         }
         let (events, orders) = new_log();
         let refused = issue_logged(&rig, action, &events, &orders).await.err().ok_or("issued")?;
