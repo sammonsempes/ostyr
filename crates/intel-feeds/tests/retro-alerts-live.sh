@@ -42,6 +42,11 @@ url="https://$DATASTORE_DOMAIN:$CLICKHOUSE_HTTPS_PORT"
 ch() { curl -sS --fail-with-body --cacert /etc/ostyr-lab/ca.pem -u "$CLICKHOUSE_USER:$CLICKHOUSE_PASSWORD" "$url/" --data-binary "$1"; }
 export PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=verify-full PGSSLROOTCERT=/etc/ostyr-lab/ca.pem
 sql() { psql -X -q -tA -v ON_ERROR_STOP=1 -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -c "$1"; }
+reset_alerts() {
+    for table in alert_outbox playbook_outbox alert_fold alert_dedupe alert_rule_budget alerts; do
+        sql "DELETE FROM $table" >/dev/null 2>&1 || true
+    done
+}
 failures=0
 check() {
     if [[ "$2" == "$3" ]]; then echo "PASS $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1)); fi
@@ -134,8 +139,7 @@ printf '{"ioc_type":"cidr","value":"198.51.100.0/24","sources":[{"feed":"lab","v
 feeds_file small.yaml 3 60 360
 feeds_file full.yaml 499 60 360
 reader_file reader.yaml
-sql "DELETE FROM alert_outbox WHERE tenant = 'tenant-a'" >/dev/null 2>&1 || true
-sql "DELETE FROM alerts WHERE tenant = 'tenant-a'" >/dev/null 2>&1 || true
+reset_alerts
 load_iocs full.yaml iocs.jsonl
 sleep 3
 echo "dictionary status: $(ch "SELECT status FROM system.dictionaries WHERE name = 'ioc_trie'")"
@@ -268,6 +272,82 @@ cat tenant-reload.state; echo
 check "state file holds the new tenant" "tenant-b" "$(cut -d' ' -f1 tenant-reload.state)"
 /tmp/retro_schedule full.yaml audit-tenant-back.jsonl tenant-reload.state 1 | tee tenant-back.out
 grep -q '^start state_other_tenant$' tenant-back.out && echo "PASS restart under tenant-a names state_other_tenant" || { echo "FAIL other tenant not named"; failures=$((failures + 1)); }
+
+echo "--- flood: private and very common indicators do not hide a real one (R01TI4A1)"
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null
+ch "TRUNCATE TABLE ostyr.events" >/dev/null
+reset_alerts
+flood_line() {
+    printf '{"ioc_type":"cidr","value":"%s","tlp":"red"}\n' "$1"
+}
+{
+    flood_line 10.0.0.0/8
+    flood_line 8.8.8.8
+    for octet in $(seq 20 81); do flood_line "$octet.0.0.0/8"; done
+    flood_line 192.0.2.66
+} >flood.jsonl
+ch "INSERT INTO ostyr.events SELECT 'tenant-a', now() - 130 - number % 60, concat('10.0.0.', toString(number % 13 + 2)), concat(toString(20 + number % 62), '.', toString(intDiv(number, 62) % 250), '.7.9'), concat('desk-', toString(number % 13)) FROM numbers(20000)" >/dev/null
+ch "INSERT INTO ostyr.events SELECT 'tenant-a', now() - 125, concat('10.0.0.', toString(number + 2)), '8.8.8.8', concat('desk-', toString(number)) FROM numbers(13)" >/dev/null
+ch "INSERT INTO ostyr.events VALUES ('tenant-a', now() - 100, '10.0.0.5', '192.0.2.66', 'desk-3')" >/dev/null
+load_iocs full.yaml flood.jsonl
+sleep 3
+matched_alerts() { sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip' AND summary::jsonb->>'$1' LIKE '$2'"; }
+timeout 60 /tmp/retro_schedule full.yaml audit-flood.jsonl flood.state 1 2>flood.err | tee flood.out
+plain() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
+plain flood.err | grep 'retro round done' || true
+check "the real indicator is alerted" "1" "$(matched_alerts indicator 192.0.2.66)"
+check "no alert has a private matched address" "0" "$(matched_alerts matched_ip '%10.0.0.%')"
+check "the run is one insert of 499 groups and the truncation alert" "500" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a'")"
+check "the truncation alert counts every cut indicator" "62 10 52 64" "$(sql "SELECT concat_ws(' ', summary::jsonb->>'cut_indicators', jsonb_array_length(summary::jsonb->'cut'), summary::jsonb->>'cut_not_named', summary::jsonb->>'indicators_matched') FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.truncated'")"
+sql "SELECT summary FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.truncated'" | cut -c1-500
+check "no indicator in the journal" "0" "$(grep -c '192\.0\.2\.66\|8\.8\.8\.8' flood.err || true)"
+
+echo "--- live reload of ignore_networks: the operator's network stops alerting, the count goes up"
+reset_alerts
+ch "TRUNCATE TABLE ostyr.events" >/dev/null
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null
+{ flood_line 8.8.8.8; flood_line 192.0.2.66; } >pair.jsonl
+load_iocs full.yaml pair.jsonl
+sleep 3
+dns_events() { ch "INSERT INTO ostyr.events SELECT 'tenant-a', now(), '10.0.0.9', '8.8.8.8', concat('$1-', toString(number)) FROM numbers($2)" >/dev/null; }
+dns_events before 6
+sleep 2
+cp full.yaml ignore.yaml
+timeout 120 /tmp/retro_schedule ignore.yaml audit-ignore.jsonl ignore.state 14 2>ignore.err >ignore.out &
+ignore_pid=$!
+sleep 5
+check "8.8.8.8 is alerted before the reload" "6" "$(matched_alerts indicator 8.8.8.8)"
+printf '  ignore_networks:\n    - 8.8.8.8/32\n' >>ignore.yaml
+dns_events after 4
+ch "INSERT INTO ostyr.events VALUES ('tenant-a', now(), '10.0.0.5', '192.0.2.66', 'desk-3')" >/dev/null
+wait "$ignore_pid"
+plain ignore.err | grep 'retro round done' | grep -o 'ignored=.*' | tee ignored.out
+check "4 later hosts are not alerted for 8.8.8.8" "6" "$(matched_alerts indicator 8.8.8.8)"
+check "the round after the reload still alerts the real indicator" "1" "$(matched_alerts indicator 192.0.2.66)"
+check "ignored counts and entries per round" "ignored=0 ignored_unknown=false ignored_networks=0|ignored=10 ignored_unknown=false ignored_networks=1|" "$(tr '\n' '|' <ignored.out)"
+printf '    - 82.0.0.0/8\n' >>ignore.yaml
+if timeout 60 /tmp/retro_schedule ignore.yaml audit-wide.jsonl wide.state 1 >wide.out 2>wide.err; then
+    echo "FAIL a /8 was accepted"; failures=$((failures + 1))
+else
+    grep -q 'IgnoreNetworks(Entry(1))' wide.err && echo "PASS a /8 is refused by its index" || { echo "FAIL the refusal does not name the entry"; failures=$((failures + 1)); }
+fi
+
+echo "--- a failed round names its cause and is retried 300 s after it ended, not after the interval of 3600 s"
+printf 'wrong-password' >retry.pw
+feeds_file retry.yaml 499 3600 4000
+sed -i 's/reader\.pw/retry.pw/' retry.yaml
+timeout 600 /tmp/retro_schedule retry.yaml audit-retry.jsonl retry.state 70 2>retry.err >retry.out &
+retry_pid=$!
+for _ in $(seq 1 60); do grep -q 'retro round failed' retry.err && break; sleep 1; done
+printf '%s' 'reader-password-lab' >retry.pw
+wait "$retry_pid"
+plain retry.err | grep 'retro round\|clock_set_back' | tee rounds.out
+cat retry.out
+check "one failed round, then one good round" "failed done" "$(grep -o 'retro round [a-z]*' rounds.out | cut -d' ' -f3 | tr '\n' ' ' | sed 's/ $//')"
+check "the cause is in the log" "1" "$(grep -c 'cause="the retro run failed: the read was refused: Unauthorized"' rounds.out)"
+check "no password in the log" "0" "$(grep -c 'wrong-password\|reader-password-lab' retry.err || true)"
+waited="$(($(date -d "$(sed -n 2p rounds.out | cut -d' ' -f1)" +%s) - $(date -d "$(sed -n 1p rounds.out | cut -d' ' -f1)" +%s)))"
+check "retried after 300 s (waited $waited s)" "yes" "$( ((waited >= 300 && waited < 330)) && echo yes || echo no)"
 
 echo "failures: $failures"
 exit "$failures"

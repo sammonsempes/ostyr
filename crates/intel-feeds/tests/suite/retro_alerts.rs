@@ -7,7 +7,7 @@ use alerts::store::{insert_alerts, MAX_ALERTS_PER_INSERT};
 use alerts::types::RowFuture;
 use core_pg::scope::{tenant_scope, TenantScope};
 use intel_feeds::config::ClickhouseConfig;
-use intel_feeds::retro::{Direction, MatchGroup, RetroRun, RetroSettings, RetroSummary};
+use intel_feeds::retro::{Direction, IndicatorCut, MatchGroup, RetroRun, RetroSettings, RetroSummary};
 use intel_feeds::retro_alerts::{
     alert_of, build_alerts, entity_outcome, event_id_of, micros_of, store_run, truncated_alert, AlertsError, BuildError, REFUSED_MIXED,
     REFUSED_TOO_LONG, RETRO_RULE_ID, RETRO_TITLE, TRUNCATED_RULE_ID, TRUNCATED_TITLE,
@@ -95,6 +95,27 @@ const PAIR: usize = 2;
 const THREE: u32 = 3;
 
 
+const CUTS: u32 = 12;
+
+
+const NAMED: usize = 10;
+
+
+const KEPT_PER_DAY: u32 = 20;
+
+
+const MOST_GROUPS: u32 = 32;
+
+
+const MATCHED: u32 = 601;
+
+
+const GOLDEN_TRUNCATED_ID: &str = "303f83bbb625a0feb10efbba58a72460482f09f5bd21bf9d8172114929b2d279";
+
+
+const GOLDEN_TRUNCATED_SUMMARY: &str = r#"{"more_than":499,"window_end":"2026-11-03T12:00:00Z","window_start":"2026-11-03T00:00:00Z"}"#;
+
+
 fn group(indicator: &str, host: &str) -> MatchGroup {
     MatchGroup {
         tenant: "tenant-a".to_owned(),
@@ -125,6 +146,10 @@ fn summary(groups: usize, truncated: bool) -> RetroSummary {
         truncated,
         not_an_ip: 0,
         gap: None,
+        cut: Vec::new(),
+        indicators_matched: None,
+        indicators_shown: groups,
+        ignored: Some(0),
     }
 }
 
@@ -522,5 +547,142 @@ fn the_store_refuses_a_run_for_another_tenant_scope_and_errors_are_typed() -> Te
         Err(AlertsError::Insert(StoreError::Busy))
     ));
     assert_eq!(micros_of(NOW)?, NOW_MICROS);
+    Ok(())
+}
+
+
+fn cut(indicator: &str, event_day: Date, groups: u32) -> IndicatorCut {
+    IndicatorCut {
+        indicator: indicator.to_owned(),
+        event_day,
+        groups,
+    }
+}
+
+
+fn truncations(store: &Mutex<Vec<alerts::model::Alert>>, run: &RetroRun) -> TestResult {
+    let report = store_run(&settings(), run, NOW, &|_, batch| {
+        let mut kept = store.lock().map_err(|_| StoreError::Busy)?;
+        kept.extend(batch.iter().filter(|alert| alert.rule_id == TRUNCATED_RULE_ID).cloned());
+        Ok(batch.len())
+    })?;
+    assert!(report.truncated_alert);
+    Ok(())
+}
+
+
+fn ids_after(runs: &[RetroRun]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let store = Mutex::new(Vec::new());
+    runs.iter().try_for_each(|run| truncations(&store, run))?;
+    let kept = store.into_inner().map_err(|_| "poisoned")?;
+    assert_eq!(kept.len(), runs.len());
+    Ok(kept.iter().map(|alert| alert.id.clone()).collect())
+}
+
+
+fn cut_run(cuts: Vec<IndicatorCut>, truncated: bool) -> RetroRun {
+    let mut run = run_of(vec![group("203.0.113.0/24", "web-1")], truncated);
+    run.summary.cut = cuts;
+    run
+}
+
+
+#[test]
+fn a_cut_writes_one_truncation_alert_that_names_the_indicators() -> TestResult {
+    let groups: Vec<MatchGroup> = (0..GROUPS)
+        .map(|index| group(&format!("10.{}.{}.0/24", index / BYTE_VALUES, index % BYTE_VALUES), "web-1"))
+        .collect();
+    let mut run = run_of(groups, false);
+    run.summary.cut = (1..=CUTS)
+        .map(|index| cut(&format!("192.0.2.{index}"), DAY, KEPT_PER_DAY + index))
+        .collect();
+    run.summary.indicators_matched = Some(MATCHED);
+    let batches = Mutex::new(Vec::new());
+    let report = store_run(&settings(), &run, NOW, &|_, batch| {
+        batches.lock().map_err(|_| StoreError::Busy)?.push(batch.to_vec());
+        Ok(batch.len())
+    })?;
+    assert_eq!((report.built, report.truncated_alert), (MAX_ALERTS_PER_INSERT, true));
+    let stored = batches.into_inner().map_err(|_| "poisoned")?.concat();
+    let written: Vec<&alerts::model::Alert> = stored.iter().filter(|alert| alert.rule_id == TRUNCATED_RULE_ID).collect();
+    assert_eq!(written.len(), 1);
+    let value = summary_of(written.first().ok_or("no truncation alert")?)?;
+    let named = value.get("cut").and_then(serde_json::Value::as_array).ok_or("no cut list")?;
+    assert_eq!(named.len(), NAMED);
+    assert_eq!(
+        named.first(),
+        Some(&json!({"indicator": "192.0.2.12", "event_day": "2026-11-03", "groups": MOST_GROUPS}))
+    );
+    assert_eq!(named.last().and_then(|entry| entry.get("indicator")), Some(&json!("192.0.2.3")));
+    assert_eq!(value.get("cut_not_named"), Some(&json!(CUTS as usize - NAMED)));
+    assert_eq!(value.get("cut_indicators"), Some(&json!(CUTS)));
+    assert_eq!(value.get("groups_kept_per_day"), Some(&json!(KEPT_PER_DAY)));
+    assert_eq!(value.get("indicators_matched"), Some(&json!(MATCHED)));
+    assert_eq!(value.get("indicators_shown"), Some(&json!(GROUPS)));
+    assert_eq!(value.get("more_than"), Some(&json!(null)));
+    Ok(())
+}
+
+
+#[test]
+fn a_run_without_a_cut_keeps_the_old_truncation_id_and_summary() -> TestResult {
+    let hunt = truncated_alert(&summary(GROUPS, true), NOW_MICROS)?;
+    assert_eq!(hunt.id, GOLDEN_TRUNCATED_ID);
+    assert_eq!(hunt.summary.text, GOLDEN_TRUNCATED_SUMMARY);
+    let mut scheduled = summary(GROUPS, true);
+    scheduled.indicators_matched = Some(MATCHED);
+    let found = truncated_alert(&scheduled, NOW_MICROS)?;
+    assert_eq!(found.id, GOLDEN_TRUNCATED_ID);
+    let value = summary_of(&found)?;
+    assert_eq!(value.get("indicators_matched"), Some(&json!(MATCHED)));
+    assert_eq!(value.get("indicators_shown"), Some(&json!(GROUPS)));
+    assert_eq!(value.get("cut"), None);
+    Ok(())
+}
+
+
+#[test]
+fn the_same_cuts_in_another_order_are_one_alert_and_another_indicator_is_a_second() -> TestResult {
+    let (first, second) = (cut("192.0.2.1", DAY, MOST_GROUPS), cut("192.0.2.2", DAY, MOST_GROUPS));
+    let mut wider = first.clone();
+    wider.groups += 1;
+    let ids = ids_after(&[
+        cut_run(vec![first.clone(), second.clone()], false),
+        cut_run(vec![second.clone(), wider], false),
+        cut_run(vec![first.clone(), cut("192.0.2.3", DAY, MOST_GROUPS)], false),
+        cut_run(vec![first.clone(), cut("192.0.2.2", NEXT_DAY, MOST_GROUPS)], false),
+        cut_run(vec![first], false),
+    ])?;
+    assert_eq!(ids.first(), ids.get(1));
+    assert_eq!(ids.into_iter().collect::<BTreeSet<String>>().len(), CUTS as usize / THREE as usize);
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_only_run_then_a_truncated_run_with_the_same_cuts_are_two_alerts() -> TestResult {
+    let cuts = vec![cut("8.8.8.8", DAY, MOST_GROUPS)];
+    let ids = ids_after(&[cut_run(cuts.clone(), false), cut_run(cuts.clone(), true), run_of(Vec::new(), true)])?;
+    assert_eq!(ids.into_iter().collect::<BTreeSet<String>>().len(), THREE as usize);
+    let full = truncated_alert(&cut_run(cuts.clone(), true).summary, NOW_MICROS)?;
+    let only = truncated_alert(&cut_run(cuts, false).summary, NOW_MICROS)?;
+    let prefix = |alert: &alerts::model::Alert, start: &str| {
+        alert
+            .event_ids
+            .iter()
+            .all(|id| id.starts_with(start) && id.len() == start.len() + HASH_HEX)
+    };
+    assert!(prefix(&full, "retro-truncated:2026-11-03:full:"));
+    assert!(prefix(&only, "retro-truncated:2026-11-03:cut:"));
+    Ok(())
+}
+
+
+#[test]
+fn a_hostile_indicator_is_escaped_in_the_cut_names() -> TestResult {
+    let alert = truncated_alert(&cut_run(vec![cut("a'\\b\u{202e}", DAY, MOST_GROUPS)], false).summary, NOW_MICROS)?;
+    let value = summary_of(&alert)?;
+    let named = value.pointer("/cut/0/indicator").and_then(serde_json::Value::as_str).ok_or("no name")?;
+    assert_eq!(named, "a'\\u{5c}b\\u{202e}");
     Ok(())
 }

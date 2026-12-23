@@ -60,13 +60,16 @@ const NOT_AN_IP: u64 = 4;
 const THIRD: usize = 3;
 
 
+const IGNORED_EVENTS: u64 = 9;
+
+
 const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
 
 
 const TIMEOUT_MS: u64 = 120_000;
 
 
-const ROW: &str = r#"{"indicator":"203.0.113.0/24","feed":"feed-one","tlp":"amber","matched_ip":"::ffff:203.0.113.9","direction":"destination","host":"web-1","host_was_cut":1,"entity_source":"web-1","entity_mixed":0,"event_day":"2026-11-03","foreign":0,"matches":3,"first_time":1793664060,"last_time":1793664120}"#;
+const ROW: &str = r#"{"indicator":"203.0.113.0/24","feed":"feed-one","tlp":"amber","matched_ip":"::ffff:203.0.113.9","direction":"destination","host":"web-1","host_was_cut":1,"entity_source":"web-1","entity_mixed":0,"event_day":"2026-11-03","foreign":0,"matches":3,"first_time":1793664060,"last_time":1793664120,"day_groups":1,"indicators_matched":1}"#;
 
 
 struct Rig {
@@ -175,7 +178,7 @@ fn joined(handle: JoinHandle<io::Result<Vec<String>>>) -> Result<Vec<String>, Bo
 
 
 fn run(settings: &RetroSettings) -> Result<intel_feeds::retro::RetroRun, RetroError> {
-    run_retro(settings, START, END, None, &|| Duration::ZERO)
+    run_retro(settings, &[], START, END, None, &|| Duration::ZERO)
 }
 
 
@@ -217,12 +220,14 @@ fn a_run_goes_through_the_real_sender_with_the_statement_in_the_body() -> TestRe
             reply_text("200 OK", "", "0\n"),
             reply_text("200 OK", "", "4\n"),
             reply_text("200 OK", "", &format!("{ROW}\n")),
+            reply_text("200 OK", "", "9\n"),
         ],
     );
     let outcome = run(&rig.settings)?;
     let seen = joined(server)?;
     assert_eq!(outcome.groups.len(), 1);
     assert_eq!(outcome.summary.not_an_ip, NOT_AN_IP);
+    assert_eq!(outcome.summary.ignored, Some(IGNORED_EVENTS));
     assert_eq!(
         outcome.groups.first().map(|group| (group.host_cut, group.matches)),
         Some((true, MATCHES_IN_ROW))
@@ -240,6 +245,30 @@ fn a_run_goes_through_the_real_sender_with_the_statement_in_the_body() -> TestRe
     assert!(third.to_lowercase().contains("x-clickhouse-user: retro_reader"));
     assert!(third.contains("SELECT dictGet('ostyr.ioc_trie', 'indicator'"));
     assert!(!third.contains("tenant-a'"));
+    Ok(())
+}
+
+
+#[test]
+fn the_ignored_networks_reach_the_server_as_one_encoded_parameter() -> TestResult {
+    let rig = rig()?;
+    let server = serve(
+        rig.listener.try_clone()?,
+        ["", "0\n", "0\n", "", "9\n"]
+            .iter()
+            .enumerate()
+            .map(|(index, body)| reply_text("200 OK", "", if index == 0 { clean_reply() } else { (*body).to_owned() }.as_str()))
+            .collect(),
+    );
+    let networks = ["82.64.12.0/24".to_owned(), "2001:db8:1::/48".to_owned()];
+    let outcome = run_retro(&rig.settings, &networks, START, END, None, &|| Duration::ZERO)?;
+    let seen = joined(server)?;
+    assert_eq!(outcome.summary.ignored, Some(IGNORED_EVENTS));
+    let carried = "&param_ignored=%5B%27%3A%3Affff%3A82.64.12.0%2F120%27%2C%272001%3Adb8%3A1%3A%3A%2F48%27%5D HTTP/1.1";
+    let carrying: Vec<bool> = seen.iter().map(|request| request.contains(carried)).collect();
+    assert_eq!(carrying, [false, false, false, true, true]);
+    assert!(seen.iter().all(|request| request.matches("param_ignored").count() <= 1));
+    assert!(seen.iter().all(|request| !request.contains("'::ffff:82.64.12.0/120'")));
     Ok(())
 }
 

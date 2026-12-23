@@ -222,6 +222,7 @@ fn settings_bounds_are_checked() -> TestResult {
         audit_file: PathBuf::from("/audit.jsonl"),
         interval_seconds: INTERVAL_SECONDS,
         heartbeat_file: None,
+        retro_state_file: None,
     };
     assert!(validate_settings(&good).is_ok());
     let relative_feeds = ServiceSettings {

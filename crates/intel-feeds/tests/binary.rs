@@ -393,3 +393,20 @@ fn a_file_over_the_room_the_round_has_left_is_refused_unread_by_the_service() ->
     server.join().map_err(|_| "server panicked")??;
     Ok(())
 }
+
+
+#[test]
+fn a_retro_section_without_its_state_file_stops_the_service_by_name() -> TestResult {
+    let lab = lab()?;
+    let feeds = feeds_text(&lab, "tenant-a", "")?;
+    let (_, loader) = feeds.split_once("clickhouse:\n").ok_or("no clickhouse section")?;
+    let reader = loader.replace("user: ostyr", "user: reader").replace("  ", "    ");
+    let retro = format!(
+        "retro:\n  reader:\n{reader}  events_database: d\n  events_table: events\n  interval_seconds: 60\n  window_seconds: 600\n  pg_settings: pg.yaml\n"
+    );
+    let settings = write_files(&lab, &format!("{feeds}{retro}"), INTERVAL_SECONDS)?;
+    let mut running = start(&settings)?;
+    wait_for(&mut running, "retro_state_file is required")?;
+    assert_eq!(wait_exit(&mut running)?.code(), Some(1));
+    Ok(())
+}

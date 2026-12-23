@@ -1,7 +1,7 @@
 //! Retro-match groups as alerts of the alert store: one insert per run, ids derived by the store's own rule, text bounded.
 
-use crate::limits::NANOS_PER_MICRO;
-use crate::retro::{Direction, MatchGroup, RetroRun, RetroSettings, RetroSummary};
+use crate::limits::{MAX_NAMED_CUTS, MAX_RETRO_GROUPS_PER_INDICATOR_DAY, NANOS_PER_MICRO};
+use crate::retro::{Direction, IndicatorCut, MatchGroup, RetroRun, RetroSettings, RetroSummary};
 use crate::sample::bounded_text;
 use crate::types::AlertInsertFn;
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
@@ -11,11 +11,12 @@ use alerts::model::{Alert, Severity};
 use alerts::store::{check_alert, summarise};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
+use time::{Date, OffsetDateTime, UtcOffset};
 use tracing::{info, warn};
 
 
@@ -158,10 +159,84 @@ pub fn alert_of(group: &MatchGroup, now_micros: u64) -> Result<Alert, BuildError
 }
 
 
-/// One alert per UTC day of the window start: `retro-truncated:<day>`, so repeated truncated runs of one day stay one alert (the first insert wins).
+/// A run that lost groups, by the total cap or by the cap per indicator, gets the truncation alert.
+pub fn lost_groups(summary: &RetroSummary) -> bool {
+    summary.truncated || !summary.cut.is_empty()
+}
+
+
+/// SHA-256 over the sorted, length-prefixed (indicator, event day) pairs: the same cuts in any order are one text.
+pub fn cut_digest(cut: &[IndicatorCut]) -> String {
+    let mut pairs: Vec<(&str, String)> = cut.iter().map(|entry| (entry.indicator.as_str(), entry.event_day.to_string())).collect();
+    pairs.sort();
+    let mut hasher = Sha256::new();
+    pairs.iter().for_each(|(indicator, day)| {
+        absorb(&mut hasher, indicator);
+        absorb(&mut hasher, day);
+    });
+    format!("{:x}", hasher.finalize())
+}
+
+
+/// `retro-truncated:<day>` without a cut; a cut adds `full` or `cut` and the digest, so a truncated run is never hidden by an earlier cut-only alert.
+pub fn truncated_event_id(summary: &RetroSummary, day: Date) -> String {
+    if summary.cut.is_empty() {
+        format!("retro-truncated:{day}")
+    } else {
+        let kind = if summary.truncated { "full" } else { "cut" };
+        format!("retro-truncated:{day}:{kind}:{}", cut_digest(&summary.cut))
+    }
+}
+
+
+/// The `MAX_NAMED_CUTS` cuts with the most groups, and how many are not named.
+pub fn named_cuts(cut: &[IndicatorCut]) -> (Vec<Value>, usize) {
+    let mut ordered: Vec<&IndicatorCut> = cut.iter().collect();
+    ordered.sort_by_key(|entry| (Reverse(entry.groups), entry.indicator.as_str(), entry.event_day));
+    let named = ordered
+        .iter()
+        .take(MAX_NAMED_CUTS)
+        .map(|entry| json!({"indicator": bounded_text(&entry.indicator), "event_day": entry.event_day.to_string(), "groups": entry.groups}))
+        .collect();
+    (named, cut.len().saturating_sub(MAX_NAMED_CUTS))
+}
+
+
+/// The figures a scheduled run adds: indicators matched and shown, then the cuts when there are any; a hunt adds nothing.
+pub fn loss_figures(summary: &RetroSummary) -> Vec<(&'static str, Value)> {
+    let coverage = summary.indicators_matched.map(|matched| {
+        vec![
+            ("indicators_matched", json!(matched)),
+            ("indicators_shown", json!(summary.indicators_shown)),
+        ]
+    });
+    let cuts = (!summary.cut.is_empty()).then(|| {
+        let (named, not_named) = named_cuts(&summary.cut);
+        vec![
+            ("cut_indicators", json!(summary.cut.len())),
+            ("groups_kept_per_day", json!(MAX_RETRO_GROUPS_PER_INDICATOR_DAY)),
+            ("cut", Value::Array(named)),
+            ("cut_not_named", json!(not_named)),
+        ]
+    });
+    coverage.into_iter().chain(cuts).flatten().collect()
+}
+
+
+/// One alert per UTC day of the window start, and with cuts one per distinct set of them (`truncated_event_id`; the first insert of an id wins).
 pub fn truncated_alert(summary: &RetroSummary, now_micros: u64) -> Result<Alert, BuildError> {
     let start = summary.window_start.checked_to_offset(UtcOffset::UTC).ok_or(BuildError::Range)?;
-    let event_ids = vec![format!("retro-truncated:{}", start.date())];
+    let event_ids = vec![truncated_event_id(summary, start.date())];
+    let window = [
+        ("more_than", json!(summary.more_than)),
+        ("window_start", json!(rfc3339(summary.window_start)?)),
+        ("window_end", json!(rfc3339(summary.window_end)?)),
+    ];
+    let figures: Map<String, Value> = window
+        .into_iter()
+        .chain(loss_figures(summary))
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
     Ok(Alert {
         id: alert_id(&summary.tenant, TRUNCATED_RULE_ID, &event_ids),
         tenant: summary.tenant.clone(),
@@ -173,11 +248,7 @@ pub fn truncated_alert(summary: &RetroSummary, now_micros: u64) -> Result<Alert,
         host_name: None,
         user_name: None,
         event_ids,
-        summary: summarise(&json!({
-            "more_than": summary.more_than,
-            "window_start": rfc3339(summary.window_start)?,
-            "window_end": rfc3339(summary.window_end)?,
-        })),
+        summary: summarise(&Value::Object(figures)),
     })
 }
 
@@ -196,7 +267,7 @@ pub fn build_alerts(scope: &TenantScope, run: &RetroRun, now_micros: u64) -> Bui
         .groups
         .iter()
         .map(|group| alert_of(group, now_micros))
-        .chain(run.summary.truncated.then(|| truncated_alert(&run.summary, now_micros)));
+        .chain(lost_groups(&run.summary).then(|| truncated_alert(&run.summary, now_micros)));
     let results: Vec<Result<Alert, String>> = candidates.map(|candidate| checked(scope, candidate)).collect();
     let refused = results.iter().filter(|result| result.is_err()).count();
     results
@@ -231,7 +302,7 @@ pub fn store_run(settings: &RetroSettings, run: &RetroRun, now: OffsetDateTime, 
         entity_refused: built.entity_refused,
         inserted,
         known: built.alerts.len().saturating_sub(inserted),
-        truncated_alert: run.summary.truncated,
+        truncated_alert: lost_groups(&run.summary),
     };
     let (built_count, refused, known, entity_refused) = (report.built, report.refused, report.known, report.entity_refused);
     info!(inserted, built_count, known, refused, entity_refused, "retro alerts stored");

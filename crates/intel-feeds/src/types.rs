@@ -9,6 +9,7 @@ use crate::misp::TlpReading;
 use crate::model::{FeedSummary, Ioc, IocType, RawEntry};
 use crate::read::ReadError;
 use crate::retro::{RetroError, RetroReply, RetroRequest, RetroRun, RetroSettings};
+use crate::retro_store::RetroStore;
 use crate::taxii::PollOutcome;
 use alerts::error::StoreError;
 use alerts::model::Alert;
@@ -16,11 +17,14 @@ use core_pg::scope::TenantScope;
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, BufRead};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::runtime::Runtime;
 use ureq::http::StatusCode;
 
 
@@ -73,7 +77,24 @@ pub type RefusalFn = fn(StatusCode, Option<u32>) -> Option<RetroError>;
 pub type AlertInsertFn<'a> = dyn Fn(&TenantScope, &[Alert]) -> Result<usize, StoreError> + 'a;
 
 
-pub type RunRetroFn<'a> = dyn Fn(&RetroSettings, OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+/// Builds the runtime of one PostgreSQL step.
+pub type RuntimeFn = fn() -> io::Result<Runtime>;
+
+
+pub type StoreFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, StoreError>> + 'a>>;
+
+
+/// Everything one PostgreSQL step does under its deadline: connect, migrations, insert.
+pub type StoreWorkFn = for<'a> fn(&'a RetroStore, &'a TenantScope, &'a [Alert]) -> StoreFuture<'a>;
+
+
+/// The settings, the operator's ignored networks, the window start and end, and the end of the previous good window.
+pub type RunRetroFn<'a> =
+    dyn Fn(&RetroSettings, &[String], OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+
+
+/// One retro run over the real sender it is given.
+pub type RetroCallFn<'a> = dyn Fn(&RetroSendFn) -> Result<RetroRun, RetroError> + 'a;
 
 
 pub type WaitFn<'a> = dyn Fn(Duration) + 'a;

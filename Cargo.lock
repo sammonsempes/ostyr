@@ -3804,6 +3804,7 @@ dependencies = [
  "libc",
  "log",
  "percent-encoding",
+ "pg-fake",
  "proptest",
  "psl",
  "rcgen",
