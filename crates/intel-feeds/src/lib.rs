@@ -28,12 +28,17 @@ pub mod retro;
 pub mod retro_alerts;
 pub mod retro_schedule;
 pub mod retro_state;
+pub mod retro_store;
+#[cfg(unix)]
+pub mod retro_thread;
 pub mod round;
 pub mod run;
 pub mod sample;
 pub mod scan;
 #[cfg(unix)]
 pub mod serve;
+#[cfg(unix)]
+pub mod state_path;
 pub mod stix;
 pub mod store;
 pub mod taxii;

@@ -1,24 +1,27 @@
 //! Retro-match of IP indicators against stored events: one tenant, one window, match groups and a run summary; nothing is written.
 
-use crate::canon::{canonicalise, detect_type};
+use crate::canon::{canonicalise, detect_type, embedding_head};
 use crate::config::{validate_clickhouse, ClickhouseConfig};
 use crate::error::EntryError;
 use crate::limits::{
-    HEX_CHARS_PER_BYTE, MAX_RETRO_BYTES, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SCALAR_BYTES,
-    MAX_RETRO_SECONDS, MAX_RETRO_URL_BYTES, MAX_RETRO_VALUES, MAX_RETRO_VALUE_BYTES, RETRO_HOST_CHARS,
+    EMBEDDING_PREFIX, HEX_CHARS_PER_BYTE, MAX_RETRO_BYTES, MAX_RETRO_GROUPS_PER_INDICATOR_DAY, MAX_RETRO_IGNORED_NETWORKS, MAX_RETRO_MATCHES,
+    MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SCALAR_BYTES, MAX_RETRO_SECONDS, MAX_RETRO_URL_BYTES, MAX_RETRO_VALUES,
+    MAX_RETRO_VALUE_BYTES, MIN_IGNORED_EMBEDDED_PREFIX, MIN_IGNORED_IPV4_PREFIX, MIN_IGNORED_IPV6_PREFIX, RETRO_HOST_CHARS,
 };
 use crate::lines::numbered_lines;
 use crate::load::{agent_for, LoadError};
 use crate::model::IocType;
 use crate::store::{ioc_table, qualified, quote_identifier, StoreError};
-use crate::types::{ElapsedFn, RefusalFn, RetroSendFn};
+use crate::types::{ElapsedFn, RefusalFn, RetroCallFn, RetroSendFn};
 use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use core_pg::password::read_password;
+use ipnet::IpNet;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, KEY_HEADER, USER_HEADER};
 use siem_ingest::error::InsertClass;
 use siem_ingest::reader_profile::{changed_statement, pin_clause, profile_refused, read_changed_bytes, url_settings, violations};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -49,7 +52,37 @@ pub const SCALAR_RESULT_ROWS: u64 = 1;
 pub const VALUES_PARAM: &str = "values_hex";
 
 
-pub const ORDER_SCHEDULED: &str = "`foreign` DESC, `first_time`, `indicator`, `matched_ip`, `direction`, `host`";
+pub const IGNORED_PARAM: &str = "ignored";
+
+
+/// Networks no indicator is alerted for, as the match key writes them (IPv4 mapped): a plain IPv4 CIDR never matches the key.
+pub const BUILTIN_NETWORKS: [&str; 14] = [
+    "::ffff:0.0.0.0/104",
+    "::ffff:10.0.0.0/104",
+    "::ffff:100.64.0.0/106",
+    "::ffff:127.0.0.0/104",
+    "::ffff:169.254.0.0/112",
+    "::ffff:172.16.0.0/108",
+    "::ffff:192.168.0.0/112",
+    "::ffff:224.0.0.0/100",
+    "::ffff:240.0.0.0/100",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+
+/// The first group of every indicator, then the second of each; ties by a hash that changes with the window start, so other indicators show each round.
+pub const ORDER_SCHEDULED: &str = "`foreign` DESC, \
+     row_number() OVER (PARTITION BY `indicator`, `event_day` ORDER BY `foreign` DESC, `matched_ip`, `direction`, `host`, `host_was_cut`), \
+     sipHash64({start:UInt32}, `indicator`, `event_day`), `indicator`, `event_day`, `matched_ip`, `direction`, `host`";
+
+
+/// Computed over every group, before `LIMIT BY` and `LIMIT` drop any.
+pub const SCHEDULED_COLUMNS: &str = ", toUInt32(count() OVER (PARTITION BY `indicator`, `event_day`)) AS `day_groups`, \
+     toUInt32(uniqExact(`indicator`) OVER ()) AS `indicators_matched`";
 
 
 pub const ORDER_FOR_VALUES: &str = "`foreign` DESC, `indicator`, `first_time`, `matched_ip`, `direction`, `host`";
@@ -115,6 +148,16 @@ pub enum RetroError {
 }
 
 
+/// Why a list of ignored networks was refused: the index of the bad entry, never its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NetworksRefusal {
+    #[error("ignore_networks holds more than {MAX_RETRO_IGNORED_NETWORKS} entries")]
+    TooMany,
+    #[error("ignore_networks[{0}] is not a canonical network of at least /16 (IPv4), /32 (IPv6) or /112 (IPv4 embedded in IPv6)")]
+    Entry(usize),
+}
+
+
 /// One request: the statement goes in the body, server settings and `param_` values in the URL, under what is left of the deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetroRequest {
@@ -133,13 +176,25 @@ pub struct RetroReply {
 }
 
 
-/// The four statements of a run, all with `tenant`, `start`, `end` (and `limit`) as `param_` values.
+/// The statements of a run, all with `tenant`, `start`, `end` (and `limit`) as `param_` values; only a scheduled run has `ignored`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statements {
     pub changed: String,
     pub foreign: String,
     pub not_an_ip: String,
     pub matches: String,
+    pub ignored: Option<String>,
+}
+
+
+/// What a scheduled run and a hunt write differently in the match statement, and the networks condition of the `ignored` count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchParts {
+    pub columns: &'static str,
+    pub filter: String,
+    pub order: &'static str,
+    pub bound: String,
+    pub ignored: Option<String>,
 }
 
 
@@ -169,6 +224,10 @@ pub struct RetroRow {
     pub matches: u32,
     pub first_time: u32,
     pub last_time: u32,
+    #[serde(default)]
+    pub day_groups: Option<u32>,
+    #[serde(default)]
+    pub indicators_matched: Option<u32>,
 }
 
 
@@ -203,6 +262,15 @@ pub struct Gap {
 }
 
 
+/// An indicator with more groups on one UTC event day than a scheduled run keeps, and its real number of groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndicatorCut {
+    pub indicator: String,
+    pub event_day: Date,
+    pub groups: u32,
+}
+
+
 /// `groups` are returned, `truncated` means more matched than were kept, and `more_than` then holds the cap: the query stops at `max_matches + 1`, so no larger count is known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RetroSummary {
@@ -216,6 +284,12 @@ pub struct RetroSummary {
     pub truncated: bool,
     pub not_an_ip: u64,
     pub gap: Option<Gap>,
+    pub cut: Vec<IndicatorCut>,
+    /// Every indicator that matched, shown or not; `None` for a hunt.
+    pub indicators_matched: Option<u32>,
+    pub indicators_shown: usize,
+    /// Events on an ignored network; `None` when the count failed.
+    pub ignored: Option<u64>,
 }
 
 
@@ -231,6 +305,9 @@ pub struct Collected {
     pub groups: Vec<MatchGroup>,
     pub rows: usize,
     pub foreign: bool,
+    pub uncounted: usize,
+    pub indicators_matched: Option<u32>,
+    pub cut: BTreeMap<(String, Date), u32>,
 }
 
 
@@ -285,8 +362,66 @@ pub fn not_an_ip_count(column: &str) -> String {
 }
 
 
-pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
-    statements_with(settings, "", ORDER_SCHEDULED)
+/// True for a key inside a built-in network or one of the `operator` networks, each indexed in the one array parameter (`arrayExists` over it is 5 to 20 times slower).
+pub fn networks_condition(operator: usize) -> String {
+    let builtin = BUILTIN_NETWORKS.iter().map(|network| format!("isIPAddressInRange(`key`, '{network}')"));
+    let bound = (1..=operator).map(|index| format!("isIPAddressInRange(`key`, {{{IGNORED_PARAM}:Array(String)}}[{index}])"));
+    let tests: Vec<String> = builtin.chain(bound).collect();
+    format!("({})", tests.join(" OR "))
+}
+
+
+/// The scheduled statements for `operator` ignored networks; the networks themselves travel as `param_ignored`.
+pub fn statements(settings: &RetroSettings, operator: usize) -> Result<Statements, StoreError> {
+    let networks = networks_condition(operator);
+    let parts = MatchParts {
+        columns: SCHEDULED_COLUMNS,
+        filter: format!(" AND NOT {networks}"),
+        order: ORDER_SCHEDULED,
+        bound: format!(" LIMIT {MAX_RETRO_GROUPS_PER_INDICATOR_DAY} BY `indicator`, `event_day`"),
+        ignored: Some(networks),
+    };
+    statements_with(settings, &parts)
+}
+
+
+/// One operator network as the match key writes it: canonical text only, wide networks refused by the index of their entry.
+pub fn mapped_network(index: usize, text: &str) -> Result<String, NetworksRefusal> {
+    let refused = || NetworksRefusal::Entry(index);
+    let canonical = canonical_ip_value(text).map_err(|_| refused())?;
+    let network: IpNet = text.parse().map_err(|_| refused())?;
+    let (minimum, mapped) = match &network {
+        IpNet::V4(version4) => (
+            MIN_IGNORED_IPV4_PREFIX,
+            format!("::ffff:{}/{}", version4.network(), EMBEDDING_PREFIX + version4.prefix_len()),
+        ),
+        IpNet::V6(version6) => (
+            embedding_head(version6).map_or(MIN_IGNORED_IPV6_PREFIX, |_| MIN_IGNORED_EMBEDDED_PREFIX),
+            text.to_owned(),
+        ),
+    };
+    if canonical == text && network.prefix_len() >= minimum {
+        Ok(mapped)
+    } else {
+        Err(refused())
+    }
+}
+
+
+/// The refusal of a run, logged with the index: `RetroError` has no variant for it, since `hunt-packs` matches every variant.
+pub fn networks_refused(refusal: NetworksRefusal) -> RetroError {
+    warn!(%refusal, "ignored networks refused");
+    RetroError::Settings("ignore_networks")
+}
+
+
+/// The count is checked first; one bad entry refuses the whole list, since a skipped one would change the detection silently.
+pub fn mapped_networks(networks: &[String]) -> Result<Vec<String>, NetworksRefusal> {
+    if networks.len() > MAX_RETRO_IGNORED_NETWORKS {
+        Err(NetworksRefusal::TooMany)
+    } else {
+        networks.iter().enumerate().map(|(index, text)| mapped_network(index, text)).collect()
+    }
 }
 
 
@@ -365,9 +500,9 @@ pub fn hex_item_valid(item: &str) -> bool {
 }
 
 
-/// The `param_` array text of `Array(String)`: only `[0-9a-f]` inside quotes, so nothing is escaped.
-pub fn values_array(values_hex: &[String]) -> String {
-    let items: Vec<String> = values_hex.iter().map(|item| format!("'{item}'")).collect();
+/// The `param_` array text of `Array(String)`: only `[0-9a-f.:/]` inside quotes (hex or canonical networks), so nothing is escaped.
+pub fn values_array(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|item| format!("'{item}'")).collect();
     format!("[{}]", items.join(","))
 }
 
@@ -383,12 +518,26 @@ pub fn statements_for(settings: &RetroSettings, values_hex: &[String]) -> Result
     } else {
         let dictionary = format!("{}.{}", settings.reader.database, settings.reader.dictionary);
         let filter = format!(" AND has(arrayMap(x -> unhex(x), {{{VALUES_PARAM}:Array(String)}}), dictGet('{dictionary}', 'indicator', `key`))");
-        Ok(statements_with(settings, &filter, ORDER_FOR_VALUES)?)
+        let parts = MatchParts {
+            columns: "",
+            filter,
+            order: ORDER_FOR_VALUES,
+            bound: String::new(),
+            ignored: None,
+        };
+        Ok(statements_with(settings, &parts)?)
     }
 }
 
 
-pub fn statements_with(settings: &RetroSettings, values_filter: &str, order: &str) -> Result<Statements, StoreError> {
+pub fn statements_with(settings: &RetroSettings, parts: &MatchParts) -> Result<Statements, StoreError> {
+    let MatchParts {
+        columns,
+        filter,
+        order,
+        bound,
+        ignored,
+    } = parts;
     let reader = &settings.reader;
     let events = qualified(&settings.events_database, &settings.events_table)?;
     let source = ioc_table(&reader.database, &reader.table)?;
@@ -396,6 +545,11 @@ pub fn statements_with(settings: &RetroSettings, values_filter: &str, order: &st
     let dictionary = format!("{}.{}", reader.database, reader.dictionary);
     let scalar_pins = settings_clause(settings, SCALAR_RESULT_ROWS);
     let match_pins = settings_clause(settings, settings.max_matches as u64 + 1);
+    let listed = format!(
+        "FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`)",
+        direction_select(&events, "source", "source.ip"),
+        direction_select(&events, "destination", "destination.ip")
+    );
     let entity = format!("substringUTF8(toValidUTF8(`event_host`), 1, {})", MAX_ENTITY_SOURCE_CHARS + 1);
     Ok(Statements {
         changed: changed_statement(),
@@ -414,13 +568,14 @@ pub fn statements_with(settings: &RetroSettings, values_filter: &str, order: &st
              toUInt8(lengthUTF8(toValidUTF8(`event_host`)) > {RETRO_HOST_CHARS}) AS `host_was_cut`, \
              min({entity}) AS `entity_source`, toUInt8(min({entity}) != max({entity})) AS `entity_mixed`, \
              toString(toDate(`ts`, 'UTC')) AS `event_day`, toUInt8(dictGet('{dictionary}', 'tenant', `key`) != {{tenant:String}}) AS `foreign`, \
-             toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time` \
-             FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`){values_filter} \
+             toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time`{columns} \
+             {listed}{filter} \
              GROUP BY `indicator`, `feed`, `tlp`, `matched_ip`, `direction`, `host`, `host_was_cut`, `event_day`, `foreign` \
-             ORDER BY {order} LIMIT {{limit:UInt64}}{match_pins} FORMAT JSONEachRow",
-            direction_select(&events, "source", "source.ip"),
-            direction_select(&events, "destination", "destination.ip")
+             ORDER BY {order}{bound} LIMIT {{limit:UInt64}}{match_pins} FORMAT JSONEachRow"
         ),
+        ignored: ignored
+            .as_ref()
+            .map(|networks| format!("SELECT count() {listed} AND {networks}{scalar_pins} FORMAT TabSeparated")),
     })
 }
 
@@ -588,7 +743,18 @@ pub fn absorb(mut collected: Collected, text: Result<String, EntryError>, tenant
     let found = serde_json::from_str::<RetroRow>(&line).map_err(|_| RetroError::MalformedReply)?;
     collected.rows += 1;
     collected.foreign = collected.foreign || found.foreign != 0;
-    collected.groups.push(group_of(found, tenant)?);
+    let counts = found.day_groups.zip(found.indicators_matched);
+    let group = group_of(found, tenant)?;
+    match counts {
+        Some((day_groups, indicators)) => {
+            collected.indicators_matched = Some(indicators);
+            if day_groups > MAX_RETRO_GROUPS_PER_INDICATOR_DAY {
+                collected.cut.insert((group.indicator.clone(), group.event_day), day_groups);
+            }
+        }
+        None => collected.uncounted += 1,
+    }
+    collected.groups.push(group);
     Ok(collected)
 }
 
@@ -628,9 +794,10 @@ pub fn gap_of(previous_end: Option<OffsetDateTime>, start: OffsetDateTime) -> Op
 }
 
 
-/// Settings check, foreign check on the source table, then the non-IP count, then the match query, all under the one deadline `reader.timeout_ms`.
+/// Settings check, foreign check on the source table, the non-IP count, the match query, then the count of ignored events, all under the one deadline `reader.timeout_ms`.
 pub fn retro_run(
     settings: &RetroSettings,
+    ignored: &[String],
     start: OffsetDateTime,
     end: OffsetDateTime,
     previous_end: Option<OffsetDateTime>,
@@ -638,8 +805,14 @@ pub fn retro_run(
     send: &RetroSendFn,
 ) -> Result<RetroRun, RetroError> {
     validate_retro(settings)?;
-    let text = statements(settings)?;
-    run_statements(settings, &text, Vec::new(), (start, end), previous_end, elapsed, send)
+    let networks = mapped_networks(ignored).map_err(networks_refused)?;
+    let text = statements(settings, networks.len())?;
+    let extra = if networks.is_empty() {
+        Vec::new()
+    } else {
+        vec![(IGNORED_PARAM, values_array(&networks))]
+    };
+    run_statements(settings, &text, extra, (start, end), previous_end, elapsed, send)
 }
 
 
@@ -657,6 +830,29 @@ pub fn retro_run_for(
     let text = statements_for(settings, values_hex)?;
     let extra = vec![(VALUES_PARAM, values_array(values_hex))];
     run_statements(settings, &text, extra, (start, end), previous_end, elapsed, send)
+}
+
+
+/// The count of ignored events informs only: a failure is logged and `None`, never an error that would lose the groups already read.
+pub fn ignored_count(counted: Result<u64, RetroError>) -> Option<u64> {
+    match counted {
+        Ok(events) => Some(events),
+        Err(error) => {
+            warn!(%error, "ignored events not counted");
+            None
+        }
+    }
+}
+
+
+pub fn cuts_of(cut: BTreeMap<(String, Date), u32>) -> Vec<IndicatorCut> {
+    cut.into_iter()
+        .map(|((indicator, event_day), groups)| IndicatorCut {
+            indicator,
+            event_day,
+            groups,
+        })
+        .collect()
 }
 
 
@@ -683,24 +879,37 @@ pub fn run_statements(
         let limit = settings.max_matches + 1;
         let mut match_params = window_params();
         match_params.push(("limit", limit.to_string()));
-        match_params.extend(extra);
+        match_params.extend(extra.iter().cloned());
         let collected = fetch(send, settings, elapsed, &text.matches, match_params).and_then(|reply| read_groups(reply, tenant, limit))?;
-        let truncated = collected.groups.len() > settings.max_matches;
-        let mut groups = collected.groups;
-        groups.truncate(settings.max_matches);
-        let summary = RetroSummary {
-            tenant: tenant.to_owned(),
-            window_start: start,
-            window_end: end,
-            groups: groups.len(),
-            more_than: truncated.then_some(settings.max_matches),
-            truncated,
-            not_an_ip,
-            gap: gap_of(previous_end, start),
-        };
-        let returned = summary.groups;
-        info!(returned, truncated, not_an_ip, "retro match done");
-        Ok(RetroRun { groups, summary })
+        if text.ignored.is_some() && collected.uncounted > 0 {
+            Err(RetroError::MalformedReply)
+        } else {
+            let ignored = text.ignored.as_ref().map_or(Some(0), |statement| {
+                let mut params = window_params();
+                params.extend(extra);
+                ignored_count(fetch(send, settings, elapsed, statement, params).and_then(read_scalar))
+            });
+            let truncated = collected.groups.len() > settings.max_matches;
+            let mut groups = collected.groups;
+            groups.truncate(settings.max_matches);
+            let summary = RetroSummary {
+                tenant: tenant.to_owned(),
+                window_start: start,
+                window_end: end,
+                groups: groups.len(),
+                more_than: truncated.then_some(settings.max_matches),
+                truncated,
+                not_an_ip,
+                gap: gap_of(previous_end, start),
+                cut: cuts_of(collected.cut),
+                indicators_matched: text.ignored.as_ref().map(|_| collected.indicators_matched.unwrap_or(0)),
+                indicators_shown: groups.iter().map(|group| group.indicator.as_str()).collect::<BTreeSet<&str>>().len(),
+                ignored,
+            };
+            let (returned, cut_indicators) = (summary.groups, summary.cut.len());
+            info!(returned, truncated, not_an_ip, cut_indicators, ignored, "retro match done");
+            Ok(RetroRun { groups, summary })
+        }
     }
 }
 
@@ -758,19 +967,20 @@ pub fn send_request(agent: &Agent, config: &ClickhouseConfig, password: &str, re
 }
 
 
-/// Settings validated first, then the password and CA are read, then the run goes through `send_request`.
+/// The scheduled run through `send_request`; `ignored` are the operator's networks.
 pub fn run_retro(
     settings: &RetroSettings,
+    ignored: &[String],
     start: OffsetDateTime,
     end: OffsetDateTime,
     previous_end: Option<OffsetDateTime>,
     elapsed: &ElapsedFn,
 ) -> Result<RetroRun, RetroError> {
-    run_retro_in(settings, None, start, end, previous_end, elapsed)
+    run_sending(settings, &|send| retro_run(settings, ignored, start, end, previous_end, elapsed, send))
 }
 
 
-/// `run_retro` restricted to the values (hex of the canonical bytes, see `prepare_values`).
+/// The run restricted to the values (hex of the canonical bytes, see `prepare_values`); a hunt ignores no network.
 pub fn run_retro_for(
     settings: &RetroSettings,
     values_hex: &[String],
@@ -779,27 +989,19 @@ pub fn run_retro_for(
     previous_end: Option<OffsetDateTime>,
     elapsed: &ElapsedFn,
 ) -> Result<RetroRun, RetroError> {
-    run_retro_in(settings, Some(values_hex), start, end, previous_end, elapsed)
+    run_sending(settings, &|send| {
+        retro_run_for(settings, values_hex, start, end, previous_end, elapsed, send)
+    })
 }
 
 
-pub fn run_retro_in(
-    settings: &RetroSettings,
-    values_hex: Option<&[String]>,
-    start: OffsetDateTime,
-    end: OffsetDateTime,
-    previous_end: Option<OffsetDateTime>,
-    elapsed: &ElapsedFn,
-) -> Result<RetroRun, RetroError> {
+/// Settings validated first, then the password and CA are read, then the call gets the real sender.
+pub fn run_sending(settings: &RetroSettings, call: &RetroCallFn) -> Result<RetroRun, RetroError> {
     validate_retro(settings)?;
     let password = read_password(&settings.reader.password_file).map_err(LoadError::Password)?;
     let key = std::str::from_utf8(&password).map_err(LoadError::PasswordEncoding)?;
     let agent = agent_for(&settings.reader)?;
-    let send = |request: &RetroRequest| send_request(&agent, &settings.reader, key, request);
-    let result = values_hex.map_or_else(
-        || retro_run(settings, start, end, previous_end, elapsed, &send),
-        |values| retro_run_for(settings, values, start, end, previous_end, elapsed, &send),
-    );
+    let result = call(&|request: &RetroRequest| send_request(&agent, &settings.reader, key, request));
     if result.is_err() {
         warn!("retro match failed");
     }

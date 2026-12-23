@@ -1,6 +1,6 @@
 use crate::types::TestResult;
 use intel_feeds::config::ClickhouseConfig;
-use intel_feeds::limits::{MAX_RETRO_URL_BYTES, MAX_RETRO_VALUES, MAX_RETRO_VALUE_BYTES};
+use intel_feeds::limits::{MAX_RETRO_IGNORED_NETWORKS, MAX_RETRO_URL_BYTES, MAX_RETRO_VALUES, MAX_RETRO_VALUE_BYTES};
 use intel_feeds::load::agent_for;
 use intel_feeds::retro::{hex_of, request_uri, send_request, server_settings, url_text, values_array, RetroError, RetroRequest};
 use std::time::Duration;
@@ -17,6 +17,12 @@ const WORST_TENANT_CHARS: usize = 64;
 
 
 const SMALL_MAX: usize = 40;
+
+
+const FULL_GROUPS: usize = 7;
+
+
+const WORST_NETWORKS_URL_BYTES: usize = 8_192;
 
 
 const OVER_THE_COUNT: usize = 1_000;
@@ -96,6 +102,21 @@ fn the_worst_case_request_is_under_the_cap_through_the_real_builder() -> TestRes
     let uri = request_uri(&worst_base(), &request, MAX_RETRO_URL_BYTES)?;
     assert_eq!(uri.to_string(), text);
     assert!(uri.path_and_query().ok_or("no path and query")?.as_str().len() < HTTP_PATH_AND_QUERY_CAP);
+    Ok(())
+}
+
+
+#[test]
+fn sixty_four_of_the_longest_networks_stay_under_the_url_cap() -> TestResult {
+    let networks = vec![WORST_VALUE.to_owned(); MAX_RETRO_IGNORED_NETWORKS];
+    let mut request = request_with(1, &"t".repeat(WORST_TENANT_CHARS));
+    request.params.pop();
+    request.params.push(("ignored", values_array(&networks)));
+    let uri = request_uri(&worst_base(), &request, MAX_RETRO_URL_BYTES)?;
+    assert!(uri
+        .to_string()
+        .contains(&format!("&param_ignored=%5B%27{}", "ffff%3A".repeat(FULL_GROUPS))));
+    assert!(uri.to_string().len() < WORST_NETWORKS_URL_BYTES);
     Ok(())
 }
 

@@ -45,9 +45,6 @@ const FOUR: usize = 4;
 const FIVE: usize = 5;
 
 
-const SPENT_STEPS: usize = 4;
-
-
 const DICTIONARY_PORT: u16 = 9440;
 
 
@@ -269,6 +266,8 @@ fn row_json(indicator: &str, ip: &str, host: &str, foreign: u8, first: u32) -> S
         "matches": MATCH_COUNT,
         "first_time": first,
         "last_time": first + LAST_OFFSET,
+        "day_groups": 1,
+        "indicators_matched": 1,
     })
     .to_string()
 }
@@ -295,7 +294,7 @@ fn run_with(
 ) -> (Result<RetroRun, RetroError>, Vec<RetroRequest>) {
     let replies = RefCell::new(VecDeque::from(script));
     let seen = RefCell::new(Vec::new());
-    let result = retro_run(settings, start, end, previous_end, &|| Duration::ZERO, &|request| {
+    let result = retro_run(settings, &[], start, end, previous_end, &|| Duration::ZERO, &|request| {
         seen.borrow_mut().push(request.clone());
         replies
             .borrow_mut()
@@ -339,7 +338,25 @@ fn error_of(script: Vec<Result<RetroReply, RetroError>>) -> Result<RetroError, B
 
 #[test]
 fn the_statements_are_exact_and_carry_no_tenant_or_time_text() -> TestResult {
-    let found = statements(&settings())?;
+    the_statements_are_exact_for(0, "")?;
+    the_statements_are_exact_for(
+        PAIR,
+        " OR isIPAddressInRange(`key`, {ignored:Array(String)}[1]) OR isIPAddressInRange(`key`, {ignored:Array(String)}[2])",
+    )
+}
+
+
+fn the_statements_are_exact_for(operator: usize, bound: &str) -> TestResult {
+    let found = statements(&settings(), operator)?;
+    let networks = format!(
+        "(isIPAddressInRange(`key`, '::ffff:0.0.0.0/104') OR isIPAddressInRange(`key`, '::ffff:10.0.0.0/104') \
+         OR isIPAddressInRange(`key`, '::ffff:100.64.0.0/106') OR isIPAddressInRange(`key`, '::ffff:127.0.0.0/104') \
+         OR isIPAddressInRange(`key`, '::ffff:169.254.0.0/112') OR isIPAddressInRange(`key`, '::ffff:172.16.0.0/108') \
+         OR isIPAddressInRange(`key`, '::ffff:192.168.0.0/112') OR isIPAddressInRange(`key`, '::ffff:224.0.0.0/100') \
+         OR isIPAddressInRange(`key`, '::ffff:240.0.0.0/100') OR isIPAddressInRange(`key`, '::/128') \
+         OR isIPAddressInRange(`key`, '::1/128') OR isIPAddressInRange(`key`, 'fc00::/7') \
+         OR isIPAddressInRange(`key`, 'fe80::/10') OR isIPAddressInRange(`key`, 'ff00::/8'){bound})"
+    );
     let window =
         "`tenant` = {tenant:String} AND `@timestamp` >= toDateTime({start:UInt32}, 'UTC') AND `@timestamp` < toDateTime({end:UInt32}, 'UTC')";
     assert_eq!(
@@ -381,16 +398,31 @@ fn the_statements_are_exact_and_carry_no_tenant_or_time_text() -> TestResult {
              min(substringUTF8(toValidUTF8(`event_host`), 1, 1025)) AS `entity_source`, \
              toUInt8(min(substringUTF8(toValidUTF8(`event_host`), 1, 1025)) != max(substringUTF8(toValidUTF8(`event_host`), 1, 1025))) AS `entity_mixed`, \
              toString(toDate(`ts`, 'UTC')) AS `event_day`, toUInt8(dictGet('ostyr.ioc_trie', 'tenant', `key`) != {{tenant:String}}) AS `foreign`, \
-             toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time` \
-             FROM ({} UNION ALL {}) WHERE dictHas('ostyr.ioc_trie', `key`) \
+             toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time`, \
+             toUInt32(count() OVER (PARTITION BY `indicator`, `event_day`)) AS `day_groups`, \
+             toUInt32(uniqExact(`indicator`) OVER ()) AS `indicators_matched` \
+             FROM ({} UNION ALL {}) WHERE dictHas('ostyr.ioc_trie', `key`) AND NOT {networks} \
              GROUP BY `indicator`, `feed`, `tlp`, `matched_ip`, `direction`, `host`, `host_was_cut`, `event_day`, `foreign` \
-             ORDER BY `foreign` DESC, `first_time`, `indicator`, `matched_ip`, `direction`, `host` LIMIT {{limit:UInt64}}{} FORMAT JSONEachRow",
+             ORDER BY `foreign` DESC, \
+             row_number() OVER (PARTITION BY `indicator`, `event_day` ORDER BY `foreign` DESC, `matched_ip`, `direction`, `host`, `host_was_cut`), \
+             sipHash64({{start:UInt32}}, `indicator`, `event_day`), `indicator`, `event_day`, `matched_ip`, `direction`, `host` \
+             LIMIT 20 BY `indicator`, `event_day` LIMIT {{limit:UInt64}}{} FORMAT JSONEachRow",
             direction("source", "source.ip"),
             direction("destination", "destination.ip"),
             pins("4")
         )
     );
-    [&found.changed, &found.foreign, &found.not_an_ip, &found.matches]
+    let ignored = found.ignored.ok_or("no ignored statement")?;
+    assert_eq!(
+        ignored,
+        format!(
+            "SELECT count() FROM ({} UNION ALL {}) WHERE dictHas('ostyr.ioc_trie', `key`) AND {networks}{} FORMAT TabSeparated",
+            direction("source", "source.ip"),
+            direction("destination", "destination.ip"),
+            pins("1")
+        )
+    );
+    [&found.changed, &found.foreign, &found.not_an_ip, &found.matches, &ignored]
         .iter()
         .for_each(|statement| {
             assert!(!statement.contains("tenant-a"));
@@ -407,7 +439,7 @@ fn the_requests_carry_the_parameters_and_only_the_two_url_settings() -> TestResu
     let (result, seen) = run_ok(three_replies(&format!("{NOT_AN_IP}\n"), &rows(PAIR)));
     let run = result?;
     assert_eq!(run.summary.not_an_ip, NOT_AN_IP);
-    assert_eq!(seen.len(), SPENT_STEPS);
+    assert_eq!(seen.len(), FIVE);
     let tenant = ("tenant", "tenant-a".to_owned());
     let window = [tenant.clone(), ("start", START_EPOCH.to_string()), ("end", END_EPOCH.to_string())];
     assert_eq!(seen.first().map(|request| request.params.clone()), Some(Vec::new()));
@@ -417,14 +449,16 @@ fn the_requests_carry_the_parameters_and_only_the_two_url_settings() -> TestResu
     let mut with_limit = window.to_vec();
     with_limit.push(("limit", "4".to_owned()));
     assert_eq!(match_params, Some(with_limit));
+    assert_eq!(seen.get(FOUR).map(|request| request.params.clone()), Some(window.to_vec()));
     let url_settings = vec![("readonly", "2".to_owned()), ("http_write_exception_in_output_format", "0".to_owned())];
     assert_eq!(server_settings(), url_settings);
     seen.iter().for_each(|request| assert_eq!(request.settings, url_settings));
     seen.iter()
         .for_each(|request| assert_eq!(request.remaining, Duration::from_millis(TIMEOUT_MS)));
-    let texts = statements(&settings())?;
+    let texts = statements(&settings(), 0)?;
     let sent: Vec<&str> = seen.iter().map(|request| request.statement.as_str()).collect();
-    assert_eq!(sent, vec![texts.changed, texts.foreign, texts.not_an_ip, texts.matches]);
+    let ignored = texts.ignored.ok_or("no ignored statement")?;
+    assert_eq!(sent, vec![texts.changed, texts.foreign, texts.not_an_ip, texts.matches, ignored]);
     Ok(())
 }
 
@@ -727,7 +761,7 @@ fn width_in(statement: &str, marker: &str) -> Result<usize, Box<dyn std::error::
 
 #[test]
 fn the_worst_honest_row_fits_a_line_and_the_widths_come_from_the_statement() -> TestResult {
-    let found = statements(&settings())?;
+    let found = statements(&settings(), 0)?;
     let marker = "substringUTF8(toValidUTF8(`event_host`), 1, ";
     let entity_width = width_in(&found.matches, marker)?;
     let host_width = width_in(found.matches.split("AS `host`").next().ok_or("no host")?, marker)?;
@@ -747,6 +781,8 @@ fn the_worst_honest_row_fits_a_line_and_the_widths_come_from_the_statement() -> 
         "matches": u32::MAX,
         "first_time": u32::MAX,
         "last_time": u32::MAX,
+        "day_groups": u32::MAX,
+        "indicators_matched": u32::MAX,
     })
     .to_string();
     assert!(row.len() < MAX_LINE_BYTES);
@@ -815,7 +851,7 @@ fn exception_codes_map_to_fixed_errors_and_the_text_is_never_read() -> TestResul
 #[test]
 fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestResult {
     let sent = Cell::new(0);
-    let spent = retro_run(&settings(), START, END, None, &|| Duration::from_millis(TIMEOUT_MS), &|_| {
+    let spent = retro_run(&settings(), &[], START, END, None, &|| Duration::from_millis(TIMEOUT_MS), &|_| {
         sent.set(sent.get() + 1);
         Err(RetroError::Refused(InsertClass::Rejected))
     });
@@ -823,9 +859,14 @@ fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestRe
     assert_eq!(sent.get(), 0);
     let calls = Cell::new(0);
     let remaining = RefCell::new(Vec::new());
-    let replies = RefCell::new(VecDeque::from(three_replies("0\n", "")));
+    let mut script = three_replies("0\n", "");
+    script.push(text("7\n"));
+    let replies = RefCell::new(VecDeque::from(script));
+    let mut roomy = settings();
+    roomy.reader.timeout_ms = TIMEOUT_MS + STEP_MS;
     let later = retro_run(
-        &settings(),
+        &roomy,
+        &[],
         START,
         END,
         None,
@@ -841,10 +882,11 @@ fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestRe
                 .unwrap_or(Err(RetroError::Refused(InsertClass::Rejected)))
         },
     );
-    assert!(later.is_ok());
+    assert_eq!(later?.summary.ignored, Some(NOT_AN_IP));
     assert_eq!(
         remaining.into_inner(),
         vec![
+            Duration::from_millis(TIMEOUT_MS),
             Duration::from_millis(FIRST_LEFT_MS),
             Duration::from_millis(SECOND_LEFT_MS),
             Duration::from_millis(THIRD_LEFT_MS),
@@ -855,6 +897,7 @@ fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestRe
     let sent_before_exhaustion = Cell::new(0);
     let result = retro_run(
         &settings(),
+        &[],
         START,
         END,
         None,
@@ -1002,7 +1045,7 @@ fn a_bad_tenant_or_identifier_is_refused_before_any_request() -> TestResult {
         },
         ..settings()
     };
-    assert!(statements(&bad_dictionary).is_err());
+    assert!(statements(&bad_dictionary, 0).is_err());
     let bad_source = RetroSettings {
         reader: ClickhouseConfig {
             table: "t`x".to_owned(),
@@ -1010,12 +1053,12 @@ fn a_bad_tenant_or_identifier_is_refused_before_any_request() -> TestResult {
         },
         ..settings()
     };
-    assert!(statements(&bad_source).is_err());
+    assert!(statements(&bad_source, 0).is_err());
     let bad_events_database = RetroSettings {
         events_database: "d`x".to_owned(),
         ..settings()
     };
-    assert!(statements(&bad_events_database).is_err());
+    assert!(statements(&bad_events_database, 0).is_err());
     Ok(())
 }
 
