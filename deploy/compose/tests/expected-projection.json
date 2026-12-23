@@ -390,7 +390,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "3h2m25s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -461,7 +461,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "13h6m35s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1013,7 +1013,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "3h14m55s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1092,7 +1092,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "45h2m45s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1171,7 +1171,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "91h21m45s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1424,13 +1424,13 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "14h3m20s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
           "file-age",
           "/run/ostyr-heartbeat/oncall",
-          "3135"
+          "3160"
         ],
         "timeout": "5s"
       },
@@ -1504,7 +1504,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "2m0s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1609,7 +1609,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "2m0s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -1737,7 +1737,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "10h7m0s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2096,7 +2096,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "1h22m45s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2186,7 +2186,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "10m0s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2283,7 +2283,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "13h3m15s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",
@@ -2370,7 +2370,7 @@
       "healthcheck": {
         "interval": "30s",
         "retries": 3,
-        "start_period": "37m50s",
+        "start_period": "30m0s",
         "test": [
           "CMD",
           "/usr/local/bin/ostyr-healthcheck",

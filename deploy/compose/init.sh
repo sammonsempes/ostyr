@@ -763,7 +763,7 @@ check_three_keys() {
 }
 
 refuse_command_files() {
-    printf 'error: %s: remove %s %s %s %s and rerun, then every enrolled agent refuses orders until its bundle is reissued\n' "$1" \
+    printf 'error: %s: remove %s %s %s %s and rerun, then in deploy/compose run docker compose up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)\n' "$1" \
         "$SECRETS_DIR/${COMMAND_SEED_NAMES[0]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[1]}" "$SECRETS_DIR/${COMMAND_SEED_NAMES[2]}" "$SECRETS_DIR/$ROUTINE_KEYS_NAME" >&2
     exit 1
 }

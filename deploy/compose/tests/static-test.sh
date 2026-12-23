@@ -1810,13 +1810,8 @@ readonly HEARTBEAT_MARGIN_SECONDS=60
 readonly HEARTBEAT_AGE_CEILING=86400
 readonly DEFAULT_CONNECT_SECONDS=5
 readonly DEFAULT_STATEMENT_SECONDS=30
-readonly MIGRATION_MARGIN_SECONDS=5
-readonly MIGRATION_READS=4
-readonly START_PREFIX_READS=5
-readonly GRC_START_WAITS=3
+readonly MIGRATING_START_SECONDS=1800
 readonly PLAYBOOKS_STATEMENTS_PER_ROUND=8
-readonly PLAYBOOKS_SEARCH_PATH_ATTEMPTS=10
-readonly PLAYBOOKS_SEARCH_PATH_PAUSE_SECONDS=2
 readonly CERTS_PROBE_STATEMENTS=1
 readonly ONCALL_PURGE_STATEMENTS=6
 readonly ONCALL_STATEMENTS_PER_SEND=2
@@ -1826,12 +1821,6 @@ readonly HEARTBEAT_HEALTHCHECK_TAIL=$'      interval: 30s\n      timeout: 5s\n  
 crate_number() {
     local value
     value="$(sed -n "s/^\(pub \)\{0,1\}const $2: [a-z0-9]* = \([0-9_]*\);\$/\2/p" "$CRATES_DIR/$1" | tr -d _)"
-    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
-}
-
-migration_count() {
-    local value
-    value="$(sed -n 's/^pub const MIGRATIONS: \[Migration; \([0-9]*\)\].*$/\1/p' "$CRATES_DIR/$1")"
     [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
 }
 
@@ -1896,7 +1885,7 @@ hunt_round_bound() {
 }
 
 heartbeat_round_bound() {
-    local service="$1" pg_file settings_file connect statement tenants rules per_statement statements deadline per_poll sends interval
+    local service="$1" pg_file settings_file connect statement tenants rules per_statement statements deadline per_poll sends interval channels
     pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml" && settings_file="$CONFIG_DIR/$(heartbeat_settings_name "$service").yaml" || return 1
     connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" || return 1
     per_statement=$((2 * statement + STATEMENT_MARGIN_SECONDS))
@@ -1915,7 +1904,8 @@ heartbeat_round_bound() {
         ;;
     oncall)
         tenants="$(flow_list_count "$settings_file" tenants)" && per_poll="$(sed -n 's/^  max_per_poll: \([0-9]*\)$/\1/p' "$settings_file")" && [[ "$per_poll" =~ ^[0-9]+$ ]] || return 1
-        statements=$((3 * tenants + 1 + tenants * per_poll + ONCALL_PURGE_STATEMENTS))
+        channels="$(flow_list_count "$settings_file" channels)" || return 1
+        statements=$((3 * tenants + 1 + tenants * per_poll + ONCALL_PURGE_STATEMENTS + channels))
         sends="$(sed -n 's/^  max_per_round: \([0-9]*\)$/\1/p' "$settings_file")" && interval="$(sed -n 's/^  interval_seconds: \([0-9]*\)$/\1/p' "$settings_file")" \
             && [[ "$sends" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ ]] || return 1
         printf '%s' $((connect + (statements + ONCALL_STATEMENTS_PER_SEND * sends) * per_statement + interval))
@@ -1933,59 +1923,21 @@ heartbeat_round_bound() {
     esac
 }
 
-heartbeat_start_bound() {
-    local service="$1" pg_file connect statement per_statement deadline one read_bound alerts own grc_round round
-    pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml"
-    connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" \
-        && deadline="$(crate_number core-pg/src/settings.rs MAX_DEADLINE_SECS)" && alerts="$(migration_count alerts/src/store.rs)" || return 1
-    per_statement=$((2 * statement + STATEMENT_MARGIN_SECONDS))
-    one=$((deadline + MIGRATION_MARGIN_SECONDS))
-    read_bound=$((2 * deadline + MIGRATION_MARGIN_SECONDS))
-    case "$service" in
-    grc)
-        grc_round="$(heartbeat_round_bound grc)" || return 1
-        printf '%s' $((connect + GRC_START_WAITS * one + START_PREFIX_READS * 2 * (statement + STATEMENT_MARGIN_SECONDS) + grc_round))
-        ;;
-    attackpaths) printf '%s' $((connect + START_PREFIX_READS * per_statement + GRC_START_WAITS * one)) ;;
-    hunt)
-        own="$(migration_count hunt-packs/src/store.rs)" || return 1
-        printf '%s' $((connect + MIGRATION_READS * read_bound + one + own * one + own * (read_bound + one)))
-        ;;
-    metricalerts)
-        [[ "$statement" -lt "$deadline" ]] || one=$((statement + MIGRATION_MARGIN_SECONDS))
-        printf '%s' $((connect + (alerts + MIGRATION_READS) * per_statement + one + alerts * (alerts + 1) * one))
-        ;;
-    certs | synthetic) own="$(migration_count cert-inventory/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
-    statuspage) printf '%s' "$STATUSPAGE_COMPOSE_AGE" ;;
-    sla) own="$(migration_count sla-report/src/store.rs)" && round="$(sla_round_bound)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + own * one + round)) ;;
-    vuln) own="$(migration_count vuln-match/src/store.rs)" && round="$(vuln_round_bound)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * (statement + MIGRATION_MARGIN_SECONDS) + round)) ;;
-    oncall) own="$(migration_count oncall/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
-    playbooks)
-        own="$(migration_count response-playbooks/src/runs.rs)" || return 1
-        printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one + 2 * PLAYBOOKS_SEARCH_PATH_ATTEMPTS * PLAYBOOKS_SEARCH_PATH_PAUSE_SECONDS))
-        ;;
-    *) return 1 ;;
-    esac
-}
-
 service_user_id() {
     named_service "$1" | sed -n 's/^    user: \([0-9]*\):\1$/\1/p'
 }
 
 heartbeat_service_is_pinned() {
-    local service="$1" uid name floor_age floor_start block age start tail_lines round
+    local service="$1" uid name floor_age block age round
     name="$(heartbeat_settings_name "$service")" && uid="$(service_user_id "$service")" && [[ "$uid" =~ ^[0-9]+$ ]] || return 1
     block="$(named_service "$service")"
     [[ "$(service_items "$service" tmpfs)" == "      - $HEARTBEAT_DIR:uid=$uid,gid=$uid,mode=0700,size=64k" ]] || return 1
     [[ "$(grep -c '^heartbeat_file: ' "$CONFIG_DIR/$name.yaml")" -eq 1 ]] && grep -qxF "heartbeat_file: $HEARTBEAT_DIR/$service" "$CONFIG_DIR/$name.yaml" || return 1
     age="$(sed -n "s|^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/$service\", \"\([0-9]*\)\"\]\$|\1|p" <<<"$block")"
-    start="$(sed -n 's/^      start_period: \([0-9]*\)s$/\1/p' <<<"$block")"
-    [[ "$age" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
-    tail_lines="$(sed -n '/^    healthcheck:$/,$p' <<<"$block")"
-    [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]] || return 1
-    round="$(heartbeat_round_bound "$service")" && floor_start="$(heartbeat_start_bound "$service")" || return 1
+    [[ "$age" =~ ^[0-9]+$ ]] && healthcheck_tail_is_exact "$block" "$MIGRATING_START_SECONDS" || return 1
+    round="$(heartbeat_round_bound "$service")" || return 1
     floor_age=$((HEARTBEAT_PERIOD_SECONDS + round + HEARTBEAT_MARGIN_SECONDS))
-    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" && "$start" -ge "$floor_start" ]] && ! grep -q 'CMD-SHELL' <<<"$block" \
+    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" ]] && ! grep -q 'CMD-SHELL' <<<"$block" \
         && { [[ "$service" != sla ]] || sla_max_age_follows_the_crate_rule "$age"; } && { [[ "$service" != vuln ]] || vuln_max_age_follows_the_crate_rule "$age"; }
 }
 
@@ -1993,6 +1945,16 @@ heartbeat_services_are_pinned() {
     local service
     for service in $HEARTBEAT_SERVICES; do
         heartbeat_service_is_pinned "$service" || return 1
+    done
+}
+
+migrating_services_share_one_start_period() {
+    local service start
+    for service in $HEARTBEAT_SERVICES platform passkeyenrol; do
+        [[ "$(named_service "$service" | grep 'start_period')" == "      start_period: ${MIGRATING_START_SECONDS}s" ]] || return 1
+    done
+    for start in $(sed -n 's/^ *start_period: *//p' "$COMPOSE_FILE"); do
+        [[ "$start" =~ ^[1-9][0-9]{0,8}s$ && "${start%s}" -le "$MIGRATING_START_SECONDS" ]] || return 1
     done
 }
 
@@ -2147,7 +2109,7 @@ nobody_depends_on_a_bus_service_healthy() {
 readonly HTTPS_CA_ARGUMENT=/run/secrets/pg_ca
 readonly HTTPS_SERVER_NAME=platform
 readonly HTTPS_DEADLINE_MS=3000
-readonly HTTPS_MIN_START_SECONDS=120
+readonly PROBE_START_SECONDS=120
 readonly HTTPS_SERVICES="platform web passkeyenrol"
 readonly WAF_PROBE_PORT=8443
 
@@ -2177,11 +2139,16 @@ https_expected_port() {
 }
 
 healthcheck_tail_is_exact() {
-    local block="$1" tail_lines start
+    local block="$1" start_seconds="$2" tail_lines
     tail_lines="$(sed -n '/^    healthcheck:$/,$p' <<<"$block")"
-    start="$(sed -n 's/^      start_period: \([0-9]*\)s$/\1/p' <<<"$tail_lines")"
-    [[ "$start" =~ ^[0-9]+$ && "$start" -ge "$HTTPS_MIN_START_SECONDS" && "$start" -le "$HEARTBEAT_AGE_CEILING" ]] \
-        && [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]]
+    [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(tail -n 4 <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL"$'\n'"      start_period: ${start_seconds}s" ]]
+}
+
+https_expected_start() {
+    case "$1" in
+    web) printf '%s' "$PROBE_START_SECONDS" ;;
+    *) printf '%s' "$MIGRATING_START_SECONDS" ;;
+    esac
 }
 
 https_service_is_pinned() {
@@ -2189,7 +2156,7 @@ https_service_is_pinned() {
     block="$(named_service "$service")" && port="$(https_expected_port "$service")" || return 1
     grep -qxF "      test: [\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"https\", \"127.0.0.1:$port\", \"$HTTPS_SERVER_NAME\", \"$HTTPS_CA_ARGUMENT\", \"/health\", \"$HTTPS_DEADLINE_MS\"]" <<<"$block" \
         && [[ "$(grep -c 'ostyr-healthcheck' <<<"$block")" -eq 1 && "$(grep -c '^      test: ' <<<"$block")" -eq 1 ]] \
-        && healthcheck_tail_is_exact "$block" && ! grep -q 'CMD-SHELL' <<<"$block" \
+        && healthcheck_tail_is_exact "$block" "$(https_expected_start "$service")" && ! grep -q 'CMD-SHELL' <<<"$block" \
         && [[ "$(grep '^    secrets:' <<<"$block")" == "$(https_expected_secrets "$service")" && "$(service_items "$service" volumes)" == "$(https_expected_volumes "$service")" ]] \
         && ! service_has_key "$service" tmpfs
 }
@@ -2206,7 +2173,7 @@ waf_probe_is_pinned() {
     local block
     block="$(named_service waf)"
     grep -qxF "      test: [\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"tcp\", \"127.0.0.1:$WAF_PROBE_PORT\", \"$HTTPS_DEADLINE_MS\"]" <<<"$block" \
-        && [[ "$(grep -c 'ostyr-healthcheck' <<<"$block")" -eq 1 && "$(grep -c '^      test: ' <<<"$block")" -eq 1 ]] && healthcheck_tail_is_exact "$block" && ! grep -q 'CMD-SHELL' <<<"$block"
+        && [[ "$(grep -c 'ostyr-healthcheck' <<<"$block")" -eq 1 && "$(grep -c '^      test: ' <<<"$block")" -eq 1 ]] && healthcheck_tail_is_exact "$block" "$PROBE_START_SECONDS" && ! grep -q 'CMD-SHELL' <<<"$block"
 }
 
 nobody_depends_on_an_https_service_healthy() {
@@ -2470,6 +2437,8 @@ routine_pair_is_checked_on_rerun() {
     [[ "$outcome" -eq 0 ]]
 }
 
+readonly COMMAND_RECOVERY_STEPS=", then in deploy/compose run docker compose up -d --force-recreate platform (until then the platform keeps the old keys), then issue and install every agent bundle again (until then an agent accepts the old keys and refuses every new order, and so does an agent whose installer warns that it kept its keys file)"
+
 command_recovery_case() {
     local secrets="$1" log="$2" removed="$3" name path
     local -a named
@@ -2481,6 +2450,7 @@ command_recovery_case() {
     ! bash "$secrets/../init.sh" refuse.example >"$log" 2>&1 || return 1
     mapfile -t named < <(sed -n 's/^error: .*: remove \(.*\) and rerun, then .*$/\1/p' "$log" | tr ' ' '\n')
     [[ "$(printf '%s\n' "${named[@]}" | sort)" == "$(printf "$secrets/%s\n" command-keys.yaml command_policy_seed command_routine_seed command_update_seed | sort)" ]] || return 1
+    [[ "$(sed -n 's/^error: .* and rerun\(, then .*\)$/\1/p' "$log")" == "$COMMAND_RECOVERY_STEPS" ]] || return 1
     for path in "${named[@]}"; do
         rm -f -- "$path"
     done
@@ -3898,7 +3868,8 @@ expect "the detection rules hold the V0 whoami base rule on process.name and its
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck
-expect "the eleven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting" heartbeat_services_are_pinned
+expect "the eleven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age no lower than the shipped-settings bound and the exact tail, and the heartbeat setting" heartbeat_services_are_pinned
+expect "each of the thirteen services that wait for a migration at start has the one start period, and no start period is longer" migrating_services_share_one_start_period
 expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round, bus and gateway service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
 expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
 expect "the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument" bus_services_are_pinned
@@ -3921,7 +3892,7 @@ expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and ta
 expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
 expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
 expect "an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched" routine_upgrade_is_checked
-expect "a set of command files with one missing is refused by a message that names all four files, and removing exactly those files makes the next run succeed" command_recovery_message_works
+expect "a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed" command_recovery_message_works
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
 expect "natsinit refuses a stored stream that drifts on any field, creates orders with every flag, and changes nothing" natsinit_checks_every_stream_field
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then

@@ -2,7 +2,7 @@
 # Usage: deploy/compose/tests/orders-e2e-proof.sh <task-id> <section>...   (host side, after the v0-pair lab is up, install.sh ran on `server`, the agent pc01 of
 # tenant default is installed on `client` and the administrator passkey is registered: the `V0_FLOW_ONLY` steps of lab/tests/v0-flow.sh do all of it)
 # Live proof of CP5: orders end to end (platform publisher, stream orders, gateway reader, agent, outcome event, status route) with no shared command directory.
-# Sections: keys3 (LA4C0: three keys on the agent, the three refusals), path (ping, journal, status route), replay, tamper, isolation, offline (agent cut off past the stream max_age), gatewaydown, burst, consumers.
+# Sections: keys3 (LA4C0: three keys on the agent, the three refusals), keysleak (R01DC4: the recovery text of init.sh followed to its end, the old keys refused), path (ping, journal, status route), replay, tamper, isolation, offline (agent cut off past the stream max_age), gatewaydown, burst, consumers.
 # Every wait is a capped poll on a read-back state, never a time bound; the agent cycle is 5 s (AGENT_CYCLE_SECONDS) and the orders stream max_age is the shipped 330 s.
 set -euo pipefail
 umask 077
@@ -455,6 +455,104 @@ section_keys3upgrade() {
     client "cd /srv/ostyr-agent && sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle-keys3 $digest" | tail -n 4
     expect "the reinstalled agent is active and holds three keys" client "systemctl is-active ostyr-agent-linux | grep -qx active && [ \"\$(sudo grep -c '^  - id: ' /etc/ostyr/command-keys.yaml)\" -eq 3 ]"
     section_path
+}
+
+readonly LEAK_TOOL=/srv/ostyr/target/command_tool
+LEAK_UPDATE="1.0.0,$(printf 'a%.0s' $(seq 64)),1000,$(printf 'b%.0s' $(seq 128))"
+readonly LEAK_UPDATE
+readonly LEAK_SETTLE_SECONDS=12
+
+leak_send() {
+    local seed="$1" key="$2" class="$3" sequence="$4" action="$5" parameter="${6:-}"
+    server "sudo $LEAK_TOOL sign \$(sudo cat $seed) $key $class $AGENT $TENANT $sequence $action $parameter" | nats_publish_hex >/dev/null
+}
+
+leak_state() {
+    client "sudo cat /var/lib/ostyr-agent/command-state" | awk -v class="$1" '{for (i = 1; i < NF; i++) if ($i == class) print $(i + 1)}'
+}
+
+leak_state_is() {
+    [[ "$(leak_state "$1")" == "$2" ]]
+}
+
+leak_order() {
+    local description="$1" seed="$2" key="$3" class="$4" action="$5" parameter="$6" expected="$7" last sequence since
+    nats_admin_script <<<"nats stream purge orders --subject orders.$TENANT.$AGENT -f" >/dev/null
+    sleep "$LEAK_SETTLE_SECONDS"
+    last="$(leak_state "$class")"
+    sequence=$((last + 1))
+    since="$(now_stamp)"
+    expect "$description: no bad signature line left from an earlier order" test "$(client "sudo journalctl -u $UNIT --no-pager --since '$since' | grep -c 'bad signature'")" = 0
+    leak_send "$seed" "$key" "$class" "$sequence" "$action" "$parameter"
+    if [[ "$expected" == accepted ]]; then
+        poll "$description: accepted, the agent's $class counter moved to $sequence" leak_state_is "$class" "$sequence"
+        poll "$description: settled in the journal" journal_has "$UNIT" "$since" "settled.* sequence=$sequence "
+    else
+        poll "$description: refused (bad signature)" journal_has "$UNIT" "$since" 'bad signature'
+        expect "$description: the agent's $class counter stayed at $last" leak_state_is "$class" "$last"
+    fi
+}
+
+leak_update() {
+    leak_order "$1" "$2" update-1 sensitive update "$LEAK_UPDATE" "$3"
+}
+
+leak_install() {
+    local bundle="$1" digest="$2"
+    server "sudo tar -C $bundle -cf - . | ssh endpoint 'sudo rm -rf /root/ostyr-bundle-leak && sudo install -d -m 0700 /root/ostyr-bundle-leak && sudo tar -C /root/ostyr-bundle-leak -xpf -'"
+    client "cd /srv/ostyr-agent && sudo /bin/bash -p install.sh /srv/ostyr-stage /root/ostyr-bundle-leak $digest 2>&1" | grep -e warning -e running -e error || true
+}
+
+agent_keys_sum() {
+    client 'sudo sha256sum </etc/ostyr/command-keys.yaml'
+}
+
+platform_keys_sum() {
+    server "sudo cat /proc/\$(sudo docker inspect -f '{{.State.Pid}}' \$(sudo docker compose -f $COMPOSE_DIR/compose.yaml --profile passkey ps -q platform))/root/run/secrets/command_keys | sha256sum"
+}
+
+section_keysleak() {
+    printf '== keysleak: the recovery text of init.sh followed to its end after a leaked update seed: the agent refuses the old keys and accepts the new ones\n'
+    local seeds=$COMPOSE_DIR/secrets old=/root/keys-leaked bundle=/root/bundle-$AGENT-leak message files command status=0 digest old_sum new_sum marker
+    scp_tool "$LEAK_TOOL"
+    section_path
+    server "sudo rm -rf $old $bundle && sudo install -d -m 0700 $old && sudo cp -a $seeds/command_routine_seed $seeds/command_update_seed $seeds/command-keys.yaml $old/"
+    leak_update "before: an order of the leaked update key" $old/command_update_seed accepted
+    server "sudo rm $seeds/command_update_seed"
+    message="$(server "cd $COMPOSE_DIR && sudo ./init.sh $HOST 2>&1")" || status=$?
+    printf '%s\n' "$message"
+    expect "init.sh refuses the incomplete set" test "$status" -eq 1
+    files="$(sed -n 's/^error: .*: remove \(.*\) and rerun, then .*$/\1/p' <<<"$message")"
+    command="$(sed -n 's/^error: .*, then in deploy\/compose run \(docker compose [a-z -]*\) (.*$/\1/p' <<<"$message")"
+    expect "the text names four files" test "$(wc -w <<<"$files")" -eq 4
+    expect "the text gives one command" test -n "$command"
+    server "sudo rm -f $files && cd $COMPOSE_DIR && sudo ./init.sh $HOST" | grep '^command key'
+    old_sum="$(server "sudo cat $old/command-keys.yaml | sha256sum")"
+    new_sum="$(server "sudo cat $seeds/command-keys.yaml | sha256sum")"
+    expect "the host holds new keys" test "$old_sum" != "$new_sum"
+    expect "the platform still holds the old keys before the recreate" test "$(platform_keys_sum)" = "$old_sum"
+    server "cd $COMPOSE_DIR && sudo $command" >/dev/null 2>&1
+    poll "the platform holds the new keys after: $command" platform_keys_are "$new_sum"
+    leak_update "before the reinstall: the old update key" $old/command_update_seed accepted
+    leak_update "before the reinstall: the new update key" $seeds/command_update_seed refused
+    digest="$(server "cd $COMPOSE_DIR && sudo ./issue-agent.sh $TENANT $AGENT $bundle $server_ip" | sed -n 's/^manifest_digest: //p')"
+    marker="$(client 'sudo cat /etc/ostyr/command-keys.issued')"
+    client "printf '%064d\n' 0 | sudo tee /etc/ostyr/command-keys.issued >/dev/null"
+    leak_install "$bundle" "$digest"
+    expect "an agent with a foreign keys file keeps it" test "$(agent_keys_sum)" = "$old_sum"
+    leak_update "kept keys file: the old update key" $old/command_update_seed accepted
+    client "printf '%s\n' '$marker' | sudo tee /etc/ostyr/command-keys.issued >/dev/null"
+    leak_install "$bundle" "$digest"
+    expect "the reinstalled agent holds the new keys" test "$(agent_keys_sum)" = "$new_sum"
+    leak_update "after: the old update key" $old/command_update_seed refused
+    leak_order "after: a ping of the old routine key" $old/command_routine_seed routine-1 routine ping "" refused
+    leak_update "after: the new update key" $seeds/command_update_seed accepted
+    section_path
+    server "sudo rm -rf $old $bundle"
+}
+
+platform_keys_are() {
+    [[ "$(platform_keys_sum 2>/dev/null)" == "$1" ]]
 }
 
 poll_lines() {

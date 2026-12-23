@@ -533,18 +533,20 @@ MUTANTS = {
 }
 
 
+MIGRATING_START_SECONDS = 1800
+PROBE_START_SECONDS = 120
 HEARTBEAT_SERVICES = {
-    "playbooks": (65533, 645, 36420),
-    "certs": (65524, 905, 47195),
-    "grc": (65523, 845, 11695),
-    "attackpaths": (65522, 150, 10945),
-    "hunt": (65521, 5165, 162165),
-    "oncall": (65520, 3135, 50600),
-    "metricalerts": (65527, 545, 328905),
-    "synthetic": (61181, 1100, 46995),
-    "statuspage": (61180, 600, 600),
-    "sla": (61179, 5130, 4965),
-    "vuln": (61178, 4500, 2270),
+    "playbooks": (65533, 645),
+    "certs": (65524, 905),
+    "grc": (65523, 845),
+    "attackpaths": (65522, 150),
+    "hunt": (65521, 5165),
+    "oncall": (65520, 3160),
+    "metricalerts": (65527, 545),
+    "synthetic": (61181, 1100),
+    "statuspage": (61180, 600),
+    "sla": (61179, 5130),
+    "vuln": (61178, 4500),
 }
 OTHER_UID = 65532
 
@@ -557,12 +559,18 @@ def heartbeat_tmpfs(uid):
     return "    tmpfs:\n      - /run/ostyr-heartbeat:uid=%d,gid=%d,mode=0700,size=64k\n" % (uid, uid)
 
 
-def heartbeat_mutants(name, uid, age, start):
+def start_period_mutant(marker, seconds, change):
+    line = "      start_period: %ds"
+    return lambda text: replace_in_whole_service(text, marker, line % seconds, line % (seconds + change))
+
+
+def heartbeat_mutants(name, uid, age):
     marker = "\n  %s:\n" % name
     return {
         name + "_max_age_too_small": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, age - 1)),
         name + "_max_age_over_ceiling": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, 86401)),
-        name + "_start_period_too_small": lambda text: replace_in_whole_service(text, marker, "      start_period: %ds" % start, "      start_period: %ds" % (start - 1)),
+        name + "_start_period_too_small": start_period_mutant(marker, MIGRATING_START_SECONDS, -1),
+        name + "_start_period_too_long": start_period_mutant(marker, MIGRATING_START_SECONDS, 1),
         name + "_heartbeat_tmpfs_dropped": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), ""),
         name + "_heartbeat_tmpfs_other_uid": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), heartbeat_tmpfs(OTHER_UID)),
         name
@@ -576,8 +584,8 @@ def heartbeat_mutants(name, uid, age, start):
     }
 
 
-for heartbeat_name, (heartbeat_uid, heartbeat_age, heartbeat_start) in HEARTBEAT_SERVICES.items():
-    MUTANTS.update(heartbeat_mutants(heartbeat_name, heartbeat_uid, heartbeat_age, heartbeat_start))
+for heartbeat_name, (heartbeat_uid, heartbeat_age) in HEARTBEAT_SERVICES.items():
+    MUTANTS.update(heartbeat_mutants(heartbeat_name, heartbeat_uid, heartbeat_age))
 BUS_SERVICES = {
     "siem": (65529, 179, 125),
     "metrics": (65528, 179, 125),
@@ -644,6 +652,7 @@ MUTANTS.update(
 )
 
 HTTPS_SERVICES = {"platform": "8443", "web": "9443", "passkeyenrol": "8443"}
+HTTPS_START_SECONDS = {"platform": MIGRATING_START_SECONDS, "web": PROBE_START_SECONDS, "passkeyenrol": MIGRATING_START_SECONDS}
 HTTPS_MOUNT_LINES = {
     "platform": "      - state:/var/lib/ostyr\n",
     "web": "      - webstate:/var/lib/ostyr\n",
@@ -669,7 +678,8 @@ def https_mutants(name, port):
         name + "_https_deadline_over_timeout": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, deadline="9000")),
         name + "_https_port_changed": lambda text: replace_in_whole_service(text, marker, good, https_test_line(other_port)),
         name + "_https_ca_is_key": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, ca="/run/secrets/api_tls_key")),
-        name + "_https_start_period_too_small": lambda text: replace_in_whole_service(text, marker, "      start_period: 120s", "      start_period: 119s"),
+        name + "_https_start_period_too_small": start_period_mutant(marker, HTTPS_START_SECONDS[name], -1),
+        name + "_https_start_period_too_long": start_period_mutant(marker, HTTPS_START_SECONDS[name], 1),
         name + "_https_argument_interpolated": lambda text: replace_in_whole_service(text, marker, good, https_test_line(port, deadline="${DEADLINE}")),
         name + "_https_adds_secret": lambda text: replace_in_whole_service(text, marker, "api_tls_cert", "api_tls_cert, nats_server_cert"),
         name
@@ -713,7 +723,9 @@ MUTANTS.update(
         ),
         "waf_probe_port_changed": lambda text: replace_in_whole_service(text, "\n  waf:\n", "127.0.0.1:8443", "127.0.0.1:9443"),
         "waf_probe_deadline_over_timeout": lambda text: replace_in_whole_service(text, "\n  waf:\n", '"3000"]', '"9000"]'),
-        "waf_start_period_too_small": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      start_period: 120s", "      start_period: 119s"),
+        "waf_start_period_too_small": start_period_mutant("\n  waf:\n", PROBE_START_SECONDS, -1),
+        "waf_start_period_too_long": start_period_mutant("\n  waf:\n", PROBE_START_SECONDS, 1),
+        "siem_start_period_over_the_one": start_period_mutant("\n  siem:\n", BUS_SERVICES["siem"][2], MIGRATING_START_SECONDS),
         "waf_depended_on_healthy": lambda text: replace_in_whole_service(
             text, "\n  detection:\n", "    depends_on:\n", "    depends_on:\n      waf:\n        condition: service_healthy\n"
         ),
