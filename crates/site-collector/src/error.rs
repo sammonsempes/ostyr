@@ -244,3 +244,48 @@ pub enum KeaServeError {
     #[error("the round cap was reached")]
     RoundCap,
 }
+
+
+#[derive(Debug, Error)]
+pub enum CanaryServeError {
+    #[error("usage: ostyr-site-canary <settings-file>")]
+    Usage,
+    #[error("the settings file cannot be loaded")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("the settings are refused: {0}")]
+    Invalid(&'static str),
+    #[error("a start-only setting moved: {0}")]
+    StartOnly(&'static str),
+    #[error("the outbox directory is refused")]
+    AgentSpool(#[from] agent_channel::error::AppError),
+    #[error("the audit file cannot be opened or written")]
+    Audit(#[from] core_audit::error::AuditError),
+    #[error("the follower state or limits are refused")]
+    Follower(#[from] ndr::error::NdrError),
+    #[error("the signals cannot be registered")]
+    Signals(#[from] io::Error),
+    #[error("the round cap was reached")]
+    RoundCap,
+}
+
+
+/// A refused canary line: fixed words only, never a byte of the line or a serde message, which repeats the peer's text.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CanaryLineError {
+    #[error("the canary line exceeds the line limit")]
+    Oversize,
+    #[error("the canary line nests too deep or holds too many elements")]
+    Shape,
+    #[error("the canary line is not an OpenCanary log line ({0:?})")]
+    NotJson(serde_json::error::Category),
+    #[error("the canary line holds a source that is not an address")]
+    BadAddress,
+    #[error("the canary line holds a port outside 1 to 65535")]
+    BadPort,
+    #[error("the canary line holds a logtype outside 1 to 999999")]
+    BadLogtype,
+    #[error("the canary event cannot be encoded")]
+    Encode,
+    #[error("the canary event is refused by the collector line contract")]
+    Contract(#[from] core_export::collector_line::CollectorLineError),
+}

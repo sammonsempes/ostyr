@@ -128,6 +128,13 @@ pub type AppendFn = fn(&[String], &Path) -> io::Result<bool>;
 pub type CursorWriteFn = fn(&DirHandle, &str, &str, &str) -> io::Result<()>;
 
 
+/// Stores the follower cursor in the state directory: temporary name, then name.
+pub type CanaryCursorFn = fn(&DirHandle, &str, &str, &ndr::model::Cursor) -> Result<(), ndr::error::NdrError>;
+
+
+pub type WallFn<'a> = dyn Fn() -> time::OffsetDateTime + 'a;
+
+
 pub type ClockFn = fn() -> i64;
 
 

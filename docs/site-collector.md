@@ -38,3 +38,16 @@ Every syslog, NetFlow and SNMP trap event carries `host.ip`: a one-element array
 Upgrade order: upgrade the agent first, then the collectors. A collector upgraded before its agent writes `host.ip`, which an old agent refuses (`field_not_allowed`): every line is counted and lost.
 
 Rollback: before rolling a collector back, let its spool drain (the forward cursor equals the next sequence). A syslog record written by the new version starts with a framed header, which the old version cannot parse; it is counted `skipped_unparsable` and lost. This holds for the receipt-time frame (version 2) as well: a rollback loses the spooled backlog, so let the spool drain first. Deploy agents before collectors: a syslog event now carries `event.ingested`, the time the collector received the datagram (its own clock, never the sender's header time), which an agent older than the contract refuses. Flow and trap events carry no `ingested`.
+
+## Network canary reader (`ostyr-site-canary`)
+
+`ostyr-site-canary <settings.yaml>` follows the JSON log of the OpenCanary container and writes one event per visitor to its outbox, which the agent of the host sends on. It opens no socket.
+
+Settings, all required: `tenant`, `address` (the IPv4 address the canary answers on, the `destination.ip` of its events), `log_file` (absolute, ends in `/opencanary.log`), `agent_spool_file`, `audit_file`, `state_dir` (owned by the account of the service, closed to everyone else) and `interval_seconds` (1 to 3600). Only `interval_seconds` changes on `SIGHUP`; a reload that moves anything else is refused and audited.
+
+Upgrade the agent before starting the reader. An agent that does not know the canary leaves its lines in the outbox: nothing is lost, but nothing is sent and neither program reports it. If no canary event arrives, check the agent version first, then the size of the outbox file.
+
+- A visitor gives at most two events a minute: one without credentials, one with. `canary_repeats` is the number of lines folded into an event. All SNMP requests count as one visitor, because their source address can be forged.
+- At most 15 visitor events a minute are sent, whatever the number of sources.
+- A summary event (`collector.canary_summary`) follows each minute in which something was held back: `canary_suppressed` (repeats), `canary_capped` (over the 15), `canary_skipped` (lines that are not a valid OpenCanary line), `canary_oversize` (lines over 262 144 bytes or not UTF-8), `canary_missed` (rotated, replaced or refused log files, in files and bytes).
+- User names and passwords typed into the canary are shown as typed. Someone who types a real password there by mistake discloses it to everyone who can read events.

@@ -3,6 +3,12 @@ mod admission;
 mod agent_dir;
 #[path = "../support/ber.rs"]
 mod ber;
+#[cfg(unix)]
+mod canary;
+mod canary_dedupe;
+#[cfg(unix)]
+mod canary_follow;
+mod canary_line;
 mod collector_contract;
 #[cfg(unix)]
 mod epoch;
@@ -28,6 +34,8 @@ mod loopback;
 mod parse;
 mod process;
 mod redfish_events;
+#[cfg(unix)]
+mod serve_canary;
 #[cfg(unix)]
 mod serve_kea;
 #[cfg(unix)]

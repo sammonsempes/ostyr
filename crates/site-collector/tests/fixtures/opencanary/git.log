@@ -1,0 +1,1 @@
+{"dst_host": "172.17.0.2", "dst_port": 9418, "local_time": "2026-12-23 03:42:15.549596", "local_time_adjusted": "2026-12-23 03:42:15.549620", "logdata": {"HOST": "10.99.0.1", "REPO": "repo.git"}, "logtype": 16001, "node_id": "ostyr-canary", "src_host": "10.99.0.2", "src_port": 42426, "utc_time": "2026-12-23 03:42:15.549616"}
