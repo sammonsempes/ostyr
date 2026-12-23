@@ -185,6 +185,13 @@ pub struct CollectorEventFields {
         deserialize_with = "read_optional_time"
     )]
     pub end: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "read_optional_time"
+    )]
+    pub ingested: Option<OffsetDateTime>,
 }
 
 
@@ -482,6 +489,7 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
             event: CollectorEventFields {
                 module: Some(SYSLOG_MODULE.to_owned()),
                 severity: fields.severity,
+                ingested: fields.ingested,
                 ..base.event.clone()
             },
             message: event.message.clone(),

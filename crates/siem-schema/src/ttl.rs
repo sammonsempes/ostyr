@@ -1,12 +1,20 @@
 use crate::error::SchemaError;
 use crate::identifier::{quote_identifier, validate_identifier};
-use crate::schema::{TENANT_TIER_COLUMN, TIMESTAMP_COLUMN};
+use crate::schema::{INGESTED_COLUMN, TENANT_TIER_COLUMN, TIMESTAMP_COLUMN};
 
 
 pub const MAX_RETENTION_DAYS: u32 = 3650;
 
 
 pub const MAX_TIERS: usize = 16;
+
+
+/// Lowest time the TTL base uses: a receipt time at the epoch itself means "not stamped".
+pub const INGESTED_FLOOR: &str = "1970-01-01 00:00:00.001";
+
+
+/// Highest time the TTL base uses: the DateTime maximum (2106-02-07) minus `MAX_RETENTION_DAYS`, rounded down to a day.
+pub const INGESTED_CEILING: &str = "2096-02-09 00:00:00";
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,10 +116,21 @@ fn render_move(settings: &TtlSettings, timestamp: &str, default_days: u32) -> Re
 }
 
 
-/// Renders the TTL expression: parts move to the cold volume when configured, rows are deleted after the retention of their tenant tier.
-pub fn render_ttl(settings: &TtlSettings) -> Result<String, SchemaError> {
-    let default_days = check_days(settings.default_days)?;
+/// Renders the TTL base: the receipt time, or `@timestamp` when `event.ingested` is the epoch, clamped to `INGESTED_FLOOR..=INGESTED_CEILING`.
+pub fn render_base() -> Result<String, SchemaError> {
     let timestamp = quote_identifier(TIMESTAMP_COLUMN)?;
+    let ingested = quote_identifier(INGESTED_COLUMN)?;
+    let chosen = format!("if({ingested} = toDateTime64(0, 3, 'UTC'), {timestamp}, {ingested})");
+    Ok(format!(
+        "least(greatest({chosen}, toDateTime64('{INGESTED_FLOOR}', 3, 'UTC')), toDateTime64('{INGESTED_CEILING}', 3, 'UTC'))"
+    ))
+}
+
+
+/// Renders the delete time of a row: the TTL base plus the retention of its tenant tier.
+pub fn render_delete(settings: &TtlSettings) -> Result<String, SchemaError> {
+    let default_days = check_days(settings.default_days)?;
+    let timestamp = render_base()?;
     if settings.tiers.len() > MAX_TIERS {
         Err(SchemaError::TooManyTiers(settings.tiers.len(), MAX_TIERS))
     } else {
@@ -120,10 +139,16 @@ pub fn render_ttl(settings: &TtlSettings) -> Result<String, SchemaError> {
             .iter()
             .map(|tier| tier_branch(tier, retention_days))
             .collect::<Result<Vec<_>, _>>()?;
-        let delete = interval_expression(&timestamp, default_days, &branches);
-        match render_move(settings, &timestamp, default_days)? {
-            Some(moved) => Ok(format!("{moved}, {delete} DELETE")),
-            None => Ok(delete),
-        }
+        Ok(interval_expression(&timestamp, default_days, &branches))
+    }
+}
+
+
+/// Renders the TTL expression: parts move to the cold volume when configured, rows are deleted after the retention of their tenant tier.
+pub fn render_ttl(settings: &TtlSettings) -> Result<String, SchemaError> {
+    let delete = render_delete(settings)?;
+    match render_move(settings, &render_base()?, settings.default_days)? {
+        Some(moved) => Ok(format!("{moved}, {delete} DELETE")),
+        None => Ok(delete),
     }
 }

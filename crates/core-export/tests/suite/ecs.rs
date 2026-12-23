@@ -1,8 +1,9 @@
 use crate::types::TestResult;
 use core_export::ecs::{
-    blank_event, to_json, ContainerFields, DnsFields, DnsQuestion, EndpointFields, EventFields, FileFields, HashFields, HostFields, HttpBodyFields,
-    HttpFields, HttpRequestFields, HttpResponseFields, JaHash, NetworkFields, OsFields, ParentFields, PeFields, ProcessFields, RegistryFields,
-    RuleFields, ServiceFields, TlsClientFields, TlsFields, TlsServerFields, UrlFields, UserAgentFields, UserFields, ECS_VERSION,
+    blank_event, to_json, ClamavFields, ContainerFields, DnsFields, DnsQuestion, EndpointFields, EventFields, FileFields, HashFields, HostFields,
+    HttpBodyFields, HttpFields, HttpRequestFields, HttpResponseFields, JaHash, MalwareFields, NetworkFields, OsFields, OstyrFields, ParentFields,
+    PeFields, ProcessFields, RegistryFields, RuleFields, ScanFields, ServiceFields, TlsClientFields, TlsFields, TlsServerFields, UrlFields,
+    UserAgentFields, UserFields, ECS_VERSION,
 };
 use core_export::error::ExportError;
 use time::OffsetDateTime;
@@ -321,5 +322,103 @@ fn absent_container_and_service_are_omitted() -> TestResult {
     });
     let json = to_json(&event)?;
     assert!(json.contains(r#""container":{"id":"c1"}"#) && !json.contains("runtime") && !json.contains(r#""name""#));
+    Ok(())
+}
+
+
+#[test]
+fn malware_scan_and_clamav_groups_are_serialised_only_when_set() -> TestResult {
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    let without = to_json(&event)?;
+    event.ostyr = Some(OstyrFields {
+        malware: Some(MalwareFields {
+            name: text("Eicar-Signature"),
+            severity: text("severe"),
+            action: text("quarantine"),
+            error_code: text("0x80508023"),
+            raw_path: text("file:_/tmp/a"),
+        }),
+        scan: Some(ScanFields {
+            engine: text("clamav"),
+            source: text("on_demand"),
+        }),
+        clamav: Some(ClamavFields {
+            findings: vec!["signatures_stale".to_string()],
+            engine_version: text("ClamAV 1.0"),
+            database_version: text("27000"),
+            signature_age_seconds: Some(SEQUENCE),
+            freshclam_state: text("active"),
+        }),
+    });
+    let with: serde_json::Value = serde_json::from_str(&to_json(&event)?)?;
+    assert!(!without.contains("ostyr"));
+    assert_eq!(with.pointer("/ostyr/malware/name"), Some(&serde_json::Value::from("Eicar-Signature")));
+    assert_eq!(with.pointer("/ostyr/malware/severity"), Some(&serde_json::Value::from("severe")));
+    assert_eq!(with.pointer("/ostyr/malware/action"), Some(&serde_json::Value::from("quarantine")));
+    assert_eq!(with.pointer("/ostyr/malware/error_code"), Some(&serde_json::Value::from("0x80508023")));
+    assert_eq!(with.pointer("/ostyr/malware/raw_path"), Some(&serde_json::Value::from("file:_/tmp/a")));
+    assert_eq!(with.pointer("/ostyr/scan/engine"), Some(&serde_json::Value::from("clamav")));
+    assert_eq!(with.pointer("/ostyr/scan/source"), Some(&serde_json::Value::from("on_demand")));
+    assert_eq!(
+        with.pointer("/ostyr/clamav/findings/0"),
+        Some(&serde_json::Value::from("signatures_stale"))
+    );
+    assert_eq!(with.pointer("/ostyr/clamav/engine_version"), Some(&serde_json::Value::from("ClamAV 1.0")));
+    assert_eq!(with.pointer("/ostyr/clamav/database_version"), Some(&serde_json::Value::from("27000")));
+    assert_eq!(
+        with.pointer("/ostyr/clamav/signature_age_seconds"),
+        Some(&serde_json::Value::from(SEQUENCE))
+    );
+    assert_eq!(with.pointer("/ostyr/clamav/freshclam_state"), Some(&serde_json::Value::from("active")));
+    Ok(())
+}
+
+
+#[test]
+fn ingested_is_serialised_when_set_and_omitted_when_none() -> TestResult {
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    assert!(!to_json(&event)?.contains("ingested"));
+    event.event = EventFields {
+        ingested: Some(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?),
+        ..EventFields::default()
+    };
+    assert_eq!(
+        to_json(&event)?,
+        r#"{"@timestamp":"2023-11-14T22:13:20Z","ecs":{"version":"8.11"},"event":{"ingested":"2023-11-14T22:13:20Z"}}"#
+    );
+    Ok(())
+}
+
+
+#[test]
+fn empty_ostyr_groups_leave_out_every_absent_field() -> TestResult {
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    event.ostyr = Some(OstyrFields {
+        malware: Some(MalwareFields::default()),
+        scan: Some(ScanFields::default()),
+        clamav: Some(ClamavFields::default()),
+    });
+    assert!(to_json(&event)?.contains(r#""ostyr":{"malware":{},"scan":{},"clamav":{}}"#));
+    event.ostyr = Some(OstyrFields::default());
+    assert!(to_json(&event)?.contains(r#""ostyr":{}"#));
+    Ok(())
+}
+
+
+#[test]
+fn a_hostile_malware_name_stays_one_escaped_json_string() -> TestResult {
+    let hostile = "a\u{1b}[31m\u{202e}\"},\"x\":1";
+    let mut event = blank_event(OffsetDateTime::from_unix_timestamp(FIXED_UNIX)?);
+    event.ostyr = Some(OstyrFields {
+        malware: Some(MalwareFields {
+            name: text(hostile),
+            ..MalwareFields::default()
+        }),
+        ..OstyrFields::default()
+    });
+    let json = to_json(&event)?;
+    let back: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(back.pointer("/ostyr/malware/name"), Some(&serde_json::Value::from(hostile)));
+    assert!(back.pointer("/x").is_none() && !json.contains('\u{1b}'));
     Ok(())
 }

@@ -1,7 +1,9 @@
 use crate::engine;
 use crate::types;
 use agent_windows::defender::{DEFAULT_DEFENDER_INTERVAL_SECONDS, MIN_DEFENDER_INTERVAL_SECONDS};
-use agent_windows::model::{MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, POLL_INTERVAL_SECONDS, QUERY_DEADLINE_SECONDS, SECURITY, SYSMON};
+use agent_windows::model::{
+    DEFENDER_CHANNEL, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, POLL_INTERVAL_SECONDS, QUERY_DEADLINE_SECONDS, SECURITY, SYSMON,
+};
 use agent_windows::settings::{
     alphabet_text, channels_of, load_settings, parse_settings, settings_path, settings_state, validate_channels, validate_settings, OpenError,
     Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES, MAX_DEADLINE_SECONDS, MAX_DEFENDER_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS,
@@ -215,7 +217,7 @@ fn defaults_are_the_values_the_agent_used_before_the_file() -> TestResult {
     assert_eq!(parsed.max_output_bytes, MAX_OUTPUT_BYTES);
     assert_eq!(parsed.deadline_seconds, QUERY_DEADLINE_SECONDS);
     assert_eq!(parsed.max_spool_bytes, DEFAULT_MAX_SPOOL_BYTES);
-    assert_eq!(channels_of(&parsed), vec![SYSMON, SECURITY]);
+    assert_eq!(channels_of(&parsed), vec![SYSMON, SECURITY, DEFENDER_CHANNEL]);
     assert!(validate_settings(&parsed).is_ok());
     assert_eq!(settings_path(Path::new("state")), Path::new("state").join(SETTINGS_FILE));
     Ok(())
@@ -257,8 +259,18 @@ fn channels_are_checked_by_index() -> TestResult {
     assert!(validate_channels(&names(&["security", "sysmon"])).is_ok());
     assert!(matches!(validate_channels(&[]), Err(SettingsError::NoChannel)));
     assert!(matches!(
-        validate_channels(&names(&["sysmon", "security", "sysmon"])),
+        validate_channels(&names(&["sysmon", "security", "defender", "sysmon"])),
         Err(SettingsError::TooManyChannels)
+    ));
+    assert!(validate_channels(&names(&["defender"])).is_ok());
+    assert!(validate_channels(&names(&["sysmon", "security", "defender"])).is_ok());
+    assert!(matches!(
+        validate_channels(&names(&["defender", "defender"])),
+        Err(SettingsError::DuplicateChannel { index: 1 })
+    ));
+    assert!(matches!(
+        validate_channels(&names(&["defender", "defender", "defender"])),
+        Err(SettingsError::DuplicateChannel { index: 1 })
     ));
     assert!(matches!(
         validate_channels(&names(&["sysmon", MARKER])),
@@ -282,6 +294,13 @@ fn channels_are_checked_by_index() -> TestResult {
             ..base()
         }),
         vec![SECURITY]
+    );
+    assert_eq!(
+        channels_of(&Settings {
+            channels: names(&["defender"]),
+            ..base()
+        }),
+        vec![DEFENDER_CHANNEL]
     );
     Ok(())
 }
@@ -456,7 +475,7 @@ fn an_empty_document_is_refused_by_the_alphabet_check() -> TestResult {
 fn the_state_lists_every_setting() -> TestResult {
     let state = settings_state(&base());
     assert_eq!(state.len(), SETTING_COUNT);
-    assert_eq!(state.get("channels").map(String::as_str), Some("sysmon,security"));
+    assert_eq!(state.get("channels").map(String::as_str), Some("sysmon,security,defender"));
     assert_eq!(state.get("batch").map(String::as_str), Some("500"));
     Ok(())
 }

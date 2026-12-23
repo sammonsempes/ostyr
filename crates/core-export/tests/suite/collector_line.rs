@@ -629,3 +629,70 @@ fn host_ip_stays_refused_on_kea_and_redfish_and_other_host_fields_stay_refused()
     );
     Ok(())
 }
+
+
+const INGESTED: &str = "2026-12-21T10:00:00Z";
+
+
+#[test]
+fn ingested_round_trips_on_syslog_and_is_kept() -> TestResult {
+    let line = with_field(&["event"], "ingested", json!(INGESTED))?;
+    let accepted = check(CollectorKind::Syslog, &line)?;
+    assert!(accepted.event.ingested.is_some());
+    assert_eq!(serde_json::to_value(&accepted)?, line);
+    Ok(())
+}
+
+
+#[test]
+fn ingested_is_refused_on_every_other_kind() -> TestResult {
+    let redfish = json!({
+        "@timestamp": "2026-11-11T20:31:54.274Z",
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "event", "dataset": "collector.redfish_health", "module": "collector"},
+        "labels": {"collector_epoch": "ab", "collector_sequence": "7"}
+    });
+    let cases = [
+        (CollectorKind::Netflow, netflow_event()),
+        (CollectorKind::SnmpTrap, trap_event()),
+        (CollectorKind::KeaLease, kea_event()),
+        (CollectorKind::RedfishHealth, redfish),
+    ];
+    cases.iter().try_for_each(|(kind, event)| -> TestResult {
+        assert!(check(*kind, event).is_ok());
+        let line = with_field_in(event.clone(), &["event"], "ingested", json!(INGESTED))?;
+        assert_eq!(check(*kind, &line).err(), Some(CollectorLineError::FieldNotAllowed));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_bad_ingested_is_refused_with_fixed_text() -> TestResult {
+    let bad = [
+        json!(NOT_TEXT),
+        json!("yesterday"),
+        json!("10000-01-01T00:00:00Z"),
+        json!("9999-12-31T23:00:00-02:00"),
+        json!("2026-12-21T10:00:00+99:00"),
+        json!("9999-12-31T23:59:59-23:59"),
+    ];
+    bad.iter().try_for_each(|value| -> TestResult {
+        let line = with_field(&["event"], "ingested", value.clone())?;
+        let error = refused(CollectorKind::Syslog, line.to_string().as_bytes())?;
+        assert!(matches!(error, CollectorLineError::Shape { .. }), "{error}");
+        Ok(())
+    })?;
+    let marked = with_field(&["event"], "ingested", json!(MARKER))?;
+    let error = refused(CollectorKind::Syslog, marked.to_string().as_bytes())?;
+    assert!(!format!("{error} {error:?}").contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn a_duplicate_ingested_key_is_refused() -> TestResult {
+    let line = format!(r#"{{{BASE},"event":{{"dataset":"syslog.auth","ingested":"{INGESTED}","ingested":"{INGESTED}"}}}}"#);
+    assert!(refused(CollectorKind::Syslog, line.as_bytes()).is_ok());
+    Ok(())
+}

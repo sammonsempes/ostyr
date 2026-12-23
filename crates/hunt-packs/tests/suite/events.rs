@@ -3,9 +3,10 @@ use crate::sample::params::{param, sent_params};
 use crate::stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
 use crate::untouched::untouched;
 use hunt_packs::events::{
-    canonical, failure_of, fetch_events, first_cursor, in_order, load_events_settings, next_page, parse_body, parse_cursor, parse_query, read_body,
-    read_events, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest, EventsSettingsError, LimitKind,
-    CODE_ROWS, EVENTS_DATABASE, FETCH_ROWS, LIMITS, MAX_BODY_BYTES, MAX_LINE_BYTES, MAX_TIE_SKIP, MIN_TIMEOUT_MS, PAGE_ROWS,
+    canonical, failure_of, fetch_events, first_cursor, in_order, ip_of, load_events_settings, next_page, parse_body, parse_cursor, parse_query,
+    read_body, read_events, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest, EventsSettingsError,
+    Filter, LimitKind, CODE_ROWS, EVENTS_DATABASE, FETCH_ROWS, IP_SKEW_MS, LIMITS, MAX_BODY_BYTES, MAX_LINE_BYTES, MAX_TIE_SKIP, MIN_TIMEOUT_MS,
+    PAGE_ROWS,
 };
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
@@ -139,7 +140,7 @@ const WINDOW_SPAN: i64 = 100;
 const TOO_MANY_LINES: i64 = 52;
 
 
-const ALIASES: usize = 23;
+const ALIASES: usize = 24;
 
 
 const SEED_START: u64 = 7;
@@ -248,7 +249,8 @@ fn row(time_ms: i64, host: &str) -> Value {
         "out_destination_ip_omitted": "0",
         "out_destination_port": "443",
         "out_process": "curl",
-        "out_process_omitted": "0"
+        "out_process_omitted": "0",
+        "out_ingested": "0"
     })
 }
 
@@ -277,7 +279,7 @@ fn cursor() -> Cursor {
 fn request(host: Option<&str>, skip: u32) -> EventsRequest {
     EventsRequest {
         cursor: Cursor { skip, ..cursor() },
-        host: host.map(str::to_owned),
+        filter: host.map_or(Filter::None, |name| Filter::Host(name.to_owned())),
     }
 }
 
@@ -359,13 +361,13 @@ fn cursors_are_canonical_bounded_and_round_trip() -> TestResult {
 #[test]
 fn the_query_names_window_host_and_cursor_only() -> TestResult {
     let parsed = parse_query(None)?;
-    assert_eq!((parsed.window_ms, parsed.host, parsed.cursor), (WINDOW_HOUR_MS, None, None));
+    assert_eq!((parsed.window_ms, parsed.filter, parsed.cursor), (WINDOW_HOUR_MS, Filter::None, None));
     assert_eq!(parse_query(Some(""))?, parse_query(None)?);
     for (name, milliseconds) in WINDOW_TABLE {
         assert_eq!(parse_query(Some(&format!("window={name}")))?.window_ms, milliseconds);
     }
     let full = parse_query(Some("window=6h&host=web-01.example_x&cursor=1.2.3"))?;
-    assert_eq!(full.host.as_deref(), Some("web-01.example_x"));
+    assert_eq!(full.filter, Filter::Host("web-01.example_x".to_owned()));
     assert_eq!(full.cursor.map(|found| found.skip), Some(THREE as u32));
     assert!(parse_query(Some(&format!("host={}", "a".repeat(HOST_MAX)))).is_ok());
     let too_long = format!("host={}", "a".repeat(HOST_MAX + 1));
@@ -562,8 +564,8 @@ fn the_carried_skip_counts_only_at_the_cursors_own_millisecond() -> TestResult {
 
 #[test]
 fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestResult {
-    let plain = statement(false, 0);
-    let hosted = statement(true, OFFSET_SEVEN);
+    let plain = statement(&Filter::None, 0);
+    let hosted = statement(&Filter::Host(String::new()), OFFSET_SEVEN);
     let pins = pin_clause(&hunt_packs::events::limits(), FETCH_ROWS);
     for text in [&plain, &hosted] {
         assert!(text.contains("WHERE tenant = {tenant:String}"));
@@ -624,7 +626,7 @@ fn a_read_sends_the_tenant_window_host_skip_and_pins() -> TestResult {
     assert_eq!(param(&seen, "database")?, EVENTS_DATABASE);
     assert!(pairs.iter().all(|(name, _)| name != "tenant"));
     let (_, text) = seen.split_once("\r\n\r\n").ok_or("no body")?;
-    assert_eq!(text, statement(true, OFFSET_SEVEN));
+    assert_eq!(text, statement(&Filter::Host("web-01".to_owned()), OFFSET_SEVEN));
     assert_eq!(rows.len(), TWO);
     let first = rows.first().ok_or("no row")?;
     assert_eq!(
@@ -721,6 +723,10 @@ fn bad_fields() -> Vec<(&'static str, Value)> {
         ("out_time", json!("+5")),
         ("out_time", json!("-5")),
         ("out_time", json!("12345678901234")),
+        ("out_ingested", json!("-2208988800000")),
+        ("out_ingested", json!("10000000000000")),
+        ("out_ingested", json!("01")),
+        ("out_ingested", json!(0)),
         ("out_time", json!(1)),
         ("out_host_omitted", json!("007")),
         ("out_host_omitted", json!("")),
@@ -780,13 +786,13 @@ fn every_field_is_checked_for_shape_count_and_canonical_numbers() -> TestResult 
 #[test]
 fn rows_outside_the_window_or_out_of_order_are_malformed() -> TestResult {
     let outside = parse_body(&body_of(&[row(BEFORE + 1, "h")]))?;
-    assert!(!in_order(&outside, &cursor()));
+    assert!(!in_order(&outside, &cursor(), &Filter::None));
     let early = parse_body(&body_of(&[row(FROM - 1, "h")]))?;
-    assert!(!in_order(&early, &cursor()));
+    assert!(!in_order(&early, &cursor(), &Filter::None));
     let unordered = parse_body(&body_of(&[row(FROM + 1, "h"), row(FROM + TWO as i64, "h")]))?;
-    assert!(!in_order(&unordered, &cursor()));
+    assert!(!in_order(&unordered, &cursor(), &Filter::None));
     let ordered = parse_body(&body_of(&[row(FROM + TWO as i64, "h"), row(FROM + TWO as i64, "h"), row(FROM + 1, "h")]))?;
-    assert!(in_order(&ordered, &cursor()));
+    assert!(in_order(&ordered, &cursor(), &Filter::None));
     let backwards = body_of(&[row(FROM + 1, "h"), row(FROM + TWO as i64, "h")]);
     assert_eq!(read_served(OK, "", backwards)?, Err(EventsError::Malformed));
     assert_eq!(read_served(OK, "", body_of(&[row(BEFORE + 1, "h")]))?, Err(EventsError::Malformed));
@@ -1011,5 +1017,247 @@ fn the_events_settings_name_the_refused_field() -> TestResult {
     assert!(EventsSettingsError::Database.to_string().contains("database"));
     assert!(EventsSettingsError::Timeout.to_string().contains("timeout_ms"));
     assert!(validate_events_settings(&good).is_ok());
+    Ok(())
+}
+
+
+const IP_V4: &str = "192.0.2.1";
+
+
+const IP_V6: &str = "2001:db8::1";
+
+
+const IP_LONG_V6: &str = "fd12:3456:789a:1:200:5eff:fe00:5301";
+
+
+const IP_LONG_ENCODED: &str = "fd12%3A3456%3A789a%3A1%3A200%3A5eff%3Afe00%3A5301";
+
+
+const TWO_HOURS_MS: i64 = 7_200_000;
+
+
+const IP_FORTY_FIVE: usize = 45;
+
+
+const IP_RAW_OVER: usize = 65;
+
+
+fn ip_request() -> EventsRequest {
+    EventsRequest {
+        cursor: cursor(),
+        filter: Filter::Ip(IP_V4.to_owned()),
+    }
+}
+
+
+fn ip_row(time_ms: i64, ingested_ms: i64) -> Value {
+    let mut base = row(time_ms, "h1");
+    if let Some(object) = base.as_object_mut() {
+        object.insert("out_ingested".to_owned(), json!(ingested_ms.to_string()));
+    }
+    base
+}
+
+
+#[test]
+fn an_ip_is_one_canonical_text_decoded_once() -> TestResult {
+    for text in [IP_V4, IP_V6, "::1", IP_LONG_V6] {
+        assert_eq!(ip_of(text)?, text);
+    }
+    assert_eq!(ip_of("2001%3Adb8%3A%3A1")?, IP_V6);
+    assert_eq!(ip_of("2001%3adb8%3a%3a1")?, IP_V6);
+    assert_eq!(ip_of(IP_LONG_ENCODED)?, IP_LONG_V6);
+    let long_dotted = format!("{}1", "0".repeat(IP_RAW_OVER));
+    let nul = "1.2.3.4\u{0}";
+    let refused = [
+        "::ffff:192.0.2.1",
+        "%3A%3Affff%3A192.0.2.1",
+        "192.0.2.01",
+        "2001:DB8::1",
+        "fe80::1%eth0",
+        "1.2.3.4\"><b>",
+        "1.2.3.4%22%3E%3Cb%3E",
+        "%253A%253A1",
+        "%2F",
+        "2001%2Fdb8%3A%3A1",
+        "2001%3Bdb8%3A%3A1",
+        "1.2.3.4+",
+        "1.2.3.4 ",
+        "",
+        "%3A",
+        "%",
+        "1.2.3.4%3",
+        nul,
+        long_dotted.as_str(),
+    ];
+    for text in refused {
+        assert_eq!(ip_of(text), Err(EventsError::BadRequest), "{text:?}");
+    }
+    let forty_six = "1".repeat(IP_FORTY_FIVE + 1);
+    assert_eq!(ip_of(&forty_six), Err(EventsError::BadRequest));
+    let raw_over = format!("{}1", ":".repeat(IP_RAW_OVER - 1));
+    assert_eq!(ip_of(&raw_over), Err(EventsError::BadRequest));
+    Ok(())
+}
+
+
+#[test]
+fn the_ip_key_stands_alone_or_with_a_window_and_counts_as_a_pair() -> TestResult {
+    assert_eq!(parse_query(Some("ip=192.0.2.1"))?.filter, Filter::Ip(IP_V4.to_owned()));
+    let windowed = parse_query(Some("window=24h&ip=2001%3Adb8%3A%3A1"))?;
+    assert_eq!(
+        (windowed.window_ms, windowed.filter),
+        (WINDOW_TABLE[THREE].1, Filter::Ip(IP_V6.to_owned()))
+    );
+    for query in [
+        "ip=192.0.2.1&host=x",
+        "host=x&ip=192.0.2.1",
+        "ip=192.0.2.1&cursor=1.2.3",
+        "ip=192.0.2.1&ip=192.0.2.2",
+        "ip=",
+        "ip=a",
+        "window=1h&ip=192.0.2.1&host=x&cursor=1.2.3",
+        "tenant=b&ip=192.0.2.1",
+        "ip=192.0.2.1&window=1h&host=x&tenant=b",
+    ] {
+        assert_eq!(parse_query(Some(query)), Err(EventsError::BadRequest), "{query}");
+    }
+    let padded = format!("ip={}", "1".repeat(PADDED));
+    assert_eq!(parse_query(Some(&padded)), Err(EventsError::BadRequest));
+    Ok(())
+}
+
+
+#[test]
+fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() -> TestResult {
+    let address = Filter::Ip(IP_V4.to_owned());
+    let by_ip = statement(&address, 0);
+    let plain = statement(&Filter::None, 0);
+    let hosted = statement(&Filter::Host("web-01".to_owned()), 0);
+    assert!(by_ip.contains("WHERE tenant = {tenant:String}\nAND `@timestamp` >= "));
+    assert!(by_ip.contains("AND `@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')\nAND has(`host.ip`, {ip:String})"));
+    assert!(by_ip.contains("AND `event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')"));
+    assert!(by_ip.contains("AND `event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
+    assert!(by_ip.contains("\nORDER BY `event.ingested` DESC, `@timestamp` DESC, out_time,"));
+    assert!(by_ip.contains("LIMIT 51 OFFSET 0 SETTINGS "));
+    assert!(!by_ip.contains(IP_V4) && !by_ip.contains("{before_ms:Int64}, 'UTC')\nAND has"));
+    assert!(!by_ip.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}"));
+    for text in [&plain, &hosted] {
+        assert!(!text.contains("upper_ms") && !text.contains("host.ip") && !text.contains("ORDER BY `event.ingested`"));
+        assert!(text.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
+        assert!(text.contains("\nORDER BY `@timestamp` DESC, out_time,"));
+    }
+    assert!(hosted.contains("AND `host.name` = {host:String}\nORDER BY"));
+    for text in [&plain, &hosted, &by_ip] {
+        assert!(text.contains(
+            "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested\nFROM events\nWHERE tenant = {tenant:String}"
+        ));
+        assert!(text.contains("out_process, out_process_omitted, out_ingested\nLIMIT"));
+    }
+    assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
+    assert_eq!(IP_SKEW_MS, WINDOW_TABLE[THREE].1);
+    Ok(())
+}
+
+
+#[test]
+fn an_ip_read_sends_the_typed_address_the_widened_bound_and_the_tenant() -> TestResult {
+    let late = BEFORE + TWO_HOURS_MS;
+    let (port, handle) = served(OK, "", body_of(&[ip_row(late, BEFORE), ip_row(FROM + 1, FROM + 1)]))?;
+    let rows = read_at(port, &ip_request(), TENANT, LONG)?;
+    let seen = finished(handle)?;
+    assert_eq!(param(&seen, "param_ip")?, IP_V4);
+    assert_eq!(param(&seen, "param_tenant")?, TENANT);
+    assert_eq!(param(&seen, "param_from_ms")?, FROM.to_string());
+    assert_eq!(param(&seen, "param_before_ms")?, BEFORE.to_string());
+    assert_eq!(param(&seen, "param_upper_ms")?, (BEFORE + IP_SKEW_MS).to_string());
+    let (_, text) = seen.split_once("\r\n\r\n").ok_or("no body")?;
+    assert_eq!(text, statement(&Filter::Ip(IP_V4.to_owned()), 0));
+    assert!(!text.contains(IP_V4));
+    assert_eq!(
+        rows.iter().map(|found| (found.time_ms, found.ingested_ms)).collect::<Vec<_>>(),
+        [(late, BEFORE), (FROM + 1, FROM + 1)]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn every_mode_sends_the_callers_tenant_once_and_only_the_ip_mode_sends_the_ip_parameters() -> TestResult {
+    for (filter, ip_mode) in [
+        (Filter::None, false),
+        (Filter::Host("web-01".to_owned()), false),
+        (Filter::Ip(IP_V4.to_owned()), true),
+    ] {
+        let (port, handle) = served(OK, "", Vec::new())?;
+        let asked = EventsRequest { cursor: cursor(), filter };
+        assert!(read_at(port, &asked, TENANT, LONG)?.is_empty());
+        let seen = finished(handle)?;
+        let pairs = sent_params(&seen)?;
+        assert_eq!(pairs.iter().filter(|(name, value)| name == "param_tenant" && value == TENANT).count(), 1);
+        assert_eq!(pairs.iter().any(|(name, _)| name == "param_ip" || name == "param_upper_ms"), ip_mode);
+        assert_eq!(
+            pairs.iter().any(|(name, _)| name == "param_host"),
+            matches!(asked.filter, Filter::Host(_))
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_device_time_ahead_is_accepted_for_an_ip_and_refused_otherwise() -> TestResult {
+    let late = BEFORE + TWO_HOURS_MS;
+    let ahead = body_of(&[ip_row(late, BEFORE)]);
+    assert_eq!(read_served(OK, "", ahead.clone())?, Err(EventsError::Malformed));
+    let (port, handle) = served(OK, "", ahead)?;
+    assert_eq!(read_at(port, &ip_request(), TENANT, LONG)?.len(), 1);
+    finished(handle)?;
+    let too_late = body_of(&[ip_row(BEFORE + IP_SKEW_MS + 1, BEFORE)]);
+    let (port_late, handle_late) = served(OK, "", too_late)?;
+    assert_eq!(read_at(port_late, &ip_request(), TENANT, LONG), Err(EventsError::Malformed));
+    finished(handle_late)?;
+    Ok(())
+}
+
+
+#[test]
+fn an_ip_reply_must_run_by_receipt_inside_the_window() -> TestResult {
+    let filter = Filter::Ip(IP_V4.to_owned());
+    let view = |time: i64, ingested: i64| -> Result<EventView, Box<dyn std::error::Error>> {
+        parse_body(&body_of(&[ip_row(time, ingested)]))?.pop().ok_or_else(|| "no row".into())
+    };
+    let newest = view(FROM + 1, BEFORE)?;
+    let older = view(FROM + TWO as i64, FROM + 1)?;
+    assert!(in_order(&[newest.clone(), older.clone()], &cursor(), &filter));
+    assert!(!in_order(&[older.clone(), newest.clone()], &cursor(), &filter));
+    assert!(!in_order(&[view(FROM + 1, BEFORE + 1)?], &cursor(), &filter));
+    assert!(!in_order(&[view(FROM + 1, FROM - 1)?], &cursor(), &filter));
+    assert!(!in_order(&[view(FROM - 1, FROM + 1)?], &cursor(), &filter));
+    let edge = Cursor {
+        before_ms: i64::MAX,
+        ..cursor()
+    };
+    assert!(!in_order(&[newest], &edge, &filter));
+    let rising = body_of(&[ip_row(FROM + 1, FROM + 1), ip_row(FROM + 1, FROM + TWO as i64)]);
+    let (port, handle) = served(OK, "", rising)?;
+    assert_eq!(read_at(port, &ip_request(), TENANT, LONG), Err(EventsError::Malformed));
+    finished(handle)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_that_cannot_widen_the_bound_reads_nothing() -> TestResult {
+    let (listener, port) = bound()?;
+    let edge = EventsRequest {
+        cursor: Cursor {
+            before_ms: i64::MAX,
+            ..cursor()
+        },
+        filter: Filter::None,
+    };
+    assert_eq!(read_at(port, &edge, TENANT, LONG), Err(EventsError::Clock));
+    assert!(untouched(&listener)?);
     Ok(())
 }

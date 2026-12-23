@@ -4,18 +4,19 @@ use crate::api::{
     valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH,
     MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE,
     MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS,
-    MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY,
-    SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, NETWORK_ASSET_PAGE, NETWORK_KIND, NETWORK_MAX_ASSET_PAGES, NETWORK_MAX_DEVICES, OBSERVABLE_IOCS,
+    OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX,
+    VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
     DesktopListView, DesktopRowView, EventRowView, EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView,
-    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
-    OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunView, PlaybookTrace, PostureFindingView,
-    PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery,
-    ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView,
-    TraceStepView, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
+    GroupListView, GroupView, HostCell, HostOs, HostRow, HostSeen, Language, LeaseView, LinksPanel, LookupView, NetworkDetail, NetworkRow,
+    NetworkSeen, NetworkView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
+    PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
+    ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
+    StateListView, StateView, StatusIncidentView, TraceStepView, TriageView, VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
@@ -198,6 +199,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/assets", text(language, "nav_assets")))
                         (go("/hosts", text(language, "nav_hosts")))
                         (go("/workstations", text(language, "nav_workstations")))
+                        (go("/network", text(language, "nav_network")))
                         (go("/risk", text(language, "nav_risk")))
                         (go("/certificates", text(language, "nav_certs")))
                         (go("/alert-groups", text(language, "nav_groups")))
@@ -698,6 +700,136 @@ pub fn hosts_page(language: Language, csrf: &str, rows: &[HostRow], more: bool) 
                     }
                     tbody {
                         @for row in rows { (host_row(language, row)) }
+                    }
+                }
+            }
+        },
+    )
+}
+
+
+pub fn network_failed_text(language: Language, word: &str) -> String {
+    format!("{} {word}", text(language, "hosts_na"))
+}
+
+
+/// The addresses read, each one that is no address as `n/a`, then how many the asset lists when some were left out.
+pub fn network_addresses_text(language: Language, detail: &NetworkDetail) -> String {
+    let shown: Vec<&str> = detail
+        .addresses
+        .iter()
+        .map(|address| address.as_deref().unwrap_or(text(language, "hosts_na")))
+        .collect();
+    let cut = if detail.listed > shown.len() {
+        text(language, "network_addresses_cut")
+            .replace("{shown}", &shown.len().to_string())
+            .replace("{count}", &detail.listed.to_string())
+    } else {
+        String::new()
+    };
+    format!("{}{cut}", shown.join(", "))
+}
+
+
+/// The time cell and the state cell of a device.
+pub fn network_seen_texts(language: Language, seen: &NetworkSeen) -> (String, String) {
+    let missing = || text(language, "hosts_na").to_owned();
+    let time = |seconds: u64| seen_time(seconds).unwrap_or_else(missing);
+    match seen {
+        NetworkSeen::Seen(seconds) => (time(*seconds), text(language, "network_seen").to_owned()),
+        NetworkSeen::Silent(seconds) => (time(*seconds), text(language, "network_silent").to_owned()),
+        NetworkSeen::NoEvents => (missing(), text(language, "network_no_events").to_owned()),
+        NetworkSeen::Missing => (missing(), missing()),
+        NetworkSeen::Failed(word) => (network_failed_text(language, word), network_failed_text(language, word)),
+    }
+}
+
+
+pub fn network_row(language: Language, row: &NetworkRow) -> Markup {
+    if valid_asset_id(&row.id) {
+        let (name, addresses) = match &row.detail {
+            Ok(detail) => (
+                clip_identity(language, &detail.name, MAX_FIELD_CHARS),
+                network_addresses_text(language, detail),
+            ),
+            Err(word) => (network_failed_text(language, word), network_failed_text(language, word)),
+        };
+        let (time, state) = network_seen_texts(language, &row.seen);
+        html! {
+            tr {
+                td { (go(&format!("/assets/{}", encode_asset_id(&row.id)), &row.id)) }
+                td { (name) }
+                td { (NETWORK_KIND) }
+                td { (addresses) }
+                td { (time) }
+                td { (state) }
+            }
+        }
+    } else {
+        html! {
+            tr { td colspan="6" { (text(language, "asset_unreadable")) } }
+        }
+    }
+}
+
+
+/// The line of a stopped page; a device counts as not read when the word that stopped the page is its answer.
+pub fn network_stopped_text(language: Language, word: &'static str, rows: &[NetworkRow]) -> String {
+    let unread = rows.iter().filter(|row| row.seen == NetworkSeen::Failed(word)).count();
+    text(language, "network_stopped")
+        .replace("{word}", word)
+        .replace("{unread}", &unread.to_string())
+        .replace("{total}", &rows.len().to_string())
+}
+
+
+/// Every bound reached and every stop, above the table.
+pub fn network_notices(language: Language, view: &NetworkView) -> Markup {
+    let searched = NETWORK_MAX_ASSET_PAGES * NETWORK_ASSET_PAGE;
+    html! {
+        @if let Some(word) = view.stopped {
+            div class="notice" { (network_stopped_text(language, word, &view.rows)) }
+        }
+        @if let Some(word) = view.list_failed {
+            div class="notice" { (text(language, "network_list_incomplete").replace("{word}", word)) }
+        }
+        @if view.unsearched {
+            div class="notice" { (text(language, "network_unsearched").replace("{count}", &searched.to_string())) }
+        }
+        @if view.over_cap {
+            div class="notice" { (text(language, "network_over_cap").replace("{count}", &NETWORK_MAX_DEVICES.to_string())) }
+        }
+    }
+}
+
+
+pub fn network_page(language: Language, csrf: &str, view: &NetworkView) -> Markup {
+    layout(
+        language,
+        "title_network",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_network")) }
+            (network_notices(language, view))
+            div { (text(language, "network_not_collected")) }
+            div { (text(language, "network_syslog_only")) }
+            div { (text(language, "network_claimed")) }
+            @if view.rows.is_empty() {
+                div { (text(language, "network_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_asset_id")) }
+                            th { (text(language, "col_name")) }
+                            th { (text(language, "col_kind")) }
+                            th { (text(language, "col_addresses")) }
+                            th { (text(language, "col_last_syslog")) }
+                            th { (text(language, "col_status")) }
+                        }
+                    }
+                    tbody {
+                        @for row in &view.rows { (network_row(language, row)) }
                     }
                 }
             }
@@ -3121,9 +3253,6 @@ pub fn grc_row(language: Language, item: &GrcReportItem) -> Markup {
         html! { tr { td colspan=(GRC_COLUMNS) { (text(language, "report_unreadable")) } } }
     }
 }
-
-
-pub const BACKUP_COLUMNS: u32 = 8;
 
 
 /// One row of the backup list: every text goes through `clip_identity`, a time that is not RFC 3339 is shown as such, clipped.

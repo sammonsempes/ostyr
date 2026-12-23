@@ -15,13 +15,15 @@ use site_collector::model::DropReason;
 use site_collector::model::DEFAULT_UNKNOWN_SHARE_PERCENT;
 use site_collector::serve::{
     absolute_target, admission_drops, drain_at_stop, drops_of, forward_tick, log_admission_drops, log_exit, log_losses, log_spool_drops,
+    unix_millis_now,
 };
 use site_collector::serve_model::{
     AdmissionDrops, KernelMark, SocketDrops, SpoolDrops, TickMarks, ADMISSION_LOSSES, MAX_DRAIN_READS, MAX_TABLE_READS, NON_LOSS_FIELDS,
     OWN_LOG_LOSS_FIELDS,
 };
-use site_collector::spool::{append, open_spool};
+use site_collector::spool::{append, open_spool, read_from};
 use site_collector::spool_model::{Priority, SpoolConfig, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES};
+use site_collector::syslog_frame::decode_syslog_frame;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -590,7 +592,7 @@ fn the_drain_reads_until_the_queue_is_empty_and_retries_an_interrupt() -> TestRe
         Err(io::Error::from(io::ErrorKind::WouldBlock)),
         Ok(LINE.len()),
     ]);
-    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, &|| 0, &|| YEAR, MAX_DRAIN_READS));
+    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS));
     assert_eq!(reads, THREE_READS);
     assert_eq!(
         (runtime.stats.received, runtime.stats.accepted, runtime.stats.receive_errors),
@@ -599,7 +601,7 @@ fn the_drain_reads_until_the_queue_is_empty_and_retries_an_interrupt() -> TestRe
     assert!(logged.is_empty(), "{logged}");
     let mut timed_out = scripted(vec![Err(io::Error::from(io::ErrorKind::TimedOut)), Ok(LINE.len())]);
     assert_eq!(
-        drain_queue(&mut runtime, &mut buffer, &mut timed_out, &|| 0, &|| YEAR, MAX_DRAIN_READS),
+        drain_queue(&mut runtime, &mut buffer, &mut timed_out, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS),
         0
     );
     Ok(())
@@ -612,7 +614,7 @@ fn a_failing_read_in_the_drain_is_counted_and_logged_and_ends_it() -> TestResult
     let mut runtime = runtime_in(dir.path())?;
     let mut buffer = vec![0u8; LINE.len() + 1];
     let mut recv = scripted(vec![Err(io::Error::from(io::ErrorKind::PermissionDenied)), Ok(LINE.len())]);
-    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, &|| 0, &|| YEAR, MAX_DRAIN_READS));
+    let (reads, logged) = logging::captured(|| drain_queue(&mut runtime, &mut buffer, &mut recv, (&|| 0, || None), &|| YEAR, MAX_DRAIN_READS));
     assert_eq!(reads, 0);
     assert_eq!((runtime.stats.received, runtime.stats.receive_errors), (0, 1));
     assert!(
@@ -634,7 +636,7 @@ fn the_stop_drain_reads_the_datagrams_the_kernel_queued() -> TestResult {
             &mut runtime,
             &shared_of(&bound),
             (UdpSocket::set_nonblocking, no_queue),
-            &|| 0,
+            (&|| 0, || None),
             MAX_DRAIN_READS,
         )
     });
@@ -650,7 +652,15 @@ fn a_flood_that_outlasts_the_drain_cap_is_named() -> TestResult {
     let mut runtime = runtime_in(dir.path())?;
     let bound = socket()?;
     queue_datagrams(&bound, QUEUED)?;
-    let ((), logged) = logging::captured(|| drain_at_stop(&mut runtime, &shared_of(&bound), (UdpSocket::set_nonblocking, queued_bytes), &|| 0, CAP));
+    let ((), logged) = logging::captured(|| {
+        drain_at_stop(
+            &mut runtime,
+            &shared_of(&bound),
+            (UdpSocket::set_nonblocking, queued_bytes),
+            (&|| 0, || None),
+            CAP,
+        )
+    });
     assert_eq!(runtime.stats.received, TWO);
     assert!(
         logged.contains("WARN") && logged.contains("reached its cap") && logged.contains("reads=2"),
@@ -671,7 +681,15 @@ fn a_drain_that_cannot_go_non_blocking_is_skipped_by_name_and_reads_nothing() ->
     let mut runtime = runtime_in(dir.path())?;
     let bound = socket()?;
     queue_datagrams(&bound, QUEUED)?;
-    let ((), logged) = logging::captured(|| drain_at_stop(&mut runtime, &shared_of(&bound), (refuse_nonblocking, no_queue), &|| 0, MAX_DRAIN_READS));
+    let ((), logged) = logging::captured(|| {
+        drain_at_stop(
+            &mut runtime,
+            &shared_of(&bound),
+            (refuse_nonblocking, no_queue),
+            (&|| 0, || None),
+            MAX_DRAIN_READS,
+        )
+    });
     assert_eq!(runtime.stats.received, 0);
     assert!(logged.contains("WARN") && logged.contains("drain is skipped"), "{logged}");
     Ok(())
@@ -684,7 +702,15 @@ fn the_cap_warning_carries_the_bytes_still_queued_or_why_they_are_unknown() -> T
     let mut runtime = runtime_in(dir.path())?;
     let bound = socket()?;
     queue_datagrams(&bound, QUEUED)?;
-    let ((), counted) = logging::captured(|| drain_at_stop(&mut runtime, &shared_of(&bound), (UdpSocket::set_nonblocking, queued_bytes), &|| 0, CAP));
+    let ((), counted) = logging::captured(|| {
+        drain_at_stop(
+            &mut runtime,
+            &shared_of(&bound),
+            (UdpSocket::set_nonblocking, queued_bytes),
+            (&|| 0, || None),
+            CAP,
+        )
+    });
     assert!(counted.contains("pending_bytes=4242"), "{counted}");
     let other = socket()?;
     queue_datagrams(&other, QUEUED)?;
@@ -693,7 +719,7 @@ fn the_cap_warning_carries_the_bytes_still_queued_or_why_they_are_unknown() -> T
             &mut runtime,
             &shared_of(&other),
             (UdpSocket::set_nonblocking, unreadable_queue),
-            &|| 0,
+            (&|| 0, || None),
             CAP,
         )
     });
@@ -701,5 +727,44 @@ fn the_cap_warning_carries_the_bytes_still_queued_or_why_they_are_unknown() -> T
         unknown.contains("pending_bytes=unknown (") && unknown.contains("not in the kernel UDP socket tables"),
         "{unknown}"
     );
+    Ok(())
+}
+
+
+#[test]
+fn the_stop_drain_stamps_the_unix_clock_and_a_missing_one_gives_version_1() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut runtime = runtime_in(dir.path())?;
+    let mut buffer = vec![0u8; LINE.len() + 1];
+    let mut recv = scripted(vec![Ok(LINE.len()), Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+    drain_queue(
+        &mut runtime,
+        &mut buffer,
+        &mut recv,
+        (&|| FIVE, || Some(UNIX_MS)),
+        &|| YEAR,
+        MAX_DRAIN_READS,
+    );
+    let mut again = scripted(vec![Ok(LINE.len()), Err(io::Error::from(io::ErrorKind::WouldBlock))]);
+    drain_queue(&mut runtime, &mut buffer, &mut again, (&|| FIVE, || None), &|| YEAR, MAX_DRAIN_READS);
+    let receipts = read_from(&runtime.spool, 0, RECORDS)?
+        .iter()
+        .map(|record| Ok(decode_syslog_frame(&record.payload)?.1))
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    assert_eq!(receipts, vec![Some(UNIX_MS), None]);
+    Ok(())
+}
+
+
+const UNIX_MS: u64 = 1_800_000_000_123;
+
+
+const FLOOR_MS: u64 = 1_700_000_000_000;
+
+
+#[test]
+fn the_production_unix_clock_reads_the_wall_clock() -> TestResult {
+    let read = unix_millis_now().ok_or("no wall clock")?;
+    assert!(read > FLOOR_MS);
     Ok(())
 }

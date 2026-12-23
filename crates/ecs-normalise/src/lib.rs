@@ -3,6 +3,7 @@
 pub mod caddy;
 pub mod cli;
 pub mod convert;
+pub mod defender_events;
 pub mod dns;
 pub mod docker;
 pub mod error;

@@ -8,6 +8,7 @@ use siem_ingest::error::InsertClass;
 use siem_ingest::reader_profile::pin_clause;
 use siem_ingest::settings::DEFAULT_CLICKHOUSE_DATABASE;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -72,7 +73,22 @@ pub const KEY_HOST: &str = "host";
 pub const KEY_CURSOR: &str = "cursor";
 
 
-pub const KEYS: [&str; 3] = [KEY_WINDOW, KEY_HOST, KEY_CURSOR];
+pub const KEY_IP: &str = "ip";
+
+
+pub const KEY_UPPER: &str = "upper_ms";
+
+
+pub const KEYS: [&str; 4] = [KEY_WINDOW, KEY_HOST, KEY_CURSOR, KEY_IP];
+
+
+pub const MAX_IP_RAW_BYTES: usize = 64;
+
+
+pub const MAX_IP_BYTES: usize = 39;
+
+
+pub const IP_SKEW_MS: i64 = 86_400_000;
 
 
 pub const DEFAULT_WINDOW: &str = "1h";
@@ -178,20 +194,33 @@ toValidUTF8(substring(`destination.ip`, 1, 64)) AS out_destination_ip,
 toString(greatest(length(`destination.ip`), 64) - 64) AS out_destination_ip_omitted,
 toString(`destination.port`) AS out_destination_port,
 toValidUTF8(substring(`process.name`, 1, 128)) AS out_process,
-toString(greatest(length(`process.name`), 128) - 128) AS out_process_omitted
+toString(greatest(length(`process.name`), 128) - 128) AS out_process_omitted,
+toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested
 FROM events
 WHERE tenant = {tenant:String}
-AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')
-AND `@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
+AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
+
+
+pub const UPPER_CLAUSE: &str = "\nAND `@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
+
+
+pub const IP_UPPER_CLAUSE: &str = "\nAND `@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')";
+
+
+pub const IP_CLAUSE: &str = "\nAND has(`host.ip`, {ip:String})\nAND `event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')\n\
+AND `event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
 
 
 pub const HOST_CLAUSE: &str = "\nAND `host.name` = {host:String}";
 
 
-pub const ORDER_BY: &str = "\nORDER BY `@timestamp` DESC, out_time, out_host, out_host_omitted, out_kind, out_kind_omitted, out_category, \
+pub const IP_ORDER: &str = "`event.ingested` DESC, ";
+
+
+pub const ORDER_LIST: &str = "`@timestamp` DESC, out_time, out_host, out_host_omitted, out_kind, out_kind_omitted, out_category, \
 out_category_omitted, out_category_cut, out_action, out_action_omitted, out_outcome, out_outcome_omitted, out_dataset, out_dataset_omitted, \
 out_user, out_user_omitted, out_source_ip, out_source_ip_omitted, out_destination_ip, out_destination_ip_omitted, out_destination_port, \
-out_process, out_process_omitted";
+out_process, out_process_omitted, out_ingested";
 
 
 /// Why ClickHouse stopped the read: the rows, the bytes or the time it was allowed.
@@ -250,20 +279,29 @@ pub struct Cursor {
 }
 
 
-/// The checked query of the route: window, host filter and cursor, nothing else.
+/// The one filter of a read: none, an exact host name, or an exact canonical address of `host.ip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Filter {
+    None,
+    Host(String),
+    Ip(String),
+}
+
+
+/// The checked query of the route: window, filter and cursor, nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventsQuery {
     pub window_ms: i64,
-    pub host: Option<String>,
+    pub filter: Filter,
     pub cursor: Option<Cursor>,
 }
 
 
-/// One read: the page position and the exact host filter.
+/// One read: the page position and the filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventsRequest {
     pub cursor: Cursor,
-    pub host: Option<String>,
+    pub filter: Filter,
 }
 
 
@@ -279,6 +317,7 @@ pub struct Paging {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct EventView {
     pub time_ms: i64,
+    pub ingested_ms: i64,
     pub host: String,
     pub host_omitted: u64,
     pub kind: String,
@@ -331,6 +370,7 @@ pub struct RawRow {
     pub out_destination_port: String,
     pub out_process: String,
     pub out_process_omitted: String,
+    pub out_ingested: String,
 }
 
 
@@ -366,6 +406,31 @@ pub fn host_of(text: &str) -> Result<String, EventsError> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
     plain.then(|| text.to_owned()).ok_or(EventsError::BadRequest)
+}
+
+
+/// The `:` of a form encoder is `%3A` or `%3a`: each is read once, any other `%` sequence is refused.
+pub fn decode_colons(raw: &str) -> Option<String> {
+    let mut parts = raw.split('%');
+    let head = parts.next()?;
+    parts
+        .map(|part| part.strip_prefix("3A").or_else(|| part.strip_prefix("3a")))
+        .collect::<Option<Vec<&str>>>()
+        .map(|rest| rest.iter().fold(head.to_owned(), |text, part| format!("{text}:{part}")))
+}
+
+
+/// A canonical IPv4 or IPv6 text, the one the collector writes into `host.ip`: at most 64 raw bytes of `[0-9a-fA-F.:%]`, one decode of `%3A`, 39 bytes.
+pub fn ip_of(raw: &str) -> Result<String, EventsError> {
+    let plain = raw.len() <= MAX_IP_RAW_BYTES && raw.bytes().all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b'.' | b':' | b'%'));
+    let decoded = plain.then(|| decode_colons(raw)).flatten().ok_or(EventsError::BadRequest)?;
+    let address = (decoded.len() <= MAX_IP_BYTES)
+        .then(|| decoded.parse::<IpAddr>().ok())
+        .flatten()
+        .ok_or(EventsError::BadRequest)?;
+    (address.to_canonical().to_string() == decoded)
+        .then_some(decoded)
+        .ok_or(EventsError::BadRequest)
 }
 
 
@@ -421,14 +486,23 @@ pub fn split_pairs(raw: &str) -> Result<Vec<(&str, &str)>, EventsError> {
 }
 
 
-/// The route's query: `window` (default `1h`), `host`, `cursor`; anything else is `BadRequest` before any I/O. A cursor carries its own window.
+/// The route's query: `window` (default `1h`), `host` or `ip` (never both, and an `ip` read has no `cursor`), `cursor`; anything else is `BadRequest` before any I/O.
 pub fn parse_query(raw: Option<&str>) -> Result<EventsQuery, EventsError> {
     let pairs = split_pairs(raw.unwrap_or(""))?;
     let find = |key: &str| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
+    let host = find(KEY_HOST).map(host_of).transpose()?;
+    let ip = find(KEY_IP).map(ip_of).transpose()?;
+    let cursor = find(KEY_CURSOR).map(parse_cursor).transpose()?;
+    let filter = match (host, ip, cursor.is_some()) {
+        (None, None, _) => Ok(Filter::None),
+        (Some(name), None, _) => Ok(Filter::Host(name)),
+        (None, Some(address), false) => Ok(Filter::Ip(address)),
+        _ => Err(EventsError::BadRequest),
+    }?;
     Ok(EventsQuery {
         window_ms: find(KEY_WINDOW).map_or_else(|| window_of(DEFAULT_WINDOW), window_of)?,
-        host: find(KEY_HOST).map(host_of).transpose()?,
-        cursor: find(KEY_CURSOR).map(parse_cursor).transpose()?,
+        filter,
+        cursor,
     })
 }
 
@@ -479,11 +553,15 @@ pub fn next_page(cursor: &Cursor, shown: &[i64], more: bool, tie_cap: u32) -> Pa
 }
 
 
-/// The one statement: the tenant, the window and the optional host as typed parameters, only the typed skip formatted in, the pins before `FORMAT`.
-pub fn statement(with_host: bool, skip: u32) -> String {
-    let host_clause = if with_host { HOST_CLAUSE } else { "" };
+/// The one statement: the tenant, the window and the filter as typed parameters (none of the filter's text is formatted in), only the typed skip, the pins before `FORMAT`.
+pub fn statement(filter: &Filter, skip: u32) -> String {
+    let (upper, clause, first_order) = match filter {
+        Filter::None => (UPPER_CLAUSE, "", ""),
+        Filter::Host(_) => (UPPER_CLAUSE, HOST_CLAUSE, ""),
+        Filter::Ip(_) => (IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
+    };
     let pins = pin_clause(&limits(), FETCH_ROWS);
-    format!("{SELECT_LIST}{host_clause}{ORDER_BY}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}")
+    format!("{SELECT_LIST}{upper}{clause}\nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}")
 }
 
 
@@ -519,6 +597,9 @@ pub fn event_of(raw: RawRow) -> Result<EventView, EventsError> {
     let (source_ip, source_ip_omitted) = clipped(raw.out_source_ip, &raw.out_source_ip_omitted, SOURCE_IP_CUT)?;
     let (destination_ip, destination_ip_omitted) = clipped(raw.out_destination_ip, &raw.out_destination_ip_omitted, DESTINATION_IP_CUT)?;
     let (process, process_omitted) = clipped(raw.out_process, &raw.out_process_omitted, PROCESS_CUT)?;
+    let ingested_ms = canonical(&raw.out_ingested, MAX_TIME_DIGITS)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or(EventsError::Malformed)?;
     let category_omitted = canonical(&raw.out_category_omitted, MAX_OMITTED_DIGITS).ok_or(EventsError::Malformed)?;
     let category_cut = canonical(&raw.out_category_cut, MAX_OMITTED_DIGITS).ok_or(EventsError::Malformed)?;
     let category_fits = raw.out_category.len() <= MAX_CATEGORIES && raw.out_category.iter().all(|entry| entry.chars().count() <= CATEGORY_CUT);
@@ -528,6 +609,7 @@ pub fn event_of(raw: RawRow) -> Result<EventView, EventsError> {
     category_fits.then_some(()).ok_or(EventsError::Malformed)?;
     Ok(EventView {
         time_ms,
+        ingested_ms,
         host,
         host_omitted,
         kind,
@@ -576,10 +658,20 @@ pub fn parse_body(bytes: &[u8]) -> Result<Vec<EventView>, EventsError> {
 }
 
 
-/// Rows inside the requested window and never older than the one before them: a reply that breaks either would break the paging.
-pub fn in_order(rows: &[EventView], cursor: &Cursor) -> bool {
-    rows.iter().all(|row| (cursor.from_ms..=cursor.before_ms).contains(&row.time_ms))
-        && rows.iter().zip(rows.iter().skip(1)).all(|(newer, older)| newer.time_ms >= older.time_ms)
+/// Rows inside the window and in order: by time, or for an `ip` read by receipt with device times up to `IP_SKEW_MS` ahead.
+pub fn in_order(rows: &[EventView], cursor: &Cursor, filter: &Filter) -> bool {
+    let pairs = || rows.iter().zip(rows.iter().skip(1));
+    match filter {
+        Filter::Ip(_) => cursor.before_ms.checked_add(IP_SKEW_MS).is_some_and(|upper| {
+            rows.iter()
+                .all(|row| (cursor.from_ms..=upper).contains(&row.time_ms) && (cursor.from_ms..=cursor.before_ms).contains(&row.ingested_ms))
+                && pairs().all(|(newer, older)| newer.ingested_ms >= older.ingested_ms)
+        }),
+        Filter::None | Filter::Host(_) => {
+            rows.iter().all(|row| (cursor.from_ms..=cursor.before_ms).contains(&row.time_ms))
+                && pairs().all(|(newer, older)| newer.time_ms >= older.time_ms)
+        }
+    }
 }
 
 
@@ -616,25 +708,33 @@ pub fn read_events(
     budget: &dyn Fn() -> Duration,
 ) -> Result<Vec<EventView>, EventsError> {
     let scope = tenant_scope(tenant).map_err(|_source| EventsError::Tenant)?;
+    let upper_ms = request.cursor.before_ms.checked_add(IP_SKEW_MS).ok_or(EventsError::Clock)?.to_string();
     check_profile(agent, settings, password, &limits(), left_of(budget)?)?;
     let from_ms = request.cursor.from_ms.to_string();
     let before_ms = request.cursor.before_ms.to_string();
+    let filter_params: Vec<(&str, &str)> = match &request.filter {
+        Filter::None => Vec::new(),
+        Filter::Host(name) => vec![(KEY_HOST, name.as_str())],
+        Filter::Ip(address) => vec![(KEY_IP, address.as_str()), (KEY_UPPER, upper_ms.as_str())],
+    };
     let params: Vec<(&str, &str)> = [
         ("tenant", tenant_of(&scope)),
         ("from_ms", from_ms.as_str()),
         ("before_ms", before_ms.as_str()),
     ]
     .into_iter()
-    .chain(request.host.as_deref().map(|host| (KEY_HOST, host)))
+    .chain(filter_params)
     .collect();
-    let text = statement(request.host.is_some(), request.cursor.skip);
+    let text = statement(&request.filter, request.cursor.skip);
     let response = send_statement(agent, settings, password, &text, &params, left_of(budget)?)?;
     let code = exception_code(response.headers());
     let rows = match classify_reply(response.status(), code) {
         Some(class) => Err(failure_of(code, class)),
         None => read_body(&mut response.into_body().into_reader()).and_then(|body| parse_body(&body)),
     }?;
-    in_order(&rows, &request.cursor).then_some(rows).ok_or(EventsError::Malformed)
+    in_order(&rows, &request.cursor, &request.filter)
+        .then_some(rows)
+        .ok_or(EventsError::Malformed)
 }
 
 
