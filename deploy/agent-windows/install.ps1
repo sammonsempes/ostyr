@@ -51,10 +51,22 @@ $SC_PATH = 'C:\Windows\System32\sc.exe'
 $SERVICE_NAME = 'OstyrAgent'
 $EXE_NAME = 'ostyr-agent-windows.exe'
 $SUMS_NAME = 'SHA256SUMS'
-$BUNDLE_NAMES = @('agent.crt', 'agent.key', 'platform-ca.pem', 'enrol.yaml')
+$BUNDLE_NAMES = @('agent.crt', 'agent.key', 'platform-ca.pem', 'enrol.yaml', 'command-keys.yaml')
+$KEYS_NAME = 'command-keys.yaml'
+$KEY_IDS = @('routine-1', 'update-1', 'policy-1')
+$KEY_CLASSES = @('routine', 'sensitive', 'sensitive')
+$KEY_ACTIONS = @('[ping, collect_status]', '[update]', '[change_policy]')
+$KEY_LINES = 6
+$KEYS_LINE_COUNT = 19
+$LEGACY_KEYS_LINE_COUNT = 7
+$KEYS_ALLOWED_CHARACTERS = "abcdefghijklmnopqrstuvwxyz0123456789_ :,`n[]-"
+$KEYS_PUBLIC_KEY_RE = '\A    public_key: [0-9a-f]{64}\z'
+$KEYS_NOT_BEFORE_RE = '\A    not_before: ([1-9][0-9]{0,18})\z'
+$KEYS_NOT_AFTER_RE = '\A    not_after: ([1-9][0-9]{0,18})\z'
 $MAX_EXECUTABLE_BYTES = 67108864
 $MAX_SUMS_BYTES = 4096
 $MAX_ENROL_BYTES = 1024
+$MAX_KEYS_BYTES = 1024
 $MAX_PEM_BYTES = 65536
 $MAX_DNS_BYTES = 253
 $MAX_OCTET = 255
@@ -63,7 +75,7 @@ $CHUNK_BYTES = 65536
 $AGENT_YAML_LINES = 13
 $START_ATTEMPTS = 30
 $START_DELAY_MILLIS = 1000
-$STOP_ATTEMPTS = 240
+$STOP_ATTEMPTS = 300
 $STOP_DELAY_MILLIS = 2000
 $DELETE_ATTEMPTS = 30
 $DELETE_DELAY_MILLIS = 1000
@@ -253,14 +265,70 @@ function Test-Tenant([string]$Value) {
 }
 
 
+function Test-NumberBelow([string]$First, [string]$Second) {
+    $First.Length -lt $Second.Length -or ($First.Length -eq $Second.Length -and [string]::CompareOrdinal($First, $Second) -lt 0)
+}
+
+
+function Assert-KeysLine([bool]$Good, [int]$Index, [string]$Expected) {
+    if (-not $Good) {
+        Stop-Install "$KEYS_NAME line $($Index + 1) is not $Expected, nothing was changed"
+    }
+}
+
+
+function Assert-BundleKeys([byte[]]$Bytes) {
+    foreach ($byte in $Bytes) {
+        if ($KEYS_ALLOWED_CHARACTERS.IndexOf([char]$byte) -lt 0) {
+            Stop-Install "$KEYS_NAME holds a byte outside the allowed set, nothing was changed"
+        }
+    }
+    $lines = [System.Text.Encoding]::ASCII.GetString($Bytes).Split([char]0x0a)
+    $lineFeeds = $lines.Length - 1
+    if ($lineFeeds -eq $LEGACY_KEYS_LINE_COUNT) {
+        Stop-Install "$KEYS_NAME holds the routine key only: rerun init.sh on the compose host and reissue the bundle, nothing was changed"
+    }
+    if ($lineFeeds -ne $KEYS_LINE_COUNT -or $lines[$lineFeeds].Length -ne 0) {
+        Stop-Install "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines, nothing was changed"
+    }
+    Assert-KeysLine ($lines[0] -ceq 'keys:') 0 'keys:'
+    $publicKeys = @()
+    foreach ($index in 0..($KEY_IDS.Length - 1)) {
+        $id = $KEY_IDS[$index]
+        $base = 1 + $index * $KEY_LINES
+        Assert-KeysLine ($lines[$base] -ceq "  - id: $id") $base "the id $id"
+        Assert-KeysLine ($lines[$base + 1] -ceq "    class: $($KEY_CLASSES[$index])") ($base + 1) "the class $($KEY_CLASSES[$index])"
+        Assert-KeysLine ($lines[$base + 2] -cmatch $KEYS_PUBLIC_KEY_RE) ($base + 2) 'a 64 hex digit public_key'
+        if ($publicKeys -ccontains $lines[$base + 2]) {
+            Stop-Install "$KEYS_NAME names one public key twice, nothing was changed"
+        }
+        $publicKeys += $lines[$base + 2]
+        Assert-KeysLine ($lines[$base + 3] -cmatch $KEYS_NOT_BEFORE_RE) ($base + 3) 'a not_before'
+        $notBefore = $lines[$base + 3].Substring('    not_before: '.Length)
+        Assert-KeysLine ($lines[$base + 4] -cmatch $KEYS_NOT_AFTER_RE) ($base + 4) 'a not_after'
+        $notAfter = $lines[$base + 4].Substring('    not_after: '.Length)
+        Assert-KeysLine ($lines[$base + 5] -ceq "    actions: $($KEY_ACTIONS[$index])") ($base + 5) "the scope $($KEY_ACTIONS[$index])"
+        if (-not (Test-NumberBelow $notBefore $notAfter)) {
+            Stop-Install "$KEYS_NAME not_before is not before not_after for $id, nothing was changed"
+        }
+    }
+}
+
+
 function Read-Bundle {
     Assert-PlainDirectory $Enrol 'enrolment'
-    Assert-ExactEntries $Enrol $BUNDLE_NAMES 'enrolment'
+    $names = $BUNDLE_NAMES
+    if (-not (Test-PathTaken ([System.IO.Path]::Combine($Enrol, $KEYS_NAME)))) {
+        $names = @($BUNDLE_NAMES -cne $KEYS_NAME)
+    }
+    Assert-ExactEntries $Enrol $names 'enrolment'
     $manifest = ''
-    foreach ($name in $BUNDLE_NAMES) {
+    foreach ($name in $names) {
         $cap = $MAX_PEM_BYTES
         if ($name -ceq 'enrol.yaml') {
             $cap = $MAX_ENROL_BYTES
+        } elseif ($name -ceq $KEYS_NAME) {
+            $cap = $MAX_KEYS_BYTES
         }
         $bytes = Read-Capped ([System.IO.Path]::Combine($Enrol, $name)) $cap
         $script:Content[$name] = $bytes
@@ -269,6 +337,9 @@ function Read-Bundle {
     $manifestDigest = Get-HexDigest ([System.Text.Encoding]::ASCII.GetBytes($manifest))
     if ($manifestDigest -cne $BundleDigest) {
         Stop-Install 'the enrolment bundle does not match the -BundleDigest given, nothing was changed'
+    }
+    if ($script:Content.ContainsKey($KEYS_NAME)) {
+        Assert-BundleKeys $script:Content[$KEYS_NAME]
     }
     $enrolBytes = $script:Content['enrol.yaml']
     foreach ($byte in $enrolBytes) {
@@ -326,7 +397,9 @@ function Build-Rendered {
     }
     $script:Content['agent.yaml'] = [System.Text.Encoding]::ASCII.GetBytes(($lines -join "`n") + "`n")
     $script:Content['settings.yaml'] = [System.Text.Encoding]::ASCII.GetBytes("audit_file: audit-log`n")
-    $script:Content['command-keys.yaml'] = [System.Text.Encoding]::ASCII.GetBytes("keys: []`n")
+    if (-not $script:Content.ContainsKey($KEYS_NAME)) {
+        $script:Content[$KEYS_NAME] = [System.Text.Encoding]::ASCII.GetBytes("keys: []`n")
+    }
 }
 
 
@@ -446,7 +519,7 @@ function Install-Files {
     New-ProtectedFile $STATE_DIRECTORY 'platform-ca.pem' 'platform-ca.pem'
     New-ProtectedFile $STATE_DIRECTORY 'agent.yaml' 'agent.yaml'
     New-ProtectedFile $STATE_DIRECTORY 'settings.yaml' 'settings.yaml'
-    New-ProtectedFile $STATE_DIRECTORY 'command-keys.yaml' 'command-keys.yaml'
+    New-ProtectedFile $STATE_DIRECTORY $KEYS_NAME $KEYS_NAME
 }
 
 
@@ -687,6 +760,9 @@ function Invoke-Install {
 
 $exitCode = 1
 try {
+    if ($args.Count -ne 0) {
+        Stop-Install 'an argument this script does not know was given, nothing was changed'
+    }
     if ($Uninstall) {
         Invoke-Uninstall
     } else {

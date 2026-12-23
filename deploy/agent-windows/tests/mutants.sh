@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: deploy/agent-windows/tests/mutants.sh      (by hand, as root on the build host; it is not part of the gate)
-# Mutants of install.ps1 (W14A3): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
+# Mutants of install.ps1 (W14A3, W13C1): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
 # test accepts, or that fails another check than the one named, fails this script.
 set -euo pipefail
 
@@ -43,7 +43,7 @@ mutate tree_walk_dropped "s/    \\\$dataPresent = Assert-TrustedTree \\\$DATA_DI
 mutate program_walk_dropped "s/    \\\$programPresent = Assert-TrustedTree \\\$PROGRAM_DIRECTORY 'program directory' \\\$programRecovery\n/    \\\$programPresent = \\\$true\n/" \
     'install.ps1 -Uninstall checks the program tree before any removal'
 mutate tree_walk_unbounded 's/if \(\$seen -gt \$MAX_TREE_ENTRIES\) \{/if (\$false) {/' 'install.ps1 the tree walk is bounded'
-mutate stop_cap_lowered 's/\$STOP_ATTEMPTS = 240/\$STOP_ATTEMPTS = 100/' 'install.ps1 the stop poll covers MAX_STOP_PENDING_MILLIS of the agent'
+mutate stop_cap_lowered 's/\$STOP_ATTEMPTS = 300/\$STOP_ATTEMPTS = 100/' 'install.ps1 the stop poll covers MAX_STOP_PENDING_MILLIS of the agent'
 mutate stop_poll_uncapped 's/ -and \$attempt -lt \$STOP_ATTEMPTS\) \{/) {/' 'install.ps1 the stop poll is capped'
 mutate rerun_check_dropped 's/    Assert-NotInstalled\n    Read-Stage/    Read-Stage/' 'install.ps1 refuses a rerun before it reads anything'
 mutate rerun_ignores_directories 's/ -or \(Test-PathTaken \$PROGRAM_DIRECTORY\) -or \(Test-PathTaken \$DATA_DIRECTORY\)\) \{\n        \$programRecovery/) {\n        \$programRecovery/' \
@@ -85,6 +85,43 @@ mutate not_a_directory_dropped 's/if \(\(\[System.IO.File\]::GetAttributes\(\$Ro
 mutate read_failure_swallowed 's/Stop-Install "the \$Name could not be read to the end, \$recoveryText"/\$null = 0/' 'install.ps1 a walk that cannot be read to the end is refused'
 mutate second_name_dropped 's/\} elseif \(-not \(Test-PathTaken \$SecondPath\)\) \{/} elseif (\$false) {/' \
     'install.ps1 the recovery choice tests the first name, then the second, and else offers no rename'
+
+mutate unknown_argument_ignored 's/if \(\$args.Count -ne 0\) \{/if (\$false) {/' 'install.ps1 refuses an unknown argument before it installs or removes'
+mutate bundle_back_to_four "s/, 'enrol.yaml', 'command-keys.yaml'\\)/, 'enrol.yaml')/" 'install.ps1 bundle order is the manifest order of issue-agent.sh'
+mutate bundle_order_changed "s/'enrol.yaml', 'command-keys.yaml'\\)/'command-keys.yaml', 'enrol.yaml')/" 'install.ps1 bundle order is the manifest order of issue-agent.sh'
+mutate keys_not_checked 's/        Assert-BundleKeys \$script:Content\[\$KEYS_NAME\]\n/        \$null = 0\n/' 'install.ps1 checks the keys that were hashed, after the digest'
+mutate keys_fourth_key "s/'policy-1'\\)/'policy-1', 'shell-1')/" 'install.ps1 command key table equals the one of issue-agent.sh'
+mutate keys_routine_scope_widened "s/\\[ping, collect_status\\]/[ping, collect_status, update]/" 'install.ps1 command key table equals the one of agent-linux install.sh'
+mutate keys_class_changed "s/'routine', 'sensitive', 'sensitive'/'routine', 'routine', 'sensitive'/" 'install.ps1 command key table equals the one of issue-agent.sh'
+mutate keys_cap_raised 's/\$MAX_KEYS_BYTES = 1024/\$MAX_KEYS_BYTES = 2048/' 'install.ps1 command key table equals the one of agent-linux install.sh'
+mutate keys_cap_unused 's/\$cap = \$MAX_KEYS_BYTES/\$cap = \$MAX_PEM_BYTES/' 'install.ps1 keys file is read under its cap'
+mutate keys_carriage_return_accepted 's/ :,`n\[\]-"/ :,`n`r[]-"/' 'install.ps1 keys byte allowlist equals the one of issue-agent.sh'
+mutate keys_uppercase_accepted 's/z0123456789_ :,/zABCDEF0123456789_ :,/' 'install.ps1 keys byte allowlist equals the one of agent-linux install.sh'
+mutate keys_scope_unchecked 's/\(\$lines\[\$base \+ 5\] -ceq [^\n]*?\) \(\$base/(\$true) (\$base/' 'install.ps1 checks the scope of each key'
+mutate keys_duplicate_accepted 's/if \(\$publicKeys -ccontains \$lines\[\$base \+ 2\]\) \{/if (\$false) {/' 'install.ps1 refuses a public key named twice'
+mutate keys_time_order_ignored 's/if \(-not \(Test-NumberBelow \$notBefore \$notAfter\)\) \{/if (\$false) {/' 'install.ps1 checks the order of the two times'
+mutate keys_always_empty 's/if \(-not \$script:Content.ContainsKey\(\$KEYS_NAME\)\) \{/if (\$true) {/' 'install.ps1 writes keys: [] only without a keys file'
+mutate keys_always_required 's/if \(-not \(Test-PathTaken \(\[System.IO.Path\]::Combine\(\$Enrol, \$KEYS_NAME\)\)\)\) \{/if (\$false) {/' \
+    'install.ps1 only the keys file is optional, by its presence'
+mutate keys_left_out_of_manifest 's/foreach \(\$name in \$names\)/foreach (\$name in \$BUNDLE_NAMES)/' 'install.ps1 the manifest covers the names present'
+mutate bundle_entries_not_by_presence 's/Assert-ExactEntries \$Enrol \$names/Assert-ExactEntries \$Enrol \$BUNDLE_NAMES/' 'install.ps1 refuses a bundle with an unlisted file'
+mutate keys_name_changed "s/KEYS_NAME = 'command-keys.yaml'/KEYS_NAME = 'keys.yaml'/" 'install.ps1 keys file name is the one of issue-agent.sh'
+mutate keys_bytes_unchecked 's/if \(\$KEYS_ALLOWED_CHARACTERS.IndexOf\(\[char\]\$byte\) -lt 0\) \{/if (\$false) {/' \
+    'install.ps1 checks the keys bytes against the allowlist before it decodes them'
+mutate keys_public_key_short 's/public_key: \[0-9a-f\]\{64\}/public_key: [0-9a-f]{63,64}/' 'install.ps1 public_key line is 64 lowercase hex digits'
+mutate keys_not_before_long 's/not_before: \(\[1-9\]\[0-9\]\{0,18\}/not_before: ([1-9][0-9]{0,19}/' 'install.ps1 not_before line has at most 19 digits'
+mutate keys_not_after_unanchored 's/(not_after: \(\[1-9\]\[0-9\]\{0,18\}\))\\z/$1/' 'install.ps1 not_after line has at most 19 digits'
+mutate keys_header_unchecked 's/\(\$lines\[0\] -ceq [^\n]*?\) 0/(\$true) 0/' 'install.ps1 checks the first line of the keys file'
+mutate keys_id_unchecked 's/\(\$lines\[\$base\] -ceq [^\n]*?\) \$base/(\$true) \$base/' 'install.ps1 checks the id of each key'
+mutate keys_class_unchecked 's/\(\$lines\[\$base \+ 1\] -ceq [^\n]*?\]\)"\) \(/(\$true) (/' 'install.ps1 checks the class of each key'
+mutate keys_time_length_ignored 's/\$First.Length -lt \$Second.Length -or //' 'install.ps1 compares times as digit strings'
+mutate keys_line_count_unchecked 's/if \(\$lineFeeds -ne \$KEYS_LINE_COUNT -or /if (/' 'install.ps1 requires exactly the lines of the table'
+mutate keys_routine_only_unnamed 's/holds the routine key only: rerun init.sh/is old: rerun init.sh/' 'install.ps1 names a routine-only keys file'
+mutate keys_other_content_placed 's/New-ProtectedFile \$STATE_DIRECTORY \$KEYS_NAME \$KEYS_NAME/New-ProtectedFile \$STATE_DIRECTORY \$KEYS_NAME "settings.yaml"/' \
+    'install.ps1 places the keys content it checked'
+mutate unknown_argument_printed "s/'an argument this script does not know was given/\\\"\\\$args is not known/" 'install.ps1 names no value of an unknown argument'
+mutate sc_failure_added "s/(    \\\$status = ''\n    \\\$attempt = 0\n)/    \\\$null = Invoke-Native 'sc.exe failure' \\\$SC_PATH @('failure', \\\$SERVICE_NAME)\n\$1/" 'install.ps1 calls sc.exe with start, stop and delete only'
+mutate sc_config_added "s/(    \\\$status = ''\n    \\\$attempt = 0\n)/    \\\$null = Invoke-Native 'sc.exe stop' \\\$SC_PATH @('config', \\\$SERVICE_NAME)\n\$1/" 'install.ps1 never writes the recovery actions or the configuration of the service'
 
 if [ "$failures" -ne 0 ]; then
     echo "mutants: $failures mutant(s) not refused as named" >&2
