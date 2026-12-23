@@ -486,12 +486,14 @@ rustup_symlink_refused() {
 }
 
 install_run() {
+    mkdir -p "$HARNESS/root/run"
     AGENT_INSTALL_ROOT="$HARNESS/root" "$FILE_INSTALL" "$@"
 }
 
 install_env() {
     local stage="$1"
     shift
+    mkdir -p "$HARNESS/root/run"
     env AGENT_INSTALL_ROOT="$HARNESS/root" "$@" "$FILE_INSTALL" "$stage"
 }
 
@@ -508,7 +510,7 @@ install_modes_hold() {
 
 existing_bin_dir_kept() {
     rm -rf "$HARNESS/root-keep"
-    mkdir -p "$HARNESS/root-keep/usr/local/bin"
+    mkdir -p "$HARNESS/root-keep/usr/local/bin" "$HARNESS/root-keep/run"
     chmod 0711 "$HARNESS/root-keep/usr/local/bin"
     AGENT_INSTALL_ROOT="$HARNESS/root-keep" "$FILE_INSTALL" "$HARNESS/stage-good" >/dev/null 2>&1 &&
         [ "$(stat -c %a "$HARNESS/root-keep/usr/local/bin")" = 711 ]
@@ -519,6 +521,7 @@ stage_swap_after_copy() {
     printf '#!/bin/bash\n%s "$@"\nprintf swapped >"%s/usr/lib/ostyr/ebpf/exec.o"\n' "$HARNESS/real-cp" "$HARNESS/stage-swap" >"$HARNESS/stub-cp"
     chmod 755 "$HARNESS/stub-cp"
     rm -rf "$HARNESS/root"
+    mkdir -p "$HARNESS/root/run"
     env AGENT_INSTALL_ROOT="$HARNESS/root" NS_MAP="$HARNESS/map-cp" unshare --mount --propagation private "$NS_RUN" "$FILE_INSTALL" "$HARNESS/stage-swap" >/dev/null 2>&1 &&
         cmp -s "$OBJECTS/good.o" "$HARNESS/root/usr/lib/ostyr/ebpf/exec.o" && grep -aq swapped "$HARNESS/stage-swap/usr/lib/ostyr/ebpf/exec.o"
 }
@@ -815,7 +818,7 @@ expect "mutant: update-1 class changed in init.sh is caught" keys_mutant_is_caug
 expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught swapped agent-linux/install.sh 's/^readonly KEY_IDS=(routine-1 update-1 policy-1)$/readonly KEY_IDS=(routine-1 policy-1 update-1)/'
 
 unit_text() {
-    sed -n "/<<'UNIT'/,/^UNIT\$/p" "$1" | sed '1d;$d'
+    sed -n '/^render_unit() {$/,/^}$/p' "$1" | sed -n '/<<UNIT$/,/^UNIT$/p' | sed '1d;$d'
 }
 
 unit_limits_open_files() {
