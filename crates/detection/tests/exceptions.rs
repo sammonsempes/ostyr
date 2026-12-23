@@ -53,6 +53,39 @@ use types::{TestError, TestResult};
 const MAPPING: &str = include_str!("../../sigma-sql/mappings/ecs.yaml");
 
 
+const SHIPPED_SERVICE: &str = include_str!("../../../deploy/compose/config/detection.yaml");
+
+
+const SHIPPED_MAPPING: &str = include_str!("../../../deploy/compose/config/detection-mapping.yaml");
+
+
+const SHIPPED_RULES: &str = include_str!("../../../deploy/compose/config/detection-rules.yaml");
+
+
+const SHIPPED_EXCEPTIONS: &str = include_str!("../../../deploy/compose/config/detection-exceptions.yaml");
+
+
+const POSTGRES: &str = "ostyr-postgres-1";
+
+
+const CLICKHOUSE: &str = "ostyr-clickhouse-1";
+
+
+const ROOT_USER: &str = "0";
+
+
+const POSTGRES_USER: &str = "999";
+
+
+const CLICKHOUSE_USER: &str = "101";
+
+
+const SHELLS: usize = 5;
+
+
+const SHIPPED_WINDOW_MS: i64 = 3_600_000;
+
+
 const POLL: Duration = Duration::from_millis(50);
 
 
@@ -296,8 +329,31 @@ fn write_files(rules: &[&str], exceptions: Option<&str>, port: u16) -> Result<(T
 }
 
 
+/// The four files compose ships, with only their container paths moved to a scratch directory.
+fn shipped_rig() -> Result<Rig, TestError> {
+    fs::create_dir_all(env!("CARGO_TARGET_TMPDIR"))?;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let base = dir.path().display().to_string();
+    let service = SHIPPED_SERVICE
+        .replace("/etc/ostyr", &base)
+        .replace("/var/lib/ostyr-detection", &base)
+        .replace("/run/ostyr-heartbeat", &base);
+    let path = dir.path().join("detection.yaml");
+    fs::write(&path, service)?;
+    fs::write(dir.path().join("detection-mapping.yaml"), SHIPPED_MAPPING)?;
+    fs::write(dir.path().join("detection-rules.yaml"), SHIPPED_RULES)?;
+    fs::write(dir.path().join("detection-exceptions.yaml"), SHIPPED_EXCEPTIONS)?;
+    open_rig(dir, path)
+}
+
+
 fn rig(rules: &[&str], exceptions: Option<&str>) -> Result<Rig, TestError> {
     let (dir, path) = write_files(rules, exceptions, 1)?;
+    open_rig(dir, path)
+}
+
+
+fn open_rig(dir: TempDir, path: PathBuf) -> Result<Rig, TestError> {
     let (audit, recorded) = recording();
     let file = load_detection_file(&path)?;
     let engine = open_rules_engine(
@@ -336,6 +392,44 @@ fn event(id: &str, host: &str, second: usize) -> String {
     format!(
         r#"{{"@timestamp":"2026-11-10T10:00:{second:02}Z","ecs":{{"version":"8.11"}},"event":{{"id":"{id}","kind":"event","category":["process"]}},"process":{{"executable":"/usr/bin/whoami"}},"host":{{"name":"{host}"}}}}"#
     )
+}
+
+
+/// An exec event of the agent in a container, with the fields measured on the lab.
+fn shell(id: &str, container: (&str, &str), executable: &str, user: &str) -> String {
+    let (container_id, container_name) = container;
+    let process_name = executable.rsplit('/').next().unwrap_or(executable);
+    format!(
+        r#"{{"@timestamp":"2026-12-23T10:00:00Z","container":{{"id":"{container_id}","name":"{container_name}","runtime":"docker"}},"ecs":{{"version":"8.11"}},"event":{{"id":"{id}","category":["process"],"dataset":"ostyr.exec","kind":"event","type":["start"]}},"host":{{"name":"h1"}},"process":{{"executable":"{executable}","name":"{process_name}","parent":{{"pid":10}},"pid":11,"real_group":{{"id":"{user}"}},"real_user":{{"id":"{user}"}}}}}}"#
+    )
+}
+
+
+fn ids_alert(id: &str, host: &str, rule: &str) -> String {
+    format!(
+        r#"{{"@timestamp":"2026-12-23T10:00:00Z","ecs":{{"version":"8.11"}},"event":{{"id":"{id}","category":["network"],"dataset":"suricata.alert","kind":"event","type":["info"]}},"host":{{"name":"{host}"}},"rule":{{"name":"{rule}"}}}}"#
+    )
+}
+
+
+/// The distinct dedupe keys of the records: what the store folds on.
+fn fold_keys(records: &[AlertRecord]) -> Result<HashSet<String>, TestError> {
+    records
+        .iter()
+        .map(|record| {
+            let dedupe = record.dedupe.as_ref().ok_or("an alert of a shipped rule with a dedupe carries none")?;
+            assert_eq!(dedupe.window_ms, SHIPPED_WINDOW_MS);
+            Ok(dedupe.key.clone())
+        })
+        .collect()
+}
+
+
+fn alerts_of(events: &[String]) -> Result<(Vec<AlertRecord>, u64), TestError> {
+    let rig = shipped_rig()?;
+    let gear = gear(&rig);
+    detect_batch(&gear.detector, "a", &documents(events))?;
+    Ok((records_of(&gear.output)?, suppressed_counts(&gear.detector).values().sum()))
 }
 
 
@@ -924,5 +1018,141 @@ fn a_batch_reads_the_rules_snapshot_once() -> TestResult {
         .ok_or("no collect_alerts")?;
     assert_eq!(body.matches("current_config(&engine.rules)").count(), 1);
     assert!(!body.contains("process_event("));
+    Ok(())
+}
+
+
+#[test]
+fn shipped_five_shells_of_one_container_share_one_fold_key_and_another_container_or_host_has_its_own() -> TestResult {
+    let first: Vec<String> = (0..SHELLS)
+        .map(|number| shell(&format!("e{number}"), ("aaaaaaaaaaaa", "web"), "/bin/sh", ROOT_USER))
+        .collect();
+    let (records, suppressed) = alerts_of(&first)?;
+    assert_eq!((records.len(), suppressed), (SHELLS, 0));
+    assert!(records.iter().all(|record| record.rule_id == "container-shell-seen"));
+    let one = fold_keys(&records)?;
+    assert_eq!(one.len(), 1);
+    let other_host = shell("e8", ("aaaaaaaaaaaa", "web"), "/bin/sh", ROOT_USER).replace("\"h1\"", "\"h2\"");
+    let (others, _) = alerts_of(&[shell("e9", ("bbbbbbbbbbbb", "web"), "/bin/sh", ROOT_USER), other_host])?;
+    let apart = fold_keys(&others)?;
+    assert_eq!(apart.len(), LOG_SECOND_BATCH);
+    assert!(apart.is_disjoint(&one));
+    Ok(())
+}
+
+
+#[test]
+fn shipped_exceptions_silence_the_postgres_healthcheck_and_count_it() -> TestResult {
+    let (records, suppressed) = alerts_of(&[shell("e1", ("aaaaaaaaaaaa", POSTGRES), "/bin/sh", ROOT_USER)])?;
+    assert_eq!((rule_ids(&records), suppressed), (Vec::new(), 1));
+    Ok(())
+}
+
+
+#[test]
+fn shipped_exceptions_silence_the_clickhouse_healthcheck_and_count_it() -> TestResult {
+    let (records, suppressed) = alerts_of(&[shell("e1", ("cccccccccccc", CLICKHOUSE), "/bin/sh", CLICKHOUSE_USER)])?;
+    assert_eq!((rule_ids(&records), suppressed), (Vec::new(), 1));
+    Ok(())
+}
+
+
+#[test]
+fn shipped_exceptions_miss_by_one_field_and_the_shell_alerts() -> TestResult {
+    let nameless = shell("e1", ("aaaaaaaaaaaa", POSTGRES), "/bin/sh", ROOT_USER).replace("\"name\":\"ostyr-postgres-1\",", "");
+    let near_misses = [
+        (
+            "a program started by the postgres server",
+            shell("e1", ("aaaaaaaaaaaa", POSTGRES), "/bin/sh", POSTGRES_USER),
+        ),
+        ("bash in postgres", shell("e1", ("aaaaaaaaaaaa", POSTGRES), "/bin/bash", ROOT_USER)),
+        (
+            "another container",
+            shell("e1", ("aaaaaaaaaaaa", "ostyr-postgres-2"), "/bin/sh", ROOT_USER),
+        ),
+        ("no container name", nameless),
+        ("root in clickhouse", shell("e1", ("cccccccccccc", CLICKHOUSE), "/bin/sh", ROOT_USER)),
+        (
+            "bash in clickhouse",
+            shell("e1", ("cccccccccccc", CLICKHOUSE), "/bin/bash", CLICKHOUSE_USER),
+        ),
+        (
+            "the clickhouse user elsewhere",
+            shell("e1", ("cccccccccccc", "web"), "/bin/sh", CLICKHOUSE_USER),
+        ),
+    ];
+    near_misses.iter().try_for_each(|(name, event)| -> TestResult {
+        let (records, suppressed) = alerts_of(std::slice::from_ref(event))?;
+        assert_eq!((rule_ids(&records), suppressed), (vec!["container-shell-seen".to_owned()], 0), "{name}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn shipped_exceptions_never_silence_an_escape_tool_in_an_excepted_container() -> TestResult {
+    let same_fields = shell("e4", ("aaaaaaaaaaaa", POSTGRES), "/bin/sh", ROOT_USER).replace("\"name\":\"sh\"", "\"name\":\"nsenter\"");
+    let (records, suppressed) = alerts_of(&[
+        shell("e1", ("aaaaaaaaaaaa", POSTGRES), "/usr/bin/nsenter", ROOT_USER),
+        shell("e2", ("cccccccccccc", CLICKHOUSE), "/usr/bin/apt-get", CLICKHOUSE_USER),
+        shell("e3", ("cccccccccccc", CLICKHOUSE), "/tmp/sh", CLICKHOUSE_USER),
+        same_fields,
+    ])?;
+    assert_eq!(
+        (rule_ids(&records), suppressed),
+        (
+            [
+                "container-escape-tool-seen",
+                "container-escape-tool-seen",
+                "container-escape-tool-seen",
+                "container-shell-seen",
+                "tmp-process-seen",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            0
+        )
+    );
+    Ok(())
+}
+
+
+#[test]
+fn shipped_ids_alerts_fold_by_host_and_rule_name() -> TestResult {
+    let (same, _) = alerts_of(&[ids_alert("e1", "h1", "ET SCAN"), ids_alert("e2", "h1", "ET SCAN")])?;
+    assert_eq!((same.len(), fold_keys(&same)?.len()), (LOG_SECOND_BATCH, 1));
+    let (apart, _) = alerts_of(&[
+        ids_alert("e1", "h1", "ET SCAN"),
+        ids_alert("e2", "h2", "ET SCAN"),
+        ids_alert("e3", "h1", "ET EXPLOIT"),
+    ])?;
+    assert_eq!((apart.len(), fold_keys(&apart)?.len()), (TENANTS, TENANTS));
+    Ok(())
+}
+
+
+#[test]
+fn shipped_dedupes_are_the_two_named_ones_only() -> TestResult {
+    let rig = shipped_rig()?;
+    let rules = current_config(&rig.rules);
+    let deduped: Vec<(&str, &[String], i64)> = rules
+        .correlations
+        .iter()
+        .filter_map(|rule| {
+            rule.dedupe
+                .as_ref()
+                .map(|dedupe| (rule.id.as_str(), dedupe.key.as_slice(), dedupe.window_ms))
+        })
+        .collect();
+    let ids_key = ["host.name", "rule.name"].map(str::to_owned);
+    let shell_key = ["host.name", "container.id"].map(str::to_owned);
+    assert_eq!(
+        deduped,
+        [
+            ("ids-alert-seen", ids_key.as_slice(), SHIPPED_WINDOW_MS),
+            ("container-shell-seen", shell_key.as_slice(), SHIPPED_WINDOW_MS)
+        ]
+    );
+    assert_eq!(rules.exceptions.entries.len(), LOG_SECOND_BATCH);
     Ok(())
 }

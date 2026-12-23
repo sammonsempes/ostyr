@@ -898,6 +898,28 @@ detection_mapping_is_the_ecs_mapping() {
         && grep -qx '    gte: 1' "$CONFIG_DIR/detection-rules.yaml"
 }
 
+shell_healthcheck_containers() {
+    awk '/^  [a-z0-9]+:$/ { sub(/:$/, "", $1); service = $1 } /^      test: \["CMD-SHELL"/ { print "ostyr-" service "-1" }' "$COMPOSE_FILE" | sort
+}
+
+exception_values() {
+    grep -A 1 -x "      - field: $1" "$CONFIG_DIR/detection-exceptions.yaml" | sed -n 's/^        value: //p' | sort
+}
+
+detection_exceptions_are_narrow() {
+    local file="$CONFIG_DIR/detection-exceptions.yaml"
+    grep -qx 'name: ostyr' "$COMPOSE_FILE" && grep -qx 'exceptions_file: /etc/ostyr/detection-exceptions.yaml' "$CONFIG_DIR/detection.yaml" \
+        && test -n "$(shell_healthcheck_containers)" && test "$(exception_values container.name)" == "$(shell_healthcheck_containers)" \
+        && test "$(exception_values process.executable | xargs)" == '/bin/sh /bin/sh' && test "$(exception_values process.real_user.id | xargs)" == '0 101' \
+        && test "$(grep -c '^  - rule: ' "$file")" -eq 2 && test "$(grep -cx '  - rule: container-shell' "$file")" -eq 2 && test "$(grep -c '      - field: ' "$file")" -eq 6
+}
+
+detection_dedupes_are_the_two_named() {
+    local rules="$CONFIG_DIR/detection-rules.yaml"
+    test "$(grep -A 2 -x '  dedupe:' "$rules" | xargs)" == 'dedupe: key: [host.name, rule.name] window_seconds: 3600 -- dedupe: key: [host.name, container.id] window_seconds: 3600' \
+        && test "$(grep -c 'dedupe:' "$rules")" -eq 2
+}
+
 detection_has_the_v0_rule() {
     local rules="$CONFIG_DIR/detection-rules.yaml"
     grep -qx '    ProcessName: whoami' "$rules" && grep -qx 'id: whoami-run' "$rules" && grep -qx 'id: whoami-run-seen' "$rules" && grep -qx '    - whoami-run' "$rules" \
@@ -2472,6 +2494,24 @@ command_recovery_message_works() {
     [[ "$outcome" -eq 0 ]]
 }
 
+change_last_digit() {
+    sed -i "$2{s/0\$/1/;t;s/[0-9a-f]\$/0/}" "$1"
+}
+
+last_digit_always_changes() {
+    local work digit changed outcome=0
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/last-digit.XXXXXX")"
+    for digit in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+        printf 'first: %s\n    public_key: ab%s\n' "$digit" "$digit" >"$work/key"
+        change_last_digit "$work/key" 2
+        changed="$(sed -n 's/^    public_key: ab\([0-9a-f]\)$/\1/p' "$work/key")"
+        [[ -n "$changed" && "$changed" != "$digit" && "$(head -n 1 "$work/key")" == "first: $digit" ]] || outcome=1
+    done
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
 routine_upgrade_is_checked() {
     local work outcome=0 secrets legacy_sum seed_sum before after old_inode log
     mkdir -p "$COMPOSE_DIR/../../target"
@@ -2517,7 +2557,7 @@ routine_upgrade_is_checked() {
     grep -qF 'is not the keys file init.sh writes for the seed' "$work/edited.log" || outcome=1
     [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" && ! -e "$secrets/command_policy_seed" ]] || outcome=1
     cp "$work/legacy.yaml" "$secrets/command-keys.yaml"
-    sed -i '4s/[0-9a-f]$/0/' "$secrets/command-keys.yaml"
+    change_last_digit "$secrets/command-keys.yaml" 4
     legacy_sum="$(cksum "$secrets/command-keys.yaml")"
     ! bash "$work/init.sh" refuse.example >"$work/edited2.log" 2>&1 || outcome=1
     [[ "$(cksum "$secrets/command-keys.yaml")" == "$legacy_sum" && ! -e "$secrets/command_update_seed" ]] || outcome=1
@@ -3864,6 +3904,8 @@ expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsi
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
 expect "the detection settings file names its own NATS user, durable and the postgres sink" detection_file_uses_its_own_nats_user
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping
+expect "the detection exceptions name exactly the containers whose healthcheck is a CMD-SHELL, each with its shell and user, on container-shell only" detection_exceptions_are_narrow
+expect "only ids-alert-seen and container-shell-seen fold repeats, by host and rule name and by host and container, for an hour" detection_dedupes_are_the_two_named
 expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by, and five group-by lines in all" detection_has_the_v0_rule
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
@@ -3891,6 +3933,7 @@ expect "the platform NATS password is mounted only into the platform service and
 expect "the routine public key derivation matches RFC 8032 vectors 1 to 3 and takes the seed from the checked text" routine_derivation_matches_rfc8032
 expect "a routine public key derivation failure stops the real init.sh before any routine file is linked" routine_derivation_failure_stops_init
 expect "the real init.sh makes the routine seed and keys file once and refuses every altered pair on a rerun" routine_pair_is_checked_on_rerun
+expect "the edited key of the upgrade check differs from the real one whatever its last digit" last_digit_always_changes
 expect "an upgrade from the routine-only file keeps the routine seed and window, makes the missing seeds, replaces the keys file and refuses any edited old file untouched" routine_upgrade_is_checked
 expect "a set of command files with one missing is refused by a message that names all four files, the platform recreate and the bundle reinstall, and removing exactly those files makes the next run succeed" command_recovery_message_works
 expect "the routine seed and keys file reach only the platform and the module file and NATS settings name them" routine_pair_wiring_is_exact
