@@ -29,6 +29,14 @@ pub type SearchPathFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output
 pub type SearchPathRead<'a> = dyn FnMut() -> SearchPathFuture<'a> + Send + 'a;
 
 
+/// A namespace and its embedded migrations.
+pub type PlanEntry<'a> = (&'a str, &'a [crate::migrate::Migration]);
+
+
+/// Each namespace of a plan with the versions this call applied.
+pub type AppliedPlan<'a> = Vec<(&'a str, Vec<String>)>;
+
+
 pub type PauseFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 

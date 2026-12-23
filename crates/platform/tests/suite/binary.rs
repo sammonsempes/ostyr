@@ -45,7 +45,7 @@ pub const CLOSED_PORT: u16 = 1;
 const PG_PASSWORD: &str = "p";
 
 
-const SERVING_MARKER: &str = "\"serving\"";
+pub const SERVING_MARKER: &str = "\"serving\"";
 
 
 const READ_REQUEST: &str = "GET /alerts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -231,7 +231,7 @@ pub fn refused_with(output: &Output, marker: &str) -> Result<(), TestError> {
 }
 
 
-fn serving_address(line: &str) -> Result<Option<SocketAddr>, TestError> {
+pub fn serving_address(line: &str) -> Result<Option<SocketAddr>, TestError> {
     if line.contains(SERVING_MARKER) {
         let json: Value = serde_json::from_str(line)?;
         Ok(Some(json.get("address").and_then(Value::as_str).ok_or("no address")?.parse()?))
@@ -251,7 +251,7 @@ fn address_of(reader: &mut BufReader<ChildStdout>) -> Result<SocketAddr, TestErr
 }
 
 
-fn status_line(address: SocketAddr) -> Result<String, TestError> {
+pub fn status_line(address: SocketAddr) -> Result<String, TestError> {
     let mut stream = TcpStream::connect(address)?;
     stream.write_all(READ_REQUEST.as_bytes())?;
     let mut reply = String::new();
@@ -260,7 +260,7 @@ fn status_line(address: SocketAddr) -> Result<String, TestError> {
 }
 
 
-fn interrupt(child: &Child) -> TestResult {
+pub fn interrupt(child: &Child) -> TestResult {
     let status = Command::new("kill").arg("-INT").arg(child.id().to_string()).status()?;
     assert!(status.success());
     Ok(())
@@ -706,8 +706,8 @@ const LEGACY_COUNT_SQL: &str = "count(*)::text FROM cmdb_identity_keys";
 const START_HANG_GUARD: Duration = Duration::from_secs(120);
 
 
-struct Guarded {
-    child: Child,
+pub struct Guarded {
+    pub child: Child,
     disarm: Sender<()>,
     _guard: JoinHandle<()>,
 }
@@ -728,7 +728,7 @@ impl Drop for Guarded {
 }
 
 
-fn guarded_start(module_file: &Path) -> Result<Guarded, TestError> {
+pub fn guarded_start(module_file: &Path) -> Result<Guarded, TestError> {
     let child = Command::new(PROGRAM)
         .arg(module_file)
         .stdin(Stdio::null())

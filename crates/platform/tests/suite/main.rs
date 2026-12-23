@@ -22,6 +22,8 @@ mod commands_unit;
 #[cfg(unix)]
 mod cost;
 #[cfg(unix)]
+mod cut_migration;
+#[cfg(unix)]
 mod desktop_claim;
 #[cfg(unix)]
 mod events;

@@ -5,8 +5,8 @@ use crate::query::client_with;
 use crate::types::Handler;
 use core_pg::error::PgError;
 use core_pg::migrate::{
-    check_search_paths, cut_signature, cut_sql, digest_of, functions_sql, migrate, migrate_now, read_search_paths, real_pause, wait_for_search_paths,
-    Migration, CUT_MARKER, MAX_APPLIED_ROWS, MAX_ROW_CHARS, MAX_SIGNATURE_CHARS,
+    check_search_paths, cut_signature, cut_sql, digest_of, functions_sql, migrate, migrate_now, migrate_plan, read_search_paths, real_pause,
+    wait_for_search_paths, Migration, CUT_MARKER, MAX_APPLIED_ROWS, MAX_ROW_CHARS, MAX_SIGNATURE_CHARS,
 };
 use core_pg::types::{PauseFn, PauseFuture, SearchPathFuture};
 use std::convert::Infallible;
@@ -288,6 +288,10 @@ const LOGGED_LINES: usize = 3;
 const TWO_READS: usize = 2;
 
 
+/// Lets a start that does not pause read again before the clock moves; a start that pauses passes whatever this lasts.
+const BEFORE_THE_CLOCK_MOVES: Duration = Duration::from_secs(1);
+
+
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
@@ -515,6 +519,7 @@ async fn migrate_waits_and_starts_after_the_repair() -> Result<(), Box<dyn Error
     let starting = migrate(&client, NAMESPACE, &embedded, DEADLINE);
     let moving = async {
         waiting.notified().await;
+        sleep(BEFORE_THE_CLOCK_MOVES).await;
         pause();
         advance(PAUSE).await;
         resume();
@@ -532,7 +537,12 @@ async fn migrate_waits_and_starts_after_the_repair() -> Result<(), Box<dyn Error
     let statements = drain(&mut fake.statements);
     assert_eq!(statements.iter().filter(|statement| *statement == &sql).count(), TWO_READS);
     assert_eq!(statements.last(), Some(&sql));
-    assert!(text_of(&text).contains("function search paths repaired, starting namespace=\"store\" reads=2"));
+    let log = text_of(&text);
+    assert!(
+        log.contains("function search paths repaired, starting namespace=\"store\" reads=2"),
+        "{log}"
+    );
+    assert!(!log.contains("waited_secs=0"), "{log}");
     Ok(())
 }
 
@@ -546,5 +556,111 @@ async fn migrate_now_refuses_at_the_first_read() -> Result<(), Box<dyn Error>> {
     let statements = drain(&mut fake.statements);
     assert_eq!(statements.iter().filter(|statement| *statement == &sql).count(), 1);
     assert_eq!(statements.last(), Some(&sql));
+    Ok(())
+}
+
+
+const OTHER: &str = "other";
+
+
+const REPAIR: Migration = Migration {
+    version: "0002_repair",
+    sql: "SELECT 'repair';",
+};
+
+
+/// `f(text)` is bad until `REPAIR` is recorded; a statement that holds `failing` answers a server error.
+fn repaired_by_the_plan(failing: &'static str) -> Handler {
+    let repaired = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&repaired);
+    let inner = handler_of(false, move || {
+        let setting = if seen.load(Ordering::SeqCst) { GOOD } else { "" };
+        Reply::Rows(vec![function("f(text)", setting)])
+    });
+    Arc::new(move |sql| {
+        if sql.contains(failing) {
+            Reply::Error("42501")
+        } else {
+            repaired.fetch_or(sql.contains(REPAIR.sql), Ordering::SeqCst);
+            inner(sql)
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn a_plan_applies_every_namespace_before_its_one_check() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(repaired_by_the_plan("no such statement")).await?;
+    let plan: &[(&str, &[Migration])] = &[(NAMESPACE, &[FIRST]), (OTHER, &[FIRST, REPAIR])];
+    let applied = timeout(HANG_GUARD, migrate_plan(&client, plan, DEADLINE)).await??;
+    let expected = [
+        (NAMESPACE, vec![FIRST.version.to_owned()]),
+        (OTHER, vec![FIRST.version.to_owned(), REPAIR.version.to_owned()]),
+    ];
+    assert_eq!(applied, expected);
+    let sql = functions_sql();
+    let statements = drain(&mut fake.statements);
+    let inserts: Vec<bool> = statements
+        .iter()
+        .filter(|statement| statement.contains("INSERT INTO public.schema_migrations"))
+        .map(|statement| statement.contains("('store', "))
+        .collect();
+    assert_eq!(inserts, [true, false, false]);
+    assert_eq!(statements.iter().filter(|statement| *statement == &sql).count(), 1);
+    assert_eq!(statements.last(), Some(&sql));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_plan_stops_at_its_first_error_and_reads_no_function() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(repaired_by_the_plan("('other', ")).await?;
+    let plan: &[(&str, &[Migration])] = &[(NAMESPACE, &[FIRST]), (OTHER, &[FIRST]), ("third", &[REPAIR])];
+    let result = timeout(HANG_GUARD, migrate_plan(&client, plan, DEADLINE)).await?;
+    assert!(matches!(&result, Err(PgError::MigrationDenied { namespace, version }) if namespace == OTHER && version == FIRST.version));
+    let statements = drain(&mut fake.statements);
+    assert!(statements.iter().any(|statement| statement.contains("('store', ")));
+    assert!(statements
+        .iter()
+        .all(|statement| !statement.contains("third") && statement != &functions_sql()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_plan_that_repairs_nothing_waits_and_names_its_namespaces() -> Result<(), Box<dyn Error>> {
+    let (dispatch, text, waiting) = capture();
+    let _guard = set_default(&dispatch);
+    let (client, _fake, _dir) = client_with(handler(true, Reply::Rows(vec![function("f(text)", "")]))).await?;
+    let plan: &[(&str, &[Migration])] = &[(NAMESPACE, &[FIRST]), (OTHER, &[])];
+    let starting = migrate_plan(&client, plan, DEADLINE);
+    let served = timeout(HANG_GUARD, async {
+        tokio::select! {
+            result = starting => Some(result.map(|_applied| ())),
+            () = waiting.notified() => None,
+        }
+    })
+    .await?;
+    assert!(served.is_none(), "{served:?}");
+    let log = text_of(&text);
+    assert!(log.contains("namespace=\"store,other\"") && log.contains("f(text)"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_empty_plan_still_checks_the_functions() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(handler(true, Reply::Rows(vec![function("f(text)", GOOD)]))).await?;
+    assert!(migrate_plan(&client, &[], DEADLINE).await?.is_empty());
+    assert_eq!(drain(&mut fake.statements).last(), Some(&functions_sql()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_plan_whose_function_read_fails_is_refused() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(handler(true, Reply::Error("42501"))).await?;
+    let result = timeout(HANG_GUARD, migrate_plan(&client, &[(NAMESPACE, &[FIRST])], DEADLINE)).await?;
+    assert!(matches!(&result, Err(PgError::Server { code, .. }) if code == "42501"));
     Ok(())
 }

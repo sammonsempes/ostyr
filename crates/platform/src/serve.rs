@@ -49,7 +49,7 @@ use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 #[cfg(unix)]
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
-use core_pg::migrate::migrate;
+use core_pg::migrate::migrate_plan;
 use core_pg::scope::tenant_scope;
 use oncall::silence_file::open_live_silences;
 use risk_score::weights::{weights_loader, weights_state};
@@ -338,8 +338,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
     #[cfg(windows)]
     let phishing = phishing_files.as_ref().map(|_files| crate::phishing_unsupported::PhishingRuntime);
     let held = lease(&engine, &start_permits()).await?;
-    for (namespace, migrations) in migration_plan(&modules) {
-        let applied = migrate(&held.client, namespace, migrations, held.deadline).await?;
+    for (namespace, applied) in migrate_plan(&held.client, &migration_plan(&modules), held.deadline).await? {
         tracing::info!(namespace, applied = applied.len(), "migrations checked");
     }
     if modules.contains(&Module::Cmdb) {

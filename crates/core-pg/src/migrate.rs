@@ -2,7 +2,7 @@ use crate::error::reduce;
 use crate::error::PgError;
 use crate::query::{column_text, execute_script, global_query, timed_script, timeout_millis};
 use crate::settings::MAX_DEADLINE_SECS;
-use crate::types::{PauseFn, PauseFuture, SearchPathRead};
+use crate::types::{AppliedPlan, PauseFn, PauseFuture, PlanEntry, SearchPathRead};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::time::{sleep, timeout, Instant};
@@ -330,7 +330,7 @@ pub fn cut_signature(signature: &str) -> String {
 }
 
 
-/// Refuses every function whose stored `search_path` is not exactly the required text; at most `MAX_NAMED_FUNCTIONS` are named, the count is exact.
+/// Refuses every function whose stored `search_path` is not the required text; names `MAX_NAMED_FUNCTIONS` at most, the count is exact.
 pub fn check_search_paths(functions: &[(String, String)]) -> Result<(), PgError> {
     let bad: Vec<String> = functions
         .iter()
@@ -510,7 +510,7 @@ pub async fn ensure_record_table(client: &Client, deadline: Duration) -> Result<
 }
 
 
-/// One migration under the migration deadline, which the server enforces; the client waits `MIGRATION_CLIENT_MARGIN` longer, only to name the failure.
+/// One migration under the deadline the server enforces; the client waits `MIGRATION_CLIENT_MARGIN` longer, only to name the failure.
 pub async fn run_migration(client: &Client, namespace: &str, migration: &Migration, deadline: Duration) -> Result<(), PgError> {
     let limit = migration_deadline(deadline);
     let script = timed_script(&migration_script(namespace, migration, deadline)?, limit);
@@ -578,11 +578,22 @@ async fn apply_migrations(client: &Client, namespace: &str, embedded: &[Migratio
 }
 
 
-/// For a service's start: applies the pending migrations, then waits until every function of `public` has the required search path.
+/// For a service's start: applies every namespace in order, then waits once, so a repair that a later namespace holds always runs first.
+pub async fn migrate_plan<'a>(client: &Client, plan: &[PlanEntry<'a>], deadline: Duration) -> Result<AppliedPlan<'a>, PgError> {
+    let mut applied = Vec::with_capacity(plan.len());
+    for (namespace, embedded) in plan {
+        applied.push((*namespace, apply_migrations(client, namespace, embedded, deadline).await?));
+    }
+    let namespaces = plan.iter().map(|(namespace, _embedded)| *namespace).collect::<Vec<&str>>().join(",");
+    wait_for_search_paths(&namespaces, &mut || Box::pin(read_search_paths(client, deadline)), real_pause).await?;
+    Ok(applied)
+}
+
+
+/// `migrate_plan` for a service of one namespace.
 pub async fn migrate(client: &Client, namespace: &str, embedded: &[Migration], deadline: Duration) -> Result<Vec<String>, PgError> {
-    let done = apply_migrations(client, namespace, embedded, deadline).await?;
-    wait_for_search_paths(namespace, &mut || Box::pin(read_search_paths(client, deadline)), real_pause).await?;
-    Ok(done)
+    let applied = migrate_plan(client, &[(namespace, embedded)], deadline).await?;
+    Ok(applied.into_iter().flat_map(|(_namespace, versions)| versions).collect())
 }
 
 

@@ -1,4 +1,4 @@
-//! Lab tool. `search_path_probe <pg.yaml>` starts as a service does (one small migration, then the function check), logs on stderr and prints the outcome on stdout.
+//! Lab tool. `search_path_probe <pg.yaml>` starts as a service does (one migration, then the function check); log on stderr, outcome on stdout.
 
 use core_pg::connect::connect;
 use core_pg::migrate::{migrate, Migration};

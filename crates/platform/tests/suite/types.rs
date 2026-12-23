@@ -8,6 +8,11 @@ pub type TestResult = Result<(), TestError>;
 pub type StandHandle = std::thread::JoinHandle<std::io::Result<Vec<String>>>;
 
 
+/// Namespace and applied count of each "migrations checked" line.
+#[cfg(unix)]
+pub type Checked = Vec<(String, u64)>;
+
+
 pub type Captured = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
 
