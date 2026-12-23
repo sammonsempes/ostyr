@@ -46,6 +46,9 @@ readonly KEY_TEXT='AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE='
 readonly RENDEZVOUS=hbbs.example.test:21116
 readonly RELAY=10.20.30.41:21117
 readonly INSTALL_FAKE="$HARNESS/install-fake.sh"
+readonly HANG_GUARD_SECONDS=90
+readonly RD_UNIT=ostyr-rd-endpoint.service
+readonly RD_STATE_CALL='show -p ActiveState --value ostyr-rd-endpoint.service'
 readonly EXPECTED_UNIT='[Unit]
 Description=Ostyr remote desktop endpoint
 After=network-online.target
@@ -111,7 +114,7 @@ fresh_root() {
     case_number=$((case_number + 1))
     ROOT="$HARNESS/root-$case_number"
     rm -rf "$ROOT"
-    mkdir -p "$ROOT/usr/bin" "$ROOT/etc/systemd/system"
+    mkdir -p "$ROOT/usr/bin" "$ROOT/etc/systemd/system" "$ROOT/run"
     chmod 0755 "$ROOT" "$ROOT/usr" "$ROOT/usr/bin" "$ROOT/etc" "$ROOT/etc/systemd" "$ROOT/etc/systemd/system"
 }
 
@@ -121,9 +124,24 @@ stub_tools() {
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 echo "$*" >>"$root/systemctl.log"
 unit="${*: -1}"
+lost() {
+    local left
+    left="$(cat "$root/lost-$1-$unit" 2>/dev/null || echo 0)"
+    if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) >"$root/lost-$1-$unit"
+        echo "$2: Connection reset by peer" >&2
+        exit 1
+    fi
+}
 case "$1" in
     show)
+        if [ "$3 $4" = 'ActiveState --value' ]; then
+            lost show 'Failed to get properties'
+            if [ -e "$root/active-$unit" ]; then echo active; else echo inactive; fi
+            exit 0
+        fi
         case "$unit:$3" in
+            ostyr-agent-linux.service:ActiveState) if [ -e "$root/active-$unit" ]; then printf 'MainPID=111\nNRestarts=0\nActiveState=active\n'; else printf 'MainPID=0\nNRestarts=0\nActiveState=inactive\n'; fi ;;
             ostyr-rd-endpoint.service:LoadState) if [ -e "$root/etc/systemd/system/ostyr-rd-endpoint.service" ]; then echo loaded; else echo not-found; fi ;;
             ostyr-rd-endpoint.service:FragmentPath) echo /etc/systemd/system/ostyr-rd-endpoint.service ;;
             *:NeedDaemonReload) echo no ;;
@@ -132,12 +150,14 @@ case "$1" in
             *) echo ;;
         esac
         ;;
-    is-active) [ -e "$root/active-$unit" ] ;;
+    is-active) lost show 'Failed to retrieve unit state'; [ -e "$root/active-$unit" ] ;;
     is-enabled) grep -Fxq "enable $unit" "$root/systemctl.log" ;;
+    enable) lost enable 'Failed to enable unit' ;;
+    daemon-reload) if [ "$(grep -Fxc daemon-reload "$root/systemctl.log")" -gt "$(cat "$root/reloads-before-loss" 2>/dev/null || echo 1000)" ]; then lost reload 'Reload daemon failed'; fi ;;
     start) : >"$root/active-$unit" ;;
     stop)
         echo "stop saw: $(head -n 1 "$root/root/.config/rustdesk/RustDesk.toml" 2>/dev/null || true)" >>"$root/systemctl.log"
-        rm -f "$root/active-$unit"
+        [ -e "$root/unstoppable" ] || rm -f "$root/active-$unit"
         ;;
 esac
 STUB
@@ -490,6 +510,87 @@ uninstall_leaves_nothing() {
         [ -e "$ROOT/etc/ostyr/agent.yaml" ]
 }
 
+prepare_quick() {
+    install_good || return 1
+    sed -E 's/^( +)sleep "\$(SYSTEMCTL|RD_STOP)_WAIT_SECONDS"$/\1echo "pause $\2_WAIT_SECONDS" >>"$DEST\/systemctl.log"/' "$INSTALL_FAKE" >"$HARNESS/install-quick.sh"
+    chmod 0755 "$HARNESS/install-quick.sh"
+    : >"$ROOT/systemctl.log"
+}
+
+quick_uninstall() {
+    AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$HARNESS/install-quick.sh" --uninstall-remote-desktop >"$HARNESS/last.out" 2>&1
+}
+
+quick_install() {
+    AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$HARNESS/install-quick.sh" --with-remote-desktop "$FAKE_BINARY" "$RENDEZVOUS" "$RELAY" "$KEY_FILE" "$STAGE" "$GOOD" "$DIGEST" \
+        >"$HARNESS/last.out" 2>&1
+}
+
+logged_times() {
+    [ "$(grep -Fxc -- "$2" "$ROOT/systemctl.log")" -eq "$1" ]
+}
+
+uninstall_stops_after_a_lost_connection() {
+    prepare_quick || return 1
+    echo 2 >"$ROOT/lost-show-$RD_UNIT"
+    quick_uninstall && logged_times 1 "stop $RD_UNIT" && logged_times 2 'pause 3' && [ ! -e "$ROOT/active-$RD_UNIT" ]
+}
+
+uninstall_with_no_state_removes_nothing() {
+    prepare_quick || return 1
+    echo 1000 >"$ROOT/lost-show-$RD_UNIT"
+    ! quick_uninstall && logged_times 10 "$RD_STATE_CALL" && logged_times 0 "stop $RD_UNIT" && [ -e "$ROOT/opt/ostyr/rd-endpoint/rustdesk" ] && [ -e "$ROOT/etc/ostyr/rd-peer-id" ] &&
+        grep -Fxq "agent-linux-install: systemd did not give the state of $RD_UNIT (a system update may be running): nothing was removed, run the same command again" "$HARNESS/last.out"
+}
+
+uninstall_reload_is_named() {
+    prepare_quick || return 1
+    echo 0 >"$ROOT/reloads-before-loss"
+    echo 1000 >"$ROOT/lost-reload-daemon-reload"
+    ! quick_uninstall && logged_times 10 daemon-reload && [ ! -e "$ROOT/opt/ostyr" ] &&
+        grep -Fxq 'agent-linux-install: systemd did not accept daemon-reload (a system update may be running): the endpoint is stopped and its files are removed, run the same command again' "$HARNESS/last.out" || return 1
+    echo 0 >"$ROOT/lost-reload-daemon-reload"
+    quick_uninstall && grep -Fxq 'remote desktop endpoint removed' "$HARNESS/last.out"
+}
+
+install_stops_after_a_lost_connection() {
+    prepare_quick || return 1
+    echo 2 >"$ROOT/lost-show-$RD_UNIT"
+    quick_install && logged_times 1 "stop $RD_UNIT" && logged_times 2 'pause 3' && logged_times 1 "start $RD_UNIT"
+}
+
+install_with_no_state_is_named() {
+    local before
+    prepare_quick || return 1
+    before="$(cat "$(toml_file)")"
+    echo 1000 >"$ROOT/lost-show-$RD_UNIT"
+    ! quick_install && logged_times 10 "$RD_STATE_CALL" && logged_times 0 "stop $RD_UNIT" && [ "$(cat "$(toml_file)")" = "$before" ] &&
+        grep -Fxq "agent-linux-install: systemd did not give the state of $RD_UNIT (a system update may be running): the agent is installed and the endpoint is unchanged, run the same command again" "$HARNESS/last.out"
+}
+
+install_calls_are_repeated() {
+    prepare_quick || return 1
+    echo 1 >"$ROOT/reloads-before-loss"
+    echo 2 >"$ROOT/lost-reload-daemon-reload"
+    echo 2 >"$ROOT/lost-enable-$RD_UNIT"
+    quick_install && logged_times 4 daemon-reload && logged_times 3 "enable $RD_UNIT" && logged_times 1 "start $RD_UNIT"
+}
+
+install_call_never_accepted() {
+    local verb="$1" unit="$2"
+    prepare_quick || return 1
+    echo 1 >"$ROOT/reloads-before-loss"
+    echo 1000 >"$ROOT/lost-$unit"
+    ! quick_install && logged_times 0 "start $RD_UNIT" &&
+        grep -Fxq "agent-linux-install: systemd did not accept $verb (a system update may be running): the files are in place, run the same command again" "$HARNESS/last.out"
+}
+
+unit_that_never_stops_is_named() {
+    prepare_quick || return 1
+    : >"$ROOT/unstoppable"
+    ! quick_install && logged_times 1 "stop $RD_UNIT" && logged_times 30 'pause 1' && grep -Fxq "agent-linux-install: $RD_UNIT did not stop" "$HARNESS/last.out"
+}
+
 uninstall_twice_is_clean() {
     fresh_root
     stub_tools
@@ -548,6 +649,13 @@ run_mutants() {
     mutant_run keep-renders-again 'byte for byte' 's/RD_KEEP_PEER_ID" -eq 0 \]; then render_rd_id_toml/RD_KEEP_PEER_ID" -ge 0 ]; then render_rd_id_toml/;s/RD_KEEP_PEER_ID" -eq 0 \]; then place_file/RD_KEEP_PEER_ID" -ge 0 ]; then place_file/' || bad=1
     mutant_run keep-no-config-check 'huge config|no key pair' 's/^    \[ "$RD_KEEP_PEER_ID" -eq 0 \] || check_rd_kept_config$/    :/' || bad=1
     mutant_run key-text-printed 'no key text' 's/^    rm -f "$RD_RENDER\/device.pem"$/    echo "$RD_KEY_PAIR_LINE"/' || bad=1
+    mutant_run uninstall-reads-is-active 'uninstall stops the endpoint after two lost' 's/if unit_is_running "$RD_UNIT_NAME" "nothing was removed"; then/if "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then/' || bad=1
+    mutant_run uninstall-ignores-no-state 'cannot read the state removes nothing' 's/if unit_is_running "$RD_UNIT_NAME" "nothing was removed"; then/if (unit_is_running "$RD_UNIT_NAME" "nothing was removed"); then/' || bad=1
+    mutant_run stop-reads-is-active 'install stops the old endpoint after two lost' 's/if service_managed \&\& unit_is_running "$RD_UNIT_NAME" "$facts"; then/if service_managed \&\& "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then/' || bad=1
+    mutant_run stop-never-checked 'never stops is named' '/^        ! unit_is_running "$RD_UNIT_NAME" "$facts" || fail/d' || bad=1
+    mutant_run reload-once 'daemon-reload and enable are repeated' 's/systemd_accepts "the files are in place" daemon-reload$/"$SYSTEMCTL" daemon-reload/' || bad=1
+    mutant_run enable-once 'daemon-reload and enable are repeated' 's/systemd_accepts "the files are in place" enable /"$SYSTEMCTL" enable /' || bad=1
+    mutant_run uninstall-reload-once 'uninstall whose daemon-reload is always lost' 's/systemd_accepts "the endpoint is stopped and its files are removed" daemon-reload/"$SYSTEMCTL" daemon-reload/' || bad=1
     [ "$bad" -eq 0 ]
 }
 
@@ -633,6 +741,15 @@ expect "a second run with the unit up stops it before the config is rewritten an
 expect "the flag without a bundle is refused" flag_needs_bundle_refused
 expect "--restart-running comes before the flag and is accepted" flag_with_restart_running_accepted
 expect "the uninstall removes unit, binary, config, logs and peer id and keeps /tmp, /run/user and other homes" uninstall_leaves_nothing
+expect "busy: the uninstall stops the endpoint after two lost connections" uninstall_stops_after_a_lost_connection
+expect "busy: an uninstall that cannot read the state removes nothing" uninstall_with_no_state_removes_nothing
+expect "busy: an uninstall whose daemon-reload is always lost is named, a rerun ends it" uninstall_reload_is_named
+expect "busy: an install stops the old endpoint after two lost connections" install_stops_after_a_lost_connection
+expect "busy: an install that cannot read the endpoint state is named, its files unchanged" install_with_no_state_is_named
+expect "busy: the endpoint's daemon-reload and enable are repeated" install_calls_are_repeated
+expect "busy: an endpoint daemon-reload always lost is named" install_call_never_accepted daemon-reload reload-daemon-reload
+expect "busy: an endpoint enable always lost is named" install_call_never_accepted enable "enable-$RD_UNIT"
+expect "busy: an endpoint that never stops is named" unit_that_never_stops_is_named
 expect "the uninstall on a clean root succeeds" uninstall_twice_is_clean
 expect "the uninstall refuses an extra argument" uninstall_extra_argument_refused
 expect "the uninstall removes a symlinked config directory and leaves its target" uninstall_keeps_symlink_target

@@ -10,7 +10,7 @@
 # With a bundle (T1054, backlog/V0.md) the bundle is checked like the stage and copied to its own root 0700 directory: exactly agent.crt agent.key
 # platform-ca.pem enrol.yaml, the manifest digest recomputed on the copy, enrol.yaml by regexes, certificate and key cross-checked with openssl. Only when
 # stage and bundle are valid is anything written: the settings, the credentials, /var/lib/ostyr-agent and the ostyr-agent-linux.service unit, and the
-# service is started; a running refuse-stop agent keeps its old binary unless --restart-running (first argument) kills it for systemd to restart. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
+# service is started; one lock in /run/ostyr-agent-install serialises every run, the uninstall included (LA4CU1); a running refuse-stop agent keeps its old binary unless --restart-running (first argument) kills it for systemd to restart. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
@@ -62,12 +62,16 @@ readonly STAGE_ARG="${1:-}"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
 readonly DEST="${AGENT_INSTALL_ROOT:-}"
-readonly WORK_PARENT=/run
+readonly WORK_DIR="$DEST/run/ostyr-agent-install"
+readonly LOCK_FILE="$WORK_DIR/lock"
+readonly OLD_WORK_NAMES=(ostyr-agent-install ostyr-bundle-install)
 readonly MAX_ENTRY_BYTES=134217728
 readonly OBJECT_DIR=/usr/lib/ostyr/ebpf
 readonly BINARY=/usr/local/bin/ostyr-agent-linux
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly PROC_DIR="$DEST/proc"
+readonly FLOCK_PROGRAM=/usr/bin/flock
+readonly TIMEOUT_PROGRAM=/usr/bin/timeout
 readonly OPENSSL=/usr/bin/openssl
 readonly JOURNALCTL_PROGRAM=/usr/bin/journalctl
 readonly DPKG_QUERY_PROGRAM=/usr/bin/dpkg-query
@@ -86,9 +90,14 @@ readonly MAX_DNS_BYTES=253
 readonly MAX_OCTET=255
 readonly MAX_PORT=65535
 readonly START_WAIT_SECONDS=3
+readonly START_ATTEMPTS=10
 readonly RESTART_WAIT_ATTEMPTS=20
 readonly RESTART_POLL_SECONDS=1
+readonly SYSTEMCTL_ATTEMPTS=10
+readonly SYSTEMCTL_WAIT_SECONDS=3
+readonly SYSTEMCTL_TIMEOUT_SECONDS=30
 readonly OLD_BINARY_LINE="ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop"
+readonly NOT_STARTED_LINE="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
 readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml, plus an optional command-keys.yaml'
 readonly BUNDLE_REQUIRED='agent.crt agent.key platform-ca.pem enrol.yaml'
 readonly KEYS_NAME=command-keys.yaml
@@ -105,6 +114,9 @@ readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
 readonly MARKER_RE='^[0-9a-f]{64}$'
 HAS_KEYS=0
+UNIT_RUNNING=0
+READ_PUBLIC_KEYS=()
+READ_NOT_BEFORE=()
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
 readonly EXPECTED_SUMS='usr/lib/ostyr/ebpf/LICENSE-exec.o
 usr/lib/ostyr/ebpf/exec.o
@@ -167,6 +179,35 @@ quoted() {
     printf '%q' "$1"
 }
 
+take_install_lock() {
+    [ ! -L "$WORK_DIR" ] || fail "$(quoted "$WORK_DIR") is a symbolic link"
+    [ -e "$WORK_DIR" ] || mkdir -m 0700 -- "$WORK_DIR" || [ -d "$WORK_DIR" ] || fail "cannot create $(quoted "$WORK_DIR")"
+    { [ -d "$WORK_DIR" ] && [ "$(stat -c '%u %a' "$WORK_DIR")" = '0 700' ]; } || fail "$(quoted "$WORK_DIR") is not a root 0700 directory"
+    [ ! -L "$LOCK_FILE" ] || fail "$(quoted "$LOCK_FILE") is a symbolic link"
+    [ -e "$LOCK_FILE" ] || (umask 077 && : >>"$LOCK_FILE") || fail "cannot create $(quoted "$LOCK_FILE")"
+    { [ -f "$LOCK_FILE" ] && [ "$(stat -c '%u %h %a' "$LOCK_FILE")" = '0 1 600' ]; } || fail "$(quoted "$LOCK_FILE") is not a regular root 0600 file with one link"
+    exec 9>>"$LOCK_FILE"
+    "$FLOCK_PROGRAM" -n 9 || fail "another install.sh is running: run the same command again later"
+}
+
+remove_dead_runs() {
+    find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf --one-file-system -- {} + ||
+        fail "cannot remove what an interrupted run left in $(quoted "$WORK_DIR")"
+}
+
+name_old_work_directories() {
+    local name path
+    local names=""
+    for name in "${OLD_WORK_NAMES[@]}"; do
+        for path in "$DEST/run/$name".??????; do
+            if [ -e "$path" ] || [ -L "$path" ]; then names="$names $(quoted "$path")"; fi
+        done
+    done
+    if [ -n "$names" ]; then
+        echo "agent-linux-install: warning: left by an older install.sh, never removed here (see 'One run at a time' in README.md):$names" >&2
+    fi
+}
+
 refuse_unsafe_ancestors() {
     local directory="$1"
     local owner mode
@@ -227,31 +268,45 @@ number_is_below() {
     [ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ $1 < $2 ]]; }
 }
 
+check_keys_bytes() {
+    local file="$1" label="$2"
+    [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$label is larger than $MAX_KEYS_BYTES bytes"
+    [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$label holds a byte outside the allowed set"
+}
+
+read_keys() {
+    local file="$1" label="$2" count="$3"
+    local j base not_before not_after
+    local -a lines
+    READ_PUBLIC_KEYS=()
+    READ_NOT_BEFORE=()
+    mapfile -t lines <"$file"
+    [ "${lines[0]}" = 'keys:' ] || fail "$label line 1 is not 'keys:'"
+    for ((j = 0; j < count; j++)); do
+        base=$((1 + j * KEY_LINES))
+        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$label line $((base + 1)) is not the id ${KEY_IDS[j]}"
+        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$label line $((base + 2)) is not the class ${KEY_CLASSES[j]}"
+        [[ ${lines[base + 2]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$label line $((base + 3)) is not a 64 hex digit public_key"
+        READ_PUBLIC_KEYS[j]="${lines[base + 2]}"
+        [[ ${lines[base + 3]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$label line $((base + 4)) is not a not_before"
+        not_before="${BASH_REMATCH[1]}"
+        READ_NOT_BEFORE[j]="$not_before"
+        [[ ${lines[base + 4]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$label line $((base + 5)) is not a not_after"
+        not_after="${BASH_REMATCH[1]}"
+        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$label line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}"
+        number_is_below "$not_before" "$not_after" || fail "$label not_before is not before not_after for ${KEY_IDS[j]}"
+    done
+}
+
 check_bundle_keys() {
     local file="$1"
-    local j base lines_in_file
-    local -a lines public_keys=()
-    [ "$(stat -c %s "$file")" -le "$MAX_KEYS_BYTES" ] || fail "$KEYS_NAME is larger than $MAX_KEYS_BYTES bytes"
-    [ "$(tr -d "$KEYS_ALLOWED_BYTES" <"$file" | wc -c)" -eq 0 ] || fail "$KEYS_NAME holds a byte outside the allowed set"
+    local lines_in_file
+    check_keys_bytes "$file" "$KEYS_NAME"
     lines_in_file="$(wc -l <"$file")"
     [ "$lines_in_file" -ne "$LEGACY_KEYS_LINE_COUNT" ] || fail "$KEYS_NAME holds the routine key only: rerun init.sh on the compose host and reissue the bundle"
     [ "$lines_in_file" -eq "$KEYS_LINE_COUNT" ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "$KEYS_NAME is not exactly $KEYS_LINE_COUNT LF-terminated lines"
-    mapfile -t lines <"$file"
-    [ "${lines[0]}" = 'keys:' ] || fail "$KEYS_NAME line 1 is not 'keys:'"
-    for ((j = 0; j < KEY_COUNT; j++)); do
-        base=$((1 + j * KEY_LINES))
-        [ "${lines[base]}" = "  - id: ${KEY_IDS[j]}" ] || fail "$KEYS_NAME line $((base + 1)) is not the id ${KEY_IDS[j]}"
-        [ "${lines[base + 1]}" = "    class: ${KEY_CLASSES[j]}" ] || fail "$KEYS_NAME line $((base + 2)) is not the class ${KEY_CLASSES[j]}"
-        [[ ${lines[base + 2]} =~ ^$KEYS_PUBLIC_KEY_LINE$ ]] || fail "$KEYS_NAME line $((base + 3)) is not a 64 hex digit public_key"
-        public_keys[j]="${lines[base + 2]}"
-        [[ ${lines[base + 3]} =~ ^'    not_before: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 4)) is not a not_before"
-        KEYS_NOT_BEFORE="${BASH_REMATCH[1]}"
-        [[ ${lines[base + 4]} =~ ^'    not_after: '([1-9][0-9]{0,18})$ ]] || fail "$KEYS_NAME line $((base + 5)) is not a not_after"
-        KEYS_NOT_AFTER="${BASH_REMATCH[1]}"
-        [ "${lines[base + 5]}" = "    actions: ${KEY_ACTIONS[j]}" ] || fail "$KEYS_NAME line $((base + 6)) is not the scope ${KEY_ACTIONS[j]}"
-        number_is_below "$KEYS_NOT_BEFORE" "$KEYS_NOT_AFTER" || fail "$KEYS_NAME not_before is not before not_after for ${KEY_IDS[j]}"
-    done
-    [ "${public_keys[0]}" != "${public_keys[1]}" ] && [ "${public_keys[0]}" != "${public_keys[2]}" ] && [ "${public_keys[1]}" != "${public_keys[2]}" ] ||
+    read_keys "$file" "$KEYS_NAME" "$KEY_COUNT"
+    [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[1]}" ] && [ "${READ_PUBLIC_KEYS[0]}" != "${READ_PUBLIC_KEYS[2]}" ] && [ "${READ_PUBLIC_KEYS[1]}" != "${READ_PUBLIC_KEYS[2]}" ] ||
         fail "$KEYS_NAME names one public key twice"
 }
 
@@ -575,6 +630,49 @@ check_marker() {
     fi
 }
 
+systemctl_once() {
+    "$TIMEOUT_PROGRAM" "$SYSTEMCTL_TIMEOUT_SECONDS" "$SYSTEMCTL" "$@"
+}
+
+repeat_until_accepted() {
+    local attempt
+    local accepted=0
+    for ((attempt = 1; attempt <= SYSTEMCTL_ATTEMPTS && accepted == 0; attempt++)); do
+        if "$@"; then
+            accepted=1
+        elif [ "$attempt" -lt "$SYSTEMCTL_ATTEMPTS" ]; then
+            sleep "$SYSTEMCTL_WAIT_SECONDS"
+        fi
+    done
+    [ "$accepted" -eq 1 ]
+}
+
+systemd_accepts() {
+    local facts="$1"
+    shift
+    repeat_until_accepted systemctl_once "$@" || fail "systemd did not accept $1 (a system update may be running): $facts, run the same command again"
+}
+
+files_in_place() {
+    if [ "$STOPPED_HERE" -eq 1 ]; then echo "the files are in place, the agent is stopped"; else echo "the files are in place"; fi
+}
+
+read_running_once() {
+    local state
+    state="$(systemctl_once show -p ActiveState --value "$1")" || state=""
+    case "$state" in
+        active | reloading | refreshing) UNIT_RUNNING=1 ;;
+        inactive | failed | activating | deactivating) UNIT_RUNNING=0 ;;
+        *) false ;;
+    esac
+}
+
+unit_is_running() {
+    local unit="$1" facts="$2"
+    repeat_until_accepted read_running_once "$unit" || fail "systemd did not give the state of $unit (a system update may be running): $facts, run the same command again"
+    [ "$UNIT_RUNNING" -eq 1 ]
+}
+
 check_destinations() {
     local directory unit_directory
     for directory in "$DEST/etc" "$DEST/var/lib"; do
@@ -613,7 +711,10 @@ stop_if_allowed() {
     refuse_manual_stop="$(unit_property RefuseManualStop)" || fail "RefuseManualStop unknown"
     case "$refuse_manual_stop" in
         yes) RUNNING_OLD=1 ;;
-        no) "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed" ;;
+        no)
+            "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed"
+            STOPPED_HERE=1
+            ;;
         *) fail "RefuseManualStop unknown" ;;
     esac
 }
@@ -626,6 +727,33 @@ agent_is_replaced() {
     pid="$(unit_property MainPID)" || pid=0
     [ "$state" = active ] && [[ $restarts =~ ^[0-9]+$ ]] && [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$restarts" -gt "$old_restarts" ] && [ "$pid" -ne "$old_pid" ] &&
         [ "$(readlink "$PROC_DIR/$pid/exe" || true)" = "$BINARY" ]
+}
+
+agent_reading() {
+    "$SYSTEMCTL" show -p ActiveState -p MainPID -p NRestarts "$UNIT_NAME" || true
+}
+
+reading_is_active() {
+    local reading=$'\n'"$1"$'\n'
+    [[ $reading == *$'\nActiveState=active\n'* ]] && [[ $reading =~ $'\nMainPID='[1-9][0-9]*$'\n' ]] && [[ $reading =~ $'\nNRestarts='[0-9]+$'\n' ]]
+}
+
+wait_until_stable() {
+    local current previous attempt
+    local stable=0
+    current="$(agent_reading)"
+    for ((attempt = 0; attempt < START_ATTEMPTS && stable == 0; attempt++)); do
+        sleep "$START_WAIT_SECONDS"
+        previous="$current"
+        current="$(agent_reading)"
+        if [ "$current" = "$previous" ] && reading_is_active "$current"; then stable=1; fi
+    done
+    [ "$stable" -eq 1 ]
+}
+
+start_agent() {
+    "$SYSTEMCTL" start "$UNIT_NAME" || fail "$NOT_STARTED_LINE"
+    wait_until_stable || fail "$NOT_STARTED_LINE"
 }
 
 restart_running_agent() {
@@ -644,7 +772,8 @@ restart_running_agent() {
         attempt=$((attempt + 1))
         if agent_is_replaced "$old_pid" "$old_restarts"; then replaced=1; fi
     done
-    [ "$replaced" -eq 1 ] || fail "$UNIT_NAME did not come back with the new binary, see journalctl -u ostyr-agent-linux"
+    { [ "$replaced" -eq 1 ] && wait_until_stable && agent_is_replaced "$old_pid" "$old_restarts"; } ||
+        fail "$UNIT_NAME did not come back with the new binary, see journalctl -u ostyr-agent-linux"
     echo "ostyr-agent-linux restarted with the new binary (no agent.tamper and no audit line records the kill until T947D)"
 }
 
@@ -662,12 +791,43 @@ place_file() {
     fi
 }
 
+keys_are_empty() {
+    cmp -s "$1" <(printf 'keys: []\n')
+}
+
 keys_may_be_replaced() {
     local keys="$1" marker="$2"
-    local installed_digest
-    installed_digest="$(sha256sum <"$keys" | cut -d' ' -f1)"
-    [ "$installed_digest" = "$(printf 'keys: []\n' | sha256sum | cut -d' ' -f1)" ] ||
-        { [ -e "$marker" ] && [ "$installed_digest" = "$(head -n 1 "$marker")" ]; }
+    keys_are_empty "$keys" || { [ -e "$marker" ] && [ "$(sha256sum <"$keys" | cut -d' ' -f1)" = "$(head -n 1 "$marker")" ]; }
+}
+
+issued_date() {
+    date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'second %s' "$1"
+}
+
+refuse_older_keys() {
+    local keys="$DEST$CONFIG_DIR/$KEYS_NAME" marker="$DEST$CONFIG_DIR/$KEYS_MARKER_NAME"
+    local label lines_in_file count j
+    local -a installed_keys installed_not_before
+    if [ "$HAS_KEYS" -eq 1 ] && [ -e "$keys" ] && ! keys_are_empty "$keys" && keys_may_be_replaced "$keys" "$marker"; then
+        label="the installed $(quoted "$keys")"
+        check_keys_bytes "$keys" "$label"
+        lines_in_file="$(wc -l <"$keys")"
+        [ "$(tail -c 1 "$keys" | wc -l)" -eq 1 ] || lines_in_file=0
+        case "$lines_in_file" in
+            "$LEGACY_KEYS_LINE_COUNT") count=1 ;;
+            "$KEYS_LINE_COUNT") count="$KEY_COUNT" ;;
+            *) fail "$label is not $LEGACY_KEYS_LINE_COUNT or $KEYS_LINE_COUNT LF-terminated lines" ;;
+        esac
+        read_keys "$keys" "$label" "$count"
+        installed_keys=("${READ_PUBLIC_KEYS[@]}")
+        installed_not_before=("${READ_NOT_BEFORE[@]}")
+        read_keys "$BUNDLE_COPY/$KEYS_NAME" "$KEYS_NAME" "$KEY_COUNT"
+        for ((j = 0; j < count; j++)); do
+            { [ "${READ_PUBLIC_KEYS[j]}" = "${installed_keys[j]}" ] && [ "${READ_NOT_BEFORE[j]}" = "${installed_not_before[j]}" ]; } ||
+                number_is_below "${installed_not_before[j]}" "${READ_NOT_BEFORE[j]}" ||
+                fail "$KEYS_NAME: the bundle's key ${KEY_IDS[j]} (issued $(issued_date "${READ_NOT_BEFORE[j]}")) is not newer than the installed one (issued $(issued_date "${installed_not_before[j]}")): issue a new bundle"
+        done
+    fi
 }
 
 place_keys() {
@@ -679,6 +839,8 @@ place_keys() {
         if [ "$HAS_KEYS" -eq 1 ]; then place_file "$BUNDLE_COPY/render/$KEYS_MARKER_NAME" "$marker" 644; fi
     elif ! cmp -s "$BUNDLE_COPY/render/$KEYS_NAME" "$keys"; then
         echo "agent-linux-install: warning: $(quoted "$keys") holds keys this bundle did not issue, it was kept" >&2
+    elif [ "$HAS_KEYS" -eq 1 ]; then
+        place_file "$BUNDLE_COPY/render/$KEYS_MARKER_NAME" "$marker" 644
     fi
 }
 
@@ -899,14 +1061,15 @@ prepare_remote_desktop() {
 }
 
 stop_rd_unit() {
+    local facts="$1"
     local attempt=0
-    if service_managed && "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then
+    if service_managed && unit_is_running "$RD_UNIT_NAME" "$facts"; then
         "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"
-        while "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" && [ "$attempt" -lt "$RD_STOP_ATTEMPTS" ]; do
+        while unit_is_running "$RD_UNIT_NAME" "$facts" && [ "$attempt" -lt "$RD_STOP_ATTEMPTS" ]; do
             sleep "$RD_STOP_WAIT_SECONDS"
             attempt=$((attempt + 1))
         done
-        ! "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not stop"
+        ! unit_is_running "$RD_UNIT_NAME" "$facts" || fail "$RD_UNIT_NAME did not stop"
     fi
 }
 
@@ -929,7 +1092,7 @@ check_rd_loaded_unit() {
 }
 
 install_remote_desktop() {
-    stop_rd_unit
+    stop_rd_unit "the agent is installed and the endpoint is unchanged"
     install -d -o root -g root -m 0755 "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR"
     place_file "$RD_RENDER/rustdesk" "$DEST$RD_BINARY" 755
     ensure_private_dir "$DEST$RD_CONFIG_PARENT"
@@ -944,39 +1107,42 @@ install_remote_desktop() {
     stat -c '%n %U:%G %a' "$DEST$RD_OPT_DIR" "$DEST$RD_BINARY_DIR" "$DEST$RD_BINARY" "$DEST$RD_CONFIG_DIR" "$DEST$RD_CONFIG_DIR/RustDesk.toml" \
         "$DEST$RD_CONFIG_DIR/RustDesk2.toml" "$DEST$RD_PEER_FILE" "$DEST$UNIT_DIR/$RD_UNIT_NAME"
     if service_managed; then
-        "$SYSTEMCTL" daemon-reload
+        systemd_accepts "the files are in place" daemon-reload
         check_rd_loaded_unit
-        "$SYSTEMCTL" enable "$RD_UNIT_NAME"
-        "$SYSTEMCTL" start "$RD_UNIT_NAME"
+        systemd_accepts "the files are in place" enable "$RD_UNIT_NAME"
+        "$SYSTEMCTL" start "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
         sleep "$START_WAIT_SECONDS"
-        "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
+        unit_is_running "$RD_UNIT_NAME" "the files are in place" || fail "$RD_UNIT_NAME did not start, see journalctl -u ostyr-rd-endpoint"
     fi
     echo "remote desktop peer id: $RD_PEER_ID (enter it in the platform's peer map)"
 }
 
 uninstall_remote_desktop() {
     local path
-    [ "$(id -u)" -eq 0 ] || fail "run as root"
     if service_managed; then
-        if "$SYSTEMCTL" is-active --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"; fi
+        if unit_is_running "$RD_UNIT_NAME" "nothing was removed"; then "$SYSTEMCTL" stop "$RD_UNIT_NAME" || fail "systemctl stop $RD_UNIT_NAME failed"; fi
         if "$SYSTEMCTL" is-enabled --quiet "$RD_UNIT_NAME"; then "$SYSTEMCTL" disable "$RD_UNIT_NAME" || fail "systemctl disable $RD_UNIT_NAME failed"; fi
     fi
     rm -f "$DEST$UNIT_DIR/$RD_UNIT_NAME" "$DEST$RD_BINARY" "$DEST$RD_PEER_FILE"
     rm -rf "$DEST$RD_BINARY_DIR" "$DEST$RD_CONFIG_DIR" "$DEST$RD_LOG_DIR"
     if [ -d "$DEST$RD_OPT_DIR" ]; then rmdir --ignore-fail-on-non-empty "$DEST$RD_OPT_DIR"; fi
-    if service_managed; then "$SYSTEMCTL" daemon-reload; fi
+    if service_managed; then systemd_accepts "the endpoint is stopped and its files are removed" daemon-reload; fi
     for path in "$UNIT_DIR/$RD_UNIT_NAME" "$RD_BINARY" "$RD_BINARY_DIR" "$RD_PEER_FILE" "$RD_CONFIG_DIR" "$RD_LOG_DIR"; do
         ! is_present "$DEST$path" || fail "$path is still there after the uninstall"
     done
     echo "remote desktop endpoint removed"
 }
 
+[ "$(id -u)" -eq 0 ] || fail "run as root"
+take_install_lock
+remove_dead_runs
+name_old_work_directories
+
 if [ "$MODE_UNINSTALL" -eq 1 ]; then
     uninstall_remote_desktop
     exit 0
 fi
 
-[ "$(id -u)" -eq 0 ] || fail "run as root"
 [ ! -L "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is a symbolic link"
 [ -d "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is not a directory"
 SOURCE="$(realpath "$STAGE_ARG")"
@@ -984,10 +1150,11 @@ readonly SOURCE
 refuse_unsafe_ancestors "$SOURCE"
 refuse_unsafe_entries "$SOURCE"
 
-COPY="$(mktemp -d "$WORK_PARENT/ostyr-agent-install.XXXXXX")"
+COPY="$(mktemp -d "$WORK_DIR/stage.XXXXXX")"
 readonly COPY
 BUNDLE_COPY=""
 RUNNING_OLD=0
+STOPPED_HERE=0
 trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
@@ -1005,7 +1172,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     refuse_unsafe_ancestors "$BUNDLE_SOURCE"
     refuse_unsafe_entries "$BUNDLE_SOURCE"
     refuse_bundle_shape "$BUNDLE_SOURCE"
-    BUNDLE_COPY="$(mktemp -d "$WORK_PARENT/ostyr-bundle-install.XXXXXX")"
+    BUNDLE_COPY="$(mktemp -d "$WORK_DIR/bundle.XXXXXX")"
     readonly BUNDLE_COPY
     chmod 0700 "$BUNDLE_COPY"
     cp -a "$BUNDLE_SOURCE/." "$BUNDLE_COPY/"
@@ -1016,6 +1183,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     check_enrol "$BUNDLE_COPY"
     check_credentials "$BUNDLE_COPY" "$ENROL_TENANT" "$ENROL_AGENT_ID"
     check_destinations
+    refuse_older_keys
     mkdir "$BUNDLE_COPY/render"
     if [ "$RD_ENABLED" -eq 1 ]; then
         RD_RENDER="$BUNDLE_COPY/render/rd"
@@ -1034,7 +1202,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     echo "sources: journal=$(sources_word "$SOURCE_JOURNAL") packages=$(sources_word "$SOURCE_PACKAGES") updates=$SOURCE_UPDATES"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
-    if service_managed && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
+    if service_managed && unit_is_running "$UNIT_NAME" "nothing was changed"; then
         stop_if_allowed
     fi
 fi
@@ -1072,11 +1240,9 @@ if [ -n "$BUNDLE_ARG" ]; then
     stat -c '%n %U:%G %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/agent.key" "$DEST$CONFIG_DIR/agent.crt" "$DEST$CONFIG_DIR/agent.yaml" \
         "$DEST$CONFIG_DIR/command-keys.yaml" "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" "$DEST$STATE_DIR"
     if service_managed; then
-        "$SYSTEMCTL" daemon-reload
-        "$SYSTEMCTL" enable "$UNIT_NAME"
-        "$SYSTEMCTL" start "$UNIT_NAME"
-        sleep "$START_WAIT_SECONDS"
-        "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" || fail "ostyr-agent-linux did not start, see journalctl -u ostyr-agent-linux"
+        systemd_accepts "$(files_in_place)" daemon-reload
+        systemd_accepts "$(files_in_place)" enable "$UNIT_NAME"
+        start_agent
         if [ "$RUNNING_OLD" -eq 1 ] && [ "$RESTART_RUNNING" -eq 1 ]; then
             restart_running_agent
         elif [ "$RUNNING_OLD" -eq 1 ]; then

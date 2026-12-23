@@ -1,14 +1,19 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/tests/bundle-test.sh      (by hand, as root; it is not part of the gate)
+# Usage: deploy/agent-linux/tests/bundle-test.sh [mutants]      (by hand, as root; it is not part of the gate)
 # Checks of the bundle mode of install.sh (T1054) by behaviour: a scratch PKI made with openssl, a fake stage, and install.sh run with
 # AGENT_INSTALL_ROOT in a scratch root (no systemctl call). Every refusal is a mutant of the good bundle and must be refused by name with nothing installed.
 # ONLY=<text> runs only the checks whose description holds the text. FILE_INSTALL points the checks at a mutated copy of install.sh, which must fail named checks.
+# LA4CK, LA4CU1: `mutants` runs the mutants of the key order, the start check, the lock and the systemctl retries, each against the one check meant to kill it (MUTANTS=<regex> picks some by name). The stub
+# systemctl replays fixtures/systemctl-show-255.txt: the output of systemd 255 (Ubuntu 24.04), one `show` every 3 s, one reading a line; it prints only the properties asked for.
+# LA4CU1: fixtures/systemctl-lost-255.txt holds what systemd 255 wrote on stderr, with exit 1 and no output, while it re-executed itself; the stub writes the same.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
 readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.sh}"
+readonly RECORDED_READINGS="$TESTS_DIR/fixtures/systemctl-show-255.txt"
+readonly RECORDED_LOSSES="$TESTS_DIR/fixtures/systemctl-lost-255.txt"
 failures=0
 case_number=0
 
@@ -41,6 +46,9 @@ readonly KEY_ONE=111111111111111111111111111111111111111111111111111111111111111
 readonly KEY_UPDATE=4444444444444444444444444444444444444444444444444444444444444444
 readonly KEY_POLICY=5555555555555555555555555555555555555555555555555555555555555555
 readonly KEY_TWO=2222222222222222222222222222222222222222222222222222222222222222
+readonly KEY_UPDATE_NEW=6666666666666666666666666666666666666666666666666666666666666666
+readonly KEY_POLICY_NEW=7777777777777777777777777777777777777777777777777777777777777777
+readonly ROUTINE_SCOPE='[ping, collect_status]'
 readonly GOOD5="$HARNESS/bundle-good5"
 readonly MARKER_NAME=command-keys.issued
 
@@ -131,9 +139,13 @@ digest_of() {
 
 keys_text() {
     printf 'keys:\n  - id: routine-1\n    class: routine\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    actions: %s\n' \
-        "${1:-$KEY_ONE}" "${2:-1700000000}" "${3:-1800000000}" "${4:-[ping, collect_status]}"
-    printf '  - id: update-1\n    class: sensitive\n    public_key: %s\n    not_before: 1700000000\n    not_after: 1800000000\n    actions: [update]\n' "$KEY_UPDATE"
-    printf '  - id: policy-1\n    class: sensitive\n    public_key: %s\n    not_before: 1700000000\n    not_after: 1800000000\n    actions: [change_policy]\n' "$KEY_POLICY"
+        "${1:-$KEY_ONE}" "${2:-1700000000}" "${3:-1800000000}" "${4:-$ROUTINE_SCOPE}"
+    printf '  - id: update-1\n    class: sensitive\n    public_key: %s\n    not_before: %s\n    not_after: 1800000000\n    actions: [update]\n' "${7:-$KEY_UPDATE}" "${5:-1700000000}"
+    printf '  - id: policy-1\n    class: sensitive\n    public_key: %s\n    not_before: %s\n    not_after: 1800000000\n    actions: [change_policy]\n' "${8:-$KEY_POLICY}" "${6:-1700000000}"
+}
+
+recovered_keys_text() {
+    keys_text "$KEY_TWO" 1700000001 1800000000 "$ROUTINE_SCOPE" 1700000001 1700000001 "$KEY_UPDATE_NEW" "$KEY_POLICY_NEW"
 }
 
 make_bundle_keys() {
@@ -155,7 +167,9 @@ make_stage() {
 fresh_root() {
     case_number=$((case_number + 1))
     ROOT="$HARNESS/root-$case_number"
+    WORK="${ROOT:?}/run/ostyr-agent-install"
     rm -rf "$ROOT"
+    mkdir -p "$ROOT/${RUN_NAME:-run}"
 }
 
 run_install() {
@@ -625,6 +639,10 @@ no_systemctl_with_install_root() {
 
 readonly HANG_GUARD_SECONDS=90
 readonly GOOD_EXE=/usr/local/bin/ostyr-agent-linux
+readonly FAST_INSTALL="$HARNESS/install-without-sleep.sh"
+readonly SHORT_TIMEOUT="$HARNESS/timeout-of-one-second.sh"
+readonly SECOND_STAGE="$HARNESS/stage-second"
+readonly NOT_STARTED="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
 readonly STUB_KILL_LINE='kill --kill-whom=main --signal=SIGTERM ostyr-agent-linux.service'
 
 write_stub() {
@@ -632,21 +650,70 @@ write_stub() {
     cat >"$ROOT/usr/bin/systemctl" <<'STUB'
 #!/bin/bash
 state="$STUB_STATE"
+lock="$(dirname "$0")/../../run/ostyr-agent-install/lock"
+unit="${*: -1}"
 echo "$*" >>"$state/calls"
+if /usr/bin/flock -n "$lock" true; then echo free; else echo held; fi >>"$state/lock"
+lost() {
+    local left
+    if [ -e "$state/hang-$1" ]; then rm "$state/hang-$1"; exec sleep 60; fi
+    left="$(cat "$state/lost-$1" 2>/dev/null || echo 0)"
+    if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) >"$state/lost-$1"
+        sed -n "s/^$1: //p" "$STUB_LOSSES" | sed -n "$((left % 2 + 1))p" >&2
+        exit 1
+    fi
+}
+state_of() {
+    if [ "$unit" != ostyr-agent-linux.service ]; then
+        echo inactive
+    elif [ -e "$state/text" ]; then
+        cat "$state/text"
+    elif [ -e "$state/killed" ] && { [ -e "$state/notactive" ] || [ "$(cat "$state/count-killed" 2>/dev/null || echo 0)" -ge "$(cat "$state/dies-after" 2>/dev/null || echo 1000)" ]; }; then
+        echo activating
+    elif [ -e "$state/active" ]; then
+        echo active
+    else
+        echo inactive
+    fi
+}
 case "$1" in
-    is-active) [ -e "$state/active" ] ;;
+    is-active) lost is-active; [ "$(state_of)" = active ] || exit 3 ;;
+    daemon-reload | enable) lost "$1" ;;
+    start)
+        [ ! -e "$state/startfail" ] || exit 1
+        [ "$unit" != ostyr-agent-linux.service ] || touch "$state/active"
+        ;;
     show)
+        case "$3 $4" in
+            'ActiveState -p')
+                if [ -e "$state/showfail" ]; then exit 1; fi
+                readings="$state/readings" counter="$state/count"
+                if [ -e "$state/killed" ] && [ -e "$state/readings-killed" ]; then readings="$state/readings-killed" counter="$state/count-killed"; fi
+                count="$(cat "$counter" 2>/dev/null || echo 0)"
+                count=$((count + 1))
+                echo "$count" >"$counter"
+                reading="$(sed -n "${count}p" "$readings")"
+                for part in ${reading:-$(tail -n 1 "$readings")}; do
+                    case " $* " in *" -p ${part%%=*} "*) echo "$part" ;; esac
+                done
+                exit 0
+                ;;
+        esac
         case "$3" in
             LoadState) echo not-found ;;
             RefuseManualStop) cat "$state/refuse" ;;
             Restart) cat "$state/restart" ;;
             DropInPaths) cat "$state/dropin" ;;
-            ActiveState) if [ -e "$state/killed" ] && [ -e "$state/notactive" ]; then echo activating; else echo active; fi ;;
+            ActiveState) lost show; state_of ;;
             MainPID) if [ -e "$state/killed" ] && [ ! -e "$state/samepid" ]; then echo 222; else echo 111; fi ;;
             NRestarts) if [ -e "$state/killed" ] && [ ! -e "$state/samerestarts" ]; then echo 1; else echo 0; fi ;;
         esac
         ;;
-    stop) [ ! -e "$state/stopfail" ] ;;
+    stop)
+        [ ! -e "$state/stopfail" ] || exit 1
+        rm -f "$state/active"
+        ;;
     kill)
         if [ -e "$state/killfail" ]; then exit 1; fi
         if [ ! -e "$state/nokill" ]; then touch "$state/killed"; fi
@@ -664,6 +731,7 @@ prepare_stub() {
     mkdir -p "$STUB_DIR"
     write_stub
     touch "$STUB_DIR/active"
+    echo 'MainPID=111 NRestarts=0 ActiveState=active' >"$STUB_DIR/readings"
     printf '%b' "$refuse" >"$STUB_DIR/refuse"
     printf '%s\n' "$restart" >"$STUB_DIR/restart"
     printf '%s' "$dropin" >"$STUB_DIR/dropin"
@@ -671,11 +739,15 @@ prepare_stub() {
 }
 
 run_stub() {
-    STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$FILE_INSTALL" "$@" >"$HARNESS/last.out" 2>&1
+    STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$FILE_INSTALL" "$@" >"$HARNESS/last.out" 2>&1
 }
 
 called() {
     grep -Fxq -- "$1" "$STUB_DIR/calls"
+}
+
+called_times() {
+    [ "$(grep -Fxc -- "$2" "$STUB_DIR/calls")" -eq "$1" ]
 }
 
 never_called() {
@@ -701,7 +773,7 @@ running_no_stops() {
 running_no_stop_fails() {
     prepare_stub 'no\n' always '' "$GOOD_EXE"
     touch "$STUB_DIR/stopfail"
-    ! run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl stop ostyr-agent-linux.service failed' "$HARNESS/last.out" &&
+    ! run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl stop ostyr-agent-linux.service failed' "$HARNESS/last.out" && called_times 1 'stop ostyr-agent-linux.service' &&
         [ ! -e "$ROOT/usr/local/bin/ostyr-agent-linux" ]
 }
 
@@ -779,7 +851,8 @@ plant_keys_directory() { rm "$1/command-keys.yaml"; mkdir "$1/command-keys.yaml"
 flag_kill_fails() {
     prepare_stub 'yes\n' always '' "$GOOD_EXE"
     touch "$STUB_DIR/killfail"
-    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl kill ostyr-agent-linux.service failed' "$HARNESS/last.out"
+    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl kill ostyr-agent-linux.service failed' "$HARNESS/last.out" &&
+        called_times 1 "$STUB_KILL_LINE"
 }
 
 flag_usage_refused() {
@@ -848,7 +921,9 @@ four_then_five_replaces() {
 rotation_replaces_a_bundle_issued_file() {
     fresh_root
     install5 || return 1
-    make_bundle_keys "$HARNESS/bundle-rot" "$KEY_TWO"
+    make_bundle "$HARNESS/bundle-rot"
+    recovered_keys_text >"$HARNESS/bundle-rot/command-keys.yaml"
+    chmod 0644 "$HARNESS/bundle-rot/command-keys.yaml"
     run_install "$HARNESS/bundle-rot" "$(digest_of "$HARNESS/bundle-rot")" >"$HARNESS/last.out" 2>&1 && cmp -s "$HARNESS/bundle-rot/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" &&
         [ "$(cat "$ROOT/etc/ostyr/$MARKER_NAME")" = "$(sha256sum <"$HARNESS/bundle-rot/command-keys.yaml" | cut -d' ' -f1)" ]
 }
@@ -880,6 +955,446 @@ four_file_never_replaces_an_issued_file() {
     fresh_root
     install5 || return 1
     run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && cmp -s "$GOOD5/command-keys.yaml" "$ROOT/etc/ostyr/command-keys.yaml" && grep -Fq 'warning' "$HARNESS/last.out"
+}
+
+without_sleep() {
+    printf '#!/bin/bash\necho "limit $1" >>"$STUB_STATE/limits"\nexec /usr/bin/timeout 1 "${@:2}"\n' >"$SHORT_TIMEOUT"
+    sed -E 's/^( +)sleep "\$START_WAIT_SECONDS"$/\1echo "sleep $START_WAIT_SECONDS" >>"$STUB_STATE\/calls"/
+        s/^( +)sleep "\$SYSTEMCTL_WAIT_SECONDS"$/\1echo "pause $SYSTEMCTL_WAIT_SECONDS" >>"$STUB_STATE\/calls"/
+        s/^( +)sleep "\$RESTART_POLL_SECONDS"$/\1echo "poll $RESTART_POLL_SECONDS" >>"$STUB_STATE\/calls"/
+        s#^readonly TIMEOUT_PROGRAM=/usr/bin/timeout$#readonly TIMEOUT_PROGRAM='"$SHORT_TIMEOUT"'#' "$FILE_INSTALL" >"$FAST_INSTALL"
+    chmod 0755 "$FAST_INSTALL" "$SHORT_TIMEOUT"
+    ! cmp -s "$FILE_INSTALL" "$FAST_INSTALL"
+}
+
+run_fast() {
+    STUB_LOSSES="$RECORDED_LOSSES" STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" TZ=Asia/Tokyo timeout "$HANG_GUARD_SECONDS" "$FAST_INSTALL" "$@" >"$HARNESS/last.out" 2>&1
+}
+
+tree_state() {
+    find "$ROOT/etc" "$ROOT/usr" "$ROOT/var" -printf '%p %y %i %T@ %m %U:%G\n' | sort
+    find "$ROOT/etc" "$ROOT/usr" "$ROOT/var" -type f -print0 | sort -z | xargs -0 sha256sum
+}
+
+make_second_stage() {
+    rm -rf "$SECOND_STAGE"
+    cp -a "$STAGE" "$SECOND_STAGE"
+    printf '#!/bin/sh\n#second\n' >"$SECOND_STAGE/usr/local/bin/ostyr-agent-linux"
+    (cd "$SECOND_STAGE" && sha256sum usr/lib/ostyr/ebpf/LICENSE-exec.o usr/lib/ostyr/ebpf/exec.o usr/local/bin/ostyr-agent-linux >SHA256SUMS)
+}
+
+make_second_bundle() {
+    make_bundle "$1"
+    cp "$PKI/agent2.crt" "$1/agent.crt"
+    cp "$PKI/agent2.key" "$1/agent.key"
+    cp "$PKI/ca2.pem" "$1/platform-ca.pem"
+    printf '%s\n' "$2" >"$1/command-keys.yaml"
+    chmod 0644 "$1/command-keys.yaml"
+}
+
+install_issued_keys() {
+    prepare_stub 'no\n' always '' "$GOOD_EXE"
+    without_sleep && run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" || return 1
+    cat >"$ROOT/etc/ostyr/command-keys.yaml"
+    sha256sum <"$ROOT/etc/ostyr/command-keys.yaml" | cut -d' ' -f1 >"$ROOT/etc/ostyr/$MARKER_NAME"
+    find "$ROOT/etc" "$ROOT/usr" "$ROOT/var" -exec touch -h -d @1600000000 {} +
+    : >"$STUB_DIR/calls"
+    make_second_stage
+}
+
+refused_before_any_change() {
+    local needle="$1" issued="$2" before after
+    make_second_bundle "$HARNESS/bundle-order" "$issued"
+    : >"$STUB_DIR/calls"
+    before="$(tree_state)"
+    ! run_fast "$SECOND_STAGE" "$HARNESS/bundle-order" "$(digest_of "$HARNESS/bundle-order")" || return 1
+    after="$(tree_state)"
+    [ "$before" = "$after" ] && grep -Fq -- "$needle" "$HARNESS/last.out" && ! grep -Eq '[0-9a-f]{64}' "$HARNESS/last.out" &&
+        ! grep -Eq '^(stop|kill|start|enable|daemon-reload|sleep)' "$STUB_DIR/calls"
+}
+
+order_refuses() {
+    install_issued_keys < <(printf '%s\n' "$2") && refused_before_any_change "$1" "$3"
+}
+
+order_accepts() {
+    install_issued_keys < <(printf '%s\n' "$1") || return 1
+    make_second_bundle "$HARNESS/bundle-order" "$2"
+    run_fast "$SECOND_STAGE" "$HARNESS/bundle-order" "$(digest_of "$HARNESS/bundle-order")" && installed_keys_are "$2" && marker_is_digest_of "$2" &&
+        cmp -s "$PKI/agent2.key" "$ROOT/etc/ostyr/agent.key" && ! grep -Fq warning "$HARNESS/last.out"
+}
+
+damaged_with_nul() {
+    install_issued_keys < <(keys_text | sed 's/^keys:$/keys:\x00/') && refused_before_any_change 'command-keys.yaml holds a byte outside the allowed set' "$(recovered_keys_text)"
+}
+
+damaged_with_tail() {
+    install_issued_keys < <(keys_text; printf '  - id: x') && refused_before_any_change 'command-keys.yaml is not 7 or 19 LF-terminated lines' "$(recovered_keys_text)"
+}
+
+newer_file_with_a_foreign_marker_is_kept() {
+    install_issued_keys < <(recovered_keys_text) || return 1
+    printf '%064d\n' 0 >"$ROOT/etc/ostyr/$MARKER_NAME"
+    run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && installed_keys_are "$(recovered_keys_text)" && grep -Fq 'holds keys this bundle did not issue, it was kept' "$HARNESS/last.out" &&
+        [ "$(cat "$ROOT/etc/ostyr/$MARKER_NAME")" = "$(printf '%064d' 0)" ]
+}
+
+marker_is_written_again() {
+    local keys before
+    install_issued_keys < <(keys_text) || return 1
+    keys="$ROOT/etc/ostyr/command-keys.yaml"
+    if [ "$1" = absent ]; then rm "$ROOT/etc/ostyr/$MARKER_NAME"; else printf '%064d\n' 0 >"$ROOT/etc/ostyr/$MARKER_NAME"; fi
+    before="$(stat -c '%i %Y' "$keys")"
+    run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && marker_is_digest_of "$(keys_text)" && [ "$(stat -c '%i %Y' "$keys")" = "$before" ] &&
+        ! grep -Fq warning "$HARNESS/last.out"
+}
+
+interrupted_recovery_is_repaired() {
+    local cut="$HARNESS/install-cut.sh" recovery="$HARNESS/bundle-recovery"
+    install_issued_keys < <(keys_text) || return 1
+    make_second_bundle "$recovery" "$(recovered_keys_text)"
+    sed '/^        place_file "\$BUNDLE_COPY\/render\/\$KEYS_NAME" "\$keys" 644$/a\        exit 9' "$FAST_INSTALL" >"$cut"
+    chmod 0755 "$cut"
+    ! STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" "$cut" "$STAGE" "$recovery" "$(digest_of "$recovery")" >"$HARNESS/last.out" 2>&1 || return 1
+    installed_keys_are "$(recovered_keys_text)" && marker_is_digest_of "$(keys_text)" || return 1
+    run_fast "$STAGE" "$recovery" "$(digest_of "$recovery")" && marker_is_digest_of "$(recovered_keys_text)" && ! grep -Fq warning "$HARNESS/last.out" &&
+        refused_before_any_change "key routine-1" "$(keys_text)"
+}
+
+removed_file_takes_an_older_bundle() {
+    install_issued_keys < <(recovered_keys_text) || return 1
+    rm "$ROOT/etc/ostyr/command-keys.yaml"
+    run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && installed_keys_are "$(keys_text)" && marker_is_digest_of "$(keys_text)" && ! grep -Fq 'No such file' "$HARNESS/last.out"
+}
+
+four_files_twice_write_no_marker() {
+    prepare_stub 'no\n' always '' "$GOOD_EXE"
+    without_sleep && run_fast "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && run_fast "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && installed_keys_are 'keys: []' &&
+        [ ! -e "$ROOT/etc/ostyr/$MARKER_NAME" ]
+}
+
+recorded() {
+    sed -n "/^\[$1\]\$/,/^\[/p" "$RECORDED_READINGS" | grep '^MainPID='
+}
+
+start_with() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    cat >"$STUB_DIR/readings"
+    rm "$STUB_DIR/active"
+    without_sleep && run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")"
+}
+
+waited() {
+    local order
+    order="$(sed -n 's/^show -p ActiveState -p .*/r/p; s/^sleep .*/s/p' "$STUB_DIR/calls" | tr -d '\n')"
+    [ "$order" = "r$(printf 'sr%.0s' $(seq "$1"))" ] && [ "$(grep '^sleep ' "$STUB_DIR/calls" | sort -u)" = 'sleep 3' ]
+}
+
+started_after() {
+    start_with && waited "$1" && ! grep -Fq 'did not start' "$HARNESS/last.out" &&
+        [ "$(grep -n '^start ' "$STUB_DIR/calls" | cut -d: -f1)" -lt "$(grep -n '^show -p ActiveState -p ' "$STUB_DIR/calls" | head -n 1 | cut -d: -f1)" ]
+}
+
+not_started() {
+    ! start_with && grep -Fxq "agent-linux-install: $NOT_STARTED" "$HARNESS/last.out" && agent_yaml_holds && installed_keys_are "$(keys_text)"
+}
+
+not_started_after_every_try() {
+    not_started && waited 10
+}
+
+recorded_starts() { started_after "$2" < <(recorded "$1"); }
+recorded_never_starts() { not_started_after_every_try < <(recorded "$1"); }
+
+readings_never_start() {
+    not_started_after_every_try < <(printf "$1\n%.0s" $(seq 1 30) | awk '{ gsub("COUNT", NR); print }')
+}
+
+readings_stable_after() {
+    awk -v moving="$1" 'BEGIN { for (i = 1; i <= moving; i++) print "MainPID=" i " NRestarts=" i " ActiveState=active"; print "MainPID=500 NRestarts=500 ActiveState=active" }'
+}
+
+stable_on_the_last_try() { started_after 10 < <(readings_stable_after 9); }
+stable_one_try_too_late() { not_started_after_every_try < <(readings_stable_after 10); }
+
+failing_start_is_named() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    rm "$STUB_DIR/active"
+    touch "$STUB_DIR/startfail"
+    without_sleep && ! run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && grep -Fxq "agent-linux-install: $NOT_STARTED" "$HARNESS/last.out" &&
+        called_times 1 'start ostyr-agent-linux.service'
+}
+
+failing_show_is_not_a_start() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    rm "$STUB_DIR/active"
+    touch "$STUB_DIR/showfail"
+    without_sleep && ! run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && grep -Fxq "agent-linux-install: $NOT_STARTED" "$HARNESS/last.out" && waited 10
+}
+
+rerun_after_a_failed_start() {
+    not_started < <(recorded crash-after-2s) || return 1
+    recorded stable >"$STUB_DIR/readings"
+    rm "$STUB_DIR/count"
+    run_fast "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")"
+}
+
+restart_flag_survives_an_old_process_that_dies() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    recorded old-process-dies >"$STUB_DIR/readings"
+    without_sleep && run_fast --restart-running "$STAGE" "$GOOD5" "$(digest_of "$GOOD5")" && called "$STUB_KILL_LINE" && grep -Fq 'restarted with the new binary' "$HARNESS/last.out"
+}
+
+readonly BUSY='agent-linux-install: another install.sh is running: run the same command again later'
+readonly MAIN_UNIT=ostyr-agent-linux.service
+readonly STATE_CALL='show -p ActiveState --value ostyr-agent-linux.service'
+readonly OLD_BINARY='ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop'
+
+prepare_running() {
+    prepare_stub "$1" always '' "$GOOD_EXE"
+    without_sleep
+}
+
+install_as() {
+    case "$1" in
+        bundle) run_fast "$STAGE" "$GOOD" "$(digest_of "$GOOD")" ;;
+        restart) run_fast --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" ;;
+        stage) run_fast "$STAGE" ;;
+        uninstall) run_fast --uninstall-remote-desktop ;;
+    esac
+}
+
+prepare_work() {
+    prepare_running 'yes\n'
+    outside_directory
+    mkdir -m 0700 "$WORK"
+}
+
+prepare_lock() {
+    prepare_work
+    (umask 077 && : >"$WORK/lock")
+}
+
+outside_directory() {
+    OUTSIDE="$HARNESS/outside-$case_number"
+    mkdir -m 0700 "$OUTSIDE"
+    (umask 077 && echo kept >"$OUTSIDE/lock" && echo kept >"$OUTSIDE/file")
+}
+
+whole_root() {
+    find "$ROOT" "$OUTSIDE" -printf '%p %y %i %T@ %m %U:%G %l\n' | sort
+}
+
+lock_held_refuses() {
+    local form="$1" held status=0 before
+    prepare_lock
+    mkdir -m 0700 "$WORK/stage.live"
+    echo live >"$WORK/stage.live/file"
+    before="$(whole_root)"
+    exec {held}<"$WORK/lock"
+    /usr/bin/flock -n "$held" || return 1
+    install_as "$form" || status=$?
+    [ "$status" -eq 1 ] && [ "$(cat "$HARNESS/last.out")" = "$BUSY" ] && [ "$before" = "$(whole_root)" ] && [ ! -e "$STUB_DIR/calls" ] || status=99
+    exec {held}<&-
+    [ "$status" -eq 1 ] && install_as "$form"
+}
+
+work_directory_refused() {
+    local plant="$1" needle="$2" form before
+    for form in bundle stage uninstall; do
+        "$plant"
+        before="$(whole_root)"
+        ! install_as "$form" && grep -Fq -- "$needle" "$HARNESS/last.out" && [ "$before" = "$(whole_root)" ] && [ ! -e "$STUB_DIR/calls" ] || return 1
+    done
+}
+
+plant_work_link() { prepare_running 'yes\n'; outside_directory; ln -s "$OUTSIDE" "$WORK"; }
+plant_work_file() { prepare_running 'yes\n'; outside_directory; : >"$WORK"; chmod 0700 "$WORK"; }
+plant_work_open() { prepare_lock; chmod 0755 "$WORK"; }
+plant_work_foreign() { prepare_lock; chown 1000:1000 "$WORK"; }
+plant_lock_link() { prepare_work; ln -s "$OUTSIDE/lock" "$WORK/lock"; }
+plant_lock_dangling() { prepare_work; ln -s "$OUTSIDE/none" "$WORK/lock"; }
+plant_lock_fifo() { prepare_work; mkfifo -m 0600 "$WORK/lock"; }
+plant_lock_directory() { prepare_work; mkdir -m 0600 "$WORK/lock"; }
+plant_lock_group() { prepare_lock; chmod 0640 "$WORK/lock"; }
+plant_lock_foreign() { prepare_lock; chown 1000:1000 "$WORK/lock"; }
+plant_lock_two_links() { prepare_lock; ln "$WORK/lock" "$ROOT/run/second-name"; }
+
+only_the_lock_is_left() {
+    [ "$(ls -A "$WORK")" = lock ] && [ "$(stat -c '%F %U:%G %a %h %s' "$WORK/lock")" = 'regular empty file root:root 600 1 0' ] && [ "$(stat -c '%U:%G %a' "$WORK")" = 'root:root 700' ]
+}
+
+first_run_makes_the_lock() {
+    prepare_running 'yes\n'
+    (umask 000 && install_as "$1") && only_the_lock_is_left
+}
+
+race_for_the_directory_is_no_error() {
+    prepare_running 'yes\n'
+    sed -i 's/^    \[ -e "\$WORK_DIR" \] || mkdir /    [ -e "$WORK_DIR" ] || { mkdir -m 0700 "$WORK_DIR"; false; } || mkdir /' "$FAST_INSTALL"
+    grep -Fq '{ mkdir -m 0700 "$WORK_DIR"; false; }' "$FAST_INSTALL" && install_as bundle && only_the_lock_is_left
+}
+
+missing_run_is_named() {
+    RUN_NAME=no-run prepare_running 'yes\n'
+    ! install_as bundle && grep -Fq 'agent-linux-install: cannot create ' "$HARNESS/last.out" && nothing_written
+}
+
+lock_is_held_to_the_end() {
+    prepare_running 'yes\n'
+    install_as restart && called 'start ostyr-agent-linux.service' && called "$STUB_KILL_LINE" && [ "$(sort -u "$STUB_DIR/lock")" = held ]
+}
+
+dead_runs_are_removed() {
+    local form="$1" inode
+    prepare_lock
+    inode="$(stat -c %i "$WORK/lock")"
+    mkdir -m 0755 "$WORK/stage.dead" "$WORK/.hidden" "$WORK/lock.old"
+    mkdir -m 0700 "$WORK/bundle.dead"
+    mkdir "$WORK/bundle.dead/render"
+    echo key >"$WORK/bundle.dead/agent.key"
+    : >"$WORK/a file"
+    ln -s "$OUTSIDE" "$WORK/link"
+    touch -d @1577836800 "$WORK/stage.dead"
+    install_as "$form" && only_the_lock_is_left && [ "$(stat -c %i "$WORK/lock")" = "$inode" ] && [ "$(cat "$OUTSIDE/file" "$OUTSIDE/lock")" = $'kept\nkept' ]
+}
+
+dead_run_that_stays_is_named() {
+    local script="$HARNESS/mounted.sh" kept="$HARNESS/mounted-$case_number"
+    prepare_lock
+    mkdir -p "$WORK/stage.dead/mounted"
+    printf '#!/bin/bash\nmount -t tmpfs none "$1" && echo kept >"$1/file" || exit 7\n"${@:3}"\nstatus=$?\ncp "$1/file" "$2"\nexit "$status"\n' >"$script"
+    chmod 0755 "$script"
+    ! STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" unshare --mount --propagation private "$script" "$WORK/stage.dead/mounted" "$kept" "$FAST_INSTALL" "$STAGE" >"$HARNESS/last.out" 2>&1 &&
+        grep -Fq 'agent-linux-install: cannot remove what an interrupted run left in' "$HARNESS/last.out" && [ "$(cat "$kept")" = kept ] && nothing_written
+}
+
+killed_at() {
+    local line="$1" left="$2" cut="$HARNESS/install-killed.sh" status=0
+    prepare_running 'yes\n'
+    awk -v line="$line" '{ print } $0 ~ /^ *cp -a / && index($0, line) { print "kill -9 $$" }' "$FAST_INSTALL" >"$cut"
+    chmod 0755 "$cut"
+    [ "$(grep -Fxc 'kill -9 $$' "$cut")" -eq 1 ] || return 1
+    { STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" "$cut" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 || status=$?; } 2>/dev/null
+    [ "$status" -eq 137 ] && [ -n "$(find "$WORK" -path "$left")" ] && [ "$(ls -A "$ROOT/run")" = ostyr-agent-install ] || return 1
+    install_as bundle && only_the_lock_is_left && agent_yaml_holds
+}
+
+killed_in_the_stage_copy() { killed_at '"$SOURCE/."' '*/stage.*/SHA256SUMS'; }
+killed_in_the_bundle_copy() { killed_at '"$BUNDLE_SOURCE/."' '*/bundle.*/agent.key'; }
+
+old_directories_are_named_and_kept() {
+    local form="$1" one two before expected
+    prepare_lock
+    one="$ROOT/run/ostyr-agent-install.Ab12Cd" two="$ROOT/run/ostyr-bundle-install.Ef34Gh"
+    mkdir -m 0700 "$one" "$two"
+    echo key >"$two/agent.key"
+    before="$(find "$one" "$two" -printf '%p %i %T@ %m\n')"
+    expected="agent-linux-install: warning: left by an older install.sh, never removed here (see 'One run at a time' in README.md): $one $two"
+    install_as "$form" && [ "$before" = "$(find "$one" "$two" -printf '%p %i %T@ %m\n')" ] && [ "$(grep -F 'left by an older' "$HARNESS/last.out")" = "$expected" ]
+}
+
+no_old_directory_no_warning() {
+    prepare_lock
+    install_as bundle && ! grep -Fq 'left by an older' "$HARNESS/last.out"
+}
+
+tried() {
+    called_times "$1" "$2" && called_times "$(($1 - 1))" 'pause 3' && [ "$(sort -u "$STUB_DIR/limits")" = 'limit 30' ]
+}
+
+state_read_after() {
+    prepare_running 'yes\n'
+    echo "$1" >"$STUB_DIR/lost-show"
+    echo "$1" >"$STUB_DIR/lost-is-active"
+    install_as restart && called_times 1 "$STUB_KILL_LINE" && called_times "$1" 'pause 3' && grep -Fq 'restarted with the new binary' "$HARNESS/last.out"
+}
+
+state_hang_is_cut() {
+    prepare_running 'yes\n'
+    touch "$STUB_DIR/hang-show"
+    install_as bundle && tried 2 "$STATE_CALL" && grep -Fxq "$OLD_BINARY" "$HARNESS/last.out"
+}
+
+state_never_read() {
+    grep -Fxq "agent-linux-install: systemd did not give the state of $MAIN_UNIT (a system update may be running): nothing was changed, run the same command again" "$HARNESS/last.out" &&
+        tried 10 "$STATE_CALL" && nothing_written && ! grep -Eq '^(stop|kill|start|enable|daemon-reload)' "$STUB_DIR/calls"
+}
+
+state_always_lost() {
+    prepare_running 'no\n'
+    echo 1000 >"$STUB_DIR/lost-show"
+    ! install_as restart && state_never_read && [ "$(grep -c '^Failed to get properties: ' "$HARNESS/last.out")" -eq 10 ]
+}
+
+state_text_refused() {
+    prepare_running 'no\n'
+    printf '%b' "$1" >"$STUB_DIR/text"
+    ! install_as restart && state_never_read
+}
+
+state_is_running() {
+    prepare_running 'yes\n'
+    echo "$1" >"$STUB_DIR/text"
+    install_as bundle && grep -Fxq "$OLD_BINARY" "$HARNESS/last.out" && called_times 1 "$STATE_CALL" && called_times 0 'pause 3'
+}
+
+state_is_not_running() {
+    prepare_running 'no\n'
+    echo "$1" >"$STUB_DIR/text"
+    install_as bundle && never_called 'stop ' && ! grep -Fq 'old binary' "$HARNESS/last.out" && called_times 1 "$STATE_CALL" && called_times 0 'pause 3'
+}
+
+call_line() {
+    if [ "$1" = enable ]; then echo "enable $MAIN_UNIT"; else echo "$1"; fi
+}
+
+call_accepted_after() {
+    prepare_running 'yes\n'
+    echo "$2" >"$STUB_DIR/lost-$1"
+    install_as bundle && tried "$(($2 + 1))" "$(call_line "$1")" && called_times 1 'start ostyr-agent-linux.service'
+}
+
+call_never_accepted() {
+    local verb="$1" refuse="$2" facts="$3"
+    prepare_running "$refuse"
+    echo 1000 >"$STUB_DIR/lost-$verb"
+    ! install_as bundle && tried 10 "$(call_line "$verb")" && never_called 'start ' && agent_yaml_holds && stage_installed &&
+        grep -Fxq "agent-linux-install: systemd did not accept $verb (a system update may be running): $facts, run the same command again" "$HARNESS/last.out" || return 1
+    echo 0 >"$STUB_DIR/lost-$verb"
+    install_as bundle && called_times 1 'start ostyr-agent-linux.service'
+}
+
+prepare_restart() {
+    prepare_running 'yes\n'
+    cat >"$STUB_DIR/readings-killed"
+}
+
+waited_after_the_kill() {
+    local order
+    order="$(sed -n '/^kill /,$p' "$STUB_DIR/calls" | sed -n 's/^show -p ActiveState -p .*/r/p; s/^sleep .*/s/p' | tr -d '\n')"
+    [ "$order" = "r$(printf 'sr%.0s' $(seq "$1"))" ]
+}
+
+restart_not_back() {
+    ! install_as restart && grep -Fq 'did not come back with the new binary, see journalctl' "$HARNESS/last.out" && ! grep -Fq 'restarted with the new binary' "$HARNESS/last.out" &&
+        called_times 1 "$STUB_KILL_LINE"
+}
+
+restart_stable_after() {
+    prepare_restart < <(readings_stable_after "$1")
+    install_as restart && waited_after_the_kill "$(($1 + 1))" && grep -Fq 'restarted with the new binary' "$HARNESS/last.out"
+}
+
+restart_never_stable() {
+    prepare_restart < <(readings_stable_after 10)
+    restart_not_back && waited_after_the_kill 10
+}
+
+restart_dies_after_the_stable_reading() {
+    prepare_restart < <(echo 'MainPID=222 NRestarts=1 ActiveState=active')
+    echo 2 >"$STUB_DIR/dies-after"
+    restart_not_back && waited_after_the_kill 1
 }
 
 marker_planted_refused() {
@@ -1109,6 +1624,148 @@ decoy_paths_are_consts() {
         grep -Fxq 'readonly APT_PROGRAM=/usr/bin/apt' "$FILE_INSTALL" && ! grep -Fq 'apt-get' "$FILE_INSTALL"
 }
 
+mutant_is_caught() {
+    local name="$1" check="$2" expression="$3"
+    local mutated="$HARNESS/mutant-$name.sh" output="$HARNESS/mutant-$name.out"
+    [[ $name =~ ${MUTANTS:-.} ]] || return 0
+    sed -E "$expression" "$FILE_INSTALL" >"$mutated"
+    chmod 0755 "$mutated"
+    if cmp -s "$mutated" "$FILE_INSTALL"; then
+        printf 'FAIL mutant %s changes nothing\n' "$name"
+        failures=$((failures + 1))
+    elif env FILE_INSTALL="$mutated" ONLY="$check" "${BASH_SOURCE[0]}" >"$output" 2>&1 || ! grep -Fq "FAIL $check" "$output"; then
+        printf 'FAIL mutant %s survives: %s\n' "$name" "$check"
+        failures=$((failures + 1))
+    else
+        printf 'ok   mutant %s is caught by: %s\n' "$name" "$check"
+    fi
+}
+
+run_mutants() {
+    local old='keys: a bundle older than the recovery is refused' compare='^ +number_is_below "\$\{installed_not_before\[j\]\}" "\$\{READ_NOT_BEFORE\[j\]\}" \|\|$'
+    mutant_is_caught compare_always_true "$old" "s/$compare/true ||/"
+    mutant_is_caught compare_always_false 'keys: a recovery replaces the installed keys' "s/$compare/false ||/"
+    mutant_is_caught same_time_allowed 'keys: another routine-1 of the same time is refused' "s/$compare/! number_is_below \"\${READ_NOT_BEFORE[j]}\" \"\${installed_not_before[j]}\" ||/"
+    mutant_is_caught only_first_id 'keys: only policy-1 older is refused' 's/^        for \(\(j = 0; j < count; j\+\+\)\); do$/        for ((j = 0; j < 1; j++)); do/'
+    mutant_is_caught last_id_skipped 'keys: only policy-1 older is refused' 's/^        for \(\(j = 0; j < count; j\+\+\)\); do$/        for ((j = 0; j < count - 1; j++)); do/'
+    mutant_is_caught first_id_skipped 'keys: only routine-1 older is refused' 's/^        for \(\(j = 0; j < count; j\+\+\)\); do$/        for ((j = 1; j < count; j++)); do/'
+    mutant_is_caught first_installed_time 'keys: newer than routine-1 but older than the installed update-1 is refused' 's/^( +number_is_below "\$\{installed_not_before\[)j(\]\}")/\10\2/'
+    mutant_is_caught empty_prefix 'keys: an installed file holding keys: [] and another line is refused by name' 's/^    cmp -s "\$1" <\(printf .keys: \[\]\\n.\)$/    grep -q "keys: \\[\\]" "$1"/'
+    mutant_is_caught check_after_stop "$old" '/^    refuse_older_keys$/d; s/^        stop_if_allowed$/&\n        refuse_older_keys/'
+    mutant_is_caught check_in_place_keys "$old" '/^    refuse_older_keys$/d; s/^    place_keys$/    refuse_older_keys\n&/'
+    mutant_is_caught check_dropped "$old" '/^    refuse_older_keys$/d'
+    mutant_is_caught marker_condition_dropped 'keys: a newer file whose marker does not match is kept' 's/^(    if .*! keys_are_empty "\$keys") && keys_may_be_replaced "\$keys" "\$marker"; then$/\1; then/'
+    mutant_is_caught bundle_condition_dropped 'a four-file bundle never replaces a marker-matching file' 's/^    if \[ "\$HAS_KEYS" -eq 1 \] && (\[ -e "\$keys" \] && ! keys_are_empty)/    if \1/'
+    mutant_is_caught empty_condition_dropped 'a five-file bundle replaces the keys: [] a four-file install wrote' 's/ && ! keys_are_empty "\$keys" && / \&\& /'
+    mutant_is_caught present_condition_dropped 'keys: a removed keys file takes an older bundle' 's/^(    if \[ "\$HAS_KEYS" -eq 1 \]) && \[ -e "\$keys" \] && !/\1 \&\& !/'
+    mutant_is_caught public_key_not_compared 'keys: another update-1 of the same time is refused' 's/\{ \[ "\$\{READ_PUBLIC_KEYS\[j\]\}" = "\$\{installed_keys\[j\]\}" \] && /{ /'
+    mutant_is_caught time_not_compared 'keys: the same public key with an older time is refused' 's/ && \[ "\$\{READ_NOT_BEFORE\[j\]\}" = "\$\{installed_not_before\[j\]\}" \]; \}/; }/'
+    mutant_is_caught same_keys_not_admitted 'keys: the same keys in a bundle issued again pass' 's/^ +\{ \[ "\$\{READ_PUBLIC_KEYS\[j\]\}" = .*\|\|$/false ||/'
+    mutant_is_caught digits_not_counted 'keys: a time with fewer digits is older' 's/^    \[ "\$\{#1\}" -lt "\$\{#2\}" \] \|\| .*$/    [[ $1 < $2 ]]/'
+    mutant_is_caught short_is_not_below 'keys: a time with more digits is newer' 's/^    \[ "\$\{#1\}" -lt "\$\{#2\}" \] \|\| /    /'
+    mutant_is_caught legacy_counted_as_three 'keys: a routine-only file with the same routine-1 is upgraded' 's/"\$LEGACY_KEYS_LINE_COUNT"\) count=1 ;;/"$LEGACY_KEYS_LINE_COUNT") count=3 ;;/'
+    mutant_is_caught legacy_not_compared 'keys: a routine-only file with a newer routine-1 refuses' 's/"\$LEGACY_KEYS_LINE_COUNT"\) count=1 ;;/"$LEGACY_KEYS_LINE_COUNT") count=0 ;;/'
+    mutant_is_caught any_line_count 'keys: a damaged installed file of 8 lines' 's/^            \*\) fail "\$label is not .*$/            *) count=1 ;;/'
+    mutant_is_caught installed_tail_unchecked 'keys: an installed file with a piece of a line' '/^        \[ "\$\(tail -c 1 "\$keys" \| wc -l\)" -eq 1 \] \|\| lines_in_file=0$/d'
+    mutant_is_caught installed_bytes_unchecked 'keys: an installed file holding a NUL' '/^        check_keys_bytes "\$keys" "\$label"$/d'
+    mutant_is_caught size_unchecked 'keys: an installed file over 1024 bytes' '/larger than \$MAX_KEYS_BYTES bytes"$/d'
+    mutant_is_caught first_line_unchecked 'keys: a damaged installed first line' "/line 1 is not 'keys:'\"\$/d"
+    mutant_is_caught id_unchecked 'a keys file with another id is refused' '/is not the id \$\{KEY_IDS\[j\]\}"$/d'
+    mutant_is_caught class_unchecked 'a class changed to routine is refused' '/is not the class \$\{KEY_CLASSES\[j\]\}"$/d'
+    mutant_is_caught public_key_line_unchecked 'keys: a damaged installed public key' '/is not a 64 hex digit public_key"$/d'
+    mutant_is_caught not_before_unchecked 'keys: a damaged installed time' 's/is not a not_before"$/&; true/; s/(\[\[ \$\{lines\[base \+ 3\]\} =~ .*) \|\| fail .*$/\1 || true/'
+    mutant_is_caught not_after_unchecked 'a 20-digit not_after is refused' 's/(\[\[ \$\{lines\[base \+ 4\]\} =~ .*) \|\| fail .*$/\1 || true/'
+    mutant_is_caught scope_unchecked 'keys scope [open_shell] is refused by name' '/is not the scope \$\{KEY_ACTIONS\[j\]\}"$/d'
+    mutant_is_caught window_unchecked 'not_before after not_after is refused' '/not_before is not before not_after for/d'
+    mutant_is_caught files_always_rewritten 'a rerun with the same five-file bundle changes no file' 's/^    if \[ -f "\$target" \] && \[ ! -L "\$target" \] && cmp -s/    if false \&\& cmp -s/'
+    mutant_is_caught keys_placed_after_the_start 'start: a program that crashes at once fails' '/^    place_keys$/d; s/^        start_agent$/&\n        place_keys/'
+    mutant_is_caught dates_swapped "$old" 's/issued_date "\$\{READ_NOT_BEFORE\[j\]\}"/issued_date "${installed_not_before[j]}"/'
+    mutant_is_caught local_time "$old" 's/^    date -u -d /    date -d /'
+    mutant_is_caught no_date_fallback 'keys: a time date cannot write' "s/^(    date -u .*) \|\| printf .*\$/\1 || true/"
+    mutant_is_caught marker_not_written_again 'keys: the right keys with another marker' '/^    elif \[ "\$HAS_KEYS" -eq 1 \]; then$/,/^        place_file/d'
+    mutant_is_caught marker_for_four_files 'keys: a four-file bundle run twice' 's/^    elif \[ "\$HAS_KEYS" -eq 1 \]; then$/    else/'
+    mutant_is_caught marker_before_keys 'keys: a run cut between the keys file and its marker' '/^        if \[ "\$HAS_KEYS" -eq 1 \]; then place_file .*KEYS_MARKER_NAME/d; s/^        place_file "\$BUNDLE_COPY\/render\/\$KEYS_NAME" "\$keys" 644$/        if [ "$HAS_KEYS" -eq 1 ]; then place_file "$BUNDLE_COPY\/render\/$KEYS_MARKER_NAME" "$marker" 644; fi\n&/'
+    mutant_is_caught first_active_accepted 'start: a program that crashes every 2 s fails' 's/if \[ "\$current" = "\$previous" \] && reading_is_active/if reading_is_active/'
+    mutant_is_caught state_not_read 'start: a unit that stays activating fails' 's/ && reading_is_active "\$current"; then/; then/'
+    mutant_is_caught restarts_not_asked 'start: the same MainPID with a rising NRestarts fails' 's/ -p NRestarts "\$UNIT_NAME" \|\| true$/ "$UNIT_NAME" || true/; s/ && \[\[ \$reading =~ [^ ]*NRestarts=.*$//'
+    mutant_is_caught pid_not_asked 'start: a new MainPID with the same NRestarts fails' 's/ -p MainPID -p NRestarts/ -p NRestarts/; s/ && \[\[ \$reading =~ [^ ]*MainPID=[^ ]* \]\]//'
+    mutant_is_caught zero_pid_accepted 'start: active with no main process fails' 's/MainPID=.\[1-9\]\[0-9\]\*/MainPID='"'"'[0-9]*/'
+    mutant_is_caught restarts_not_required 'start: a reading without NRestarts fails' 's/ && \[\[ \$reading =~ [^ ]*NRestarts=.*$//'
+    mutant_is_caught attempts_times_1000 'start: a program that crashes every 2 s fails' 's/^readonly START_ATTEMPTS=10$/readonly START_ATTEMPTS=10000/'
+    mutant_is_caught attempts_one_less 'start: stable on the last try passes' 's/^readonly START_ATTEMPTS=10$/readonly START_ATTEMPTS=9/'
+    mutant_is_caught attempts_one_more 'start: stable one try too late fails' 's/^readonly START_ATTEMPTS=10$/readonly START_ATTEMPTS=11/'
+    mutant_is_caught wait_times_1000 'start: a stable agent passes after one wait of 3 s' 's/^readonly START_WAIT_SECONDS=3$/readonly START_WAIT_SECONDS=3000/'
+    mutant_is_caught wait_dropped 'start: a stable agent passes after one wait of 3 s' '/^wait_until_stable\(\)/,/^\}/{/sleep/d}'
+    mutant_is_caught failing_start_ignored 'start: a failing systemctl start is named' 's/^(    "\$SYSTEMCTL" start "\$UNIT_NAME") \|\| fail .*$/\1 || true/'
+    mutant_is_caught failing_start_unnamed 'start: a failing systemctl start is named' 's/^(    "\$SYSTEMCTL" start "\$UNIT_NAME") \|\| fail .*$/\1/'
+    mutant_is_caught sleep_after_reading 'start: a stable agent passes after one wait of 3 s' '/^wait_until_stable\(\)/,/^\}/{/^        sleep "\$START_WAIT_SECONDS"$/d; s/^        current="\$\(agent_reading\)"$/&\n        sleep "$START_WAIT_SECONDS"/}'
+    mutant_is_caught read_before_start 'start: a stable agent passes after one wait of 3 s' '/^    "\$SYSTEMCTL" start "\$UNIT_NAME" \|\| fail/d; s/^    current="\$\(agent_reading\)"$/&\n    "$SYSTEMCTL" start "$UNIT_NAME"/'
+    mutant_is_caught never_fails 'start: a program that crashes at once fails' 's/^(    wait_until_stable) \|\| fail .*$/\1 || true/'
+    local held='lock: bundle is refused while another run holds the lock' dead='lock: what dead runs left is removed by bundle'
+    mutant_is_caught lock_dropped "$held" '/^    "\$FLOCK_PROGRAM" -n 9 \|\| fail/d'
+    mutant_is_caught lock_after_the_uninstall 'lock: uninstall is refused while another run holds the lock' '/^take_install_lock$/d; s/^SOURCE="\$\(realpath .*$/take_install_lock\n&/'
+    mutant_is_caught lock_after_the_first_copy "$held" '/^take_install_lock$/d; s/^BUNDLE_COPY=""$/take_install_lock\n&/'
+    mutant_is_caught sweep_before_the_lock "$held" '/^remove_dead_runs$/d; s/^take_install_lock$/remove_dead_runs\n&/'
+    mutant_is_caught descriptor_closed_early 'lock: held at every systemctl call' 's/^    "\$FLOCK_PROGRAM" -n 9 \|\| fail .*$/&\n    exec 9>\&-/'
+    mutant_is_caught sweep_dropped "$dead" '/^remove_dead_runs$/d'
+    mutant_is_caught lock_swept "$dead" 's/ ! -name lock / /'
+    mutant_is_caught lock_like_names_kept "$dead" 's/ ! -name lock / ! -name "lock*" /'
+    mutant_is_caught only_directories_swept "$dead" 's/ ! -name lock / ! -name lock -type d /'
+    mutant_is_caught other_file_systems_swept 'lock: a dead run that cannot be removed is named' 's/ --one-file-system//'
+    mutant_is_caught sweep_failure_ignored 'lock: a dead run that cannot be removed is named' 's/ \{\} \+ \|\|$/ {} + || true/; /"cannot remove what an interrupted run left/d'
+    mutant_is_caught work_link_accepted 'lock: a work directory that is a link is refused' '/^    \[ ! -L "\$WORK_DIR" \] \|\| fail/d'
+    mutant_is_caught work_file_accepted 'lock: a work directory that is a file is refused' 's/^    \{ \[ -d "\$WORK_DIR" \] && /    { /'
+    mutant_is_caught work_owner_accepted 'lock: a work directory of uid 1000 is refused' "s/'%u %a' \"\\\$WORK_DIR\"\\)\" = '0 700'/%a \"\$WORK_DIR\")\" = 700/"
+    mutant_is_caught work_mode_accepted 'lock: a 0755 work directory is refused' "s/'%u %a' \"\\\$WORK_DIR\"\\)\" = '0 700'/%u \"\$WORK_DIR\")\" = 0/"
+    mutant_is_caught lock_link_accepted 'lock: a lock that is a link is refused' '/^    \[ ! -L "\$LOCK_FILE" \] \|\| fail/d'
+    mutant_is_caught lock_type_accepted 'lock: a lock that is a FIFO is refused, never opened' 's/^    \{ \[ -f "\$LOCK_FILE" \] && /    { /'
+    mutant_is_caught lock_owner_accepted 'lock: a lock of uid 1000 is refused' "s/'%u %h %a' \"\\\$LOCK_FILE\"\\)\" = '0 1 600'/'%h %a' \"\$LOCK_FILE\")\" = '1 600'/"
+    mutant_is_caught lock_links_accepted 'lock: a lock with two links is refused' "s/'%u %h %a' \"\\\$LOCK_FILE\"\\)\" = '0 1 600'/'%u %a' \"\$LOCK_FILE\")\" = '0 600'/"
+    mutant_is_caught lock_mode_accepted 'lock: a 0640 lock is refused' "s/'%u %h %a' \"\\\$LOCK_FILE\"\\)\" = '0 1 600'/'%u %h' \"\$LOCK_FILE\")\" = '0 1'/"
+    mutant_is_caught lock_checked_after_the_open 'lock: a lock that is a FIFO is refused, never opened' '/^    exec 9>>"\$LOCK_FILE"$/d; s/^    \{ \[ -f "\$LOCK_FILE" \] .*$/    exec 9>>"$LOCK_FILE"\n&/'
+    mutant_is_caught lock_made_open 'lock: a first bundle makes the directory and the lock root-only' 's/\(umask 077 && : >>/(umask 022 \&\& : >>/'
+    mutant_is_caught directory_made_open 'lock: a first bundle makes the directory and the lock root-only' 's/mkdir -m 0700 -- "\$WORK_DIR"/mkdir -- "$WORK_DIR"/'
+    mutant_is_caught lost_race_is_an_error 'lock: losing the race for the directory is no error' 's/ \|\| \[ -d "\$WORK_DIR" \] \|\| fail "cannot create/ || fail "cannot create/'
+    mutant_is_caught missing_run_unnamed 'lock: a missing /run is named' 's/ \|\| fail "cannot create \$\(quoted "\$WORK_DIR"\)"$/ || true/'
+    mutant_is_caught stage_copy_outside 'lock: a run killed in the stage copy' 's/"\$WORK_DIR\/stage\.XXXXXX"/"$DEST\/run\/ostyr-agent-install.XXXXXX"/'
+    mutant_is_caught bundle_copy_outside 'lock: a run killed in the bundle copy' 's/"\$WORK_DIR\/bundle\.XXXXXX"/"$DEST\/run\/ostyr-bundle-install.XXXXXX"/'
+    mutant_is_caught old_stage_not_named 'lock: old directories are named once and kept by bundle' 's/^(readonly OLD_WORK_NAMES=\()ostyr-agent-install /\1/'
+    mutant_is_caught old_bundle_not_named 'lock: old directories are named once and kept by bundle' 's/^(readonly OLD_WORK_NAMES=\(ostyr-agent-install) ostyr-bundle-install/\1/'
+    mutant_is_caught old_directories_removed 'lock: old directories are named once and kept by bundle' 's/^( +)(if \[ -e "\$path" \].*)$/\1rm -rf -- "$DEST"\/run\/ostyr-bundle-install.??????; \2/'
+    mutant_is_caught old_warning_always 'lock: no old directory, no warning' 's/^    if \[ -n "\$names" \]; then$/    if true; then/'
+    local lost='state: always lost is refused after ten tries' never='busy: daemon-reload always lost is named after ten tries' word
+    mutant_is_caught back_to_is_active 'state: lost twice, then active' 's/ && unit_is_running "\$UNIT_NAME" "nothing was changed"; then$/ \&\& "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then/'
+    mutant_is_caught lost_state_is_inactive "$lost" 's/^        \*\) false ;;$/        *) UNIT_RUNNING=0 ;;/'
+    mutant_is_caught lost_state_is_active "$lost" 's/^        \*\) false ;;$/        *) UNIT_RUNNING=1 ;;/'
+    mutant_is_caught state_failure_ignored "$lost" 's/^(    repeat_until_accepted read_running_once "\$unit") \|\| fail .*$/\1 || true/'
+    mutant_is_caught state_read_after_the_files "$lost" '/^    if service_managed && unit_is_running "\$UNIT_NAME"/,/^    fi$/d; s/^stat -c .*"\$DEST\$BINARY"$/&\nif service_managed \&\& unit_is_running "$UNIT_NAME" "nothing was changed"; then stop_if_allowed; fi/'
+    for word in reloading refreshing; do mutant_is_caught "${word}_unknown" "state: $word is running" "s/^(        active.*) \| $word/\1/"; done
+    mutant_is_caught active_unknown 'state: active is running' 's/^        active \| reloading/        reloading/'
+    for word in failed activating deactivating; do mutant_is_caught "${word}_unknown" "state: $word is not running" "s/^(        inactive.*) \| $word/\1/"; done
+    mutant_is_caught inactive_unknown 'state: inactive is not running' 's/^        inactive \| failed/        failed/'
+    mutant_is_caught activating_is_running 'state: activating is not running' 's/^        active \| reloading/        active | activating | reloading/'
+    mutant_is_caught no_retry 'busy: enable lost twice is repeated' 's/^readonly SYSTEMCTL_ATTEMPTS=10$/readonly SYSTEMCTL_ATTEMPTS=1/'
+    mutant_is_caught tries_one_less 'busy: enable lost nine times is repeated' 's/^readonly SYSTEMCTL_ATTEMPTS=10$/readonly SYSTEMCTL_ATTEMPTS=9/'
+    mutant_is_caught tries_one_more "$never" 's/^readonly SYSTEMCTL_ATTEMPTS=10$/readonly SYSTEMCTL_ATTEMPTS=11/'
+    mutant_is_caught tries_times_1000 "$never" 's/^readonly SYSTEMCTL_ATTEMPTS=10$/readonly SYSTEMCTL_ATTEMPTS=10000/'
+    mutant_is_caught pause_times_1000 "$never" 's/^readonly SYSTEMCTL_WAIT_SECONDS=3$/readonly SYSTEMCTL_WAIT_SECONDS=3000/'
+    mutant_is_caught pause_dropped "$never" '/^            sleep "\$SYSTEMCTL_WAIT_SECONDS"$/s/sleep .*/:/'
+    mutant_is_caught pause_after_the_last_try "$never" 's/^        elif \[ "\$attempt" -lt "\$SYSTEMCTL_ATTEMPTS" \]; then$/        else/'
+    mutant_is_caught limit_times_1000 'state: a call that hangs is cut' 's/^readonly SYSTEMCTL_TIMEOUT_SECONDS=30$/readonly SYSTEMCTL_TIMEOUT_SECONDS=30000/'
+    mutant_is_caught limit_dropped 'state: a call that hangs is cut' 's/^    "\$TIMEOUT_PROGRAM" "\$SYSTEMCTL_TIMEOUT_SECONDS" "\$SYSTEMCTL" "\$@"$/    "$SYSTEMCTL" "$@"/'
+    mutant_is_caught reload_outside_the_helper 'busy: daemon-reload lost twice is repeated' 's/systemd_accepts "\$\(files_in_place\)" daemon-reload$/"$SYSTEMCTL" daemon-reload/'
+    mutant_is_caught enable_outside_the_helper 'busy: enable lost twice is repeated' 's/systemd_accepts "\$\(files_in_place\)" enable /"$SYSTEMCTL" enable /'
+    mutant_is_caught refusal_ignored "$never" 's/^(    repeat_until_accepted systemctl_once "\$@") \|\| fail .*$/\1 || true/'
+    mutant_is_caught stop_not_told 'busy: enable always lost after a stop' '/^            STOPPED_HERE=1$/d'
+    mutant_is_caught stop_always_told "$never" 's/^STOPPED_HERE=0$/STOPPED_HERE=1/'
+    mutant_is_caught start_repeated 'start: a failing systemctl start is named' 's/^    "\$SYSTEMCTL" start "\$UNIT_NAME" \|\| fail/    repeat_until_accepted systemctl_once start "$UNIT_NAME" || fail/'
+    mutant_is_caught stop_repeated 'RefuseManualStop no and a failing stop is fatal' 's/^            "\$SYSTEMCTL" stop "\$UNIT_NAME" \|\| fail/            repeat_until_accepted systemctl_once stop "$UNIT_NAME" || fail/'
+    mutant_is_caught kill_repeated 'the flag when systemctl kill fails is fatal' 's/^    "\$SYSTEMCTL" kill (.*) \|\| fail/    repeat_until_accepted systemctl_once kill \1 || fail/'
+    mutant_is_caught no_stable_wait 'restart: a pid and NRestarts that change at every reading fail' 's/ && wait_until_stable && agent_is_replaced/ \&\& agent_is_replaced/'
+    mutant_is_caught last_check_dropped 'restart: a process that dies after the stable reading fails' 's/ && wait_until_stable && agent_is_replaced [^;]*;/ \&\& wait_until_stable;/'
+    mutant_is_caught last_check_too_early 'restart: a process that dies after the stable reading fails' 's/ && wait_until_stable && (agent_is_replaced [^;]*);/ \&\& \1 \&\& wait_until_stable;/'
+}
+
 make_pki
 make_certificates
 make_second_pki
@@ -1116,6 +1773,13 @@ make_stage
 make_bundle "$GOOD"
 make_bundle_keys "$GOOD5"
 plant_evil_tools
+
+if [ "${1:-}" = mutants ]; then
+    run_mutants
+    [ "$failures" -eq 0 ] || { echo "$failures mutant(s) not caught" >&2; exit 1; }
+    echo "all mutants caught"
+    exit 0
+fi
 
 expect "install.sh passes shellcheck" shellcheck -x -S warning "$FILE_INSTALL"
 expect "the bundle test passes shellcheck" shellcheck -x -S warning "${BASH_SOURCE[0]}"
@@ -1255,6 +1919,54 @@ expect "a hand-provisioned file is kept with a named warning" hand_provisioned_f
 expect "a hand-provisioned file in exactly the CP5P1 shape and no marker is kept" hand_provisioned_cp5p1_shape_is_kept
 expect "a bundle-issued file edited by hand (marker mismatch) is kept with a warning" edited_issued_file_is_kept
 expect "a four-file bundle never replaces a marker-matching file" four_file_never_replaces_an_issued_file
+expect "keys: a bundle older than the recovery is refused, nothing changed or stopped, both dates named" order_refuses \
+    "agent-linux-install: command-keys.yaml: the bundle's key routine-1 (issued 2023-11-14T22:13:20Z) is not newer than the installed one (issued 2023-11-14T22:13:21Z): issue a new bundle" \
+    "$(recovered_keys_text)" "$(keys_text)"
+expect "keys: a recovery replaces the installed keys and the marker" order_accepts "$(keys_text)" "$(recovered_keys_text)"
+expect "keys: the same keys in a bundle issued again pass" order_accepts "$(keys_text)" "$(keys_text)"
+expect "keys: another routine-1 of the same time is refused" order_refuses "the bundle's key routine-1" "$(keys_text)" "$(keys_text "$KEY_TWO")"
+expect "keys: another update-1 of the same time is refused" order_refuses "the bundle's key update-1" "$(keys_text)" "$(keys_text '' '' '' '' '' '' "$KEY_UPDATE_NEW")"
+expect "keys: another policy-1 of the same time is refused" order_refuses "the bundle's key policy-1" "$(keys_text)" "$(keys_text '' '' '' '' '' '' '' "$KEY_POLICY_NEW")"
+expect "keys: only routine-1 older is refused" order_refuses "the bundle's key routine-1" "$(keys_text "$KEY_TWO" 1700000001)" "$(keys_text)"
+expect "keys: only update-1 older is refused" order_refuses "the bundle's key update-1" "$(keys_text '' '' '' '' 1700000001 '' "$KEY_UPDATE_NEW")" "$(keys_text)"
+expect "keys: only policy-1 older is refused" order_refuses "the bundle's key policy-1" "$(keys_text '' '' '' '' '' 1700000001 '' "$KEY_POLICY_NEW")" "$(keys_text)"
+expect "keys: newer than routine-1 but older than the installed update-1 is refused" order_refuses "the bundle's key update-1" "$(keys_text '' '' '' '' 1700000009 1700000009)" "$(keys_text '' '' '' '' 1700000005 1700000005 "$KEY_UPDATE_NEW" "$KEY_POLICY_NEW")"
+expect "keys: the same public key with an older time is refused" order_refuses "the bundle's key update-1" "$(keys_text '' '' '' '' 1700000001)" "$(keys_text)"
+expect "keys: the same public key with a later time passes" order_accepts "$(keys_text)" "$(keys_text '' '' '' '' 1700000001)"
+expect "keys: a time with fewer digits is older" order_refuses "the bundle's key routine-1" "$(keys_text)" "$(keys_text "$KEY_TWO" 999999999)"
+expect "keys: a time with more digits is newer" order_accepts "$(keys_text "$KEY_ONE" 999999999)" "$(recovered_keys_text)"
+expect "keys: a time date cannot write is printed as a number" order_refuses 'installed one (issued second 9223372036854775807)' "$(keys_text "$KEY_TWO" 9223372036854775807 9223372036854775808)" "$(keys_text)"
+expect "keys: a routine-only file with the same routine-1 is upgraded" order_accepts "$(keys_text | head -n 7)" "$(keys_text)"
+expect "keys: a routine-only file with a newer routine-1 refuses the bundle" order_refuses "the bundle's key routine-1" "$(recovered_keys_text | head -n 7)" "$(keys_text)"
+expect "keys: a damaged installed file of 8 lines is refused by name" order_refuses 'command-keys.yaml is not 7 or 19 LF-terminated lines' "$(keys_text | head -n 8)" "$(recovered_keys_text)"
+expect "keys: an installed file holding keys: [] and another line is refused by name" order_refuses 'command-keys.yaml is not 7 or 19 LF-terminated lines' $'keys: []\nkeys: []' "$(recovered_keys_text)"
+expect "keys: an installed file with a piece of a line after the last LF is refused by name" damaged_with_tail
+expect "keys: a damaged installed first line is refused by name" order_refuses "command-keys.yaml line 1 is not 'keys:'" "$(keys_text | sed '1s/.*/keys :/')" "$(recovered_keys_text)"
+expect "keys: a damaged installed public key is refused by name" order_refuses 'command-keys.yaml line 16 is not a 64 hex digit public_key' "$(keys_text | sed '16s/7*$/x/;16s/.x$//')" "$(recovered_keys_text)"
+expect "keys: a damaged installed time is refused by name" order_refuses 'command-keys.yaml line 11 is not a not_before' "$(keys_text '' '' '' '' 0)" "$(recovered_keys_text)"
+expect "keys: an installed file over 1024 bytes is refused by name" order_refuses 'command-keys.yaml is larger than 1024 bytes' "$(keys_text)$(printf ' %.0s' $(seq 1100))" "$(recovered_keys_text)"
+expect "keys: an installed file holding a NUL is refused by name" damaged_with_nul
+expect "keys: a newer file whose marker does not match is kept with the warning" newer_file_with_a_foreign_marker_is_kept
+expect "keys: the right keys with another marker get their marker again" marker_is_written_again other
+expect "keys: the right keys with no marker get their marker again" marker_is_written_again absent
+expect "keys: a run cut between the keys file and its marker is repaired by a rerun" interrupted_recovery_is_repaired
+expect "keys: a removed keys file takes an older bundle, without a stray error" removed_file_takes_an_older_bundle
+expect "keys: a four-file bundle run twice passes and writes no marker" four_files_twice_write_no_marker
+expect "start: a stable agent passes after one wait of 3 s" recorded_starts stable 1
+expect "start: an old process that dies, then a stable one, passes" recorded_starts old-process-dies 3
+expect "start: a program that crashes every 2 s fails after 10 waits, files in place" recorded_never_starts crash-after-2s
+expect "start: a program that crashes at once fails after 10 waits, files in place" recorded_never_starts crash-at-once
+expect "start: the same MainPID with a rising NRestarts fails" readings_never_start 'MainPID=111 NRestarts=COUNT ActiveState=active'
+expect "start: a new MainPID with the same NRestarts fails" readings_never_start 'MainPID=COUNT NRestarts=0 ActiveState=active'
+expect "start: a unit that stays activating fails" readings_never_start 'MainPID=111 NRestarts=0 ActiveState=activating'
+expect "start: active with no main process fails" readings_never_start 'MainPID=0 NRestarts=0 ActiveState=active'
+expect "start: a reading without NRestarts fails" readings_never_start 'MainPID=111 ActiveState=active'
+expect "start: stable on the last try passes" stable_on_the_last_try
+expect "start: stable one try too late fails" stable_one_try_too_late
+expect "start: a failing systemctl start is named, files in place" failing_start_is_named
+expect "start: a failing systemctl show is no start" failing_show_is_not_a_start
+expect "start: the same command passes after a failed start" rerun_after_a_failed_start
+expect "start: --restart-running goes on when the old process dies first" restart_flag_survives_an_old_process_that_dies
 expect "a garbage marker is refused by name before any write" marker_planted_refused plant_marker_garbage
 expect "a symlinked marker is refused by name before any write" marker_planted_refused plant_marker_symlink
 expect "a group-writable marker is refused by name before any write" marker_planted_refused plant_marker_group_write
@@ -1345,6 +2057,50 @@ expect "decoys: a symlinked linux.yaml is refused by name before any write" deco
 expect "decoys: the classification never opens a decoy" decoy_installer_never_opens_a_decoy
 expect "decoys: planting links the new file and can never overwrite" decoy_plant_never_overwrites
 expect "decoys: the paths are consts and apt is probed, not apt-get" decoy_paths_are_consts
+
+for form in bundle stage uninstall; do
+    expect "lock: $form is refused while another run holds the lock, nothing changes, then passes" lock_held_refuses "$form"
+    expect "lock: a first $form makes the directory and the lock root-only and leaves nothing else" first_run_makes_the_lock "$form"
+    expect "lock: what dead runs left is removed by $form, link targets and the lock stay" dead_runs_are_removed "$form"
+    expect "lock: old directories are named once and kept by $form" old_directories_are_named_and_kept "$form"
+done
+expect "lock: a work directory that is a link is refused" work_directory_refused plant_work_link 'ostyr-agent-install is a symbolic link'
+expect "lock: a 0755 work directory is refused" work_directory_refused plant_work_open 'is not a root 0700 directory'
+expect "lock: a work directory of uid 1000 is refused" work_directory_refused plant_work_foreign 'is not a root 0700 directory'
+expect "lock: a work directory that is a file is refused" work_directory_refused plant_work_file 'is not a root 0700 directory'
+expect "lock: a lock that is a link is refused" work_directory_refused plant_lock_link 'lock is a symbolic link'
+expect "lock: a lock that is a dangling link is refused, its target not made" work_directory_refused plant_lock_dangling 'lock is a symbolic link'
+expect "lock: a lock that is a FIFO is refused, never opened" work_directory_refused plant_lock_fifo 'is not a regular root 0600 file with one link'
+expect "lock: a lock that is a directory is refused" work_directory_refused plant_lock_directory 'is not a regular root 0600 file with one link'
+expect "lock: a 0640 lock is refused" work_directory_refused plant_lock_group 'is not a regular root 0600 file with one link'
+expect "lock: a lock of uid 1000 is refused" work_directory_refused plant_lock_foreign 'is not a regular root 0600 file with one link'
+expect "lock: a lock with two links is refused" work_directory_refused plant_lock_two_links 'is not a regular root 0600 file with one link'
+expect "lock: losing the race for the directory is no error" race_for_the_directory_is_no_error
+expect "lock: a missing /run is named" missing_run_is_named
+expect "lock: held at every systemctl call, to the end" lock_is_held_to_the_end
+expect "lock: a dead run that cannot be removed is named, its mount is not entered" dead_run_that_stays_is_named
+expect "lock: a run killed in the stage copy, then a rerun leaves only the lock" killed_in_the_stage_copy
+expect "lock: a run killed in the bundle copy, then a rerun leaves only the lock" killed_in_the_bundle_copy
+expect "lock: no old directory, no warning" no_old_directory_no_warning
+expect "state: lost twice, then active: --restart-running kills once" state_read_after 2
+expect "state: lost nine times, then active: --restart-running kills once" state_read_after 9
+expect "state: a call that hangs is cut and repeated" state_hang_is_cut
+expect "state: always lost is refused after ten tries, nothing changes" state_always_lost
+expect "state: maintenance is refused after ten tries, nothing changes" state_text_refused 'maintenance\n'
+expect "state: no text is refused after ten tries, nothing changes" state_text_refused '\n'
+expect "state: two lines are refused after ten tries, nothing changes" state_text_refused 'active\ninactive\n'
+for word in active reloading refreshing; do expect "state: $word is running" state_is_running "$word"; done
+for word in inactive failed activating deactivating; do expect "state: $word is not running" state_is_not_running "$word"; done
+for verb in daemon-reload enable; do
+    expect "busy: $verb lost twice is repeated" call_accepted_after "$verb" 2
+    expect "busy: $verb lost nine times is repeated" call_accepted_after "$verb" 9
+    expect "busy: $verb always lost is named after ten tries, a rerun repairs" call_never_accepted "$verb" 'yes\n' 'the files are in place'
+    expect "busy: $verb always lost after a stop says the agent is stopped" call_never_accepted "$verb" 'no\n' 'the files are in place, the agent is stopped'
+done
+expect "restart: a new process stable at once passes" restart_stable_after 0
+expect "restart: stable on the last try passes" restart_stable_after 9
+expect "restart: a pid and NRestarts that change at every reading fail" restart_never_stable
+expect "restart: a process that dies after the stable reading fails" restart_dies_after_the_stable_reading
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2
