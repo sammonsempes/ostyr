@@ -11,5 +11,6 @@ pub mod routes;
 pub mod serve;
 pub mod server;
 pub mod session;
+pub mod step_up;
 pub mod strings;
 pub mod types;

@@ -23,13 +23,15 @@ use crate::pages::{
     desktop_page, dhcp_page, error_page, events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hosts_page, hunts_page,
     login_page, network_page, oncall_alert_page, oncall_page, passkey_login_page, playbook_page, playbook_run_page, posture_changed_page,
     posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page,
-    status_incident_opened_page, status_incident_page, vuln_asset_page, vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STYLESHEET,
+    status_incident_opened_page, status_incident_page, vuln_asset_page, vulns_page, window_time, workstations_page, PASSKEY_SCRIPT, STEP_UP_SCRIPT,
+    STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
     admit_login, clear_cookie, cookie_value, create_session, csrf_matches, drop_session, find_session, new_secret, set_cookie, LANGUAGE_COOKIE,
     LANGUAGE_COOKIE_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_SECONDS, SESSION_COOKIE,
 };
+use crate::step_up::{step_up_begin_submit, step_up_complete_submit};
 use crate::strings::{checked_action, checked_triage_status};
 use crate::types::{Form, Refused, SharedWeb};
 use axum::body::{to_bytes, Body};
@@ -358,6 +360,12 @@ pub async fn passkey_script(State(state): State<SharedWeb>, headers: HeaderMap) 
     } else {
         refusal(language_of(&headers), None, StatusCode::NOT_FOUND, "error_not_found")
     }
+}
+
+
+/// Served whatever the `login` setting is: with password login the API answers the step-up itself with a 503.
+pub async fn step_up_script() -> Response {
+    (StatusCode::OK, [(CONTENT_TYPE, SCRIPT_TYPE)], STEP_UP_SCRIPT).into_response()
 }
 
 
@@ -1968,6 +1976,9 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/style.css", get(stylesheet))
         .route("/health", get(health))
         .route("/passkey.js", get(passkey_script))
+        .route("/step-up.js", get(step_up_script))
+        .route("/step-up/{kind}/{id}/begin", post(step_up_begin_submit))
+        .route("/step-up/{kind}/{id}/complete", post(step_up_complete_submit))
         .route("/login", get(login_form).post(login_submit))
         .route("/logout", post(logout_submit))
         .route("/login/passkey/start", post(passkey_start_submit))

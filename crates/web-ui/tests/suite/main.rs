@@ -13,6 +13,7 @@ mod pages;
 mod passkey;
 mod passkey_page;
 mod peer_text;
+mod step_up;
 #[path = "../support/stub.rs"]
 mod stub;
 #[path = "../support/types.rs"]
