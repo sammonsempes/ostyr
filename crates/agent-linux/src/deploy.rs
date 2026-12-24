@@ -1,4 +1,6 @@
-//! The apt executor of a verified `DeployPackage`: exact name, previous version, install, health check. It never rolls back.
+//! The apt executor of a verified `DeployPackage`: exact name, previous version, install, health check. `deploy_rollback` undoes a failed one.
+use crate::deploy_records::{half_installed_text, record_of};
+use crate::deploy_rollback::{after_failure, read_offered};
 use crate::deploy_run::{
     run_deploy_step, CaptureMode, DeploySpec, StepResult, APT_LOCK_TIMEOUT_SECONDS, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES,
     PROBE_DEADLINE_SECONDS,
@@ -29,6 +31,9 @@ pub const APT_CACHE_PATH: &str = "/usr/bin/apt-cache";
 
 
 pub const DPKG_QUERY_PATH: &str = "/usr/bin/dpkg-query";
+
+
+pub const DPKG_PATH: &str = "/usr/bin/dpkg";
 
 
 /// Everything a deploy child finds in its environment.
@@ -66,10 +71,11 @@ pub const PROTECTED_PACKAGES: [&str; 10] = [
 const STATE_FORMAT: &str = "-f=${db:Status-Abbrev}|${Version}|${Architecture}\n";
 
 
-const FIELD_MARK: char = '|';
-
-
 const INSTALLED_MARK: &str = "ii ";
+
+
+/// Installed, with a removal asked for: what our own refused removal can leave.
+const DESELECTED_MARK: &str = "ri ";
 
 
 const REMOVED_MARK: &str = "rc ";
@@ -149,7 +155,7 @@ pub fn deploy_body(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgre
     let target = &order.target;
     match judge_target(env, target) {
         Err(word) => Some(Err(word)),
-        Ok(Some(present)) if present == target.version => Some(check_service(env, target).map(|()| WORD_ALREADY_INSTALLED)),
+        Ok(Some(present)) if same_version(env, &present, &target.version) => Some(check_present(env, target).map(|()| WORD_ALREADY_INSTALLED)),
         Ok(previous) => install_announced(env, order, progress, previous),
     }
 }
@@ -161,6 +167,16 @@ fn judge_target(env: &DeployEnv, target: &DeployTarget) -> Result<Option<String>
     (!is_protected(&target.package)).then_some(()).ok_or(WORD_PROTECTED_PACKAGE)?;
     check_name(env, &target.package)?;
     known_version(package_state(env, &target.package)).ok_or(WORD_PREVIOUS_UNREADABLE)
+}
+
+
+/// The version was there before the order: only its service has something to show over the settle wait.
+fn check_present(env: &DeployEnv, target: &DeployTarget) -> Result<(), &'static str> {
+    if target.service.is_some() {
+        check_health(env, target)
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -181,7 +197,7 @@ fn spec(env: &DeployEnv, program: &'static str, arguments: &[&str], seconds: u64
 
 
 /// A run that only reads; none when it gave no exit code or when its output may be cut short.
-fn probe(env: &DeployEnv, program: &'static str, arguments: &[&str], cap: usize) -> Option<StepResult> {
+pub fn probe(env: &DeployEnv, program: &'static str, arguments: &[&str], cap: usize) -> Option<StepResult> {
     (env.run)(&spec(env, program, arguments, PROBE_DEADLINE_SECONDS), CaptureMode::Probe(cap))
         .inspect_err(|error| tracing::warn!(program, %error, "deploy probe failed"))
         .ok()
@@ -189,8 +205,8 @@ fn probe(env: &DeployEnv, program: &'static str, arguments: &[&str], cap: usize)
 }
 
 
-/// The only barrier against apt reading an unknown name as a regular expression: one line of the listing must equal the name.
-fn check_name(env: &DeployEnv, package: &str) -> Result<(), &'static str> {
+/// The barrier against apt reading an unknown name as something else, before every `apt-get`: one line of the listing must equal the name.
+pub fn check_name(env: &DeployEnv, package: &str) -> Result<(), &'static str> {
     let listing = probe(env, APT_CACHE_PATH, &["pkgnames", "--", package], PKGNAMES_CAP_BYTES)
         .filter(|step| step.exit == 0)
         .ok_or(WORD_NAME_UNVERIFIED)?;
@@ -204,8 +220,8 @@ fn check_name(env: &DeployEnv, package: &str) -> Result<(), &'static str> {
 }
 
 
-/// The one reading of dpkg's records: before the install, after a refusal and in the health check.
-fn package_state(env: &DeployEnv, package: &str) -> PackageState {
+/// The one reading of dpkg's records: before the install, after a refusal, in the health check and around a rollback.
+pub fn package_state(env: &DeployEnv, package: &str) -> PackageState {
     probe(env, DPKG_QUERY_PATH, &["-W", STATE_FORMAT, "--", package], PROBE_CAP_BYTES).map_or(PackageState::Unreadable, |step| {
         let text = String::from_utf8_lossy(step.head.expose_secret());
         parse_package_state(step.exit, &text, package, dpkg_architecture(std::env::consts::ARCH))
@@ -236,17 +252,17 @@ pub fn parse_package_state(exit: i32, text: &str, package: &str, native: &str) -
 
 fn recorded_state(line: &str, native: &str) -> PackageState {
     let fits = |architecture: &str| architecture == native || architecture == ANY_ARCHITECTURE;
-    let fields: Vec<&str> = line.split(FIELD_MARK).collect();
-    match fields.as_slice() {
-        [INSTALLED_MARK, version, architecture] if fits(architecture) && valid_apt_version(version) => PackageState::Installed((*version).to_owned()),
-        [REMOVED_MARK, _version, architecture] if fits(architecture) => PackageState::Absent,
+    let known = record_of(line).filter(|record| fits(&record.architecture));
+    known.map_or(PackageState::Unreadable, |record| match record.state.as_str() {
+        INSTALLED_MARK | DESELECTED_MARK if valid_apt_version(&record.value) => PackageState::Installed(record.value),
+        REMOVED_MARK => PackageState::Absent,
         _ => PackageState::Unreadable,
-    }
+    })
 }
 
 
 /// The installed version, `None` inside when absent; none when the state is unreadable.
-fn known_version(state: PackageState) -> Option<Option<String>> {
+pub fn known_version(state: PackageState) -> Option<Option<String>> {
     match state {
         PackageState::Installed(version) => Some(Some(version)),
         PackageState::Absent => Some(None),
@@ -255,8 +271,16 @@ fn known_version(state: PackageState) -> Option<Option<String>> {
 }
 
 
-/// Writes the state file, then the intent record, then installs; without the record nothing is run.
+/// dpkg records `0:3.0` as `3.0`, so a version written otherwise is compared by dpkg itself.
+fn same_version(env: &DeployEnv, recorded: &str, commanded: &str) -> bool {
+    recorded == commanded
+        || probe(env, DPKG_PATH, &["--compare-versions", recorded, "eq", commanded], PROBE_CAP_BYTES).is_some_and(|step| step.exit == 0)
+}
+
+
+/// Reads what a rollback could install, writes the state file, then the intent record, then installs; without the record nothing is run.
 fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgress, previous: Option<String>) -> Option<DeployEnded> {
+    let offered = previous.as_ref().and_then(|_version| read_offered(env, &order.target.package));
     let state = DeployState {
         sequence: order.sequence,
         issued_at: order.issued_at,
@@ -269,42 +293,73 @@ fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProg
         Ok(()) => (env.audit)(started_entry(env, &state))
             .inspect_err(|error| tracing::error!(%error, "deploy intent not audited"))
             .ok()
-            .map(|_record| install_and_check(env, &order.target, progress, state.previous)),
+            .map(|_record| {
+                install_and_check(env, &order.target, progress, state.previous.clone()).map_err(|cause| {
+                    let word = after_failure(env, &state, offered.as_deref(), cause);
+                    progress.half_installed.get_or_init(|| half_installed_text(env, &state.package));
+                    word
+                })
+            }),
     }
 }
 
 
 fn install_and_check(env: &DeployEnv, target: &DeployTarget, progress: &DeployProgress, previous: Option<String>) -> DeployEnded {
     install(env, target, progress, previous)?;
-    (env.sleep)(Duration::from_secs(u64::from(target.settle_seconds)));
-    (package_state(env, &target.package) == PackageState::Installed(target.version.clone()))
-        .then_some(())
-        .ok_or(WORD_HEALTH_VERSION)?;
-    check_service(env, target).map(|()| WORD_OK)
+    check_health(env, target).map(|()| WORD_OK)
 }
 
 
-/// One `apt-get install` of the exact version: nothing is removed, downgraded or killed at the output cap. The text is read only after a failed exit.
-fn install(env: &DeployEnv, target: &DeployTarget, progress: &DeployProgress, previous: Option<String>) -> Result<(), &'static str> {
+/// The settle wait, then the version and the service; the restarts are counted on both sides of the wait.
+fn check_health(env: &DeployEnv, target: &DeployTarget) -> Result<(), &'static str> {
+    let before = target.service.as_deref().and_then(|service| restarts(env, service));
+    (env.sleep)(Duration::from_secs(u64::from(target.settle_seconds)));
+    let state = package_state(env, &target.package);
+    matches!(state, PackageState::Installed(version) if same_version(env, &version, &target.version))
+        .then_some(())
+        .ok_or(WORD_HEALTH_VERSION)?;
+    target
+        .service
+        .as_deref()
+        .is_none_or(|service| is_active(env, service) && before.is_some() && before == restarts(env, service))
+        .then_some(())
+        .ok_or(WORD_HEALTH_SERVICE)
+}
+
+
+/// Every install: no question, nothing more than what is needed, nothing removed, the configuration files of the machine kept.
+pub const INSTALL_OPTIONS: [&str; 5] = ["-y", "--no-install-recommends", "--no-remove", "-o", "Dpkg::Options::=--force-confold"];
+
+
+/// One `apt-get` that changes packages, never killed at the output cap; `subject` is the package, or the package and its version.
+pub fn run_installer(env: &DeployEnv, action: &str, options: &[&str], subject: &str) -> Result<StepResult, DeployRunError> {
     let lock = format!("DPkg::Lock::Timeout={APT_LOCK_TIMEOUT_SECONDS}");
-    let wanted = format!("{}={}", target.package, target.version);
-    let arguments = [
-        "install",
-        "-y",
-        "--no-install-recommends",
-        "--no-remove",
+    let settings = [
         "-o",
         lock.as_str(),
         "-o",
-        "Dpkg::Options::=--force-confold",
-        "-o",
         "Dpkg::Use-Pty=0",
+        "-o",
+        "APT::Cmd::Pattern-Only=true",
         "--",
-        wanted.as_str(),
+        subject,
     ];
-    let step = spec(env, APT_GET_PATH, &arguments, DEPLOY_INSTALL_SECONDS);
+    let arguments: Vec<&str> = std::iter::once(action).chain(options.iter().copied()).chain(settings).collect();
+    run_changing(env, APT_GET_PATH, &arguments, DEPLOY_INSTALL_SECONDS)
+}
+
+
+/// One run that changes packages: the environment of every deploy child, its own deadline, never killed at the output cap.
+pub fn run_changing(env: &DeployEnv, program: &'static str, arguments: &[&str], seconds: u64) -> Result<StepResult, DeployRunError> {
+    (env.run)(&spec(env, program, arguments, seconds), CaptureMode::Mutating(MUTATING_CAP_BYTES))
+}
+
+
+/// The install of the exact version: nothing is removed nor downgraded. The text is read only after a failed exit.
+fn install(env: &DeployEnv, target: &DeployTarget, progress: &DeployProgress, previous: Option<String>) -> Result<(), &'static str> {
+    let wanted = format!("{}={}", target.package, target.version);
     progress.install_started.store(true, Ordering::SeqCst);
-    match (env.run)(&step, CaptureMode::Mutating(MUTATING_CAP_BYTES)) {
+    match run_installer(env, "install", &INSTALL_OPTIONS, &wanted) {
         Ok(done) if done.exit == 0 => Ok(()),
         Ok(failed) => Err(confirmed_word(env, target, previous, install_fault(&failed, target))),
         Err(error) => {
@@ -367,15 +422,16 @@ fn refusal(text: &str, target: &DeployTarget) -> InstallFault {
 }
 
 
-/// The optional service must be active; its state is read, the unit is never started nor restarted.
-fn check_service(env: &DeployEnv, target: &DeployTarget) -> Result<(), &'static str> {
-    target
-        .service
-        .as_deref()
-        .is_none_or(|service| {
-            probe(env, SYSTEMCTL_PATH, &["is-active", "--", service], PROBE_CAP_BYTES)
-                .is_some_and(|step| step.exit == 0 && step.head.expose_secret() == ACTIVE_TEXT)
-        })
-        .then_some(())
-        .ok_or(WORD_HEALTH_SERVICE)
+/// The service must be active; its state is read, the unit is never started nor restarted.
+fn is_active(env: &DeployEnv, service: &str) -> bool {
+    probe(env, SYSTEMCTL_PATH, &["is-active", "--", service], PROBE_CAP_BYTES)
+        .is_some_and(|step| step.exit == 0 && step.head.expose_secret() == ACTIVE_TEXT)
+}
+
+
+/// What systemd counts of the restarts of a unit, compared and never read: a unit that restarts in a loop is active most of the time.
+fn restarts(env: &DeployEnv, service: &str) -> Option<Vec<u8>> {
+    probe(env, SYSTEMCTL_PATH, &["show", "-p", "NRestarts", "--", service], PROBE_CAP_BYTES)
+        .filter(|step| step.exit == 0)
+        .map(|step| step.head.expose_secret().to_vec())
 }

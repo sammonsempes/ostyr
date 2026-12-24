@@ -11,7 +11,7 @@ use agent_linux::deploy_slot::{
     claim_slot, production_deploy_env, run_deploy_order, settle_deploy, settled_entry, spool_outcome, DeployEnv, DeployOrder, DeployProgress,
     DeploySlot, DeployTarget,
 };
-use agent_linux::deploy_words::{DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_BUSY, WORD_OK};
+use agent_linux::deploy_words::{AUDIT_ONLY_WORDS, DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_BUSY, WORD_OK};
 use agent_linux::model::{OutcomeSink, OutcomeTicket, SourceSettings};
 use agent_linux::types::{DeployEnded, SpoolLock};
 use arc_swap::ArcSwap;
@@ -130,10 +130,29 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
             "dpkg_interrupted",
             "health_version",
             "health_service",
+            "rolled_back",
+            "rollback_failed",
+            "rollback_unavailable",
+            "interrupted",
         ]
     );
     assert!(valid_reason(WORD_OK) && DEPLOY_SUCCESS_WORDS.contains(&WORD_OK));
-    assert!(!DEPLOY_SUCCESS_WORDS.contains(&WORD_ALREADY_INSTALLED) && !DEPLOY_FAILURE_WORDS.contains(&WORD_ALREADY_INSTALLED));
+    let audit_only = [
+        "already_installed",
+        "state_corrupt",
+        "state_mismatch",
+        "policy_unreadable",
+        "unchanged",
+        "needed_by_another",
+        "essential_package",
+        "locked",
+        "marked_for_removal",
+    ];
+    assert_eq!(AUDIT_ONLY_WORDS, audit_only);
+    for word in AUDIT_ONLY_WORDS {
+        assert!(valid_reason(word), "{word}");
+        assert!(!DEPLOY_SUCCESS_WORDS.contains(&word) && !DEPLOY_FAILURE_WORDS.contains(&word), "{word}");
+    }
     for word in DEPLOY_WORDS {
         assert!(valid_reason(word), "{word}");
         assert!(DEPLOY_FAILURE_WORDS.contains(&word), "{word}");
@@ -189,16 +208,16 @@ fn a_refused_order_ends_in_one_record_and_one_line() -> TestResult {
 fn the_settled_record_carries_the_sequence_and_the_word_only() -> TestResult {
     let dir = tempdir()?;
     let env = env(dir.path())?;
-    let done = settled_entry(&env, SEQUENCE, Ok(WORD_OK));
+    let done = settled_entry(&env, SEQUENCE, Ok(WORD_OK), None);
     assert_eq!(done.outcome, Outcome::Success);
     assert_eq!(done.tenant, "t1");
     assert_eq!(done.request_id, "command-deploy_package-41");
     assert_eq!(done.parameters.into_iter().collect::<Vec<_>>(), [("result".to_owned(), "ok".to_owned())]);
-    let present = settled_entry(&env, SEQUENCE, Ok(WORD_ALREADY_INSTALLED));
+    let present = settled_entry(&env, SEQUENCE, Ok(WORD_ALREADY_INSTALLED), None);
     assert_eq!(present.outcome, Outcome::Success);
     assert!(present.parameters.contains_key("reason"));
     assert_eq!(present.parameters.get("result").map(String::as_str), Some("ok"));
-    let refused = settled_entry(&env, SEQUENCE, Err(WORD_BUSY));
+    let refused = settled_entry(&env, SEQUENCE, Err(WORD_BUSY), None);
     assert_eq!(refused.outcome, Outcome::Failure);
     assert_eq!(refused.justification, None);
     let parameters: Vec<_> = refused.parameters.into_iter().collect();

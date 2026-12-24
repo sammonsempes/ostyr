@@ -229,7 +229,7 @@ fn the_totals_add_up_and_a_missing_file_is_logged_once() -> TestResult {
 }
 
 
-fn write_files(dir: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+pub fn write_files(dir: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let agent = dir.join("agent.yaml");
     fs::write(
         &agent,
@@ -585,7 +585,7 @@ const HANG_GUARD_STEPS: u32 = 60_000;
 const STEP: Duration = Duration::from_millis(1);
 
 
-fn probe_until_stopped(
+pub fn probe_until_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
@@ -610,7 +610,7 @@ fn probe_thread_alive() -> bool {
 }
 
 
-fn joining_pause(delay: Duration) -> PauseFuture {
+pub fn joining_pause(delay: Duration) -> PauseFuture {
     if delay == Duration::from_millis(EXEC_PROBE_JOIN_POLL_MILLIS) {
         (0..HANG_GUARD_STEPS)
             .take_while(|_| probe_thread_alive())
@@ -1418,7 +1418,7 @@ const UPDATE_GUARD_SECONDS: u64 = 120;
 const UPDATED_VERSION: &str = "9.9.9";
 
 
-fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
+pub fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
     Box::new(move |env| agent_linux::update_stage::StageEnv {
         keys_path,
         fetch: Box::new(|_runtime, sha256, size, directory| good(sha256, size, directory)),
@@ -1430,7 +1430,7 @@ fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
 }
 
 
-fn update_command(sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
+pub fn update_command(sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
     let order = stage_order(UPDATED_VERSION, STAGE_SEED, sequence)?;
     Ok(AdminOrder {
         kind: AdminKind::Update {
@@ -1540,17 +1540,17 @@ const AGE_WINDOW: u64 = agent_linux::model::HEALTH_DEADLINE_SECONDS + agent_linu
 const ONE_HOUR: u64 = 3_600;
 
 
-const OTHER_VERSION: &str = "99.0.0";
+pub const OTHER_VERSION: &str = "99.0.0";
 
 
-struct PendingRig {
-    dir: tempfile::TempDir,
-    config: PathBuf,
-    root: PathBuf,
+pub struct PendingRig {
+    pub dir: tempfile::TempDir,
+    pub config: PathBuf,
+    pub root: PathBuf,
 }
 
 
-fn marker_now() -> u64 {
+pub fn marker_now() -> u64 {
     MARKER_NOW
 }
 
@@ -1560,7 +1560,7 @@ fn marker_far_later() -> u64 {
 }
 
 
-fn answer_heartbeat() -> agent_linux::types::HealthHookFn {
+pub fn answer_heartbeat() -> agent_linux::types::HealthHookFn {
     Box::new(|executors| executors.healthy.iter().for_each(|healthy| healthy.notify_one()))
 }
 
@@ -1576,7 +1576,7 @@ fn sha_of(bytes: &[u8]) -> String {
 }
 
 
-fn pending_rig(version: &str, starts: u32) -> Result<PendingRig, Box<dyn std::error::Error>> {
+pub fn pending_rig(version: &str, starts: u32) -> Result<PendingRig, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     let root = fake_root(dir.path())?;
@@ -2245,6 +2245,9 @@ async fn the_running_agent_probes_and_lists_the_interfaces_of_the_system_root() 
 }
 
 
+const PRIVATE_STATE_MODE: u32 = 0o600;
+
+
 const DEPLOY_ISSUED_AT: u64 = 5;
 
 
@@ -2264,13 +2267,11 @@ fn deploy_lines(dir: &std::path::Path) -> Vec<String> {
 }
 
 
-#[tokio::test]
-async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles_once() -> TestResult {
-    let _log = scoped_logging();
-    let dir = tempdir()?;
-    let config = write_files(dir.path())?;
-    fs::write(dir.path().join(crate::deploy_machine::NAMES), "tree-puzzle\ntree\n")?;
-    fs::write(dir.path().join(crate::deploy_machine::SERVICE), "active\n")?;
+/// Starts the agent as `main` does in `dir`, hands it one deploy order and returns the outcome lines once there are `count`.
+async fn deploy_through_the_entry(dir: &std::path::Path, count: usize) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let config = write_files(dir)?;
+    fs::write(dir.join(crate::deploy_machine::NAMES), "tree-puzzle\ntree\n")?;
+    fs::write(dir.join(crate::deploy_machine::SERVICE), "active\n")?;
     let answer: agent_linux::types::HealthHookFn = Box::new(|executors| {
         let command = agent_command::model::Command {
             key_id: "k".to_owned(),
@@ -2317,14 +2318,40 @@ async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles
     )
     .await?;
     let written = (0..DEPLOY_LINE_POLLS).any(|_| {
-        let present = !deploy_lines(dir.path()).is_empty();
+        let present = deploy_lines(dir).len() >= count;
         if !present {
             std::thread::sleep(DEPLOY_LINE_POLL);
         }
         present
     });
     assert!(written);
-    let lines = deploy_lines(dir.path());
+    Ok(deploy_lines(dir))
+}
+
+
+#[tokio::test]
+async fn a_deployment_the_last_run_left_is_settled_before_the_first_order_is_taken() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let state = dir.path().join(crate::deploy_machine::STATE);
+    fs::write(&state, "9 sensitive 4 tree 2.0.0-1 1.8.0-1\n")?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(PRIVATE_STATE_MODE))?;
+    let lines = deploy_through_the_entry(dir.path(), crate::support::LEN_TWO).await?;
+    let reasons: Vec<bool> = lines
+        .iter()
+        .map(|line| line.contains("\"reason\":\"interrupted\"") && line.contains("\"sequence\":9"))
+        .collect();
+    assert_eq!(reasons, [true, false]);
+    assert!(lines.iter().skip(1).all(|line| line.contains("\"reason\":\"ok\"")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles_once() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let lines = deploy_through_the_entry(dir.path(), 1).await?;
     assert_eq!(lines.len(), 1);
     assert!(lines
         .iter()
@@ -2333,8 +2360,10 @@ async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles
         crate::deploy_machine::names_call("tree"),
         crate::deploy_machine::record_call("tree"),
         crate::deploy_machine::install_call("tree=2.1.1-2"),
+        crate::deploy_machine::restarts_call("tree.service"),
         crate::deploy_machine::record_call("tree"),
         crate::deploy_machine::service_call("tree.service"),
+        crate::deploy_machine::restarts_call("tree.service"),
     ];
     assert_eq!(crate::deploy_machine::calls(dir.path()), wanted);
     let state = fs::read_to_string(dir.path().join(crate::deploy_machine::SEEN_STATE))?;

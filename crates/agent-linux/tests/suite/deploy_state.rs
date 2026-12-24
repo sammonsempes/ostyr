@@ -2,12 +2,15 @@ use crate::support::{captured_logs_at, scoped_logging};
 use crate::types::TestResult;
 use agent_linux::cursor::open_state_directory;
 use agent_linux::deploy_state::{
-    create_deploy_state, deploy_state_text, forget_deploy_state, not_placed, open_staged, parse_deploy_state, read_deploy_state, DeployState,
+    create_deploy_state, deploy_state_text, forget_deploy_state, not_placed, open_staged, parse_deploy_state, read_state_bytes, DeployState,
     DEPLOY_STAGED_FILE, DEPLOY_STATE_FILE, MAX_DEPLOY_STATE_BYTES,
 };
-use agent_linux::error::SourceError;
+use agent_linux::error::{DeployStateError, OsqueryError};
 use agent_linux::model::StateDir;
+use agent_linux::osquery::no_pause;
+use rustix::fs::renameat;
 use rustix::io::{fcntl_getfd, FdFlags};
+use rustix::process::geteuid;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -31,6 +34,9 @@ const GROUP_READABLE: u32 = 0o640;
 const PRIVATE_MODE: u32 = 0o600;
 
 
+const OWNER_EXECUTABLE: u32 = 0o700;
+
+
 const MODE_BITS: u32 = 0o777;
 
 
@@ -48,6 +54,11 @@ fn state() -> DeployState {
         version: "2.1.1-2".to_owned(),
         previous: Some("1.8.0-1".to_owned()),
     }
+}
+
+
+fn own_uid() -> u32 {
+    geteuid().as_raw()
 }
 
 
@@ -124,7 +135,7 @@ fn the_file_is_private_created_once_and_never_replaced() -> TestResult {
     assert_eq!(fs::read_to_string(&path)?, LINE);
     assert_eq!(fs::symlink_metadata(&path)?.permissions().mode() & MODE_BITS, PRIVATE_MODE);
     assert_eq!(fs::read_to_string(&victim)?, "kept");
-    assert_eq!(read_deploy_state(&directory)?, Some(state()));
+    assert_eq!(read_state_bytes(&directory, own_uid(), no_pause)?.as_deref(), Some(LINE.as_bytes()));
     let later = DeployState {
         sequence: SEQUENCE + 1,
         ..state()
@@ -141,7 +152,7 @@ fn the_file_is_private_created_once_and_never_replaced() -> TestResult {
     forget_deploy_state(&directory);
     assert!(fs::symlink_metadata(&path).is_err());
     assert_eq!(fs::read_to_string(&victim)?, "kept");
-    assert_eq!(read_deploy_state(&directory)?, None);
+    assert_eq!(read_state_bytes(&directory, own_uid(), no_pause)?, None);
     Ok(())
 }
 
@@ -197,31 +208,77 @@ fn a_directory_that_is_gone_is_unwritable_and_nothing_is_claimed() -> TestResult
 }
 
 
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    fs::write(path, text)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_MODE))
+}
+
+
 #[test]
 fn a_file_the_agent_did_not_write_is_never_read_as_a_state() -> TestResult {
     let dir = tempdir()?;
     let directory = open_state_directory(dir.path())?;
     let path = dir.path().join(DEPLOY_STATE_FILE);
-    fs::write(&path, LINE)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(GROUP_READABLE))?;
-    assert!(matches!(read_deploy_state(&directory), Err(SourceError::DeployState(_))));
-    fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_MODE))?;
-    assert_eq!(read_deploy_state(&directory)?, Some(state()));
-    fs::write(&path, "garbage\n")?;
-    let refused = read_deploy_state(&directory).err().ok_or("garbage was read")?;
-    assert!(matches!(refused, SourceError::DeployState(_)));
-    assert!(!refused.to_string().contains("garbage"));
-    fs::write(&path, format!("{LINE}{}", " ".repeat(MAX_DEPLOY_STATE_BYTES)))?;
-    assert!(matches!(read_deploy_state(&directory), Err(SourceError::DeployState(_))));
+    let read = || read_state_bytes(&directory, own_uid(), no_pause);
+    write_private(&path, LINE)?;
+    assert!(matches!(
+        read_state_bytes(&directory, own_uid() + 1, no_pause),
+        Err(DeployStateError::Untrusted)
+    ));
+    for mode in [GROUP_READABLE, OWNER_EXECUTABLE] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        assert!(matches!(read(), Err(DeployStateError::Untrusted)));
+    }
+    let longest = " ".repeat(MAX_DEPLOY_STATE_BYTES);
+    write_private(&path, &longest)?;
+    assert_eq!(read()?.as_deref(), Some(longest.as_bytes()));
+    write_private(&path, &format!("{longest} "))?;
+    assert!(matches!(read(), Err(DeployStateError::TooLarge)));
+    write_private(&path, LINE)?;
+    fs::hard_link(&path, dir.path().join("second-name"))?;
+    assert!(matches!(read(), Err(DeployStateError::Untrusted)));
     fs::remove_file(&path)?;
-    let real = dir.path().join("real");
-    fs::write(&real, LINE)?;
-    fs::set_permissions(&real, fs::Permissions::from_mode(PRIVATE_MODE))?;
-    symlink(&real, &path)?;
-    assert!(matches!(read_deploy_state(&directory), Err(SourceError::Io(_))));
+    symlink(dir.path().join("second-name"), &path)?;
+    assert!(matches!(read(), Err(DeployStateError::Open(OsqueryError::Untrusted(_)))));
     fs::remove_file(&path)?;
-    fs::create_dir(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_MODE))?;
-    assert!(matches!(read_deploy_state(&directory), Err(SourceError::DeployState(_))));
+    crate::deploy_machine::make_fifo(&path)?;
+    assert!(matches!(read(), Err(DeployStateError::Open(OsqueryError::Untrusted(_)))));
+    Ok(())
+}
+
+
+/// Renames another private file over the name, after the anchor was taken.
+fn swap_in(directory: &std::os::fd::OwnedFd, name: &str) {
+    renameat(directory, "planted", directory, name)
+        .inspect_err(|error| tracing::error!(%error, "nothing was swapped in"))
+        .ok();
+}
+
+
+#[test]
+fn a_file_swapped_in_during_the_open_is_refused() -> TestResult {
+    let _logging = scoped_logging();
+    let dir = tempdir()?;
+    let directory = open_state_directory(dir.path())?;
+    write_private(&dir.path().join(DEPLOY_STATE_FILE), LINE)?;
+    write_private(&dir.path().join("planted"), LINE)?;
+    assert!(matches!(
+        read_state_bytes(&directory, own_uid(), swap_in),
+        Err(DeployStateError::Open(OsqueryError::Untrusted(_)))
+    ));
+    assert!(!dir.path().join("planted").exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_directory_that_cannot_be_searched_is_an_error_and_not_an_absent_file() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("file");
+    fs::write(&file, "")?;
+    let directory = StateDir {
+        handle: fs::File::open(&file)?,
+    };
+    assert!(matches!(read_state_bytes(&directory, own_uid(), no_pause), Err(DeployStateError::Io(_))));
     Ok(())
 }

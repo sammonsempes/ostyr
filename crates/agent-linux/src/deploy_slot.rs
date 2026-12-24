@@ -1,11 +1,14 @@
-//! The single deploy slot and the thread that holds it: the admin worker claims, starts and returns.
+//! The one claim of a deployment or an update of the agent, and the deploy thread that holds it: the admin worker claims, starts and returns.
 use crate::deploy::deploy_body;
 use crate::deploy_state::{forget_deploy_state, previous_text, DeployState};
-use crate::deploy_words::{WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_KILLED, WORD_OK};
+use crate::deploy_words::{
+    WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_KILLED, WORD_INTERRUPTED, WORD_OK, WORD_ROLLED_BACK, WORD_STATE_CORRUPT, WORD_UNCHANGED,
+};
 use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
 use crate::model::{OutcomeSink, OutcomeTicket, StateDir};
 use crate::spool::append_within;
 use crate::types::{DeployBodyFn, DeployEnded, DeployRunFn, DeploySleepFn};
+use crate::update_stage::{entry_exists, sub_if_present, PENDING_FILE, UPDATE_DIR};
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::{kind_word, outcome_line};
 use agent_command::model::{KeyClass, PackageManager};
@@ -14,7 +17,7 @@ use core_config::types::SharedAuditFn;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 
 
@@ -24,12 +27,28 @@ pub const DEPLOY_THREAD: &str = "deploy";
 const STARTED_STEP: &str = "deploy.started";
 
 
-/// One deploy at a time: true while a thread holds it.
+const ROLLBACK_STEP: &str = "deploy.rollback";
+
+
+const INTERRUPTED_STEP: &str = "deploy.interrupted";
+
+
+const RESULT_OK: &str = "ok";
+
+
+const RESULT_FAILED: &str = "failed";
+
+
+/// The target of a record about a state file that names no order.
+const STATE_TARGET: &str = "deploy-state";
+
+
+/// One deployment or one update of the agent at a time: true while either holds it.
 #[derive(Clone, Debug, Default)]
 pub struct DeploySlot(pub Arc<AtomicBool>);
 
 
-/// Holds the slot; dropping it, on any end of the thread or a refused start, frees it.
+/// Holds the slot; dropping it, on any end of the thread or a refused start, frees it. Only `keep_until_end` keeps it.
 #[derive(Debug)]
 pub struct DeploySlotGuard(DeploySlot);
 
@@ -41,12 +60,29 @@ impl Drop for DeploySlotGuard {
 }
 
 
-/// The slot, or none while another deploy holds it.
+/// The slot, or none while a deployment or an update holds it.
 pub fn claim_slot(slot: &DeploySlot) -> Option<DeploySlotGuard> {
     slot.0
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
         .then(|| DeploySlotGuard(slot.clone()))
+}
+
+
+/// The slot is never freed again: the binary of the agent was replaced and the process is about to end.
+pub fn keep_until_end(guard: DeploySlotGuard) {
+    std::mem::forget(guard);
+}
+
+
+/// An update waits to be confirmed or rolled back; a state that cannot be read counts as one. Read under the slot, never before it.
+fn update_waits(state: &StateDir) -> bool {
+    sub_if_present(state, UPDATE_DIR)
+        .and_then(|found| found.map_or(Ok(false), |update| entry_exists(&update, PENDING_FILE)))
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "update state unreadable, deploy refused");
+            true
+        })
 }
 
 
@@ -78,6 +114,8 @@ pub struct DeployProgress {
     pub state_created: AtomicBool,
     /// The installer is about to be started or was started: the package state is no longer known.
     pub install_started: AtomicBool,
+    /// After a failure: the other packages of the machine that are half installed.
+    pub half_installed: OnceLock<String>,
 }
 
 
@@ -139,30 +177,81 @@ fn entry(env: &DeployEnv, step: &str, sequence: u64, outcome: Outcome, parameter
 
 /// The intent record, written before the install; the package and the previous version are in the justification, whose text the audit keeps.
 pub fn started_entry(env: &DeployEnv, state: &DeployState) -> NewEntry {
-    let previous = previous_text(state.previous.as_deref());
     NewEntry {
-        justification: Some(format!("package={} previous={previous}", state.package)),
+        justification: Some(package_text(state)),
         ..entry(env, STARTED_STEP, state.sequence, Outcome::Success, &[("version", &state.version)])
     }
 }
 
 
-/// The settled record: the sequence and the fixed word, never a byte of a package manager's output.
-pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded) -> NewEntry {
+fn package_text(state: &DeployState) -> String {
+    format!("package={} previous={}", state.package, previous_text(state.previous.as_deref()))
+}
+
+
+/// The record of a rollback, or of the reason for none; the justification keeps the failure that led to it, and the first install that stayed.
+pub fn rollback_entry(env: &DeployEnv, sequence: u64, note: &str, cause: &str, kept: Option<&str>) -> NewEntry {
+    let stayed = kept.map(|package| format!(" kept={package}")).into_iter().collect::<String>();
+    let (outcome, verdict) = if [WORD_ROLLED_BACK, WORD_UNCHANGED].contains(&note) {
+        (Outcome::Success, RESULT_OK)
+    } else {
+        (Outcome::Failure, RESULT_FAILED)
+    };
+    NewEntry {
+        justification: Some(format!("cause={cause}{stayed}")),
+        ..entry(env, ROLLBACK_STEP, sequence, outcome, &[("result", verdict), ("reason", note)])
+    }
+}
+
+
+/// The record of a run the end of the agent cut: everything the owner needs to look at the package by hand.
+pub fn interrupted_entry(env: &DeployEnv, state: &DeployState) -> NewEntry {
+    let parameters = [
+        ("result", RESULT_FAILED),
+        ("reason", WORD_INTERRUPTED),
+        ("version", state.version.as_str()),
+    ];
+    NewEntry {
+        justification: Some(package_text(state)),
+        ..entry(env, INTERRUPTED_STEP, state.sequence, Outcome::Failure, &parameters)
+    }
+}
+
+
+/// The record of a state file that tells no run, with the sequence when the file still names one.
+pub fn corrupt_entry(env: &DeployEnv, sequence: Option<u64>) -> NewEntry {
+    let parameters = [("result", RESULT_FAILED), ("reason", WORD_STATE_CORRUPT)];
+    let named = |known| entry(env, INTERRUPTED_STEP, known, Outcome::Failure, &parameters);
+    sequence.map_or_else(
+        || NewEntry {
+            target: STATE_TARGET.to_owned(),
+            request_id: format!("command-{STATE_TARGET}"),
+            ..named(0)
+        },
+        named,
+    )
+}
+
+
+/// The settled record: the sequence, the fixed word and the checked names of half installed packages, never another byte of a package manager's output.
+pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded, half_installed: Option<String>) -> NewEntry {
     let (outcome, verdict, word) = match ended {
-        Ok(note) => (Outcome::Success, "ok", Some(note).filter(|text| *text != WORD_OK)),
-        Err(reason) => (Outcome::Failure, "failed", Some(reason)),
+        Ok(note) => (Outcome::Success, RESULT_OK, Some(note).filter(|text| *text != WORD_OK)),
+        Err(reason) => (Outcome::Failure, RESULT_FAILED, Some(reason)),
     };
     let parameters: Vec<(&str, &str)> = std::iter::once(("result", verdict))
         .chain(word.map(|reason| ("reason", reason)))
         .collect();
-    entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
+    NewEntry {
+        justification: half_installed,
+        ..entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
+    }
 }
 
 
-/// Appends the settled record; a failed append is logged and changes nothing else.
-fn audit_settled(env: &DeployEnv, sequence: u64, ended: DeployEnded) {
-    (env.audit)(settled_entry(env, sequence, ended))
+/// Appends a record of what has ended; a failed append is logged and changes nothing else.
+pub fn audit_or_log(env: &DeployEnv, record: NewEntry) {
+    (env.audit)(record)
         .inspect_err(|error| tracing::error!(%error, "deploy audit failed"))
         .ok();
 }
@@ -183,14 +272,19 @@ pub fn spool_outcome(env: &DeployEnv, order: &DeployOrder, result: Result<(), &'
 }
 
 
-/// What the deploy thread runs: the body, the settled record, the outcome line, then the end of the state file this run created.
+/// What the deploy thread runs: the body unless an update waits, the settled record, the outcome line, then the end of the state file this run created.
 pub fn run_deploy_order(env: &DeployEnv, order: &DeployOrder) {
     let progress = DeployProgress::default();
-    if let Some(ended) = caught_body(env, order, &progress) {
+    let settled = if update_waits(&env.state) {
+        Some(Err(WORD_BUSY))
+    } else {
+        caught_body(env, order, &progress)
+    };
+    if let Some(ended) = settled {
         let sequence = order.sequence;
         let word = ended.unwrap_or_else(|reason| reason);
         tracing::info!(sequence, word, "deploy_package settled");
-        audit_settled(env, sequence, ended);
+        audit_or_log(env, settled_entry(env, sequence, ended, progress.half_installed.get().cloned()));
         spool_outcome(env, order, ended.map(|_note| ()));
     }
     if progress.state_created.load(Ordering::SeqCst) {
@@ -218,7 +312,7 @@ pub async fn settle_deploy(env: &Arc<DeployEnv>, order: DeployOrder, ticket: &Ou
     };
     if let Some(word) = refusal {
         tracing::warn!(sequence, word, "deploy_package refused");
-        audit_settled(env, sequence, Err(word));
+        audit_or_log(env, settled_entry(env, sequence, Err(word), None));
         publish_outcome(ticket, Err(word)).await;
     }
 }

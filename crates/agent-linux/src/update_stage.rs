@@ -1,11 +1,12 @@
 //! The `Update` executor: release signature, version order, fetch, second hash, then the install (`update_swap`) and the authorised end.
 
 use crate::cursor::{open_state_file, read_state_text_capped, state_dir_fault};
+use crate::deploy_slot::{claim_slot, keep_until_end, DeploySlot, DeploySlotGuard};
 use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
 use crate::error::SourceError;
 use crate::model::{EndHandles, EndReason, OutcomeSink, OutcomeTicket, StateDir};
 use crate::policy::WORD_STATE_UNREADABLE;
-use crate::policy_change::{SlotGuard, WORD_BUSY};
+use crate::policy_change::WORD_BUSY;
 use crate::spool::append_within;
 use crate::stop::request_end;
 use crate::types::StageFetchFn;
@@ -34,7 +35,6 @@ use std::io::{self, Read};
 use std::os::fd::IntoRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
@@ -111,7 +111,7 @@ pub const WORD_SIZE_MISMATCH: &str = "size_mismatch";
 pub const WORD_DIGEST_MISMATCH: &str = "digest_mismatch";
 
 
-/// What the update thread needs; every handle is shared, so the thread outlives the admin worker's borrow.
+/// What the update thread needs; every handle is shared, so the thread outlives the admin worker's borrow. In production `slot` is the deployments' own.
 pub struct StageEnv {
     pub keys_path: PathBuf,
     pub state_path: PathBuf,
@@ -119,7 +119,7 @@ pub struct StageEnv {
     pub tenant: String,
     pub audit: Arc<SharedAuditFn>,
     pub sink: Arc<OutcomeSink>,
-    pub slot: Arc<AtomicBool>,
+    pub slot: DeploySlot,
     pub fetch: StageFetchFn,
     pub now: fn() -> u64,
     pub version: &'static str,
@@ -172,7 +172,7 @@ pub fn production_stage_env(
         tenant,
         audit,
         sink,
-        slot: Arc::new(AtomicBool::new(false)),
+        slot: DeploySlot::default(),
         fetch: production_fetch(dial),
         now: wall_seconds,
         version: crate::dispatch::AGENT_LINUX_VERSION,
@@ -637,8 +637,8 @@ pub fn spool_result(env: &StageEnv, order: &UpdateOrder, result: &Result<(), &'s
 }
 
 
-/// What the update thread runs: intent audit, stage and install, the settled audit, the spool lines, then (after an install) the authorised end.
-pub fn run_update_order(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) {
+/// What the update thread runs: intent audit, stage and install, the settled audit, the spool lines, then (after an install) the authorised end. True after an install.
+pub fn run_update_order(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> bool {
     audit_logged(env, started_entry(env, order));
     let result = stage_and_install(env, order, runtime);
     let installing = result.is_ok();
@@ -648,34 +648,34 @@ pub fn run_update_order(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) {
     if installing {
         request_end(&env.end.reason, &env.end.requested, EndReason::Update);
     }
+    installing
 }
 
 
-/// The worker's part: claims the single slot and starts the `ostyr-update` thread, then returns at once; a busy slot or a refused thread start is settled here.
+/// The worker's part: claims the slot, starts the `ostyr-update` thread and returns at once; a busy slot or a refused thread start is settled here.
 pub async fn settle_update(env: &Arc<StageEnv>, order: UpdateOrder, ticket: &OutcomeTicket<'_>) {
-    let claimed = env.slot.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-    let refusal = if claimed {
-        let guard = SlotGuard(Arc::clone(&env.slot));
-        let worker = Arc::clone(env);
-        let runtime = Handle::current();
-        let started = order.clone();
-        (env.sink.spawn)(
-            UPDATE_THREAD,
-            Box::new(move || {
-                run_update_order(&worker, &started, &runtime);
-                drop(guard);
-            }),
-        )
-        .err()
-        .map(|error| {
-            tracing::error!(%error, "update thread not started");
-            WORD_FETCH_FAILED
-        })
-    } else {
-        Some(WORD_BUSY)
+    let refusal = match claim_slot(&env.slot) {
+        Some(guard) => start_update(env, order.clone(), guard).err(),
+        None => Some(WORD_BUSY),
     };
     if let Some(word) = refusal {
         audit_logged(env, settled_entry(env, &order, &Err(word)));
         publish_outcome(ticket, Err(word)).await;
     }
+}
+
+
+/// Moves the order and the slot guard into the named thread; the slot is kept after an install and freed by every other end.
+fn start_update(env: &Arc<StageEnv>, order: UpdateOrder, guard: DeploySlotGuard) -> Result<(), &'static str> {
+    let worker = Arc::clone(env);
+    let runtime = Handle::current();
+    let job = Box::new(move || {
+        if run_update_order(&worker, &order, &runtime) {
+            keep_until_end(guard);
+        }
+    });
+    (env.sink.spawn)(UPDATE_THREAD, job).map_err(|error| {
+        tracing::error!(%error, "update thread not started");
+        WORD_FETCH_FAILED
+    })
 }

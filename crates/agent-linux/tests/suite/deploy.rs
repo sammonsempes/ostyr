@@ -1,6 +1,7 @@
 use crate::deploy_machine::{
-    calls, fault_file, install_call, installed, machine_run, names_call, native, record_call, service_call, AUDIT, CALLS, EVENTS, NAMES, PRINTED,
-    RECORD, RECORD_AFTER, REFUSED, SEEN_AUDIT, SEEN_LINE, SEEN_STATE, SERVICE,
+    calls, compare_call, fault_file, install_call, installed, list_call, machine_run, names_call, native, policy_call, policy_text, record_call,
+    restarts_call, service_call, AUDIT, CALLS, EVENTS, NAMES, POLICY, PRINTED, RECORD, RECORD_AFTER, REFUSED, RESTARTS, SEEN_AUDIT, SEEN_LINE,
+    SEEN_STATE, SERVICE,
 };
 use crate::support::{append, captured_logs_at, epoch_now, scoped_logging, slot_freed, LEN_TWO};
 use crate::types::TestResult;
@@ -8,14 +9,13 @@ use agent_channel::app::shared_log_audit;
 use agent_channel::blocking::spawn_named;
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::kind_word;
-use agent_command::deploy::{DEPLOY_MAX_RUN_SECONDS, MAX_SETTLE_SECONDS};
 use agent_command::model::{KeyClass, PackageManager};
 use agent_linux::cursor::open_state_directory;
 use agent_linux::deploy::{
     dpkg_architecture, install_fault, is_protected, lost_install_word, parse_package_state, InstallFault, PackageState, APT_CACHE_PATH, APT_GET_PATH,
-    DPKG_QUERY_PATH, OWN_PACKAGE_PREFIX, PKGNAMES_CAP_BYTES, PROTECTED_PACKAGES,
+    DPKG_PATH, DPKG_QUERY_PATH, OWN_PACKAGE_PREFIX, PKGNAMES_CAP_BYTES, PROTECTED_PACKAGES,
 };
-use agent_linux::deploy_run::{CaptureMode, DeploySpec, StepResult, DEPLOY_INSTALL_SECONDS, DRAIN_GRACE_SECONDS, PROBE_DEADLINE_SECONDS};
+use agent_linux::deploy_run::{CaptureMode, DeploySpec, StepResult, PROBE_DEADLINE_SECONDS};
 use agent_linux::deploy_slot::{production_deploy_env, run_deploy_order, settle_deploy, DeployEnv, DeployOrder, DeployTarget};
 use agent_linux::deploy_state::{DEPLOY_STAGED_FILE, DEPLOY_STATE_FILE};
 use agent_linux::error::{DeployRunError, OsqueryError};
@@ -37,22 +37,25 @@ use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 
 
-const PACKAGE: &str = "tree";
+pub const PACKAGE: &str = "tree";
 
 
-const VERSION: &str = "2.1.1-2";
+pub const VERSION: &str = "2.1.1-2";
 
 
-const OLDER: &str = "1.8.0-1";
+pub const OLDER: &str = "1.8.0-1";
 
 
-const UNIT: &str = "tree.service";
+pub const REPOSITORY: &str = "http://repo.test noble/main amd64 Packages";
 
 
-const SEQUENCE: u64 = 41;
+pub const UNIT: &str = "tree.service";
 
 
-const ISSUED_AT: u64 = 1_800_000_000;
+pub const SEQUENCE: u64 = 41;
+
+
+pub const ISSUED_AT: u64 = 1_800_000_000;
 
 
 const SETTLE: u32 = 7;
@@ -73,22 +76,19 @@ const SIGKILL: i32 = 9;
 const WHOLE_INDEX_BYTES: usize = 2_056_767;
 
 
-const PROBES: u64 = 7;
-
-
 const OLD_STATE: &str = "7 sensitive 1 other 1.0 -\n";
 
 
 const SEEN_BYTES: &str = "DEPLOY-OUTPUT-MARKER";
 
 
-const DPKG_FAILED: &str = "E: Sub-process /usr/bin/dpkg returned an error code (1)\n";
+pub const DPKG_FAILED: &str = "E: Sub-process /usr/bin/dpkg returned an error code (1)\n";
 
 
 const DPKG_ENDED: &str = "E: Sub-process /usr/bin/dpkg exited unexpectedly\n";
 
 
-const LOCK_TEXT: &str = "E: Could not get lock /var/cache/apt/archives/lock. It is held by process 5589 (perl)\n";
+pub const LOCK_TEXT: &str = "E: Could not get lock /var/cache/apt/archives/lock. It is held by process 5589 (perl)\n";
 
 
 /// Every refusal of apt that changes nothing, as measured, with its word.
@@ -116,13 +116,13 @@ const REFUSALS: [(&str, &str); 8] = [
 ];
 
 
-struct Machine {
-    dir: TempDir,
-    env: DeployEnv,
+pub struct Machine {
+    pub dir: TempDir,
+    pub env: DeployEnv,
 }
 
 
-fn machine() -> Result<Machine, Box<dyn Error>> {
+pub fn machine() -> Result<Machine, Box<dyn Error>> {
     let dir = tempdir()?;
     let root = dir.path();
     let log = Arc::new(open_file_log(&root.join(AUDIT))?);
@@ -153,16 +153,20 @@ fn machine() -> Result<Machine, Box<dyn Error>> {
         ..base
     };
     fs::write(root.join(NAMES), "tree-puzzle\ntreeline\ntree\n")?;
+    fs::write(
+        root.join(POLICY),
+        policy_text(PACKAGE, &[(VERSION, &[REPOSITORY]), (OLDER, &[REPOSITORY])]),
+    )?;
     Ok(Machine { dir, env })
 }
 
 
-fn plant(machine: &Machine, name: &str, text: &str) -> std::io::Result<()> {
+pub fn plant(machine: &Machine, name: &str, text: &str) -> std::io::Result<()> {
     fs::write(machine.dir.path().join(name), text)
 }
 
 
-fn order() -> DeployOrder {
+pub fn order() -> DeployOrder {
     DeployOrder {
         sequence: SEQUENCE,
         key_class: KeyClass::Sensitive,
@@ -178,7 +182,7 @@ fn order() -> DeployOrder {
 }
 
 
-fn served() -> DeployOrder {
+pub fn served() -> DeployOrder {
     DeployOrder {
         target: DeployTarget {
             service: Some(UNIT.to_owned()),
@@ -189,7 +193,7 @@ fn served() -> DeployOrder {
 }
 
 
-fn json_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
+pub fn json_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
     match fs::read_to_string(path) {
         Ok(text) => text.lines().map(|line| Ok(serde_json::from_str(line)?)).collect(),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
@@ -198,13 +202,13 @@ fn json_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
 }
 
 
-fn text_at(value: &Value, pointer: &str) -> String {
+pub fn text_at(value: &Value, pointer: &str) -> String {
     value.pointer(pointer).and_then(Value::as_str).unwrap_or("-").to_owned()
 }
 
 
 /// Each audit record as `<action> <result> <reason>`.
-fn records(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
+pub fn records(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(json_lines(&machine.dir.path().join(AUDIT))?
         .iter()
         .map(|row| {
@@ -220,7 +224,7 @@ fn records(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
 
 
 /// Each outcome line as `<outcome> <reason>`.
-fn outcomes(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
+pub fn outcomes(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(json_lines(&machine.dir.path().join(EVENTS))?
         .iter()
         .map(|line| [text_at(line, "/event/outcome"), text_at(line, "/agent/command/reason")].join(" "))
@@ -228,18 +232,18 @@ fn outcomes(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 
-fn state_text(machine: &Machine) -> Option<String> {
+pub fn state_text(machine: &Machine) -> Option<String> {
     fs::read_to_string(machine.dir.path().join(DEPLOY_STATE_FILE)).ok()
 }
 
 
-fn installs(machine: &Machine) -> usize {
+pub fn installs(machine: &Machine) -> usize {
     calls(machine.dir.path()).iter().filter(|call| call.starts_with(APT_GET_PATH)).count()
 }
 
 
 /// Runs the order and checks what every settled run leaves: one record of the word, one line, no state file of its own.
-fn ends_with(machine: &Machine, order: &DeployOrder, word: &str) -> TestResult {
+pub fn ends_with(machine: &Machine, order: &DeployOrder, word: &str) -> TestResult {
     run_deploy_order(&machine.env, order);
     let settled = records(machine)?;
     let finals: Vec<_> = settled.iter().filter(|row| row.starts_with("command.deploy_package ")).collect();
@@ -261,10 +265,14 @@ fn a_deploy_checks_the_name_and_the_previous_version_installs_waits_and_checks_t
     let wanted = [
         names_call(PACKAGE),
         record_call(PACKAGE),
+        compare_call(OLDER, VERSION),
+        policy_call(PACKAGE),
         install_call("tree=2.1.1-2"),
+        restarts_call(UNIT),
         "sleep 7s".to_owned(),
         record_call(PACKAGE),
         service_call(UNIT),
+        restarts_call(UNIT),
     ];
     assert_eq!(calls(root), wanted);
     assert_eq!(
@@ -391,6 +399,7 @@ fn the_records_of_dpkg_are_read_for_this_architecture_only() -> TestResult {
     let version = |text: &str| PackageState::Installed(text.to_owned());
     assert_eq!(read(0, "ii |1:2.0-1|amd64\n"), version("1:2.0-1"));
     assert_eq!(read(0, "ii |1.0|all\n"), version("1.0"));
+    assert_eq!(read(0, "ri |1:2.0-1|amd64\n"), version("1:2.0-1"));
     for absent in ["rc |1.0|amd64\n", "rc |1.0|all\n", "un ||\n"] {
         assert_eq!(read(0, absent), PackageState::Absent, "{absent}");
     }
@@ -405,7 +414,12 @@ fn the_records_of_dpkg_are_read_for_this_architecture_only() -> TestResult {
         "ii |1.0\n",
         "ii |1.0|amd64|\n",
         "hi |1.0|amd64\n",
-        "ri |1.0|amd64\n",
+        "hi |1.0|all\n",
+        "ri |1.0|i386\n",
+        "ri |1.0+|amd64\n",
+        "rF |1.0|amd64\n",
+        "rU |1.0|amd64\n",
+        "rHR|1.0|amd64\n",
         "iU |1.0|amd64\n",
         "iF |1.0|amd64\n",
         "iHR|1.0|amd64\n",
@@ -467,13 +481,21 @@ fn a_previous_state_that_cannot_be_returned_to_stops_the_run_before_anything_is_
 
 
 #[test]
-fn the_commanded_version_already_there_is_checked_at_once_and_never_installed() -> TestResult {
+fn the_commanded_version_already_there_is_watched_over_the_wait_and_never_installed() -> TestResult {
     let _logging = scoped_logging();
     let healthy = machine()?;
     plant(&healthy, RECORD, &installed(VERSION))?;
     plant(&healthy, SERVICE, "active\n")?;
     run_deploy_order(&healthy.env, &served());
-    let wanted = [names_call(PACKAGE), record_call(PACKAGE), service_call(UNIT)];
+    let wanted = [
+        names_call(PACKAGE),
+        record_call(PACKAGE),
+        restarts_call(UNIT),
+        "sleep 7s".to_owned(),
+        record_call(PACKAGE),
+        service_call(UNIT),
+        restarts_call(UNIT),
+    ];
     assert_eq!(calls(healthy.dir.path()), wanted);
     assert_eq!(records(&healthy)?, ["command.deploy_package ok already_installed"]);
     assert_eq!(outcomes(&healthy)?, ["success ok"]);
@@ -482,7 +504,13 @@ fn the_commanded_version_already_there_is_checked_at_once_and_never_installed() 
     plant(&stopped, RECORD, &installed(VERSION))?;
     plant(&stopped, SERVICE, "inactive\n")?;
     ends_with(&stopped, &served(), "health_service")?;
-    assert_eq!(calls(stopped.dir.path()), wanted);
+    assert_eq!(calls(stopped.dir.path()).last(), Some(&service_call(UNIT)));
+    assert_eq!(records(&stopped)?.len(), 1);
+    let bare = machine()?;
+    plant(&bare, RECORD, &installed(VERSION))?;
+    run_deploy_order(&bare.env, &order());
+    assert_eq!(calls(bare.dir.path()), [names_call(PACKAGE), record_call(PACKAGE)]);
+    assert_eq!(records(&bare)?, ["command.deploy_package ok already_installed"]);
     Ok(())
 }
 
@@ -498,13 +526,15 @@ fn a_refusal_of_apt_keeps_its_word_while_dpkg_still_records_the_previous_state()
             }
             plant(&machine, REFUSED, &format!("Reading package lists...\n{text}"))?;
             ends_with(&machine, &order(), word)?;
-            let wanted = [
-                names_call(PACKAGE),
-                record_call(PACKAGE),
-                install_call("tree=2.1.1-2"),
-                record_call(PACKAGE),
-            ];
+            let read_before = previous.map_or_else(Vec::new, |version| vec![compare_call(version, VERSION), policy_call(PACKAGE)]);
+            let wanted: Vec<_> = [names_call(PACKAGE), record_call(PACKAGE)]
+                .into_iter()
+                .chain(read_before)
+                .chain([install_call("tree=2.1.1-2"), record_call(PACKAGE), list_call()])
+                .collect();
             assert_eq!(calls(machine.dir.path()), wanted, "{word}");
+            let noted = records(&machine)?.contains(&"command.deploy.rollback ok unchanged".to_owned());
+            assert_eq!(noted, ["would_downgrade", "held_package"].contains(&word), "{word}");
         }
     }
     Ok(())
@@ -520,9 +550,20 @@ fn a_refusal_is_not_believed_once_the_package_has_changed_or_cannot_be_read() ->
         plant(&machine, RECORD, &installed(OLDER))?;
         plant(&machine, REFUSED, &hook_failed)?;
         plant(&machine, RECORD_AFTER, &after)?;
-        ends_with(&machine, &order(), "install_unrecognised")?;
+        ends_with(&machine, &order(), "rolled_back")?;
+        assert_eq!(rollback_causes(&machine)?, ["cause=install_unrecognised"]);
     }
     Ok(())
+}
+
+
+/// What each rollback record says led to it.
+pub fn rollback_causes(machine: &Machine) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(json_lines(&machine.dir.path().join(AUDIT))?
+        .iter()
+        .filter(|row| text_at(row, "/action") == "command.deploy.rollback")
+        .map(|row| text_at(row, "/justification"))
+        .collect())
 }
 
 
@@ -616,7 +657,7 @@ fn a_failed_dpkg_and_a_cut_output_end_with_their_word_through_the_run() -> TestR
             plant(&machine, &fault_file(APT_GET_PATH), name)?;
         }
         ends_with(&machine, &order(), word)?;
-        assert_eq!(calls(machine.dir.path()).last(), Some(&install_call("tree=2.1.1-2")));
+        assert_eq!(installs(&machine), 1);
     }
     Ok(())
 }
@@ -645,7 +686,8 @@ fn an_install_without_an_exit_code_has_its_own_word() -> TestResult {
         let machine = machine()?;
         plant(&machine, &fault_file(APT_GET_PATH), fault)?;
         ends_with(&machine, &order(), word)?;
-        assert_eq!(calls(machine.dir.path()).last(), Some(&install_call("tree=2.1.1-2")), "{fault}");
+        let made = calls(machine.dir.path());
+        assert!(made.ends_with(&[install_call("tree=2.1.1-2"), list_call()]), "{fault}");
     }
     for (error, word) in [
         (DeployRunError::Program(OsqueryError::Untrusted("why")), "apply_failed"),
@@ -669,8 +711,9 @@ fn an_install_that_leaves_another_version_or_a_stopped_service_is_not_healthy() 
         let machine = machine()?;
         plant(&machine, RECORD_AFTER, &after)?;
         plant(&machine, SERVICE, "active\n")?;
-        ends_with(&machine, &served(), "health_version")?;
-        assert_eq!(calls(machine.dir.path()).last(), Some(&record_call(PACKAGE)), "{after}");
+        ends_with(&machine, &served(), "rolled_back")?;
+        assert_eq!(rollback_causes(&machine)?, ["cause=health_version"], "{after}");
+        assert!(!calls(machine.dir.path()).contains(&service_call(UNIT)), "{after}");
     }
     for (state, fault) in [
         (Some("inactive\n"), None),
@@ -687,8 +730,8 @@ fn an_install_that_leaves_another_version_or_a_stopped_service_is_not_healthy() 
         if let Some(name) = fault {
             plant(&machine, &fault_file(SYSTEMCTL_PATH), name)?;
         }
-        ends_with(&machine, &served(), "health_service")?;
-        assert_eq!(calls(machine.dir.path()).last(), Some(&service_call(UNIT)));
+        ends_with(&machine, &served(), "rolled_back")?;
+        assert_eq!(rollback_causes(&machine)?, ["cause=health_service"]);
     }
     Ok(())
 }
@@ -716,7 +759,66 @@ fn a_service_is_healthy_on_the_exact_word_only() -> TestResult {
         dir,
         env: DeployEnv { run: reloading_run, ..env },
     };
-    ends_with(&machine, &served(), "health_service")
+    ends_with(&machine, &served(), "rolled_back")?;
+    assert_eq!(rollback_causes(&machine)?, ["cause=health_service"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_that_restarts_during_the_wait_is_not_healthy() -> TestResult {
+    let _logging = scoped_logging();
+    for (counts, fault) in [
+        ("NRestarts=4\nNRestarts=5\n", None),
+        ("NRestarts=4\n", Some("exit")),
+        ("NRestarts=4\n", Some("held")),
+    ] {
+        let machine = machine()?;
+        plant(&machine, RECORD, &installed(VERSION))?;
+        plant(&machine, SERVICE, "active\n")?;
+        plant(&machine, RESTARTS, counts)?;
+        if let Some(name) = fault {
+            plant(&machine, &fault_file("show"), name)?;
+        }
+        ends_with(&machine, &served(), "health_service")?;
+        assert_eq!(installs(&machine), 0);
+    }
+    let steady = machine()?;
+    plant(&steady, SERVICE, "active\n")?;
+    plant(&steady, RESTARTS, "NRestarts=4\n")?;
+    run_deploy_order(&steady.env, &served());
+    assert_eq!(outcomes(&steady)?, ["success ok"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_version_written_with_an_epoch_of_zero_is_the_one_dpkg_records_without_it() -> TestResult {
+    let _logging = scoped_logging();
+    let written = DeployOrder {
+        target: DeployTarget {
+            version: "0:2.1.1-2".to_owned(),
+            ..order().target
+        },
+        ..order()
+    };
+    let first = machine()?;
+    plant(&first, RECORD_AFTER, &installed(VERSION))?;
+    run_deploy_order(&first.env, &written);
+    assert_eq!(outcomes(&first)?, ["success ok"]);
+    assert_eq!(calls(first.dir.path()).last(), Some(&compare_call(VERSION, "0:2.1.1-2")));
+    let again = machine()?;
+    plant(&again, RECORD, &installed(VERSION))?;
+    run_deploy_order(&again.env, &written);
+    assert_eq!(records(&again)?, ["command.deploy_package ok already_installed"]);
+    assert_eq!(installs(&again), 0);
+    let unsure = machine()?;
+    plant(&unsure, RECORD, &installed(VERSION))?;
+    plant(&unsure, RECORD_AFTER, &installed(VERSION))?;
+    plant(&unsure, &fault_file(DPKG_PATH), "deadline")?;
+    ends_with(&unsure, &written, "health_version")?;
+    assert_eq!(installs(&unsure), 1);
+    Ok(())
 }
 
 
@@ -1013,15 +1115,6 @@ fn no_byte_a_program_prints_reaches_a_record_a_line_or_a_log() -> TestResult {
         ];
         assert!(everything.iter().all(|text| !text.contains(SEEN_BYTES)));
     }
-    Ok(())
-}
-
-
-#[test]
-fn the_longest_run_without_a_rollback_fits_in_the_bound_the_platform_waits_for() -> TestResult {
-    let probes = PROBES * (PROBE_DEADLINE_SECONDS + DRAIN_GRACE_SECONDS);
-    let longest = probes + DEPLOY_INSTALL_SECONDS + DRAIN_GRACE_SECONDS + u64::from(MAX_SETTLE_SECONDS);
-    assert!(longest <= DEPLOY_MAX_RUN_SECONDS);
     Ok(())
 }
 
