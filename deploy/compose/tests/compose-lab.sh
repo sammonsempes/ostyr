@@ -2,7 +2,7 @@
 # Usage: deploy/compose/tests/compose-lab.sh <task-id>
 # Build the agent first: cargo build --release --target x86_64-unknown-linux-musl -p agent-channel --example channel_agent
 # Live proof inside a booted ubuntu-docker lab (LAB_PROFILE=ubuntu-docker lab/up.sh <task-id>), never on the host: the image holds Docker, the compose
-# plugin and openssl (the daemon is restarted to read the proxy drop-in cloud-init writes after it started); on another profile they are installed from the Ubuntu archive through the lab proxy. Needs target/deploy-compose/image from deploy/compose/build.sh.
+# plugin and openssl (the daemon is restarted to read the proxy drop-in cloud-init writes after it started); on another profile they are installed from the Ubuntu archive through the lab proxy. Needs target/deploy-compose/image and target/deploy-compose/host from deploy/compose/build.sh.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +10,7 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$COMPOSE_DIR")")"
 readonly TESTS_DIR COMPOSE_DIR REPO_DIR
 readonly IMAGE_DIR="$REPO_DIR/target/deploy-compose/image"
+readonly HOST_BIN_DIR="$REPO_DIR/target/deploy-compose/host"
 readonly READY_ATTEMPTS=90
 readonly API_PORT=8443
 readonly BREAK_GLASS_API_PORT=18443
@@ -23,6 +24,7 @@ readonly LOG_ATTEMPTS=30
 PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.yaml")"
 readonly PG_IMAGE
 readonly VM_WORK_DIR=/srv/ostyr-lab
+readonly VM_HOST_BIN_DIR=/srv/target/deploy-compose/host
 readonly LOCK_PROOF_WAIT_SECONDS=3
 readonly LAB_USER_COUNT=7
 readonly LAB_ENROLLED_COUNT=6
@@ -166,12 +168,17 @@ expect "init.sh accepts the file it rendered" remote "cd plant && sudo ./init.sh
 expect "the installed certificates verify against the CA" remote "cd compose && sudo openssl verify -CAfile secrets/ca.crt secrets/pg_server.crt secrets/api_tls.crt"
 remote "cd compose && sudo find secrets -exec stat -c '%a %u %n' {} +"
 
+remote "sudo install -d -m 0755 /srv/target /srv/target/deploy-compose $VM_HOST_BIN_DIR"
+copy_into_vm "$HOST_BIN_DIR" "$VM_HOST_BIN_DIR"
+remote "sudo chown -R root:root /srv/target && sudo chmod -R go-w /srv/target"
 remote "cd compose && sudo cp build.sh /tmp/build.sh.keep && printf '#!/bin/sh\nexit 0\n' | sudo tee build.sh >/dev/null"
 install_output="$(remote "cd compose && sudo ./install.sh $PUBLIC_HOST" 2>&1 || true)"
 remote "cd compose && sudo cp /tmp/build.sh.keep build.sh"
 printf '%s\n' "$install_output" | sed 's|^admin_enrolment_link: .*|admin_enrolment_link: <not shown>|'
 expect "install.sh brought the stack up, created the administrator and printed one enrolment link on 9445 (the image build step was a stub: the lab built the images)" \
     test "$(grep -c -x -e 'install: done' <<<"$install_output")/$(grep -c -E "^admin_enrolment_link: https://$PUBLIC_HOST:9445/enrol#default\.[A-Za-z0-9_-]{43}\$" <<<"$install_output")" = "1/1"
+expect "install.sh left the stack watch enabled, active and running the installed command, and said that no webhook is set" \
+    test "$(remote "systemctl is-enabled ostyr-stack-watch.timer; systemctl is-active ostyr-stack-watch.timer; sudo grep -c '^ExecStart=/usr/local/bin/ostyr-stack-watch $VM_WORK_DIR/compose/' /etc/systemd/system/ostyr-stack-watch.service" | tr '\n' ' ')$(grep -c -x -F 'stack-watch: running, but no webhook is set: nobody is told (see README, Discord alerts)' <<<"$install_output")" = "enabled active 1 1"
 expect "the API answers /health over TLS on the loopback break-glass port" wait_ready
 expect "the API answers /health over TLS through the WAF under the public name" wait_ready_through_waf
 compose "ps"

@@ -636,6 +636,23 @@ fn a_failure_after_a_sent_recovery_is_told_once() -> TestResult {
 
 
 #[test]
+fn a_send_about_another_service_keeps_the_new_failure_due() -> TestResult {
+    let (mut records, _, now) = healed()?;
+    let line = || container(1, "running unhealthy", 0, "web");
+    assert!(is_quiet(&tick(&mut records, line(), now + TICK)));
+    let other = Judged {
+        records: records.clone(),
+        problems: vec![problem("sla", Cause::NotSteady, NOT_SERVING_AFTER, 0)],
+        recovered: Vec::new(),
+    };
+    records = mark_sent(&records, &other, now + TICK);
+    let judged = tick(&mut records, line(), now + TICK + UNHEALTHY_AFTER);
+    assert_eq!(judged.problems, vec![problem("web", Cause::Unhealthy, UNHEALTHY_AFTER, 0)]);
+    Ok(())
+}
+
+
+#[test]
 fn a_container_made_after_a_refused_recovery_is_told_when_it_fails() -> TestResult {
     let (mut records, _, now) = healed()?;
     let line = || container(EVEN, "running starting", 0, "web");

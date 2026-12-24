@@ -1,0 +1,9 @@
+[Unit]
+Description=Ostyr watch of the platform services, every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

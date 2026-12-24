@@ -1833,12 +1833,82 @@ readonly HEARTBEAT_AGE_CEILING=86400
 readonly DEFAULT_CONNECT_SECONDS=5
 readonly DEFAULT_STATEMENT_SECONDS=30
 readonly MIGRATING_START_SECONDS=1800
+readonly FAILED_CHECKS_SECONDS=90
+readonly WATCH_TICK_SECONDS=60
+readonly WATCH_FILE="$CONFIG_DIR/stack-watch.yaml"
+readonly WATCH_SCRIPT="${STATIC_TEST_WATCH_SCRIPT:-$COMPOSE_DIR/stack-watch.sh}"
+readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
+readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
+readonly ONE_SHOT_SERVICES="chschema crowdsecinit natsinit zitadeladmin zitadelinit zitadelschema zitadelsetup"
 readonly PLAYBOOKS_STATEMENTS_PER_ROUND=8
 readonly CERTS_PROBE_STATEMENTS=1
 readonly ONCALL_PURGE_STATEMENTS=6
 readonly ONCALL_STATEMENTS_PER_SEND=2
 readonly METRICALERTS_SLACK_STATEMENTS=2
 readonly HEARTBEAT_HEALTHCHECK_TAIL=$'      interval: 30s\n      timeout: 5s\n      retries: 3'
+
+services_with_policy() {
+    awk -v wanted="$1" '
+        function flush() { if (name != "" && (policy == "unless-stopped") == wanted) print name }
+        /^services:$/ {inside = 1; next}
+        /^[^ ]/ {inside = 0}
+        inside && /^  [^ ].*:$/ {flush(); name = $1; sub(/:$/, "", name); policy = ""}
+        inside && /^    restart: / {policy = $2}
+        END {flush()}' "$COMPOSE_FILE" | LC_ALL=C sort
+}
+
+watch_expects_every_service() {
+    local expected
+    expected="$(awk '/^expected:$/ {inside = 1; next} /^[^ ]/ {inside = 0} inside && /^  - [a-z]+$/ {print $2}' "$WATCH_FILE")"
+    [[ "$(grep -c '^expected:' "$WATCH_FILE")" -eq 1 && "$(grep -c '^ignored:' "$WATCH_FILE")" -eq 1 && -n "$expected" && "$(LC_ALL=C sort <<<"$expected")" == "$(services_with_policy 1)" ]]
+}
+
+long_running_services_restart() {
+    [[ "$(services_with_policy 0 | tr '\n' ' ')" == "$ONE_SHOT_SERVICES " ]]
+}
+
+watch_number() {
+    [[ "$(grep -c "^$1:" "$WATCH_FILE")" -eq 1 ]] && sed -n "s/^$1: \([0-9]*\)\$/\1/p" "$WATCH_FILE"
+}
+
+watch_times_are_pinned() {
+    local slow
+    slow="$(watch_number not_serving_after_seconds)"
+    [[ "$(watch_number unhealthy_after_seconds)" == 600 && "$slow" == 2100 && "$(watch_number settled_after_seconds)" == 1800 && "$(watch_number repeat_after_seconds)" == 86400 ]] \
+        && [[ "$slow" -ge $((MIGRATING_START_SECONDS + FAILED_CHECKS_SECONDS + WATCH_TICK_SECONDS)) ]]
+}
+
+watch_file_holds_nothing_else() {
+    grep -qxF 'ignored: []' "$WATCH_FILE" && ! grep -vE '^(expected:|  - [a-z]+|ignored: \[\]|(unhealthy_after|not_serving_after|settled_after|repeat_after)_seconds: [0-9]+)$' "$WATCH_FILE" | grep -q .
+}
+
+watch_units_wait_for_nothing() {
+    [[ -f "$WATCH_SERVICE_FILE" && -f "$WATCH_TIMER_FILE" ]] \
+        && ! grep -niE 'docker|^(After|Before|Wants|Requires|Requisite|BindsTo|PartOf|Upholds|Conflicts|Standard[A-Za-z]*|Environment[A-Za-z]*)=' "$WATCH_SERVICE_FILE" "$WATCH_TIMER_FILE"
+}
+
+watch_runs_every_minute_and_keeps_its_state() {
+    grep -qx 'OnCalendar=minutely' "$WATCH_TIMER_FILE" && grep -qx 'RuntimeDirectoryPreserve=yes' "$WATCH_SERVICE_FILE" \
+        && grep -qx 'TimeoutStartSec=90' "$WATCH_SERVICE_FILE"
+}
+
+shared_function() {
+    sed -n "/^$2() {\$/,/^}\$/p" "$1" | sed "s/echo \"$3: /echo \"/"
+}
+
+watch_judges_files_like_the_installer() {
+    local name text
+    for name in refuse_unsafe_directory refuse_unsafe_destination; do
+        text="$(shared_function "$INSTALL_FILE" "$name" install)"
+        [[ -n "$text" && "$text" == "$(shared_function "$WATCH_SCRIPT" "$name" stack-watch)" ]] || return 1
+    done
+    [[ "$(grep -c '^readonly GROUP_OTHER_WRITE=\$((8#022))$' "$WATCH_SCRIPT")" -eq 1 ]]
+}
+
+build_makes_the_watch() {
+    grep -qF -- ' -p oncall --bin ostyr-oncall --bin ostyr-stack-watch ' "$BUILD_FILE" && grep -qxF 'HOST_DIR="$REPO_DIR/target/deploy-compose/host"' "$BUILD_FILE" \
+        && grep -qxF 'install -m 0755 target/release/ostyr-stack-watch "$HOST_DIR/ostyr-stack-watch"' "$BUILD_FILE" && ! grep -q 'OUT_DIR.*stack-watch' "$BUILD_FILE" && ! grep -q 'stack-watch' "$DOCKERFILE"
+}
 
 crate_number() {
     local value
@@ -4053,6 +4123,17 @@ expect "the vuln files hold no byte outside printable ASCII, no comment and no Y
 expect "init.sh hands the vuln secrets to 61178, mode 0400, and makes the feeds directory root 0755 and refuses a symlink there" init_makes_the_vuln_secrets_and_feeds_directory
 expect "build.sh, the Dockerfile and .dockerignore ship the vuln binary and its private state directory" build_makes_the_vuln_state_private
 
+expect "the stack watch expects exactly the services of compose.yaml that restart unless stopped" watch_expects_every_service
+expect "every service of compose.yaml restarts unless stopped, but for the seven one-shots" long_running_services_restart
+expect "the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks" watch_times_are_pinned
+expect "the stack watch settings ignore nothing and name no CA file and no other key" watch_file_holds_nothing_else
+expect "the stack watch units order themselves after nothing and never name Docker" watch_units_wait_for_nothing
+expect "the stack watch runs every minute for at most 90 seconds and keeps its state between two runs" watch_runs_every_minute_and_keeps_its_state
+expect "stack-watch.sh judges directories and files with the same text as install.sh" watch_judges_files_like_the_installer
+expect "build.sh builds the stack watch for the host and never into an image" build_makes_the_watch
+expect "the compose project is named ostyr, the name the stack watch asks Docker for" test "$(grep -n '^name:' "$COMPOSE_FILE")" = "1:name: ostyr"
+expect "no service gets the Docker socket" absent grep -niE 'docker\.sock|/run/docker|/var/run' "$COMPOSE_FILE"
+
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
     mkdir -p "$COMPOSE_DIR/../../target"
     expect "docker compose config accepts compose.yaml" compose_config_accepts
@@ -4061,7 +4142,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4226,9 +4307,10 @@ expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_lea
 expect "compose.yaml never names the agent CA key" absent grep -F 'agent_ca.key' "$COMPOSE_FILE"
 expect "init.sh keeps the agent CA key in the TLS set, root 0600, with pathlen 0 on the CA" grep -qF 'stage_file agent_ca.key 0600 root:root' "$CH_INIT_FILE"
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
-    printf 'skipped issue-agent.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
+    printf 'skipped issue-agent.sh, stack-watch.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
+    expect "stack-watch.sh passes its behaviour checks (units, refusals, results, rerun)" "$TESTS_DIR/stack-watch-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back

@@ -50,6 +50,9 @@ const GOOD_SECRET: &str = "123456789012345678/AbC-_9";
 const MARKER: &str = "TOKENMARKERzz9876";
 
 
+const ESCAPE: char = '\u{1b}';
+
+
 const COMPLETE: u8 = 0;
 
 
@@ -1117,6 +1120,7 @@ fn the_binary_refuses_wrong_arguments_before_it_reads_anything() -> TestResult {
         assert!(output.stdout.is_empty());
         let told = String::from_utf8(output.stderr)?;
         assert!(told.contains("ERROR") && told.contains("usage: ostyr-stack-watch <settings.yaml> <state.json> <webhook-dir>"));
+        assert!(!told.contains(ESCAPE), "a colour code would reach the journal");
         assert_eq!(told.lines().count(), 1);
         Ok(())
     })

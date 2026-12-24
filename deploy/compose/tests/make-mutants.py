@@ -873,6 +873,10 @@ MUTANTS.update(
         "own_key_volume_dropped": lambda text: replace_in_whole_service(
             text, "\n  crowdsecinit:\n", "      - crowdsecownkey:/var/lib/ostyr-crowdsec-state/bouncer-own\n", ""
         ),
+        "service_never_restarted": lambda text: replace_in_whole_service(text, "\n  oncall:\n", "    restart: unless-stopped\n", ""),
+        "service_restarted_on_failure": lambda text: replace_in_whole_service(text, "\n  oncall:\n", "    restart: unless-stopped\n", "    restart: on-failure:5\n"),
+        "docker_socket_mounted": lambda text: replace_once(text, SYNTH_VOLUME, SYNTH_VOLUME + "      - /var/run/docker.sock:/var/run/docker.sock\n"),
+        "project_renamed": lambda text: replace_once(text, "name: ostyr\n", "name: other\n"),
         "vuln_command_other_settings": lambda text: replace_once(text, '"/etc/ostyr/vuln.yaml"]', '"/etc/ostyr/sla.yaml"]'),
     }
 )

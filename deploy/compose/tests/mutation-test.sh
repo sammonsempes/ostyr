@@ -15,6 +15,16 @@ TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 readonly TESTS_DIR COMPOSE_DIR
 readonly GRAMMAR="compose.yaml uses only the allowed YAML shapes"
+readonly WATCH_LIST="the stack watch expects exactly the services of compose.yaml that restart unless stopped"
+readonly WATCH_POLICY="every service of compose.yaml restarts unless stopped, but for the seven one-shots"
+readonly WATCH_TIMES="the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks"
+readonly WATCH_KEYS="the stack watch settings ignore nothing and name no CA file and no other key"
+readonly WATCH_ORDER="the stack watch units order themselves after nothing and never name Docker"
+readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
+readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
+readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
+readonly WATCH_PROJECT="the compose project is named ostyr, the name the stack watch asks Docker for"
+readonly WATCH_SOCKET="no service gets the Docker socket"
 readonly PORTS="only the WAF entry ports, the relay and passkey enrolment ports are published on every interface, the platform and web on 127.0.0.1 only"
 readonly VOLUMES="the web service mounts exactly its settings directory and its state volume"
 readonly SECRETS="the web service is hardened, publishes 127.0.0.1:19443 only and holds three secrets"
@@ -269,6 +279,8 @@ job_ids=()
 job_names=()
 
 declare -A STATIC_REFUSAL=(
+    [service_never_restarted]="$WATCH_POLICY" [service_restarted_on_failure]="$WATCH_POLICY" [docker_socket_mounted]="$WATCH_SOCKET"
+    [project_renamed]="$WATCH_PROJECT"
     [dash_newline]="$GRAMMAR" [ports_space]="$GRAMMAR" [ports_dquote]="$GRAMMAR" [ports_squote]="$GRAMMAR" [ports_explicit]="$GRAMMAR"
     [ports_flow]="$GRAMMAR" [port_unquoted]="$PORTS" [port_long]="$GRAMMAR" [pg_port]="no PostgreSQL port is published"
     [network_mode_host]="$CROWDSECINIT_HARD" [web_mount_dot]="$VOLUMES" [web_mount_dotdot]="$VOLUMES" [web_mount_parent]="$VOLUMES"
@@ -636,7 +648,38 @@ webhook_in_config_run() {
     report "static $name" "$output" "$expected"
 }
 
+stack_watch_runs() {
+    local service="$TESTS_DIR/expected/ostyr-stack-watch.service" timer="$TESTS_DIR/expected/ostyr-stack-watch.timer" line name
+    launch config_static_run watch_service_dropped stack-watch.yaml '/^  - oncall$/d' "$WATCH_LIST"
+    launch file_static_run service_added_unwatched STATIC_TEST_COMPOSE_FILE "$COMPOSE_DIR/compose.yaml" 's|^  sla:$|  another:\n    image: ostyr-platform:local\n    restart: unless-stopped\n&|' "$WATCH_LIST" another
+    launch config_static_run watch_stranger_added stack-watch.yaml 's/^  - oncall$/&\n  - chschema/' "$WATCH_LIST"
+    launch config_static_run watch_expected_twice stack-watch.yaml 's/^  - nats$/expected:\n&/' "$WATCH_LIST"
+    launch config_static_run watch_ignored_twice stack-watch.yaml 's/^ignored: .*/&\n&/' "$WATCH_LIST"
+    launch config_static_run watch_unhealthy_long stack-watch.yaml 's/^unhealthy_after_seconds: 600$/&000/' "$WATCH_TIMES"
+    launch config_static_run watch_not_serving_short stack-watch.yaml 's/^not_serving_after_seconds: 2100$/not_serving_after_seconds: 1949/' "$WATCH_TIMES"
+    launch config_static_run watch_not_serving_long stack-watch.yaml 's/^not_serving_after_seconds: 2100$/&000/' "$WATCH_TIMES"
+    launch config_static_run watch_settled_short stack-watch.yaml 's/^settled_after_seconds: 1800$/settled_after_seconds: 1799/' "$WATCH_TIMES"
+    launch config_static_run watch_settled_long stack-watch.yaml 's/^settled_after_seconds: 1800$/&000/' "$WATCH_TIMES"
+    launch config_static_run watch_repeat_long stack-watch.yaml 's/^repeat_after_seconds: 86400$/&000/' "$WATCH_TIMES"
+    launch config_static_run watch_ca_file stack-watch.yaml '$a ca_file: /srv/stub/ca.crt' "$WATCH_KEYS"
+    launch config_static_run watch_ignores_oncall stack-watch.yaml 's/^ignored: .*/ignored: [oncall]/' "$WATCH_KEYS"
+    for line in After=docker.service After=network-online.target Wants=network-online.target Requires=docker.service StandardError=file:/var/log/x; do
+        name="${line//[^A-Za-z]/_}"
+        launch file_static_run "watch_unit_$name" STATIC_TEST_WATCH_SERVICE_FILE "$service" "s|^Type=oneshot\$|$line\\n&|" "$WATCH_ORDER"
+    done
+    launch file_static_run watch_timer_after STATIC_TEST_WATCH_TIMER_FILE "$timer" 's|^AccuracySec=.*|&\nAfter=docker.service|' "$WATCH_ORDER"
+    launch file_static_run watch_timer_hourly STATIC_TEST_WATCH_TIMER_FILE "$timer" 's|minutely|hourly|' "$WATCH_RUNS"
+    launch file_static_run watch_state_lost STATIC_TEST_WATCH_SERVICE_FILE "$service" '/^RuntimeDirectoryPreserve=/d' "$WATCH_RUNS"
+    launch file_static_run watch_timeout_long STATIC_TEST_WATCH_SERVICE_FILE "$service" 's|^TimeoutStartSec=90$|&000|' "$WATCH_RUNS"
+    launch file_static_run watch_directory_check_drifted STATIC_TEST_WATCH_SCRIPT "$COMPOSE_DIR/stack-watch.sh" '/^refuse_unsafe_directory() {$/,/^}$/s/!= 0 \] ||/!= 0 ] \&\&/' "$WATCH_COPIES"
+    launch file_static_run watch_destination_check_drifted STATIC_TEST_WATCH_SCRIPT "$COMPOSE_DIR/stack-watch.sh" 's/ || \[ "$file_links" != 1 \]//' "$WATCH_COPIES"
+    launch file_static_run watch_mode_mask_narrowed STATIC_TEST_WATCH_SCRIPT "$COMPOSE_DIR/stack-watch.sh" 's/8#022/8#002/' "$WATCH_COPIES"
+    launch file_static_run watch_not_built STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's/ --bin ostyr-stack-watch / /' "$WATCH_BUILT"
+    launch file_static_run watch_built_into_the_image STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's|^HOST_DIR=.*|HOST_DIR="$OUT_DIR"|' "$WATCH_BUILT"
+}
+
 file_static_runs() {
+    stack_watch_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
     launch file_static_run events_filter_removed STATIC_TEST_INIT_FILE "$init" '/<filter>tenant = /d' "$CH_USERS"
