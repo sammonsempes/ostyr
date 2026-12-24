@@ -297,7 +297,7 @@ pub struct Flattening {
 }
 
 
-/// How many payload keys a render dropped: claims on the three authoritative columns, and ASCII-case variants of any other schema column.
+/// How many payload keys a render dropped (claims on the authoritative columns, ASCII-case variants of any other column), and what it repaired.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimCounts {
     pub tenant: usize,
@@ -305,6 +305,16 @@ pub struct ClaimCounts {
     pub tenant_tier: usize,
     pub agent_id: usize,
     pub case_variants: usize,
+    pub repaired: RepairCounts,
+}
+
+
+/// What a render changed so that a row fits the table: lone values made lists, rows whose lists were filled, unreadable times removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepairCounts {
+    pub listed: usize,
+    pub padded: usize,
+    pub times_removed: usize,
 }
 
 
