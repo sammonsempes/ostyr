@@ -210,6 +210,7 @@ fn list_gives_one_exact_row_an_absence_or_nothing_readable() -> TestResult {
         "GitHub CLI GitHub.cli latest\r\n",
         "GitHub CLI GitHub.cli .2.108\r\n",
         "GitHub CLI GitHub.cli 2.108.0\r\nGitHub CLI GitHub.cl2 2.108.0\r\n",
+        "GitHub CLI GitHub.cli 2.108.0\r\nGitHub CLI GitHub.zzz 2.108.0\r\n",
         "GitHub CLI GitHub.cli 2.108.0\r\nGitHub CLI GitHub.cli 2.107.0\r\n",
         "GitHub CLI GitHub.cli 2.108.0\r\nx\r\n",
         "GitHub\u{1b}CLI GitHub.cli 2.108.0\r\n",

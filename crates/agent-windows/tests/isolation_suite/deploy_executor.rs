@@ -89,6 +89,9 @@ const DIGEST_CHARS: usize = 64;
 const SIGNATURE_BYTES: usize = 64;
 
 
+const UNKNOWN_STATE: u32 = 8;
+
+
 fn result(exit: u32, output: &[u8]) -> StepResult {
     StepResult {
         exit,
@@ -127,6 +130,12 @@ fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadE
     let state = match name {
         "running" => Ok(ServiceState::Running),
         "stopped" => Ok(ServiceState::Stopped),
+        "start_pending" => Ok(ServiceState::StartPending),
+        "stop_pending" => Ok(ServiceState::StopPending),
+        "continue_pending" => Ok(ServiceState::ContinuePending),
+        "pause_pending" => Ok(ServiceState::PausePending),
+        "paused" => Ok(ServiceState::Paused),
+        "other" => Ok(ServiceState::Other(UNKNOWN_STATE)),
         _ => Err(SysmonReadError::WorkerFailed),
     }?;
     (wait == Duration::from_secs(READ_SECONDS))
@@ -316,6 +325,27 @@ fn a_version_already_there_is_ok_at_once_and_never_installed() -> TestResult {
     assert_eq!((sick.as_str(), ran.as_str()), ("health_service", "show list"));
     assert!(noted.ends_with("already_installed"));
     Ok(())
+}
+
+
+#[test]
+fn a_service_in_any_state_but_running_is_not_healthy() -> TestResult {
+    [
+        "stopped",
+        "start_pending",
+        "stop_pending",
+        "continue_pending",
+        "pause_pending",
+        "paused",
+        "other",
+    ]
+    .iter()
+    .try_for_each(|state| -> TestResult {
+        let replies = vec![says(0, SHOW_WIX), says(0, LIST_WANTED)];
+        let (reason, _notes, ran) = settled(replies, &deploy_of(WANTED, Some(state)))?;
+        assert_eq!((reason.as_str(), ran.as_str()), ("health_service", "show list"), "{state}");
+        Ok(())
+    })
 }
 
 
