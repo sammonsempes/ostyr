@@ -896,6 +896,33 @@ expect "mutant: LimitNOFILE=infinity is caught" unit_limit_mutant_is_caught infi
 expect "mutant: a second LimitNOFILE line is caught" unit_limit_mutant_is_caught twice '/^LimitNOFILE=/p'
 expect "mutant: LimitNOFILE added to the remote desktop unit is caught" unit_limit_mutant_is_caught rd-unit '/^PrivateTmp=yes$/i LimitNOFILE=8192'
 
+readonly NEW_KILL_OPTION='--kill-who[m]'
+
+kill_option_is_the_old_one() {
+    local found status=0
+    found="$(grep -rIlE --exclude='*.md' -- "$NEW_KILL_OPTION" "$1")" || status=$?
+    [ "$status" -eq 1 ] && [ -z "$found" ] && absent "$NEW_KILL_OPTION" "$1/agent-linux/README.md"
+}
+
+kill_option_mutant_is_caught() {
+    local name="$1" file="$2" copy
+    copy="$HARNESS/kill-option-$name"
+    mkdir -p "$copy/agent-linux/tests/fixtures" "$copy/site"
+    cp "$FILE_INSTALL" "$AGENT_DIR/README.md" "$copy/agent-linux/"
+    cp "$REPO_DIR/deploy/site/install.sh" "$copy/site/"
+    cp "$TESTS_DIR/fixtures/systemctl-verbs-255.txt" "$copy/agent-linux/tests/fixtures/"
+    kill_option_is_the_old_one "$copy" || return 1
+    printf 'systemctl kill --kill-who%s=main --signal=SIGTERM x.service\n' m >>"$copy/$file"
+    ! kill_option_is_the_old_one "$copy"
+}
+
+expect "no script under deploy/ and no command of the README uses the kill option that systemd 239 and 249 refuse" kill_option_is_the_old_one "$REPO_DIR/deploy"
+expect "a deploy directory that cannot be read fails the kill option check" negate kill_option_is_the_old_one "$HARNESS/no-such-directory"
+expect "mutant: the refused kill option in install.sh is caught" kill_option_mutant_is_caught agent agent-linux/install.sh
+expect "mutant: the refused kill option in another script is caught" kill_option_mutant_is_caught site site/install.sh
+expect "mutant: the refused kill option in the recorded answers is caught" kill_option_mutant_is_caught fixture agent-linux/tests/fixtures/systemctl-verbs-255.txt
+expect "mutant: the refused kill option in the README is caught" kill_option_mutant_is_caught readme agent-linux/README.md
+
 if [ "${1:-}" = "--built" ]; then
     stage="${2:?usage: static-test.sh --built <stage dir>}"
     expect "stage binary is 0755" test "$(stat -c %a "$stage/usr/local/bin/ostyr-agent-linux")" = 755

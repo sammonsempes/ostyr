@@ -675,7 +675,7 @@ readonly FAST_INSTALL="$HARNESS/install-without-sleep.sh"
 readonly SHORT_TIMEOUT="$HARNESS/timeout-of-one-second.sh"
 readonly SECOND_STAGE="$HARNESS/stage-second"
 readonly NOT_STARTED="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
-readonly STUB_KILL_LINE='kill --kill-whom=main --signal=SIGTERM ostyr-agent-linux.service'
+readonly STUB_KILL_LINE='kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service'
 
 write_stub() {
     mkdir -p "$ROOT/usr/bin" "$ROOT/proc/222"
@@ -2621,6 +2621,7 @@ run_mutants() {
     mutant_is_caught stop_always_told "$never" 's/^STOPPED_HERE=0$/STOPPED_HERE=1/'
     mutant_is_caught start_repeated 'start: a failing systemctl start is named' 's/^    "\$SYSTEMCTL" start "\$UNIT_NAME" \|\| fail/    repeat_until_accepted systemctl_once start "$UNIT_NAME" || fail/'
     mutant_is_caught stop_repeated 'RefuseManualStop no and a failing stop is fatal' 's/^            "\$SYSTEMCTL" stop "\$UNIT_NAME" \|\| fail/            repeat_until_accepted systemctl_once stop "$UNIT_NAME" || fail/'
+    mutant_is_caught kill_option_of_252 'RefuseManualStop yes with the flag: kill the main process, wait, running again' 's/^(    "\$SYSTEMCTL" kill --kill-who)=/\1m=/'
     mutant_is_caught kill_repeated 'the flag when systemctl kill fails is fatal' 's/^    "\$SYSTEMCTL" kill (.*) \|\| fail/    repeat_until_accepted systemctl_once kill \1 || fail/'
     mutant_is_caught no_stable_wait 'restart: a pid and NRestarts that change at every reading fail' 's/ && wait_until_stable && agent_is_replaced/ \&\& agent_is_replaced/'
     mutant_is_caught last_check_dropped 'restart: a process that dies after the stable reading fails' 's/ && wait_until_stable && agent_is_replaced [^;]*;/ \&\& wait_until_stable;/'

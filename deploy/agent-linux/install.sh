@@ -877,7 +877,7 @@ restart_running_agent() {
     old_pid="$(unit_property MainPID)" || fail "MainPID of $UNIT_NAME unknown"
     old_restarts="$(unit_property NRestarts)" || fail "NRestarts of $UNIT_NAME unknown"
     [[ $old_pid =~ ^[1-9][0-9]*$ ]] && [[ $old_restarts =~ ^[0-9]+$ ]] || fail "MainPID or NRestarts of $UNIT_NAME unknown"
-    "$SYSTEMCTL" kill --kill-whom=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
+    "$SYSTEMCTL" kill --kill-who=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
     while [ "$replaced" -eq 0 ] && [ "$attempt" -lt "$RESTART_WAIT_ATTEMPTS" ]; do
         sleep "$RESTART_POLL_SECONDS"
         attempt=$((attempt + 1))
