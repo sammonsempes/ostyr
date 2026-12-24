@@ -1,7 +1,10 @@
-use crate::claim_wire::{drop_connections, inject, inject_burst, inject_raw, lock, mute_connections, refuse_connections, start_wire, Server, Wire};
+use crate::claim_wire::{
+    drop_connections, inject, inject_burst, inject_raw, lock, mute_connections, refuse_connections, start_wire, Server, Wire, RECEIPT,
+};
 use crate::commands::Site;
 use crate::shell_open::{point_nats_at, production_path_of, shell_site, ANSWERED_PROBE_MS, SILENT_PROBE_MS};
-use crate::types::{ClosedRows, RowTries, TestError, TestResult};
+use crate::terminal_register::{held, register_opened_at, sql_store, Reads, ROW_TEXTS};
+use crate::types::{ClosedRows, RowTries, SqlSeen, TestError, TestResult};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open, open_channel, seal, Channel, Message, Outgoing, Role};
 use agent_command::types::FillFn;
@@ -19,7 +22,7 @@ use platform::terminal_bridge::{
 };
 use platform::terminal_caps::{
     join, live_count, new_table, reserve, session_sides, start_recording, AgentSide, CapLimits, CapRefusal, CapTable, Joined, LiveKey, QueuedItem,
-    SessionTerms, STATE_CLOSING, STATE_JOINED, STATE_RECORDED,
+    Reservation, SessionTerms, STATE_CLOSING, STATE_JOINED, STATE_RECORDED,
 };
 use platform::terminal_wire::ClientItem;
 use remote_shell::claim_model::SecretStore;
@@ -53,6 +56,9 @@ const AGENT: &str = "agent1";
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
 
 
+const OTHER_SESSION: &str = "fedcba9876543210fedcba9876543210";
+
+
 const START: u64 = 1_000;
 
 
@@ -77,6 +83,10 @@ const FLOOD_TICKS: usize = 200;
 
 /// A wall clock no monotonic time since a start could reach.
 const FIXED_WALL: u64 = 4_000_000_000;
+
+
+/// How far a wall clock steps in these tests: more than any wait they make.
+const CLOCK_STEP: u64 = 120;
 
 
 const PRODUCTION_SUBSCRIPTION: usize = 512;
@@ -116,6 +126,13 @@ const BURST: usize = 600;
 
 
 const MARKER_SUBJECT: &str = "marker";
+
+
+const ARRIVED_SUBJECT: &str = "arrived";
+
+
+/// What a session nobody reads holds once it heard one agent tick: the attach and the tick.
+const ATTACH_AND_TICK: usize = 2;
 
 
 const AN_HOUR: Duration = Duration::from_secs(3_600);
@@ -233,12 +250,17 @@ struct Rig {
 }
 
 
-fn identity() -> Identity {
+fn identity_of(session: &str) -> Identity {
     Identity {
         tenant: TENANT.to_owned(),
         agent: AGENT.to_owned(),
-        session_id: SESSION.to_owned(),
+        session_id: session.to_owned(),
     }
+}
+
+
+fn identity() -> Identity {
+    identity_of(SESSION)
 }
 
 
@@ -290,31 +312,51 @@ async fn new_rig() -> Result<Rig, TestError> {
 
 
 async fn ends_of(rig: &Rig, rows: usize, max_steps: u64) -> Result<SessionEnds, TestError> {
+    ends_on(rig, SESSION, rows, max_steps, reserved_side(rig, SESSION)?).await
+}
+
+
+async fn ends_named(rig: &Rig, session: &str) -> Result<SessionEnds, TestError> {
+    ends_on(rig, session, 1, MAX_SESSION_STEPS, reserved_side(rig, session)?).await
+}
+
+
+fn reserved_side(rig: &Rig, session: &str) -> Result<(AgentSide, Arc<Reservation>), TestError> {
     let (agent, client) = session_sides();
+    let key = LiveKey {
+        tenant: TENANT.to_owned(),
+        subject: "alice".to_owned(),
+        session: session.to_owned(),
+    };
+    let terms = SessionTerms {
+        max_seconds: u64::from(MAX_SECONDS),
+        clock: Arc::new(|| START),
+    };
+    Ok((agent, reserve(&rig.table, key, terms, client)?))
+}
+
+
+async fn ends_on(
+    rig: &Rig,
+    session: &str,
+    rows: usize,
+    max_steps: u64,
+    (agent, reservation): (AgentSide, Arc<Reservation>),
+) -> Result<SessionEnds, TestError> {
     let AgentSide {
         items,
         input,
         agent_end,
         client_end,
     } = agent;
-    let key = LiveKey {
-        tenant: TENANT.to_owned(),
-        subject: "alice".to_owned(),
-        session: SESSION.to_owned(),
-    };
-    let terms = SessionTerms {
-        max_seconds: u64::from(MAX_SECONDS),
-        clock: Arc::new(|| START),
-    };
-    let reservation = reserve(&rig.table, key, terms, client)?;
-    let subscription = rig.client.subscribe(out_subject()).await?;
-    let subject = out_subject();
+    let subject = subject_of(SUBJECT_OUT, &identity_of(session));
+    let subscription = rig.client.subscribe(subject.clone()).await?;
     until(&rig.server, |wire| wire.subscriptions.iter().any(|held| held.pattern == subject)).await?;
     let ticking = Arc::clone(&rig.clock);
     Ok(SessionEnds {
         wiring: Wiring {
             client: rig.client.clone(),
-            identity: identity(),
+            identity: identity_of(session),
             secrets: Arc::clone(&rig.secrets),
             clock: Arc::new(move || ticking.load(Ordering::SeqCst)),
             items,
@@ -331,7 +373,7 @@ async fn ends_of(rig: &Rig, rows: usize, max_steps: u64) -> Result<SessionEnds, 
         agent_end,
         client_end,
         row: RowWatch {
-            session: SESSION.to_owned(),
+            session: session.to_owned(),
             state: Arc::clone(&reservation.state),
             owed: Arc::new(AtomicBool::new(true)),
         },
@@ -379,6 +421,23 @@ async fn wait_published(rig: &Rig, count: usize) -> TestResult {
         wire.published.iter().filter(|(seen, _body)| *seen == subject).count() >= count
     })
     .await
+}
+
+
+/// One agent tick written after the receipts of `sent` messages: the bridge reads its one subscription in order, so whoever hears the tick knows they were read.
+async fn tick_after_receipts(server: &Server, agent: &mut Channel, sent: usize) -> TestResult {
+    until(server, |wire| wire.receipted.len() >= sent).await?;
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Tick)?);
+    inject(server, &out_subject(), None, &message)?;
+    Ok(())
+}
+
+
+/// `tick_after_receipts` for a session nobody reads: returns once the tick waits behind the attach.
+async fn receipts_read(rig: &Rig, agent: &mut Channel, queue: &Sender<QueuedItem>, sent: usize) -> TestResult {
+    tick_after_receipts(&rig.server, agent, sent).await?;
+    reached(|| waiting_items(queue) == ATTACH_AND_TICK).await
 }
 
 
@@ -441,10 +500,16 @@ async fn an_attach_with_no_secret_ends_secret_expired() -> TestResult {
 #[tokio::test]
 async fn a_closed_stream_ends_claim_failed_and_a_row_already_closed_is_only_logged() -> TestResult {
     let rig = new_rig().await?;
-    let mut ends = ends_of(&rig, 0, MAX_SESSION_STEPS).await?;
+    let (_guard, buffer) = crate::commands_site::capture();
+    let mut ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let register = register_opened_at(i64::try_from(START)?);
+    held(&register).closed = Some((i64::try_from(START)?, "user_close".to_owned()));
+    ends.wiring.store = sql_store(&register);
     ends.subscription.unsubscribe().await?;
     assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ClaimFailed);
-    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    assert_eq!(held(&register).asked, ["close", "read"]);
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("already_closed") && !log.contains("terminal_row_left_open"));
     Ok(())
 }
 
@@ -492,8 +557,12 @@ async fn a_live_bridge_with_no_browser_ticks_delivers_agent_data_and_never_close
     assert!(matches!(attached.item, AgentItem::Attached));
     let queued = timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
+    tick_after_receipts(&rig.server, &mut agent, 1).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
+    tick_after_receipts(&rig.server, &mut agent, SECOND).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock
         .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
     assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
@@ -507,7 +576,9 @@ async fn an_unjoined_live_bridge_is_abandoned_once_and_closes_its_row() -> TestR
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
     let state = Arc::clone(&ends.wiring.state);
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
+    receipts_read(&rig, &mut agent_channel()?, &queue, 1).await?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert_eq!(state.load(Ordering::SeqCst), STATE_CLOSING);
@@ -528,10 +599,12 @@ async fn an_unjoined_live_bridge_is_abandoned_once_and_closes_its_row() -> TestR
 async fn an_unjoined_live_bridge_whose_agent_ends_in_time_is_recorded_abandoned() -> TestResult {
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
+    let mut agent = agent_channel()?;
+    receipts_read(&rig, &mut agent, &queue, 1).await?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
-    let mut agent = agent_channel()?;
     let mut message = vec![1];
     message.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
     inject(&rig.server, &out_subject(), None, &message)?;
@@ -546,12 +619,19 @@ async fn a_recorded_browser_is_never_abandoned() -> TestResult {
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
     let state = Arc::clone(&ends.wiring.state);
-    let joined = join(&rig.table, TENANT, SESSION)?;
+    let mut joined = join(&rig.table, TENANT, SESSION)?;
     assert!(start_recording(&joined.state));
     let handle = live(&rig, ends).await?;
+    let mut agent = agent_channel()?;
+    tick_after_receipts(&rig.server, &mut agent, 1).await?;
+    for _attached_then_tick in 0..SECOND {
+        timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
+    }
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert_eq!(state.load(Ordering::SeqCst), STATE_RECORDED);
+    tick_after_receipts(&rig.server, &mut agent, SECOND).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock
         .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
     assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
@@ -660,11 +740,23 @@ async fn the_row_close_names_each_refusal() -> TestResult {
         row_close(&store, &bad_tenant, CloseReason::Abandoned, START).await,
         Err(BridgeError::Scope(_))
     ));
-    let none = store_of(&rig.closed_rows, 0);
-    assert!(matches!(
-        row_close(&none, &identity(), CloseReason::Abandoned, START).await,
-        Err(BridgeError::Row(_))
-    ));
+    let register = register_opened_at(i64::try_from(START)?);
+    let rows = sql_store(&register);
+    let before = row_close(&rows, &identity(), CloseReason::Abandoned, START - 1).await;
+    assert!(matches!(before, Err(BridgeError::Row(StoreError::CloseBeforeOpen { .. }))));
+    let neighbour = Identity {
+        tenant: "other".to_owned(),
+        ..identity()
+    };
+    let foreign = row_close(&rows, &neighbour, CloseReason::Abandoned, START).await;
+    assert!(matches!(&foreign, Err(BridgeError::Row(StoreError::Unknown { .. }))));
+    let told = format!("{foreign:?}");
+    assert!(ROW_TEXTS.iter().all(|text| !told.contains(text)) && !told.contains(TENANT), "{told}");
+    assert_eq!(held(&register).closed, None);
+    row_close(&rows, &identity(), CloseReason::Abandoned, START).await?;
+    let again = row_close(&rows, &identity(), CloseReason::UserClose, START + 1).await;
+    assert!(matches!(again, Err(BridgeError::Row(StoreError::AlreadyClosed { .. }))));
+    assert_eq!(held(&register).closed, Some((i64::try_from(START)?, "abandoned".to_owned())));
     let refusing: SharedStore = Arc::new(|_scope, _statement| -> StoreFuture { Box::pin(async { Err(StoreError::Invalid { field: "x" }) }) });
     assert!(matches!(
         row_close(&refusing, &identity(), CloseReason::Abandoned, START).await,
@@ -712,6 +804,7 @@ fn only_an_open_shell_order_has_a_bridge_and_its_ids_come_from_the_order() -> Te
             session: SESSION.to_owned(),
             requester: "alice".to_owned(),
             max_seconds: MAX_SECONDS,
+            issued_at: START,
         })
     );
     assert!(bridge_request_of(&order, &IssueAction::Ping).is_none());
@@ -839,6 +932,7 @@ fn session_request() -> BridgeRequest {
         session: SESSION.to_owned(),
         requester: "alice".to_owned(),
         max_seconds: MAX_SECONDS,
+        issued_at: START,
     }
 }
 
@@ -1468,12 +1562,162 @@ async fn a_row_close_waits_for_a_busy_pool() -> TestResult {
 async fn a_row_already_closed_is_never_tried_again() -> TestResult {
     let (_guard, buffer) = crate::commands_site::capture();
     let (_server, _path, mut ends) = ready_ends().await?;
-    let tries = RowTries::default();
-    ends.wiring.store = counting_store(&tries, |_before| Ok(Vec::new()));
+    let register = register_opened_at(i64::try_from(START)?);
+    let first_close = Some((i64::try_from(START)?, "user_close".to_owned()));
+    held(&register).closed.clone_from(&first_close);
+    ends.wiring.store = sql_store(&register);
     assert!(took(only_the_row_close(ends).await?, Duration::ZERO));
-    assert_eq!(tries_of(&tries).len(), 1);
+    assert_eq!(held(&register).asked, ["close", "read"]);
+    assert_eq!(held(&register).closed, first_close);
     let log = crate::commands_site::logged(&buffer);
     assert!(log.contains("already_closed") && !log.contains("terminal_row_left_open"));
+    Ok(())
+}
+
+
+/// Zero rows and the row still open, or no row at all: one close, one read, and one error with the session.
+#[tokio::test]
+async fn a_close_that_matched_nothing_is_named_unless_the_row_is_closed() -> TestResult {
+    for known in [true, false] {
+        let (_guard, buffer) = crate::commands_site::capture();
+        let (_server, _path, mut ends) = ready_ends().await?;
+        let register = register_opened_at(i64::try_from(FIXED_WALL + 1)?);
+        held(&register).known = known;
+        ends.wiring.store = sql_store(&register);
+        assert!(took(only_the_row_close(ends).await?, Duration::ZERO));
+        assert_eq!(held(&register).asked, ["close", "read"]);
+        assert_eq!(held(&register).closed, None);
+        let log = crate::commands_site::logged(&buffer);
+        let lines: Vec<&str> = log.lines().filter(|line| line.contains("terminal_row")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("ERROR") && line.contains("terminal_row_left_open") && line.contains(SESSION)),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+
+/// The first close went through and its answer was lost: the second try reads the row closed, and nothing is an error.
+#[tokio::test]
+async fn a_close_whose_answer_was_lost_is_no_failure() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let register = register_opened_at(i64::try_from(FIXED_WALL)?);
+    held(&register).lost_answers = 1;
+    ends.wiring.store = sql_store(&register);
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE));
+    assert_eq!(held(&register).asked, ["close", "close", "read"]);
+    assert_eq!(held(&register).closed, Some((i64::try_from(FIXED_WALL)?, "channel_dead".to_owned())));
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("already_closed") && !log.contains("ERROR"), "{log}");
+    Ok(())
+}
+
+
+/// A row that cannot be read back is never taken for closed: a refused read is tried again, a silent one is cut at the one limit of the close.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_back_is_left_open_by_name() -> TestResult {
+    for (reads, spent, asked) in [
+        (Reads::Refused, ROW_PAUSE * (ROW_TRIES - 1), usize::try_from(ROW_TRIES)?),
+        (Reads::Silent, ROW_LIMIT, 1),
+    ] {
+        let (_guard, buffer) = crate::commands_site::capture();
+        let (_server, _path, mut ends) = ready_ends().await?;
+        let register = register_opened_at(i64::try_from(FIXED_WALL + 1)?);
+        held(&register).reads = reads;
+        ends.wiring.store = sql_store(&register);
+        assert!(took(only_the_row_close(ends).await?, spent), "{reads:?}");
+        assert_eq!(held(&register).asked, ["close", "read"].repeat(asked), "{reads:?}");
+        let log = crate::commands_site::logged(&buffer);
+        assert_eq!(log.matches("terminal_row_left_open").count(), 1, "{log}");
+        assert!(!log.contains("already_closed"), "{log}");
+    }
+    Ok(())
+}
+
+
+fn wall_behind() -> u64 {
+    FIXED_WALL - CLOCK_STEP
+}
+
+
+fn wall_ahead() -> u64 {
+    FIXED_WALL + CLOCK_STEP
+}
+
+
+/// The production ends of an order signed at `FIXED_WALL` whose bridge then reads `wall`, over a register whose row opened with the order.
+pub struct SteppedBridge {
+    pub server: Server,
+    pub site: Site,
+    pub path: Arc<ShellPath>,
+    pub ends: SessionEnds,
+    pub register: SqlSeen,
+}
+
+
+async fn bridge_under(wall: fn() -> u64) -> Result<SteppedBridge, TestError> {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (site, mut path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    Arc::make_mut(&mut path).runtime.commands.clock = wall;
+    let request = BridgeRequest {
+        issued_at: FIXED_WALL,
+        ..session_request()
+    };
+    let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &request)).await??;
+    let register = register_opened_at(i64::try_from(FIXED_WALL)?);
+    ends.wiring.store = sql_store(&register);
+    Ok(SteppedBridge {
+        server,
+        site,
+        path,
+        ends,
+        register,
+    })
+}
+
+
+/// The wall clock went back between the open and the bridge.
+pub async fn bridge_after_a_step_back() -> Result<SteppedBridge, TestError> {
+    bridge_under(wall_behind).await
+}
+
+
+#[tokio::test]
+async fn the_session_clock_never_starts_before_the_order() -> TestResult {
+    for (wall, from) in [(wall_behind as fn() -> u64, FIXED_WALL), (wall_ahead, FIXED_WALL + CLOCK_STEP)] {
+        let bridge = bridge_under(wall).await?;
+        assert!(lock(&bridge.server.hub).subscriptions.iter().any(|seen| seen.pattern == out_subject()));
+        let joined = join(&bridge.path.runtime.terminal, TENANT, SESSION)?;
+        for read in [(bridge.ends.wiring.clock)(), (joined.clock)()] {
+            assert!(read >= from && read < from + HANG_GUARD.as_secs(), "{read} from {from}");
+        }
+    }
+    Ok(())
+}
+
+
+/// Nobody claims nor joins: the attach deadline ends the session, and its row closes at or after its open, at the first try.
+#[tokio::test]
+async fn a_session_never_joined_after_a_step_back_closes_its_row() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let mut bridge = bridge_after_a_step_back().await?;
+    let (calls, started) = (AtomicU64::new(0), Arc::clone(&bridge.ends.wiring.clock));
+    bridge.ends.wiring.clock = Arc::new(move || {
+        let waited = calls.fetch_add(1, Ordering::SeqCst).min(1) * remote_shell::frames_model::ATTACH_DEADLINE_SECONDS;
+        started() + waited
+    });
+    assert_eq!(finished(tokio::spawn(run_session(bridge.ends))).await?, CloseReason::ClaimFailed);
+    let register = held(&bridge.register);
+    assert_eq!(register.asked, ["close"]);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "claim_failed" && at >= register.opened_at, "{word} at {at}");
+    assert!(!crate::commands_site::logged(&buffer).contains("terminal_row"));
     Ok(())
 }
 
@@ -1526,6 +1770,8 @@ struct HeldSession {
     marker: Option<Subscriber>,
     now: Arc<AtomicU64>,
     client: Option<Joined>,
+    bridge: Option<Client>,
+    queue: Sender<QueuedItem>,
     session: Pin<Box<dyn Future<Output = CloseReason>>>,
 }
 
@@ -1548,7 +1794,10 @@ async fn held_session(joined: bool) -> Result<HeldSession, TestError> {
     let read = Arc::clone(&now);
     ends.wiring.clock = Arc::new(move || read.load(Ordering::SeqCst));
     let marker = confirm_subscription(&ends.wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+    let (bridge, queue) = (Some(ends.wiring.client.clone()), ends.wiring.items.clone());
     Ok(HeldSession {
+        bridge,
+        queue,
         server,
         agent: agent_channel()?,
         marker: Some(marker),
@@ -1564,6 +1813,31 @@ async fn held_live_session(joined: bool) -> Result<HeldSession, TestError> {
     inject(&held.server, &out_subject(), None, &[0])?;
     published_while_driven(&mut held, 1).await?;
     Ok(held)
+}
+
+
+/// Drives the session until it has read the receipt of its first tick, before the clock of a test passes the receipt limit.
+async fn first_receipt_read(held: &mut HeldSession) -> TestResult {
+    let (server, agent, queue) = (&held.server, &mut held.agent, &held.queue);
+    let heard = async {
+        tick_after_receipts(server, agent, 1).await?;
+        reached(|| waiting_items(queue) == ATTACH_AND_TICK).await
+    };
+    tokio::select! {
+        biased;
+        reason = held.session.as_mut() => Err(format!("the session ended early: {reason:?}").into()),
+        outcome = heard => outcome,
+    }
+}
+
+
+/// Returns once the server holds all the bridge has published: the commands of one connection arrive in order.
+async fn all_arrived(held: &HeldSession) -> TestResult {
+    let arrivals = |wire: &Wire| wire.published.iter().filter(|(on, _body)| on == ARRIVED_SUBJECT).count();
+    let before = arrivals(&lock(&held.server.hub));
+    let bridge = held.bridge.as_ref().ok_or("no bridge client")?;
+    bridge.publish(ARRIVED_SUBJECT, bytes::Bytes::new()).await?;
+    until(&held.server, |wire| arrivals(wire) > before).await
 }
 
 
@@ -1594,6 +1868,7 @@ async fn tick_due_at(held: &HeldSession, seconds: u64) {
 #[tokio::test]
 async fn a_queued_frame_never_beats_the_due_abandon_timer() -> TestResult {
     let mut held = held_live_session(false).await?;
+    first_receipt_read(&mut held).await?;
     queue_frames(&mut held, QUEUED_TICKS).await?;
     tick_due_at(&held, ABANDON_SECONDS).await;
     assert_eq!(timeout(HANG_GUARD, held.session.as_mut()).await?, CloseReason::Abandoned);
@@ -1604,6 +1879,7 @@ async fn a_queued_frame_never_beats_the_due_abandon_timer() -> TestResult {
 #[tokio::test]
 async fn a_queued_frame_never_beats_the_due_end_wait() -> TestResult {
     let mut held = held_live_session(false).await?;
+    first_receipt_read(&mut held).await?;
     tick_due_at(&held, ABANDON_SECONDS).await;
     published_while_driven(&mut held, SECOND).await?;
     queue_frames(&mut held, QUEUED_TICKS).await?;
@@ -1645,6 +1921,7 @@ fn opened_by_the_agent(held: &mut HeldSession) -> Result<Vec<String>, TestError>
 async fn end_of(held: &mut HeldSession) -> Result<CloseReason, TestError> {
     let reason = timeout(HANG_GUARD, held.session.as_mut()).await?;
     drop(held.marker.take());
+    drop(held.bridge.take());
     until(&held.server, |wire| wire.closed == 1).await?;
     Ok(reason)
 }
@@ -1730,6 +2007,7 @@ async fn a_closed_input_is_not_an_end() -> TestResult {
 async fn the_clients_end_wins_over_a_due_timer_and_over_the_agents_own_end() -> TestResult {
     for due in [false, true] {
         let mut held = held_live_session(true).await?;
+        first_receipt_read(&mut held).await?;
         queue_frames(&mut held, QUEUED_TICKS).await?;
         let client = held.client.take().ok_or("no client")?;
         assert!(client.agent_end.send(CloseReason::UserClose).is_ok());
@@ -1819,13 +2097,16 @@ async fn a_joined_bridge_that_never_records_is_abandoned_and_its_row_closed() ->
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
     let joined = join(&rig.table, TENANT, SESSION)?;
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
     assert_eq!(joined.state.load(Ordering::SeqCst), STATE_JOINED);
+    let mut agent = agent_channel()?;
+    receipts_read(&rig, &mut agent, &queue, 1).await?;
     rig.clock.store(START + PRODUCTION_ABANDON, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert!(!start_recording(&joined.state));
     let mut message = vec![1];
-    message.extend_from_slice(&seal(&mut agent_channel()?.send, &Outgoing::End { reason: 0 })?);
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
     inject(&rig.server, &out_subject(), None, &message)?;
     assert_eq!(finished(handle).await?, CloseReason::Abandoned);
     assert_eq!(timeout(HANG_GUARD, joined.client_end).await??, CloseReason::Abandoned);
@@ -1918,5 +2199,187 @@ async fn a_bridge_dropped_with_its_order_names_its_open_row_only_when_nobody_clo
         reached(|| live_count(&path.runtime.terminal) == 0).await?;
         assert_eq!(rows_left_open(&buffer), lines, "{fate:?}");
     }
+    Ok(())
+}
+
+
+/// Keys typed behind the first tick: three fill the window, the others wait.
+const PASTED: &[u8] = b"abcde";
+
+
+/// What leaves while no receipt comes: the first tick and three keys.
+const IN_THE_WINDOW: usize = 4;
+
+
+const RECEIPT_LIMIT: u64 = 30;
+
+
+/// Withholds every receipt of `session`: a gateway whose agent's side takes nothing.
+fn withhold(server: &Server, session: &str) {
+    lock(&server.hub).withheld.push(session.to_owned());
+}
+
+
+/// Drives the session until its client has heard `count` ticks of the agent, all sent now: enough turns for any input that may leave to have left.
+async fn agent_ticks_heard(held: &mut HeldSession, count: usize) -> TestResult {
+    for _tick in 0..count {
+        let mut message = vec![1];
+        message.extend_from_slice(&seal(&mut held.agent.send, &Outgoing::Tick)?);
+        inject(&held.server, &out_subject(), None, &message)?;
+    }
+    let mut heard = 0;
+    let items = &mut held.client.as_mut().ok_or("no client")?.items;
+    let all = async {
+        for _item in 0..count + SECOND {
+            if heard < count {
+                heard += usize::from(matches!(items.recv().await.map(|queued| queued.item), Some(AgentItem::Tick)));
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        reason = held.session.as_mut() => Err(TestError::from(format!("the session ended early: {reason:?}"))),
+        limited = timeout(HANG_GUARD, all) => limited.map_err(TestError::from),
+    }?;
+    assert_eq!(heard, count);
+    Ok(())
+}
+
+
+/// A live session with five keys typed and no receipt: the window is closed.
+async fn stalled_session() -> Result<HeldSession, TestError> {
+    let mut held = held_session(true).await?;
+    withhold(&held.server, SESSION);
+    inject(&held.server, &out_subject(), None, &[0])?;
+    published_while_driven(&mut held, 1).await?;
+    let input = held.client.as_ref().ok_or("no client")?.input.clone();
+    PASTED.iter().try_for_each(|key| input.try_send(typed(*key)))?;
+    published_while_driven(&mut held, IN_THE_WINDOW).await?;
+    Ok(held)
+}
+
+
+fn waiting_input(held: &HeldSession) -> Result<usize, TestError> {
+    Ok(PRODUCTION_INPUT - held.client.as_ref().ok_or("no client")?.input.capacity())
+}
+
+
+fn sent_by(server: &Server, session: &str) -> usize {
+    lock(&server.hub)
+        .published
+        .iter()
+        .filter(|(subject, _body)| subject.starts_with(SUBJECT_IN) && subject.ends_with(session))
+        .count()
+}
+
+
+#[tokio::test]
+async fn input_waits_for_receipts_and_is_not_lost() -> TestResult {
+    let mut held = stalled_session().await?;
+    let behind = PASTED.len() + 1 - IN_THE_WINDOW;
+    for receipts in 0..=behind {
+        published_while_driven(&mut held, IN_THE_WINDOW + receipts).await?;
+        agent_ticks_heard(&mut held, FLOOD_TICKS).await?;
+        all_arrived(&held).await?;
+        assert_eq!(sent_by(&held.server, SESSION), IN_THE_WINDOW + receipts);
+        assert_eq!(waiting_input(&held)?, behind - receipts);
+        inject(&held.server, &out_subject(), None, RECEIPT)?;
+    }
+    assert_eq!(
+        opened_by_the_agent(&mut held)?,
+        ["tick", "data a", "data b", "data c", "data d", "data e"]
+    );
+    Ok(())
+}
+
+
+/// The agent's output, the ends of the client's side, a lost connection and the timers all go on while the input waits.
+#[tokio::test]
+async fn a_closed_window_stops_nothing_else() -> TestResult {
+    let mut output = stalled_session().await?;
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut output.agent.send, &Outgoing::Data(b"still here"))?);
+    inject(&output.server, &out_subject(), None, &message)?;
+    agent_ticks_heard(&mut output, 1).await?;
+
+    for told in [CloseReason::UserClose, CloseReason::MaxDuration] {
+        let mut held = stalled_session().await?;
+        let client = held.client.take().ok_or("no client")?;
+        assert!(client.agent_end.send(told).is_ok());
+        published_while_driven(&mut held, IN_THE_WINDOW + 1).await?;
+        queue_frames(&mut held, 0).await?;
+        assert_eq!(end_of(&mut held).await?, told);
+        assert_eq!(opened_by_the_agent(&mut held)?, ["tick", "data a", "data b", "data c", "end"]);
+    }
+
+    let mut lost = stalled_session().await?;
+    drop_connections(&lost.server);
+    assert_eq!(timeout(HANG_GUARD, lost.session.as_mut()).await?, CloseReason::ChannelDead);
+
+    let mut late = stalled_session().await?;
+    tick_due_at(&late, RECEIPT_LIMIT).await;
+    assert_eq!(end_of(&mut late).await?, CloseReason::ChannelDead);
+    assert_eq!(sent_by(&late.server, SESSION), IN_THE_WINDOW);
+    Ok(())
+}
+
+
+/// Each session counts its own receipts: one gets none, the other's forty keys all leave.
+#[tokio::test]
+async fn one_stalled_session_does_not_slow_another() -> TestResult {
+    let rig = new_rig().await?;
+    withhold(&rig.server, SESSION);
+    let mut handles = Vec::new();
+    let mut inputs = Vec::new();
+    for session in [SESSION, OTHER_SESSION] {
+        let ends = ends_named(&rig, session).await?;
+        reserve_secret(&rig.secrets, TENANT, session, START)?;
+        keep_secret(&rig.secrets, TENANT, session, new_shell_secret(FILL)?, START);
+        inputs.push(join(&rig.table, TENANT, session)?);
+        handles.push(tokio::spawn(run_session(ends)));
+        inject(&rig.server, &subject_of(SUBJECT_OUT, &identity_of(session)), None, &[0])?;
+        reached(|| sent_by(&rig.server, session) == 1).await?;
+    }
+    let (stalled, other) = (inputs.first().ok_or("no session")?, inputs.last().ok_or("no session")?);
+    for _key in 0..PRODUCTION_INPUT {
+        stalled.input.try_send(typed(b'x'))?;
+    }
+    reached(|| sent_by(&rig.server, SESSION) == IN_THE_WINDOW).await?;
+    for _key in 0..FLOOD_TICKS {
+        timeout(HANG_GUARD, other.input.send(typed(b'y'))).await??;
+    }
+    reached(|| sent_by(&rig.server, OTHER_SESSION) == FLOOD_TICKS + 1).await?;
+    assert_eq!(sent_by(&rig.server, SESSION), IN_THE_WINDOW);
+    assert_eq!(stalled.input.capacity(), IN_THE_WINDOW - 1);
+    handles.iter().for_each(tokio::task::JoinHandle::abort);
+    Ok(())
+}
+
+
+/// A real bridge on the sides of another test's session, live, with a gateway that sends no receipt.
+pub struct StalledBridge {
+    rig: Rig,
+    handle: tokio::task::JoinHandle<CloseReason>,
+}
+
+
+pub async fn stalled_bridge(side: AgentSide, reservation: Arc<Reservation>) -> Result<StalledBridge, TestError> {
+    let rig = new_rig().await?;
+    withhold(&rig.server, SESSION);
+    let ends = ends_on(&rig, SESSION, 1, MAX_SESSION_STEPS, (side, reservation)).await?;
+    let handle = live(&rig, ends).await?;
+    Ok(StalledBridge { rig, handle })
+}
+
+
+/// The bridge was told the client's end: its own end leaves behind the paste, and it waits the agent's for the usual time only.
+pub async fn stalled_bridge_ends(bridge: StalledBridge) -> TestResult {
+    reached(|| sent_by(&bridge.rig.server, SESSION) == IN_THE_WINDOW + 1).await?;
+    bridge
+        .rig
+        .clock
+        .store(START + remote_shell::frames_model::END_WAIT_SECONDS, Ordering::SeqCst);
+    assert_eq!(finished(bridge.handle).await?, CloseReason::UnauthenticatedEnd);
+    assert!(closed_rows(&bridge.rig)?.is_empty());
     Ok(())
 }
