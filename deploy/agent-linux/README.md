@@ -142,16 +142,18 @@ Copy the stage and the three files `file-integrity.sh`, `tetragon.pin` and `tetr
 - **No policy is loaded yet**: this step proves that Tetragon runs and answers, not that a file change is seen.
 - **Network**: Tetragon opens no port. It answers on `/run/ostyr-tetragon/tetragon.sock`, which only root can reach. The installer fails when it finds a listening socket.
 - **A rerun changes nothing** when the files are the same. Another version replaces the files and restarts Tetragon; so does a damaged file or a run that was interrupted. Right after an interrupted run the script may answer `another file-integrity.sh is running` for a few seconds: run it again. File changes are not seen for about 40 s, up to 65 s on a server with 16 processors.
-- **Refused by name, nothing changed**: a processor other than x86_64, a kernel older than 6.8 or without BTF, kernel lockdown `[confidentiality]`, less than 1 GiB free under `/usr/local` or `/var/lib`, no agent, any other Tetragon or a drop-in for its unit.
+- **Refused by name, nothing changed**: a processor other than x86_64, a kernel older than 6.8 or without BTF, kernel lockdown `[confidentiality]`, less than 1 GiB free under `/usr/local` or `/var/lib`, no agent, any other Tetragon (its files, its unit, or a running one under any name) or a drop-in for its unit.
+- **When Tetragon does not answer, or listens on the network**, the script prints its last log lines, stops and disables it, and exits with an error: this server then has no file monitoring.
 - **Debian 12 (kernel 6.1) is refused.** Proxmox and Debian 13 are accepted but were not measured. Rocky Linux and arm64 were not checked. Lockdown `[integrity]` (Secure Boot) is accepted and printed; no probe was tried under it.
 - **A refused server is silent on the platform**: the script exits with an error, but no page says that this server has no file monitoring.
 - **Disk**: at most three export files of 50 MB.
 - **Memory**: 110 to 190 MB in use, 280 MB at a start, 1280 MB at most (`MemoryMax`). When the limit is reached the kernel kills Tetragon, systemd starts it again, and about 45 s are blind. Until R01FM5B the platform is not told.
 - **What a local user can do**: many processes with very long arguments fill Tetragon's memory. With 2 000 of them it kept running, also through a restart, and a file change came 30 s late and without its program. With 3 000 (900 MB of arguments) a restart failed until they ended.
+- **Floods**: a normal user cannot fill the export with commands of his own. He still can with refused calls on a watched path (measured with the policies: 4 to 11 of 60 changes were seen during such a flood) until R01FM3 bounds them. Root inside a container, and any program allowed to write a watched file, can flood it too.
 - **Changes without a program**: Tetragon remembers 1 024 processes. After a burst of new processes (measured: 3 000 in 5 s) it forgets older ones, systemd included, until its next restart. Their changes are still reported, without the program, user and container.
 - **Not seen**: a change in the first 51 s after a boot, and a write by a container that mounts the host's `/etc` under another path. Both need root on the host or control of Docker.
 - **Docker in Docker**: a container that runs its own Docker raises high alerts for the files of its inner containers. Lower that rule with an exception in Git.
-- **`--uninstall`** removes everything above, the policies and the export file included. It refuses a unit it did not install. When `/run/tetragon/cgroup2` cannot be unmounted it stops and says so.
+- **`--uninstall`** removes everything above, the policies and the export file included. It refuses a unit it did not install, and stops while another Tetragon runs. It also removes what an interrupted install left. When `/run/tetragon/cgroup2` cannot be unmounted it stops and says so.
 
 Tests (by hand, as root): `tests/file-integrity-test.sh` and `tests/file-integrity-test.sh mutants`.
 

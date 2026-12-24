@@ -25,7 +25,6 @@ readonly UNAME="$DEST/usr/bin/uname"
 readonly DISK_FREE="$DEST/usr/bin/df"
 readonly LIBRARY_DIR="$DEST/usr/local/lib/ostyr"
 readonly INSTALL_DIR="$LIBRARY_DIR/tetragon"
-readonly WORK_PREFIX=.file-integrity
 readonly STATE_DIR="$DEST/var/lib/ostyr-agent"
 readonly EXPORT_DIR="$STATE_DIR/tetragon-absent"
 readonly MARKER="$STATE_DIR/file-integrity.applied"
@@ -34,6 +33,7 @@ readonly POLICY_DIR="$CONFIG_DIR/tetragon-policies"
 readonly AGENT_CONF="$CONFIG_DIR/linux.yaml"
 readonly RUN_DIR="$DEST/run/tetragon"
 readonly CGROUP_MOUNT="$RUN_DIR/cgroup2"
+readonly PID_FILE="$RUN_DIR/tetragon.pid"
 readonly SOCKET_DIR="$DEST/run/ostyr-tetragon"
 readonly LOCK_DIR="$DEST/run/ostyr-file-integrity"
 readonly LOCK_FILE="$LOCK_DIR/lock"
@@ -42,12 +42,13 @@ readonly UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.control /run
     /lib/systemd/system /run/systemd/generator.late)
 readonly FOREIGN_PATHS=(/etc/tetragon /usr/lib/tetragon /usr/local/lib/tetragon /usr/local/bin/tetragon)
 # The SHA-256 of every unit an earlier version of this script installed: a change of tetragon.service adds the old one here, or the upgrade refuses it as foreign.
-readonly PREVIOUS_UNIT_DIGESTS=()
+readonly PREVIOUS_UNIT_DIGESTS=(00cc8bfa45c5b02e35ce6697255a3f688dee86cf6ea8004b8889dc2f81938b32)
 readonly MIN_KERNEL_MAJOR=6
 readonly MIN_KERNEL_MINOR=8
 readonly MIN_FREE_KIB=1048576
 readonly MAX_PIN_BYTES=1024
 readonly MAX_UNIT_BYTES=8192
+readonly MAX_PID_BYTES=32
 readonly MAX_MEMBERS=1000
 readonly MAX_UNPACKED_BLOCKS=1048576
 readonly READY_SECONDS=60
@@ -127,6 +128,10 @@ unit_is_ours() {
     return 1
 }
 
+property() {
+    "$SYSTEMCTL" show -P "$1" "$UNIT_NAME"
+}
+
 refuse_foreign_unit() {
     local directory path
     for directory in "${UNIT_DIRS[@]}"; do
@@ -136,6 +141,32 @@ refuse_foreign_unit() {
             fail "$directory/$UNIT_NAME is not the unit of this script: another Tetragon is installed, nothing was changed"
         fi
     done
+}
+
+# What a killed run leaves under a directory, by the exact name mktemp gave it: leftovers <directory> <type> <name> <random characters> [find action...]
+leftovers() {
+    if [ -d "$1" ]; then find "$1" -mindepth 1 -maxdepth 1 -regextype posix-extended -type "$2" -regex ".*/\\.${3//./\\.}\\.[A-Za-z0-9]{$4}" "${@:5}"; fi
+}
+
+every_leftover() {
+    leftovers "$LIBRARY_DIR" d file-integrity 8 "$@"
+    leftovers "$(dirname "$UNIT_FILE")" f "$UNIT_NAME" 6 "$@"
+    leftovers "$STATE_DIR" f file-integrity.applied 6 "$@"
+}
+
+# Every Tetragon, whatever its unit is called, writes its pid here and refuses to start while that pid lives.
+refuse_other_daemon() {
+    local pid main
+    is_present "$PID_FILE" || return 0
+    if [ -f "$PID_FILE" ] && pid="$(head -c "$MAX_PID_BYTES" "$PID_FILE")" && [[ $pid =~ ^[1-9][0-9]{0,9}$ ]]; then
+        main="$(property MainPID)"
+        if [ "$pid" != "$main" ]; then
+            [ ! -d "$DEST/proc/$pid" ] || fail "/run/tetragon/tetragon.pid names the live process $pid, which is not $UNIT_NAME: another Tetragon runs ($1); stop it first, or remove that file if the process is no Tetragon"
+            echo "file-integrity: /run/tetragon/tetragon.pid names the process $pid, which has ended: ignored"
+        fi
+    else
+        echo "file-integrity: /run/tetragon/tetragon.pid does not hold a pid: ignored"
+    fi
 }
 
 refuse_unfit_host() {
@@ -159,7 +190,6 @@ refuse_unfit_host() {
     done
     for path in /usr/local /var/lib; do
         free="$("$DISK_FREE" --output=avail -k "$DEST$path" | tail -n 1)" || free=""
-        free="${free//[[:space:]]/}"
         { [[ $free =~ ^[0-9]+$ ]] && [ "$free" -ge "$MIN_FREE_KIB" ]; } || fail "less than 1 GiB is free under $path"
     done
 }
@@ -184,8 +214,8 @@ make_work_dir() {
     refuse_unsafe_ancestors "$DEST/usr/local/lib"
     [ -e "$LIBRARY_DIR" ] || [ -L "$LIBRARY_DIR" ] || mkdir -m 0755 -- "$LIBRARY_DIR"
     refuse_unsafe_ancestors "$LIBRARY_DIR"
-    find "$LIBRARY_DIR" -mindepth 1 -maxdepth 1 -type d -name "$WORK_PREFIX.????????" -exec rm -rf --one-file-system -- {} +
-    work_dir="$(mktemp -d "$LIBRARY_DIR/$WORK_PREFIX.XXXXXXXX")"
+    every_leftover -exec rm -rf --one-file-system -- {} +
+    work_dir="$(mktemp -d "$LIBRARY_DIR/.file-integrity.XXXXXXXX")"
 }
 
 copy_stage() {
@@ -237,19 +267,17 @@ place_unit() {
     fi
 }
 
-property() {
-    "$SYSTEMCTL" show -P "$1" "$UNIT_NAME"
-}
-
 daemon_answers() {
     local answer
     answer="$(timeout "$STATUS_SECONDS" "$INSTALL_DIR/tetra" --server-address "unix://$SOCKET_DIR/tetragon.sock" status 2>/dev/null)" && [ "$answer" = "Health Status: running" ]
 }
 
-show_log_and_fail() {
+stop_and_fail() {
     echo "file-integrity: the last $LOG_LINES log lines of $UNIT_NAME:" >&2
     { "$JOURNALCTL" -u "$UNIT_NAME" -n "$LOG_LINES" -o cat --no-pager 2>&1 || true; } | tr -c '[:print:]\n' '?' | tail -n "$LOG_LINES" | cut -c "1-$LOG_LINE_BYTES" >&2
-    fail "$1"
+    rm -f -- "$MARKER"
+    "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || fail "$1; it could not be stopped and disabled, do it by hand"
+    fail "$1: it was stopped and disabled, file changes are not seen on this server"
 }
 
 read_back() {
@@ -258,11 +286,11 @@ read_back() {
         pid="$(property MainPID)"
         if [ "$(property ActiveState)" = active ] && [[ $pid =~ ^[1-9][0-9]*$ ]] && daemon_answers && [ "$(property MainPID)" = "$pid" ]; then ready=1; else sleep 1; fi
     done
-    [ "$ready" -eq 1 ] || show_log_and_fail "Tetragon does not answer after $READY_SECONDS s"
-    [ "$(property FragmentPath)" = "$UNIT_FILE" ] || show_log_and_fail "systemd runs another unit file than $UNIT_FILE"
-    [ -z "$(property DropInPaths)" ] || show_log_and_fail "a drop-in changes $UNIT_NAME"
-    sockets="$("$SOCKETS" -H -ltunp)" || show_log_and_fail "the listening sockets cannot be read"
-    if grep -qE "[(,]pid=$pid," <<<"$sockets"; then show_log_and_fail "Tetragon listens on the network"; fi
+    [ "$ready" -eq 1 ] || stop_and_fail "Tetragon does not answer after $READY_SECONDS s"
+    [ "$(property FragmentPath)" = "$UNIT_FILE" ] || stop_and_fail "systemd runs another unit file than $UNIT_FILE"
+    [ -z "$(property DropInPaths)" ] || stop_and_fail "a drop-in changes $UNIT_NAME"
+    sockets="$("$SOCKETS" -H -ltunp)" || stop_and_fail "the listening sockets cannot be read"
+    if grep -qE "[(,]pid=$pid," <<<"$sockets"; then stop_and_fail "Tetragon listens on the network"; fi
     READY_PID="$pid"
 }
 
@@ -283,6 +311,7 @@ install_all() {
     local stage="$1" wanted running text changed=0
     refuse_unfit_host
     refuse_foreign_unit
+    refuse_other_daemon "nothing was changed"
     [ -d "$stage" ] || fail "the stage $(quoted "$stage") is not a directory"
     stage="$(cd "$stage" && pwd -P)"
     refuse_unsafe_ancestors "$stage"
@@ -320,15 +349,14 @@ install_all() {
     if [ "$changed" -eq 0 ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER" && printf .)" = "$text" ]; then
         "$SYSTEMCTL" daemon-reload
         "$SYSTEMCTL" enable --quiet "$UNIT_NAME"
-        if [ "$running" != active ]; then "$SYSTEMCTL" start "$UNIT_NAME"; fi
+        if [ "$running" != active ]; then "$SYSTEMCTL" start "$UNIT_NAME" || stop_and_fail "Tetragon cannot be started"; fi
         read_back
         echo "file-integrity: Tetragon $PIN_VERSION was already installed, nothing changed (pid $READY_PID)"
     else
-        rm -f -- "$MARKER"
         "$SYSTEMCTL" daemon-reload
         "$SYSTEMCTL" enable --quiet "$UNIT_NAME"
         if [ "$running" = active ]; then echo "file-integrity: Tetragon restarts, file changes are not seen for about $RESTART_WINDOW_SECONDS s"; fi
-        "$SYSTEMCTL" restart "$UNIT_NAME"
+        "$SYSTEMCTL" restart "$UNIT_NAME" || stop_and_fail "Tetragon cannot be started"
         read_back
         write_marker "${text%.}"
         echo "file-integrity: Tetragon $PIN_VERSION runs (pid $READY_PID), no listening socket, no policy loaded by this script"
@@ -348,20 +376,24 @@ uninstall_all() {
     local path found=0
     local -a paths=("$RUN_DIR" "$SOCKET_DIR" "$INSTALL_DIR" "$POLICY_DIR" "$EXPORT_DIR" "$MARKER")
     refuse_foreign_unit
+    refuse_other_daemon "nothing was changed"
     for path in "$UNIT_FILE" "${paths[@]}"; do if is_present "$path"; then found=1; fi; done
+    if [ -n "$(every_leftover)" ]; then found=1; fi
     if [ "$found" -eq 0 ]; then
         echo "file-integrity: nothing to remove"
         return 0
     fi
     for path in "$LIBRARY_DIR" "$CONFIG_DIR" "$STATE_DIR"; do if is_present "$path"; then refuse_unsafe_ancestors "$path"; fi; done
-    rm -f -- "$MARKER"
     if is_present "$UNIT_FILE"; then "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME"; fi
     if [ "$(property MainPID)" != 0 ]; then "$SYSTEMCTL" stop "$UNIT_NAME"; fi
     rm -f -- "$UNIT_FILE"
     "$SYSTEMCTL" daemon-reload
+    refuse_other_daemon "$UNIT_NAME was removed, its files are still there"
     unmount_cgroup
     rm -rf --one-file-system -- "${paths[@]}"
-    if [ -d "$LIBRARY_DIR" ]; then find "$LIBRARY_DIR" -mindepth 1 -maxdepth 1 -type d -name "$WORK_PREFIX.????????" -exec rm -rf --one-file-system -- {} +; fi
+    every_leftover -exec rm -rf --one-file-system -- {} +
+    path="$(every_leftover)"
+    [ -z "$path" ] || fail "$(quoted "$path") is still there"
     for path in "$UNIT_FILE" "${paths[@]}"; do ! is_present "$path" || fail "$(quoted "$path") is still there"; done
     [ "$(property LoadState)" = not-found ] || fail "systemd still knows $UNIT_NAME"
     [ "$(property MainPID)" = 0 ] || fail "a Tetragon process is left"

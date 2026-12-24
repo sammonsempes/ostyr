@@ -2,7 +2,8 @@
 # Usage: deploy/agent-linux/tests/file-integrity-test.sh [mutants | <check name>...]      (by hand, as root; it is not part of the gate)
 # R01FM2: checks of file-integrity-stage.sh and file-integrity.sh by behaviour in a scratch root (AGENT_INSTALL_ROOT) with a small tarball of the same layout as the
 # release and stub tools that record every call and answer with the output captured on a real host (fixtures/file-integrity). The copy under test differs from the shipped
-# script in two lines: TEST_HOOK runs between the copy of the stage and its use, and the read-back cap is 2 s for the daemons that never answer.
+# script in four lines: TEST_HOOK runs between the copy of the stage and its use, CHANGE_HOOK between the change of the files and the restart, LATE_HOOK after the
+# removals of --uninstall, and the read-back cap is 2 s for the daemons that never answer.
 # `mutants` runs each mutant against the one check meant to kill it. Both lists are shared out between SHARDS processes, each with its own scratch root.
 set -euo pipefail
 export LC_ALL=C
@@ -60,19 +61,38 @@ stub() {
     chmod 0755 "$ROOT/usr/bin/$1"
 }
 
+# A tar header of the directory type whose name has no final slash: it is listed like a file and unpacked as a directory. It goes after the end of an archive, read with
+# the zero blocks before it left out.
+directory_member() {
+    python3 -I - "$1" "$HARNESS/plain.tar" <<'P'
+import os
+import sys
+
+name, path = sys.argv[1:]
+with open(path, "rb") as archive:
+    body = archive.read().rstrip(b"\0")
+os.truncate(path, -(-len(body) // 512) * 512)
+fields = [name.encode().ljust(100, b"\0"), b"0000755\0", b"0000000\0", b"0000000\0", b"00000000000\0", b"00000000000\0", b" " * 8, b"5", b"\0" * 100, b"ustar  \0"]
+header = b"".join(fields).ljust(512, b"\0")
+header = header[:148] + b"%06o\0 " % sum(header) + header[156:]
+sys.stdout.buffer.write(header + b"\0" * 1024)
+P
+}
+
 make_tarball() {
     local tree="$HARNESS/tree" top
     rm -rf "$tree" "$HARNESS/plain.tar"
     top="$tree/$PREFIX/usr/local"
     mkdir -p "$top/bin" "$top/lib/tetragon/bpf" "$top/lib/tetragon/tetragon.conf.d"
     printf '#!/bin/bash\nexit 0\n# %s\n' "${2:-first}" >"$top/bin/tetragon"
-    printf '#!/bin/bash\necho "tetra $*" >>%q\nif [ -e %q ]; then sleep 30; fi\ncat %q\nexit "$(cat %q)"\n' "$CALLS" "$STUB/tetra-hangs" "$STUB/tetra-answer" "$STUB/tetra-status" >"$top/bin/tetra"
+    printf '#!/bin/bash\necho "tetra $*" >>%q\nif [ -e %q ] && [ -e %q ]; then echo "marker present at status" >>%q; fi\nif [ -e %q ]; then sleep 30; fi\ncat %q\nif [ -e %q ]; then echo "$RANDOM$RANDOM" >%q; fi\nexit "$(cat %q)"\n' "$CALLS" "$STUB/marker-probe" "$MARKER" "$CALLS" "$STUB/tetra-hangs" "$STUB/tetra-answer" "$STUB/pid-moves" "$STUB/pid" "$STUB/tetra-status" >"$top/bin/tetra"
     printf 'x\n' >"$top/bin/bpftool"
     printf 'x\n' >"$tree/$PREFIX/install.sh"
     printf 'unix:///var/run/tetragon/tetragon.sock' >"$top/lib/tetragon/tetragon.conf.d/server-address"
     chmod 0777 "$top/bin/tetragon" "$top/bin/tetra"
     local i
     for i in 1 2 3; do printf 'object %s\n' "$i" >"$top/lib/tetragon/bpf/bpf_$i.o"; done
+    chmod 0777 "$top/lib/tetragon/bpf"/*.o
     chown -R 1001:1001 "$tree"
     case "$1" in
         symlink) ln -sfn tetragon "$top/bin/tetra" ;;
@@ -85,16 +105,18 @@ make_tarball() {
         missing) rm "$top/lib/tetragon/bpf/bpf_3.o" ;;
         no-tetra) rm "$top/bin/tetra" ;;
         space) printf 'x\n' >"$tree/$PREFIX/a b" ;;
-        many) for i in {1..1001}; do : >"$tree/$PREFIX/m$i"; done ;;
+        many) for ((i = $(find "$tree/$PREFIX" | wc -l); i < 1001; i++)); do : >"$tree/$PREFIX/m$i"; done ;;
     esac
     tar -C "$tree" -cf "$HARNESS/plain.tar" "$PREFIX"
     printf 'x\n' >"$tree/x"
     case "$1" in
         dotdot) tar -C "$tree" -rPf "$HARNESS/plain.tar" --transform 's,^x$,../x,' x ;;
         absolute) tar -C "$tree" -rPf "$HARNESS/plain.tar" --transform 's,^x$,/etc/x,' x ;;
+        directory) tar -C "$tree" --delete -f "$HARNESS/plain.tar" "$PREFIX/usr/local/bin/tetra"; directory_member "$PREFIX/usr/local/bin/tetra" >>"$HARNESS/plain.tar" ;;
         twice) tar -C "$tree" -rf "$HARNESS/plain.tar" "$PREFIX/usr/local/bin/tetra" ;;
     esac
     gzip -nc "$HARNESS/plain.tar" >"$HARNESS/tarball"
+    if [ "$1" = cut ]; then truncate -s -9 "$HARNESS/tarball"; fi
 }
 
 write_pin() {
@@ -117,6 +139,8 @@ make_dist() {
     mkdir "$DIST"
     cp "$AGENT_DIR/tetragon.service" "$DIST/"
     sed -e "s/^readonly READY_SECONDS=60$/readonly READY_SECONDS=$READY_CAP/" -e 's|^    unpack$|    "${TEST_HOOK:-/bin/true}"; unpack|' \
+        -e 's|^    text="$(marker_text)"$|    "${CHANGE_HOOK:-/bin/true}"; &|' \
+        -e 's|^    every_leftover -exec .*|&; "${LATE_HOOK:-/bin/true}"|' \
         "$AGENT_DIR/file-integrity.sh" >"$DIST/file-integrity.sh"
     cp "$AGENT_DIR/file-integrity-stage.sh" "$DIST/"
     if [ -n "$MUTATION" ]; then
@@ -148,9 +172,9 @@ if [ "$1" = show ]; then
     active="$(cat "$S/active")"
     known=not-found; if [ -e "$R/etc/systemd/system/tetragon.service" ]; then known=loaded; fi
     case "$3" in
-        ActiveState) echo "$active" ;;
-        MainPID) if [ "$active" = active ]; then cat "$S/pid"; else echo 0; fi ;;
-        LoadState) echo "$known" ;;
+        ActiveState) if [ "$active" = active ] && [ -e "$S/activating" ]; then echo activating; else echo "$active"; fi ;;
+        MainPID) if [ "$active" = active ] && [ ! -e "$S/no-pid" ]; then cat "$S/pid"; else echo 0; fi ;;
+        LoadState) if [ -e "$S/still-loaded" ]; then echo loaded; else echo "$known"; fi ;;
         FragmentPath) if [ -e "$S/fragment" ]; then cat "$S/fragment"; elif [ "$known" = loaded ]; then echo "$R/etc/systemd/system/tetragon.service"; else echo; fi ;;
         DropInPaths) if [ -e "$S/dropin" ]; then cat "$S/dropin"; else echo; fi ;;
         *) exit 1 ;;
@@ -159,11 +183,15 @@ if [ "$1" = show ]; then
 fi
 echo "systemctl $*" >>"$S/calls"
 if [ "$1" = daemon-reload ] && [ -e "$S/kill-at-reload" ]; then rm "$S/kill-at-reload"; kill -9 "$PPID"; exit 0; fi
+if [ -e "$S/$1-fails" ]; then exit 1; fi
 case "$1" in
     restart | start)
         if [ -e "$S/marker-probe" ] && [ -e "$R/var/lib/ostyr-agent/file-integrity.applied" ]; then echo "marker present at $1" >>"$S/calls"; fi
+        if [ -e "$S/marker-directory" ]; then mkdir "$R/var/lib/ostyr-agent/file-integrity.applied"; fi
         if [ ! -e "$S/dies" ]; then echo active >"$S/active"; echo "$(($(cat "$S/pid") + 1))" >"$S/pid"; mkdir -p "$R/run/ostyr-tetragon"; fi ;;
-    disable | stop) if [ ! -e "$S/survives" ]; then echo inactive >"$S/active"; fi ;;
+    disable | stop)
+        if [ ! -e "$S/survives" ]; then echo inactive >"$S/active"; fi
+        if [ -e "$S/other-starts" ]; then printf 77 >"$R/run/tetragon/tetragon.pid"; fi ;;
 esac
 S
     stub journalctl <<'S'
@@ -202,7 +230,7 @@ fresh() {
 }
 
 run_script() {
-    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
+    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
 }
 
 content() {
@@ -233,7 +261,10 @@ expected_marker() {
 first_run_installs() {
     fresh
     rmdir "$ROOT/usr/local/lib/ostyr"
+    chgrp 1001 "$ROOT/etc/systemd/system"
+    chmod 2755 "$ROOT/etc/systemd/system"
     run_script "$STAGE" || return 1
+    [ "$(stat -c %a "$ROOT/usr/local/lib/ostyr")" = 755 ] && ! grep -qE 'restarts|ignored' "$OUT" && grep -qx 'file-integrity: Tetragon v1.8.0 runs (pid 101), no listening socket, no policy loaded by this script' "$OUT" || return 1
     [ "$(cd "$INSTALLED" && find . -printf '%y %U:%G %m %P\n' | sort)" = "$(printf '%s\n' 'd 0:0 755 ' 'd 0:0 755 bpf' 'f 0:0 644 bpf/bpf_1.o' 'f 0:0 644 bpf/bpf_2.o' 'f 0:0 644 bpf/bpf_3.o' 'f 0:0 755 tetra' 'f 0:0 755 tetragon' | sort)" ] &&
         cmp -s "$UNIT" "$AGENT_DIR/tetragon.service" && [ "$(stat -c '%u:%g %a' "$UNIT")" = "0:0 644" ] &&
         [ "$(stat -c '%u %a' "$EXPORT")" = "0 700" ] && [ "$(stat -c '%u %a' "$POLICIES")" = "0 755" ] && [ -z "$(ls -A "$POLICIES")" ] &&
@@ -242,13 +273,38 @@ first_run_installs() {
         grep -qx "tetra --server-address unix://$ROOT/run/ostyr-tetragon/tetragon.sock status" "$CALLS" && ! grep -q 'ostyr-agent-linux' "$CALLS"
 }
 
+setgid_library_gives_root_files() {
+    fresh
+    chgrp 1001 "$ROOT/usr/local/lib/ostyr"
+    chmod 2755 "$ROOT/usr/local/lib/ostyr"
+    run_script "$STAGE" && [ -e "$INSTALLED/tetra" ] && [ -z "$(find "$INSTALLED" \( ! -uid 0 -o ! -gid 0 \) -print -quit)" ]
+}
+
+# A unit or a marker that cannot be written: said, no temporary file left, and the next run repairs it.
+failed_write_is_said() {
+    fresh
+    case "$1" in
+        unit)
+            printf '#!/bin/bash\nmv %q/.file-integrity.*/unit %q\n' "$ROOT/usr/local/lib/ostyr" "$HARNESS/moved-unit" >"$HARNESS/hook"
+            chmod 0755 "$HARNESS/hook"
+            ! HOOK="$HARNESS/hook" run_script "$STAGE" && grep -q 'cannot write .*/etc/systemd/system/tetragon.service' "$OUT" && [ ! -s "$CALLS" ] || return 1 ;;
+        marker)
+            touch "$STUB/marker-directory"
+            ! run_script "$STAGE" && grep -q 'cannot write .*/file-integrity.applied' "$OUT" || return 1
+            rm "$STUB/marker-directory"
+            rmdir "$MARKER" ;;
+    esac
+    no_work_left && run_script "$STAGE" && [ -f "$MARKER" ]
+}
+
 rerun_changes_nothing() {
     fresh
     run_script "$STAGE" || return 1
     find "$INSTALLED" "$UNIT" "$MARKER" -exec touch -h -d '2020-01-02 03:04:05' {} +
     local before
     before="$(find "$INSTALLED" "$UNIT" "$MARKER" -printf '%p %i %T@\n' | sort)"
-    run_script "$STAGE" && [ "$(restarts)" -eq 1 ] && [ "$before" = "$(find "$INSTALLED" "$UNIT" "$MARKER" -printf '%p %i %T@\n' | sort)" ] && grep -q 'nothing changed (pid 101)' "$OUT" && no_work_left
+    : >"$CALLS"
+    run_script "$STAGE" && [ "$(grep -v '^tetra' "$CALLS")" = $'systemctl daemon-reload\nsystemctl enable --quiet tetragon.service' ] && [ "$before" = "$(find "$INSTALLED" "$UNIT" "$MARKER" -printf '%p %i %T@\n' | sort)" ] && grep -q 'nothing changed (pid 101)' "$OUT" && no_work_left
 }
 
 rerun_starts_stopped() {
@@ -281,12 +337,21 @@ other_version_replaced() {
     run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && grep -q '^# second' "$INSTALLED/tetragon" && grep -q 'not seen for about 40 s' "$OUT" && no_work_left
 }
 
+rerun_reads_back() {
+    fresh
+    run_script "$STAGE" || return 1
+    cat "$FIXTURES/ss-tcp-listener" >>"$STUB/ss"
+    ! run_script "$STAGE" && grep -q 'listens on the network' "$OUT" && [ ! -e "$MARKER" ] && [ "$(cat "$STUB/active")" = inactive ]
+}
+
+# The unit of each earlier version of this script is kept in the fixtures: it must be upgraded and removed as ours.
 older_unit_upgraded() {
     fresh
     run_script "$STAGE" || return 1
-    echo '# older' >>"$UNIT"
-    sed -i "s/^readonly PREVIOUS_UNIT_DIGESTS=()/readonly PREVIOUS_UNIT_DIGESTS=($(sha256sum <"$UNIT" | cut -d ' ' -f 1))/" "$DIST/file-integrity.sh"
-    run_script "$STAGE" && cmp -s "$UNIT" "$DIST/tetragon.service" && [ "$(restarts)" -eq 2 ]
+    cp "$FIXTURES/tetragon.service-1" "$UNIT"
+    run_script "$STAGE" && cmp -s "$UNIT" "$DIST/tetragon.service" && [ "$(restarts)" -eq 2 ] || return 1
+    cp "$FIXTURES/tetragon.service-1" "$UNIT"
+    run_script --uninstall && [ ! -e "$UNIT" ]
 }
 
 killed_run_repaired() {
@@ -301,16 +366,27 @@ killed_run_repaired() {
     run_script "$STAGE" && [ "$(restarts)" -eq 2 ]
 }
 
+# The file is repaired to what the marker says, then the run dies before the restart: only the missing marker tells the next run that the daemon is older.
+killed_repair_restarts() {
+    fresh
+    run_script "$STAGE" || return 1
+    case "$1" in content) printf 'other\n' >"$INSTALLED/bpf/bpf_2.o" ;; unit-mode) chmod 0666 "$UNIT" ;; esac
+    printf '#!/bin/bash\nkill -9 "$PPID"\n' >"$HARNESS/hook"
+    chmod 0755 "$HARNESS/hook"
+    ! CHANGE="$HARNESS/hook" run_script "$STAGE" && [ "$(restarts)" -eq 1 ] && [ "$(cat "$INSTALLED/bpf/bpf_2.o")" = 'object 2' ] && [ "$(stat -c %a "$UNIT")" = 644 ] || return 1
+    run_script "$STAGE" && [ "$(restarts)" -eq 2 ]
+}
+
 failed_read_back_leaves_no_marker() {
     READY_CAP=2
     fresh
-    touch "$STUB/dies"
+    touch "$STUB/dies" "$STUB/marker-probe"
     ! run_script "$STAGE" && [ ! -e "$MARKER" ] || return 1
     READY_CAP=60
     make_dist
     write_pin
     rm "$STUB/dies"
-    run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && [ -e "$MARKER" ]
+    run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && [ -e "$MARKER" ] && ! grep -q 'marker present' "$CALLS"
 }
 
 marker_differs_restarts() {
@@ -368,11 +444,21 @@ stage_not_ours_refused() {
         sums-link) mv "$STAGE/SHA256SUMS" "$HARNESS/sums"; ln -s "$HARNESS/sums" "$STAGE/SHA256SUMS" ;;
         tarball-link) mv "$STAGE/$TARBALL" "$HARNESS/moved"; ln -s "$HARNESS/moved" "$STAGE/$TARBALL" ;;
         pin-writable) chmod 0666 "$DIST/tetragon.pin" ;;
+        pin-linked) ln "$DIST/tetragon.pin" "$DIST/second" ;;
+        pin-big) printf '%01024d' 0 >>"$DIST/tetragon.pin" ;;
+        pin-fifo) rm "$DIST/tetragon.pin"; mkfifo "$DIST/tetragon.pin" ;;
+        tarball-fifo) rm "$STAGE/$TARBALL"; mkfifo "$STAGE/$TARBALL" ;;
         unit-writable) chmod 0666 "$DIST/tetragon.service" ;;
         dist-writable) chmod 0777 "$DIST" ;;
         absent) rm -rf "$STAGE" ;;
     esac
     refused "$2" "$STAGE"
+}
+
+# The pid file of a running Tetragon, as captured, with another pid.
+other_daemon() {
+    mkdir -p "$ROOT/run/tetragon/cgroup2/system.slice"
+    sed "s/54695/$1/" "$FIXTURES/tetragon.pid" >"$ROOT/run/tetragon/tetragon.pid"
 }
 
 host_refused() {
@@ -390,14 +476,28 @@ host_refused() {
         same-*) mkdir -p "$ROOT/${1#same-}"; cp "$DIST/tetragon.service" "$ROOT/${1#same-}/" ;;
         dropin-*) mkdir -p "$ROOT/${1#dropin-}/tetragon.service.d" ;;
         library-link) rmdir "$ROOT/usr/local/lib/ostyr"; mkdir "$ROOT/elsewhere"; ln -s "$ROOT/elsewhere" "$ROOT/usr/local/lib/ostyr" ;;
+        parent-writable) rmdir "$ROOT/usr/local/lib/ostyr"; chmod 0777 "$ROOT/usr/local/lib" ;;
         library-writable) chmod 0775 "$ROOT/usr/local/lib/ostyr" ;;
         export-link) ln -s /etc "$EXPORT" ;;
         export-owner) mkdir -m 0700 "$EXPORT"; chown 1001 "$EXPORT" ;;
+        export-file) : >"$EXPORT"; chmod 0700 "$EXPORT" ;;
         export-open) mkdir -m 0755 "$EXPORT" ;;
         policies-owner) mkdir -m 0755 "$POLICIES"; chown 1001 "$POLICIES" ;;
         marker-link) ln -s /etc/passwd "$MARKER" ;;
+        state-writable) chmod 0770 "$STATE" ;;
+        state-absent) rmdir "$STATE" ;;
+        config-writable) chmod 0775 "$ROOT/etc/ostyr" ;;
+        units-writable) chmod 0775 "$ROOT/etc/systemd/system" ;;
+        agent-link) mv "$ROOT/etc/ostyr/linux.yaml" "$ROOT/etc/ostyr/real"; ln -s real "$ROOT/etc/ostyr/linux.yaml" ;;
+        other-daemon) other_daemon 77 ;;
     esac
     refused "$2" "$STAGE"
+}
+
+stage_by_another_name_accepted() {
+    fresh
+    ln -sfn "$STAGE" "$HARNESS/by-link"
+    run_script "$HARNESS/by-link" && (cd "$HARNESS" && run_script stage)
 }
 
 host_accepted() {
@@ -407,10 +507,11 @@ host_accepted() {
 }
 
 read_back_fails() {
-    case "$1" in dies | initializing | tetra | hangs) READY_CAP=2 ;; esac
+    case "$1" in dies | initializing | tetra | hangs | moves | no-pid | activating) READY_CAP=2 ;; esac
     fresh
     case "$1" in
-        dies) touch "$STUB/dies" ;;
+        dies | activating | no-pid | restart-fails) touch "$STUB/$1" ;;
+        moves) touch "$STUB/pid-moves" ;;
         initializing) cp "$FIXTURES/tetra-status-initializing" "$STUB/tetra-answer" ;;
         tetra) echo 1 >"$STUB/tetra-status" ;;
         hangs) touch "$STUB/tetra-hangs" ;;
@@ -420,7 +521,64 @@ read_back_fails() {
         fragment) echo /run/systemd/system/tetragon.service >"$STUB/fragment" ;;
     esac
     if run_script "$STAGE"; then return 1; fi
-    grep -qF -- "$2" "$OUT" && [ ! -e "$MARKER" ] && [ "$(grep -c '^line ' "$OUT")" -eq 20 ] && ! grep -q '^line 20 ' "$OUT" && ! grep -q $'\033' "$OUT" && [ "$(grep '^line ' "$OUT" | awk 'length > 300' | wc -l)" -eq 0 ]
+    grep -qF -- "$2" "$OUT" && [ ! -e "$MARKER" ] && [ "$(grep -c '^line ' "$OUT")" -eq 20 ] && ! grep -q '^line 20 ' "$OUT" && ! grep -q $'\033' "$OUT" && [ "$(grep '^line ' "$OUT" | awk 'length > 300' | wc -l)" -eq 0 ] &&
+        grep -qx 'file-integrity: the last 20 log lines of tetragon.service:' "$OUT" && grep -q 'it was stopped and disabled' "$OUT" && [ "$(cat "$STUB/active")" = inactive ] && [ "$(tail -n 1 "$CALLS")" = 'systemctl disable --now --quiet tetragon.service' ] &&
+        grep -qx 'journalctl -u tetragon.service -n 20 -o cat --no-pager' "$CALLS"
+}
+
+read_back_cannot_stop() {
+    fresh
+    cat "$FIXTURES/ss-tcp-listener" >>"$STUB/ss"
+    touch "$STUB/disable-fails"
+    ! run_script "$STAGE" && grep -q 'listens on the network; it could not be stopped and disabled' "$OUT" && ! grep -q 'it was stopped' "$OUT"
+}
+
+failed_start_is_stopped() {
+    fresh
+    run_script "$STAGE" || return 1
+    echo failed >"$STUB/active"
+    touch "$STUB/start-fails"
+    ! run_script "$STAGE" && grep -q 'cannot be started: it was stopped and disabled' "$OUT" && [ ! -e "$MARKER" ]
+}
+
+own_daemon_accepted() {
+    fresh
+    run_script "$STAGE" || return 1
+    other_daemon 101
+    mkdir "$ROOT/proc/101"
+    run_script "$STAGE" && ! grep -q 'ignored' "$OUT" && [ "$(restarts)" -eq 1 ]
+}
+
+stale_pid_file_ignored() {
+    fresh
+    case "$1" in
+        ended) other_daemon 4242 ;;
+        directory) mkdir -p "$ROOT/run/tetragon/tetragon.pid" ;;
+        link) mkdir -p "$ROOT/run/tetragon"; ln -s /nowhere "$ROOT/run/tetragon/tetragon.pid" ;;
+        fifo) mkdir -p "$ROOT/run/tetragon"; mkfifo "$ROOT/run/tetragon/tetragon.pid" ;;
+        *) other_daemon "$1" ;;
+    esac
+    run_script "$STAGE" && grep -q "$2" "$OUT" && run_script --uninstall && grep -q "$2" "$OUT" && [ ! -e "$ROOT/run/tetragon" ]
+}
+
+uninstall_other_daemon_refused() {
+    fresh
+    if [ "$1" = installed ]; then run_script "$STAGE" || return 1; fi
+    other_daemon 77
+    echo 1 >"$STUB/mounts"
+    : >"$CALLS"
+    refused 'the live process 77, which is not tetragon.service' --uninstall && grep -q 'nothing was changed' "$OUT"
+}
+
+uninstall_other_daemon_starts() {
+    fresh
+    run_script "$STAGE" || return 1
+    other_daemon 101
+    echo 1 >"$STUB/mounts"
+    touch "$STUB/other-starts"
+    : >"$CALLS"
+    ! run_script --uninstall && grep -q 'the live process 77.*its files are still there' "$OUT" && [ "$(cat "$CALLS")" = $'systemctl disable --now --quiet tetragon.service\nsystemctl daemon-reload' ] &&
+        [ -d "$ROOT/run/tetragon/cgroup2/system.slice" ] && [ -e "$INSTALLED/tetra" ]
 }
 
 listener_of_another_pid_accepted() {
@@ -437,12 +595,46 @@ uninstall_removes_all() {
     mkdir -p "$ROOT/run/tetragon/cgroup2"
     echo "$1" >"$STUB/mounts"
     printf 'x\n' >"$EXPORT/tetragon.log"
-    mkdir "$ROOT/usr/local/lib/ostyr/.file-integrity.abcdefgh"
     : >"$CALLS"
     run_script --uninstall && [ "$before" = "$(content "$ROOT")" ] && [ "$(grep -c "^umount $ROOT/run/tetragon/cgroup2$" "$CALLS" || true)" -eq "$1" ] &&
         grep -v '^umount' "$CALLS" | cmp -s - <(printf 'systemctl disable --now --quiet tetragon.service\nsystemctl daemon-reload\n') || return 1
     : >"$CALLS"
     run_script --uninstall && grep -q 'nothing to remove' "$OUT" && [ ! -s "$CALLS" ]
+}
+
+# A first install that was killed leaves only its temporary names: they are found alone, and nothing with another name is touched.
+uninstall_finds_leftovers() {
+    fresh
+    local before leftover library="$ROOT/usr/local/lib/ostyr" units="$ROOT/etc/systemd/system"
+    mkdir "$library/.file-integrity.old.copy" "$library/.file-integrity.abcdefghi" "$library/xfile-integrity.abcdefgh"
+    : >"$library/.file-integrity.ABCDEFGH"
+    : >"$units/.tetragon.service.abcde"
+    : >"$units/.tetragonxservice.abcdef"
+    before="$(content "$ROOT")"
+    case "$1" in
+        work) leftover="$library/.file-integrity.aB3defgh"; mkdir -m 0700 "$leftover"; : >"$leftover/tarball" ;;
+        unit) leftover="$units/.tetragon.service.aB3def"; : >"$leftover" ;;
+        marker) leftover="$STATE/.file-integrity.applied.aB3def"; : >"$leftover" ;;
+    esac
+    run_script --uninstall && grep -q 'Tetragon is removed' "$OUT" && [ "$before" = "$(content "$ROOT")" ] && run_script --uninstall && grep -q 'nothing to remove' "$OUT" || return 1
+    if [ "$1" = work ]; then mkdir "$leftover"; else : >"$leftover"; fi
+    run_script "$STAGE" && [ ! -e "$leftover" ]
+}
+
+uninstall_stops_a_daemon_without_unit() {
+    fresh
+    run_script "$STAGE" || return 1
+    rm "$UNIT"
+    : >"$CALLS"
+    run_script --uninstall && [ "$(cat "$CALLS")" = $'systemctl stop tetragon.service\nsystemctl daemon-reload' ]
+}
+
+uninstall_names_what_comes_back() {
+    fresh
+    run_script "$STAGE" || return 1
+    printf '#!/bin/bash\nmkdir -p %q\n' "$ROOT/$1" >"$HARNESS/hook"
+    chmod 0755 "$HARNESS/hook"
+    ! LATE="$HARNESS/hook" run_script --uninstall && grep -q "is still there" "$OUT" && grep -qF "$(basename "$1")" "$OUT"
 }
 
 uninstall_stops_at_a_mount() {
@@ -469,7 +661,8 @@ uninstall_never_crosses_a_mount() {
 uninstall_foreign_refused() {
     fresh
     run_script "$STAGE" || return 1
-    case "$1" in bytes) echo '#' >>"$UNIT" ;; dropin) mkdir "$UNIT.d" ;; run) mkdir -p "$ROOT/run/systemd/system"; cp "$UNIT" "$ROOT/run/systemd/system/" ;; esac
+    case "$1" in bytes) echo '#' >>"$UNIT" ;; dropin) mkdir "$UNIT.d" ;; run) mkdir -p "$ROOT/run/systemd/system"; cp "$UNIT" "$ROOT/run/systemd/system/" ;;
+        link) mv "$UNIT" "$ROOT/etc/real"; ln -s ../../real "$UNIT" ;; owner) chown 1001 "$UNIT" ;; fifo) rm "$UNIT"; mkfifo "$UNIT" ;; esac
     : >"$CALLS"
     refused "$2" --uninstall
 }
@@ -477,14 +670,14 @@ uninstall_foreign_refused() {
 uninstall_reads_back() {
     fresh
     run_script "$STAGE" || return 1
-    case "$1" in pid) touch "$STUB/survives" ;; process) ln -s "$INSTALLED/tetragon (deleted)" "$ROOT/proc/77/exe" ;; esac
+    case "$1" in pid) touch "$STUB/survives" ;; loaded) touch "$STUB/still-loaded" ;; process) ln -s "$INSTALLED/tetragon (deleted)" "$ROOT/proc/77/exe" ;; esac
     ! run_script --uninstall && grep -qF "$2" "$OUT"
 }
 
-uninstall_unsafe_library_refused() {
+uninstall_unsafe_directory_refused() {
     fresh
     run_script "$STAGE" || return 1
-    chmod 0777 "$ROOT/usr/local/lib/ostyr"
+    chmod 0777 "$ROOT/$1"
     ! run_script --uninstall && grep -q 'group- or other-writable' "$OUT" && [ -e "$INSTALLED/tetragon" ] && [ -e "$UNIT" ]
 }
 
@@ -507,10 +700,37 @@ lock_refused() {
         link) mkdir -m 0700 "$HARNESS/lockdir-$$" 2>/dev/null || true; ln -s "$HARNESS/lockdir-$$" "$lock" ;;
         file-link) mkdir -m 0700 "$lock"; ln -s /etc/passwd "$lock/lock" ;;
         file-mode) mkdir -m 0700 "$lock"; : >"$lock/lock"; chmod 0644 "$lock/lock" ;;
+        file-owner) mkdir -m 0700 "$lock"; : >"$lock/lock"; chmod 0600 "$lock/lock"; chown 1001 "$lock/lock" ;;
+        file-linked) mkdir -m 0700 "$lock"; (umask 077 && : >"$lock/lock"); ln "$lock/lock" "$lock/second" ;;
+        fifo) mkdir -m 0700 "$lock"; mkfifo -m 0600 "$lock/lock" ;;
     esac
     run_script "$STAGE" || status=$?
     exec 8>&-
     [ "$status" -ne 0 ] && grep -qF "$2" "$OUT" && [ ! -e "$INSTALLED" ] && [ ! -s "$CALLS" ]
+}
+
+# Programs planted first on the caller's PATH are never run.
+caller_path_ignored() {
+    fresh
+    local name
+    mkdir -p "$STUB/evil"
+    for name in sha256sum tar stat find id dirname mktemp cat; do printf '#!/bin/bash\necho %s >>%q\nexec /usr/bin/%s "$@"\n' "$name" "$STUB/evil-ran" "$name" >"$STUB/evil/$name"; done
+    chmod 0755 "$STUB/evil"/*
+    AGENT_INSTALL_ROOT="$ROOT" PATH="$STUB/evil:$PATH" "$DIST/file-integrity.sh" "$STAGE" >"$OUT" 2>&1 && [ ! -e "$STUB/evil-ran" ]
+}
+
+fixed_environment() {
+    make_dist
+    local script
+    for script in file-integrity.sh file-integrity-stage.sh; do
+        [ "$(sed -n '/^set -/,/^umask /p' "$DIST/$script")" = $'set -euo pipefail\nPATH=/usr/bin:/bin\nexport LC_ALL=C\nunset TAR_OPTIONS GZIP POSIXLY_CORRECT\numask 022' ] || return 1
+    done
+}
+
+failed_command_stops_the_run() {
+    fresh
+    touch "$STUB/daemon-reload-fails"
+    ! run_script "$STAGE" && [ "$(cat "$CALLS")" = 'systemctl daemon-reload' ] && [ ! -e "$MARKER" ]
 }
 
 full_disk_changes_nothing() {
@@ -550,8 +770,24 @@ stage_script_refuses() {
         size) printf 'X' >>"$HARNESS/tarball"; message='is not a file of' ;;
         pin) echo 'touch /x' >>"$DIST/tetragon.pin"; message='exactly five lines' ;;
         url) sed -i 's,cilium,evil,' "$DIST/tetragon.pin"; message='not the release URL' ;;
+        count) sed -i 's/^objects .*/objects x/' "$DIST/tetragon.pin"; message='not a number of objects' ;;
+        pin-link) mv "$DIST/tetragon.pin" "$DIST/real"; ln -s real "$DIST/tetragon.pin"; message='is not a regular file of at most' ;;
+        pin-big) printf '%01024d' 0 >>"$DIST/tetragon.pin"; message='is not a regular file of at most' ;;
     esac
     ! "$DIST/file-integrity-stage.sh" "$HARNESS/made" "$HARNESS/tarball" >"$OUT" 2>&1 && grep -q "$message" "$OUT" && [ ! -e "$HARNESS/made/SHA256SUMS" ] && case "$1" in existing | link) [ -e "$HARNESS/made" ] ;; *) [ ! -e "$HARNESS/made" ] ;; esac
+}
+
+stage_script_usage() {
+    make_dist
+    make_tarball good
+    write_pin
+    rm -rf "$HARNESS/made"
+    local -a arguments
+    local kind
+    for kind in none empty option three; do
+        case "$kind" in none) arguments=() ;; empty) arguments=('') ;; option) arguments=(--help) ;; three) arguments=("$HARNESS/made" "$HARNESS/tarball" x) ;; esac
+        ! "$DIST/file-integrity-stage.sh" "${arguments[@]}" >"$OUT" 2>&1 && grep -q 'usage: file-integrity-stage.sh' "$OUT" && [ ! -e "$HARNESS/made" ] || return 1
+    done
 }
 
 # The download: a stub curl in place of /usr/bin/curl records its arguments and writes the tarball.
@@ -586,6 +822,73 @@ unit_is_closed() {
     for option in health-server-address metrics-server gops-address pprof-address; do grep -qE "^ExecStart=.* --$option= " "$unit" || return 1; done
     ! grep -qE '6789|54321|0\.0\.0\.0|localhost|127\.0' "$unit" && grep -qE ' --server-address unix:///run/ostyr-tetragon/tetragon.sock ' "$unit" && grep -qx 'IPAddressDeny=any' "$unit" &&
         grep -qx 'RestrictAddressFamilies=AF_UNIX AF_NETLINK' "$unit" && grep -qx 'NoNewPrivileges=yes' "$unit" && grep -qx 'UMask=0077' "$unit" && grep -qx 'RuntimeDirectoryMode=0700' "$unit"
+}
+
+# Every line of the unit and every argument of the daemon, one per line: a change of any of them is a change of this list.
+unit_is_the_reviewed_one() {
+    make_dist
+    sed -E '/^ExecStart=/s/ --/\n--/g' "$DIST/tetragon.service" | cmp -s - <(cat <<'U'
+[Unit]
+Description=Ostyr file integrity sensor (Tetragon)
+After=local-fs.target
+Before=ostyr-agent-linux.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/lib/ostyr/tetragon/tetragon
+--bpf-lib /usr/local/lib/ostyr/tetragon/bpf
+--server-address unix:///run/ostyr-tetragon/tetragon.sock
+--health-server-address=
+--metrics-server=
+--gops-address=
+--pprof-address=
+--enable-process-ns
+--process-cache-size 1024
+--tracing-policy-dir /etc/ostyr/tetragon-policies
+--export-filename /var/lib/ostyr-agent/tetragon-absent/tetragon.log
+--export-file-max-size-mb 50
+--export-file-max-backups 2
+--export-file-perm 600
+--field-filters "{\"event_set\":[\"PROCESS_KPROBE\",\"PROCESS_EXEC\"],\"fields\":\"process.arguments,process.cwd,parent.arguments,parent.cwd\",\"action\":\"EXCLUDE\"}"
+--export-allowlist "{\"event_set\":[\"PROCESS_KPROBE\"]}\n{\"event_set\":[\"PROCESS_EXEC\"],\"binary_regex\":[\"^/usr/bin/systemctl$\"],\"arguments_regex\":[\"^show -p ActiveState,SubState,ExecMainPID tetragon.service$\"],\"cel_expression\":[\"process_exec.process.uid == 0u\"]}"
+Environment=GOMEMLIMIT=700MiB
+RuntimeDirectory=ostyr-tetragon
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+MemoryMax=1280M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
+U
+    )
+}
+
+# What a normal user can write into the export: no exec line of his own, and none of his arguments or directories in the lines of a file change.
+unit_keeps_user_text_out() {
+    make_dist
+    python3 -I - "$DIST/tetragon.service" <<'P' >"$OUT" 2>&1
+import json
+import shlex
+import sys
+
+lines = open(sys.argv[1], encoding="ascii").read().splitlines()
+words = shlex.split(next(line for line in lines if line.startswith("ExecStart=")))
+flag = {name: words[i + 1].replace("\\n", "\n") for i, name in enumerate(words) if name in ("--field-filters", "--export-allowlist")}
+allowed = [json.loads(line) for line in flag["--export-allowlist"].split("\n")]
+execs = [entry for entry in allowed if "PROCESS_EXEC" in entry["event_set"]]
+cut = json.loads(flag["--field-filters"])
+wanted = {"process.arguments", "process.cwd", "parent.arguments", "parent.cwd"}
+root_only = len(execs) == 1 and execs[0].get("cel_expression") == ["process_exec.process.uid == 0u"]
+dropped = cut["action"] == "EXCLUDE" and wanted <= set(cut["fields"].split(",")) and {"PROCESS_KPROBE", "PROCESS_EXEC"} <= set(cut["event_set"])
+print("root only", root_only, "dropped", dropped)
+sys.exit(0 if root_only and dropped else 1)
+P
 }
 
 unit_limits_are_the_measured_ones() {
@@ -630,12 +933,16 @@ shellcheck_is_clean() {
 run_checks() {
     local kind directory
     expect "a first run installs exactly the pinned tree, the unit, the directories and the marker, and starts it" first_run_installs
+    expect "a library directory with a set group gives root files" setgid_library_gives_root_files
+    for kind in unit marker; do expect "a $kind that cannot be written is said and leaves nothing" failed_write_is_said "$kind"; done
     expect "a rerun over old dates changes nothing and does not restart" rerun_changes_nothing
     expect "a rerun starts a stopped daemon" rerun_starts_stopped
     for kind in content mode extra owner link unit-mode; do expect "a damaged installation ($kind) is replaced and restarted, the marker gone first" damaged_file_replaced "$kind"; done
+    expect "a rerun reads the daemon back too" rerun_reads_back
     expect "another version replaces the tree, restarts and prints the window" other_version_replaced
     expect "a unit of an earlier version is replaced and restarted" older_unit_upgraded
     expect "a run killed after the rename is repaired by exactly one restart" killed_run_repaired
+    for kind in content unit-mode; do expect "a repair ($kind) killed before the restart is finished by the next run" killed_repair_restarts "$kind"; done
     expect "a failed read-back leaves no marker, the next run restarts" failed_read_back_leaves_no_marker
     for kind in gone other newline; do expect "a marker that is $kind means a restart" marker_differs_restarts "$kind"; done
     expect "a changed byte in the tarball is refused" changed_byte_refused
@@ -657,10 +964,12 @@ run_checks() {
     expect "an object named like an option is refused" bad_tarball_refused dash 'other than objects'
     expect "a fourth object is refused" bad_tarball_refused fourth 'does not hold exactly'
     expect "a missing object is refused" bad_tarball_refused missing 'does not hold exactly'
+    expect "a directory listed like a program is refused" bad_tarball_refused directory 'not the list of the wanted members'
     expect "a missing tetra is refused" bad_tarball_refused no-tetra 'does not hold exactly'
     expect "a member present twice is refused" bad_tarball_refused twice 'does not hold exactly'
+    expect "a tarball with its last bytes cut off is refused" bad_tarball_refused cut 'cannot be listed'
     expect "a member with a space is refused" bad_tarball_refused space 'unexpected name'
-    expect "a tarball of more than 1000 members is refused" bad_tarball_refused many 'tarball'
+    expect "a tarball of more than 1000 members is refused" bad_tarball_refused many 'holds more than 1000 members'
     expect "a stage, a pin and a unit rewritten after the copy change nothing" stage_swapped_after_copy
     expect "a stage owned by a user is refused" stage_not_ours_refused owner 'is not owned by root'
     expect "a group-writable stage is refused" stage_not_ours_refused writable 'group- or other-writable'
@@ -668,8 +977,11 @@ run_checks() {
     expect "a symlinked SHA256SUMS is refused" stage_not_ours_refused sums-link 'is not a regular root-owned file'
     expect "a symlinked tarball is refused" stage_not_ours_refused tarball-link 'does not hold'
     expect "a writable pin is refused" stage_not_ours_refused pin-writable 'is not a regular root-owned file'
+    for kind in linked big fifo; do expect "a pin that is $kind is refused" stage_not_ours_refused "pin-$kind" 'is not a regular root-owned file'; done
+    expect "a tarball that is a fifo is refused" stage_not_ours_refused tarball-fifo 'does not hold'
     expect "a writable unit beside the script is refused" stage_not_ours_refused unit-writable 'is not a regular root-owned file'
     expect "a writable script directory is refused" stage_not_ours_refused dist-writable 'group- or other-writable'
+    expect "a stage named by a link or a relative path is resolved" stage_by_another_name_accepted
     expect "an absent stage is refused" stage_not_ours_refused absent 'is not a directory'
     expect "another processor is refused" host_refused machine 'not x86_64'
     for kind in 6.7.12-generic 5.15.0-100-generic 6.1.0-28-amd64; do expect "kernel $kind is refused" host_refused "kernel-$kind" 'is older than 6.8'; done
@@ -693,16 +1005,33 @@ run_checks() {
     done <"$FIXTURES/unit-paths"
     expect "the unit directories are those of a real systemd" unit_directories_are_all_scanned
     expect "a symlinked library directory is refused" host_refused library-link 'is a symbolic link'
+    expect "a writable /usr/local/lib is refused before anything is made in it" host_refused parent-writable 'group- or other-writable'
     expect "a group-writable library directory is refused" host_refused library-writable 'group- or other-writable'
     expect "a symlinked export directory is refused" host_refused export-link 'is not a root 0700 directory'
     expect "an export directory of another user is refused" host_refused export-owner 'is not a root 0700 directory'
+    expect "an export path that is a file is refused" host_refused export-file 'is not a root 0700 directory'
     expect "an export directory open to others is refused" host_refused export-open 'is not a root 0700 directory'
     expect "a policy directory of another user is refused" host_refused policies-owner 'is not a root 0755 directory'
+    expect "a writable state directory is refused" host_refused state-writable 'group- or other-writable'
+    expect "an absent state directory is refused" host_refused state-absent 'is not a directory'
+    expect "a writable settings directory is refused" host_refused config-writable 'group- or other-writable'
+    expect "a writable unit directory is refused" host_refused units-writable 'group- or other-writable'
+    expect "a symlinked linux.yaml is refused" host_refused agent-link 'install the agent'
+    expect "another live Tetragon is refused, whatever its unit" host_refused other-daemon 'the live process 77, which is not tetragon.service'
+    expect "our own pid file is accepted" own_daemon_accepted
+    expect "a pid file of an ended process is said and ignored" stale_pid_file_ignored ended 'names the process 4242, which has ended: ignored'
+    for kind in directory link fifo 7x 12345678901; do expect "a pid file without a pid ($kind) is said and ignored" stale_pid_file_ignored "$kind" 'does not hold a pid: ignored'; done
     expect "a symlinked marker is refused" host_refused marker-link 'is not a regular root-owned file'
     expect "a daemon that dies fails the run, with 20 cut log lines" read_back_fails dies 'does not answer'
     expect "a daemon that only initialises fails the run (tetra exits 0)" read_back_fails initializing 'does not answer'
     expect "a failing tetra fails the run" read_back_fails tetra 'does not answer'
     expect "a tetra that hangs fails the run" read_back_fails hangs 'does not answer'
+    expect "a daemon whose pid keeps changing fails the run" read_back_fails moves 'does not answer'
+    expect "a unit that is not active yet fails the run" read_back_fails activating 'does not answer'
+    expect "a unit without a main process fails the run" read_back_fails no-pid 'does not answer'
+    expect "a restart that fails stops the daemon" read_back_fails restart-fails 'cannot be started'
+    expect "a start that fails stops the daemon" failed_start_is_stopped
+    expect "a daemon that cannot be stopped is named" read_back_cannot_stop
     expect "a TCP listener fails the run" read_back_fails tcp 'listens on the network'
     expect "a UDP socket fails the run" read_back_fails udp 'listens on the network'
     expect "a failing ss fails the run" read_back_fails ss 'cannot be read'
@@ -710,29 +1039,42 @@ run_checks() {
     expect "another unit file fails the run" read_back_fails fragment 'another unit file'
     expect "a listener of another process is no failure" listener_of_another_pid_accepted
     for kind in 0 1 2 5; do expect "--uninstall with $kind mount(s) removes everything, the second run says so" uninstall_removes_all "$kind"; done
+    for kind in work unit marker; do expect "--uninstall and the next install remove a leftover ($kind) alone, by its exact name" uninstall_finds_leftovers "$kind"; done
+    expect "--uninstall stops a daemon whose unit file is gone" uninstall_stops_a_daemon_without_unit
+    for kind in etc/ostyr/tetragon-policies usr/local/lib/ostyr/.file-integrity.abcdefgh; do expect "--uninstall names /$kind when it comes back" uninstall_names_what_comes_back "$kind"; done
+    for kind in installed alone; do expect "--uninstall refuses while another Tetragon lives (ours $kind), nothing touched" uninstall_other_daemon_refused "$kind"; done
+    expect "--uninstall unmounts nothing when another Tetragon starts as ours stops" uninstall_other_daemon_starts
     expect "--uninstall stops when umount fails" uninstall_stops_at_a_mount fails
     expect "--uninstall stops at a sixth mount" uninstall_stops_at_a_mount six
     expect "--uninstall never removes below another mount" uninstall_never_crosses_a_mount
     expect "--uninstall refuses a unit with other bytes, nothing touched" uninstall_foreign_refused bytes 'is not the unit of this script'
+    for kind in link owner fifo; do expect "--uninstall refuses our unit as: $kind" uninstall_foreign_refused "$kind" 'is not the unit of this script'; done
     expect "--uninstall refuses a drop-in, nothing touched" uninstall_foreign_refused dropin 'changes the unit'
     expect "--uninstall refuses a second unit, nothing touched" uninstall_foreign_refused run 'is not the unit of this script'
     expect "--uninstall names a daemon that is left" uninstall_reads_back pid 'process is left'
+    expect "--uninstall names a unit systemd still knows" uninstall_reads_back loaded 'systemd still knows'
     expect "--uninstall names a process of the tree that is left" uninstall_reads_back process 'a process of'
-    expect "--uninstall refuses a writable library directory" uninstall_unsafe_library_refused
+    for kind in usr/local/lib/ostyr etc/ostyr var/lib/ostyr-agent; do expect "--uninstall refuses a writable /$kind" uninstall_unsafe_directory_refused "$kind"; done
     expect "bad arguments are refused" usage_refused
     expect "a run by another user is refused" not_root_refused
     expect "a held lock is refused" lock_refused held 'is running'
     expect "an open lock directory is refused" lock_refused open 'is not a root 0700 directory'
     expect "a symlinked lock directory is refused" lock_refused link 'is a symbolic link'
     expect "a symlinked lock file is refused" lock_refused file-link 'is a symbolic link'
-    expect "an open lock file is refused" lock_refused file-mode 'is not a regular root 0600 file'
+    for kind in file-mode file-owner file-linked fifo; do expect "a lock file is refused as: $kind" lock_refused "$kind" 'is not a regular root 0600 file'; done
     expect "a write that fails while unpacking changes nothing" full_disk_changes_nothing
     expect "TAR_OPTIONS of the caller is ignored" caller_environment_ignored
+    expect "the first lines fix the options, the path, the language and the umask" fixed_environment
+    expect "a command that fails stops the run" failed_command_stops_the_run
+    expect "programs on the PATH of the caller are ignored" caller_path_ignored
     expect "the stage script makes a stage that installs" stage_script_works
-    for kind in existing link byte size pin url; do expect "the stage script refuses: $kind" stage_script_refuses "$kind"; done
+    for kind in existing link byte size pin url count pin-link pin-big; do expect "the stage script refuses: $kind" stage_script_refuses "$kind"; done
+    expect "the stage script refuses bad arguments" stage_script_usage
     expect "the stage script downloads over HTTPS only, with limits, and checks before it renames" stage_script_downloads
     expect "the shipped pin is the one of the lab" shipped_pin_is_the_lab_pin
     expect "the unit opens no address" unit_is_closed
+    expect "every line and argument of the unit is the reviewed one" unit_is_the_reviewed_one
+    expect "the unit keeps the text of a normal user out of the export" unit_keeps_user_text_out
     expect "the unit limits are the measured ones and the read-back is capped at 60 s" unit_limits_are_the_measured_ones
     expect "the unit exports the agent's own systemctl show" unit_matches_the_agent
     expect "a key added to the agent alone is seen" an_agent_key_added_is_seen
@@ -778,7 +1120,8 @@ run_mutants() {
     mutant links_unchecked '/with more than one link"$/d' bad_tarball_refused hardlink 'more than one link'
     mutant objects_unchecked '/other than objects/d' bad_tarball_refused extra 'other than objects'
     mutant count_unchecked '/does not hold exactly tetragon/d' bad_tarball_refused missing 'does not hold exactly'
-    mutant members_uncapped 's/ \| head -n "\$\(\(MAX_MEMBERS \+ 1\)\)"//; /holds more than \$MAX_MEMBERS/d' bad_tarball_refused many 'tarball'
+    mutant members_uncapped 's/ \| head -n "\$\(\(MAX_MEMBERS \+ 1\)\)"//; /holds more than \$MAX_MEMBERS/d' bad_tarball_refused many 'holds more than 1000 members'
+    mutant members_uncounted '/holds more than \$MAX_MEMBERS/d' bad_tarball_refused many 'holds more than 1000 members'
     mutant owner_kept 's/ --no-same-owner//; /chown -R 0:0/d' first_run_installs
     mutant modes_kept '/chmod 0755 "\$new" /d' first_run_installs
     mutant unpack_from_stage 's/tar -xzf "\$work_dir\/tarball"/tar -xzf "$stage\/$PIN_TARBALL"/' stage_swapped_after_copy
@@ -813,18 +1156,88 @@ run_mutants() {
     mutant unit_mode_unread 's/ \|\| \[ "\$\(stat -c .%u:%g %a. "\$UNIT_FILE"\)" != "0:0 644" \]//' damaged_file_replaced unit-mode
     mutant marker_not_removed_first '/^ +rm -f -- "\$MARKER"$/d' damaged_file_replaced content
     mutant marker_ignored 's/ && \[ -f "\$MARKER" \] && \[ "\$\(cat "\$MARKER" && printf \.\)" = "\$text" \]//' killed_run_repaired
-    mutant marker_before_read_back 's/^        "\$SYSTEMCTL" restart "\$UNIT_NAME"$/        write_marker "${text%.}"; "$SYSTEMCTL" restart "$UNIT_NAME"/' failed_read_back_leaves_no_marker
+    mutant marker_before_read_back 's/^        "\$SYSTEMCTL" restart "\$UNIT_NAME" /        write_marker "${text%.}"; &/' failed_read_back_leaves_no_marker
     mutant marker_content_unread 's/\[ "\$\(cat "\$MARKER" && printf \.\)" = "\$text" \]/true/' marker_differs_restarts other
-    mutant stopped_stays_stopped '/then "\$SYSTEMCTL" start "\$UNIT_NAME"; fi$/d' rerun_starts_stopped
-    mutant leftovers_kept 's/^    find "\$LIBRARY_DIR" -mindepth .*/    :/' killed_run_repaired
-    mutant leftovers_by_wide_name 's/-name "\$WORK_PREFIX\.\?{8}"/-name "$WORK_PREFIX.*"/' killed_run_repaired
+    mutant stopped_stays_stopped '/then "\$SYSTEMCTL" start "\$UNIT_NAME" /d' rerun_starts_stopped
+    mutant leftovers_kept 's/^    every_leftover -exec .*/    :/' killed_run_repaired
+    mutant leftovers_by_wide_name 's/\{\$4\}"/{$4,}"/' uninstall_finds_leftovers work
+    mutant leftovers_any_character 's/\[A-Za-z0-9\]\{/.{/' uninstall_finds_leftovers work
+    mutant leftovers_any_type 's/ -type "\$2"//' uninstall_finds_leftovers work
+    mutant leftovers_dot_unquoted 's/\$\{3\/\/\.\/\\\\\.\}/$3/' uninstall_finds_leftovers unit
+    mutant leftovers_no_first_dot 's/"\.\*\/\\\\\.\$/".*\/.$/' uninstall_finds_leftovers work
+    mutant leftover_unit_missed '/^    leftovers "\$\(dirname "\$UNIT_FILE"\)"/d' uninstall_finds_leftovers unit
+    mutant leftover_marker_missed '/^    leftovers "\$STATE_DIR"/d' uninstall_finds_leftovers marker
+    mutant leftovers_alone_missed '/every_leftover\)" \]; then found=1/d' uninstall_finds_leftovers work
+    mutant leftover_return_unread '/^    path="\$\(every_leftover\)"/d' uninstall_names_what_comes_back usr/local/lib/ostyr/.file-integrity.abcdefgh
+    mutant other_daemon_unread_at_install '/^install_all\(\)/,/^\}/{ /refuse_other_daemon/d }' host_refused other-daemon 'the live process 77'
+    mutant other_daemon_unread_at_uninstall '/^    refuse_other_daemon "nothing was changed"/d' uninstall_other_daemon_refused installed
+    mutant other_daemon_after_nothing_to_remove '/^uninstall_all\(\)/,/^\}/{ /^    refuse_other_daemon "nothing/d; s/^    for path in "\$LIBRARY_DIR" .*/    refuse_other_daemon "nothing was removed"; &/ }' uninstall_other_daemon_refused alone
+    mutant other_daemon_unread_after_stop '/^    refuse_other_daemon "\$UNIT_NAME was/d' uninstall_other_daemon_starts
+    mutant other_daemon_read_before_reload '/^    refuse_other_daemon "\$UNIT_NAME was/d; /^uninstall_all\(\)/,/^\}/s/^    rm -f -- "\$UNIT_FILE"$/    refuse_other_daemon "$UNIT_NAME was removed, its files are still there"; &/' uninstall_other_daemon_starts
+    mutant other_daemon_dead_blocks 's/\[ ! -d "\$DEST\/proc\/\$pid" \]/false/' stale_pid_file_ignored ended 'has ended'
+    mutant absent_pid_file_said '/^    is_present "\$PID_FILE" \|\| return 0/d' first_run_installs
+    mutant own_daemon_is_another 's/if \[ "\$pid" != "\$main" \]/if true/' own_daemon_accepted
+    mutant pid_file_waited_for 's/if \[ -f "\$PID_FILE" \] && /if /' stale_pid_file_ignored fifo 'does not hold a pid'
+    mutant pid_unchecked 's/ && \[\[ \$pid =~ \^\[1-9\]\[0-9\]\{0,9\}\$ \]\]//' stale_pid_file_ignored 7x 'does not hold a pid'
+    mutant unit_link_ours 's/\{ \[ ! -L "\$1" \] && \[ -f "\$1" \] && \[ "\$\(stat -c %u "\$1"\)" -eq 0/{ [ -f "$1" ] \&\& [ "$(stat -c %u "$1")" -eq 0/' uninstall_foreign_refused link 'is not the unit of this script'
+    mutant unit_kind_unread 's/\[ -f "\$1" \] && \[ "\$\(stat -c %u "\$1"\)" -eq 0/[ "$(stat -c %u "$1")" -eq 0/' uninstall_foreign_refused fifo 'is not the unit of this script'
+    mutant unit_owner_unread 's/ && \[ "\$\(stat -c %u "\$1"\)" -eq 0 \]//' uninstall_foreign_refused owner 'is not the unit of this script'
+    mutant first_unit_forgotten 's/^readonly PREVIOUS_UNIT_DIGESTS=.*/readonly PREVIOUS_UNIT_DIGESTS=()/' older_unit_upgraded
+    mutant errors_ignored 's/^set -euo pipefail/set -uo pipefail/' failed_command_stops_the_run
+    mutant pipe_errors_ignored 's/^set -euo pipefail/set -eu/' bad_tarball_refused cut 'cannot be listed'
+    mutant language_kept '/^export LC_ALL=C/d' fixed_environment
+    mutant umask_kept '/^umask 022/d' fixed_environment
+    mutant file_links_unread 's/\[ "\$\(stat -c .%u %h. "\$1"\)" = "0 1" \] \&\& \[ \$\(\(8#/[ "$(stat -c %u "$1")" = 0 ] \&\& [ $((8#/' stage_not_ours_refused pin-linked 'is not a regular root-owned file'
+    mutant file_size_unread 's/ \&\& \[ "\$\(stat -c %s "\$1"\)" -le "\$2" \]//' stage_not_ours_refused pin-big 'is not a regular root-owned file'
+    mutant file_kind_unread '/^check_root_file/,/^\}/s/ \&\& \[ -f "\$1" \]//' stage_not_ours_refused pin-fifo 'is not a regular root-owned file'
+    mutant tarball_kind_unread 's/ \&\& \[ -f "\$tarball" \] \&\& \[ .* -eq "\$PIN_BYTES" \]; \}/; }/' stage_not_ours_refused tarball-fifo 'does not hold'
+    mutant directory_kind_unread '/^check_directory/,/^\}/s/ \&\& \[ -d "\$1" \]//' host_refused export-file 'is not a root 0700 directory'
+    mutant lock_kind_unread 's/\{ \[ -f "\$LOCK_FILE" \] \&\& /{ /' lock_refused fifo 'is not a regular root 0600 file'
+    mutant lock_owner_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%h %a' \"\$LOCK_FILE\")\" = '1 600'/" lock_refused file-owner 'is not a regular root 0600 file'
+    mutant lock_links_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%u %a' \"\$LOCK_FILE\")\" = '0 600'/" lock_refused file-linked 'is not a regular root 0600 file'
+    mutant lock_mode_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%u %h' \"\$LOCK_FILE\")\" = '0 1'/" lock_refused file-mode 'is not a regular root 0600 file'
+    mutant parent_unchecked '/^    refuse_unsafe_ancestors "\$DEST\/usr\/local\/lib"/d' host_refused parent-writable 'group- or other-writable'
+    mutant group_kept '/^    chown -R 0:0/d' setgid_library_gives_root_files
+    mutant object_modes_kept '/-exec chmod 0644 -- /d' first_run_installs
+    mutant unit_failure_unsaid '/^        fail "cannot write \$UNIT_FILE"/d' failed_write_is_said unit
+    mutant marker_failure_unsaid '/^        fail "cannot write \$MARKER"/d' failed_write_is_said marker
+    mutant unit_temporary_left '/^place_unit/,/^\}/{ /^        rm -f/d }' failed_write_is_said unit
+    mutant marker_temporary_left '/^write_marker/,/^\}/{ /^        rm -f/d }' failed_write_is_said marker
+    mutant log_untitled '/log lines of \$UNIT_NAME:/d' read_back_fails tcp 'listens on the network'
+    mutant marker_kept_by_new_tree '/^    if \[ -L "\$INSTALL_DIR" \]/,/^    fi/{ /rm -f/d }' killed_repair_restarts content
+    mutant marker_kept_by_new_unit '/^    if ! cmp -s "\$work_dir\/unit"/,/place_unit/{ /rm -f/d }' killed_repair_restarts unit-mode
+    mutant stage_unresolved '/^    stage="\$\(cd /d' stage_by_another_name_accepted
+    mutant uninstall_settings_unchecked 's/"\$LIBRARY_DIR" "\$CONFIG_DIR" "\$STATE_DIR"; do if/"$LIBRARY_DIR" "$STATE_DIR"; do if/' uninstall_unsafe_directory_refused etc/ostyr
+    mutant uninstall_state_unchecked 's/"\$LIBRARY_DIR" "\$CONFIG_DIR" "\$STATE_DIR"; do if/"$LIBRARY_DIR" "$CONFIG_DIR"; do if/' uninstall_unsafe_directory_refused var/lib/ostyr-agent
+    mutant path_kept '/^PATH=/d' caller_path_ignored
+    mutant pid_read_once 's/ && \[ "\$\(property MainPID\)" = "\$pid" \]//' read_back_fails moves 'does not answer'
+    mutant active_unread 's/\[ "\$\(property ActiveState\)" = active \] && \[\[/[[/' read_back_fails activating 'does not answer'
+    mutant no_main_process 's/ && \[\[ \$pid =~ \^\[1-9\]\[0-9\]\*\$ \]\]//' read_back_fails no-pid 'does not answer'
+    mutant state_directory_unchecked '/^    refuse_unsafe_ancestors "\$STATE_DIR"/d' host_refused state-writable 'group- or other-writable'
+    mutant settings_directory_unchecked '/^    refuse_unsafe_ancestors "\$CONFIG_DIR"/d' host_refused config-writable 'group- or other-writable'
+    mutant unit_directory_unchecked '/^    refuse_unsafe_ancestors "\$\(dirname/d' host_refused units-writable 'group- or other-writable'
+    mutant rerun_reload_dropped '/nothing changed/,$!{ /-eq 0 \] && \[ -f "\$MARKER"/,/enable/{ /daemon-reload/d } }' rerun_changes_nothing
+    mutant rerun_enable_dropped '/-eq 0 \] && \[ -f "\$MARKER"/,/start/{ /enable/d }' rerun_changes_nothing
+    mutant rerun_read_back_dropped '/then "\$SYSTEMCTL" start/,/echo/s/^        read_back$/        READY_PID=101/' rerun_reads_back
+    mutant window_always_printed 's/if \[ "\$running" = active \]; then echo/if true; then echo/' first_run_installs
+    mutant library_closed 's/mkdir -m 0755 -- "\$LIBRARY_DIR"/mkdir -m 0700 -- "$LIBRARY_DIR"/' first_run_installs
+    mutant unpacked_list_unread '/what was unpacked is not the list/d' bad_tarball_refused directory 'not the list of the wanted members'
+    mutant failed_daemon_left 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| .*/    :/' read_back_fails tcp 'listens on the network'
+    mutant failed_daemon_left_enabled 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\|/    "$SYSTEMCTL" stop "$UNIT_NAME" ||/' read_back_fails tcp 'listens on the network'
+    mutant failed_stop_unsaid 's/ \|\| fail "\$1; it could not be stopped.*/ || true/' read_back_cannot_stop
+    mutant failed_rerun_keeps_marker '/^stop_and_fail\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' rerun_reads_back
+    mutant failed_restart_left '/restart "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail .*//' read_back_fails restart-fails 'cannot be started'
+    mutant failed_start_left '/start "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail "[^"]*"//' failed_start_is_stopped
+    mutant running_without_unit_left '/then "\$SYSTEMCTL" stop "\$UNIT_NAME"; fi$/d' uninstall_stops_a_daemon_without_unit
+    mutant left_path_unread '/^    for path in "\$UNIT_FILE" "\$\{paths\[@\]\}"; do ! is_present/d' uninstall_names_what_comes_back etc/ostyr/tetragon-policies
+    mutant left_unit_unread '/systemd still knows/d' uninstall_reads_back loaded 'systemd still knows'
     mutant answer_unread 's/ && \[ "\$answer" = "Health Status: running" \]//' read_back_fails initializing 'does not answer'
     mutant answer_status_unread 's/status 2>\/dev\/null\)" && /status 2>\/dev\/null)"; /' read_back_fails tetra 'does not answer'
     mutant tetra_not_asked 's/ && daemon_answers / /' read_back_fails tetra 'does not answer'
     mutant sockets_unread '/^    if grep -qE "\[\(,\]pid=/d' read_back_fails tcp 'listens on the network'
     mutant udp_unread 's/<<<"\$sockets"/<<<"$(grep ^tcp <<<"$sockets")"/' read_back_fails udp 'listens on the network'
     mutant pid_prefix_matches 's/pid=\$pid,/pid=$pid/' listener_of_another_pid_accepted
-    mutant ss_failure_ignored 's/ \|\| show_log_and_fail "the listening sockets cannot be read"/ || true/' read_back_fails ss 'cannot be read'
+    mutant ss_failure_ignored 's/ \|\| stop_and_fail "the listening sockets cannot be read"/ || true/' read_back_fails ss 'cannot be read'
     mutant dropins_unread '/a drop-in changes \$UNIT_NAME/d' read_back_fails dropin 'a drop-in changes'
     mutant fragment_unread '/systemd runs another unit file/d' read_back_fails fragment 'another unit file'
     mutant log_uncut 's/ \| cut -c "1-\$LOG_LINE_BYTES"//' read_back_fails dies 'does not answer'
@@ -838,7 +1251,7 @@ run_mutants() {
     mutant marker_left 's/"\$EXPORT_DIR" "\$MARKER"\)/"$EXPORT_DIR")/; /^uninstall_all\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' uninstall_removes_all 0
     mutant left_pid_unread '/a Tetragon process is left/d' uninstall_reads_back pid 'process is left'
     mutant left_process_unread '/a process of \$INSTALL_DIR is left/d' uninstall_reads_back process 'a process of'
-    mutant uninstall_ancestors_unchecked '/^uninstall_all\(\)/,/^\}/{ /refuse_unsafe_ancestors/d }' uninstall_unsafe_library_refused
+    mutant uninstall_ancestors_unchecked '/^uninstall_all\(\)/,/^\}/{ /refuse_unsafe_ancestors/d }' uninstall_unsafe_directory_refused usr/local/lib/ostyr
     mutant root_unchecked '/^\[ "\$\(id -u\)" -eq 0 \]/d' not_root_refused
     mutant lock_dropped '/^    \/usr\/bin\/flock -n 9/d' lock_refused held 'is running'
     mutant lock_directory_unchecked '/^    check_directory "\$LOCK_DIR" 700/d' lock_refused open 'is not a root 0700 directory'
@@ -849,6 +1262,11 @@ run_mutants() {
     mutant stage_digest_unchecked '/does not have the pinned SHA-256/d' stage_script_refuses byte
     mutant stage_directory_reused 's/^mkdir -m 0700 -- "\$1" \|\| .*/mkdir -p "$1"/' stage_script_refuses existing
     mutant stage_left_behind '/^trap cleanup EXIT/d' stage_script_refuses byte
+    mutant stage_arguments_unchecked '/\|\| fail "\$USAGE"/d' stage_script_usage
+    mutant stage_pin_unchecked '/is not a regular file of at most/d' stage_script_refuses pin-link
+    mutant stage_pin_size_unchecked 's/ \&\& \[ "\$\(stat -c %s "\$1"\)" -le "\$MAX_PIN_BYTES" \]//' stage_script_refuses pin-big
+    mutant stage_count_unchecked '/is not a number of objects/d' stage_script_refuses count
+    mutant stage_path_kept '/^PATH=/d' fixed_environment
     mutant stage_plain_http 's/--proto =https --proto-redir =https //' stage_script_downloads
     mutant stage_pin_url_unchecked '/^\s*\[ "\$\{lines\[1\]\}" = /d' stage_script_refuses url
     MUTATED_FILE=tetragon.service
@@ -858,6 +1276,21 @@ run_mutants() {
     mutant server_on_the_network 's/unix:\/\/\/run\/ostyr-tetragon\/tetragon.sock/localhost:54321/' unit_is_closed
     mutant memory_limit_dropped '/^MemoryMax=/d' unit_limits_are_the_measured_ones
     mutant rotation_small 's/max-size-mb 50/max-size-mb 10/' unit_limits_are_the_measured_ones
+    mutant kprobe_replaced 's/--export-allowlist "\{\\"event_set\\":\[\\"PROCESS_KPROBE/--export-allowlist "{\\"event_set\\":[\\"PROCESS_EXIT/' unit_is_the_reviewed_one
+    mutant policy_directory_moved 's/tetragon-policies/policies/' unit_is_the_reviewed_one
+    mutant tasks_limit_dropped '/^TasksMax=/d' unit_is_the_reviewed_one
+    mutant agent_order_dropped '/^Before=/d' unit_is_the_reviewed_one
+    mutant wanted_by_another 's/^WantedBy=.*/WantedBy=rescue.target/' unit_is_the_reviewed_one
+    mutant any_user_exported 's/,\\"cel_expression\\":\[[^]]*\]//' unit_keeps_user_text_out
+    mutant another_user_exported 's/uid == 0u/uid == 1000u/' unit_keeps_user_text_out
+    mutant uid_test_reversed 's/uid == 0u/uid != 0u/' unit_keeps_user_text_out
+    mutant process_arguments_exported 's/process\.arguments,//' unit_keeps_user_text_out
+    mutant process_directory_exported 's/process\.cwd,//' unit_keeps_user_text_out
+    mutant parent_arguments_exported 's/parent\.arguments,//' unit_keeps_user_text_out
+    mutant parent_directory_exported 's/,parent\.cwd//' unit_keeps_user_text_out
+    mutant fields_included 's/EXCLUDE/INCLUDE/' unit_keeps_user_text_out
+    mutant fields_of_kprobes_exported 's/--field-filters "\{\\"event_set\\":\[\\"PROCESS_KPROBE\\",/--field-filters "{\\"event_set\\":[/' unit_keeps_user_text_out
+    mutant fields_of_execs_exported 's/PROCESS_KPROBE\\",\\"PROCESS_EXEC/PROCESS_KPROBE/' unit_keeps_user_text_out
     mutant liveness_key_added 's/ExecMainPID tetragon/ExecMainPID,NRestarts tetragon/' unit_matches_the_agent
     mutant liveness_program_moved 's/\^\/usr\/bin\/systemctl/^\/bin\/systemctl/' unit_matches_the_agent
     MUTATED_FILE=file-integrity.sh
