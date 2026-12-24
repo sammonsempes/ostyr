@@ -152,6 +152,8 @@ fn broken_session() -> Result<(FrameSession, Rig), TestError> {
             channel,
             last_sent: NOW,
             last_valid: NOW,
+            untaken: 0,
+            waiting_since: NOW,
             winding: None,
         })),
     };

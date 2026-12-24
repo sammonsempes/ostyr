@@ -7,6 +7,10 @@ use crate::commands::{commands_files_of, open_commands};
 use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::cost::{cost_files_of, open_cost};
 #[cfg(unix)]
+use crate::deployments::{deployments_files_of, deployments_startup, open_deployments};
+#[cfg(windows)]
+use crate::deployments_unsupported::{deployments_files_of, DeploymentsRuntime};
+#[cfg(unix)]
 use crate::desktop_claim::start_claims_when_open;
 use crate::error::RuntimeError;
 use crate::events::{events_file_of, open_events};
@@ -169,6 +173,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let desktop_files = remote_desktop_files_of(&loaded.settings, &modules)?;
+    let deployments_files = deployments_files_of(&loaded.settings, &modules)?;
     let shell_files = shell_open_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
@@ -294,6 +299,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             keep_role_live(runtime.release.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.policy.as_ref(), module_file, &files.keys)?,
             keep_role_live(runtime.shell.as_ref(), module_file, &files.keys)?,
+            keep_role_live(runtime.deploy.as_ref(), module_file, &files.keys)?,
             keep_approval_live(runtime.approval.as_ref())?,
         )),
         _ => None,
@@ -329,6 +335,18 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
         )),
         _ => None,
     };
+    #[cfg(unix)]
+    let deployments = deployments_files
+        .as_ref()
+        .zip(commands.as_ref())
+        .map(|(files, issuer)| open_deployments(files, issuer, &tenant, &loaded.name, &listener));
+    #[cfg(unix)]
+    let _deployments_live = match (&deployments, &deployments_files) {
+        (Some(runtime), Some(files)) => Some(keep_live(&runtime.file, &files.deployments)?),
+        _ => None,
+    };
+    #[cfg(windows)]
+    let deployments = deployments_files.as_ref().map(|_files| DeploymentsRuntime);
     #[cfg(windows)]
     let shell_open = shell_files.as_ref().map(|_files| ShellOpenRuntime);
     #[cfg(windows)]
@@ -392,6 +410,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             cost: cost.as_ref(),
             phishing: phishing.as_ref(),
             remote_desktop: remote_desktop.as_ref(),
+            deployments: deployments.as_ref(),
             shell_open: shell_open.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
@@ -417,6 +436,10 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
     if let Some(runtime) = &phishing {
         startup_reloads.push(phishing_startup(listener.clone(), runtime.clone()));
     }
+    #[cfg(unix)]
+    if let Some(runtime) = &deployments {
+        startup_reloads.push(deployments_startup(runtime));
+    }
     run_loaded(
         Path::new(module_file),
         loaded,
@@ -432,6 +455,7 @@ pub async fn run_on(arguments: &[String], listener: SharedListener) -> Result<()
             intel_selected: intel.is_some(),
             cost_selected: cost.is_some(),
             remote_desktop_selected: remote_desktop.is_some(),
+            deployments_selected: deployments.is_some(),
         }),
         listener,
         Some(log),

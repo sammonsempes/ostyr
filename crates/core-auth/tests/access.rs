@@ -671,17 +671,19 @@ fn an_out_of_range_time_saturates_the_marker() -> TestResult {
 
 
 #[test]
-fn custom_roles_holding_only_update_or_change_policy_require_mfa() -> TestResult {
+fn custom_roles_holding_only_a_privileged_permission_require_mfa() -> TestResult {
     let text = r#"[
         {"name":"pusher","permissions":["command.update"]},
         {"name":"policer","permissions":["command.change_policy"]},
         {"name":"approver","permissions":["command.approve"]},
+        {"name":"deployer","permissions":["deployment.run"]},
+        {"name":"viewer","permissions":["deployment.read"]},
         {"name":"pinger","permissions":["command.ping"]}
     ]"#;
     let catalog = load_catalog(text.as_bytes())?;
-    ["pusher", "policer", "approver"]
+    ["pusher", "policer", "approver", "deployer"]
         .iter()
         .for_each(|name| assert!(requires_mfa(&catalog, &roles(&[name])), "{name}"));
-    assert!(!requires_mfa(&catalog, &roles(&["pinger"])));
+    assert!(!requires_mfa(&catalog, &roles(&["pinger", "viewer"])));
     Ok(())
 }

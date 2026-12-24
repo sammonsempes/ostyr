@@ -85,6 +85,10 @@ pub const PERMISSION_COMMAND_CHANGE_POLICY: &str = "command.change_policy";
 pub const PERMISSION_COMMAND_APPROVE: &str = "command.approve";
 
 
+/// An install runs as root or SYSTEM on every device of the wave.
+pub const PERMISSION_DEPLOYMENT_RUN: &str = "deployment.run";
+
+
 pub const PERMISSION_RESPONSE_EXECUTE: &str = "response.execute";
 
 
@@ -124,7 +128,7 @@ pub const MAX_ROLE_PERMISSIONS: usize = 128;
 pub const MAX_ROLE_NAME_BYTES: usize = 64;
 
 
-pub const PRIVILEGED_PERMISSIONS: [&str; 7] = [
+pub const PRIVILEGED_PERMISSIONS: [&str; 8] = [
     PERMISSION_USERS_MANAGE,
     PERMISSION_CONFIG_MANAGE,
     PERMISSION_ROLES_MANAGE,
@@ -132,6 +136,7 @@ pub const PRIVILEGED_PERMISSIONS: [&str; 7] = [
     PERMISSION_COMMAND_UPDATE,
     PERMISSION_COMMAND_CHANGE_POLICY,
     PERMISSION_COMMAND_APPROVE,
+    PERMISSION_DEPLOYMENT_RUN,
 ];
 
 

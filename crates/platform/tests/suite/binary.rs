@@ -932,7 +932,7 @@ fn metrics_line(dir: &Path) -> Result<String, TestError> {
 }
 
 
-fn edit_then_watch(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &str) -> Result<String, TestError> {
+pub fn edit_then_watch(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &str) -> Result<String, TestError> {
     let mut running = guarded_start(module_file)?;
     let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
     address_of(&mut reader)?;

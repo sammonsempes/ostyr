@@ -1,6 +1,7 @@
 """WebSocket client of live-terminal-record.sh: <port> <bearer token> <session id> <scenario>."""
 
 import base64
+import hashlib
 import os
 import re
 import socket
@@ -166,19 +167,125 @@ def slow_typing():
     client.finish()
 
 
-def paste(message, count):
+def typeblind():
+    """Types without waiting for a prompt that a frozen disk never lets through."""
+    client = Client()
+    for _ in range(12):
+        client.type(b"touch /tmp/blind-ran\n")
+        time.sleep(0.5)
+    client.finish(30)
+
+
+def paste(message, count, pause=0):
+    """Random bytes to a program that writes them down; sent.bin is what was pasted, and the setup line is the input before it."""
     client = ready()
-    total = message * count
-    client.type(b"cd; stty raw -echo; dd bs=%d count=%d iflag=fullblock of=paste.bin 2>/dev/null; stty sane; echo got-$(stat -c %%s paste.bin)\n" % (min(message, 64), total // min(message, 64)))
-    time.sleep(1.5)
+    total, block = message * count, min(message, 64)
+    content = os.urandom(total)
+    with open(os.environ.get("SENT", "/dev/null"), "wb") as kept:
+        kept.write(content)
+    setup = b"cd; stty raw -echo; dd bs=%d count=%d iflag=fullblock of=paste.bin 2>/dev/null; stty sane; echo got-$(stat -c %%s paste.bin)\n"
+    client.type(setup % (block, total // block))
+    time.sleep(float(os.environ.get("HOLD", "1.5")))
     began = time.time()
-    sent = sum(client.type(b"p" * message) for _ in range(count))
+    open(os.environ.get("PASTING", "/dev/null"), "w").close()
+    sent = 0
+    for place in range(0, total, message):
+        sent += client.type(content[place : place + message])
+        time.sleep(pause)
     say(f"pasted {sent} of {count} messages of {message} bytes in {time.time() - began:.2f} s")
-    say(f"whole paste echoed back: {client.wait(rb'got-%d' % total, 25)}")
+    say(f"whole paste read: {client.wait(rb'got-%d' % total, 120)} after {time.time() - began:.2f} s")
+    say(f"sha256 pasted {hashlib.sha256(content).hexdigest()}")
     if not ENDS:
         client.send(2, b"\2")
     client.finish()
-    say(repr(bytes(SEEN[-120:])))
+
+
+def keys():
+    client = ready()
+    client.type(b"stty -echo; exec cat\n")
+    time.sleep(1)
+    times = []
+    for number in range(int(os.environ.get("KEYS", "200"))):
+        mark = b"k%03d" % number
+        began = time.time()
+        client.type(mark + b"\n")
+        client.wait(mark, 5)
+        times.append((time.time() - began) * 1000)
+        time.sleep(float(os.environ.get("KEY_PAUSE", "0")))
+    times.sort()
+    say(f"echo of a key in ms: median {times[len(times) // 2]:.1f} p95 {times[len(times) * 95 // 100]:.1f} max {times[-1]:.1f}")
+    client.send(2, b"\2")
+    client.finish()
+
+
+def sleeping():
+    """A program that reads nothing."""
+    client = ready()
+    client.type(b"stty raw -echo; sleep 100\n")
+    time.sleep(1)
+    began = time.time()
+    sent = sum(client.type(b"p" * 65536) for _ in range(int(os.environ.get("COUNT", "16"))))
+    client.finish(90)
+    say(f"{sent} messages, ended {time.time() - began:.1f} s after the first")
+
+
+def echoing():
+    client = ready()
+    client.type(b"stty raw -echo; cat\n")
+    time.sleep(1)
+    base, count = len(SEEN), int(os.environ.get("COUNT", "16"))
+    content = os.urandom(65536 * count)
+    began = time.time()
+    typist = threading.Thread(target=lambda: [client.type(content[place : place + 65536]) for place in range(0, len(content), 65536)], daemon=True)
+    typist.start()
+    limit = time.time() + 180
+    told = 0
+    while time.time() < limit and len(SEEN) - base < len(content) and not ENDS:
+        time.sleep(0.05)
+        if time.time() - began > told:
+            say(f"{len(SEEN) - base} bytes back")
+            told += 1
+    same = bytes(SEEN[base : base + len(content)]) == content
+    say(f"echoed {len(SEEN) - base} of {len(content)} in {time.time() - began:.1f} s, the same bytes: {same}, ends {ENDS}")
+    client.send(2, b"\2")
+    client.finish()
+
+
+def digesting():
+    """20 MiB read by a program that answers with their digest."""
+    client = ready()
+    content = os.urandom(65536 * int(os.environ.get("COUNT", "320")))
+    client.type(b"stty raw -echo; head -c %d | sha256sum; stty sane\n" % len(content))
+    time.sleep(1.5)
+    for _ in range(1200):
+        if not os.environ.get("BARRIER") or os.path.exists(os.environ["BARRIER"]):
+            break
+        time.sleep(0.1)
+    began = time.time()
+    say(f"started at {began:.2f}")
+    for place in range(0, len(content), 65536):
+        client.type(content[place : place + 65536])
+    whole = client.wait(hashlib.sha256(content).hexdigest().encode(), 300)
+    say(f"digest of {len(content)} bytes the same: {whole} after {time.time() - began:.1f} s")
+    client.send(2, b"\2")
+    client.finish()
+
+
+def resizing():
+    """A paste with a thousand resizes a second beside it, or RATE of them."""
+    client, rate = ready(), int(os.environ.get("RATE", "1000"))
+    client.type(b"cd; stty raw -echo; dd bs=64 count=16384 iflag=fullblock of=paste.bin 2>/dev/null; stty sane; echo got-$(stat -c %s paste.bin)\n")
+    time.sleep(1.5)
+    began = time.time()
+    for turn in range(5000):
+        if turn % 300 == 0 and turn < 4800:
+            client.type(b"p" * 65536)
+        if ENDS or not client.resize(80 + turn % 2, 24):
+            break
+        time.sleep(max(0.0, began + turn / rate - time.time()))
+    say(f"{turn + 1} resizes in {time.time() - began:.1f} s, whole paste read: {client.wait(rb'got-1048576', 60)}")
+    client.send(2, b"\2")
+    client.finish()
 
 
 def flood_output():
@@ -196,8 +303,13 @@ def markers():
 
 
 def leave(step):
-    pauses = {"at-join": 0.0, "at-reserve": 0.005, "at-header": 0.03, "mid": 2.0, "close": 0.0}
+    pauses = {"at-join": 0.0, "at-reserve": 0.005, "at-header": 0.03, "early": 1.0, "mid": 2.0, "close": 0.0, "paste": 0.2}
     client = Client()
+    if step == "paste":
+        client.wait(rb"[$#] ")
+        client.type(b"cd; stty raw -echo; cat | (sleep 3; cat >paste.bin)\n")
+        time.sleep(1)
+        threading.Thread(target=lambda: [client.type(b"p" * 65536) for _ in range(320)], daemon=True).start()
     if step == "close":
         client.wait(rb"[$#] ")
         client.type(b"exit\n")
@@ -211,11 +323,13 @@ def leave(step):
         say("the server had closed already")
 
 
+PASTES = {"paste-large": (65536, 16), "paste-huge": (65536, 320), "paste-small": (8, 500), "paste-paced": (65536, 320, 0.02)}
+PLAIN = [typeblind, keys, sleeping, echoing, digesting, resizing, shell, idle, typing, slow_typing, flood_output, markers]
+
+
 if SCENARIO.startswith("leave-"):
     leave(SCENARIO.removeprefix("leave-"))
-elif SCENARIO == "paste-large":
-    paste(65536, 16)
-elif SCENARIO == "paste-small":
-    paste(8, 500)
+elif SCENARIO in PASTES:
+    paste(*PASTES[SCENARIO])
 else:
-    {"shell": shell, "idle": idle, "typing": typing, "slow-typing": slow_typing, "flood-output": flood_output, "markers": markers}[SCENARIO]()
+    {play.__name__.replace("_", "-"): play for play in PLAIN}[SCENARIO]()

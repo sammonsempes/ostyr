@@ -24,6 +24,14 @@ mod cost;
 #[cfg(unix)]
 mod cut_migration;
 #[cfg(unix)]
+mod deployments;
+#[cfg(unix)]
+mod deployments_advance;
+#[cfg(unix)]
+mod deployments_site;
+#[cfg(unix)]
+mod deployments_wiring;
+#[cfg(unix)]
 mod desktop_claim;
 #[cfg(unix)]
 mod events;
@@ -71,6 +79,8 @@ mod terminal_bridge;
 mod terminal_caps;
 #[cfg(unix)]
 mod terminal_record;
+#[cfg(unix)]
+mod terminal_register;
 #[cfg(unix)]
 mod terminal_socket;
 #[cfg(unix)]

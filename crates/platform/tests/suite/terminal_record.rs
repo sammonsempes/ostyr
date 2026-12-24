@@ -1,10 +1,13 @@
 use crate::commands::{audit_text, Site};
 use crate::commands_site::{capture, logged};
 use crate::shell_open::{production_path_of, shell_site};
+use crate::terminal_bridge::{bridge_after_a_step_back, stalled_bridge, stalled_bridge_ends, SteppedBridge};
+use crate::terminal_register::{held, sql_store};
 use crate::terminal_socket::{frame, frame_declaring, rig, typed, BINARY, CONTINUATION, PING};
 use crate::types::{CloseAnswer, Recorded, Refuse, RegisterSeen, TestError, TestResult};
 use core_api::server::new_listener;
 use core_config::reload::{open_engine, ReloadEngine};
+use core_pg::error::PgError;
 use platform::command_approval::policy_state;
 use platform::terminal_bridge::BridgeError;
 use platform::terminal_caps::{
@@ -12,8 +15,9 @@ use platform::terminal_caps::{
     SessionTerms, STATE_RECORDED,
 };
 use platform::terminal_record::{
-    agent_event, audit_session, client_event, next_event, pool_busy, pump_event, record_session, recorder_parts, reserve_once, resize_item,
-    row_outcome, say_farewell, seconds_of, session_policy, show, Farewell, RecordError, RecorderParts, Source, RECORDER_LOST,
+    agent_event, audit_session, client_event, last_look, next_event, open_apart, opened_in_time, pool_busy, pump_event, record_session,
+    recorder_parts, reserve_once, resize_item, row_outcome, say_farewell, seconds_of, session_policy, show, Farewell, RecordError, RecorderParts,
+    Source, RECORDER_LOST,
 };
 use platform::terminal_socket::{terminal_channels, PumpEnd, PumpEnds, SessionSide};
 use platform::terminal_wire::ClientItem;
@@ -25,7 +29,7 @@ use remote_shell::recorder::start_recorder;
 use remote_shell::recorder_model::{RecorderSlots, MAX_RECORDER_THREADS};
 use remote_shell::recording::{read_recording, Direction, Limits, Recording, DEFAULT_MAX_RECORDING_BYTES};
 use remote_shell::recording_files::open_recording_dir;
-use remote_shell::recording_files_model::{StartFault, RECORDING_BUDGET_BYTES_PER_TENANT};
+use remote_shell::recording_files_model::{FilesError, StartFault, RECORDING_BUDGET_BYTES_PER_TENANT};
 use remote_shell::recording_start::open_recording;
 use remote_shell::session::CloseReason;
 use remote_shell::store_model::{Cell, Param, Statement};
@@ -33,10 +37,11 @@ use remote_shell::types::{SharedStore, StoreFuture};
 use std::fs::{self, File, Permissions};
 use std::future::pending;
 use std::io::{self, ErrorKind, Write};
+use std::mem::discriminant;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver as GateReceiver, Sender as GateSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
@@ -90,6 +95,10 @@ const FORWARD_LIMIT: Duration = Duration::from_secs(10);
 const ROW_LIMIT: Duration = Duration::from_secs(20);
 
 
+/// What one write to the recording disk may take, the file's creation included.
+const DISK_LIMIT: Duration = Duration::from_secs(5);
+
+
 const RETRIES: usize = 40;
 
 
@@ -100,6 +109,10 @@ const SECOND: Duration = Duration::from_secs(1);
 
 
 const QUEUED: usize = 32;
+
+
+/// The window holds the first tick and these.
+const KEYS_THAT_LEAVE: usize = 3;
 
 
 const ROOM: usize = 100;
@@ -1121,37 +1134,49 @@ async fn a_send_the_agent_side_refuses_leaves_the_reason_to_the_bridge() -> Test
 }
 
 
-/// Panics with a payload no log and no row may show: as the file is made, after a refused start, once it exists, and on a clock stepped back.
+/// A session clock whose first reading panics on the recorder's thread, with a payload no log and no row may show.
+fn breaks_its_clock(bench: &mut Bench, after: u64) -> TestResult {
+    let (joined, side) = bench.session.take().ok_or("no session")?;
+    let calls = AtomicU64::new(0);
+    let broken = Joined {
+        clock: Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                resume_unwind(Box::new(MARKER));
+            }
+            after
+        }),
+        ..joined
+    };
+    bench.session = Some((broken, side));
+    Ok(())
+}
+
+
+/// An open that panics is a refusal both sides hear; a recorder that panics after a refused start, once the file exists, or on a clock stepped back is lost, and the row closes all the same.
 #[tokio::test]
 async fn a_panicked_recorder_closes_the_row_with_fixed_text() -> TestResult {
-    for (refused, later, stepped) in [(false, false, false), (true, true, false), (false, true, false), (false, false, true)] {
+    let mut unopened = bench()?;
+    unopened.parts.open = Arc::new(|_dir, _reserved| resume_unwind(Box::new(MARKER)));
+    let refused_run = started(&mut unopened)?;
+    let outcome = outcome_of(refused_run).await?;
+    assert_eq!(outcome.reason, CloseReason::RecordingFailed);
+    assert!(!format!("{outcome:?}").contains(MARKER));
+    assert_eq!(closes(&unopened), [bare("recording_failed", None)]);
+    assert_eq!(unopened.agent_end.try_recv()?, CloseReason::RecordingFailed);
+    let told_pump = pump_of(&mut unopened)?;
+    assert!(told_pump.output.recv().await.is_none());
+    assert_eq!(told_pump.end.try_recv()?, CloseReason::RecordingFailed);
+
+    for (refused, clock_after) in [(true, START), (false, START), (false, START - 1)] {
         let (_guard, buffer) = capture();
         let mut bench = bench()?;
-        if stepped {
-            bench.clock.store(START - 1, Ordering::SeqCst);
-        }
         if refused {
             bench.parts.open = Arc::new(|_dir, _reserved| Err(StartFault::NotOpen));
         }
-        if later {
-            let (joined, side) = bench.session.take().ok_or("no session")?;
-            let calls = AtomicU64::new(0);
-            let broken = Joined {
-                clock: Arc::new(move || {
-                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        resume_unwind(Box::new(MARKER));
-                    }
-                    START
-                }),
-                ..joined
-            };
-            bench.session = Some((broken, side));
-        } else {
-            bench.parts.open = Arc::new(|_dir, _reserved| resume_unwind(Box::new(MARKER)));
-        }
+        breaks_its_clock(&mut bench, clock_after)?;
         let handle = started(&mut bench)?;
         assert!(matches!(finished(handle).await?, Err(RecordError::Lost)));
-        let bytes = (later && !refused).then_some(DEFAULT_MAX_RECORDING_BYTES as i64);
+        let bytes = (!refused).then_some(DEFAULT_MAX_RECORDING_BYTES as i64);
         assert_eq!(closes(&bench), [bare("recording_failed", bytes)]);
         let told = refused.then_some(CloseReason::RecordingFailed);
         assert_eq!(bench.agent_end.await.ok(), told);
@@ -1172,7 +1197,7 @@ async fn a_panicked_recorder_closes_the_row_with_fixed_text() -> TestResult {
 async fn a_lost_row_that_stays_open_is_named_and_audited() -> TestResult {
     let (_guard, buffer) = capture();
     let mut bench = bench()?;
-    bench.parts.open = Arc::new(|_dir, _reserved| resume_unwind(Box::new(MARKER)));
+    breaks_its_clock(&mut bench, START)?;
     bench.parts.store = store_with(&bench.register, |_before| Err(busy()));
     drop(bench.slot.take());
     let handle = started(&mut bench)?;
@@ -1208,6 +1233,249 @@ async fn the_slot_is_held_until_the_recorder_returns() -> TestResult {
     reached(|| live_count(&table) == 0).await?;
     assert_eq!(locked(&register).closes.len(), 1);
     Ok(())
+}
+
+
+/// A frozen disk: the creation of the file has begun and does not return before the test lets go of `release`.
+struct FrozenOpen {
+    entered: GateReceiver<()>,
+    release: Option<GateSender<()>>,
+    returned: Arc<AtomicBool>,
+    made: Arc<AtomicBool>,
+}
+
+
+/// Puts the bench's own open behind a gate; it runs once the gate is dropped, as `openat` does once the disk is back.
+fn frozen_open(bench: &mut Bench) -> FrozenOpen {
+    let (entered_sender, entered) = channel();
+    let (release, held) = channel::<()>();
+    let gate = Mutex::new(held);
+    let (returned, made) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (returns, makes, inner) = (Arc::clone(&returned), Arc::clone(&made), Arc::clone(&bench.parts.open));
+    bench.parts.open = Arc::new(move |dir, reserved| {
+        entered_sender.send(()).map_err(|_gone| StartFault::NotOpen)?;
+        let thawed = locked(&gate).recv_timeout(HANG_GUARD).is_err();
+        let opened = inner(dir, reserved);
+        makes.store(thawed && opened.is_ok(), Ordering::SeqCst);
+        returns.store(true, Ordering::SeqCst);
+        opened
+    });
+    FrozenOpen {
+        entered,
+        release: Some(release),
+        returned,
+        made,
+    }
+}
+
+
+async fn open_blocked(frozen: &FrozenOpen) -> TestResult {
+    let entered = &frozen.entered;
+    let seen = AtomicBool::new(false);
+    reached(|| seen.fetch_or(entered.try_recv().is_ok(), Ordering::SeqCst) || seen.load(Ordering::SeqCst)).await
+}
+
+
+/// Real time for the recorder's thread to act on the paused clock, were it to act too early.
+async fn a_few_turns() {
+    for _turn in 0..QUEUED {
+        std::thread::sleep(TURN);
+        yield_now().await;
+    }
+}
+
+
+fn slots_held(bench: &Bench) -> usize {
+    *locked(&bench.parts.slots.held)
+}
+
+
+/// The disk comes back: the open returns, and its thread gives back the session's place last.
+async fn thawed(bench: &Bench, frozen: &mut FrozenOpen) -> TestResult {
+    drop(frozen.release.take());
+    reached(|| frozen.returned.load(Ordering::SeqCst)).await?;
+    reached(|| live_count(&bench.table) == 0 && slots_held(bench) == 0).await
+}
+
+
+/// The disk is frozen at the join: 5 s later, not before, both sides hear why and the row is closed bare, all with the open still blocked. What was typed meanwhile goes nowhere.
+#[tokio::test(start_paused = true)]
+async fn an_open_that_never_returns_ends_the_session_at_its_deadline() -> TestResult {
+    let mut bench = bench()?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    pump_of(&mut bench)?.input.send(client_data("blind")).await?;
+    open_blocked(&frozen).await?;
+    advance(DISK_LIMIT - TURN).await;
+    a_few_turns().await;
+    assert!(bench.agent_end.try_recv().is_err() && pump_of(&mut bench)?.end.try_recv().is_err());
+    assert!(closes(&bench).is_empty() && !handle.is_finished());
+    advance(TURN + TURN).await;
+    let outcome = outcome_of(handle).await?;
+    assert_eq!(
+        (outcome.reason, outcome.row),
+        (CloseReason::RecordingFailed, RowClose::Closed { attempts: 1 })
+    );
+    assert!(outcome.start_refusal.is_some_and(|text| text.contains("TimedOut")));
+    assert_eq!(bench.agent_end.try_recv()?, CloseReason::RecordingFailed);
+    assert_eq!(pump_of(&mut bench)?.end.try_recv()?, CloseReason::RecordingFailed);
+    assert_eq!(closes(&bench), [bare("recording_failed", None)]);
+    assert!(bench.input.try_recv().is_err());
+    assert!(!frozen.returned.load(Ordering::SeqCst));
+    drop(bench.slot.take());
+    thawed(&bench, &mut frozen).await?;
+    assert_eq!(closes(&bench).len(), 1);
+    Ok(())
+}
+
+
+/// The production open succeeds once the disk is back, with nobody left to record: its empty file goes.
+#[tokio::test(start_paused = true)]
+async fn a_file_made_too_late_is_removed() -> TestResult {
+    let site = shell_site().await?;
+    let mut bench = bench()?;
+    on_production_parts(&mut bench, &site, true)?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    advance(DISK_LIMIT + TURN).await;
+    assert_eq!(outcome_of(handle).await?.reason, CloseReason::RecordingFailed);
+    drop(bench.slot.take());
+    thawed(&bench, &mut frozen).await?;
+    assert!(frozen.made.load(Ordering::SeqCst));
+    assert_eq!(fs::read_dir(site.dir.path().join("recordings"))?.count(), 0);
+    Ok(())
+}
+
+
+/// The late file goes first, the place last: a thread held at the table's lock has already removed the file.
+#[tokio::test(start_paused = true)]
+async fn the_place_is_given_back_after_the_late_file_is_gone() -> TestResult {
+    let site = shell_site().await?;
+    let mut bench = bench()?;
+    on_production_parts(&mut bench, &site, true)?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    advance(DISK_LIMIT + TURN).await;
+    outcome_of(handle).await?;
+    drop(bench.slot.take());
+    let table = locked(&bench.table.live);
+    drop(frozen.release.take());
+    let directory = site.dir.path().join("recordings");
+    let gone = (0..TURNS).any(|_turn| {
+        std::thread::sleep(TURN);
+        frozen.returned.load(Ordering::SeqCst) && fs::read_dir(&directory).is_ok_and(|found| found.count() == 0)
+    });
+    assert!(gone && table.len() == 1);
+    Ok(())
+}
+
+
+/// The late answer is that the file exists: it belongs to an earlier recording and keeps its bytes and its date.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_recording_survives_a_late_refusal() -> TestResult {
+    let mut bench = bench()?;
+    let path = recording_path(&bench);
+    fs::write(&path, OLD_FILE)?;
+    let long_ago = UNIX_EPOCH + SECOND;
+    File::options().write(true).open(&path)?.set_modified(long_ago)?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    advance(DISK_LIMIT + TURN).await;
+    assert_eq!(outcome_of(handle).await?.reason, CloseReason::RecordingFailed);
+    drop(bench.slot.take());
+    thawed(&bench, &mut frozen).await?;
+    assert!(!frozen.made.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&path)?, OLD_FILE);
+    assert_eq!(fs::metadata(&path)?.modified()?, long_ago);
+    Ok(())
+}
+
+
+/// The session is over and told, its bridge gone: the blocked thread alone keeps the place in the caps and the recorder slot.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_open_keeps_its_place_in_the_caps() -> TestResult {
+    let mut bench = bench()?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    drop(bench.slot.take());
+    advance(DISK_LIMIT + TURN).await;
+    outcome_of(handle).await?;
+    assert_eq!((live_count(&bench.table), slots_held(&bench)), (1, 1));
+    thawed(&bench, &mut frozen).await
+}
+
+
+/// Whoever ran `record_session` is gone while the disk is frozen: the recorder still ends the session and closes the row.
+#[tokio::test(start_paused = true)]
+async fn a_recorder_left_alone_with_a_blocked_open_still_closes_the_row() -> TestResult {
+    let mut bench = bench()?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    handle.abort();
+    reached(|| handle.is_finished()).await?;
+    advance(DISK_LIMIT + TURN).await;
+    let register = Arc::clone(&bench.register);
+    reached(|| !locked(&register).closes.is_empty()).await?;
+    assert_eq!(closes(&bench), [bare("recording_failed", None)]);
+    assert_eq!(bench.agent_end.try_recv()?, CloseReason::RecordingFailed);
+    drop(bench.slot.take());
+    thawed(&bench, &mut frozen).await
+}
+
+
+/// An answer already there when the deadline passes is used, one that is not is a refusal, and nobody can answer after the last look.
+#[tokio::test(start_paused = true)]
+async fn an_answer_sent_as_the_deadline_passes_is_used() -> TestResult {
+    let bench = bench()?;
+    let scope = core_pg::scope::tenant_scope(TENANT)?;
+    let (_header, slot) = reserve_once(&bench.parts, &scope, SESSION).await?;
+    let recording = open_recording(&bench.parts.dir, slot)?;
+    let (sender, mut opened) = oneshot::channel();
+    assert!(sender.send(Ok(recording)).is_ok());
+    let used = last_look(&mut opened)?;
+    let (again, expired) = oneshot::channel();
+    assert!(again.send(Ok(used)).is_ok());
+    assert!(opened_in_time(expired, Instant::now(), SESSION).await.is_ok());
+
+    let (late, mut unanswered) = oneshot::channel();
+    assert!(matches!(
+        last_look(&mut unanswered),
+        Err(StartFault::Files(FilesError::Create(ErrorKind::TimedOut)))
+    ));
+    assert!(late.send(Err(StartFault::NotOpen)).is_err());
+    let (_silent, waited) = oneshot::channel();
+    let begun = Instant::now();
+    let refused = opened_in_time(waited, begun + DISK_LIMIT, SESSION).await;
+    assert!(matches!(refused, Err(StartFault::Files(FilesError::Create(ErrorKind::TimedOut)))));
+    assert!(begun.elapsed() >= DISK_LIMIT);
+    Ok(())
+}
+
+
+/// The open's thread panicked: one error with the fixed text and the session, and never the words of the panic.
+#[tokio::test]
+async fn a_panicked_open_is_one_error_with_fixed_text() -> TestResult {
+    let (_guard, buffer) = capture();
+    let mut bench = bench()?;
+    bench.parts.open = Arc::new(|_dir, _reserved| resume_unwind(Box::new(MARKER)));
+    let scope = core_pg::scope::tenant_scope(TENANT)?;
+    let (_header, slot) = reserve_once(&bench.parts, &scope, SESSION).await?;
+    let place = bench.slot.take().ok_or("no slot")?;
+    let opened = open_apart(&bench.parts, slot, SESSION, place);
+    let refused = opened_in_time(opened, Instant::now() + HANG_GUARD, SESSION).await;
+    assert!(matches!(refused, Err(StartFault::Files(FilesError::Create(ErrorKind::Other)))));
+    let log = logged(&buffer);
+    assert_eq!(log.matches("terminal_recorder_lost").count(), 1, "{log}");
+    assert!(
+        log.contains("ERROR") && log.contains(RECORDER_LOST) && log.contains(SESSION) && !log.contains(MARKER),
+        "{log}"
+    );
+    reached(|| slots_held(&bench) == 0).await
 }
 
 
@@ -1410,10 +1678,26 @@ async fn a_row_found_closed_is_no_failure_and_any_other_refusal_is_kept() -> Tes
     };
     assert!(row_outcome(Err(BridgeError::Row(closed))).is_ok());
     assert!(logged(&buffer).contains("already_closed"));
-    assert!(matches!(
-        row_outcome(Err(BridgeError::Row(busy()))),
-        Err(StoreError::Lease(alerts::error::StoreError::Busy))
-    ));
+    let named = || SESSION.to_owned();
+    let refusals = [
+        StoreError::Unknown { session_id: named() },
+        StoreError::CloseBeforeOpen { session_id: named() },
+        StoreError::RecordingMismatch { session_id: named() },
+        StoreError::TenantMismatch,
+        StoreError::Invalid { field: "session_id" },
+        StoreError::OutOfRange { field: "bytes" },
+        StoreError::BadRow { column: "closed_at" },
+        StoreError::StoredValue { field: "close_reason" },
+        StoreError::Pg(PgError::StatementTimeout { seconds: 1 }),
+        busy(),
+    ];
+    for refusal in refusals {
+        let (variant, text) = (discriminant(&refusal), refusal.to_string());
+        let kept = row_outcome(Err(BridgeError::Row(refusal)))
+            .err()
+            .ok_or_else(|| format!("accepted: {text}"))?;
+        assert_eq!((discriminant(&kept), kept.to_string()), (variant, text));
+    }
     let scope = core_pg::scope::tenant_scope("").err().ok_or("an empty tenant was accepted")?;
     let shown = scope.to_string();
     assert!(row_outcome(Err(BridgeError::Scope(scope))).is_err_and(|error| error.to_string().contains(&shown)));
@@ -1505,4 +1789,122 @@ async fn a_refused_start_and_an_open_row_are_audited() -> TestResult {
     assert_eq!(after.matches("shell.close_unrecorded").count(), 1, "{after}");
     assert!(!after.contains(MARKER));
     Ok(())
+}
+
+
+/// The recorder of a session whose wall clock went back between the open and the bridge, over the production parts and the bridge's register.
+fn recorded_after_a_step(bridge: &SteppedBridge) -> Result<(Recorded, PumpEnds), TestError> {
+    let joined = join(&bridge.path.runtime.terminal, TENANT, SESSION)?;
+    let (pump, side) = terminal_channels();
+    let parts = RecorderParts {
+        store: sql_store(&bridge.register),
+        ..recorder_parts(&bridge.path)
+    };
+    Ok((tokio::spawn(record_session(parts, joined, side)), pump))
+}
+
+
+/// The step ends nothing by itself: what is typed goes through, and the user's own close is the reason of the row and of the file.
+#[tokio::test]
+async fn a_session_recorded_after_a_step_back_is_not_ended_by_it() -> TestResult {
+    let mut bridge = bridge_after_a_step_back().await?;
+    let (handle, pump) = recorded_after_a_step(&bridge)?;
+    pump.input.try_send(client_data("typed"))?;
+    let typed_text = tokio::time::timeout(HANG_GUARD, bridge.ends.input.recv()).await?;
+    let heard = pump.pump_end.send(PumpEnd::ClientClosed).is_ok();
+    let outcome = outcome_of(handle).await?;
+    assert_eq!((outcome.reason, outcome.row), (CloseReason::UserClose, RowClose::Closed { attempts: 1 }));
+    assert!(heard);
+    assert_eq!(text_of(typed_text), "typed");
+    let register = held(&bridge.register);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "user_close" && at >= register.opened_at, "{word} at {at}");
+    Ok(())
+}
+
+
+/// The refused start has no header to raise the time to: the session's clock alone puts the close after the open.
+#[tokio::test]
+async fn a_refused_recording_after_a_step_back_closes_its_row() -> TestResult {
+    let bridge = bridge_after_a_step_back().await?;
+    held(&bridge.register).used = RECORDING_BUDGET_BYTES_PER_TENANT as i64 + 1;
+    let (handle, _pump) = recorded_after_a_step(&bridge)?;
+    let outcome = outcome_of(handle).await?;
+    assert_eq!(
+        (outcome.reason, outcome.row),
+        (CloseReason::RecordingFailed, RowClose::Closed { attempts: 1 })
+    );
+    let register = held(&bridge.register);
+    assert_eq!(register.asked, ["read", "budget", "close"]);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "recording_failed" && at >= register.opened_at, "{word} at {at}");
+    Ok(())
+}
+
+
+/// A bare close of the recorder that matched nothing while the row is open is audited, never reported as closed.
+#[tokio::test]
+async fn a_recorders_close_that_matched_nothing_is_audited() -> TestResult {
+    let bridge = bridge_after_a_step_back().await?;
+    held(&bridge.register).used = RECORDING_BUDGET_BYTES_PER_TENANT as i64 + 1;
+    held(&bridge.register).opened_at += i64::try_from(HANG_GUARD.as_secs())? + 1;
+    let (handle, _pump) = recorded_after_a_step(&bridge)?;
+    assert_eq!(outcome_of(handle).await?.row, RowClose::Unrecorded);
+    let register = held(&bridge.register);
+    assert_eq!(register.closed, None);
+    assert_eq!(register.asked, ["read", "budget", "close", "read", "close", "read", "close", "read"]);
+    let audit = audit_text(&bridge.site)?;
+    let lines: Vec<&str> = audit.lines().filter(|line| line.contains("shell.close_unrecorded")).collect();
+    assert!(
+        lines.len() == 1 && lines.iter().all(|line| line.contains(SESSION) && line.contains(REQUESTER)),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
+/// The bench's bridge side, given to a real bridge.
+fn bridge_side(bench: &mut Bench) -> Result<(AgentSide, Arc<Reservation>), TestError> {
+    let side = AgentSide {
+        items: bench.items.take().ok_or("no items")?,
+        input: std::mem::replace(&mut bench.input, mpsc::channel(1).1),
+        agent_end: std::mem::replace(&mut bench.agent_end, oneshot::channel().1),
+        client_end: bench.client_end.take().ok_or("no client end")?,
+    };
+    Ok((side, bench.slot.take().ok_or("no slot")?))
+}
+
+
+/// Three keys leave, 32 wait before the bridge, one in the recorder's hand and 32 before it: the socket is no longer read, and 10 s later the session ends by name.
+#[tokio::test]
+async fn a_stalled_paste_ends_by_name() -> TestResult {
+    let mut bench = bench()?;
+    let (side, reservation) = bridge_side(&mut bench)?;
+    let to_bridge = bench.session.as_ref().ok_or("already started")?.0.input.clone();
+    let bridge = stalled_bridge(side, reservation).await?;
+    tokio::time::pause();
+    let handle = started(&mut bench)?;
+    let pump = bench.pump.take().ok_or("no pump")?;
+    let pasted = KEYS_THAT_LEAVE + QUEUED + 1 + QUEUED;
+    for _item in 0..pasted {
+        reached(|| pump.input.capacity() > 0).await?;
+        pump.input.try_send(client_data("k"))?;
+    }
+    reached(|| to_bridge.capacity() == 0).await?;
+    std::thread::sleep(TURN * QUEUED as u32);
+    advance(FORWARD_LIMIT - SECOND).await;
+    for _turn in 0..QUEUED {
+        std::thread::sleep(TURN);
+        yield_now().await;
+    }
+    assert!(!handle.is_finished() && closes(&bench).is_empty());
+    assert_eq!((pump.input.capacity(), to_bridge.capacity()), (0, 0));
+    advance(SECOND + TURN).await;
+    assert_eq!(outcome_of(handle).await?.reason, CloseReason::ChannelDead);
+    assert_eq!(pump.end.await?, CloseReason::ChannelDead);
+    let rows: Vec<String> = closes(&bench).into_iter().map(|row| row.reason).collect();
+    assert_eq!(rows, ["channel_dead"]);
+    assert_eq!(recording_words(&bench)?, KEYS_THAT_LEAVE + QUEUED + 1);
+    tokio::time::resume();
+    stalled_bridge_ends(bridge).await
 }

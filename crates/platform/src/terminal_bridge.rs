@@ -21,10 +21,11 @@ use remote_shell::attach_ticket_model::TICKET_SECONDS;
 use remote_shell::backend::pg_store_fn;
 use remote_shell::claim_model::SecretStore;
 use remote_shell::error::StoreError;
-use remote_shell::frames::{on_browser, on_clock, on_nats, on_stream_closed, start};
-use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Phase, Step};
+use remote_shell::frames::{on_browser, on_clock, on_nats, on_stream_closed, start, takes_input};
+use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Step};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
 use remote_shell::open_store::close_unproved;
+use remote_shell::serve::get_session;
 use remote_shell::session::CloseReason;
 use remote_shell::sign_model::OrderRequest;
 use remote_shell::types::{Seconds, SharedStore};
@@ -107,7 +108,7 @@ pub const SUBJECT_IN: &str = "shell.in";
 pub const SUBJECT_OUT: &str = "shell.out";
 
 
-/// The ids and the longest duration of one session, from the order the route signed, never from a request.
+/// The ids, the longest duration and the signing time of one session, from the order the route signed, never from a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeRequest {
     pub tenant: String,
@@ -115,6 +116,7 @@ pub struct BridgeRequest {
     pub session: String,
     pub requester: String,
     pub max_seconds: u32,
+    pub issued_at: u64,
 }
 
 
@@ -270,6 +272,7 @@ pub fn bridge_request_of(order: &OrderRequest, action: &IssueAction) -> Option<B
             session: session_id.clone(),
             requester: requester.clone(),
             max_seconds: *max_seconds,
+            issued_at: order.issued_at,
         }),
         _other => None,
     }
@@ -347,7 +350,7 @@ pub fn confirm_subscription<'a>(
 }
 
 
-/// Reserves every cap, connects, subscribes to `shell.out` and confirms it; what it returns is all the production session runs on.
+/// Reserves every cap, connects, subscribes to `shell.out` and confirms it; what it returns is all the production session runs on. The session's clock never starts before the order, whose time is the row's `opened_at`.
 pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<SessionEnds, BridgeError> {
     let runtime = &path.runtime;
     let (
@@ -364,7 +367,7 @@ pub async fn bridge_ends(path: &ShellPath, request: &BridgeRequest) -> Result<Se
         subject: request.requester.clone(),
         session: request.session.clone(),
     };
-    let clock = session_clock((runtime.commands.clock)(), Instant::now());
+    let clock = session_clock((runtime.commands.clock)().max(request.issued_at), Instant::now());
     let terms = SessionTerms {
         max_seconds: u64::from(request.max_seconds),
         clock: Arc::clone(&clock),
@@ -549,11 +552,11 @@ pub fn client_step(session: &mut FrameSession, now: u64, item: &ClientItem) -> S
 }
 
 
-/// The next message of the agent or item of the client, at random when both are ready, so a flood of one never starves the other; the client is read only once the agent is attached.
-pub async fn next_traffic(subscription: &mut Subscriber, input: &mut Receiver<ClientItem>, attached: bool) -> Traffic {
+/// The next message of the agent or item of the client, at random when both are ready, so a flood of one never starves the other; the client is read only once the agent is attached and while the gateway keeps up.
+pub async fn next_traffic(subscription: &mut Subscriber, input: &mut Receiver<ClientItem>, window_open: bool) -> Traffic {
     tokio::select! {
         message = subscription.next() => Traffic::Agent(message),
-        Some(item) = input.recv(), if attached => Traffic::Client(item),
+        Some(item) = input.recv(), if window_open => Traffic::Client(item),
     }
 }
 
@@ -573,6 +576,18 @@ pub fn agent_step(wiring: &Wiring, session: &mut FrameSession, message: Option<M
 }
 
 
+/// What a bare close that matched no row means, read from the row: closed already, opened after the time asked, or not there; a failed read is its own refusal. Nothing is repaired here.
+pub async fn read_back(store: &SharedStore, scope: &TenantScope, session: &str, session_id: String) -> StoreError {
+    let mut exec = |held: &TenantScope, statement| store(held.clone(), statement);
+    match get_session(&mut exec, scope, session).await {
+        Ok(Some(row)) if row.closed_at.is_some() => StoreError::AlreadyClosed { session_id },
+        Ok(Some(_open)) => StoreError::CloseBeforeOpen { session_id },
+        Ok(None) => StoreError::Unknown { session_id },
+        Err(error) => error,
+    }
+}
+
+
 /// Closes the row of `(tenant, session)` with no proved recording; `file_bytes` is what a file may hold on disk.
 pub async fn close_unproved_row(
     store: &SharedStore,
@@ -583,9 +598,10 @@ pub async fn close_unproved_row(
 ) -> Result<(), BridgeError> {
     let scope = tenant_scope(tenant).map_err(BridgeError::Scope)?;
     let mut exec = |held: &TenantScope, statement| store(held.clone(), statement);
-    close_unproved(&mut exec, &scope, session, reason, at, file_bytes)
-        .await
-        .map_err(BridgeError::Row)
+    match close_unproved(&mut exec, &scope, session, reason, at, file_bytes).await {
+        Err(StoreError::AlreadyClosed { session_id }) => Err(BridgeError::Row(read_back(store, &scope, session, session_id).await)),
+        outcome => outcome.map_err(BridgeError::Row),
+    }
 }
 
 
@@ -595,10 +611,13 @@ pub async fn row_close(store: &SharedStore, identity: &Identity, reason: CloseRe
 }
 
 
-/// Every store refusal is tried again but one: a row already closed stays closed.
+/// Every store refusal is tried again but three, which another try with the same time cannot change.
 pub fn worth_retrying(outcome: &Result<(), BridgeError>) -> bool {
     match outcome {
-        Err(BridgeError::Row(error)) => !matches!(error, StoreError::AlreadyClosed { .. }),
+        Err(BridgeError::Row(error)) => !matches!(
+            error,
+            StoreError::AlreadyClosed { .. } | StoreError::CloseBeforeOpen { .. } | StoreError::Unknown { .. }
+        ),
         _done_or_final => false,
     }
 }
@@ -741,7 +760,7 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
     let mut told = false;
     let closed: Mutex<Option<Closed>> = Mutex::new(None);
     for _step in (0..max_steps).take_while(|_step| closed_of(&closed).is_none()) {
-        let attached = matches!(session.phase, Phase::Live(_));
+        let window_open = takes_input(&session);
         let step = tokio::select! {
             biased;
             first = next_loss(&mut loss) => loss_step(&mut session, (wiring.clock)(), first),
@@ -750,7 +769,7 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
                 end_step(&mut session, (wiring.clock)(), end)
             }
             _tick = ticker.tick() => tick_step(&wiring, &mut session, started),
-            traffic = next_traffic(&mut subscription, &mut input, attached) => match traffic {
+            traffic = next_traffic(&mut subscription, &mut input, window_open) => match traffic {
                 Traffic::Agent(message) => agent_step(&wiring, &mut session, message),
                 Traffic::Client(item) => client_step(&mut session, (wiring.clock)(), &item),
             },
