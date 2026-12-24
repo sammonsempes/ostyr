@@ -7,6 +7,7 @@ use crate::terminal_socket::{frame, frame_declaring, rig, typed, BINARY, CONTINU
 use crate::types::{CloseAnswer, Recorded, Refuse, RegisterSeen, TestError, TestResult};
 use core_api::server::new_listener;
 use core_config::reload::{open_engine, ReloadEngine};
+use core_pg::error::PgError;
 use platform::command_approval::policy_state;
 use platform::terminal_bridge::BridgeError;
 use platform::terminal_caps::{
@@ -36,6 +37,7 @@ use remote_shell::types::{SharedStore, StoreFuture};
 use std::fs::{self, File, Permissions};
 use std::future::pending;
 use std::io::{self, ErrorKind, Write};
+use std::mem::discriminant;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
@@ -1676,10 +1678,26 @@ async fn a_row_found_closed_is_no_failure_and_any_other_refusal_is_kept() -> Tes
     };
     assert!(row_outcome(Err(BridgeError::Row(closed))).is_ok());
     assert!(logged(&buffer).contains("already_closed"));
-    assert!(matches!(
-        row_outcome(Err(BridgeError::Row(busy()))),
-        Err(StoreError::Lease(alerts::error::StoreError::Busy))
-    ));
+    let named = || SESSION.to_owned();
+    let refusals = [
+        StoreError::Unknown { session_id: named() },
+        StoreError::CloseBeforeOpen { session_id: named() },
+        StoreError::RecordingMismatch { session_id: named() },
+        StoreError::TenantMismatch,
+        StoreError::Invalid { field: "session_id" },
+        StoreError::OutOfRange { field: "bytes" },
+        StoreError::BadRow { column: "closed_at" },
+        StoreError::StoredValue { field: "close_reason" },
+        StoreError::Pg(PgError::StatementTimeout { seconds: 1 }),
+        busy(),
+    ];
+    for refusal in refusals {
+        let (variant, text) = (discriminant(&refusal), refusal.to_string());
+        let kept = row_outcome(Err(BridgeError::Row(refusal)))
+            .err()
+            .ok_or_else(|| format!("accepted: {text}"))?;
+        assert_eq!((discriminant(&kept), kept.to_string()), (variant, text));
+    }
     let scope = core_pg::scope::tenant_scope("").err().ok_or("an empty tenant was accepted")?;
     let shown = scope.to_string();
     assert!(row_outcome(Err(BridgeError::Scope(scope))).is_err_and(|error| error.to_string().contains(&shown)));
