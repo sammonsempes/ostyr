@@ -506,6 +506,8 @@ Zitadel upgrades: `config/zitadel-runtime.yaml` replaces the whole `InternalAuth
 
 ## Backup
 
+**The commands below do not save the accounts (the `zitadel` database): what they give cannot bring the platform back. They are replaced by a coming release.**
+
 ```sh
 docker compose exec postgres pg_dump -U postgres ostyr >ostyr.sql
 docker run --rm -v ostyr_state:/state -v "$PWD":/backup busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec tar -C /state -czf /backup/state.tar.gz .
@@ -533,6 +535,8 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 
 ## Tests
 
+- `tests/backup-test.sh` (as root in a lab VM only, with `age` and `git`; `mutants` runs the mutated copies): `backup.sh` in a scratch clone under `target/` against a stub docker, with the real `age`, `tar`, `dd` and `git`.
+- `tests/backup-proof.sh run|killed|open` (as root in lab VMs only): one run on a running stack, a run killed in the pause then `--unpause` and a sign-in during a run, and the file opened on another VM and compared with its manifest.
 - `tests/reload-test.sh` (as root; `mutants` runs the mutated copies): `reload.sh` in a scratch directory under `target/` against a stub docker and a `kill` that only writes its arguments.
 - `tests/reload-proof.sh <nats-box image>` (run by `tests/compose-lab.sh`, as root in the lab VM only): a reload, then a crash and a restart of Docker, and the same with the signal sent through Docker, which must leave the service down.
 - `tests/install-test.sh` (as root; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `build.sh` and `stack-watch.sh` in a scratch directory under `target/`.

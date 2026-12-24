@@ -1,0 +1,1373 @@
+#!/usr/bin/env bash
+# Usage: deploy/compose/tests/backup-test.sh            (as root in a lab VM only: refused elsewhere; needs age and git)
+#        deploy/compose/tests/backup-test.sh mutants    (each mutated copy of backup.sh must fail the check named for it, run alone; BACKUP_TEST_ONLY=<regex on the mutant name> runs some)
+# Runs backup.sh from a scratch clone under target/ with a stub Docker that keeps the state of its containers; age, tar, dd, git and the others are the real programs behind a wrapper that writes their arguments and can fail on demand.
+# The real Docker and PostgreSQL are in tests/backup-proof.sh.
+set -euo pipefail
+export LC_ALL=C
+umask 022
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_DIR="$(dirname "$TESTS_DIR")"
+readonly TESTS_DIR COMPOSE_DIR
+readonly MODE="${1:-checks}"
+readonly SCRIPT_UNDER_TEST="${BACKUP_TEST_SCRIPT:-$COMPOSE_DIR/backup.sh}"
+readonly HANG_GUARD_SECONDS=120
+readonly HOLD_SECONDS=30
+readonly PG_ID=1111111111111111111111111111111111111111111111111111111111111111
+readonly PLATFORM_ID=2222222222222222222222222222222222222222222222222222222222222222
+readonly PASSKEY_ID=3333333333333333333333333333333333333333333333333333333333333333
+readonly OWNER_PAUSED_ID=4444444444444444444444444444444444444444444444444444444444444444
+readonly GONE_ID=5555555555555555555555555555555555555555555555555555555555555555
+readonly WAF_ID=6666666666666666666666666666666666666666666666666666666666666666
+readonly DATABASE_BYTES=1000000
+readonly SPARE_BYTES=5368709120
+readonly WRAPPED=(age awk date dd df du find flock git ip mkfifo mv realpath sha256sum stat tar tee test timeout)
+readonly AWAKE="postgres=running platform=running passkeyenrol=running other=paused waf=running"
+readonly OLD_BACKUP=ostyr-20200101T000000Z.tar.age
+failures=0
+
+systemd-detect-virt --quiet --vm || { echo "this test runs a script of root that deletes files: in a lab VM only" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+
+expect() {
+    local description="$1"
+    shift
+    [[ -z "${BACKUP_TEST_CHECK:-}" || "$description" == "$BACKUP_TEST_CHECK" ]] || return 0
+    if "$@"; then
+        printf 'ok   %s\n' "$description"
+    else
+        printf 'FAIL %s\n' "$description"
+        failures=$((failures + 1))
+    fi
+}
+
+because() {
+    printf '     %s\n' "$*" >&2
+    return 1
+}
+
+# write_stubs: each wrapper writes its arguments, runs the hook of the case when they match, then becomes the real program. script_pid <n>: the n-th process above the one that started the program.
+write_stubs() {
+    local tool
+    mkdir "$work/bin"
+    for tool in "${WRAPPED[@]}" docker; do
+        cat >"$work/bin/$tool" <<STUB
+#!/bin/bash
+case_dir=$work/case
+real=/usr/bin/$tool
+line="$tool \$*"
+STUB
+        cat >>"$work/bin/$tool" <<'STUB'
+printf '%s\n' "$line" >>"$case_dir/log"
+script_pid() {
+    local pid="$PPID" i
+    for ((i = 0; i < $1; i++)); do pid="$(/usr/bin/awk '{print $4}' "/proc/$pid/stat")"; done
+    echo "$pid"
+}
+if [ -e "$case_dir/when" ] && [[ $line =~ $(<"$case_dir/when") ]]; then . "$case_dir/do"; fi
+STUB
+        [[ "$tool" == docker ]] || echo 'exec "$real" "$@"' >>"$work/bin/$tool"
+    done
+    cat >>"$work/bin/docker" <<'STUB'
+last="${!#}"
+env >"$case_dir/docker.env"
+set_state() {
+    local want="$1" to="$2" id status=0
+    shift 2
+    for id in "$@"; do
+        if ! grep -q "^$id [^ ]* $want " "$case_dir/containers"; then
+            echo "Error response from daemon: Container $id is not $want" >&2
+            status=1
+            continue
+        fi
+        sed -i "s/^\($id [^ ]*\) $want /\1 $to /" "$case_dir/containers"
+        echo "$id"
+    done
+    exit "$status"
+}
+case "$1 $2" in
+"volume inspect")
+    [ -d "$case_dir/volumes/${last#ostyr_}" ] || { echo "Error response from daemon: get $last: no such volume" >&2; exit 1; }
+    echo "$case_dir/volumes/${last#ostyr_} $(cat "$case_dir/options" 2>/dev/null || echo 0)" ;;
+"ps -a") /usr/bin/awk '{print $1, $3}' "$case_dir/containers" ;;
+"ps -q")
+    case "$line" in
+    *service=postgres*) /usr/bin/awk '$2 == "postgres" {print $1}' "$case_dir/containers" ;;
+    *project=ostyr*) /usr/bin/awk '$3 != "exited" {print $1}' "$case_dir/containers" ;;
+    *) while read -r id service state volumes; do
+            [[ $line == *"status=$state "* ]] || continue
+            for volume in $volumes; do
+                if [[ "$line " == *"volume=ostyr_$volume "* ]]; then echo "$id"; break; fi
+            done
+        done <"$case_dir/containers" ;;
+    esac ;;
+"pause "*) shift; set_state running paused "$@" ;;
+"unpause "*) shift; set_state paused running "$@" ;;
+"inspect "*) while read -r id service state volumes; do
+        [[ " $line " != *" $id "* ]] || echo "$service sha256:$id $(cat "$case_dir/image.$service" 2>/dev/null || echo "ostyr-$service:local")"
+    done <"$case_dir/containers" ;;
+"compose --profile")
+    if [ "$last" = --volumes ]; then ls "$case_dir/volumes"; echo pgdata; else
+        printf 'name: ostyr\nservices:\n'
+        for service in $(/usr/bin/awk '{print $2}' "$case_dir/containers"); do printf '  %s:\n    environment:\n      A: b\n    image: ostyr-%s:local\n' "$service" "$service"; done
+        printf 'volumes:\n  state:\n    name: ostyr_state\n'
+    fi ;;
+"exec "*)
+    case "$line" in
+    *psql*datname*) cat "$case_dir/databases" ;;
+    *psql*pg_database_size*) cat "$case_dir/database_bytes" ;;
+    *pg_dump*) printf 'PGDMP %s\n' "$last"; head -c 200000 /dev/zero | tr '\0' d; printf '\nEND\n' ;;
+    *"pg_restore --list"*) cat >/dev/null ;;
+    *pg_restore*) [ "$(tail -n 1)" = END ] || { echo "pg_restore: error: could not read from input file: end of file" >&2; exit 1; } ;;
+    esac ;;
+*) echo "unknown docker call: $line" >&2; exit 125 ;;
+esac
+STUB
+    chmod 0755 "$work"/bin/*
+}
+
+setup() {
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$(cd "$COMPOSE_DIR/../../target" && pwd -P)/backup-test.XXXXXX")"
+    chmod 0755 "$work"
+    case_dir="$work/case"
+    write_stubs
+    age-keygen -o "$work/key" 2>/dev/null
+    age-keygen -y "$work/key" >"$work/recipient"
+    mapfile -t saved < <(sed -n '/^readonly SAVED_VOLUMES=($/,/^)$/p' "$COMPOSE_DIR/backup.sh" | grep '^ ' | tr -d ' ')
+    export GIT_CONFIG_GLOBAL="$work/gitconfig"
+    printf '[user]\n\tname = lab\n\temail = lab@example.invalid\n[init]\n\tdefaultBranch = main\n' >"$GIT_CONFIG_GLOBAL"
+}
+
+render() {
+    sed -e "s|PATH=/usr/bin:/bin|PATH=$work/bin:/usr/bin:/bin|" -e "s|^readonly RECIPIENT_FILE=.*|readonly RECIPIENT_FILE=$case_dir/etc/recipient|" \
+        -e "s|^readonly STATE_DIR=.*|readonly STATE_DIR=$case_dir/lib|" -e "s|^readonly RUN_DIR=.*|readonly RUN_DIR=$case_dir/run|" -e "s|^readonly UPTIME_FILE=.*|readonly UPTIME_FILE=$case_dir/uptime|" \
+        "$SCRIPT_UNDER_TEST" >"$compose/backup.sh"
+    chmod 0755 "$compose/backup.sh"
+    [[ "$(grep -c "$work" "$compose/backup.sh")" -eq 6 ]] || because "the script was not rendered"
+}
+
+# fresh: a finished installation in a clone of a published commit, four running services, one container the owner paused and one old backup.
+fresh() {
+    local name
+    rm -rf -- "${work:?}/case"
+    mkdir -p "$case_dir/volumes" "$case_dir/origin/deploy/compose/config"
+    install -d -m 0700 "$case_dir/etc" "$case_dir/out"
+    install -m 0400 "$work/recipient" "$case_dir/etc/recipient"
+    echo "1000.50 0.00" >"$case_dir/uptime"
+    printf 'ostyr\npostgres\nzitadel\n' >"$case_dir/databases"
+    echo "$DATABASE_BYTES" >"$case_dir/database_bytes"
+    for name in "${saved[@]}"; do
+        mkdir "$case_dir/volumes/$name"
+        echo "data of $name" >"$case_dir/volumes/$name/file"
+    done
+    printf '%s postgres running pgdata\n%s platform running state feeds\n%s passkeyenrol running passkeystate\n%s other paused webstate\n%s waf running wafadmin wafstate\n' \
+        "$PG_ID" "$PLATFORM_ID" "$PASSKEY_ID" "$OWNER_PAUSED_ID" "$WAF_ID" >"$case_dir/containers"
+    (
+        cd "$case_dir/origin"
+        printf 'directory=%s/out\n' "$case_dir" >deploy/compose/config/backup.conf
+        echo 'a: 1' >deploy/compose/config/pg.yaml
+        echo 'name: ostyr' >deploy/compose/compose.yaml
+        printf 'secrets/\nbackup.sh\n' >deploy/compose/.gitignore
+        printf 'one\ntwo\n' >product.txt
+        git init -q . && git add -A && git commit -qm one && cd .. && git clone -q origin clone
+    ) || return 1
+    compose="$case_dir/clone/deploy/compose"
+    install -d -m 0700 "$compose/secrets"
+    printf 'host: lab.example\ndate: 2026-12-24T10:00:00Z\n' >"$compose/secrets/install-done"
+    printf 'MARKER-SECRET-ONE\n' >"$compose/secrets/pg_password"
+    : >"$compose/secrets/.lock"
+    chmod 0600 "$compose"/secrets/* "$compose/secrets/.lock"
+    chown 61999:61998 "$compose/secrets/pg_password"
+    install -d -m 0700 "$case_dir/lib"
+    echo old >"$case_dir/lib/last-success"
+    echo old >"$case_dir/out/$OLD_BACKUP"
+    touch -d 2020-01-01 "$case_dir/lib/last-success" "$case_dir/out/$OLD_BACKUP"
+    : >"$case_dir/log"
+    render
+}
+
+# hook <regex on "tool arguments"> <bash text>: runs in the wrapper before the real program.
+hook() {
+    printf '%s' "$1" >"$case_dir/when"
+    printf '%s\n' "$2" >"$case_dir/do"
+}
+
+unhook() {
+    rm -f -- "$case_dir/when" "$case_dir/do"
+}
+
+run_backup() {
+    status=0
+    timeout -k 5 "$HANG_GUARD_SECONDS" env --default-signal=INT,QUIT,HUP "$compose/backup.sh" "$@" >"$case_dir/stdout" 2>"$case_dir/stderr" </dev/null || status=$?
+}
+
+said() {
+    grep -qhF -- "$1" "$case_dir/stdout" "$case_dir/stderr" || because "not said: $1 (status $status): $(tail -n 3 "$case_dir/stderr" | tr '\n' '|')"
+}
+
+states() {
+    awk '{print $2 "=" $3}' "$case_dir/containers" | xargs
+}
+
+succeeded() {
+    [[ "$status" -eq 0 ]] || because "status $status: $(tail -n 3 "$case_dir/stderr" | tr '\n' '|')"
+}
+
+# nothing_left: every service awake, the owner's own pause kept, no clear copy, no unfinished file.
+nothing_left() {
+    [[ "$(states)" == "$AWAKE" ]] || because "states: $(states)" || return 1
+    [[ ! -e "$case_dir/lib/paused" ]] || because "the list of paused containers is still there" || return 1
+    [[ -z "$(find "$case_dir/lib/work" -mindepth 1 2>/dev/null)" ]] || because "the work directory is not empty" || return 1
+    [[ -z "$(find "$case_dir/out" -name '.ostyr-*')" ]] || because "an unfinished file is left"
+}
+
+old_kept() {
+    [[ "$(cat "$case_dir/lib/last-success")" == old && "$(stat -c %Y "$case_dir/lib/last-success")" == "$(date -d 2020-01-01 +%s)" ]] || because "the stamp was changed" || return 1
+    [[ "$(cat "$case_dir/out/$OLD_BACKUP")" == old ]] || because "the old backup was changed"
+}
+
+entries() {
+    find "$case_dir/out" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | xargs
+}
+
+no_new_file() {
+    [[ "$(find "$case_dir/out" -mindepth 1 | wc -l)" -eq 1 ]] || because "directory holds $(entries)"
+}
+
+failed_cleanly() {
+    [[ "$status" -eq 1 ]] || because "status $status: $(tail -n 2 "$case_dir/stderr" | tr '\n' '|')" || return 1
+    old_kept && no_new_file && nothing_left
+}
+
+new_file() {
+    find "$case_dir/out" -name 'ostyr-*.tar.age' ! -name "$OLD_BACKUP" | sort | tail -n 1
+}
+
+# open_backup: the members in clear, in case/clear.
+open_backup() {
+    rm -rf -- "$case_dir/clear"
+    mkdir "$case_dir/clear"
+    age -d -i "$work/key" "$(new_file)" >"$case_dir/clear.tar" && tar -C "$case_dir/clear" -xf "$case_dir/clear.tar"
+}
+
+good() {
+    fresh || return 1
+    run_backup
+    succeeded
+}
+
+good_run() {
+    local file name size digest
+    good && nothing_left || return 1
+    file="$(new_file)"
+    [[ "$(stat -c '%a %u' "$file")" == "600 0" && "$(cat "$case_dir/out/$OLD_BACKUP")" == old ]] || because "the file or its neighbour is wrong" || return 1
+    digest="$(sha256sum <"$file")"
+    digest="${digest%% *}"
+    grep -qxF "backup: SHA-256 $digest" "$case_dir/stdout" && grep -qxF "backup: wrote $file" "$case_dir/stdout" || because "the digest or the name is not printed" || return 1
+    (cd "$case_dir/out" && sha256sum --quiet -c "${file##*/}.sha256") && [[ "$(cat "$case_dir/lib/last-success")" == *" ${file##*/} $digest" ]] || because "the digest file or the stamp is wrong" || return 1
+    open_backup || return 1
+    [[ "$(tar -tf "$case_dir/clear.tar" | head -n 1)" == manifest ]] || because "the manifest is not first" || return 1
+    [[ "$(sed -n 's/^member \([^ ]*\) .*/\1/p' "$case_dir/clear/manifest")" == "$(tar -tf "$case_dir/clear.tar" | tail -n +2)" ]] || because "the manifest does not name the members" || return 1
+    [[ "$(grep -c '^member ' "$case_dir/clear/manifest")" -eq $((${#saved[@]} + 5)) ]] || because "a member is missing" || return 1
+    while read -r _ name size digest; do
+        [[ "$(stat -c %s "$case_dir/clear/$name") $(sha256sum <"$case_dir/clear/$name" | cut -d' ' -f1)" == "$size $digest" ]] || because "$name is not what the manifest says" || return 1
+    done < <(grep '^member ' "$case_dir/clear/manifest")
+}
+
+manifest_facts() {
+    local manifest="$case_dir/clear/manifest" head line
+    good && open_backup || return 1
+    head="$(git -C "$case_dir/clone" rev-parse HEAD)"
+    for line in "ostyr-backup 1" "host lab.example" "clone_head $head" "clone_base $head" "database ostyr $DATABASE_BYTES" "database zitadel $DATABASE_BYTES" "image platform sha256:$PLATFORM_ID ostyr-platform:local" \
+        "file $(sha256sum <"$compose/compose.yaml" | cut -d' ' -f1)  compose.yaml" "file $(sha256sum <"$compose/config/pg.yaml" | cut -d' ' -f1)  config/pg.yaml" \
+        "left_out the volume chdata: event history is not saved" "left_out the volume natsdata: events not yet consumed, and the stream dead"; do
+        grep -qxF -- "$line" "$manifest" || because "the manifest lacks: $line" || return 1
+    done
+    [[ "time $(basename "$(new_file)" .tar.age | cut -d- -f2)" == "$(sed -n 2p "$manifest")" ]] && grep -qE '^address [^ ]+ [0-9.]+/[0-9]+$' "$manifest" || because "the time or the address is wrong"
+}
+
+left_out_is_said() {
+    local name
+    good || return 1
+    for name in chdata natsdata pgdata relayspool waflog wafownlog; do
+        said "not saved: the volume $name: " || return 1
+    done
+    said "not saved: feeds/ and intel-feeds/"
+}
+
+line_of() {
+    grep -nE -m 1 -- "$1" "$case_dir/log" | cut -d: -f1
+}
+
+last_line_of() {
+    grep -nE -- "$1" "$case_dir/log" | tail -n 1 | cut -d: -f1
+}
+
+order_is_kept() {
+    local -a lines
+    local i
+    good || return 1
+    lines=("$(line_of '^docker exec .* pg_dump .* ostyr$')" "$(line_of '^docker exec .* pg_dump .* zitadel$')" "$(line_of '^mv -T -- .*/paused.new ')" "$(line_of '^docker pause ')"
+        "$(line_of '^tar --create --totals --sparse')" "$(last_line_of '^tar --create --totals --sparse .*/volume-')" "$(line_of '^docker unpause ')" "$(line_of '^flock -w 30 9$')" "$(line_of '^tar .* secrets$')" "$(line_of '^tar .* config compose.yaml$')"
+        "$(line_of '^docker exec .*pg_restore -f /dev/null$')" "$(last_line_of '^tar --list')" "$(line_of '^tar --create --totals --numeric')" "$(line_of '^stat -c %s -- ./\.ostyr')" "$(line_of '^sha256sum -- ./\.ostyr')"
+        "$(line_of '^mv -T -- ./\.ostyr.*\.tar\.age$')" "$(line_of '^mv -T -- ./\.ostyr.*\.sha256$')" "$(line_of '^mv -T -- .*/last-success$')")
+    for ((i = 0; i < ${#lines[@]}; i++)); do
+        [[ -n "${lines[$i]}" ]] || because "step $i did not happen" || return 1
+        ((i == 0)) || ((lines[i] > lines[i - 1])) || because "step $i came before step $((i - 1))" || return 1
+    done
+}
+
+# step_fails <regex> [<text said>]: the program that matches exits 1 at once.
+step_fails() {
+    fresh || return 1
+    hook "$1" 'echo broken >&2; exit 1'
+    run_backup
+    failed_cleanly && { [[ -z "${2:-}" ]] || said "$2"; }
+}
+
+# step_lies <regex>: the program does its work, then exits 1.
+step_lies() {
+    fresh || return 1
+    hook "$1" '"$real" "$@"; exit 1'
+    run_backup
+    failed_cleanly
+}
+
+# docker_lies <regex>: the same for the stub Docker.
+docker_lies() {
+    fresh || return 1
+    hook "$1" 'trap "exit 1" EXIT'
+    run_backup
+    failed_cleanly
+}
+
+readonly SECOND_AGE='[[ -e $case_dir/once ]] || { : >"$case_dir/once"; exec "$real" "$@"; };'
+
+# age refuses during the real encryption, not at its first trial.
+late_age_is_heard() {
+    fresh || return 1
+    hook '^age -R' "$SECOND_AGE"' "$real" "$@"; exit 1'
+    run_backup
+    failed_cleanly && said "tar, age, tee, dd, sha256sum: 0 1 0 0"
+}
+
+digest_file_fails() {
+    fresh || return 1
+    hook '^mv -T -- ./\.ostyr.*\.sha256$' 'exit 1'
+    run_backup
+    [[ "$status" -eq 1 ]] && old_kept && nothing_left && said "the digest file cannot be written"
+}
+
+vanished_file_is_no_error() {
+    fresh || return 1
+    hook '^du .*state$' '"$real" "$@"; exit 1'
+    run_backup
+    succeeded
+}
+
+short_output_is_refused() {
+    fresh || return 1
+    hook '^age -R' "$SECOND_AGE"' "$real" "$@" | head -c -1; exit 0'
+    run_backup
+    failed_cleanly && said "has not the size of what was encrypted"
+}
+
+changed_file_is_refused() {
+    fresh || return 1
+    hook '^stat -c %s -- ./\.ostyr' 'printf X | /usr/bin/dd of="$4" bs=1 seek=300 conv=notrunc status=none'
+    run_backup
+    failed_cleanly && said "read again, is not what was written"
+}
+
+cut_dump_is_refused() {
+    fresh || return 1
+    hook '^docker exec .*pg_dump .*zitadel$' 'printf "PGDMP zitadel\ncut"; exit 0'
+    run_backup
+    failed_cleanly && said "zitadel.dump cannot be read to its end"
+}
+
+cut_archive_is_refused() {
+    fresh || return 1
+    hook '^docker unpause' 'truncate -s 700 "$case_dir/lib/work/volume-state.tar"'
+    run_backup
+    failed_cleanly && said "volume-state.tar cannot be read to its end"
+}
+
+# signal_ends_the_pause <signal>: sent to the script alone while an archive is made; the archive program is ended, not waited for.
+signal_ends_the_pause() {
+    fresh || return 1
+    hook '^tar --create --totals --sparse .*volume-state.tar' "[ \"\$(grep -c ' paused ' \"\$case_dir/containers\")\" -ne 4 ] || : >\"\$case_dir/was_paused\"; kill -$1 \"\$(script_pid 1)\"; sleep $HOLD_SECONDS; : >\"\$case_dir/waited\"; exit 1"
+    run_backup
+    [[ -e "$case_dir/was_paused" && ! -e "$case_dir/waited" ]] || because "the archive was waited for, or nothing was paused" || return 1
+    failed_cleanly
+}
+
+# killed_run <regex> <how far the script is above the program> <seconds the orphan goes on>
+killed_run() {
+    fresh || return 1
+    hook "$1" "kill -KILL \"\$(script_pid $2)\"; sleep $3; exit 1"
+    run_backup
+    unhook
+    [[ "$status" -eq 137 ]] || because "the run was not killed: $status"
+}
+
+next_run_ends_the_pause() {
+    killed_run '^tar --create --totals --sparse .*volume-state.tar' 1 5 || return 1
+    [[ "$(states)" == "postgres=running platform=paused passkeyenrol=paused other=paused waf=paused" ]] || because "states after the kill: $(states)" || return 1
+    [[ -n "$(find "$case_dir/lib/work" -name '*.dump')" ]] || because "the kill left no clear copy to remove" || return 1
+    echo left >"$case_dir/lib/work/left"
+    run_backup
+    succeeded && nothing_left
+}
+
+list_is_written_first() {
+    killed_run '^docker pause' 1 0 || return 1
+    [[ -s "$case_dir/lib/paused" ]] || because "the list was not there before the pause"
+}
+
+unpause_ends_the_pause() {
+    killed_run '^tar --create --totals --sparse .*volume-state.tar' 1 0 || return 1
+    run_backup --unpause
+    succeeded && nothing_left && old_kept && no_new_file
+}
+
+leftover() {
+    fresh || return 1
+    sed -i "s/^\($PLATFORM_ID platform\) running/\1 paused/" "$case_dir/containers"
+    printf '%s\n' "$@" >"$case_dir/lib/paused"
+}
+
+gone_container_is_skipped() {
+    leftover "$GONE_ID" "$PLATFORM_ID" "$WAF_ID" || return 1
+    run_backup --unpause
+    succeeded && nothing_left && said "container ${GONE_ID:0:12} of the list is gone, not paused: skipped" && said "container ${WAF_ID:0:12} of the list is running, not paused: skipped" || return 1
+    leftover "$GONE_ID" || return 1
+    sed -i "s/^\($PLATFORM_ID platform\) paused/\1 running/" "$case_dir/containers"
+    run_backup
+    succeeded && nothing_left
+}
+
+silent_docker_keeps_the_list() {
+    leftover "$PLATFORM_ID" || return 1
+    hook '^docker ps -a' 'echo "Cannot connect to the Docker daemon" >&2; exit 1'
+    run_backup --unpause
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "Docker gave no answer: containers may still be paused"
+}
+
+# silent_docker_leaves_no_clear_copy: Docker goes silent in the pause, so the services cannot be woken; the clear copies go all the same.
+silent_docker_leaves_no_clear_copy() {
+    fresh || return 1
+    hook '^docker (ps -a|unpause)' 'exit 1'
+    run_backup
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" && -z "$(find "$case_dir/lib/work" -mindepth 1)" ]] && old_kept && no_new_file && said "the pause could not be ended"
+}
+
+stubborn_pause_keeps_the_list() {
+    leftover "$PLATFORM_ID" || return 1
+    hook '^docker unpause' 'exit 0'
+    run_backup --unpause
+    [[ "$status" -eq 1 && -s "$case_dir/lib/paused" ]] && said "still paused, run backup.sh --unpause: ${PLATFORM_ID:0:5}"
+}
+
+lock_is_respected() {
+    local before arguments result=0
+    leftover "$PLATFORM_ID" || return 1
+    install -d -m 0700 "$case_dir/run" "$case_dir/lib/work"
+    echo clear >"$case_dir/lib/work/ostyr.dump"
+    before="$(states)"
+    exec 7>"$case_dir/run/lock"
+    flock 7
+    for arguments in "" --unpause; do
+        run_backup ${arguments:+"$arguments"} 7>&-
+        [[ "$status" -eq 1 && "$(states)" == "$before" && -s "$case_dir/lib/paused" && -s "$case_dir/lib/work/ostyr.dump" ]] && said "another backup runs: nothing was changed" || result=1
+    done
+    exec 7>&-
+    [[ "$result" -eq 0 ]] && ! grep -q '^docker' "$case_dir/log"
+}
+
+service_awake() {
+    fresh || return 1
+    hook "$1" "$2"
+    run_backup
+    unhook
+    [[ "$status" -eq 1 ]] && old_kept && no_new_file && said "a container that writes to a saved volume runs during the pause: ${WAF_ID:0:12}"
+}
+
+service_awake_during_the_archives() {
+    service_awake '^tar --create --totals --sparse .*volume-webstate' "sed -i 's/ waf paused / waf running /' \"\$case_dir/containers\""
+}
+
+service_awake_at_once() {
+    service_awake '^docker ps -q --no-trunc --filter status=running' "if grep -q '^docker pause' \"\$case_dir/log\"; then sed -i 's/ waf paused / waf running /' \"\$case_dir/containers\"; fi" && ! grep -q '^tar --create --totals --sparse' "$case_dir/log"
+}
+
+restarting_service_is_named() {
+    fresh || return 1
+    sed -i 's/ waf running / waf restarting /' "$case_dir/containers"
+    run_backup
+    [[ "$status" -eq 1 && ! -e "$case_dir/lib/paused" ]] && old_kept && no_new_file && said "the services cannot be paused"
+}
+
+stopped_platform_is_refused() {
+    fresh || return 1
+    sed -i '/ postgres /!s/ running / exited /' "$case_dir/containers"
+    run_backup
+    [[ "$status" -eq 1 ]] && old_kept && no_new_file && said "no service of the platform runs"
+}
+
+stopped_postgres_is_refused() {
+    fresh || return 1
+    sed -i '/ postgres /d' "$case_dir/containers"
+    run_backup
+    [[ "$status" -eq 1 ]] && old_kept && no_new_file && said "postgres has no single running container"
+}
+
+pause_has_a_limit() {
+    fresh || return 1
+    hook '^tar --create --totals --sparse .*volume-statusstate' 'echo "1301.00 0" >"$case_dir/uptime"'
+    run_backup
+    failed_cleanly && said "(the step 'pause' reached its limit of 300 s)"
+}
+
+# limit_of <seconds> <regex>: every command that matches got this limit from timeout.
+limit_of() {
+    local found
+    found="$(sed -nE "s|^timeout (--foreground )?-k 10 ([0-9]+) ($2).*|\2|p" "$case_dir/log" | sort -u | xargs)"
+    [[ "$found" == "$1" ]] || because "the limit of $2 is ${found:-absent}, not $1"
+}
+
+production_limits() {
+    good || return 1
+    limit_of 600 'df ' && limit_of 3600 'docker exec .* pg_dump' && limit_of 300 'tar --create --totals --sparse' && limit_of 120 'docker unpause' && limit_of 300 'docker pause' || return 1
+    limit_of 3600 'docker exec .*pg_restore' && limit_of 7200 'tar --create --totals --numeric' && limit_of 7200 'dd of=.*bs=1M' && limit_of 600 'mv -T -- ./.ostyr' && grep -qx 'flock -w 30 9' "$case_dir/log" && said "this run ends within 16560 s"
+}
+
+# saved_bytes: what the script must count: the allocated size of the volumes and both databases.
+saved_bytes() {
+    local total=$((2 * DATABASE_BYTES)) name size
+    for name in "${saved[@]}"; do
+        size="$(du -s -B1 "$case_dir/volumes/$name")"
+        total=$((total + ${size%%[!0-9]*}))
+    done
+    printf '%s' "$total"
+}
+
+space_is_checked() {
+    local needed
+    fresh || return 1
+    needed=$((3 * $(saved_bytes) + SPARE_BYTES))
+    hook '^df ' "printf 'Avail\n%s\n' $((needed - 1)); exit 0"
+    run_backup
+    failed_cleanly && said "too little free space on the disk of $case_dir/lib/work" && ! grep -q pg_dump "$case_dir/log" || return 1
+    hook '^df ' "printf 'Avail\n%s\n' $needed; exit 0"
+    run_backup
+    succeeded
+}
+
+space_of_the_other_disk_is_checked() {
+    local needed result=0
+    fresh || return 1
+    needed="$(saved_bytes)"
+    needed=$((needed + needed / 2))
+    mkdir "$case_dir/other"
+    mount -t tmpfs -o mode=0700,size=64m none "$case_dir/other"
+    printf 'directory=%s/other\n' "$case_dir" >"$compose/config/backup.conf"
+    hook '^df .*/other$' "printf 'Avail\n%s\n' $((needed - 1)); exit 0"
+    run_backup
+    [[ "$status" -eq 1 ]] && said "too little free space on the disk of $case_dir/other" && ! grep -q pg_dump "$case_dir/log" || result=1
+    hook '^df .*/other$' "printf 'Avail\n%s\n' $needed; exit 0"
+    run_backup
+    succeeded && [[ "$(find "$case_dir/other" -name '*.tar.age' | wc -l)" -eq 1 ]] && ! grep -q 'copy it elsewhere' "$case_dir/stderr" || because "the run on another disk is wrong" || result=1
+    umount "$case_dir/other"
+    return "$result"
+}
+
+same_disk_is_said() {
+    good && said "on the disk of the server: copy it elsewhere"
+}
+
+fourth_database_is_refused() {
+    fresh || return 1
+    printf 'mine\nostyr\npostgres\nzitadel\n' >"$case_dir/databases"
+    run_backup
+    failed_cleanly && said "the databases are not exactly" && ! grep -q pg_dump "$case_dir/log"
+}
+
+secrets_stay_inside() {
+    fresh || return 1
+    echo MARKER-SECRET-TWO >"$case_dir/volumes/state/file"
+    run_backup
+    succeeded && open_backup || return 1
+    tar -xOf "$case_dir/clear/secrets.tar" secrets/pg_password | grep -q MARKER-SECRET-ONE && tar -xOf "$case_dir/clear/volume-state.tar" ./file | grep -q MARKER-SECRET-TWO || because "a secret is not saved" || return 1
+    ! grep -rqa MARKER-SECRET "$case_dir/stdout" "$case_dir/stderr" "$case_dir/log" "$case_dir/out" "$case_dir/lib" "$case_dir/run" || because "a secret is outside the encrypted file"
+}
+
+recipient_is_never_shown() {
+    local recipient last=q
+    recipient="$(cat "$work/recipient")"
+    good || return 1
+    ! grep -rqaF -- "$recipient" "$case_dir/stdout" "$case_dir/stderr" "$case_dir/log" "$case_dir/out" "$case_dir/lib" || because "the recipient is shown" || return 1
+    fresh || return 1
+    [[ "$recipient" != *q ]] || last=p
+    printf '%s\n' "${recipient%?}$last" >"$case_dir/etc/recipient"
+    run_backup
+    failed_cleanly && said "age refuses the recipient" && ! grep -qF -- "${recipient:0:30}" "$case_dir/stdout" "$case_dir/stderr" "$case_dir/log" || because "a wrong recipient is shown or accepted"
+}
+
+recipient_refused() {
+    fresh || return 1
+    (cd "$case_dir/etc" && eval "$1")
+    run_backup
+    failed_cleanly && said "there is no usable backup key on this server: see the README, Backup" && ! grep -q '^docker' "$case_dir/log" || because "$1"
+}
+
+odd_recipients_are_refused() {
+    recipient_refused 'rm recipient' && recipient_refused 'cp recipient x; cat x >>recipient' && recipient_refused 'echo age1yubikey1qwerty >recipient' && recipient_refused 'printf "%s" "$(cat recipient)" >x; cat x >recipient' \
+        && recipient_refused 'echo >>recipient' && recipient_refused 'cp recipient x; { echo "# note"; cat x; } >recipient'
+}
+
+shared_recipient_is_refused() {
+    recipient_refused 'chmod 0444 recipient' && recipient_refused 'mv recipient x; ln -s x recipient' && recipient_refused 'chown 1000 recipient' && recipient_refused 'ln recipient y' && recipient_refused 'chmod 0770 .'
+}
+
+owners_and_modes_come_back() {
+    local found
+    fresh || return 1
+    echo x >"$case_dir/volumes/wafstate/file"
+    chown 61999:61998 "$case_dir/volumes/wafstate"
+    chmod 0700 "$case_dir/volumes/wafstate"
+    chown 61997:0 "$case_dir/volumes/wafstate/file"
+    chmod 4640 "$case_dir/volumes/wafstate/file"
+    run_backup
+    succeeded && open_backup || return 1
+    mkdir "$case_dir/back" "$case_dir/back2"
+    tar -C "$case_dir/back" --same-permissions --numeric-owner -xf "$case_dir/clear/volume-wafstate.tar"
+    tar -C "$case_dir/back2" --same-permissions --numeric-owner -xf "$case_dir/clear/secrets.tar"
+    found="$(stat -c '%u:%g %a' "$case_dir/back" "$case_dir/back/file" "$case_dir/back2/secrets" "$case_dir/back2/secrets/pg_password" | xargs)"
+    [[ "$found" == "61999:61998 700 61997:0 4640 0:0 700 61999:61998 600" ]] || because "an owner or a mode is lost: $found"
+}
+
+no_owner_name_is_stored() {
+    local file
+    good && open_backup || return 1
+    for file in "$case_dir/clear.tar" "$case_dir"/clear/*.tar; do
+        [[ -z "$(tar -tvf "$file" | grep ' root/')" ]] || because "${file##*/} names its owner" || return 1
+    done
+}
+
+hostile_volume_is_only_data() {
+    local volume="$case_dir/volumes/huntstate"
+    fresh || return 1
+    ln -s /etc/shadow "$volume/link"
+    mkfifo "$volume/fifo"
+    truncate -s 1T "$volume/sparse"
+    echo x >"$volume/--checkpoint-action=exec=touch owned"
+    echo x >"$volume/new"$'\n'"line"
+    python3 -I -c 'import os,socket,sys; os.chdir(sys.argv[1]); socket.socket(socket.AF_UNIX).bind("sock")' "$volume"
+    run_backup
+    succeeded && open_backup || return 1
+    [[ "$(stat -c %s "$case_dir/clear/volume-huntstate.tar")" -lt 100000 ]] || because "the holes were written" || return 1
+    tar -tvf "$case_dir/clear/volume-huntstate.tar" | grep '^lrwx.* ./link -> /etc/shadow$' >/dev/null && [[ "$(tar -tf "$case_dir/clear/volume-huntstate.tar" | wc -l)" -eq 7 ]] || because "an entry is lost"
+}
+
+# settings_refused <format, %s is the case directory> <text said>
+settings_refused() {
+    fresh || return 1
+    # shellcheck disable=SC2059
+    printf "$1" "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    failed_cleanly && said "$2" && ! grep -q '^docker' "$case_dir/log"
+}
+
+odd_settings_are_refused() {
+    settings_refused 'directory=%s/out\nkeep=$(id)\n' "holds a line that is not directory=" && settings_refused ' directory=%s/out\n' "holds a line that is not directory="
+}
+
+odd_paths_are_refused() {
+    settings_refused 'directory=%s/$(id)\n' "directory must be an absolute path" && settings_refused 'directory=out%.0s\n' "directory must be an absolute path" \
+        && settings_refused 'directory=%s/../case/out\n' "directory must be an absolute path" && settings_refused 'directory=%s/out/\n' "directory must be an absolute path"
+}
+
+double_setting_is_refused() {
+    settings_refused 'directory=/srv\ndirectory=%s/out\n' "holds directory twice"
+}
+
+overlapping_directory_is_refused() {
+    settings_refused 'directory=%s/lib\n' "must not hold one another" && settings_refused 'directory=%s/lib/work/x\n' "must not hold one another"
+}
+
+directory_in_the_clone_is_refused() {
+    settings_refused 'directory=%s/clone/deploy/compose/config\n' "which is saved"
+}
+
+long_settings_are_refused() {
+    fresh || return 1
+    head -c 4096 /dev/zero | tr '\0' '\n' >>"$compose/config/backup.conf"
+    run_backup
+    failed_cleanly && said "is larger than 4096 bytes"
+}
+
+linked_directory_is_refused() {
+    fresh || return 1
+    ln -s out "$case_dir/link"
+    printf 'directory=%s/link\n' "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    failed_cleanly && said "must be a directory reached through no link"
+}
+
+directory_is_made() {
+    fresh || return 1
+    printf 'directory=%s/made\n' "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    succeeded && [[ "$(stat -c '%u %a' "$case_dir/made")" == "0 700" ]] || because "the directory was not made" || return 1
+    printf 'directory=%s/absent/made\n' "$case_dir" >"$compose/config/backup.conf"
+    run_backup
+    [[ "$status" -eq 1 && ! -e "$case_dir/absent" ]] && said "its parent must exist"
+}
+
+unfinished_installation_is_refused() {
+    local make
+    for make in 'rm install-done' ': >install-done' 'echo "host: -x" >install-done' 'chmod 0644 install-done' 'mv install-done x; ln -s x install-done' 'chown 1000 install-done'; do
+        fresh || return 1
+        (cd "$compose/secrets" && eval "$make")
+        run_backup
+        failed_cleanly && said "the installation is not finished" && ! grep -qE '^(docker|find .*/out)' "$case_dir/log" || because "$make" || return 1
+    done
+}
+
+commit_in_clone() {
+    git -C "$case_dir/clone" add -A && git -C "$case_dir/clone" commit -qm "$1"
+}
+
+local_commit_on_the_settings() {
+    local published
+    fresh || return 1
+    published="$(git -C "$case_dir/clone" rev-parse HEAD)"
+    echo 'a: 2' >"$compose/config/pg.yaml"
+    commit_in_clone mine
+    run_backup
+    succeeded && open_backup || return 1
+    grep -qx "clone_base $published" "$case_dir/clear/manifest" && grep -qx "clone_head $(git -C "$case_dir/clone" rev-parse HEAD)" "$case_dir/clear/manifest" || because "base or head is wrong" || return 1
+    [[ ! -s "$case_dir/clear/clone.patch" ]] || because "the patch holds what config.tar holds" || return 1
+    [[ "$(tar -xOf "$case_dir/clear/config.tar" config/pg.yaml)" == 'a: 2' ]]
+}
+
+local_commit_on_the_product() {
+    fresh || return 1
+    printf 'one\nmine\n' >"$case_dir/clone/product.txt"
+    printf '\0\1\2' >"$case_dir/clone/binary"
+    commit_in_clone mine
+    echo three >>"$case_dir/clone/product.txt"
+    echo x >"$case_dir/clone/stranger"
+    run_backup
+    succeeded && open_backup || return 1
+    git clone -q "$case_dir/origin" "$case_dir/again"
+    git -C "$case_dir/again" checkout -q "$(sed -n 's/^clone_base //p' "$case_dir/clear/manifest")" && git -C "$case_dir/again" apply --binary "$case_dir/clear/clone.patch" || because "the patch does not apply on base" || return 1
+    cmp "$case_dir/again/product.txt" "$case_dir/clone/product.txt" && cmp "$case_dir/again/binary" "$case_dir/clone/binary" || return 1
+    grep -qxF 'clone_change ?? stranger' "$case_dir/clear/manifest" && grep -qxF 'clone_change  M product.txt' "$case_dir/clear/manifest" || because "the changes are not named"
+}
+
+base_after_a_merge() {
+    local newest
+    fresh || return 1
+    echo 'a: 2' >"$compose/config/pg.yaml"
+    commit_in_clone mine
+    sleep 1
+    echo four >"$case_dir/origin/new.txt"
+    git -C "$case_dir/origin" add -A && git -C "$case_dir/origin" commit -qm two
+    newest="$(git -C "$case_dir/origin" rev-parse HEAD)"
+    git -C "$case_dir/clone" pull -q --no-rebase --no-edit || return 1
+    run_backup
+    succeeded && open_backup || return 1
+    grep -qx "clone_base $newest" "$case_dir/clear/manifest" || because "the base is not the newest published commit"
+}
+
+clone_without_a_remote() {
+    fresh || return 1
+    git -C "$case_dir/clone" remote remove origin
+    run_backup
+    failed_cleanly && said "is on a remote branch: nobody could fetch it again" && ! grep -q pg_dump "$case_dir/log" || return 1
+    rm -rf "$case_dir/clone/.git"
+    run_backup
+    failed_cleanly && said "cannot be read (install from a clone)"
+}
+
+large_patch_is_refused() {
+    fresh || return 1
+    head -c 17000000 /dev/zero | tr '\0' a | fold -w 100 >>"$case_dir/clone/product.txt"
+    run_backup
+    failed_cleanly && said "by more than 16777216 bytes"
+}
+
+large_manifest_is_refused() {
+    local i long
+    fresh || return 1
+    long="$(printf 'untracked%.0s' $(seq 1 10))"
+    for i in $(seq 1 700); do : >"$case_dir/clone/$long$i"; done
+    run_backup
+    failed_cleanly && said "the manifest is larger than 65536 bytes"
+}
+
+other_image_is_said() {
+    fresh || return 1
+    echo "postgres:16@sha256:aa" >"$case_dir/image.postgres"
+    run_backup
+    succeeded && said "postgres runs postgres:16@sha256:aa, but compose.yaml names ostyr-postgres:local" && open_backup || return 1
+    [[ "$(grep '^image_differs' "$case_dir/clear/manifest")" == "image_differs postgres postgres:16@sha256:aa ostyr-postgres:local" ]]
+}
+
+unfinished_files_are_removed() {
+    local name left=".ostyr-ABCdef012.part .ostyr-ABCdef0123.part.keep .ostyr-ABCdef01234.part .ostyr-ABCdef0124.part .ostyr-ABCdef0125.part x.ostyr-ABCdef0123.part"
+    killed_run '^dd of=./\.ostyr.*bs=1M' 2 0 || return 1
+    printf half >"$case_dir/out/.ostyr-ABCdef0123.part"
+    mkdir "$case_dir/out/.ostyr-ABCdef0124.part"
+    ln -s "$OLD_BACKUP" "$case_dir/out/.ostyr-ABCdef0125.part"
+    for name in .ostyr-ABCdef01234.part .ostyr-ABCdef012.part .ostyr-ABCdef0123.part.keep x.ostyr-ABCdef0123.part; do : >"$case_dir/out/$name"; done
+    run_backup
+    succeeded || return 1
+    [[ "$(entries | tr ' ' '\n' | grep -v '^ostyr-' | xargs)" == "$left" ]] || because "directory holds $(entries)"
+}
+
+planted_name_is_refused() {
+    fresh || return 1
+    echo victim >"$case_dir/victim"
+    ln -s "$case_dir/$1" "$case_dir/out/ostyr-20261224T000000Z.tar.age"
+    hook '^date -u' 'echo 20261224T000000Z; exit 0'
+    run_backup
+    [[ "$status" -eq 1 && "$(cat "$case_dir/victim")" == victim && ! -e "$case_dir/none" && -L "$case_dir/out/ostyr-20261224T000000Z.tar.age" ]] && old_kept && nothing_left && said "exists already"
+}
+
+planted_names_are_refused() {
+    planted_name_is_refused victim && planted_name_is_refused none
+}
+
+planted_part_is_not_followed() {
+    fresh || return 1
+    echo victim >"$case_dir/victim"
+    hook '^dd of=./\.ostyr.*bs=1M' 'ln -s "$case_dir/victim" "${1#of=}"'
+    run_backup
+    [[ "$status" -eq 1 && "$(cat "$case_dir/victim")" == victim ]] && old_kept && said "File exists"
+}
+
+second_run_keeps_the_first() {
+    local first digest
+    good || return 1
+    first="$(new_file)"
+    digest="$(sha256sum "$first")"
+    touch -d 2021-01-01 "$first"
+    sleep 1
+    run_backup
+    succeeded && [[ "$(find "$case_dir/out" -name '*.tar.age' | wc -l)" -eq 3 ]] && sha256sum --quiet -c <<<"$digest" && [[ "$(stat -c %Y "$first")" == "$(date -d 2021-01-01 +%s)" ]]
+}
+
+missing_volume_is_refused() {
+    fresh || return 1
+    rm -r "$case_dir/volumes/intelstate"
+    run_backup
+    failed_cleanly && said "the volume intelstate cannot be read"
+}
+
+unmounted_volume_is_refused() {
+    fresh || return 1
+    echo 3 >"$case_dir/options"
+    run_backup
+    failed_cleanly && said "is on another disk that is not mounted"
+}
+
+unknown_volume_is_said() {
+    fresh || return 1
+    mkdir "$case_dir/volumes/mine"
+    run_backup
+    succeeded && said "not saved: the volume mine: this script does not know it"
+}
+
+owner_files_are_saved() {
+    fresh || return 1
+    echo A=1 >"$compose/.env"
+    echo 'services: {}' >"$compose/compose.override.yaml"
+    run_backup
+    succeeded && open_backup || return 1
+    [[ "$(tar -tf "$case_dir/clear/config.tar" | grep -v '^config/' | sort | xargs)" == ".env compose.override.yaml compose.yaml" ]] || because "config.tar lacks a file of the owner" || return 1
+    rm "$compose/.env"
+    ln -s /etc/hostname "$compose/.env"
+    run_backup
+    [[ "$status" -eq 1 ]] && said ".env cannot be saved"
+}
+
+other_compose_files_are_refused() {
+    fresh || return 1
+    echo COMPOSE_FILE=compose.yaml:mine.yaml >"$compose/.env"
+    run_backup
+    failed_cleanly && said ".env names other compose files"
+}
+
+changed_secrets_wait() {
+    fresh || return 1
+    hook '^flock -w 30 9$' 'exec "$real" -n 9'
+    exec 7>>"$compose/secrets/.lock"
+    flock 7
+    run_backup 7>&-
+    exec 7>&-
+    failed_cleanly && said "init.sh holds the lock"
+}
+
+# clone_refused <bash text run in deploy/compose> <text said>
+clone_refused() {
+    fresh || return 1
+    (cd "$compose" && eval "$1")
+    run_backup
+    failed_cleanly && said "$2" && said "refused: nothing was changed" && ! grep -q '^docker' "$case_dir/log" || because "$1"
+}
+
+unsafe_clone_is_refused() {
+    clone_refused 'chmod g+w config' "$work/case/clone/deploy/compose/config must be owned by root" && clone_refused 'chown 1000 config/backup.conf' "must be a file owned by root with one link" \
+        && clone_refused 'ln config/backup.conf other' "must be a file owned by root with one link" && clone_refused 'rm config/backup.conf; mkfifo -m 0600 config/backup.conf' "is not a regular file" && clone_refused 'mv config/backup.conf x; ln -s ../x config/backup.conf' "is not a regular file" \
+        && clone_refused 'mv config x; ln -s x config' "is not a real directory" && clone_refused 'rm config/backup.conf' "backup.conf is missing" \
+        && clone_refused 'chmod o+w ../..' "must be owned by root" || return 1
+    fresh || return 1
+    mv "$case_dir/clone" "$case_dir/a clone"
+    compose="$case_dir/a clone/deploy/compose"
+    run_backup
+    failed_cleanly && said "must hold only letters" && ! grep -q '^docker' "$case_dir/log"
+}
+
+unsafe_state_is_refused() {
+    local make
+    for make in 'chmod 0770 lib' 'install -d -o 1000 lib/work' 'install -d -m 0777 run' 'mv lib x; ln -s x lib' 'rm -r lib; : >lib; chmod 0600 lib'; do
+        fresh || return 1
+        (cd "$case_dir" && eval "$make")
+        run_backup
+        [[ "$status" -eq 1 ]] && no_new_file && said "refused: nothing was changed" && ! grep -q '^docker' "$case_dir/log" || because "$make" || return 1
+    done
+    fresh || return 1
+    mkdir "$case_dir/elsewhere"
+    echo keep >"$case_dir/elsewhere/keep"
+    ln -s "$case_dir/elsewhere" "$case_dir/lib/work"
+    run_backup
+    [[ "$status" -eq 1 && -s "$case_dir/elsewhere/keep" ]] && old_kept && no_new_file && said "work exists and is not a real directory"
+}
+
+missing_age_is_named() {
+    fresh || return 1
+    mkdir "$case_dir/upper" "$case_dir/overlay"
+    mv "$work/bin/age" "$work/age-wrapper"
+    status=0
+    unshare --mount --propagation private /bin/bash -p -c 'mount -t overlay -o "lowerdir=/usr/bin,upperdir=$2/upper,workdir=$2/overlay" none /usr/bin && rm /usr/bin/age && exec "$1"' _ "$compose/backup.sh" "$case_dir" >"$case_dir/stdout" 2>"$case_dir/stderr" </dev/null || status=$?
+    mv "$work/age-wrapper" "$work/bin/age"
+    failed_cleanly && said "age is not installed (apt install age)"
+}
+
+# strange_volume <answer of Docker for the volume state>
+strange_volume() {
+    fresh || return 1
+    ln -s volumes/state "$case_dir/link"
+    hook '^docker volume inspect .*ostyr_state$' "echo \"$1 0\"; exit 0"
+    run_backup
+    failed_cleanly && said "the volume state is not a directory of this host"
+}
+
+strange_volumes_are_refused() {
+    strange_volume "volumes/state" && strange_volume "$work/case/link" && strange_volume "$work/case/none" && strange_volume "$work/case/uptime"
+}
+
+planted_lock_is_refused() {
+    local make
+    for make in 'mv .lock x; ln -s x .lock' 'chmod g+w .lock' 'chmod g+w .' 'chown 1000 .lock'; do
+        fresh || return 1
+        (cd "$compose/secrets" && eval "$make")
+        run_backup
+        failed_cleanly && said "the secrets cannot be read" && ! grep -q '^flock -w' "$case_dir/log" || because "$make" || return 1
+    done
+}
+
+moved_directory_is_refused() {
+    fresh || return 1
+    hook '^docker unpause' 'mv "$case_dir/out" "$case_dir/out2"; ln -s out2 "$case_dir/out"'
+    run_backup
+    [[ "$status" -eq 1 && "$(find "$case_dir/out2" -mindepth 1 | wc -l)" -eq 1 ]] && said "was moved during the run"
+}
+
+encryption_has_a_limit() {
+    fresh || return 1
+    hook '^mkfifo ' 'echo "8200.00 0" >"$case_dir/uptime"'
+    run_backup
+    failed_cleanly && said "nothing was encrypted (the step 'encryption' reached its limit of 7200 s)"
+}
+
+silent_tar_is_refused() {
+    fresh || return 1
+    hook '^tar --create --totals --numeric' 'exec "$real" "$@" 2>/dev/null'
+    run_backup
+    failed_cleanly && said "tar did not say how much it wrote"
+}
+
+# docker_silent_in_the_pause: the look at the running services fails once they are paused; it must not read as "none runs".
+docker_silent_in_the_pause() {
+    fresh || return 1
+    hook '^docker ps -q --no-trunc --filter status=running' "if grep -q '^docker pause' \"\$case_dir/log\"; then exit 1; fi"
+    run_backup
+    failed_cleanly && said "Docker gave no answer during the pause"
+}
+
+caller_is_checked() {
+    fresh || return 1
+    run_backup --install
+    [[ "$status" -eq 1 ]] && said "usage: backup.sh [--unpause]" || return 1
+    status=0
+    setpriv --reuid 65534 --regid 65534 --clear-groups "$compose/backup.sh" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+    [[ "$status" -eq 1 ]] && said "run as root" || return 1
+    status=0
+    env COMPOSE_FILE=evil DOCKER_HOST=evil "$compose/backup.sh" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+    succeeded && ! grep -q evil "$case_dir/docker.env" || because "the environment of the caller reached Docker"
+}
+
+run_checks() {
+    setup
+    expect good_run good_run
+    expect manifest manifest_facts
+    expect left_out left_out_is_said
+    expect order order_is_kept
+    expect fail_dump step_fails '^docker exec .*pg_dump .*zitadel$' "the dump of the database zitadel failed"
+    expect fail_dump_late docker_lies '^docker exec .*pg_dump .*ostyr$'
+    expect fail_pause step_fails '^docker pause' "the services cannot be paused"
+    expect fail_volume step_lies '^tar --create --totals --sparse .*volume-state.tar'
+    expect fail_secrets step_lies '^tar .* secrets$'
+    expect fail_config step_lies '^tar .* config compose.yaml$'
+    expect fail_digests step_lies '^find config'
+    expect fail_patch step_lies '^git .* diff '
+    expect fail_restore_check docker_lies '^docker exec .*pg_restore'
+    expect fail_tar_check step_lies '^tar --list .*volume-state.tar'
+    expect fail_member_digest step_lies '^sha256sum $'
+    expect fail_outer_tar step_lies '^tar --create --totals --numeric'
+    expect fail_age_trial step_fails '^age -R' "age refuses the recipient"
+    expect fail_age late_age_is_heard
+    expect fail_tee step_lies '^tee '
+    expect fail_dd step_lies '^dd of=./.ostyr.*bs=1M'
+    expect fail_stream_digest step_lies '^sha256sum .*/stream$'
+    expect fail_read_size step_lies '^stat -c %s -- ./.ostyr'
+    expect fail_read_again step_lies '^sha256sum -- ./.ostyr'
+    expect fail_rename step_fails '^mv -T -- ./.ostyr.*\.tar\.age$' "the file cannot be given its name"
+    expect fail_digest_file digest_file_fails
+    expect fail_postgres step_fails '^docker ps -q .*service=postgres' "Docker gave no answer"
+    expect fail_writers step_fails '^docker ps -q .*status=running' "Docker gave no answer"
+    expect fail_databases docker_lies '^docker exec .*datname'
+    expect fail_database_size docker_lies '^docker exec .*pg_database_size'
+    expect fail_images_list docker_lies '^docker ps -q --no-trunc --filter label=com.docker.compose.project=ostyr$'
+    expect fail_inspect docker_lies '^docker inspect'
+    expect fail_compose docker_lies '^docker compose .*config$'
+    expect fail_volumes_list docker_lies '^docker compose .*volumes$'
+    expect fail_volume_inspect docker_lies '^docker volume inspect .*ostyr_state$'
+    expect fail_df step_lies '^df '
+    expect fail_du step_fails '^du ' "cannot be measured"
+    expect fail_addresses step_lies '^ip '
+    expect fail_status step_lies '^git .*status'
+    expect fail_head step_lies '^git .*rev-parse'
+    expect fail_history step_lies '^git .*rev-list --boundary'
+    expect vanished_file vanished_file_is_no_error
+    expect short_output short_output_is_refused
+    expect changed_file changed_file_is_refused
+    expect cut_dump cut_dump_is_refused
+    expect cut_archive cut_archive_is_refused
+    expect term signal_ends_the_pause TERM
+    expect hup signal_ends_the_pause HUP
+    expect int signal_ends_the_pause INT
+    expect killed next_run_ends_the_pause
+    expect list_first list_is_written_first
+    expect unpause unpause_ends_the_pause
+    expect gone_container gone_container_is_skipped
+    expect silent_docker silent_docker_keeps_the_list
+    expect silent_docker_clear silent_docker_leaves_no_clear_copy
+    expect stubborn_pause stubborn_pause_keeps_the_list
+    expect lock lock_is_respected
+    expect awake_during service_awake_during_the_archives
+    expect awake_at_once service_awake_at_once
+    expect restarting restarting_service_is_named
+    expect stopped_platform stopped_platform_is_refused
+    expect stopped_postgres stopped_postgres_is_refused
+    expect pause_limit pause_has_a_limit
+    expect limits production_limits
+    expect space space_is_checked
+    expect other_disk space_of_the_other_disk_is_checked
+    expect same_disk same_disk_is_said
+    expect fourth_database fourth_database_is_refused
+    expect secrets secrets_stay_inside
+    expect recipient_hidden recipient_is_never_shown
+    expect odd_recipient odd_recipients_are_refused
+    expect shared_recipient shared_recipient_is_refused
+    expect owners owners_and_modes_come_back
+    expect owner_names no_owner_name_is_stored
+    expect hostile_volume hostile_volume_is_only_data
+    expect odd_settings odd_settings_are_refused
+    expect odd_paths odd_paths_are_refused
+    expect double_setting double_setting_is_refused
+    expect overlap overlapping_directory_is_refused
+    expect in_the_clone directory_in_the_clone_is_refused
+    expect long_settings long_settings_are_refused
+    expect linked_directory linked_directory_is_refused
+    expect made_directory directory_is_made
+    expect unfinished_install unfinished_installation_is_refused
+    expect commit_settings local_commit_on_the_settings
+    expect commit_product local_commit_on_the_product
+    expect commit_merge base_after_a_merge
+    expect no_remote clone_without_a_remote
+    expect large_patch large_patch_is_refused
+    expect large_manifest large_manifest_is_refused
+    expect other_image other_image_is_said
+    expect unfinished_files unfinished_files_are_removed
+    expect planted_name planted_names_are_refused
+    expect planted_part planted_part_is_not_followed
+    expect second_run second_run_keeps_the_first
+    expect missing_volume missing_volume_is_refused
+    expect unmounted_volume unmounted_volume_is_refused
+    expect unknown_volume unknown_volume_is_said
+    expect owner_files owner_files_are_saved
+    expect other_files other_compose_files_are_refused
+    expect secrets_lock changed_secrets_wait
+    expect unsafe_clone unsafe_clone_is_refused
+    expect unsafe_state unsafe_state_is_refused
+    expect missing_age missing_age_is_named
+    expect strange_volume strange_volumes_are_refused
+    expect planted_lock planted_lock_is_refused
+    expect moved_directory moved_directory_is_refused
+    expect encryption_limit encryption_has_a_limit
+    expect silent_tar silent_tar_is_refused
+    expect silent_in_the_pause docker_silent_in_the_pause
+    expect fail_manifest step_lies '^awk NF'
+    expect caller caller_is_checked
+    rm -rf -- "${work:?}"
+}
+
+run_mutant() {
+    local name="$1" check="$2" old="$3" new="$4" mutated
+    [[ -z "${BACKUP_TEST_ONLY:-}" || "$name" =~ $BACKUP_TEST_ONLY ]] || return 0
+    count=$((count + 1))
+    mutated="$(mktemp "$COMPOSE_DIR/../../target/backup-mutant.XXXXXX")"
+    if ! python3 -I "$TESTS_DIR/replace-once.py" "$COMPOSE_DIR/backup.sh" "$mutated" "$old" "$new"; then
+        printf 'FAIL mutant %s: the text to mutate is not in the script\n' "$name"
+        failures=$((failures + 1))
+    elif BACKUP_TEST_CHECK="$check" BACKUP_TEST_SCRIPT="$mutated" "$TESTS_DIR/backup-test.sh" >"$mutated.log" 2>&1; then
+        printf 'FAIL mutant %s survived\n' "$name"
+        failures=$((failures + 1))
+    elif ! grep -qxF -- "FAIL $check" "$mutated.log"; then
+        printf 'FAIL mutant %s: the check did not run to its end: %s\n' "$name" "$(tail -n 1 "$mutated.log")"
+        failures=$((failures + 1))
+    else
+        printf 'ok   mutant %s refused by: %s (%s)\n' "$name" "$check" "$(grep -m 1 '^     ' "$mutated.log" | cut -c 6-150)"
+    fi
+    rm -f -- "$mutated" "$mutated.log"
+}
+
+# swap <mutant> <check> <first line> <second line>: the two neighbouring steps in the other order.
+swap() {
+    run_mutant "$1" "$2" "$3"$'\n'"$4" "$4"$'\n'"$3"
+}
+
+run_mutants() {
+    local count=0
+    run_mutant dump_status_ignored fail_dump_late '|| failed $? "the dump of the database $name failed"' '|| true'
+    run_mutant pause_status_ignored fail_pause '|| failed $? "the services cannot be paused"' '|| true'
+    run_mutant archive_status_ignored fail_volume '|| failed $? "the archive of the volume $name failed"' '|| true'
+    run_mutant archive_return_dropped fail_volume '-f "$WORK_DIR/$name" "$@" || return' '-f "$WORK_DIR/$name" "$@" || true'
+    run_mutant secrets_status_ignored fail_secrets 'secrets || failed $?' 'secrets || true $?'
+    run_mutant config_status_ignored fail_config '"${present[@]}" || failed $?' '"${present[@]}" || true $?'
+    run_mutant digests_status_ignored fail_digests '|| fail "the digests of config/ cannot be made"' '|| true'
+    run_mutant pipefail_dropped fail_digests 'set -euo pipefail' 'set -eu'
+    run_mutant patch_status_ignored fail_patch '[ "$status" -eq 0 ] ||' 'true ||'
+    run_mutant restore_check_ignored fail_restore_check 'pg_restore -f /dev/null <"$WORK_DIR/$name" ||' 'pg_restore -f /dev/null <"$WORK_DIR/$name" || true ||'
+    run_mutant restore_check_dropped cut_dump 'pg_restore -f /dev/null <"$WORK_DIR/$name" ||' 'true <"$WORK_DIR/$name" ||'
+    run_mutant restore_lists_only cut_dump 'pg_restore -f /dev/null' 'pg_restore --list'
+    run_mutant tar_check_ignored fail_tar_check 'tar --list -f "$WORK_DIR/$name" >/dev/null &&' 'tar --list -f "$WORK_DIR/$name" >/dev/null || true;'
+    run_mutant tar_size_unchecked cut_archive '= "${announced[$name]}" ]' '!= "" ]'
+    run_mutant member_digest_ignored fail_member_digest 'digest="$(bounded sha256sum <"$WORK_DIR/$name")" &&' 'digest="$(bounded sha256sum <"$WORK_DIR/$name")" || true;'
+    run_mutant member_digest_of_another good_run 'digest="$(bounded sha256sum <"$WORK_DIR/$name")"' 'digest="$(bounded sha256sum <"$WORK_DIR/ostyr.dump")"'
+    run_mutant member_size_zero good_run "printf 'member %s %s %s\\n' \"\$name\" \"\$size\"" "printf 'member %s %s %s\\n' \"\$name\" 0"
+    run_mutant outer_tar_ignored fail_outer_tar 'codes=("${PIPESTATUS[@]}")' 'codes=(0 "${PIPESTATUS[@]:1}")'
+    run_mutant age_ignored fail_age 'codes=("${PIPESTATUS[@]}")' 'codes=("${PIPESTATUS[@]}"); codes[1]=0'
+    run_mutant tee_ignored fail_tee 'codes=("${PIPESTATUS[@]}")' 'codes=("${PIPESTATUS[@]}"); codes[2]=0'
+    run_mutant dd_ignored fail_dd 'codes=("${PIPESTATUS[@]}")' 'codes=("${PIPESTATUS[@]}"); codes[3]=0'
+    run_mutant stream_digest_ignored fail_stream_digest 'wait $! || codes+=($?)' 'wait $! || true'
+    run_mutant encryption_status_ignored fail_age 'wait_job || failed $? "the encryption' 'wait_job || true $? "the encryption'
+    run_mutant size_status_ignored fail_read_size '|| failed $? "the encrypted file cannot be read"' '|| true'
+    run_mutant size_unchecked short_output '[ "$size" = $((184 +' '[ "$size" != $((1840000000 +'
+    run_mutant read_again_ignored fail_read_again '|| failed $? "the encrypted file cannot be read again"' '|| true'
+    run_mutant digest_compared_with_itself changed_file '${again%% *} == "$stream_digest"' '${again%% *} == "${again%% *}"'
+    run_mutant rename_ignored fail_rename '|| failed $? "the file cannot be given its name"' '|| true'
+    run_mutant digest_file_ignored fail_digest_file '|| failed $? "the digest file cannot be written"' '|| true'
+    run_mutant postgres_status_ignored fail_postgres $'\\\n        || failed $? "Docker gave no answer"' $'\\\n        || true'
+    run_mutant writers_status_ignored fail_writers 'ids="$(running_writers)" || failed' 'ids="$(running_writers)" || true'
+    run_mutant databases_status_ignored fail_databases '|| failed $? "the list of the databases cannot be read"' '|| true'
+    run_mutant size_query_ignored fail_database_size "size=\"\$(postgres_query \"SELECT pg_database_size('\$name')\")\" &&" "size=\"\$(postgres_query \"SELECT pg_database_size('\$name')\")\" || true;"
+    run_mutant images_list_ignored fail_images_list 'project=ostyr)" || failed' 'project=ostyr)" || true'
+    run_mutant inspect_ignored fail_inspect '|| failed $? "the running containers cannot be read"' '|| true'
+    run_mutant compose_ignored fail_compose "config)\" || failed" "config)\" || true"
+    run_mutant volumes_list_ignored fail_volumes_list "config --volumes)\" || failed" "config --volumes)\" || true"
+    run_mutant volume_inspect_ignored fail_volume_inspect '"ostyr_$name")" || failed' '"ostyr_$name")" || true'
+    run_mutant df_ignored fail_df 'free="$(bounded df --output=avail -B1 -- "$path")" &&' 'free="$(bounded df --output=avail -B1 -- "$path")" || true;'
+    run_mutant du_unchecked fail_du '[[ $size =~ $NUMBER_RE ]] || failed 1' 'true || failed 1'
+    run_mutant du_status_fatal vanished_file 'size="$(bounded du -s -B1 -- "$path")" || true' 'size="$(bounded du -s -B1 -- "$path")"'
+    run_mutant addresses_ignored fail_addresses '|| failed $? "the addresses of the host cannot be read"' '|| true'
+    run_mutant status_ignored fail_status '|| failed $? "the changes of $REPO_DIR cannot be read"' '|| true'
+    run_mutant head_ignored fail_head "'HEAD^{commit}')\" &&" "'HEAD^{commit}')\" || true;"
+    run_mutant history_ignored fail_history '|| failed $? "the history of $REPO_DIR cannot be read"' '|| true'
+    run_mutant recipient_trial_dropped fail_age_trial 'bounded age -R "$RECIPIENT_FILE" >/dev/null ||' 'true ||'
+    run_mutant recipient_as_argument recipient_hidden '"${limit[@]}" age -R "$RECIPIENT_FILE"' '"${limit[@]}" age -r "$(<"$RECIPIENT_FILE")"'
+    run_mutant recipient_error_shown recipient_hidden '|| fail "$refused (age refuses the recipient)"' '|| { cat "$ERRORS_FILE" >&2; cat "$RECIPIENT_FILE" >&2; fail "$refused (age refuses the recipient)"; }'
+    run_mutant recipient_grammar_dropped odd_recipient '[[ $recipient =~ $RECIPIENT_RE ]] && printf' 'printf'
+    run_mutant recipient_lines_dropped odd_recipient "&& printf '%s\\n' \"\$recipient\" | cmp -s - \"\$RECIPIENT_FILE\" ||" '||'
+    run_mutant recipient_owner_unchecked shared_recipient '[ "$(stat -c %u:%a:%h "$RECIPIENT_FILE")" = 0:400:1 ]' 'true'
+    run_mutant recipient_link_accepted shared_recipient '[ ! -L "$RECIPIENT_FILE" ] && [ -f "$RECIPIENT_FILE" ] && [ "$(stat -c' '[ -f "$RECIPIENT_FILE" ] && [ "$(stat -L -c'
+    run_mutant recipient_directory_unchecked shared_recipient 'refuse_unsafe_directory "${RECIPIENT_FILE%/*}" ||' 'true ||'
+    swap pause_before_the_dumps order $'save_databases\nphase pause "$PAUSE_SECONDS"' save_volumes
+    swap files_before_the_volumes order $'phase pause "$PAUSE_SECONDS"\nsave_volumes' $'phase "copy of the files" "$COPY_SECONDS"\nsave_files'
+    run_mutant checks_after_the_encryption order $'check_members\nwrite_manifest\nphase encryption "$ENCRYPT_SECONDS"\nencrypt' $'write_manifest\nphase encryption "$ENCRYPT_SECONDS"\nencrypt\ncheck_members'
+    run_mutant checks_during_the_pause order $'    require_quiet\n    phase "end of the pause"' $'    require_quiet\n    check_members\n    phase "end of the pause"'
+    run_mutant pause_ends_after_the_files order $'    phase "end of the pause" "$UNPAUSE_SECONDS"\n    end_pause ||' $'    phase "copy of the files" "$COPY_SECONDS"\n    save_files\n    end_pause ||'
+    run_mutant stamp_before_the_name order $'publish\n' $'printf x >"$STAMP_FILE.new"\nmv -T -- "$STAMP_FILE.new" "$STAMP_FILE"\npublish\n'
+    run_mutant name_before_the_checks fail_read_again '    start_job encrypt_stream 2>"$ERRORS_FILE"' $'    : >"./ostyr-$run_time.tar.age"\n    start_job encrypt_stream 2>"$ERRORS_FILE"'
+    run_mutant list_after_the_pause list_first $'    mv -T -- "$PAUSED_FILE.new" "$PAUSED_FILE"\n' ''
+    run_mutant trap_removed term $'trap clean_up EXIT\n' ''
+    run_mutant hup_not_trapped hup "trap 'exit 1' HUP INT TERM" "trap 'exit 1' INT TERM; trap '' HUP"
+    run_mutant int_not_trapped int "trap 'exit 1' HUP INT TERM" "trap 'exit 1' HUP TERM; trap '' INT"
+    run_mutant term_not_trapped term "trap 'exit 1' HUP INT TERM" "trap 'exit 1' HUP INT; trap '' TERM"
+    run_mutant trap_leaves_the_pause term '    end_pause || status=1' '    true'
+    run_mutant trap_leaves_the_copies fail_dump '    empty_work || {' '    true || {'
+    run_mutant trap_leaves_the_part fail_dd 'bounded rm -f -- "$part" ||' 'true ||'
+    run_mutant clean_up_needs_docker silent_docker_clear '    end_pause || status=1' '    end_pause || exit 1'
+    run_mutant start_leaves_the_pause killed 'end_pause || fail "an earlier run left containers paused"' 'true'
+    run_mutant unpause_does_nothing unpause 'end_pause || fail "an earlier run left containers paused"' '[ "$unpause_only" -eq 0 ] || { trap - EXIT; exit 0; }'
+    run_mutant start_leaves_the_copies killed $'empty_work || fail "$WORK_DIR cannot be emptied"\n' $'[ ! -e "$WORK_DIR/left" ] || fail "left"\n'
+    run_mutant lock_kept_by_children killed '"$@" <&0 8>&- &' '"$@" <&0 &'
+    run_mutant lock_not_taken lock 'flock -n 8 ||' 'true ||'
+    run_mutant unpause_without_the_lock lock 'flock -n 8 ||' '[ "$unpause_only" -eq 1 ] || flock -n 8 ||'
+    run_mutant gone_container_fails gone_container 'if [ "$state" = paused ]; then' 'if [ "$state" = paused ] || [ -z "$state" ]; then'
+    run_mutant silent_docker_forgotten silent_docker '|| { say "Docker gave no answer: containers may still be paused, run backup.sh $UNPAUSE_FLAG"; return 1; }' '|| true'
+    run_mutant list_dropped_too_early stubborn_pause $'        paused=()\n' $'        paused=()\n        rm -f -- "$PAUSED_FILE"\n'
+    run_mutant stubborn_pause_forgotten stubborn_pause $'${paused[*]:0:5}"\n    return 1' $'${paused[*]:0:5}"\n    return 0'
+    run_mutant every_paused_container_woken good_run '        for id in "${ids[@]}"; do' $'        mapfile -t ids < <(awk \'$2 == "paused" {print $1}\' <<<"$states")\n        for id in "${ids[@]}"; do'
+    run_mutant profile_left_out good_run $'    passkeystate\n' ''
+    run_mutant second_look_dropped awake_during $'    done\n    require_quiet\n' $'    done\n'
+    run_mutant first_look_dropped awake_at_once $'    pausing=0\n    require_quiet\n' $'    pausing=0\n'
+    run_mutant restarting_ignored restarting ' --filter status=restarting' ''
+    run_mutant no_writer_accepted stopped_platform '[ -n "$ids" ] || fail "no service of the platform runs"' '[ -n "$ids" ] || return 0'
+    run_mutant postgres_unchecked stopped_postgres '[[ $postgres =~ $DIGEST_RE ]] ||' 'true ||'
+    run_mutant pause_limit_x1000 pause_limit 'readonly PAUSE_SECONDS=300' 'readonly PAUSE_SECONDS=300000'
+    run_mutant pause_without_a_limit pause_limit '(( left > 0 )) || return 124' '(( left > 0 )) || left=60'
+    run_mutant prepare_limit_x1000 limits 'readonly PREPARE_SECONDS=600' 'readonly PREPARE_SECONDS=600000'
+    run_mutant dump_limit_x1000 limits 'readonly DUMP_SECONDS=3600' 'readonly DUMP_SECONDS=3600000'
+    run_mutant unpause_limit_x1000 limits 'readonly UNPAUSE_SECONDS=120' 'readonly UNPAUSE_SECONDS=120000'
+    run_mutant copy_limit_x1000 limits 'readonly COPY_SECONDS=300' 'readonly COPY_SECONDS=300000'
+    run_mutant check_limit_x1000 limits 'readonly CHECK_SECONDS=3600' 'readonly CHECK_SECONDS=3600000'
+    run_mutant encrypt_limit_x1000 limits 'readonly ENCRYPT_SECONDS=7200' 'readonly ENCRYPT_SECONDS=7200000'
+    run_mutant finish_limit_x1000 limits 'readonly FINISH_SECONDS=600' 'readonly FINISH_SECONDS=600000'
+    run_mutant secrets_wait_x1000 limits 'readonly SECRETS_LOCK_SECONDS=30' 'readonly SECRETS_LOCK_SECONDS=30000'
+    run_mutant space_unchecked space '(( free >= needed )) ||' 'true ||'
+    run_mutant space_factor_dropped space '$((3 * saved_bytes' '$((0 * saved_bytes'
+    run_mutant spare_dropped space 'readonly SPARE_BYTES=5368709120' 'readonly SPARE_BYTES=0'
+    run_mutant database_not_counted space 'saved_bytes=$((saved_bytes + size))
+        printf' 'printf'
+    run_mutant other_disk_unchecked other_disk '|| require_space "$directory"' '|| true "$directory"'
+    run_mutant other_disk_half_dropped other_disk '$((saved_bytes + saved_bytes / 2))' '$((saved_bytes))'
+    run_mutant same_disk_silent same_disk 'say "on the disk of the server: copy it elsewhere"' 'true'
+    run_mutant fourth_database_accepted fourth_database '[ "$found" = "$EXPECTED_DATABASES" ] ||' 'true ||'
+    run_mutant clear_copy_kept secrets 'find "$WORK_DIR" -mindepth 1 -delete' 'cp -a "$WORK_DIR" "$STATE_DIR/copy"; find "$WORK_DIR" -mindepth 1 -delete'
+    run_mutant clear_copy_published secrets $'    backup_file="$name"\n' $'    backup_file="$name"\n    cp "$WORK_DIR/secrets.tar" .\n'
+    run_mutant owner_names_stored owner_names '--sparse --numeric-owner --format=gnu' '--sparse --format=gnu'
+    run_mutant outer_owner_names_stored owner_names 'tar --create --totals --numeric-owner --format=gnu' 'tar --create --totals --format=gnu'
+    run_mutant root_entry_dropped owners '-C "${volume_paths[$name]}" . ||' '-C "${volume_paths[$name]}" $(ls -A "${volume_paths[$name]}") ||'
+    run_mutant holes_written hostile_volume '--totals --sparse' '--totals --exclude=sparse'
+    run_mutant links_followed hostile_volume '--totals --sparse' '--totals --dereference --ignore-failed-read --sparse'
+    run_mutant settings_sourced odd_settings '    mapfile -t lines <"$SETTINGS_FILE"' $'    . "$SETTINGS_FILE"\n    return 0'
+    run_mutant setting_line_unchecked odd_settings '[[ $line =~ $SETTING_RE ]] || fail' '[[ $line =~ $SETTING_RE ]] || continue; true || fail'
+    run_mutant setting_path_unchecked odd_paths '[[ $directory =~ $SETTING_PATH_RE ]] ||' 'true ||'
+    run_mutant double_setting_accepted double_setting '[ "$seen" -le 1 ] ||' 'true ||'
+    run_mutant overlap_accepted overlap '[[ "$directory/" != "$WORK_DIR/"* && "$WORK_DIR/" != "$directory/"* ]] ||' 'true ||'
+    run_mutant overlap_one_way overlap ' && "$WORK_DIR/" != "$directory/"* ]] ||' ' ]] ||'
+    run_mutant clone_as_directory_accepted in_the_clone '[[ "$directory/" != "$COMPOSE_DIR/"* ]] ||' 'true ||'
+    run_mutant settings_size_x1000 long_settings 'readonly SETTINGS_BYTES=4096' 'readonly SETTINGS_BYTES=4096000'
+    run_mutant linked_directory_accepted linked_directory '[ "$(bounded realpath -e -- "$directory")" = "$directory" ] &&' ''
+    run_mutant parents_made made_directory 'mkdir -m 0700 --' 'mkdir -p -m 0700 --'
+    run_mutant made_open made_directory 'bounded mkdir -m 0700 --' 'bounded mkdir -m 0755 --'
+    run_mutant done_file_unchecked unfinished_install '[ "$(stat -c %u:%a:%h "$DONE_FILE")" = 0:600:1 ]' 'true'
+    run_mutant done_absent_accepted unfinished_install '[ ! -L "$DONE_FILE" ] && [ -f "$DONE_FILE" ] && [ "$(stat -c %u:%a:%h "$DONE_FILE")" = 0:600:1 ] ||' '[ -e "$DONE_FILE" ] || return 0; true ||'
+    run_mutant done_host_unchecked unfinished_install '[[ $first =~ $HOST_LINE_RE ]] ||' '[[ $first =~ $HOST_LINE_RE ]] || BASH_REMATCH=(a b) ||'
+    run_mutant done_checked_late unfinished_install $'check_install\ncheck_clone ||' $'check_databases\ncheck_install\ncheck_clone ||'
+    run_mutant head_as_base commit_settings '    base="$head"
+    if' $'    base="$head"; walk=""\n    if'
+    run_mutant patch_left_out commit_product 'members+=(clone.patch)' ':'
+    run_mutant patch_of_head commit_product '--no-textconv "$base"' '--no-textconv HEAD'
+    run_mutant patch_not_binary commit_product 'diff --binary --full-index' 'diff'
+    run_mutant patch_holds_the_settings commit_settings "':(exclude)deploy/compose/config' " ''
+    run_mutant changes_unnamed commit_product "|| sed 's/^/clone_change /'" "|| true 's/^/clone_change /'"
+    run_mutant oldest_base commit_merge '--no-walk=sorted --max-count=1 $borders' '--no-walk=sorted --reverse $borders | head -n 1'
+    run_mutant unpublished_accepted no_remote '[ -n "$borders" ] || fail' '[ -n "$borders" ] || return 0; true || fail'
+    run_mutant patch_limit_x1000 large_patch 'readonly PATCH_BYTES=16777216' 'readonly PATCH_BYTES=16777216000'
+    run_mutant manifest_limit_x1000 large_manifest 'readonly MANIFEST_BYTES=65536' 'readonly MANIFEST_BYTES=65536000'
+    run_mutant image_difference_silent other_image 'if [ "$wanted" != "$reference" ]; then' 'if false; then'
+    run_mutant image_difference_fatal other_image "        fi
+    done <<<\"\$running\"" $'            exit 1\n        fi\n    done <<<"$running"'
+    run_mutant manifest_date_of_the_clone manifest "printf 'ostyr-backup 1\\ntime %s\\nhost %s\\n' \"\$run_time\"" "printf 'ostyr-backup 1\\ntime %s\\nhost %s\\n' 0"
+    run_mutant manifest_database_zero manifest '"$name" "$size" >>"$WORK_DIR/facts"
+    done
+}
+
+left_out' '"$name" 0 >>"$WORK_DIR/facts"
+    done
+}
+
+left_out'
+    run_mutant left_out_silent left_out 'say "not saved: $1"' 'true'
+    run_mutant left_out_not_written manifest "printf 'left_out %s\\n' \"\$1\" >>\"\$WORK_DIR/facts\"" 'true'
+    run_mutant unfinished_files_kept unfinished_files '-regex "$PART_NAME_RE" -delete ||' '-regex "$PART_NAME_RE" ||'
+    run_mutant unfinished_pattern_widened unfinished_files "'.*/\\.ostyr-[A-Za-z0-9]{10}\\.part'" "'.*\\.part.*'"
+    run_mutant unfinished_links_removed unfinished_files '-maxdepth 1 -type f -regextype' '-maxdepth 1 -regextype'
+    run_mutant taken_name_overwritten planted_name '! bounded test -e "./$name" && ! bounded test -L "./$name" ||' 'true ||'
+    run_mutant dangling_name_overwritten planted_name ' && ! bounded test -L "./$name" ||' ' ||'
+    run_mutant written_through_a_link planted_part 'conv=excl,fsync bs=1M' 'conv=fsync bs=1M'
+    run_mutant one_name_for_all second_run 'local name="ostyr-$run_time.tar.age"' 'local name="ostyr-20261224T000000Z.tar.age"'
+    run_mutant missing_volume_skipped missing_volume 'facts="$(bounded docker volume inspect' 'bounded docker volume inspect "ostyr_$name" >/dev/null 2>&1 || continue; facts="$(bounded docker volume inspect'
+    run_mutant unmounted_volume_accepted unmounted_volume '[ "${facts##* }" = 0 ] ||' 'true ||'
+    run_mutant unknown_volume_silent unknown_volume '[[ $known == *" $name "* ]] ||' 'true ||'
+    run_mutant owner_files_forgotten owner_files '            present+=("$name")' '            true'
+    run_mutant linked_owner_file_accepted owner_files 'refuse_unsafe_destination "$COMPOSE_DIR/$name" ||' 'true ||'
+    run_mutant other_compose_files_accepted other_files 'if [ -f "$COMPOSE_DIR/.env" ] &&' 'if false &&'
+    run_mutant secrets_lock_not_taken secrets_lock 'bounded flock -w "$SECRETS_LOCK_SECONDS" 9 ||' 'true ||'
+    run_mutant clone_unchecked unsafe_clone 'check_clone || fail "refused: nothing was changed"' 'true'
+    run_mutant settings_file_unchecked unsafe_clone 'require_present "$SETTINGS_FILE" && refuse_unsafe_destination "$SETTINGS_FILE"' 'true'
+    run_mutant work_link_followed unsafe_state ' && refuse_unsafe_directory "$WORK_DIR" ||' ' ||'
+    run_mutant missing_age_unnamed missing_age 'command -v age >/dev/null ||' 'true ||'
+    run_mutant strange_volume_accepted strange_volume '[[ $path == /* && -d $path && ! -L $path ]] ||' 'true ||'
+    run_mutant linked_volume_accepted strange_volume ' && ! -L $path ]] ||' ' ]] ||'
+    run_mutant planted_lock_accepted planted_lock 'refuse_unsafe_directory "$SECRETS_DIR" && refuse_unsafe_destination "$SECRETS_DIR/.lock" ||' 'true ||'
+    run_mutant secrets_directory_unchecked planted_lock 'refuse_unsafe_directory "$SECRETS_DIR" && ' ''
+    run_mutant moved_directory_accepted moved_directory '[ "$PWD" = "$directory" ] ||' 'true ||'
+    run_mutant encryption_without_a_limit encryption_limit 'remaining || failed 124 "nothing was encrypted"' 'remaining || true'
+    run_mutant silent_tar_accepted silent_tar '[[ $clear =~ $NUMBER_RE ]] ||' 'true ||'
+    run_mutant silent_docker_is_quiet silent_in_the_pause '|| failed $? "Docker gave no answer during the pause"' '|| true'
+    run_mutant manifest_status_ignored fail_manifest '|| fail "the manifest cannot be written"' '|| true'
+    run_mutant run_directory_unchecked unsafe_state 'refuse_unsafe_directory "$RUN_DIR" && ' ''
+    run_mutant state_directory_unchecked unsafe_state 'refuse_unsafe_directory "$STATE_DIR" && ' ''
+    run_mutant missing_path_accepted unsafe_clone $'        say "$1 is missing"\n        return 1' $'        say "$1 is missing"\n        return 0'
+    run_mutant file_as_a_directory_accepted unsafe_state $'is not a real directory" >&2\n        return 1' $'is not a real directory" >&2'
+    run_mutant fifo_as_a_file_accepted unsafe_clone $'is not a regular file" >&2\n        return 1' $'is not a regular file" >&2'
+    run_mutant directory_owner_unchecked unsafe_clone $'write (it is $owner_mode)" >&2\n        return 1\n    fi\n}\n\nrefuse_unsafe_destination' $'write (it is $owner_mode)" >&2\n    fi\n}\n\nrefuse_unsafe_destination'
+    run_mutant file_owner_unchecked unsafe_clone $'write (it is $owner_mode)" >&2\n        return 1\n    fi\n}\n\nrequire_present' $'write (it is $owner_mode)" >&2\n    fi\n}\n\nrequire_present'
+    run_mutant clone_part_unchecked unsafe_clone 'require_present "$path" && refuse_unsafe_directory "$path" || return 1' 'require_present "$path" && refuse_unsafe_directory "$path" || true'
+    run_mutant clone_path_grammar_dropped unsafe_clone '[[ ! $COMPOSE_DIR =~ $PATH_RE ]]' 'false'
+    run_mutant any_argument_accepted caller 'elif [ $# -ne 0 ]; then' 'elif false; then'
+    run_mutant root_unchecked caller '[ "$(id -u)" -eq 0 ] ||' 'true ||'
+    run_mutant environment_kept caller '/usr/bin/env -i ' '/usr/bin/env '
+    printf '%s mutants run\n' "$count"
+}
+
+if [[ "$MODE" == mutants ]]; then
+    run_mutants
+else
+    run_checks
+fi
+if [[ "$failures" -ne 0 ]]; then
+    printf '%s check(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all checks passed\n'

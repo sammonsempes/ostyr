@@ -25,6 +25,9 @@ readonly WATCH_KEYS="the stack watch settings ignore nothing and name no CA file
 readonly WATCH_ORDER="the stack watch units order themselves after nothing and never name Docker"
 readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds and keeps its state between two runs"
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
+readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its one setting"
+readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
+readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
 readonly WATCH_PROJECT="the compose project is named ostyr, the name the stack watch asks Docker for"
 readonly WATCH_SOCKET="no service gets the Docker socket"
@@ -696,6 +699,24 @@ stack_watch_runs() {
     launch file_static_run watch_built_into_the_image STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's|^HOST_DIR=.*|HOST_DIR="$OUT_DIR"|' "$WATCH_BUILT"
 }
 
+backup_runs() {
+    local script="$COMPOSE_DIR/backup.sh" name
+    launch file_static_run backup_volume_added STATIC_TEST_COMPOSE_FILE "$COMPOSE_DIR/compose.yaml" 's/^  webstate:.*/&\n  anotherstate: {}/' "$BACKUP_VOLUMES" anotherstate
+    launch file_static_run backup_volume_forgotten STATIC_TEST_BACKUP_SCRIPT "$script" '/^    intelstate$/d' "$BACKUP_VOLUMES"
+    launch file_static_run backup_left_out_unnamed STATIC_TEST_BACKUP_SCRIPT "$script" '/^    "natsdata /d' "$BACKUP_VOLUMES"
+    launch file_static_run backup_volume_twice STATIC_TEST_BACKUP_SCRIPT "$script" 's/^    webstate$/&\n    pgdata/' "$BACKUP_VOLUMES"
+    launch file_static_run backup_directory_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" '/^refuse_unsafe_directory() {$/,/^}$/s/!= 0 \] ||/!= 0 ] \&\&/' "$BACKUP_COPIES"
+    launch file_static_run backup_destination_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" 's/ || \[ "$file_links" != 1 \]//' "$BACKUP_COPIES"
+    launch file_static_run backup_clone_check_drifted STATIC_TEST_BACKUP_SCRIPT "$script" 's/ && refuse_unsafe_directory "$path" || return 1$/ || return 1/' "$BACKUP_COPIES"
+    launch file_static_run backup_root_check_dropped STATIC_TEST_BACKUP_SCRIPT "$script" 's/^    refuse_unsafe_directory \/ || return 1$/    true/' "$BACKUP_COPIES"
+    launch file_static_run backup_mode_mask_narrowed STATIC_TEST_BACKUP_SCRIPT "$script" 's/8#022/8#002/' "$BACKUP_COPIES"
+    launch file_static_run backup_plain_bash STATIC_TEST_BACKUP_SCRIPT "$script" '1s/ -p$//' "$BACKUP_PINNED"
+    launch config_static_run backup_setting_added backup.conf '$a keep=7' "$BACKUP_PINNED"
+    for name in PREPARE_SECONDS DUMP_SECONDS PAUSE_SECONDS UNPAUSE_SECONDS COPY_SECONDS CHECK_SECONDS ENCRYPT_SECONDS FINISH_SECONDS SECRETS_LOCK_SECONDS KILL_AFTER_SECONDS SPARE_BYTES PATCH_BYTES MANIFEST_BYTES SETTINGS_BYTES; do
+        launch file_static_run "backup_long_$name" STATIC_TEST_BACKUP_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$BACKUP_PINNED"
+    done
+}
+
 reload_runs() {
     local script="$COMPOSE_DIR/reload.sh" readme="$COMPOSE_DIR/README.md" compose="$COMPOSE_DIR/compose.yaml"
     launch file_static_run reload_docker_seconds_long STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly DOCKER_SECONDS=15$/&000/' "$RELOAD_PINNED"
@@ -714,6 +735,7 @@ reload_runs() {
 
 file_static_runs() {
     stack_watch_runs
+    backup_runs
     reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
