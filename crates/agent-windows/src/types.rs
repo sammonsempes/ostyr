@@ -296,6 +296,45 @@ pub type HandoffWriteFn = fn(&std::path::Path, &str, &agent_command::desktop_cla
 pub type HandoffExpireFn = fn(&std::path::Path, &str) -> Result<crate::desktop_handoff::Expiry, crate::error::HandoffError>;
 
 
+/// What the deploy thread runs for one order: `deploy::deploy_body` in the service, `unsupported_body` on the console, or a test double.
+pub type DeployBodyFn =
+    fn(&crate::deploy_slot::DeployEnv, &crate::deploy_slot::DeployOrder, &crate::deploy_slot::DeployTrail<'_>) -> crate::deploy_slot::DeployEnd;
+
+
+/// Finds winget (production: `winget_find::locate_winget`), or a test double.
+pub type LocateFn = fn() -> Result<crate::winget_find::Located, crate::winget_find::FindError>;
+
+
+/// One winget run of a deploy (production: `deploy_run::run_deploy_step`), or a test double.
+pub type DeployStepFn = dyn Fn(
+        &crate::deploy_run::DeployStep<'_>,
+        crate::deploy_run::CaptureMode,
+        &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::deploy_run::StepResult, crate::error::DeployRunError>
+    + Send
+    + Sync;
+
+
+/// One bounded read of the output of a deploy step.
+pub type DeployReadFn<'a> = dyn FnMut(&mut [u8], std::time::Duration) -> Result<crate::deploy_run::Look, sys_windows::types::ConsoleError> + 'a;
+
+
+/// The number of processes the job of a deploy step still holds.
+pub type DeployTreeFn<'a> = dyn Fn() -> Result<usize, sys_windows::types::ConsoleError> + 'a;
+
+
+/// One bounded look at the exit code of a deploy step.
+pub type DeployExitFn<'a> = dyn FnMut(std::time::Duration) -> Result<Option<u32>, sys_windows::types::ConsoleError> + 'a;
+
+
+/// The number of names of an open file (production: `deploy_state::held_links`).
+pub type LinksFn = fn(&std::fs::File) -> std::io::Result<u64>;
+
+
+/// Held by whoever runs winget: the round, which never waits for it, or the deploy thread.
+pub type WingetLock = std::sync::Arc<std::sync::Mutex<()>>;
+
+
 /// Appends one declared audit record (production: `core_audit::log::append_declared`), or a test double that refuses chosen records.
 pub type AppendFn = fn(
     &core_audit::log::AuditLog<std::fs::File>,

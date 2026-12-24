@@ -74,6 +74,14 @@ fn lines_are_numbered_and_stripped_of_their_terminator() -> TestResult {
 
 
 #[test]
+fn a_carriage_return_inside_a_line_is_kept_for_the_readers_that_share_the_iterator() -> TestResult {
+    let lines = lines_of(b"a\rb\r\r\n#c\rd".to_vec())?;
+    assert_eq!(lines.iter().map(text_of).collect::<Vec<_>>(), vec![Some("a\rb"), Some("#c\rd")]);
+    Ok(())
+}
+
+
+#[test]
 fn a_line_over_the_cap_is_skipped_to_its_end_and_reported() -> TestResult {
     let mut bytes = vec![b'x'; MAX_LINE_BYTES + 1];
     bytes.extend_from_slice(b"\nnext\n");

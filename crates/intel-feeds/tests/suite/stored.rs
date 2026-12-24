@@ -278,7 +278,7 @@ struct Ran {
 
 fn run(rig: &Rig, replies: Vec<Reply>) -> Result<Ran, Box<dyn std::error::Error>> {
     let server = serve(rig.listener.try_clone()?, replies);
-    let result = read_stored_timed(&rig.config, now(), &|| Duration::ZERO);
+    let result = read_stored_timed(&rig.config, &[], now(), &|| Duration::ZERO);
     let seen = server.join().map_err(|_| "server panicked")??;
     Ok(Ran { result, seen })
 }
@@ -367,7 +367,7 @@ fn a_reply_past_the_byte_cap_is_an_error_never_a_partial_budget() -> TestResult 
     let rig = rig()?;
     let first: Vec<Reply> = script(Vec::new(), COUNT_AT);
     let server = serve_endless(rig.listener.try_clone()?, first);
-    let error = failure(read_stored_timed(&rig.config, now(), &|| Duration::ZERO))?;
+    let error = failure(read_stored_timed(&rig.config, &[], now(), &|| Duration::ZERO))?;
     assert!(matches!(error, ReadError::TooManyBytes(MAX_READ_BYTES)), "{error}");
     server.join().map_err(|_| "server panicked")??;
     let agent = new_agent(None, false)?;
@@ -392,7 +392,7 @@ fn a_spent_deadline_sends_nothing_and_the_wrapper_reads_the_settings_first() -> 
         }
     };
     let server = serve(rig.listener.try_clone()?, script(Vec::new(), SCHEMA_STATEMENTS));
-    let spent = failure(read_stored_timed(&rig.config, now(), &late))?;
+    let spent = failure(read_stored_timed(&rig.config, &[], now(), &late))?;
     assert!(matches!(spent, ReadError::Refused(InsertClass::Timeout)));
     server.join().map_err(|_| "server panicked")??;
     let agent = new_agent(None, false)?;
@@ -403,7 +403,7 @@ fn a_spent_deadline_sends_nothing_and_the_wrapper_reads_the_settings_first() -> 
     ));
     let mut broken = rig.config.clone();
     broken.url = "ftp://example".to_owned();
-    assert!(matches!(read_stored(&broken, now()), Err(ReadError::Setup(LoadError::Settings(_)))));
+    assert!(matches!(read_stored(&broken, &[], now()), Err(ReadError::Setup(LoadError::Settings(_)))));
     Ok(())
 }
 
@@ -414,7 +414,7 @@ fn the_setup_steps_fail_with_their_own_named_errors() -> TestResult {
     let mut missing = rig.config.clone();
     missing.password_file = rig.dir.path().join("absent");
     assert!(matches!(
-        read_stored_timed(&missing, now(), &|| Duration::ZERO),
+        read_stored_timed(&missing, &[], now(), &|| Duration::ZERO),
         Err(ReadError::Setup(LoadError::Password(_)))
     ));
     let binary = rig.dir.path().join("binary");
@@ -423,13 +423,13 @@ fn the_setup_steps_fail_with_their_own_named_errors() -> TestResult {
     let mut not_utf8 = rig.config.clone();
     not_utf8.password_file = binary;
     assert!(matches!(
-        read_stored_timed(&not_utf8, now(), &|| Duration::ZERO),
+        read_stored_timed(&not_utf8, &[], now(), &|| Duration::ZERO),
         Err(ReadError::Setup(LoadError::PasswordEncoding(_)))
     ));
     let mut no_ca = rig.config.clone();
     no_ca.ca_file = Some(rig.dir.path().join("no-ca.pem"));
     assert!(matches!(
-        read_stored_timed(&no_ca, now(), &|| Duration::ZERO),
+        read_stored_timed(&no_ca, &[], now(), &|| Duration::ZERO),
         Err(ReadError::Setup(LoadError::CaFile(_)))
     ));
     let mut bad_name = rig.config.clone();
@@ -639,9 +639,9 @@ fn a_table_already_over_its_cap_leaves_every_feed_out_and_the_order_of_reasons_i
     assert!(left.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap_exceeded")));
     assert!(merged.index.is_empty());
     let fresh = BTreeSet::new();
-    assert_eq!(refusal(&Stored::default(), &merged.index, &fresh, 0, 0, 0), None);
+    assert_eq!(refusal(&Stored::default(), &merged.index, &fresh, 0, 0, 0, None), None);
     let round: BTreeSet<(IocType, String)> = (0..=MAX_READ_ROWS).map(|number| (IocType::Url, format!("http://x/{number}"))).collect();
-    assert!(refusal(&Stored::default(), &merged.index, &round, 0, 0, 0).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
+    assert!(refusal(&Stored::default(), &merged.index, &round, 0, 0, 0, None).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
     Ok(())
 }
 
@@ -898,9 +898,9 @@ fn many_feeds_carrying_one_value_count_as_rows_against_the_stored_bound() -> Tes
     let second = merge_collected(feed_of("b", addresses(1)), now(), &mut merged, &stored);
     assert!(second.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
     assert_eq!((merged.index.len(), merged.records.len()), (1, 1));
-    let same_key = refusal(&stored, &merged.index, &BTreeSet::new(), 0, TWO_ROWS, 0);
+    let same_key = refusal(&stored, &merged.index, &BTreeSet::new(), 0, TWO_ROWS, 0, None);
     assert!(same_key.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
-    assert_eq!(refusal(&stored, &merged.index, &BTreeSet::new(), 0, 1, 0), None);
+    assert_eq!(refusal(&stored, &merged.index, &BTreeSet::new(), 0, 1, 0, None), None);
     Ok(())
 }
 

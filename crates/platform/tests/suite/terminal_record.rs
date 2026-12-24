@@ -16,8 +16,8 @@ use platform::terminal_caps::{
 };
 use platform::terminal_record::{
     agent_event, audit_session, client_event, last_look, next_event, open_apart, opened_in_time, pool_busy, pump_event, record_session,
-    recorder_parts, reserve_once, resize_item, row_outcome, say_farewell, seconds_of, session_policy, show, Farewell, RecordError, RecorderParts,
-    Source, RECORDER_LOST,
+    recorder_parts, reserve_once, resize_item, row_outcome, say_farewell, seconds_of, send_in_time, session_policy, show, Farewell, RecordError,
+    RecorderParts, Source, RECORDER_LOST,
 };
 use platform::terminal_socket::{terminal_channels, PumpEnd, PumpEnds, SessionSide};
 use platform::terminal_wire::ClientItem;
@@ -350,9 +350,9 @@ async fn reached(condition: impl Fn() -> bool) -> TestResult {
 }
 
 
-/// Moves the paused clock by one retry pause at a time: a blocking thread keeps it from moving by itself.
+/// Moves the paused clock by one retry pause at a time, for as long as a condition is waited for: a blocking thread keeps it from moving by itself, and may begin to wait late.
 async fn advanced_until(condition: impl Fn() -> bool) -> TestResult {
-    for _step in 0..RETRIES * RETRIES {
+    for _step in 0..TURNS {
         if !condition() {
             advance(PAUSE).await;
             std::thread::sleep(TURN);
@@ -371,6 +371,13 @@ async fn finished(handle: Recorded) -> Result<Result<BridgeOutcome, RecordError>
 
 async fn outcome_of(handle: Recorded) -> Result<BridgeOutcome, TestError> {
     Ok(finished(handle).await??)
+}
+
+
+/// Nothing shows when the recorder's thread begins to wait for room: from here the clock goes on by itself, so that a wait begun after the last `advance` ends too.
+async fn outcome_on_a_running_clock(handle: Recorded) -> Result<BridgeOutcome, TestError> {
+    tokio::time::resume();
+    outcome_of(handle).await
 }
 
 
@@ -1071,6 +1078,19 @@ async fn a_silent_register_is_left_at_one_limit_for_the_reserve_and_one_for_the_
 }
 
 
+/// A peer that listens and makes no room is given 10 s, neither less nor more.
+#[tokio::test(start_paused = true)]
+async fn a_send_waits_ten_seconds_for_room() -> TestResult {
+    let (peer, _listening) = mpsc::channel(1);
+    peer.try_send("first")?;
+    let begun = Instant::now();
+    assert!(send_in_time(&peer, "second").await.is_err());
+    let waited = begun.elapsed();
+    assert!(waited >= FORWARD_LIMIT && waited <= FORWARD_LIMIT + TURN, "{waited:?}");
+    Ok(())
+}
+
+
 /// The agent's side takes 32 items and no more: the 33rd key waits 10 s, then the session ends.
 #[tokio::test(start_paused = true)]
 async fn a_failed_agent_or_client_send_is_bounded() -> TestResult {
@@ -1104,8 +1124,9 @@ async fn a_failed_agent_or_client_send_is_bounded() -> TestResult {
         }
         assert!(bench.agent_end.try_recv().is_err(), "towards the agent: {towards_agent}");
         advance(SECOND + TURN).await;
-        assert_eq!(outcome_of(handle).await?.reason, CloseReason::ChannelDead);
+        assert_eq!(outcome_on_a_running_clock(handle).await?.reason, CloseReason::ChannelDead);
         assert_eq!(recording_words(&bench)?, QUEUED + 1);
+        tokio::time::pause();
     }
     Ok(())
 }
@@ -1900,11 +1921,10 @@ async fn a_stalled_paste_ends_by_name() -> TestResult {
     assert!(!handle.is_finished() && closes(&bench).is_empty());
     assert_eq!((pump.input.capacity(), to_bridge.capacity()), (0, 0));
     advance(SECOND + TURN).await;
-    assert_eq!(outcome_of(handle).await?.reason, CloseReason::ChannelDead);
+    assert_eq!(outcome_on_a_running_clock(handle).await?.reason, CloseReason::ChannelDead);
     assert_eq!(pump.end.await?, CloseReason::ChannelDead);
     let rows: Vec<String> = closes(&bench).into_iter().map(|row| row.reason).collect();
     assert_eq!(rows, ["channel_dead"]);
     assert_eq!(recording_words(&bench)?, KEYS_THAT_LEAVE + QUEUED + 1);
-    tokio::time::resume();
     stalled_bridge_ends(bridge).await
 }

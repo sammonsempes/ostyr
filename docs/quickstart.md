@@ -25,6 +25,7 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   ```
 
   Without it `install.sh` stops at `install: step build failed` on that `apt-get`; after writing the file, rerun it.
+- The free disk asked above covers a first install. A reinstall over the old `target/` needs more: it failed on a 20 GB disk and passed on a 45 GB one.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
 Build host (any machine with Rust and the eBPF toolchain): builds the agent stage, copied to each endpoint. `deploy/agent-linux/build.sh` refuses any cargo config file by name, so it cannot run as root on a server whose `~/.cargo/config.toml` carries the proxy above: build the stage on a machine without that file (or build it before writing the file, on a network that reaches crates.io directly). Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
@@ -151,6 +152,15 @@ Within about a minute of the end, `/alerts` lists `High  Metric alert host.cpu.h
 
 Endpoint, as root (any directory). This is the full removal by the machine's owner. `systemctl stop ostyr-agent-linux` is refused (`RefuseManualStop=yes`; the normal way to stop the agent is a signed `Stop` order). `systemctl disable --now` is refused only for the stop: it still removes the start at boot, so the agent runs on until the next reboot and does not come back after it. So keep the order below: first nothing may start the agent again, then the process is ended, then the files are removed.
 
+On a machine that also runs the server, remove the server first (below): step 4 deletes `/etc/ostyr`, which holds a file Docker needs to start, and Docker then does not start any more. If that already happened, no data is lost: remove the drop-in that names the missing file and start Docker again, then remove the server as below (or rerun `install.sh` to keep it):
+
+```sh
+sudo rm -f /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf
+sudo systemctl daemon-reload
+sudo systemctl reset-failed docker
+sudo systemctl start docker
+```
+
 1. Only when the agent was installed with `--with-remote-desktop`, remove that endpoint first, with the installer you copied in step 3:
 
    ```sh
@@ -200,10 +210,8 @@ Endpoint, as root (any directory). This is the full removal by the machine's own
 Then, only for what applies to this endpoint:
 
 - The host was isolated by the platform: `sudo nft delete table inet ostyr_isolation`.
-- `suricata.sh` was run: `sudo rm -rf /etc/logrotate.d/ostyr-suricata /run/ostyr-suricata`. The `suricata` package stays installed and running; `/etc/suricata/suricata.yaml.ostyr-orig` is the configuration from before.
+- `suricata.sh` was run: `sudo rm -rf /etc/logrotate.d/ostyr-suricata /run/ostyr-suricata`. The `suricata` package stays installed, and Suricata goes on running with the `suricata.yaml` the script edited. `sudo cp -p /etc/suricata/suricata.yaml.ostyr-orig /etc/suricata/suricata.yaml && sudo systemctl restart suricata` puts back the configuration from before (and drops the changes made to the file since). The script saves that copy the first time it changes the file: when it is absent, the script never changed `suricata.yaml` and there is nothing to restore. If you installed Suricata for Ostyr only, stop it: `sudo systemctl disable --now suricata`.
 - `docker-logs.sh` was run: `sudo rm -rf /run/ostyr-docker-logs` (its setting went with `/etc/ostyr`).
-
-`/etc/ostyr` is shared with a server installed on the same machine: there, remove the server first.
 
 Check that nothing is left (the first command prints nothing, the second `0 timers listed.`):
 

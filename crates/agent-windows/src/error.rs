@@ -19,6 +19,34 @@ pub enum RunError {
 }
 
 
+/// Why one step of a deployment gave no exit code: fixed texts, a number or a system code, never a byte of the child's output.
+#[derive(Debug, Error)]
+pub enum DeployRunError {
+    #[error("the deployment step could not be run")]
+    Job(#[from] sys_windows::types::ConsoleError),
+    #[error("the step printed more than {0} bytes")]
+    TooLarge(usize),
+    #[error("the step was still running at its deadline")]
+    Deadline,
+    #[error("the service stopped during the step")]
+    Stopped,
+}
+
+
+/// Why the state file of a deployment is not read; never a byte of it.
+#[derive(Debug, Error)]
+pub enum DeployStateError {
+    #[error("the deploy state file is refused")]
+    Refused(#[source] sys_windows::types::DirAclError),
+    #[error("the deploy state file cannot be read")]
+    Io(#[from] io::Error),
+    #[error("the deploy state file has another name")]
+    Linked,
+    #[error("the deploy state file is too long")]
+    TooLarge,
+}
+
+
 #[derive(Debug, Error)]
 pub enum DefenderError {
     #[error("the interval is below the 300 second floor")]

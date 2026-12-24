@@ -9,7 +9,7 @@ use core_api::server::new_listener;
 use notify::event::{AccessKind, EventKind};
 use notify::{recommended_watcher, RecursiveMode, Watcher};
 use platform::command_requests::{
-    command_digest, hex_of, pg_store, policy_summary, request_refusal, update_summary, StoredCommand, DIGEST_DOMAIN, SEPARATOR,
+    command_digest, hex_of, pg_store, policy_summary, request_refusal, requested_view, update_summary, StoredCommand, DIGEST_DOMAIN, SEPARATOR,
 };
 use platform::commands::{append_record, commands_access, commands_document, CommandsRuntime, Refusal, INTERNAL};
 use platform::merge::ACTOR;
@@ -274,6 +274,14 @@ async fn an_update_request_stores_the_platforms_digest_and_issues_nothing() -> T
     );
     assert_eq!(row.digest, expected_digest("agent1", &update_action())?);
     assert_eq!(row.digest.len(), DIGEST_CHARS);
+    for (key, kept) in [
+        ("agent", &row.asset),
+        ("action", &row.action),
+        ("ticket", &row.ticket),
+        ("digest", &row.digest),
+    ] {
+        assert_eq!(json.get(key).and_then(Value::as_str), Some(kept.as_str()), "{key}");
+    }
     assert_eq!(
         Some(&row.summary),
         json.get("summary").and_then(Value::as_str).map(str::to_owned).as_ref()
@@ -360,6 +368,8 @@ async fn a_policy_request_digests_the_bytes_it_read_and_never_a_client_digest() 
     let (_, row, _) = stored.first().ok_or("nothing stored")?;
     assert_eq!(row.digest, expected_digest("agent1", &action)?);
     assert_eq!(row.action, "change_policy");
+    assert_eq!(json.get("action"), Some(&json!("change_policy")));
+    assert_eq!(json.get("digest"), Some(&json!(row.digest)));
     assert_eq!(
         row.summary,
         format!("change_policy name=web-1 version=3 digest12={}", sha_prefix(POLICY_TEXT))
@@ -372,6 +382,24 @@ async fn a_policy_request_digests_the_bytes_it_read_and_never_a_client_digest() 
     let with_digest = with_field(policy_body("agent1", "web-1"), "digest", json!("00".repeat(SHA_BYTES)));
     assert_eq!(admin(&harness, POLICY_REQUESTS, &with_digest).await?.0, STATUS_BAD_REQUEST);
     assert_eq!(stored_of(&harness).len(), TWO);
+    Ok(())
+}
+
+
+#[test]
+fn the_reply_repeats_what_was_stored_field_by_field() -> TestResult {
+    let stored = StoredCommand {
+        requester: "r".to_owned(),
+        asset: "a".to_owned(),
+        ticket: "t".to_owned(),
+        action: "c".to_owned(),
+        digest: "d".to_owned(),
+        summary: "s".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(requested_view(stored, "i".to_owned(), 1))?,
+        json!({"request_id": "i", "created_at": 1, "expires_at": 1 + LIFETIME, "agent": "a", "action": "c", "ticket": "t", "digest": "d", "summary": "s"})
+    );
     Ok(())
 }
 

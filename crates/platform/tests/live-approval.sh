@@ -1,6 +1,7 @@
 #!/bin/bash
-# Run as root on the e2e-linux client VM: the approval gate of POST /commands/update and /commands/change_policy over real PostgreSQL and JetStream (AC2E4).
-# Usage: live-approval.sh <bin-dir with ostyr-platform and ostyr-auth> <nats cli> <file holding the datastore NATS admin password>
+# Run as root on the e2e-linux client VM: the confirmation and approval gate of POST /commands/update and /commands/change_policy over real PostgreSQL and JetStream (AC2E4, AC2G5).
+# The passkey proofs are seeded through the example rd_serve, which serves the platform in its own process: no browser and no Zitadel here.
+# Usage: live-approval.sh <bin-dir with rd_serve and ostyr-auth> <nats cli> <file holding the datastore NATS admin password>
 set -uo pipefail
 BIN=$1
 NATS=$2
@@ -86,7 +87,7 @@ printf 'passwordpassword\n' >"$WORK/compromised.txt"
 cat >"$WORK/roles.json" <<'JSON'
 [
 {"name":"command-approver","permissions":["command.approve"]},
-{"name":"dual","permissions":["command.update","command.change_policy","command.approve"]}
+{"name":"dual","permissions":["command.update","command.change_policy","command.approve","remote_shell.open"]}
 ]
 JSON
 printf 'rp_id: lab.test\nrp_origin: "https://lab.test"\nrp_name: Lab\n' >"$WORK/webauthn.yaml"
@@ -139,9 +140,14 @@ settings:
   commands.approval_policy_file: $WORK/approval-policy.yaml
   commands.agent_map_file: $WORK/agents.yaml
 EOT
-setsid timeout 1500 "$BIN/ostyr-platform" "$WORK/module.yaml" >"$WORK/platform.log" 2>&1 </dev/null &
-API_PID=$!
-for _ in $(seq 1 60); do curl -s -o /dev/null "$U/health" && break; sleep 0.5; done
+mkfifo "$WORK/feed"
+exec {FEED}<>"$WORK/feed"
+serve() {
+    setsid timeout 1500 "$BIN/rd_serve" "$WORK/module.yaml" >>"$WORK/platform.log" 2>&1 <"$WORK/feed" &
+    API_PID=$!
+    for _ in $(seq 1 60); do curl -s -o /dev/null "$U/health" && break; sleep 0.5; done
+}
+serve
 login_of() {
     local user=$1 secret=$2 token=
     for _ in 1 2 3; do
@@ -158,6 +164,7 @@ DUAL=$(login_of dual "$(cat "$WORK/secret-dual")")
 check logins 3 "$(for t in "$ADMIN" "$CAPP" "$DUAL"; do [[ -n "$t" ]] && echo x; done | wc -l)"
 post() { curl -s -o "$WORK/body" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" -d "$3" "$U$2"; }
 code_of() { jq -r '.error.code // empty' "$WORK/body"; }
+last_reason() { grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '.parameters.reason // empty'; }
 SHA=$(printf 'ab%.0s' $(seq 1 32))
 SHA2=$(printf 'ef%.0s' $(seq 1 32))
 SIG=$(printf 'cd%.0s' $(seq 1 64))
@@ -166,85 +173,204 @@ reqbody() { printf '{"agent":"%s","version":"%s","sha256":"%s","size":1000,"rele
 polbody() { printf '{"agent":"agent1","version":3,"policy_name":"web-1"%s}' "${1:+,\"request_id\":\"$1\"}"; }
 newreq() { post "$1" /commands/update/requests "$(reqbody "$2" "$3" "${4:-$SHA}")" >/dev/null; jq -r '.request_id' "$WORK/body"; }
 approve() { post "$1" "/access-requests/command/$2/approve" ''; }
+state_of() { psql_run "SELECT state FROM remote_shell_requests WHERE tenant = 'lab' AND request_id = '$1'"; }
+# rd_serve dates a proof 5 s back and a proof older than its request is refused, so the request is left to age first.
+age() { sleep 6; }
+prove() {
+    printf 'proof lab %s %s\n' "$1" "$2" >&"$FEED"
+    for _ in $(seq 1 100); do grep -q "^seeded lab $1 $2\$" "$WORK/platform.log" && break; sleep 0.1; done
+    grep -q "^seeded lab $1 $2\$" "$WORK/platform.log" || { echo "FAIL proof $1 $2 not seeded"; failures=$((failures + 1)); }
+}
+SENT=0
+# leaves <name> <token> <path> <body>: the order leaves, exactly one more in the stream.
+leaves() { check "$1" 201 "$(post "$2" "$3" "$4")"; SENT=$((SENT + 1)); check "$1-stream" "$SENT" "$(stream_count)"; }
+# refused <name> <code> <audit reason> <token> <path> <body>: a 403, its code and its reason, and nothing in the stream.
+refused() {
+    check "$1" 403 "$(post "$4" "$5" "$6")"
+    check "$1-code" "$2" "$(code_of)"
+    check "$1-reason" "$3" "$(last_reason)"
+    check "$1-stream" "$SENT" "$(stream_count)"
+}
+NEED=approval_required
+STEP=step_up_required
 echo "--- cmdb and agent map: web-crit critical, web-low low, web-api low but from the api source"
 psql_run "INSERT INTO cmdb_assets (tenant, id, kind, lifecycle, version) VALUES ('lab','web-crit','server','active',1),('lab','web-low','server','active',1),('lab','web-api','server','active',1)"
 psql_run "INSERT INTO cmdb_attributes (tenant, asset, name, value, source) VALUES ('lab','web-crit','criticality','critical','declared'),('lab','web-low','criticality','low','declared'),('lab','web-api','criticality','low','api')"
-echo "--- low asset needs no request"
-check low-update-201 201 "$(post "$ADMIN" /commands/update "$(upd agent2 1.0.1)")"
-check stream-1 1 "$(stream_count)"
-echo "--- refusals before any request: nothing is published"
-check critical-no-request 403 "$(post "$ADMIN" /commands/update "$(upd agent1 1.0.2)")"
-check critical-no-request-code approval_required "$(code_of)"
-check api-source-is-critical 403 "$(post "$ADMIN" /commands/update "$(upd agent3 1.0.2)")"
-check unknown-agent-is-critical 403 "$(post "$ADMIN" /commands/update "$(upd agent9 1.0.2)")"
+class_low() { psql_run "UPDATE cmdb_attributes SET value = '$1' WHERE tenant = 'lab' AND asset = 'web-low' AND name = 'criticality'"; }
+echo "--- no request: refused on every class"
+for class in low medium high critical; do
+    class_low "$class"
+    refused "no-request-$class" $NEED no_request "$ADMIN" /commands/update "$(upd agent2 1.0.1)"
+done
+refused no-request-policy $NEED no_request "$ADMIN" /commands/change_policy "$(polbody)"
 check bad-request-id 400 "$(post "$ADMIN" /commands/update "$(upd agent1 1.0.2 "$SHA" "not-an-id")")"
 check ping-refuses-request-id 400 "$(post "$ADMIN" /commands/ping '{"agent_id":"agent1","request_id":"0123456789abcdef0123456789abcdef"}')"
-check stream-still-1 1 "$(stream_count)"
-echo "--- approve over HTTP by a second account, issue, then reuse"
+echo "--- low, medium and high: request and passkey, no approver"
+for class in low medium high; do
+    class_low "$class"
+    RC=$(newreq "$ADMIN" agent2 1.1.0)
+    check "reply-$class" "agent2 update CHG-9" "$(jq -r '"\(.agent) \(.action) \(.ticket)"' "$WORK/body")"
+    check "reply-digest-$class" "$(psql_run "SELECT command_digest FROM remote_shell_requests WHERE tenant = 'lab' AND request_id = '$RC'")" "$(jq -r .digest "$WORK/body")"
+    refused "unconfirmed-$class" $STEP mfa_missing "$ADMIN" /commands/update "$(upd agent2 1.1.0 "$SHA" "$RC")"
+    check "unconfirmed-$class-pending" pending "$(state_of "$RC")"
+    age
+    prove admin "$RC"
+    leaves "confirmed-$class" "$ADMIN" /commands/update "$(upd agent2 1.1.0 "$SHA" "$RC")"
+    check "confirmed-$class-used" used "$(state_of "$RC")"
+    check "confirmed-$class-audit" "$class $RC null" "$(grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '"\(.parameters.criticality) \(.parameters.approval_request) \(.parameters.approved_by)"')"
+    refused "again-$class" $NEED request_used "$ADMIN" /commands/update "$(upd agent2 1.1.0 "$SHA" "$RC")"
+done
+class_low low
+echo "--- critical, api source and unknown agent: the passkey alone is not enough"
 R1=$(newreq "$ADMIN" agent1 1.2.3)
-check requester-cannot-use-unapproved 403 "$(post "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")")"
+RA=$(newreq "$ADMIN" agent3 1.0.2)
+RU=$(newreq "$ADMIN" agent9 1.0.2)
+age
+for id in "$R1" "$RA" "$RU"; do prove admin "$id"; done
+refused critical-unapproved $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")"
+refused api-source-is-critical $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent3 1.0.2 "$SHA" "$RA")"
+refused unknown-agent-is-critical $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent9 1.0.2 "$SHA" "$RU")"
 check approve-by-capp 200 "$(approve "$CAPP" "$R1")"
-check approved-update-201 201 "$(post "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")")"
-check stream-2 2 "$(stream_count)"
-check state-used used "$(psql_run "SELECT state FROM remote_shell_requests WHERE tenant = 'lab' AND request_id = '$R1'")"
-check same-approval-twice 403 "$(post "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")")"
-check stream-still-2 2 "$(stream_count)"
-echo "--- an approval binds the exact version and sha256"
+leaves approved-and-confirmed "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")"
+check state-used used "$(state_of "$R1")"
+refused same-approval-twice $NEED request_used "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")"
+echo "--- the confirmation and the approval bind the exact version, sha256 and agent; the approval alone is not enough"
 R2=$(newreq "$ADMIN" agent1 2.0.0)
 check approve-r2 200 "$(approve "$CAPP" "$R2")"
-check other-version 403 "$(post "$ADMIN" /commands/update "$(upd agent1 2.0.1 "$SHA" "$R2")")"
-check other-sha256 403 "$(post "$ADMIN" /commands/update "$(upd agent1 2.0.0 "$SHA2" "$R2")")"
-check other-agent 403 "$(post "$ADMIN" /commands/update "$(upd agent3 2.0.0 "$SHA" "$R2")")"
-check r2-still-pending pending "$(psql_run "SELECT state FROM remote_shell_requests WHERE tenant = 'lab' AND request_id = '$R2'")"
-check r2-exact-201 201 "$(post "$ADMIN" /commands/update "$(upd agent1 2.0.0 "$SHA" "$R2")")"
-echo "--- party B cannot issue party A's approved request; self-approval is refused"
+refused approved-unconfirmed $STEP mfa_missing "$ADMIN" /commands/update "$(upd agent1 2.0.0 "$SHA" "$R2")"
+age
+prove admin "$R2"
+refused other-version $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent1 2.0.1 "$SHA" "$R2")"
+refused other-sha256 $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent1 2.0.0 "$SHA2" "$R2")"
+refused other-agent $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent3 2.0.0 "$SHA" "$R2")"
+refused other-low-agent $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent2 2.0.0 "$SHA" "$R2")"
+check r2-still-pending pending "$(state_of "$R2")"
+leaves r2-exact "$ADMIN" /commands/update "$(upd agent1 2.0.0 "$SHA" "$R2")"
+echo "--- party B cannot issue party A's confirmed request; self-approval is refused; no right, no order"
 R3=$(newreq "$DUAL" agent1 3.0.0)
-check approve-r3 200 "$(approve "$CAPP" "$R3")"
-check admin-uses-duals-request 403 "$(post "$ADMIN" /commands/update "$(upd agent1 3.0.0 "$SHA" "$R3")")"
 R4=$(newreq "$DUAL" agent1 4.0.0)
+check approve-r3 200 "$(approve "$CAPP" "$R3")"
 check dual-self-approve 403 "$(approve "$DUAL" "$R4")"
-check dual-unapproved-issue 403 "$(post "$DUAL" /commands/update "$(upd agent1 4.0.0 "$SHA" "$R4")")"
-check owner-uses-own-approved 201 "$(post "$DUAL" /commands/update "$(upd agent1 3.0.0 "$SHA" "$R3")")"
-echo "--- a policy edited after the approval"
+age
+prove dual "$R3"
+prove dual "$R4"
+refused admin-uses-duals-request $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent1 3.0.0 "$SHA" "$R3")"
+refused dual-unapproved-issue $NEED approval_invalid "$DUAL" /commands/update "$(upd agent1 4.0.0 "$SHA" "$R4")"
+check no-right 403 "$(post "$CAPP" /commands/update "$(upd agent1 3.0.0 "$SHA" "$R3")")"
+check no-right-code forbidden "$(code_of)"
+leaves owner-uses-own-approved "$DUAL" /commands/update "$(upd agent1 3.0.0 "$SHA" "$R3")"
+echo "--- a passkey given for another request, a terminal one included, confirms nothing here"
+RX=$(newreq "$DUAL" agent2 5.0.0)
+RY=$(newreq "$DUAL" agent2 5.0.1)
+check shell-request 201 "$(post "$DUAL" /access-requests/shell '{"asset":"web-low","ticket":"CHG-9"}')"
+RS=$(jq -r '.request_id' "$WORK/body")
+age
+prove dual "$RS"
+prove dual "$RY"
+refused proof-of-other-requests $STEP mfa_missing "$DUAL" /commands/update "$(upd agent2 5.0.0 "$SHA" "$RX")"
+refused shell-id-as-request $NEED no_request "$DUAL" /commands/update "$(upd agent2 5.0.0 "$SHA" "$RS")"
+echo "--- a policy edited after the passkey"
 post "$ADMIN" /commands/change_policy/requests '{"agent":"agent1","version":3,"policy_name":"web-1","ticket":"CHG-9"}' >/dev/null
 R5=$(jq -r '.request_id' "$WORK/body")
 check approve-r5 200 "$(approve "$CAPP" "$R5")"
+age
+prove admin "$R5"
+refused policy-id-on-update $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent1 5.0.0 "$SHA" "$R5")"
 printf 'settings:\n  poll_seconds: 91\n' >"$WORK/policies/web-1.yaml"
-check edited-policy 403 "$(post "$ADMIN" /commands/change_policy "$(polbody "$R5")")"
+refused edited-policy $NEED request_mismatch "$ADMIN" /commands/change_policy "$(polbody "$R5")"
 printf "$POLICY_TEXT" >"$WORK/policies/web-1.yaml"
-check restored-policy 201 "$(post "$ADMIN" /commands/change_policy "$(polbody "$R5")")"
-echo "--- two parallel issues on one approved request: one winner"
-R6=$(newreq "$ADMIN" agent1 6.0.0)
-check approve-r6 200 "$(approve "$CAPP" "$R6")"
-BEFORE=$(stream_count)
-PIDS=
-for i in 1 2 3 4; do
-    curl -s -o "$WORK/par-$i" -w '%{http_code}\n' -X POST -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' -d "$(upd agent1 6.0.0 "$SHA" "$R6")" "$U/commands/update" >"$WORK/par-code-$i" &
-    PIDS="$PIDS $!"
+leaves restored-policy "$ADMIN" /commands/change_policy "$(polbody "$R5")"
+echo "--- four parallel issues on one approved and confirmed request, five rounds: one winner each"
+for round in 1 2 3 4 5; do
+    R6=$(newreq "$ADMIN" agent1 "6.0.$round")
+    check "approve-round-$round" 200 "$(approve "$CAPP" "$R6")"
+    age
+    prove admin "$R6"
+    PIDS=
+    for i in 1 2 3 4; do
+        curl -s -o "$WORK/par-$i" -w '%{http_code}\n' -X POST -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' -d "$(upd agent1 "6.0.$round" "$SHA" "$R6")" "$U/commands/update" >"$WORK/par-code-$i" &
+        PIDS="$PIDS $!"
+    done
+    wait $PIDS
+    SENT=$((SENT + 1))
+    check "parallel-$round-201" 1 "$(cat "$WORK"/par-code-* | grep -c '^201$')"
+    check "parallel-$round-losers" 3 "$(cat "$WORK"/par-[1-4] | grep -o '"code":"approval_required"' | wc -l)"
+    check "parallel-$round-reasons" 3 "$(grep '"command.issue"' "$WORK/audit.log" | tail -4 | jq -r '.parameters.reason // empty' | grep -c '^request_used$')"
+    check "parallel-$round-stream" "$SENT" "$(stream_count)"
 done
-wait $PIDS
-check parallel-201-count 1 "$(cat "$WORK"/par-code-* | grep -c '^201$')"
-check parallel-403-count 3 "$(cat "$WORK"/par-code-* | grep -c '^403$')"
-check stream-one-more $((BEFORE + 1)) "$(stream_count)"
-echo "--- the criticality is read at the issue"
-check low-agent-issued 201 "$(post "$ADMIN" /commands/update "$(upd agent2 1.0.3)")"
-psql_run "UPDATE cmdb_attributes SET value = 'critical' WHERE tenant = 'lab' AND asset = 'web-low' AND name = 'criticality'"
-check raised-asset-needs-approval 403 "$(post "$ADMIN" /commands/update "$(upd agent2 1.0.4)")"
-psql_run "UPDATE cmdb_attributes SET value = 'low' WHERE tenant = 'lab' AND asset = 'web-low' AND name = 'criticality'"
+echo "--- the class is the one of the issue: raised, then lowered, after the request and its passkey"
+RR=$(newreq "$ADMIN" agent2 7.1.0)
+class_low critical
+RL=$(newreq "$ADMIN" agent2 7.2.0)
+age
+prove admin "$RR"
+refused raised-after-the-passkey $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent2 7.1.0 "$SHA" "$RR")"
+class_low low
+refused lowered-still-asks-a-passkey $STEP mfa_missing "$ADMIN" /commands/update "$(upd agent2 7.2.0 "$SHA" "$RL")"
+prove admin "$RL"
+leaves lowered-confirmed "$ADMIN" /commands/update "$(upd agent2 7.2.0 "$SHA" "$RL")"
+leaves back-to-low "$ADMIN" /commands/update "$(upd agent2 7.1.0 "$SHA" "$RR")"
 echo "--- 17 approvals stored: refused with its own reason"
 R7=$(newreq "$ADMIN" agent1 7.0.0)
 psql_run "INSERT INTO remote_shell_approvals (tenant, request_id, approver, approved_at, request_created_at) SELECT 'lab', '$R7', 'user' || g, extract(epoch from now())::bigint, r.created_at FROM generate_series(1, 17) g, remote_shell_requests r WHERE r.tenant = 'lab' AND r.request_id = '$R7'"
-check seventeen-approvals 403 "$(post "$ADMIN" /commands/update "$(upd agent1 7.0.0 "$SHA" "$R7")")"
-check r7-not-consumed pending "$(psql_run "SELECT state FROM remote_shell_requests WHERE tenant = 'lab' AND request_id = '$R7'")"
-echo "--- the criticality store is unavailable: 503, never low"
+age
+prove admin "$R7"
+refused seventeen-approvals $NEED too_many_approvals "$ADMIN" /commands/update "$(upd agent1 7.0.0 "$SHA" "$R7")"
+check r7-not-consumed pending "$(state_of "$R7")"
+echo "--- the criticality store is unavailable: 503, never low, and the confirmation is kept"
+R8=$(newreq "$ADMIN" agent2 8.0.0)
+age
+prove admin "$R8"
 psql_run "ALTER TABLE cmdb_attributes RENAME TO cmdb_attributes_away"
-check store-down 503 "$(post "$ADMIN" /commands/update "$(upd agent2 1.0.5)")"
+check store-down 503 "$(post "$ADMIN" /commands/update "$(upd agent2 8.0.0 "$SHA" "$R8")")"
 check store-down-code command_unavailable "$(code_of)"
 psql_run "ALTER TABLE cmdb_attributes_away RENAME TO cmdb_attributes"
-check store-back 201 "$(post "$ADMIN" /commands/update "$(upd agent2 1.0.6)")"
+leaves store-back "$ADMIN" /commands/update "$(upd agent2 8.0.0 "$SHA" "$R8")"
+echo "--- a shorter passkey age applies live to the next order"
+R9=$(newreq "$ADMIN" agent2 9.0.0)
+age
+prove admin "$R9"
+printf 'dual_approval_from: high\nmfa_max_age_seconds: 6\n' >"$WORK/approval-policy.yaml"
+sleep 8
+refused passkey-too-old $STEP mfa_expired "$ADMIN" /commands/update "$(upd agent2 9.0.0 "$SHA" "$R9")"
+printf 'dual_approval_from: high\nmfa_max_age_seconds: 120\n' >"$WORK/approval-policy.yaml"
+sleep 4
+echo "INFO an edit of mfa_max_age_seconds alone, 6 to 120: status $(post "$ADMIN" /commands/update "$(upd agent2 9.0.0 "$SHA" "$R9")") $(code_of)"
+printf 'dual_approval_from: critical\nmfa_max_age_seconds: 120\n' >"$WORK/approval-policy.yaml"
+sleep 4
+leaves passkey-young-again "$ADMIN" /commands/update "$(upd agent2 9.0.0 "$SHA" "$R9")"
+echo "--- the right removed, then the session closed, after the passkey"
+RD=$(newreq "$DUAL" agent2 9.1.0)
+age
+prove dual "$RD"
+cp "$WORK/roles.json" "$WORK/roles.kept"
+sed -i 's/"command.update",//' "$WORK/roles.json"
+sleep 4
+check right-removed-ends-the-session 401 "$(post "$DUAL" /commands/update "$(upd agent2 9.1.0 "$SHA" "$RD")")"
+DUAL=$(login_of dual "$(cat "$WORK/secret-dual")")
+check right-removed 403 "$(post "$DUAL" /commands/update "$(upd agent2 9.1.0 "$SHA" "$RD")")"
+check right-removed-code forbidden "$(code_of)"
+check right-removed-pending pending "$(state_of "$RD")"
+cp "$WORK/roles.kept" "$WORK/roles.json"
+sleep 4
+RO=$(newreq "$ADMIN" agent2 9.2.0)
+age
+prove admin "$RO"
+curl -s -o /dev/null -X POST -H "Authorization: Bearer $ADMIN" "$U/auth/logout"
+check session-closed 401 "$(post "$ADMIN" /commands/update "$(upd agent2 9.2.0 "$SHA" "$RO")")"
+check session-closed-pending pending "$(state_of "$RO")"
+check still-sent "$SENT" "$(stream_count)"
+echo "--- the platform restarted between the passkey and the order"
+kill "$API_PID"
+wait "$API_PID" 2>/dev/null
+serve
+ADMIN=$(login_of admin "$admin_secret")
+refused restarted $STEP mfa_missing "$ADMIN" /commands/update "$(upd agent2 9.2.0 "$SHA" "$RO")"
+check restarted-pending pending "$(state_of "$RO")"
+prove admin "$RO"
+leaves confirmed-again "$ADMIN" /commands/update "$(upd agent2 9.2.0 "$SHA" "$RO")"
 echo "--- stream and sequences"
-FINAL=$(stream_count)
-check stream-total 8 "$FINAL"
+check stream-total "$SENT" "$(stream_count)"
 echo "--- audit"
 AUDIT=$(cat "$WORK/audit.log")
 grep '"command.issue"' "$WORK/audit.log" | jq -c '{outcome, target, action: .action, p: .parameters}' 2>/dev/null | head -40
@@ -252,7 +378,7 @@ contains audit-approval-request "$R1" "$AUDIT"
 contains audit-approved-by '"approved_by":"capp"' "$(tr -d ' ' <<<"$AUDIT")"
 contains audit-criticality-critical '"criticality":"critical"' "$(tr -d ' ' <<<"$AUDIT")"
 contains audit-criticality-low '"criticality":"low"' "$(tr -d ' ' <<<"$AUDIT")"
-for reason in no_request request_mismatch request_used approval_invalid too_many_approvals command_unavailable; do
+for reason in no_request request_mismatch request_used approval_invalid too_many_approvals command_unavailable mfa_missing mfa_expired; do
     contains "audit-reason-$reason" "\"reason\":\"$reason\"" "$(tr -d ' ' <<<"$AUDIT")"
 done
 absent audit-no-seed "$(cat "$WORK/release.seed")" "$AUDIT"

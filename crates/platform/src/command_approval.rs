@@ -1,9 +1,10 @@
-//! The approval gate of `run_issue` (AC2E4): update and change_policy on a critical asset are issued only with a consumed, approved request bound to that exact action.
+//! The approval gate of `run_issue` (AC2E4, AC2G5): every update and change_policy consumes one request bound to that exact action and confirmed by a fresh passkey step-up, approved too from the policy's class up.
 #![cfg(unix)]
 
 
 use crate::command_requests::{command_digest, now_of};
 use crate::commands::{action_text, Caller, CommandsState, Refusal, INTERNAL, INVALID_AGENT, NOT_CONFIGURED, UNAVAILABLE};
+use crate::deployments_advance::step_up_caller;
 use crate::types::GateNote;
 use alerts::model::Lease;
 use axum::http::StatusCode;
@@ -12,6 +13,7 @@ use cmdb::pg::pg_executor;
 use cmdb::store::declared_criticality;
 use command_issue::issue::{action_of, IssueAction};
 use command_issue::order::check_order_target;
+use core_api::mfa_step_up::{key_of, mfa_proof_of, remove_proof};
 use core_api::state::lock_auth;
 use core_audit::model::Outcome;
 use core_config::error::ConfigError;
@@ -26,7 +28,10 @@ use remote_shell::backend::pg_execute;
 use remote_shell::command_request::{consume_command_request, read_command_request};
 use remote_shell::command_request_model::{CommandBinding, CommandRow};
 use remote_shell::error::{ApprovalError, PolicyError, RequestError};
-use remote_shell::open::{check_approvals, Access, AccessKind, OpenRefusal, OpenRequest, MAX_CLOCK_SKEW_SECONDS, UNKNOWN_ASSET_CRITICALITY};
+use remote_shell::open::{
+    check_approvals, check_mfa, Access, AccessKind, OpenRefusal, OpenRequest, MAX_CLOCK_SKEW_SECONDS, UNKNOWN_ASSET_CRITICALITY,
+};
+use remote_shell::open_api::mfa_of;
 use remote_shell::policy::{parse_policy, policy_of, ValidatedPolicy};
 use remote_shell::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
 use remote_shell::request_model::RequestState;
@@ -63,7 +68,15 @@ pub const REASON_APPROVAL_INVALID: &str = "approval_invalid";
 pub const APPROVAL_REQUIRED: Refusal = Refusal {
     status: StatusCode::FORBIDDEN,
     code: "approval_required",
-    message: "an approved request for this exact command is required",
+    message: "this order needs a valid request, and an approval when the asset's class asks for one",
+};
+
+
+/// One answer for every failed passkey check: the cause is only in the audit.
+pub const STEP_UP_REQUIRED: Refusal = Refusal {
+    status: StatusCode::FORBIDDEN,
+    code: "step_up_required",
+    message: "confirm this order with your passkey, then send it again",
 };
 
 
@@ -84,7 +97,7 @@ pub struct ApprovalRuntime {
 }
 
 
-/// Whether an action can need an approval; exhaustive, so a new action is gated or exempted by name.
+/// Whether an action needs a confirmed request; exhaustive, so a new action is gated or exempted by name.
 pub fn requires_approval(action: &IssueAction) -> bool {
     match action {
         IssueAction::Ping => false,
@@ -312,7 +325,7 @@ pub fn request_id_of(text: Option<&str>) -> Result<Option<&str>, Refusal> {
 }
 
 
-/// Reads, checks and consumes the request in this order: the request, its binding, the evidence, the approvals, then the one consume.
+/// Checks the request, its binding, the evidence, the passkey, the approvals, then consumes once; the proof is read before the row, so the loser of a race sees a used request.
 pub async fn approved(
     (caller, commands, held): (&Caller, &CommandsState, &Lease),
     (action, input): (&IssueAction, &GateInput<'_>),
@@ -332,6 +345,8 @@ pub async fn approved(
         action: action_text(action),
         digest: &digest,
     };
+    let confirmer = step_up_caller(caller);
+    let proof = mfa_proof_of(&caller.app, &confirmer, id).map(mfa_of);
     let mut exec = |bound: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound.clone(), statement);
     let row = read_command_request(&mut exec, scope, id)
         .await
@@ -344,7 +359,7 @@ pub async fn approved(
         kind: AccessKind::Command,
     };
     let roles_of = |approval_tenant: &str, approver: &str| standing_of(caller, approval_tenant, approver);
-    let evidence = evidence_of(&mut exec, scope, id, AccessKind::Command, None, &roles_of, now)
+    let evidence = evidence_of(&mut exec, scope, id, AccessKind::Command, proof, &roles_of, now)
         .await
         .map_err(|error| approval_reason(&error).map_or_else(|refusal| deny(refusal.code, refusal), |reason| deny(reason, APPROVAL_REQUIRED)))?;
     let open = OpenRequest {
@@ -355,6 +370,7 @@ pub async fn approved(
         ticket: row.request.ticket.clone(),
         created_at: row.request.created_at,
     };
+    check_mfa(policy, &open, evidence.mfa.as_ref(), now).map_err(|refusal| deny(&refusal.to_string(), STEP_UP_REQUIRED))?;
     let approvers = check_approvals(policy, &access, &open, Some(level), &evidence, now)
         .map_err(|refusal| deny(open_refusal_reason(&refusal), APPROVAL_REQUIRED))?;
     consume_command_request(&mut exec, scope, id, &caller.user, &binding, now)
@@ -363,11 +379,13 @@ pub async fn approved(
             RequestError::NotAvailable => deny(REASON_REQUEST_USED, APPROVAL_REQUIRED),
             other => unavailable(&other),
         })?;
-    Ok(vec![("approval_request", id.to_owned()), ("approved_by", approvers.join(","))])
+    remove_proof(&caller.app, &key_of(&confirmer, id));
+    let approved_by = (!approvers.is_empty()).then(|| ("approved_by", approvers.join(",")));
+    Ok([("approval_request", id.to_owned())].into_iter().chain(approved_by).collect())
 }
 
 
-/// The gate of one issue: a non-gated action passes with no note; a gated one reads its criticality and, at or above the policy's threshold, consumes one request.
+/// The gate of one issue: a non-gated action passes with no note; a gated one reads its criticality and always consumes one confirmed request.
 pub async fn gate(
     (caller, commands, held): (&Caller, &CommandsState, &Lease),
     (action, input): (&IssueAction, &GateInput<'_>),
@@ -383,13 +401,8 @@ pub async fn gate(
             let agents = current_config(&approval.agents);
             let found = criticality_of(held, &scope, &agents, tenant, input.agent).await.map_err(deny)?;
             let level = found.unwrap_or(UNKNOWN_ASSET_CRITICALITY);
-            let note = vec![("criticality", criticality_token(level).to_owned())];
-            if level >= policy_of(&policy).dual_approval_from {
-                let extra = approved((caller, commands, held), (action, input), (&scope, &policy, level)).await?;
-                Ok(note.into_iter().chain(extra).collect())
-            } else {
-                Ok(note)
-            }
+            let extra = approved((caller, commands, held), (action, input), (&scope, &policy, level)).await?;
+            Ok([("criticality", criticality_token(level).to_owned())].into_iter().chain(extra).collect())
         }
         false => Ok(Vec::new()),
     }

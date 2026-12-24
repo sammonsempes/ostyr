@@ -70,6 +70,18 @@ pub const APPROVER_NUMBER: u32 = 11;
 pub const LOCAL_NUMBER: u32 = 12;
 
 
+pub const UPDATER_NUMBER: u32 = 13;
+
+
+pub const POLICY_NUMBER: u32 = 14;
+
+
+pub const COMMAND_APPROVER_NUMBER: u32 = 15;
+
+
+pub const ANALYST_NUMBER: u32 = 16;
+
+
 /// A local account: its session carries no Zitadel binding.
 pub const LOCAL_USER: &str = "local-runner";
 
@@ -183,6 +195,9 @@ pub fn roles() -> Vec<CustomRole> {
         role("desktop-approver", &["remote_desktop.approve"]),
         role("deployment-runner", &["deployment.run"]),
         role("deployment-reader", &["deployment.read"]),
+        role("updater", &["command.update"]),
+        role("policy-changer", &["command.change_policy"]),
+        role("command-approver", &["command.approve", "command.request"]),
     ]
 }
 
@@ -191,10 +206,14 @@ pub fn accounts() -> Vec<(String, Vec<&'static str>)> {
     vec![
         (
             user_of(REQUESTER_NUMBER),
-            vec!["shell-requester", "desktop-requester", "deployment-runner"],
+            vec!["shell-requester", "desktop-requester", "deployment-runner", "updater", "policy-changer"],
         ),
         (user_of(SECOND_NUMBER), vec!["shell-requester", "desktop-requester"]),
         (user_of(APPROVER_NUMBER), vec!["shell-approver", "desktop-approver", "deployment-reader"]),
+        (user_of(UPDATER_NUMBER), vec!["updater"]),
+        (user_of(POLICY_NUMBER), vec!["policy-changer"]),
+        (user_of(COMMAND_APPROVER_NUMBER), vec!["command-approver"]),
+        (user_of(ANALYST_NUMBER), vec!["analyst"]),
         (LOCAL_USER.to_owned(), vec!["deployment-runner"]),
     ]
 }
@@ -306,9 +325,17 @@ pub fn build(options: &Options, backend: impl FnOnce(&Arc<Fake>) -> AccessBacken
     };
     let built: ApiState = build_state(&config, &inputs, access_requests_access(), vec![access_requests_document()])?;
     let state: SharedState = Arc::new(ApiState { clock: fixed_clock, ..built });
-    [REQUESTER_NUMBER, SECOND_NUMBER, APPROVER_NUMBER]
-        .into_iter()
-        .for_each(|number| bind(&state, number, FINGERPRINT));
+    [
+        REQUESTER_NUMBER,
+        SECOND_NUMBER,
+        APPROVER_NUMBER,
+        UPDATER_NUMBER,
+        POLICY_NUMBER,
+        COMMAND_APPROVER_NUMBER,
+        ANALYST_NUMBER,
+    ]
+    .into_iter()
+    .for_each(|number| bind(&state, number, FINGERPRINT));
     bind_local(&state);
     let router = build_router(Arc::clone(&state), access_router(backend(&fake)));
     Ok(Fixture {

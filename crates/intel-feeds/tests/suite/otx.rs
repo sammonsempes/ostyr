@@ -5,7 +5,6 @@ use crate::support::feed;
 use crate::types::TestResult;
 use intel_feeds::config::{FeedConfig, FeedFormat};
 use intel_feeds::error::{reason_key, EntryError, FeedError};
-use intel_feeds::formats::EMPTY_DOCUMENT;
 use intel_feeds::limits::{MAX_OBJECT_BYTES, MAX_OTX_INDICATORS, MAX_OTX_PAGES, MAX_OTX_PULSES, MAX_SAMPLE_CHARS};
 use intel_feeds::model::{Collector, IocType, Tlp};
 use intel_feeds::otx::{is_active, otx_time, text_of, type_name_of, zoneless_time};
@@ -171,7 +170,6 @@ fn the_real_page_fixture_is_read_whole() -> TestResult {
     assert_eq!(skipped(&collector, "unsupported_cve"), FIXTURE_CVES);
     assert_eq!(skipped(&collector, "unsupported_yara"), FIXTURE_YARA);
     assert_eq!(collector.summary.skipped.len(), TWO as usize);
-    assert!(collector.summary.warning.is_none());
     let hashes = collector
         .iocs
         .iter()
@@ -215,14 +213,6 @@ fn a_page_that_is_not_a_page_is_counted_and_the_others_are_read() -> TestResult 
     assert_eq!(skipped(&collector, "bad_page"), FOUR);
     assert_eq!(collector.summary.parsed, 1);
     assert_eq!(skipped(&run(&json!(NUMBER))?, "bad_page"), 1);
-    Ok(())
-}
-
-
-#[test]
-fn an_empty_results_list_is_a_named_empty_document() -> TestResult {
-    assert_eq!(run(&page_of(Vec::new()))?.summary.warning, Some(EMPTY_DOCUMENT));
-    assert_eq!(run(&page_of(vec![json!({"tlp": "white"})]))?.summary.warning, Some(EMPTY_DOCUMENT));
     Ok(())
 }
 

@@ -22,6 +22,7 @@ use agent_windows::update_install::{update_fields, WORD_IMAGE_UNREADABLE, WORD_S
 use agent_windows::update_swap::{WORD_INSTALL_BROKEN, WORD_UPDATE_INSTALLING};
 use agent_windows::winget::{failure_lines, parsed_lines, spool_full_line, summary_line, update_line, SummaryFacts};
 use agent_windows::winget_find::{FindError, Located};
+use agent_windows::winget_round::{deferral_fields, STATE_DEFERRED, STATE_RESUMED};
 use agent_windows::{software, winget};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
@@ -172,7 +173,8 @@ fn next(kind: OwnLine) -> Option<OwnLine> {
         OwnLine::EventRefused => Some(OwnLine::AgentLog),
         OwnLine::AgentLog => Some(OwnLine::AgentPolicy),
         OwnLine::AgentPolicy => Some(OwnLine::AgentUpdate),
-        OwnLine::AgentUpdate => None,
+        OwnLine::AgentUpdate => Some(OwnLine::AgentWinget),
+        OwnLine::AgentWinget => None,
     }
 }
 
@@ -189,6 +191,7 @@ fn dataset(kind: OwnLine) -> &'static str {
         OwnLine::AgentLog => "ostyr.agent.log",
         OwnLine::AgentPolicy => "ostyr.agent.policy",
         OwnLine::AgentUpdate => "ostyr.agent.update",
+        OwnLine::AgentWinget => "ostyr.agent.winget",
     }
 }
 
@@ -198,7 +201,9 @@ fn expected_event(kind: OwnLine) -> Value {
         OwnLine::Software | OwnLine::SoftwareSummary | OwnLine::Updates | OwnLine::UpdatesSummary => {
             json!({"kind": "state", "category": ["package"], "type": ["info"], "dataset": dataset(kind)})
         }
-        OwnLine::Defender | OwnLine::AgentLog | OwnLine::AgentPolicy | OwnLine::AgentUpdate => json!({"kind": "state", "dataset": dataset(kind)}),
+        OwnLine::Defender | OwnLine::AgentLog | OwnLine::AgentPolicy | OwnLine::AgentUpdate | OwnLine::AgentWinget => {
+            json!({"kind": "state", "dataset": dataset(kind)})
+        }
         OwnLine::EventGap => json!({"kind": "agent.event_gap", "dataset": dataset(kind)}),
         OwnLine::EventRefused => json!({"kind": "agent.event_refused", "dataset": dataset(kind)}),
     }
@@ -435,6 +440,14 @@ fn update_state_samples() -> Vec<String> {
 }
 
 
+fn winget_state_samples() -> Vec<String> {
+    [STATE_DEFERRED, STATE_RESUMED]
+        .iter()
+        .flat_map(|state| [1, u64::MAX].map(|rounds| own_line(OwnLine::AgentWinget, run_stamp(RUN_ID), deferral_fields(state, rounds))))
+        .collect()
+}
+
+
 fn samples(kind: OwnLine) -> Vec<String> {
     match kind {
         OwnLine::Software => software_samples(),
@@ -447,6 +460,7 @@ fn samples(kind: OwnLine) -> Vec<String> {
         OwnLine::AgentLog => vec![log_lost_line(1, run_stamp(RUN_ID)), log_lost_line(u64::MAX, run_stamp(RUN_ID))],
         OwnLine::AgentPolicy => policy_samples(),
         OwnLine::AgentUpdate => update_state_samples(),
+        OwnLine::AgentWinget => winget_state_samples(),
     }
 }
 

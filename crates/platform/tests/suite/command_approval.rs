@@ -1,46 +1,50 @@
-use crate::commands::{audit_text, code_of, published, site_with_runtime, GateRows, Site};
-use crate::commands_sensitive::{admin_post, policies, policy_body, sensitive_lines, site_of, update_body, FULL};
+use crate::command_confirm::{
+    approval_row, approved, cells_of, classed, confirmed, digest_for, digest_of, frozen_clock, gate_rows, last_issue, last_reason, pending,
+    pending_at, plant, policy_action, proof_for, proof_held, prove, requested, site_now, state_of, update_action, with_request, Cells, POLICY_TEXT,
+    REQUEST_ID,
+};
+use crate::commands::{audit_text, body_of, code_of, post, published, site_with_clock, site_with_runtime, Site};
+use crate::commands_sensitive::{admin_post, policies, policy_body, sensitive_lines, session_for, site_of, update_body, FULL};
 use crate::commands_site::{capture, logged};
-use crate::fixture::{APPROVER, COMMANDER, READER};
+use crate::fixture::{ANALYST, APPROVER, COMMANDER, READER, UPDATER};
 use crate::types::{TestError, TestResult};
 use agent_command::model::{Action, PackageManager};
+use alerts::backend::lease;
 use cmdb::model::Criticality;
-use command_issue::issue::{action_of, IssueAction};
+use command_issue::issue::IssueAction;
 use command_issue::limits::Limits;
+use command_issue::sequence::ALLOCATE_SQL;
+use core_api::mfa_step_up::{lock_tables, StepUpProof};
 use core_api::model::ApiIdentity;
 use core_api::types::SharedListener;
 use core_auth::random::os_random;
 use core_auth::store::update_store_file;
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SettingsMap;
-use pg_fake::fake::int8_cell;
 use platform::command_approval::{
-    approval_files_of, approval_reason, asset_of, criticality_of_text, criticality_token, declared_level, gate_scope, load_approval_policy,
-    open_approval, open_refusal_reason, policy_config_error, policy_state, request_fault, request_id_of, requires_approval, SETTING_AGENT_MAP_FILE,
-    SETTING_APPROVAL_POLICY_FILE,
+    approval_files_of, approval_reason, asset_of, criticality_of_text, criticality_token, declared_level, gate, gate_scope, load_approval_policy,
+    open_approval, open_refusal_reason, policy_config_error, policy_state, request_fault, request_id_of, requires_approval, GateInput,
+    SETTING_AGENT_MAP_FILE, SETTING_APPROVAL_POLICY_FILE,
 };
-use platform::command_requests::command_digest;
-use platform::commands::{append_record, Caller, AUDIT_DECLARED_KEYS};
+use platform::commands::{append_record, run_issue, Caller, CommandsState, IssueBody, AUDIT_DECLARED_KEYS};
 use remote_shell::command_request_model::{CommandBinding, CommandRow};
 use remote_shell::error::{ApprovalError, PolicyError, StoreError};
 use remote_shell::open::OpenRefusal;
 use remote_shell::request_model::{RequestKind, RequestRow, RequestState};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::PoisonError;
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 
 
 const UPDATE: &str = "/commands/update";
 
 
 const POLICY: &str = "/commands/change_policy";
-
-
-const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 
 
 const POOL: usize = 4;
@@ -61,6 +65,9 @@ const STATUS_UNAVAILABLE: u16 = 503;
 const STATUS_INTERNAL: u16 = 500;
 
 
+const SHORTER_AGE_SECONDS: i64 = 60;
+
+
 const SHA_BYTES: usize = 32;
 
 
@@ -73,16 +80,19 @@ const SIGNATURE_BYTES: usize = 64;
 const UPDATE_SIZE: u64 = 1_000;
 
 
-const POLICY_VERSION: u64 = 3;
-
-
-const POLICY_TEXT: &str = "settings:\n  poll_seconds: 90\n";
-
-
-const AGE_SECONDS: i64 = 30;
-
-
 const SEVENTEEN: usize = 17;
+
+
+const NINE_ORDERS: usize = 9;
+
+
+const OLD_REQUEST: i64 = 200;
+
+
+const PASSKEY_SECONDS: i64 = 120;
+
+
+const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
 
 
 const DIGEST_CHARS: usize = 64;
@@ -115,105 +125,13 @@ const FAILING_EVIDENCE: &str = "remote_shell_approvals a";
 const FAILING_CONSUME: &str = "SET state = 'used'";
 
 
-struct Cells {
-    requester: &'static str,
-    asset: &'static str,
-    action: &'static str,
-    digest: String,
-    state: &'static str,
-    created_at: i64,
-}
-
-
-fn text(value: &str) -> Option<Vec<u8>> {
-    Some(value.as_bytes().to_vec())
-}
-
-
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
 
-fn update_action() -> IssueAction {
-    IssueAction::Update {
-        version: "1.2.3".to_owned(),
-        sha256: "ab".repeat(SHA_BYTES),
-        size: UPDATE_SIZE,
-        release_signature: [SIGNATURE_BYTE; SIGNATURE_BYTES],
-    }
-}
-
-
-fn policy_action() -> IssueAction {
-    IssueAction::ChangePolicy {
-        version: POLICY_VERSION,
-        policy: POLICY_TEXT.to_owned(),
-    }
-}
-
-
-fn digest_of(action: &IssueAction) -> Result<String, TestError> {
-    Ok(command_digest(postcard::to_stdvec::<Action>, "acme", "agent1", &action_of(action))?)
-}
-
-
-fn cells_of(spec: &Cells) -> Vec<Option<Vec<u8>>> {
-    vec![
-        text(REQUEST_ID),
-        text("command"),
-        text(spec.requester),
-        text(spec.asset),
-        text("CHG-1"),
-        int8_cell(spec.created_at),
-        text(spec.state),
-        text(spec.action),
-        text(&spec.digest),
-        text("update version=1.2.3"),
-    ]
-}
-
-
-fn pending(digest: String) -> Cells {
-    Cells {
-        requester: COMMANDER,
-        asset: "agent1",
-        action: "update",
-        digest,
-        state: "pending",
-        created_at: now() - AGE_SECONDS,
-    }
-}
-
-
-fn rows_of(site: &Site) -> MutexGuard<'_, GateRows> {
-    site.script.rows.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-
-fn approval_row(approver: &str, kind: &str) -> Vec<Option<Vec<u8>>> {
-    vec![text(approver), int8_cell(now()), text(kind)]
-}
-
-
 fn critical(site: &Site) {
-    rows_of(site).criticality = vec![["critical".to_owned(), "declared".to_owned()]];
-}
-
-
-fn approved_request(site: &Site, spec: &Cells) {
-    let mut rows = rows_of(site);
-    rows.request = vec![cells_of(spec)];
-    rows.approvals = vec![approval_row(APPROVER, "command")];
-    rows.consumed = vec![cells_of(spec)];
-}
-
-
-fn with_request(mut body: Value, id: &str) -> Value {
-    if let Some(map) = body.as_object_mut() {
-        map.insert("request_id".to_owned(), Value::String(id.to_owned()));
-    }
-    body
+    classed(site, "critical");
 }
 
 
@@ -236,7 +154,7 @@ async fn update_with(site: &Site, id: Option<&str>) -> Result<(u16, String), Tes
 
 
 #[test]
-fn only_update_change_policy_and_deploy_package_can_need_an_approval() -> TestResult {
+fn only_update_change_policy_and_deploy_package_need_a_confirmed_request() -> TestResult {
     let desktop = IssueAction::OpenDesktop {
         session_id: "s".to_owned(),
         requester: "r".to_owned(),
@@ -266,7 +184,7 @@ fn only_update_change_policy_and_deploy_package_can_need_an_approval() -> TestRe
             requires_approval(&IssueAction::CollectStatus),
             requires_approval(&desktop),
             requires_approval(&update_action()),
-            requires_approval(&policy_action()),
+            requires_approval(&policy_action(POLICY_TEXT)),
         ],
         [false, false, false, true, true]
     );
@@ -536,24 +454,345 @@ fn the_new_audit_keys_are_declared() -> TestResult {
 
 
 #[tokio::test]
-async fn a_low_asset_is_issued_without_a_request_and_audited_with_its_criticality() -> TestResult {
-    let site = site_of(FULL).await?;
-    let (status, code) = update_with(&site, None).await?;
-    assert_eq!((status, code.as_str()), (STATUS_CREATED, ""));
-    assert_eq!(rows_of(&site).seen, ["criticality"]);
-    let audit = audit_text(&site)?;
-    assert!(audit.contains("\"criticality\"") && audit.contains("\"low\""), "{audit}");
-    assert!(!audit.contains("approval_request") && !audit.contains("approved_by"));
+async fn an_order_without_a_request_is_403_on_every_class() -> TestResult {
+    for class in ["low", "medium", "high", "critical"] {
+        let site = site_of(FULL).await?;
+        classed(&site, class);
+        prove(&site, COMMANDER, REQUEST_ID)?;
+        let (status, code) = update_with(&site, None).await?;
+        assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"), "{class}");
+        assert_eq!(last_reason(&site)?, "no_request", "{class}");
+        assert_eq!(gate_rows(&site).seen, ["criticality"], "{class}");
+        nothing_issued(&site);
+    }
     Ok(())
 }
 
 
 #[tokio::test]
-async fn a_request_given_for_a_low_asset_is_not_consumed() -> TestResult {
+async fn a_confirmed_request_is_consumed_and_issued_below_the_threshold_without_an_approver() -> TestResult {
+    for class in ["low", "medium", "high"] {
+        let site = site_of(FULL).await?;
+        classed(&site, class);
+        confirmed(&site, &pending(digest_of(&update_action())?))?;
+        let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
+        assert_eq!((status, code.as_str()), (STATUS_CREATED, ""), "{class}");
+        assert_eq!(gate_rows(&site).seen, ["criticality", "read", "evidence", "consume"], "{class}");
+        assert_eq!(published(&site).len(), 1);
+        assert!(!proof_held(&site, COMMANDER, REQUEST_ID)?, "{class}");
+        let (outcome, parameters) = last_issue(&site)?;
+        assert_eq!(outcome, "success");
+        assert_eq!(parameters.get("criticality").and_then(Value::as_str), Some(class));
+        assert_eq!(parameters.get("approval_request").and_then(Value::as_str), Some(REQUEST_ID));
+        assert!(parameters.get("approved_by").is_none(), "{parameters}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_request_without_its_passkey_is_403_consumes_nothing_and_works_once_confirmed() -> TestResult {
+    for class in ["low", "high"] {
+        let site = site_of(FULL).await?;
+        classed(&site, class);
+        requested(&site, &pending(digest_of(&update_action())?));
+        let (status, json) = admin_post(&site, UPDATE, &with_request(update_body("agent1"), REQUEST_ID)).await?;
+        assert_eq!((status, code_of(&json)), (STATUS_FORBIDDEN, "step_up_required"), "{class}");
+        assert_eq!(
+            json.pointer("/error/message").and_then(Value::as_str),
+            Some("confirm this order with your passkey, then send it again")
+        );
+        assert_eq!(last_reason(&site)?, "mfa_missing");
+        assert_eq!(gate_rows(&site).seen, ["criticality", "read", "evidence"]);
+        nothing_issued(&site);
+        prove(&site, COMMANDER, REQUEST_ID)?;
+        assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED, "{class}");
+    }
+    Ok(())
+}
+
+
+async fn frozen_site() -> Result<Site, TestError> {
+    site_with_clock(&|dir| sensitive_lines(dir, FULL), frozen_clock).await
+}
+
+
+#[tokio::test]
+async fn each_cause_of_an_unusable_passkey_is_the_same_403_with_its_own_reason() -> TestResult {
+    let at = frozen_clock().unix_timestamp();
+    let created = at - OLD_REQUEST;
+    let good = |verified_at: i64| proof_for(COMMANDER, REQUEST_ID, verified_at);
+    let cases = [
+        (
+            StepUpProof {
+                request_id: OTHER_ID.to_owned(),
+                ..good(at)
+            },
+            "mfa_other_request",
+        ),
+        (
+            StepUpProof {
+                tenant: "other".to_owned(),
+                ..good(at)
+            },
+            "mfa_other_tenant",
+        ),
+        (
+            StepUpProof {
+                subject: UPDATER.to_owned(),
+                ..good(at)
+            },
+            "mfa_other_subject",
+        ),
+        (good(created - 1), "mfa_not_fresh"),
+        (good(at + SKEW + 1), "mfa_not_fresh"),
+        (good(at - PASSKEY_SECONDS - 1), "mfa_expired"),
+    ];
+    let mut bodies = BTreeSet::new();
+    for (proof, reason) in cases {
+        let site = frozen_site().await?;
+        requested(
+            &site,
+            &Cells {
+                created_at: created,
+                ..pending(digest_of(&update_action())?)
+            },
+        );
+        plant(&site, (COMMANDER, REQUEST_ID), proof)?;
+        let (status, json) = admin_post(&site, UPDATE, &with_request(update_body("agent1"), REQUEST_ID)).await?;
+        assert_eq!((status, code_of(&json)), (STATUS_FORBIDDEN, "step_up_required"), "{reason}");
+        bodies.insert(json.to_string());
+        assert_eq!(last_reason(&site)?, reason);
+        assert!(!gate_rows(&site).seen.contains(&"consume"), "{reason}");
+        assert!(proof_held(&site, COMMANDER, REQUEST_ID)?, "{reason}");
+        nothing_issued(&site);
+    }
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_passkey_of_exactly_the_maximum_age_or_of_the_second_of_the_request_is_accepted() -> TestResult {
+    let at = frozen_clock().unix_timestamp();
+    for (created_at, verified_at) in [(at - OLD_REQUEST, at - PASSKEY_SECONDS), (at - 1, at - 1)] {
+        let site = frozen_site().await?;
+        let spec = Cells {
+            created_at,
+            ..pending(digest_of(&update_action())?)
+        };
+        requested(&site, &spec);
+        plant(&site, (COMMANDER, REQUEST_ID), proof_for(COMMANDER, REQUEST_ID, verified_at))?;
+        assert_eq!(update_with(&site, Some(REQUEST_ID)).await?, (STATUS_CREATED, String::new()));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_passkey_given_for_another_request_does_not_confirm_this_one() -> TestResult {
     let site = site_of(FULL).await?;
-    let (status, _) = update_with(&site, Some(REQUEST_ID)).await?;
-    assert_eq!(status, STATUS_CREATED);
-    assert_eq!(rows_of(&site).seen, ["criticality"]);
+    requested(&site, &pending(digest_of(&update_action())?));
+    prove(&site, COMMANDER, OTHER_ID)?;
+    prove(&site, UPDATER, REQUEST_ID)?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "step_up_required");
+    assert_eq!(last_reason(&site)?, "mfa_missing");
+    nothing_issued(&site);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn neither_a_passkey_nor_an_approval_stands_for_the_other_on_a_critical_asset() -> TestResult {
+    let site = site_of(FULL).await?;
+    critical(&site);
+    let spec = pending(digest_of(&update_action())?);
+    confirmed(&site, &spec)?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "approval_required");
+    assert_eq!(last_reason(&site)?, "approval_invalid");
+    let unconfirmed = site_of(FULL).await?;
+    critical(&unconfirmed);
+    requested(&unconfirmed, &spec);
+    gate_rows(&unconfirmed).approvals = vec![approval_row(APPROVER, "command", now())];
+    assert_eq!(update_with(&unconfirmed, Some(REQUEST_ID)).await?.1, "step_up_required");
+    assert_eq!(last_reason(&unconfirmed)?, "mfa_missing");
+    for refused in [&site, &unconfirmed] {
+        assert!(!gate_rows(refused).seen.contains(&"consume"));
+        nothing_issued(refused);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_class_changed_after_the_request_is_the_one_that_decides() -> TestResult {
+    let raised = site_of(FULL).await?;
+    confirmed(&raised, &pending(digest_of(&update_action())?))?;
+    critical(&raised);
+    assert_eq!(update_with(&raised, Some(REQUEST_ID)).await?.1, "approval_required");
+    assert_eq!(last_reason(&raised)?, "approval_invalid");
+    nothing_issued(&raised);
+    let lowered = site_of(FULL).await?;
+    critical(&lowered);
+    requested(&lowered, &pending(digest_of(&update_action())?));
+    classed(&lowered, "low");
+    assert_eq!(update_with(&lowered, Some(REQUEST_ID)).await?.1, "step_up_required");
+    prove(&lowered, COMMANDER, REQUEST_ID)?;
+    assert_eq!(update_with(&lowered, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
+    assert_eq!(gate_rows(&lowered).seen.last(), Some(&"consume"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn nine_confirmed_orders_in_a_row_all_leave() -> TestResult {
+    let site = frozen_site().await?;
+    for order in 0..NINE_ORDERS {
+        let spec = Cells {
+            id: format!("{order:032x}"),
+            ..pending_at(digest_of(&update_action())?, site_now(&site)?)
+        };
+        confirmed(&site, &spec)?;
+        assert_eq!(update_with(&site, Some(&spec.id)).await?, (STATUS_CREATED, String::new()), "{order}");
+        assert!(!proof_held(&site, COMMANDER, &spec.id)?);
+    }
+    assert_eq!(published(&site).len(), NINE_ORDERS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_loser_of_a_race_reads_a_used_request_never_a_missing_passkey() -> TestResult {
+    let site = site_of(FULL).await?;
+    confirmed(&site, &pending(digest_of(&update_action())?))?;
+    let state = state_of(&site)?.clone();
+    {
+        let mut rows = gate_rows(&site);
+        rows.consumed = Vec::new();
+        rows.on_read = Some(Arc::new(move || lock_tables(&state).proofs.clear()));
+    }
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "approval_required");
+    assert!(!proof_held(&site, COMMANDER, REQUEST_ID)?);
+    assert_eq!(last_reason(&site)?, "request_used");
+    nothing_issued(&site);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_order_that_fails_after_the_consume_leaves_the_request_used_and_the_passkey_gone() -> TestResult {
+    let site = site_of(FULL).await?;
+    confirmed(&site, &pending(digest_of(&update_action())?))?;
+    failing(&site, ALLOCATE_SQL);
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_UNAVAILABLE);
+    assert_eq!(gate_rows(&site).seen.last(), Some(&"consume"));
+    assert!(!proof_held(&site, COMMANDER, REQUEST_ID)?);
+    assert!(published(&site).is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn ping_and_collect_status_ask_for_no_request_and_no_passkey() -> TestResult {
+    let site = site_of(FULL).await?;
+    let token = session_for(&site, ANALYST)?;
+    for path in ["/commands/ping", "/commands/collect_status"] {
+        assert_eq!(post(&site, Some(&token), path, body_of("agent1")).await?.0, STATUS_CREATED, "{path}");
+    }
+    assert!(gate_rows(&site).seen.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_package_that_reached_the_gate_would_still_need_a_request() -> TestResult {
+    let site = site_of(FULL).await?;
+    let deploy = IssueAction::DeployPackage {
+        manager: PackageManager::Apt,
+        package: "nginx".to_owned(),
+        version: "1.0".to_owned(),
+        service: None,
+        settle_seconds: 0,
+    };
+    let commands = CommandsState {
+        runtime: site.runtime.clone(),
+        engine: Arc::clone(&site.engine),
+        permits: Arc::new(Semaphore::new(1)),
+    };
+    let caller = caller_of(&site, "acme")?;
+    let held = lease(&commands.engine, &commands.permits).await?;
+    let input = GateInput {
+        agent: "agent1",
+        request_id: None,
+    };
+    let refused = gate((&caller, &commands, &held), (&deploy, &input)).await.err();
+    assert_eq!(refused.map(|refusal| refusal.code), Some("approval_required"));
+    assert_eq!(last_reason(&site)?, "no_request");
+    drop(held);
+    let body = IssueBody {
+        agent_id: "agent1".to_owned(),
+    };
+    let stopped = run_issue(&caller, &commands, &deploy, &body, None).await.err();
+    assert_eq!(
+        stopped.map(|refusal| (refusal.status.as_u16(), refusal.code)),
+        Some((STATUS_FORBIDDEN, "deployment_route_only"))
+    );
+    nothing_issued(&site);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_action_comes_from_the_row_of_the_request_whatever_route_confirmed_it() -> TestResult {
+    let site = site_of(FULL).await?;
+    fs::write(policies(&site).join("web.yaml"), POLICY_TEXT)?;
+    confirmed(&site, &pending(digest_of(&policy_action(POLICY_TEXT))?))?;
+    let body = with_request(policy_body("agent1", "web"), REQUEST_ID);
+    let (status, json) = admin_post(&site, POLICY, &body).await?;
+    assert_eq!((status, code_of(&json)), (STATUS_FORBIDDEN, "approval_required"));
+    assert_eq!(last_reason(&site)?, "request_mismatch");
+    nothing_issued(&site);
+    confirmed(&site, &pending(digest_of(&update_action())?))?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_confirmation_for_one_agent_is_not_one_for_another() -> TestResult {
+    let site = site_of(FULL).await?;
+    approved(&site, &pending(digest_of(&update_action())?))?;
+    let (status, json) = admin_post(&site, UPDATE, &with_request(update_body("agent2"), REQUEST_ID)).await?;
+    assert_eq!((status, code_of(&json)), (STATUS_FORBIDDEN, "approval_required"));
+    assert_eq!(last_reason(&site)?, "request_mismatch");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
+    nothing_issued(&site);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_shorter_passkey_age_applies_to_the_next_order() -> TestResult {
+    let site = frozen_site().await?;
+    let at = frozen_clock().unix_timestamp();
+    let spec = Cells {
+        created_at: at - OLD_REQUEST,
+        ..pending(digest_of(&update_action())?)
+    };
+    let half_old = || proof_for(COMMANDER, REQUEST_ID, at - SHORTER_AGE_SECONDS - 1);
+    requested(&site, &spec);
+    plant(&site, (COMMANDER, REQUEST_ID), half_old())?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
+    let approval = site.runtime.approval.as_ref().ok_or("no approval runtime")?;
+    fs::write(
+        &approval.policy_file,
+        format!("dual_approval_from: high\nmfa_max_age_seconds: {SHORTER_AGE_SECONDS}\n"),
+    )?;
+    assert!(matches!(reload(&approval.policy), ReloadOutcome::Applied { .. }));
+    requested(&site, &spec);
+    plant(&site, (COMMANDER, REQUEST_ID), half_old())?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "step_up_required");
+    assert_eq!(last_reason(&site)?, "mfa_expired");
     Ok(())
 }
 
@@ -562,10 +801,12 @@ async fn a_request_given_for_a_low_asset_is_not_consumed() -> TestResult {
 async fn a_critical_asset_without_a_request_is_403_audited_and_burns_no_sequence() -> TestResult {
     let site = site_of(FULL).await?;
     critical(&site);
+    prove(&site, COMMANDER, REQUEST_ID)?;
     let (status, code) = update_with(&site, None).await?;
     assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
     nothing_issued(&site);
-    assert_eq!(rows_of(&site).seen, ["criticality"]);
+    assert_eq!(gate_rows(&site).seen, ["criticality"]);
+    assert_eq!(last_reason(&site)?, "no_request");
     let audit = audit_text(&site)?;
     assert!(audit.contains("\"denied\"") && audit.contains("no_request"), "{audit}");
     Ok(())
@@ -581,15 +822,23 @@ async fn an_unknown_agent_an_api_source_and_an_unparsable_value_are_all_critical
         Vec::new(),
     ] {
         let site = site_of(FULL).await?;
-        rows_of(&site).criticality = rows;
-        let (status, code) = update_with(&site, None).await?;
+        gate_rows(&site).criticality = rows;
+        confirmed(&site, &pending(digest_of(&update_action())?))?;
+        let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
         assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
+        assert_eq!(last_reason(&site)?, "approval_invalid");
         nothing_issued(&site);
     }
     let unknown = site_of(FULL).await?;
-    let (status, json) = admin_post(&unknown, UPDATE, &update_body("agent9")).await?;
+    let spec = Cells {
+        asset: "agent9",
+        ..pending(digest_for("agent9", &update_action())?)
+    };
+    confirmed(&unknown, &spec)?;
+    let (status, json) = admin_post(&unknown, UPDATE, &with_request(update_body("agent9"), REQUEST_ID)).await?;
     assert_eq!((status, code_of(&json)), (STATUS_FORBIDDEN, "approval_required"));
-    assert_eq!(rows_of(&unknown).seen, Vec::<&str>::new());
+    assert_eq!(gate_rows(&unknown).seen, ["read", "evidence"]);
+    assert_eq!(last_reason(&unknown)?, "approval_invalid");
     nothing_issued(&unknown);
     Ok(())
 }
@@ -598,11 +847,13 @@ async fn an_unknown_agent_an_api_source_and_an_unparsable_value_are_all_critical
 #[tokio::test]
 async fn a_failed_criticality_read_is_503_and_never_low() -> TestResult {
     let site = site_of(FULL).await?;
+    confirmed(&site, &pending(digest_of(&update_action())?))?;
     failing(&site, FAILING_CRITICALITY);
-    let (status, code) = update_with(&site, None).await?;
+    let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_UNAVAILABLE, "command_unavailable"));
     nothing_issued(&site);
-    assert!(audit_text(&site)?.contains("command_unavailable"));
+    assert_eq!(last_reason(&site)?, "command_unavailable");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
     Ok(())
 }
 
@@ -610,9 +861,11 @@ async fn a_failed_criticality_read_is_503_and_never_low() -> TestResult {
 #[tokio::test]
 async fn a_second_criticality_row_is_a_malformed_read_and_503() -> TestResult {
     let site = site_of(FULL).await?;
-    rows_of(&site).criticality = vec![["low".to_owned(), "declared".to_owned()], ["low".to_owned(), "declared".to_owned()]];
-    let (status, _) = update_with(&site, None).await?;
+    gate_rows(&site).criticality = vec![["low".to_owned(), "declared".to_owned()], ["low".to_owned(), "declared".to_owned()]];
+    confirmed(&site, &pending(digest_of(&update_action())?))?;
+    let (status, _) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!(status, STATUS_UNAVAILABLE);
+    assert_eq!(gate_rows(&site).seen, ["criticality"]);
     nothing_issued(&site);
     Ok(())
 }
@@ -622,10 +875,10 @@ async fn a_second_criticality_row_is_a_malformed_read_and_503() -> TestResult {
 async fn an_approved_request_is_consumed_once_and_the_order_is_issued_with_its_audit() -> TestResult {
     let site = site_of(FULL).await?;
     critical(&site);
-    approved_request(&site, &pending(digest_of(&update_action())?));
+    approved(&site, &pending(digest_of(&update_action())?))?;
     let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_CREATED, ""));
-    assert_eq!(rows_of(&site).seen, ["criticality", "read", "evidence", "consume"]);
+    assert_eq!(gate_rows(&site).seen, ["criticality", "read", "evidence", "consume"]);
     assert_eq!(published(&site).len(), 1);
     let audit = audit_text(&site)?;
     for needle in ["approval_request", REQUEST_ID, "approved_by", APPROVER, "\"criticality\"", "\"critical\""] {
@@ -642,19 +895,20 @@ async fn an_approved_policy_change_is_bound_to_the_policy_text_read() -> TestRes
     critical(&site);
     let spec = Cells {
         action: "change_policy",
-        ..pending(digest_of(&policy_action())?)
+        ..pending(digest_of(&policy_action(POLICY_TEXT))?)
     };
-    approved_request(&site, &spec);
+    approved(&site, &spec)?;
     let body = with_request(policy_body("agent1", "web"), REQUEST_ID);
     let (status, json) = admin_post(&site, POLICY, &body).await?;
     assert_eq!((status, code_of(&json)), (STATUS_CREATED, ""));
-    assert_eq!(rows_of(&site).seen, ["criticality", "read", "evidence", "consume"]);
+    assert_eq!(gate_rows(&site).seen, ["criticality", "read", "evidence", "consume"]);
     fs::write(policies(&site).join("web.yaml"), "settings:\n  poll_seconds: 91\n")?;
-    approved_request(&site, &spec);
+    approved(&site, &spec)?;
     let (edited, edited_json) = admin_post(&site, POLICY, &body).await?;
     assert_eq!((edited, code_of(&edited_json)), (STATUS_FORBIDDEN, "approval_required"));
     assert_eq!(published(&site).len(), 1);
-    assert!(audit_text(&site)?.contains("request_mismatch"));
+    assert_eq!(last_reason(&site)?, "request_mismatch");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
     Ok(())
 }
 
@@ -669,12 +923,13 @@ async fn a_request_for_another_version_is_a_mismatch_and_is_not_consumed() -> Te
         size: UPDATE_SIZE,
         release_signature: [SIGNATURE_BYTE; SIGNATURE_BYTES],
     };
-    approved_request(&site, &pending(digest_of(&other)?));
+    approved(&site, &pending(digest_of(&other)?))?;
     let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
-    assert_eq!(rows_of(&site).seen, ["criticality", "read"]);
+    assert_eq!(gate_rows(&site).seen, ["criticality", "read"]);
     nothing_issued(&site);
-    assert!(audit_text(&site)?.contains("request_mismatch"));
+    assert_eq!(last_reason(&site)?, "request_mismatch");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
     Ok(())
 }
 
@@ -683,17 +938,19 @@ async fn a_request_for_another_version_is_a_mismatch_and_is_not_consumed() -> Te
 async fn party_b_cannot_issue_the_request_of_party_a() -> TestResult {
     let site = site_of(FULL).await?;
     critical(&site);
-    approved_request(
+    approved(
         &site,
         &Cells {
             requester: "someone-else",
             ..pending(digest_of(&update_action())?)
         },
-    );
+    )?;
+    prove(&site, COMMANDER, REQUEST_ID)?;
     let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
-    assert_eq!(rows_of(&site).seen, ["criticality", "read"]);
-    assert!(audit_text(&site)?.contains("request_mismatch"));
+    assert_eq!(gate_rows(&site).seen, ["criticality", "read"]);
+    assert_eq!(last_reason(&site)?, "request_mismatch");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
     nothing_issued(&site);
     Ok(())
 }
@@ -716,10 +973,12 @@ async fn an_unknown_used_or_expired_request_is_403_with_its_own_reason() -> Test
                 ..pending(digest)
             }),
         };
-        rows_of(&site).request = spec.iter().map(cells_of).collect();
+        prove(&site, COMMANDER, REQUEST_ID)?;
+        gate_rows(&site).request = spec.iter().map(cells_of).collect();
         let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
         assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
-        assert!(audit_text(&site)?.contains(reason), "{reason}");
+        assert_eq!(last_reason(&site)?, reason);
+        assert!(proof_held(&site, COMMANDER, REQUEST_ID)?, "{reason}");
         nothing_issued(&site);
     }
     Ok(())
@@ -736,12 +995,13 @@ async fn no_approval_a_self_approval_or_an_approver_without_the_role_is_refused_
     ] {
         let site = site_of(FULL).await?;
         critical(&site);
-        approved_request(&site, &pending(digest_of(&update_action())?));
-        rows_of(&site).approvals = approver.iter().map(|who| approval_row(who, kind)).collect();
+        approved(&site, &pending(digest_of(&update_action())?))?;
+        gate_rows(&site).approvals = approver.iter().map(|who| approval_row(who, kind, now())).collect();
         let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
         assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"), "{approver:?}");
-        assert!(!rows_of(&site).seen.contains(&"consume"), "{approver:?}");
-        assert!(audit_text(&site)?.contains("approval_invalid"));
+        assert!(!gate_rows(&site).seen.contains(&"consume"), "{approver:?}");
+        assert_eq!(last_reason(&site)?, "approval_invalid");
+        assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
         nothing_issued(&site);
     }
     Ok(())
@@ -752,12 +1012,13 @@ async fn no_approval_a_self_approval_or_an_approver_without_the_role_is_refused_
 async fn a_seventeenth_approval_is_refused_with_its_own_reason() -> TestResult {
     let site = site_of(FULL).await?;
     critical(&site);
-    approved_request(&site, &pending(digest_of(&update_action())?));
-    rows_of(&site).approvals = (0..SEVENTEEN).map(|_| approval_row(APPROVER, "command")).collect();
-    let (status, _) = update_with(&site, Some(REQUEST_ID)).await?;
-    assert_eq!(status, STATUS_FORBIDDEN);
-    assert!(audit_text(&site)?.contains("too_many_approvals"));
-    assert!(!rows_of(&site).seen.contains(&"consume"));
+    approved(&site, &pending(digest_of(&update_action())?))?;
+    gate_rows(&site).approvals = (0..SEVENTEEN).map(|_| approval_row(APPROVER, "command", now())).collect();
+    let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
+    assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
+    assert_eq!(last_reason(&site)?, "too_many_approvals");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
+    assert!(!gate_rows(&site).seen.contains(&"consume"));
     Ok(())
 }
 
@@ -766,18 +1027,20 @@ async fn a_seventeenth_approval_is_refused_with_its_own_reason() -> TestResult {
 async fn a_lost_consume_is_request_used_and_a_failed_one_is_503_and_nothing_is_published() -> TestResult {
     let site = site_of(FULL).await?;
     critical(&site);
-    approved_request(&site, &pending(digest_of(&update_action())?));
-    rows_of(&site).consumed = Vec::new();
+    approved(&site, &pending(digest_of(&update_action())?))?;
+    gate_rows(&site).consumed = Vec::new();
     let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
-    assert!(audit_text(&site)?.contains("request_used"));
+    assert_eq!(last_reason(&site)?, "request_used");
+    assert!(proof_held(&site, COMMANDER, REQUEST_ID)?);
     nothing_issued(&site);
     let broken = site_of(FULL).await?;
     critical(&broken);
-    approved_request(&broken, &pending(digest_of(&update_action())?));
+    approved(&broken, &pending(digest_of(&update_action())?))?;
     failing(&broken, FAILING_CONSUME);
     let (failed, failed_code) = update_with(&broken, Some(REQUEST_ID)).await?;
     assert_eq!((failed, failed_code.as_str()), (STATUS_UNAVAILABLE, "command_unavailable"));
+    assert!(proof_held(&broken, COMMANDER, REQUEST_ID)?);
     nothing_issued(&broken);
     Ok(())
 }
@@ -788,11 +1051,11 @@ async fn a_failed_request_or_evidence_read_is_503() -> TestResult {
     for needle in [FAILING_READ, FAILING_EVIDENCE] {
         let site = site_of(FULL).await?;
         critical(&site);
-        approved_request(&site, &pending(digest_of(&update_action())?));
+        approved(&site, &pending(digest_of(&update_action())?))?;
         failing(&site, needle);
         let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
         assert_eq!((status, code.as_str()), (STATUS_UNAVAILABLE, "command_unavailable"), "{needle}");
-        assert!(!rows_of(&site).seen.contains(&"consume"));
+        assert!(!gate_rows(&site).seen.contains(&"consume"));
         nothing_issued(&site);
     }
     Ok(())
@@ -808,7 +1071,7 @@ async fn a_malformed_request_id_is_a_400_before_any_read() -> TestResult {
     fs::write(policies(&site).join("web.yaml"), POLICY_TEXT)?;
     let (policy_status, json) = admin_post(&site, POLICY, &with_request(policy_body("agent1", "web"), "X")).await?;
     assert_eq!((policy_status, code_of(&json)), (STATUS_BAD_REQUEST, "invalid_request_id"));
-    assert!(rows_of(&site).seen.is_empty());
+    assert!(gate_rows(&site).seen.is_empty());
     nothing_issued(&site);
     Ok(())
 }
@@ -819,7 +1082,7 @@ async fn a_dotted_agent_is_refused_before_the_gate_reads_anything() -> TestResul
     let site = site_of(FULL).await?;
     let (status, json) = admin_post(&site, UPDATE, &update_body("x.orders")).await?;
     assert_eq!((status, code_of(&json)), (STATUS_BAD_REQUEST, "invalid_agent"));
-    assert!(rows_of(&site).seen.is_empty());
+    assert!(gate_rows(&site).seen.is_empty());
     Ok(())
 }
 
@@ -861,16 +1124,22 @@ async fn without_the_two_files_a_gated_action_is_503_not_configured_and_ping_is_
 #[tokio::test]
 async fn the_threshold_is_the_live_policy_file_and_the_map_is_a_live_file() -> TestResult {
     let site = site_of(FULL).await?;
-    rows_of(&site).criticality = vec![["high".to_owned(), "declared".to_owned()]];
-    assert_eq!(update_with(&site, None).await?.0, STATUS_CREATED);
+    classed(&site, "high");
+    let spec = pending(digest_of(&update_action())?);
+    confirmed(&site, &spec)?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
     let approval = site.runtime.approval.as_ref().ok_or("no approval runtime")?;
     fs::write(&approval.policy_file, "dual_approval_from: high\n")?;
     assert!(matches!(reload(&approval.policy), ReloadOutcome::Applied { .. }));
-    let (status, code) = update_with(&site, None).await?;
+    confirmed(&site, &spec)?;
+    let (status, code) = update_with(&site, Some(REQUEST_ID)).await?;
     assert_eq!((status, code.as_str()), (STATUS_FORBIDDEN, "approval_required"));
+    assert_eq!(last_reason(&site)?, "approval_invalid");
     fs::write(&approval.policy_file, "dual_approval_from: bogus\n")?;
     assert!(!matches!(reload(&approval.policy), ReloadOutcome::Applied { .. }));
-    assert_eq!(update_with(&site, None).await?.1, "approval_required");
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "approval_required");
+    classed(&site, "medium");
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
     fs::write(&approval.agent_file, "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web09\n")?;
     assert!(matches!(reload(&approval.agents), ReloadOutcome::Applied { .. }));
     assert_eq!(asset_of(&remote_shell_map(&site)?, "acme", "agent1").as_deref(), Some("web09"));
@@ -881,7 +1150,7 @@ async fn the_threshold_is_the_live_policy_file_and_the_map_is_a_live_file() -> T
 #[tokio::test]
 async fn a_class_in_the_agent_map_never_changes_the_commands_gate() -> TestResult {
     let site = site_of(FULL).await?;
-    rows_of(&site).criticality = vec![["low".to_owned(), "declared".to_owned()]];
+    gate_rows(&site).criticality = vec![["low".to_owned(), "declared".to_owned()]];
     let approval = site.runtime.approval.as_ref().ok_or("no approval runtime")?;
     let (agent_file, agents) = (&approval.agent_file, &approval.agents);
     fs::write(
@@ -889,14 +1158,18 @@ async fn a_class_in_the_agent_map_never_changes_the_commands_gate() -> TestResul
         "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n    criticality: critical\n",
     )?;
     assert!(matches!(reload(agents), ReloadOutcome::Applied { .. }));
-    assert_eq!(update_with(&site, None).await?.0, STATUS_CREATED);
-    rows_of(&site).criticality = vec![["critical".to_owned(), "declared".to_owned()]];
+    let spec = pending(digest_of(&update_action())?);
+    confirmed(&site, &spec)?;
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED);
+    critical(&site);
+    confirmed(&site, &spec)?;
     fs::write(
         agent_file,
         "tenant: acme\nagents:\n  - agent_id: agent1\n    asset: web01\n    criticality: low\n",
     )?;
     assert!(matches!(reload(agents), ReloadOutcome::Applied { .. }));
-    assert_eq!(update_with(&site, None).await?.1, "approval_required");
+    assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.1, "approval_required");
+    assert_eq!(last_reason(&site)?, "approval_invalid");
     Ok(())
 }
 
@@ -938,13 +1211,14 @@ async fn a_tenant_the_register_refuses_is_a_fixed_internal_refusal_audited_denie
 async fn an_approver_without_an_account_or_revoked_after_the_approval_counts_for_nothing() -> TestResult {
     let ghost = site_of(FULL).await?;
     critical(&ghost);
-    approved_request(&ghost, &pending(digest_of(&update_action())?));
-    rows_of(&ghost).approvals = vec![approval_row("ghost", "command")];
+    approved(&ghost, &pending(digest_of(&update_action())?))?;
+    gate_rows(&ghost).approvals = vec![approval_row("ghost", "command", now())];
     assert_eq!(update_with(&ghost, Some(REQUEST_ID)).await?.0, STATUS_FORBIDDEN);
-    assert!(audit_text(&ghost)?.contains("approval_invalid"));
+    assert_eq!(last_reason(&ghost)?, "approval_invalid");
+    assert!(proof_held(&ghost, COMMANDER, REQUEST_ID)?);
     let revoked = site_of(FULL).await?;
     critical(&revoked);
-    approved_request(&revoked, &pending(digest_of(&update_action())?));
+    approved(&revoked, &pending(digest_of(&update_action())?))?;
     update_store_file(&revoked.dir.path().join("accounts.json"), os_random, |accounts, _| {
         accounts.entry(APPROVER.to_owned()).and_modify(|account| {
             account.sessions_valid_after = Some((now() + REVOKED_AHEAD) * NANOS_PER_SECOND);
@@ -953,8 +1227,9 @@ async fn an_approver_without_an_account_or_revoked_after_the_approval_counts_for
     })?
     .saved?;
     assert_eq!(update_with(&revoked, Some(REQUEST_ID)).await?.0, STATUS_FORBIDDEN);
-    assert!(audit_text(&revoked)?.contains("approval_invalid"));
-    assert!(!rows_of(&revoked).seen.contains(&"consume"));
+    assert_eq!(last_reason(&revoked)?, "approval_invalid");
+    assert!(proof_held(&revoked, COMMANDER, REQUEST_ID)?);
+    assert!(!gate_rows(&revoked).seen.contains(&"consume"));
     nothing_issued(&revoked);
     Ok(())
 }
@@ -990,7 +1265,7 @@ async fn the_store_failures_of_the_gate_are_logged_with_their_category() -> Test
     assert!(logged(&buffer).contains("command criticality read failed"));
     let broken = site_of(FULL).await?;
     critical(&broken);
-    approved_request(&broken, &pending(digest_of(&update_action())?));
+    approved(&broken, &pending(digest_of(&update_action())?))?;
     failing(&broken, FAILING_READ);
     assert_eq!(update_with(&broken, Some(REQUEST_ID)).await?.0, STATUS_UNAVAILABLE);
     assert!(logged(&buffer).contains("command approval store refused"));
