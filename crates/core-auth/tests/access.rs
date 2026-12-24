@@ -288,6 +288,21 @@ fn a_misspelled_scan_right_refuses_the_whole_roles_file() -> TestResult {
 
 
 #[test]
+fn a_near_spelled_scan_right_grants_nothing() -> TestResult {
+    ["command", "command.av", "command.avscan", "command.av-scan", "command.av_scan2"]
+        .iter()
+        .try_for_each(|permission| {
+            let text = serde_json::json!([{"name": "near", "permissions": [permission]}]).to_string();
+            let catalog = load_catalog(text.as_bytes())?;
+            assert!(is_allowed(&catalog, &roles(&["near"]), permission), "{permission}");
+            assert!(!is_allowed(&catalog, &roles(&["near"]), PERMISSION_COMMAND_AV_SCAN), "{permission}");
+            Ok::<(), AuthError>(())
+        })?;
+    Ok(())
+}
+
+
+#[test]
 fn malformed_role_data_is_refused_with_fixed_text() -> TestResult {
     let marker = "SECRET-MARKER";
     let broken = load_catalog("[{".as_bytes());
