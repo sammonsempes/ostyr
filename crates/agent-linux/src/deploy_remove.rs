@@ -14,6 +14,10 @@ pub const APT_MARK_PATH: &str = "/usr/bin/apt-mark";
 const NO_FORCE: &str = "--no-force-depends";
 
 
+/// Without it `apt-mark` reads a name it does not know as a regular expression and clears the hold of another package.
+const EXACT_NAME: &str = "APT::Cmd::Pattern-Only=true";
+
+
 /// How the lines of a refusal of dpkg begin under `LC_ALL=C`.
 const REFUSAL_TEXTS: [(&str, &str); 5] = [
     ("dpkg: dependency problems prevent removal of ", WORD_NEEDED_BY_ANOTHER),
@@ -83,7 +87,7 @@ fn unmark(env: &DeployEnv, package: &str, cause: &'static str) -> Stayed {
     let read = || read_records(env, &["--", package]);
     let found = read();
     let left = if any_marked(found.as_deref()) {
-        run_changing(env, APT_MARK_PATH, &["install", "--", package], PROBE_DEADLINE_SECONDS)
+        run_changing(env, APT_MARK_PATH, &["install", "-o", EXACT_NAME, "--", package], PROBE_DEADLINE_SECONDS)
             .inspect_err(|error| tracing::warn!(%error, "deploy removal mark not taken away"))
             .ok();
         read()

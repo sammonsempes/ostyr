@@ -1291,3 +1291,57 @@ pub struct PlaybookRunView {
     pub run: PlaybookRunItem,
     pub trace: PlaybookTrace,
 }
+
+
+/// The devices of one deployment by state, the closed words of the platform: another word makes the line unreadable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentCounts {
+    pub not_issued: u64,
+    pub issuing: u64,
+    pub issued: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+}
+
+
+/// One checked line of the deployment list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentSummary {
+    pub name: String,
+    pub digest: String,
+    pub counts: DeploymentCounts,
+    pub stop_key: Option<&'static str>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentDevice {
+    pub device: String,
+    pub state_key: &'static str,
+    pub reason: Option<String>,
+}
+
+
+/// A wave in file order; a device that failed its checks is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentWave {
+    pub soak_seconds: u32,
+    pub devices: Vec<Option<DeploymentDevice>>,
+}
+
+
+/// One deployment; `digest` is the shown prefix, `None` when the reply's digest is not one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentDetail {
+    pub name: String,
+    pub digest: Option<String>,
+    pub manager: String,
+    pub package: String,
+    pub version: String,
+    pub service: Option<String>,
+    pub settle_seconds: u32,
+    pub stop_after_failures: u32,
+    pub waves: Vec<DeploymentWave>,
+    pub stop_key: Option<&'static str>,
+}

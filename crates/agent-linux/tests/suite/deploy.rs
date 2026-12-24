@@ -3,7 +3,7 @@ use crate::deploy_machine::{
     restarts_call, service_call, AUDIT, CALLS, EVENTS, NAMES, POLICY, PRINTED, RECORD, RECORD_AFTER, REFUSED, RESTARTS, SEEN_AUDIT, SEEN_LINE,
     SEEN_STATE, SERVICE,
 };
-use crate::support::{append, captured_logs_at, epoch_now, scoped_logging, slot_freed, LEN_TWO};
+use crate::support::{append, captured_logs_at, epoch_now, scoped_logging, slot_freed, LEN_THREE, LEN_TWO};
 use crate::types::TestResult;
 use agent_channel::app::shared_log_audit;
 use agent_channel::blocking::spawn_named;
@@ -266,6 +266,7 @@ fn a_deploy_checks_the_name_and_the_previous_version_installs_waits_and_checks_t
         names_call(PACKAGE),
         record_call(PACKAGE),
         compare_call(OLDER, VERSION),
+        list_call(),
         policy_call(PACKAGE),
         install_call("tree=2.1.1-2"),
         restarts_call(UNIT),
@@ -273,6 +274,7 @@ fn a_deploy_checks_the_name_and_the_previous_version_installs_waits_and_checks_t
         record_call(PACKAGE),
         service_call(UNIT),
         restarts_call(UNIT),
+        list_call(),
     ];
     assert_eq!(calls(root), wanted);
     assert_eq!(
@@ -288,7 +290,7 @@ fn a_deploy_checks_the_name_and_the_previous_version_installs_waits_and_checks_t
     assert_eq!(text_at(started, "/target"), "sequence 41");
     assert_eq!(text_at(started, "/request_id"), "command-deploy_package-41");
     assert_eq!(text_at(started, "/parameters/version"), VERSION);
-    assert_eq!(text_at(started, "/justification"), "package=tree previous=1.8.0-1");
+    assert_eq!(text_at(started, "/justification"), "package=tree previous=1.8.0-1 protected=- others=0");
     assert_eq!(records(&machine)?, ["command.deploy.started - -", "command.deploy_package ok -"]);
     assert_eq!(outcomes(&machine)?, ["success ok"]);
     assert_eq!(state_text(&machine), None);
@@ -526,7 +528,10 @@ fn a_refusal_of_apt_keeps_its_word_while_dpkg_still_records_the_previous_state()
             }
             plant(&machine, REFUSED, &format!("Reading package lists...\n{text}"))?;
             ends_with(&machine, &order(), word)?;
-            let read_before = previous.map_or_else(Vec::new, |version| vec![compare_call(version, VERSION), policy_call(PACKAGE)]);
+            let read_before = previous.map_or_else(
+                || vec![list_call()],
+                |version| vec![compare_call(version, VERSION), list_call(), policy_call(PACKAGE)],
+            );
             let wanted: Vec<_> = [names_call(PACKAGE), record_call(PACKAGE)]
                 .into_iter()
                 .chain(read_before)
@@ -806,7 +811,7 @@ fn a_version_written_with_an_epoch_of_zero_is_the_one_dpkg_records_without_it() 
     plant(&first, RECORD_AFTER, &installed(VERSION))?;
     run_deploy_order(&first.env, &written);
     assert_eq!(outcomes(&first)?, ["success ok"]);
-    assert_eq!(calls(first.dir.path()).last(), Some(&compare_call(VERSION, "0:2.1.1-2")));
+    assert!(calls(first.dir.path()).ends_with(&[compare_call(VERSION, "0:2.1.1-2"), list_call()]));
     let again = machine()?;
     plant(&again, RECORD, &installed(VERSION))?;
     run_deploy_order(&again.env, &written);
@@ -909,7 +914,7 @@ fn the_state_file_ends_after_the_final_record_and_the_line() -> TestResult {
             "command.deploy_package state=true line=false"
         ]
     );
-    assert_eq!(noted.iter().position(|call| call.starts_with("command.deploy.started")), Some(LEN_TWO));
+    assert_eq!(noted.iter().position(|call| call.starts_with("command.deploy.started")), Some(LEN_THREE));
     assert_eq!(outcomes(&machine)?, ["success ok"]);
     assert_eq!(state_text(&machine), None);
     Ok(())

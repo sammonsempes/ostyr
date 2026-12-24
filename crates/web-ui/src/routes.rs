@@ -12,6 +12,7 @@ use crate::api::{
     MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY,
     SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
+use crate::deployments::{show_deployment, show_deployments};
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
     ApiClient, AssetPageView, CaseDetailView, CommentView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened,
@@ -278,6 +279,7 @@ pub fn failure_class(failure: &ApiFailure) -> &'static str {
         ApiFailure::OpenRefused(_, _) => "open_refused",
         ApiFailure::Unreadable => "unreadable",
         ApiFailure::ReadLimit => "read_limit",
+        ApiFailure::RowsOverBound => "rows_over_bound",
         ApiFailure::Status(_) => "status",
         ApiFailure::TooLarge => "too_large",
         ApiFailure::Malformed(_) => "malformed",
@@ -309,6 +311,7 @@ pub fn api_refusal(language: Language, csrf: Option<&str>, failure: &ApiFailure)
         ApiFailure::OpenRefused(status, key) => refusal(language, csrf, open_status(*status), key),
         ApiFailure::Unreadable => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "oncall_unreadable"),
         ApiFailure::ReadLimit => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "error_read_limit"),
+        ApiFailure::RowsOverBound => refusal(language, csrf, StatusCode::SERVICE_UNAVAILABLE, "error_rows_over_bound"),
         ApiFailure::Unavailable(_)
         | ApiFailure::Handshake(_)
         | ApiFailure::Status(_)
@@ -2007,6 +2010,8 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/remote-desktop", get(show_desktop))
         .route("/remote-desktop/requests", post(desktop_request_submit))
         .route("/remote-desktop/open", post(desktop_open_submit))
+        .route("/deployments", get(show_deployments))
+        .route("/deployments/{name}", get(show_deployment))
         .route("/remote-shell", get(show_shell))
         .route("/remote-shell/{id}", get(show_shell_session))
         .route("/vulnerabilities", get(show_vulns))

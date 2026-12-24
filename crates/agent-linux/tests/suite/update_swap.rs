@@ -1,7 +1,7 @@
 use crate::stage_support::{
     fake_hooks, good, stage_env, stage_order, stage_sha256, FILE_MODE, RUNNING_CONTENT, STAGE_CONTENT, STAGE_NOW, STAGE_SEED,
 };
-use crate::support::scoped_logging;
+use crate::support::{captured_logs, scoped_logging};
 use crate::types::{Behaviour, TestResult};
 use agent_channel::app::shared_log_audit;
 use agent_channel::outcome::valid_reason;
@@ -15,14 +15,15 @@ use agent_linux::update_stage::{
     PENDING_FILE, STAGE_DIR, UPDATE_DIR,
 };
 use agent_linux::update_swap::{
-    available_bytes, back_up, check_location, check_space, copy_hashing, copy_new, create_temp, discard, install_locked, install_word,
-    open_install_directory, open_self_exe, prior_highest, production_hooks, rename_in, seal, sync_directory, write_chunk, InstallHooks, EXE_NAME,
-    FREE_SPACE_MARGIN_BYTES, PREVIOUS_NAME, WORD_INSTALLING, WORD_INSTALL_FAILED, WORD_PERMISSION, WORD_PREVIOUS_DIR_MISSING,
+    available_bytes, back_up, check_location, check_space, clear_leftover, copy_hashing, copy_new, create_temp, discard, install_locked,
+    install_word, open_install_directory, open_self_exe, prior_highest, production_hooks, rename_in, seal, sync_directory, write_chunk, InstallHooks,
+    EXE_NAME, FREE_SPACE_MARGIN_BYTES, PREVIOUS_NAME, WORD_INSTALLING, WORD_INSTALL_FAILED, WORD_PERMISSION, WORD_PREVIOUS_DIR_MISSING,
     WORD_UNEXPECTED_LOCATION,
 };
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
+use rustix::fs::{mknodat, FileType, Mode, CWD};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -829,11 +830,19 @@ async fn the_copy_helpers_report_a_read_failure_a_clash_and_the_space_margin() -
     let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
     assert_eq!(copy_new(&rig.env.hooks, &mut staged, &order, &bin), Err("digest_mismatch"));
     let mut again = fs::File::open(exe_path(&rig))?;
+    let matching = UpdateOrder {
+        sha256: stage_sha256(RUNNING_CONTENT),
+        size: u64::try_from(RUNNING_CONTENT.len())?,
+        ..order
+    };
     fs::write(bin_path(&rig).join(INSTALL_TEMP_NAME), "left")?;
-    assert_eq!(copy_new(&rig.env.hooks, &mut again, &order, &bin), Err("install_failed"));
+    assert_eq!(copy_new(&rig.env.hooks, &mut again, &matching, &bin), Ok(()));
+    assert_eq!(fs::read(bin_path(&rig).join(INSTALL_TEMP_NAME))?, RUNNING_CONTENT);
     let previous = open_install_directory(&rig.env.install_root, PREVIOUS_DIR, WORD_PREVIOUS_DIR_MISSING)?;
     fs::write(previous_path(&rig).join(PREVIOUS_TEMP_NAME), "left")?;
-    assert_eq!(back_up(&rig.env.hooks, &mut again, &previous), Err("install_failed"));
+    let mut running = fs::File::open(exe_path(&rig))?;
+    assert_eq!(back_up(&rig.env.hooks, &mut running, &previous), Ok(stage_sha256(RUNNING_CONTENT)));
+    assert_eq!(fs::read(previous_path(&rig).join(PREVIOUS_NAME))?, RUNNING_CONTENT);
     Ok(())
 }
 
@@ -917,15 +926,117 @@ async fn a_planted_link_at_a_temporary_name_is_never_followed() -> TestResult {
     let victim = rig.dir.path().join("victim");
     fs::write(&victim, "untouched")?;
     symlink(&victim, bin_path(&rig).join(INSTALL_TEMP_NAME))?;
-    assert_eq!(install_of(&rig, &order), Err("install_failed"));
+    assert_eq!(install_of(&rig, &order), Ok(()));
     assert_eq!(fs::read(&victim)?, b"untouched");
-    assert_eq!(fs::read(exe_path(&rig))?, RUNNING_CONTENT);
+    assert_eq!(fs::read(exe_path(&rig))?, STAGE_CONTENT);
+    assert!(fs::symlink_metadata(exe_path(&rig))?.is_file());
     let second = rig_with(good, fake_hooks())?;
     let other_victim = second.dir.path().join("victim");
     fs::write(&other_victim, "untouched")?;
     symlink(&other_victim, previous_path(&second).join(PREVIOUS_TEMP_NAME))?;
-    assert_eq!(install_of(&second, &order), Err("install_failed"));
+    assert_eq!(install_of(&second, &order), Ok(()));
     assert_eq!(fs::read(&other_victim)?, b"untouched");
+    assert_eq!(fs::read(previous_path(&second).join(PREVIOUS_NAME))?, RUNNING_CONTENT);
+    assert!(fs::symlink_metadata(previous_path(&second).join(PREVIOUS_NAME))?.is_file());
+    Ok(())
+}
+
+
+fn temporary_paths(rig: &Rig) -> Vec<PathBuf> {
+    vec![bin_path(rig).join(INSTALL_TEMP_NAME), previous_path(rig).join(PREVIOUS_TEMP_NAME)]
+}
+
+
+#[tokio::test]
+async fn a_leftover_file_or_fifo_of_either_copy_is_replaced_and_the_install_succeeds() -> TestResult {
+    let _logging = scoped_logging();
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    let partial = rig()?;
+    for path in temporary_paths(&partial) {
+        fs::write(path, "half a binary, longer than what is copied over it")?;
+    }
+    assert_eq!(install_of(&partial, &order), Ok(()));
+    let piped = rig()?;
+    for path in temporary_paths(&piped) {
+        mknodat(CWD, path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+    }
+    assert_eq!(install_of(&piped, &order), Ok(()));
+    for rig in [partial, piped] {
+        assert_eq!(fs::read(exe_path(&rig))?, STAGE_CONTENT);
+        assert_eq!(fs::read(previous_path(&rig).join(PREVIOUS_NAME))?, RUNNING_CONTENT);
+        assert!(temp_names(&rig)?.is_empty());
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cut_or_failed_backup_leaves_the_older_previous_executable_as_it_was() -> TestResult {
+    let _logging = scoped_logging();
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    let cuts: &[fn(&mut InstallHooks)] = &[|hooks| hooks.chunk = fail_first_chunk, |hooks| hooks.rename = fail_previous_rename];
+    for &cut in cuts {
+        let rig = rig_with(good, hooks_with(cut))?;
+        let previous = previous_path(&rig).join(PREVIOUS_NAME);
+        fs::write(&previous, OTHER_BYTES)?;
+        assert_eq!(install_of(&rig, &order), Err("install_failed"));
+        assert_eq!(fs::read(&previous)?, OTHER_BYTES);
+        assert_untouched(&rig)?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_directory_at_either_temporary_name_refuses_the_install_and_names_the_step() -> TestResult {
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    for index in 0..temporary_paths(&rig()?).len() {
+        let rig = rig()?;
+        let planted = temporary_paths(&rig).get(index).ok_or("no path")?.clone();
+        fs::create_dir(&planted)?;
+        let mut outcome = Ok(());
+        let logs = captured_logs(|| outcome = install_of(&rig, &order))?;
+        assert_eq!(outcome, Err("install_failed"));
+        assert!(logs.contains("leftover of an interrupted copy not removed"), "{logs}");
+        assert!(!logs.contains("File exists"), "{logs}");
+        assert_eq!(fs::read(exe_path(&rig))?, RUNNING_CONTENT);
+        assert!(!fs::exists(update_path(&rig).join(PENDING_FILE))?);
+        assert!(planted.is_dir());
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_install_without_the_lock_leaves_the_files_of_the_holder_in_place() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    for path in temporary_paths(&rig) {
+        fs::write(path, "the copy of the holder")?;
+    }
+    let held = take_update_lock(&update_dir_created(&rig)?)?;
+    assert_eq!(install_of(&rig, &order), Err("busy"));
+    for path in temporary_paths(&rig) {
+        assert_eq!(fs::read_to_string(path)?, "the copy of the holder");
+    }
+    drop(held);
+    Ok(())
+}
+
+
+#[test]
+fn a_leftover_that_may_not_be_removed_gives_the_word_of_its_errno_and_an_absent_one_is_fine() -> TestResult {
+    let _logging = scoped_logging();
+    let own = StateDir {
+        handle: fs::File::open("/proc/self")?,
+    };
+    assert_eq!(clear_leftover(&own, "status"), Err(WORD_PERMISSION));
+    let dir = tempdir()?;
+    let empty = StateDir {
+        handle: fs::File::open(dir.path())?,
+    };
+    assert_eq!(clear_leftover(&empty, INSTALL_TEMP_NAME), Ok(()));
     Ok(())
 }
 

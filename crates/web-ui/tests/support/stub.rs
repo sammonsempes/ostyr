@@ -98,6 +98,8 @@ pub struct StubState {
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
     pub desktop_paths: Mutex<Vec<String>>,
+    pub deployment_paths: Mutex<Vec<String>>,
+    pub deployment_reply: Mutex<Option<(StatusCode, String)>>,
     pub desktop_create_reply: Mutex<Option<String>>,
     pub desktop_open_reply: Mutex<Option<(StatusCode, String)>>,
     pub oncall_paths: Mutex<Vec<String>>,
@@ -2283,6 +2285,21 @@ pub async fn desktop_forbidden_handler(State(state): State<Arc<StubState>>, uri:
 }
 
 
+/// Both deployment reads: the reply a test planted, whatever the path, or a 404.
+pub async fn deployment_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    state
+        .deployment_paths
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(uri.to_string());
+    let planted = state.deployment_reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    match planted.filter(|_| authorised(&headers)) {
+        Some((status, body)) => (status, body).into_response(),
+        None => error_reply(StatusCode::NOT_FOUND),
+    }
+}
+
+
 pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
     let state = Arc::new(StubState {
         mode: Mutex::new(mode),
@@ -2304,6 +2321,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),
         desktop_paths: Mutex::new(Vec::new()),
+        deployment_paths: Mutex::new(Vec::new()),
+        deployment_reply: Mutex::new(None),
         desktop_create_reply: Mutex::new(None),
         desktop_open_reply: Mutex::new(None),
         oncall_paths: Mutex::new(Vec::new()),
@@ -2351,6 +2370,9 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/dhcp/leases/mac", get(dhcp_handler))
         .route("/posture/accounts/{account}/findings", get(posture_handler))
         .route("/remote-desktop/sessions", get(desktop_list_handler).post(desktop_open_handler))
+        .route("/deployments", get(deployment_handler))
+        .route("/deployments/{name}", get(deployment_handler))
+        .route("/deployments/{name}/advance", get(deployment_handler))
         .route("/access-requests/desktop", post(desktop_create_handler))
         .route("/remote-desktop/sessions/{id}/credentials", get(desktop_forbidden_handler))
         .route("/access-requests/desktop/pending", get(desktop_forbidden_handler))

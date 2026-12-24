@@ -40,6 +40,12 @@ const AUDIT_LINES: usize = 3;
 const REQUESTS_PER_ROUND: usize = 21;
 
 
+const SHARED_FEEDS: usize = 3;
+
+
+const HELD_DIGESTS: usize = 2;
+
+
 const COPY_AT: usize = 7;
 
 
@@ -283,5 +289,58 @@ fn a_retro_section_without_its_state_file_stops_the_service_by_name() -> TestRes
     let mut running = start(&settings)?;
     wait_for(&mut running, "retro_state_file is required")?;
     assert_eq!(wait_exit(&mut running)?.code(), Some(1));
+    Ok(())
+}
+
+
+/// Answers the digest request of the feed named `good` with rows it holds and every other digest request with nothing.
+fn serve_digests(listener: TcpListener, count: usize) -> JoinHandle<io::Result<Vec<String>>> {
+    spawn(move || {
+        (0..count).try_fold(Vec::new(), |mut seen, _| {
+            let mut stream = accept_guarded(&listener)?;
+            let request = read_request(&mut stream)?;
+            let body = if request.contains("param_feed=good&") || request.contains("param_feed=good ") {
+                (0..HELD_DIGESTS).map(|number| format!("{{\"digest\":\"{number:064x}\"}}\n")).collect()
+            } else {
+                reply_body(&request)
+            };
+            seen.push(request);
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())?;
+            Ok(seen)
+        })
+    })
+}
+
+
+#[test]
+fn the_service_reads_the_rows_of_each_share_and_leaves_out_the_feed_that_would_pass_its_own() -> TestResult {
+    let lab = lab()?;
+    let extra = "  - name: more\n    format: crowdsec\n    path: good.txt\n    ttl_seconds: 4000000000\n    max_live_rows: 3\n";
+    let feeds = feeds_text(&lab, "tenant-a", extra)?
+        .replace("    path: gone.txt\n", "    path: gone.txt\n    max_live_rows: 3\n")
+        .replacen("    path: good.txt\n", "    path: good.txt\n    max_live_rows: 3\n", 1);
+    let settings = write_files(&lab, &feeds, INTERVAL_SECONDS)?;
+    let server = serve_digests(lab.listener.try_clone()?, REQUESTS_PER_ROUND + SHARED_FEEDS);
+    let mut running = start(&settings)?;
+    let reason = wait_for(&mut running, "stored_ioc_feed_cap")?;
+    assert!(
+        reason.contains("feed=\"good\"") && reason.contains("would hold 4 live rows and sends 2, its max_live_rows is 3"),
+        "{reason}"
+    );
+    let failed = wait_for(&mut running, "intel round failed")?;
+    assert!(failed.contains("names=\"good,gone\"") && failed.contains("rows=2"), "{failed}");
+    let requests = server.join().map_err(|_| "server panicked")??;
+    assert_eq!(requests.iter().filter(|request| request.contains("param_feed=")).count(), SHARED_FEEDS);
+    fs::write(
+        lab.dir.path().join("feeds.yaml"),
+        feeds.replacen("max_live_rows: 3\n", "max_live_rows: 249995\n", 1),
+    )?;
+    signal(&running, Signal::HUP)?;
+    wait_for(&mut running, "configuration reload refused")?;
+    signal(&running, Signal::TERM)?;
+    assert!(wait_exit(&mut running)?.success());
+    let audit = fs::read_to_string(lab.dir.path().join("audit.jsonl"))?;
+    assert_eq!(audit.lines().count(), 1);
+    assert!(audit.contains("\"outcome\":\"denied\"") && audit.contains("max_live_rows"), "{audit}");
     Ok(())
 }

@@ -1891,6 +1891,7 @@ async fn each_failure_has_a_fixed_class_name() -> TestResult {
         (ApiFailure::Conflict("full"), "conflict"),
         (ApiFailure::Status(UPSTREAM_STATUS), "status"),
         (ApiFailure::Unreadable, "unreadable"),
+        (ApiFailure::RowsOverBound, "rows_over_bound"),
         (ApiFailure::TooLarge, "too_large"),
         (ApiFailure::Malformed("x"), "malformed"),
         (ApiFailure::from(json), "json"),

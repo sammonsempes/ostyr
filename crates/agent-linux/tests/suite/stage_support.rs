@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 
@@ -205,7 +205,7 @@ pub fn stage_env(
         tenant: "t1".to_owned(),
         audit: Arc::clone(audit),
         sink,
-        slot: Arc::new(AtomicBool::new(false)),
+        slot: agent_linux::deploy_slot::DeploySlot::default(),
         fetch,
         now: stage_now,
         version: STAGE_RUNNING,

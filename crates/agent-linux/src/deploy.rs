@@ -1,5 +1,5 @@
 //! The apt executor of a verified `DeployPackage`: exact name, previous version, install, health check. `deploy_rollback` undoes a failed one.
-use crate::deploy_records::{half_installed_text, record_of};
+use crate::deploy_records::{half_installed_text, lost_text, protected_levels, protected_text, read_records, record_of};
 use crate::deploy_rollback::{after_failure, read_offered};
 use crate::deploy_run::{
     run_deploy_step, CaptureMode, DeploySpec, StepResult, APT_LOCK_TIMEOUT_SECONDS, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES,
@@ -10,13 +10,13 @@ use crate::deploy_state::{create_deploy_state, DeployState};
 use crate::deploy_words::{
     WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DPKG_INTERRUPTED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_HELD_PACKAGE,
     WORD_INSTALL_DEADLINE, WORD_INSTALL_FAILED, WORD_INSTALL_KILLED, WORD_INSTALL_UNRECOGNISED, WORD_LOCK_BUSY, WORD_NAME_UNVERIFIED, WORD_OK,
-    WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WOULD_DOWNGRADE, WORD_WOULD_REMOVE,
-    WORD_WRONG_MANAGER,
+    WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE, WORD_PROTECTED_PACKAGE_LOST, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WOULD_DOWNGRADE,
+    WORD_WOULD_REMOVE, WORD_WRONG_MANAGER,
 };
 use crate::error::DeployRunError;
 use crate::model::SYSTEMCTL_PATH;
 use crate::sensor::kill_group;
-use crate::types::DeployEnded;
+use crate::types::{DeployEnded, ProtectedLevels};
 use agent_command::action::valid_apt_version;
 use agent_command::model::PackageManager;
 use secrecy::ExposeSecret;
@@ -86,7 +86,7 @@ const MENTIONED_LINE: &str = "un ||";
 
 
 /// The architecture word of a package that fits every machine.
-const ANY_ARCHITECTURE: &str = "all";
+pub const ANY_ARCHITECTURE: &str = "all";
 
 
 /// What dpkg-query answers, with exit 1, for a name it has no record of.
@@ -156,7 +156,10 @@ pub fn deploy_body(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgre
     match judge_target(env, target) {
         Err(word) => Some(Err(word)),
         Ok(Some(present)) if same_version(env, &present, &target.version) => Some(check_present(env, target).map(|()| WORD_ALREADY_INSTALLED)),
-        Ok(previous) => install_announced(env, order, progress, previous),
+        Ok(previous) => match read_records(env, &[]).as_deref().and_then(protected_levels) {
+            Some(protected) => install_announced(env, order, progress, previous, &protected),
+            None => Some(Err(WORD_PREVIOUS_UNREADABLE)),
+        },
     }
 }
 
@@ -279,7 +282,13 @@ fn same_version(env: &DeployEnv, recorded: &str, commanded: &str) -> bool {
 
 
 /// Reads what a rollback could install, writes the state file, then the intent record, then installs; without the record nothing is run.
-fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProgress, previous: Option<String>) -> Option<DeployEnded> {
+fn install_announced(
+    env: &DeployEnv,
+    order: &DeployOrder,
+    progress: &DeployProgress,
+    previous: Option<String>,
+    protected: &ProtectedLevels,
+) -> Option<DeployEnded> {
     let offered = previous.as_ref().and_then(|_version| read_offered(env, &order.target.package));
     let state = DeployState {
         sequence: order.sequence,
@@ -290,17 +299,33 @@ fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProg
     };
     match create_deploy_state(&env.state, &state, &progress.state_created) {
         Err(word) => Some(Err(word)),
-        Ok(()) => (env.audit)(started_entry(env, &state))
+        Ok(()) => (env.audit)(started_entry(env, &state, &protected_text(protected)))
             .inspect_err(|error| tracing::error!(%error, "deploy intent not audited"))
             .ok()
             .map(|_record| {
-                install_and_check(env, &order.target, progress, state.previous.clone()).map_err(|cause| {
-                    let word = after_failure(env, &state, offered.as_deref(), cause);
-                    progress.half_installed.get_or_init(|| half_installed_text(env, &state.package));
-                    word
-                })
+                let ended = install_and_check(env, &order.target, progress, state.previous.clone())
+                    .map_err(|cause| after_failure(env, &state, offered.as_deref(), cause));
+                look_for_losses(env, &state.package, progress, protected, ended)
             }),
     }
+}
+
+
+/// The second reading, after everything the order ran: a protected package lost meanwhile replaces the word, which the findings keep.
+fn look_for_losses(env: &DeployEnv, package: &str, progress: &DeployProgress, protected: &ProtectedLevels, ended: DeployEnded) -> DeployEnded {
+    let records = read_records(env, &[]);
+    let lost = lost_text(protected, records.as_deref().and_then(protected_levels).as_ref());
+    if lost.is_some() || ended.is_err() {
+        let word = ended.unwrap_or_else(|failure| failure);
+        let loss = lost
+            .as_ref()
+            .map(|names| format!("{names} cause={word} "))
+            .into_iter()
+            .collect::<String>();
+        let half = half_installed_text(env, package, records.as_deref());
+        progress.findings.get_or_init(|| format!("{loss}{half}"));
+    }
+    lost.map_or(ended, |_names| Err(WORD_PROTECTED_PACKAGE_LOST))
 }
 
 

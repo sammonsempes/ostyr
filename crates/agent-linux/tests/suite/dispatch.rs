@@ -2222,6 +2222,18 @@ async fn an_update_order_is_never_run_as_an_isolation_order() -> TestResult {
 }
 
 
+/// The update thread owns a clone of its environment until its end.
+fn update_thread_ended(update: &Arc<agent_linux::update_stage::StageEnv>) -> bool {
+    (0..crate::support::SLOT_POLLS).any(|_| {
+        let ended = Arc::strong_count(update) == 1;
+        if !ended {
+            std::thread::sleep(Duration::from_millis(crate::support::SLOT_POLL_MILLIS));
+        }
+        ended
+    })
+}
+
+
 #[tokio::test]
 async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_second_update_is_busy() -> TestResult {
     let _logging = scoped_logging();
@@ -2240,13 +2252,14 @@ async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_secon
     let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
     tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
     entered.recv_timeout(guard)?;
-    assert!(update.slot.load(Ordering::SeqCst));
+    assert!(update.slot.0.load(Ordering::SeqCst));
     assert_eq!(
         reasons(&rig)?,
         vec![("ping".to_owned(), "ok".to_owned()), ("update".to_owned(), "busy".to_owned())]
     );
     release.send(())?;
-    assert!(crate::support::slot_freed(&update.slot));
+    assert!(update_thread_ended(&update));
+    assert!(update.slot.0.load(Ordering::SeqCst));
     assert_eq!(reasons(&rig)?.len(), THREE_LINES);
     assert_eq!(reasons(&rig)?.last(), Some(&("update".to_owned(), "ok".to_owned())));
     assert_eq!(
@@ -2275,7 +2288,7 @@ async fn a_refused_update_thread_start_is_fetch_failed_and_frees_the_slot() -> T
     sender.try_send(update_order("0.2.0", FIRST)?)?;
     drop(sender);
     run_admin_worker(receiver, &gated, &AtomicBool::new(false)).await;
-    assert!(!update.slot.load(Ordering::SeqCst));
+    assert!(!update.slot.0.load(Ordering::SeqCst));
     assert_eq!(reasons(&rig)?, vec![("update".to_owned(), "fetch_failed".to_owned())]);
     assert_eq!(agent_linux::stop::end_reason_of(&update.end.reason), agent_linux::model::EndReason::None);
     Ok(())
