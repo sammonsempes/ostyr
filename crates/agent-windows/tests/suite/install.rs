@@ -232,7 +232,12 @@ fn a_system_volume_other_than_c_is_refused_before_anything_is_touched() -> TestR
     let mut made = scenario();
     made.volume_ok = false;
     let (result, out) = run(&made);
-    assert!(matches!(result, Err(ServeError::SystemVolume)));
+    let refused = result.err().ok_or("the install went on")?;
+    assert!(matches!(refused, ServeError::SystemVolume));
+    assert_eq!(
+        refused.to_string(),
+        r"C:\Windows\System32\wevtutil.exe is missing (or the system volume is not C:), the installer refuses"
+    );
     assert!(made.calls.borrow().is_empty());
     assert!(out.is_empty());
     Ok(())

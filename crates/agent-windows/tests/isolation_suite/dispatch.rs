@@ -164,6 +164,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy: isolation::policy_env(root.path()),
             update: isolation::update_env(root.path())?,
+            deploy: isolation::deploy_env(root.path()),
         },
         log_path,
         _root: root,
@@ -436,6 +437,7 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         terminate: agent_windows::dispatch::TERMINATE_FN,
         policy: isolation::policy_env(&made.env.state_dir),
         update: isolation::update_env(&made.env.state_dir)?,
+        deploy: isolation::deploy_env(&made.env.state_dir),
     };
     settle_order(
         &broken,

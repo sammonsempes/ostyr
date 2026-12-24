@@ -1,5 +1,6 @@
 //! The winget run inside a round: room is checked before the run and again with its lines, then everything is appended in one write.
 
+use crate::envelope::{own_line, OwnLine};
 use crate::error::PollError;
 use crate::model::PollEnv;
 use crate::room::{fits, pending_bytes, refused_bytes};
@@ -8,6 +9,7 @@ use crate::software::{software_full_line, software_lines};
 use crate::types::LinesFn;
 use crate::winget::{spool_full_line, winget_lines};
 use agent_channel::spool::{append_locked, pause_between_lock_attempts};
+use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -84,5 +86,74 @@ pub fn spool_run(
                 .map_err(PollError::Spool),
             None => Ok(DefenderStep::Refused),
         }
+    }
+}
+
+
+pub const DATASET_WINGET: &str = "ostyr.agent.winget";
+
+
+/// The `agent.sensor.name` of the deferral lines: those columns exist on the platform, which drops a field without one.
+pub const SENSOR_WINGET: &str = "winget";
+
+
+pub const STATE_DEFERRED: &str = "deferred";
+
+
+pub const STATE_RESUMED: &str = "resumed";
+
+
+/// Why the winget step of a round was skipped: a deploy holds the winget lock.
+pub const REASON_DEPLOY_RUNNING: &str = "deploy_running";
+
+
+/// The rounds in a row whose due winget step was skipped, and whether the platform was told of the first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deferral {
+    pub rounds: u64,
+    pub told: bool,
+}
+
+
+/// The `agent.sensor` fields of a deferral line, `suppressed` being the rounds skipped so far.
+pub fn deferral_fields(state: &'static str, rounds: u64) -> Map<String, Value> {
+    let sensor = json!({"name": SENSOR_WINGET, "state": state, "reason": REASON_DEPLOY_RUNNING, "suppressed": rounds});
+    Map::from_iter([("agent".to_owned(), json!({"sensor": sensor}))])
+}
+
+
+/// Appends one deferral line; the answer says whether it was written, and a refusal never fails the round.
+pub fn spool_deferral(env: &PollEnv<'_>, state: &'static str, rounds: u64) -> bool {
+    let lines = [own_line(OwnLine::AgentWinget, (env.now)(), deferral_fields(state, rounds))];
+    let written = pending_bytes(env.spool).and_then(|pending| {
+        if fits(pending, &lines, env.max_spool_bytes) {
+            append_locked(lines.into_iter().map(Ok), env.spool, env.lock_attempts, &mut pause_between_lock_attempts).map(|_appended| true)
+        } else {
+            Ok(false)
+        }
+    });
+    written.unwrap_or_else(|error| {
+        warn!(kind = ?error.kind(), state, "winget deferral line not written");
+        false
+    })
+}
+
+
+/// Counts one skipped winget step; the first one is reported, and tried again in the next round while its line cannot be written.
+pub fn note_deferred(env: &PollEnv<'_>, deferral: &mut Deferral) {
+    deferral.rounds = deferral.rounds.saturating_add(1);
+    if deferral.rounds == 1 {
+        warn!("winget step skipped, a deploy is running winget");
+    }
+    if !deferral.told {
+        deferral.told = spool_deferral(env, STATE_DEFERRED, deferral.rounds);
+    }
+}
+
+
+/// Reports that the winget step runs again and how many rounds skipped it; the count is kept while its line cannot be written.
+pub fn note_resumed(env: &PollEnv<'_>, deferral: &mut Deferral) {
+    if deferral.rounds > 0 && spool_deferral(env, STATE_RESUMED, deferral.rounds) {
+        *deferral = Deferral::default();
     }
 }

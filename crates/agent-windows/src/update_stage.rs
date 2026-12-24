@@ -786,7 +786,7 @@ pub fn started_update_entry(context: &ReloadContext, order: AdminOrder, update: 
 /// Appends an audit record; a failure is logged and the answer says whether it was written.
 pub fn audit_logged(audit: &AuditLog<File>, entry: NewEntry) -> bool {
     append_declared(audit, entry, &COMMAND_DECLARED_KEYS)
-        .inspect_err(|failure| error!(%failure, "update audit failed"))
+        .inspect_err(|failure| error!(%failure, "command audit failed"))
         .is_ok()
 }
 
@@ -825,9 +825,26 @@ pub fn report_broken(outcomes: &OutcomeSink, order: AdminOrder) {
 }
 
 
+/// The settled audit record, then the outcome line, of an order a thread of its own ran; a lost one is logged and changes nothing else.
+pub fn settle_records(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, outcome: &Result<String, &'static str>) {
+    let result = outcome.as_ref().map(|_text| ()).map_err(|word| *word);
+    settle_with(sinks, order, command_entry(sinks.1, order, outcome, None), result);
+}
+
+
+/// `settle_records` with the audit record given by the caller.
+pub fn settle_with(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, entry: NewEntry, result: Result<(), &'static str>) {
+    let (audit, _context, outcomes) = sinks;
+    let written = audit_logged(audit, entry);
+    let line = line_of(outcomes, order, result);
+    let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
+    debug!(written, appended, "order records settled");
+}
+
+
 /// What the update thread runs: the stage, the install, the settled audit record, the outcome line, then the end of the service.
 pub fn run_update(env: &StageEnv, sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, update: &UpdateOrder, runtime: &Handle) {
-    let (audit, context, outcomes) = sinks;
+    let outcomes = sinks.2;
     let intent = || record_intent(sinks, order, update);
     let broken = || report_broken(outcomes, order);
     let result = stage_checked(env, update, runtime).and_then(|(update_dir, stage_dir)| {
@@ -845,22 +862,20 @@ pub fn run_update(env: &StageEnv, sinks: (&AuditLog<File>, &ReloadContext, &Outc
     let sequence = order.sequence;
     info!(sequence, installed, "update settled");
     let outcome = result.map(|()| WORD_INSTALLING.to_owned());
-    let written = audit_logged(audit, command_entry(context, order, &outcome, None));
-    let line = line_of(outcomes, order, outcome.as_ref().map(|_text| ()).map_err(|word| *word));
-    let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
-    debug!(written, appended, "update records settled");
+    settle_records(sinks, order, &outcome);
     if installed {
         env.end.notify_one();
     }
 }
 
 
-/// The worker's part: claims the single slot, writes the intent record and starts the `ostyr-update` thread, then returns at once.
+/// The worker's part: claims the single slot, refuses while a deploy runs (the end of the service would cut its install), writes the intent record and starts the `ostyr-update` thread, then returns at once.
 pub fn begin_update(env: &AdminEnv, order: AdminOrder, update: UpdateOrder, runtime: Handle) -> Result<(), &'static str> {
     if env.update.slot.swap(true, Ordering::SeqCst) {
         Err(WORD_BUSY)
     } else {
         let guard = SlotGuard(Arc::clone(&env.update));
+        (!env.deploy.slot.load(Ordering::SeqCst)).then_some(()).ok_or(WORD_BUSY)?;
         append_declared(&env.audit, started_update_entry(&env.context, order, &update), &COMMAND_DECLARED_KEYS).map_err(|failure| {
             error!(%failure, "update not started, its audit record could not be written");
             REASON_AUDIT_UNAVAILABLE

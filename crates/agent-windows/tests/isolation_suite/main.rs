@@ -4,8 +4,13 @@
 mod agent;
 mod av_scan;
 mod confirm;
+mod deploy;
+mod deploy_executor;
+mod deploy_wiring;
 mod desktop;
 mod dispatch;
+#[path = "../executor_support/types.rs"]
+mod executor_support;
 mod isolation;
 #[path = "../common/isolation.rs"]
 mod isolation_common;

@@ -1,17 +1,19 @@
 use crate::cycle::poll_repeat;
 use crate::defender_run::defender_once;
+use crate::deploy_slot::try_winget;
 use crate::error::PollError;
 use crate::metrics::MetricsHooks;
 use crate::metrics_round::run_metrics_step;
 use crate::model::{ChannelState, PollEnv, PollTotals};
 use crate::room::{fits, pending_bytes, refused_bytes};
 use crate::settings::{channels_of, observation, Observed, Settings};
+use crate::types::WingetLock;
 use crate::winget_find::{FindError, Located};
-use crate::winget_round::{spool_software, spool_winget};
+use crate::winget_round::{note_deferred, note_resumed, spool_software, spool_winget, Deferral};
 use agent_channel::spool::{append_locked, pause_between_lock_attempts};
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use sys_windows::host_metrics::CpuTimes;
 use tracing::warn;
 
@@ -26,6 +28,8 @@ pub struct RoundState {
     pub winget_waited: Option<u64>,
     pub winget_blocked: bool,
     pub software_blocked: bool,
+    pub winget_lock: WingetLock,
+    pub winget_deferral: Deferral,
     pub metrics: Option<MetricsHooks>,
     pub metrics_waited: Option<u64>,
     pub metrics_blocked: bool,
@@ -156,21 +160,19 @@ pub fn run_round(
 }
 
 
-/// The winget run of the round, when it is enabled and due; its wait is kept like the defender's. `true` when it ran.
+/// The winget run of the round, when it is enabled and due; its wait is kept like the defender's. `true` when it ran. While a deploy holds the winget lock the step is skipped, never waited for, and stays due.
 pub fn run_winget_step(env: &mut PollEnv<'_>, round: &mut RoundState, snapshot: &Settings) -> Result<bool, PollError> {
     match round.winget {
         Some(hooks) if defender_due(round.winget_waited, snapshot.updates_interval_seconds) => {
-            let step = spool_winget(env, &hooks, &mut round.winget_blocked)?;
-            let ran = step != DefenderStep::NoRoom;
-            if ran {
-                spool_software(env, &hooks, &mut round.software_blocked)?;
-            }
-            round.winget_waited = if ran {
-                Some(next_waited(round.winget_waited, true, snapshot.poll_interval_seconds))
+            let lock = Arc::clone(&round.winget_lock);
+            let held = try_winget(&lock);
+            if held.is_some() {
+                note_resumed(env, &mut round.winget_deferral);
+                run_due_winget(env, round, &hooks, snapshot.poll_interval_seconds)
             } else {
-                round.winget_waited
-            };
-            Ok(ran)
+                note_deferred(env, &mut round.winget_deferral);
+                Ok(false)
+            }
         }
         Some(_) => {
             round.winget_waited = Some(next_waited(round.winget_waited, false, snapshot.poll_interval_seconds));
@@ -178,6 +180,18 @@ pub fn run_winget_step(env: &mut PollEnv<'_>, round: &mut RoundState, snapshot: 
         }
         None => Ok(false),
     }
+}
+
+
+/// The update run, then the list run unless the spool had no room; the caller holds the winget lock.
+pub fn run_due_winget(env: &mut PollEnv<'_>, round: &mut RoundState, hooks: &WingetHooks, poll_interval_seconds: u64) -> Result<bool, PollError> {
+    let step = spool_winget(env, hooks, &mut round.winget_blocked)?;
+    let ran = step != DefenderStep::NoRoom;
+    if ran {
+        spool_software(env, hooks, &mut round.software_blocked)?;
+        round.winget_waited = Some(next_waited(round.winget_waited, true, poll_interval_seconds));
+    }
+    Ok(ran)
 }
 
 

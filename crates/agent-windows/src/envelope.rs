@@ -7,6 +7,7 @@ use crate::policy_change::POLICY_DATASET;
 use crate::software::{DATASET_SOFTWARE, DATASET_SOFTWARE_SUMMARY};
 use crate::update_install::UPDATE_STATE_DATASET;
 use crate::winget::{DATASET_SUMMARY, DATASET_UPDATE};
+use crate::winget_round::DATASET_WINGET;
 use agent_channel::outcome::timestamp_text;
 use core_audit::ecs::ECS_VERSION;
 use serde_json::{json, Map, Value};
@@ -30,6 +31,7 @@ pub enum OwnLine {
     AgentLog,
     AgentPolicy,
     AgentUpdate,
+    AgentWinget,
 }
 
 
@@ -45,6 +47,7 @@ pub fn event_of(kind: OwnLine) -> Value {
         OwnLine::AgentLog => json!({"kind": KIND_STATE, "dataset": DATASET_AGENT_LOG}),
         OwnLine::AgentPolicy => json!({"kind": KIND_STATE, "dataset": POLICY_DATASET}),
         OwnLine::AgentUpdate => json!({"kind": KIND_STATE, "dataset": UPDATE_STATE_DATASET}),
+        OwnLine::AgentWinget => json!({"kind": KIND_STATE, "dataset": DATASET_WINGET}),
     }
 }
 

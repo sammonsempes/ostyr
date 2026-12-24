@@ -2,17 +2,20 @@
 pub mod support;
 
 
+use crate::deploy_run::logged;
 use crate::types;
+use agent_windows::deploy_slot::try_winget;
 use agent_windows::error::{PollError, RunError};
 use agent_windows::model::{PollEnv, RunEnd, RunRequest, MAX_EVENTS_PER_POLL, WEVTUTIL_PATH};
 use agent_windows::round::{run_winget_step, DefenderStep, RoundState, WingetHooks};
 use agent_windows::settings::{Settings, MIN_SPOOL_BYTES};
+use agent_windows::types::WingetLock;
 use agent_windows::winget::{
     error_exit_code, error_name, failure_lines, inventory_lines, skip_name, summary_line, update_line, winget_arguments, winget_environment,
     winget_lines, SummaryFacts, WINGET_ARGUMENTS, WINGET_DEADLINE_SECONDS,
 };
 use agent_windows::winget_find::{FindError, Located};
-use agent_windows::winget_round::{current_run_id, lines_that_fit, run_id_from, spool_winget};
+use agent_windows::winget_round::{current_run_id, lines_that_fit, note_deferred, note_resumed, run_id_from, spool_winget, Deferral};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
 use patch_inventory::error::{InventoryError, WingetError};
@@ -22,10 +25,14 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use support::{Answer, Runs};
 use time::OffsetDateTime;
 use types::TestResult;
+
+
+const DEFERRED_ROUNDS: u64 = 3;
 
 
 const ONE: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-one.txt");
@@ -661,5 +668,148 @@ fn the_cadence_runs_when_due_waits_otherwise_and_stays_off_without_hooks() -> Te
     assert!(!run_winget_step(&mut env, &mut round, &settings)?);
     assert_eq!(round.winget_waited, Some(ONE_HOUR));
     assert_eq!(runs.get(), TWO_STEPS_RUNS);
+    Ok(())
+}
+
+
+fn frozen_now() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + Duration::from_secs(RUN_ID)
+}
+
+
+fn sensors(text: &str) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let lines: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    Ok(lines
+        .into_iter()
+        .filter(|line| line.pointer("/event/dataset") == Some(&Value::from("ostyr.agent.winget")))
+        .collect())
+}
+
+
+fn deferral_line(state: &str, rounds: u64) -> Result<Value, time::error::Format> {
+    Ok(serde_json::json!({
+        "@timestamp": frozen_now().format(&time::format_description::well_known::Rfc3339)?,
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "state", "dataset": "ostyr.agent.winget"},
+        "agent": {"sensor": {"name": "winget", "state": state, "reason": "deploy_running", "suppressed": rounds}},
+    }))
+}
+
+
+#[test]
+fn a_held_lock_skips_the_due_step_which_stays_due_with_one_line_then_one_when_it_runs() -> TestResult {
+    let lab = lab()?;
+    let mut runner = answer(NONE, Ok(RunEnd::Done));
+    let mut seen = SeenIds::new();
+    let mut env = env_of(&lab, &mut runner, &mut seen, &lab.spool);
+    env.now = frozen_now;
+    let settings = Settings {
+        updates_interval_seconds: ONE_HOUR,
+        poll_interval_seconds: POLL,
+        ..Settings::default()
+    };
+    let mut round = RoundState {
+        winget: Some(hooks()),
+        winget_waited: Some(ONE_HOUR),
+        ..RoundState::default()
+    };
+    let deploy = Arc::clone(&round.winget_lock);
+    let held = try_winget(&deploy).ok_or("the lock was taken")?;
+    (0..DEFERRED_ROUNDS).try_for_each(|_| -> TestResult {
+        assert!(!run_winget_step(&mut env, &mut round, &settings)?);
+        Ok(())
+    })?;
+    assert_eq!(round.winget_waited, Some(ONE_HOUR));
+    assert_eq!(sensors(&fs::read_to_string(&lab.spool)?)?, vec![deferral_line("deferred", 1)?]);
+    drop(held);
+    assert!(run_winget_step(&mut env, &mut round, &settings)?);
+    assert_eq!(round.winget_waited, Some(POLL));
+    assert_eq!(round.winget_deferral, Deferral::default());
+    round.winget_waited = Some(ONE_HOUR);
+    assert!(run_winget_step(&mut env, &mut round, &settings)?);
+    let expected = vec![deferral_line("deferred", 1)?, deferral_line("resumed", DEFERRED_ROUNDS)?];
+    assert_eq!(sensors(&fs::read_to_string(&lab.spool)?)?, expected);
+    assert!(try_winget(&deploy).is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_step_holds_the_winget_lock_while_winget_runs_and_gives_it_back() -> TestResult {
+    let lab = lab()?;
+    let lock = WingetLock::default();
+    let (runs, free) = (Cell::new(0usize), Cell::new(0usize));
+    let watched = Arc::clone(&lock);
+    let mut runner = |_: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> {
+        runs.set(runs.get() + 1);
+        free.set(free.get() + usize::from(try_winget(&watched).is_some()));
+        sink(NONE);
+        Ok(RunEnd::Done)
+    };
+    let mut seen = SeenIds::new();
+    let mut env = env_of(&lab, &mut runner, &mut seen, &lab.spool);
+    let mut round = RoundState {
+        winget: Some(hooks()),
+        winget_lock: Arc::clone(&lock),
+        ..RoundState::default()
+    };
+    assert!(run_winget_step(&mut env, &mut round, &Settings::default())?);
+    assert!(runs.get() > 0);
+    assert_eq!(free.get(), 0);
+    assert!(try_winget(&lock).is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_deferral_line_that_cannot_be_written_is_tried_again_and_never_fails_the_round() -> TestResult {
+    let lab = lab()?;
+    let mut runner = answer(NONE, Ok(RunEnd::Done));
+    let mut seen = SeenIds::new();
+    let mut env = env_of(&lab, &mut runner, &mut seen, &lab.spool);
+    env.now = frozen_now;
+    fs::write(&lab.spool, "x")?;
+    env.max_spool_bytes = 1;
+    let mut deferral = Deferral::default();
+    note_deferred(&env, &mut deferral);
+    assert_eq!(deferral, Deferral { rounds: 1, told: false });
+    let directory = lab.state.join("directory");
+    fs::create_dir(&directory)?;
+    env.spool = &directory;
+    note_deferred(&env, &mut deferral);
+    assert!(!deferral.told);
+    fs::write(&lab.spool, "")?;
+    env.spool = &lab.spool;
+    env.max_spool_bytes = MIN_SPOOL_BYTES;
+    note_deferred(&env, &mut deferral);
+    assert_eq!(
+        deferral,
+        Deferral {
+            rounds: DEFERRED_ROUNDS,
+            told: true
+        }
+    );
+    env.max_spool_bytes = 1;
+    note_resumed(&env, &mut deferral);
+    assert_eq!(deferral.rounds, DEFERRED_ROUNDS);
+    env.max_spool_bytes = MIN_SPOOL_BYTES;
+    note_resumed(&env, &mut deferral);
+    note_resumed(&env, &mut deferral);
+    let expected = vec![deferral_line("deferred", DEFERRED_ROUNDS)?, deferral_line("resumed", DEFERRED_ROUNDS)?];
+    assert_eq!(sensors(&fs::read_to_string(&lab.spool)?)?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_skipped_step_is_logged_at_the_first_round_only() -> TestResult {
+    let lab = lab()?;
+    let mut runner = answer(NONE, Ok(RunEnd::Done));
+    let mut seen = SeenIds::new();
+    let env = env_of(&lab, &mut runner, &mut seen, &lab.spool);
+    let mut deferral = Deferral::default();
+    let first = logged(|| note_deferred(&env, &mut deferral))?;
+    let next = logged(|| (0..DEFERRED_ROUNDS).for_each(|_| note_deferred(&env, &mut deferral)))?;
+    assert_eq!([first, next].map(|log| log.matches("winget step skipped").count()), [1, 0]);
     Ok(())
 }

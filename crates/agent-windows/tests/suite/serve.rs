@@ -18,7 +18,7 @@ use agent_windows::serve::{
 };
 use agent_windows::serve::{serve_rounds, Stop};
 use agent_windows::settings::SettingsError;
-use agent_windows::types::{InterruptWait, RunFn, SharedGauge};
+use agent_windows::types::{InterruptWait, RunFn, SharedGauge, WingetLock};
 use serde_json::Value;
 use session::idle_session;
 use siem_ingest::parse::check_message;
@@ -461,7 +461,7 @@ fn serve_rounds_runs_the_metrics_hooks_it_is_given_in_its_rounds() -> TestResult
         (&made.state, &made.spool),
         (1, empty_output, instantly),
         (&receiver, &stopping),
-        (None, injected_hooks),
+        (None, injected_hooks, &WingetLock::default()),
     );
     assert_eq!(ended, Stop::RoundCap);
     let spooled = fs::read_to_string(&made.spool)?;
@@ -512,7 +512,7 @@ fn line_of_one_round(run: RunFn, dataset: &str, stopped: bool) -> Result<Value, 
         (&made.state, &made.spool),
         (1, run, instantly),
         (&receiver, &stopping),
-        (Some(&gauge), no_hooks),
+        (Some(&gauge), no_hooks, &WingetLock::default()),
     );
     let after = OffsetDateTime::now_utc();
     let spooled = fs::read_to_string(&made.spool)?;
