@@ -946,7 +946,7 @@ expect "intel mounts exactly its settings, its state, the feeds, the CA and its 
 expect "an owner without a key: both feeds listed are unhealthy, feodo alone is healthy" \
     test "$(intel_lines -e 'keyless_fetch_exit 0' -e 'keyless_files feodo.csv feodo.pin' -e 'keyless_health_with_both unhealthy' -e 'feodo_alone_health healthy' -e 'feodo_alone_reload_audited [1-9][0-9]*')" = 5
 expect "from its first healthy on, intel is not started again for two minutes, and the measure sees a killed one" \
-    test "$(intel_lines -e 'restarts_after_first_healthy 0' -e 'health_after_steady healthy' -e 'restarts_control 1')" = 3
+    test "$(intel_lines -e 'steady_first_health healthy' -e 'restarts_after_first_healthy 0' -e 'health_after_steady healthy' -e 'restarts_control 1')" = 4
 expect "with test keys the script fetches the archive and both OTX pages, and the cold service loads ThreatFox and Feodo and no OTX row" \
     test "$(intel_lines -e 'keyed_fetch_exit 0' -e 'keyed_rows 194265' -e 'keyed_pin equal' -e 'full_round_done 1' -e 'full_health healthy' -e 'keyed_files feodo.csv feodo.pin otx.json otx.pin threatfox.csv threatfox.pin' -e 'full_stored feodo=3 threatfox=[1-9][0-9]*' -e 'full_otx 0' -e 'full_oom false 0')" = 9
 expect "a stop during a round and an idle one exit 0, never killed" test "$(intel_lines -e 'stop_busy_round_was_running 1' -e 'stop_busy_round_ended 1' -e 'stop_(busy|idle)_state 0 false')" = 4

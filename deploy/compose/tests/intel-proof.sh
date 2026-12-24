@@ -139,15 +139,17 @@ hits_of() {
     grep -c -a -F -f "$PATTERN" || true
 }
 
-# restarts_seen <rounds>: how often Docker started the container again in that many pauses; "replaced" when it is another container or somebody started it.
-restarts_seen() {
+# starts_seen <rounds>: how often Docker started the container again in that many pauses, "stopped" when it does not run at the end, "replaced" when it is another container or somebody started it.
+starts_seen() {
     local before after
     before="$(docker inspect --format '{{.RestartCount}} {{.Id}}' "$INTEL")"
     for _ in $(seq 1 "$1"); do
         sleep "$PAUSE"
     done
     after="$(docker inspect --format '{{.RestartCount}} {{.Id}}' "$INTEL")"
-    if [[ "${before#* }" == "${after#* }" && "${after%% *}" -ge "${before%% *}" ]]; then
+    if [[ "$(docker inspect --format '{{.State.Running}}' "$INTEL")" != true ]]; then
+        printf 'stopped'
+    elif [[ "${before#* }" == "${after#* }" && "${after%% *}" -ge "${before%% *}" ]]; then
         printf '%s' "$((${after%% *} - ${before%% *}))"
     else
         printf 'replaced'
@@ -342,13 +344,16 @@ round_after_reload
 printf 'feodo_alone_round %s\n' "$(last_line 'intel round')"
 printf 'feodo_alone_health %s\n' "$(wait_health healthy)"
 printf 'feodo_alone_reload_audited %s\n' "$(audit_count 'config.reload')"
-printf 'restarts_after_first_healthy %s\n' "$(restarts_seen "$STEADY_ROUNDS")"
+# A new start first: Docker never starts a container again once it got a signal through "docker kill", a SIGHUP included, so the reload above would hide a crash from the count.
+compose restart intel >/dev/null 2>&1
+printf 'steady_first_health %s\n' "$(wait_health healthy)"
+printf 'restarts_after_first_healthy %s\n' "$(starts_seen "$STEADY_ROUNDS")"
 printf 'health_after_steady %s\n' "$(health)"
 (
     sleep "$((PAUSE * 2))"
     kill -KILL "$(docker inspect --format '{{.State.Pid}}' "$INTEL")"
 ) &
-printf 'restarts_control %s\n' "$(restarts_seen "$CONTROL_ROUNDS")"
+printf 'restarts_control %s\n' "$(starts_seen "$CONTROL_ROUNDS")"
 wait "$!"
 
 printf '== 4. test keys: three files fetched, two feeds loaded\n'
@@ -423,6 +428,10 @@ for row in "ti5-1 $LISTED listed-host default" "ti5-2 $UNLISTED unlisted-host de
 done
 for _ in $(seq 1 300); do
     [[ "$(sql "select count(*) from alerts where rule_id = '$RULE'")" == 0 ]] || break
+    sleep "$PAUSE"
+done
+for _ in $(seq 1 "$ATTEMPTS"); do
+    [[ "$(as_user reader "SELECT count() FROM events WHERE destination.ip IN ('$LISTED','$UNLISTED','$PRIVATE')")" != 4 ]] || break
     sleep "$PAUSE"
 done
 printf 'events_stored %s\n' "$(as_user reader "SELECT tenant, count() FROM events WHERE destination.ip IN ('$LISTED','$UNLISTED','$PRIVATE') GROUP BY tenant ORDER BY tenant FORMAT TSV" | tr '\t\n' '= ')"
