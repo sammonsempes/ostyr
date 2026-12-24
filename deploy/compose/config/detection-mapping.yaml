@@ -27,6 +27,7 @@ categories:
   network_connection:
     event_category: network
     fields:
+      Dataset: event.dataset
       Image: process.executable
       DestinationIp: destination.ip
       DestinationPort: destination.port

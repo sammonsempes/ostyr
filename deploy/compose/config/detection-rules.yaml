@@ -184,3 +184,47 @@ correlation:
   timespan: 5m
   condition:
     gte: 1
+---
+title: Network canary contacted
+id: canary-hit
+level: high
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: collector.canary_hit
+  condition: selection
+---
+title: Network canary contacted seen
+id: canary-hit-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - canary-hit
+  group-by:
+    - source.ip
+  timespan: 5m
+  condition:
+    gte: 1
+---
+title: Network canary summary
+id: canary-summary
+level: medium
+logsource:
+  category: network_connection
+detection:
+  selection:
+    Dataset: collector.canary_summary
+  condition: selection
+---
+title: Network canary summary seen, a device may be hidden and the counts are a minimum
+id: canary-summary-seen
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - canary-summary
+  timespan: 5m
+  condition:
+    gte: 1
