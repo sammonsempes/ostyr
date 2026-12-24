@@ -106,7 +106,7 @@ rmdir "$PROBE_PARENT/leaf" "$PROBE_PARENT" 2>/dev/null || say "probe leaf not re
 
 say "== lab copy of the script"
 install -d -m 0755 "$WORK/compose/feeds"
-sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$WORK/compose\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly DOCKER=.*|readonly DOCKER=/bin/true|" -e "s|^readonly SMALL_MAX_TIME_SECONDS=.*|readonly SMALL_MAX_TIME_SECONDS=20|" -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' -e '/^run_feed fetch_otx$/d' "$SCRIPT" >"$WORK/compose/fetch-feeds.sh"
+sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$WORK/compose\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly RELOAD=.*|readonly RELOAD=/bin/true|" -e "s|^readonly SMALL_MAX_TIME_SECONDS=.*|readonly SMALL_MAX_TIME_SECONDS=20|" -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' -e '/^run_feed fetch_otx$/d' "$SCRIPT" >"$WORK/compose/fetch-feeds.sh"
 chmod 0755 "$WORK/compose/fetch-feeds.sh"
 getent passwd "$FETCH_UID" >/dev/null && say "uid $FETCH_UID has a passwd entry: the script refuses it"
 

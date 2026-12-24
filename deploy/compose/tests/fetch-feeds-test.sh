@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: sudo fetch-feeds-test.sh [mutants]
-# Runs a copy of fetch-feeds.sh in a scratch directory under target/ against a stub curl (fixtures with and without a good x-goog-hash), a stub setpriv, a stub docker and a scratch directory standing for the cgroup v2 root (stub mkdir, rmdir and tee).
+# Runs a copy of fetch-feeds.sh in a scratch directory under target/ against a stub curl (fixtures with and without a good x-goog-hash), a stub setpriv, a stub reload.sh and a scratch directory standing for the cgroup v2 root (stub mkdir, rmdir and tee).
 # The read-only call of the sandbox is never made: a stub perl runs the program of the script with syscall() replaced by a double that edits a table standing for /proc/self/mountinfo, which the mount stub edits too.
 # `SANDBOX_ONLY=1` runs only the first runs, the error output cases and the sandbox cases. `mutants` runs the same checks against copies with one guard removed; each copy must fail at least one check.
 set -euo pipefail
@@ -48,7 +48,9 @@ readonly FETCH_FEEDS_MUTANTS=(
     reader_timeout_dropped
     reader_grace_dropped
     pgrep_timeout_dropped
-    docker_timeout_dropped
+    reload_timeout_dropped
+    reload_not_called
+    reload_failure_ignored
     pgrep_timeout_masked
     sandbox_dropped
     ipc_dropped
@@ -229,7 +231,9 @@ mutant_expression() {
     reader_timeout_dropped) printf '%s' 's/| "\$TIMEOUT" -s KILL "\$reader_seconds" "\$HEAD"/| "$HEAD"/g' ;;
     reader_grace_dropped) printf '%s' 's/^    reader_seconds=.*$/    reader_seconds=$seconds/' ;;
     pgrep_timeout_dropped) printf '%s' 's/"\$TIMEOUT" -s KILL "\$PGREP_SECONDS" "\$PGREP"/"$PGREP"/' ;;
-    docker_timeout_dropped) printf '%s' 's/clean "\$TIMEOUT" -s KILL "\$DOCKER_RELOAD_SECONDS" "\$DOCKER"/clean "$DOCKER"/' ;;
+    reload_timeout_dropped) printf '%s' 's/clean "\$TIMEOUT" -s KILL "\$RELOAD_SECONDS" "\$RELOAD"/clean "$RELOAD"/' ;;
+    reload_not_called) printf '%s' 's/"\$RELOAD" vuln/"$TRUE_BIN"/' ;;
+    reload_failure_ignored) printf '%s' 's/ || { complain "reload.sh vuln failed.*$/ || true/' ;;
     pgrep_timeout_masked) printf '%s' 's/^    \[\[ "\$status" -ne 1 \]\]$/    [[ "$status" -eq 0 ]]/' ;;
     sandbox_dropped) printf '%s' 's/ "\$UNSHARE" --mount --ipc --propagation private -- "\$BASH_BIN" -p "\$SELF" "\$SANDBOX_MODE" -- \\$/ \\/; s/^            "\$SETSID"/            "$SETSID"/' ;;
     ipc_dropped) printf '%s' 's/--mount --ipc --propagation/--mount --propagation/' ;;
@@ -693,7 +697,7 @@ threatfox_cases() {
     run_fresh
     check "a stamp of threatfox skips threatfox alone" "$(grep -c 'threatfox: skipped' "$work/out.log")$(intel_calls threatfox-api)$(intel_calls urlhaus-api)" 101
 
-    hups="$(count_lines "$work/stubs/docker.log")"
+    hups="$(count_lines "$work/stubs/reload.log")"
     touch -d '2020-01-01 00:00:00' "$intel/threatfox.csv" "$intel/threatfox.pin"
     before="$(stat -c '%i %Y' "$intel/threatfox.csv" "$intel/threatfox.pin" | tr '\n' ' ')"
     age_stamps
@@ -704,7 +708,7 @@ threatfox_cases() {
     age_stamps
     run_fresh
     check "a changed threatfox file is written" "$(grep -c 'threatfox.csv: written' "$work/out.log")" 1
-    check "a threatfox change sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
+    check "a threatfox change sends no SIGHUP" "$(count_lines "$work/stubs/reload.log")" "$hups"
 
     threatfox_destination file symlink csv
     threatfox_destination file FIFO csv
@@ -738,11 +742,11 @@ intel_cases() {
     run_fresh
     check "the base intel run exits 0" "$status" 0
     age_stamps
-    hups="$(count_lines "$work/stubs/docker.log")"
+    hups="$(count_lines "$work/stubs/reload.log")"
     run_fresh
     check "an intel run with every feed unchanged exits 0" "$status" 0
     check "an unchanged intel file rewrites nothing" "$(grep -c -e 'feodo.csv: unchanged' -e 'urlhaus.csv: unchanged' -e 'threatfox.csv: unchanged' -e 'otx.json: unchanged' "$work/out.log")" 4
-    check "an unchanged run sends no SIGHUP" "$(count_lines "$work/stubs/docker.log")" "$hups"
+    check "an unchanged run sends no SIGHUP" "$(count_lines "$work/stubs/reload.log")" "$hups"
     check "an unchanged run still downloaded the keyed feeds (the stamps were old)" "$(intel_calls .)" 4
 
     printf 'changed\n' >"$fixtures/otx.tag"
@@ -758,7 +762,7 @@ intel_cases() {
     check "politeness: 299 s old still skips" "$(grep -c 'feodo: skipped' "$work/out.log")" 1
     check "politeness: a stamp in the future never skips" "$(grep -c 'otx: skipped' "$work/out.log")" 0
     check "politeness: otx re-fetched, the changed file is written" "$(jq -c '.[0].results[0].tag' "$intel/otx.json")" '"changed"'
-    check "an intel-only change sends no SIGHUP to vuln" "$(count_lines "$work/stubs/docker.log")" "$hups"
+    check "an intel-only change sends no SIGHUP to vuln" "$(count_lines "$work/stubs/reload.log")" "$hups"
     touch -d "@$((NOW - 300))" "$work/lock/last-feodo"
     run_fresh
     check "politeness: 300 s old fetches again" "$(grep -c 'feodo.csv: unchanged' "$work/out.log")" 1
@@ -1309,12 +1313,13 @@ pwd -P >"$STUB_DIR/calls/$$.setprivcwd"
 while [[ "${1:-}" == --* ]]; do shift; done
 exec "$@"
 STUB
-    cat >"$stubs/docker" <<'STUB'
+    cat >"$stubs/reload" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
-printf '%s\n' "$*" >>"$STUB_DIR/docker.log"
-if [ -e "$STUB_DIR/fixtures/docker.hang" ]; then sleep 5; exit 0; fi
-for descriptor in /proc/self/fd/*; do readlink "$descriptor"; done >>"$STUB_DIR/docker.fds" || true
+printf '%s\n' "$*" >>"$STUB_DIR/reload.log"
+if [ -e "$STUB_DIR/fixtures/reload.refused" ]; then exit 1; fi
+if [ -e "$STUB_DIR/fixtures/reload.hang" ]; then sleep 5; exit 0; fi
+for descriptor in /proc/self/fd/*; do readlink "$descriptor"; done >>"$STUB_DIR/reload.fds" || true
 STUB
     cat >"$stubs/mkdir" <<'STUB'
 #!/bin/bash
@@ -1536,7 +1541,7 @@ mkdir -p "$STUB_DIR/calls"
 printf '%s\n' "$*" >"$STUB_DIR/calls/$$.timeout"
 exec /usr/bin/timeout "$@"
 STUB
-    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/docker" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/perl" "$stubs/true" "$stubs/readlink" "$stubs/stat" "$stubs/jq"
+    chmod 0755 "$stubs/timeout" "$stubs/curl" "$stubs/setpriv" "$stubs/reload" "$stubs/mkdir" "$stubs/rmdir" "$stubs/tee" "$stubs/gzip" "$stubs/pgrep" "$stubs/getent" "$stubs/date" "$stubs/unshare" "$stubs/mount" "$stubs/perl" "$stubs/true" "$stubs/readlink" "$stubs/stat" "$stubs/jq"
 }
 
 render_script() {
@@ -1546,7 +1551,7 @@ render_script() {
         -e "s|^readonly STAGE_PARENT=.*|readonly STAGE_PARENT=$work/stage|" -e "s|^readonly STAGE_DIR=.*|readonly STAGE_DIR=$work/stage/stage|" \
         -e "s|^readonly FETCH_UID=.*|readonly FETCH_UID=0|" \
         -e "s|^readonly CURL=.*|readonly CURL=$stubs/curl|" -e "s|^readonly SETPRIV=.*|readonly SETPRIV=$stubs/setpriv|" \
-        -e "s|^readonly DOCKER=.*|readonly DOCKER=$stubs/docker|" \
+        -e "s|^readonly RELOAD=.*|readonly RELOAD=$stubs/reload|" \
         -e "s|^readonly PGREP=.*|readonly PGREP=$stubs/pgrep|" -e "s|^readonly GETENT=.*|readonly GETENT=$stubs/getent|" \
         -e "s|^readonly SUBUID_FILE=.*|readonly SUBUID_FILE=$work/subuid|" -e "s|^readonly SUBGID_FILE=.*|readonly SUBGID_FILE=$work/subgid|" \
         -e "s|^readonly HEADERS_FILE=.*|readonly HEADERS_FILE=$work/lock/headers|" -e "s|^readonly ERROR_FILE=.*|readonly ERROR_FILE=$work/lock/errors|" \
@@ -1556,7 +1561,7 @@ render_script() {
         -e "s|^readonly CGROUP_ROOT=.*|readonly CGROUP_ROOT=$work/cgroup|" -e "s|^readonly CGROUP_FS_TYPE=.*|readonly CGROUP_FS_TYPE=\${TEST_FS_TYPE:-$(stat -f -c %T "$work")}|" \
         -e "s|^readonly MKDIR=.*|readonly MKDIR=$stubs/mkdir|" -e "s|^readonly RMDIR=.*|readonly RMDIR=$stubs/rmdir|" -e "s|^readonly TEE=.*|readonly TEE=$stubs/tee|" \
         -e "s|^readonly PGREP_SECONDS=.*|readonly PGREP_SECONDS=\${TEST_PGREP_SECONDS:-30}|" -e "s|^readonly READER_GRACE_SECONDS=.*|readonly READER_GRACE_SECONDS=$READER_GRACE|" \
-        -e "s|^readonly DOCKER_RELOAD_SECONDS=.*|readonly DOCKER_RELOAD_SECONDS=\${TEST_DOCKER_SECONDS:-30}|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
+        -e "s|^readonly RELOAD_SECONDS=.*|readonly RELOAD_SECONDS=\${TEST_RELOAD_SECONDS:-30}|" -e "s|^readonly TIMEOUT=.*|readonly TIMEOUT=$stubs/timeout|" -e "s|^readonly GZIP=.*|readonly GZIP=$stubs/gzip|" \
         -e "s|^readonly UNSHARE=.*|readonly UNSHARE=$stubs/unshare|" -e "s|^readonly MOUNT=.*|readonly MOUNT=$stubs/mount|" \
         -e "s|^readonly PERL=.*|readonly PERL=$stubs/perl|" -e "s|^readonly STAT=.*|readonly STAT=$stubs/stat|" \
         -e "s|^readonly TRUE_BIN=.*|readonly TRUE_BIN=$stubs/true|" -e "s|^readonly READLINK=.*|readonly READLINK=$stubs/readlink|" \
@@ -1592,7 +1597,7 @@ run_script() {
         TEST_OTX_DOC_CAP="${TEST_OTX_DOC_CAP:-67108864}" TEST_OTX_PAGE="${TEST_OTX_PAGE:-30}" TEST_OTX_TOTAL="${TEST_OTX_TOTAL:-600}" TEST_JQ="${TEST_JQ:-$work/stubs/jq}" TEST_FS_TYPE="${TEST_FS_TYPE:-}" \
         TEST_THREATFOX_ZIP_CAP="$TF_ZIP_CAP" TEST_THREATFOX_CAP="$TF_CAP" \
         TEST_HEADER_SECONDS="${TEST_HEADER_SECONDS:-30}" TEST_OSV_SECONDS="${TEST_OSV_SECONDS:-30}" TEST_SMALL_SECONDS="${TEST_SMALL_SECONDS:-30}" TEST_PGREP_SECONDS="${TEST_PGREP_SECONDS:-30}" \
-        TEST_DOCKER_SECONDS="${TEST_DOCKER_SECONDS:-30}" TEST_PREFLIGHT_SECONDS="${TEST_PREFLIGHT_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
+        TEST_RELOAD_SECONDS="${TEST_RELOAD_SECONDS:-30}" TEST_PREFLIGHT_SECONDS="${TEST_PREFLIGHT_SECONDS:-30}" timeout -s KILL "${TEST_HANG_GUARD:-$HANG_GUARD_SECONDS}" /bin/bash -p "$work/compose/fetch-feeds.sh") \
         >"$work/out.log" 2>"$work/err.log" <"$work/caller-stdin" || exit_status=$?
     printf '%s' "$exit_status"
 }
@@ -1614,7 +1619,7 @@ plant_leaf() {
 
 expect_refused_before_any_fetch() {
     local label="$1" message="$2" status curl_calls
-    rm -rf "$work/stubs/calls" "$work/stubs/docker.log"
+    rm -rf "$work/stubs/calls" "$work/stubs/reload.log"
     status="$(run_script)"
     curl_calls="$({ find "$work/stubs/calls" -name '*.curl' 2>/dev/null || true; } | wc -l | tr -d ' ')"
     check "$label: exit non-zero" "$status" 1
@@ -1818,7 +1823,7 @@ run_all() {
     check "epss gunzipped" "$(sed -n 2p "$feeds/epss.csv" 2>/dev/null)" "cve,epss,percentile"
     check "archive mode 0644" "$(stat -c %a "$feeds/osv-debian.zip" 2>/dev/null)" 644
     check "no temporary file left" "$(find "$feeds" -name '.fetch-feeds.*' | wc -l | tr -d ' ')" 0
-    check "one SIGHUP sent" "$(grep -c 'compose kill -s HUP vuln' "$work/stubs/docker.log" 2>/dev/null || true)" 1
+    check "reload.sh called once, for vuln alone" "$(cat "$work/stubs/reload.log" 2>/dev/null || true)" vuln
     collect curl curl
     collect fds fds
     collect stdin stdin
@@ -1830,7 +1835,7 @@ run_all() {
     check "kev call sends the browser agent" "$(grep -c -e '--user-agent Mozilla' "$work/stubs/curl.log")" 1
     check "every curl call has a --max-time" "$(grep -c -e '--max-time [0-9]' "$work/stubs/curl.log")" "$(count_lines "$work/stubs/curl.log")"
     check "no curl call inherits the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/fds.log")" 0
-    check "the docker call does not inherit the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/docker.fds")" 0
+    check "reload.sh does not inherit the lock descriptor" "$(grep -c "$work/lock/lock" "$work/stubs/reload.fds")" 0
     check "every curl call without a key reads /dev/null" "$(grep -c -x /dev/null "$work/stubs/stdin.log")" "$(( $(count_lines "$work/stubs/stdin.log") - 4 ))"
     check "the four keyed downloads read their config from a pipe" "$(grep -c '^pipe:' "$work/stubs/stdin.log")" 4
     check "every curl call is a session leader" "$(awk '$1 == $2' "$work/stubs/session.log" | wc -l | tr -d ' ')" "$(count_lines "$work/stubs/session.log")"
@@ -1889,7 +1894,7 @@ run_all() {
     status="$(run_script)"
     check "rerun exits 0" "$status" 0
     check "rerun rewrites nothing" "$(stat -c %i "$feeds/osv-debian.zip" 2>/dev/null)" "$inode_before"
-    check "rerun sends no second SIGHUP" "$(count_lines "$work/stubs/docker.log")" 1
+    check "rerun sends no second SIGHUP" "$(count_lines "$work/stubs/reload.log")" 1
     if [[ -n "${INTEL_ONLY:-}${INTEL_SECTIONS:-}" ]]; then
         intel_cases
         return 0
@@ -1912,7 +1917,7 @@ run_all() {
     check "corrupted archive: named error" "$(grep -c 'differs from x-goog-hash' "$work/err.log")" 1
     new_ubuntu="$(cat "$feeds/osv-ubuntu.zip")"
     check "corrupted archive: the other feeds were still tried" "$new_ubuntu" "$(cat "$work/stubs/fixtures/ubuntu.body")"
-    check "corrupted archive: SIGHUP for the others" "$(count_lines "$work/stubs/docker.log")" 2
+    check "corrupted archive: SIGHUP for the others" "$(count_lines "$work/stubs/reload.log")" 2
 
     make_fixtures "$work/stubs/fixtures" three
     printf 'HTTP/2 200 \r\ncontent-type: application/zip\r\n\r\n' >"$work/stubs/fixtures/debian.headers"
@@ -2169,14 +2174,21 @@ run_all() {
     check "after a stopped pgrep the lock is free again" "$status" 0
     TEST_PGREP_SECONDS=
 
-    TEST_DOCKER_SECONDS=1
-    make_fixtures "$work/stubs/fixtures" dockerh
-    : >"$work/stubs/fixtures/docker.hang"
+    TEST_RELOAD_SECONDS=1
+    make_fixtures "$work/stubs/fixtures" reloadh
+    : >"$work/stubs/fixtures/reload.hang"
     status="$(run_script)"
-    check "a stopped docker reload: exit non-zero" "$status" 1
-    check "a stopped docker reload: named" "$(grep -c 'docker compose kill -s HUP vuln failed' "$work/err.log")" 1
-    rm -f "$work/stubs/fixtures/docker.hang"
-    TEST_DOCKER_SECONDS=
+    check "a stopped reload: exit non-zero" "$status" 1
+    check "a stopped reload: named" "$(grep -c 'reload.sh vuln failed' "$work/err.log")" 1
+    rm -f "$work/stubs/fixtures/reload.hang"
+    TEST_RELOAD_SECONDS=
+
+    make_fixtures "$work/stubs/fixtures" reloadr
+    : >"$work/stubs/fixtures/reload.refused"
+    status="$(run_script)"
+    check "a refused reload: exit non-zero" "$status" 1
+    check "a refused reload: named" "$(grep -c 'reload.sh vuln failed' "$work/err.log")" 1
+    rm -f "$work/stubs/fixtures/reload.refused"
 
     make_fixtures "$work/stubs/fixtures" twelvec
     old_debian="$(cat "$feeds/osv-debian.zip")"

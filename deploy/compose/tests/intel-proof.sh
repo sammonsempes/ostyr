@@ -165,7 +165,7 @@ audit_count() {
 }
 
 send_hup() {
-    docker kill -s HUP "$INTEL" >/dev/null
+    ./reload.sh intel >/dev/null
 }
 
 # keep_feeds <name>...: only these feeds of the shipped file, in its order; reload_feeds then applies it.
@@ -344,7 +344,7 @@ round_after_reload
 printf 'feodo_alone_round %s\n' "$(last_line 'intel round')"
 printf 'feodo_alone_health %s\n' "$(wait_health healthy)"
 printf 'feodo_alone_reload_audited %s\n' "$(audit_count 'config.reload')"
-# A new start first: Docker never starts a container again once it got a signal through "docker kill", a SIGHUP included, so the reload above would hide a crash from the count.
+# A new start first: the count does not depend on how the reload above was sent.
 compose restart intel >/dev/null 2>&1
 printf 'steady_first_health %s\n' "$(wait_health healthy)"
 printf 'restarts_after_first_healthy %s\n' "$(starts_seen "$STEADY_ROUNDS")"

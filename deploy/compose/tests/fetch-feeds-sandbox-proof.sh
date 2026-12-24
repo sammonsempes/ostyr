@@ -103,7 +103,7 @@ FAKE
 chmod 0755 "$WORK/fake/curl" "$WORK/fake"
 
 install -d -m 0755 "$WORK/compose/feeds"
-sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$WORK/compose\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly DOCKER=.*|readonly DOCKER=/bin/true|" \
+sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$WORK/compose\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly RELOAD=.*|readonly RELOAD=/bin/true|" \
     -e "s|^readonly SANDBOX_TMPFS_SIZE=.*|readonly SANDBOX_TMPFS_SIZE=1m|" -e "s|^readonly SANDBOX_TMPFS_INODES=.*|readonly SANDBOX_TMPFS_INODES=256|" \
     -e "s|^readonly SMALL_MAX_TIME_SECONDS=.*|readonly SMALL_MAX_TIME_SECONDS=60|" -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' -e '/^run_feed fetch_otx$/d' "$SCRIPT" >"$WORK/compose/fetch-feeds.sh"
 chmod 0755 "$WORK/compose/fetch-feeds.sh"

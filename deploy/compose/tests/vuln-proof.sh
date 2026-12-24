@@ -139,7 +139,7 @@ before_rounds="$(count_logs 'round done')"
 sed -i -e 's|^    ecosystems: \[Debian:11, Debian:12, Debian:13\]$|    ecosystems: [Debian:12]|' -e '/osv-ubuntu\.zip/,$d' "$SETTINGS"
 printf 'vuln_pin_file_in_vm_copy %s\n' "$(grep -c 'sha256_file: /var/lib/ostyr-vuln-feeds/osv-debian.sha256' "$SETTINGS")"
 LOG_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker kill -s HUP "$VULN_CONTAINER" >/dev/null
+./reload.sh vuln >/dev/null
 printf 'vuln_osv_archive_read %s\n' "$(wait_for_log 'OSV archive read' "$RETRY_ATTEMPTS" && printf 1 || printf 0)"
 printf 'vuln_findings_for_default %s\n' "$(WAIT_ATTEMPTS="$RETRY_ATTEMPTS" wait_for_value 1 psql_value "select count(*) from vuln_findings where tenant = 'default' and asset = 'dev-default' and resolved_micros is null")"
 printf 'vuln_round_incomplete_gap_named %s\n' "$(wait_for_log 'round incomplete.*release_not_in_feed=1 first="dev-trixie"' && printf 1 || printf 0)"

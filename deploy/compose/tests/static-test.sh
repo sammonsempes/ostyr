@@ -1838,6 +1838,13 @@ readonly FAILED_CHECKS_SECONDS=90
 readonly WATCH_TICK_SECONDS=60
 readonly WATCH_FILE="$CONFIG_DIR/stack-watch.yaml"
 readonly WATCH_SCRIPT="${STATIC_TEST_WATCH_SCRIPT:-$COMPOSE_DIR/stack-watch.sh}"
+readonly RELOAD_SCRIPT="${STATIC_TEST_RELOAD_SCRIPT:-$COMPOSE_DIR/reload.sh}"
+readonly NOT_RELOADED_SERVICES="clickhouse nats postgres waf waflogkeep wafownlogkeep zitadel"
+REPO_ROOT="$(cd "$COMPOSE_DIR/../.." && pwd)"
+readonly REPO_ROOT
+readonly PLANTED_FILE="${STATIC_TEST_PLANTED_FILE:-/dev/null}"
+readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*"?(sig)?(hup|1)([^0-9a-z]|$)'
+readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
 readonly WATCH_TIMER_FILE="${STATIC_TEST_WATCH_TIMER_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.timer}"
 readonly ONE_SHOT_SERVICES="chschema crowdsecinit natsinit zitadeladmin zitadelinit zitadelschema zitadelsetup"
@@ -1866,6 +1873,38 @@ watch_expects_every_service() {
 
 long_running_services_restart() {
     [[ "$(services_with_policy 0 | tr '\n' ' ')" == "$ONE_SHOT_SERVICES " ]]
+}
+
+service_binary() {
+    awk -v wanted="  $1:" '/^  [a-z]/ { inside = ($0 == wanted) } inside && /^    command: \["\/usr\/local\/bin\/ostyr-/ { split($0, part, "\""); sub(/.*\//, "", part[2]); print part[2]; exit }' "$COMPOSE_FILE"
+}
+
+reload_script_is_pinned() {
+    [[ -x "$COMPOSE_DIR/reload.sh" && "$(head -n 1 "$RELOAD_SCRIPT")" == '#!/bin/bash -p' ]] \
+        && grep -qxF 'readonly DOCKER=/usr/bin/docker' "$RELOAD_SCRIPT" && grep -qxF 'readonly TIMEOUT=/usr/bin/timeout' "$RELOAD_SCRIPT" && grep -qxF 'readonly PROC_DIR=/proc' "$RELOAD_SCRIPT" \
+        && grep -qxF 'readonly DOCKER_SECONDS=15' "$RELOAD_SCRIPT" && grep -qxF 'readonly SETTLE_SECONDS=2' "$RELOAD_SCRIPT" && grep -qxF 'readonly RELOAD_SECONDS=60' "$COMPOSE_DIR/fetch-feeds.sh" \
+        && [[ "$(grep -A1 -F '    kill -HUP "$pid" ||' "$RELOAD_SCRIPT" | tail -n 1)" == '    sleep "$SETTLE_SECONDS"' ]]
+}
+
+reload_list_is_what_the_code_reloads() {
+    local listed expected name binary source
+    listed="$(sed -n '/^readonly RELOADABLE=($/,/^)$/p' "$RELOAD_SCRIPT" | sed -n 's/^    //p')"
+    expected="$(services_with_policy 1 | grep -vxF -e "$(tr ' ' '\n' <<<"$NOT_RELOADED_SERVICES")")"
+    [[ -n "$listed" && "$listed" == "$expected" ]] || return 1
+    for name in $listed; do
+        [[ "$name" != crowdsec ]] || continue
+        binary="$(service_binary "$name")"
+        source="$(compgen -G "$CRATES_DIR/*/src/bin/${binary:-none}.rs" || true)"
+        [[ -n "$source" ]] && grep -rqE 'consts::SIGHUP|SIGHUP, SIGINT|SignalKind::hangup|early_signals\(|keep_signals\(' "${source%/bin/*}" || { printf '%s: no SIGHUP handler found in the code of %s\n' "$name" "${binary:-no binary}" >&2; return 1; }
+    done
+}
+
+# No text tells Docker to send the SIGHUP; the files listed do it to prove the fault, to plant this very text, or to a container started by hand.
+no_reload_goes_through_docker() {
+    local found
+    found="$({ grep -rlIiE --include='*.md' --include='*.sh' --include='*.py' --include='*.yaml' --include='*.yml' --include='*.service' --include='*.rs' --exclude-dir=secrets --exclude-dir=target -e "$DOCKER_HUP_RE" \
+        "$REPO_ROOT/deploy" "$REPO_ROOT/docs" "$REPO_ROOT/lab" "$REPO_ROOT/crates" "$REPO_ROOT/README.md" || true; grep -lIiE -e "$DOCKER_HUP_RE" "$PLANTED_FILE" || true; } | sed "s|^$REPO_ROOT/||" | sort | tr '\n' ' ')"
+    [[ "$found" == "$DOCKER_HUP_FILES " ]] || { printf 'a SIGHUP through Docker is named in: %s\n' "$found" >&2; return 1; }
 }
 
 watch_number() {
@@ -4050,7 +4089,7 @@ fetch_feeds_is_pinned() {
         && [[ "$(grep -c -F -e '"$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c' "$file")" -eq 2 ]] \
         && grep -qF -e '3>&- | "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" | "$TIMEOUT" -s KILL "$reader_seconds" "$HEAD" -c "$ERROR_CAP_BYTES" >"$ERROR_FILE"; } 3>&1' "$file" \
         && grep -qxF 'readonly ERROR_CAP_BYTES=4096' "$file" && grep -qF -e '    [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]] || { failed=1;' "$file" && grep -qF -e 'reader_seconds=$((seconds + READER_GRACE_SECONDS))' "$file" \
-        && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$DOCKER_RELOAD_SECONDS" "$DOCKER"' "$file" \
+        && grep -qF -e '"$TIMEOUT" -s KILL "$PGREP_SECONDS" "$PGREP" -U' "$file" && grep -qF -e 'clean "$TIMEOUT" -s KILL "$RELOAD_SECONDS" "$RELOAD" vuln <"$DEV_NULL")' "$file" \
         && grep -qxF '        cgroup_kill || true' "$file" \
         && grep -qF -e 'run_capped "$HEADER_TIMEOUT_SECONDS" "$DEV_NULL" "$HEADERS_FILE" "$HEADER_CAP_BYTES" "$HEAD" -c' "$file" \
         && ! grep -qE -e '(^|[^$A-Za-z_-])(cat|head|tail|grep|sed|awk|cmp|od)[^|;&]*\$\{?STAGE_DIR' "$file" && grep -qF -e 'exec {lock_descriptor}>&-' "$file" && grep -qF -e 'refuse_shared_uid || exit 1' "$file" \
@@ -4227,6 +4266,9 @@ expect "the intel files hold no byte outside printable ASCII, no comment and no 
 expect "init.sh hands the three intel secrets to 61170, mode 0400, the PostgreSQL one a copy of the service password" init_makes_the_intel_secrets
 expect "build.sh, the Dockerfile and .dockerignore ship the intel binary and its private state directory" build_makes_the_intel_state_private
 
+expect "reload.sh is executable, starts with bash -p and keeps its paths and its time limits" reload_script_is_pinned
+expect "reload.sh knows exactly the long-running services whose code takes a SIGHUP, and every other one is named as not reloaded" reload_list_is_what_the_code_reloads
+expect "no text sends the SIGHUP of a reload through Docker, but for the listed tests" no_reload_goes_through_docker
 expect "the stack watch expects exactly the services of compose.yaml that restart unless stopped" watch_expects_every_service
 expect "every service of compose.yaml restarts unless stopped, but for the seven one-shots" long_running_services_restart
 expect "the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks" watch_times_are_pinned
@@ -4246,7 +4288,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/intel-proof.sh" "$TESTS_DIR/status-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/stack-watch.sh" "$TESTS_DIR/stack-watch-test.sh" "$COMPOSE_DIR/reload.sh" "$TESTS_DIR/reload-test.sh" "$TESTS_DIR/reload-proof.sh" "$COMPOSE_DIR/fetch-feeds.sh" "$TESTS_DIR/fetch-feeds-test.sh" "$TESTS_DIR/fetch-feeds-static-mutants.sh" "$TESTS_DIR/fetch-feeds-intel-proof.sh" "$TESTS_DIR/fetch-feeds-cgroup-proof.sh" "$TESTS_DIR/fetch-feeds-sandbox-proof.sh" "$TESTS_DIR/fetch-feeds-threatfox-proof.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/orders-e2e-proof.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/intel-clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -4411,10 +4453,11 @@ expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_lea
 expect "compose.yaml never names the agent CA key" absent grep -F 'agent_ca.key' "$COMPOSE_FILE"
 expect "init.sh keeps the agent CA key in the TLS set, root 0600, with pathlen 0 on the CA" grep -qF 'stage_file agent_ca.key 0600 root:root' "$CH_INIT_FILE"
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
-    printf 'skipped issue-agent.sh, stack-watch.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
+    printf 'skipped issue-agent.sh, stack-watch.sh, reload.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "stack-watch.sh passes its behaviour checks (units, refusals, results, rerun)" "$TESTS_DIR/stack-watch-test.sh"
+    expect "reload.sh passes its behaviour checks (names, states, process id, cgroup, silent Docker, changed state)" "$TESTS_DIR/reload-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
 expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back

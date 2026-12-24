@@ -16,6 +16,9 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 readonly TESTS_DIR COMPOSE_DIR
 readonly GRAMMAR="compose.yaml uses only the allowed YAML shapes"
 readonly WATCH_LIST="the stack watch expects exactly the services of compose.yaml that restart unless stopped"
+readonly RELOAD_PINNED="reload.sh is executable, starts with bash -p and keeps its paths and its time limits"
+readonly RELOAD_LIST="reload.sh knows exactly the long-running services whose code takes a SIGHUP, and every other one is named as not reloaded"
+readonly RELOAD_TEXTS="no text sends the SIGHUP of a reload through Docker, but for the listed tests"
 readonly WATCH_POLICY="every service of compose.yaml restarts unless stopped, but for the seven one-shots"
 readonly WATCH_TIMES="the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks"
 readonly WATCH_KEYS="the stack watch settings ignore nothing and name no CA file and no other key"
@@ -693,8 +696,25 @@ stack_watch_runs() {
     launch file_static_run watch_built_into_the_image STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's|^HOST_DIR=.*|HOST_DIR="$OUT_DIR"|' "$WATCH_BUILT"
 }
 
+reload_runs() {
+    local script="$COMPOSE_DIR/reload.sh" readme="$COMPOSE_DIR/README.md" compose="$COMPOSE_DIR/compose.yaml"
+    launch file_static_run reload_docker_seconds_long STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly DOCKER_SECONDS=15$/&000/' "$RELOAD_PINNED"
+    launch file_static_run reload_settle_dropped STATIC_TEST_RELOAD_SCRIPT "$script" '/^    sleep "$SETTLE_SECONDS"$/d' "$RELOAD_PINNED"
+    launch file_static_run reload_settle_short STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly SETTLE_SECONDS=2$/readonly SETTLE_SECONDS=0/' "$RELOAD_PINNED"
+    launch file_static_run reload_docker_from_path STATIC_TEST_RELOAD_SCRIPT "$script" 's|^readonly DOCKER=/usr/bin/docker$|readonly DOCKER=docker|' "$RELOAD_PINNED"
+    launch file_static_run reload_plain_bash STATIC_TEST_RELOAD_SCRIPT "$script" '1s/ -p$//' "$RELOAD_PINNED"
+    launch file_static_run reload_service_dropped STATIC_TEST_RELOAD_SCRIPT "$script" '/^    detection$/d' "$RELOAD_LIST"
+    launch file_static_run reload_postgres_listed STATIC_TEST_RELOAD_SCRIPT "$script" 's/^    platform$/&\n    postgres/' "$RELOAD_LIST"
+    launch file_static_run reload_new_service_unclassified STATIC_TEST_COMPOSE_FILE "$compose" 's|^  sla:$|  another:\n    image: ostyr-platform:local\n    restart: unless-stopped\n&|' "$RELOAD_LIST" another
+    launch file_static_run reload_binary_without_handler STATIC_TEST_COMPOSE_FILE "$compose" 's|"/usr/local/bin/ostyr-sla-report"|"/usr/local/bin/ostyr-healthcheck"|' "$RELOAD_LIST"
+    launch file_static_run reload_text_old_command STATIC_TEST_PLANTED_FILE "$readme" '$a Then run `docker compose kill -s HUP intel`.' "$RELOAD_TEXTS"
+    launch file_static_run reload_text_container STATIC_TEST_PLANTED_FILE "$readme" '$a sudo docker kill --signal=SIGHUP ostyr-intel-1' "$RELOAD_TEXTS"
+    launch file_static_run reload_text_number STATIC_TEST_PLANTED_FILE "$readme" '$a docker compose --profile passkey kill -s 1 web' "$RELOAD_TEXTS"
+}
+
 file_static_runs() {
     stack_watch_runs
+    reload_runs
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
     launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
     launch file_static_run events_filter_removed STATIC_TEST_INIT_FILE "$init" '/<filter>tenant = /d' "$CH_USERS"

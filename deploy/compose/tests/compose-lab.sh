@@ -978,6 +978,19 @@ for check in readonly cap no-new publish; do
 done
 expect "the intel password files are 400 for 61170 and its PostgreSQL copy equals its source" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/intel_pg_password secrets/clickhouse_intelload_password secrets/clickhouse_intelread_password | xargs \
     | grep -qx 'secrets/intel_pg_password 400 61170:61170 secrets/clickhouse_intelload_password 400 61170:61170 secrets/clickhouse_intelread_password 400 61170:61170' && sudo cmp secrets/intel_pg_password secrets/pg_service_password"
+reload_proofs="$(remote "cd compose && sudo bash tests/reload-proof.sh $NATS_BOX_IMAGE")"
+printf '%s\n' "$reload_proofs"
+reload_lines() {
+    grep -c -x -E "$@" <<<"$reload_proofs"
+}
+expect "the reload proof ran to its end" test "$(reload_lines -e 'start running running' -e '(reload|control)_docker active reference running' -e 'reload_proof_end 1')" = 4
+expect "reload.sh applies an edit with one audit record, without a new start of the service" \
+    test "$(reload_lines -e 'edited_lines 2' -e 'audits_without_a_signal 0' -e 'reload_exit 0' -e 'reload_audits 1' -e 'reload_same_run yes')" = 5
+expect "a service reloaded by reload.sh comes back after a crash and after a restart of Docker" test "$(reload_lines -e 'reload_then_(crash|docker_restart) running')" = 2
+expect "control: a service that got the signal through Docker stays down both times" \
+    test "$(reload_lines -e 'control_then_(crash|docker_restart) exited' -e 'control_started running')" = 3
+expect "a restart of the service repairs that, and reload.sh refuses a stopped service and postgres" \
+    test "$(reload_lines -e 'repaired_then_crash running' -e 'reload_of_(a_stopped_service|postgres)_exit 1')" = 3
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

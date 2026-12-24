@@ -80,15 +80,15 @@ BACKUP="$(mktemp -d)"
 readonly BACKUP
 cp -p "$CONFIG/detection.yaml" "$CONFIG/detection-rules.yaml" "$BACKUP/"
 sed -i 's|^  nats_stream: events$|  nats_stream: events\n  max_batch_age_seconds: 7|' "$CONFIG/detection.yaml"
-docker compose kill -s HUP detection >/dev/null 2>&1
+./reload.sh detection >/dev/null 2>&1 </dev/null
 sleep "$RELOAD_PAUSE_SECONDS"
 cp -p "$BACKUP/detection.yaml" "$CONFIG/detection.yaml"
 printf 'title: broken\n  id: [unclosed\n' >"$CONFIG/detection-rules.yaml"
-docker compose kill -s HUP detection >/dev/null 2>&1
+./reload.sh detection >/dev/null 2>&1 </dev/null
 sleep "$RELOAD_PAUSE_SECONDS"
 cp -p "$BACKUP/detection-rules.yaml" "$CONFIG/detection-rules.yaml"
 rm -rf "$BACKUP"
-docker compose kill -s HUP detection >/dev/null 2>&1
+./reload.sh detection >/dev/null 2>&1 </dev/null
 sleep "$RELOAD_PAUSE_SECONDS"
 audit="$(docker run --rm -v ostyr_detectionstate:/state:ro "$IMAGE" cat /state/audit.log 2>&1)"
 printf 'audit_all %s\n' "$(grep -c '"tenant":"all"' <<<"$audit")"
