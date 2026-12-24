@@ -938,6 +938,17 @@ async fn a_locked_source_a_held_slot_and_a_full_pending_table_refuse_before_any_
 
 
 #[tokio::test]
+async fn a_login_is_served_while_the_step_up_pool_is_empty() -> TestResult {
+    let zit = new_zit();
+    let fx = passkey_fixture(&zit)?;
+    let pool = &fx.state.step_up_pool;
+    let _held = pool.permits.clone().try_acquire_many_owned(pool.size)?;
+    assert_eq!(start_user(&fx.router, 1, "alice").await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_changed_identity_during_the_authorize_call_refuses_and_leaves_nothing() -> TestResult {
     let zit = new_zit();
     let fx = passkey_fixture(&zit)?;

@@ -19,12 +19,13 @@ use core_api::model::{ApiConfig, Requirement, Rule, TlsFiles};
 use core_api::reload::build_settings;
 use core_api::routes::build_router;
 use core_api::server::{
-    admit_connection, bind_socket, check_transport, listening_address, new_listener, run_module, serve, serve_socket, stop_listener,
+    admit_connection, bind_socket, check_transport, listening_address, new_listener, run_loaded, run_module, serve, serve_socket, stop_listener,
     tls_server_config,
 };
 use core_api::state::{build_state_from_files, MAX_DETACHED_READS};
-use core_api::types::{ConnectionTable, ServerHandle, SharedState};
+use core_api::types::{ConnectionTable, ServerHandle, SharedState, StartupReloadFn};
 use core_config::load::load_module;
+use core_config::reload::ReloadOutcome;
 use fixture::{config_in, extra_access, extra_router, fixture, private_file, seed_reader, set_mode, Fixture, PASSWORD, READER};
 use hyper_util::rt::TokioIo;
 use rcgen::generate_simple_self_signed;
@@ -38,7 +39,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{copy, split, AsyncReadExt, AsyncWriteExt};
@@ -288,6 +289,31 @@ async fn a_module_runs_from_its_configuration_file() -> TestResult {
     assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 401"));
     stop_listener(&listener, None);
     assert!(task.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_extra_startup_reload_runs_once_before_the_socket_is_bound() -> TestResult {
+    let dir = tempdir()?;
+    let path = module_yaml(dir.path(), "127.0.0.1:0")?;
+    let loaded = load_module(Path::new(&path))?;
+    let listener = new_listener();
+    let (running, probe) = (listener.clone(), listener.clone());
+    let (sender, runs) = channel();
+    let startup: Vec<StartupReloadFn> = vec![Box::new(move || {
+        let bound = probe.current.lock().unwrap_or_else(PoisonError::into_inner).bound.is_some();
+        match sender.send(bound) {
+            Ok(()) => ReloadOutcome::Unchanged,
+            Err(_closed) => ReloadOutcome::Stopping,
+        }
+    })];
+    let parts = (extra_router(), extra_access(), vec![]);
+    let task = tokio::spawn(async move { run_loaded(Path::new(&path), loaded, parts, &[], running, None, startup).await });
+    listening_address(&listener).await.ok_or("server did not start")?;
+    stop_listener(&listener, None);
+    assert!(task.await?.is_ok());
+    assert_eq!(runs.try_iter().collect::<Vec<bool>>(), [false]);
     Ok(())
 }
 
