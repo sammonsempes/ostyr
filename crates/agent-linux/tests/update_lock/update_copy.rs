@@ -3,13 +3,14 @@ use crate::types::TestResult;
 use agent_channel::app::shared_log_audit;
 use agent_channel::model::Staged;
 use agent_command::model::KeyClass;
-use agent_linux::cursor::open_state_dir;
+use agent_linux::cursor::{open_state_dir, write_state_text};
+use agent_linux::error::SourceError;
 use agent_linux::model::{EndHandles, EndReason, OutcomeSink, SourceSettings, StateDir};
 use agent_linux::types::StageFetchFn;
 use agent_linux::update_install::{render_pending, take_update_lock, PendingMarker, INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
 use agent_linux::update_rollback::{roll_back_with_lock, RollbackOutcome};
-use agent_linux::update_stage::{open_sub, stage_and_install, StageEnv, UpdateOrder, PENDING_FILE, UPDATE_DIR};
-use agent_linux::update_swap::{production_hooks, write_chunk, InstallHooks, EXE_NAME, PREVIOUS_NAME};
+use agent_linux::update_stage::{open_sub, stage_and_install, StageEnv, UpdateOrder, HIGHEST_FILE, PENDING_FILE, ROLLED_BACK_FILE, UPDATE_DIR};
+use agent_linux::update_swap::{available_bytes, production_hooks, rename_in, sync_directory, write_chunk, InstallHooks, EXE_NAME, PREVIOUS_NAME};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
@@ -19,7 +20,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 use tokio::runtime::Handle;
@@ -31,7 +32,7 @@ const BIN: &str = "root/usr/local/bin";
 const LIB: &str = "root/usr/local/lib/ostyr";
 
 
-const COPIES: &str = "copied-under-the-lock";
+const TRACE: &str = "lock-at-each-step";
 
 
 const RUNNING: &[u8] = b"the-running-executable";
@@ -72,33 +73,92 @@ fn sha_hex(bytes: &[u8]) -> String {
 }
 
 
-fn copy_only_under_the_lock(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
-    let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+/// The one check: appends `<step> held` or `<step> free` to the trace of the machine that holds `path`.
+fn note(path: &Path, step: &str) -> io::Result<()> {
     let base = path
         .ancestors()
         .find(|directory| directory.join(UPDATE_DIR).is_dir())
-        .ok_or_else(|| io::Error::other("no update directory above the copy"))?;
+        .ok_or_else(|| io::Error::other("no update directory above the step"))?;
     let update = StateDir {
         handle: fs::File::open(base.join(UPDATE_DIR))?,
     };
-    match take_update_lock(&update).err() {
-        Some("busy") => {
-            let name = path.file_name().ok_or_else(|| io::Error::other("a copy with no name"))?;
-            let mut copies = fs::OpenOptions::new().create(true).append(true).open(base.join(COPIES))?;
-            writeln!(copies, "{}", name.to_string_lossy())?;
-            write_chunk(file, bytes)
-        }
-        other => Err(io::Error::other(format!("a copy without the lock: {other:?}"))),
+    let state = match take_update_lock(&update).err() {
+        Some("busy") => Ok("held"),
+        None => Ok("free"),
+        Some(other) => Err(io::Error::other(format!("lock not probed: {other}"))),
+    }?;
+    let mut trace = fs::OpenOptions::new().create(true).append(true).open(base.join(TRACE))?;
+    writeln!(trace, "{step} {state}")
+}
+
+
+fn path_of(handle: &fs::File) -> io::Result<PathBuf> {
+    fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+}
+
+
+fn name_of(path: &Path) -> io::Result<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::other("a step on a path with no name"))
+}
+
+
+fn noted_chunk(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    let path = path_of(file)?;
+    note(&path, &format!("chunk {}", name_of(&path)?))?;
+    write_chunk(file, bytes)
+}
+
+
+fn noted_write(state: &StateDir, path: &Path, text: &str) -> Result<(), SourceError> {
+    note(&path_of(&state.handle)?, &format!("write {}", name_of(path)?))?;
+    write_state_text(state, path, text)
+}
+
+
+fn noted_open_exe(root: &Path) -> io::Result<fs::File> {
+    note(root, "open_exe")?;
+    open_exe_in_root(root)
+}
+
+
+fn noted_space(directory: &StateDir) -> io::Result<u64> {
+    let path = path_of(&directory.handle)?;
+    note(&path, &format!("space {}", name_of(&path)?))?;
+    available_bytes(directory)
+}
+
+
+fn noted_rename(from_directory: &StateDir, from: &str, to_directory: &StateDir, to: &str) -> io::Result<()> {
+    note(&path_of(&to_directory.handle)?, &format!("rename {from} {to}"))?;
+    rename_in(from_directory, from, to_directory, to)
+}
+
+
+fn noted_sync_dir(directory: &StateDir) -> io::Result<()> {
+    let path = path_of(&directory.handle)?;
+    note(&path, &format!("sync {}", name_of(&path)?))?;
+    sync_directory(directory)
+}
+
+
+/// Every hook of an install or a rollback but `lock`, which is the taking itself.
+fn noted_hooks() -> InstallHooks {
+    InstallHooks {
+        lock: production_hooks().lock,
+        write: noted_write,
+        open_exe: noted_open_exe,
+        space: noted_space,
+        chunk: noted_chunk,
+        rename: noted_rename,
+        sync_dir: noted_sync_dir,
     }
 }
 
 
-fn checking_hooks() -> InstallHooks {
-    InstallHooks {
-        chunk: copy_only_under_the_lock,
-        open_exe: open_exe_in_root,
-        ..production_hooks()
-    }
+fn held(steps: &[String]) -> String {
+    steps.iter().map(|step| format!("{step} held\n")).collect()
 }
 
 
@@ -119,7 +179,7 @@ fn machine(running: &[u8]) -> Result<TempDir, Box<dyn std::error::Error>> {
 
 
 #[test]
-fn a_rollback_holds_the_lock_while_it_copies_whether_it_took_it_or_was_given_it() -> TestResult {
+fn a_rollback_holds_the_lock_at_every_step_whether_it_took_it_or_was_given_it() -> TestResult {
     let _logging = scoped_logging();
     for given in [false, true] {
         let dir = machine(STAGED)?;
@@ -134,10 +194,18 @@ fn a_rollback_holds_the_lock_while_it_copies_whether_it_took_it_or_was_given_it(
             prior_highest: None,
         };
         fs::write(dir.path().join(UPDATE_DIR).join(PENDING_FILE), render_pending(&marker))?;
-        let held = given.then(|| take_update_lock(&update)).transpose()?;
-        let outcome = roll_back_with_lock(&checking_hooks(), &dir.path().join("root"), &update, &marker, held);
+        let lock = given.then(|| take_update_lock(&update)).transpose()?;
+        let outcome = roll_back_with_lock(&noted_hooks(), &dir.path().join("root"), &update, &marker, lock);
         assert_eq!(outcome, RollbackOutcome::RolledBack, "given: {given}");
-        assert_eq!(fs::read_to_string(dir.path().join(COPIES))?, format!("{INSTALL_TEMP_NAME}\n"));
+        let expected = held(&[
+            format!("chunk {INSTALL_TEMP_NAME}"),
+            format!("write {ROLLED_BACK_FILE}"),
+            format!("sync {UPDATE_DIR}"),
+            format!("rename {INSTALL_TEMP_NAME} {EXE_NAME}"),
+            "sync bin".to_owned(),
+            format!("sync {UPDATE_DIR}"),
+        ]);
+        assert_eq!(fs::read_to_string(dir.path().join(TRACE))?, expected, "given: {given}");
     }
     Ok(())
 }
@@ -145,6 +213,7 @@ fn a_rollback_holds_the_lock_while_it_copies_whether_it_took_it_or_was_given_it(
 
 fn staged_fetch() -> StageFetchFn {
     Box::new(|_runtime, sha256, size, directory| {
+        note(directory, "fetch").map_err(agent_channel::error::FetchError::Io)?;
         let path: PathBuf = directory.join(sha256);
         fs::write(&path, STAGED)
             .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE)))
@@ -158,8 +227,22 @@ fn staged_fetch() -> StageFetchFn {
 }
 
 
-fn now() -> u64 {
-    NOW
+/// The machine `noted_now` probes: the clock hook takes no argument.
+static CLOCK_MACHINE: OnceLock<PathBuf> = OnceLock::new();
+
+
+fn noted_now() -> u64 {
+    CLOCK_MACHINE
+        .get()
+        .ok_or_else(|| io::Error::other("no machine for the clock"))
+        .and_then(|machine| note(machine, "now"))
+        .map_or_else(
+            |error| {
+                tracing::error!(%error, "clock step not noted");
+                0
+            },
+            |()| NOW,
+        )
 }
 
 
@@ -193,22 +276,23 @@ fn stage_env(dir: &Path) -> Result<StageEnv, Box<dyn std::error::Error>> {
         sink,
         slot: agent_linux::deploy_slot::DeploySlot::default(),
         fetch: staged_fetch(),
-        now,
+        now: noted_now,
         version: "0.1.0",
         end: EndHandles {
             reason: Arc::new(parking_lot::Mutex::new(EndReason::None)),
             requested: Arc::new(tokio::sync::Notify::new()),
         },
         install_root: dir.join("root"),
-        hooks: checking_hooks(),
+        hooks: noted_hooks(),
     })
 }
 
 
 #[tokio::test]
-async fn an_installation_holds_the_lock_while_it_makes_both_of_its_copies() -> TestResult {
+async fn an_installation_holds_the_lock_at_every_step_and_keeps_it() -> TestResult {
     let _logging = scoped_logging();
     let dir = machine(RUNNING)?;
+    CLOCK_MACHINE.get_or_init(|| dir.path().to_path_buf());
     let sha256 = sha_hex(STAGED);
     let size = u64::try_from(STAGED.len())?;
     let order = UpdateOrder {
@@ -221,9 +305,27 @@ async fn an_installation_holds_the_lock_while_it_makes_both_of_its_copies() -> T
         size,
     };
     assert_eq!(stage_and_install(&stage_env(dir.path())?, &order, &Handle::current()), Ok(()));
+    let before_the_lock = "now free\n";
+    let under_the_lock = held(&[
+        "fetch".to_owned(),
+        "now".to_owned(),
+        "open_exe".to_owned(),
+        "space bin".to_owned(),
+        "space ostyr".to_owned(),
+        format!("chunk {PREVIOUS_TEMP_NAME}"),
+        format!("rename {PREVIOUS_TEMP_NAME} {PREVIOUS_NAME}"),
+        "sync ostyr".to_owned(),
+        format!("chunk {INSTALL_TEMP_NAME}"),
+        format!("write {PENDING_FILE}"),
+        format!("write {HIGHEST_FILE}"),
+        format!("sync {UPDATE_DIR}"),
+        format!("rename {INSTALL_TEMP_NAME} {EXE_NAME}"),
+        "sync bin".to_owned(),
+    ]);
+    note(dir.path(), "returned")?;
     assert_eq!(
-        fs::read_to_string(dir.path().join(COPIES))?,
-        format!("{PREVIOUS_TEMP_NAME}\n{INSTALL_TEMP_NAME}\n")
+        fs::read_to_string(dir.path().join(TRACE))?,
+        format!("{before_the_lock}{under_the_lock}returned held\n")
     );
     Ok(())
 }
