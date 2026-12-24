@@ -16,12 +16,13 @@ use siem_ingest::model::{AckAction, Delivery, Link, LoopReport, Position, PullCo
 use siem_ingest::nats::{confirm_losses, fetch_batch, handed_back_limit, nats_wiring, nats_wiring_with, open_session, siem_target};
 use siem_ingest::pipeline::{new_pipeline, run_loop_capped};
 use siem_ingest::settings::{open_settings, IngestSettings, LIMIT_MAX_BATCH_MESSAGES};
+use siem_ingest::types::ClockFn;
 use siem_ingest::unsettled::{forget_above, note_answer, note_given};
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
@@ -66,6 +67,13 @@ const OLDEST_LINE: &str = "too many events handed back to the bus, the oldest co
 
 
 const UNKNOWN_LINE: &str = "the acknowledgement token is unknown to the NATS session";
+
+
+const NO_SESSION_LINE: &str = "no NATS session is open";
+
+
+/// Far past the age at which an open batch is flushed.
+const AGED_SECONDS: i64 = 3_600;
 
 
 /// A server payload limit and a pull byte cap under the size of one message, so that this message is fetched alone.
@@ -297,9 +305,19 @@ fn drive_with_sink(
     engine: &Arc<ReloadEngine<IngestSettings>>,
     (sink, steps): (Sink, Vec<Step>),
 ) -> Result<Outcome, Box<dyn Error + Send + Sync>> {
+    drive_with_clock(stub, wiring, engine, (sink, Box::new(|| OffsetDateTime::UNIX_EPOCH), steps))
+}
+
+
+fn drive_with_clock(
+    stub: &Stub,
+    wiring: Wiring,
+    engine: &Arc<ReloadEngine<IngestSettings>>,
+    (sink, clock, steps): (Sink, Box<ClockFn>, Vec<Step>),
+) -> Result<Outcome, Box<dyn Error + Send + Sync>> {
     LazyLock::force(&ANCHOR);
     let pulls = Arc::clone(&wiring.pulls);
-    let batcher = new_batcher(Arc::clone(engine), sink, Box::new(|| OffsetDateTime::UNIX_EPOCH), Box::new(|_delay| {}));
+    let batcher = new_batcher(Arc::clone(engine), sink, clock, Box::new(|_delay| {}));
     let mut pipeline = new_pipeline(batcher, wiring);
     let cycle = AtomicUsize::new(0);
     let hub = Arc::clone(&stub.hub);
@@ -853,6 +871,75 @@ fn every_answer_leaves_nothing_in_flight_behind() -> TestResult {
     assert_eq!(unsettled.handed_back, BTreeSet::from([NINE]));
     note_answer(&mut unsettled, 1, AckAction::Ack);
     assert_eq!(unsettled, Unsettled::default());
+    Ok(())
+}
+
+
+#[test]
+fn a_lone_refusal_leaves_nothing_in_flight_behind() -> TestResult {
+    let mut unsettled = Unsettled::default();
+    note_given(&mut unsettled, &[given(1, Some(NINE))]);
+    note_answer(&mut unsettled, 1, AckAction::Nak);
+    let waiting = Unsettled {
+        handed_back: BTreeSet::from([NINE]),
+        ..Unsettled::default()
+    };
+    assert_eq!(unsettled, waiting);
+    Ok(())
+}
+
+
+/// The pull that fails drops the session, then the open batch comes of age in the same cycle: its refusal finds no session and still counts.
+#[test]
+fn a_batch_refused_while_no_session_is_open_is_lost() -> TestResult {
+    let seconds = Arc::new(AtomicI64::new(0));
+    let later = Arc::clone(&seconds);
+    let aged_broken: Step = Box::new(move |state| {
+        later.store(AGED_SECONDS, Ordering::SeqCst);
+        broken_pull(TWO)(state);
+    });
+    let stub = start_stub(None, |_state| {})?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, ONE_ATTEMPT)?;
+    let clock = Box::new(move || OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds.load(Ordering::SeqCst)));
+    let steps = vec![floor_at(0, pull("1 2")), aged_broken, floor_at(TWO, quiet()), quiet()];
+    let outcome = drive_with_clock(&stub, nats_wiring(Arc::clone(&engine))?, &engine, (refusing(ALWAYS), clock, steps))?;
+    assert_eq!(outcome.logs.matches(NO_SESSION_LINE).count() as u64, TWO, "{}", outcome.logs);
+    assert_eq!((outcome.total, outcome.report.lost, outcome.before), (TWO, TWO, THREE));
+    assert_eq!(outcome.report.fetch_failures, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_batch_is_still_followed_after_the_session_is_opened_again() -> TestResult {
+    let reopened = |delivered: u64| vec![floor_at(0, pull("1 2 3")), broken_pull(delivered), floor_at(delivered, quiet())];
+    assert_eq!(refused_total(ALWAYS, reopened(THREE))?, THREE);
+    assert_eq!(refused_total(ALWAYS, reopened(FIVE))?, FIVE);
+    Ok(())
+}
+
+
+#[test]
+fn a_floor_the_server_does_not_give_leaves_the_refused_batch_followed() -> TestResult {
+    let unanswered: Step = Box::new(|state| state.fail_info = true);
+    let answered: Step = Box::new(|state| state.fail_info = false);
+    let steps = vec![floor_at(0, pull("1 2 3")), unanswered, floor_at(THREE, answered)];
+    let outcome = drive_refused(ALWAYS, |_state| {}, steps)?;
+    assert_eq!((outcome.total, outcome.report.lost, outcome.before), (THREE, THREE, FOUR));
+    assert_eq!(outcome.logs.matches(UNCHECKED_LINE).count(), 1, "{}", outcome.logs);
+    Ok(())
+}
+
+
+#[test]
+fn the_bound_on_refused_events_holds_while_the_server_gives_no_floor() -> TestResult {
+    let limited = |state: &mut StubState| state.config_patch = Some(serde_json::json!({"max_ack_pending": FIVE}));
+    let unanswered: Step = Box::new(|state| state.fail_info = true);
+    let outcome = drive_refused(ALWAYS, limited, vec![floor_at(0, pull("1 2 3")), pull("4 5 6"), unanswered])?;
+    assert_eq!((outcome.total, outcome.before), (1, TWO));
+    assert!(outcome.logs.contains("count=1 limit=5"), "{}", outcome.logs);
+    assert!(outcome.logs.contains(UNCHECKED_LINE), "{}", outcome.logs);
     Ok(())
 }
 

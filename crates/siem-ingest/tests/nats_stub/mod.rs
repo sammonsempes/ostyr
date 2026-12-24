@@ -90,6 +90,10 @@ pub const MAX_ACK_PENDING: u64 = 1000;
 pub const MAX_WAITING: u64 = 512;
 
 
+/// The redeliveries that put the consumer's own numbering ahead of the stream's.
+pub const REDELIVERIES: u64 = 1000;
+
+
 pub const MESSAGE_OVERHEAD: usize = 64;
 
 
@@ -415,8 +419,8 @@ pub fn info_reply(state: &mut StubState, subject: &str, reply: Option<&str>) -> 
         target.extend(patch);
     }
     let settled = state.consumer_floor.unwrap_or(state.served);
-    let floor = json!({"consumer_seq": settled, "stream_seq": settled});
-    let delivered = json!({"consumer_seq": state.consumer_delivered, "stream_seq": state.consumer_delivered});
+    let floor = json!({"consumer_seq": settled + REDELIVERIES, "stream_seq": settled});
+    let delivered = json!({"consumer_seq": state.consumer_delivered + REDELIVERIES, "stream_seq": state.consumer_delivered});
     plain_reply(
         reply.filter(|_| !state.silent_info),
         if state.fail_info {
