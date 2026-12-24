@@ -4,7 +4,7 @@ Stream detection service: events from NATS JetStream through the correlation rul
 
 ## Late events
 
-An event more than 60 s older than the newest event of its tenant is late: its host was cut off, held back by the rate limit, or another clock runs ahead. A rule that one event can satisfy (`event_count` with `gte: 1`, as every shipped rule) judges it like any other, whatever its age, and the alert carries the event's own time. A rule that needs several events misses it for now: the service counts it and logs `late events not judged by a rule over several events`.
+A host that was cut off, or held back by the rate limit, sends its events late. A rule that one event can satisfy (`event_count` with `gte: 1`, as every shipped rule) judges a late event like any other, whatever its age, and the alert carries the event's own time. A rule that needs several events judges a host's backlog in a window of its own, so newer events do not hide it and one machine with a wrong clock does not affect the other groups. An event older than that window by more than the rule's timespan is missed: the service counts it and logs `late events not judged by a rule over several events`.
 
 With the PostgreSQL sink, an alert stored more than 60 s after its event never folds into an alert raised on time: it opens its own, which shows the event's time, and later late repeats of the same `dedupe` key fold into that one. Its summary holds `delay_seconds`, the whole seconds between the event and the storage: `null` within a minute, negative when the event is dated after the storage. The event's time is the sender's own, so a wrong clock shows there too.
 

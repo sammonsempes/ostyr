@@ -95,6 +95,15 @@ fn a_late_event_that_one_hit_rules_judged_alone_does_not_refuse_the_case() -> Te
 
 
 #[test]
+fn a_host_behind_another_one_does_not_refuse_the_case() -> TestResult {
+    let events = format!("{}{}", lines(&[failed_login(SEC_400, "a", "h9")]), brute_events());
+    let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &events)])?;
+    assert_eq!(build_pack(dir.path())?.cases.first().map(|case| case.alerts), Some(1));
+    Ok(())
+}
+
+
+#[test]
 fn a_late_event_and_a_missing_timestamp_refuse_the_case_with_its_line() -> TestResult {
     let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
     let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &late)])?;

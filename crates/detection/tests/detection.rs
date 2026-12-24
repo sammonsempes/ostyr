@@ -1348,6 +1348,11 @@ fn earlier(payload: &str) -> String {
 }
 
 
+fn earliest(payload: &str) -> String {
+    payload.replace("T10:00:", "T06:00:")
+}
+
+
 #[test]
 fn the_commit_is_retried_in_place_until_the_store_recovers() -> TestResult {
     let bench = bench(&[WHOAMI, SEEN_ONCE])?;
@@ -1421,9 +1426,10 @@ fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
     assert!(!quiet.contains(LATE_TEXT), "{quiet}");
     let twice = bench(&[WHOAMI, SEEN_TWICE])?;
     let missed = default_gear(&twice);
-    detect_batch(&missed.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    detect_batch(&missed.detector, "a", &documents(&[whoami("e1", 0), earlier(&whoami("kept", 0))]))?;
     assert_eq!(missed.detector.late.load(Ordering::SeqCst), 0);
-    let warned = captured_logs(|| detect_batch(&missed.detector, "a", &late_batch))?;
+    let older_batch = documents(&[earliest(&whoami("e2", 1)), earliest(&whoami("e3", TWO))]);
+    let warned = captured_logs(|| detect_batch(&missed.detector, "a", &older_batch))?;
     assert_eq!(missed.detector.late.load(Ordering::SeqCst), TWO as u64);
     assert!(records_of(&missed.output)?.is_empty());
     let line = warned.lines().find(|line| line.contains(LATE_TEXT)).ok_or("no warning")?;
@@ -1442,11 +1448,12 @@ fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
 fn a_redelivered_late_batch_gives_the_same_alerts_and_a_failed_commit_restores_the_state() -> TestResult {
     let bench = bench(&[WHOAMI, SEEN_ONCE, NOT_WHOAMI, ID_TWICE])?;
     let gear = default_gear(&bench);
-    detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let id_tool = event_text("i1", "/usr/bin/id", 0, "");
+    detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0), id_tool.clone(), earlier(&id_tool)]))?;
     let batch = documents(&[
         earlier(&whoami("e2", 1)),
         earlier(&whoami("e3", TWO)),
-        earlier(&event_text("e4", "/usr/bin/id", 1, "")),
+        earliest(&event_text("e4", "/usr/bin/id", 1, "")),
     ]);
     let engine = engine_for(&gear.detector, "a")?;
     let before = snapshot(&engine);

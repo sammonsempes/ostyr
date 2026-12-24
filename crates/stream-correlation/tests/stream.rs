@@ -35,10 +35,14 @@ mod pack_reload;
 #[cfg(unix)]
 #[path = "stream/pack_support.rs"]
 mod pack_support;
+#[path = "stream/received.rs"]
+mod received;
 #[path = "stream/reload.rs"]
 mod reload;
 #[path = "stream/support.rs"]
 mod support;
+#[path = "stream/sweep.rs"]
+mod sweep;
 #[path = "stream/types.rs"]
 mod types;
 #[path = "stream/windows.rs"]

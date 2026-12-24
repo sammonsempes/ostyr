@@ -1,10 +1,10 @@
-use crate::support::{bench, restart, ruleset, BRUTE_FORCE, DOWNLOAD, LOGIN, TEST_PID};
+use crate::support::{bench, restart, ruleset, sizes, BRUTE_FORCE, DOWNLOAD, LOGIN, TEST_PID};
 use crate::types::TestResult;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use stream_correlation::checkpoint::save_checkpoint;
 use stream_correlation::dedupe::dedupe_spec;
-use stream_correlation::engine::{process_event, snapshot, step};
+use stream_correlation::engine::{process_event, snapshot, step, step_received};
 use stream_correlation::exceptions::parse_exceptions;
 use stream_correlation::field::event_time_ms;
 use stream_correlation::ruleset::RuleSet;
@@ -15,6 +15,9 @@ const NOW: &str = "2026-11-04T10:00:00.000Z";
 
 
 const WEEK_AGO: &str = "2026-10-28T10:00:00.000Z";
+
+
+const MONTH_AGO: &str = "2026-10-04T10:00:00.000Z";
 
 
 const END_OF_TIME: &str = "9999-12-31T23:59:59Z";
@@ -109,11 +112,9 @@ fn login_at(time: &str, host: &str) -> Value {
 }
 
 
-fn watched(rules: &RuleSet, time: &str) -> State {
-    let mut state = State::default();
-    let quiet = json!({"@timestamp": time, "host": {"name": "clock"}});
-    assert!(step(&mut state, rules, "clock", &quiet).is_empty());
-    state
+fn received_now(state: &mut State, rules: &RuleSet, id: &str, event: &Value) -> Result<Vec<Alert>, Box<dyn std::error::Error>> {
+    let now = event_time_ms(&login_at(NOW, "clock"))?;
+    Ok(step_received(state, rules, id, Some(now), event))
 }
 
 
@@ -125,10 +126,9 @@ fn rule_ids(alerts: &[Alert]) -> Vec<&str> {
 #[test]
 fn a_late_event_alone_raises_the_alert_of_a_rule_one_event_satisfies() -> TestResult {
     let rules = ruleset(&[LOGIN, &once()])?;
-    let mut state = watched(&rules, NOW);
-    let before = state.clone();
+    let mut state = State::default();
     let event = login_at(WEEK_AGO, "web");
-    let alerts = step(&mut state, &rules, "old", &event);
+    let alerts = received_now(&mut state, &rules, "old", &event)?;
     assert_eq!(alerts.len(), 1);
     let alert = alerts.first().ok_or("no alert")?;
     let time = event_time_ms(&event)?;
@@ -141,7 +141,7 @@ fn a_late_event_alone_raises_the_alert_of_a_rule_one_event_satisfies() -> TestRe
     let dedupe = rules.correlations.first().and_then(|rule| rule.dedupe.as_ref()).ok_or("no dedupe")?;
     assert_eq!(alert.dedupe, Some(dedupe_spec(dedupe, &event)));
     assert_eq!(alert.dedupe.as_ref().map(|spec| spec.window_ms), Some(DEDUPE_WINDOW_MS));
-    assert_eq!((state.watermark_ms, &state.rules), (before.watermark_ms, &before.rules));
+    assert!(state.rules.values().all(|windows| windows.groups.is_empty() && windows.late.is_empty()));
     assert_eq!((state.counters.late, state.counters.alerts), (0, 1));
     Ok(())
 }
@@ -153,19 +153,20 @@ fn a_late_event_gives_the_alert_the_same_event_on_time_gives() -> TestResult {
     let event = login_at(WEEK_AGO, "web");
     let on_time = step(&mut State::default(), &rules, "e", &event);
     assert_eq!(on_time.len(), 1);
-    assert_eq!(step(&mut watched(&rules, NOW), &rules, "e", &event), on_time);
+    assert_eq!(received_now(&mut State::default(), &rules, "e", &event)?, on_time);
     Ok(())
 }
 
 
 #[test]
 fn one_event_at_the_end_of_time_blinds_no_host_even_after_a_restart() -> TestResult {
-    let bench = bench(&[LOGIN, &once()])?;
+    let bench = bench(&[LOGIN, &once(), BRUTE_FORCE])?;
     assert_eq!(rule_ids(&process_event(&bench.engine, "far", &login_at(END_OF_TIME, "liar"))), ["once"]);
     assert_eq!(rule_ids(&process_event(&bench.engine, "a", &login_at(NOW, "web"))), ["once"]);
     save_checkpoint(&bench.checkpoint, &snapshot(&bench.engine))?;
     let revived = restart(&bench)?;
-    assert_eq!(snapshot(&revived).watermark_ms, Some(event_time_ms(&login_at(END_OF_TIME, "liar"))?));
+    assert_eq!(rule_ids(&process_event(&revived, "a2", &login_at(NOW, "web"))), ["once"]);
+    assert_eq!(rule_ids(&process_event(&revived, "a3", &login_at(NOW, "web"))), ["once", "brute-force"]);
     assert_eq!(rule_ids(&process_event(&revived, "b", &login_at(NOW, "db"))), ["once"]);
     assert_eq!(snapshot(&revived).counters.late, 0);
     Ok(())
@@ -175,40 +176,47 @@ fn one_event_at_the_end_of_time_blinds_no_host_even_after_a_restart() -> TestRes
 #[test]
 fn an_event_at_the_start_of_time_is_judged() -> TestResult {
     let rules = ruleset(&[LOGIN, &once()])?;
-    let mut state = watched(&rules, NOW);
     let event = login_at(START_OF_TIME, "web");
-    let alerts = step(&mut state, &rules, "zero", &event);
+    let alerts = received_now(&mut State::default(), &rules, "zero", &event)?;
     assert_eq!(alerts.first().map(|alert| alert.last_ms), Some(event_time_ms(&event)?));
     Ok(())
 }
 
 
 #[test]
-fn a_late_event_that_two_rules_over_several_events_match_counts_once_and_leaves_the_window() -> TestResult {
+fn a_hit_no_window_of_two_rules_keeps_counts_once_and_leaves_the_windows() -> TestResult {
     let second = count_rule("twice", "gte: 2", "");
     let rules = ruleset(&[LOGIN, BRUTE_FORCE, &second])?;
     let mut state = State::default();
-    assert!(step(&mut state, &rules, "a", &login_at(NOW, "web")).is_empty());
+    assert!(received_now(&mut state, &rules, "a", &login_at(NOW, "web"))?.is_empty());
+    assert!(received_now(&mut state, &rules, "late", &login_at(WEEK_AGO, "web"))?.is_empty());
+    assert_eq!(state.counters.late, 0);
     let before = state.clone();
-    assert!(state.rules.values().all(|rule| rule.groups.len() == 1));
-    assert!(step(&mut state, &rules, "late", &login_at(WEEK_AGO, "web")).is_empty());
+    assert!(state.rules.values().all(|rule| rule.groups.len() == 1 && rule.late.len() == 1));
+    assert!(received_now(&mut state, &rules, "older", &login_at(MONTH_AGO, "web"))?.is_empty());
     assert_eq!((state.counters.late, state.counters.alerts), (1, 0));
-    assert_eq!((state.watermark_ms, &state.rules), (before.watermark_ms, &before.rules));
-    assert!(step(&mut state, &rules, "new-group", &login_at(WEEK_AGO, "other")).is_empty());
     assert_eq!(&state.rules, &before.rules);
-    let alerts = step(&mut state, &rules, "b", &login_at(NOW, "web"));
+    let alerts = received_now(&mut state, &rules, "b", &login_at(NOW, "web"))?;
     assert_eq!(rule_ids(&alerts), ["twice"]);
-    assert_eq!(alerts.first().map(|alert| alert.event_ids.len()), Some(TWO_HITS));
+    assert_eq!(
+        alerts.first().map(|alert| alert.event_ids.clone()),
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
     Ok(())
 }
 
 
 #[test]
-fn a_late_event_counts_when_one_rule_is_satisfied_and_another_is_not() -> TestResult {
+fn a_missed_hit_counts_when_one_rule_is_satisfied_and_another_is_not() -> TestResult {
     let rules = ruleset(&[LOGIN, &once(), BRUTE_FORCE])?;
-    let mut state = watched(&rules, NOW);
-    assert_eq!(rule_ids(&step(&mut state, &rules, "late", &login_at(WEEK_AGO, "web"))), ["once"]);
-    assert_eq!((state.counters.late, state.counters.alerts), (1, 1));
+    let mut state = State::default();
+    let expected = [("now", NOW, 0u64), ("late", WEEK_AGO, 0), ("older", MONTH_AGO, 1)];
+    expected.iter().try_for_each(|(id, time, late)| -> TestResult {
+        assert_eq!(rule_ids(&received_now(&mut state, &rules, id, &login_at(time, "web"))?), ["once"]);
+        assert_eq!(state.counters.late, *late, "{id}");
+        Ok(())
+    })?;
+    assert_eq!(state.counters.alerts, expected.len() as u64);
     Ok(())
 }
 
@@ -218,30 +226,39 @@ fn every_condition_one_hit_satisfies_alerts_on_a_late_event() -> TestResult {
     let few = count_rule("few", "lt: 3", "");
     let exactly = count_rule("exactly", "eq: 1", "");
     let rules = ruleset(&[LOGIN, &few, &exactly, &value_rule(1)])?;
-    let mut state = watched(&rules, NOW);
-    let alerts = step(&mut state, &rules, "late", &login_at(WEEK_AGO, "web"));
+    let mut state = State::default();
+    let alerts = received_now(&mut state, &rules, "late", &login_at(WEEK_AGO, "web"))?;
     assert_eq!(rule_ids(&alerts), ["few", "exactly", "values"]);
     assert_eq!((state.counters.late, state.counters.alerts), (0, alerts.len() as u64));
     let two_values = ruleset(&[LOGIN, &value_rule(TWO_HITS as u64)])?;
-    let mut waiting = watched(&two_values, NOW);
-    assert!(step(&mut waiting, &two_values, "late", &login_at(WEEK_AGO, "web")).is_empty());
+    let mut waiting = State::default();
+    assert!(received_now(&mut waiting, &two_values, "late", &login_at(WEEK_AGO, "web"))?.is_empty());
+    assert_eq!(waiting.counters.late, 0);
+    assert!(received_now(&mut waiting, &two_values, "older", &login_at(MONTH_AGO, "web"))?.is_empty());
     assert_eq!(waiting.counters.late, 1);
     Ok(())
 }
 
 
 #[test]
-fn a_temporal_rule_matched_whole_by_one_late_event_alerts_and_keeps_its_open_window() -> TestResult {
+fn a_temporal_rule_matched_whole_by_one_hit_no_window_keeps_alerts_alone() -> TestResult {
     let rules = ruleset(&[DOWNLOAD, PAYLOAD, TOGETHER, IN_ORDER])?;
     let mut state = State::default();
-    assert!(step(&mut state, &rules, "open", &login_at(NOW, "web")).is_empty());
+    assert!(received_now(&mut state, &rules, "open", &login_at(NOW, "web"))?.is_empty());
+    assert!(received_now(&mut state, &rules, "open-late", &login_at(WEEK_AGO, "web"))?.is_empty());
     let before = state.clone();
-    assert_eq!(before.rules.get("together").map(|rule| rule.groups.len()), Some(1));
-    let alerts = step(&mut state, &rules, "late", &event_at(WEEK_AGO, "web", "/usr/bin/curl"));
+    assert!(before.rules.values().all(|rule| rule.groups.len() == 1 && rule.late.len() == 1));
+    let alerts = received_now(&mut state, &rules, "whole", &event_at(MONTH_AGO, "web", "/usr/bin/curl"))?;
     assert_eq!(rule_ids(&alerts), ["together"]);
-    assert_eq!(alerts.first().map(|alert| alert.event_ids.clone()), Some(vec!["late".to_string()]));
+    assert_eq!(alerts.first().map(|alert| alert.event_ids.clone()), Some(vec!["whole".to_string()]));
     assert_eq!(state.rules, before.rules);
-    assert_eq!(state.counters.late, 1);
+    assert_eq!((state.counters.late, state.counters.alerts), (1, 1));
+    let alone = ruleset(&[DOWNLOAD, PAYLOAD, TOGETHER])?;
+    let mut quiet = State::default();
+    assert!(received_now(&mut quiet, &alone, "open", &login_at(NOW, "web"))?.is_empty());
+    assert!(received_now(&mut quiet, &alone, "open-late", &login_at(WEEK_AGO, "web"))?.is_empty());
+    let judged = received_now(&mut quiet, &alone, "whole", &event_at(MONTH_AGO, "web", "/usr/bin/curl"))?;
+    assert_eq!((judged.len(), quiet.counters.late), (1, 0));
     Ok(())
 }
 
@@ -252,11 +269,11 @@ fn an_exception_suppresses_a_late_event_and_counts_it_once() -> TestResult {
     let text = "exceptions:\n  - rule: failed-login\n    match:\n      - field: host.name\n        value: web\n";
     let exceptions = parse_exceptions(text, "exceptions.yml", &plain)?;
     let rules = RuleSet { exceptions, ..plain };
-    let mut state = watched(&rules, NOW);
-    assert!(step(&mut state, &rules, "late", &login_at(WEEK_AGO, "web")).is_empty());
+    let mut state = State::default();
+    assert!(received_now(&mut state, &rules, "late", &login_at(WEEK_AGO, "web"))?.is_empty());
     assert_eq!(state.suppressed.values().copied().collect::<Vec<u64>>(), [1]);
     assert_eq!((state.counters.late, state.counters.alerts), (0, 0));
-    assert_eq!(rule_ids(&step(&mut state, &rules, "other", &login_at(WEEK_AGO, "db"))), ["once"]);
+    assert_eq!(rule_ids(&received_now(&mut state, &rules, "other", &login_at(WEEK_AGO, "db"))?), ["once"]);
     Ok(())
 }
 
@@ -264,37 +281,38 @@ fn an_exception_suppresses_a_late_event_and_counts_it_once() -> TestResult {
 #[test]
 fn a_late_event_no_rule_can_use_is_not_counted() -> TestResult {
     let rules = ruleset(&[LOGIN, BRUTE_FORCE])?;
-    let mut state = watched(&rules, NOW);
+    let mut state = State::default();
     let unmatched = json!({"@timestamp": WEEK_AGO, "event": {"category": ["process"]}, "host": {"name": "web"}});
-    assert!(step(&mut state, &rules, "unmatched", &unmatched).is_empty());
+    assert!(received_now(&mut state, &rules, "unmatched", &unmatched)?.is_empty());
     let mut no_group = login_at(WEEK_AGO, "web");
     no_group
         .get_mut("host")
         .and_then(Value::as_object_mut)
         .and_then(|host| host.remove("name"))
         .ok_or("no host name")?;
-    assert!(step(&mut state, &rules, "no-group", &no_group).is_empty());
+    assert!(received_now(&mut state, &rules, "no-group", &no_group)?.is_empty());
     assert_eq!(state.counters.late, 0);
+    assert!(state.rules.values().all(|rule| rule.groups.is_empty() && rule.late.is_empty()));
     Ok(())
 }
 
 
 #[test]
-fn exactly_the_lateness_joins_the_window_and_one_millisecond_more_is_judged_alone() -> TestResult {
+fn exactly_the_lateness_is_on_time_and_one_millisecond_more_enters_the_late_window_too() -> TestResult {
     let rules = ruleset(&[LOGIN, BRUTE_FORCE])?;
     let now = event_time_ms(&login_at(NOW, "web"))?;
     assert_eq!(now - event_time_ms(&login_at(EDGE, "web"))?, EDGE_MS);
     assert_eq!(now - event_time_ms(&login_at(PAST_EDGE, "web"))?, EDGE_MS + 1);
     let mut state = State::default();
-    assert!(step(&mut state, &rules, "a", &login_at(NOW, "web")).is_empty());
-    assert!(step(&mut state, &rules, "past", &login_at(PAST_EDGE, "web")).is_empty());
-    assert_eq!(state.counters.late, 1);
-    assert!(step(&mut state, &rules, "edge", &login_at(EDGE, "web")).is_empty());
-    assert_eq!(state.counters.late, 1);
-    let alerts = step(&mut state, &rules, "b", &login_at(NOW, "web"));
+    assert!(received_now(&mut state, &rules, "edge", &login_at(EDGE, "web"))?.is_empty());
+    assert_eq!(sizes(&state), [(1, 0)]);
+    assert!(received_now(&mut state, &rules, "past", &login_at(PAST_EDGE, "web"))?.is_empty());
+    assert_eq!(sizes(&state), [(1, 1)]);
+    let alerts = received_now(&mut state, &rules, "a", &login_at(NOW, "web"))?;
     assert_eq!(
         alerts.first().map(|alert| alert.event_ids.clone()),
-        Some(vec!["edge".to_string(), "a".to_string(), "b".to_string()])
+        Some(vec!["past".to_string(), "edge".to_string(), "a".to_string()])
     );
+    assert_eq!(state.counters.late, 0);
     Ok(())
 }

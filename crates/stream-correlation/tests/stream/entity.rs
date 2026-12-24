@@ -114,7 +114,9 @@ fn an_old_checkpoint_without_the_fields_loads() -> TestResult {
         .and_then(|rule| rule.groups.values().next())
         .and_then(|hits| hits.first())
         .ok_or("no hit")?;
-    assert_eq!((hit.host_name.clone(), hit.user_name.clone()), (None, None));
+    assert_eq!((hit.host_name.clone(), hit.user_name.clone(), hit.received_ms), (None, None, None));
+    assert!(state.rules.values().all(|rule| rule.late.is_empty()));
+    assert_eq!((state.counters.ahead, state.counters.idle_groups, state.swept_ms), (0, 0, None));
     Ok(())
 }
 
