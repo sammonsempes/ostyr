@@ -13,9 +13,14 @@ use core_api::mfa_step_up::{
     StepUpError, StepUpOrigin, StepUpProof, StepUpTables, StepUpTarget, MAX_CEREMONIES_PER_SUBJECT, MAX_PROOFS, MAX_PROOFS_PER_SUBJECT,
     MAX_STEP_UP_ATTEMPTS, MAX_STEP_UP_CEREMONIES, MAX_TRACKED_REQUESTS, REQUEST_LIFETIME_SECONDS, STEP_UP_PROOF_SECONDS,
 };
+use core_api::middleware::admit_step_up;
 use core_api::model::{ApiState, OidcRuntime};
+use core_api::state::{MAX_STEP_UPS, MAX_ZITADEL_LOGINS};
+use core_api::types::SharedState;
+use core_api::zitadel_flow::admit_zitadel;
 use core_api::zitadel_login::{CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime};
 use core_api::zitadel_passkey::{start_passkey_session_by_id, PasskeyChallenge};
+use core_auth::limiter::SOURCE_MAX_FAILURES;
 use core_auth::model::IdpBinding;
 use core_auth::oidc::parse_oidc_config;
 use core_auth::rbac::builtin_catalog;
@@ -38,6 +43,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tracing::dispatcher::with_default;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use types::{TestError, TestResult};
@@ -200,6 +207,24 @@ const LATER: i64 = 1;
 
 
 const POOL: u32 = 4;
+
+
+const ACCOUNTS: usize = 4;
+
+
+const ACCOUNT_BASE: usize = 500;
+
+
+const SERVED_ACCOUNTS: u64 = 2;
+
+
+const REFUSED_BEGINS: usize = 1;
+
+
+const POOL_FULL_TEXT: &str = "keyed pool full";
+
+
+const OTHER_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
 
 const FIRST_AUDIT_RECORD: usize = 0;
@@ -1198,9 +1223,9 @@ async fn a_user_without_a_passkey_or_unknown_to_zitadel_has_no_step_up() -> Test
 
 
 #[tokio::test]
-async fn a_full_zitadel_pool_refuses_with_busy_and_no_call() -> TestResult {
+async fn a_full_step_up_pool_refuses_with_busy_and_no_call() -> TestResult {
     let env = env()?;
-    let held = env.fx.state.zitadel_pool.permits.clone().try_acquire_many_owned(POOL)?;
+    let held = env.fx.state.step_up_pool.permits.clone().try_acquire_many_owned(POOL)?;
     assert_eq!(begin(&env, REQ_GOOD).await.err(), Some(StepUpError::Busy));
     assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::Busy));
     assert!(calls_of(&env.zit).is_empty());
@@ -1628,7 +1653,7 @@ fn the_same_subject_name_in_another_tenant_has_its_own_slots() -> TestResult {
 
 
 #[tokio::test]
-async fn ceremony_ends_leave_the_request_and_hold_no_login_pool_permit() -> TestResult {
+async fn ceremony_ends_leave_the_request_and_hold_no_step_up_slot() -> TestResult {
     let env = env()?;
     begin(&env, REQ_GOOD).await?;
     set_held(&env.zit, true);
@@ -1648,5 +1673,342 @@ async fn ceremony_ends_leave_the_request_and_hold_no_login_pool_permit() -> Test
     assert_eq!(returned_while_held, 0);
     assert!(released.is_some());
     assert_eq!(held, ["1000"]);
+    Ok(())
+}
+
+
+/// Holds the row reads of step-ups: `entered` gains a permit at each read, which then waits until `open`.
+struct Gate {
+    entered: Semaphore,
+    reads: AtomicU64,
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+
+/// Opens its gate when dropped, so a failed assertion leaves no blocked worker.
+struct Opener(Arc<Gate>);
+
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        open_gate(&self.0);
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Begin,
+    Complete,
+}
+
+
+fn new_gate() -> (Arc<Gate>, Opener) {
+    let gate = Arc::new(Gate {
+        entered: Semaphore::new(0),
+        reads: AtomicU64::new(0),
+        open: Mutex::new(false),
+        opened: Condvar::new(),
+    });
+    (gate.clone(), Opener(gate))
+}
+
+
+fn open_gate(gate: &Gate) {
+    *lock(&gate.open) = true;
+    gate.opened.notify_all();
+}
+
+
+async fn wait_entered(gate: &Gate, count: u32) -> TestResult {
+    tokio::time::timeout(HANG_GUARD, gate.entered.acquire_many(count)).await??.forget();
+    Ok(())
+}
+
+
+/// The request of `user`, whose row read waits at the gate.
+fn gated(gate: &Arc<Gate>, user: &str, request_id: &str) -> StepUpTarget {
+    let (held, requester) = (gate.clone(), user.to_owned());
+    StepUpTarget {
+        request_id: request_id.to_owned(),
+        pending: Arc::new(move |_tenant: &str, _request_id: &str| {
+            held.reads.fetch_add(1, Ordering::SeqCst);
+            held.entered.add_permits(1);
+            drop(
+                held.opened
+                    .wait_timeout_while(lock(&held.open), HANG_GUARD, |open| !*open)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            Ok(Some(row(&requester, ROW_AGE, true)))
+        }),
+    }
+}
+
+
+fn account(env: &Env, index: usize) -> StepUpCaller {
+    let subject = (ACCOUNT_BASE + index).to_string();
+    StepUpCaller {
+        tenant: env.caller.tenant.clone(),
+        user: format!("oidc:{subject}"),
+        binding: Some(IdpBinding {
+            subject,
+            ..fingerprint_binding()
+        }),
+    }
+}
+
+
+fn from_other_address(env: &Env) -> StepUpOrigin {
+    StepUpOrigin {
+        peer: OTHER_PEER,
+        source: OTHER_PEER.to_string(),
+        ..env.origin.clone()
+    }
+}
+
+
+async fn step(state: &SharedState, part: Part, (caller, origin): (&StepUpCaller, &StepUpOrigin), wanted: &StepUpTarget) -> Result<(), StepUpError> {
+    match part {
+        Part::Begin => begin_step_up(state, (caller, origin), wanted).await.map(|_| ()),
+        Part::Complete => complete_step_up(state, (caller, origin), wanted, good_assertion()).await.map(|_| ()),
+    }
+}
+
+
+/// Runs a step-up of `caller` on its own task and returns once its row read waits at the gate.
+async fn hold(env: &Env, gate: &Arc<Gate>, part: Part, caller: &StepUpCaller) -> Result<JoinHandle<Result<(), StepUpError>>, TestError> {
+    let (state, owner, origin) = (env.fx.state.clone(), caller.clone(), env.origin.clone());
+    let wanted = gated(gate, &caller.user, REQ_GOOD);
+    let task = tokio::spawn(async move { step(&state, part, (&owner, &origin), &wanted).await });
+    wait_entered(gate, 1).await?;
+    Ok(task)
+}
+
+
+/// Waits until every step-up permit is back; a slot is freed before its permit.
+async fn all_step_ups_ended(env: &Env) -> TestResult {
+    let pool = env.fx.state.step_up_pool.permits.clone();
+    drop(tokio::time::timeout(HANG_GUARD, pool.acquire_many_owned(POOL)).await??);
+    assert!(lock(&env.fx.state.step_up_slots).is_empty());
+    Ok(())
+}
+
+
+async fn held_step_ups_take_no_login_slot(part: Part) -> TestResult {
+    let env = env()?;
+    let (gate, _opener) = new_gate();
+    let mut tasks = Vec::new();
+    for index in 0..ACCOUNTS {
+        tasks.push(hold(&env, &gate, part, &account(&env, index)).await?);
+    }
+    let state = &env.fx.state;
+    assert_eq!(state.step_up_pool.permits.available_permits(), 0);
+    assert_eq!(state.zitadel_pool.permits.available_permits(), usize::from(MAX_ZITADEL_LOGINS));
+    assert!(lock(&state.zitadel_sources).is_empty());
+    assert!(admit_zitadel(state, "login", PEER, SOURCE).is_ok());
+    open_gate(&gate);
+    for task in tasks {
+        assert_ne!(tokio::time::timeout(HANG_GUARD, task).await??, Err(StepUpError::Busy));
+    }
+    all_step_ups_ended(&env).await
+}
+
+
+#[tokio::test]
+async fn held_begins_of_four_accounts_leave_every_login_slot_free() -> TestResult {
+    held_step_ups_take_no_login_slot(Part::Begin).await
+}
+
+
+#[tokio::test]
+async fn held_completes_of_four_accounts_leave_every_login_slot_free() -> TestResult {
+    held_step_ups_take_no_login_slot(Part::Complete).await
+}
+
+
+#[tokio::test]
+async fn a_full_login_pool_refuses_no_step_up() -> TestResult {
+    let env = env()?;
+    let state = &env.fx.state;
+    let _login = admit_zitadel(state, "login", PEER, SOURCE).map_err(|_| "the login was refused")?;
+    let rest = u32::try_from(state.zitadel_pool.permits.available_permits())?;
+    let _logins = state.zitadel_pool.permits.clone().try_acquire_many_owned(rest)?;
+    begin(&env, REQ_GOOD).await?;
+    complete(&env, REQ_GOOD, good_assertion()).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_fifth_account_is_busy_while_four_are_held_and_served_once_a_permit_is_free() -> TestResult {
+    let env = env()?;
+    let (gate, _opener) = new_gate();
+    let mut tasks = Vec::new();
+    for index in 0..ACCOUNTS {
+        tasks.push(hold(&env, &gate, Part::Begin, &account(&env, index)).await?);
+    }
+    let fifth = account(&env, ACCOUNTS);
+    let (open, _open_opener) = new_gate();
+    open_gate(&open);
+    let wanted = gated(&open, &fifth.user, REQ_SECOND);
+    for part in [Part::Begin, Part::Complete] {
+        assert_eq!(step(&env.fx.state, part, (&fifth, &env.origin), &wanted).await, Err(StepUpError::Busy));
+    }
+    assert_eq!(open.reads.load(Ordering::SeqCst), 0);
+    assert!(calls_of(&env.zit).is_empty());
+    assert_eq!(lock(&env.fx.state.step_up_slots).len(), ACCOUNTS);
+    open_gate(&gate);
+    all_step_ups_ended(&env).await?;
+    step(&env.fx.state, Part::Begin, (&fifth, &env.origin), &wanted).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_second_step_up_of_a_held_account_is_busy_from_any_address_with_no_read_and_no_call() -> TestResult {
+    for first in [Part::Begin, Part::Complete] {
+        let env = env()?;
+        let (gate, _opener) = new_gate();
+        let task = hold(&env, &gate, first, &env.caller).await?;
+        let wanted = gated(&gate, USER, REQ_SECOND);
+        for second in [Part::Begin, Part::Complete] {
+            for origin in [&env.origin, &from_other_address(&env)] {
+                let refused = tokio::time::timeout(HANG_GUARD, step(&env.fx.state, second, (&env.caller, origin), &wanted)).await?;
+                assert_eq!(refused, Err(StepUpError::Busy), "{first:?} then {second:?}");
+            }
+        }
+        assert_eq!(gate.reads.load(Ordering::SeqCst), 1);
+        assert!(calls_of(&env.zit).is_empty());
+        open_gate(&gate);
+        assert_ne!(tokio::time::timeout(HANG_GUARD, task).await??, Err(StepUpError::Busy));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn two_accounts_of_one_address_are_both_served() -> TestResult {
+    let env = env()?;
+    let (gate, _opener) = new_gate();
+    let first = hold(&env, &gate, Part::Begin, &account(&env, 0)).await?;
+    let second = hold(&env, &gate, Part::Begin, &account(&env, 1)).await?;
+    assert_eq!(gate.reads.load(Ordering::SeqCst), SERVED_ACCOUNTS);
+    open_gate(&gate);
+    for task in [first, second] {
+        assert_eq!(tokio::time::timeout(HANG_GUARD, task).await??, Ok(()));
+    }
+    Ok(())
+}
+
+
+async fn an_abandoned_step_up_keeps_its_slot(part: Part) -> TestResult {
+    let env = env()?;
+    let (gate, _opener) = new_gate();
+    let task = hold(&env, &gate, part, &env.caller).await?;
+    task.abort();
+    assert!(tokio::time::timeout(HANG_GUARD, task).await?.is_err_and(|error| error.is_cancelled()));
+    assert_eq!(env.fx.state.step_up_pool.permits.available_permits(), usize::from(MAX_STEP_UPS) - 1);
+    assert_eq!(begin(&env, REQ_SECOND).await.err(), Some(StepUpError::Busy));
+    open_gate(&gate);
+    all_step_ups_ended(&env).await?;
+    begin(&env, REQ_SECOND).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_abandoned_begin_keeps_its_slot_until_its_work_ends() -> TestResult {
+    an_abandoned_step_up_keeps_its_slot(Part::Begin).await
+}
+
+
+#[tokio::test]
+async fn an_abandoned_complete_keeps_its_slot_until_its_work_ends() -> TestResult {
+    an_abandoned_step_up_keeps_its_slot(Part::Complete).await
+}
+
+
+#[tokio::test]
+async fn a_refused_step_up_writes_one_step_up_record_and_nothing_about_logins() -> TestResult {
+    let env = env()?;
+    let _held = admit_step_up(&env.fx.state, USER).ok_or("the slot was taken")?;
+    assert_eq!(begin(&env, REQ_GOOD).await.err(), Some(StepUpError::Busy));
+    for _ in 0..SOURCE_MAX_FAILURES {
+        assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::Busy));
+    }
+    assert!(core_api::state::lock_auth(&env.fx.state).attempts.is_empty());
+    let lines = audit_lines(&env.fx)?;
+    assert_eq!(lines.len(), REFUSED_BEGINS + SOURCE_MAX_FAILURES);
+    assert!(lines.iter().all(|line| line.get("action") == Some(&json!("auth.step_up"))));
+    assert_eq!(reasons(&env)?, vec!["busy"; REFUSED_BEGINS + SOURCE_MAX_FAILURES]);
+    assert_eq!(env.fx.state.zitadel_refused.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_session_with_no_binding_is_unbound_not_busy_while_its_slot_is_held() -> TestResult {
+    let env = env()?;
+    let _held = admit_step_up(&env.fx.state, USER).ok_or("the slot was taken")?;
+    let unbound = StepUpCaller {
+        binding: None,
+        ..env.caller.clone()
+    };
+    for part in [Part::Begin, Part::Complete] {
+        assert_eq!(
+            step(&env.fx.state, part, (&unbound, &env.origin), &target(REQ_GOOD)).await,
+            Err(StepUpError::IdpUnbound),
+            "{part:?}"
+        );
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_slot_is_free_after_a_success_a_refusal_and_a_panic() -> TestResult {
+    let env = env()?;
+    let broken = StepUpTarget {
+        request_id: REQ_SECOND.to_owned(),
+        pending: Arc::new(|_tenant: &str, _request_id: &str| std::panic::resume_unwind(Box::new("the row read broke"))),
+    };
+    begin(&env, REQ_GOOD).await?;
+    all_step_ups_ended(&env).await?;
+    complete(&env, REQ_GOOD, good_assertion()).await?;
+    all_step_ups_ended(&env).await?;
+    assert_eq!(begin(&env, REQ_OTHER).await.err(), Some(StepUpError::NoPendingRequest));
+    all_step_ups_ended(&env).await?;
+    for part in [Part::Begin, Part::Complete] {
+        assert_eq!(
+            step(&env.fx.state, part, (&env.caller, &env.origin), &broken).await,
+            Err(StepUpError::Internal)
+        );
+        all_step_ups_ended(&env).await?;
+    }
+    begin(&env, REQ_GOOD).await?;
+    Ok(())
+}
+
+
+#[test]
+fn a_held_account_is_refused_before_the_pool_is_asked() -> TestResult {
+    let env = env()?;
+    let _slot = admit_step_up(&env.fx.state, USER).ok_or("the slot was taken")?;
+    let rest = u32::try_from(env.fx.state.step_up_pool.permits.available_permits())?;
+    let _permits = env.fx.state.step_up_pool.permits.clone().try_acquire_many_owned(rest)?;
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || Sink(writer.clone()))
+        .finish();
+    let asked = || String::from_utf8_lossy(&lock(&buffer)).contains(POOL_FULL_TEXT);
+    with_default(&tracing::Dispatch::new(subscriber), || {
+        assert!(admit_step_up(&env.fx.state, USER).is_none());
+        assert!(!asked());
+        assert!(admit_step_up(&env.fx.state, STRANGER).is_none());
+        assert!(asked());
+    });
     Ok(())
 }

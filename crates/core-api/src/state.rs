@@ -53,6 +53,14 @@ pub const MAX_CONCURRENT_HASHES: usize = 4;
 pub const MAX_ZITADEL_LOGINS: u16 = 4;
 
 
+/// Step-ups running at once, a pool of their own so they never take a login permit (FSU1).
+pub const MAX_STEP_UPS: u16 = 4;
+
+
+/// Step-ups one account may run at once, begin and complete together, whatever its sessions and addresses.
+pub const MAX_STEP_UPS_PER_ACCOUNT: usize = 1;
+
+
 /// Writes that may run past their client at once (the global pool of the detached writes of `guard`, T769).
 pub const MAX_DETACHED_WRITES: u16 = 64;
 
@@ -230,6 +238,8 @@ pub fn build_state(
         idp_flights: Mutex::new(BTreeMap::new()),
         idp_deferred: AtomicU64::new(0),
         step_up: Mutex::new(Default::default()),
+        step_up_slots: SenderSlots::default(),
+        step_up_pool: detached_pool(MAX_STEP_UPS),
     })
 }
 

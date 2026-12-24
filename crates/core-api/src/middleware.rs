@@ -7,9 +7,10 @@ use crate::model::{
 use crate::routes::{route_key, BODY_LIMIT_BYTES};
 use crate::server::admit_connection;
 use crate::state::{
-    lock_auth, refresh_accounts, session_revoked, MAX_DETACHED_PER_SOURCE, MAX_DETACHED_READS_PER_SOURCE, MAX_TRACE_DECODES_PER_SENDER,
+    lock_auth, refresh_accounts, session_revoked, MAX_DETACHED_PER_SOURCE, MAX_DETACHED_READS_PER_SOURCE, MAX_STEP_UPS_PER_ACCOUNT,
+    MAX_TRACE_DECODES_PER_SENDER,
 };
-use crate::types::{ConnectionTable, DetachedPermit, SenderPermit, SharedState};
+use crate::types::{ConnectionTable, DetachedPermit, SenderPermit, SenderSlots, SharedState};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::header::{
@@ -604,29 +605,38 @@ pub fn sender_media_ok(headers: &HeaderMap, media: &[u8]) -> bool {
 }
 
 
-/// Takes the sender's slot then a global permit of the decode pool, never queueing; `None` when either is full.
-pub fn admit_sender(app: &ApiState, name: &str) -> Option<SenderPermit> {
+/// Takes a slot of `name` in `table` (at most `cap`), then a permit of `pool`, never queueing; `None` when either is full.
+pub fn admit_keyed(table: &SenderSlots, pool: &DetachedPool, name: &str, cap: usize) -> Option<SenderPermit> {
     let taken = {
-        let mut table = app.sender_slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = table.get(name).copied().unwrap_or(0);
-        (held < MAX_TRACE_DECODES_PER_SENDER)
-            .then(|| table.insert(name.to_owned(), held + 1))
-            .is_some()
+        let mut slots = table.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = slots.get(name).copied().unwrap_or(0);
+        (held < cap).then(|| slots.insert(name.to_owned(), held + 1)).is_some()
     };
     taken
         .then(|| SenderSlot {
-            table: app.sender_slots.clone(),
+            table: table.clone(),
             name: name.to_owned(),
         })
         .and_then(|slot| {
-            app.sender_pool
-                .permits
+            pool.permits
                 .clone()
                 .try_acquire_owned()
-                .inspect_err(|error| tracing::debug!(%error, "decode pool full"))
+                .inspect_err(|error| tracing::debug!(%error, "keyed pool full"))
                 .ok()
                 .map(|permit| (slot, permit))
         })
+}
+
+
+/// Takes the sender's slot then a global permit of the decode pool, never queueing; `None` when either is full.
+pub fn admit_sender(app: &ApiState, name: &str) -> Option<SenderPermit> {
+    admit_keyed(&app.sender_slots, &app.sender_pool, name, MAX_TRACE_DECODES_PER_SENDER)
+}
+
+
+/// Takes the account's step-up slot, then a step-up permit, apart from the logins and never queueing; `None` when either is full.
+pub fn admit_step_up(app: &ApiState, user: &str) -> Option<SenderPermit> {
+    admit_keyed(&app.step_up_slots, &app.step_up_pool, user, MAX_STEP_UPS_PER_ACCOUNT)
 }
 
 

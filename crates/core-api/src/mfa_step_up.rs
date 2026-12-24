@@ -1,10 +1,10 @@
 //! MFA step-up evidence (AC2C): a fresh Zitadel passkey proof bound to one access request, held in memory. No route (AC2F mounts it).
 
+use crate::middleware::admit_step_up;
 use crate::model::{ApiState, OidcRuntime};
 use crate::oidc::count_callback_failure;
 use crate::state::{auth_context, auth_inputs};
 use crate::types::{PendingRequestFn, RequestKey, SharedState, StepUpKey};
-use crate::zitadel_flow::admit_zitadel;
 use crate::zitadel_login::{
     is_digits, parse_reply, require_success, send, verified_since, Call, Factor, SessionGuard, WebAuthnFactor, ZitadelError, ZitadelRuntime,
     ID_MAX_DIGITS, SESSION_READ_LIMITS,
@@ -139,7 +139,7 @@ pub struct StepUpCaller {
 }
 
 
-/// The HTTP request the step-up rides on: its id and source for the audit, its peer for the Zitadel admission.
+/// The HTTP request the step-up rides on: its id and source for the audit and the failure count, and its folded peer.
 #[derive(Debug, Clone)]
 pub struct StepUpOrigin {
     pub request_id: String,
@@ -643,7 +643,7 @@ pub async fn begin_step_up(
     parties: (&StepUpCaller, &StepUpOrigin),
     target: &StepUpTarget,
 ) -> Result<StepUpChallenge, StepUpError> {
-    let outcome = begun(app, parties, target).await;
+    let outcome = begun(app, parties.0, target).await;
     let written = audit_step_up(
         app,
         parties,
@@ -654,13 +654,9 @@ pub async fn begin_step_up(
 }
 
 
-pub async fn begun(
-    app: &SharedState,
-    (caller, origin): (&StepUpCaller, &StepUpOrigin),
-    target: &StepUpTarget,
-) -> Result<StepUpChallenge, StepUpError> {
+pub async fn begun(app: &SharedState, caller: &StepUpCaller, target: &StepUpTarget) -> Result<StepUpChallenge, StepUpError> {
     let prepared = prepare(app, caller, &target.request_id)?;
-    let admitted = admit_zitadel(app, &origin.request_id, origin.peer, &origin.source).map_err(|_| StepUpError::Busy)?;
+    let admitted = admit_step_up(app, &caller.user).ok_or(StepUpError::Busy)?;
     let (worker, owner, wanted) = (app.clone(), caller.clone(), target.clone());
     spawn_blocking(move || {
         let _held = admitted;
@@ -680,7 +676,7 @@ pub async fn complete_step_up(
     body: Vec<u8>,
 ) -> Result<StepUpProof, StepUpError> {
     let (caller, origin) = parties;
-    let outcome = completed(app, parties, target, body).await;
+    let outcome = completed(app, caller, target, body).await;
     let written = audit_step_up(
         app,
         parties,
@@ -703,14 +699,9 @@ pub async fn complete_step_up(
 }
 
 
-pub async fn completed(
-    app: &SharedState,
-    (caller, origin): (&StepUpCaller, &StepUpOrigin),
-    target: &StepUpTarget,
-    body: Vec<u8>,
-) -> Result<StepUpProof, StepUpError> {
+pub async fn completed(app: &SharedState, caller: &StepUpCaller, target: &StepUpTarget, body: Vec<u8>) -> Result<StepUpProof, StepUpError> {
     let prepared = prepare(app, caller, &target.request_id)?;
-    let admitted = admit_zitadel(app, &origin.request_id, origin.peer, &origin.source).map_err(|_| StepUpError::Busy)?;
+    let admitted = admit_step_up(app, &caller.user).ok_or(StepUpError::Busy)?;
     let (worker, owner, wanted) = (app.clone(), caller.clone(), target.clone());
     spawn_blocking(move || {
         let _held = admitted;
