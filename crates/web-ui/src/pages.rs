@@ -8,6 +8,7 @@ use crate::api::{
     NETWORK_MAX_DEVICES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY,
     STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
+use crate::error::ApiFailure;
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, DesktopFacts,
@@ -19,10 +20,11 @@ use crate::model::{
     SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, StatusIncidentView, TraceStepView, TrafficCell, TriageView,
     VulnAssetView, VulnCell, VulnListView, VulnView, WorkstationRow,
 };
+use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_VALUE_CHARS};
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
     posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, CLOSE_ACTION,
-    RESOLUTIONS, TRIAGE_STATUSES,
+    MISSING_TEXT, RESOLUTIONS, TRIAGE_STATUSES,
 };
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
@@ -278,6 +280,96 @@ pub fn passkey_login_page(language: Language, csrf: &str) -> Markup {
             script src="/passkey.js" {}
         },
     )
+}
+
+
+pub const STEP_UP_SCRIPT: &str = include_str!("../static/step-up.js");
+
+
+/// One hidden line per outcome the script may show: the element's suffix (a status, or `failed` for everything else) and its text.
+pub const STEP_UP_OUTCOMES: [(&str, &str); 5] = [
+    ("401", "step_up_signed_out"),
+    ("403", "step_up_refused"),
+    ("404", "step_up_gone"),
+    ("429", "step_up_throttled"),
+    ("failed", "step_up_failed"),
+];
+
+
+/// Names a caller may not give a hidden field: the three the page writes itself, and `submit`, which would hide the script's `form.submit()`.
+pub const STEP_UP_REFUSED_FIELDS: [&str; 4] = ["csrf", "request_id", "digest", "submit"];
+
+
+/// A value the operator reads exactly as the digest covers it: never empty, cut or marked.
+pub fn step_up_value_shown(language: Language, value: &str) -> bool {
+    !value.is_empty() && clip_identity(language, value, STEP_UP_VALUE_CHARS) == value
+}
+
+
+/// `/` then at least one of `[a-z0-9/._-]`, with neither `//` nor `..`.
+pub fn step_up_action_valid(action: &str) -> bool {
+    action.strip_prefix('/').is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"/._-".contains(&byte))
+    }) && !action.contains("//")
+        && !action.contains("..")
+}
+
+
+pub fn check_step_up(language: Language, summary: &StepUpSummary) -> Result<(), ApiFailure> {
+    if !valid_desktop_id(&summary.request_id) || !valid_id(&summary.digest) {
+        Err(ApiFailure::Malformed("step-up identity"))
+    } else if summary.rows.is_empty() || summary.rows.len() > STEP_UP_ROWS_MAX {
+        Err(ApiFailure::Malformed("step-up row count"))
+    } else if summary.rows.iter().any(|(key, _)| text(language, key) == MISSING_TEXT) {
+        Err(ApiFailure::Malformed("step-up label"))
+    } else if !summary.rows.iter().all(|(_, value)| step_up_value_shown(language, value)) {
+        Err(ApiFailure::Malformed("step-up value"))
+    } else if !step_up_action_valid(&summary.action) {
+        Err(ApiFailure::Malformed("step-up action"))
+    } else if summary.fields.iter().any(|(name, _)| STEP_UP_REFUSED_FIELDS.contains(name)) {
+        Err(ApiFailure::Malformed("step-up field"))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The facts, the passkey button, then the form the script submits once the API verified the passkey; an unreadable fact refuses the page.
+pub fn step_up_page(language: Language, csrf: &str, summary: &StepUpSummary) -> Result<Markup, ApiFailure> {
+    check_step_up(language, summary)?;
+    Ok(layout(
+        language,
+        "title_step_up",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_step_up")) }
+            div { (text(language, "step_up_intro")) }
+            table {
+                @for (key, value) in &summary.rows {
+                    tr { th { (text(language, key)) } td { (value) } }
+                }
+                tr { th { (text(language, "step_up_digest")) } td { (summary.digest) } }
+            }
+            button type="button" id="step-up-confirm" data-kind=(DEPLOYMENT_KIND) data-id=(summary.request_id) data-csrf=(csrf) {
+                (text(language, "step_up_confirm"))
+            }
+            @for (outcome, key) in &STEP_UP_OUTCOMES {
+                div class="notice" id=(format!("step-up-{outcome}")) data-outcome hidden { (text(language, key)) }
+            }
+            form method="post" action=(summary.action) id="step-up-form" hidden {
+                input type="hidden" name="csrf" value=(csrf);
+                input type="hidden" name="request_id" value=(summary.request_id);
+                input type="hidden" name="digest" value=(summary.digest);
+                @for (name, value) in &summary.fields {
+                    input type="hidden" name=(name) value=(value);
+                }
+            }
+            script src="/step-up.js" {}
+        },
+    ))
 }
 
 

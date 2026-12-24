@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 612;
+pub const TEXT_COUNT: usize = 621;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -21,6 +21,15 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("login_failed", "Sign-in failed. Check the credentials and the second factor."),
     ("login_passkey_submit", "Sign in with a passkey"),
     ("login_passkey_failed", "Passkey sign-in failed."),
+    ("title_step_up", "Confirm with your passkey"),
+    ("step_up_intro", "Read every line below. Your passkey confirms exactly this."),
+    ("step_up_digest", "Digest"),
+    ("step_up_confirm", "Confirm with your passkey"),
+    ("step_up_signed_out", "Your session has ended. Sign in again."),
+    ("step_up_refused", "The confirmation was refused."),
+    ("step_up_gone", "This request is no longer valid. Start again."),
+    ("step_up_throttled", "Too many attempts. Wait, then try again."),
+    ("step_up_failed", "The confirmation failed. Try again."),
     ("nav_logout", "Sign out"),
     ("nav_alerts", "Alerts"),
     ("nav_language_en", "English"),
@@ -679,6 +688,18 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("login_failed", "Connexion refusée. Vérifiez les identifiants et le second facteur."),
     ("login_passkey_submit", "Se connecter avec une clé d'accès"),
     ("login_passkey_failed", "Connexion par clé d'accès refusée."),
+    ("title_step_up", "Confirmer avec votre clé d'accès"),
+    (
+        "step_up_intro",
+        "Lisez chaque ligne ci-dessous. Votre clé d'accès confirme exactement ceci.",
+    ),
+    ("step_up_digest", "Empreinte"),
+    ("step_up_confirm", "Confirmer avec votre clé d'accès"),
+    ("step_up_signed_out", "Votre session est terminée. Reconnectez-vous."),
+    ("step_up_refused", "La confirmation a été refusée."),
+    ("step_up_gone", "Cette demande n'est plus valable. Recommencez."),
+    ("step_up_throttled", "Trop de tentatives. Attendez, puis réessayez."),
+    ("step_up_failed", "La confirmation a échoué. Réessayez."),
     ("nav_logout", "Se déconnecter"),
     ("nav_alerts", "Alertes"),
     ("nav_language_en", "English"),

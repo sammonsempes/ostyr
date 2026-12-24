@@ -140,9 +140,13 @@ pub fn challenge_id_shaped(text: &str) -> bool {
 
 /// The only shape of a start reply web-ui hands to the browser.
 pub fn start_reply_shaped(reply: &StartReplyView) -> bool {
-    let key = &reply.options.public_key;
-    challenge_id_shaped(&reply.challenge_id)
-        && base64url_shaped(&key.challenge, CHALLENGE_MIN_CHARS, CHALLENGE_MAX_CHARS)
+    challenge_id_shaped(&reply.challenge_id) && key_shaped(&reply.options.public_key)
+}
+
+
+/// The only request options web-ui hands to the browser, at sign-in and at a step-up.
+pub fn key_shaped(key: &KeyView) -> bool {
+    base64url_shaped(&key.challenge, CHALLENGE_MIN_CHARS, CHALLENGE_MAX_CHARS)
         && key.rp_id.len() <= MAX_RP_ID_BYTES
         && valid_rp_id(&key.rp_id)
         && key.timeout <= MAX_TIMEOUT_MILLIS
