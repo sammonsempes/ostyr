@@ -63,3 +63,28 @@ pub type Driven = std::pin::Pin<Box<dyn std::future::Future<Output = platform::t
 /// What the test route runs on the socket: production's `pump`, or one step of it.
 #[cfg(unix)]
 pub type Driver = fn(axum::extract::ws::WebSocket, platform::terminal_socket::PumpEnds) -> Driven;
+
+
+/// The register rows a recorder's store double answers with, and the closes it received.
+#[cfg(unix)]
+pub type RegisterSeen = std::sync::Arc<std::sync::Mutex<crate::terminal_record::Register>>;
+
+
+/// How a store double answers one try of a row close, by the number of the tries before it.
+#[cfg(unix)]
+pub type CloseAnswer = fn(usize) -> Result<Vec<remote_shell::types::Row>, remote_shell::error::StoreError>;
+
+
+/// The run of one recorder under test.
+#[cfg(unix)]
+pub type Recorded = tokio::task::JoinHandle<Result<remote_shell::bridge_model::BridgeOutcome, platform::terminal_record::RecordError>>;
+
+
+/// What makes the start of a bench's recording impossible.
+#[cfg(unix)]
+pub type Refuse = fn(&mut crate::terminal_record::Bench);
+
+
+/// Reads one duration of a policy.
+#[cfg(unix)]
+pub type PolicyField = fn(&remote_shell::policy::ShellPolicy) -> u64;

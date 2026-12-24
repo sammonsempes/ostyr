@@ -6,7 +6,7 @@ use crate::commands_site::{
 };
 use crate::fixture::{call, config_in, seed_accounts, APPROVER, PASSWORD};
 use crate::nats_stub::lock;
-use crate::types::{TestError, TestResult};
+use crate::types::{PolicyField, TestError, TestResult};
 use agent_command::model::Action;
 use axum::body::Body;
 use command_issue::error::{IssueError, KeyRefusal};
@@ -18,23 +18,28 @@ use core_api::routes::route_key;
 use core_api::state::lock_auth;
 use core_auth::model::Session;
 use core_auth::session::hash_token;
-use core_config::reload::{reload, ReloadOutcome};
+use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
 use platform::error::PlatformError;
 use platform::merge::{
     migration_plan, module_access, module_parts, start_only_keys, Runtimes, Selected, BASE_START_ONLY, SETTING_SHELL_AGENTS_FILE,
-    SETTING_SHELL_AGENT_CA_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_REVOCATION_FILE, SETTING_SHELL_SEED_FILE,
+    SETTING_SHELL_AGENT_CA_FILE, SETTING_SHELL_KEY_ID, SETTING_SHELL_POLICY_FILE, SETTING_SHELL_RECORDINGS_DIR, SETTING_SHELL_REVOCATION_FILE,
+    SETTING_SHELL_SEED_FILE,
 };
 use platform::model::Module;
 use platform::shell_open::{
-    failure_of, open_shell_open, shell_action_of, shell_issuer, shell_open_backend, shell_open_files_of, subject_of, ShellPath,
+    failure_of, fate_of, open_shell_open, shell_action_of, shell_issuer, shell_open_backend, shell_open_files_of, subject_of, ShellOpenFiles,
+    ShellPath,
 };
+use platform::terminal_bridge::{OrderFate, ROW_UNSETTLED};
 use remote_shell::error::IssueFailure;
+use remote_shell::policy::policy_of;
 use remote_shell::sign_model::{OrderRequest, Ordered};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -57,6 +62,12 @@ pub const FAR_FUTURE: u64 = 4_000_000_000;
 
 
 const NOW: u64 = 1_800_000_000;
+
+
+const DURATIONS: usize = 4;
+
+
+const OTHER_SECONDS: u64 = 77;
 
 
 pub const POOL: usize = 4;
@@ -105,7 +116,13 @@ fn keys_text() -> String {
 }
 
 
-/// The four shell settings and the files they name, written under `dir`.
+const PRIVATE_DIR: u32 = 0o700;
+
+
+const GROUP_WRITABLE: u32 = 0o770;
+
+
+/// The shell settings, the files they name and the recordings directory, written under `dir`.
 pub fn shell_lines(dir: &Path) -> Result<String, TestError> {
     fs::write(dir.join("routine-keys.yaml"), keys_text())?;
     private_text(&dir.join("shell.seed"), &format!("{}\n", seed_hex(SHELL_SEED_BYTE)))?;
@@ -117,14 +134,18 @@ pub fn shell_lines(dir: &Path) -> Result<String, TestError> {
     fs::write(dir.join("shell-policy.yaml"), "dual_approval_from: critical\n")?;
     fs::write(dir.join("shell-agent-ca.pem"), &crate::desktop_claim::authority()?.pem)?;
     fs::write(dir.join("shell-revoked.yaml"), "revoked_serials: []\n")?;
+    let recordings = dir.join("recordings");
+    fs::create_dir_all(&recordings)?;
+    fs::set_permissions(&recordings, fs::Permissions::from_mode(PRIVATE_DIR))?;
     Ok(format!(
         "  {SETTING_SHELL_SEED_FILE}: {}\n  {SETTING_SHELL_KEY_ID}: {SHELL_KEY_ID}\n  {SETTING_SHELL_AGENTS_FILE}: {}\n  {SETTING_SHELL_POLICY_FILE}: {}\n  \
-         {SETTING_SHELL_AGENT_CA_FILE}: {}\n  {SETTING_SHELL_REVOCATION_FILE}: {}\n",
+         {SETTING_SHELL_AGENT_CA_FILE}: {}\n  {SETTING_SHELL_REVOCATION_FILE}: {}\n  {SETTING_SHELL_RECORDINGS_DIR}: {}\n",
         dir.join("shell.seed").display(),
         dir.join("shell-agents.yaml").display(),
         dir.join("shell-policy.yaml").display(),
         dir.join("shell-agent-ca.pem").display(),
         dir.join("shell-revoked.yaml").display(),
+        recordings.display(),
     ))
 }
 
@@ -181,6 +202,83 @@ pub fn production_path_of(site: &Site) -> Result<Arc<ShellPath>, TestError> {
         engine: Arc::clone(&site.engine),
         permits: Arc::new(Semaphore::new(POOL)),
     }))
+}
+
+
+/// What `open_shell_open` says of a recordings directory.
+fn refusal_of_dir(site: &Site, recordings: &Path) -> Result<String, TestError> {
+    let settings = core_config::load::load_module(&site.module_file)?.settings;
+    let files = shell_open_files_of(&settings, &[Module::RemoteShell, Module::Commands])?.ok_or("no files")?;
+    let judged = ShellOpenFiles {
+        recordings: recordings.to_owned(),
+        ..files
+    };
+    match open_shell_open(&judged, &site.runtime, "acme", "platform", &site.listener) {
+        Ok(_runtime) => Ok("opened".to_owned()),
+        Err(error) => Ok(error.to_string()),
+    }
+}
+
+
+#[tokio::test]
+async fn a_symlinked_or_group_writable_dir_refuses_the_start() -> TestResult {
+    let site = shell_site().await?;
+    let good = site.dir.path().join("recordings");
+    assert_eq!(refusal_of_dir(&site, &good)?, "opened");
+    let link = site.dir.path().join("linked");
+    symlink(&good, &link)?;
+    let open_to_group = site.dir.path().join("group");
+    fs::create_dir(&open_to_group)?;
+    fs::set_permissions(&open_to_group, fs::Permissions::from_mode(GROUP_WRITABLE))?;
+    let absent = site.dir.path().join("absent");
+    for refused in [&link, &open_to_group, &absent, &site.module_file] {
+        let text = refusal_of_dir(&site, refused)?;
+        assert!(
+            text.starts_with(&format!("settings.{SETTING_SHELL_RECORDINGS_DIR}: recordings directory refused")),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+
+/// Each duration alone, changed in the file, is the one the next session gets: the engine opened by the start sees every field.
+#[tokio::test]
+async fn every_field_of_the_policy_reloads_live() -> TestResult {
+    let site = shell_site().await?;
+    let path = production_path_of(&site)?;
+    let file = site.dir.path().join("shell-policy.yaml");
+    let fields: [(&str, PolicyField); DURATIONS] = [
+        ("idle_timeout_seconds", |policy| policy.idle_timeout_seconds),
+        ("max_duration_seconds", |policy| policy.max_duration_seconds),
+        ("mfa_max_age_seconds", |policy| policy.mfa_max_age_seconds),
+        ("approval_max_age_seconds", |policy| policy.approval_max_age_seconds),
+    ];
+    let mut lines = String::new();
+    for (name, read) in fields {
+        lines.push_str(&format!("{name}: {OTHER_SECONDS}\n"));
+        fs::write(&file, &lines)?;
+        let outcome = reload(&path.runtime.policy);
+        assert!(matches!(outcome, ReloadOutcome::Applied { .. }), "{name}: {outcome:?}");
+        assert_eq!(read(policy_of(&current_config(&path.runtime.policy))), OTHER_SECONDS, "{name}");
+    }
+    fs::write(&file, format!("{lines}dual_approval_from: high\n"))?;
+    assert!(matches!(reload(&path.runtime.policy), ReloadOutcome::Applied { .. }));
+    assert!(matches!(reload(&path.runtime.policy), ReloadOutcome::Unchanged));
+    Ok(())
+}
+
+
+#[test]
+fn the_recordings_dir_is_required_and_start_only() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let lines = format!("{}{}", commands_lines(dir.path())?, shell_lines(dir.path())?);
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", SHELL_MODULES, &lines)?;
+    fs::set_permissions(dir.path().join("recordings"), fs::Permissions::from_mode(GROUP_WRITABLE))?;
+    refused_with(&run_to_end(&[&module_file])?, SETTING_SHELL_RECORDINGS_DIR)?;
+    assert_eq!(SETTING_SHELL_RECORDINGS_DIR, "remote_shell.recordings_dir");
+    assert!(BASE_START_ONLY.contains(&SETTING_SHELL_RECORDINGS_DIR));
+    Ok(())
 }
 
 
@@ -563,6 +661,7 @@ fn each_start_rule_names_its_cause() -> TestResult {
         SETTING_SHELL_POLICY_FILE,
         SETTING_SHELL_AGENT_CA_FILE,
         SETTING_SHELL_REVOCATION_FILE,
+        SETTING_SHELL_RECORDINGS_DIR,
     ] {
         assert_eq!(shell_open_files_of(&settings, &all), Err(PlatformError::MissingShellSetting(key)));
         assert!(PlatformError::MissingShellSetting(key).to_string().contains(key));
@@ -572,6 +671,7 @@ fn each_start_rule_names_its_cause() -> TestResult {
     assert_eq!(files.agents.to_string_lossy(), format!("/x/{SETTING_SHELL_AGENTS_FILE}"));
     assert_eq!(files.claims.agent_ca.to_string_lossy(), format!("/x/{SETTING_SHELL_AGENT_CA_FILE}"));
     assert_eq!(files.claims.revocations.to_string_lossy(), format!("/x/{SETTING_SHELL_REVOCATION_FILE}"));
+    assert_eq!(files.recordings.to_string_lossy(), format!("/x/{SETTING_SHELL_RECORDINGS_DIR}"));
     assert_eq!(SETTING_SHELL_SEED_FILE, command_issue::key::Role::Shell.to_string());
     assert_eq!(platform::commands::key_id_setting(command_issue::key::Role::Shell), SETTING_SHELL_KEY_ID);
     Ok(())
@@ -579,7 +679,7 @@ fn each_start_rule_names_its_cause() -> TestResult {
 
 
 #[test]
-fn the_six_keys_are_start_only_and_the_open_route_needs_its_migrations() -> TestResult {
+fn the_seven_keys_are_start_only_and_the_open_route_needs_its_migrations() -> TestResult {
     for key in [
         SETTING_SHELL_SEED_FILE,
         SETTING_SHELL_KEY_ID,
@@ -587,6 +687,7 @@ fn the_six_keys_are_start_only_and_the_open_route_needs_its_migrations() -> Test
         SETTING_SHELL_POLICY_FILE,
         SETTING_SHELL_AGENT_CA_FILE,
         SETTING_SHELL_REVOCATION_FILE,
+        SETTING_SHELL_RECORDINGS_DIR,
     ] {
         assert!(BASE_START_ONLY.contains(&key), "{key}");
         assert!(start_only_keys(Selected::default()).contains(&key));
@@ -630,6 +731,7 @@ fn every_start_refusal_names_its_cause() -> TestResult {
         SETTING_SHELL_POLICY_FILE,
         SETTING_SHELL_AGENT_CA_FILE,
         SETTING_SHELL_REVOCATION_FILE,
+        SETTING_SHELL_RECORDINGS_DIR,
     ] {
         let without: String = lines.lines().filter(|line| !line.contains(key)).map(|line| format!("{line}\n")).collect();
         refused_with(&run_to_end(&[&site(SHELL_MODULES, &without)?])?, key)?;
@@ -881,13 +983,32 @@ async fn aborted_at_once(site: &Site) -> TestResult {
 
 #[tokio::test]
 async fn an_unconfirmed_order_drops_its_bridge_at_once() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
     let site = shell_site().await?;
     lock(&site.nats.hub).publish_body = Some(json!("not an acknowledgement"));
     let issuer = shell_issuer(&path_of(&site, POOL)?);
     assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Unconfirmed));
     assert_eq!(published(&site).len(), 1);
     assert!(wire_subjects(&site).contains(&format!("shell.out.acme.agent1.{SESSION_ID}")));
-    aborted_at_once(&site).await
+    aborted_at_once(&site).await?;
+    assert_eq!(crate::commands_site::logged(&buffer).matches(ROW_UNSETTLED).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn only_an_unconfirmed_order_leaves_a_row_nobody_closes() -> TestResult {
+    let refused = |refusal: PublishRefusal| -> Result<Issued, IssueError> {
+        Err(IssueError::Publish {
+            issued: Box::new(issued()),
+            refusal,
+        })
+    };
+    assert_eq!(fate_of(&Ok(issued())), OrderFate::Published);
+    assert_eq!(fate_of(&refused(PublishRefusal::Unconfirmed)), OrderFate::Unconfirmed);
+    assert_eq!(fate_of(&refused(PublishRefusal::TimedOut)), OrderFate::Unconfirmed);
+    assert_eq!(fate_of(&Err(IssueError::NoKey)), OrderFate::Refused);
+    Ok(())
 }
 
 
@@ -908,12 +1029,13 @@ async fn the_production_open_publishes_no_order_while_the_probe_is_silent() -> T
 
 #[tokio::test]
 async fn a_refused_order_tears_its_bridge_down_and_frees_the_slot() -> TestResult {
-    crate::terminal_bridge::anchored();
+    let (_guard, buffer) = crate::commands_site::capture();
     let site = shell_site().await?;
     crate::nats_stub::lock(&site.nats.hub).fail_publish = true;
     let issuer = shell_issuer(&path_of(&site, POOL)?);
     assert_eq!((issuer.issue)(open_order(NOW)).await, Err(IssueFailure::Failed));
     until_bridges(&site, 0).await?;
+    assert!(!crate::commands_site::logged(&buffer).contains(ROW_UNSETTLED));
     crate::nats_stub::lock(&site.nats.hub).fail_publish = false;
     assert!((issuer.issue)(with_session(open_order(NOW), OTHER_SESSION)).await.is_ok());
     assert_eq!(live_bridges(&site).await?, 1);

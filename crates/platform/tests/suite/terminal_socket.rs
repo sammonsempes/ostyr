@@ -15,12 +15,13 @@ use platform::terminal_socket::{
     apply_event, pump, run_steps, start_state, terminal_channels, terminal_upgrade, PumpEnd, PumpEnds, PumpEvent, SessionSide,
 };
 use platform::terminal_wire::ClientItem;
-use remote_shell::session::CloseReason;
+use remote_shell::policy::{validate_policy, ShellPolicy, ValidatedPolicy};
+use remote_shell::session::{session_step, CloseReason, SessionEvent, SessionState};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -44,16 +45,16 @@ const MARKER: &str = "peer-bytes-marker";
 const TEXT: u8 = 1;
 
 
-const BINARY: u8 = 2;
+pub const BINARY: u8 = 2;
 
 
-const CONTINUATION: u8 = 0;
+pub const CONTINUATION: u8 = 0;
 
 
 const CLOSE: u8 = 8;
 
 
-const PING: u8 = 9;
+pub const PING: u8 = 9;
 
 
 const FINAL: u8 = 0x80;
@@ -137,10 +138,10 @@ struct Seat {
 }
 
 
-struct Rig {
-    link: DuplexStream,
-    side: SessionSide,
-    done: oneshot::Receiver<(PumpEnd, Instant)>,
+pub struct Rig {
+    pub link: DuplexStream,
+    pub side: SessionSide,
+    pub done: oneshot::Receiver<(PumpEnd, Instant)>,
     head: String,
     began: Instant,
 }
@@ -209,13 +210,13 @@ async fn rig_over(link_bytes: usize, driver: Driver, headers: &str, max_steps: O
 }
 
 
-async fn rig() -> Result<Rig, TestError> {
+pub async fn rig() -> Result<Rig, TestError> {
     rig_with(production, "", None).await
 }
 
 
 /// One client frame, masked with zeros, whose header declares `declared` bytes whatever the payload is.
-fn frame_declaring(first: u8, payload: &[u8], declared: usize) -> Result<Vec<u8>, TestError> {
+pub fn frame_declaring(first: u8, payload: &[u8], declared: usize) -> Result<Vec<u8>, TestError> {
     let mut bytes = vec![first, MASKED | LONG_LENGTH];
     bytes.extend_from_slice(&u64::try_from(declared)?.to_be_bytes());
     bytes.extend_from_slice(&[0, 0, 0, 0]);
@@ -224,12 +225,12 @@ fn frame_declaring(first: u8, payload: &[u8], declared: usize) -> Result<Vec<u8>
 }
 
 
-fn frame(opcode: u8, payload: &[u8]) -> Result<Vec<u8>, TestError> {
+pub fn frame(opcode: u8, payload: &[u8]) -> Result<Vec<u8>, TestError> {
     frame_declaring(FINAL | opcode, payload, payload.len())
 }
 
 
-fn typed(length: usize) -> Vec<u8> {
+pub fn typed(length: usize) -> Vec<u8> {
     let mut message = vec![b'x'; length + 1];
     if let Some(tag) = message.first_mut() {
         *tag = 0;
@@ -638,7 +639,7 @@ async fn a_full_input_queue_never_stops_the_output() -> TestResult {
     timeout(HANG_GUARD, rig.link.read_exact(&mut ping)).await??;
     assert_eq!(ping, PING_FRAME);
     assert_at(rig.began.elapsed(), PING_AT);
-    let SessionSide { input, output, end } = rig.side;
+    let SessionSide { input, output, end, .. } = rig.side;
     assert!(end.send(CloseReason::AgentExit).is_ok());
     drop(output);
     let mut last = [0; END_LENGTH];
@@ -654,7 +655,7 @@ async fn a_full_input_queue_never_stops_the_output() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn a_session_that_no_longer_listens_discards_the_input() -> TestResult {
     let mut rig = rig().await?;
-    let SessionSide { input, output, end } = rig.side;
+    let SessionSide { input, output, end, .. } = rig.side;
     drop(input);
     for _item in 0..=QUEUED_ITEMS {
         rig.link.write_all(&frame(BINARY, &typed(1))?).await?;
@@ -745,7 +746,9 @@ async fn every_kind_of_message_counts_its_bytes() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn the_end_frame_is_sent_before_the_close() -> TestResult {
     let mut rig = rig().await?;
-    let SessionSide { input: _input, output, end } = rig.side;
+    let SessionSide {
+        input: _input, output, end, ..
+    } = rig.side;
     output.send(Zeroizing::new(b"bye".to_vec())).await?;
     assert!(end.send(CloseReason::AgentExit).is_ok());
     drop(output);
@@ -767,7 +770,9 @@ async fn a_full_output_queue_never_loses_the_end() -> TestResult {
     for _frame in 0..=QUEUED_ITEMS {
         send_output(&rig.side, vec![b'o'; DATA_CAP]).await?;
     }
-    let SessionSide { input: _input, output, end } = rig.side;
+    let SessionSide {
+        input: _input, output, end, ..
+    } = rig.side;
     assert!(output.try_send(Zeroizing::new(Vec::new())).is_err());
     assert!(end.send(CloseReason::MaxDuration).is_ok());
     drop(output);
@@ -869,6 +874,81 @@ fn every_end_has_its_word() -> TestResult {
     ];
     for (end, word) in words {
         assert_eq!(end.to_string(), word);
+    }
+    Ok(())
+}
+
+
+const IDLE_LIMIT: u64 = 60;
+
+
+const LONGEST: u64 = 120;
+
+
+/// A stand-in for the recorder: every second and every item go through the real `session_step`, whose close it hands to the pump as the bridge must.
+async fn bridge_double(mut side: SessionSide, policy: ValidatedPolicy) -> Result<(), TestError> {
+    let began = Instant::now();
+    let mut ticker = interval(Duration::from_secs(1));
+    let mut state = SessionState::Open {
+        opened_at: 0,
+        last_activity: 0,
+    };
+    let mut steps = 0;
+    while matches!(state, SessionState::Open { .. }) && steps < PRODUCTION_STEPS {
+        let event = tokio::select! {
+            _tick = ticker.tick() => SessionEvent::Tick,
+            Some(_item) = side.input.recv() => SessionEvent::Input,
+        };
+        state = session_step(&policy, state, event, i64::try_from(began.elapsed().as_secs())?);
+        steps += 1;
+    }
+    let reason = match state {
+        SessionState::Closed(reason) => reason,
+        SessionState::Open { .. } => CloseReason::ChannelDead,
+    };
+    side.end.send(reason).map_err(|_unheard| "the pump is gone")?;
+    Ok(())
+}
+
+
+/// The pump has no duration of its own: what the client sends without typing never moves the idle end, and what it types never moves the longest one.
+#[tokio::test(start_paused = true)]
+async fn the_idle_and_the_maximum_duration_end_a_client_that_never_stops() -> TestResult {
+    const EMPTY_FRAMES: usize = 1_000;
+    let limits = ShellPolicy {
+        idle_timeout_seconds: IDLE_LIMIT,
+        max_duration_seconds: LONGEST,
+        ..ShellPolicy::default()
+    };
+    let unfinished = frame_declaring(BINARY, &[], 0)?;
+    let flood = [frame_declaring(CONTINUATION, &[], 0)?.repeat(EMPTY_FRAMES), frame(PING + 1, &[])?].concat();
+    for (first, every_second, seconds, last_words) in [
+        (unfinished, flood, IDLE_LIMIT, b"\x82\x02\x03\x01\x88\x00"),
+        (Vec::new(), frame(BINARY, &typed(1))?, LONGEST, b"\x82\x02\x03\x02\x88\x00"),
+    ] {
+        let Rig {
+            mut link,
+            side,
+            mut done,
+            began,
+            ..
+        } = rig().await?;
+        let double = bridge_double(side, validate_policy(&limits, "limits")?);
+        let client = async {
+            link.write_all(&first).await?;
+            let mut open = true;
+            for _second in 0..LONGEST + LONGEST {
+                open = open && link.write_all(&every_second).await.is_ok();
+                sleep(Duration::from_secs(u64::from(open))).await;
+            }
+            all_the_client_reads(&mut link).await
+        };
+        let (bridged, read, end) = tokio::join!(double, client, ended(&mut done, began));
+        bridged?;
+        let (last, at) = end?;
+        assert_eq!(last, PumpEnd::Ended);
+        assert_at(at, Duration::from_secs(seconds) + CLOSE_LIMIT);
+        assert!(read?.ends_with(last_words));
     }
     Ok(())
 }

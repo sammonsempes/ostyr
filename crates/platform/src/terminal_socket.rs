@@ -95,15 +95,17 @@ pub struct PumpEnds {
     pub input: Sender<ClientItem>,
     pub output: Receiver<Zeroizing<Vec<u8>>>,
     pub end: oneshot::Receiver<CloseReason>,
+    pub pump_end: oneshot::Sender<PumpEnd>,
     pub max_steps: u64,
 }
 
 
-/// The session's side: it sends the reason first, then drops `output`, which is what ends the pump.
+/// The session's side: it sends the reason first, then drops `output`, which is what ends the pump; `pump_end` holds the pump's own end before its halves are dropped.
 pub struct SessionSide {
     pub input: Receiver<ClientItem>,
     pub output: Sender<Zeroizing<Vec<u8>>>,
     pub end: oneshot::Sender<CloseReason>,
+    pub pump_end: oneshot::Receiver<PumpEnd>,
 }
 
 
@@ -145,13 +147,21 @@ pub fn terminal_channels() -> (PumpEnds, SessionSide) {
     let (input_sender, input) = channel(INPUT_ITEMS);
     let (output, output_receiver) = channel(OUTPUT_FRAMES);
     let (end, end_receiver) = oneshot::channel();
+    let (pump_end_sender, pump_end) = oneshot::channel();
     let ends = PumpEnds {
         input: input_sender,
         output: output_receiver,
         end: end_receiver,
+        pump_end: pump_end_sender,
         max_steps: MAX_SESSION_STEPS,
     };
-    (ends, SessionSide { input, output, end })
+    let side = SessionSide {
+        input,
+        output,
+        end,
+        pump_end,
+    };
+    (ends, side)
 }
 
 
@@ -315,15 +325,24 @@ pub async fn pump(socket: WebSocket, ends: PumpEnds) -> PumpEnd {
     let end = run_steps(&mut state).await;
     let PumpState {
         socket: closing,
-        ends: mut session,
+        ends: held,
         pending,
         ..
     } = state;
-    let reason = session.end.try_recv().unwrap_or(CloseReason::ChannelDead);
-    drop(session);
+    let PumpEnds {
+        input,
+        output,
+        end: mut told,
+        pump_end,
+        ..
+    } = held;
+    let reason = told.try_recv().unwrap_or(CloseReason::ChannelDead);
+    let session_heard = pump_end.send(end).is_ok();
+    drop(input);
+    drop(output);
     drop(pending);
     let last = finish(closing, end, reason).await;
     let word = last.to_string();
-    tracing::info!(terminal_socket_end = word);
+    tracing::info!(session_heard, terminal_socket_end = word);
     last
 }
