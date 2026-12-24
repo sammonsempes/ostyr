@@ -1,5 +1,5 @@
 use crate::support::captured_logs;
-use agent_linux::clamd::{ping, scan_stream, version, ClamdVersion, ScanVerdict};
+use agent_linux::clamd::{ping, scan_stream, scan_stream_noted, version, ClamdVersion, ScanVerdict};
 use agent_linux::error::ClamdError;
 use std::error::Error;
 use std::io::{empty, repeat, Cursor, ErrorKind, Read, Write};
@@ -221,6 +221,34 @@ fn a_clean_file_is_framed_in_big_endian_chunks_and_ended_by_a_zero_chunk() -> Re
     let outcome = scan_stream(peer(b"stream: OK\0".as_slice(), &mut sent), &mut content.as_slice(), content.len() as u64);
     assert_eq!(outcome, ScanVerdict::Clean);
     assert_eq!(sent, [COMMAND, &frame(first)?, &frame(second)?, &[0; FRAME_HEADER]].concat());
+    Ok(())
+}
+
+
+#[test]
+fn the_caller_is_told_every_piece_sent_and_none_that_failed() -> Result<(), Box<dyn Error>> {
+    let content: Vec<u8> = (0..=u8::MAX).cycle().take(CHUNK + TAIL).collect();
+    let mut sent = Vec::new();
+    let mut noted = Vec::new();
+    let whole = peer(b"stream: OK\0".as_slice(), &mut sent);
+    let outcome = scan_stream_noted(whole, &mut content.as_slice(), content.len() as u64, &mut |piece| {
+        noted.extend_from_slice(piece);
+    });
+    assert_eq!(outcome, ScanVerdict::Clean);
+    assert!(noted == content);
+    let mut refused = Vec::new();
+    let mut told = Vec::new();
+    let broken = Peer {
+        reply: empty(),
+        sent: &mut refused,
+        writes: 0,
+        failure: Some(ErrorKind::TimedOut),
+        read_failure: None,
+    };
+    scan_stream_noted(broken, &mut content.as_slice(), content.len() as u64, &mut |piece| {
+        told.extend_from_slice(piece);
+    });
+    assert!(told.is_empty());
     Ok(())
 }
 

@@ -2377,3 +2377,148 @@ async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles
     assert!(rows.iter().all(|row| row.contains("\"tenant\":\"t1\"")));
     Ok(())
 }
+
+
+const SCANNED_BYTES: &[u8] = b"scanned through the entry";
+
+
+const SCAN_DIRECTORY_MODE: u32 = 0o755;
+
+
+/// Hands one signed-looking scan of `path` to the executors, as the channel does.
+fn scan_answer(path: String) -> agent_linux::types::HealthHookFn {
+    Box::new(move |executors| {
+        let command = agent_command::model::Command {
+            key_id: "k".to_owned(),
+            key_class: agent_command::model::KeyClass::Sensitive,
+            agent_id: "a1".to_owned(),
+            tenant: "t1".to_owned(),
+            issued_at: DEPLOY_ISSUED_AT,
+            expires_at: DEPLOY_ISSUED_AT + 1,
+            sequence: 1,
+            nonce: [0; agent_command::model::NONCE_LENGTH],
+            action: agent_command::model::Action::AvScan { path: path.clone() },
+        };
+        let admitted = executors.av_scan.is_some_and(|execute| execute(command).is_ok());
+        tracing::info!(admitted, "scan order handed over");
+    })
+}
+
+
+/// The settings file, the socket directory and the injections of an agent whose clamd listens below `dir`; the listener comes last.
+fn scan_setup(
+    dir: &std::path::Path,
+    scanned: &std::path::Path,
+) -> Result<(PathBuf, Injected, std::os::unix::net::UnixListener), Box<dyn std::error::Error>> {
+    let config = write_files(dir)?;
+    let run = dir.join("clamav");
+    crate::av_scan::make_directory(&run, SCAN_DIRECTORY_MODE)?;
+    let text = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{text}clamav:\n  enabled: true\n  socket: {}/clamd.ctl\n", run.display()),
+    )?;
+    let sample = scanned.join("sample");
+    fs::write(&sample, SCANNED_BYTES)?;
+    let passwd = crate::av_scan::write_accounts(dir)?;
+    let files = crate::av_scan::files_env(dir.join("no-proc"), Vec::new());
+    let injected = Injected {
+        desktop_root: unused_root(),
+        probe: probe_until_stopped,
+        journal: canned_journal,
+        install_root: PathBuf::from(NO_INSTALL_ROOT),
+        update: UpdateInjection {
+            unit_run: unit_reads_inactive,
+            answer: scan_answer(sample.display().to_string()),
+            scan: Box::new(move |env| agent_linux::av_scan::AvScanEnv { passwd, files, ..env }),
+            ..agent_linux::app::production_update()
+        },
+        ..agent_linux::app::production_injected(unused_root())
+    };
+    Ok((config, injected, crate::av_scan::listen(&run.join("clamd.ctl"))?))
+}
+
+
+fn spool_lines_of(dir: &std::path::Path, marker: &str) -> Vec<String> {
+    ["spool", "spool.sending"]
+        .iter()
+        .filter_map(|name| fs::read_to_string(dir.join(name)).ok())
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|line| line.contains(marker))
+        .collect()
+}
+
+
+#[tokio::test]
+async fn a_scan_order_through_the_production_entry_spools_a_detection_that_names_the_host() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::Builder::new().prefix("scan-").tempdir()?;
+    let scanned = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let (config, injected, listener) = scan_setup(dir.path(), scanned.path())?;
+    let received = crate::av_scan::replying(listener, crate::av_scan::FOUND_REPLY);
+    run_linux_with(&config, TWO, &|_| Box::pin(async {}), no_systemctl, std::future::pending(), injected).await?;
+    assert_eq!(received.recv_timeout(crate::av_scan::HANG_GUARD)?, SCANNED_BYTES);
+    let written = (0..DEPLOY_LINE_POLLS).any(|_| {
+        let present = !spool_lines_of(dir.path(), "\"av_scan\"").is_empty();
+        if !present {
+            std::thread::sleep(DEPLOY_LINE_POLL);
+        }
+        present
+    });
+    assert!(written);
+    let outcome = spool_lines_of(dir.path(), "\"av_scan\"");
+    assert!(outcome.iter().all(|line| line.contains("\"reason\":\"threat_found\"")), "{outcome:?}");
+    let detection = spool_lines_of(dir.path(), "\"ostyr.clamav\"").pop().ok_or("no detection")?;
+    let event: serde_json::Value = serde_json::from_str(&detection)?;
+    let host = agent_linux::hostmetrics::read_identity(std::path::Path::new("/"), agent_linux::capabilities::read_bounded).name;
+    assert!(host.is_some());
+    assert_eq!(event.pointer("/host/name").and_then(serde_json::Value::as_str), host.as_deref());
+    siem_ingest::parse::check_message(detection.as_bytes(), LINE_LIMIT)?;
+    let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
+    let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"command.av_scan\"")).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows.iter().all(|row| row.contains("\"tenant\":\"t1\"") && row.contains("Lab.Test-1")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_terminated_agent_cuts_the_scan_in_flight_and_writes_its_outcome() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::Builder::new().prefix("scan-").tempdir()?;
+    let scanned = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let (config, injected, listener) = scan_setup(dir.path(), scanned.path())?;
+    let (entered, _release) = crate::av_scan::holding(listener);
+    let (terminate, terminated) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let held = entered.recv_timeout(crate::av_scan::HANG_GUARD).is_ok();
+        tracing::info!(held, "scan held by clamd");
+        terminate.send(()).inspect_err(|()| tracing::warn!("the agent is gone")).ok();
+    });
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &|_| Box::pin(tokio::time::sleep(DEPLOY_LINE_POLL)),
+        no_systemctl,
+        async move {
+            terminated.await.inspect_err(|error| tracing::warn!(%error, "no signal")).ok();
+        },
+        injected,
+    )
+    .await?;
+    let outcome = spool_lines_of(dir.path(), "\"av_scan\"");
+    assert_eq!(outcome.len(), 1);
+    assert!(outcome.iter().all(|line| line.contains("\"reason\":\"interrupted\"")), "{outcome:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_production_scan_keeps_the_accounts_and_the_protected_files_of_the_host() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let env = (agent_linux::app::production_update().scan)(crate::av_scan::production_env(dir.path())?);
+    assert_eq!(env.passwd, PathBuf::from("/etc/passwd"));
+    assert_eq!(env.files.pids, [std::process::id(), 1]);
+    assert_eq!(env.files.proc_root, PathBuf::from("/proc"));
+    Ok(())
+}

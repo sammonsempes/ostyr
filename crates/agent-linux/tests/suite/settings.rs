@@ -1,8 +1,10 @@
 use crate::support::{RELOADED_MILLIS, SENSOR_SETTING_COUNT, SETTING_COUNT};
 use crate::types::TestResult;
 use agent_channel::app::{reload_context, shared_log_audit};
+use agent_linux::clamd::CLAMD_MAX_SCAN_BYTES;
 use agent_linux::error::SourceError;
 use agent_linux::model::DEFAULT_METRICS_INTERVAL_SECONDS;
+use agent_linux::model::{ClamavSettings, MAX_CLAMAV_DEADLINE_SECONDS, MIN_CLAMAV_DEADLINE_SECONDS, MIN_CLAMAV_SCAN_BYTES};
 use agent_linux::model::{
     Manager, UpdateSettings, DEFAULT_UPDATE_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS,
 };
@@ -19,8 +21,8 @@ use agent_linux::model::{
     MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING,
 };
 use agent_linux::settings::{
-    invalid_osquery_settings, invalid_packages_settings, invalid_sensor_settings, invalid_settings, invalid_update_settings, open_settings_engine,
-    settings_loader, settings_state, validate_file, validate_settings,
+    add_clamav_subscriber, invalid_clamav_settings, invalid_osquery_settings, invalid_packages_settings, invalid_sensor_settings, invalid_settings,
+    invalid_update_settings, open_settings_engine, settings_loader, settings_state, validate_file, validate_settings,
 };
 use core_audit::log::open_file_log;
 use core_config::load::load_file;
@@ -481,5 +483,91 @@ fn the_decoy_count_is_a_state_entry_without_a_path_and_sixty_five_decoys_refuse_
     write_settings(&path, &settings_with(&over))?;
     let refused = validate_file(&settings_loader(path)()?).err().map(|error| error.to_string());
     assert!(refused.as_ref().is_some_and(|text| text.contains("exec_probe.decoys")), "{refused:?}");
+    Ok(())
+}
+
+
+const CLAMAV_DEADLINE: u64 = 10;
+
+
+#[test]
+fn the_antivirus_settings_default_to_off_and_each_bad_value_is_named() -> TestResult {
+    let default = ClamavSettings::default();
+    assert!(!default.enabled);
+    assert_eq!(default.socket, std::path::PathBuf::from("/run/clamav/clamd.ctl"));
+    assert!(invalid_clamav_settings(&default).is_empty());
+    let named = |change: fn(ClamavSettings) -> ClamavSettings| invalid_clamav_settings(&change(ClamavSettings::default()));
+    let low = named(|base| ClamavSettings {
+        max_scan_bytes: MIN_CLAMAV_SCAN_BYTES,
+        deadline_seconds: MIN_CLAMAV_DEADLINE_SECONDS,
+        ..base
+    });
+    let high = named(|base| ClamavSettings {
+        max_scan_bytes: CLAMD_MAX_SCAN_BYTES,
+        deadline_seconds: MAX_CLAMAV_DEADLINE_SECONDS,
+        ..base
+    });
+    assert!(low.is_empty() && high.is_empty());
+    let sizes: Vec<fn(ClamavSettings) -> ClamavSettings> = vec![
+        |base| ClamavSettings {
+            max_scan_bytes: MIN_CLAMAV_SCAN_BYTES - 1,
+            ..base
+        },
+        |base| ClamavSettings {
+            max_scan_bytes: CLAMD_MAX_SCAN_BYTES + 1,
+            ..base
+        },
+    ];
+    assert!(sizes.into_iter().all(|change| named(change) == ["clamav.max_scan_bytes"]));
+    let deadlines: Vec<fn(ClamavSettings) -> ClamavSettings> = vec![
+        |base| ClamavSettings {
+            deadline_seconds: MIN_CLAMAV_DEADLINE_SECONDS - 1,
+            ..base
+        },
+        |base| ClamavSettings {
+            deadline_seconds: MAX_CLAMAV_DEADLINE_SECONDS + 1,
+            ..base
+        },
+    ];
+    assert!(deadlines.into_iter().all(|change| named(change) == ["clamav.deadline_seconds"]));
+    let refused = ["run/clamd.ctl", "/run/../etc/s", "/run//s", "/run/s/", ""].iter().all(|path| {
+        let settings = ClamavSettings {
+            socket: std::path::PathBuf::from(path),
+            ..ClamavSettings::default()
+        };
+        invalid_clamav_settings(&settings) == ["clamav.socket"]
+    });
+    assert!(refused);
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_swaps_the_antivirus_settings_and_keeps_them_when_the_file_is_refused() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("agent-linux.yaml");
+    write_settings(&path, "")?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let context = reload_context(&path, "agent_linux", "tenant", "reload");
+    let (mut engine, _shared, _sensor, _updates, _osquery, _metrics, _exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let clamav = add_clamav_subscriber(&mut engine);
+    assert_eq!(*clamav.load_full(), ClamavSettings::default());
+    write_settings(
+        &path,
+        &format!("clamav:\n  enabled: true\n  socket: /run/x/s\n  deadline_seconds: {CLAMAV_DEADLINE}\n"),
+    )?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    let applied = clamav.load_full();
+    assert!(applied.enabled && applied.deadline_seconds == CLAMAV_DEADLINE);
+    let state = settings_state(&settings_loader(path.clone())()?);
+    let shown = ["enabled", "socket", "max_scan_bytes", "deadline_seconds"].map(|name| state.get(&format!("agent_linux.clamav_{name}")).cloned());
+    let wanted = ["true", "/run/x/s", "268435456", "10"].map(|text| Some(text.to_owned()));
+    assert_eq!(shown, wanted);
+    write_settings(&path, "clamav:\n  enabled: false\n  deadline_seconds: 0\n")?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { reason } if reason.contains("clamav.deadline_seconds")));
+    write_settings(&path, "clamav:\n  enabled: false\n  sockets: /run/y\n")?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(clamav.load_full(), applied);
     Ok(())
 }
