@@ -76,6 +76,9 @@ const GONE_POLL_MILLIS: u64 = 10;
 const LOOKS_AT_EXIT: u64 = 10;
 
 
+const LAST_PROGRAM_ENDED: &str = " (perl) Z ";
+
+
 const GROUP_WRITABLE: u32 = 0o775;
 
 
@@ -190,11 +193,19 @@ impl Drop for Reaper {
 }
 
 
+/// True once the child has become its last program and ended: during its `exec` the first thread is a zombie too, but the process has not ended.
+fn has_ended(pid_file: &Path) -> bool {
+    let pid = fs::read_to_string(pid_file).ok();
+    pid.and_then(|number| fs::read_to_string(format!("/proc/{number}/stat")).ok())
+        .is_some_and(|stat| stat.contains(LAST_PROGRAM_ENDED))
+}
+
+
 /// Zero until the direct child is a zombie, then 1 for `LOOKS_AT_EXIT` looks, then exactly the grace later.
 fn clock_after_exit(own_file: PathBuf) -> PolicyClockFn {
     let looks = AtomicU64::new(0);
     Box::new(move || {
-        let ended = state_letter(&own_file) == Some('Z');
+        let ended = has_ended(&own_file);
         let look = if ended { looks.fetch_add(1, Ordering::SeqCst) } else { 0 };
         match ended {
             false => 0,

@@ -169,6 +169,20 @@ pub enum DeployRunError {
 }
 
 
+/// Why the deploy state file is not read; never a byte of it.
+#[derive(Debug, Error)]
+pub enum DeployStateError {
+    #[error("the deploy state file cannot be opened: {0}")]
+    Open(#[from] OsqueryError),
+    #[error("the deploy state file cannot be read: {0}")]
+    Io(#[from] io::Error),
+    #[error("the deploy state file is not a private file of the agent, or has another name")]
+    Untrusted,
+    #[error("the deploy state file is too long")]
+    TooLarge,
+}
+
+
 /// Why a FIM plan was refused; a fixed reason, never the text of a file.
 #[derive(Debug, Error)]
 pub enum FimError {

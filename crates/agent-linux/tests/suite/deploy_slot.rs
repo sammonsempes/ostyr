@@ -4,15 +4,16 @@ use agent_channel::app::shared_log_audit;
 use agent_channel::blocking::spawn_named;
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::{kind_word, valid_reason};
-use agent_command::deploy::DEPLOY_FAILURE_WORDS;
+use agent_command::deploy::{DEPLOY_FAILURE_WORDS, DEPLOY_SUCCESS_WORDS};
 use agent_command::model::{KeyClass, PackageManager};
+use agent_linux::cursor::open_state_directory;
 use agent_linux::deploy_slot::{
-    claim_slot, production_deploy_env, run_deploy_order, settle_deploy, settled_entry, spool_outcome, unsupported_body, DeployEnv, DeployOrder,
+    claim_slot, production_deploy_env, run_deploy_order, settle_deploy, settled_entry, spool_outcome, DeployEnv, DeployOrder, DeployProgress,
     DeploySlot, DeployTarget,
 };
-use agent_linux::deploy_words::{DEPLOY_WORDS, WORD_APPLY_FAILED, WORD_BUSY, WORD_UNSUPPORTED};
+use agent_linux::deploy_words::{AUDIT_ONLY_WORDS, DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_BUSY, WORD_OK};
 use agent_linux::model::{OutcomeSink, OutcomeTicket, SourceSettings};
-use agent_linux::types::SpoolLock;
+use agent_linux::types::{DeployEnded, SpoolLock};
 use arc_swap::ArcSwap;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
@@ -73,14 +74,22 @@ fn sink(directory: &Path, max_spool_bytes: u64) -> OutcomeSink {
 }
 
 
+fn refusing_body(_env: &DeployEnv, _order: &DeployOrder, _progress: &DeployProgress) -> Option<DeployEnded> {
+    Some(Err("unsupported"))
+}
+
+
 fn env(directory: &Path) -> Result<DeployEnv, Box<dyn Error>> {
     let log = Arc::new(open_file_log(&directory.join("audit"))?);
-    Ok(production_deploy_env(
+    let base = production_deploy_env(
         "t1".to_owned(),
         Arc::from(shared_log_audit(&log)),
         Arc::new(sink(directory, SourceSettings::default().max_spool_bytes)),
         directory.to_path_buf(),
-    ))
+        open_state_directory(directory)?,
+        crate::deploy_machine::machine_run,
+    );
+    Ok(DeployEnv { body: refusing_body, ..base })
 }
 
 
@@ -96,7 +105,44 @@ fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
 
 #[test]
 fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
-    assert_eq!((WORD_UNSUPPORTED, WORD_BUSY, WORD_APPLY_FAILED), ("unsupported", "busy", "apply_failed"));
+    assert_eq!(
+        DEPLOY_WORDS,
+        [
+            "unsupported",
+            "busy",
+            "apply_failed",
+            "wrong_manager",
+            "protected_package",
+            "name_unverified",
+            "unknown_package",
+            "previous_unreadable",
+            "state_unwritable",
+            "state_pending",
+            "install_failed",
+            "install_unrecognised",
+            "install_deadline",
+            "install_killed",
+            "would_remove",
+            "would_downgrade",
+            "held_package",
+            "lock_busy",
+            "unknown_version",
+            "dpkg_interrupted",
+            "health_version",
+            "health_service",
+            "rolled_back",
+            "rollback_failed",
+            "rollback_unavailable",
+            "interrupted",
+        ]
+    );
+    assert!(valid_reason(WORD_OK) && DEPLOY_SUCCESS_WORDS.contains(&WORD_OK));
+    let audit_only = ["already_installed", "state_corrupt", "state_mismatch", "policy_unreadable", "unchanged"];
+    assert_eq!(AUDIT_ONLY_WORDS, audit_only);
+    for word in AUDIT_ONLY_WORDS {
+        assert!(valid_reason(word), "{word}");
+        assert!(!DEPLOY_SUCCESS_WORDS.contains(&word) && !DEPLOY_FAILURE_WORDS.contains(&word), "{word}");
+    }
     for word in DEPLOY_WORDS {
         assert!(valid_reason(word), "{word}");
         assert!(DEPLOY_FAILURE_WORDS.contains(&word), "{word}");
@@ -120,12 +166,10 @@ fn the_slot_has_one_holder_and_is_free_again_when_the_guard_drops() -> TestResul
 
 
 #[test]
-fn the_shipped_body_runs_nothing_and_the_order_ends_unsupported_in_one_record_and_one_line() -> TestResult {
+fn a_refused_order_ends_in_one_record_and_one_line() -> TestResult {
     let _logging = scoped_logging();
     let dir = tempdir()?;
     let env = env(dir.path())?;
-    assert_eq!(env.directory, dir.path());
-    assert_eq!(unsupported_body(&env, &order()), Err("unsupported"));
     run_deploy_order(&env, &order());
     let records = json_lines(&dir.path().join("audit"))?;
     assert_eq!(records.len(), 1);
@@ -154,11 +198,15 @@ fn the_shipped_body_runs_nothing_and_the_order_ends_unsupported_in_one_record_an
 fn the_settled_record_carries_the_sequence_and_the_word_only() -> TestResult {
     let dir = tempdir()?;
     let env = env(dir.path())?;
-    let done = settled_entry(&env, SEQUENCE, Ok(()));
+    let done = settled_entry(&env, SEQUENCE, Ok(WORD_OK));
     assert_eq!(done.outcome, Outcome::Success);
     assert_eq!(done.tenant, "t1");
     assert_eq!(done.request_id, "command-deploy_package-41");
     assert_eq!(done.parameters.into_iter().collect::<Vec<_>>(), [("result".to_owned(), "ok".to_owned())]);
+    let present = settled_entry(&env, SEQUENCE, Ok(WORD_ALREADY_INSTALLED));
+    assert_eq!(present.outcome, Outcome::Success);
+    assert!(present.parameters.contains_key("reason"));
+    assert_eq!(present.parameters.get("result").map(String::as_str), Some("ok"));
     let refused = settled_entry(&env, SEQUENCE, Err(WORD_BUSY));
     assert_eq!(refused.outcome, Outcome::Failure);
     assert_eq!(refused.justification, None);
@@ -170,8 +218,8 @@ fn the_settled_record_carries_the_sequence_and_the_word_only() -> TestResult {
 }
 
 
-fn finished_body(_env: &DeployEnv, _order: &DeployOrder) -> Result<(), &'static str> {
-    Ok(())
+fn finished_body(_env: &DeployEnv, _order: &DeployOrder, _progress: &DeployProgress) -> Option<DeployEnded> {
+    Some(Ok("ok"))
 }
 
 
@@ -203,11 +251,11 @@ fn a_finished_body_is_a_success_line_written_after_its_record() -> TestResult {
 }
 
 
-fn unwinding_first_body(_env: &DeployEnv, order: &DeployOrder) -> Result<(), &'static str> {
+fn unwinding_first_body(_env: &DeployEnv, order: &DeployOrder, _progress: &DeployProgress) -> Option<DeployEnded> {
     if order.sequence == SEQUENCE {
         std::panic::resume_unwind(Box::new("the deploy body unwinds"));
     }
-    Ok(())
+    Some(Ok("ok"))
 }
 
 
@@ -225,7 +273,7 @@ async fn hand_over(env: &Arc<DeployEnv>, sequence: u64) {
 
 
 #[tokio::test]
-async fn a_body_that_panics_frees_the_slot_and_the_next_order_runs() -> TestResult {
+async fn a_body_that_panics_is_settled_frees_the_slot_and_the_next_order_runs() -> TestResult {
     let _logging = scoped_logging();
     let dir = tempdir()?;
     let env = Arc::new(DeployEnv {
@@ -246,7 +294,7 @@ async fn a_body_that_panics_frees_the_slot_and_the_next_order_runs() -> TestResu
             )
         })
         .collect();
-    assert_eq!(settled, [(Some(NEXT_SEQUENCE), Some("ok"))]);
+    assert_eq!(settled, [(Some(SEQUENCE), Some("apply_failed")), (Some(NEXT_SEQUENCE), Some("ok"))]);
     Ok(())
 }
 

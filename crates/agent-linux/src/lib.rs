@@ -21,10 +21,20 @@ pub mod cursor;
 #[cfg(unix)]
 pub mod dedup;
 #[cfg(target_os = "linux")]
+pub mod deploy;
+#[cfg(target_os = "linux")]
+pub mod deploy_interrupted;
+#[cfg(target_os = "linux")]
+pub mod deploy_policy;
+#[cfg(target_os = "linux")]
+pub mod deploy_rollback;
+#[cfg(target_os = "linux")]
 pub mod deploy_run;
 #[cfg(target_os = "linux")]
 pub mod deploy_slot;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub mod deploy_state;
+#[cfg(target_os = "linux")]
 pub mod deploy_words;
 #[cfg(target_os = "linux")]
 pub mod desktop;

@@ -2,6 +2,8 @@ use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
+use crate::deploy::run_step;
+use crate::deploy_interrupted::settle_interrupted;
 use crate::deploy_slot::production_deploy_env;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
@@ -37,7 +39,7 @@ use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, store_cursor, SURICATA_CURSOR_SUFFIX};
-use crate::types::{HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
+use crate::types::{DeployRunFn, HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
 use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
@@ -169,6 +171,7 @@ pub struct UpdateInjection {
     pub answer: HealthHookFn,
     pub unit_run: UpdateRunFn,
     pub run: UpdateRunFn,
+    pub deploy_run: DeployRunFn,
 }
 
 
@@ -183,6 +186,7 @@ pub fn production_update() -> UpdateInjection {
         answer: Box::new(|_executors| ()),
         unit_run: run_update_command,
         run: run_update_command,
+        deploy_run: run_step,
     }
 }
 
@@ -377,6 +381,7 @@ pub async fn run_linux_with(
         answer,
         unit_run: _,
         run: update_run,
+        deploy_run,
     } = update;
     let healthy = Notify::new();
     let healthy_ref = &healthy;
@@ -461,6 +466,9 @@ pub async fn run_linux_with(
     let watch_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let deploy_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -485,7 +493,10 @@ pub async fn run_linux_with(
         Arc::from(shared_log_audit(&log)),
         Arc::new(outcome_sink(&paths, &shared)),
         update_state_path.clone(),
+        deploy_state,
+        deploy_run,
     ));
+    settle_interrupted(&deploy_env).await;
     let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)
