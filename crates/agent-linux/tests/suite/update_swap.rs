@@ -971,6 +971,23 @@ async fn a_leftover_file_or_fifo_of_either_copy_is_replaced_and_the_install_succ
 
 
 #[tokio::test]
+async fn a_cut_or_failed_backup_leaves_the_older_previous_executable_as_it_was() -> TestResult {
+    let _logging = scoped_logging();
+    let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
+    let cuts: &[fn(&mut InstallHooks)] = &[|hooks| hooks.chunk = fail_first_chunk, |hooks| hooks.rename = fail_previous_rename];
+    for &cut in cuts {
+        let rig = rig_with(good, hooks_with(cut))?;
+        let previous = previous_path(&rig).join(PREVIOUS_NAME);
+        fs::write(&previous, OTHER_BYTES)?;
+        assert_eq!(install_of(&rig, &order), Err("install_failed"));
+        assert_eq!(fs::read(&previous)?, OTHER_BYTES);
+        assert_untouched(&rig)?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_directory_at_either_temporary_name_refuses_the_install_and_names_the_step() -> TestResult {
     let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
     for index in 0..temporary_paths(&rig()?).len() {
