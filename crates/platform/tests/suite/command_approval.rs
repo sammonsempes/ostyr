@@ -137,6 +137,10 @@ const FAILING_EVIDENCE: &str = "remote_shell_approvals a";
 const FAILING_CONSUME: &str = "SET state = 'used'";
 
 
+/// The text of the refused maps, spelled so that no hexadecimal id, digest or timestamp can hold it.
+const WRITTEN_MARKERS: [&str; 2] = ["web-marker-", "lowish-"];
+
+
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -1008,6 +1012,11 @@ async fn an_order_already_past_its_snapshot_keeps_the_class_it_read() -> TestRes
 }
 
 
+fn holds_the_file(text: &str) -> bool {
+    WRITTEN_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+
 #[tokio::test]
 async fn a_refused_map_keeps_the_old_class_and_prints_nothing_of_the_file() -> TestResult {
     let site = site_of(FULL).await?;
@@ -1026,12 +1035,13 @@ async fn a_refused_map_keeps_the_old_class_and_prints_nothing_of_the_file() -> T
     ] {
         let outcome = mapped(&site, &text)?;
         assert!(matches!(outcome, ReloadOutcome::Refused { .. }), "{text}: {outcome:?}");
-        assert!(!format!("{outcome:?}").contains("7731"), "{outcome:?}");
+        assert!(!holds_the_file(&format!("{outcome:?}")), "{outcome:?}");
         confirmed(&site, &spec)?;
         assert_eq!(update_with(&site, Some(REQUEST_ID)).await?.0, STATUS_CREATED, "{text}");
         assert_eq!(class_in(&last_issue(&site)?.1), ("high", "map"));
     }
-    assert!(!audit_text(&site)?.contains("7731"));
+    let audit = audit_text(&site)?;
+    assert!(!holds_the_file(&audit), "{audit}");
     Ok(())
 }
 
@@ -1392,7 +1402,7 @@ fn totp_code(config: &ApiConfig) -> Result<String, TestError> {
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_served_binary_judges_an_order_by_the_class_edited_and_reloaded_on_sighup() -> TestResult {
+async fn the_served_binary_reloads_the_agent_map_and_the_approval_policy_on_sighup() -> TestResult {
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let dir = tempfile::tempdir()?;
     let roles = dir.path().join("roles.json");
@@ -1438,6 +1448,14 @@ async fn the_served_binary_judges_an_order_by_the_class_edited_and_reloaded_on_s
         order()?;
         let after = fs::read_to_string(&audit_log)?;
         assert!(after.contains(r#""criticality":"high""#), "{after}");
+        let lower = || -> TestResult {
+            fs::write(dir.path().join("approval-policy.yaml"), "dual_approval_from: high\n")?;
+            assert!(Command::new("kill").arg("-HUP").arg(&pid).status()?.success());
+            Ok(())
+        };
+        let applied = r#"-critical\n\\ No newline at end of file\n+high"#;
+        let lowered = audit_after(&audit_log, applied, HANG_GUARD, MAX_AUDIT_EVENTS, &lower)?;
+        assert!(!after.contains(applied) && lowered.contains(applied), "{lowered}");
         Ok(())
     })
 }
