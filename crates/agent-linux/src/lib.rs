@@ -27,6 +27,10 @@ pub mod deploy_interrupted;
 #[cfg(target_os = "linux")]
 pub mod deploy_policy;
 #[cfg(target_os = "linux")]
+pub mod deploy_records;
+#[cfg(target_os = "linux")]
+pub mod deploy_remove;
+#[cfg(target_os = "linux")]
 pub mod deploy_rollback;
 #[cfg(target_os = "linux")]
 pub mod deploy_run;

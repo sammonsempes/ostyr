@@ -21,6 +21,10 @@ mod deploy_machine;
 #[cfg(target_os = "linux")]
 mod deploy_policy;
 #[cfg(target_os = "linux")]
+mod deploy_records;
+#[cfg(target_os = "linux")]
+mod deploy_remove;
+#[cfg(target_os = "linux")]
 mod deploy_rollback;
 #[cfg(target_os = "linux")]
 mod deploy_run;

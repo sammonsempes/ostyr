@@ -1,4 +1,5 @@
 //! The apt executor of a verified `DeployPackage`: exact name, previous version, install, health check. `deploy_rollback` undoes a failed one.
+use crate::deploy_records::{half_installed_text, record_of};
 use crate::deploy_rollback::{after_failure, read_offered};
 use crate::deploy_run::{
     run_deploy_step, CaptureMode, DeploySpec, StepResult, APT_LOCK_TIMEOUT_SECONDS, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES,
@@ -70,10 +71,11 @@ pub const PROTECTED_PACKAGES: [&str; 10] = [
 const STATE_FORMAT: &str = "-f=${db:Status-Abbrev}|${Version}|${Architecture}\n";
 
 
-const FIELD_MARK: char = '|';
-
-
 const INSTALLED_MARK: &str = "ii ";
+
+
+/// Installed, with a removal asked for: what our own refused removal can leave.
+const DESELECTED_MARK: &str = "ri ";
 
 
 const REMOVED_MARK: &str = "rc ";
@@ -250,12 +252,12 @@ pub fn parse_package_state(exit: i32, text: &str, package: &str, native: &str) -
 
 fn recorded_state(line: &str, native: &str) -> PackageState {
     let fits = |architecture: &str| architecture == native || architecture == ANY_ARCHITECTURE;
-    let fields: Vec<&str> = line.split(FIELD_MARK).collect();
-    match fields.as_slice() {
-        [INSTALLED_MARK, version, architecture] if fits(architecture) && valid_apt_version(version) => PackageState::Installed((*version).to_owned()),
-        [REMOVED_MARK, _version, architecture] if fits(architecture) => PackageState::Absent,
+    let known = record_of(line).filter(|record| fits(&record.architecture));
+    known.map_or(PackageState::Unreadable, |record| match record.state.as_str() {
+        INSTALLED_MARK | DESELECTED_MARK if valid_apt_version(&record.value) => PackageState::Installed(record.value),
+        REMOVED_MARK => PackageState::Absent,
         _ => PackageState::Unreadable,
-    }
+    })
 }
 
 
@@ -292,7 +294,11 @@ fn install_announced(env: &DeployEnv, order: &DeployOrder, progress: &DeployProg
             .inspect_err(|error| tracing::error!(%error, "deploy intent not audited"))
             .ok()
             .map(|_record| {
-                install_and_check(env, &order.target, progress, state.previous).map_err(|cause| after_failure(env, order, offered.as_deref(), cause))
+                install_and_check(env, &order.target, progress, state.previous.clone()).map_err(|cause| {
+                    let word = after_failure(env, &state, offered.as_deref(), cause);
+                    progress.half_installed.get_or_init(|| half_installed_text(env, &state.package));
+                    word
+                })
             }),
     }
 }
@@ -339,8 +345,13 @@ pub fn run_installer(env: &DeployEnv, action: &str, options: &[&str], subject: &
         subject,
     ];
     let arguments: Vec<&str> = std::iter::once(action).chain(options.iter().copied()).chain(settings).collect();
-    let step = spec(env, APT_GET_PATH, &arguments, DEPLOY_INSTALL_SECONDS);
-    (env.run)(&step, CaptureMode::Mutating(MUTATING_CAP_BYTES))
+    run_changing(env, APT_GET_PATH, &arguments, DEPLOY_INSTALL_SECONDS)
+}
+
+
+/// One run that changes packages: the environment of every deploy child, its own deadline, never killed at the output cap.
+pub fn run_changing(env: &DeployEnv, program: &'static str, arguments: &[&str], seconds: u64) -> Result<StepResult, DeployRunError> {
+    (env.run)(&spec(env, program, arguments, seconds), CaptureMode::Mutating(MUTATING_CAP_BYTES))
 }
 
 

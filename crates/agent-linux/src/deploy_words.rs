@@ -117,13 +117,33 @@ pub const WORD_POLICY_UNREADABLE: &str = "policy_unreadable";
 pub const WORD_UNCHANGED: &str = "unchanged";
 
 
+/// In the audit record only: dpkg refused to remove a first install because another installed package needs it.
+pub const WORD_NEEDED_BY_ANOTHER: &str = "needed_by_another";
+
+
+/// In the audit record only: dpkg refused to remove a first install because the package says it is essential or protected.
+pub const WORD_ESSENTIAL_PACKAGE: &str = "essential_package";
+
+
+/// In the audit record only: another process held the lock of dpkg, which does not wait for it.
+pub const WORD_LOCKED: &str = "locked";
+
+
+/// In the audit record only: the package stayed, and a later run of apt may remove it with every package that needs it.
+pub const WORD_MARKED_FOR_REMOVAL: &str = "marked_for_removal";
+
+
 /// The words no outcome line carries.
-pub const AUDIT_ONLY_WORDS: [&str; 5] = [
+pub const AUDIT_ONLY_WORDS: [&str; 9] = [
     WORD_ALREADY_INSTALLED,
     WORD_STATE_CORRUPT,
     WORD_STATE_MISMATCH,
     WORD_POLICY_UNREADABLE,
     WORD_UNCHANGED,
+    WORD_NEEDED_BY_ANOTHER,
+    WORD_ESSENTIAL_PACKAGE,
+    WORD_LOCKED,
+    WORD_MARKED_FOR_REMOVAL,
 ];
 
 

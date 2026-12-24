@@ -10,6 +10,7 @@ use agent_linux::model::StateDir;
 use agent_linux::osquery::no_pause;
 use rustix::fs::renameat;
 use rustix::io::{fcntl_getfd, FdFlags};
+use rustix::process::geteuid;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -53,6 +54,11 @@ fn state() -> DeployState {
         version: "2.1.1-2".to_owned(),
         previous: Some("1.8.0-1".to_owned()),
     }
+}
+
+
+fn own_uid() -> u32 {
+    geteuid().as_raw()
 }
 
 
@@ -129,7 +135,7 @@ fn the_file_is_private_created_once_and_never_replaced() -> TestResult {
     assert_eq!(fs::read_to_string(&path)?, LINE);
     assert_eq!(fs::symlink_metadata(&path)?.permissions().mode() & MODE_BITS, PRIVATE_MODE);
     assert_eq!(fs::read_to_string(&victim)?, "kept");
-    assert_eq!(read_state_bytes(&directory, no_pause)?.as_deref(), Some(LINE.as_bytes()));
+    assert_eq!(read_state_bytes(&directory, own_uid(), no_pause)?.as_deref(), Some(LINE.as_bytes()));
     let later = DeployState {
         sequence: SEQUENCE + 1,
         ..state()
@@ -146,7 +152,7 @@ fn the_file_is_private_created_once_and_never_replaced() -> TestResult {
     forget_deploy_state(&directory);
     assert!(fs::symlink_metadata(&path).is_err());
     assert_eq!(fs::read_to_string(&victim)?, "kept");
-    assert_eq!(read_state_bytes(&directory, no_pause)?, None);
+    assert_eq!(read_state_bytes(&directory, own_uid(), no_pause)?, None);
     Ok(())
 }
 
@@ -213,8 +219,12 @@ fn a_file_the_agent_did_not_write_is_never_read_as_a_state() -> TestResult {
     let dir = tempdir()?;
     let directory = open_state_directory(dir.path())?;
     let path = dir.path().join(DEPLOY_STATE_FILE);
-    let read = || read_state_bytes(&directory, no_pause);
+    let read = || read_state_bytes(&directory, own_uid(), no_pause);
     write_private(&path, LINE)?;
+    assert!(matches!(
+        read_state_bytes(&directory, own_uid() + 1, no_pause),
+        Err(DeployStateError::Untrusted)
+    ));
     for mode in [GROUP_READABLE, OWNER_EXECUTABLE] {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         assert!(matches!(read(), Err(DeployStateError::Untrusted)));
@@ -253,7 +263,7 @@ fn a_file_swapped_in_during_the_open_is_refused() -> TestResult {
     write_private(&dir.path().join(DEPLOY_STATE_FILE), LINE)?;
     write_private(&dir.path().join("planted"), LINE)?;
     assert!(matches!(
-        read_state_bytes(&directory, swap_in),
+        read_state_bytes(&directory, own_uid(), swap_in),
         Err(DeployStateError::Open(OsqueryError::Untrusted(_)))
     ));
     assert!(!dir.path().join("planted").exists());
@@ -269,6 +279,6 @@ fn a_directory_that_cannot_be_searched_is_an_error_and_not_an_absent_file() -> T
     let directory = StateDir {
         handle: fs::File::open(&file)?,
     };
-    assert!(matches!(read_state_bytes(&directory, no_pause), Err(DeployStateError::Io(_))));
+    assert!(matches!(read_state_bytes(&directory, own_uid(), no_pause), Err(DeployStateError::Io(_))));
     Ok(())
 }

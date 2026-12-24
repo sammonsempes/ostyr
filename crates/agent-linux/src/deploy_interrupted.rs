@@ -8,6 +8,7 @@ use crate::osquery::no_pause;
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::kind_word;
 use agent_command::model::KeyClass;
+use rustix::process::geteuid;
 
 
 /// Run before any order is taken, and under the deploy slot, so that no deployment writes the file it reads.
@@ -24,7 +25,7 @@ pub async fn settle_interrupted(env: &DeployEnv) {
 
 /// The file is judged and read once; one the agent did not write is never read for a sequence.
 async fn report_state(env: &DeployEnv) {
-    match read_state_bytes(&env.state, no_pause) {
+    match read_state_bytes(&env.state, geteuid().as_raw(), no_pause) {
         Ok(None) => {}
         Ok(Some(bytes)) => report_text(env, &String::from_utf8_lossy(&bytes)).await,
         Err(error) => {

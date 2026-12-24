@@ -1,5 +1,6 @@
 //! A machine for the deploy tests: a runner that answers as apt and dpkg do (texts measured on Ubuntu 24.04) from files under the run's own directory.
 use agent_linux::deploy::{dpkg_architecture, APT_CACHE_PATH, APT_GET_PATH, DPKG_PATH, DPKG_QUERY_PATH};
+use agent_linux::deploy_remove::APT_MARK_PATH;
 use agent_linux::deploy_run::{CaptureMode, DeploySpec, StepResult};
 use agent_linux::error::DeployRunError;
 use agent_linux::model::SYSTEMCTL_PATH;
@@ -71,7 +72,37 @@ pub const RESTARTS: &str = "machine-restarts";
 pub const MEDDLE: &str = "machine-meddle";
 
 
-/// The name of the fault that breaks a rollback, and not the install before it.
+/// The records of the other packages of the machine: state, name and architecture.
+pub const OTHERS: &str = "machine-others";
+
+
+/// What dpkg prints when it refuses a removal in the run without effect; without the file it accepts.
+pub const REHEARSAL_REFUSED: &str = "machine-rehearsal-refused";
+
+
+/// What dpkg prints when it refuses the removal itself.
+pub const REMOVAL_REFUSED: &str = "machine-removal-refused";
+
+
+/// Present: `apt-mark` changes nothing.
+pub const MARK_STAYS: &str = "machine-mark-stays";
+
+
+pub const REHEARSAL_FAULT: &str = "machine-fault-rehearsal";
+
+
+pub const REMOVAL_FAULT: &str = "machine-fault-removal";
+
+
+/// Breaks the reading of the state letters of one package.
+pub const LETTERS_FAULT: &str = "machine-fault-letters";
+
+
+/// Breaks the reading of the records of the whole machine.
+pub const LIST_FAULT: &str = "machine-fault-list";
+
+
+/// The name of the fault that breaks the return to a version, and not the install before it.
 pub const RESTORE_FAULT: &str = "machine-fault-restore";
 
 
@@ -213,17 +244,86 @@ pub fn make_fifo(path: &Path) -> io::Result<()> {
 }
 
 
-/// The second `apt-get` of a run: back to a version, or away.
+/// The second `apt-get` of a run: back to a version.
 fn restore(root: &Path, wanted: &str) -> io::Result<StepResult> {
     let refused = text_of(root.join(RESTORE_REFUSED));
     let asked = wanted
         .split_once('=')
-        .map_or_else(|| "un ||\n".to_owned(), |(_name, version)| installed(version));
+        .map(|(_name, version)| installed(version))
+        .into_iter()
+        .collect::<String>();
     let after = text_of(root.join(RECORD_RESTORED)).or_else(|| refused.is_none().then_some(asked));
     if let Some(line) = after {
         fs::write(root.join(RECORD), line)?;
     }
     Ok(refused.map_or_else(|| step(0, ""), |text| step(APT_FAILURE, &text)))
+}
+
+
+/// A removal by dpkg. A refused one leaves the package and asks for its removal, except when the lock was held.
+fn remove(root: &Path) -> io::Result<StepResult> {
+    let refused = text_of(root.join(REMOVAL_REFUSED));
+    let left = match &refused {
+        None => "un ||\n".to_owned(),
+        Some(text) if text.contains("lock was locked") => text_or_empty(root.join(RECORD)),
+        Some(_) => reselect(root, 'r'),
+    };
+    fs::write(root.join(RECORD), text_of(root.join(RECORD_RESTORED)).unwrap_or(left))?;
+    Ok(refused.map_or_else(|| step(0, "Removing\n"), |text| step(1, &text)))
+}
+
+
+/// The record with another selection.
+fn reselect(root: &Path, letter: char) -> String {
+    let rest: String = text_or_empty(root.join(RECORD)).chars().skip(1).collect();
+    format!("{letter}{rest}")
+}
+
+
+fn apt_mark(root: &Path) -> io::Result<StepResult> {
+    if !root.join(MARK_STAYS).exists() {
+        fs::write(root.join(RECORD), reselect(root, 'i'))?;
+    }
+    Ok(step(0, "Selected\n"))
+}
+
+
+/// The record of the package with its name in the place of its version.
+fn named_record(root: &Path, package: &str) -> String {
+    text_or_empty(root.join(RECORD))
+        .lines()
+        .map(|line| match line.split('|').collect::<Vec<_>>().as_slice() {
+            [state, _version, architecture] => format!("{state}|{package}|{architecture}\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect()
+}
+
+
+fn dpkg_records(root: &Path, words: &[String], last: &str) -> StepResult {
+    if !words.iter().any(|word| word.contains("Package}")) {
+        record(root, last)
+    } else if words.iter().any(|word| word == "--") {
+        step(0, &named_record(root, last))
+    } else {
+        let others = text_or_empty(root.join(OTHERS));
+        step(
+            0,
+            &format!("ii |base-files|amd64\n{}{others}", named_record(root, crate::deploy::PACKAGE)),
+        )
+    }
+}
+
+
+fn dpkg(root: &Path, words: &[String]) -> io::Result<StepResult> {
+    let asked = |option: &str| words.iter().any(|word| word == option);
+    if asked("--no-act") {
+        Ok(text_of(root.join(REHEARSAL_REFUSED)).map_or_else(|| step(0, "Would remove or purge\n"), |text| step(1, &text)))
+    } else if asked("--remove") {
+        remove(root)
+    } else {
+        Ok(compare(words))
+    }
 }
 
 
@@ -284,17 +384,22 @@ fn words_of(spec: &DeploySpec) -> Vec<String> {
 
 
 fn is_restore(words: &[String]) -> bool {
-    words.iter().any(|word| word == "remove" || word == "--allow-downgrades")
+    words.iter().any(|word| word == "--allow-downgrades")
 }
 
 
 /// The fault file of a call: one program can fail for one of its actions only.
 fn fault_of(spec: &DeploySpec) -> String {
     let words = words_of(spec);
+    let asked = |part: &str| words.iter().any(|word| word.contains(part));
     match (spec.program, words.first().map(String::as_str)) {
         (APT_GET_PATH, _) if is_restore(&words) => RESTORE_FAULT.to_owned(),
         (APT_CACHE_PATH, Some("policy")) => fault_file("policy"),
         (SYSTEMCTL_PATH, Some("show")) => fault_file("show"),
+        (DPKG_PATH, _) if asked("--no-act") => REHEARSAL_FAULT.to_owned(),
+        (DPKG_PATH, _) if asked("--remove") => REMOVAL_FAULT.to_owned(),
+        (DPKG_QUERY_PATH, _) if asked("Package}") && words.iter().any(|word| word == "--") => LETTERS_FAULT.to_owned(),
+        (DPKG_QUERY_PATH, _) if asked("Package}") => LIST_FAULT.to_owned(),
         (program, _) => fault_file(program),
     }
 }
@@ -308,8 +413,9 @@ fn answer(spec: &DeploySpec) -> io::Result<StepResult> {
     match spec.program {
         APT_CACHE_PATH if action == "policy" => Ok(step(0, &text_of(root.join(POLICY)).unwrap_or_else(|| policy_text(&last, &[])))),
         APT_CACHE_PATH => Ok(listing(root, &last)),
-        DPKG_QUERY_PATH => Ok(record(root, &last)),
-        DPKG_PATH => Ok(compare(&words)),
+        DPKG_QUERY_PATH => Ok(dpkg_records(root, &words, &last)),
+        DPKG_PATH => dpkg(root, &words),
+        APT_MARK_PATH => apt_mark(root),
         SYSTEMCTL_PATH if action == "show" => restarts(root),
         SYSTEMCTL_PATH => Ok(service(root)),
         APT_GET_PATH if is_restore(&words) => restore(root, &last),
@@ -381,8 +487,31 @@ pub fn restore_call(wanted: &str) -> String {
 }
 
 
+pub fn rehearsal_call(package: &str) -> String {
+    format!(r#"/usr/bin/dpkg ["--no-force-depends", "--no-act", "--remove", "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 900s"#)
+}
+
+
 pub fn remove_call(package: &str) -> String {
-    format!(r#"/usr/bin/apt-get ["remove", "-y", {COMMON_OPTIONS}, "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 900s"#)
+    format!(r#"/usr/bin/dpkg ["--no-force-depends", "--remove", "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 900s"#)
+}
+
+
+pub fn mark_call(package: &str) -> String {
+    format!(r#"/usr/bin/apt-mark ["install", "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 30s"#)
+}
+
+
+const NAMED_FORMAT: &str = "-f=${db:Status-Abbrev}|${Package}|${Architecture}\\n";
+
+
+pub fn letters_call(package: &str) -> String {
+    format!(r#"/usr/bin/dpkg-query ["-W", "{NAMED_FORMAT}", "--", "{package}"] {ENVIRONMENT_TEXT} Probe(4113534) 30s"#)
+}
+
+
+pub fn list_call() -> String {
+    format!(r#"/usr/bin/dpkg-query ["-W", "{NAMED_FORMAT}"] {ENVIRONMENT_TEXT} Probe(4113534) 30s"#)
 }
 
 

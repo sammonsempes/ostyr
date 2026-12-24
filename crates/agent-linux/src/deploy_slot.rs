@@ -16,7 +16,7 @@ use core_config::types::SharedAuditFn;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 
 
@@ -96,6 +96,8 @@ pub struct DeployProgress {
     pub state_created: AtomicBool,
     /// The installer is about to be started or was started: the package state is no longer known.
     pub install_started: AtomicBool,
+    /// After a failure: the other packages of the machine that are half installed.
+    pub half_installed: OnceLock<String>,
 }
 
 
@@ -169,15 +171,16 @@ fn package_text(state: &DeployState) -> String {
 }
 
 
-/// The record of a rollback, or of the reason for none; the justification keeps the failure that led to it.
-pub fn rollback_entry(env: &DeployEnv, sequence: u64, note: &str, cause: &str) -> NewEntry {
+/// The record of a rollback, or of the reason for none; the justification keeps the failure that led to it, and the first install that stayed.
+pub fn rollback_entry(env: &DeployEnv, sequence: u64, note: &str, cause: &str, kept: Option<&str>) -> NewEntry {
+    let stayed = kept.map(|package| format!(" kept={package}")).into_iter().collect::<String>();
     let (outcome, verdict) = if [WORD_ROLLED_BACK, WORD_UNCHANGED].contains(&note) {
         (Outcome::Success, RESULT_OK)
     } else {
         (Outcome::Failure, RESULT_FAILED)
     };
     NewEntry {
-        justification: Some(format!("cause={cause}")),
+        justification: Some(format!("cause={cause}{stayed}")),
         ..entry(env, ROLLBACK_STEP, sequence, outcome, &[("result", verdict), ("reason", note)])
     }
 }
@@ -212,8 +215,8 @@ pub fn corrupt_entry(env: &DeployEnv, sequence: Option<u64>) -> NewEntry {
 }
 
 
-/// The settled record: the sequence and the fixed word, never a byte of a package manager's output.
-pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded) -> NewEntry {
+/// The settled record: the sequence, the fixed word and the checked names of half installed packages, never another byte of a package manager's output.
+pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded, half_installed: Option<String>) -> NewEntry {
     let (outcome, verdict, word) = match ended {
         Ok(note) => (Outcome::Success, RESULT_OK, Some(note).filter(|text| *text != WORD_OK)),
         Err(reason) => (Outcome::Failure, RESULT_FAILED, Some(reason)),
@@ -221,7 +224,10 @@ pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded) -> NewE
     let parameters: Vec<(&str, &str)> = std::iter::once(("result", verdict))
         .chain(word.map(|reason| ("reason", reason)))
         .collect();
-    entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
+    NewEntry {
+        justification: half_installed,
+        ..entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
+    }
 }
 
 
@@ -255,7 +261,7 @@ pub fn run_deploy_order(env: &DeployEnv, order: &DeployOrder) {
         let sequence = order.sequence;
         let word = ended.unwrap_or_else(|reason| reason);
         tracing::info!(sequence, word, "deploy_package settled");
-        audit_or_log(env, settled_entry(env, sequence, ended));
+        audit_or_log(env, settled_entry(env, sequence, ended, progress.half_installed.get().cloned()));
         spool_outcome(env, order, ended.map(|_note| ()));
     }
     if progress.state_created.load(Ordering::SeqCst) {
@@ -283,7 +289,7 @@ pub async fn settle_deploy(env: &Arc<DeployEnv>, order: DeployOrder, ticket: &Ou
     };
     if let Some(word) = refusal {
         tracing::warn!(sequence, word, "deploy_package refused");
-        audit_or_log(env, settled_entry(env, sequence, Err(word)));
+        audit_or_log(env, settled_entry(env, sequence, Err(word), None));
         publish_outcome(ticket, Err(word)).await;
     }
 }

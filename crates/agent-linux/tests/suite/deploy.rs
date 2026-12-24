@@ -1,6 +1,7 @@
 use crate::deploy_machine::{
-    calls, compare_call, fault_file, install_call, installed, machine_run, names_call, native, policy_call, policy_text, record_call, restarts_call,
-    service_call, AUDIT, CALLS, EVENTS, NAMES, POLICY, PRINTED, RECORD, RECORD_AFTER, REFUSED, RESTARTS, SEEN_AUDIT, SEEN_LINE, SEEN_STATE, SERVICE,
+    calls, compare_call, fault_file, install_call, installed, list_call, machine_run, names_call, native, policy_call, policy_text, record_call,
+    restarts_call, service_call, AUDIT, CALLS, EVENTS, NAMES, POLICY, PRINTED, RECORD, RECORD_AFTER, REFUSED, RESTARTS, SEEN_AUDIT, SEEN_LINE,
+    SEEN_STATE, SERVICE,
 };
 use crate::support::{append, captured_logs_at, epoch_now, scoped_logging, slot_freed, LEN_TWO};
 use crate::types::TestResult;
@@ -398,6 +399,7 @@ fn the_records_of_dpkg_are_read_for_this_architecture_only() -> TestResult {
     let version = |text: &str| PackageState::Installed(text.to_owned());
     assert_eq!(read(0, "ii |1:2.0-1|amd64\n"), version("1:2.0-1"));
     assert_eq!(read(0, "ii |1.0|all\n"), version("1.0"));
+    assert_eq!(read(0, "ri |1:2.0-1|amd64\n"), version("1:2.0-1"));
     for absent in ["rc |1.0|amd64\n", "rc |1.0|all\n", "un ||\n"] {
         assert_eq!(read(0, absent), PackageState::Absent, "{absent}");
     }
@@ -412,7 +414,12 @@ fn the_records_of_dpkg_are_read_for_this_architecture_only() -> TestResult {
         "ii |1.0\n",
         "ii |1.0|amd64|\n",
         "hi |1.0|amd64\n",
-        "ri |1.0|amd64\n",
+        "hi |1.0|all\n",
+        "ri |1.0|i386\n",
+        "ri |1.0+|amd64\n",
+        "rF |1.0|amd64\n",
+        "rU |1.0|amd64\n",
+        "rHR|1.0|amd64\n",
         "iU |1.0|amd64\n",
         "iF |1.0|amd64\n",
         "iHR|1.0|amd64\n",
@@ -523,7 +530,7 @@ fn a_refusal_of_apt_keeps_its_word_while_dpkg_still_records_the_previous_state()
             let wanted: Vec<_> = [names_call(PACKAGE), record_call(PACKAGE)]
                 .into_iter()
                 .chain(read_before)
-                .chain([install_call("tree=2.1.1-2"), record_call(PACKAGE)])
+                .chain([install_call("tree=2.1.1-2"), record_call(PACKAGE), list_call()])
                 .collect();
             assert_eq!(calls(machine.dir.path()), wanted, "{word}");
             let noted = records(&machine)?.contains(&"command.deploy.rollback ok unchanged".to_owned());
@@ -679,7 +686,8 @@ fn an_install_without_an_exit_code_has_its_own_word() -> TestResult {
         let machine = machine()?;
         plant(&machine, &fault_file(APT_GET_PATH), fault)?;
         ends_with(&machine, &order(), word)?;
-        assert_eq!(calls(machine.dir.path()).last(), Some(&install_call("tree=2.1.1-2")), "{fault}");
+        let made = calls(machine.dir.path());
+        assert!(made.ends_with(&[install_call("tree=2.1.1-2"), list_call()]), "{fault}");
     }
     for (error, word) in [
         (DeployRunError::Program(OsqueryError::Untrusted("why")), "apply_failed"),

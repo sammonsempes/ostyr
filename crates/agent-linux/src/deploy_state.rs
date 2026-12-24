@@ -10,7 +10,6 @@ use crate::update_swap::sync_directory;
 use agent_command::action::{valid_apt_package, valid_apt_version};
 use rustix::fs::{openat, renameat, renameat_with, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
-use rustix::process::geteuid;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -181,12 +180,12 @@ pub fn open_staged(directory: &StateDir) -> io::Result<File> {
 
 
 /// The one read of the file, none when it is absent: anchored without running any driver, reopened as the same file, judged on that handle, then read under the cap.
-pub fn read_state_bytes(directory: &StateDir, between: NameSwapFn) -> Result<Option<Vec<u8>>, DeployStateError> {
+pub fn read_state_bytes(directory: &StateDir, owner: u32, between: NameSwapFn) -> Result<Option<Vec<u8>>, DeployStateError> {
     let handle = OwnedFd::from(directory.handle.try_clone()?);
     match openat(&handle, DEPLOY_STATE_FILE, ANCHOR_FLAGS, Mode::empty()) {
         Ok(anchor) => {
             let file = reopen_regular(&handle, DEPLOY_STATE_FILE, &anchor, NOT_REGULAR, between)?;
-            read_judged(File::from(file)).map(Some)
+            read_judged(File::from(file), owner).map(Some)
         }
         Err(Errno::NOENT) => Ok(None),
         Err(errno) => Err(DeployStateError::Io(errno.into())),
@@ -194,9 +193,9 @@ pub fn read_state_bytes(directory: &StateDir, between: NameSwapFn) -> Result<Opt
 }
 
 
-/// Only a private file of the agent's own user, under one name.
-fn read_judged(file: File) -> Result<Vec<u8>, DeployStateError> {
-    marker_trusted(&file.metadata()?, geteuid().as_raw())
+/// Only a private file of the expected user, under one name.
+fn read_judged(file: File, owner: u32) -> Result<Vec<u8>, DeployStateError> {
+    marker_trusted(&file.metadata()?, owner)
         .then_some(())
         .ok_or(DeployStateError::Untrusted)?;
     let mut bytes = Vec::new();
