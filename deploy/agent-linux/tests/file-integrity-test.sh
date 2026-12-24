@@ -1,9 +1,12 @@
 #!/bin/bash -p
 # Usage: deploy/agent-linux/tests/file-integrity-test.sh [mutants | <check name>...]      (by hand, as root; it is not part of the gate)
-# R01FM2: checks of file-integrity-stage.sh and file-integrity.sh by behaviour in a scratch root (AGENT_INSTALL_ROOT) with a small tarball of the same layout as the
+# R01FM2, R01FM3: checks of file-integrity-stage.sh and file-integrity.sh by behaviour in a scratch root (AGENT_INSTALL_ROOT) with a small tarball of the same layout as the
 # release and stub tools that record every call and answer with the output captured on a real host (fixtures/file-integrity). The copy under test differs from the shipped
-# script in four lines: TEST_HOOK runs between the copy of the stage and its use, CHANGE_HOOK between the change of the files and the restart, LATE_HOOK after the
-# removals of --uninstall, and the read-back cap is 2 s for the daemons that never answer.
+# script by its hooks and its waits: TEST_HOOK runs between the copy of the stage and its use, EXCHANGE_HOOK between the two renames of the policy directory, CHANGE_HOOK
+# between the change of the files and the restart, SECTION_HOOK between the watched-path list and the fim section, LATE_HOOK after the removals of --uninstall; the
+# waits are 2 s for the daemons and the agents that never answer. The stub daemon loads what the policy directory holds when it starts, as the real one does;
+# a line `# stub <mode>` in a policy makes that load go wrong.
+# It runs in a lab VM only, never on a host that matters: one empty prefix in a mutant and the scripts act on the real root.
 # `mutants` runs each mutant against the one check meant to kill it. Both lists are shared out between SHARDS processes, each with its own scratch root.
 set -euo pipefail
 export LC_ALL=C
@@ -19,7 +22,8 @@ readonly PREFIX="tetragon-$VERSION-amd64"
 readonly OBJECTS=3
 readonly SHARDS="${SHARDS:-8}"
 readonly SHARD="${SHARD:-}"
-READY_CAP=60
+READY_CAP=180
+ANSWER_CAP=20
 MUTATION=""
 failures=0
 checks=0
@@ -35,18 +39,24 @@ cleanup() {
 }
 trap cleanup EXIT
 chmod 0755 "$HARNESS"
-readonly ROOT="$HARNESS/root" DIST="$HARNESS/dist" STAGE="$HARNESS/stage" OUT="$HARNESS/last.out"
+readonly ROOT="$HARNESS/root" REPO="$HARNESS/repo" STAGE="$HARNESS/stage" OUT="$HARNESS/last.out"
+readonly DIST="$REPO/deploy/agent-linux" ROLES="$REPO/crates/linux-fim/roles/linux.yaml"
 readonly STUB="$HARNESS/stub" CALLS="$HARNESS/stub/calls"
 readonly INSTALLED="$ROOT/usr/local/lib/ostyr/tetragon" UNIT="$ROOT/etc/systemd/system/tetragon.service"
 readonly STATE="$ROOT/var/lib/ostyr-agent"
 readonly MARKER="$STATE/file-integrity.applied" EXPORT="$STATE/tetragon-absent" POLICIES="$ROOT/etc/ostyr/tetragon-policies"
+readonly CONFIG="$ROOT/etc/ostyr"
+readonly TABLE="$CONFIG/fim-roles.yaml" PLANTED="$CONFIG/fim-planted.tsv" SETTINGS="$CONFIG/linux.yaml" AUDIT="$STATE/linux-audit.log"
+readonly SETTINGS_TEXT='export_path: /var/lib/ostyr-agent/tetragon-absent/tetragon.log'
+readonly SECTION=$'fim:\n  table: /etc/ostyr/fim-roles.yaml\n  role: homelab\n  planted: /etc/ostyr/fim-planted.tsv'
 
 expect() {
     local description="$1"
     shift
     checks=$((checks + 1))
     if [ -n "$SHARD" ] && [ "$((checks % SHARDS))" -ne "$SHARD" ]; then return 0; fi
-    READY_CAP=60
+    READY_CAP=180
+    ANSWER_CAP=20
     if "$@"; then
         printf 'ok   %s\n' "$description"
     else
@@ -79,13 +89,46 @@ sys.stdout.buffer.write(header + b"\0" * 1024)
 P
 }
 
+# The daemon as tetra shows it: the listing is the one captured on a real host, cut to the policies this daemon loaded.
+cat >"$HARNESS/tetra-stub" <<'S'
+echo "tetra $*" >>"$S/calls"
+if [ -e "$S/marker-probe" ] && [ -e "$M" ]; then echo "marker present at $3" >>"$S/calls"; fi
+mode="$(cat "$S/mode" 2>/dev/null)"
+if [ -e "$S/tetra-hangs" ]; then sleep 30; fi
+if [ "$3" = status ]; then
+    case "$mode" in broken | loops) exit 1 ;; esac
+    cat "$S/tetra-answer"
+elif [ "$3 $4" = "tracingpolicy list" ]; then
+    case "$mode" in list-hangs) sleep 30 ;; list-fails) exit 1 ;; silent) exit 0 ;; esac
+    if [ "$mode" = columns ]; then head -n 1 "$F/tetra-policies" | sed 's/STATE/WHERE/'; else head -n 1 "$F/tetra-policies"; fi
+    names="$(cat "$S/loaded")"
+    if [ "$mode" = empty ] || { [ "$mode" = loops ] && [ -e "$S/listed" ]; }; then names=""; fi
+    touch "$S/listed"
+    for name in $names; do
+        row="$(grep -F " $name " "$F/tetra-policies")"
+        case "$mode $name" in
+            "missing ostyr-fimx-homelab") ;;
+            "error ostyr-fimx-homelab" | "broken ostyr-fimx-homelab" | "loops ostyr-fimx-homelab") sed 's/ostyr-fimz/ostyr-fimx/' "$F/tetra-policy-error" ;;
+            "disabled ostyr-fimx-homelab") echo "${row/ enabled / disabled }" ;;
+            "other-role ostyr-fimx-homelab") echo "${row/homelab/server }" ;;
+            *) echo "$row" ;;
+        esac
+    done
+    if [ "$mode" = unknown ]; then grep -F " ostyr-fimx-homelab " "$F/tetra-policies" | sed 's/fimx/fimy/'; fi
+else
+    exit 2
+fi
+if [ -e "$S/pid-moves" ]; then echo "$RANDOM$RANDOM" >"$S/pid"; fi
+if [ "$3" = status ]; then exit "$(cat "$S/tetra-status")"; fi
+S
+
 make_tarball() {
     local tree="$HARNESS/tree" top
     rm -rf "$tree" "$HARNESS/plain.tar"
     top="$tree/$PREFIX/usr/local"
     mkdir -p "$top/bin" "$top/lib/tetragon/bpf" "$top/lib/tetragon/tetragon.conf.d"
     printf '#!/bin/bash\nexit 0\n# %s\n' "${2:-first}" >"$top/bin/tetragon"
-    printf '#!/bin/bash\necho "tetra $*" >>%q\nif [ -e %q ] && [ -e %q ]; then echo "marker present at status" >>%q; fi\nif [ -e %q ]; then sleep 30; fi\ncat %q\nif [ -e %q ]; then echo "$RANDOM$RANDOM" >%q; fi\nexit "$(cat %q)"\n' "$CALLS" "$STUB/marker-probe" "$MARKER" "$CALLS" "$STUB/tetra-hangs" "$STUB/tetra-answer" "$STUB/pid-moves" "$STUB/pid" "$STUB/tetra-status" >"$top/bin/tetra"
+    { printf '#!/bin/bash\nS=%q\nM=%q\nF=%q\n' "$STUB" "$MARKER" "$FIXTURES"; cat "$HARNESS/tetra-stub"; } >"$top/bin/tetra"
     printf 'x\n' >"$top/bin/bpftool"
     printf 'x\n' >"$tree/$PREFIX/install.sh"
     printf 'unix:///var/run/tetragon/tetragon.sock' >"$top/lib/tetragon/tetragon.conf.d/server-address"
@@ -131,15 +174,41 @@ use_tarball() {
     rm -rf "$STAGE"
     mkdir -m 0700 "$STAGE"
     cp "$HARNESS/tarball" "$STAGE/$TARBALL"
-    printf '%s  %s\n' "$(sha256sum <"$HARNESS/tarball" | cut -d ' ' -f 1)" "$TARBALL" >"$STAGE/SHA256SUMS"
+    cp "$ROLES" "$STAGE/fim-roles.yaml"
+    cp -r "$DIST/file-integrity/policies" "$STAGE/policies"
+    seal_stage
 }
 
+seal_stage() {
+    (cd "$STAGE" && sha256sum "$TARBALL" fim-roles.yaml policies/*.yaml >SHA256SUMS)
+}
+
+# change_policy <mode>: another version of one policy, which the stub daemon loads in that mode
+change_policy() {
+    printf '# stub %s\n' "$1" >>"$STAGE/policies/ostyr-fimx-homelab.yaml"
+    seal_stage
+}
+
+change_table() {
+    printf '# another version\n' >>"$STAGE/fim-roles.yaml"
+    seal_stage
+}
+
+# With READY_CAP=2 the clock of the waits is frozen: it moves by one after each look, so a slow machine sees the same two looks. ANSWER_CAP only guards against a hang.
 make_dist() {
-    rm -rf "$DIST"
-    mkdir "$DIST"
+    local -a waits=()
+    rm -rf "$REPO"
+    mkdir -p "$DIST/file-integrity" "$(dirname "$ROLES")"
+    cp "$REPO_DIR/crates/linux-fim/roles/linux.yaml" "$ROLES"
+    cp -r "$AGENT_DIR/file-integrity/policies" "$DIST/file-integrity/"
     cp "$AGENT_DIR/tetragon.service" "$DIST/"
-    sed -e "s/^readonly READY_SECONDS=60$/readonly READY_SECONDS=$READY_CAP/" -e 's|^    unpack$|    "${TEST_HOOK:-/bin/true}"; unpack|' \
-        -e 's|^    text="$(marker_text)"$|    "${CHANGE_HOOK:-/bin/true}"; &|' \
+    if [ "$READY_CAP" -ne 180 ]; then
+        waits=(-e "s/^readonly (READY|RELOAD)_SECONDS=.*/readonly \\1_SECONDS=$READY_CAP/" -e "s/^readonly ANSWER_SECONDS=.*/readonly ANSWER_SECONDS=$ANSWER_CAP/"
+            -e 's/\$\(\(SECONDS \+ /$((${CLOCK:=0} + /' -e 's/\[ "\$SECONDS" -lt /[ "${CLOCK:=0}" -lt /' -e 's/sleep ("\$POLL_SECONDS"|1)/CLOCK=$((CLOCK + 1))/')
+    fi
+    sed -E "${waits[@]}" -e 's|^    unpack$|    "${TEST_HOOK:-/bin/true}"; unpack|' \
+        -e 's|^    daemon="\$\(daemon_text\)"$|    "${CHANGE_HOOK:-/bin/true}"; &|' -e 's|^    unproven=1$|    "${EXCHANGE_HOOK:-/bin/true}"; &|' \
+        -e 's|^    turn_on_in_agent .*|    "${SECTION_HOOK:-/bin/true}"; &|' \
         -e 's|^    every_leftover -exec .*|&; "${LATE_HOOK:-/bin/true}"|' \
         "$AGENT_DIR/file-integrity.sh" >"$DIST/file-integrity.sh"
     cp "$AGENT_DIR/file-integrity-stage.sh" "$DIST/"
@@ -157,7 +226,7 @@ make_root() {
     mkdir -p "$STUB" "$ROOT"/{etc/systemd/system,etc/ostyr,usr/bin,usr/lib,usr/local/lib/ostyr,run/systemd,proc/1,proc/77,sys/kernel/btf,sys/kernel/security,var/lib}
     ln -s usr/lib "$ROOT/lib"
     mkdir -m 0700 "$STATE"
-    printf 'export_path: /var/lib/ostyr-agent/tetragon-absent/tetragon.log\n' >"$ROOT/etc/ostyr/linux.yaml"
+    printf '%s\n' "$SETTINGS_TEXT" >"$SETTINGS"
     : >"$ROOT/sys/kernel/btf/vmlinux"
     cp "$FIXTURES/lockdown" "$ROOT/sys/kernel/security/lockdown"
     : >"$CALLS"
@@ -168,6 +237,11 @@ make_root() {
     echo 0 >"$STUB/mounts"
     cp "$FIXTURES/ss" "$STUB/ss"
     stub systemctl <<'S'
+if [ "$*" = "show -P ActiveState ostyr-agent-linux.service" ]; then
+    if [ -e "$S/agent-applies" ] && ! grep -q '^fim:' "$R/etc/ostyr/linux.yaml"; then cat "$F/$(cat "$S/agent-applies")" >>"$R/var/lib/ostyr-agent/linux-audit.log"; fi
+    if [ -e "$S/agent-active" ]; then echo active; else echo inactive; fi
+    exit 0
+fi
 if [ "$1" = show ]; then
     active="$(cat "$S/active")"
     known=not-found; if [ -e "$R/etc/systemd/system/tetragon.service" ]; then known=loaded; fi
@@ -188,8 +262,13 @@ case "$1" in
     restart | start)
         if [ -e "$S/marker-probe" ] && [ -e "$R/var/lib/ostyr-agent/file-integrity.applied" ]; then echo "marker present at $1" >>"$S/calls"; fi
         if [ -e "$S/marker-directory" ]; then mkdir "$R/var/lib/ostyr-agent/file-integrity.applied"; fi
+        rm -f "$S/listed"
+        ls "$R/etc/ostyr/tetragon-policies" 2>/dev/null | sed 's/\.yaml$//' >"$S/loaded"
+        if [ -e "$S/back-fails" ] && [ -s "$S/mode" ]; then echo broken >"$S/mode"; else sed -n 's/^# stub //p' "$R"/etc/ostyr/tetragon-policies/*.yaml 2>/dev/null >"$S/mode"; fi
+        if [ -e "$S/section-probe" ]; then { grep -c '^fim:' "$R/etc/ostyr/linux.yaml"; ls "$R/etc/ostyr"; } >"$S/seen-at-restart"; fi
         if [ ! -e "$S/dies" ]; then echo active >"$S/active"; echo "$(($(cat "$S/pid") + 1))" >"$S/pid"; mkdir -p "$R/run/ostyr-tetragon"; fi ;;
     disable | stop)
+        if grep -q '^fim:' "$R/etc/ostyr/linux.yaml" 2>/dev/null; then echo "stopped with the section" >>"$S/calls"; fi
         if [ ! -e "$S/survives" ]; then echo inactive >"$S/active"; fi
         if [ -e "$S/other-starts" ]; then printf 77 >"$R/run/tetragon/tetragon.pid"; fi ;;
 esac
@@ -231,11 +310,11 @@ fresh() {
 }
 
 run_script() {
-    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
+    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" EXCHANGE_HOOK="${EXCHANGE:-/bin/true}" SECTION_HOOK="${BEFORE_SECTION:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
 }
 
 content() {
-    (cd "$1" && find . -path ./run/ostyr-file-integrity -prune -o -printf '%y %P %m %U:%G %l\n' | sort && find . -path ./run/ostyr-file-integrity -prune -o -type f -exec sha256sum {} + | sort -k 2)
+    (cd "$1" && find . \( -path ./run/ostyr-file-integrity -o -path ./run/ostyr-agent-install \) -prune -o -printf '%y %P %m %U:%G %l\n' | sort && find . \( -path ./run/ostyr-file-integrity -o -path ./run/ostyr-agent-install \) -prune -o -type f -exec sha256sum {} + | sort -k 2)
 }
 
 # Runs with the arguments after the message: it must fail with that message and leave every path as it was, no systemctl change included.
@@ -265,13 +344,15 @@ first_run_installs() {
     chgrp 1001 "$ROOT/etc/systemd/system"
     chmod 2755 "$ROOT/etc/systemd/system"
     run_script "$STAGE" || return 1
-    [ "$(stat -c %a "$ROOT/usr/local/lib/ostyr")" = 755 ] && ! grep -qE 'restarts|ignored' "$OUT" && grep -qx 'file-integrity: Tetragon v1.8.0 runs (pid 101), no listening socket, no policy loaded by this script' "$OUT" || return 1
+    [ "$(stat -c %a "$ROOT/usr/local/lib/ostyr")" = 755 ] && ! grep -qE 'restarts|ignored' "$OUT" && grep -qx 'file-integrity: Tetragon v1.8.0 runs (pid 101), no listening socket, 16 policies enabled' "$OUT" || return 1
     [ "$(cd "$INSTALLED" && find . -printf '%y %U:%G %m %P\n' | sort)" = "$(printf '%s\n' 'd 0:0 755 ' 'd 0:0 755 bpf' 'f 0:0 644 bpf/bpf_1.o' 'f 0:0 644 bpf/bpf_2.o' 'f 0:0 644 bpf/bpf_3.o' 'f 0:0 755 tetra' 'f 0:0 755 tetragon' | sort)" ] &&
         cmp -s "$UNIT" "$AGENT_DIR/tetragon.service" && [ "$(stat -c '%u:%g %a' "$UNIT")" = "0:0 644" ] &&
-        [ "$(stat -c '%u %a' "$EXPORT")" = "0 700" ] && [ "$(stat -c '%u %a' "$POLICIES")" = "0 755" ] && [ -z "$(ls -A "$POLICIES")" ] &&
+        [ "$(stat -c '%u %a' "$EXPORT")" = "0 700" ] && [ "$(cd "$POLICIES" && find . -printf '%y %U:%G %m %P\n' | sort)" = "$({ echo 'd 0:0 755 '; cd "$AGENT_DIR/file-integrity/policies" && find . -type f -printf 'f 0:0 644 %P\n'; } | sort)" ] &&
+        diff -r "$POLICIES" "$AGENT_DIR/file-integrity/policies" && cmp -s "$TABLE" "$REPO_DIR/crates/linux-fim/roles/linux.yaml" && [ "$(stat -c '%u:%g %a' "$TABLE")" = "0:0 644" ] &&
+        [ "$(stat -c '%u:%g %a %s' "$PLANTED")" = "0:0 600 0" ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT"$'\n'"$SECTION" ] && grep -q 'fim section added' "$OUT" &&
         [ "$(stat -c '%u %a' "$MARKER")" = "0 600" ] && [ "$(head -c 143 "$MARKER")" = "$(expected_marker | head -c 143)" ] && no_work_left &&
         [ "$(grep -v '^tetra' "$CALLS")" = $'systemctl daemon-reload\nsystemctl enable --quiet tetragon.service\nsystemctl restart tetragon.service' ] &&
-        grep -qx "tetra --server-address unix://$ROOT/run/ostyr-tetragon/tetragon.sock status" "$CALLS" && ! grep -q 'ostyr-agent-linux' "$CALLS"
+        [ "$(grep '^tetra' "$CALLS")" = "tetra --server-address unix://$ROOT/run/ostyr-tetragon/tetragon.sock tracingpolicy list"$'\n'"tetra --server-address unix://$ROOT/run/ostyr-tetragon/tetragon.sock status" ] && ! grep -q 'ostyr-agent-linux' "$CALLS"
 }
 
 setgid_library_gives_root_files() {
@@ -298,14 +379,262 @@ failed_write_is_said() {
     no_work_left && run_script "$STAGE" && [ -f "$MARKER" ]
 }
 
+installed_files() {
+    find "$INSTALLED" "$UNIT" "$MARKER" "$TABLE" "$PLANTED" "$SETTINGS" "$POLICIES" -printf '%p %i %T@\n' | sort
+}
+
 rerun_changes_nothing() {
     fresh
     run_script "$STAGE" || return 1
-    find "$INSTALLED" "$UNIT" "$MARKER" -exec touch -h -d '2020-01-02 03:04:05' {} +
+    find "$INSTALLED" "$UNIT" "$MARKER" "$CONFIG" -exec touch -h -d '2020-01-02 03:04:05' {} +
     local before
-    before="$(find "$INSTALLED" "$UNIT" "$MARKER" -printf '%p %i %T@\n' | sort)"
+    before="$(installed_files)"
     : >"$CALLS"
-    run_script "$STAGE" && [ "$(grep -v '^tetra' "$CALLS")" = $'systemctl daemon-reload\nsystemctl enable --quiet tetragon.service' ] && [ "$before" = "$(find "$INSTALLED" "$UNIT" "$MARKER" -printf '%p %i %T@\n' | sort)" ] && grep -q 'nothing changed (pid 101)' "$OUT" && no_work_left
+    run_script "$STAGE" && [ "$(grep -v '^tetra' "$CALLS")" = $'systemctl daemon-reload\nsystemctl enable --quiet tetragon.service' ] && [ "$before" = "$(installed_files)" ] &&
+        grep -q 'it was not restarted (pid 101), 16 policies enabled' "$OUT" && no_work_left
+}
+
+policy_changed_restarts_once() {
+    fresh
+    run_script "$STAGE" || return 1
+    change_policy fine
+    touch "$STUB/marker-probe"
+    run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && ! grep -q 'marker present' "$CALLS" && diff -r "$POLICIES" "$STAGE/policies" && grep -q '16 policies enabled' "$OUT" && no_work_left || return 1
+    rm "$STUB/marker-probe"
+    run_script "$STAGE" && [ "$(restarts)" -eq 2 ]
+}
+
+# The agent watches linux.yaml only: its date is what tells it that the list has changed.
+table_changed_touches_settings() {
+    fresh
+    run_script "$STAGE" || return 1
+    local before
+    before="$(sha256sum <"$SETTINGS")"
+    touch -d '2020-01-02 03:04:05' "$SETTINGS"
+    change_table
+    run_script "$STAGE" && [ "$(restarts)" -eq 1 ] && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ "$before" = "$(sha256sum <"$SETTINGS")" ] && [ "$(stat -c %Y "$SETTINGS")" -gt 1700000000 ] || return 1
+    touch -d '2020-01-02 03:04:05' "$SETTINGS"
+    run_script "$STAGE" && [ "$(stat -c %Y "$SETTINGS")" -lt 1700000000 ] && [ "$(restarts)" -eq 1 ]
+}
+
+config_state() {
+    find "$CONFIG" -mindepth 1 -printf '%P %y %m %U:%G %l\n' | sort
+    find "$CONFIG" -type f ! -path "$POLICIES/*" -printf '%P %i %T@\n' | sort
+    find "$CONFIG" -type f -exec sha256sum {} + | sort -k 2
+}
+
+# An update whose policies do not come up: policies, list and settings are the old ones, byte for byte, and the old policies run.
+update_goes_back() {
+    READY_CAP=2
+    if [ "$1" = list-hangs ]; then ANSWER_CAP=5; fi
+    fresh
+    run_script "$STAGE" || return 1
+    local before status=0
+    before="$(config_state)"
+    rm -rf "$HARNESS/good-stage"
+    cp -r "$STAGE" "$HARNESS/good-stage"
+    change_table
+    change_policy "$1"
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 1 ] && [ "$before" = "$(config_state)" ] && [ ! -e "$MARKER" ] && [ "$(restarts)" -eq 3 ] && [ "$(cat "$STUB/active")" = active ] && grep -q "the previous policies run again (pid 103)" "$OUT" && grep -qF -- "$2" "$OUT" &&
+        [ "$(grep -c '^line ' "$OUT")" -eq 20 ] && no_work_left && [ "$(grep -E '^journalctl|^systemctl restart' "$CALLS" | cut -d ' ' -f 1 | tail -n 2 | tr '\n' ' ')" = 'journalctl systemctl ' ] || return 1
+    run_script "$HARNESS/good-stage" && [ -e "$MARKER" ] && [ "$(restarts)" -eq 4 ]
+}
+
+frozen_waits() {
+    READY_CAP=2
+    make_dist
+    ! grep -nE '"\$SECONDS"|\(SECONDS|sleep' "$DIST/file-integrity.sh" >"$OUT" && [ "$(grep -c 'CLOCK:=0' "$DIST/file-integrity.sh")" -eq 4 ] && [ "$(grep -c 'CLOCK=\$((CLOCK + 1))' "$DIST/file-integrity.sh")" -eq 2 ]
+}
+
+first_install_goes_back() {
+    READY_CAP=2
+    fresh
+    change_policy "$1"
+    local status=0
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 1 ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && [ ! -e "$TABLE" ] && [ ! -e "$PLANTED" ] && [ -d "$POLICIES" ] && [ -z "$(ls -A "$POLICIES")" ] && [ ! -e "$MARKER" ] &&
+        grep -q 'Tetragon runs without any policy, file changes are not seen on this server' "$OUT" && [ "$(cat "$STUB/active")" = active ] && no_work_left
+}
+
+way_back_fails() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    local before status=0
+    before="$(config_state)"
+    change_table
+    change_policy missing
+    touch "$STUB/back-fails"
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 3 ] && [ "$before" = "$(config_state)" ] && [ ! -e "$MARKER" ] && [ "$(cat "$STUB/active")" = inactive ] && grep -q 'file monitoring is OFF on this host' "$OUT" &&
+        grep -q 'the previous policies do not come back either' "$OUT" && no_work_left
+}
+
+# The daemon is found listening after an update: it is stopped, and the files say what they said before.
+stopped_daemon_leaves_old_policies() {
+    fresh
+    run_script "$STAGE" || return 1
+    local before status=0
+    before="$(config_state)"
+    change_policy fine
+    cat "$FIXTURES/ss-tcp-listener" >>"$STUB/ss"
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 3 ] && [ "$before" = "$(config_state)" ] && [ "$(cat "$STUB/active")" = inactive ]
+}
+
+# The section and the list come after the read-back: a daemon that restarts has neither beside it yet.
+section_comes_last() {
+    fresh
+    touch "$STUB/section-probe"
+    run_script "$STAGE" && [ "$(head -n 1 "$STUB/seen-at-restart")" = 0 ] && ! grep -qx 'fim-roles.yaml' "$STUB/seen-at-restart" && grep -qx 'tetragon-policies' "$STUB/seen-at-restart"
+}
+
+hook() {
+    printf '#!/bin/bash\n%s\n' "$1" >"$HARNESS/hook"
+    chmod 0755 "$HARNESS/hook"
+}
+
+killed_run_loads_new_policies() {
+    fresh
+    run_script "$STAGE" || return 1
+    change_policy fine
+    change_table
+    hook 'kill -9 "$PPID"'
+    case "$1" in
+        exchanged) ! CHANGE="$HARNESS/hook" run_script "$STAGE" && diff -r "$POLICIES" "$STAGE/policies" && [ "$(restarts)" -eq 1 ] || return 1 ;;
+        between) ! EXCHANGE="$HARNESS/hook" run_script "$STAGE" && [ ! -e "$POLICIES" ] && [ "$(restarts)" -eq 1 ] || return 1 ;;
+        section) ! BEFORE_SECTION="$HARNESS/hook" run_script "$STAGE" && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ "$(restarts)" -eq 2 ] || return 1 ;;
+    esac
+    [ ! -e "$MARKER" ] || return 1
+    local before
+    before="$(restarts)"
+    touch -d '2020-01-02 03:04:05' "$SETTINGS"
+    run_script "$STAGE" && [ "$(restarts)" -eq "$((before + 1))" ] && diff -r "$POLICIES" "$STAGE/policies" && [ -e "$MARKER" ] && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ "$(stat -c %Y "$SETTINGS")" -gt 1700000000 ] && no_work_left
+}
+
+killed_table_change_has_no_marker() {
+    fresh
+    run_script "$STAGE" || return 1
+    change_table
+    hook 'kill -9 "$PPID"'
+    ! BEFORE_SECTION="$HARNESS/hook" run_script "$STAGE" && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ ! -e "$MARKER" ] && run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && [ -e "$MARKER" ]
+}
+
+# Nothing changed on disk, but the running daemon has lost a policy: it is restarted, and the run says that it went wrong.
+rerun_finds_a_lost_policy() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    echo missing >"$STUB/mode"
+    local status=0
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 1 ] && [ ! -e "$MARKER" ] && [ "$(restarts)" -eq 2 ] && grep -q 'ostyr-fimx-homelab enabled): the previous policies run again (pid 102)' "$OUT" && diff -r "$POLICIES" "$STAGE/policies"
+}
+
+killed_first_run_gets_its_section() {
+    fresh
+    hook 'kill -9 "$PPID"'
+    ! BEFORE_SECTION="$HARNESS/hook" run_script "$STAGE" && [ -e "$TABLE" ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && run_script "$STAGE" && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT"$'\n'"$SECTION" ]
+}
+
+# A run that ends before its policies are read back, for a signal or a failed command, puts the old ones back.
+ended_run_leaves_old_policies() {
+    fresh
+    run_script "$STAGE" || return 1
+    local before
+    before="$(config_state)"
+    change_policy fine
+    case "$1" in
+        signal) hook 'kill -TERM "$PPID"'; ! CHANGE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
+        command) touch "$STUB/daemon-reload-fails"; ! run_script "$STAGE" || return 1 ;;
+    esac
+    [ "$before" = "$(config_state)" ] && [ "$(restarts)" -eq 1 ] && [ ! -e "$MARKER" ] && no_work_left
+}
+
+policy_added_by_hand_named() {
+    fresh
+    run_script "$STAGE" || return 1
+    printf 'x\n' >"$POLICIES/mine \$(id).yaml"
+    ln -s /etc/passwd "$POLICIES/link"
+    run_script "$STAGE" && grep -qF 'tetragon-policies/mine\ \$\(id\).yaml is not in the stage: removed' "$OUT" && grep -qF 'tetragon-policies/link is not in the stage' "$OUT" && [ "$(grep -c 'is not in the stage' "$OUT")" -eq 2 ] &&
+        diff -r "$POLICIES" "$AGENT_DIR/file-integrity/policies" && [ "$(restarts)" -eq 2 ]
+}
+
+damaged_config_replaced() {
+    fresh
+    run_script "$STAGE" || return 1
+    rm -f "$HARNESS/real" "$HARNESS/second-name"
+    case "$1" in
+        table-link) mv "$TABLE" "$HARNESS/real"; ln -s "$HARNESS/real" "$TABLE" ;;
+        table-fifo) rm "$TABLE"; mkfifo "$TABLE" ;;
+        table-writable) chmod 0664 "$TABLE" ;;
+        table-owner) chown 1001 "$TABLE" ;;
+        table-linked) ln "$TABLE" "$HARNESS/second-name" ;;
+        planted-text) echo x >"$PLANTED" ;;
+        planted-open) chmod 0644 "$PLANTED" ;;
+        policy-mode) chmod 0666 "$POLICIES/ostyr-fim-homelab.yaml" ;;
+        policy-link) mv "$POLICIES/ostyr-fim-homelab.yaml" "$HARNESS/real"; ln -s "$HARNESS/real" "$POLICIES/ostyr-fim-homelab.yaml" ;;
+    esac
+    run_script "$STAGE" && [ "$(stat -c '%F %u:%g %a %h' "$TABLE")" = 'regular file 0:0 644 1' ] && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ "$(stat -c '%F %u:%g %a' "$PLANTED")" = 'regular empty file 0:0 600' ] &&
+        [ "$(find "$POLICIES" -type f -perm 644 | wc -l)" -eq 16 ] && [ "$(restarts)" -eq "$2" ]
+}
+
+settings_kept_around_the_section() {
+    fresh
+    local text="$SETTINGS_TEXT" extra=$'suricata:\n  enabled: true\ndocker_logs:\n  enabled: true'
+    case "$1" in
+        newline) printf '%s\n%s' "$text" "$extra" >"$SETTINGS" ;;
+        mode) printf '%s\n%s\n' "$text" "$extra" >"$SETTINGS"; chmod 0640 "$SETTINGS"; chgrp 1001 "$SETTINGS" ;;
+    esac
+    run_script "$STAGE" && [ "$(cat "$SETTINGS")" = "$text"$'\n'"$extra"$'\n'"$SECTION" ] && { [ "$1" != mode ] || [ "$(stat -c '%u:%g %a' "$SETTINGS")" = '0:1001 640' ]; }
+}
+
+existing_section_kept() {
+    fresh
+    printf '%s\n' "$1" >>"$SETTINGS"
+    local before
+    before="$(sha256sum <"$SETTINGS")"
+    run_script "$STAGE" && [ "$before" = "$(sha256sum <"$SETTINGS")" ] && grep -q 'the existing fim section .* kept as it is' "$OUT"
+}
+
+settings_refused() {
+    fresh
+    case "$1" in linked) ln "$SETTINGS" "$CONFIG/second" ;; open) chmod 0664 "$SETTINGS" ;; owner) chown 1001 "$SETTINGS" ;; big) head -c 1048577 /dev/zero | tr '\0' '#' >"$SETTINGS" ;; esac
+    refused 'linux.yaml is not a regular root-owned file' "$STAGE"
+}
+
+table_directory_refused() {
+    fresh
+    mkdir "$CONFIG/$1"
+    refused 'is a directory' "$STAGE"
+}
+
+stage_policies_refused() {
+    fresh
+    local policy="$STAGE/policies/ostyr-fimx-homelab.yaml" i
+    rm -rf "$HARNESS/real" "$HARNESS/real-policies"
+    case "$1" in
+        link) mv "$policy" "$HARNESS/real"; ln -s "$HARNESS/real" "$policy" ;;
+        fifo) rm "$policy"; mkfifo "$policy" ;;
+        owner) chown 1001 "$policy" ;;
+        writable) chmod 0664 "$policy" ;;
+        big) head -c 65537 /dev/zero | tr '\0' '#' >"$policy"; seal_stage ;;
+        directory-link) mv "$STAGE/policies" "$HARNESS/real-policies"; ln -s "$HARNESS/real-policies" "$STAGE/policies" ;;
+        directory-writable) chmod 0775 "$STAGE/policies" ;;
+        absent) rm -r "$STAGE/policies" ;;
+        none) rm "$STAGE/policies"/* ;;
+        many) for i in {a..i}; do cp "$policy" "$STAGE/policies/ostyr-fimz$i-homelab.yaml"; done; rm "$policy"; cp "$STAGE/policies/ostyr-fimza-homelab.yaml" "$STAGE/policies/ostyr-fimy-homelab.yaml"; seal_stage ;;
+        name) cp "$policy" "$STAGE/policies/ostyr-fimx-server.yaml"; seal_stage ;;
+        newline) cp "$policy" "$STAGE/policies/"$'ostyr-fimz-homelab.yaml\nx' ;;
+        byte) echo '# x' >>"$policy" ;;
+        table-byte) echo '# x' >>"$STAGE/fim-roles.yaml" ;;
+        table-link) mv "$STAGE/fim-roles.yaml" "$HARNESS/real"; ln -s "$HARNESS/real" "$STAGE/fim-roles.yaml" ;;
+        table-big) head -c 65537 /dev/zero | tr '\0' '#' >"$STAGE/fim-roles.yaml"; seal_stage ;;
+        unnamed) sed -i '/fimx/d' "$STAGE/SHA256SUMS" ;;
+        missing) rm "$policy" ;;
+    esac
+    refused "$2" "$STAGE" && no_work_left
 }
 
 rerun_starts_stopped() {
@@ -383,18 +712,28 @@ failed_read_back_leaves_no_marker() {
     fresh
     touch "$STUB/dies" "$STUB/marker-probe"
     ! run_script "$STAGE" && [ ! -e "$MARKER" ] || return 1
-    READY_CAP=60
+    READY_CAP=180
     make_dist
     write_pin
     rm "$STUB/dies"
-    run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && [ -e "$MARKER" ] && ! grep -q 'marker present' "$CALLS"
+    run_script "$STAGE" && [ "$(restarts)" -eq 3 ] && [ -e "$MARKER" ] && ! grep -q 'marker present' "$CALLS"
 }
 
 marker_differs_restarts() {
     fresh
     run_script "$STAGE" || return 1
-    case "$1" in gone) rm "$MARKER" ;; other) sed -i 's/^unit ./unit x/' "$MARKER" ;; newline) echo >>"$MARKER" ;; esac
-    run_script "$STAGE" && [ "$(restarts)" -eq 2 ] && [ "$(grep -c '' "$MARKER")" -eq 3 ]
+    local good
+    good="$(sha256sum <"$MARKER")"
+    touch -d '2020-01-02 03:04:05' "$SETTINGS"
+    case "$1" in
+        gone) rm "$MARKER" ;;
+        other) sed -i 's/^unit ./unit x/' "$MARKER" ;;
+        policies) sed -i 's/^policies ./policies x/' "$MARKER" ;;
+        older) sed -i '4,$d' "$MARKER" ;;
+        table) sed -i 's/^table ./table x/' "$MARKER" ;;
+        newline) echo >>"$MARKER" ;;
+    esac
+    run_script "$STAGE" && [ "$(restarts)" -eq "$2" ] && [ "$good" = "$(sha256sum <"$MARKER")" ] && [ "$(grep -c '' "$MARKER")" -eq 6 ] && [ "$(stat -c %Y "$SETTINGS")" -gt 1700000000 ]
 }
 
 bad_tarball_refused() {
@@ -411,7 +750,7 @@ changed_byte_refused() {
 changed_byte_and_sums_refused() {
     fresh
     printf 'X' | dd of="$STAGE/$TARBALL" bs=1 seek=20 conv=notrunc status=none
-    (cd "$STAGE" && sha256sum "$TARBALL" >SHA256SUMS)
+    seal_stage
     refused 'SHA256SUMS of the stage does not name the pinned tarball' "$STAGE"
 }
 
@@ -429,11 +768,12 @@ size_refused() {
 
 stage_swapped_after_copy() {
     fresh
-    printf '#!/bin/bash\nprintf other >%q\nprintf other >%q\nprintf other >>%q\n' "$STAGE/$TARBALL" "$DIST/tetragon.pin" "$DIST/tetragon.service" >"$HARNESS/hook"
+    printf '#!/bin/bash\nprintf other >%q\nprintf other >%q\nprintf other >>%q\nprintf other >>%q\nprintf other >>%q\n' "$STAGE/$TARBALL" "$DIST/tetragon.pin" "$DIST/tetragon.service" \
+        "$STAGE/fim-roles.yaml" "$STAGE/policies/ostyr-fimx-homelab.yaml" >"$HARNESS/hook"
     chmod 0755 "$HARNESS/hook"
     local pin
     pin="$(sha256sum <"$DIST/tetragon.pin" | cut -d ' ' -f 1)"
-    HOOK="$HARNESS/hook" run_script "$STAGE" && [ "$(cat "$STAGE/$TARBALL")" = other ] && cmp -s "$UNIT" "$AGENT_DIR/tetragon.service" && grep -qx "pin $pin" "$MARKER" && grep -q '^# first' "$INSTALLED/tetragon"
+    HOOK="$HARNESS/hook" run_script "$STAGE" && [ "$(cat "$STAGE/$TARBALL")" = other ] && cmp -s "$UNIT" "$AGENT_DIR/tetragon.service" && grep -qx "pin $pin" "$MARKER" && diff -r "$POLICIES" "$AGENT_DIR/file-integrity/policies" && cmp -s "$TABLE" "$ROLES" && grep -q '^# first' "$INSTALLED/tetragon"
 }
 
 stage_not_ours_refused() {
@@ -488,6 +828,7 @@ host_refused() {
         state-writable) chmod 0770 "$STATE" ;;
         state-absent) rmdir "$STATE" ;;
         config-writable) chmod 0775 "$ROOT/etc/ostyr" ;;
+        config-group) chmod g+s "$ROOT/etc/ostyr" ;;
         units-writable) chmod 0775 "$ROOT/etc/systemd/system" ;;
         agent-link) mv "$ROOT/etc/ostyr/linux.yaml" "$ROOT/etc/ostyr/real"; ln -s real "$ROOT/etc/ostyr/linux.yaml" ;;
         other-daemon) other_daemon 77 ;;
@@ -509,6 +850,7 @@ host_accepted() {
 
 read_back_fails() {
     case "$1" in dies | initializing | tetra | hangs | moves | no-pid | activating) READY_CAP=2 ;; esac
+    if [ "$1" = hangs ]; then ANSWER_CAP=5; fi
     fresh
     case "$1" in
         dies | activating | no-pid | restart-fails) touch "$STUB/$1" ;;
@@ -536,7 +878,7 @@ read_back_fails_unheard() {
             ! AGENT_INSTALL_ROOT="$ROOT" timeout 120 "$DIST/file-integrity.sh" "$STAGE" 2>&1 | { head -c 10 >"$OUT"; exec <&-; rm "$STUB/reader-waited-for"; } || return 1 ;;
         full) ! AGENT_INSTALL_ROOT="$ROOT" timeout 120 "$DIST/file-integrity.sh" "$STAGE" >/dev/full 2>&1 || return 1 ;;
     esac
-    [ ! -e "$MARKER" ] && [ "$(cat "$STUB/active")" = inactive ] && grep -qx 'systemctl disable --now --quiet tetragon.service' "$CALLS"
+    [ ! -e "$MARKER" ] && [ "$(cat "$STUB/active")" = inactive ] && grep -qx 'systemctl disable --now --quiet tetragon.service' "$CALLS" && [ -d "$POLICIES" ] && [ -z "$(ls -A "$POLICIES")" ] && no_work_left
 }
 
 read_back_cannot_stop() {
@@ -603,6 +945,7 @@ listener_of_another_pid_accepted() {
 uninstall_removes_all() {
     fresh
     local before
+    printf 'suricata:\n  enabled: true\ndocker_logs:\n  enabled: true\n' >>"$SETTINGS"
     before="$(content "$ROOT")"
     run_script "$STAGE" || return 1
     mkdir -p "$ROOT/run/tetragon/cgroup2"
@@ -613,6 +956,41 @@ uninstall_removes_all() {
         grep -v '^umount' "$CALLS" | cmp -s - <(printf 'systemctl disable --now --quiet tetragon.service\nsystemctl daemon-reload\n') || return 1
     : >"$CALLS"
     run_script --uninstall && grep -q 'nothing to remove' "$OUT" && [ ! -s "$CALLS" ]
+}
+
+# The agent is told first, and waited for: the daemon stops only once the agent has said that it applied the settings without the section.
+uninstall_waits_for_the_agent() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    cat "$FIXTURES/agent-reload" >"$AUDIT"
+    touch "$STUB/agent-active"
+    case "$1" in applies) echo agent-reload >"$STUB/agent-applies" ;; refuses) echo agent-reload-denied >"$STUB/agent-applies" ;; other) echo agent-reload-other >"$STUB/agent-applies" ;; esac
+    run_script --uninstall && grep -q "$2" "$OUT" && ! grep -q 'stopped with the section' "$CALLS" && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && [ ! -e "$TABLE" ] && [ ! -e "$PLANTED" ] && [ ! -e "$INSTALLED" ] && no_work_left
+}
+
+uninstall_other_section_refused() {
+    fresh
+    run_script "$STAGE" || return 1
+    case "$1" in
+        role) sed -i 's/role: homelab/role: server/' "$SETTINGS" ;;
+        longer) printf '  extra: 1\n' >>"$SETTINGS" ;;
+        below) printf '# note\n\n  extra: 1\n' >>"$SETTINGS" ;;
+        quoted) sed -i 's/^fim:/"fim":/' "$SETTINGS" ;;
+        twice) sed -i '1i fim:' "$SETTINGS" ;;
+    esac
+    : >"$CALLS"
+    refused 'the fim section of /etc/ostyr/linux.yaml is not the one of this script: it was kept and nothing was removed' --uninstall
+}
+
+uninstall_removes_only_the_section() {
+    fresh
+    run_script "$STAGE" || return 1
+    printf '# note\n\nsuricata:\n  enabled: true\n' >>"$SETTINGS"
+    chmod 0640 "$SETTINGS"
+    run_script --uninstall && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT"$'\n# note\n\nsuricata:\n  enabled: true' ] && [ "$(stat -c %a "$SETTINGS")" = 640 ] || return 1
+    printf '%s\n' "$SECTION" >>"$SETTINGS"
+    run_script --uninstall && ! grep -q '^fim' "$SETTINGS"
 }
 
 # A first install that was killed leaves only its temporary names: they are found alone, and nothing with another name is touched.
@@ -628,9 +1006,10 @@ uninstall_finds_leftovers() {
         work) leftover="$library/.file-integrity.aB3defgh"; mkdir -m 0700 "$leftover"; : >"$leftover/tarball" ;;
         unit) leftover="$units/.tetragon.service.aB3def"; : >"$leftover" ;;
         marker) leftover="$STATE/.file-integrity.applied.aB3def"; : >"$leftover" ;;
+        config) leftover="$CONFIG/.file-integrity.aB3defgh"; mkdir -m 0700 "$leftover"; : >"$leftover/linux.yaml" ;;
     esac
     run_script --uninstall && grep -q 'Tetragon is removed' "$OUT" && [ "$before" = "$(content "$ROOT")" ] && run_script --uninstall && grep -q 'nothing to remove' "$OUT" || return 1
-    if [ "$1" = work ]; then mkdir "$leftover"; else : >"$leftover"; fi
+    if [ "$1" = work ] || [ "$1" = config ]; then mkdir "$leftover"; else : >"$leftover"; fi
     run_script "$STAGE" && [ ! -e "$leftover" ]
 }
 
@@ -706,7 +1085,7 @@ not_root_refused() {
 
 lock_refused() {
     fresh
-    local lock="$ROOT/run/ostyr-file-integrity" status=0
+    local lock="$ROOT/run/${3:-ostyr-file-integrity}" status=0
     case "$1" in
         held) mkdir -m 0700 "$lock"; (umask 077 && : >"$lock/lock"); exec 8>>"$lock/lock"; flock -n 8 ;;
         open) mkdir -m 0755 "$lock" ;;
@@ -762,7 +1141,8 @@ stage_script_works() {
     make_tarball good
     write_pin
     rm -rf "$HARNESS/made"
-    "$DIST/file-integrity-stage.sh" "$HARNESS/made" "$HARNESS/tarball" >"$OUT" 2>&1 && [ "$(stat -c %a "$HARNESS/made")" = 700 ] && [ "$(cd "$HARNESS/made" && find . -mindepth 1 | sort)" = "$(printf './SHA256SUMS\n./%s' "$TARBALL")" ] &&
+    "$DIST/file-integrity-stage.sh" "$HARNESS/made" "$HARNESS/tarball" >"$OUT" 2>&1 && [ "$(stat -c %a "$HARNESS/made")" = 700 ] && [ "$(cd "$HARNESS/made" && find . -mindepth 1 | sort)" = "$({ printf './SHA256SUMS\n./%s\n./fim-roles.yaml\n./policies\n' "$TARBALL"; cd "$AGENT_DIR/file-integrity" && find ./policies -type f; } | sort)" ] &&
+        diff -r "$HARNESS/made/policies" "$AGENT_DIR/file-integrity/policies" && cmp -s "$HARNESS/made/fim-roles.yaml" "$ROLES" && [ "$(stat -c %a "$HARNESS/made/policies")" = 755 ] &&
         (cd "$HARNESS/made" && sha256sum --quiet --strict -c SHA256SUMS) || return 1
     make_root
     rm -rf "$STAGE"
@@ -786,6 +1166,8 @@ stage_script_refuses() {
         count) sed -i 's/^objects .*/objects x/' "$DIST/tetragon.pin"; message='not a number of objects' ;;
         pin-link) mv "$DIST/tetragon.pin" "$DIST/real"; ln -s real "$DIST/tetragon.pin"; message='is not a regular file of at most' ;;
         pin-big) printf '%01024d' 0 >>"$DIST/tetragon.pin"; message='is not a regular file of at most' ;;
+        table) rm "$ROLES"; message='run this script from the repository' ;;
+        policies) rm -r "$DIST/file-integrity"; message='run this script from the repository' ;;
     esac
     ! "$DIST/file-integrity-stage.sh" "$HARNESS/made" "$HARNESS/tarball" >"$OUT" 2>&1 && grep -q "$message" "$OUT" && [ ! -e "$HARNESS/made/SHA256SUMS" ] && case "$1" in existing | link) [ -e "$HARNESS/made" ] ;; *) [ ! -e "$HARNESS/made" ] ;; esac
 }
@@ -908,7 +1290,17 @@ unit_limits_are_the_measured_ones() {
     make_dist
     local unit="$DIST/tetragon.service"
     grep -qx 'MemoryMax=1280M' "$unit" && grep -qx 'Environment=GOMEMLIMIT=700MiB' "$unit" && grep -q ' --process-cache-size 1024 ' "$unit" && grep -q ' --export-file-max-size-mb 50 --export-file-max-backups 2 --export-file-perm 600 ' "$unit" &&
-        grep -q ' --enable-process-ns ' "$unit" && grep -qx 'Restart=always' "$unit" && grep -qx 'StartLimitIntervalSec=0' "$unit" && grep -qx 'readonly READY_SECONDS=60' "$AGENT_DIR/file-integrity.sh"
+        grep -q ' --enable-process-ns ' "$unit" && grep -qx 'Restart=always' "$unit" && grep -qx 'StartLimitIntervalSec=0' "$unit"
+}
+
+waits_are_the_measured_ones() {
+    make_dist
+    [ "$(grep -E '^readonly [A-Z]+_SECONDS=' "$DIST/file-integrity.sh" | sort)" = "$(printf 'readonly %s\n' ANSWER_SECONDS=10 POLL_SECONDS=2 READY_SECONDS=180 RELOAD_SECONDS=60)" ]
+}
+
+stub_lists_like_the_real_daemon() {
+    fresh
+    run_script "$STAGE" && "$INSTALLED/tetra" --server-address x tracingpolicy list | sort | cmp -s - <(sort "$FIXTURES/tetra-policies")
 }
 
 # The export must carry the agent's own `systemctl show`: its arguments and its path are read in the agent's sources.
@@ -957,7 +1349,41 @@ run_checks() {
     expect "a run killed after the rename is repaired by exactly one restart" killed_run_repaired
     for kind in content unit-mode; do expect "a repair ($kind) killed before the restart is finished by the next run" killed_repair_restarts "$kind"; done
     expect "a failed read-back leaves no marker, the next run restarts" failed_read_back_leaves_no_marker
-    for kind in gone other newline; do expect "a marker that is $kind means a restart" marker_differs_restarts "$kind"; done
+    for kind in gone other policies older; do expect "a marker that is $kind means a restart" marker_differs_restarts "$kind" 2; done
+    for kind in table newline; do expect "a marker with another end ($kind) means a reload of the agent, no restart" marker_differs_restarts "$kind" 1; done
+    expect "a changed policy restarts the daemon once, the marker gone first" policy_changed_restarts_once
+    expect "a changed list alone gives linux.yaml a new date, no restart" table_changed_touches_settings
+    for kind in list-hangs list-fails silent columns empty; do expect "an update that gives no listing ($kind) goes back to the old policies, list and settings" update_goes_back "$kind" 'missing or unexpected: '; done
+    expect "an update with 15 of 16 names goes back and names the missing one" update_goes_back missing '(missing or unexpected: ostyr-fimx-homelab enabled)'
+    expect "an update with one policy in error goes back and names it" update_goes_back error 'ostyr-fimx-homelab enabled,ostyr-fimx-homelab load_error'
+    for kind in broken loops; do expect "an update whose daemon does not stay up ($kind) goes back and names the policy in error" update_goes_back "$kind" '(missing or unexpected: ostyr-fimx-homelab enabled,ostyr-fimx-homelab load_error)'; done
+    expect "the waits of the tests hold no real clock" frozen_waits
+    expect "an update with one policy disabled goes back and names it" update_goes_back disabled 'ostyr-fimx-homelab disabled'
+    expect "an update with a policy of another role goes back and names it" update_goes_back other-role 'ostyr-fimx-server enabled'
+    expect "an update with an unknown seventeenth policy goes back and names it" update_goes_back unknown '(missing or unexpected: ostyr-fimy-homelab enabled)'
+    for kind in broken missing; do expect "a first install that fails ($kind) leaves no policy, no list and no section" first_install_goes_back "$kind"; done
+    expect "a way back that fails too says OFF and exits 3, the old files in place" way_back_fails
+    expect "a daemon stopped for its socket leaves the old policies in place" stopped_daemon_leaves_old_policies
+    expect "the list and the section come after the read-back" section_comes_last
+    for kind in exchanged between section; do expect "a run killed at: $kind, is finished by one restart" killed_run_loads_new_policies "$kind"; done
+    expect "a changed list drops the marker before anything is replaced" killed_table_change_has_no_marker
+    expect "a rerun that finds a policy lost by the daemon restarts it and says so" rerun_finds_a_lost_policy
+    expect "a first run killed before the section gets it from the next one" killed_first_run_gets_its_section
+    for kind in signal command; do expect "a run ended by a $kind before the read-back puts the old policies back" ended_run_leaves_old_policies "$kind"; done
+    expect "a policy added by hand is named and gone" policy_added_by_hand_named
+    for kind in table-link table-fifo table-writable table-owner table-linked planted-text planted-open; do expect "a damaged file ($kind) is replaced without a restart" damaged_config_replaced "$kind" 1; done
+    for kind in policy-mode policy-link; do expect "a damaged policy ($kind) is replaced and loaded" damaged_config_replaced "$kind" 2; done
+    for kind in newline mode; do expect "linux.yaml keeps its other sections, owner and mode ($kind)" settings_kept_around_the_section "$kind"; done
+    for kind in $'fim:\n  table: /etc/ostyr/mine.yaml' '"fim": {}' "'fim' : x"; do expect "an existing section is kept and named (${kind%%:*})" existing_section_kept "$kind"; done
+    for kind in linked open owner big; do expect "a linux.yaml that is $kind is refused" settings_refused "$kind"; done
+    for kind in fim-roles.yaml fim-planted.tsv; do expect "a directory $kind is refused" table_directory_refused "$kind"; done
+    for kind in link fifo owner writable big table-link table-big; do expect "a stage with a bad file ($kind) is refused" stage_policies_refused "$kind" 'is not a regular root-owned file'; done
+    expect "a stage whose policy directory is a link is refused" stage_policies_refused directory-link 'is a symbolic link'
+    expect "a stage whose policy directory is writable is refused" stage_policies_refused directory-writable 'group- or other-writable'
+    expect "a stage without policy directory is refused" stage_policies_refused absent 'is not a directory'
+    for kind in none many; do expect "a stage with $kind policies is refused" stage_policies_refused "$kind" 'does not hold 1 to 24 policies'; done
+    for kind in name newline; do expect "a stage with another file ($kind) is refused" stage_policies_refused "$kind" 'something other than policies of the role homelab'; done
+    for kind in byte table-byte unnamed missing; do expect "a stage that does not match its sums ($kind) is refused" stage_policies_refused "$kind" 'does not match the SHA256SUMS'; done
     expect "a changed byte in the tarball is refused" changed_byte_refused
     expect "a changed byte with a matching SHA256SUMS is refused by the pin" changed_byte_and_sums_refused
     expect "a tarball of another size is refused" size_refused
@@ -1027,6 +1453,7 @@ run_checks() {
     expect "a policy directory of another user is refused" host_refused policies-owner 'is not a root 0755 directory'
     expect "a writable state directory is refused" host_refused state-writable 'group- or other-writable'
     expect "an absent state directory is refused" host_refused state-absent 'is not a directory'
+    expect "a settings directory with a set group is refused" host_refused config-group 'run chmod g-s /etc/ostyr'
     expect "a writable settings directory is refused" host_refused config-writable 'group- or other-writable'
     expect "a writable unit directory is refused" host_refused units-writable 'group- or other-writable'
     expect "a symlinked linux.yaml is refused" host_refused agent-link 'install the agent'
@@ -1053,7 +1480,11 @@ run_checks() {
     expect "another unit file fails the run" read_back_fails fragment 'another unit file'
     expect "a listener of another process is no failure" listener_of_another_pid_accepted
     for kind in 0 1 2 5; do expect "--uninstall with $kind mount(s) removes everything, the second run says so" uninstall_removes_all "$kind"; done
-    for kind in work unit marker; do expect "--uninstall and the next install remove a leftover ($kind) alone, by its exact name" uninstall_finds_leftovers "$kind"; done
+    expect "--uninstall waits for the agent to apply the settings" uninstall_waits_for_the_agent applies 'the agent applied linux.yaml without'
+    for kind in silent refuses other; do expect "--uninstall goes on when the agent is $kind, and says so" uninstall_waits_for_the_agent "$kind" 'the agent did not say within 2 s'; done
+    for kind in role longer below quoted twice; do expect "--uninstall refuses another fim section ($kind), nothing touched" uninstall_other_section_refused "$kind"; done
+    expect "--uninstall removes our four lines and nothing else" uninstall_removes_only_the_section
+    for kind in work unit marker config; do expect "--uninstall and the next install remove a leftover ($kind) alone, by its exact name" uninstall_finds_leftovers "$kind"; done
     expect "--uninstall stops a daemon whose unit file is gone" uninstall_stops_a_daemon_without_unit
     for kind in etc/ostyr/tetragon-policies usr/local/lib/ostyr/.file-integrity.abcdefgh; do expect "--uninstall names /$kind when it comes back" uninstall_names_what_comes_back "$kind"; done
     for kind in installed alone; do expect "--uninstall refuses while another Tetragon lives (ours $kind), nothing touched" uninstall_other_daemon_refused "$kind"; done
@@ -1076,20 +1507,24 @@ run_checks() {
     expect "a symlinked lock directory is refused" lock_refused link 'is a symbolic link'
     expect "a symlinked lock file is refused" lock_refused file-link 'is a symbolic link'
     for kind in file-mode file-owner file-linked fifo; do expect "a lock file is refused as: $kind" lock_refused "$kind" 'is not a regular root 0600 file'; done
+    expect "a run during install.sh is refused" lock_refused held 'another install.sh is running' ostyr-agent-install
+    expect "an open lock directory of install.sh is refused" lock_refused open 'is not a root 0700 directory' ostyr-agent-install
     expect "a write that fails while unpacking changes nothing" full_disk_changes_nothing
     expect "TAR_OPTIONS of the caller is ignored" caller_environment_ignored
     expect "the first lines fix the options, the path, the language and the umask" fixed_environment
     expect "a command that fails stops the run" failed_command_stops_the_run
     expect "programs on the PATH of the caller are ignored" caller_path_ignored
     expect "the stage script makes a stage that installs" stage_script_works
-    for kind in existing link byte size pin url count pin-link pin-big; do expect "the stage script refuses: $kind" stage_script_refuses "$kind"; done
+    for kind in existing link byte size pin url count pin-link pin-big table policies; do expect "the stage script refuses: $kind" stage_script_refuses "$kind"; done
     expect "the stage script refuses bad arguments" stage_script_usage
     expect "the stage script downloads over HTTPS only, with limits, and checks before it renames" stage_script_downloads
     expect "the shipped pin is the one of the lab" shipped_pin_is_the_lab_pin
     expect "the unit opens no address" unit_is_closed
     expect "every line and argument of the unit is the reviewed one" unit_is_the_reviewed_one
     expect "the unit keeps the text of a normal user out of the export" unit_keeps_user_text_out
-    expect "the unit limits are the measured ones and the read-back is capped at 60 s" unit_limits_are_the_measured_ones
+    expect "the unit limits are the measured ones" unit_limits_are_the_measured_ones
+    expect "the waits are the measured ones" waits_are_the_measured_ones
+    expect "the stub lists its policies like the real daemon" stub_lists_like_the_real_daemon
     expect "the unit exports the agent's own systemctl show" unit_matches_the_agent
     expect "a key added to the agent alone is seen" an_agent_key_added_is_seen
     expect "every recursive removal stays on one file system" only_safe_removals
@@ -1123,7 +1558,7 @@ mutant() {
 run_mutants() {
     mutant digest_unchecked 's/^    \[ "\$\(digest_of "\$work_dir\/tarball"\)" = .*/    :/' changed_byte_refused
     mutant digest_after_unpack '/^    \[ "\$\(digest_of "\$work_dir\/tarball"\)" = /d; s/^    (.*); unpack$/    \1; unpack; [ "$(digest_of "$work_dir\/tarball")" = "$PIN_SHA256" ] || fail "late SHA-256"/' changed_byte_refused
-    mutant sums_unchecked 's/^    printf .* \| cmp -s - "\$work_dir\/sums" .*/    :/' changed_byte_and_sums_refused
+    mutant sums_unchecked 's/^    printf .* \| cmp -s - <\(head -n 1 "\$work_dir\/sums"\) .*/    :/' changed_byte_and_sums_refused
     mutant size_unchecked 's/ && \[ "\$\(stat -c %s "\$tarball"\)" -eq "\$PIN_BYTES" \]//; s/ && \[ "\$\(stat -c %s "\$1"\)" -le "\$2" \]//' size_refused
     mutant pin_url_unchecked '/^    \[ "\$\{lines\[1\]\}" = /d' pin_refused 's,cilium,evil,' 'not the release URL'
     mutant pin_lines_unchecked '/^    \[ "\$\{#lines\[@\]\}" -eq 5 \]/d' pin_refused '$a touch /x' 'exactly five lines'
@@ -1140,7 +1575,7 @@ run_mutants() {
     mutant modes_kept '/chmod 0755 "\$new" /d' first_run_installs
     mutant unpack_from_stage 's/tar -xzf "\$work_dir\/tarball"/tar -xzf "$stage\/$PIN_TARBALL"/' stage_swapped_after_copy
     mutant unit_read_twice 's/cat "\$work_dir\/unit" >"\$temporary"/cat "$SCRIPT_DIR\/$UNIT_NAME" >"$temporary"/' stage_swapped_after_copy
-    mutant stage_owner_unchecked '/^    refuse_unsafe_ancestors "\$stage"/d' stage_not_ours_refused owner 'is not owned by root'
+    mutant stage_owner_unchecked '/^    refuse_unsafe_ancestors "\$stage\/policies"/d' stage_not_ours_refused owner 'is not owned by root'
     mutant script_directory_unchecked '/^refuse_unsafe_ancestors "\$SCRIPT_DIR"/d' stage_not_ours_refused dist-writable 'group- or other-writable'
     mutant pin_owner_unchecked '/^    check_root_file "\$SCRIPT_DIR\/tetragon.pin"/d' stage_not_ours_refused pin-writable 'is not a regular root-owned file'
     mutant machine_unchecked '/^    \[ "\$\("\$UNAME" -m\)" = x86_64/d' host_refused machine 'not x86_64'
@@ -1169,9 +1604,10 @@ run_mutants() {
     mutant tree_digests_only "s/%U %G %m %n %P/%P/" damaged_file_replaced mode
     mutant unit_mode_unread 's/ \|\| \[ "\$\(stat -c .%u:%g %a. "\$UNIT_FILE"\)" != "0:0 644" \]//' damaged_file_replaced unit-mode
     mutant marker_not_removed_first '/^ +rm -f -- "\$MARKER"$/d' damaged_file_replaced content
-    mutant marker_ignored 's/ && \[ -f "\$MARKER" \] && \[ "\$\(cat "\$MARKER" && printf \.\)" = "\$text" \]//' killed_run_repaired
-    mutant marker_before_read_back 's/^        "\$SYSTEMCTL" restart "\$UNIT_NAME" /        write_marker "${text%.}"; &/' failed_read_back_leaves_no_marker
-    mutant marker_content_unread 's/\[ "\$\(cat "\$MARKER" && printf \.\)" = "\$text" \]/true/' marker_differs_restarts other
+    mutant marker_ignored 's/ && \[\[ \$before == .* \]\]; then/; then/' killed_run_repaired
+    mutant marker_before_read_back 's/^        restart_and_read \|\| go_back$/        write_marker "${daemon%.}${agent%.}"; &/' failed_read_back_leaves_no_marker
+    mutant marker_content_unread 's/\[\[ \$before == .* \]\]; then/[ -n "$before" ]; then/' marker_differs_restarts policies 2
+    mutant marker_end_unread 's/ && \[ "\$before" = "\$\{daemon%\.\}\$agent" \]//' marker_differs_restarts table 1
     mutant stopped_stays_stopped '/then "\$SYSTEMCTL" start "\$UNIT_NAME" /d' rerun_starts_stopped
     mutant leftovers_kept 's/^    every_leftover -exec .*/    :/' killed_run_repaired
     mutant leftovers_by_wide_name 's/\{\$4\}"/{$4,}"/' uninstall_finds_leftovers work
@@ -1208,10 +1644,10 @@ run_mutants() {
     mutant file_kind_unread '/^check_root_file/,/^\}/s/ \&\& \[ -f "\$1" \]//' stage_not_ours_refused pin-fifo 'is not a regular root-owned file'
     mutant tarball_kind_unread 's/ \&\& \[ -f "\$tarball" \] \&\& \[ .* -eq "\$PIN_BYTES" \]; \}/; }/' stage_not_ours_refused tarball-fifo 'does not hold'
     mutant directory_kind_unread '/^check_directory/,/^\}/s/ \&\& \[ -d "\$1" \]//' host_refused export-file 'is not a root 0700 directory'
-    mutant lock_kind_unread 's/\{ \[ -f "\$LOCK_FILE" \] \&\& /{ /' lock_refused fifo 'is not a regular root 0600 file'
-    mutant lock_owner_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%h %a' \"\$LOCK_FILE\")\" = '1 600'/" lock_refused file-owner 'is not a regular root 0600 file'
-    mutant lock_links_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%u %a' \"\$LOCK_FILE\")\" = '0 600'/" lock_refused file-linked 'is not a regular root 0600 file'
-    mutant lock_mode_unread "s/'%u %h %a' \"\\\$LOCK_FILE\"\)\" = '0 1 600'/'%u %h' \"\$LOCK_FILE\")\" = '0 1'/" lock_refused file-mode 'is not a regular root 0600 file'
+    mutant lock_kind_unread 's/\{ \[ -f "\$file" \] \&\& /{ /' lock_refused fifo 'is not a regular root 0600 file'
+    mutant lock_owner_unread "s/'%u %h %a' \"\\\$file\"\)\" = '0 1 600'/'%h %a' \"\$file\")\" = '1 600'/" lock_refused file-owner 'is not a regular root 0600 file'
+    mutant lock_links_unread "s/'%u %h %a' \"\\\$file\"\)\" = '0 1 600'/'%u %a' \"\$file\")\" = '0 600'/" lock_refused file-linked 'is not a regular root 0600 file'
+    mutant lock_mode_unread "s/'%u %h %a' \"\\\$file\"\)\" = '0 1 600'/'%u %h' \"\$file\")\" = '0 1'/" lock_refused file-mode 'is not a regular root 0600 file'
     mutant parent_unchecked '/^    refuse_unsafe_ancestors "\$DEST\/usr\/local\/lib"/d' host_refused parent-writable 'group- or other-writable'
     mutant group_kept '/^    chown -R 0:0/d' setgid_library_gives_root_files
     mutant object_modes_kept '/-exec chmod 0644 -- /d' first_run_installs
@@ -1232,25 +1668,25 @@ run_mutants() {
     mutant state_directory_unchecked '/^    refuse_unsafe_ancestors "\$STATE_DIR"/d' host_refused state-writable 'group- or other-writable'
     mutant settings_directory_unchecked '/^    refuse_unsafe_ancestors "\$CONFIG_DIR"/d' host_refused config-writable 'group- or other-writable'
     mutant unit_directory_unchecked '/^    refuse_unsafe_ancestors "\$\(dirname/d' host_refused units-writable 'group- or other-writable'
-    mutant rerun_reload_dropped '/nothing changed/,$!{ /-eq 0 \] && \[ -f "\$MARKER"/,/enable/{ /daemon-reload/d } }' rerun_changes_nothing
-    mutant rerun_enable_dropped '/-eq 0 \] && \[ -f "\$MARKER"/,/start/{ /enable/d }' rerun_changes_nothing
-    mutant rerun_read_back_dropped '/then "\$SYSTEMCTL" start/,/echo/s/^        read_back$/        READY_PID=101/' rerun_reads_back
+    mutant rerun_reload_dropped '/^install_all\(\)/,/^\}/{ /daemon-reload$/d }' rerun_changes_nothing
+    mutant rerun_enable_dropped '/^install_all\(\)/,/^\}/{ /enable --quiet/d }' rerun_changes_nothing
+    mutant rerun_read_back_dropped 's/^        read_back \|\| go_back$/        READY_PID=101/' rerun_reads_back
     mutant window_always_printed 's/if \[ "\$running" = active \]; then echo/if true; then echo/' first_run_installs
     mutant library_closed 's/mkdir -m 0755 -- "\$LIBRARY_DIR"/mkdir -m 0700 -- "$LIBRARY_DIR"/' first_run_installs
     mutant unpacked_list_unread '/what was unpacked is not the list/d' bad_tarball_refused directory 'not the list of the wanted members'
     mutant failed_daemon_left 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| stopped=0/    :/' read_back_fails tcp 'listens on the network'
     mutant failed_daemon_left_enabled 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| stopped=0/    "$SYSTEMCTL" stop "$UNIT_NAME" || stopped=0/' read_back_fails tcp 'listens on the network'
-    mutant failed_stop_unsaid '/it could not be stopped and disabled, do it by hand/d' read_back_cannot_stop
+    mutant failed_stop_unsaid 's/; it could not be stopped and disabled, do it by hand//' read_back_cannot_stop
     mutant stopped_after_the_log_reader '/^stop_and_fail\(\)/,/^\}/{ /^    rm -f -- "\$MARKER"$/d; /disable --now/d; s/^    \[ "\$stopped" -eq 1 \]/    rm -f -- "$MARKER"; "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0; &/ }' read_back_fails_unheard reader
     mutant stopped_after_the_log_full '/^stop_and_fail\(\)/,/^\}/{ /^    rm -f -- "\$MARKER"$/d; /disable --now/d; s/^    \[ "\$stopped" -eq 1 \]/    rm -f -- "$MARKER"; "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0; &/ }' read_back_fails_unheard full
     mutant failed_rerun_keeps_marker '/^stop_and_fail\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' rerun_reads_back
-    mutant failed_restart_left '/restart "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail .*//' read_back_fails restart-fails 'cannot be started'
+    mutant failed_restart_left 's/^    "\$SYSTEMCTL" restart "\$UNIT_NAME" && read_back$/    "$SYSTEMCTL" restart "$UNIT_NAME"; read_back/' read_back_fails restart-fails 'cannot be started'
     mutant failed_start_left '/start "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail "[^"]*"//' failed_start_is_stopped
     mutant running_without_unit_left '/then "\$SYSTEMCTL" stop "\$UNIT_NAME"; fi$/d' uninstall_stops_a_daemon_without_unit
     mutant left_path_unread '/^    for path in "\$UNIT_FILE" "\$\{paths\[@\]\}"; do ! is_present/d' uninstall_names_what_comes_back etc/ostyr/tetragon-policies
     mutant left_unit_unread '/systemd still knows/d' uninstall_reads_back loaded 'systemd still knows'
     mutant answer_unread 's/ && \[ "\$answer" = "Health Status: running" \]//' read_back_fails initializing 'does not answer'
-    mutant answer_status_unread 's/status 2>\/dev\/null\)" && /status 2>\/dev\/null)"; /' read_back_fails tetra 'does not answer'
+    mutant answer_status_unread 's/answer="\$\(tetra_says status\)" && /answer="$(tetra_says status)"; /' read_back_fails tetra 'does not answer'
     mutant tetra_not_asked 's/ && daemon_answers / /' read_back_fails tetra 'does not answer'
     mutant sockets_unread '/^    if grep -qE "\[\(,\]pid=/d' read_back_fails tcp 'listens on the network'
     mutant udp_unread 's/<<<"\$sockets"/<<<"$(grep ^tcp <<<"$sockets")"/' read_back_fails udp 'listens on the network'
@@ -1265,18 +1701,85 @@ run_mutants() {
     mutant umount_without_end 's/readonly MAX_UNMOUNTS=5/readonly MAX_UNMOUNTS=50/' uninstall_stops_at_a_mount six
     mutant mounts_crossed 's/rm -rf --one-file-system -- "\$\{paths/rm -rf -- "${paths/' uninstall_never_crosses_a_mount
     mutant uninstall_before_ownership '/^uninstall_all\(\)/,/^\}/{ /^    refuse_foreign_unit$/d; s/^    unmount_cgroup$/    refuse_foreign_unit; unmount_cgroup/ }' uninstall_foreign_refused bytes 'is not the unit of this script'
-    mutant export_left 's/ "\$EXPORT_DIR" "\$MARKER"\)/ "$MARKER")/' uninstall_removes_all 0
-    mutant marker_left 's/"\$EXPORT_DIR" "\$MARKER"\)/"$EXPORT_DIR")/; /^uninstall_all\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' uninstall_removes_all 0
+    mutant export_left '/^uninstall_all\(\)/,/^\}/s/ "\$EXPORT_DIR" "\$MARKER" / "$MARKER" /' uninstall_removes_all 0
+    mutant marker_left '/^uninstall_all\(\)/,/^\}/s/ "\$MARKER" "\$TABLE_FILE"/ "$TABLE_FILE"/' uninstall_removes_all 0
     mutant left_pid_unread '/a Tetragon process is left/d' uninstall_reads_back pid 'process is left'
     mutant left_process_unread '/a process of \$INSTALL_DIR is left/d' uninstall_reads_back process 'a process of'
     mutant uninstall_ancestors_unchecked '/^uninstall_all\(\)/,/^\}/{ /refuse_unsafe_ancestors/d }' uninstall_unsafe_directory_refused usr/local/lib/ostyr
     mutant root_unchecked '/^\[ "\$\(id -u\)" -eq 0 \]/d' not_root_refused
-    mutant lock_dropped '/^    \/usr\/bin\/flock -n 9/d' lock_refused held 'is running'
-    mutant lock_directory_unchecked '/^    check_directory "\$LOCK_DIR" 700/d' lock_refused open 'is not a root 0700 directory'
-    mutant lock_link_followed '/"\$LOCK_FILE"\) is a symbolic link/d' lock_refused file-link 'is a symbolic link'
+    mutant lock_dropped '/flock -n "\$descriptor"/d' lock_refused held 'is running'
+    mutant agent_lock_dropped '/^take_lock "\$AGENT_LOCK_DIR"/d' lock_refused held 'another install.sh is running' ostyr-agent-install
+    mutant lock_directory_unchecked '/^    check_directory "\$1" 700/d' lock_refused open 'is not a root 0700 directory'
+    mutant lock_link_followed '/"\$file"\) is a symbolic link/d' lock_refused file-link 'is a symbolic link'
     mutant work_directory_left '/^trap cleanup EXIT/d' full_disk_changes_nothing
     mutant tar_options_kept '/^unset TAR_OPTIONS/d' caller_environment_ignored
+    mutant policy_states_unread 's/print \$2, \$4/print $2, "enabled"/' update_goes_back disabled 'missing or unexpected: '
+    mutant policies_counted 's/\[ "\$current" = "\$expected" \]/[ "$(wc -l <<<"$current")" -eq "$(wc -l <<<"$expected")" ]/' update_goes_back other-role 'missing or unexpected: '
+    mutant policies_unread 's/if \[ "\$current" = "\$expected" \]; then ready=1/if true; then ready=1/' update_goes_back missing 'missing or unexpected: '
+    mutant error_listing_forgotten 's/ in \*error\*\) ;; / in *never*) ;; /' update_goes_back loops 'ostyr-fimx-homelab load_error'
+    mutant empty_name_printed "s/ \| sed '\/\^\\$\/d'//" update_goes_back list-fails '(missing or unexpected: ostyr-fim-homelab enabled,'
+    mutant fifteen_are_enough 's/\[ "\$current" = "\$expected" \]/[ "$(comm -12 <(echo "$current") <(echo "$expected") | wc -l)" -ge 15 ]/' update_goes_back missing 'missing or unexpected: '
+    mutant unknown_policy_accepted 's/\[ "\$current" = "\$expected" \]/[ -z "$(comm -13 <(echo "$current") <(echo "$expected"))" ]/' update_goes_back unknown 'missing or unexpected: '
+    mutant list_columns_unread 's/NR == 1 && \([^)]*\) \{ exit 1 \} //' update_goes_back columns 'ostyr-fimx-homelab enabled'
+    mutant wait_on_real_clock 's/"\$(SECONDS|\{CLOCK:=0\})" -lt/"$((SECONDS))" -lt/' frozen_waits
+    mutant list_waited_for 's/^    timeout "\$ANSWER_SECONDS" /    /' update_goes_back list-hangs 'missing or unexpected: '
+    mutant missing_names_unsaid 's/ \(missing or unexpected: \$\{missing%,\}\)//' update_goes_back missing 'ostyr-fimx-homelab enabled'
+    mutant old_policies_not_put_back '/^go_back\(\)/,/^\}/{ /^    restore_policies$/d }' update_goes_back missing 'missing or unexpected: '
+    mutant old_policies_not_loaded 's/^    restart_and_read \|\| stop_and_fail .*/    READY_PID=103/' update_goes_back missing 'missing or unexpected: '
+    mutant old_policies_not_read_back 's/^    restart_and_read \|\| stop_and_fail .*/    "$SYSTEMCTL" restart "$UNIT_NAME"; READY_PID=103/' way_back_fails
+    mutant failed_log_read_late '/^go_back\(\)/,/^\}/{ /^    last_log_lines/d; s/^    cat "\$work_dir\/log" >&2/    last_log_lines >\&2/ }' update_goes_back missing 'missing or unexpected: '
+    mutant off_is_a_plain_failure 's/^readonly OFF_STATUS=3/readonly OFF_STATUS=1/' way_back_fails
+    mutant ended_run_keeps_new_policies '/^    if \[ "\$unproven" -eq 1 \]; then restore_policies; fi/d' ended_run_leaves_old_policies signal
+    mutant stopped_daemon_keeps_new_policies '/^    if \[ "\$unproven" -eq 1 \]; then restore_policies; fi/d' stopped_daemon_leaves_old_policies
+    mutant lost_policy_keeps_marker '/^go_back\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' rerun_finds_a_lost_policy
+    mutant marker_kept_by_new_policies '/^    if ! is_present "\$POLICY_DIR"/,/^    fi/{ /rm -f/d }; s/placed=1; else rm -f -- "\$MARKER"; fi/placed=1; fi/' killed_run_loads_new_policies exchanged
+    mutant marker_kept_by_new_table 's/placed=1; else rm -f -- "\$MARKER"; fi/placed=1; fi/' killed_table_change_has_no_marker
+    mutant restart_before_exchange 's/^        exchange_policies$/        "$SYSTEMCTL" restart "$UNIT_NAME"; exchange_policies/; s/^        restart_and_read \|\| go_back$/        read_back || go_back/' update_goes_back missing 'missing or unexpected: '
+    mutant section_before_the_read_back '/^install_all\(\)/,/^\}/s/^    "\$SYSTEMCTL" daemon-reload$/    turn_on_in_agent 1; &/' section_comes_last
+    mutant table_before_the_read_back '/^install_all\(\)/,/^\}/s/^    "\$SYSTEMCTL" daemon-reload$/    cat "$config_work\/$TABLE_NAME" >"$TABLE_FILE"; &/' section_comes_last
+    mutant policies_tree_unread 's/ \|\| \[ "\$\(tree_state "\$POLICY_DIR"\)" != "[^"]*"\$config_work\/policies"\)" \]; then/; then/' policy_changed_restarts_once
+    mutant unknown_policy_unnamed '/then name_unknown_policies; fi$/d' policy_added_by_hand_named
+    mutant new_table_unsaid 's/if \[ "\$1" -eq 1 \]; then touch -- "\$AGENT_CONF"; fi/:/' table_changed_touches_settings
+    mutant settings_always_touched 's/if \[ "\$1" -eq 1 \]; then touch/if true; then touch/' rerun_changes_nothing
+    mutant section_always_added '/^turn_on_in_agent\(\)/,/^\}/s/if \[ "\$section" = absent \]; then/if true; then/' existing_section_kept 'fim: {}'
+    mutant quoted_key_missed 's/^( +\/\^)[^f]*fim[^ ]*(\[ .t\]\*:.*)/\1fim\2/' existing_section_kept '"fim": {}'
+    mutant other_section_unsaid 's/if \[ "\$section" = other \]; then echo .*; fi$/:/' existing_section_kept 'fim: {}'
+    mutant last_line_unended 's/ && if \[ -n "\$\(tail -c 1 "\$AGENT_CONF"\)" \]; then echo; fi//' settings_kept_around_the_section newline
+    mutant settings_mode_lost '/^    chmod "\$\(stat -c %a "\$AGENT_CONF"\)"/d' settings_kept_around_the_section mode
+    mutant settings_group_lost '/^    chown "\$\(stat -c %u:%g "\$AGENT_CONF"\)"/d' settings_kept_around_the_section mode
+    mutant settings_file_unchecked '/^install_all\(\)/,/^\}/{ /check_root_file "\$AGENT_CONF"/d }' settings_refused linked
+    mutant settings_group_directory_unchecked '/^    \[ ! -g "\$CONFIG_DIR" \]/d' host_refused config-group 'run chmod g-s /etc/ostyr'
+    mutant table_directory_unchecked '/^    for path in "\$TABLE_FILE" "\$PLANTED_FILE"; do/d' table_directory_refused fim-planted.tsv
+    mutant table_file_unchecked '/check_root_file "\$1\/\$TABLE_NAME"/d' stage_policies_refused table-link 'is not a regular root-owned file'
+    mutant policy_file_unchecked '/check_root_file "\$1\/policies\/\$name"/d' stage_policies_refused link 'is not a regular root-owned file'
+    mutant policies_directory_unchecked '/^    refuse_unsafe_ancestors "\$stage\/policies"/d' stage_policies_refused directory-link 'is a symbolic link'
+    mutant policy_names_unread '/something other than policies/d' stage_policies_refused name 'something other than policies of the role homelab'
+    mutant policy_count_unread '/does not hold 1 to/d' stage_policies_refused many 'does not hold 1 to 24 policies'
+    mutant no_policy_accepted 's/\[ -s "\$work_dir\/names" \] && //' stage_policies_refused none 'does not hold 1 to 24 policies'
+    mutant policy_sums_unread '/a policy does not match the SHA256SUMS/d' stage_policies_refused byte 'does not match the SHA256SUMS'
+    mutant table_from_the_stage 's/^        mv -fT "\$config_work\/\$TABLE_NAME" /        cp "$stage\/$TABLE_NAME" /' stage_swapped_after_copy
+    mutant planted_open 's/chmod 0600 "\$config_work\/fim-planted.tsv"/chmod 0644 "$config_work\/fim-planted.tsv"/' first_run_installs
+    mutant placed_kind_unread '/^is_placed\(\)/,/^\}/s/\[ -f "\$2" \] && //' damaged_config_replaced table-fifo 1
+    mutant placed_mode_unread '/^is_placed\(\)/,/^\}/s/ && \[ "\$\(stat .* 1" \] && / \&\& /' damaged_config_replaced table-writable 1
+    mutant placed_content_unread '/^is_placed\(\)/,/^\}/s/ && cmp -s "\$1" "\$2"$//' damaged_config_replaced planted-text 1
+    mutant config_leftover_missed '/^    leftovers "\$CONFIG_DIR"/d' uninstall_finds_leftovers config
+    mutant uninstall_keeps_the_section '/turn_off_in_agent "\$section"$/d' uninstall_removes_only_the_section
+    mutant uninstall_takes_any_section '/it was kept and nothing was removed/d' uninstall_other_section_refused role
+    mutant second_key_unread 's/ours = keys == 1$/ours = 1/' uninstall_other_section_refused twice
+    mutant longer_section_unread '/^ +if \(line\[i\] ~ .* ours = 0$/d' uninstall_other_section_refused longer
+    mutant section_end_at_a_comment 's/^( +for \(i = first \+ count; i <= NR) .*/\1 \&\& 0; i++);/' uninstall_other_section_refused below
+    mutant section_lines_unread '/^ +for \(i = 1; i <= count; /d' uninstall_other_section_refused role
+    mutant agent_not_waited_for '/^turn_off_in_agent\(\)/,/^\}/s/ = active \]; then$/ = never ]; then/' uninstall_waits_for_the_agent applies 'the agent applied linux.yaml without'
+    mutant old_reload_believed 's/tail -c "\+\$\(\(size \+ 1\)\)" /cat /' uninstall_waits_for_the_agent silent 'the agent did not say within 2 s'
+    mutant any_reload_believed 's/\.\*agent_linux\\\.fim_role//' uninstall_waits_for_the_agent other 'the agent did not say within 2 s'
+    mutant section_after_the_stop '/^uninstall_all\(\)/,/^\}/{ /turn_off_in_agent "\$section"$/d; s/^    rm -f -- "\$UNIT_FILE"$/    [ "$section" = absent ] || turn_off_in_agent "$section"; &/ }' uninstall_waits_for_the_agent applies 'the agent applied linux.yaml without'
+    mutant table_left_behind 's/ "\$TABLE_FILE" "\$PLANTED_FILE"\)$/ "$PLANTED_FILE")/' uninstall_removes_all 0
+    mutant ready_wait_without_end 's/^readonly READY_SECONDS=180/readonly READY_SECONDS=180000/' waits_are_the_measured_ones
+    mutant answer_wait_without_end 's/^readonly ANSWER_SECONDS=10/readonly ANSWER_SECONDS=10000/' waits_are_the_measured_ones
+    mutant planted_left_behind 's/ "\$TABLE_FILE" "\$PLANTED_FILE"\)$/ "$TABLE_FILE")/' uninstall_removes_all 0
     MUTATED_FILE=file-integrity-stage.sh
+    mutant stage_sources_unchecked '/^\{ \[ -f "\$TABLE_SOURCE" \]/d' stage_script_refuses table
+    mutant stage_policies_unsummed 's/ policies\/\*\.yaml\)$/)/' stage_script_works
     mutant stage_digest_unchecked '/does not have the pinned SHA-256/d' stage_script_refuses byte
     mutant stage_directory_reused 's/^mkdir -m 0700 -- "\$1" \|\| .*/mkdir -p "$1"/' stage_script_refuses existing
     mutant stage_left_behind '/^trap cleanup EXIT/d' stage_script_refuses byte

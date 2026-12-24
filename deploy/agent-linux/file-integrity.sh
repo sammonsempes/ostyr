@@ -1,11 +1,14 @@
 #!/bin/bash -p
 # Usage: deploy/agent-linux/file-integrity.sh <stage dir>      (as root, on the endpoint, after install.sh with a bundle; the stage is the output of file-integrity-stage.sh)
 #        deploy/agent-linux/file-integrity.sh --uninstall
-# R01FM2: installs the pinned Tetragon as the unit tetragon.service, which feeds the agent's file integrity source. tetragon.pin and tetragon.service beside this
-# script are part of it: the tarball is checked against that pin, not only against the SHA256SUMS of the stage. Everything is read once into a root-only private
-# directory and only that copy is used. A host that cannot run it, and any other Tetragon, is refused by name before anything is written.
-# A marker written last, after the read-back, says what runs: a run that was killed is repaired by the next one. The agent is never stopped or restarted.
-# One flock, in a root-only 0700 directory under /run, serialises runs. AGENT_INSTALL_ROOT (default empty) prefixes every path, tools included, for the test only.
+# R01FM2, R01FM3: installs the pinned Tetragon as the unit tetragon.service with the policies of the watched-path list, then turns the agent's `fim` section on.
+# tetragon.pin and tetragon.service beside this script are part of it: the tarball is checked against that pin, not only against the SHA256SUMS of the stage.
+# Everything is read once into a root-only private directory and only that copy is used. A host that cannot run it, and any other Tetragon, is refused by name
+# before anything is written. The list and the section are placed only once every policy is read back as enabled; else the previous policies are put back.
+# A marker written last says what runs: a run that was killed is repaired by the next one. The agent is never stopped or restarted, it reloads its settings.
+# Two flocks, in root-only 0700 directories under /run: ours, then the one of install.sh, which rewrites linux.yaml too.
+# Exit 0: done; 1: refused, or the previous policies run again; 3: file monitoring is OFF on this host.
+# AGENT_INSTALL_ROOT (default empty) prefixes every path, tools included, for the test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
@@ -36,7 +39,15 @@ readonly CGROUP_MOUNT="$RUN_DIR/cgroup2"
 readonly PID_FILE="$RUN_DIR/tetragon.pid"
 readonly SOCKET_DIR="$DEST/run/ostyr-tetragon"
 readonly LOCK_DIR="$DEST/run/ostyr-file-integrity"
-readonly LOCK_FILE="$LOCK_DIR/lock"
+readonly AGENT_LOCK_DIR="$DEST/run/ostyr-agent-install"
+readonly AGENT_UNIT=ostyr-agent-linux.service
+readonly AGENT_AUDIT="$STATE_DIR/linux-audit.log"
+readonly TABLE_NAME=fim-roles.yaml
+readonly TABLE_FILE="$CONFIG_DIR/$TABLE_NAME"
+readonly PLANTED_FILE="$CONFIG_DIR/fim-planted.tsv"
+readonly FIM_SECTION=$'fim:\n  table: /etc/ostyr/fim-roles.yaml\n  role: homelab\n  planted: /etc/ostyr/fim-planted.tsv'
+readonly FIM_SECTION_LINES=4
+readonly POLICY_NAME_RE='^ostyr-fim[a-z]{0,2}-homelab\.yaml$'
 readonly UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient /run/systemd/generator.early /etc/systemd/system
     /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
     /lib/systemd/system /run/systemd/generator.late)
@@ -47,12 +58,21 @@ readonly MIN_KERNEL_MAJOR=6
 readonly MIN_KERNEL_MINOR=8
 readonly MIN_FREE_KIB=1048576
 readonly MAX_PIN_BYTES=1024
+readonly MAX_SUMS_BYTES=8192
+readonly MAX_TABLE_BYTES=65536
+readonly MAX_POLICY_BYTES=65536
+readonly MAX_POLICIES=24
+readonly MAX_SETTINGS_BYTES=1048576
+readonly MAX_NAMED_FILES=20
 readonly MAX_UNIT_BYTES=8192
 readonly MAX_PID_BYTES=32
 readonly MAX_MEMBERS=1000
 readonly MAX_UNPACKED_BLOCKS=1048576
-readonly READY_SECONDS=60
-readonly STATUS_SECONDS=5
+readonly READY_SECONDS=180
+readonly POLL_SECONDS=2
+readonly ANSWER_SECONDS=10
+readonly RELOAD_SECONDS=60
+readonly OFF_STATUS=3
 readonly MAX_UNMOUNTS=5
 readonly LOG_LINES=20
 readonly LOG_LINE_BYTES=300
@@ -60,6 +80,8 @@ readonly RESTART_WINDOW_SECONDS=40
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 work_dir=""
+config_work=""
+unproven=0
 
 fail() {
     echo "file-integrity: $1" >&2
@@ -70,12 +92,22 @@ quoted() {
     printf '%q' "$1"
 }
 
-cleanup() {
-    if [ -n "$work_dir" ]; then rm -rf --one-file-system -- "$work_dir"; fi
-}
-
 is_present() {
     [ -e "$1" ] || [ -L "$1" ]
+}
+
+restore_policies() {
+    unproven=0
+    if is_present "$config_work/old"; then
+        if is_present "$POLICY_DIR"; then mv -T "$POLICY_DIR" "$config_work/refused"; fi
+        mv -T "$config_work/old" "$POLICY_DIR"
+    fi
+}
+
+cleanup() {
+    if [ "$unproven" -eq 1 ]; then restore_policies; fi
+    if [ -n "$config_work" ]; then rm -rf --one-file-system -- "$config_work"; fi
+    if [ -n "$work_dir" ]; then rm -rf --one-file-system -- "$work_dir"; fi
 }
 
 digest_of() {
@@ -107,15 +139,17 @@ check_directory() {
     { [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c '%u %a' "$1")" = "0 $2" ]; } || fail "$(quoted "$1") is not a root 0$2 directory: another user may have made it, look at it and remove it"
 }
 
+# take_lock <directory> <script that uses it>
 take_lock() {
-    [ ! -L "$LOCK_DIR" ] || fail "$(quoted "$LOCK_DIR") is a symbolic link"
-    [ -e "$LOCK_DIR" ] || mkdir -m 0700 -- "$LOCK_DIR" || [ -d "$LOCK_DIR" ] || fail "cannot create $(quoted "$LOCK_DIR")"
-    check_directory "$LOCK_DIR" 700
-    [ ! -L "$LOCK_FILE" ] || fail "$(quoted "$LOCK_FILE") is a symbolic link"
-    [ -e "$LOCK_FILE" ] || (umask 077 && : >>"$LOCK_FILE") || fail "cannot create $(quoted "$LOCK_FILE")"
-    { [ -f "$LOCK_FILE" ] && [ "$(stat -c '%u %h %a' "$LOCK_FILE")" = '0 1 600' ]; } || fail "$(quoted "$LOCK_FILE") is not a regular root 0600 file with one link"
-    exec 9>>"$LOCK_FILE"
-    /usr/bin/flock -n 9 || fail "another file-integrity.sh is running: run the same command again later"
+    local file="$1/lock" descriptor
+    [ ! -L "$1" ] || fail "$(quoted "$1") is a symbolic link"
+    [ -e "$1" ] || mkdir -m 0700 -- "$1" || [ -d "$1" ] || fail "cannot create $(quoted "$1")"
+    check_directory "$1" 700
+    [ ! -L "$file" ] || fail "$(quoted "$file") is a symbolic link"
+    [ -e "$file" ] || (umask 077 && : >>"$file") || fail "cannot create $(quoted "$file")"
+    { [ -f "$file" ] && [ "$(stat -c '%u %h %a' "$file")" = '0 1 600' ]; } || fail "$(quoted "$file") is not a regular root 0600 file with one link"
+    exec {descriptor}>>"$file"
+    /usr/bin/flock -n "$descriptor" || fail "another $2 is running: run the same command again later"
 }
 
 unit_is_ours() {
@@ -152,6 +186,7 @@ every_leftover() {
     leftovers "$LIBRARY_DIR" d file-integrity 8 "$@"
     leftovers "$(dirname "$UNIT_FILE")" f "$UNIT_NAME" 6 "$@"
     leftovers "$STATE_DIR" f file-integrity.applied 6 "$@"
+    leftovers "$CONFIG_DIR" d file-integrity 8 "$@"
 }
 
 # Every Tetragon, whatever its unit is called, writes its pid here and refuses to start while that pid lives.
@@ -216,17 +251,36 @@ make_work_dir() {
     refuse_unsafe_ancestors "$LIBRARY_DIR"
     every_leftover -exec rm -rf --one-file-system -- {} +
     work_dir="$(mktemp -d "$LIBRARY_DIR/.file-integrity.XXXXXXXX")"
+    make_config_work
+}
+
+# What replaces a file of /etc/ostyr is prepared beside it, so that it takes its place by a rename.
+make_config_work() {
+    config_work="$(mktemp -d "$CONFIG_DIR/.file-integrity.XXXXXXXX")"
 }
 
 copy_stage() {
-    local tarball="$1/$PIN_TARBALL"
+    local tarball="$1/$PIN_TARBALL" name
     { [ ! -L "$tarball" ] && [ -f "$tarball" ] && [ "$(stat -c %s "$tarball")" -eq "$PIN_BYTES" ]; } || fail "the stage does not hold $PIN_TARBALL, a regular file of $PIN_BYTES bytes"
-    check_root_file "$1/SHA256SUMS" "$MAX_PIN_BYTES"
+    check_root_file "$1/SHA256SUMS" "$MAX_SUMS_BYTES"
     check_root_file "$tarball" "$PIN_BYTES"
+    check_root_file "$1/$TABLE_NAME" "$MAX_TABLE_BYTES"
+    find "$1/policies" -mindepth 1 -maxdepth 1 -printf '%f\n' | head -n "$((MAX_POLICIES + 1))" | sort >"$work_dir/names" || fail "the policies of the stage cannot be listed"
+    { [ -s "$work_dir/names" ] && [ "$(wc -l <"$work_dir/names")" -le "$MAX_POLICIES" ]; } || fail "the stage does not hold 1 to $MAX_POLICIES policies"
+    ! grep -Evq "$POLICY_NAME_RE" "$work_dir/names" || fail "the stage holds something other than policies of the role homelab"
     head -c "$((PIN_BYTES + 1))" "$tarball" >"$work_dir/tarball"
     cat "$1/SHA256SUMS" >"$work_dir/sums"
-    printf '%s  %s\n' "$PIN_SHA256" "$PIN_TARBALL" | cmp -s - "$work_dir/sums" || fail "the SHA256SUMS of the stage does not name the pinned tarball: make the stage again"
+    cat "$1/$TABLE_NAME" >"$config_work/$TABLE_NAME"
+    mkdir -m 0755 "$config_work/policies"
+    while read -r name; do
+        check_root_file "$1/policies/$name" "$MAX_POLICY_BYTES"
+        cat "$1/policies/$name" >"$config_work/policies/$name"
+    done <"$work_dir/names"
+    printf '%s  %s\n' "$PIN_SHA256" "$PIN_TARBALL" | cmp -s - <(head -n 1 "$work_dir/sums") || fail "the SHA256SUMS of the stage does not name the pinned tarball: make the stage again"
+    (cd "$config_work" && sha256sum "$TABLE_NAME" policies/*.yaml) | cmp -s - <(tail -n +2 "$work_dir/sums") || fail "the watched-path list or a policy does not match the SHA256SUMS of the stage: make the stage again"
     [ "$(digest_of "$work_dir/tarball")" = "$PIN_SHA256" ] || fail "the tarball does not have the SHA-256 of tetragon.pin"
+    : >"$config_work/fim-planted.tsv"
+    chmod 0600 "$config_work/fim-planted.tsv"
 }
 
 # One line per entry under a tree, itself included: type, owner, group, mode, links of a file, name, then the digest of each file.
@@ -267,9 +321,29 @@ place_unit() {
     fi
 }
 
+tetra_says() {
+    timeout "$ANSWER_SECONDS" "$INSTALL_DIR/tetra" --server-address "unix://$SOCKET_DIR/tetragon.sock" "$@" 2>/dev/null
+}
+
 daemon_answers() {
     local answer
-    answer="$(timeout "$STATUS_SECONDS" "$INSTALL_DIR/tetra" --server-address "unix://$SOCKET_DIR/tetragon.sock" status 2>/dev/null)" && [ "$answer" = "Health Status: running" ]
+    answer="$(tetra_says status)" && [ "$answer" = "Health Status: running" ]
+}
+
+# One line "<name> <state>" for each policy of the daemon, sorted. A table with other columns is a failure, never an empty list.
+loaded_policies() {
+    local listing
+    listing="$(tetra_says tracingpolicy list)" && awk 'NR == 1 && ($2 != "NAME" || $4 != "STATE") { exit 1 } NR > 1 { print $2, $4 }' <<<"$listing" | sort
+}
+
+# The policies of a directory as loaded_policies prints them once they all run: the names of its files, never a number.
+expected_policies() {
+    find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -name '*.yaml' -printf '%f\n' | sed 's/\.yaml$/ enabled/' | sort
+}
+
+last_log_lines() {
+    echo "file-integrity: the last $LOG_LINES log lines of $UNIT_NAME:"
+    { "$JOURNALCTL" -u "$UNIT_NAME" -n "$LOG_LINES" -o cat --no-pager 2>&1 || true; } | tr -c '[:print:]\n' '?' | tail -n "$LOG_LINES" | cut -c "1-$LOG_LINE_BYTES"
 }
 
 # Stopped first, said after: a reader that has gone ends this script at its first line of output.
@@ -277,24 +351,97 @@ stop_and_fail() {
     local stopped=1
     rm -f -- "$MARKER"
     "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0
-    echo "file-integrity: the last $LOG_LINES log lines of $UNIT_NAME:" >&2
-    { "$JOURNALCTL" -u "$UNIT_NAME" -n "$LOG_LINES" -o cat --no-pager 2>&1 || true; } | tr -c '[:print:]\n' '?' | tail -n "$LOG_LINES" | cut -c "1-$LOG_LINE_BYTES" >&2
-    [ "$stopped" -eq 1 ] || fail "$1; it could not be stopped and disabled, do it by hand"
-    fail "$1: it was stopped and disabled, file changes are not seen on this server"
+    last_log_lines >&2
+    if [ "$stopped" -eq 1 ]; then
+        echo "file-integrity: $1: it was stopped and disabled, file monitoring is OFF on this host" >&2
+    else
+        echo "file-integrity: $1; it could not be stopped and disabled, do it by hand: file monitoring is OFF on this host" >&2
+    fi
+    exit "$OFF_STATUS"
 }
 
+# Status 1: the daemon or a policy does not come up (PROBLEM says which). With a policy that does not load the daemon ends and starts in a loop, so a listing that shows an error is kept. A daemon that is not ours alone, or that listens, is stopped at once.
 read_back() {
-    local deadline=$((SECONDS + READY_SECONDS)) ready=0 pid="" sockets
+    local deadline=$((SECONDS + READY_SECONDS)) ready=0 pid="" sockets expected current loaded="" missing
+    expected="$(expected_policies)"
+    PROBLEM="Tetragon does not answer after $READY_SECONDS s"
     while [ "$ready" -eq 0 ] && [ "$SECONDS" -lt "$deadline" ]; do
         pid="$(property MainPID)"
-        if [ "$(property ActiveState)" = active ] && [[ $pid =~ ^[1-9][0-9]*$ ]] && daemon_answers && [ "$(property MainPID)" = "$pid" ]; then ready=1; else sleep 1; fi
+        if current="$(loaded_policies)"; then
+            case "$loaded" in *error*) ;; *) loaded="$current" ;; esac
+            if [ "$(property ActiveState)" = active ] && [[ $pid =~ ^[1-9][0-9]*$ ]] && daemon_answers && [ "$(property MainPID)" = "$pid" ]; then
+                if [ "$current" = "$expected" ]; then ready=1; else PROBLEM="the policies are not the expected ones after $READY_SECONDS s"; fi
+            fi
+        fi
+        [ "$ready" -eq 1 ] || sleep "$POLL_SECONDS"
     done
-    [ "$ready" -eq 1 ] || stop_and_fail "Tetragon does not answer after $READY_SECONDS s"
+    if [ "$ready" -eq 0 ]; then
+        missing="$(comm -3 <(printf '%s\n' "$expected") <(printf '%s\n' "$loaded") | tr -d '\t' | sed '/^$/d' | tr -c '[:print:]\n' '?' | head -n "$MAX_POLICIES" | cut -c "1-$LOG_LINE_BYTES" | tr '\n' ',')"
+        PROBLEM="$PROBLEM (missing or unexpected: ${missing%,})"
+        return 1
+    fi
     [ "$(property FragmentPath)" = "$UNIT_FILE" ] || stop_and_fail "systemd runs another unit file than $UNIT_FILE"
     [ -z "$(property DropInPaths)" ] || stop_and_fail "a drop-in changes $UNIT_NAME"
     sockets="$("$SOCKETS" -H -ltunp)" || stop_and_fail "the listening sockets cannot be read"
     if grep -qE "[(,]pid=$pid," <<<"$sockets"; then stop_and_fail "Tetragon listens on the network"; fi
     READY_PID="$pid"
+}
+
+restart_and_read() {
+    PROBLEM="Tetragon cannot be started"
+    "$SYSTEMCTL" restart "$UNIT_NAME" && read_back
+}
+
+# The policies that ran before this run come back, or none on a first install: the agent's list was not replaced yet, so both still say the same.
+go_back() {
+    local problem="$PROBLEM"
+    rm -f -- "$MARKER"
+    last_log_lines >"$work_dir/log"
+    restore_policies
+    restart_and_read || stop_and_fail "$problem; the previous policies do not come back either: $PROBLEM"
+    cat "$work_dir/log" >&2
+    if [ -n "$(expected_policies)" ]; then
+        fail "$problem: the previous policies run again (pid $READY_PID), the watched-path list and linux.yaml were not changed"
+    else
+        fail "$problem: Tetragon runs without any policy, file changes are not seen on this server, linux.yaml was not changed"
+    fi
+}
+
+# absent, other, or the number of the first line of our own section: one `fim` key, exactly our lines, and nothing of the operator's below them.
+fim_section() {
+    awk -v section="$FIM_SECTION" -v count="$FIM_SECTION_LINES" '
+        /^["'"'"']?fim["'"'"']?[ \t]*:/ { keys++; first = NR }
+        { line[NR] = $0 }
+        END {
+            split(section, wanted, "\n")
+            ours = keys == 1
+            for (i = 1; i <= count; i++) if (line[first + i - 1] != wanted[i]) ours = 0
+            for (i = first + count; i <= NR && line[i] ~ /^[ \t]*(#|$)/; i++);
+            if (line[i] ~ /^[ \t]/) ours = 0
+            print keys == 0 ? "absent" : ours ? first : "other"
+        }
+    ' "$AGENT_CONF"
+}
+
+# place_settings <new content>: linux.yaml by a rename, with the owner and the mode it had; the agent reloads it by itself.
+place_settings() {
+    chmod "$(stat -c %a "$AGENT_CONF")" "$1"
+    chown "$(stat -c %u:%g "$AGENT_CONF")" "$1"
+    mv -fT "$1" "$AGENT_CONF"
+}
+
+# The agent watches linux.yaml only: a new list is seen through its date.
+turn_on_in_agent() {
+    local section
+    section="$(fim_section)"
+    if [ "$section" = absent ]; then
+        { cat "$AGENT_CONF" && if [ -n "$(tail -c 1 "$AGENT_CONF")" ]; then echo; fi && printf '%s\n' "$FIM_SECTION"; } >"$config_work/linux.yaml"
+        place_settings "$config_work/linux.yaml"
+        echo "file-integrity: fim section added to /etc/ostyr/linux.yaml (the agent applies it by live reload)"
+    else
+        if [ "$section" = other ]; then echo "file-integrity: the existing fim section of /etc/ostyr/linux.yaml is not the one of this script: kept as it is, check its table, role and planted"; fi
+        if [ "$1" -eq 1 ]; then touch -- "$AGENT_CONF"; fi
+    fi
 }
 
 write_marker() {
@@ -306,18 +453,42 @@ write_marker() {
     fi
 }
 
-marker_text() {
-    printf 'pin %s\nunit %s\nfiles %s\n.' "$(digest_of "$work_dir/pin")" "$(digest_of "$UNIT_FILE")" "$(tree_state "$INSTALL_DIR" | sha256sum | cut -d ' ' -f 1)"
+daemon_text() {
+    printf 'pin %s\nunit %s\nfiles %s\npolicies %s\n.' "$(digest_of "$work_dir/pin")" "$(digest_of "$UNIT_FILE")" "$(tree_state "$INSTALL_DIR" | sha256sum | cut -d ' ' -f 1)" \
+        "$(tree_state "$POLICY_DIR" | sha256sum | cut -d ' ' -f 1)"
+}
+
+agent_text() {
+    printf 'table %s\nplanted %s\n.' "$(digest_of "$config_work/$TABLE_NAME")" "$(digest_of "$config_work/fim-planted.tsv")"
+}
+
+# is_placed <prepared file> <its place> <mode>
+is_placed() {
+    [ -f "$2" ] && [ "$(stat -c '%u:%g %a %h' "$2")" = "0:0 $3 1" ] && cmp -s "$1" "$2"
+}
+
+name_unknown_policies() {
+    local name
+    find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | head -z -n "$MAX_NAMED_FILES" | while IFS= read -r -d '' name; do
+        if ! grep -qxF -e "$name" "$work_dir/names"; then echo "file-integrity: /etc/ostyr/tetragon-policies/$(quoted "$name") is not in the stage: removed"; fi
+    done || true
+}
+
+# Two renames: a daemon that starts between them finds no directory; the marker is gone, so the next run repairs it.
+exchange_policies() {
+    if is_present "$POLICY_DIR"; then mv -T "$POLICY_DIR" "$config_work/old"; else mkdir -m 0755 "$config_work/old"; fi
+    unproven=1
+    mv -T "$config_work/policies" "$POLICY_DIR"
 }
 
 install_all() {
-    local stage="$1" wanted running text changed=0
+    local stage="$1" wanted running daemon agent path before="" placed=0 changed=0
     refuse_unfit_host
     refuse_foreign_unit
     refuse_other_daemon "nothing was changed"
     [ -d "$stage" ] || fail "the stage $(quoted "$stage") is not a directory"
     stage="$(cd "$stage" && pwd -P)"
-    refuse_unsafe_ancestors "$stage"
+    refuse_unsafe_ancestors "$stage/policies"
     check_root_file "$SCRIPT_DIR/tetragon.pin" "$MAX_PIN_BYTES"
     check_root_file "$SCRIPT_DIR/$UNIT_NAME" "$MAX_UNIT_BYTES"
     refuse_unsafe_ancestors "$STATE_DIR"
@@ -326,6 +497,9 @@ install_all() {
     if is_present "$EXPORT_DIR"; then check_directory "$EXPORT_DIR" 700; fi
     if is_present "$POLICY_DIR"; then check_directory "$POLICY_DIR" 755; fi
     if is_present "$MARKER"; then check_root_file "$MARKER" "$MAX_PIN_BYTES"; fi
+    check_root_file "$AGENT_CONF" "$MAX_SETTINGS_BYTES"
+    [ ! -g "$CONFIG_DIR" ] || fail "/etc/ostyr gives its group to new files (set-group-ID bit): run chmod g-s /etc/ostyr"
+    for path in "$TABLE_FILE" "$PLANTED_FILE"; do [ -L "$path" ] || [ ! -d "$path" ] || fail "$(quoted "$path") is a directory"; done
     make_work_dir
     cat "$SCRIPT_DIR/tetragon.pin" >"$work_dir/pin"
     cat "$SCRIPT_DIR/$UNIT_NAME" >"$work_dir/unit"
@@ -347,22 +521,37 @@ install_all() {
         place_unit
     fi
     is_present "$EXPORT_DIR" || mkdir -m 0700 -- "$EXPORT_DIR"
-    is_present "$POLICY_DIR" || mkdir -m 0755 -- "$POLICY_DIR"
-    text="$(marker_text)"
-    if [ "$changed" -eq 0 ] && [ -f "$MARKER" ] && [ "$(cat "$MARKER" && printf .)" = "$text" ]; then
-        "$SYSTEMCTL" daemon-reload
-        "$SYSTEMCTL" enable --quiet "$UNIT_NAME"
+    if ! is_present "$POLICY_DIR" || [ "$(tree_state "$POLICY_DIR")" != "$(tree_state "$config_work/policies")" ]; then
+        changed=1
+        rm -f -- "$MARKER"
+        if is_present "$POLICY_DIR"; then name_unknown_policies; fi
+        exchange_policies
+    fi
+    daemon="$(daemon_text)"
+    agent="$(agent_text)"
+    if [ -f "$MARKER" ]; then before="$(cat "$MARKER" && printf .)"; fi
+    if is_placed "$config_work/$TABLE_NAME" "$TABLE_FILE" 644 && is_placed "$config_work/fim-planted.tsv" "$PLANTED_FILE" 600 && [ "$before" = "${daemon%.}$agent" ]; then placed=1; else rm -f -- "$MARKER"; fi
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" enable --quiet "$UNIT_NAME"
+    if [ "$changed" -eq 0 ] && [[ $before == "${daemon%.}table "* ]]; then
         if [ "$running" != active ]; then "$SYSTEMCTL" start "$UNIT_NAME" || stop_and_fail "Tetragon cannot be started"; fi
-        read_back
-        echo "file-integrity: Tetragon $PIN_VERSION was already installed, nothing changed (pid $READY_PID)"
+        read_back || go_back
     else
-        "$SYSTEMCTL" daemon-reload
-        "$SYSTEMCTL" enable --quiet "$UNIT_NAME"
         if [ "$running" = active ]; then echo "file-integrity: Tetragon restarts, file changes are not seen for about $RESTART_WINDOW_SECONDS s"; fi
-        "$SYSTEMCTL" restart "$UNIT_NAME" || stop_and_fail "Tetragon cannot be started"
-        read_back
-        write_marker "${text%.}"
-        echo "file-integrity: Tetragon $PIN_VERSION runs (pid $READY_PID), no listening socket, no policy loaded by this script"
+        restart_and_read || go_back
+        changed=1
+    fi
+    unproven=0
+    if [ "$placed" -eq 0 ]; then
+        mv -fT "$config_work/$TABLE_NAME" "$TABLE_FILE"
+        mv -fT "$config_work/fim-planted.tsv" "$PLANTED_FILE"
+    fi
+    turn_on_in_agent "$((1 - placed))"
+    if [ "$placed" -eq 0 ]; then write_marker "${daemon%.}${agent%.}"; fi
+    if [ "$changed" -eq 0 ]; then
+        echo "file-integrity: Tetragon $PIN_VERSION was already installed, it was not restarted (pid $READY_PID), $(wc -l <"$work_dir/names") policies enabled"
+    else
+        echo "file-integrity: Tetragon $PIN_VERSION runs (pid $READY_PID), no listening socket, $(wc -l <"$work_dir/names") policies enabled"
     fi
 }
 
@@ -375,18 +564,41 @@ unmount_cgroup() {
     ! "$FINDMNT" -rn -o TARGET --mountpoint "$CGROUP_MOUNT" >/dev/null || fail "$CGROUP_MOUNT is still mounted: nothing below $RUN_DIR was removed, unmount it and run --uninstall again"
 }
 
+# The section goes first and the agent is waited for: with it, the agent would report the end of the daemon as a loss of its sensor.
+turn_off_in_agent() {
+    local first="$1" size=0 deadline applied=0
+    if [ -f "$AGENT_AUDIT" ] && [ ! -L "$AGENT_AUDIT" ]; then size="$(stat -c %s "$AGENT_AUDIT")"; fi
+    make_config_work
+    sed "$first,$((first + FIM_SECTION_LINES - 1))d" "$AGENT_CONF" >"$config_work/linux.yaml"
+    place_settings "$config_work/linux.yaml"
+    if [ "$("$SYSTEMCTL" show -P ActiveState "$AGENT_UNIT")" = active ]; then
+        deadline=$((SECONDS + RELOAD_SECONDS))
+        while [ "$applied" -eq 0 ] && [ "$SECONDS" -lt "$deadline" ]; do
+            if tail -c "+$((size + 1))" "$AGENT_AUDIT" 2>/dev/null | grep '"action":"config\.reload",.*agent_linux\.fim_role' >/dev/null; then applied=1; else sleep 1; fi
+        done
+        if [ "$applied" -eq 1 ]; then echo "file-integrity: the agent applied linux.yaml without the fim section"; else echo "file-integrity: the agent did not say within $RELOAD_SECONDS s that it applied linux.yaml: it may report that its sensor stopped"; fi
+    fi
+}
+
 uninstall_all() {
-    local path found=0
-    local -a paths=("$RUN_DIR" "$SOCKET_DIR" "$INSTALL_DIR" "$POLICY_DIR" "$EXPORT_DIR" "$MARKER")
+    local path found=0 section=absent
+    local -a paths=("$RUN_DIR" "$SOCKET_DIR" "$INSTALL_DIR" "$POLICY_DIR" "$EXPORT_DIR" "$MARKER" "$TABLE_FILE" "$PLANTED_FILE")
     refuse_foreign_unit
     refuse_other_daemon "nothing was changed"
     for path in "$UNIT_FILE" "${paths[@]}"; do if is_present "$path"; then found=1; fi; done
     if [ -n "$(every_leftover)" ]; then found=1; fi
+    if is_present "$AGENT_CONF"; then
+        check_root_file "$AGENT_CONF" "$MAX_SETTINGS_BYTES"
+        section="$(fim_section)"
+        [ "$section" = absent ] || found=1
+    fi
     if [ "$found" -eq 0 ]; then
         echo "file-integrity: nothing to remove"
         return 0
     fi
     for path in "$LIBRARY_DIR" "$CONFIG_DIR" "$STATE_DIR"; do if is_present "$path"; then refuse_unsafe_ancestors "$path"; fi; done
+    [ "$section" != other ] || fail "the fim section of /etc/ostyr/linux.yaml is not the one of this script: it was kept and nothing was removed; remove it first, its files go with this command"
+    [ "$section" = absent ] || turn_off_in_agent "$section"
     if is_present "$UNIT_FILE"; then "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME"; fi
     if [ "$(property MainPID)" != 0 ]; then "$SYSTEMCTL" stop "$UNIT_NAME"; fi
     rm -f -- "$UNIT_FILE"
@@ -401,7 +613,7 @@ uninstall_all() {
     [ "$(property LoadState)" = not-found ] || fail "systemd still knows $UNIT_NAME"
     [ "$(property MainPID)" = 0 ] || fail "a Tetragon process is left"
     [ -z "$(find "$DEST/proc" -mindepth 2 -maxdepth 2 -path '*/[0-9]*/exe' -lname "$INSTALL_DIR/*" -print -quit 2>/dev/null)" ] || fail "a process of $INSTALL_DIR is left"
-    echo "file-integrity: Tetragon is removed, with its unit, its files, its policies and its export file"
+    echo "file-integrity: Tetragon is removed, with its unit, its files, its policies, its export file, the watched-path list and the fim section"
 }
 
 { [ $# -eq 1 ] && [ -n "$1" ]; } || fail "$USAGE"
@@ -409,5 +621,6 @@ uninstall_all() {
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 refuse_unsafe_ancestors "$SCRIPT_DIR"
 trap cleanup EXIT
-take_lock
+take_lock "$LOCK_DIR" file-integrity.sh
+take_lock "$AGENT_LOCK_DIR" install.sh
 if [ "$1" = --uninstall ]; then uninstall_all; else install_all "$1"; fi
