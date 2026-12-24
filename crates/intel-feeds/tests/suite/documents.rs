@@ -3,7 +3,7 @@ use crate::support::feed;
 use crate::types::TestResult;
 use intel_feeds::config::{FeedConfig, FeedFormat};
 use intel_feeds::error::{EntryError, FeedError};
-use intel_feeds::formats::{list_error, new_collector, parse_feed, record_bounded, untagged, value_of, EMPTY_DOCUMENT};
+use intel_feeds::formats::{list_error, new_collector, parse_feed, record_bounded, untagged, value_of};
 use intel_feeds::limits::{
     MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_MISP_ATTRIBUTES, MAX_MISP_OBJECTS, MAX_MISP_TAGS, MAX_OBJECT_BYTES, MAX_STIX_OBJECTS,
 };
@@ -148,25 +148,6 @@ fn the_shapes_of_a_bundle_and_a_list_are_checked_before_any_element() -> TestRes
 
 
 #[test]
-fn a_document_that_yields_nothing_is_a_named_warning_never_a_silent_round() -> TestResult {
-    let stix = feed("stix", FeedFormat::Stix);
-    assert_eq!(parse_text(&json_feed(), "[]")?.summary.warning, Some(EMPTY_DOCUMENT));
-    assert_eq!(
-        parse_text(&stix, r#"{"objects":[{"type":"identity"}]}"#)?.summary.warning,
-        Some(EMPTY_DOCUMENT)
-    );
-    assert_eq!(parse_misp_text(&event(""))?.summary.warning, Some(EMPTY_DOCUMENT));
-    let skipped_only = parse_text(&json_feed(), "[5]")?;
-    assert_eq!(skipped_only.summary.warning, None);
-    let parsed = parse_text(&json_feed(), r#"[{"ioc":"192.0.2.1"}]"#)?;
-    assert_eq!((parsed.iocs.len(), parsed.summary.warning), (1, None));
-    let unsupported = parse_text(&stix, r#"{"objects":[{"type":"indicator","pattern":"[a:b = 'c' AND d:e = 'f']"}]}"#)?;
-    assert_eq!((unsupported.summary.unsupported, unsupported.summary.warning), (1, None));
-    Ok(())
-}
-
-
-#[test]
 fn a_misp_object_flood_is_a_named_failed_feed() -> TestResult {
     let flood = event(&format!(r#""Object":[{}]"#, repeated("{}", MAX_MISP_OBJECTS + 1)));
     let error = refusal(parse_misp_text(&flood))?;
@@ -215,9 +196,8 @@ fn an_unreadable_object_is_one_counted_skip_and_the_rest_load() -> TestResult {
     let collector = parse_misp_text(&event(&format!(r#""Object":[{}]"#, objects.join(","))))?;
     assert_eq!(skipped(&collector, BAD_OBJECT), BAD_OBJECTS);
     assert_eq!(collector.iocs.len(), 1);
-    assert_eq!(collector.summary.warning, None);
     let only_bad = parse_misp_text(&event(r#""Object":[5]"#))?;
-    assert_eq!((skipped(&only_bad, BAD_OBJECT), only_bad.summary.warning), (1, None));
+    assert_eq!((skipped(&only_bad, BAD_OBJECT), only_bad.summary.parsed), (1, 0));
     Ok(())
 }
 

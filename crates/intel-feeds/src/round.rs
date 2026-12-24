@@ -10,7 +10,7 @@ use crate::run::{ingest, merge_collected, raise_held};
 use crate::sample::bounded_text;
 use crate::taxii::PollOutcome;
 use crate::types::{ClockFn, CursorKey, Cursors, LoadFn, OpenFn, PollFn, StoredFn};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
@@ -111,6 +111,16 @@ pub fn log_early_stop(feed: &FeedConfig, outcome: &PollOutcome) {
 }
 
 
+/// `reason=count` for each skip reason, fixed keys only: a sample holds feed text and never gets here.
+pub fn skips_by_reason(skipped: &BTreeMap<&'static str, u64>) -> String {
+    skipped
+        .iter()
+        .map(|(reason, count)| format!("{reason}={count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+
 pub fn log_feed(summary: &FeedSummary) {
     let skipped: u64 = summary.skipped.values().sum();
     let (feed, parsed, expired, duplicates) = (summary.feed.as_str(), summary.parsed, summary.expired, summary.duplicates);
@@ -119,7 +129,8 @@ pub fn log_feed(summary: &FeedSummary) {
         None => info!(feed, parsed, skipped, expired, duplicates, "intel feed read"),
     }
     if let Some(warning) = summary.warning {
-        warn!(feed, warning, "intel feed warning");
+        let (unsupported, skips) = (summary.unsupported, skips_by_reason(&summary.skipped));
+        warn!(feed, warning, parsed, expired, unsupported, skips, "intel feed warning");
     }
 }
 
