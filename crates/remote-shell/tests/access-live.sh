@@ -51,7 +51,7 @@ plan_failures=0
 for name in pending count requester command; do variable="${name}_plan"; check "the $name plan was captured" 1 "$(grep -c 'Index' <<<"${!variable}" | awk '{print ($1 > 0) ? 1 : 0}')"; done
 check "pending list plan rides remote_shell_requests_pending_kind" 1 "$(grep -c 'remote_shell_requests_pending_kind' <<<"$pending_plan" | awk '{print ($1 > 0) ? 1 : 0}')"
 check "pending list reads under 50 buffers" 1 "$(awk -v n="$(buffers_of "$pending_plan")" 'BEGIN {print (n < 50) ? 1 : 0}')"
-check "tenant count has the created_at range on every kind arm" 3 "$(grep -c "Index Cond: ((tenant = 'big'::text) AND (kind = '[a-z]*'::text) AND (created_at >" <<<"$count_plan")"
+check "tenant count has the created_at range on every kind arm" 4 "$(grep -c "Index Cond: ((tenant = 'big'::text) AND (kind = '[a-z]*'::text) AND (created_at >" <<<"$count_plan")"
 check "tenant count reads under 50 buffers" 1 "$(awk -v n="$(buffers_of "$count_plan")" 'BEGIN {print (n < 50) ? 1 : 0}')"
 check "command pending list rides remote_shell_requests_pending_kind" 1 "$(grep -c 'remote_shell_requests_pending_kind' <<<"$command_plan" | awk '{print ($1 > 0) ? 1 : 0}')"
 check "command pending list reads under 50 buffers" 1 "$(awk -v n="$(buffers_of "$command_plan")" 'BEGIN {print (n < 50) ? 1 : 0}')"

@@ -156,7 +156,7 @@ A systemd timer on the server starts `/usr/local/bin/ostyr-stack-watch` every mi
 | a restart loop, a stopped or missing container | 35 min |
 | Docker does not answer (`(docker)`) | 11 min |
 
-A failure is told once, again each day while it lasts, and `healthy again` after 30 steady minutes. After an upgrade nothing is told while the services migrate for less than 35 minutes, except `detection`, which an upgrade over 16 minutes can report while it works. One bad reading between minute 35 and minute 43 after an upgrade of 13 minutes (a Docker restart) is reported at once for all those services together.
+A failure is told once, again each day while it lasts, and `healthy again` after 30 steady minutes. After an upgrade nothing is told while the services migrate for less than 35 minutes, except `detection`, which an upgrade over 16 minutes can report while it works, and an old `attackpaths` that still runs meanwhile, after about 14 minutes, if its hourly round falls in the migration and its database calls keep failing or waiting: the second `up -d` of the upgrade replaces it. One bad reading between minute 35 and minute 43 after an upgrade of 13 minutes (a Docker restart) is reported at once for all those services together.
 
 **Settings**: `config/stack-watch.yaml`, in Git, read again every minute, so a change applies within a minute and nothing is restarted. A file that is refused keeps the last accepted settings and is reported as `(settings)` after 35 minutes; `journalctl -u ostyr-stack-watch.service` names the reason at once.
 
@@ -184,6 +184,8 @@ A failure is told once, again each day while it lasts, and `healthy again` after
 - Programs outside the compose project: agents, site collector, OpenCanary.
 - **While `oncall` hangs, no security alert is sent and nobody knows it for about 65 minutes**; `hunt` and `sla`, 100 minutes. The alerts stay in the outbox and go out when it is back.
 - Whoever can write the settings file can silence the watch (root only, and the change is in the journal).
+- A container that root starts with the three labels `com.docker.compose.project=ostyr`, `com.docker.compose.oneoff=False` and `com.docker.compose.service=<name>` hides a stopped service of that name while it runs. Only root can start one.
+- `./stack-watch.sh` killed with SIGKILL during the first installation leaves the timer disabled: run it again. Any other interruption, a lost connection included, leaves the timer active.
 - If you enable `systemd-time-wait-sync`, a clock that never synchronises holds the timer, silently.
 
 **To remove it**: `systemctl disable --now ostyr-stack-watch.timer`, delete `/usr/local/bin/ostyr-stack-watch`, `/etc/systemd/system/ostyr-stack-watch.service` and `/etc/systemd/system/ostyr-stack-watch.timer`, then `systemctl daemon-reload`.

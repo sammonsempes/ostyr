@@ -1,10 +1,12 @@
 use crate::types::Failure;
 use core_pg::scope::tenant_of;
 use remote_shell::access_api::append_record;
-use remote_shell::access_api_model::{AccessBackend, ApproveInput, NewAccess, PendingInput};
+use remote_shell::access_api_model::{AccessBackend, ApproveInput, NewAccess, NewDeployment, PendingInput};
 use remote_shell::approval::request_kind_of;
 use remote_shell::command_request::command_page_of;
 use remote_shell::command_request_model::CommandPendingPage;
+use remote_shell::deployment_request::{check_new_deployment, DEPLOYMENT_TICKET};
+use remote_shell::deployment_request_model::NewDeploymentRequest;
 use remote_shell::error::{ApprovalError, RequestError};
 use remote_shell::open::Approval;
 use remote_shell::request::kind_token;
@@ -37,7 +39,9 @@ pub struct Stored {
 pub struct Fake {
     pub rows: Mutex<Vec<Stored>>,
     pub approvals: Mutex<Vec<(String, String, String)>>,
+    pub digests: Mutex<BTreeMap<(String, String), String>>,
     pub create_calls: AtomicUsize,
+    pub create_deployment_calls: AtomicUsize,
     pub approve_calls: AtomicUsize,
     pub pending_calls: AtomicUsize,
     pub command_pending_calls: AtomicUsize,
@@ -117,6 +121,46 @@ pub fn create_row(fake: &Fake, tenant: &str, new: &NewAccess, now: i64, created_
         asset: &new.asset,
         ticket: &new.ticket,
     })?;
+    store_row(fake, tenant, new, now, created_at)
+}
+
+
+pub fn create_deployment_fn(shared: &Arc<Fake>) -> remote_shell::types::CreateDeploymentFn {
+    let fake = Arc::clone(shared);
+    Arc::new(move |scope, new: NewDeployment, now| {
+        fake.create_deployment_calls.fetch_add(1, Ordering::SeqCst);
+        let created_at = fake.time_override.lock().ok().and_then(|held| *held).unwrap_or(now);
+        let outcome = match failure_of(&fake) {
+            Some(failure) => Err(RequestError::Store(failure())),
+            None => create_deployment_row(&fake, tenant_of(&scope), &new, now, created_at),
+        };
+        Box::pin(ready(outcome))
+    })
+}
+
+
+pub fn create_deployment_row(fake: &Fake, tenant: &str, new: &NewDeployment, now: i64, created_at: i64) -> Result<CreatedRequest, RequestError> {
+    check_new_deployment(&NewDeploymentRequest {
+        requester: &new.requester,
+        deployment: &new.deployment,
+        digest: &new.digest,
+    })?;
+    let row = NewAccess {
+        requester: new.requester.clone(),
+        kind: RequestKind::Deployment,
+        asset: new.deployment.clone(),
+        ticket: DEPLOYMENT_TICKET.to_owned(),
+    };
+    let created = store_row(fake, tenant, &row, now, created_at)?;
+    fake.digests
+        .lock()
+        .map_err(|_poisoned| RequestError::NotAvailable)?
+        .insert((tenant.to_owned(), created.request_id.clone()), new.digest.clone());
+    Ok(created)
+}
+
+
+pub fn store_row(fake: &Fake, tenant: &str, new: &NewAccess, now: i64, created_at: i64) -> Result<CreatedRequest, RequestError> {
     let mut rows = fake.rows.lock().map_err(|_poisoned| RequestError::NotAvailable)?;
     let mine = rows
         .iter()
@@ -294,6 +338,7 @@ pub fn command_pending_fn(shared: &Arc<Fake>) -> remote_shell::types::CommandPen
 pub fn memory_backend(shared: &Arc<Fake>) -> AccessBackend {
     AccessBackend {
         create: create_fn(shared),
+        create_deployment: create_deployment_fn(shared),
         approve: approve_fn(shared),
         pending: pending_fn(shared),
         command_pending: command_pending_fn(shared),

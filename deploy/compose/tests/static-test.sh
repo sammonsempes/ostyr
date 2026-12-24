@@ -1860,7 +1860,7 @@ services_with_policy() {
 watch_expects_every_service() {
     local expected
     expected="$(awk '/^expected:$/ {inside = 1; next} /^[^ ]/ {inside = 0} inside && /^  - [a-z]+$/ {print $2}' "$WATCH_FILE")"
-    [[ -n "$expected" && "$(LC_ALL=C sort <<<"$expected")" == "$(services_with_policy 1)" ]]
+    [[ "$(grep -c '^expected:' "$WATCH_FILE")" -eq 1 && "$(grep -c '^ignored:' "$WATCH_FILE")" -eq 1 && -n "$expected" && "$(LC_ALL=C sort <<<"$expected")" == "$(services_with_policy 1)" ]]
 }
 
 long_running_services_restart() {

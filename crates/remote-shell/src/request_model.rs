@@ -1,9 +1,10 @@
-/// What the request opens: a shell, a remote desktop, or a signed command to an agent.
+/// What the request opens: a shell, a remote desktop, a signed command to an agent, or the advance of a deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     Shell,
     Desktop,
     Command,
+    Deployment,
 }
 
 

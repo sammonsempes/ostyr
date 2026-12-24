@@ -47,6 +47,18 @@ pub const COMMAND_APPROVER: &str = "command-approver";
 pub const SECOND_COMMAND_APPROVER: &str = "second-command-approver";
 
 
+pub const DEPLOYMENT_RUNNER: &str = "deployment-runner";
+
+
+pub const SECOND_DEPLOYMENT_RUNNER: &str = "second-deployment-runner";
+
+
+pub const DEPLOYMENT_READER: &str = "deployment-reader";
+
+
+pub const ANALYST: &str = "analyst-only";
+
+
 pub const TOTP_SECRET_FILL: u8 = 9;
 
 
@@ -156,6 +168,8 @@ pub fn roles() -> Vec<CustomRole> {
         role("desktop-approver", &["remote_desktop.approve"]),
         role("command-requester", &["command.request"]),
         role("command-approver", &["command.approve"]),
+        role("deployment-runner", &["deployment.run"]),
+        role("deployment-reader", &["deployment.read"]),
     ]
 }
 
@@ -172,6 +186,10 @@ pub fn accounts() -> Vec<(&'static str, Vec<&'static str>)> {
         (DUAL, vec!["shell-requester", "shell-approver", "desktop-requester", "desktop-approver"]),
         (SHELL_ONLY, vec!["shell-requester", "shell-approver"]),
         (NOBODY, vec!["reader"]),
+        (DEPLOYMENT_RUNNER, vec!["deployment-runner", "shell-requester"]),
+        (SECOND_DEPLOYMENT_RUNNER, vec!["deployment-runner"]),
+        (DEPLOYMENT_READER, vec!["deployment-reader"]),
+        (ANALYST, vec!["analyst"]),
     ]
 }
 

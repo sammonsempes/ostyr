@@ -100,11 +100,14 @@ start)
     ;;
 enable)
     [ "$mode" != enablefails ] || exit 1
-    [ -e "$here/units/$3" ] || { echo "Failed to enable unit: Unit file $3 does not exist." >&2; exit 1; }
+    unit="${!#}"
+    [ -e "$here/units/$unit" ] || { echo "Failed to enable unit: Unit file $unit does not exist." >&2; exit 1; }
+    before="$(read_fact enabled disabled)"
     [ "$mode" = disabled ] || fact enabled enabled
+    [ "$before" = enabled ] || [ "$2" = --quiet ] || echo "Created symlink /etc/systemd/system/timers.target.wants/$unit -> /etc/systemd/system/$unit." >&2
     fact timer_starts "$(($(read_fact timer_starts 0) + 1))"
-    [ "$(read_fact timer_starts 0)" -le 5 ] || { fact "active.$3" failed; echo 'Job failed. See "journalctl -xe" for details.' >&2; exit 1; }
-    [ "$mode" = inactive ] || fact "active.$3" active
+    [ "$(read_fact timer_starts 0)" -le 5 ] || { fact "active.$unit" failed; echo 'Job failed. See "journalctl -xe" for details.' >&2; exit 1; }
+    [ "$mode" = inactive ] || fact "active.$unit" active
     ;;
 is-enabled) state="$(read_fact enabled disabled)"; echo "$state"; [ "$state" = enabled ] ;;
 is-active) state="$(read_fact "active.$2" inactive)"; echo "$state"; [ "$state" = active ] || exit 3 ;;
@@ -186,7 +189,7 @@ changing_calls() {
     grep -vE '^systemctl (show|is-enabled|is-active|reset-failed) ' "$work/order.log" | tr '\n' ';'
 }
 
-readonly EXPECTED_CALLS='systemctl stop ostyr-stack-watch.timer;systemctl stop ostyr-stack-watch.service;systemctl daemon-reload;systemctl start ostyr-stack-watch.service;systemctl enable --now ostyr-stack-watch.timer;'
+readonly EXPECTED_CALLS='systemctl stop ostyr-stack-watch.timer;systemctl stop ostyr-stack-watch.service;systemctl daemon-reload;systemctl start ostyr-stack-watch.service;systemctl enable --quiet --now ostyr-stack-watch.timer;'
 
 first_run() {
     local ok=0 log
@@ -410,10 +413,49 @@ tolerated_results() {
 
 other_results_fail() {
     local ok=0 entry
-    for entry in 'code1@@ExecMainStatus=1 ' 'code5@@ExecMainStatus=5 ' 'code243@@ExecMainStatus=243 ' 'timeout@@Result=timeout ' 'signal3@@Result=signal ' 'hang@@systemctl start: 124' 'reload@@stack-watch: '; do
+    for entry in 'code1@@ExecMainStatus=1 ' 'code5@@ExecMainStatus=5 ' 'code243@@ExecMainStatus=243 ' 'timeout@@Result=timeout ' 'signal3@@Result=signal ' 'hang@@systemctl start: 124'; do
         fresh
         fails_with_the_timer_on "${entry%%@@*}" "${entry#*@@}" || ok=1
     done
+    [[ "$ok" -eq 0 ]]
+}
+
+failed_reload_is_named() {
+    local ok=0
+    fresh
+    fails_with_the_timer_on reload 'systemctl daemon-reload failed' || ok=1
+    fresh
+    run_watch >/dev/null || return 1
+    sed -i '/^NoNewPrivileges=/d' "$work/units/ostyr-stack-watch.service" "$work/sys/loaded.service"
+    fails_with_the_timer_on reload 'systemctl daemon-reload failed' || ok=1
+    files_are_installed || ok=1
+    ! grep -q '^NoNewPrivileges=' "$work/sys/loaded.service" || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+run_without_a_reader() {
+    local writer reader status=0
+    mkfifo "$work/closed"
+    exec {reader}<>"$work/closed"
+    exec {writer}>"$work/closed"
+    exec {reader}>&-
+    env --default-signal=PIPE "$clone/stack-watch.sh" >&"$writer" 2>&1 {writer}>&- || status=$?
+    exec {writer}>&-
+    rm "$work/closed"
+    printf '%s' "$status" >"$work/closed.status"
+}
+
+closed_output_leaves_the_timer_on() {
+    local ok=0
+    fresh
+    run_without_a_reader
+    timer_is_on && files_are_installed || { printf 'the timer is off after a first run nobody reads\n' >&2; ok=1; }
+    [[ "$(cat "$work/closed.status")" -eq 141 ]] || ok=1
+    fresh
+    printf 'broken: 1\n' >>"$clone/config/stack-watch.yaml"
+    run_without_a_reader
+    timer_is_on || { printf 'the timer is off after a failure nobody reads\n' >&2; ok=1; }
+    [[ "$(cat "$work/closed.status")" -eq 141 ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -503,7 +545,8 @@ interrupted_run_leaves_the_timer_on() {
 production_values_are_pinned() {
     local line
     for line in 'readonly BIN_DIR=/usr/local/bin' 'readonly INSTALLED_BIN=/usr/local/bin/ostyr-stack-watch' 'readonly UNIT_DIR=/etc/systemd/system' 'readonly STATE_FILE=/run/ostyr-stack-watch/state.json' \
-        'readonly SYSTEMCTL=/usr/bin/systemctl' 'readonly SYSTEMD_RUN_DIR=/run/systemd/system' 'readonly SYSTEMCTL_TIMEOUT_SECONDS=120' 'readonly TIMEOUT_BIN=/usr/bin/timeout'; do
+        'readonly SYSTEMCTL=/usr/bin/systemctl' 'readonly SYSTEMD_RUN_DIR=/run/systemd/system' 'readonly SYSTEMCTL_TIMEOUT_SECONDS=120' 'readonly TIMEOUT_BIN=/usr/bin/timeout' \
+        'readonly SYSTEMCTL_KILL_SECONDS=10' '    "$TIMEOUT_BIN" --kill-after="$SYSTEMCTL_KILL_SECONDS" "$SYSTEMCTL_TIMEOUT_SECONDS" "$SYSTEMCTL" "$@"' '    refuse_unsafe_directory / || return 1'; do
         [[ "$(grep -cxF -- "$line" "$SCRIPT_UNDER_TEST")" -eq 1 ]] || return 1
     done
     [[ "$(grep -c '"\$SYSTEMCTL"' "$SCRIPT_UNDER_TEST")" -eq 1 ]]
@@ -527,7 +570,9 @@ readonly TIMER_ON="a timer that is not enabled and active fails"
 readonly SETTINGS="a refused settings file and an empty expected list fail, over an older good state too"
 readonly STOPPED="a run of the old settings is stopped first, and a unit that cannot be stopped fails"
 readonly INTERRUPTED="an interrupted run and a failed write leave the timer on and no temporary file"
-readonly PINNED="the production paths and the time limit are pinned"
+readonly RELOAD="a failed daemon-reload is named, on a first run and on an upgrade"
+readonly UNREAD="a run whose output nobody reads leaves the timer on, after a failure too"
+readonly PINNED="the production paths, the time limits and the check of / are pinned"
 
 run_checks() {
     setup
@@ -542,6 +587,8 @@ run_checks() {
     expect "$CALLER" arguments_and_caller_are_checked
     expect "$TOLERATED" tolerated_results
     expect "$OTHERS" other_results_fail
+    expect "$RELOAD" failed_reload_is_named
+    expect "$UNREAD" closed_output_leaves_the_timer_on
     expect "$RERUNS" reruns_in_a_row_keep_the_timer
     expect "$STALE" stale_result_is_not_read
     expect "$COMMAND" command_is_read_back
@@ -589,7 +636,7 @@ run_mutants() {
     run_mutant unit_credential_removed "$FIRST" $'LoadCredential=discord:$WEBHOOK_FILE\n' ''
     run_mutant timer_slower "$FIRST" 'OnCalendar=minutely' 'OnCalendar=hourly'
     run_mutant timer_accuracy_dropped "$FIRST" $'AccuracySec=5s\n' ''
-    run_mutant order_start_before_reload "$FIRST" 'systemctl_bounded daemon-reload && read_back_command && run_once && read_back_state' 'run_once && systemctl_bounded daemon-reload && read_back_command && read_back_state'
+    run_mutant order_start_before_reload "$FIRST" 'reload_units && read_back_command && run_once && read_back_state' 'run_once && reload_units && read_back_command && read_back_state'
     run_mutant order_enable_first "$FIRST" $'refresh_and_run || outcome=1\n' $'enable_timer || true\nrefresh_and_run || outcome=1\n'
     run_mutant binary_mode_wide "$FIRST" 'install_file "$INSTALLED_BIN" 755' 'install_file "$INSTALLED_BIN" 777'
     run_mutant identical_rewritten "$SECOND" 'if [ -f "$destination" ] && "$@" | cmp' 'if false && "$@" | cmp'
@@ -628,6 +675,13 @@ run_mutants() {
     run_mutant code_prefix_accepted "$OTHERS" 'grep -qx "ExecMainStatus=$watch_status"' 'grep -q "ExecMainStatus=.*$watch_status"'
     run_mutant signal_accepted "$OTHERS" "grep -qx 'Result=exit-code' <<<\"\$facts\" && grep -qx 'ExecMainCode=1' <<<\"\$facts\"" 'true'
     run_mutant start_unbounded "$PINNED" 'readonly SYSTEMCTL_TIMEOUT_SECONDS=120' 'readonly SYSTEMCTL_TIMEOUT_SECONDS=120000'
+    run_mutant kill_after_removed "$PINNED" ' --kill-after="$SYSTEMCTL_KILL_SECONDS"' ''
+    run_mutant kill_after_longer "$PINNED" 'readonly SYSTEMCTL_KILL_SECONDS=10' 'readonly SYSTEMCTL_KILL_SECONDS=10000'
+    run_mutant root_unchecked "$PINNED" $'    refuse_unsafe_directory / || return 1\n' ''
+    run_mutant reload_failure_ignored "$RELOAD" 'reload_units && read_back_command' '{ reload_units || true; } && read_back_command'
+    run_mutant reload_failure_unnamed "$RELOAD" $'        say "systemctl daemon-reload failed: systemd would still run the units of the earlier installation"\n' ''
+    run_mutant enable_prints "$UNREAD" 'enable --quiet --now' 'enable --now'
+    run_mutant unread_failure_without_trap "$UNREAD" $'trap enable_timer EXIT\n' $'\n'
     run_mutant start_failure_ignored "$OTHERS" '|| start_status=$?' '|| true'
     run_mutant timer_limit_kept "$RERUNS" 'systemctl_bounded reset-failed "$TIMER" 2>/dev/null || true' 'true'
     run_mutant stale_result_kept "$STALE" 'systemctl_bounded reset-failed "$SERVICE" 2>/dev/null || true' 'true'

@@ -1,16 +1,17 @@
 use crate::access_api_model::{
-    AccessBackend, ApproveBody, ApproveInput, ApprovedView, Caller, CommandPendingListView, CommandPendingView, CreateBody, CreatedView, NewAccess,
-    PendingInput, PendingListView, PendingView, Refusal,
+    AccessBackend, ApproveBody, ApproveInput, ApprovedView, Caller, CommandPendingListView, CommandPendingView, CreateBody, CreatedView,
+    DeploymentBody, DeploymentCreatedView, NewAccess, NewDeployment, PendingInput, PendingListView, PendingView, Refusal,
 };
 use crate::api::{rfc3339, scope_of};
-use crate::approval::request_kind_of;
+use crate::approval::{check_approvable, request_kind_of};
 use crate::command_request_model::{CommandPendingPage, CommandRow};
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::{permissions_of, AccessKind};
 use crate::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
 use crate::request_model::{PendingPage, RequestRow};
 use crate::step_up_api::{
-    desktop_step_up_begin, desktop_step_up_complete, shell_step_up_begin, shell_step_up_complete, StepUpDoc, DESKTOP_STEP_UP_BEGIN_PATH,
+    deployment_step_up_begin, deployment_step_up_complete, desktop_step_up_begin, desktop_step_up_complete, shell_step_up_begin,
+    shell_step_up_complete, StepUpDoc, DEPLOYMENT_STEP_UP_BEGIN_PATH, DEPLOYMENT_STEP_UP_COMPLETE_PATH, DESKTOP_STEP_UP_BEGIN_PATH,
     DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH,
 };
 use axum::body::{to_bytes, Body, Bytes};
@@ -59,6 +60,9 @@ pub const COMMAND_APPROVE_PATH: &str = "/access-requests/command/{id}/approve";
 
 
 pub const COMMAND_PENDING_PATH: &str = "/access-requests/command/pending";
+
+
+pub const DEPLOYMENT_PATH: &str = "/access-requests/deployment";
 
 
 pub const DIGEST_PREFIX_CHARS: usize = 12;
@@ -155,7 +159,8 @@ pub const INTERNAL: Refusal = Refusal {
         desktop_approve,
         desktop_pending,
         command_approve,
-        command_pending
+        command_pending,
+        deployment_create
     ),
     components(schemas(
         CreateBody,
@@ -165,7 +170,9 @@ pub const INTERNAL: Refusal = Refusal {
         PendingView,
         PendingListView,
         CommandPendingView,
-        CommandPendingListView
+        CommandPendingListView,
+        DeploymentBody,
+        DeploymentCreatedView
     ))
 )]
 pub struct AccessDoc;
@@ -198,10 +205,12 @@ pub fn refusal_of_store(error: &StoreError) -> Refusal {
 }
 
 
-/// A bad asset or ticket is the caller's 400; a refused requester identity is a 403; a cap is a counted 429.
+/// A bad asset, ticket or digest is the caller's 400; a refused requester identity is a 403; a cap is a counted 429.
 pub fn refusal_of_request(error: &RequestError) -> Refusal {
     match error {
-        RequestError::Invalid { field: "asset" | "ticket" } => BAD_REQUEST,
+        RequestError::Invalid {
+            field: "asset" | "ticket" | "digest",
+        } => BAD_REQUEST,
         RequestError::Invalid { field: "requester" } => IDENTITY_REFUSED,
         RequestError::RequesterFull | RequestError::TenantFull | RequestError::DayFull => TOO_MANY,
         RequestError::Store(inner) => refusal_of_store(inner),
@@ -245,6 +254,7 @@ pub fn kind_name(kind: AccessKind) -> &'static str {
         AccessKind::Shell => "shell",
         AccessKind::Desktop => "desktop",
         AccessKind::Command => "command",
+        AccessKind::Deployment => "deployment",
     }
 }
 
@@ -340,6 +350,11 @@ pub fn parse_create(bytes: &[u8]) -> Result<CreateBody, Refusal> {
 }
 
 
+pub fn parse_deployment(bytes: &[u8]) -> Result<DeploymentBody, Refusal> {
+    serde_json::from_slice(bytes).map_err(|_refused| BAD_REQUEST)
+}
+
+
 /// Empty or an object with no key (`ApproveBody`): a body naming a tenant, requester, approver or subject is refused.
 pub fn parse_approve(bytes: &[u8]) -> Result<(), Refusal> {
     if bytes.is_empty() {
@@ -359,6 +374,14 @@ pub fn created_view(created_at: i64, request_id: &str) -> Option<CreatedView> {
         request_id: request_id.to_owned(),
         created_at: rfc3339(created_at)?,
         expires_at: rfc3339(created_at.checked_add(REQUEST_LIFETIME_SECONDS)?)?,
+    })
+}
+
+
+pub fn deployment_created_view(created_at: i64, request_id: &str) -> Option<DeploymentCreatedView> {
+    Some(DeploymentCreatedView {
+        request_id: request_id.to_owned(),
+        created_at: rfc3339(created_at)?,
     })
 }
 
@@ -439,7 +462,41 @@ pub async fn create_flow(caller: &Caller, kind: AccessKind, body: Body) -> Respo
 }
 
 
+/// A query string is refused before the body is read; the digest and the name travel to the store only.
+pub async fn deployment_outcome(caller: &Caller, query: Option<String>, body: Body) -> Result<DeploymentCreatedView, Refusal> {
+    query.is_none().then_some(()).ok_or(BAD_REQUEST)?;
+    let bytes = read_body(body).await?;
+    let parsed = parse_deployment(&bytes)?;
+    let scope = scope_of(&caller.identity).map_err(|_refused| INTERNAL)?;
+    let new = NewDeployment {
+        requester: caller.user.clone(),
+        deployment: parsed.deployment,
+        digest: parsed.digest,
+    };
+    let created = (caller.backend.create_deployment)(scope, new, now_of(caller))
+        .await
+        .map_err(|error| refusal_of_request(&error))?;
+    deployment_created_view(created.created_at, &created.request_id).ok_or(INTERNAL)
+}
+
+
+/// The record names the request id only, never the deployment or its digest.
+pub async fn deployment_flow(caller: &Caller, query: Option<String>, body: Body) -> Response {
+    let outcome = deployment_outcome(caller, query, body).await;
+    let target = outcome.as_ref().map_or(NO_TARGET, |view| view.request_id.as_str()).to_owned();
+    let answered = outcome.map(|view| (StatusCode::CREATED, Json(view)).into_response());
+    conclude(caller, OP_CREATE, AccessKind::Deployment, &target, answered)
+}
+
+
+/// A deployment request has no approver and no list: the one 404, before any store call.
+pub fn approvable(kind: AccessKind) -> Result<(), Refusal> {
+    check_approvable(kind).map_err(|error| refusal_of_approval(&error))
+}
+
+
 pub async fn approve_outcome(caller: &Caller, kind: AccessKind, id: Option<String>, body: Body) -> Result<ApprovedView, Refusal> {
+    approvable(kind)?;
     let bytes = read_body(body).await?;
     parse_approve(&bytes)?;
     let request_id = id.ok_or(NOT_FOUND)?;
@@ -472,6 +529,7 @@ pub async fn approve_flow(caller: &Caller, kind: AccessKind, id: Option<String>,
 
 
 pub async fn pending_outcome(caller: &Caller, kind: AccessKind, query: Option<String>) -> Result<PendingListView, Refusal> {
+    approvable(kind)?;
     query.is_none().then_some(()).ok_or(BAD_REQUEST)?;
     let scope = scope_of(&caller.identity).map_err(|_refused| INTERNAL)?;
     let input = PendingInput {
@@ -759,6 +817,34 @@ pub async fn command_pending(
 }
 
 
+#[utoipa::path(
+    post,
+    path = "/access-requests/deployment",
+    request_body(content = DeploymentBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 201, description = "The request is registered; its id is the store's", body = DeploymentCreatedView),
+        (status = 400, description = "A query string, malformed body, unknown key, bad name or digest", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 413, description = "Body over 1 KiB", body = ErrorBody),
+        (status = 429, description = "Too many pending requests", body = ErrorBody),
+        (status = 503, description = "The register is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn deployment_create(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(backend): Extension<AccessBackend>,
+    RawQuery(query): RawQuery,
+    body: Body,
+) -> Response {
+    deployment_flow(&caller_of(app, identity, session, request_id, backend), query, body).await
+}
+
+
 pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
     Router::new()
         .route(SHELL_PATH, post(shell_create))
@@ -773,6 +859,9 @@ pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
         .route(SHELL_STEP_UP_COMPLETE_PATH, post(shell_step_up_complete))
         .route(DESKTOP_STEP_UP_BEGIN_PATH, post(desktop_step_up_begin))
         .route(DESKTOP_STEP_UP_COMPLETE_PATH, post(desktop_step_up_complete))
+        .route(DEPLOYMENT_PATH, post(deployment_create))
+        .route(DEPLOYMENT_STEP_UP_BEGIN_PATH, post(deployment_step_up_begin))
+        .route(DEPLOYMENT_STEP_UP_COMPLETE_PATH, post(deployment_step_up_complete))
         .layer(Extension(backend))
 }
 
@@ -790,6 +879,7 @@ pub fn access_requests_access() -> AccessTable {
     let shell = permissions_of(AccessKind::Shell);
     let desktop = permissions_of(AccessKind::Desktop);
     let command = permissions_of(AccessKind::Command);
+    let deployment = permissions_of(AccessKind::Deployment);
     [
         ("POST", SHELL_STEP_UP_BEGIN_PATH, shell.open),
         ("POST", SHELL_STEP_UP_COMPLETE_PATH, shell.open),
@@ -803,6 +893,9 @@ pub fn access_requests_access() -> AccessTable {
         ("GET", DESKTOP_PENDING_PATH, desktop.approve),
         ("POST", COMMAND_APPROVE_PATH, command.approve),
         ("GET", COMMAND_PENDING_PATH, command.approve),
+        ("POST", DEPLOYMENT_PATH, deployment.open),
+        ("POST", DEPLOYMENT_STEP_UP_BEGIN_PATH, deployment.open),
+        ("POST", DEPLOYMENT_STEP_UP_COMPLETE_PATH, deployment.open),
     ]
     .into_iter()
     .map(|(method, path, permission)| (route_key(method, path), rule_of(permission)))

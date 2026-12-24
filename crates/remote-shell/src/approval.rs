@@ -90,6 +90,7 @@ pub fn request_kind_of(kind: AccessKind) -> RequestKind {
         AccessKind::Shell => RequestKind::Shell,
         AccessKind::Desktop => RequestKind::Desktop,
         AccessKind::Command => RequestKind::Command,
+        AccessKind::Deployment => RequestKind::Deployment,
     }
 }
 
@@ -99,6 +100,7 @@ pub fn access_kind_of(kind: RequestKind) -> Option<AccessKind> {
         RequestKind::Shell => Some(AccessKind::Shell),
         RequestKind::Desktop => Some(AccessKind::Desktop),
         RequestKind::Command => Some(AccessKind::Command),
+        RequestKind::Deployment => Some(AccessKind::Deployment),
     }
 }
 
@@ -175,6 +177,12 @@ where
 }
 
 
+/// Nobody approves a deployment request: its requester proves a step-up instead.
+pub fn check_approvable(kind: AccessKind) -> Result<(), ApprovalError> {
+    (kind != AccessKind::Deployment).then_some(()).ok_or(ApprovalError::NotAvailable)
+}
+
+
 /// Records the approval of a pending request of this kind, in one store function that locks, counts and inserts from the request row; `approved_at` is the injected `now`.
 pub async fn record_approval<Executor, Pending>(
     exec: &mut Executor,
@@ -190,6 +198,7 @@ where
 {
     check_ids(request_id, now)?;
     check_approver(approver)?;
+    check_approvable(kind)?;
     let rows = run(exec, scope, RECORD_SQL, record_params(request_id, kind, approver, now)).await?;
     if rows.is_empty() {
         Err(refusal_of_record(exec, scope, request_id, kind, approver, now).await?)

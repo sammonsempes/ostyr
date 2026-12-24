@@ -1,9 +1,11 @@
 use crate::access_api::append_record;
-use crate::access_api_model::{AccessBackend, ApproveInput, NewAccess, PendingInput};
+use crate::access_api_model::{AccessBackend, ApproveInput, NewAccess, NewDeployment, PendingInput};
 use crate::api_model::SessionsBackend;
 use crate::approval::record_approval;
 use crate::command_request::command_pending_page;
 use crate::command_request_model::CommandPendingPage;
+use crate::deployment_request::create_deployment_request;
+use crate::deployment_request_model::NewDeploymentRequest;
 use crate::error::{ApprovalError, RequestError, StoreError};
 use crate::open::Approval;
 use crate::request::{create_request, pending_page, read_request};
@@ -138,6 +140,24 @@ pub async fn pg_create(
 }
 
 
+pub async fn pg_create_deployment(
+    engine: Arc<ReloadEngine<PgSettings>>,
+    permits: Arc<Semaphore>,
+    scope: TenantScope,
+    new: NewDeployment,
+    now: Seconds,
+) -> Result<CreatedRequest, RequestError> {
+    let held = lease(&engine, &permits).await.map_err(StoreError::from)?;
+    let mut exec = |bound_scope: &TenantScope, statement: Statement| pg_execute(&held.client, held.deadline, bound_scope.clone(), statement);
+    let request = NewDeploymentRequest {
+        requester: &new.requester,
+        deployment: &new.deployment,
+        digest: &new.digest,
+    };
+    create_deployment_request(&mut exec, &scope, &request, now, os_random).await
+}
+
+
 pub async fn pg_approve(
     engine: Arc<ReloadEngine<PgSettings>>,
     permits: Arc<Semaphore>,
@@ -195,6 +215,8 @@ pub async fn pg_read(
 pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>) -> AccessBackend {
     let create_engine = Arc::clone(&engine);
     let create_permits = Arc::clone(&permits);
+    let deployment_engine = Arc::clone(&engine);
+    let deployment_permits = Arc::clone(&permits);
     let approve_engine = Arc::clone(&engine);
     let approve_permits = Arc::clone(&permits);
     let pending_engine = Arc::clone(&engine);
@@ -203,6 +225,15 @@ pub fn pg_access_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Sem
     let command_permits = Arc::clone(&permits);
     AccessBackend {
         create: Arc::new(move |scope, new, now| Box::pin(pg_create(Arc::clone(&create_engine), Arc::clone(&create_permits), scope, new, now))),
+        create_deployment: Arc::new(move |scope, new, now| {
+            Box::pin(pg_create_deployment(
+                Arc::clone(&deployment_engine),
+                Arc::clone(&deployment_permits),
+                scope,
+                new,
+                now,
+            ))
+        }),
         approve: Arc::new(move |scope, input, now| {
             Box::pin(pg_approve(Arc::clone(&approve_engine), Arc::clone(&approve_permits), scope, input, now))
         }),

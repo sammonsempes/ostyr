@@ -1,4 +1,5 @@
 mod command;
+mod deployment;
 mod fake;
 mod fixture;
 #[path = "../../../alerts/tests/api/http.rs"]
@@ -38,7 +39,7 @@ const MARKER: &str = "SECRET-MARKER-7f3a";
 const GOOD: &str = r#"{"asset":"host-1","ticket":"INC-1"}"#;
 
 
-const ROUTE_COUNT: usize = 12;
+const ROUTE_COUNT: usize = 15;
 
 
 const YEAR_10000: i64 = 253_402_300_800;
@@ -672,6 +673,7 @@ fn the_error_mapping_names_each_refusal() -> TestResult {
     let status = |refusal: remote_shell::access_api_model::Refusal| (refusal.status, refusal.code);
     assert_eq!(status(refusal_of_request(&invalid("asset"))), (StatusCode::BAD_REQUEST, "bad_request"));
     assert_eq!(status(refusal_of_request(&invalid("ticket"))), (StatusCode::BAD_REQUEST, "bad_request"));
+    assert_eq!(status(refusal_of_request(&invalid("digest"))), (StatusCode::BAD_REQUEST, "bad_request"));
     assert_eq!(
         status(refusal_of_request(&invalid("requester"))),
         (StatusCode::FORBIDDEN, "identity_refused")
@@ -772,6 +774,7 @@ fn the_access_table_pins_each_route_to_its_kinds_permission() -> TestResult {
     assert_eq!(kind_name(AccessKind::Shell), "shell");
     assert_eq!(kind_name(AccessKind::Desktop), "desktop");
     assert_eq!(kind_name(AccessKind::Command), "command");
+    assert_eq!(kind_name(AccessKind::Deployment), "deployment");
     assert_eq!(BODY_LIMIT, EXPECTED_BODY_LIMIT);
     Ok(())
 }

@@ -219,6 +219,13 @@ read_back_command() {
     fi
 }
 
+reload_units() {
+    systemctl_bounded daemon-reload || {
+        say "systemctl daemon-reload failed: systemd would still run the units of the earlier installation"
+        return 1
+    }
+}
+
 run_once() {
     local start_status=0 output facts
     systemctl_bounded reset-failed "$SERVICE" 2>/dev/null || true
@@ -256,12 +263,12 @@ read_back_state() {
 refresh_and_run() {
     stop_unit "$TIMER" && stop_unit "$SERVICE" || return 1
     install_file "$INSTALLED_BIN" 755 cat "$BUILT_BIN" && install_file "$UNIT_DIR/$SERVICE" 644 render_service && install_file "$UNIT_DIR/$TIMER" 644 render_timer || return 1
-    systemctl_bounded daemon-reload && read_back_command && run_once && read_back_state
+    reload_units && read_back_command && run_once && read_back_state
 }
 
 enable_timer() {
     systemctl_bounded reset-failed "$TIMER" 2>/dev/null || true
-    systemctl_bounded enable --now "$TIMER"
+    systemctl_bounded enable --quiet --now "$TIMER"
 }
 
 read_back_timer() {

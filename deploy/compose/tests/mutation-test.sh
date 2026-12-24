@@ -651,6 +651,8 @@ stack_watch_runs() {
     launch config_static_run watch_service_dropped stack-watch.yaml '/^  - oncall$/d' "$WATCH_LIST"
     launch file_static_run service_added_unwatched STATIC_TEST_COMPOSE_FILE "$COMPOSE_DIR/compose.yaml" 's|^  sla:$|  another:\n    image: ostyr-platform:local\n    restart: unless-stopped\n&|' "$WATCH_LIST" another
     launch config_static_run watch_stranger_added stack-watch.yaml 's/^  - oncall$/&\n  - chschema/' "$WATCH_LIST"
+    launch config_static_run watch_expected_twice stack-watch.yaml 's/^  - nats$/expected:\n&/' "$WATCH_LIST"
+    launch config_static_run watch_ignored_twice stack-watch.yaml 's/^ignored: .*/&\n&/' "$WATCH_LIST"
     launch config_static_run watch_unhealthy_long stack-watch.yaml 's/^unhealthy_after_seconds: 600$/&000/' "$WATCH_TIMES"
     launch config_static_run watch_not_serving_short stack-watch.yaml 's/^not_serving_after_seconds: 2100$/not_serving_after_seconds: 1949/' "$WATCH_TIMES"
     launch config_static_run watch_not_serving_long stack-watch.yaml 's/^not_serving_after_seconds: 2100$/&000/' "$WATCH_TIMES"

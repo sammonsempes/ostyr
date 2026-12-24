@@ -402,16 +402,24 @@ async fn every_kind_round_trips_and_the_tokens_are_the_sql_ones() -> TestResult 
         assert_eq!(read_in(&db, ACME, &id).await?.ok_or("no row")?.kind, kind);
         assert_eq!(kind_of(kind_token(kind)), Some(kind));
     }
-    assert_eq!(kind_of(kind_token(RequestKind::Command)), Some(RequestKind::Command));
-    assert!(matches!(
-        create_in(&db, ACME, &new_request(RequestKind::Command), NOW).await,
-        Err(RequestError::Invalid { field: "kind" })
-    ));
+    let before = db.borrow().statements.len();
+    for kind in [RequestKind::Command, RequestKind::Deployment] {
+        assert_eq!(kind_of(kind_token(kind)), Some(kind));
+        assert!(matches!(
+            create_in(&db, ACME, &new_request(kind), NOW).await,
+            Err(RequestError::Invalid { field: "kind" })
+        ));
+        assert!(matches!(
+            consume_in(&db, ACME, &"0".repeat(REQUEST_ID_CHARS), ALICE, kind, NOW).await,
+            Err(RequestError::Invalid { field: "kind" })
+        ));
+        assert!(matches!(
+            pending_in(&db, ACME, kind, ALICE, NOW).await,
+            Err(RequestError::Invalid { field: "kind" })
+        ));
+    }
+    assert_eq!(db.borrow().statements.len(), before);
     assert_eq!(db.borrow().rows.len(), CREATED_ROWS);
-    assert!(matches!(
-        consume_in(&db, ACME, &"0".repeat(REQUEST_ID_CHARS), ALICE, RequestKind::Command, NOW).await,
-        Err(RequestError::Invalid { field: "kind" })
-    ));
     assert_eq!(kind_of("other"), None);
     assert_eq!(state_of("pending"), Some(RequestState::Pending));
     assert_eq!(state_of("used"), Some(RequestState::Used));
@@ -920,7 +928,6 @@ async fn the_pending_page_holds_the_tenants_live_rows_of_the_kind_that_the_calle
     assert_eq!((page.skipped, page.truncated), (0, false));
     let desktop = pending_in(&db, ACME, RequestKind::Desktop, ALICE, NOW).await?;
     assert_eq!(desktop.rows.len(), 1);
-    assert!(pending_in(&db, ACME, RequestKind::Command, ALICE, NOW).await.is_err());
     assert!(PENDING_SQL.contains("tenant = $1") && PENDING_SQL.contains("state = 'pending'") && PENDING_SQL.contains("requester <> $6"));
     assert!(!PENDING_SQL.to_lowercase().contains("now()"));
     Ok(())
