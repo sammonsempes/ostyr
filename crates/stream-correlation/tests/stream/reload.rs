@@ -1,20 +1,23 @@
 use crate::support::{
-    audit, bench, connection, context, failed_login, feed, mapping, replace_file, rules_error, ruleset, BEACON, BRUTE_FORCE, DISTINCT_DESTINATIONS,
-    LOGIN, MAPPING, SEC_2, SEC_3, SEC_4, SEC_5,
+    audit, bench, connection, context, failed_login, feed, mapping, process, replace_file, rules_error, ruleset, Bench, BEACON, BRUTE_FORCE,
+    DISTINCT_DESTINATIONS, LOGIN, MAPPING, SEC_2, SEC_3, SEC_4, SEC_5,
 };
-use crate::types::TestResult;
+use crate::types::{Entries, TestResult};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_config::error::ConfigError;
+use core_config::parse::MAX_FILE_BYTES;
 use core_config::reload::{open_engine, reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use stream_correlation::cli::start_engine;
-use stream_correlation::engine::snapshot;
+use stream_correlation::engine::{snapshot, Engine};
 use stream_correlation::error::CorrelationError;
-use stream_correlation::reload::{load_rules, open_rules, read_texts, refusal, rules_loader, rules_state};
+use stream_correlation::pack::digest_hex;
+use stream_correlation::reload::{load_rules, mapping_evidence, open_rules, read_texts, refusal, rules_loader, rules_state};
 
 
 const STATE_KEYS: usize = 2;
@@ -351,6 +354,162 @@ fn a_marked_mapping_identifier_never_reaches_the_refusal() -> TestResult {
     assert!(
         !reason.contains(CANARY) && !audited.contains(CANARY) && !message.contains(CANARY),
         "{reason} {audited} {message}"
+    );
+    Ok(())
+}
+
+
+const MAPPING_KEY: &str = "mapping.ecs.yaml";
+
+
+const COMMAND_LINE_ALIAS: &str = "CommandLine: process.command_line";
+
+
+const REFUSALS: usize = 2;
+
+
+const SWAPS: usize = 3;
+
+
+const COMMENT_CHARS: usize = 120;
+
+
+const RECORD_BOUND: usize = 4096;
+
+
+/// The mapping where the field the login rule names reads the image instead of the command line.
+fn image_as_command_line() -> String {
+    MAPPING.replace(COMMAND_LINE_ALIAS, "CommandLine: process.executable")
+}
+
+
+fn audited_engine(bench: &Bench) -> Result<(Engine, Entries), CorrelationError> {
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let engine = start_engine(
+        bench.mapping_file.clone(),
+        vec![bench.rule_file.clone()],
+        &bench.checkpoint,
+        capturing_audit(Arc::clone(&entries)),
+        context(),
+    )?;
+    Ok((engine, entries))
+}
+
+
+fn recorded(entries: &Entries) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(entries.lock().map_err(|_| "poisoned")?.clone())
+}
+
+
+fn applied(keys: &[&str]) -> ReloadOutcome {
+    ReloadOutcome::Applied {
+        keys: keys.iter().map(|key| (*key).to_string()).collect(),
+    }
+}
+
+
+#[test]
+fn an_edit_of_the_mapping_alone_swaps_the_rules_keeps_the_windows_and_is_audited_by_its_digest() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let (engine, entries) = audited_engine(&bench)?;
+    feed(&engine, &failed_login(0, "a", "h1"));
+    feed(&engine, &failed_login(1, "b", "h1"));
+    let edited = image_as_command_line();
+    assert_ne!(edited, MAPPING);
+    replace_file(&bench.mapping_file, &edited)?;
+    assert_eq!(reload(&engine.rules), applied(&[MAPPING_KEY]));
+    let records = recorded(&entries)?;
+    let record = records.first().ok_or("no record")?;
+    assert_eq!(records.len(), 1);
+    assert!(
+        record.contains(MAPPING_KEY) && record.contains(&digest_hex(edited.as_bytes())) && record.contains(&digest_hex(MAPPING.as_bytes())),
+        "{record}"
+    );
+    assert!(!record.contains("CommandLine") && !record.contains("process.executable"), "{record}");
+    assert!(feed(&engine, &failed_login(SEC_2, "old-form", "h1")).is_empty());
+    let raised = feed(&engine, &process(SEC_3, "c", "h1", "/opt/login failed", "x"));
+    assert_eq!(
+        raised.first().map(|alert| alert.event_ids.clone()),
+        Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_same_mapping_written_again_swaps_nothing_and_leaves_no_record() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let (engine, entries) = audited_engine(&bench)?;
+    replace_file(&bench.mapping_file, MAPPING)?;
+    assert_eq!(reload(&engine.rules), ReloadOutcome::Unchanged);
+    fs::write(&bench.mapping_file, MAPPING)?;
+    assert_eq!(reload(&engine.rules), ReloadOutcome::Unchanged);
+    assert!(recorded(&entries)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_mapping_keeps_the_old_rules_and_is_audited_and_its_return_is_no_change() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let (engine, entries) = audited_engine(&bench)?;
+    replace_file(&bench.mapping_file, "not: [valid")?;
+    refusal_reason(reload(&engine.rules))?;
+    fs::remove_file(&bench.mapping_file)?;
+    refusal_reason(reload(&engine.rules))?;
+    let records = recorded(&entries)?;
+    assert_eq!(records.iter().filter(|record| record.contains("refused")).count(), records.len());
+    assert_eq!(records.len(), REFUSALS);
+    feed(&engine, &failed_login(0, "a", "h1"));
+    feed(&engine, &failed_login(1, "b", "h1"));
+    assert_eq!(feed(&engine, &failed_login(SEC_2, "c", "h1")).len(), 1);
+    fs::write(&bench.mapping_file, MAPPING)?;
+    assert_eq!(reload(&engine.rules), ReloadOutcome::Unchanged);
+    Ok(())
+}
+
+
+#[test]
+fn two_mapping_edits_are_two_swaps_and_an_edit_with_a_rule_is_one() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let (engine, entries) = audited_engine(&bench)?;
+    replace_file(&bench.mapping_file, &image_as_command_line())?;
+    assert_eq!(reload(&engine.rules), applied(&[MAPPING_KEY]));
+    replace_file(&bench.mapping_file, MAPPING)?;
+    assert_eq!(reload(&engine.rules), applied(&[MAPPING_KEY]));
+    replace_file(&bench.mapping_file, &image_as_command_line())?;
+    replace_file(&bench.rule_file, &[LOGIN, &lower_threshold()].join("\n---\n"))?;
+    assert_eq!(reload(&engine.rules), applied(&["correlation.brute-force", MAPPING_KEY]));
+    assert_eq!(recorded(&entries)?.len(), SWAPS);
+    Ok(())
+}
+
+
+#[test]
+fn a_mapping_of_the_largest_accepted_size_is_applied_and_one_byte_more_is_refused() -> TestResult {
+    let bench = bench(&[LOGIN, BRUTE_FORCE])?;
+    let (engine, entries) = audited_engine(&bench)?;
+    let largest = usize::try_from(MAX_FILE_BYTES)?;
+    let line = format!("#{}\n", "x".repeat(COMMENT_CHARS));
+    let mut padded = MAPPING.to_string();
+    padded.push_str(&line.repeat((largest - MAPPING.len()) / line.len()));
+    padded.push_str(&"\n".repeat(largest - padded.len()));
+    assert_eq!(padded.len(), largest);
+    replace_file(&bench.mapping_file, &padded)?;
+    assert_eq!(reload(&engine.rules), applied(&[MAPPING_KEY]));
+    assert!(recorded(&entries)?.iter().all(|record| record.len() < RECORD_BOUND));
+    replace_file(&bench.mapping_file, &format!("{padded}\n"))?;
+    refusal_reason(reload(&engine.rules))?;
+    Ok(())
+}
+
+
+#[test]
+fn a_mapping_path_without_a_file_name_is_keyed_by_the_whole_path() -> TestResult {
+    let evidence = mapping_evidence(Path::new(".."), MAPPING);
+    assert_eq!(
+        evidence.into_iter().collect::<Vec<_>>(),
+        [("mapping...".to_string(), digest_hex(MAPPING.as_bytes()))]
     );
     Ok(())
 }
