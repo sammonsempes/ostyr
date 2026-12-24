@@ -94,7 +94,17 @@ const NOT_HEX: &str = "9260567a33099e713dc596f6a3ba5e463bef4b9810f1a2e278c17d957
 const SQL: &str =
     "SELECT lower(hex(SHA256(concat(`ioc_type`, ' ', `value`)))) AS `digest` FROM (SELECT DISTINCT `ioc_type`, `value` FROM `d`.`t_v2` \
     WHERE `tenant` = {tenant:String} AND `feed` = {feed:String} AND `expires_at` > toDateTime({now:UInt32}) LIMIT {limit:UInt64}) \
-    SETTINGS max_rows_to_read = 4000000, max_result_rows = 41, ";
+    SETTINGS max_rows_to_read = 4000000, max_result_rows = 41, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', \
+    read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw', group_by_overflow_mode = 'throw', result_overflow_mode = 'throw', \
+    sort_overflow_mode = 'throw', set_overflow_mode = 'throw', distinct_overflow_mode = 'throw', join_overflow_mode = 'throw', \
+    transfer_overflow_mode = 'throw', limit = 0, offset = 0, additional_result_filter = '', filter = '', additional_table_filters = {}, \
+    date_time_output_format = 'simple' FORMAT JSONEachRow";
+
+
+const RANGE_ENDS: [char; 4] = ['0', '9', 'a', 'f'];
+
+
+const RANGE_NEIGHBOURS: [char; 10] = ['/', ':', '`', 'g', 'A', 'B', 'C', 'D', 'E', 'F'];
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -443,12 +453,7 @@ fn any_other_answer_fails_the_whole_read_and_the_round_touches_nothing() -> Test
 #[test]
 fn the_digest_statement_counts_every_unexpired_version_of_one_feed() -> TestResult {
     let text = digest_statement("d", "t", SECOND_SHARE)?;
-    assert!(text.starts_with(SQL), "{text}");
-    assert!(text.ends_with(" FORMAT JSONEachRow") && !text.contains("FINAL"), "{text}");
-    assert!(
-        text.contains("distinct_overflow_mode = 'throw'") && !text.contains("max_rows_to_group_by"),
-        "{text}"
-    );
+    assert_eq!(text, SQL);
     assert!(digest_statement("b d", "t", 1).is_err());
     let rig = rig()?;
     let mut broken = rig.config.clone();
@@ -467,6 +472,16 @@ fn the_digest_statement_counts_every_unexpired_version_of_one_feed() -> TestResu
 #[test]
 fn a_digest_line_is_exactly_sixty_four_lowercase_hexadecimal_characters() -> TestResult {
     assert_eq!(digest_row(&format!("{{\"digest\":\"{ONE}\"}}"))?, ONE);
+    let head = ONE.get(1..).ok_or("short")?;
+    RANGE_ENDS.iter().try_for_each(|end| -> TestResult {
+        let line = format!("{head}{end}");
+        assert_eq!(digest_row(&format!("{{\"digest\":\"{line}\"}}"))?, line);
+        Ok(())
+    })?;
+    RANGE_NEIGHBOURS.iter().for_each(|neighbour| {
+        let line = format!("{{\"digest\":\"{head}{neighbour}\"}}");
+        assert!(matches!(digest_row(&line), Err(ReadError::MalformedReply)), "{neighbour}");
+    });
     [
         UPPER.to_owned(),
         NOT_HEX.to_owned(),

@@ -121,6 +121,12 @@ fn no_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDate
 
 
 fn round(config: &FeedsFile, table: &Table) -> RoundReport {
+    round_storing(config, table, usize::MAX)
+}
+
+
+/// A round whose load stores the first `keep` records only.
+fn round_storing(config: &FeedsFile, table: &Table, keep: usize) -> RoundReport {
     let open = |path: &Path, _room: u64| -> io::Result<Box<dyn BufRead>> {
         table
             .files
@@ -131,7 +137,7 @@ fn round(config: &FeedsFile, table: &Table) -> RoundReport {
     };
     let load = |_config: &ClickhouseConfig, iocs: &[Ioc], _feeds: &[FeedConfig], _now: OffsetDateTime| -> Result<LoadOutcome, LoadError> {
         let mut rows = table.rows.borrow_mut();
-        iocs.iter().for_each(|ioc| {
+        iocs.iter().take(keep).for_each(|ioc| {
             ioc.sources.iter().for_each(|source| {
                 rows.entry(source.feed.clone()).or_default().insert(row_digest(ioc.ioc_type, &ioc.value));
             });
@@ -214,6 +220,41 @@ fn a_feed_with_a_missing_file_leaves_its_room_to_nobody_and_a_removed_feed_has_n
     send(&table, "steady", &["198.51.100.1"]);
     assert!(round(&renamed, &table).failed_feeds.is_empty());
     assert_eq!((held_rows(&table, "flood"), held_rows(&table, "flood2")), (THREE, FOUR));
+    Ok(())
+}
+
+
+#[test]
+fn a_feed_whose_load_stored_only_a_part_is_admitted_again_and_never_counted_twice() -> TestResult {
+    let config = two_feeds(FLOOD_SHARE, STEADY_SHARE)?;
+    let table = table();
+    send(&table, "flood", &["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"]);
+    send(&table, "steady", &["198.51.100.1"]);
+    assert!(round_storing(&config, &table, TWO).failed_feeds.is_empty());
+    assert_eq!((held_rows(&table, "flood"), held_rows(&table, "steady")), (TWO, 0));
+    (0..TWO).for_each(|number| {
+        assert!(round(&config, &table).failed_feeds.is_empty(), "round {number}");
+        assert_eq!((held_rows(&table, "flood"), held_rows(&table, "steady")), (FLOOD_SHARE, 1));
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_feed_taken_back_has_its_whole_share_once_its_old_rows_expired() -> TestResult {
+    let config = two_feeds(FLOOD_SHARE, STEADY_SHARE)?;
+    let table = table();
+    send(&table, "flood", &["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"]);
+    send(&table, "steady", &["198.51.100.1"]);
+    assert!(round(&config, &table).failed_feeds.is_empty());
+    let mut without = config.clone();
+    without.feeds.retain(|entry| entry.name != "flood");
+    assert!(round(&without, &table).failed_feeds.is_empty());
+    send(&table, "flood", &["192.0.2.5", "192.0.2.6", "192.0.2.7", "192.0.2.8"]);
+    assert_eq!(round(&config, &table).failed_feeds, vec!["flood".to_owned()]);
+    table.rows.borrow_mut().remove("flood");
+    assert!(round(&config, &table).failed_feeds.is_empty());
+    assert_eq!(held_rows(&table, "flood"), FLOOD_SHARE);
     Ok(())
 }
 
