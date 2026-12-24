@@ -291,6 +291,7 @@ fn a_service_whose_bus_is_down_never_touches_the_file_and_every_wait_sees_it_abs
 #[test]
 fn a_clickhouse_that_refuses_pauses_the_file_and_the_next_insert_that_answers_brings_it_back() -> Result<(), Box<dyn Error + Send + Sync>> {
     let lab = lab(&[EVENT], false, true)?;
+    lock(&lab.stub.hub).consumer_floor = Some(0);
     let service = serve(&lab)?;
     wait_until(&lab.stub, |state| !state.acks.is_empty())?;
     assert!(*lab.inserts.lock().map_err(|_| "poisoned")? >= 1);

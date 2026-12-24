@@ -4,7 +4,7 @@ use crate::types::{AckFn, AckToken, ClockFn, DeadLetterFn, FetchFn, PendingMap, 
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
 use serde_json::error::Category;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
@@ -221,6 +221,16 @@ pub struct Link {
 pub struct Position {
     pub highest: u64,
     pub suspected: Vec<(u64, u64)>,
+    pub unsettled: Unsettled,
+}
+
+
+/// The messages read and not stored yet, by stream sequence: in flight (`given`, and `holders` for the latest token of each), or handed back to the bus.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    pub given: HashMap<AckToken, u64>,
+    pub holders: HashMap<u64, AckToken>,
+    pub handed_back: BTreeSet<u64>,
 }
 
 

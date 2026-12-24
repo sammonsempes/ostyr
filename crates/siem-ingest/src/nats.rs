@@ -1,10 +1,11 @@
 use crate::error::{without_peer_text, NatsError};
-use crate::losses::{confirm_holes, note_arrivals, start_position};
+use crate::losses::{bound_handed_back, confirm_holes, is_waiting, note_arrivals, start_position};
 use crate::model::{AckAction, Collected, Delivery, Link, Position, PullCounts, Pulled, Session, SessionTarget, Wiring};
 use crate::parse::truncate_reason;
-use crate::settings::{IngestSettings, MODULE};
+use crate::settings::{IngestSettings, LIMIT_MAX_BATCH_MESSAGES, MODULE};
 use crate::tenant::{dead_letter_token, EVENTS_SUBJECT_PREFIX};
 use crate::types::{AckToken, ConnectionFields, RuntimeFn};
+use crate::unsettled::{note_answer, note_given};
 use async_nats::jetstream::consumer::pull::Batch;
 use async_nats::jetstream::consumer::{self, pull, AckPolicy};
 use async_nats::jetstream::{self, AckKind};
@@ -489,13 +490,20 @@ pub fn start_session(session: &Session, target: &SessionTarget, position: &mut P
 }
 
 
-/// Asks how far the bus has settled its deliveries, only while a hole is suspected; without an answer the holes stay suspected and the pull goes on.
+/// How many events handed back are followed: as many as the durable leaves unacknowledged, or one largest batch when it sets no limit.
+pub fn handed_back_limit(max_ack_pending: i64) -> usize {
+    usize::try_from(max_ack_pending).unwrap_or(LIMIT_MAX_BATCH_MESSAGES)
+}
+
+
+/// Asks how far the bus has settled its deliveries, only while a loss is possible; without an answer nothing is confirmed and the pull goes on.
 pub async fn confirm_losses(session: &Session, settings: &IngestSettings, position: &mut Position, pulls: &PullCounts) {
-    if !position.suspected.is_empty() {
+    if is_waiting(position) {
         match bounded(millis(settings.nats_request_timeout_ms), session.consumer.get_info()).await {
             Ok(state) => confirm_holes(position, pulls, state.ack_floor.stream_sequence),
             Err(error) => warn!(error = %truncate_reason(&error.to_string()), "a suspected loss could not be checked"),
         }
+        bound_handed_back(position, pulls, handed_back_limit(session.consumer.cached_info().config.max_ack_pending));
     }
 }
 
@@ -550,6 +558,9 @@ pub async fn pull_deliveries(
     }
     check_head_delivered(&collected)?;
     let (deliveries, refused) = admit_messages(session, counter, collected.messages, settings.nats_max_headers);
+    if sees_every_event(target) {
+        note_given(&mut position.unsettled, &deliveries);
+    }
     warn_refused(refused.len());
     for message in &refused {
         terminate(message, settings).await;
@@ -598,6 +609,11 @@ pub fn lock_session(link: &Link) -> MutexGuard<'_, Option<Session>> {
 }
 
 
+pub fn lock_position(link: &Link) -> MutexGuard<'_, Position> {
+    link.position.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
 /// The field a refused durable differs in, or none for any other outcome.
 pub fn refused_field(outcome: &Result<Vec<Delivery>, NatsError>) -> Option<&'static str> {
     match outcome {
@@ -625,7 +641,7 @@ pub fn log_refusal(link: &Link, outcome: &Result<Vec<Delivery>, NatsError>) {
 pub fn fetch_batch(link: &Link, max: usize) -> Result<Vec<Delivery>, BoxError> {
     let mut slot = lock_session(link);
     let settings = current_config(&link.settings);
-    let mut position = link.position.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut position = lock_position(link);
     let counters = (&link.next_token, &*link.pulls, &mut *position);
     let outcome = link.runtime.block_on(fetch_in(&mut slot, counters, (&settings, &link.target), max));
     log_refusal(link, &outcome);
@@ -665,6 +681,7 @@ pub fn report_progress(link: &Link) -> Result<(), BoxError> {
 pub fn acknowledge(link: &Link, token: AckToken, action: AckAction) -> Result<(), BoxError> {
     let mut slot = lock_session(link);
     let settings = current_config(&link.settings);
+    note_answer(&mut lock_position(link).unsettled, token, action);
     let outcome = link.runtime.block_on(settle_token(&mut slot, &settings, token, action));
     outcome.map_err(BoxError::from)
 }

@@ -147,6 +147,7 @@ pub struct StubState {
     pub connections: usize,
     pub sockets: Vec<TcpStream>,
     pub fail_info: bool,
+    pub silent_info: bool,
     pub silent_pull: bool,
     pub pull_status: Option<String>,
     pub fail_publish: bool,
@@ -417,7 +418,7 @@ pub fn info_reply(state: &mut StubState, subject: &str, reply: Option<&str>) -> 
     let floor = json!({"consumer_seq": settled, "stream_seq": settled});
     let delivered = json!({"consumer_seq": state.consumer_delivered, "stream_seq": state.consumer_delivered});
     plain_reply(
-        reply,
+        reply.filter(|_| !state.silent_info),
         if state.fail_info {
             json!({"error": {"code": API_ERROR_CODE, "err_code": API_ERROR_ID, "description": "stub refuses"}})
         } else {

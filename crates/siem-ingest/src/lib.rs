@@ -19,6 +19,7 @@ pub mod serve;
 pub mod settings;
 pub mod tenant;
 pub mod types;
+pub mod unsettled;
 
 
 pub use core_clickhouse::reader_profile;

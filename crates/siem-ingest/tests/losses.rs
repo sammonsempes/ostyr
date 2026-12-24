@@ -7,15 +7,17 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::main_helpers::checked_multi_thread_runtime;
-use core_config::reload::ReloadEngine;
-use losses_types::{Step, TestResult};
+use core_config::reload::{current_config, ReloadEngine};
+use losses_types::{Sink, Step, TestResult};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub, StubState};
 use siem_ingest::batcher::new_batcher;
 use siem_ingest::losses::{count_hole, missing, MAX_SUSPECTED};
-use siem_ingest::model::{Link, LoopReport, PullCounts, SessionTarget, Wiring};
-use siem_ingest::nats::{fetch_batch, nats_wiring, nats_wiring_with, siem_target};
+use siem_ingest::model::{AckAction, Delivery, Link, LoopReport, Position, PullCounts, SessionTarget, Unsettled, Wiring};
+use siem_ingest::nats::{confirm_losses, fetch_batch, handed_back_limit, nats_wiring, nats_wiring_with, open_session, siem_target};
 use siem_ingest::pipeline::{new_pipeline, run_loop_capped};
-use siem_ingest::settings::{open_settings, IngestSettings};
+use siem_ingest::settings::{open_settings, IngestSettings, LIMIT_MAX_BATCH_MESSAGES};
+use siem_ingest::unsettled::{forget_above, note_answer, note_given};
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -52,6 +54,41 @@ const TENANT_FILTER: &str = "events.tenant-a";
 
 
 const THREE_A_BATCH: &str = "max_batch_messages: 3\n";
+
+
+const ONE_ATTEMPT: &str = "max_batch_messages: 3\nretry_attempts: 1\n";
+
+
+const REFUSED_LINE: &str = "events handed back to the bus were dropped before they were stored";
+
+
+const OLDEST_LINE: &str = "too many events handed back to the bus, the oldest counted lost unchecked";
+
+
+const UNKNOWN_LINE: &str = "the acknowledgement token is unknown to the NATS session";
+
+
+/// A server payload limit and a pull byte cap under the size of one message, so that this message is fetched alone.
+const SMALL_CAP: &str = "max_batch_bytes: 4096\nmax_message_bytes: 1024\n";
+
+
+const SMALL_LIMIT: usize = 512;
+
+
+const LARGE: usize = 6000;
+
+
+const ALWAYS: usize = usize::MAX;
+
+
+const SHORT_REQUEST_MS: u64 = 3_000;
+
+
+/// The timer wheel of the paused clock may end a deadline one tick late.
+const TICK_MS: u128 = 1;
+
+
+const LAB_PENDING: i64 = 1000;
 
 
 const MANY_HEADERS: usize = 20;
@@ -231,20 +268,38 @@ fn broken_pull(delivered: u64) -> Step {
 }
 
 
+/// A store that refuses its inserts up to this one and takes the later ones.
+fn refusing(inserts: usize) -> Sink {
+    let seen = AtomicUsize::new(0);
+    Box::new(move |_tenant, _documents| {
+        if seen.fetch_add(1, Ordering::SeqCst) < inserts {
+            Err("the store is down".into())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+
 fn drive_wiring(
     stub: &Stub,
     wiring: Wiring,
     engine: &Arc<ReloadEngine<IngestSettings>>,
     steps: Vec<Step>,
 ) -> Result<Outcome, Box<dyn Error + Send + Sync>> {
+    drive_with_sink(stub, wiring, engine, (refusing(0), steps))
+}
+
+
+fn drive_with_sink(
+    stub: &Stub,
+    wiring: Wiring,
+    engine: &Arc<ReloadEngine<IngestSettings>>,
+    (sink, steps): (Sink, Vec<Step>),
+) -> Result<Outcome, Box<dyn Error + Send + Sync>> {
     LazyLock::force(&ANCHOR);
     let pulls = Arc::clone(&wiring.pulls);
-    let batcher = new_batcher(
-        Arc::clone(engine),
-        Box::new(|_tenant, _documents| Ok(())),
-        Box::new(|| OffsetDateTime::UNIX_EPOCH),
-        Box::new(|_delay| {}),
-    );
+    let batcher = new_batcher(Arc::clone(engine), sink, Box::new(|| OffsetDateTime::UNIX_EPOCH), Box::new(|_delay| {}));
     let mut pipeline = new_pipeline(batcher, wiring);
     let cycle = AtomicUsize::new(0);
     let hub = Arc::clone(&stub.hub);
@@ -275,6 +330,25 @@ fn drive_from(delivered: u64, mut steps: Vec<Step>) -> Result<Outcome, Box<dyn E
     let engine = engine_for(&dir, &stub, "")?;
     steps.push(quiet());
     drive_wiring(&stub, nats_wiring(Arc::clone(&engine))?, &engine, steps)
+}
+
+
+/// The production loop over a store that refuses its first inserts, three messages a batch, one attempt each.
+fn drive_refused(refusals: usize, configure: impl FnOnce(&mut StubState), mut steps: Vec<Step>) -> Result<Outcome, Box<dyn Error + Send + Sync>> {
+    let stub = start_stub(None, configure)?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, ONE_ATTEMPT)?;
+    steps.push(quiet());
+    let wiring = nats_wiring(Arc::clone(&engine))?;
+    drive_with_sink(&stub, wiring, &engine, (refusing(refusals), steps))
+}
+
+
+fn refused_total(refusals: usize, steps: Vec<Step>) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    let outcome = drive_refused(refusals, |_state| {}, steps)?;
+    assert_eq!((outcome.report.lost, outcome.left), (outcome.total, 0));
+    assert!(!outcome.logs.contains(OLDEST_LINE), "{}", outcome.logs);
+    Ok(outcome.total)
 }
 
 
@@ -590,5 +664,288 @@ fn the_counts_saturate_and_a_zero_is_no_hole() -> TestResult {
     assert_eq!(pulls.lost_before.load(Ordering::SeqCst), EIGHT);
     assert_eq!(missing(&[(1, u64::MAX), (1, THREE)]), u64::MAX);
     assert_eq!(missing(&[(0, u64::MAX)]), u64::MAX);
+    Ok(())
+}
+
+
+#[test]
+fn events_the_store_refused_and_the_bus_dropped_are_lost() -> TestResult {
+    let refused = || floor_at(0, pull("1 2 3"));
+    assert_eq!(refused_total(ALWAYS, vec![refused(), quiet()])?, 0);
+    assert_eq!(refused_total(ALWAYS, vec![refused(), floor_at(TWO, quiet())])?, TWO);
+    let outcome = drive_refused(ALWAYS, |_state| {}, vec![refused(), floor_at(THREE, quiet()), quiet()])?;
+    assert_eq!(
+        (outcome.report.lost, outcome.total, outcome.before, outcome.left),
+        (THREE, THREE, FOUR, 0)
+    );
+    assert_eq!(outcome.logs.matches(REFUSED_LINE).count(), 1, "{}", outcome.logs);
+    assert!(outcome.logs.contains("lost=3 sequence=4"), "{}", outcome.logs);
+    assert_eq!(refused_total(0, vec![refused(), floor_at(THREE, quiet())])?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_event_that_comes_back_and_is_stored_is_not_lost() -> TestResult {
+    let back = || vec![floor_at(0, pull("1 2 3")), pull("1 2 3"), floor_at(THREE, quiet())];
+    assert_eq!(refused_total(1, back())?, 0);
+    assert_eq!(refused_total(ALWAYS, back())?, THREE);
+    let terminated: Step = Box::new(|state| put(state, "2", message(EVENT, MANY_HEADERS)));
+    assert_eq!(
+        refused_total(1, vec![floor_at(0, pull("1 2 3")), terminated, floor_at(THREE, quiet())])?,
+        TWO
+    );
+    let in_flight = vec![floor_at(0, pull("1 2 3")), pull("1 2"), floor_at(THREE, quiet()), pull("4"), quiet()];
+    assert_eq!(refused_total(1, in_flight)?, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_hole_and_a_refused_batch_are_counted_together() -> TestResult {
+    let steps = vec![floor_at(0, pull("1 2 3")), pull("9"), floor_at(EIGHT, quiet())];
+    let outcome = drive_refused(1, |_state| {}, steps)?;
+    assert_eq!((outcome.total, outcome.before), (EIGHT, NINE));
+    let refused_last = vec![floor_at(0, pull("1 2")), pull("6"), floor_at(SIX, quiet())];
+    let mixed = drive_refused(1, |_state| {}, refused_last)?;
+    assert_eq!((mixed.total, mixed.before), (SIX, SEVEN));
+    Ok(())
+}
+
+
+/// The session is replaced while the batch is open, so no acknowledgement of it reaches the bus: only what the store said decides.
+#[test]
+fn a_batch_of_a_replaced_session_is_lost_when_refused_and_not_when_stored() -> TestResult {
+    let replaced = || vec![floor_at(0, pull("1 2")), broken_pull(TWO), pull("3")];
+    let then = |floor: u64| replaced().into_iter().chain([floor_at(floor, quiet())]).collect::<Vec<Step>>();
+    let refused = drive_refused(ALWAYS, |_state| {}, then(THREE))?;
+    assert_eq!((refused.total, refused.report.fetch_failures), (THREE, 1));
+    assert_eq!(refused.logs.matches(UNKNOWN_LINE).count() as u64, TWO, "{}", refused.logs);
+    assert_eq!(refused_total(ALWAYS, then(0))?, 0);
+    let stored = drive_refused(0, |_state| {}, then(THREE))?;
+    assert_eq!(stored.total, 0);
+    assert_eq!(stored.logs.matches(UNKNOWN_LINE).count() as u64, TWO, "{}", stored.logs);
+    Ok(())
+}
+
+
+/// After a replaced session the bus delivers again what the pipeline still holds: two copies of one event, of which one stored is enough.
+#[test]
+fn one_stored_copy_of_an_event_is_enough() -> TestResult {
+    let copies = || {
+        vec![
+            floor_at(0, pull("1 2")),
+            broken_pull(TWO),
+            pull("3 1 2"),
+            floor_at(NINE, pull("4")),
+            quiet(),
+        ]
+    };
+    assert_eq!(refused_total(1, copies())?, 1);
+    let stored_then_refused: Sink = {
+        let first = AtomicUsize::new(0);
+        Box::new(move |_tenant, _documents| {
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err("the store is down".into())
+            }
+        })
+    };
+    let stub = start_stub(None, |_state| {})?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, ONE_ATTEMPT)?;
+    let outcome = drive_with_sink(&stub, nats_wiring(Arc::clone(&engine))?, &engine, (stored_then_refused, copies()))?;
+    assert_eq!((outcome.total, outcome.before), (1, FIVE));
+    Ok(())
+}
+
+
+#[test]
+fn a_dead_letter_settles_an_event_only_when_it_was_published() -> TestResult {
+    let mixed = |fail: bool| -> Step {
+        Box::new(move |state| {
+            state.consumer_floor = Some(0);
+            state.fail_publish = fail;
+            put(state, "1", message(MALFORMED, 0));
+            put(state, "2", message(EVENT, 0));
+            put(state, "3", message(EVENT, 0));
+        })
+    };
+    let published = drive_refused(ALWAYS, |_state| {}, vec![mixed(false), floor_at(THREE, quiet())])?;
+    assert_eq!((published.report.dead_lettered, published.total), (1, TWO));
+    let failed = drive_refused(ALWAYS, |_state| {}, vec![mixed(true), floor_at(THREE, quiet())])?;
+    assert_eq!((failed.report.dead_letter_failed, failed.total), (1, THREE));
+    Ok(())
+}
+
+
+#[test]
+fn past_the_pending_limit_of_the_durable_the_oldest_refused_event_is_counted_at_once() -> TestResult {
+    let limited = |limit: i64| move |state: &mut StubState| state.config_patch = Some(serde_json::json!({"max_ack_pending": limit}));
+    let two_batches = || vec![floor_at(0, pull("1 2 3")), pull("4 5 6")];
+    let full = drive_refused(ALWAYS, limited(FIVE as i64), two_batches())?;
+    assert_eq!((full.total, full.report.lost, full.before), (1, 1, TWO));
+    assert_eq!(full.logs.matches(OLDEST_LINE).count(), 1, "{}", full.logs);
+    assert!(full.logs.contains("count=1 limit=5"), "{}", full.logs);
+    let rest = two_batches().into_iter().chain([quiet(), floor_at(SIX, quiet())]).collect();
+    assert_eq!(drive_refused(ALWAYS, limited(FIVE as i64), rest)?.total, SIX);
+    let dropped = two_batches().into_iter().chain([floor_at(SIX, quiet())]).collect();
+    let checked = drive_refused(ALWAYS, limited(FIVE as i64), dropped)?;
+    assert_eq!((checked.total, checked.logs.contains(OLDEST_LINE)), (SIX, false));
+    let exact = drive_refused(ALWAYS, limited(SIX as i64), two_batches())?;
+    assert_eq!((exact.total, exact.logs.contains(OLDEST_LINE)), (0, false));
+    let unlimited = drive_refused(ALWAYS, limited(-1), two_batches())?;
+    assert_eq!((unlimited.total, unlimited.logs.contains(OLDEST_LINE)), (0, false));
+    assert_eq!(handed_back_limit(-1), LIMIT_MAX_BATCH_MESSAGES);
+    assert_eq!(handed_back_limit(LAB_PENDING), LAB_PENDING as usize);
+    Ok(())
+}
+
+
+#[test]
+fn a_stream_that_restarts_lower_keeps_only_the_refused_events_below_its_position() -> TestResult {
+    let steps = vec![
+        floor_at(0, pull("490 491 492")),
+        broken_pull(RESTORED),
+        quiet(),
+        floor_at(FAR_AHEAD, quiet()),
+    ];
+    let outcome = drive_refused(ALWAYS, |_state| {}, steps)?;
+    assert_eq!((outcome.total, outcome.before), (1, RESTORED + 1));
+    assert!(outcome.logs.contains("seen=492 delivered=490 unchecked=2"), "{}", outcome.logs);
+    let mut unsettled = Unsettled {
+        given: HashMap::from([(1, THREE), (TWO, FOUR)]),
+        holders: HashMap::from([(THREE, 1), (FOUR, TWO)]),
+        handed_back: BTreeSet::from([TWO, THREE, FIVE, SIX]),
+    };
+    assert_eq!(forget_above(&mut unsettled, THREE), TWO);
+    let kept = Unsettled {
+        given: HashMap::from([(1, THREE)]),
+        holders: HashMap::from([(THREE, 1)]),
+        handed_back: BTreeSet::from([TWO, THREE]),
+    };
+    assert_eq!(unsettled, kept);
+    Ok(())
+}
+
+
+fn given(token: u64, stream_sequence: Option<u64>) -> Delivery {
+    Delivery {
+        subject: String::new(),
+        payload: Vec::new(),
+        token,
+        message_ids: Vec::new(),
+        stored_nanos: None,
+        stream_sequence,
+    }
+}
+
+
+#[test]
+fn every_answer_leaves_nothing_in_flight_behind() -> TestResult {
+    let mut unsettled = Unsettled::default();
+    note_given(&mut unsettled, &[given(1, Some(NINE)), given(TWO, Some(NINE)), given(THREE, None)]);
+    note_answer(&mut unsettled, THREE, AckAction::Nak);
+    note_answer(&mut unsettled, TWO, AckAction::Nak);
+    assert_eq!(unsettled.handed_back, BTreeSet::from([NINE]));
+    note_answer(&mut unsettled, TWO, AckAction::Ack);
+    assert_eq!(unsettled.handed_back, BTreeSet::from([NINE]));
+    note_answer(&mut unsettled, 1, AckAction::Ack);
+    assert_eq!(unsettled, Unsettled::default());
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_batch_under_a_filter_on_one_tenant_is_not_followed() -> TestResult {
+    let stub = start_stub(None, |state| {
+        state.config_patch = Some(serde_json::json!({"filter_subject": TENANT_FILTER}))
+    })?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, ONE_ATTEMPT)?;
+    let target = SessionTarget {
+        filter_subject: TENANT_FILTER.to_owned(),
+        ..siem_target()
+    };
+    let wiring = nats_wiring_with(Arc::clone(&engine), checked_multi_thread_runtime, target)?;
+    let outcome = drive_with_sink(&stub, wiring, &engine, (refusing(ALWAYS), vec![pull("1 2 3"), quiet(), quiet()]))?;
+    assert_eq!((outcome.total, lock(&stub.hub).infos.len()), (0, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_reader_of_every_tenant_under_another_name_counts_too() -> TestResult {
+    let stub = start_stub(None, |_state| {})?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, "")?;
+    let target = SessionTarget {
+        connection_name: "detection".to_owned(),
+        ..siem_target()
+    };
+    let wiring = nats_wiring_with(Arc::clone(&engine), checked_multi_thread_runtime, target)?;
+    let outcome = drive_wiring(&stub, wiring, &engine, vec![pull("1 2 3"), pull("9"), quiet()])?;
+    assert_eq!((outcome.report.lost, outcome.total), (FIVE, FIVE));
+    Ok(())
+}
+
+
+#[test]
+fn a_message_fetched_alone_counts_as_an_arrival() -> TestResult {
+    let stub = start_stub(None, |state| state.max_payload = SMALL_LIMIT)?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, SMALL_CAP)?;
+    let alone = |sequence: &'static str| -> Step { Box::new(move |state| put(state, sequence, message(&"x".repeat(LARGE), 0))) };
+    let steps = vec![pull("1 2 3"), alone("4"), pull("5"), alone("9"), quiet()];
+    let outcome = drive_wiring(&stub, nats_wiring(Arc::clone(&engine))?, &engine, steps)?;
+    assert_eq!((outcome.total, outcome.before, outcome.report.head_pulled_alone), (THREE, NINE, TWO));
+    Ok(())
+}
+
+
+#[test]
+fn a_loss_found_before_a_pull_that_fails_is_reported_by_the_next_cycle() -> TestResult {
+    let outcome = drive(vec![pull("1 2 3"), floor_at(NINE, pull("9")), broken_pull(NINE), quiet()])?;
+    assert_eq!((outcome.report.lost, outcome.total, outcome.left), (FIVE, FIVE, 0));
+    assert_eq!(outcome.report.fetch_failures, 1);
+    assert_eq!(outcome.logs.matches(LOSS_LINE).count(), 1, "{}", outcome.logs);
+    Ok(())
+}
+
+
+/// The clock of the runtime is paused once the session is open, so only the deadline of the question moves it.
+#[test]
+fn a_floor_the_server_never_gives_is_waited_for_until_the_request_deadline() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let stub = start_stub(None, |_state| {})?;
+    let dir = tempdir()?;
+    let engine = engine_for(&dir, &stub, "")?;
+    let opened_with = current_config(&engine);
+    let asked_with = IngestSettings {
+        nats_request_timeout_ms: SHORT_REQUEST_MS,
+        ..IngestSettings::clone(&opened_with)
+    };
+    let suspected = Position {
+        highest: NINE,
+        suspected: vec![(FOUR, EIGHT)],
+        ..Position::default()
+    };
+    let mut position = suspected.clone();
+    let pulls = PullCounts::default();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let waited = runtime.block_on(async {
+        let session = open_session(&opened_with, &siem_target()).await?;
+        lock(&stub.hub).silent_info = true;
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        confirm_losses(&session, &asked_with, &mut position, &pulls).await;
+        Ok::<_, Box<dyn Error + Send + Sync>>(start.elapsed().as_millis())
+    })?;
+    assert!(
+        (u128::from(SHORT_REQUEST_MS)..=u128::from(SHORT_REQUEST_MS) + TICK_MS).contains(&waited),
+        "{waited} ms"
+    );
+    assert_eq!((position, pulls.lost_total.load(Ordering::SeqCst)), (suspected, 0));
     Ok(())
 }
