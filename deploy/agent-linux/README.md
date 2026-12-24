@@ -138,6 +138,64 @@ A bundle install plants three decoys, each root:root 0600 with fixed fake conten
 
 Tests (by hand, as root): `tests/static-test.sh` (recipe), `tests/bundle-test.sh` (bundle mode: every refusal is a mutant, each refused by name), `tests/rd-endpoint-test.sh [mutants]` (the endpoint step by behaviour in a scratch root, and its key pair mutants), `tests/rd-endpoint-live.sh` with `rd-endpoint-live-device.sh` (live proof on `rustdesk-measure`).
 
+## Release keys
+
+A signed `update` order names a build. Before it fetches that build, the agent checks the build's own signature with the public keys of `/etc/ostyr/release-keys.yaml`. The private key (the seed) stays on the owner's own machine, so whoever holds the platform can order an update but cannot choose what is installed. An agent without a valid file refuses every update as `release_keys_invalid`; everything else works. The file is read again for each update: no restart is needed.
+
+### Make the keys (on the owner's own machine)
+
+`command_tool` is an example program of this repository: `cargo build --locked -p agent-command --example command_tool` makes `target/debug/examples/command_tool`; put its directory on `PATH`. In a new, empty directory of your own (the recipe run again in the same one overwrites `release.seed`, and a lost seed means a new key on every host):
+
+    umask 077
+    id=owner-2026
+    command_tool keygen >keygen.out
+    sed -n 's/^seed //p' keygen.out >release.seed
+    public="$(sed -n 's/^public //p' keygen.out)"
+    rm keygen.out
+    key="$(printf '%s' "$public" | xxd -r -p | base64 -w0)"
+    start="$(date +%s)"
+    end=$((start + 730 * 86400))
+    printf 'keys:\n  - id: %s\n    public_key: %s\n    not_before: %s\n    not_after: %s\n    revoked: false\n' "$id" "$key" "$start" "$end" >release-keys.yaml
+
+Without `xxd`, `printf '%s' "${public^^}" | basenc --base16 -d | base64 -w0` gives the same key. Choose the end date with care: nothing warns before it, and after it the agent refuses every update as `key_not_live`.
+
+Then prove the file, before you copy it anywhere. The third command must print `accepted owner-2026`; the last one prints the digest that `install.sh` asks for:
+
+    digest="$(printf 'test' | sha256sum | cut -d' ' -f1)"
+    signature="$(command_tool release-sign release.seed linux 0.0.1 "$digest" 1)"
+    command_tool release-verify release-keys.yaml linux 0.0.1 "$digest" 1 "$signature"
+    sha256sum release-keys.yaml
+
+### The file
+
+    keys:
+      - id: <id>
+        public_key: <the 32 bytes in base64, 44 characters>
+        not_before: <Unix seconds>
+        not_after: <Unix seconds>
+        revoked: false
+
+- 1 to 16 keys and at most 16384 bytes, printable ASCII, no comment, no quotes around an id or a key. An id has 1 to 64 letters, digits, `_`, `.` or `-` and does not start with `.` or `-`.
+- `install.sh` checks this and the digest, not the rest: a repeated id or key, a weak key, reversed dates or an unknown field pass the installer and make the agent refuse every update. The `release-verify` above finds them.
+
+### Install the file
+
+Carry `release-keys.yaml` and its digest from the owner's machine straight to each endpoint, into a directory that only root can write. Never send them through the compose host or in the enrolment bundle: whoever holds that host must not be able to choose who signs updates. `release.seed` never leaves the owner's machine. Then, as root on the endpoint:
+
+    sudo /bin/bash -p install.sh --release-keys /root/release-keys.yaml --release-keys-digest <sha256 of the file> /srv/ostyr-stage /root/ostyr-bundle <bundle-sha256>
+
+The two options go together, in this order, after `--restart-running` and before `--with-remote-desktop`, and need a bundle. The installer writes the file as root 0600 and prints its SHA-256 and key ids. Without the options it neither reads nor mentions the file, so a missing one is not reported.
+
+### Sign a build
+
+On the owner's machine, for each build (`<sha256>` and `<size>` in bytes are those of the agent binary):
+
+    command_tool release-sign release.seed linux <version> <sha256> <size>
+
+### Change or revoke a key
+
+`install.sh` never replaces a different file: it stops before any change and prints the SHA-256 and the key ids of the one in place. Make the new file on the owner's machine, in a new, empty directory: the recipe run again where the old keys were made overwrites `release.seed`, and a lost seed means a new key on every host. For a new key, run the recipe there with another `id`; for a revocation, copy the old `release-keys.yaml` there, set `revoked: true` on that key and keep the entry. Prove the new file as above (`release-sign` takes the path of the seed of a key that stays valid), then on each endpoint review the old file, run `sudo rm /etc/ostyr/release-keys.yaml` and the `install.sh` command with the new file. Between the two, updates are refused. Each host has its own copy: a key stays trusted on every host where this was not done.
+
 ## Three command keys (LA4C0)
 
 - A 3-key bundle makes the agent accept signed `update` and `change_policy` orders. An agent older than LA3A refuses a keys file that names `update` or `change_policy` and fails every run before the dial: install a 3-key bundle only with a stage that ships LA3A.

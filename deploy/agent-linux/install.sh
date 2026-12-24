@@ -1,7 +1,8 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh [--restart-running] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+# Usage: deploy/agent-linux/install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <endpoint binary> <rendezvous host:port> <relay host:port> <hbbs key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
 #        deploy/agent-linux/install.sh --uninstall-remote-desktop
 # RD3B-S4D: --with-remote-desktop (bundle form only) also installs the patched RustDesk endpoint, its unit and root's endpoint configuration; see the "Remote desktop endpoint" section of README.md. Without the flag nothing about the endpoint is read or written.
+# LA4CR: --release-keys (bundle form only) also installs the owner's public release keys as /etc/ostyr/release-keys.yaml and never replaces a different file there; see the "Release keys" section of README.md. Without the option nothing about that file is read, written or printed.
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
@@ -21,9 +22,12 @@ fail() {
     exit 1
 }
 
-readonly USAGE="usage: install.sh [--restart-running] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the flags need a bundle and come first)"
+readonly USAGE="usage: install.sh [--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop <binary> <rendezvous host:port> <relay host:port> <key file> [--keep-peer-id]] <stage dir> [<bundle dir> <bundle sha256>] (the options need a bundle and come first, in this order)"
 readonly UNINSTALL_USAGE="usage: install.sh --uninstall-remote-desktop (no other argument)"
 RESTART_RUNNING=0
+RELEASE_ENABLED=0
+RELEASE_FILE_ARG=""
+RELEASE_DIGEST_ARG=""
 RD_ENABLED=0
 RD_KEEP_PEER_ID=0
 RD_EXECUTABLE_ARG=""
@@ -39,6 +43,17 @@ else
         RESTART_RUNNING=1
         shift
     fi
+    if [ "${1:-}" = --release-keys ]; then
+        { [ $# -ge 4 ] && [ "$3" = --release-keys-digest ]; } || fail "$USAGE"
+        RELEASE_ENABLED=1
+        RELEASE_FILE_ARG="$2"
+        RELEASE_DIGEST_ARG="$4"
+        [[ $RELEASE_DIGEST_ARG =~ ^[0-9a-f]{64}$ ]] || fail "the release keys digest is not 64 lowercase hex digits"
+        shift 4
+    fi
+    for argument in "$@"; do
+        [[ $argument != --release-key* ]] || fail "$USAGE"
+    done
     if [ "${1:-}" = --with-remote-desktop ]; then
         [ $# -ge 5 ] || fail "$USAGE"
         RD_ENABLED=1
@@ -52,12 +67,15 @@ else
             shift
         fi
     fi
-    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
+    if [ "$RESTART_RUNNING" -eq 1 ] || [ "$RELEASE_ENABLED" -eq 1 ] || [ "$RD_ENABLED" -eq 1 ]; then
         [ $# -eq 3 ] || fail "$USAGE"
     fi
     [ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
+    for argument in "$@"; do
+        [[ $argument != --* ]] || fail "$USAGE"
+    done
 fi
-readonly RESTART_RUNNING RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
+readonly RESTART_RUNNING RELEASE_ENABLED RELEASE_FILE_ARG RELEASE_DIGEST_ARG RD_ENABLED RD_KEEP_PEER_ID MODE_UNINSTALL RD_EXECUTABLE_ARG RD_RENDEZVOUS_ARG RD_RELAY_ARG RD_KEY_ARG
 readonly STAGE_ARG="${1:-}"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
@@ -120,6 +138,14 @@ readonly KEYS_LINE_COUNT=19
 readonly LEGACY_KEYS_LINE_COUNT=7
 readonly KEYS_ALLOWED_BYTES='a-z0-9_ :,\n[]-'
 readonly KEYS_PUBLIC_KEY_LINE='    public_key: [0-9a-f]{64}'
+readonly RELEASE_NAME=release-keys.yaml
+readonly RELEASE_LABEL="release keys file"
+readonly RELEASE_MAX_BYTES=16384
+readonly RELEASE_MAX_KEYS=16
+readonly RELEASE_FORBIDDEN_BYTES=('!' '&' '*' '|' '>' "\\" '#' '[' ']' '{' '}' '?')
+readonly RELEASE_FORBIDDEN_SEQUENCES=('<<' '---' '...')
+readonly RELEASE_ID_VALUE='[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
+readonly RELEASE_KEY_VALUE='[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]='
 readonly MARKER_RE='^[0-9a-f]{64}$'
 HAS_KEYS=0
 UNIT_RUNNING=0
@@ -966,6 +992,69 @@ refuse_untrusted_input_file() {
     [ "$(stat -c %s "$resolved")" -le "$max_bytes" ] || fail "the $label $(quoted "$path") is larger than $max_bytes bytes"
 }
 
+count_release_lines() {
+    grep -acE "$2" "$1" || true
+}
+
+check_release_field() {
+    local file="$1" field="$2" value="$3" expected="$4"
+    { [ "$(count_release_lines "$file" "^ *(- +)?$field *:")" -eq "$expected" ] && [ "$(count_release_lines "$file" "^ *(- +)?$field: +$value *\$")" -eq "$expected" ]; } ||
+        fail "the $RELEASE_LABEL does not hold one valid, unquoted $field for each key"
+}
+
+check_release_text() {
+    local file="$1"
+    local text key_lines
+    [ "$(stat -c %s "$file")" -le "$RELEASE_MAX_BYTES" ] || fail "the $RELEASE_LABEL is larger than $RELEASE_MAX_BYTES bytes"
+    [ "$(sha256sum <"$file" | cut -d' ' -f1)" = "$RELEASE_DIGEST_ARG" ] || fail "the $RELEASE_LABEL does not match the digest given"
+    [ "$(tr -d ' -~\n' <"$file" | wc -c)" -eq 0 ] || fail "the $RELEASE_LABEL holds a byte that is not printable ASCII or LF"
+    for text in "${RELEASE_FORBIDDEN_BYTES[@]}"; do
+        ! grep -aqF -e "$text" "$file" || fail "the $RELEASE_LABEL holds a character the agent refuses"
+    done
+    for text in "${RELEASE_FORBIDDEN_SEQUENCES[@]}"; do
+        ! grep -aqF -e "$text" "$file" || fail "the $RELEASE_LABEL holds a sequence the agent refuses"
+    done
+    key_lines="$(count_release_lines "$file" '^ *-')"
+    { [ "$key_lines" -ge 1 ] && [ "$key_lines" -le "$RELEASE_MAX_KEYS" ]; } || fail "the $RELEASE_LABEL does not hold 1 to $RELEASE_MAX_KEYS keys"
+    check_release_field "$file" id "$RELEASE_ID_VALUE" "$key_lines"
+    check_release_field "$file" public_key "$RELEASE_KEY_VALUE" "$key_lines"
+}
+
+release_key_ids() {
+    local -a ids
+    mapfile -t ids < <(sed -nE "s/^ *(- +)?id: +($RELEASE_ID_VALUE) *\$/\2/p" "$1")
+    if [ "${#ids[@]}" -eq 0 ]; then ids=(none); fi
+    printf '%s' "${ids[*]:0:RELEASE_MAX_KEYS}"
+    if [ "${#ids[@]}" -gt "$RELEASE_MAX_KEYS" ]; then printf ' and %s more' $((${#ids[@]} - RELEASE_MAX_KEYS)); fi
+}
+
+refuse_other_release_keys() {
+    local installed="$DEST$CONFIG_DIR/$RELEASE_NAME" copy="$BUNDLE_COPY/render/release-keys.installed"
+    local digest
+    check_keys_file "$installed"
+    if [ -e "$installed" ]; then
+        "$RD_HEAD" -c $((RELEASE_MAX_BYTES + 1)) "$installed" >"$copy"
+        digest="SHA-256 $(sha256sum <"$copy" | cut -d' ' -f1)"
+        [ "$(stat -c %s "$copy")" -le "$RELEASE_MAX_BYTES" ] || digest="larger than $RELEASE_MAX_BYTES bytes"
+        cmp -s "$copy" "$BUNDLE_COPY/render/$RELEASE_NAME" ||
+            fail "$(quoted "$installed") is another $RELEASE_LABEL ($digest, key ids: $(release_key_ids "$copy")), nothing was changed: review it, run rm $(quoted "$installed"), then run the same command again"
+    fi
+}
+
+prepare_release_keys() {
+    local copy="$BUNDLE_COPY/render/$RELEASE_NAME"
+    refuse_untrusted_input_file "$RELEASE_LABEL" "$RELEASE_FILE_ARG" "$RELEASE_MAX_BYTES"
+    "$RD_HEAD" -c $((RELEASE_MAX_BYTES + 1)) "$(realpath "$RELEASE_FILE_ARG")" >"$copy"
+    check_release_text "$copy"
+    refuse_other_release_keys
+}
+
+place_release_keys() {
+    local installed="$DEST$CONFIG_DIR/$RELEASE_NAME"
+    place_file "$BUNDLE_COPY/render/$RELEASE_NAME" "$installed" 600
+    echo "release keys: $(quoted "$installed") SHA-256 $(sha256sum <"$installed" | cut -d' ' -f1), key ids: $(release_key_ids "$installed")"
+}
+
 check_rd_key_text() {
     local file="$1"
     local text
@@ -1270,6 +1359,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     check_destinations
     refuse_older_keys
     mkdir "$BUNDLE_COPY/render"
+    if [ "$RELEASE_ENABLED" -eq 1 ]; then prepare_release_keys; fi
     if [ "$RD_ENABLED" -eq 1 ]; then
         RD_RENDER="$BUNDLE_COPY/render/rd"
         prepare_remote_desktop
@@ -1319,6 +1409,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644
     place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
     place_keys
+    if [ "$RELEASE_ENABLED" -eq 1 ]; then place_release_keys; fi
     place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
     place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
     place_file "$BUNDLE_COPY/render/$ROLLBACK_SERVICE_NAME" "$DEST$UNIT_DIR/$ROLLBACK_SERVICE_NAME" 644
