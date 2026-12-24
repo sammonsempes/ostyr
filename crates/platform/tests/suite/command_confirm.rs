@@ -5,9 +5,11 @@ use agent_command::model::Action;
 use command_issue::issue::{action_of, IssueAction};
 use core_api::mfa_step_up::{lock_tables, store_proof, StepUpProof};
 use core_api::types::SharedState;
+use core_config::reload::{reload, ReloadOutcome};
 use pg_fake::fake::int8_cell;
 use platform::command_requests::command_digest;
 use serde_json::Value;
+use std::fs;
 use std::sync::{LazyLock, MutexGuard, PoisonError};
 use time::OffsetDateTime;
 
@@ -148,8 +150,25 @@ pub fn approval_row(approver: &str, kind: &str, at: i64) -> Vec<Option<Vec<u8>>>
 }
 
 
-pub fn classed(site: &Site, class: &str) {
-    gate_rows(site).criticality = vec![[class.to_owned(), "declared".to_owned()]];
+/// Writes the agent map of the gate and reloads it, as an operator's edit does.
+pub fn mapped(site: &Site, text: &str) -> Result<ReloadOutcome, TestError> {
+    let approval = site.runtime.approval.as_ref().ok_or("no approval runtime")?;
+    fs::write(&approval.agent_file, text)?;
+    Ok(reload(&approval.agents))
+}
+
+
+pub fn map_text(asset: &str, class: Option<&str>) -> String {
+    let line = class.map_or_else(String::new, |word| format!("    criticality: {word}\n"));
+    format!("tenant: acme\nagents:\n  - agent_id: agent1\n    asset: {asset}\n{line}")
+}
+
+
+/// Gives the asset of `agent1` this class in the live map.
+pub fn classed(site: &Site, class: &str) -> TestResult {
+    let outcome = mapped(site, &map_text("web01", Some(class)))?;
+    assert!(matches!(outcome, ReloadOutcome::Applied { .. }), "{class}: {outcome:?}");
+    Ok(())
 }
 
 

@@ -9,8 +9,6 @@ use crate::types::GateNote;
 use alerts::model::Lease;
 use axum::http::StatusCode;
 use cmdb::model::Criticality;
-use cmdb::pg::pg_executor;
-use cmdb::store::declared_criticality;
 use command_issue::issue::{action_of, IssueAction};
 use command_issue::order::check_order_target;
 use core_api::mfa_step_up::{key_of, mfa_proof_of, remove_proof};
@@ -21,7 +19,7 @@ use core_config::parse::read_file;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::{ConfigState, SettingsMap};
 use core_pg::scope::{tenant_scope, TenantScope};
-use remote_shell::agent_map::{agent_loader, agent_state, AgentMap};
+use remote_shell::agent_map::{agent_loader, agent_state, resolve_entry, AgentMap};
 use remote_shell::approval::evidence_of;
 use remote_shell::approval_model::ApproverStanding;
 use remote_shell::backend::pg_execute;
@@ -48,6 +46,18 @@ pub const SETTING_AGENT_MAP_FILE: &str = "commands.agent_map_file";
 
 
 pub const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
+
+/// The class is written in the operator agent map.
+pub const SOURCE_MAP: &str = "map";
+
+
+/// The machine is in the map with no class, so it is critical.
+pub const SOURCE_ABSENT: &str = "absent";
+
+
+/// The map of this tenant names no asset for the agent, so it is critical.
+pub const SOURCE_UNMAPPED: &str = "unmapped";
 
 
 pub const REASON_NO_REQUEST: &str = "no_request";
@@ -121,18 +131,6 @@ pub fn criticality_token(level: Criticality) -> &'static str {
 }
 
 
-/// Only the closed words parse; anything else is no criticality, which the caller reads as critical.
-pub fn criticality_of_text(text: &str) -> Option<Criticality> {
-    match text {
-        "low" => Some(Criticality::Low),
-        "medium" => Some(Criticality::Medium),
-        "high" => Some(Criticality::High),
-        "critical" => Some(Criticality::Critical),
-        _ => None,
-    }
-}
-
-
 /// The one asset the operator map names for this agent in this tenant: none, or more than one, is no asset.
 pub fn asset_of(map: &AgentMap, tenant: &str, agent: &str) -> Option<String> {
     let mut hits = map
@@ -144,11 +142,34 @@ pub fn asset_of(map: &AgentMap, tenant: &str, agent: &str) -> Option<String> {
 }
 
 
-/// Only a `declared` attribute that parses counts.
-pub fn declared_level(stored: Option<(String, String)>) -> Option<Criticality> {
-    stored
-        .filter(|(_value, source)| source == "declared")
-        .and_then(|(value, _source)| criticality_of_text(&value))
+/// The class an order is judged by, and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetClass {
+    pub level: Criticality,
+    pub source: &'static str,
+}
+
+
+/// The class of the agent's one asset in this snapshot of the map; no asset or no class is critical.
+pub fn class_of(map: &AgentMap, tenant: &str, agent: &str) -> AssetClass {
+    let written = asset_of(map, tenant, agent)
+        .and_then(|asset| resolve_entry(map, tenant, &asset))
+        .map(|(_identity, class)| class);
+    let (level, source) = match written {
+        Some(Some(level)) => (level, SOURCE_MAP),
+        Some(None) => (UNKNOWN_ASSET_CRITICALITY, SOURCE_ABSENT),
+        None => (UNKNOWN_ASSET_CRITICALITY, SOURCE_UNMAPPED),
+    };
+    AssetClass { level, source }
+}
+
+
+/// The two audit parameters of a class; every `command.issue` record written after it is known carries them.
+pub fn class_note(class: AssetClass) -> GateNote {
+    vec![
+        ("criticality", criticality_token(class.level).to_owned()),
+        ("criticality_source", class.source.to_owned()),
+    ]
 }
 
 
@@ -234,7 +255,7 @@ pub fn open_approval(
 
 /// The tenant scope of the identity; a tenant the register refuses is a fixed internal refusal, audited.
 pub fn gate_scope(caller: &Caller, action: &IssueAction, agent: &str) -> Result<TenantScope, Refusal> {
-    tenant_scope(&caller.identity.tenant).map_err(|_refused| gate_denied(caller, action, agent, INTERNAL.code, INTERNAL))
+    tenant_scope(&caller.identity.tenant).map_err(|_refused| gate_denied(caller, action, agent, (INTERNAL.code, GateNote::new()), INTERNAL))
 }
 
 
@@ -255,9 +276,12 @@ pub fn standing_of(caller: &Caller, tenant: &str, approver: &str) -> ApproverSta
 }
 
 
-/// A refusal is audited `denied` with its fixed reason; a failed append is logged and the refusal still answers.
-pub fn gate_denied(caller: &Caller, action: &IssueAction, target: &str, reason: &str, refusal: Refusal) -> Refusal {
-    let parameters = vec![("reason", reason.to_owned()), ("action", action_text(action).to_owned())];
+/// A refusal is audited `denied` with its fixed reason and the class when it is known; a failed append is logged and the refusal still answers.
+pub fn gate_denied(caller: &Caller, action: &IssueAction, target: &str, (reason, note): (&str, GateNote), refusal: Refusal) -> Refusal {
+    let parameters = [("reason", reason.to_owned()), ("action", action_text(action).to_owned())]
+        .into_iter()
+        .chain(note)
+        .collect();
     if let Err(error) = crate::commands::audit_record(caller, crate::commands::ACTION_ISSUE, Outcome::Denied, target, parameters) {
         tracing::error!(%error, "command approval denial audit failed");
     }
@@ -297,22 +321,6 @@ pub fn approval_reason(error: &ApprovalError) -> Result<&'static str, Refusal> {
 }
 
 
-/// The declared criticality of the agent's asset: `None` (critical) for an unknown asset, a foreign tenant map or an undeclared value; a read failure is a refusal, never low.
-pub async fn criticality_of(held: &Lease, scope: &TenantScope, map: &AgentMap, tenant: &str, agent: &str) -> Result<Option<Criticality>, Refusal> {
-    match asset_of(map, tenant, agent) {
-        Some(asset) => {
-            let exec = pg_executor(&held.client, held.deadline);
-            let stored = declared_criticality(&exec, scope, &asset).await.map_err(|error| {
-                tracing::warn!(%error, "command criticality read failed");
-                UNAVAILABLE
-            })?;
-            Ok(declared_level(stored))
-        }
-        None => Ok(None),
-    }
-}
-
-
 pub struct GateInput<'text> {
     pub agent: &'text str,
     pub request_id: Option<&'text str>,
@@ -329,11 +337,11 @@ pub fn request_id_of(text: Option<&str>) -> Result<Option<&str>, Refusal> {
 pub async fn approved(
     (caller, commands, held): (&Caller, &CommandsState, &Lease),
     (action, input): (&IssueAction, &GateInput<'_>),
-    (scope, policy, level): (&TenantScope, &ValidatedPolicy, Criticality),
+    (scope, policy, class): (&TenantScope, &ValidatedPolicy, AssetClass),
 ) -> Result<GateNote, Refusal> {
     let tenant = &caller.identity.tenant;
     let now = now_of(caller);
-    let deny = |reason: &str, refusal: Refusal| gate_denied(caller, action, input.agent, reason, refusal);
+    let deny = |reason: &str, refusal: Refusal| gate_denied(caller, action, input.agent, (reason, class_note(class)), refusal);
     let unavailable = |error: &RequestError| {
         tracing::warn!(%error, "command approval store refused");
         deny(UNAVAILABLE.code, UNAVAILABLE)
@@ -371,7 +379,7 @@ pub async fn approved(
         created_at: row.request.created_at,
     };
     check_mfa(policy, &open, evidence.mfa.as_ref(), now).map_err(|refusal| deny(&refusal.to_string(), STEP_UP_REQUIRED))?;
-    let approvers = check_approvals(policy, &access, &open, Some(level), &evidence, now)
+    let approvers = check_approvals(policy, &access, &open, Some(class.level), &evidence, now)
         .map_err(|refusal| deny(open_refusal_reason(&refusal), APPROVAL_REQUIRED))?;
     consume_command_request(&mut exec, scope, id, &caller.user, &binding, now)
         .await
@@ -385,24 +393,22 @@ pub async fn approved(
 }
 
 
-/// The gate of one issue: a non-gated action passes with no note; a gated one reads its criticality and always consumes one confirmed request.
+/// The gate of one issue: a non-gated action passes with no note; a gated one reads its class once in the agent map and always consumes one confirmed request.
 pub async fn gate(
     (caller, commands, held): (&Caller, &CommandsState, &Lease),
     (action, input): (&IssueAction, &GateInput<'_>),
 ) -> Result<GateNote, Refusal> {
     match requires_approval(action) {
         true => {
-            let deny = |refusal: Refusal| gate_denied(caller, action, input.agent, refusal.code, refusal);
+            let deny = |refusal: Refusal| gate_denied(caller, action, input.agent, (refusal.code, GateNote::new()), refusal);
             let approval = commands.runtime.approval.as_ref().ok_or_else(|| deny(NOT_CONFIGURED))?;
             let tenant = &caller.identity.tenant;
             check_order_target(tenant, input.agent).map_err(|_refused| deny(INVALID_AGENT))?;
             let scope = gate_scope(caller, action, input.agent)?;
             let policy = current_config(&approval.policy);
-            let agents = current_config(&approval.agents);
-            let found = criticality_of(held, &scope, &agents, tenant, input.agent).await.map_err(deny)?;
-            let level = found.unwrap_or(UNKNOWN_ASSET_CRITICALITY);
-            let extra = approved((caller, commands, held), (action, input), (&scope, &policy, level)).await?;
-            Ok([("criticality", criticality_token(level).to_owned())].into_iter().chain(extra).collect())
+            let class = class_of(&current_config(&approval.agents), tenant, input.agent);
+            let extra = approved((caller, commands, held), (action, input), (&scope, &policy, class)).await?;
+            Ok(class_note(class).into_iter().chain(extra).collect())
         }
         false => Ok(Vec::new()),
     }

@@ -72,16 +72,11 @@ mkdir "$WORK/policies"
 POLICY_TEXT='settings:\n  poll_seconds: 90\n'
 printf "$POLICY_TEXT" >"$WORK/policies/web-1.yaml"
 printf 'dual_approval_from: critical\n' >"$WORK/approval-policy.yaml"
-cat >"$WORK/agents.yaml" <<EOT
-tenant: lab
-agents:
-  - agent_id: agent1
-    asset: web-crit
-  - agent_id: agent2
-    asset: web-low
-  - agent_id: agent3
-    asset: web-api
-EOT
+# agents_map <class of web-low>: the operator agent map; web-crit is critical and web-none has no class.
+agents_map() {
+    printf 'tenant: lab\nagents:\n  - agent_id: agent1\n    asset: web-crit\n    criticality: critical\n  - agent_id: agent2\n    asset: web-low\n    criticality: %s\n  - agent_id: agent3\n    asset: web-none\n' "$1"
+}
+agents_map low >"$WORK/agents.yaml"
 head -c 32 /dev/urandom >"$WORK/store.key"
 printf 'passwordpassword\n' >"$WORK/compromised.txt"
 cat >"$WORK/roles.json" <<'JSON'
@@ -193,10 +188,24 @@ refused() {
 }
 NEED=approval_required
 STEP=step_up_required
-echo "--- cmdb and agent map: web-crit critical, web-low low, web-api low but from the api source"
-psql_run "INSERT INTO cmdb_assets (tenant, id, kind, lifecycle, version) VALUES ('lab','web-crit','server','active',1),('lab','web-low','server','active',1),('lab','web-api','server','active',1)"
-psql_run "INSERT INTO cmdb_attributes (tenant, asset, name, value, source) VALUES ('lab','web-crit','criticality','critical','declared'),('lab','web-low','criticality','low','declared'),('lab','web-api','criticality','low','api')"
-class_low() { psql_run "UPDATE cmdb_attributes SET value = '$1' WHERE tenant = 'lab' AND asset = 'web-low' AND name = 'criticality'"; }
+# class_low <class>: edits the class of web-low in the map and waits until the reload is audited; the same class again changes nothing.
+class_low() {
+    local before
+    if [[ "$(agents_map "$1")" != "$(cat "$WORK/agents.yaml")" ]]; then
+        before=$(grep '"config.reload"' "$WORK/audit.log" | grep -c 'criticality.web-low')
+        agents_map "$1" >"$WORK/agents.new"
+        mv "$WORK/agents.new" "$WORK/agents.yaml"
+        for _ in $(seq 1 100); do
+            [[ "$(grep '"config.reload"' "$WORK/audit.log" | grep -c 'criticality.web-low')" -gt "$before" ]] && break
+            sleep 0.1
+        done
+        check "class-$1-reloaded" 1 "$(($(grep '"config.reload"' "$WORK/audit.log" | grep -c 'criticality.web-low') - before))"
+    fi
+}
+class_of_last() { grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '"\(.parameters.criticality) \(.parameters.criticality_source)"'; }
+echo "--- the CMDB says low for every asset: planted by SQL, never read"
+psql_run "INSERT INTO cmdb_assets (tenant, id, kind, lifecycle, version) VALUES ('lab','web-crit','server','active',1),('lab','web-low','server','active',1),('lab','web-none','server','active',1)"
+psql_run "INSERT INTO cmdb_attributes (tenant, asset, name, value, source) VALUES ('lab','web-crit','criticality','low','declared'),('lab','web-low','criticality','low','declared'),('lab','web-none','criticality','low','declared')"
 echo "--- no request: refused on every class"
 for class in low medium high critical; do
     class_low "$class"
@@ -217,19 +226,22 @@ for class in low medium high; do
     prove admin "$RC"
     leaves "confirmed-$class" "$ADMIN" /commands/update "$(upd agent2 1.1.0 "$SHA" "$RC")"
     check "confirmed-$class-used" used "$(state_of "$RC")"
-    check "confirmed-$class-audit" "$class $RC null" "$(grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '"\(.parameters.criticality) \(.parameters.approval_request) \(.parameters.approved_by)"')"
+    check "confirmed-$class-audit" "$class map $RC null" "$(grep '"command.issue"' "$WORK/audit.log" | tail -1 | jq -r '"\(.parameters.criticality) \(.parameters.criticality_source) \(.parameters.approval_request) \(.parameters.approved_by)"')"
     refused "again-$class" $NEED request_used "$ADMIN" /commands/update "$(upd agent2 1.1.0 "$SHA" "$RC")"
 done
 class_low low
-echo "--- critical, api source and unknown agent: the passkey alone is not enough"
+echo "--- critical, no class (attack 1: a declared low in the CMDB) and unknown agent: the passkey alone is not enough"
 R1=$(newreq "$ADMIN" agent1 1.2.3)
 RA=$(newreq "$ADMIN" agent3 1.0.2)
 RU=$(newreq "$ADMIN" agent9 1.0.2)
 age
 for id in "$R1" "$RA" "$RU"; do prove admin "$id"; done
 refused critical-unapproved $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")"
-refused api-source-is-critical $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent3 1.0.2 "$SHA" "$RA")"
+check critical-class "critical map" "$(class_of_last)"
+refused no-class-is-critical $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent3 1.0.2 "$SHA" "$RA")"
+check no-class-class "critical absent" "$(class_of_last)"
 refused unknown-agent-is-critical $NEED approval_invalid "$ADMIN" /commands/update "$(upd agent9 1.0.2 "$SHA" "$RU")"
+check unknown-agent-class "critical unmapped" "$(class_of_last)"
 check approve-by-capp 200 "$(approve "$CAPP" "$R1")"
 leaves approved-and-confirmed "$ADMIN" /commands/update "$(upd agent1 1.2.3 "$SHA" "$R1")"
 check state-used used "$(state_of "$R1")"
@@ -317,15 +329,39 @@ age
 prove admin "$R7"
 refused seventeen-approvals $NEED too_many_approvals "$ADMIN" /commands/update "$(upd agent1 7.0.0 "$SHA" "$R7")"
 check r7-not-consumed pending "$(state_of "$R7")"
-echo "--- the criticality store is unavailable: 503, never low, and the confirmation is kept"
-R8=$(newreq "$ADMIN" agent2 8.0.0)
+echo "--- attack 2: the CMDB attributes away, a machine classed high still gets its order"
+class_low high
+RH=$(newreq "$ADMIN" agent2 7.9.0)
+age
+prove admin "$RH"
+psql_run "ALTER TABLE cmdb_attributes RENAME TO cmdb_attributes_away"
+leaves cmdb-away-high "$ADMIN" /commands/update "$(upd agent2 7.9.0 "$SHA" "$RH")"
+psql_run "ALTER TABLE cmdb_attributes_away RENAME TO cmdb_attributes"
+class_low low
+echo "--- the request register is unavailable: 503 on a critical machine, and the confirmation is kept"
+R8=$(newreq "$ADMIN" agent1 8.0.0)
+check approve-r8 200 "$(approve "$CAPP" "$R8")"
 age
 prove admin "$R8"
-psql_run "ALTER TABLE cmdb_attributes RENAME TO cmdb_attributes_away"
-check store-down 503 "$(post "$ADMIN" /commands/update "$(upd agent2 8.0.0 "$SHA" "$R8")")"
+psql_run "ALTER TABLE remote_shell_requests RENAME TO remote_shell_requests_away"
+check store-down 503 "$(post "$ADMIN" /commands/update "$(upd agent1 8.0.0 "$SHA" "$R8")")"
 check store-down-code command_unavailable "$(code_of)"
-psql_run "ALTER TABLE cmdb_attributes_away RENAME TO cmdb_attributes"
-leaves store-back "$ADMIN" /commands/update "$(upd agent2 8.0.0 "$SHA" "$R8")"
+check store-down-class "critical map" "$(class_of_last)"
+psql_run "ALTER TABLE remote_shell_requests_away RENAME TO remote_shell_requests"
+leaves store-back "$ADMIN" /commands/update "$(upd agent1 8.0.0 "$SHA" "$R8")"
+echo "--- attack 7: an approval of agent1 stays with agent1 after both agents were remapped"
+R10=$(newreq "$ADMIN" agent1 8.1.0)
+check approve-r10 200 "$(approve "$CAPP" "$R10")"
+age
+prove admin "$R10"
+cp "$WORK/agents.yaml" "$WORK/agents.kept"
+printf 'tenant: lab\nagents:\n  - agent_id: agent2\n    asset: web-crit\n    criticality: critical\n  - agent_id: agent1\n    asset: web-low\n    criticality: low\n' >"$WORK/agents.yaml"
+sleep 4
+refused remapped-other-agent $NEED request_mismatch "$ADMIN" /commands/update "$(upd agent2 8.1.0 "$SHA" "$R10")"
+leaves remapped-own-agent "$ADMIN" /commands/update "$(upd agent1 8.1.0 "$SHA" "$R10")"
+check remapped-class "low map" "$(class_of_last)"
+cp "$WORK/agents.kept" "$WORK/agents.yaml"
+sleep 4
 echo "--- a shorter passkey age applies live to the next order"
 R9=$(newreq "$ADMIN" agent2 9.0.0)
 age
@@ -378,6 +414,9 @@ contains audit-approval-request "$R1" "$AUDIT"
 contains audit-approved-by '"approved_by":"capp"' "$(tr -d ' ' <<<"$AUDIT")"
 contains audit-criticality-critical '"criticality":"critical"' "$(tr -d ' ' <<<"$AUDIT")"
 contains audit-criticality-low '"criticality":"low"' "$(tr -d ' ' <<<"$AUDIT")"
+for source in map absent unmapped; do
+    contains "audit-source-$source" "\"criticality_source\":\"$source\"" "$(tr -d ' ' <<<"$AUDIT")"
+done
 for reason in no_request request_mismatch request_used approval_invalid too_many_approvals command_unavailable mfa_missing mfa_expired; do
     contains "audit-reason-$reason" "\"reason\":\"$reason\"" "$(tr -d ' ' <<<"$AUDIT")"
 done

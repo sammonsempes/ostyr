@@ -70,7 +70,7 @@ EOT
 mkdir "$WORK/policies"
 printf 'settings:\n  poll_seconds: 90\n' >"$WORK/policies/web-1.yaml"
 printf 'dual_approval_from: critical\n' >"$WORK/approval-policy.yaml"
-printf 'tenant: lab\nagents:\n  - agent_id: agent1\n    asset: web-1\n' >"$WORK/agents.yaml"
+printf 'tenant: lab\nagents:\n  - agent_id: agent1\n    asset: web-1\n    criticality: low\n' >"$WORK/agents.yaml"
 printf 'outside-tree-marker-7731\n' >"$WORK/outside.yaml"
 ln -s "$WORK/outside.yaml" "$WORK/policies/link.yaml"
 head -c 32 /dev/urandom >"$WORK/store.key"
@@ -122,9 +122,6 @@ timeout 1h "$BIN/rd_serve" "$WORK/module.yaml" >"$WORK/platform.log" 2>&1 <"$WOR
 API_PID=$!
 for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:7472/health && break; sleep 0.5; done
 U=http://127.0.0.1:7472
-psql_run() { PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=verify-full PGSSLROOTCERT="$DATASTORE_CA" psql -X -q -tA -v ON_ERROR_STOP=1 -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -c "$1"; }
-psql_run "INSERT INTO cmdb_assets (tenant, id, kind, lifecycle, version) VALUES ('lab', 'web-1', 'server', 'active', 1) ON CONFLICT DO NOTHING"
-psql_run "INSERT INTO cmdb_attributes (tenant, asset, name, value, source) VALUES ('lab', 'web-1', 'criticality', 'low', 'declared') ON CONFLICT DO NOTHING"
 ADMIN=
 for _ in 1 2 3; do
     CODE=$($AUTH <<<"totp $secret")
@@ -164,6 +161,7 @@ sleep 6
 prove "$UPDATE_ID"
 prove "$POLICY_ID"
 check update-201 201 "$(post "$ADMIN" /commands/update "$(with "$UPDATE" request_id "$UPDATE_ID")")"; cat "$WORK/body"; echo
+check update-class "low map" "$(grep '"command.issue"' "$WORK/audit.log" | tail -1 | sed -n 's/.*"criticality": *"\([a-z]*\)".*"criticality_source": *"\([a-z]*\)".*/\1 \2/p')"
 check policy-201 201 "$(post "$ADMIN" /commands/change_policy "$(with "$POLICY" request_id "$POLICY_ID")")"; cat "$WORK/body"; echo
 echo "--- stream"
 for seq in 1 2; do N stream get orders "$seq" 2>&1 | grep -aE 'Item|Nats-Msg-Id|Subject|Received' ; done

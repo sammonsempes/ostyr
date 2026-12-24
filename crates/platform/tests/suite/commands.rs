@@ -11,7 +11,6 @@ use crate::nats_stub::{lock as lock_stub, start_stub, Stub};
 use crate::types::{Cells, TestError, TestResult};
 use axum::body::Body;
 use axum::Router;
-use cmdb::store::CRITICALITY_SQL;
 use command_issue::limits::Limits;
 use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, ROW_SQL, SESSION_LOCK_SQL};
 use core_api::model::ApiState;
@@ -120,19 +119,13 @@ pub struct Script {
 }
 
 
-/// What the fake answers to the four statements of the approval gate, and the order they arrived in.
+/// What the fake answers to the three statements of the approval gate, and the order they arrived in.
 pub struct GateRows {
-    pub criticality: Vec<[String; PAIR]>,
     pub request: Cells,
     pub approvals: Cells,
     pub consumed: Cells,
     pub seen: Vec<&'static str>,
     pub on_read: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-
-pub fn low_declared() -> Vec<[String; PAIR]> {
-    vec![["low".to_owned(), "declared".to_owned()]]
 }
 
 
@@ -183,17 +176,7 @@ const CONSUME_PARAMS: [i32; 9] = [TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_O
 
 fn gate_reply(script: &Script, sql: &str) -> Option<Reply> {
     let mut rows = locked(&script.rows);
-    let found: Option<(&'static str, Vec<i32>, Vec<i32>, Cells)> = if sql.contains(CRITICALITY_SQL) {
-        Some((
-            "criticality",
-            vec![TEXT_OID; PAIR],
-            vec![TEXT_OID; PAIR],
-            rows.criticality
-                .iter()
-                .map(|[value, source]| vec![Some(value.clone().into_bytes()), Some(source.clone().into_bytes())])
-                .collect(),
-        ))
-    } else if sql.contains(READ_COMMAND_SQL) {
+    let found: Option<(&'static str, Vec<i32>, Vec<i32>, Cells)> = if sql.contains(READ_COMMAND_SQL) {
         if let Some(hook) = rows.on_read.as_ref() {
             hook();
         }
@@ -402,7 +385,6 @@ async fn site_built(limits: Limits, pool: usize, inputs: SiteInputs<'_>, kind: S
         counter: AtomicI64::new(0),
         failing: Mutex::new(None),
         rows: Mutex::new(GateRows {
-            criticality: low_declared(),
             request: Vec::new(),
             approvals: Vec::new(),
             consumed: Vec::new(),
