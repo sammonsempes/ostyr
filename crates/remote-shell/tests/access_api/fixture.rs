@@ -194,8 +194,9 @@ pub fn accounts() -> Vec<(&'static str, Vec<&'static str>)> {
 }
 
 
+/// Holders of a privileged permission: a local account of theirs logs in with a second factor.
 pub fn totp_for(config: &ApiConfig, name: &str) -> Result<Option<TotpEnrolment>, TestError> {
-    if name.ends_with("command-approver") {
+    if name.ends_with("command-approver") || name.ends_with("deployment-runner") {
         let key = read_configured_key(config)?;
         Ok(Some(TotpEnrolment {
             encrypted_secret: seal_secret(&key, name, &[TOTP_SECRET_FILL; TOTP_SECRET_BYTES], os_random)?,

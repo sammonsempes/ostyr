@@ -28,4 +28,5 @@ pub enum Module {
     Cost,
     Phishing,
     RemoteDesktop,
+    Deployments,
 }

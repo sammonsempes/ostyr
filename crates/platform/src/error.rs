@@ -121,6 +121,16 @@ pub enum PlatformError {
     MissingRemoteDesktopRuntime,
     #[error("the remote_desktop module is not available on this platform")]
     RemoteDesktopUnsupported,
+    #[error("settings.{0} is required by the deployments module")]
+    MissingDeploymentsSetting(&'static str),
+    #[error("the deployments module needs the commands module: its orders are signed and published there")]
+    DeploymentsNeedCommands,
+    #[error("the deployments module needs the remote_shell module: its access routes create and confirm the requests")]
+    DeploymentsNeedShell,
+    #[error("the deployments module has no runtime")]
+    MissingDeploymentsRuntime,
+    #[error("the deployments module is not available on this platform")]
+    DeploymentsUnsupported,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

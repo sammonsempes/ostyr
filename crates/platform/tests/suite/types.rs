@@ -93,3 +93,27 @@ pub type Refuse = fn(&mut crate::terminal_record::Bench);
 /// Reads one duration of a policy.
 #[cfg(unix)]
 pub type PolicyField = fn(&remote_shell::policy::ShellPolicy) -> u64;
+
+
+/// What a planted issuer answers for one device, over the order it would have sent.
+#[cfg(unix)]
+pub type IssueOutcome = fn(command_issue::issue::Issued) -> command_issue::error::IssueError;
+
+
+/// One stored deployment request of the memory double.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestCells {
+    pub id: String,
+    pub tenant: String,
+    pub requester: String,
+    pub deployment: String,
+    pub digest: String,
+    pub created_at: i64,
+    pub used: bool,
+}
+
+
+/// The audited reason, the status, the code and the edit that makes a stored request refuse the advance.
+#[cfg(unix)]
+pub type RequestCase = (&'static str, u16, &'static str, fn(&mut RequestCells));
