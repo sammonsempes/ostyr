@@ -24,6 +24,9 @@ const NOW_SECONDS: &str = "1798106400.0";
 const REPAIR_LINE: &str = "event values put in the shape of the table";
 
 
+const CLAIM_LINE: &str = "payload claims on authoritative or case-variant columns dropped";
+
+
 const MARKER: &str = "marker-7f3a";
 
 
@@ -341,6 +344,29 @@ fn an_insert_says_once_how_many_values_it_repaired_and_never_which() -> TestResu
     assert_eq!(rows.first().and_then(|row| row.get("host.ip")), Some(&json!([MARKER])));
     let (_, clean) = inserted_and_logged(&[event(r#","host.ip":["x"]"#)?])?;
     assert_eq!(clean.matches(REPAIR_LINE).count(), 0, "{clean}");
+    Ok(())
+}
+
+
+/// One event is enough for both lines: a repair never hides the claim, and neither line waits for a second event.
+#[test]
+fn one_event_with_a_claim_and_a_lone_value_writes_both_lines() -> TestResult {
+    let (rows, logs) = inserted_and_logged(&[event(&format!(r#","Tenant":"evil","host.ip":"{MARKER}""#))?])?;
+    let row = rows.first().ok_or("no row")?;
+    assert_eq!((rows.len(), row.get("tenant")), (1, Some(&json!(SUBJECT))));
+    assert_eq!(row.get("host.ip"), Some(&json!([MARKER])));
+    let claims: Vec<&str> = logs.lines().filter(|line| line.contains(CLAIM_LINE)).collect();
+    assert_eq!(claims.len(), 1, "{logs}");
+    assert!(
+        claims
+            .iter()
+            .all(|line| line.contains("WARN") && line.contains("claims=tenant=1 own_tenant=0")),
+        "{logs}"
+    );
+    let repairs: Vec<&str> = logs.lines().filter(|line| line.contains(REPAIR_LINE)).collect();
+    assert_eq!(repairs.len(), 1, "{logs}");
+    assert!(repairs.iter().all(|line| line.contains("listed=1 padded=0 times_removed=0")), "{logs}");
+    assert!(!logs.contains("evil") && !logs.contains(MARKER), "{logs}");
     Ok(())
 }
 
