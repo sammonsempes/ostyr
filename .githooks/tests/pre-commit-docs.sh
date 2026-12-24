@@ -54,7 +54,8 @@ check() {
 
 check "backlog only" skip backlog/x.md
 check "backlog plus crate" full backlog/y.md crates/a/src/lib.rs
-check "docs spec" full docs/spec.md
+check "docs file nobody reads" skip docs/spec.md
+check "docs file plus crate" full docs/spec.md crates/a/src/lib.rs
 check "crate notes" skip crates/a/NOTES.md
 check "crate notes plus rs" full crates/a/NOTES.md crates/a/src/lib.rs
 check "root markdown" skip NOTES.md
