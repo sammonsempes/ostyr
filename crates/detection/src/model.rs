@@ -264,6 +264,8 @@ pub struct Detector {
     pub invalid: AtomicU64,
     pub permanent: Mutex<KindCounts>,
     pub late: AtomicU64,
+    pub ahead: AtomicU64,
+    pub unstamped: AtomicU64,
     pub dirty: AtomicBool,
     pub suppressed_logged: AtomicU64,
     pub exceptions_reported: Mutex<Option<Instant>>,

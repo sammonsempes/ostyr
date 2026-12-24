@@ -1,9 +1,11 @@
 use crate::error::{DetectionError, SinkError};
 use crate::id::event_identity;
 use crate::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND, EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, USER_FIELD,
+    AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, DEDUPE_REFUSED_KIND, EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, NANOS_PER_MILLI,
+    USER_FIELD,
 };
 use crate::pg::{dedupe_input, entity_refused, screen_records};
+use crate::retro_step::MILLIS_PER_SECOND;
 use crate::types::{AlertSinkFn, EngineMap, KindCounts, SuppressedCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
@@ -13,7 +15,7 @@ use core_config::types::BoxError;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use serde_json::Value;
-use siem_ingest::batcher::backoff_delay;
+use siem_ingest::batcher::{backoff_delay, system_clock};
 use siem_ingest::heartbeat::note;
 use siem_ingest::model::Document;
 use siem_ingest::types::SinkFn;
@@ -25,10 +27,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use stream_correlation::checkpoint::{load_checkpoint, save_checkpoint};
 use stream_correlation::cli::EVENT_ID_FIELD;
-use stream_correlation::engine::{new_engine, snapshot, step, Engine};
+use stream_correlation::engine::{new_engine, snapshot, step_received, Engine};
 use stream_correlation::field::{lookup, scalar_text};
 use stream_correlation::ruleset::RuleSet;
-use stream_correlation::window::{Alert, State};
+use stream_correlation::window::{lower_future_hits, Alert, Counters, State};
+use time::OffsetDateTime;
 use tracing::{debug, info, warn};
 
 
@@ -46,6 +49,8 @@ pub fn new_detector(
     Detector {
         retry,
         late: AtomicU64::new(0),
+        ahead: AtomicU64::new(0),
+        unstamped: AtomicU64::new(0),
         rules,
         engines: Mutex::new(EngineMap::new()),
         store,
@@ -74,7 +79,13 @@ pub fn checkpoint_path(directory: &Path, tenant: &str) -> PathBuf {
 }
 
 
-/// The tenant's engine, created on first use from its checkpoint; windows are per tenant, so one tenant's events never join another's.
+/// Milliseconds since the epoch of a clock reading.
+pub fn clock_ms(now: OffsetDateTime) -> i64 {
+    now.unix_timestamp() * MILLIS_PER_SECOND + i64::from(now.millisecond())
+}
+
+
+/// The tenant's engine, created on first use from its checkpoint, whose dates after now are lowered once; windows are per tenant, so one tenant's events never join another's.
 pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, DetectionError> {
     let mut engines = detector.engines.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(engine) = engines.get(tenant) {
@@ -87,7 +98,9 @@ pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, Dete
         let restored = load_checkpoint(&checkpoint_path(&detector.checkpoint_dir, tenant))?;
         let had_checkpoint = restored.is_some();
         debug!(had_checkpoint, "tenant engine started, no checkpoint means a first start");
-        let engine = Arc::new(new_engine(Arc::clone(&detector.rules), restored.unwrap_or_else(State::default)));
+        let mut state = restored.unwrap_or_else(State::default);
+        lower_future_hits(&mut state, clock_ms(system_clock()));
+        let engine = Arc::new(new_engine(Arc::clone(&detector.rules), state));
         engines.insert(tenant.to_owned(), Arc::clone(&engine));
         Ok(engine)
     }
@@ -106,10 +119,18 @@ pub fn identity_of(event: &Value, payload: &[u8]) -> String {
 }
 
 
+/// When the stream stored the event, the same at every redelivery; `None` without a usable one, never the local clock.
+pub fn received_ms(document: &Document) -> Option<i64> {
+    document
+        .identity
+        .and_then(|identity| i64::try_from(i128::from(identity.stored_nanos) / NANOS_PER_MILLI).ok())
+}
+
+
 /// One event through the engine's windows under the batch's rules snapshot (`process_event` would read the live rules again for every event).
-pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, event: &Value) -> Vec<Alert> {
+pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, received: Option<i64>, event: &Value) -> Vec<Alert> {
     let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
-    step(&mut state, rules, event_id, event)
+    step_received(&mut state, rules, event_id, received, event)
 }
 
 
@@ -119,7 +140,7 @@ pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU
     documents
         .iter()
         .flat_map(|document| match serde_json::from_slice::<Value>(&document.payload) {
-            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), &event),
+            Ok(event) => process_with(engine, &rules, &identity_of(&event, &document.payload), received_ms(document), &event),
             Err(error) => {
                 warn!(%error, "document ignored: not JSON");
                 invalid.fetch_add(1, Ordering::SeqCst);
@@ -146,8 +167,8 @@ pub fn record_of(tenant: &str, alert: Alert) -> AlertRecord {
 }
 
 
-pub fn late_events(engine: &Engine) -> u64 {
-    engine.state.lock().unwrap_or_else(PoisonError::into_inner).counters.late
+pub fn counters_of(engine: &Engine) -> Counters {
+    engine.state.lock().unwrap_or_else(PoisonError::into_inner).counters.clone()
 }
 
 
@@ -377,7 +398,6 @@ pub fn detect_valid_batch(detector: &Detector, tenant: &str, documents: &[Docume
 
 pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     let saved = snapshot(engine);
-    let late_before = saved.counters.late;
     let alerts = collect_alerts(engine, documents, &detector.invalid);
     let total = alerts.len();
     let records: Vec<AlertRecord> = alerts
@@ -389,14 +409,25 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
     match commit_in_place(detector, tenant, &records) {
         Ok(stored) => {
             let cap = detector.max_alerts;
-            let late = late_events(engine).saturating_sub(late_before);
+            let counters = counters_of(engine);
+            let late = counters.late.saturating_sub(saved.counters.late);
+            let ahead = counters.ahead.saturating_sub(saved.counters.ahead);
+            let unstamped = documents.iter().filter(|document| received_ms(document).is_none()).count();
             if refused > 0 {
                 warn!(tenant, refused, cap, "alerts over the per-batch cap were refused");
             }
             if late > 0 {
                 warn!(tenant, late, "late events not judged by a rule over several events");
             }
+            if ahead > 0 {
+                warn!(tenant, ahead, "events dated after their receipt");
+            }
+            if unstamped > 0 {
+                warn!(tenant, unstamped, "events without a stored time, windows use their own time");
+            }
             detector.late.fetch_add(late, Ordering::SeqCst);
+            detector.ahead.fetch_add(ahead, Ordering::SeqCst);
+            detector.unstamped.fetch_add(unstamped as u64, Ordering::SeqCst);
             detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
             detector.dirty.store(true, Ordering::SeqCst);
             report_suppressed(detector);
