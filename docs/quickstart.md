@@ -149,21 +149,70 @@ Within about a minute of the end, `/alerts` lists `High  Metric alert host.cpu.h
 
 ## 6. Stop and remove everything
 
-Endpoint (any directory):
+Endpoint, as root (any directory). This is the full removal by the machine's owner. `systemctl stop ostyr-agent-linux` and `disable --now` are refused (`RefuseManualStop=yes`; the normal way to stop the agent is a signed `Stop` order), so keep the order below: first nothing may start the agent again, then the process is ended, then the files are removed.
+
+1. Only when the agent was installed with `--with-remote-desktop`, remove that endpoint first, with the installer you copied in step 3:
+
+   ```sh
+   sudo /bin/bash -p /srv/ostyr-agent/install.sh --uninstall-remote-desktop
+   ```
+
+2. Stop the rollback timer, remove the units and end the agent (systemd then ends its child processes too):
+
+   ```sh
+   sudo systemctl disable --now ostyr-agent-linux-rollback.timer
+   sudo systemctl stop ostyr-agent-linux-rollback.service
+   sudo systemctl disable ostyr-agent-linux
+   sudo rm -f /etc/systemd/system/ostyr-agent-linux.service /etc/systemd/system/ostyr-agent-linux-rollback.service /etc/systemd/system/ostyr-agent-linux-rollback.timer
+   sudo systemctl daemon-reload
+   sudo systemctl kill --kill-whom=main --signal=SIGKILL ostyr-agent-linux
+   sudo systemctl reset-failed ostyr-agent-linux
+   ```
+
+3. Remove the decoy files the installer planted. Each command deletes the file only when it holds the fake content, so a real file of yours at the same path is kept:
+
+   ```sh
+   sudo grep -qs AKIAIOSFODNN7EXAMPLE /root/.aws/credentials && sudo rm /root/.aws/credentials
+   sudo grep -qs QyNTUxOQAAACBkZWNveWRlY295 /root/.ssh/id_ed25519_backup && sudo rm /root/.ssh/id_ed25519_backup
+   sudo find /root -maxdepth 1 -name passwords.kdbx -type f -size -32c -delete
+   sudo find /root -maxdepth 1 -name .aws -type d -empty -delete
+   ```
+
+4. Remove the files. `/var/lib/ostyr-agent` also holds the quarantined files: restore what you want back before. The last line removes what you copied for the install:
+
+   ```sh
+   sudo rm -rf /etc/ostyr /var/lib/ostyr-agent /usr/lib/ostyr /usr/local/lib/ostyr /usr/local/bin/ostyr-agent-linux /run/ostyr-agent-install
+   sudo rm -rf /root/ostyr-bundle /srv/ostyr-stage /srv/ostyr-agent
+   ```
+
+Then, only for what applies to this endpoint:
+
+- The host was isolated by the platform: `sudo nft delete table inet ostyr_isolation`.
+- `suricata.sh` was run: `sudo rm -rf /etc/logrotate.d/ostyr-suricata /run/ostyr-suricata`. The `suricata` package stays installed and running; `/etc/suricata/suricata.yaml.ostyr-orig` is the configuration from before.
+- `docker-logs.sh` was run: `sudo rm -rf /run/ostyr-docker-logs` (its setting went with `/etc/ostyr`).
+
+`/etc/ostyr` is shared with a server installed on the same machine: there, remove the server first.
+
+Check that nothing is left (the first command prints nothing, the second `0 timers listed.`):
 
 ```sh
-sudo systemctl disable --now ostyr-agent-linux
-sudo rm -f /etc/systemd/system/ostyr-agent-linux.service /usr/local/bin/ostyr-agent-linux
-sudo rm -rf /etc/ostyr /var/lib/ostyr-agent /usr/lib/ostyr
-sudo systemctl daemon-reload
+sudo systemctl list-units --all --no-legend 'ostyr*'
+sudo systemctl list-timers --all 'ostyr*'
 ```
 
-Server (stops the containers and deletes their data volumes: alerts, events and accounts are gone):
+Server (stops the containers and deletes their data volumes: alerts, events and accounts are gone). It also removes the connection cap `install.sh` loaded in front of the WAF; keep the order, because Docker does not start when its drop-in is left and the rule file is gone:
 
 ```sh
 cd /srv/ostyr/deploy/compose
 sudo docker compose --profile passkey down -v
-sudo docker rmi ostyr-platform:local
+sudo docker rmi ostyr-platform:local ostyr-waf:local ostyr-crowdsec:local ostyr-zitadel-init:local
+sudo rm -f /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf
+sudo systemctl daemon-reload
+sudo nft delete table inet ostyr_waf_conncap
+sudo rm -f /etc/ostyr/waf-conncap.nft
+sudo rmdir --ignore-fail-on-non-empty /etc/ostyr /etc/systemd/system/docker.service.d
 ```
+
+The third-party images that were pulled or used by the build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
 
 `secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete it (and the checkout) last, and run `sudo rm -rf` on `/root/bundle-pc01` and `/root/ostyr-bundle` too.
