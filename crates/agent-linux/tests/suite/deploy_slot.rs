@@ -134,6 +134,7 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
             "rollback_failed",
             "rollback_unavailable",
             "interrupted",
+            "protected_package_lost",
         ]
     );
     assert!(valid_reason(WORD_OK) && DEPLOY_SUCCESS_WORDS.contains(&WORD_OK));

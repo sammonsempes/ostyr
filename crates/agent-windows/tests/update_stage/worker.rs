@@ -132,6 +132,7 @@ fn site_fetching(
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy: isolation::policy_env(root.path()),
             update: Arc::new(update),
+            deploy: isolation::deploy_env(root.path()),
         },
         root,
         log_path,

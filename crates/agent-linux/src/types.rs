@@ -578,6 +578,10 @@ pub type DeployRunFn =
     fn(&crate::deploy_run::DeploySpec, crate::deploy_run::CaptureMode) -> Result<crate::deploy_run::StepResult, crate::error::DeployRunError>;
 
 
+/// The protected packages dpkg records, by name and architecture, and how much of each is there.
+pub type ProtectedLevels = std::collections::BTreeMap<(String, String), crate::deploy_records::Level>;
+
+
 /// Waits before the health check (production: `std::thread::sleep`, on the monotonic clock).
 #[cfg(target_os = "linux")]
 pub type DeploySleepFn = Box<dyn Fn(std::time::Duration) + Send + Sync>;

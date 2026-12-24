@@ -1,4 +1,4 @@
-//! The single deploy slot and the thread that holds it: the admin worker claims, starts and returns.
+//! The one claim of a deployment or an update of the agent, and the deploy thread that holds it: the admin worker claims, starts and returns.
 use crate::deploy::deploy_body;
 use crate::deploy_state::{forget_deploy_state, previous_text, DeployState};
 use crate::deploy_words::{
@@ -8,6 +8,7 @@ use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
 use crate::model::{OutcomeSink, OutcomeTicket, StateDir};
 use crate::spool::append_within;
 use crate::types::{DeployBodyFn, DeployEnded, DeployRunFn, DeploySleepFn};
+use crate::update_stage::{entry_exists, sub_if_present, PENDING_FILE, UPDATE_DIR};
 use agent_channel::model::CommandKind;
 use agent_channel::outcome::{kind_word, outcome_line};
 use agent_command::model::{KeyClass, PackageManager};
@@ -42,12 +43,12 @@ const RESULT_FAILED: &str = "failed";
 const STATE_TARGET: &str = "deploy-state";
 
 
-/// One deploy at a time: true while a thread holds it.
+/// One deployment or one update of the agent at a time: true while either holds it.
 #[derive(Clone, Debug, Default)]
 pub struct DeploySlot(pub Arc<AtomicBool>);
 
 
-/// Holds the slot; dropping it, on any end of the thread or a refused start, frees it.
+/// Holds the slot; dropping it, on any end of the thread or a refused start, frees it. Only `keep_until_end` keeps it.
 #[derive(Debug)]
 pub struct DeploySlotGuard(DeploySlot);
 
@@ -59,12 +60,29 @@ impl Drop for DeploySlotGuard {
 }
 
 
-/// The slot, or none while another deploy holds it.
+/// The slot, or none while a deployment or an update holds it.
 pub fn claim_slot(slot: &DeploySlot) -> Option<DeploySlotGuard> {
     slot.0
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
         .then(|| DeploySlotGuard(slot.clone()))
+}
+
+
+/// The slot is never freed again: the binary of the agent was replaced and the process is about to end.
+pub fn keep_until_end(guard: DeploySlotGuard) {
+    std::mem::forget(guard);
+}
+
+
+/// An update waits to be confirmed or rolled back; a state that cannot be read counts as one. Read under the slot, never before it.
+fn update_waits(state: &StateDir) -> bool {
+    sub_if_present(state, UPDATE_DIR)
+        .and_then(|found| found.map_or(Ok(false), |update| entry_exists(&update, PENDING_FILE)))
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "update state unreadable, deploy refused");
+            true
+        })
 }
 
 
@@ -96,8 +114,8 @@ pub struct DeployProgress {
     pub state_created: AtomicBool,
     /// The installer is about to be started or was started: the package state is no longer known.
     pub install_started: AtomicBool,
-    /// After a failure: the other packages of the machine that are half installed.
-    pub half_installed: OnceLock<String>,
+    /// After a failure or a loss: the protected packages lost, and the other packages of the machine that are half installed.
+    pub findings: OnceLock<String>,
 }
 
 
@@ -157,10 +175,10 @@ fn entry(env: &DeployEnv, step: &str, sequence: u64, outcome: Outcome, parameter
 }
 
 
-/// The intent record, written before the install; the package and the previous version are in the justification, whose text the audit keeps.
-pub fn started_entry(env: &DeployEnv, state: &DeployState) -> NewEntry {
+/// The intent record, written before the install; the package, the previous version and the protected packages there are in the justification, whose text the audit keeps.
+pub fn started_entry(env: &DeployEnv, state: &DeployState, protected: &str) -> NewEntry {
     NewEntry {
-        justification: Some(package_text(state)),
+        justification: Some(format!("{} {protected}", package_text(state))),
         ..entry(env, STARTED_STEP, state.sequence, Outcome::Success, &[("version", &state.version)])
     }
 }
@@ -215,8 +233,8 @@ pub fn corrupt_entry(env: &DeployEnv, sequence: Option<u64>) -> NewEntry {
 }
 
 
-/// The settled record: the sequence, the fixed word and the checked names of half installed packages, never another byte of a package manager's output.
-pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded, half_installed: Option<String>) -> NewEntry {
+/// The settled record: the sequence, the fixed words and the checked names of lost and half installed packages, never another byte of a package manager's output.
+pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded, findings: Option<String>) -> NewEntry {
     let (outcome, verdict, word) = match ended {
         Ok(note) => (Outcome::Success, RESULT_OK, Some(note).filter(|text| *text != WORD_OK)),
         Err(reason) => (Outcome::Failure, RESULT_FAILED, Some(reason)),
@@ -225,7 +243,7 @@ pub fn settled_entry(env: &DeployEnv, sequence: u64, ended: DeployEnded, half_in
         .chain(word.map(|reason| ("reason", reason)))
         .collect();
     NewEntry {
-        justification: half_installed,
+        justification: findings,
         ..entry(env, kind_word(CommandKind::DeployPackage), sequence, outcome, &parameters)
     }
 }
@@ -254,14 +272,19 @@ pub fn spool_outcome(env: &DeployEnv, order: &DeployOrder, result: Result<(), &'
 }
 
 
-/// What the deploy thread runs: the body, the settled record, the outcome line, then the end of the state file this run created.
+/// What the deploy thread runs: the body unless an update waits, the settled record, the outcome line, then the end of the state file this run created.
 pub fn run_deploy_order(env: &DeployEnv, order: &DeployOrder) {
     let progress = DeployProgress::default();
-    if let Some(ended) = caught_body(env, order, &progress) {
+    let settled = if update_waits(&env.state) {
+        Some(Err(WORD_BUSY))
+    } else {
+        caught_body(env, order, &progress)
+    };
+    if let Some(ended) = settled {
         let sequence = order.sequence;
         let word = ended.unwrap_or_else(|reason| reason);
         tracing::info!(sequence, word, "deploy_package settled");
-        audit_or_log(env, settled_entry(env, sequence, ended, progress.half_installed.get().cloned()));
+        audit_or_log(env, settled_entry(env, sequence, ended, progress.findings.get().cloned()));
         spool_outcome(env, order, ended.map(|_note| ()));
     }
     if progress.state_created.load(Ordering::SeqCst) {

@@ -1,6 +1,7 @@
 //! The admin command worker: `Ping` and `CollectStatus` run here, one order at a time, each audited once.
 
 use crate::agent_file::platform_openers;
+use crate::deploy_slot::{settle_deploy, DeployEnv};
 use crate::desktop_unit::{capability_text, SERVICE_READ_FN};
 use crate::envelope::{own_line, OwnLine};
 use crate::install::hex_text;
@@ -75,7 +76,7 @@ pub const COMMAND_DECLARED_KEYS: [&str; 11] = [
 pub const PING_STATUS: &str = "pong";
 
 
-/// `run_settled` never runs an `Update`: the thread of `settle_update` does.
+/// `run_settled` never runs an `Update` nor a `DeployPackage`: the threads of `settle_update` and `settle_deploy` do.
 pub const REASON_USAGE: &str = "usage";
 
 
@@ -111,6 +112,7 @@ pub enum AdminKind {
     ChangePolicy,
     Update,
     AvScan,
+    DeployPackage,
 }
 
 
@@ -137,6 +139,7 @@ pub struct AdminEnv {
     pub terminate: TerminateFn,
     pub policy: Arc<PolicyEnv>,
     pub update: Arc<StageEnv>,
+    pub deploy: Arc<DeployEnv>,
 }
 
 
@@ -164,6 +167,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::ChangePolicy => "change_policy",
         AdminKind::Update => "update",
         AdminKind::AvScan => "av_scan",
+        AdminKind::DeployPackage => "deploy_package",
     }
 }
 
@@ -178,6 +182,7 @@ pub fn command_kind(kind: AdminKind) -> CommandKind {
         AdminKind::ChangePolicy => CommandKind::ChangePolicy,
         AdminKind::Update => CommandKind::Update,
         AdminKind::AvScan => CommandKind::AvScan,
+        AdminKind::DeployPackage => CommandKind::DeployPackage,
     }
 }
 
@@ -370,7 +375,7 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
         AdminKind::Isolate => isolate_order(&env.isolation).await,
         AdminKind::Kill(target) => kill_order(env, target).await,
         AdminKind::ChangePolicy => policy_settled(begin_policy(env, order).await),
-        AdminKind::Update | AdminKind::AvScan => (Err(REASON_USAGE), None),
+        AdminKind::Update | AdminKind::AvScan | AdminKind::DeployPackage => (Err(REASON_USAGE), None),
     }
 }
 
@@ -390,7 +395,13 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
     };
     let justification = match order.kind {
         AdminKind::Kill(target) => Some(target.process_id.to_string()),
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate | AdminKind::ChangePolicy | AdminKind::Update | AdminKind::AvScan => status,
+        AdminKind::Ping
+        | AdminKind::CollectStatus
+        | AdminKind::Isolate
+        | AdminKind::ChangePolicy
+        | AdminKind::Update
+        | AdminKind::AvScan
+        | AdminKind::DeployPackage => status,
     };
     let base = reload_entry(
         context,
@@ -473,6 +484,7 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     match order.kind {
         AdminKind::Isolate => settle_isolate(env, order).await,
         AdminKind::Update => settle_update(env, order).await,
+        AdminKind::DeployPackage => settle_deploy(env, order).await,
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) | AdminKind::ChangePolicy | AdminKind::AvScan => {
             finish_order(env, order, run_settled(env, order).await).await
         }
