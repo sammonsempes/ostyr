@@ -396,6 +396,16 @@ pub fn detect_valid_batch(detector: &Detector, tenant: &str, documents: &[Docume
 }
 
 
+/// One line per batch when a full window map or a full group lost something, with what this batch added to the counts.
+pub fn warn_dropped(tenant: &str, before: &Counters, after: &Counters) {
+    let dropped_groups = after.dropped_groups.saturating_sub(before.dropped_groups);
+    let dropped_events = after.dropped_events.saturating_sub(before.dropped_events);
+    if dropped_groups > 0 || dropped_events > 0 {
+        warn!(tenant, dropped_groups, dropped_events, "windows full, oldest groups or hits dropped");
+    }
+}
+
+
 pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, documents: &[Document]) -> Result<(), BoxError> {
     let saved = snapshot(engine);
     let alerts = collect_alerts(engine, documents, &detector.invalid);
@@ -425,6 +435,7 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
             if unstamped > 0 {
                 warn!(tenant, unstamped, "events without a stored time, windows use their own time");
             }
+            warn_dropped(tenant, &saved.counters, &counters);
             detector.late.fetch_add(late, Ordering::SeqCst);
             detector.ahead.fetch_add(ahead, Ordering::SeqCst);
             detector.unstamped.fetch_add(unstamped as u64, Ordering::SeqCst);

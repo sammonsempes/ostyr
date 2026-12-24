@@ -118,6 +118,22 @@ fn a_late_event_and_a_missing_timestamp_refuse_the_case_with_its_line() -> TestR
 
 
 #[test]
+fn a_late_event_of_the_second_rule_alone_refuses_the_case() -> TestResult {
+    let late = lines(&[failed_login(SEC_400, "a", "h1"), failed_login(0, "b", "h1")]);
+    let first = BRUTE_FORCE.replace("id: brute-force", "id: a-first").replace("gte: 3", "gte: 1");
+    let expect = "      - rule: brute-force\n        count: 1\n      - rule: a-first\n        count: 2\n";
+    let manifest = replaced_manifest("      - rule: brute-force\n        count: 1\n", expect);
+    let dir = pack_with(
+        &manifest,
+        &[("brute.jsonl", &late), ("rules.yml", &[LOGIN, BRUTE_FORCE, &first].join("\n---\n"))],
+    )?;
+    let text = refusal_text(dir.path())?;
+    assert!(text.contains("line 2: late event"), "{text}");
+    Ok(())
+}
+
+
+#[test]
 fn a_hostile_timestamp_never_reaches_a_refusal() -> TestResult {
     let hostile = format!("{}\n", json!({"@timestamp": "\u{1b}[31mMARKERTS", "event": {"id": "x"}}));
     let dir = pack_with(GOOD_MANIFEST, &[("brute.jsonl", &hostile)])?;

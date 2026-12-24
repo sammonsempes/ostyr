@@ -316,3 +316,38 @@ fn exactly_the_lateness_is_on_time_and_one_millisecond_more_enters_the_late_wind
     assert_eq!(state.counters.late, 0);
     Ok(())
 }
+
+
+#[test]
+fn a_hit_the_live_window_missed_joins_its_late_window_before_it_is_judged_alone() -> TestResult {
+    let rules = ruleset(&[DOWNLOAD, PAYLOAD, TOGETHER])?;
+    let mut state = State::default();
+    assert!(received_now(&mut state, &rules, "open", &login_at(NOW, "web"))?.is_empty());
+    assert!(received_now(&mut state, &rules, "open-late", &login_at(WEEK_AGO, "web"))?.is_empty());
+    let alerts = received_now(&mut state, &rules, "whole", &event_at(WEEK_AGO, "web", "/usr/bin/curl"))?;
+    assert_eq!(
+        alerts.iter().map(|alert| alert.event_ids.clone()).collect::<Vec<_>>(),
+        [["open-late", "whole"].map(str::to_string)]
+    );
+    assert_eq!(sizes(&state), [(1, 0)]);
+    Ok(())
+}
+
+
+#[test]
+fn an_alert_of_a_hit_judged_alone_carries_its_dedupe() -> TestResult {
+    let text = format!("{TOGETHER}  dedupe:\n    key: [host.name]\n    window_seconds: 600\n");
+    let rules = ruleset(&[DOWNLOAD, PAYLOAD, &text])?;
+    let dedupe = rules.correlations.first().and_then(|rule| rule.dedupe.as_ref()).ok_or("no dedupe")?;
+    let mut state = State::default();
+    assert!(received_now(&mut state, &rules, "open", &login_at(NOW, "web"))?.is_empty());
+    assert!(received_now(&mut state, &rules, "open-late", &login_at(WEEK_AGO, "web"))?.is_empty());
+    let whole = event_at(MONTH_AGO, "web", "/usr/bin/curl");
+    let alerts = received_now(&mut state, &rules, "whole", &whole)?;
+    assert_eq!(
+        alerts.iter().map(|alert| alert.dedupe.clone()).collect::<Vec<_>>(),
+        [Some(dedupe_spec(dedupe, &whole))]
+    );
+    assert_eq!(sizes(&state), [(1, 1)]);
+    Ok(())
+}

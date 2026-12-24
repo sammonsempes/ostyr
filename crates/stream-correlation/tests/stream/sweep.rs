@@ -1,6 +1,7 @@
 use crate::support::{count_rule, ids, login_at_ms, ruleset, send, sizes, BY_HOST, FAR_MS, HOUR_MS, LOGIN, MINUTE_MS, NOW_MS, SECOND_MS, SEC_3};
 use crate::types::TestResult;
-use stream_correlation::engine::step;
+use serde_json::json;
+use stream_correlation::engine::{step, step_received};
 use stream_correlation::ruleset::RuleSet;
 use stream_correlation::window::State;
 
@@ -135,5 +136,74 @@ fn a_hit_saved_without_a_receipt_is_idle_by_its_own_time() -> TestResult {
     assert!(step(&mut state, &rules, "a", &login_at_ms(NOW_MS, "web")?).is_empty());
     send(&mut state, &rules, "b", NOW_MS + DAY_MS + 1, NOW_MS + DAY_MS + 1, "other")?;
     assert_eq!((sizes(&state), state.counters.idle_groups), (vec![(1, 0)], 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_group_stays_while_any_of_its_hits_arrived_recently_even_an_older_one() -> TestResult {
+    let rules = rules(NEVER, "5m")?;
+    let mut state = State::default();
+    let second_arrival = NOW_MS + HOUR_MS;
+    send(&mut state, &rules, "newest", NOW_MS, NOW_MS, "web")?;
+    send(&mut state, &rules, "older", NOW_MS - MINUTE_MS, second_arrival, "web")?;
+    let due = NOW_MS + DAY_MS + 1;
+    send(&mut state, &rules, "tick", due, due, "other")?;
+    assert_eq!((sizes(&state), state.counters.idle_groups), (vec![(TWO, 1)], 0));
+    let later = second_arrival + DAY_MS + 1;
+    send(&mut state, &rules, "tock", later, later, "other")?;
+    assert_eq!((sizes(&state), state.counters.idle_groups), (vec![(1, 0)], TWO as u64));
+    Ok(())
+}
+
+
+#[test]
+fn one_sweep_empties_the_maps_of_every_rule_and_counts_every_group() -> TestResult {
+    let rules = ruleset(&[
+        LOGIN,
+        &count_rule("quiet", NEVER, "5m", BY_HOST),
+        &count_rule("silent", NEVER, "5m", BY_HOST),
+    ])?;
+    let mut state = State::default();
+    ["h1", "h2", "h3"]
+        .iter()
+        .try_for_each(|host| send(&mut state, &rules, "e", NOW_MS, NOW_MS, host).map(drop))?;
+    assert_eq!(sizes(&state), [(THREE, 0), (THREE, 0)]);
+    let due = NOW_MS + DAY_MS + 1;
+    send(&mut state, &rules, "tick", due, due, "other")?;
+    assert_eq!(sizes(&state), [(1, 0), (1, 0)]);
+    assert_eq!(state.counters.idle_groups, (THREE + THREE) as u64);
+    Ok(())
+}
+
+
+#[test]
+fn an_idle_group_leaves_before_the_event_that_causes_the_sweep_is_judged() -> TestResult {
+    let rules = rules(TWO, "5m")?;
+    let mut state = State::default();
+    assert!(send(&mut state, &rules, "a", NOW_MS, NOW_MS, "web")?.is_empty());
+    let due = NOW_MS + DAY_MS + 1;
+    assert!(send(&mut state, &rules, "b", NOW_MS + SECOND_MS, due, "web")?.is_empty());
+    assert_eq!((sizes(&state), state.counters.idle_groups), (vec![(1, 1)], 1));
+    let kept: Vec<&str> = state
+        .rules
+        .values()
+        .flat_map(|windows| windows.groups.values().chain(windows.late.values()).flatten())
+        .map(|hit| hit.event_id.as_str())
+        .collect();
+    assert_eq!(kept, ["b", "b"]);
+    Ok(())
+}
+
+
+#[test]
+fn an_event_without_a_usable_time_still_sweeps_by_its_receipt() -> TestResult {
+    let rules = rules(NEVER, "5m")?;
+    let mut state = State::default();
+    send(&mut state, &rules, "a", NOW_MS, NOW_MS, "web")?;
+    let due = NOW_MS + DAY_MS + 1;
+    assert!(step_received(&mut state, &rules, "x", Some(due), &json!({"@timestamp": "soon"})).is_empty());
+    assert_eq!((state.counters.invalid, state.counters.idle_groups), (1, 1));
+    assert_eq!((sizes(&state), state.swept_ms), (vec![(0, 0)], Some(due)));
     Ok(())
 }

@@ -1,11 +1,12 @@
 use crate::support::{
     bench, count_rule, failed_login, ids, login_at_ms, process, ruleset, send, sizes, BRUTE_FORCE, BY_HOST, DOWNLOAD, DROPPER, EXECUTE, FAR_MS,
-    HOUR_MS, LOGIN, MINUTE_MS, NOW_MS, SECOND_MS, SEC_2, SEC_3, SEC_5,
+    HOUR_MS, LOGIN, MINUTE_MS, NOW_MS, SECOND_MS, SEC_2, SEC_3, SEC_4, SEC_5,
 };
 use crate::types::TestResult;
 use serde_json::json;
 use std::fs;
 use stream_correlation::checkpoint::{load_checkpoint, save_checkpoint};
+use stream_correlation::dedupe::dedupe_spec;
 use stream_correlation::engine::{step, step_received};
 use stream_correlation::field::event_time_ms;
 use stream_correlation::ruleset::RuleSet;
@@ -401,5 +402,67 @@ fn an_event_without_a_usable_time_is_invalid_whatever_its_receipt() -> TestResul
     let mut state = State::default();
     assert!(step_received(&mut state, &brute()?, "x", Some(NOW_MS), &json!({"@timestamp": "soon"})).is_empty());
     assert_eq!((state.counters.invalid, state.counters.processed), (1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn an_alert_of_the_late_window_carries_the_dedupe_the_host_and_the_user() -> TestResult {
+    let text = format!(
+        "{}  dedupe:\n    key: [process.executable]\n    window_seconds: 600\n",
+        count_rule("tool", SEC_3 as usize, "5m", "  group-by: [process.executable]\n")
+    );
+    let rules = ruleset(&[LOGIN, &text])?;
+    let dedupe = rules.correlations.first().and_then(|rule| rule.dedupe.as_ref()).ok_or("no dedupe")?;
+    let mut old = login_at_ms(NOW_MS - HOUR_MS, "web")?;
+    old.as_object_mut()
+        .ok_or("not an object")?
+        .insert("user".to_string(), json!({"name": "alice"}));
+    let mut state = State::default();
+    assert!(send(&mut state, &rules, "n", NOW_MS, NOW_MS, "web")?.is_empty());
+    let fired: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .flat_map(|id| step_received(&mut state, &rules, id, Some(NOW_MS), &old))
+        .collect();
+    assert_eq!(ids(&fired), ["a b c"]);
+    let alert = fired.first().ok_or("no alert")?;
+    assert_eq!(alert.dedupe, Some(dedupe_spec(dedupe, &old)));
+    let field = |name: &str| alert.group.get(name).map(String::as_str);
+    assert_eq!((field("host.name"), field("user.name")), (Some("web"), Some("alice")));
+    Ok(())
+}
+
+
+#[test]
+fn the_group_evicted_is_the_one_whose_newest_hit_is_oldest_not_its_first() -> TestResult {
+    let rules = ruleset(&[LOGIN, &count_rule("never", NEVER, "5m", BY_HOST)])?;
+    let mut state = State::default();
+    let newest = NOW_MS - HOUR_MS;
+    send(&mut state, &rules, "b1", newest - SEC_4 * MINUTE_MS, NOW_MS, "busy")?;
+    send(&mut state, &rules, "b2", newest, NOW_MS, "busy")?;
+    send(&mut state, &rules, "i", newest - SEC_2 * MINUTE_MS, NOW_MS, "idle")?;
+    (SEC_2 as usize..=LATE_KEYS).try_for_each(|i| send(&mut state, &rules, "e", newest, NOW_MS, &format!("h{i}")).map(drop))?;
+    assert_eq!(state.counters.dropped_groups, 1);
+    let late = &state.rules.get("never").ok_or("no windows")?.late;
+    assert!(late.contains_key("busy") && !late.contains_key("idle"));
+    Ok(())
+}
+
+
+#[test]
+fn lowering_keeps_a_past_receipt_that_is_after_its_hit() -> TestResult {
+    let rules = brute()?;
+    let mut state = State::default();
+    send(&mut state, &rules, "a", NOW_MS - HOUR_MS, NOW_MS, "web")?;
+    let before = state.clone();
+    lower_future_hits(&mut state, NOW_MS + 1);
+    assert_eq!(state, before);
+    let receipts: Vec<Option<i64>> = state
+        .rules
+        .values()
+        .flat_map(|windows| windows.groups.values().chain(windows.late.values()).flatten())
+        .map(|hit| hit.received_ms)
+        .collect();
+    assert_eq!(receipts, [Some(NOW_MS), Some(NOW_MS)]);
     Ok(())
 }

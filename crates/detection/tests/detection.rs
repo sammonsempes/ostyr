@@ -79,7 +79,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use stream_correlation::engine::{process_event, snapshot};
 use stream_correlation::level::Level;
-use stream_correlation::window::{Alert, State};
+use stream_correlation::window::{Alert, State, MAX_EVENTS_PER_GROUP, MAX_LATE_GROUPS_PER_RULE};
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 use tokio::runtime::{Builder, Runtime};
@@ -178,6 +178,9 @@ const AHEAD_TEXT: &str = "events dated after their receipt";
 
 
 const UNSTAMPED_TEXT: &str = "events without a stored time, windows use their own time";
+
+
+const DROPPED_TEXT: &str = "windows full, oldest groups or hits dropped";
 
 
 const TWO_HOURS_MS: i64 = 7_200_000;
@@ -1589,6 +1592,112 @@ fn a_backlog_three_hours_old_behind_newer_lines_fires_with_its_own_times() -> Te
         assert_eq!(record.last_ms, TEN_OCLOCK_MS - three_hours + THREE as i64 * SECOND_MS);
     });
     assert_eq!(counts_of(&gear.detector), (0, 0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn events_dated_9999_and_stored_an_hour_apart_in_one_batch_are_each_judged_at_their_own_receipt() -> TestResult {
+    let bench = thrice_bench()?;
+    let batch = |gap_ms: i64| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+        (0..THREE)
+            .map(|i| stored(&far(&whoami(&format!("e{i}"), 0)), i as i64 * gap_ms))
+            .collect()
+    };
+    let apart = default_gear(&bench);
+    detect_batch(&apart.detector, "a", &batch(TWO_HOURS_MS / HALF as i64)?)?;
+    assert!(records_of(&apart.output)?.is_empty());
+    assert_eq!(counts_of(&apart.detector), (0, THREE as u64, 0));
+    let together = default_gear(&bench);
+    detect_batch(&together.detector, "a", &batch(SECOND_MS)?)?;
+    assert_eq!(rules_and_ids(&together.output)?, fired_by_both("e0 e1 e2"));
+    Ok(())
+}
+
+
+/// A `whoami` of another host, an hour before 2026-11-10T10:00:00Z.
+fn hour_old_of(host: &str) -> String {
+    whoami(host, 0).replace("T10:00:", "T09:00:").replace("\"h1\"", &format!("\"{host}\""))
+}
+
+
+/// The victim's three events three hours old, each followed by a newer late event of a new host when `attacked`.
+fn victim_backlog(attacked: bool) -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    (1..=THREE)
+        .flat_map(|i| {
+            let after_ms = i as i64 * SECOND_MS;
+            let old = stored(&whoami(&format!("v{i}"), i).replace("T10:00:", "T07:00:"), after_ms);
+            let flood = attacked.then(|| stored(&hour_old_of(&format!("more{i}")), after_ms));
+            [Some(old), flood]
+        })
+        .flatten()
+        .collect()
+}
+
+
+#[test]
+fn late_keys_that_push_the_backlog_of_a_host_out_are_told_once_by_the_batch_that_commits() -> TestResult {
+    let [by_host, _] = thrice_rules();
+    let bench = bench(&[WHOAMI, &by_host])?;
+    let calm = default_gear(&bench);
+    let live = stored(&whoami("live", 0), 0)?;
+    detect_batch(&calm.detector, "a", std::slice::from_ref(&live))?;
+    detect_batch(&calm.detector, "a", &victim_backlog(false)?)?;
+    assert_eq!(rules_and_ids(&calm.output)?, ["by-host v1 v2 v3"]);
+    let gear = default_gear(&bench);
+    let mut fill = vec![live];
+    (0..MAX_LATE_GROUPS_PER_RULE).try_for_each(|i| -> TestResult {
+        fill.push(stored(&hour_old_of(&format!("liar{i}")), 0)?);
+        Ok(())
+    })?;
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &fill))?, "");
+    let mut batch = victim_backlog(true)?;
+    (1..=THREE).try_for_each(|i| -> TestResult {
+        let witness = whoami(&format!("w{i}"), i).replace("\"h1\"", "\"witness\"");
+        batch.push(stored(&witness, i as i64 * SECOND_MS)?);
+        Ok(())
+    })?;
+    gear.fail.store(true, Ordering::SeqCst);
+    let mut refused = false;
+    let failed = captured_logs(|| {
+        refused = detect_batch(&gear.detector, "a", &batch).is_err();
+        Ok(())
+    })?;
+    assert!(refused);
+    assert_eq!(failed, "");
+    gear.fail.store(false, Ordering::SeqCst);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &batch))?;
+    assert_eq!(rules_and_ids(&gear.output)?, ["by-host w1 w2 w3"]);
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(
+        told.contains(DROPPED_TEXT) && told.contains("WARN") && told.contains("tenant=\"a\" dropped_groups=6 dropped_events=0"),
+        "{told}"
+    );
+    let counters = snapshot(engine_for(&gear.detector, "a")?.as_ref()).counters;
+    assert_eq!((counters.dropped_groups, counters.dropped_events), ((THREE + THREE) as u64, 0));
+    let next = [stored(&whoami("next", FIVE), FIVE as i64 * SECOND_MS)?];
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &next))?, "");
+    Ok(())
+}
+
+
+#[test]
+fn hits_over_the_cap_of_one_group_are_told_with_their_number() -> TestResult {
+    let never = seen_thrice("never", "").replace("gte: 3", "gte: 5000");
+    let bench = bench(&[WHOAMI, &never])?;
+    let gear = default_gear(&bench);
+    let hits = |count: usize| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+        (0..count).map(|i| stored(&whoami(&format!("e{i}"), 0), 0)).collect()
+    };
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &hits(MAX_EVENTS_PER_GROUP)?))?, "");
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &hits(FIVE)?))?;
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(
+        told.contains(DROPPED_TEXT) && told.contains("tenant=\"a\" dropped_groups=0 dropped_events=5"),
+        "{told}"
+    );
+    let next = captured_logs(|| detect_batch(&gear.detector, "a", &hits(1)?))?;
+    assert!(next.contains("dropped_groups=0 dropped_events=1"), "{next}");
     Ok(())
 }
 
