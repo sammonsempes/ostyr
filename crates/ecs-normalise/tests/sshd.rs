@@ -88,10 +88,23 @@ fn entry(message: &str, identity: &Value) -> Result<Value, Box<dyn Error>> {
 
 
 fn event(message: &str, identity: &Value) -> Result<Value, Box<dyn Error>> {
+    normalised(&entry(message, identity)?)
+}
+
+
+fn normalised(line: &Value) -> Result<Value, Box<dyn Error>> {
     let mut out = Vec::new();
-    let input = format!("{}\n", entry(message, identity)?);
-    normalise_stream_format(&mut input.as_bytes(), &mut out, Format::Journald)?;
+    normalise_stream_format(&mut format!("{line}\n").as_bytes(), &mut out, Format::Journald)?;
     Ok(serde_json::from_slice(&out)?)
+}
+
+
+/// The category of a journal entry, checked to hold a source only when it is a login.
+fn category_of(line: &Value) -> Result<Value, Box<dyn Error>> {
+    let value = normalised(line)?;
+    let category = value.pointer("/event/category").ok_or("no category")?.clone();
+    assert_eq!(value.get("source").is_some(), category == json!(["authentication"]), "{line}");
+    Ok(category)
 }
 
 
@@ -535,21 +548,17 @@ fn only_the_syslog_transport_is_trusted() -> TestResult {
         json!(["syslog", "syslog"]),
         Value::Null,
     ];
-    for transport in refused {
-        let mut identity = trusted();
-        identity
-            .as_object_mut()
-            .ok_or("not an object")?
-            .insert("_TRANSPORT".to_string(), transport.clone());
-        let value = event(REFUSED, &identity)?;
-        assert_eq!(value.pointer("/event/category"), Some(&json!(["host"])), "{transport}");
-        assert!(value.get("source").is_none(), "{transport}");
+    for identity in [trusted(), json!({"_UID": "0", "_COMM": "sshd"})] {
+        let mut line = entry(REFUSED, &identity)?;
+        assert_eq!(category_of(&line)?, json!(["authentication"]), "{identity}");
+        for transport in &refused {
+            line.as_object_mut()
+                .ok_or("not an object")?
+                .insert("_TRANSPORT".to_string(), transport.clone());
+            assert_eq!(category_of(&line)?, json!(["host"]), "{transport} {identity}");
+        }
+        line.as_object_mut().ok_or("not an object")?.remove("_TRANSPORT");
+        assert_eq!(category_of(&line)?, json!(["host"]), "no transport {identity}");
     }
-    let mut missing = entry(REFUSED, &trusted())?;
-    missing.as_object_mut().ok_or("not an object")?.remove("_TRANSPORT");
-    let mut out = Vec::new();
-    normalise_stream_format(&mut format!("{missing}\n").as_bytes(), &mut out, Format::Journald)?;
-    let value: Value = serde_json::from_slice(&out)?;
-    assert_eq!(value.pointer("/event/category"), Some(&json!(["host"])));
     Ok(())
 }
