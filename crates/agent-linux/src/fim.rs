@@ -36,7 +36,7 @@ pub const ACTION_HONEYTOKEN: &str = "fim_honeytoken";
 pub const ACTION_CONTAINER_HOST: &str = "fim_container_host";
 
 
-/// A container changed its own file of a watched name.
+/// A container changed its own file of a watched name, or a user who is not root acted from a cgroup and a mount namespace of his own.
 pub const ACTION_CONTAINER: &str = "fim_container";
 
 
@@ -233,11 +233,12 @@ pub fn record_line((action, path): (&str, Option<&str>), event: &FimEvent, origi
 }
 
 
-/// The `event.action` of an event and the path it is about; the first match wins, and what is not known ends in the loud `fim_change`.
+/// The `event.action` of an event and the path it is about; the first match wins, a known user who is not root is never a container on the host's files, and what is not known ends loud.
 pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets) -> (&'static str, Option<&'a str>) {
     let path = path_of(event, sets);
     let contained = in_container(origin);
-    let host_path = dentry_of(event).filter(|_| contained);
+    let other_user = origin.uid.is_some_and(|uid| uid != ROOT_UID);
+    let host_path = dentry_of(event).filter(|_| contained && !other_user);
     if is_blind(event) {
         (ACTION_BLIND, path)
     } else if is_honeytoken(event) {
@@ -246,7 +247,7 @@ pub fn verdict_of<'a>(event: &'a FimEvent, origin: &FimOrigin, sets: &WatchSets)
         (ACTION_CONTAINER_HOST, host_path)
     } else if contained {
         (ACTION_CONTAINER, path)
-    } else if origin.uid.is_some_and(|uid| uid != ROOT_UID) {
+    } else if other_user {
         (ACTION_NON_ROOT, path)
     } else if is_elsewhere(event) || !path.is_some_and(|named| declared(named, sets)) {
         (ACTION_UNCERTAIN, path)

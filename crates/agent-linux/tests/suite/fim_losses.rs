@@ -5,7 +5,9 @@ use agent_linux::dedup::DedupTable;
 use agent_linux::fim::{event_line, plan_from_bytes, FIM_BLIND_SECONDS, FIM_WEAK_SPOOL_DIVISOR, LOSSES, MAX_WEAK_FIM_PER_PASS};
 use agent_linux::follow::{first_names, kind_unknown, poll_stepped, process_line, stat_named, Pass, PassContext, MAX_EXPORT_ENTRIES};
 use agent_linux::model::{Cursor, FimOrigin, Follower, Paths, Report, SourceSettings, StateDir, Stop};
+use agent_linux::run::run_source;
 use agent_linux::types::StepFn;
+use arc_swap::ArcSwap;
 use ecs_normalise::error::NormaliseError;
 use linux_fim::model::FimEvent;
 use rustix::io::Errno;
@@ -28,6 +30,13 @@ const MIXED_LINES: &str = include_str!("../fixtures/fim/mixed-lines.jsonl");
 
 
 const MIXED_WITHOUT_PLAN: &str = include_str!("../fixtures/fim/mixed-lines-without-plan.jsonl");
+
+
+/// Two lines Tetragon v1.8.0 wrote for uid 1000 in a cgroup he named after a container and a mount namespace of his own, on his own tmpfs (R01FM5BS).
+const USER_NAMESPACE: &str = include_str!("../fixtures/fim/user-namespace.jsonl");
+
+
+const HOMELAB_LINES: &str = include_str!("../fixtures/fim/homelab.jsonl");
 
 
 const HOST: &str = "lab-host";
@@ -423,6 +432,85 @@ fn a_container_record_shares_the_weak_bound_and_a_change_of_the_host_from_one_do
 
 
 #[test]
+fn a_user_in_a_namespace_of_his_own_is_cut_and_never_a_container_on_the_host() -> TestResult {
+    let _log = scoped_logging();
+    let settings = SourceSettings {
+        fim: Some(Arc::new(plan_from_bytes("homelab", &fs::read(TABLE)?, b"")?)),
+        ..SourceSettings::default()
+    };
+    let change = HOMELAB_LINES.lines().next().ok_or("no line")?;
+    let mut made = fixture()?;
+    append(&made.paths.export, &format!("{}{change}\n", USER_NAMESPACE.repeat(FLOOD)))?;
+    let report = poll_with(
+        &mut made,
+        &SourceSettings {
+            max_lines_per_poll: (FLOOD * LEN_TWO + LEN_TWO) as u64,
+            ..settings.clone()
+        },
+        LINE_LIMIT,
+    )?;
+    assert_eq!((report.stop, report.fim_cut as usize), (Stop::Eof, FLOOD * LEN_TWO - SHARE));
+    assert_eq!(count(&made.paths, "fim_container")?, SHARE);
+    assert_eq!((count(&made.paths, CHANGE)?, count(&made.paths, CUT)?), (1, 1));
+    assert_eq!(actions(&made.paths)?.len(), SHARE + LEN_TWO);
+    let nameless = USER_NAMESPACE.replace("\"uid\":1000, ", "").repeat(SHARE);
+    assert_eq!(
+        told_for(nameless.as_bytes(), &settings, LINE_LIMIT)?,
+        vec!["fim_container_host"; SHARE * LEN_TWO]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_bytes_of_the_pass_itself_count_in_the_share_of_the_weak_records() -> TestResult {
+    let _log = scoped_logging();
+    let settings = SourceSettings {
+        max_spool_bytes: OTHER_BYTES * DIVISOR,
+        ..watched()?
+    };
+    let before = format!("{EXEC}\n").repeat(SHARE);
+    assert_eq!(told_for(weak_line()?.as_bytes(), &settings, LINE_LIMIT)?, [WEAK]);
+    assert_eq!(told_for(format!("{before}{}", weak_line()?).as_bytes(), &settings, LINE_LIMIT)?, [CUT]);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_line_of_any_policy_of_the_plan_is_told() -> TestResult {
+    let _log = scoped_logging();
+    let settings = watched()?;
+    let policies = settings.fim.as_ref().ok_or("no plan")?.policies.clone();
+    assert!(policies.len() > LEN_TWO);
+    policies.iter().try_for_each(|policy| -> TestResult {
+        let line = kprobe_line(|kprobe| {
+            kprobe.insert("policy_name".to_owned(), json!(policy));
+            kprobe.insert("args".to_owned(), json!("text"));
+        })?;
+        assert_eq!(told_for(line.as_bytes(), &settings, LINE_LIMIT)?, [UNREADABLE], "{policy}");
+        Ok(())
+    })
+}
+
+
+/// The clock stands still: the second poll of the running source meets the same cause and must remember the first record.
+#[tokio::test]
+async fn the_running_source_remembers_between_polls_what_it_told() -> TestResult {
+    let _log = scoped_logging();
+    let made = fixture()?;
+    append(&made.paths.export, "not json\nnot json\n")?;
+    let shared = Arc::new(ArcSwap::from_pointee(SourceSettings {
+        max_lines_per_poll: 1,
+        ..watched()?
+    }));
+    let totals = run_source(&shared, &made.paths, LINE_LIMIT, LEN_TWO as u64, &|_| Box::pin(async {})).await?;
+    assert_eq!((totals.malformed as usize, totals.failures), (LEN_TWO, 0));
+    assert_eq!(actions(&made.paths)?, [UNREADABLE]);
+    Ok(())
+}
+
+
+#[test]
 fn every_cause_has_an_action_of_its_own_and_a_valid_record() -> TestResult {
     let _log = scoped_logging();
     let mut made = fixture()?;
@@ -706,6 +794,25 @@ fn a_rotated_file_never_opened_is_told() -> TestResult {
     fs::write(backup(&unwatched, "b"), "")?;
     assert!(poll_with(&mut unwatched, &SourceSettings::default(), LINE_LIMIT)?.rotated);
     assert!(actions(&unwatched.paths)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_missed_file_is_told_before_the_cursor_of_the_new_one_is_saved() -> TestResult {
+    let _log = scoped_logging();
+    let settings = watched()?;
+    let mut made = rotated_once()?;
+    fs::write(backup(&made, "b"), "")?;
+    let old = read_cursor(&made.state, &made.paths.cursor_file)?;
+    let good = made.paths.spool.clone();
+    made.paths.spool = made.dir.path().join("absent").join("spool");
+    assert!(poll_with(&mut made, &settings, LINE_LIMIT).is_err());
+    assert_eq!(read_cursor(&made.state, &made.paths.cursor_file)?, old);
+    made.paths.spool = good;
+    made.follower = restarted(&made.state, &made.paths)?;
+    poll_with(&mut made, &settings, LINE_LIMIT)?;
+    assert_eq!(actions(&made.paths)?, [MISSED]);
     Ok(())
 }
 

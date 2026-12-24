@@ -3,9 +3,10 @@ use crate::types::TestResult;
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_linux::error::{FimError, SourceError};
 use agent_linux::fim::{
-    declared_side, event_line, fim_line, is_elsewhere, load_plan, load_with_plan, origin_of, plan_from_bytes, refusal, verdict_of, MAX_REASON_CHARS,
+    declared_side, event_line, fim_line, is_elsewhere, load_plan, load_with_plan, origin_of, plan_from_bytes, refusal, share_used, verdict_of,
+    MAX_REASON_CHARS,
 };
-use agent_linux::model::{FimFile, FimNamespace, FimNamespaces, FimOrigin, FimPlan, SourceSettings, MAX_PLANTED_BYTES};
+use agent_linux::model::{FimFile, FimNamespace, FimNamespaces, FimOrigin, FimPlan, Report, SourceSettings, MAX_PLANTED_BYTES};
 use agent_linux::settings::{fim_state, open_settings_engine, settings_loader};
 use agent_linux::trusted::read_trusted_capped;
 use agent_linux::types::ReadBytesFn;
@@ -806,7 +807,12 @@ fn every_event_kind_is_written_whole() -> TestResult {
 #[test]
 fn the_first_matching_word_wins() -> TestResult {
     let sets = plan()?.sets;
-    let (root, user, contained) = (host_origin(0), host_origin(USER), container_origin(USER));
+    let (root, user) = (host_origin(0), host_origin(USER));
+    let (contained, contained_root) = (container_origin(USER), container_origin(0));
+    let contained_unknown = FimOrigin {
+        uid: None,
+        ..container_origin(0)
+    };
     let host_file = Some("/etc/passwd");
     let ambiguous = (false, true, false);
     let token = (true, false, false);
@@ -829,9 +835,21 @@ fn the_first_matching_word_wins() -> TestResult {
         ),
         (
             write_event("/h/passwd", ambiguous, host_file),
-            &contained,
+            &contained_root,
             "fim_container_host",
             host_file,
+        ),
+        (
+            write_event("/h/passwd", ambiguous, host_file),
+            &contained_unknown,
+            "fim_container_host",
+            host_file,
+        ),
+        (
+            write_event("/h/passwd", ambiguous, host_file),
+            &contained,
+            "fim_container",
+            Some("/h/passwd"),
         ),
         (
             write_event("/etc/passwd", (false, true, true), None),
@@ -853,6 +871,29 @@ fn the_first_matching_word_wins() -> TestResult {
     cases.iter().for_each(|(event, origin, word, path)| {
         assert_eq!(verdict_of(event, origin, &sets), (*word, *path), "{event:?}");
     });
+    Ok(())
+}
+
+
+#[test]
+fn only_the_words_a_user_can_cause_have_a_share() -> TestResult {
+    let report = Report {
+        fim_weak: SEVEN as u64,
+        fim_unnamed: TWO,
+        ..Report::default()
+    };
+    let cases = [
+        ("fim_non_root", Some(SEVEN as u64)),
+        ("fim_container", Some(SEVEN as u64)),
+        ("fim_uncertain", Some(SEVEN as u64)),
+        ("fim_blind", Some(TWO)),
+        ("fim_honeytoken", None),
+        ("fim_container_host", None),
+        ("fim_change", None),
+    ];
+    cases
+        .iter()
+        .for_each(|(action, used)| assert_eq!(share_used(action, &report), *used, "{action}"));
     Ok(())
 }
 
