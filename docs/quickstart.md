@@ -165,7 +165,7 @@ Endpoint, as root (any directory). This is the full removal by the machine's own
    sudo systemctl disable ostyr-agent-linux
    sudo rm -f /etc/systemd/system/ostyr-agent-linux.service /etc/systemd/system/ostyr-agent-linux-rollback.service /etc/systemd/system/ostyr-agent-linux-rollback.timer
    sudo systemctl daemon-reload
-   sudo systemctl kill --kill-whom=main --signal=SIGKILL ostyr-agent-linux
+   sudo systemctl kill --kill-who=main --signal=SIGKILL ostyr-agent-linux
    sudo systemctl reset-failed ostyr-agent-linux
    ```
 
