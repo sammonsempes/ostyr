@@ -20,6 +20,7 @@ use core_api::types::SharedState;
 use core_api::zitadel_flow::admit_zitadel;
 use core_api::zitadel_login::{CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime};
 use core_api::zitadel_passkey::{start_passkey_session_by_id, PasskeyChallenge};
+use core_auth::limiter::SOURCE_MAX_FAILURES;
 use core_auth::model::IdpBinding;
 use core_auth::oidc::parse_oidc_config;
 use core_auth::rbac::builtin_catalog;
@@ -217,7 +218,7 @@ const ACCOUNT_BASE: usize = 500;
 const SERVED_ACCOUNTS: u64 = 2;
 
 
-const REFUSED_STEP_UPS: usize = 2;
+const REFUSED_BEGINS: usize = 1;
 
 
 const POOL_FULL_TEXT: &str = "keyed pool full";
@@ -1933,12 +1934,34 @@ async fn a_refused_step_up_writes_one_step_up_record_and_nothing_about_logins() 
     let env = env()?;
     let _held = admit_step_up(&env.fx.state, USER).ok_or("the slot was taken")?;
     assert_eq!(begin(&env, REQ_GOOD).await.err(), Some(StepUpError::Busy));
-    assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::Busy));
+    for _ in 0..SOURCE_MAX_FAILURES {
+        assert_eq!(complete(&env, REQ_GOOD, good_assertion()).await.err(), Some(StepUpError::Busy));
+    }
+    assert!(core_api::state::lock_auth(&env.fx.state).attempts.is_empty());
     let lines = audit_lines(&env.fx)?;
-    assert_eq!(lines.len(), REFUSED_STEP_UPS);
+    assert_eq!(lines.len(), REFUSED_BEGINS + SOURCE_MAX_FAILURES);
     assert!(lines.iter().all(|line| line.get("action") == Some(&json!("auth.step_up"))));
-    assert_eq!(reasons(&env)?, ["busy", "busy"]);
+    assert_eq!(reasons(&env)?, vec!["busy"; REFUSED_BEGINS + SOURCE_MAX_FAILURES]);
     assert_eq!(env.fx.state.zitadel_refused.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_session_with_no_binding_is_unbound_not_busy_while_its_slot_is_held() -> TestResult {
+    let env = env()?;
+    let _held = admit_step_up(&env.fx.state, USER).ok_or("the slot was taken")?;
+    let unbound = StepUpCaller {
+        binding: None,
+        ..env.caller.clone()
+    };
+    for part in [Part::Begin, Part::Complete] {
+        assert_eq!(
+            step(&env.fx.state, part, (&unbound, &env.origin), &target(REQ_GOOD)).await,
+            Err(StepUpError::IdpUnbound),
+            "{part:?}"
+        );
+    }
     Ok(())
 }
 
