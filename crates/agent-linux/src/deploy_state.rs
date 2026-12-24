@@ -1,18 +1,18 @@
 //! The one-line file that says which install is running, so that a start after a crash can name it.
-use crate::cursor::{open_state_file, read_state_text_capped};
 use crate::deploy_words::{WORD_STATE_PENDING, WORD_STATE_UNWRITABLE};
-use crate::error::SourceError;
+use crate::error::DeployStateError;
 use crate::model::StateDir;
-use crate::osquery::lock_fault;
+use crate::osquery::{reopen_regular, ANCHOR_FLAGS};
+use crate::stop::marker_trusted;
+use crate::types::NameSwapFn;
 use crate::update_stage::remove_in;
 use crate::update_swap::sync_directory;
 use agent_command::action::{valid_apt_package, valid_apt_version};
-use rustix::fs::{openat, renameat_with, Mode, OFlags, RenameFlags};
-use rustix::process::geteuid;
+use rustix::fs::{openat, renameat, renameat_with, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
 use std::fs::File;
-use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 
@@ -22,12 +22,23 @@ pub const DEPLOY_STATE_FILE: &str = "deploy-state";
 pub const DEPLOY_STAGED_FILE: &str = "deploy-state.new";
 
 
+/// A file no run can be told from; the next one replaces it.
+pub const DEPLOY_BAD_FILE: &str = "deploy-state.bad";
+
+
 /// More than the longest valid line, 247 bytes: two numbers of 20, the class word, three names of 64, five spaces and the newline.
 pub const MAX_DEPLOY_STATE_BYTES: usize = 4_096;
 
 
 /// A deploy order is always signed by a key of the sensitive class.
 const CLASS_WORD: &str = "sensitive";
+
+
+const NOT_REGULAR: &str = "deploy state is not a regular file";
+
+
+/// The three fields that name an order, and the rest of the line.
+const IDENTITY_PARTS: usize = 4;
 
 
 /// Stands for a package that was not installed; never a valid version.
@@ -42,6 +53,14 @@ pub struct DeployState {
     pub package: String,
     pub version: String,
     pub previous: Option<String>,
+}
+
+
+/// What names the order of a line whose other fields may be unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeployIdentity {
+    pub sequence: u64,
+    pub issued_at: u64,
 }
 
 
@@ -83,6 +102,24 @@ pub fn parse_deploy_state(text: &str) -> Option<DeployState> {
 
 fn names_are_valid(state: &DeployState) -> bool {
     valid_apt_package(&state.package) && valid_apt_version(&state.version) && state.previous.as_deref().is_none_or(valid_apt_version)
+}
+
+
+/// The order a malformed line still names: its first three fields as they are written, each ended by its space, so that no cut number passes.
+pub fn parse_identity(text: &str) -> Option<DeployIdentity> {
+    let parts: Vec<&str> = text.splitn(IDENTITY_PARTS, ' ').collect();
+    match parts.as_slice() {
+        [sequence, CLASS_WORD, issued_at, _rest] => Some(DeployIdentity {
+            sequence: written_number(sequence)?,
+            issued_at: written_number(issued_at)?,
+        }),
+        _ => None,
+    }
+}
+
+
+fn written_number(text: &str) -> Option<u64> {
+    text.parse::<u64>().ok().filter(|number| number.to_string() == text)
 }
 
 
@@ -142,22 +179,38 @@ pub fn open_staged(directory: &StateDir) -> io::Result<File> {
 }
 
 
-/// The file, judged and read through one handle: a link, another owner, an open mode, a longer or malformed text is an error; absent is none.
-pub fn read_deploy_state(directory: &StateDir) -> Result<Option<DeployState>, SourceError> {
-    let path = Path::new(DEPLOY_STATE_FILE);
-    open_state_file(directory, path)?.map(|file| read_judged(file, path)).transpose()
+/// The one read of the file, none when it is absent: anchored without running any driver, reopened as the same file, judged on that handle, then read under the cap.
+pub fn read_state_bytes(directory: &StateDir, owner: u32, between: NameSwapFn) -> Result<Option<Vec<u8>>, DeployStateError> {
+    let handle = OwnedFd::from(directory.handle.try_clone()?);
+    match openat(&handle, DEPLOY_STATE_FILE, ANCHOR_FLAGS, Mode::empty()) {
+        Ok(anchor) => {
+            let file = reopen_regular(&handle, DEPLOY_STATE_FILE, &anchor, NOT_REGULAR, between)?;
+            read_judged(File::from(file), owner).map(Some)
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(errno) => Err(DeployStateError::Io(errno.into())),
+    }
 }
 
 
-fn read_judged(file: File, path: &Path) -> Result<DeployState, SourceError> {
-    let metadata = file.metadata()?;
-    match lock_fault(metadata.mode(), metadata.uid(), geteuid().as_raw()) {
-        Some(_) => Err(SourceError::DeployState(path.to_path_buf())),
-        None => {
-            let text = read_state_text_capped(file, path, MAX_DEPLOY_STATE_BYTES, SourceError::DeployState)?;
-            parse_deploy_state(&text).ok_or_else(|| SourceError::DeployState(path.to_path_buf()))
-        }
-    }
+/// Only a private file of the expected user, under one name.
+fn read_judged(file: File, owner: u32) -> Result<Vec<u8>, DeployStateError> {
+    marker_trusted(&file.metadata()?, owner)
+        .then_some(())
+        .ok_or(DeployStateError::Untrusted)?;
+    let mut bytes = Vec::new();
+    let read = file.take(MAX_DEPLOY_STATE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    (read <= MAX_DEPLOY_STATE_BYTES).then_some(bytes).ok_or(DeployStateError::TooLarge)
+}
+
+
+/// Frees the name and keeps what was under it for the operator; a link is moved, never followed.
+pub fn set_aside_deploy_state(directory: &StateDir) {
+    renameat(&directory.handle, DEPLOY_STATE_FILE, &directory.handle, DEPLOY_BAD_FILE)
+        .map_err(io::Error::from)
+        .and_then(|()| sync_directory(directory))
+        .inspect_err(|error| tracing::error!(%error, "deploy state not set aside"))
+        .ok();
 }
 
 

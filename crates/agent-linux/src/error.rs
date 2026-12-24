@@ -78,8 +78,6 @@ pub enum SourceError {
     Counter(PathBuf),
     #[error("cursor file {} does not hold `<dev> <ino> <offset>`", .0.display())]
     Cursor(PathBuf),
-    #[error("deploy state file {} does not hold one valid line", .0.display())]
-    DeployState(PathBuf),
     #[error(transparent)]
     Follow(#[from] ndr::error::NdrError),
 }
@@ -168,6 +166,20 @@ pub enum DeployRunError {
     TooLarge(usize),
     #[error("the deploy program was ended by signal {0}")]
     Signalled(i32),
+}
+
+
+/// Why the deploy state file is not read; never a byte of it.
+#[derive(Debug, Error)]
+pub enum DeployStateError {
+    #[error("the deploy state file cannot be opened: {0}")]
+    Open(#[from] OsqueryError),
+    #[error("the deploy state file cannot be read: {0}")]
+    Io(#[from] io::Error),
+    #[error("the deploy state file is not a private file of the agent, or has another name")]
+    Untrusted,
+    #[error("the deploy state file is too long")]
+    TooLarge,
 }
 
 

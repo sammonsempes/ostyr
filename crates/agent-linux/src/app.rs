@@ -3,6 +3,7 @@ use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
 use crate::cursor::open_state_dir;
 use crate::deploy::run_step;
+use crate::deploy_interrupted::settle_interrupted;
 use crate::deploy_slot::production_deploy_env;
 use crate::desktop::{production_desktop, DesktopHost, HandoffFns, PRODUCTION_HANDOFF};
 use crate::desktop_handoff::RUNTIME_ROOT;
@@ -495,6 +496,7 @@ pub async fn run_linux_with(
         deploy_state,
         deploy_run,
     ));
+    settle_interrupted(&deploy_env).await;
     let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)

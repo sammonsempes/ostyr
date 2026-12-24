@@ -85,8 +85,70 @@ pub const WORD_HEALTH_VERSION: &str = "health_version";
 pub const WORD_HEALTH_SERVICE: &str = "health_service";
 
 
-/// Every failure word above, checked against the shared list by a test.
-pub const DEPLOY_WORDS: [&str; 22] = [
+/// The previous state is back, read in dpkg's records.
+pub const WORD_ROLLED_BACK: &str = "rolled_back";
+
+
+/// The previous state is not back, or nothing was run because the state file does not tell this run.
+pub const WORD_ROLLBACK_FAILED: &str = "rollback_failed";
+
+
+/// No repository offers the previous version any more, or none could be read: nothing was run.
+pub const WORD_ROLLBACK_UNAVAILABLE: &str = "rollback_unavailable";
+
+
+/// The agent ended during the run: the package state is unknown.
+pub const WORD_INTERRUPTED: &str = "interrupted";
+
+
+/// In the audit record only: the state file is missing, refused or malformed.
+pub const WORD_STATE_CORRUPT: &str = "state_corrupt";
+
+
+/// In the audit record only: the state file tells another run than the one in memory.
+pub const WORD_STATE_MISMATCH: &str = "state_mismatch";
+
+
+/// In the audit record only: the version table of the repositories could not be read.
+pub const WORD_POLICY_UNREADABLE: &str = "policy_unreadable";
+
+
+/// In the audit record only: dpkg still records the previous state, so there was nothing to undo.
+pub const WORD_UNCHANGED: &str = "unchanged";
+
+
+/// In the audit record only: dpkg refused to remove a first install because another installed package needs it.
+pub const WORD_NEEDED_BY_ANOTHER: &str = "needed_by_another";
+
+
+/// In the audit record only: dpkg refused to remove a first install because the package says it is essential or protected.
+pub const WORD_ESSENTIAL_PACKAGE: &str = "essential_package";
+
+
+/// In the audit record only: another process held the lock of dpkg, which does not wait for it.
+pub const WORD_LOCKED: &str = "locked";
+
+
+/// In the audit record only: the package stayed, and a later run of apt may remove it with every package that needs it.
+pub const WORD_MARKED_FOR_REMOVAL: &str = "marked_for_removal";
+
+
+/// The words no outcome line carries.
+pub const AUDIT_ONLY_WORDS: [&str; 9] = [
+    WORD_ALREADY_INSTALLED,
+    WORD_STATE_CORRUPT,
+    WORD_STATE_MISMATCH,
+    WORD_POLICY_UNREADABLE,
+    WORD_UNCHANGED,
+    WORD_NEEDED_BY_ANOTHER,
+    WORD_ESSENTIAL_PACKAGE,
+    WORD_LOCKED,
+    WORD_MARKED_FOR_REMOVAL,
+];
+
+
+/// Every failure word an outcome line can carry, checked against the shared list by a test.
+pub const DEPLOY_WORDS: [&str; 26] = [
     WORD_UNSUPPORTED,
     WORD_BUSY,
     WORD_APPLY_FAILED,
@@ -109,4 +171,8 @@ pub const DEPLOY_WORDS: [&str; 22] = [
     WORD_DPKG_INTERRUPTED,
     WORD_HEALTH_VERSION,
     WORD_HEALTH_SERVICE,
+    WORD_ROLLED_BACK,
+    WORD_ROLLBACK_FAILED,
+    WORD_ROLLBACK_UNAVAILABLE,
+    WORD_INTERRUPTED,
 ];
