@@ -20,7 +20,7 @@ use tempfile::tempdir;
 const NOW: u64 = 1_790_230_470_084_404_000;
 
 
-const EVENT_ROWS: usize = 2;
+const EVENT_ROWS: usize = 3;
 
 
 const IGNORED_IDENTITY: u64 = 2;
@@ -106,7 +106,7 @@ pub struct Bus {
 }
 
 
-fn held<Item>(mutex: &Mutex<Item>) -> MutexGuard<'_, Item> {
+pub fn held<Item>(mutex: &Mutex<Item>) -> MutexGuard<'_, Item> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -125,7 +125,7 @@ fn mounts_event() -> String {
 }
 
 
-fn delivery(subject: &str, payload: &str, token: u64, ids: &[&str]) -> Delivery {
+pub fn delivery(subject: &str, payload: &str, token: u64, ids: &[&str]) -> Delivery {
     Delivery {
         subject: subject.to_owned(),
         payload: payload.as_bytes().to_vec(),
@@ -142,7 +142,7 @@ fn host(token: u64, ids: &[&str]) -> Delivery {
 }
 
 
-fn make_bus(deliveries: Vec<Delivery>, failing: (Option<u64>, bool)) -> (Wiring, Bus) {
+pub fn make_bus(deliveries: Vec<Delivery>, failing: (Option<u64>, bool)) -> (Wiring, Bus) {
     let acks: Acks = Arc::default();
     let dead: Dead = Arc::default();
     let asked: Arc<Mutex<Vec<usize>>> = Arc::default();
@@ -186,7 +186,7 @@ fn settings() -> (IngestSettings, MetricsSettings) {
 }
 
 
-fn recording_sender(fail: bool) -> (Box<metrics_ingest::types::StoreFn>, Bodies) {
+pub fn recording_sender(fail: bool) -> (Box<metrics_ingest::types::StoreFn>, Bodies) {
     let bodies: Bodies = Arc::default();
     let log = Arc::clone(&bodies);
     let send = move |_: &MetricsSettings, batches: &[Batch]| -> Result<usize, InsertError> {
@@ -214,7 +214,7 @@ fn cycle(wiring: &mut Wiring, send: &metrics_ingest::types::StoreFn) -> Result<C
 }
 
 
-fn tally(report: &ConsumeReport, name: &str) -> u64 {
+pub fn tally(report: &ConsumeReport, name: &str) -> u64 {
     report.tally.get(name).copied().unwrap_or(0)
 }
 
@@ -376,7 +376,7 @@ fn a_fetch_failure_is_an_error() -> TestResult {
 
 
 #[test]
-fn an_event_without_rows_and_a_row_outside_the_window_are_acknowledged_and_counted() -> TestResult {
+fn an_event_without_a_measure_gives_the_gauge_alone_and_a_row_outside_the_window_is_counted() -> TestResult {
     let empty = r#"{"event":{"dataset":"ostyr.host_metrics"},"metrics":{"system.uptime":null}}"#;
     let mut ancient = host(TOKEN_TWO, &["a:b:1:0"]);
     ancient.stored_nanos = Some(0);
@@ -384,9 +384,14 @@ fn an_event_without_rows_and_a_row_outside_the_window_are_acknowledged_and_count
     let (mut wiring, bus) = make_bus(deliveries, (None, false));
     let (send, bodies) = recording_sender(false);
     let report = cycle(&mut wiring, &*send)?;
-    assert_eq!(tally(&report, "no_rows"), 1);
+    assert_eq!(tally(&report, "no_rows"), 0);
     assert!(tally(&report, "row_refused_timestamp_out_of_range") > 0);
-    assert!(held(&bodies).is_empty());
+    let stored = held(&bodies).concat();
+    assert_eq!(
+        (stored.lines().count(), stored.matches("ostyr.agent.metrics_refused").count()),
+        (1, 1),
+        "{stored}"
+    );
     assert_eq!(held(&bus.acks).len(), PAIR);
     assert_eq!(report.dropped.get(&DropReason::NotANumber), Some(&1));
     Ok(())
@@ -573,7 +578,7 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 
 
 #[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub struct Capture(pub Arc<Mutex<Vec<u8>>>);
 
 
 impl std::io::Write for Capture {
@@ -591,7 +596,7 @@ impl std::io::Write for Capture {
 }
 
 
-static ANCHOR: std::sync::LazyLock<tracing::Dispatch> =
+pub static ANCHOR: std::sync::LazyLock<tracing::Dispatch> =
     std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
