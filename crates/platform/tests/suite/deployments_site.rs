@@ -105,7 +105,7 @@ const TOKEN_WIDTH: usize = 64;
 const FIRST_SEQUENCE: u64 = 101;
 
 
-const ORDER_LIFETIME: u64 = 60;
+pub const ORDER_LIFETIME: u64 = 60;
 
 
 const OIDC_TEXT: &str =
@@ -125,6 +125,7 @@ pub struct Held {
     pub sequence: Option<i64>,
     pub started_at: i64,
     pub issued_at: Option<i64>,
+    pub expires_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
 
@@ -242,6 +243,7 @@ pub fn held(device: &str, state: &str, reason: Option<&str>, digest: &str) -> He
         sequence: ordered.then_some(1),
         started_at: NOW,
         issued_at: ordered.then_some(NOW),
+        expires_at: ordered.then_some(NOW + i64::try_from(ORDER_LIFETIME).unwrap_or(0)),
         finished_at: (state == "succeeded").then_some(NOW),
     }
 }
@@ -415,7 +417,9 @@ pub fn answer(world: &World, tenant: &str, statement: &Statement) -> Result<Vec<
     const DEVICE: usize = 2;
     const SEQUENCE: usize = 3;
     const ISSUED_AT: usize = 4;
+    const EXPIRES_AT: usize = 5;
     const REASON: usize = 3;
+    const LATE_EXPIRES_AT: usize = 6;
     const LATE_SEQUENCE: usize = 4;
     const LATE_ISSUED_AT: usize = 5;
     let params = &statement.params;
@@ -444,6 +448,7 @@ pub fn answer(world: &World, tenant: &str, statement: &Statement) -> Result<Vec<
                     row.state = "issued".to_owned();
                     row.sequence = Some(int_at(params, SEQUENCE));
                     row.issued_at = Some(int_at(params, ISSUED_AT));
+                    row.expires_at = Some(int_at(params, EXPIRES_AT));
                 });
                 world.settled.add_permits(1);
                 moved
@@ -457,6 +462,7 @@ pub fn answer(world: &World, tenant: &str, statement: &Statement) -> Result<Vec<
                 row.reason = Some(text_at(params, REASON));
                 row.sequence = Some(int_at(params, LATE_SEQUENCE));
                 row.issued_at = Some(int_at(params, LATE_ISSUED_AT));
+                row.expires_at = Some(int_at(params, LATE_EXPIRES_AT));
             }),
             "interrupt" => interrupt(world, tenant, params),
             "read" => read_request(world, tenant, params),

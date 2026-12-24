@@ -1,8 +1,8 @@
 use crate::commands_site::{capture, logged};
 use crate::deployments_site::{
     advance_body, audit_lines, code_of, confirm, confirmed_advance, digest_in, digest_now, example_with, held, locked, log_of, order_of, parsed,
-    prove, send, set_file, set_roles, site, site_in, states_of, token_of, used, Site, ADVANCE, ANALYST, DEPLOYER, EXAMPLE, NAME, NOW, OTHER_DEPLOYER,
-    POOL, READER, REQUEST, SECOND_REQUEST,
+    prove, send, set_file, set_roles, site, site_in, states_of, token_of, used, user_of, Site, ADVANCE, ANALYST, DEPLOYER, EXAMPLE, NAME, NOW,
+    ORDER_LIFETIME, OTHER_DEPLOYER, POOL, READER, REQUEST, SECOND_REQUEST,
 };
 use crate::fixture::call;
 use crate::types::{IssueOutcome, RequestCase, TestError, TestResult};
@@ -25,7 +25,7 @@ use platform::deployments_advance::{
 };
 use platform::deployments_store::StartCaps;
 use remote_shell::error::{RequestError, StoreError};
-use remote_shell::open::OpenRefusal;
+use remote_shell::open::{OpenRefusal, MAX_CLOCK_SKEW_SECONDS};
 use remote_shell::policy::{policy_of, ValidatedPolicy};
 use remote_shell::request::REQUEST_LIFETIME_SECONDS;
 use serde_json::{json, Value};
@@ -115,6 +115,12 @@ const MILLIS: u64 = 1_000;
 
 
 const DIGEST_CHARS: usize = 64;
+
+
+const TAKEN: usize = 2;
+
+
+const OVER_CAP: usize = 3;
 
 
 const OVER_BODY_LIMIT: usize = 1_025;
@@ -207,34 +213,219 @@ async fn an_advance_orders_exactly_the_first_wave_each_row_before_its_order_and_
 }
 
 
+fn last_record(site: &Site, action: &str) -> Result<Value, TestError> {
+    Ok(audit_lines(site, action)?.pop().ok_or("no record")?)
+}
+
+
+fn field<'held>(record: &'held Value, key: &str) -> Option<&'held str> {
+    record.pointer(&format!("/parameters/{key}")).and_then(Value::as_str)
+}
+
+
+/// Every field a caller of the append fills, beside those of the request record of the same call.
+fn assert_envelope(site: &Site, record: &Value, target: &str, outcome: &str) -> TestResult {
+    let request = last_record(site, "api.request")?;
+    for key in ["timestamp", "request_id"] {
+        assert_eq!(record.get(key), request.get(key), "{key}");
+        assert!(record.get(key).and_then(Value::as_str).is_some_and(|held| !held.is_empty()), "{key}");
+    }
+    let identity = site.state.identity.load_full();
+    for (key, value) in [
+        ("actor_kind", json!("user")),
+        ("actor_id", json!(user_of(DEPLOYER))),
+        ("tenant", json!("acme")),
+        ("module", json!(identity.module)),
+        ("action", json!("deployment.advance")),
+        ("target", json!(target)),
+        ("outcome", json!(outcome)),
+        ("justification", Value::Null),
+    ] {
+        assert_eq!(record.get(key), Some(&value), "{key}: {record}");
+    }
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn the_record_names_the_install_the_devices_in_order_and_the_request() -> TestResult {
     let site = site()?;
     let digest = digest_now(&site, NAME)?;
+    let file_digest = parsed(EXAMPLE)?.file_digest;
+    assert_ne!(prefix_of(&file_digest), prefix_of(&digest));
     confirmed_advance(&site, REQUEST).await?;
     let records = audit_lines(&site, "deployment.advance")?;
     assert_eq!(records.len(), 1);
-    let record = records.first().ok_or("no record")?.to_string();
-    for (key, value) in [
-        ("deployment", NAME),
-        ("deployment_request", REQUEST),
-        ("entry_digest", &prefix_of(&digest)),
-        ("manager", "apt"),
-        ("package", "nginx"),
-        ("version", "1.26.3-3+deb13u1"),
-        ("service", "nginx.service"),
-        ("issued", "2"),
-        ("devices", "pilot-1,pilot-2"),
-        ("deferred", "0"),
-        ("already_taken", "0"),
-        ("stopped", "-"),
-    ] {
-        assert!(record.contains(&format!("\"{key}\":\"{value}\"")), "{key}: {record}");
-    }
-    assert!(
-        record.contains("\"success\"") && record.contains(&crate::deployments_site::user_of(DEPLOYER)),
-        "{record}"
+    let record = records.first().ok_or("no record")?;
+    assert_eq!(
+        record.get("parameters"),
+        Some(&json!({
+            "deployment": NAME,
+            "deployment_request": REQUEST,
+            "entry_digest": prefix_of(&digest),
+            "file_digest": prefix_of(&file_digest),
+            "manager": "apt",
+            "package": "nginx",
+            "version": "1.26.3-3+deb13u1",
+            "service": "nginx.service",
+            "issued": "2",
+            "devices": "pilot-1,pilot-2",
+            "deferred": "0",
+            "failed": "",
+            "already_taken": "0",
+            "stopped": "-",
+        }))
     );
+    assert_envelope(&site, record, NAME, "success")
+}
+
+
+#[tokio::test]
+async fn a_record_of_an_entry_without_a_service_or_with_nothing_to_order_says_so() -> TestResult {
+    let site = site()?;
+    let digest = digest_now(&site, "7zip")?;
+    confirm(&site, REQUEST, DEPLOYER, "7zip", &digest)?;
+    let (status, body) = send(
+        &site,
+        "POST",
+        "/deployments/7zip/advance",
+        Some(DEPLOYER),
+        &advance_body(&digest, REQUEST),
+    )
+    .await?;
+    assert_eq!(status, OK, "{body}");
+    let record = last_record(&site, "deployment.advance")?;
+    assert_eq!(
+        (field(&record, "manager"), field(&record, "package"), field(&record, "service")),
+        (Some("winget"), Some("7zip.7zip"), Some("-"))
+    );
+    assert_envelope(&site, &record, "7zip", "success")?;
+
+    let waiting = crate::deployments_site::site()?;
+    confirmed_advance(&waiting, REQUEST).await?;
+    confirmed_advance(&waiting, SECOND_REQUEST).await?;
+    let second = last_record(&waiting, "deployment.advance")?;
+    assert_eq!(
+        (field(&second, "stopped"), field(&second, "issued"), field(&second, "devices")),
+        (Some("waiting"), Some("0"), Some(""))
+    );
+    assert_envelope(&waiting, &second, NAME, "success")
+}
+
+
+#[tokio::test]
+async fn a_call_whose_only_failure_is_a_full_agent_is_recorded_as_a_failure() -> TestResult {
+    let site = site()?;
+    let mut elsewhere = held("pilot-1", "issued", None, &"0".repeat(DIGEST_CHARS));
+    elsewhere.deployment = "other".to_owned();
+    *locked(&site.world.rows) = vec![elsewhere];
+    *locked(&site.world.caps) = StartCaps { rows: ROOM, device: 1 };
+    let (status, body) = confirmed_advance(&site, REQUEST).await?;
+    assert_eq!((status, body.get("stopped")), (OK, Some(&Value::Null)));
+    let record = last_record(&site, "deployment.advance")?;
+    assert_eq!(
+        (field(&record, "failed"), field(&record, "devices"), field(&record, "stopped")),
+        (Some("pilot-1:agent_unconfirmed_full"), Some("pilot-2"), Some("-"))
+    );
+    assert_envelope(&site, &record, NAME, "failure")
+}
+
+
+#[tokio::test]
+async fn the_record_counts_the_already_taken_apart_from_the_deferred() -> TestResult {
+    let site = site()?;
+    set_file(&site, Some(wide(MAX_ISSUE_PER_ADVANCE + OVER_CAP)?));
+    let digest = digest_now(&site, NAME)?;
+    confirm(&site, REQUEST, DEPLOYER, NAME, &digest)?;
+    let gate = Arc::new(Semaphore::new(0));
+    *locked(&site.world.gate) = Some(Arc::clone(&gate));
+    let router = site.router.clone();
+    let token = token_of(DEPLOYER);
+    let body = advance_body(&digest, REQUEST);
+    let running = tokio::spawn(async move {
+        let response = call(&router, "POST", ADVANCE, Some(&token), Body::from(body))
+            .await
+            .map_err(|error| error.to_string())?;
+        crate::fixture::body_json(response).await.map_err(|error| error.to_string())
+    });
+    timeout(HANG_GUARD, site.world.entered.acquire()).await??.forget();
+    locked(&site.world.rows).extend(["dev-001", "dev-002"].map(|device| held(device, "issued", None, &digest)));
+    *locked(&site.world.gate) = None;
+    gate.add_permits(1);
+    let answer = timeout(HANG_GUARD, running).await???;
+    assert_eq!(names(&answer, "already_taken"), ["dev-001", "dev-002"]);
+    assert_eq!(names(&answer, "deferred").len(), OVER_CAP);
+    let record = last_record(&site, "deployment.advance")?;
+    let issued = (MAX_ISSUE_PER_ADVANCE - TAKEN).to_string();
+    assert_eq!(
+        (field(&record, "already_taken"), field(&record, "deferred"), field(&record, "issued")),
+        (Some("2"), Some("3"), Some(issued.as_str()))
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_denial_record_holds_only_what_was_accepted_of_the_call() -> TestResult {
+    let site = site()?;
+    let digest = digest_now(&site, NAME)?;
+    let good = advance_body(&digest, REQUEST);
+    for (path, body, target, parameters) in [
+        (
+            ADVANCE,
+            good.as_str(),
+            NAME,
+            json!({"reason": "no_request", "deployment": NAME, "deployment_request": REQUEST}),
+        ),
+        (ADVANCE, "{}", NAME, json!({"reason": "bad_request", "deployment": NAME})),
+        (
+            "/deployments/a%2Fb/advance",
+            good.as_str(),
+            "<invalid>",
+            json!({"reason": "bad_request", "deployment_request": REQUEST}),
+        ),
+    ] {
+        send(&site, "POST", path, Some(DEPLOYER), body).await?;
+        let record = last_record(&site, "deployment.advance")?;
+        assert_eq!(record.get("parameters"), Some(&parameters), "{path} {body}");
+        assert_envelope(&site, &record, target, "denied")?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn both_stored_times_of_an_order_are_the_ones_it_was_signed_with() -> TestResult {
+    let signed = (Some(NOW), Some(NOW + i64::try_from(ORDER_LIFETIME)?));
+    for unconfirmed in [false, true] {
+        let site = site()?;
+        if unconfirmed {
+            locked(&site.world.outcomes).insert("pilot-1".to_owned(), |order| IssueError::Publish {
+                issued: Box::new(order),
+                refusal: PublishRefusal::TimedOut,
+            });
+        }
+        confirmed_advance(&site, REQUEST).await?;
+        let row = locked(&site.world.rows).first().cloned().ok_or("no row")?;
+        assert_eq!((row.issued_at, row.expires_at), signed, "{unconfirmed}");
+        assert_eq!((row.sequence, row.started_at), (Some(FIRST_SEQUENCE), NOW));
+        assert_eq!(row.reason.as_deref(), unconfirmed.then_some("publish_unconfirmed"));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_request_made_exactly_the_clock_skew_ahead_still_confirms() -> TestResult {
+    let site = site()?;
+    let digest = digest_now(&site, NAME)?;
+    confirm(&site, REQUEST, DEPLOYER, NAME, &digest)?;
+    let ahead = NOW + MAX_CLOCK_SKEW_SECONDS;
+    locked(&site.world.requests).iter_mut().for_each(|cells| cells.created_at = ahead);
+    prove(&site, REQUEST, DEPLOYER, ahead)?;
+    let (status, body) = send(&site, "POST", ADVANCE, Some(DEPLOYER), &advance_body(&digest, REQUEST)).await?;
+    assert_eq!(status, OK, "{body}");
+    assert_eq!(names(&body, "issued"), ["pilot-1", "pilot-2"]);
     Ok(())
 }
 
@@ -716,6 +907,8 @@ async fn each_failed_issue_leaves_its_word_on_the_row_and_stops_the_rest_by_name
         let row = locked(&site.world.rows).first().cloned().ok_or("no row")?;
         assert_eq!((row.state.as_str(), row.reason.as_deref()), ("failed", Some(word)));
         assert_eq!(row.sequence, may_have_left.then_some(FIRST_SEQUENCE));
+        let expires = NOW + i64::try_from(ORDER_LIFETIME)?;
+        assert_eq!((row.issued_at, row.expires_at), may_have_left.then_some((NOW, expires)).unzip(), "{word}");
         assert_eq!(issues(&site), ["issue pilot-1"]);
         let record = audit_lines(&site, "deployment.advance")?.pop().ok_or("no record")?.to_string();
         assert!(record.contains(&format!("pilot-1:{word}")) && record.contains("\"failure\""), "{record}");
