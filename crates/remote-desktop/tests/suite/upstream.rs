@@ -1,20 +1,23 @@
 use crate::common::gate::{
-    client, connect_count, drive, finished, refusal_counts, request_with, rig, rig_with, Rig, DEVICE_IP, DUPLEX_BYTES, RELAY_KEY, TWO,
-    UPSTREAM_ADDRESS, VIEWER_IP,
+    client, connect_count, device_request, drive, finished, refusal_counts, request_with, rig, rig_with, viewer_request, Rig, DEVICE_IP,
+    DEVICE_NONCE, DUPLEX_BYTES, HANG_GUARD_SECONDS, RELAY_KEY, TWO, UPSTREAM_ADDRESS, UUID, VIEWER_IP, VIEWER_NONCE,
 };
 use crate::common::types::{Far, TestResult};
-use crate::common::{claims, NOW};
+use crate::common::{claims, relay_keys_text, replace_file, LIFETIME, NOW};
+use core_config::reload::{current_config, reload, ReloadOutcome};
 use remote_desktop::admission::{gauges, take_permit};
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
-use remote_desktop::gate::relay_pair;
+use remote_desktop::gate::{purge_keys, relay_pair};
 use remote_desktop::gate_model::{Halves, Limits, Pair, Snapshot, MAX_UPSTREAM_ATTEMPTS};
 use remote_desktop::model::RelayClaims;
 use remote_desktop::sign::os_random;
 use remote_desktop::types::ConnectFn;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
+use tokio::time::timeout;
 
 
 const EARLY_BYTE: u8 = b'x';
@@ -161,6 +164,52 @@ async fn a_byte_that_arrives_in_the_settle_window_is_not_lost() -> TestResult {
     cancel_sender.send(true)?;
     running.await??;
     assert_eq!(script.connects.load(Ordering::SeqCst), TWO);
+    Ok(())
+}
+
+
+/// The second upstream connect tells `entered` and waits for `release`.
+fn held_second_leg(entered: &Arc<Notify>, release: &Arc<Notify>) -> (ConnectFn, Script) {
+    let (open, script) = scripted(0, false);
+    let (entering, releasing, counted) = (Arc::clone(entered), Arc::clone(release), Arc::clone(&script.connects));
+    let connector: ConnectFn = Box::new(move |address| {
+        let second = counted.load(Ordering::SeqCst) == 1;
+        let (told, held, opening) = (Arc::clone(&entering), Arc::clone(&releasing), open(address));
+        Box::pin(async move {
+            if second {
+                told.notify_one();
+                held.notified().await;
+            }
+            opening.await
+        })
+    });
+    (connector, script)
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_key_revoked_after_the_last_cancel_check_and_before_the_copy_listens_still_ends_the_session() -> TestResult {
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (connector, script) = held_second_leg(&entered, &release);
+    let rig = rig_with(limits_with_settle(), Some(connector), os_random, RELAY_KEY, None)?;
+    let (viewer_task, _viewer) = drive(&rig, viewer_request(VIEWER_NONCE, UUID)?, VIEWER_IP).await?;
+    let (device_task, _device) = drive(&rig, device_request(VIEWER_NONCE, DEVICE_NONCE, UUID)?, DEVICE_IP).await?;
+    timeout(Duration::from_secs(HANG_GUARD_SECONDS), entered.notified()).await?;
+    replace_file(&rig.keys_path, &relay_keys_text(NOW - LIFETIME, NOW + LIFETIME * LIFETIME, true))?;
+    assert!(matches!(reload(&rig.gate.verifier.keys), ReloadOutcome::Applied { .. }));
+    let (_tenant, refused, cancelled) = purge_keys(&rig.gate, &current_config(&rig.gate.verifier.keys));
+    assert_eq!((refused, cancelled), (0, 1));
+    release.notify_one();
+    finished(viewer_task).await?;
+    finished(device_task).await?;
+    assert_eq!(script.connects.load(Ordering::SeqCst), TWO);
+    let entries = rig.audit.lock().unwrap_or_else(PoisonError::into_inner);
+    let reasons: Vec<Option<&str>> = entries
+        .iter()
+        .filter(|entry| entry.action.ends_with(".ended"))
+        .map(|entry| entry.parameters.get("reason").map(String::as_str))
+        .collect();
+    assert_eq!(reasons, [Some("cancelled")]);
     Ok(())
 }
 

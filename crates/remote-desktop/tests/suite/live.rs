@@ -15,7 +15,9 @@ use remote_desktop::sign::memory_signer;
 use remote_desktop::token::issue_token;
 use remote_desktop::types::BindFn;
 use std::fs;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -127,8 +129,7 @@ fn hbbr_text(live: &Live) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 
-fn token(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let now = unix_now();
+fn token(now: u64, role: Role, session: u8, nonce: u8, tenant: &str) -> Result<String, Box<dyn std::error::Error>> {
     let value = RelayClaims {
         key_id: KEY_ID.to_owned(),
         role,
@@ -147,15 +148,24 @@ fn token(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<String, Box
 
 
 fn frame(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    frame_with_uuid(role, session, nonce, UUID, tenant)
+    frame_with_uuid(unix_now(), role, session, nonce, UUID, tenant)
 }
 
 
-fn frame_with_uuid(role: Role, session: u8, nonce: u8, uuid: &str, tenant: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+/// The viewer and device frames of session 1, issued at one `now`: halves whose session ends differ are refused `pair_mismatch`.
+fn pair_frames(now: u64) -> Result<[Vec<u8>; HALVES], Box<dyn std::error::Error>> {
+    Ok([
+        frame_with_uuid(now, Role::Viewer, 1, 1, UUID, TENANT)?,
+        frame_with_uuid(now, Role::Device, 1, SECOND_NONCE, UUID, TENANT)?,
+    ])
+}
+
+
+fn frame_with_uuid(now: u64, role: Role, session: u8, nonce: u8, uuid: &str, tenant: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(frame_of(RequestRelay {
         id: PEER.to_owned(),
         uuid: uuid.to_owned(),
-        token: token(role, session, nonce, tenant)?,
+        token: token(now, role, session, nonce, tenant)?,
         licence_key: "client-key".to_owned(),
         ..RequestRelay::default()
     }))
@@ -196,16 +206,24 @@ fn audit_text(live: &Live) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 
-async fn guarded<Output>(future: impl std::future::Future<Output = Output>) -> Result<Output, Box<dyn std::error::Error>> {
-    Ok(timeout(Duration::from_secs(HANG_GUARD_SECONDS), future).await?)
+/// The hang guard; an elapsed wait names the line that waited.
+#[track_caller]
+fn guarded<Output>(future: impl Future<Output = Output>) -> impl Future<Output = Result<Output, Box<dyn std::error::Error>>> {
+    let place = Location::caller();
+    async move {
+        timeout(Duration::from_secs(HANG_GUARD_SECONDS), future)
+            .await
+            .map_err(|elapsed| format!("{elapsed}: {place}").into())
+    }
 }
 
 
 async fn paired_sessions(
     live: &Live,
 ) -> Result<(TcpStream, TcpStream, [DuplexStream; HALVES], [JoinHandle<()>; HALVES]), Box<dyn std::error::Error>> {
-    let (viewer_task, viewer) = half(live, &frame(Role::Viewer, 1, 1, TENANT)?, VIEWER_IP).await?;
-    let (device_task, device) = half(live, &frame(Role::Device, 1, SECOND_NONCE, TENANT)?, DEVICE_IP).await?;
+    let [viewer_frame, device_frame] = pair_frames(unix_now())?;
+    let (viewer_task, viewer) = half(live, &viewer_frame, VIEWER_IP).await?;
+    let (device_task, device) = half(live, &device_frame, DEVICE_IP).await?;
     let (first, _) = guarded(live.hbbr.accept()).await??;
     let (second, _) = guarded(live.hbbr.accept()).await??;
     wait_until(|| live_count(live) == 1).await;
@@ -213,10 +231,13 @@ async fn paired_sessions(
 }
 
 
-async fn read_until_eof(stream: &mut TcpStream) -> TestResult {
-    let mut rest = Vec::new();
-    guarded(stream.read_to_end(&mut rest)).await??;
-    Ok(())
+#[track_caller]
+fn read_until_eof(stream: &mut TcpStream) -> impl Future<Output = TestResult> + '_ {
+    let read = guarded(async move { stream.read_to_end(&mut Vec::new()).await });
+    async move {
+        read.await??;
+        Ok(())
+    }
 }
 
 
@@ -255,7 +276,12 @@ async fn a_reload_that_turns_tokenless_off_refuses_the_waiting_viewer_and_keeps_
     assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Applied { .. }));
     assert!(current_config(&live.runtime.settings_engine).allow_tokenless_viewer);
     let uuid = "0123abcd-4567-89ab-cdef-0123456789ab";
-    let (device_task, _device) = half(&live, &frame_with_uuid(Role::Device, 1, SECOND_NONCE, uuid, TENANT)?, DEVICE_IP).await?;
+    let (device_task, _device) = half(
+        &live,
+        &frame_with_uuid(unix_now(), Role::Device, 1, SECOND_NONCE, uuid, TENANT)?,
+        DEVICE_IP,
+    )
+    .await?;
     wait_until(|| pending_count(&live) == 1).await;
     let waiting = frame_of(RequestRelay {
         id: PEER.to_owned(),
@@ -289,7 +315,7 @@ async fn a_tenant_change_cancels_every_live_session() -> TestResult {
     let live = start().await?;
     let (mut first, mut second, _clients, tasks) = paired_sessions(&live).await?;
     rewrite_settings(&live, UNUSED_PORT_TEXT, &hbbr_text(&live)?, OTHER_TENANT, &keys_path(&live.dir), "")?;
-    reload(&live.runtime.settings_engine);
+    assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Applied { .. }));
     read_until_eof(&mut first).await?;
     read_until_eof(&mut second).await?;
     for task in tasks {
@@ -310,7 +336,7 @@ async fn a_revoked_key_refuses_its_pending_halves_and_cancels_its_live_sessions(
     wait_until(|| pending_count(&live) == 1).await;
     let now = unix_now();
     replace_file(&keys_path(&live.dir), &relay_keys_text(now - DAY, now + DAY, true))?;
-    reload(&live.runtime.context.keys_engine);
+    assert!(matches!(reload(&live.runtime.context.keys_engine), ReloadOutcome::Applied { .. }));
     guarded(pending_task).await??;
     read_until_eof(&mut first).await?;
     read_until_eof(&mut second).await?;
@@ -439,9 +465,10 @@ async fn a_changed_upstream_applies_to_new_pairs_only() -> TestResult {
         &keys_path(&live.dir),
         "",
     )?;
-    reload(&live.runtime.settings_engine);
-    let (_viewer_task, _viewer) = half(&live, &frame(Role::Viewer, 1, 1, TENANT)?, VIEWER_IP).await?;
-    let (_device_task, _device) = half(&live, &frame(Role::Device, 1, SECOND_NONCE, TENANT)?, DEVICE_IP).await?;
+    assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Applied { .. }));
+    let [viewer_frame, device_frame] = pair_frames(unix_now())?;
+    let (_viewer_task, _viewer) = half(&live, &viewer_frame, VIEWER_IP).await?;
+    let (_device_task, _device) = half(&live, &device_frame, DEVICE_IP).await?;
     let (mut leg, _) = guarded(second_hbbr.accept()).await??;
     let forwarded = decode_request_relay(&read_frame_async(&mut leg).await?)?;
     assert_eq!(forwarded.licence_key, RELAY_KEY_TEXT.trim_end());
