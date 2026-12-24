@@ -8,6 +8,7 @@ pub mod error;
 pub mod heartbeat;
 pub mod identity;
 pub mod logging;
+pub mod losses;
 pub mod model;
 pub mod nats;
 pub mod nats_settings;

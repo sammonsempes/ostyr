@@ -147,6 +147,7 @@ fn link_with_target(engine: &Arc<ReloadEngine<IngestSettings>>, target: SessionT
         next_token: AtomicU64::new(1),
         refused_field: Mutex::new(None),
         pulls: Arc::default(),
+        position: Mutex::default(),
     }))
 }
 
@@ -247,6 +248,16 @@ fn a_batch_is_fetched_acknowledged_and_dead_lettered() -> Result<(), Box<dyn Err
     assert_eq!(pull.get("max_bytes").and_then(|value| value.as_u64()), Some(BATCH_BYTES));
     assert!(rig.dir.path().exists());
     Ok(())
+}
+
+
+#[test]
+fn the_wiring_reports_progress_for_a_held_message() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rig = rig(NORMAL_MS, "", |state| state.queue.push_back(queued("events.tenant-a", "one")))?;
+    let Wiring { mut fetch, progress, .. } = nats_wiring(Arc::clone(&rig.engine))?;
+    assert_eq!(fetch(FETCH_MAX)?.len(), 1);
+    progress()?;
+    wait_until(&rig.stub, |state| state.acks == ["+WPI"])
 }
 
 

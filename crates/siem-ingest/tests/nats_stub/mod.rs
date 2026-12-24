@@ -155,6 +155,10 @@ pub struct StubState {
     pub max_payload: usize,
     pub nonce: bool,
     pub delivered: u64,
+    pub sequences: VecDeque<String>,
+    pub consumer_delivered: u64,
+    pub consumer_floor: Option<u64>,
+    pub served: u64,
     pub orders: Vec<StoredOrder>,
     pub requests: Vec<String>,
     pub direct_status: Option<String>,
@@ -409,7 +413,9 @@ pub fn info_reply(state: &mut StubState, subject: &str, reply: Option<&str>) -> 
     if let (Some(Value::Object(patch)), Some(target)) = (state.config_patch.clone(), config.as_object_mut()) {
         target.extend(patch);
     }
-    let sequences = json!({"consumer_seq": 0, "stream_seq": 0});
+    let settled = state.consumer_floor.unwrap_or(state.served);
+    let floor = json!({"consumer_seq": settled, "stream_seq": settled});
+    let delivered = json!({"consumer_seq": state.consumer_delivered, "stream_seq": state.consumer_delivered});
     plain_reply(
         reply,
         if state.fail_info {
@@ -417,7 +423,7 @@ pub fn info_reply(state: &mut StubState, subject: &str, reply: Option<&str>) -> 
         } else {
             json!({
                 "type": "io.nats.jetstream.api.v1.consumer_info_response", "stream_name": stream, "name": name,
-                "created": "2026-01-01T00:00:00Z", "config": config, "delivered": sequences, "ack_floor": sequences,
+                "created": "2026-01-01T00:00:00Z", "config": config, "delivered": delivered, "ack_floor": floor,
                 "num_ack_pending": 0, "num_redelivered": 0, "num_waiting": 0, "num_pending": 0,
             })
         },
@@ -427,6 +433,8 @@ pub fn info_reply(state: &mut StubState, subject: &str, reply: Option<&str>) -> 
 
 pub fn queued_message(state: &mut StubState, queued: Queued, inbox: &str) -> Outgoing {
     state.delivered += 1;
+    let sequence = state.sequences.pop_front().unwrap_or_else(|| state.delivered.to_string());
+    state.served = state.served.max(sequence.parse().unwrap_or(state.served));
     let distinct: String = (0..queued.extra_headers).map(|index| format!("X-{index}: v\r\n")).collect();
     let repeated: String = (0..queued.repeated_values).map(|index| format!("X-Same: v{index}\r\n")).collect();
     let identified: String = queued.message_ids.iter().map(|id| format!("Nats-Msg-Id: {id}\r\n")).collect();
@@ -434,7 +442,7 @@ pub fn queued_message(state: &mut StubState, queued: Queued, inbox: &str) -> Out
     Outgoing {
         target: inbox.to_owned(),
         subject: Some(queued.subject),
-        ack_reply: Some(format!("$JS.ACK.events.siem-ingest.1.{0}.{0}.{STORED_NANOS}.0", state.delivered)),
+        ack_reply: Some(format!("$JS.ACK.events.siem-ingest.1.{sequence}.{}.{STORED_NANOS}.0", state.delivered)),
         headers: (!extra.is_empty()).then(|| format!("NATS/1.0\r\n{extra}\r\n")),
         payload: queued.payload,
     }

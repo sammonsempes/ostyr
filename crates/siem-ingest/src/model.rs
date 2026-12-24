@@ -136,6 +136,7 @@ pub struct CycleReport {
     pub ack_failures: usize,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub lost: u64,
     pub identity: IdentityCounts,
 }
 
@@ -150,6 +151,7 @@ pub struct LoopReport {
     pub dead_letter_backoffs: u64,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub lost: u64,
     pub identity: IdentityCounts,
 }
 
@@ -201,7 +203,7 @@ pub struct SessionTarget {
 }
 
 
-/// The runtime and the settings engine the three `Wiring` closures share; the session is replaced after any failure.
+/// What the `Wiring` closures share; the session is replaced after any failure, the position on the bus is kept.
 pub struct Link {
     pub runtime: tokio::runtime::Runtime,
     pub settings: Arc<ReloadEngine<IngestSettings>>,
@@ -210,6 +212,15 @@ pub struct Link {
     pub next_token: AtomicU64,
     pub refused_field: Mutex<Option<&'static str>>,
     pub pulls: Arc<PullCounts>,
+    pub position: Mutex<Position>,
+}
+
+
+/// Where the reader stands on the stream: the highest sequence seen (0: none) and the holes, as first and last sequence, not yet known to be losses.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub highest: u64,
+    pub suspected: Vec<(u64, u64)>,
 }
 
 
@@ -233,11 +244,14 @@ pub struct DeadGroups {
 }
 
 
-/// Pulls the adapter counted since the pipeline last read them: ends at the byte cap, and heads fetched alone.
+/// What the adapter counted: byte-cap ends, heads fetched alone and lost events since the last read, all lost events, and the sequence after the last hole.
 #[derive(Debug, Default)]
 pub struct PullCounts {
     pub byte_cap: AtomicU64,
     pub head_alone: AtomicU64,
+    pub lost: AtomicU64,
+    pub lost_total: AtomicU64,
+    pub lost_before: AtomicU64,
 }
 
 

@@ -1,5 +1,6 @@
 use crate::error::{without_peer_text, NatsError};
-use crate::model::{AckAction, Collected, Delivery, Link, PullCounts, Pulled, Session, SessionTarget, Wiring};
+use crate::losses::{confirm_holes, note_arrivals, start_position};
+use crate::model::{AckAction, Collected, Delivery, Link, Position, PullCounts, Pulled, Session, SessionTarget, Wiring};
 use crate::parse::truncate_reason;
 use crate::settings::{IngestSettings, MODULE};
 use crate::tenant::{dead_letter_token, EVENTS_SUBJECT_PREFIX};
@@ -475,6 +476,30 @@ pub fn stream_sequence(message: &jetstream::Message) -> Option<u64> {
 }
 
 
+/// Only a session on every tenant's events can read a jump as a loss: under a narrower filter a jump is a message of another subject.
+pub fn sees_every_event(target: &SessionTarget) -> bool {
+    target.filter_subject == siem_target().filter_subject
+}
+
+
+pub fn start_session(session: &Session, target: &SessionTarget, position: &mut Position, pulls: &PullCounts) {
+    if sees_every_event(target) {
+        start_position(position, pulls, session.consumer.cached_info().delivered.stream_sequence);
+    }
+}
+
+
+/// Asks how far the bus has settled its deliveries, only while a hole is suspected; without an answer the holes stay suspected and the pull goes on.
+pub async fn confirm_losses(session: &Session, settings: &IngestSettings, position: &mut Position, pulls: &PullCounts) {
+    if !position.suspected.is_empty() {
+        match bounded(millis(settings.nats_request_timeout_ms), session.consumer.get_info()).await {
+            Ok(state) => confirm_holes(position, pulls, state.ack_floor.stream_sequence),
+            Err(error) => warn!(error = %truncate_reason(&error.to_string()), "a suspected loss could not be checked"),
+        }
+    }
+}
+
+
 /// A message with more headers than the cap is split off to be terminated, the rest become deliveries with a session token each.
 pub fn admit_messages(
     session: &mut Session,
@@ -514,12 +539,15 @@ pub async fn terminate(message: &jetstream::Message, settings: &IngestSettings) 
 
 pub async fn pull_deliveries(
     session: &mut Session,
-    (counter, pulls): (&AtomicU64, &PullCounts),
-    settings: &IngestSettings,
+    (counter, pulls, position): (&AtomicU64, &PullCounts, &mut Position),
+    (settings, target): (&IngestSettings, &SessionTarget),
     max: usize,
 ) -> Result<Vec<Delivery>, NatsError> {
     let collected = pull_messages(session, settings, max).await?;
     count_pulls(pulls, &collected);
+    if sees_every_event(target) {
+        note_arrivals(position, pulls, collected.messages.iter().filter_map(stream_sequence).collect());
+    }
     check_head_delivered(&collected)?;
     let (deliveries, refused) = admit_messages(session, counter, collected.messages, settings.nats_max_headers);
     warn_refused(refused.len());
@@ -540,7 +568,7 @@ pub fn warn_refused(count: usize) {
 /// Keeps a live session, else opens one; the token counter lives in the link so tokens never repeat across sessions.
 pub async fn fetch_in(
     slot: &mut Option<Session>,
-    (counter, pulls): (&AtomicU64, &PullCounts),
+    (counter, pulls, position): (&AtomicU64, &PullCounts, &mut Position),
     (settings, target): (&Arc<IngestSettings>, &SessionTarget),
     max: usize,
 ) -> Result<Vec<Delivery>, NatsError> {
@@ -550,9 +578,14 @@ pub async fn fetch_in(
     }
     let mut session = match live.into_iter().next() {
         Some(kept) => kept,
-        None => open_session(settings, target).await?,
+        None => {
+            let opened = open_session(settings, target).await?;
+            start_session(&opened, target, position, pulls);
+            opened
+        }
     };
-    let outcome = pull_deliveries(&mut session, (counter, pulls), settings, max).await;
+    confirm_losses(&session, settings, position, pulls).await;
+    let outcome = pull_deliveries(&mut session, (counter, pulls, position), (settings, target), max).await;
     if matches!(outcome, Ok(_) | Err(NatsError::HeadTooLarge)) {
         *slot = Some(session);
     }
@@ -592,9 +625,9 @@ pub fn log_refusal(link: &Link, outcome: &Result<Vec<Delivery>, NatsError>) {
 pub fn fetch_batch(link: &Link, max: usize) -> Result<Vec<Delivery>, BoxError> {
     let mut slot = lock_session(link);
     let settings = current_config(&link.settings);
-    let outcome = link
-        .runtime
-        .block_on(fetch_in(&mut slot, (&link.next_token, &link.pulls), (&settings, &link.target), max));
+    let mut position = link.position.lock().unwrap_or_else(PoisonError::into_inner);
+    let counters = (&link.next_token, &*link.pulls, &mut *position);
+    let outcome = link.runtime.block_on(fetch_in(&mut slot, counters, (&settings, &link.target), max));
     log_refusal(link, &outcome);
     outcome.map_err(BoxError::from)
 }
@@ -688,6 +721,7 @@ pub fn nats_wiring_with(settings: Arc<ReloadEngine<IngestSettings>>, build: Runt
         next_token: AtomicU64::new(FIRST_TOKEN),
         refused_field: Mutex::new(None),
         pulls: Arc::clone(&pulls),
+        position: Mutex::new(Position::default()),
     });
     let fetch_link = Arc::clone(&link);
     let ack_link = Arc::clone(&link);
