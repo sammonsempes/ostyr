@@ -1,21 +1,24 @@
-use crate::support::scoped_logging;
+use crate::support::{captured_logs, scoped_logging};
 use crate::types::TestResult;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::SourceError;
 use agent_linux::model::StateDir;
-use agent_linux::update_install::{render_pending, take_update_lock, PendingMarker, INSTALL_TEMP_NAME};
+use agent_linux::update_install::{read_pending, render_pending, take_update_lock, PendingMarker, INSTALL_TEMP_NAME};
 use agent_linux::update_rollback::{
     clear_marker, copy_previous, open_previous, record_rolled_back, roll_back_update, RollbackOutcome, WORD_NO_PREVIOUS, WORD_PREVIOUS_CHANGED,
 };
 use agent_linux::update_stage::{open_sub, HIGHEST_FILE, MAX_ROLLED_BACK, PENDING_FILE, ROLLED_BACK_FILE, UPDATE_DIR};
-use agent_linux::update_swap::{production_hooks, InstallHooks, EXE_NAME, PREVIOUS_NAME};
+use agent_linux::update_swap::{production_hooks, write_chunk, InstallHooks, CHUNK_BYTES, EXE_NAME, PREVIOUS_NAME};
 use rustix::fs::{mknodat, FileType, Mode, CWD};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 
 
@@ -44,6 +47,30 @@ const MODE_MASK: u32 = 0o777;
 
 
 const FULL_LIST: usize = 16;
+
+
+const CHUNKS_OF_A_LARGE_PREVIOUS: usize = 3;
+
+
+const CUT_DIRECTORY: &str = "OSTYR_TEST_CUT_ROLLBACK_DIRECTORY";
+
+
+const CUT_STEP: &str = "OSTYR_TEST_CUT_ROLLBACK_STEP";
+
+
+const CUT_IN_THE_COPY: &str = "copy";
+
+
+const CUT_BEFORE_THE_RENAME: &str = "rename";
+
+
+const CUT_CHILD: &str = "update_rollback::a_rollback_child_that_kills_itself_at_the_given_step";
+
+
+const HANG_GUARD_POLLS: usize = 1200;
+
+
+const HANG_GUARD_POLL_MILLIS: u64 = 50;
 
 
 struct Rig {
@@ -350,9 +377,10 @@ fn a_copy_that_fails_or_clashes_with_a_planted_temporary_name_leaves_the_target_
     let target = planted.dir.path().join("victim");
     fs::write(&target, "untouched")?;
     symlink(&target, bin(&planted).join(INSTALL_TEMP_NAME))?;
-    assert_eq!(run(&planted, &hooks()), RollbackOutcome::Failed("install_failed"));
+    assert_eq!(run(&planted, &hooks()), RollbackOutcome::RolledBack);
     assert_eq!(fs::read_to_string(&target)?, "untouched");
-    assert_eq!(executable(&planted)?, NEW);
+    assert_eq!(executable(&planted)?, PREVIOUS);
+    assert!(fs::symlink_metadata(bin(&planted).join(EXE_NAME))?.is_file());
     Ok(())
 }
 
@@ -447,8 +475,11 @@ fn the_helpers_report_their_own_refusals() -> TestResult {
     };
     let mut source = fs::File::open(lib(&rig).join(PREVIOUS_NAME))?;
     assert!(copy_previous(&hooks(), &mut source, &bin_dir, &sha_hex(PREVIOUS))?);
+    let sealed = fs::File::open(bin(&rig).join(INSTALL_TEMP_NAME))?;
     let mut again = fs::File::open(lib(&rig).join(PREVIOUS_NAME))?;
-    assert!(copy_previous(&hooks(), &mut again, &bin_dir, &sha_hex(PREVIOUS)).is_err());
+    assert!(copy_previous(&hooks(), &mut again, &bin_dir, &sha_hex(PREVIOUS))?);
+    assert_ne!(sealed.metadata()?.ino(), fs::metadata(bin(&rig).join(INSTALL_TEMP_NAME))?.ino());
+    assert_eq!(sealed.metadata()?.nlink(), 0);
     fs::remove_file(bin(&rig).join(INSTALL_TEMP_NAME))?;
     clear_marker(&rig.update, &hooks())?;
     assert_eq!(state_file(&rig, PENDING_FILE), None);
@@ -480,5 +511,197 @@ fn the_executable_directory_is_flushed_after_the_rename() -> TestResult {
     };
     assert_eq!(run(&rig, &recording), RollbackOutcome::RolledBack);
     assert!(fs::exists(bin(&rig).join(".synced-after-the-rename"))?);
+    Ok(())
+}
+
+
+#[test]
+fn a_leftover_file_or_fifo_is_replaced_and_the_rollback_succeeds() -> TestResult {
+    let _logging = scoped_logging();
+    let partial = rig(Some(PREVIOUS))?;
+    fs::write(bin(&partial).join(INSTALL_TEMP_NAME), "half a binary, longer than the previous one")?;
+    assert_eq!(run(&partial, &hooks()), RollbackOutcome::RolledBack);
+    assert_eq!(executable(&partial)?, PREVIOUS);
+    assert!(!fs::exists(bin(&partial).join(INSTALL_TEMP_NAME))?);
+    let piped = rig(Some(PREVIOUS))?;
+    mknodat(CWD, bin(&piped).join(INSTALL_TEMP_NAME), FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+    assert_eq!(run(&piped, &hooks()), RollbackOutcome::RolledBack);
+    assert_eq!(executable(&piped)?, PREVIOUS);
+    assert_eq!(state_file(&piped, PENDING_FILE), None);
+    Ok(())
+}
+
+
+#[test]
+fn a_complete_leftover_with_the_right_digest_is_never_reused() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(Some(PREVIOUS))?;
+    let left = bin(&rig).join(INSTALL_TEMP_NAME);
+    fs::write(&left, PREVIOUS)?;
+    fs::set_permissions(&left, fs::Permissions::from_mode(EXECUTABLE))?;
+    let held = fs::File::open(&left)?;
+    assert_eq!(run(&rig, &hooks()), RollbackOutcome::RolledBack);
+    assert_ne!(fs::metadata(bin(&rig).join(EXE_NAME))?.ino(), held.metadata()?.ino());
+    assert_eq!(held.metadata()?.nlink(), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_directory_at_the_temporary_name_is_a_failed_rollback_that_names_the_step() -> TestResult {
+    let rig = rig(Some(PREVIOUS))?;
+    fs::create_dir(bin(&rig).join(INSTALL_TEMP_NAME))?;
+    let mut outcome = None;
+    let logs = captured_logs(|| outcome = Some(run(&rig, &hooks())))?;
+    assert_eq!(outcome, Some(RollbackOutcome::Failed("install_failed")));
+    assert!(logs.contains("leftover of an interrupted copy not removed"), "{logs}");
+    assert!(!logs.contains("File exists"), "{logs}");
+    assert_eq!(executable(&rig)?, NEW);
+    assert_eq!(state_file(&rig, PENDING_FILE), Some(render_pending(&rig.marker)));
+    assert!(bin(&rig).join(INSTALL_TEMP_NAME).is_dir());
+    Ok(())
+}
+
+
+#[test]
+fn a_rollback_without_the_lock_leaves_the_file_of_the_holder_in_place() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(Some(PREVIOUS))?;
+    let working = bin(&rig).join(INSTALL_TEMP_NAME);
+    fs::write(&working, "the copy of the holder")?;
+    let held = take_update_lock(&rig.update)?;
+    assert_eq!(run(&rig, &hooks()), RollbackOutcome::Failed("busy"));
+    assert_eq!(fs::read_to_string(&working)?, "the copy of the holder");
+    drop(held);
+    assert_eq!(run(&rig, &hooks()), RollbackOutcome::RolledBack);
+    Ok(())
+}
+
+
+fn kill_this_process() -> io::Result<()> {
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL).map_err(io::Error::from)
+}
+
+
+fn write_then_die(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    write_chunk(file, bytes)?;
+    kill_this_process()
+}
+
+
+fn die_before_rename(_from: &StateDir, _from_name: &str, _to: &StateDir, _to_name: &str) -> io::Result<()> {
+    kill_this_process()
+}
+
+
+fn cut_hooks(step: &str) -> InstallHooks {
+    if step == CUT_IN_THE_COPY {
+        InstallHooks {
+            chunk: write_then_die,
+            ..hooks()
+        }
+    } else {
+        InstallHooks {
+            rename: die_before_rename,
+            ..hooks()
+        }
+    }
+}
+
+
+#[test]
+fn a_rollback_child_that_kills_itself_at_the_given_step() -> TestResult {
+    let _logging = scoped_logging();
+    if let (Ok(directory), Ok(step)) = (std::env::var(CUT_DIRECTORY), std::env::var(CUT_STEP)) {
+        let base = PathBuf::from(directory);
+        let update = open_sub(&open_state_dir(&base.join("cursor"))?, UPDATE_DIR)?;
+        let marker = read_pending(Some(&update))?.ok_or("no marker for the child")?;
+        let outcome = roll_back_update(&cut_hooks(&step), &base.join("root"), &update, &marker);
+        Err(format!("the child outlived its own SIGKILL: {outcome:?}").into())
+    } else {
+        Ok(())
+    }
+}
+
+
+struct KillOnDrop(Child);
+
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::debug!(%error, "child already gone");
+        }
+        if let Err(error) = self.0.wait() {
+            tracing::warn!(%error, "child not reaped");
+        }
+    }
+}
+
+
+fn cut_rollback(rig: &Rig, step: &str) -> Result<ExitStatus, Box<dyn std::error::Error>> {
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe()?)
+            .args(["--exact", CUT_CHILD, "--test-threads=1"])
+            .env(CUT_DIRECTORY, rig.dir.path())
+            .env(CUT_STEP, step)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let status = (0..HANG_GUARD_POLLS).find_map(|_| {
+        let polled = child.0.try_wait();
+        if matches!(polled, Ok(None)) {
+            std::thread::sleep(Duration::from_millis(HANG_GUARD_POLL_MILLIS));
+        }
+        polled.transpose()
+    });
+    Ok(status.ok_or("hang guard: the cut rollback never ended")??)
+}
+
+
+fn large_rig() -> Result<(Rig, Vec<u8>), Box<dyn std::error::Error>> {
+    let large = PREVIOUS.repeat(usize::try_from(CHUNK_BYTES)?.div_ceil(PREVIOUS.len()) * CHUNKS_OF_A_LARGE_PREVIOUS);
+    let small = rig(Some(&large))?;
+    let marker = PendingMarker {
+        previous_sha256: sha_hex(&large),
+        ..small.marker
+    };
+    fs::write(small.dir.path().join(UPDATE_DIR).join(PENDING_FILE), render_pending(&marker))?;
+    Ok((Rig { marker, ..small }, large))
+}
+
+
+#[test]
+fn a_rollback_killed_in_its_copy_is_done_again_by_the_next_one() -> TestResult {
+    let _logging = scoped_logging();
+    let (rig, large) = large_rig()?;
+    assert_eq!(cut_rollback(&rig, CUT_IN_THE_COPY)?.signal(), Some(libc::SIGKILL));
+    assert_eq!(fs::metadata(bin(&rig).join(INSTALL_TEMP_NAME))?.len(), CHUNK_BYTES);
+    assert_eq!(state_file(&rig, PENDING_FILE), Some(render_pending(&rig.marker)));
+    assert_eq!(state_file(&rig, ROLLED_BACK_FILE), None);
+    assert_eq!(executable(&rig)?, NEW);
+    assert_eq!(run(&rig, &hooks()), RollbackOutcome::RolledBack);
+    assert_eq!(sha_hex(&executable(&rig)?), sha_hex(&large));
+    assert!(!fs::exists(bin(&rig).join(INSTALL_TEMP_NAME))?);
+    assert_eq!(state_file(&rig, PENDING_FILE), None);
+    Ok(())
+}
+
+
+#[test]
+fn a_rollback_killed_between_the_blocked_list_and_the_rename_is_done_again_and_lists_the_version_once() -> TestResult {
+    let _logging = scoped_logging();
+    let (rig, large) = large_rig()?;
+    assert_eq!(cut_rollback(&rig, CUT_BEFORE_THE_RENAME)?.signal(), Some(libc::SIGKILL));
+    assert_eq!(fs::read(bin(&rig).join(INSTALL_TEMP_NAME))?, large);
+    assert_eq!(state_file(&rig, ROLLED_BACK_FILE), Some(format!("{VERSION}\n")));
+    assert_eq!(state_file(&rig, PENDING_FILE), Some(render_pending(&rig.marker)));
+    assert_eq!(executable(&rig)?, NEW);
+    assert_eq!(run(&rig, &hooks()), RollbackOutcome::RolledBack);
+    assert_eq!(executable(&rig)?, large);
+    assert_eq!(state_file(&rig, ROLLED_BACK_FILE), Some(format!("{VERSION}\n")));
+    assert!(!fs::exists(bin(&rig).join(INSTALL_TEMP_NAME))?);
     Ok(())
 }
