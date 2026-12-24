@@ -61,6 +61,9 @@ pub const FEODO_HEADER: [&str; 6] = ["first_seen_utc", "dst_ip", "dst_port", "c2
 pub const COMMENT_PREFIX: char = '#';
 
 
+pub const CARRIAGE_RETURN: char = '\r';
+
+
 pub const SPACED_SEPARATOR: &str = "\", \"";
 
 
@@ -234,7 +237,17 @@ pub fn line_outcome(feed: &FeedConfig, now: OffsetDateTime, handler: &mut LineHa
 }
 
 
-/// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip, and every line counts against `MAX_FEED_LINES`.
+/// A carriage return left after the line end is trimmed refuses the line: old line endings make a whole file one line, a comment included.
+pub fn whole_line(text: String) -> Result<String, EntryError> {
+    if text.contains(CARRIAGE_RETURN) {
+        Err(EntryError::CarriageReturn)
+    } else {
+        Ok(text)
+    }
+}
+
+
+/// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip, so is a carriage return inside a line, and every line counts against `MAX_FEED_LINES`.
 pub fn parse_lines(
     feed: &FeedConfig,
     reader: &mut dyn BufRead,
@@ -249,7 +262,10 @@ pub fn parse_lines(
         if numbered.number > MAX_FEED_LINES {
             Err(FeedError::TooManyLines)
         } else {
-            let outcome = numbered.text.and_then(|text| line_outcome(feed, now, handler, &text));
+            let outcome = numbered
+                .text
+                .and_then(whole_line)
+                .and_then(|text| line_outcome(feed, now, handler, &text));
             deliver(&mut collector, cap, sink, numbered.number, outcome)
         }
     })?;
@@ -419,16 +435,6 @@ pub fn untagged<'a>(items: &[&'a RawValue]) -> Vec<Tagged<'a>> {
 }
 
 
-/// A document that yielded no IOC and no skip says so: never a silent empty round.
-pub fn flag_empty(mut collector: Collector) -> Collector {
-    let summary = &collector.summary;
-    if collector.iocs.is_empty() && summary.skipped.is_empty() && summary.unsupported == 0 {
-        collector.summary.warning = Some(EMPTY_DOCUMENT);
-    }
-    collector
-}
-
-
 pub fn json_entry(mapping: &Mapping, object: &Map<String, Value>) -> Result<RawEntry, EntryError> {
     raw_entry(mapping, &|name| name.and_then(|field| object.get(field)).and_then(value_text))
 }
@@ -471,7 +477,7 @@ pub fn parse_json_list(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetD
     let bytes = read_document(reader)?;
     let root = opening(root_value(&bytes)?, '[').ok_or(FeedError::NotAnArray)?;
     let items = raw_elements(root, MAX_DOCUMENT_ITEMS).map_err(|error| list_error(error, FeedError::TooManyObjects))?;
-    parse_raw_items(feed, &untagged(&items), sink, &|item, _level| json_item(feed, now, item)).map(flag_empty)
+    parse_raw_items(feed, &untagged(&items), sink, &|item, _level| json_item(feed, now, item))
 }
 
 
@@ -488,7 +494,7 @@ pub fn parse_stix(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTi
     let bundle: Bundle = serde_json::from_str(root.get()).map_err(|error| json_failure(&error))?;
     let objects = bundle.objects.and_then(|list| opening(list, '[')).ok_or(FeedError::NotABundle)?;
     let items = raw_elements(objects, MAX_STIX_OBJECTS).map_err(|error| list_error(error, FeedError::TooManyObjects))?;
-    parse_raw_items(feed, &untagged(&items), sink, &|object, _level| indicator_iocs(feed, now, object)).map(flag_empty)
+    parse_raw_items(feed, &untagged(&items), sink, &|object, _level| indicator_iocs(feed, now, object))
 }
 
 

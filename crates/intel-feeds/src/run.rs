@@ -3,7 +3,7 @@ use crate::config::{FeedConfig, FeedsFile};
 use crate::dedup::{insert_ioc, is_expired};
 use crate::error::FeedError;
 use crate::export::export_bundle;
-use crate::formats::parse_feed_within;
+use crate::formats::{parse_feed_within, EMPTY_DOCUMENT};
 use crate::limits::{
     COPIES_PER_KEPT_IOC, FEED_HELD_BYTES, MAX_FEED_FILE_BYTES, MAX_READ_ROWS, MAX_ROUND_IOCS, MAX_STORED_IOCS, READ_BYTES_BOUND, ROUND_HELD_BYTES,
     TLP_RANK_BITS, TLP_RANK_MASK,
@@ -334,6 +334,15 @@ pub fn ingest(feed: &FeedConfig, first: Restrictions, now: OffsetDateTime, open:
 }
 
 
+/// A file feed read without error that gave no live IOC says so, whatever its format: never a silent empty round.
+pub fn flag_empty(mut summary: FeedSummary) -> FeedSummary {
+    if summary.failed.is_none() && summary.parsed == summary.expired {
+        summary.warning = Some(EMPTY_DOCUMENT);
+    }
+    summary
+}
+
+
 /// `ingest` under the byte caps `(round, feed)`: the file may take the room the round has left, the collector what the file leaves; a feed that fails before `merge_collected` leaves its restriction pass's `digests` in `Merged.held`.
 pub fn ingest_within(
     feed: &FeedConfig,
@@ -351,7 +360,7 @@ pub fn ingest_within(
         let file_bytes = reader.fill_buf()?.len() as u64;
         parse_feed_within(feed, &mut reader, now, room.saturating_sub(file_bytes).min(feed_cap))
     }) {
-        Ok(collector) => merge_collected(collector, now, merged, stored),
+        Ok(collector) => flag_empty(merge_collected(collector, now, merged, stored)),
         Err(failure) => {
             merged.held.extend(digests);
             if over_room(&failure, shared, feed_cap) {

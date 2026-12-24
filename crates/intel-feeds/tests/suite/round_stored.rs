@@ -30,6 +30,9 @@ const NEXT: OffsetDateTime = datetime!(2026-11-03 11:00:00 UTC);
 const OLDER: OffsetDateTime = datetime!(2026-11-03 10:00:00 UTC);
 
 
+const TWO: usize = 2;
+
+
 const THREE: usize = 3;
 
 
@@ -281,8 +284,36 @@ fn nothing_is_logged_when_no_feed_was_left_out_for_the_stored_bound() -> TestRes
 }
 
 
-fn open_empty(_path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
-    Ok(Box::new(Cursor::new("[]")))
+const MIXED_FEEDS: &str =
+    "feeds:\n  - name: hollow\n    format: json\n    path: empty.json\n  - name: old_ends\n    format: abuse_ch_threatfox\n    \
+    path: old.csv\n  - name: broken\n    format: crowdsec\n    path: missing.txt\n  - name: good\n    format: crowdsec\n    path: good.txt\n  \
+    - name: tx\n    format: taxii21\n    taxii:\n      api_root: http://127.0.0.1:9\n      collection: c1\n      user: u\n      password_file: /x\n";
+
+
+fn open_mixed(path: &Path, room: u64) -> io::Result<Box<dyn BufRead>> {
+    match path.to_str() {
+        Some("empty.json") => Ok(Box::new(Cursor::new("[]"))),
+        Some("old.csv") => Ok(Box::new(Cursor::new(
+            "# ZZMARKER\r,,192.0.2.7,ip:port\r\n\"ZZMARKER\"\n,,ZZMARKER_x,domain\n",
+        ))),
+        _ => open(path, room),
+    }
+}
+
+
+fn empty_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDateTime) -> Result<PollOutcome, TaxiiError> {
+    Ok(PollOutcome {
+        iocs: Vec::new(),
+        summary: FeedSummary {
+            feed: "tx".to_owned(),
+            ..FeedSummary::default()
+        },
+        next_added_after: Some(NEXT),
+        cursor: CursorStatus::Advanced,
+        pages: 1,
+        more_left: false,
+        next_refused: false,
+    })
 }
 
 
@@ -292,31 +323,34 @@ fn plain(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, Rea
 
 
 #[test]
-fn an_empty_document_is_logged_per_feed_and_counted_in_the_round() -> TestResult {
+fn each_empty_file_feed_gets_one_warning_and_the_failed_good_and_polled_feeds_get_none() -> TestResult {
     LazyLock::force(&ANCHOR);
     let dir = tempdir()?;
     let path = dir.path().join("feeds.yaml");
-    let feeds = "feeds:\n  - name: hollow\n    format: json\n    path: empty.json\n";
-    fs::write(&path, format!("{feeds}{CLICKHOUSE}"))?;
+    fs::write(&path, format!("{MIXED_FEEDS}{CLICKHOUSE}"))?;
     let loader: FeedsFile = load_file(&path)?;
     let capture = Capture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
     let hooks = RoundHooks {
         clock: &|| NOW,
-        open: &open_empty,
-        poll: &one_poll,
+        open: &open_mixed,
+        poll: &empty_poll,
         load: &stored_ok,
         stored: &plain,
     };
     let report = tracing::subscriber::with_default(subscriber, || run_round(&loader, &mut Cursors::new(), &hooks));
-    assert_eq!((report.warned, report.failed_feeds.len()), (1, 0));
+    assert_eq!((report.warned, report.iocs), (TWO, TWO));
+    assert_eq!(report.failed_feeds, vec!["broken".to_owned()]);
     let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
-    assert!(
-        logged.contains("intel feed warning") && logged.contains("feed=\"hollow\"") && logged.contains("warning=\"empty_document\""),
-        "{logged}"
-    );
-    assert!(logged.contains("warned=1"), "{logged}");
+    let warnings: Vec<&str> = logged.lines().filter(|line| line.contains("empty_document")).collect();
+    assert_eq!(warnings.len(), TWO, "{logged}");
+    let hollow = "WARN intel_feeds::round: intel feed warning feed=\"hollow\" warning=\"empty_document\" parsed=0 expired=0 unsupported=0 skips=\"\"";
+    let old_ends = "feed=\"old_ends\" warning=\"empty_document\" parsed=0 expired=0 unsupported=0 \
+        skips=\"carriage_return=1,invalid_value=1,missing_field=1\"";
+    assert!(warnings.first().is_some_and(|line| line.contains(hollow)), "{logged}");
+    assert!(warnings.get(1).is_some_and(|line| line.contains(old_ends)), "{logged}");
+    assert!(logged.contains("warned=2") && !logged.contains("ZZMARKER"), "{logged}");
     Ok(())
 }
 

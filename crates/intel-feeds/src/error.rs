@@ -45,6 +45,8 @@ pub enum CanonError {
 pub enum EntryError {
     #[error("line longer than the cap")]
     LineTooLong,
+    #[error("carriage return inside the line")]
+    CarriageReturn,
     #[error("object larger than the cap")]
     ObjectTooLarge,
     #[error("line is not UTF-8: {0}")]
@@ -119,6 +121,7 @@ pub enum FeedError {
 pub fn reason_key(error: &EntryError) -> &'static str {
     match error {
         EntryError::LineTooLong => "line_too_long",
+        EntryError::CarriageReturn => "carriage_return",
         EntryError::ObjectTooLarge => "object_too_large",
         EntryError::InvalidUtf8(_) => "invalid_utf8",
         EntryError::Csv(_) => "malformed_csv",
