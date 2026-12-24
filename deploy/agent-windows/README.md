@@ -111,10 +111,22 @@ A signed deployment order installs one package at one version with winget, as SY
 
 **`interrupted`.** The agent ended (a kill, a crash, a restart of the PC or of the service) before the deployment did, or the outcome line could not be written. The next start of the agent says it, changes nothing on the PC, and the next order starts from what is installed then. The audit record `command.deploy.interrupted` holds the package, the ordered version and the previous one. Its reason `state_corrupt` means that the file `C:\ProgramData\Ostyr\state\deploy-state` was not one the agent wrote whole: the file is kept as `deploy-state.bad`. If every deployment then ends `state_unwritable`, the name `deploy-state` is still taken. Restart the agent; if the name is still there, look at what holds it (a folder or a link is never moved) and remove it as an administrator.
 
-**`install_deadline`.** The install step did not end within 900 s, and the agent then did not find the ordered version installed with its service running. The installer may still finish later, or may never have started. Read the software list (section 4), then look on the PC for:
+**`install_deadline`.** The install step did not end within 900 s, and the agent then did not find the ordered version installed with its service running. The installer may still finish later, or may never have started. The program can be left incomplete while the list shows the old version: repair it. Read the software list (section 4), then look on the PC for:
 
 - a process that holds winget's machine-wide mutex `WinGetCrossProcessInstallLock`: any user can, while logged on or through a task of his. Look for a winget or an installer in another user's session. Until it ends, every deployment ends the same way;
 - an installer that asks a question and waits for an answer nobody can give.
+
+**A failed upgrade goes back only for a `nullsoft` package.** When the ordered version was installed and its service does not run, or when its installer failed after it had changed the package, the agent installs the previous version over the new one, once. It never uninstalls anything. The outcome is then one of:
+
+- `rolled_back`: the installer and the program list of Windows answer that the previous version is installed again, and the named service runs. No file is checked, and settings the new version changed are not restored. A program that was open may keep files of the newer version until it is closed and the order is given again. The same can hide behind an `ok`; that order given again installs nothing, so repair the program instead.
+- `rollback_failed`: the PC is not proved to be as before. Look at it: the audit record holds what was found (`found=<version>`, `absent` or `unreadable`) and the first failure (`cause=<word>`).
+- `rollback_unavailable`: the agent could not confirm that winget still offers the previous version with a `nullsoft` installer, and ran nothing. The new version is still there, unless the upgrade lost the package: the audit record then holds `found=absent`, no version is installed, and you install it by hand.
+
+Any other outcome means that no rollback was tried. The settled audit record says what is on the PC: `unchanged` (the previous version is still there), `left_in_place=<version>` (a failed first install, never removed) or `rollback_unsupported=<type>` with `found=<version>` (an upgrade of another installer type: `wix`, `msi`, `inno`, `exe`).
+
+After `install_failed` with `left_in_place` or `rollback_unsupported`, remove or repair the program on the PC before you order it again. A second order finds the version already listed, reads only the version and the named service, and answers `ok`, even when the first install left files missing.
+
+**`interrupted` during a rollback.** When the PC also holds the record `command.deploy.rollback` for that order, the agent ended while it was putting the previous version back. The files on disk can then be incomplete while the program list still shows the new version. Measured: the installer of the previous version first removes the files of the new one, and an agent killed at that moment left 241 files of 2 721; the program still answered its version, and the same order given again answered `ok` and repaired nothing. Remove or repair the program on the PC before you order it again.
 
 ## 6. Remove (`-Uninstall`, on the endpoint, elevated)
 
