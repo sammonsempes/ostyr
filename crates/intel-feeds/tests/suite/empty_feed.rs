@@ -1,16 +1,26 @@
 use crate::clock::now;
+use crate::noload::no_load;
+use crate::nostored::no_stored;
 use crate::support::feed;
 use crate::types::TestResult;
+use core_config::load::load_file;
 use intel_feeds::budget::Stored;
-use intel_feeds::config::{FeedConfig, FeedFormat};
+use intel_feeds::config::{FeedConfig, FeedFormat, FeedsFile};
+use intel_feeds::error::TaxiiError;
 use intel_feeds::formats::{parse_feed_into, EMPTY_DOCUMENT};
 use intel_feeds::limits::MAX_LINE_BYTES;
 use intel_feeds::model::{Digesting, FeedSummary, Merged, Restrictions, Sink};
 use intel_feeds::restrict::read_restrictions;
+use intel_feeds::round::{run_round, RoundHooks};
 use intel_feeds::run::ingest;
+use intel_feeds::types::Cursors;
+use std::fs;
 use std::hash::RandomState;
-use std::io::{self, BufRead, Cursor, ErrorKind};
+use std::io::{self, BufRead, Cursor, ErrorKind, Write};
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+use tempfile::tempdir;
+use tracing::Dispatch;
 
 
 const FEW_ROWS: usize = 100;
@@ -35,6 +45,28 @@ const HEADER: &str = "\"first_seen_utc\",\"dst_ip\",\"dst_port\",\"c2_status\",\
 
 
 const ALL_UNSUPPORTED: &str = r#"{"objects":[{"type":"indicator","pattern":"[a:b = 'c' AND d:e = 'f']"}]}"#;
+
+
+const TWIN_FEEDS: &str = "feeds:\n  - name: origin\n    format: crowdsec\n    path: a.txt\n  - name: mirror\n    format: crowdsec\n    path: b.txt\n";
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_| io::Error::other("poisoned"))?.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 
 /// Both reads of a file feed, as a round does them.
@@ -210,5 +242,32 @@ fn a_generic_csv_whose_header_holds_a_carriage_return_yields_nothing_and_is_name
     let summary = read_feed(&csv_feed(), b"ioc,no\rte\n192.0.2.1,a\n192.0.2.2,b\n");
     assert_eq!((summary.parsed, summary.warning), (0, Some(EMPTY_DOCUMENT)));
     assert_eq!(skips(&summary), vec![(RETURN_KEY, 1), ("missing_field", 1)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_feed_that_only_repeats_another_one_is_not_named() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let dir = tempdir()?;
+    let path = dir.path().join("feeds.yaml");
+    fs::write(&path, TWIN_FEEDS)?;
+    let config: FeedsFile = load_file(&path)?;
+    let open = |_path: &Path, _room: u64| -> io::Result<Box<dyn BufRead>> { Ok(Box::new(Cursor::new("192.0.2.1\n"))) };
+    let hooks = RoundHooks {
+        clock: &now,
+        open: &open,
+        poll: &|_, _, _| Err(TaxiiError::NoSection),
+        load: &no_load,
+        stored: &no_stored,
+    };
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let report = tracing::subscriber::with_default(subscriber, || run_round(&config, &mut Cursors::new(), &hooks));
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    let mirrored = "intel feed read feed=\"mirror\" parsed=1 skipped=0 expired=0 duplicates=1";
+    assert!(logged.contains(mirrored), "{logged}");
+    assert_eq!((report.warned, report.iocs), (0, 1), "{logged}");
     Ok(())
 }
