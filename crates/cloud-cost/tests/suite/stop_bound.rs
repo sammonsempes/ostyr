@@ -16,7 +16,7 @@ use core_pg::settings::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STATEMENT_TIMEOUT_
 use std::time::Duration;
 
 
-const MIGRATION_COUNT: usize = 9;
+const MIGRATION_COUNT: usize = 10;
 
 
 const OBJECT_STATEMENTS: u64 = 4;

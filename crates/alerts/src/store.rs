@@ -1,10 +1,10 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RuleBudget, Severity, Summary, Triage,
-    TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, AttributedAlert, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RuleBudget, Severity, Summary,
+    Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
 };
-use crate::types::{Executor, Row};
+use crate::types::{Executor, ItemParts, Row};
 use core_pg::migrate::Migration;
 use core_pg::scope::{tenant_of, TenantScope};
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 9] = [
+pub const MIGRATIONS: [Migration; 10] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -54,6 +54,10 @@ pub const MIGRATIONS: [Migration; 9] = [
         version: "009_alert_dedupe",
         sql: include_str!("../migrations/009_alert_dedupe.sql"),
     },
+    Migration {
+        version: "010_alert_agent_id",
+        sql: include_str!("../migrations/010_alert_agent_id.sql"),
+    },
 ];
 
 
@@ -89,7 +93,7 @@ pub const INSERT_SQL: &str = include_str!("../migrations/insert.sql");
 
 pub const FIRST_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                              COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, '') \
+                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
                              FROM (SELECT * FROM alerts WHERE tenant = $1 ORDER BY alerts.created DESC, alerts.id DESC LIMIT $2::text::bigint) a \
                              LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
                              ORDER BY a.created DESC, a.id DESC";
@@ -98,7 +102,7 @@ pub const FIRST_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a
 /// As `FIRST_SQL` after the keyset: `$2` created, `$3` id, `$4` fetch size.
 pub const NEXT_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                             COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, '') \
+                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
                             FROM (SELECT * FROM alerts WHERE tenant = $1 AND (created, id) < ($2::text::bigint, $3::text) \
                             ORDER BY alerts.created DESC, alerts.id DESC LIMIT $4::text::bigint) a \
                             LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
@@ -116,9 +120,17 @@ pub const FOLD_COUNT_COLUMN: usize = 12;
 pub const FOLD_SEEN_COLUMN: usize = 13;
 
 
+/// Where `FIRST_SQL` and `NEXT_SQL` append the agent id: last, after the fold, empty text when the alert has none.
+pub const LIST_AGENT_COLUMN: usize = 14;
+
+
 pub const GET_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
-                           event_ids::text, summary, summary_truncated::text, summary_original_bytes::text FROM alerts WHERE tenant = $1 \
-                           AND id = $2::text";
+                           event_ids::text, summary, summary_truncated::text, summary_original_bytes::text, COALESCE(agent_id, '') \
+                           FROM alerts WHERE tenant = $1 AND id = $2::text";
+
+
+/// Where `GET_SQL` appends the agent id: after the twelve alert columns, empty text when the alert has none.
+pub const GET_AGENT_COLUMN: usize = 12;
 
 
 /// `$1` tenant, `$2` alert id, `$3` status, `$4` actor, `$5` note (empty for none), `$6` time; answers (alert found, new version or empty, rule id of the alert).
@@ -212,7 +224,11 @@ pub const DEDUPE_KEY_CHARS: usize = 64;
 pub const MICROS_PER_MILLI: i64 = 1_000;
 
 
-/// One call of the plpgsql fold in `009_alert_dedupe.sql`: answers (inserted, folded, uncapped).
+/// Longest agent id an alert may carry, in bytes; the same bound is in the table's CHECK (`010_alert_agent_id.sql`).
+pub const MAX_AGENT_ID_BYTES: usize = 64;
+
+
+/// One call of the plpgsql fold of `009_alert_dedupe.sql`, replaced by `010_alert_agent_id.sql`: answers (inserted, folded, uncapped).
 pub const DEDUPE_SQL: &str =
     "SELECT inserted::text, folded::text, uncapped::text FROM alerts_insert_deduped($1::text, $2::text::jsonb, $3::text::bigint)";
 
@@ -595,8 +611,16 @@ pub fn check_dedupe(input: &DedupeInput) -> Result<(), StoreError> {
 }
 
 
-pub fn dedupe_doc(alert: &Alert, dedupe: Option<&DedupeInput>) -> Value {
+/// The grammar of a certificate's agent id: 1 to `MAX_AGENT_ID_BYTES` ASCII letters, digits, `_` or `-`.
+pub fn is_agent_id(text: &str) -> bool {
+    (1..=MAX_AGENT_ID_BYTES).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+
+/// The agent id stands beside the alert, never inside it: nothing a caller puts in the alert can name an agent.
+pub fn dedupe_doc(alert: &Alert, dedupe: Option<&DedupeInput>, agent_id: Option<&str>) -> Value {
     json!({
+        "agent_id": agent_id,
         "alert": alert_doc(alert),
         "dedupe_key": dedupe.map(|input| input.key.as_str()),
         "window_micros": dedupe.map(|input| input.window_ms * MICROS_PER_MILLI),
@@ -614,26 +638,62 @@ pub async fn insert_alerts_deduped(
 }
 
 
-/// Stores the alerts in order in ONE call under the tenant lock, folding repeats of an open window (the crate coding notes, Dedupe).
+/// As `insert_attributed_with` for alerts that name no agent.
 pub async fn insert_alerts_deduped_with(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
     items: &[(Alert, Option<DedupeInput>)],
     max_rows: u64,
 ) -> Result<DedupeReport, StoreError> {
+    let parts: Vec<ItemParts<'_>> = items.iter().map(|(alert, dedupe)| (alert, dedupe.as_ref(), None)).collect();
+    insert_parts(exec, scope, &parts, max_rows).await
+}
+
+
+/// As `insert_attributed_with` at `MAX_DEDUPE_ROWS_PER_TENANT`.
+pub async fn insert_attributed(exec: Executor<'_, '_>, scope: &TenantScope, items: &[AttributedAlert]) -> Result<DedupeReport, StoreError> {
+    insert_attributed_with(exec, scope, items, MAX_DEDUPE_ROWS_PER_TENANT).await
+}
+
+
+/// Stores the alerts with the agent id of each; an id `is_agent_id` refuses is dropped and counted in `agent_refused`, its alert is stored without an agent.
+pub async fn insert_attributed_with(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    items: &[AttributedAlert],
+    max_rows: u64,
+) -> Result<DedupeReport, StoreError> {
+    let parts: Vec<ItemParts<'_>> = items
+        .iter()
+        .map(|item| (&item.alert, item.dedupe.as_ref(), item.agent_id.as_deref()))
+        .collect();
+    insert_parts(exec, scope, &parts, max_rows).await
+}
+
+
+/// Stores the alerts in order in ONE call under the tenant lock, folding repeats of an open window (the crate coding notes, Dedupe).
+pub async fn insert_parts(exec: Executor<'_, '_>, scope: &TenantScope, items: &[ItemParts<'_>], max_rows: u64) -> Result<DedupeReport, StoreError> {
     if items.len() > MAX_ALERTS_PER_INSERT {
         Err(StoreError::TooManyAlerts {
             limit: MAX_ALERTS_PER_INSERT,
         })
     } else {
-        items.iter().try_for_each(|(alert, dedupe)| {
+        items.iter().try_for_each(|(alert, dedupe, _agent_id)| {
             check_alert(scope, alert)?;
-            dedupe.as_ref().map_or(Ok(()), check_dedupe)
+            dedupe.map_or(Ok(()), check_dedupe)
         })?;
         if items.is_empty() {
             Ok(DedupeReport::default())
         } else {
-            let docs: Vec<Value> = items.iter().map(|(alert, dedupe)| dedupe_doc(alert, dedupe.as_ref())).collect();
+            let docs: Vec<Value> = items
+                .iter()
+                .map(|(alert, dedupe, agent_id)| dedupe_doc(alert, *dedupe, agent_id.filter(|text| is_agent_id(text))))
+                .collect();
+            let agent_refused = items
+                .iter()
+                .filter_map(|(_, _, agent_id)| *agent_id)
+                .filter(|text| !is_agent_id(text))
+                .count() as u64;
             let document = serde_json::to_string(&docs).map_err(StoreError::Document)?;
             let rows = exec(scope.clone(), DEDUPE_SQL, vec![document, max_rows.min(MAX_BIGINT).to_string()]).await?;
             let answer = rows.first().ok_or(StoreError::BadRow { column: 0 })?;
@@ -641,6 +701,7 @@ pub async fn insert_alerts_deduped_with(
                 inserted: number(answer, DEDUPE_INSERTED_COLUMN)?,
                 folded: number(answer, DEDUPE_FOLDED_COLUMN)?,
                 uncapped: number(answer, DEDUPE_UNCAPPED_COLUMN)?,
+                agent_refused,
             })
         }
     }
@@ -691,26 +752,38 @@ pub async fn list_alerts(exec: Executor<'_, '_>, scope: &TenantScope, page: &Pag
         .map(|row| alert_from_row(scope, row))
         .collect::<Result<Vec<Alert>, StoreError>>()?;
     let mut folds = BTreeMap::new();
+    let mut agents = BTreeMap::new();
     for (alert, row) in alerts.iter().zip(rows.iter()) {
         if let Some(fold) = fold_from_row(row, FOLD_COUNT_COLUMN, FOLD_SEEN_COLUMN)? {
             folds.insert(alert.id.clone(), fold);
+        }
+        if let Some(agent_id) = entity(row, LIST_AGENT_COLUMN)? {
+            agents.insert(alert.id.clone(), agent_id);
         }
     }
     let more = alerts.len() > page.size;
     alerts.truncate(page.size);
     folds.retain(|id, _fold| alerts.iter().any(|alert| alert.id == *id));
+    agents.retain(|id, _agent_id| alerts.iter().any(|alert| alert.id == *id));
     let next = alerts.last().filter(|_last| more).map(|last| Cursor {
         created_micros: last.created_micros,
         id: last.id.clone(),
     });
-    Ok(AlertPage { alerts, next, folds })
+    Ok(AlertPage { alerts, next, folds, agents })
+}
+
+
+/// The `GET_SQL` row of one alert under the scope: the alert columns, then its agent id.
+pub async fn get_row(exec: Executor<'_, '_>, scope: &TenantScope, id: &str) -> Result<Option<Row>, StoreError> {
+    check_id(id)?;
+    let rows = exec(scope.clone(), GET_SQL, vec![id.to_owned()]).await?;
+    Ok(rows.into_iter().next())
 }
 
 
 pub async fn get_alert(exec: Executor<'_, '_>, scope: &TenantScope, id: &str) -> Result<Option<Alert>, StoreError> {
-    check_id(id)?;
-    let rows = exec(scope.clone(), GET_SQL, vec![id.to_owned()]).await?;
-    rows.first().map(|row| alert_from_row(scope, row)).transpose()
+    let found = get_row(exec, scope, id).await?;
+    found.map(|row| alert_from_row(scope, &row)).transpose()
 }
 
 
@@ -799,14 +872,21 @@ pub async fn get_fold(exec: Executor<'_, '_>, scope: &TenantScope, alert_id: &st
 }
 
 
-/// The alert and its triage under one scope, for one lease.
+/// The alert, its agent id, its triage and its fold under one scope, for one lease.
 pub async fn get_detail(exec: Executor<'_, '_>, scope: &TenantScope, id: &str) -> Result<Option<AlertDetail>, StoreError> {
-    match get_alert(exec, scope, id).await? {
+    match get_row(exec, scope, id).await? {
         None => Ok(None),
-        Some(alert) => {
+        Some(row) => {
+            let alert = alert_from_row(scope, &row)?;
+            let agent_id = entity(&row, GET_AGENT_COLUMN)?;
             let triage = get_triage(exec, scope, &alert.id).await?;
             let fold = get_fold(exec, scope, &alert.id).await?;
-            Ok(Some(AlertDetail { alert, triage, fold }))
+            Ok(Some(AlertDetail {
+                alert,
+                triage,
+                fold,
+                agent_id,
+            }))
         }
     }
 }

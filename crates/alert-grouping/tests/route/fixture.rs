@@ -104,6 +104,7 @@ pub fn page_of(alerts: Vec<Alert>, more: bool) -> AlertPage {
         alerts,
         next,
         folds: std::collections::BTreeMap::new(),
+        agents: std::collections::BTreeMap::new(),
     }
 }
 

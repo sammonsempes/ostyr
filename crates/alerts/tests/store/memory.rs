@@ -1,7 +1,5 @@
 use crate::types::{Table, TriageKey, TriageRow};
-use alerts::store::{
-    FOLD_COUNT_COLUMN, FOLD_GET_SQL, GET_SQL, INSERT_SQL, NEXT_SQL, RULE_BUDGET_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL,
-};
+use alerts::store::{DEDUPE_SQL, FOLD_GET_SQL, GET_SQL, INSERT_SQL, NEXT_SQL, RULE_BUDGET_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
 use alerts::types::Row;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -37,6 +35,7 @@ pub struct Db {
     pub tenants: Mutex<BTreeMap<String, Table>>,
     pub triage: Mutex<BTreeMap<TriageKey, TriageRow>>,
     pub folds: Mutex<BTreeMap<TriageKey, (u64, u64)>>,
+    pub agents: Mutex<BTreeMap<TriageKey, String>>,
     pub forced: Mutex<VecDeque<Forced>>,
     pub statements: Mutex<Vec<(String, &'static str)>>,
     pub params: Mutex<Vec<Vec<String>>>,
@@ -79,8 +78,6 @@ pub fn row_of(doc: &Value) -> Result<(u64, Row), PgError> {
         text(doc, "summary")?,
         flag.to_string(),
         original.to_string(),
-        String::new(),
-        String::new(),
     ];
     Ok((created, row))
 }
@@ -108,6 +105,28 @@ pub fn insert(table: &mut Table, params: &[String]) -> Result<Vec<Row>, PgError>
         }
     })?;
     Ok(vec![vec![fresh.to_string()]])
+}
+
+
+/// The items stored in order as `alerts_insert_deduped` does without a window; the agent id is read beside the alert only.
+pub fn insert_items(db: &Db, tenant: &str, table: &mut Table, params: &[String]) -> Result<Vec<Row>, PgError> {
+    let document = params.first().ok_or_else(malformed)?;
+    let items: Vec<Value> = serde_json::from_str(document).map_err(|_source| malformed())?;
+    let fresh = items.iter().try_fold(0, |count, item| -> Result<usize, PgError> {
+        let doc = item.get("alert").ok_or_else(malformed)?;
+        let id = text(doc, "id")?;
+        match table.entry(id.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(row_of(doc)?);
+                if let Some(agent_id) = item.get("agent_id").and_then(Value::as_str) {
+                    lock(&db.agents).insert((tenant.to_owned(), id), agent_id.to_owned());
+                }
+                Ok(count + 1)
+            }
+            Entry::Occupied(_taken) => Ok(count),
+        }
+    })?;
+    Ok(vec![vec![fresh.to_string(), "0".to_owned(), "0".to_owned()]])
 }
 
 
@@ -192,13 +211,25 @@ pub fn triage_statement(
 }
 
 
-pub fn with_fold(db: &Db, tenant: &str, mut row: Row) -> Row {
+pub fn agent_cell(db: &Db, tenant: &str, row: &Row) -> String {
+    row.first()
+        .and_then(|id| lock(&db.agents).get(&(tenant.to_owned(), id.clone())).cloned())
+        .into_iter()
+        .collect()
+}
+
+
+pub fn list_row(db: &Db, tenant: &str, mut row: Row) -> Row {
     let found = row.first().and_then(|id| lock(&db.folds).get(&(tenant.to_owned(), id.clone())).copied());
-    if let Some((hits, seen)) = found {
-        row.truncate(FOLD_COUNT_COLUMN);
-        row.push(hits.to_string());
-        row.push(seen.to_string());
-    }
+    let agent_id = agent_cell(db, tenant, &row);
+    row.extend(found.map_or([String::new(), String::new()], |(hits, seen)| [hits.to_string(), seen.to_string()]));
+    row.push(agent_id);
+    row
+}
+
+
+pub fn single_row(db: &Db, tenant: &str, mut row: Row) -> Row {
+    row.push(agent_cell(db, tenant, &row));
     row
 }
 
@@ -217,6 +248,8 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
             let table = tenants.entry(tenant_of(scope).to_owned()).or_default();
             if sql == INSERT_SQL {
                 insert(table, params)
+            } else if sql == DEDUPE_SQL {
+                insert_items(db, tenant_of(scope), table, params)
             } else if [TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL].contains(&sql) {
                 triage_statement(db, &tenants, scope, sql, params)
             } else if sql == RULE_BUDGET_SQL {
@@ -231,13 +264,13 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
             } else if sql == GET_SQL {
                 Ok(table
                     .get(params.first().map_or("", String::as_str))
-                    .map(|(_created, row)| row.clone())
+                    .map(|(_created, row)| single_row(db, tenant_of(scope), row.clone()))
                     .into_iter()
                     .collect())
             } else {
                 Ok(select(table, sql, params)?
                     .into_iter()
-                    .map(|row| with_fold(db, tenant_of(scope), row))
+                    .map(|row| list_row(db, tenant_of(scope), row))
                     .collect())
             }
         }

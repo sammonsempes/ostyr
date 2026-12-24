@@ -807,7 +807,10 @@ fn the_statements_are_tenant_scoped_and_the_migrations_valid() -> TestResult {
     ));
     assert!(UNRECORDED_SQL.contains("AND o.queued_at + interval '0 seconds' >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT"));
     assert!(!UNRECORDED_SQL.contains("NOT EXISTS") && !UNRECORDED_SQL.contains("(created, id)"));
-    let columns = GET_SQL.split(" FROM ").next().ok_or("no select list")?;
+    let selected = GET_SQL.split(" FROM ").next().ok_or("no select list")?;
+    let columns = selected
+        .strip_suffix(", COALESCE(agent_id, '')")
+        .ok_or("the agent id is not the last column")?;
     assert!(UNRECORDED_SQL.replace("a.", "").starts_with(columns));
     assert!(
         SKIP_SQL.contains("DELETE FROM alert_outbox WHERE ctid = ANY(ARRAY(SELECT ctid FROM alert_outbox WHERE tenant = $1")

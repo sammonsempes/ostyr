@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::model::{AlertDetail, AlertPage, Page, TriageChange, Triaged};
+use crate::model::{Alert, AlertDetail, AlertPage, DedupeInput, Page, TriageChange, Triaged};
 use core_audit::error::AuditError;
 use core_audit::model::NewEntry;
 use core_pg::error::PgError;
@@ -17,6 +17,10 @@ pub type RowFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<Row>, PgError>> 
 
 /// Runs one statement for a tenant: the tenant is bound as `$1`, the parameters start at `$2`, every column comes back as text.
 pub type Executor<'a, 'b> = &'a (dyn Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'b> + Sync);
+
+
+/// One alert to store: the alert, its dedupe group and the agent id its producer took from the certificate.
+pub type ItemParts<'a> = (&'a Alert, Option<&'a DedupeInput>, Option<&'a str>);
 
 
 pub type StoreFuture<Output> = Pin<Box<dyn Future<Output = Result<Output, StoreError>> + Send>>;
