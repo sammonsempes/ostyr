@@ -967,6 +967,8 @@ async fn a_receipt_follows_each_message_handed_over() -> TestResult {
     drop(held);
     let gone = forward_pulse(&rig.gateway.refusals, &connection, &entry, &sender, pulse(b"nobody")).await;
     assert_eq!(gone, Err(ShellStop::Detached));
+    connection.client.publish(MARKER_SUBJECT, Bytes::new()).await?;
+    until(&stub, |state| sent_on(state, MARKER_SUBJECT).len() == TWO_MESSAGES).await?;
     assert_eq!(receipts(&lock(&stub.hub), SESSION), 1);
     Ok(())
 }
@@ -981,10 +983,22 @@ async fn the_pump_answers_every_message_with_one_receipt() -> TestResult {
         send(&stub, OTHER_SESSION, frame)?;
         assert_eq!(next_frame(&mut inputs).await?, frame);
     }
-    until(&stub, |state| receipts(state, OTHER_SESSION) == THREE_MESSAGES).await?;
+    let refused = shell_message(KIND_TAKEN, b"x");
+    assert_eq!(deliver_to_subscribers(&stub, &subject("in", OTHER_SESSION), None, &refused)?, 1);
+    assert_eq!(timeout(HANG_GUARD, inputs.next()).await?, None);
+    until(&stub, |state| {
+        sent_on(state, &subject("out", OTHER_SESSION)).contains(&vec![KIND_END, END_BAD_MESSAGE])
+    })
+    .await?;
     assert_eq!(
         sent_on(&lock(&stub.hub), &subject("out", OTHER_SESSION)),
-        [vec![KIND_ATTACHED], vec![KIND_TAKEN], vec![KIND_TAKEN], vec![KIND_TAKEN]]
+        [
+            vec![KIND_ATTACHED],
+            vec![KIND_TAKEN],
+            vec![KIND_TAKEN],
+            vec![KIND_TAKEN],
+            vec![KIND_END, END_BAD_MESSAGE]
+        ]
     );
     Ok(())
 }
