@@ -149,21 +149,93 @@ Within about a minute of the end, `/alerts` lists `High  Metric alert host.cpu.h
 
 ## 6. Stop and remove everything
 
-Endpoint (any directory):
+Endpoint, as root (any directory). This is the full removal by the machine's owner. `systemctl stop ostyr-agent-linux` is refused (`RefuseManualStop=yes`; the normal way to stop the agent is a signed `Stop` order). `systemctl disable --now` is refused only for the stop: it still removes the start at boot, so the agent runs on until the next reboot and does not come back after it. So keep the order below: first nothing may start the agent again, then the process is ended, then the files are removed.
+
+1. Only when the agent was installed with `--with-remote-desktop`, remove that endpoint first, with the installer you copied in step 3:
+
+   ```sh
+   sudo /bin/bash -p /srv/ostyr-agent/install.sh --uninstall-remote-desktop
+   ```
+
+   It keeps what the user sessions wrote: `/tmp/RustDesk-*`, and in the home of each user `.config/rustdesk` (a copy of the device key) and `.local/share/logs/RustDesk`. When those users (homes under `/home`) use no other RustDesk, remove them:
+
+   ```sh
+   sudo find /tmp -maxdepth 1 -name 'RustDesk-*' -exec rm -rf {} +
+   sudo find /home -mindepth 3 -maxdepth 3 -path '/home/*/.config/rustdesk' -execdir rm -rf {} +
+   sudo find /home -mindepth 5 -maxdepth 5 -path '/home/*/.local/share/logs/RustDesk' -execdir rm -rf {} +
+   ```
+
+2. Stop the rollback timer, remove the units and end the agent (systemd then ends its child processes too):
+
+   ```sh
+   sudo systemctl disable --now ostyr-agent-linux-rollback.timer
+   sudo systemctl stop ostyr-agent-linux-rollback.service
+   sudo systemctl disable ostyr-agent-linux
+   sudo rm -f /etc/systemd/system/ostyr-agent-linux.service /etc/systemd/system/ostyr-agent-linux-rollback.service /etc/systemd/system/ostyr-agent-linux-rollback.timer
+   sudo systemctl daemon-reload
+   sudo systemctl kill --kill-who=main --signal=SIGKILL ostyr-agent-linux
+   sleep 10
+   sudo systemctl reset-failed ostyr-agent-linux
+   ```
+
+   The wait lets systemd record the end of the process: `reset-failed` run earlier finds nothing to reset, and the unit then stays listed as `failed`.
+
+3. Remove the decoy files the installer planted. Each command deletes the file only when its whole content is the fake one the installer writes (compared by SHA-256), so a file of yours at the same path is kept, whatever its size. A file that is not there prints `No such file or directory`:
+
+   ```sh
+   sudo test ! -L /root/.aws/credentials && echo 'feef0e341bbc7d7d222c506ac8485748d0006237361852b79f1c361127ab79d4  /root/.aws/credentials' | sudo sha256sum --check --status && sudo rm /root/.aws/credentials
+   sudo test ! -L /root/.ssh/id_ed25519_backup && echo '82da9a46aba5aa483278ad7b60b75246fd3729219248f6265fde6db761b284f5  /root/.ssh/id_ed25519_backup' | sudo sha256sum --check --status && sudo rm /root/.ssh/id_ed25519_backup
+   sudo test ! -L /root/passwords.kdbx && echo '28e934be151b2c646d55f389f3c794ed4f3b528a61485f3c8298ee216c726498  /root/passwords.kdbx' | sudo sha256sum --check --status && sudo rm /root/passwords.kdbx
+   ```
+
+   The agent's own list of its decoys is `exec_probe.decoys` in `/etc/ostyr/linux.yaml` (readable until step 4); a path you added there yourself is your file. The installer creates `/root/.aws` and `/root/.ssh` (mode 0700) when they are absent and records neither, so both stay, `/root/.aws` empty when the decoy was all it held: remove it with `sudo rmdir /root/.aws` only if it is not yours.
+
+4. Remove the files. `/var/lib/ostyr-agent` also holds the quarantined files: restore what you want back before. The last line removes what you copied for the install:
+
+   ```sh
+   sudo rm -rf /etc/ostyr /var/lib/ostyr-agent /usr/lib/ostyr /usr/local/lib/ostyr /usr/local/bin/ostyr-agent-linux /run/ostyr-agent-install
+   sudo rm -rf /root/ostyr-bundle /srv/ostyr-stage /srv/ostyr-agent
+   ```
+
+Then, only for what applies to this endpoint:
+
+- The host was isolated by the platform: `sudo nft delete table inet ostyr_isolation`.
+- `suricata.sh` was run: `sudo rm -rf /etc/logrotate.d/ostyr-suricata /run/ostyr-suricata`. The `suricata` package stays installed and running; `/etc/suricata/suricata.yaml.ostyr-orig` is the configuration from before.
+- `docker-logs.sh` was run: `sudo rm -rf /run/ostyr-docker-logs` (its setting went with `/etc/ostyr`).
+
+`/etc/ostyr` is shared with a server installed on the same machine: there, remove the server first.
+
+Check that nothing is left (the first command prints nothing, the second `0 timers listed.`):
 
 ```sh
-sudo systemctl disable --now ostyr-agent-linux
-sudo rm -f /etc/systemd/system/ostyr-agent-linux.service /usr/local/bin/ostyr-agent-linux
-sudo rm -rf /etc/ostyr /var/lib/ostyr-agent /usr/lib/ostyr
-sudo systemctl daemon-reload
+sudo systemctl list-units --all --no-legend 'ostyr*'
+sudo systemctl list-timers --all 'ostyr*'
 ```
 
-Server (stops the containers and deletes their data volumes: alerts, events and accounts are gone):
+Server (stops the containers and deletes their data volumes: alerts, events and accounts are gone). First remove the watch of the platform services, or it reports the services you remove to Discord (the same commands as in `deploy/compose/README.md`; `reset-failed` may answer `not loaded` when the watch had not failed):
+
+```sh
+sudo systemctl disable --now ostyr-stack-watch.timer
+sudo systemctl stop ostyr-stack-watch.service
+sudo rm -f /usr/local/bin/ostyr-stack-watch /etc/systemd/system/ostyr-stack-watch.service /etc/systemd/system/ostyr-stack-watch.timer
+sudo systemctl daemon-reload
+sudo systemctl reset-failed ostyr-stack-watch.service
+sudo rm -rf /run/ostyr-stack-watch
+```
+
+Then the stack and the connection cap `install.sh` loaded in front of the WAF; keep the order, because Docker does not start when its drop-in is left and the rule file is gone:
 
 ```sh
 cd /srv/ostyr/deploy/compose
 sudo docker compose --profile passkey down -v
-sudo docker rmi ostyr-platform:local
+sudo docker rmi ostyr-platform:local ostyr-waf:local ostyr-crowdsec:local ostyr-zitadel-init:local
+sudo rm -f /etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf
+sudo systemctl daemon-reload
+sudo nft delete table inet ostyr_waf_conncap
+sudo rm -f /etc/ostyr/waf-conncap.nft
+sudo rmdir --ignore-fail-on-non-empty /etc/ostyr /etc/systemd/system/docker.service.d
 ```
+
+The third-party images that were pulled or used by the build (PostgreSQL, ClickHouse, NATS, Zitadel and the base images) and Docker's build cache stay: remove them with `docker image rm` and `docker builder prune` if nothing else on the host uses them.
 
 `secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete it (and the checkout) last, and run `sudo rm -rf` on `/root/bundle-pc01` and `/root/ostyr-bundle` too.
