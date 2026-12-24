@@ -149,7 +149,7 @@ fn open(path: &Path, _room: u64) -> io::Result<Box<dyn BufRead>> {
 }
 
 
-fn nearly_full(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn nearly_full(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Ok(Stored {
         live: MAX_STORED_IOCS - 1,
         ..Stored::default()
@@ -551,24 +551,24 @@ fn the_refusal_order_is_stored_exceeded_then_count_then_bytes_then_the_stored_bo
     let many: BTreeSet<(IocType, String)> = (0..=MAX_ROUND_IOCS).map(|number| (IocType::Url, format!("http://x/{number}"))).collect();
     let starts = |reason: Option<String>, prefix: &str| reason.is_some_and(|text| text.starts_with(prefix));
     assert!(starts(
-        refusal(&Stored::default(), &index, &many, 0, 0, ROUND_HELD_BYTES + 1),
+        refusal(&Stored::default(), &index, &many, 0, 0, ROUND_HELD_BYTES + 1, None),
         "round_ioc_cap"
     ));
     assert!(starts(
-        refusal(&Stored::default(), &index, &none, 0, 0, ROUND_HELD_BYTES + 1),
+        refusal(&Stored::default(), &index, &none, 0, 0, ROUND_HELD_BYTES + 1, None),
         "round_ioc_bytes"
     ));
     assert!(starts(
-        refusal(&Stored::default(), &index, &none, 0, MAX_STORED_IOCS + 1, ROUND_HELD_BYTES + 1),
+        refusal(&Stored::default(), &index, &none, 0, MAX_STORED_IOCS + 1, ROUND_HELD_BYTES + 1, None),
         "round_ioc_bytes"
     ));
     assert!(starts(
-        refusal(&Stored::default(), &index, &none, 0, MAX_STORED_IOCS + 1, ROUND_HELD_BYTES),
+        refusal(&Stored::default(), &index, &none, 0, MAX_STORED_IOCS + 1, ROUND_HELD_BYTES, None),
         "stored_ioc_cap:"
     ));
-    assert_eq!(refusal(&Stored::default(), &index, &none, 0, 0, ROUND_HELD_BYTES), None);
+    assert_eq!(refusal(&Stored::default(), &index, &none, 0, 0, ROUND_HELD_BYTES, None), None);
     assert!(starts(
-        refusal(&over_the_bound(), &index, &none, 0, 0, ROUND_HELD_BYTES + 1),
+        refusal(&over_the_bound(), &index, &none, 0, 0, ROUND_HELD_BYTES + 1, None),
         "stored_ioc_cap_exceeded"
     ));
     Ok(())
@@ -787,7 +787,7 @@ fn a_taxii_poll_that_would_take_the_round_over_its_bytes_is_left_out_and_its_cur
         open: &no_open,
         poll: &big_poll,
         load: &load,
-        stored: &|_config, _now| Ok(Stored::default()),
+        stored: &|_config, _feeds, _now| Ok(Stored::default()),
     };
     let mut cursors = Cursors::new();
     let report = run_round(&config, &mut cursors, &hooks);

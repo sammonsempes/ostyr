@@ -1,7 +1,7 @@
 use crate::config::FeedConfig;
 use crate::entry::build_ioc;
 use crate::error::{EntryError, FeedError};
-use crate::formats::{flag_empty, json_failure, list_error, opening, parse_raw_items, read_document, root_value, value_of, value_text};
+use crate::formats::{json_failure, list_error, opening, parse_raw_items, read_document, root_value, value_of, value_text};
 use crate::limits::{MAX_MISP_ATTRIBUTES, MAX_MISP_OBJECTS, MAX_MISP_TAGS, MAX_OBJECT_BYTES};
 use crate::model::{Collector, Ioc, RawEntry, Sink, Tlp};
 use crate::scan::raw_elements;
@@ -327,5 +327,5 @@ pub fn parse_misp(feed: &FeedConfig, reader: &mut dyn BufRead, now: OffsetDateTi
     if gathered.bad_objects > 0 {
         collector.summary.skipped.insert(BAD_OBJECT, gathered.bad_objects);
     }
-    Ok(flag_empty(collector))
+    Ok(collector)
 }

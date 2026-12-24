@@ -401,6 +401,18 @@ pub fn keys_statement(database: &str, table: &str) -> Result<String, StoreError>
 }
 
 
+/// The digest of every distinct value one feed holds, `share` + 1 at most; no `FINAL`: an unexpired version hidden by one that expires sooner is live again once the newer one is dropped, so it counts.
+pub fn digest_statement(database: &str, table: &str, share: usize) -> Result<String, StoreError> {
+    let pins = pin_clause(&keys_limits(), share as u64 + 1);
+    Ok(format!(
+        "SELECT lower(hex(SHA256(concat(`ioc_type`, ' ', `value`)))) AS `digest` FROM (SELECT DISTINCT `ioc_type`, `value` FROM {} \
+         WHERE `tenant` = {{tenant:String}} AND `feed` = {{feed:String}} AND `expires_at` > toDateTime({{now:UInt32}}) \
+         LIMIT {{limit:UInt64}}){pins} FORMAT JSONEachRow",
+        ioc_table(database, table)?
+    ))
+}
+
+
 /// The tenant's live rows of every type, one number.
 pub fn count_statement(database: &str, table: &str) -> Result<String, StoreError> {
     let pins = pin_clause(&scan_limits(MAX_READ_ROWS as u64 + 1), COUNT_ROWS);
