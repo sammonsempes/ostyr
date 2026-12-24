@@ -4,6 +4,12 @@ use std::error::Error;
 pub type TestResult = Result<(), Box<dyn Error>>;
 
 
+pub type Job = Box<dyn FnOnce() + Send + 'static>;
+
+
+pub type SettledRow = (String, u64, String);
+
+
 pub type LoggedSchedule = Result<(Result<u64, &'static str>, String), Box<dyn Error>>;
 
 
