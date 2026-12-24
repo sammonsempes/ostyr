@@ -1,3 +1,4 @@
+use crate::clamd::CLAMD_MAX_SCAN_BYTES;
 use crate::types::{ExistsFn, JournalRunFn, ListFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
@@ -225,6 +226,22 @@ pub const MAX_SURICATA_EVENTS_PER_ROUND: u64 = 100_000;
 
 
 pub const DEFAULT_SURICATA_EVE_PATH: &str = "/var/log/suricata/eve.json";
+
+
+/// The socket of the Debian and Ubuntu package, by its canonical path: `/var/run` is a link, which the scan refuses.
+pub const DEFAULT_CLAMAV_SOCKET: &str = "/run/clamav/clamd.ctl";
+
+
+pub const MIN_CLAMAV_SCAN_BYTES: u64 = 1_048_576;
+
+
+pub const MIN_CLAMAV_DEADLINE_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_CLAMAV_DEADLINE_SECONDS: u64 = 600;
+
+
+pub const MAX_CLAMAV_DEADLINE_SECONDS: u64 = 3_600;
 
 
 pub const MIN_DOCKER_INTERVAL_SECONDS: u64 = 10;
@@ -544,6 +561,29 @@ impl Default for SuricataSettings {
             eve_path: PathBuf::from(DEFAULT_SURICATA_EVE_PATH),
             interval_seconds: DEFAULT_SURICATA_INTERVAL_SECONDS,
             max_events_per_round: DEFAULT_SURICATA_EVENTS_PER_ROUND,
+        }
+    }
+}
+
+
+/// The live-reloaded antivirus scan settings: off until an operator turns it on, the socket of clamd, the largest file scanned and the total time of one scan.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClamavSettings {
+    pub enabled: bool,
+    pub socket: PathBuf,
+    pub max_scan_bytes: u64,
+    pub deadline_seconds: u64,
+}
+
+
+impl Default for ClamavSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socket: PathBuf::from(DEFAULT_CLAMAV_SOCKET),
+            max_scan_bytes: CLAMD_MAX_SCAN_BYTES,
+            deadline_seconds: DEFAULT_CLAMAV_DEADLINE_SECONDS,
         }
     }
 }
@@ -1080,6 +1120,8 @@ pub struct LinuxFile {
     pub journal: JournalSettings,
     #[serde(default)]
     pub suricata: SuricataSettings,
+    #[serde(default)]
+    pub clamav: ClamavSettings,
     #[serde(default)]
     pub docker_logs: DockerLogsSettings,
     #[serde(default)]

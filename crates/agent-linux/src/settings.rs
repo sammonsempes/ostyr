@@ -1,29 +1,31 @@
+use crate::clamd::CLAMD_MAX_SCAN_BYTES;
 use crate::docker_logs::is_container_id;
 use crate::error::SourceError;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    DockerLogsSettings, ExecProbeSettings, JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings,
-    SourceSettings, SuricataSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_DOCKER_EVENTS_PER_ROUND, MAX_DOCKER_EXCLUDE_IDS, MAX_DOCKER_FILES,
-    MAX_DOCKER_INTERVAL_SECONDS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS,
-    MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
-    MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
-    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_SURICATA_EVENTS_PER_ROUND,
-    MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_DOCKER_EVENTS_PER_ROUND, MIN_DOCKER_FILES,
-    MIN_DOCKER_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS,
-    MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS,
-    MIN_PACKAGES_INTERVAL_SECONDS, MIN_SURICATA_EVENTS_PER_ROUND, MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION,
-    TEMP_TOTAL_MEMORY_DIVISOR,
+    ClamavSettings, DockerLogsSettings, ExecProbeSettings, JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings,
+    SensorSettings, SourceSettings, SuricataSettings, UpdateSettings, MAX_CLAMAV_DEADLINE_SECONDS, MAX_DNS_RESOLVERS, MAX_DOCKER_EVENTS_PER_ROUND,
+    MAX_DOCKER_EXCLUDE_IDS, MAX_DOCKER_FILES, MAX_DOCKER_INTERVAL_SECONDS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS,
+    MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS, MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS,
+    MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES, MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS,
+    MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS, MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS,
+    MAX_SPOOL_BYTES_CEILING, MAX_SURICATA_EVENTS_PER_ROUND, MAX_SURICATA_INTERVAL_SECONDS, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS,
+    MIN_CLAMAV_DEADLINE_SECONDS, MIN_CLAMAV_SCAN_BYTES, MIN_DOCKER_EVENTS_PER_ROUND, MIN_DOCKER_FILES, MIN_DOCKER_INTERVAL_SECONDS,
+    MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS,
+    MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS,
+    MIN_SURICATA_EVENTS_PER_ROUND, MIN_SURICATA_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::policy::{load_with_policy, ABSENT_DIGEST};
 use crate::trusted::read_trusted_capped;
 use crate::types::{
-    SettingsEngine, SharedDocker, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource,
-    SharedSuricata, SharedUpdates,
+    SettingsEngine, SharedClamav, SharedDocker, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor,
+    SharedSource, SharedSuricata, SharedUpdates,
 };
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
 use core_audit::model::Outcome;
 use core_config::reload::{current_config, open_engine, reload_entry, ReloadContext, ReloadEngine, Subscriber};
+use core_config::trusted_dir::check_trusted_path;
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use ebpf_probes::decoy::MAX_DECOYS;
 use std::net::IpAddr;
@@ -146,6 +148,25 @@ pub fn invalid_suricata_settings(settings: &SuricataSettings) -> Vec<&'static st
         (
             "suricata.max_events_per_round",
             !(MIN_SURICATA_EVENTS_PER_ROUND..=MAX_SURICATA_EVENTS_PER_ROUND).contains(&settings.max_events_per_round),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, invalid)| invalid.then_some(name))
+    .collect()
+}
+
+
+/// Names of the antivirus settings out of range: a socket path that is not absolute and canonical, a size or a deadline outside its range.
+pub fn invalid_clamav_settings(settings: &ClamavSettings) -> Vec<&'static str> {
+    [
+        ("clamav.socket", check_trusted_path(&settings.socket).is_err()),
+        (
+            "clamav.max_scan_bytes",
+            !(MIN_CLAMAV_SCAN_BYTES..=CLAMD_MAX_SCAN_BYTES).contains(&settings.max_scan_bytes),
+        ),
+        (
+            "clamav.deadline_seconds",
+            !(MIN_CLAMAV_DEADLINE_SECONDS..=MAX_CLAMAV_DEADLINE_SECONDS).contains(&settings.deadline_seconds),
         ),
     ]
     .into_iter()
@@ -291,6 +312,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .chain(invalid_packages_settings(&file.packages))
         .chain(invalid_journal_settings(&file.journal))
         .chain(invalid_suricata_settings(&file.suricata))
+        .chain(invalid_clamav_settings(&file.clamav))
         .chain(invalid_docker_logs_settings(&file.docker_logs))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
@@ -327,6 +349,8 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         ("journal_max_entries_per_round", file.journal.max_entries_per_round),
         ("suricata_interval_seconds", file.suricata.interval_seconds),
         ("suricata_max_events_per_round", file.suricata.max_events_per_round),
+        ("clamav_max_scan_bytes", file.clamav.max_scan_bytes),
+        ("clamav_deadline_seconds", file.clamav.deadline_seconds),
         ("docker_logs_interval_seconds", file.docker_logs.interval_seconds),
         ("docker_logs_max_events_per_round", file.docker_logs.max_events_per_round),
         ("docker_logs_max_files", file.docker_logs.max_files),
@@ -346,6 +370,8 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         format!("{SETTINGS_SECTION}.suricata_eve_path"),
         file.suricata.eve_path.display().to_string(),
     )])
+    .chain([(format!("{SETTINGS_SECTION}.clamav_enabled"), file.clamav.enabled.to_string())])
+    .chain([(format!("{SETTINGS_SECTION}.clamav_socket"), file.clamav.socket.display().to_string())])
     .chain([(format!("{SETTINGS_SECTION}.docker_logs_enabled"), file.docker_logs.enabled.to_string())])
     .chain([(
         format!("{SETTINGS_SECTION}.docker_logs_containers_dir"),
@@ -465,6 +491,19 @@ pub fn add_suricata_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedSu
         section: SETTINGS_SECTION.to_owned(),
         validate: Box::new(|_| Ok(())),
         apply: Box::new(move |file| applied.store(Arc::new(file.suricata.clone()))),
+    });
+    shared
+}
+
+
+/// Keeps the shared antivirus settings current, like the Suricata ones.
+pub fn add_clamav_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedClamav {
+    let shared: SharedClamav = Arc::new(ArcSwap::from_pointee(current_config(engine).clamav.clone()));
+    let applied = Arc::clone(&shared);
+    engine.subscribers.push(Subscriber {
+        section: SETTINGS_SECTION.to_owned(),
+        validate: Box::new(|_| Ok(())),
+        apply: Box::new(move |file| applied.store(Arc::new(file.clamav.clone()))),
     });
     shared
 }
