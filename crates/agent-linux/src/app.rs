@@ -40,7 +40,7 @@ use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, Site
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, store_cursor, SURICATA_CURSOR_SUFFIX};
 use crate::types::{DeployRunFn, HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
-use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
+use crate::update_confirm::{announce_start, check_start_held, claim_pending, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
 use crate::update_swap::{production_hooks as install_hooks, InstallHooks};
@@ -498,6 +498,7 @@ pub async fn run_linux_with(
     ));
     settle_interrupted(&deploy_env).await;
     let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
+    let start_claim = claim_pending(&start_outcome, &deploy_env.slot);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)
         .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
@@ -519,11 +520,12 @@ pub async fn run_linux_with(
         spawn,
     };
     let watch = Box::pin(async {
-        settle_start(&watch_env, &start_outcome, start_lock).await;
+        settle_start(&watch_env, &start_outcome, start_lock, start_claim).await;
         Ok::<(), SourceError>(())
     });
     let stage_env = Arc::new(stage(StageEnv {
         install_root: install_root.clone(),
+        slot: deploy_env.slot.clone(),
         ..production_stage_env(
             update_state_path,
             Arc::new(update_state),

@@ -120,6 +120,7 @@ fn an_open_desktop_order_reaches_the_production_worker_through_the_entry_point()
                     spawn_named,
                     keep_stage,
                     agent_windows::metrics_system::no_metrics,
+                    agent_windows::deploy_slot::unsupported_body,
                 ),
             ),
         )

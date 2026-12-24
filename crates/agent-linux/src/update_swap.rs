@@ -191,6 +191,14 @@ pub fn copy_hashing(source: &mut impl Read, limit: u64, destination: &mut File, 
 }
 
 
+/// Removes what a dead run left at a temporary name, unread; only for a caller that holds the one-update lock, right before `create_temp`.
+pub fn clear_leftover(directory: &StateDir, name: &str) -> Result<(), &'static str> {
+    remove_in(directory, name)
+        .inspect_err(|error| tracing::warn!(%error, "leftover of an interrupted copy not removed"))
+        .map_err(install_error)
+}
+
+
 /// A new file of the directory: never an existing one, never through a link, private until it is sealed.
 pub fn create_temp(directory: &StateDir, name: &str) -> io::Result<File> {
     openat(
@@ -222,6 +230,7 @@ pub fn discard(directory: &StateDir, name: &str) {
 
 /// The running executable copied from its own handle to the previous name: the bytes are hashed as they are written; the digest.
 pub fn back_up(hooks: &InstallHooks, exe: &mut File, previous: &StateDir) -> Result<String, &'static str> {
+    clear_leftover(previous, PREVIOUS_TEMP_NAME)?;
     let mut temp = create_temp(previous, PREVIOUS_TEMP_NAME).map_err(install_error)?;
     let copied = copy_hashing(exe, MAX_PACKAGE_BYTES.saturating_add(1), &mut temp, hooks.chunk)
         .map_err(install_error)
@@ -238,6 +247,7 @@ pub fn back_up(hooks: &InstallHooks, exe: &mut File, previous: &StateDir) -> Res
 
 /// The staged bytes copied from the one staged handle next to the executable, hashed again as they are written against the signed digest.
 pub fn copy_new(hooks: &InstallHooks, staged: &mut File, order: &UpdateOrder, bin: &StateDir) -> Result<(), &'static str> {
+    clear_leftover(bin, INSTALL_TEMP_NAME)?;
     let mut temp = create_temp(bin, INSTALL_TEMP_NAME).map_err(install_error)?;
     let copied = copy_hashing(staged, order.size.saturating_add(1), &mut temp, hooks.chunk)
         .map_err(install_error)

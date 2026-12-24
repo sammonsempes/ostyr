@@ -1,6 +1,7 @@
 use crate::types::Failure;
 use remote_shell::access_api::append_record;
 use remote_shell::access_api_model::AccessBackend;
+use remote_shell::command_request_model::CommandPendingPage;
 use remote_shell::error::{ApprovalError, RequestError};
 use remote_shell::request_model::{RequestKind, RequestRow, RequestState};
 use std::future::ready;
@@ -77,7 +78,13 @@ pub fn memory_backend(shared: &Arc<Fake>) -> AccessBackend {
         create_deployment: Arc::new(|_scope, _new, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
         approve: Arc::new(|_scope, _input, _now| Box::pin(ready(Err(ApprovalError::NotAvailable)))),
         pending: Arc::new(|_scope, _input, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
-        command_pending: Arc::new(|_scope, _caller, _now| Box::pin(ready(Err(RequestError::NotAvailable)))),
+        command_pending: Arc::new(|_scope, _caller, _now| {
+            Box::pin(ready(Ok(CommandPendingPage {
+                rows: Vec::new(),
+                truncated: false,
+                skipped: 0,
+            })))
+        }),
         read: read_fn(shared),
         append: append_record,
     }

@@ -17,5 +17,6 @@ pub fn feed(name: &str, format: FeedFormat) -> FeedConfig {
         tlp: Tlp::Amber,
         ttl_seconds: None,
         taxii: None,
+        max_live_rows: None,
     }
 }

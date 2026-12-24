@@ -12,8 +12,8 @@ use crate::update_install::{
     StateFiles, PREVIOUS_FILE, WORD_STATE_UNWRITABLE, WORD_UPDATE_ABORTED,
 };
 use crate::update_stage::{
-    entry_exists, parse_rolled_back, read_capped, remove_if_present, wall_seconds, StageEnv, MAX_ROLLED_BACK, MAX_ROLLED_BACK_BYTES, PENDING_FILE,
-    PROTECT_FN, ROLLED_BACK_FILE, UPDATE_DIR,
+    entry_exists, keep_until_end, parse_rolled_back, read_capped, remove_if_present, wall_seconds, SlotGuard, StageEnv, MAX_ROLLED_BACK,
+    MAX_ROLLED_BACK_BYTES, PENDING_FILE, PROTECT_FN, ROLLED_BACK_FILE, UPDATE_DIR,
 };
 use crate::update_swap::{production_swap, SwapEnv, PROGRAM_FILE, WORD_INSTALL_FAILED, WORD_PROGRAM_REFUSED};
 use agent_channel::spool::{append_locked, pause_between_lock_attempts};
@@ -516,14 +516,18 @@ pub fn run_watch(
 }
 
 
-/// The body of the watch thread.
+/// The body of the watch thread: the slot is freed by every end but a finished rollback, after which the service ends.
 pub fn watch_job(
     stage: Arc<StageEnv>,
     spool: std::path::PathBuf,
     held: sys_windows::types::ProtectedDir,
     marker: PendingMarker,
     receiver: Receiver<()>,
+    guard: SlotGuard,
 ) {
     let ended = run_watch(&stage, &spool, held, marker, receiver);
     info!(?ended, "the update watch ended");
+    if ended == Some(Gate::Restart) {
+        keep_until_end(guard);
+    }
 }

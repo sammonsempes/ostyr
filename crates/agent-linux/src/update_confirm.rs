@@ -1,6 +1,7 @@
 //! The start side of an update, first slice: read the marker, count the start, judge the running executable against it.
 
 use crate::blocking::on_thread;
+use crate::deploy_slot::{claim_slot, keep_until_end, DeploySlot, DeploySlotGuard};
 use crate::exec_events::now_text;
 use crate::model::{EndHandles, EndReason, StateDir, HEALTH_DEADLINE_SECONDS, MAX_PENDING_STARTS, RESTART_MARGIN_SECONDS};
 use crate::policy_change::WORD_BUSY;
@@ -123,6 +124,12 @@ pub fn check_start_held(state: &StateDir, root: &Path, hooks: &InstallHooks) -> 
             }
         },
     }
+}
+
+
+/// The slot of a pending install, taken before any order is: no deployment runs while the agent may still end on its verdict.
+pub fn claim_pending(outcome: &StartOutcome, slot: &DeploySlot) -> Option<DeploySlotGuard> {
+    matches!(outcome, StartOutcome::Pending(_)).then(|| claim_slot(slot)).flatten()
 }
 
 
@@ -335,8 +342,8 @@ pub fn finish(env: &WatchEnv<'_>, settled: &Settled) {
 }
 
 
-/// Applies a verdict on a named thread (a rollback copies a whole executable) and finishes with its result.
-pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Verdict, held: Option<OwnedFd>) {
+/// Applies a verdict on a named thread (a rollback copies a whole executable) and finishes with its result; none when the thread gave none.
+pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Verdict, held: Option<OwnedFd>) -> Option<Settled> {
     let (hooks, root, state, owned) = (env.hooks, env.root.clone(), Arc::clone(&env.state), marker.clone());
     on_thread(env.spawn, SETTLE_SITE, SETTLE_THREAD, move || {
         open_sub(&state, UPDATE_DIR)
@@ -345,20 +352,24 @@ pub async fn run_verdict(env: &WatchEnv<'_>, marker: &PendingMarker, verdict: Ve
     })
     .await
     .inspect_err(|error| tracing::error!(%error, "update verdict not applied"))
-    .iter()
-    .for_each(|settled| finish(env, settled));
+    .ok()
+    .inspect(|settled| finish(env, settled))
 }
 
 
-/// After the start check: a pending install is rolled back at once for a start-time reason, else the watchdog waits for the first answered heartbeat.
-pub async fn settle_start(env: &WatchEnv<'_>, outcome: &StartOutcome, held: Option<OwnedFd>) {
+/// After the start check: a pending install is rolled back at once for a start-time reason, else the watchdog waits for the first answered heartbeat. The claim is freed by every end but a rollback, after which the process ends.
+pub async fn settle_start(env: &WatchEnv<'_>, outcome: &StartOutcome, held: Option<OwnedFd>, claim: Option<DeploySlotGuard>) {
     match outcome {
         StartOutcome::Pending(marker) => {
             let verdict = match start_verdict(marker, (env.now)(), env.version) {
                 Some(reason) => Verdict::Rollback(reason),
                 None => wait_healthy(env.healthy, env.deadline).await,
             };
-            run_verdict(env, marker, verdict, held).await;
+            let settled = run_verdict(env, marker, verdict, held).await;
+            claim
+                .filter(|_guard| matches!(settled, Some(Settled::RolledBack { .. })))
+                .into_iter()
+                .for_each(keep_until_end);
         }
         StartOutcome::NoUpdate | StartOutcome::Busy | StartOutcome::Corrupt(_) | StartOutcome::Aborted(_) => {}
     }

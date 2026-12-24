@@ -2,7 +2,7 @@ use crate::limits::{
     DEFAULT_CONFIDENCE, DEFAULT_DICTIONARY_PORT, DEFAULT_DICTIONARY_USER, DEFAULT_RETRO_MARGIN_SECONDS, DEFAULT_TAXII_MAX_PAGES,
     DEFAULT_TAXII_PAGE_LIMIT, DEFAULT_TIMEOUT_MS, LIMIT_TAXII_MAX_PAGES, LIMIT_TAXII_PAGE_LIMIT, MAX_CONFIDENCE, MAX_FEEDS, MAX_FEED_NAME_BYTES,
     MAX_RETRO_INTERVAL_SECONDS, MAX_RETRO_MARGIN_SECONDS, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SECONDS,
-    MAX_RETRO_WINDOW_SECONDS, MAX_TAXII_COLLECTION_BYTES, MAX_TIMEOUT_MS, MAX_USER_BYTES, MIN_RETRO_INTERVAL_SECONDS,
+    MAX_RETRO_WINDOW_SECONDS, MAX_ROUND_IOCS, MAX_TAXII_COLLECTION_BYTES, MAX_TIMEOUT_MS, MAX_USER_BYTES, MIN_RETRO_INTERVAL_SECONDS,
 };
 use crate::model::{IocType, Tlp};
 use crate::retro::{mapped_networks, validate_retro, NetworksRefusal, RetroError, RetroSettings};
@@ -88,6 +88,7 @@ pub struct FeedConfig {
     pub ttl_seconds: Option<u32>,
     #[serde(default)]
     pub taxii: Option<TaxiiConfig>,
+    pub max_live_rows: Option<usize>,
 }
 
 
@@ -302,6 +303,12 @@ pub enum FeedsError {
     Confidence(String),
     #[error("feed `{0}`: the csv and json formats need `mapping.value`")]
     MappingValue(String),
+    #[error("feed `{0}`: max_live_rows must be within 1..={MAX_ROUND_IOCS}")]
+    Share(String),
+    #[error("feed `{0}` has no max_live_rows while another feed has one: every feed has a share or none has")]
+    ShareMissing(String),
+    #[error("the max_live_rows of all feeds add up to more than {MAX_ROUND_IOCS}, the rows of the whole table")]
+    ShareSum,
     #[error("export policy: minimum confidence above {MAX_CONFIDENCE}")]
     ExportConfidence,
     #[error("clickhouse settings invalid")]
@@ -437,6 +444,31 @@ pub fn feed_name_ok(name: &str) -> bool {
 }
 
 
+/// The rows all the shares claim together, never wrapped.
+pub fn share_sum(shares: &[usize]) -> usize {
+    shares.iter().copied().fold(0, usize::saturating_add)
+}
+
+
+/// Every feed has a share of the stored table or none has; each is 1 to `MAX_ROUND_IOCS`, and so is their sum.
+pub fn validate_shares(feeds: &[FeedConfig]) -> Result<(), FeedsError> {
+    let shares: Vec<usize> = feeds.iter().filter_map(|feed| feed.max_live_rows).collect();
+    let refused = feeds
+        .iter()
+        .find(|feed| feed.max_live_rows.is_some_and(|share| !(1..=MAX_ROUND_IOCS).contains(&share)));
+    let without = feeds.iter().find(|feed| feed.max_live_rows.is_none() && !shares.is_empty());
+    if let Some(feed) = refused {
+        Err(FeedsError::Share(feed.name.clone()))
+    } else if let Some(feed) = without {
+        Err(FeedsError::ShareMissing(feed.name.clone()))
+    } else if share_sum(&shares) > MAX_ROUND_IOCS {
+        Err(FeedsError::ShareSum)
+    } else {
+        Ok(())
+    }
+}
+
+
 pub fn validate_feeds(config: &FeedsFile) -> Result<(), FeedsError> {
     let mut names = BTreeSet::new();
     let feeds = (if config.feeds.len() > MAX_FEEDS {
@@ -460,6 +492,7 @@ pub fn validate_feeds(config: &FeedsFile) -> Result<(), FeedsError> {
         })
     });
     feeds?;
+    validate_shares(&config.feeds)?;
     if config.export.min_confidence > MAX_CONFIDENCE {
         Err(FeedsError::ExportConfidence)
     } else {

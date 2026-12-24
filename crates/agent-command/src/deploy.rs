@@ -69,7 +69,7 @@ pub const MIN_WINGET_ID_PARTS: usize = 2;
 pub const MAX_WINGET_ID_PARTS: usize = 4;
 
 
-pub const WINGET_ID_PUNCTUATION: &str = "_-";
+pub const WINGET_ID_PUNCTUATION: &str = "_+-";
 
 
 pub const MAX_DEPLOY_VERSION_BYTES: usize = 64;

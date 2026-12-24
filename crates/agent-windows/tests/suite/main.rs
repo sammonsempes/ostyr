@@ -5,6 +5,8 @@ mod agent;
 mod agent_file;
 mod agent_log;
 mod audit_file;
+mod deploy_run;
+mod deploy_show;
 mod desktop_handoff;
 mod desktop_unit;
 #[path = "../common/engine.rs"]

@@ -103,6 +103,19 @@ It gives the list of the last good run. The number of rows equals that summary's
 
 A PC whose clock is wrong dates its rows wrongly: after a clock some hours ahead was set right, the list can be an old one until the next run.
 
+## Software deployments
+
+A signed deployment order installs one package at one version with winget, as SYSTEM. The audit record of the order on the PC holds the exit code of each winget step.
+
+**A dependency with another installer type.** The order gives winget the installer type of the package, and winget applies it to the dependencies too. A package whose dependency has another installer type is refused: the outcome is `install_failed`, the audit record shows `install=0x8A150104`, and nothing is installed. Send the dependency first, by its own order, then the package again. Measured: Git LFS installs once Git is there.
+
+**`interrupted`.** The agent ended (a kill, a crash, a restart of the PC or of the service) before the deployment did, or the outcome line could not be written. The next start of the agent says it, changes nothing on the PC, and the next order starts from what is installed then. The audit record `command.deploy.interrupted` holds the package, the ordered version and the previous one. Its reason `state_corrupt` means that the file `C:\ProgramData\Ostyr\state\deploy-state` was not one the agent wrote whole: the file is kept as `deploy-state.bad`. If every deployment then ends `state_unwritable`, the name `deploy-state` is still taken. Restart the agent; if the name is still there, look at what holds it (a folder or a link is never moved) and remove it as an administrator.
+
+**`install_deadline`.** The install step did not end within 900 s, and the agent then did not find the ordered version installed with its service running. The installer may still finish later, or may never have started. Read the software list (section 4), then look on the PC for:
+
+- a process that holds winget's machine-wide mutex `WinGetCrossProcessInstallLock`: any user can, while logged on or through a task of his. Look for a winget or an installer in another user's session. Until it ends, every deployment ends the same way;
+- an installer that asks a question and waits for an answer nobody can give.
+
 ## 6. Remove (`-Uninstall`, on the endpoint, elevated)
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Uninstall
