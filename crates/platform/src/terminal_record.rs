@@ -8,10 +8,10 @@ use crate::shell_open::ShellPath;
 use crate::terminal_bridge::{
     close_unproved_row, retry_row, BridgeError, POLL_MILLIS, ROW_CLOSE_ATTEMPTS, ROW_CLOSE_LIMIT_SECONDS, ROW_CLOSE_PAUSE_MILLIS,
 };
-use crate::terminal_caps::{start_recording, Joined, QueuedItem};
+use crate::terminal_caps::{start_recording, Joined, QueuedItem, Reservation};
 use crate::terminal_socket::{PumpEnd, SessionSide};
 use crate::terminal_wire::ClientItem;
-use crate::types::{AppendFn, OpenRecordingFn, RowAttempt};
+use crate::types::{AppendFn, OpenAnswer, OpenRecordingFn, RowAttempt};
 use agent_command::types::BoxError;
 use core_api::types::{SharedListener, SharedState};
 use core_audit::model::Outcome;
@@ -24,9 +24,10 @@ use remote_shell::bridge_model::{BridgeEvent, BridgeOutcome, Ends, PeerGone, AUD
 use remote_shell::error::{PolicyError, StoreError};
 use remote_shell::frames_model::AgentItem;
 use remote_shell::policy::{policy_of, validate_policy, ShellPolicy, ValidatedPolicy};
-use remote_shell::recorder_model::RecorderSlots;
+use remote_shell::recorder_model::{RecorderSlots, RECORDER_SEND_DEADLINE_SECONDS};
 use remote_shell::recording::{Header, Limits};
-use remote_shell::recording_files_model::{RecordingDir, ReservedRecording, StartFault};
+use remote_shell::recording_files::discard_empty;
+use remote_shell::recording_files_model::{FilesError, RecordingDir, ReservedRecording, StartFault};
 use remote_shell::recording_read::header_of;
 use remote_shell::recording_start::{open_recording, reserve_recording};
 use remote_shell::serve::get_session;
@@ -36,7 +37,7 @@ use remote_shell::store_model::CloseRecord;
 use remote_shell::types::{Seconds, SharedStore};
 use siem_ingest::nats::millis;
 use std::cell::Cell;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::mem::take;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -377,6 +378,43 @@ pub fn audit_session(parts: &RecorderParts, requester: &str, action: &str, sessi
 }
 
 
+/// Makes the file on a thread of its own: a frozen disk holds that thread for as long as it likes, and with it the session's place in the caps and its recorder slot. An answer nobody waits for any more removes the file it made, and only that one.
+pub fn open_apart(parts: &RecorderParts, slot: ReservedRecording, session: &str, place: Arc<Reservation>) -> oneshot::Receiver<OpenAnswer> {
+    let (answer, opened) = oneshot::channel();
+    let (open, dir, id) = (Arc::clone(&parts.open), Arc::clone(&parts.dir), session.to_owned());
+    spawn_blocking(move || {
+        if let Err(Ok(unwanted)) = answer.send(open(&dir, slot)) {
+            drop(unwanted);
+            discard_empty(&dir, &id);
+        }
+        drop(place);
+    });
+    opened
+}
+
+
+/// The deadline has passed: nobody can answer any more, then an answer that came just before is still used.
+pub fn last_look(opened: &mut oneshot::Receiver<OpenAnswer>) -> OpenAnswer {
+    opened.close();
+    opened
+        .try_recv()
+        .unwrap_or_else(|_unanswered| Err(FilesError::Create(ErrorKind::TimedOut).into()))
+}
+
+
+/// The open's answer, or a refusal by name: no answer by the deadline, or a thread that panicked, whose own words are never read.
+pub async fn opened_in_time(mut opened: oneshot::Receiver<OpenAnswer>, deadline: Instant, session: &str) -> OpenAnswer {
+    match timeout_at(deadline, &mut opened).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_panicked)) => {
+            tracing::error!(session, terminal_recorder_lost = RECORDER_LOST);
+            Err(FilesError::Create(ErrorKind::Other).into())
+        }
+        Err(_elapsed) => last_look(&mut opened),
+    }
+}
+
+
 /// The whole life of one recording, on a blocking thread: the file, the bridge, the row. The session's slot is held until it returns, so a hung disk never frees one.
 pub fn run_recorder(work: Work) -> BridgeOutcome {
     let Work {
@@ -395,7 +433,7 @@ pub fn run_recorder(work: Work) -> BridgeOutcome {
         agent_end,
         client_end,
         clock,
-        reservation: _held,
+        reservation,
         ..
     } = joined;
     let SessionSide {
@@ -405,7 +443,11 @@ pub fn run_recorder(work: Work) -> BridgeOutcome {
         pump_end,
     } = side;
     let runtime = Handle::current();
-    let started = reserved.and_then(|slot| (parts.open)(&parts.dir, slot));
+    let started = reserved.and_then(|slot| {
+        let deadline = Instant::now() + Duration::from_secs(RECORDER_SEND_DEADLINE_SECONDS);
+        let opened = open_apart(&parts, slot, &header.session_id, Arc::clone(&reservation));
+        runtime.block_on(opened_in_time(opened, deadline, &header.session_id))
+    });
     made.store(started.is_ok(), Ordering::SeqCst);
     let mut source = Source {
         items,

@@ -72,6 +72,8 @@ mod terminal_caps;
 #[cfg(unix)]
 mod terminal_record;
 #[cfg(unix)]
+mod terminal_register;
+#[cfg(unix)]
 mod terminal_socket;
 #[cfg(unix)]
 mod terminal_wire;

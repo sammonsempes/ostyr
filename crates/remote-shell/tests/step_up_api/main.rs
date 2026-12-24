@@ -1,3 +1,4 @@
+mod command;
 mod deployment;
 mod fixture;
 mod rows;
@@ -138,7 +139,7 @@ const ATTEMPT_CAP: usize = 5;
 const YEAR_10000: i64 = 253_402_300_800;
 
 
-const ROUTE_COUNT: usize = 15;
+const ROUTE_COUNT: usize = 19;
 
 
 const TIMEOUT_MS: u64 = 120_000;
@@ -551,7 +552,12 @@ async fn the_open_permission_is_needed_and_the_approve_one_is_not_enough() -> Te
     let table = access_requests_access();
     assert_eq!(table.len(), ROUTE_COUNT);
     assert!(table.iter().filter(|(key, _rule)| key.contains("step-up")).all(|(key, rule)| {
-        let needed = if key.contains("/deployment/") { "deployment.run" } else { ".open" };
+        let needed = match key {
+            text if text.contains("/deployment/") => "deployment.run",
+            text if text.contains("/command/update/") => "command.update",
+            text if text.contains("/command/change_policy/") => "command.change_policy",
+            _plain => ".open",
+        };
         rule.sensitive && format!("{:?}", rule.requirement).contains(needed)
     }));
     Ok(())

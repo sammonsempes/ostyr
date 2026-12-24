@@ -3,7 +3,7 @@ use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open, open_channel, seal, Channel, Message, Outgoing, Role};
 use remote_shell::claim_model::SecretStore;
 use remote_shell::frames::{on_clock, on_nats, start};
-use remote_shell::frames_model::{AgentItem, Closed, FrameSession, Identity, NatsMessage, Step, KIND_ATTACHED, KIND_FRAME};
+use remote_shell::frames_model::{AgentItem, Closed, FrameSession, Identity, NatsMessage, Step, KIND_ATTACHED, KIND_FRAME, KIND_TAKEN};
 use remote_shell::secret_store::{keep_secret, reserve_secret};
 use remote_shell::session::CloseReason;
 
@@ -113,6 +113,20 @@ pub fn live() -> Result<(Rig, Step), TestError> {
     let mut rig = waiting()?;
     let step = on_nats(&mut rig.session, &rig.store, NOW, &plain(&[KIND_ATTACHED]));
     Ok((rig, step))
+}
+
+
+/// The gateway handed one message of the platform to the agent's side.
+pub fn receipt(rig: &mut Rig, now: u64) -> Step {
+    on_nats(&mut rig.session, &rig.store, now, &plain(&[KIND_TAKEN]))
+}
+
+
+/// A live session whose first tick the gateway handed over at once.
+pub fn settled() -> Result<Rig, TestError> {
+    let (mut rig, _first) = live()?;
+    assert!(is_quiet(&receipt(&mut rig, NOW)));
+    Ok(rig)
 }
 
 

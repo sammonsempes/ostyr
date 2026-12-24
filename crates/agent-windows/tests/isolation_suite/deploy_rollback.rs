@@ -1,15 +1,15 @@
 use crate::deploy::{line_for, order, slot_taken, text_of, Site, FIRST};
 use crate::deploy_executor::{
-    ended, fails, job_error, records, result, run_on, says, scripted, steps, Captured, GH, LIST_ABSENT, LIST_NEWER, LOOK_MILLIS, MARKER,
-    NOT_AN_UPGRADE, NO_PACKAGE, SETTLE_LOOKS, SETTLE_SECONDS, SHOW_WIX, STATE,
+    ended, fails, job_error, records, result, run_on, says, scripted, steps, Captured, CAP, GH, INSTALL_SECONDS, LIST_ABSENT, LIST_NEWER,
+    LOOK_MILLIS, MARKER, NOT_AN_UPGRADE, NO_PACKAGE, PROBE_SECONDS, SETTLE_LOOKS, SETTLE_SECONDS, SHOW_WIX, STATE,
 };
 use crate::executor_support::{Asked, Place, Reply};
 use crate::types::TestResult;
 use agent_command::deploy::{DEPLOY_FAILURE_WORDS, DEPLOY_MAX_RUN_SECONDS, MAX_SETTLE_SECONDS};
 use agent_command::model::PackageManager;
-use agent_windows::deploy::{deploy_body, PackageState};
+use agent_windows::deploy::{deploy_body, judge_listed, PackageState};
 use agent_windows::deploy_rollback::{way_back, Way};
-use agent_windows::deploy_run::{StepResult, DRAIN_GRACE_SECONDS};
+use agent_windows::deploy_run::{CaptureMode, StepResult, DRAIN_GRACE_SECONDS};
 use agent_windows::deploy_show::INSTALLER_TYPES;
 use agent_windows::deploy_slot::{begin_deploy, try_winget, DeployEnd, DeployOrder, DeployTrail, LOCK_WAIT_SECONDS};
 use agent_windows::deploy_state::DeployState;
@@ -17,14 +17,24 @@ use agent_windows::desktop_unit::READ_DEADLINE_SECONDS;
 use agent_windows::dispatch::AdminKind;
 use agent_windows::error::DeployRunError;
 use agent_windows::service::KILL_AND_REAP_SECONDS;
+use core_audit::log::genesis_log;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use std::fs;
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::net::Shutdown;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use sys_windows::types::{ServiceError, ServiceInfo, ServiceState, StartType, SysmonReadError};
+use sys_windows::types::{DirAclError, ServiceError, ServiceInfo, ServiceState, StartType, SysmonReadError};
 
 
 /// The version ordered in every test here.
@@ -75,6 +85,16 @@ const LONGEST_INSTALLS: usize = 2;
 
 /// The settle waits and the service reads of the longest path.
 const EACH_TWICE: u64 = 2;
+
+
+/// The run before the record of the first install: the reading of what is there.
+#[cfg(unix)]
+const ANNOUNCE_RUN: usize = 1;
+
+
+/// The run before the record of the rollback: the `show` of the previous version.
+#[cfg(unix)]
+const ROLLBACK_SHOW_RUN: usize = 5;
 
 
 /// The file of a test's own directory that says its service runs.
@@ -227,6 +247,10 @@ fn run_late(site: Site, asked: Asked, seen: &Arc<Mutex<String>>) -> TestResult {
     let kept = |key: &str| intent.get(key).cloned().unwrap_or(Value::Null);
     assert_eq!((kept("target"), kept("outcome")), (json!("sequence 11"), json!("success")));
     assert_eq!(
+        (kept("parameters"), kept("request_id")),
+        (json!({"result": "started"}), json!("command-deploy_package-11"))
+    );
+    assert_eq!(
         kept("justification"),
         json!("package=GitHub.cli version=2.108.0 installer=nullsoft previous=2.107.0 cause=health_service")
     );
@@ -251,6 +275,10 @@ fn run_late(site: Site, asked: Asked, seen: &Arc<Mutex<String>>) -> TestResult {
         listing.to_owned(),
     ];
     assert_eq!(lines, expected);
+    let limits: Vec<(CaptureMode, u64)> = list.iter().map(|(_arguments, mode, deadline)| (*mode, *deadline)).collect();
+    let probe = (CaptureMode::Probe(CAP), PROBE_SECONDS);
+    let changing = (CaptureMode::Mutating(CAP), INSTALL_SECONDS);
+    assert_eq!(limits, [probe, probe, changing, probe, probe, probe, probe, changing, probe]);
     Ok(())
 }
 
@@ -443,7 +471,11 @@ fn a_machine_that_shows_neither_version_is_rollback_failed() -> TestResult {
 
 #[test]
 fn a_previous_version_winget_no_longer_offers_with_that_installer_is_unavailable() -> TestResult {
+    let other_id = String::from_utf8_lossy(SHOW_WIX)
+        .replace("[GitHub.cli]", "[GitHub.other]")
+        .replace("Type: wix", "Type: nullsoft");
     [
+        text(0, other_id),
         exits(NO_VERSION),
         shown(OLD, "inno"),
         shown("2.107", "nullsoft"),
@@ -480,7 +512,7 @@ fn a_machine_that_changes_before_the_step_stops_it() -> TestResult {
 
 
 /// A run whose state file this edit changes just before the machine is read again.
-fn edited(edit: impl Fn(&str) -> String + Send + 'static) -> Result<(String, String, usize), Box<dyn Error>> {
+fn edited(edit: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Result<(String, String, usize), Box<dyn Error>> {
     let place: Place = Arc::default();
     let directory = Arc::clone(&place);
     let read: Reply = Box::new(move |_stop| {
@@ -500,6 +532,9 @@ fn edited(edit: impl Fn(&str) -> String + Send + 'static) -> Result<(String, Str
 #[test]
 fn a_state_file_that_is_not_the_run_in_memory_stops_the_step() -> TestResult {
     let line = "11 sensitive 21 GitHub.cli 2.108.0 nullsoft 2.107.0\n";
+    let after = [line.as_bytes(), &[u8::MAX]].concat();
+    let before = [&[u8::MAX], line.as_bytes()].concat();
+    let unreadable = [(before, "state_corrupt"), (after, "state_corrupt")];
     [
         ("12 sensitive 21 GitHub.cli 2.108.0 nullsoft 2.107.0\n", "state_mismatch"),
         ("11 sensitive 22 GitHub.cli 2.108.0 nullsoft 2.107.0\n", "state_mismatch"),
@@ -512,22 +547,25 @@ fn a_state_file_that_is_not_the_run_in_memory_stops_the_step() -> TestResult {
         ("", "state_corrupt"),
     ]
     .into_iter()
-    .try_for_each(|(text, note)| -> TestResult {
+    .map(|(text, note)| (text.as_bytes().to_vec(), note))
+    .chain(unreadable)
+    .try_for_each(|(bytes, note)| -> TestResult {
+        let shown = String::from_utf8_lossy(&bytes).into_owned();
         let (word, notes, count) = edited(move |found| {
             assert_eq!(found, line);
-            text.to_owned()
+            bytes.clone()
         })?;
-        assert_eq!((word.as_str(), count), ("rollback_failed", 0), "{text}");
-        assert!(notes.ends_with(&format!(" {note} found=2.108.0 cause=health_service")), "{notes}");
+        assert_eq!((word.as_str(), count), ("rollback_failed", 0), "{shown}");
+        assert!(notes.ends_with(&format!(" {note} found=2.108.0 cause=health_service")), "{shown} {notes}");
         Ok(())
     })?;
-    let (word, _notes, count) = edited(str::to_owned)?;
+    let (word, _notes, count) = edited(|found| found.as_bytes().to_vec())?;
     assert_eq!((word.as_str(), count), ("rollback_failed", 1), "the same file lets the step run");
     Ok(())
 }
 
 
-fn protect_until_refused(path: &std::path::Path) -> Result<sys_windows::types::ProtectedDir, ServiceError> {
+fn protect_until_refused(path: &Path) -> Result<sys_windows::types::ProtectedDir, ServiceError> {
     if path.join(REFUSE).exists() {
         Err(ServiceError::NotElevated)
     } else {
@@ -565,6 +603,144 @@ fn a_state_directory_or_file_the_judge_refuses_stops_the_step() -> TestResult {
     Arc::get_mut(&mut linked.env.deploy).ok_or("the environment is shared")?.links = |_file| Ok(EACH_TWICE);
     run_on(&linked, &order_of(Some("stopped")));
     assert_eq!((ended(&linked)?.0.as_str(), forced(&ran)?), ("rollback_failed", 0));
+    Ok(())
+}
+
+
+fn refusing_open(path: &Path) -> Result<File, DirAclError> {
+    Err(DirAclError::ReparsePoint { path: path.to_path_buf() })
+}
+
+
+#[test]
+fn a_state_file_the_judged_open_refuses_stops_the_step() -> TestResult {
+    let (mut made, asked) = scripted(sick_until_the_step(vec![exits(0), listed(OLD)]))?;
+    Arc::get_mut(&mut made.env.deploy).ok_or("the environment is shared")?.open = refusing_open;
+    run_on(&made, &order_of(Some("stopped")));
+    let (word, notes, _left) = ended(&made)?;
+    assert_eq!((word.as_str(), forced(&asked)?), ("rollback_failed", 0));
+    assert_eq!(steps(&asked)?, "show list install list list");
+    assert!(notes.ends_with(" state_corrupt found=2.108.0 cause=health_service"), "{notes}");
+    Ok(())
+}
+
+
+/// Every write of the audit fails from the run of this reply on; before it the records must be `written`.
+#[cfg(unix)]
+fn cutting_audit(cut: usize, mut replies: Vec<Reply>, written: &'static [&'static str]) -> Result<(Site, Asked), Box<dyn Error>> {
+    let (writer, mut reader) = UnixStream::pair()?;
+    let cutter = writer.try_clone()?;
+    let answer = replies.remove(cut);
+    let cutting: Reply = Box::new(move |stop| {
+        let mut bytes = vec![0; CAP];
+        let length = if written.is_empty() {
+            0
+        } else {
+            reader.read(&mut bytes).map_err(|_error| job_error())?
+        };
+        let records = String::from_utf8_lossy(bytes.get(..length).ok_or_else(job_error)?).into_owned();
+        assert_eq!(records.lines().count(), written.len(), "{records}");
+        assert!(written.iter().all(|action| records.contains(action)), "{records}");
+        cutter.shutdown(Shutdown::Write).map_err(|_error| job_error())?;
+        answer(stop)
+    });
+    replies.insert(cut, cutting);
+    let (mut made, asked) = scripted(replies)?;
+    made.env.audit = Arc::new(genesis_log(File::from(OwnedFd::from(writer))));
+    Ok((made, asked))
+}
+
+
+#[cfg(unix)]
+#[test]
+fn an_audit_that_refuses_an_intent_record_of_the_production_run_stops_its_step() -> TestResult {
+    refused_record(ANNOUNCE_RUN, &[], "apply_failed", "show list")?;
+    let ran = "show list install list list show list";
+    refused_record(ROLLBACK_SHOW_RUN, &["command.deploy.started"], "rollback_failed", ran)
+}
+
+
+/// The order whose audit fails from this run on: its word and its steps, none of them a forced install.
+#[cfg(unix)]
+fn refused_record(cut: usize, written: &'static [&'static str], word: &str, ran: &str) -> TestResult {
+    let (made, asked) = cutting_audit(cut, sick_until_the_step(vec![exits(0), listed(OLD)]), written)?;
+    run_on(&made, &order_of(Some("stopped")));
+    let line = line_for(&made, "deploy_package", FIRST).ok_or("no line")?;
+    assert_eq!(line.pointer("/agent/command/reason"), Some(&json!(word)));
+    assert_eq!((steps(&asked)?.as_str(), forced(&asked)?), (ran, 0));
+    Ok(())
+}
+
+
+/// The version ordered where only the case of a letter differs.
+const CASED_NEW: &str = "2.0-RC";
+
+
+/// The version that was there before, in the same tests.
+const CASED_OLD: &str = "1.0-RC";
+
+
+/// Runs an order for `CASED_NEW` with a running service: the word and the steps.
+fn cased(replies: Vec<Reply>) -> Result<(String, String), Box<dyn Error>> {
+    let (made, asked) = scripted(replies)?;
+    let deploy = DeployOrder {
+        version: CASED_NEW.to_owned(),
+        ..order_of(Some("running"))
+    };
+    run_on(&made, &deploy);
+    Ok((ended(&made)?.0, steps(&asked)?))
+}
+
+
+#[test]
+fn every_version_and_id_is_compared_case_included() -> TestResult {
+    let failed_upgrade = |then: Vec<Reply>| -> Vec<Reply> {
+        let before = [
+            shown(CASED_NEW, "nullsoft"),
+            listed(CASED_OLD),
+            exits(INSTALLER_FAILED),
+            listed(CASED_NEW),
+        ];
+        before.into_iter().chain([shown(CASED_OLD, "nullsoft")]).chain(then).collect()
+    };
+    let lower_read_back = failed_upgrade(vec![listed(CASED_NEW), exits(0), listed("1.0-rc")]);
+    let lower_second_list = failed_upgrade(vec![listed("2.0-rc"), exits(0), listed(CASED_OLD)]);
+    let lower_health = vec![
+        shown(CASED_NEW, "nullsoft"),
+        listed(CASED_OLD),
+        exits(0),
+        listed("2.0-rc"),
+        listed("2.0-rc"),
+    ];
+    let lower_present = vec![shown(CASED_NEW, "nullsoft"), listed("2.0-rc"), exits(NOT_AN_UPGRADE), listed("2.0-rc")];
+    let cases = [
+        (lower_read_back, "rollback_failed", "show list install list show list install list"),
+        (lower_second_list, "rollback_failed", "show list install list show list"),
+        (lower_health, "rollback_failed", "show list install list list"),
+        (lower_present, "newer_installed", FAILED_UP_TO_FOUND),
+        (vec![shown("2.0-rc", "nullsoft")], "unknown_version", "show"),
+    ];
+    cases.into_iter().try_for_each(|(replies, word, ran)| -> TestResult {
+        assert_eq!(cased(replies)?, (word.to_owned(), ran.to_owned()));
+        Ok(())
+    })?;
+    let lower_id = String::from_utf8_lossy(SHOW_WIX)
+        .replace("[GitHub.cli]", "[github.cli]")
+        .replace(OLD, CASED_NEW);
+    assert_eq!(cased(vec![text(0, lower_id)])?, ("unknown_package".to_owned(), "show".to_owned()));
+    let row = String::from_utf8_lossy(LIST_NEWER).replace("GitHub.cli", "github.cli");
+    assert_eq!(judge_listed(0, row.as_bytes(), GH), PackageState::Unreadable);
+    let run = DeployState {
+        order: order(AdminKind::DeployPackage, FIRST),
+        package: GH.to_owned(),
+        version: CASED_NEW.to_owned(),
+        installer_type: "nullsoft",
+        previous: Some(CASED_OLD.to_owned()),
+    };
+    ["1.0-rc", "2.0-rc"].into_iter().for_each(|found| {
+        let shown_now = PackageState::Installed(found.to_owned());
+        assert_eq!(way_back(&run, &shown_now, "health_service", Some(0)), Way::Refuse, "{found}");
+    });
     Ok(())
 }
 

@@ -153,6 +153,11 @@ pub type OpenRecordingFn = Arc<
 >;
 
 
+/// What the creation of a recording file answers.
+#[cfg(unix)]
+pub type OpenAnswer = Result<remote_shell::bridge_model::RecordingEnd, remote_shell::recording_files_model::StartFault>;
+
+
 /// One try of a register row close.
 #[cfg(unix)]
 pub type RowFuture<'run> = Pin<Box<dyn Future<Output = Result<(), crate::terminal_bridge::BridgeError>> + Send + 'run>>;

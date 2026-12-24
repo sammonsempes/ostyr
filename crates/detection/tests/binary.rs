@@ -189,10 +189,29 @@ fn finish_collecting(mut running: Running) -> Result<Vec<String>, TestError> {
 }
 
 
+const SECOND: usize = 2;
+
+
+const THIRD: usize = 3;
+
+
+fn replace_in(dir: &Path, name: &str, text: &str) -> TestResult {
+    let staged = dir.join(format!("{name}.staged"));
+    fs::write(&staged, text)?;
+    fs::rename(&staged, dir.join(name))?;
+    Ok(())
+}
+
+
 fn queued_event() -> Queued {
+    named_event("e1")
+}
+
+
+fn named_event(id: &str) -> Queued {
     Queued {
         subject: "events.a".to_owned(),
-        payload: EVENT.as_bytes().to_vec(),
+        payload: EVENT.replace(r#""id":"e1""#, &format!(r#""id":"{id}""#)).into_bytes(),
         extra_headers: 0,
         repeated_values: 0,
         message_ids: Vec::new(),
@@ -299,6 +318,79 @@ fn the_binary_stores_one_alert_under_the_subject_tenant_reloads_on_sighup_and_ex
     let ids: Vec<&str> = reloads.iter().map(|record| field(record, "request_id")).collect();
     assert!(ids.iter().all(|id| id.len() == UUID_TEXT_LENGTH), "{audit:?}");
     assert!(audit.iter().all(|record| field(record, "tenant") == "all"), "{audit:?}");
+    Ok(())
+}
+
+
+fn reload_records(dir: &Path) -> Result<Vec<Value>, TestError> {
+    Ok(json_lines(&dir.join("audit.log"))?
+        .into_iter()
+        .filter(|record| field(record, "action") == "config.reload")
+        .collect())
+}
+
+
+fn parameter(record: &Value, name: &str) -> String {
+    let found = record
+        .get("parameters")
+        .and_then(|parameters| parameters.get(name))
+        .and_then(Value::as_str);
+    found.unwrap_or("missing").to_owned()
+}
+
+
+/// `Image`, which the rule selects on, reads `column` instead of the executable.
+fn image_reads(column: &str) -> String {
+    MAPPING.replace("Image: process.executable", &format!("Image: {column}"))
+}
+
+
+#[test]
+fn a_mapping_edited_alone_is_applied_by_the_watch_and_by_sighup_and_judges_the_next_event() -> TestResult {
+    let dir = tempdir()?;
+    let stub = start_stub(None, |state| state.queue.push_back(queued_event()))?;
+    let path = write_files(dir.path(), stub.port, true)?;
+    let unwatched = tempdir()?;
+    let moved = unwatched.path().join("moved.yaml");
+    fs::write(&moved, image_reads("process.name"))?;
+    let running = spawn_child(&path)?;
+    wait_until(&stub, |state| state.acks.len() == 1)?;
+    replace_in(dir.path(), "mapping.yaml", &image_reads("process.title"))?;
+    wait_for_lines(&running, RELOAD_MARKER, 1)?;
+    lock(&stub.hub).queue.push_back(named_event("e2"));
+    wait_until(&stub, |state| state.acks.len() == SECOND)?;
+    assert_eq!(json_lines(&dir.path().join("alerts.jsonl"))?.len(), 1);
+    let service = fs::read_to_string(&path)?;
+    let old_line = format!("mapping_file: {}/mapping.yaml", dir.path().display());
+    let new_line = format!("mapping_file: {}", moved.display());
+    replace_in(dir.path(), "detection.yaml", &service.replace(&old_line, &new_line))?;
+    wait_for_lines(&running, RELOAD_MARKER, 1)?;
+    fs::write(&moved, MAPPING)?;
+    signal(&running, "-HUP")?;
+    wait_for_lines(&running, RELOAD_MARKER, 1)?;
+    lock(&stub.hub).queue.push_back(named_event("e3"));
+    wait_until(&stub, |state| state.acks.len() == THIRD)?;
+    assert_eq!(json_lines(&dir.path().join("alerts.jsonl"))?.len(), SECOND);
+    signal(&running, "-INT")?;
+    finish(running)?;
+    kill_connections(&stub);
+    let records = reload_records(dir.path())?;
+    let shown: Vec<(String, String)> = records
+        .iter()
+        .map(|record| (parameter(record, "changed_settings"), parameter(record, "origin")))
+        .collect();
+    let origins: Vec<&str> = shown.iter().filter_map(|(_, origin)| origin.rsplit('/').next()).collect();
+    let keys: Vec<&str> = shown.iter().map(|(keys, _)| keys.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            r#"["mapping.mapping.yaml"]"#,
+            r#"["mapping.moved.yaml","mapping.mapping.yaml"]"#,
+            r#"["mapping.moved.yaml"]"#
+        ]
+    );
+    assert_eq!(origins, ["watch", "watch", "sighup"]);
+    assert!(records.iter().all(|record| !record.to_string().contains("process.")), "{records:?}");
     Ok(())
 }
 

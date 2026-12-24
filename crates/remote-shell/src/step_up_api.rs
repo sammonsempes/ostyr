@@ -52,6 +52,18 @@ pub const DEPLOYMENT_STEP_UP_BEGIN_PATH: &str = "/access-requests/deployment/{id
 pub const DEPLOYMENT_STEP_UP_COMPLETE_PATH: &str = "/access-requests/deployment/{id}/step-up/complete";
 
 
+pub const COMMAND_UPDATE_STEP_UP_BEGIN_PATH: &str = "/access-requests/command/update/{id}/step-up/begin";
+
+
+pub const COMMAND_UPDATE_STEP_UP_COMPLETE_PATH: &str = "/access-requests/command/update/{id}/step-up/complete";
+
+
+pub const COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH: &str = "/access-requests/command/change_policy/{id}/step-up/begin";
+
+
+pub const COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH: &str = "/access-requests/command/change_policy/{id}/step-up/complete";
+
+
 pub const OP_STEP_UP_BEGIN: &str = "step_up_begin";
 
 
@@ -128,7 +140,11 @@ pub const PROVIDER_UNAVAILABLE: Refusal = Refusal {
         desktop_step_up_begin,
         desktop_step_up_complete,
         deployment_step_up_begin,
-        deployment_step_up_complete
+        deployment_step_up_complete,
+        command_update_step_up_begin,
+        command_update_step_up_complete,
+        command_change_policy_step_up_begin,
+        command_change_policy_step_up_complete
     ),
     components(schemas(BegunView, CompletedView, OptionsView, PublicKeyView))
 )]
@@ -554,6 +570,146 @@ pub async fn deployment_step_up_complete(
         (identity, session),
         backend,
         (AccessKind::Deployment, Step::Complete),
+        path_id(id),
+        request,
+    )
+    .await
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/access-requests/command/update/{id}/step-up/begin",
+    params(("id" = String, Path, description = "Request id")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The challenge to sign", body = BegunView),
+        (status = 400, description = "A body", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "No such request of this requester, kind and tenant", body = ErrorBody),
+        (status = 429, description = "Too many attempts or ceremonies", body = ErrorBody),
+        (status = 503, description = "No step-up here, or the provider is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn command_update_step_up_begin(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(backend): Extension<AccessBackend>,
+    id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    step_up_entry(
+        app,
+        (identity, session),
+        backend,
+        (AccessKind::Command, Step::Begin),
+        path_id(id),
+        request,
+    )
+    .await
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/access-requests/command/update/{id}/step-up/complete",
+    params(("id" = String, Path, description = "Request id")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The proof is stored", body = CompletedView),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied, or the assertion was refused", body = ErrorBody),
+        (status = 404, description = "No such request of this requester, kind and tenant", body = ErrorBody),
+        (status = 413, description = "Body over 16 KiB", body = ErrorBody),
+        (status = 429, description = "Too many attempts", body = ErrorBody),
+        (status = 503, description = "No step-up here, or the provider is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn command_update_step_up_complete(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(backend): Extension<AccessBackend>,
+    id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    step_up_entry(
+        app,
+        (identity, session),
+        backend,
+        (AccessKind::Command, Step::Complete),
+        path_id(id),
+        request,
+    )
+    .await
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/access-requests/command/change_policy/{id}/step-up/begin",
+    params(("id" = String, Path, description = "Request id")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The challenge to sign", body = BegunView),
+        (status = 400, description = "A body", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "No such request of this requester, kind and tenant", body = ErrorBody),
+        (status = 429, description = "Too many attempts or ceremonies", body = ErrorBody),
+        (status = 503, description = "No step-up here, or the provider is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn command_change_policy_step_up_begin(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(backend): Extension<AccessBackend>,
+    id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    step_up_entry(
+        app,
+        (identity, session),
+        backend,
+        (AccessKind::Command, Step::Begin),
+        path_id(id),
+        request,
+    )
+    .await
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/access-requests/command/change_policy/{id}/step-up/complete",
+    params(("id" = String, Path, description = "Request id")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The proof is stored", body = CompletedView),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied, or the assertion was refused", body = ErrorBody),
+        (status = 404, description = "No such request of this requester, kind and tenant", body = ErrorBody),
+        (status = 413, description = "Body over 16 KiB", body = ErrorBody),
+        (status = 429, description = "Too many attempts", body = ErrorBody),
+        (status = 503, description = "No step-up here, or the provider is unavailable", body = ErrorBody)
+    )
+)]
+pub async fn command_change_policy_step_up_complete(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(session): Extension<Authenticated>,
+    Extension(backend): Extension<AccessBackend>,
+    id: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Response {
+    step_up_entry(
+        app,
+        (identity, session),
+        backend,
+        (AccessKind::Command, Step::Complete),
         path_id(id),
         request,
     )

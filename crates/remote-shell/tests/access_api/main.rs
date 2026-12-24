@@ -39,7 +39,7 @@ const MARKER: &str = "SECRET-MARKER-7f3a";
 const GOOD: &str = r#"{"asset":"host-1","ticket":"INC-1"}"#;
 
 
-const ROUTE_COUNT: usize = 15;
+const ROUTE_COUNT: usize = 19;
 
 
 const YEAR_10000: i64 = 253_402_300_800;

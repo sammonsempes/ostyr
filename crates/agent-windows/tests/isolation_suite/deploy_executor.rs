@@ -70,13 +70,13 @@ pub const SETTLE_LOOKS: u64 = 3_000;
 pub const LOOK_MILLIS: u64 = 100;
 
 
-const PROBE_SECONDS: u64 = 60;
+pub const PROBE_SECONDS: u64 = 60;
 
 
-const INSTALL_SECONDS: u64 = 900;
+pub const INSTALL_SECONDS: u64 = 900;
 
 
-const CAP: usize = 65_536;
+pub const CAP: usize = 65_536;
 
 
 const READ_SECONDS: u64 = 5;

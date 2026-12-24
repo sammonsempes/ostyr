@@ -208,7 +208,7 @@ fn load_refused(_config: &ClickhouseConfig, _iocs: &[Ioc], _feeds: &[FeedConfig]
 }
 
 
-fn unreadable(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn unreadable(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Err(ReadError::MalformedReply)
 }
 
