@@ -469,7 +469,7 @@ fn the_executor_refuses_another_action_a_closed_queue_and_too_many_waiting() -> 
 
 /// A lock environment whose clock only its pauses move, by `step` milliseconds each.
 fn ticking(step: u64) -> (DeployEnv, Arc<AtomicU64>, Arc<AtomicU64>) {
-    let (now, pauses) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (now, pauses) = (Arc::new(AtomicU64::new(isolation::CLOCK_START)), Arc::new(AtomicU64::new(0)));
     let (clock_now, paused_now, counted) = (Arc::clone(&now), Arc::clone(&now), Arc::clone(&pauses));
     let env = DeployEnv {
         clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
@@ -491,7 +491,7 @@ fn the_deploy_waits_for_the_winget_lock_up_to_its_deadline_then_is_lock_busy() -
     let held = try_winget(&round).ok_or("the lock was taken")?;
     assert!(try_winget(&env.winget).is_none());
     assert_eq!(lock_winget(&env).err(), Some(DeployEnd::Settled(Err(WORD_LOCK_BUSY))));
-    assert_eq!(now.load(Ordering::SeqCst), EXPECTED_LOCK_WAIT_MILLIS);
+    assert_eq!(now.load(Ordering::SeqCst) - isolation::CLOCK_START, EXPECTED_LOCK_WAIT_MILLIS);
     assert_eq!(pauses.load(Ordering::SeqCst), LOCK_LOOKS - 1);
     let (frozen, _now, looks) = ticking(0);
     let other = Arc::clone(&frozen.winget);

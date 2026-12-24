@@ -59,7 +59,7 @@ const DEADLINE_MILLIS: u64 = 60_000;
 const PAST_WAIT_CAP_MILLIS: u64 = 40_000;
 
 
-const STARTED: u64 = 77;
+const STARTED: u64 = 10_000_000_000;
 
 
 const BUFFER: usize = 16;

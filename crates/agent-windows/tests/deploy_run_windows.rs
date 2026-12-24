@@ -183,11 +183,11 @@ fn a_silent_child_ends_at_the_deadline_of_the_injected_clock() -> TestResult {
     let clock = || {
         looks.set(looks.get() + 1);
         if looks.get() <= LOOKS_BEFORE {
-            0
+            LATE_IN_THE_SERVICE
         } else if looks.get() <= LOOKS_AT_FAR {
-            FAR
+            LATE_IN_THE_SERVICE + FAR
         } else {
-            TOO_FAR
+            LATE_IN_THE_SERVICE + TOO_FAR
         }
     };
     let ended = run_with(CMD, SILENT, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
@@ -243,7 +243,7 @@ fn a_deadline_ends_the_whole_tree() -> TestResult {
     let directory = tempfile::tempdir()?;
     let held = directory.path().join("held");
     let line = format!("{CMD} /c {SILENT} > {}", held.display());
-    let clock = || if held.exists() { TOO_FAR } else { 0 };
+    let clock = || LATE_IN_THE_SERVICE + if held.exists() { TOO_FAR } else { 0 };
     let ended = run_with(CMD, &line, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
     assert!(matches!(ended, Err(DeployRunError::Deadline)), "{ended:?}");
     assert!(released(&held), "hang guard: the child of the child still holds its file");
@@ -288,7 +288,7 @@ fn a_mutating_step_lets_what_its_program_left_finish() -> TestResult {
     let directory = tempfile::tempdir()?;
     let done = directory.path().join("done");
     let line = leaving(&format!("{LEFT_WORKING} ^& echo x^> {}", done.display()), &directory.path().join("held"));
-    let looks = Cell::new(0);
+    let looks = Cell::new(LATE_IN_THE_SERVICE);
     let clock = || looks.replace(looks.get() + SLOW_TICK);
     let result = run_with(CMD, &line, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock))?;
     assert_eq!((result.exit, result.tree_running), (FLOOD_EXIT, false));
@@ -302,7 +302,7 @@ fn what_never_ends_is_told_and_ended_at_the_bound_and_a_probe_does_not_wait() ->
     let directory = tempfile::tempdir()?;
     let held = directory.path().join("held");
     let line = leaving(SILENT, &held);
-    let looks = Cell::new(0);
+    let looks = Cell::new(LATE_IN_THE_SERVICE);
     let clock = || looks.replace(looks.get() + TICK);
     let result = run_for(
         LONG_SECONDS,

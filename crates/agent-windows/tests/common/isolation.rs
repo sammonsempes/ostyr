@@ -334,6 +334,10 @@ pub fn stage_base(state: &Path) -> Result<StageEnv, Box<dyn std::error::Error>> 
 }
 
 
+/// Where the deployment clocks start: far from zero, so a wait counted from zero is over at once.
+pub const CLOCK_START: u64 = 10_000_000_000;
+
+
 /// A deploy environment with the shipped body, a frozen clock and no pause.
 pub fn deploy_env(state: &Path) -> Arc<DeployEnv> {
     Arc::new(deploy_base(state))
@@ -347,7 +351,7 @@ pub fn deploy_base(state: &Path) -> DeployEnv {
         pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
         winget: agent_windows::types::WingetLock::default(),
         stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        clock: Arc::new(|| 0),
+        clock: Arc::new(|| CLOCK_START),
         pause: Arc::new(|| ()),
         body: unsupported_body,
         run: Arc::new(|_step, _mode, _stop| Err(agent_windows::error::DeployRunError::Deadline)),

@@ -485,7 +485,10 @@ fn a_stop_during_the_settle_wait_ends_it() -> TestResult {
 fn the_settle_wait_lasts_its_seconds_and_no_longer_on_a_frozen_clock() -> TestResult {
     let root = tempdir()?;
     crate::isolation_common::force_logging()?;
-    let (now, pauses) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (now, pauses) = (
+        Arc::new(AtomicU64::new(crate::isolation_common::CLOCK_START)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let (clock_now, paused_now, counted) = (Arc::clone(&now), Arc::clone(&now), Arc::clone(&pauses));
     let env = DeployEnv {
         clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
@@ -518,7 +521,7 @@ fn an_order_settles_before_its_health_check() -> TestResult {
     });
     let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), says(0, b""), last])?;
     let env = Arc::get_mut(&mut made.env.deploy).ok_or("the environment is shared")?;
-    env.clock = Arc::new(move || now.load(Ordering::SeqCst) * LOOK_MILLIS);
+    env.clock = Arc::new(move || crate::isolation_common::CLOCK_START + now.load(Ordering::SeqCst) * LOOK_MILLIS);
     env.pause = Arc::new(move || {
         counted.fetch_add(1, Ordering::SeqCst);
     });
