@@ -123,6 +123,13 @@ const BURST: usize = 600;
 const MARKER_SUBJECT: &str = "marker";
 
 
+const ARRIVED_SUBJECT: &str = "arrived";
+
+
+/// What a session nobody reads holds once it heard one agent tick: the attach and the tick.
+const ATTACH_AND_TICK: usize = 2;
+
+
 const AN_HOUR: Duration = Duration::from_secs(3_600);
 
 
@@ -412,6 +419,23 @@ async fn wait_published(rig: &Rig, count: usize) -> TestResult {
 }
 
 
+/// One agent tick written after the receipts of `sent` messages: the bridge reads its one subscription in order, so whoever hears the tick knows they were read.
+async fn tick_after_receipts(server: &Server, agent: &mut Channel, sent: usize) -> TestResult {
+    until(server, |wire| wire.receipted.len() >= sent).await?;
+    let mut message = vec![1];
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::Tick)?);
+    inject(server, &out_subject(), None, &message)?;
+    Ok(())
+}
+
+
+/// `tick_after_receipts` for a session nobody reads: returns once the tick waits behind the attach.
+async fn receipts_read(rig: &Rig, agent: &mut Channel, queue: &Sender<QueuedItem>, sent: usize) -> TestResult {
+    tick_after_receipts(&rig.server, agent, sent).await?;
+    reached(|| waiting_items(queue) == ATTACH_AND_TICK).await
+}
+
+
 async fn live(rig: &Rig, ends: SessionEnds) -> Result<tokio::task::JoinHandle<CloseReason>, TestError> {
     keep(rig)?;
     let handle = tokio::spawn(run_session(ends));
@@ -522,8 +546,12 @@ async fn a_live_bridge_with_no_browser_ticks_delivers_agent_data_and_never_close
     assert!(matches!(attached.item, AgentItem::Attached));
     let queued = timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     assert!(matches!(&queued.item, AgentItem::Data(bytes) if bytes.as_slice() == b"hello"));
+    tick_after_receipts(&rig.server, &mut agent, 1).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
+    tick_after_receipts(&rig.server, &mut agent, SECOND).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock
         .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
     assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
@@ -537,7 +565,9 @@ async fn an_unjoined_live_bridge_is_abandoned_once_and_closes_its_row() -> TestR
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
     let state = Arc::clone(&ends.wiring.state);
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
+    receipts_read(&rig, &mut agent_channel()?, &queue, 1).await?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert_eq!(state.load(Ordering::SeqCst), STATE_CLOSING);
@@ -558,10 +588,12 @@ async fn an_unjoined_live_bridge_is_abandoned_once_and_closes_its_row() -> TestR
 async fn an_unjoined_live_bridge_whose_agent_ends_in_time_is_recorded_abandoned() -> TestResult {
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
+    let mut agent = agent_channel()?;
+    receipts_read(&rig, &mut agent, &queue, 1).await?;
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
-    let mut agent = agent_channel()?;
     let mut message = vec![1];
     message.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
     inject(&rig.server, &out_subject(), None, &message)?;
@@ -579,15 +611,16 @@ async fn a_recorded_browser_is_never_abandoned() -> TestResult {
     let mut joined = join(&rig.table, TENANT, SESSION)?;
     assert!(start_recording(&joined.state));
     let handle = live(&rig, ends).await?;
-    let mut message = vec![1];
-    message.extend_from_slice(&seal(&mut agent_channel()?.send, &Outgoing::Tick)?);
-    inject(&rig.server, &out_subject(), None, &message)?;
+    let mut agent = agent_channel()?;
+    tick_after_receipts(&rig.server, &mut agent, 1).await?;
     for _attached_then_tick in 0..SECOND {
         timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     }
     rig.clock.store(START + ABANDON_SECONDS, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert_eq!(state.load(Ordering::SeqCst), STATE_RECORDED);
+    tick_after_receipts(&rig.server, &mut agent, SECOND).await?;
+    timeout(HANG_GUARD, joined.items.recv()).await?.ok_or("no item")?;
     rig.clock
         .store(START + ABANDON_SECONDS + remote_shell::frames_model::TICK_DEAD_SECONDS, Ordering::SeqCst);
     assert_eq!(finished(handle).await?, CloseReason::ChannelDead);
@@ -1562,6 +1595,8 @@ struct HeldSession {
     marker: Option<Subscriber>,
     now: Arc<AtomicU64>,
     client: Option<Joined>,
+    bridge: Option<Client>,
+    queue: Sender<QueuedItem>,
     session: Pin<Box<dyn Future<Output = CloseReason>>>,
 }
 
@@ -1584,7 +1619,10 @@ async fn held_session(joined: bool) -> Result<HeldSession, TestError> {
     let read = Arc::clone(&now);
     ends.wiring.clock = Arc::new(move || read.load(Ordering::SeqCst));
     let marker = confirm_subscription(&ends.wiring.client, MARKER_SUBJECT.to_owned(), HANG_GUARD).await?;
+    let (bridge, queue) = (Some(ends.wiring.client.clone()), ends.wiring.items.clone());
     Ok(HeldSession {
+        bridge,
+        queue,
         server,
         agent: agent_channel()?,
         marker: Some(marker),
@@ -1600,6 +1638,31 @@ async fn held_live_session(joined: bool) -> Result<HeldSession, TestError> {
     inject(&held.server, &out_subject(), None, &[0])?;
     published_while_driven(&mut held, 1).await?;
     Ok(held)
+}
+
+
+/// Drives the session until it has read the receipt of its first tick, before the clock of a test passes the receipt limit.
+async fn first_receipt_read(held: &mut HeldSession) -> TestResult {
+    let (server, agent, queue) = (&held.server, &mut held.agent, &held.queue);
+    let heard = async {
+        tick_after_receipts(server, agent, 1).await?;
+        reached(|| waiting_items(queue) == ATTACH_AND_TICK).await
+    };
+    tokio::select! {
+        biased;
+        reason = held.session.as_mut() => Err(format!("the session ended early: {reason:?}").into()),
+        outcome = heard => outcome,
+    }
+}
+
+
+/// Returns once the server holds all the bridge has published: the commands of one connection arrive in order.
+async fn all_arrived(held: &HeldSession) -> TestResult {
+    let arrivals = |wire: &Wire| wire.published.iter().filter(|(on, _body)| on == ARRIVED_SUBJECT).count();
+    let before = arrivals(&lock(&held.server.hub));
+    let bridge = held.bridge.as_ref().ok_or("no bridge client")?;
+    bridge.publish(ARRIVED_SUBJECT, bytes::Bytes::new()).await?;
+    until(&held.server, |wire| arrivals(wire) > before).await
 }
 
 
@@ -1630,6 +1693,7 @@ async fn tick_due_at(held: &HeldSession, seconds: u64) {
 #[tokio::test]
 async fn a_queued_frame_never_beats_the_due_abandon_timer() -> TestResult {
     let mut held = held_live_session(false).await?;
+    first_receipt_read(&mut held).await?;
     queue_frames(&mut held, QUEUED_TICKS).await?;
     tick_due_at(&held, ABANDON_SECONDS).await;
     assert_eq!(timeout(HANG_GUARD, held.session.as_mut()).await?, CloseReason::Abandoned);
@@ -1640,6 +1704,7 @@ async fn a_queued_frame_never_beats_the_due_abandon_timer() -> TestResult {
 #[tokio::test]
 async fn a_queued_frame_never_beats_the_due_end_wait() -> TestResult {
     let mut held = held_live_session(false).await?;
+    first_receipt_read(&mut held).await?;
     tick_due_at(&held, ABANDON_SECONDS).await;
     published_while_driven(&mut held, SECOND).await?;
     queue_frames(&mut held, QUEUED_TICKS).await?;
@@ -1681,6 +1746,7 @@ fn opened_by_the_agent(held: &mut HeldSession) -> Result<Vec<String>, TestError>
 async fn end_of(held: &mut HeldSession) -> Result<CloseReason, TestError> {
     let reason = timeout(HANG_GUARD, held.session.as_mut()).await?;
     drop(held.marker.take());
+    drop(held.bridge.take());
     until(&held.server, |wire| wire.closed == 1).await?;
     Ok(reason)
 }
@@ -1766,6 +1832,7 @@ async fn a_closed_input_is_not_an_end() -> TestResult {
 async fn the_clients_end_wins_over_a_due_timer_and_over_the_agents_own_end() -> TestResult {
     for due in [false, true] {
         let mut held = held_live_session(true).await?;
+        first_receipt_read(&mut held).await?;
         queue_frames(&mut held, QUEUED_TICKS).await?;
         let client = held.client.take().ok_or("no client")?;
         assert!(client.agent_end.send(CloseReason::UserClose).is_ok());
@@ -1855,13 +1922,16 @@ async fn a_joined_bridge_that_never_records_is_abandoned_and_its_row_closed() ->
     let rig = new_rig().await?;
     let ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
     let joined = join(&rig.table, TENANT, SESSION)?;
+    let queue = ends.wiring.items.clone();
     let handle = live(&rig, ends).await?;
     assert_eq!(joined.state.load(Ordering::SeqCst), STATE_JOINED);
+    let mut agent = agent_channel()?;
+    receipts_read(&rig, &mut agent, &queue, 1).await?;
     rig.clock.store(START + PRODUCTION_ABANDON, Ordering::SeqCst);
     wait_published(&rig, SECOND).await?;
     assert!(!start_recording(&joined.state));
     let mut message = vec![1];
-    message.extend_from_slice(&seal(&mut agent_channel()?.send, &Outgoing::End { reason: 0 })?);
+    message.extend_from_slice(&seal(&mut agent.send, &Outgoing::End { reason: 0 })?);
     inject(&rig.server, &out_subject(), None, &message)?;
     assert_eq!(finished(handle).await?, CloseReason::Abandoned);
     assert_eq!(timeout(HANG_GUARD, joined.client_end).await??, CloseReason::Abandoned);
@@ -2035,6 +2105,7 @@ async fn input_waits_for_receipts_and_is_not_lost() -> TestResult {
     for receipts in 0..=behind {
         published_while_driven(&mut held, IN_THE_WINDOW + receipts).await?;
         agent_ticks_heard(&mut held, FLOOD_TICKS).await?;
+        all_arrived(&held).await?;
         assert_eq!(sent_by(&held.server, SESSION), IN_THE_WINDOW + receipts);
         assert_eq!(waiting_input(&held)?, behind - receipts);
         inject(&held.server, &out_subject(), None, RECEIPT)?;
@@ -2072,7 +2143,7 @@ async fn a_closed_window_stops_nothing_else() -> TestResult {
 
     let mut late = stalled_session().await?;
     tick_due_at(&late, RECEIPT_LIMIT).await;
-    assert_eq!(timeout(HANG_GUARD, late.session.as_mut()).await?, CloseReason::ChannelDead);
+    assert_eq!(end_of(&mut late).await?, CloseReason::ChannelDead);
     assert_eq!(sent_by(&late.server, SESSION), IN_THE_WINDOW);
     Ok(())
 }

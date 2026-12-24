@@ -41,6 +41,7 @@ pub struct Wire {
     pub refusing: bool,
     pub mute: bool,
     pub withheld: Vec<String>,
+    pub receipted: Vec<String>,
 }
 
 
@@ -121,8 +122,9 @@ fn step(reader: &mut BufReader<TcpStream>, socket: &Arc<Mutex<TcpStream>>, hub: 
 fn answer_as_the_gateway(hub: &Hub, subject: &str) {
     let held = lock(hub).withheld.iter().any(|session| subject.ends_with(session.as_str()));
     if let Some(rest) = subject.strip_prefix("shell.in.").filter(|_rest| !held) {
-        if let Err(error) = echo_to_subscribers(hub, &format!("shell.out.{rest}"), RECEIPT) {
-            tracing::debug!(%error, "the platform left before its receipt");
+        match echo_to_subscribers(hub, &format!("shell.out.{rest}"), RECEIPT) {
+            Ok(()) => lock(hub).receipted.push(subject.to_owned()),
+            Err(error) => tracing::debug!(%error, "the platform left before its receipt"),
         }
     }
 }
