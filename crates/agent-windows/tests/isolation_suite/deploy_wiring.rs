@@ -226,6 +226,46 @@ fn deploy_until_settled<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, executor
 }
 
 
+/// Orders a deploy only if the start has already told what it found in the state file.
+fn deploy_if_the_cut_run_is_told<'a>(
+    agent: &'a AgentFile,
+    _dirs: &'a SpoolDirs,
+    executors: &'a Executors<'a>,
+    _config: &'a SessionConfig,
+) -> Boxed<'a> {
+    let told = text_of(&agent.state_file.with_file_name("audit-log")).contains("command.deploy.interrupted");
+    Box::pin(async move {
+        if told {
+            hand_over(executors);
+            let settled = until("the order never settled", || text_of(&agent.spool_file).contains("deploy_package")).await;
+            tracing::debug!(settled = settled.is_ok(), "the order after the start");
+        }
+        1
+    })
+}
+
+
+#[test]
+fn the_start_tells_a_cut_run_before_any_order_can_reach_the_executor() -> TestResult {
+    let root = tempdir()?;
+    let made = release::site(root.path())?;
+    fs::write(made.state.join("deploy-state"), "7 sensitive 21 Git.Git 2.56.1 inno -\n")?;
+    let ended = run_agent(
+        &made,
+        (|_request, _sink| Ok(RunEnd::Done), a_short_pace),
+        deploy_if_the_cut_run_is_told,
+        Box::pin(std::future::pending()),
+        deploy_body,
+    )?;
+    assert!(matches!(ended, Err(ServeError::RoundCap)), "{ended:?}");
+    assert!(
+        text_of(&made.spool).contains("deploy_package"),
+        "the start had told nothing before the session"
+    );
+    Ok(())
+}
+
+
 #[test]
 fn the_shipped_body_runs_through_the_service_start_and_names_a_missing_winget() -> TestResult {
     let root = tempdir()?;

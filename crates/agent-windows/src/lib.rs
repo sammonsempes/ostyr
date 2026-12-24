@@ -11,6 +11,7 @@ pub mod defender;
 pub mod defender_parse;
 pub mod defender_run;
 pub mod deploy;
+pub mod deploy_interrupted;
 pub mod deploy_run;
 pub mod deploy_show;
 pub mod deploy_slot;

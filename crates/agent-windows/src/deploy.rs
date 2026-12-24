@@ -7,9 +7,9 @@ use crate::deploy_show::{parse_show, Shown};
 use crate::deploy_slot::{install_end, lock_winget, note, DeployEnd, DeployEnv, DeployOrder, DeployTrail};
 use crate::deploy_state::{create_deploy_state, DeployState};
 use crate::deploy_words::{
-    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DOWNLOAD_FAILED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_INSTALL_FAILED,
-    WORD_NEWER_INSTALLED, WORD_NO_APPLICABLE_INSTALLER, WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE, WORD_SERVICE_NAME_REFUSED,
-    WORD_SHOW_UNREADABLE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WRONG_MANAGER,
+    WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_DOWNLOAD_FAILED, WORD_HEALTH_SERVICE, WORD_HEALTH_VERSION, WORD_INSTALL_DEADLINE,
+    WORD_INSTALL_FAILED, WORD_NEWER_INSTALLED, WORD_NO_APPLICABLE_INSTALLER, WORD_PREVIOUS_UNREADABLE, WORD_PROTECTED_PACKAGE,
+    WORD_SERVICE_NAME_REFUSED, WORD_SHOW_UNREADABLE, WORD_UNKNOWN_PACKAGE, WORD_UNKNOWN_VERSION, WORD_WRONG_MANAGER,
 };
 use crate::desktop_unit::READ_DEADLINE_SECONDS;
 use crate::error::DeployRunError;
@@ -328,12 +328,29 @@ fn install_recorded(run: &Run<'_>, installer_type: &'static str, previous: Optio
     create_deploy_state(&env.state_dir, env.protect, &state).map_err(failed)?;
     trail.state_created.set(true);
     (trail.announce)(&state).then_some(()).ok_or(failed(WORD_APPLY_FAILED))?;
-    install(run, installer_type)?;
-    settle(env, u64::from(deploy.settle_seconds))?;
-    (package_state(run)? == PackageState::Installed(state.version))
+    match install(run, installer_type) {
+        Err(end) if end == failed(WORD_INSTALL_DEADLINE) => check_health(run).map_err(after_deadline),
+        installed => installed.and_then(|()| check_health(run)),
+    }
+}
+
+
+/// The settle wait, then what the machine shows: exactly the commanded version, and the service running.
+fn check_health(run: &Run<'_>) -> Result<(), DeployEnd> {
+    settle(run.env, u64::from(run.deploy.settle_seconds))?;
+    (package_state(run)? == PackageState::Installed(run.deploy.version.clone()))
         .then_some(())
         .ok_or(failed(WORD_HEALTH_VERSION))?;
     check_service(run)
+}
+
+
+/// Windows Installer may finish after the job is ended, or never have started: only a healthy machine makes the order a success.
+fn after_deadline(end: DeployEnd) -> DeployEnd {
+    match end {
+        DeployEnd::Stopped => DeployEnd::Stopped,
+        DeployEnd::Settled(_) => failed(WORD_INSTALL_DEADLINE),
+    }
 }
 
 

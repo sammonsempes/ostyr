@@ -327,6 +327,10 @@ pub type DeployTreeFn<'a> = dyn Fn() -> Result<usize, sys_windows::types::Consol
 pub type DeployExitFn<'a> = dyn FnMut(std::time::Duration) -> Result<Option<u32>, sys_windows::types::ConsoleError> + 'a;
 
 
+/// The number of names of an open file (production: `deploy_state::held_links`).
+pub type LinksFn = fn(&std::fs::File) -> std::io::Result<u64>;
+
+
 /// Held by whoever runs winget: the round, which never waits for it, or the deploy thread.
 pub type WingetLock = std::sync::Arc<std::sync::Mutex<()>>;
 

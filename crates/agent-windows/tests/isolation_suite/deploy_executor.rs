@@ -7,6 +7,7 @@ use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_command::model::{KeyClass, PackageManager};
 use agent_windows::deploy::deploy_body;
+use agent_windows::deploy_interrupted::settle_interrupted;
 use agent_windows::deploy_run::{CaptureMode, DeployStep, StepResult};
 use agent_windows::deploy_slot::{begin_deploy, run_deploy, DeployEnd, DeployEnv, DeployOrder, DeployTrail};
 use agent_windows::deploy_state::{create_deploy_state, DeployState};
@@ -27,10 +28,10 @@ use sys_windows::types::{ConsoleError, ProtectedDir, ServiceError, ServiceInfo, 
 use tempfile::tempdir;
 
 
-const SHOW_WIX: &[u8] = include_bytes!("../fixtures/winget-show-wix.bin");
+pub const SHOW_WIX: &[u8] = include_bytes!("../fixtures/winget-show-wix.bin");
 
 
-const LIST_ABSENT: &[u8] = include_bytes!("../fixtures/winget-list-absent.bin");
+pub const LIST_ABSENT: &[u8] = include_bytes!("../fixtures/winget-list-absent.bin");
 
 
 /// 2.108.0 installed.
@@ -38,7 +39,7 @@ const LIST_NEWER: &[u8] = include_bytes!("../fixtures/winget-list-current.bin");
 
 
 /// 2.107.0 installed, the version `SHOW_WIX` resolves.
-const LIST_WANTED: &[u8] = include_bytes!("../fixtures/winget-list-old.bin");
+pub const LIST_WANTED: &[u8] = include_bytes!("../fixtures/winget-list-old.bin");
 
 
 const GH: &str = "GitHub.cli";
@@ -47,13 +48,13 @@ const GH: &str = "GitHub.cli";
 const WANTED: &str = "2.107.0";
 
 
-const NO_PACKAGE: u32 = 0x8A15_0014;
+pub const NO_PACKAGE: u32 = 0x8A15_0014;
 
 
 const NOT_AN_UPGRADE: u32 = 0x8A15_002B;
 
 
-const STATE: &str = "deploy-state";
+pub const STATE: &str = "deploy-state";
 
 
 const MARKER: &[u8] = b"PEERBYTES";
@@ -92,7 +93,10 @@ const SIGNATURE_BYTES: usize = 64;
 const UNKNOWN_STATE: u32 = 8;
 
 
-fn result(exit: u32, output: &[u8]) -> StepResult {
+const LEN_TWO: usize = 2;
+
+
+pub fn result(exit: u32, output: &[u8]) -> StepResult {
     StepResult {
         exit,
         head: SecretSlice::from(output.to_vec()),
@@ -103,7 +107,7 @@ fn result(exit: u32, output: &[u8]) -> StepResult {
 }
 
 
-fn says(exit: u32, output: &'static [u8]) -> Reply {
+pub fn says(exit: u32, output: &'static [u8]) -> Reply {
     Box::new(move |_stop| Ok(result(exit, output)))
 }
 
@@ -151,7 +155,7 @@ fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadE
 
 
 /// A site whose winget runs are `replies` in order; a run past the last one fails.
-fn scripted(replies: Vec<Reply>) -> Result<(Site, Asked), Box<dyn std::error::Error>> {
+pub fn scripted(replies: Vec<Reply>) -> Result<(Site, Asked), Box<dyn std::error::Error>> {
     let asked: Asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&asked);
     let script = Mutex::new(VecDeque::from(replies));
@@ -191,13 +195,13 @@ fn deploy_of(version: &str, service: Option<&str>) -> DeployOrder {
 }
 
 
-fn run_on(made: &Site, deploy: &DeployOrder) {
+pub fn run_on(made: &Site, deploy: &DeployOrder) {
     run_deploy(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes), deploy);
 }
 
 
 /// The steps that ran, by their first word.
-fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
+pub fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
     let list = asked.lock().map_err(|_poisoned| "poisoned")?;
     let words: Vec<&str> = list
         .iter()
@@ -207,7 +211,7 @@ fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 
-fn records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+pub fn records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     Ok(text_of(&made.log_path).lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
 }
 
@@ -240,7 +244,7 @@ fn settled(replies: Vec<Reply>, deploy: &DeployOrder) -> Result<(String, String,
 }
 
 
-fn wanted() -> DeployOrder {
+pub fn wanted() -> DeployOrder {
     deploy_of(WANTED, None)
 }
 
@@ -414,7 +418,6 @@ fn a_failed_install_has_its_word_and_no_health_check() -> TestResult {
     let cases: Vec<(Reply, &str, &str)> = vec![
         (says(NOT_AN_UPGRADE, b""), "newer_installed", "install=0x8A15002B"),
         (says(1, b""), "install_failed", "install=0x00000001"),
-        (fails(DeployRunError::Deadline), "install_deadline", "install=deadline"),
         (fails(job_error()), "install_failed", "install=no_exit_code"),
     ];
     cases.into_iter().try_for_each(|(install, word, note)| -> TestResult {
@@ -423,6 +426,68 @@ fn a_failed_install_has_its_word_and_no_health_check() -> TestResult {
         assert!(notes.ends_with(note), "{notes}");
         Ok(())
     })
+}
+
+
+/// One order whose install ends at its deadline, then these runs of `list`.
+fn past_the_deadline(after: Vec<Reply>, service: Option<&str>) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let before = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), fails(DeployRunError::Deadline)];
+    settled(before.into_iter().chain(after).collect(), &deploy_of(WANTED, service))
+}
+
+
+#[test]
+fn an_install_past_its_deadline_is_a_success_only_when_the_machine_shows_it_healthy() -> TestResult {
+    let cases: Vec<(Reply, Option<&str>, &str)> = vec![
+        (says(0, LIST_WANTED), None, "ok"),
+        (says(0, LIST_WANTED), Some("running"), "ok"),
+        (says(0, LIST_WANTED), Some("stopped"), "install_deadline"),
+        (says(0, LIST_NEWER), None, "install_deadline"),
+        (says(NO_PACKAGE, LIST_ABSENT), None, "install_deadline"),
+        (says(0, b"garbage"), None, "install_deadline"),
+        (fails(DeployRunError::Deadline), None, "install_deadline"),
+    ];
+    cases.into_iter().try_for_each(|(after, service, word)| -> TestResult {
+        let (reason, notes, ran) = past_the_deadline(vec![after, says(0, LIST_WANTED)], service)?;
+        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert!(notes.contains(" install=deadline list="), "{notes}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_stop_after_the_deadline_is_a_stop() -> TestResult {
+    let replies = vec![
+        says(0, SHOW_WIX),
+        says(NO_PACKAGE, LIST_ABSENT),
+        fails(DeployRunError::Deadline),
+        fails(DeployRunError::Stopped),
+    ];
+    let (made, _asked) = scripted(replies)?;
+    run_on(&made, &wanted());
+    assert_eq!(text_of(&made.spool), "");
+    assert!(made.root.path().join(STATE).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_lost_outcome_line_keeps_the_state_file_and_the_next_start_reports_the_order() -> TestResult {
+    let replies = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), says(1, b"")];
+    let (made, _asked) = scripted(replies)?;
+    fs::create_dir(&made.spool)?;
+    run_on(&made, &wanted());
+    assert_eq!(records(&made)?.len(), LEN_TWO);
+    assert_eq!(text_of(&made.root.path().join(STATE)), "11 sensitive 21 GitHub.cli 2.107.0 wix -\n");
+    settle_interrupted(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes));
+    assert!(made.root.path().join(STATE).exists(), "a start whose line is lost too keeps the file");
+    fs::remove_dir(&made.spool)?;
+    settle_interrupted(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes));
+    let line = line_for(&made, "deploy_package", FIRST).ok_or("no line")?;
+    assert_eq!(line.pointer("/agent/command/reason"), Some(&json!("interrupted")));
+    assert!(!made.root.path().join(STATE).exists());
+    Ok(())
 }
 
 

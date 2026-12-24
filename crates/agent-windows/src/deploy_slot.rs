@@ -1,11 +1,13 @@
 //! The single deploy slot, the thread that holds it and the winget lock it shares with the rounds: the admin worker claims, starts and returns.
 
-use crate::deploy_state::{forget_deploy_state, previous_text, DeployState};
-use crate::deploy_words::{WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_UNSUPPORTED};
+use crate::deploy_state::{forget_deploy_state, previous_text, DeployState, DEPLOY_STATE_FILE};
+use crate::deploy_words::{
+    WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_INTERRUPTED, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_UNSUPPORTED,
+};
 use crate::dispatch::{command_entry, finish_order, queue_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_DECLARED_KEYS};
 use crate::error::DeployRunError;
 use crate::outcome::OutcomeSink;
-use crate::types::{ClockFn, DeployBodyFn, DeployStepFn, HookFn, LocateFn, ProtectFn, ServiceReadFn, WingetLock};
+use crate::types::{ClockFn, DeployBodyFn, DeployStepFn, HookFn, LinksFn, LocateFn, OpenFn, ProtectFn, ServiceReadFn, WingetLock};
 use crate::update_stage::{audit_logged, entry_exists, settle_with, StageEnv, PENDING_FILE, UPDATE_DIR};
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
@@ -38,6 +40,13 @@ pub const STARTED_DEPLOY_ACTION: &str = "command.deploy.started";
 
 
 pub const STARTED_DEPLOY_RESULT: &str = "started";
+
+
+/// The record of a run the end of the service cut, or of a state file that tells no run, written at the next start.
+pub const INTERRUPTED_DEPLOY_ACTION: &str = "command.deploy.interrupted";
+
+
+const INTERRUPTED_RESULT: &str = "failed";
 
 
 /// How long the deploy thread waits for a round that is running winget.
@@ -85,6 +94,8 @@ pub struct DeployEnv {
     pub locate: LocateFn,
     pub service: ServiceReadFn,
     pub protect: ProtectFn,
+    pub open: OpenFn,
+    pub links: LinksFn,
 }
 
 
@@ -247,8 +258,8 @@ pub fn accepted_entry(context: &ReloadContext, deploy: &DeployOrder) -> NewEntry
 }
 
 
-/// The record written before the installer runs: the fields of the state file, each checked by its grammar.
-pub fn started_deploy_entry(context: &ReloadContext, state: &DeployState) -> NewEntry {
+/// The fields of the state file, each checked by its grammar.
+fn state_fields(state: &DeployState) -> String {
     let previous = previous_text(state);
     let DeployState {
         package,
@@ -256,8 +267,48 @@ pub fn started_deploy_entry(context: &ReloadContext, state: &DeployState) -> New
         installer_type,
         ..
     } = state;
-    let target = format!("package={package} version={version} installer={installer_type} previous={previous}");
-    intent_entry(context, state.order.sequence, (STARTED_DEPLOY_ACTION, STARTED_DEPLOY_RESULT), target)
+    format!("package={package} version={version} installer={installer_type} previous={previous}")
+}
+
+
+/// The record written before the installer runs.
+pub fn started_deploy_entry(context: &ReloadContext, state: &DeployState) -> NewEntry {
+    let step = (STARTED_DEPLOY_ACTION, STARTED_DEPLOY_RESULT);
+    intent_entry(context, state.order.sequence, step, state_fields(state))
+}
+
+
+fn cut_entry(context: &ReloadContext, sequence: u64, reason: &str, justification: Option<String>) -> NewEntry {
+    let step = (INTERRUPTED_DEPLOY_ACTION, INTERRUPTED_RESULT);
+    NewEntry {
+        outcome: Outcome::Failure,
+        parameters: [("result", INTERRUPTED_RESULT), ("reason", reason)]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+        justification,
+        ..intent_entry(context, sequence, step, String::new())
+    }
+}
+
+
+/// The record of an interrupted run: what the owner needs to look at the package by hand.
+pub fn interrupted_entry(context: &ReloadContext, state: &DeployState) -> NewEntry {
+    cut_entry(context, state.order.sequence, WORD_INTERRUPTED, Some(state_fields(state)))
+}
+
+
+/// The record of a state file that tells no run, with the sequence when the file still names an order.
+pub fn corrupt_entry(context: &ReloadContext, named: Option<AdminOrder>) -> NewEntry {
+    let entry = |sequence| cut_entry(context, sequence, WORD_STATE_CORRUPT, None);
+    named.map_or_else(
+        || NewEntry {
+            target: DEPLOY_STATE_FILE.to_owned(),
+            request_id: format!("command-{DEPLOY_STATE_FILE}"),
+            ..entry(0)
+        },
+        |order| entry(order.sequence),
+    )
 }
 
 
@@ -272,7 +323,7 @@ pub fn settled_entry(context: &ReloadContext, order: AdminOrder, result: Result<
 }
 
 
-/// What the deploy thread runs: the body, the settled audit record, the outcome line, then the end of the state file this run created; a stopped body leaves the file to the next start and writes nothing.
+/// What the deploy thread runs: the body, the settled audit record, the outcome line, then the end of the state file this run created; a stopped body or a lost line leaves the file to the next start.
 pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), deploy: &DeployOrder) {
     let (audit, context, _outcomes) = sinks;
     let sequence = deploy.order.sequence;
@@ -286,13 +337,9 @@ pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &Out
         DeployEnd::Settled(result) => {
             let word = result.err().unwrap_or(WORD_OK);
             info!(sequence, word, "deploy settled");
-            settle_with(
-                sinks,
-                deploy.order,
-                settled_entry(context, deploy.order, result, &trail.notes.take()),
-                result,
-            );
-            if trail.state_created.get() {
+            let entry = settled_entry(context, deploy.order, result, &trail.notes.take());
+            let reported = settle_with(sinks, deploy.order, entry, result);
+            if trail.state_created.get() && reported {
                 forget_deploy_state(&env.state_dir, env.protect);
             }
         }
