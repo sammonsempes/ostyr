@@ -1,9 +1,10 @@
-//! The liveness file of `ostyr-intel`: touched only after a round whose stored read, feeds and load all succeeded, and every heartbeat period of the pause that follows.
+//! The liveness file of `ostyr-intel`: touched only while the last feed round succeeded and the retro thread is neither failed, stuck nor ended.
 
 use crate::config::FeedsFile;
 use crate::limits::MAX_INTERVAL_SECONDS;
+use crate::retro_thread::{log_retro_change, retro_allows, RetroHealth};
 use crate::round::{RoundReport, STORED_UNREADABLE};
-use crate::types::StopWaitFn;
+use crate::types::{RetroProbeFn, StopWaitFn};
 use core_config::heartbeat::{beat, check_heartbeat_path, HeartbeatState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -26,12 +27,13 @@ pub enum Health {
 }
 
 
-/// The heartbeat file of the service, the state of its touches and the health of the last round; no path means no heartbeat.
+/// The heartbeat file of the service, the state of its touches, the health of the last round and of the retro thread; no path means no heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub touch: HeartbeatState,
     pub health: Health,
+    pub retro: RetroHealth,
 }
 
 
@@ -50,6 +52,7 @@ pub fn heartbeat_for(path: Option<PathBuf>) -> Heartbeat {
         path,
         touch: HeartbeatState::default(),
         health: Health::NotReadYet,
+        retro: RetroHealth::Absent,
     }
 }
 
@@ -87,9 +90,16 @@ pub fn log_change(before: Health, after: Health) {
 }
 
 
-/// One touch of the heartbeat file while the health is `Healthy`; a failure is logged on change, counted, and never stops the service.
+/// Adopts the retro health read now and logs its change, whatever the feed health and with or without a path.
+pub fn adopt_retro(heartbeat: &mut Heartbeat, next: RetroHealth) {
+    log_retro_change(heartbeat.retro, next);
+    heartbeat.retro = next;
+}
+
+
+/// One touch of the heartbeat file while the health is `Healthy` and the retro allows it; a failure is logged on change, counted, and never stops the service.
 pub fn touch_if_healthy(heartbeat: &mut Heartbeat) {
-    if let (Some(path), Health::Healthy) = (&heartbeat.path, heartbeat.health) {
+    if let (Some(path), Health::Healthy, true) = (&heartbeat.path, heartbeat.health, retro_allows(heartbeat.retro)) {
         heartbeat.touch = beat(path, SystemTime::now(), heartbeat.touch);
     }
 }
@@ -115,14 +125,20 @@ pub fn pause_of(health: Health, left: Duration) -> Duration {
 }
 
 
-/// One slice of the pause: `None` once it is spent.
-pub fn pause_step(wait: &StopWaitFn, remaining: Option<Duration>, heartbeat: &mut Heartbeat) -> ControlFlow<(), Option<Duration>> {
+/// One slice of the pause, the retro health read again after it: `None` once it is spent.
+pub fn pause_step(
+    wait: &StopWaitFn,
+    retro: &RetroProbeFn,
+    remaining: Option<Duration>,
+    heartbeat: &mut Heartbeat,
+) -> ControlFlow<(), Option<Duration>> {
     match remaining {
         Some(rest) => {
             let step = rest.min(Duration::from_secs(HEARTBEAT_PERIOD_SECONDS));
             if wait(step) {
                 ControlFlow::Break(())
             } else {
+                adopt_retro(heartbeat, retro());
                 touch_if_healthy(heartbeat);
                 let left = rest.saturating_sub(step);
                 ControlFlow::Continue(Some(left).filter(|duration| !duration.is_zero()))
@@ -134,9 +150,9 @@ pub fn pause_step(wait: &StopWaitFn, remaining: Option<Duration>, heartbeat: &mu
 
 
 /// Waits `total` in slices of at most one heartbeat period, touching after each one while healthy; the answer is whether a stop came (a zero pause still asks once).
-pub fn pause_beating(wait: &StopWaitFn, total: Duration, heartbeat: &mut Heartbeat) -> bool {
+pub fn pause_beating(wait: &StopWaitFn, retro: &RetroProbeFn, total: Duration, heartbeat: &mut Heartbeat) -> bool {
     (0..MAX_PAUSE_STEPS)
-        .try_fold(Some(total), |remaining, _| pause_step(wait, remaining, heartbeat))
+        .try_fold(Some(total), |remaining, _| pause_step(wait, retro, remaining, heartbeat))
         .is_break()
 }
 

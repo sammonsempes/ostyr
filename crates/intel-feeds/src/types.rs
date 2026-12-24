@@ -9,18 +9,26 @@ use crate::misp::TlpReading;
 use crate::model::{FeedSummary, Ioc, IocType, RawEntry};
 use crate::read::ReadError;
 use crate::retro::{RetroError, RetroReply, RetroRequest, RetroRun, RetroSettings};
+use crate::retro_store::RetroStore;
+#[cfg(unix)]
+use crate::retro_thread::RetroHealth;
 use crate::taxii::PollOutcome;
 use alerts::error::StoreError;
 use alerts::model::Alert;
+#[cfg(unix)]
+use core_config::signal::SignalGuard;
 use core_pg::scope::TenantScope;
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, BufRead};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::runtime::Runtime;
 use ureq::http::StatusCode;
 
 
@@ -73,7 +81,24 @@ pub type RefusalFn = fn(StatusCode, Option<u32>) -> Option<RetroError>;
 pub type AlertInsertFn<'a> = dyn Fn(&TenantScope, &[Alert]) -> Result<usize, StoreError> + 'a;
 
 
-pub type RunRetroFn<'a> = dyn Fn(&RetroSettings, OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+/// Builds the runtime of one PostgreSQL step.
+pub type RuntimeFn = fn() -> io::Result<Runtime>;
+
+
+pub type StoreFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, StoreError>> + 'a>>;
+
+
+/// Everything one PostgreSQL step does under its deadline: connect, migrations, insert.
+pub type StoreWorkFn = for<'a> fn(&'a RetroStore, &'a TenantScope, &'a [Alert]) -> StoreFuture<'a>;
+
+
+/// The settings, the operator's ignored networks, the window start and end, and the end of the previous good window.
+pub type RunRetroFn<'a> =
+    dyn Fn(&RetroSettings, &[String], OffsetDateTime, OffsetDateTime, Option<OffsetDateTime>) -> Result<RetroRun, RetroError> + 'a;
+
+
+/// One retro run over the real sender it is given.
+pub type RetroCallFn<'a> = dyn Fn(&RetroSendFn) -> Result<RetroRun, RetroError> + 'a;
 
 
 pub type WaitFn<'a> = dyn Fn(Duration) + 'a;
@@ -81,6 +106,17 @@ pub type WaitFn<'a> = dyn Fn(Duration) + 'a;
 
 /// Run once when the loop ends, before the reload gate is taken.
 pub type EndFn<'a> = dyn Fn() + 'a;
+
+
+/// An edge a second thread of the service shares.
+pub type SharedClockFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+
+/// The time since a fixed origin, never set back.
+pub type SharedUptimeFn = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+
+pub type SharedWaitFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
 
 pub type StopFn<'a> = dyn Fn() -> bool + 'a;
@@ -102,6 +138,16 @@ pub type CursorKey = (String, String);
 
 /// The `added_after` cursor of each TAXII source by its whole configuration, in memory only.
 pub type Cursors = BTreeMap<CursorKey, OffsetDateTime>;
+
+
+/// Reads the health of the retro thread now.
+#[cfg(unix)]
+pub type RetroProbeFn<'a> = dyn Fn() -> RetroHealth + 'a;
+
+
+/// Opens the wait a stop signal ends, with the guard of its signal stream (`None` when it has none).
+#[cfg(unix)]
+pub type OpenStopFn = dyn Fn() -> io::Result<(Box<StopWaitFn<'static>>, Option<SignalGuard>)> + Send + Sync;
 
 
 /// Waits at most the duration and answers true when a stop was requested.
