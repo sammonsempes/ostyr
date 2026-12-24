@@ -2245,6 +2245,9 @@ async fn the_running_agent_probes_and_lists_the_interfaces_of_the_system_root() 
 }
 
 
+const DEPLOY_ISSUED_AT: u64 = 5;
+
+
 const DEPLOY_LINE_POLLS: u64 = 12_000;
 
 
@@ -2262,26 +2265,28 @@ fn deploy_lines(dir: &std::path::Path) -> Vec<String> {
 
 
 #[tokio::test]
-async fn a_deploy_order_through_the_production_entry_ends_unsupported_with_one_record_and_one_line() -> TestResult {
+async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles_once() -> TestResult {
     let _log = scoped_logging();
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
+    fs::write(dir.path().join(crate::deploy_machine::NAMES), "tree-puzzle\ntree\n")?;
+    fs::write(dir.path().join(crate::deploy_machine::SERVICE), "active\n")?;
     let answer: agent_linux::types::HealthHookFn = Box::new(|executors| {
         let command = agent_command::model::Command {
             key_id: "k".to_owned(),
             key_class: agent_command::model::KeyClass::Sensitive,
             agent_id: "a1".to_owned(),
             tenant: "t1".to_owned(),
-            issued_at: 0,
-            expires_at: 1,
+            issued_at: DEPLOY_ISSUED_AT,
+            expires_at: DEPLOY_ISSUED_AT + 1,
             sequence: 1,
             nonce: [0; agent_command::model::NONCE_LENGTH],
             action: agent_command::model::Action::DeployPackage {
                 manager: agent_command::model::PackageManager::Apt,
                 package: "tree".to_owned(),
                 version: "2.1.1-2".to_owned(),
-                service: None,
-                settle_seconds: 0,
+                service: Some("tree.service".to_owned()),
+                settle_seconds: 1,
             },
         };
         let admitted = executors.deploy.is_some_and(|execute| execute(command).is_ok());
@@ -2305,6 +2310,7 @@ async fn a_deploy_order_through_the_production_entry_ends_unsupported_with_one_r
             update: UpdateInjection {
                 unit_run: unit_reads_inactive,
                 answer,
+                deploy_run: crate::deploy_machine::machine_run,
                 ..agent_linux::app::production_update()
             },
         },
@@ -2322,11 +2328,21 @@ async fn a_deploy_order_through_the_production_entry_ends_unsupported_with_one_r
     assert_eq!(lines.len(), 1);
     assert!(lines
         .iter()
-        .all(|line| line.contains("\"reason\":\"unsupported\"") && line.contains("\"key_class\":\"sensitive\"")));
+        .all(|line| line.contains("\"reason\":\"ok\"") && line.contains("\"key_class\":\"sensitive\"")));
+    let wanted = [
+        crate::deploy_machine::names_call("tree"),
+        crate::deploy_machine::record_call("tree"),
+        crate::deploy_machine::install_call("tree=2.1.1-2"),
+        crate::deploy_machine::record_call("tree"),
+        crate::deploy_machine::service_call("tree.service"),
+    ];
+    assert_eq!(crate::deploy_machine::calls(dir.path()), wanted);
+    let state = fs::read_to_string(dir.path().join(crate::deploy_machine::SEEN_STATE))?;
+    assert_eq!(state, "1 sensitive 5 tree 2.1.1-2 -\n");
     let audit = fs::read_to_string(dir.path().join("linux-audit"))?;
     let rows: Vec<&str> = audit.lines().filter(|line| line.contains("\"command.deploy_package\"")).collect();
     assert_eq!(rows.len(), 1);
-    assert!(rows.iter().all(|row| row.contains("unsupported") && row.contains("sequence 1")));
+    assert!(rows.iter().all(|row| row.contains("\"result\":\"ok\"") && row.contains("sequence 1")));
     assert!(rows.iter().all(|row| row.contains("\"tenant\":\"t1\"")));
     Ok(())
 }

@@ -561,6 +561,23 @@ pub type DesktopWorker<'env> = Pin<Box<dyn Future<Output = Result<u64, SourceErr
 pub type StartFn = fn(&Path, u32) -> Option<u64>;
 
 
-/// What the deploy thread runs for one order: success, or a word of `deploy_words`; a test double passes its own function.
+/// How a deploy ended: a success with its audit note (`ok` or `already_installed`), or a failure word of `deploy_words`.
 #[cfg(target_os = "linux")]
-pub type DeployBodyFn = fn(&crate::deploy_slot::DeployEnv, &crate::deploy_slot::DeployOrder) -> Result<(), &'static str>;
+pub type DeployEnded = Result<&'static str, &'static str>;
+
+
+/// What the deploy thread runs for one order; none when nothing was run and nothing may be reported. A test double passes its own function.
+#[cfg(target_os = "linux")]
+pub type DeployBodyFn =
+    fn(&crate::deploy_slot::DeployEnv, &crate::deploy_slot::DeployOrder, &crate::deploy_slot::DeployProgress) -> Option<DeployEnded>;
+
+
+/// Runs one step of a deploy (production: `deploy::run_step`); a test double never runs a package manager.
+#[cfg(target_os = "linux")]
+pub type DeployRunFn =
+    fn(&crate::deploy_run::DeploySpec, crate::deploy_run::CaptureMode) -> Result<crate::deploy_run::StepResult, crate::error::DeployRunError>;
+
+
+/// Waits before the health check (production: `std::thread::sleep`, on the monotonic clock).
+#[cfg(target_os = "linux")]
+pub type DeploySleepFn = Box<dyn Fn(std::time::Duration) + Send + Sync>;
