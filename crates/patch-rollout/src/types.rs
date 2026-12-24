@@ -93,11 +93,12 @@ pub enum ManagerWord {
 }
 
 
-/// The two reasons that stop a deployment at once, and every other one.
+/// The three reasons that stop a deployment at once, and every other one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureReason {
     RollbackFailed,
     Interrupted,
+    ProtectedPackageLost,
     Other,
 }
 
@@ -125,6 +126,7 @@ pub struct DeviceRun {
 pub enum HaltReason {
     RollbackFailed,
     Interrupted,
+    ProtectedPackageLost,
     TooManyFailures,
 }
 

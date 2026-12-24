@@ -1,7 +1,7 @@
 use crate::common::{entry, EXAMPLE};
 use crate::types::TestResult;
 use agent_command::deploy::DEPLOY_FAILURE_WORDS;
-use patch_rollout::deploy::{failure_reason, halt_word, next_devices, INTERRUPTED, ROLLBACK_FAILED};
+use patch_rollout::deploy::{failure_reason, halt_word, next_devices, INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED};
 use patch_rollout::deploy_file::parse_deployments;
 use patch_rollout::error::RunError;
 use patch_rollout::types::{Decision, Deployment, DeviceRun, DeviceStatus, FailureReason, HaltReason};
@@ -24,7 +24,7 @@ const DEVICE_COUNT: usize = 5;
 const PILOTS: usize = 2;
 
 
-const HALT_WORDS: usize = 2;
+const HALT_WORDS: usize = 3;
 
 
 const TWO_TOLERATED: usize = 2;
@@ -191,8 +191,12 @@ fn a_tolerated_failure_still_holds_the_next_wave() -> TestResult {
 
 
 #[test]
-fn a_failed_rollback_or_an_interruption_stops_at_once_whatever_the_threshold() -> TestResult {
-    let cases = [(ROLLBACK_FAILED, HaltReason::RollbackFailed), (INTERRUPTED, HaltReason::Interrupted)];
+fn a_failure_that_leaves_the_machine_broken_stops_at_once_whatever_the_threshold() -> TestResult {
+    let cases = [
+        (ROLLBACK_FAILED, HaltReason::RollbackFailed),
+        (INTERRUPTED, HaltReason::Interrupted),
+        (PROTECTED_PACKAGE_LOST, HaltReason::ProtectedPackageLost),
+    ];
     for (word, reason) in cases {
         assert!(DEPLOY_FAILURE_WORDS.contains(&word));
         assert_eq!(halt_word(reason), word);
@@ -206,6 +210,23 @@ fn a_failed_rollback_or_an_interruption_stops_at_once_whatever_the_threshold() -
         );
     }
     assert_eq!(halt_word(HaltReason::TooManyFailures), "too_many_failures");
+    Ok(())
+}
+
+
+#[test]
+fn a_lost_protected_package_is_read_and_stops_while_other_machines_still_run() -> TestResult {
+    assert_eq!(PROTECTED_PACKAGE_LOST, "protected_package_lost");
+    assert_eq!(failure_reason("protected_package_lost"), FailureReason::ProtectedPackageLost);
+    let lost = failed("protected_package_lost");
+    let stopped = |wave: usize| Decision::Stopped {
+        wave,
+        reason: HaltReason::ProtectedPackageLost,
+    };
+    assert_eq!(decide(1, [lost, ISSUED, FRESH, FRESH, FRESH])?, stopped(0));
+    assert_eq!(decide(MOST_TOLERATED, [DONE, DONE, ISSUED, lost, FRESH])?, stopped(1));
+    assert_eq!(decide(MOST_TOLERATED, [DONE, DONE, ISSUED, ISSUED, lost])?, stopped(1));
+    assert_eq!(decide(MOST_TOLERATED, [failed("busy"), DONE, ISSUED, lost, FRESH])?, stopped(1));
     Ok(())
 }
 
