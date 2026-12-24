@@ -1,5 +1,5 @@
 use crate::config::TaxiiConfigError;
-use crate::limits::{MAX_DOCUMENT_BYTES, MAX_MISP_ATTRIBUTES, MAX_TAXII_OBJECTS_PER_PAGE, MAX_URL_BYTES};
+use crate::limits::{MAX_DOCUMENT_BYTES, MAX_FEED_LINES, MAX_MISP_ATTRIBUTES, MAX_TAXII_OBJECTS_PER_PAGE, MAX_URL_BYTES};
 use core_pg::error::PgError;
 use serde_json::error::Category;
 use siem_ingest::error::InsertError;
@@ -109,6 +109,8 @@ pub enum FeedError {
     PollOnly,
     #[error("too_many_iocs: more than {0} IOCs in the feed, none kept")]
     TooManyIocs(usize),
+    #[error("too_many_lines: more than {MAX_FEED_LINES} lines in the feed, none kept")]
+    TooManyLines,
     #[error("too_many_held_bytes: the feed's IOCs would hold more than {0} bytes, none kept")]
     TooManyHeldBytes(u64),
 }

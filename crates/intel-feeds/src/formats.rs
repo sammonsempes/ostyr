@@ -2,7 +2,8 @@ use crate::config::{FeedConfig, FeedFormat, Mapping};
 use crate::entry::build_ioc;
 use crate::error::{reason_key, EntryError, FeedError};
 use crate::limits::{
-    ABUSECH_FEED_IOCS, FEED_HELD_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS, MAX_STIX_OBJECTS,
+    ABUSECH_FEED_IOCS, FEED_HELD_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ITEMS, MAX_FEED_IOCS, MAX_FEED_LINES, MAX_OBJECT_BYTES, MAX_REPORTED_SKIPS,
+    MAX_STIX_OBJECTS,
 };
 use crate::lines::numbered_lines;
 use crate::misp::{parse_misp, NO_TLP};
@@ -233,7 +234,7 @@ pub fn line_outcome(feed: &FeedConfig, now: OffsetDateTime, handler: &mut LineHa
 }
 
 
-/// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip.
+/// Line-oriented feeds; blank and `#` lines are ignored, an over-long or non-UTF-8 line is a skip, and every line counts against `MAX_FEED_LINES`.
 pub fn parse_lines(
     feed: &FeedConfig,
     reader: &mut dyn BufRead,
@@ -245,8 +246,12 @@ pub fn parse_lines(
     let cap = feed_ioc_cap(feed.format);
     numbered_lines(reader).try_for_each(|line| {
         let numbered = line?;
-        let outcome = numbered.text.and_then(|text| line_outcome(feed, now, handler, &text));
-        deliver(&mut collector, cap, sink, numbered.number, outcome)
+        if numbered.number > MAX_FEED_LINES {
+            Err(FeedError::TooManyLines)
+        } else {
+            let outcome = numbered.text.and_then(|text| line_outcome(feed, now, handler, &text));
+            deliver(&mut collector, cap, sink, numbered.number, outcome)
+        }
     })?;
     Ok(collector)
 }

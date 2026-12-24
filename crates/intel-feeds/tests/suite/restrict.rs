@@ -1,5 +1,6 @@
 use crate::clock::now;
 use crate::held::layouts;
+use crate::line_cap::over_the_line_cap;
 use crate::support::feed;
 use crate::types::TestResult;
 use core_config::load::load_file;
@@ -545,6 +546,27 @@ fn a_read_that_fails_in_the_second_pass_is_named_and_the_first_pass_stands() -> 
     assert_eq!(played.report.failed_feeds, vec!["red".to_owned()]);
     assert_eq!(played.shared, vec![("pub".to_owned(), Tlp::Red)]);
     assert!(played.log.contains("injected read failure"), "{}", played.log);
+    Ok(())
+}
+
+
+#[test]
+fn a_file_over_the_line_cap_in_the_second_read_only_is_named_and_its_first_read_still_restricts() -> TestResult {
+    let grown = over_the_line_cap("192.0.2.77", "192.0.2.78");
+    let answer = |name: &str, before: usize, _room: u64| -> io::Result<Box<dyn BufRead>> {
+        if name == "red" && before > 0 {
+            Ok(Box::new(Cursor::new(grown.clone())))
+        } else {
+            Ok(text_reader(&format!("{SHARED}\n")))
+        }
+    };
+    let played = play(vec![red(), public()], answer)?;
+    assert_eq!(played.report.failed_feeds, vec!["red".to_owned()]);
+    assert_eq!(rooms_of(&played, "red").len(), TWO);
+    assert_eq!(played.report.iocs, 1);
+    assert_eq!(played.shared, vec![("pub".to_owned(), Tlp::Red)]);
+    assert!(played.log.contains("too_many_lines: more than 1000000 lines"), "{}", played.log);
+    assert_eq!(played.log.matches("feed skipped").count(), 1, "{}", played.log);
     Ok(())
 }
 

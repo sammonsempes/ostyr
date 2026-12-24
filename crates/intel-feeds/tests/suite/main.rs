@@ -20,6 +20,7 @@ mod guard;
 mod heartbeat;
 mod held;
 mod ioc_page;
+mod line_cap;
 mod lines;
 #[path = "../common/memory.rs"]
 mod memory;
