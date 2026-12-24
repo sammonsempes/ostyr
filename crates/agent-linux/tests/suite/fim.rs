@@ -355,7 +355,9 @@ fn a_line_with_too_many_arguments_is_an_oversized_record() -> TestResult {
         .ok_or("no args")?;
     let first = args.first().cloned().ok_or("no first arg")?;
     args.resize(KPROBE_ARGS_OVER, first);
-    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST)).ok_or("not classified")?;
+    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST))
+        .ok_or("not classified")?
+        .line;
     assert!(line.contains("\"type\":\"oversized\"") && line.contains("ostyr-fim-server"));
     Ok(())
 }
@@ -545,7 +547,7 @@ const REPEATS: usize = 10;
 fn a_repeated_fim_record_is_never_collapsed() -> TestResult {
     let _log = scoped_logging();
     let mut fixture = setup()?;
-    let repeated = format!("{WRITE_PASSWD}\n").repeat(REPEATS);
+    let repeated = WRITE_PASSWD.repeat(REPEATS);
     append(&fixture.paths.export, &repeated)?;
     let settings = SourceSettings {
         dedup: true,
@@ -707,7 +709,7 @@ fn with_process(change: impl Fn(&mut serde_json::Map<String, Value>)) -> Result<
 
 fn record_of(line: &str) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(serde_json::from_str(
-        &fim_line(line.as_bytes(), WIDE_LIMIT, &plan()?, None).ok_or("not classified")?,
+        &fim_line(line.as_bytes(), WIDE_LIMIT, &plan()?, None).ok_or("not classified")?.line,
     )?)
 }
 
@@ -1142,7 +1144,9 @@ fn real_lines_get_their_word_and_their_path() -> TestResult {
         .lines()
         .zip(expected)
         .try_for_each(|(line, (word, path, user, container))| -> TestResult {
-            let written = fim_line(line.as_bytes(), WIDE_LIMIT, &lab, Some(HOST)).ok_or("not classified")?;
+            let kept = fim_line(line.as_bytes(), WIDE_LIMIT, &lab, Some(HOST)).ok_or("not classified")?;
+            assert_eq!(kept.action, word);
+            let written = kept.line;
             assert!(siem_ingest::parse::check_message(written.as_bytes(), ENVELOPE_LIMIT).is_ok());
             let record: Value = serde_json::from_str(&written)?;
             let found = (

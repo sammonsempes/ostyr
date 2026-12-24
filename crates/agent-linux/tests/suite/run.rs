@@ -93,6 +93,7 @@ async fn an_open_desktop_order_reaches_the_desktop_worker_through_the_entry_poin
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -269,6 +270,7 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -335,6 +337,7 @@ async fn the_credentials_event_of_the_running_agent_names_its_host() -> TestResu
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -367,6 +370,7 @@ fn injected_with(update: UpdateInjection) -> Injected {
         desktop_root: unused_root(),
         desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
         read_cgroup: agent_linux::kill::read_proc_file,
+        monotonic: agent_linux::sensor::monotonic_seconds,
         probe: agent_linux::exec_probe::PRODUCTION_PROBE,
         spawn: spawn_named,
         site: agent_linux::site_drain::production_site_config(),
@@ -411,6 +415,76 @@ async fn the_fim_line_of_the_running_agent_names_its_host() -> TestResult {
     let record: serde_json::Value = serde_json::from_str(fim.first().ok_or("no line")?)?;
     let text = |pointer: &str| record.pointer(pointer).and_then(serde_json::Value::as_str);
     assert_eq!((text("/event/action"), text("/file/path")), (Some("fim_change"), Some("/etc/passwd")));
+    Ok(())
+}
+
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+
+const LONG_LINE_BYTES: usize = 1_048_577;
+
+
+const EARLIER_LINES: &str = "{\"event\":{\"kind\":\"earlier\"},\"n\":1}\n{\"event\":{\"kind\":\"earlier\"},\"n\":2}\n";
+
+
+/// Nanoseconds given as seconds: between two polls more than an interval has always passed.
+fn racing_clock() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec.unsigned_abs() * NANOS_PER_SECOND + now.tv_nsec.unsigned_abs()
+}
+
+
+/// Each poll meets a real line over 1 MiB; on the injected clock an interval passes between them, so both are told.
+#[tokio::test]
+async fn the_running_agent_tells_a_line_it_could_not_read_on_the_injected_clock() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    let root = dir.path().display();
+    let settings = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{settings}fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n"),
+    )?;
+    fs::write(dir.path().join("spool"), EARLIER_LINES)?;
+    let export = dir.path().join("export.json");
+    let long = format!(
+        "{{\"process_exec\":\"{}\"}}\n",
+        "a".repeat(LONG_LINE_BYTES - "{\"process_exec\":\"\"}".len())
+    );
+    append(&export, &long)?;
+    let pause = move |_| -> PauseFuture {
+        append(&export, &long)
+            .inspect_err(|error| tracing::warn!(%error, "test step failed"))
+            .ok();
+        Box::pin(async {})
+    };
+    run_linux_with(
+        &config,
+        TWO,
+        &pause,
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            monotonic: racing_clock,
+            ..injected_with(UpdateInjection {
+                unit_run: unit_reads_active,
+                ..agent_linux::app::production_update()
+            })
+        },
+    )
+    .await?;
+    let told = spool_lines_of(dir.path(), "fim_line_too_long");
+    assert_eq!(told.len(), LEN_TWO, "{told:?}");
+    let hosted = host_marker()?;
+    assert!(told
+        .iter()
+        .all(|line| line.contains(&hosted) && line.contains("\"policy\":\"line_too_long\"")));
+    let spooled = fs::read_to_string(dir.path().join("spool"))?;
+    assert!(spooled.starts_with(EARLIER_LINES));
     Ok(())
 }
 
@@ -484,7 +558,9 @@ fn the_source_paths_come_from_the_agent_spool() -> TestResult {
     let config = write_files(dir.path())?;
     let file = core_config::load::load_file::<LinuxFile>(&config)?;
     let agent = agent_channel::agent_app::load_agent_file(&file.agent_file)?;
-    let paths = source_paths(&file, &agent, spawn_named, Some("lab-host".to_owned()));
+    let clock: agent_linux::types::MonotonicFn = agent_linux::sensor::monotonic_seconds;
+    let paths = source_paths(&file, &agent, spawn_named, Some("lab-host".to_owned()), clock);
+    assert!(std::ptr::fn_addr_eq(paths.monotonic, clock));
     assert_eq!(paths.spool, agent.spool_file);
     assert_eq!(paths.host.as_deref(), Some("lab-host"));
     assert!(paths.sending.to_string_lossy().ends_with("spool.sending"));
@@ -697,6 +773,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
@@ -738,6 +815,7 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -872,6 +950,7 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await;
@@ -910,6 +989,7 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -970,6 +1050,7 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1046,6 +1127,7 @@ fn the_entry_point_warns_once_for_a_round_with_unusable_fields() -> TestResult {
                 install_root: PathBuf::from(NO_INSTALL_ROOT),
                 update: agent_linux::app::production_update(),
                 read_cgroup: agent_linux::kill::read_proc_file,
+                monotonic: agent_linux::sensor::monotonic_seconds,
             },
         ));
     })?;
@@ -1119,6 +1201,7 @@ async fn the_entry_point_spools_suricata_alerts_and_keeps_the_cursor() -> TestRe
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1167,6 +1250,7 @@ async fn the_entry_point_stamps_the_agent_host_on_suricata_alerts_and_ignores_th
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1236,6 +1320,7 @@ async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_s
             install_root: root,
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1281,6 +1366,7 @@ async fn the_agent_start_abandons_an_install_that_never_happened_and_spools_it()
             install_root: dir.path().join("root"),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1329,6 +1415,7 @@ async fn a_held_update_lock_at_start_leaves_the_temporary_files_and_never_stops_
             install_root: root,
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1373,6 +1460,7 @@ async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestRe
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1408,6 +1496,7 @@ async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_a
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -1470,6 +1559,7 @@ async fn an_update_order_through_the_production_entry_installs_into_the_injected
                 desktop_root: unused_root(),
                 desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
                 read_cgroup: agent_linux::kill::read_proc_file,
+                monotonic: agent_linux::sensor::monotonic_seconds,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1514,6 +1604,7 @@ async fn orders_beyond_the_queue_are_logged_and_never_stop_the_agent() -> TestRe
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -1619,6 +1710,7 @@ async fn run_pending(
                 desktop_root: unused_root(),
                 desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
                 read_cgroup: agent_linux::kill::read_proc_file,
+                monotonic: agent_linux::sensor::monotonic_seconds,
                 probe: probe_until_stopped,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),
@@ -1903,6 +1995,7 @@ async fn the_start_sweep_runs_on_the_injected_root_and_never_on_the_host_runtime
                 ..agent_linux::desktop::PRODUCTION_HANDOFF
             },
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -2017,6 +2110,7 @@ async fn spooled_exec_line(read_cgroup: agent_linux::types::ReadProcFn) -> Resul
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -2062,6 +2156,10 @@ async fn an_unreadable_cgroup_leaves_the_spooled_exec_event_without_a_container(
 #[test]
 fn the_production_injections_read_the_cgroup_with_the_production_reader() -> TestResult {
     let injected = agent_linux::app::production_injected(unused_root());
+    assert!(std::ptr::fn_addr_eq(
+        injected.monotonic,
+        agent_linux::sensor::monotonic_seconds as agent_linux::types::MonotonicFn
+    ));
     assert!(std::ptr::fn_addr_eq(
         injected.read_cgroup,
         agent_linux::kill::read_proc_file as agent_linux::types::ReadProcFn
@@ -2153,6 +2251,7 @@ async fn the_entry_point_spools_docker_logs_and_keeps_the_cursor() -> TestResult
             install_root: PathBuf::from(NO_INSTALL_ROOT),
             update: agent_linux::app::production_update(),
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
         },
     )
     .await?;
@@ -2209,6 +2308,7 @@ async fn interfaces_child_arm() -> TestResult {
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
@@ -2307,6 +2407,7 @@ async fn deploy_through_the_entry(dir: &std::path::Path, count: usize) -> Result
             desktop_root: unused_root(),
             desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
             read_cgroup: agent_linux::kill::read_proc_file,
+            monotonic: agent_linux::sensor::monotonic_seconds,
             probe: agent_linux::exec_probe::PRODUCTION_PROBE,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),

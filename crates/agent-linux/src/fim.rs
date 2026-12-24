@@ -1,11 +1,11 @@
 use crate::error::FimError;
 use crate::exec_events::{now_text, with_host};
-use crate::model::{FimFile, FimOrigin, FimOriginLine, FimPlan, LinuxFile, SourceSettings, MAX_PLANTED_BYTES};
+use crate::model::{FimFile, FimOrigin, FimOriginLine, FimPlan, FimRecord, LinuxFile, Losses, Report, SourceSettings, LOSS_COUNT, MAX_PLANTED_BYTES};
 use crate::types::ReadBytesFn;
 use core_audit::ecs::ECS_VERSION;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
-use linux_fim::classify::{classify, declared};
+use linux_fim::classify::{classify, declared, oversized_of};
 use linux_fim::cli::parse_planted;
 use linux_fim::limits::default_limits;
 use linux_fim::model::{FimEvent, WatchSets};
@@ -48,6 +48,32 @@ pub const ACTION_UNCERTAIN: &str = "fim_uncertain";
 
 
 pub const ACTION_CHANGE: &str = "fim_change";
+
+
+/// The `event.action` and the fixed word of each cause that may hide a change, in the order of `loss_flags`.
+pub const LOSSES: [(&str, &str); LOSS_COUNT] = [
+    ("fim_line_too_long", "line_too_long"),
+    ("fim_line_unreadable", "line_unreadable"),
+    ("fim_spool_full", "spool_full"),
+    ("fim_file_missed", "file_missed"),
+    ("fim_records_cut", "records_cut"),
+];
+
+
+/// Seconds between two records of one cause.
+pub const FIM_BLIND_SECONDS: u64 = 60;
+
+
+/// The records any local user can cause are written only while the spool holds less than its bound divided by this.
+pub const FIM_WEAK_SPOOL_DIVISOR: u64 = 16;
+
+
+/// The most weak records of one poll, and apart from them the most records without a file name.
+pub const MAX_WEAK_FIM_PER_PASS: u64 = 10;
+
+
+/// The member every kprobe event of the sensor has.
+const KPROBE_MEMBER: &str = "\"process_kprobe\"";
 
 
 /// The characters of a container id in a record, as in the exec events.
@@ -136,7 +162,52 @@ pub fn load_with_plan(path: &Path, read: ReadBytesFn) -> Result<LinuxFile, Confi
 
 /// The spool line (kind `agent.fim`) of one classified event, with the fields a detection rule reads; the text fields are the ones linux-fim escaped.
 pub fn event_line(event: &FimEvent, origin: &FimOrigin, sets: &WatchSets, timestamp: &str, host: Option<&str>) -> String {
-    let (action, path) = verdict_of(event, origin, sets);
+    record_line(verdict_of(event, origin, sets), event, origin, timestamp, host)
+}
+
+
+/// The record that says a change may have been missed: a fixed action and a fixed word, nothing of the lines read.
+pub fn loss_line(action: &str, word: &str, timestamp: &str, host: Option<&str>) -> String {
+    let event = FimEvent::Oversized {
+        policy: word.to_owned(),
+        bytes: 0,
+    };
+    record_line((action, None), &event, &FimOrigin::default(), timestamp, host)
+}
+
+
+/// Whether the cause of each entry of `LOSSES` was met.
+pub fn loss_flags(losses: Losses) -> [bool; LOSS_COUNT] {
+    [
+        losses.line_too_long,
+        losses.line_unreadable,
+        losses.spool_full,
+        losses.file_missed,
+        losses.records_cut,
+    ]
+}
+
+
+/// Whether a user who is not root can cause records of this action at will, without a change of the host's file.
+pub fn is_weak(action: &str) -> bool {
+    [ACTION_NON_ROOT, ACTION_CONTAINER, ACTION_UNCERTAIN].contains(&action)
+}
+
+
+/// How many records of the same share the poll already wrote; `None` for an action that is never cut.
+pub fn share_used(action: &str, report: &Report) -> Option<u64> {
+    if is_weak(action) {
+        Some(report.fim_weak)
+    } else if action == ACTION_BLIND {
+        Some(report.fim_unnamed)
+    } else {
+        None
+    }
+}
+
+
+/// The line of one file record: the action, the path it is about, who acted and the event.
+pub fn record_line((action, path): (&str, Option<&str>), event: &FimEvent, origin: &FimOrigin, timestamp: &str, host: Option<&str>) -> String {
     let user = origin.uid.map(|uid| uid.to_string());
     let container = container_id(origin);
     let named = [
@@ -301,13 +372,25 @@ pub fn origin_of(text: &str) -> FimOrigin {
 }
 
 
-/// The spool line of an export line under the plan, `None` for any other line (also one that is not UTF-8, which the ECS path then counts).
-pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>) -> Option<String> {
+/// The record of an export line under the plan, `None` for any other line (also one that is not UTF-8, which the ECS path then counts).
+pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan, host: Option<&str>) -> Option<FimRecord> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| tracing::debug!(%error, "export line is not UTF-8"))
         .ok()?;
     let limit = usize::try_from(max_line_bytes).unwrap_or(usize::MAX);
-    classify(text, limit, &plan.policies, &plan.sets).map(|event| event_line(&event, &origin_of(text), &plan.sets, &now_text(), host))
+    classify(text, limit, &plan.policies, &plan.sets).map(|event| {
+        let origin = origin_of(text);
+        FimRecord {
+            action: verdict_of(&event, &origin, &plan.sets).0,
+            line: event_line(&event, &origin, &plan.sets, &now_text(), host),
+        }
+    })
+}
+
+
+/// Whether a line that gave no record still names a policy of the plan; the cheap search for a kprobe event comes first.
+pub fn names_policy(bytes: &[u8], plan: &FimPlan) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(KPROBE_MEMBER) && oversized_of(text, &plan.policies).is_some())
 }
 
 

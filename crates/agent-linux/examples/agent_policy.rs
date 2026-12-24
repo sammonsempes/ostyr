@@ -65,6 +65,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         lock: SpoolLock::default(),
         spawn: spawn_named,
         host: None,
+        monotonic: agent_linux::sensor::monotonic_seconds,
     };
     let sink = Arc::new(outcome_sink(&paths, &shared));
     let engine_ref = Arc::new(engine);
