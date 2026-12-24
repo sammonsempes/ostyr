@@ -3,11 +3,12 @@ use core_config::load::load_file;
 use intel_feeds::budget::Stored;
 use intel_feeds::config::{ClickhouseConfig, FeedConfig, FeedsFile};
 use intel_feeds::error::TaxiiError;
+use intel_feeds::formats::EMPTY_DOCUMENT;
 use intel_feeds::limits::MAX_READ_ROWS;
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::{FeedSummary, Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::read::ReadError;
-use intel_feeds::round::{cursor_key, log_round_bytes, log_stored_cap, run_round, RoundHooks};
+use intel_feeds::round::{cursor_key, log_feed, log_round_bytes, log_stored_cap, run_round, RoundHooks};
 use intel_feeds::taxii::{CursorStatus, PollOutcome};
 use intel_feeds::types::{CursorKey, Cursors};
 use std::cell::Cell;
@@ -407,5 +408,56 @@ fn the_feeds_left_out_for_the_round_bytes_are_logged_with_numbers_and_bounded_na
         "{logged}"
     );
     assert!(!logged.contains("other") && !logged.contains('\u{1b}'));
+    Ok(())
+}
+
+
+const CARRIAGE_RETURNS: u64 = 2;
+
+
+const INVALID_VALUES: u64 = 3;
+
+
+const PARSED: u64 = 11;
+
+
+const EXPIRED: u64 = 7;
+
+
+const UNSUPPORTED: u64 = 13;
+
+
+const DUPLICATES: u64 = 17;
+
+
+const UNKNOWN_TLP: u64 = 19;
+
+
+#[test]
+fn every_number_of_a_feed_line_is_the_one_of_its_own_field() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let summary = FeedSummary {
+        feed: "mixed".to_owned(),
+        parsed: PARSED,
+        skipped: [("carriage_return", CARRIAGE_RETURNS), ("invalid_value", INVALID_VALUES)].into(),
+        unsupported: UNSUPPORTED,
+        expired: EXPIRED,
+        duplicates: DUPLICATES,
+        unknown_tlp: UNKNOWN_TLP,
+        warning: Some(EMPTY_DOCUMENT),
+        ..FeedSummary::default()
+    };
+    tracing::subscriber::with_default(subscriber, || log_feed(&summary));
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    let lines: Vec<&str> = logged.lines().collect();
+    let read = "INFO intel_feeds::round: intel feed read feed=\"mixed\" parsed=11 skipped=5 expired=7 duplicates=17";
+    let warned = "WARN intel_feeds::round: intel feed warning feed=\"mixed\" warning=\"empty_document\" parsed=11 expired=7 unsupported=13 \
+        skips=\"carriage_return=2,invalid_value=3\"";
+    assert_eq!(lines.len(), TWO, "{logged}");
+    assert!(lines.first().is_some_and(|line| line.ends_with(read)), "{logged}");
+    assert!(lines.get(1).is_some_and(|line| line.ends_with(warned)), "{logged}");
     Ok(())
 }
