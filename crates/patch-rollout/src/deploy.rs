@@ -12,14 +12,18 @@ pub const ROLLBACK_FAILED: &str = "rollback_failed";
 pub const INTERRUPTED: &str = "interrupted";
 
 
+pub const PROTECTED_PACKAGE_LOST: &str = "protected_package_lost";
+
+
 pub const TOO_MANY_FAILURES: &str = "too_many_failures";
 
 
-/// The reason of an outcome word; any word but the two that stop at once is a plain failure.
+/// The reason of an outcome word; any word but the three that stop at once is a plain failure.
 pub fn failure_reason(word: &str) -> FailureReason {
     match word {
         ROLLBACK_FAILED => FailureReason::RollbackFailed,
         INTERRUPTED => FailureReason::Interrupted,
+        PROTECTED_PACKAGE_LOST => FailureReason::ProtectedPackageLost,
         _ => FailureReason::Other,
     }
 }
@@ -30,6 +34,7 @@ pub fn halt_word(reason: HaltReason) -> &'static str {
     match reason {
         HaltReason::RollbackFailed => ROLLBACK_FAILED,
         HaltReason::Interrupted => INTERRUPTED,
+        HaltReason::ProtectedPackageLost => PROTECTED_PACKAGE_LOST,
         HaltReason::TooManyFailures => TOO_MANY_FAILURES,
     }
 }
@@ -81,6 +86,7 @@ pub fn halt_of(deployment: &Deployment, statuses: &StatusMap<'_>) -> Option<Deci
         .find_map(|(wave, reason)| match reason {
             FailureReason::RollbackFailed => Some((*wave, HaltReason::RollbackFailed)),
             FailureReason::Interrupted => Some((*wave, HaltReason::Interrupted)),
+            FailureReason::ProtectedPackageLost => Some((*wave, HaltReason::ProtectedPackageLost)),
             FailureReason::Other => None,
         })
         .or_else(|| {

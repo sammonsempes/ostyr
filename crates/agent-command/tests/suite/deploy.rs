@@ -78,7 +78,7 @@ const FULLWIDTH: &str = "\u{FF0D}\u{FF1D}\u{FF0C}\u{FF0B}\u{FF1A}\u{FF5E}\u{FF20
 const OVERLONG_DOT: [u8; 2] = [0xC0, 0xAE];
 
 
-const FAILURE_WORDS: [&str; 33] = [
+const FAILURE_WORDS: [&str; 34] = [
     "unsupported",
     "busy",
     "reason_invalid",
@@ -112,6 +112,7 @@ const FAILURE_WORDS: [&str; 33] = [
     "rollback_unavailable",
     "rollback_unsupported",
     "interrupted",
+    "protected_package_lost",
 ];
 
 
