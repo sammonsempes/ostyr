@@ -161,8 +161,12 @@ check "crate file beside a root notes file" "scope 1 packages: leaf" "" crates/l
 expect_no_log "crate file beside a root notes file" ' -p (base|user)'
 mkdir -p backlog docs
 check "crate file beside backlog and a top-level md" "scope 1 packages: leaf" "" crates/leaf/src/lib.rs backlog/x.md NOTES.md
-check "docs md still outside every package" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md
-check "docs md beside a crate file" "scope full workspace (docs/x.md is outside every package)" "" docs/x.md crates/leaf/src/lib.rs
+check "docs file nobody reads" "scope: no package reads docs/x.md, Rust steps skipped" "" docs/x.md
+expect_no_log "docs file nobody reads" '^cargo (\+nightly fmt|clippy|test|metadata)'
+for stage in "custom_lint" "kernel crate" "android step"; do
+  grep -qF "$stage" "$SCRATCH/out" || { echo "FAIL: a docs file nobody reads skipped: $stage"; cat "$SCRATCH/out"; FAILS=$((FAILS + 1)); }
+done
+check "docs file beside a crate file" "scope 1 packages: leaf" "" docs/x.md crates/leaf/src/lib.rs
 mkdir -p crates/base/tests crates/leaf/tests deploy/compose/config deploy/site lab/tests/fixtures schemas .github/workflows
 cat >crates/base/tests/reads.rs <<'E'
 const SQL: &str = include_str!("../../../deploy/compose/config/clickhouse-schema.sql");
@@ -217,6 +221,101 @@ check "workflow file" "scope full workspace (.github/workflows/gate.yml is outsi
 check "gitattributes" "scope full workspace (.gitattributes is outside every package)" "" .gitattributes
 check "readme txt" "scope full workspace (README.txt is outside every package)" "" README.txt
 check "githooks file" "scope full workspace (.githooks/x changes the whole workspace)" "" .githooks/x
+commit_quietly() {
+  git add -A
+  git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m "$1"
+}
+
+mkdir -p docs/assets docs/tools docs/deep "docs/..crates" docsx nested/docs packaging lab/notes lab/steps deploy/noted crates/leaf/probe crates/user/probe
+echo 'const GUIDE: &str = include_str!("../../../docs/guide.md");' >crates/base/tests/docs.rs
+cat >crates/leaf/tests/docs.rs <<'E'
+const ASSETS: &str = "../../docs/assets";
+const NOTES: &str = "lab/notes/all.sh";
+const TOOL: &str = "docs/tools/gen.sh";
+E
+printf '#!/bin/sh\n# see docs/comment.md\n \t # and docs/comment.md again\n' >lab/notes/comment.sh
+printf '#!/bin/sh\ncat docs/code.md\n' >lab/notes/code.sh
+printf '#!/bin/sh\n# see docs/both.md\ncat docs/both.md\n# again docs/both.md\n' >lab/notes/both.sh
+printf '#!/bin/sh\ntrue # docs/trailing.md\n' >lab/notes/trailing.sh
+printf '#!/bin/sh\n# reads deploy/noted/x.conf\n' >lab/notes/deploy.sh
+printf '#!/bin/sh\ncat docs/deep.md\n' >lab/steps/inner.sh
+printf '#!/bin/sh\n# runs lab/steps/inner.sh\n' >lab/notes/outer.sh
+printf '#!/bin/sh\ncat docs/data.csv\n' >docs/tools/gen.sh
+echo 'see docs/plain.md' >lab/notes/notes.txt
+for n in guide comment code both trailing deep gone old plain; do echo "doc $n" >"docs/$n.md"; done
+echo a >docs/assets/logo.png
+echo a >docs/data.csv
+echo a >deploy/noted/x.conf
+echo a >crates/leaf/out.txt
+commit_quietly docs
+check "docs file read by full path" "scope 2 packages: base user" "" docs/guide.md
+check "docs file read by its parent directory" "scope 1 packages: leaf" "" docs/assets/logo.png
+check "docs file beside a deploy file" "scope 3 packages: base leaf user" "" docs/assets/logo.png deploy/compose/README.md
+check "docs file beside a root file" "scope full workspace (README.txt is outside every package)" "" docs/x.md README.txt
+check "docs file named in a comment only" "scope: no package reads docs/comment.md, Rust steps skipped" "" docs/comment.md
+check "docs file named in code" "scope 1 packages: leaf" "" docs/code.md
+check "docs file named in a comment and in code" "scope 1 packages: leaf" "" docs/both.md
+check "docs file named in a comment after code" "scope 1 packages: leaf" "" docs/trailing.md
+check "docs file named by a file that is no script" "scope: no package reads docs/plain.md, Rust steps skipped" "" docs/plain.md
+mkdir -p "$SCRATCH/grepwrap"
+printf '#!/bin/sh\ncase " $* " in *" -F -e docs/comment.md "*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v grep)" >"$SCRATCH/grepwrap/grep"
+chmod +x "$SCRATCH/grepwrap/grep"
+PATH="$SCRATCH/grepwrap:$PATH" check "script whose lines cannot be read is followed" "scope 1 packages: leaf" "" docs/comment.md
+check "docs file read by a script of docs" "scope 1 packages: leaf" "" docs/data.csv
+check "script behind a docs file named in a comment" "scope 1 packages: leaf" "" docs/deep.md
+check "deploy file named in a comment only" "scope 1 packages: leaf" "" deploy/noted/x.conf
+check "docs name starting with two dots" "scope: no package reads docs/..crates/leaf.md, Rust steps skipped" "" docs/..crates/leaf.md
+check "docs name with a space" "scope: no package reads docs/a b.md, Rust steps skipped" "" "docs/a b.md"
+check "docs name outside ASCII" 'scope full workspace ("docs/\303\251.md" is outside every package)' "" $'docs/\303\251.md'
+check "directory starting with docs" "scope full workspace (docsx/a.txt is outside every package)" "" docsx/a.txt
+check "docs directory below another root" "scope full workspace (nested/docs/a.txt is outside every package)" "" nested/docs/a.txt
+check "packaging file" "scope full workspace (packaging/a.txt is outside every package)" "" packaging/a.txt
+check "licence" "scope full workspace (LICENSE is outside every package)" "" LICENSE
+check "docs file under a full scope" "scope full workspace (GATE_SCOPE=full)" full docs/x.md
+git mv docs/guide.md docs/moved.md
+check "docs file renamed, old name read" "scope 2 packages: base user" ""
+git mv docs/moved.md docs/guide.md
+check "docs file renamed, new name read" "scope 2 packages: base user" ""
+git mv docs/old.md docs/new.md
+check "docs file renamed, nobody reads" "scope: no package reads docs/new.md docs/old.md, Rust steps skipped" ""
+git mv crates/leaf/out.txt docs/out.txt
+check "crate file renamed into docs" "scope 1 packages: leaf" ""
+git rm -q docs/gone.md
+check "docs file deleted, nobody reads" "scope: no package reads docs/gone.md, Rust steps skipped" ""
+git rm -q docs/guide.md
+check "docs file deleted, still read" "scope 2 packages: base user" ""
+
+diff_check() {
+  local label=$1 want=$2
+  GATE_SCOPE=diff:HEAD~1 bash .githooks/pre-commit >"$SCRATCH/out" 2>&1 || true
+  if ! grep -qF -- "$want" "$SCRATCH/out"; then
+    echo "FAIL: $label expected scope line containing: $want"
+    cat "$SCRATCH/out"
+    FAILS=$((FAILS + 1))
+  fi
+}
+echo more >>docs/x.md
+commit_quietly diff-unread
+diff_check "diff scope, docs file nobody reads" "scope: no package reads docs/x.md, Rust steps skipped"
+echo more >>docs/assets/logo.png
+commit_quietly diff-read
+diff_check "diff scope, docs file read" "1 packages: leaf"
+
+echo "the script crates/leaf/probe/live.sh proves it" >docs/x.md
+echo "so does crates/leaf/probe/live.sh" >docs/deep/y.md
+echo "echo hi" >crates/leaf/probe/live.sh
+commit_quietly probe
+check "crate script named by docs Markdown only" "scope 1 packages: leaf" "" crates/leaf/probe/live.sh
+echo "run crates/leaf/probe/live.sh" >docs/probe.yaml
+commit_quietly probe-yaml
+check "crate script named by another docs file" "scope full workspace (crates/leaf/probe/live.sh changes the whole workspace)" "" crates/leaf/probe/live.sh
+git rm -q docs/probe.yaml
+echo "run crates/leaf/probe/live.sh" >crates/user/probe/notes.md
+commit_quietly probe-package
+check "crate script named by another package" "scope full workspace (crates/leaf/probe/live.sh changes the whole workspace)" "" crates/leaf/probe/live.sh
+echo 'fn d() -> std::path::PathBuf { std::path::Path::new("../..").join("docs").join(NAME) }' >crates/user/tests/pieces.rs
+commit_quietly pieces
+check "docs file read by pieces" "scope 1 packages: user" "" docs/x.md
 mkdir -p "$SCRATCH/gitwrap"
 REAL_GIT=$(command -v git)
 printf '#!/bin/sh\ncase " $* " in *" grep -l "*) exit 2 ;; esac\nexec %s "$@"\n' "$REAL_GIT" >"$SCRATCH/gitwrap/git"

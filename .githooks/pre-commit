@@ -495,15 +495,11 @@ read_across_packages() {
   needle="${package_dir#*/}/$rest"
   if [[ "$rest" == */* ]]; then needle="${package_dir#*/}/${rest%/*}"; fi
   local status=0
-  git grep -q -F -e "$needle" -- . ":(exclude)$package_dir" ':(exclude)*CL''AUDE.md' ':(exclude)backlog' ':(exclude).cache' || status=$?
+  git grep -q -F -e "$needle" -- . ":(exclude)$package_dir" ':(exclude)*CL''AUDE.md' ':(exclude)backlog' ':(exclude).cache' ':(exclude)docs/*.md' || status=$?
   [ "$status" -ne 1 ]
 }
 
 READER_DEPTH=3
-
-reader_path() {
-  [[ "$1" =~ ^(deploy|lab|schemas)/ ]]
-}
 
 reader_needles() {
   local path=$1
@@ -538,6 +534,14 @@ reader_script() {
   [ -x "$1" ]
 }
 
+reader_follows() {
+  local path=$1 file=$2 lines
+  reader_script "$file" || return 1
+  [[ "$path" == docs/* ]] || return 0
+  lines=$(grep -F -e "$path" -- "$file") || return 0
+  grep -q -v '^[[:space:]]*#' <<<"$lines"
+}
+
 reader_level() {
   local script=$1 found file
   local -a files
@@ -551,10 +555,10 @@ reader_level() {
   for file in "${files[@]}"; do
     if [ -n "$file" ]; then READER_DIRS+=("$(cut -d/ -f1-2 <<<"$file")"); fi
   done
-  found=$(reader_grep S "$script" deploy lab schemas) || { READER_ERROR="git grep failed for $script"; return 1; }
+  found=$(reader_grep S "$script" deploy lab schemas docs) || { READER_ERROR="git grep failed for $script"; return 1; }
   mapfile -t files <<<"$found"
   for file in "${files[@]}"; do
-    if [ -n "$file" ] && reader_script "$file" && [[ "$READER_SEEN" != *$'\n'"$file"$'\n'* ]]; then
+    if [ -n "$file" ] && reader_follows "$script" "$file" && [[ "$READER_SEEN" != *$'\n'"$file"$'\n'* ]]; then
       READER_SEEN+="$file"$'\n'
       READER_NEXT+=("$file")
     fi
@@ -718,7 +722,7 @@ compute_scope() {
       if member_manifest_path "$path"; then MANIFEST_PATHS+=("$path"); fi
     done <<<"$staged"
     if [ -z "$SCOPE_REASON" ]; then
-      readers=$(grep -E '^(deploy|lab|schemas)/' <<<"$staged" || true)
+      readers=$(grep -E '^(deploy|lab|schemas|docs)/' <<<"$staged" || true)
       if [ -n "$readers" ]; then
         staged=$(grep -vxF -f <(printf '%s\n' "$readers") <<<"$staged" || true)
         while IFS= read -r path; do
