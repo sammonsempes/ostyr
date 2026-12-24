@@ -135,7 +135,7 @@ pub struct Followed {
 }
 
 
-/// The child as the loop sees it: a read and a look at its exit of at most the given wait, whether its job holds a process, a pause, a monotonic clock in milliseconds, the stop flag.
+/// The child as the loop sees it: a read and a look at its exit of at most the given wait, how many processes its job holds, a pause, a monotonic clock in milliseconds, the stop flag.
 pub struct StepWatch<'a> {
     pub read: &'a mut DeployReadFn<'a>,
     pub exited: &'a mut DeployExitFn<'a>,
@@ -209,14 +209,17 @@ pub fn exit_wait(read_waited: bool, slice: Duration) -> Duration {
 
 
 /// Whether the job still holds a process; a look that fails is logged once per run and never read as an empty job.
-pub fn tree_runs(look: Result<bool, ConsoleError>, blind: &mut bool) -> bool {
-    look.unwrap_or_else(|error| {
-        if !*blind {
-            warn!(%error, "deploy job not readable, taken as running");
+pub fn tree_runs(look: Result<usize, ConsoleError>, blind: &mut bool) -> bool {
+    match look {
+        Ok(processes) => processes > 0,
+        Err(error) => {
+            if !*blind {
+                warn!(%error, "deploy job not readable, taken as running");
+            }
+            *blind = true;
+            true
         }
-        *blind = true;
-        true
-    })
+    }
 }
 
 
@@ -360,7 +363,7 @@ pub fn run_deploy_step_with(
         let mut watch = StepWatch {
             read: &mut |chunk, wait| look_at(&output, chunk, wait),
             exited: &mut |wait| wait_for_exit(&child, u32::try_from(wait.as_millis()).unwrap_or(MAX_WAIT_MILLIS)),
-            tree: &|| child_process_ids(&child).map(|ids| !ids.is_empty()),
+            tree: &|| child_process_ids(&child).map(|ids| ids.len()),
             pause: &std::thread::sleep,
             clock,
             stopped: &stopped,
