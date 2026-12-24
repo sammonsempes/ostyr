@@ -8741,6 +8741,7 @@ dependencies = [
 name = "web-ui"
 version = "0.0.0"
 dependencies = [
+ "agent-command",
  "arc-swap",
  "axum",
  "axum-server",
@@ -8757,6 +8758,7 @@ dependencies = [
  "hyper-util",
  "maud",
  "oncall",
+ "patch-rollout",
  "rcgen",
  "reqwest",
  "rustls",
