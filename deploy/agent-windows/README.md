@@ -34,6 +34,7 @@ What it does, in order, nothing written before the checks pass:
 6. Reads back the data, state and spool directories (owner and access list equal the installer's descriptor, no reparse point) and creates `agent.key`, `agent.crt`, `platform-ca.pem`, `agent.yaml`, `settings.yaml` (`audit_file: audit-log`) and `command-keys.yaml` (the checked bytes of the bundle, or `keys: []` for a four-file bundle) in `C:\ProgramData\Ostyr\state`. Each file is created empty by one `CreateNew` call carrying the descriptor `O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)` (owner Administrators, SYSTEM and Administrators only, never readable by Users), its descriptor is read back from the open handle, and only then are the bytes written through that handle.
 7. Starts the service with `C:\Windows\System32\sc.exe start` and polls `Get-Service` up to 30 times, one second apart, until `Running` (or `Stopped`, a named failure).
 8. Removes its staging copy always, and every file it placed after any failure.
+9. When all of the above succeeded, gives the event log `Microsoft-Windows-Windows Defender/Operational` a maximum size of 64 MiB with `C:\Windows\System32\wevtutil.exe` and reads it back (see "The size of the Defender event log").
 
 A failure after the service was registered leaves the service registered with no key (the placed files are removed): a service that fails at start is restarted by Windows every 60 s until `-Uninstall`, which is the recovery. A rerun is always refused (the binary itself answers `AlreadyInstalled` for a present program or service, so the script refuses first, naming the case): an update of a different version is the W13 path, not this script.
 
@@ -41,9 +42,26 @@ A failure after the service was registered leaves the service registered with no
 
 The binary registers the recovery actions with the service and reads them back; the script never sets them. `sc.exe qfailure OstyrAgent` shows three `RESTART -- Delay = 60000 milliseconds` lines and a reset period of 86400 seconds, and `sc.exe qfailureflag OstyrAgent` shows `TRUE` (a stop with an error counts as a failure too). Windows restarts the service 60 seconds after each failure, repeats the last action after the third, and forgets the count after a day without a failure.
 
-An installer killed between the registration of the service and that setting leaves a service that Windows never restarts: `qfailure` then shows a reset period of 0 and no `FAILURE_ACTIONS` line, `qfailureflag` shows `FALSE`. After any interrupted install, run `-Uninstall` and install again.
+An installer killed between the registration of the service and that setting leaves a service that Windows never restarts: `qfailure` then shows a reset period of 0 and no `FAILURE_ACTIONS` line, `qfailureflag` shows `FALSE`. After an install interrupted before the line `service OstyrAgent is running`, run `-Uninstall` and install again.
 
 An installer killed on the way can also leave a staging directory `.ostyr-install-<guid>` beside `install.ps1` (the program and `SHA256SUMS`, protected, no secret). `-Uninstall` does not remove it: delete it by hand.
+
+### The size of the Defender event log
+
+Windows gives this log 1 MiB, about 250 detections: a flood overwrites it in seconds, and an agent that is stopped or late loses the oldest ones. 64 MiB hold about 14 700 detections, 8 minutes at the highest rate measured (31 a second); the file grows only as events arrive. The install ends with exactly one of these lines on stdout, and with exit code 0 in all three cases:
+
+- `defender event log size is 67108864 bytes (raised)`: the size was smaller, it was set and read back.
+- `defender event log size is <n> bytes (kept)`: it was already 64 MiB or more, nothing was written. A larger size is never lowered.
+- `defender event log size was NOT raised: <reason>`: the agent is installed and runs, only the log keeps its size. `exit code 15007` means that the log does not exist on this host, `exit code 5` that Windows refused the change.
+
+If the install stopped after `service OstyrAgent is running`, or printed `NOT raised`, it is complete: do not uninstall; run the two `wevtutil` commands below. The same two commands, elevated, once, are for every agent that was installed before this step existed: an update replaces the program only. Run them again after a Windows feature update, which may put the size back.
+
+    wevtutil sl "Microsoft-Windows-Windows Defender/Operational" /ms:67108864
+    wevtutil gl "Microsoft-Windows-Windows Defender/Operational"
+
+The second must show `maxSize: 67108864`: the first reports success for any number. `-Uninstall` leaves the size as it is, because the former value is not known and a smaller log would lose events. To put the Windows default back:
+
+    wevtutil sl "Microsoft-Windows-Windows Defender/Operational" /ms:1052672
 
 ### Whether the keys were accepted
 
@@ -90,6 +108,9 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - `Get-Service -Name` in PowerShell 5.1 also matches a display name: an administrator-made service with the display name `OstyrAgent` makes the install refuse and `-Uninstall` fail at `sc.exe delete` (error 1060); the decoy is left untouched.
 - `-Uninstall` deletes a service named `OstyrAgent` without checking its image path.
 
+- More than about 14 700 detections during one pause of the agent still lose the oldest: the agent then sends a line `agent.event_gap` of reason `hole`, which the platform stores. A winget run can hold the agent for 900 s, longer than 64 MiB last at the highest rate.
+- Nothing reports a Defender log size that is put back to 1 MiB later. That a Defender platform update or a Windows feature update keeps the size is not proved.
+- The size step has no deadline: a `wevtutil.exe` that hangs holds the window, with the agent installed and running. Ctrl-C or closing the window then loses nothing but the size.
 - Unsigned until V2: `-StageDigest` identifies one build, not a source tree (the release exe is not reproducible: the PE header timestamp differs between two builds of one tree).
 - The openssl checks of the Linux installer (certificate identity, key matches certificate, expiry, CA flag) are not made: PowerShell 5.1 cannot import a PEM key. A wrong pair fails closed (the TLS handshake is refused).
 - The script does not check that a command public key is a valid curve point: `init.sh` derives the keys and the bundle digest covers them. A key the agent finds weak installs, the service runs and `agent.log` names the keys file.
@@ -98,4 +119,4 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - The script cannot see a service registered by hand before it runs; the binary refuses an existing service.
 - `Microsoft.PowerShell` module logging (event 4103) records cmdlet parameters: the script passes no key byte to a cmdlet, but a machine that logs script blocks (4104) records the script text, which holds no secret.
 
-Tests (by hand, as root on the build host): `tests/static-test.sh` (build recipe and the pins of `install.ps1`), `tests/mutants.sh` (mutated copies the static test must refuse), `tests/bundle-test.sh <lab id> <built stage> <digest file>` (every refusal of `install.ps1` and the real install, rerun and `-Uninstall` on a `windows-single` VM; the check "a standard user is refused as not elevated" read an empty answer twice under load, empty output, and passed alone: rerun it alone before reading it as a failure).
+Tests (by hand, as root on the build host): `tests/static-test.sh` (build recipe and the pins of `install.ps1`), `tests/mutants.sh` (mutated copies the static test must refuse), `tests/bundle-test.sh <lab id> <built stage> <digest file>` (every refusal of `install.ps1` and the real install, rerun, Defender log size and `-Uninstall` on a throwaway `windows-single` VM; it creates `C:\ostyr-install` itself; the check "a standard user is refused as not elevated" read an empty answer twice under load, empty output, and passed alone: rerun it alone before reading it as a failure).

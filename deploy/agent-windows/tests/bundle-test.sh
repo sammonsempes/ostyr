@@ -5,7 +5,9 @@
 # then one run per refusal, each of which must exit 1 with its named line and leave nothing installed (no Program Files directory, no data directory, no
 # service, no staging copy). The stage holds a fake executable, so a run that wrongly goes past a check fails at the exe run instead of installing.
 # The W14A3 checks run the real lifecycle on the VM (install, rerun, -Uninstall, taken names, links and junctions in the trees, a standard user's
-# leftover directory) and leave the VM as they found it. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
+# leftover directory) and leave the VM as they found it. The R02M4C checks change the size of the Defender event log, put stand-ins before wevtutil.exe
+# (an Image File Execution Options debugger) and unregister the Defender event provider for a moment: a throwaway VM only. They end with the provider
+# imported again and the size at 1052672, the Windows default. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +31,12 @@ readonly REMOTE_ROOT='C:\ostyr-install'
 readonly REMOTE_TEST="$REMOTE_ROOT\\bt$$"
 readonly REMOTE_UNSAFE='C:\Windows\Temp\ostyr-bt'"$$"
 readonly REMOTE_TARGET='C:\Windows\Temp\ostyr-target'"$$"
+readonly WEVTUTIL='C:\Windows\System32\wevtutil.exe'
+readonly DEFENDER_LOG='Microsoft-Windows-Windows Defender/Operational'
+readonly STAND_IN_KEY='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\wevtutil.exe'
+readonly DEFAULT_LOG_BYTES=1052672
+readonly TARGET_LOG_BYTES=67108864
+readonly LOG_LINE='defender event log size'
 readonly POWERSHELL_EXE='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 readonly POWERSHELL='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass'
 readonly ZERO_DIGEST=0000000000000000000000000000000000000000000000000000000000000000
@@ -61,7 +69,13 @@ vm() {
     { ssh -n "${SSH_OPTIONS[@]}" "$WS_USER@$WS_ADDRESS" "$1" || true; } | tr -d '\r'
 }
 
+restore_defender_log() {
+    vm "Remove-Item '$STAND_IN_KEY' -ErrorAction SilentlyContinue; & '$WEVTUTIL' gl '$DEFENDER_LOG' 2>&1 | Out-Null; \
+if (\$LASTEXITCODE -ne 0) { & '$WEVTUTIL' im '$REMOTE_TEST\\defender.man' 2>&1 | Out-Null }; & '$WEVTUTIL' sl '$DEFENDER_LOG' /e:true /ms:$DEFAULT_LOG_BYTES" >/dev/null 2>&1 || true
+}
+
 cleanup_remote() {
+    restore_defender_log
     vm "if (Test-Path '$REMOTE_TEST\\install.ps1') { & '$POWERSHELL_EXE' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$REMOTE_TEST\\install.ps1' -Uninstall | Out-Null }; \
 Remove-Item -Recurse -Force '$REMOTE_TEST', '$REMOTE_UNSAFE', '$REMOTE_TARGET', 'C:\\victim', 'C:\\ProgramData\\Ostyr.leftover', 'C:\\ProgramData\\Ostyr.moved', 'C:\\ProgramData\\Ostyr.leftover2', 'C:\\Program Files\\Ostyr.leftover' -ErrorAction SilentlyContinue; \
 Unregister-ScheduledTask -TaskName ostyrbt -Confirm:\$false -ErrorAction SilentlyContinue; Remove-LocalUser -Name ostyrtest -ErrorAction SilentlyContinue" >/dev/null 2>&1 || true
@@ -205,8 +219,18 @@ cp -r "$HARNESS/tree/bundles/issued" "$HARNESS/tree/bundles/weak_key"
 sed -i "10s/: .*/: $ZERO_DIGEST/" "$HARNESS/tree/bundles/weak_key/command-keys.yaml"
 cp -r "$REAL_STAGE" "$HARNESS/tree/stages/real"
 cp "$FILE_INSTALL" "$HARNESS/tree/install.ps1"
+cat >"$HARNESS/tree/defender.man" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events"><instrumentation><events>
+<provider name="Microsoft-Windows-Windows Defender" guid="{11cd958a-c507-4ef3-b3f2-5fd9dfbd2c78}" symbol="D" resourceFileName="C:\Program Files\Windows Defender\MpEvMsg.dll" messageFileName="C:\Program Files\Windows Defender\MpEvMsg.dll">
+<channels><channel name="Microsoft-Windows-Windows Defender/Operational" chid="O" symbol="O" type="Operational" enabled="true" isolation="System"/></channels>
+<events><event value="1116" symbol="E" channel="O" level="win:Warning"/></events>
+</provider></events></instrumentation></instrumentationManifest>
+EOF
 
-vm "Remove-Item -Recurse -Force '$REMOTE_TEST' -ErrorAction SilentlyContinue" >/dev/null
+vm "New-Item -ItemType Directory -Force '$REMOTE_ROOT' | Out-Null; \
+icacls.exe '$REMOTE_ROOT' /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null; \
+Remove-Item -Recurse -Force '$REMOTE_TEST' -ErrorAction SilentlyContinue" >/dev/null
 scp -q -r "${SSH_OPTIONS[@]}" "$HARNESS/tree" "$WS_USER@$WS_ADDRESS:${REMOTE_TEST//\\//}"
 
 GOOD_STAGE_DIGEST="$(sums_digest "$HARNESS/tree/stages/good")"
@@ -759,6 +783,81 @@ script_file_link_refused() {
     grep -Fq 'exit=1' "$HARNESS/last.out" && grep -Fq 'the script file is a reparse point' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ]
 }
 
+log_ps() {
+    vm_ps "\$w = '$WEVTUTIL'; \$ch = '$DEFENDER_LOG'; \$k = '$STAND_IN_KEY'; $1"
+}
+
+log_size() {
+    log_ps '([xml](& $w gl $ch /f:xml)).channel.logging.maxSize'
+}
+
+log_enabled() {
+    log_ps '([xml](& $w gl $ch /f:xml)).channel.enabled'
+}
+
+new_log_record() {
+    log_ps 'Add-MpPreference -ExclusionPath C:\ostyr-none; Start-Sleep 2; Remove-MpPreference -ExclusionPath C:\ostyr-none; $id = ""; for ($i = 0; $i -lt 30 -and -not $id; $i++) { Start-Sleep 1; $id = [string]([regex]::Match(((& $w qe $ch /c:1 /rd:true /f:xml) -join ""), "<EventRecordID>(\d+)<").Groups[1].Value) }; $id'
+}
+
+log_holds_record() {
+    [[ "$1" =~ ^[0-9]+$ ]] && log_ps "(& \$w qe \$ch '/q:*[System[(EventRecordID=$1)]]' /f:xml) -join ''" | grep -Fq "<EventRecordID>$1</EventRecordID>"
+}
+
+set_log_size() {
+    log_ps "& \$w sl \$ch /ms:$1" >/dev/null
+    [ "$(log_size)" = "$1" ]
+}
+
+installed_saying() {
+    install_real
+    grep -Fxq 'exit=0' "$HARNESS/last.out" && [ "$(grep -F "$LOG_LINE" "$HARNESS/last.out")" = "$LOG_LINE $1" ] &&
+        [ "$(vm_ps '[string](Get-Service OstyrAgent).Status + "," + (Test-Path "C:\ProgramData\Ostyr\state\agent.key")')" = Running,True ]
+}
+
+log_case() {
+    local start="$1" end="$2" outcome="$3" record
+    cleared && set_log_size "$start" || return 1
+    record="$(new_log_record)"
+    log_holds_record "$record" || return 1
+    installed_saying "is $end bytes ($outcome)" && [ "$(log_size)" = "$end" ] && [ "$(log_enabled)" = true ] || return 1
+    log_holds_record "$record" || return 1
+    uninstall
+    grep -Fxq 'exit=0' "$HARNESS/last.out" && ! grep -Fq "$LOG_LINE" "$HARNESS/last.out" && [ "$(log_size)" = "$end" ]
+}
+
+absent_log_is_named() {
+    local named=0
+    cleared && set_log_size "$DEFAULT_LOG_BYTES" || return 1
+    log_ps '& $w um "$t\defender.man"; & $w gl $ch 2>&1 | Out-Null; "gl=$LASTEXITCODE"' | grep -Fxq 'gl=15007' &&
+        installed_saying 'was NOT raised: wevtutil.exe gl failed with exit code 15007 (its own message is on stderr)' && named=1
+    restore_defender_log
+    [ "$named" -eq 1 ] && [ "$(log_size)" = "$DEFAULT_LOG_BYTES" ] && cleared
+}
+
+plant_stand_in() {
+    log_ps "Copy-Item \$w \"\$t\\real.exe\" -Force; \$plain = (& \$w gl \$ch /f:xml) -join '|'; [System.IO.File]::WriteAllText(\"\$t\\stub.cmd\", \"@echo off\`r\`n$1\`r\`n\"); \
+New-Item -Force \$k | Out-Null; Set-ItemProperty \$k Debugger \"C:\\Windows\\System32\\cmd.exe /c \$t\\stub.cmd\"; 'same=' + (((& \$w gl \$ch /f:xml) -join '|') -ceq \$plain)"
+}
+
+stand_in_case() {
+    local body="$1" same="$2" outcome="$3" named=0
+    cleared && set_log_size "$DEFAULT_LOG_BYTES" || return 1
+    plant_stand_in "$body" | grep -Fxq "same=$same" && installed_saying "$outcome" && named=1
+    log_ps 'Remove-Item $k' >/dev/null
+    [ "$named" -eq 1 ] && [ "$(log_size)" = "$DEFAULT_LOG_BYTES" ] && cleared
+}
+
+unstartable_wevtutil() {
+    local named=0
+    cleared && set_log_size "$DEFAULT_LOG_BYTES" || return 1
+    log_ps 'New-Item -Force $k | Out-Null; Set-ItemProperty $k Debugger "$t\nothere.exe"' >/dev/null
+    installed_saying 'was NOT raised: wevtutil.exe could not be run' && named=1
+    log_ps 'Remove-Item $k' >/dev/null
+    [ "$named" -eq 1 ] && cleared
+}
+
+readonly REAL_ANSWER='%~dp0real.exe %2 %3 %4'
+
 expect "a routine-only keys file is refused by name" enrol_case keys_routine_only 'holds the routine key only: rerun init.sh on the compose host and reissue the bundle'
 expect "a keys file whose first line is not keys: is refused" enrol_case keys_header 'command-keys.yaml line 1 is not keys:'
 expect "a keys file with a fourth key is refused" enrol_case keys_fourth 'command-keys.yaml is not exactly 19 LF-terminated lines'
@@ -823,6 +922,21 @@ expect "without the rerun check a planted agent.key is not overwritten" taken_na
 expect "without the rerun check a state directory with the wrong descriptor is refused" foreign_state_descriptor_refused
 expect "an install.ps1 reached through a junction is refused (install and -Uninstall)" script_behind_junction_refused
 expect "an install.ps1 that is a symbolic link is refused" script_file_link_refused
+expect "defender log: 1 MiB is raised to 64 MiB, no event lost, and -Uninstall leaves it" log_case "$DEFAULT_LOG_BYTES" "$TARGET_LOG_BYTES" raised
+expect "defender log: a size just below 64 MiB is raised" log_case 67043328 "$TARGET_LOG_BYTES" raised
+expect "defender log: exactly 64 MiB is kept" log_case "$TARGET_LOG_BYTES" "$TARGET_LOG_BYTES" kept
+expect "defender log: 128 MiB is kept, never lowered, no event lost" log_case 134217728 134217728 kept
+expect "defender log: the largest size Windows takes is kept" log_case 9223372036854775807 9223372036854775807 kept
+expect "defender log: an absent log is named with 15007 and the agent stays installed" absent_log_is_named
+expect "defender log: a write that changes nothing is not called raised" stand_in_case "if %2==sl exit /b 0\`r\`n$REAL_ANSWER" True \
+    'was NOT raised: the size read back is still too small'
+expect "defender log: a refused write is named with its exit code" stand_in_case "if %2==sl exit /b 5\`r\`n$REAL_ANSWER" True \
+    'was NOT raised: wevtutil.exe sl failed with exit code 5 (its own message is on stderr)'
+expect "defender log: an answer with two sizes is refused" stand_in_case "$REAL_ANSWER\`r\`n$REAL_ANSWER" False \
+    'was NOT raised: wevtutil.exe gl did not answer with exactly one maximum size'
+expect "defender log: an answer with no size is refused" stand_in_case 'exit /b 0' False \
+    'was NOT raised: wevtutil.exe gl did not answer with exactly one maximum size'
+expect "defender log: a wevtutil.exe that cannot start gives the fixed line" unstartable_wevtutil
 
 if [ "$failures" -ne 0 ]; then
     echo "bundle-test: $failures check(s) failed" >&2
