@@ -58,7 +58,7 @@ fn network(id: &str, rule: &str) -> String {
 
 fn canary(id: &str, dataset: &str) -> String {
     format!(
-        r#"{{"@timestamp":"2026-12-20T10:00:00Z","ecs":{{"version":"8.11"}},"event":{{"id":"{id}","kind":"event","category":["network"],"dataset":"{dataset}"}},"source":{{"ip":"10.0.0.2"}}}}"#
+        r#"{{"@timestamp":"2026-12-20T10:00:00Z","ecs":{{"version":"8.11"}},"event":{{"id":"{id}","kind":"event","category":["network"],"dataset":"{dataset}"}},"source":{{"ip":"10.0.0.2"}},"destination":{{"port":23}}}}"#
     )
 }
 

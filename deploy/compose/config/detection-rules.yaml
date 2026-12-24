@@ -204,6 +204,7 @@ correlation:
     - canary-hit
   group-by:
     - source.ip
+    - destination.port
   timespan: 5m
   condition:
     gte: 1

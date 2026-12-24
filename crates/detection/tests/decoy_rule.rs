@@ -59,7 +59,7 @@ fn process_named(id: &str, name: &str, container: &str) -> String {
 const ALERT_EVENT: &str = r#"{"@timestamp":"2026-12-19T10:00:07Z","ecs":{"version":"8.11"},"event":{"id":"i1","kind":"event","category":["network"]},"rule":{"name":"ET probe"},"host":{"name":"h1"}}"#;
 
 
-const CANARY_HIT: &str = r#"{"@timestamp":"2026-12-19T10:00:08Z","ecs":{"version":"8.11"},"event":{"id":"k1","kind":"event","category":["network"],"dataset":"collector.canary_hit"},"source":{"ip":"10.99.0.2"}}"#;
+const CANARY_HIT: &str = r#"{"@timestamp":"2026-12-19T10:00:08Z","ecs":{"version":"8.11"},"event":{"id":"k1","kind":"event","category":["network"],"dataset":"collector.canary_hit"},"source":{"ip":"10.99.0.2"},"destination":{"port":23}}"#;
 
 
 const CANARY_SUMMARY: &str = r#"{"@timestamp":"2026-12-19T10:00:09Z","ecs":{"version":"8.11"},"event":{"id":"k2","kind":"event","category":["network"],"dataset":"collector.canary_summary"}}"#;

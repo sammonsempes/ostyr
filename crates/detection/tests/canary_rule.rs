@@ -43,6 +43,12 @@ const FIRST_PEER: &str = "10.99.0.2";
 const SECOND_PEER: &str = "10.99.0.3";
 
 
+const TELNET_PORT: u16 = 23;
+
+
+const SSH_PORT: u16 = 2222;
+
+
 const ESCAPE_PEER: &str = "\\u001b[2J";
 
 
@@ -66,9 +72,9 @@ fn event(id: &str, second: usize, dataset: &str, rest: &str) -> String {
 }
 
 
-fn hit(id: &str, second: usize, peer: &str) -> String {
+fn hit(id: &str, second: usize, peer: &str, port: u16) -> String {
     let rest = format!(
-        r#","source":{{"ip":"{peer}","port":40100}},"destination":{{"ip":"10.99.0.1","port":23}},"labels":{{"canary_service":"telnet","canary_logtype":"6001","canary_repeats":"0","canary_username":"root","canary_credential":"hunter2"}}"#
+        r#","source":{{"ip":"{peer}","port":40100}},"destination":{{"ip":"10.99.0.1","port":{port}}},"labels":{{"canary_service":"telnet","canary_logtype":"6001","canary_repeats":"0","canary_username":"root","canary_credential":"hunter2"}}"#
     );
     event(id, second, HIT, &rest)
 }
@@ -89,7 +95,7 @@ fn summary(id: &str, raised: &str) -> String {
 }
 
 
-/// What must raise nothing: a flow, a syslog line, near names, the dataset text elsewhere, a hit without its source.
+/// What must raise nothing: a flow, a syslog line, near names, the dataset text elsewhere, a hit without its source, a hit without its port.
 fn quiet_events() -> Vec<String> {
     let peer = r#","source":{"ip":"10.99.0.2","port":40100},"destination":{"ip":"10.99.0.1","port":23}"#;
     vec![
@@ -105,6 +111,12 @@ fn quiet_events() -> Vec<String> {
         ),
         event("q6", 0, "collector.netflow", &format!(r#"{peer},"host":{{"name":"{HIT}"}}"#)),
         event("q7", 0, HIT, r#","destination":{"ip":"10.99.0.1","port":23}"#),
+        event(
+            "q8",
+            0,
+            HIT,
+            r#","source":{"ip":"10.99.0.2","port":40100},"destination":{"ip":"10.99.0.1"}"#,
+        ),
     ]
 }
 
@@ -155,7 +167,7 @@ fn loads(rules: &str, mapping: &str) -> Result<bool, TestError> {
     let pack = dir.path();
     let summaries = SUMMARY_COUNTERS.map(|counter| summary(counter, counter));
     let corpus = [
-        ("hit", vec![hit("h1", 0, FIRST_PEER)], 1, 0),
+        ("hit", vec![hit("h1", 0, FIRST_PEER, TELNET_PORT)], 1, 0),
         ("summary", summaries.to_vec(), 0, SUMMARY_COUNTERS.len()),
         ("quiet", quiet_events(), 0, 0),
     ];
@@ -198,7 +210,9 @@ fn a_changed_canary_rule_or_mapping_is_caught_by_the_corpus() -> TestResult {
     refused_after("collector.canary_summary\n", "collector.canary_summery\n")?;
     refused_after("category: network_connection", "category: file_event")?;
     refused_after("    - canary-hit\n", "    - canary-summary\n")?;
-    refused_after("  group-by:\n    - source.ip\n", "")?;
+    refused_after("  group-by:\n    - source.ip\n    - destination.port\n", "")?;
+    refused_after("    - source.ip\n    - destination.port\n", "    - source.ip\n")?;
+    refused_after("    - source.ip\n    - destination.port\n", "    - destination.port\n")?;
     let mapping = SHIPPED_MAPPING.replace("Dataset: event.dataset", "Dataset: event.module");
     assert_ne!(mapping, SHIPPED_MAPPING);
     assert!(!loads(canary_rules()?, &mapping)?);
@@ -207,8 +221,8 @@ fn a_changed_canary_rule_or_mapping_is_caught_by_the_corpus() -> TestResult {
 
 
 #[test]
-fn a_hit_alert_is_high_and_names_the_peer_without_a_host() -> TestResult {
-    let alerts = shipped_alerts(&[hit("h1", 0, FIRST_PEER)])?;
+fn a_hit_alert_is_high_and_names_the_peer_and_the_port_without_a_host() -> TestResult {
+    let alerts = shipped_alerts(&[hit("h1", 0, FIRST_PEER, SSH_PORT)])?;
     let shown: Vec<(&str, Level)> = alerts.iter().map(|alert| (alert.rule_id.as_str(), alert.level)).collect();
     let groups: Vec<(&str, &str)> = alerts
         .iter()
@@ -216,7 +230,7 @@ fn a_hit_alert_is_high_and_names_the_peer_without_a_host() -> TestResult {
         .map(|(field, value)| (field.as_str(), value.as_str()))
         .collect();
     assert_eq!(shown, [(HIT_RULE, Level::High)]);
-    assert_eq!(groups, [("source.ip", FIRST_PEER)]);
+    assert_eq!(groups, [("destination.port", "2222"), ("source.ip", FIRST_PEER)]);
     Ok(())
 }
 
@@ -239,10 +253,33 @@ fn a_summary_alert_is_medium_and_says_that_a_device_may_be_hidden() -> TestResul
 
 
 #[test]
-fn every_hit_raises_its_own_alert_grouped_by_peer() -> TestResult {
-    let alerts = shipped_alerts(&[hit("h1", 0, FIRST_PEER), hit("h2", 1, FIRST_PEER), hit("h3", 1, SECOND_PEER)])?;
-    let peers: Vec<Option<&str>> = alerts.iter().map(|alert| alert.group.get("source.ip").map(String::as_str)).collect();
-    assert_eq!(peers, [Some(FIRST_PEER), Some(FIRST_PEER), Some(SECOND_PEER)]);
+fn a_hit_without_its_source_or_its_port_raises_nothing() -> TestResult {
+    let without_source = event("n1", 0, HIT, r#","destination":{"ip":"10.99.0.1","port":23}"#);
+    let without_port = event(
+        "n2",
+        0,
+        HIT,
+        r#","source":{"ip":"10.99.0.2","port":40100},"destination":{"ip":"10.99.0.1"}"#,
+    );
+    assert!(shipped_alerts(&[without_source])?.is_empty());
+    assert!(shipped_alerts(&[without_port])?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn every_hit_raises_its_own_alert_grouped_by_peer_and_port() -> TestResult {
+    let alerts = shipped_alerts(&[
+        hit("h1", 0, FIRST_PEER, TELNET_PORT),
+        hit("h2", 1, FIRST_PEER, TELNET_PORT),
+        hit("h3", 1, FIRST_PEER, SSH_PORT),
+        hit("h4", 1, SECOND_PEER, TELNET_PORT),
+    ])?;
+    let groups: Vec<Vec<&str>> = alerts.iter().map(|alert| alert.group.values().map(String::as_str).collect()).collect();
+    assert_eq!(
+        groups,
+        [["23", FIRST_PEER], ["23", FIRST_PEER], ["2222", FIRST_PEER], ["23", SECOND_PEER]]
+    );
     assert!(alerts.iter().all(|alert| alert.dedupe.is_none()));
     Ok(())
 }
@@ -250,7 +287,7 @@ fn every_hit_raises_its_own_alert_grouped_by_peer() -> TestResult {
 
 #[test]
 fn an_escape_sequence_as_peer_raises_the_alert_with_the_text_unchanged() -> TestResult {
-    let alerts = shipped_alerts(&[hit("h1", 0, ESCAPE_PEER)])?;
+    let alerts = shipped_alerts(&[hit("h1", 0, ESCAPE_PEER, TELNET_PORT)])?;
     let peers: Vec<Option<&str>> = alerts.iter().map(|alert| alert.group.get("source.ip").map(String::as_str)).collect();
     assert_eq!(peers, [Some("\u{1b}[2J")]);
     Ok(())
@@ -260,7 +297,14 @@ fn an_escape_sequence_as_peer_raises_the_alert_with_the_text_unchanged() -> Test
 #[test]
 fn a_flood_of_hits_loses_no_alert_and_no_group() -> TestResult {
     let events: Vec<String> = (0..FLOOD_EVENTS)
-        .map(|i| hit(&format!("f{i}"), i / EVENTS_PER_SECOND, &format!("10.99.1.{}", i % FLOOD_SOURCES)))
+        .map(|i| {
+            hit(
+                &format!("f{i}"),
+                i / EVENTS_PER_SECOND,
+                &format!("10.99.1.{}", i % FLOOD_SOURCES),
+                TELNET_PORT,
+            )
+        })
         .collect();
     let mut state = State::default();
     let alerts = alerts_of(&rules_of(canary_rules()?)?, &mut state, &events)?;
