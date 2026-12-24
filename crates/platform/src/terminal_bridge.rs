@@ -21,8 +21,8 @@ use remote_shell::attach_ticket_model::TICKET_SECONDS;
 use remote_shell::backend::pg_store_fn;
 use remote_shell::claim_model::SecretStore;
 use remote_shell::error::StoreError;
-use remote_shell::frames::{on_browser, on_clock, on_nats, on_stream_closed, start};
-use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Phase, Step};
+use remote_shell::frames::{on_browser, on_clock, on_nats, on_stream_closed, start, takes_input};
+use remote_shell::frames_model::{AgentItem, BrowserItem, Closed, FrameSession, Identity, NatsMessage, Step};
 use remote_shell::open::MAX_CLOCK_SKEW_SECONDS;
 use remote_shell::open_store::close_unproved;
 use remote_shell::session::CloseReason;
@@ -549,11 +549,11 @@ pub fn client_step(session: &mut FrameSession, now: u64, item: &ClientItem) -> S
 }
 
 
-/// The next message of the agent or item of the client, at random when both are ready, so a flood of one never starves the other; the client is read only once the agent is attached.
-pub async fn next_traffic(subscription: &mut Subscriber, input: &mut Receiver<ClientItem>, attached: bool) -> Traffic {
+/// The next message of the agent or item of the client, at random when both are ready, so a flood of one never starves the other; the client is read only once the agent is attached and while the gateway keeps up.
+pub async fn next_traffic(subscription: &mut Subscriber, input: &mut Receiver<ClientItem>, window_open: bool) -> Traffic {
     tokio::select! {
         message = subscription.next() => Traffic::Agent(message),
-        Some(item) = input.recv(), if attached => Traffic::Client(item),
+        Some(item) = input.recv(), if window_open => Traffic::Client(item),
     }
 }
 
@@ -741,7 +741,7 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
     let mut told = false;
     let closed: Mutex<Option<Closed>> = Mutex::new(None);
     for _step in (0..max_steps).take_while(|_step| closed_of(&closed).is_none()) {
-        let attached = matches!(session.phase, Phase::Live(_));
+        let window_open = takes_input(&session);
         let step = tokio::select! {
             biased;
             first = next_loss(&mut loss) => loss_step(&mut session, (wiring.clock)(), first),
@@ -750,7 +750,7 @@ pub async fn run_session(ends: SessionEnds) -> CloseReason {
                 end_step(&mut session, (wiring.clock)(), end)
             }
             _tick = ticker.tick() => tick_step(&wiring, &mut session, started),
-            traffic = next_traffic(&mut subscription, &mut input, attached) => match traffic {
+            traffic = next_traffic(&mut subscription, &mut input, window_open) => match traffic {
                 Traffic::Agent(message) => agent_step(&wiring, &mut session, message),
                 Traffic::Client(item) => client_step(&mut session, (wiring.clock)(), &item),
             },
