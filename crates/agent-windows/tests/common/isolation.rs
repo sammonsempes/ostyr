@@ -2,6 +2,7 @@ use agent_channel::agent_app::AgentFile;
 use agent_channel::blocking::spawn_named;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::accept_any_entries;
+use agent_windows::deploy_slot::{unsupported_body, DeployEnv};
 use agent_windows::isolation::IsolationEnv;
 use agent_windows::isolation::APPLY_THREAD;
 use agent_windows::outcome::{OutcomeSink, OUTCOME_THREAD};
@@ -330,4 +331,28 @@ pub fn stage_base(state: &Path) -> Result<StageEnv, Box<dyn std::error::Error>> 
         end: tokio::sync::Notify::new(),
         health_deadline: std::time::Duration::from_secs(agent_windows::update_confirm::HEALTH_DEADLINE_SECONDS),
     })
+}
+
+
+/// A deploy environment with the shipped body, a frozen clock and no pause.
+pub fn deploy_env(state: &Path) -> Arc<DeployEnv> {
+    Arc::new(deploy_base(state))
+}
+
+
+pub fn deploy_base(state: &Path) -> DeployEnv {
+    DeployEnv {
+        state_dir: state.to_path_buf(),
+        slot: std::sync::atomic::AtomicBool::new(false),
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        winget: agent_windows::types::WingetLock::default(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        clock: Arc::new(|| 0),
+        pause: Arc::new(|| ()),
+        body: unsupported_body,
+        run: Arc::new(|_step, _mode, _stop| Err(agent_windows::error::DeployRunError::Deadline)),
+        locate: || Err(agent_windows::winget_find::FindError::NotFound),
+        service: |_name, _wait| Err(sys_windows::types::SysmonReadError::WorkerFailed),
+        protect: protect_plain,
+    }
 }

@@ -221,6 +221,7 @@ fn run_with(
                     spawn_named,
                     stage,
                     no_metrics,
+                    agent_windows::deploy_slot::unsupported_body,
                 ),
             ),
         )
@@ -532,6 +533,7 @@ fn a_service_whose_watch_thread_cannot_start_ends_with_a_named_error_before_runn
                     refusing_the_watch,
                     plain_stage,
                     no_metrics,
+                    agent_windows::deploy_slot::unsupported_body,
                 ),
             ),
         )

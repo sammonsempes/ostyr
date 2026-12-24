@@ -559,6 +559,7 @@ fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy: isolation::policy_env(root.path()),
             update: isolation::update_env(root.path())?,
+            deploy: isolation::deploy_env(root.path()),
         },
         log_path,
         _root: root,

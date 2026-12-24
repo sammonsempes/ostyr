@@ -326,7 +326,7 @@ fn the_production_rounds_spool_a_host_metrics_line_through_serve_rounds() -> Tes
         (&site.state, &site.spool),
         (1, empty_output, no_pause),
         (&stop_receiver, &stopping),
-        (None, production_metrics),
+        (None, production_metrics, &agent_windows::types::WingetLock::default()),
     );
     assert_eq!(ended, Stop::RoundCap);
     let spooled = std::fs::read_to_string(&site.spool)?;
