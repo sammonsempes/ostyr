@@ -1,4 +1,4 @@
-use crate::harness::{fire, get, get_with, harness, location_of, sign_in, without_tokens, Harness, Reply, Req, CLIENT_PORT};
+use crate::harness::{csrf_in, fire, get, get_with, harness, location_of, sign_in, without_tokens, Harness, Reply, Req, CLIENT_PORT};
 use crate::stub::{Mode, LEAK, TOKEN};
 use crate::types::TestResult;
 use agent_command::deploy::DEPLOY_FAILURE_WORDS;
@@ -70,6 +70,21 @@ const HALVES: usize = 2;
 
 
 const REPLY_BYTES: usize = 4_194_304;
+
+
+const WRITTEN_BODY_LIMIT: usize = 278_528;
+
+
+const LONG_PACKAGE_CHARS: usize = 300;
+
+
+const SHOWN_PACKAGE_CHARS: usize = 256;
+
+
+const STOP_AFTER: u32 = 7;
+
+
+const OTHER_SOURCE: u8 = 2;
 
 
 const LANGUAGES: [Language; 2] = [Language::English, Language::French];
@@ -645,5 +660,130 @@ async fn head_answers_without_a_body_and_every_other_method_is_refused_without_a
         assert_eq!(location_of(&anonymous).as_deref(), Some("/login"));
     }
     assert_eq!(seen(&rig)?, ["/deployments", "/deployments/nginx-security"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn each_of_the_twelve_platform_words_is_shown_as_its_own_row() -> TestResult {
+    let words = [
+        "no_outcome",
+        "outcome_conflict",
+        "interrupted_issue",
+        "publish_unconfirmed",
+        "no_key",
+        "invalid_agent",
+        "signing_key_unusable",
+        "agent_queue_full",
+        "orders_unavailable",
+        "sequence_gap",
+        "agent_limit",
+        "command_unavailable",
+    ];
+    let rows: Vec<Value> = words
+        .iter()
+        .map(|word| device(&format!("pc-{word}").replace('_', "-"), "failed", Some(word)))
+        .collect();
+    let page = page_of(PAGE, &detail(&[wave(&rows)])).await?;
+    assert!(!page.body.contains("Unreadable row."), "{}", page.body);
+    for word in words {
+        let id = format!("pc-{word}").replace('_', "-");
+        assert!(
+            page.body.contains(&format!("<tr><td>{id}</td><td>Failed</td><td>{word}</td></tr>")),
+            "{word}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_reply_limit_is_278528_bytes() -> TestResult {
+    assert_eq!(DEPLOYMENTS_BODY_LIMIT, WRITTEN_BODY_LIMIT);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_french_detail_names_every_state_and_the_unreadable_row() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    let bad = device("evil.corp", "issued", None);
+    plant(
+        &rig,
+        StatusCode::OK,
+        &detail(&[
+            wave(&[
+                device("pilot-1", "succeeded", None),
+                device("pilot-2", "failed", Some("rolled_back")),
+                bad,
+            ]),
+            wave(&[
+                device("srv-1", "issued", None),
+                device("srv-2", "issuing", None),
+                device("srv-3", "not_issued", None),
+            ]),
+        ])
+        .to_string(),
+    )?;
+    let french = Req {
+        language: Some("fr".to_owned()),
+        ..get_with(PAGE, &session)
+    };
+    let page = fire(&rig, french).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    for expected in [
+        "<tr><td>pilot-1</td><td>Réussi</td><td>-</td></tr>",
+        "<tr><td>pilot-2</td><td>Échoué</td><td>rolled_back</td></tr>",
+        "<tr><td>srv-1</td><td>Ordonné</td><td>-</td></tr>",
+        "<tr><td>srv-2</td><td>Ordre en cours</td><td>-</td></tr>",
+        "<tr><td>srv-3</td><td>Non ordonné</td><td>-</td></tr>",
+        "Ligne illisible.",
+    ] {
+        assert!(page.body.contains(expected), "{expected}: {}", page.body);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_detail_labels_its_values_orders_its_columns_clips_and_links_back() -> TestResult {
+    let package = "p".repeat(LONG_PACKAGE_CHARS);
+    let reply = with(&with(&every_state(), "stop_after_failures", json!(STOP_AFTER)), "package", json!(package));
+    let page = page_of(PAGE, &reply).await?;
+    for expected in [
+        "<tr><th>Failures allowed before the stop</th><td>7</td></tr>",
+        "<tr><th>Wait before the health check (seconds)</th><td>30</td></tr>",
+        "<tr><th>Device</th><th>State</th><th>Reason</th></tr>",
+        "action=\"/deployments\" class=\"go\"><button type=\"submit\">Back to the deployments</button>",
+    ] {
+        assert!(page.body.contains(expected), "{expected}: {}", page.body);
+    }
+    assert!(page.body.contains(&"p".repeat(SHOWN_PACKAGE_CHARS)), "{}", page.body);
+    assert!(!page.body.contains(&"p".repeat(SHOWN_PACKAGE_CHARS + 1)), "{}", page.body);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn both_pages_carry_the_session_token_and_forward_the_browser_address() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    let other = fire(&rig, get_with("/cases/missing", &session)).await?;
+    let token = csrf_in(&other.body).ok_or("no token")?;
+    assert!(!token.is_empty());
+    for (path, reply) in [("/deployments", list(&[line(NAME)])), (PAGE, every_state())] {
+        plant(&rig, StatusCode::OK, &reply.to_string())?;
+        rig.stub.state.forwarded.lock().map_err(|_| "poisoned")?.clear();
+        let request = Req {
+            source: OTHER_SOURCE,
+            ..get_with(path, &session)
+        };
+        let page = fire(&rig, request).await?;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert_eq!(csrf_in(&page.body).as_deref(), Some(token.as_str()), "{path}");
+        let forwarded = rig.stub.state.forwarded.lock().map_err(|_| "poisoned")?.clone();
+        assert_eq!(forwarded, [Some("for=127.0.0.2".to_owned())], "{path}");
+    }
     Ok(())
 }

@@ -2287,6 +2287,7 @@ pub async fn desktop_forbidden_handler(State(state): State<Arc<StubState>>, uri:
 
 /// Both deployment reads: the reply a test planted, whatever the path, or a 404.
 pub async fn deployment_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
     state
         .deployment_paths
         .lock()
