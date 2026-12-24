@@ -143,7 +143,7 @@ Copy the stage and the three files `file-integrity.sh`, `tetragon.pin` and `tetr
 - **Network**: Tetragon opens no port. It answers on `/run/ostyr-tetragon/tetragon.sock`, which only root can reach. The installer fails when it finds a listening socket.
 - **A rerun changes nothing** when the files are the same. Another version replaces the files and restarts Tetragon; so does a damaged file or a run that was interrupted. Right after an interrupted run the script may answer `another file-integrity.sh is running` for a few seconds: run it again. File changes are not seen for about 40 s, up to 65 s on a server with 16 processors.
 - **Refused by name, nothing changed**: a processor other than x86_64, a kernel older than 6.8 or without BTF, kernel lockdown `[confidentiality]`, less than 1 GiB free under `/usr/local` or `/var/lib`, no agent, any other Tetragon (its files, its unit, or a running one under any name) or a drop-in for its unit.
-- **When Tetragon does not answer, or listens on the network**, the script prints its last log lines, stops and disables it, and exits with an error: this server then has no file monitoring.
+- **When Tetragon does not answer, or listens on the network**, the script stops and disables it, prints its last log lines, and exits with an error: this server then has no file monitoring.
 - **Debian 12 (kernel 6.1) is refused.** Proxmox and Debian 13 are accepted but were not measured. Rocky Linux and arm64 were not checked. Lockdown `[integrity]` (Secure Boot) is accepted and printed; no probe was tried under it.
 - **A refused server is silent on the platform**: the script exits with an error, but no page says that this server has no file monitoring.
 - **Disk**: at most three export files of 50 MB.

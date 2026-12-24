@@ -196,6 +196,7 @@ esac
 S
     stub journalctl <<'S'
 echo "journalctl $*" >>"$S/calls"
+for i in {1..100}; do if [ -e "$S/reader-waited-for" ]; then sleep 0.1; fi; done
 for i in {1..40}; do printf 'line %s \033[31m%0400d\n' "$i" 0; done
 S
     stub findmnt <<'S'
@@ -522,8 +523,20 @@ read_back_fails() {
     esac
     if run_script "$STAGE"; then return 1; fi
     grep -qF -- "$2" "$OUT" && [ ! -e "$MARKER" ] && [ "$(grep -c '^line ' "$OUT")" -eq 20 ] && ! grep -q '^line 20 ' "$OUT" && ! grep -q $'\033' "$OUT" && [ "$(grep '^line ' "$OUT" | awk 'length > 300' | wc -l)" -eq 0 ] &&
-        grep -qx 'file-integrity: the last 20 log lines of tetragon.service:' "$OUT" && grep -q 'it was stopped and disabled' "$OUT" && [ "$(cat "$STUB/active")" = inactive ] && [ "$(tail -n 1 "$CALLS")" = 'systemctl disable --now --quiet tetragon.service' ] &&
-        grep -qx 'journalctl -u tetragon.service -n 20 -o cat --no-pager' "$CALLS"
+        grep -qx 'file-integrity: the last 20 log lines of tetragon.service:' "$OUT" && grep -q 'it was stopped and disabled' "$OUT" && [ "$(cat "$STUB/active")" = inactive ] && [ "$(tail -n 2 "$CALLS")" = $'systemctl disable --now --quiet tetragon.service\njournalctl -u tetragon.service -n 20 -o cat --no-pager' ]
+}
+
+# The reader of the output goes after ten bytes, or the output cannot be written at all: the daemon is stopped and disabled all the same.
+read_back_fails_unheard() {
+    fresh
+    cat "$FIXTURES/ss-tcp-listener" >>"$STUB/ss"
+    case "$1" in
+        reader)
+            touch "$STUB/reader-waited-for"
+            ! AGENT_INSTALL_ROOT="$ROOT" timeout 120 "$DIST/file-integrity.sh" "$STAGE" 2>&1 | { head -c 10 >"$OUT"; exec <&-; rm "$STUB/reader-waited-for"; } || return 1 ;;
+        full) ! AGENT_INSTALL_ROOT="$ROOT" timeout 120 "$DIST/file-integrity.sh" "$STAGE" >/dev/full 2>&1 || return 1 ;;
+    esac
+    [ ! -e "$MARKER" ] && [ "$(cat "$STUB/active")" = inactive ] && grep -qx 'systemctl disable --now --quiet tetragon.service' "$CALLS"
 }
 
 read_back_cannot_stop() {
@@ -606,7 +619,7 @@ uninstall_removes_all() {
 uninstall_finds_leftovers() {
     fresh
     local before leftover library="$ROOT/usr/local/lib/ostyr" units="$ROOT/etc/systemd/system"
-    mkdir "$library/.file-integrity.old.copy" "$library/.file-integrity.abcdefghi" "$library/xfile-integrity.abcdefgh"
+    mkdir -p "$library/w/.file-integrity.abcdefgh" "$library/x.file-integrity.abcdefgh" "$library/.file-integrity.old.copy" "$library/.file-integrity.abcdefghi" "$library/xfile-integrity.abcdefgh"
     : >"$library/.file-integrity.ABCDEFGH"
     : >"$units/.tetragon.service.abcde"
     : >"$units/.tetragonxservice.abcdef"
@@ -1032,6 +1045,7 @@ run_checks() {
     expect "a restart that fails stops the daemon" read_back_fails restart-fails 'cannot be started'
     expect "a start that fails stops the daemon" failed_start_is_stopped
     expect "a daemon that cannot be stopped is named" read_back_cannot_stop
+    for kind in reader full; do expect "a failed daemon is stopped when nobody hears why ($kind)" read_back_fails_unheard "$kind"; done
     expect "a TCP listener fails the run" read_back_fails tcp 'listens on the network'
     expect "a UDP socket fails the run" read_back_fails udp 'listens on the network'
     expect "a failing ss fails the run" read_back_fails ss 'cannot be read'
@@ -1165,6 +1179,8 @@ run_mutants() {
     mutant leftovers_any_type 's/ -type "\$2"//' uninstall_finds_leftovers work
     mutant leftovers_dot_unquoted 's/\$\{3\/\/\.\/\\\\\.\}/$3/' uninstall_finds_leftovers unit
     mutant leftovers_no_first_dot 's/"\.\*\/\\\\\.\$/".*\/.$/' uninstall_finds_leftovers work
+    mutant leftovers_any_prefix 's/"\.\*\/\\\\\.\$/".*\\\\.$/' uninstall_finds_leftovers work
+    mutant leftovers_one_level_down 's/-maxdepth 1 -regextype/-maxdepth 2 -regextype/' uninstall_finds_leftovers work
     mutant leftover_unit_missed '/^    leftovers "\$\(dirname "\$UNIT_FILE"\)"/d' uninstall_finds_leftovers unit
     mutant leftover_marker_missed '/^    leftovers "\$STATE_DIR"/d' uninstall_finds_leftovers marker
     mutant leftovers_alone_missed '/every_leftover\)" \]; then found=1/d' uninstall_finds_leftovers work
@@ -1222,9 +1238,11 @@ run_mutants() {
     mutant window_always_printed 's/if \[ "\$running" = active \]; then echo/if true; then echo/' first_run_installs
     mutant library_closed 's/mkdir -m 0755 -- "\$LIBRARY_DIR"/mkdir -m 0700 -- "$LIBRARY_DIR"/' first_run_installs
     mutant unpacked_list_unread '/what was unpacked is not the list/d' bad_tarball_refused directory 'not the list of the wanted members'
-    mutant failed_daemon_left 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| .*/    :/' read_back_fails tcp 'listens on the network'
-    mutant failed_daemon_left_enabled 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\|/    "$SYSTEMCTL" stop "$UNIT_NAME" ||/' read_back_fails tcp 'listens on the network'
-    mutant failed_stop_unsaid 's/ \|\| fail "\$1; it could not be stopped.*/ || true/' read_back_cannot_stop
+    mutant failed_daemon_left 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| stopped=0/    :/' read_back_fails tcp 'listens on the network'
+    mutant failed_daemon_left_enabled 's/^    "\$SYSTEMCTL" disable --now --quiet "\$UNIT_NAME" \|\| stopped=0/    "$SYSTEMCTL" stop "$UNIT_NAME" || stopped=0/' read_back_fails tcp 'listens on the network'
+    mutant failed_stop_unsaid '/it could not be stopped and disabled, do it by hand/d' read_back_cannot_stop
+    mutant stopped_after_the_log_reader '/^stop_and_fail\(\)/,/^\}/{ /^    rm -f -- "\$MARKER"$/d; /disable --now/d; s/^    \[ "\$stopped" -eq 1 \]/    rm -f -- "$MARKER"; "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0; &/ }' read_back_fails_unheard reader
+    mutant stopped_after_the_log_full '/^stop_and_fail\(\)/,/^\}/{ /^    rm -f -- "\$MARKER"$/d; /disable --now/d; s/^    \[ "\$stopped" -eq 1 \]/    rm -f -- "$MARKER"; "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0; &/ }' read_back_fails_unheard full
     mutant failed_rerun_keeps_marker '/^stop_and_fail\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' rerun_reads_back
     mutant failed_restart_left '/restart "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail .*//' read_back_fails restart-fails 'cannot be started'
     mutant failed_start_left '/start "\$UNIT_NAME" \|\|/s/ \|\| stop_and_fail "[^"]*"//' failed_start_is_stopped

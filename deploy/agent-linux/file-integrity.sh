@@ -272,11 +272,14 @@ daemon_answers() {
     answer="$(timeout "$STATUS_SECONDS" "$INSTALL_DIR/tetra" --server-address "unix://$SOCKET_DIR/tetragon.sock" status 2>/dev/null)" && [ "$answer" = "Health Status: running" ]
 }
 
+# Stopped first, said after: a reader that has gone ends this script at its first line of output.
 stop_and_fail() {
+    local stopped=1
+    rm -f -- "$MARKER"
+    "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || stopped=0
     echo "file-integrity: the last $LOG_LINES log lines of $UNIT_NAME:" >&2
     { "$JOURNALCTL" -u "$UNIT_NAME" -n "$LOG_LINES" -o cat --no-pager 2>&1 || true; } | tr -c '[:print:]\n' '?' | tail -n "$LOG_LINES" | cut -c "1-$LOG_LINE_BYTES" >&2
-    rm -f -- "$MARKER"
-    "$SYSTEMCTL" disable --now --quiet "$UNIT_NAME" || fail "$1; it could not be stopped and disabled, do it by hand"
+    [ "$stopped" -eq 1 ] || fail "$1; it could not be stopped and disabled, do it by hand"
     fail "$1: it was stopped and disabled, file changes are not seen on this server"
 }
 
