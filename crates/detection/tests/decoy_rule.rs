@@ -59,6 +59,12 @@ fn process_named(id: &str, name: &str, container: &str) -> String {
 const ALERT_EVENT: &str = r#"{"@timestamp":"2026-12-19T10:00:07Z","ecs":{"version":"8.11"},"event":{"id":"i1","kind":"event","category":["network"]},"rule":{"name":"ET probe"},"host":{"name":"h1"}}"#;
 
 
+const CANARY_HIT: &str = r#"{"@timestamp":"2026-12-19T10:00:08Z","ecs":{"version":"8.11"},"event":{"id":"k1","kind":"event","category":["network"],"dataset":"collector.canary_hit"},"source":{"ip":"10.99.0.2"},"destination":{"port":23}}"#;
+
+
+const CANARY_SUMMARY: &str = r#"{"@timestamp":"2026-12-19T10:00:09Z","ecs":{"version":"8.11"},"event":{"id":"k2","kind":"event","category":["network"],"dataset":"collector.canary_summary"}}"#;
+
+
 fn case(name: &str, rule: &str, count: u32) -> String {
     format!("  - name: {name}\n    events: {name}.jsonl\n    expect:\n      - rule: {rule}\n        count: {count}\n")
 }
@@ -74,7 +80,9 @@ fn write_pack(pack: &Path, rules: &str, mapping: &str, flagged: &str, flagged_co
     ) + &case("ids", "ids-alert-seen", 1)
         + &case("escape", "container-escape-tool-seen", 1)
         + &case("shell", "container-shell-seen", 1)
-        + &case("account", "account-change-seen", 1);
+        + &case("account", "account-change-seen", 1)
+        + &case("canary", "canary-hit-seen", 1)
+        + &case("summary", "canary-summary-seen", 1);
     fs::create_dir_all(pack)?;
     put(pack, "pack.yaml", &manifest)?;
     put(pack, "ecs.yaml", mapping)?;
@@ -85,6 +93,8 @@ fn write_pack(pack: &Path, rules: &str, mapping: &str, flagged: &str, flagged_co
     put(pack, "ids.jsonl", &format!("{ALERT_EVENT}\n"))?;
     put(pack, "escape.jsonl", &format!("{}\n", process_named("e1", "chroot", CONTAINER_TAIL)))?;
     put(pack, "shell.jsonl", &format!("{}\n", process_named("e2", "sh", CONTAINER_TAIL)))?;
+    put(pack, "canary.jsonl", &format!("{CANARY_HIT}\n"))?;
+    put(pack, "summary.jsonl", &format!("{CANARY_SUMMARY}\n"))?;
     put(pack, "account.jsonl", &format!("{}\n", process_named("e3", "useradd", "")))?;
     put(pack, "whoami.jsonl", &format!("{WHOAMI_PROCESS}\n"))
 }
