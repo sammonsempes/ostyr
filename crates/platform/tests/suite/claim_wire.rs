@@ -16,6 +16,10 @@ const WAIT_SECONDS: u64 = 60;
 const TERMINATOR: usize = 2;
 
 
+/// The gateway's receipt for one message of `shell.in`: the kind alone.
+pub const RECEIPT: &[u8] = &[3];
+
+
 const INFO_LINE: &str = "INFO {\"server_id\":\"claim-wire\",\"server_name\":\"claim-wire\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
 
 
@@ -35,6 +39,8 @@ pub struct Wire {
     pub sockets: Vec<TcpStream>,
     pub echo: bool,
     pub refusing: bool,
+    pub mute: bool,
+    pub withheld: Vec<String>,
 }
 
 
@@ -96,6 +102,7 @@ fn step(reader: &mut BufReader<TcpStream>, socket: &Arc<Mutex<TcpStream>>, hub: 
                 body.truncate(size);
                 let subject = part(&parts, 1)?.to_owned();
                 let echoing = lock(hub).echo;
+                answer_as_the_gateway(hub, &subject);
                 lock(hub).published.push((subject.clone(), body.clone()));
                 hub.changed.notify_all();
                 if echoing {
@@ -105,6 +112,17 @@ fn step(reader: &mut BufReader<TcpStream>, socket: &Arc<Mutex<TcpStream>>, hub: 
                 }
             }
             _ => Ok(()),
+        }
+    }
+}
+
+
+/// A real gateway answers each message of `shell.in` with one receipt on `shell.out`, unless the test withholds those of a session. It leaves before the message is recorded, so whoever sees the message injects after it.
+fn answer_as_the_gateway(hub: &Hub, subject: &str) {
+    let held = lock(hub).withheld.iter().any(|session| subject.ends_with(session.as_str()));
+    if let Some(rest) = subject.strip_prefix("shell.in.").filter(|_rest| !held) {
+        if let Err(error) = echo_to_subscribers(hub, &format!("shell.out.{rest}"), RECEIPT) {
+            tracing::debug!(%error, "the platform left before its receipt");
         }
     }
 }
@@ -137,7 +155,9 @@ fn serve(stream: TcpStream, hub: &Hub) -> io::Result<()> {
     if lock(hub).refusing {
         stream.shutdown(Shutdown::Both)?;
     }
-    write_line(&socket, INFO_LINE.as_bytes())?;
+    if !lock(hub).mute {
+        write_line(&socket, INFO_LINE.as_bytes())?;
+    }
     let mut reader = BufReader::new(stream);
     (0..MAX_FRAMES).try_for_each(|_| step(&mut reader, &socket, hub))
 }
@@ -229,6 +249,13 @@ pub fn inject_burst(server: &Server, subject: &str, reply: &str, payload: &[u8],
         write_line(socket, &one.repeat(count))
     })?;
     Ok(targets.len())
+}
+
+
+/// Ends every connection, and leaves every later one without a word: the client waits its whole connect timeout, and reads no command meanwhile.
+pub fn mute_connections(server: &Server) {
+    lock(&server.hub).mute = true;
+    drop_connections(server);
 }
 
 

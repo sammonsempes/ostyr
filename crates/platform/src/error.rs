@@ -107,6 +107,12 @@ pub enum PlatformError {
     MissingShellSetting(&'static str),
     #[error("settings.{0} is not valid for the remote shell claim responder")]
     InvalidShellSetting(&'static str),
+    #[error("settings.{key}: {source}")]
+    ShellRecordings {
+        key: &'static str,
+        #[source]
+        source: remote_shell::recording_files_model::FilesError,
+    },
     #[error("settings.{0} is required beside the other key of the shell signing pair")]
     ShellPairIncomplete(&'static str),
     #[error("the shell signing pair needs the commands module: its orders are signed and published there")]

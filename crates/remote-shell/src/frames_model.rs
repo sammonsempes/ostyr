@@ -16,6 +16,18 @@ pub const KIND_FRAME: u8 = 1;
 pub const KIND_END: u8 = 2;
 
 
+/// The gateway's receipt: one message of `shell.in` was handed to the agent's side; no payload.
+pub const KIND_TAKEN: u8 = 3;
+
+
+/// Messages that may be without a receipt before the input waits; with an item cut in two and the end behind it, all fit the gateway's queue.
+pub const INPUT_WINDOW: usize = 4;
+
+
+/// Messages without a receipt and no receipt for this long: the session ends `channel_dead`, after the gateway's and the agent's own 10 s bounds.
+pub const TAKEN_DEAD_SECONDS: u64 = 30;
+
+
 /// A sealed tick goes out when nothing was sent for this long.
 pub const TICK_SECONDS: u64 = 15;
 
@@ -86,6 +98,7 @@ pub enum Inbound<'payload> {
     Attached,
     Frame(&'payload [u8]),
     GatewayEnd(&'static str),
+    Taken,
     Bad,
 }
 
@@ -148,11 +161,13 @@ pub struct Winding {
 }
 
 
-/// The two directions, the send and valid-receive times and the end being awaited; no `Debug`.
+/// The two directions, the send and valid-receive times, the messages without a receipt with the time their wait counts from, and the end being awaited; no `Debug`.
 pub struct Live {
     pub channel: Channel,
     pub last_sent: u64,
     pub last_valid: u64,
+    pub untaken: usize,
+    pub waiting_since: u64,
     pub winding: Option<Winding>,
 }
 

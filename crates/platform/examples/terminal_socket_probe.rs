@@ -77,7 +77,9 @@ mod body {
 
 
     async fn echo(side: SessionSide) {
-        let SessionSide { input, output, end: _end } = side;
+        let SessionSide {
+            input, output, end: _end, ..
+        } = side;
         let items = stream::unfold(input, |mut waiting| async move { waiting.recv().await.map(|item| (item, waiting)) });
         let back = items.filter_map(|item| ready(echoed(item)));
         let sent = back

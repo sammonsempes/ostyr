@@ -1,4 +1,5 @@
 use crate::types::TestResult;
+use remote_shell::frames_model::{INPUT_WINDOW, KIND_TAKEN};
 use std::path::{Path, PathBuf};
 
 
@@ -6,6 +7,10 @@ const EXPECTED_TAKES: usize = 2;
 
 
 const MAX_DEPTH: usize = 4;
+
+
+/// The second frame of a cut item and the end of the session.
+const TWO_FRAMES: usize = 2;
 
 
 const MIRRORED_END_CONSTANTS: usize = 12;
@@ -69,5 +74,25 @@ fn the_end_words_mirror_the_gateway_constants() -> TestResult {
         let word = remote_shell::frames::end_word(&[*byte]);
         assert_eq!(word.to_ascii_uppercase(), *name);
     });
+    Ok(())
+}
+
+
+fn gateway_constant(gateway: &str, start: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let value = gateway
+        .lines()
+        .find_map(|line| line.strip_prefix(start))
+        .ok_or("the gateway constant is gone")?;
+    Ok(value.trim_end_matches(';').parse()?)
+}
+
+
+/// One message below the window, an item cut in two, one end: all of it fits the gateway's queue, or async-nats drops a message.
+#[test]
+fn the_window_fits_the_gateways_queue() -> TestResult {
+    let gateway = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../event-gateway/src/shell_stream.rs"))?;
+    let capacity = gateway_constant(&gateway, "pub const SHELL_SUBSCRIPTION_CAPACITY: usize = ")?;
+    assert!(INPUT_WINDOW + TWO_FRAMES <= capacity);
+    assert_eq!(gateway_constant(&gateway, "pub const KIND_TAKEN: u8 = ")?, usize::from(KIND_TAKEN));
     Ok(())
 }
