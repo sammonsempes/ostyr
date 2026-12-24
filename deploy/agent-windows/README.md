@@ -16,7 +16,9 @@ Made on the platform host by `deploy/compose/issue-agent.sh`: five files, `agent
 
 ### An agent that is already installed
 
-An agent installed with `keys: []` gets the keys only by a reissued bundle, `-Uninstall`, then an install. `-Uninstall` deletes the audit files, `executed.log`, `command.state` and `update\highest`: save the audit files first.
+An agent installed with `keys: []` gets the keys only by a reissued bundle, `-Uninstall`, then an install. `-Uninstall` deletes the audit files, `executed.log`, `command.state` and `update\highest`: save the audit files first. Adding, changing or revoking release keys (section 4) is the same procedure.
+
+After a key recovery on the platform host, delete every bundle issued before it, on every host: such a bundle holds the old command keys. Unlike the Linux installer, `install.ps1` cannot tell that a bundle is old, because the installed keys are gone after `-Uninstall`.
 
 ## 3. Install (on the endpoint, elevated)
 
@@ -24,19 +26,21 @@ Make a directory only SYSTEM and Administrators can write, with every ancestor c
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Stage C:\ostyr-install\stage -Enrol C:\ostyr-install\bundle -BundleDigest <64 hex> -StageDigest <64 hex>
 
+To let the agent accept signed updates, add `-ReleaseKeys <file> -ReleaseKeysDigest <64 hex>` (section 4).
+
 What it does, in order, nothing written before the checks pass:
 
-1. Fixes `PATH`, `PSModulePath` and the location, refuses a non-elevated run, and checks the arguments: a name or a value the script does not know is refused before anything else (it is not printed back), both digests are 64 lowercase hex, both paths are local absolute paths in normal form (no `..`, no `:` stream, no trailing dot or space).
+1. Fixes `PATH`, `PSModulePath` and the location, refuses a non-elevated run, and checks the arguments: a name or a value the script does not know is refused before anything else (it is not printed back), both digests are 64 lowercase hex, both paths are local absolute paths in normal form (no `..`, no `:` stream, no trailing dot or space). `-ReleaseKeys` and `-ReleaseKeysDigest` go together: one alone, or an empty one, is refused.
 2. Refuses to run unless its own file, directory and every ancestor are owned by and writable by SYSTEM, Administrators (and TrustedInstaller) only, and none of them is a reparse point (a link or junction: access lists are read through it, and only an administrator can plant one there).
 3. Refuses a rerun: when the `OstyrAgent` service, `C:\Program Files\Ostyr` or `C:\ProgramData\Ostyr` already exists (a standard user can pre-create the last one: ProgramData lets Users make folders) it stops with a named line before anything is read or written. Recovery is `-Uninstall`.
-4. Reads the stage once (exactly `ostyr-agent-windows.exe` and `SHA256SUMS`, no reparse point, at most 64 MiB), checks `SHA256SUMS` against `-StageDigest` and its one line by an anchored expression, and reads the bundle once (exactly its four files, or five with `command-keys.yaml`). The bundle manifest digest is recomputed from the same bytes it later writes and compared with `-BundleDigest`; `enrol.yaml` is at most 1024 bytes of printable ASCII and LF, 4 lines, `server` an IPv4:port, `server_name` a DNS name, `tenant` and `agent_id` the gateway grammar (no `.`; `all` and `platform` refused). `command-keys.yaml` is at most 1024 bytes of `a-z0-9_ :,[]-` and LF, exactly the 19 lines `issue-agent.sh` writes: the three keys in order, each with its class, 64 hex digits, `not_before` below `not_after` and its exact actions, no public key twice.
-5. Copies both stage files into a directory it creates with the protected descriptor `O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, hashes the copies, and runs the copy of the exe with `install` (the binary makes the protected directories and registers the service). The `sha256` line it prints must equal the listed digest.
+4. Reads the stage once (exactly `ostyr-agent-windows.exe` and `SHA256SUMS`, no reparse point, at most 64 MiB), checks `SHA256SUMS` against `-StageDigest` and its one line by an anchored expression, and reads the bundle once (exactly its four files, or five with `command-keys.yaml`). The bundle manifest digest is recomputed from the same bytes it later writes and compared with `-BundleDigest`; `enrol.yaml` is at most 1024 bytes of printable ASCII and LF, 4 lines, `server` an IPv4:port, `server_name` a DNS name, `tenant` and `agent_id` the gateway grammar (no `.`; `all` and `platform` refused). `command-keys.yaml` is at most 1024 bytes of `a-z0-9_ :,[]-` and LF, exactly the 19 lines `issue-agent.sh` writes: the three keys in order, each with its class, 64 hex digits, `not_before` below `not_after` and its exact actions, no public key twice. With `-ReleaseKeys`, reads that file last, once: a regular file of at most 16384 bytes, no reparse point, that only SYSTEM, Administrators and TrustedInstaller can write, in a directory for which the same holds, below ancestors they alone can change; its SHA-256 must be `-ReleaseKeysDigest`.
+5. Copies both stage files, and the release keys it read, into a directory it creates with the protected descriptor `O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, hashes the copies, and runs the copy of the exe with `install` (the binary makes the protected directories and registers the service), or with `install --release-keys <the copy>`: the exe then checks the keys before it creates anything and writes `release-keys.yaml`. The `sha256` line it prints must equal the listed digest; the installed `release-keys.yaml` is read back and its SHA-256 printed.
 6. Reads back the data, state and spool directories (owner and access list equal the installer's descriptor, no reparse point) and creates `agent.key`, `agent.crt`, `platform-ca.pem`, `agent.yaml`, `settings.yaml` (`audit_file: audit-log`) and `command-keys.yaml` (the checked bytes of the bundle, or `keys: []` for a four-file bundle) in `C:\ProgramData\Ostyr\state`. Each file is created empty by one `CreateNew` call carrying the descriptor `O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)` (owner Administrators, SYSTEM and Administrators only, never readable by Users), its descriptor is read back from the open handle, and only then are the bytes written through that handle.
 7. Starts the service with `C:\Windows\System32\sc.exe start` and polls `Get-Service` up to 30 times, one second apart, until `Running` (or `Stopped`, a named failure).
 8. Removes its staging copy always, and every file it placed after any failure.
 9. When all of the above succeeded, gives the event log `Microsoft-Windows-Windows Defender/Operational` a maximum size of 64 MiB with `C:\Windows\System32\wevtutil.exe` and reads it back (see "The size of the Defender event log").
 
-A failure after the service was registered leaves the service registered with no key (the placed files are removed): a service that fails at start is restarted by Windows every 60 s until `-Uninstall`, which is the recovery. A rerun is always refused (the binary itself answers `AlreadyInstalled` for a present program or service, so the script refuses first, naming the case): an update of a different version is the W13 path, not this script.
+A failure after the service was registered leaves the service registered with no key (the placed files are removed): a service that fails at start is restarted by Windows every 60 s until `-Uninstall`, which is the recovery. It can also leave `release-keys.yaml` (public keys, SYSTEM and Administrators only), which the exe wrote: `-Uninstall` removes it. A rerun is always refused (the binary itself answers `AlreadyInstalled` for a present program or service, so the script refuses first, naming the case): an update of a different version is the W13 path, not this script.
 
 ### Restarts after a failure
 
@@ -44,7 +48,7 @@ The binary registers the recovery actions with the service and reads them back; 
 
 An installer killed between the registration of the service and that setting leaves a service that Windows never restarts: `qfailure` then shows a reset period of 0 and no `FAILURE_ACTIONS` line, `qfailureflag` shows `FALSE`. After an install interrupted before the line `service OstyrAgent is running`, run `-Uninstall` and install again.
 
-An installer killed on the way can also leave a staging directory `.ostyr-install-<guid>` beside `install.ps1` (the program and `SHA256SUMS`, protected, no secret). `-Uninstall` does not remove it: delete it by hand.
+An installer killed on the way can also leave a staging directory `.ostyr-install-<guid>` beside `install.ps1` (the program, `SHA256SUMS` and the copy of the release keys, protected, no secret). `-Uninstall` does not remove it: delete it by hand.
 
 ### The size of the Defender event log
 
@@ -54,20 +58,36 @@ Windows gives this log 1 MiB, about 250 detections: a flood overwrites it in sec
 - `defender event log size is <n> bytes (kept)`: it was already 64 MiB or more, nothing was written. A larger size is never lowered.
 - `defender event log size was NOT raised: <reason>`: the agent is installed and runs, only the log keeps its size. `exit code 15007` means that the log does not exist on this host, `exit code 5` that Windows refused the change.
 
-If the install stopped after `service OstyrAgent is running`, or printed `NOT raised`, it is complete: do not uninstall; run the two `wevtutil` commands below. The same two commands, elevated, once, are for every agent that was installed before this step existed: an update replaces the program only. Run them again after a Windows feature update, which may put the size back.
+If the install stopped after `service OstyrAgent is running`, or printed `NOT raised`, it is complete: do not uninstall; run the two commands below. The same two commands, elevated, once, are for every agent that was installed before this step existed: an update replaces the program only. Run them again after a Windows feature update, which may put the size back.
 
-    wevtutil sl "Microsoft-Windows-Windows Defender/Operational" /ms:67108864
-    wevtutil gl "Microsoft-Windows-Windows Defender/Operational"
+    C:\Windows\System32\wevtutil.exe sl "Microsoft-Windows-Windows Defender/Operational" /ms:67108864
+    C:\Windows\System32\wevtutil.exe gl "Microsoft-Windows-Windows Defender/Operational"
 
 The second must show `maxSize: 67108864`: the first reports success for any number. `-Uninstall` leaves the size as it is, because the former value is not known and a smaller log would lose events. To put the Windows default back:
 
-    wevtutil sl "Microsoft-Windows-Windows Defender/Operational" /ms:1052672
+    C:\Windows\System32\wevtutil.exe sl "Microsoft-Windows-Windows Defender/Operational" /ms:1052672
 
 ### Whether the keys were accepted
 
 `Running` says nothing about the command keys: the agent reads them at each run, before it connects. Read `C:\ProgramData\Ostyr\state\agent.log`: a line `agent run failed` that names `command-keys.yaml` means the agent refused the keys and is deaf; one that says `cannot connect` means the keys were read and the relay was not reached.
 
-## 4. Read the software list
+## 4. Release keys
+
+A signed `update` order names a build. Before it fetches that build, the agent checks the build's own signature with the public keys of `C:\ProgramData\Ostyr\state\release-keys.yaml`. An agent without that file refuses every update as `release_keys_invalid`; everything else works. An install without `-ReleaseKeys` does not mention that it is missing.
+
+Make the keys, prove the file and print its digest as in "Make the keys" of [`deploy/agent-linux/README.md`](../agent-linux/README.md#release-keys): the file is the same for Linux and Windows. The signature is not: a Windows build is signed, and checked, with the word `windows` in place of `linux`, over the SHA-256 and the size of `ostyr-agent-windows.exe`:
+
+    command_tool release-sign release.seed windows <version> <sha256> <size>
+
+Carry `release-keys.yaml` and its digest from the owner's machine straight to the endpoint, into the closed directory of section 3. Never send them through the platform host or in the enrolment bundle: whoever holds that host must not be able to choose who signs updates. Then install with the digest `sha256sum` printed on the owner's machine:
+
+    C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Stage C:\ostyr-install\stage -Enrol C:\ostyr-install\bundle -BundleDigest <64 hex> -StageDigest <64 hex> -ReleaseKeys C:\ostyr-install\release-keys.yaml -ReleaseKeysDigest <64 hex>
+
+It prints `release keys: C:\ProgramData\Ostyr\state\release-keys.yaml SHA-256 <digest>`. The script does not judge the text of the file, the exe does: `the release keys file is not a valid release keys file` means that nothing was installed. The file is never replaced in place. To add, change or revoke a key, make the new file as the Linux README says, save the audit files, then `-Uninstall` and install with the new file. Each host has its own copy: a key stays trusted on every host where this was not done.
+
+An updated agent that does not hold is rolled back at its start after three failed ones. Windows restarts the service 60 seconds after each, so expect about three minutes.
+
+## 5. Read the software list
 
 The agent lists the installed programs with winget at its first round, then every `updates_interval_seconds` (6 hours by default). No page shows the list yet: read it with SQL, on the platform host, in `deploy/compose`. Replace `win01` (twice) with the agent id and `default` (twice) with the tenant:
 
@@ -83,11 +103,11 @@ It gives the list of the last good run. The number of rows equals that summary's
 
 A PC whose clock is wrong dates its rows wrongly: after a clock some hours ahead was set right, the list can be an old one until the next run.
 
-## 5. Remove (`-Uninstall`, on the endpoint, elevated)
+## 6. Remove (`-Uninstall`, on the endpoint, elevated)
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Uninstall
 
-It takes no other argument and runs from the same trusted location. In order: refuses a non-elevated run; for each of `C:\Program Files\Ostyr` and `C:\ProgramData\Ostyr`, before anything is removed, checks that every ancestor up to the drive root is no reparse point and writable by SYSTEM, Administrators and TrustedInstaller only, records the directory as present or absent, and walks it breadth-first (at most 100 000 entries): each directory, the root included, is checked before its entries are listed and must be no reparse point and carry exactly the installer's descriptor (`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`) or the inherited one a directory the agent itself makes carries (`O:SYD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)`, owner Administrators accepted too); an entry that is a reparse point is refused too; files are not judged. In a directory only SYSTEM and Administrators can write, nobody else can add, rename or remove an entry, so nothing can be swapped for a junction between the walk and the delete. Any other directory (an owner or access list of another principal, a conditional or object entry, an inherited entry for Users, a link) is refused with a named line, nothing removed and a non-zero exit; the line never names a path found in the tree (the names are the user's), only the root and one fixed recovery line (below). A directory recorded absent is never removed, and if it exists at removal time the run refuses. Then it reads the service state from `Get-Service` (never from the localised `sc query` text); stops the service with `sc.exe stop` and polls up to 300 times, two seconds apart (600 s, above the agent's 565 s `MAX_STOP_PENDING_MILLIS`), refusing with the service untouched when it does not reach `Stopped`; deletes the service and polls until it is gone; removes the directories it found present and trusted with `System.IO.Directory.Delete` (never `Remove-Item`), which holds the key, the certificate, the spool and the audit file (copy the audit file first if it must be kept); reads everything back. Nothing installed is a success too.
+It takes no other argument, the release keys options included, and runs from the same trusted location. In order: refuses a non-elevated run; for each of `C:\Program Files\Ostyr` and `C:\ProgramData\Ostyr`, before anything is removed, checks that every ancestor up to the drive root is no reparse point and writable by SYSTEM, Administrators and TrustedInstaller only, records the directory as present or absent, and walks it breadth-first (at most 100 000 entries): each directory, the root included, is checked before its entries are listed and must be no reparse point and carry exactly the installer's descriptor (`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`) or the inherited one a directory the agent itself makes carries (`O:SYD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)`, owner Administrators accepted too); an entry that is a reparse point is refused too; files are not judged. In a directory only SYSTEM and Administrators can write, nobody else can add, rename or remove an entry, so nothing can be swapped for a junction between the walk and the delete. Any other directory (an owner or access list of another principal, a conditional or object entry, an inherited entry for Users, a link) is refused with a named line, nothing removed and a non-zero exit; the line never names a path found in the tree (the names are the user's), only the root and one fixed recovery line (below). A directory recorded absent is never removed, and if it exists at removal time the run refuses. Then it reads the service state from `Get-Service` (never from the localised `sc query` text); stops the service with `sc.exe stop` and polls up to 300 times, two seconds apart (600 s, above the agent's 565 s `MAX_STOP_PENDING_MILLIS`), refusing with the service untouched when it does not reach `Stopped`; deletes the service and polls until it is gone; removes the directories it found present and trusted with `System.IO.Directory.Delete` (never `Remove-Item`), which holds the key, the certificate, the release keys, the spool and the audit file (copy the audit file first if it must be kept); reads everything back. Nothing installed is a success too.
 
 
 ### Recovery when `-Uninstall` or the install refuses a leftover
@@ -107,6 +127,8 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - The ancestor checks of the two roots read .NET's view of the access list (only an administrator can change an ancestor; a conditional or object entry on an ancestor is outside that view).
 - `Get-Service -Name` in PowerShell 5.1 also matches a display name: an administrator-made service with the display name `OstyrAgent` makes the install refuse and `-Uninstall` fail at `sc.exe delete` (error 1060); the decoy is left untouched.
 - `-Uninstall` deletes a service named `OstyrAgent` without checking its image path.
+- A `subst` or mapped drive hides the real ancestors of a path: only the ancestors seen through that drive are judged. The administrator types that path, and the digest still holds.
+- A file in use or a full disk gives the raw system message.
 
 - More than about 14 700 detections during one pause of the agent still lose the oldest: the agent then sends a line `agent.event_gap` of reason `hole`, which the platform stores. A winget run can hold the agent for 900 s, longer than 64 MiB last at the highest rate.
 - Nothing reports a Defender log size that is put back to 1 MiB later. That a Defender platform update or a Windows feature update keeps the size is not proved.
@@ -114,9 +136,10 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - Unsigned until V2: `-StageDigest` identifies one build, not a source tree (the release exe is not reproducible: the PE header timestamp differs between two builds of one tree).
 - The openssl checks of the Linux installer (certificate identity, key matches certificate, expiry, CA flag) are not made: PowerShell 5.1 cannot import a PEM key. A wrong pair fails closed (the TLS handshake is refused).
 - The script does not check that a command public key is a valid curve point: `init.sh` derives the keys and the bundle digest covers them. A key the agent finds weak installs, the service runs and `agent.log` names the keys file.
+- The script cannot see that the release keys file has a second hard link (the Linux installer refuses one). The access list belongs to the file, not to its name, so nobody else can write it through the other name.
 - A killed PowerShell window skips the `finally` that removes the placed files; managed arrays holding the key bytes are not zeroed; the operator deletes the `-Enrol` directory after the install.
 - A directory of the script, the stage or the bundle is trusted for what the digests do not cover: the stage and bundle bytes are what the digests say, a swapped directory yields a refusal, never another file; the confidentiality of `agent.key` in the bundle directory is the operator's.
 - The script cannot see a service registered by hand before it runs; the binary refuses an existing service.
 - `Microsoft.PowerShell` module logging (event 4103) records cmdlet parameters: the script passes no key byte to a cmdlet, but a machine that logs script blocks (4104) records the script text, which holds no secret.
 
-Tests (by hand, as root on the build host): `tests/static-test.sh` (build recipe and the pins of `install.ps1`), `tests/mutants.sh` (mutated copies the static test must refuse), `tests/bundle-test.sh <lab id> <built stage> <digest file>` (every refusal of `install.ps1` and the real install, rerun, Defender log size and `-Uninstall` on a throwaway `windows-single` VM; it creates `C:\ostyr-install` itself; the check "a standard user is refused as not elevated" read an empty answer twice under load, empty output, and passed alone: rerun it alone before reading it as a failure).
+Tests (by hand, as root on the build host): `tests/static-test.sh` (build recipe and the pins of `install.ps1`), `tests/mutants.sh` (mutated copies the static test must refuse), `tests/bundle-test.sh <lab id> <built stage> <digest file>` (every refusal of `install.ps1` and the real install, rerun, release keys, Defender log size and `-Uninstall` on a throwaway `windows-single` VM; it creates `C:\ostyr-install` itself and needs `target/debug/examples/command_tool`, made by `cargo build --locked -p agent-command --example command_tool`).

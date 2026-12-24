@@ -159,6 +159,22 @@ no_log_step_in() {
     done
 }
 
+function_holds_line() {
+    ps_function "$1" | grep -Fxq -- "$2"
+}
+
+ps_first_statement() {
+    ps_function "$1" | sed -n 2p
+}
+
+release_words_are_the_linux_ones() {
+    local words
+    for words in 'is not 64 lowercase hex digits' 'is not a regular file' 'does not match the digest given' 'is larger than ' ' bytes'; do
+        grep -Fq -- "$words" "$LINUX_INSTALL" && ps_has "$words" || return 1
+    done
+    same_text "$(ps_value RELEASE_KEYS_LABEL | tr -d "'")" "the $(sh_value "$LINUX_INSTALL" RELEASE_LABEL | tr -d '"')"
+}
+
 log_refusals_are_caught() {
     [ "$(ps_function Set-DefenderLogSize | grep -c '^    } catch')" -eq 2 ] &&
         ps_after_in_function Set-DefenderLogSize '} catch [System.InvalidOperationException] {' 'NOT raised: $($_.Exception.Message)"' &&
@@ -174,6 +190,98 @@ mkdir -p "$REPO_DIR/target"
 CARGO_DIR_BEFORE="$([ -e "$REPO_DIR/.cargo" ] && echo present || echo absent)"
 HARNESS="$(mktemp -d "$REPO_DIR/target/agent-windows-static.XXXXXX")"
 readonly HARNESS
+EXPECTED_ARGUMENTS="$(cat <<'EOF'
+function Assert-ReleaseKeysArguments {
+    if ($RELEASE_KEYS_GIVEN -ne $RELEASE_KEYS_DIGEST_GIVEN) {
+        Stop-Install '-ReleaseKeys and -ReleaseKeysDigest go together, nothing was changed'
+    }
+    if ($RELEASE_KEYS_GIVEN) {
+        if ($ReleaseKeysDigest -cnotmatch $HEX_RE) {
+            Stop-Install 'the release keys digest is not 64 lowercase hex digits, nothing was changed'
+        }
+        Assert-Argument $ReleaseKeys '-ReleaseKeys' $PATH_RE
+        if ([System.IO.Path]::GetFullPath($ReleaseKeys) -cne $ReleaseKeys) {
+            Stop-Install 'the -ReleaseKeys path is not in its normal absolute form, nothing was changed'
+        }
+    }
+}
+EOF
+)"
+readonly EXPECTED_ARGUMENTS
+EXPECTED_READ="$(cat <<'EOF'
+function Read-ReleaseKeys {
+    if (-not [System.IO.File]::Exists($ReleaseKeys)) {
+        Stop-Install "$RELEASE_KEYS_LABEL is not a regular file, nothing was changed"
+    }
+    $directory = [System.IO.Path]::GetDirectoryName($ReleaseKeys)
+    Assert-NotReparsePoint $ReleaseKeys $RELEASE_KEYS_LABEL
+    Assert-NotReparsePoint $directory 'the release keys directory'
+    Assert-RootAncestors $directory 'release keys directory'
+    Assert-WritableByTrustedOnly $directory $true $OWN_WRITE_MASK 'the release keys directory'
+    Assert-WritableByTrustedOnly $ReleaseKeys $false $OWN_WRITE_MASK $RELEASE_KEYS_LABEL
+    $bytes = Read-Capped $ReleaseKeys $MAX_RELEASE_KEYS_BYTES $RELEASE_KEYS_LABEL
+    if ((Get-HexDigest $bytes) -cne $ReleaseKeysDigest) {
+        Stop-Install "$RELEASE_KEYS_LABEL does not match the digest given, nothing was changed"
+    }
+    $script:Content[$RELEASE_KEYS_COPY_NAME] = $bytes
+}
+EOF
+)"
+readonly EXPECTED_READ
+EXPECTED_RUN="$(cat <<'EOF'
+function Invoke-AgentInstall([string]$CopiedExe) {
+    $vector = @('install')
+    if ($RELEASE_KEYS_GIVEN) {
+        $vector = @('install', '--release-keys', [System.IO.Path]::Combine($script:StagingDirectory, $RELEASE_KEYS_COPY_NAME))
+    }
+    $lines = Invoke-Native 'the installer' $CopiedExe $vector
+    $expected = 1 + [int]$RELEASE_KEYS_GIVEN
+    if ($lines.Count -ne $expected -or ($RELEASE_KEYS_GIVEN -and ([string]$lines[1]) -cne $RELEASE_KEYS_LINE) -or
+        -not (([string]$lines[0]) -cmatch $INSTALL_LINE_RE)) {
+        Stop-Install "the installer printed an unexpected line; the service may be registered: recovery is install.ps1 -Uninstall"
+    }
+    if ($Matches[2] -cne $script:Parsed['exe_digest']) {
+        Stop-Install "the installed program digest differs from SHA256SUMS; the service is registered: recovery is install.ps1 -Uninstall"
+    }
+    Write-Line ([string]$lines[0])
+    if ($RELEASE_KEYS_GIVEN) {
+        $installedDigest = Get-HexDigest (Read-Capped $RELEASE_KEYS_PATH $MAX_RELEASE_KEYS_BYTES)
+        if ($installedDigest -cne $ReleaseKeysDigest) {
+            Stop-Install "the installed release keys differ from -ReleaseKeysDigest; the service is registered: recovery is install.ps1 -Uninstall"
+        }
+        Write-Line "release keys: $RELEASE_KEYS_PATH SHA-256 $installedDigest"
+    }
+}
+EOF
+)"
+readonly EXPECTED_RUN
+EXPECTED_INSTALL="$(cat <<'EOF'
+function Invoke-Install {
+    Assert-Elevated
+    Assert-Argument $StageDigest '-StageDigest' $HEX_RE
+    Assert-Argument $BundleDigest '-BundleDigest' $HEX_RE
+    Assert-Argument $Stage '-Stage' $PATH_RE
+    Assert-Argument $Enrol '-Enrol' $PATH_RE
+    if ([System.IO.Path]::GetFullPath($Stage) -cne $Stage -or [System.IO.Path]::GetFullPath($Enrol) -cne $Enrol) {
+        Stop-Install 'the -Stage or -Enrol path is not in its normal absolute form, nothing was changed'
+    }
+    Assert-ReleaseKeysArguments
+    Assert-OwnLocation
+    Assert-NotInstalled
+    Read-Stage
+    Read-Bundle
+    if ($RELEASE_KEYS_GIVEN) {
+        Read-ReleaseKeys
+    }
+    Build-Rendered
+    $copiedExe = Copy-StageToProtectedDirectory
+    Invoke-AgentInstall $copiedExe
+    Install-Files
+    Start-AgentService
+}
+EOF
+)"
+readonly EXPECTED_INSTALL
 readonly SCRATCH="$HARNESS/repo"
 readonly COPY="$SCRATCH/deploy/agent-windows/build.sh"
 trap 'rm -rf "$HARNESS"' EXIT
@@ -240,6 +348,9 @@ expect "install.ps1 uses no Invoke-Expression, iex, Start-Process or encoded com
 expect "install.ps1 pipes and redirects nothing to a file" ps_absent '(Out-File|Set-Content|Add-Content|>>|\s>\s)'
 expect "install.ps1 sc.exe is an absolute constant" ps_has "\$SC_PATH = 'C:\\Windows\\System32\\sc.exe'"
 expect "install.ps1 never runs a bare sc" ps_absent '&\s+sc(\.exe)?\b'
+expect "install.ps1 the location call writes nothing" grep -Fxq "\$null = \$ExecutionContext.SessionState.Path.SetLocation('C:\Windows\System32')" "$FILE_INSTALL"
+expect "install.ps1 the elevation check is the first statement of the install" test "$(ps_first_statement Invoke-Install)" = '    Assert-Elevated'
+expect "install.ps1 the elevation check is the first statement of -Uninstall" test "$(ps_first_statement Invoke-Uninstall)" = '    Assert-Elevated'
 expect "install.ps1 checks the elevation first" ps_before "    Assert-Elevated" "    Assert-OwnLocation"
 expect "install.ps1 elevation checks the Administrator role" ps_has '.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)'
 expect "install.ps1 refuses a non-elevated run by name" ps_has 'not elevated: run from an elevated PowerShell, nothing was changed'
@@ -270,6 +381,10 @@ expect "install.ps1 checks the keys that were hashed, after the digest" ps_after
 expect "install.ps1 public_key line is 64 lowercase hex digits" ps_has "\$KEYS_PUBLIC_KEY_RE = '\\A    public_key: [0-9a-f]{64}\\z'"
 expect "install.ps1 not_before line has at most 19 digits" ps_has "\$KEYS_NOT_BEFORE_RE = '\\A    not_before: ([1-9][0-9]{0,18})\\z'"
 expect "install.ps1 not_after line has at most 19 digits" ps_has "\$KEYS_NOT_AFTER_RE = '\\A    not_after: ([1-9][0-9]{0,18})\\z'"
+expect "install.ps1 checks the public_key line of each key" ps_has '    Assert-KeysLine ($lines[$base + 2] -cmatch $KEYS_PUBLIC_KEY_RE) '
+expect "install.ps1 checks the not_before line of each key" ps_has '    Assert-KeysLine ($lines[$base + 3] -cmatch $KEYS_NOT_BEFORE_RE) '
+expect "install.ps1 checks the not_after line of each key" ps_has '    Assert-KeysLine ($lines[$base + 4] -cmatch $KEYS_NOT_AFTER_RE) '
+expect "install.ps1 remembers each public key it read" ps_after_in_function Assert-BundleKeys 'if ($publicKeys -ccontains $lines[$base + 2]) {' '        $publicKeys += $lines[$base + 2]'
 expect "install.ps1 checks the first line of the keys file" ps_has "Assert-KeysLine (\$lines[0] -ceq 'keys:') 0 'keys:'"
 expect "install.ps1 checks the id of each key" ps_has '($lines[$base] -ceq "  - id: $id")'
 expect "install.ps1 checks the class of each key" ps_has '($lines[$base + 1] -ceq "    class: $($KEY_CLASSES[$index])")'
@@ -282,6 +397,35 @@ expect "install.ps1 names a routine-only keys file" ps_has 'holds the routine ke
 expect "install.ps1 writes keys: [] only without a keys file" ps_after_in_function Build-Rendered 'if (-not $script:Content.ContainsKey($KEYS_NAME)) {' 'keys: []'
 expect "install.ps1 places the keys content it checked" ps_has '    New-ProtectedFile $STATE_DIRECTORY $KEYS_NAME $KEYS_NAME'
 expect "install.ps1 refuses an unknown argument before it installs or removes" ps_before '    if ($args.Count -ne 0) {' '    if ($Uninstall) {'
+expect "install.ps1 the release keys options come after the older ones" test "$(sed -n '6,9p' "$FILE_INSTALL")" = "    [switch]\$Uninstall,
+    [string]\$ReleaseKeys = '',
+    [string]\$ReleaseKeysDigest = ''
+)"
+expect "install.ps1 -ReleaseKeys is given when it is bound, empty or not" grep -Fxq "\$RELEASE_KEYS_GIVEN = \$PSBoundParameters.ContainsKey('ReleaseKeys')" "$FILE_INSTALL"
+expect "install.ps1 -ReleaseKeysDigest is given when it is bound, empty or not" grep -Fxq "\$RELEASE_KEYS_DIGEST_GIVEN = \$PSBoundParameters.ContainsKey('ReleaseKeysDigest')" "$FILE_INSTALL"
+expect "install.ps1 judges the release keys options as pinned" same_text "$(ps_function Assert-ReleaseKeysArguments)" "$EXPECTED_ARGUMENTS"
+expect "install.ps1 judges, reads and compares the release keys file as pinned" same_text "$(ps_function Read-ReleaseKeys)" "$EXPECTED_READ"
+expect "install.ps1 hands the exe the staging copy only, and reads the installed file back" same_text "$(ps_function Invoke-AgentInstall)" "$EXPECTED_RUN"
+expect "install.ps1 runs the steps of the install in the pinned order" same_text "$(ps_function Invoke-Install)" "$EXPECTED_INSTALL"
+expect "install.ps1 refuses the release keys in the words of agent-linux install.sh" release_words_are_the_linux_ones
+expect "install.ps1 the release keys cap equals the agent's" test "$(ps_value MAX_RELEASE_KEYS_BYTES)" = "$(sed -n 's/^pub const MAX_RELEASE_KEYS_BYTES: u64 = \(.*\);/\1/p' "$REPO_DIR/crates/agent-command/src/release.rs" | tr -d _)"
+expect "install.ps1 a capped read stops one byte after the cap" ps_after_in_function Read-Capped 'if ($memory.Length -gt $Cap) {' 'is larger than $Cap bytes, nothing was changed'
+expect "install.ps1 the installed release keys path is the agent's" test "$(ps_value RELEASE_KEYS_PATH)" = "'C:\\ProgramData\\Ostyr\\state\\$(rust_const agent-windows/src/update_stage.rs RELEASE_KEYS_FILE)'"
+expect "install.ps1 the release keys flag is the exe's" test "$(rust_const agent-windows/src/serve.rs RELEASE_KEYS_FLAG)" = --release-keys
+expect "install.ps1 the second line is the one the exe prints" grep -Fq "writeln!(out, \"$(ps_value RELEASE_KEYS_LINE | tr -d "'")\")" "$REPO_DIR/crates/agent-windows/src/install.rs"
+expect "install.ps1 the staging copy of the release keys has a fixed name" grep -Fxq "\$RELEASE_KEYS_COPY_NAME = 'release-keys.yaml'" "$FILE_INSTALL"
+expect "install.ps1 the release keys copy is written before the copies are hashed" ps_after_in_function Copy-StageToProtectedDirectory \
+    '        New-ProtectedFile $path $RELEASE_KEYS_COPY_NAME $RELEASE_KEYS_COPY_NAME' '    foreach ($pair in $pairs) {'
+expect "install.ps1 the release keys copy is hashed against the digest given" ps_after_in_function Copy-StageToProtectedDirectory \
+    '        $pairs += , @($RELEASE_KEYS_COPY_NAME, $ReleaseKeysDigest)' '    foreach ($pair in $pairs) {'
+expect "install.ps1 the copies are forgotten only once they are hashed" ps_after_in_function Copy-StageToProtectedDirectory 'if ((Get-HexDigest $copy) -cne $pair[1]) {' '    $script:Placed.Clear()'
+expect "install.ps1 the staging directory is removed on every way out" test "$(ps_function Remove-Leftovers | tail -n 4)" = "    if (\$script:StagingDirectory -cne '' -and [System.IO.Directory]::Exists(\$script:StagingDirectory)) {
+        [System.IO.Directory]::Delete(\$script:StagingDirectory, \$true)
+    }
+}"
+expect "install.ps1 the install counts as finished in one place" test "$(grep -c '\$script:Success = \$true' "$FILE_INSTALL")" -eq 1
+expect "install.ps1 the install counts as finished once the service runs" ps_after_in_function Start-AgentService 'did not reach Running' '    $script:Success = $true'
+expect "install.ps1 the install counts as finished before the line that says so" ps_after_in_function Start-AgentService '    $script:Success = $true' '    Write-Line "service $SERVICE_NAME is running"'
 expect "install.ps1 names no value of an unknown argument" test "$(grep -c '\$args' "$FILE_INSTALL")" -eq 1
 expect "install.ps1 calls sc.exe with start, stop and delete only" service_control_words_are_known
 expect "install.ps1 never writes the recovery actions or the configuration of the service" ps_absent "(?i)\bfailure(flag)?\b|'config'|sc\.exe config"
@@ -299,6 +443,7 @@ expect "install.ps1 reads the log size back after the write" ps_after_in_functio
 expect "install.ps1 judges the log size it read back" ps_after_in_function Set-DefenderLogSize '$readBack = Read-DefenderLogSize' 'if ($readBack -lt $DEFENDER_LOG_BYTES) {'
 expect "install.ps1 prints the log size it read back" ps_after_in_function Set-DefenderLogSize '$size = $readBack' 'Write-Line "defender event log size is $size bytes ($outcome)"'
 expect "install.ps1 a log size that cannot be raised never fails the install" log_refusals_are_caught
+expect "install.ps1 the log step neither ends the script nor throws" test "$(ps_function Set-DefenderLogSize | grep -ciwE 'exit|throw|return')" -eq 0
 expect "install.ps1 enrol.yaml is read capped at 1024 bytes" ps_has '$MAX_ENROL_BYTES = 1024'
 expect "install.ps1 tenant grammar has no dot" ps_has "\$NAME_RE = '\\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z'"
 expect "install.ps1 refuses the reserved tenants" ps_has "@('all', 'platform') -cnotcontains \$Value.ToLowerInvariant()"
@@ -324,6 +469,14 @@ expect "install.ps1 checks the exit code right after the call" ps_before '$outpu
 expect "install.ps1 service state comes from the enum, not sc text" ps_has '$state = [string]$found[0].Status'
 expect "install.ps1 reads the service through Get-Service" ps_has 'Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue'
 expect "install.ps1 never reads localised sc query text" ps_absent "(?i)'query'|sc\.exe query|\bqc\b"
+expect "install.ps1 the own write mask names every write right" grep -Fxq \
+    '$OWN_WRITE_MASK = 0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2' "$FILE_INSTALL"
+expect "install.ps1 the ancestor write mask names every write right" grep -Fxq \
+    '$ANCESTOR_WRITE_MASK = 0x10000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x40' "$FILE_INSTALL"
+expect "install.ps1 the ancestor walk of a root climbs to the drive root" function_holds_line Assert-RootAncestors \
+    '        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)'
+expect "install.ps1 the ancestor walk of the script climbs to the drive root" function_holds_line Assert-OwnLocation \
+    '        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)'
 expect "install.ps1 refuses a script location writable by others" ps_has 'grants write access to a principal outside SYSTEM and Administrators'
 expect "install.ps1 service name equals the agent's" grep -Fq "pub const SERVICE_NAME: &str = \"OstyrAgent\";" "$REPO_DIR/crates/agent-windows/src/service.rs"
 expect "install.ps1 state directory equals the agent's" test "$(rust_const agent-windows/src/install.rs STATE_DIRECTORY | sed 's/\\\\/\\/g')" = 'C:\ProgramData\Ostyr\state'
@@ -351,6 +504,8 @@ expect "install.ps1 has an -Uninstall switch" ps_has '[switch]$Uninstall'
 expect "install.ps1 dispatches -Uninstall" ps_has '        Invoke-Uninstall'
 expect "install.ps1 -Uninstall checks the elevation first" ps_after_in_function Invoke-Uninstall 'Assert-Elevated' 'Assert-OwnLocation'
 expect "install.ps1 -Uninstall takes no other argument" ps_has "-Uninstall takes no other argument, nothing was changed"
+expect "install.ps1 -Uninstall refuses the options of the install, an empty release keys option included" ps_has \
+    "if (\$Stage -cne '' -or \$Enrol -cne '' -or \$BundleDigest -cne '' -or \$StageDigest -cne '' -or \$RELEASE_KEYS_GIVEN -or \$RELEASE_KEYS_DIGEST_GIVEN) {"
 expect "install.ps1 -Uninstall checks both trees before it stops the service" ps_after_in_function Invoke-Uninstall "Assert-TrustedTree \$DATA_DIRECTORY 'data directory'" 'Stop-AgentService'
 expect "install.ps1 -Uninstall checks the program tree before any removal" ps_after_in_function Invoke-Uninstall "Assert-TrustedTree \$PROGRAM_DIRECTORY 'program directory'" 'Remove-Tree'
 expect "install.ps1 -Uninstall stops the service before it deletes it" ps_after_in_function Invoke-Uninstall 'Stop-AgentService' 'Remove-AgentService'

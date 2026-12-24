@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # Usage: deploy/agent-windows/tests/mutants.sh      (by hand, as root on the build host; it is not part of the gate)
-# Mutants of install.ps1 (W14A3, W13C1, R02M4C): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
+# Mutants of install.ps1 (W14A3, W13C1, R02M4C, W13C2): each is a mutated copy that tests/static-test.sh must refuse, with the named check failing. A mutant the static
 # test accepts, or that fails another check than the one named, fails this script.
 set -euo pipefail
 
@@ -154,6 +154,80 @@ mutate log_former_size_printed 's/            \$size = \$readBack\n//' 'install.
 mutate log_line_dropped 's/        Write-Line "defender event log size is[^\n]*\n//' 'install.ps1 prints the log size it read back'
 mutate log_any_answer_taken 's/if \(\$sizes.Count -ne 1\) \{/if (\$false) {/' 'install.ps1 refuses an answer without exactly one size'
 mutate log_long_number_taken 's/\[0-9\]\{1,19\}\)<\/maxSize>/[0-9]+)<\/maxSize>/' 'install.ps1 takes exactly one size of at most 19 digits'
+
+readonly OPTIONS_CHECK='install.ps1 judges the release keys options as pinned'
+readonly READ_CHECK='install.ps1 judges, reads and compares the release keys file as pinned'
+readonly RUN_CHECK='install.ps1 hands the exe the staging copy only, and reads the installed file back'
+readonly ORDER_CHECK='install.ps1 runs the steps of the install in the pinned order'
+mutate keys_public_key_unchecked 's/\(\$lines\[\$base \+ 2\] -cmatch \$KEYS_PUBLIC_KEY_RE\)/(\$true)/' 'install.ps1 checks the public_key line of each key'
+mutate keys_not_before_unchecked 's/\(\$lines\[\$base \+ 3\] -cmatch \$KEYS_NOT_BEFORE_RE\)/(\$true)/' 'install.ps1 checks the not_before line of each key'
+mutate keys_not_after_unchecked 's/\(\$lines\[\$base \+ 4\] -cmatch \$KEYS_NOT_AFTER_RE\)/(\$true)/' 'install.ps1 checks the not_after line of each key'
+mutate keys_public_key_forgotten 's/        \$publicKeys \+= \$lines\[\$base \+ 2\]\n//' 'install.ps1 remembers each public key it read'
+mutate location_writes_a_line 's/\$null = (\$ExecutionContext)/$1/' 'install.ps1 the location call writes nothing'
+mutate install_elevation_second 's/    Assert-Elevated\n(    Assert-Argument \$StageDigest [^\n]*\n)/$1    Assert-Elevated\n/' 'install.ps1 the elevation check is the first statement of the install'
+mutate uninstall_elevation_second 's/(function Invoke-Uninstall \{\n)    Assert-Elevated\n(.*?\n    \}\n)/$1$2    Assert-Elevated\n/s' 'install.ps1 the elevation check is the first statement of -Uninstall'
+mutate log_catch_exits 's/(NOT raised: wevtutil.exe could not be run.\n)/$1        exit 1\n/' 'install.ps1 the log step neither ends the script nor throws'
+mutate log_named_catch_exits 's/(NOT raised: \$\(\$_.Exception.Message\)"\n)/$1        exit 1\n/' 'install.ps1 the log step neither ends the script nor throws'
+mutate success_after_the_line 's/(    \$script:Success = \$true\n)(    Write-Line "service [^\n]*\n)/$2$1/' 'install.ps1 the install counts as finished before the line that says so'
+mutate success_before_running 's/    \$script:Success = \$true\n//; s/(    if \(\$status -cne .Running.\) \{\n)/    \$script:Success = \$true\n$1/' 'install.ps1 the install counts as finished once the service runs'
+mutate success_dropped 's/    \$script:Success = \$true\n//' 'install.ps1 the install counts as finished in one place'
+mutate success_set_twice 's/(    \$exitCode = 0\n)/    \$script:Success = \$true\n$1/' 'install.ps1 the install counts as finished in one place'
+
+mutate release_options_moved_first 's/param\(\n(.*?)(,\n    \[string\]\$ReleaseKeys = [^\n]*\n    \[string\]\$ReleaseKeysDigest = [^\n]*)\n\)/param(\n    [string]\$ReleaseKeys = "",\n    [string]\$ReleaseKeysDigest = "",\n$1\n)/s' \
+    'install.ps1 the release keys options come after the older ones'
+mutate release_empty_is_absent "s/\\\$PSBoundParameters.ContainsKey\\('ReleaseKeys'\\)/\\\$ReleaseKeys -cne ''/" 'install.ps1 -ReleaseKeys is given when it is bound, empty or not'
+mutate release_empty_digest_is_absent "s/\\\$PSBoundParameters.ContainsKey\\('ReleaseKeysDigest'\\)/\\\$ReleaseKeysDigest -cne ''/" 'install.ps1 -ReleaseKeysDigest is given when it is bound, empty or not'
+mutate release_one_option_accepted 's/if \(\$RELEASE_KEYS_GIVEN -ne \$RELEASE_KEYS_DIGEST_GIVEN\) \{/if (\$false) {/' "$OPTIONS_CHECK"
+mutate release_digest_alone_accepted 's/if \(\$RELEASE_KEYS_GIVEN -ne \$RELEASE_KEYS_DIGEST_GIVEN\) \{/if (\$RELEASE_KEYS_GIVEN -and -not \$RELEASE_KEYS_DIGEST_GIVEN) {/' "$OPTIONS_CHECK"
+mutate release_digest_grammar_dropped 's/if \(\$ReleaseKeysDigest -cnotmatch \$HEX_RE\) \{/if (\$false) {/' "$OPTIONS_CHECK"
+mutate release_path_grammar_dropped "s/        Assert-Argument \\\$ReleaseKeys '-ReleaseKeys' \\\$PATH_RE\\n//" "$OPTIONS_CHECK"
+mutate release_normal_form_dropped 's/if \(\[System.IO.Path\]::GetFullPath\(\$ReleaseKeys\) -cne \$ReleaseKeys\) \{/if (\$false) {/' "$OPTIONS_CHECK"
+mutate release_type_unchecked 's/if \(-not \[System.IO.File\]::Exists\(\$ReleaseKeys\)\) \{/if (\$false) {/' "$READ_CHECK"
+mutate release_link_accepted 's/    Assert-NotReparsePoint \$ReleaseKeys \$RELEASE_KEYS_LABEL\n//' "$READ_CHECK"
+mutate release_junction_accepted "s/    Assert-NotReparsePoint \\\$directory 'the release keys directory'\\n//" "$READ_CHECK"
+mutate release_ancestors_dropped "s/    Assert-RootAncestors \\\$directory 'release keys directory'\\n//" "$READ_CHECK"
+mutate release_directory_list_dropped "s/    Assert-WritableByTrustedOnly \\\$directory \\\$true \\\$OWN_WRITE_MASK 'the release keys directory'\\n//" "$READ_CHECK"
+mutate release_directory_mask_narrowed "s/\\\$directory \\\$true \\\$OWN_WRITE_MASK 'the release keys directory'/\\\$directory \\\$true \\\$ANCESTOR_WRITE_MASK 'the release keys directory'/" "$READ_CHECK"
+mutate release_file_list_dropped 's/    Assert-WritableByTrustedOnly \$ReleaseKeys \$false \$OWN_WRITE_MASK \$RELEASE_KEYS_LABEL\n//' "$READ_CHECK"
+mutate release_cap_unused 's/Read-Capped \$ReleaseKeys \$MAX_RELEASE_KEYS_BYTES/Read-Capped \$ReleaseKeys \$MAX_EXECUTABLE_BYTES/' "$READ_CHECK"
+mutate release_digest_unchecked 's/if \(\(Get-HexDigest \$bytes\) -cne \$ReleaseKeysDigest\) \{/if (\$false) {/' "$READ_CHECK"
+mutate release_read_twice 's/(\$script:Content\[\$RELEASE_KEYS_COPY_NAME\] = )\$bytes/$1Read-Capped \$ReleaseKeys \$MAX_RELEASE_KEYS_BYTES/' "$READ_CHECK"
+mutate release_cap_raised 's/\$MAX_RELEASE_KEYS_BYTES = 16384\n/\$MAX_RELEASE_KEYS_BYTES = 16384000\n/' "install.ps1 the release keys cap equals the agent's"
+mutate capped_read_uncapped 's/if \(\$memory.Length -gt \$Cap\) \{/if (\$false) {/' 'install.ps1 a capped read stops one byte after the cap'
+mutate release_words_changed "s/does not match the digest given/differs from the digest given/" 'install.ps1 refuses the release keys in the words of agent-linux install.sh'
+mutate release_operator_path_passed 's/\[System.IO.Path\]::Combine\(\$script:StagingDirectory, \$RELEASE_KEYS_COPY_NAME\)\)/\$ReleaseKeys)/' "$RUN_CHECK"
+mutate release_flag_always_passed 's/(    \$vector = @\(.install.\)\n    if \()\$RELEASE_KEYS_GIVEN/$1\$true/' "$RUN_CHECK"
+mutate release_flag_never_passed 's/(    \$vector = @\(.install.\)\n    if \()\$RELEASE_KEYS_GIVEN/$1\$false/' "$RUN_CHECK"
+mutate release_one_line_expected 's/\$expected = 1 \+ \[int\]\$RELEASE_KEYS_GIVEN/\$expected = 1/' "$RUN_CHECK"
+mutate release_second_line_unchecked 's/ -or \(\$RELEASE_KEYS_GIVEN -and \(\[string\]\$lines\[1\]\) -cne \$RELEASE_KEYS_LINE\)//' "$RUN_CHECK"
+mutate release_read_back_dropped 's/if \(\$installedDigest -cne \$ReleaseKeysDigest\) \{/if (\$false) {/' "$RUN_CHECK"
+mutate release_read_back_of_the_copy 's/Read-Capped \$RELEASE_KEYS_PATH/Read-Capped \$ReleaseKeys/' "$RUN_CHECK"
+mutate release_line_text_changed "s/RELEASE_KEYS_LINE = 'release keys installed'/RELEASE_KEYS_LINE = 'release keys written'/" 'install.ps1 the second line is the one the exe prints'
+mutate release_installed_path_changed 's/(\$RELEASE_KEYS_PATH = [^\n]*)release-keys.yaml/$1release.yaml/' "install.ps1 the installed release keys path is the agent's"
+mutate release_copy_name_changed "s/RELEASE_KEYS_COPY_NAME = 'release-keys.yaml'/RELEASE_KEYS_COPY_NAME = '..\\\\release-keys.yaml'/" 'install.ps1 the staging copy of the release keys has a fixed name'
+mutate release_copy_not_hashed 's/        \$pairs \+= , @\(\$RELEASE_KEYS_COPY_NAME, \$ReleaseKeysDigest\)\n//' 'install.ps1 the release keys copy is hashed against the digest given'
+mutate release_copy_written_after_the_hash 's/(        New-ProtectedFile \$path \$RELEASE_KEYS_COPY_NAME [^\n]*\n)(.*?)(    \$script:Placed.Clear\(\)\n)/$2$1$3/s' 'install.ps1 the release keys copy is written before the copies are hashed'
+mutate copies_forgotten_first 's/    \$script:Placed.Clear\(\)\n//; s/(    foreach \(\$pair in \$pairs\) \{\n)/    \$script:Placed.Clear()\n$1/' 'install.ps1 the copies are forgotten only once they are hashed'
+mutate staging_kept_after_success 's/if \(\$script:StagingDirectory -cne ..(?= -and)/if (-not \$script:Success/' 'install.ps1 the staging directory is removed on every way out'
+mutate release_options_unjudged 's/    Assert-ReleaseKeysArguments\n    Assert-OwnLocation/    Assert-OwnLocation/' "$ORDER_CHECK"
+mutate release_file_unread 's/    if \(\$RELEASE_KEYS_GIVEN\) \{\n        Read-ReleaseKeys\n    \}\n//' "$ORDER_CHECK"
+mutate release_read_before_the_rerun_check 's/    if \(\$RELEASE_KEYS_GIVEN\) \{\n        Read-ReleaseKeys\n    \}\n//; s/(    Assert-NotInstalled\n    Read-Stage)/    if (\$RELEASE_KEYS_GIVEN) {\n        Read-ReleaseKeys\n    }\n$1/' "$ORDER_CHECK"
+mutate release_read_before_the_bundle 's/(    Read-Bundle\n)(    if \(\$RELEASE_KEYS_GIVEN\) \{\n        Read-ReleaseKeys\n    \}\n)/$2$1/' "$ORDER_CHECK"
+mutate release_uninstall_ignores_file 's/ -or \$RELEASE_KEYS_GIVEN -or \$RELEASE_KEYS_DIGEST_GIVEN\)/ -or \$RELEASE_KEYS_DIGEST_GIVEN)/' 'install.ps1 -Uninstall refuses the options of the install, an empty release keys option included'
+mutate release_uninstall_ignores_digest 's/ -or \$RELEASE_KEYS_GIVEN -or \$RELEASE_KEYS_DIGEST_GIVEN\)/ -or \$RELEASE_KEYS_GIVEN)/' 'install.ps1 -Uninstall refuses the options of the install, an empty release keys option included'
+
+for right in 0x10000000 0x40000000 0x80000 0x40000 0x10000 0x100 0x40 0x10 0x4 0x2; do
+    mutate "own_mask_without_$right" "s/^(\\\$OWN_WRITE_MASK = .*?)(?:$right -bor | -bor $right(?![0-9a-f]))/\$1/m" \
+        'install.ps1 the own write mask names every write right'
+done
+for right in 0x10000000 0x80000 0x40000 0x10000 0x40; do
+    mutate "ancestor_mask_without_$right" "s/^(\\\$ANCESTOR_WRITE_MASK = .*?)(?:$right -bor | -bor $right(?![0-9a-f]))/\$1/m" \
+        'install.ps1 the ancestor write mask names every write right'
+done
+mutate root_ancestors_one_level 's/(function Assert-RootAncestors.*?)\$ancestor = \[System.IO.Path\]::GetDirectoryName\(\$ancestor\)/$1\$ancestor = \$null/s' \
+    'install.ps1 the ancestor walk of a root climbs to the drive root'
+mutate script_ancestors_one_level 's/(function Assert-OwnLocation.*?)\$ancestor = \[System.IO.Path\]::GetDirectoryName\(\$ancestor\)/$1\$ancestor = \$null/s' \
+    'install.ps1 the ancestor walk of the script climbs to the drive root'
 
 if [ "$failures" -ne 0 ]; then
     echo "mutants: $failures mutant(s) not refused as named" >&2

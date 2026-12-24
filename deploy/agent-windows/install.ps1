@@ -3,16 +3,19 @@ param(
     [string]$Enrol = '',
     [string]$BundleDigest = '',
     [string]$StageDigest = '',
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [string]$ReleaseKeys = '',
+    [string]$ReleaseKeysDigest = ''
 )
 $env:Path = 'C:\Windows\System32;C:\Windows'
 $env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
-$ExecutionContext.SessionState.Path.SetLocation('C:\Windows\System32')
+$null = $ExecutionContext.SessionState.Path.SetLocation('C:\Windows\System32')
 Microsoft.PowerShell.Core\Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 # Usage: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <path>\install.ps1
-#        -Stage <dir> -Enrol <dir> -BundleDigest <64 hex> -StageDigest <64 hex>      (elevated; the install path, W14A2)
+#        -Stage <dir> -Enrol <dir> -BundleDigest <64 hex> -StageDigest <64 hex> [-ReleaseKeys <file> -ReleaseKeysDigest <64 hex>]
+#        (elevated; the install path, W14A2; W13C2: the two options also install the owner's public release keys, see README.md)
 #        ... install.ps1 -Uninstall      (elevated; W14A3: stops and deletes the service, removes the program and data directories)
 # A rerun of the install is refused up front (the binary answers AlreadyInstalled): the recovery of every failed or finished install is -Uninstall.
 # The first statements above only assign and call methods: no command name is resolved before PATH, PSModulePath and the location are fixed.
@@ -39,6 +42,10 @@ $DATA_DIRECTORY = 'C:\ProgramData\Ostyr'
 $STATE_DIRECTORY = 'C:\ProgramData\Ostyr\state'
 $SPOOL_DIRECTORY = 'C:\ProgramData\Ostyr\spool'
 $SPOOL_FILE = 'C:\ProgramData\Ostyr\spool\spool'
+$RELEASE_KEYS_PATH = 'C:\ProgramData\Ostyr\state\release-keys.yaml'
+$RELEASE_KEYS_COPY_NAME = 'release-keys.yaml'
+$RELEASE_KEYS_LABEL = 'the release keys file'
+$RELEASE_KEYS_LINE = 'release keys installed'
 $PROGRAM_RECOVERY = "Microsoft.PowerShell.Management\Rename-Item -LiteralPath 'C:\Program Files\Ostyr' -NewName 'Ostyr.leftover'"
 $DATA_RECOVERY = "Microsoft.PowerShell.Management\Rename-Item -LiteralPath 'C:\ProgramData\Ostyr' -NewName 'Ostyr.leftover'"
 $PROGRAM_RECOVERY_SECOND = "Microsoft.PowerShell.Management\Rename-Item -LiteralPath 'C:\Program Files\Ostyr' -NewName 'Ostyr.leftover2'"
@@ -71,6 +78,7 @@ $MAX_SUMS_BYTES = 4096
 $MAX_ENROL_BYTES = 1024
 $MAX_KEYS_BYTES = 1024
 $MAX_PEM_BYTES = 65536
+$MAX_RELEASE_KEYS_BYTES = 16384
 $MAX_DNS_BYTES = 253
 $MAX_OCTET = 255
 $MAX_PORT = 65535
@@ -94,6 +102,8 @@ $NAME_RE = '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z'
 $LOG_SIZE_RE = '<maxSize>([0-9]{1,19})</maxSize>'
 $ENROL_KEYS = @('server', 'server_name', 'tenant', 'agent_id')
 
+$RELEASE_KEYS_GIVEN = $PSBoundParameters.ContainsKey('ReleaseKeys')
+$RELEASE_KEYS_DIGEST_GIVEN = $PSBoundParameters.ContainsKey('ReleaseKeysDigest')
 $script:Success = $false
 $script:StagingDirectory = ''
 $script:Placed = [System.Collections.ArrayList]::new()
@@ -188,9 +198,9 @@ function Assert-OwnLocation {
 }
 
 
-function Read-Capped([string]$Path, [int64]$Cap) {
+function Read-Capped([string]$Path, [int64]$Cap, [string]$Name = 'an input file') {
     if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        Stop-Install 'an input file is a reparse point, nothing was changed'
+        Stop-Install "$Name is a reparse point, nothing was changed"
     }
     $reader = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
@@ -200,7 +210,7 @@ function Read-Capped([string]$Path, [int64]$Cap) {
         while ($count -gt 0) {
             $memory.Write($buffer, 0, $count)
             if ($memory.Length -gt $Cap) {
-                Stop-Install 'an input file is larger than its cap, nothing was changed'
+                Stop-Install "$Name is larger than $Cap bytes, nothing was changed"
             }
             $count = $reader.Read($buffer, 0, $buffer.Length)
         }
@@ -378,6 +388,40 @@ function Read-Bundle {
 }
 
 
+function Assert-ReleaseKeysArguments {
+    if ($RELEASE_KEYS_GIVEN -ne $RELEASE_KEYS_DIGEST_GIVEN) {
+        Stop-Install '-ReleaseKeys and -ReleaseKeysDigest go together, nothing was changed'
+    }
+    if ($RELEASE_KEYS_GIVEN) {
+        if ($ReleaseKeysDigest -cnotmatch $HEX_RE) {
+            Stop-Install 'the release keys digest is not 64 lowercase hex digits, nothing was changed'
+        }
+        Assert-Argument $ReleaseKeys '-ReleaseKeys' $PATH_RE
+        if ([System.IO.Path]::GetFullPath($ReleaseKeys) -cne $ReleaseKeys) {
+            Stop-Install 'the -ReleaseKeys path is not in its normal absolute form, nothing was changed'
+        }
+    }
+}
+
+
+function Read-ReleaseKeys {
+    if (-not [System.IO.File]::Exists($ReleaseKeys)) {
+        Stop-Install "$RELEASE_KEYS_LABEL is not a regular file, nothing was changed"
+    }
+    $directory = [System.IO.Path]::GetDirectoryName($ReleaseKeys)
+    Assert-NotReparsePoint $ReleaseKeys $RELEASE_KEYS_LABEL
+    Assert-NotReparsePoint $directory 'the release keys directory'
+    Assert-RootAncestors $directory 'release keys directory'
+    Assert-WritableByTrustedOnly $directory $true $OWN_WRITE_MASK 'the release keys directory'
+    Assert-WritableByTrustedOnly $ReleaseKeys $false $OWN_WRITE_MASK $RELEASE_KEYS_LABEL
+    $bytes = Read-Capped $ReleaseKeys $MAX_RELEASE_KEYS_BYTES $RELEASE_KEYS_LABEL
+    if ((Get-HexDigest $bytes) -cne $ReleaseKeysDigest) {
+        Stop-Install "$RELEASE_KEYS_LABEL does not match the digest given, nothing was changed"
+    }
+    $script:Content[$RELEASE_KEYS_COPY_NAME] = $bytes
+}
+
+
 function Build-Rendered {
     $state = $STATE_DIRECTORY
     $parsed = $script:Parsed
@@ -482,7 +526,12 @@ function Copy-StageToProtectedDirectory {
     Assert-ProtectedDirectory $path 'staging'
     New-ProtectedFile $path $SUMS_NAME 'sums'
     New-ProtectedFile $path $EXE_NAME 'exe'
-    foreach ($pair in @(@($SUMS_NAME, $StageDigest), @($EXE_NAME, $script:Parsed['exe_digest']))) {
+    $pairs = @(@($SUMS_NAME, $StageDigest), @($EXE_NAME, $script:Parsed['exe_digest']))
+    if ($RELEASE_KEYS_GIVEN) {
+        New-ProtectedFile $path $RELEASE_KEYS_COPY_NAME $RELEASE_KEYS_COPY_NAME
+        $pairs += , @($RELEASE_KEYS_COPY_NAME, $ReleaseKeysDigest)
+    }
+    foreach ($pair in $pairs) {
         $copy = Read-Capped ([System.IO.Path]::Combine($path, $pair[0])) $MAX_EXECUTABLE_BYTES
         if ((Get-HexDigest $copy) -cne $pair[1]) {
             Stop-Install 'a staged copy does not match its digest, nothing was installed'
@@ -503,14 +552,27 @@ function Invoke-Native([string]$Label, [string]$Program, [string[]]$Arguments) {
 
 
 function Invoke-AgentInstall([string]$CopiedExe) {
-    $lines = Invoke-Native 'the installer' $CopiedExe @('install')
-    if ($lines.Count -ne 1 -or -not (([string]$lines[0]) -cmatch $INSTALL_LINE_RE)) {
+    $vector = @('install')
+    if ($RELEASE_KEYS_GIVEN) {
+        $vector = @('install', '--release-keys', [System.IO.Path]::Combine($script:StagingDirectory, $RELEASE_KEYS_COPY_NAME))
+    }
+    $lines = Invoke-Native 'the installer' $CopiedExe $vector
+    $expected = 1 + [int]$RELEASE_KEYS_GIVEN
+    if ($lines.Count -ne $expected -or ($RELEASE_KEYS_GIVEN -and ([string]$lines[1]) -cne $RELEASE_KEYS_LINE) -or
+        -not (([string]$lines[0]) -cmatch $INSTALL_LINE_RE)) {
         Stop-Install "the installer printed an unexpected line; the service may be registered: recovery is install.ps1 -Uninstall"
     }
     if ($Matches[2] -cne $script:Parsed['exe_digest']) {
         Stop-Install "the installed program digest differs from SHA256SUMS; the service is registered: recovery is install.ps1 -Uninstall"
     }
     Write-Line ([string]$lines[0])
+    if ($RELEASE_KEYS_GIVEN) {
+        $installedDigest = Get-HexDigest (Read-Capped $RELEASE_KEYS_PATH $MAX_RELEASE_KEYS_BYTES)
+        if ($installedDigest -cne $ReleaseKeysDigest) {
+            Stop-Install "the installed release keys differ from -ReleaseKeysDigest; the service is registered: recovery is install.ps1 -Uninstall"
+        }
+        Write-Line "release keys: $RELEASE_KEYS_PATH SHA-256 $installedDigest"
+    }
 }
 
 
@@ -549,6 +611,7 @@ function Start-AgentService {
     if ($status -cne 'Running') {
         Stop-Install "the service $SERVICE_NAME did not reach Running (last state $status); its files and key were removed, recovery is install.ps1 -Uninstall"
     }
+    $script:Success = $true
     Write-Line "service $SERVICE_NAME is running"
 }
 
@@ -719,7 +782,7 @@ function Remove-Tree([string]$Root, [string]$Name, [bool]$WasPresent, [string]$R
 
 function Invoke-Uninstall {
     Assert-Elevated
-    if ($Stage -cne '' -or $Enrol -cne '' -or $BundleDigest -cne '' -or $StageDigest -cne '') {
+    if ($Stage -cne '' -or $Enrol -cne '' -or $BundleDigest -cne '' -or $StageDigest -cne '' -or $RELEASE_KEYS_GIVEN -or $RELEASE_KEYS_DIGEST_GIVEN) {
         Stop-Install '-Uninstall takes no other argument, nothing was changed'
     }
     Assert-OwnLocation
@@ -750,10 +813,14 @@ function Invoke-Install {
     if ([System.IO.Path]::GetFullPath($Stage) -cne $Stage -or [System.IO.Path]::GetFullPath($Enrol) -cne $Enrol) {
         Stop-Install 'the -Stage or -Enrol path is not in its normal absolute form, nothing was changed'
     }
+    Assert-ReleaseKeysArguments
     Assert-OwnLocation
     Assert-NotInstalled
     Read-Stage
     Read-Bundle
+    if ($RELEASE_KEYS_GIVEN) {
+        Read-ReleaseKeys
+    }
     Build-Rendered
     $copiedExe = Copy-StageToProtectedDirectory
     Invoke-AgentInstall $copiedExe
@@ -804,7 +871,6 @@ try {
     } else {
         Invoke-Install
     }
-    $script:Success = $true
     $exitCode = 0
 } catch {
     [Console]::Error.WriteLine('ostyr-install: ' + $_.Exception.Message)

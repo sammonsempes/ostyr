@@ -7,7 +7,10 @@
 # The W14A3 checks run the real lifecycle on the VM (install, rerun, -Uninstall, taken names, links and junctions in the trees, a standard user's
 # leftover directory) and leave the VM as they found it. The R02M4C checks change the size of the Defender event log, put stand-ins before wevtutil.exe
 # (an Image File Execution Options debugger) and unregister the Defender event provider for a moment: a throwaway VM only. They end with the provider
-# imported again and the size at 1052672, the Windows default. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
+# imported again and the size at 1052672, the Windows default; the other Defender channel, Microsoft-Windows-Windows Defender/WHC, does not come back after
+# that import. A killed run leaves its Image File Execution Options value on wevtutil.exe until the next run removes it.
+# The W13C2 checks install a release keys file made by the recipe of deploy/agent-linux/README.md, with target/debug/examples/command_tool
+# (cargo build --locked -p agent-command --example command_tool; COMMAND_TOOL names another): without it this script stops. FILE_INSTALL points the checks at a mutated copy of install.ps1, which must fail named checks.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,6 +43,11 @@ readonly LOG_LINE='defender event log size'
 readonly POWERSHELL_EXE='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 readonly POWERSHELL='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass'
 readonly ZERO_DIGEST=0000000000000000000000000000000000000000000000000000000000000000
+readonly COMMAND_TOOL="${COMMAND_TOOL:-$REPO_DIR/target/debug/examples/command_tool}"
+readonly RELEASE_CAP=16384
+readonly RELEASE_INSTALLED='C:\ProgramData\Ostyr\state\release-keys.yaml'
+readonly RELEASE_PAIR='-ReleaseKeys and -ReleaseKeysDigest go together, nothing was changed'
+readonly RELEASE_REFUSED='the release keys file is not a valid release keys file'
 failures=0
 
 expect() {
@@ -56,6 +64,7 @@ expect() {
 }
 
 [ "$(id -u)" -eq 0 ] || { echo "bundle-test.sh needs root" >&2; exit 1; }
+[ -x "$COMMAND_TOOL" ] || { echo "bundle-test.sh: no $COMMAND_TOOL: run cargo build --locked -p agent-command --example command_tool" >&2; exit 1; }
 [ -f "$LAB_DIR/vms.txt" ] || { echo "bundle-test.sh: no lab $LAB_ID (missing $LAB_DIR/vms.txt)" >&2; exit 1; }
 read -r _ WS_USER WS_ADDRESS < <(awk '$1 == "ws"' "$LAB_DIR/vms.txt")
 mkdir -p "$REPO_DIR/target"
@@ -130,6 +139,37 @@ padded_to_1025() {
 
 duplicate_public_key() {
     awk '/public_key/ && !seen { seen = $0 } /public_key/ { print seen; next } { print }'
+}
+
+release_recipe() {
+    mkdir -m 0700 "$HARNESS/recipe"
+    ln -s "$COMMAND_TOOL" "$HARNESS/recipe/command_tool"
+    { echo 'set -euo pipefail'; sed -n '/^### Make the keys /,/^### The file$/s/^    //p' "$REPO_DIR/deploy/agent-linux/README.md"; } >"$HARNESS/recipe.sh"
+    (cd "$HARNESS/recipe" && PATH="$HARNESS/recipe:$PATH" bash "$HARNESS/recipe.sh") >"$HARNESS/recipe.log" 2>&1 || { tail -n 5 "$HARNESS/recipe.log" >&2; exit 1; }
+}
+
+release_text() {
+    cat "$HARNESS/recipe/release-keys.yaml"
+}
+
+release_padded_to() {
+    release_text
+    head -c $(($1 - $(release_text | wc -c))) /dev/zero | tr '\0' '\n'
+}
+
+make_release_files() {
+    local directory="$HARNESS/tree/release" short
+    release_recipe
+    mkdir -p "$directory" "$HARNESS/tree/sp ace"
+    release_text >"$directory/keys.yaml"
+    release_text >"$directory/k --x;y.yaml"
+    release_text >"$HARNESS/tree/sp ace/keys.yaml"
+    short="$(head -c 31 /dev/urandom | base64 -w0)"
+    release_text | sed "s|public_key: .*|public_key: $short|" >"$directory/short.yaml"
+    release_text | sed '1s/$/ #/' >"$directory/comment.yaml"
+    release_padded_to "$RELEASE_CAP" >"$directory/cap.yaml"
+    release_padded_to $((RELEASE_CAP + 1)) >"$directory/over.yaml"
+    : >"$directory/empty.yaml"
 }
 
 make_stage() {
@@ -218,7 +258,9 @@ rm "$HARNESS/tree/bundles/keys_removed/command-keys.yaml"
 cp -r "$HARNESS/tree/bundles/issued" "$HARNESS/tree/bundles/weak_key"
 sed -i "10s/: .*/: $ZERO_DIGEST/" "$HARNESS/tree/bundles/weak_key/command-keys.yaml"
 cp -r "$REAL_STAGE" "$HARNESS/tree/stages/real"
+make_release_files
 cp "$FILE_INSTALL" "$HARNESS/tree/install.ps1"
+cp "$FILE_INSTALL" "$HARNESS/tree/sp ace/install.ps1"
 cat >"$HARNESS/tree/defender.man" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events"><instrumentation><events>
@@ -279,7 +321,7 @@ New-LocalUser -Name ostyrtest -Password \$sec -AccountNeverExpires | Out-Null; A
 icacls.exe '$REMOTE_UNSAFE' /grant 'ostyrtest:(OI)(CI)M' | Out-Null; \
 schtasks.exe /create /tn ostyrbt /sc once /st 23:59 /ru ostyrtest /rp \$secret /rl LIMITED /tr \"cmd.exe /c $POWERSHELL -File $REMOTE_UNSAFE\\install.ps1 > $REMOTE_UNSAFE\\out.txt 2>&1\" /f | Out-Null; \
 schtasks.exe /run /tn ostyrbt | Out-Null; \
-for (\$i = 0; \$i -lt 60 -and -not ((Test-Path '$REMOTE_UNSAFE\\out.txt') -and (Get-Item '$REMOTE_UNSAFE\\out.txt').Length -gt 0); \$i++) { Start-Sleep 1 }; \
+for (\$i = 0; \$i -lt 60 -and -not ((Test-Path '$REMOTE_UNSAFE\\out.txt') -and [string](Get-Content '$REMOTE_UNSAFE\\out.txt' -Raw -ErrorAction SilentlyContinue) -match '\S.*\n'); \$i++) { Start-Sleep 1 }; \
 Get-Content '$REMOTE_UNSAFE\\out.txt'; schtasks.exe /delete /tn ostyrbt /f | Out-Null; Remove-LocalUser -Name ostyrtest" >"$HARNESS/last.out" 2>&1 || true
     grep -Fq 'not elevated' "$HARNESS/last.out" && nothing_installed
 }
@@ -352,7 +394,7 @@ expect "an enrol.yaml with CRLF is refused" enrol_case crlf 'enrol.yaml holds a 
 expect "an enrol.yaml with a non-ASCII byte is refused" enrol_case non_ascii 'enrol.yaml holds a byte that is not printable ASCII or LF'
 expect "an enrol.yaml with a tab is refused" enrol_case tab 'enrol.yaml holds a byte that is not printable ASCII or LF'
 expect "an enrol.yaml with its keys swapped is refused" enrol_case swapped 'enrol.yaml line 1 is not server: <value>'
-expect "an enrol.yaml over 1024 bytes is refused" enrol_case oversize 'an input file is larger than its cap'
+expect "an enrol.yaml over 1024 bytes is refused" enrol_case oversize 'an input file is larger than 1024 bytes'
 expect "an -Enrol junction is refused" junction_refused
 expect "a -Stage junction is refused" stage_junction_refused
 expect "an -Enrol file that is a symbolic link is refused" linked_key_refused
@@ -713,6 +755,7 @@ issued_bundle_installs() {
     copy="$(sha256sum <"$HARNESS/tree/bundles/issued/command-keys.yaml" | cut -d' ' -f1)"
     [ "$(remote_keys_digest)" = "$copy" ] || return 1
     [ "$(vm_ps '[System.IO.File]::GetAccessControl("C:\ProgramData\Ostyr\state\command-keys.yaml").GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]"Owner,Access")')" = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)' ] || return 1
+    ! grep -Fiq 'release keys' "$HARNESS/last.out" && release_absent || return 1
     run_failure >"$HARNESS/last.out"
     sed 's/^/     issued keys: /' "$HARNESS/last.out"
     grep -Fxq Running "$HARNESS/last.out" && grep -Fq 'agent run failed' "$HARNESS/last.out" && grep -Fq "$CONNECTION_FAILURE" "$HARNESS/last.out" &&
@@ -757,6 +800,118 @@ cmd.exe /c mklink '$REMOTE_TEST\\bundles\\keys_link\\command-keys.yaml' '$REMOTE
     enrol_case keys_link 'an input file is a reparse point'
 }
 
+release_digest() {
+    sha256sum <"$HARNESS/tree/$1" | cut -d' ' -f1
+}
+
+release_options() {
+    printf '%s' "-ReleaseKeys '$REMOTE_TEST\\${1//\//\\}' -ReleaseKeysDigest '${2:-$(release_digest "$1")}'"
+}
+
+release_option_refused() {
+    refuses "$1" "$(arguments good good "$GOOD_STAGE_DIGEST" "$GOOD_BUNDLE_DIGEST") $2"
+}
+
+release_file_refused() {
+    release_option_refused "$1" "$(release_options "$2" "${3:-$(release_digest release/keys.yaml)}")"
+}
+
+planted_release_refused() {
+    local fragment="$1" path="$2" plan="$3"
+    vm_ps "$plan" >/dev/null
+    release_file_refused "$fragment" "$path"
+}
+
+install_with_release() {
+    run_ps "${3:-$REMOTE_TEST\\install.ps1}" "$(real_arguments) $(release_options "$1" "${2:-}")"
+}
+
+release_placed() {
+    [ "$(vm_ps "(Get-FileHash '$RELEASE_INSTALLED').Hash.ToLower()")" = "$1" ] &&
+        [ "$(vm_ps "[System.IO.File]::GetAccessControl('$RELEASE_INSTALLED').GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]'Owner,Access')")" = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)' ]
+}
+
+release_absent() {
+    [ "$(vm_ps "Test-Path '$RELEASE_INSTALLED'")" = False ]
+}
+
+release_installs() {
+    local path="$1" script="${2:-$REMOTE_TEST\\install.ps1}" digest
+    digest="$(release_digest "$path")"
+    cleared || return 1
+    install_with_release "$path" "$digest" "$script"
+    sed 's/^/     release keys: /' "$HARNESS/last.out"
+    grep -Fxq 'exit=0' "$HARNESS/last.out" && grep -Fxq "release keys: $RELEASE_INSTALLED SHA-256 $digest" "$HARNESS/last.out" &&
+        grep -Fxq 'service OstyrAgent is running' "$HARNESS/last.out" && release_placed "$digest" && [ "$(state_line)" = True,True,True,False ] || return 1
+    vm_ps "icacls.exe '$RELEASE_INSTALLED'" | sed 's/^/     /'
+}
+
+release_keys_install() {
+    release_installs release/keys.yaml || return 1
+    install_with_release release/keys.yaml
+    grep -Fxq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a rerun is refused' "$HARNESS/last.out" && release_placed "$(release_digest release/keys.yaml)" || return 1
+    cleared && release_absent
+}
+
+release_verifies_for_windows() {
+    local signature
+    signature="$("$COMMAND_TOOL" release-sign "$HARNESS/recipe/release.seed" windows 9.8.7 "$REAL_DIGEST" 4096)" &&
+        [ "$("$COMMAND_TOOL" release-verify "$HARNESS/tree/release/keys.yaml" windows 9.8.7 "$REAL_DIGEST" 4096 "$signature" 2>"$HARNESS/last.out")" = 'accepted owner-2026' ] &&
+        ! "$COMMAND_TOOL" release-verify "$HARNESS/tree/release/keys.yaml" linux 9.8.7 "$REAL_DIGEST" 4096 "$signature" >"$HARNESS/last.out" 2>&1
+}
+
+release_installs_then_clears() {
+    release_installs "$@" && cleared
+}
+
+exe_refuses_release_file() {
+    cleared || return 1
+    install_with_release "$1"
+    grep -Fxq 'exit=1' "$HARNESS/last.out" && grep -Fq "$RELEASE_REFUSED" "$HARNESS/last.out" && grep -Fq 'ostyr-install: the installer failed with exit code' "$HARNESS/last.out" &&
+        [ "$(state_line)" = False,False,False,False ]
+}
+
+swapped_release_keys_are_not_installed() {
+    cleared || return 1
+    vm_ps 'Copy-Item "$t\release\keys.yaml" "$t\release\swap.yaml"; (Get-Content "$t\install.ps1") | ForEach-Object { if ($_ -ceq "    Build-Rendered") { "    [System.IO.File]::WriteAllText(`"$t\release\swap.yaml`", `"planted`")" }; $_ } | Set-Content "$t\install-swaprel.ps1"' >/dev/null
+    install_with_release release/swap.yaml "$(release_digest release/keys.yaml)" "$REMOTE_TEST\\install-swaprel.ps1"
+    grep -Fxq 'exit=0' "$HARNESS/last.out" && [ "$(vm_ps '[System.IO.File]::ReadAllText("$t\release\swap.yaml")')" = planted ] &&
+        release_placed "$(release_digest release/keys.yaml)" && cleared
+}
+
+tampered_release_copy_refused() {
+    cleared || return 1
+    vm_ps '(Get-Content "$t\install.ps1") | ForEach-Object { if ($_ -ceq "    foreach (`$pair in `$pairs) {") { "    [System.IO.File]::WriteAllText([System.IO.Path]::Combine(`$path, `$RELEASE_KEYS_COPY_NAME), `"planted`")" }; $_ } | Set-Content "$t\install-tamper.ps1"' >/dev/null
+    install_with_release release/keys.yaml '' "$REMOTE_TEST\\install-tamper.ps1"
+    grep -Fxq 'exit=1' "$HARNESS/last.out" && grep -Fq 'a staged copy does not match its digest, nothing was installed' "$HARNESS/last.out" && [ "$(state_line)" = False,False,False,False ]
+}
+
+stopped_service_keeps_release_keys_until_uninstall() {
+    cleared || return 1
+    vm_ps '(Get-Content "$t\install.ps1") | ForEach-Object { $_.Replace("STATE_DIRECTORY '\''agent.yaml'\'' '\''agent.yaml'\''", "STATE_DIRECTORY '\''agent.yaml'\'' '\''settings.yaml'\''") } | Set-Content "$t\install-stop.ps1"' >/dev/null
+    install_with_release release/keys.yaml '' "$REMOTE_TEST\\install-stop.ps1"
+    sed 's/^/     stopped service: /' "$HARNESS/last.out"
+    grep -Fxq 'exit=1' "$HARNESS/last.out" && grep -Fq 'did not reach Running' "$HARNESS/last.out" && [ "$(state_line)" = True,True,True,False ] &&
+        release_placed "$(release_digest release/keys.yaml)" && [ "$(vm_ps 'Test-Path "C:\ProgramData\Ostyr\state\agent.key"')" = False ] && cleared && release_absent
+}
+
+cut_after_the_start_keeps_the_key() {
+    cleared || return 1
+    vm_ps '(Get-Content "$t\install.ps1") | ForEach-Object { if ($_ -ceq "    Write-Line `"service `$SERVICE_NAME is running`"") { "    throw `"cut`"" } else { $_ } } | Set-Content "$t\install-cut.ps1"' >/dev/null
+    install_real "$REMOTE_TEST\\install-cut.ps1"
+    grep -Fxq 'exit=1' "$HARNESS/last.out" && grep -Fq 'ostyr-install: cut' "$HARNESS/last.out" &&
+        [ "$(vm_ps '[string](Get-Service OstyrAgent).Status + "," + (Test-Path "C:\ProgramData\Ostyr\state\agent.key")')" = Running,True ] && cleared
+}
+
+killed_after_the_exe_is_recovered() {
+    cleared || return 1
+    vm_ps '(Get-Content "$t\install.ps1") | ForEach-Object { if ($_ -ceq "    Install-Files") { "    [System.Diagnostics.Process]::GetCurrentProcess().Kill()" }; $_ } | Set-Content "$t\install-kill.ps1"' >/dev/null
+    install_with_release release/keys.yaml '' "$REMOTE_TEST\\install-kill.ps1"
+    [ "$(state_line)" = True,True,True,True ] && [ "$(vm_ps '[System.IO.Directory]::GetFiles(@(Get-ChildItem $t -Force -Filter ".ostyr-install-*")[0].FullName).Count')" = 3 ] || return 1
+    vm_ps 'Get-ChildItem $t -Force -Filter ".ostyr-install-*" | Remove-Item -Recurse -Force' >/dev/null
+    cleared && release_absent
+}
+
 unknown_argument_refused() {
     refuses "$UNKNOWN_ARGUMENT" "$(arguments good good "$GOOD_STAGE_DIGEST" "$GOOD_BUNDLE_DIGEST") $1"
 }
@@ -771,7 +926,9 @@ uninstall_refuses() {
 uninstall_refuses_other_arguments() {
     cleared || return 1
     install_real
-    uninstall_refuses "$UNKNOWN_ARGUMENT" -Uninstall -ReleaseKeys 'C:\none.yaml' && uninstall_refuses "$UNKNOWN_ARGUMENT" -Uninstall --release-keys x &&
+    uninstall_refuses '-Uninstall takes no other argument' -Uninstall -ReleaseKeys 'C:\none.yaml' && uninstall_refuses '-Uninstall takes no other argument' -Uninstall -ReleaseKeysDigest "$ZERO_DIGEST" &&
+        uninstall_refuses '-Uninstall takes no other argument' -Uninstall -ReleaseKeys "'\"\"'" && uninstall_refuses '-Uninstall takes no other argument' -Uninstall -ReleaseKeysDigest "'\"\"'" &&
+        uninstall_refuses "$UNKNOWN_ARGUMENT" -Uninstall --release-keys x &&
         uninstall_refuses '-Uninstall takes no other argument' -Uninstall stray &&
         uninstall_refuses '-Uninstall takes no other argument' "$(real_arguments)" -Unins && cleared
 }
@@ -867,7 +1024,7 @@ expect "a keys file giving the policy key update is refused" enrol_case keys_pol
 expect "a keys file with the update key of the routine class is refused" enrol_case keys_class 'command-keys.yaml line 9 is not the class sensitive'
 expect "a keys file with a byte order mark is refused" enrol_case keys_bom 'command-keys.yaml holds a byte outside the allowed set'
 expect "a keys file with CRLF is refused" enrol_case keys_crlf 'command-keys.yaml holds a byte outside the allowed set'
-expect "a keys file in UTF-16 (over the cap) is refused" enrol_case keys_utf16 'an input file is larger than its cap'
+expect "a keys file in UTF-16 (over the cap) is refused" enrol_case keys_utf16 'an input file is larger than 1024 bytes'
 expect "a keys file with a NUL is refused" enrol_case keys_nul 'command-keys.yaml holds a byte outside the allowed set'
 expect "a keys file with a comment is refused" enrol_case keys_comment 'command-keys.yaml holds a byte outside the allowed set'
 expect "a keys file without a final LF is refused" enrol_case keys_no_final_lf 'command-keys.yaml is not exactly 19 LF-terminated lines'
@@ -882,16 +1039,66 @@ expect "a keys file with a 20-digit time is refused" enrol_case keys_long_time '
 expect "a keys file with a leading zero in a time is refused" enrol_case keys_zero_time 'command-keys.yaml line 11 is not a not_before'
 expect "an empty keys file is refused" enrol_case keys_empty 'command-keys.yaml is not exactly 19 LF-terminated lines'
 expect "a keys file named in another case is refused" enrol_case keys_case 'the enrolment directory does not hold exactly its expected files'
-expect "a keys file of 1025 bytes is refused" enrol_case keys_oversize 'an input file is larger than its cap'
+expect "a keys file of 1025 bytes is refused" enrol_case keys_oversize 'an input file is larger than 1024 bytes'
 expect "a keys file that is a symbolic link is refused" linked_keys_refused
 expect "a five-file bundle whose keys file was removed is refused" refuses 'the enrolment bundle does not match the -BundleDigest given' \
     "$(arguments good keys_removed "$GOOD_STAGE_DIGEST" "$ISSUED_DIGEST")"
 expect "a keys file added to a four-file bundle is refused" refuses 'the enrolment bundle does not match the -BundleDigest given' \
     "$(arguments good issued "$GOOD_STAGE_DIGEST" "$(bundle_digest "$HARNESS/tree/bundles/keys_removed")")"
 expect "an unknown -ReleaseKeysFile is refused" unknown_argument_refused '-ReleaseKeysFile x'
-expect "an unknown -ReleaseKeys is refused" unknown_argument_refused '-ReleaseKeys C:\none.yaml'
 expect "the Linux spelling --release-keys is refused" unknown_argument_refused '--release-keys x'
-expect "a stray value is refused" unknown_argument_refused stray
+expect "a stray value is refused (it lands in -ReleaseKeys, alone)" release_option_refused "$RELEASE_PAIR" stray
+expect "three stray values are refused" unknown_argument_refused 'stray stray stray'
+expect "-ReleaseKeysFile beside a good digest is refused" unknown_argument_refused "-ReleaseKeysFile '$REMOTE_TEST\\release\\keys.yaml' -ReleaseKeysDigest '$(release_digest release/keys.yaml)'"
+expect "-ReleaseKeys alone is refused" release_option_refused "$RELEASE_PAIR" "-ReleaseKeys '$REMOTE_TEST\\release\\keys.yaml'"
+expect "-ReleaseKeysDigest alone is refused" release_option_refused "$RELEASE_PAIR" "-ReleaseKeysDigest '$(release_digest release/keys.yaml)'"
+expect "an empty -ReleaseKeys alone is refused" release_option_refused "$RELEASE_PAIR" "-ReleaseKeys '\"\"'"
+expect "an empty -ReleaseKeysDigest alone is refused" release_option_refused "$RELEASE_PAIR" "-ReleaseKeysDigest '\"\"'"
+expect "both release keys options empty are refused" release_option_refused 'the release keys digest is not 64 lowercase hex digits' "-ReleaseKeys '\"\"' -ReleaseKeysDigest '\"\"'"
+expect "an empty -ReleaseKeys with a good digest is refused" release_option_refused 'the -ReleaseKeys argument is missing or malformed' "-ReleaseKeys '\"\"' -ReleaseKeysDigest '$(release_digest release/keys.yaml)'"
+expect "an empty -ReleaseKeysDigest with a good file is refused" release_option_refused 'the release keys digest is not 64 lowercase hex digits' "-ReleaseKeys '$REMOTE_TEST\\release\\keys.yaml' -ReleaseKeysDigest '\"\"'"
+expect "an uppercase -ReleaseKeysDigest is refused" release_file_refused 'the release keys digest is not 64 lowercase hex digits' release/keys.yaml "${ZERO_DIGEST//0/A}"
+expect "a wrong -ReleaseKeysDigest is refused" release_file_refused 'the release keys file does not match the digest given' release/keys.yaml "$ZERO_DIGEST"
+expect "a release keys file one byte over the cap is refused" release_file_refused "the release keys file is larger than $RELEASE_CAP bytes" release/over.yaml "$(release_digest release/over.yaml)"
+expect "a missing release keys file is refused" release_file_refused 'the release keys file is not a regular file' release/none.yaml
+expect "a directory as the release keys file is refused" release_file_refused 'the release keys file is not a regular file' release
+expect "a release keys path with .. is refused" release_file_refused 'the -ReleaseKeys path is not in its normal absolute form' release/../release/keys.yaml
+expect "a release keys path with a trailing dot is refused" release_file_refused 'the -ReleaseKeys path is not in its normal absolute form' release/keys.yaml.
+expect "the NUL device as the release keys file is refused" release_file_refused 'the -ReleaseKeys path is not in its normal absolute form' release/NUL
+expect "a release keys path naming an alternate data stream is refused" release_file_refused 'the -ReleaseKeys argument is missing or malformed' release/keys.yaml:s
+expect "a release keys path on a UNC share is refused" release_option_refused 'the -ReleaseKeys argument is missing or malformed' \
+    "-ReleaseKeys '\\\\localhost\\c\$\\ostyr-install\\keys.yaml' -ReleaseKeysDigest '$ZERO_DIGEST'"
+expect "a release keys path that tries to add an argument of the exe is refused" release_file_refused 'the release keys file is not a regular file' 'release/keys.yaml --release-keys x'
+expect "a release keys path with a double quote is refused" release_option_refused 'the -ReleaseKeys argument is missing or malformed' \
+    "-ReleaseKeys '$REMOTE_TEST\\release\\keys.yaml\\\"--x' -ReleaseKeysDigest '$ZERO_DIGEST'"
+expect "a release keys file that is a symbolic link is refused" planted_release_refused 'the release keys file is a reparse point (a link or junction' release/link.yaml \
+    'cmd.exe /c mklink "$t\release\link.yaml" "$t\release\keys.yaml"'
+expect "a release keys file in a junction is refused" planted_release_refused 'the release keys directory is a reparse point' reljn/keys.yaml 'cmd.exe /c mklink /J "$t\reljn" "$t\release"'
+expect "a release keys file below a junction is refused" planted_release_refused 'an ancestor of the release keys directory is a reparse point' treejn/release/keys.yaml 'cmd.exe /c mklink /J "$t\treejn" "$t"'
+expect "a release keys file in a directory users can write is refused" planted_release_refused 'the release keys directory grants write access' relopen/keys.yaml \
+    'Copy-Item -Recurse "$t\release" "$t\relopen"; icacls.exe "$t\relopen" /grant "*S-1-5-32-545:(OI)(CI)M"'
+expect "a release keys file whose directory lets users add files is refused" planted_release_refused 'the release keys directory grants write access' reladd/keys.yaml \
+    'Copy-Item -Recurse "$t\release" "$t\reladd"; icacls.exe "$t\reladd" /grant "*S-1-5-32-545:(WD)"'
+expect "a release keys file users can write is refused" planted_release_refused 'the release keys file grants write access' release/open.yaml \
+    'Copy-Item "$t\release\keys.yaml" "$t\release\open.yaml"; icacls.exe "$t\release\open.yaml" /grant "*S-1-5-32-545:(W)"'
+expect "a release keys file owned by another principal is refused" planted_release_refused 'the release keys file is owned by a principal outside SYSTEM and Administrators' release/owned.yaml \
+    'Copy-Item "$t\release\keys.yaml" "$t\release\owned.yaml"; icacls.exe "$t\release\owned.yaml" /setowner "*S-1-5-32-545"'
+expect "a release keys file below a directory whose entries users can delete is refused" planted_release_refused 'an ancestor of the release keys directory grants write access' relanc/release/keys.yaml \
+    'New-Item -ItemType Directory "$t\relanc"; Copy-Item -Recurse "$t\release" "$t\relanc\release"; icacls.exe "$t\relanc" /grant "*S-1-5-32-545:(DC)"'
+expect "a valid release keys file reaches the run of the staged exe and nothing is installed" release_file_refused 'failed to run' release/keys.yaml
+expect "the recipe's file is installed for SYSTEM and Administrators only, a rerun changes nothing, -Uninstall removes it" release_keys_install
+expect "a signature made for windows is accepted with the recipe's file, for windows only" release_verifies_for_windows
+expect "a script and a release keys file in a directory with a space install" release_installs_then_clears 'sp ace/keys.yaml' "$REMOTE_TEST\\sp ace\\install.ps1"
+expect "a release keys file whose name looks like options installs as a file" release_installs_then_clears 'release/k --x;y.yaml'
+expect "a release keys file of exactly the cap installs" release_installs_then_clears release/cap.yaml
+expect "a release keys file with a 31-byte key is refused by the exe, nothing is left" exe_refuses_release_file release/short.yaml
+expect "a release keys file with a forbidden character is refused by the exe, nothing is left" exe_refuses_release_file release/comment.yaml
+expect "an empty release keys file is refused by the exe, nothing is left" exe_refuses_release_file release/empty.yaml
+expect "a release keys file swapped after the check is not the one installed" swapped_release_keys_are_not_installed
+expect "a staging copy of the release keys that changed is refused, nothing is left" tampered_release_copy_refused
+expect "a service that does not run leaves release-keys.yaml and no agent key, -Uninstall clears both" stopped_service_keeps_release_keys_until_uninstall
+expect "an install cut right after the service runs keeps its key" cut_after_the_start_keeps_the_key
+expect "an installer killed after the exe leaves its staging copies, -Uninstall removes release-keys.yaml" killed_after_the_exe_is_recovered
 expect "-Uninstall with an unknown name, a stray value or as an abbreviation beside the install arguments is refused, nothing removed" uninstall_refuses_other_arguments
 expect "the bundle of issue-agent.sh installs, its keys file is placed byte for byte and the agent fails on the connection, not on the keys" issued_bundle_installs
 expect "the service restarts three times 60 s apart with a reset period of a day, non-crash failures included" recovery_actions_are_registered
