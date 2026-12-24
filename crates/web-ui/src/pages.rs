@@ -24,7 +24,7 @@ use crate::step_up::{StepUpSummary, DEPLOYMENT_KIND, STEP_UP_ROWS_MAX, STEP_UP_V
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, desktop_state_key, dhcp_action_key, language_tag, posture_severity_key,
     posture_status_key, resolution_key, severity_class, severity_key, shell_reason_key, status_key, task_status_key, text, triage_key, CLOSE_ACTION,
-    RESOLUTIONS, TRIAGE_STATUSES,
+    MISSING_TEXT, RESOLUTIONS, TRIAGE_STATUSES,
 };
 use ecs_normalise::suricata::{is_unsafe, REPLACEMENT};
 use maud::{html, Markup, DOCTYPE};
@@ -296,8 +296,8 @@ pub const STEP_UP_OUTCOMES: [(&str, &str); 5] = [
 ];
 
 
-/// The hidden fields the page writes itself: a caller may not name them again.
-pub const STEP_UP_OWN_FIELDS: [&str; 3] = ["csrf", "request_id", "digest"];
+/// Names a caller may not give a hidden field: the three the page writes itself, and `submit`, which would hide the script's `form.submit()`.
+pub const STEP_UP_REFUSED_FIELDS: [&str; 4] = ["csrf", "request_id", "digest", "submit"];
 
 
 /// A value the operator reads exactly as the digest covers it: never empty, cut or marked.
@@ -323,11 +323,13 @@ pub fn check_step_up(language: Language, summary: &StepUpSummary) -> Result<(), 
         Err(ApiFailure::Malformed("step-up identity"))
     } else if summary.rows.is_empty() || summary.rows.len() > STEP_UP_ROWS_MAX {
         Err(ApiFailure::Malformed("step-up row count"))
+    } else if summary.rows.iter().any(|(key, _)| text(language, key) == MISSING_TEXT) {
+        Err(ApiFailure::Malformed("step-up label"))
     } else if !summary.rows.iter().all(|(_, value)| step_up_value_shown(language, value)) {
         Err(ApiFailure::Malformed("step-up value"))
     } else if !step_up_action_valid(&summary.action) {
         Err(ApiFailure::Malformed("step-up action"))
-    } else if summary.fields.iter().any(|(name, _)| STEP_UP_OWN_FIELDS.contains(name)) {
+    } else if summary.fields.iter().any(|(name, _)| STEP_UP_REFUSED_FIELDS.contains(name)) {
         Err(ApiFailure::Malformed("step-up field"))
     } else {
         Ok(())

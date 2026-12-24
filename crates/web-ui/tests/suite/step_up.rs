@@ -35,6 +35,10 @@ const ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
 
 
+/// `ID` with another last character.
+const NEAR_ID: &str = "0123456789abcdef0123456789abcdee";
+
+
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 
@@ -72,6 +76,12 @@ const CONNECTIONS: usize = 4;
 
 
 const CLIENT_PORT: u16 = 40_000;
+
+
+const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+
+
+const FORWARDED_CLIENT: &str = "for=192.0.2.7";
 
 
 const SESSION_SECONDS: u64 = 100;
@@ -118,6 +128,7 @@ struct Call {
     method: String,
     path: String,
     authorization: Option<String>,
+    forwarded: Option<String>,
     body: String,
 }
 
@@ -167,14 +178,12 @@ async fn api_handler(State(shared): State<Arc<Shared>>, request: Request) -> Res
         tracing::error!(%error, "stand-in body unreadable");
         Bytes::new()
     });
+    let header = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
     shared.calls.lock().unwrap_or_else(PoisonError::into_inner).push(Call {
         method: parts.method.to_string(),
         path: parts.uri.to_string(),
-        authorization: parts
-            .headers
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
+        authorization: header("authorization"),
+        forwarded: header("forwarded"),
         body: String::from_utf8_lossy(&bytes).into_owned(),
     });
     let answer = shared.answer.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -312,7 +321,7 @@ async fn send(rig: &Rig, method: &str, request: &Shot, body: Body) -> Result<Rep
     let mut built = builder.body(body)?;
     built
         .extensions_mut()
-        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), CLIENT_PORT)));
+        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(CLIENT), CLIENT_PORT)));
     let response = rig.router.clone().oneshot(built).await?;
     let (parts, response_body) = response.into_parts();
     let bytes = to_bytes(response_body, BODY_LIMIT).await?;
@@ -363,6 +372,7 @@ async fn begin_posts_an_empty_body_with_the_session_token_and_hands_back_only_th
             method: "POST".to_owned(),
             path: format!("/access-requests/deployment/{ID}/step-up/begin"),
             authorization: Some(format!("Bearer {TOKEN}")),
+            forwarded: Some(FORWARDED_CLIENT.to_owned()),
             body: String::new(),
         }]
     );
@@ -381,6 +391,7 @@ async fn complete_forwards_the_assertion_byte_for_byte_and_answers_an_empty_obje
             method: "POST".to_owned(),
             path: format!("/access-requests/deployment/{ID}/step-up/complete"),
             authorization: Some(format!("Bearer {TOKEN}")),
+            forwarded: Some(FORWARDED_CLIENT.to_owned()),
             body: ASSERTION.to_owned(),
         }]
     );
@@ -471,9 +482,27 @@ async fn only_one_token_header_equal_to_the_session_token_is_accepted_before_the
         format!("__Host-ostyr_session={}", rig.session),
         format!("__Host-ostyr_login={LOGIN_TOKEN}"),
     ];
+    let last = if rig.csrf.ends_with('-') { '_' } else { '-' };
+    let mut near = rig.csrf.clone();
+    near.pop();
+    near.push(last);
+    let swapped: String = rig
+        .csrf
+        .chars()
+        .map(|character| {
+            if character.is_ascii_lowercase() {
+                character.to_ascii_uppercase()
+            } else {
+                character.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    assert!(near != rig.csrf && swapped != rig.csrf);
     let variants = [
         Vec::new(),
         vec![String::new()],
+        vec![near],
+        vec![swapped],
         vec![other_csrf],
         vec![LOGIN_TOKEN.to_owned()],
         vec![rig.csrf.clone(), rig.csrf.clone()],
@@ -568,6 +597,7 @@ fn bad_replies(good: &str) -> Vec<String> {
     let padding = " ".repeat(REPLY_MAX + 1 - good.len());
     vec![
         good.replace(ID, OTHER_ID),
+        good.replace(ID, NEAR_ID),
         good.replace(ID, MARKER),
         good.replace("\"request_id\"", "\"other_id\""),
         format!("<html>{MARKER}</html>"),
@@ -891,7 +921,7 @@ fn a_summary_with_a_bad_identity_or_action_gives_no_page() -> TestResult {
         };
         assert_no_page(&changed, action)?;
     }
-    for name in ["csrf", "request_id", "digest"] {
+    for name in ["csrf", "request_id", "digest", "submit"] {
         let changed = StepUpSummary {
             fields: vec![(name, "x".to_owned())],
             ..summary()
@@ -930,6 +960,17 @@ fn a_value_that_would_be_cut_or_marked_gives_no_page() -> TestResult {
     let mut longest = summary();
     longest.rows.push(("col_asset", "a".repeat(VALUE_MAX)));
     assert!(page_of(&longest)?.0.contains(&"a".repeat(VALUE_MAX)));
+    Ok(())
+}
+
+
+#[test]
+fn a_row_whose_label_has_no_text_gives_no_page() -> TestResult {
+    for label in ["", "col_nowhere", "Asset"] {
+        let mut changed = summary();
+        changed.rows.push((label, "pc-01".to_owned()));
+        assert_no_page(&changed, label)?;
+    }
     Ok(())
 }
 
