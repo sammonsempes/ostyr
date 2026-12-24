@@ -162,6 +162,25 @@ fn a_package_that_was_not_there_or_is_not_protected_is_never_lost() -> TestResul
 
 
 #[test]
+fn a_protected_package_damaged_before_the_order_is_in_the_intent_record_and_a_gone_one_is_not() -> TestResult {
+    let _logging = scoped_logging();
+    for (before, protected) in [
+        ("iF |suricata|all\n", "suricata"),
+        ("iU |suricata|all\n", "suricata"),
+        ("iHR|suricata|all\n", "suricata"),
+        ("rc |suricata|all\n", "-"),
+        ("un |suricata|\n", "-"),
+    ] {
+        let machine = changed(before, before)?;
+        run_deploy_order(&machine.env, &order());
+        let expected = format!("package=tree previous=- protected={protected} others=0");
+        assert_eq!(started_text(&machine)?, expected, "{before}");
+    }
+    Ok(())
+}
+
+
+#[test]
 fn a_package_whose_status_did_not_fall_is_kept_whatever_was_asked_for_it() -> TestResult {
     let _logging = scoped_logging();
     let own = native();
