@@ -1372,6 +1372,29 @@ fn a_path_that_is_not_a_regular_file_is_not_trusted_and_never_opened() -> TestRe
 
 
 #[test]
+fn a_stamp_below_a_plain_file_is_not_trusted() -> TestResult {
+    let host = started(&[])?;
+    put(&host, "plain", "")?;
+    let below = format!("{}/stamp", path_of(&host, "plain"));
+    put(&host, "settings.yaml", with_files(&[("below", &below, MIN_FILE_AGE)]))?;
+    tick(&host, BOOT)?;
+    assert_eq!(record(&host, "(below)")?.not_serving_since, Some(BOOT));
+    Ok(())
+}
+
+
+#[test]
+fn a_character_device_is_not_trusted() -> TestResult {
+    let host = started(&[])?;
+    put(&host, "settings.yaml", with_files(&[("device", "/dev/null", MAX_FILE_AGE)]))?;
+    tick(&host, BOOT)?;
+    let (_, log) = logged(Level::INFO, || tick(&host, BOOT + NOT_SERVING_AFTER))?;
+    assert!(log.contains("/dev/null: not a regular file"), "{log}");
+    Ok(())
+}
+
+
+#[test]
 fn a_file_dated_ahead_of_the_clock_is_trusted_for_five_minutes_only() -> TestResult {
     let host = started(&[])?;
     watch_stamp(&host)?;
@@ -1414,6 +1437,21 @@ fn files_are_judged_while_docker_cannot_be_read() -> TestResult {
     let file = "\\(backup\\): its last success has been too old for 35 min";
     assert_eq!(bodies(&host)?, [format!("{docker}\n{file}{LAST_LINE}")]);
     assert!(log.contains("(docker): the state of the containers cannot be read for 35 min\n"), "{log}");
+    Ok(())
+}
+
+
+#[test]
+fn files_are_judged_while_the_settings_file_is_refused() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    stamp_aged(&host, 0)?;
+    tick(&host, BOOT)?;
+    put(&host, "settings.yaml", "files: [\n")?;
+    stamp_aged(&host, MIN_FILE_AGE + 1)?;
+    tick(&host, BOOT + TICK)?;
+    tick(&host, BOOT + TICK + NOT_SERVING_AFTER)?;
+    assert!(last_body(&host)?.contains("\\(backup\\): its last success has been too old for 35 min"));
     Ok(())
 }
 
@@ -1610,5 +1648,21 @@ fn a_forged_name_in_the_state_never_reaches_a_message() -> TestResult {
     tick(&host, BOOT + NOT_SERVING_AFTER)?;
     assert!(sent(&host)?.is_empty());
     assert_eq!(state(&host)?.records.keys().collect::<Vec<_>>(), ["(docker)", "(lines)", "(settings)"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_files_of_a_stored_state_are_checked_again() -> TestResult {
+    let host = started(&[])?;
+    watch_stamp(&host)?;
+    tick(&host, BOOT)?;
+    let path = at(&host, "run/state.json");
+    load_state(&path)?;
+    let kept = text_of(&host, "run/state.json")?;
+    let forged = kept.replace("\"name\":\"backup\"", "\"name\":\"@everyone\\nx\"");
+    assert_ne!(forged, kept);
+    put(&host, "run/state.json", forged)?;
+    assert!(load_state(&path).is_err());
     Ok(())
 }
