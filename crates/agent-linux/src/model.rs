@@ -352,6 +352,43 @@ pub struct FimPlan {
 }
 
 
+/// The part of an export line that says who acted (`process_kprobe.process`); a reader for the fields linux-fim does not keep.
+#[derive(Debug, Deserialize)]
+pub struct FimOriginLine {
+    #[serde(default)]
+    pub process_kprobe: FimOriginKprobe,
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FimOriginKprobe {
+    #[serde(default)]
+    pub process: FimOrigin,
+}
+
+
+/// Who acted, as Tetragon wrote it: a field the line does not give, or that cannot be read, is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimOrigin {
+    pub uid: Option<u32>,
+    pub docker: Option<String>,
+    pub ns: Option<FimNamespaces>,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimNamespaces {
+    pub mnt: Option<FimNamespace>,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct FimNamespace {
+    pub inum: Option<u32>,
+    pub is_host: Option<bool>,
+}
+
+
 impl Default for SourceSettings {
     fn default() -> Self {
         Self {

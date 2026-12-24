@@ -408,6 +408,9 @@ async fn the_fim_line_of_the_running_agent_names_its_host() -> TestResult {
     let fim: Vec<&String> = spooled.iter().filter(|line| line.contains("agent.fim")).collect();
     assert_eq!(fim.len(), 1);
     assert!(fim.iter().all(|line| line.contains(&hosted)));
+    let record: serde_json::Value = serde_json::from_str(fim.first().ok_or("no line")?)?;
+    let text = |pointer: &str| record.pointer(pointer).and_then(serde_json::Value::as_str);
+    assert_eq!((text("/event/action"), text("/file/path")), (Some("fim_change"), Some("/etc/passwd")));
     Ok(())
 }
 
