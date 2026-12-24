@@ -5,6 +5,7 @@ mod cli;
 mod clock;
 mod config;
 mod documents;
+mod empty_feed;
 #[path = "../common/engine.rs"]
 mod engine;
 mod entry;
@@ -20,6 +21,7 @@ mod guard;
 mod heartbeat;
 mod held;
 mod ioc_page;
+mod line_cap;
 mod lines;
 #[path = "../common/memory.rs"]
 mod memory;

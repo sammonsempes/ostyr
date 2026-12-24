@@ -279,6 +279,10 @@ pub const MAX_FEED_FILE_BYTES: u64 = 268_435_456;
 pub const MAX_FEED_IOCS: usize = 100_000;
 
 
+/// Lines read from one line-oriented feed file, blank, comment, header and refused ones included.
+pub const MAX_FEED_LINES: u64 = 1_000_000;
+
+
 /// Per-feed IOC cap of the URLhaus and ThreatFox exports (181 367 and 194 265 rows measured), below `MAX_ROUND_IOCS`.
 pub const ABUSECH_FEED_IOCS: usize = 249_999;
 
