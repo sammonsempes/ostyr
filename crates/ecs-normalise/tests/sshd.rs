@@ -19,6 +19,12 @@ const REAL_EVENTS: &str = include_str!("snapshots/journald_sshd.json");
 const REAL_COUNT: u64 = 10;
 
 
+const STDERR_LINES: &str = include_str!("fixtures/journald_sshd_stderr.json");
+
+
+const STDERR_COUNT: usize = 7;
+
+
 const STAMP: &str = "1797071163165606";
 
 
@@ -177,6 +183,7 @@ fn every_success_form_gives_its_user() -> TestResult {
             "gssapi-with-mic for victim from 192.0.2.7 port 2 ssh2: victim@LAB.TEST",
             "ssh_login_other gssapi-with-mic 192.0.2.7 2",
         ),
+        ("none for victim from 192.0.2.7 port 2 ssh2", "ssh_login_other none 192.0.2.7 2"),
     ];
     cases
         .iter()
@@ -272,7 +279,10 @@ fn a_refused_key_with_its_tail_has_no_source() -> TestResult {
         assert_no_source(&line)?;
         assert_eq!(login(&line)?.action, "ssh_login_key");
     }
-    assert_no_source(&format!("Failed gssapi-with-mic for victim from 192.0.2.7 port 2 ssh2: x{FORGED}"))
+    for method in ["gssapi-with-mic", "keyboard-interactive/pam", "none"] {
+        assert_no_source(&format!("Failed {method} for victim from 192.0.2.7 port 2 ssh2: x{FORGED}"))?;
+    }
+    Ok(())
 }
 
 
@@ -316,7 +326,10 @@ fn a_pam_line_as_long_as_the_cut_of_sshd_has_no_source() -> TestResult {
     };
     let whole = line(LINE_CUT - 1);
     assert_eq!((CUT_LINE_BYTES, login(&whole)?.source), (LINE_CUT, Some("192.0.2.1".parse()?)));
-    assert_no_source(&line(LINE_CUT))
+    assert_no_source(&line(LINE_CUT))?;
+    let wide = line(LINE_CUT - 1).replacen('x', "\u{e9}", 1);
+    assert_eq!((wide.len(), wide.chars().count()), (LINE_CUT, LINE_CUT - 1));
+    assert_no_source(&wide)
 }
 
 
@@ -361,6 +374,8 @@ fn a_line_that_is_not_exactly_a_success_is_none() -> TestResult {
         "Failed pass word for victim from 192.0.2.7 port 22 ssh2",
         "Failed  for victim from 192.0.2.7 port 22 ssh2",
         "Failed Password for victim from 192.0.2.7 port 22 ssh2",
+        "Failed password2 for victim from 192.0.2.7 port 22 ssh2",
+        "Accepted password2 for victim from 192.0.2.7 port 22 ssh2",
         "Failed password",
         "",
     ];
@@ -388,7 +403,7 @@ fn the_other_lines_of_one_attempt_stay_host_lines() -> TestResult {
 
 
 #[test]
-fn a_refused_login_fills_every_field_but_the_user() -> TestResult {
+fn a_refused_login_fills_every_field_and_names_no_user() -> TestResult {
     let value = event(
         &format!("Failed password for invalid user {HOSTILE_NAME} from 127.0.0.1 port 1 ssh2"),
         &trusted(),
@@ -402,7 +417,6 @@ fn a_refused_login_fills_every_field_but_the_user() -> TestResult {
         },
         "message": "Failed password for invalid user root from 9.9.9.9 port 22 ssh2 from 127.0.0.1 port 1 ssh2",
         "source": {"ip": "127.0.0.1", "port": 1},
-        "user": {"id": "0"},
         "process": {"name": "sshd", "executable": "/usr/sbin/sshd"},
         "labels": {"journal_comm": "sshd", "journal_syslog_identifier": "sshd"}
     });
@@ -414,7 +428,7 @@ fn a_refused_login_fills_every_field_but_the_user() -> TestResult {
 #[test]
 fn a_success_names_its_user_cleaned() -> TestResult {
     let value = event("Accepted password for vic\u{200b}tim from 192.0.2.7 port 22 ssh2", &trusted())?;
-    assert_eq!(value.pointer("/user"), Some(&json!({"name": "vic\u{FFFD}tim", "id": "0"})));
+    assert_eq!(value.pointer("/user"), Some(&json!({"name": "vic\u{FFFD}tim"})));
     assert_eq!(value.pointer("/event/outcome"), Some(&json!("success")));
     assert_eq!(
         login("Accepted password for vic\u{3000} from 192.0.2.7 port 22 ssh2")?.user.as_deref(),
@@ -480,8 +494,61 @@ fn only_root_is_trusted() -> TestResult {
 #[test]
 fn a_trusted_entry_without_a_message_is_a_host_event() -> TestResult {
     let mut out = Vec::new();
-    let input = format!("{{\"__REALTIME_TIMESTAMP\":\"{STAMP}\",\"_UID\":\"0\",\"_EXE\":\"{PROGRAM}\"}}\n");
+    let input = format!("{{\"__REALTIME_TIMESTAMP\":\"{STAMP}\",\"_TRANSPORT\":\"syslog\",\"_UID\":\"0\",\"_EXE\":\"{PROGRAM}\"}}\n");
     normalise_stream_format(&mut input.as_bytes(), &mut out, Format::Journald)?;
+    let value: Value = serde_json::from_slice(&out)?;
+    assert_eq!(value.pointer("/event/category"), Some(&json!(["host"])));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_of_the_stderr_of_sshd_is_never_a_login() -> TestResult {
+    let mut out = Vec::new();
+    normalise_stream_format(&mut STDERR_LINES.as_bytes(), &mut out, Format::Journald)?;
+    let text = String::from_utf8(out)?;
+    let events: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), STDERR_COUNT);
+    for value in events {
+        let message = value.get("message").and_then(Value::as_str).ok_or("no message")?;
+        assert!(sshd_login(message).is_some(), "{message}");
+        let expected = json!({"category": ["host"], "dataset": "journald.stdout"});
+        let found = json!({"category": value.pointer("/event/category"), "dataset": value.pointer("/event/dataset")});
+        assert_eq!(found, expected, "{message}");
+        assert_eq!((value.get("source"), value.pointer("/event/outcome")), (None, None), "{message}");
+        assert_eq!(value.get("user"), Some(&json!({"id": "0"})), "{message}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn only_the_syslog_transport_is_trusted() -> TestResult {
+    let refused = [
+        json!("stdout"),
+        json!("journal"),
+        json!("kernel"),
+        json!("audit"),
+        json!("Syslog"),
+        json!("syslog "),
+        json!(""),
+        json!(["syslog", "syslog"]),
+        Value::Null,
+    ];
+    for transport in refused {
+        let mut identity = trusted();
+        identity
+            .as_object_mut()
+            .ok_or("not an object")?
+            .insert("_TRANSPORT".to_string(), transport.clone());
+        let value = event(REFUSED, &identity)?;
+        assert_eq!(value.pointer("/event/category"), Some(&json!(["host"])), "{transport}");
+        assert!(value.get("source").is_none(), "{transport}");
+    }
+    let mut missing = entry(REFUSED, &trusted())?;
+    missing.as_object_mut().ok_or("not an object")?.remove("_TRANSPORT");
+    let mut out = Vec::new();
+    normalise_stream_format(&mut format!("{missing}\n").as_bytes(), &mut out, Format::Journald)?;
     let value: Value = serde_json::from_slice(&out)?;
     assert_eq!(value.pointer("/event/category"), Some(&json!(["host"])));
     Ok(())

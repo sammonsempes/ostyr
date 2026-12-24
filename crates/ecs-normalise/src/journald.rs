@@ -94,6 +94,10 @@ pub const PRIORITIES: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 pub const CURSOR_PARTS: [(&str, usize, usize); 6] = [("s=", 32, 32), ("i=", 1, 16), ("b=", 32, 32), ("m=", 1, 16), ("t=", 1, 16), ("x=", 1, 16)];
 
 
+/// The only transport trusted for `sshd`: on its stderr a line feed in a peer's name starts a new entry.
+pub const SYSLOG_TRANSPORT: &str = "syslog";
+
+
 /// Where the distributions of the lab install the `sshd` program that writes the login lines.
 pub const SSHD_PROGRAMS: [&str; 3] = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session"];
 
@@ -444,15 +448,16 @@ pub fn basename(path: &str) -> Option<&str> {
 }
 
 
-/// True when root's `sshd` wrote the entry: by its program path, by its command name only when journald found no path. No identifier is read: any program sets it.
+/// True when root's `sshd` wrote the entry through syslog: by its program path, by its command name only when journald found no path. No identifier is read.
 pub fn is_sshd(line: &JournalLine) -> bool {
+    let syslog = field_of(line.transport.as_deref()) == Field::Text(SYSLOG_TRANSPORT.to_string());
     let root = field_of(line.uid.as_deref()) == Field::Text("0".to_string());
     let program = match (field_of(line.exe.as_deref()), field_of(line.comm.as_deref())) {
         (Field::Text(path), _) => SSHD_PROGRAMS.contains(&path.strip_suffix(DELETED_SUFFIX).unwrap_or(&path)),
         (Field::Absent, Field::Text(command)) => SSHD_COMMANDS.contains(&command.as_str()),
         _ => false,
     };
-    root && program
+    syslog && root && program
 }
 
 
@@ -489,6 +494,7 @@ pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
     let (source_time, bad_source_time) = source_realtime(line.source_realtime.as_deref());
     let login = journal_login(line, message.as_deref());
     let category = if login.is_some() { "authentication" } else { "host" };
+    let writer = uid.filter(|_| login.is_none());
     let event = EcsEvent {
         event: EventFields {
             kind: Some("event".to_string()),
@@ -515,7 +521,7 @@ pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
         }),
         user: non_empty(UserFields {
             name: login.and_then(|found| found.user),
-            id: uid.map(|value| value.to_string()),
+            id: writer.map(|value| value.to_string()),
             ..UserFields::default()
         }),
         process: non_empty(ProcessFields {
