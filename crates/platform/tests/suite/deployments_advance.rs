@@ -332,6 +332,35 @@ async fn a_call_whose_only_failure_is_a_full_agent_is_recorded_as_a_failure() ->
 
 
 #[tokio::test]
+async fn two_devices_at_the_agent_cap_are_both_named_in_order_with_their_reasons() -> TestResult {
+    let site = site()?;
+    let rows = ["pilot-1", "pilot-2"].map(|device| {
+        let mut elsewhere = held(device, "issued", None, &"0".repeat(DIGEST_CHARS));
+        elsewhere.deployment = "other".to_owned();
+        elsewhere
+    });
+    *locked(&site.world.rows) = rows.into();
+    *locked(&site.world.caps) = StartCaps { rows: ROOM, device: 1 };
+    let (status, body) = confirmed_advance(&site, REQUEST).await?;
+    assert_eq!(status, OK, "{body}");
+    assert_eq!(
+        body.get("failed"),
+        Some(&json!([
+            {"device": "pilot-1", "reason": "agent_unconfirmed_full"},
+            {"device": "pilot-2", "reason": "agent_unconfirmed_full"},
+        ]))
+    );
+    assert!(issues(&site).is_empty(), "{:?}", log_of(&site));
+    let record = last_record(&site, "deployment.advance")?;
+    assert_eq!(
+        field(&record, "failed"),
+        Some("pilot-1:agent_unconfirmed_full,pilot-2:agent_unconfirmed_full")
+    );
+    assert_envelope(&site, &record, NAME, "failure")
+}
+
+
+#[tokio::test]
 async fn the_record_counts_the_already_taken_apart_from_the_deferred() -> TestResult {
     let site = site()?;
     set_file(&site, Some(wide(MAX_ISSUE_PER_ADVANCE + OVER_CAP)?));
