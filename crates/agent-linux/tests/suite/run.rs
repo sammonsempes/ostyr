@@ -229,7 +229,7 @@ fn the_totals_add_up_and_a_missing_file_is_logged_once() -> TestResult {
 }
 
 
-fn write_files(dir: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+pub fn write_files(dir: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let agent = dir.join("agent.yaml");
     fs::write(
         &agent,
@@ -585,7 +585,7 @@ const HANG_GUARD_STEPS: u32 = 60_000;
 const STEP: Duration = Duration::from_millis(1);
 
 
-fn probe_until_stopped(
+pub fn probe_until_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
     _own_tgid: u32,
@@ -610,7 +610,7 @@ fn probe_thread_alive() -> bool {
 }
 
 
-fn joining_pause(delay: Duration) -> PauseFuture {
+pub fn joining_pause(delay: Duration) -> PauseFuture {
     if delay == Duration::from_millis(EXEC_PROBE_JOIN_POLL_MILLIS) {
         (0..HANG_GUARD_STEPS)
             .take_while(|_| probe_thread_alive())
@@ -1418,7 +1418,7 @@ const UPDATE_GUARD_SECONDS: u64 = 120;
 const UPDATED_VERSION: &str = "9.9.9";
 
 
-fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
+pub fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
     Box::new(move |env| agent_linux::update_stage::StageEnv {
         keys_path,
         fetch: Box::new(|_runtime, sha256, size, directory| good(sha256, size, directory)),
@@ -1430,7 +1430,7 @@ fn update_hook(keys_path: PathBuf) -> agent_linux::types::StageHookFn {
 }
 
 
-fn update_command(sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
+pub fn update_command(sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
     let order = stage_order(UPDATED_VERSION, STAGE_SEED, sequence)?;
     Ok(AdminOrder {
         kind: AdminKind::Update {
@@ -1540,17 +1540,17 @@ const AGE_WINDOW: u64 = agent_linux::model::HEALTH_DEADLINE_SECONDS + agent_linu
 const ONE_HOUR: u64 = 3_600;
 
 
-const OTHER_VERSION: &str = "99.0.0";
+pub const OTHER_VERSION: &str = "99.0.0";
 
 
-struct PendingRig {
-    dir: tempfile::TempDir,
-    config: PathBuf,
-    root: PathBuf,
+pub struct PendingRig {
+    pub dir: tempfile::TempDir,
+    pub config: PathBuf,
+    pub root: PathBuf,
 }
 
 
-fn marker_now() -> u64 {
+pub fn marker_now() -> u64 {
     MARKER_NOW
 }
 
@@ -1560,7 +1560,7 @@ fn marker_far_later() -> u64 {
 }
 
 
-fn answer_heartbeat() -> agent_linux::types::HealthHookFn {
+pub fn answer_heartbeat() -> agent_linux::types::HealthHookFn {
     Box::new(|executors| executors.healthy.iter().for_each(|healthy| healthy.notify_one()))
 }
 
@@ -1576,7 +1576,7 @@ fn sha_of(bytes: &[u8]) -> String {
 }
 
 
-fn pending_rig(version: &str, starts: u32) -> Result<PendingRig, Box<dyn std::error::Error>> {
+pub fn pending_rig(version: &str, starts: u32) -> Result<PendingRig, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let config = write_files(dir.path())?;
     let root = fake_root(dir.path())?;
@@ -2359,11 +2359,13 @@ async fn a_deploy_order_through_the_production_entry_installs_checks_and_settles
     let wanted = [
         crate::deploy_machine::names_call("tree"),
         crate::deploy_machine::record_call("tree"),
+        crate::deploy_machine::list_call(),
         crate::deploy_machine::install_call("tree=2.1.1-2"),
         crate::deploy_machine::restarts_call("tree.service"),
         crate::deploy_machine::record_call("tree"),
         crate::deploy_machine::service_call("tree.service"),
         crate::deploy_machine::restarts_call("tree.service"),
+        crate::deploy_machine::list_call(),
     ];
     assert_eq!(crate::deploy_machine::calls(dir.path()), wanted);
     let state = fs::read_to_string(dir.path().join(crate::deploy_machine::SEEN_STATE))?;

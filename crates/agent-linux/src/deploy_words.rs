@@ -8,7 +8,7 @@ pub const WORD_OK: &str = "ok";
 pub const WORD_ALREADY_INSTALLED: &str = "already_installed";
 
 
-/// Another deploy holds the slot.
+/// A deployment or an update of the agent holds the slot, or an update waits for its confirmation.
 pub const WORD_BUSY: &str = "busy";
 
 
@@ -133,6 +133,10 @@ pub const WORD_LOCKED: &str = "locked";
 pub const WORD_MARKED_FOR_REMOVAL: &str = "marked_for_removal";
 
 
+/// A protected package was working or damaged before the install and is worse or gone after it, or this could not be read. The record keeps the replaced word.
+pub const WORD_PROTECTED_PACKAGE_LOST: &str = "protected_package_lost";
+
+
 /// The words no outcome line carries.
 pub const AUDIT_ONLY_WORDS: [&str; 9] = [
     WORD_ALREADY_INSTALLED,
@@ -148,7 +152,7 @@ pub const AUDIT_ONLY_WORDS: [&str; 9] = [
 
 
 /// Every failure word an outcome line can carry, checked against the shared list by a test.
-pub const DEPLOY_WORDS: [&str; 26] = [
+pub const DEPLOY_WORDS: [&str; 27] = [
     WORD_UNSUPPORTED,
     WORD_BUSY,
     WORD_APPLY_FAILED,
@@ -175,4 +179,5 @@ pub const DEPLOY_WORDS: [&str; 26] = [
     WORD_ROLLBACK_FAILED,
     WORD_ROLLBACK_UNAVAILABLE,
     WORD_INTERRUPTED,
+    WORD_PROTECTED_PACKAGE_LOST,
 ];

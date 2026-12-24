@@ -1,8 +1,9 @@
 use crate::deploy::{ends_with, json_lines, machine, order, plant, text_at, Machine, PACKAGE, VERSION};
 use crate::deploy_machine::{
-    calls, fault_file, installed, letters_call, list_call, names_call, native, AUDIT, LIST_FAULT, NAMES, OTHERS, RECORD, RECORD_AFTER, REFUSED,
+    calls, fault_file, installed, letters_call, list_call, names_call, native, nth_list_fault, AUDIT, NAMES, OTHERS, OTHERS_AFTER, RECORD,
+    RECORD_AFTER, REFUSED,
 };
-use crate::deploy_rollback::broken_first_install;
+use crate::deploy_rollback::{broken_first_install, rollback_rows};
 use crate::support::{scoped_logging, LEN_TWO};
 use crate::types::TestResult;
 use agent_linux::deploy::APT_CACHE_PATH;
@@ -14,6 +15,9 @@ use std::error::Error;
 const TOO_LONG_NAME: usize = 65;
 
 
+const UNREADABLE_AFTER: &str = "protected_lost_unreadable cause=rolled_back half_installed_unreadable";
+
+
 fn record(state: &str) -> DpkgRecord {
     DpkgRecord {
         state: state.to_owned(),
@@ -23,8 +27,13 @@ fn record(state: &str) -> DpkgRecord {
 }
 
 
+fn half_now(machine: &Machine, package: &str) -> String {
+    half_installed_text(&machine.env, package, read_records(&machine.env, &[]).as_deref())
+}
+
+
 /// The justification of the settled record of a run.
-fn settled_text(machine: &Machine) -> Result<String, Box<dyn Error>> {
+pub fn settled_text(machine: &Machine) -> Result<String, Box<dyn Error>> {
     json_lines(&machine.dir.path().join(AUDIT))?
         .iter()
         .find(|row| text_at(row, "/action") == "command.deploy_package")
@@ -112,13 +121,12 @@ fn the_ordered_package_is_not_named_and_a_success_names_nothing() -> TestResult 
     let _logging = scoped_logging();
     let machine = machine()?;
     plant(&machine, RECORD, &format!("iF |{VERSION}|{}\n", native()))?;
-    assert_eq!(half_installed_text(&machine.env, PACKAGE), "half_installed=- others=0");
-    assert_eq!(half_installed_text(&machine.env, "other"), "half_installed=tree others=0");
+    assert_eq!(half_now(&machine, PACKAGE), "half_installed=- others=0");
+    assert_eq!(half_now(&machine, "other"), "half_installed=tree others=0");
     let healthy = crate::deploy::machine()?;
     plant(&healthy, OTHERS, "iF |tree-user|all\n")?;
     run_deploy_order(&healthy.env, &order());
     assert_eq!(settled_text(&healthy)?, "-");
-    assert!(!calls(healthy.dir.path()).contains(&list_call()));
     Ok(())
 }
 
@@ -132,16 +140,13 @@ fn at_most_five_checked_names_are_given_and_the_others_are_counted() -> TestResu
     let long = "a".repeat(TOO_LONG_NAME);
     plant(&machine, OTHERS, &format!("iF |-oX|all\niF |UPPER marker|all\niF |{long}|all\n{lines}"))?;
     plant(&machine, NAMES, &format!("-oX\nUPPER marker\n{long}\n{}\n", names.join("\n")))?;
-    assert_eq!(
-        half_installed_text(&machine.env, PACKAGE),
-        "half_installed=half-0,half-1,half-2,half-3,half-4 others=5"
-    );
+    assert_eq!(half_now(&machine, PACKAGE), "half_installed=half-0,half-1,half-2,half-3,half-4 others=5");
     let checks: Vec<String> = names.iter().take(MAX_HALF_NAMES).map(|name| names_call(name)).collect();
     assert_eq!(calls(machine.dir.path()), [vec![list_call()], checks].concat());
     plant(&machine, NAMES, "half-1\nhalf-6\n")?;
-    assert_eq!(half_installed_text(&machine.env, PACKAGE), "half_installed=half-1 others=9");
+    assert_eq!(half_now(&machine, PACKAGE), "half_installed=half-1 others=9");
     plant(&machine, &fault_file(APT_CACHE_PATH), "exit")?;
-    assert_eq!(half_installed_text(&machine.env, PACKAGE), "half_installed=- others=10");
+    assert_eq!(half_now(&machine, PACKAGE), "half_installed=- others=10");
     Ok(())
 }
 
@@ -151,13 +156,14 @@ fn records_that_cannot_be_read_are_a_word_and_never_an_empty_list() -> TestResul
     let _logging = scoped_logging();
     for fault in ["exit", "held", "deadline", "too_large"] {
         let machine = broken_first_install()?;
-        plant(&machine, LIST_FAULT, fault)?;
-        ends_with(&machine, &order(), "rolled_back")?;
-        assert_eq!(settled_text(&machine)?, "half_installed_unreadable", "{fault}");
+        plant(&machine, &nth_list_fault(LEN_TWO), fault)?;
+        ends_with(&machine, &order(), "protected_package_lost")?;
+        assert_eq!(settled_text(&machine)?, UNREADABLE_AFTER, "{fault}");
+        assert_eq!(rollback_rows(&machine)?, ["command.deploy.rollback ok rolled_back"]);
     }
     let odd = broken_first_install()?;
-    plant(&odd, OTHERS, "half a line\n")?;
-    ends_with(&odd, &order(), "rolled_back")?;
-    assert_eq!(settled_text(&odd)?, "half_installed_unreadable");
+    plant(&odd, OTHERS_AFTER, "half a line\n")?;
+    ends_with(&odd, &order(), "protected_package_lost")?;
+    assert_eq!(settled_text(&odd)?, UNREADABLE_AFTER);
     Ok(())
 }
