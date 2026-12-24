@@ -13,6 +13,7 @@ use agent_windows::deploy_slot::{begin_deploy, run_deploy, DeployEnd, DeployEnv,
 use agent_windows::deploy_state::{create_deploy_state, DeployState};
 use agent_windows::dispatch::AdminKind;
 use agent_windows::error::DeployRunError;
+use agent_windows::outcome::OutcomeSink;
 use agent_windows::update_stage::{begin_update, update_order};
 use agent_windows::winget_find::{FindError, Located};
 use secrecy::SecretSlice;
@@ -603,8 +604,8 @@ fn the_settle_wait_lasts_its_seconds_and_no_longer_on_a_frozen_clock() -> TestRe
 }
 
 
-#[test]
-fn an_order_settles_before_its_health_check() -> TestResult {
+/// The looks the settle wait had taken when the last `list` of an order ran, after this install.
+fn looks_at_the_health_check(install: Reply) -> Result<(String, u64), Box<dyn std::error::Error>> {
     let looks = Arc::new(AtomicU64::new(0));
     let (counted, now) = (Arc::clone(&looks), Arc::clone(&looks));
     let at_check = Arc::clone(&looks);
@@ -614,7 +615,7 @@ fn an_order_settles_before_its_health_check() -> TestResult {
         noted.store(at_check.load(Ordering::SeqCst), Ordering::SeqCst);
         Ok(result(0, LIST_WANTED))
     });
-    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), says(0, b""), last])?;
+    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install, last])?;
     let env = Arc::get_mut(&mut made.env.deploy).ok_or("the environment is shared")?;
     env.clock = Arc::new(move || crate::isolation_common::CLOCK_START + now.load(Ordering::SeqCst) * LOOK_MILLIS);
     env.pause = Arc::new(move || {
@@ -625,7 +626,51 @@ fn an_order_settles_before_its_health_check() -> TestResult {
         ..wanted()
     };
     run_on(&made, &patient);
-    assert_eq!((ended(&made)?.0.as_str(), seen.load(Ordering::SeqCst)), ("ok", SETTLE_LOOKS));
+    Ok((ended(&made)?.0, seen.load(Ordering::SeqCst)))
+}
+
+
+#[test]
+fn an_order_settles_before_its_health_check() -> TestResult {
+    [says(0, b""), fails(DeployRunError::Deadline)]
+        .into_iter()
+        .try_for_each(|install| -> TestResult {
+            assert_eq!(looks_at_the_health_check(install)?, ("ok".to_owned(), SETTLE_LOOKS));
+            Ok(())
+        })
+}
+
+
+/// The audit log as it was each time an outcome line was about to be written.
+pub fn audit_at_each_line(made: &mut Site) -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (noted, log_path) = (Arc::clone(&seen), made.log_path.clone());
+    made.env.outcomes = Arc::new(OutcomeSink {
+        spool: made.spool.clone(),
+        limit: Arc::new(move || {
+            if let Ok(mut logs) = noted.lock() {
+                logs.push(text_of(&log_path));
+            }
+            crate::isolation_common::SINK_LIMIT
+        }),
+        lock_attempts: crate::isolation_common::SINK_ATTEMPTS,
+        pause: Arc::new(crate::isolation_common::no_pause),
+        now: crate::isolation_common::fixed_now,
+        failed: AtomicU64::new(0),
+    });
+    seen
+}
+
+
+#[test]
+fn a_settled_run_is_in_the_audit_before_its_line() -> TestResult {
+    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(0, LIST_WANTED)])?;
+    let seen = audit_at_each_line(&mut made);
+    run_on(&made, &wanted());
+    assert_eq!(ended(&made)?.0, "ok");
+    let logs = seen.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(logs.len(), 1);
+    assert!(logs.iter().all(|log| log.contains("\"command.deploy_package\"")), "{logs:?}");
     Ok(())
 }
 

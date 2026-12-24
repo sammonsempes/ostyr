@@ -1,9 +1,14 @@
 use crate::deploy::{line_for, text_of, Site};
-use crate::deploy_executor::{records, run_on, says, scripted, steps, wanted, LIST_ABSENT, LIST_WANTED, NO_PACKAGE, SHOW_WIX, STATE};
+use crate::deploy_executor::{
+    audit_at_each_line, records, run_on, says, scripted, steps, wanted, LIST_ABSENT, LIST_WANTED, NO_PACKAGE, SHOW_WIX, STATE,
+};
 use crate::types::TestResult;
 use agent_windows::deploy_interrupted::settle_interrupted;
-use agent_windows::deploy_state::{create_deploy_state, deploy_state_text, held_links, DeployState, DEPLOY_BAD_FILE, MAX_DEPLOY_STATE_BYTES};
+use agent_windows::deploy_state::{
+    create_deploy_state, deploy_state_text, held_links, read_state_bytes, DeployState, DEPLOY_BAD_FILE, MAX_DEPLOY_STATE_BYTES,
+};
 use agent_windows::dispatch::AdminKind;
+use agent_windows::error::DeployStateError;
 use agent_windows::serve::deploy_env;
 use agent_windows::types::{LinksFn, OpenFn};
 use agent_windows::update_confirm::TRUSTED_OPEN;
@@ -37,6 +42,9 @@ const VERSION_BYTES: usize = 64;
 
 
 const LONGEST_LINE: usize = 320;
+
+
+const ONE_TIB: u64 = 1_099_511_627_776;
 
 
 fn start(made: &Site) {
@@ -126,6 +134,30 @@ fn a_run_the_end_of_the_service_cut_is_reported_once_and_nothing_is_run() -> Tes
             assert_eq!(steps(&asked)?, "");
             Ok(())
         })
+}
+
+
+#[test]
+fn a_cut_run_is_in_the_audit_before_its_line() -> TestResult {
+    let mut made = planted(LINE.as_bytes())?;
+    let seen = audit_at_each_line(&mut made);
+    start(&made);
+    assert_eq!(commands(&made)?, [cut_line()]);
+    let logs = seen.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(logs.len(), 1);
+    assert!(logs.iter().all(|log| log.contains("\"command.deploy.interrupted\"")), "{logs:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_state_file_far_over_its_cap_is_read_no_further_than_the_cap() -> TestResult {
+    let made = planted(b"")?;
+    fs::OpenOptions::new().write(true).open(made.root.path().join(STATE))?.set_len(ONE_TIB)?;
+    let held = (made.env.deploy.protect)(made.root.path())?;
+    let read = read_state_bytes(&held, (made.env.deploy.open, made.env.deploy.links));
+    assert!(matches!(read, Err(DeployStateError::TooLarge)), "{read:?}");
+    Ok(())
 }
 
 
