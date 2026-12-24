@@ -159,6 +159,10 @@ no_log_step_in() {
     done
 }
 
+function_holds_line() {
+    ps_function "$1" | grep -Fxq -- "$2"
+}
+
 ps_first_statement() {
     ps_function "$1" | sed -n 2p
 }
@@ -465,6 +469,14 @@ expect "install.ps1 checks the exit code right after the call" ps_before '$outpu
 expect "install.ps1 service state comes from the enum, not sc text" ps_has '$state = [string]$found[0].Status'
 expect "install.ps1 reads the service through Get-Service" ps_has 'Microsoft.PowerShell.Management\Get-Service -Name $SERVICE_NAME -ErrorAction SilentlyContinue'
 expect "install.ps1 never reads localised sc query text" ps_absent "(?i)'query'|sc\.exe query|\bqc\b"
+expect "install.ps1 the own write mask names every write right" grep -Fxq \
+    '$OWN_WRITE_MASK = 0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2' "$FILE_INSTALL"
+expect "install.ps1 the ancestor write mask names every write right" grep -Fxq \
+    '$ANCESTOR_WRITE_MASK = 0x10000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x40' "$FILE_INSTALL"
+expect "install.ps1 the ancestor walk of a root climbs to the drive root" function_holds_line Assert-RootAncestors \
+    '        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)'
+expect "install.ps1 the ancestor walk of the script climbs to the drive root" function_holds_line Assert-OwnLocation \
+    '        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)'
 expect "install.ps1 refuses a script location writable by others" ps_has 'grants write access to a principal outside SYSTEM and Administrators'
 expect "install.ps1 service name equals the agent's" grep -Fq "pub const SERVICE_NAME: &str = \"OstyrAgent\";" "$REPO_DIR/crates/agent-windows/src/service.rs"
 expect "install.ps1 state directory equals the agent's" test "$(rust_const agent-windows/src/install.rs STATE_DIRECTORY | sed 's/\\\\/\\/g')" = 'C:\ProgramData\Ostyr\state'

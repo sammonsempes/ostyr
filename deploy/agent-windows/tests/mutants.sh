@@ -216,6 +216,19 @@ mutate release_read_before_the_bundle 's/(    Read-Bundle\n)(    if \(\$RELEASE_
 mutate release_uninstall_ignores_file 's/ -or \$RELEASE_KEYS_GIVEN -or \$RELEASE_KEYS_DIGEST_GIVEN\)/ -or \$RELEASE_KEYS_DIGEST_GIVEN)/' 'install.ps1 -Uninstall refuses the options of the install, an empty release keys option included'
 mutate release_uninstall_ignores_digest 's/ -or \$RELEASE_KEYS_GIVEN -or \$RELEASE_KEYS_DIGEST_GIVEN\)/ -or \$RELEASE_KEYS_GIVEN)/' 'install.ps1 -Uninstall refuses the options of the install, an empty release keys option included'
 
+for right in 0x10000000 0x40000000 0x80000 0x40000 0x10000 0x100 0x40 0x10 0x4 0x2; do
+    mutate "own_mask_without_$right" "s/^(\\\$OWN_WRITE_MASK = .*?)(?:$right -bor | -bor $right(?![0-9a-f]))/\$1/m" \
+        'install.ps1 the own write mask names every write right'
+done
+for right in 0x10000000 0x80000 0x40000 0x10000 0x40; do
+    mutate "ancestor_mask_without_$right" "s/^(\\\$ANCESTOR_WRITE_MASK = .*?)(?:$right -bor | -bor $right(?![0-9a-f]))/\$1/m" \
+        'install.ps1 the ancestor write mask names every write right'
+done
+mutate root_ancestors_one_level 's/(function Assert-RootAncestors.*?)\$ancestor = \[System.IO.Path\]::GetDirectoryName\(\$ancestor\)/$1\$ancestor = \$null/s' \
+    'install.ps1 the ancestor walk of a root climbs to the drive root'
+mutate script_ancestors_one_level 's/(function Assert-OwnLocation.*?)\$ancestor = \[System.IO.Path\]::GetDirectoryName\(\$ancestor\)/$1\$ancestor = \$null/s' \
+    'install.ps1 the ancestor walk of the script climbs to the drive root'
+
 if [ "$failures" -ne 0 ]; then
     echo "mutants: $failures mutant(s) not refused as named" >&2
     exit 1

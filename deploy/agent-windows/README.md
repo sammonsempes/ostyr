@@ -127,6 +127,8 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - The ancestor checks of the two roots read .NET's view of the access list (only an administrator can change an ancestor; a conditional or object entry on an ancestor is outside that view).
 - `Get-Service -Name` in PowerShell 5.1 also matches a display name: an administrator-made service with the display name `OstyrAgent` makes the install refuse and `-Uninstall` fail at `sc.exe delete` (error 1060); the decoy is left untouched.
 - `-Uninstall` deletes a service named `OstyrAgent` without checking its image path.
+- A `subst` or mapped drive hides the real ancestors of a path: only the ancestors seen through that drive are judged. The administrator types that path, and the digest still holds.
+- A file in use or a full disk gives the raw system message.
 
 - More than about 14 700 detections during one pause of the agent still lose the oldest: the agent then sends a line `agent.event_gap` of reason `hole`, which the platform stores. A winget run can hold the agent for 900 s, longer than 64 MiB last at the highest rate.
 - Nothing reports a Defender log size that is put back to 1 MiB later. That a Defender platform update or a Windows feature update keeps the size is not proved.
