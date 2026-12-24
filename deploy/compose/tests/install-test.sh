@@ -46,7 +46,7 @@ case "$subcommand" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln; do
+        for service in postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln intel; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""
@@ -58,8 +58,10 @@ case "$subcommand" in
             [ "$fail:$service" != waflogkeepunhealthy:waflogkeep ] || health=unhealthy
             [ "$fail:$service" != crowdsecunhealthy:crowdsec ] || health=unhealthy
             [ "$service" != vuln ] || health=unhealthy
+            [ "$service" != intel ] || health=unhealthy
             [ "$fail:$service" != slaunhealthy:sla ] || health=unhealthy
             [ "$fail:$service" != vulnstopped:vuln ] || state=exited
+            [ "$fail:$service" != intelstopped:intel ] || state=exited
             echo "$service $state 0 $health"
         done
         echo "natsinit exited 0 "
@@ -286,6 +288,7 @@ happy_path() {
     [[ "$(cat "$work/watch-calls.log")" == $'stack-watch.sh --check COMPOSE_FILE=unset\nstack-watch.sh COMPOSE_FILE=unset' ]] || ok=1
     [[ "$(grep -n '^stack-watch.sh' "$work/calls.log" | cut -d: -f1)" -gt "$(grep -n ' up -d ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
     grep -qxF 'install: run fetch-feeds.sh, or vuln is reported' <<<"$log" || ok=1
+    grep -qxF 'intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day' <<<"$log" || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/admin-user")" == 0:600:1 ]] || ok=1
@@ -368,14 +371,14 @@ crowdsec_is_waited_for() {
     [[ "$ok" -eq 0 ]]
 }
 
-vuln_is_waited_for_running_only() {
+vuln_and_intel_are_waited_for_running_only() {
     local ok=0 log name
     rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
     log="$(run_install "$GOOD_HOST")" || ok=1
     grep -qxF 'install: step wait-healthy failed' <<<"$log" && ok=1
     [[ -e "$secrets/install-done" ]] || ok=1
     rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
-    for name in vulnstopped slaunhealthy; do
+    for name in vulnstopped intelstopped slaunhealthy; do
         printf '%s' "$name" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
         grep -qxF 'install: step wait-healthy failed' <<<"$log" || ok=1
@@ -961,7 +964,7 @@ run_checks() {
     setup
     expect "the passkey profile, the passkeyenrol wait and the 9445 probe are always on" passkey_profile_is_always_on
     expect "an unhealthy crowdsec or waflogkeep and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
-    expect "vuln is waited for as running only: unhealthy without feeds installs, an exited vuln fails the wait-healthy step" vuln_is_waited_for_running_only
+    expect "vuln and intel are waited for as running only: unhealthy without feeds installs, an exited vuln or intel fails the wait-healthy step" vuln_and_intel_are_waited_for_running_only
     rm -rf "$work"
     setup
     expect "the per-source cap table is checked, installed as a copy, loaded from it and read back before any step, then bound to Docker's start, on a rerun too" conncap_is_loaded_first
@@ -1036,10 +1039,15 @@ run_mutants() {
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@cp "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1'
         'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
         'crowdsec_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep '
-        'vuln_running_wait_dropped@@vuln is waited for as running only@@for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do@@for service in; do'
-        'vuln_health_exception_widened@@vuln is waited for as running only@@synthetic statuspage sla)
-readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)@@synthetic statuspage)
-readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln sla)'
+        'vuln_running_wait_dropped@@vuln and intel are waited for as running only@@for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do@@for service in; do'
+        'vuln_health_exception_widened@@vuln and intel are waited for as running only@@synthetic statuspage sla)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@synthetic statuspage)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel sla)'
+        'intel_waited_healthy@@vuln and intel are waited for as running only@@synthetic statuspage sla)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@synthetic statuspage sla intel)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
+        'intel_not_waited@@vuln and intel are waited for as running only@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
+        'intel_feeds_line_dropped@@the happy path@@echo "intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day"@@:'
         'crowdsecinit_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
         'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply wafownlogkeep crowdsec '
         'wafownlogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec '
