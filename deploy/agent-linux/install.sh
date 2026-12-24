@@ -421,7 +421,7 @@ User=root
 Delegate=yes
 KillMode=control-group
 LimitNOFILE=8192
-ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR start
+ExecStartPre=-/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR start
 ExecStartPre=/usr/bin/install -d -m 0700 $AGENT_STATE_DIR/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
@@ -444,7 +444,7 @@ ConditionPathExists=/usr/local/lib/ostyr/ostyr-agent-linux.previous
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR timer
+ExecStart=/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $AGENT_STATE_DIR timer
 TimeoutStartSec=60
 UNIT
 }
@@ -877,7 +877,7 @@ restart_running_agent() {
     old_pid="$(unit_property MainPID)" || fail "MainPID of $UNIT_NAME unknown"
     old_restarts="$(unit_property NRestarts)" || fail "NRestarts of $UNIT_NAME unknown"
     [[ $old_pid =~ ^[1-9][0-9]*$ ]] && [[ $old_restarts =~ ^[0-9]+$ ]] || fail "MainPID or NRestarts of $UNIT_NAME unknown"
-    "$SYSTEMCTL" kill --kill-whom=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
+    "$SYSTEMCTL" kill --kill-who=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
     while [ "$replaced" -eq 0 ] && [ "$attempt" -lt "$RESTART_WAIT_ATTEMPTS" ]; do
         sleep "$RESTART_POLL_SECONDS"
         attempt=$((attempt + 1))

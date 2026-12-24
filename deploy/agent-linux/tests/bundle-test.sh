@@ -394,7 +394,7 @@ User=root
 Delegate=yes
 KillMode=control-group
 LimitNOFILE=8192
-ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start
+ExecStartPre=-/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
@@ -473,7 +473,7 @@ rerun_changes_nothing() {
 }
 
 changed_file_alone_is_replaced() {
-    local change="$1" path="$2" mode="$3" changed before after
+    local change="$1" path="$2" mode="$3" source="${4:-$STAGE$2}" changed before after
     install_good || return 1
     changed="$ROOT$path"
     case "$change" in
@@ -486,7 +486,7 @@ changed_file_alone_is_replaced() {
     install_into_root || return 1
     after="$(file_state)"
     [ "$(comm -13 <(echo "$before") <(echo "$after") | cut -d' ' -f1)" = "$changed" ] && [ "$(echo "$before" | wc -l)" = "$(echo "$after" | wc -l)" ] &&
-        cmp -s "$STAGE$path" "$changed" && [ "$(stat -c '%U:%G %a' "$changed")" = "root:root $mode" ]
+        cmp -s "$source" "$changed" && [ "$(stat -c '%U:%G %a' "$changed")" = "root:root $mode" ]
 }
 
 other_bundle_replaces() {
@@ -675,7 +675,7 @@ readonly FAST_INSTALL="$HARNESS/install-without-sleep.sh"
 readonly SHORT_TIMEOUT="$HARNESS/timeout-of-one-second.sh"
 readonly SECOND_STAGE="$HARNESS/stage-second"
 readonly NOT_STARTED="ostyr-agent-linux did not start: the agent's files are in place, the same command can be run again (see journalctl -u ostyr-agent-linux)"
-readonly STUB_KILL_LINE='kill --kill-whom=main --signal=SIGTERM ostyr-agent-linux.service'
+readonly STUB_KILL_LINE='kill --kill-who=main --signal=SIGTERM ostyr-agent-linux.service'
 
 write_stub() {
     mkdir -p "$ROOT/usr/bin" "$ROOT/proc/222"
@@ -1661,8 +1661,8 @@ update_paths_follow_the_cursor_file() {
     directory="$(dirname "$(sed -n 's/^cursor_file: //p' "$ROOT/etc/ostyr/linux.yaml")")"
     unit_directory="$ROOT/etc/systemd/system"
     [[ $directory == /*/* ]] && [ "$(grep -c 'rollback-check' "$unit_directory/$MAIN_UNIT")" -eq 1 ] || return 1
-    grep -Fxq "ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory start" "$unit_directory/$MAIN_UNIT" || return 1
-    grep -Fxq "ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory timer" "$unit_directory/ostyr-agent-linux-rollback.service" || return 1
+    grep -Fxq "ExecStartPre=-/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory start" "$unit_directory/$MAIN_UNIT" || return 1
+    grep -Fxq "ExecStart=/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check $directory timer" "$unit_directory/ostyr-agent-linux-rollback.service" || return 1
     mkdir -m 0700 "$ROOT$directory/update"
     (umask 077 && : >"$ROOT$directory/update/lock")
     exec {held}<"$ROOT$directory/update/lock"
@@ -1718,7 +1718,7 @@ ConditionPathExists=/usr/local/lib/ostyr/ostyr-agent-linux.previous
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer
+ExecStart=/usr/bin/env /usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer
 TimeoutStartSec=60
 UNIT
 }
@@ -1744,6 +1744,28 @@ three_units_are_exact() {
     directory="$ROOT/etc/systemd/system"
     unit_holds && cmp -s <(expected_rollback_service) "$directory/ostyr-agent-linux-rollback.service" && cmp -s <(expected_rollback_timer) "$directory/$TIMER_UNIT" &&
         [ "$(stat -c '%U:%G %a' "$directory"/ostyr-agent-linux* | uniq -c | tr -s ' ')" = ' 3 root:root 644' ]
+}
+
+changed_unit_alone_is_replaced() {
+    expected_rollback_service >"$HARNESS/rollback-service"
+    changed_file_alone_is_replaced "$1" /etc/systemd/system/ostyr-agent-linux-rollback.service 644 "$HARNESS/rollback-service"
+}
+
+units_of_before_are_replaced() {
+    local form="$1" last_call="$2" directory before
+    prepare_plain
+    plant_previous good
+    touch -d @1600000000 "$PREVIOUS"
+    before="$(previous_state)"
+    install_as bundle || return 1
+    directory="$ROOT/etc/systemd/system"
+    expected_unit | sed 's#^ExecStartPre=-/usr/bin/env #ExecStartPre=-#' >"$directory/$MAIN_UNIT"
+    expected_rollback_service | sed 's#^ExecStart=/usr/bin/env #ExecStart=#' >"$directory/ostyr-agent-linux-rollback.service"
+    grep -Fxq 'ExecStartPre=-/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source start' "$directory/$MAIN_UNIT" &&
+        grep -Fxq 'ExecStart=/usr/local/lib/ostyr/ostyr-agent-linux.previous rollback-check /var/lib/ostyr-agent/source timer' "$directory/ostyr-agent-linux-rollback.service" || return 1
+    rm "$STUB_DIR/calls"
+    install_as "$form" && unit_holds && cmp -s <(expected_rollback_service) "$directory/ostyr-agent-linux-rollback.service" && [ "$before" = "$(previous_state)" ] &&
+        [ "$(grep -E '^(daemon-reload|enable|start|stop|restart|kill)' "$STUB_DIR/calls")" = "$(printf '%s\n' daemon-reload "$TIMER_CALL" "enable $MAIN_UNIT" "start $MAIN_UNIT" ${last_call:+"$last_call"})" ]
 }
 
 timer_starts_before_the_agent() {
@@ -2599,6 +2621,7 @@ run_mutants() {
     mutant_is_caught stop_always_told "$never" 's/^STOPPED_HERE=0$/STOPPED_HERE=1/'
     mutant_is_caught start_repeated 'start: a failing systemctl start is named' 's/^    "\$SYSTEMCTL" start "\$UNIT_NAME" \|\| fail/    repeat_until_accepted systemctl_once start "$UNIT_NAME" || fail/'
     mutant_is_caught stop_repeated 'RefuseManualStop no and a failing stop is fatal' 's/^            "\$SYSTEMCTL" stop "\$UNIT_NAME" \|\| fail/            repeat_until_accepted systemctl_once stop "$UNIT_NAME" || fail/'
+    mutant_is_caught kill_option_of_252 'RefuseManualStop yes with the flag: kill the main process, wait, running again' 's/^(    "\$SYSTEMCTL" kill --kill-who)=/\1m=/'
     mutant_is_caught kill_repeated 'the flag when systemctl kill fails is fatal' 's/^    "\$SYSTEMCTL" kill (.*) \|\| fail/    repeat_until_accepted systemctl_once kill \1 || fail/'
     mutant_is_caught no_stable_wait 'restart: a pid and NRestarts that change at every reading fail' 's/ && wait_until_stable && agent_is_replaced/ \&\& agent_is_replaced/'
     mutant_is_caught last_check_dropped 'restart: a process that dies after the stable reading fails' 's/ && wait_until_stable && agent_is_replaced [^;]*;/ \&\& wait_until_stable;/'
@@ -2675,12 +2698,27 @@ run_mutants() {
     mutant_is_caught bytes_not_compared 'dirs: one changed byte of the binary' 's/ && cmp -s "\$source" "\$target" && / \&\& /'
     mutant_is_caught owner_not_compared 'dirs: one changed owner of the binary' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%a \"\$target\")\" = \"\$mode\"/"
     mutant_is_caught mode_not_compared 'dirs: one changed mode of the binary' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%U:%G \"\$target\")\" = \"root:root\"/"
-    local start_line='^ExecStartPre=-(\/usr\/local\/lib\/ostyr\/ostyr-agent-linux\.previous rollback-check \$AGENT_STATE_DIR) start$'
+    local start_line='^ExecStartPre=-(\/usr\/bin\/env \/usr\/local\/lib\/ostyr\/ostyr-agent-linux\.previous rollback-check \$AGENT_STATE_DIR) start$'
     mutant_is_caught unit_line_dropped "$exact" "/$start_line/d"
     mutant_is_caught unit_line_without_start "$exact" "s/$start_line/ExecStartPre=-\\1/"
     mutant_is_caught unit_line_says_timer "$exact" "s/$start_line/ExecStartPre=-\\1 timer/"
     mutant_is_caught unit_line_without_dash "$exact" "s/$start_line/ExecStartPre=\\1 start/"
-    mutant_is_caught unit_line_last "$exact" "/$start_line/d; s/^ExecStartPre=\\/usr\\/bin\\/install .*\$/&\\nExecStartPre=-\\/usr\\/local\\/lib\\/ostyr\\/ostyr-agent-linux.previous rollback-check \$AGENT_STATE_DIR start/"
+    mutant_is_caught unit_line_last "$exact" "/$start_line/d; s/^ExecStartPre=\\/usr\\/bin\\/install .*\$/&\\nExecStartPre=-\\/usr\\/bin\\/env \\/usr\\/local\\/lib\\/ostyr\\/ostyr-agent-linux.previous rollback-check \$AGENT_STATE_DIR start/"
+    local env='\/usr\/bin\/env ' old_units='units: a rerun replaces the units of the version before' rerun='a rerun with the same bundle, then the stage alone' unit
+    mutant_is_caught unit_line_without_env "$exact" "s/^(ExecStartPre=-)$env/\\1/"
+    mutant_is_caught service_without_env "$exact" "s/^(ExecStart=)$env/\\1/"
+    mutant_is_caught unit_line_dash_moved "$exact" "s/^ExecStartPre=-$env/ExecStartPre=${env}-/"
+    mutant_is_caught service_condition_on_env "$exact" "s/^(ConditionPathExists=).*\$/\\1\/usr\/bin\/env/"
+    mutant_is_caught start_and_timer_swapped "$exact" 's/( rollback-check \$AGENT_STATE_DIR) start$/\1 swapped/; s/( rollback-check \$AGENT_STATE_DIR) timer$/\1 start/; s/ swapped$/ timer/'
+    mutant_is_caught unit_line_clears_the_environment "$exact" "s/^(ExecStartPre=-\/usr\/bin\/env) /\\1 -i /"
+    mutant_is_caught service_clears_the_environment "$exact" "s/^(ExecStart=\/usr\/bin\/env) /\\1 -i /"
+    for unit in UNIT_NAME ROLLBACK_SERVICE_NAME; do
+        mutant_is_caught "old_unit_kept_$unit" "$old_units" "s/^    (place_file \"\\\$BUNDLE_COPY\/render\/\\\$$unit\" (\"[^ ]*\") 644)\$/    [ -e \\2 ] || \\1/"
+        mutant_is_caught "always_replaced_$unit" "$rerun" "s/^    place_file (\"\\\$BUNDLE_COPY\/render\/\\\$$unit\") (\"[^ ]*\") 644\$/    install -o root -g root -m 0644 \\1 \\2.new; mv -f \\2.new \\2/"
+    done
+    mutant_is_caught unit_bytes_not_compared 'units: one changed byte of the rollback service' 's/ && cmp -s "\$source" "\$target" && / \&\& /'
+    mutant_is_caught unit_owner_not_compared 'units: one changed owner of the rollback service' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%a \"\$target\")\" = \"\$mode\"/"
+    mutant_is_caught unit_mode_not_compared 'units: one changed mode of the rollback service' "s/'%U:%G %a' \"\\\$target\"\)\" = \"root:root \\\$mode\"/%U:%G \"\$target\")\" = \"root:root\"/"
     mutant_is_caught update_exit_not_restarted "$exact" 's/^RestartPreventExitStatus=78$/RestartPreventExitStatus=78 75/'
     mutant_is_caught update_exit_a_success "$exact" 's/^SuccessExitStatus=78$/SuccessExitStatus=78 75/'
     mutant_is_caught start_limit_added "$exact" 's/^StartLimitIntervalSec=0$/StartLimitIntervalSec=10/'
@@ -3084,6 +3122,11 @@ expect "path: a group-writable /etc/ostyr is refused by name, nothing changes" r
 expect "path: another cursor_file is refused before the marker and the bundle are read" settings_refused_first
 expect "units: the agent unit and the timer pair are exact, root 0644" three_units_are_exact
 expect "units: daemon-reload, the timer, then the agent" timer_starts_before_the_agent
+expect "units: a rerun replaces the units of the version before, reloads once first and restarts no agent" units_of_before_are_replaced bundle ''
+expect "units: a rerun with --restart-running over the units of the version before restarts the agent last" units_of_before_are_replaced restart "$STUB_KILL_LINE"
+for change in byte owner mode; do
+    expect "units: one changed $change of the rollback service replaces that file only" changed_unit_alone_is_replaced "$change"
+done
 expect "units: the stage alone writes no unit and calls no systemctl" stage_form_has_no_unit
 expect "stub: it answers like systemd 255, unit by unit" stub_answers_like_systemd
 expect "stub: one that ignores the unit is caught" blind_stub_is_caught
