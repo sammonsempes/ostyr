@@ -627,6 +627,7 @@ fn bad_replies(good: &str) -> Vec<String> {
         good.replace(ID, &format!("0{ID}")),
         good.replace(ID, OTHER_ID),
         good.replace(ID, NEAR_ID),
+        good.replace(ID, &ID.to_uppercase()),
         good.replace(ID, MARKER),
         good.replace("\"request_id\"", "\"other_id\""),
         format!("<html>{MARKER}</html>"),
@@ -644,6 +645,7 @@ async fn a_reply_outside_the_shape_is_a_502_and_its_text_goes_nowhere() -> TestR
     let dispatch = logging::capture_dispatch(move || Capture(sink.clone()));
     let _guard = tracing::dispatcher::set_default(&dispatch);
     let rig = rig(ok(begun())).await?;
+    assert_ne!(ID.to_uppercase(), ID);
     let options = [
         begun_with(ID, MARKER, "ostyr.test", MAX_TIMEOUT_MILLIS, "required"),
         begun_with(ID, CHALLENGE, "SECRET MARKER", MAX_TIMEOUT_MILLIS, "required"),
@@ -651,6 +653,7 @@ async fn a_reply_outside_the_shape_is_a_502_and_its_text_goes_nowhere() -> TestR
         begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, "preferred"),
         begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, ""),
         begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, "require"),
+        begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, "Required"),
         begun().replace("\"challenge\"", "\"other\""),
         begun().replace("\"rpId\"", "\"other\""),
         begun().replace("\"timeout\"", "\"other\""),
@@ -974,6 +977,13 @@ fn a_summary_with_a_bad_identity_or_action_gives_no_page() -> TestResult {
             assert_no_page(&changed, name)?;
         }
     }
+    for name in ["CSRF", "Request_Id", "Digest", "Submit"] {
+        let changed = StepUpSummary {
+            fields: vec![(name, "x".to_owned())],
+            ..summary()
+        };
+        assert!(page_of(&changed).is_ok(), "{name}");
+    }
     let every_character = StepUpSummary {
         action: "/az09/x._-y".to_owned(),
         ..summary()
@@ -1014,7 +1024,7 @@ fn a_value_that_would_be_cut_or_marked_gives_no_page() -> TestResult {
 
 #[test]
 fn a_row_whose_label_has_no_text_gives_no_page() -> TestResult {
-    for label in ["", "col_nowhere", "Asset"] {
+    for label in ["", "col_nowhere", "Asset", "Col_asset"] {
         for position in [0, summary().rows.len()] {
             let mut changed = summary();
             changed.rows.insert(position, (label, "pc-01".to_owned()));
