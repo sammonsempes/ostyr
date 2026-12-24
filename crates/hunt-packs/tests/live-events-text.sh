@@ -52,11 +52,8 @@ at=$((NOW + 30))
 for part in 1 2 3; do twins "$at" "1000 * $part + number" "''" "$part"; done
 check "1 200 events that differ by their text and sequence only, each once over the page borders" "$(walk "$at" | sort -u | wc -l)" 1200
 at=$((NOW + 31))
-for part in 1 2 3; do twins "$at" 0 "concat('id-', toString(1000 * $part + number))" "$part"; done
-check "1 200 events that differ by their text and id only, each once over the page borders" "$(walk "$at" | sort -u | wc -l)" 1200
-at=$((NOW + 32))
 for part in 1 2 3; do twins "$at" "1000 * $part + number" "concat('id-', toString(9000 - 1000 * $part - number))" "$part"; done
-check "the sequence decides before the id" "$(walk "$at" | sha256sum)" "$(walk "$at" | sort -u | sha256sum)"
+check "the sequence alone decides, whatever the id" "$(walk "$at" | sha256sum)" "$(walk "$at" | sort -u | sha256sum)"
 
 at=$((NOW + 40))
 sql "INSERT INTO events (\`@timestamp\`, tenant, \`event.id\`, \`host.name\`, \`event.kind\`, \`event.category\`, \`event.action\`, \`event.outcome\`, \`event.dataset\`, \`user.name\`, \`source.ip\`, \`destination.ip\`, \`destination.port\`, \`process.name\`, message)

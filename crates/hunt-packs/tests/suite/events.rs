@@ -1,6 +1,7 @@
 use crate::common::types::TestResult;
 use crate::intel_world::ANCHOR;
 use crate::sample::params::{param, sent_params};
+use crate::schema::events_ddl;
 use crate::stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
 use crate::untouched::untouched;
 use hunt_packs::events::{
@@ -8,7 +9,7 @@ use hunt_packs::events::{
     read_body, read_events, read_pins, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest,
     EventsSettingsError, Filter, LimitKind, ACTION_CUT, CATEGORY_CUT, CODE_ROWS, DATASET_CUT, DESTINATION_IP_CUT, EVENTS_DATABASE, FETCH_ROWS,
     HOST_CUT, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT, MIN_TIMEOUT_MS,
-    OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SOURCE_IP_CUT, USER_CUT,
+    OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT,
 };
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
@@ -604,8 +605,8 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
     let ordered: Vec<&str> = ordering.split(", ").skip(1).collect();
     let (text, sorting): (Vec<&str>, Vec<&str>) = aliases.into_iter().partition(|alias| alias.starts_with("message"));
     assert_eq!(text, ["message", "message_omitted"]);
-    assert_eq!(ordered.len(), sorting.len() + TIE_COLUMNS.len());
-    assert!(ordered.ends_with(&TIE_COLUMNS));
+    assert_eq!(ordered.len(), sorting.len() + 1);
+    assert_eq!(ordered.last(), Some(&SEQUENCE_KEY));
     for alias in sorting {
         assert!(ordered.contains(&format!("out_{alias}").as_str()), "{alias}");
     }
@@ -1177,7 +1178,7 @@ fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() ->
             "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,\n"
         ));
         assert!(text.contains("AS out_message_omitted\nFROM events\nWHERE tenant = {tenant:String}"));
-        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `event.id`\nLIMIT"));
+        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST\nLIMIT"));
     }
     assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
     assert_eq!(IP_SKEW_MS, WINDOW_TABLE[THREE].1);
@@ -1301,7 +1302,7 @@ const TEXT_ROWS: usize = 51;
 const TWINS: u64 = 73;
 
 
-const TIE_COLUMNS: [&str; 2] = ["`event.sequence` NULLS FIRST", "`event.id`"];
+const SEQUENCE_KEY: &str = "`event.sequence` NULLS FIRST";
 
 
 fn message_row(message: &str, omitted: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1390,35 +1391,36 @@ fn the_worst_row_of_every_field_fits_a_line() -> TestResult {
 }
 
 
-fn tie_value(column: &str, twin: &(u64, u64)) -> Option<u64> {
-    let (sequence, id) = *twin;
-    match column {
-        "`event.sequence` NULLS FIRST" => Some(sequence),
-        "`event.id`" => Some(id),
-        _ => None,
-    }
+fn tie_value(column: &str, sequence: u64) -> Option<u64> {
+    (column == SEQUENCE_KEY).then_some(sequence)
 }
 
 
-fn stored_order(twins: &[(u64, u64)], skip: u32) -> Result<Vec<(u64, u64)>, Box<dyn std::error::Error>> {
-    let text = statement(&Filter::None, skip);
+fn order_of(filter: &Filter, skip: u32) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let text = statement(filter, skip);
     let (_, order) = text.split_once("\nORDER BY ").ok_or("no order")?;
     let (columns, _) = order.split_once("\nLIMIT").ok_or("no limit")?;
+    Ok(columns.split(", ").map(str::to_owned).collect())
+}
+
+
+fn stored_order(twins: &[u64], skip: u32) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let columns = order_of(&Filter::None, skip)?;
     let mut rows = twins.to_vec();
     rows.rotate_left(skip as usize % twins.len());
-    rows.sort_by_key(|twin| columns.split(", ").filter_map(|column| tie_value(column, twin)).collect::<Vec<u64>>());
+    rows.sort_by_key(|twin| columns.iter().filter_map(|column| tie_value(column, *twin)).collect::<Vec<u64>>());
     Ok(rows)
 }
 
 
-fn two_pages(twins: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, Box<dyn std::error::Error>> {
+fn two_pages(twins: &[u64]) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let first = Cursor {
         from_ms: FROM,
         before_ms: TIE_TIME,
         skip: 0,
     };
     let opening = stored_order(twins, 0)?;
-    let mut seen: Vec<(u64, u64)> = opening.into_iter().take(PAGE_ROWS).collect();
+    let mut seen: Vec<u64> = opening.into_iter().take(PAGE_ROWS).collect();
     let next = next_page(&first, &vec![TIE_TIME; seen.len()], twins.len() > PAGE_ROWS, MAX_TIE_SKIP)
         .next
         .ok_or("no next page")?;
@@ -1429,12 +1431,43 @@ fn two_pages(twins: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, Box<dyn std::error
 
 #[test]
 fn events_that_differ_only_by_their_text_are_each_seen_once_over_a_page_border() -> TestResult {
-    let by_sequence: Vec<(u64, u64)> = (1..=TWINS).map(|sequence| (sequence, 0)).collect();
-    let by_id: Vec<(u64, u64)> = (1..=TWINS).map(|id| (0, id)).collect();
-    let crossed: Vec<(u64, u64)> = (1..=TWINS).map(|sequence| (sequence, TWINS - sequence)).collect();
-    for expected in [by_sequence, by_id, crossed] {
-        let stored: Vec<(u64, u64)> = expected.iter().rev().copied().collect();
-        assert_eq!(two_pages(&stored)?, expected);
+    let expected: Vec<u64> = (1..=TWINS).collect();
+    let stored: Vec<u64> = expected.iter().rev().copied().collect();
+    assert_eq!(two_pages(&stored)?, expected);
+    Ok(())
+}
+
+
+fn fixed_size(key: &str, ddl: &str) -> bool {
+    let column = key.trim_end_matches(" DESC").trim_end_matches(" NULLS FIRST");
+    column.starts_with('`')
+        && column.ends_with('`')
+        && ["DateTime64(", "UInt64"]
+            .iter()
+            .any(|kind| ddl.lines().any(|line| line.trim_start().starts_with(&format!("{column} {kind}"))))
+}
+
+
+fn cut_alias(key: &str) -> bool {
+    key.starts_with("out_")
+        && !key.starts_with("out_message")
+        && SELECT_LIST
+            .lines()
+            .any(|line| line.trim_end_matches(',').ends_with(&format!(" AS {key}")))
+}
+
+
+#[test]
+fn the_sort_holds_only_columns_of_a_fixed_size_and_the_ones_already_read() -> TestResult {
+    let ddl = events_ddl()?;
+    for filter in [Filter::None, Filter::Host("web-01".to_owned()), Filter::Ip(IP_V4.to_owned())] {
+        let keys = order_of(&filter, 0)?;
+        let refused: Vec<&String> = keys.iter().filter(|key| !fixed_size(key, &ddl) && !cut_alias(key)).collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(keys.last().map(String::as_str), Some(SEQUENCE_KEY));
+    }
+    for sent in ["`event.id`", "`message`", "substring(`event.id`", "out_message", "out_absent"] {
+        assert!(!fixed_size(sent, &ddl) && !cut_alias(sent), "{sent}");
     }
     Ok(())
 }
