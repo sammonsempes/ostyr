@@ -1,4 +1,5 @@
 use crate::types::TestResult;
+use alerts::store::MIGRATIONS;
 use cloud_cost::fetch_model::DEFAULT_FETCH_TIMEOUT_MS;
 use cloud_cost::fetch_settings::MAX_FETCH_TIMEOUT_MS;
 use cloud_cost::month::MAX_MONTHS_PER_ROUND;
@@ -101,14 +102,18 @@ fn the_stop_bound_in_the_guide_is_the_one_the_constants_give() -> TestResult {
 
 #[test]
 fn the_guide_formula_names_every_term_of_the_bound() -> TestResult {
+    let start = format!(
+        "start bound = 2 x connect_timeout_secs + script(statement) + script(migration deadline) + 4 x query + {} x (migration deadline + 5)",
+        MIGRATIONS.len()
+    );
     [
-        "start bound = 2 x connect_timeout_secs + script(statement) + script(migration deadline) + 4 x query + 8 x (migration deadline + 5)",
+        start.as_str(),
         "fetch unit = max(3 x query + 10 x source timeout, 4 x query + source timeout + load timeout)",
         "evaluation = 3 x months x load timeout + ceil(alerts / 500) x query",
         "stop bound = max(start bound, fetch unit + evaluation)",
     ]
     .iter()
-    .try_for_each(|line| DEPLOY.contains(line).then_some(()).ok_or(format!("missing {line}")))?;
+    .try_for_each(|line| DEPLOY.contains(*line).then_some(()).ok_or(format!("missing {line}")))?;
     Ok(())
 }
 

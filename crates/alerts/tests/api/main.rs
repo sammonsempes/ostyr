@@ -1,3 +1,4 @@
+mod agent;
 mod fixture;
 mod fold;
 mod http;
@@ -330,6 +331,7 @@ async fn an_alert_that_cannot_be_rendered_is_a_generic_500() -> TestResult {
                     alerts: vec![huge],
                     next: None,
                     folds: std::collections::BTreeMap::new(),
+                    agents: std::collections::BTreeMap::new(),
                 })
             })
         }),
@@ -341,6 +343,7 @@ async fn an_alert_that_cannot_be_rendered_is_a_generic_500() -> TestResult {
                     alert: huge,
                     triage: None,
                     fold: None,
+                    agent_id: None,
                 }))
             })
         }),
@@ -453,7 +456,7 @@ fn times_and_summaries_are_rendered_or_refused() -> TestResult {
     assert_eq!(summary_value(&broken), json!({"text": "not json"}));
     let mut huge = alert(TENANT, "r", &["e"], BASE_TIME);
     huge.created_micros = u64::MAX;
-    assert!(view_of(&huge, None).is_err());
+    assert!(view_of(&huge, None, None).is_err());
     Ok(())
 }
 

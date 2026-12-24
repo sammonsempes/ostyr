@@ -52,6 +52,7 @@ fn with_fold(count: &str, seen: &str) -> Vec<String> {
     row.truncate(FOLD_COUNT_COLUMN);
     row.push(count.to_owned());
     row.push(seen.to_owned());
+    row.push(String::new());
     row
 }
 
