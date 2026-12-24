@@ -6,21 +6,25 @@ use crate::guard::accept_guarded;
 use crate::loader::{read_request, reply_body};
 use crate::support::feed;
 use crate::types::TestResult;
-use intel_feeds::budget::{digest_row, read_stored, read_stored_timed, FeedRoom, Stored};
+use intel_feeds::budget::{digest_row, read_room, read_stored, read_stored_timed, FeedRoom, Stored};
 use intel_feeds::config::{ClickhouseConfig, FeedConfig, FeedFormat, FeedsFile};
 use intel_feeds::error::TaxiiError;
-use intel_feeds::limits::MAX_READER_SKEW_SECONDS;
+use intel_feeds::limits::{MAX_LINE_BYTES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES};
 use intel_feeds::load::LoadOutcome;
 use intel_feeds::read::ReadError;
 use intel_feeds::round::{run_round, RoundHooks};
-use intel_feeds::store::digest_statement;
-use intel_feeds::types::Cursors;
+use intel_feeds::store::{digest_statement, StoreError};
+use intel_feeds::types::{Cursors, StoredFn};
+use siem_ingest::clickhouse::new_agent;
+use siem_ingest::error::InsertClass;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -60,6 +64,21 @@ const CODE_ROWS: u32 = 396;
 const CODE_SCAN: u32 = 158;
 
 
+const CODE_PARSE: u32 = 27;
+
+
+const CODE_PARTS: u32 = 252;
+
+
+const BLOCK: usize = 65_536;
+
+
+const OVERSHOOT: usize = 2;
+
+
+const SPENT: Duration = Duration::from_millis(LONG_MS);
+
+
 const ONE: &str = "9260567a33099e713dc596f6a3ba5e463bef4b9810f1a2e278c17d9577e6adc2";
 
 
@@ -78,12 +97,21 @@ const SQL: &str =
     SETTINGS max_rows_to_read = 4000000, max_result_rows = 41, ";
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sending {
+    Whole,
+    Endless,
+    Nothing,
+}
+
+
 #[derive(Clone)]
 struct Reply {
     status: &'static str,
     code: Option<u32>,
     body: String,
     missing: usize,
+    sending: Sending,
 }
 
 
@@ -93,6 +121,7 @@ fn body(text: String) -> Reply {
         code: None,
         body: text,
         missing: 0,
+        sending: Sending::Whole,
     }
 }
 
@@ -102,12 +131,55 @@ fn digests(values: &[&str]) -> Reply {
 }
 
 
-fn failing(code: u32) -> Reply {
+fn refused(status: &'static str, code: Option<u32>) -> Reply {
     Reply {
-        status: "500 Internal Server Error",
-        code: Some(code),
-        body: String::new(),
-        missing: 0,
+        status,
+        code,
+        ..body(String::new())
+    }
+}
+
+
+fn failing(code: u32) -> Reply {
+    refused("500 Internal Server Error", Some(code))
+}
+
+
+fn endless() -> Reply {
+    Reply {
+        sending: Sending::Endless,
+        ..body(String::new())
+    }
+}
+
+
+fn hung_up() -> Reply {
+    Reply {
+        sending: Sending::Nothing,
+        ..body(String::new())
+    }
+}
+
+
+/// One reply on one connection; an endless one sends one line past the byte cap, until the reader leaves.
+fn answer(stream: &mut TcpStream, reply: &Reply) -> io::Result<()> {
+    let code = reply
+        .code
+        .map_or_else(String::new, |value| format!("X-ClickHouse-Exception-Code: {value}\r\n"));
+    match reply.sending {
+        Sending::Nothing => Ok(()),
+        Sending::Endless => {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+            let block = vec![b'x'; BLOCK];
+            let blocks = (MAX_READ_BYTES as usize / BLOCK) * OVERSHOOT;
+            drop((0..blocks).try_for_each(|_| stream.write_all(&block)));
+            Ok(())
+        }
+        Sending::Whole => {
+            let length = reply.body.len() + reply.missing;
+            stream.write_all(format!("HTTP/1.1 {}\r\n{code}Content-Length: {length}\r\nConnection: close\r\n\r\n", reply.status).as_bytes())?;
+            stream.write_all(reply.body.as_bytes())
+        }
     }
 }
 
@@ -161,33 +233,42 @@ fn pairs(request: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::
 
 /// Answers `count` requests: a digest request with the next of `replies`, any other as a server that holds nothing.
 fn serve(rig: &Rig, count: usize, replies: Vec<Reply>) -> Result<JoinHandle<io::Result<Vec<String>>>, Box<dyn std::error::Error>> {
+    serve_counting(rig, count, replies, Arc::new(AtomicUsize::new(0)))
+}
+
+
+/// `serve`, with every digest request counted before it is answered.
+fn serve_counting(
+    rig: &Rig,
+    count: usize,
+    replies: Vec<Reply>,
+    digest_requests: Arc<AtomicUsize>,
+) -> Result<JoinHandle<io::Result<Vec<String>>>, Box<dyn std::error::Error>> {
     let listener = rig.listener.try_clone()?;
     let mut answers = replies.into_iter();
     Ok(spawn(move || {
         (0..count).try_fold(Vec::new(), |mut seen, _| {
             let mut stream = accept_guarded(&listener)?;
             let request = read_request(&mut stream)?;
-            let answer = if request.contains("param_feed=") {
+            let reply = if request.contains("param_feed=") {
+                digest_requests.fetch_add(1, Ordering::SeqCst);
                 answers.next().ok_or_else(|| io::Error::other("one digest request too many"))?
             } else {
                 body(reply_body(&request))
             };
             seen.push(request);
-            let code = answer
-                .code
-                .map_or_else(String::new, |value| format!("X-ClickHouse-Exception-Code: {value}\r\n"));
-            let length = answer.body.len() + answer.missing;
-            stream.write_all(
-                format!(
-                    "HTTP/1.1 {}\r\n{code}Content-Length: {length}\r\nConnection: close\r\n\r\n",
-                    answer.status
-                )
-                .as_bytes(),
-            )?;
-            stream.write_all(answer.body.as_bytes())?;
+            answer(&mut stream, &reply)?;
             Ok(seen)
         })
     }))
+}
+
+
+/// The test's own last request, so a server waiting for one more digest request ends at once.
+fn stop(rig: &Rig) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(rig.listener.local_addr()?)?;
+    stream.write_all(b"POST /stop HTTP/1.1\r\nContent-Length: 0\r\n\r\n")?;
+    Ok(stream)
 }
 
 
@@ -303,11 +384,19 @@ fn any_other_answer_fails_the_whole_read_and_the_round_touches_nothing() -> Test
     let long = format!("{ONE}0");
     let cases: Vec<(Reply, &str)> = vec![
         (failing(CODE_SCAN), "ScanCapHit(4000000)"),
-        (failing(1), "Refused("),
+        (failing(CODE_PARSE), "Refused(ParseError)"),
+        (failing(CODE_PARTS), "Refused(TooManyParts)"),
+        (failing(1), "Refused(Unavailable)"),
+        (refused("401 Unauthorized", None), "Refused(Unauthorized)"),
+        (refused("504 Gateway Timeout", None), "Refused(Timeout)"),
+        (refused("400 Bad Request", None), "Refused(Rejected)"),
+        (hung_up(), "Refused(Unavailable)"),
+        (endless(), "TooManyBytes(67108864)"),
         (digests(&[short]), "MalformedReply"),
         (digests(&[&long]), "MalformedReply"),
         (digests(&[UPPER]), "MalformedReply"),
         (digests(&[NOT_HEX]), "MalformedReply"),
+        (body(format!("{}\n", "x".repeat(MAX_LINE_BYTES + 1))), "MalformedReply"),
         (digests(&["ZZMARKER\u{1b}[31m"]), "MalformedReply"),
         (body("{\"exception\":\"x\"}\n".to_owned()), "ExceptionInBody"),
         (cut(&[ONE]), "Body("),
@@ -390,5 +479,71 @@ fn a_digest_line_is_exactly_sixty_four_lowercase_hexadecimal_characters() -> Tes
         assert!(matches!(digest_row(&format!("{{\"digest\":\"{bad}\"}}")), Err(ReadError::MalformedReply)));
     });
     assert!(matches!(digest_row("[]"), Err(ReadError::MalformedReply)));
+    Ok(())
+}
+
+
+#[test]
+fn a_deadline_spent_after_one_digest_request_sends_no_other_and_the_round_touches_nothing() -> TestResult {
+    let rig = rig()?;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let late = || {
+        if asked.load(Ordering::SeqCst) == 0 {
+            Duration::ZERO
+        } else {
+            SPENT
+        }
+    };
+    let both = || vec![digests(&[ONE]), digests(&[])];
+    let server = serve_counting(&rig, PLAIN_REQUESTS + TWO, both(), Arc::clone(&asked))?;
+    let result = read_stored_timed(&rig.config, &two_shares(), now(), &late);
+    let stopper = stop(&rig)?;
+    let seen = server.join().map_err(|_| "server panicked")??;
+    assert!(matches!(result, Err(ReadError::Refused(InsertClass::Timeout))), "{result:?}");
+    assert_eq!(seen.iter().filter(|request| request.contains("param_feed=")).count(), 1);
+    drop(stopper);
+    asked.store(0, Ordering::SeqCst);
+    let config = FeedsFile {
+        feeds: two_shares(),
+        clickhouse: Some(rig.config.clone()),
+        ..FeedsFile::default()
+    };
+    let touched = Cell::new(0);
+    let stored: &StoredFn = &|clickhouse, feeds, at| read_stored_timed(clickhouse, feeds, at, &late);
+    let hooks = RoundHooks {
+        clock: &now,
+        open: &|_path, _room| {
+            touched.set(touched.get() + 1);
+            Err(io::Error::other("opened"))
+        },
+        poll: &|_feed, _cursor, _now| {
+            touched.set(touched.get() + 1);
+            Err(TaxiiError::Unavailable)
+        },
+        load: &|_config, _iocs, _feeds, _now| {
+            touched.set(touched.get() + 1);
+            Ok(LoadOutcome::default())
+        },
+        stored,
+    };
+    let second = serve_counting(&rig, PLAIN_REQUESTS + TWO, both(), Arc::clone(&asked))?;
+    let report = run_round(&config, &mut Cursors::new(), &hooks);
+    let last = stop(&rig)?;
+    let sent = second.join().map_err(|_| "server panicked")??;
+    drop(last);
+    assert_eq!((report.load_error.as_deref(), touched.get()), (Some("stored_count_unreadable"), 0));
+    assert_eq!(sent.iter().filter(|request| request.contains("param_feed=")).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_digest_statement_that_cannot_be_built_is_an_error_never_an_empty_room() -> TestResult {
+    let rig = rig()?;
+    let mut broken = rig.config.clone();
+    broken.table = "b d".to_owned();
+    let agent = new_agent(None, false)?;
+    let result = read_room(&agent, &broken, "key", ("first", FIRST_SHARE), now(), &|| Duration::ZERO);
+    assert!(matches!(result, Err(ReadError::Statement(StoreError::Identifier(_)))), "{result:?}");
     Ok(())
 }
