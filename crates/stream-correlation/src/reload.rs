@@ -1,4 +1,5 @@
 use crate::error::{redacted, CorrelationError};
+use crate::pack::digest_hex;
 use crate::ruleset::{fingerprint, parse_ruleset, RuleSet};
 use crate::types::RuleTexts;
 use core_config::error::ConfigError;
@@ -7,6 +8,7 @@ use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use serde::de::Error as _;
 use sigma_sql::mapping::parse_mapping;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 
@@ -31,11 +33,27 @@ pub fn read_texts(files: &[PathBuf]) -> Result<RuleTexts, ConfigError> {
 }
 
 
+/// The evidence key of the mapping file, before its file name.
+pub const MAPPING_KEY_PREFIX: &str = "mapping.";
+
+
+/// The digest of the mapping text that was parsed, under its file name: an edit of the mapping alone changes the audited state.
+pub fn mapping_evidence(mapping_file: &Path, mapping_text: &str) -> BTreeMap<String, String> {
+    let name = mapping_file.file_name().unwrap_or(mapping_file.as_os_str()).to_string_lossy();
+    BTreeMap::from([(format!("{MAPPING_KEY_PREFIX}{name}"), digest_hex(mapping_text.as_bytes()))])
+}
+
+
 pub fn load_rules(mapping_file: &Path, rule_files: &[PathBuf]) -> Result<RuleSet, ConfigError> {
     let mapping_name = mapping_file.display().to_string();
-    let mapping = parse_mapping(&read_file(mapping_file)?).map_err(|error| refusal(&mapping_name, &redacted(error)))?;
+    let mapping_text = read_file(mapping_file)?;
+    let mapping = parse_mapping(&mapping_text).map_err(|error| refusal(&mapping_name, &redacted(error)))?;
     let texts = read_texts(rule_files)?;
-    parse_ruleset(&texts, &mapping).map_err(|error| refusal(&mapping_name, &error))
+    let rules = parse_ruleset(&texts, &mapping).map_err(|error| refusal(&mapping_name, &error))?;
+    Ok(RuleSet {
+        evidence: mapping_evidence(mapping_file, &mapping_text),
+        ..rules
+    })
 }
 
 

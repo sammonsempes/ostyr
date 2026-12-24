@@ -1,8 +1,8 @@
 use crate::claim_model::SecretStore;
 use crate::frames_model::{
     After, AgentItem, BrowserItem, Closed, EndCounts, FrameSession, Identity, Inbound, Live, NatsMessage, Phase, Step, Winding, AGENT_END_WORD,
-    ATTACH_DEADLINE_SECONDS, END_WAIT_SECONDS, END_WORDS, KIND_ATTACHED, KIND_END, KIND_FRAME, MAX_BROWSER_MESSAGE_BYTES, PLATFORM_END_REASON,
-    PLATFORM_ROLE, TICK_DEAD_SECONDS, TICK_SECONDS, UNKNOWN_END_WORD,
+    ATTACH_DEADLINE_SECONDS, END_WAIT_SECONDS, END_WORDS, INPUT_WINDOW, KIND_ATTACHED, KIND_END, KIND_FRAME, KIND_TAKEN, MAX_BROWSER_MESSAGE_BYTES,
+    PLATFORM_END_REASON, PLATFORM_ROLE, TAKEN_DEAD_SECONDS, TICK_DEAD_SECONDS, TICK_SECONDS, UNKNOWN_END_WORD,
 };
 use crate::secret_store::take_secret;
 use crate::session::{CloseReason, SessionEvent};
@@ -44,6 +44,7 @@ pub fn classify<'payload>(message: &NatsMessage<'payload>) -> Inbound<'payload> 
         Some((&KIND_ATTACHED, [])) => Inbound::Attached,
         Some((&KIND_FRAME, frame)) => Inbound::Frame(frame),
         Some((&KIND_END, rest)) => Inbound::GatewayEnd(end_word(rest)),
+        Some((&KIND_TAKEN, [])) => Inbound::Taken,
         _ => Inbound::Bad,
     }
 }
@@ -76,12 +77,16 @@ pub fn seal_all(live: &mut Live, parts: &[Outgoing]) -> Result<Vec<Vec<u8>>, Fra
 }
 
 
-/// Seals, records the send time, then applies `after`; a seal failure closes the session `frame_error`.
+/// Seals, records the send time and one missing receipt per message, then applies `after`; a seal failure closes the session `frame_error`.
 pub fn send_then(mut live: Box<Live>, parts: &[Outgoing], now: u64, after: After, items: Vec<AgentItem>) -> (Phase, Step) {
     match seal_all(&mut live, parts) {
         Err(_) => settle(Step { items, ..Step::default() }, CloseReason::FrameError, None),
         Ok(publish) => {
             live.last_sent = now;
+            if live.untaken == 0 {
+                live.waiting_since = now;
+            }
+            live.untaken += publish.len();
             let step = Step {
                 publish,
                 items,
@@ -111,6 +116,8 @@ pub fn attach(identity: &Identity, secrets: &SecretStore, now: u64) -> (Phase, S
                     channel,
                     last_sent: now,
                     last_valid: now,
+                    untaken: 0,
+                    waiting_since: now,
                     winding: None,
                 });
                 send_then(live, &[Outgoing::Tick], now, After::Keep, vec![AgentItem::Attached])
@@ -215,19 +222,38 @@ pub fn live_gateway_end(mut live: Box<Live>, word: &'static str, now: u64) -> (P
 }
 
 
+/// The receipt of one message; one that answers no message is out of order.
+pub fn live_taken(mut live: Box<Live>, now: u64) -> (Phase, Step) {
+    if live.untaken == 0 {
+        settle(Step::default(), CloseReason::FrameError, None)
+    } else {
+        live.untaken -= 1;
+        live.waiting_since = now;
+        (Phase::Live(live), Step::default())
+    }
+}
+
+
+/// The caller may read the next browser item: the session is live and its window is open. A closed window only leaves the input where it is.
+pub fn takes_input(session: &FrameSession) -> bool {
+    matches!(&session.phase, Phase::Live(live) if live.untaken < INPUT_WINDOW)
+}
+
+
 /// One inbound `shell.out` message; the secret is taken only on the first valid kind 0.
 pub fn on_nats(session: &mut FrameSession, secrets: &SecretStore, now: u64, message: &NatsMessage) -> Step {
     let inbound = classify(message);
     let phase = std::mem::replace(&mut session.phase, Phase::Closed);
     let (next, step) = match (phase, inbound) {
         (Phase::Closed, _) => (Phase::Closed, Step::default()),
-        (_, Inbound::Bad) | (Phase::Live(_), Inbound::Attached) | (Phase::Waiting { .. }, Inbound::Frame(_)) => {
+        (_, Inbound::Bad) | (Phase::Live(_), Inbound::Attached) | (Phase::Waiting { .. }, Inbound::Frame(_) | Inbound::Taken) => {
             settle(Step::default(), CloseReason::FrameError, None)
         }
         (Phase::Waiting { .. }, Inbound::Attached) => attach(&session.identity, secrets, now),
         (Phase::Waiting { .. }, Inbound::GatewayEnd(_)) => settle(Step::default(), CloseReason::UnauthenticatedEnd, None),
         (Phase::Live(live), Inbound::Frame(frame)) => live_frame(live, frame, now),
         (Phase::Live(live), Inbound::GatewayEnd(word)) => live_gateway_end(live, word, now),
+        (Phase::Live(live), Inbound::Taken) => live_taken(live, now),
     };
     session.phase = next;
     step
@@ -300,13 +326,25 @@ pub fn on_browser(session: &mut FrameSession, now: u64, item: BrowserItem) -> St
 }
 
 
-/// The timers of a live session in order: the awaited end, the dead timer, then the tick.
+/// No valid frame of the agent, or no receipt of the gateway for the messages sent, for too long.
+pub fn channel_dead(live: &Live, now: u64) -> bool {
+    now.saturating_sub(live.last_valid) >= TICK_DEAD_SECONDS || live.untaken > 0 && now.saturating_sub(live.waiting_since) >= TAKEN_DEAD_SECONDS
+}
+
+
+/// A tick is due when nothing was sent for a while; behind a closed window none leaves, the messages on their way already prove the platform alive.
+pub fn tick_due(live: &Live, now: u64) -> bool {
+    live.winding.is_none() && live.untaken < INPUT_WINDOW && now.saturating_sub(live.last_sent) >= TICK_SECONDS
+}
+
+
+/// The timers of a live session in order: the awaited end, the two dead timers, then the tick.
 pub fn live_clock(live: Box<Live>, now: u64) -> (Phase, Step) {
     if live.winding.is_some_and(|winding| now >= winding.deadline) {
         settle(Step::default(), CloseReason::UnauthenticatedEnd, None)
-    } else if now.saturating_sub(live.last_valid) >= TICK_DEAD_SECONDS {
+    } else if channel_dead(&live, now) {
         settle(Step::default(), CloseReason::ChannelDead, None)
-    } else if live.winding.is_none() && now.saturating_sub(live.last_sent) >= TICK_SECONDS {
+    } else if tick_due(&live, now) {
         send_then(live, &[Outgoing::Tick], now, After::Keep, Vec::new())
     } else {
         (Phase::Live(live), Step::default())

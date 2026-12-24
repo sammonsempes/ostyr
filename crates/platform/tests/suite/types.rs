@@ -70,6 +70,11 @@ pub type Driver = fn(axum::extract::ws::WebSocket, platform::terminal_socket::Pu
 pub type RegisterSeen = std::sync::Arc<std::sync::Mutex<crate::terminal_record::Register>>;
 
 
+/// The register double that answers as its SQL does.
+#[cfg(unix)]
+pub type SqlSeen = std::sync::Arc<std::sync::Mutex<crate::terminal_register::SqlRegister>>;
+
+
 /// How a store double answers one try of a row close, by the number of the tries before it.
 #[cfg(unix)]
 pub type CloseAnswer = fn(usize) -> Result<Vec<remote_shell::types::Row>, remote_shell::error::StoreError>;

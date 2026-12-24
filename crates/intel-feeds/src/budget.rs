@@ -1,17 +1,17 @@
 //! What the tenant's table already holds, read by the writer before a round so a round never takes the table past what the RPZ read can return.
 
-use crate::config::{validate_clickhouse, ClickhouseConfig};
-use crate::limits::{MAX_LOGGED_FEED_NAMES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES, MAX_READ_ROWS, MAX_SCAN_ROWS};
+use crate::config::{validate_clickhouse, ClickhouseConfig, FeedConfig};
+use crate::limits::{DIGEST_HEX_CHARS, MAX_LOGGED_FEED_NAMES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES, MAX_READ_ROWS, MAX_SCAN_ROWS};
 use crate::lines::numbered_lines;
 use crate::load::{agent_for, ensure_schema, LoadError};
 use crate::model::IocType;
 use crate::read::{check_profile, remaining_of, row_params, send_statement, ReadError, EXCEPTION_PREFIX};
-use crate::store::{bytes_statement, count_statement, keys_statement, top_statement};
+use crate::store::{bytes_statement, count_statement, digest_statement, keys_statement, top_statement};
 use crate::types::{ElapsedFn, IocKey};
 use core_pg::password::read_password;
 use serde::Deserialize;
 use siem_ingest::clickhouse::{classify_reply, exception_code};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read};
 use std::time::Instant;
 use time::{Duration, OffsetDateTime};
@@ -33,7 +33,16 @@ pub fn rows_error(code: Option<u32>, max_rows: usize) -> Option<ReadError> {
 }
 
 
-/// The tenant's live rows: the read-type keys (empty when `exceeded`), the count of every type, and the feeds holding the most.
+/// One feed's share of the table and the digests of the distinct values it holds (none when it already holds more than the share: `exceeded`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeedRoom {
+    pub cap: usize,
+    pub digests: BTreeSet<String>,
+    pub exceeded: bool,
+}
+
+
+/// The tenant's live rows: the read-type keys (empty when `exceeded`), the count of every type, the feeds holding the most, and the room of every feed with a share.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stored {
     pub keys: BTreeSet<IocKey>,
@@ -41,6 +50,7 @@ pub struct Stored {
     pub bytes: u64,
     pub exceeded: bool,
     pub top: Vec<(String, u64)>,
+    pub feeds: BTreeMap<String, FeedRoom>,
 }
 
 
@@ -70,7 +80,13 @@ pub struct TopRow {
 }
 
 
-/// Reads at most `max_rows` lines of one reply under what is left of the deadline; more rows, or the exception code 396, is `TooManyRows`.
+#[derive(Deserialize)]
+pub struct DigestRow {
+    pub digest: String,
+}
+
+
+/// `fetch_params` with the tenant, the time and the limit as its only parameters.
 pub fn fetch_lines(
     agent: &ureq::Agent,
     config: &ClickhouseConfig,
@@ -80,8 +96,21 @@ pub fn fetch_lines(
     max_rows: usize,
     elapsed: &ElapsedFn,
 ) -> Result<Vec<String>, ReadError> {
-    let params = row_params(config, now, max_rows);
-    let response = send_statement(agent, config, password, statement, &params, remaining_of(config, elapsed)?)?;
+    fetch_params(agent, config, password, statement, &row_params(config, now, max_rows), max_rows, elapsed)
+}
+
+
+/// Reads at most `max_rows` lines of one reply under what is left of the deadline; more rows, or the exception code 396, is `TooManyRows`.
+pub fn fetch_params(
+    agent: &ureq::Agent,
+    config: &ClickhouseConfig,
+    password: &str,
+    statement: &str,
+    params: &[(&str, String)],
+    max_rows: usize,
+    elapsed: &ElapsedFn,
+) -> Result<Vec<String>, ReadError> {
+    let response = send_statement(agent, config, password, statement, params, remaining_of(config, elapsed)?)?;
     let code = exception_code(response.headers());
     if let Some(refused) = rows_error(code, max_rows) {
         Err(refused)
@@ -147,6 +176,16 @@ pub fn top_row(line: &str) -> Result<(String, u64), ReadError> {
 }
 
 
+/// A digest is exactly 64 lowercase hexadecimal characters; the text of a bad line is never kept.
+pub fn digest_row(line: &str) -> Result<String, ReadError> {
+    serde_json::from_str::<DigestRow>(line)
+        .ok()
+        .map(|row| row.digest)
+        .filter(|digest| digest.len() == DIGEST_HEX_CHARS && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or(ReadError::MalformedReply)
+}
+
+
 /// The key query: `exceeded` when the table already holds more read-type rows than the read can return.
 pub fn read_keys(
     agent: &ureq::Agent,
@@ -208,8 +247,40 @@ pub fn read_top(
 }
 
 
-/// The settings check, the key query, the count of every type and the biggest feeds, under one deadline, after the schema exists.
-pub fn read_stored_timed(config: &ClickhouseConfig, now: OffsetDateTime, elapsed: &ElapsedFn) -> Result<Stored, ReadError> {
+/// What one feed holds of its share: more values than the share is `exceeded` for that feed only, any other failure fails the whole read.
+pub fn read_room(
+    agent: &ureq::Agent,
+    config: &ClickhouseConfig,
+    password: &str,
+    share: (&str, usize),
+    now: OffsetDateTime,
+    elapsed: &ElapsedFn,
+) -> Result<FeedRoom, ReadError> {
+    let (feed, cap) = share;
+    let statement = digest_statement(&config.database, &config.table, cap)?;
+    let params: Vec<(&str, String)> = row_params(config, now, cap)
+        .into_iter()
+        .chain([("param_feed", feed.to_owned())])
+        .collect();
+    match fetch_params(agent, config, password, &statement, &params, cap, elapsed) {
+        Err(ReadError::TooManyRows(_)) => Ok(FeedRoom {
+            cap,
+            digests: BTreeSet::new(),
+            exceeded: true,
+        }),
+        other => other
+            .and_then(|lines| lines.iter().map(|line| digest_row(line)).collect::<Result<BTreeSet<_>, _>>())
+            .map(|digests| FeedRoom {
+                cap,
+                digests,
+                exceeded: false,
+            }),
+    }
+}
+
+
+/// The settings check, the key query, the count of every type, the biggest feeds, the bytes and the room of each feed with a share, under one deadline, after the schema exists.
+pub fn read_stored_timed(config: &ClickhouseConfig, feeds: &[FeedConfig], now: OffsetDateTime, elapsed: &ElapsedFn) -> Result<Stored, ReadError> {
     validate_clickhouse(config).map_err(LoadError::Settings)?;
     let password = read_password(&config.password_file).map_err(LoadError::Password)?;
     let key = std::str::from_utf8(&password).map_err(LoadError::PasswordEncoding)?;
@@ -221,17 +292,23 @@ pub fn read_stored_timed(config: &ClickhouseConfig, now: OffsetDateTime, elapsed
     let live = read_live(&agent, config, key, skewed, elapsed)?;
     let top = read_top(&agent, config, key, skewed, elapsed)?;
     let bytes = read_bytes(&agent, config, key, skewed, elapsed)?;
+    let rooms = feeds
+        .iter()
+        .filter_map(|feed| feed.max_live_rows.map(|cap| (feed.name.as_str(), cap)))
+        .map(|share| read_room(&agent, config, key, share, skewed, elapsed).map(|room| (share.0.to_owned(), room)))
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok(Stored {
         keys,
         live,
         bytes,
         exceeded,
         top,
+        feeds: rooms,
     })
 }
 
 
-pub fn read_stored(config: &ClickhouseConfig, now: OffsetDateTime) -> Result<Stored, ReadError> {
+pub fn read_stored(config: &ClickhouseConfig, feeds: &[FeedConfig], now: OffsetDateTime) -> Result<Stored, ReadError> {
     let started = Instant::now();
-    read_stored_timed(config, now, &|| started.elapsed())
+    read_stored_timed(config, feeds, now, &|| started.elapsed())
 }

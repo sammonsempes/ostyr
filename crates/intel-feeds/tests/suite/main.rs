@@ -23,6 +23,9 @@ mod held;
 mod ioc_page;
 mod line_cap;
 mod lines;
+#[cfg(unix)]
+#[path = "../common/loader.rs"]
+mod loader;
 #[path = "../common/memory.rs"]
 mod memory;
 mod misp;
@@ -50,6 +53,8 @@ mod retro_values;
 mod round;
 mod round_stored;
 mod run;
+mod share_reads;
+mod shares;
 mod state_path;
 mod stix;
 mod store;

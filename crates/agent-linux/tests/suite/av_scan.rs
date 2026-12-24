@@ -632,6 +632,40 @@ fn no_openat2(_parent: &OwnedFd, _name: &str) -> rustix::io::Result<OwnedFd> {
 }
 
 
+const EXPIRED_MARKER: &str = "expired";
+
+
+/// Leaves a marker beside the leaf, which the clock of the rig reads as the deadline passed during the open.
+fn expire_leaf(step: Step, parent: &OwnedFd, _name: &str) {
+    if step == Step::AfterPin {
+        openat(parent, EXPIRED_MARKER, OFlags::CREATE | OFlags::WRONLY, Mode::RUSR)
+            .inspect_err(|error| tracing::warn!(%error, "marker failed"))
+            .ok();
+    }
+}
+
+
+#[tokio::test]
+async fn the_total_deadline_counts_the_time_spent_before_the_stream() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig_with(|env, root| {
+        let marker = root.join("work").join(EXPIRED_MARKER);
+        AvScanEnv {
+            clock: Box::new(move || if marker.exists() { DEADLINE_MILLIS } else { 0 }),
+            files: QuarantineEnv {
+                step: expire_leaf,
+                ..env.files.clone()
+            },
+            ..env
+        }
+    })?;
+    let path = put(&rig, "plain.txt", b"hello")?;
+    let _received = replying(listen(&socket_of(&rig))?, OK_REPLY);
+    assert_eq!(scan_reason(&rig, &path).await?, "failure/timeout");
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn a_name_swapped_or_a_file_grown_after_the_pin_is_never_scanned() -> TestResult {
     let _logging = scoped_logging();

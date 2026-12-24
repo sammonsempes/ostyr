@@ -64,8 +64,8 @@ pub type TtlDefaults = BTreeMap<String, u32>;
 pub type LoadFn<'a> = dyn Fn(&ClickhouseConfig, &[Ioc], &[FeedConfig], OffsetDateTime) -> Result<LoadOutcome, LoadError> + 'a;
 
 
-/// The tenant's stored rows at the start of a round, or why they cannot be read.
-pub type StoredFn<'a> = dyn Fn(&ClickhouseConfig, OffsetDateTime) -> Result<Stored, ReadError> + 'a;
+/// The tenant's stored rows at the start of a round and those of each feed with a share, or why they cannot be read.
+pub type StoredFn<'a> = dyn Fn(&ClickhouseConfig, &[FeedConfig], OffsetDateTime) -> Result<Stored, ReadError> + 'a;
 
 
 pub type RetroSendFn<'a> = dyn Fn(&RetroRequest) -> Result<RetroReply, RetroError> + 'a;

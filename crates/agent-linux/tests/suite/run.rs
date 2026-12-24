@@ -13,6 +13,7 @@ use agent_linux::dispatch::{AdminKind, AdminOrder, ADMIN_QUEUE};
 use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
 use agent_linux::model::{Cursor, EndReason, LinuxFile, Report, SourceSettings, Totals, DEFAULT_POLL_MILLIS};
+use agent_linux::quarantine::QuarantineEnv;
 use agent_linux::run::{run_source, tally};
 use agent_linux::types::{DecoyWanted, RunFuture};
 use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
@@ -2510,6 +2511,119 @@ async fn a_terminated_agent_cuts_the_scan_in_flight_and_writes_its_outcome() -> 
     assert_eq!(outcome.len(), 1);
     assert!(outcome.iter().all(|line| line.contains("\"reason\":\"interrupted\"")), "{outcome:?}");
     Ok(())
+}
+
+
+#[tokio::test]
+async fn a_scan_of_the_agent_key_through_the_production_entry_is_protected() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::Builder::new().prefix("scan-").tempdir()?;
+    let scanned = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let (config, mut injected, listener) = scan_setup(dir.path(), scanned.path())?;
+    let key = scanned.path().join("agent.key");
+    fs::write(&key, SCANNED_BYTES)?;
+    let agent = dir.path().join("agent.yaml");
+    let text = fs::read_to_string(&agent)?;
+    let absent = format!("key: {}/absent.key", dir.path().display());
+    assert!(text.contains(&absent));
+    fs::write(&agent, text.replace(&absent, &format!("key: {}", key.display())))?;
+    let passwd = crate::av_scan::write_accounts(dir.path())?;
+    let proc_root = dir.path().join("no-proc");
+    injected.update.answer = scan_answer(key.display().to_string());
+    injected.update.scan = Box::new(move |env| {
+        let files = QuarantineEnv {
+            pids: Vec::new(),
+            proc_root,
+            cgroup_procs: None,
+            ..env.files.clone()
+        };
+        agent_linux::av_scan::AvScanEnv { passwd, files, ..env }
+    });
+    let received = crate::av_scan::replying(listener, crate::av_scan::OK_REPLY);
+    run_linux_with(&config, TWO, &|_| Box::pin(async {}), no_systemctl, std::future::pending(), injected).await?;
+    let outcome = scan_outcomes(dir.path());
+    assert_eq!(outcome.len(), 1);
+    assert!(outcome.iter().all(|line| line.contains("\"reason\":\"protected_path\"")), "{outcome:?}");
+    assert!(received.try_recv().is_err());
+    Ok(())
+}
+
+
+const RELOADED_SCAN_DEADLINE: &str = "  deadline_seconds: 700\n";
+
+
+const BOTH_RELOADS: usize = 2;
+
+
+fn applied_reloads(dir: &std::path::Path) -> usize {
+    fs::read_to_string(dir.join("linux-audit"))
+        .unwrap_or_else(|error| {
+            tracing::info!(%error, "no audit yet");
+            String::new()
+        })
+        .lines()
+        .filter(|line| line.contains("\"result\":\"applied\""))
+        .count()
+}
+
+
+/// Replaces the settings file at once, then waits until the audit holds `count` applied reloads.
+fn rewrite_settings(config: &std::path::Path, change: impl FnOnce(String) -> String, count: usize) -> std::io::Result<bool> {
+    let dir = config.parent().unwrap_or(config);
+    let next = dir.join("linux.yaml.next");
+    fs::write(&next, change(fs::read_to_string(config)?))?;
+    fs::rename(&next, config)?;
+    Ok((0..DEPLOY_LINE_POLLS).any(|_| {
+        let applied = applied_reloads(dir) >= count;
+        if !applied {
+            std::thread::sleep(DEPLOY_LINE_POLL);
+        }
+        applied
+    }))
+}
+
+
+/// Turns the scan off, then makes a second reload: its record proves that the first one reached every subscriber.
+fn disabled_then(config: PathBuf, order: agent_linux::types::HealthHookFn) -> agent_linux::types::HealthHookFn {
+    Box::new(move |executors| {
+        rewrite_settings(&config, |text| text.replace("enabled: true", "enabled: false"), 1)
+            .and_then(|_first| rewrite_settings(&config, |text| format!("{text}{RELOADED_SCAN_DEADLINE}"), BOTH_RELOADS))
+            .inspect_err(|error| tracing::warn!(%error, "settings not rewritten"))
+            .ok();
+        order(executors);
+    })
+}
+
+
+#[tokio::test]
+async fn a_reload_that_disables_the_scan_reaches_the_next_order_through_the_production_entry() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempfile::Builder::new().prefix("scan-").tempdir()?;
+    let scanned = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let (config, mut injected, listener) = scan_setup(dir.path(), scanned.path())?;
+    injected.update.answer = disabled_then(config.clone(), injected.update.answer);
+    let received = crate::av_scan::replying(listener, crate::av_scan::OK_REPLY);
+    run_linux_with(&config, TWO, &|_| Box::pin(async {}), no_systemctl, std::future::pending(), injected).await?;
+    assert_eq!(applied_reloads(dir.path()), BOTH_RELOADS);
+    let outcome = scan_outcomes(dir.path());
+    assert_eq!(outcome.len(), 1);
+    assert!(outcome.iter().all(|line| line.contains("\"reason\":\"av_disabled\"")), "{outcome:?}");
+    assert!(received.try_recv().is_err());
+    Ok(())
+}
+
+
+/// The outcome lines of the scan, waited for: the thread of an admitted scan can outlive the run.
+fn scan_outcomes(dir: &std::path::Path) -> Vec<String> {
+    let written = (0..DEPLOY_LINE_POLLS).any(|_| {
+        let present = !spool_lines_of(dir, "\"av_scan\"").is_empty();
+        if !present {
+            std::thread::sleep(DEPLOY_LINE_POLL);
+        }
+        present
+    });
+    tracing::info!(written, "scan outcome");
+    spool_lines_of(dir, "\"av_scan\"")
 }
 
 

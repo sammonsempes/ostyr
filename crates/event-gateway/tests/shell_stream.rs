@@ -7,7 +7,9 @@ mod nats_stub;
 mod shell_support;
 
 
-use agent_channel::model::{AgentCloseReason, Identity, ShellEnd, ShellInput, ShellSinkEvent, MAX_SHELL_FRAME_BYTES, MAX_SHELL_SESSIONS};
+use agent_channel::model::{
+    AgentCloseReason, Identity, ShellEnd, ShellInput, ShellSinkEvent, MAX_SHELL_FRAME_BYTES, MAX_SHELL_SESSIONS, SHELL_OUTBOUND_CAPACITY,
+};
 use agent_channel::types::ShellInputStream;
 use agent_command::shell_frame::MAX_SHELL_FRAME_BYTES as AGENT_COMMAND_FRAME_BYTES;
 use async_nats::{Event, HeaderMap, Message, StatusCode, Subject};
@@ -16,7 +18,7 @@ use common::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::ReloadContext;
 use event_gateway::error::GatewayError;
-use event_gateway::model::{Gateway, GatewaySettings, Pulse, RefusalCounts, ShellStop};
+use event_gateway::model::{Gateway, GatewaySettings, Pulse, RefusalCounts, ShellConnection, ShellEntry, ShellStop};
 use event_gateway::publish::refusal_counts;
 use event_gateway::session::{new_gateway, settings_of};
 use event_gateway::settings::open_settings;
@@ -25,7 +27,7 @@ use event_gateway::shell_stream::{
     attached_client, checked_input, connection_is_fresh, count_stop, end_reason, forward_pulse, lookup_session, next_pulse, note_shell_event,
     open_input, publish_output, register_session, session_id_is_token, shell_connection, shell_message, shell_sink, shell_source, shell_subject,
     stop_reason, END_AGENT_ERROR, END_AGENT_EXITED, END_BAD_MESSAGE, END_BUDGET, END_DEAD, END_DROPPED, END_LIFETIME, END_MALFORMED, END_OVERSIZED,
-    END_PLATFORM_DEAD, END_SEND_TIMEOUT, END_TRANSPORT, KIND_ATTACHED, KIND_END, KIND_FRAME, SHELL_CLIENT_CAPACITY, SHELL_IN_PREFIX,
+    END_PLATFORM_DEAD, END_SEND_TIMEOUT, END_TRANSPORT, KIND_ATTACHED, KIND_END, KIND_FRAME, KIND_TAKEN, SHELL_CLIENT_CAPACITY, SHELL_IN_PREFIX,
     SHELL_OUT_PREFIX, SHELL_PLATFORM_DEAD_SECONDS, SHELL_SUBSCRIPTION_CAPACITY,
 };
 use futures_util::{FutureExt, StreamExt};
@@ -34,13 +36,15 @@ use shell_support::deliver_to_subscribers;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::task::{unconstrained, JoinHandle};
+use tokio::time::{timeout, Instant};
 
 
 const HANG_GUARD: Duration = Duration::from_secs(120);
@@ -140,6 +144,26 @@ const PINNED_DEAD_SECONDS: u64 = 60;
 
 
 const DEAD_MARGIN: u64 = 10;
+
+
+/// The deadline of a receipt is `publish_timeout_ms`; this much more on a paused clock is another deadline.
+const DEADLINE_MARGIN: Duration = Duration::from_secs(1);
+
+
+const OTHER_SESSION: &str = "s2";
+
+
+const MARKER_SUBJECT: &str = "shell.out.lab.agent-1.marker";
+
+
+const PASTED_MESSAGES: usize = 200;
+
+
+/// One byte, a typical chunk, and a whole frame.
+const PASTED_SIZES: [usize; 3] = [1, 700, MAX_SHELL_FRAME_BYTES];
+
+
+const BYTE_VALUES: usize = 251;
 
 
 struct Rig {
@@ -736,24 +760,35 @@ async fn a_mark_that_never_comes_waits_and_a_failed_one_refuses() -> TestResult 
 
 #[tokio::test]
 async fn pulses_end_the_session_or_hand_the_frame_over() -> TestResult {
-    let rig = rig_text(&engine_text(1, ""))?;
+    let stub = start_stub(None, |_| {})?;
+    let rig = rig(&stub)?;
+    let (live, entry) = unpumped(&rig).await?;
     let (sender, mut receiver) = mpsc::channel(TWO_MESSAGES);
     let refusals = &rig.gateway.refusals;
-    assert_eq!(forward_pulse(refusals, &sender, Pulse::Silent).await, Err(ShellStop::PlatformDead));
-    assert_eq!(forward_pulse(refusals, &sender, Pulse::Closed).await, Err(ShellStop::NatsFailed));
-    assert_eq!(forward_pulse(refusals, &sender, Pulse::Disconnected).await, Err(ShellStop::NatsFailed));
     assert_eq!(
-        forward_pulse(refusals, &sender, Pulse::Message(message(vec![BAD_KIND, 1]))).await,
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Silent).await,
+        Err(ShellStop::PlatformDead)
+    );
+    assert_eq!(
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Closed).await,
+        Err(ShellStop::NatsFailed)
+    );
+    assert_eq!(
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Disconnected).await,
+        Err(ShellStop::NatsFailed)
+    );
+    assert_eq!(
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Message(message(vec![BAD_KIND, 1]))).await,
         Err(ShellStop::BadMessage)
     );
     assert_eq!(
-        forward_pulse(refusals, &sender, Pulse::Message(message(frame_of(FIRST_TEXT)))).await,
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Message(message(frame_of(FIRST_TEXT)))).await,
         Ok(())
     );
     assert_eq!(receiver.recv().await, Some(ShellInput::Data(FIRST_TEXT.to_vec())));
     drop(receiver);
     assert_eq!(
-        forward_pulse(refusals, &sender, Pulse::Message(message(frame_of(FIRST_TEXT)))).await,
+        forward_pulse(refusals, &live, &entry, &sender, Pulse::Message(message(frame_of(FIRST_TEXT)))).await,
         Err(ShellStop::Detached)
     );
     assert_eq!(counts(&rig).shell_bytes_in, FIRST_TEXT.len() as u64);
@@ -813,8 +848,8 @@ async fn subscribe_and_mark_errors_become_fixed_gateway_errors() -> TestResult {
 }
 
 
-#[tokio::test]
-async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> TestResult {
+/// A server that answers the first PING and never reads again.
+async fn stalled_server() -> io::Result<(u16, JoinHandle<io::Result<()>>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
@@ -829,9 +864,17 @@ async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> Test
             seen.extend_from_slice(chunk.get(..read).ok_or(io::Error::other("range"))?);
         }
         socket.write_all(b"PONG\r\n").await?;
-        tokio::time::sleep(HANG_GUARD).await;
-        Ok::<(), io::Error>(())
+        std::future::pending::<()>().await;
+        drop(socket);
+        Ok(())
     });
+    Ok((port, server))
+}
+
+
+#[tokio::test]
+async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> TestResult {
+    let (port, server) = stalled_server().await?;
     let rig = rig_text(&engine_text(port, ""))?;
     let connection = timeout(
         HANG_GUARD,
@@ -849,5 +892,251 @@ async fn the_shell_connection_queues_at_most_the_small_client_capacity() -> Test
     }
     server.abort();
     assert!(accepted < CAPACITY_MARGIN * SHELL_CLIENT_CAPACITY, "{accepted} frames were queued");
+    Ok(())
+}
+
+
+fn subject(direction: &str, session: &str) -> String {
+    format!("shell.{direction}.lab.agent-1.{session}")
+}
+
+
+/// What the gateway published on one subject, in order.
+fn sent_on(state: &StubState, wanted: &str) -> Vec<Vec<u8>> {
+    state
+        .published
+        .iter()
+        .filter(|sent| sent.subject == wanted)
+        .map(|sent| sent.payload.clone())
+        .collect()
+}
+
+
+fn receipts(state: &StubState, session: &str) -> usize {
+    sent_on(state, &subject("out", session))
+        .iter()
+        .filter(|body| body.as_slice() == [KIND_TAKEN])
+        .count()
+}
+
+
+fn send(stub: &Stub, session: &str, frame: &[u8]) -> TestResult {
+    let message = shell_message(KIND_FRAME, frame);
+    assert_eq!(deliver_to_subscribers(stub, &subject("in", session), None, &message)?, 1);
+    Ok(())
+}
+
+
+async fn next_frame(inputs: &mut ShellInputStream) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    match timeout(HANG_GUARD, inputs.next()).await? {
+        Some(ShellInput::Data(frame)) => Ok(frame),
+        _other => Err("no frame came".into()),
+    }
+}
+
+
+/// The parts of one session with no pump: the test hands the pulses over itself.
+async fn unpumped(rig: &Rig) -> Result<(Arc<ShellConnection>, Arc<ShellEntry>), GatewayError> {
+    let connection = shell_connection(&rig.gateway, &settings_of(&rig.gateway)).await?;
+    let (entry, _subject_in) = register_session(&rig.gateway, &identity(), SESSION)?;
+    Ok((connection, entry))
+}
+
+
+fn pulse(frame: &[u8]) -> Pulse {
+    Pulse::Message(message(frame_of(frame)))
+}
+
+
+#[tokio::test]
+async fn a_receipt_follows_each_message_handed_over() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let rig = rig(&stub)?;
+    let (connection, entry) = unpumped(&rig).await?;
+    let (sender, mut held) = mpsc::channel(1);
+    sender.send(ShellInput::Data(b"in the way".to_vec())).await?;
+    let mut handing = Box::pin(forward_pulse(&rig.gateway.refusals, &connection, &entry, &sender, pulse(b"first")));
+    assert!((&mut handing).now_or_never().is_none());
+    connection.client.publish(MARKER_SUBJECT, Bytes::new()).await?;
+    until(&stub, |state| !sent_on(state, MARKER_SUBJECT).is_empty()).await?;
+    assert!(sent_on(&lock(&stub.hub), &subject("out", SESSION)).is_empty());
+    assert_eq!(held.recv().await, Some(ShellInput::Data(b"in the way".to_vec())));
+    assert_eq!(timeout(HANG_GUARD, handing).await?, Ok(()));
+    assert_eq!(held.recv().await, Some(ShellInput::Data(b"first".to_vec())));
+    until(&stub, |state| receipts(state, SESSION) == 1).await?;
+    drop(held);
+    let gone = forward_pulse(&rig.gateway.refusals, &connection, &entry, &sender, pulse(b"nobody")).await;
+    assert_eq!(gone, Err(ShellStop::Detached));
+    connection.client.publish(MARKER_SUBJECT, Bytes::new()).await?;
+    until(&stub, |state| sent_on(state, MARKER_SUBJECT).len() == TWO_MESSAGES).await?;
+    assert_eq!(receipts(&lock(&stub.hub), SESSION), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_pump_answers_every_message_with_one_receipt() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let rig = rig(&stub)?;
+    let mut inputs = attached_as(&stub, &rig, OTHER_SESSION).await?;
+    for frame in [b"one".as_slice(), b"two", b"three"] {
+        send(&stub, OTHER_SESSION, frame)?;
+        assert_eq!(next_frame(&mut inputs).await?, frame);
+    }
+    let refused = shell_message(KIND_TAKEN, b"x");
+    assert_eq!(deliver_to_subscribers(&stub, &subject("in", OTHER_SESSION), None, &refused)?, 1);
+    assert_eq!(timeout(HANG_GUARD, inputs.next()).await?, None);
+    until(&stub, |state| {
+        sent_on(state, &subject("out", OTHER_SESSION)).contains(&vec![KIND_END, END_BAD_MESSAGE])
+    })
+    .await?;
+    assert_eq!(
+        sent_on(&lock(&stub.hub), &subject("out", OTHER_SESSION)),
+        [
+            vec![KIND_ATTACHED],
+            vec![KIND_TAKEN],
+            vec![KIND_TAKEN],
+            vec![KIND_TAKEN],
+            vec![KIND_END, END_BAD_MESSAGE]
+        ]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_message_gets_no_receipt() -> TestResult {
+    let stub = start_stub(None, |_| {})?;
+    let rig = rig(&stub)?;
+    let headers = Some("NATS/1.0\r\nX-A: b\r\n\r\n".to_owned());
+    let refused = [
+        ("headed", headers, shell_message(KIND_FRAME, b"x")),
+        ("kind", None, shell_message(KIND_TAKEN, b"x")),
+        ("oversized", None, shell_message(KIND_FRAME, &vec![0; MAX_SHELL_FRAME_BYTES + 1])),
+    ];
+    for (session, headed, message) in refused {
+        let mut inputs = attached_as(&stub, &rig, session).await?;
+        assert_eq!(deliver_to_subscribers(&stub, &subject("in", session), headed, &message)?, 1);
+        assert_eq!(timeout(HANG_GUARD, inputs.next()).await?, None);
+        let subject_out = subject("out", session);
+        until(&stub, move |state| sent_on(state, &subject_out).len() >= TWO_MESSAGES).await?;
+        assert_eq!(
+            sent_on(&lock(&stub.hub), &subject("out", session)),
+            [vec![KIND_ATTACHED], vec![KIND_END, END_BAD_MESSAGE]]
+        );
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_receipt_that_cannot_leave_ends_the_pump() -> TestResult {
+    let refusing = start_stub(None, |state| state.max_payload = 0)?;
+    let refused = rig(&refusing)?;
+    let (connection, entry) = unpumped(&refused).await?;
+    let (sender, _held) = mpsc::channel(TWO_MESSAGES);
+    let stop = forward_pulse(&refused.gateway.refusals, &connection, &entry, &sender, pulse(b"x")).await;
+    assert_eq!(stop, Err(ShellStop::NatsFailed));
+
+    let (port, server) = stalled_server().await?;
+    let rig = rig_text(&engine_text(port, &format!("ping_interval_ms: {FAR_MS}\n")))?;
+    let stalled = open_shell_connection(&settings_of(&rig.gateway), &rig.gateway.refusals).await?;
+    let frame = Bytes::from(vec![u8::MIN; MAX_SHELL_FRAME_BYTES]);
+    let mut accepted = usize::MIN;
+    while accepted < STALL_CAP
+        && timeout(STALL_PUBLISH, stalled.client.publish(MARKER_SUBJECT, frame.clone()))
+            .await
+            .is_ok()
+    {
+        accepted += 1;
+    }
+    assert!(unconstrained(stalled.client.publish(MARKER_SUBJECT, frame)).now_or_never().is_none());
+    tokio::time::pause();
+    let began = Instant::now();
+    let late = timeout(HANG_GUARD, forward_pulse(&rig.gateway.refusals, &stalled, &entry, &sender, pulse(b"y"))).await;
+    let spent = began.elapsed();
+    tokio::time::resume();
+    server.abort();
+    assert_eq!(late?, Err(ShellStop::NatsFailed));
+    let limit = Duration::from_millis(GENEROUS_MS);
+    assert!(spent >= limit && spent < limit + DEADLINE_MARGIN, "{spent:?}");
+    Ok(())
+}
+
+
+/// The platform's window, read where the platform defines it: this crate does not depend on it.
+fn platform_window() -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../remote-shell/src/frames_model.rs"))?;
+    let value = source
+        .lines()
+        .find_map(|line| line.strip_prefix("pub const INPUT_WINDOW: usize = "))
+        .ok_or("the window is gone")?;
+    Ok(value.trim_end_matches(';').parse()?)
+}
+
+
+fn frame_number(index: usize) -> Vec<u8> {
+    let size = PASTED_SIZES.iter().cycle().nth(index).copied().unwrap_or(1);
+    vec![u8::try_from(index % BYTE_VALUES).unwrap_or(u8::MAX); size]
+}
+
+
+/// Sends message `index` once the window allows it: fewer than `window` messages without a receipt.
+async fn send_paced(stub: &Stub, window: usize, index: usize) -> TestResult {
+    until(stub, move |state| index < receipts(state, SESSION) + window).await?;
+    send(stub, SESSION, &frame_number(index))
+}
+
+
+/// A second session on the same connection: its receipt proves that the gateway has read everything sent before.
+async fn all_read(stub: &Stub, other: &mut ShellInputStream, turn: usize) -> TestResult {
+    send(stub, OTHER_SESSION, b"marker")?;
+    assert_eq!(next_frame(other).await?, b"marker");
+    until(stub, move |state| receipts(state, OTHER_SESSION) == turn).await
+}
+
+
+/// The agent's side stops until the window is closed, then reads all of it, again and again; at last it stops under the worst burst.
+#[tokio::test]
+async fn a_paste_never_overflows_the_real_subscription() -> TestResult {
+    let window = platform_window()?;
+    let stub = start_stub(None, |_| {})?;
+    let rig = rig(&stub)?;
+    let mut inputs = attached_as(&stub, &rig, SESSION).await?;
+    let mut other = attached_as(&stub, &rig, OTHER_SESSION).await?;
+    let slow = || counts(&rig).shell_slow_consumer;
+    let held_back = SHELL_OUTBOUND_CAPACITY + window;
+    let mut turn = usize::MIN;
+    for first in (0..PASTED_MESSAGES).step_by(held_back) {
+        let taken = first + held_back;
+        for index in first..taken {
+            send_paced(&stub, window, index).await?;
+        }
+        turn += 1;
+        all_read(&stub, &mut other, turn).await?;
+        assert_eq!(slow(), 0);
+        assert_eq!(receipts(&lock(&stub.hub), SESSION), first + SHELL_OUTBOUND_CAPACITY);
+        for index in first..taken {
+            assert!(next_frame(&mut inputs).await? == frame_number(index), "message {index}");
+        }
+        until(&stub, move |state| receipts(state, SESSION) == taken).await?;
+    }
+
+    let sent = PASTED_MESSAGES.div_ceil(held_back) * held_back;
+    let before_the_burst = sent + SHELL_OUTBOUND_CAPACITY + window - 1;
+    for index in sent..before_the_burst {
+        send_paced(&stub, window, index).await?;
+    }
+    let all = before_the_burst + TWO_MESSAGES + 1;
+    for index in before_the_burst..all {
+        send(&stub, SESSION, &frame_number(index))?;
+    }
+    all_read(&stub, &mut other, turn + 1).await?;
+    assert_eq!(slow(), 0);
+    for index in sent..all {
+        assert!(next_frame(&mut inputs).await? == frame_number(index), "message {index} of the burst");
+    }
+    until(&stub, move |state| receipts(state, SESSION) == all).await?;
+    assert_eq!(slow(), 0);
     Ok(())
 }

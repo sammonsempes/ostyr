@@ -1,16 +1,34 @@
 //! The one-line file that says which install is running, so that the next start can name an interrupted one.
 
+use crate::deploy_show::INSTALLER_TYPES;
 use crate::deploy_words::WORD_STATE_UNWRITABLE;
-use crate::dispatch::AdminOrder;
-use crate::types::ProtectFn;
+use crate::dispatch::{AdminKind, AdminOrder};
+use crate::error::DeployStateError;
+use crate::types::{LinksFn, OpenFn, ProtectFn};
 use crate::update_install::{rename_in, write_state, StateFiles};
 use crate::update_stage::{entry_exists, remove_if_present};
+use agent_command::action::{valid_winget_id, valid_winget_version};
 use agent_command::model::KeyClass;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
+use sys_windows::types::ProtectedDir;
 use tracing::error;
 
 
 pub const DEPLOY_STATE_FILE: &str = "deploy-state";
+
+
+/// A file no run can be told from; the next one replaces it.
+pub const DEPLOY_BAD_FILE: &str = "deploy-state.bad";
+
+
+/// More than the longest valid line, 320 bytes: two numbers of 20, two words of 9 and 8, an Id of 128, two versions of 64, six spaces and the newline.
+pub const MAX_DEPLOY_STATE_BYTES: u64 = 4_096;
+
+
+/// The three fields that name an order, and the rest of the line.
+const IDENTITY_PARTS: usize = 4;
 
 
 /// Stands for a package that was not installed; never a valid version.
@@ -62,6 +80,82 @@ pub fn deploy_state_text(state: &DeployState) -> String {
 }
 
 
+/// Exactly what `deploy_state_text` writes, every field checked again by its grammar; anything else is none.
+pub fn parse_deploy_state(text: &str) -> Option<DeployState> {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    let parsed = match fields.as_slice() {
+        [_sequence, _class, _issued_at, package, version, installer_type, previous] => Some(DeployState {
+            order: parse_identity(text)?,
+            package: (*package).to_owned(),
+            version: (*version).to_owned(),
+            installer_type: INSTALLER_TYPES.into_iter().find(|word| word == installer_type)?,
+            previous: (*previous != NO_PREVIOUS).then(|| (*previous).to_owned()),
+        }),
+        _ => None,
+    };
+    parsed.filter(|state| deploy_state_text(state) == text && names_are_valid(state))
+}
+
+
+fn names_are_valid(state: &DeployState) -> bool {
+    valid_winget_id(&state.package) && valid_winget_version(&state.version) && state.previous.as_deref().is_none_or(valid_winget_version)
+}
+
+
+/// The order a malformed line still names: its first three fields as they are written, each ended by its space, so that no cut number passes. A deploy is always signed by a key of the sensitive class.
+pub fn parse_identity(text: &str) -> Option<AdminOrder> {
+    let parts: Vec<&str> = text.splitn(IDENTITY_PARTS, ' ').collect();
+    match parts.as_slice() {
+        [sequence, class, issued_at, _rest] if *class == class_word(KeyClass::Sensitive) => Some(AdminOrder {
+            kind: AdminKind::DeployPackage,
+            key_class: KeyClass::Sensitive,
+            sequence: written_number(sequence)?,
+            issued_at: written_number(issued_at)?,
+        }),
+        _ => None,
+    }
+}
+
+
+fn written_number(text: &str) -> Option<u64> {
+    text.parse::<u64>().ok().filter(|number| number.to_string() == text)
+}
+
+
+/// The number of names of an open file.
+#[cfg(windows)]
+pub fn held_links(file: &File) -> io::Result<u64> {
+    sys_windows::secret_file::link_count(file).map(u64::from).map_err(io::Error::other)
+}
+
+
+#[cfg(not(windows))]
+pub fn held_links(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|metadata| metadata.nlink())
+}
+
+
+/// The one read of the file: judged on the handle that is read, one name only, under the cap.
+pub fn read_state_bytes(held: &ProtectedDir, tools: (OpenFn, LinksFn)) -> Result<Vec<u8>, DeployStateError> {
+    let (open, links) = tools;
+    let file = open(&held.path.join(DEPLOY_STATE_FILE)).map_err(DeployStateError::Refused)?;
+    (links(&file)? == 1).then_some(()).ok_or(DeployStateError::Linked)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DEPLOY_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    let within = u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_DEPLOY_STATE_BYTES);
+    within.then_some(bytes).ok_or(DeployStateError::TooLarge)
+}
+
+
+/// Frees the name and keeps what was under it for the administrator; what cannot be renamed stays, and every later order is `state_unwritable`.
+pub fn set_aside_state(held: &ProtectedDir) {
+    if let Err(failure) = rename_in(held, DEPLOY_STATE_FILE, DEPLOY_BAD_FILE) {
+        error!(kind = ?failure.kind(), "the deploy state file was not set aside");
+    }
+}
+
+
 /// Writes the file through the judged directory and never replaces one: the file of an earlier run waits for its report.
 pub fn create_deploy_state(directory: &Path, protect: ProtectFn, state: &DeployState) -> Result<(), &'static str> {
     let held = protect(directory).map_err(|failure| {
@@ -93,10 +187,14 @@ pub fn create_deploy_state(directory: &Path, protect: ProtectFn, state: &DeployS
 pub fn forget_deploy_state(directory: &Path, protect: ProtectFn) {
     match protect(directory) {
         Err(failure) => error!(%failure, "the state directory is refused, the deploy state stays"),
-        Ok(held) => {
-            if let Err(failure) = remove_if_present(&held.path.join(DEPLOY_STATE_FILE)) {
-                error!(kind = ?failure.kind(), "the deploy state file was not deleted");
-            }
-        }
+        Ok(held) => remove_state(&held),
+    }
+}
+
+
+/// Deletes the file of a run that is reported.
+pub fn remove_state(held: &ProtectedDir) {
+    if let Err(failure) = remove_if_present(&held.path.join(DEPLOY_STATE_FILE)) {
+        error!(kind = ?failure.kind(), "the deploy state file was not deleted");
     }
 }

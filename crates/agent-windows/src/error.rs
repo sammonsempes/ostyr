@@ -33,6 +33,20 @@ pub enum DeployRunError {
 }
 
 
+/// Why the state file of a deployment is not read; never a byte of it.
+#[derive(Debug, Error)]
+pub enum DeployStateError {
+    #[error("the deploy state file is refused")]
+    Refused(#[source] sys_windows::types::DirAclError),
+    #[error("the deploy state file cannot be read")]
+    Io(#[from] io::Error),
+    #[error("the deploy state file has another name")]
+    Linked,
+    #[error("the deploy state file is too long")]
+    TooLarge,
+}
+
+
 #[derive(Debug, Error)]
 pub enum DefenderError {
     #[error("the interval is below the 300 second floor")]

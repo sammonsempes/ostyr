@@ -24,7 +24,7 @@ pub const WORD_APPLY_FAILED: &str = "apply_failed";
 pub const WORD_LOCK_BUSY: &str = "lock_busy";
 
 
-/// The install was still running at its deadline and its job was ended.
+/// The install was still running at its deadline, its job was ended and the machine does not show the version healthy: it may still change.
 pub const WORD_INSTALL_DEADLINE: &str = "install_deadline";
 
 
@@ -78,8 +78,20 @@ pub const WORD_HEALTH_VERSION: &str = "health_version";
 pub const WORD_HEALTH_SERVICE: &str = "health_service";
 
 
-/// Every failure word above, checked against the shared list by a test.
-pub const DEPLOY_WORDS: [&str; 19] = [
+/// The service ended before the order did; written at the next start.
+pub const WORD_INTERRUPTED: &str = "interrupted";
+
+
+/// In the audit record only: the state file found at the start is not one this agent wrote whole.
+pub const WORD_STATE_CORRUPT: &str = "state_corrupt";
+
+
+/// In the audit record only, for the rollback: the state file names another run than the one in memory.
+pub const WORD_STATE_MISMATCH: &str = "state_mismatch";
+
+
+/// Every failure word an outcome line may hold, checked against the shared list by a test.
+pub const DEPLOY_WORDS: [&str; 20] = [
     WORD_UNSUPPORTED,
     WORD_BUSY,
     WORD_APPLY_FAILED,
@@ -99,4 +111,5 @@ pub const DEPLOY_WORDS: [&str; 19] = [
     WORD_NEWER_INSTALLED,
     WORD_HEALTH_VERSION,
     WORD_HEALTH_SERVICE,
+    WORD_INTERRUPTED,
 ];

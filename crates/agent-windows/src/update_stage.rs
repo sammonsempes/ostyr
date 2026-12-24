@@ -152,7 +152,7 @@ pub struct UpdateOrder {
 }
 
 
-/// Frees the single update slot at any end of the update thread.
+/// Frees the single update slot at any end of the update thread or of the watch; only `keep_until_end` keeps it.
 pub struct SlotGuard(pub Arc<StageEnv>);
 
 
@@ -160,6 +160,19 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         self.0.slot.store(false, Ordering::SeqCst);
     }
+}
+
+
+/// The slot of an installed update that waits for its verdict; taken before the admin worker exists, so nothing else can hold it.
+pub fn claim_watch(env: &Arc<StageEnv>) -> SlotGuard {
+    env.slot.store(true, Ordering::SeqCst);
+    SlotGuard(Arc::clone(env))
+}
+
+
+/// The slot is never freed again: the previous image is back and the process is about to end.
+pub fn keep_until_end(guard: SlotGuard) {
+    std::mem::forget(guard);
 }
 
 
@@ -832,13 +845,19 @@ pub fn settle_records(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), or
 }
 
 
-/// `settle_records` with the audit record given by the caller.
-pub fn settle_with(sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink), order: AdminOrder, entry: NewEntry, result: Result<(), &'static str>) {
+/// `settle_records` with the audit record given by the caller; true when the outcome line is in the spool.
+pub fn settle_with(
+    sinks: (&AuditLog<File>, &ReloadContext, &OutcomeSink),
+    order: AdminOrder,
+    entry: NewEntry,
+    result: Result<(), &'static str>,
+) -> bool {
     let (audit, _context, outcomes) = sinks;
     let written = audit_logged(audit, entry);
     let line = line_of(outcomes, order, result);
     let appended = append_line(outcomes, line).inspect_err(|loss| note_loss(outcomes, order, loss)).is_ok();
     debug!(written, appended, "order records settled");
+    appended
 }
 
 
