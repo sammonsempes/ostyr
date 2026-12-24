@@ -1,6 +1,8 @@
-use crate::binary::{accepting, edit_then_watch, fake_with, refused_with, run_to_end, serve_then_interrupt, write_site, CLOSED_PORT};
+use crate::binary::{
+    accepting, edit_then_reload, edit_then_watch, fake_with, refused_with, run_to_end, serve_then_interrupt, write_site, CLOSED_PORT,
+};
 use crate::commands::{audit_text, body_of, post, published, site_with_runtime, Site};
-use crate::commands_site::{capture, commands_lines, logged, private_text, public_hex, seed_hex, ROUTINE_ACTIONS};
+use crate::commands_site::{capture, commands_lines, commands_lines_for, logged, private_text, public_hex, seed_hex, ROUTINE_ACTIONS};
 use crate::commands_site::{ROUTINE_KEY_ID, ROUTINE_SEED_BYTE};
 use crate::deployments_site::{EXAMPLE, NAME};
 use crate::types::{TestError, TestResult};
@@ -35,6 +37,9 @@ use tokio::sync::Semaphore;
 
 
 const DEPLOY_SEED_BYTE: u8 = 17;
+
+
+const SECOND_DEPLOY_SEED_BYTE: u8 = 18;
 
 
 const POOL: usize = 4;
@@ -83,12 +88,14 @@ fn deploy_lines(dir: &Path) -> Result<String, TestError> {
     fs::write(
         dir.join("routine-keys.yaml"),
         format!(
-            "keys:\n{}{}",
+            "keys:\n{}{}{}",
             entry(ROUTINE_KEY_ID, "routine", ROUTINE_SEED_BYTE, ROUTINE_ACTIONS),
-            entry("deploy-1", "sensitive", DEPLOY_SEED_BYTE, "[deploy_package]")
+            entry("deploy-1", "sensitive", DEPLOY_SEED_BYTE, "[deploy_package]"),
+            entry("deploy-2", "sensitive", SECOND_DEPLOY_SEED_BYTE, "[deploy_package]")
         ),
     )?;
     private_text(&dir.join("deploy.seed"), &format!("{}\n", seed_hex(DEPLOY_SEED_BYTE)))?;
+    private_text(&dir.join("deploy2.seed"), &format!("{}\n", seed_hex(SECOND_DEPLOY_SEED_BYTE)))?;
     fs::write(dir.join("deployments.yaml"), EXAMPLE)?;
     Ok(format!(
         "  {SETTING_DEPLOY_SEED_FILE}: {}\n  {SETTING_DEPLOY_KEY_ID}: deploy-1\n",
@@ -253,6 +260,55 @@ fn the_served_binary_takes_the_first_file_at_start_and_a_changed_one_without_a_r
     let next = digest_of(&changed)?;
     let audit = edit_then_watch(&module_file, &|| Ok(fs::write(&file, &changed)?), &next)?;
     assert!(audit.contains(&digest_of(EXAMPLE)?), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_reloads_the_deploy_pair_on_sighup_without_a_restart() -> TestResult {
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let nats = crate::nats_stub::start_stub(None, |_| {})?;
+    let dir = tempfile::tempdir()?;
+    let lines = format!(
+        "{}{}{}",
+        commands_lines_for(dir.path(), nats.port)?,
+        deploy_lines(dir.path())?,
+        file_line(dir.path())
+    );
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, MODULES, &lines)?;
+    let edit = || -> TestResult {
+        let text = fs::read_to_string(&module_file)?
+            .replace(
+                &format!("{SETTING_DEPLOY_KEY_ID}: deploy-1"),
+                &format!("{SETTING_DEPLOY_KEY_ID}: deploy-2"),
+            )
+            .replace("deploy.seed", "deploy2.seed");
+        Ok(fs::write(&module_file, text)?)
+    };
+    let second = public_hex(SECOND_DEPLOY_SEED_BYTE);
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, &second))?;
+    assert!(audit.contains("config.reload") && audit.contains("deploy-2"), "{audit}");
+    Ok(())
+}
+
+
+#[test]
+fn every_route_of_a_sensitive_module_is_sensitive() -> TestResult {
+    for module in [
+        Module::Vulnerabilities,
+        Module::RemoteShell,
+        Module::Posture,
+        Module::Commands,
+        Module::Events,
+        Module::Metrics,
+        Module::Cost,
+        Module::RemoteDesktop,
+        Module::Deployments,
+    ] {
+        let access = module_access(module);
+        assert!(!access.is_empty(), "{module:?}");
+        assert!(access.values().all(|rule| rule.sensitive), "{module:?}");
+    }
     Ok(())
 }
 
