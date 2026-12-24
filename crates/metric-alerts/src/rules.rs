@@ -1,6 +1,8 @@
 use crate::baseline::season_seconds;
 use crate::error::RuleError;
 use crate::model::{Capacity, Condition, Direction, Rule, RuleFile};
+use crate::round::MAX_ROUND_STATES;
+use crate::sets::{set_fault, MAX_SETS_PER_RULE};
 use crate::token::is_token;
 use crate::types::Labels;
 use core_config::error::ConfigError;
@@ -82,6 +84,11 @@ pub fn validate_rule_file(rule_file: &RuleFile, file: &str) -> Result<(), RuleEr
             file: file.to_string(),
             count: rule_file.rules.len(),
         })?;
+    let states = states_of(rule_file);
+    (states <= MAX_ROUND_STATES).then_some(()).ok_or_else(|| RuleError::TooManyStates {
+        file: file.to_string(),
+        states,
+    })?;
     rule_file
         .rules
         .iter()
@@ -96,6 +103,16 @@ pub fn validate_rule_file(rule_file: &RuleFile, file: &str) -> Result<(), RuleEr
 }
 
 
+/// The most alert states a round can hold for the file: a rule with `for_each` counts for every set it may watch.
+pub fn states_of(rule_file: &RuleFile) -> usize {
+    rule_file
+        .rules
+        .iter()
+        .map(|rule| if rule.for_each.is_some() { MAX_SETS_PER_RULE } else { 1 })
+        .sum()
+}
+
+
 pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
     let checks = [
         ("id", is_token(&rule.id)),
@@ -107,11 +124,12 @@ pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
         ("close_after", rule.close_after <= MAX_DURATION_SECONDS),
         ("condition", condition_ok(&rule.condition)),
     ];
-    checks.iter().find(|check| !check.1).map_or(Ok(()), |check| {
+    let broken = checks.iter().find(|check| !check.1).map(|check| check.0);
+    broken.or_else(|| set_fault(rule)).map_or(Ok(()), |field| {
         Err(RuleError::Invalid {
             file: file.to_string(),
             rule: rule.id.clone(),
-            field: check.0,
+            field,
         })
     })
 }

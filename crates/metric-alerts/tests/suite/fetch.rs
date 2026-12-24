@@ -2,12 +2,12 @@ use crate::common::types::TestResult;
 use crate::hold::{endless, half_reply, release_and_join, stall};
 use crate::stub::reply;
 use metric_alerts::fetch::{
-    agent_for, class_text, default_timeout_ms, escape_param, fetch_points, left_of, load_fetch_settings, parse_line, parse_points, read_key,
-    read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket, NonFiniteKind,
-    DEFAULT_TIMEOUT_MS, MAX_CA_BYTES, MAX_FETCH_BYTES, MAX_FETCH_POINTS, MAX_TIMEOUT_MS, MAX_USER_BYTES,
+    agent_for, class_text, default_timeout_ms, escape_param, fetch_points, fetch_sets, left_of, load_fetch_settings, parse_line, parse_points,
+    read_key, read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket,
+    NonFiniteKind, DEFAULT_TIMEOUT_MS, MAX_CA_BYTES, MAX_FETCH_BYTES, MAX_FETCH_POINTS, MAX_TIMEOUT_MS, MAX_USER_BYTES,
 };
 use metric_alerts::model::{Condition, Direction, Rule, Severity};
-use metric_alerts::query::{parse_tenant_id, rule_sql, MetricQuery};
+use metric_alerts::query::{parse_tenant_id, rule_sql, MetricQuery, SetQuery};
 use metric_alerts::types::FetchResult;
 use siem_ingest::error::InsertClass;
 use siem_schema::metrics::MetricsRetention;
@@ -50,6 +50,9 @@ const THREE: usize = 3;
 
 
 const TWO: usize = 2;
+
+
+const FIVE: usize = 5;
 
 
 const CLASS_COUNT: usize = 5;
@@ -155,6 +158,7 @@ fn query() -> Result<MetricQuery, Box<dyn Error>> {
         id: "r".to_string(),
         metric: "disk.used".to_string(),
         selector,
+        for_each: None,
         condition: Condition::Threshold {
             direction: Direction::Above,
             threshold: THRESHOLD,
@@ -319,6 +323,44 @@ fn three_rows_are_parsed() -> TestResult {
 }
 
 
+/// The reply of ClickHouse 26.8 to the data query of a rule with `for_each: [host.id, mountpoint]`, saved on the lab.
+const REAL_SET_ROWS: &str = include_str!("../fixtures/clickhouse_set_rows.tsv");
+
+
+const DISK_CHARACTERS: usize = 64;
+
+
+#[test]
+fn a_real_reply_about_sets_is_read_with_the_label_columns_of_the_query() -> TestResult {
+    let (bound, port) = listener()?;
+    let server = reply(bound, OK, "", REAL_SET_ROWS.as_bytes().to_vec());
+    let config = settings(port);
+    let asked = SetQuery {
+        query: query()?,
+        label_columns: TWO,
+    };
+    let data = fetch_sets(&agent_for(&config)?, &config, PASSWORD, &asked, LONG)?;
+    server.join().map_err(|_| "server panicked")??;
+    let disks = "\u{1F4BE}".repeat(DISK_CHARACTERS);
+    let mounts = [
+        "%41",
+        "/",
+        "/srv/100%",
+        "C:\\data",
+        "a\tb\nc",
+        "host.id=x <script>",
+        "it's \"quoted\"",
+        disks.as_str(),
+    ];
+    let wanted: Vec<Vec<String>> = mounts.iter().map(|mount| vec!["pc01".to_owned(), (*mount).to_owned()]).collect();
+    assert_eq!(data.keys().cloned().collect::<Vec<_>>(), wanted);
+    let non_finite: usize = data.values().map(|series| series.non_finite.len()).sum();
+    let finite: usize = data.values().map(|series| series.points.len()).sum();
+    assert_eq!((finite, non_finite), (FIVE, THREE));
+    Ok(())
+}
+
+
 #[test]
 fn an_empty_reply_is_an_empty_series() -> TestResult {
     let (bound, port) = listener()?;
@@ -451,7 +493,8 @@ fn malformed_lines_fail_the_whole_fetch_counted_by_kind() -> TestResult {
             columns: THREE,
             timestamp: TWO,
             value: 1,
-            non_finite: THREE
+            non_finite: THREE,
+            label: 0
         }
     );
     let text = FetchError::Malformed(faults).to_string();

@@ -1,4 +1,5 @@
 use crate::common::types::TestResult;
+use crate::fetches::only;
 use core_audit::log::open_file_log;
 use core_config::error::ConfigError;
 use core_config::parse::parse_document;
@@ -222,6 +223,7 @@ pub fn rule_with(condition: Condition) -> Rule {
         id: "cpu-baseline".to_owned(),
         metric: "host.cpu".to_owned(),
         selector: BTreeMap::from([("host".to_owned(), "web'`\n{x:String}".to_owned())]),
+        for_each: None,
         condition,
         hold_for: HOLD,
         close_after: HOUR,
@@ -618,7 +620,7 @@ pub fn round_of(
         &tenant_scope(TENANT_A)?,
         now,
         &MetricsRetention::default(),
-        fetch,
+        only(fetch),
         states,
     )?)
 }

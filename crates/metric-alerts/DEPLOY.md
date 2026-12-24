@@ -2,7 +2,7 @@
 
 Written for whoever writes the unit file.
 
-Stages of one pass run in sequence and the stop flag is read before each tenant, each fetch and the store, so the bound below is the sum of the stages (an upper bound; the real worst case is the largest stage). `recover_states` has no stop check between its statements (one per absence rule, at most `MAX_ROUND_STATES`), the store is at most `MAX_RULES / MAX_ALERTS_PER_INSERT` rounded up statements, the fetch is one `timeout_ms`, and the connection of the pass is cut at `connect_timeout_secs`. Pinned from the consts in `tests/stop_bound.rs`.
+Stages of one pass run in sequence and the stop flag is read before each tenant, each fetch and the store, so the bound below is the sum of the stages (an upper bound; the real worst case is the largest stage). `recover_states` has no stop check between its statements (one per absence rule, at most `MAX_ROUND_STATES`), the store is at most `MAX_ROUND_STATES / MAX_ALERTS_PER_INSERT` rounded up statements (a round stores at most one firing for each state it holds, and a rule with `for_each` counts for 200 states), the fetch is one `timeout_ms` (a rule with `for_each` sends two queries, the stop flag is read before each), and the connection of the pass is cut at `connect_timeout_secs`. Pinned from the consts in `tests/stop_bound.rs`.
 
 stop >= connect_timeout_secs + 1000 x (2 x statement_timeout_secs + 5) + timeout_ms / 1000 + 2 x (2 x statement_timeout_secs + 5)
 

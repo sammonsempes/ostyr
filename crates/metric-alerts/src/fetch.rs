@@ -1,9 +1,10 @@
-use crate::query::MetricQuery;
-use crate::types::{ElapsedFn, Point};
+use crate::query::{MetricQuery, SetQuery};
+use crate::types::{ElapsedFn, Point, SetSeries};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_pg::error::PgError;
 use core_pg::password::{read_limited, read_password};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, new_agent, KEY_HEADER, USER_HEADER};
 use siem_ingest::error::{InsertClass, InsertError, SettingsError as UrlError};
@@ -11,6 +12,7 @@ use siem_ingest::reader_profile::{
     changed_statement, is_database_name, pin_clause, profile_refused, read_changed_bytes, url_settings, violations, MAX_DATABASE_BYTES,
 };
 use siem_ingest::settings::{check_url, is_loopback_http};
+use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
@@ -53,6 +55,7 @@ pub struct LineFaults {
     pub timestamp: usize,
     pub value: usize,
     pub non_finite: usize,
+    pub label: usize,
 }
 
 
@@ -62,6 +65,7 @@ pub enum LineFault {
     Timestamp,
     Value,
     NonFinite,
+    Label,
 }
 
 
@@ -117,8 +121,8 @@ pub enum FetchError {
     #[error("the reply holds more than {MAX_FETCH_POINTS} rows")]
     TooManyPoints,
     #[error(
-        "the reply is malformed: {} wrong column count, {} bad timestamp, {} bad value, {} non-finite value",
-        .0.columns, .0.timestamp, .0.value, .0.non_finite
+        "the reply is malformed: {} wrong column count, {} bad timestamp, {} bad value, {} non-finite value, {} bad label",
+        .0.columns, .0.timestamp, .0.value, .0.non_finite, .0.label
     )]
     Malformed(LineFaults),
     #[error("the service is stopping, no query was sent")]
@@ -296,30 +300,54 @@ pub fn count_fault(faults: LineFaults, fault: LineFault) -> LineFaults {
             non_finite: faults.non_finite + 1,
             ..faults
         },
+        LineFault::Label => LineFaults {
+            label: faults.label + 1,
+            ..faults
+        },
     }
 }
 
 
+/// The first `label_columns` columns are label texts as `encodeURLComponent` writes them; the rest is the bucket.
+pub fn split_labels(line: &str, label_columns: usize) -> Result<(Vec<String>, &str), LineFault> {
+    let mut columns = line.splitn(label_columns + 1, '\t');
+    let labels = columns
+        .by_ref()
+        .take(label_columns)
+        .map(|text| {
+            percent_decode_str(text)
+                .decode_utf8()
+                .map(Cow::into_owned)
+                .map_err(|_fault| LineFault::Label)
+        })
+        .collect::<Result<Vec<String>, LineFault>>()?;
+    columns.next().map(|rest| (labels, rest)).ok_or(LineFault::Columns)
+}
+
+
+/// One line of a reply added to the series of its labels.
+pub fn add_line(data: &mut SetSeries, line: &str, label_columns: usize) -> Result<(), LineFault> {
+    let (labels, rest) = split_labels(line, label_columns)?;
+    let parsed = parse_bucket(rest)?;
+    let series = data.entry(labels).or_default();
+    match parsed {
+        Ok(point) => series.points.push(point),
+        Err(bucket) => series.non_finite.push(bucket),
+    }
+    Ok(())
+}
+
+
 /// Past `MAX_FETCH_POINTS` rows the fetch fails; a malformed line fails it whole, a non-finite token is a named bucket.
-pub fn parse_points(text: &str) -> Result<SeriesData, FetchError> {
+pub fn parse_sets(text: &str, label_columns: usize) -> Result<SetSeries, FetchError> {
     if text.lines().count() > MAX_FETCH_POINTS {
         Err(FetchError::TooManyPoints)
     } else {
-        let (data, faults) =
-            text.lines().map(parse_bucket).fold(
-                (SeriesData::default(), LineFaults::default()),
-                |(mut data, faults), parsed| match parsed {
-                    Ok(Ok(point)) => {
-                        data.points.push(point);
-                        (data, faults)
-                    }
-                    Ok(Err(bucket)) => {
-                        data.non_finite.push(bucket);
-                        (data, faults)
-                    }
-                    Err(fault) => (data, count_fault(faults, fault)),
-                },
-            );
+        let mut data = SetSeries::new();
+        let faults = text
+            .lines()
+            .filter_map(|line| add_line(&mut data, line, label_columns).err())
+            .fold(LineFaults::default(), count_fault);
         if faults == LineFaults::default() {
             Ok(data)
         } else {
@@ -329,15 +357,31 @@ pub fn parse_points(text: &str) -> Result<SeriesData, FetchError> {
 }
 
 
+/// The one series of a reply without label columns; no row is an empty series.
+pub fn only_series(data: SetSeries) -> SeriesData {
+    data.into_values().next().unwrap_or(SeriesData::from(Vec::new()))
+}
+
+
+pub fn parse_points(text: &str) -> Result<SeriesData, FetchError> {
+    parse_sets(text, 0).map(only_series)
+}
+
+
 /// At most `MAX_FETCH_BYTES + 1` bytes are ever buffered; a longer body is refused, never cut.
-pub fn read_points<Source: Read>(reader: Source) -> Result<SeriesData, FetchError> {
+pub fn read_sets<Source: Read>(reader: Source, label_columns: usize) -> Result<SetSeries, FetchError> {
     let mut bytes = Vec::new();
     reader.take(MAX_FETCH_BYTES + 1).read_to_end(&mut bytes).map_err(FetchError::Body)?;
     if bytes.len() as u64 > MAX_FETCH_BYTES {
         Err(FetchError::TooLarge)
     } else {
-        parse_points(&String::from_utf8_lossy(&bytes))
+        parse_sets(&String::from_utf8_lossy(&bytes), label_columns)
     }
+}
+
+
+pub fn read_points<Source: Read>(reader: Source) -> Result<SeriesData, FetchError> {
+    read_sets(reader, 0).map(only_series)
 }
 
 
@@ -400,6 +444,25 @@ pub fn check_profile(agent: &Agent, settings: &FetchSettings, password: &str, re
 
 
 /// The settings check, then the query with its pins in its own `SETTINGS` clause, both under `remaining` measured by `elapsed`. The server's own message is never read.
+pub fn request_sets_timed(
+    agent: &Agent,
+    settings: &FetchSettings,
+    password: &str,
+    (query, label_columns): (&MetricQuery, usize),
+    remaining: Duration,
+    elapsed: &ElapsedFn,
+) -> Result<SetSeries, FetchError> {
+    check_profile(agent, settings, password, left_of(remaining, elapsed)?)?;
+    let pins = pin_clause(&[], MAX_FETCH_POINTS as u64 + 1);
+    let statement = format!("{}{pins}{FORMAT_SUFFIX}", query.sql.trim_end());
+    let response = send_statement(agent, settings, password, &statement, &query.params, left_of(remaining, elapsed)?)?;
+    match classify_reply(response.status(), exception_code(response.headers())) {
+        Some(class) => Err(FetchError::Failed(class)),
+        None => read_sets(response.into_body().into_reader(), label_columns),
+    }
+}
+
+
 pub fn request_points_timed(
     agent: &Agent,
     settings: &FetchSettings,
@@ -408,14 +471,7 @@ pub fn request_points_timed(
     remaining: Duration,
     elapsed: &ElapsedFn,
 ) -> Result<SeriesData, FetchError> {
-    check_profile(agent, settings, password, left_of(remaining, elapsed)?)?;
-    let pins = pin_clause(&[], MAX_FETCH_POINTS as u64 + 1);
-    let statement = format!("{}{pins}{FORMAT_SUFFIX}", query.sql.trim_end());
-    let response = send_statement(agent, settings, password, &statement, &query.params, left_of(remaining, elapsed)?)?;
-    match classify_reply(response.status(), exception_code(response.headers())) {
-        Some(class) => Err(FetchError::Failed(class)),
-        None => read_points(response.into_body().into_reader()),
-    }
+    request_sets_timed(agent, settings, password, (query, 0), remaining, elapsed).map(only_series)
 }
 
 
@@ -431,7 +487,17 @@ pub fn request_points(
 }
 
 
-/// The query's own params, escaped and unchanged, so its `tenant` parameter is the only tenant filter; a failure is logged with its fixed text.
+/// A failure is logged with its fixed text, the outcome passed on unchanged.
+pub fn logged<Reply>(outcome: Result<Reply, FetchError>) -> Result<Reply, FetchError> {
+    if let Err(error) = &outcome {
+        let text = error.to_string();
+        warn!("metric fetch failed: {text}");
+    }
+    outcome
+}
+
+
+/// The query's own params, escaped and unchanged, so its `tenant` parameter is the only tenant filter.
 pub fn fetch_points(
     agent: &Agent,
     settings: &FetchSettings,
@@ -439,12 +505,15 @@ pub fn fetch_points(
     query: &MetricQuery,
     remaining: Duration,
 ) -> Result<SeriesData, FetchError> {
-    let outcome = request_points(agent, settings, password, query, remaining);
-    if let Err(error) = &outcome {
-        let text = error.to_string();
-        warn!("metric fetch failed: {text}");
-    }
-    outcome
+    logged(request_points(agent, settings, password, query, remaining))
+}
+
+
+/// Like `fetch_points`, for a query over label sets.
+pub fn fetch_sets(agent: &Agent, settings: &FetchSettings, password: &str, asked: &SetQuery, remaining: Duration) -> Result<SetSeries, FetchError> {
+    let started = Instant::now();
+    let rows = (&asked.query, asked.label_columns);
+    logged(request_sets_timed(agent, settings, password, rows, remaining, &|| started.elapsed()))
 }
 
 

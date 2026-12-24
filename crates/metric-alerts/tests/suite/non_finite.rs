@@ -1,4 +1,5 @@
 use crate::common::types::TestResult;
+use crate::fetches::only;
 use core_pg::scope::tenant_scope;
 use metric_alerts::fetch::{NonFiniteBucket, NonFiniteKind, SeriesData};
 use metric_alerts::model::{Capacity, Condition, Direction, Rule, RuleFile, Severity};
@@ -91,6 +92,7 @@ fn rule(id: &str, condition: Condition) -> Rule {
         id: id.to_owned(),
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
+        for_each: None,
         condition,
         hold_for: 0,
         close_after: STEP,
@@ -155,7 +157,7 @@ fn round(
         &scope,
         now,
         &MetricsRetention::default(),
-        fetch,
+        only(fetch),
         states,
     )?)
 }

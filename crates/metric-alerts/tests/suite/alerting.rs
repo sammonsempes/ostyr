@@ -139,6 +139,16 @@ fn firing_maps_to_an_alert() -> TestResult {
 
 
 #[test]
+fn the_host_is_the_asset_label_else_the_host_id_label() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let host_named = |labels: &[(&str, &str)]| alert_of(&scope, &firing(&scope, "r", labels, SINCE), NOW).and_then(|alert| alert.host_name);
+    assert_eq!(host_named(&[("host.id", "pc01")]).as_deref(), Some("pc01"));
+    assert_eq!(host_named(&[("asset", "web-1"), ("host.id", "pc01")]).as_deref(), Some("web-1"));
+    Ok(())
+}
+
+
+#[test]
 fn no_asset_label_means_no_host() -> TestResult {
     let scope = tenant_scope("acme")?;
     let alert = alert_of(&scope, &firing(&scope, "r", &[], SINCE), NOW).ok_or("no alert")?;

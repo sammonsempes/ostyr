@@ -9,8 +9,9 @@ use crate::fingerprint::fingerprint;
 use crate::model::{Condition, Rule, RuleFile};
 use crate::query::{baseline_sql, capacity_sql, rule_sql};
 use crate::recover::{held_since, needs_recovery};
+use crate::sets::{read_sets, set_state};
 use crate::state::AlertState;
-use crate::types::{FetchFn, Point, Timestamp};
+use crate::types::{FetchFn, Labels, Point, SetFetchFn, Timestamp};
 use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_pg::error::PgError;
@@ -29,7 +30,7 @@ pub const MAX_ROUND_STATES: usize = 1000;
 pub const NON_FINITE_PRESENCE: f64 = 0.0;
 
 
-/// Previous state per `fingerprint(rule id, selector labels)`; rebuilt every round, so a rule that left the file leaves the map.
+/// Previous state per `fingerprint(rule id, labels of the firing)` and the last sets of each rule with `for_each`; rebuilt every round, so a rule that left the file leaves both.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundStates {
     pub tenant: Option<String>,
@@ -38,6 +39,7 @@ pub struct RoundStates {
     pub recovery_attempts: BTreeMap<String, u32>,
     pub candidates: BTreeMap<String, Timestamp>,
     pub states: BTreeMap<String, AlertState>,
+    pub sets: BTreeMap<String, Vec<Labels>>,
 }
 
 
@@ -104,11 +106,19 @@ pub struct Evaluated {
 }
 
 
+/// The two reads of a round: one series, or the series of every set of a rule with `for_each`.
+#[derive(Clone, Copy)]
+pub struct Fetches<'a> {
+    pub series: FetchFn<'a>,
+    pub sets: SetFetchFn<'a>,
+}
+
+
 pub struct RoundContext<'a> {
     pub tenant: &'a TenantScope,
     pub now: Timestamp,
     pub settings: &'a MetricsRetention,
-    pub fetch: FetchFn<'a>,
+    pub fetch: Fetches<'a>,
     pub states: &'a RoundStates,
 }
 
@@ -118,6 +128,16 @@ pub struct Accumulator {
     pub firings: Vec<Firing>,
     pub counts: RoundCounts,
     pub evaluated_keys: BTreeSet<String>,
+    pub sets: BTreeMap<String, Vec<Labels>>,
+}
+
+
+/// One series before its evaluation; `capped` when the round holds `MAX_ROUND_STATES` states already.
+pub struct Watched {
+    pub key: String,
+    pub labels: Labels,
+    pub previous: AlertState,
+    pub capped: bool,
 }
 
 
@@ -144,7 +164,13 @@ pub fn class_of(fault: &RoundFault) -> &'static str {
 
 /// The state key: the rule id and its selector, the labels of its firings.
 pub fn state_key(rule: &Rule) -> String {
-    let pairs: Vec<(String, String)> = rule.selector.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+    series_key(rule, &rule.selector)
+}
+
+
+/// The key of one series of the rule, by the labels of its firings.
+pub fn series_key(rule: &Rule, labels: &Labels) -> String {
+    let pairs: Vec<(String, String)> = labels.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
     fingerprint(&rule.id, &pairs)
 }
 
@@ -174,13 +200,13 @@ pub fn presence_of(rule: &Rule, data: &SeriesData) -> Vec<Point> {
 /// Fetches the rule's series (and the latest capacity of a metric forecast) and evaluates; any failure leaves the caller's state alone.
 pub fn evaluate_rule(rule: &Rule, context: &RoundContext<'_>, previous: &AlertState, candidate: Option<Timestamp>) -> Result<Evaluated, RoundFault> {
     let query = rule_sql(rule, context.tenant, context.now, context.settings)?;
-    let data = (context.fetch)(&query)?;
+    let data = (context.fetch.series)(&query)?;
     let capacity_query = capacity_sql(rule, context.tenant, context.now, context.settings)?;
-    let capacity_data = capacity_query.as_ref().map(|asked| (context.fetch)(asked)).transpose()?;
+    let capacity_data = capacity_query.as_ref().map(|asked| (context.fetch.series)(asked)).transpose()?;
     let capacity = capacity_data.as_ref().and_then(latest_capacity);
     let history = baseline_sql(rule, context.tenant, context.now, context.settings)?
         .as_ref()
-        .map(|asked| (context.fetch)(asked))
+        .map(|asked| (context.fetch.series)(asked))
         .transpose()?
         .unwrap_or_else(SeriesData::default);
     let series = presence_of(rule, &data);
@@ -207,12 +233,12 @@ pub fn evaluate_rule(rule: &Rule, context: &RoundContext<'_>, previous: &AlertSt
 }
 
 
-pub fn firing_of(context: &RoundContext<'_>, rule: &Rule, state: &AlertState) -> Option<Firing> {
+pub fn firing_of(context: &RoundContext<'_>, rule: &Rule, labels: &Labels, state: &AlertState) -> Option<Firing> {
     match state {
         AlertState::Firing { since } => Some(Firing {
             tenant: context.tenant.clone(),
             rule_id: rule.id.clone(),
-            labels: rule.selector.clone(),
+            labels: labels.clone(),
             severity: rule.severity,
             since: *since,
         }),
@@ -221,23 +247,52 @@ pub fn firing_of(context: &RoundContext<'_>, rule: &Rule, state: &AlertState) ->
 }
 
 
-pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) -> Accumulator {
-    let key = state_key(rule);
+/// The previous state of one series; past `MAX_ROUND_STATES` states it starts from `Inactive`.
+pub fn watched(acc: &Accumulator, rule: &Rule, labels: Labels, context: &RoundContext<'_>) -> Watched {
+    let key = series_key(rule, &labels);
     let capped = acc.next.len() >= MAX_ROUND_STATES && !acc.next.contains_key(&key);
     let previous = if capped {
         AlertState::Inactive
     } else {
         context.states.states.get(&key).copied().unwrap_or(AlertState::Inactive)
     };
-    let candidate = context.states.candidates.get(&key).copied();
-    let attempt = if needs_recovery(rule) && !context.states.recovered && !context.states.recovered_keys.contains(&key) {
+    Watched {
+        key,
+        labels,
+        previous,
+        capped,
+    }
+}
+
+
+/// Lists the firing of the new state and keeps the state, unless the round is full.
+pub fn record(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, series: Watched, state: AlertState) -> Accumulator {
+    acc.firings.extend(firing_of(context, rule, &series.labels, &state));
+    if series.capped {
+        acc.counts.skipped_by_cap += 1;
+    } else {
+        acc.next.insert(series.key, state);
+    }
+    acc
+}
+
+
+pub fn count_fault(acc: &mut Accumulator, fault: &RoundFault) {
+    *acc.counts.fetch_failures.entry(class_of(fault)).or_default() += 1;
+}
+
+
+pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) -> Accumulator {
+    let series = watched(&acc, rule, rule.selector.clone(), context);
+    let candidate = context.states.candidates.get(&series.key).copied();
+    let attempt = if needs_recovery(rule) && !context.states.recovered && !context.states.recovered_keys.contains(&series.key) {
         Err(RoundFault::RecoveryPending)
     } else {
-        evaluate_rule(rule, context, &previous, candidate)
+        evaluate_rule(rule, context, &series.previous, candidate)
     };
     let state = match attempt {
         Ok(evaluated) => {
-            acc.evaluated_keys.insert(key.clone());
+            acc.evaluated_keys.insert(series.key.clone());
             acc.counts.evaluated += 1;
             acc.counts.capacity_missing += usize::from(evaluated.capacity_missing);
             acc.counts.baseline_learning += evaluated.learning;
@@ -247,17 +302,36 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
             evaluated.state
         }
         Err(fault) => {
-            *acc.counts.fetch_failures.entry(class_of(&fault)).or_default() += 1;
-            previous
+            count_fault(&mut acc, &fault);
+            series.previous
         }
     };
-    acc.firings.extend(firing_of(context, rule, &state));
-    if capped {
-        acc.counts.skipped_by_cap += 1;
-    } else {
-        acc.next.insert(key, state);
-    }
-    acc
+    record(acc, rule, context, series, state)
+}
+
+
+/// One rule over each of its sets; a failed list or data query is one failure and leaves the last sets of the rule, their states and their firings as they were.
+pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &RoundContext<'_>) -> Accumulator {
+    let sets: Vec<(Labels, Option<SeriesData>)> = match read_sets(rule, names, context) {
+        Ok(found) => {
+            let buckets: usize = found.iter().map(|(_, data)| data.non_finite.len()).sum();
+            acc.counts.evaluated += 1;
+            acc.counts.non_finite_buckets += buckets;
+            acc.counts.non_finite_rules += usize::from(buckets > 0);
+            found.into_iter().map(|(labels, data)| (labels, Some(data))).collect()
+        }
+        Err(fault) => {
+            count_fault(&mut acc, &fault);
+            let last = context.states.sets.get(&rule.id);
+            last.into_iter().flatten().map(|labels| (labels.clone(), None)).collect()
+        }
+    };
+    acc.sets.insert(rule.id.clone(), sets.iter().map(|(labels, _)| labels.clone()).collect());
+    sets.into_iter().fold(acc, |done, (labels, data)| {
+        let series = watched(&done, rule, labels, context);
+        let state = data.map_or(series.previous, |found| set_state(rule, &found.points, &series.previous, context.now));
+        record(done, rule, context, series, state)
+    })
 }
 
 
@@ -267,7 +341,7 @@ pub fn evaluate_round(
     tenant: &TenantScope,
     now: Timestamp,
     settings: &MetricsRetention,
-    fetch: FetchFn<'_>,
+    fetch: Fetches<'_>,
     states: &mut RoundStates,
 ) -> Result<RoundOutcome, RoundError> {
     bind_tenant(states, tenant)?;
@@ -283,8 +357,12 @@ pub fn evaluate_round(
         firings: Vec::new(),
         counts: RoundCounts::default(),
         evaluated_keys: BTreeSet::new(),
+        sets: BTreeMap::new(),
     };
-    let done = rules.rules.iter().fold(start, |acc, rule| step_rule(acc, rule, &context));
+    let done = rules.rules.iter().fold(start, |acc, rule| match &rule.for_each {
+        Some(names) => step_sets(acc, rule, names, &context),
+        None => step_rule(acc, rule, &context),
+    });
     let failed: usize = done.counts.fetch_failures.values().sum();
     let skipped = done.counts.skipped_by_cap;
     let (non_finite_buckets, non_finite_rules) = (done.counts.non_finite_buckets, done.counts.non_finite_rules);
@@ -298,6 +376,7 @@ pub fn evaluate_round(
     }
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
+    states.sets = done.sets;
     Ok(RoundOutcome {
         firings: done.firings,
         counts: done.counts,

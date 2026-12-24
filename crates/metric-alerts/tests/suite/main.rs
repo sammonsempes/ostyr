@@ -5,6 +5,8 @@ mod common;
 mod fetch;
 mod fetch_cli;
 mod fetch_trace;
+#[path = "../common/fetches.rs"]
+mod fetches;
 mod fingerprint;
 mod forecast;
 #[cfg(unix)]
@@ -19,6 +21,7 @@ mod rules;
 mod scenarios;
 mod series;
 mod service;
+mod sets;
 mod shipped;
 mod stop;
 mod stop_bound;

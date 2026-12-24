@@ -1,4 +1,5 @@
 use crate::common::types::TestResult;
+use crate::fetches::only;
 use alerts::types::RowFuture;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -179,6 +180,7 @@ fn rule(id: &str, condition: Condition) -> Rule {
         id: id.to_owned(),
         metric: "disk.used".to_owned(),
         selector: BTreeMap::new(),
+        for_each: None,
         condition,
         hold_for: 0,
         close_after: STEP,
@@ -268,7 +270,7 @@ async fn run_round(
     let scope = tenant_scope("a")?;
     let exec = executor(store);
     recover_states(&exec, &scope, rules, now, states).await?;
-    let outcome = evaluate_round(rules, &scope, now, &MetricsRetention::default(), &|query| fetch(query), states)?;
+    let outcome = evaluate_round(rules, &scope, now, &MetricsRetention::default(), only(&|query| fetch(query)), states)?;
     let since = outcome.firings.first().map_or(0, |firing| firing.since);
     Ok((store_round(&exec, &scope, &outcome, now).await?, since))
 }
@@ -466,7 +468,7 @@ async fn a_slow_rule_falls_back_alone() -> TestResult {
             &scope,
             NOW + STEP,
             &MetricsRetention::default(),
-            &|query| nothing(query),
+            only(&|query| nothing(query)),
             &mut states,
         )?;
         assert_eq!(
@@ -601,7 +603,7 @@ async fn another_tenants_alert_never_seeds() -> TestResult {
         &scope_b,
         NOW,
         &MetricsRetention::default(),
-        &|query| nothing(query),
+        only(&|query| nothing(query)),
         &mut started(),
     )?;
     assert_eq!(store_round(&exec, &scope_b, &outcome, NOW).await?, 1);
@@ -621,9 +623,23 @@ async fn states_of_one_tenant_refuse_another() -> TestResult {
     let rules = file(vec![absence()]);
     let mut states = RoundStates::default();
     recover_states(&exec, &scope_a, &rules, NOW, &mut states).await?;
-    evaluate_round(&rules, &scope_a, NOW, &MetricsRetention::default(), &|query| nothing(query), &mut states)?;
+    evaluate_round(
+        &rules,
+        &scope_a,
+        NOW,
+        &MetricsRetention::default(),
+        only(&|query| nothing(query)),
+        &mut states,
+    )?;
     assert_eq!(states.tenant.as_deref(), Some("a"));
-    let refused = evaluate_round(&rules, &scope_b, NOW, &MetricsRetention::default(), &|query| nothing(query), &mut states);
+    let refused = evaluate_round(
+        &rules,
+        &scope_b,
+        NOW,
+        &MetricsRetention::default(),
+        only(&|query| nothing(query)),
+        &mut states,
+    );
     assert!(matches!(refused, Err(RoundError::TenantMismatch)));
     let recovery = recover_states(&exec, &scope_b, &rules, NOW, &mut states).await;
     assert!(matches!(recovery, Err(RoundError::TenantMismatch)));
@@ -650,7 +666,7 @@ async fn a_failing_recovery_holds_only_the_absence_rules_and_then_gives_up() -> 
     for _ in 0..attempts {
         let failed = recover_states(&exec, &scope, &rules, NOW + RESTART, &mut states).await;
         assert!(matches!(failed, Err(RoundError::Store(_))));
-        let pending = evaluate_round(&rules, &scope, NOW + RESTART, &MetricsRetention::default(), &counting, &mut states)?;
+        let pending = evaluate_round(&rules, &scope, NOW + RESTART, &MetricsRetention::default(), only(&counting), &mut states)?;
         assert_eq!(
             (pending.counts.evaluated, pending.counts.fetch_failures.get("recovery_pending")),
             (1, Some(&1))
@@ -661,7 +677,7 @@ async fn a_failing_recovery_holds_only_the_absence_rules_and_then_gives_up() -> 
     assert_eq!(fetches.get(), attempts as usize);
     assert_eq!(recover_states(&exec, &scope, &rules, NOW + RESTART, &mut states).await?, 0);
     assert!(states.recovered && states.candidates.is_empty() && states.recovery_attempts.get(&state_key(&absence())) == Some(&MAX_RECOVERY_ATTEMPTS));
-    let outcome = evaluate_round(&rules, &scope, NOW + RESTART, &MetricsRetention::default(), &counting, &mut states)?;
+    let outcome = evaluate_round(&rules, &scope, NOW + RESTART, &MetricsRetention::default(), only(&counting), &mut states)?;
     assert_eq!((outcome.counts.evaluated, outcome.firings.len()), (TWO, 1));
     store.fail.store(false, Ordering::SeqCst);
     assert_eq!(store_round(&exec, &scope, &outcome, NOW + RESTART).await?, 1);
@@ -686,7 +702,7 @@ async fn a_recovery_that_succeeds_after_a_failure_seeds() -> TestResult {
         &scope,
         NOW + STEP,
         &MetricsRetention::default(),
-        &|query| nothing(query),
+        only(&|query| nothing(query)),
         &mut states,
     )?;
     assert_eq!(store_round(&exec, &scope, &outcome, NOW + STEP).await?, 0);
@@ -718,7 +734,7 @@ fn a_file_without_absence_rules_needs_no_recovery() -> TestResult {
         &scope,
         NOW,
         &MetricsRetention::default(),
-        &|query| nothing(query),
+        only(&|query| nothing(query)),
         &mut states,
     )?;
     assert_eq!(outcome.counts.evaluated, TWO);
@@ -737,9 +753,9 @@ async fn a_failed_fetch_keeps_the_candidate_for_the_next_round() -> TestResult {
     let settings = MetricsRetention::default();
     let mut states = RoundStates::default();
     recover_states(&exec, &scope, &rules, NOW + STEP, &mut states).await?;
-    evaluate_round(&rules, &scope, NOW + STEP, &settings, &|query| unavailable(query), &mut states)?;
+    evaluate_round(&rules, &scope, NOW + STEP, &settings, only(&|query| unavailable(query)), &mut states)?;
     assert_eq!(states.candidates.len(), 1);
-    let outcome = evaluate_round(&rules, &scope, NOW + STEP, &settings, &|query| nothing(query), &mut states)?;
+    let outcome = evaluate_round(&rules, &scope, NOW + STEP, &settings, only(&|query| nothing(query)), &mut states)?;
     assert_eq!(outcome.firings.first().map(|firing| firing.since), Some(NOW));
     assert!(states.candidates.is_empty());
     Ok(())

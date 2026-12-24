@@ -1,5 +1,5 @@
 use crate::fetch::{FetchError, SeriesData};
-use crate::query::MetricQuery;
+use crate::query::{MetricQuery, SetQuery};
 use crate::round::RoundStates;
 use crate::service::{Live, PassReport};
 use std::collections::BTreeMap;
@@ -26,6 +26,17 @@ pub type QueryParams = Vec<(String, String)>;
 
 
 pub type FetchResult = Result<SeriesData, FetchError>;
+
+
+/// The data of each set of a rule with `for_each`, by the values of its labels in their order.
+pub type SetSeries = BTreeMap<Vec<String>, SeriesData>;
+
+
+pub type SetResult = Result<SetSeries, FetchError>;
+
+
+/// Runs one query over label sets for a round; production wraps `fetch_sets`.
+pub type SetFetchFn<'a> = &'a dyn Fn(&SetQuery) -> SetResult;
 
 
 /// Runs one query for a round; production wraps `fetch_points`, tests answer from a script.
