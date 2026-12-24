@@ -604,8 +604,8 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
     let ordered: Vec<&str> = ordering.split(", ").skip(1).collect();
     let (text, sorting): (Vec<&str>, Vec<&str>) = aliases.into_iter().partition(|alias| alias.starts_with("message"));
     assert_eq!(text, ["message", "message_omitted"]);
-    assert_eq!(ordered.len(), sorting.len() + 1);
-    assert_eq!(ordered.last(), Some(&"`event.id`"));
+    assert_eq!(ordered.len(), sorting.len() + TIE_COLUMNS.len());
+    assert!(ordered.ends_with(&TIE_COLUMNS));
     for alias in sorting {
         assert!(ordered.contains(&format!("out_{alias}").as_str()), "{alias}");
     }
@@ -1177,7 +1177,7 @@ fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() ->
             "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,\n"
         ));
         assert!(text.contains("AS out_message_omitted\nFROM events\nWHERE tenant = {tenant:String}"));
-        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.id`\nLIMIT"));
+        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `event.id`\nLIMIT"));
     }
     assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
     assert_eq!(IP_SKEW_MS, WINDOW_TABLE[THREE].1);
@@ -1298,7 +1298,10 @@ const STORED_TABLE: [(usize, usize, u64); 5] = [(0, 0, 0), (511, 511, 0), (512, 
 const TEXT_ROWS: usize = 51;
 
 
-const TWINS: usize = 73;
+const TWINS: u64 = 73;
+
+
+const TIE_COLUMNS: [&str; 2] = ["`event.sequence` NULLS FIRST", "`event.id`"];
 
 
 fn message_row(message: &str, omitted: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1387,42 +1390,52 @@ fn the_worst_row_of_every_field_fits_a_line() -> TestResult {
 }
 
 
-fn stored_order(ids: &[usize], skip: u32) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+fn tie_value(column: &str, twin: &(u64, u64)) -> Option<u64> {
+    let (sequence, id) = *twin;
+    match column {
+        "`event.sequence` NULLS FIRST" => Some(sequence),
+        "`event.id`" => Some(id),
+        _ => None,
+    }
+}
+
+
+fn stored_order(twins: &[(u64, u64)], skip: u32) -> Result<Vec<(u64, u64)>, Box<dyn std::error::Error>> {
     let text = statement(&Filter::None, skip);
     let (_, order) = text.split_once("\nORDER BY ").ok_or("no order")?;
     let (columns, _) = order.split_once("\nLIMIT").ok_or("no limit")?;
-    let mut rows = ids.to_vec();
-    rows.sort_unstable();
-    if !columns.split(", ").any(|column| column == "`event.id`") {
-        rows.rotate_left(skip as usize % ids.len());
-    }
+    let mut rows = twins.to_vec();
+    rows.rotate_left(skip as usize % twins.len());
+    rows.sort_by_key(|twin| columns.split(", ").filter_map(|column| tie_value(column, twin)).collect::<Vec<u64>>());
     Ok(rows)
 }
 
 
-#[test]
-fn events_that_differ_only_by_their_text_are_each_seen_once_over_a_page_border() -> TestResult {
-    let ids: Vec<usize> = (0..TWINS).rev().collect();
+fn two_pages(twins: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, Box<dyn std::error::Error>> {
     let first = Cursor {
         from_ms: FROM,
         before_ms: TIE_TIME,
         skip: 0,
     };
-    let page = |skip: u32| -> Result<Vec<usize>, Box<dyn std::error::Error>> {
-        Ok(stored_order(&ids, skip)?
-            .into_iter()
-            .skip(skip as usize)
-            .take(FETCH_ROWS as usize)
-            .collect())
-    };
-    let opening = page(0)?;
-    let shown: Vec<usize> = opening.iter().take(PAGE_ROWS).copied().collect();
-    let next = next_page(&first, &vec![TIE_TIME; shown.len()], opening.len() > PAGE_ROWS, MAX_TIE_SKIP)
+    let opening = stored_order(twins, 0)?;
+    let mut seen: Vec<(u64, u64)> = opening.into_iter().take(PAGE_ROWS).collect();
+    let next = next_page(&first, &vec![TIE_TIME; seen.len()], twins.len() > PAGE_ROWS, MAX_TIE_SKIP)
         .next
         .ok_or("no next page")?;
-    let mut seen: Vec<usize> = shown.into_iter().chain(page(next.skip)?).collect();
-    seen.sort_unstable();
-    assert_eq!(seen, (0..TWINS).collect::<Vec<_>>());
+    seen.extend(stored_order(twins, next.skip)?.into_iter().skip(next.skip as usize).take(PAGE_ROWS));
+    Ok(seen)
+}
+
+
+#[test]
+fn events_that_differ_only_by_their_text_are_each_seen_once_over_a_page_border() -> TestResult {
+    let by_sequence: Vec<(u64, u64)> = (1..=TWINS).map(|sequence| (sequence, 0)).collect();
+    let by_id: Vec<(u64, u64)> = (1..=TWINS).map(|id| (0, id)).collect();
+    let crossed: Vec<(u64, u64)> = (1..=TWINS).map(|sequence| (sequence, TWINS - sequence)).collect();
+    for expected in [by_sequence, by_id, crossed] {
+        let stored: Vec<(u64, u64)> = expected.iter().rev().copied().collect();
+        assert_eq!(two_pages(&stored)?, expected);
+    }
     Ok(())
 }
 

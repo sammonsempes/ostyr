@@ -232,7 +232,7 @@ pub const IP_ORDER: &str = "`event.ingested` DESC, ";
 pub const ORDER_LIST: &str = "`@timestamp` DESC, out_time, out_host, out_host_omitted, out_kind, out_kind_omitted, out_category, \
 out_category_omitted, out_category_cut, out_action, out_action_omitted, out_outcome, out_outcome_omitted, out_dataset, out_dataset_omitted, \
 out_user, out_user_omitted, out_source_ip, out_source_ip_omitted, out_destination_ip, out_destination_ip_omitted, out_destination_port, \
-out_process, out_process_omitted, out_ingested, `event.id`";
+out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `event.id`";
 
 
 /// Why ClickHouse stopped the read: the rows, the bytes or the time it was allowed.

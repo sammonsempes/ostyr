@@ -42,10 +42,21 @@ insert "$at" "$TENANT" "'e'" "concat('x\"}', char(10), '{\"out_time\":\"1\"}', c
 check "a line that imitates a row is one row" "$(page "$at" 0 | wc -l) $(page "$at" 0 | jq -r '.out_message | @base64')" \
     "1 $(printf 'x"}\n{"out_time":"1"}\n FORMAT TabSeparated\033' | base64 -w0)"
 
+twins() {
+    sql "INSERT INTO events (\`@timestamp\`, tenant, \`event.sequence\`, \`event.id\`, \`host.name\`, message) SELECT fromUnixTimestamp64Milli(toInt64($1), 'UTC'), '$TENANT', $2, $3, 'h1', concat('twin ', toString(1000 * $4 + number)) FROM numbers(400)"
+}
+walk() {
+    for offset in $(seq 0 50 1150); do page "$1" "$offset" | head -n 50 | jq -r .out_message; done
+}
 at=$((NOW + 30))
-for part in 1 2 3; do insert "$at" "$TENANT" "concat('id-', toString(1000 * $part + number))" "concat('twin ', toString(1000 * $part + number))" 400; done
-for offset in $(seq 0 50 1000); do page "$at" "$offset" | head -n 50 | jq -r .out_message; done >"/tmp/$TENANT.twins"
-check "1 050 of 1 200 events that differ by their text only, each once over the page borders" "$(sort -u "/tmp/$TENANT.twins" | wc -l)" 1050
+for part in 1 2 3; do twins "$at" "1000 * $part + number" "''" "$part"; done
+check "1 200 events that differ by their text and sequence only, each once over the page borders" "$(walk "$at" | sort -u | wc -l)" 1200
+at=$((NOW + 31))
+for part in 1 2 3; do twins "$at" 0 "concat('id-', toString(1000 * $part + number))" "$part"; done
+check "1 200 events that differ by their text and id only, each once over the page borders" "$(walk "$at" | sort -u | wc -l)" 1200
+at=$((NOW + 32))
+for part in 1 2 3; do twins "$at" "1000 * $part + number" "concat('id-', toString(9000 - 1000 * $part - number))" "$part"; done
+check "the sequence decides before the id" "$(walk "$at" | sha256sum)" "$(walk "$at" | sort -u | sha256sum)"
 
 at=$((NOW + 40))
 sql "INSERT INTO events (\`@timestamp\`, tenant, \`event.id\`, \`host.name\`, \`event.kind\`, \`event.category\`, \`event.action\`, \`event.outcome\`, \`event.dataset\`, \`user.name\`, \`source.ip\`, \`destination.ip\`, \`destination.port\`, \`process.name\`, message)
@@ -63,6 +74,6 @@ check "the text is read lazily at the last offset" "$(curl --fail-with-body --si
     "$URL/?database=ostyr&param_tenant=$TENANT&param_from_ms=0&param_before_ms=$at" | grep -c LazilyReadFromMergeTree)" 1
 
 sql "DELETE FROM events WHERE tenant IN ('$TENANT', '$OTHER')"
-rm -f "/tmp/$TENANT.cut" "/tmp/$TENANT.twins"
+rm -f "/tmp/$TENANT.cut"
 echo "failures: $failures"
 [[ "$failures" -eq 0 ]]
