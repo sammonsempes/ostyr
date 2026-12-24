@@ -4,9 +4,9 @@ mod support;
 
 use crate::types::TestResult;
 use agent_windows::deploy_run::{
-    deploy_environment, end_of_step, exit_wait, follow, keep_head, step_result, take_look, Capture, CaptureMode, Look, StepEnd, StepWatch,
-    DEPLOY_ENVIRONMENT, DEPLOY_ENVIRONMENT_PAIRS, DEPLOY_INSTALL_SECONDS, DEPLOY_TEMP, DRAIN_GRACE_SECONDS, MUTATING_CAP_BYTES, PROBE_CAP_BYTES,
-    WINGET_PROBE_SECONDS,
+    deploy_environment, end_of_step, exit_wait, follow, keep_head, step_result, take_look, Capture, CaptureMode, Followed, Look, StepEnd, StepWatch,
+    DEPLOY_ENVIRONMENT, DEPLOY_ENVIRONMENT_PAIRS, DEPLOY_INSTALL_SECONDS, DEPLOY_TEMP, DEPLOY_TREE_SECONDS, DRAIN_GRACE_SECONDS, MUTATING_CAP_BYTES,
+    PROBE_CAP_BYTES, WINGET_PROBE_SECONDS,
 };
 use agent_windows::error::DeployRunError;
 use agent_windows::model::{MAX_READ_ROUNDS, STOP_POLL_MILLIS};
@@ -16,7 +16,7 @@ use std::error::Error;
 use std::fs::File;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use support::{SceneExit, SceneRead};
+use support::{SceneExit, SceneRead, SceneTree};
 use sys_windows::types::ConsoleError;
 
 
@@ -80,6 +80,22 @@ const WINDOWS_CODE: u32 = 5;
 const FAILED_READS: u64 = 3;
 
 
+const TREE_SECONDS: u64 = 120;
+
+
+const TREE_MILLIS: u64 = 120_000;
+
+
+const TREE_ENDS_AFTER: u64 = 10_100;
+
+
+const EXIT_AFTER: u64 = 2_000;
+
+
+/// More looks than a wait of `TREE_MILLIS` takes.
+const MAX_TREE_LOOKS: u64 = 1_000;
+
+
 /// The child of a run: what each look finds, on a clock only the looks move.
 struct Scene<'a> {
     read: SceneRead<'a>,
@@ -88,11 +104,29 @@ struct Scene<'a> {
 }
 
 
+fn play_with_tree(scene: &Scene<'_>, tree: SceneTree<'_>, mode: CaptureMode, deadline_seconds: u64) -> Result<Followed, ConsoleError> {
+    play_on(scene, tree, mode, (deadline_seconds, BUFFER))
+}
+
+
 fn play(scene: &Scene<'_>, mode: CaptureMode, deadline_seconds: u64, size: usize) -> Result<(StepEnd, Capture), ConsoleError> {
+    let followed = play_on(scene, &|_now| Ok(false), mode, (deadline_seconds, size))?;
+    assert!(!followed.tree_running);
+    Ok((followed.end, followed.capture))
+}
+
+
+fn play_on(scene: &Scene<'_>, tree: SceneTree<'_>, mode: CaptureMode, sizes: (u64, usize)) -> Result<Followed, ConsoleError> {
+    let (deadline_seconds, size) = sizes;
     let now = Cell::new(STARTED);
     let mut watch = StepWatch {
         read: &mut |chunk, wait| (scene.read)(chunk, wait, &now),
         exited: &mut |wait| (scene.exited)(wait, &now),
+        tree: &|| tree(&now),
+        pause: &|wait| {
+            assert!(wait <= Duration::from_millis(STOP_POLL_MILLIS));
+            spend(&now, wait);
+        },
         clock: &|| now.get(),
         stopped: &|| (scene.stopped)(&now),
     };
@@ -141,6 +175,15 @@ fn broken() -> ConsoleError {
 }
 
 
+fn followed(end: StepEnd, capture: Capture) -> Followed {
+    Followed {
+        end,
+        capture,
+        tree_running: false,
+    }
+}
+
+
 fn capture(open: bool, dropped: u64) -> Capture {
     Capture {
         head: Vec::new(),
@@ -154,7 +197,7 @@ fn capture(open: bool, dropped: u64) -> Capture {
 fn the_deadlines_and_the_caps_are_the_prescribed_ones() -> TestResult {
     assert_eq!(DEPLOY_INSTALL_SECONDS, INSTALL_SECONDS);
     assert_eq!(WINGET_PROBE_SECONDS, PROBE_SECONDS);
-    assert_eq!(DRAIN_GRACE_SECONDS, GRACE_SECONDS);
+    assert_eq!((DRAIN_GRACE_SECONDS, DEPLOY_TREE_SECONDS), (GRACE_SECONDS, TREE_SECONDS));
     assert_eq!((PROBE_CAP_BYTES, MUTATING_CAP_BYTES), (CAP, CAP));
     Ok(())
 }
@@ -196,7 +239,7 @@ fn a_mutating_step_past_the_cap_keeps_the_head_counts_the_rest_and_gives_the_u32
     };
     let mode = CaptureMode::Mutating(MUTATING_CAP_BYTES);
     let (end, kept) = play(&scene, mode, DEADLINE_SECONDS, CHUNK)?;
-    let result = step_result(mode, end, kept)?;
+    let result = step_result(mode, followed(end, kept))?;
     assert_eq!(result.exit, WINGET_EXIT);
     assert_eq!(result.head.expose_secret(), vec![b'x'; CAP]);
     assert_eq!(result.dropped, u64::try_from(HUGE - CAP)?);
@@ -469,7 +512,7 @@ fn no_output_byte_reaches_a_debug_text_or_an_error() -> TestResult {
         (StepEnd::TooLarge, "the step printed more than 4 bytes"),
     ];
     ends.iter().try_for_each(|(end, text)| -> TestResult {
-        let refused = step_result(mode, *end, marked()).err().ok_or("an end without an exit code")?;
+        let refused = step_result(mode, followed(*end, marked())).err().ok_or("an end without an exit code")?;
         assert_eq!(refused.to_string(), *text);
         let written = texts_of(&refused);
         assert!(!written.contains(MARKER) && !written.contains("80, 69"), "{written}");
@@ -477,10 +520,10 @@ fn no_output_byte_reaches_a_debug_text_or_an_error() -> TestResult {
     })?;
     let job = texts_of(&DeployRunError::from(broken()));
     assert!(job.contains("the deployment step could not be run") && job.contains("ReadFile"), "{job}");
-    let good = step_result(mode, StepEnd::Exited { exit: 0, pipe_held: true }, marked())?;
+    let good = step_result(mode, followed(StepEnd::Exited { exit: 0, pipe_held: true }, marked()))?;
     let shown = format!("{good:?}");
     assert!(!shown.contains(MARKER) && !shown.contains("80, 69"), "{shown}");
-    assert!(good.pipe_held && good.dropped == 1);
+    assert!(good.pipe_held && good.dropped == 1 && !good.tree_running);
     Ok(())
 }
 
@@ -506,5 +549,179 @@ fn a_read_that_keeps_failing_is_logged_once_per_run() -> TestResult {
         (0..FAILED_READS).for_each(|_| take_look(&mut kept, SMALL_CAP, b"", Err(broken()), &mut lost));
     })?;
     assert_eq!(log.matches("deploy output read failed").count(), 1, "{log}");
+    Ok(())
+}
+
+
+/// The program ends `EXIT_AFTER` into the run, its output with it.
+fn ended_later(wait: Duration, now: &Cell<u64>) -> Result<Option<u32>, ConsoleError> {
+    spend(now, wait);
+    Ok((now.get() >= STARTED + EXIT_AFTER).then_some(0))
+}
+
+
+const QUIET: Scene<'static> = Scene {
+    read: &at_end,
+    exited: &ended_later,
+    stopped: &never,
+};
+
+
+#[test]
+fn a_mutating_step_waits_for_the_tree_its_program_left_and_not_longer() -> TestResult {
+    let seen = Cell::new(0);
+    let tree = |now: &Cell<u64>| {
+        seen.set(now.get());
+        Ok(now.get() < STARTED + TREE_ENDS_AFTER)
+    };
+    let mode = CaptureMode::Mutating(SMALL_CAP);
+    let done = play_with_tree(&QUIET, &tree, mode, DEADLINE_SECONDS)?;
+    assert_eq!(done.end, StepEnd::Exited { exit: 0, pipe_held: false });
+    assert!(!done.tree_running);
+    assert!((STARTED + TREE_ENDS_AFTER..STARTED + TREE_ENDS_AFTER + STOP_POLL_MILLIS).contains(&seen.get()));
+    assert!(!step_result(mode, done)?.tree_running);
+    Ok(())
+}
+
+
+#[test]
+fn a_tree_that_never_ends_is_left_at_the_tree_bound_or_at_the_deadline_of_the_step() -> TestResult {
+    let mode = CaptureMode::Mutating(SMALL_CAP);
+    let bounds = [
+        (LONG_DEADLINE_SECONDS, EXIT_AFTER + TREE_MILLIS),
+        (DEADLINE_SECONDS, DEADLINE_MILLIS),
+        (1, EXIT_AFTER),
+    ];
+    bounds.iter().try_for_each(|(deadline_seconds, expected)| -> TestResult {
+        let seen = Cell::new(0);
+        let looks = Cell::new(0u64);
+        let tree = |now: &Cell<u64>| {
+            seen.set(now.get());
+            looks.set(looks.get() + 1);
+            assert!(looks.get() <= MAX_TREE_LOOKS, "the bound is ignored");
+            Ok(true)
+        };
+        let late = Scene {
+            exited: if *deadline_seconds == 1 {
+                &ended_past_the_deadline
+            } else {
+                &ended_later
+            },
+            ..QUIET
+        };
+        let left = play_with_tree(&late, &tree, mode, *deadline_seconds)?;
+        assert_eq!(seen.get(), STARTED + expected);
+        let result = step_result(mode, left)?;
+        assert!(result.tree_running && result.exit == 0);
+        Ok(())
+    })
+}
+
+
+/// One look at the exit that lasts past the deadline of a one-second step.
+fn ended_past_the_deadline(_wait: Duration, now: &Cell<u64>) -> Result<Option<u32>, ConsoleError> {
+    now.set(STARTED + EXIT_AFTER);
+    Ok(Some(0))
+}
+
+
+#[test]
+fn a_stop_during_the_wait_leaves_the_tree_at_the_next_look() -> TestResult {
+    let flagged = |now: &Cell<u64>| now.get() >= STARTED + TREE_ENDS_AFTER;
+    let stopped = Scene { stopped: &flagged, ..QUIET };
+    let seen = Cell::new(0);
+    let tree = |now: &Cell<u64>| {
+        seen.set(now.get());
+        Ok(true)
+    };
+    let left = play_with_tree(&stopped, &tree, CaptureMode::Mutating(SMALL_CAP), DEADLINE_SECONDS)?;
+    assert_eq!(left.end, StepEnd::Exited { exit: 0, pipe_held: false });
+    assert!(left.tree_running);
+    assert!((STARTED + TREE_ENDS_AFTER..STARTED + TREE_ENDS_AFTER + STOP_POLL_MILLIS).contains(&seen.get()));
+    Ok(())
+}
+
+
+#[test]
+fn a_probe_and_a_step_that_did_not_end_by_itself_never_look_at_the_tree() -> TestResult {
+    let looks = Cell::new(0u32);
+    let tree = |_now: &Cell<u64>| {
+        looks.set(looks.get() + 1);
+        Ok(true)
+    };
+    let probe = play_with_tree(&QUIET, &tree, CaptureMode::Probe(SMALL_CAP), DEADLINE_SECONDS)?;
+    assert_eq!(probe.end, StepEnd::Exited { exit: 0, pipe_held: false });
+    let silent = Scene {
+        read: &idle,
+        exited: &running,
+        ..QUIET
+    };
+    let late = play_with_tree(&silent, &tree, CaptureMode::Mutating(SMALL_CAP), DEADLINE_SECONDS)?;
+    assert_eq!(late.end, StepEnd::Deadline);
+    assert_eq!((probe.tree_running, late.tree_running, looks.get()), (false, false, 0));
+    Ok(())
+}
+
+
+/// The process left behind writes on: were its pipe not read, it would block and be cut at the bound.
+#[test]
+fn a_held_pipe_is_read_while_the_tree_is_waited_for() -> TestResult {
+    let grace_ends = STARTED + STOP_POLL_MILLIS + GRACE_MILLIS;
+    let writes = Cell::new(0u64);
+    let read = |chunk: &mut [u8], wait: Duration, now: &Cell<u64>| {
+        if now.get() < grace_ends {
+            idle(chunk, wait, now)
+        } else {
+            writes.set(writes.get() + 1);
+            match writes.get() {
+                1 => Err(broken()),
+                FAILED_READS => Ok(Look::End),
+                _ => Ok(Look::Bytes(BUFFER)),
+            }
+        }
+    };
+    let noisy = Scene {
+        read: &read,
+        exited: &ended,
+        stopped: &never,
+    };
+    let ends_at = grace_ends + STOP_POLL_MILLIS + STOP_POLL_MILLIS;
+    let tree = |now: &Cell<u64>| Ok(now.get() < ends_at);
+    let done = play_with_tree(&noisy, &tree, CaptureMode::Mutating(SMALL_CAP), DEADLINE_SECONDS)?;
+    assert_eq!(
+        done.end,
+        StepEnd::Exited {
+            exit: WINGET_EXIT,
+            pipe_held: true
+        }
+    );
+    assert_eq!((writes.get(), done.tree_running, done.capture.open), (FAILED_READS, false, false));
+    assert_eq!(
+        (done.capture.head.len(), done.capture.dropped),
+        (SMALL_CAP, u64::try_from(BUFFER - SMALL_CAP)?)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_job_that_cannot_be_read_is_taken_as_running_and_logged_once() -> TestResult {
+    let looks = Cell::new(0u64);
+    let tree = |_now: &Cell<u64>| {
+        looks.set(looks.get() + 1);
+        if looks.get() <= FAILED_READS {
+            Err(broken())
+        } else {
+            Ok(false)
+        }
+    };
+    let ends = RefCell::new(Vec::new());
+    let log = logged(|| {
+        ends.borrow_mut()
+            .push(play_with_tree(&QUIET, &tree, CaptureMode::Mutating(SMALL_CAP), DEADLINE_SECONDS))
+    })?;
+    let done = ends.borrow_mut().pop().ok_or("no run")??;
+    assert_eq!((done.tree_running, looks.get()), (false, FAILED_READS + 1));
+    assert_eq!(log.matches("deploy job not readable").count(), 1, "{log}");
     Ok(())
 }

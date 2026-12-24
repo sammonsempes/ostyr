@@ -4,16 +4,19 @@
 mod types;
 
 
-use agent_windows::deploy_run::{deploy_environment, look_at, run_deploy_step, run_deploy_step_with, CaptureMode, DeployStep, Look, StepResult};
+use agent_windows::deploy_run::{
+    deploy_environment, end_job, look_at, run_deploy_step, run_deploy_step_with, CaptureMode, DeployStep, Look, StepEnd, StepResult,
+};
 use agent_windows::error::DeployRunError;
 use secrecy::ExposeSecret;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use sys_windows::job_spawn::{spawn_in_job, JobOutput};
+use sys_windows::job_spawn::{child_process_ids, spawn_in_job, JobOutput};
 use types::TestResult;
 
 
@@ -47,7 +50,8 @@ const FLOOD_EXIT: u32 = 7;
 const SILENT: &str = "for /l %i in (1,1,2000000000) do @rem";
 
 
-const SLOW_TO_WRITE: &str = "(for /l %i in (1,1,20000) do @rem) & echo x";
+/// Never `rem` before a bracket: on Windows it takes the bracket and the rest of the line with it, under Wine it does not.
+const SLOW_TO_WRITE: &str = "(for /l %i in (1,1,20000) do @set x=1) & echo x";
 
 
 const SHARED_WITH_NOBODY: u32 = 0;
@@ -62,7 +66,39 @@ const RELEASE_POLL: Duration = Duration::from_millis(5);
 const LOOKS_BEFORE: u32 = 3;
 
 
-const FAR: u64 = 1_000_000;
+/// Past the deadline of these steps, before the one of an install.
+const FAR: u64 = 100_000;
+
+
+/// Past every deadline: ends a run that missed its own.
+const TOO_FAR: u64 = 100_000_000;
+
+
+/// Looks a run gets to end at `FAR`.
+const LOOKS_AT_FAR: u32 = 12;
+
+
+const LATE_IN_THE_SERVICE: u64 = 10_000_000_000;
+
+
+const LONG_SECONDS: u64 = 10_000_000;
+
+
+/// The injected clock moves this much per look: a few looks reach the tree bound, none the long deadline.
+const TICK: u64 = 20_000;
+
+
+/// A slow clock that still ends a run whose tree never goes away.
+const SLOW_TICK: u64 = 20;
+
+
+const CHILDREN: usize = 5;
+
+
+const SHELL_START: &str = r"C:\Windows\System32\rundll32.exe shell32.dll,ShellExec_RunDLL";
+
+
+const LEFT_WORKING: &str = "(for /l %i in (1,1,5000) do @set x=1)";
 
 
 /// What `cmd.exe` sets for itself, then what Wine adds to every process.
@@ -70,12 +106,24 @@ const NOT_FROM_THE_AGENT: [&str; 5] = ["COMSPEC", "PATHEXT", "PROMPT", "WINE", "
 
 
 fn run_with(program: &str, line: &str, mode: CaptureMode, stop: &AtomicBool, clock: Option<&dyn Fn() -> u64>) -> Result<StepResult, DeployRunError> {
+    run_for(GENEROUS, (program, line), mode, stop, clock)
+}
+
+
+fn run_for(
+    deadline_seconds: u64,
+    command: (&str, &str),
+    mode: CaptureMode,
+    stop: &AtomicBool,
+    clock: Option<&dyn Fn() -> u64>,
+) -> Result<StepResult, DeployRunError> {
+    let (program, line) = command;
     let arguments = ["/c".to_owned(), line.to_owned()];
     let step = DeployStep {
         program,
         arguments: &arguments,
         vclibs_dir: PATH_ENTRY,
-        deadline_seconds: GENEROUS,
+        deadline_seconds,
     };
     match clock {
         Some(injected) => run_deploy_step_with(&step, mode, stop, injected),
@@ -134,14 +182,17 @@ fn a_silent_child_ends_at_the_deadline_of_the_injected_clock() -> TestResult {
     let looks = Cell::new(0);
     let clock = || {
         looks.set(looks.get() + 1);
-        if looks.get() > LOOKS_BEFORE {
+        if looks.get() <= LOOKS_BEFORE {
+            0
+        } else if looks.get() <= LOOKS_AT_FAR {
             FAR
         } else {
-            0
+            TOO_FAR
         }
     };
     let ended = run_with(CMD, SILENT, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
     assert!(matches!(ended, Err(DeployRunError::Deadline)), "{ended:?}");
+    assert!(looks.get() <= LOOKS_AT_FAR, "the deadline is not the one of the step");
     Ok(())
 }
 
@@ -192,13 +243,96 @@ fn a_deadline_ends_the_whole_tree() -> TestResult {
     let directory = tempfile::tempdir()?;
     let held = directory.path().join("held");
     let line = format!("{CMD} /c {SILENT} > {}", held.display());
-    let clock = || if held.exists() { FAR } else { 0 };
+    let clock = || if held.exists() { TOO_FAR } else { 0 };
     let ended = run_with(CMD, &line, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock));
     assert!(matches!(ended, Err(DeployRunError::Deadline)), "{ended:?}");
-    let released = (0..RELEASE_POLLS).any(|_| {
+    assert!(released(&held), "hang guard: the child of the child still holds its file");
+    Ok(())
+}
+
+
+fn released(held: &Path) -> bool {
+    (0..RELEASE_POLLS).any(|_| {
         std::thread::sleep(RELEASE_POLL);
-        OpenOptions::new().write(true).share_mode(SHARED_WITH_NOBODY).open(&held).is_ok()
+        OpenOptions::new().write(true).share_mode(SHARED_WITH_NOBODY).open(held).is_ok()
+    })
+}
+
+
+#[test]
+fn a_child_starts_in_system32() -> TestResult {
+    let result = run("cd", CaptureMode::Probe(CAP))?;
+    let directory = String::from_utf8(result.head.expose_secret().to_vec())?;
+    assert_eq!(directory.trim().to_ascii_lowercase(), PATH_ENTRY.to_ascii_lowercase());
+    Ok(())
+}
+
+
+#[test]
+fn a_step_started_late_in_the_life_of_the_service_has_its_whole_deadline() -> TestResult {
+    let clock = || LATE_IN_THE_SERVICE;
+    let result = run_with(CMD, "exit 7", CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock))?;
+    assert_eq!((result.exit, result.tree_running), (FLOOD_EXIT, false));
+    Ok(())
+}
+
+
+/// A program that ends at once and leaves its own child at work, as an uninstaller does; the child does not hold the pipe. No quote: the job escapes it in a way `cmd.exe` does not read.
+fn leaving(work: &str, output: &Path) -> String {
+    format!("start /b {CMD} /c {work} > {} & exit 7", output.display())
+}
+
+
+#[test]
+fn a_mutating_step_lets_what_its_program_left_finish() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let done = directory.path().join("done");
+    let line = leaving(&format!("{LEFT_WORKING} ^& echo x^> {}", done.display()), &directory.path().join("held"));
+    let looks = Cell::new(0);
+    let clock = || looks.replace(looks.get() + SLOW_TICK);
+    let result = run_with(CMD, &line, CaptureMode::Mutating(CAP), &AtomicBool::new(false), Some(&clock))?;
+    assert_eq!((result.exit, result.tree_running), (FLOOD_EXIT, false));
+    assert!(done.exists(), "the child was cut");
+    Ok(())
+}
+
+
+#[test]
+fn what_never_ends_is_told_and_ended_at_the_bound_and_a_probe_does_not_wait() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let held = directory.path().join("held");
+    let line = leaving(SILENT, &held);
+    let looks = Cell::new(0);
+    let clock = || looks.replace(looks.get() + TICK);
+    let result = run_for(
+        LONG_SECONDS,
+        (CMD, &line),
+        CaptureMode::Mutating(CAP),
+        &AtomicBool::new(false),
+        Some(&clock),
+    )?;
+    assert_eq!((result.exit, result.tree_running), (FLOOD_EXIT, true));
+    assert!(released(&held), "hang guard: the child left behind still holds its file");
+    let probed = run_for(LONG_SECONDS, (CMD, &line), CaptureMode::Probe(CAP), &AtomicBool::new(false), Some(&clock))?;
+    assert_eq!((probed.exit, probed.tree_running), (FLOOD_EXIT, false));
+    assert!(released(&held), "hang guard: the child left by the probe still holds its file");
+    Ok(())
+}
+
+
+/// Started through the shell, as winget starts an uninstaller, the children do not hold the pipe: its end says nothing about them.
+#[test]
+fn the_end_of_a_job_waits_for_the_end_of_its_tree() -> TestResult {
+    let line = format!("for /l %j in (1,1,{CHILDREN}) do @{SHELL_START} {CMD} /c {SILENT}");
+    let JobOutput { child, output } = spawn_in_job(CMD, &["/c", &line], &deploy_environment(PATH_ENTRY), PATH_ENTRY)?;
+    let started = (0..RELEASE_POLLS).any(|_| {
+        std::thread::sleep(RELEASE_POLL);
+        child_process_ids(&child).is_ok_and(|ids| ids.len() > CHILDREN)
     });
-    assert!(released, "hang guard: the child of the child still holds its file");
+    assert!(started, "hang guard: the tree never started");
+    let look = look_at(&output, &mut [0; SMALL], Duration::from_secs(GENEROUS))?;
+    assert_eq!(look, Look::End);
+    end_job(&child, &output, StepEnd::Deadline);
+    assert_eq!(child_process_ids(&child)?, Vec::<u32>::new());
     Ok(())
 }

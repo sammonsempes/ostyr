@@ -208,7 +208,7 @@ pub enum ServeError {
     ReleaseKeysFile(#[source] sys_windows::types::UpdateFileError),
     #[error("release-keys.yaml cannot be written")]
     ReleaseKeysWrite(#[source] std::io::Error),
-    #[error("the system volume is not C:, the installer refuses")]
+    #[error("{WEVTUTIL_PATH} is missing (or the system volume is not C:), the installer refuses")]
     SystemVolume,
     #[error("the installed program is not named ostyr-agent-windows.exe")]
     ProgramName,

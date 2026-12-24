@@ -304,6 +304,10 @@ pub type DeployBodyFn = fn(&crate::deploy_slot::DeployEnv, &crate::deploy_slot::
 pub type DeployReadFn<'a> = dyn FnMut(&mut [u8], std::time::Duration) -> Result<crate::deploy_run::Look, sys_windows::types::ConsoleError> + 'a;
 
 
+/// Whether the job of a deploy step still holds a process.
+pub type DeployTreeFn<'a> = dyn Fn() -> Result<bool, sys_windows::types::ConsoleError> + 'a;
+
+
 /// One bounded look at the exit code of a deploy step.
 pub type DeployExitFn<'a> = dyn FnMut(std::time::Duration) -> Result<Option<u32>, sys_windows::types::ConsoleError> + 'a;
 

@@ -179,11 +179,12 @@ mod proof {
     fn facts(ended: &Result<agent_windows::deploy_run::StepResult, DeployRunError>) -> String {
         match ended {
             Ok(result) => format!(
-                "exit=0x{:08X} head={} dropped={} pipe_held={}",
+                "exit=0x{:08X} head={} dropped={} pipe_held={} tree_running={}",
                 result.exit,
                 result.head.expose_secret().len(),
                 result.dropped,
-                result.pipe_held
+                result.pipe_held,
+                result.tree_running
             ),
             Err(error) => format!("{error:?}"),
         }

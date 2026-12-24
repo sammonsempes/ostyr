@@ -8,7 +8,7 @@ use crate::model::STOP_POLL_MILLIS;
 use crate::model::{READ_CHUNK_BYTES, WORKING_DIRECTORY};
 #[cfg(windows)]
 use crate::serve::{error_line, monotonic_millis};
-use crate::types::{DeployExitFn, DeployReadFn};
+use crate::types::{DeployExitFn, DeployReadFn, DeployTreeFn};
 use crate::winget::{PATH_NAME, SYSTEM_ROOT_PAIR};
 use secrecy::SecretSlice;
 #[cfg(windows)]
@@ -19,7 +19,7 @@ use std::time::Instant;
 #[cfg(windows)]
 use sys_windows::job_output::{read_output, ChildOutput, OutputRead};
 #[cfg(windows)]
-use sys_windows::job_spawn::{spawn_in_job, wait_for_exit, JobChild, JobOutput, MAX_WAIT_MILLIS};
+use sys_windows::job_spawn::{child_process_ids, spawn_in_job, wait_for_exit, JobChild, JobOutput, MAX_WAIT_MILLIS};
 use sys_windows::types::ConsoleError;
 use tracing::warn;
 
@@ -34,6 +34,10 @@ pub const WINGET_PROBE_SECONDS: u64 = 60;
 
 /// How long the pipe is still read once the child has exited.
 pub const DRAIN_GRACE_SECONDS: u64 = 5;
+
+
+/// How long after its program a mutating step lets the rest of the tree work: an uninstaller goes on from a copy of itself once winget has ended.
+pub const DEPLOY_TREE_SECONDS: u64 = 120;
 
 
 pub const PROBE_CAP_BYTES: usize = 65_536;
@@ -84,13 +88,14 @@ pub enum CaptureMode {
 }
 
 
-/// The child's own exit code and the head of its output; `Debug` hides the bytes. With `pipe_held` the output may be cut short.
+/// The child's own exit code and the head of its output; `Debug` hides the bytes. With `pipe_held` the output may be cut short; with `tree_running` a mutating step left a process at work, which its end cuts.
 #[derive(Debug)]
 pub struct StepResult {
     pub exit: u32,
     pub head: SecretSlice<u8>,
     pub dropped: u64,
     pub pipe_held: bool,
+    pub tree_running: bool,
 }
 
 
@@ -122,10 +127,20 @@ pub enum StepEnd {
 }
 
 
-/// The child as the loop sees it: a read of at most the given wait, a look at its exit of at most the given wait, a monotonic clock in milliseconds, the stop flag.
+/// A followed run: why it ended, its output, and whether a mutating step still had a process at its bound.
+pub struct Followed {
+    pub end: StepEnd,
+    pub capture: Capture,
+    pub tree_running: bool,
+}
+
+
+/// The child as the loop sees it: a read and a look at its exit of at most the given wait, whether its job holds a process, a pause, a monotonic clock in milliseconds, the stop flag.
 pub struct StepWatch<'a> {
     pub read: &'a mut DeployReadFn<'a>,
     pub exited: &'a mut DeployExitFn<'a>,
+    pub tree: &'a DeployTreeFn<'a>,
+    pub pause: &'a dyn Fn(Duration),
     pub clock: &'a dyn Fn() -> u64,
     pub stopped: &'a dyn Fn() -> bool,
 }
@@ -193,14 +208,53 @@ pub fn exit_wait(read_waited: bool, slice: Duration) -> Duration {
 }
 
 
-/// Reads the pipe and watches the child together until `end_of_step` decides; the caller ends the job.
+/// Whether the job still holds a process; a look that fails is logged once per run and never read as an empty job.
+pub fn tree_runs(look: Result<bool, ConsoleError>, blind: &mut bool) -> bool {
+    look.unwrap_or_else(|error| {
+        if !*blind {
+            warn!(%error, "deploy job not readable, taken as running");
+        }
+        *blind = true;
+        true
+    })
+}
+
+
+/// Waits until the job holds no process, at most `DEPLOY_TREE_SECONDS` from the exit of the program, the step's deadline or the stop; a pipe still open is read meanwhile, so nobody blocks on it.
+pub fn tree_left(watch: &mut StepWatch<'_>, buffer: &mut [u8], output: (&mut Capture, usize, &mut bool), exited_at: u64, deadline_at: u64) -> bool {
+    let (capture, cap, lost) = output;
+    let until = exited_at.saturating_add(DEPLOY_TREE_SECONDS * MILLIS_PER_SECOND).min(deadline_at);
+    let mut blind = false;
+    (0..MAX_STEPS)
+        .find_map(|_| {
+            let runs = tree_runs((watch.tree)(), &mut blind);
+            let left = until.saturating_sub((watch.clock)());
+            if !runs {
+                Some(false)
+            } else if left == 0 || (watch.stopped)() {
+                Some(true)
+            } else {
+                let slice = Duration::from_millis(left.min(STOP_POLL_MILLIS));
+                let look = capture.open.then(|| (watch.read)(buffer, slice));
+                if !matches!(look, Some(Ok(_))) {
+                    (watch.pause)(slice);
+                }
+                look.into_iter().for_each(|found| take_look(capture, cap, buffer, found, lost));
+                None
+            }
+        })
+        .unwrap_or(true)
+}
+
+
+/// Reads the pipe and watches the child together until `end_of_step` decides, then lets the tree of a mutating step finish; the caller ends the job.
 pub fn follow(
     watch: &mut StepWatch<'_>,
     buffer: &mut [u8],
     mode: CaptureMode,
     started: u64,
     deadline_seconds: u64,
-) -> Result<(StepEnd, Capture), ConsoleError> {
+) -> Result<Followed, ConsoleError> {
     let limit = deadline_seconds.saturating_mul(MILLIS_PER_SECOND);
     let mut first_exit: Option<(u32, u64)> = None;
     let mut lost = false;
@@ -230,18 +284,26 @@ pub fn follow(
             .transpose()
         })
         .unwrap_or(Ok(StepEnd::Deadline))?;
-    Ok((end, capture))
+    let tree_running = match (mode, end, first_exit) {
+        (CaptureMode::Mutating(cap), StepEnd::Exited { .. }, Some((_, exited_at))) => {
+            tree_left(watch, buffer, (&mut capture, cap, &mut lost), exited_at, started.saturating_add(limit))
+        }
+        _ => false,
+    };
+    Ok(Followed { end, capture, tree_running })
 }
 
 
 /// The result of an ended run: an exit code only when the child ended by itself.
-pub fn step_result(mode: CaptureMode, end: StepEnd, capture: Capture) -> Result<StepResult, DeployRunError> {
+pub fn step_result(mode: CaptureMode, followed: Followed) -> Result<StepResult, DeployRunError> {
+    let Followed { end, capture, tree_running } = followed;
     match end {
         StepEnd::Exited { exit, pipe_held } => Ok(StepResult {
             exit,
             head: SecretSlice::from(capture.head),
             dropped: capture.dropped,
             pipe_held,
+            tree_running,
         }),
         StepEnd::Deadline => Err(DeployRunError::Deadline),
         StepEnd::Stopped => Err(DeployRunError::Stopped),
@@ -260,7 +322,7 @@ pub fn look_at(output: &ChildOutput, buffer: &mut [u8], wait: Duration) -> Resul
 }
 
 
-/// Ends the whole tree of a run that did not end by itself; a failure is logged and never replaces the end (closing the job right after ends the tree too).
+/// Ends the whole tree of a run that did not end by itself and waits for it; a failure is logged and never replaces the end (closing the job right after ends the tree too).
 #[cfg(windows)]
 pub fn end_job(child: &JobChild, output: &ChildOutput, end: StepEnd) {
     if !matches!(end, StepEnd::Exited { .. }) {
@@ -298,11 +360,13 @@ pub fn run_deploy_step_with(
         let mut watch = StepWatch {
             read: &mut |chunk, wait| look_at(&output, chunk, wait),
             exited: &mut |wait| wait_for_exit(&child, u32::try_from(wait.as_millis()).unwrap_or(MAX_WAIT_MILLIS)),
+            tree: &|| child_process_ids(&child).map(|ids| !ids.is_empty()),
+            pause: &std::thread::sleep,
             clock,
             stopped: &stopped,
         };
-        let (end, capture) = follow(&mut watch, &mut buffer, mode, started, step.deadline_seconds)?;
-        end_job(&child, &output, end);
-        step_result(mode, end, capture)
+        let followed = follow(&mut watch, &mut buffer, mode, started, step.deadline_seconds)?;
+        end_job(&child, &output, followed.end);
+        step_result(mode, followed)
     }
 }

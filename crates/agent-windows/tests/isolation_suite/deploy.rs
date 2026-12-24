@@ -519,3 +519,25 @@ fn a_deadline_has_its_word_a_stop_writes_nothing_and_other_failures_are_the_call
     assert_eq!(install_end(&DeployRunError::TooLarge(1)), None);
     Ok(())
 }
+
+
+#[test]
+fn a_refused_order_gives_back_its_own_target_only() -> TestResult {
+    let root = tempdir()?;
+    isolation::force_logging()?;
+    let env = isolation::deploy_env(root.path());
+    let (queue, _receiver) = admin_queue();
+    let deploy = deploy_execute_fn(queue.clone(), Arc::clone(&env));
+    assert_eq!(deploy(command(FIRST, deploy_action())), Ok(()));
+    (1..ADMIN_QUEUE).try_for_each(|_| queue.try_send(order(AdminKind::Ping, THIRD)))?;
+    assert_eq!(deploy(command(SECOND, deploy_action())), Err(ExecuteRefusal::Busy));
+    let kept: Vec<u64> = env
+        .pending
+        .lock()
+        .map_err(|_poisoned| "poisoned")?
+        .iter()
+        .map(|waiting| waiting.order.sequence)
+        .collect();
+    assert_eq!(kept, [FIRST]);
+    Ok(())
+}

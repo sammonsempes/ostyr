@@ -8,3 +8,7 @@ pub type SceneRead<'a> = &'a dyn Fn(&mut [u8], Duration, &Cell<u64>) -> Result<L
 
 
 pub type SceneExit<'a> = &'a dyn Fn(Duration, &Cell<u64>) -> Result<Option<u32>, ConsoleError>;
+
+
+/// Whether the tree of a run still holds a process, on the clock of the scene.
+pub type SceneTree<'a> = &'a dyn Fn(&Cell<u64>) -> Result<bool, ConsoleError>;
