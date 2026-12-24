@@ -1,0 +1,43 @@
+feeds:
+  - name: threatfox
+    format: abuse_ch_threatfox
+    path: /var/lib/ostyr-intel-feeds/threatfox.csv
+    tlp: green
+    ttl_seconds: 604800
+  - name: feodo
+    format: abuse_ch_feodo
+    path: /var/lib/ostyr-intel-feeds/feodo.csv
+    default_confidence: 90
+    tlp: green
+    ttl_seconds: 604800
+  - name: otx
+    format: otx_pulses
+    path: /var/lib/ostyr-intel-feeds/otx.json
+    tlp: green
+    ttl_seconds: 2592000
+clickhouse:
+  url: "https://clickhouse:8443"
+  user: intelload
+  password_file: /run/secrets/clickhouse_intelload_password
+  ca_file: /run/secrets/pg_ca
+  database: ostyr
+  table: iocs
+  dictionary: ioc_trie
+  timeout_ms: 120000
+  tenant: default
+retro:
+  reader:
+    url: "https://clickhouse:8443"
+    user: intelread
+    password_file: /run/secrets/clickhouse_intelread_password
+    ca_file: /run/secrets/pg_ca
+    database: ostyr
+    table: iocs
+    dictionary: ioc_trie
+    timeout_ms: 60000
+    tenant: default
+  events_database: ostyr
+  events_table: events
+  interval_seconds: 3600
+  window_seconds: 86400
+  pg_settings: /etc/ostyr/intel-pg.yaml

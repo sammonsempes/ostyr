@@ -1,0 +1,32 @@
+[Unit]
+Description=Ostyr watch of the platform services
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ostyr-stack-watch /srv/ostyr/deploy/compose/config/stack-watch.yaml /run/ostyr-stack-watch/state.json /run/credentials/ostyr-stack-watch.service
+LoadCredential=discord:/srv/ostyr/deploy/compose/secrets/oncall_discord_webhook
+RuntimeDirectory=ostyr-stack-watch
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=90
+UMask=0077
+SyslogLevel=notice
+LogLevelMax=notice
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=256M
+TasksMax=64

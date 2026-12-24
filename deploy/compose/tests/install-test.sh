@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: deploy/compose/tests/install-test.sh            (as root: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh and build.sh)
+# Usage: deploy/compose/tests/install-test.sh            (as root: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh, build.sh and stack-watch.sh)
 #        deploy/compose/tests/install-test.sh mutants    (each mutated copy of install.sh must fail the check named for it; INSTALL_TEST_ONLY=<regex on the mutant name> runs some)
 # Checks the host grammar, the step order and names, the admin bootstrap (secret never on the terminal, never in an argument), the rerun and a failure in each step.
 set -euo pipefail
@@ -46,7 +46,7 @@ case "$subcommand" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln; do
+        for service in postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla vuln intel; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""
@@ -58,8 +58,10 @@ case "$subcommand" in
             [ "$fail:$service" != waflogkeepunhealthy:waflogkeep ] || health=unhealthy
             [ "$fail:$service" != crowdsecunhealthy:crowdsec ] || health=unhealthy
             [ "$service" != vuln ] || health=unhealthy
+            [ "$service" != intel ] || health=unhealthy
             [ "$fail:$service" != slaunhealthy:sla ] || health=unhealthy
             [ "$fail:$service" != vulnstopped:vuln ] || state=exited
+            [ "$fail:$service" != intelstopped:intel ] || state=exited
             echo "$service $state 0 $health"
         done
         echo "natsinit exited 0 "
@@ -202,7 +204,16 @@ here="$(dirname "$0")/.."
 echo "build.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 [ "$(cat "$here/fail" 2>/dev/null || true)" != build ] || exit 1
 STUB
-    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh"
+    cat >"$work/compose/stack-watch.sh" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")/.."
+echo "stack-watch.sh${*:+ $*} COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/watch-calls.log"
+[ "${1:-}" = --check ] || echo "stack-watch.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
+case "$(cat "$here/fail" 2>/dev/null || true):${1:-run}" in
+    watchrefused:--check | stackwatch:run) exit 1 ;;
+esac
+STUB
+    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh" "$work/compose/stack-watch.sh"
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
         -e "s|^readonly CONNCAP_DIR=/etc/ostyr\$|readonly CONNCAP_DIR=$work/etc-ostyr|" -e "s|^readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft\$|readonly CONNCAP_INSTALLED=$work/etc-ostyr/waf-conncap.nft|" \
         -e "s|^readonly SYSTEMCTL=/usr/bin/systemctl\$|readonly SYSTEMCTL=$work/systemctl-stub|" -e "s|^readonly SYSTEMD_RUN_DIR=/run/systemd/system\$|readonly SYSTEMD_RUN_DIR=$work/run-systemd|" \
@@ -252,7 +263,7 @@ happy_path() {
     local ok=0 log steps link code
     log="$(run_install "$GOOD_HOST")" || ok=1
     steps="$(grep '^install: step' <<<"$log" | tr '\n' ' ')"
-    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step decoy install: step bootstrap-admin install: step admin-link " ]] || ok=1
+    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step stack-watch install: step decoy install: step bootstrap-admin install: step admin-link " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
     grep -qx "admin_user_file: $secrets/admin-user (root 0600: the user id, no secret)" <<<"$log" || ok=1
@@ -274,6 +285,10 @@ happy_path() {
     ! grep -qF 'ostyr-auth' "$work/calls.log" || ok=1
     grep -qF "init.sh $GOOD_HOST" "$work/calls.log" || ok=1
     grep -qF 'build.sh' "$work/calls.log" || ok=1
+    [[ "$(cat "$work/watch-calls.log")" == $'stack-watch.sh --check COMPOSE_FILE=unset\nstack-watch.sh COMPOSE_FILE=unset' ]] || ok=1
+    [[ "$(grep -n '^stack-watch.sh' "$work/calls.log" | cut -d: -f1)" -gt "$(grep -n ' up -d ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
+    grep -qxF 'install: run fetch-feeds.sh, or vuln is reported' <<<"$log" || ok=1
+    grep -qxF 'intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day' <<<"$log" || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/admin-user")" == 0:600:1 ]] || ok=1
@@ -291,7 +306,9 @@ rerun_changes_nothing() {
     run_install "$GOOD_HOST" >/dev/null || return 1
     before="$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")"
     : >"$work/calls.log"
+    : >"$work/watch-calls.log"
     log="$(run_install "$GOOD_HOST")" || ok=1
+    [[ ! -s "$work/watch-calls.log" ]] || ok=1
     grep -qF "install: already installed for $GOOD_HOST, decoy passkey present or registered" <<<"$log" || ok=1
     [[ "$(grep -c '^install: step' <<<"$log")" -eq 1 ]] && grep -qx 'install: step decoy' <<<"$log" || ok=1
     [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 1 && "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
@@ -354,14 +371,14 @@ crowdsec_is_waited_for() {
     [[ "$ok" -eq 0 ]]
 }
 
-vuln_is_waited_for_running_only() {
+vuln_and_intel_are_waited_for_running_only() {
     local ok=0 log name
     rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
     log="$(run_install "$GOOD_HOST")" || ok=1
     grep -qxF 'install: step wait-healthy failed' <<<"$log" && ok=1
     [[ -e "$secrets/install-done" ]] || ok=1
     rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
-    for name in vulnstopped slaunhealthy; do
+    for name in vulnstopped intelstopped slaunhealthy; do
         printf '%s' "$name" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
         grep -qxF 'install: step wait-healthy failed' <<<"$log" || ok=1
@@ -373,7 +390,7 @@ vuln_is_waited_for_running_only() {
 
 failed_step_is_named() {
     local ok=0 step name log later
-    for entry in init:init build:build up:up wait:wait-healthy decoyfail:decoy bootstrap:bootstrap-admin; do
+    for entry in init:init build:build up:up wait:wait-healthy stackwatch:stack-watch decoyfail:decoy bootstrap:bootstrap-admin; do
         step="${entry%%:*}"
         name="${entry#*:}"
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
@@ -714,6 +731,23 @@ no_step_ran() {
     [[ ! -e "$secrets" ]] && ! grep -qE '^(init.sh|build.sh|docker compose.* up)' "$work/calls.log"
 }
 
+refused_watch_changes_nothing() {
+    local ok=0 log
+    printf 'watchrefused' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qxF 'install: this clone cannot be watched: nothing was changed' <<<"$log" || ok=1
+    ! grep -q '^install: step' <<<"$log" || ok=1
+    [[ "$(cat "$work/watch-calls.log")" == 'stack-watch.sh --check COMPOSE_FILE=unset' ]] || ok=1
+    no_step_ran && ! grep -qE 'init.sh|build.sh| up ' "$work/calls.log" || ok=1
+    [[ ! -e "$work/nft-calls.log" && ! -e "$work/order.log" && ! -e "$work/etc-ostyr" && ! -e "$work/dropin-dir" ]] || ok=1
+    rm -f "$work/fail"
+    run_install "$GOOD_HOST" >/dev/null || ok=1
+    printf 'watchrefused' >"$work/fail"
+    run_install "$GOOD_HOST" >/dev/null || ok=1
+    rm -f "$work/fail"
+    [[ "$ok" -eq 0 ]]
+}
+
 conncap_failure_changes_nothing() {
     local ok=0 mode log
     for mode in nftcheck nftload nftreadback nftreadhook reload showfails showempty showtwice showignored; do
@@ -877,7 +911,7 @@ run_checks() {
     expect "the IPv4 pattern of install.sh is byte-equal to the one of init.sh" init_and_ipv4_patterns_agree
     rm -rf "$work"
     setup
-    expect "the happy path runs the six steps in order, prints one enrolment link once, keeps it out of every file and argument, and cleans the environment" happy_path
+    expect "the happy path runs the seven steps in order, prints one enrolment link once, keeps it out of every file and argument, and cleans the environment" happy_path
     rm -rf "$work"
     setup
     expect "a rerun on an installed stack changes nothing, says so, and another host is refused" rerun_changes_nothing
@@ -930,10 +964,13 @@ run_checks() {
     setup
     expect "the passkey profile, the passkeyenrol wait and the 9445 probe are always on" passkey_profile_is_always_on
     expect "an unhealthy crowdsec or waflogkeep and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
-    expect "vuln is waited for as running only: unhealthy without feeds installs, an exited vuln fails the wait-healthy step" vuln_is_waited_for_running_only
+    expect "vuln and intel are waited for as running only: unhealthy without feeds installs, an exited vuln or intel fails the wait-healthy step" vuln_and_intel_are_waited_for_running_only
     rm -rf "$work"
     setup
     expect "the per-source cap table is checked, installed as a copy, loaded from it and read back before any step, then bound to Docker's start, on a rerun too" conncap_is_loaded_first
+    rm -rf "$work"
+    setup
+    expect "a clone that stack-watch.sh --check refuses stops the first install before the cap table, init.sh, build.sh and up, and never an installed stack" refused_watch_changes_nothing
     rm -rf "$work"
     setup
     expect "a failed check, load or read back of the cap table or of the Docker drop-in, a missing or linked file changes nothing else" conncap_failure_changes_nothing
@@ -1002,10 +1039,15 @@ run_mutants() {
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@cp "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1'
         'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
         'crowdsec_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep '
-        'vuln_running_wait_dropped@@vuln is waited for as running only@@for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do@@for service in; do'
-        'vuln_health_exception_widened@@vuln is waited for as running only@@synthetic statuspage sla)
-readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)@@synthetic statuspage)
-readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln sla)'
+        'vuln_running_wait_dropped@@vuln and intel are waited for as running only@@for service in "${RUNNING_WITHOUT_HEALTH_SERVICES[@]}"; do@@for service in; do'
+        'vuln_health_exception_widened@@vuln and intel are waited for as running only@@synthetic statuspage sla)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@synthetic statuspage)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel sla)'
+        'intel_waited_healthy@@vuln and intel are waited for as running only@@synthetic statuspage sla)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@synthetic statuspage sla intel)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
+        'intel_not_waited@@vuln and intel are waited for as running only@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)@@readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)'
+        'intel_feeds_line_dropped@@the happy path@@echo "intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day"@@:'
         'crowdsecinit_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
         'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply wafownlogkeep crowdsec '
         'wafownlogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec '
@@ -1073,12 +1115,37 @@ ExecStartPre=/usr/sbin/nft'
 if [ "$installed" -eq 1 ]; then@@if [ "$installed" -eq 0 ]; then run_conncap; fi
 
 if [ "$installed" -eq 1 ]; then'
-        'decoy_step_skipped@@the happy path@@step wait-healthy wait_ready
-step decoy run_decoy@@step wait-healthy wait_ready
+        'decoy_step_skipped@@the happy path@@step stack-watch run_stack_watch
+step decoy run_decoy@@step stack-watch run_stack_watch
 step decoy true'
-        'decoy_after_admin@@the happy path@@step wait-healthy wait_ready
+        'watch_step_removed@@the happy path@@step stack-watch run_stack_watch
+@@'
+        'watch_step_skipped@@a failed step is named@@step stack-watch run_stack_watch@@step stack-watch true'
+        'watch_before_wait@@the happy path@@step wait-healthy wait_ready
+step stack-watch run_stack_watch@@step stack-watch run_stack_watch
+step wait-healthy wait_ready'
+        'watch_after_admin@@a failed step is named@@step stack-watch run_stack_watch
 step decoy run_decoy
-step bootstrap-admin bootstrap_admin@@step wait-healthy wait_ready
+step bootstrap-admin bootstrap_admin@@step decoy run_decoy
+step bootstrap-admin bootstrap_admin
+step stack-watch run_stack_watch'
+        'watch_on_a_rerun@@a rerun on an installed stack@@    step decoy run_decoy
+    if [ "$new_link" -eq 1 ]; then@@    step stack-watch run_stack_watch
+    step decoy run_decoy
+    if [ "$new_link" -eq 1 ]; then'
+        'watch_check_removed@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail@@true || fail'
+        'watch_check_on_an_installed_stack@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check@@clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check'
+        'watch_check_after_build@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"@@step() {
+    echo "install: step $1"
+    "${@:2}" || fail "step $1 failed"
+    [ "$1" != build ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+}'
+        'watch_check_after_conncap@@a clone that stack-watch.sh --check refuses@@[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"
+run_conncap@@run_conncap
+[ "$installed" -eq 1 ] || clean "$BASH_BIN" -p "$COMPOSE_DIR/stack-watch.sh" --check || fail "this clone cannot be watched: nothing was changed"'
+        'decoy_after_admin@@the happy path@@step stack-watch run_stack_watch
+step decoy run_decoy
+step bootstrap-admin bootstrap_admin@@step stack-watch run_stack_watch
 step bootstrap-admin bootstrap_admin
 step decoy run_decoy'
         'decoy_rerun_skipped@@a rerun on an installed stack@@    step decoy run_decoy

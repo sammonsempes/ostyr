@@ -8,6 +8,7 @@ CA="$PWD/secrets/ca.crt"
 readonly IMAGE CA
 readonly CURL=(curl -sS --max-time 20 --cacert /ca.crt)
 readonly DICTIONARY_PORT_HEX=24E0
+docker pull --quiet "$IMAGE" >/dev/null
 
 ch() {
     local user="$1" statement="$2" extra="${3:-}"

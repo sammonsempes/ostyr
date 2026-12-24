@@ -2,7 +2,7 @@
 # Usage: deploy/compose/tests/compose-lab.sh <task-id>
 # Build the agent first: cargo build --release --target x86_64-unknown-linux-musl -p agent-channel --example channel_agent
 # Live proof inside a booted ubuntu-docker lab (LAB_PROFILE=ubuntu-docker lab/up.sh <task-id>), never on the host: the image holds Docker, the compose
-# plugin and openssl (the daemon is restarted to read the proxy drop-in cloud-init writes after it started); on another profile they are installed from the Ubuntu archive through the lab proxy. Needs target/deploy-compose/image from deploy/compose/build.sh.
+# plugin and openssl (the daemon is restarted to read the proxy drop-in cloud-init writes after it started); on another profile they are installed from the Ubuntu archive through the lab proxy. Needs target/deploy-compose/image and target/deploy-compose/host from deploy/compose/build.sh.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +10,7 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 REPO_DIR="$(dirname "$(dirname "$COMPOSE_DIR")")"
 readonly TESTS_DIR COMPOSE_DIR REPO_DIR
 readonly IMAGE_DIR="$REPO_DIR/target/deploy-compose/image"
+readonly HOST_BIN_DIR="$REPO_DIR/target/deploy-compose/host"
 readonly READY_ATTEMPTS=90
 readonly API_PORT=8443
 readonly BREAK_GLASS_API_PORT=18443
@@ -23,6 +24,7 @@ readonly LOG_ATTEMPTS=30
 PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.yaml")"
 readonly PG_IMAGE
 readonly VM_WORK_DIR=/srv/ostyr-lab
+readonly VM_HOST_BIN_DIR=/srv/target/deploy-compose/host
 readonly LOCK_PROOF_WAIT_SECONDS=3
 readonly LAB_USER_COUNT=7
 readonly LAB_ENROLLED_COUNT=6
@@ -166,12 +168,17 @@ expect "init.sh accepts the file it rendered" remote "cd plant && sudo ./init.sh
 expect "the installed certificates verify against the CA" remote "cd compose && sudo openssl verify -CAfile secrets/ca.crt secrets/pg_server.crt secrets/api_tls.crt"
 remote "cd compose && sudo find secrets -exec stat -c '%a %u %n' {} +"
 
+remote "sudo install -d -m 0755 /srv/target /srv/target/deploy-compose $VM_HOST_BIN_DIR"
+copy_into_vm "$HOST_BIN_DIR" "$VM_HOST_BIN_DIR"
+remote "sudo chown -R root:root /srv/target && sudo chmod -R go-w /srv/target"
 remote "cd compose && sudo cp build.sh /tmp/build.sh.keep && printf '#!/bin/sh\nexit 0\n' | sudo tee build.sh >/dev/null"
 install_output="$(remote "cd compose && sudo ./install.sh $PUBLIC_HOST" 2>&1 || true)"
 remote "cd compose && sudo cp /tmp/build.sh.keep build.sh"
 printf '%s\n' "$install_output" | sed 's|^admin_enrolment_link: .*|admin_enrolment_link: <not shown>|'
 expect "install.sh brought the stack up, created the administrator and printed one enrolment link on 9445 (the image build step was a stub: the lab built the images)" \
     test "$(grep -c -x -e 'install: done' <<<"$install_output")/$(grep -c -E "^admin_enrolment_link: https://$PUBLIC_HOST:9445/enrol#default\.[A-Za-z0-9_-]{43}\$" <<<"$install_output")" = "1/1"
+expect "install.sh left the stack watch enabled, active and running the installed command, and said that no webhook is set" \
+    test "$(remote "systemctl is-enabled ostyr-stack-watch.timer; systemctl is-active ostyr-stack-watch.timer; sudo grep -c '^ExecStart=/usr/local/bin/ostyr-stack-watch $VM_WORK_DIR/compose/' /etc/systemd/system/ostyr-stack-watch.service" | tr '\n' ' ')$(grep -c -x -F 'stack-watch: running, but no webhook is set: nobody is told (see README, Discord alerts)' <<<"$install_output")" = "enabled active 1 1"
 expect "the API answers /health over TLS on the loopback break-glass port" wait_ready
 expect "the API answers /health over TLS through the WAF under the public name" wait_ready_through_waf
 compose "ps"
@@ -714,7 +721,7 @@ printf '%s\n' "$clickhouse_proofs"
 clickhouse_value() {
     printf '%s\n' "$clickhouse_proofs" | sed -n "s/^$1 //p"
 }
-expect "the schema holds 9 objects (6 tables, 3 views)" test "$(clickhouse_value objects)" = 9
+expect "the schema holds 9 objects (6 tables, 3 views) beside the indicator table and dictionary of intel" test "$(clickhouse_value objects)" = 9
 expect "the reader reads events (0 rows)" test "$(clickhouse_value reader_select)" = 0
 expect "the reader INSERT is refused (497: no grant, and readonly=2 besides)" test "$(clickhouse_value reader_insert_code)" = 497
 expect "the reader cannot lift readonly=2 (164)" test "$(clickhouse_value reader_lift_readonly_code)" = 164
@@ -925,6 +932,49 @@ for check in readonly cap no-new publish; do
     publish) expect "sla publishes no port" test -z "$(published_ports sla)" ;;
     esac
 done
+intel_proofs="$(remote "cd compose && sudo INTEL_PROOF_WATCH=${INTEL_PROOF_WATCH:-1} bash tests/intel-proof.sh secrets/ca.crt $NATS_BOX_IMAGE $VM_WORK_DIR/intel-work")"
+printf '%s\n' "$intel_proofs"
+intel_lines() {
+    grep -c -x -E "$@" <<<"$intel_proofs"
+}
+expect "the intel proof ran to its end" test "$(intel_lines 'proof_end 1')" = 1
+expect "with no feed file intel runs, names each of the three feeds and has no heartbeat" test "$(intel_lines -e 'cold_running true' -e 'cold_missing_(threatfox|feodo|otx) 1' -e 'cold_probe missing')" = 5
+expect "intel runs as 61170 with 1 GiB, a 1500 second grace and a 1800 second start period, and its feeds mount is read-only" \
+    test "$(intel_lines -e 'limits 61170:61170 1073741824 1500 30m0s' -e 'feeds_mount_rw false' -e 'feeds_dir 755 0:0')" = 3
+expect "intel mounts exactly its settings, its state, the feeds, the CA and its three passwords" test "$(intel_lines \
+    'intel_mounts /etc/ostyr /run/secrets/clickhouse_intelload_password /run/secrets/clickhouse_intelread_password /run/secrets/intel_pg_password /run/secrets/pg_ca /var/lib/ostyr-intel /var/lib/ostyr-intel-feeds')" = 1
+expect "an owner without a key: three feeds listed are unhealthy, feodo alone is healthy" \
+    test "$(intel_lines -e 'keyless_fetch_exit 0' -e 'keyless_files feodo.csv feodo.pin' -e 'keyless_health_with_three unhealthy' -e 'feodo_alone_health healthy' -e 'feodo_alone_reload_audited [1-9][0-9]*')" = 5
+expect "with test keys the script fetches the archive and both OTX pages, and the cold service loads the three feeds" \
+    test "$(intel_lines -e 'keyed_fetch_exit 0' -e 'keyed_rows 194265' -e 'keyed_pin equal' -e 'full_round_done 1' -e 'full_health healthy' -e 'full_stored feodo=3 otx=3 threatfox=[1-9][0-9]*' -e 'full_old_pulse_kept 1' -e 'full_oom false 0')" = 8
+expect "a stop during a round and an idle one exit 0, never killed" test "$(intel_lines -e 'stop_busy_round_was_running 1' -e 'stop_busy_round_ended 1' -e 'stop_(busy|idle)_state 0 false')" = 4
+expect "a changed line of a feed file is in the next round" test "$(intel_lines -e 'local_rows 10.0.0.0/8 198.51.100.201 198.51.100.210' -e 'refreshed_rows 10.0.0.0/8 198.51.100.201 198.51.100.210 198.51.100.211')" = 2
+expect "a past event to a listed address raises one alert, none for an unlisted or private address or another tenant" \
+    test "$(intel_lines -e 'alerts_before 0' -e 'events_stored default=3 other=1 ?' -e 'alert_rows default intel.retro_match.ip medium listed-host' -e 'alerts_status 200' -e 'alerts_api intel.retro_match.ip 198.51.100.201 local ::ffff:198.51.100.201 green')" = 5
+expect "two more rounds and a restart write no second alert" test "$(intel_lines -e 'alerts_after_two_rounds 1' -e 'resumed 1' -e 'alerts_after_restart 1')" = 3
+expect "a stopped PostgreSQL and a stopped ClickHouse make intel unhealthy, and it recovers" \
+    test "$(intel_lines -e '(postgres|clickhouse)_stopped_health unhealthy' -e '(postgres|clickhouse)_back_health healthy' -e 'after_both_health healthy')" = 5
+expect "with a feed missing, a stopped ClickHouse changes the class from feed_failed to stored_unreadable" \
+    test "$(intel_lines -e 'missing_feed_class 1' -e 'missing_feed_then_clickhouse_class 1')" = 2
+expect "a hostile feed file is named, feodo loads beside it and the container is not killed" \
+    test "$(intel_lines -e 'hostile_(too_broad|one_gib|fifo|symlink) feodo_read=[1-9][0-9]* state=true/false/0 .+' -e 'hostile_[a-z_]+_secret_hits 0' -e 'too_broad_not_stored 0')" = 9
+expect "a feeds file that names another tenant or the loader as the reader is refused and audited" \
+    test "$(intel_lines -e 'refused_(both_tenants|reader_tenant|reader_is_loader) audited=1 running=true' -e 'reload_after_refusals 0' -e 'health_after_refusals healthy')" = 5
+expect "no secret text is in a log, an inspect, the configuration, the journal, the audit, ps, the fetch, a feed or the image, and the scan finds a planted one" \
+    test "$(intel_lines -e 'positive_control 2' -e 'sampled_rounds_saw_keyed_curl 1' -e 'secret_(logs|inspect|config|journal|audit|ps|fetch_log|feeds) 0' -e 'secret_image 0 control 1 members [0-9]+')" = 11
+if [[ "${INTEL_PROOF_WATCH:-1}" == 1 ]]; then
+    expect "the stack watch names intel only once it is stopped" test "$(intel_lines -e 'watch_posts_before [0-9]+ intel=0' -e 'watch_told .+')" = 2
+fi
+for check in readonly cap no-new publish; do
+    case "$check" in
+    readonly) expect "the intel root filesystem is read-only" test "$(inspect_service intel '{{.HostConfig.ReadonlyRootfs}}')" = true ;;
+    cap) expect "the intel service drops every capability" test "$(inspect_service intel '{{.HostConfig.CapDrop}}')" = "[ALL]" ;;
+    no-new) expect "the intel service has no-new-privileges" test "$(inspect_service intel '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]" ;;
+    publish) expect "intel publishes no port" test -z "$(published_ports intel)" ;;
+    esac
+done
+expect "the intel password files are 400 for 61170 and its PostgreSQL copy equals its source" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/intel_pg_password secrets/clickhouse_intelload_password secrets/clickhouse_intelread_password | xargs \
+    | grep -qx 'secrets/intel_pg_password 400 61170:61170 secrets/clickhouse_intelload_password 400 61170:61170 secrets/clickhouse_intelread_password 400 61170:61170' && sudo cmp secrets/intel_pg_password secrets/pg_service_password"
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

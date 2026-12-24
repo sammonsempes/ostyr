@@ -96,7 +96,7 @@ readonly NATS_CLAIM_SUBJECT='desktop.claim.*.*'
 readonly NATS_ORDERS_DIRECT_GET='$JS.API.DIRECT.GET.orders'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply waflogkeep wafownlogkeep crowdsecinit crowdsec synthetic statuspage sla vuln intel)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events synthetic statuspage slametrics metricsread intelload intelread)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -255,7 +255,7 @@ expected_owner() {
     statuspage_pg_password | clickhouse_statuspage_password) printf '%s:%s' "$STATUSPAGE_UID" "$STATUSPAGE_UID" ;;
     sla_pg_password | sla_clickhouse_password) printf '%s:%s' "$SLA_UID" "$SLA_UID" ;;
     vuln_pg_password | vuln_clickhouse_password) printf '%s:%s' "$VULN_UID" "$VULN_UID" ;;
-    clickhouse_intelload_password | clickhouse_intelread_password) printf '%s:%s' "$INTEL_UID" "$INTEL_UID" ;;
+    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf '%s:%s' "$INTEL_UID" "$INTEL_UID" ;;
     waf/front.key) printf '%s:%s' "$WAF_UID" "$WAF_UID" ;;
     zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
@@ -267,7 +267,7 @@ expected_mode() {
     *.crt | waf/routes.yaml | waf/settings.yaml | command-keys.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password | oncall_discord_webhook | synthetic_pg_password | statuspage_pg_password | sla_pg_password | sla_clickhouse_password | vuln_pg_password | vuln_clickhouse_password) printf '400' ;;
     clickhouse_events_password | clickhouse_metricsread_password | enrol_store.key | command_update_seed | command_policy_seed | command_routine_seed) printf '400' ;;
-    clickhouse_intelload_password | clickhouse_intelread_password) printf '400' ;;
+    intel_pg_password | clickhouse_intelload_password | clickhouse_intelread_password) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -1344,6 +1344,7 @@ make_copy_file sla_pg_password pg_service_password
 make_copy_file sla_clickhouse_password clickhouse_slametrics_password
 make_copy_file vuln_pg_password pg_service_password
 make_copy_file vuln_clickhouse_password clickhouse_events_password
+make_copy_file intel_pg_password pg_service_password
 make_masterkey
 make_random_file zitadel_db_password base64
 make_zitadel_db_yaml

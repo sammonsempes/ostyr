@@ -1,0 +1,35 @@
+expected:
+  - postgres
+  - platform
+  - web
+  - waf
+  - wafapply
+  - waflogkeep
+  - wafownlogkeep
+  - crowdsec
+  - playbooks
+  - nats
+  - gateway
+  - relay
+  - clickhouse
+  - siem
+  - metrics
+  - metricalerts
+  - detection
+  - certs
+  - grc
+  - attackpaths
+  - hunt
+  - oncall
+  - synthetic
+  - statuspage
+  - sla
+  - vuln
+  - intel
+  - passkeyenrol
+  - zitadel
+ignored: []
+unhealthy_after_seconds: 600
+not_serving_after_seconds: 2100
+settled_after_seconds: 1800
+repeat_after_seconds: 86400
