@@ -1,6 +1,6 @@
 use crate::channel::{check_discord_target, DISCORD_HOST};
 use crate::error::{transport_kind, TransportError};
-use crate::limits::{DISCORD_ID_LEN, DISCORD_TOKEN_LEN};
+use crate::limits::{DISCORD_ID_LEN, DISCORD_TOKEN_LEN, PHASE_RESERVE};
 use crate::load::read_file_limited;
 use crate::model::{Channel, ChannelKind, Message};
 use crate::secret::read_secret;
@@ -101,9 +101,13 @@ pub fn build_agent(settings: &TransportSettings) -> Result<Agent, TransportError
         }
         None => RootCerts::WebPki,
     };
+    let total = Duration::from_millis(settings.timeout_millis);
+    let phase = total.saturating_sub(total / PHASE_RESERVE);
     let config = Config::builder()
         .tls_config(TlsConfig::builder().root_certs(roots).build())
-        .timeout_global(Some(Duration::from_millis(settings.timeout_millis)))
+        .timeout_global(Some(total))
+        .timeout_resolve(Some(phase))
+        .timeout_connect(Some(phase))
         .max_redirects(0)
         .https_only(true)
         .http_status_as_error(false)
@@ -127,6 +131,8 @@ pub fn post(agent: &Agent, url: &Url, payload: &Payload) -> Result<(), Transport
         Ok(())
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         Err(TransportError::RateLimited)
+    } else if status.is_server_error() {
+        Err(TransportError::ServerFault)
     } else {
         Err(TransportError::Status)
     }

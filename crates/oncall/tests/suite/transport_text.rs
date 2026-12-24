@@ -50,7 +50,7 @@ fn a_hostile_certificate_name_never_reaches_the_error() -> TestResult {
     let (error, raw) = failure_and_raw(server.port, &server.ca_pem, LONG_MILLIS)?;
     assert!(raw.contains(MARKER), "the control: ureq itself carries the peer text");
     assert!(is_clean(&chain(&error)), "{}", chain(&error));
-    assert!(matches!(error, TransportError::Request(TransportKind::Tls)));
+    assert!(matches!(error, TransportError::Request(TransportKind::Certificate)));
     assert!(error.source().is_none());
     Ok(())
 }
@@ -61,7 +61,7 @@ fn an_unknown_issuer_is_a_fixed_tls_failure() -> TestResult {
     let server = hostile_server()?;
     let other = hostile_server()?;
     let (error, _) = failure_and_raw(server.port, &other.ca_pem, LONG_MILLIS)?;
-    assert!(matches!(error, TransportError::Request(TransportKind::Tls)));
+    assert!(matches!(error, TransportError::Request(TransportKind::Certificate)));
     assert!(is_clean(&chain(&error)));
     Ok(())
 }
@@ -73,7 +73,7 @@ fn a_silent_server_is_a_fixed_timeout() -> TestResult {
     let other = hostile_server()?;
     let (error, _) = failure_and_raw(held.port, &other.ca_pem, SHORT_MILLIS)?;
     held.release.send(())?;
-    assert!(matches!(error, TransportError::Request(TransportKind::Timeout)), "{error:?}");
+    assert!(matches!(error, TransportError::Request(TransportKind::ConnectTimeout)), "{error:?}");
     Ok(())
 }
 
@@ -104,7 +104,22 @@ fn every_ureq_error_maps_to_a_fixed_kind() -> TestResult {
     );
     assert_eq!(transport_kind(&ureq::Error::HostNotFound), TransportKind::Connect);
     assert_eq!(transport_kind(&ureq::Error::ConnectionFailed), TransportKind::Connect);
-    assert_eq!(transport_kind(&ureq::Error::BadUri("peer text".to_owned())), TransportKind::Protocol);
+    assert_eq!(transport_kind(&ureq::Error::TooManyRedirects), TransportKind::Protocol);
+    let phases = [ureq::Timeout::Resolve, ureq::Timeout::Connect].map(ureq::Error::Timeout);
+    assert!(phases.iter().all(|error| transport_kind(error) == TransportKind::ConnectTimeout));
+    let tls = |inner: rustls::Error| ureq::Error::Io(std::io::Error::new(ErrorKind::InvalidData, inner));
+    let refused = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    assert_eq!(transport_kind(&tls(refused)), TransportKind::Certificate);
+    assert_eq!(transport_kind(&tls(rustls::Error::DecryptError)), TransportKind::Tls);
+    let local = [
+        ureq::Error::BadUri("peer text".to_owned()),
+        ureq::Error::RequireHttpsOnly("peer text".to_owned()),
+        ureq::Error::BodyExceedsLimit(1),
+        ureq::Error::Http(ureq::http::Error::from(
+            ureq::http::HeaderValue::from_bytes(b"\n").err().ok_or("accepted")?,
+        )),
+    ];
+    assert!(local.iter().all(|error| transport_kind(error) == TransportKind::Unbuilt));
     assert!(!TransportKind::Io { kind: ErrorKind::BrokenPipe }.to_string().contains("peer text"));
     Ok(())
 }
@@ -145,7 +160,7 @@ fn mail_failure(port: u16, ca_pem: &str, tls: SmtpTls) -> Result<TransportError,
 fn a_hostile_certificate_name_never_reaches_an_implicit_smtp_error() -> TestResult {
     let server = hostile_server()?;
     let error = mail_failure(server.port, &server.ca_pem, SmtpTls::Implicit)?;
-    assert!(matches!(error, TransportError::Handshake), "{error:?}");
+    assert!(matches!(error, TransportError::Untrusted), "{error:?}");
     assert!(is_clean(&chain(&error)), "{}", chain(&error));
     assert!(error.source().is_none());
     Ok(())
@@ -156,7 +171,7 @@ fn a_hostile_certificate_name_never_reaches_an_implicit_smtp_error() -> TestResu
 fn a_hostile_certificate_name_never_reaches_a_starttls_smtp_error() -> TestResult {
     let server = starttls_server()?;
     let error = mail_failure(server.port, &server.ca_pem, SmtpTls::Starttls)?;
-    assert!(matches!(error, TransportError::Handshake), "{error:?}");
+    assert!(matches!(error, TransportError::Untrusted), "{error:?}");
     assert!(is_clean(&chain(&error)), "{}", chain(&error));
     assert!(error.source().is_none());
     Ok(())

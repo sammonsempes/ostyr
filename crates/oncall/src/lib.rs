@@ -18,6 +18,7 @@ pub mod linkkey;
 pub mod load;
 pub mod model;
 pub mod notify;
+pub mod outage;
 pub mod render;
 pub mod rows;
 pub mod schedule;

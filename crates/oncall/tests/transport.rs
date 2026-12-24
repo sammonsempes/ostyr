@@ -31,6 +31,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc::channel as signal;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tracing::Dispatch;
 use types::TestResult;
@@ -74,6 +75,12 @@ const STATUS_ERROR: u16 = 500;
 
 
 const TIMEOUT_MILLIS: u64 = 5000;
+
+
+const THREE: u64 = 3;
+
+
+const FOUR: u64 = 4;
 
 
 const SHORT_TIMEOUT_MILLIS: u64 = 150;
@@ -228,7 +235,7 @@ fn an_error_status_is_a_failure() -> TestResult {
         &channel_for(ChannelKind::Webhook, &url_of(sink.port), None),
         &message(),
     );
-    assert!(matches!(outcome, Err(TransportError::Status)));
+    assert!(matches!(outcome, Err(TransportError::ServerFault)));
     sink.seen.join().map_err(|_panic| "sink panicked")??;
     Ok(())
 }
@@ -274,6 +281,17 @@ fn an_untrusted_certificate_and_a_cleartext_target_are_refused() -> TestResult {
 fn the_request_goes_to_the_parsed_url() -> TestResult {
     let channel = channel_for(ChannelKind::Webhook, "https://local\thost:1/a\nb", None);
     assert_eq!(https_url(&channel)?.as_str(), "https://localhost:1/ab");
+    Ok(())
+}
+
+
+/// Measured on ureq 3.5.1: with the global limit alone, a silent name server and a message without an answer end the same way.
+#[test]
+fn the_lookup_and_the_connection_each_end_before_the_whole_send() -> TestResult {
+    let limits = build_agent(&fixture(None, TIMEOUT_MILLIS)?.settings)?.config().timeouts();
+    let phase = Some(Duration::from_millis(TIMEOUT_MILLIS * THREE / FOUR));
+    assert_eq!(limits.global, Some(Duration::from_millis(TIMEOUT_MILLIS)));
+    assert_eq!((limits.resolve, limits.connect), (phase, phase));
     Ok(())
 }
 

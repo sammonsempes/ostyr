@@ -307,6 +307,32 @@ pub const MAX_PER_ROUND_CAP: u64 = 100;
 pub const MAX_ATTEMPTS_CAP: u64 = 10;
 
 
+/// Seconds before an alert whose delivery is not known is sent again; doubled after each try.
+pub const FIRST_WAIT_SECONDS: i64 = 60;
+
+
+pub const WAIT_FACTOR: i64 = 2;
+
+
+pub const MAX_WAIT_SECONDS: i64 = 900;
+
+
+/// Alerts of one channel whose delivery is not known; at this number the lane sends no other alert.
+pub const MAX_HELD_ALERTS: usize = 32;
+
+
+/// Seconds between two lines that say a channel stopped taking messages.
+pub const AWAY_LINE_SECONDS: i64 = 600;
+
+
+/// Seconds between two lines about a certificate that stays refused.
+pub const CERTIFICATE_LINE_SECONDS: i64 = 3_600;
+
+
+/// The resolve and the connect get the total deadline less this part of it, so the stage of a timeout is told.
+pub const PHASE_RESERVE: u32 = 4;
+
+
 /// Container lines read per run of the stack watch; every further line counts as refused.
 pub const MAX_CONTAINERS: usize = 128;
 

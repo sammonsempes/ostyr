@@ -7,13 +7,15 @@ use oncall::alert::{Cell, FailureReason, Outcome, Param, Statement};
 use oncall::alert_source::SourceSettings;
 use oncall::backend::execute;
 use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySettings};
-use oncall::error::TransportError;
+use oncall::error::{TransportError, TransportKind};
+use oncall::limits::MAX_HELD_ALERTS;
 use oncall::model::{Channel, Message};
+use oncall::outage::Held;
 use oncall::rows::cell_int;
 use oncall::settings::TransportSettings;
 use oncall::store::{record_notification, MIGRATIONS, MIGRATION_NAMESPACE};
-use oncall::types::SendFn;
-use std::cell::Cell as Counter;
+use oncall::types::{DispatchMemory, SendFn};
+use std::cell::{Cell as Counter, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{stderr, stdout, Write};
@@ -64,11 +66,22 @@ fn fail_send(_transport: &TransportSettings, _channel: &Channel, _message: &Mess
 }
 
 
+fn away_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+    Err(TransportError::Request(TransportKind::Connect))
+}
+
+
+fn mute_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+    Err(TransportError::ServerFault)
+}
+
+
 struct Lab {
     client: Client,
     tenant: String,
     scope: TenantScope,
     dir: tempfile::TempDir,
+    memory: RefCell<DispatchMemory>,
 }
 
 
@@ -83,7 +96,13 @@ async fn open_lab(path: &Path, name: &str) -> Result<Lab, Box<dyn Error>> {
         format!("name: pager\ntenant: {tenant}\nkind: webhook\ntarget: https://localhost:1/hook\n"),
     )?;
     let scope = tenant_scope(&tenant)?;
-    Ok(Lab { client, tenant, scope, dir })
+    Ok(Lab {
+        client,
+        tenant,
+        scope,
+        dir,
+        memory: RefCell::default(),
+    })
 }
 
 
@@ -92,8 +111,8 @@ async fn run(lab: &Lab, sql: &'static str, params: Vec<Param>) -> Result<Vec<Vec
 }
 
 
-async fn seed_alert(lab: &Lab) -> Result<i64, Box<dyn Error>> {
-    let fingerprint = format!("alert:{}", lab.tenant);
+async fn seed_alert(lab: &Lab, index: usize) -> Result<i64, Box<dyn Error>> {
+    let fingerprint = format!("alert:{}{index}", lab.tenant);
     let rows = run(lab, OPEN_SQL, vec![Param::Text(fingerprint.clone())]).await?;
     let id = cell_int(rows.first().ok_or("no id")?, 0, "id")?;
     run(lab, DETAILS_SQL, vec![Param::Int(id), Param::Text(fingerprint)]).await?;
@@ -135,8 +154,9 @@ async fn round(lab: &Lab, send: SendFn) -> DispatchCounts {
         source: &source,
         holder: &holder,
         send,
-        now: Utc::now,
+        now: &Utc::now,
         rounds: &Counter::new(0),
+        memory: &lab.memory,
         still_enabled: &|| true,
         audit: &|_entry| Ok(()),
     };
@@ -158,7 +178,7 @@ fn check(held: bool, what: &str) -> Result<(), Box<dyn Error>> {
 
 async fn sent_once(path: &Path) -> Result<(), Box<dyn Error>> {
     let lab = open_lab(path, "sent").await?;
-    let alert = seed_alert(&lab).await?;
+    let alert = seed_alert(&lab, 0).await?;
     check(round(&lab, ok_send).await.sent == 1, "the first round sends the alert")?;
     check(round(&lab, ok_send).await.sent == 0, "a sent alert is not due again")?;
     check(count(&lab, alert, "sent").await? == 1, "one sent row")
@@ -167,7 +187,7 @@ async fn sent_once(path: &Path) -> Result<(), Box<dyn Error>> {
 
 async fn capped(path: &Path) -> Result<(), Box<dyn Error>> {
     let lab = open_lab(path, "capped").await?;
-    let alert = seed_alert(&lab).await?;
+    let alert = seed_alert(&lab, 0).await?;
     check(round(&lab, fail_send).await.failed == 1, "the first failure is recorded")?;
     check(round(&lab, fail_send).await.gave_up == 1, "the failure at the cap gives up")?;
     check(round(&lab, fail_send).await.failed == 0, "an alert at the cap is not due again")?;
@@ -177,7 +197,7 @@ async fn capped(path: &Path) -> Result<(), Box<dyn Error>> {
 
 async fn below_cap(path: &Path) -> Result<(), Box<dyn Error>> {
     let lab = open_lab(path, "below").await?;
-    let alert = seed_alert(&lab).await?;
+    let alert = seed_alert(&lab, 0).await?;
     let reason = Outcome::Failed {
         reason: FailureReason::SenderFailed,
     };
@@ -189,10 +209,53 @@ async fn below_cap(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 
+async fn outage(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "outage").await?;
+    let alert = seed_alert(&lab, 0).await?;
+    let lost = |counts: DispatchCounts| (counts.unreachable, counts.failed) == (1, 0);
+    check(lost(round(&lab, away_send).await), "a refused connection writes no row")?;
+    check(lost(round(&lab, away_send).await), "the alert is due at the next round")?;
+    check(round(&lab, mute_send).await.unanswered == 1, "a server error writes no row")?;
+    let second = seed_alert(&lab, 1).await?;
+    check(round(&lab, ok_send).await.sent == 1, "the held alert is left out, the other one is sent")?;
+    check(
+        (count(&lab, alert, "sent").await?, count(&lab, second, "sent").await?) == (0, 1),
+        "the row is the other alert's",
+    )?;
+    check(count(&lab, alert, "failed").await? == 0, "no failed row")
+}
+
+
+async fn full(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "full").await?;
+    let first = seed_alert(&lab, 0).await?;
+    let last = seed_alert(&lab, 1).await?;
+    round(&lab, mute_send).await;
+    let past = Utc::now() - chrono::Duration::days(1);
+    lab.memory.borrow_mut().values_mut().for_each(|kept| {
+        kept.held = (0..MAX_HELD_ALERTS as i64)
+            .map(|index| Held {
+                alert: last + index,
+                tries: 1,
+                last_try: past,
+            })
+            .collect();
+    });
+    check(round(&lab, ok_send).await.sent == 1, "with a full list only the held alerts are read")?;
+    check(
+        (count(&lab, first, "sent").await?, count(&lab, last, "sent").await?) == (0, 1),
+        "the older alert waits",
+    )?;
+    check(round(&lab, ok_send).await.sent == 1, "the older alert is sent once the list has room")
+}
+
+
 async fn scenario(path: &Path) -> Result<(), Box<dyn Error>> {
     sent_once(path).await?;
     capped(path).await?;
-    below_cap(path).await
+    below_cap(path).await?;
+    outage(path).await?;
+    full(path).await
 }
 
 

@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "common/capture.rs"]
+mod capture;
 #[path = "common/localhost.rs"]
 mod localhost;
 #[path = "common/private.rs"]
@@ -12,6 +14,7 @@ mod types;
 
 
 use alerts::id::alert_id;
+use capture::{Capture, ANCHOR};
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
@@ -37,7 +40,7 @@ use pg_fake::types::Handler;
 use private::write_private;
 use rcgen::SanType;
 use sink::spawn_sink;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::future::{pending, ready};
 use std::io::{self, BufRead, BufReader, Read};
@@ -45,9 +48,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
+use tracing::instrument::WithSubscriber;
+use tracing::Dispatch;
 use types::TestResult;
 
 
@@ -72,6 +77,7 @@ fn no_heartbeat() -> Heartbeat {
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     }
 }
 
@@ -973,6 +979,7 @@ fn beating(path: &Path) -> Heartbeat {
         state: Cell::new(HeartbeatState::default()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     }
 }
 
@@ -1120,6 +1127,7 @@ fn the_touch_state_is_carried_and_counted_and_an_absent_path_is_a_no_op() -> Tes
         state: Cell::new(heartbeat.state.get()),
         verdict: Cell::new(VerdictState::default()),
         dispatched: Cell::new(0),
+        memory: RefCell::default(),
     };
     touch_heartbeat(&recovering);
     assert_eq!(
@@ -1354,7 +1362,7 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
         if sql.starts_with("SELECT a.id, d.severity") {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
             Reply::Typed {
-                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID],
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID],
                 columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID],
                 rows: vec![vec![
                     int8_cell(1),
@@ -1497,7 +1505,7 @@ fn refused_with_load(file: &Path, marker: &str) -> TestResult {
 }
 
 
-const GAVE_UP_STATUS: u16 = 500;
+const GAVE_UP_STATUS: u16 = 404;
 
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1514,5 +1522,25 @@ async fn an_alert_the_receiver_keeps_refusing_is_given_up_into_the_service_audit
     receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
     let audit = fs::read_to_string(dir.path().join("audit.log"))?;
     assert!(audit.contains("oncall.notify.gave_up") && audit.contains("hook.yaml"), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_keeps_the_memory_of_a_channel_from_one_round_to_the_next() -> TestResult {
+    let dir = tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(notifying(true, &seen)).await?;
+    let settings_file = write_notify_site(dir.path(), fake.port, &ca_pem, CLOSED_PORT, true)?;
+    fs::write(dir.path().join("hook-ca.pem"), test_pki()?.ca_pem)?;
+    LazyLock::force(&ANCHOR);
+    let capture = Capture(Arc::default());
+    let sink = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish());
+    let finish = start(&settings_file, THREE, never()).with_subscriber(dispatch).await?;
+    assert_eq!(finish, Finish::RoundCap);
+    let text = String::from_utf8(capture.0.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+    assert_eq!(text.matches("unreachable:1").count(), THREE, "{text}");
+    assert_eq!(text.matches("channel file hook.yaml takes no message").count(), 1, "{text}");
     Ok(())
 }

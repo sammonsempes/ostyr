@@ -97,6 +97,14 @@ pub type FileIdentity = (u64, u64);
 pub type SendFn = fn(&crate::settings::TransportSettings, &crate::model::Channel, &crate::model::Message) -> Result<(), crate::error::TransportError>;
 
 
+/// The clock of a dispatch round: `Utc::now` in production.
+pub type RoundClock<'clock> = &'clock dyn Fn() -> chrono::DateTime<chrono::Utc>;
+
+
+/// What the dispatch remembers of each channel, by channel file, until the process ends.
+pub type DispatchMemory = std::collections::BTreeMap<String, crate::outage::ChannelMemory>;
+
+
 /// The dispatch of one round, run after the poll while the lease is held.
 pub type DispatchHook<'hook> = &'hook dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'hook>>;
 

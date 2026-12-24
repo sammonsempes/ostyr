@@ -2,8 +2,14 @@
 mod capture;
 #[path = "common/localhost.rs"]
 mod localhost;
+#[path = "outage/peer.rs"]
+mod peer;
+#[path = "outage/types.rs"]
+mod peer_types;
 #[path = "common/sink.rs"]
 mod sink;
+#[path = "outage/state.rs"]
+mod state;
 #[path = "common/types.rs"]
 mod types;
 
@@ -25,9 +31,10 @@ use oncall::dispatch::{
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
 use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
+use oncall::outage::Absence;
 use oncall::settings::TransportSettings;
 use oncall::store::NOTIFY_SQL;
-use oncall::types::{AppendFn, Row, SendFn};
+use oncall::types::{AppendFn, DispatchMemory, Row, SendFn};
 use sink::spawn_sink;
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::BTreeMap;
@@ -83,6 +90,9 @@ const FOUR: usize = 4;
 
 
 const FIVE: usize = 5;
+
+
+const EIGHT: usize = 8;
 
 
 const OVER_BUDGET: usize = 11;
@@ -175,8 +185,11 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
     let channel = text_param(statement, P_CHANNEL);
     let attempts = int_param(statement, P_ATTEMPTS);
     let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
+    let picked: Vec<i64> = serde_json::from_str(&text_param(statement, P_PICKED)).unwrap_or_else(|_bad| Vec::new());
+    let only = int_param(statement, P_ONLY) == 1;
     db.alerts
         .iter()
+        .filter(|stored| picked.contains(&stored.id) == only)
         .filter(|stored| stored.tenant == tenant_of(scope) && !stored.resolved && names.iter().any(|name| name == stored.severity))
         .filter(|stored| count_notes(db, stored.id, &channel, "sent") == 0 && count_notes(db, stored.id, &channel, "failed") < attempts)
         .take(limit)
@@ -213,6 +226,12 @@ const P_ATTEMPTS: usize = 2;
 
 
 const P_NAMES: usize = 3;
+
+
+const P_PICKED: usize = 4;
+
+
+const P_ONLY: usize = 5;
 
 
 const P_OUTCOME: usize = 2;
@@ -269,11 +288,6 @@ fn limited_send(_transport: &TransportSettings, _channel: &Channel, _message: &M
 
 fn timeout_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(TransportError::Request(TransportKind::Timeout))
-}
-
-
-fn deadline_send(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
-    Err(TransportError::Deadline)
 }
 
 
@@ -347,8 +361,9 @@ async fn round_with(db: &RefCell<Db>, run: &Run, enabled: &dyn Fn() -> bool, aud
         source: &source,
         holder: HOLDER,
         send: run.send,
-        now: Utc::now,
+        now: &Utc::now,
         rounds: &StdCell::new(0),
+        memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: enabled,
         audit,
     };
@@ -492,20 +507,6 @@ async fn a_rate_limit_writes_no_row_stops_the_channel_and_never_gives_up() -> Te
     };
     assert_eq!(round(&db, &open).await.sent, THREE);
     assert_eq!(round(&db, &open).await, DispatchCounts::default());
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn a_timeout_is_one_failed_attempt_and_skips_the_channel_for_the_round() -> TestResult {
-    LazyLock::force(&SUBSCRIBER);
-    for send in [timeout_send as SendFn, deadline_send] {
-        let (_dir, run) = one_channel(send)?;
-        let db = db_with(vec![alert(1, "page", "a"), alert(SECOND, "page", "b")]);
-        let counts = round(&db, &run).await;
-        assert_eq!((counts.failed, counts.sent), (1, 0));
-        assert_eq!(db.borrow().notes.len(), 1);
-    }
     Ok(())
 }
 
@@ -659,9 +660,7 @@ async fn a_hostile_title_reaches_the_receiver_escaped_and_the_ledger_follows_the
 fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
     LazyLock::force(&SUBSCRIBER);
     assert_eq!(cause_of(&TransportError::RateLimited), Cause::RateLimited);
-    assert_eq!(cause_of(&TransportError::Deadline), Cause::TimedOut);
-    assert_eq!(cause_of(&TransportError::Request(TransportKind::Timeout)), Cause::TimedOut);
-    assert_eq!(cause_of(&TransportError::Status), Cause::Other);
+    assert_eq!(cause_of(&TransportError::Status), Cause::Refused);
     let channel = Channel {
         name: "pager".to_owned(),
         tenant: "acme".to_owned(),
@@ -678,7 +677,9 @@ fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
     let outcome = |send: SendFn| attempt(send, &transport(None), &channel, &notice);
     assert_eq!(outcome(ok_send), Attempt::Sent);
     assert_eq!(outcome(limited_send), Attempt::RateLimited);
-    assert_eq!(outcome(timeout_send), Attempt::TimedOut);
+    let (absent, quiet) = capturing(|| outcome(timeout_send));
+    assert_eq!((absent, quiet.as_str()), (Attempt::Away(Absence::Unanswered), ""));
+    assert!(capturing(|| outcome(fail_send)).1.contains("notification failed"));
     assert!(matches!(outcome(fail_send), Attempt::Failed(_)));
     let foreign = AlertNotice {
         tenant: "beta".to_owned(),
@@ -741,7 +742,8 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     let limit = DUE_SQL.find("LIMIT $2").ok_or("no limit")?;
     assert!(severity < limit);
     assert!(!DUE_SQL.contains("UPDATE") && !DUE_SQL.contains("DELETE"));
-    assert!(DUE_SQL.contains("AND l.sent = 0 AND l.failed < $4::bigint"));
+    assert!(DUE_SQL.contains("AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)"));
+    assert!(DUE_SQL.ends_with("AND l.sent = 0 AND l.failed < $4::bigint ORDER BY a.id LIMIT $2::bigint"));
     Ok(())
 }
 
@@ -903,12 +905,14 @@ fn the_round_line_names_every_count_and_a_refused_file_is_counted_by_the_round()
         failed: TWO,
         gave_up: THREE,
         rate_limited: FOUR,
-        channel_refused: FIVE,
-        unreadable: SIX,
+        unreachable: FIVE,
+        unanswered: SIX,
+        channel_refused: SEVEN as usize,
+        unreadable: EIGHT,
     };
     assert_eq!(
         counts_line(&counts),
-        "notify: sent:1 failed:2 gave_up:3 rate_limited:4 channel_refused:5 unreadable:6"
+        "notify: sent:1 failed:2 gave_up:3 rate_limited:4 unreachable:5 unanswered:6 channel_refused:7 unreadable:8"
     );
     Ok(())
 }
@@ -960,8 +964,9 @@ async fn round_n(db: &RefCell<Db>, run: &Run, rounds: &StdCell<usize>) -> Dispat
         source: &source,
         holder: HOLDER,
         send: run.send,
-        now: Utc::now,
+        now: &Utc::now,
         rounds,
+        memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: &|| true,
         audit: &|_entry| Ok(()),
     };
