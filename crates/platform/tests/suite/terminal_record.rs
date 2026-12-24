@@ -1121,12 +1121,15 @@ async fn a_send_the_agent_side_refuses_leaves_the_reason_to_the_bridge() -> Test
 }
 
 
-/// Panics with a payload that no log and no row may show: while the file is made, after its start was refused, and once it exists.
+/// Panics with a payload no log and no row may show: as the file is made, after a refused start, once it exists, and on a clock stepped back.
 #[tokio::test]
 async fn a_panicked_recorder_closes_the_row_with_fixed_text() -> TestResult {
-    for (refused, later) in [(false, false), (true, true), (false, true)] {
+    for (refused, later, stepped) in [(false, false, false), (true, true, false), (false, true, false), (false, false, true)] {
         let (_guard, buffer) = capture();
         let mut bench = bench()?;
+        if stepped {
+            bench.clock.store(START - 1, Ordering::SeqCst);
+        }
         if refused {
             bench.parts.open = Arc::new(|_dir, _reserved| Err(StartFault::NotOpen));
         }
