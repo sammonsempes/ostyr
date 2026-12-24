@@ -3,7 +3,8 @@ use crate::claim_wire::{
 };
 use crate::commands::Site;
 use crate::shell_open::{point_nats_at, production_path_of, shell_site, ANSWERED_PROBE_MS, SILENT_PROBE_MS};
-use crate::types::{ClosedRows, RowTries, TestError, TestResult};
+use crate::terminal_register::{held, register_opened_at, sql_store, Reads, ROW_TEXTS};
+use crate::types::{ClosedRows, RowTries, SqlSeen, TestError, TestResult};
 use agent_command::shell_claim::new_shell_secret;
 use agent_command::shell_frame::{open, open_channel, seal, Channel, Message, Outgoing, Role};
 use agent_command::types::FillFn;
@@ -82,6 +83,10 @@ const FLOOD_TICKS: usize = 200;
 
 /// A wall clock no monotonic time since a start could reach.
 const FIXED_WALL: u64 = 4_000_000_000;
+
+
+/// How far a wall clock steps in these tests: more than any wait they make.
+const CLOCK_STEP: u64 = 120;
 
 
 const PRODUCTION_SUBSCRIPTION: usize = 512;
@@ -495,10 +500,16 @@ async fn an_attach_with_no_secret_ends_secret_expired() -> TestResult {
 #[tokio::test]
 async fn a_closed_stream_ends_claim_failed_and_a_row_already_closed_is_only_logged() -> TestResult {
     let rig = new_rig().await?;
-    let mut ends = ends_of(&rig, 0, MAX_SESSION_STEPS).await?;
+    let (_guard, buffer) = crate::commands_site::capture();
+    let mut ends = ends_of(&rig, 1, MAX_SESSION_STEPS).await?;
+    let register = register_opened_at(i64::try_from(START)?);
+    held(&register).closed = Some((i64::try_from(START)?, "user_close".to_owned()));
+    ends.wiring.store = sql_store(&register);
     ends.subscription.unsubscribe().await?;
     assert_eq!(finished(tokio::spawn(run_session(ends))).await?, CloseReason::ClaimFailed);
-    assert_eq!(closed_sessions(&rig)?, [SESSION]);
+    assert_eq!(held(&register).asked, ["close", "read"]);
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("already_closed") && !log.contains("terminal_row_left_open"));
     Ok(())
 }
 
@@ -729,11 +740,23 @@ async fn the_row_close_names_each_refusal() -> TestResult {
         row_close(&store, &bad_tenant, CloseReason::Abandoned, START).await,
         Err(BridgeError::Scope(_))
     ));
-    let none = store_of(&rig.closed_rows, 0);
-    assert!(matches!(
-        row_close(&none, &identity(), CloseReason::Abandoned, START).await,
-        Err(BridgeError::Row(_))
-    ));
+    let register = register_opened_at(i64::try_from(START)?);
+    let rows = sql_store(&register);
+    let before = row_close(&rows, &identity(), CloseReason::Abandoned, START - 1).await;
+    assert!(matches!(before, Err(BridgeError::Row(StoreError::CloseBeforeOpen { .. }))));
+    let neighbour = Identity {
+        tenant: "other".to_owned(),
+        ..identity()
+    };
+    let foreign = row_close(&rows, &neighbour, CloseReason::Abandoned, START).await;
+    assert!(matches!(&foreign, Err(BridgeError::Row(StoreError::Unknown { .. }))));
+    let told = format!("{foreign:?}");
+    assert!(ROW_TEXTS.iter().all(|text| !told.contains(text)) && !told.contains(TENANT), "{told}");
+    assert_eq!(held(&register).closed, None);
+    row_close(&rows, &identity(), CloseReason::Abandoned, START).await?;
+    let again = row_close(&rows, &identity(), CloseReason::UserClose, START + 1).await;
+    assert!(matches!(again, Err(BridgeError::Row(StoreError::AlreadyClosed { .. }))));
+    assert_eq!(held(&register).closed, Some((i64::try_from(START)?, "abandoned".to_owned())));
     let refusing: SharedStore = Arc::new(|_scope, _statement| -> StoreFuture { Box::pin(async { Err(StoreError::Invalid { field: "x" }) }) });
     assert!(matches!(
         row_close(&refusing, &identity(), CloseReason::Abandoned, START).await,
@@ -781,6 +804,7 @@ fn only_an_open_shell_order_has_a_bridge_and_its_ids_come_from_the_order() -> Te
             session: SESSION.to_owned(),
             requester: "alice".to_owned(),
             max_seconds: MAX_SECONDS,
+            issued_at: START,
         })
     );
     assert!(bridge_request_of(&order, &IssueAction::Ping).is_none());
@@ -908,6 +932,7 @@ fn session_request() -> BridgeRequest {
         session: SESSION.to_owned(),
         requester: "alice".to_owned(),
         max_seconds: MAX_SECONDS,
+        issued_at: START,
     }
 }
 
@@ -1537,12 +1562,162 @@ async fn a_row_close_waits_for_a_busy_pool() -> TestResult {
 async fn a_row_already_closed_is_never_tried_again() -> TestResult {
     let (_guard, buffer) = crate::commands_site::capture();
     let (_server, _path, mut ends) = ready_ends().await?;
-    let tries = RowTries::default();
-    ends.wiring.store = counting_store(&tries, |_before| Ok(Vec::new()));
+    let register = register_opened_at(i64::try_from(START)?);
+    let first_close = Some((i64::try_from(START)?, "user_close".to_owned()));
+    held(&register).closed.clone_from(&first_close);
+    ends.wiring.store = sql_store(&register);
     assert!(took(only_the_row_close(ends).await?, Duration::ZERO));
-    assert_eq!(tries_of(&tries).len(), 1);
+    assert_eq!(held(&register).asked, ["close", "read"]);
+    assert_eq!(held(&register).closed, first_close);
     let log = crate::commands_site::logged(&buffer);
     assert!(log.contains("already_closed") && !log.contains("terminal_row_left_open"));
+    Ok(())
+}
+
+
+/// Zero rows and the row still open, or no row at all: one close, one read, and one error with the session.
+#[tokio::test]
+async fn a_close_that_matched_nothing_is_named_unless_the_row_is_closed() -> TestResult {
+    for known in [true, false] {
+        let (_guard, buffer) = crate::commands_site::capture();
+        let (_server, _path, mut ends) = ready_ends().await?;
+        let register = register_opened_at(i64::try_from(FIXED_WALL + 1)?);
+        held(&register).known = known;
+        ends.wiring.store = sql_store(&register);
+        assert!(took(only_the_row_close(ends).await?, Duration::ZERO));
+        assert_eq!(held(&register).asked, ["close", "read"]);
+        assert_eq!(held(&register).closed, None);
+        let log = crate::commands_site::logged(&buffer);
+        let lines: Vec<&str> = log.lines().filter(|line| line.contains("terminal_row")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("ERROR") && line.contains("terminal_row_left_open") && line.contains(SESSION)),
+            "{log}"
+        );
+    }
+    Ok(())
+}
+
+
+/// The first close went through and its answer was lost: the second try reads the row closed, and nothing is an error.
+#[tokio::test]
+async fn a_close_whose_answer_was_lost_is_no_failure() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let (_server, _path, mut ends) = ready_ends().await?;
+    let register = register_opened_at(i64::try_from(FIXED_WALL)?);
+    held(&register).lost_answers = 1;
+    ends.wiring.store = sql_store(&register);
+    assert!(took(only_the_row_close(ends).await?, ROW_PAUSE));
+    assert_eq!(held(&register).asked, ["close", "close", "read"]);
+    assert_eq!(held(&register).closed, Some((i64::try_from(FIXED_WALL)?, "channel_dead".to_owned())));
+    let log = crate::commands_site::logged(&buffer);
+    assert!(log.contains("already_closed") && !log.contains("ERROR"), "{log}");
+    Ok(())
+}
+
+
+/// A row that cannot be read back is never taken for closed: a refused read is tried again, a silent one is cut at the one limit of the close.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_back_is_left_open_by_name() -> TestResult {
+    for (reads, spent, asked) in [
+        (Reads::Refused, ROW_PAUSE * (ROW_TRIES - 1), usize::try_from(ROW_TRIES)?),
+        (Reads::Silent, ROW_LIMIT, 1),
+    ] {
+        let (_guard, buffer) = crate::commands_site::capture();
+        let (_server, _path, mut ends) = ready_ends().await?;
+        let register = register_opened_at(i64::try_from(FIXED_WALL + 1)?);
+        held(&register).reads = reads;
+        ends.wiring.store = sql_store(&register);
+        assert!(took(only_the_row_close(ends).await?, spent), "{reads:?}");
+        assert_eq!(held(&register).asked, ["close", "read"].repeat(asked), "{reads:?}");
+        let log = crate::commands_site::logged(&buffer);
+        assert_eq!(log.matches("terminal_row_left_open").count(), 1, "{log}");
+        assert!(!log.contains("already_closed"), "{log}");
+    }
+    Ok(())
+}
+
+
+fn wall_behind() -> u64 {
+    FIXED_WALL - CLOCK_STEP
+}
+
+
+fn wall_ahead() -> u64 {
+    FIXED_WALL + CLOCK_STEP
+}
+
+
+/// The production ends of an order signed at `FIXED_WALL` whose bridge then reads `wall`, over a register whose row opened with the order.
+pub struct SteppedBridge {
+    pub server: Server,
+    pub site: Site,
+    pub path: Arc<ShellPath>,
+    pub ends: SessionEnds,
+    pub register: SqlSeen,
+}
+
+
+async fn bridge_under(wall: fn() -> u64) -> Result<SteppedBridge, TestError> {
+    let server = start_wire()?;
+    lock(&server.hub).echo = true;
+    let (site, mut path) = production_path(server.port, ANSWERED_PROBE_MS).await?;
+    Arc::make_mut(&mut path).runtime.commands.clock = wall;
+    let request = BridgeRequest {
+        issued_at: FIXED_WALL,
+        ..session_request()
+    };
+    let mut ends = timeout(HANG_GUARD, bridge_ends(&path, &request)).await??;
+    let register = register_opened_at(i64::try_from(FIXED_WALL)?);
+    ends.wiring.store = sql_store(&register);
+    Ok(SteppedBridge {
+        server,
+        site,
+        path,
+        ends,
+        register,
+    })
+}
+
+
+/// The wall clock went back between the open and the bridge.
+pub async fn bridge_after_a_step_back() -> Result<SteppedBridge, TestError> {
+    bridge_under(wall_behind).await
+}
+
+
+#[tokio::test]
+async fn the_session_clock_never_starts_before_the_order() -> TestResult {
+    for (wall, from) in [(wall_behind as fn() -> u64, FIXED_WALL), (wall_ahead, FIXED_WALL + CLOCK_STEP)] {
+        let bridge = bridge_under(wall).await?;
+        assert!(lock(&bridge.server.hub).subscriptions.iter().any(|seen| seen.pattern == out_subject()));
+        let joined = join(&bridge.path.runtime.terminal, TENANT, SESSION)?;
+        for read in [(bridge.ends.wiring.clock)(), (joined.clock)()] {
+            assert!(read >= from && read < from + HANG_GUARD.as_secs(), "{read} from {from}");
+        }
+    }
+    Ok(())
+}
+
+
+/// Nobody claims nor joins: the attach deadline ends the session, and its row closes at or after its open, at the first try.
+#[tokio::test]
+async fn a_session_never_joined_after_a_step_back_closes_its_row() -> TestResult {
+    let (_guard, buffer) = crate::commands_site::capture();
+    let mut bridge = bridge_after_a_step_back().await?;
+    let (calls, started) = (AtomicU64::new(0), Arc::clone(&bridge.ends.wiring.clock));
+    bridge.ends.wiring.clock = Arc::new(move || {
+        let waited = calls.fetch_add(1, Ordering::SeqCst).min(1) * remote_shell::frames_model::ATTACH_DEADLINE_SECONDS;
+        started() + waited
+    });
+    assert_eq!(finished(tokio::spawn(run_session(bridge.ends))).await?, CloseReason::ClaimFailed);
+    let register = held(&bridge.register);
+    assert_eq!(register.asked, ["close"]);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "claim_failed" && at >= register.opened_at, "{word} at {at}");
+    assert!(!crate::commands_site::logged(&buffer).contains("terminal_row"));
     Ok(())
 }
 

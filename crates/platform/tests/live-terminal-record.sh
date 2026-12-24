@@ -31,19 +31,24 @@ shells() { echo "agent processes of ostyr-shell: $(ps -u ostyr-shell --no-header
 row() { sql "SELECT close_reason, closed_at - opened_at AS seconds, recording_frames, recording_bytes, recording_file_bytes, encode(recording_hash, 'hex') FROM remote_shell_sessions WHERE session_id = '$1'"; }
 verify() { "$BIN/shell_record" verify "$REC/$(ls "$REC" | grep "$1")" 2>&1 | cut -c1-300 | head -3; }
 
-# One approved and opened session of alice; its id is in $ID. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
-open_session() {
-    local created status
+# One approved request of alice, ready to open; its id is in $ID and the answer to its approval in $APPROVED.
+approve_session() {
+    local created
     created=$("$BIN/rshell_request" "$WORK/pg.yaml" lab create alice shell host-1 INC-7 "$(date +%s)")
     ID=$(grep -o '[0-9a-f]\{32\}' <<<"$created" | head -1)
-    status=$(http POST "/access-requests/shell/$ID/approve" "$(token_of bob)" '')
+    APPROVED=$(http POST "/access-requests/shell/$ID/approve" "$(token_of bob)" '')
     order "proof lab alice $ID"
     seen "seeded lab alice $ID" 40 >/dev/null
-    local answer=429
+}
+
+# One approved and opened session of alice. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
+open_session() {
+    local status answer=429
+    approve_session
     for _ in $(seq 1 6); do
         [[ "$answer" == 429 ]] && { answer=$(http POST /remote-shell/sessions "$(token_of alice)" "{\"request_id\":\"$ID\"}"); [[ "$answer" == 429 ]] && sleep 7; }
     done
-    status="$status $answer"
+    status="$APPROVED $answer"
     [[ "$status" == "200 201" ]] || echo "open $ID: approve and open answered $status $(cat "$WORK/body")"
 }
 
@@ -490,6 +495,88 @@ part_markers() {
     echo "typed marker and printed marker in the recording: $(grep -c -a typed-marker-7731 "$REC/$(ls "$REC" | grep "$ID")") $(grep -c -a printed-marker-7731 "$REC/$(ls "$REC" | grep "$ID")")"
     for file in app.log err.log audit.log; do echo "$file: $(grep -c 'marker-7731' "$WORK/$file") lines with a marker of $(wc -l <"$WORK/$file")"; done
     echo "log lines at debug: $(grep -c '"level":"DEBUG"' "$WORK/app.log")"
+}
+
+# Puts the wall clock back to where the uptime says it would be had nothing stepped it, then the time service.
+uptime_seconds() { cut -d. -f1 /proc/uptime; }
+stop_the_clock_service() {
+    timedatectl set-ntp false
+    BOOTED=$(($(date +%s) - $(uptime_seconds)))
+    trap restore_clock EXIT
+}
+restore_clock() {
+    date -s "@$((BOOTED + $(uptime_seconds)))" >/dev/null
+    timedatectl set-ntp true
+    trap - EXIT
+    echo "clock restored: $(date -u +%T), time service $(timedatectl show -p NTP --value)"
+}
+step_clock() { date -s "@$(($(date +%s) + $1))" >/dev/null; }
+
+waiting_locks() { sql "SELECT count(*) FROM pg_locks WHERE relation = 'remote_shell_sessions'::regclass AND $1"; }
+wait_locks() { for _ in $(seq 1 40); do [[ "$(waiting_locks "$1")" != 0 ]] && break; sleep 0.1; done; echo "$2: $(waiting_locks "$1")"; }
+
+# Opens one session of alice whose time is read, then whose row waits on a lock while the wall clock moves by $1 seconds.
+open_over_a_step() {
+    local holder opener
+    approve_session
+    rm -f "$WORK/lock.fifo"
+    mkfifo "$WORK/lock.fifo"
+    psql -X -q -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$DATABASE" <"$WORK/lock.fifo" >/dev/null &
+    holder=$!
+    exec 9>"$WORK/lock.fifo"
+    echo 'BEGIN; LOCK TABLE remote_shell_sessions IN EXCLUSIVE MODE;' >&9
+    wait_locks "mode = 'ExclusiveLock' AND granted" "locks held"
+    curl -s -o "$WORK/opened" -w '%{http_code} after %{time_total} s' -X POST -H "authorization: Bearer $(token_of alice)" -H 'content-type: application/json' \
+        --data-binary "{\"request_id\":\"$ID\"}" "$U/remote-shell/sessions" >"$WORK/opened.code" 9>&- &
+    opener=$!
+    wait_locks "NOT granted" "opens waiting on the lock"
+    step_clock "$1"
+    echo 'COMMIT;' >&9
+    exec 9>&-
+    wait "$holder" "$opener"
+    echo "clock moved by $1 s; approve $APPROVED, open $(cat "$WORK/opened.code") $(grep -o '"code":"[a-z_]*"' "$WORK/opened")"
+}
+said() { grep "$ID\|terminal_row_close_failed" "$WORK/app.log" | grep -o '"level":"[A-Z]*"\|terminal_row[a-z_]*":"[^"]*"\|close_unrecorded[^,}]*' | tail -4 | tr '\n' ' '; }
+
+# The wall clock steps back by STEP seconds between the open of a session and its bridge: nobody joins the first session, a client joins the second.
+part_clockopen() {
+    stop_the_clock_service
+    : >"$WORK/app.log"
+    open_over_a_step "-${STEP:-120}"
+    sleep 50
+    restore_clock
+    echo "never joined: row [$(row "$ID")], log: $(said)"
+    sleep 5
+    stop_the_clock_service
+    : >"$WORK/app.log"
+    open_over_a_step "-${STEP:-120}"
+    play "$ID" typing
+    report
+    restore_clock
+    echo "joined: row [$(row "$ID")], log: $(said)"
+}
+
+# The wall clock steps an hour back, then an hour ahead, in the middle of a session of at most 30 s.
+part_clock() {
+    local hour player
+    printf 'dual_approval_from: critical\nidle_timeout_seconds: 300\nmax_duration_seconds: 30\n' >"$WORK/policy.yaml"
+    sleep 3
+    for hour in -3600 3600; do
+        open_session
+        play "$ID" typing &
+        player=$!
+        for _ in $(seq 1 100); do [[ "$(sql "SELECT count(claimed_at) FROM remote_shell_sessions WHERE session_id = '$ID'")" == 1 ]] && break; sleep 0.2; done
+        sleep 4
+        stop_the_clock_service
+        step_clock "$hour"
+        echo "clock moved by $hour s"
+        wait "$player"
+        report
+        restore_clock
+        echo "after the step: row [$(row "$ID")]"
+    done
+    printf 'dual_approval_from: critical\nidle_timeout_seconds: 300\n' >"$WORK/policy.yaml"
+    sleep 3
 }
 
 for part in "$@"; do

@@ -1,7 +1,8 @@
 use crate::commands::{audit_text, Site};
 use crate::commands_site::{capture, logged};
 use crate::shell_open::{production_path_of, shell_site};
-use crate::terminal_bridge::{stalled_bridge, stalled_bridge_ends};
+use crate::terminal_bridge::{bridge_after_a_step_back, stalled_bridge, stalled_bridge_ends, SteppedBridge};
+use crate::terminal_register::{held, sql_store};
 use crate::terminal_socket::{frame, frame_declaring, rig, typed, BINARY, CONTINUATION, PING};
 use crate::types::{CloseAnswer, Recorded, Refuse, RegisterSeen, TestError, TestResult};
 use core_api::server::new_listener;
@@ -1345,6 +1346,30 @@ async fn a_file_made_too_late_is_removed() -> TestResult {
 }
 
 
+/// The late file goes first, the place last: a thread held at the table's lock has already removed the file.
+#[tokio::test(start_paused = true)]
+async fn the_place_is_given_back_after_the_late_file_is_gone() -> TestResult {
+    let site = shell_site().await?;
+    let mut bench = bench()?;
+    on_production_parts(&mut bench, &site, true)?;
+    let mut frozen = frozen_open(&mut bench);
+    let handle = started(&mut bench)?;
+    open_blocked(&frozen).await?;
+    advance(DISK_LIMIT + TURN).await;
+    outcome_of(handle).await?;
+    drop(bench.slot.take());
+    let table = locked(&bench.table.live);
+    drop(frozen.release.take());
+    let directory = site.dir.path().join("recordings");
+    let gone = (0..TURNS).any(|_turn| {
+        std::thread::sleep(TURN);
+        frozen.returned.load(Ordering::SeqCst) && fs::read_dir(&directory).is_ok_and(|found| found.count() == 0)
+    });
+    assert!(gone && table.len() == 1);
+    Ok(())
+}
+
+
 /// The late answer is that the file exists: it belongs to an earlier recording and keeps its bytes and its date.
 #[tokio::test(start_paused = true)]
 async fn an_earlier_recording_survives_a_late_refusal() -> TestResult {
@@ -1745,6 +1770,77 @@ async fn a_refused_start_and_an_open_row_are_audited() -> TestResult {
     let after = audit_text(&site)?;
     assert_eq!(after.matches("shell.close_unrecorded").count(), 1, "{after}");
     assert!(!after.contains(MARKER));
+    Ok(())
+}
+
+
+/// The recorder of a session whose wall clock went back between the open and the bridge, over the production parts and the bridge's register.
+fn recorded_after_a_step(bridge: &SteppedBridge) -> Result<(Recorded, PumpEnds), TestError> {
+    let joined = join(&bridge.path.runtime.terminal, TENANT, SESSION)?;
+    let (pump, side) = terminal_channels();
+    let parts = RecorderParts {
+        store: sql_store(&bridge.register),
+        ..recorder_parts(&bridge.path)
+    };
+    Ok((tokio::spawn(record_session(parts, joined, side)), pump))
+}
+
+
+/// The step ends nothing by itself: what is typed goes through, and the user's own close is the reason of the row and of the file.
+#[tokio::test]
+async fn a_session_recorded_after_a_step_back_is_not_ended_by_it() -> TestResult {
+    let mut bridge = bridge_after_a_step_back().await?;
+    let (handle, pump) = recorded_after_a_step(&bridge)?;
+    pump.input.try_send(client_data("typed"))?;
+    let typed_text = tokio::time::timeout(HANG_GUARD, bridge.ends.input.recv()).await?;
+    let heard = pump.pump_end.send(PumpEnd::ClientClosed).is_ok();
+    let outcome = outcome_of(handle).await?;
+    assert_eq!((outcome.reason, outcome.row), (CloseReason::UserClose, RowClose::Closed { attempts: 1 }));
+    assert!(heard);
+    assert_eq!(text_of(typed_text), "typed");
+    let register = held(&bridge.register);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "user_close" && at >= register.opened_at, "{word} at {at}");
+    Ok(())
+}
+
+
+/// The refused start has no header to raise the time to: the session's clock alone puts the close after the open.
+#[tokio::test]
+async fn a_refused_recording_after_a_step_back_closes_its_row() -> TestResult {
+    let bridge = bridge_after_a_step_back().await?;
+    held(&bridge.register).used = RECORDING_BUDGET_BYTES_PER_TENANT as i64 + 1;
+    let (handle, _pump) = recorded_after_a_step(&bridge)?;
+    let outcome = outcome_of(handle).await?;
+    assert_eq!(
+        (outcome.reason, outcome.row),
+        (CloseReason::RecordingFailed, RowClose::Closed { attempts: 1 })
+    );
+    let register = held(&bridge.register);
+    assert_eq!(register.asked, ["read", "budget", "close"]);
+    let (at, word) = register.closed.clone().ok_or("the row is open")?;
+    assert!(word == "recording_failed" && at >= register.opened_at, "{word} at {at}");
+    Ok(())
+}
+
+
+/// A bare close of the recorder that matched nothing while the row is open is audited, never reported as closed.
+#[tokio::test]
+async fn a_recorders_close_that_matched_nothing_is_audited() -> TestResult {
+    let bridge = bridge_after_a_step_back().await?;
+    held(&bridge.register).used = RECORDING_BUDGET_BYTES_PER_TENANT as i64 + 1;
+    held(&bridge.register).opened_at += i64::try_from(HANG_GUARD.as_secs())? + 1;
+    let (handle, _pump) = recorded_after_a_step(&bridge)?;
+    assert_eq!(outcome_of(handle).await?.row, RowClose::Unrecorded);
+    let register = held(&bridge.register);
+    assert_eq!(register.closed, None);
+    assert_eq!(register.asked, ["read", "budget", "close", "read", "close", "read", "close", "read"]);
+    let audit = audit_text(&bridge.site)?;
+    let lines: Vec<&str> = audit.lines().filter(|line| line.contains("shell.close_unrecorded")).collect();
+    assert!(
+        lines.len() == 1 && lines.iter().all(|line| line.contains(SESSION) && line.contains(REQUESTER)),
+        "{audit}"
+    );
     Ok(())
 }
 
