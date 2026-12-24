@@ -308,6 +308,10 @@ pub const MAX_READER_SKEW_SECONDS: i64 = 600;
 pub const MAX_STORED_IOCS: usize = 2 * MAX_ROUND_IOCS;
 
 
+/// A SHA-256 written in hexadecimal.
+pub const DIGEST_HEX_CHARS: usize = 64;
+
+
 pub const READ_BYTES_MARGIN: u64 = 1_048_576;
 
 

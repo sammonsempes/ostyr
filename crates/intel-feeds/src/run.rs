@@ -1,8 +1,8 @@
-use crate::budget::Stored;
+use crate::budget::{FeedRoom, Stored};
 use crate::config::{FeedConfig, FeedsFile};
 use crate::dedup::{insert_ioc, is_expired};
 use crate::error::FeedError;
-use crate::export::export_bundle;
+use crate::export::{export_bundle, type_label};
 use crate::formats::{parse_feed_within, EMPTY_DOCUMENT};
 use crate::limits::{
     COPIES_PER_KEPT_IOC, FEED_HELD_BYTES, MAX_FEED_FILE_BYTES, MAX_READ_ROWS, MAX_ROUND_IOCS, MAX_STORED_IOCS, READ_BYTES_BOUND, ROUND_HELD_BYTES,
@@ -11,6 +11,7 @@ use crate::limits::{
 use crate::model::{held_bytes, Collector, FeedSummary, Ioc, IocType, Merged, Restrictions, Tlp};
 use crate::store::{replacement_bytes, row_bytes};
 use crate::types::{ExportRun, IocIndex, IocKey, OpenFn};
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata, OpenOptions};
@@ -197,14 +198,55 @@ pub fn merge_charge(iocs: &[Ioc], now: OffsetDateTime) -> u64 {
 }
 
 
-/// Why a feed that would add `fresh` keys (`rows` feed records in all with the round's, `added` read bytes, `bytes` held bytes in all with the round's) to the round may not be merged: the table already over its cap, the round total, the held bytes, the stored bounds; stored rows are per feed and value, so the records are counted, not the merged keys.
-pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, added: u64, rows: usize, bytes: u64) -> Option<String> {
+/// SHA-256 of the type, one space and the value, in lowercase hexadecimal: what `store::digest_statement` makes the server compute.
+pub fn row_digest(ioc_type: IocType, value: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{} {value}", type_label(ioc_type))))
+}
+
+
+/// Why a feed may not load under its own share: it already holds more, it sends more rows (repeated values included), or its stored and new values together pass it; numbers only.
+pub fn share_refusal(room: &FeedRoom, iocs: &[Ioc], now: OffsetDateTime) -> Option<String> {
+    let cap = room.cap;
+    let sent: Vec<String> = iocs
+        .iter()
+        .filter(|ioc| !is_expired(ioc, now))
+        .map(|ioc| row_digest(ioc.ioc_type, &ioc.value))
+        .collect();
+    let rows = sent.len();
+    let fresh: BTreeSet<String> = sent.into_iter().filter(|digest| !room.digests.contains(digest)).collect();
+    let held = room.digests.len().saturating_add(fresh.len());
+    if room.exceeded {
+        Some(format!(
+            "stored_ioc_feed_cap: the feed already holds more than its max_live_rows of {cap} live rows, feed left out"
+        ))
+    } else if rows > cap || held > cap {
+        Some(format!(
+            "stored_ioc_feed_cap: the feed would hold {held} live rows and sends {rows}, its max_live_rows is {cap}, feed left out"
+        ))
+    } else {
+        None
+    }
+}
+
+
+/// Why a feed that would add `fresh` keys (`rows` feed records in all with the round's, `added` read bytes, `bytes` held bytes in all with the round's) to the round may not be merged: the table already over its cap, its own `share`, the round total, the held bytes, the stored bounds; stored rows are per feed and value, so the records are counted, not the merged keys.
+pub fn refusal(
+    stored: &Stored,
+    index: &IocIndex,
+    fresh: &BTreeSet<IocKey>,
+    added: u64,
+    rows: usize,
+    bytes: u64,
+    share: Option<String>,
+) -> Option<String> {
     let round = index.len().saturating_add(fresh.len());
     let live = stored.live;
     if stored.exceeded {
         Some(format!(
             "stored_ioc_cap_exceeded: the tenant already holds more than {MAX_READ_ROWS} live read rows ({live} live in all), feed left out"
         ))
+    } else if share.is_some() {
+        share
     } else if round > MAX_ROUND_IOCS {
         Some(format!(
             "round_ioc_cap: the round would hold more than {MAX_ROUND_IOCS} IOCs, feed left out"
@@ -226,7 +268,7 @@ pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, adde
 }
 
 
-/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates, and keeps each one's own record in `records` for the writer (one row per feed and value); a feed over the round, the byte or the stored bound is left out whole, its values kept as keyed digests with their TLP.
+/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates, and keeps each one's own record in `records` for the writer (one row per feed and value); a feed over its share, the round, the byte or the stored bound is left out whole, its values kept as keyed digests with their TLP.
 pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut Merged, stored: &Stored) -> FeedSummary {
     let Collector { iocs, mut summary, .. } = collector;
     let rows = merged
@@ -242,6 +284,7 @@ pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut M
         fresh_bytes(stored, &iocs, now, index),
         rows,
         merged.held_bytes.saturating_add(charge),
+        stored.feeds.get(&summary.feed).and_then(|room| share_refusal(room, &iocs, now)),
     );
     if let Some(text) = reason {
         let state = &merged.state;

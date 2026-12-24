@@ -282,7 +282,7 @@ fn filler_poll(config: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: Offse
 }
 
 
-fn empty_store(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn empty_store(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Ok(Stored::default())
 }
 
