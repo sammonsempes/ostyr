@@ -25,18 +25,23 @@ const FIRST: &str = "192.0.2.1";
 const LAST: &str = "192.0.2.2";
 
 
+/// A row no line format reads as an indicator.
+const REFUSED_ROW: &str = "x";
+
+
 /// A blank line, a comment and a line refused before any parser.
 const USELESS: [&[u8]; 3] = [b"\n", b"#\n", b"\xff\n"];
 
 
 /// One line more than the cap: `first`, useless lines of each kind, then `last`.
-pub fn over_the_line_cap(first: &str, last: &str) -> Vec<u8> {
+pub fn over_the_line_cap(first: &str, last: &[u8]) -> Vec<u8> {
     let useless = USELESS.iter().copied().cycle().take(LINE_CAP - 1).flatten().copied();
     format!("{first}\n")
         .into_bytes()
         .into_iter()
         .chain(useless)
-        .chain(format!("{last}\n").into_bytes())
+        .chain(last.iter().copied())
+        .chain(*b"\n")
         .collect()
 }
 
@@ -50,10 +55,10 @@ fn a_feed_of_exactly_the_line_cap_passes() -> TestResult {
 }
 
 
-#[test]
-fn one_line_over_the_cap_fails_the_feed_whole_whatever_the_lines_hold() -> TestResult {
-    let bytes = over_the_line_cap(FIRST, LAST);
-    let refused = parse_feed(&feed("mixed", FeedFormat::AbuseChThreatfox), &mut bytes.as_slice(), now())
+/// The feed with `last` on the line past the cap is refused whole, by name.
+fn refused_past_the_cap(last: &[u8]) -> TestResult {
+    let bytes = over_the_line_cap(FIRST, last);
+    let refused = parse_feed(&feed("mixed", FeedFormat::Crowdsec), &mut bytes.as_slice(), now())
         .err()
         .ok_or("the feed over the line cap loaded")?;
     assert!(matches!(refused, FeedError::TooManyLines));
@@ -63,9 +68,48 @@ fn one_line_over_the_cap_fails_the_feed_whole_whatever_the_lines_hold() -> TestR
 
 
 #[test]
+fn the_rows_used_past_the_cap_are_one_valid_and_one_refused() -> TestResult {
+    let rows = format!("{LAST}\n{REFUSED_ROW}\n");
+    let alone = parse_feed(&feed("mixed", FeedFormat::Crowdsec), &mut rows.as_bytes(), now())?;
+    assert_eq!((alone.iocs.len(), alone.summary.skipped.len()), (1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn one_line_over_the_cap_fails_the_feed_whole_blank_past_it() -> TestResult {
+    refused_past_the_cap(b"")
+}
+
+
+#[test]
+fn one_line_over_the_cap_fails_the_feed_whole_comment_past_it() -> TestResult {
+    refused_past_the_cap(b"#")
+}
+
+
+#[test]
+fn one_line_over_the_cap_fails_the_feed_whole_undecodable_past_it() -> TestResult {
+    refused_past_the_cap(b"\xff\xff")
+}
+
+
+#[test]
+fn one_line_over_the_cap_fails_the_feed_whole_refused_row_past_it() -> TestResult {
+    refused_past_the_cap(REFUSED_ROW.as_bytes())
+}
+
+
+#[test]
+fn one_line_over_the_cap_fails_the_feed_whole_valid_row_past_it() -> TestResult {
+    refused_past_the_cap(LAST.as_bytes())
+}
+
+
+#[test]
 fn the_restriction_read_stops_at_the_cap_with_the_same_words_and_keeps_what_came_before() -> TestResult {
     let state = RandomState::new();
-    let open = |_path: &Path, _room: u64| -> io::Result<Box<dyn BufRead>> { Ok(Box::new(Cursor::new(over_the_line_cap(FIRST, LAST)))) };
+    let open = |_path: &Path, _room: u64| -> io::Result<Box<dyn BufRead>> { Ok(Box::new(Cursor::new(over_the_line_cap(FIRST, LAST.as_bytes())))) };
     let read = read_restrictions(&feed("mixed", FeedFormat::Crowdsec), now(), &open, &state);
     assert_eq!(read.failed.as_deref(), Some(REASON));
     assert_eq!(read.digests, vec![held_digest(&state, IocType::Ipv4, FIRST, Tlp::Amber)]);

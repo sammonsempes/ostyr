@@ -552,7 +552,7 @@ fn a_read_that_fails_in_the_second_pass_is_named_and_the_first_pass_stands() -> 
 
 #[test]
 fn a_file_over_the_line_cap_in_the_second_read_only_is_named_and_its_first_read_still_restricts() -> TestResult {
-    let grown = over_the_line_cap("192.0.2.77", "192.0.2.78");
+    let grown = over_the_line_cap("192.0.2.77", b"192.0.2.78");
     let answer = |name: &str, before: usize, _room: u64| -> io::Result<Box<dyn BufRead>> {
         if name == "red" && before > 0 {
             Ok(Box::new(Cursor::new(grown.clone())))
