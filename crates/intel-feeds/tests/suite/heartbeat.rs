@@ -17,6 +17,7 @@ use intel_feeds::limits::MAX_INTERVAL_SECONDS;
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::Ioc;
 use intel_feeds::read::ReadError;
+use intel_feeds::retro_thread::RetroHealth;
 use intel_feeds::round::{RoundHooks, RoundReport, STORED_UNREADABLE};
 use intel_feeds::serve::{clear_stale_heartbeat, open_service, serve_beating, LoopEnd, ServeHooks, ServiceError};
 use intel_feeds::taxii::PollOutcome;
@@ -217,6 +218,11 @@ fn no_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDate
 }
 
 
+fn no_retro() -> RetroHealth {
+    RetroHealth::Absent
+}
+
+
 struct Case {
     feeds: &'static str,
     load: &'static LoadFn<'static>,
@@ -248,6 +254,7 @@ fn serve(rig: &Rig, heartbeat: &mut Heartbeat, case: &Case, rounds: u64, stop_af
         },
         wait: &stopper,
         end: &|| {},
+        retro: &no_retro,
     };
     let (ended, _gate) = serve_beating(&service.engine, LONG_INTERVAL, &hooks, rounds, heartbeat);
     let recorded = waits.borrow().clone();
@@ -366,7 +373,7 @@ fn a_pause_is_cut_in_heartbeat_periods_and_touches_after_each_while_healthy() ->
         waits.borrow_mut().push(step);
         false
     };
-    assert!(!pause_beating(&wait, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
+    assert!(!pause_beating(&wait, &no_retro, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
     assert_eq!(*waits.borrow(), vec![PERIOD, PERIOD, PERIOD, HALF_PERIOD]);
     assert_eq!(*touches.borrow(), vec![false, true, true, true]);
     assert!(touched(&path)?);
@@ -387,11 +394,11 @@ fn a_zero_pause_still_asks_for_a_stop_once_and_a_stop_ends_the_pause_untouched()
         assert_eq!(step, Duration::ZERO);
         false
     };
-    assert!(!pause_beating(&counting, Duration::ZERO, &mut heartbeat));
+    assert!(!pause_beating(&counting, &no_retro, Duration::ZERO, &mut heartbeat));
     assert_eq!(asked.get(), 1);
     old_beat(&path)?;
     let stopping = |_step: Duration| true;
-    assert!(pause_beating(&stopping, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
+    assert!(pause_beating(&stopping, &no_retro, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
     assert!(!touched(&path)?);
     assert_eq!(MAX_PAUSE_STEPS, MAX_INTERVAL_SECONDS / HEARTBEAT_PERIOD_SECONDS + 1);
     Ok(())
@@ -405,8 +412,9 @@ fn an_unhealthy_pause_never_touches() -> TestResult {
     old_beat(&path)?;
     let mut heartbeat = beating(&path);
     let wait = |_step: Duration| false;
-    assert!(!pause_beating(&wait, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
+    assert!(!pause_beating(&wait, &|| RetroHealth::Failed, THREE_PERIODS_AND_A_HALF, &mut heartbeat));
     assert!(!touched(&path)?);
+    assert_eq!(heartbeat.retro, RetroHealth::Failed);
     Ok(())
 }
 
@@ -783,7 +791,7 @@ fn recorded_pause(health: Health, left: Duration) -> Result<Vec<Duration>, Box<d
         recorder.steps.borrow_mut().push(step);
         false
     };
-    assert!(!pause_beating(&wait, pause_of(health, left), &mut heartbeat));
+    assert!(!pause_beating(&wait, &no_retro, pause_of(health, left), &mut heartbeat));
     Ok(recorder.steps.into_inner())
 }
 

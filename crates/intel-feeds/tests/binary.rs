@@ -3,34 +3,26 @@
 
 #[path = "common/guard.rs"]
 mod guard;
+#[path = "common/loader.rs"]
+mod loader;
+#[path = "common/process.rs"]
+mod process;
 #[path = "common/types.rs"]
 mod types;
 
 
 use guard::accept_guarded;
-use rustix::process::{kill_process, Pid, Signal};
-use siem_ingest::reader_profile::{pins, CHECK_MAX_ROWS};
+use loader::{read_request, reply_body};
+use process::{signal, start, wait_exit, wait_for, BINARY};
+use rustix::process::Signal;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::iter::from_fn;
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{channel, Receiver};
-use std::thread::{sleep, spawn, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::thread::{spawn, JoinHandle};
 use tempfile::{tempdir, TempDir};
 use types::TestResult;
-
-
-const BINARY: &str = env!("CARGO_BIN_EXE_ostyr-intel");
-
-
-const HANG_GUARD: Duration = Duration::from_secs(120);
-
-
-const EXIT_POLL: Duration = Duration::from_millis(10);
 
 
 const PASSWORD_MODE: u32 = 0o600;
@@ -64,123 +56,6 @@ const TAXII_PASSWORD: &str = "TAXIIPW-41d0be66";
 
 
 const PASSWORD: &str = "BINARYPW-7f31c2a9";
-
-
-struct Running {
-    child: Child,
-    lines: Receiver<String>,
-    seen: Vec<String>,
-}
-
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Err(error) = self.child.kill() {
-            tracing::debug!(%error, "child already gone");
-        }
-        if let Err(error) = self.child.wait() {
-            tracing::warn!(%error, "child not reaped");
-        }
-    }
-}
-
-
-fn start(settings: &Path) -> Result<Running, Box<dyn std::error::Error>> {
-    let mut child = Command::new(BINARY).arg(settings).stderr(Stdio::piped()).spawn()?;
-    let stderr = child.stderr.take().ok_or("no stderr")?;
-    let (sender, lines) = channel();
-    spawn(move || {
-        BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-            .for_each(|line| drop(sender.send(line)))
-    });
-    Ok(Running {
-        child,
-        lines,
-        seen: Vec::new(),
-    })
-}
-
-
-fn wait_for(running: &mut Running, wanted: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let known = running.seen.iter().find(|line| line.contains(wanted)).cloned();
-    let deadline = Instant::now() + HANG_GUARD;
-    let found = known.or_else(|| {
-        from_fn(|| {
-            deadline
-                .checked_duration_since(Instant::now())
-                .and_then(|left| running.lines.recv_timeout(left).ok())
-        })
-        .inspect(|line| running.seen.push(line.clone()))
-        .find(|line| line.contains(wanted))
-    });
-    Ok(found.ok_or_else(|| format!("the line `{wanted}` never came"))?)
-}
-
-
-fn wait_exit(running: &mut Running) -> Result<ExitStatus, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + HANG_GUARD;
-    let exited = from_fn(|| (Instant::now() < deadline).then(|| running.child.try_wait()))
-        .find_map(|polled| match polled {
-            Ok(None) => {
-                sleep(EXIT_POLL);
-                None
-            }
-            other => Some(other),
-        })
-        .transpose()?
-        .flatten();
-    Ok(exited.ok_or("hang guard: the child did not exit after the signal")?)
-}
-
-
-fn signal(running: &Running, which: Signal) -> TestResult {
-    let pid = Pid::from_child(&running.child);
-    Ok(kill_process(pid, which)?)
-}
-
-
-fn read_request(stream: &mut TcpStream) -> io::Result<String> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let lines: Vec<String> = from_fn(|| {
-        let mut line = String::new();
-        reader.read_line(&mut line).ok().filter(|count| *count > 0).map(|_| line)
-    })
-    .take_while(|line| line != "\r\n")
-    .collect();
-    let length = lines
-        .iter()
-        .find_map(|line| {
-            line.to_ascii_lowercase()
-                .strip_prefix("content-length: ")
-                .and_then(|value| value.trim().parse::<u64>().ok())
-        })
-        .unwrap_or(0);
-    let head = lines.concat();
-    let mut body = String::new();
-    reader.take(length).read_to_string(&mut body)?;
-    Ok(format!("{head}\r\n\r\n{body}"))
-}
-
-
-fn reply_body(request: &str) -> String {
-    if request.contains("EXISTS") || request.contains("toUInt64") {
-        "0\n".to_owned()
-    } else if request.contains("settings") {
-        pins(&[], CHECK_MAX_ROWS)
-            .iter()
-            .map(|(name, _)| format!("{name}\n"))
-            .chain(["readonly\n".to_owned()])
-            .collect()
-    } else if request.contains("count") && !request.contains("GROUP") {
-        "{\"live\":0}\n".to_owned()
-    } else if request.contains("bytes") {
-        "{\"bytes\":0}\n".to_owned()
-    } else {
-        String::new()
-    }
-}
 
 
 fn serve(listener: TcpListener, count: usize) -> JoinHandle<io::Result<Vec<String>>> {
@@ -391,5 +266,22 @@ fn a_file_over_the_room_the_round_has_left_is_refused_unread_by_the_service() ->
     let left = wait_for(&mut running, "intel feeds left out: round bytes")?;
     assert!(left.contains("feeds=\"sparse\""), "{left}");
     server.join().map_err(|_| "server panicked")??;
+    Ok(())
+}
+
+
+#[test]
+fn a_retro_section_without_its_state_file_stops_the_service_by_name() -> TestResult {
+    let lab = lab()?;
+    let feeds = feeds_text(&lab, "tenant-a", "")?;
+    let (_, loader) = feeds.split_once("clickhouse:\n").ok_or("no clickhouse section")?;
+    let reader = loader.replace("user: ostyr", "user: reader").replace("  ", "    ");
+    let retro = format!(
+        "retro:\n  reader:\n{reader}  events_database: d\n  events_table: events\n  interval_seconds: 60\n  window_seconds: 600\n  pg_settings: pg.yaml\n"
+    );
+    let settings = write_files(&lab, &format!("{feeds}{retro}"), INTERVAL_SECONDS)?;
+    let mut running = start(&settings)?;
+    wait_for(&mut running, "retro_state_file is required")?;
+    assert_eq!(wait_exit(&mut running)?.code(), Some(1));
     Ok(())
 }

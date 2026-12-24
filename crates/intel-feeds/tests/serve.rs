@@ -20,6 +20,7 @@ use intel_feeds::error::TaxiiError;
 use intel_feeds::limits::ROUND_CAP_EXIT_CODE;
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::Ioc;
+use intel_feeds::retro_thread::RetroHealth;
 use intel_feeds::round::RoundHooks;
 use intel_feeds::serve::{
     check_start_only, exit_code, left_of, migrate_start, open_service, parse_args, production_load, production_poll, record_if_stop, record_stop,
@@ -177,6 +178,11 @@ fn no_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDate
 }
 
 
+fn no_retro() -> RetroHealth {
+    RetroHealth::Absent
+}
+
+
 fn is_refused<Value>(result: Result<Value, ServiceError>, wanted: &str) -> bool {
     result.err().is_some_and(|error| error.to_string().contains(wanted))
 }
@@ -222,6 +228,7 @@ fn settings_bounds_are_checked() -> TestResult {
         audit_file: PathBuf::from("/audit.jsonl"),
         interval_seconds: INTERVAL_SECONDS,
         heartbeat_file: None,
+        retro_state_file: None,
     };
     assert!(validate_settings(&good).is_ok());
     let relative_feeds = ServiceSettings {
@@ -370,6 +377,7 @@ fn rounds_run_one_after_the_other_until_a_stop_or_the_cap() -> TestResult {
         },
         wait: &stopper,
         end: &recording,
+        retro: &no_retro,
     };
     assert_eq!(serve_rounds(&service.engine, INTERVAL, &hooks, u64::MAX).0, LoopEnd::Stopped);
     assert_eq!(loads.get(), ROUNDS);
@@ -409,6 +417,7 @@ fn a_reload_during_a_round_never_changes_that_rounds_settings() -> TestResult {
         },
         wait: &stop,
         end: &|| {},
+        retro: &no_retro,
     };
     let (ended, _gate) = serve_rounds(&service.engine, INTERVAL, &hooks, 1);
     assert_eq!(ended, LoopEnd::Stopped);
@@ -476,6 +485,7 @@ fn a_stop_waits_for_the_reload_in_flight_and_its_audit_record() -> TestResult {
                 },
                 wait: &stop,
                 end: &|| {},
+                retro: &no_retro,
             };
             let (_ended, _gate) = serve_rounds(&engine, INTERVAL, &hooks, 1);
             done_sender.send(audit_text(&rig))

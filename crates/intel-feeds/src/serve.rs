@@ -3,15 +3,17 @@
 use crate::budget::{read_stored, Stored};
 use crate::config::{feeds_loader, feeds_state, feeds_subscriber, validate_feeds, ClickhouseConfig, FeedConfig, FeedsError, FeedsFile};
 use crate::error::TaxiiError;
-use crate::heartbeat::{check_heartbeat, conclude_round, guarded_of, heartbeat_for, pause_beating, pause_of, Heartbeat};
-use crate::limits::{MAX_INTERVAL_SECONDS, MAX_ROUNDS, MIN_INTERVAL_SECONDS, ROUND_CAP_EXIT_CODE};
+use crate::heartbeat::{adopt_retro, check_heartbeat, conclude_round, guarded_of, heartbeat_for, pause_beating, pause_of, Heartbeat};
+use crate::limits::{MAX_INTERVAL_SECONDS, MAX_PG_SETTINGS_BYTES, MAX_ROUNDS, MIN_INTERVAL_SECONDS, ROUND_CAP_EXIT_CODE};
 use crate::load::{fresh_token, load_rows, migrate_legacy, LoadError, LoadOutcome};
 use crate::model::Ioc;
 use crate::read::ReadError;
+use crate::retro_thread::{production_retro_edges, retro_health, start_retro, stop_retro, RetroEdges, RetroInputs, RetroThread};
 use crate::round::{run_round, RoundHooks};
 use crate::run::open_file;
+use crate::state_path::{check_state_path, pg_files, state_others};
 use crate::taxii::{poll_feed, PollOutcome};
-use crate::types::{Cursors, EndFn, StopWaitFn};
+use crate::types::{Cursors, EndFn, OpenStopFn, RetroProbeFn, SharedClockFn, StopWaitFn};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log};
 use core_audit::tenant::AUDIT_TENANT;
@@ -21,6 +23,9 @@ use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::signal::{stream_only_guard, SignalGuard};
 use core_config::types::{LoaderFn, SharedAuditFn};
+use core_pg::error::PgError;
+use core_pg::password::read_limited;
+use core_pg::settings::{parse_settings, PgSettings};
 use serde::Deserialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
@@ -29,7 +34,7 @@ use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -55,6 +60,8 @@ pub struct ServiceSettings {
     pub interval_seconds: u64,
     #[serde(default)]
     pub heartbeat_file: Option<PathBuf>,
+    #[serde(default)]
+    pub retro_state_file: Option<PathBuf>,
 }
 
 
@@ -80,6 +87,16 @@ pub enum ServiceError {
     Migrate(#[source] LoadError),
     #[error("the stale heartbeat file could not be cleared")]
     Heartbeat(#[from] HeartbeatError),
+    #[error("retro_state_file is required: the feeds file has a retro section")]
+    RetroStateMissing,
+    #[error("retro_state_file is set but the feeds file has no retro section")]
+    RetroStateUnused,
+    #[error("retro.pg_settings cannot be read: {0}")]
+    RetroPgRead(#[source] PgError),
+    #[error("retro.pg_settings refused: {0}")]
+    RetroPgParse(#[source] ConfigError),
+    #[error("the retro thread could not be started")]
+    RetroThread(#[source] io::Error),
 }
 
 
@@ -90,18 +107,33 @@ pub enum LoopEnd {
 }
 
 
+/// `retro_pg` is the PostgreSQL file of `retro`, read once at start; `None` when the feeds file has no `retro` section.
 pub struct Service {
     pub settings: ServiceSettings,
     pub engine: Arc<ReloadEngine<FeedsFile>>,
+    pub retro_pg: Option<PgSettings>,
 }
 
 
-/// The injected edges of the loop: the round's and the interruptible wait.
+/// The injected edges of the loop: the round's, the interruptible wait, the record of the stop and the health of the retro thread.
 pub struct ServeHooks<'a> {
     pub round: RoundHooks<'a>,
     pub wait: &'a StopWaitFn<'a>,
     pub end: &'a EndFn<'a>,
+    pub retro: &'a RetroProbeFn<'a>,
 }
+
+
+/// The edges of the whole service that a test replaces: the clock of the feed rounds, the wait for a stop signal and the edges of the retro thread.
+#[derive(Clone)]
+pub struct ServiceEdges {
+    pub clock: SharedClockFn,
+    pub open_stop: Arc<OpenStopFn>,
+    pub retro: RetroEdges,
+}
+
+
+pub static PRODUCTION_EDGES: LazyLock<ServiceEdges> = LazyLock::new(production_edges);
 
 
 pub fn parse_args(args: &[String]) -> Result<PathBuf, ServiceError> {
@@ -190,6 +222,35 @@ pub fn check_start_only(baseline: &OnceLock<Option<StartOnly>>, config: &FeedsFi
 }
 
 
+/// The first field of the retro reader that names other rows than the loader's: the search reads the indicators this service loads and alerts for its tenant only.
+pub fn reader_difference(reader: &ClickhouseConfig, loader: &ClickhouseConfig) -> Option<&'static str> {
+    if reader.tenant != loader.tenant {
+        Some("retro.reader.tenant")
+    } else if reader.database != loader.database {
+        Some("retro.reader.database")
+    } else if reader.table != loader.table {
+        Some("retro.reader.table")
+    } else if reader.dictionary != loader.dictionary {
+        Some("retro.reader.dictionary")
+    } else {
+        None
+    }
+}
+
+
+/// `retro.reader` and `clickhouse` name the same tenant, database, table and dictionary; a file that lacks one of the sections has nothing to compare.
+pub fn check_reader_scope(config: &FeedsFile) -> Result<(), ConfigError> {
+    let sections = config.retro.as_ref().zip(config.clickhouse.as_ref());
+    match sections.and_then(|(retro, loader)| reader_difference(&retro.reader, loader)) {
+        None => Ok(()),
+        Some(field) => Err(ConfigError::WatchedFile {
+            file: field.to_owned(),
+            reason: "must equal the same field of the clickhouse section".to_owned(),
+        }),
+    }
+}
+
+
 pub fn reload_context(target: &str) -> ReloadContext {
     ReloadContext {
         actor_id: MODULE.to_owned(),
@@ -207,6 +268,7 @@ pub fn service_engine(inner: Box<LoaderFn<FeedsFile>>, audit: Box<SharedAuditFn>
     let loader: Box<LoaderFn<FeedsFile>> = Box::new(move || {
         let config = inner()?;
         check_start_only(&baseline, &config)?;
+        check_reader_scope(&config)?;
         Ok(config)
     });
     let engine = open_engine(loader, feeds_state, vec![feeds_subscriber()], audit, reload_context(target))?;
@@ -238,6 +300,74 @@ pub fn heartbeat_loader(inner: Box<LoaderFn<FeedsFile>>, settings: &ServiceSetti
 }
 
 
+pub fn state_refused(reason: &'static str) -> ConfigError {
+    ConfigError::WatchedFile {
+        file: "retro_state_file".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+
+/// The loader with the rules of `retro_state_file` on top, judged at every load against the files of that load and the files `known` holds (those the PostgreSQL settings name, known once the service has read them).
+pub fn state_loader(
+    inner: Box<LoaderFn<FeedsFile>>,
+    settings: &ServiceSettings,
+    settings_file: &Path,
+    known: Arc<OnceLock<Vec<PathBuf>>>,
+) -> Box<LoaderFn<FeedsFile>> {
+    let (service, own) = (settings.clone(), settings_file.to_path_buf());
+    Box::new(move || {
+        let config = inner()?;
+        service.retro_state_file.iter().try_for_each(|path| {
+            let others: Vec<PathBuf> = state_others(&service, &own, &config)
+                .into_iter()
+                .chain(known.get().into_iter().flatten().cloned())
+                .collect();
+            check_state_path(path, &own, &others).map_err(state_refused)
+        })?;
+        Ok(config)
+    })
+}
+
+
+/// The PostgreSQL settings of `retro`, one bounded read; an error names the file, never its content.
+pub fn read_pg_settings(path: &Path) -> Result<PgSettings, ServiceError> {
+    let file = path.display().to_string();
+    let bytes = read_limited(path, MAX_PG_SETTINGS_BYTES as u64).map_err(ServiceError::RetroPgRead)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| ConfigError::NotUtf8 {
+            file: file.clone(),
+            valid_up_to: error.valid_up_to(),
+        })
+        .map_err(ServiceError::RetroPgParse)?;
+    parse_settings(text, &file).map_err(ServiceError::RetroPgParse)
+}
+
+
+/// `retro` and `retro_state_file` come together or not at all; with both, the PostgreSQL file is read and the state path judged against the files it names, which `known` keeps for the reloads.
+pub fn open_retro(
+    settings: &ServiceSettings,
+    settings_file: &Path,
+    config: &FeedsFile,
+    known: &OnceLock<Vec<PathBuf>>,
+) -> Result<Option<PgSettings>, ServiceError> {
+    match (&config.retro, &settings.retro_state_file) {
+        (Some(section), Some(path)) => {
+            let pg = read_pg_settings(&section.pg_settings)?;
+            check_state_path(path, settings_file, known.get_or_init(|| pg_files(&pg))).map_err(state_refused)?;
+            info!("retro on");
+            Ok(Some(pg))
+        }
+        (None, None) => {
+            info!("retro off");
+            Ok(None)
+        }
+        (Some(_), None) => Err(ServiceError::RetroStateMissing),
+        (None, Some(_)) => Err(ServiceError::RetroStateUnused),
+    }
+}
+
+
 /// Removes a stale heartbeat file before serving, judged against the files of the first configuration.
 pub fn clear_stale_heartbeat(settings: &ServiceSettings, settings_file: &Path, engine: &ReloadEngine<FeedsFile>) -> Result<(), HeartbeatError> {
     let guarded = guarded_of(settings_file, &settings.audit_file, &settings.feeds_file, &current_config(engine));
@@ -256,10 +386,13 @@ pub fn open_service(args: &[String]) -> Result<Service, ServiceError> {
     let log = open_file_log(&settings.audit_file)?;
     let audit: Box<SharedAuditFn> = Box::new(move |entry| append_declared(&log, entry, &RELOAD_DECLARED_KEYS));
     let target = settings.feeds_file.display().to_string();
-    let loader = heartbeat_loader(feeds_loader(settings.feeds_file.clone()), &settings, &settings_file);
+    let known = Arc::new(OnceLock::new());
+    let feeds = heartbeat_loader(feeds_loader(settings.feeds_file.clone()), &settings, &settings_file);
+    let loader = state_loader(feeds, &settings, &settings_file, Arc::clone(&known));
     let engine = Arc::new(service_engine(loader, audit, &target)?);
+    let retro_pg = open_retro(&settings, &settings_file, &current_config(&engine), &known)?;
     clear_stale_heartbeat(&settings, &settings_file, &engine)?;
-    Ok(Service { settings, engine })
+    Ok(Service { settings, engine, retro_pg })
 }
 
 
@@ -302,9 +435,10 @@ pub fn serve_beating<'a>(
         .try_fold((), |(), _| {
             let started = (hooks.round.clock)();
             let report = run_round(&current_config(engine), &mut cursors, &hooks.round);
+            adopt_retro(heartbeat, (hooks.retro)());
             conclude_round(heartbeat, &report);
             let pause = pause_of(heartbeat.health, left_of(interval, started, (hooks.round.clock)()));
-            if pause_beating(hooks.wait, pause, heartbeat) {
+            if pause_beating(hooks.wait, hooks.retro, pause, heartbeat) {
                 Err(())
             } else {
                 Ok(())
@@ -420,10 +554,53 @@ pub fn join_reload(reload_thread: ReloadThread) {
 }
 
 
-/// Runs until the interrupt (SIGHUP reloads the feeds file); every signal is registered first, the stop is recorded before the drain and the gate is held to the return.
+/// The stop wait of the service: `SIGINT` or `SIGTERM`.
+pub fn open_stop_signals() -> io::Result<(Box<StopWaitFn<'static>>, Option<SignalGuard>)> {
+    let (wait, guard) = signal_waiter(&STOP_SIGNALS)?;
+    Ok((wait, Some(guard)))
+}
+
+
+pub fn production_edges() -> ServiceEdges {
+    ServiceEdges {
+        clock: Arc::new(OffsetDateTime::now_utc),
+        open_stop: Arc::new(open_stop_signals),
+        retro: production_retro_edges(),
+    }
+}
+
+
+/// The retro thread of a service whose feeds file has a `retro` section, `None` without one.
+pub fn retro_of(service: &Service, stopped: &Arc<Mutex<bool>>, edges: &RetroEdges) -> Result<Option<RetroThread>, ServiceError> {
+    let config = current_config(&service.engine);
+    let reader_tenant = config.retro.as_ref().map(|section| section.reader.tenant.clone());
+    let files = service.retro_pg.clone().zip(service.settings.retro_state_file.clone());
+    reader_tenant
+        .zip(files)
+        .map(|(tenant, (pg, state_file))| {
+            start_retro(RetroInputs {
+                engine: Arc::clone(&service.engine),
+                pg,
+                state_file,
+                tenant,
+                stopped: Arc::clone(stopped),
+                edges: edges.clone(),
+            })
+        })
+        .transpose()
+        .map_err(ServiceError::RetroThread)
+}
+
+
 pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
+    run_service(args, &PRODUCTION_EDGES)
+}
+
+
+/// Runs until the interrupt (SIGHUP reloads the feeds file); every signal is registered first, the stop is recorded before the drain, the gate is held to the return, and the retro thread is stopped before the reload thread.
+pub fn run_service(args: &[String], edges: &ServiceEdges) -> Result<LoopEnd, ServiceError> {
     let hangup = Signals::new([SIGHUP])?;
-    let (wait, _stop_guard) = signal_waiter(&STOP_SIGNALS)?;
+    let (wait, _stop_guard) = (edges.open_stop)()?;
     let service = open_service(args)?;
     migrate_start(&service.engine)?;
     let base = service.settings.feeds_file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
@@ -433,9 +610,11 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
     let recorder = Arc::clone(&reload_thread.stopped);
     let stopping = move |interval: Duration| record_if_stop((*wait)(interval), &stopped);
     let recording = move || record_stop(&recorder);
+    let retro = retro_of(&service, &reload_thread.stopped, &edges.retro)?;
+    let probe = || retro_health(retro.as_ref(), (edges.retro.uptime)());
     let hooks = ServeHooks {
         round: RoundHooks {
-            clock: &OffsetDateTime::now_utc,
+            clock: &*edges.clock,
             open: &open,
             poll: &production_poll,
             load: &production_load,
@@ -443,6 +622,7 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
         },
         wait: &stopping,
         end: &recording,
+        retro: &probe,
     };
     info!("intel service started");
     let mut heartbeat = heartbeat_for(service.settings.heartbeat_file.clone());
@@ -453,6 +633,7 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
         MAX_ROUNDS,
         &mut heartbeat,
     );
+    retro.into_iter().for_each(stop_retro);
     join_reload(reload_thread);
     Ok(ended)
 }

@@ -10,7 +10,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 
-const USAGE: &str = "usage: retro_run <feeds-file> <events-database> <events-table> <start-rfc3339> <end-rfc3339> [max_matches=N] [seconds=N] [rows_to_read=N] [rows_to_group=N] [previous_end=RFC3339] [values=ip,ip,...]";
+const USAGE: &str = "usage: retro_run <feeds-file> <events-database> <events-table> <start-rfc3339> <end-rfc3339> [max_matches=N] [seconds=N] [rows_to_read=N] [rows_to_group=N] [previous_end=RFC3339] [values=ip,ip,...] [ignored=network,...]";
 
 
 fn option<'a>(rest: &'a [String], name: &str) -> Option<&'a str> {
@@ -43,7 +43,10 @@ fn run(feeds_file: &str, database: &str, table: &str, start: &str, end: &str, re
             writeln!(stdout(), "hex={:?} refused={:?}", prepared.hex, prepared.refused)?;
             run_retro_for(&settings, &prepared.hex, window.0, window.1, previous_end, &|| started.elapsed())?
         }
-        None => run_retro(&settings, window.0, window.1, previous_end, &|| started.elapsed())?,
+        None => {
+            let ignored: Vec<String> = option(rest, "ignored").map_or_else(Vec::new, |list| list.split(',').map(str::to_owned).collect());
+            run_retro(&settings, &ignored, window.0, window.1, previous_end, &|| started.elapsed())?
+        }
     };
     writeln!(stdout(), "{}", serde_json::to_string_pretty(&outcome)?)?;
     Ok(())
