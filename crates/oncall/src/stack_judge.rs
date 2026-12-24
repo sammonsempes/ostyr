@@ -1,5 +1,6 @@
+use crate::error::FileFault;
 use crate::stack_model::{
-    Cause, Container, ContainerState, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings, StackView,
+    Cause, Container, ContainerState, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings, StackView,
 };
 use crate::types::StackRecords;
 use std::collections::BTreeMap;
@@ -115,6 +116,33 @@ pub fn read_reserved(records: &StackRecords, name: &str, bad: bool, unhealthy: b
 }
 
 
+/// The recorded and shown name of a watched file: in parentheses, so it never meets a service.
+pub fn file_record(name: &str) -> String {
+    format!("({name})")
+}
+
+
+/// Never `unhealthy`: a file is told by the not-serving time, whatever its fault.
+pub fn read_file_view(records: &StackRecords, file: &FileView) -> Reading {
+    let cause = if file.fault == Some(FileFault::Old) {
+        Cause::FileOld
+    } else {
+        Cause::FileUnread
+    };
+    read_reserved(records, &file_record(&file.name), file.fault.is_some(), false, cause)
+}
+
+
+/// Without a reading of Docker only the services and `(lines)` are kept; every other name in parentheses is judged at each run or has left the settings.
+pub fn unread_records(records: &StackRecords) -> StackRecords {
+    records
+        .iter()
+        .filter(|(name, _)| !name.starts_with('(') || name.as_str() == LINES_NAME)
+        .map(|(name, record)| (name.clone(), record.clone()))
+        .collect()
+}
+
+
 pub fn reached(since: Option<u64>, after: u64, now: u64) -> bool {
     since.is_some_and(|start| now.saturating_sub(start) >= after)
 }
@@ -182,20 +210,25 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
         let lines = read_reserved(records, LINES_NAME, parsed.refused > 0, parsed.refused > 0, Cause::LinesRefused);
         std::iter::once(lines).chain(read_services(records, parsed, settings)).collect()
     });
+    let files = view.files.iter().map(|file| read_file_view(records, file));
     let start = Judged {
-        records: if unread { records.clone() } else { StackRecords::new() },
+        records: if unread { unread_records(records) } else { StackRecords::new() },
         problems: Vec::new(),
         recovered: Vec::new(),
     };
-    [docker, refused].into_iter().chain(from_docker).fold(start, |mut judged, reading| {
-        let record = advance(&reading, settings, now);
-        judged.problems.extend(due(&reading, &record, settings, now));
-        if is_settled(&record, settings, now) && record.reported_at.is_some() {
-            judged.recovered.push(reading.name.clone());
-        }
-        judged.records.insert(reading.name, record);
-        judged
-    })
+    [docker, refused]
+        .into_iter()
+        .chain(files)
+        .chain(from_docker)
+        .fold(start, |mut judged, reading| {
+            let record = advance(&reading, settings, now);
+            judged.problems.extend(due(&reading, &record, settings, now));
+            if is_settled(&record, settings, now) && record.reported_at.is_some() {
+                judged.recovered.push(reading.name.clone());
+            }
+            judged.records.insert(reading.name, record);
+            judged
+        })
 }
 
 
