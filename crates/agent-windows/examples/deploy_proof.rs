@@ -6,7 +6,7 @@ mod proof {
     use agent_channel::agent_app::AgentFile;
     use agent_channel::model::Executors;
     use agent_channel::spool_dirs::SpoolDirs;
-    use agent_command::model::{Action, Command, KeyClass, PackageManager};
+    use agent_command::model::{Action, Command, KeyClass, PackageManager, RELEASE_SIGNATURE_BYTES};
     use agent_windows::deploy::deploy_body;
     use agent_windows::deploy_run::{run_deploy_step, CaptureMode, DeployStep, DEPLOY_INSTALL_SECONDS, MUTATING_CAP_BYTES};
     use agent_windows::deploy_slot::{install_end, lock_winget, DeployEnd, DeployEnv, DeployOrder, DeployTrail};
@@ -29,6 +29,7 @@ mod proof {
     const NONCE_BYTES: usize = 16;
     const MAX_HELD_LOOKS: u32 = 6_000;
     const CHUNK: usize = 65_536;
+    const DIGEST_CHARS: usize = 64;
 
     fn feed(name: &str) -> PathBuf {
         PathBuf::from(DATA_DIRECTORY).join("feed").join(name)
@@ -71,10 +72,21 @@ mod proof {
         })
     }
 
+    /// No key signed it: an agent that takes it refuses it by its signature, an agent that runs a deployment says `busy` first.
+    fn unsigned_update() -> Action {
+        Action::Update {
+            version: "9.9.9".to_owned(),
+            sha256: "a".repeat(DIGEST_CHARS),
+            size: 1,
+            release_signature: [0; RELEASE_SIGNATURE_BYTES],
+        }
+    }
+
     fn hand_over(executors: &Executors<'_>, sequence: u64, word: &str) -> Result<(), String> {
         let (executor, action) = match word {
             "isolate" => (executors.isolate, Action::Isolate),
             "ping" => (executors.ping, Action::Ping),
+            "update" => (executors.update, unsigned_update()),
             target => (executors.deploy, deploy_of(target)?),
         };
         let route = executor.ok_or("no executor")?;

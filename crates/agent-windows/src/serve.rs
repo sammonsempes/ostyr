@@ -5,7 +5,9 @@ use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::av_scan::{av_scan_execute_fn, run_scan_worker, scan_permit, scan_queue};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::deploy::deploy_step_fn;
+use crate::deploy_interrupted::settle_interrupted;
 use crate::deploy_slot::{deploy_execute_fn, unsupported_body, DeployEnv};
+use crate::deploy_state::held_links;
 use crate::desktop::{desktop_execute_fn, desktop_queue, production_desktop, run_desktop_worker};
 use crate::desktop_handoff::SWEEP_FN;
 use crate::desktop_unit::SERVICE_READ_FN;
@@ -35,9 +37,9 @@ use crate::types::{
     DeployBodyFn, InterruptWait, IsolateWithFn, ListingFn, MetricsSource, OpenAuditFn, OpenImageFn, OpenLockFn, Pace, ProtectFn, RangeReadFn, RunFn,
     SharedGauge, SharedObserved, StageHook, SweepFn, WingetLock,
 };
-use crate::update_confirm::{watch_job, watched_marker, WATCH_THREAD};
+use crate::update_confirm::{watch_job, watched_marker, TRUSTED_OPEN, WATCH_THREAD};
 use crate::update_install::{open_current_image, reap_program_temp, update_start, HeldImage};
-use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn, wall_seconds, StageEnv, PROTECT_FN};
+use crate::update_stage::{claim_watch, production_stage_env, reap_at_start, update_dial, update_execute_fn, wall_seconds, StageEnv, PROTECT_FN};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -839,6 +841,8 @@ pub fn deploy_env(state_dir: &Path, stop: &Arc<AtomicBool>) -> DeployEnv {
         locate: locate_winget,
         service: SERVICE_READ_FN,
         protect: PROTECT_FN,
+        open: TRUSTED_OPEN,
+        links: held_links,
     }
 }
 
@@ -958,14 +962,15 @@ pub fn spawn_relay(healthy: Arc<Notify>, sender: std::sync::mpsc::Sender<()>) ->
 }
 
 
-/// Starts the watch thread of an installed update (none when this image has no marker to confirm); a refused start is a named error.
+/// Claims the update slot and starts the watch thread of an installed update (none when this image has no marker to confirm); a refused start is a named error.
 pub fn start_watch(stage: &Arc<StageEnv>, spool: &Path, spawn: SpawnFn, receiver: Receiver<()>) -> Result<(), ServeError> {
     let (stage_owned, spool_owned) = (Arc::clone(stage), spool.to_path_buf());
     watched_marker(stage)
         .map(|(held, marker)| {
+            let guard = claim_watch(stage);
             agent_channel::blocking::started(spawn(
                 WATCH_THREAD,
-                Box::new(move || watch_job(stage_owned, spool_owned, held, marker, receiver)),
+                Box::new(move || watch_job(stage_owned, spool_owned, held, marker, receiver, guard)),
             ))
             .map_err(|source| ServeError::Blocking { site: WATCH_THREAD, source })
         })
@@ -1028,6 +1033,7 @@ pub async fn start_with_isolation(
     state_at_start(&env.isolation, &started.audit).await;
     info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
+    settle_interrupted(&env.deploy, (&env.audit, &env.context, &env.outcomes));
     let (health_sender, health_receiver) = std::sync::mpsc::channel::<()>();
     start_watch(&env.update, spool, calls.3, health_receiver)?;
     let relay = spawn_relay(Arc::clone(&healthy), health_sender);

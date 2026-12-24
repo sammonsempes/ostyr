@@ -11,7 +11,8 @@ use agent_windows::deploy_slot::{
     LOCK_WAIT_SECONDS, MAX_LOCK_LOOKS,
 };
 use agent_windows::deploy_words::{
-    DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_UNSUPPORTED,
+    DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT,
+    WORD_STATE_MISMATCH, WORD_UNSUPPORTED,
 };
 use agent_windows::dispatch::{
     admin_queue, command_kind, kind_name, run_admin_worker, run_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_MODULE, MAX_ORDER_POLLS,
@@ -312,10 +313,20 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
             "newer_installed",
             "health_version",
             "health_service",
+            "interrupted",
         ]
     );
     assert_eq!([WORD_OK], DEPLOY_SUCCESS_WORDS);
-    assert!(!DEPLOY_FAILURE_WORDS.contains(&WORD_ALREADY_INSTALLED));
+    [
+        (WORD_ALREADY_INSTALLED, "already_installed"),
+        (WORD_STATE_CORRUPT, "state_corrupt"),
+        (WORD_STATE_MISMATCH, "state_mismatch"),
+    ]
+    .iter()
+    .for_each(|(word, text)| {
+        assert_eq!(word, text);
+        assert!(!DEPLOY_FAILURE_WORDS.contains(word));
+    });
     DEPLOY_WORDS
         .iter()
         .for_each(|word| assert!(DEPLOY_FAILURE_WORDS.contains(word), "{word}"));
