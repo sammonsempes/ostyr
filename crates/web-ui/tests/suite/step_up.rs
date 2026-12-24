@@ -447,6 +447,9 @@ async fn a_kind_or_an_id_outside_the_grammar_is_a_404_before_the_token_check() -
         ("desktop", ID),
         ("Deployment", ID),
         ("deployments", ID),
+        ("deploy", ID),
+        ("ment", ID),
+        ("xdeployment", ID),
         ("..", ID),
         ("%2e%2e", ID),
         ("deployment%2f..", ID),
@@ -498,11 +501,17 @@ async fn only_one_token_header_equal_to_the_session_token_is_accepted_before_the
         })
         .collect();
     assert!(near != rig.csrf && swapped != rig.csrf);
+    let cut_at_end: String = rig.csrf.chars().take(rig.csrf.len() - 1).collect();
+    let cut_at_start: String = rig.csrf.chars().skip(1).collect();
     let variants = [
         Vec::new(),
         vec![String::new()],
         vec![near],
         vec![swapped],
+        vec![cut_at_end],
+        vec![cut_at_start],
+        vec![format!("{}x", rig.csrf)],
+        vec![format!("x{}", rig.csrf)],
         vec![other_csrf],
         vec![LOGIN_TOKEN.to_owned()],
         vec![rig.csrf.clone(), rig.csrf.clone()],
@@ -531,7 +540,20 @@ async fn only_one_token_header_equal_to_the_session_token_is_accepted_before_the
 #[tokio::test]
 async fn an_assertion_that_is_not_one_bounded_json_object_never_reaches_the_api() -> TestResult {
     let rig = rig(ok(completed(ID))).await?;
-    for body in ["", "[]", "\"x\"", "1", "null", "{}{}", "{} x", "{\"id\":\"abc\"", "{\"id\":}", "id=abc"] {
+    for body in [
+        "",
+        "[]",
+        "\"x\"",
+        "1",
+        "null",
+        "{}{}",
+        "{} x",
+        "{\"id\":\"abc\"",
+        "{\"id\":}",
+        "id=abc",
+        "[{}]",
+        "\"{}\"",
+    ] {
         refused(&complete(&rig, body).await?, StatusCode::BAD_REQUEST, body);
     }
     let invalid = Body::from(vec![b'{', b'"', u8::MAX, b'"', b':', b'1', b'}']);
@@ -595,7 +617,14 @@ fn no_marker(reply: &Reply, what: &str) {
 
 fn bad_replies(good: &str) -> Vec<String> {
     let padding = " ".repeat(REPLY_MAX + 1 - good.len());
+    let cut_at_end: String = ID.chars().take(ID.len() - 1).collect();
+    let cut_at_start: String = ID.chars().skip(1).collect();
     vec![
+        good.replace(ID, ""),
+        good.replace(ID, &cut_at_end),
+        good.replace(ID, &cut_at_start),
+        good.replace(ID, &format!("{ID}0")),
+        good.replace(ID, &format!("0{ID}")),
         good.replace(ID, OTHER_ID),
         good.replace(ID, NEAR_ID),
         good.replace(ID, MARKER),
@@ -620,6 +649,8 @@ async fn a_reply_outside_the_shape_is_a_502_and_its_text_goes_nowhere() -> TestR
         begun_with(ID, CHALLENGE, "SECRET MARKER", MAX_TIMEOUT_MILLIS, "required"),
         begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS + 1, "required"),
         begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, "preferred"),
+        begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, ""),
+        begun_with(ID, CHALLENGE, "ostyr.test", MAX_TIMEOUT_MILLIS, "require"),
         begun().replace("\"challenge\"", "\"other\""),
         begun().replace("\"rpId\"", "\"other\""),
         begun().replace("\"timeout\"", "\"other\""),
@@ -886,14 +917,24 @@ fn assert_no_page(summary: &StepUpSummary, what: &str) -> TestResult {
 
 #[test]
 fn a_summary_with_a_bad_identity_or_action_gives_no_page() -> TestResult {
-    for request_id in ["", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789abcdef", DIGEST] {
+    let long_id = format!("{ID}0");
+    for request_id in [
+        "",
+        "0123456789abcdef0123456789abcde",
+        "0123456789ABCDEF0123456789abcdef",
+        DIGEST,
+        &long_id,
+    ] {
         let changed = StepUpSummary {
             request_id: request_id.to_owned(),
             ..summary()
         };
         assert_no_page(&changed, request_id)?;
     }
-    for digest in ["", ID, &DIGEST.to_uppercase()] {
+    let short_digest: String = DIGEST.chars().skip(1).collect();
+    let long_digest = format!("{DIGEST}0");
+    let inner_digest = DIGEST.replacen('a', "g", 1);
+    for digest in ["", ID, &DIGEST.to_uppercase(), &short_digest, &long_digest, &inner_digest] {
         let changed = StepUpSummary {
             digest: digest.to_owned(),
             ..summary()
@@ -922,11 +963,16 @@ fn a_summary_with_a_bad_identity_or_action_gives_no_page() -> TestResult {
         assert_no_page(&changed, action)?;
     }
     for name in ["csrf", "request_id", "digest", "submit"] {
-        let changed = StepUpSummary {
-            fields: vec![(name, "x".to_owned())],
-            ..summary()
-        };
-        assert_no_page(&changed, name)?;
+        let refused_field = (name, "x".to_owned());
+        let valid_field = ("deployment", "firefox-esr".to_owned());
+        for fields in [
+            vec![refused_field.clone()],
+            vec![valid_field.clone(), refused_field.clone()],
+            vec![refused_field.clone(), valid_field.clone()],
+        ] {
+            let changed = StepUpSummary { fields, ..summary() };
+            assert_no_page(&changed, name)?;
+        }
     }
     let every_character = StepUpSummary {
         action: "/az09/x._-y".to_owned(),
@@ -953,9 +999,11 @@ fn a_value_that_would_be_cut_or_marked_gives_no_page() -> TestResult {
         "pc\n01",
         too_long.as_str(),
     ] {
-        let mut changed = summary();
-        changed.rows.push(("col_asset", value.to_owned()));
-        assert_no_page(&changed, value)?;
+        for position in [0, summary().rows.len()] {
+            let mut changed = summary();
+            changed.rows.insert(position, ("col_asset", value.to_owned()));
+            assert_no_page(&changed, value)?;
+        }
     }
     let mut longest = summary();
     longest.rows.push(("col_asset", "a".repeat(VALUE_MAX)));
@@ -967,9 +1015,11 @@ fn a_value_that_would_be_cut_or_marked_gives_no_page() -> TestResult {
 #[test]
 fn a_row_whose_label_has_no_text_gives_no_page() -> TestResult {
     for label in ["", "col_nowhere", "Asset"] {
-        let mut changed = summary();
-        changed.rows.push((label, "pc-01".to_owned()));
-        assert_no_page(&changed, label)?;
+        for position in [0, summary().rows.len()] {
+            let mut changed = summary();
+            changed.rows.insert(position, (label, "pc-01".to_owned()));
+            assert_no_page(&changed, label)?;
+        }
     }
     Ok(())
 }
