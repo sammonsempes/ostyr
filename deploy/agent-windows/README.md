@@ -116,6 +116,18 @@ A signed deployment order installs one package at one version with winget, as SY
 - a process that holds winget's machine-wide mutex `WinGetCrossProcessInstallLock`: any user can, while logged on or through a task of his. Look for a winget or an installer in another user's session. Until it ends, every deployment ends the same way;
 - an installer that asks a question and waits for an answer nobody can give.
 
+**A failed upgrade goes back only for a `nullsoft` package.** When the ordered version was installed and its service does not run, or when its installer failed after it had changed the package, the agent installs the previous version over the new one, once. It never uninstalls anything. The outcome is then one of:
+
+- `rolled_back`: the installer and the program list of Windows answer that the previous version is installed again, and the named service runs. No file is checked, and settings the new version changed are not restored. A program that was open may keep files of the newer version until it is closed and the order is given again. The same can hide behind an `ok`; that order given again installs nothing, so repair the program instead.
+- `rollback_failed`: the PC is not proved to be as before. Look at it: the audit record holds what was found (`found=<version>`, `absent` or `unreadable`) and the first failure (`cause=<word>`).
+- `rollback_unavailable`: winget no longer offers the previous version with a `nullsoft` installer. The new version is still there.
+
+Any other outcome means that no rollback was tried. The settled audit record says what is on the PC: `unchanged` (the previous version is still there), `left_in_place=<version>` (a failed first install, never removed) or `rollback_unsupported=<type>` with `found=<version>` (an upgrade of another installer type: `wix`, `msi`, `inno`, `exe`).
+
+After `install_failed` with `left_in_place` or `rollback_unsupported`, remove or repair the program on the PC before you order it again. A second order finds the version already listed, reads only the version and the named service, and answers `ok`, even when the first install left files missing.
+
+**`interrupted` during a rollback.** When the PC also holds the record `command.deploy.rollback` for that order, the agent ended while it was putting the previous version back. The files on disk can then be incomplete while the program list still shows the new version. Measured: the installer of the previous version first removes the files of the new one, and an agent killed at that moment left 241 files of 2 721; the program still answered its version, and the same order given again answered `ok` and repaired nothing. Remove or repair the program on the PC before you order it again.
+
 ## 6. Remove (`-Uninstall`, on the endpoint, elevated)
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Uninstall
