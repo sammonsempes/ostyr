@@ -11,7 +11,7 @@ use agent_linux::container_names::{
     NAME_UNNAMED, NAME_UNREADABLE, NAME_UNVERIFIED,
 };
 use agent_linux::docker_names::CONFIG_FILE;
-use agent_linux::exec_events::{deliver_or_stop_with, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS};
+use agent_linux::exec_events::{deliver_or_stop_with, Delivery, ExecHealth, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS};
 use agent_linux::file_events::OwnProcess;
 use agent_linux::model::{DockerLogsSettings, SourceSettings};
 use agent_linux::types::{MonotonicFn, SpoolLock};
@@ -164,6 +164,7 @@ fn docker_at(containers: &Path) -> agent_linux::types::SharedDocker {
 
 fn quiet() -> Delivery {
     Delivery {
+        written: Some(ExecHealth::default()),
         last_status: Some(u64::MAX),
         ..Delivery::default()
     }

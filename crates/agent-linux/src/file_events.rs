@@ -1,4 +1,4 @@
-use crate::exec_events::{add_report, status_timestamp, timestamp_text, with_host, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
+use crate::exec_events::{add_report, status_due, status_line, status_timestamp, timestamp_text, with_host, ExecHealth, ExecSink, Losses};
 use crate::kill::INIT_PID_NAMESPACE_INODE;
 use crate::spool::append_within;
 use crate::types::NamespaceFn;
@@ -252,12 +252,6 @@ pub fn state_name(state: FileState) -> &'static str {
 }
 
 
-/// Whether the file status event is due: the state or reason changed since the last line written, else a heartbeat every `STATUS_INTERVAL_SECONDS`.
-pub fn file_status_due(health: &FileHealth, written: Option<FileHealth>, last_status: Option<u64>, now: u64) -> bool {
-    written != Some(*health) || last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
-}
-
-
 /// The `state` and optional `reason` keys of a status line.
 pub fn health_keys(health: &FileHealth) -> Map<String, Value> {
     [
@@ -323,12 +317,22 @@ pub fn file_status_line(
 }
 
 
-/// A health-only status line (no losses, the controller's writer) within the whole `max_spool_bytes`; `false` when the bound or the clock refuses it.
+/// The two health-only status lines of the controller, file then exec (no losses, no cgroup word), in one append: both written or none.
 pub fn write_health_status(sink: &ExecSink, health: &FileHealth, now: u64) -> io::Result<bool> {
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| file_status_line(health, &FileLosses::default(), 0, &OwnKernel::default(), text, sink.host.as_deref()))
+        .flat_map(|text| {
+            let host = sink.host.as_deref();
+            let exec = ExecHealth {
+                probe: *health,
+                cgroup: None,
+            };
+            [
+                file_status_line(health, &FileLosses::default(), 0, &OwnKernel::default(), text, host),
+                status_line(&exec, &Losses::default(), text, host),
+            ]
+        })
         .collect();
     if status.is_empty() {
         Ok(false)
@@ -387,7 +391,7 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
         .iter()
         .map(|text| file_status_line(&state.health, &pending, own_agent, &state.own_kernel, text, sink.host.as_deref()))
         .collect();
-    let sent = file_status_due(&state.health, state.written, state.last_status, now)
+    let sent = status_due(&state.health, state.written.as_ref(), state.last_status, now)
         && !status.is_empty()
         && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
     own_file_loss_text(spool_full, batch.bad_time, batch.oversized, batch.pid_namespace)

@@ -1,8 +1,10 @@
 use crate::cgroup::CgroupInput;
 use crate::error::SourceError;
-use crate::exec_events::{add_report, cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, Losses, ThreadDelivery};
-use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
-use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
+use crate::exec_events::status_timestamp;
+use crate::exec_events::{
+    add_report, cgroup_drain, deliver_or_stop_with, exec_drain, exec_entry, status_due, Delivery, ExecHealth, ExecSink, Losses, ThreadDelivery,
+};
+use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryPoll, CanaryState, StateChange};
 use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
 use crate::file_events::{
     add_own_kernel, decoy_drain, decoy_lost_line, deliver_decoy_ring, deliver_file_or_stop, empty_file_drain, file_drain, file_hits,
@@ -11,7 +13,7 @@ use crate::file_events::{
 };
 use crate::spool::append_within;
 use crate::types::{DecoyWanted, ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
-use agent_channel::types::PauseFn;
+use agent_channel::types::{PauseFn, SpawnFn as WorkerFn};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
 use ebpf_probes::drain::{DrainReport, KernelDropped, ProbeDrain};
@@ -19,8 +21,8 @@ use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
 use ebpf_probes::shape::{RecordKind, CGROUP_PROBE, FILE_PROBE, PROBE_TABLE};
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -99,6 +101,22 @@ pub const CAUSE_SPAWN: &str = "Spawn";
 pub const CAUSE_DEADLINE: &str = "LoadDeadline";
 
 
+/// Enabled again before the next start is allowed: no probe runs and none has failed.
+pub const CAUSE_WAITING: &str = "waiting_retry";
+
+
+/// An attached probe thread that gave no sign of life for `THREAD_SILENT_SECONDS`.
+pub const CAUSE_SILENT: &str = "thread_silent";
+
+
+/// The seconds without a poll after which an attached probe thread is told as stuck: above the longest wait of one append for the lock of the spool file.
+pub const THREAD_SILENT_SECONDS: u64 = 120;
+
+
+/// The thread that appends the controller's status lines.
+pub const STATUS_THREAD: &str = "probe-status";
+
+
 pub const ACTION_CGROUP_LOAD: &str = "cgroup_probe.load";
 
 
@@ -106,6 +124,9 @@ pub const ACTION_CGROUP_UNLOAD: &str = "cgroup_probe.unload";
 
 
 pub const ACTION_FILE_STATE: &str = "file_probe.state";
+
+
+pub const ACTION_EXEC_STATE: &str = "exec_probe.state";
 
 
 pub const THREAD_NAME: &str = "exec-probe";
@@ -143,10 +164,20 @@ pub struct ProbeRun {
     pub file_reported: bool,
     pub records: Arc<AtomicUsize>,
     pub failures: Receiver<io::Error>,
-    pub states: Receiver<FileHealth>,
+    pub states: Receiver<StateChange>,
+    pub alive: Arc<AtomicU64>,
     pub started: u64,
     pub loaded_reported: bool,
     pub timeout_reported: bool,
+}
+
+
+/// The controller's status append in flight: its answer, the health it tells and the second it was started.
+#[derive(Debug)]
+pub struct StatusAppend {
+    pub answer: Receiver<io::Result<bool>>,
+    pub health: FileHealth,
+    pub at: u64,
 }
 
 
@@ -158,17 +189,19 @@ pub struct Controller {
     pub last_cause: Option<String>,
     pub last_reason: Option<&'static str>,
     pub status: Option<(FileHealth, u64)>,
+    pub append: Option<StatusAppend>,
     pub file_causes: BTreeMap<String, String>,
     pub spool_error: Option<io::Error>,
 }
 
 
-/// The tenant of the audit records and the two injected steps: the probe and the thread start.
+/// The tenant of the audit records and the injected steps: the probe, its thread start, and the thread start of a status append.
 #[derive(Clone, Debug)]
 pub struct ProbeEnv {
     pub tenant: String,
     pub probe: ProbeFn,
     pub spawn: SpawnFn,
+    pub worker: WorkerFn,
     pub sink: ExecSink,
     pub canary: CanaryEnv,
     pub decoys: DecoyEnv,
@@ -181,7 +214,7 @@ pub struct FileStep<'a> {
     pub env: &'a ProbeEnv,
     pub stop: &'a AtomicBool,
     pub failures: &'a Sender<io::Error>,
-    pub states: &'a Sender<FileHealth>,
+    pub states: &'a Sender<StateChange>,
 }
 
 
@@ -264,6 +297,8 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
     let attached = Arc::new(OnceLock::new());
     let (job_stop, job_loaded, attached_loaded, job_records) = (Arc::clone(&stop), Arc::clone(&loaded), Arc::clone(&loaded), Arc::clone(&records));
     let job_attached = Arc::clone(&attached);
+    let alive = Arc::new(AtomicU64::new(now));
+    let job_alive = Arc::clone(&alive);
     let (probe, sink, job_env) = (env.probe, env.sink.clone(), env.clone());
     let own_tgid = kernel_own_tgid(&sink.own);
     let job: ProbeJob = Box::new(move || {
@@ -289,10 +324,12 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                     unavailable: unavailable.to_vec(),
                     create_unseen,
                 };
+                job_alive.store((sink.monotonic)(), Ordering::Relaxed);
                 job_attached.get_or_init(|| seen);
                 attached_loaded.store(true, Ordering::Relaxed);
             },
             &mut |drains| {
+                job_alive.store((sink.monotonic)(), Ordering::Relaxed);
                 thread_state.file_state = add_own_kernel(std::mem::take(&mut thread_state.file_state), file_own_skipped(&drains));
                 let step = FileStep {
                     env: &job_env,
@@ -300,14 +337,14 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                     failures: &failure_sender,
                     states: &state_sender,
                 };
-                job_attached
-                    .get()
-                    .iter()
-                    .for_each(|report| file_step(&step, &mut thread_state, report, &drains));
+                job_attached.get().iter().for_each(|report| {
+                    file_step(&step, &mut thread_state, report, &drains);
+                    thread_state.state.health = exec_health(report, thread_state.canary.exec_health);
+                });
                 let mkdir = cgroup_drain(&drains).cloned();
                 let probe_attached = job_attached
                     .get()
-                    .is_some_and(|report| !report.unavailable.iter().any(|entry| entry.probe == CGROUP_PROBE.name));
+                    .is_some_and(|report| unavailable_probe(report, CGROUP_PROBE.name).is_none());
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
@@ -336,6 +373,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         records,
         failures,
         states,
+        alive,
         started: now,
         loaded_reported: false,
         timeout_reported: false,
@@ -343,17 +381,18 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
 }
 
 
-/// One file drain of the probe thread: the canary takes its own open out of the drain and gives the verdict that becomes the status, a changed verdict goes to the controller.
+/// One file drain of the probe thread: the canary round reads the exec and file drains, takes its own open out of the file one and gives the verdicts that become the status, a changed verdict goes to the controller.
 pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached, drains: &[ProbeDrain]) {
     let empty = empty_file_drain();
     let drained = file_drain(drains).unwrap_or(&empty);
     let now = (step.env.sink.monotonic)();
     let held = std::mem::take(&mut thread.canary);
-    let (judged, others, seen) = if report.unavailable.is_empty() {
-        canary_drain(held, &step.env.canary, &step.env.sink.own, now, drained)
-    } else {
-        (held, drained.clone(), 0)
+    let poll = CanaryPoll {
+        file: drained,
+        file_available: unavailable_probe(report, FILE_PROBE.name).is_none(),
+        exec: exec_entry(drains),
     };
+    let (judged, others, seen) = canary_drain(held, &step.env.canary, &step.env.sink.own, now, &poll);
     let published = publish_transition(judged, step.states);
     let index = step.env.decoys.index.load();
     let ring = decoy_ring_step(step, drains, now);
@@ -442,17 +481,54 @@ pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now:
 }
 
 
-/// What the probe thread says of the file probe once the attach report exists: its first unavailable entry's reason, else `unconfirmed`.
-pub fn file_health(attached: &Attached) -> FileHealth {
-    attached.unavailable.first().map_or(FileHealth::default(), |entry| FileHealth {
-        state: FileState::Unavailable,
-        reason: Some(load_error_name(&entry.reason)),
-    })
+/// The entry of one optional probe in the unavailable list, found by its own name.
+pub fn unavailable_probe<'report>(attached: &'report Attached, name: &str) -> Option<&'report FileProbeUnavailable> {
+    attached.unavailable.iter().find(|entry| entry.probe == name)
 }
 
 
-/// What the controller says while the current run has no attach report: none while it is attached or inside the load window.
-pub fn controller_health(controller: &Controller, enabled: bool) -> Option<FileHealth> {
+/// The health of one optional probe: `unavailable` with its own reason, else the given state.
+pub fn probe_health(attached: &Attached, name: &str, available: FileState) -> FileHealth {
+    unavailable_probe(attached, name).map_or(
+        FileHealth {
+            state: available,
+            reason: None,
+        },
+        |entry| FileHealth {
+            state: FileState::Unavailable,
+            reason: Some(load_error_name(&entry.reason)),
+        },
+    )
+}
+
+
+/// What the probe thread says of the file probe once the attach report exists: its own unavailable reason, else `unconfirmed`.
+pub fn file_health(attached: &Attached) -> FileHealth {
+    probe_health(attached, FILE_PROBE.name, FileState::Unconfirmed)
+}
+
+
+/// What the probe thread says on its exec status line: the verdict of the last round (`unconfirmed` before the first), the cgroup probe under its own name.
+pub fn exec_health(attached: &Attached, judged: Option<FileHealth>) -> ExecHealth {
+    ExecHealth {
+        probe: judged.unwrap_or(FileHealth {
+            state: FileState::Unconfirmed,
+            reason: None,
+        }),
+        cgroup: Some(probe_health(attached, CGROUP_PROBE.name, FileState::Attached)),
+    }
+}
+
+
+/// Whether the attached thread of a run gave no sign of life for `THREAD_SILENT_SECONDS`.
+pub fn is_silent(run: &ProbeRun, now: u64) -> bool {
+    run.attached.get().is_some() && now.saturating_sub(run.alive.load(Ordering::Relaxed)) >= THREAD_SILENT_SECONDS
+}
+
+
+/// What the controller says: a thread that is stuck, else nothing while the current run is attached or inside the load window, else why no probe runs.
+pub fn controller_health(controller: &Controller, enabled: bool, now: u64) -> Option<FileHealth> {
+    let silent = controller.run.as_ref().is_some_and(|run| is_silent(run, now));
     let attached = controller.run.as_ref().is_some_and(|run| run.attached.get().is_some());
     let timed_out = controller.run.as_ref().is_some_and(|run| run.timeout_reported);
     let loading = controller.run.is_some();
@@ -465,7 +541,12 @@ pub fn controller_health(controller: &Controller, enabled: bool) -> Option<FileH
         },
         reason: Some(reason),
     };
-    if attached {
+    if silent {
+        Some(FileHealth {
+            state: FileState::Stalled,
+            reason: Some(CAUSE_SILENT),
+        })
+    } else if attached {
         None
     } else if !enabled {
         Some(FileHealth {
@@ -477,7 +558,7 @@ pub fn controller_health(controller: &Controller, enabled: bool) -> Option<FileH
     } else if loading {
         None
     } else {
-        controller.last_reason.map(failed)
+        Some(failed(controller.last_reason.unwrap_or(CAUSE_WAITING)))
     }
 }
 
@@ -487,32 +568,57 @@ pub fn status_written(result: io::Result<bool>) -> bool {
     match result {
         Ok(done) => done,
         Err(error) => {
-            tracing::warn!(%error, "file probe status not written");
+            tracing::warn!(%error, "probe status not written");
             false
         }
     }
 }
 
 
-/// The controller's one status line of a tick: written on a change of health and every `STATUS_INTERVAL_SECONDS`, kept pending when the spool refuses it.
-pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv) -> Controller {
-    match controller_health(&controller, enabled) {
-        None => Controller { status: None, ..controller },
-        Some(current) => {
-            let due = controller
-                .status
-                .is_none_or(|(last, at)| last != current || now.saturating_sub(at) >= STATUS_INTERVAL_SECONDS);
-            let written = due && status_written(write_health_status(&env.sink, &current, now));
-            if written {
+/// The answer of the append in flight, when it is there: a written line is remembered with its second, a refused or lost one stays due.
+pub fn collect_append(controller: Controller) -> Controller {
+    match controller.append {
+        None => controller,
+        Some(append) => match append.answer.try_recv() {
+            Err(TryRecvError::Empty) => Controller {
+                append: Some(append),
+                ..controller
+            },
+            received => {
+                let result = received.unwrap_or_else(|_| Err(io::Error::other("the status append was lost")));
+                let written = status_written(result).then_some((append.health, append.at));
                 Controller {
-                    status: Some((current, now)),
+                    append: None,
+                    status: written.or(controller.status),
                     ..controller
                 }
-            } else {
-                controller
             }
-        }
+        },
     }
+}
+
+
+/// Starts the append of both status lines on its own thread, because the locks of the spool can be held for long and a tick never waits; none, logged, when the thread is refused.
+pub fn start_append(env: &ProbeEnv, health: FileHealth, now: u64) -> Option<StatusAppend> {
+    let (sender, answer) = channel();
+    let sink = env.sink.clone();
+    let job = Box::new(move || {
+        let result = write_health_status(&sink, &health, now);
+        sender.send(result).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+    });
+    status_written((env.worker)(STATUS_THREAD, job).map(|()| true)).then_some(StatusAppend { answer, health, at: now })
+}
+
+
+/// The controller's status lines of a tick, both probes: started on a change of health and every `STATUS_INTERVAL_SECONDS`, one append at a time, due again when the spool refuses them.
+pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv) -> Controller {
+    let collected = collect_append(controller);
+    let current = controller_health(&collected, enabled, now);
+    let status = collected.status.filter(|_| current.is_some());
+    let (last, at) = status.unzip();
+    let due = current.filter(|health| status_due(health, last.as_ref(), at, now));
+    let append = collected.append.or_else(|| due.and_then(|health| start_append(env, health, now)));
+    collect_append(Controller { append, status, ..collected })
 }
 
 
@@ -550,7 +656,7 @@ pub fn unload_action(name: &str) -> &'static str {
 pub fn audit_file_loads(controller: Controller, attached: &Attached, env: &ProbeEnv, audit: &SharedAuditFn) -> Controller {
     file_probe_names().into_iter().fold(controller, |current, name| {
         let mut causes = current.file_causes;
-        match attached.unavailable.iter().find(|entry| entry.probe == name) {
+        match unavailable_probe(attached, name) {
             Some(entry) => {
                 let reason = load_error_name(&entry.reason);
                 let key = format!("{RESULT_FAILED}:{reason}");
@@ -676,15 +782,20 @@ pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &Shared
 }
 
 
-/// One `file_probe.state` record per verdict change the probe thread reported since the last read.
+/// The audit record of one verdict change, under the name of its probe.
+pub fn state_entry(tenant: &str, change: &StateChange) -> NewEntry {
+    let (result, reason) = (state_name(change.health.state), change.health.reason);
+    if change.probe == FILE_PROBE.name {
+        named_entry(tenant, FILE_PROBE.name, ACTION_FILE_STATE, result, reason, None)
+    } else {
+        probe_entry(tenant, ACTION_EXEC_STATE, result, reason, None)
+    }
+}
+
+
+/// One `file_probe.state` or `exec_probe.state` record per verdict change the probe thread reported since the last read.
 pub fn audit_states(run: &ProbeRun, env: &ProbeEnv, audit: &SharedAuditFn) {
-    run.states.try_iter().for_each(|health| {
-        let result = state_name(health.state);
-        record(
-            audit,
-            named_entry(&env.tenant, FILE_PROBE.name, ACTION_FILE_STATE, result, health.reason, None),
-        );
-    });
+    run.states.try_iter().for_each(|change| record(audit, state_entry(&env.tenant, &change)));
 }
 
 
