@@ -1,4 +1,5 @@
 use crate::common::types::TestResult;
+use crate::held::{hold_read, left_after_the_check, CHECK_AND_READ};
 use crate::intel_world::ANCHOR;
 use crate::sample::params::{param, sent_params};
 use crate::schema::events_ddl;
@@ -55,12 +56,6 @@ const BEFORE: i64 = 5_000_000;
 
 
 const LONG: Duration = Duration::from_secs(60);
-
-
-const SHORT: Duration = Duration::from_millis(300);
-
-
-const GUARD: Duration = Duration::from_secs(10);
 
 
 const OK: &str = "200 OK";
@@ -894,16 +889,14 @@ fn run_errors_keep_a_class_only() -> TestResult {
 #[test]
 fn a_held_peer_ends_by_the_injected_deadline() -> TestResult {
     let (listener, port) = bound()?;
-    let handle = spawn(move || {
-        serve_check(&listener)?;
-        let mut stream = accept_guarded(&listener)?;
-        read_request(&mut stream)?;
-        stream.set_read_timeout(Some(GUARD))?;
-        let mut sink = [0; 1];
-        stream.read(&mut sink).map(|_count| ())
-    });
-    assert_eq!(read_at(port, &request(None, 0), TENANT, SHORT), Err(EventsError::Unavailable));
-    handle.join().map_err(|_panic| "the stand-in panicked")??;
+    let (release, stand_in) = hold_read(listener);
+    let agent = agent_for(&settings(port))?;
+    let asked = Cell::new(0);
+    let outcome = read_events(&agent, &settings(port), "pw", TENANT, &request(None, 0), &|| left_after_the_check(&asked));
+    drop(release);
+    assert_eq!(outcome, Err(EventsError::Unavailable));
+    assert_eq!(asked.get(), CHECK_AND_READ);
+    stand_in.join().map_err(|_panic| "the stand-in panicked")??;
     Ok(())
 }
 
@@ -944,7 +937,7 @@ fn a_host_name_over_the_routes_length_is_refused_before_any_read() -> TestResult
     let (listener, port) = bound()?;
     for name in ["h".repeat(HOSTILE_HOST), "\u{e9}".repeat(HOSTILE_ENTRY), "h".repeat(OVER_URL)] {
         assert_eq!(
-            read_at(port, &request(Some(&name), 0), TENANT, SHORT),
+            read_at(port, &request(Some(&name), 0), TENANT, LONG),
             Err(EventsError::BadRequest),
             "{} bytes",
             name.len()
