@@ -120,9 +120,10 @@ ids() {
     if [[ $line == *--no-trunc* ]]; then cat; else sed -E 's/^([0-9a-f]{12})[0-9a-f]*/\1/'; fi
 }
 [ "$1" != ps ] || land
-# While a pause is under way (the file held), Docker answers ps, but docker unpause ends only after it.
+# While a pause is under way (the file held), Docker answers ps, but docker unpause ends only after the pauses of the containers it names.
 if [ "$1" = unpause ] && [ -e "$case_dir/held" ] && [ -e "$case_dir/late" ]; then
-    echo "$(/usr/bin/awk '{last = $1} END {print last}' "$case_dir/late").50 0.00" >"$case_dir/uptime"
+    until_at="$(/usr/bin/awk -v ids=" ${*:2} " 'index(ids, " " $2 " ") {last = $1} END {print last}' "$case_dir/late")"
+    [ -z "$until_at" ] || echo "$until_at.50 0.00" >"$case_dir/uptime"
     land
 fi
 case "$1 $2" in
@@ -485,8 +486,8 @@ signal_ends_the_pause() {
     fresh || return 1
     hook '^tar --create --totals --sparse .*volume-state.tar' "[ \"\$(grep -c ' paused ' \"\$case_dir/containers\")\" -ne 4 ] || : >\"\$case_dir/was_paused\"; kill -$1 \"\$(script_pid 1)\"; /usr/bin/sleep $HOLD_SECONDS; : >\"\$case_dir/waited\"; exit 1"
     run_backup
-    [[ -e "$case_dir/was_paused" && ! -e "$case_dir/waited" ]] || because "the archive was waited for, or nothing was paused" || return 1
-    failed_cleanly
+    if [[ -e "$case_dir/was_paused" && ! -e "$case_dir/waited" ]]; then failed_cleanly; else because "the archive was waited for, or nothing was paused"; fi \
+        || because "the run ended with status $status: $(tail -n 1 "$case_dir/stderr")"
 }
 
 # killed_run <regex> <how far the script is above the program> <seconds the orphan goes on>
@@ -591,13 +592,13 @@ late_pause_after_a_stall() {
     [[ "$status" -eq 1 && ! -e "$case_dir/stall" ]] && old_kept && no_new_file && pause_is_over
 }
 
-# late_pause_behind_the_looks: Docker answers ps all the time and carries the pause out long after the last look; only docker unpause waits for it.
+# late_pause_behind_the_looks: Docker answers ps all the time and carries each pause out long after the last look, one after the other; only docker unpause of that container waits for it.
 late_pause_behind_the_looks() {
     local arguments
     for arguments in none --unpause ""; do
         fresh || return 1
         : >"$case_dir/held"
-        hook '^docker pause' "read -r now _ <\"\$case_dir/uptime\"; for id in \"\${@:2}\"; do echo \"\$((\${now%%.*} + 40)) \$id\"; done >\"\$case_dir/late\"; kill -$([[ $arguments == none ]] && echo TERM || echo KILL) \"\$(script_pid 1)\"; /usr/bin/sleep $([[ $arguments == none ]] && echo "$HOLD_SECONDS" || echo 0); exit 1"
+        hook '^docker pause' "read -r now _ <\"\$case_dir/uptime\"; at=\$((\${now%%.*} + 20)); for id in \"\${@:2}\"; do at=\$((at + 20)); echo \"\$at \$id\"; done >\"\$case_dir/late\"; kill -$([[ $arguments == none ]] && echo TERM || echo KILL) \"\$(script_pid 1)\"; /usr/bin/sleep $([[ $arguments == none ]] && echo "$HOLD_SECONDS" || echo 0); exit 1"
         run_backup
         unhook
         if [[ "$arguments" == none ]]; then
@@ -1681,26 +1682,31 @@ files_of_another_key_stay() {
     kept_is "0001 0002 0003 new new"
 }
 
+# small_file_removes_nothing: the largest of the old files is the oldest, then one in the middle.
 small_file_removes_nothing() {
-    local size name=ostyr-20210001T000000Z.tar.age extra
+    local size name position extra
     with_keep 2 3 || return 1
     run_backup
     succeeded && kept_is "0003 new" || return 1
     size="$(stat -c %s "$(new_file)")"
-    for extra in 1 0; do
-        with_keep 2 3 || return 1
-        truncate -s $((2 * size + extra)) "$case_dir/out/$name"
-        sed -i "1s/ 1000 / $((2 * size + extra)) /" "$case_dir/lib/written"
-        run_backup
-        succeeded || return 1
-        [[ "$(stat -c %s "$(new_file)")" -eq "$size" ]] || because "the size of a backup is not steady" || return 1
-        if [[ "$extra" -eq 1 ]]; then
-            kept_is "0001 0002 0003 new" && said "the new backup is less than half the size of $name: no old file is removed; if that is right, remove the old ones by hand" || return 1
-        else
-            kept_is "0003 new" || return 1
-        fi
+    for position in 1 2; do
+        name="ostyr-2021000${position}T000000Z.tar.age"
+        for extra in 1 0; do
+            with_keep 2 3 || return 1
+            truncate -s $((2 * size + extra)) "$case_dir/out/$name"
+            sed -i "${position}s/ 1000 / $((2 * size + extra)) /" "$case_dir/lib/written"
+            run_backup
+            succeeded || return 1
+            [[ "$(stat -c %s "$(new_file)")" -eq "$size" ]] || because "the size of a backup is not steady" || return 1
+            if [[ "$extra" -eq 1 ]]; then
+                kept_is "0001 0002 0003 new" && said "the new backup is less than half the size of $name: no old file is removed; if that is right, remove the old ones by hand" || return 1
+            else
+                kept_is "0003 new" || return 1
+            fi
+        done
     done
 }
+
 
 two_at_most_go_in_a_run() {
     with_keep 2 6 || return 1
@@ -2566,6 +2572,8 @@ left_out'
     run_mutant mount_point_by_its_start odd_mount_point '"$directory/" == "$mount_point/"*' '"$directory/" == "$mount_point"*'
     run_mutant mount_point_linked odd_mount_point '[ "$(bounded realpath -e -- "$mount_point")" = "$mount_point" ] ||' 'true ||'
     run_mutant mount_point_with_a_disk_between odd_mount_point '[ -z "$mount_point" ] || [ "$(bounded stat -c %d -- "$directory")" = "$disk" ] ||' 'true ||'
+    run_mutant wake_first_id_only late_pause_held 'wake_after_a_cut "${ids[@]}"' 'wake_after_a_cut "${ids[0]}"'
+    run_mutant largest_is_the_oldest small_file '(( size <= largest )) ||' '[ -n "$largest_name" ] ||'
     printf '%s mutants run\n' "$count"
 }
 

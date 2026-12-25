@@ -526,6 +526,7 @@ While `backup.sh` runs:
 - After a run that was killed, `backup.sh --unpause` ends the pause. It can take 10 s more, because Docker may still be pausing.
 - When a disk does not answer during the pause, a service can stay frozen although Docker calls it running. The backup then fails and names it: run `docker restart <name>`. The next run goes on by itself.
 - It fails and names a container that someone else paused, a link in `config/`, a service that writes somewhere other than the volumes of `compose.yaml` or that lost one of them, and a volume that you added: keep your own data out of this stack.
+- A file that your own `compose.override.yaml` takes from outside `config/` and `secrets/` is not in the backup: keep a copy elsewhere.
 
 Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key (`zitadel_masterkey`) and the machine keys under `zitadel-out/` cannot be recreated.
 
