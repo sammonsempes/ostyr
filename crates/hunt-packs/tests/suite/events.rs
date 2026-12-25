@@ -605,8 +605,8 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
     let ordered: Vec<&str> = ordering.split(", ").skip(1).collect();
     let (text, sorting): (Vec<&str>, Vec<&str>) = aliases.into_iter().partition(|alias| alias.starts_with("message"));
     assert_eq!(text, ["message", "message_omitted"]);
-    assert_eq!(ordered.len(), sorting.len() + 1);
-    assert_eq!(ordered.last(), Some(&SEQUENCE_KEY));
+    assert_eq!(ordered.len(), sorting.len() + TIE_KEYS.len());
+    assert!(ordered.ends_with(&TIE_KEYS), "{ordered:?}");
     for alias in sorting {
         assert!(ordered.contains(&format!("out_{alias}").as_str()), "{alias}");
     }
@@ -1178,7 +1178,7 @@ fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() ->
             "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,\n"
         ));
         assert!(text.contains("AS out_message_omitted\nFROM events\nWHERE tenant = {tenant:String}"));
-        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST\nLIMIT"));
+        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `_block_number`, `_part_offset`\nLIMIT"));
     }
     assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
     assert_eq!(IP_SKEW_MS, WINDOW_TABLE[THREE].1);
@@ -1302,7 +1302,23 @@ const TEXT_ROWS: usize = 51;
 const TWINS: u64 = 73;
 
 
-const SEQUENCE_KEY: &str = "`event.sequence` NULLS FIRST";
+const TIE_KEYS: [&str; 3] = ["`event.sequence` NULLS FIRST", "`_block_number`", "`_part_offset`"];
+
+
+/// Columns ClickHouse gives every row of a MergeTree table, both `UInt64`: `live-events-text.sh` reads their type.
+const VIRTUAL_KEYS: [&str; 2] = ["`_block_number`", "`_part_offset`"];
+
+
+const BLOCK_ROWS: u64 = 7;
+
+
+const TENANT_CONDITION: &str = "tenant = {tenant:String}";
+
+
+const FROM_CONDITION: &str = "`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
+
+
+const BEFORE_CONDITION: &str = "`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
 
 
 fn message_row(message: &str, omitted: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1391,8 +1407,8 @@ fn the_worst_row_of_every_field_fits_a_line() -> TestResult {
 }
 
 
-fn tie_value(column: &str, sequence: u64) -> Option<u64> {
-    (column == SEQUENCE_KEY).then_some(sequence)
+fn tie_value(column: &str, keys: [u64; THREE]) -> Option<u64> {
+    TIE_KEYS.iter().zip(keys).find_map(|(key, value)| (*key == column).then_some(value))
 }
 
 
@@ -1404,36 +1420,95 @@ fn order_of(filter: &Filter, skip: u32) -> Result<Vec<String>, Box<dyn std::erro
 }
 
 
-fn stored_order(twins: &[u64], skip: u32) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+/// Each row is its text, then its value of each of `TIE_KEYS`, sorted as the statement sorts them; rows equal in every key come in a place that depends on the read.
+fn stored_order(twins: &[(u64, [u64; THREE])], skip: u32) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let columns = order_of(&Filter::None, skip)?;
     let mut rows = twins.to_vec();
     rows.rotate_left(skip as usize % twins.len());
-    rows.sort_by_key(|twin| columns.iter().filter_map(|column| tie_value(column, *twin)).collect::<Vec<u64>>());
-    Ok(rows)
+    rows.sort_by_key(|(_, keys)| columns.iter().filter_map(|column| tie_value(column, *keys)).collect::<Vec<u64>>());
+    Ok(rows.into_iter().map(|(text, _)| text).collect())
 }
 
 
-fn two_pages(twins: &[u64]) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+/// The first page read from one state of the table, the second from another.
+fn two_pages(first_state: &[(u64, [u64; THREE])], second_state: &[(u64, [u64; THREE])]) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let first = Cursor {
         from_ms: FROM,
         before_ms: TIE_TIME,
         skip: 0,
     };
-    let opening = stored_order(twins, 0)?;
+    let opening = stored_order(first_state, 0)?;
     let mut seen: Vec<u64> = opening.into_iter().take(PAGE_ROWS).collect();
-    let next = next_page(&first, &vec![TIE_TIME; seen.len()], twins.len() > PAGE_ROWS, MAX_TIE_SKIP)
+    let next = next_page(&first, &vec![TIE_TIME; seen.len()], first_state.len() > PAGE_ROWS, MAX_TIE_SKIP)
         .next
         .ok_or("no next page")?;
-    seen.extend(stored_order(twins, next.skip)?.into_iter().skip(next.skip as usize).take(PAGE_ROWS));
+    seen.extend(
+        stored_order(second_state, next.skip)?
+            .into_iter()
+            .skip(next.skip as usize)
+            .take(PAGE_ROWS),
+    );
     Ok(seen)
+}
+
+
+/// Lines without a sequence, `BLOCK_ROWS` to an insert.
+fn inserted() -> Vec<(u64, [u64; THREE])> {
+    (0..TWINS).map(|line| (line, [0, line / BLOCK_ROWS + 1, line % BLOCK_ROWS])).collect()
 }
 
 
 #[test]
 fn events_that_differ_only_by_their_text_are_each_seen_once_over_a_page_border() -> TestResult {
-    let expected: Vec<u64> = (1..=TWINS).collect();
-    let stored: Vec<u64> = expected.iter().rev().copied().collect();
-    assert_eq!(two_pages(&stored)?, expected);
+    let expected: Vec<u64> = (0..TWINS).collect();
+    let stored: Vec<(u64, [u64; THREE])> = expected.iter().rev().map(|line| (*line, [*line, 0, 0])).collect();
+    assert_eq!(two_pages(&stored, &stored)?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn events_without_a_sequence_are_each_seen_once_over_a_page_border() -> TestResult {
+    let stored: Vec<(u64, [u64; THREE])> = inserted().into_iter().rev().collect();
+    assert_eq!(two_pages(&stored, &stored)?, (0..TWINS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+/// A merge gives the rows of its parts the lowest block number and new places, in the order of the blocks.
+#[test]
+fn a_merge_between_two_pages_moves_no_event_over_the_border() -> TestResult {
+    let parts = inserted();
+    let merged: Vec<(u64, [u64; THREE])> = parts.iter().map(|(line, _)| (*line, [0, 1, *line])).collect();
+    assert_eq!(two_pages(&parts, &merged)?, (0..TWINS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+#[test]
+fn a_read_filters_on_the_named_conditions_only() -> TestResult {
+    let conditions = |filter: &Filter| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let text = statement(filter, 0);
+        let (_, rest) = text.split_once("\nFROM events\nWHERE ").ok_or("no filter")?;
+        let (filtered, _) = rest.split_once("\nORDER BY ").ok_or("no order")?;
+        Ok(filtered.split("\nAND ").map(str::to_owned).collect())
+    };
+    assert_eq!(conditions(&Filter::None)?, [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION]);
+    assert_eq!(
+        conditions(&Filter::Host("web-01".to_owned()))?,
+        [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION, "`host.name` = {host:String}"]
+    );
+    assert_eq!(
+        conditions(&Filter::Ip(IP_V4.to_owned()))?,
+        [
+            TENANT_CONDITION,
+            FROM_CONDITION,
+            "`@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')",
+            "has(`host.ip`, {ip:String})",
+            "`event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')",
+            "`event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')",
+        ]
+    );
     Ok(())
 }
 
@@ -1462,12 +1537,15 @@ fn the_sort_holds_only_columns_of_a_fixed_size_and_the_ones_already_read() -> Te
     let ddl = events_ddl()?;
     for filter in [Filter::None, Filter::Host("web-01".to_owned()), Filter::Ip(IP_V4.to_owned())] {
         let keys = order_of(&filter, 0)?;
-        let refused: Vec<&String> = keys.iter().filter(|key| !fixed_size(key, &ddl) && !cut_alias(key)).collect();
+        let refused: Vec<&String> = keys
+            .iter()
+            .filter(|key| !fixed_size(key, &ddl) && !cut_alias(key) && !VIRTUAL_KEYS.contains(&key.as_str()))
+            .collect();
         assert!(refused.is_empty(), "{refused:?}");
-        assert_eq!(keys.last().map(String::as_str), Some(SEQUENCE_KEY));
+        assert!(keys.ends_with(&TIE_KEYS.map(str::to_owned)), "{keys:?}");
     }
-    for sent in ["`event.id`", "`message`", "substring(`event.id`", "out_message", "out_absent"] {
-        assert!(!fixed_size(sent, &ddl) && !cut_alias(sent), "{sent}");
+    for sent in ["`event.id`", "`message`", "substring(`event.id`", "out_message", "out_absent", "`_part`"] {
+        assert!(!fixed_size(sent, &ddl) && !cut_alias(sent) && !VIRTUAL_KEYS.contains(&sent), "{sent}");
     }
     Ok(())
 }

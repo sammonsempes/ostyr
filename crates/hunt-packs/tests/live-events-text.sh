@@ -6,6 +6,7 @@ URL=${1:?usage: live-events-text.sh <url> <statement file>}
 STATEMENT=$(cat "${2:?usage: live-events-text.sh <url> <statement file>}")
 TENANT="lg1a-text"
 OTHER="lg1a-other"
+TIES="lg1a_ties"
 failures=0
 
 sql() { curl --fail-with-body --silent --show-error --noproxy '*' --max-time 60 --user "$CLICKHOUSE_ADMIN" --data-binary "$1" "$URL/?database=ostyr"; }
@@ -55,6 +56,52 @@ at=$((NOW + 31))
 for part in 1 2 3; do twins "$at" "1000 * $part + number" "concat('id-', toString(9000 - 1000 * $part - number))" "$part"; done
 check "the sequence alone decides, whatever the id" "$(walk "$at" | sha256sum)" "$(walk "$at" | sort -u | sha256sum)"
 
+check "the two last keys of the sort are fixed-size numbers" \
+    "$(sql "SELECT DISTINCT toTypeName(\`_block_number\`), toTypeName(\`_part_offset\`) FROM events WHERE tenant = '$TENANT' FORMAT TabSeparated")" "$(printf 'UInt64\tUInt64')"
+
+on_ties() { curl --fail-with-body --silent --show-error --noproxy '*' --max-time 60 --user "$CLICKHOUSE_ADMIN" --data-binary "$1" "$URL/?database=$TIES"; }
+tied_parts() {
+    on_ties "DROP TABLE IF EXISTS events SYNC"
+    on_ties "CREATE TABLE events AS ostyr.events"
+    on_ties "SYSTEM STOP MERGES events"
+    for part in $(seq 1 12); do
+        on_ties "INSERT INTO events (\`@timestamp\`, tenant, \`host.name\`, message) SELECT fromUnixTimestamp64Milli(toInt64($1), 'UTC'), '$TENANT', 'h1', concat('tied ', toString(1000 * $part + number)) FROM numbers(80)"
+    done
+}
+merge_parts() {
+    on_ties "SYSTEM START MERGES events"
+    on_ties "OPTIMIZE TABLE events FINAL"
+}
+# The cursor of the service: the last time shown, and the rows already shown at that time.
+tied_walk() {
+    local before=$1 skip=0 rows=51 last same page
+    for page in $(seq 0 39); do
+        [[ "$rows" -gt 50 ]] || continue
+        [[ "$page" -ne "$2" ]] || merge_parts
+        curl --fail-with-body --silent --show-error --noproxy '*' --max-time 60 --user "$CLICKHOUSE_ADMIN" --data-binary "${STATEMENT/OFFSET 0 /OFFSET $skip }" \
+            "$URL/?database=$TIES&readonly=2&param_tenant=$TENANT&param_from_ms=0&param_before_ms=$before" >"/tmp/$TENANT.page"
+        rows=$(wc -l <"/tmp/$TENANT.page")
+        head -n 50 "/tmp/$TENANT.page" | jq -r .out_message
+        last=$(head -n 50 "/tmp/$TENANT.page" | tail -n 1 | jq -r .out_time)
+        same=$(head -n 50 "/tmp/$TENANT.page" | jq -r .out_time | grep -cx "$last")
+        [[ "$last" != "$before" ]] || same=$((same + skip))
+        before=$last
+        skip=$same
+    done
+}
+shown() { sort "$1" | uniq -c | awk '{ if ($1 > 1) twice++ } END { print "distinct " NR " twice " twice + 0 }'; }
+at=$((NOW + 32))
+sql "CREATE DATABASE IF NOT EXISTS $TIES"
+tied_parts "$at"
+check "960 tied lines without a sequence are in parts 1 to 12" \
+    "$(on_ties "SELECT count(), min(min_block_number), max(max_block_number) FROM system.parts WHERE database = '$TIES' AND active FORMAT TabSeparated")" "$(printf '12\t1\t12')"
+tied_walk "$at" 99 >"/tmp/$TENANT.walk"
+check "960 tied lines without a sequence, each once over the page borders" "$(shown "/tmp/$TENANT.walk")" "distinct 960 twice 0"
+tied_walk "$at" 5 >"/tmp/$TENANT.walk"
+check "the parts are one after the fifth page" "$(on_ties "SELECT count() FROM system.parts WHERE database = '$TIES' AND active")" 1
+check "960 tied lines, each once though the parts merge between two pages" "$(shown "/tmp/$TENANT.walk")" "distinct 960 twice 0"
+sql "DROP DATABASE $TIES SYNC"
+
 at=$((NOW + 40))
 sql "INSERT INTO events (\`@timestamp\`, tenant, \`event.id\`, \`host.name\`, \`event.kind\`, \`event.category\`, \`event.action\`, \`event.outcome\`, \`event.dataset\`, \`user.name\`, \`source.ip\`, \`destination.ip\`, \`destination.port\`, \`process.name\`, message)
     WITH repeat(char(1), 4096) AS wide SELECT fromUnixTimestamp64Milli(toInt64($at), 'UTC'), '$TENANT', toString(number), wide, wide, arrayMap(entry -> wide, range(9)), wide, wide, wide, wide, wide, wide, 65535, wide, wide FROM numbers(51)"
@@ -71,6 +118,6 @@ check "the text is read lazily at the last offset" "$(curl --fail-with-body --si
     "$URL/?database=ostyr&param_tenant=$TENANT&param_from_ms=0&param_before_ms=$at" | grep -c LazilyReadFromMergeTree)" 1
 
 sql "DELETE FROM events WHERE tenant IN ('$TENANT', '$OTHER')"
-rm -f "/tmp/$TENANT.cut"
+rm -f "/tmp/$TENANT.cut" "/tmp/$TENANT.page" "/tmp/$TENANT.walk"
 echo "failures: $failures"
 [[ "$failures" -eq 0 ]]
