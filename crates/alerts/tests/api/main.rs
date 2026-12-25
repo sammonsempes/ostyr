@@ -6,6 +6,7 @@ mod memory;
 mod settings;
 mod swap;
 mod triage;
+mod triage_list;
 mod types;
 
 
@@ -456,7 +457,7 @@ fn times_and_summaries_are_rendered_or_refused() -> TestResult {
     assert_eq!(summary_value(&broken), json!({"text": "not json"}));
     let mut huge = alert(TENANT, "r", &["e"], BASE_TIME);
     huge.created_micros = u64::MAX;
-    assert!(view_of(&huge, None, None).is_err());
+    assert!(view_of(&huge, None, None, None).is_err());
     Ok(())
 }
 

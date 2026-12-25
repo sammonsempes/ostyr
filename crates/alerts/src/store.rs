@@ -1,8 +1,8 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, AttributedAlert, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RuleBudget, Severity, Summary,
-    Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, AttributedAlert, Cursor, DedupeInput, DedupeReport, FeedItem, FeedRow, Fold, Page, RowExtra, RuleBudget, Severity,
+    Summary, Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
 };
 use crate::types::{Executor, ItemParts, Row};
 use core_pg::migrate::Migration;
@@ -109,19 +109,21 @@ pub const INSERT_SQL: &str = include_str!("../migrations/insert.sql");
 
 pub const FIRST_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                              COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
+                             COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, ''), COALESCE(t.status, '') \
                              FROM (SELECT * FROM alerts WHERE tenant = $1 ORDER BY alerts.created DESC, alerts.id DESC LIMIT $2::text::bigint) a \
                              LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                             LEFT JOIN LATERAL (SELECT status FROM alert_triage WHERE tenant = a.tenant AND alert_id = a.id LIMIT 1) t ON true \
                              ORDER BY a.created DESC, a.id DESC";
 
 
 /// As `FIRST_SQL` after the keyset: `$2` created, `$3` id, `$4` fetch size.
 pub const NEXT_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
                             COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text, \
-                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, '') \
+                            COALESCE(f.hit_count::text, ''), COALESCE(f.last_seen_micros::text, ''), COALESCE(a.agent_id, ''), COALESCE(t.status, '') \
                             FROM (SELECT * FROM alerts WHERE tenant = $1 AND (created, id) < ($2::text::bigint, $3::text) \
                             ORDER BY alerts.created DESC, alerts.id DESC LIMIT $4::text::bigint) a \
                             LEFT JOIN LATERAL (SELECT hit_count, last_seen_micros FROM alert_fold WHERE tenant = a.tenant AND alert_id = a.id) f ON true \
+                            LEFT JOIN LATERAL (SELECT status FROM alert_triage WHERE tenant = a.tenant AND alert_id = a.id LIMIT 1) t ON true \
                             ORDER BY a.created DESC, a.id DESC";
 
 
@@ -136,8 +138,12 @@ pub const FOLD_COUNT_COLUMN: usize = 12;
 pub const FOLD_SEEN_COLUMN: usize = 13;
 
 
-/// Where `FIRST_SQL` and `NEXT_SQL` append the agent id: last, after the fold, empty text when the alert has none.
+/// Where `FIRST_SQL` and `NEXT_SQL` append the agent id: after the fold, empty text when the alert has none.
 pub const LIST_AGENT_COLUMN: usize = 14;
+
+
+/// Where `FIRST_SQL` and `NEXT_SQL` append the triage state: last, empty text when nobody judged the alert.
+pub const LIST_TRIAGE_COLUMN: usize = 15;
 
 
 pub const GET_SQL: &str = "SELECT id, rule_id, rule_title, severity, event_time, created::text, COALESCE(host_name, ''), COALESCE(user_name, ''), \
@@ -765,6 +771,17 @@ pub async fn rule_budget(exec: Executor<'_, '_>, scope: &TenantScope, rule_id: &
 }
 
 
+/// The agent id and the triage state of a list row; a word that is no state names its column.
+pub fn extra_from_row(row: &Row) -> Result<RowExtra, StoreError> {
+    let agent_id = entity(row, LIST_AGENT_COLUMN)?;
+    let triage_status = entity(row, LIST_TRIAGE_COLUMN)?
+        .map(|text| text.parse::<TriageStatus>())
+        .transpose()
+        .map_err(|_unknown| StoreError::BadRow { column: LIST_TRIAGE_COLUMN })?;
+    Ok(RowExtra { agent_id, triage_status })
+}
+
+
 /// Newest first; the keyset is (created, id) and the page holds at most `MAX_PAGE_SIZE` alerts.
 pub async fn list_alerts(exec: Executor<'_, '_>, scope: &TenantScope, page: &Page) -> Result<AlertPage, StoreError> {
     check_page(page)?;
@@ -783,14 +800,15 @@ pub async fn list_alerts(exec: Executor<'_, '_>, scope: &TenantScope, page: &Pag
         if let Some(fold) = fold_from_row(row, FOLD_COUNT_COLUMN, FOLD_SEEN_COLUMN)? {
             folds.insert(alert.id.clone(), fold);
         }
-        if let Some(agent_id) = entity(row, LIST_AGENT_COLUMN)? {
-            agents.insert(alert.id.clone(), agent_id);
+        let extra = extra_from_row(row)?;
+        if extra != RowExtra::default() {
+            agents.insert(alert.id.clone(), extra);
         }
     }
     let more = alerts.len() > page.size;
     alerts.truncate(page.size);
     folds.retain(|id, _fold| alerts.iter().any(|alert| alert.id == *id));
-    agents.retain(|id, _agent_id| alerts.iter().any(|alert| alert.id == *id));
+    agents.retain(|id, _extra| alerts.iter().any(|alert| alert.id == *id));
     let next = alerts.last().filter(|_last| more).map(|last| Cursor {
         created_micros: last.created_micros,
         id: last.id.clone(),

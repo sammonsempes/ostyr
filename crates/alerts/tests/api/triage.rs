@@ -145,17 +145,18 @@ async fn acknowledge_then_close_walks_the_versions() -> TestResult {
 
 
 #[tokio::test]
-async fn the_detail_shows_no_triage_until_one_is_written_and_the_list_has_no_field() -> TestResult {
+async fn an_alert_nobody_judged_has_no_triage_and_no_status_in_the_detail_or_the_list() -> TestResult {
     let (fx, token, id) = seeded().await?;
     let detail = body_json(get(&fx.router, &format!("/alerts/{id}"), Some(&token)).await?).await?;
     assert_eq!(detail.get("triage"), Some(&Value::Null));
+    assert!(detail.get("triage_status").is_none());
     let list = body_json(get(&fx.router, "/alerts", Some(&token)).await?).await?;
     let first = list
         .get("items")
         .and_then(Value::as_array)
         .and_then(|items| items.first())
         .ok_or("no item")?;
-    assert!(first.get("triage").is_none());
+    assert!(first.get("triage").is_none() && first.get("triage_status").is_none());
     Ok(())
 }
 

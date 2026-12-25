@@ -5,6 +5,7 @@ mod feed;
 mod fold;
 mod memory;
 mod share;
+mod triage_list;
 mod types;
 
 
@@ -843,6 +844,7 @@ pub fn good_row() -> Row {
         one.summary.text,
         "false".to_owned(),
         one.summary.original_bytes.to_string(),
+        String::new(),
         String::new(),
         String::new(),
         String::new(),

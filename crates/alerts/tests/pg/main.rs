@@ -6,7 +6,7 @@ mod types;
 use alerts::backend::{detached, lease, pg_backend, unix_micros, LOG_IGNORED_CRATE, MAX_CONNECTIONS};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
-use alerts::model::{Page, TriageChange, TriageStatus};
+use alerts::model::{Page, RowExtra, TriageChange, TriageStatus};
 use alerts::pg::{pg_executor, pg_rows};
 use alerts::store::{get_triage, list_alerts, rule_budget, set_triage};
 use certs::{loopback, make_pki};
@@ -272,9 +272,10 @@ pub fn alert_handler() -> Handler {
         } else if sql.contains("FROM alerts") {
             let mut row = alert_row(&id);
             if sql.contains("LEFT JOIN LATERAL") {
-                row.extend([String::new(), String::new()]);
+                row.extend([String::new(), String::new(), AGENT.to_owned(), TriageStatus::Closed.to_string()]);
+            } else {
+                row.push(AGENT.to_owned());
             }
-            row.push(AGENT.to_owned());
             Reply::Rows(vec![row])
         } else {
             Reply::Done
@@ -339,7 +340,11 @@ async fn the_pg_backend_lists_and_gets_through_a_leased_connection() -> Result<(
     assert_eq!(page.alerts.len(), 1);
     let id = alert_id("acme", "r1", &["e1".to_owned()]);
     let found = (backend.get)(scope, id.clone()).await?;
-    assert_eq!(page.agents.get(&id).map(String::as_str), Some(AGENT));
+    let extra = RowExtra {
+        agent_id: Some(AGENT.to_owned()),
+        triage_status: Some(TriageStatus::Closed),
+    };
+    assert_eq!(page.agents.get(&id), Some(&extra));
     assert_eq!(
         found.map(|detail| (detail.alert.id, detail.agent_id)),
         Some((id.clone(), Some(AGENT.to_owned())))
