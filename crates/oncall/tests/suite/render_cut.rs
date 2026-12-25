@@ -19,6 +19,7 @@ fn notice(count: usize) -> AlertNotice {
         name: "down".to_string(),
         labels: labels(count),
         annotations: BTreeMap::new(),
+        time: None,
         text: None,
     }
 }

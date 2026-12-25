@@ -14,16 +14,16 @@ use std::fs::{read_to_string, OpenOptions};
 use std::io::{ErrorKind, Write};
 
 
-const MINUTE: i64 = 60;
+pub const MINUTE: i64 = 60;
 
 
-const HOUR: i64 = 3_600;
+pub const HOUR: i64 = 3_600;
 
 
 const DAY: i64 = 86_400;
 
 
-const INTERVAL: i64 = 10;
+pub const INTERVAL: i64 = 10;
 
 
 const CUT_SECONDS: i64 = 2_400;
@@ -38,7 +38,7 @@ const WAITING: i64 = 14;
 const THOUSAND: i64 = 1_000;
 
 
-const SHORTEST_CUT: i64 = 300;
+pub const SHORTEST_CUT: i64 = 300;
 
 
 const TENANT_LEN: usize = 64;
@@ -61,7 +61,7 @@ fn noted(transport: &TransportSettings, message: &Message, answer: Result<(), Tr
 }
 
 
-fn fine(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+pub fn fine(transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
     noted(transport, message, Ok(()))
 }
 
@@ -73,7 +73,7 @@ fn unreachable() -> TransportError {
 }
 
 
-fn down(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
+pub fn down(_transport: &TransportSettings, _channel: &Channel, _message: &Message) -> Result<(), TransportError> {
     Err(unreachable())
 }
 
@@ -126,13 +126,13 @@ fn opened(bench: &Bench, id: i64, ago: i64) -> StoredAlert {
 }
 
 
-fn push(bench: &Bench, id: i64, ago: i64) {
+pub fn push(bench: &Bench, id: i64, ago: i64) {
     let new = opened(bench, id, ago);
     bench.db.borrow_mut().alerts.push(new);
 }
 
 
-fn line_bench(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>> {
+pub fn line_bench(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Error>> {
     let mut ready = bench(send, Vec::new())?;
     ready.run.notify.transport.ca_file = Some(ready.dir.path().join("messages").display().to_string());
     (1..=count).for_each(|id| push(&ready, id, SECOND * MINUTE));
@@ -141,7 +141,7 @@ fn line_bench(send: SendFn, count: i64) -> Result<Bench, Box<dyn std::error::Err
 
 
 /// What the receiver was given, in order: the sentence of a line, or the title of an alert.
-fn messages(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub fn messages(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let path = bench.dir.path().join("messages");
     let text = if path.exists() { read_to_string(path)? } else { String::new() };
     text.lines()
@@ -157,12 +157,12 @@ fn messages(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 }
 
 
-fn lines(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub fn lines(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(messages(bench)?.into_iter().filter(|text| text.starts_with(LINE_WORDS)).collect())
 }
 
 
-fn titles(ids: impl Iterator<Item = i64>) -> Vec<String> {
+pub fn titles(ids: impl Iterator<Item = i64>) -> Vec<String> {
     ids.map(|id| format!("disk-{id}")).collect()
 }
 
@@ -638,7 +638,7 @@ fn owed(sent: usize) -> Result<Owed, Box<dyn std::error::Error>> {
 
 #[test]
 fn the_messages_are_held_from_the_first_late_alert_at_the_earliest() -> TestResult {
-    let start = |oldest: Option<DateTime<Utc>>| owed(1).map(|line| late_text(&line, 1, oldest));
+    let start = |oldest: Option<DateTime<Utc>>| owed(1).map(|line| late_text(&line, 1, 0, oldest));
     assert!(start(None)?.contains("from 1970-01-02 01:00 UTC to 1970-01-03 00:00 UTC"));
     assert!(start(Some(at(MINUTE)?))?.contains("from 1970-01-02 00:01 UTC"));
     assert!(start(Some(at(-HOUR)?))?.contains("from 1970-01-02 00:00 UTC"));
@@ -648,7 +648,7 @@ fn the_messages_are_held_from_the_first_late_alert_at_the_earliest() -> TestResu
 
 #[test]
 fn every_kind_of_channel_shows_the_whole_sentence_behind_the_longest_tenant() -> TestResult {
-    let sentence = late_text(&owed(THOUSAND as usize + 1)?, 0, None);
+    let sentence = late_text(&owed(THOUSAND as usize + 1)?, 0, THOUSAND as usize + 1, None);
     let tenant = "t".repeat(TENANT_LEN);
     let kinds = [
         ChannelKind::Smtp,

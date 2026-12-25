@@ -9,6 +9,7 @@ pub mod channel;
 pub mod dispatch;
 pub mod error;
 pub mod escalation;
+pub mod event_time;
 pub mod grouping;
 pub mod holder;
 pub mod late;

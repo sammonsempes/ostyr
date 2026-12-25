@@ -1,5 +1,7 @@
 #[path = "common/capture.rs"]
 mod capture;
+#[path = "outage/closed.rs"]
+mod closed;
 #[path = "outage/line.rs"]
 mod line;
 #[path = "common/localhost.rs"]
@@ -19,7 +21,7 @@ mod types;
 
 
 use capture::{Capture, ANCHOR};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use core_audit::error::AuditError;
 use core_audit::model::NewEntry;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -30,11 +32,11 @@ use oncall::alert_source::{SourceSettings, LEASE_SQL};
 use oncall::dispatch::read_channel;
 use oncall::dispatch::{
     attempt, cause_of, counts_line, dispatch_round, due_of_row, gave_up_entry, is_one_name, load_channels, validate_notify, Attempt, Cause,
-    DispatchContext, DispatchCounts, NotifySettings, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION, LATE_SQL, START_SQL,
+    DispatchContext, DispatchCounts, NotifySettings, CLOSED_SQL, DUE_NEWEST_SQL, DUE_SQL, GAVE_UP_ACTION, LATE_SQL, START_SQL,
 };
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
-use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
+use oncall::model::{AlertNotice, Channel, ChannelKind, EventTime, Message};
 use oncall::outage::Absence;
 use oncall::settings::TransportSettings;
 use oncall::store::NOTIFY_SQL;
@@ -118,6 +120,10 @@ const OVERSIZE: usize = 300_000;
 const NEGATIVE: i64 = -1;
 
 
+/// 2026-12-24 10:09 UTC.
+const OPENED_MICROS: i64 = 1_798_106_940_000_000;
+
+
 #[derive(Clone)]
 struct StoredAlert {
     tenant: &'static str,
@@ -127,6 +133,9 @@ struct StoredAlert {
     resolved: bool,
     unreadable: bool,
     opened: DateTime<Utc>,
+    event: &'static str,
+    created: i64,
+    triage: Option<(&'static str, DateTime<Utc>)>,
 }
 
 
@@ -149,6 +158,8 @@ struct Db {
     fail_late: bool,
     negative_late: bool,
     fail_start: bool,
+    fail_closed: bool,
+    negative_closed: bool,
     leases: Option<usize>,
     events: Vec<&'static str>,
 }
@@ -164,6 +175,9 @@ fn alert(id: i64, severity: &'static str, title: &str) -> StoredAlert {
         resolved: false,
         unreadable: false,
         opened: DateTime::<Utc>::MAX_UTC,
+        event: "",
+        created: 0,
+        triage: None,
     }
 }
 
@@ -200,8 +214,32 @@ fn time_param(statement: &Statement, index: usize) -> DateTime<Utc> {
 }
 
 
+fn is_closed(stored: &StoredAlert) -> bool {
+    stored.triage.is_some_and(|(status, _at)| ["closed", "false_positive"].contains(&status))
+}
+
+
 /// The conditions that every read of the due alerts shares.
 fn is_due(db: &Db, scope: &TenantScope, statement: &Statement, stored: &StoredAlert) -> bool {
+    is_unsent(db, scope, statement, stored) && !is_closed(stored)
+}
+
+
+fn closed_row(db: &Db, scope: &TenantScope, statement: &Statement) -> Row {
+    let since = int_param(statement, P_BOUND);
+    let limit = usize::try_from(int_param(statement, 0)).unwrap_or(0);
+    let count = db
+        .alerts
+        .iter()
+        .filter(|stored| is_unsent(db, scope, statement, stored) && is_closed(stored))
+        .filter(|stored| stored.triage.is_some_and(|(_status, at)| at.timestamp_micros() >= since))
+        .take(limit)
+        .count();
+    vec![Cell::Int(count as i64)]
+}
+
+
+fn is_unsent(db: &Db, scope: &TenantScope, statement: &Statement, stored: &StoredAlert) -> bool {
     let names: Vec<String> = serde_json::from_str(&text_param(statement, P_NAMES)).unwrap_or_else(|_bad| Vec::new());
     let channel = text_param(statement, P_CHANNEL);
     stored.tenant == tenant_of(scope)
@@ -268,6 +306,8 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
                 Cell::Text("root".to_owned()),
                 Cell::Int(failed),
                 Cell::Time(Some(stored.opened)),
+                Cell::Text(stored.event.to_owned()),
+                Cell::Int(stored.created),
             ]
         })
         .collect()
@@ -331,6 +371,15 @@ fn answer(db: &mut Db, scope: &TenantScope, statement: &Statement) -> Result<Vec
             Ok(vec![vec![Cell::Int(NEGATIVE), Cell::Time(None)]])
         } else {
             Ok(vec![late_row(db, scope, statement)])
+        }
+    } else if statement.sql == CLOSED_SQL {
+        db.events.push("closed");
+        if db.fail_closed {
+            Err(StoreError::NotFound)
+        } else if db.negative_closed {
+            Ok(vec![vec![Cell::Int(NEGATIVE)]])
+        } else {
+            Ok(vec![closed_row(db, scope, statement)])
         }
     } else if statement.sql == START_SQL {
         db.events.push("start");
@@ -457,6 +506,7 @@ async fn round_with(db: &RefCell<Db>, run: &Run, enabled: &dyn Fn() -> bool, aud
         rounds: &StdCell::new(0),
         memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: enabled,
+        explain: false,
         audit,
     };
     let mut exec = exec_for(db);
@@ -783,6 +833,7 @@ fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
         name: "disk".to_owned(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        time: None,
         text: None,
     };
     let outcome = |send: SendFn| attempt(send, &transport(None), &channel, &notice);
@@ -812,12 +863,17 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
         Cell::Text(String::new()),
         Cell::Int(1),
         Cell::Time(Some(DateTime::<Utc>::MIN_UTC)),
+        Cell::Text("2026-12-24T10:02:00Z".to_owned()),
+        Cell::Int(OPENED_MICROS),
     ];
     let due = due_of_row(&full)?;
     assert_eq!(
         (due.alert, due.failed, due.details.host.as_deref(), due.details.user),
         (1, 1, Some("h"), None)
     );
+    let event = DateTime::from_timestamp_micros(OPENED_MICROS).ok_or("no time")? - TimeDelta::minutes(SEVEN);
+    assert_eq!(due.time.event, EventTime::At(event));
+    assert_eq!(due.time.seen, DateTime::from_timestamp_micros(OPENED_MICROS));
     assert!(due_of_row(&full.iter().take(THREE_INDEX).cloned().collect()).is_err());
     (0..full.len()).for_each(|column| {
         let mut broken = full.clone();
@@ -828,13 +884,11 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
             .for_each(|(_index, cell)| *cell = Cell::Unreadable);
         assert!(due_of_row(&broken).is_err(), "column {column}");
     });
-    let mut negative = full.clone();
-    negative.truncate(THREE_INDEX + TWO);
-    negative.push(Cell::Int(NEGATIVE));
-    negative.push(Cell::Time(Some(DateTime::<Utc>::MIN_UTC)));
-    assert!(due_of_row(&negative).is_err());
-    let undated: Row = full.iter().take(SIX).cloned().chain([Cell::Time(None)]).collect();
-    assert!(due_of_row(&undated).is_err());
+    for (column, cell) in [(FIVE, Cell::Int(NEGATIVE)), (SIX, Cell::Time(None))] {
+        let mut wrong = full.clone();
+        *wrong.get_mut(column).ok_or("no column")? = cell;
+        assert!(due_of_row(&wrong).is_err(), "column {column}");
+    }
     Ok(())
 }
 
@@ -860,9 +914,24 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     assert!(DUE_SQL.contains("AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)"));
     assert!(DUE_SQL.contains("AND l.sent = 0 AND l.failed < $4::bigint"));
     assert!(DUE_SQL.ends_with("AND a.id > $8::bigint AND a.id <= $9::bigint ORDER BY a.id LIMIT $2::bigint"));
-    let start = DUE_SQL.find("FROM oncall_alerts a").ok_or("no table")?;
-    let end = DUE_SQL.find(" AND (a.id = ANY").ok_or("no list of held alerts")?;
-    let shared = DUE_SQL.get(start..end).ok_or("no shared text")?;
+    let event =
+        " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true";
+    assert_eq!(DUE_SQL.matches(event).count(), 1);
+    assert!(DUE_SQL.contains("a.opened_at, left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0) FROM oncall_alerts a"));
+    let plain = DUE_SQL.replace(event, "");
+    let start = plain.find("FROM oncall_alerts a").ok_or("no table")?;
+    let end = plain.find(" AND (a.id = ANY").ok_or("no list of held alerts")?;
+    let shared = plain.get(start..end).ok_or("no shared text")?;
+    let state = "FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0";
+    let open = format!(" AND COALESCE((SELECT t.status {state}), '') NOT IN ('closed', 'false_positive')");
+    let unsent = shared.strip_suffix(open.as_str()).ok_or("the closed alerts are not left out")?;
+    assert_eq!(
+        CLOSED_SQL,
+        format!(
+            "SELECT count(*) FROM (SELECT a.id {unsent} AND (SELECT t.updated_at {state} \
+             AND t.status IN ('closed', 'false_positive')) >= $6::bigint LIMIT $2::bigint) closed"
+        )
+    );
     assert!(LATE_SQL.ends_with(&format!(
         "(SELECT a.opened_at {shared} AND a.opened_at <= $6::timestamptz LIMIT $2::bigint) late"
     )));
@@ -1093,6 +1162,7 @@ async fn round_n(db: &RefCell<Db>, run: &Run, rounds: &StdCell<usize>) -> Dispat
         rounds,
         memory: &RefCell::new(DispatchMemory::new()),
         still_enabled: &|| true,
+        explain: false,
         audit: &|_entry| Ok(()),
     };
     let mut exec = exec_for(db);

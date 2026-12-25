@@ -454,3 +454,15 @@ pub const SEND_WAIT_SECONDS: [u64; 5] = [0, 0, 120, 240, 480];
 
 
 pub const SEND_WAIT_MAX_SECONDS: u64 = 900;
+
+
+/// The text of an event's time, in bytes: the bound of `alerts`. The due statement reads one character more, so that a longer one is seen.
+pub const MAX_EVENT_TIME_BYTES: usize = 64;
+
+
+/// The years of an event's time that is shown.
+pub const EVENT_YEARS: std::ops::RangeInclusive<i32> = 2_000..=9_999;
+
+
+/// Above this distance between the event and the alert, both times are shown.
+pub const SEEN_APART_SECONDS: i64 = 300;

@@ -48,6 +48,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
+use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 
 
@@ -496,6 +497,7 @@ pub async fn one_round(
                     rounds: &heartbeat.dispatched,
                     memory: &heartbeat.memory,
                     still_enabled: &still_enabled,
+                    explain: LevelFilter::current() >= LevelFilter::DEBUG,
                     audit: audits.notify,
                 };
                 dispatch_round(&mut dispatch_exec, &context).await;

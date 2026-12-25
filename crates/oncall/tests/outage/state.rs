@@ -19,7 +19,7 @@ use std::io::{ErrorKind, Write};
 use std::sync::{Arc, LazyLock};
 use tempfile::TempDir;
 use tracing::instrument::WithSubscriber;
-use tracing::Dispatch;
+use tracing::{Dispatch, Level};
 
 
 const INTERVAL: i64 = 10;
@@ -117,6 +117,7 @@ pub struct Bench {
     pub audited: RefCell<Vec<NewEntry>>,
     pub rounds: Cell<usize>,
     pub enabled_reads: Cell<usize>,
+    pub explain: Cell<bool>,
     pub dir: TempDir,
 }
 
@@ -133,6 +134,7 @@ pub fn bench(send: SendFn, alerts: Vec<StoredAlert>) -> Result<Bench, Box<dyn st
         audited: RefCell::default(),
         rounds: Cell::new(0),
         enabled_reads: Cell::new(usize::MAX),
+        explain: Cell::new(false),
         dir,
     })
 }
@@ -157,6 +159,7 @@ pub async fn round_of(bench: &Bench) -> DispatchCounts {
         now: &|| bench.clock.get(),
         rounds: &Cell::new(bench.rounds.get()),
         memory: &bench.memory,
+        explain: bench.explain.get(),
         still_enabled: &|| bench.enabled_reads.replace(bench.enabled_reads.get().saturating_sub(1)) > 0,
         audit: &audit,
     };
@@ -196,7 +199,13 @@ pub async fn captured<Output>(work: impl std::future::Future<Output = Output>) -
     LazyLock::force(&ANCHOR);
     let capture = Capture(Arc::default());
     let sink = capture.clone();
-    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish());
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
     let output = work.with_subscriber(dispatch).await;
     let text = String::from_utf8(capture.0.lock().map_err(|error| error.to_string())?.clone())?;
     Ok((output, text))

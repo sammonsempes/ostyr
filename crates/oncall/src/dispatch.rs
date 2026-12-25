@@ -4,10 +4,11 @@ use crate::alert::{FailureReason, Outcome, Param, Statement};
 use crate::alert_source::{alert_notice, non_empty, take_lease, SourceDetails, SourceSettings};
 use crate::channel::parse_channel;
 use crate::error::{OncallError, StoreError, TransportError, TransportKind};
+use crate::event_time::notice_time;
 use crate::late::{late_bound, late_notice, late_text, line_ready, note_line, note_sent, open_cut, widen_cut, Owed};
 use crate::limits::{MAX_ATTEMPTS_CAP, MAX_LATE_COUNT, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
 use crate::load::read_limited;
-use crate::model::{AlertNotice, Channel, Message};
+use crate::model::{AlertNotice, Channel, Message, NoticeTime};
 use crate::notify::notify_one;
 use crate::outage::{
     back_line, end_sweep, forget_alert, forget_gone, full_line, hold_alert, is_held, memory_of, newcomer_picks, note_away, note_try, ripe_pick,
@@ -36,7 +37,7 @@ use std::io::ErrorKind;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use time::OffsetDateTime;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 
 /// `max_per_round` is at most `MAX_PER_ROUND_CAP` and each pass that goes on spent a send, so no round has more passes than this.
@@ -64,6 +65,12 @@ pub const DUE_FAILED: usize = 5;
 pub const DUE_OPENED: usize = 6;
 
 
+pub const DUE_EVENT: usize = 7;
+
+
+pub const DUE_CREATED: usize = 8;
+
+
 /// A mail server asks to try again later with these codes.
 pub const MAIL_TRANSIENT_CODES: RangeInclusive<u16> = 400..=499;
 
@@ -77,24 +84,52 @@ pub const GAVE_UP_REQUEST: &str = "dispatch";
 pub const NOTIFY_KEYS: [&str; 2] = ["channel", "alert"];
 
 
-/// Params: `$3` channel name, `$4` max failed attempts, `$5` JSON array of the sendable severity names. The unresolved alerts with details, no `sent` row and fewer failed rows than `$4` for the channel.
-macro_rules! due_alerts_text {
+macro_rules! due_tables_text {
     () => {
         "FROM oncall_alerts a JOIN oncall_alert_details d ON d.tenant = a.tenant AND d.alert = a.id \
     CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE n.outcome = 'failed') AS failed, count(*) FILTER (WHERE n.outcome = 'sent') AS sent \
-    FROM oncall_notifications n WHERE n.tenant = a.tenant AND n.alert = a.id AND n.channel = $3::text) l \
-    WHERE a.tenant = $1 AND a.state <> 'resolved' AND d.severity = ANY(ARRAY(SELECT jsonb_array_elements_text($5::text::jsonb))) \
+    FROM oncall_notifications n WHERE n.tenant = a.tenant AND n.alert = a.id AND n.channel = $3::text) l"
+    };
+}
+
+
+/// Params: `$3` channel name, `$4` max failed attempts, `$5` JSON array of the sendable severity names. The unresolved alerts with details, no `sent` row and fewer failed rows than `$4` for the channel.
+macro_rules! unsent_text {
+    () => {
+        " WHERE a.tenant = $1 AND a.state <> 'resolved' AND d.severity = ANY(ARRAY(SELECT jsonb_array_elements_text($5::text::jsonb))) \
     AND l.sent = 0 AND l.failed < $4::bigint"
     };
 }
 
 
-/// `$2` limit; the last columns are the failed count and the opening time. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
+/// The unsent alerts that nobody closed: the state is read by the whole key of `alert_triage`, so its plan never rests on statistics, and only for an alert without a `sent` row.
+macro_rules! due_conditions_text {
+    () => {
+        concat!(
+            unsent_text!(),
+            " AND COALESCE((SELECT t.status FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0), '') \
+            NOT IN ('closed', 'false_positive')"
+        )
+    };
+}
+
+
+macro_rules! due_alerts_text {
+    () => {
+        concat!(due_tables_text!(), due_conditions_text!())
+    };
+}
+
+
+/// `$2` limit; the last columns are the failed count, the opening time, the start of the text of the event's time and when the platform raised the alert. `$6` is a JSON array of alert ids, left out when `$7` is 0 and the only ones read when it is 1; the ids are above `$8` and at most `$9`.
 macro_rules! due_page_text {
     () => {
         concat!(
-            "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed, a.opened_at ",
-            due_alerts_text!(),
+            "SELECT a.id, d.severity, d.title, COALESCE(d.host, ''), COALESCE(d.username, ''), l.failed, a.opened_at, \
+            left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0) ",
+            due_tables_text!(),
+            " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true",
+            due_conditions_text!(),
             " AND (a.id = ANY(ARRAY(SELECT jsonb_array_elements_text($6::text::jsonb)::bigint))) = ($7::bigint = 1)",
             " AND a.id > $8::bigint AND a.id <= $9::bigint"
         )
@@ -113,6 +148,16 @@ pub const LATE_SQL: &str = concat!(
     "SELECT count(*), min(late.opened_at) FROM (SELECT a.opened_at ",
     due_alerts_text!(),
     " AND a.opened_at <= $6::timestamptz LIMIT $2::bigint) late"
+);
+
+
+/// Params: `$2` limit, `$6` microseconds. The unsent alerts that were closed at that time or later.
+pub const CLOSED_SQL: &str = concat!(
+    "SELECT count(*) FROM (SELECT a.id ",
+    due_tables_text!(),
+    unsent_text!(),
+    " AND (SELECT t.updated_at FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert AND l.sent = 0 \
+    AND t.status IN ('closed', 'false_positive')) >= $6::bigint LIMIT $2::bigint) closed"
 );
 
 
@@ -175,6 +220,7 @@ pub struct Due {
     pub alert: i64,
     pub failed: usize,
     pub opened: DateTime<Utc>,
+    pub time: NoticeTime,
     pub details: SourceDetails,
 }
 
@@ -217,7 +263,7 @@ pub struct RoundState {
 }
 
 
-/// Everything one dispatch round reads: one settings snapshot, the sender, the clock, the memory of the past rounds, the live switch and the audit sink.
+/// Everything one dispatch round reads: one settings snapshot, the sender, the clock, the memory of the past rounds, the live switch and the audit sink. `explain` when somebody reads the debug lines: the closed alerts are then counted.
 #[derive(Clone, Copy)]
 pub struct DispatchContext<'context> {
     pub notify: &'context NotifySettings,
@@ -228,6 +274,7 @@ pub struct DispatchContext<'context> {
     pub rounds: &'context Cell<usize>,
     pub memory: &'context RefCell<DispatchMemory>,
     pub still_enabled: &'context dyn Fn() -> bool,
+    pub explain: bool,
     pub audit: AppendFn<'context>,
 }
 
@@ -365,6 +412,7 @@ pub fn due_of_row(row: &Row) -> Result<Due, StoreError> {
         alert: cell_int(row, DUE_ID, "id")?,
         failed,
         opened: cell_time(row, DUE_OPENED, "opened_at")?.ok_or(StoreError::BadRow { column: "opened_at" })?,
+        time: notice_time(cell_text(row, DUE_EVENT, "event_time")?, cell_int(row, DUE_CREATED, "created")?),
         details: SourceDetails {
             severity: cell_text(row, DUE_SEVERITY, "severity")?.to_owned(),
             title: cell_text(row, DUE_TITLE, "title")?.to_owned(),
@@ -724,7 +772,7 @@ where
 {
     if may_send(context, state) && renew_lease(exec, context, state).await {
         state.budget = state.budget.saturating_sub(1);
-        let notice = alert_notice(&item.channel.tenant, &due.details);
+        let notice = alert_notice(&item.channel.tenant, &due.details, due.time);
         let attempted = run_attempt(context, &item.channel, notice).await;
         settle(exec, context, item, due, attempted, state).await;
     }
@@ -751,6 +799,42 @@ where
 }
 
 
+/// The alerts closed since `since` that the channel never took, at most one more than `MAX_LATE_COUNT`.
+pub async fn count_closed<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+    since: DateTime<Utc>,
+) -> Result<usize, StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let mut params = due_params(context.notify, &item.channel.name, MAX_LATE_COUNT + 1);
+    params.push(Param::Int(since.timestamp_micros()));
+    let rows = exec(&item.scope, Statement { sql: CLOSED_SQL, params }).await?;
+    let row = rows.first().ok_or(StoreError::NotFound)?;
+    usize::try_from(cell_int(row, 0, "closed")?).map_err(|_negative| StoreError::BadRow { column: "closed" })
+}
+
+
+/// The sentence of the line with its numbers read now.
+pub async fn line_text<Executor, Pending>(
+    exec: &mut Executor,
+    context: &DispatchContext<'_>,
+    item: &NamedChannel,
+    owed: &Owed,
+) -> Result<String, StoreError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let (waiting, oldest) = count_late(exec, context, item, owed).await?;
+    let closed = count_closed(exec, context, item, owed.since).await?;
+    Ok(late_text(owed, waiting, closed, oldest))
+}
+
+
 /// The text of the line with the number read now, or `None` when it cannot be read: the line is then still owed.
 pub async fn read_line<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, item: &NamedChannel) -> Option<String>
 where
@@ -758,8 +842,8 @@ where
     Pending: Future<Output = Result<Vec<Row>, StoreError>>,
 {
     let owed = memory_of(&mut context.memory.borrow_mut(), item).owed?;
-    match count_late(exec, context, item, &owed).await {
-        Ok((waiting, oldest)) => Some(late_text(&owed, waiting, oldest)),
+    match line_text(exec, context, item, &owed).await {
+        Ok(text) => Some(text),
         Err(failure) => {
             warn!("the late alerts cannot be counted: {failure}");
             None
@@ -971,6 +1055,23 @@ pub fn counts_line(counts: &DispatchCounts) -> String {
 }
 
 
+/// One line for the round: how many unsent alerts the listed channels leave out because they are closed.
+pub async fn explain_closed<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>, lanes: &[Lane])
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    let mut closed = 0;
+    for lane in lanes {
+        match count_closed(exec, context, &lane.item, DateTime::UNIX_EPOCH).await {
+            Ok(count) => closed += count,
+            Err(failure) => warn!("the closed alerts cannot be counted: {failure}"),
+        }
+    }
+    debug!("notify: closed:{closed}");
+}
+
+
 /// One round: the listed channels are read from the one snapshot and served in passes of one alert per channel, up to the shared send budget, one line of counts is logged.
 pub async fn dispatch_round<Executor, Pending>(exec: &mut Executor, context: &DispatchContext<'_>) -> DispatchCounts
 where
@@ -994,6 +1095,9 @@ where
     let mut lanes = Vec::new();
     for item in listed {
         lanes.push(read_lane(exec, context, item, &mut state).await);
+    }
+    if context.explain {
+        explain_closed(exec, context, &lanes).await;
     }
     let mut progressed = true;
     for _pass in 0..MAX_PASSES {

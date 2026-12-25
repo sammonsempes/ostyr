@@ -30,6 +30,7 @@ fn run(settings: &Path, channel_file: &Path) -> Result<usize, Box<dyn std::error
         name: "lab proof".to_string(),
         labels: BTreeMap::from([("host".to_string(), "lab-1".to_string())]),
         annotations: BTreeMap::new(),
+        time: None,
         text: None,
     };
     let mut sender = https_sender(&engine);

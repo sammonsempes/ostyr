@@ -1,4 +1,5 @@
 use crate::error::OncallError;
+use crate::event_time::{time_field, time_line};
 use crate::limits::{
     DISCORD_BODY_LEN, DISCORD_SUBJECT_LEN, MAX_NAME_LEN, MAX_RENDER_ENTRIES, MAX_VALUE_LEN, NTFY_BODY_LEN, NTFY_SUBJECT_LEN, SLACK_BODY_LEN,
     SLACK_SUBJECT_LEN, SMS_BODY_LEN, SMS_SUBJECT_LEN, SMTP_BODY_LEN, SMTP_SUBJECT_LEN, TEAMS_BODY_LEN, TEAMS_SUBJECT_LEN, WEBHOOK_BODY_LEN,
@@ -80,7 +81,7 @@ pub fn check_no_line_break(field: &'static str, text: &str) -> Result<(), Oncall
 }
 
 
-/// One message for one channel: texts cut to the kind's bounds, then escaped for the target format.
+/// One message for one channel: texts cut to the kind's bounds, then escaped for the target format. The time is ours: it goes first, never cut nor escaped, and takes its room from the rest.
 pub fn render(alert: &AlertNotice, channel: &Channel) -> Result<Message, OncallError> {
     let tenant = truncate(&alert.tenant, MAX_NAME_LEN as usize);
     let raw_subject = format!("[{tenant}] {}", truncate(&alert.name, MAX_VALUE_LEN as usize));
@@ -89,23 +90,29 @@ pub fn render(alert: &AlertNotice, channel: &Channel) -> Result<Message, OncallE
     let (subject_len, body_len) = bounds(channel.kind);
     let subject = truncate(&raw_subject, subject_len);
     let entries = format!("{}\n{}", section("label", &alert.labels), section("annotation", &alert.annotations));
-    let body = truncate(alert.text.as_ref().unwrap_or(&entries), body_len);
+    let time = alert.time.map_or_else(String::new, |time| time_line(&time, channel.kind));
+    let room = body_len.saturating_sub(time.chars().count());
+    let body = truncate(alert.text.as_ref().unwrap_or(&entries), room);
     Ok(match channel.kind {
-        ChannelKind::Smtp | ChannelKind::Ntfy | ChannelKind::Sms => Message { subject, body },
+        ChannelKind::Smtp | ChannelKind::Ntfy | ChannelKind::Sms => Message {
+            subject,
+            body: format!("{time}{body}"),
+        },
         ChannelKind::Teams | ChannelKind::Discord => Message {
             subject: escape_markdown(&subject),
-            body: escape_markdown(&body),
+            body: format!("{time}{}", escape_markdown(&body)),
         },
         ChannelKind::Slack => Message {
             subject: escape_slack(&subject),
-            body: escape_slack(&body),
+            body: format!("{time}{}", escape_slack(&body)),
         },
         ChannelKind::Webhook => Message {
             body: format!(
-                "{{\"tenant\":{},\"subject\":{},\"text\":{}}}",
+                "{{\"tenant\":{},\"subject\":{},\"text\":{},\"event_time\":{}}}",
                 json_string(&tenant),
                 json_string(&subject),
-                json_string(&body)
+                json_string(&format!("{time}{body}")),
+                time_field(alert.time.as_ref())
             ),
             subject,
         },

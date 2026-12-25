@@ -1354,6 +1354,10 @@ const NOTIFY_TIMEOUT_MILLIS: u64 = 1_000;
 const OPENED_MICROS: i64 = 60_000_000;
 
 
+/// 2026-12-24 10:09 UTC.
+const CREATED_MICROS: i64 = 1_798_106_940_000_000;
+
+
 const SIX_WAITING: i64 = 6;
 
 
@@ -1370,7 +1374,17 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
             record.lock().unwrap_or_else(PoisonError::into_inner).push("due".to_owned());
             Reply::Typed {
                 parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID],
-                columns: vec![INT8_OID, TEXT_OID, TEXT_OID, TEXT_OID, TEXT_OID, INT8_OID, TIMESTAMPTZ_OID],
+                columns: vec![
+                    INT8_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    TEXT_OID,
+                    INT8_OID,
+                    TIMESTAMPTZ_OID,
+                    TEXT_OID,
+                    INT8_OID,
+                ],
                 rows: vec![vec![
                     int8_cell(1),
                     text_cell(NOTIFY_PAGE),
@@ -1379,7 +1393,16 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     text_cell(""),
                     int8_cell(0),
                     int8_cell(OPENED_MICROS),
+                    text_cell("2026-12-24T10:02:00Z"),
+                    int8_cell(CREATED_MICROS),
                 ]],
+            }
+        } else if sql.starts_with("SELECT count(*) FROM (SELECT a.id") {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push("closed".to_owned());
+            Reply::Typed {
+                parameters: vec![TEXT_OID, INT8_OID, TEXT_OID, INT8_OID, TEXT_OID, INT8_OID],
+                columns: vec![INT8_OID],
+                rows: vec![vec![int8_cell(0)]],
             }
         } else if sql.starts_with("SELECT (SELECT s.at") {
             Reply::Typed {
@@ -1444,7 +1467,10 @@ async fn a_round_of_the_service_sends_the_due_alert_and_records_it() -> TestResu
     assert_eq!(start(&settings_file, ONE_ROUND, never()).await?, Finish::RoundCap);
     let requests = receiver.seen.join().map_err(|_panic| "the receiver panicked")??;
     let body = &requests.first().ok_or("the receiver saw nothing")?.body;
-    assert!(body.contains("&lt;!channel&gt; disk"), "{body}");
+    assert!(
+        body.contains("&lt;!channel&gt; disk\\nTime: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\n"),
+        "{body}"
+    );
     assert_eq!(
         *seen.lock().unwrap_or_else(PoisonError::into_inner),
         vec!["due".to_owned(), "notify".to_owned()]

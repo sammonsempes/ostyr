@@ -1,3 +1,4 @@
+use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use chrono::{DateTime, Utc};
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
@@ -8,6 +9,7 @@ use oncall::alert_source::SourceSettings;
 use oncall::backend::execute;
 use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySettings};
 use oncall::error::{TransportError, TransportKind};
+use oncall::late::Cut;
 use oncall::limits::MAX_HELD_ALERTS;
 use oncall::model::{Channel, Message};
 use oncall::outage::Held;
@@ -53,6 +55,23 @@ const OPEN_SQL: &str = "INSERT INTO oncall_alerts (tenant, fingerprint, state, o
 const DETAILS_SQL: &str = "INSERT INTO oncall_alert_details (tenant, alert, severity, title, source_alert) VALUES ($1, $2, 'page', 'disk', $3)";
 
 
+const SOURCE_SQL: &str =
+    "INSERT INTO alerts (tenant, id, rule_id, rule_title, severity, event_time, created, event_ids, summary, summary_truncated, \
+    summary_original_bytes) VALUES ($1, $2, 'rule', 'disk', 'high', $3, $4, '[]', '{}', false, 2)";
+
+
+const TRIAGE_SQL: &str = "INSERT INTO alert_triage (tenant, alert_id, status, actor, updated_at, version) VALUES ($1, $2, $3, 'lab', $4, 1) \
+    ON CONFLICT (tenant, alert_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at";
+
+
+/// 2026-12-24 10:02 UTC.
+const EVENT_MICROS_TEXT: &str = "1798106520000000";
+
+
+/// 2026-12-24 10:09 UTC.
+const CREATED_MICROS: i64 = 1_798_106_940_000_000;
+
+
 const HOURS_AGO: i64 = 2;
 
 
@@ -82,6 +101,34 @@ fn mute_send(_transport: &TransportSettings, _channel: &Channel, _message: &Mess
 }
 
 
+/// Refuses every message without the time of the scenario's event, whatever its notation.
+fn time_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message.body.contains("\"text\":\"Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\n") {
+        Ok(())
+    } else {
+        Err(TransportError::Status)
+    }
+}
+
+
+fn unknown_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message.body.contains("\"text\":\"Time: unknown\\n") {
+        Ok(())
+    } else {
+        Err(TransportError::Status)
+    }
+}
+
+
+fn closed_line_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message.body.contains(LATE_WORDS) && !message.body.contains(": 3 alerts are late, 2 were closed meanwhile") {
+        Err(TransportError::Status)
+    } else {
+        Ok(())
+    }
+}
+
+
 /// Refuses a line whose number is not the one of the scenario.
 fn line_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
     if message.body.contains(LATE_WORDS) && !message.body.contains(": 2 alerts are late") {
@@ -104,6 +151,7 @@ struct Lab {
 async fn open_lab(path: &Path, name: &str) -> Result<Lab, Box<dyn Error>> {
     let settings = parse_settings(&std::fs::read_to_string(path)?, &path.display().to_string())?;
     let client = connect(&settings).await?;
+    migrate(&client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, DEADLINE).await?;
     migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, DEADLINE).await?;
     let tenant = format!("ledger{}{}", Utc::now().timestamp_micros(), name);
     let dir = tempdir()?;
@@ -179,6 +227,7 @@ async fn round(lab: &Lab, send: SendFn) -> DispatchCounts {
         rounds: &Counter::new(0),
         memory: &lab.memory,
         still_enabled: &|| true,
+        explain: false,
         audit: &|_entry| Ok(()),
     };
     let client = &lab.client;
@@ -319,13 +368,96 @@ async fn late(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 
+/// An alert of the platform with its on-call alert; the id is the same in every tenant.
+async fn seed_source(lab: &Lab, index: usize, event_time: &str, opened: DateTime<Utc>) -> Result<(i64, String), Box<dyn Error>> {
+    let id = format!("same-{index}");
+    let params = vec![Param::Text(id.clone()), Param::Text(event_time.to_owned()), Param::Int(CREATED_MICROS)];
+    run(lab, SOURCE_SQL, params).await?;
+    let rows = run(lab, OPEN_SQL, vec![Param::Text(format!("alert:{id}")), Param::Time(Some(opened))]).await?;
+    let alert = cell_int(rows.first().ok_or("no id")?, 0, "id")?;
+    run(lab, DETAILS_SQL, vec![Param::Int(alert), Param::Text(id.clone())]).await?;
+    Ok((alert, id))
+}
+
+
+async fn set_state(lab: &Lab, id: &str, status: &str) -> Result<(), Box<dyn Error>> {
+    let params = vec![
+        Param::Text(id.to_owned()),
+        Param::Text(status.to_owned()),
+        Param::Int(Utc::now().timestamp_micros()),
+    ];
+    run(lab, TRIAGE_SQL, params).await?;
+    Ok(())
+}
+
+
+async fn closed(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "closed").await?;
+    let other = open_lab(path, "other").await?;
+    let old = Utc::now() - chrono::Duration::hours(1);
+    let mut alerts = Vec::new();
+    for index in 0..PAGE {
+        alerts.push(seed_source(&lab, index, EVENT_MICROS_TEXT, old).await?);
+        let (_alert, twin) = seed_source(&other, index, EVENT_MICROS_TEXT, old).await?;
+        set_state(&other, &twin, "closed").await?;
+    }
+    check(round(&other, ok_send).await.sent == 0, "the closed alerts of the other tenant stay there")?;
+    check(round(&lab, away_send).await.unreachable == 1, "the receiver is cut")?;
+    lab.memory.borrow_mut().values_mut().for_each(|kept| {
+        kept.cut = Some(Cut { since: old, until: None });
+    });
+    for ((_alert, id), status) in alerts.iter().zip(["closed", "false_positive", "acknowledged"]) {
+        set_state(&lab, id, status).await?;
+    }
+    seed_alert(&lab, 1).await?;
+    let counts = round(&lab, closed_line_send).await;
+    check(counts.failed == 0, "the line names three late alerts and two closed ones")?;
+    round(&lab, ok_send).await;
+    let mut sent = Vec::new();
+    for (alert, _id) in &alerts {
+        sent.push(count(&lab, *alert, "sent").await?);
+    }
+    check(
+        sent == [0, 0, 1, 1, 1],
+        "closed and false positive are not sent; acknowledged and untouched are, closed or not in another tenant",
+    )?;
+    for (_alert, id) in alerts.iter().take(1) {
+        set_state(&lab, id, "acknowledged").await?;
+    }
+    check(round(&lab, ok_send).await.sent == 1, "opened again, it is sent")?;
+    check(round(&lab, ok_send).await.sent == 0, "once")
+}
+
+
+async fn timed(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "timed").await?;
+    let notations = ["2026-12-24T10:02:00Z", "2026-12-24T12:02:00+02:00", EVENT_MICROS_TEXT];
+    for (index, text) in notations.into_iter().enumerate() {
+        seed_source(&lab, index, text, Utc::now()).await?;
+    }
+    let counts = round(&lab, time_send).await;
+    check(
+        (counts.sent, counts.failed) == (notations.len(), 0),
+        "three notations of one instant give one line",
+    )?;
+    seed_alert(&lab, 0).await?;
+    let untimed = round(&lab, unknown_send).await;
+    check(
+        (untimed.sent, untimed.failed) == (1, 0),
+        "an alert without its row in alerts is sent, its time unknown",
+    )
+}
+
+
 async fn scenario(path: &Path) -> Result<(), Box<dyn Error>> {
     sent_once(path).await?;
     capped(path).await?;
     below_cap(path).await?;
     outage(path).await?;
     full(path).await?;
-    late(path).await
+    late(path).await?;
+    closed(path).await?;
+    timed(path).await
 }
 
 

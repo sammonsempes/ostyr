@@ -126,8 +126,19 @@ pub fn span_text(since: DateTime<Utc>, until: DateTime<Utc>) -> String {
 }
 
 
+/// The alerts closed before they left are named apart: nobody else tells of them.
+pub fn closed_text(closed: usize) -> String {
+    match closed {
+        0 => String::new(),
+        1 => ", 1 was closed meanwhile".to_owned(),
+        total if total > MAX_LATE_COUNT => format!(", more than {MAX_LATE_COUNT} were closed meanwhile"),
+        total => format!(", {total} were closed meanwhile"),
+    }
+}
+
+
 /// `waiting` late alerts are still due, the oldest of them opened at `oldest`: the messages are held from the first late alert at the earliest.
-pub fn late_text(owed: &Owed, waiting: usize, oldest: Option<DateTime<Utc>>) -> String {
+pub fn late_text(owed: &Owed, waiting: usize, closed: usize, oldest: Option<DateTime<Utc>>) -> String {
     let first = oldest.map_or(owed.oldest, |opened| opened.min(owed.oldest));
     let span = span_text(owed.since.max(first), owed.until);
     let number = match owed.sent.saturating_add(waiting) {
@@ -135,7 +146,7 @@ pub fn late_text(owed: &Owed, waiting: usize, oldest: Option<DateTime<Utc>>) -> 
         total if total > MAX_LATE_COUNT => format!("more than {MAX_LATE_COUNT} alerts are late"),
         total => format!("{total} alerts are late"),
     };
-    format!("Messages were held {span}: {number}")
+    format!("Messages were held {span}: {number}{}", closed_text(closed))
 }
 
 
@@ -145,6 +156,7 @@ pub fn late_notice(tenant: &str, text: &str) -> AlertNotice {
         name: LATE_TITLE.to_owned(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        time: None,
         text: Some(text.to_owned()),
     }
 }
