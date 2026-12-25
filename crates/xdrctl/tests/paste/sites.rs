@@ -4,7 +4,7 @@ pub const PASTE: &str = "paste";
 pub const DISPLAY: &str = "display";
 
 
-pub const SITES: [(&str, &str, &str); 149] = [
+pub const SITES: [(&str, &str, &str); 150] = [
     ("alerts.rs", r##"value.map_or_else(|| NONE_MARK.to_owned(), printable)"##, DISPLAY),
     ("alerts.rs", r##"paste_prefix(&alert.id, valid_id, UNUSABLE_ID, SHORT_ID_CHARS),"##, PASTE),
     ("alerts.rs", r##"printable(&alert.severity),"##, DISPLAY),
@@ -293,6 +293,7 @@ pub const SITES: [(&str, &str, &str); 149] = [
     ("vulns.rs", r##"printable(&finding.first_seen),"##, DISPLAY),
     ("vulns.rs", r##"printable(&finding.last_seen),"##, DISPLAY),
     ("vulns.rs", r##"format!("next cursor: {}", paste_form(cursor))"##, PASTE),
+    ("vulns.rs", r##"format!("{words} {}", printable(text))"##, DISPLAY),
     (
         "vulns.rs",
         r##".map_or_else(|| "no more findings".to_owned(), |cursor| next_cursor_line(cursor, valid_vuln_cursor))"##,

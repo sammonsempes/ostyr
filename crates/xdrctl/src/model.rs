@@ -523,6 +523,7 @@ pub struct FindingsAssetReply {
     pub items: Vec<FindingView>,
     pub skipped: usize,
     pub truncated: bool,
+    pub scanned_at: Option<String>,
 }
 
 

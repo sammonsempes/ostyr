@@ -5,6 +5,8 @@ use crate::error::CliError;
 use crate::model::{Context, FindingView, FindingsAssetReply, FindingsListReply, HttpMethod, Report};
 use crate::paste::{paste_decode, paste_form, paste_if, UNUSABLE_ID};
 use percent_encoding::utf8_percent_encode;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 
 pub const CURSOR_SEPARATOR: char = ' ';
@@ -35,6 +37,20 @@ pub const NONE_MARK: &str = "-";
 
 
 pub const UNUSABLE_CURSOR_LINE: &str = "unusable server cursor: the server sent a cursor this client cannot use, not printed";
+
+
+/// web-ui's `LOOK_MAX_AGE_SECONDS`: eight days, an older look vouches for nothing.
+pub const LOOK_MAX_AGE_SECONDS: i64 = 691_200;
+
+
+/// web-ui's `LOOK_MAX_AHEAD_SECONDS`: a date further in the future is not believed.
+pub const LOOK_MAX_AHEAD_SECONDS: i64 = 86_400;
+
+
+pub const UNKNOWN_LOOK_LINE: &str = "date of the last check not known";
+
+
+pub const NO_FINDING_MARK: &str = "no open finding";
 
 
 pub const TABLE_HEADER: &str = "asset\tecosystem\tpackage\trecord\tinstalled\tfixed\tcvss\tepss\tkev\tpriority\tfirst seen\tlast seen";
@@ -147,13 +163,48 @@ pub fn list_text(reply: &FindingsListReply) -> String {
 }
 
 
-pub fn asset_text(reply: &FindingsAssetReply) -> String {
-    std::iter::once(TABLE_HEADER.to_owned())
-        .chain(reply.items.iter().map(finding_row))
-        .chain(skipped_line(reply.skipped))
-        .chain(reply.truncated.then(|| "TRUNCATED: the server cut this asset's findings".to_owned()))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// What the date of the last complete look vouches for at `now`; `None` when it is absent, unreadable or in the future.
+pub fn look_line(scanned_at: Option<&str>, now: i64) -> Option<String> {
+    scanned_at.and_then(|text| {
+        OffsetDateTime::parse(text, &Rfc3339)
+            .ok()
+            .map(OffsetDateTime::unix_timestamp)
+            .filter(|at| *at <= now.saturating_add(LOOK_MAX_AHEAD_SECONDS))
+            .map(|at| {
+                let words = if at < now.saturating_sub(LOOK_MAX_AGE_SECONDS) {
+                    "not checked since"
+                } else {
+                    "checked"
+                };
+                format!("{words} {}", printable(text))
+            })
+    })
+}
+
+
+/// The table only when there is something to list or a gap to name; "no open finding" only beside a believed date.
+pub fn asset_text(reply: &FindingsAssetReply, now: i64) -> String {
+    let look = look_line(reply.scanned_at.as_deref(), now);
+    if reply.items.is_empty() && reply.skipped == 0 && !reply.truncated {
+        look.map_or_else(|| UNKNOWN_LOOK_LINE.to_owned(), |line| format!("{NO_FINDING_MARK}, {line}"))
+    } else {
+        std::iter::once(TABLE_HEADER.to_owned())
+            .chain(reply.items.iter().map(finding_row))
+            .chain(skipped_line(reply.skipped))
+            .chain(reply.truncated.then(|| "TRUNCATED: the server cut this asset's findings".to_owned()))
+            .chain(std::iter::once(look.unwrap_or_else(|| UNKNOWN_LOOK_LINE.to_owned())))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+
+/// A 404 means never checked only for an asset the server's grammar can hold.
+pub fn asset_status(error: CliError, asset: &str) -> CliError {
+    match map_status(error) {
+        CliError::NotFound if valid_field(asset) => CliError::NeverChecked,
+        other => other,
+    }
 }
 
 
@@ -173,10 +224,10 @@ pub fn vulns_show(ctx: &Context, asset: &str) -> Result<Report, CliError> {
     let decoded = paste_decode(asset, ASSET_ID_NAME)?;
     if valid_asset_id(&decoded) {
         let path = format!("/vulnerabilities/assets/{}", id_segment(&decoded));
-        let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_status)?;
+        let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(|error| asset_status(error, &decoded))?;
         let reply: FindingsAssetReply = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
         Ok(Report {
-            text: asset_text(&reply),
+            text: asset_text(&reply, OffsetDateTime::now_utc().unix_timestamp()),
             json: serde_json::from_str(&body)?,
         })
     } else {
