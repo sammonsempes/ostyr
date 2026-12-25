@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 use web_ui::client::build_client;
-use web_ui::model::{ApiSection, WebLimits, WebState};
+use web_ui::model::{ApiSection, Language, WebLimits, WebState};
 use web_ui::routes::build_router;
 use web_ui::server::new_state;
+use web_ui::strings::text;
 use web_ui::types::Random;
 
 
@@ -26,7 +27,8 @@ pub const BODY_LIMIT: usize = 4_194_304;
 pub const CLIENT_PORT: u16 = 40_000;
 
 
-pub const API_TIMEOUT: u64 = 5;
+/// The longest deadline the settings accept: on a loaded host an honest stub call can outlast 5 s and becomes a 502.
+pub const API_TIMEOUT: u64 = 60;
 
 
 pub const LOOPBACK_FIRST: u8 = 127;
@@ -241,8 +243,33 @@ pub async fn post_login(harness: &Harness, username: &str, password: &str) -> Re
 }
 
 
-pub async fn sign_in(harness: &Harness) -> Result<String, TestError> {
-    let reply = post_login(harness, "alice", "secret").await?;
-    let cookie = set_cookie_of(&reply, "__Host-ostyr_session").ok_or("no session cookie")?;
+pub const REFUSAL_KEYS: [&str; 7] = [
+    "error_throttled",
+    "error_unavailable",
+    "error_full",
+    "error_csrf",
+    "error_not_found",
+    "error_forbidden",
+    "error_bad_request",
+];
+
+
+/// What came in place of the session cookie: the status and the name of the refusal the page renders.
+pub fn no_session(reply: &Reply) -> String {
+    let name = REFUSAL_KEYS
+        .into_iter()
+        .find(|key| reply.body.contains(text(Language::English, key)))
+        .unwrap_or("unnamed");
+    format!("no session cookie: status {}, refusal {name}", reply.status.as_u16())
+}
+
+
+pub fn session_value(reply: &Reply) -> Result<String, TestError> {
+    let cookie = set_cookie_of(reply, "__Host-ostyr_session").ok_or_else(|| no_session(reply))?;
     Ok(cookie_value_of(&cookie).ok_or("no session value")?)
+}
+
+
+pub async fn sign_in(harness: &Harness) -> Result<String, TestError> {
+    session_value(&post_login(harness, "alice", "secret").await?)
 }
