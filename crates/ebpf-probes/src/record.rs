@@ -416,6 +416,12 @@ pub fn exec_time(record: &ExecRecord) -> u64 {
 }
 
 
+/// The real uid of an exec record in the initial user namespace, for the shares of the limiter.
+pub fn exec_uid(record: &ExecRecord) -> u32 {
+    record.uid
+}
+
+
 /// The kernel time of a file record, for the limiter.
 pub fn file_time(record: &FileRecord) -> u64 {
     record.monotonic_ns

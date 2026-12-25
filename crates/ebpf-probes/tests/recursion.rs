@@ -246,7 +246,7 @@ fn the_delta_text_and_warning_of_the_loss_are_named() -> Result<(), Box<dyn Erro
         kernel_dropped: KernelDropped::Counted(1),
         ..drained.report
     };
-    let line = warning_text("p", FILE_EVENTS, &lossy).ok_or("no warning")?;
+    let line = warning_text("p", FILE_EVENTS, &lossy, None).ok_or("no warning")?;
     assert!(
         line.contains("file opens skipped by recursion (any mode)=recursion_misses_unknown"),
         "{line}"
@@ -257,7 +257,7 @@ fn the_delta_text_and_warning_of_the_loss_are_named() -> Result<(), Box<dyn Erro
         kernel_dropped: KernelDropped::Counted(0),
         ..drained.report
     };
-    assert!(warning_text("p", EXEC_EVENTS, &report).is_some_and(|text| text.contains(REASON_RECURSION_WENT_DOWN)));
+    assert!(warning_text("p", EXEC_EVENTS, &report, None).is_some_and(|text| text.contains(REASON_RECURSION_WENT_DOWN)));
     Ok(())
 }
 
@@ -283,17 +283,17 @@ fn an_unsupported_counter_is_never_zero_and_never_a_drain_warning() -> Result<()
     assert_eq!(drained.report.recursion_misses, RecursionMisses::Unsupported);
     assert_ne!(drained.report.recursion_misses, RecursionMisses::Counted(0));
     assert_eq!(warning, None);
-    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Unsupported)), None);
-    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Unknown)), None);
-    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Counted(0))), None);
-    let counted = warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Counted(1))).ok_or("no line")?;
+    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Unsupported), None), None);
+    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Unknown), None), None);
+    assert_eq!(warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Counted(0)), None), None);
+    let counted = warning_text("p", EXEC_EVENTS, &quiet_report(RecursionMisses::Counted(1)), None).ok_or("no line")?;
     assert!(counted.contains("exec events skipped by recursion (any mode)=1"), "{counted}");
     assert_eq!(RecursionMisses::Unsupported.to_string(), REASON_RECURSION_UNSUPPORTED);
     let lossy = DrainReport {
         limited: 1,
         ..quiet_report(RecursionMisses::Unsupported)
     };
-    let line = warning_text("p", EXEC_EVENTS, &lossy).ok_or("no line")?;
+    let line = warning_text("p", EXEC_EVENTS, &lossy, None).ok_or("no line")?;
     assert!(line.contains(REASON_RECURSION_UNSUPPORTED), "{line}");
     Ok(())
 }
@@ -302,8 +302,8 @@ fn an_unsupported_counter_is_never_zero_and_never_a_drain_warning() -> Result<()
 #[test]
 fn the_label_of_the_line_follows_the_probe() -> Result<(), Box<dyn Error>> {
     let lossy = quiet_report(RecursionMisses::Counted(MISSED));
-    let exec = warning_text("exec", EXEC_EVENTS, &lossy).ok_or("no line")?;
-    let file = warning_text("file", FILE_EVENTS, &lossy).ok_or("no line")?;
+    let exec = warning_text("exec", EXEC_EVENTS, &lossy, None).ok_or("no line")?;
+    let file = warning_text("file", FILE_EVENTS, &lossy, None).ok_or("no line")?;
     assert!(
         exec.contains(&format!("exec events {RECURSION_LOSS_SUFFIX}")) && !exec.contains("file opens"),
         "{exec}"
