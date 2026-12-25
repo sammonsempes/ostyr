@@ -307,7 +307,7 @@ fn request() -> EventsRequest {
             before_ms: FIXED_NOW,
             skip: 0,
         },
-        filter: Filter::None,
+        filter: Filter::default(),
     }
 }
 
@@ -445,7 +445,7 @@ async fn the_route_serves_readers_and_analysts_and_refuses_the_rest() -> TestRes
     );
     assert_eq!(status_of(&fixed.router, "GET", "/events/search", None).await?, StatusCode::UNAUTHORIZED);
     let analyst = login(&fixed.router, ANALYST).await?;
-    for method in ["HEAD", "POST", "PUT", "DELETE"] {
+    for method in ["HEAD", "PUT", "DELETE"] {
         assert_eq!(
             status_of(&fixed.router, method, "/events/search", Some(&analyst)).await?,
             StatusCode::FORBIDDEN,
@@ -454,6 +454,41 @@ async fn the_route_serves_readers_and_analysts_and_refuses_the_rest() -> TestRes
     }
     assert!(fixed.file.starts_with(fixed.dir.path()));
     assert_eq!(current_config(&fixed.runtime.settings).user, "events");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_posted_search_is_served_to_an_analyst_and_leaves_no_text_in_the_audit() -> TestResult {
+    let (listener, port) = bound_port()?;
+    let fixed = site("events", port)?;
+    let stand = stand_in(listener, None);
+    let search = || Body::from(r#"{"window":"15m","dataset":"linux.exec","text":"SEARCHED-MARKER-6b0d"}"#);
+    assert_eq!(
+        call(&fixed.router, "POST", "/events/search", None, search()).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let pinger = login(&fixed.router, PINGER).await?;
+    assert_eq!(
+        call(&fixed.router, "POST", "/events/search", Some(&pinger), search()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let analyst = login(&fixed.router, ANALYST).await?;
+    let response = call(&fixed.router, "POST", "/events/search", Some(&analyst), search()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    assert_eq!(json.get("items").and_then(|items| items.as_array()).map(Vec::len), Some(1));
+    let seen = stand.handle.join().map_err(|_| "stand-in panicked")??;
+    let read = seen.get(1).ok_or("no read")?;
+    assert!(
+        read.contains("param_tenant=acme") && read.contains("param_text=SEARCHED-MARKER-6b0d"),
+        "{read}"
+    );
+    let audit = fs::read_to_string(fixed.dir.path().join("audit.log"))?;
+    assert!(
+        audit.contains("POST /events/search") && !audit.contains("SEARCHED-MARKER-6b0d"),
+        "{audit}"
+    );
     Ok(())
 }
 

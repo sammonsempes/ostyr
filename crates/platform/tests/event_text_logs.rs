@@ -198,7 +198,7 @@ fn the_text_of_an_event_is_not_logged_by_the_thread_that_reads_it() -> Result<()
             before_ms: BEFORE_MS,
             skip: 0,
         },
-        filter: Filter::None,
+        filter: Filter::default(),
     };
     let scope = tenant_scope("acme")?;
     let (first, events, last) = runtime.block_on(async {

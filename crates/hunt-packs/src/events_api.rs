@@ -1,9 +1,11 @@
 use crate::events::{
-    fetch_events, first_cursor, next_page, parse_query, render_cursor, EventView, EventsError, EventsRequest, Filter, LimitKind, Paging,
-    MAX_TIE_SKIP, PAGE_ROWS,
+    fetch_events, first_cursor, next_page, parse_query, parse_search, render_cursor, EventView, EventsError, EventsQuery, EventsRequest, LimitKind,
+    Machine, Paging, SearchBody, MAX_TIE_SKIP, PAGE_ROWS,
 };
 use crate::types::{EventsFn, NowMsFn, SettingsFn};
-use axum::extract::RawQuery;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, RawQuery};
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse, Response};
@@ -17,6 +19,7 @@ use core_auth::rbac::PERMISSION_EVENTS_READ;
 use core_pg::scope::{tenant_of, tenant_scope};
 use serde::Serialize;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::{OpenApi, ToSchema};
@@ -28,12 +31,28 @@ pub const EVENTS_PATH: &str = "/events/search";
 pub const RETRY_AFTER_SECONDS: &str = "1";
 
 
-pub const NARROW_TEXT: &str = "narrow the window or the host";
+pub const NARROW_TEXT: &str = "narrow the window, then the host or the dataset";
+
+
+/// The largest body of `POST /events/search`, refused before it is parsed.
+pub const MAX_SEARCH_BYTES: usize = 1_024;
+
+
+/// Searches of a text at the same time, below the permits of the module: the pages without one always have a place.
+pub const MAX_TEXT_READS: usize = 2;
 
 
 #[derive(OpenApi)]
-#[openapi(paths(events_endpoint), components(schemas(EventView, EventsView, ReadErrorBody, ReadErrorDetail)))]
+#[openapi(
+    paths(events_endpoint, search_endpoint),
+    components(schemas(EventView, EventsView, ReadErrorBody, ReadErrorDetail, SearchBody))
+)]
 pub struct EventsDoc;
+
+
+/// The slots of the searches of a text, one pool for the routes of `events_router`.
+#[derive(Debug, Clone)]
+pub struct TextReads(pub Arc<Semaphore>);
 
 
 /// One page of events, newest first; `tie_overflow` says the rest of one millisecond is not listed.
@@ -131,16 +150,29 @@ pub fn events_failure(error: &EventsError) -> Response {
 }
 
 
-/// The tenant is the identity snapshot's, the query is checked and counted before the read, the clock is injected.
-pub async fn events_flow(identity: &ApiIdentity, read: &EventsFn, now_ms: &NowMsFn, raw: Option<String>) -> Result<EventsView, EventsError> {
+/// The tenant is the identity snapshot's, the clock is injected. A text holds its slot through the read; none left is the 503.
+pub async fn events_flow(
+    identity: &ApiIdentity,
+    read: &EventsFn,
+    now_ms: &NowMsFn,
+    texts: &TextReads,
+    parsed: Result<EventsQuery, EventsError>,
+) -> Result<EventsView, EventsError> {
     let scope = tenant_scope(&identity.tenant).map_err(|_source| EventsError::Tenant)?;
-    let query = parse_query(raw.as_deref())?;
+    let query = parsed?;
     let cursor = query.cursor.map_or_else(|| first_cursor(query.window_ms, now_ms()), Ok)?;
-    let by_ip = matches!(query.filter, Filter::Ip(_));
+    let by_ip = matches!(query.filter.machine, Some(Machine::Ip(_)));
     let request = EventsRequest {
         cursor,
         filter: query.filter,
     };
+    let _slot = request
+        .filter
+        .text
+        .as_ref()
+        .map(|_searched| Arc::clone(&texts.0).try_acquire_owned())
+        .transpose()
+        .map_err(|_full| EventsError::Unavailable)?;
     let rows = read(scope, request).await?;
     let more = rows.len() > PAGE_ROWS;
     let items: Vec<EventView> = rows.into_iter().take(PAGE_ROWS).collect();
@@ -192,9 +224,51 @@ pub async fn events_endpoint(
     Extension(identity): Extension<Arc<ApiIdentity>>,
     Extension(read): Extension<EventsFn>,
     Extension(now_ms): Extension<NowMsFn>,
+    Extension(texts): Extension<TextReads>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    events_reply(events_flow(&identity, &read, &now_ms, raw).await)
+    events_reply(events_flow(&identity, &read, &now_ms, &texts, parse_query(raw.as_deref())).await)
+}
+
+
+/// A query string is refused, so that no text is sent there; the bytes are counted before any parse, and every refusal is the one fixed 400.
+pub fn search_of(raw: Option<&str>, body: Result<Bytes, BytesRejection>) -> Result<EventsQuery, EventsError> {
+    match (raw, body) {
+        (None, Ok(bytes)) => parse_search(&bytes),
+        _ => Err(EventsError::BadRequest),
+    }
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/events/search",
+    request_body(
+        content = SearchBody,
+        description = "At most 1 024 bytes. The parts given are all true of each event. A text is compared with every stored line of the window, \
+            and a read stops at 2 GB: a text that few lines hold is a 422 over 24 h of a busy site, \
+            whatever a busy host or dataset, so narrow the window first, then the host or the dataset."
+    ),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "One page of the tenant's events, newest first; nothing is changed", body = EventsView),
+        (status = 400, description = "Malformed or too long body, or a query string", body = ReadErrorBody),
+        (status = 401, description = "No valid session", body = ReadErrorBody),
+        (status = 403, description = "Permission denied", body = ReadErrorBody),
+        (status = 422, description = "The read passed its limit: not an empty page, narrow the search", body = ReadErrorBody),
+        (status = 502, description = "Unusable reply from the event store", body = ReadErrorBody),
+        (status = 503, description = "The event store is unavailable, or two searches of a text already run", body = ReadErrorBody)
+    )
+)]
+pub async fn search_endpoint(
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(read): Extension<EventsFn>,
+    Extension(now_ms): Extension<NowMsFn>,
+    Extension(texts): Extension<TextReads>,
+    RawQuery(raw): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    events_reply(events_flow(&identity, &read, &now_ms, &texts, search_of(raw.as_deref(), body)).await)
 }
 
 
@@ -216,22 +290,29 @@ pub fn clickhouse_backend(settings: SettingsFn) -> EventsFn {
 
 pub fn events_router(read: EventsFn, now_ms: NowMsFn) -> Router<SharedState> {
     Router::new()
-        .route(EVENTS_PATH, get(events_endpoint))
+        .route(
+            EVENTS_PATH,
+            get(events_endpoint).post(search_endpoint).layer(DefaultBodyLimit::max(MAX_SEARCH_BYTES)),
+        )
         .layer(Extension(read))
         .layer(Extension(now_ms))
+        .layer(Extension(TextReads(Arc::new(Semaphore::new(MAX_TEXT_READS)))))
 }
 
 
 pub fn events_access() -> AccessTable {
-    [(
-        route_key("GET", EVENTS_PATH),
-        Rule {
-            requirement: Requirement::Permission(PERMISSION_EVENTS_READ.to_owned()),
-            sensitive: true,
-        },
-    )]
-    .into_iter()
-    .collect()
+    ["GET", "POST"]
+        .into_iter()
+        .map(|method| {
+            (
+                route_key(method, EVENTS_PATH),
+                Rule {
+                    requirement: Requirement::Permission(PERMISSION_EVENTS_READ.to_owned()),
+                    sensitive: true,
+                },
+            )
+        })
+        .collect()
 }
 
 

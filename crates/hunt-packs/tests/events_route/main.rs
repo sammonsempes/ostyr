@@ -6,18 +6,28 @@ mod stub;
 mod types;
 
 
+use axum::body::Body;
 use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Router;
 use core_api::model::ApiIdentity;
 use fixture::{fixture, Fixture, NOBODY, READER, TENANT};
-use http::{body_json, get, login};
-use hunt_packs::events::{Cursor, EventView, EventsError, Filter, LimitKind, FETCH_ROWS, MAX_TIE_SKIP, PAGE_ROWS};
-use hunt_packs::events_api::{clickhouse_backend, events_access, events_document, events_failure, events_flow, joined, EVENTS_PATH};
+use http::{body_json, call, get, login};
+use hunt_packs::events::{parse_query, Cursor, EventView, EventsError, Filter, LimitKind, Machine, FETCH_ROWS, MAX_TIE_SKIP, PAGE_ROWS};
+use hunt_packs::events_api::{
+    clickhouse_backend, events_access, events_document, events_failure, events_flow, joined, TextReads, EVENTS_PATH, MAX_SEARCH_BYTES, MAX_TEXT_READS,
+};
 use hunt_packs::types::{EventsFn, NowMsFn};
 use metric_alerts::fetch::FetchSettings;
 use serde_json::Value;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use stub::reply;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::Semaphore;
+use tokio::task::{spawn_local, LocalSet};
+use tokio::time::timeout;
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
 use types::{Calls, TestResult};
@@ -127,6 +137,22 @@ fn event(time_ms: i64) -> EventView {
 }
 
 
+fn on_host(name: &str) -> Filter {
+    Filter {
+        machine: Some(Machine::Host(name.to_owned())),
+        ..Filter::default()
+    }
+}
+
+
+fn on_address(address: &str) -> Filter {
+    Filter {
+        machine: Some(Machine::Ip(address.to_owned())),
+        ..Filter::default()
+    }
+}
+
+
 fn clock() -> NowMsFn {
     Arc::new(|| NOW_MS)
 }
@@ -176,7 +202,7 @@ async fn a_full_page_names_the_next_cursor_and_the_identity_tenant_is_the_only_o
     let seen = lock(&calls).clone();
     assert_eq!(seen.len(), 1);
     let (tenant, request) = seen.first().ok_or("no call")?;
-    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &Filter::Host("web-01".to_owned())));
+    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &on_host("web-01")));
     assert_eq!(
         request.cursor,
         Cursor {
@@ -334,6 +360,7 @@ async fn every_failure_has_a_fixed_status_code_and_no_text_of_its_own() -> TestR
             detail.get("message").and_then(Value::as_str).map(|text| text.contains("narrow")),
             Some(kind.is_some())
         );
+        assert!(kind.is_none() || detail.get("message") == Some(&Value::from("narrow the window, then the host or the dataset")));
     }
     Ok(())
 }
@@ -341,6 +368,7 @@ async fn every_failure_has_a_fixed_status_code_and_no_text_of_its_own() -> TestR
 
 #[tokio::test]
 async fn the_flow_refuses_a_bad_tenant_and_a_bad_clock_before_the_read() -> TestResult {
+    let slots = || TextReads(Arc::new(Semaphore::new(0)));
     let calls = Calls::default();
     let read = memory(&calls, Ok(Vec::new()));
     let identity = |tenant: &str| ApiIdentity {
@@ -348,11 +376,17 @@ async fn the_flow_refuses_a_bad_tenant_and_a_bad_clock_before_the_read() -> Test
         tenant: tenant.to_owned(),
         generation: 0,
     };
-    assert_eq!(events_flow(&identity("-x"), &read, &clock(), None).await.err(), Some(EventsError::Tenant));
+    assert_eq!(
+        events_flow(&identity("-x"), &read, &clock(), &slots(), parse_query(None)).await.err(),
+        Some(EventsError::Tenant)
+    );
     let broken: NowMsFn = Arc::new(|| -1);
-    assert_eq!(events_flow(&identity(TENANT), &read, &broken, None).await.err(), Some(EventsError::Clock));
+    assert_eq!(
+        events_flow(&identity(TENANT), &read, &broken, &slots(), parse_query(None)).await.err(),
+        Some(EventsError::Clock)
+    );
     assert!(lock(&calls).is_empty());
-    assert!(events_flow(&identity(TENANT), &read, &clock(), None).await.is_ok());
+    assert!(events_flow(&identity(TENANT), &read, &clock(), &slots(), parse_query(None)).await.is_ok());
     Ok(())
 }
 
@@ -370,15 +404,17 @@ async fn a_cancelled_read_task_is_a_fixed_join_error() -> TestResult {
 #[test]
 fn the_route_needs_events_read_and_is_sensitive_and_documented() -> TestResult {
     let table = events_access();
-    assert_eq!(table.len(), 1);
-    let rule = table.values().next().ok_or("no rule")?;
-    assert!(rule.sensitive);
-    assert_eq!(
-        format!("{:?}", rule.requirement),
-        format!("Permission({:?})", core_auth::rbac::PERMISSION_EVENTS_READ)
-    );
-    let document = serde_json::to_string(&events_document())?;
-    assert!(document.contains(EVENTS_PATH));
+    assert_eq!(table.keys().collect::<Vec<_>>(), ["GET /events/search", "POST /events/search"]);
+    for rule in table.values() {
+        assert!(rule.sensitive);
+        assert_eq!(
+            format!("{:?}", rule.requirement),
+            format!("Permission({:?})", core_auth::rbac::PERMISSION_EVENTS_READ)
+        );
+    }
+    let document = serde_json::to_value(events_document())?;
+    let path = document.pointer("/paths/~1events~1search").ok_or("no path")?;
+    assert!(path.get("get").is_some() && path.get("post").is_some());
     Ok(())
 }
 
@@ -448,7 +484,7 @@ async fn an_ip_read_is_one_first_page_with_no_cursor_whatever_the_reply_holds() 
     assert_eq!(json.get("tie_overflow"), Some(&Value::from(false)));
     let seen = lock(&calls).clone();
     let (tenant, request) = seen.first().ok_or("no call")?;
-    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &Filter::Ip("192.0.2.1".to_owned())));
+    assert_eq!((tenant.as_str(), &request.filter), (TENANT, &on_address("192.0.2.1")));
     let hosted = get(&fx.router, "/events/search?window=15m&ip=192.0.2.1&host=web-01", Some(&token)).await?;
     assert_eq!(hosted.status(), StatusCode::BAD_REQUEST);
     let walked = get(&fx.router, "/events/search?ip=192.0.2.1&cursor=1.2.3", Some(&token)).await?;
@@ -515,5 +551,189 @@ async fn the_text_of_a_line_reaches_the_reader_and_no_log_at_trace_nor_the_audit
         let audit = std::fs::read_to_string(fx._dir.path().join("audit.log"))?;
         assert!(!audit.is_empty() && !audit.contains(LINE_MARKER));
     }
+    Ok(())
+}
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const SEARCHED: &str = "SEARCHED-MARKER-2f8e";
+
+
+async fn search(router: &Router, token: Option<&str>, body: impl Into<Body>) -> Result<Response, types::TestError> {
+    call(router, "POST", EVENTS_PATH, token, body.into()).await
+}
+
+
+#[tokio::test]
+async fn a_posted_search_reaches_the_read_whole_and_a_cursor_keeps_its_filter() -> TestResult {
+    let (fx, calls, token) = served(Ok(descending(FETCH_ROWS as usize, NOW_MS))).await?;
+    let first = search(
+        &fx.router,
+        Some(&token),
+        r#"{"window":"15m","host":"web-01","dataset":"linux.exec","text":"abc"}"#,
+    )
+    .await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    let json = body_json(first).await?;
+    let next = json.get("next_cursor").and_then(Value::as_str).ok_or("no cursor")?;
+    let more = format!(r#"{{"cursor":"{next}","host":"web-01","dataset":"linux.exec","text":"abc"}}"#);
+    assert_eq!(search(&fx.router, Some(&token), more).await?.status(), StatusCode::OK);
+    let expected = Filter {
+        dataset: Some("linux.exec".to_owned()),
+        text: Some("abc".to_owned()),
+        ..on_host("web-01")
+    };
+    let seen = lock(&calls).clone();
+    assert_eq!(seen.len(), MAX_TEXT_READS);
+    assert!(seen.iter().all(|(tenant, request)| tenant == TENANT && request.filter == expected));
+    assert_eq!(seen.last().map(|(_, request)| request.cursor.skip), Some(1));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_search_is_refused_before_any_read_when_it_is_too_long_malformed_or_in_the_url() -> TestResult {
+    let (fx, calls, token) = served(Ok(Vec::new())).await?;
+    let padded = |size: usize| format!("{:<size$}", r#"{"text":"abc"}"#);
+    for body in [padded(MAX_SEARCH_BYTES + 1), String::new(), r#"{"text":"abc","tenant":"b"}"#.to_owned()] {
+        assert_eq!(search(&fx.router, Some(&token), body).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    let in_url = format!("{EVENTS_PATH}?text={SEARCHED}");
+    let posted = call(&fx.router, "POST", &in_url, Some(&token), Body::from(r#"{"text":"abc"}"#)).await?;
+    assert_eq!(posted.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(get(&fx.router, &in_url, Some(&token)).await?.status(), StatusCode::BAD_REQUEST);
+    let by_source = get(&fx.router, &format!("{EVENTS_PATH}?dataset=linux.exec"), Some(&token)).await?;
+    assert_eq!(by_source.status(), StatusCode::BAD_REQUEST);
+    assert!(lock(&calls).is_empty());
+    assert_eq!(search(&fx.router, Some(&token), padded(MAX_SEARCH_BYTES)).await?.status(), StatusCode::OK);
+    let audit = std::fs::read_to_string(fx._dir.path().join("audit.log"))?;
+    assert!(audit.contains("POST /events/search") && !audit.contains(SEARCHED));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_posted_search_needs_a_session_and_the_permission() -> TestResult {
+    let calls = Calls::default();
+    let fx = fixture(memory(&calls, Ok(Vec::new())), clock())?;
+    assert_eq!(search(&fx.router, None, "{}").await?.status(), StatusCode::UNAUTHORIZED);
+    let nobody = login(&fx.router, NOBODY).await?;
+    assert_eq!(search(&fx.router, Some(&nobody), "{}").await?.status(), StatusCode::FORBIDDEN);
+    assert!(lock(&calls).is_empty());
+    Ok(())
+}
+
+
+/// A read of a text says it has begun, then waits for a place in `gate`; any other read answers at once.
+fn gated(gate: &Arc<Semaphore>) -> (EventsFn, UnboundedReceiver<()>) {
+    let (begun, seen) = unbounded_channel();
+    let held = Arc::clone(gate);
+    let read: EventsFn = Arc::new(move |_scope, request| {
+        let place = Arc::clone(&held);
+        let told = begun.send(()).map_err(|_closed| EventsError::Join);
+        Box::pin(async move {
+            told?;
+            if request.filter.text.is_some() {
+                place.acquire().await.map_err(|_closed| EventsError::Join)?.forget();
+            }
+            Ok(Vec::new())
+        })
+    });
+    (read, seen)
+}
+
+
+async fn only_two_texts_at_once(leaves: bool) -> TestResult {
+    let gate = Arc::new(Semaphore::new(0));
+    let (read, mut begun) = gated(&gate);
+    let fx = fixture(read, clock())?;
+    let token = login(&fx.router, READER).await?;
+    let body = r#"{"text":"abc"}"#;
+    let running: Vec<_> = (0..MAX_TEXT_READS)
+        .map(|_| {
+            let (router, bearer) = (fx.router.clone(), token.clone());
+            spawn_local(async move { search(&router, Some(&bearer), body).await.map(|response| response.status()) })
+        })
+        .collect();
+    for _ in 0..MAX_TEXT_READS {
+        begun.recv().await.ok_or("no read")?;
+    }
+    if leaves {
+        running.iter().for_each(tokio::task::JoinHandle::abort);
+        for left in running {
+            assert!(left.await.is_err_and(|error| error.is_cancelled()));
+        }
+        assert_eq!(search(&fx.router, Some(&token), body).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    } else {
+        let third = search(&fx.router, Some(&token), body).await?;
+        assert_eq!(third.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(third.headers().contains_key("retry-after"));
+        assert!(begun.try_recv().is_err());
+        assert_eq!(get(&fx.router, EVENTS_PATH, Some(&token)).await?.status(), StatusCode::OK);
+        let by_source = search(&fx.router, Some(&token), r#"{"dataset":"linux.exec"}"#).await?;
+        assert_eq!(by_source.status(), StatusCode::OK);
+        gate.add_permits(MAX_TEXT_READS + 1);
+        for finished in running {
+            assert_eq!(finished.await??, StatusCode::OK);
+        }
+        assert_eq!(search(&fx.router, Some(&token), body).await?.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_third_search_of_a_text_is_refused_at_once_and_a_page_without_one_is_served() -> TestResult {
+    LocalSet::new().run_until(timeout(HANG_GUARD, only_two_texts_at_once(false))).await?
+}
+
+
+#[tokio::test]
+async fn a_client_that_leaves_does_not_free_the_place_of_its_search() -> TestResult {
+    LocalSet::new().run_until(timeout(HANG_GUARD, only_two_texts_at_once(true))).await?
+}
+
+
+#[tokio::test]
+async fn a_searched_text_is_in_no_reply_no_log_at_trace_and_no_audit() -> TestResult {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let handle = reply(listener, FAILED, "X-ClickHouse-Exception-Code: 307\r\n", SEARCHED.as_bytes().to_vec());
+    let dir = tempfile::tempdir()?;
+    let fx = fixture(loopback(&dir, port)?, clock())?;
+    let token = login(&fx.router, READER).await?;
+    let sink = Sink::default();
+    let held = sink.clone();
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || held.clone())
+            .finish(),
+    );
+    LazyLock::force(&ANCHOR);
+    let asked = async {
+        tracing::error!("log probe");
+        let stopped = search(&fx.router, Some(&token), format!(r#"{{"text":"{SEARCHED}"}}"#)).await?;
+        let refused = search(&fx.router, Some(&token), format!(r#"{{"text":"{SEARCHED}","{SEARCHED}":1}}"#)).await?;
+        Ok::<_, types::TestError>((stopped, refused))
+    };
+    let (stopped, refused) = asked.with_subscriber(dispatch).await?;
+    assert!(handle.join().map_err(|_panic| "the stand-in panicked")??.contains(SEARCHED));
+    assert_eq!(
+        (stopped.status(), refused.status()),
+        (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::BAD_REQUEST)
+    );
+    for response in [stopped, refused] {
+        assert!(!body_json(response).await?.to_string().contains(SEARCHED));
+    }
+    let logged = String::from_utf8(lock(&sink.0).clone())?;
+    assert!(
+        logged.contains("log probe") && logged.contains("read_limit") && !logged.contains(SEARCHED),
+        "{logged}"
+    );
+    let audit = std::fs::read_to_string(fx._dir.path().join("audit.log"))?;
+    assert!(audit.contains("POST /events/search") && !audit.contains(SEARCHED));
     Ok(())
 }

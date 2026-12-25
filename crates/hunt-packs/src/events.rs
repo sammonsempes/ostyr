@@ -61,6 +61,15 @@ pub const MAX_TIE_SKIP: u32 = 1_000;
 pub const MAX_HOST_BYTES: usize = 128;
 
 
+pub const MAX_DATASET_BYTES: usize = 64;
+
+
+pub const MIN_TEXT_BYTES: usize = 3;
+
+
+pub const MAX_TEXT_BYTES: usize = 128;
+
+
 pub const MAX_CATEGORIES: usize = 8;
 
 
@@ -77,6 +86,13 @@ pub const KEY_IP: &str = "ip";
 
 
 pub const KEY_UPPER: &str = "upper_ms";
+
+
+pub const KEY_DATASET: &str = "dataset";
+
+
+/// The parameter the masking rule of `clickhouse-config.xml` names: another name puts the searched text in the log of ClickHouse.
+pub const KEY_TEXT: &str = "text";
 
 
 pub const KEYS: [&str; 4] = [KEY_WINDOW, KEY_HOST, KEY_CURSOR, KEY_IP];
@@ -178,8 +194,8 @@ pub const LAZY_PINS: [(&str, u64); 2] = [
 ];
 
 
-/// Pinned for the read of one machine: its few rows come back in order from each part, with no block of every part read ahead.
-pub const HOST_PINS: [(&str, u64); 1] = [("read_in_order_use_buffering", 0)];
+/// Pinned for a read that filters and sorts by time: its rows come back in order from each part, with no block of every part held in memory.
+pub const IN_ORDER_PINS: [(&str, u64); 1] = [("read_in_order_use_buffering", 0)];
 
 
 /// The server sends its status once the whole reply is known, and holds any reply `read_body` accepts in memory: a full disk refuses no read.
@@ -220,7 +236,15 @@ FROM events";
 
 
 /// Read before any other column, so the others are read for the granules that hold the machine only.
-pub const HOST_PREWHERE: &str = "\nPREWHERE `host.name` = {host:String}";
+pub const HOST_CLAUSE: &str = "`host.name` = {host:String}";
+
+
+/// Read before the text, as the machine is: a rare source costs its own granules only.
+pub const DATASET_CLAUSE: &str = "`event.dataset` = {dataset:String}";
+
+
+/// Plain text, ASCII case aside. The masking rule of `clickhouse-config.xml` hides whatever follows this function name in the log of ClickHouse.
+pub const TEXT_CLAUSE: &str = "\nAND positionCaseInsensitive(`message`, {text:String}) > 0";
 
 
 pub const WHERE_CLAUSE: &str = "\nWHERE tenant = {tenant:String}
@@ -302,12 +326,39 @@ pub struct Cursor {
 }
 
 
-/// The one filter of a read: none, an exact host name, or an exact canonical address of `host.ip`.
+/// One machine: an exact host name, or an exact canonical address of `host.ip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Filter {
-    None,
+pub enum Machine {
     Host(String),
     Ip(String),
+}
+
+
+/// The parts of a read's filter, all of them true of each event shown. `Debug` shows the searched text: never log one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub machine: Option<Machine>,
+    pub dataset: Option<String>,
+    pub text: Option<String>,
+}
+
+
+/// The raw values of a search, as the body of `POST /events/search` gives them. It holds the searched text: never log one.
+#[derive(Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchBody {
+    /// `15m`, `1h` (default), `6h` or `24h`.
+    pub window: Option<String>,
+    /// Exact host name.
+    pub host: Option<String>,
+    /// Exact canonical address of `host.ip`; not with `host` or `cursor`; one page, newest receipt first.
+    pub ip: Option<String>,
+    /// Opaque cursor from `next_cursor`, sent with the same other parts as the first page.
+    pub cursor: Option<String>,
+    /// Exact source, 1 to 64 bytes of `[A-Za-z0-9._-]`.
+    pub dataset: Option<String>,
+    /// Plain text of 3 to 128 bytes, found anywhere in the stored line; the case of ASCII letters is ignored, of others not.
+    pub text: Option<String>,
 }
 
 
@@ -408,16 +459,16 @@ pub fn limits() -> Vec<(&'static str, String)> {
 }
 
 
-/// The pins of the read: its cost limits, which a profile may change too, then the lazy reading of `message` and those of a machine, which it may not.
+/// The pins of the read: its cost limits, which a profile may change too, then the lazy text and the order, which it may not.
 pub fn read_pins(filter: &Filter) -> Vec<(&'static str, String)> {
-    let of_machine: &[(&str, u64)] = match filter {
-        Filter::Host(_) => &HOST_PINS,
-        Filter::None | Filter::Ip(_) => &[],
+    let in_order: &[(&str, u64)] = match (&filter.machine, &filter.dataset, &filter.text) {
+        (Some(Machine::Ip(_)), _, _) | (None, None, None) => &[],
+        _ => &IN_ORDER_PINS,
     };
     LIMITS
         .iter()
         .chain(LAZY_PINS.iter())
-        .chain(of_machine)
+        .chain(in_order)
         .map(|(name, value)| (*name, value.to_string()))
         .collect()
 }
@@ -449,6 +500,25 @@ pub fn host_of(text: &str) -> Result<String, EventsError> {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    plain.then(|| text.to_owned()).ok_or(EventsError::BadRequest)
+}
+
+
+/// A source name of 1 to 64 bytes of letters, digits, dot, underscore or hyphen, with no leading hyphen.
+pub fn dataset_of(text: &str) -> Result<String, EventsError> {
+    let plain = !text.is_empty()
+        && text.len() <= MAX_DATASET_BYTES
+        && !text.starts_with('-')
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    plain.then(|| text.to_owned()).ok_or(EventsError::BadRequest)
+}
+
+
+/// A searched text of 3 to 128 bytes with no control character; the error never holds it.
+pub fn text_of(text: &str) -> Result<String, EventsError> {
+    let plain = (MIN_TEXT_BYTES..=MAX_TEXT_BYTES).contains(&text.len()) && !text.chars().any(char::is_control);
     plain.then(|| text.to_owned()).ok_or(EventsError::BadRequest)
 }
 
@@ -530,24 +600,48 @@ pub fn split_pairs(raw: &str) -> Result<Vec<(&str, &str)>, EventsError> {
 }
 
 
-/// The route's query: `window` (default `1h`), `host` or `ip` (never both, and an `ip` read has no `cursor`), `cursor`; anything else is `BadRequest` before any I/O.
-pub fn parse_query(raw: Option<&str>) -> Result<EventsQuery, EventsError> {
-    let pairs = split_pairs(raw.unwrap_or(""))?;
-    let find = |key: &str| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
-    let host = find(KEY_HOST).map(host_of).transpose()?;
-    let ip = find(KEY_IP).map(ip_of).transpose()?;
-    let cursor = find(KEY_CURSOR).map(parse_cursor).transpose()?;
-    let filter = match (host, ip, cursor.is_some()) {
-        (None, None, _) => Ok(Filter::None),
-        (Some(name), None, _) => Ok(Filter::Host(name)),
-        (None, Some(address), false) => Ok(Filter::Ip(address)),
+/// The checked parts: `window` (default `1h`), `host` or `ip` (never both, and an `ip` read has no `cursor`), `cursor`, `dataset`, `text`.
+pub fn query_of(raw: &SearchBody) -> Result<EventsQuery, EventsError> {
+    let host = raw.host.as_deref().map(host_of).transpose()?;
+    let ip = raw.ip.as_deref().map(ip_of).transpose()?;
+    let cursor = raw.cursor.as_deref().map(parse_cursor).transpose()?;
+    let machine = match (host, ip, cursor.is_some()) {
+        (None, None, _) => Ok(None),
+        (Some(name), None, _) => Ok(Some(Machine::Host(name))),
+        (None, Some(address), false) => Ok(Some(Machine::Ip(address))),
         _ => Err(EventsError::BadRequest),
     }?;
     Ok(EventsQuery {
-        window_ms: find(KEY_WINDOW).map_or_else(|| window_of(DEFAULT_WINDOW), window_of)?,
-        filter,
+        window_ms: window_of(raw.window.as_deref().unwrap_or(DEFAULT_WINDOW))?,
+        filter: Filter {
+            machine,
+            dataset: raw.dataset.as_deref().map(dataset_of).transpose()?,
+            text: raw.text.as_deref().map(text_of).transpose()?,
+        },
         cursor,
     })
+}
+
+
+/// The query of the GET, with the keys of `KEYS` only: a text or a source is `BadRequest` there, because a URL stays in histories and logs.
+pub fn parse_query(raw: Option<&str>) -> Result<EventsQuery, EventsError> {
+    let pairs = split_pairs(raw.unwrap_or(""))?;
+    let find = |key: &str| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).to_owned());
+    query_of(&SearchBody {
+        window: find(KEY_WINDOW),
+        host: find(KEY_HOST),
+        ip: find(KEY_IP),
+        cursor: find(KEY_CURSOR),
+        ..SearchBody::default()
+    })
+}
+
+
+/// The body of the POST: one JSON object with the keys of `SearchBody`, none repeated; the serde error is dropped (it repeats the caller's text).
+pub fn parse_search(body: &[u8]) -> Result<EventsQuery, EventsError> {
+    serde_json::from_slice::<SearchBody>(body)
+        .map_err(|_source| EventsError::BadRequest)
+        .and_then(|raw| query_of(&raw))
 }
 
 
@@ -599,14 +693,22 @@ pub fn next_page(cursor: &Cursor, shown: &[i64], more: bool, tie_cap: u32) -> Pa
 
 /// The one statement: the tenant, the window and the filter as typed parameters (none of the filter's text is formatted in), only the typed skip, the pins before `FORMAT`.
 pub fn statement(filter: &Filter, skip: u32) -> String {
-    let (prewhere, upper, clause, first_order) = match filter {
-        Filter::None => ("", UPPER_CLAUSE, "", ""),
-        Filter::Host(_) => (HOST_PREWHERE, UPPER_CLAUSE, "", ""),
-        Filter::Ip(_) => ("", IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
+    let (host, upper, address, first_order) = match filter.machine {
+        None => (None, UPPER_CLAUSE, "", ""),
+        Some(Machine::Host(_)) => (Some(HOST_CLAUSE), UPPER_CLAUSE, "", ""),
+        Some(Machine::Ip(_)) => (None, IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
     };
+    let first: Vec<&str> = host.into_iter().chain(filter.dataset.as_ref().map(|_name| DATASET_CLAUSE)).collect();
+    let prewhere = if first.is_empty() {
+        String::new()
+    } else {
+        format!("\nPREWHERE {}", first.join(" AND "))
+    };
+    let text = filter.text.as_ref().map_or("", |_searched| TEXT_CLAUSE);
     let pins = pin_clause(&read_pins(filter), FETCH_ROWS);
     format!(
-        "{SELECT_LIST}{prewhere}{WHERE_CLAUSE}{upper}{clause}\nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}"
+        "{SELECT_LIST}{prewhere}{WHERE_CLAUSE}{upper}{address}{text}\
+        \nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}"
     )
 }
 
@@ -710,13 +812,13 @@ pub fn parse_body(bytes: &[u8]) -> Result<Vec<EventView>, EventsError> {
 /// Rows inside the window and in order: by time, or for an `ip` read by receipt with device times up to `IP_SKEW_MS` ahead.
 pub fn in_order(rows: &[EventView], cursor: &Cursor, filter: &Filter) -> bool {
     let pairs = || rows.iter().zip(rows.iter().skip(1));
-    match filter {
-        Filter::Ip(_) => cursor.before_ms.checked_add(IP_SKEW_MS).is_some_and(|upper| {
+    match filter.machine {
+        Some(Machine::Ip(_)) => cursor.before_ms.checked_add(IP_SKEW_MS).is_some_and(|upper| {
             rows.iter()
                 .all(|row| (cursor.from_ms..=upper).contains(&row.time_ms) && (cursor.from_ms..=cursor.before_ms).contains(&row.ingested_ms))
                 && pairs().all(|(newer, older)| newer.ingested_ms >= older.ingested_ms)
         }),
-        Filter::None | Filter::Host(_) => {
+        None | Some(Machine::Host(_)) => {
             rows.iter().all(|row| (cursor.from_ms..=cursor.before_ms).contains(&row.time_ms))
                 && pairs().all(|(newer, older)| newer.time_ms >= older.time_ms)
         }
@@ -747,12 +849,13 @@ impl From<RunError> for EventsError {
 }
 
 
-/// A host name over `MAX_HOST_BYTES` is `BadRequest` before any I/O: `ureq` panics on a URL that is too long.
-pub fn check_host_length(filter: &Filter) -> Result<(), EventsError> {
-    match filter {
-        Filter::Host(name) if name.len() > MAX_HOST_BYTES => Err(EventsError::BadRequest),
-        Filter::None | Filter::Host(_) | Filter::Ip(_) => Ok(()),
-    }
+/// A host name, source or text over its bound is `BadRequest` before any I/O: `ureq` panics on a URL that is too long.
+pub fn check_lengths(filter: &Filter) -> Result<(), EventsError> {
+    let host_fits = !matches!(&filter.machine, Some(Machine::Host(name)) if name.len() > MAX_HOST_BYTES);
+    let fits = |part: &Option<String>, most: usize| part.as_ref().is_none_or(|value| value.len() <= most);
+    (host_fits && fits(&filter.dataset, MAX_DATASET_BYTES) && fits(&filter.text, MAX_TEXT_BYTES))
+        .then_some(())
+        .ok_or(EventsError::BadRequest)
 }
 
 
@@ -766,15 +869,15 @@ pub fn read_events(
     budget: &dyn Fn() -> Duration,
 ) -> Result<Vec<EventView>, EventsError> {
     let scope = tenant_scope(tenant).map_err(|_source| EventsError::Tenant)?;
-    check_host_length(&request.filter)?;
+    check_lengths(&request.filter)?;
     let upper_ms = request.cursor.before_ms.checked_add(IP_SKEW_MS).ok_or(EventsError::Clock)?.to_string();
     check_profile(agent, settings, password, &limits(), left_of(budget)?)?;
     let from_ms = request.cursor.from_ms.to_string();
     let before_ms = request.cursor.before_ms.to_string();
-    let filter_params: Vec<(&str, &str)> = match &request.filter {
-        Filter::None => Vec::new(),
-        Filter::Host(name) => vec![(KEY_HOST, name.as_str())],
-        Filter::Ip(address) => vec![(KEY_IP, address.as_str()), (KEY_UPPER, upper_ms.as_str())],
+    let machine_params: Vec<(&str, &str)> = match &request.filter.machine {
+        None => Vec::new(),
+        Some(Machine::Host(name)) => vec![(KEY_HOST, name.as_str())],
+        Some(Machine::Ip(address)) => vec![(KEY_IP, address.as_str()), (KEY_UPPER, upper_ms.as_str())],
     };
     let params: Vec<(&str, &str)> = [
         ("tenant", tenant_of(&scope)),
@@ -782,7 +885,9 @@ pub fn read_events(
         ("before_ms", before_ms.as_str()),
     ]
     .into_iter()
-    .chain(filter_params)
+    .chain(machine_params)
+    .chain(request.filter.dataset.as_deref().map(|name| (KEY_DATASET, name)))
+    .chain(request.filter.text.as_deref().map(|searched| (KEY_TEXT, searched)))
     .collect();
     let text = statement(&request.filter, request.cursor.skip);
     let response = post_statement(agent, settings, password, &text, &params, &WAIT_FOR_END, left_of(budget)?)?;

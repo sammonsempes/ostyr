@@ -12,6 +12,7 @@ use hunt_packs::run::{
 use metric_alerts::fetch::agent_for;
 use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
@@ -626,8 +627,10 @@ fn a_profile_database_is_refused_unless_the_reader_names_that_database() -> Test
     };
     let named_server = check_only(named.try_clone()?, OK, "", body.into_bytes());
     let agent = agent_for(&config)?;
-    let accepted = run_pack(&agent, &config, PASSWORD, &pack(), "acme", NOW, LONG);
-    assert!(!matches!(accepted, Err(RunError::ReaderProfileChanged(_))), "{accepted:?}");
+    let asked = Cell::new(false);
+    let only_the_check = || if asked.replace(true) { Duration::ZERO } else { LONG };
+    let accepted = execute_pack_timed(&agent, &config, PASSWORD, &pack(), "acme", NOW, &only_the_check);
+    assert!(matches!(accepted, Err(RunError::Failed(InsertClass::Timeout))), "{accepted:?}");
     named_server.join().map_err(|_| "server thread")??;
     Ok(())
 }
