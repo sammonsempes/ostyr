@@ -706,6 +706,7 @@ async fn local_file_failures_are_named_io_errors() -> TestResult {
     let directory = FetchPlatform {
         open_dir: null_dir,
         create_file: real_temp_file,
+        free_bytes: small_free,
         ..unix_platform()
     };
     let directory_sync = failure(run_with(&rig, &directory).await?)?;
