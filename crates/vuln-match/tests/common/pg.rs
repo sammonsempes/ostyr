@@ -13,7 +13,7 @@ pub const PG_PASSWORD: &str = "p";
 pub fn scanning() -> Handler {
     Arc::new(|sql| {
         if sql.contains("vuln_scan_store(") {
-            Reply::Rows(vec![["1", "0", "0", "0", "0", "0", "0"].map(str::to_owned).to_vec()])
+            Reply::Rows(vec![["1", "0", "0", "0", "0", "0", "0", "0"].map(str::to_owned).to_vec()])
         } else if sql.contains("jsonb_to_recordset($2") {
             Reply::Rows(vec![vec!["1".to_owned()]])
         } else {
