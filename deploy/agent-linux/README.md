@@ -105,7 +105,28 @@ In every case, run the same command again: it repairs both.
 - runs `suricata-update --fail` (ET Open, a network fetch) only while `/var/lib/suricata/rules/suricata.rules` holds no `msg:"ET " rule; a failed fetch, or a written file with no ET rule (suricata-update 1.3.0 exits 0 on a refused fetch and writes the built-in rules), is a named error, the file is removed and the next run fetches again (`suricata-update` 1.2.1 of Debian 11 has no `--fail`: it is called without, and a fetch that failed is seen by the missing ET rule); enables and (re)starts `suricata.service` when the file changed, this run fetched new rules, the rules file is newer than the service start, it is not active, or `suricata.yaml` is newer than the service's `ActiveEnterTimestamp` (or that time is unreadable); a second concurrent run is refused by an `flock` on `/run/ostyr-suricata/lock` (a directory created 0700 root, the lock 0600; an existing one with another owner or mode is refused by name); sets an existing `eve.json` to `0640 root:root`;
 - appends `suricata: {enabled: true, eve_path: /var/log/suricata/eve.json}` to `/etc/ostyr/linux.yaml` when it has no `suricata` key (plain or quoted); `linux.yaml` and `suricata.yaml` keep their owner and mode; an operator's section is kept as it is (the script prints that it was kept, check its `eve_path`). The agent applies the change by live reload, no restart.
 
-Suricata keeps running as root. A rerun changes nothing. A later `install.sh` with a bundle carries the `suricata` section over byte for byte. The service also restarts when the rules file is newer than `ActiveEnterTimestamp` (a restart that failed after a fetch). Debian and Ubuntu only (apt). It does not run on a stock Rocky or RHEL host with the EPEL package: Suricata is in `/usr/sbin` there and runs under its own account, whose `eve.json` the agent refuses; EPEL's own logrotate rule already renames the file. Tests (by hand, as root): `tests/suricata-test.sh` and `tests/suricata-test.sh mutants`.
+Suricata keeps running as root. A rerun changes nothing. A later `install.sh` with a bundle carries the `suricata` section over byte for byte. The service also restarts when the rules file is newer than `ActiveEnterTimestamp` and than the date of the last good refresh (a restart that failed after a fetch); a daily refresh causes no restart. Debian and Ubuntu only (apt). It does not run on a stock Rocky or RHEL host with the EPEL package: Suricata is in `/usr/sbin` there and runs under its own account, whose `eve.json` the agent refuses; EPEL's own logrotate rule already renames the file. Tests (by hand, as root): `tests/suricata-test.sh` and `tests/suricata-test.sh mutants`.
+
+It also writes into `suricata.yaml` that a rule may not run Lua, name a file outside the rules directory or write a data set (`security.lua.allow-rules`, `datasets.rules.allow-absolute-filenames` and `allow-write`, all `false`). Suricata 6 (Debian 11) does not know these settings: there the daily refresh refuses a Lua rule itself, and a data set of a rule may name an absolute path.
+
+### The rules, refreshed every day (R01AV8A)
+
+`suricata.sh` installs `/usr/local/sbin/ostyr-suricata-rules`, `ostyr-suricata-rules.service` and `ostyr-suricata-rules.timer`. Once a day, at a random moment of the first four hours (or at the next start of a machine that was off), root downloads the rules with `suricata-update`, from the sources configured on the machine: without any, Emerging Threats Open at `https://rules.emergingthreats.net`. By hand: `sudo systemctl start ostyr-suricata-rules.service`, then `journalctl -u ostyr-suricata-rules`.
+
+- **The new rules are taken only if** the download succeeded, no rule runs Lua, `suricata -T` accepts them, at least one ET rule is on, and at least half as many ET rules are on as before. Suricata then loads them without a restart, and its log must say that it loaded at least half of them. Otherwise the old rules are put back (and loaded again), the service is `failed` with its reason in the journal, and the next day tries again. A run that was cut is repaired by the next one.
+- **The date of the last good refresh** is in `/var/lib/ostyr-suricata-rules/updated` (seconds since 1970). It moves only when rules were downloaded and loaded.
+- **You switched off more than half on purpose**: `sudo touch /var/lib/ostyr-suricata-rules/accept-fewer && sudo systemctl start ostyr-suricata-rules.service`. It counts for the next good refresh only.
+- **What protects the download**: TLS only. The MD5 beside the archive comes from the same server, and `suricata-update` takes an archive whose MD5 differs. Whoever controls the source chooses the rules; the job itself can write only in `/var/lib/suricata` and its own directories. The very first download, made by `suricata.sh` when no ET rule is there, runs without this protection.
+- **Behind a proxy**: `sudo systemctl edit ostyr-suricata-rules.service`, with `[Service]` and `Environment=https_proxy=http://<proxy>:<port>`.
+- **Another timer or cron job that runs `suricata-update`** is named by `suricata.sh` and left alone. Without `suricata-update`, no refresh and no list below are installed; one warning says so.
+
+### Rules that are left out: `SURICATA STREAM` (R01AZ5)
+
+One large upload gave tens of thousands of alerts such as `SURICATA STREAM Packet with invalid ack`, and the real alerts came a quarter of an hour late. These rules describe the state of a connection, not an attack. `suricata.sh` adds one line to `/etc/suricata/disable.conf`, the list of `suricata-update`; your own lines stay. The other rules of the engine (`SURICATA TLS`, `HTTP`, ...) stay on.
+
+- **What is lost**: an attack on the order of the packets, made to hide from the sensor, is no longer named.
+- **To have them back**: write `re:msg:"SURICATA STREAM` into `/etc/suricata/enable.conf` and start `ostyr-suricata-rules.service`. That list is applied after ours, and a rerun of `suricata.sh` leaves it alone. Do not delete our line instead: the next run adds it again.
+- If your `/etc/suricata/update.yaml` names another file as `disable-conf`, our line is not read: copy it there. `suricata.sh` then prints that `SURICATA STREAM` rules are on.
 
 ### Log rotation (R01CL3H)
 
@@ -122,9 +143,9 @@ The package's rule `/etc/logrotate.d/suricata` copies and truncates `eve.json`: 
 
 `sudo deploy/agent-linux/suricata.sh --uninstall`
 
-- **Removed**: `/etc/logrotate.d/ostyr-suricata` (the package's rule covers `eve.json` again at the next run), the `suricata` section of `/etc/ostyr/linux.yaml` when it is byte for byte the three lines the script writes (the agent applies it by live reload), and the temporary files a killed run left in `/etc/suricata` and `/etc/ostyr`.
+- **Removed**: `/etc/logrotate.d/ostyr-suricata` (the package's rule covers `eve.json` again at the next run), the `suricata` section of `/etc/ostyr/linux.yaml` when it is byte for byte the three lines the script writes (the agent applies it by live reload), the daily refresh (its timer, service, program and `/var/lib/ostyr-suricata-rules`), our line of `/etc/suricata/disable.conf` (the file too when nothing else is in it), and the temporary files a killed run left.
 - **Kept**: the `suricata` package, its rules, its logs, the running service, `suricata.yaml` as it is now and `suricata.yaml.ostyr-orig`. The script prints the command that puts the old configuration back (it drops every change made since) and the one that stops Suricata. A `suricata` section you changed is kept and named. So is a file like `.linux.yaml.backup`, whose name could be a temporary one but is more likely yours.
-- **Refused, nothing changed**: a symbolic link, a directory, a file with a second name, of another owner or writable by others at one of these paths; another `suricata.sh` that runs.
+- **Refused, nothing changed**: a symbolic link, a directory, a file with a second name, of another owner or writable by others at one of these paths; another `suricata.sh`, or a refresh of the rules, that runs.
 - `/etc/ostyr/linux.yaml` may be gone already. A run that was cut is finished by the same command. A second run says `nothing to remove` and ends 0. `/run/ostyr-suricata` holds the lock and goes at the next boot.
 
 ## Decoy files (R01F3B)

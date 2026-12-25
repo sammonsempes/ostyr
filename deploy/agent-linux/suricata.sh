@@ -9,6 +9,8 @@
 # The service also restarts when this run wrote a new rules file (the running Suricata would not load it), or when the rules file is newer than the service start (a restart that failed after an earlier fetch).
 # R01CL3H: /etc/logrotate.d/ostyr-suricata renames eve.json (the package's rule copies and truncates it, which loses alerts); an operator's rule wins and is named.
 # R01IN5D: on Debian 11 default-rule-path is not where suricata-update writes: the entry suricata.rules of rule-files then becomes the absolute path, nothing else changes.
+# R01AV8A: ostyr-suricata-rules.timer refreshes the rules every day (the job: rules_job_text). The rights of a rule are pinned in suricata.yaml (pin_rule_rights).
+# R01AZ5: one line in /etc/suricata/disable.conf turns the SURICATA STREAM rules off: one large upload made 61 700 of these lines, and the alerts of attacks waited behind them.
 # --uninstall removes what this script placed (the table REMOVED, and its own section of linux.yaml), never the package, its rules, its logs or suricata.yaml.
 # A rerun changes nothing. AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the test only. The EVE content is never read or printed here.
 set -euo pipefail
@@ -55,6 +57,18 @@ readonly PACKAGE_RULE="$LOGROTATE_DIR/suricata"
 readonly PACKAGE_RULE_TEXT=/etc/logrotate.d/suricata
 readonly LOG_RULE="$LOGROTATE_DIR/ostyr-suricata"
 readonly LOG_RULE_PATTERN='^rotating pattern: /var/log/suricata/eve[.]json +weekly .*[(]14 rotations[)]'
+readonly UNIT_DIR="$DEST/etc/systemd/system"
+readonly JOB_DIR="$DEST/usr/local/sbin"
+readonly JOB="$JOB_DIR/ostyr-suricata-rules"
+readonly JOB_SERVICE=ostyr-suricata-rules.service
+readonly JOB_TIMER=ostyr-suricata-rules.timer
+readonly STATE_DIR="$DEST/var/lib/ostyr-suricata-rules"
+readonly UPDATED_FILE="$STATE_DIR/updated"
+readonly RULES_COPY="$STATE_DIR/previous.rules"
+readonly DISABLE_LIST="$CONF_DIR/disable.conf"
+readonly DISABLE_LIST_BYTES=1048576
+readonly STREAM_LINE='re:msg:"SURICATA STREAM\s'
+readonly STREAM_LINE_RE='^re:msg:"SURICATA STREAM\\s$'
 readonly RANDOM_RE='[A-Za-z0-9]{6}'
 # The one table of what --uninstall removes: a directory, then the expression of the whole name. The first line is what a run places, the others what a killed run leaves.
 readonly REMOVED=(
@@ -64,11 +78,18 @@ readonly REMOVED=(
     "$CONF_DIR" 'suricata[.]yaml[.]ostyr-orig[.]new'
     "$AGENT_CONF_DIR" "[.]ostyr-suricata[.]$RANDOM_RE"
     "$AGENT_CONF_DIR" "[.]linux[.]yaml[.]$RANDOM_RE"
+    "$CONF_DIR" "[.]disable[.]conf[.]$RANDOM_RE"
+    "$UNIT_DIR" 'ostyr-suricata-rules[.](service|timer)'
+    "$JOB_DIR" 'ostyr-suricata-rules'
+    "$STATE_DIR" '(updated|previous[.]rules)([.]new)?|accept-fewer'
+    "${RULES_FILE%/*}" 'suricata[.]rules[.]ostyr-new'
+    "$DEST/var/lib/systemd/timers" 'stamp-ostyr-suricata-rules[.]timer'
 )
 # An ending of one kind of character (.linux.yaml.backup, .linux.yaml.202612) is more likely the owner's than one of mktemp (1 in 90): kept and named.
 readonly OWNER_NAME_RE='.*/[.][a-z.-]+[.]([a-z]{6}|[A-Z]{6}|[0-9]{6})([.]update)?'
 temporary_files=()
 rules_fetched=false
+list_changed=false
 MADE_TEMPORARY=""
 
 fail() {
@@ -126,6 +147,13 @@ place_agent_conf() {
     mv -fT "$1" "$AGENT_CONF"
 }
 
+# place_list <new content>: disable.conf by a rename, with the owner and the mode it had.
+place_list() {
+    chmod "$(stat -c %a "$DISABLE_LIST")" "$1"
+    chown "$(stat -c %u:%g "$DISABLE_LIST")" "$1"
+    mv -fT "$1" "$DISABLE_LIST"
+}
+
 # own_files [find test...]: the paths of REMOVED that exist, one per line (no expression admits a newline).
 own_files() {
     local i
@@ -150,6 +178,30 @@ agent_section() {
     ' "$AGENT_CONF"
 }
 
+# remove_stream_line: our line of disable.conf, and the file when nothing else is in it. A list that had no newline at its end gets none back.
+remove_stream_line() {
+    make_temporary "$CONF_DIR" disable.conf
+    if [ -n "$(tail -c 1 "$DISABLE_LIST")" ] && [ "$(tail -n 1 "$DISABLE_LIST")" = "$STREAM_LINE" ]; then
+        head -c "-$((${#STREAM_LINE} + 1))" "$DISABLE_LIST" >"$MADE_TEMPORARY"
+    else
+        sed "/$STREAM_LINE_RE/d" "$DISABLE_LIST" >"$MADE_TEMPORARY"
+    fi
+    if [ -s "$MADE_TEMPORARY" ]; then place_list "$MADE_TEMPORARY"; else rm -f -- "$DISABLE_LIST" "$MADE_TEMPORARY"; fi
+    echo "removed: the line of the SURICATA STREAM rules in $DISABLE_LIST (they come back at the next suricata-update)"
+}
+
+# remove_job: the timer first, so that nothing starts while the files go. A copy of the rules is there only when a refresh was cut: it is the good one.
+remove_job() {
+    if [ -x "$SYSTEMCTL_PROGRAM" ] && is_present "$UNIT_DIR/$JOB_TIMER"; then
+        "$SYSTEMCTL_PROGRAM" disable --now "$JOB_TIMER" >/dev/null 2>&1 || fail "systemctl disable --now $JOB_TIMER failed"
+    fi
+    if [ -f "$RULES_COPY" ] && [ -d "${RULES_FILE%/*}" ]; then
+        cp -p "$RULES_COPY" "$RULES_FILE.ostyr-new"
+        mv -fT "$RULES_FILE.ostyr-new" "$RULES_FILE"
+        echo "a refresh of the rules was cut: the rules from before it are back in $RULES_FILE"
+    fi
+}
+
 # name_kept <section> <files that may be the owner's>
 name_kept() {
     local path
@@ -164,7 +216,7 @@ name_kept() {
 
 # Everything is checked before the first change. No step depends on another: a run that was cut is finished by the same command.
 uninstall_all() {
-    local i path found unsure section=absent
+    local i path found unsure section=absent stream_line=false units=false
     for ((i = 0; i < ${#REMOVED[@]}; i += 2)); do
         if is_present "${REMOVED[i]}"; then check_root_dir "${REMOVED[i]}"; fi
     done
@@ -175,8 +227,15 @@ uninstall_all() {
         check_root_file "$AGENT_CONF"
         section="$(agent_section)"
     fi
+    if [ -f "$DISABLE_LIST" ] && grep -aqxF "$STREAM_LINE" "$DISABLE_LIST"; then
+        check_root_file "$DISABLE_LIST"
+        stream_line=true
+    fi
+    if grep -q "^$UNIT_DIR/" <<<"$found"; then units=true; fi
+    remove_job
+    if [ "$stream_line" = true ]; then remove_stream_line; fi
     case "$section" in
-        absent | other) [ -n "$found" ] || echo "suricata: nothing to remove" ;;
+        absent | other) [ -n "$found" ] || [ "$stream_line" = true ] || echo "suricata: nothing to remove" ;;
         *)
             make_temporary "$AGENT_CONF_DIR" linux.yaml
             sed "$section,$((section + AGENT_SECTION_LINES - 1))d" "$AGENT_CONF" >"$MADE_TEMPORARY"
@@ -190,6 +249,8 @@ uninstall_all() {
         rm -f -- "$path"
         echo "removed: $path"
     done
+    if [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then rmdir --ignore-fail-on-non-empty -- "$STATE_DIR"; fi
+    if [ "$units" = true ] && [ -x "$SYSTEMCTL_PROGRAM" ]; then "$SYSTEMCTL_PROGRAM" daemon-reload || fail "systemctl daemon-reload failed"; fi
     found="$(own_files ! -regex "$OWNER_NAME_RE")"
     [ -z "$found" ] || fail "still there: $found"
     name_kept "$section" "$unsure"
@@ -204,7 +265,7 @@ refuse_link "$LOCK_FILE"
 if [ ! -e "$LOCK_FILE" ]; then (umask 077 && : >"$LOCK_FILE"); fi
 { [ -f "$LOCK_FILE" ] && [ "$(stat -c %u:%a "$LOCK_FILE")" = "0:600" ]; } || fail "$LOCK_FILE is not a regular file owned by root with mode 600"
 exec 9>>"$LOCK_FILE"
-"$FLOCK_PROGRAM" -n 9 || fail "another suricata.sh run holds the lock $LOCK_FILE (a run that stopped earlier may already have installed suricata)"
+"$FLOCK_PROGRAM" -n 9 || fail "another suricata.sh run, or a refresh of the rules, holds the lock $LOCK_FILE: run again in some minutes (a run that stopped earlier may already have installed suricata)"
 if [ "$uninstall" = true ]; then
     uninstall_all
     exit 0
@@ -222,6 +283,35 @@ check_root_dir "$CONF_DIR"
 check_root_file "$CONF"
 refuse_link "$LOG_DIR"
 refuse_link "$EVE_FILE"
+
+# leave_out_stream_rules: before any fetch. The list is the owner's: one line at its end, nothing else.
+leave_out_stream_rules() {
+    if ! is_present "$DISABLE_LIST"; then
+        make_temporary "$CONF_DIR" disable.conf
+        printf '%s\n' "$STREAM_LINE" >"$MADE_TEMPORARY"
+        chmod 0644 "$MADE_TEMPORARY"
+        mv -fT "$MADE_TEMPORARY" "$DISABLE_LIST"
+        list_changed=true
+        return 0
+    fi
+    check_root_file "$DISABLE_LIST"
+    [ "$(stat -c %s "$DISABLE_LIST")" -le "$DISABLE_LIST_BYTES" ] || fail "$DISABLE_LIST is larger than $DISABLE_LIST_BYTES bytes, nothing is changed"
+    if grep -aqxF "$STREAM_LINE" "$DISABLE_LIST"; then return 0; fi
+    make_temporary "$CONF_DIR" disable.conf
+    if [ -n "$(tail -c 1 "$DISABLE_LIST")" ]; then
+        { cat "$DISABLE_LIST"; printf '\n%s' "$STREAM_LINE"; } >"$MADE_TEMPORARY"
+    else
+        { cat "$DISABLE_LIST"; printf '%s\n' "$STREAM_LINE"; } >"$MADE_TEMPORARY"
+    fi
+    place_list "$MADE_TEMPORARY"
+    list_changed=true
+}
+
+if [ -x "$SURICATA_UPDATE_PROGRAM" ]; then
+    leave_out_stream_rules
+else
+    echo "warning: $SURICATA_UPDATE_PROGRAM is missing: no daily refresh of the rules is installed, and the SURICATA STREAM rules are left as they are" >&2
+fi
 
 render_conf() {
     awk -v iface="$interface" '
@@ -318,7 +408,36 @@ name_rules_file() {
     new_conf="$MADE_TEMPORARY"
 }
 
+# pin_block <section> <child> <lines>: in suricata.yaml, the lines are the only allow-* ones of <section>: <child>:. What is missing is added.
+pin_block() {
+    make_temporary "$CONF_DIR" suricata.yaml
+    awk -v section="$1:" -v child="  $2:" -v lines="$3" '
+        function starts(text) { return substr($0, 1, length(text)) == text }
+        FNR == 1 { pass++ }
+        /^[^ #]/ { in_section = starts(section); in_child = 0 }
+        in_section && /^  [^ #]/ { in_child = starts(child) }
+        pass == 1 { if (in_section) has_section = 1; if (in_child) has_child = 1; next }
+        in_child && /^    allow-(absolute-filenames|write|rules)[ \t]*:/ { next }
+        { print }
+        in_section && starts(section) && !has_child { print child; print lines }
+        in_child && starts(child) { print lines }
+        END { if (!has_section) { print section; print child; print lines } }' "$new_conf" "$new_conf" >"$MADE_TEMPORARY"
+    new_conf="$MADE_TEMPORARY"
+}
+
+# pin_rule_rights: root loads rules from the network every day. A rule runs no Lua, names no absolute path and writes no file. Suricata itself says whether it read that.
+pin_rule_rights() {
+    local dump key
+    pin_block datasets rules $'    allow-absolute-filenames: false\n    allow-write: false'
+    pin_block security lua '    allow-rules: false'
+    dump="$("$SURICATA_PROGRAM" --dump-config -c "$new_conf" 2>/dev/null)" || dump=""
+    for key in datasets.rules.allow-absolute-filenames datasets.rules.allow-write security.lua.allow-rules; do
+        grep -qxF "$key = false" <<<"$dump" || fail "Suricata does not read $key = false from the new configuration, $CONF is unchanged"
+    done
+}
+
 name_rules_file
+pin_rule_rights
 if ! grep -Eq '^[^#]*suricata[.]rules' "$new_conf"; then
     echo "warning: rule-files of $CONF does not name $RULES_NAME: the ET Open rules in $RULES_TEXT may not be loaded" >&2
 fi
@@ -364,9 +483,14 @@ file_newer_than_service() {
     [ "$(stat -c %Y "$1")" -gt "$started_epoch" ]
 }
 
+# The daily job reloads the rules without a restart, and its date file is then the newer one.
+rules_not_loaded() {
+    file_newer_than_service "$RULES_FILE" && ! [ "$UPDATED_FILE" -nt "$RULES_FILE" ]
+}
+
 if [ -x "$SYSTEMCTL_PROGRAM" ]; then
     "$SYSTEMCTL_PROGRAM" enable "$SERVICE_NAME" >/dev/null 2>&1 || fail "systemctl enable $SERVICE_NAME failed"
-    if [ "$conf_changed" = true ] || [ "$rules_fetched" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || file_newer_than_service "$CONF" || file_newer_than_service "$RULES_FILE"; then
+    if [ "$conf_changed" = true ] || [ "$rules_fetched" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$SERVICE_NAME" || file_newer_than_service "$CONF" || rules_not_loaded; then
         "$SYSTEMCTL_PROGRAM" reset-failed "$SERVICE_NAME" || echo "note: systemctl reset-failed $SERVICE_NAME failed" >&2
         "$SYSTEMCTL_PROGRAM" restart "$SERVICE_NAME" || fail "systemctl restart $SERVICE_NAME failed, see journalctl -u suricata"
     fi
@@ -449,4 +573,282 @@ else
     if package_rule_changed; then keep_operator_rule "$PACKAGE_RULE differs from the package's file"; else install_log_rule; fi
 fi
 
+# The job, with fixed paths: AGENT_INSTALL_ROOT is written into its ROOT line at the installation, and its environment changes nothing.
+rules_job_text() {
+    cat <<'JOB' | sed "s#^readonly ROOT=\$#readonly ROOT=$DEST#"
+#!/bin/bash -p
+# Written by suricata.sh: a rerun replaces this file. ostyr-suricata-rules.service runs it once a day; by hand: systemctl start ostyr-suricata-rules.service
+# Order: copy, fetch, look for Lua, suricata -T, count, reload, line of the log, date. The copy is there only while a run is not finished: a run that finds one puts it back first.
+set -euo pipefail
+PATH=/usr/bin:/bin
+export LC_ALL=C
+umask 022
+
+readonly ROOT=
+readonly SYSTEMCTL_PROGRAM="$ROOT/usr/bin/systemctl"
+readonly SURICATA_UPDATE_PROGRAM="$ROOT/usr/bin/suricata-update"
+readonly SURICATA_PROGRAM="$ROOT/usr/bin/suricata"
+readonly SLEEP_PROGRAM="$ROOT/usr/bin/sleep"
+readonly FLOCK_PROGRAM=/usr/bin/flock
+readonly RULES_DIR="$ROOT/var/lib/suricata/rules"
+readonly RULES="$RULES_DIR/suricata.rules"
+readonly CONF="$ROOT/etc/suricata/suricata.yaml"
+readonly LOG="$ROOT/var/log/suricata/suricata.log"
+readonly STATE_DIR="$ROOT/var/lib/ostyr-suricata-rules"
+readonly COPY="$STATE_DIR/previous.rules"
+readonly UPDATED="$STATE_DIR/updated"
+readonly ACCEPT="$STATE_DIR/accept-fewer"
+readonly LOCK_DIR="$ROOT/run/ostyr-suricata"
+readonly LOCK_SECONDS=60
+readonly LOAD_ATTEMPTS=60
+readonly LOAD_PAUSE_SECONDS=5
+readonly SHOWN_LINES=5
+readonly SHOWN_BYTES=300
+readonly ON='^(alert|drop|reject|pass) '
+# An option of a rule ends with a semicolon that no backslash precedes: a text in a rule that only names Lua is not one.
+readonly LUA_RE='^[^#]([^(]*[(]|.*[^\];)[[:space:]]*lua(jit)?[[:space:]]*:'
+# The whole start of a line of Suricata 6 or 7: the text of a downloaded rule, quoted in an error line, cannot pass for one.
+readonly LOG_START='^(\[[0-9]+ - [A-Za-z0-9#._-]+\] [0-9: -]+ (Info|Notice): detect: |[0-9/]+ -- [0-9:]+ - <(Info|Notice)> - )'
+loaded=0
+touched=false
+
+fail() {
+    echo "suricata rules: $1" >&2
+    exit 1
+}
+
+check_dir() {
+    { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" -eq 0 ] && [ $((8#$(stat -c %a "$1") & 8#022)) -eq 0 ]; } || fail "$1 is not a root directory closed to group and other writes"
+}
+
+check_file() {
+    { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u %h' "$1")" = "0 1" ]; } || fail "$1 is not a regular root-owned file with one link"
+}
+
+# copy_whole <from> <to> <temporary name>: the name <to> is the old file or the whole new one, also after a power cut.
+copy_whole() {
+    rm -f -- "$3"
+    cp -p -- "$1" "$3"
+    sync -- "$3"
+    mv -fT -- "$3" "$2"
+    sync -- "${2%/*}"
+}
+
+count_lines() {
+    if [ -f "$2" ]; then grep -acE "$1" "$2" || true; else echo 0; fi
+}
+
+# reload_state <size of the log before>: nothing, "started", or "done <rules loaded>" for the first whole reload after that size. A log that shrank was rotated.
+reload_state() {
+    local from="$1"
+    [ -f "$LOG" ] || return 0
+    if [ "$(stat -c %s "$LOG")" -lt "$from" ]; then from=0; fi
+    tail -c "+$((from + 1))" "$LOG" | { grep -aE "$LOG_START(rule reload (starting|complete)|[0-9]+ rule files processed[.] [0-9]+ rules successfully loaded)" || true; } |
+        awk '/rule reload starting/ && !ended { state = "started"; rules = 0 }
+            /successfully loaded/ && state == "started" { rules = $0; sub(/ rules successfully loaded.*/, "", rules); sub(/.* /, "", rules) }
+            /rule reload complete/ && state == "started" { state = "done " rules; ended = 1 }
+            END { print state }'
+}
+
+# load_rules: the exit code of a reload proves nothing, and just after a start Suricata does not take one yet: ask until the log says that one began.
+load_rules() {
+    local size=0 state="" i
+    if [ -f "$LOG" ]; then size="$(stat -c %s "$LOG")"; fi
+    for ((i = 0; i < LOAD_ATTEMPTS; i++)); do
+        if [ -z "$state" ]; then "$SYSTEMCTL_PROGRAM" reload suricata.service >/dev/null 2>&1 || true; fi
+        state="$(reload_state "$size")"
+        if [ "${state%% *}" = "done" ]; then
+            loaded="${state#* }"
+            return 0
+        fi
+        "$SLEEP_PROGRAM" "$LOAD_PAUSE_SECONDS"
+    done
+    return 1
+}
+
+# keep_old <reason>: the old rules back in the file, and in Suricata when it may run others. The copy stays until they are.
+keep_old() {
+    if [ -f "$COPY" ]; then copy_whole "$COPY" "$RULES" "$RULES.ostyr-new"; else rm -f -- "$RULES"; fi
+    if [ "$touched" = true ]; then load_rules || fail "$1; the old rules are back in the file, but Suricata did not say that it loaded them"; fi
+    rm -f -- "$COPY"
+    fail "$1; the old rules are kept"
+}
+
+# The last lines of suricata-update, bounded, without the addresses: the one of a paid source holds its key.
+show_output() {
+    tail -n "$SHOWN_LINES" "$work/output" | cut -c "1-$SHOWN_BYTES" | tr -cd '[:print:]\n' | sed -E 's#[a-z]+://[^ ]*#<address>#g' >&2
+}
+
+check_dir "$LOCK_DIR"
+if [ -L "$LOCK_DIR/lock" ]; then fail "$LOCK_DIR/lock is a symbolic link"; fi
+exec 9>>"$LOCK_DIR/lock"
+chmod 0600 "$LOCK_DIR/lock"
+"$FLOCK_PROGRAM" -w "$LOCK_SECONDS" 9 || fail "suricata.sh or another refresh holds the lock since $LOCK_SECONDS seconds"
+check_dir "$STATE_DIR"
+check_dir "$RULES_DIR"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+if [ -e "$COPY" ] || [ -L "$COPY" ]; then
+    check_file "$COPY"
+    echo "suricata rules: a run was cut, the rules from before it are put back"
+    copy_whole "$COPY" "$RULES" "$RULES.ostyr-new"
+    touched=true
+fi
+"$SYSTEMCTL_PROGRAM" is-active --quiet suricata.service || fail "Suricata does not run: nothing is fetched"
+if [ "$touched" = false ] && { [ -e "$RULES" ] || [ -L "$RULES" ]; }; then
+    check_file "$RULES"
+    copy_whole "$RULES" "$COPY" "$COPY.new"
+fi
+previous="$(count_lines "$ON.*msg:\"ET " "$COPY")"
+
+# --now: suricata-update asks the source in each run, not only after 15 minutes; a stored archive that was cut is then fetched again.
+# --no-test: Suricata 6 runs the Lua of a rule while it tests, so its test comes after our look at the rules.
+# suricata-update 1.2.1 (Debian 11) has no --fail and ends 0 on its stored copy when the fetch fails: only its text tells.
+arguments=(--now --no-test)
+if grep -q -e '--fail' <<<"$("$SURICATA_UPDATE_PROGRAM" --help 2>&1)"; then arguments+=(--fail); fi
+if ! "$SURICATA_UPDATE_PROGRAM" "${arguments[@]}" >"$work/output" 2>&1 || grep -aq 'Failed to fetch' "$work/output"; then
+    show_output
+    keep_old "suricata-update failed"
+fi
+
+if grep -aiqE "$LUA_RE" "$RULES"; then keep_old "a rule of the new set runs a Lua program, no such rule is accepted"; fi
+if ! "$SURICATA_PROGRAM" -T -l "$work" -c "$CONF" -S "$RULES" >"$work/output" 2>&1; then
+    show_output
+    keep_old "suricata -T refuses the new set"
+fi
+fetched="$(count_lines "$ON.*msg:\"ET " "$RULES")"
+[ "$fetched" -gt 0 ] || keep_old "the new set holds no ET rule that is on"
+if [ -e "$ACCEPT" ]; then previous=0; fi
+[ $((fetched * 2)) -ge "$previous" ] ||
+    keep_old "the new set holds $fetched ET rules that are on, fewer than half of the $previous before; if you want that: touch $ACCEPT && systemctl start ostyr-suricata-rules.service"
+touched=true
+load_rules || keep_old "no line of this reload in $LOG"
+wanted="$(count_lines "$ON" "$RULES")"
+if [ "$previous" -gt "$wanted" ]; then wanted="$previous"; fi
+{ [ "$loaded" -gt 0 ] && [ $((loaded * 2)) -ge "$wanted" ]; } || keep_old "Suricata loaded $loaded rules, fewer than half of $wanted"
+
+rm -f -- "$COPY" "$ACCEPT" "$UPDATED.new"
+date +%s >"$UPDATED.new"
+chmod 0644 "$UPDATED.new"
+mv -fT -- "$UPDATED.new" "$UPDATED"
+echo "suricata rules: refreshed, $fetched ET rules on, $loaded rules loaded"
+JOB
+}
+
+# strict: suricata-update 1.2.1 and 1.3.0 write a file of the archive outside their directory when its name holds ../ (measured: /etc/cron.d). MemoryMax and LimitFSIZE bound a source that sends for ever.
+job_service_text() {
+    cat <<'UNIT'
+# Written by suricata.sh: a rerun replaces this file.
+[Unit]
+Description=Ostyr: refresh the rules of Suricata
+Wants=network-online.target
+After=network-online.target suricata.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ostyr-suricata-rules
+TimeoutStartSec=15min
+StateDirectory=ostyr-suricata-rules
+StateDirectoryMode=0755
+RuntimeDirectory=ostyr-suricata
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/var/lib/suricata
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+LimitFSIZE=512M
+MemoryMax=3G
+MemorySwapMax=0
+OOMScoreAdjust=500
+Nice=10
+UNIT
+}
+
+job_timer_text() {
+    cat <<'UNIT'
+# Written by suricata.sh: a rerun replaces this file.
+[Unit]
+Description=Ostyr: refresh the rules of Suricata every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+# place_job_file <file> <mode>: the content of standard input, only when it differs. job_changed tells.
+place_job_file() {
+    if is_present "$1"; then check_root_file "$1"; fi
+    make_temporary "$AGENT_CONF_DIR" ostyr-suricata
+    cat >"$MADE_TEMPORARY"
+    chmod "$2" "$MADE_TEMPORARY"
+    if cmp -s "$MADE_TEMPORARY" "$1" && [ "0$(stat -c %a "$1")" = "$2" ]; then return 0; fi
+    mv -fT "$MADE_TEMPORARY" "$1"
+    job_changed=true
+}
+
+name_other_refreshers() {
+    local path
+    for path in "$DEST"/etc/crontab "$DEST"/etc/cron.*/* "$DEST"/var/spool/cron/crontabs/* "$UNIT_DIR"/*.service "$DEST"/usr/lib/systemd/system/*.service; do
+        if [ -f "$path" ] && [ "$path" != "$UNIT_DIR/$JOB_SERVICE" ] && grep -aqw suricata-update "$path"; then echo "note: $path runs suricata-update too: it is left alone"; fi
+    done
+}
+
+install_job() {
+    local job_changed=false
+    check_root_dir "$UNIT_DIR"
+    check_root_dir "$JOB_DIR"
+    if is_present "$STATE_DIR"; then check_root_dir "$STATE_DIR"; fi
+    place_job_file "$JOB" 0755 < <(rules_job_text)
+    place_job_file "$UNIT_DIR/$JOB_SERVICE" 0644 < <(job_service_text)
+    place_job_file "$UNIT_DIR/$JOB_TIMER" 0644 < <(job_timer_text)
+    "$SYSTEMCTL_PROGRAM" daemon-reload || fail "systemctl daemon-reload failed"
+    "$SYSTEMCTL_PROGRAM" enable "$JOB_TIMER" >/dev/null 2>&1 || fail "systemctl enable $JOB_TIMER failed"
+    if [ "$job_changed" = true ] || ! "$SYSTEMCTL_PROGRAM" is-active --quiet "$JOB_TIMER"; then "$SYSTEMCTL_PROGRAM" restart "$JOB_TIMER" || fail "systemctl restart $JOB_TIMER failed"; fi
+    { "$SYSTEMCTL_PROGRAM" is-enabled --quiet "$JOB_TIMER" && "$SYSTEMCTL_PROGRAM" is-active --quiet "$JOB_TIMER"; } || fail "$JOB_TIMER is not enabled and active"
+    echo "rules: refreshed every day by $JOB_TIMER"
+    name_other_refreshers
+}
+
+job_installed=false
+if [ -x "$SURICATA_UPDATE_PROGRAM" ] && [ -x "$SYSTEMCTL_PROGRAM" ]; then
+    install_job
+    job_installed=true
+fi
+
 echo "suricata: interface=$interface alert-only eve=$EVE_PATH_TEXT mode=$EVE_MODE (Suricata keeps running as root, as the agent requires)"
+
+stream_rules_on() {
+    [ -f "$RULES_FILE" ] && grep -aqE '^[^#].*msg:"SURICATA STREAM ' "$RULES_FILE"
+}
+
+refresh_wanted() {
+    [ ! -e "$UPDATED_FILE" ] || { { [ "$list_changed" = true ] || [ "$DISABLE_LIST" -nt "$RULES_FILE" ]; } && stream_rules_on; }
+}
+
+# The last act: the job takes the lock of this script, which must be free. Its failure undoes nothing.
+if [ "$job_installed" = true ] && refresh_wanted; then
+    exec 9>&-
+    echo "rules: a first refresh runs now, 15 minutes at most"
+    if "$SYSTEMCTL_PROGRAM" start "$JOB_SERVICE"; then
+        echo "rules: refreshed and loaded"
+    else
+        echo "warning: the refresh of the rules failed (journalctl -u $JOB_SERVICE): Suricata keeps the rules it has, and the next daily run tries again" >&2
+    fi
+fi
+if stream_rules_on; then
+    echo "note: SURICATA STREAM rules are on: one large upload can delay the alerts that follow it. The next daily run turns them off, unless your enable.conf or update.yaml says otherwise" >&2
+fi

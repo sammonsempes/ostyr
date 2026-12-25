@@ -4,6 +4,8 @@
 # suricata.yaml. R01CL3H: the stub logrotate prints a canned report on stderr, as the real tool does, without our pattern line while the rule is absent, taken from the real tool (3.21; 3.22, whose pattern line differs; 3.19, which lacks ignoreduplicates). FILE_SCRIPT points the checks at a mutated copy, which must fail named checks; `mutants` runs the mutants and expects each to be caught.
 # R01IN5D: the stub suricata reads rule-files as the real one does (6.0.1, 7.0.3, 7.0.10: one missing file refuses the whole test); suricata-debian11.yaml and suricata-debian13.yaml are the
 # files of the packages 1:6.0.1-3+deb11u1 and 1:7.0.10-1+deb13u4 without any comment. CHECK_ONLY runs one named check, FAIL_FAST stops at the first red one. In a lab VM only: an empty prefix in a mutant acts on the real root.
+# R01AV8A, R01AZ5: the stub systemctl runs the installed job as systemd does and answers a reload with the lines of the real log ($HARNESS/log-as: 6.0 or 7.0). The stub suricata-update
+# writes the set in $HARNESS/new-set and reads disable.conf, then enable.conf, as 1.2.1, 1.3.0 and 1.3.4 do. The job is $JOB, as suricata.sh wrote it.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +40,14 @@ readonly CONF="$ROOT/etc/suricata/suricata.yaml"
 readonly AGENT_CONF="$ROOT/etc/ostyr/linux.yaml"
 readonly EVE="$ROOT/var/log/suricata/eve.json"
 readonly CALLS="$HARNESS/calls"
+readonly RULES="$ROOT/var/lib/suricata/rules/suricata.rules"
+readonly STATE="$ROOT/var/lib/ostyr-suricata-rules"
+readonly UNITS="$ROOT/etc/systemd/system"
+readonly JOB="$ROOT/usr/local/sbin/ostyr-suricata-rules"
+readonly LIST="$ROOT/etc/suricata/disable.conf"
+readonly ENABLE_LIST="$ROOT/etc/suricata/enable.conf"
+readonly SURICATA_LOG="$ROOT/var/log/suricata/suricata.log"
+readonly STREAM_LINE='re:msg:"SURICATA STREAM\s'
 readonly RULES_DIR="$ROOT/etc/logrotate.d"
 readonly PACKAGE_RULE="$RULES_DIR/suricata"
 readonly LOG_RULE="$RULES_DIR/ostyr-suricata"
@@ -48,9 +58,12 @@ readonly PATTERN_LINE='rotating pattern: /var/log/suricata/eve.json  weekly (14 
 readonly PATTERN_LINE_322='rotating pattern: /var/log/suricata/eve.json weekly empty log files are not rotated, log files >= 104857600 are rotated earlier, (14 rotations), old logs are removed'
 readonly WARNING_TAIL="Ostyr's rule is not installed; if that rule uses copytruncate, alerts are lost at each rotation and not counted"
 readonly LEFTOVERS=(/etc/suricata/.suricata.yaml.Ab12cd /etc/suricata/.suricata.yaml.Ab12cd.update /etc/suricata/.suricata-test.xY34zz /etc/suricata/suricata.yaml.ostyr-orig.new
-    /etc/ostyr/.ostyr-suricata.Q1w2e3 /etc/ostyr/.linux.yaml.9aB8c7)
+    /etc/ostyr/.ostyr-suricata.Q1w2e3 /etc/ostyr/.linux.yaml.9aB8c7 /etc/suricata/.disable.conf.Zz9xY1 /var/lib/ostyr-suricata-rules/updated.new
+    /var/lib/ostyr-suricata-rules/previous.rules.new /var/lib/ostyr-suricata-rules/accept-fewer /var/lib/suricata/rules/suricata.rules.ostyr-new
+    /var/lib/systemd/timers/stamp-ostyr-suricata-rules.timer)
 readonly OWNER_FILES=(/etc/suricata/.suricata.yaml.Ab12cde /etc/suricata/my.suricata.yaml.Ab12cd /etc/suricata/suricata.yaml.ostyr-orig.new2 /etc/logrotate.d/ostyr-suricata.bak
-    /etc/logrotate.d/my-ostyr-suricata /etc/ostyr/.linux.yaml.old /etc/ostyr/linux.yaml.Ab12cd /etc/ostyr/.linux.yaml.Ab12cd.update /etc/suricata/local.yaml)
+    /etc/logrotate.d/my-ostyr-suricata /etc/ostyr/.linux.yaml.old /etc/ostyr/linux.yaml.Ab12cd /etc/ostyr/.linux.yaml.Ab12cd.update /etc/suricata/local.yaml
+    /etc/systemd/system/my-rules.timer /etc/systemd/system/my-ostyr-suricata-rules.timer /usr/local/sbin/ostyr-suricata-rules.old /etc/suricata/enable.conf)
 readonly UNSURE_FILES=(/etc/suricata/.suricata.yaml.backup /etc/suricata/.suricata.yaml.202612.update /etc/ostyr/.linux.yaml.202612 /etc/ostyr/.linux.yaml.BACKUP)
 # The names of the table, one level below each of its three directories.
 readonly NESTED_FILES=(/etc/logrotate.d/sub/ostyr-suricata /etc/suricata/sub/.suricata.yaml.Ab12cd /etc/ostyr/sub/.linux.yaml.Ab12cd)
@@ -119,7 +132,8 @@ record_package_rule() {
 
 make_root() {
     rm -rf "$ROOT"
-    mkdir -p "$ROOT/etc/suricata" "$ROOT/etc/ostyr" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$RULES_DIR" "$ROOT/var/log/suricata" "$ROOT/sys/class/net/eth0" "$ROOT/var/lib/suricata/rules" "$ROOT/run"
+    mkdir -p "$ROOT/etc/suricata" "$ROOT/etc/ostyr" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$RULES_DIR" "$ROOT/var/log/suricata" "$ROOT/sys/class/net/eth0" "$ROOT/var/lib/suricata/rules" "$ROOT/run" \
+        "$UNITS" "$ROOT/usr/local/sbin" "$ROOT/var/lib/systemd/timers"
     chmod -R 0755 "$ROOT"
     cp "$STOCK" "$CONF"
     chmod 0644 "$CONF"
@@ -128,7 +142,17 @@ make_root() {
     cat >"$ROOT/usr/bin/suricata" <<STUB
 #!/bin/bash
 echo "suricata \$*" >>"$CALLS"
+if [ "\$1" = --dump-config ]; then
+    [ ! -f "$HARNESS/dump-fails" ] || exit 1
+    awk '/^[^ #]/ { top = \$0; sub(/:.*/, "", top); child = "" } /^  [^ #-]/ { child = \$1; sub(/:.*/, "", child) }
+        /^    allow-[a-z-]+: / { key = \$1; sub(/:/, "", key); print top "." child "." key " = " \$2 }' "\$3"
+    exit 0
+fi
 [ ! -f "$HARNESS/t-fails" ] || exit 1
+if [ "\$2" = -l ]; then
+    if [ -f "$HARNESS/new-set-fails" ]; then echo 'E: detect: bad set'; exit 1; fi
+    exit 0
+fi
 status=0
 for file in \$(awk '
     /^default-rule-path:/ { path = \$2; gsub(/"/, "", path) }
@@ -145,21 +169,84 @@ STUB
 #!/bin/bash
 if [ "\$*" = --help ]; then if [ -f "$HARNESS/update-121" ]; then echo '[--no-test] [--no-merge]'; else echo '[--no-test] [--offline] [--fail]'; fi; exit 0; fi
 echo "suricata-update \$*" >>"$CALLS"
-if [ -f "$HARNESS/update-121" ] && [ "\$#" -ne 0 ]; then echo 'suricata-update: error: unrecognized arguments: --fail' >&2; exit 2; fi
+out="$RULES"
+if [ -f "$HARNESS/update-121" ] && [[ "\$*" = *--fail* ]]; then echo 'suricata-update: error: unrecognized arguments: --fail' >&2; exit 2; fi
 if [ -f "$HARNESS/update-fails" ]; then
-    echo 'alert ip any any -> any any (msg:"SURICATA built-in"; sid:1;)' >"$ROOT/var/lib/suricata/rules/suricata.rules"
+    if [ -f "$HARNESS/stored-copy" ]; then
+        echo '<Warning> -- Failed to fetch https://rules.example/SECRET-KEY/x.tar.gz, will use latest cached version: refused'
+        case "\$*" in *--fail*) exit 1 ;; esac
+        exit 0
+    fi
+    echo 'alert ip any any -> any any (msg:"SURICATA built-in"; sid:1;)' >"\$out"
     case "\$*" in *--fail*) exit 1 ;; esac
     exit 0
 fi
-echo 'alert ip any any -> any any (msg:"ET TEST rule"; sid:2;)' >"$ROOT/var/lib/suricata/rules/suricata.rules"
+turn() { # turn <list> <change of a rule that a line of the list matches>
+    [ -f "\$1" ] || return 0
+    mapfile -t lines <"\$1"
+    for line in "\${lines[@]}"; do
+        if [ "\${line#re:}" = "\$line" ]; then continue; fi
+        pattern="\$(sed 's/ *\$//' <<<"\${line#re:}")"
+        for number in \$(grep -anP "\$pattern" "\$out.tmp" | cut -d : -f 1); do sed -i "\${number}\$2" "\$out.tmp"; done
+    done
+}
+if [ -f "$HARNESS/new-set" ]; then cp "$HARNESS/new-set" "\$out.tmp"; else echo 'alert ip any any -> any any (msg:"ET TEST rule"; sid:2;)' >"\$out.tmp"; fi
+turn "$LIST" 's/^alert/# alert/'
+turn "$ENABLE_LIST" 's/^# alert/alert/'
+mv "\$out.tmp" "\$out"
 STUB
     cat >"$ROOT/usr/bin/systemctl" <<STUB
 #!/bin/bash
 echo "systemctl \$*" >>"$CALLS"
+case "\$*" in
+    *ostyr-suricata-rules.timer)
+        case "\$1" in
+            enable) [ -f "$HARNESS/timer-refused" ] || touch "$HARNESS/timer-enabled" ;;
+            restart) [ -f "$HARNESS/timer-refused" ] || touch "$HARNESS/timer-active" ;;
+            disable) rm -f "$HARNESS/timer-enabled" "$HARNESS/timer-active" ;;
+            is-enabled) [ -f "$HARNESS/timer-enabled" ] ;;
+            is-active) [ -f "$HARNESS/timer-active" ] ;;
+        esac
+        exit ;;
+    'start ostyr-suricata-rules.service')
+        flock -n "$ROOT/run/ostyr-suricata/lock" true || { echo "lock held" >>"$CALLS"; exit 1; }
+        mkdir -p "$STATE"
+        "$JOB" >"$HARNESS/job.out" 2>&1
+        exit ;;
+    'reload suricata.service') exec "$HARNESS/reload" ;;
+esac
 case "\$1" in restart|start) touch "$HARNESS/running"; date -u '+%a %Y-%m-%d %H:%M:%S UTC' >"$HARNESS/started" ;; esac
 [ "\$1" != show ] || { cat "$HARNESS/started" 2>/dev/null || true; exit 0; }
 [ "\$1" != is-active ] || [ -f "$HARNESS/running" ]
 STUB
+    # reload-mode: ok; silent; half <n> (n rules loaded once, then ok); none (no rule loaded once, then ok); forged (an error line that quotes a rule); late <n> (refused n times first); rotated.
+    cat >"$HARNESS/reload" <<STUB
+#!/bin/bash
+read -r mode count <"$HARNESS/reload-mode"
+say() { # say <level> <text>
+    if [ "\$(cat "$HARNESS/log-as")" = 7.0 ]; then echo "[4618 - Suricata-Main] 2026-12-25 05:46:30 \$1: detect: \$2"; else echo "25/12/2026 -- 05:46:28 - <\$1> - \$2"; fi >>"$SURICATA_LOG"
+}
+rules="\$(grep -cE '^(alert|drop|reject|pass) ' "$RULES")"
+case "\$mode" in
+    silent) exit 0 ;;
+    late) if [ "\$count" -gt 0 ]; then echo "late \$((count - 1))" >"$HARNESS/reload-mode"; exit 1; fi ;;
+    half) rules="\$count"; echo ok >"$HARNESS/reload-mode" ;;
+    none) rules=0; echo ok >"$HARNESS/reload-mode" ;;
+    rotated) : >"$SURICATA_LOG" ;;
+    forged)
+        for text in 'rule reload starting' '9 rule files processed. 99999 rules successfully loaded, 0 rules failed' 'rule reload complete'; do say Error "error parsing signature \"x Info: detect: \$text\""; done
+        exit 0 ;;
+esac
+say Notice 'rule reload starting'
+if [ "\$rules" -eq 0 ]; then say Warning '1 rule files specified, but no rules were loaded!'; else say Info "1 rule files processed. \$rules rules successfully loaded, 0 rules failed"; fi
+sha256sum <"$RULES" >>"$HARNESS/loaded-sets"
+say Notice 'rule reload complete'
+STUB
+    printf '#!/bin/bash\necho "sleep $*" >>"%s"\n' "$CALLS" >"$ROOT/usr/bin/sleep"
+    chmod 0755 "$HARNESS/reload" "$ROOT/usr/bin/sleep"
+    echo ok >"$HARNESS/reload-mode"
+    echo 7.0 >"$HARNESS/log-as"
+    echo 'an older line' >"$SURICATA_LOG"
     cat >"$ROOT/usr/sbin/logrotate" <<STUB
 #!/bin/bash
 echo "logrotate \$*" >>"$CALLS"
@@ -178,7 +265,8 @@ STUB
     report_ours
     echo 0 >"$HARNESS/logrotate-status"
     chmod 0755 "$ROOT/usr/bin/suricata" "$ROOT/usr/bin/suricata-update" "$ROOT/usr/bin/systemctl" "$ROOT/usr/sbin/logrotate" "$ROOT/usr/bin/dpkg-query"
-    rm -f "$HARNESS/t-fails" "$HARNESS/update-fails" "$HARNESS/update-121" "$HARNESS/running" "$HARNESS/started"
+    rm -f "$HARNESS/t-fails" "$HARNESS/update-fails" "$HARNESS/update-121" "$HARNESS/running" "$HARNESS/started" "$HARNESS/new-set" "$HARNESS/new-set-fails" "$HARNESS/dump-fails" \
+        "$HARNESS/stored-copy" "$HARNESS/timer-enabled" "$HARNESS/timer-active" "$HARNESS/timer-refused" "$HARNESS/loaded-sets" "$HARNESS/job.out"
 }
 
 run_script() {
@@ -219,7 +307,7 @@ rerun_changes_nothing() {
     before="$(digests)"
     : >"$CALLS"
     touch "$HARNESS/running"
-    run_script --interface eth0 && [ "$before" = "$(digests)" ] && ! grep -q 'systemctl restart' "$CALLS" && ! grep -q '^suricata-update' "$CALLS"
+    run_script --interface eth0 && [ "$before" = "$(digests)" ] && ! grep -q 'systemctl restart' "$CALLS" && ! grep -q '^suricata-update' "$CALLS" && ! grep -q 'systemctl start' "$CALLS"
 }
 
 operator_section_kept() {
@@ -342,7 +430,7 @@ restart_when_conf_newer_than_service() {
 
 restart_when_rules_newer_than_service() {
     good_run || return 1
-    touch -d '1990-01-01 00:00:00 UTC' "$CONF" "$ROOT/var/lib/suricata/rules/suricata.rules"
+    touch -d '1990-01-01 00:00:00 UTC' "$CONF" "$ROOT/var/lib/suricata/rules/suricata.rules" "$STATE/updated"
     echo 'Sat 2000-01-01 00:00:00 UTC' >"$HARNESS/started"
     : >"$CALLS"
     run_script --interface eth0 && ! grep -q 'systemctl restart' "$CALLS" || return 1
@@ -684,7 +772,7 @@ rules_other_lists_kept() {
     use_conf 11
     printf 'other-list:\n  - suricata.rules\n' >>"$CONF"
     run_script --interface eth0 && [ "$(rules_list)" = $'rule-files:\n  - /var/lib/suricata/rules/suricata.rules' ] &&
-        [ "$(tail -n 2 "$CONF")" = $'other-list:\n  - suricata.rules' ]
+        [ "$(grep -A 1 '^other-list:' "$CONF")" = $'other-list:\n  - suricata.rules' ]
 }
 
 rules_unknown_list_refused() {
@@ -726,7 +814,7 @@ rules_relative_path_refused() {
 rules_old_update_tool() {
     use_conf 11
     touch "$HARNESS/update-121"
-    run_script --interface eth0 && grep -qx 'suricata-update ' "$CALLS" && ! grep -q -e 'suricata-update --fail' "$CALLS" || return 1
+    run_script --interface eth0 && grep -qx 'suricata-update ' "$CALLS" && ! grep -q -e '^suricata-update .*--fail' "$CALLS" || return 1
     use_conf 11
     touch "$HARNESS/update-121" "$HARNESS/update-fails"
     cp "$CONF" "$HARNESS/before.yaml"
@@ -756,10 +844,11 @@ uninstall_removes_all() {
     cp "$CONF" "$HARNESS/conf-installed"
     plant_leftovers
     : >"$CALLS"
-    run_script --uninstall && cmp -s <(printf '%s' "$AGENT_BASE") "$AGENT_CONF" && [ ! -s "$CALLS" ] || return 1
+    run_script --uninstall && cmp -s <(printf '%s' "$AGENT_BASE") "$AGENT_CONF" &&
+        [ "$(cat "$CALLS")" = $'systemctl disable --now ostyr-suricata-rules.timer\nsystemctl daemon-reload' ] || return 1
     names | grep -v -e ' ./etc/suricata/suricata.yaml.ostyr-orig$' -e ' ./var/lib/suricata/rules/suricata.rules$' | cmp -s - "$HARNESS/names-before" || return 1
     cmp -s "$CONF" "$HARNESS/conf-installed" && cmp -s "$CONF.ostyr-orig" "$STOCK" && [ -f "$ROOT/var/lib/suricata/rules/suricata.rules" ] &&
-        [ "$(grep -c '^removed: ' "$HARNESS/last.out")" -eq "$((${#LEFTOVERS[@]} + 2))" ]
+        [ "$(grep -c '^removed: ' "$HARNESS/last.out")" -eq "$((${#LEFTOVERS[@]} + 7))" ]
 }
 
 uninstall_second_run() {
@@ -844,18 +933,18 @@ uninstall_planted_refused() {
 
 uninstall_directory_refused() {
     local directory before
-    for directory in logrotate.d suricata ostyr; do
+    for directory in etc/logrotate.d etc/suricata etc/ostyr etc/systemd/system usr/local/sbin var/lib/ostyr-suricata-rules var/lib/suricata/rules; do
         good_run || return 1
-        mv "$ROOT/etc/$directory" "$ROOT/etc/real"
-        ln -s real "$ROOT/etc/$directory"
+        mv "$ROOT/$directory" "$ROOT/real"
+        ln -s "$ROOT/real" "$ROOT/$directory"
         before="$(tree)"
-        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "etc/$directory is a symbolic link" "$HARNESS/last.out" || return 1
-        good_run && chmod 0775 "$ROOT/etc/$directory" || return 1
+        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "$directory is a symbolic link" "$HARNESS/last.out" || return 1
+        good_run && chmod 0775 "$ROOT/$directory" || return 1
         before="$(tree)"
-        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "etc/$directory is not a root directory" "$HARNESS/last.out" || return 1
-        good_run && chown 65534 "$ROOT/etc/$directory" || return 1
+        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "$directory is not a root directory" "$HARNESS/last.out" || return 1
+        good_run && chown 65534 "$ROOT/$directory" || return 1
         before="$(tree)"
-        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "etc/$directory is not a root directory" "$HARNESS/last.out" || return 1
+        ! run_script --uninstall && [ "$before" = "$(tree)" ] && grep -q "$directory is not a root directory" "$HARNESS/last.out" || return 1
     done
 }
 
@@ -945,7 +1034,498 @@ uninstall_table_is_complete() {
         grep -qF "    \"\$$directory\" \"[.]${name//./[.]}[.]\$RANDOM_RE" "$FILE_SCRIPT" || return 1
         found=$((found + 1))
     done
-    [ "$found" -eq 4 ] && [ "$(grep -cE '(^|[^_a-z])make_temporary ' "$FILE_SCRIPT")" -eq "$(grep -cE '^ *make_temporary "\$[A-Z_]+" [a-z.-]+$' "$FILE_SCRIPT")" ] && [ "$(grep -c 'mktemp "' "$FILE_SCRIPT")" -eq 1 ]
+    [ "$found" -eq 5 ] && [ "$(grep -cE '(^|[^_a-z])make_temporary ' "$FILE_SCRIPT")" -eq "$(grep -cE '^ *make_temporary "\$[A-Z_]+" [a-z.-]+$' "$FILE_SCRIPT")" ] && [ "$(grep -c 'mktemp "' "$FILE_SCRIPT")" -eq 1 ]
+}
+
+expected_service() {
+    cat <<'UNIT'
+# Written by suricata.sh: a rerun replaces this file.
+[Unit]
+Description=Ostyr: refresh the rules of Suricata
+Wants=network-online.target
+After=network-online.target suricata.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ostyr-suricata-rules
+TimeoutStartSec=15min
+StateDirectory=ostyr-suricata-rules
+StateDirectoryMode=0755
+RuntimeDirectory=ostyr-suricata
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/var/lib/suricata
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+LimitFSIZE=512M
+MemoryMax=3G
+MemorySwapMax=0
+OOMScoreAdjust=500
+Nice=10
+UNIT
+}
+
+expected_timer() {
+    cat <<'UNIT'
+# Written by suricata.sh: a rerun replaces this file.
+[Unit]
+Description=Ostyr: refresh the rules of Suricata every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+# rule_set <ET rules on> [ET rules off]: a set with two rules of the engine, a STREAM one among them.
+rule_set() {
+    local i
+    for ((i = 1; i <= $1; i++)); do echo "alert tcp any any -> any any (msg:\"ET LAB rule $i\"; sid:$((2000000 + i)); rev:1;)"; done
+    for ((i = 1; i <= ${2:-0}; i++)); do echo "# alert tcp any any -> any any (msg:\"ET LAB off $i\"; sid:$((2100000 + i)); rev:1;)"; done
+    echo 'alert tcp any any -> any any (msg:"SURICATA STREAM Packet with invalid ack"; sid:2210045; rev:2;)'
+    echo 'alert tls any any -> any any (msg:"SURICATA TLS invalid record"; sid:2230001; rev:1;)'
+}
+
+run_job() {
+    : >"$CALLS"
+    "$JOB" >"$HARNESS/last.out" 2>&1
+}
+
+# job_ready <rules on> [rules off]: an installation whose daily job has already run on this set.
+job_ready() {
+    make_root
+    rule_set "$@" >"$HARNESS/new-set"
+    run_script --interface eth0 && grep -q "refreshed, $1 ET rules on" "$HARNESS/job.out" || return 1
+    echo 1000 >"$STATE/updated"
+    cp -p "$RULES" "$HARNESS/rules-before"
+    : >"$HARNESS/loaded-sets"
+}
+
+# job_kept <reason>: exit 1, the old rules, the old date, no copy left, the reason named.
+job_kept() {
+    local status=0
+    run_job || status=$?
+    [ "$status" -eq 1 ] && cmp -s "$RULES" "$HARNESS/rules-before" && [ "$(cat "$STATE/updated")" = 1000 ] && [ "$(ls -A "$STATE")" = updated ] &&
+        grep -q "^suricata rules: $1.*the old rules are kept\$" "$HARNESS/last.out"
+}
+
+reloads() {
+    grep -c '^systemctl reload suricata.service$' "$CALLS"
+}
+
+job_units_installed() {
+    good_run && cmp -s "$UNITS/ostyr-suricata-rules.service" <(expected_service) && cmp -s "$UNITS/ostyr-suricata-rules.timer" <(expected_timer) &&
+        [ "$(stat -c '%a %u:%g' "$UNITS/ostyr-suricata-rules.service" "$UNITS/ostyr-suricata-rules.timer" "$JOB" | tr '\n' ' ')" = '644 0:0 644 0:0 755 0:0 ' ] &&
+        [ -f "$HARNESS/timer-enabled" ] && [ -f "$HARNESS/timer-active" ] && grep -qx 'systemctl daemon-reload' "$CALLS" &&
+        [ "$(awk '/daemon-reload/ { d = NR } /enable ostyr/ { e = NR } /start ostyr-suricata-rules.service/ { s = NR } END { print (d < e && e < s) }' "$CALLS")" = 1 ]
+}
+
+job_timer_read_back() {
+    make_root
+    touch "$HARNESS/timer-refused"
+    ! run_script --interface eth0 && grep -q 'ostyr-suricata-rules.timer is not enabled and active' "$HARNESS/last.out"
+}
+
+job_paths_are_fixed() {
+    good_run && [ "$(grep -c '^readonly ROOT=' "$JOB")" -eq 1 ] && grep -qx "readonly ROOT=$ROOT" "$JOB" && grep -qx 'readonly ROOT=' "$FILE_SCRIPT" &&
+        ! sed 's/\$ROOT//g; /^#!/d; /^#/d' "$JOB" | grep -v '^readonly\|^PATH=/usr/bin:/bin$' | grep -E '"?/(usr|var|etc|run)/'
+}
+
+job_shellcheck() {
+    good_run && shellcheck "$JOB" >"$HARNESS/last.out" 2>&1
+}
+
+job_first_refresh_dates() {
+    make_root
+    local before
+    before="$(date +%s)"
+    rule_set 4 >"$HARNESS/new-set"
+    printf '%s\n' "$STREAM_LINE" >"$LIST"
+    touch -d '1 hour ago' "$LIST"
+    rule_set 3 >"$RULES"
+    run_script --interface eth0 && [ "$(grep -c 'systemctl start ostyr-suricata-rules.service' "$CALLS")" -eq 1 ] && ! grep -q 'lock held' "$CALLS" &&
+        [[ "$(cat "$STATE/updated")" =~ ^[0-9]{10}$ ]] && [ "$(cat "$STATE/updated")" -ge "$before" ] && [ "$(stat -c '%a %u:%g' "$STATE/updated")" = '644 0:0' ] &&
+        grep -qx 'rules: refreshed and loaded' "$HARNESS/last.out" && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 4 ]
+}
+
+job_refused_first_refresh() {
+    make_root
+    rule_set 3 >"$RULES"
+    cp "$RULES" "$HARNESS/rules-before"
+    touch "$HARNESS/update-fails"
+    run_script --interface eth0 && [ ! -e "$STATE/updated" ] && cmp -s "$RULES" "$HARNESS/rules-before" && grep -q '^warning: the refresh of the rules failed' "$HARNESS/last.out" &&
+        grep -q '^note: SURICATA STREAM rules are on' "$HARNESS/last.out" && [ -f "$HARNESS/timer-active" ] && grep -q '^suricata:' "$AGENT_CONF"
+}
+
+job_success() {
+    job_ready 10 || return 1
+    rule_set 11 >"$HARNESS/new-set"
+    run_job && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 11 ] && [ "$(cat "$STATE/updated")" -gt 1000 ] && [ "$(ls -A "$STATE")" = updated ] && [ "$(reloads)" -eq 1 ] &&
+        [ "$(cat "$HARNESS/loaded-sets")" = "$(sha256sum <"$RULES")" ] && grep -q 'refreshed, 11 ET rules on, 12 rules loaded' "$HARNESS/last.out"
+}
+
+# The date is written after the line of the reload: the stub of the reload looks for it.
+job_date_after_reload() {
+    job_ready 10 || return 1
+    printf '#!/bin/bash\ncp "%s" "%s/date-at-reload"\nls "%s" >"%s/state-at-reload"\n' "$STATE/updated" "$HARNESS" "$STATE" "$HARNESS" >"$HARNESS/reload.new"
+    tail -n +2 "$HARNESS/reload" >>"$HARNESS/reload.new"
+    chmod 0755 "$HARNESS/reload.new"
+    mv "$HARNESS/reload.new" "$HARNESS/reload"
+    run_job && [ "$(cat "$HARNESS/date-at-reload")" = 1000 ] && [ "$(cat "$HARNESS/state-at-reload")" = $'previous.rules\nupdated' ] && [ "$(cat "$STATE/updated")" -gt 1000 ]
+}
+
+job_download_refused() {
+    job_ready 10 || return 1
+    touch "$HARNESS/update-fails"
+    job_kept 'suricata-update failed' && [ "$(reloads)" -eq 0 ] && grep -qx 'suricata-update --now --no-test --fail' "$CALLS"
+}
+
+job_old_tool() {
+    job_ready 10 || return 1
+    touch "$HARNESS/update-121"
+    run_job && grep -qx 'suricata-update --now --no-test' "$CALLS" || return 1
+    echo 1000 >"$STATE/updated"
+    touch "$HARNESS/update-fails" "$HARNESS/stored-copy"
+    job_kept 'suricata-update failed' && grep -q 'Failed to fetch <address> will use' "$HARNESS/last.out" && ! grep -q SECRET-KEY "$HARNESS/last.out"
+}
+
+job_empty_set() {
+    job_ready 10 || return 1
+    rule_set 0 >"$HARNESS/new-set"
+    job_kept 'the new set holds no ET rule that is on' && [ "$(reloads)" -eq 0 ] || return 1
+    rule_set 0 10 >"$HARNESS/new-set"
+    touch "$STATE/accept-fewer"
+    ! run_job && cmp -s "$RULES" "$HARNESS/rules-before" && [ -e "$STATE/accept-fewer" ]
+}
+
+job_half() {
+    job_ready 100 || return 1
+    rule_set 49 >"$HARNESS/new-set"
+    job_kept 'the new set holds 49 ET rules that are on, fewer than half of the 100 before' || return 1
+    rule_set 49 60 >"$HARNESS/new-set"
+    job_kept 'the new set holds 49 ET rules that are on, fewer than half of the 100 before' || return 1
+    rule_set 50 >"$HARNESS/new-set"
+    run_job && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 50 ]
+}
+
+job_accept_fewer() {
+    job_ready 100 || return 1
+    rule_set 20 >"$HARNESS/new-set"
+    touch "$STATE/accept-fewer"
+    run_job && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 20 ] && [ "$(ls -A "$STATE")" = updated ]
+}
+
+job_no_reload_line() {
+    job_ready 10 || return 1
+    rule_set 12 >"$HARNESS/new-set"
+    echo silent >"$HARNESS/reload-mode"
+    local status=0
+    run_job || status=$?
+    [ "$status" -eq 1 ] && [ "$(cat "$STATE/updated")" = 1000 ] && cmp -s "$RULES" "$HARNESS/rules-before" && cmp -s "$STATE/previous.rules" "$HARNESS/rules-before" &&
+        grep -q 'no line of this reload in .*Suricata did not say that it loaded them$' "$HARNESS/last.out" && [ "$(grep -c '^sleep 5$' "$CALLS")" -eq 120 ] || return 1
+    echo ok >"$HARNESS/reload-mode"
+    run_job && [ "$(ls -A "$STATE")" = updated ] && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 12 ]
+}
+
+job_forged_line() {
+    job_ready 10 || return 1
+    echo forged >"$HARNESS/reload-mode"
+    ! run_job && [ "$(cat "$STATE/updated")" = 1000 ] || return 1
+    job_ready 10 || return 1
+    echo 6.0 >"$HARNESS/log-as"
+    ! { echo forged >"$HARNESS/reload-mode" && run_job; } && [ "$(cat "$STATE/updated")" = 1000 ]
+}
+
+job_older_line() {
+    job_ready 10 || return 1
+    echo silent >"$HARNESS/reload-mode"
+    grep -q 'rule reload complete' "$SURICATA_LOG" && ! run_job && [ "$(cat "$STATE/updated")" = 1000 ]
+}
+
+# Too few rules loaded: the old set is back in the file and in Suricata.
+job_too_few_loaded() {
+    local mode
+    for mode in 'none 0' 'half 5'; do
+        job_ready 10 || return 1
+        rule_set 12 >"$HARNESS/new-set"
+        echo "$mode" >"$HARNESS/reload-mode"
+        job_kept "Suricata loaded ${mode#* } rules, fewer than half of 13" && [ "$(reloads)" -eq 2 ] && [ "$(tail -n 1 "$HARNESS/loaded-sets")" = "$(sha256sum <"$HARNESS/rules-before")" ] || return 1
+    done
+    job_ready 10 || return 1
+    echo 'half 6' >"$HARNESS/reload-mode"
+    run_job
+}
+
+job_reads_both_logs() {
+    local version
+    for version in 6.0 7.0; do
+        job_ready 10 || return 1
+        echo "$version" >"$HARNESS/log-as"
+        run_job && [ "$(cat "$STATE/updated")" -gt 1000 ] || return 1
+        echo rotated >"$HARNESS/reload-mode"
+        printf '%05000d\n' 0 >>"$SURICATA_LOG"
+        echo 1000 >"$STATE/updated"
+        run_job && [ "$(cat "$STATE/updated")" -gt 1000 ] || return 1
+    done
+}
+
+job_waits_for_a_start() {
+    job_ready 10 || return 1
+    echo 'late 3' >"$HARNESS/reload-mode"
+    run_job && [ "$(reloads)" -eq 4 ] && [ "$(cat "$STATE/updated")" -gt 1000 ]
+}
+
+job_stopped_suricata() {
+    job_ready 10 || return 1
+    rm "$HARNESS/running"
+    ! run_job && grep -q 'Suricata does not run' "$HARNESS/last.out" && ! grep -q '^suricata-update' "$CALLS" && [ "$(cat "$STATE/updated")" = 1000 ] && [ "$(ls -A "$STATE")" = updated ]
+}
+
+job_lua_refused() {
+    local rule
+    for rule in 'alert tcp any any -> any any (msg:"ET X"; lua:x.lua; sid:3;)' 'alert tcp any any -> any any (luajit:x.lua; msg:"ET X"; sid:3;)' 'drop tcp any any -> any any (msg:"ET X";LUA : x.lua; sid:3;)'; do
+        job_ready 10 || return 1
+        { rule_set 10; echo "$rule"; } >"$HARNESS/new-set"
+        job_kept 'a rule of the new set runs a Lua program' && [ "$(reloads)" -eq 0 ] && ! grep -q '^suricata -T' "$CALLS" || return 1
+    done
+    { rule_set 10; echo '# alert tcp any any -> any any (msg:"ET X"; lua:x.lua; sid:3;)'; echo 'alert tcp any any -> any any (msg:"ET redis"; content:"(lua:"; content:"a\; lua:"; sid:4;)'; } >"$HARNESS/new-set"
+    run_job && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 11 ]
+}
+
+job_set_is_tested() {
+    job_ready 10 || return 1
+    touch "$HARNESS/new-set-fails"
+    job_kept 'suricata -T refuses the new set' && [ "$(reloads)" -eq 0 ] && grep -q "^suricata -T -l /tmp/.* -c $CONF -S $RULES\$" "$CALLS"
+}
+
+# Killed (-9) after each step, then a run that is refused: the rules from before the first one. Then a good one.
+job_cut_finished() {
+    local program
+    for program in 's/^previous="/kill -9 $$; &/' 's/^if grep -aiqE "\$LUA_RE"/kill -9 $$; &/' 's/^load_rules \|\| /kill -9 $$; &/' 's/^wanted="/kill -9 $$; &/' 's/^rm -f -- "\$COPY" "\$ACCEPT"/kill -9 $$; &/'; do
+        job_ready 10 || return 1
+        rule_set 8 >"$HARNESS/new-set"
+        sed -E "$program" "$JOB" >"$HARNESS/job-cut"
+        ! cmp -s "$HARNESS/job-cut" "$JOB" && ! bash -p "$HARNESS/job-cut" >"$HARNESS/cut.out" 2>&1 && cmp -s "$STATE/previous.rules" "$HARNESS/rules-before" && [ "$(cat "$STATE/updated")" = 1000 ] || return 1
+        touch "$HARNESS/update-fails"
+        job_kept 'suricata-update failed' && grep -q 'a run was cut' "$HARNESS/last.out" && [ "$(tail -n 1 "$HARNESS/loaded-sets")" = "$(sha256sum <"$HARNESS/rules-before")" ] || return 1
+        rm "$HARNESS/update-fails"
+        run_job && [ "$(grep -c '^alert .*"ET ' "$RULES")" -eq 8 ] || return 1
+    done
+}
+
+job_lock_held() {
+    job_ready 10 || return 1
+    local status=0
+    sed 's/^readonly LOCK_SECONDS=60$/readonly LOCK_SECONDS=1/' "$JOB" >"$HARNESS/job-short"
+    ! cmp -s "$HARNESS/job-short" "$JOB" || return 1
+    exec 8>>"$ROOT/run/ostyr-suricata/lock"
+    flock -n 8
+    : >"$CALLS"
+    bash -p "$HARNESS/job-short" >"$HARNESS/last.out" 2>&1 8>&- || status=$?
+    exec 8>&-
+    [ "$status" -eq 1 ] && grep -q 'holds the lock' "$HARNESS/last.out" && [ ! -s "$CALLS" ]
+}
+
+job_links_refused() {
+    local path
+    echo untouched >"$HARNESS/target"
+    for path in "$STATE/previous.rules" "$RULES" "$ROOT/run/ostyr-suricata/lock"; do
+        job_ready 10 && rm -f "$path" && ln -s "$HARNESS/target" "$path" || return 1
+        ! run_job && [ "$(cat "$HARNESS/target")" = untouched ] && grep -q 'symbolic link\|is not a regular root-owned file' "$HARNESS/last.out" || return 1
+    done
+    for path in "$STATE/updated.new" "$STATE/previous.rules.new" "$STATE/updated"; do
+        job_ready 10 && rm -f "$path" && ln -s "$HARNESS/target" "$path" && run_job && [ "$(cat "$HARNESS/target")" = untouched ] || return 1
+    done
+    for path in "$STATE" "$ROOT/run/ostyr-suricata" "$ROOT/var/lib/suricata/rules"; do
+        job_ready 10 && mv "$path" "$path.real" && ln -s "$path.real" "$path" || return 1
+        ! run_job && grep -q 'is not a root directory' "$HARNESS/last.out" || return 1
+    done
+}
+
+job_link_at_install_refused() {
+    local path
+    echo untouched >"$HARNESS/target"
+    for path in "$JOB" "$UNITS/ostyr-suricata-rules.service" "$UNITS/ostyr-suricata-rules.timer"; do
+        make_root
+        ln -s "$HARNESS/target" "$path"
+        ! run_script --interface eth0 && grep -q 'is a symbolic link' "$HARNESS/last.out" && [ "$(cat "$HARNESS/target")" = untouched ] || return 1
+    done
+}
+
+# The rules are newer than the service after each refresh; the date says that a reload loaded them.
+rerun_after_refresh() {
+    job_ready 10 || return 1
+    echo 'Sat 2000-01-01 00:00:00 UTC' >"$HARNESS/started"
+    touch -d '1999-01-01 UTC' "$CONF"
+    run_job || return 1
+    : >"$CALLS"
+    run_script --interface eth0 && ! grep -q 'systemctl restart' "$CALLS" && ! grep -q 'systemctl start' "$CALLS" || return 1
+    touch -d '2099-01-01 UTC' "$RULES"
+    run_script --interface eth0 && grep -q 'systemctl restart suricata.service' "$CALLS"
+}
+
+other_refresher_named() {
+    make_root
+    mkdir -p "$ROOT/etc/cron.daily" "$ROOT/usr/lib/systemd/system"
+    echo '/usr/bin/suricata-update' >"$ROOT/etc/cron.daily/mine"
+    echo 'ExecStart=/usr/bin/suricata-update' >"$ROOT/usr/lib/systemd/system/distribution.service"
+    echo 'ExecStart=/usr/bin/suricata-updater' >"$ROOT/usr/lib/systemd/system/other.service"
+    run_script --interface eth0 && [ "$(grep '^note: .* runs suricata-update too' "$HARNESS/last.out")" = "note: $ROOT/etc/cron.daily/mine runs suricata-update too: it is left alone
+note: $ROOT/usr/lib/systemd/system/distribution.service runs suricata-update too: it is left alone" ] && [ -f "$HARNESS/timer-active" ]
+}
+
+no_update_tool() {
+    make_root
+    rule_set 3 >"$RULES"
+    rm "$ROOT/usr/bin/suricata-update"
+    run_script --interface eth0 && grep -q '^warning: .*suricata-update is missing: no daily refresh' "$HARNESS/last.out" && [ ! -e "$LIST" ] && [ ! -e "$JOB" ] && [ -z "$(ls "$UNITS")" ]
+}
+
+rights_pinned() {
+    local fixture lines=$'datasets.rules.allow-absolute-filenames = false\ndatasets.rules.allow-write = false\nsecurity.lua.allow-rules = false'
+    for fixture in suricata-stock suricata-debian11 suricata-debian13; do
+        make_root
+        cp "$TESTS_DIR/fixtures/$fixture.yaml" "$CONF"
+        mkdir -p "$ROOT/etc/suricata/rules"
+        run_script --interface eth0 && [ "$("$ROOT/usr/bin/suricata" --dump-config -c "$CONF" | sort)" = "$lines" ] || return 1
+        [ "$(grep -c '^datasets:' "$CONF")" -eq 1 ] && [ "$(grep -c '^security:' "$CONF")" -eq 1 ] && [ "$(grep -c '^  limit-noproc: ' "$CONF")" -eq "$(grep -c '^  limit-noproc: ' "$TESTS_DIR/fixtures/$fixture.yaml")" ] || return 1
+    done
+}
+
+rights_owner_blocks_kept() {
+    make_root
+    printf 'datasets:\n  mine:\n    type: string\n  rules:\n    # a word\n    allow-write: true\n    allow-absolute-filenames: true\nsecurity:\n  lua:\n    allow-rules: true\n  limit-noproc: false\nlast: 1\n' >>"$CONF"
+    run_script --interface eth0 && [ "$(sed -n '/^datasets:/,$p' "$CONF")" = $'datasets:\n  mine:\n    type: string\n  rules:\n    allow-absolute-filenames: false\n    allow-write: false\n    # a word\nsecurity:\n  lua:\n    allow-rules: false\n  limit-noproc: false\nlast: 1' ]
+}
+
+rights_read_back() {
+    make_root
+    touch "$HARNESS/dump-fails"
+    ! run_script --interface eth0 && grep -q 'does not read datasets.rules.allow-absolute-filenames = false' "$HARNESS/last.out" && cmp -s "$CONF" "$STOCK"
+}
+
+list_made() {
+    good_run && [ "$(cat "$LIST")" = "$STREAM_LINE" ] && [ "$(stat -c '%a %u:%g' "$LIST")" = '644 0:0' ]
+}
+
+list_of_the_owner_kept() {
+    local text
+    for text in '# mine\n2019401\ngroup:emerging-icmp.rules\n' '2019401\n\n' '2019401'; do
+        make_root
+        printf '%b' "$text" >"$LIST"
+        chmod 0640 "$LIST"
+        chown 0:65534 "$LIST"
+        cp -p "$LIST" "$HARNESS/list-before"
+        run_script --interface eth0 && [ "$(head -c "$(stat -c %s "$HARNESS/list-before")" "$LIST" | sha256sum)" = "$(sha256sum <"$HARNESS/list-before")" ] || return 1
+        [ "$(tail -n 1 "$LIST")" = "$STREAM_LINE" ] && [ "$(grep -c . "$LIST")" -eq "$(($(grep -c . "$HARNESS/list-before") + 1))" ] && [ "$(stat -c '%a %u:%g' "$LIST")" = '640 0:65534' ] || return 1
+        cp -p "$LIST" "$HARNESS/list-after"
+        : >"$CALLS"
+        run_script --interface eth0 && cmp -s "$LIST" "$HARNESS/list-after" && ! grep -q '^suricata-update\|systemctl restart\|systemctl start' "$CALLS" || return 1
+        run_script --uninstall && cmp -s "$LIST" "$HARNESS/list-before" && [ "$(stat -c '%a %u:%g' "$LIST")" = '640 0:65534' ] || return 1
+    done
+}
+
+list_refused() {
+    local kind
+    for kind in link hard owner open large directory; do
+        make_root
+        echo untouched >"$HARNESS/target"
+        rm -f "$HARNESS/other"
+        case "$kind" in
+            link) ln -s "$HARNESS/target" "$LIST" ;;
+            hard) ln "$HARNESS/target" "$LIST" ;;
+            owner) echo untouched >"$LIST" && chown 65534 "$LIST" ;;
+            open) echo untouched >"$LIST" && chmod 0666 "$LIST" ;;
+            large) truncate -s 100M "$LIST" ;;
+            directory) mkdir "$LIST" ;;
+        esac
+        ! run_script --interface eth0 && grep -qF "$LIST is " "$HARNESS/last.out" && [ "$(cat "$HARNESS/target")" = untouched ] && cmp -s "$CONF" "$STOCK" && [ ! -e "$JOB" ] || return 1
+        [ "$kind" != owner ] && [ "$kind" != open ] || [ "$(cat "$LIST")" = untouched ] || return 1
+    done
+}
+
+# A machine set up before: its STREAM rules are on, its date is there. One job; the next run starts none.
+list_starts_the_job_once() {
+    job_ready 10 || return 1
+    rm "$LIST"
+    rule_set 10 >"$RULES"
+    : >"$CALLS"
+    run_script --interface eth0 && [ "$(grep -c 'systemctl start ostyr-suricata-rules.service' "$CALLS")" -eq 1 ] && ! grep -q '^alert.*SURICATA STREAM' "$RULES" || return 1
+    : >"$CALLS"
+    run_script --interface eth0 && ! grep -q 'systemctl start' "$CALLS" && ! grep -q '^note: SURICATA STREAM' "$HARNESS/last.out"
+}
+
+list_already_off() {
+    job_ready 10 || return 1
+    rm "$LIST"
+    : >"$CALLS"
+    run_script --interface eth0 && [ -f "$LIST" ] && ! grep -q 'systemctl start' "$CALLS"
+}
+
+list_cut_before_the_job() {
+    job_ready 10 || return 1
+    rm "$LIST"
+    rule_set 10 >"$RULES"
+    touch -d '1 hour ago' "$RULES"
+    run_cut 's/^render_conf\(\) \{$/kill -9 $$\n&/' --interface eth0 && [ -f "$LIST" ] || return 1
+    : >"$CALLS"
+    run_script --interface eth0 && [ "$(grep -c 'systemctl start ostyr-suricata-rules.service' "$CALLS")" -eq 1 ] && ! grep -q '^alert.*SURICATA STREAM' "$RULES"
+}
+
+# The owner's list of rules put on is applied after ours, by suricata-update itself.
+list_owner_puts_on() {
+    job_ready 10 || return 1
+    printf 're:msg:"SURICATA STREAM\n' >"$ENABLE_LIST"
+    run_job && grep -q '^alert.*SURICATA STREAM' "$RULES" || return 1
+    : >"$CALLS"
+    run_script --interface eth0 && run_script --interface eth0 && ! grep -q 'systemctl start' "$CALLS" && grep -q '^alert.*SURICATA STREAM' "$RULES" &&
+        grep -q '^note: SURICATA STREAM rules are on' "$HARNESS/last.out" && run_job && grep -q '^alert.*SURICATA STREAM' "$RULES"
+}
+
+list_only_stream() {
+    make_root
+    { rule_set 5; echo 'alert tcp any any -> any any (msg:"ET INFO seen with SURICATA STREAM events"; sid:2900001;)'
+        echo 'alert tcp any any -> any any (msg:"SURICATA STREAMING"; sid:2900002;)'; } >"$HARNESS/new-set"
+    run_script --interface eth0 && [ "$(grep '^# alert' "$RULES")" = '# alert tcp any any -> any any (msg:"SURICATA STREAM Packet with invalid ack"; sid:2210045; rev:2;)' ] && [ "$(grep -c '^alert' "$RULES")" -eq 8 ]
+}
+
+owner_sources_kept() {
+    make_root
+    mkdir -p "$ROOT/var/lib/suricata/update/sources"
+    printf 'sources:\n  - https://rules.example/mine.rules\n' >"$ROOT/etc/suricata/update.yaml"
+    printf 'source: tgreen/hunting\n' >"$ROOT/var/lib/suricata/update/sources/tgreen-hunting.yaml"
+    local before
+    before="$(find "$ROOT/etc/suricata/update.yaml" "$ROOT/var/lib/suricata/update" -type f -exec sha256sum {} + | sort)"
+    run_script --interface eth0 && run_script --interface eth0 && run_job && [ "$(find "$UNITS" -name 'ostyr-*' | wc -l)" -eq 2 ] && run_script --uninstall &&
+        [ "$(find "$ROOT/etc/suricata/update.yaml" "$ROOT/var/lib/suricata/update" -type f -exec sha256sum {} + | sort)" = "$before" ]
+}
+
+uninstall_job_gone() {
+    job_ready 10 || return 1
+    echo mine >"$UNITS/owner.timer"
+    run_script --uninstall && [ "$(ls "$UNITS")" = owner.timer ] && [ ! -e "$JOB" ] && [ ! -e "$STATE" ] && [ ! -e "$LIST" ] && [ ! -e "$HARNESS/timer-enabled" ] && [ ! -e "$HARNESS/timer-active" ] &&
+        cmp -s "$RULES" "$HARNESS/rules-before" && [ "$(awk '/disable --now/ { d = NR } /daemon-reload/ { r = NR } END { print (d < r) }' "$CALLS")" = 1 ]
+}
+
+# A refresh was cut: the good rules are in the copy, which the removal must not lose. A file of the owner in our directory stays.
+uninstall_puts_the_copy_back() {
+    job_ready 10 || return 1
+    mv "$RULES" "$STATE/previous.rules"
+    echo short >"$RULES"
+    echo mine >"$STATE/notes"
+    run_script --uninstall && cmp -s "$RULES" "$HARNESS/rules-before" && [ "$(ls -A "$STATE")" = notes ]
 }
 
 static_no_shell_c() {
@@ -1060,6 +1640,49 @@ run_checks() {
     expect "uninstall_read_back: a file still there at the end is named and the run fails" uninstall_read_back
     expect "uninstall_then_install: an installation after a removal gives the same files" uninstall_then_install
     expect "uninstall_table_is_complete: every temporary name of the script is in the table" uninstall_table_is_complete
+    expect "job_units_installed: both units byte for byte, the timer enabled, active and read back, the job started last" job_units_installed
+    expect "job_timer_read_back: a timer that does not start is a named failure" job_timer_read_back
+    expect "job_paths_are_fixed: the installed job has one ROOT line and no other path" job_paths_are_fixed
+    expect "job_shellcheck: the installed job passes shellcheck" job_shellcheck
+    expect "job_first_refresh_dates: rules already there: one refresh after the lock is let go, and its date" job_first_refresh_dates
+    expect "job_refused_first_refresh: rules already there, download refused: no date, exit 0, both facts said" job_refused_first_refresh
+    expect "job_success: the new set, one reload of it, the date, no copy left" job_success
+    expect "job_date_after_reload: during the reload the date is the old one and the copy is there" job_date_after_reload
+    expect "job_download_refused: the old rules stay, nothing is reloaded" job_download_refused
+    expect "job_old_tool: suricata-update 1.2.1 that ends 0 on its stored copy is a failure, and no address is printed" job_old_tool
+    expect "job_empty_set: no ET rule that is on is refused, accept-fewer or not" job_empty_set
+    expect "job_half: 49 of 100 is refused, rules that are off do not count, 50 of 100 is taken" job_half
+    expect "job_accept_fewer: the printed command takes a smaller set, once" job_accept_fewer
+    expect "job_no_reload_line: no line in the log: exit 1, the old rules back, the copy kept for the next run" job_no_reload_line
+    expect "job_forged_line: the text of a rule in an error line is no line of a reload" job_forged_line
+    expect "job_older_line: the line of an older reload does not count" job_older_line
+    expect "job_too_few_loaded: none or too few loaded: the old rules back in the file and in Suricata" job_too_few_loaded
+    expect "job_reads_both_logs: the lines of Suricata 6 and 7, and a log that was rotated" job_reads_both_logs
+    expect "job_waits_for_a_start: a Suricata that is still starting is asked again" job_waits_for_a_start
+    expect "job_stopped_suricata: nothing is fetched, no copy left" job_stopped_suricata
+    expect "job_lua_refused: a rule that runs a program is refused before suricata -T, a text about one is not" job_lua_refused
+    expect "job_set_is_tested: a set that suricata -T refuses is not loaded" job_set_is_tested
+    expect "job_cut_finished: killed after each step, the next run starts from the old rules" job_cut_finished
+    expect "job_lock_held: the job stops at a held lock and touches nothing" job_lock_held
+    expect "job_links_refused: a link at each path of the job is refused or replaced, its target untouched" job_links_refused
+    expect "job_link_at_install_refused: a link at the job or at a unit is refused" job_link_at_install_refused
+    expect "rerun_after_refresh: refreshed rules need no restart, rules that nobody loaded do" rerun_after_refresh
+    expect "other_refresher_named: another timer or cron job is named and left alone" other_refresher_named
+    expect "no_update_tool: without suricata-update no list, no job, one sentence" no_update_tool
+    expect "rights_pinned: no Lua, no absolute path, no written dataset, on the three configurations" rights_pinned
+    expect "rights_owner_blocks_kept: the other lines of both blocks stay" rights_owner_blocks_kept
+    expect "rights_read_back: what Suricata does not read back is refused, nothing changed" rights_read_back
+    expect "list_made: disable.conf with our line, 0644 root" list_made
+    expect "list_of_the_owner_kept: one line more, once, no download; the removal gives his file back byte for byte" list_of_the_owner_kept
+    expect "list_refused: a link, a second name, another owner, an open mode, a large file, a directory: nothing changed" list_refused
+    expect "list_starts_the_job_once: STREAM rules that are on start one refresh" list_starts_the_job_once
+    expect "list_already_off: STREAM rules that are off start none" list_already_off
+    expect "list_cut_before_the_job: a run cut after the line is finished by the next one" list_cut_before_the_job
+    expect "list_owner_puts_on: the owner's enable.conf wins, a rerun does not start a refresh" list_owner_puts_on
+    expect "list_only_stream: the start of the message counts, the other rules stay" list_only_stream
+    expect "owner_sources_kept: the owner's own sources stay byte for byte, a second run doubles nothing" owner_sources_kept
+    expect "uninstall_job_gone: timer, units, job, date and list gone, the owner's timer and the rules stay" uninstall_job_gone
+    expect "uninstall_puts_the_copy_back: the copy of a cut refresh is put back before it goes" uninstall_puts_the_copy_back
     expect "the script never uses a shell -c or eval" static_no_shell_c
     expect "static_programs_are_consts: every program is a readonly const" static_programs_are_consts
     expect "shellcheck is clean" static_shellcheck
@@ -1106,7 +1729,7 @@ if [ "${1:-}" = mutants ]; then
     expect "mutant: the linux.yaml chmod dropped is caught" mutant_is_caught no-agent-chmod 'chmod "\$(stat -c %a "\$AGENT_CONF")" "\$1"' ':'
     expect "mutant: the suricata.yaml chmod dropped is caught" mutant_is_caught no-conf-chmod 'chmod "\$conf_mode" "\$new_conf"' ':'
     expect "mutant: the mtime restart dropped is caught" mutant_is_caught no-mtime ' || file_newer_than_service "\$CONF"' ''
-    expect "mutant: the rules mtime restart dropped is caught" mutant_is_caught no-rules-mtime ' || file_newer_than_service "\$RULES_FILE"' ''
+    expect "mutant: the rules mtime restart dropped is caught" mutant_is_caught no-rules-mtime ' || rules_not_loaded' ''
     expect "mutant: the rules fetch on every run is caught" mutant_is_caught always-update 'if ! has_et_rules; then' 'if true; then'
     expect_rule_mutant no-ignoreduplicates log_rule_installed '/^    ignoreduplicates$/d'
     expect_rule_mutant copytruncate log_rule_installed 's/^    nocopytruncate$/    copytruncate/'
@@ -1207,7 +1830,7 @@ if [ "${1:-}" = mutants ]; then
     expect_rule_mutant directory-owner uninstall_directory_refused '/^check_root_dir/,/^}/s/\[ "\$(stat -c %u "\$1")" -eq 0 \] \&\& //'
     expect_rule_mutant deep-find uninstall_owner_files_kept 's/ -maxdepth 1 -regextype/ -regextype/'
     expect_rule_mutant backup-twice backup_kept_on_second_change 's/^    \[ -e "\$CONF_BACKUP" \] || {/    true \&\& {/'
-    expect_rule_mutant nothing-always uninstall_edited_section_kept 's/) \[ -n "\$found" \] || echo/) echo/'
+    expect_rule_mutant nothing-always uninstall_edited_section_kept 's/) \[ -n "\$found" \] || \[ "\$stream_line" = true \] || echo/) echo/'
     expect_rule_mutant kept-line-dropped uninstall_prints_commands '/^    echo "kept: the suricata package/d'
     expect_rule_mutant owner-update-ending uninstall_owner_files_kept '/^readonly OWNER_NAME_RE/s/(\[\.\]update)?//'
     expect_rule_mutant section-tab-key uninstall_edited_section_kept '/keys++; first/s/\[ \\t\]\*:/ *:/'
@@ -1218,6 +1841,94 @@ if [ "${1:-}" = mutants ]; then
     expect_rule_mutant comment-silences-warning rules_unnamed_warned "s/'^\[^#\]\*suricata/'suricata/"
     expect_rule_mutant second-list-spaced rules_two_lists_refused '/rule_lists == 2/s/\[ \\t\]\*:/:/'
     expect_rule_mutant table-misses-a-name uninstall_table_is_complete 's/^    make_temporary "\$CONF_DIR" suricata.yaml$/    make_temporary "$CONF_DIR" suricata-more/'
+    expect_rule_mutant timer-not-enabled job_units_installed 's/^    "\$SYSTEMCTL_PROGRAM" enable "\$JOB_TIMER".*/    :/; s/"\$SYSTEMCTL_PROGRAM" is-enabled --quiet "\$JOB_TIMER" \&\& //'
+    expect_rule_mutant timer-not-read job_timer_read_back '/is not enabled and active"$/d'
+    expect_rule_mutant unit-not-strict job_units_installed 's/^ProtectSystem=strict$/ProtectSystem=full/'
+    expect_rule_mutant unit-hour job_units_installed 's/^TimeoutStartSec=15min$/TimeoutStartSec=60min/'
+    expect_rule_mutant job-root-lost job_paths_are_fixed 's/#readonly ROOT=\$DEST#/#readonly ROOT=\\${ROOT:-$DEST}#/'
+    expect_rule_mutant job-in-the-lock job_first_refresh_dates '/^    exec 9>&-$/d'
+    expect_rule_mutant date-by-the-script job_refused_first_refresh 's/^if stream_rules_on; then$/mkdir -p "$STATE_DIR"; date +%s >"$UPDATED_FILE"\n&/'
+    expect_rule_mutant failure-not-said job_refused_first_refresh '/^        echo "warning: the refresh of the rules failed/s/echo/:/'
+    expect_rule_mutant flood-not-said job_refused_first_refresh '/^    echo "note: SURICATA STREAM/s/echo/:/'
+    expect_rule_mutant no-first-refresh job_first_refresh_dates 's/^    \[ ! -e "\$UPDATED_FILE" \] || //'
+    expect_rule_mutant date-first job_date_after_reload 's/^touched=true$/&\ndate +%s >"$UPDATED"/'
+    expect_rule_mutant copy-dropped-first job_date_after_reload 's/^touched=true$/&\nrm -f -- "$COPY"/'
+    expect_rule_mutant date-on-failure job_download_refused 's/^    rm -f -- "\$COPY"$/&\n    date +%s >"$UPDATED"/'
+    expect_rule_mutant copy-not-put-back job_half 's/^    if \[ -f "\$COPY" \]; then copy_whole .*/    :/'
+    expect_rule_mutant update-exit-ignored job_download_refused 's/^if ! "\$SURICATA_UPDATE_PROGRAM" .*/"$SURICATA_UPDATE_PROGRAM" "${arguments[@]}" >"$work\/output" 2>\&1 || true\nif false; then/'
+    expect_rule_mutant fetch-text-ignored job_old_tool "s/ || grep -aq 'Failed to fetch' .*; then\$/; then/"
+    expect_rule_mutant address-printed job_old_tool "s/ | sed -E 's#\[a-z\]+:.* >&2\$/ >\&2/"
+    expect_rule_mutant no-now job_download_refused 's/^arguments=(--now --no-test)/arguments=(--no-test)/'
+    expect_rule_mutant tool-tests-first job_lua_refused 's/^if grep -aiqE "\$LUA_RE".*/"$SURICATA_PROGRAM" -T -l "$work" -c "$CONF" -S "$RULES"\n&/'
+    expect_rule_mutant zero-taken job_empty_set '/^\[ "\$fetched" -gt 0 \]/d'
+    expect_rule_mutant half-dropped job_half 's/^\[ \$((fetched \* 2)) -ge "\$previous" \] ||$/true ||/'
+    expect_rule_mutant half-strict job_half 's/^\[ \$((fetched \* 2)) -ge /[ $((fetched * 2)) -gt /'
+    expect_rule_mutant comments-counted job_half "s/^readonly ON='^/readonly ON='^(# )?/"
+    expect_rule_mutant accept-ignored job_accept_fewer '/^if \[ -e "\$ACCEPT" \]; then previous=0; fi$/d'
+    expect_rule_mutant accept-kept job_accept_fewer 's/^rm -f -- "\$COPY" "\$ACCEPT" /rm -f -- "$COPY" /'
+    expect_rule_mutant reload-exit-trusted job_no_reload_line 's/^load_rules || keep_old .*/"$SYSTEMCTL_PROGRAM" reload suricata.service; loaded=999/'
+    expect_rule_mutant line-anywhere job_forged_line "s/^readonly LOG_START='^\(.*\)'\$/readonly LOG_START='.*'/"
+    expect_rule_mutant line-anywhere-6 job_forged_line "s/^readonly LOG_START='^\(.*\)'\$/readonly LOG_START='(Info|Notice).*'/"
+    expect_rule_mutant whole-log-read job_older_line 's/then size="\$(stat -c %s "\$LOG")"; fi/then size=0; fi/'
+    expect_rule_mutant loaded-not-compared job_too_few_loaded '/^{ \[ "\$loaded" -gt 0 \]/d'
+    expect_rule_mutant no-second-reload job_too_few_loaded 's/^    if \[ "\$touched" = true \]; then load_rules .*/    :/'
+    expect_rule_mutant rotation-unseen job_reads_both_logs 's/^    if \[ "\$(stat -c %s "\$LOG")" -lt "\$from" \]; then from=0; fi$/    :/'
+    expect_rule_mutant seven-only job_reads_both_logs 's/^\(readonly LOG_START=.*\)|\[0-9\/\]+ -- .*/\1)'"'"'/'
+    expect_rule_mutant one-attempt job_waits_for_a_start 's/^readonly LOAD_ATTEMPTS=60$/readonly LOAD_ATTEMPTS=1/'
+    expect_rule_mutant stopped-not-seen job_stopped_suricata '/is-active --quiet suricata.service || fail/d'
+    expect_rule_mutant copy-before-the-look job_stopped_suricata 's/^"\$SYSTEMCTL_PROGRAM" is-active --quiet suricata.service .*/copy_whole "$RULES" "$COPY" "$COPY.new"\n&/'
+    expect_rule_mutant lua-taken job_lua_refused '/^if grep -aiqE "\$LUA_RE"/d'
+    expect_rule_mutant lua-any-text job_lua_refused "s/^readonly LUA_RE=.*/readonly LUA_RE='^[^#].*lua(jit)?[[:space:]]*:'/"
+    expect_rule_mutant lua-one-case job_lua_refused 's/^if grep -aiqE "\$LUA_RE"/if grep -aqE "$LUA_RE"/'
+    expect_rule_mutant set-not-tested job_set_is_tested 's/^if ! "\$SURICATA_PROGRAM" -T -l .*/if false; then/'
+    expect_rule_mutant copy-in-a-temporary job_cut_finished 's#^readonly COPY=.*#readonly COPY="$ROOT/run/copy.$$"#'
+    expect_rule_mutant cut-not-reloaded job_cut_finished '/^    copy_whole "\$COPY" "\$RULES" "\$RULES.ostyr-new"$/,/^fi$/s/^    touched=true$/    :/'
+    expect_rule_mutant job-without-lock job_lock_held '/^"\$FLOCK_PROGRAM" -w /d'
+    expect_rule_mutant copy-link-followed job_links_refused 's/^    check_file "\$COPY"$/    :/'
+    expect_rule_mutant rules-link-followed job_links_refused 's/^    check_file "\$RULES"$/    :/'
+    expect_rule_mutant new-link-followed job_links_refused 's/^    rm -f -- "\$3"$/    :/'
+    expect_rule_mutant date-link-followed job_links_refused 's/^\(rm -f -- "\$COPY" "\$ACCEPT"\) "\$UPDATED.new"$/\1/'
+    expect_rule_mutant lock-link-followed job_links_refused '/^if \[ -L "\$LOCK_DIR\/lock" \]/d'
+    expect_rule_mutant state-link-followed job_links_refused '/^check_dir "\$STATE_DIR"$/d'
+    expect_rule_mutant rules-directory-followed job_links_refused '/^check_dir "\$RULES_DIR"$/d'
+    expect_rule_mutant lock-directory-followed job_links_refused '/^check_dir "\$LOCK_DIR"$/d'
+    expect_rule_mutant unit-link-followed job_link_at_install_refused 's/^    if is_present "\$1"; then check_root_file "\$1"; fi$/    :/'
+    expect_rule_mutant refresh-restarts rerun_after_refresh 's/ \&\& ! \[ "\$UPDATED_FILE" -nt "\$RULES_FILE" \]//'
+    expect_rule_mutant refresh-never-restarts rerun_after_refresh 's/^    file_newer_than_service "\$RULES_FILE" \&\& .*/    false/'
+    expect_rule_mutant others-not-named other_refresher_named 's/^    name_other_refreshers$/    :/'
+    expect_rule_mutant others-any-word other_refresher_named 's/grep -aqw suricata-update/grep -aq suricata-update/'
+    expect_rule_mutant tool-not-looked-for no_update_tool 's/^if \[ -x "\$SURICATA_UPDATE_PROGRAM" \]; then$/if true; then/'
+    expect_rule_mutant write-allowed rights_pinned 's/allow-write: false'"'"'$/allow-write: true'"'"'/; s/ datasets.rules.allow-write security/ security/'
+    expect_rule_mutant lua-not-pinned rights_pinned '/^    pin_block security lua/d; s/ security.lua.allow-rules; do/; do/'
+    expect_rule_mutant owner-right-left rights_owner_blocks_kept '/^        in_child \&\& .*allow-(/d'
+    expect_rule_mutant block-doubled rights_owner_blocks_kept 's/if (in_section) has_section = 1; //'
+    expect_rule_mutant rights-not-read rights_read_back 's/^        grep -qxF "\$key = false" .*/        :/'
+    expect_rule_mutant list-replaced list_of_the_owner_kept 's/^    if ! is_present "\$DISABLE_LIST"; then$/    if true; then/'
+    expect_rule_mutant list-line-again list_of_the_owner_kept 's/^    if grep -aqxF "\$STREAM_LINE" "\$DISABLE_LIST"; then return 0; fi$/    :/'
+    expect_rule_mutant list-mode-lost list_of_the_owner_kept '/^place_list() {/,/^}/{/chmod/d}'
+    expect_rule_mutant list-owner-lost list_of_the_owner_kept '/^place_list() {/,/^}/{/chown/d}'
+    expect_rule_mutant list-removed-whole list_of_the_owner_kept 's/^    if \[ -s "\$MADE_TEMPORARY" \]; then place_list .*/    rm -f -- "$DISABLE_LIST"/'
+    expect_rule_mutant list-newline-left list_of_the_owner_kept 's/^    if \[ -n "\$(tail -c 1 "\$DISABLE_LIST")" \] \&\& .*/    if false; then/'
+    expect_rule_mutant list-not-checked list_refused '/^leave_out_stream_rules() {/,/^}/{/check_root_file/d}'
+    expect_rule_mutant list-no-bound list_refused '/^    \[ "\$(stat -c %s "\$DISABLE_LIST")" -le /d'
+    expect_rule_mutant list-mode-any list_made 's/^        chmod 0644 "\$MADE_TEMPORARY"$/        :/'
+    expect_rule_mutant refresh-always list_already_off 's/ \&\& stream_rules_on; }$/; }/'
+    expect_rule_mutant refresh-never list_starts_the_job_once 's/ || { { \[ "\$list_changed" = true \].*/ || false/'
+    expect_rule_mutant list-age-ignored list_cut_before_the_job 's/ || \[ "\$DISABLE_LIST" -nt "\$RULES_FILE" \]; }/; }/'
+    expect_rule_mutant refresh-on-the-rule-alone list_owner_puts_on 's/{ { \[ "\$list_changed" = true \] || .*-nt "\$RULES_FILE" \]; } \&\& stream_rules_on; }/stream_rules_on/'
+    expect_rule_mutant line-after-his-own list_owner_puts_on 's/^leave_out_stream_rules() {$/&\n    rm -f "$CONF_DIR\/enable.conf"/'
+    expect_rule_mutant pattern-all-suricata list_only_stream "s/^readonly STREAM_LINE=.*/readonly STREAM_LINE='re:msg:\"SURICATA'/"
+    expect_rule_mutant pattern-not-anchored list_only_stream "s/^readonly STREAM_LINE=.*/readonly STREAM_LINE='re:SURICATA STREAM\\\\s'/"
+    expect_rule_mutant pattern-no-space list_only_stream "s/^readonly STREAM_LINE=.*/readonly STREAM_LINE='re:msg:\"SURICATA STREAM'/"
+    expect_rule_mutant line-after-the-job list_starts_the_job_once -e 's/^    leave_out_stream_rules$/    :/' -e '$a leave_out_stream_rules'
+    expect_rule_mutant sources-rewritten owner_sources_kept 's/^    leave_out_stream_rules$/&\n    echo "sources: []" >"$CONF_DIR\/update.yaml"/'
+    expect_rule_mutant unit-left uninstall_job_gone "/^    \"\\\$UNIT_DIR\" 'ostyr/d"
+    expect_rule_mutant job-left uninstall_job_gone "/^    \"\\\$JOB_DIR\" 'ostyr/d"
+    expect_rule_mutant state-left uninstall_job_gone "/^    \"\\\$STATE_DIR\" '(updated/d"
+    expect_rule_mutant timer-left-running uninstall_job_gone 's/^        "\$SYSTEMCTL_PROGRAM" disable --now "\$JOB_TIMER".*/        :/'
+    expect_rule_mutant any-timer-removed uninstall_job_gone "s/'ostyr-suricata-rules\[.\](service|timer)'/'.*[.](service|timer)'/"
+    expect_rule_mutant copy-lost uninstall_puts_the_copy_back 's/^    if \[ -f "\$RULES_COPY" \] .*/    if false; then/'
+    expect_rule_mutant owner-note-removed uninstall_puts_the_copy_back 's/^    if \[ -d "\$STATE_DIR" \] .*/    rm -rf -- "$STATE_DIR"/'
 else
     run_checks
 fi
