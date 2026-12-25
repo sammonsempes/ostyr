@@ -1,7 +1,7 @@
 use crate::retro::RetroSettings;
 use crate::types::{
     AlertSinkFn, AlertSyncFn, AlertWriter, ClockFn, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn,
-    SharedStopFn, SleepFn, StateDir, UnopenedTenants,
+    SharedStopFn, SleepFn, StateDir, Subject, UnopenedTenants,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
@@ -145,6 +145,8 @@ pub struct AlertRecord {
     pub dedupe: Option<DedupeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Subject::is_empty")]
+    pub subject: Subject,
 }
 
 

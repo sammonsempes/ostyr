@@ -5,6 +5,7 @@ mod common;
 mod fake;
 #[path = "../../siem-ingest/tests/nats_stub/mod.rs"]
 mod nats_stub;
+mod subject;
 #[path = "postgres/types.rs"]
 mod types;
 #[cfg(unix)]
@@ -923,6 +924,7 @@ fn record(id: &str, tenant: &str) -> AlertRecord {
         event_ids: vec!["e1".to_owned()],
         dedupe: None,
         agent_id: None,
+        subject: Default::default(),
     }
 }
 
@@ -2810,6 +2812,7 @@ fn the_record_id_is_the_alert_store_id_and_matches_the_t163_vector() -> TestResu
                 dedupe: None,
             },
             None,
+            Default::default(),
         ),
     );
     assert_eq!(record.id, vector);
@@ -3021,6 +3024,7 @@ fn alert_record(tenant: &str, events: &[&str]) -> AlertRecord {
         event_ids: events.iter().map(|event| (*event).to_owned()).collect(),
         dedupe: None,
         agent_id: None,
+        subject: Default::default(),
     }
 }
 
