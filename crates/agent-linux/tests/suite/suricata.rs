@@ -1102,6 +1102,52 @@ fn an_alert_larger_than_the_share_is_passed_counted_and_told_and_the_next_one_is
 }
 
 
+fn rotate(rig: &Rig, name: &str, lines: &[String]) -> io::Result<()> {
+    fs::rename(&rig.eve, rig.dir.path().join(name))?;
+    write_lines(&rig.eve, lines)
+}
+
+
+/// Three alerts over the share end a file that is rotated three times meanwhile: the last one is read in the tick that leaves the file and finds that a newer file was passed over.
+#[test]
+fn an_alert_over_the_share_that_ends_a_rotated_file_keeps_the_losses_and_the_cursor_of_its_tick() -> TestResult {
+    let _log = scoped_logging();
+    let long = alert_named(TWO, &"s".repeat(LONG_SIGNATURE));
+    let probe = rig()?;
+    write_lines(&probe.eve, std::slice::from_ref(&long))?;
+    first_round(&probe, &enabled(&probe.eve))?;
+    let cap = suricata_spool_cap(&SourceSettings {
+        max_spool_bytes: (fs::metadata(&probe.env.spool)?.len() - 1) * SURICATA_SPOOL_DIVISOR,
+        ..SourceSettings::default()
+    });
+    let rig = rig()?;
+    let settings = enabled(&rig.eve);
+    let one_line = SuricataSettings {
+        max_events_per_round: 1,
+        ..enabled(&rig.eve)
+    };
+    write_lines(&rig.eve, &[alert(1)])?;
+    let first = suricata_round(&rig.env, &settings, cap, None)?;
+    fs::remove_file(&rig.env.spool)?;
+    append_lines(&rig.eve, &[long.clone(), long.clone(), long])?;
+    rotate(&rig, "eve.json.1", &[alert(THREE)])?;
+    let second = suricata_round(&rig.env, &one_line, cap, first.held)?;
+    rotate(&rig, "eve.json.2", &[alert(FOUR)])?;
+    let missed = fs::metadata(&rig.eve)?.len();
+    let third = suricata_round(&rig.env, &one_line, cap, second.held)?;
+    rotate(&rig, "eve.json.3", &[other("flow", r#","flow":{"pkts_toserver":1}"#)])?;
+    let before = stores(&rig);
+    let last = suricata_round(&rig.env, &settings, cap, third.held)?.counts;
+    assert_eq!((second.counts.over_cap, third.counts.over_cap, last.over_cap), (1, 1, 1));
+    assert_eq!((last.rotations, last.successors_missed, last.missed_bytes), (TWO, 1, missed));
+    assert_eq!((last.spooled, last.skipped_other, last.spool_full), (1, 1, 0));
+    assert_eq!(rule_ids(&rig)?, ids(THREE, THREE));
+    assert_eq!(stores(&rig) - before, THREE as usize);
+    assert_eq!(cursor_number(&rig, "offset")?, fs::metadata(&rig.eve)?.len());
+    Ok(())
+}
+
+
 #[test]
 fn ticks_of_large_alerts_that_exceed_the_share_arrive_whole_over_several_rounds() -> TestResult {
     let _log = scoped_logging();

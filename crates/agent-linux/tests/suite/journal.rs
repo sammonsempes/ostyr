@@ -1821,3 +1821,49 @@ fn a_deadline_below_the_floor_is_refused_and_the_spool_share_is_a_sixteenth() ->
     assert_eq!(JOURNAL_SPOOL_DIVISOR, SIXTEEN);
     Ok(())
 }
+
+
+#[test]
+fn a_passed_line_never_moves_the_cursor_before_the_waiting_line_is_written() -> TestResult {
+    let wide = entry_with(TWO, &"w".repeat(WIDE_MESSAGE));
+    for (line_limit, over_cap, oversized) in [(LINE_LIMIT, 1, 0), (ROOM as usize / LEN_TWO, 0, 1)] {
+        let mut rig = rig()?;
+        rig.env.line_limit = line_limit;
+        script(&rig, "exit0", &[entry(1), wide.clone(), trailer(TWO)])?;
+        fill(&rig, ROOM)?;
+        let counts = round(&rig, ROOM)?;
+        assert_eq!(
+            (counts.over_cap, counts.oversized, counts.spool_full, counts.spooled),
+            (over_cap, oversized, 1, 0)
+        );
+        assert_eq!(stored(&rig)?, None, "{line_limit}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_event_that_ends_a_cut_round_is_passed() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.line_limit = SMALL_LINE_LIMIT;
+    script(&rig, "deadline", &[entry(1)])?;
+    assert_eq!(round(&rig, BIG_SPOOL)?.oversized, 1);
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn the_size_of_a_chunk_starts_again_after_each_write() -> TestResult {
+    let probe = rig()?;
+    script(&probe, "exit0", &[entry(1)])?;
+    round(&probe, BIG_SPOOL)?;
+    let width = fs::metadata(&probe.env.spool)?.len();
+    let rig = rig()?;
+    script(&rig, "exit0", &(1..=FOUR).map(entry).collect::<Vec<String>>())?;
+    fill(&rig, width)?;
+    let counts = round(&rig, FOUR * width)?;
+    assert_eq!((counts.spooled, counts.spool_full), (TWO, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    Ok(())
+}
