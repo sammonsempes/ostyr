@@ -1,5 +1,5 @@
 use crate::cli::deps;
-use crate::held_log::{check_repaired, check_untouched, is_locked_out, plant_cut, plant_damaged, replace};
+use crate::held_log::{check_repaired, check_untouched, is_locked_out, plant_cut, plant_damaged, replace, without_locks};
 use crate::serve::env;
 use crate::support::USER;
 use core_audit::error::AuditError;
@@ -98,4 +98,18 @@ async fn a_cut_log_replaced_after_the_open_is_refused_and_neither_file_is_repair
     check_untouched(&ready.cli_log, &other)?;
     assert!(!String::from_utf8(other)?.contains("audit.torn_tail"));
     Ok(())
+}
+
+
+fn open_without_locks(path: &Path) -> Result<File, CliError> {
+    without_locks(path).map_err(|error| CliError::Audit(AuditError::Io(error)))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_that_fails_for_another_reason_refuses_the_command_before_any_repair() -> Result<(), Box<dyn Error>> {
+    let (_dir, ready) = prepared().await?;
+    let content = plant_cut(&ready.cli_log)?;
+    assert!(matches!(open_with(&ready, open_without_locks), Err(CliError::Lock(_))));
+    check_untouched(&ready.cli_log, &content)
 }

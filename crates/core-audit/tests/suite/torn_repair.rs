@@ -5,8 +5,8 @@ use core_audit::canonical::{render_line, seal};
 use core_audit::cli::{run, sample_entry};
 use core_audit::error::{AuditError, BrokenReason};
 use core_audit::log::{
-    append, continue_locked_log, continue_locked_log_with, continue_log, open_checked, open_file_log, open_file_log_with, walk_to_parent, AuditLog,
-    Opener, SYSTEM_OPENER,
+    append, continue_locked_log, continue_locked_log_with, continue_log, names_file, open_checked, open_file_log, open_file_log_with, walk_to_parent,
+    AuditLog, Opener, SYSTEM_OPENER,
 };
 use core_audit::model::{ActorKind, Outcome, Record};
 use core_audit::torn::{copy_name, repair, whole_record, write_whole, Place, RepairSteps, COMPLETED_NOTE, MAX_TORN_FILES};
@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{chown, symlink, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{chown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::{tempdir, TempDir};
 
@@ -61,6 +61,9 @@ const HIGH_BYTE: u8 = 0x90;
 
 
 const WRITE_SEARCH_ONLY: u32 = 0o300;
+
+
+const OPEN_TO_ALL: u32 = 0o777;
 
 
 const OWNER_ALL: u32 = 0o700;
@@ -1294,5 +1297,56 @@ fn the_ninth_cut_of_a_locked_log_is_refused_and_changes_nothing() -> TestResult 
     assert!(matches!(refused, Err(AuditError::TooManyTornFiles { max: EIGHT, .. })));
     assert_eq!(fs::read(&site.log)?, content);
     assert_eq!(copies(&site)?.len(), MAX_TORN_FILES);
+    Ok(())
+}
+
+
+/// A pipe refuses `fsync`, so a log that skips the sync of its records gives no error here.
+fn refuses_a_pipe(log: &AuditLog<File>) -> TestResult {
+    let (_reader, writer) = io::pipe()?;
+    let mut pipe = File::from(OwnedFd::from(writer));
+    let refused = (log.sync)(&mut pipe).err().ok_or("nothing was synced")?;
+    assert_eq!(refused.raw_os_error(), Some(Errno::INVAL.raw_os_error()));
+    Ok(())
+}
+
+
+#[test]
+fn every_continued_log_syncs_its_records_sound_or_repaired() -> TestResult {
+    let made = sample()?;
+    [middle(&made), made.text.len()].iter().try_for_each(|length| -> TestResult {
+        let opened = site(part(&made.text, 0, *length)?)?;
+        refuses_a_pipe(&open_file_log(&opened.log)?)?;
+        let held = site(part(&made.text, 0, *length)?)?;
+        refuses_a_pipe(&continue_locked_log(&held.log, locked(&held.log)?)?)
+    })
+}
+
+
+#[test]
+fn a_directory_opened_to_all_after_the_lock_is_refused_and_nothing_changes() -> TestResult {
+    let made = sample()?;
+    [middle(&made), made.text.len()].iter().try_for_each(|length| -> TestResult {
+        let content = part(&made.text, 0, *length)?;
+        let site = site(content)?;
+        let held = locked(&site.log)?;
+        fs::set_permissions(site.dir.path(), fs::Permissions::from_mode(OPEN_TO_ALL))?;
+        assert!(matches!(continue_locked_log(&site.log, held), Err(AuditError::UntrustedDirectory { .. })));
+        assert_eq!(fs::read(&site.log)?, content);
+        assert!(copies(&site)?.is_empty());
+        Ok(())
+    })
+}
+
+
+/// The roots of two file systems of the kernel hold the same inode number.
+#[test]
+fn the_same_inode_number_on_another_file_system_is_another_file() -> TestResult {
+    let (held, other) = (File::open("/proc")?, fs::metadata("/sys")?);
+    assert_eq!(held.metadata()?.ino(), other.ino());
+    assert_ne!(held.metadata()?.dev(), other.dev());
+    let root = OwnedFd::from(File::open("/")?);
+    assert!(names_file(&root, "proc".as_ref(), &held)?);
+    assert!(!names_file(&root, "sys".as_ref(), &held)?);
     Ok(())
 }

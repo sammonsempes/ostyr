@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::held_log::{check_repaired, check_untouched, is_locked_out, plant_cut, plant_damaged, replace};
+use crate::held_log::{check_repaired, check_untouched, is_locked_out, plant_cut, plant_damaged, replace, without_locks};
 use core_audit::error::AuditError;
 use remote_desktop::app::{lock_audit, open_locked_log};
 use remote_desktop::error::AppError;
@@ -65,4 +65,22 @@ fn a_cut_log_replaced_after_the_open_is_refused_and_neither_file_is_repaired() -
     check_untouched(&path, &other)?;
     assert!(!String::from_utf8(other)?.contains("audit.torn_tail"));
     Ok(())
+}
+
+
+fn lock_without_locks(file: &File) -> Result<(), AppError> {
+    let path = PathBuf::from("/proc/self/fd").join(std::os::fd::AsRawFd::as_raw_fd(file).to_string());
+    without_locks(&path).map_err(AppError::Io).and_then(|bare| lock_audit(&bare))
+}
+
+
+#[test]
+fn a_lock_that_fails_for_another_reason_refuses_the_start_before_any_repair() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("audit.log");
+    let content = plant_cut(&path)?;
+    assert!(
+        matches!(open_locked_log(&path, lock_without_locks), Err(AppError::AuditLocked(error)) if error.kind() != std::io::ErrorKind::WouldBlock)
+    );
+    check_untouched(&path, &content)
 }

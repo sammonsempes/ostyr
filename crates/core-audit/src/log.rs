@@ -476,7 +476,7 @@ pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
 }
 
 
-/// Continues the log at `path`, a cut last line repaired; the caller must hold an exclusive lock on `file` and keep it: nothing here takes or checks one.
+/// Continues the log at `path`, a cut last line repaired; the caller opens `file` to append and holds its exclusive lock: neither is checked here.
 #[cfg(unix)]
 pub fn continue_locked_log(path: &Path, file: File) -> Result<AuditLog<File>, AuditError> {
     continue_locked_log_with(path, file, &SYSTEM_OPENER)

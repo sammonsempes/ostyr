@@ -19,6 +19,9 @@ const HALF: usize = 2;
 const PRIVATE: u32 = 0o600;
 
 
+const O_PATH: i32 = 0o10_000_000;
+
+
 fn whole_log() -> Result<String, Box<dyn Error>> {
     let log = genesis_log(Vec::new());
     (0..RECORDS).try_for_each(|index| append(&log, sample_entry(index)).map(drop))?;
@@ -102,4 +105,10 @@ pub fn check_untouched(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>
 pub fn is_locked_out(path: &Path) -> io::Result<bool> {
     let probe = File::open(path)?;
     Ok(matches!(probe.try_lock_shared(), Err(TryLockError::WouldBlock)) && matches!(probe.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+
+/// A handle on which every lock call fails with another error than "held elsewhere".
+pub fn without_locks(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(O_PATH).open(path)
 }
