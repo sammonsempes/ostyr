@@ -1673,7 +1673,8 @@ fn late_keys_that_push_the_backlog_of_a_host_out_are_told_once_by_the_batch_that
     detect_batch(&calm.detector, "a", std::slice::from_ref(&live))?;
     detect_batch(&calm.detector, "a", &victim_backlog(false)?)?;
     assert_eq!(rules_and_ids(&calm.output)?, ["by-host v1 v2 v3"]);
-    let gear = default_gear(&bench);
+    let mut gear = default_gear(&bench);
+    let clock = held_clock(&mut gear.detector);
     let mut fill = vec![live];
     (0..MAX_LATE_GROUPS_PER_RULE).try_for_each(|i| -> TestResult {
         fill.push(stored(&hour_old_of(&format!("liar{i}")), 0)?);
@@ -1706,6 +1707,10 @@ fn late_keys_that_push_the_backlog_of_a_host_out_are_told_once_by_the_batch_that
     assert_eq!((counters.dropped_groups, counters.dropped_events), ((THREE + THREE) as u64, 0));
     let next = [stored(&whoami("next", FIVE), FIVE as i64 * SECOND_MS)?];
     assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &next))?, "");
+    clock.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let one = [stored(&hour_old_of("one"), FIVE as i64 * SECOND_MS)?];
+    let single = captured_logs(|| detect_batch(&gear.detector, "a", &one))?;
+    assert!(single.contains("dropped_groups=1 dropped_events=0"), "{single}");
     Ok(())
 }
 
