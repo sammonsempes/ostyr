@@ -38,6 +38,7 @@ mod site;
 mod store;
 #[path = "../common/store/types.rs"]
 mod store_types;
+mod system_eol;
 #[path = "../common/types.rs"]
 mod types;
 mod version;

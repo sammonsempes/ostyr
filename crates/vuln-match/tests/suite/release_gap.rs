@@ -225,6 +225,7 @@ async fn a_failed_widened_load_keeps_the_selection_that_loaded_the_records() -> 
 fn device(agent: &str, packages: Vec<Package>) -> DeviceScan {
     DeviceScan {
         agent: agent.to_owned(),
+        system: None,
         newest_gap: None,
         inventory: Ok(packages),
     }
@@ -260,6 +261,7 @@ fn device_scan() -> Scan {
             device("dev-13", vec![package("Debian:13")]),
             DeviceScan {
                 agent: "dev-stale".to_owned(),
+                system: None,
                 newest_gap: None,
                 inventory: Err(Gap::Stale),
             },

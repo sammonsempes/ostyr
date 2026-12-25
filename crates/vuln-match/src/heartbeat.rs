@@ -192,6 +192,7 @@ pub fn protected_of(settings: &ServiceSettings, settings_file: &Path, pg: &PgSet
         .into_iter()
         .cloned()
         .chain(settings.feeds.iter().map(|feed| feed.osv_archive.clone()))
+        .chain(settings.eol_file.clone())
         .collect();
     let source_dir = match &source {
         InventorySource::ClickHouse(file) => {

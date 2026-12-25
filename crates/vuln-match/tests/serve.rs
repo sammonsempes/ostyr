@@ -35,13 +35,14 @@ use types::TestResult;
 use vuln_match::clickhouse::read_over_http;
 use vuln_match::error::SourceError;
 use vuln_match::heartbeat::Heartbeat;
+use vuln_match::model::HostSystem;
 use vuln_match::serve::{
     exit_with, interrupted_now, micros_since_epoch, nothing, one_round, pause, plain_hooks, run, same_audit, serve_rounds, serving_with,
     spawn_signal_worker, start, system_now_micros, Environment, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
 };
 use vuln_match::service::Inputs;
 use vuln_match::service::{load_settings, refresh, Loaded, ServiceSettings};
-use vuln_match::source::{ensure_running, Scan};
+use vuln_match::source::{ensure_running, DeviceScan, Gap, Scan};
 use vuln_match::types::{InterruptWait, StopProbe};
 
 
@@ -639,5 +640,54 @@ async fn a_pending_interrupt_is_left_awaitable_and_a_resolved_one_is_seen() -> T
     assert!(!interrupted_now(&mut pending_one).await);
     let mut resolved: InterruptWait = Box::pin(ready(()));
     assert!(interrupted_now(&mut resolved).await);
+    Ok(())
+}
+
+
+fn past_its_end(_file: PathBuf, _tenant: String, _now: i64, _max_age: i64, _stop: StopProbe) -> Result<Scan, SourceError> {
+    Ok(Scan {
+        devices: vec![DeviceScan {
+            agent: "pc-1".to_owned(),
+            system: Some(HostSystem {
+                platform: "debian".to_owned(),
+                version: "9".to_owned(),
+            }),
+            newest_gap: None,
+            inventory: Err(Gap::CountMismatch),
+        }],
+        left_out: 0,
+        first_left_out: None,
+        anonymous: 0,
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_stores_an_end_of_life_alert_with_no_feed_on_disk() -> TestResult {
+    let dir = tempdir()?;
+    let (site, mut fake) = site_with_pg(dir.path()).await?;
+    [&site.archive, &site.kev, &site.epss].into_iter().try_for_each(fs::remove_file)?;
+    let table = dir.path().join("eol.yaml");
+    fs::write(
+        &table,
+        "checked: 2020-01-01\nentries:\n  - product: debian\n    cycle: \"9\"\n    end_date: 2022-06-30\n    source: https://www.debian.org/releases/\n",
+    )?;
+    let base = fs::read_to_string(&site.settings)?;
+    let source = format!(
+        "inventory_source: \"clickhouse:{}\"\neol_file: {}\n",
+        dir.path().join("r.yaml").display(),
+        table.display()
+    );
+    fs::write(&site.settings, format!("{base}{source}"))?;
+    let hooks = Hooks {
+        read_source: past_its_end,
+        ..plain_hooks()
+    };
+    let ended = serving_with(load_settings, &site.settings, ONE_ROUND, &fixed_now, &at_once, never(), &hooks)
+        .await
+        .map_err(|error| error.to_string())?;
+    assert_eq!(ended, Stop::Capped);
+    let inserts = drained(&mut fake).iter().filter(|sql| sql.contains("jsonb_to_recordset($2")).count();
+    assert_eq!(inserts, 1);
     Ok(())
 }

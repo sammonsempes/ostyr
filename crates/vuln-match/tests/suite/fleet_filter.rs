@@ -252,6 +252,7 @@ fn a_fleet_over_the_cap_reports_it_while_every_package_is_tried() -> TestResult 
     let packages: Vec<Package> = (0..BIG_PACKAGES).map(|index| package("Debian:12", &format!("pkg-{index}"))).collect();
     let device = |name: &str| DeviceScan {
         agent: name.to_owned(),
+        system: None,
         newest_gap: None,
         inventory: Ok(packages
             .iter()
