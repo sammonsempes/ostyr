@@ -29,9 +29,6 @@ use tempfile::TempDir;
 use time::OffsetDateTime;
 
 
-const YEAR: i32 = 2026;
-
-
 const NOW_SECONDS: i64 = 1_800_000_000;
 
 
@@ -155,7 +152,7 @@ fn limits() -> ForwardLimits {
 
 
 fn send(rig: &mut Rig, peer: IpAddr, datagram: &[u8]) {
-    handle_datagram(&mut rig.runtime, SocketAddr::new(peer, PORT), datagram, (0, Some(RECEIVED_MS)), YEAR);
+    handle_datagram(&mut rig.runtime, SocketAddr::new(peer, PORT), datagram, (0, Some(RECEIVED_MS)));
 }
 
 
@@ -395,7 +392,7 @@ fn a_flow_event_keeps_the_traffic_source_and_names_the_exporter_in_host_ip() -> 
 
 
 fn parsed(line: &str) -> Result<site_collector::model::SyslogRecord, Box<dyn std::error::Error>> {
-    Ok(site_collector::parse::parse_syslog(line.as_bytes(), YEAR)?)
+    Ok(site_collector::parse::parse_syslog(line.as_bytes(), now()?)?)
 }
 
 

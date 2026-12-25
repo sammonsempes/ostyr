@@ -3,6 +3,7 @@ use crate::error::ParseError;
 use crate::model::{Collector, Outcome, SyslogRecord};
 use crate::parse::parse_syslog;
 use crate::types::{Millis, SourceId};
+use time::OffsetDateTime;
 
 
 fn record_result(collector: &mut Collector, source: SourceId, now: Millis, result: Result<SyslogRecord, ParseError>) -> Outcome {
@@ -21,9 +22,9 @@ fn record_result(collector: &mut Collector, source: SourceId, now: Millis, resul
 }
 
 
-pub fn process_datagram(collector: &mut Collector, source: SourceId, payload: &[u8], now: Millis, year: i32) -> Outcome {
+pub fn process_datagram(collector: &mut Collector, source: SourceId, payload: &[u8], now: Millis, moment: OffsetDateTime) -> Outcome {
     match admit(collector, source, payload.len(), now) {
         Err(reason) => Outcome::Dropped(reason),
-        Ok(()) => record_result(collector, source, now, parse_syslog(payload, year)),
+        Ok(()) => record_result(collector, source, now, parse_syslog(payload, moment)),
     }
 }

@@ -17,7 +17,7 @@ use tempfile::{tempdir, TempDir};
 use vuln_match::api::{vulnerabilities_access, vulnerabilities_document, vulnerabilities_router};
 use vuln_match::api_model::FindingsBackend;
 use vuln_match::limits::MAX_ASSET_FINDINGS;
-use vuln_match::store::{open_findings_of_asset, open_findings_parsed};
+use vuln_match::store::{asset_findings, tenant_findings};
 
 
 pub const PASSWORD: &str = "correct horse battery staple";
@@ -66,11 +66,11 @@ pub fn memory_backend(fake: &Arc<Fake>) -> FindingsBackend {
     FindingsBackend {
         list: Arc::new(move |scope, cursor, limit| {
             let held = Arc::clone(&list_fake);
-            Box::pin(async move { open_findings_parsed(&executor(&held), &scope, cursor, limit).await })
+            Box::pin(async move { tenant_findings(&executor(&held), &scope, cursor, limit).await })
         }),
         asset: Arc::new(move |scope, asset| {
             let held = Arc::clone(&asset_fake);
-            Box::pin(async move { open_findings_of_asset(&executor(&held), &scope, &asset, MAX_ASSET_FINDINGS).await })
+            Box::pin(async move { asset_findings(&executor(&held), &scope, &asset, MAX_ASSET_FINDINGS).await })
         }),
     }
 }

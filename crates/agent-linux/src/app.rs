@@ -40,7 +40,9 @@ use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, store_cursor, SURICATA_CURSOR_SUFFIX};
-use crate::types::{DeployRunFn, HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, ScanHookFn, SpoolLock, StageHookFn, UpdateRunFn};
+use crate::types::{
+    DeployRunFn, HealthHookFn, JournalRunFn, MonotonicFn, ProbeFn, ReadProcFn, RunFn, ScanHookFn, SpoolLock, StageHookFn, UpdateRunFn,
+};
 use crate::update_confirm::{announce_start, check_start_held, claim_pending, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
@@ -119,7 +121,7 @@ where
 }
 
 
-pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: Option<String>) -> Paths {
+pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: Option<String>, monotonic: MonotonicFn) -> Paths {
     Paths {
         export: file.export_path.clone(),
         cursor_file: file.cursor_file.clone(),
@@ -128,6 +130,7 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn, host: O
         lock: SpoolLock::default(),
         spawn,
         host,
+        monotonic,
     }
 }
 
@@ -159,6 +162,7 @@ pub struct Injected {
     pub desktop_root: PathBuf,
     pub desktop_handoff: HandoffFns,
     pub read_cgroup: ReadProcFn,
+    pub monotonic: MonotonicFn,
 }
 
 
@@ -254,6 +258,7 @@ pub fn production_injected(desktop_root: PathBuf) -> Injected {
         desktop_root,
         desktop_handoff: PRODUCTION_HANDOFF,
         read_cgroup: PRODUCTION_READ_CGROUP,
+        monotonic: monotonic_seconds,
     }
 }
 
@@ -306,6 +311,7 @@ pub async fn run_linux_with(
         desktop_root,
         desktop_handoff,
         read_cgroup,
+        monotonic,
     } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
@@ -324,7 +330,7 @@ pub async fn run_linux_with(
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
     let host = read_identity(Path::new(SYSTEM_ROOT), read_bounded).name;
-    let paths = source_paths(&file, &agent, spawn, host.clone());
+    let paths = source_paths(&file, &agent, spawn, host.clone(), monotonic);
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(
         Path::new(SYSTEM_ROOT),

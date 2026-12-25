@@ -31,6 +31,37 @@ Without `agent_spool_file` the start line is a warning (`forwarding=false`): not
 
 A forward pass follows full batches, up to 16 per second, so it keeps up with the default admission rate. The interval is measured from the end of a pass.
 
+## A damaged spool
+
+The spool is read back with a checksum on every record. When a record is unreadable, the collector sends the sound records before it and then stops sending: it never guesses what the damaged part held. There are two cases, and they are not repaired the same way:
+
+- **False bytes** (the disk reads, but what it holds is wrong: a file changed by hand), or a segment file that vanished while the collector runs. A restart repairs.
+- **A sector the disk cannot read** (the disk answers with an input/output error). A restart does not repair: the collector then does not start at all.
+
+While it still runs, both look alike, and new lines are still received and stored, up to the size of the spool:
+
+- `journalctl -u ostyr-site-collector@<instance>`: one warning `damaged frame at sequence N, N records before it are forwarded` (absent when the first record to send is itself the damaged one), then `forward failed kind="spool failure"` every second. Only the warning names the sequence.
+- `systemctl --failed`: `ostyr-site-collector-health@<instance>.service` fails once the heartbeat is older than 180 s.
+
+Repair, in every case try this first: `systemctl restart ostyr-site-collector@<instance>`. Do it soon: until then a full spool drops its oldest records.
+
+With false bytes the start cuts the damaged segment at the fault and sending goes on with the next segment. The lines received after the fault in the same segment (1 MiB at most) are lost, and nothing else.
+
+### When the restart does not repair: a sector the disk cannot read
+
+The journal then repeats `ostyr-site-collector: the spool cannot be opened: spool input/output failure: I/O error (os error 5)`. The service is started again and again (`systemctl is-active` prints `activating`), **nothing listens on the collector's port, and every line sent to it is lost until you act**.
+
+1. Stop the service: `sudo systemctl stop ostyr-site-collector@<instance>`
+2. Find the file the disk cannot read: `sudo find /var/lib/ostyr-site/<instance>/spool -type f -exec cat {} + > /dev/null`. It prints one line for each such file, for example `cat: /var/lib/ostyr-site/syslog/spool/00000000000000001515.seg: Input/output error`.
+3. Put each named segment aside by renaming it: `sudo mv <file>.seg <file>.seg.unreadable`. Do not delete it: deleting frees the bad sector for another file to use. This has been tried for segment files (`*.seg`) only.
+4. Start the service: `sudo systemctl start ostyr-site-collector@<instance>`
+
+What is lost: every line of the renamed segment (1 MiB at most for each) that was not sent yet, the sound ones after the bad sector included, and every line sent to the collector while it was not listening. The lines of the other segments are sent. A warning `spool behind the forward cursor, new epoch started` can follow the start; it is expected when the renamed segment was the newest one.
+
+How to see that it works again: `systemctl is-active` prints `active`. Send a line from another machine, `logger --server <collector address> --port 514 --udp "after the repair"` (a syslog collector; use your own port), and look for it in Ostyr. On the collector's host it goes through `/var/lib/ostyr-site/<instance>/outbox/events`, from which the agent takes it.
+
+Then check the disk, and replace it: a disk with an unreadable sector is likely to get more.
+
 ## Sender address (`host.ip`)
 
 Every syslog, NetFlow and SNMP trap event carries `host.ip`: a one-element array holding the source address of the datagram as the socket reported it (an IPv4-mapped IPv6 address is written as IPv4 text). A syslog event keeps `host.name` as the claim of the message; the address is the sender. A NetFlow event keeps `source.ip` as the traffic source and names the exporter in `host.ip` (ECS would use `observer.ip`; no schema change is made because a new column does not reach an upgraded install). A UDP source address can be spoofed by a sender on the same network segment: it is "the datagram's source address", not an authenticated identity.
