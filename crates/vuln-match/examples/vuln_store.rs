@@ -12,17 +12,17 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 use vuln_match::error::StoreError;
-use vuln_match::limits::MAX_RESOLVED_FINDINGS_PER_ASSET;
+use vuln_match::limits::{MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_SCANNED_ASSETS};
 use vuln_match::model::ScanOutcome;
 use vuln_match::model::{AssetFinding, Criticality, Finding, ScanCaps, ScoredFinding};
 use vuln_match::store::{
-    open_findings, open_findings_of_asset, rebuild_counters, record_scan_capped, ASSET_SQL, FIRST_SQL, MIGRATIONS, MIGRATION_DEADLINE,
-    MIGRATION_NAMESPACE, NEXT_SQL,
+    asset_scan, open_findings, open_findings_of_asset, rebuild_counters, record_scan_capped, scan_summary, ASSET_SQL, FIRST_SQL, MIGRATIONS,
+    MIGRATION_DEADLINE, MIGRATION_NAMESPACE, NEXT_SQL,
 };
 
 
 const USAGE: &str = "usage: vuln_store <pg.yaml> migrate | migrate-as-api | scan <tenant> <asset> <now_micros> <cap> <resolved_cap> <package/record>... \
-                     | bulk <tenant> <asset> <now_micros> <cap> <resolved_cap> <count> <prefix> | pages <tenant> <limit> | asset <tenant> <asset> <limit> | sql first|next|asset";
+                     | bulk <tenant> <asset> <now_micros> <cap> <resolved_cap> <count> <prefix> | pages <tenant> <limit> | asset <tenant> <asset> <limit> | dates <tenant> <asset> | sql first|next|asset";
 
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -122,6 +122,7 @@ async fn scenario(settings_file: &Path, words: &[String]) -> Result<(), Box<dyn 
                     max_open: cap.parse()?,
                     max_resolved: resolved_cap.parse()?,
                     max_asset_resolved: asset_cap()?,
+                    max_scanned: MAX_SCANNED_ASSETS,
                 },
             )
             .await?;
@@ -142,6 +143,7 @@ async fn scenario(settings_file: &Path, words: &[String]) -> Result<(), Box<dyn 
                     max_open: cap.parse()?,
                     max_resolved: resolved_cap.parse()?,
                     max_asset_resolved: asset_cap()?,
+                    max_scanned: MAX_SCANNED_ASSETS,
                 },
             )
             .await?;
@@ -165,6 +167,15 @@ async fn scenario(settings_file: &Path, words: &[String]) -> Result<(), Box<dyn 
         [word, tenant, asset, limit] if word == "asset" => {
             let page = open_findings_of_asset(&exec, &tenant_scope(tenant)?, asset, limit.parse()?).await?;
             writeln!(stdout(), "rows={} skipped={} next={:?}", page.findings.len(), page.skipped, page.next)?;
+        }
+        [word, tenant, asset] if word == "dates" => {
+            let scope = tenant_scope(tenant)?;
+            writeln!(
+                stdout(),
+                "scanned={:?} {:?}",
+                asset_scan(&exec, &scope, asset).await?,
+                scan_summary(&exec, &scope).await?
+            )?;
         }
         [word, name] if word == "sql" => {
             let text = [("first", FIRST_SQL), ("next", NEXT_SQL), ("asset", ASSET_SQL)]

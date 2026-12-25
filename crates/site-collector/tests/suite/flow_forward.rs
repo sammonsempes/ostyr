@@ -271,9 +271,9 @@ fn spool_handle(fixture: &Fixture) -> Result<site_collector::types::DirHandle, B
 #[test]
 fn v5_v9_and_ipfix_datagrams_reach_the_agent_spool_as_netflow_events() -> TestResult {
     let mut fixture = fixture()?;
-    handle_datagram(&mut fixture.runtime, exporter(), V5, (NOW_MONOTONIC, None), 0);
-    handle_datagram(&mut fixture.runtime, exporter(), V9, (NOW_MONOTONIC, None), 0);
-    handle_datagram(&mut fixture.runtime, exporter(), IPFIX, (NOW_MONOTONIC, None), 0);
+    handle_datagram(&mut fixture.runtime, exporter(), V5, (NOW_MONOTONIC, None));
+    handle_datagram(&mut fixture.runtime, exporter(), V9, (NOW_MONOTONIC, None));
+    handle_datagram(&mut fixture.runtime, exporter(), IPFIX, (NOW_MONOTONIC, None));
     let report = forward(&mut fixture, ListenerKind::Netflow)?;
     let expected = V5_RECORDS + TWICE * SOFTFLOWD_RECORDS;
     assert_eq!(

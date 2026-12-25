@@ -1,8 +1,8 @@
 use crate::api_model::FindingsBackend;
 use crate::error::StoreError;
 use crate::limits::MAX_ASSET_FINDINGS;
-use crate::model::FindingsPage;
-use crate::store::{open_findings_of_asset, open_findings_parsed};
+use crate::model::{AssetFindings, TenantFindings};
+use crate::store::{asset_findings, tenant_findings};
 use alerts::backend::lease;
 use alerts::pg::pg_executor;
 use core_config::reload::ReloadEngine;
@@ -18,10 +18,10 @@ pub async fn pg_list(
     scope: TenantScope,
     cursor: Option<Vec<String>>,
     limit: usize,
-) -> Result<FindingsPage, StoreError> {
+) -> Result<TenantFindings, StoreError> {
     let held = lease(&engine, &permits).await?;
     let executor = pg_executor(&held.client, held.deadline);
-    open_findings_parsed(&executor, &scope, cursor, limit).await
+    tenant_findings(&executor, &scope, cursor, limit).await
 }
 
 
@@ -30,10 +30,10 @@ pub async fn pg_asset(
     permits: Arc<Semaphore>,
     scope: TenantScope,
     asset: String,
-) -> Result<FindingsPage, StoreError> {
+) -> Result<AssetFindings, StoreError> {
     let held = lease(&engine, &permits).await?;
     let executor = pg_executor(&held.client, held.deadline);
-    open_findings_of_asset(&executor, &scope, &asset, MAX_ASSET_FINDINGS).await
+    asset_findings(&executor, &scope, &asset, MAX_ASSET_FINDINGS).await
 }
 
 

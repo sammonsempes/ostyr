@@ -213,6 +213,10 @@ pub const MAX_RESOLVED_FINDINGS_PER_TENANT: u64 = 1_000_000;
 pub const MAX_RESOLVED_FINDINGS_PER_ASSET: u64 = 100_000;
 
 
+/// Assets whose last complete look is dated, per tenant; over it the oldest date leaves and is counted.
+pub const MAX_SCANNED_ASSETS: u64 = 10_000;
+
+
 pub const LAST_SEEN_GRANULARITY_MICROS: u64 = 3_600_000_000;
 
 

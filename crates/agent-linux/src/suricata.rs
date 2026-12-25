@@ -155,6 +155,7 @@ pub fn add_counts(first: SuricataCounts, second: SuricataCounts) -> SuricataCoun
         unparsed: first.unparsed + second.unparsed,
         malformed: first.malformed + second.malformed,
         oversized: first.oversized + second.oversized,
+        over_cap: first.over_cap + second.over_cap,
         spool_full: first.spool_full + second.spool_full,
         open_refused: first.open_refused + second.open_refused,
         missing: first.missing + second.missing,
@@ -357,14 +358,17 @@ pub fn store_cursor(env: &SuricataEnv, names: &StateNames, follower: &Follower) 
 }
 
 
-/// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again). The cursor is stored here only when the follower switched to another file; every other tick leaves it to the end of the round.
+/// One tick's lines mapped and appended under the cap; a full spool leaves the follower where it was (nothing of the tick is counted, the next round reads it again); a line that could never fit even an empty share (`over_cap`) is passed and counted. The cursor is stored here only when the follower switched to another file; every other tick leaves it to the end of the round.
 pub fn commit(env: &SuricataEnv, names: &StateNames, cap: u64, state: SuricataProgress, ticked: Ticked) -> Result<SuricataProgress, SourceError> {
     let (chunk, found) = classify(&ticked.lines, env.line_limit, env.host.as_deref())?;
     let moved = position(&state.follower) != position(&ticked.follower);
-    let written = chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?;
-    if written {
+    let over = chunk.iter().map(|line| line.len() as u64 + 1).sum::<u64>() > cap;
+    let written = !over && (chunk.is_empty() || append_within(&env.lock, &env.spool, &env.sending, cap, &chunk)?);
+    if written || over {
+        let lines = chunk.len() as u64;
         let this_tick = SuricataCounts {
-            spooled: chunk.len() as u64,
+            spooled: if written { lines } else { 0 },
+            over_cap: if over { lines } else { 0 },
             ..add_counts(found, follow_counts(&ticked.counts))
         };
         let progress = SuricataProgress {
@@ -488,7 +492,7 @@ pub fn suricata_round(env: &SuricataEnv, settings: &SuricataSettings, cap: u64, 
 }
 
 
-/// The counts of a round that lost something as one warning with numbers only, and the skipped types as one info line.
+/// The counts of a round that lost something as one warning with numbers only, the lines too large for the share as another, and the skipped types as one info line.
 pub fn log_counts(counts: &SuricataCounts) {
     let lost = counts.unparsed
         + counts.malformed
@@ -521,6 +525,10 @@ pub fn log_counts(counts: &SuricataCounts) {
         );
         tracing::warn!(unparsed, malformed, oversized, spool_full, cursor_failed, "eve round lost lines");
         tracing::warn!(open_refused, successors_refused, successors_missed, read_failed, "eve round faults");
+    }
+    if counts.over_cap > 0 {
+        let over_cap = counts.over_cap;
+        tracing::warn!(over_cap, "eve lines larger than the spool share passed");
     }
     if skipped > 0 {
         let (anomaly, dropped, other) = (counts.skipped_anomaly, counts.skipped_drop, counts.skipped_other);

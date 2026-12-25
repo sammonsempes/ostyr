@@ -9,7 +9,7 @@ use crate::listen_model::{Bound, ListenerSettings, ListenerStats, Runtime, Share
 use crate::listen_settings::{open_listener_engine_from, service_paths};
 use crate::serve_model::{
     AdmissionDrops, HeartbeatTrack, Hooks, KernelMark, ServiceEvent, SocketDrops, SpoolDrops, TickMarks, ACTOR_ID, ADMISSION_LOSSES, DEBOUNCE_MILLIS,
-    EVENT_POLL, FIRST_YEAR, FORWARD_INTERVAL_MS, MAX_DRAIN_READS, MAX_EVENTS, MODULE_NAME, PROGRAM, SECONDS_PER_YEAR, SEGMENT_BYTES, TOTAL_BYTES,
+    EVENT_POLL, FORWARD_INTERVAL_MS, MAX_DRAIN_READS, MAX_EVENTS, MODULE_NAME, PROGRAM, SEGMENT_BYTES, TOTAL_BYTES,
 };
 use crate::spool::{open_spool, spool_stats, sync_range};
 use crate::spool_model::{Spool, SpoolConfig};
@@ -42,12 +42,6 @@ pub fn parse_args(args: &[String]) -> Result<PathBuf, ServeError> {
         [settings] => Ok(PathBuf::from(settings)),
         _ => Err(ServeError::Usage),
     }
-}
-
-
-pub fn current_year() -> i32 {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    FIRST_YEAR + i32::try_from(seconds / SECONDS_PER_YEAR).unwrap_or(0)
 }
 
 
@@ -197,7 +191,7 @@ pub fn drain_at_stop(runtime: &mut Runtime, shared: &SharedSocket, hooks: (Nonbl
         Ok(()) => {
             let mut buffer = vec![0u8; receive_buffer_len(runtime.applied.kind)];
             let mut recv = |target: &mut [u8]| bound.socket.recv_from(target);
-            let reads = drain_queue(runtime, &mut buffer, &mut recv, clocks, &current_year, max);
+            let reads = drain_queue(runtime, &mut buffer, &mut recv, clocks, max);
             if reads >= max {
                 let pending =
                     pending_of(&bound.socket).map_or_else(|failure| format!("unknown ({})", error_chain(&failure)), |bytes| bytes.to_string());
@@ -237,7 +231,7 @@ pub fn receive_and_forward(
         ..TickMarks::default()
     };
     (0..MAX_CYCLES).take_while(|_| !shutdown.load(Ordering::Relaxed)).for_each(|_| {
-        receive_cycle(runtime, engine, &mut buffer, &mut recv, (&now, unix_millis_now), &current_year);
+        receive_cycle(runtime, engine, &mut buffer, &mut recv, (&now, unix_millis_now));
         if forward_due(now(), last_forward) {
             before_forward();
             let current = shared.bound.load_full();

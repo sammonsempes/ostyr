@@ -40,17 +40,26 @@ pub struct FindingView {
 }
 
 
+/// `scanned_assets` is how many assets hold the date of a complete look; the oldest and newest dates are absent when there is none.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct FindingsListView {
     pub items: Vec<FindingView>,
     pub skipped: usize,
     pub next_cursor: Option<String>,
+    pub scanned_assets: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_scan_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_scan_at: Option<String>,
 }
 
 
+/// `scanned_at` is the date of the last complete look, absent when none is held: an empty list without it is never served.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct AssetView {
     pub items: Vec<FindingView>,
     pub skipped: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<String>,
 }

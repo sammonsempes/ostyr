@@ -303,6 +303,7 @@ async fn the_successful_agent_runs_reach_the_totals_of_the_linux_agent() -> Test
                 desktop_root: unused_root(),
                 desktop_handoff: agent_linux::desktop::PRODUCTION_HANDOFF,
                 read_cgroup: agent_linux::kill::read_proc_file,
+                monotonic: agent_linux::sensor::monotonic_seconds,
                 probe: agent_linux::exec_probe::PRODUCTION_PROBE,
                 spawn: spawn_named,
                 site: agent_linux::site_drain::production_site_config(),

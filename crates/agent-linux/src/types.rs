@@ -173,7 +173,6 @@ pub type OffsetFn = fn() -> i128;
 
 
 /// Monotonic seconds; a test double injects any clock.
-#[cfg(target_os = "linux")]
 pub type MonotonicFn = fn() -> u64;
 
 
