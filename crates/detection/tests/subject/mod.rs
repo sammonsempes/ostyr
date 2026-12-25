@@ -516,6 +516,7 @@ fn no_channel_of_a_notification_receives_the_subject() -> TestResult {
         NoticeTime {
             event: EventTime::Unknown,
             seen: None,
+            back: None,
         },
     );
     [
