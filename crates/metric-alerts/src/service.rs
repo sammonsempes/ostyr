@@ -407,6 +407,7 @@ pub async fn run_pass(exec: Executor<'_, '_>, fetch: Fetches<'_>, live: &Live, n
     let stop: &AtomicBool = &live.stop;
     for (name, scope) in scopes.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
         let tenant_states = states.entry(name.clone()).or_default();
+        tenant_states.pause = live.settings.round_seconds;
         if !tenant_round(exec, fetch, stop, scope, &live.rules, now, tenant_states).await {
             failed += 1;
         }

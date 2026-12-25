@@ -41,9 +41,9 @@ pub const RECOVER_SQL: &str =
                                ORDER BY latest.created DESC, latest.id DESC";
 
 
-/// Only an absence rule has no breach start in its series; a forecast is never seeded (a restart raises a new alert), threshold and rate resume from the series.
+/// Only an absence rule over one series has no breach start there (with `for_each` it is in the last points, see `fleet`); a forecast is never seeded (a restart raises a new alert), threshold and rate resume from the series.
 pub fn needs_recovery(rule: &Rule) -> bool {
-    matches!(rule.condition, Condition::Absence { .. })
+    matches!(rule.condition, Condition::Absence { .. }) && rule.for_each.is_none()
 }
 
 

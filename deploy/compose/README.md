@@ -229,6 +229,29 @@ sudo rm -rf /run/ostyr-stack-watch
     runbook: deploy/compose/README.md
 ```
 
+**One rule for every machine that stops.** In place of one `host.down` rule a server, this one watches every machine that reported in the last 7 days, and never fires on a fresh install. It is not shipped yet:
+
+```yaml
+  - id: machine.down
+    metric: system.uptime
+    for_each: [host.id]
+    except: {host.id: [laptop1]}
+    condition: {kind: absence, interval: 60}
+    close_after: 300
+    severity: high
+    runbook: deploy/compose/README.md
+```
+
+A machine that stops is told by its name after 2 to 5 minutes. When every machine falls silent together (the gateway, the bus or `metrics` stopped, or the link is down), there is one alert, `hosts=all`, and nobody is named. `except` names the machines that may be off, such as a laptop; they still prove that the platform receives. `interval` must equal the `metrics.interval_seconds` of the agents, and `round_seconds` in `metric-alerts.yaml` must not be above it, or a dead machine can stay unseen. What it does not do well:
+
+- When the link drops several times in a few minutes, a machine that is alive can be named; its alert ends when it is heard again.
+- When only one other machine is still heard and it reports less than once every 4 minutes, the dead one is not named: you get `hosts=all`. If it reports every 90 seconds to 4 minutes, the name comes after 10 to 13 minutes.
+- When the last two machines stop within 10 minutes of each other, you get `hosts=all`, not their names.
+- When a switch or the Wi-Fi fails and one machine is still heard, there is one alert for each machine behind it.
+- When the Ostyr host itself is off, nobody is there to say it.
+- A machine that sends tens of millions of measures can make this rule fail at each round: nobody is told then, only the log of `metric-alerts` says it.
+- A machine removed for good gives one alert, which you close by hand; after 7 days of silence it is no longer watched.
+
 There is no disk forecast rule: a `Forecast` projects a growing series towards its capacity, and the agent reports free bytes, which shrink (a disk already full never reaches the limit as `free`), so a plain threshold is used.
 
 **Metrics series** (R01C, tenant `default`). The platform serves `GET /metrics/series` (module `metrics`, permission `metrics.read`) and the Web UI `/hosts` reads it, through the ClickHouse user `metricsread` (SELECT on `metric_samples` and the three rollup tables only, row policy `tenant = 'default'`, `readonly` profile) named by `config/metrics-fetch.yaml`; its password `secrets/clickhouse_metricsread_password` is owned by the platform uid, mode 0400, and mounted in `platform` only. An install made before this change must delete `secrets/clickhouse_users` and rerun `init.sh` (the file gains the user `metricsread`), then recreate `clickhouse` and `platform`.

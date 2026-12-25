@@ -3,6 +3,7 @@
 use crate::error::RuleError;
 use crate::evaluate::evaluate;
 use crate::fetch::{pairs_bytes, param_pair, SeriesData};
+use crate::fleet::MAX_FLEET_INTERVAL_SECONDS;
 use crate::model::{Condition, Rule};
 use crate::query::{
     aggregate_of, filters_of, hour_table, time_column, value_expression, window_and_step, MetricQuery, SetQuery, Span, EVALUATION_STEP_SECONDS,
@@ -77,6 +78,10 @@ pub fn written_list<'de, Source: Deserializer<'de>>(source: Source) -> Result<Op
 
 /// The first thing wrong in the `for_each` of the rule, by name.
 pub fn set_fault(rule: &Rule) -> Option<&'static str> {
+    let fleet_interval = match rule.condition {
+        Condition::Absence { interval } => Some(interval),
+        _ => None,
+    };
     rule.for_each.as_deref().and_then(|names| {
         let checks = [
             (
@@ -94,8 +99,23 @@ pub fn set_fault(rule: &Rule) -> Option<&'static str> {
                 names.iter().all(|name| bounded(name, MAX_LABEL_LEN) && validate_identifier(name).is_ok()),
             ),
             (
-                "for_each: only with a threshold or rate condition",
-                matches!(rule.condition, Condition::Threshold { .. } | Condition::Rate { .. }),
+                "for_each: only with a threshold, rate or absence condition",
+                matches!(
+                    rule.condition,
+                    Condition::Threshold { .. } | Condition::Rate { .. } | Condition::Absence { .. }
+                ),
+            ),
+            (
+                "for_each: an absence condition only with host.id alone",
+                fleet_interval.is_none() || names.len() == 1,
+            ),
+            (
+                "for_each: an absence condition only with a for of 0",
+                fleet_interval.is_none() || rule.hold_for == 0,
+            ),
+            (
+                "for_each: an absence condition only with an interval of at most 43200 seconds",
+                fleet_interval.is_none_or(|interval| interval <= MAX_FLEET_INTERVAL_SECONDS),
             ),
             ("for_each: only with a for of at most 600 seconds", rule.hold_for <= MAX_SET_HOLD_SECONDS),
         ];

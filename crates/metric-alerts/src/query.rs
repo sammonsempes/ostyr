@@ -203,20 +203,36 @@ pub struct Span {
 
 /// The `WHERE` clause every query of a rule carries (tenant, metric, time bounds, selector) and its parameters.
 pub fn filters_of(rule: &Rule, tenant: &TenantScope, span: &Span, metric: &str) -> Result<(String, QueryParams), RuleError> {
+    open_filters(rule, tenant, (span.table, span.from), Some(span.to), metric)
+}
+
+
+/// Like `filters_of`; without `to` the clause has no upper bound on time.
+pub fn open_filters(
+    rule: &Rule,
+    tenant: &TenantScope,
+    (table, from): (MetricsTable, u64),
+    to: Option<u64>,
+    metric: &str,
+) -> Result<(String, QueryParams), RuleError> {
     let (clauses, label_params) = selector_clauses(rule)?;
-    let time = quote_identifier(time_column(span.table))?;
+    let time = quote_identifier(time_column(table))?;
+    let upper: String = to
+        .iter()
+        .map(|_| format!("    AND {time} <= toDateTime64({{to:UInt64}}, 3, 'UTC')\n"))
+        .collect();
     let tenant_column = quote_identifier(TENANT_COLUMN)?;
     let text = format!(
-        "WHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} >= toDateTime64({{from:UInt64}}, 3, 'UTC')\n    AND {time} <= toDateTime64({{to:UInt64}}, 3, 'UTC')\n{}",
+        "WHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} >= toDateTime64({{from:UInt64}}, 3, 'UTC')\n{upper}{}",
         clauses.concat()
     );
     let base = vec![
         ("tenant".to_string(), tenant_of(tenant).to_owned()),
         ("metric".to_string(), metric.to_owned()),
-        ("from".to_string(), span.from.to_string()),
-        ("to".to_string(), span.to.to_string()),
+        ("from".to_string(), from.to_string()),
     ];
-    Ok((text, [base, label_params].concat()))
+    let bound: QueryParams = to.iter().map(|until| ("to".to_string(), until.to_string())).collect();
+    Ok((text, [base, bound, label_params].concat()))
 }
 
 

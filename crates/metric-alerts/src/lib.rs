@@ -7,6 +7,7 @@ pub mod evaluate;
 pub mod fetch;
 pub mod fetch_cli;
 pub mod fingerprint;
+pub mod fleet;
 pub mod forecast;
 pub mod model;
 pub mod query;

@@ -6,6 +6,7 @@ use crate::error::RuleError;
 use crate::evaluate::{evaluate_with_capacity, Inputs};
 use crate::fetch::{FetchError, SeriesData};
 use crate::fingerprint::fingerprint;
+use crate::fleet::{step_fleet, Fleet};
 use crate::model::{Condition, Rule, RuleFile};
 use crate::query::{baseline_sql, capacity_sql, rule_sql};
 use crate::recover::{held_since, needs_recovery};
@@ -34,7 +35,7 @@ pub const MAX_ROUND_FIRINGS: usize = MAX_ROUND_STATES + MAX_ROUND_STATES / MAX_S
 pub const NON_FINITE_PRESENCE: f64 = 0.0;
 
 
-/// Previous state per `fingerprint(rule id, labels of the firing)` and the last sets of each rule with `for_each`; rebuilt every round, so a rule that left the file leaves both.
+/// Previous state per `fingerprint(rule id, labels of the firing)`, the last sets of each rule with `for_each` and the fleet of each one on absence, rebuilt every round, so a rule that left the file leaves all three; `pause` is the live time between two rounds, written by `run_pass`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundStates {
     pub tenant: Option<String>,
@@ -44,6 +45,8 @@ pub struct RoundStates {
     pub candidates: BTreeMap<String, Timestamp>,
     pub states: BTreeMap<String, AlertState>,
     pub sets: BTreeMap<String, LastSets>,
+    pub fleets: BTreeMap<String, Fleet>,
+    pub pause: u64,
 }
 
 
@@ -134,6 +137,7 @@ pub struct Accumulator {
     pub counts: RoundCounts,
     pub evaluated_keys: BTreeSet<String>,
     pub sets: BTreeMap<String, LastSets>,
+    pub fleets: BTreeMap<String, Fleet>,
 }
 
 
@@ -316,6 +320,18 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
 }
 
 
+/// Keeps the last sets of the rule and lists one firing for each passed bound, dated at the start of the day.
+pub fn keep_sets(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>, last: LastSets) -> Accumulator {
+    let today = AlertState::Firing {
+        since: context.now - context.now % SECONDS_PER_DAY,
+    };
+    acc.firings
+        .extend(last.not_watched.iter().filter_map(|labels| firing_of(context, rule, labels, &today)));
+    acc.sets.insert(rule.id.clone(), last);
+    acc
+}
+
+
 /// One rule over each of its sets, and one firing for each bound they pass; a failed list or data query is one failure and leaves the last sets of the rule, their states and their firings as they were.
 pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &RoundContext<'_>) -> Accumulator {
     let (sets, not_watched): (Vec<(Labels, Option<SeriesData>)>, Vec<Labels>) = match read_sets(rule, names, context) {
@@ -334,20 +350,11 @@ pub fn step_sets(mut acc: Accumulator, rule: &Rule, names: &[String], context: &
             (last.watched.into_iter().map(|labels| (labels, None)).collect(), last.not_watched)
         }
     };
-    let today = AlertState::Firing {
-        since: context.now - context.now % SECONDS_PER_DAY,
+    let last = LastSets {
+        watched: sets.iter().map(|(labels, _)| labels.clone()).collect(),
+        not_watched,
     };
-    acc.firings
-        .extend(not_watched.iter().filter_map(|labels| firing_of(context, rule, labels, &today)));
-    let watched_now = sets.iter().map(|(labels, _)| labels.clone()).collect();
-    acc.sets.insert(
-        rule.id.clone(),
-        LastSets {
-            watched: watched_now,
-            not_watched,
-        },
-    );
-    sets.into_iter().fold(acc, |done, (labels, data)| {
+    sets.into_iter().fold(keep_sets(acc, rule, context, last), |done, (labels, data)| {
         let series = watched(&done, rule, labels, context);
         let state = data.map_or(series.previous, |found| set_state(rule, &found.points, &series.previous, context.now));
         record(done, rule, context, series, state)
@@ -378,10 +385,12 @@ pub fn evaluate_round(
         counts: RoundCounts::default(),
         evaluated_keys: BTreeSet::new(),
         sets: BTreeMap::new(),
+        fleets: BTreeMap::new(),
     };
-    let done = rules.rules.iter().fold(start, |acc, rule| match &rule.for_each {
-        Some(names) => step_sets(acc, rule, names, &context),
-        None => step_rule(acc, rule, &context),
+    let done = rules.rules.iter().fold(start, |acc, rule| match (&rule.for_each, &rule.condition) {
+        (Some(names), Condition::Absence { interval }) => step_fleet(acc, rule, names, *interval, &context),
+        (Some(names), _) => step_sets(acc, rule, names, &context),
+        (None, _) => step_rule(acc, rule, &context),
     });
     let failed: usize = done.counts.fetch_failures.values().sum();
     let skipped = done.counts.skipped_by_cap;
@@ -401,6 +410,7 @@ pub fn evaluate_round(
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
     states.sets = done.sets;
+    states.fleets = done.fleets;
     Ok(RoundOutcome {
         firings: done.firings,
         counts: done.counts,

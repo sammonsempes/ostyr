@@ -1306,18 +1306,14 @@ fn each_wrong_for_each_is_refused_by_name() -> TestResult {
         (format!("    {YAML_ABOVE}\n    for_each: [host.id, \"Bad Name\"]\n"), "a bad label name"),
         (format!("    {YAML_ABOVE}\n    for_each: [host.id, {long}]\n"), "a bad label name"),
         (
-            "    condition: {kind: absence, interval: 60}\n    for_each: [host.id]\n".to_owned(),
-            "only with a threshold or rate condition",
-        ),
-        (
             "    condition: {kind: forecast, window: 600, capacity: {source: fixed, value: 1}, horizon: 600, min_confidence: 0.5, min_points: 2}\n    for_each: [host.id]\n"
                 .to_owned(),
-            "only with a threshold or rate condition",
+            "only with a threshold, rate or absence condition",
         ),
         (
             "    condition: {kind: baseline, season: day, direction: above, history: 172800, deviations: 3, min_samples: 2, min_scale: 0.5}\n    for_each: [host.id]\n"
                 .to_owned(),
-            "only with a threshold or rate condition",
+            "only with a threshold, rate or absence condition",
         ),
         (
             format!("    {YAML_ABOVE}\n    for: {OVER_HOLD}\n    for_each: [host.id]\n"),

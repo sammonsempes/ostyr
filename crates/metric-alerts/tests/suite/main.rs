@@ -8,6 +8,7 @@ mod fetch_trace;
 #[path = "../common/fetches.rs"]
 mod fetches;
 mod fingerprint;
+mod fleet;
 mod forecast;
 #[cfg(unix)]
 mod heartbeat;
@@ -27,6 +28,7 @@ mod stop;
 mod stop_bound;
 #[path = "../common/stub.rs"]
 mod stub;
+mod types;
 mod url_bound;
 #[cfg(unix)]
 mod verdict;
