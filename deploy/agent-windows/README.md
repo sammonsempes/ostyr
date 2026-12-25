@@ -1,6 +1,6 @@
 # Windows agent: install on a plain host
 
-Four steps: build the stage on the Linux build host, issue an enrolment bundle on the platform host, install on the endpoint with `install.ps1`, and remove it again with `install.ps1 -Uninstall`. The agent is never signed (V2): the digests below are the only proof of what runs.
+Four steps: build the stage on the Linux build host, issue an enrolment bundle on the platform host, install on the endpoint with `install.ps1`, and remove it again with `install.ps1 -Uninstall`. The agent is not signed: the digests below are the only proof of what runs.
 
 ## 1. Build the stage (Linux build host)
 
@@ -110,7 +110,7 @@ It gives the list of the last good run. The number of rows equals that summary's
 
 A PC whose clock is wrong dates its rows wrongly: after a clock some hours ahead was set right, the list can be an old one until the next run.
 
-## Software deployments
+## 6. Software deployments
 
 A signed deployment order installs one package at one version with winget, as SYSTEM. The audit record of the order on the PC holds the exit code of each winget step.
 
@@ -135,7 +135,7 @@ After `install_failed` with `left_in_place` or `rollback_unsupported`, remove or
 
 **`interrupted` during a rollback.** When the PC also holds the record `command.deploy.rollback` for that order, the agent ended while it was putting the previous version back. The files on disk can then be incomplete while the program list still shows the new version. Measured: the installer of the previous version first removes the files of the new one, and an agent killed at that moment left 241 files of 2 721; the program still answered its version, and the same order given again answered `ok` and repaired nothing. Remove or repair the program on the PC before you order it again.
 
-## 6. Remove (`-Uninstall`, on the endpoint, elevated)
+## 7. Remove (`-Uninstall`, on the endpoint, elevated)
 
     C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ostyr-install\install.ps1 -Uninstall
 
@@ -165,7 +165,7 @@ The renamed tree is left in place for inspection and must never be deleted recur
 - More than about 14 700 detections during one pause of the agent still lose the oldest: the agent then sends a line `agent.event_gap` of reason `hole`, which the platform stores. A winget run can hold the agent for 900 s, longer than 64 MiB last at the highest rate.
 - Nothing reports a Defender log size that is put back to 1 MiB later. That a Defender platform update or a Windows feature update keeps the size is not proved.
 - The size step has no deadline: a `wevtutil.exe` that hangs holds the window, with the agent installed and running. Ctrl-C or closing the window then loses nothing but the size.
-- Unsigned until V2: `-StageDigest` identifies one build, not a source tree (the release exe is not reproducible: the PE header timestamp differs between two builds of one tree).
+- Unsigned: `-StageDigest` identifies one build, not a source tree (the release exe is not reproducible: the PE header timestamp differs between two builds of one tree).
 - The openssl checks of the Linux installer (certificate identity, key matches certificate, expiry, CA flag) are not made: PowerShell 5.1 cannot import a PEM key. A wrong pair fails closed (the TLS handshake is refused).
 - The script does not check that a command public key is a valid curve point: `init.sh` derives the keys and the bundle digest covers them. A key the agent finds weak installs, the service runs and `agent.log` names the keys file.
 - The script cannot see that the release keys file has a second hard link (the Linux installer refuses one). The access list belongs to the file, not to its name, so nobody else can write it through the other name.
