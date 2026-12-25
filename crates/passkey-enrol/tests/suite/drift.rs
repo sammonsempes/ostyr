@@ -9,11 +9,13 @@ use core_config::error::ConfigError;
 use core_config::reload::current_config;
 use openidconnect::http::{Request, Response, StatusCode};
 use passkey_enrol::drift::{
-    audit_logged, blocking_check, check_and_record, deliver, drift_alert, push_pending, record, run_ticker, tick, transition_of, CheckOutcome,
-    Release, Transition, HEALTHY_WORD, NO_USER, RULE_ID,
+    audit_logged, blocking_check, check_and_record, deliver, drift_alert, push_pending, record, run_ticker, tick, CheckOutcome, Release,
+    HEALTHY_WORD, NO_USER, OUTAGE_RULE_ID, RULE_ID,
 };
-use passkey_enrol::limits::{PENDING_ALERTS_MAX, SELFCHECK_SECONDS};
-use passkey_enrol::selfcheck::{micros_of, new_selfcheck, CheckState, Checked, Identity, PendingAlert, Reason, Recorded, Verdict};
+use passkey_enrol::limits::{PENDING_ALERTS_MAX, REFUSED_CHECKS, SELFCHECK_SECONDS, UNAVAILABLE_CHECKS};
+use passkey_enrol::selfcheck::{
+    enrolment_open, micros_of, new_selfcheck, reason_word, CheckState, Checked, Identity, PendingAlert, Reason, Recorded, SelfCheck, Verdict,
+};
 use passkey_enrol::serve::Runtime;
 use passkey_enrol::types::SelfAuditFn;
 use pg_fake::certs::{loopback, make_pki};
@@ -252,21 +254,6 @@ fn pending_tenants(rig: &Rig) -> Vec<String> {
 }
 
 
-#[test]
-fn a_transition_is_a_flip_from_healthy_or_unknown_into_drift_and_back() -> Result<(), Box<dyn Error>> {
-    let drift = Verdict::Drift(Reason::KeyPresent);
-    let other = Verdict::Drift(Reason::ExtraToken);
-    assert_eq!(transition_of(None, &drift), Transition::Entered(Reason::KeyPresent));
-    assert_eq!(transition_of(Some(&Verdict::Healthy), &drift), Transition::Entered(Reason::KeyPresent));
-    assert_eq!(transition_of(Some(&drift), &drift), Transition::Unchanged);
-    assert_eq!(transition_of(Some(&drift), &other), Transition::Unchanged);
-    assert_eq!(transition_of(Some(&drift), &Verdict::Healthy), Transition::Recovered);
-    assert_eq!(transition_of(Some(&Verdict::Healthy), &Verdict::Healthy), Transition::Unchanged);
-    assert_eq!(transition_of(None, &Verdict::Healthy), Transition::Unchanged);
-    Ok(())
-}
-
-
 fn pending(tenant: &str, since: u64) -> PendingAlert {
     PendingAlert {
         tenant: tenant.to_owned(),
@@ -284,7 +271,7 @@ fn the_alert_names_the_reason_the_tenant_and_the_user_and_nothing_from_a_reply()
     assert_eq!(alert.rule_id, "enrol.credential_drift");
     assert_eq!(alert.tenant, "acme");
     assert_eq!(alert.severity, alerts::model::Severity::High);
-    assert_eq!(alert.rule_title, "Enrolment credential drift: extra_token");
+    assert_eq!(alert.rule_title, "The account that makes passkeys has changed: extra_token");
     assert_eq!(alert.event_ids, ["reason:extra_token".to_owned(), format!("since:{SINCE}")]);
     assert_eq!(alert.event_time, SINCE.to_string());
     assert_eq!(alert.created_micros, NOW_MICROS);
@@ -346,7 +333,8 @@ async fn a_drift_stores_one_alert_per_tenant_once_audits_it_and_a_return_to_heal
     locked(&rig.scenario).keys = json_list(&[serde_json::json!({"id": "9", "userId": ENROL_USER})]);
     tick(&rig.runtime, blocking_check, &audit).await;
     assert_eq!(verdict_of_rig(&rig), Some(Verdict::Drift(Reason::KeyPresent)));
-    assert_eq!(inserts(&mut rig), 0);
+    assert_eq!(inserts(&mut rig), TENANTS);
+    assert_eq!(locked(&heard).len(), TENANTS);
     *locked(&rig.scenario) = healthy_scenario();
     tick(&rig.runtime, blocking_check, &audit).await;
     assert_eq!(verdict_of_rig(&rig), Some(Verdict::Healthy));
@@ -444,17 +432,17 @@ async fn an_alert_queued_while_the_store_was_busy_is_kept_behind_the_failed_ones
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recorded_ids_file_that_cannot_be_read_is_unavailable_with_no_zitadel_call_and_an_alert_with_no_user() -> Result<(), Box<dyn Error>> {
+async fn a_recorded_ids_file_that_cannot_be_read_is_told_at_once_under_its_own_word_with_no_zitadel_call_and_no_user() -> Result<(), Box<dyn Error>> {
     let mut rig = rig().await?;
     let settings = current_config(&rig.runtime.enrol);
     fs::remove_file(&settings.recorded_ids_file)?;
     let heard: Heard = Arc::new(Mutex::new(Vec::new()));
     let audit = hearing(&heard);
     tick(&rig.runtime, blocking_check, &audit).await;
-    assert_eq!(verdict_of_rig(&rig), Some(Verdict::Drift(Reason::Unavailable)));
+    assert_eq!(verdict_of_rig(&rig), Some(Verdict::Drift(Reason::FilesUnreadable)));
     assert!(locked(&rig.log).is_empty());
     assert_eq!(inserts(&mut rig), TENANTS);
-    assert_eq!(*locked(&heard), [("unavailable".to_owned(), NO_USER.to_owned(), Outcome::Failure)]);
+    assert_eq!(*locked(&heard), [("files_unreadable".to_owned(), NO_USER.to_owned(), Outcome::Failure)]);
     Ok(())
 }
 
@@ -541,6 +529,12 @@ async fn the_blocking_check_fails_when_the_settings_have_no_usable_origin() -> R
 
 
 fn outcome(verdict: Verdict, user: Option<&str>, tenants: &[&str]) -> CheckOutcome {
+    outcome_at(verdict, user, tenants, 0)
+}
+
+
+/// A check that ran `before_now` microseconds before the clock of the tests.
+fn outcome_at(verdict: Verdict, user: Option<&str>, tenants: &[&str], before_now: usize) -> CheckOutcome {
     CheckOutcome {
         checked: Checked {
             verdict,
@@ -552,7 +546,7 @@ fn outcome(verdict: Verdict, user: Option<&str>, tenants: &[&str]) -> CheckOutco
                 origin: "https://zitadel.example.test".to_owned(),
                 token_file: PathBuf::from("/run/secrets/token"),
             },
-            at_micros: micros_of(fixed_clock()),
+            at_micros: micros_of(fixed_clock()) - before_now as u64,
         },
         tenants: tenants.iter().map(|tenant| (*tenant).to_owned()).collect(),
     }
@@ -664,5 +658,258 @@ async fn the_self_check_waits_for_the_listener_checks_once_signals_and_then_tick
 #[tokio::test]
 async fn the_pause_resolves() -> Result<(), Box<dyn Error>> {
     passkey_enrol::serve::pause(Duration::ZERO).await;
+    Ok(())
+}
+
+
+const HEALTHY: Verdict = Verdict::Healthy;
+
+
+const ABSENT: Verdict = Verdict::Drift(Reason::Unavailable);
+
+
+const REFUSED: Verdict = Verdict::Drift(Reason::Refused);
+
+
+const EXTRA: Verdict = Verdict::Drift(Reason::ExtraToken);
+
+
+const KEY: Verdict = Verdict::Drift(Reason::KeyPresent);
+
+
+const OUTAGE: usize = UNAVAILABLE_CHECKS as usize;
+
+
+const LONG_OUTAGE: usize = 500;
+
+
+const AGREED_OUTAGE: usize = 10;
+
+
+const AGREED_REFUSALS: u32 = 2;
+
+
+const AFTER_TWO: usize = 2;
+
+
+const AFTER_THREE: usize = 3;
+
+
+const TWENTY: usize = 20;
+
+
+const WHOLE_RUN: usize = 1_000;
+
+
+/// Records the checks in order, one microsecond apart, and refuses a gate that is open on anything but a healthy check.
+fn replay(selfcheck: &SelfCheck, checks: &[Verdict], audit: SelfAuditFn<'_>) {
+    checks.iter().enumerate().for_each(|(index, verdict)| {
+        let made = outcome_at(*verdict, Some(ENROL_USER), &["acme"], WHOLE_RUN - index);
+        let identity = made.checked.identity.clone();
+        record(selfcheck, made, audit);
+        assert_eq!(enrolment_open(selfcheck, &identity), *verdict == HEALTHY, "check {index}");
+    });
+}
+
+
+/// The reasons told for these checks, each with the index of the check its alert is dated by.
+fn told(checks: &[Verdict]) -> Vec<(Reason, usize)> {
+    let selfcheck = new_selfcheck(fixed_clock);
+    replay(&selfcheck, checks, &|_reason, _user, _outcome| Ok(()));
+    let first = micros_of(fixed_clock()) - WHOLE_RUN as u64;
+    let state = locked(&selfcheck.state);
+    state
+        .pending
+        .iter()
+        .map(|alert| (alert.reason, usize::try_from(alert.since_micros - first).unwrap_or(usize::MAX)))
+        .collect()
+}
+
+
+fn heard_for(checks: &[Verdict]) -> Vec<(String, Outcome)> {
+    let heard: Heard = Arc::new(Mutex::new(Vec::new()));
+    replay(&new_selfcheck(fixed_clock), checks, &hearing(&heard));
+    let lines = locked(&heard);
+    lines.iter().map(|(reason, _, outcome)| (reason.clone(), *outcome)).collect()
+}
+
+
+#[test]
+fn an_outage_shorter_than_the_limit_is_never_told_and_starts_stay_refused() -> Result<(), Box<dyn Error>> {
+    let short = [vec![ABSENT; OUTAGE - 1], vec![HEALTHY]].concat();
+    assert_eq!(told(&short), []);
+    assert_eq!(told(&[vec![HEALTHY], short.clone()].concat()), []);
+    assert_eq!(
+        heard_for(&short),
+        [("unavailable".to_owned(), Outcome::Failure), (HEALTHY_WORD.to_owned(), Outcome::Success)]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_long_outage_is_told_once_at_the_limit_with_the_time_of_its_first_check() -> Result<(), Box<dyn Error>> {
+    assert_eq!(OUTAGE, AGREED_OUTAGE);
+    for length in [OUTAGE, OUTAGE + 1, LONG_OUTAGE] {
+        let checks = [vec![HEALTHY], vec![ABSENT; length]].concat();
+        assert_eq!(told(&checks), [(Reason::Unavailable, 1)], "{length}");
+        assert_eq!(
+            heard_for(&checks),
+            vec![("unavailable".to_owned(), Outcome::Failure); TENANTS],
+            "{length}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_change_is_told_at_the_first_check_that_sees_it_and_once_until_a_healthy_check() -> Result<(), Box<dyn Error>> {
+    let extra = (Reason::ExtraToken, 0);
+    assert_eq!(told(&[EXTRA]), [extra]);
+    assert_eq!(told(&[EXTRA; MANY]), [extra]);
+    assert_eq!(told(&[ABSENT, ABSENT, ABSENT, EXTRA]), [(Reason::ExtraToken, AFTER_THREE)]);
+    let around = [vec![EXTRA], vec![ABSENT; TWENTY], vec![EXTRA]].concat();
+    assert_eq!(told(&around), [extra, (Reason::Unavailable, 1)]);
+    assert_eq!(told(&[EXTRA, KEY, EXTRA, KEY]), [extra, (Reason::KeyPresent, 1)]);
+    assert_eq!(told(&[EXTRA, HEALTHY, EXTRA]), [extra, (Reason::ExtraToken, AFTER_TWO)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_healthy_check_or_another_reason_starts_the_count_again() -> Result<(), Box<dyn Error>> {
+    assert_eq!(told(&[ABSENT, HEALTHY].repeat(TWENTY)), []);
+    let nine = vec![ABSENT; OUTAGE - 1];
+    assert_eq!(told(&[nine.clone(), vec![HEALTHY], nine.clone()].concat()), []);
+    assert_eq!(told(&[nine.clone(), vec![REFUSED], nine.clone()].concat()), []);
+    assert_eq!(told(&[nine.clone(), vec![EXTRA], nine].concat()), [(Reason::ExtraToken, OUTAGE - 1)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_refusal_is_told_at_the_second_check_in_a_row() -> Result<(), Box<dyn Error>> {
+    assert_eq!(REFUSED_CHECKS, AGREED_REFUSALS);
+    assert_eq!(told(&[HEALTHY, REFUSED, REFUSED]), [(Reason::Refused, 1)]);
+    assert_eq!(told(&[REFUSED; OUTAGE - 1]), [(Reason::Refused, 0)]);
+    assert_eq!(told(&[REFUSED, HEALTHY, REFUSED]), []);
+    assert_eq!(told(&[REFUSED, ABSENT, REFUSED]), []);
+    assert_eq!(
+        heard_for(&[REFUSED, HEALTHY]),
+        [("refused".to_owned(), Outcome::Failure), (HEALTHY_WORD.to_owned(), Outcome::Success)]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_outage_has_its_own_rule_and_every_other_reason_is_a_change_with_its_word() -> Result<(), Box<dyn Error>> {
+    assert_eq!((RULE_ID, OUTAGE_RULE_ID), ("enrol.credential_drift", "enrol.check_unavailable"));
+    let alert_for = |reason| {
+        drift_alert(
+            &PendingAlert {
+                reason,
+                ..pending("acme", SINCE)
+            },
+            NOW_MICROS,
+        )
+    };
+    let outage = alert_for(Reason::Unavailable);
+    assert_eq!(outage.rule_id, OUTAGE_RULE_ID);
+    assert_eq!(outage.rule_title, "The account that makes passkeys cannot be checked");
+    assert_eq!(outage.severity, alerts::model::Severity::High);
+    assert_eq!(outage.id, alerts::id::alert_id("acme", OUTAGE_RULE_ID, &outage.event_ids));
+    for reason in [
+        Reason::Refused,
+        Reason::FilesUnreadable,
+        Reason::UserMismatch,
+        Reason::SecretPresent,
+        Reason::KeyPresent,
+        Reason::ExtraToken,
+        Reason::TokenMissing,
+        Reason::TokenExpired,
+    ] {
+        let change = alert_for(reason);
+        assert_eq!(change.rule_id, RULE_ID);
+        assert_eq!(
+            change.rule_title,
+            format!("The account that makes passkeys has changed: {}", reason_word(reason))
+        );
+        assert_eq!(told(&[Verdict::Drift(reason); TENANTS]).len(), 1, "{reason:?}");
+    }
+    Ok(())
+}
+
+
+/// The documents of the alerts stored since the last look.
+fn stored(rig: &mut Rig) -> Vec<String> {
+    drain(&mut rig.fake.statements)
+        .into_iter()
+        .filter(|line| line.starts_with("PARAMS") && line.contains("enrol."))
+        .collect()
+}
+
+
+/// What `serve` starts: one check, then `rounds` more.
+async fn check_rounds(rig: &Rig, listener: &core_api::types::SharedListener, rounds: usize) {
+    passkey_enrol::serve::start_selfcheck(Arc::clone(&rig.runtime), listener.clone(), rounds as u64, one_minute_wait, None).await;
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ticker_of_the_service_tells_an_outage_at_its_tenth_check_and_a_refusal_at_its_second() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let dir = tempdir()?;
+    let environment = crate::serve::env(dir.path()).await?;
+    let running = crate::serve::start_with(environment.arguments.clone(), crate::finish::finish_builder).await?;
+    locked(&rig.scenario).status = StatusCode::SERVICE_UNAVAILABLE;
+    check_rounds(&rig, &running.listener, OUTAGE - TENANTS).await;
+    assert_eq!(locked(&rig.log).len(), CALLS_PER_CHECK * (OUTAGE - 1));
+    assert_eq!(verdict_of_rig(&rig), Some(ABSENT));
+    assert_eq!(stored(&mut rig), Vec::<String>::new());
+    check_rounds(&rig, &running.listener, 0).await;
+    let outage = stored(&mut rig);
+    assert_eq!(outage.len(), TENANTS);
+    assert!(outage
+        .iter()
+        .all(|line| line.contains("enrol.check_unavailable") && line.contains("The account that makes passkeys cannot be checked")));
+    locked(&rig.scenario).status = StatusCode::UNAUTHORIZED;
+    check_rounds(&rig, &running.listener, 1).await;
+    let change = stored(&mut rig);
+    assert_eq!(change.len(), TENANTS);
+    assert!(change
+        .iter()
+        .all(|line| line.contains("enrol.credential_drift") && line.contains("The account that makes passkeys has changed: refused")));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_did_not_end_counts_neither_as_healthy_nor_as_absent() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let heard: Heard = Arc::new(Mutex::new(Vec::new()));
+    let audit = hearing(&heard);
+    locked(&rig.scenario).status = StatusCode::SERVICE_UNAVAILABLE;
+    for _check in 1..OUTAGE {
+        tick(&rig.runtime, blocking_check, &audit).await;
+    }
+    for _check in 0..TWENTY {
+        tick(&rig.runtime, failing_check, &audit).await;
+        tick(&rig.runtime, panicking_check, &audit).await;
+    }
+    rig.runtime.selfcheck.running.store(true, Ordering::SeqCst);
+    tick(&rig.runtime, blocking_check, &audit).await;
+    rig.runtime.selfcheck.running.store(false, Ordering::SeqCst);
+    assert_eq!(inserts(&mut rig), 0);
+    tick(&rig.runtime, blocking_check, &audit).await;
+    assert_eq!(inserts(&mut rig), TENANTS);
+    *locked(&rig.scenario) = healthy_scenario();
+    locked(&rig.scenario).pats = extra_token();
+    tick(&rig.runtime, blocking_check, &audit).await;
+    assert_eq!(inserts(&mut rig), TENANTS);
+    tick(&rig.runtime, panicking_check, &audit).await;
+    tick(&rig.runtime, blocking_check, &audit).await;
+    assert_eq!(inserts(&mut rig), 0);
     Ok(())
 }

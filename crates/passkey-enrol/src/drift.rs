@@ -1,8 +1,8 @@
 //! The periodic check, its transitions and the alert, audit record and log line each transition gives.
 
-use crate::limits::{PENDING_ALERTS_MAX, SELFCHECK_ROUNDS, SELFCHECK_SECONDS};
+use crate::limits::{PENDING_ALERTS_MAX, REFUSED_CHECKS, SELFCHECK_ROUNDS, SELFCHECK_SECONDS, UNAVAILABLE_CHECKS};
 use crate::selfcheck::{
-    fetch_replies, identity_of, locked, micros_of, reason_word, verdict_of, CheckState, Checked, PendingAlert, Reason, SelfCheck, Verdict,
+    fetch_replies, identity_of, locked, micros_of, reason_word, verdict_of, CheckState, Checked, PendingAlert, Reason, Run, SelfCheck, Verdict,
 };
 use crate::serve::{take_snapshot, Runtime};
 use crate::settings::ACTOR;
@@ -27,6 +27,15 @@ use tokio_postgres::Client;
 
 
 pub const RULE_ID: &str = "enrol.credential_drift";
+
+
+pub const OUTAGE_RULE_ID: &str = "enrol.check_unavailable";
+
+
+pub const OUTAGE_TITLE: &str = "The account that makes passkeys cannot be checked";
+
+
+pub const CHANGE_TITLE: &str = "The account that makes passkeys has changed";
 
 
 pub const AUDIT_ACTION: &str = "enrol.selfcheck";
@@ -55,9 +64,11 @@ pub struct CheckOutcome {
 }
 
 
+/// What one check changes: starts refused from now on, a reason to tell with the time of its first check, or healthy again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
     Entered(Reason),
+    Told(Run),
     Recovered,
     Unchanged,
 }
@@ -74,26 +85,80 @@ impl Drop for Release<'_> {
 }
 
 
-/// From a healthy or unknown state into drift is a transition; a drift to another drift, or staying healthy, is not.
-pub fn transition_of(previous: Option<&Verdict>, current: &Verdict) -> Transition {
-    match (previous, current) {
-        (Some(Verdict::Drift(_)), Verdict::Drift(_)) => Transition::Unchanged,
-        (_, Verdict::Drift(reason)) => Transition::Entered(*reason),
-        (Some(Verdict::Drift(_)), Verdict::Healthy) => Transition::Recovered,
-        (_, Verdict::Healthy) => Transition::Unchanged,
+/// How many checks in a row must give the reason before it is told; a real change is told at once.
+pub fn checks_before_told(reason: Reason) -> u32 {
+    match reason {
+        Reason::Unavailable => UNAVAILABLE_CHECKS,
+        Reason::Refused => REFUSED_CHECKS,
+        _ => 1,
     }
 }
 
 
-/// The alert of one tenant for one transition: the ids carry the reason and the check time, so each flip is a distinct alert.
+/// The run this check belongs to: one more of the same reason, or the first of another.
+pub fn next_run(previous: Option<Run>, reason: Reason, at_micros: u64) -> Run {
+    previous.filter(|run| run.reason == reason).map_or(
+        Run {
+            reason,
+            checks: 1,
+            since_micros: at_micros,
+        },
+        |run| Run {
+            checks: run.checks.saturating_add(1),
+            ..run
+        },
+    )
+}
+
+
+/// Counts the check in the memory: each reason is told once until a healthy check, which alone empties what was told.
+pub fn transition_of(state: &mut CheckState, checked: &Checked) -> Transition {
+    let was_refusing = state.last.as_ref().is_some_and(|last| last.verdict != Verdict::Healthy);
+    match checked.verdict {
+        Verdict::Healthy => {
+            state.run = None;
+            state.told.clear();
+            if was_refusing {
+                Transition::Recovered
+            } else {
+                Transition::Unchanged
+            }
+        }
+        Verdict::Drift(reason) => {
+            let run = next_run(state.run, reason, checked.at_micros);
+            state.run = Some(run);
+            if run.checks >= checks_before_told(reason) && !state.told.contains(&reason) {
+                state.told.push(reason);
+                Transition::Told(run)
+            } else if was_refusing {
+                Transition::Unchanged
+            } else {
+                Transition::Entered(reason)
+            }
+        }
+    }
+}
+
+
+/// The rule id and the title: an outage has its own, every other reason is a change with its word.
+pub fn rule_of(reason: Reason) -> (&'static str, String) {
+    match reason {
+        Reason::Unavailable => (OUTAGE_RULE_ID, OUTAGE_TITLE.to_owned()),
+        other => (RULE_ID, format!("{CHANGE_TITLE}: {}", reason_word(other))),
+    }
+}
+
+
+/// The alert of one tenant for one told reason: the ids carry the reason and the time of its first check, so each telling is a distinct alert.
 pub fn drift_alert(pending: &PendingAlert, now_micros: u64) -> Alert {
     let word = reason_word(pending.reason);
+    let (rule_id, rule_title) = rule_of(pending.reason);
     let event_ids = vec![format!("reason:{word}"), format!("since:{}", pending.since_micros)];
     Alert {
-        id: alert_id(&pending.tenant, RULE_ID, &event_ids),
+        id: alert_id(&pending.tenant, rule_id, &event_ids),
         tenant: pending.tenant.clone(),
-        rule_id: RULE_ID.to_owned(),
-        rule_title: format!("Enrolment credential drift: {word}"),
+        rule_id: rule_id.to_owned(),
+        rule_title,
         severity: Severity::High,
         event_time: pending.since_micros.to_string(),
         created_micros: now_micros.min(MAX_CREATED_MICROS),
@@ -156,7 +221,7 @@ pub fn blocking_check(runtime: &Runtime) -> Result<CheckOutcome, ConfigError> {
         (recorded, fetch_replies(&target, recorded))
     });
     let now = (runtime.selfcheck.clock)();
-    let verdict = replies.map_or(Verdict::Drift(Reason::Unavailable), |(recorded, answers)| {
+    let verdict = replies.map_or(Verdict::Drift(Reason::FilesUnreadable), |(recorded, answers)| {
         verdict_of(&answers, recorded, now.unix_timestamp())
     });
     Ok(CheckOutcome {
@@ -170,20 +235,20 @@ pub fn blocking_check(runtime: &Runtime) -> Result<CheckOutcome, ConfigError> {
 }
 
 
-/// Stores the verdict, queues one alert per tenant when it entered drift, and audits and logs the transition.
+/// Stores the verdict and its memory under one lock, queues one alert per tenant for a told reason, and audits and logs the transition.
 pub fn record(selfcheck: &SelfCheck, outcome: CheckOutcome, audit: SelfAuditFn<'_>) {
     let CheckOutcome { checked, tenants } = outcome;
     let user_id = checked.identity.recorded.as_ref().map(|recorded| recorded.user_id.clone());
     let change = {
         let mut state = locked(&selfcheck.state);
-        let change = transition_of(state.last.as_ref().map(|last| &last.verdict), &checked.verdict);
-        if let Transition::Entered(reason) = change {
+        let change = transition_of(&mut state, &checked);
+        if let Transition::Told(run) = change {
             let added = tenants
                 .into_iter()
                 .map(|tenant| PendingAlert {
                     tenant,
-                    reason,
-                    since_micros: checked.at_micros,
+                    reason: run.reason,
+                    since_micros: run.since_micros,
                     user_id: user_id.clone(),
                 })
                 .collect();
@@ -196,7 +261,13 @@ pub fn record(selfcheck: &SelfCheck, outcome: CheckOutcome, audit: SelfAuditFn<'
     match change {
         Transition::Entered(reason) => {
             let word = reason_word(reason);
-            tracing::warn!(reason = word, "enrolment credentials drifted, starts are refused");
+            tracing::warn!(reason = word, "enrolment credentials not confirmed, starts are refused");
+            audit_logged(audit(word, target, Outcome::Failure));
+        }
+        Transition::Told(run) => {
+            let word = reason_word(run.reason);
+            let checks = run.checks;
+            tracing::warn!(reason = word, checks, "enrolment credential alert raised, starts are refused");
             audit_logged(audit(word, target, Outcome::Failure));
         }
         Transition::Recovered => {

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io;
 use std::time::Duration;
 
 
@@ -150,20 +151,26 @@ pub fn bearer(target: &ZitadelTarget) -> Result<SecretString, ZitadelFault> {
 }
 
 
-/// One call: bearer header, no redirect followed, every failure to build, send or read one fixed variant.
-pub fn transmit(target: &ZitadelTarget, token: &SecretString, call: Call) -> Result<HttpResponse, ZitadelFault> {
+/// One call: bearer header, no redirect followed; a failure to build, send or read keeps its kind only.
+pub fn exchange(target: &ZitadelTarget, token: &SecretString, call: Call) -> Result<HttpResponse, io::Error> {
     let request = Request::builder()
         .method(call.method)
         .uri(call.url)
         .header(header::CONTENT_TYPE, JSON_TYPE)
         .header(header::AUTHORIZATION, format!("Bearer {}", token.expose_secret()))
         .body(call.body)
-        .map_err(|_| ZitadelFault::Unavailable)?;
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     (target.http)(request, ENROL_CALL_LIMITS).map_err(|error| {
         let kind = error.kind();
         tracing::warn!(?kind, "identity provider call failed");
-        ZitadelFault::Unavailable
+        io::Error::from(kind)
     })
+}
+
+
+/// `exchange` with every failure as one fixed variant.
+pub fn transmit(target: &ZitadelTarget, token: &SecretString, call: Call) -> Result<HttpResponse, ZitadelFault> {
+    exchange(target, token, call).map_err(|_| ZitadelFault::Unavailable)
 }
 
 
