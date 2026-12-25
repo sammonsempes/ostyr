@@ -104,6 +104,7 @@ readonly FETCH_FEEDS_MUTANTS=(
     error_reader_ignored
     error_readers_ignored
     child_status_141_accepted
+    child_status_137_accepted
     error_cap_times_1000
     dispatch_after_trap
     unshare_check_dropped
@@ -187,6 +188,7 @@ readonly TF_CAP=300000
 readonly SMALL_CAP=2048
 readonly HANG_GUARD_SECONDS=300
 readonly PAGED_HANG_GUARD_SECONDS=900
+readonly CHILD_GUARD_SECONDS=60
 readonly PAGED_TOTAL_SECONDS=600
 readonly READER_GRACE=4
 readonly MOUNTS_BOUND=8192
@@ -287,6 +289,7 @@ mutant_expression() {
     error_reader_ignored) printf '%s' 's/| "\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p "\$DEV_NULL" |/| { "$TIMEOUT" -s KILL "$reader_seconds" "$TEE" -p "$DEV_NULL" || true; } |/' ;;
     error_readers_ignored) printf '%s' 's/| \("\$TIMEOUT" -s KILL "\$reader_seconds" "\$TEE" -p "\$DEV_NULL"\) | \("\$TIMEOUT" -s KILL "\$reader_seconds" "\$HEAD" -c "\$ERROR_CAP_BYTES" >"\$ERROR_FILE"\); }/| { \1 || true; } | { \2 || true; }; }/' ;;
     child_status_141_accepted) printf '%s' 's/\[\[ "\${statuses\[0\]}" -eq 0 \&\&/[[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq 141 ) \&\&/' ;;
+    child_status_137_accepted) printf '%s' 's/\[\[ "\${statuses\[0\]}" -eq 0 \&\&/[[ ( "${statuses[0]}" -eq 0 || "${statuses[0]}" -eq 137 ) \&\&/' ;;
     error_cap_times_1000) printf '%s' 's/^readonly ERROR_CAP_BYTES=4096$/readonly ERROR_CAP_BYTES=4096000/' ;;
     dispatch_after_trap) printf '%s' 's/^\[\[ "\${1:-}" != "\$SANDBOX_MODE" \]\] .*$/true/; s/^trap cleanup EXIT$/trap cleanup EXIT; [[ "${1:-}" != "$SANDBOX_MODE" ]] || sandbox_child "$@" || exit 1/' ;;
     unshare_check_dropped) printf '%s' 's/\[\[ -x "\$UNSHARE" \&\& /[[ /' ;;
@@ -408,6 +411,7 @@ mutant_check() {
     error_reader_ignored) printf '%s' 'a failing reader of the error output: exit non-zero' ;;
     error_readers_ignored) printf '%s' 'a leftover that holds only the error output: the deadline of its reader is named' ;;
     child_status_141_accepted) printf '%s' 'a child ending 141: exit 1' ;;
+    child_status_137_accepted) printf '%s' 'a child that writes errors for ever: ended at its own deadline' ;;
     error_cap_times_1000) printf '%s' 'a child that floods its error output and fails: the first 4096 bytes are shown' ;;
     absent_key_refused) printf '%s' 'a good secrets directory without the keys: exit 0' ;;
     otx_next_unchecked) printf '%s' 'an otx next on another host: named' ;;
@@ -469,6 +473,7 @@ check() {
         printf 'FAIL: %s (got %s, want %s)\n' "$1" "$2" "$3" >&2
         if [[ -n "${DEBUG:-}" ]]; then tail -n 8 "$work/err.log" >&2; fi
         failures=$((failures + 1))
+        [[ -z "${stop_at:-}" || ( "$stop_at" != any && "$stop_at" != "$1" ) ]] || exit 1
     fi
 }
 
@@ -1473,7 +1478,7 @@ STUB
     cat >"$stubs/true" <<'STUB'
 #!/bin/bash
 STUB_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -e "$STUB_DIR/fixtures/true.hang" ]; then exec sleep 20 </dev/null; fi
+if [ -e "$STUB_DIR/fixtures/true.hang" ]; then exec sleep 900 </dev/null; fi
 if [ -e "$STUB_DIR/fixtures/true.fail" ]; then exit 3; fi
 exit 0
 STUB
@@ -1617,6 +1622,11 @@ plant_leaf() {
     : >"$work/cgroup/ostyr-fetch-feeds/run/cgroup.kill"
 }
 
+# killed_children <text>: how many children ended by KILL at their deadline, counted by the next line, which must hold the text that names the child.
+killed_children() {
+    grep -E -A1 'child or reader failed \(status 137, (0|137);' "$work/err.log" | grep -c -F -e "$1" || true
+}
+
 expect_refused_before_any_fetch() {
     local label="$1" message="$2" status curl_calls
     rm -rf "$work/stubs/calls" "$work/stubs/reload.log"
@@ -1747,9 +1757,10 @@ sandbox_refusals() {
     : >"$fixtures/true.fail"
     expect_refused_before_any_fetch "a preflight that fails" "cannot be made: refusing to run"
     rm -f "$fixtures/true.fail"
-    TEST_PREFLIGHT_SECONDS=2
+    TEST_PREFLIGHT_SECONDS=$CHILD_GUARD_SECONDS
     : >"$fixtures/true.hang"
-    expect_refused_before_any_fetch "a preflight that hangs" "child or reader failed (status 137, 0; 124 or 137 is a deadline)"
+    expect_refused_before_any_fetch "a preflight that hangs" "cannot be made: refusing to run"
+    check "a preflight that hangs: ended at its own deadline" "$(killed_children 'cannot be made: refusing to run')" 1
     TEST_PREFLIGHT_SECONDS=
     rm -f "$fixtures/true.hang"
     check "a clean table lets the run through" "$(run_script)" 0
@@ -1781,13 +1792,14 @@ error_output_cases() {
     : >"$fixtures/tee.failerrors"
     expect_refused_before_any_fetch "a failing reader of the error output" "child or reader failed (status 1, 0;"
     rm -f "$fixtures/tee.failerrors"
-    TEST_SMALL_SECONDS=2
+    TEST_SMALL_SECONDS=$CHILD_GUARD_SECONDS
     : >"$fixtures/kev.floodforever"
     status="$(run_script)"
     check "a child that writes errors for ever: exit 1" "$status" 1
-    check "a child that writes errors for ever: ended at its own deadline" "$(grep -c 'child or reader failed (status 137, 0;' "$work/err.log")" 1
+    check "a child that writes errors for ever: ended at its own deadline" "$(killed_children 'known_exploited_vulnerabilities.json failed')" 1
     check "a child that writes errors for ever: the next feed is still tried" "$(grep -c 'epss.csv: fetching' "$work/out.log")" 1
     rm -f "$fixtures/kev.floodforever"
+    TEST_SMALL_SECONDS=2
     : >"$fixtures/kev.holderr"
     : >"$fixtures/kill.ineffective"
     rm -f "$work/stubs/leftover.pids" "$work/stubs/killed.log"
@@ -2225,8 +2237,9 @@ if [[ "${1:-}" == mutants ]]; then
     for mutant in "${FETCH_FEEDS_MUTANTS[@]}"; do
         [[ -z "${ONLY_MUTANT:-}" || " $ONLY_MUTANT " == *" $mutant "* ]] || continue
         failures=0
-        run_all "$mutant" >"$work/mutant.log" 2>&1 || true
         meant="$(mutant_check "$mutant")"
+        stop_at="${meant:-any}"
+        (run_all "$mutant") >"$work/mutant.log" 2>&1 || true
         if [[ -n "$meant" ]]; then
             line="$(grep -m1 -F "FAIL: $meant (got" "$work/mutant.log" || true)"
         else

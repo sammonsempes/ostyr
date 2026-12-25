@@ -42,7 +42,7 @@ pwd -P >"$here/docker.cwd"
 env >"$here/docker.env"
 readlink /proc/$$/fd/0 >"$here/docker.stdin"
 stall() {
-    if [ -e "$here/hang.$1" ]; then exec /usr/bin/sleep "$(cat "$here/hang.$1")"; fi
+    if [ -e "$here/hang.$1" ]; then trap '' TERM; exec /usr/bin/sleep "$(cat "$here/hang.$1")"; fi
     if [ -e "$here/fail.$1" ]; then echo "Cannot connect to the Docker daemon" >&2; exit 1; fi
 }
 last="${!#}"
@@ -182,6 +182,15 @@ stopped_services_are_refused() {
     refused_quietly "vuln has no single container: $NO_SIGNAL" vuln
 }
 
+odd_ids_are_refused() {
+    local id
+    for id in "${VULN_ID:0:12}" "${VULN_ID//1/g}"; do
+        fresh || return 1
+        container vuln "$id" "$VULN_PID"
+        refused_quietly "vuln has no single container: $NO_SIGNAL" vuln || return 1
+    done
+}
+
 odd_pids_are_refused() {
     local pid
     for pid in 0 1 01 -1 -4101 abc '4101;id' 99999999999; do
@@ -263,6 +272,7 @@ readonly GOOD="a running service gets one SIGHUP, on the process id Docker gives
 readonly NAMES="a name outside the list is refused before any Docker call, alone or beside a good one, and never printed back"
 readonly CALLER="no argument, a caller who is not root and the caller's Docker variables are refused or dropped"
 readonly STOPPED="a service that does not run, or has two containers, gets no signal"
+readonly IDS="a container id that is short or not hexadecimal gets no signal, even when the process's cgroup holds it"
 readonly PIDS="a process id of 0, 1 or no plain number gets no signal"
 readonly CGROUP="a process outside the container gets no signal"
 readonly BOUNDED="a Docker that never answers ends the reload by name"
@@ -277,6 +287,7 @@ run_checks() {
     expect "$NAMES" odd_names_are_refused
     expect "$CALLER" caller_is_checked
     expect "$STOPPED" stopped_services_are_refused
+    expect "$IDS" odd_ids_are_refused
     expect "$PIDS" odd_pids_are_refused
     expect "$CGROUP" other_processes_are_refused
     expect "$BOUNDED" silent_docker_is_bounded
@@ -327,6 +338,9 @@ run_mutants() {
     run_mutant absent_accepted "$STOPPED" '[[ -n "$id" ]] ||' 'true ||'
     run_mutant two_containers_accepted "$STOPPED" '[[ "$id" =~ $CONTAINER_ID_RE ]] ||' "$first_id"
     run_mutant any_status_accepted "$STOPPED" '[[ "$status" == running ]] ||' 'true ||'
+    run_mutant id_short_accepted "$IDS" "readonly CONTAINER_ID_RE='^[0-9a-f]{64}\$'" "readonly CONTAINER_ID_RE='^[0-9a-f]+\$'"
+    run_mutant id_not_hex_accepted "$IDS" "readonly CONTAINER_ID_RE='^[0-9a-f]{64}\$'" "readonly CONTAINER_ID_RE='^.{64}\$'"
+    run_mutant docker_term_only "$BOUNDED" '"$TIMEOUT" -s KILL' '"$TIMEOUT" -s TERM'
     run_mutant pid_unchecked "$PIDS" '[[ "$pid" =~ $PID_RE ]] && (( pid > 1 )) ||' 'true ||'
     run_mutant pid_one_accepted "$PIDS" ' && (( pid > 1 )) ||' ' ||'
     run_mutant pid_grammar_loosened "$PIDS" "readonly PID_RE='^[1-9][0-9]{0,9}\$'" "readonly PID_RE='^-?[0-9]+'"

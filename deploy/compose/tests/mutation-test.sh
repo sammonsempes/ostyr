@@ -612,6 +612,20 @@ stray_parsed_run() {
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
+crates_static_run() {
+    local name="$1" file="$2" expression="$3" expected="$4" output
+    selected "$1" || return 0
+    cp -r "$COMPOSE_DIR/../../crates" "$scratch/$name.crates"
+    sed -i "$expression" "$scratch/$name.crates/$file"
+    if cmp -s "$COMPOSE_DIR/../../crates/$file" "$scratch/$name.crates/$file"; then
+        printf 'FAIL file %s: the mutation changed nothing\n' "$name"
+        failures=$((failures + 1))
+    else
+        output="$(run_guarded env "STATIC_TEST_CRATES_DIR=$scratch/$name.crates" STATIC_TEST_SKIP_PLANTED=1 "$TESTS_DIR/static-test.sh" 2>&1)"
+        report "static $name" "$output" "$expected"
+    fi
+    rm -rf -- "${scratch:?}/$name.crates"
+}
 file_static_run() {
     local name="$1" variable="$2" source="$3" expression="$4" expected="$5" extra_keys="${6:-}" output skip_planted=1
     selected "$1" || return 0
@@ -724,12 +738,20 @@ reload_runs() {
     launch file_static_run reload_settle_short STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly SETTLE_SECONDS=2$/readonly SETTLE_SECONDS=0/' "$RELOAD_PINNED"
     launch file_static_run reload_docker_from_path STATIC_TEST_RELOAD_SCRIPT "$script" 's|^readonly DOCKER=/usr/bin/docker$|readonly DOCKER=docker|' "$RELOAD_PINNED"
     launch file_static_run reload_plain_bash STATIC_TEST_RELOAD_SCRIPT "$script" '1s/ -p$//' "$RELOAD_PINNED"
+    launch file_static_run reload_docker_term_only STATIC_TEST_RELOAD_SCRIPT "$script" 's/"$TIMEOUT" -s KILL/"$TIMEOUT" -s TERM/' "$RELOAD_PINNED"
+    launch file_static_run reload_cgroup_lines_cut STATIC_TEST_RELOAD_SCRIPT "$script" 's/^readonly CGROUP_LINES=64$/readonly CGROUP_LINES=1/' "$RELOAD_PINNED"
+    launch file_static_run reload_home_dropped STATIC_TEST_RELOAD_SCRIPT "$script" 's| HOME=/root||' "$RELOAD_PINNED"
+    launch file_static_run reload_fetch_other_program STATIC_TEST_FETCH_FEEDS_FILE "$COMPOSE_DIR/fetch-feeds.sh" 's|^readonly RELOAD=.*|readonly RELOAD=/usr/bin/true|' "$RELOAD_PINNED"
+    launch crates_static_run reload_vuln_other_signal vuln-match/src/serve.rs 's/signal_hook::consts::SIGHUP/signal_hook::consts::SIGUSR1/' "$RELOAD_LIST"
+    launch crates_static_run reload_early_other_signal core-config/src/signal.rs 's/Signals::new(\[SIGHUP\])/Signals::new([SIGUSR1])/' "$RELOAD_LIST"
+    launch crates_static_run reload_channel_other_signal agent-channel/src/app.rs 's/signal_hook::consts::SIGHUP/signal_hook::consts::SIGUSR1/' "$RELOAD_LIST"
     launch file_static_run reload_service_dropped STATIC_TEST_RELOAD_SCRIPT "$script" '/^    detection$/d' "$RELOAD_LIST"
     launch file_static_run reload_postgres_listed STATIC_TEST_RELOAD_SCRIPT "$script" 's/^    platform$/&\n    postgres/' "$RELOAD_LIST"
     launch file_static_run reload_new_service_unclassified STATIC_TEST_COMPOSE_FILE "$compose" 's|^  sla:$|  another:\n    image: ostyr-platform:local\n    restart: unless-stopped\n&|' "$RELOAD_LIST" another
     launch file_static_run reload_binary_without_handler STATIC_TEST_COMPOSE_FILE "$compose" 's|"/usr/local/bin/ostyr-sla-report"|"/usr/local/bin/ostyr-healthcheck"|' "$RELOAD_LIST"
     launch file_static_run reload_text_old_command STATIC_TEST_PLANTED_FILE "$readme" '$a Then run `docker compose kill -s HUP intel`.' "$RELOAD_TEXTS"
     launch file_static_run reload_text_container STATIC_TEST_PLANTED_FILE "$readme" '$a sudo docker kill --signal=SIGHUP ostyr-intel-1' "$RELOAD_TEXTS"
+    launch file_static_run reload_text_quoted STATIC_TEST_PLANTED_FILE "$readme" "\$a docker compose kill --signal 'HUP' web" "$RELOAD_TEXTS"
     launch file_static_run reload_text_number STATIC_TEST_PLANTED_FILE "$readme" '$a docker compose --profile passkey kill -s 1 web' "$RELOAD_TEXTS"
 }
 

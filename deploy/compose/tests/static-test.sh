@@ -1839,11 +1839,12 @@ readonly WATCH_TICK_SECONDS=60
 readonly WATCH_FILE="$CONFIG_DIR/stack-watch.yaml"
 readonly WATCH_SCRIPT="${STATIC_TEST_WATCH_SCRIPT:-$COMPOSE_DIR/stack-watch.sh}"
 readonly RELOAD_SCRIPT="${STATIC_TEST_RELOAD_SCRIPT:-$COMPOSE_DIR/reload.sh}"
+readonly FETCH_FEEDS_FILE="${STATIC_TEST_FETCH_FEEDS_FILE:-$COMPOSE_DIR/fetch-feeds.sh}"
 readonly NOT_RELOADED_SERVICES="clickhouse nats postgres waf waflogkeep wafownlogkeep zitadel"
 REPO_ROOT="$(cd "$COMPOSE_DIR/../.." && pwd)"
 readonly REPO_ROOT
 readonly PLANTED_FILE="${STATIC_TEST_PLANTED_FILE:-/dev/null}"
-readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*"?(sig)?(hup|1)([^0-9a-z]|$)'
+readonly DOCKER_HUP_RE='(docker|compose)[^|;&]*[[:space:]"]kill[[:space:]][^|;&]*(-s|--signal)[ =]*["'"'"']?(sig)?(hup|1)([^0-9a-z]|$)'
 readonly DOCKER_HUP_FILES="crates/detection/tests/heartbeat-live.sh deploy/compose/tests/fetch-feeds-static-mutants.sh deploy/compose/tests/mutation-test.sh deploy/compose/tests/reload-proof.sh deploy/compose/tests/reload-test.sh"
 readonly BACKUP_SCRIPT="${STATIC_TEST_BACKUP_SCRIPT:-$COMPOSE_DIR/backup.sh}"
 readonly WATCH_SERVICE_FILE="${STATIC_TEST_WATCH_SERVICE_FILE:-$TESTS_DIR/expected/ostyr-stack-watch.service}"
@@ -1911,10 +1912,29 @@ backup_judges_files_like_the_watch() {
 reload_script_is_pinned() {
     [[ -x "$COMPOSE_DIR/reload.sh" && "$(head -n 1 "$RELOAD_SCRIPT")" == '#!/bin/bash -p' ]] \
         && grep -qxF 'readonly DOCKER=/usr/bin/docker' "$RELOAD_SCRIPT" && grep -qxF 'readonly TIMEOUT=/usr/bin/timeout' "$RELOAD_SCRIPT" && grep -qxF 'readonly PROC_DIR=/proc' "$RELOAD_SCRIPT" \
-        && grep -qxF 'readonly DOCKER_SECONDS=15' "$RELOAD_SCRIPT" && grep -qxF 'readonly SETTLE_SECONDS=2' "$RELOAD_SCRIPT" && grep -qxF 'readonly RELOAD_SECONDS=60' "$COMPOSE_DIR/fetch-feeds.sh" \
+        && grep -qxF 'readonly DOCKER_SECONDS=15' "$RELOAD_SCRIPT" && grep -qxF 'readonly SETTLE_SECONDS=2' "$RELOAD_SCRIPT" && grep -qxF 'readonly RELOAD_SECONDS=60' "$FETCH_FEEDS_FILE" \
+        && grep -qxF 'readonly RELOAD="$COMPOSE_DIR/reload.sh"' "$FETCH_FEEDS_FILE" && grep -qxF 'readonly CGROUP_LINES=64' "$RELOAD_SCRIPT" \
+        && grep -qxF '    "$TIMEOUT" -s KILL "$DOCKER_SECONDS" "$DOCKER" "$@" </dev/null' "$RELOAD_SCRIPT" \
+        && grep -qxF '    exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root LC_ALL=C OSTYR_RELOAD_CLEAN=1 /bin/bash -p "$SELF" "$@"' "$RELOAD_SCRIPT" \
         && [[ "$(grep -A1 -F '    kill -HUP "$pid" ||' "$RELOAD_SCRIPT" | tail -n 1)" == '    sleep "$SETTLE_SECONDS"' ]]
 }
 
+registers_sighup() {
+    local text
+    text="$(grep -rhv --include='*.rs' '^[[:space:]]*//' "$1" | tr '\n' ' ')"
+    grep -qE 'Signals::new\(\[[^]]*\bSIGHUP\b|signal\(SignalKind::hangup\(\)\)|(reload_on_signals(_with)?|spawn_signal_worker)\([^;]*&\[[^]]*\bSIGHUP\b' <<<"$text"
+}
+calls_a_crate_that_registers() {
+    local text call module function crate
+    text="$(grep -rhv --include='*.rs' '^[[:space:]]*//' "$1" | tr '\n' ' ')"
+    for call in 'core_config::signal early_signals core-config' 'agent_channel::app keep_signals agent-channel'; do
+        read -r module function crate <<<"$call"
+        if grep -qE "$module::($function\\(|\\{[^}]*\\b$function\\b)" <<<"$text" && registers_sighup "$CRATES_DIR/$crate/src"; then
+            return 0
+        fi
+    done
+    return 1
+}
 reload_list_is_what_the_code_reloads() {
     local listed expected name binary source
     listed="$(sed -n '/^readonly RELOADABLE=($/,/^)$/p' "$RELOAD_SCRIPT" | sed -n 's/^    //p')"
@@ -1924,16 +1944,34 @@ reload_list_is_what_the_code_reloads() {
         [[ "$name" != crowdsec ]] || continue
         binary="$(service_binary "$name")"
         source="$(compgen -G "$CRATES_DIR/*/src/bin/${binary:-none}.rs" || true)"
-        [[ -n "$source" ]] && grep -rqE 'consts::SIGHUP|SIGHUP, SIGINT|SignalKind::hangup|early_signals\(|keep_signals\(' "${source%/bin/*}" || { printf '%s: no SIGHUP handler found in the code of %s\n' "$name" "${binary:-no binary}" >&2; return 1; }
+        [[ -n "$source" ]] && { registers_sighup "${source%/bin/*}" || calls_a_crate_that_registers "${source%/bin/*}"; } || { printf '%s: no SIGHUP handler found in the code of %s\n' "$name" "${binary:-no binary}" >&2; return 1; }
     done
 }
 
 # No text tells Docker to send the SIGHUP; the files listed do it to prove the fault, to plant this very text, or to a container started by hand.
+docker_hup_files() {
+    { grep -rlIiE --include='*.md' --include='*.sh' --include='*.py' --include='*.yaml' --include='*.yml' --include='*.service' --include='*.timer' --include='*.conf' --include='*.rs' \
+        --exclude-dir=secrets --exclude-dir=target -e "$DOCKER_HUP_RE" "$1/deploy" "$1/docs" "$1/lab" "$1/tools" "$1/crates" "$1/README.md" || true; } | sed "s|^$1/||" | LC_ALL=C sort | tr '\n' ' '
+}
 no_reload_goes_through_docker() {
     local found
-    found="$({ grep -rlIiE --include='*.md' --include='*.sh' --include='*.py' --include='*.yaml' --include='*.yml' --include='*.service' --include='*.rs' --exclude-dir=secrets --exclude-dir=target -e "$DOCKER_HUP_RE" \
-        "$REPO_ROOT/deploy" "$REPO_ROOT/docs" "$REPO_ROOT/lab" "$REPO_ROOT/crates" "$REPO_ROOT/README.md" || true; grep -lIiE -e "$DOCKER_HUP_RE" "$PLANTED_FILE" || true; } | sed "s|^$REPO_ROOT/||" | sort | tr '\n' ' ')"
+    found="$(docker_hup_files "$REPO_ROOT")$(grep -lIiE -e "$DOCKER_HUP_RE" "$PLANTED_FILE" || true)"
     [[ "$found" == "$DOCKER_HUP_FILES " ]] || { printf 'a SIGHUP through Docker is named in: %s\n' "$found" >&2; return 1; }
+}
+reload_scan_reads_every_text() {
+    local tree file expected found kill_word=kill
+    local -a planted=(README.md crates/x/src/a.rs deploy/a.conf deploy/a.md deploy/a.py deploy/a.service deploy/a.sh deploy/a.timer deploy/a.yaml deploy/a.yml docs/a.md lab/a.sh tools/a.sh)
+    mkdir -p "$COMPOSE_DIR/../../target"
+    tree="$(mktemp -d "$(cd "$COMPOSE_DIR/../../target" && pwd -P)/reload-scan.XXXXXX")"
+    for file in "${planted[@]}"; do
+        mkdir -p "$(dirname "$tree/$file")"
+        printf 'docker compose %s -s HUP vuln\n' "$kill_word" >"$tree/$file"
+    done
+    printf "docker compose %s --signal 'HUP' web\n" "$kill_word" >"$tree/deploy/quoted.md"
+    expected="$(printf '%s\n' "${planted[@]}" deploy/quoted.md | LC_ALL=C sort | tr '\n' ' ')"
+    found="$(docker_hup_files "$tree")"
+    rm -rf -- "${tree:?}"
+    [[ "$found" == "$expected" ]] || { printf 'the scan found only: %s\n' "$found" >&2; return 1; }
 }
 
 watch_number() {
@@ -4298,6 +4336,7 @@ expect "build.sh, the Dockerfile and .dockerignore ship the intel binary and its
 expect "reload.sh is executable, starts with bash -p and keeps its paths and its time limits" reload_script_is_pinned
 expect "reload.sh knows exactly the long-running services whose code takes a SIGHUP, and every other one is named as not reloaded" reload_list_is_what_the_code_reloads
 expect "no text sends the SIGHUP of a reload through Docker, but for the listed tests" no_reload_goes_through_docker
+expect "the search for a SIGHUP through Docker reads every kind of product text and every quoting" reload_scan_reads_every_text
 expect "the stack watch expects exactly the services of compose.yaml that restart unless stopped" watch_expects_every_service
 expect "every service of compose.yaml restarts unless stopped, but for the seven one-shots" long_running_services_restart
 expect "the four times of the stack watch are 600, 2100, 1800 and 86400, and a service gets more than the start period and its failed checks" watch_times_are_pinned
