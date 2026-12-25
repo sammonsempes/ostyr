@@ -4,7 +4,7 @@ use crate::dedup_types::RowTimes;
 use crate::own_tenant::{inserted_and_logged, requested_and_logged};
 use serde_json::{Map, Value};
 use siem_ingest::clickhouse::render_rows;
-use siem_ingest::dates::{log_receipts, MAX_RECEIPT_AGE_NANOS, SENT_AT_COLUMN};
+use siem_ingest::dates::{log_receipts, MAX_AGE_NANOS, SENT_AT_COLUMN};
 use siem_ingest::dedup::insert_token;
 use siem_ingest::model::{ClaimCounts, Document, ReceiptCounts, RepairCounts};
 use std::error::Error;
@@ -49,22 +49,18 @@ const TWO_REMOVED: usize = 2;
 const SUB_MILLI: i64 = 456_789;
 
 
-const REPLACED: ReceiptCounts = counted(1, 0, 0);
+const REPLACED: ReceiptCounts = counted(1, 0);
 
 
-const FILLED: ReceiptCounts = counted(0, 1, 0);
+const REMOVED: ReceiptCounts = counted(0, 1);
 
 
-const REMOVED: ReceiptCounts = counted(0, 0, 1);
+const UNTOUCHED: ReceiptCounts = counted(0, 0);
 
 
-const UNTOUCHED: ReceiptCounts = counted(0, 0, 0);
-
-
-const fn counted(ingested_replaced: usize, ingested_filled: usize, ingested_removed: usize) -> ReceiptCounts {
+const fn counted(ingested_replaced: usize, ingested_removed: usize) -> ReceiptCounts {
     ReceiptCounts {
         ingested_replaced,
-        ingested_filled,
         ingested_removed,
     }
 }
@@ -85,6 +81,16 @@ fn seconds(when: OffsetDateTime) -> f64 {
 
 fn text(when: OffsetDateTime) -> Result<String, Box<dyn Error>> {
     Ok(when.format(&Rfc3339)?)
+}
+
+
+/// The times of a row without a receipt time: its own date, or its receipt with the date of the sender beside it.
+fn row_times(date: OffsetDateTime, receipt: OffsetDateTime, moved: bool) -> RowTimes {
+    if moved {
+        [Some(seconds(receipt)), None, Some(seconds(date))]
+    } else {
+        [Some(seconds(date)), None, None]
+    }
 }
 
 
@@ -127,7 +133,7 @@ fn a_receipt_time_out_of_bounds_becomes_the_time_the_platform_stored_the_event()
         "2026-12-24t10:00:01z",
     ];
     texts.into_iter().try_for_each(|sent| {
-        [0, TEN_DAYS].into_iter().try_for_each(|age| {
+        [0, THREE_DAYS].into_iter().try_for_each(|age| {
             let date = received()? - Duration::days(age);
             let found = stored(&event(date, &with_ingested(&format!("\"{sent}\"")))?)?;
             assert_eq!(found, ([Some(seconds(date)), Some(RECEIVED_SECONDS), None], REPLACED), "{sent} {age}");
@@ -137,9 +143,9 @@ fn a_receipt_time_out_of_bounds_becomes_the_time_the_platform_stored_the_event()
 }
 
 
-/// What ClickHouse would read as a date and RFC 3339 does not name counts as absent: the age of the event decides.
+/// What ClickHouse would read as a date and RFC 3339 does not name counts as absent, whatever the age of the event.
 #[test]
-fn any_other_form_is_absent_for_a_recent_event_and_filled_for_an_old_one() -> TestResult {
+fn any_other_form_is_absent_for_a_recent_event_and_for_a_moved_one() -> TestResult {
     let forms = [
         FAR_SECONDS,
         "3786912000.5",
@@ -160,14 +166,15 @@ fn any_other_form_is_absent_for_a_recent_event_and_filled_for_an_old_one() -> Te
         r#"" 2090-01-01T00:00:00Z""#,
         r#""""#,
     ];
-    let cases = [(0, None, UNTOUCHED), (TEN_DAYS, Some(RECEIVED_SECONDS), FILLED)];
     forms.into_iter().try_for_each(|form| {
-        cases.into_iter().try_for_each(|(age, ingested, counts)| {
-            let date = received()? - Duration::days(age);
-            let found = stored(&event(date, &with_ingested(form))?)?;
-            assert_eq!(found, ([Some(seconds(date)), ingested, None], counts), "{form} {age}");
-            Ok(())
-        })
+        [(0, false), (THREE_DAYS, false), (TEN_DAYS, true)]
+            .into_iter()
+            .try_for_each(|(age, moved)| {
+                let date = received()? - Duration::days(age);
+                let found = stored(&event(date, &with_ingested(form))?)?;
+                assert_eq!(found, (row_times(date, received()?, moved), UNTOUCHED), "{form} {age}");
+                Ok(())
+            })
     })
 }
 
@@ -175,7 +182,7 @@ fn any_other_form_is_absent_for_a_recent_event_and_filled_for_an_old_one() -> Te
 #[test]
 fn a_receipt_time_on_a_bound_is_kept_and_one_past_it_is_replaced() -> TestResult {
     let oldest = -Duration::days(DAYS_KEPT);
-    assert_eq!(-oldest.whole_nanoseconds(), MAX_RECEIPT_AGE_NANOS);
+    assert_eq!(-oldest.whole_nanoseconds(), MAX_AGE_NANOS);
     let (milli, nano) = (Duration::milliseconds(1), Duration::nanoseconds(1));
     let cases = [
         (Duration::ZERO, true),
@@ -205,8 +212,9 @@ fn a_receipt_time_on_a_bound_is_kept_and_one_past_it_is_replaced() -> TestResult
 }
 
 
+/// The table counts the 90 days of such a row from its date, so none is older than its receipt by more than the bound.
 #[test]
-fn an_event_without_a_receipt_time_gets_one_past_seven_days_only() -> TestResult {
+fn an_event_without_a_receipt_time_never_gets_one_and_is_moved_past_seven_days() -> TestResult {
     let oldest = -Duration::days(DAYS_KEPT);
     let cases = [
         (Duration::days(1), false),
@@ -218,11 +226,10 @@ fn an_event_without_a_receipt_time_gets_one_past_seven_days_only() -> TestResult
     ];
     [0, SUB_MILLI].into_iter().try_for_each(|extra| {
         let receipt = received()? + Duration::nanoseconds(extra);
-        cases.into_iter().try_for_each(|(shift, filled)| {
+        cases.into_iter().try_for_each(|(shift, moved)| {
             let date = receipt + shift;
-            let (ingested, counts) = if filled { (Some(seconds(receipt)), FILLED) } else { (None, UNTOUCHED) };
             let found = stored(&dated(&text(date)?, "", identity_at(receipt)?)?)?;
-            assert_eq!(found, ([Some(seconds(date)), ingested, None], counts), "{shift} {extra}");
+            assert_eq!(found, (row_times(date, receipt, moved), UNTOUCHED), "{shift} {extra}");
             Ok(())
         })
     })
@@ -247,7 +254,8 @@ fn a_collector_three_days_late_keeps_its_receipt_time_to_the_millisecond() -> Te
     [THREE_DAYS, TEN_DAYS].into_iter().try_for_each(|age| {
         let date = received()? - Duration::days(age);
         let found = stored(&event(date, &with_ingested(&format!("\"{}\"", text(sent)?)))?)?;
-        assert_eq!(found, ([Some(seconds(date)), Some(seconds(sent)), None], UNTOUCHED), "{age}");
+        let [time, _, beside] = row_times(date, received()?, age == TEN_DAYS);
+        assert_eq!(found, ([time, Some(seconds(sent)), beside], UNTOUCHED), "{age}");
         Ok(())
     })
 }
@@ -322,7 +330,7 @@ fn an_event_without_a_stored_time_never_keeps_the_receipt_time_of_its_sender() -
 fn a_redelivered_message_gives_the_same_receipt_time_and_the_same_token() -> TestResult {
     let sent = [
         event(received()?, &with_ingested(&format!("\"{FAR}\"")))?,
-        event(received()? - Duration::days(TEN_DAYS), "")?,
+        event(received()? - Duration::days(TEN_DAYS), &with_ingested(&format!("\"{FAR}\"")))?,
     ];
     let again = sent.clone();
     assert_eq!(render_rows(SUBJECT, &sent)?, render_rows(SUBJECT, &again)?);
@@ -359,22 +367,22 @@ fn each_row_is_judged_by_its_own_stored_time() -> TestResult {
 
 
 #[test]
-fn one_line_an_insert_tells_the_three_counts_and_no_value() -> TestResult {
+fn one_line_an_insert_tells_the_two_counts_and_no_value() -> TestResult {
     let far = with_ingested(&format!("\"{FAR}\""));
     let replaced = || event(received()?, &far);
     let removed = || dated(RECEIVED, &far, None);
-    let filled = || event(received()? - Duration::days(TEN_DAYS), "");
+    let moved = || event(received()? - Duration::days(TEN_DAYS), "");
     let kept = || event(received()?, &with_ingested(&format!("\"{RECEIVED}\"")));
-    let documents = [replaced()?, removed()?, filled()?, replaced()?, kept()?, removed()?, replaced()?];
+    let documents = [replaced()?, removed()?, moved()?, replaced()?, kept()?, removed()?, replaced()?];
     let (_, counts) = render_rows(SUBJECT, &documents)?;
     let expected = ClaimCounts {
-        received: counted(THREE_REPLACED, 1, TWO_REMOVED),
+        received: counted(THREE_REPLACED, TWO_REMOVED),
         ..ClaimCounts::default()
     };
     assert_eq!(counts, expected);
     let (rows, logs) = inserted_and_logged(&documents)?;
     assert_eq!((rows.len(), logs.matches(LINE).count()), (documents.len(), 1), "{logs}");
-    assert!(logs.contains("ingested_replaced=3 ingested_filled=1 ingested_removed=2"), "{logs}");
+    assert!(logs.contains("ingested_replaced=3 ingested_removed=2"), "{logs}");
     assert!(logs.contains("INFO") && !logs.contains("2090"), "{logs}");
     assert!(!logs.contains("claims") && !logs.contains("gateway tenant keys"), "{logs}");
     Ok(())
@@ -384,31 +392,28 @@ fn one_line_an_insert_tells_the_three_counts_and_no_value() -> TestResult {
 /// A receipt time that is no date is a repair; it is neither replaced nor removed by the rule.
 #[test]
 fn an_unreadable_receipt_time_is_counted_as_a_repair() -> TestResult {
-    let expected = |filled: usize| ClaimCounts {
+    let expected = ClaimCounts {
         repaired: RepairCounts {
             times_removed: 1,
             ..RepairCounts::default()
         },
-        received: counted(0, filled, 0),
         ..ClaimCounts::default()
     };
     let old = received()? - Duration::days(TEN_DAYS);
     let (_, recent_counts) = rendered(event(received()?, &with_ingested(FAR_SECONDS))?)?;
     let (_, old_counts) = rendered(event(old, &with_ingested(FAR_SECONDS))?)?;
-    assert_eq!([recent_counts, old_counts], [expected(0), expected(1)]);
+    assert_eq!([recent_counts, old_counts], [expected, expected]);
     Ok(())
 }
 
 
 #[test]
 fn each_count_alone_writes_the_line() -> TestResult {
-    [(REPLACED, 1), (FILLED, 1), (REMOVED, 1), (UNTOUCHED, 0)]
-        .into_iter()
-        .try_for_each(|(counts, lines)| {
-            let (_, logs) = crate::own_tenant::captured(|| log_receipts(counts))?;
-            assert_eq!(logs.matches(LINE).count(), lines, "{counts:?} {logs}");
-            Ok(())
-        })
+    [(REPLACED, 1), (REMOVED, 1), (UNTOUCHED, 0)].into_iter().try_for_each(|(counts, lines)| {
+        let (_, logs) = crate::own_tenant::captured(|| log_receipts(counts))?;
+        assert_eq!(logs.matches(LINE).count(), lines, "{counts:?} {logs}");
+        Ok(())
+    })
 }
 
 

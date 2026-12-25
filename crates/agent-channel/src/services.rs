@@ -1,4 +1,5 @@
 use crate::commands::MAX_ENVELOPE_FILE_BYTES;
+use crate::error::SinkRefusal;
 use crate::limits::{admit_request, bounded_text, bump, check_claim, count_oversized, digest_text, open_slot, open_stream};
 use crate::model::{
     Identity, PushSession, SlotKind, EVENTS_PATH, HEARTBEAT_PATH, MAX_SUBSCRIBE_ENVELOPES, REPORT_PATH, SUBSCRIBE_PATH, SUBSCRIBE_STREAM_SECONDS,
@@ -200,8 +201,11 @@ pub async fn acknowledge(session: Arc<PushSession>, received: Result<EventBatch,
 }
 
 
+/// The same status whatever the sink refused; a `SinkRefusal` was already told by the sink, any other error warns each time.
 pub fn sink_failure(error: BoxError) -> Status {
-    tracing::warn!(%error, "event sink refused a batch, nothing acknowledged");
+    if error.downcast_ref::<SinkRefusal>().is_none() {
+        tracing::warn!(%error, "event sink refused a batch, nothing acknowledged");
+    }
     Status::unavailable("event batch not stored")
 }
 

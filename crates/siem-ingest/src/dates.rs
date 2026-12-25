@@ -13,16 +13,12 @@ pub const SENT_AT_COLUMN: &str = "ostyr.sent_at";
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 
-/// The oldest date kept, counted back from the time JetStream stored the message.
-pub const MAX_AGE_NANOS: i128 = 31 * NANOS_PER_DAY;
+/// The oldest date and the oldest receipt time of a sender kept, counted back from the time JetStream stored the message.
+pub const MAX_AGE_NANOS: i128 = 7 * NANOS_PER_DAY;
 
 
 /// The latest date kept, counted on from the time JetStream stored the message.
 pub const MAX_AHEAD_NANOS: i128 = NANOS_PER_DAY;
-
-
-/// The oldest receipt time of a sender kept, and the oldest date a row keeps without one, counted back from the time JetStream stored the message.
-pub const MAX_RECEIPT_AGE_NANOS: i128 = 7 * NANOS_PER_DAY;
 
 
 /// Agents named in one line about moved dates; the others are counted.
@@ -55,16 +51,11 @@ pub fn write_dates(row: &mut Map<String, Value>, document: &Document) {
 
 /// Writes `event.ingested`, which decides when the row is deleted: `sent` is the sender's, kept only within the bounds.
 pub fn write_ingested(row: &mut Map<String, Value>, sent: Option<i128>, document: &Document) -> ReceiptCounts {
-    let date = receipt_in_place(document).unwrap_or(document.timestamp.unix_timestamp_nanos());
     let mut counts = ReceiptCounts::default();
     let written = match (sent, stored_time(document)) {
-        (Some(time), Some(stored)) if (stored - MAX_RECEIPT_AGE_NANOS..=stored).contains(&time) => Some(time),
+        (Some(time), Some(stored)) if (stored - MAX_AGE_NANOS..=stored).contains(&time) => Some(time),
         (Some(_), Some(stored)) => {
             counts.ingested_replaced = 1;
-            Some(stored)
-        }
-        (None, Some(stored)) if date < stored - MAX_RECEIPT_AGE_NANOS => {
-            counts.ingested_filled = 1;
             Some(stored)
         }
         (Some(_), None) => {
@@ -85,7 +76,6 @@ pub fn write_ingested(row: &mut Map<String, Value>, sent: Option<i128>, document
 pub fn add_receipts(left: ReceiptCounts, right: ReceiptCounts) -> ReceiptCounts {
     ReceiptCounts {
         ingested_replaced: left.ingested_replaced + right.ingested_replaced,
-        ingested_filled: left.ingested_filled + right.ingested_filled,
         ingested_removed: left.ingested_removed + right.ingested_removed,
     }
 }
@@ -95,11 +85,10 @@ pub fn add_receipts(left: ReceiptCounts, right: ReceiptCounts) -> ReceiptCounts 
 pub fn log_receipts(counts: ReceiptCounts) {
     let ReceiptCounts {
         ingested_replaced,
-        ingested_filled,
         ingested_removed,
     } = counts;
     if counts != ReceiptCounts::default() {
-        info!(ingested_replaced, ingested_filled, ingested_removed, "receipt times set by the platform");
+        info!(ingested_replaced, ingested_removed, "receipt times set by the platform");
     }
 }
 

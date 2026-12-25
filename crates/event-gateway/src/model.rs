@@ -5,6 +5,7 @@ use async_nats::{Client, Message};
 use core_config::heartbeat::HeartbeatState;
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -53,6 +54,20 @@ pub const DEFAULT_BACKOFF_INITIAL_MS: u64 = 500;
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
 
 
+/// What one certificate may cost the stream in a minute: two stolen ones stay under what the slowest reader stores.
+pub const DEFAULT_MAX_AGENT_COST: u64 = 24 * BYTES_PER_MIB;
+
+
+/// The smallest budget accepted: below it an ordinary agent is refused.
+pub const MIN_AGENT_COST: u64 = 8 * BYTES_PER_MIB;
+
+
+pub const LIMIT_AGENT_COST: u64 = 1024 * BYTES_PER_MIB;
+
+
+pub const BYTES_PER_MIB: u64 = 1 << 20;
+
+
 /// Period of the log line summarising the refused batches.
 pub const SUMMARY_INTERVAL_MS: u64 = 60_000;
 
@@ -78,6 +93,7 @@ pub struct GatewaySettings {
     pub ping_interval_ms: u64,
     pub max_in_flight_batches: usize,
     pub max_events_per_batch: usize,
+    pub max_agent_cost_per_minute: u64,
     pub max_orders_fetches: usize,
     pub packages_dir: Option<PathBuf>,
     pub max_package_fetches: usize,
@@ -100,6 +116,7 @@ impl Default for GatewaySettings {
             ping_interval_ms: DEFAULT_PING_INTERVAL_MS,
             max_in_flight_batches: DEFAULT_MAX_IN_FLIGHT_BATCHES,
             max_events_per_batch: DEFAULT_MAX_EVENTS_PER_BATCH,
+            max_agent_cost_per_minute: DEFAULT_MAX_AGENT_COST,
             max_orders_fetches: DEFAULT_MAX_ORDERS_FETCHES,
             packages_dir: None,
             max_package_fetches: DEFAULT_MAX_PACKAGE_FETCHES,
@@ -128,10 +145,19 @@ pub struct Link {
 }
 
 
+/// What each identity has spent in the open window; it holds at most the issued certificates.
+#[derive(Default)]
+pub struct AgentCosts {
+    pub opened: Option<Instant>,
+    pub spent: HashMap<Identity, u64>,
+}
+
+
 pub struct Gateway {
     pub settings: Arc<ReloadEngine<GatewaySettings>>,
     pub link: Mutex<Link>,
     pub in_flight: Arc<AtomicUsize>,
+    pub costs: std::sync::Mutex<AgentCosts>,
     pub orders_in_flight: Arc<AtomicUsize>,
     pub desktop_in_flight: Arc<AtomicUsize>,
     pub desktop_claim_cap: usize,
@@ -159,6 +185,7 @@ pub struct Refusals {
     pub invalid_identity: AtomicU64,
     pub busy: AtomicU64,
     pub backing_off: AtomicU64,
+    pub over_budget: AtomicU64,
     pub events_not_an_object: AtomicU64,
     pub events_too_large: AtomicU64,
     pub orders_delivered: AtomicU64,
@@ -211,7 +238,9 @@ pub struct Refusals {
     pub shell_platform_dead: AtomicU64,
     pub shell_refused: AtomicU64,
     pub shell_slow_warned: AtomicBool,
-    pub shell_warned: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub shell_warned: std::sync::Mutex<HashSet<String>>,
+    /// The agents over their budget since the last summary, named or not.
+    pub budget_warned: std::sync::Mutex<HashSet<Identity>>,
 }
 
 
@@ -224,6 +253,7 @@ pub struct RefusalCounts {
     pub invalid_identity: u64,
     pub busy: u64,
     pub backing_off: u64,
+    pub over_budget: u64,
     pub events_not_an_object: u64,
     pub events_too_large: u64,
     pub orders_delivered: u64,
@@ -278,10 +308,11 @@ pub struct RefusalCounts {
 }
 
 
-/// The events of one batch that can be published, and what was refused alone (the refused event's text is never kept).
+/// The events of one batch that can be published, what every line of it costs, and what was refused alone (the refused event's text is never kept).
 #[derive(Default)]
 pub struct Planned {
     pub events: Vec<crate::publish::Outgoing>,
+    pub cost: u64,
     pub not_an_object: u64,
     pub too_large: u64,
     pub first_refusal: Option<crate::error::GatewayError>,

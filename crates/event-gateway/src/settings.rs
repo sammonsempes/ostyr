@@ -1,5 +1,5 @@
 use crate::error::GatewayError;
-use crate::model::{GatewaySettings, SettingsGuard, LIMIT_COUNT, LIMIT_MS, SECTION};
+use crate::model::{GatewaySettings, SettingsGuard, LIMIT_AGENT_COST, LIMIT_COUNT, LIMIT_MS, MIN_AGENT_COST, SECTION};
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, SharedAuditFn};
@@ -27,6 +27,21 @@ pub fn check_auth(settings: &GatewaySettings) -> Result<(), SettingsError> {
 }
 
 
+/// The budget has a floor as well as a ceiling: 0 is refused, never "no limit".
+pub fn check_agent_cost(value: u64) -> Result<(), SettingsError> {
+    if (MIN_AGENT_COST..=LIMIT_AGENT_COST).contains(&value) {
+        Ok(())
+    } else {
+        Err(SettingsError::OutOfRange {
+            field: "max_agent_cost_per_minute",
+            value,
+            min: MIN_AGENT_COST,
+            max: LIMIT_AGENT_COST,
+        })
+    }
+}
+
+
 /// Every bound is nonzero and capped; the backoff starts below its ceiling.
 pub fn validate_settings(settings: &GatewaySettings) -> Result<(), SettingsError> {
     check_nats_url(&settings.nats_url, settings.nats_tls_first)?;
@@ -35,6 +50,7 @@ pub fn validate_settings(settings: &GatewaySettings) -> Result<(), SettingsError
     check_range("ping_interval_ms", settings.ping_interval_ms, LIMIT_MS)?;
     check_range("max_in_flight_batches", settings.max_in_flight_batches as u64, LIMIT_COUNT as u64)?;
     check_range("max_events_per_batch", settings.max_events_per_batch as u64, LIMIT_COUNT as u64)?;
+    check_agent_cost(settings.max_agent_cost_per_minute)?;
     check_range("max_orders_fetches", settings.max_orders_fetches as u64, LIMIT_COUNT as u64)?;
     check_range("max_package_fetches", settings.max_package_fetches as u64, LIMIT_COUNT as u64)?;
     check_range("backoff_initial_ms", settings.backoff_initial_ms, LIMIT_MS)?;
@@ -101,6 +117,7 @@ pub fn settings_state(settings: &GatewaySettings) -> ConfigState {
         ("ping_interval_ms", settings.ping_interval_ms.to_string()),
         ("max_in_flight_batches", settings.max_in_flight_batches.to_string()),
         ("max_events_per_batch", settings.max_events_per_batch.to_string()),
+        ("max_agent_cost_per_minute", settings.max_agent_cost_per_minute.to_string()),
         ("max_orders_fetches", settings.max_orders_fetches.to_string()),
         ("packages_dir", path_text(settings.packages_dir.as_ref())),
         ("max_package_fetches", settings.max_package_fetches.to_string()),
