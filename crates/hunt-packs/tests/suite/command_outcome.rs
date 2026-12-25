@@ -1,6 +1,7 @@
 use crate::common::types::TestResult;
+use crate::held::{hold_read, left_after_the_check, CHECK_AND_READ};
 use crate::sample::params::{param, sent_params};
-use crate::stub::{accept_guarded, read_request, reply, serve_check};
+use crate::stub::{accept_guarded, reply};
 use crate::untouched::untouched;
 use core_pg::scope::{tenant_scope, TenantScope};
 use hunt_packs::command_outcome::{
@@ -12,6 +13,7 @@ use hunt_packs::events::{limits, EventsError, FetchSettings, LimitKind, EVENTS_D
 use metric_alerts::fetch::agent_for;
 use siem_ingest::reader_profile::pin_clause;
 use socket2::{Domain, Socket, Type};
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::thread::{spawn, JoinHandle};
@@ -43,12 +45,6 @@ const TO_MS: &str = "11200000";
 
 
 const LONG: Duration = Duration::from_secs(60);
-
-
-const SHORT: Duration = Duration::from_millis(300);
-
-
-const GUARD: Duration = Duration::from_secs(10);
 
 
 const OK: &str = "200 OK";
@@ -445,16 +441,14 @@ fn a_refused_connection_a_held_peer_and_a_spent_budget_never_give_rows() -> Test
     assert_eq!(attempt_at(live, &key(), Duration::ZERO)?, Err(OutcomeReadError::Unavailable));
     assert!(untouched(&listener)?);
     let (held, held_port) = bound()?;
-    let handle = spawn(move || {
-        serve_check(&held)?;
-        let mut stream = accept_guarded(&held)?;
-        read_request(&mut stream)?;
-        stream.set_read_timeout(Some(GUARD))?;
-        let mut sink = [0; 1];
-        stream.read(&mut sink).map(|_count| String::new())
-    });
-    assert_eq!(attempt_at(held_port, &key(), SHORT)?, Err(OutcomeReadError::Unavailable));
-    finished(handle)?;
+    let (release, stand_in) = hold_read(held);
+    let agent = agent_for(&settings(held_port))?;
+    let asked = Cell::new(0);
+    let outcome = read_command_outcome(&agent, &settings(held_port), "pw", &scope()?, &key(), &|| left_after_the_check(&asked));
+    drop(release);
+    assert_eq!(outcome.map(|rows| rows.pairs), Err(OutcomeReadError::Unavailable));
+    assert_eq!(asked.get(), CHECK_AND_READ);
+    stand_in.join().map_err(|_panic| "the stand-in panicked")??;
     Ok(())
 }
 

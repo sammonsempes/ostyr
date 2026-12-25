@@ -8,6 +8,8 @@ mod common;
 mod deadline;
 mod events;
 mod finding_alerts;
+#[path = "../common/held.rs"]
+mod held;
 #[cfg(unix)]
 mod intel_pg;
 mod intel_run;
