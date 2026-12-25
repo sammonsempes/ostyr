@@ -6,7 +6,7 @@ use siem_ingest::dates::SENT_AT_COLUMN;
 use siem_ingest::dedup::insert_token;
 use siem_ingest::model::{ClaimCounts, Document, Identity, RepairCounts};
 use siem_ingest::parse::check_message;
-use siem_ingest::repair::{array_groups, is_array, log_repairs};
+use siem_ingest::repair::{array_groups, is_array, log_repairs, repair_time};
 use siem_schema::column::{Column, ColumnType};
 use siem_schema::schema::default_columns;
 use std::error::Error;
@@ -258,10 +258,10 @@ fn an_empty_key_over_an_array_column_is_repaired_too() -> TestResult {
 
 #[test]
 fn another_time_column_keeps_an_rfc_3339_text_and_drops_the_rest() -> TestResult {
-    let (kept, none) = repaired(r#","event.ingested":"2026-12-24T12:00:00.123999+02:00""#)?;
+    let (kept, none) = repaired(r#","event.ingested":"2026-12-24T11:59:59.123999+02:00""#)?;
     assert_eq!(
         (written(&kept, "event.ingested"), none),
-        (Some("1798106400.123".to_owned()), RepairCounts::default())
+        (Some("1798106399.123".to_owned()), RepairCounts::default())
     );
     let (null, nothing) = repaired(r#","event.ingested":null"#)?;
     assert_eq!((null.get("event.ingested"), nothing), (None, RepairCounts::default()));
@@ -280,6 +280,20 @@ fn another_time_column_keeps_an_rfc_3339_text_and_drops_the_rest() -> TestResult
         assert_eq!((row.get("event.ingested"), found), (None, counts(0, 0, 1)), "{refused}");
         Ok(())
     })
+}
+
+
+/// On its own, before any other rule looks at the column.
+#[test]
+fn a_time_that_is_no_date_leaves_the_row_at_once() -> TestResult {
+    [json!("x"), json!(TWO), json!([NOW_SECONDS]), json!(null)]
+        .into_iter()
+        .try_for_each(|refused| {
+            let mut row = Map::from_iter([("event.ingested".to_owned(), refused.clone())]);
+            let counted = repair_time(&mut row, "event.ingested");
+            assert_eq!((row, counted), (Map::new(), !refused.is_null()), "{refused}");
+            Ok(())
+        })
 }
 
 

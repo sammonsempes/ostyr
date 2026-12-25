@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use siem_ingest::clickhouse::{claim_of, render_rows, KeyClaim};
 use siem_ingest::dates::{MAX_AGE_NANOS, MAX_AHEAD_NANOS, MAX_NAMED_AGENTS, SENT_AT_COLUMN};
 use siem_ingest::dedup::insert_token;
-use siem_ingest::model::{ClaimCounts, Document, Identity};
+use siem_ingest::model::{ClaimCounts, Document, Identity, ReceiptCounts};
 use siem_ingest::parse::check_message;
 use siem_schema::column::ColumnType;
 use siem_schema::schema::default_columns;
@@ -14,16 +14,16 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 
-const SUBJECT: &str = "tenant-a";
+pub const SUBJECT: &str = "tenant-a";
 
 
 const TIME: &str = "@timestamp";
 
 
-const RECEIVED: &str = "2026-12-24T10:00:00Z";
+pub const RECEIVED: &str = "2026-12-24T10:00:00Z";
 
 
-const RECEIVED_SECONDS: f64 = 1_798_106_400.0;
+pub const RECEIVED_SECONDS: f64 = 1_798_106_400.0;
 
 
 const MESSAGE_CAP: usize = 1_048_576;
@@ -68,12 +68,12 @@ const TWO: usize = 2;
 const EXTRA_AGENTS: usize = 3;
 
 
-fn received() -> Result<OffsetDateTime, Box<dyn Error>> {
+pub fn received() -> Result<OffsetDateTime, Box<dyn Error>> {
     Ok(OffsetDateTime::parse(RECEIVED, &Rfc3339)?)
 }
 
 
-fn identity_at(stored: OffsetDateTime) -> Result<Option<Identity>, Box<dyn Error>> {
+pub fn identity_at(stored: OffsetDateTime) -> Result<Option<Identity>, Box<dyn Error>> {
     Ok(Some(Identity {
         sequence: 1,
         stored_nanos: u64::try_from(stored.unix_timestamp_nanos())?,
@@ -82,7 +82,7 @@ fn identity_at(stored: OffsetDateTime) -> Result<Option<Identity>, Box<dyn Error
 
 
 /// What the admission accepts, with the date of the sender as it reads it.
-fn dated(text: &str, extra: &str, identity: Option<Identity>) -> Result<Document, Box<dyn Error>> {
+pub fn dated(text: &str, extra: &str, identity: Option<Identity>) -> Result<Document, Box<dyn Error>> {
     let payload = format!(r#"{{"@timestamp":"{text}","ecs":{{"version":"8.11"}},"event":{{}}{extra}}}"#).into_bytes();
     let timestamp = check_message(&payload, MESSAGE_CAP).map_err(|reason| format!("{reason}: {text}"))?;
     Ok(Document {
@@ -100,7 +100,7 @@ fn shifted(shift: Duration) -> Result<Document, Box<dyn Error>> {
 }
 
 
-fn rendered(document: Document) -> Result<(Map<String, Value>, ClaimCounts), Box<dyn Error>> {
+pub fn rendered(document: Document) -> Result<(Map<String, Value>, ClaimCounts), Box<dyn Error>> {
     let (body, counts) = render_rows(SUBJECT, &[document])?;
     Ok((serde_json::from_slice(&body)?, counts))
 }
@@ -147,7 +147,11 @@ fn a_date_on_a_bound_is_kept_and_one_past_it_is_moved() -> TestResult {
         } else {
             (Some(sent), None)
         };
-        let (row, counts) = rendered(shifted(shift)?)?;
+        let (row, all_counts) = rendered(shifted(shift)?)?;
+        let counts = ClaimCounts {
+            received: ReceiptCounts::default(),
+            ..all_counts
+        };
         assert_eq!(
             (times(&Value::Object(row.clone())), counts),
             (expected, ClaimCounts::default()),
