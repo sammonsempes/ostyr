@@ -307,6 +307,7 @@ pub struct ClaimCounts {
     pub own_tenant: usize,
     pub tenant_tier: usize,
     pub agent_id: usize,
+    pub sent_at: usize,
     pub case_variants: usize,
     pub repaired: RepairCounts,
 }

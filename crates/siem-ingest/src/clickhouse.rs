@@ -1,3 +1,4 @@
+use crate::dates::{log_moved_dates, SENT_AT_COLUMN};
 use crate::dedup::{dedup_params, insert_token};
 use crate::error::{InsertClass, InsertError};
 use crate::model::{ClaimCounts, Document, Flattening, RepairCounts};
@@ -113,6 +114,7 @@ pub enum KeyClaim {
     Tenant,
     TenantTier,
     AgentId,
+    SentAt,
     CaseVariant,
 }
 
@@ -134,6 +136,8 @@ pub fn claim_of(key: &str) -> KeyClaim {
         KeyClaim::TenantTier
     } else if folded == AGENT_ID_COLUMN || has_agent_id_prefix(key) {
         KeyClaim::AgentId
+    } else if folded == SENT_AT_COLUMN {
+        KeyClaim::SentAt
     } else if COLUMN_BY_FOLD.get(&folded).is_some_and(|column| column != key) {
         KeyClaim::CaseVariant
     } else {
@@ -169,6 +173,10 @@ pub fn strip_claims(row: &mut Map<String, Value>, tenant: &str) -> ClaimCounts {
             counts.agent_id += 1;
             false
         }
+        KeyClaim::SentAt => {
+            counts.sent_at += 1;
+            false
+        }
         KeyClaim::CaseVariant => {
             counts.case_variants += 1;
             false
@@ -185,6 +193,7 @@ pub fn add_counts(left: ClaimCounts, right: ClaimCounts) -> ClaimCounts {
         own_tenant: left.own_tenant + right.own_tenant,
         tenant_tier: left.tenant_tier + right.tenant_tier,
         agent_id: left.agent_id + right.agent_id,
+        sent_at: left.sent_at + right.sent_at,
         case_variants: left.case_variants + right.case_variants,
         repaired: add_repairs(left.repaired, right.repaired),
     }
@@ -198,7 +207,7 @@ pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, Cla
         .try_fold((Vec::new(), ClaimCounts::default()), |(mut body, total), document| {
             let mut row = flatten_event(&document.payload)?;
             let claimed = strip_claims(&mut row, tenant);
-            let repaired = repair_row(&mut row, document.timestamp);
+            let repaired = repair_row(&mut row, document);
             row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
             row.insert(
                 AGENT_ID_COLUMN.to_owned(),
@@ -259,13 +268,15 @@ pub fn log_claims(counts: ClaimCounts) {
         own_tenant,
         tenant_tier,
         agent_id,
+        sent_at,
         case_variants,
         ..
     } = counts;
-    if tenant + tenant_tier + agent_id + case_variants == 0 {
+    if tenant + tenant_tier + agent_id + sent_at + case_variants == 0 {
         debug!(own_tenant, "gateway tenant keys dropped");
     } else {
-        let claims = format!("tenant={tenant} own_tenant={own_tenant} tenant_tier={tenant_tier} agent_id={agent_id} case_variants={case_variants}");
+        let columns = format!("tenant={tenant} own_tenant={own_tenant} tenant_tier={tenant_tier} agent_id={agent_id}");
+        let claims = format!("{columns} case_variants={case_variants} sent_at={sent_at}");
         warn!(%claims, "payload claims on authoritative or case-variant columns dropped");
     }
 }
@@ -289,6 +300,7 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
             log_claims(claims);
         }
         log_repairs(ignored.repaired);
+        log_moved_dates(documents);
         let agent = agent_for(&snapshot)?;
         let token = insert_token(tenant, documents);
         let rows = documents.len();
