@@ -7,7 +7,7 @@ use core_pg::settings::parse_settings;
 use oncall::alert::{Cell, FailureReason, Outcome, Param, Statement};
 use oncall::alert_source::SourceSettings;
 use oncall::backend::execute;
-use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySettings};
+use oncall::dispatch::{dispatch_round, DispatchContext, DispatchCounts, NotifySettings, CLOSED_SQL, PLATFORM_ACTOR};
 use oncall::error::{TransportError, TransportKind};
 use oncall::late::Cut;
 use oncall::limits::MAX_HELD_ALERTS;
@@ -60,8 +60,8 @@ const SOURCE_SQL: &str =
     summary_original_bytes) VALUES ($1, $2, 'rule', 'disk', 'high', $3, $4, '[]', '{}', false, 2)";
 
 
-const TRIAGE_SQL: &str = "INSERT INTO alert_triage (tenant, alert_id, status, actor, updated_at, version) VALUES ($1, $2, $3, 'lab', $4, 1) \
-    ON CONFLICT (tenant, alert_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at";
+const TRIAGE_SQL: &str = "INSERT INTO alert_triage (tenant, alert_id, status, actor, updated_at, version) VALUES ($1, $2, $3, $5, $4, 1) \
+    ON CONFLICT (tenant, alert_id) DO UPDATE SET status = EXCLUDED.status, actor = EXCLUDED.actor, updated_at = EXCLUDED.updated_at";
 
 
 /// 2026-12-24 10:02 UTC.
@@ -70,6 +70,16 @@ const EVENT_MICROS_TEXT: &str = "1798106520000000";
 
 /// 2026-12-24 10:09 UTC.
 const CREATED_MICROS: i64 = 1_798_106_940_000_000;
+
+
+/// 2026-12-24 11:30 UTC.
+const CLOSED_MICROS: i64 = 1_798_111_800_000_000;
+
+
+const PERSON: &str = "lab";
+
+
+const BACK_WORDS: &str = "Back to normal";
 
 
 const HOURS_AGO: i64 = 2;
@@ -107,6 +117,28 @@ fn time_send(_transport: &TransportSettings, _channel: &Channel, message: &Messa
         Ok(())
     } else {
         Err(TransportError::Status)
+    }
+}
+
+
+/// Refuses every message without the time of the event and the one of the close by the platform.
+fn back_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message
+        .body
+        .contains("Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)\\nBack to normal at 2026-12-24 11:30 UTC\\n")
+    {
+        Ok(())
+    } else {
+        Err(TransportError::Status)
+    }
+}
+
+
+fn no_back_send(_transport: &TransportSettings, _channel: &Channel, message: &Message) -> Result<(), TransportError> {
+    if message.body.contains(BACK_WORDS) {
+        Err(TransportError::Status)
+    } else {
+        Ok(())
     }
 }
 
@@ -381,10 +413,16 @@ async fn seed_source(lab: &Lab, index: usize, event_time: &str, opened: DateTime
 
 
 async fn set_state(lab: &Lab, id: &str, status: &str) -> Result<(), Box<dyn Error>> {
+    set_state_by(lab, id, PERSON, status, Utc::now().timestamp_micros()).await
+}
+
+
+async fn set_state_by(lab: &Lab, id: &str, actor: &str, status: &str, at: i64) -> Result<(), Box<dyn Error>> {
     let params = vec![
         Param::Text(id.to_owned()),
         Param::Text(status.to_owned()),
-        Param::Int(Utc::now().timestamp_micros()),
+        Param::Int(at),
+        Param::Text(actor.to_owned()),
     ];
     run(lab, TRIAGE_SQL, params).await?;
     Ok(())
@@ -429,6 +467,76 @@ async fn closed(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 
+/// How many alerts of the lab a person closed, by the statement of the line.
+async fn stopped(lab: &Lab) -> Result<i64, Box<dyn Error>> {
+    let params = vec![
+        Param::Int(CREATED_MICROS),
+        Param::Text("pager".to_owned()),
+        Param::Int(ATTEMPTS as i64),
+        Param::Text("[\"page\"]".to_owned()),
+        Param::Int(0),
+    ];
+    let rows = run(lab, CLOSED_SQL, params).await?;
+    Ok(cell_int(rows.first().ok_or("no count")?, 0, "closed")?)
+}
+
+
+async fn platform_closed(path: &Path) -> Result<(), Box<dyn Error>> {
+    let lab = open_lab(path, "platform").await?;
+    let other = open_lab(path, "person").await?;
+    let states = [
+        (PLATFORM_ACTOR, "closed"),
+        (PERSON, "closed"),
+        (PLATFORM_ACTOR, "false_positive"),
+        ("Metric-Alerts", "closed"),
+        ("metric-alerts ", "closed"),
+        ("", "closed"),
+    ];
+    let mut alerts = Vec::new();
+    for (index, (actor, status)) in states.into_iter().enumerate() {
+        let (alert, id) = seed_source(&lab, index, EVENT_MICROS_TEXT, Utc::now()).await?;
+        seed_source(&other, index, EVENT_MICROS_TEXT, Utc::now()).await?;
+        set_state_by(&lab, &id, actor, status, CLOSED_MICROS).await?;
+        set_state_by(&other, &id, PERSON, "closed", CLOSED_MICROS).await?;
+        alerts.push(alert);
+    }
+    check(round(&lab, away_send).await.unreachable == 1, "the receiver is cut")?;
+    check(
+        stopped(&lab).await? == PAGE as i64,
+        "five are counted as closed by a person, the one of the platform is not",
+    )?;
+    let told = round(&lab, back_send).await;
+    check(
+        (told.sent, told.failed) == (1, 0),
+        "the close by the platform alone lets one message leave, with both times",
+    )?;
+    check(
+        count(&lab, *alerts.first().ok_or("no alert")?, "sent").await? == 1,
+        "it is the one of that alert",
+    )?;
+    check(round(&lab, ok_send).await.sent == 0, "nothing more is sent")?;
+    check(
+        round(&other, ok_send).await.sent == 0,
+        "nor in the tenant where a person closed the same ids",
+    )?;
+    let (_alert, id) = seed_source(&lab, alerts.len(), EVENT_MICROS_TEXT, Utc::now()).await?;
+    set_state_by(&lab, &id, PLATFORM_ACTOR, "closed", CLOSED_MICROS).await?;
+    set_state(&lab, &id, "acknowledged").await?;
+    seed_source(&other, alerts.len(), EVENT_MICROS_TEXT, Utc::now()).await?;
+    set_state_by(&other, &id, PLATFORM_ACTOR, "closed", CLOSED_MICROS).await?;
+    let again = round(&lab, no_back_send).await;
+    check(
+        (again.sent, again.failed) == (1, 0),
+        "opened again by a person: sent without the line, though the platform closed that id in another tenant",
+    )?;
+    set_state_by(&lab, &id, PLATFORM_ACTOR, "closed", CLOSED_MICROS).await?;
+    check(
+        round(&lab, ok_send).await.sent == 0,
+        "already sent, then closed by the platform: nothing more",
+    )
+}
+
+
 async fn timed(path: &Path) -> Result<(), Box<dyn Error>> {
     let lab = open_lab(path, "timed").await?;
     let notations = ["2026-12-24T10:02:00Z", "2026-12-24T12:02:00+02:00", EVENT_MICROS_TEXT];
@@ -457,6 +565,7 @@ async fn scenario(path: &Path) -> Result<(), Box<dyn Error>> {
     full(path).await?;
     late(path).await?;
     closed(path).await?;
+    platform_closed(path).await?;
     timed(path).await
 }
 

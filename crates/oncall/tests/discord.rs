@@ -235,10 +235,11 @@ fn the_largest_rendered_message_stays_under_two_thousand_utf16_units() -> TestRe
     let astral = "\u{1F600}".repeat(LABEL_VALUE_LEN);
     [special, astral].iter().try_for_each(|text| -> TestResult {
         let mut full = notice(text, text);
-        full.time = Some(notice_time("9999-12-31T23:59:59Z", EVENT_MICROS));
+        full.time = Some(notice_time("9999-12-31T23:59:59Z", EVENT_MICROS, EVENT_MICROS));
         let rendered = render(&full, &channel(TARGET, Some(SECRET_FILE)))?;
         let content = content_of(&payload(ChannelKind::Discord, &rendered)?.body)?;
-        let time = "\nTime: 9999-12-31 23:59 UTC (seen at 2026-12-24 10:02 UTC) <t:253402300799:f>\n";
+        let time = "\nTime: 9999-12-31 23:59 UTC (seen at 2026-12-24 10:02 UTC) <t:253402300799:f>\n\
+                    Back to normal at 2026-12-24 10:02 UTC <t:1798106520:f>\n";
         assert_eq!(content.matches(time).count(), 1);
         let count = units(&content);
         assert!(count <= UTF16_LIMIT);

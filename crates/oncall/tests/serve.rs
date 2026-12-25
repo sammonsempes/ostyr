@@ -1384,6 +1384,7 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     TIMESTAMPTZ_OID,
                     TEXT_OID,
                     INT8_OID,
+                    INT8_OID,
                 ],
                 rows: vec![vec![
                     int8_cell(1),
@@ -1395,6 +1396,7 @@ fn notifying(lease: bool, seen: &Arc<Mutex<Vec<String>>>) -> Handler {
                     int8_cell(OPENED_MICROS),
                     text_cell("2026-12-24T10:02:00Z"),
                     int8_cell(CREATED_MICROS),
+                    int8_cell(0),
                 ]],
             }
         } else if sql.starts_with("SELECT count(*) FROM (SELECT a.id") {

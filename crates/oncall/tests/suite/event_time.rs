@@ -42,7 +42,7 @@ const EVENT_TEXT: &str = "2026-12-24T10:02:00Z";
 
 
 fn line(text: &str, created: i64) -> String {
-    time_line(&notice_time(text, created), ChannelKind::Webhook)
+    time_line(&notice_time(text, created, 0), ChannelKind::Webhook)
 }
 
 
@@ -174,7 +174,7 @@ fn a_day_alone_has_no_hour_and_is_apart_only_outside_the_day() -> TestResult {
 
 #[test]
 fn only_discord_gets_the_form_for_the_hour_of_its_reader() -> TestResult {
-    let shown = |text: &str, kind: ChannelKind| time_line(&notice_time(text, EVENT + LATE_MINUTES * MINUTE), kind);
+    let shown = |text: &str, kind: ChannelKind| time_line(&notice_time(text, EVENT + LATE_MINUTES * MINUTE, 0), kind);
     let plain = "Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)";
     assert_eq!(shown(EVENT_TEXT, ChannelKind::Discord), format!("{plain} <t:1798106520:f>\n"));
     for kind in [
@@ -196,13 +196,36 @@ fn only_discord_gets_the_form_for_the_hour_of_its_reader() -> TestResult {
 
 
 #[test]
+fn the_close_by_the_platform_is_one_line_more_in_the_same_notation() -> TestResult {
+    let shown = |text: &str, back: i64, kind: ChannelKind| time_line(&notice_time(text, EVENT, back), kind);
+    let back = EVENT + LATE_MINUTES * MINUTE;
+    assert_eq!(
+        shown(EVENT_TEXT, back, ChannelKind::Webhook),
+        "Time: 2026-12-24 10:02 UTC\nBack to normal at 2026-12-24 10:09 UTC\n"
+    );
+    assert_eq!(
+        shown(EVENT_TEXT, back, ChannelKind::Discord),
+        "Time: 2026-12-24 10:02 UTC <t:1798106520:f>\nBack to normal at 2026-12-24 10:09 UTC <t:1798106940:f>\n"
+    );
+    assert_eq!(
+        shown("x", back, ChannelKind::Sms),
+        "Time: unknown\nBack to normal at 2026-12-24 10:09 UTC\n"
+    );
+    for none in [0, -1, i64::MAX, i64::MIN] {
+        assert_eq!(shown(EVENT_TEXT, none, ChannelKind::Sms), "Time: 2026-12-24 10:02 UTC\n", "{none}");
+    }
+    Ok(())
+}
+
+
+#[test]
 fn the_field_for_a_program_is_rfc_3339_the_day_or_null() -> TestResult {
-    let field = |text: &str| time_field(Some(&notice_time(text, EVENT)));
+    let field = |text: &str| time_field(Some(&notice_time(text, EVENT, 0)));
     assert_eq!(field(EVENT_TEXT), EVENT_TEXT);
     assert_eq!(field("2026-12-24T12:02:00.5+02:00"), "2026-12-24T10:02:00.500Z");
     assert_eq!(field("2026-12-24"), "2026-12-24");
     assert!(field("x").is_null() && time_field(None).is_null());
     let at = DateTime::from_timestamp_micros(EVENT).ok_or("no time")?;
-    assert_eq!(notice_time(EVENT_TEXT, EVENT).event, EventTime::At(at));
+    assert_eq!(notice_time(EVENT_TEXT, EVENT, 0).event, EventTime::At(at));
     Ok(())
 }

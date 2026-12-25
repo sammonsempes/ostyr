@@ -134,6 +134,7 @@ struct Db {
 const UNKNOWN_TIME: NoticeTime = NoticeTime {
     event: EventTime::Unknown,
     seen: None,
+    back: None,
 };
 
 
