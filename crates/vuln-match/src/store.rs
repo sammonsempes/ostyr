@@ -3,9 +3,9 @@
 use crate::error::StoreError;
 use crate::limits::{
     CURSOR_FIELDS, LAST_SEEN_GRANULARITY_MICROS, MAX_ALIASES_PER_FINDING, MAX_CURSOR_BYTES, MAX_FIELD_BYTES, MAX_FINDINGS_PER_SCAN,
-    MAX_OPEN_FINDINGS_PER_TENANT, MAX_PAGE_LIMIT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
+    MAX_OPEN_FINDINGS_PER_TENANT, MAX_PAGE_LIMIT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT, MAX_SCANNED_ASSETS,
 };
-use crate::model::{AssetFinding, FindingsPage, ScanCaps, ScanOutcome, StoredFinding};
+use crate::model::{AssetFinding, AssetFindings, FindingsPage, ScanCaps, ScanOutcome, ScanSummary, StoredFinding, TenantFindings};
 use crate::priority::priority_of;
 use crate::text::is_cve_id;
 use crate::types::CursorSplit;
@@ -19,7 +19,7 @@ use std::time::Duration;
 pub const MIGRATION_NAMESPACE: &str = "vuln";
 
 
-pub const MIGRATIONS: [Migration; 7] = [
+pub const MIGRATIONS: [Migration; 8] = [
     Migration {
         version: "vuln_0001",
         sql: include_str!("../migrations/vuln_0001.sql"),
@@ -48,10 +48,17 @@ pub const MIGRATIONS: [Migration; 7] = [
         version: "vuln_0007",
         sql: include_str!("../migrations/vuln_0007.sql"),
     },
+    Migration {
+        version: "vuln_0008",
+        sql: include_str!("../migrations/vuln_0008.sql"),
+    },
 ];
 
 
-pub const OUTCOME_COLUMNS: usize = 7;
+pub const OUTCOME_COLUMNS: usize = 8;
+
+
+pub const SUMMARY_COLUMNS: usize = 3;
 
 
 pub const COL_ASSET: usize = 0;
@@ -102,9 +109,11 @@ pub const EPSS_MAX: f64 = 1.0;
 pub const CURSOR_SEPARATOR: char = ' ';
 
 
-/// One statement under a per-tenant lock: `$1` tenant, `$2` asset, `$3` findings JSON, `$4` open cap, `$5` now, `$6` resolved cap, `$7` granularity, `$8` resolved cap of the asset.
-pub const SCAN_SQL: &str = "SELECT n_inserted::text, n_updated::text, n_resolved::text, n_refused_no_room::text, n_evicted::text, n_duplicates::text, n_counters_missing::text \
-                            FROM vuln_scan_store($1, $2, $3::text::jsonb, $4::text::bigint, $5::text::bigint, $6::text::bigint, $7::text::bigint, $8::text::bigint)";
+/// One statement under a per-tenant lock: `$1` tenant, `$2` asset, `$3` findings JSON, `$4` open cap, `$5` now, `$6` resolved cap, `$7` granularity, `$8` resolved cap of the asset, `$9` findings refused before the call, `$10` cap of dated assets.
+pub const SCAN_SQL: &str = "SELECT n_inserted::text, n_updated::text, n_resolved::text, n_refused_no_room::text, n_evicted::text, n_duplicates::text, n_counters_missing::text, \
+                            n_scans_evicted::text \
+                            FROM vuln_scan_store($1, $2, $3::text::jsonb, $4::text::bigint, $5::text::bigint, $6::text::bigint, $7::text::bigint, $8::text::bigint, \
+                            $9::text::bigint, $10::text::bigint)";
 
 
 /// `$1` tenant: builds the tenant and per-asset counters of a tenant that has none, in its own statement under the tenant lock; the answer is 1 when it built them.
@@ -131,6 +140,15 @@ pub const NEXT_SQL: &str = "SELECT asset, ecosystem, package, record_id, install
 pub const ASSET_SQL: &str = "SELECT asset, ecosystem, package, record_id, installed_version, coalesce(fixed_version, ''), cvss::text, epss::text, \
                              kev::text, priority::text, first_seen_micros::text, last_seen_micros::text \
                              FROM vuln_open_of_asset($1, $2, $3::text::bigint)";
+
+
+/// `$1` tenant, `$2` asset: the date of its last complete look, empty when none is held.
+pub const ASSET_SCAN_SQL: &str = "SELECT coalesce(scanned_micros::text, '') FROM vuln_asset_scanned($1, $2)";
+
+
+/// `$1` tenant: the count of its dated assets, then the oldest and the newest date, both empty when there is none.
+pub const SCAN_SUMMARY_SQL: &str =
+    "SELECT n_assets::text, coalesce(oldest_micros::text, ''), coalesce(last_micros::text, '') FROM vuln_scan_summary($1)";
 
 
 /// Printable ASCII without space or a leading `-`, 1 to `MAX_FIELD_BYTES` bytes: the one grammar of every stored text.
@@ -169,7 +187,7 @@ pub fn finding_doc(asset: &str, item: &AssetFinding) -> Option<Value> {
 fn parse_outcome(rows: &[Vec<String>], refused: u64) -> Result<ScanOutcome, StoreError> {
     let row = rows.first().ok_or(StoreError::BadAnswer)?;
     let numbers: Vec<u64> = row.iter().filter_map(|text| text.parse::<u64>().ok()).collect();
-    let [inserted, updated, resolved, refused_no_room, evicted_resolved, duplicates, counters_missing] =
+    let [inserted, updated, resolved, refused_no_room, evicted_resolved, duplicates, counters_missing, scans_evicted] =
         <[u64; OUTCOME_COLUMNS]>::try_from(numbers).map_err(|_bad| StoreError::BadAnswer)?;
     if counters_missing > 0 {
         Err(StoreError::CountersMissing)
@@ -182,6 +200,7 @@ fn parse_outcome(rows: &[Vec<String>], refused: u64) -> Result<ScanOutcome, Stor
             evicted_resolved,
             refused,
             duplicates,
+            scans_evicted,
         })
     }
 }
@@ -211,12 +230,13 @@ pub async fn record_scan(
         max_open: MAX_OPEN_FINDINGS_PER_TENANT,
         max_resolved: MAX_RESOLVED_FINDINGS_PER_TENANT,
         max_asset_resolved: MAX_RESOLVED_FINDINGS_PER_ASSET,
+        max_scanned: MAX_SCANNED_ASSETS,
     };
     record_scan_capped(exec, scope, asset, findings, now_micros, &caps).await
 }
 
 
-/// As `record_scan` with explicit open, tenant resolved and asset resolved caps (1 to their defaults), every bound checked before any I/O.
+/// As `record_scan` with explicit open, tenant resolved, asset resolved and dated asset caps (1 to their defaults), every bound checked before any I/O.
 pub async fn record_scan_capped(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
@@ -232,6 +252,7 @@ pub async fn record_scan_capped(
     } else if !(1..=MAX_OPEN_FINDINGS_PER_TENANT).contains(&caps.max_open)
         || !(1..=MAX_RESOLVED_FINDINGS_PER_TENANT).contains(&caps.max_resolved)
         || !(1..=MAX_RESOLVED_FINDINGS_PER_ASSET).contains(&caps.max_asset_resolved)
+        || !(1..=MAX_SCANNED_ASSETS).contains(&caps.max_scanned)
     {
         Err(StoreError::BadCap {
             max: MAX_OPEN_FINDINGS_PER_TENANT,
@@ -248,6 +269,8 @@ pub async fn record_scan_capped(
             caps.max_resolved.to_string(),
             LAST_SEEN_GRANULARITY_MICROS.to_string(),
             caps.max_asset_resolved.to_string(),
+            refused.to_string(),
+            caps.max_scanned.to_string(),
         ];
         let rows = exec(scope.clone(), SCAN_SQL, params).await?;
         let outcome = parse_outcome(&rows, refused)?;
@@ -258,6 +281,10 @@ pub async fn record_scan_capped(
         }
         if evicted > 0 {
             tracing::warn!(evicted, "resolved vulnerability findings over the cap were deleted, oldest first");
+        }
+        let scans_evicted = outcome.scans_evicted;
+        if scans_evicted > 0 {
+            tracing::warn!(scans_evicted, "dated assets over the cap, the oldest look dates were deleted");
         }
         let duplicates = outcome.duplicates;
         if duplicates > 0 {
@@ -415,4 +442,59 @@ pub async fn open_findings_of_asset(exec: Executor<'_, '_>, scope: &TenantScope,
         let rows = exec(scope.clone(), ASSET_SQL, vec![asset.to_owned(), (limit + 1).to_string()]).await?;
         page_of(&rows, limit)
     }
+}
+
+
+/// A stored date: empty is none, anything but a number is a malformed answer.
+fn date_of(text: &str) -> Result<Option<u64>, StoreError> {
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        text.parse().map(Some).map_err(|_bad| StoreError::BadAnswer)
+    }
+}
+
+
+/// The date of the last complete look at one asset, `None` when no date is held.
+pub async fn asset_scan(exec: Executor<'_, '_>, scope: &TenantScope, asset: &str) -> Result<Option<u64>, StoreError> {
+    if is_field(asset) {
+        let rows = exec(scope.clone(), ASSET_SCAN_SQL, vec![asset.to_owned()]).await?;
+        date_of(rows.first().and_then(|row| row.first()).ok_or(StoreError::BadAnswer)?)
+    } else {
+        Err(StoreError::BadAsset)
+    }
+}
+
+
+/// How many assets of the tenant are dated, and the oldest and newest of their dates.
+pub async fn scan_summary(exec: Executor<'_, '_>, scope: &TenantScope) -> Result<ScanSummary, StoreError> {
+    let rows = exec(scope.clone(), SCAN_SUMMARY_SQL, Vec::new()).await?;
+    let row = rows.first().ok_or(StoreError::BadAnswer)?;
+    let [assets, oldest, last] = <&[String; SUMMARY_COLUMNS]>::try_from(row.as_slice()).map_err(|_bad| StoreError::BadAnswer)?;
+    Ok(ScanSummary {
+        assets: assets.parse().map_err(|_bad| StoreError::BadAnswer)?,
+        oldest_micros: date_of(oldest)?,
+        last_micros: date_of(last)?,
+    })
+}
+
+
+/// The dates, then the page: a look that commits in between makes the dates too old, never too new for the findings shown.
+pub async fn tenant_findings(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    cursor: Option<Vec<String>>,
+    limit: usize,
+) -> Result<TenantFindings, StoreError> {
+    let scans = scan_summary(exec, scope).await?;
+    let page = open_findings_parsed(exec, scope, cursor, limit).await?;
+    Ok(TenantFindings { scans, page })
+}
+
+
+/// The date, then the findings, in the order of `tenant_findings`.
+pub async fn asset_findings(exec: Executor<'_, '_>, scope: &TenantScope, asset: &str, limit: usize) -> Result<AssetFindings, StoreError> {
+    let scanned_micros = asset_scan(exec, scope, asset).await?;
+    let page = open_findings_of_asset(exec, scope, asset, limit).await?;
+    Ok(AssetFindings { scanned_micros, page })
 }

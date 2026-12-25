@@ -241,7 +241,7 @@ pub fn serving_address(line: &str) -> Result<Option<SocketAddr>, TestError> {
 }
 
 
-fn address_of(reader: &mut BufReader<ChildStdout>) -> Result<SocketAddr, TestError> {
+pub fn address_of(reader: &mut BufReader<ChildStdout>) -> Result<SocketAddr, TestError> {
     reader
         .by_ref()
         .lines()
@@ -857,7 +857,7 @@ async fn the_binary_serves_events_and_exits_cleanly_on_the_interrupt() -> TestRe
 const AUDIT_HANG_GUARD: Duration = Duration::from_secs(120);
 
 
-const MAX_AUDIT_EVENTS: usize = 100_000;
+pub const MAX_AUDIT_EVENTS: usize = 100_000;
 
 
 fn audit_has(audit_log: &Path, marker: &str) -> Option<String> {
@@ -865,7 +865,7 @@ fn audit_has(audit_log: &Path, marker: &str) -> Option<String> {
 }
 
 
-fn audit_after(audit_log: &Path, marker: &str, guard: Duration, max_events: usize, act: &dyn Fn() -> TestResult) -> Result<String, TestError> {
+pub fn audit_after(audit_log: &Path, marker: &str, guard: Duration, max_events: usize, act: &dyn Fn() -> TestResult) -> Result<String, TestError> {
     audit_after_hooked(audit_log, marker, guard, max_events, act, &|| (), &audit_has)
 }
 

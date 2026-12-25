@@ -55,6 +55,7 @@ pub fn setup() -> Result<Setup, Box<dyn Error>> {
         sending: dir.path().join("spool.sending"),
         lock: SpoolLock::default(),
         host: None,
+        monotonic: agent_linux::sensor::monotonic_seconds,
     };
     let state = open_state_dir(&paths.cursor_file)?;
     Ok(Setup {

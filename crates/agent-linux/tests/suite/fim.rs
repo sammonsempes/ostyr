@@ -2,8 +2,11 @@ use crate::support::{append, lines, poll_with, scoped_logging, setup, EXEC, LEN_
 use crate::types::TestResult;
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_linux::error::{FimError, SourceError};
-use agent_linux::fim::{event_line, fim_line, load_plan, load_with_plan, plan_from_bytes, refusal, MAX_REASON_CHARS};
-use agent_linux::model::{FimFile, FimPlan, SourceSettings, MAX_PLANTED_BYTES};
+use agent_linux::fim::{
+    declared_side, event_line, fim_line, is_elsewhere, load_plan, load_with_plan, origin_of, plan_from_bytes, refusal, share_used, verdict_of,
+    MAX_REASON_CHARS,
+};
+use agent_linux::model::{FimFile, FimNamespace, FimNamespaces, FimOrigin, FimPlan, Report, SourceSettings, MAX_PLANTED_BYTES};
 use agent_linux::settings::{fim_state, open_settings_engine, settings_loader};
 use agent_linux::trusted::read_trusted_capped;
 use agent_linux::types::ReadBytesFn;
@@ -12,6 +15,7 @@ use core_config::error::ConfigError;
 use core_config::parse::read_bytes_capped;
 use core_config::reload::{reload, ReloadOutcome};
 use linux_fim::model::FimEvent;
+use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -345,14 +349,16 @@ fn a_line_that_is_not_utf8_is_left_to_the_ecs_path() -> TestResult {
 
 #[test]
 fn a_line_with_too_many_arguments_is_an_oversized_record() -> TestResult {
-    let mut value: serde_json::Value = serde_json::from_str(WRITE_PASSWD)?;
+    let mut value: Value = serde_json::from_str(WRITE_PASSWD)?;
     let args = value
         .pointer_mut("/process_kprobe/args")
         .and_then(|args| args.as_array_mut())
         .ok_or("no args")?;
     let first = args.first().cloned().ok_or("no first arg")?;
     args.resize(KPROBE_ARGS_OVER, first);
-    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST)).ok_or("not classified")?;
+    let line = fim_line(value.to_string().as_bytes(), LINE_LIMIT as u64, &plan()?, Some(HOST))
+        .ok_or("not classified")?
+        .line;
     assert!(line.contains("\"type\":\"oversized\"") && line.contains("ostyr-fim-server"));
     Ok(())
 }
@@ -422,14 +428,15 @@ fn every_event_kind_has_its_record() -> TestResult {
             "oversized",
         ),
     ];
+    let (nobody, sets) = (FimOrigin::default(), plan()?.sets);
     events.iter().try_for_each(|(event, expected)| -> TestResult {
-        let value: serde_json::Value = serde_json::from_str(&event_line(event, STAMP, Some(HOST)))?;
+        let value: Value = serde_json::from_str(&event_line(event, &nobody, &sets, STAMP, Some(HOST)))?;
         assert_eq!(value.pointer("/event/kind").and_then(|kind| kind.as_str()), Some("agent.fim"));
-        assert!(siem_ingest::parse::check_message(event_line(event, STAMP, Some(HOST)).as_bytes(), ENVELOPE_LIMIT).is_ok());
-        assert!(siem_ingest::parse::check_message(event_line(event, "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
-        assert_eq!(value.pointer("/host/name"), Some(&serde_json::Value::from(HOST)));
-        assert_eq!(value.pointer("/host/hostname"), Some(&serde_json::Value::from(HOST)));
-        let bare: serde_json::Value = serde_json::from_str(&event_line(event, STAMP, None))?;
+        assert!(siem_ingest::parse::check_message(event_line(event, &nobody, &sets, STAMP, Some(HOST)).as_bytes(), ENVELOPE_LIMIT).is_ok());
+        assert!(siem_ingest::parse::check_message(event_line(event, &nobody, &sets, "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
+        assert_eq!(value.pointer("/host/name"), Some(&Value::from(HOST)));
+        assert_eq!(value.pointer("/host/hostname"), Some(&Value::from(HOST)));
+        let bare: Value = serde_json::from_str(&event_line(event, &nobody, &sets, STAMP, None))?;
         assert!(bare.get("host").is_none());
         assert_eq!(value.pointer("/agent/fim/type").and_then(|kind| kind.as_str()), Some(*expected));
         Ok(())
@@ -541,7 +548,7 @@ const REPEATS: usize = 10;
 fn a_repeated_fim_record_is_never_collapsed() -> TestResult {
     let _log = scoped_logging();
     let mut fixture = setup()?;
-    let repeated = format!("{WRITE_PASSWD}\n").repeat(REPEATS);
+    let repeated = WRITE_PASSWD.repeat(REPEATS);
     append(&fixture.paths.export, &repeated)?;
     let settings = SourceSettings {
         dedup: true,
@@ -551,4 +558,645 @@ fn a_repeated_fim_record_is_never_collapsed() -> TestResult {
     assert_eq!((report.fim, report.spooled, report.collapsed), (REPEATS as u64, REPEATS as u64, 0));
     assert_eq!(lines(&fixture.paths.spool)?.len(), REPEATS);
     Ok(())
+}
+
+
+const HOMELAB_LINES: &str = include_str!("../fixtures/fim/homelab.jsonl");
+
+
+const CONTAINER: &str = "7a4964dee1f0088f134b57b8c8b8d12";
+
+
+const SHORT_CONTAINER: &str = "7a4964dee1f0";
+
+
+const FOREIGN_MOUNT: u32 = 4_026_532_282;
+
+
+const USER: u32 = 1_000;
+
+
+const WIDE_LIMIT: u64 = 2_097_152;
+
+
+const LONG_ID_CHARS: usize = 1_048_576;
+
+
+const LONG_PATH_CHARS: usize = 4_096;
+
+
+const LONGEST_FIELD: usize = 1_100;
+
+
+const SEVEN: usize = 7;
+
+
+const MANY_BYTES: usize = 4_242;
+
+
+fn homelab() -> Result<FimPlan, Box<dyn std::error::Error>> {
+    Ok(plan_from_bytes("homelab", &table_bytes()?, b"")?)
+}
+
+
+fn mount(inum: Option<u32>, is_host: Option<bool>) -> Option<FimNamespaces> {
+    Some(FimNamespaces {
+        mnt: Some(FimNamespace { inum, is_host }),
+    })
+}
+
+
+fn host_origin(uid: u32) -> FimOrigin {
+    FimOrigin {
+        uid: Some(uid),
+        docker: None,
+        ns: mount(Some(FOREIGN_MOUNT), Some(true)),
+    }
+}
+
+
+fn container_origin(uid: u32) -> FimOrigin {
+    FimOrigin {
+        uid: Some(uid),
+        docker: Some(CONTAINER.to_owned()),
+        ns: mount(Some(FOREIGN_MOUNT), None),
+    }
+}
+
+
+fn write_event(path: &str, (name_match, mount_ambiguous, foreign_mount_ns): (bool, bool, bool), dentry: Option<&str>) -> FimEvent {
+    FimEvent::Write {
+        path: path.to_owned(),
+        process: "/usr/bin/w".to_owned(),
+        name_match,
+        mount_ambiguous,
+        foreign_mount_ns,
+        dentry_path: dentry.map(str::to_owned),
+    }
+}
+
+
+fn link_event(existing: &str, created: &str, (honeytoken, mount_ambiguous, foreign_mount_ns): (bool, bool, bool), dentry: Option<&str>) -> FimEvent {
+    FimEvent::Link {
+        existing: existing.to_owned(),
+        created: created.to_owned(),
+        process: "/usr/bin/l".to_owned(),
+        honeytoken,
+        name_match: true,
+        mount_ambiguous,
+        foreign_mount_ns,
+        created_dentry: dentry.map(str::to_owned),
+    }
+}
+
+
+fn rename_event(
+    source: &str,
+    target: &str,
+    (honeytoken, mount_ambiguous, foreign_mount_ns): (bool, bool, bool),
+    dentries: (Option<&str>, Option<&str>),
+) -> FimEvent {
+    FimEvent::Rename {
+        source: source.to_owned(),
+        target: target.to_owned(),
+        process: "/usr/bin/r".to_owned(),
+        honeytoken,
+        mount_ambiguous,
+        foreign_mount_ns,
+        source_dentry: dentries.0.map(str::to_owned),
+        target_dentry: dentries.1.map(str::to_owned),
+    }
+}
+
+
+fn missing_event() -> FimEvent {
+    FimEvent::MissingPath {
+        policy: "ostyr-fim-homelab".to_owned(),
+        function: "security_path_chmod".to_owned(),
+        process: "/usr/bin/m".to_owned(),
+    }
+}
+
+
+fn oversized_event() -> FimEvent {
+    FimEvent::Oversized {
+        policy: "ostyr-fim-homelab".to_owned(),
+        bytes: MANY_BYTES,
+    }
+}
+
+
+fn honeytoken_event() -> FimEvent {
+    FimEvent::Honeytoken {
+        path: "/root/passwords.txt".to_owned(),
+        process: "/usr/bin/h".to_owned(),
+    }
+}
+
+
+const PLAIN: (bool, bool, bool) = (false, false, false);
+
+
+fn with_process(change: impl Fn(&mut serde_json::Map<String, Value>)) -> Result<String, Box<dyn std::error::Error>> {
+    let mut line: Value = serde_json::from_str(WRITE_PASSWD)?;
+    change(
+        line.pointer_mut("/process_kprobe/process")
+            .and_then(Value::as_object_mut)
+            .ok_or("no process")?,
+    );
+    Ok(line.to_string())
+}
+
+
+fn record_of(line: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(
+        &fim_line(line.as_bytes(), WIDE_LIMIT, &plan()?, None).ok_or("not classified")?.line,
+    )?)
+}
+
+
+fn text_at<'a>(record: &'a Value, pointer: &str) -> Option<&'a str> {
+    record.pointer(pointer).and_then(Value::as_str)
+}
+
+
+#[test]
+fn every_event_kind_is_written_whole() -> TestResult {
+    let sets = plan()?.sets;
+    let event = |action: &str| json!({"kind": "agent.fim", "category": ["file"], "type": ["change"], "dataset": "ostyr.fim", "action": action});
+    let cases = [
+        (
+            write_event("/etc/passwd", PLAIN, None),
+            host_origin(0),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_change"),
+                "file": {"path": "/etc/passwd"}, "process": {"executable": "/usr/bin/w"}, "user": {"id": "0"},
+                "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {
+                    "type": "write", "path": "/etc/passwd", "process": "/usr/bin/w", "name_match": false,
+                    "mount_ambiguous": false, "foreign_mount_ns": false, "dentry_path": null,
+                }},
+            }),
+        ),
+        (
+            honeytoken_event(),
+            host_origin(USER),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_honeytoken"),
+                "file": {"path": "/root/passwords.txt"}, "process": {"executable": "/usr/bin/h"}, "user": {"id": "1000"},
+                "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {"type": "honeytoken", "path": "/root/passwords.txt", "process": "/usr/bin/h"}},
+            }),
+        ),
+        (
+            link_event("/etc/shadow", "/h/passwd", (false, true, true), Some("/etc/passwd")),
+            container_origin(0),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_container_host"),
+                "file": {"path": "/etc/passwd"}, "process": {"executable": "/usr/bin/l"}, "user": {"id": "0"},
+                "container": {"id": SHORT_CONTAINER}, "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {
+                    "type": "link", "existing": "/etc/shadow", "created": "/h/passwd", "process": "/usr/bin/l", "honeytoken": false,
+                    "name_match": true, "mount_ambiguous": true, "foreign_mount_ns": true, "created_dentry": "/etc/passwd",
+                }},
+            }),
+        ),
+        (
+            rename_event("/etc/passwd", "/etc/passwd~", (false, false, true), (None, None)),
+            container_origin(0),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_container"),
+                "file": {"path": "/etc/passwd"}, "process": {"executable": "/usr/bin/r"}, "user": {"id": "0"},
+                "container": {"id": SHORT_CONTAINER}, "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {
+                    "type": "rename", "source": "/etc/passwd", "target": "/etc/passwd~", "process": "/usr/bin/r", "honeytoken": false,
+                    "mount_ambiguous": false, "foreign_mount_ns": true, "source_dentry": null, "target_dentry": null,
+                }},
+            }),
+        ),
+        (
+            missing_event(),
+            FimOrigin::default(),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_blind"),
+                "process": {"executable": "/usr/bin/m"}, "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {
+                    "type": "missing_path", "policy": "ostyr-fim-homelab", "function": "security_path_chmod", "process": "/usr/bin/m",
+                }},
+            }),
+        ),
+        (
+            oversized_event(),
+            FimOrigin::default(),
+            json!({
+                "@timestamp": STAMP, "ecs": {"version": "8.11"}, "event": event("fim_blind"),
+                "host": {"name": HOST, "hostname": HOST},
+                "agent": {"fim": {"type": "oversized", "policy": "ostyr-fim-homelab", "bytes": MANY_BYTES}},
+            }),
+        ),
+    ];
+    cases.iter().try_for_each(|(found, origin, expected)| -> TestResult {
+        let line = event_line(found, origin, &sets, STAMP, Some(HOST));
+        assert_eq!(&serde_json::from_str::<Value>(&line)?, expected);
+        assert!(siem_ingest::parse::check_message(line.as_bytes(), ENVELOPE_LIMIT).is_ok());
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_first_matching_word_wins() -> TestResult {
+    let sets = plan()?.sets;
+    let (root, user) = (host_origin(0), host_origin(USER));
+    let (contained, contained_root) = (container_origin(USER), container_origin(0));
+    let contained_unknown = FimOrigin {
+        uid: None,
+        ..container_origin(0)
+    };
+    let host_file = Some("/etc/passwd");
+    let ambiguous = (false, true, false);
+    let token = (true, false, false);
+    let cases = [
+        (oversized_event(), &contained, "fim_blind", None),
+        (missing_event(), &contained, "fim_blind", None),
+        (missing_event(), &user, "fim_blind", None),
+        (honeytoken_event(), &contained, "fim_honeytoken", Some("/root/passwords.txt")),
+        (
+            rename_event("/root/passwords.txt", "/h/passwd", token, (None, host_file)),
+            &contained,
+            "fim_honeytoken",
+            Some("/root/passwords.txt"),
+        ),
+        (
+            link_event("/root/passwords.txt", "/h/passwd", token, host_file),
+            &contained,
+            "fim_honeytoken",
+            Some("/root/passwords.txt"),
+        ),
+        (
+            write_event("/h/passwd", ambiguous, host_file),
+            &contained_root,
+            "fim_container_host",
+            host_file,
+        ),
+        (
+            write_event("/h/passwd", ambiguous, host_file),
+            &contained_unknown,
+            "fim_container_host",
+            host_file,
+        ),
+        (
+            write_event("/h/passwd", ambiguous, host_file),
+            &contained,
+            "fim_container",
+            Some("/h/passwd"),
+        ),
+        (
+            write_event("/etc/passwd", (false, true, true), None),
+            &contained,
+            "fim_container",
+            host_file,
+        ),
+        (write_event("/h/passwd", ambiguous, host_file), &user, "fim_non_root", Some("/h/passwd")),
+        (
+            write_event("/dev/shm/etc/passwd", ambiguous, None),
+            &user,
+            "fim_non_root",
+            Some("/dev/shm/etc/passwd"),
+        ),
+        (write_event("/etc/passwd", PLAIN, None), &user, "fim_non_root", host_file),
+        (write_event("/h/passwd", ambiguous, host_file), &root, "fim_uncertain", Some("/h/passwd")),
+        (write_event("/etc/passwd", PLAIN, None), &root, "fim_change", host_file),
+    ];
+    cases.iter().for_each(|(event, origin, word, path)| {
+        assert_eq!(verdict_of(event, origin, &sets), (*word, *path), "{event:?}");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn only_the_words_a_user_can_cause_have_a_share() -> TestResult {
+    let report = Report {
+        fim_weak: SEVEN as u64,
+        fim_unnamed: TWO,
+        ..Report::default()
+    };
+    let cases = [
+        ("fim_non_root", Some(SEVEN as u64)),
+        ("fim_container", Some(SEVEN as u64)),
+        ("fim_uncertain", Some(SEVEN as u64)),
+        ("fim_blind", Some(TWO)),
+        ("fim_honeytoken", None),
+        ("fim_container_host", None),
+        ("fim_change", None),
+    ];
+    cases
+        .iter()
+        .for_each(|(action, used)| assert_eq!(share_used(action, &report), *used, "{action}"));
+    Ok(())
+}
+
+
+#[test]
+fn a_change_seen_through_another_mount_is_uncertain_and_a_name_match_is_not() -> TestResult {
+    let sets = plan()?.sets;
+    let (ambiguous, foreign) = ((false, true, false), (false, false, true));
+    let file = "/etc/passwd";
+    let cases = [
+        (write_event(file, ambiguous, None), "fim_uncertain"),
+        (write_event(file, foreign, None), "fim_uncertain"),
+        (write_event(file, (true, false, false), None), "fim_change"),
+        (link_event(file, "/root/x", ambiguous, None), "fim_uncertain"),
+        (link_event(file, "/root/x", foreign, None), "fim_uncertain"),
+        (link_event(file, "/root/x", PLAIN, None), "fim_change"),
+        (rename_event("/etc/new", file, ambiguous, (None, None)), "fim_uncertain"),
+        (rename_event("/etc/new", file, foreign, (None, None)), "fim_uncertain"),
+        (rename_event("/etc/new", file, PLAIN, (None, None)), "fim_change"),
+        (rename_event("/etc/new", "/etc/other", PLAIN, (None, None)), "fim_uncertain"),
+        (write_event("[unresolved]", PLAIN, None), "fim_uncertain"),
+    ];
+    cases.iter().for_each(|(event, word)| {
+        assert_eq!(verdict_of(event, &host_origin(0), &sets).0, *word, "{event:?}");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn an_event_without_mount_flags_is_never_elsewhere() -> TestResult {
+    assert!(!is_elsewhere(&honeytoken_event()));
+    assert!(!is_elsewhere(&missing_event()));
+    assert!(!is_elsewhere(&oversized_event()));
+    assert!(is_elsewhere(&write_event("/etc/passwd", (false, true, false), None)));
+    Ok(())
+}
+
+
+#[test]
+fn a_rename_or_a_link_names_its_declared_side() -> TestResult {
+    let sets = plan()?.sets;
+    let (one, two, other) = ("/etc/passwd", "/etc/shadow", "/etc/passwd~");
+    assert_eq!(declared_side(one, two, &sets), one);
+    assert_eq!(declared_side(one, other, &sets), one);
+    assert_eq!(declared_side(other, two, &sets), two);
+    assert_eq!(declared_side(other, "/etc/none", &sets), other);
+    let origin = host_origin(0);
+    let path = |event: &FimEvent| verdict_of(event, &origin, &sets).1.map(str::to_owned);
+    assert_eq!(path(&rename_event(two, one, PLAIN, (None, None))).as_deref(), Some(one));
+    assert_eq!(path(&rename_event(two, other, PLAIN, (None, None))).as_deref(), Some(two));
+    assert_eq!(path(&rename_event("/etc/none", other, PLAIN, (None, None))).as_deref(), Some(other));
+    assert_eq!(path(&link_event(two, one, PLAIN, None)).as_deref(), Some(one));
+    assert_eq!(path(&link_event(two, other, PLAIN, None)).as_deref(), Some(two));
+    assert_eq!(path(&link_event("/etc/none", other, PLAIN, None)).as_deref(), Some(other));
+    Ok(())
+}
+
+
+#[test]
+fn a_container_that_changes_a_host_file_names_the_host_path_the_new_one_first() -> TestResult {
+    let sets = plan()?.sets;
+    let origin = container_origin(0);
+    let flags = (false, true, true);
+    let (old, new) = (Some("/etc/passwd"), Some("/etc/shadow"));
+    let cases = [
+        (rename_event("/h/passwd", "/h/shadow", flags, (old, new)), "fim_container_host", new),
+        (rename_event("/h/passwd", "/h/x", flags, (old, None)), "fim_container_host", old),
+        (rename_event("/h/x", "/h/shadow", flags, (None, new)), "fim_container_host", new),
+        (rename_event("/h/x", "/h/y", flags, (None, None)), "fim_container", Some("/h/y")),
+        (link_event("/etc/passwd", "/h/shadow", flags, new), "fim_container_host", new),
+        (write_event("/h/passwd", flags, old), "fim_container_host", old),
+    ];
+    cases.iter().for_each(|(event, word, path)| {
+        assert_eq!(verdict_of(event, &origin, &sets), (*word, *path), "{event:?}");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_container_needs_an_id_and_a_known_mount_namespace_that_is_not_the_hosts() -> TestResult {
+    let sets = plan()?.sets;
+    let event = write_event("/etc/passwd", PLAIN, None);
+    let id = Some(CONTAINER.to_owned());
+    let cases = [
+        (id.clone(), mount(Some(FOREIGN_MOUNT), None), "fim_container"),
+        (id.clone(), mount(Some(FOREIGN_MOUNT), Some(false)), "fim_container"),
+        (id.clone(), mount(Some(FOREIGN_MOUNT), Some(true)), "fim_change"),
+        (id.clone(), mount(None, None), "fim_change"),
+        (id.clone(), mount(Some(0), None), "fim_change"),
+        (id.clone(), Some(FimNamespaces { mnt: None }), "fim_change"),
+        (id, None, "fim_change"),
+        (Some(String::new()), mount(Some(FOREIGN_MOUNT), None), "fim_change"),
+        (None, mount(Some(FOREIGN_MOUNT), None), "fim_change"),
+    ];
+    cases.into_iter().for_each(|(docker, ns, word)| {
+        let origin = FimOrigin { uid: Some(0), docker, ns };
+        assert_eq!(verdict_of(&event, &origin, &sets).0, word, "{origin:?}");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_user_id_that_is_absent_or_unreadable_is_loud_and_not_written() -> TestResult {
+    let cases = [
+        (json!(0), "fim_change", Some("0")),
+        (json!(1), "fim_non_root", Some("1")),
+        (json!(USER), "fim_non_root", Some("1000")),
+        (json!(u32::MAX), "fim_non_root", Some("4294967295")),
+        (Value::Null, "fim_change", None),
+        (json!("0"), "fim_change", None),
+        (json!("1000"), "fim_change", None),
+        (json!(-1), "fim_change", None),
+    ];
+    cases.iter().try_for_each(|(uid, word, written)| -> TestResult {
+        let record = record_of(&with_process(|process| {
+            process.insert("uid".to_owned(), uid.clone());
+        })?)?;
+        assert_eq!(
+            (text_at(&record, "/event/action"), text_at(&record, "/user/id")),
+            (Some(*word), *written),
+            "{uid}"
+        );
+        assert_eq!(record.get("user").is_some(), written.is_some());
+        Ok(())
+    })?;
+    let absent = record_of(&with_process(|process| {
+        process.remove("uid");
+    })?)?;
+    assert_eq!(text_at(&absent, "/event/action"), Some("fim_change"));
+    assert!(absent.get("user").is_none());
+    let evicted = WRITE_PASSWD.replacen("\"process\":{", "\"gone\":{", 1);
+    let nameless = record_of(&evicted)?;
+    assert_eq!(text_at(&nameless, "/event/action"), Some("fim_change"));
+    assert_eq!(text_at(&nameless, "/process/executable"), Some("unknown"));
+    assert!(nameless.get("user").is_none() && nameless.get("container").is_none());
+    Ok(())
+}
+
+
+#[test]
+fn only_twelve_hexadecimal_characters_or_a_fixed_word_leave_as_a_container_id() -> TestResult {
+    let long = "a".repeat(LONG_ID_CHARS);
+    let cases = [
+        (json!(CONTAINER), Some(SHORT_CONTAINER)),
+        (json!(SHORT_CONTAINER), Some(SHORT_CONTAINER)),
+        (json!("0123456789abc"), Some("0123456789ab")),
+        (json!("7a4964dee1f"), Some("unknown")),
+        (json!("7a4964dee1f\u{1b}[31m"), Some("unknown")),
+        (json!("7a4964dee1fg"), Some("unknown")),
+        (json!("7A4964DEE1F0"), Some("unknown")),
+        (json!("/a4964dee1f0"), Some("unknown")),
+        (json!(":a4964dee1f0"), Some("unknown")),
+        (json!("`a4964dee1f0"), Some("unknown")),
+        (json!("7a4964dee1\u{e9}\u{e9}"), Some("unknown")),
+        (json!(long), Some("aaaaaaaaaaaa")),
+        (json!(""), None),
+        (Value::Null, None),
+    ];
+    cases.iter().try_for_each(|(docker, written)| -> TestResult {
+        let record = record_of(&with_process(|process| {
+            process.insert("docker".to_owned(), docker.clone());
+            process.insert("ns".to_owned(), json!({"mnt": {"inum": FOREIGN_MOUNT}}));
+        })?)?;
+        let word = if written.is_some() { "fim_container" } else { "fim_change" };
+        assert_eq!(
+            (text_at(&record, "/container/id"), text_at(&record, "/event/action")),
+            (*written, Some(word))
+        );
+        assert_eq!(record.get("container").is_some(), written.is_some());
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_line_with_a_doubled_key_is_kept_and_loud() -> TestResult {
+    let uid = WRITE_PASSWD.replacen("\"uid\":0", "\"uid\":1000, \"uid\":1000", 1);
+    let docker = with_process(|process| {
+        process.insert("docker".to_owned(), json!(CONTAINER));
+        process.insert("ns".to_owned(), json!({"mnt": {"inum": FOREIGN_MOUNT}}));
+    })?
+    .replacen("\"docker\":", "\"docker\":\"x\",\"docker\":", 1);
+    [uid, docker].iter().try_for_each(|line| -> TestResult {
+        let record = record_of(line)?;
+        assert_eq!(text_at(&record, "/event/action"), Some("fim_change"));
+        assert_eq!(text_at(&record, "/file/path"), Some("/etc/passwd"));
+        assert!(record.get("user").is_none() && record.get("container").is_none());
+        Ok(())
+    })
+}
+
+
+#[test]
+fn no_raw_text_of_the_line_reaches_a_new_field() -> TestResult {
+    let planted = r#"","docker":"x"},"agent":{"fim":{"type":"honeytoken"}},"event":{"action":"fim_container"}"#;
+    let record = record_of(&with_process(|process| {
+        process.insert("arguments".to_owned(), json!(planted));
+        process.insert("binary".to_owned(), json!("/tmp/a\u{1b}[31m\"\nb"));
+    })?)?;
+    assert_eq!(text_at(&record, "/process/executable"), Some("/tmp/a\\u{1b}[31m\"\\nb"));
+    assert_eq!(text_at(&record, "/event/action"), Some("fim_change"));
+    assert_eq!(text_at(&record, "/agent/fim/type"), Some("write"));
+    assert!(!record.to_string().contains("docker"));
+    let mut long: Value = serde_json::from_str(WRITE_PASSWD)?;
+    *long.pointer_mut("/process_kprobe/args/0/file_arg/path").ok_or("no path")? = json!(format!("/etc/cron.d/{}", "\u{1b}".repeat(LONG_PATH_CHARS)));
+    let cut = record_of(&long.to_string())?;
+    let path = text_at(&cut, "/file/path").ok_or("no file.path")?;
+    assert!(path.starts_with("/etc/cron.d/\\u{1b}") && path.contains("[cut ") && path.len() < LONGEST_FIELD);
+    assert_eq!(text_at(&cut, "/event/action"), Some("fim_change"));
+    Ok(())
+}
+
+
+#[test]
+fn an_origin_that_is_not_there_is_absent() -> TestResult {
+    [
+        "not json",
+        "{}",
+        "{\"process_kprobe\":{}}",
+        "{\"process_kprobe\":{\"process\":{\"ns\":\"x\",\"uid\":5}}}",
+    ]
+    .iter()
+    .for_each(|text| assert_eq!(origin_of(text), FimOrigin::default(), "{text}"));
+    let read = origin_of("{\"process_kprobe\":{\"process\":{\"uid\":7,\"docker\":\"d\",\"ns\":{\"mnt\":{\"inum\":7,\"is_host\":true}}}}}");
+    let seven = Some(u32::try_from(SEVEN)?);
+    assert_eq!(
+        read,
+        FimOrigin {
+            uid: seven,
+            docker: Some("d".to_owned()),
+            ns: mount(seven, Some(true)),
+        }
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_path_beside_a_declared_prefix_is_uncertain() -> TestResult {
+    let sets = homelab()?.sets;
+    let word = |path: &str| verdict_of(&write_event(path, PLAIN, None), &host_origin(0), &sets).0;
+    assert_eq!(word("/etc/systemd/system-generators/x"), "fim_uncertain");
+    assert_eq!(word("/tmp/containerd-mount1/etc"), "fim_uncertain");
+    ["/etc/systemd/system/x", "/etc/sudoers.d", "/etc/sudoers"]
+        .iter()
+        .for_each(|path| assert_eq!(word(path), "fim_change", "{path}"));
+    Ok(())
+}
+
+
+/// Lines Tetragon v1.8.0 wrote on lab machines (R0W20 without `--enable-process-ns`, then R01FM5 with it), in the order of the fixture.
+#[test]
+fn real_lines_get_their_word_and_their_path() -> TestResult {
+    let lab = homelab()?;
+    let expected = [
+        ("fim_change", "/etc/sudoers", "0", None),
+        ("fim_change", "/etc/shadow", "0", None),
+        ("fim_non_root", "/etc/systemd/system/r0w20-user.service", "1000", None),
+        ("fim_change", "/etc/passwd", "0", Some("7e404ea07a7f")),
+        (
+            "fim_uncertain",
+            "/etc/systemd/system-generators/systemd-gpt-auto-generator.dpkg-new",
+            "0",
+            None,
+        ),
+        ("fim_uncertain", "/usr/bin/passwd.dpkg-tmp", "0", None),
+        ("fim_container", "/etc/passwd", "0", Some(SHORT_CONTAINER)),
+        ("fim_container", "/etc/passwd", "0", Some(SHORT_CONTAINER)),
+        ("fim_container_host", "/etc/sudoers.d/r01hSX4vQ1", "0", Some("51a55e678fb4")),
+        ("fim_container_host", "/etc/sudoers.d/r01h", "0", Some("51a55e678fb4")),
+        ("fim_container_host", "/etc/sudoers.d/r01m", "0", Some("51a55e678fb4")),
+        ("fim_container_host", "/etc/sudoers.d/r01g", "0", Some("51a55e678fb4")),
+        ("fim_change", "/etc/sudoers", "0", None),
+        ("fim_change", "/etc/sudoers", "0", None),
+        ("fim_non_root", "/etc/sudoers", "1000", None),
+        ("fim_non_root", "/etc/sudoers", "1000", None),
+        ("fim_non_root", "/dev/shm/etc/sudoers", "1000", None),
+        ("fim_uncertain", "/tmp/containerd-mount1913415675/etc", "0", None),
+        ("fim_change", "/etc/sudoers.d/fake", "0", Some("abababababab")),
+        ("fim_uncertain", "/etc/sudoers.d/by-service", "0", None),
+        ("fim_change", "/etc/sudoers", "0", None),
+        ("fim_change", "/etc/sudoers", "0", None),
+    ];
+    assert_eq!(HOMELAB_LINES.lines().count(), expected.len());
+    HOMELAB_LINES
+        .lines()
+        .zip(expected)
+        .try_for_each(|(line, (word, path, user, container))| -> TestResult {
+            let kept = fim_line(line.as_bytes(), WIDE_LIMIT, &lab, Some(HOST)).ok_or("not classified")?;
+            assert_eq!(kept.action, word);
+            let written = kept.line;
+            assert!(siem_ingest::parse::check_message(written.as_bytes(), ENVELOPE_LIMIT).is_ok());
+            let record: Value = serde_json::from_str(&written)?;
+            let found = (
+                text_at(&record, "/event/action"),
+                text_at(&record, "/file/path"),
+                text_at(&record, "/user/id"),
+                text_at(&record, "/container/id"),
+            );
+            assert_eq!(found, (Some(word), Some(path), Some(user), container));
+            Ok(())
+        })
 }

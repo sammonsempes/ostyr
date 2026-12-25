@@ -404,7 +404,7 @@ fn blocking_scan(entered: std::sync::mpsc::Sender<()>, release: std::sync::mpsc:
                 release_gate.lock().is_ok_and(|receiver| receiver.recv_timeout(HANG_GUARD).is_ok()),
                 "hang guard"
             );
-            Reply::Rows(vec![["1", "0", "0", "0", "0", "0", "0"].map(str::to_owned).to_vec()])
+            Reply::Rows(vec![["1", "0", "0", "0", "0", "0", "0", "0"].map(str::to_owned).to_vec()])
         } else if sql.contains("jsonb_to_recordset($2") {
             Reply::Rows(vec![vec!["1".to_owned()]])
         } else {

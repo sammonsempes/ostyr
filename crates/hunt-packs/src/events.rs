@@ -127,6 +127,9 @@ pub const DESTINATION_IP_CUT: usize = 64;
 pub const PROCESS_CUT: usize = 128;
 
 
+pub const MESSAGE_CUT: usize = 512;
+
+
 pub const CODE_ROWS: u32 = 158;
 
 
@@ -168,6 +171,13 @@ pub const LIMITS: [(&str, u64); 3] = [
 ];
 
 
+/// Pinned so that `message` is read for the rows of the page only, never for the rows the page is chosen from.
+pub const LAZY_PINS: [(&str, u64); 2] = [
+    ("query_plan_optimize_lazy_materialization", 1),
+    ("query_plan_max_limit_for_lazy_materialization", FETCH_ROWS + MAX_TIE_SKIP as u64),
+];
+
+
 pub const FORMAT_JSON: &str = " FORMAT JSONEachRow";
 
 
@@ -195,7 +205,9 @@ toString(greatest(length(`destination.ip`), 64) - 64) AS out_destination_ip_omit
 toString(`destination.port`) AS out_destination_port,
 toValidUTF8(substring(`process.name`, 1, 128)) AS out_process,
 toString(greatest(length(`process.name`), 128) - 128) AS out_process_omitted,
-toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested
+toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,
+toValidUTF8(substring(`message`, 1, 512)) AS out_message,
+toString(greatest(length(`message`), 512) - 512) AS out_message_omitted
 FROM events
 WHERE tenant = {tenant:String}
 AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
@@ -220,7 +232,7 @@ pub const IP_ORDER: &str = "`event.ingested` DESC, ";
 pub const ORDER_LIST: &str = "`@timestamp` DESC, out_time, out_host, out_host_omitted, out_kind, out_kind_omitted, out_category, \
 out_category_omitted, out_category_cut, out_action, out_action_omitted, out_outcome, out_outcome_omitted, out_dataset, out_dataset_omitted, \
 out_user, out_user_omitted, out_source_ip, out_source_ip_omitted, out_destination_ip, out_destination_ip_omitted, out_destination_port, \
-out_process, out_process_omitted, out_ingested";
+out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `_block_number`, `_part_offset`";
 
 
 /// Why ClickHouse stopped the read: the rows, the bytes or the time it was allowed.
@@ -340,6 +352,10 @@ pub struct EventView {
     pub destination_port: u16,
     pub process: String,
     pub process_omitted: u64,
+    /// The text of the log line, empty when the event has none.
+    pub message: String,
+    /// Bytes left out of the stored text only: a line the agent or the collector cut before storage carries its own marker and may read 0 here.
+    pub message_omitted: u64,
 }
 
 
@@ -371,11 +387,23 @@ pub struct RawRow {
     pub out_process: String,
     pub out_process_omitted: String,
     pub out_ingested: String,
+    pub out_message: String,
+    pub out_message_omitted: String,
 }
 
 
 pub fn limits() -> Vec<(&'static str, String)> {
     LIMITS.iter().map(|(name, value)| (*name, value.to_string())).collect()
+}
+
+
+/// The pins of the read: its cost limits, which a profile may change too, then the lazy reading of `message`, which it may not.
+pub fn read_pins() -> Vec<(&'static str, String)> {
+    LIMITS
+        .iter()
+        .chain(LAZY_PINS.iter())
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect()
 }
 
 
@@ -560,7 +588,7 @@ pub fn statement(filter: &Filter, skip: u32) -> String {
         Filter::Host(_) => (UPPER_CLAUSE, HOST_CLAUSE, ""),
         Filter::Ip(_) => (IP_UPPER_CLAUSE, IP_CLAUSE, IP_ORDER),
     };
-    let pins = pin_clause(&limits(), FETCH_ROWS);
+    let pins = pin_clause(&read_pins(), FETCH_ROWS);
     format!("{SELECT_LIST}{upper}{clause}\nORDER BY {first_order}{ORDER_LIST}\nLIMIT {FETCH_ROWS} OFFSET {skip}{pins}{FORMAT_JSON}")
 }
 
@@ -597,6 +625,7 @@ pub fn event_of(raw: RawRow) -> Result<EventView, EventsError> {
     let (source_ip, source_ip_omitted) = clipped(raw.out_source_ip, &raw.out_source_ip_omitted, SOURCE_IP_CUT)?;
     let (destination_ip, destination_ip_omitted) = clipped(raw.out_destination_ip, &raw.out_destination_ip_omitted, DESTINATION_IP_CUT)?;
     let (process, process_omitted) = clipped(raw.out_process, &raw.out_process_omitted, PROCESS_CUT)?;
+    let (message, message_omitted) = clipped(raw.out_message, &raw.out_message_omitted, MESSAGE_CUT)?;
     let ingested_ms = canonical(&raw.out_ingested, MAX_TIME_DIGITS)
         .and_then(|value| i64::try_from(value).ok())
         .ok_or(EventsError::Malformed)?;
@@ -632,6 +661,8 @@ pub fn event_of(raw: RawRow) -> Result<EventView, EventsError> {
         destination_port,
         process,
         process_omitted,
+        message,
+        message_omitted,
     })
 }
 

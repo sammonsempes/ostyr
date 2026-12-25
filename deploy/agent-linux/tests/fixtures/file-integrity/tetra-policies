@@ -1,0 +1,17 @@
+ID   NAME                  DOMAIN   STATE     FILTERID   NAMESPACE   SENSORS          KERNELMEMORY   MODE           NPOST   NENFORCE   NMONITOR
+3    ostyr-fima-homelab    static   enabled   0          (global)    generic_kprobe   378.88 kB      monitor_only   0       0          0
+2    ostyr-fim-homelab     static   enabled   0          (global)    generic_kprobe   393.73 kB      monitor_only   0       0          0
+8    ostyr-fimpf-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+10   ostyr-fimq-homelab    static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+4    ostyr-fimb-homelab    static   enabled   0          (global)    generic_kprobe   373.78 kB      monitor_only   0       0          0
+5    ostyr-fimd-homelab    static   enabled   0          (global)    generic_kprobe   383.89 kB      monitor_only   0       0          0
+6    ostyr-fimn-homelab    static   enabled   0          (global)    generic_kprobe   384.24 kB      monitor_only   0       0          0
+12   ostyr-fimqw-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+13   ostyr-fimr-homelab    static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+14   ostyr-fimv-homelab    static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+15   ostyr-fimvf-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+16   ostyr-fimvw-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+7    ostyr-fimp-homelab    static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+9    ostyr-fimpw-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+11   ostyr-fimqf-homelab   static   enabled   0          (global)    generic_kprobe   378.97 kB      monitor_only   0       0          0
+17   ostyr-fimx-homelab    static   enabled   0          (global)    generic_kprobe   389.16 kB      monitor_only   0       0          0

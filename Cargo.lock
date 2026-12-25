@@ -394,6 +394,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "alert-meanings"
+version = "0.0.0"
+dependencies = [
+ "alerts",
+ "core-config",
+ "rustix 1.1.6",
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+ "visible-text",
+]
+
+[[package]]
 name = "alerts"
 version = "0.0.0"
 dependencies = [
@@ -8741,6 +8754,7 @@ dependencies = [
 name = "web-ui"
 version = "0.0.0"
 dependencies = [
+ "agent-command",
  "arc-swap",
  "axum",
  "axum-server",
@@ -8757,6 +8771,7 @@ dependencies = [
  "hyper-util",
  "maud",
  "oncall",
+ "patch-rollout",
  "rcgen",
  "reqwest",
  "rustls",

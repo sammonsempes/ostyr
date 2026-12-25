@@ -80,7 +80,7 @@ impl Write for Captured {
 }
 
 
-fn captured_run(run: impl FnOnce()) -> Result<String, Box<dyn std::error::Error>> {
+pub fn captured_run(run: impl FnOnce()) -> Result<String, Box<dyn std::error::Error>> {
     LazyLock::force(&ANCHOR);
     let sink = Captured::default();
     let writer = sink.clone();

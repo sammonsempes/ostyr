@@ -293,10 +293,11 @@ pub struct ScanCaps {
     pub max_open: u64,
     pub max_resolved: u64,
     pub max_asset_resolved: u64,
+    pub max_scanned: u64,
 }
 
 
-/// What one scan of one asset did; `refused` findings were outside the grammar or ranges, `refused_no_room` hit the open cap, `evicted_resolved` oldest resolved rows were deleted, `duplicates` repeated keys of the scan were merged into one row.
+/// What one scan of one asset did; `refused` findings were outside the grammar or ranges, `refused_no_room` hit the open cap, `evicted_resolved` oldest resolved rows were deleted, `duplicates` repeated keys of the scan were merged into one row, `scans_evicted` oldest look dates were deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanOutcome {
     pub inserted: u64,
@@ -306,6 +307,7 @@ pub struct ScanOutcome {
     pub evicted_resolved: u64,
     pub refused: u64,
     pub duplicates: u64,
+    pub scans_evicted: u64,
 }
 
 
@@ -333,6 +335,31 @@ pub struct FindingsPage {
     pub findings: Vec<StoredFinding>,
     pub skipped: usize,
     pub next: Option<String>,
+}
+
+
+/// The dated assets of a tenant: how many, and the oldest and the newest date of a complete look, in microseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub assets: u64,
+    pub oldest_micros: Option<u64>,
+    pub last_micros: Option<u64>,
+}
+
+
+/// One page of a tenant's open findings and the dates of its looks, read before the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenantFindings {
+    pub scans: ScanSummary,
+    pub page: FindingsPage,
+}
+
+
+/// The open findings of one asset and the date of its last complete look, read before them; `None` when no date is held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetFindings {
+    pub scanned_micros: Option<u64>,
+    pub page: FindingsPage,
 }
 
 

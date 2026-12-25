@@ -1,8 +1,12 @@
 //! The settings file of the stack watch, read again at each run.
 
 use crate::error::{OncallError, StackError};
-use crate::limits::{MAX_PATH_LEN, MAX_WATCH_NAMES, MAX_WATCH_SECONDS, MAX_WATCH_SETTINGS_BYTES, MIN_WATCH_SECONDS};
-use crate::stack_model::StackSettings;
+use crate::limits::{
+    MAX_FILE_AGE_SECONDS, MAX_PATH_LEN, MAX_WATCH_FILES, MAX_WATCH_FILE_PATH, MAX_WATCH_NAMES, MAX_WATCH_SECONDS, MAX_WATCH_SETTINGS_BYTES,
+    MIN_FILE_AGE_SECONDS, MIN_WATCH_SECONDS,
+};
+use crate::stack_judge::{file_record, DOCKER_NAME, LINES_NAME, SETTINGS_NAME};
+use crate::stack_model::{StackSettings, WatchedFile};
 use crate::stack_read::is_service_name;
 use crate::validate::check_between;
 use core_config::parse::{parse_document, read_bytes_capped};
@@ -31,6 +35,47 @@ pub fn check_ca_file(path: &str) -> Result<(), OncallError> {
 }
 
 
+/// A name in parentheses must not be one of the three reserved ones.
+pub fn is_file_name(name: &str) -> bool {
+    is_service_name(name) && ![DOCKER_NAME, LINES_NAME, SETTINGS_NAME].contains(&file_record(name).as_str())
+}
+
+
+/// Absolute, with no empty, `.` or `..` component: with a trailing slash the kernel follows a link before its type is read.
+pub fn is_file_path(path: &str) -> bool {
+    path.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+        && path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+
+pub fn check_file(file: &WatchedFile) -> Result<(), OncallError> {
+    check_between("files.path", file.path.len() as u64, 1, MAX_WATCH_FILE_PATH)?;
+    check_between("files.max_age_seconds", file.max_age_seconds, MIN_FILE_AGE_SECONDS, MAX_FILE_AGE_SECONDS)?;
+    if !is_file_name(&file.name) {
+        Err(OncallError::InvalidSetting { field: "files.name" })
+    } else if !is_file_path(&file.path) {
+        Err(OncallError::InvalidSetting { field: "files.path" })
+    } else {
+        Ok(())
+    }
+}
+
+
+pub fn check_files(files: &[WatchedFile]) -> Result<(), OncallError> {
+    check_between("files", files.len() as u64, 0, MAX_WATCH_FILES)?;
+    files.iter().try_for_each(check_file)?;
+    let distinct: BTreeSet<&String> = files.iter().map(|file| &file.name).collect();
+    if distinct.len() == files.len() {
+        Ok(())
+    } else {
+        Err(OncallError::InvalidSetting { field: "files.name" })
+    }
+}
+
+
 pub fn check_watch(settings: &StackSettings) -> Result<(), OncallError> {
     check_services("expected", &settings.expected)?;
     check_services("ignored", &settings.ignored)?;
@@ -42,7 +87,8 @@ pub fn check_watch(settings: &StackSettings) -> Result<(), OncallError> {
     ]
     .into_iter()
     .try_for_each(|(field, value)| check_between(field, value, MIN_WATCH_SECONDS, MAX_WATCH_SECONDS))?;
-    settings.ca_file.iter().try_for_each(|path| check_ca_file(path))
+    settings.ca_file.iter().try_for_each(|path| check_ca_file(path))?;
+    check_files(&settings.files)
 }
 
 
@@ -68,6 +114,7 @@ pub fn changed_fields(before: &StackSettings, after: &StackSettings) -> Vec<&'st
         ("settled_after_seconds", before.settled_after_seconds != after.settled_after_seconds),
         ("repeat_after_seconds", before.repeat_after_seconds != after.repeat_after_seconds),
         ("ca_file", before.ca_file != after.ca_file),
+        ("files", before.files != after.files),
     ]
     .into_iter()
     .filter(|(_, changed)| *changed)

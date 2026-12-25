@@ -19,6 +19,7 @@ mod pipeline;
 #[path = "../common/private.rs"]
 mod private;
 mod range;
+mod repair;
 mod split;
 mod tenant;
 mod tls;

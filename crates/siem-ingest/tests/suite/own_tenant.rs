@@ -67,7 +67,7 @@ impl Write for Capture {
 static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
-fn captured<Output>(work: impl FnOnce() -> Output) -> Result<(Output, String), Box<dyn Error>> {
+pub fn captured<Output>(work: impl FnOnce() -> Output) -> Result<(Output, String), Box<dyn Error>> {
     LazyLock::force(&ANCHOR);
     let bytes = Capture::default();
     let writer = bytes.clone();
@@ -129,6 +129,21 @@ fn document(text: &str) -> Document {
 
 
 fn sent_and_logged(extra: &str) -> Result<(Vec<Value>, String), Box<dyn Error>> {
+    inserted_and_logged(&[document(&format!("{{{BASE}{extra}}}"))])
+}
+
+
+/// One insert of the production sink: the rows the stand-in received and what was logged.
+pub fn inserted_and_logged(documents: &[Document]) -> Result<(Vec<Value>, String), Box<dyn Error>> {
+    let (request, logs) = requested_and_logged(documents)?;
+    let body = request.split_once(HEADER_END).map(|(_, body)| body).ok_or("no body")?;
+    let rows = body.lines().map(serde_json::from_str).collect::<Result<Vec<Value>, _>>()?;
+    Ok((rows, logs))
+}
+
+
+/// One insert of the production sink: the whole request the stand-in received and what was logged.
+pub fn requested_and_logged(documents: &[Document]) -> Result<(String, String), Box<dyn Error>> {
     let dir = tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -145,13 +160,10 @@ fn sent_and_logged(extra: &str) -> Result<(Vec<Value>, String), Box<dyn Error>> 
     )?;
     let sink = clickhouse_sink(Arc::new(engine));
     let server = serve(listener);
-    let text = format!("{{{BASE}{extra}}}");
-    let (outcome, logs) = captured(|| sink(SUBJECT, &[document(&text)]))?;
+    let (outcome, logs) = captured(|| sink(SUBJECT, documents))?;
     outcome.map_err(|error| error.to_string())?;
     let request = server.join().map_err(|_| "server thread panicked")??;
-    let body = request.split_once(HEADER_END).map(|(_, body)| body).ok_or("no body")?;
-    let rows = body.lines().map(serde_json::from_str).collect::<Result<Vec<Value>, _>>()?;
-    Ok((rows, logs))
+    Ok((request, logs))
 }
 
 
@@ -221,8 +233,7 @@ fn a_forged_key_beside_the_gateways_key_warns_and_both_are_removed() -> Result<(
     assert!(only_the_subject_tenant(&rows), "{rows:?}");
     assert_eq!(logs.matches(WARN_TEXT).count(), 1, "{logs}");
     assert_eq!(logs.matches(DEBUG_TEXT).count(), 0, "{logs}");
-    assert!(logs.contains("own_tenant: 1"), "{logs}");
-    assert!(logs.contains("tenant: 1"), "{logs}");
+    assert!(logs.contains("claims=tenant=1 own_tenant=1 "), "{logs}");
     Ok(())
 }
 

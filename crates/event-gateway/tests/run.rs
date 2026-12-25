@@ -4,14 +4,38 @@ mod common;
 use agent_channel::server_app::ServerFile;
 use common::types::TestResult;
 use event_gateway::error::GatewayError;
-use event_gateway::model::GatewayFile;
+use event_gateway::model::{GatewayFile, SUMMARY_INTERVAL_MS};
 use event_gateway::run::{load_gateway_file, run_gateway};
 use rcgen::generate_simple_self_signed;
 use std::error::Error;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
+use tokio::time::sleep;
+use tracing::Dispatch;
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+#[derive(Clone)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_| io::Error::other("poisoned"))?.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 
 #[cfg(unix)]
@@ -191,5 +215,25 @@ async fn a_package_directory_inside_a_reserved_path_stops_the_start() -> TestRes
             "{reserved:?}: {outcome:?}"
         );
     }
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_running_gateway_writes_its_summary_every_minute() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let dir = tempdir()?;
+    let server = server_file(dir.path())?;
+    let gateway = gateway_file(dir.path(), "nats_url: \"nats://127.0.0.1:1\"\n")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let minute = sleep(Duration::from_millis(SUMMARY_INTERVAL_MS + 1));
+    run_gateway(server, gateway, listener, None, Box::pin(minute), None).await?;
+    drop(guard);
+    let logs = String::from_utf8(captured.lock().map_err(|error| error.to_string())?.clone())?;
+    assert_eq!(logs.matches("refused batches since the start").count(), 1, "{logs}");
     Ok(())
 }

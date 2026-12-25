@@ -49,6 +49,8 @@ pub enum ApiFailure {
     Unreadable,
     #[error("the API stopped the read at a limit")]
     ReadLimit,
+    #[error("the API holds more rows than the object can name")]
+    RowsOverBound,
     #[error("the API answered with status {0}")]
     Status(u16),
     #[error("the API answer is larger than the bound")]
