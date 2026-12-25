@@ -484,6 +484,7 @@ docker compose --profile passkey ps
 - When `init.sh` prints `command keys upgraded`, issue and install every agent bundle again afterwards. After a key leak, also destroy every old agent bundle: reinstalling one puts the leaked keys back.
 - `--profile passkey` also starts the enrolment page (port 9445 through the WAF). If you do not use it, leave the profile out of these commands; a page that already runs is then left as it is, so stop it once with `docker compose --profile passkey stop passkeyenrol` (`install.sh` needs it running).
 - `./stack-watch.sh` installs the new watch and its units; it can run while the services migrate. **A stack installed before the watch existed gets it this way**: `install.sh` changes nothing on an installed stack. A new `config/stack-watch.yaml` is read as soon as the clone is updated, by the old program too: a key it does not know is reported as `(settings)` only after 35 minutes, a new service that does not run yet too.
+- When `config/clickhouse-config.xml` changed, run `docker compose --profile passkey up -d --force-recreate --wait clickhouse` once: the running server still holds the old version of the file, and a plain `up -d` leaves it alone. The version that hides the searched text of the events page from the ClickHouse log needs it.
 - When `config/waf-conncap.nft` changed, rerun `install.sh <public-host>`, which loads it.
 
 Rerunning `install.sh <public-host>` is not an upgrade: on an installed stack it only reloads the connection cap and runs the decoy passkey step; it builds and recreates nothing.

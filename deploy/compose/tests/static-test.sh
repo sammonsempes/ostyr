@@ -3003,6 +3003,16 @@ clickhouse_allow_list_is_loopback() {
     </remote_url_allow_hosts>' ]]
 }
 
+clickhouse_masks_the_searched_text() {
+    [[ "$(grep -c 'query_masking_rules' "$CH_CONFIG_FILE")" -eq 2 && "$(clickhouse_config_section query_masking_rules)" == '    <query_masking_rules>
+        <rule>
+            <name>searched text of the events page</name>
+            <regexp>(?s)positionCaseInsensitive\(message, '"'(?:[^'\\\\]|\\\\.)*'"'</regexp>
+            <replace>positionCaseInsensitive(message, '"'***'"'</replace>
+        </rule>
+    </query_masking_rules>' ]]
+}
+
 clickhouse_config_is_golden() {
     cmp -s "$CH_CONFIG_FILE" "$TESTS_DIR/expected/clickhouse-config.xml"
 }
@@ -4515,6 +4525,7 @@ expect "ClickHouse serves HTTPS 8443 and one loopback TLS port only, with its ow
 expect "ClickHouse listens for the dictionary on 127.0.0.1 port 9440 with TLS and nowhere else" clickhouse_dictionary_listener_is_loopback
 expect "the ClickHouse client checks the certificate chain against the compose CA only" clickhouse_client_verifies_the_chain
 expect "the ClickHouse remote_url_allow_hosts list names its own loopback TLS port only" clickhouse_allow_list_is_loopback
+expect "ClickHouse masks the searched text of the events page in every query it logs or lists" clickhouse_masks_the_searched_text
 expect "the ClickHouse settings file is byte for byte tests/expected/clickhouse-config.xml" clickhouse_config_is_golden
 render_clickhouse_users
 expect "every rendered ClickHouse user has its pinned profile" rendered_profiles_are_pinned
