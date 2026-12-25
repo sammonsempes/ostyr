@@ -1102,15 +1102,20 @@ async fn a_full_failure_table_refuses_new_sources_until_entries_expire() -> Test
 }
 
 
+fn takes(state: &ApiState, source: IpAddr) -> bool {
+    admit_source(&state.limiter, &state.limits.load_full(), (state.clock)(), source)
+}
+
+
 #[tokio::test]
 async fn the_source_table_refuses_new_sources_only_and_idle_sources_expire() -> TestResult {
     let fx = fixture_with(small_source_table)?;
     let (first, second, third) = (client(SOURCE_A).ip(), client(SOURCE_B).ip(), client(SOURCE_C).ip());
-    assert!(admit_source(&fx.state, first));
-    assert!(admit_source(&fx.state, second));
-    assert!(!admit_source(&fx.state, third));
-    assert!(admit_source(&fx.state, first));
-    assert!(admit_source(&fx.state, second));
+    assert!(takes(&fx.state, first));
+    assert!(takes(&fx.state, second));
+    assert!(!takes(&fx.state, third));
+    assert!(takes(&fx.state, first));
+    assert!(takes(&fx.state, second));
     assert_eq!(fx.state.limiter.lock().map_err(|_| "poisoned")?.len(), SMALL_TABLE);
     {
         let mut table = fx.state.limiter.lock().map_err(|_| "poisoned")?;
@@ -1122,7 +1127,7 @@ async fn the_source_table_refuses_new_sources_only_and_idle_sources_expire() -> 
             },
         );
     }
-    assert!(admit_source(&fx.state, third));
+    assert!(takes(&fx.state, third));
     assert!(fx.state.limiter.lock().map_err(|_| "poisoned")?.len() <= SMALL_TABLE);
     Ok(())
 }
@@ -1132,7 +1137,7 @@ async fn the_source_table_refuses_new_sources_only_and_idle_sources_expire() -> 
 async fn a_known_source_over_its_quota_stays_refused_in_a_full_table() -> TestResult {
     let fx = fixture_with(|state| small_source_table(with_frozen_clock(state)?))?;
     let first = client(SOURCE_A).ip();
-    let results: Vec<bool> = (0..=RATE_MAX_REQUESTS).map(|_| admit_source(&fx.state, first)).collect();
+    let results: Vec<bool> = (0..=RATE_MAX_REQUESTS).map(|_| takes(&fx.state, first)).collect();
     assert_eq!(results.iter().filter(|admitted| **admitted).count(), usize::try_from(RATE_MAX_REQUESTS)?);
     assert_eq!(results.last(), Some(&false));
     let window = *fx
