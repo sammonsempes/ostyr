@@ -2,6 +2,7 @@
   "use strict";
   var form = document.getElementById("passkey-form");
   var failure = document.getElementById("passkey-error");
+  var outcomes = Array.from(document.querySelectorAll("[data-causes]"));
   var JSON_TYPE = { "Content-Type": "application/json" };
 
   function decode(text) {
@@ -15,6 +16,21 @@
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
+  function failed(cause) {
+    var error = new Error("refused");
+    error.name = cause;
+    return error;
+  }
+
+  function show(cause) {
+    var known = outcomes.find(function (line) { return line.dataset.causes.split(" ").includes(cause); });
+    (known || failure).hidden = false;
+  }
+
+  function hideAll() {
+    outcomes.concat(failure).forEach(function (line) { line.hidden = true; });
+  }
+
   function post(path, body) {
     return fetch(path, {
       method: "POST",
@@ -22,8 +38,10 @@
       headers: Object.assign({ "X-CSRF-Token": form.dataset.csrf }, JSON_TYPE),
       body: JSON.stringify(body)
     }).then(function (reply) {
-      if (!reply.ok) { throw new Error("refused"); }
+      if (!reply.ok) { throw failed(String(reply.status)); }
       return reply.json();
+    }, function () {
+      throw failed("network");
     });
   }
 
@@ -38,8 +56,14 @@
     return { id: credential.id, rawId: encode(credential.rawId), type: "public-key", response: response };
   }
 
+  function supported() {
+    return window.PublicKeyCredential ? Promise.resolve() : Promise.reject(failed("unsupported"));
+  }
+
   function signIn(username) {
-    return post("/login/passkey/start", { username: username }).then(function (started) {
+    return supported().then(function () {
+      return post("/login/passkey/start", { username: username });
+    }).then(function (started) {
       var options = started.publicKey;
       return navigator.credentials.get({
         publicKey: {
@@ -56,11 +80,11 @@
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
-    failure.hidden = true;
+    hideAll();
     signIn(form.elements.username.value).then(function () {
       window.location.assign("/alerts");
-    }, function () {
-      failure.hidden = false;
+    }, function (error) {
+      show(error.name);
     });
   });
 }());

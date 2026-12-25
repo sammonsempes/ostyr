@@ -1,4 +1,4 @@
-use crate::harness::{csrf_in, fire, get, get_with, harness, location_of, sign_in, without_tokens, Harness, Reply, Req, CLIENT_PORT};
+use crate::harness::{csrf_in, fire, get, get_with, harness, location_of, menu, sign_in, without_tokens, Harness, Reply, Req, CLIENT_PORT};
 use crate::stub::{Mode, LEAK, TOKEN};
 use crate::types::TestResult;
 use agent_command::deploy::DEPLOY_FAILURE_WORDS;
@@ -397,11 +397,11 @@ fn the_pages_escape_every_text_even_past_the_checks() -> TestResult {
         stop_key: None,
     };
     for language in LANGUAGES {
-        let page = deployment_page(language, "token", &hostile_view()).0;
+        let page = deployment_page(language, menu("token"), &hostile_view()).0;
         let row = page.split_once("<h2>").ok_or("no wave")?.1;
         let cell = "<td>&lt;script&gt;alert(1)&lt;/script&gt;&quot;'&amp;\u{fffd}\u{fffd}</td>";
         assert_eq!(row.matches(cell).count(), HOSTILE_CELLS, "{row}");
-        let lines = deployments_page(language, "token", &[Some(summary.clone()), None]).0;
+        let lines = deployments_page(language, menu("token"), &[Some(summary.clone()), None]).0;
         for markup in [&page, &lines] {
             assert!(!markup.contains("<script") && !markup.contains(MISSING_TEXT), "{markup}");
         }
@@ -411,7 +411,7 @@ fn the_pages_escape_every_text_even_past_the_checks() -> TestResult {
         service: None,
         ..hostile_view()
     };
-    assert!(deployment_page(Language::English, "token", &plain).0.contains("(none)"));
+    assert!(deployment_page(Language::English, menu("token"), &plain).0.contains("(none)"));
     Ok(())
 }
 

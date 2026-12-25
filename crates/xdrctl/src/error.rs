@@ -83,6 +83,8 @@ pub enum CliError {
     Forbidden,
     #[error("not found")]
     NotFound,
+    #[error("never checked")]
+    NeverChecked,
     #[error("too many requests: retry later")]
     RateLimited,
     #[error("risk scores unavailable, retry later")]

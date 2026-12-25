@@ -5,6 +5,7 @@ use crate::error::ApiFailure;
 use crate::model::{ApiClient, DeploymentCounts, DeploymentDetail, DeploymentDevice, DeploymentSummary, DeploymentWave, WebState};
 use crate::pages::{deployment_page, deployments_page};
 use crate::routes::{api_failure, current_principal, html_response, language_of, merge};
+use crate::session::menu_of;
 use crate::strings::{deployment_state_key, deployment_stop_key, STOP_UNKNOWN_KEY};
 use crate::types::{Refused, SharedWeb};
 use agent_command::deploy::DEPLOY_FAILURE_WORDS;
@@ -258,7 +259,11 @@ pub async fn show_deployments_page(state: &WebState, source: IpAddr, headers: &H
     let list = list_deployments(&client, source, &principal.token)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &deployments_page(language, &principal.csrf, &list), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &deployments_page(language, menu_of(&principal), &list),
+        &[],
+    ))
 }
 
 
@@ -275,7 +280,11 @@ pub async fn show_deployment_page(state: &WebState, source: IpAddr, headers: &He
     let detail = get_deployment(&client, source, &principal.token, name)
         .await
         .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
-    Ok(html_response(StatusCode::OK, &deployment_page(language, &principal.csrf, &detail), &[]))
+    Ok(html_response(
+        StatusCode::OK,
+        &deployment_page(language, menu_of(&principal), &detail),
+        &[],
+    ))
 }
 
 

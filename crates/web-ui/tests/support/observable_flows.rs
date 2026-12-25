@@ -1,4 +1,4 @@
-use super::{csrf_of, requests_of, set_conflict, set_mode, write_form, writes_of, SESSION_COOKIE};
+use super::{csrf_of, requests_of, set_conflict, set_mode, write_form, writes_of, written, SESSION_COOKIE};
 use crate::harness::{fire, get_with, harness, location_of, post_form, sign_in, Harness, Req};
 use crate::stub::{Mode, ReadFault, LEAK, TOKEN};
 use crate::types::TestResult;
@@ -94,7 +94,7 @@ async fn every_kind_is_posted_as_the_exact_json_and_listed() -> TestResult {
     assert!(empty.body.contains("Observables") && empty.body.contains("No observable is recorded on this case."));
     assert!(empty.body.contains(&format!("action=\"{OBSERVABLES_PATH}\"")) && empty.body.contains("name=\"kind\""));
     for (kind, value) in KINDS {
-        let reply = write_form(&rig, &session, OBSERVABLES_PATH, &good_fields(kind, value)).await?;
+        let reply = written(&rig, &session, OBSERVABLES_PATH, &good_fields(kind, value)).await?;
         assert_eq!(reply.status, StatusCode::OK, "{kind}");
         assert!(reply.body.contains(value) && !reply.body.contains("already held"), "{kind}");
     }
@@ -118,9 +118,9 @@ async fn every_kind_is_posted_as_the_exact_json_and_listed() -> TestResult {
 async fn the_same_observable_again_shows_the_fixed_note() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
-    let first = write_form(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
+    let first = written(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
     assert!(!first.body.contains("already held"));
-    let again = write_form(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
+    let again = written(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
     assert_eq!(again.status, StatusCode::OK);
     assert!(again.body.contains("The case already held this observable."));
     assert_eq!(rig.stub.state.observables.lock().map_err(|_| "poisoned")?.len(), 1);
@@ -202,7 +202,7 @@ async fn a_value_at_the_cap_is_posted_and_a_huge_form_is_too_large() -> TestResu
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
     let exact = "a".repeat(VALUE_CAP);
-    let reply = write_form(&rig, &session, OBSERVABLES_PATH, &good_fields("other", &exact)).await?;
+    let reply = written(&rig, &session, OBSERVABLES_PATH, &good_fields("other", &exact)).await?;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(writes_of(&rig)?.len(), 1);
     let huge = "a".repeat(HUGE);
@@ -306,12 +306,13 @@ async fn a_401_on_the_write_on_the_reread_or_on_the_list_ends_the_session() -> T
     let second_token = csrf_of(&rig, &second).await?;
     *rig.stub.state.read_fault.lock().map_err(|_| "poisoned")? = Some(ReadFault::Status(StatusCode::UNAUTHORIZED));
     let second_body = body.replace(&token, &second_token);
-    let reread = fire(
+    let stored = fire(
         &rig,
         post_form(OBSERVABLES_PATH, vec![format!("{SESSION_COOKIE}={second}")], &second_body),
     )
     .await?;
-    assert_eq!(location_of(&reread).as_deref(), Some("/login"));
+    let reread = fire(&rig, get_with(&location_of(&stored).ok_or("no target")?, &second)).await?;
+    assert_eq!(location_of(&reread).as_deref(), Some("/login?done=stored"));
     *rig.stub.state.read_fault.lock().map_err(|_| "poisoned")? = None;
     let third = sign_in(&rig).await?;
     set_list_fault(&rig, Some(StatusCode::UNAUTHORIZED))?;
@@ -332,9 +333,9 @@ async fn a_failing_list_read_leaves_the_case_page_with_our_text() -> TestResult 
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains("The observables cannot be shown.") && !reply.body.contains(LEAK));
         assert!(reply.body.contains("Phishing wave"));
-        let written = write_form(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
-        assert_eq!(written.status, StatusCode::OK);
-        assert!(written.body.contains("The observables cannot be shown."));
+        let after = written(&rig, &session, OBSERVABLES_PATH, &good_fields("ip", "203.0.113.7")).await?;
+        assert_eq!(after.status, StatusCode::OK);
+        assert!(after.body.contains("The observables cannot be shown."));
     }
     Ok(())
 }

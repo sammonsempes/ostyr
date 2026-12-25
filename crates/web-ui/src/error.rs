@@ -22,6 +22,10 @@ pub const MAX_SESSIONS: usize = 1_000_000;
 pub const MAX_WORKSTATIONS: usize = 64;
 
 
+/// The most pages `hidden_links` or `absent_pages` may name.
+pub const MAX_MENU_PAGES: usize = 32;
+
+
 /// Why a call to the REST API gave no usable answer; no variant carries text of the API.
 #[derive(Debug, Error)]
 pub enum ApiFailure {
@@ -134,6 +138,8 @@ pub enum WebError {
     Sessions,
     #[error("workstations: {0}")]
     Workstations(&'static str),
+    #[error("{0}: {1}")]
+    MenuPages(&'static str, &'static str),
     #[error("usage: <web-ui.yaml>")]
     Usage,
 }

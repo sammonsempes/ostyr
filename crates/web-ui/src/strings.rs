@@ -3,7 +3,7 @@ use crate::types::TextTable;
 use patch_rollout::deploy::{INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 
 
-pub const TEXT_COUNT: usize = 651;
+pub const TEXT_COUNT: usize = 698;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -21,7 +21,6 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("login_submit", "Sign in"),
     ("login_failed", "Sign-in failed. Check the credentials and the second factor."),
     ("login_passkey_submit", "Sign in with a passkey"),
-    ("login_passkey_failed", "Passkey sign-in failed."),
     ("title_step_up", "Confirm with your passkey"),
     ("step_up_intro", "Read every line below. Your passkey confirms exactly this."),
     ("step_up_digest", "Digest"),
@@ -54,6 +53,7 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("alert_back", "Back to the alerts"),
     ("triage_heading", "Triage"),
     ("triage_new", "New: not triaged yet."),
+    ("triage_state_new", "New"),
     ("triage_status", "Status"),
     ("triage_actor", "By"),
     ("triage_time", "Updated at"),
@@ -100,6 +100,7 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("none", "none"),
     ("none_marker", "(none)"),
     ("omitted", "omitted"),
+    ("text_omitted", "characters omitted"),
     ("cut", "cut"),
     ("nav_cases", "Cases"),
     ("title_cases", "Cases"),
@@ -138,6 +139,7 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("case_back", "Back to the cases"),
     ("error_generic", "The request could not be completed. Try again later."),
     ("error_forbidden", "You do not have the permission to see this page."),
+    ("error_absent_page", "This page is not switched on."),
     ("error_not_found", "This page does not exist."),
     ("error_csrf", "The form is no longer valid. Reload the page and try again."),
     ("error_throttled", "Too many requests. Try again in a moment."),
@@ -150,10 +152,6 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("action_reopen", "Reopen"),
     ("comment_label", "Add a comment"),
     ("comment_submit", "Add comment"),
-    ("comment_added", "Comment added"),
-    ("comment_unloaded", "Comment stored; the case could not be reloaded."),
-    ("comment_signin", "Comment stored; sign in again to continue."),
-    ("case_reload", "Reload the case"),
     (
         "error_transition_not_allowed",
         "This action is not allowed in the current status of the case.",
@@ -218,7 +216,15 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("col_os", "System"),
     ("col_system_disk", "System drive in use"),
     ("col_vulns", "Open vulnerabilities"),
-    ("vulns_none", "none open"),
+    ("vulns_none", "none open (checked {date})"),
+    ("vulns_since", "not checked since {date}"),
+    ("vulns_date_unknown", "date not known"),
+    ("vulns_never", "never checked"),
+    ("vulns_never_run", "No check has run yet."),
+    ("vulns_last", "Last check: {when}"),
+    ("vulns_machines", "Machines checked: {count}"),
+    ("vulns_oldest", "At least one machine has not been checked since {date}."),
+    ("vulns_end", "No further finding."),
     ("ws_vulns_skipped", "skipped"),
     ("title_asset", "Asset"),
     ("assets_empty", "No asset."),
@@ -323,6 +329,9 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("title_compliance", "Compliance drift"),
     ("title_compliance_asset", "Compliance of"),
     ("compliance_empty", "No control in this state."),
+    ("compliance_never", "No report has been made yet."),
+    ("compliance_no_failed", "No failed control."),
+    ("compliance_report_unknown", "It is not known whether a report exists."),
     ("compliance_no_readable", "No readable control on this page."),
     ("compliance_next", "Next controls"),
     ("compliance_back", "Back to compliance"),
@@ -706,6 +715,68 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
         "error_rows_over_bound",
         "This deployment has more stored rows than its file can name: it cannot be shown.",
     ),
+    ("nav_home", "Home"),
+    ("back_to", "Back to {page}"),
+    ("login_expired", "The page was open too long; try again."),
+    (
+        "passkey_refused",
+        "The platform refused this sign-in. Check the user name, and use the passkey enrolled for it.",
+    ),
+    ("passkey_expired", "This page was open for too long. Reload it and try again."),
+    ("passkey_throttled", "Too many tries. Wait a minute, then try again."),
+    ("passkey_unavailable", "The sign-in service does not answer. Try again later."),
+    ("passkey_no_answer", "No answer from the server. Check the network, then try again."),
+    ("passkey_unsupported", "This browser has no passkeys. Use another browser."),
+    ("passkey_address", "Open this page with the address given at the installation."),
+    (
+        "passkey_cancelled",
+        "No passkey was used: the request was cancelled or took too long, or this device has no passkey for this site. Try again.",
+    ),
+    ("passkey_failed", "The sign-in did not work. Reload the page and try again."),
+    ("done_saved", "Your change was saved."),
+    ("done_commented", "Your comment was stored."),
+    ("done_linked", "The alert is linked to this case."),
+    ("done_added", "The observable was added."),
+    ("done_sent", "Your request was sent."),
+    ("done_stored", "What you sent was stored. Sign in to continue."),
+    ("error_form_large", "What you sent is too long. Shorten it and send it again."),
+    ("error_form_slow", "The form took too long to arrive. Send it again."),
+    ("form_platform_refused", "The platform refused one of the values."),
+    (
+        "form_not_kept",
+        "what you typed is not put back, because it is too long or holds a character that cannot be shown.",
+    ),
+    ("obs_f_tlp", "TLP"),
+    ("obs_f_pap", "PAP"),
+    ("rule_choice", "choose one of the values of the list."),
+    ("rule_length", "at most {max} characters."),
+    ("rule_comment", "1 to {max} characters."),
+    ("rule_text", "1 to {max} characters, not only spaces, no control or invisible character."),
+    ("rule_optional", "at most {max} characters, no control or invisible character."),
+    ("rule_alert_id", "64 characters, digits and the letters a to f."),
+    (
+        "rule_reference",
+        "at most {max} characters: letters, digits and _ . : / -, a letter or a digit first.",
+    ),
+    (
+        "rule_requester",
+        "at most {max} characters: letters, digits and - _ . @ : + / = |, no - first.",
+    ),
+    (
+        "rule_name",
+        "at most {max} characters: letters, digits and . _ -, a letter or a digit first.",
+    ),
+    (
+        "rule_account",
+        "1 to {max} characters: letters, digits and _ . : / @ = + , * ( ) $ # -, no - first.",
+    ),
+    ("rule_address", "an IPv4 or IPv6 address."),
+    ("rule_time", "a number of seconds since 1970, in digits."),
+    ("rule_mac", "a hardware address such as 00:11:22:AA:BB:CC."),
+    (
+        "rule_window",
+        "a number of seconds since 1970, not before the start and at most 400 days after it.",
+    ),
 ];
 
 
@@ -721,7 +792,6 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("login_submit", "Se connecter"),
     ("login_failed", "Connexion refusée. Vérifiez les identifiants et le second facteur."),
     ("login_passkey_submit", "Se connecter avec une clé d'accès"),
-    ("login_passkey_failed", "Connexion par clé d'accès refusée."),
     ("title_step_up", "Confirmer avec votre clé d'accès"),
     (
         "step_up_intro",
@@ -757,6 +827,7 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("alert_back", "Retour aux alertes"),
     ("triage_heading", "Tri"),
     ("triage_new", "Nouvelle : pas encore triée."),
+    ("triage_state_new", "Nouvelle"),
     ("triage_status", "Statut"),
     ("triage_actor", "Par"),
     ("triage_time", "Mise à jour le"),
@@ -806,6 +877,7 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("none", "aucun"),
     ("none_marker", "(aucun)"),
     ("omitted", "omis"),
+    ("text_omitted", "caractères omis"),
     ("cut", "coupé"),
     ("nav_cases", "Dossiers"),
     ("title_cases", "Dossiers"),
@@ -844,6 +916,7 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("case_back", "Retour aux dossiers"),
     ("error_generic", "La requête n'a pas pu aboutir. Réessayez plus tard."),
     ("error_forbidden", "Vous n'avez pas le droit de voir cette page."),
+    ("error_absent_page", "Cette page n'est pas activée."),
     ("error_not_found", "Cette page n'existe pas."),
     ("error_csrf", "Le formulaire n'est plus valide. Rechargez la page et recommencez."),
     ("error_throttled", "Trop de requêtes. Réessayez dans un instant."),
@@ -856,10 +929,6 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("action_reopen", "Rouvrir"),
     ("comment_label", "Ajouter un commentaire"),
     ("comment_submit", "Ajouter le commentaire"),
-    ("comment_added", "Commentaire ajouté"),
-    ("comment_unloaded", "Commentaire enregistré ; le dossier n'a pas pu être rechargé."),
-    ("comment_signin", "Commentaire enregistré ; reconnectez-vous pour continuer."),
-    ("case_reload", "Recharger le dossier"),
     (
         "error_transition_not_allowed",
         "Cette action n'est pas permise dans le statut actuel du dossier.",
@@ -924,7 +993,15 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("col_os", "Système"),
     ("col_system_disk", "Lecteur système utilisé"),
     ("col_vulns", "Vulnérabilités ouvertes"),
-    ("vulns_none", "aucune ouverte"),
+    ("vulns_none", "aucune ouverte (vérification du {date})"),
+    ("vulns_since", "pas de vérification depuis le {date}"),
+    ("vulns_date_unknown", "date inconnue"),
+    ("vulns_never", "jamais vérifiée"),
+    ("vulns_never_run", "Aucune vérification n'a encore eu lieu."),
+    ("vulns_last", "Dernière vérification : {when}"),
+    ("vulns_machines", "Machines vérifiées : {count}"),
+    ("vulns_oldest", "Au moins une machine n'a pas été vérifiée depuis le {date}."),
+    ("vulns_end", "Aucune autre vulnérabilité."),
     ("ws_vulns_skipped", "ignorées"),
     ("title_asset", "Actif"),
     ("assets_empty", "Aucun actif."),
@@ -1038,6 +1115,9 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("title_compliance", "Dérive de conformité"),
     ("title_compliance_asset", "Conformité de"),
     ("compliance_empty", "Aucun contrôle dans cet état."),
+    ("compliance_never", "Aucun rapport n'a encore été établi."),
+    ("compliance_no_failed", "Aucun contrôle en échec."),
+    ("compliance_report_unknown", "On ne sait pas si un rapport existe."),
     ("compliance_no_readable", "Aucun contrôle lisible sur cette page."),
     ("compliance_next", "Contrôles suivants"),
     ("compliance_back", "Retour à la conformité"),
@@ -1424,6 +1504,44 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
         "error_rows_over_bound",
         "Ce déploiement a plus de lignes stockées que son fichier ne peut en nommer : il ne peut pas être affiché.",
     ),
+    ("nav_home", "Accueil"),
+    ("back_to", "Retour : {page}"),
+    ("login_expired", "La page est restée ouverte trop longtemps ; recommencez."),
+    ("passkey_refused", "La plateforme a refusé cette connexion. Vérifiez le nom d'utilisateur et utilisez la clé d'accès enregistrée pour lui."),
+    ("passkey_expired", "Cette page est restée ouverte trop longtemps. Rechargez-la et recommencez."),
+    ("passkey_throttled", "Trop d'essais. Attendez une minute, puis recommencez."),
+    ("passkey_unavailable", "Le service de connexion ne répond pas. Réessayez plus tard."),
+    ("passkey_no_answer", "Aucune réponse du serveur. Vérifiez le réseau, puis recommencez."),
+    ("passkey_unsupported", "Ce navigateur ne gère pas les clés d'accès. Utilisez-en un autre."),
+    ("passkey_address", "Ouvrez cette page avec l'adresse donnée à l'installation."),
+    ("passkey_cancelled", "Aucune clé d'accès n'a servi : la demande a été annulée ou a pris trop de temps, ou cet appareil n'a pas de clé d'accès pour ce site. Recommencez."),
+    ("passkey_failed", "La connexion n'a pas abouti. Rechargez la page et recommencez."),
+    ("done_saved", "Votre modification est enregistrée."),
+    ("done_commented", "Votre commentaire est enregistré."),
+    ("done_linked", "L'alerte est liée à ce dossier."),
+    ("done_added", "L'observable est ajouté."),
+    ("done_sent", "Votre demande est envoyée."),
+    ("done_stored", "Ce que vous avez envoyé est enregistré. Connectez-vous pour continuer."),
+    ("error_form_large", "Ce que vous avez envoyé est trop long. Raccourcissez-le et envoyez-le à nouveau."),
+    ("error_form_slow", "Le formulaire a mis trop de temps à arriver. Envoyez-le à nouveau."),
+    ("form_platform_refused", "La plateforme a refusé une des valeurs."),
+    ("form_not_kept", "ce que vous avez saisi n'est pas remis, car c'est trop long ou un caractère ne peut pas être affiché."),
+    ("obs_f_tlp", "TLP"),
+    ("obs_f_pap", "PAP"),
+    ("rule_choice", "choisissez une des valeurs de la liste."),
+    ("rule_length", "au plus {max} caractères."),
+    ("rule_comment", "1 à {max} caractères."),
+    ("rule_text", "1 à {max} caractères, pas seulement des espaces, aucun caractère de contrôle ou invisible."),
+    ("rule_optional", "au plus {max} caractères, aucun caractère de contrôle ou invisible."),
+    ("rule_alert_id", "64 caractères, des chiffres et les lettres a à f."),
+    ("rule_reference", "au plus {max} caractères : lettres, chiffres et _ . : / -, d'abord une lettre ou un chiffre."),
+    ("rule_requester", "au plus {max} caractères : lettres, chiffres et - _ . @ : + / = |, pas de - en premier."),
+    ("rule_name", "au plus {max} caractères : lettres, chiffres et . _ -, d'abord une lettre ou un chiffre."),
+    ("rule_account", "1 à {max} caractères : lettres, chiffres et _ . : / @ = + , * ( ) $ # -, pas de - en premier."),
+    ("rule_address", "une adresse IPv4 ou IPv6."),
+    ("rule_time", "un nombre de secondes depuis 1970, en chiffres."),
+    ("rule_mac", "une adresse matérielle comme 00:11:22:AA:BB:CC."),
+    ("rule_window", "un nombre de secondes depuis 1970, pas avant le début et au plus 400 jours après."),
 ];
 
 
@@ -1529,7 +1647,13 @@ pub fn triage_key(status: &str) -> &'static str {
 pub const CLOSE_ACTION: &str = "close";
 
 
-pub const ACTIONS: [&str; 3] = ["start", CLOSE_ACTION, "reopen"];
+pub const START_ACTION: &str = "start";
+
+
+pub const REOPEN_ACTION: &str = "reopen";
+
+
+pub const ACTIONS: [&str; 3] = [START_ACTION, CLOSE_ACTION, REOPEN_ACTION];
 
 
 pub fn action_key(value: &str) -> &'static str {

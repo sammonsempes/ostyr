@@ -116,7 +116,7 @@ async fn a_hostile_certificate_name_never_reaches_the_api_failure() -> TestResul
     assert!(matches!(failure, ApiFailure::Handshake(TlsClass::Certificate)), "{failure:?}");
     assert!(is_clean(&chain(&failure)), "{}", chain(&failure));
     assert_eq!(failure_class(&failure), "handshake");
-    assert!(api_refusal(Language::English, None, &failure).status().is_server_error());
+    assert!(api_refusal(Language::English, &failure).status().is_server_error());
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 use web_ui::client::build_client;
-use web_ui::model::{ApiSection, Language, WebLimits, WebState};
+use web_ui::model::{ApiSection, Language, Menu, WebLimits, WebState};
 use web_ui::routes::build_router;
 use web_ui::server::new_state;
 use web_ui::strings::text;
@@ -48,6 +48,12 @@ pub const LIMITS: WebLimits = WebLimits {
 
 
 pub const WALL_NOW: i64 = 1_700_000_000;
+
+
+/// The bar of a page drawn without a server: no link is hidden.
+pub fn menu(csrf: &str) -> Menu<'_> {
+    Menu { csrf, hidden: &[] }
+}
 
 
 pub struct Harness {

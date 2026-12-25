@@ -219,11 +219,21 @@ pub fn agent_cell(db: &Db, tenant: &str, row: &Row) -> String {
 }
 
 
+pub fn status_cell(db: &Db, tenant: &str, row: &Row) -> String {
+    row.first()
+        .and_then(|id| lock(&db.triage).get(&(tenant.to_owned(), id.clone())).map(|written| written.0.clone()))
+        .into_iter()
+        .collect()
+}
+
+
 pub fn list_row(db: &Db, tenant: &str, mut row: Row) -> Row {
     let found = row.first().and_then(|id| lock(&db.folds).get(&(tenant.to_owned(), id.clone())).copied());
     let agent_id = agent_cell(db, tenant, &row);
+    let status = status_cell(db, tenant, &row);
     row.extend(found.map_or([String::new(), String::new()], |(hits, seen)| [hits.to_string(), seen.to_string()]));
     row.push(agent_id);
+    row.push(status);
     row
 }
 

@@ -236,7 +236,8 @@ pub struct AlertPage {
     pub alerts: Vec<Alert>,
     pub next: Option<Cursor>,
     pub folds: BTreeMap<String, Fold>,
-    pub agents: BTreeMap<String, String>,
+    /// By alert id, only for an alert that has one of the two.
+    pub agents: BTreeMap<String, RowExtra>,
 }
 
 
@@ -255,6 +256,14 @@ pub struct Lease {
     pub client: Client,
     pub deadline: Duration,
     pub permit: OwnedSemaphorePermit,
+}
+
+
+/// What a page shows beside an alert, each absent when there is none: the certificate's agent id and the triage state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowExtra {
+    pub agent_id: Option<String>,
+    pub triage_status: Option<TriageStatus>,
 }
 
 
@@ -293,6 +302,9 @@ pub struct AlertView {
     /// The certificate's agent id, written by the gateway; `host_name` is what the event claims. Absent when no agent is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// acknowledged, closed or false_positive, as `triage.status` of the detail; absent while the alert is new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triage_status: Option<String>,
 }
 
 

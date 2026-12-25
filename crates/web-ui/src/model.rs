@@ -49,6 +49,8 @@ pub struct Alert {
     /// Absent while no repeat was folded into the alert, like `last_seen`.
     pub hit_count: Option<u64>,
     pub last_seen: Option<String>,
+    /// The list's triage word, absent while the alert is new; the detail carries `triage` instead.
+    pub triage_status: Option<String>,
 }
 
 
@@ -209,14 +211,6 @@ pub struct StatusIncidentView {
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CommentView {
-    pub author: String,
-    pub at: i64,
-    pub text: String,
-}
-
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CasePageView {
     pub items: Vec<CaseSummaryView>,
     pub next_cursor: Option<String>,
@@ -328,11 +322,37 @@ pub enum HostOs {
 }
 
 
-/// The open vulnerabilities of a workstation: a count (`truncated` makes it a lower bound), nothing open, a system never scanned, or a failed read.
+/// The date of the last look for vulnerabilities in Unix seconds: recent, too old to vouch for today, or not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookDate {
+    Recent(i64),
+    Old(i64),
+    Unknown,
+}
+
+
+/// What the findings list knows of the looks behind it; `machines` holds the machines with a date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListLook {
+    Never,
+    Complete { machines: u64, last: i64 },
+    Partial { machines: u64, last: i64, oldest: i64 },
+    Old(i64),
+    Unknown,
+}
+
+
+/// The open vulnerabilities of a workstation: a count (`truncated` makes it a lower bound), an empty list, no look yet, a system never scanned, a failed read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VulnCell {
-    Open { count: u64, truncated: bool, skipped: u64 },
-    NoneOpen,
+    Open {
+        count: u64,
+        truncated: bool,
+        skipped: u64,
+        look: LookDate,
+    },
+    Empty(LookDate),
+    NeverChecked,
     NotScanned,
     Failed(&'static str),
 }
@@ -553,6 +573,15 @@ pub struct StateAssetView {
 }
 
 
+/// Whether the compliance module holds a readable result: asked only when a list that could prove it is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportState {
+    Present,
+    Absent,
+    Unknown,
+}
+
+
 /// `GET /vulnerabilities/findings` and `GET /vulnerabilities/assets/{asset}` items; the scores stay raw so a forged one is a row marker.
 #[derive(Debug, Clone, Deserialize)]
 pub struct VulnView {
@@ -576,6 +605,9 @@ pub struct VulnListView {
     pub items: Vec<VulnView>,
     pub skipped: u64,
     pub next_cursor: Option<String>,
+    pub scanned_assets: Option<u64>,
+    pub oldest_scan_at: Option<String>,
+    pub last_scan_at: Option<String>,
 }
 
 
@@ -584,6 +616,7 @@ pub struct VulnAssetView {
     pub items: Vec<VulnView>,
     pub skipped: u64,
     pub truncated: bool,
+    pub scanned_at: Option<String>,
 }
 
 
@@ -848,6 +881,16 @@ pub struct Principal {
     pub key: String,
     pub token: SecretString,
     pub csrf: String,
+    /// The menu links left out, as set when the request came.
+    pub hidden: Arc<Vec<String>>,
+}
+
+
+/// What the bar of a signed-in page is drawn with: the session's form token and the links left out.
+#[derive(Debug, Clone, Copy)]
+pub struct Menu<'a> {
+    pub csrf: &'a str,
+    pub hidden: &'a [String],
 }
 
 
@@ -894,6 +937,8 @@ pub struct Prepared {
     pub login: LoginMode,
     pub forwarders: Forwarders,
     pub workstations: Vec<String>,
+    pub hidden_links: Vec<String>,
+    pub absent_pages: Vec<String>,
 }
 
 
@@ -906,6 +951,10 @@ pub struct WebState {
     pub passkey: AtomicBool,
     pub forwarders: ArcSwap<Forwarders>,
     pub workstations: ArcSwap<Vec<String>>,
+    /// Addresses of `NAV` without a link in the menu; their routes answer as before.
+    pub hidden_links: ArcSwap<Vec<String>>,
+    /// Addresses of `NAV` whose module is not switched on: a 403 there says so.
+    pub absent_pages: ArcSwap<Vec<String>>,
     pub ignored_forwarding: AtomicU64,
     pub refused_forwarding: AtomicU64,
     pub limits: WebLimits,
@@ -986,6 +1035,10 @@ pub struct WebConfig {
     pub trusted_forwarders: String,
     #[serde(default)]
     pub workstations: Vec<String>,
+    #[serde(default)]
+    pub hidden_links: Vec<String>,
+    #[serde(default)]
+    pub absent_pages: Vec<String>,
 }
 
 

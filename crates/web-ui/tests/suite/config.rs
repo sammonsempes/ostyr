@@ -26,7 +26,7 @@ const TIMEOUT: u64 = 5;
 const WATCHED_WITH_TLS: usize = 4;
 
 
-const PLAIN_KEYS: usize = 10;
+const PLAIN_KEYS: usize = 12;
 
 
 const GOOD_COUNT: usize = 2;

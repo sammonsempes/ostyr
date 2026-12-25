@@ -6,6 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -95,6 +96,8 @@ pub struct StubState {
     pub events_items: Mutex<Option<Vec<Value>>>,
     pub state_paths: Mutex<Vec<String>>,
     pub vuln_paths: Mutex<Vec<String>>,
+    pub vuln_reply: Mutex<Option<Value>>,
+    pub state_replies: Mutex<BTreeMap<String, (StatusCode, Value)>>,
     pub dhcp_paths: Mutex<Vec<String>>,
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
@@ -114,6 +117,7 @@ pub struct StubState {
     pub last_query: Mutex<String>,
     pub read_fault: Mutex<Option<ReadFault>>,
     pub stored: AtomicBool,
+    pub cases_after: Mutex<HashMap<String, Value>>,
     pub triage: Mutex<Option<Value>>,
     pub folded: Mutex<Value>,
     pub linked: Mutex<Vec<String>>,
@@ -221,6 +225,8 @@ pub fn login_reply(state: &StubState, source: &str, attempt: usize, username: &s
         ("Alice", "secret") => Json(json!({"token": format!("tok-upper-{attempt}"), "token_type": "bearer"})).into_response(),
         ("multi", "secret") => Json(json!({"token": format!("tok-multi-{attempt}"), "token_type": "bearer"})).into_response(),
         ("mfa", _) => error_reply(StatusCode::UNAUTHORIZED),
+        ("enrol", _) => error_reply(StatusCode::FORBIDDEN),
+        ("shape", _) => error_reply(StatusCode::BAD_REQUEST),
         ("limited", _) => error_reply(StatusCode::TOO_MANY_REQUESTS),
         ("broken", _) => error_reply(StatusCode::INTERNAL_SERVER_ERROR),
         ("spacey", _) => Json(json!({"token": "a b", "token_type": "bearer"})).into_response(),
@@ -497,7 +503,10 @@ pub async fn case_detail_handler(State(state): State<Arc<StubState>>, headers: H
             (Mode::Oversize, _) => "x".repeat(OVERSIZE_BYTES).into_response(),
             (Mode::BadId, _) => Json(case_detail("other", "t", "new")).into_response(),
             _ if id == "missing" => error_reply(StatusCode::NOT_FOUND),
-            _ => Json(case_detail(&id, "Phishing wave", status_of(&id))).into_response(),
+            _ => {
+                let after = state.cases_after.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+                Json(after.unwrap_or_else(|| case_detail(&id, "Phishing wave", status_of(&id)))).into_response()
+            }
         }
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
@@ -566,7 +575,13 @@ pub async fn case_action_handler(State(state): State<Arc<StubState>>, headers: H
         write_failure(&state).unwrap_or_else(|| {
             let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let reply_id = if mode_of(&state) == Mode::BadId { "other" } else { id.as_str() };
-            Json(action_reply(reply_id, &parsed)).into_response()
+            let after = action_reply(reply_id, &parsed);
+            state
+                .cases_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), after.clone());
+            Json(after).into_response()
         })
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
@@ -1471,7 +1486,10 @@ pub fn state_hostile_items(asset: &str) -> Vec<Value> {
 pub async fn state_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.state_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_states(&state, &uri);
+    if let Some((status, reply)) = planted.filter(|_| authorised(&headers)) {
+        (status, Json(reply)).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -1611,13 +1629,35 @@ pub fn vuln_item(fields: &VulnFields<'_>) -> Value {
 }
 
 
+pub const VULN_SCANNED_ASSETS: u64 = 2;
+
+
+/// Thirteen hours before the harness clock.
+pub const VULN_SCANNED_AT: &str = "2023-11-14T09:00:00Z";
+
+
+pub fn planted_vulns(state: &StubState) -> Option<Value> {
+    state.vuln_reply.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+
+/// The reply a test planted for the asked verdict.
+pub fn planted_states(state: &StubState, uri: &axum::http::Uri) -> Option<(StatusCode, Value)> {
+    let verdict = uri.query()?.split('&').find_map(|pair| pair.strip_prefix("verdict="))?;
+    state.state_replies.lock().unwrap_or_else(PoisonError::into_inner).get(verdict).cloned()
+}
+
+
 pub fn vuln_list(items: Vec<Value>, skipped: u32, next: Option<&str>) -> Value {
-    json!({"items": items, "skipped": skipped, "next_cursor": next})
+    json!({
+        "items": items, "skipped": skipped, "next_cursor": next,
+        "scanned_assets": VULN_SCANNED_ASSETS, "oldest_scan_at": VULN_SCANNED_AT, "last_scan_at": VULN_SCANNED_AT
+    })
 }
 
 
 pub fn vuln_asset(items: Vec<Value>, skipped: u32, truncated: bool) -> Value {
-    json!({"items": items, "skipped": skipped, "truncated": truncated})
+    json!({"items": items, "skipped": skipped, "truncated": truncated, "scanned_at": VULN_SCANNED_AT})
 }
 
 
@@ -1673,7 +1713,10 @@ pub fn vuln_hostile_items(asset: &str) -> Vec<Value> {
 pub async fn vuln_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.vuln_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_vulns(&state);
+    if let Some(reply) = planted.filter(|_| authorised(&headers)) {
+        Json(reply).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -1713,7 +1756,10 @@ pub async fn vuln_asset_handler(
 ) -> Response {
     note_forwarded(&state, &headers);
     state.vuln_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
-    if authorised(&headers) {
+    let planted = planted_vulns(&state);
+    if let Some(reply) = planted.filter(|_| authorised(&headers)) {
+        Json(reply).into_response()
+    } else if authorised(&headers) {
         match mode_of(&state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
@@ -2323,6 +2369,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         events_items: Mutex::new(None),
         state_paths: Mutex::new(Vec::new()),
         vuln_paths: Mutex::new(Vec::new()),
+        vuln_reply: Mutex::new(None),
+        state_replies: Mutex::new(BTreeMap::new()),
         dhcp_paths: Mutex::new(Vec::new()),
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),
@@ -2342,6 +2390,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         last_query: Mutex::new(String::new()),
         read_fault: Mutex::new(None),
         stored: AtomicBool::new(false),
+        cases_after: Mutex::new(HashMap::new()),
         triage: Mutex::new(None),
         folded: Mutex::new(json!({})),
         linked: Mutex::new(Vec::new()),

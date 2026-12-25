@@ -311,6 +311,88 @@ async fn a_reload_swaps_the_workstations_and_a_bad_list_keeps_the_old_one() -> T
 }
 
 
+#[tokio::test]
+async fn a_reload_swaps_the_menu_settings_and_a_bad_list_keeps_the_old_ones() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let base = format!("http://{}/", api.address);
+    let file = settings_with(&dir, &base, "")?;
+    let running = open_running(&file)?;
+    let shown = || (running.state.hidden_links.load().to_vec(), running.state.absent_pages.load().to_vec());
+    let page = |name: &str| vec![name.to_owned()];
+    assert_eq!(shown(), (vec![], vec![]));
+    settings_with(&dir, &base, "hidden_links: [/backups]\nabsent_pages: [/dhcp]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(shown(), (page("/backups"), page("/dhcp")));
+    for bad in [
+        "hidden_links: [/backup]\n",
+        "absent_pages: [/backup]\n",
+        "hidden_links: [/dhcp, /dhcp]\n",
+        "absent_pages: [/dhcp, /dhcp]\n",
+    ] {
+        settings_with(&dir, &base, bad)?;
+        assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }), "{bad}");
+        assert_eq!(shown(), (page("/backups"), page("/dhcp")), "{bad}");
+    }
+    settings_with(&dir, &base, "absent_pages: [/dhcp]\n")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(shown(), (vec![], page("/dhcp")));
+    settings_with(&dir, &base, "")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(shown(), (vec![], vec![]));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_served_config_draws_its_menu_from_the_start() -> TestResult {
+    let api = start_stub(Mode::Status(StatusCode::FORBIDDEN)).await?;
+    let dir = tempdir()?;
+    let base = format!("http://{}/", api.address);
+    let file = settings_with(&dir, &base, "hidden_links: [/backups]\nabsent_pages: [/vulnerabilities]\n")?;
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn({
+        let stopping = handle.clone();
+        async move { serve_web(&file, stopping).await }
+    });
+    let address = handle.listening().await.ok_or("not listening")?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(client_tls(None)?)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let signed = client
+        .post(format!("http://{address}/login"))
+        .header("cookie", "__Host-ostyr_login=abc")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(LOGIN_FORM)
+        .send()
+        .await?;
+    let cookies: Vec<&str> = signed
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let session = cookies
+        .iter()
+        .find(|value| value.starts_with("__Host-ostyr_session="))
+        .ok_or("no session")?;
+    let page = client
+        .get(format!("http://{address}/vulnerabilities"))
+        .header("cookie", session.split(';').next().ok_or("no value")?)
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(page.contains("This page is not switched on."), "{page}");
+    assert!(!page.contains("action=\"/backups\""));
+    assert_eq!(page.matches("action=\"/dhcp\"").count(), 1);
+    handle.graceful_shutdown(None);
+    serving.await??;
+    Ok(())
+}
+
+
 async fn served_login(client: &reqwest::Client, port: u16, username: &str) -> Result<StatusCode, TestError> {
     let reply = client
         .post(format!("http://127.0.0.1:{port}/login"))

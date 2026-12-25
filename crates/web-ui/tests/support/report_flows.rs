@@ -61,13 +61,13 @@ async fn the_grc_list_shows_rows_the_filter_and_both_languages() -> TestResult {
         "<td>2026-03-01</td>",
         "<td>1234</td>",
         "<td>2026-02-25T",
-        "name=\"framework\" value=\"\"",
+        "name=\"framework\" maxlength=\"64\" value=\"\"",
     ] {
         assert!(list.body.contains(expected), "{expected}: {}", list.body);
     }
     let filtered = fire(&rig, get_with("/grc?framework=cis-v8", &session)).await?;
     assert_eq!(filtered.status, StatusCode::OK);
-    assert!(filtered.body.contains("name=\"framework\" value=\"cis-v8\""));
+    assert!(filtered.body.contains("name=\"framework\" maxlength=\"64\" value=\"cis-v8\""));
     let empty_filter = fire(&rig, get_with("/grc?framework=", &session)).await?;
     assert_eq!(empty_filter.status, StatusCode::OK);
     let french_request = Req {

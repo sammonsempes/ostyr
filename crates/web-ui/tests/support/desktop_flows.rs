@@ -443,7 +443,7 @@ async fn an_open_posts_only_the_request_id_and_redirects_to_the_list() -> TestRe
     )
     .await?;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
-    assert_eq!(location_of(&reply).as_deref(), Some("/remote-desktop"));
+    assert_eq!(location_of(&reply).as_deref(), Some("/remote-desktop?done=sent"));
     assert_eq!(writes_of(&rig)?, vec![format!("{OPEN_WRITE}{{\"request_id\":\"{id}\"}}")]);
     let paths = desktop_requests(&rig)?;
     assert!(

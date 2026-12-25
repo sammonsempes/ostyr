@@ -1,5 +1,5 @@
 use crate::error::SessionError;
-use crate::model::{Opened, Principal, Session, WebState, Window};
+use crate::model::{Menu, Opened, Principal, Session, WebState, Window};
 use crate::types::Random;
 use axum::http::header::COOKIE;
 use axum::http::HeaderMap;
@@ -123,7 +123,16 @@ pub fn find_session(state: &WebState, headers: &HeaderMap) -> Option<Principal> 
         key: key.clone(),
         token: session.token.clone(),
         csrf: session.csrf.clone(),
+        hidden: state.hidden_links.load_full(),
     })
+}
+
+
+pub fn menu_of(principal: &Principal) -> Menu<'_> {
+    Menu {
+        csrf: &principal.csrf,
+        hidden: &principal.hidden,
+    }
 }
 
 

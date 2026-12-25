@@ -6,6 +6,8 @@ use crate::support::{invoke, offline_args, TestResult};
 use serde_json::Value;
 use std::cell::RefCell;
 use tempfile::tempdir;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 
 const VULN_PREFIX: &str = "https://example.test/vulnerabilities";
@@ -58,6 +60,18 @@ const VULN_ITEM: &str = "{\"asset\":\"h1\",\"ecosystem\":\"npm\",\"package\":\"l
 
 
 const NO_MORE: &str = "\"next_cursor\":null";
+
+
+const LIST_WORDS: usize = 2;
+
+
+const NOW: i64 = 1_800_000_000;
+
+
+const MAX_AGE: i64 = 691_200;
+
+
+const MAX_AHEAD: i64 = 86_400;
 
 
 const NOT_TRUNCATED: &str = "\"truncated\":false";
@@ -211,9 +225,9 @@ fn vulns_gaps_are_named_lines() -> TestResult {
         "",
         &alerts_stub(&seen, STATUS_OK, cut),
     )?;
-    assert!(shown
-        .out
-        .ends_with("skipped: 2 stored findings outside the grammar\nTRUNCATED: the server cut this asset's findings\n"));
+    assert!(shown.out.ends_with(
+        "skipped: 2 stored findings outside the grammar\nTRUNCATED: the server cut this asset's findings\ndate of the last check not known\n"
+    ));
     let clean = invoke(
         &offline_args(dir.path(), &["vulns", "show", "h1"]),
         "",
@@ -285,9 +299,11 @@ fn vulns_errors_are_the_fixed_messages() -> TestResult {
     for (status, expected) in cases {
         let body = "{\"error\":{\"code\":\"x\",\"message\":\"SECRET-V\"}}";
         for args in [&["vulns", "list"][..], &["vulns", "show", "h1"][..]] {
+            let never = status == STATUS_NOT_FOUND && args.len() > LIST_WORDS;
+            let message = if never { "never checked" } else { expected };
             let outcome = invoke(&offline_args(dir.path(), args), "", &alerts_stub(&seen, status, body))?;
             assert_eq!(outcome.code, FAILURE);
-            assert!(outcome.err.contains(expected), "{}", outcome.err);
+            assert!(outcome.err.contains(message), "{}", outcome.err);
             assert!(!outcome.err.contains("SECRET"));
         }
     }
@@ -382,5 +398,117 @@ fn vulns_longest_cursor_prints_within_the_stated_bound() -> TestResult {
     let printed = xdrctl::paste::paste_form(&cursor);
     assert!(printed.len() <= MAX_PRINTED_BYTES);
     assert_eq!(xdrctl::vulns::decode_cursor(&printed)?, cursor);
+    Ok(())
+}
+
+
+fn stamp(seconds: i64) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(OffsetDateTime::from_unix_timestamp(seconds)?.format(&Rfc3339)?)
+}
+
+
+fn show_output(body: &'static str) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    store_alerts_session(dir.path())?;
+    let seen = RefCell::new(Vec::new());
+    let outcome = invoke(
+        &offline_args(dir.path(), &["vulns", "show", "h1"]),
+        "",
+        &alerts_stub(&seen, STATUS_OK, body),
+    )?;
+    assert_eq!(outcome.code, SUCCESS, "{}", outcome.err);
+    Ok(outcome.out)
+}
+
+
+fn dated_body(items: &str, skipped: usize, date: &str) -> &'static str {
+    vuln_body(items, skipped, &format!("\"truncated\":false,\"scanned_at\":\"{date}\""))
+}
+
+
+#[test]
+fn vulns_look_line_says_checked_only_for_a_recent_date() -> TestResult {
+    let cases = [
+        (NOW, "checked "),
+        (NOW - MAX_AGE, "checked "),
+        (NOW - MAX_AGE - 1, "not checked since "),
+        (NOW + MAX_AHEAD, "checked "),
+    ];
+    for (at, words) in cases {
+        let date = stamp(at)?;
+        assert_eq!(xdrctl::vulns::look_line(Some(&date), NOW), Some(format!("{words}{date}")));
+    }
+    let ahead = stamp(NOW + MAX_AHEAD + 1)?;
+    for unknown in [None, Some(ahead.as_str()), Some("yesterday"), Some("")] {
+        assert_eq!(xdrctl::vulns::look_line(unknown, NOW), None, "{unknown:?}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn vulns_show_without_a_finding_says_what_was_looked_at() -> TestResult {
+    let today = stamp(OffsetDateTime::now_utc().unix_timestamp())?;
+    assert_eq!(show_output(dated_body("", 0, &today))?, format!("no open finding, checked {today}\n"));
+    assert_eq!(
+        show_output(dated_body("", 0, "2000-01-01T00:00:00Z"))?,
+        "no open finding, not checked since 2000-01-01T00:00:00Z\n"
+    );
+    for unknown in [
+        vuln_body("", 0, NOT_TRUNCATED),
+        dated_body("", 0, "9999-01-01T00:00:00Z"),
+        dated_body("", 0, "a\\u001b[2J"),
+    ] {
+        assert_eq!(show_output(unknown)?, "date of the last check not known\n");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn vulns_show_with_findings_or_gaps_ends_with_the_date_line() -> TestResult {
+    let today = stamp(OffsetDateTime::now_utc().unix_timestamp())?;
+    let found = show_output(dated_body(VULN_ITEM, 0, &today))?;
+    assert!(found.starts_with(&format!("{}\nh1\tnpm\t", xdrctl::vulns::TABLE_HEADER)), "{found}");
+    assert!(found.ends_with(&format!("\nchecked {today}\n")), "{found}");
+    assert!(!found.contains("no open finding"));
+    let skipped = show_output(dated_body("", 1, &today))?;
+    assert!(
+        skipped.starts_with(xdrctl::vulns::TABLE_HEADER) && !skipped.contains("no open finding"),
+        "{skipped}"
+    );
+    let cut = show_output(vuln_body("", 0, &format!("\"truncated\":true,\"scanned_at\":\"{today}\"")))?;
+    assert!(cut.starts_with(xdrctl::vulns::TABLE_HEADER) && !cut.contains("no open finding"), "{cut}");
+    Ok(())
+}
+
+
+#[test]
+fn vulns_date_separator_cannot_reach_the_terminal() -> TestResult {
+    let out = show_output(dated_body("", 0, "2000-01-01\\u001b00:00:00Z"))?;
+    assert!(!out.contains('\u{1b}'), "{out}");
+    Ok(())
+}
+
+
+#[test]
+fn vulns_not_found_is_never_checked_only_for_an_asset_the_server_can_hold() -> TestResult {
+    let dir = tempdir()?;
+    store_alerts_session(dir.path())?;
+    let seen = RefCell::new(Vec::new());
+    let absent = "{\"error\":{\"code\":\"not_found\",\"message\":\"m\"}}";
+    for (asset, body, message) in [
+        ("h1", absent, "never checked"),
+        ("h 1", absent, "not found"),
+        ("h1", "<html>", "unexpected reply"),
+    ] {
+        let outcome = invoke(
+            &offline_args(dir.path(), &["vulns", "show", asset]),
+            "",
+            &alerts_stub(&seen, STATUS_NOT_FOUND, body),
+        )?;
+        assert_eq!(outcome.code, FAILURE);
+        assert!(outcome.out.is_empty() && outcome.err.contains(message), "{asset} {}", outcome.err);
+    }
     Ok(())
 }
