@@ -269,7 +269,7 @@ pub enum ReadError {
 }
 
 
-/// Why the file of a job is not a recent success: `Old` is told as such, the others as a file that cannot be trusted.
+/// Why the file of a job is not a recent success: `Old` is told as such, the others as a file that cannot be trusted. A disk has `Read` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FileFault {
     #[error("older than its limit")]

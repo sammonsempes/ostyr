@@ -1,10 +1,11 @@
-//! One run of `ostyr-stack-watch`: settings, state, uptime, Docker, judge, store the clocks, send, store the result.
+//! One run of `ostyr-stack-watch`: settings, state, uptime, Docker, disks, files, judge, store the clocks, send, store the result.
 
 use crate::error::{StackError, TransportError};
 use crate::limits::{MAX_UPTIME_BYTES, SEND_WAIT_MAX_SECONDS, SEND_WAIT_SECONDS, WATCH_SEND_TIMEOUT_MILLIS};
 use crate::model::{Channel, ChannelKind, Message};
 use crate::secret::read_secret;
 use crate::settings::TransportSettings;
+use crate::stack_disks::read_disks;
 use crate::stack_docker::read_docker;
 use crate::stack_files::read_files;
 use crate::stack_judge::{judge, mark_sent};
@@ -189,6 +190,7 @@ pub fn run_watch(
     let view = StackView {
         docker,
         settings_refused,
+        disks: read_disks(&settings.disks, tools.free_space),
         files: read_files(&settings.files, wall()),
     };
     let judged = judge(&state.records, &view, &settings, now);
@@ -201,7 +203,7 @@ pub fn run_watch(
     judged
         .problems
         .iter()
-        .map(|problem| journal_line(problem, &view.files))
+        .map(|problem| journal_line(problem, &view))
         .for_each(|line| warn!("{line}"));
     match (webhook, to_send) {
         (Err(TransportError::SecretFormat), _) => Ok(no_webhook()),

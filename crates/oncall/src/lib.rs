@@ -31,6 +31,7 @@ pub mod silence;
 pub mod silence_file;
 pub mod silence_open;
 pub mod smtp;
+pub mod stack_disks;
 pub mod stack_docker;
 pub mod stack_files;
 pub mod stack_judge;

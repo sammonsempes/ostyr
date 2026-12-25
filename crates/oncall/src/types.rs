@@ -113,5 +113,9 @@ pub type DispatchHook<'hook> = &'hook dyn Fn() -> std::pin::Pin<Box<dyn std::fut
 pub type WallFn = fn() -> std::time::SystemTime;
 
 
-/// The records of the stack watch, by service name, reserved name or file name in parentheses.
+/// The free bytes of the disk that holds a path: `free_space` in production.
+pub type FreeFn = fn(&std::path::Path) -> Result<u64, crate::error::FileFault>;
+
+
+/// The records of the stack watch, by service name, reserved name, or disk or file name in parentheses.
 pub type StackRecords = std::collections::BTreeMap<String, crate::stack_model::ServiceRecord>;

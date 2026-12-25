@@ -419,15 +419,26 @@ pub const MAX_WATCH_SECONDS: u64 = 604_800;
 pub const MAX_STATE_BYTES: u64 = 131_072;
 
 
-/// Records of a state: 128 expected names, 128 containers, the three reserved names and 8 files.
-pub const MAX_STATE_RECORDS: usize = 267;
+/// Records of a state: 128 expected names, 128 containers, the three reserved names, 8 files and 4 disks.
+pub const MAX_STATE_RECORDS: usize = 271;
 
 
 /// Files whose age is judged.
 pub const MAX_WATCH_FILES: u64 = 8;
 
 
-/// Path of a watched file, bytes: 8 of the general `MAX_PATH_LEN` would pass the settings file and the state file.
+/// Disks whose free space is judged.
+pub const MAX_WATCH_DISKS: u64 = 4;
+
+
+/// Bounds of the free space a disk must keep: 1 GiB and 16 TiB.
+pub const MIN_FREE_BYTES: u64 = 1_073_741_824;
+
+
+pub const MAX_FREE_BYTES: u64 = 17_592_186_044_416;
+
+
+/// Path of a watched file or disk, bytes: 8 of the general `MAX_PATH_LEN` would pass the settings file and the state file.
 pub const MAX_WATCH_FILE_PATH: u64 = 256;
 
 
