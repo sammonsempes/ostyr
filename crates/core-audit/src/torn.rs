@@ -209,11 +209,15 @@ pub fn move_aside(place: &Place<'_>, file: &File, offset: u64, found: &Scan) -> 
     let (record, line) = seal_checked(entry, &found.head)?;
     let directory = open_directory(place, found)?;
     let made = keep_copy(place, &directory, &name, &found.rest)?;
+    let end = offset + found.rest.len() as u64;
+    let discard = || made.iter().for_each(|copy| remove_copy(place, &name, copy));
     (steps.sync_directory)(&directory)
         .map_err(AuditError::Io)
-        .and_then(|()| still_ends_at(file, offset + found.rest.len() as u64, found))
-        .and_then(|()| Ok((steps.cut)(file, offset)?))
-        .inspect_err(|_error| made.iter().for_each(|copy| remove_copy(place, &name, copy)))?;
+        .and_then(|()| still_ends_at(file, end, found))
+        .inspect_err(|_error| discard())?;
+    (steps.cut)(file, offset).inspect_err(|_error| {
+        still_ends_at(file, end, found).map(|()| discard()).err().iter().for_each(log_kept_copy);
+    })?;
     (steps.sync_log)(file)?;
     write_or_cut_back(place, file, offset, &line).map(|()| record.hash)
 }
@@ -322,6 +326,13 @@ pub fn make_copy(place: &Place<'_>, name: &OsStr, rest: &[u8]) -> Result<File, A
 
 pub fn remove_copy(place: &Place<'_>, name: &OsStr, copy: &File) {
     remove_if_same(place.parent, name, copy).err().iter().for_each(log_cleanup_failure);
+}
+
+
+/// A cut that answered an error may have taken effect: the copy is then the only one of the cut end.
+pub fn log_kept_copy(error: &AuditError) {
+    let reason = error.to_string();
+    tracing::warn!(reason, "copy kept after a failed cut");
 }
 
 

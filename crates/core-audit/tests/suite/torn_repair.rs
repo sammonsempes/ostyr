@@ -1,5 +1,5 @@
 use crate::log_builder::build_log;
-use crate::swap::{as_service, SERVICE_ID};
+use crate::swap::{as_service, private_subdirectory, swap_directory, MOVED_NAME, SERVICE_ID};
 use crate::types::TestResult;
 use core_audit::canonical::{render_line, seal};
 use core_audit::cli::{run, sample_entry};
@@ -963,5 +963,196 @@ fn the_command_line_reads_never_repair_and_append_does() -> TestResult {
         })?;
     run(&["append", name, "1"], &mut Vec::new())?;
     assert_eq!(verified(&site.log)?.records, RECORDS + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_line_written_before_the_shared_lock_is_part_of_the_verified_chain() -> TestResult {
+    let made = sample()?;
+    let site = site(part(&made.text, 0, made.whole)?)?;
+    fs::write(site.dir.path().join(PENDING), part(&made.text, made.whole, made.text.len())?)?;
+    mark(&site, "grow-shared")?;
+    let log = open_file_log_with(&site.log, &TRACED)?;
+    append(&log, sample_entry(0))?;
+    assert_eq!(verified(&site.log)?.records, RECORDS + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_log_shortened_during_the_repair_is_refused_and_never_padded() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    let shortened = made.whole - 1;
+    fs::write(site.dir.path().join("shrink-sync_directory"), shortened.to_string())?;
+    assert!(is_unterminated(&open_file_log_with(&site.log, &TRACED), RECORDS));
+    assert_eq!(fs::read(&site.log)?, part(&made.text, 0, shortened)?);
+    assert!(copies(&site)?.is_empty());
+    Ok(())
+}
+
+
+const CUT_BACK_ORDER: [&str; 10] = [
+    "shared",
+    "exclusive",
+    "write_copy",
+    "sync_copy",
+    "sync_directory",
+    "cut",
+    "sync_log",
+    "write_record",
+    "cut",
+    "sync_log",
+];
+
+
+#[test]
+fn a_cut_back_is_synced() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    mark(&site, "fail-write_record")?;
+    assert!(matches!(open_file_log_with(&site.log, &TRACED), Err(AuditError::Io(_))));
+    assert_eq!(lines_of(&site.dir.path().join(TRACE))?, CUT_BACK_ORDER);
+    Ok(())
+}
+
+
+#[test]
+fn the_copies_are_counted_in_the_walked_directory_not_in_the_one_put_in_its_place() -> TestResult {
+    let made = sample()?;
+    let root = tempdir()?;
+    let directory = private_subdirectory(root.path())?;
+    let content = part(&made.text, 0, middle(&made))?;
+    private_file(&directory.join(LOG), content)?;
+    (0..MAX_TORN_FILES).try_for_each(|index| private_file(&directory.join(format!("{LOG}.torn-{index}-planted")), b"x"))?;
+    let opener = Opener {
+        walked: swap_directory,
+        ..SYSTEM_OPENER
+    };
+    let refused = open_file_log_with(&directory.join(LOG), &opener);
+    assert!(matches!(refused, Err(AuditError::TooManyTornFiles { max: EIGHT, .. })));
+    let moved = root.path().join(MOVED_NAME);
+    assert_eq!(fs::read(moved.join(LOG))?, content);
+    assert_eq!(fs::read_dir(&moved)?.count(), MAX_TORN_FILES + 1);
+    assert!(fs::read_dir(&directory)?.next().is_none());
+    Ok(())
+}
+
+
+/// Another opener takes the log exclusively before the repair is back to its shared lock.
+fn lock_lost_after_the_repair(file: &File, operation: FlockOperation) -> Result<(), Errno> {
+    let trace = directory_behind(file).map_err(|_error| Errno::IO)?.join(TRACE);
+    let repaired = lines_of(&trace).map_err(|_error| Errno::IO)?.iter().any(|line| line == "exclusive");
+    if repaired && matches!(operation, FlockOperation::NonBlockingLockShared) {
+        Err(Errno::WOULDBLOCK)
+    } else {
+        traced_lock(file, operation)
+    }
+}
+
+
+#[test]
+fn a_repaired_log_is_not_served_without_its_shared_lock() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    let opener = Opener {
+        steps: RepairSteps {
+            lock: lock_lost_after_the_repair,
+            ..TRACED.steps
+        },
+        ..SYSTEM_OPENER
+    };
+    assert!(matches!(open_file_log_with(&site.log, &opener), Err(AuditError::LockedElsewhere)));
+    assert_eq!(verified(&site.log)?.records, RECORDS);
+    Ok(())
+}
+
+
+#[test]
+fn a_rest_that_grows_over_the_bound_before_the_exclusive_lock_is_refused() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    let pending = vec![b'x'; MAX_RECORD_BYTES];
+    fs::write(site.dir.path().join(PENDING), &pending)?;
+    mark(&site, "grow-exclusive")?;
+    assert!(matches!(
+        open_file_log_with(&site.log, &TRACED),
+        Err(AuditError::RecordTooLong {
+            line: RECORDS,
+            max: MAX_RECORD_BYTES
+        })
+    ));
+    assert_eq!(fs::metadata(&site.log)?.len(), (middle(&made) + pending.len()) as u64);
+    assert!(copies(&site)?.is_empty());
+    Ok(())
+}
+
+
+/// A valid record that continues `head`, whose line without its line feed holds exactly `length` bytes.
+fn record_of_length(head: &str, length: usize) -> Result<String, Box<dyn Error>> {
+    let mut entry = sample_entry(0);
+    entry.justification = Some(String::new());
+    let shortest = render_line(&seal(entry.clone(), head)?).trim_end().len();
+    entry.justification = Some("x".repeat(length - shortest));
+    let line = render_line(&seal(entry, head)?).trim_end().to_owned();
+    assert_eq!(line.len(), length);
+    Ok(line)
+}
+
+
+#[test]
+fn a_valid_record_too_long_once_ended_is_moved_aside_and_one_byte_less_is_completed() -> TestResult {
+    let made = sample()?;
+    let kept = part(&made.text, 0, made.whole)?;
+    let long = record_of_length(&made.head, MAX_RECORD_BYTES)?;
+    let over = site(&[kept, long.as_bytes()].concat())?;
+    drop(open_file_log(&over.log)?);
+    check_moved(&over, kept, long.as_bytes(), RECORDS - 1)?;
+    let longest = record_of_length(&made.head, MAX_RECORD_BYTES - 1)?;
+    let within = site(&[kept, longest.as_bytes()].concat())?;
+    drop(open_file_log(&within.log)?);
+    assert!(copies(&within)?.is_empty());
+    assert_eq!(verified(&within.log)?.records, RECORDS + 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_copies_of_another_log_do_not_count() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    (0..MAX_TORN_FILES).try_for_each(|index| private_file(&site.dir.path().join(format!("other.log.torn-{index}-planted")), b"x"))?;
+    drop(open_file_log(&site.log)?);
+    assert_eq!(copies(&site)?.len(), MAX_TORN_FILES + 1);
+    assert_eq!(record_at(&site.log, RECORDS - 1)?.action, "audit.torn_tail");
+    Ok(())
+}
+
+
+fn cut_done_then_error(file: &File, length: u64) -> io::Result<()> {
+    file.set_len(length)?;
+    Err(io::Error::from_raw_os_error(Errno::IO.raw_os_error()))
+}
+
+
+#[test]
+fn a_cut_that_took_effect_but_answers_an_error_keeps_the_only_copy() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    let opener = Opener {
+        steps: RepairSteps {
+            cut: cut_done_then_error,
+            ..SYSTEM_OPENER.steps
+        },
+        ..SYSTEM_OPENER
+    };
+    assert!(matches!(open_file_log_with(&site.log, &opener), Err(AuditError::Io(_))));
+    assert_eq!(fs::read(&site.log)?, part(&made.text, 0, made.whole)?);
+    let kept = planned_copy(&made, &site)?;
+    assert_eq!(fs::read(&kept)?, part(&made.text, made.whole, middle(&made))?);
+    drop(open_file_log(&site.log)?);
+    assert_eq!(verified(&site.log)?.records, RECORDS - 1);
+    assert_eq!(copies(&site)?.len(), 1);
     Ok(())
 }

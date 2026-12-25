@@ -12,7 +12,7 @@ use core_audit::log::{
     append_declared, check_private, create_new, handle_facts, judge_handle, log_cleanup_failure, open_file_log, open_file_log_with, open_read_with,
     open_with, owner_only, HandleFacts, Opener, SYSTEM_OPENER,
 };
-use core_audit::torn::{lock_shared, log_cut_back_failure, refuse_repair};
+use core_audit::torn::{lock_shared, log_cut_back_failure, log_kept_copy, refuse_repair};
 use core_audit::verify::{empty_scan, verify_capped, MAX_RECORD_BYTES};
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
@@ -599,6 +599,8 @@ fn no_locks(_file: &fs::File, _operation: FlockOperation) -> Result<(), Errno> {
 fn a_repair_that_cannot_be_done_or_undone_says_why_in_the_log() -> TestResult {
     let undone = logged(|| log_cut_back_failure(&std::io::Error::other("injected cut failure")));
     assert!(undone.contains("audit repair not undone") && undone.contains("injected cut failure"));
+    let kept = logged(|| log_kept_copy(&AuditError::LockedElsewhere));
+    assert!(kept.contains("copy kept after a failed cut") && kept.contains(&AuditError::LockedElsewhere.to_string()));
     let left = logged(|| log_cleanup_failure(&Errno::ACCESS));
     assert!(left.contains("not removed") && left.contains(&Errno::ACCESS.to_string()));
     let refused = logged(|| assert!(matches!(refuse_repair(Errno::NOLCK, &empty_scan()), AuditError::Broken { line: 1, .. })));

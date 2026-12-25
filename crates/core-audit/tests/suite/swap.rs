@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 
-const MOVED_NAME: &str = "moved";
+pub const MOVED_NAME: &str = "moved";
 
 
 const PRIVATE_DIRECTORY: u32 = 0o700;
@@ -27,7 +27,7 @@ fn directory_of(path: &Path) -> std::io::Result<&Path> {
 }
 
 
-fn swap_directory(path: &Path) -> std::io::Result<()> {
+pub fn swap_directory(path: &Path) -> std::io::Result<()> {
     let directory = directory_of(path)?;
     fs::rename(directory, directory.with_file_name(MOVED_NAME))?;
     fs::create_dir(directory)?;
@@ -53,7 +53,7 @@ fn pausing(walked: Walked) -> Opener {
 }
 
 
-fn private_subdirectory(root: &Path) -> Result<PathBuf, std::io::Error> {
+pub fn private_subdirectory(root: &Path) -> Result<PathBuf, std::io::Error> {
     let directory = root.join("d");
     fs::create_dir(&directory)?;
     fs::set_permissions(&directory, fs::Permissions::from_mode(PRIVATE_DIRECTORY))?;
