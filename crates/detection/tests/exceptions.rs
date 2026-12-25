@@ -575,6 +575,7 @@ fn record_with(dedupe: Option<DedupeSpec>) -> AlertRecord {
         event_ids: vec!["e1".to_owned()],
         dedupe,
         agent_id: None,
+        subject: Default::default(),
     }
 }
 

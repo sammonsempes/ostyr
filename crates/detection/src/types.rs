@@ -26,8 +26,12 @@ pub type AlertSinkFn = fn(&AlertStore, &str, &[AlertRecord]) -> Result<usize, Si
 pub type PackLoaderFn = fn(PathBuf) -> Box<LoaderFn<RuleSet>>;
 
 
-/// An alert and the agent it names (`detect::agent_of`).
-pub type SourcedAlert = (Alert, Option<String>);
+/// The texts an alert of one event shows of it, by field (`subject::SUBJECT_FIELDS`).
+pub type Subject = BTreeMap<String, String>;
+
+
+/// An alert, the agent it names (`detect::agent_of`) and what it shows of its event (`detect::subject_for`).
+pub type SourcedAlert = (Alert, Option<String>, Subject);
 
 
 pub type AlertWriter = Box<dyn Write + Send>;

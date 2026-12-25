@@ -265,6 +265,7 @@ fn alert(tenant: &str) -> AlertRecord {
         event_ids: vec!["e".to_owned()],
         dedupe: None,
         agent_id: None,
+        subject: Default::default(),
     }
 }
 

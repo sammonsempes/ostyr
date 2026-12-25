@@ -6,6 +6,7 @@ use crate::model::{
 };
 use crate::retro_step::MILLIS_PER_SECOND;
 use crate::store::bound_record;
+use crate::subject::subject_entries;
 use crate::types::{MicrosFn, RuntimeBuildFn};
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
@@ -154,7 +155,7 @@ pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, Sink
         .collect::<Result<_, SinkError>>()?;
     sorted_ids.sort();
     let event_ids = stored_ids(sorted_ids);
-    let summary = summarise(&json!({
+    let mut summary = json!({
         "delay_seconds": delay_seconds(delay_ms(record.last_ms, created_micros)),
         "group": bound_record(record).group,
         "first_ms": record.first_ms,
@@ -165,7 +166,12 @@ pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, Sink
         "entity_user_cut": entity_cut(record, USER_FIELD),
         "entity_host_refused": entity_refused(record, HOST_FIELD),
         "entity_user_refused": entity_refused(record, USER_FIELD),
-    }));
+    });
+    let summary_bytes = summary.to_string().len();
+    summary
+        .as_object_mut()
+        .iter_mut()
+        .for_each(|entries| entries.extend(subject_entries(summary_bytes, &record.subject)));
     Ok(Alert {
         id: alert_id(&record.tenant, &rule_id, &event_ids),
         tenant: record.tenant.clone(),
@@ -177,7 +183,7 @@ pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, Sink
         host_name: entity_of(record, HOST_FIELD),
         user_name: entity_of(record, USER_FIELD),
         event_ids,
-        summary,
+        summary: summarise(&summary),
     })
 }
 
