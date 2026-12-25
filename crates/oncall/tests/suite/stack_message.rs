@@ -64,6 +64,8 @@ fn every_cause_has_its_line() -> TestResult {
     let problems = [
         problem("(docker)", Cause::DockerUnread, TWELVE_MINUTES, 0),
         problem("(lines)", Cause::LinesRefused, TWELVE_MINUTES, 0),
+        problem("(events)", Cause::EventsMaybeLost, TWELVE_MINUTES, 0),
+        problem("(events)", Cause::BusStopped, THIRTY_FIVE_MINUTES, 0),
         problem("(settings)", Cause::SettingsRefused, THIRTY_FIVE_MINUTES, 0),
         problem("metricalerts", Cause::Unhealthy, TWELVE_MINUTES, 0),
         problem("oncall", Cause::NotSteady, THIRTY_FIVE_MINUTES, RESTARTS),
@@ -71,11 +73,13 @@ fn every_cause_has_its_line() -> TestResult {
         problem("sla", Cause::NoContainer, THIRTY_FIVE_MINUTES, RESTARTS),
     ];
     let sent = told(&problems, &["web"], true)?;
-    assert_eq!(plain(&sent.subject), "Ostyr: 7 services are not healthy");
+    assert_eq!(plain(&sent.subject), "Ostyr: 9 services are not healthy");
     let body = plain(&sent.body);
     let expected = [
         "(docker): the state of the containers cannot be read for 12 min",
         "(lines): a container line could not be read for 12 min",
+        "(events): may not be stored since the disk was full, for 12 min",
+        "(events): nats is stopped, its restart did not work; a start is tried every minute once the disk has 3 GiB free (35 min)",
         "(settings): the settings file is refused for 35 min",
         "metricalerts: unhealthy for 12 min",
         "oncall: not steady for 35 min, 14 restarts",

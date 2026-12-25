@@ -95,12 +95,23 @@ pub struct FileView {
 }
 
 
+/// Whether NATS may have stopped storing events, as this run sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsView {
+    Stored,
+    MaybeLost,
+    BusStopped,
+}
+
+
 /// What one run saw; `docker` is `None` when Docker's state could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackView {
     pub docker: Option<Parsed>,
     pub settings_refused: bool,
     pub disks: Vec<DiskView>,
+    /// `None` without the setting `restart_nats_after_full_disk`.
+    pub events: Option<EventsView>,
     pub files: Vec<FileView>,
 }
 
@@ -116,6 +127,9 @@ pub struct StackSettings {
     pub repeat_after_seconds: u64,
     #[serde(default)]
     pub ca_file: Option<String>,
+    /// The entry of `disks` whose filling makes the watch restart NATS once it has room again; absent means never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_nats_after_full_disk: Option<String>,
     /// Local disks only: the read of a dead network mount blocks, and `TimeoutStartSec` then ends the run before it tells anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<WatchedDisk>,
@@ -135,6 +149,7 @@ impl Default for StackSettings {
             settled_after_seconds: SETTLED_AFTER_SECONDS,
             repeat_after_seconds: REPEAT_AFTER_SECONDS,
             ca_file: None,
+            restart_nats_after_full_disk: None,
             disks: Vec::new(),
             files: Vec::new(),
         }
@@ -170,6 +185,8 @@ pub enum Cause {
     FileUnread,
     DiskLow,
     DiskUnread,
+    EventsMaybeLost,
+    BusStopped,
 }
 
 
@@ -203,6 +220,39 @@ pub struct Reading {
 }
 
 
+/// What is remembered of NATS and its disk; every time is in seconds since boot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusState {
+    /// The disk was full and NATS was not restarted since.
+    pub armed: bool,
+    pub room_since: Option<u64>,
+    pub last_restart: Option<u64>,
+    /// The container of a restart that was not seen to end with 0.
+    pub tried: Option<String>,
+}
+
+
+/// What a run does about NATS: nothing, nothing for a reason, or one command on the container of that id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusAct {
+    Unarmed,
+    Wait(&'static str),
+    Restart(String),
+    Start(String),
+}
+
+
+/// One Docker command on NATS, without the id, and its lines of the journal.
+#[derive(Debug, Clone, Copy)]
+pub struct BusCommand {
+    pub arguments: &'static [&'static str],
+    pub begun: &'static str,
+    pub ended: &'static str,
+    pub failed: &'static str,
+}
+
+
 /// What one run leaves to the next one; `send_tries` and `last_try` hold back a send whose delivery was not recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,15 +262,19 @@ pub struct StackState {
     pub started_sent: bool,
     pub send_tries: usize,
     pub last_try: u64,
+    /// `None` without the setting `restart_nats_after_full_disk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<BusState>,
 }
 
 
-/// How a run reads the host: the programs that read Docker, the seconds one command gets and the reader of the free space.
+/// How a run reaches the host: the Docker programs, the seconds a reading and a restart get, and the reader of the free space.
 #[derive(Debug, Clone)]
 pub struct Tools {
     pub timeout: PathBuf,
     pub docker: PathBuf,
     pub limit_seconds: u64,
+    pub restart_limit_seconds: u64,
     pub kill_after_seconds: u64,
     pub free_space: FreeFn,
 }

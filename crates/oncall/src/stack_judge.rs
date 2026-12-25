@@ -1,14 +1,18 @@
 use crate::error::FileFault;
 use crate::stack_model::{
-    Cause, Container, ContainerState, DiskView, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord, StackSettings,
-    StackView,
+    Cause, Container, ContainerState, DiskView, EventsView, FileView, Health, Judged, Parsed, Problem, Reading, RestartPolicy, ServiceRecord,
+    StackSettings, StackView,
 };
 use crate::types::StackRecords;
 use std::collections::BTreeMap;
 
 
-/// Docker's state could not be read; the parentheses keep the three reserved names outside the service grammar.
+/// Docker's state could not be read; the parentheses keep the four reserved names outside the service grammar.
 pub const DOCKER_NAME: &str = "(docker)";
+
+
+/// NATS may have stopped storing events since its disk was full.
+pub const EVENTS_NAME: &str = "(events)";
 
 
 pub const LINES_NAME: &str = "(lines)";
@@ -144,6 +148,18 @@ pub fn read_disk_view(records: &StackRecords, disk: &DiskView) -> Reading {
 }
 
 
+/// `unhealthy` until NATS was restarted, so it is told by the shorter time.
+pub fn read_events_view(records: &StackRecords, events: EventsView) -> Reading {
+    let bad = events != EventsView::Stored;
+    let cause = if events == EventsView::BusStopped {
+        Cause::BusStopped
+    } else {
+        Cause::EventsMaybeLost
+    };
+    read_reserved(records, EVENTS_NAME, bad, bad, cause)
+}
+
+
 /// Without a reading of Docker only the services and `(lines)` are kept; every other name in parentheses is judged at each run or has left the settings.
 pub fn unread_records(records: &StackRecords) -> StackRecords {
     records
@@ -222,6 +238,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
         std::iter::once(lines).chain(read_services(records, parsed, settings)).collect()
     });
     let disks = view.disks.iter().map(|disk| read_disk_view(records, disk));
+    let events = view.events.map(|events| read_events_view(records, events));
     let files = view.files.iter().map(|file| read_file_view(records, file));
     let start = Judged {
         records: if unread { unread_records(records) } else { StackRecords::new() },
@@ -231,6 +248,7 @@ pub fn judge(records: &StackRecords, view: &StackView, settings: &StackSettings,
     [docker, refused]
         .into_iter()
         .chain(disks)
+        .chain(events)
         .chain(files)
         .chain(from_docker)
         .fold(start, |mut judged, reading| {

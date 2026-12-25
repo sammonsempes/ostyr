@@ -419,8 +419,28 @@ pub const MAX_WATCH_SECONDS: u64 = 604_800;
 pub const MAX_STATE_BYTES: u64 = 131_072;
 
 
-/// Records of a state: 128 expected names, 128 containers, the three reserved names, 8 files and 4 disks.
-pub const MAX_STATE_RECORDS: usize = 271;
+/// Records of a state: 128 expected names, 128 containers, the four reserved names, 8 files and 4 disks.
+pub const MAX_STATE_RECORDS: usize = 272;
+
+
+/// Free bytes under which the event bus may have stopped storing: ClickHouse stops at this figure, NATS at 0.
+pub const DISK_FULL_BYTES: u64 = 2_147_483_648;
+
+
+/// Free bytes from which the disk has room again for a restart of the bus.
+pub const DISK_ROOM_BYTES: u64 = 3_221_225_472;
+
+
+/// Seconds the room must last before the bus is restarted.
+pub const ROOM_SECONDS: u64 = 180;
+
+
+/// Seconds between two restarts of the bus.
+pub const RESTART_WAIT_SECONDS: u64 = 600;
+
+
+/// Seconds one restart or start of the bus gets: a frozen NATS takes 20.5.
+pub const RESTART_LIMIT_SECONDS: u64 = 45;
 
 
 /// Files whose age is judged.

@@ -1,16 +1,17 @@
-//! One run of `ostyr-stack-watch`: settings, state, uptime, Docker, disks, files, judge, store the clocks, send, store the result.
+//! One run of `ostyr-stack-watch`: settings, state, uptime, Docker, disks, files, judge, store the clocks, send, store the result, restart NATS.
 
 use crate::error::{StackError, TransportError};
 use crate::limits::{MAX_UPTIME_BYTES, SEND_WAIT_MAX_SECONDS, SEND_WAIT_SECONDS, WATCH_SEND_TIMEOUT_MILLIS};
 use crate::model::{Channel, ChannelKind, Message};
 use crate::secret::read_secret;
 use crate::settings::TransportSettings;
+use crate::stack_bus::{act_on_bus, bus_disk, choose_act, next_bus, planned_bus, read_events};
 use crate::stack_disks::read_disks;
 use crate::stack_docker::read_docker;
 use crate::stack_files::read_files;
 use crate::stack_judge::{judge, mark_sent};
 use crate::stack_message::{journal_line, message};
-use crate::stack_model::{Judged, StackSettings, StackState, StackView, Tools};
+use crate::stack_model::{BusAct, BusState, Judged, StackSettings, StackState, StackView, Tools};
 use crate::stack_read::is_digits;
 use crate::stack_settings::{changed_fields, read_watch_settings};
 use crate::stack_state::{read_state, store_state};
@@ -119,13 +120,14 @@ pub fn choose_settings(read: Result<StackSettings, StackError>, last: Option<&St
 
 
 /// The clocks to store before the send; a try is counted there, so a delivery that is never recorded still slows the next one.
-pub fn clocks_of(state: &StackState, judged: &Judged, accepted: Option<StackSettings>, trying: bool, now: u64) -> StackState {
+pub fn clocks_of(state: &StackState, judged: &Judged, accepted: Option<StackSettings>, bus: Option<BusState>, trying: bool, now: u64) -> StackState {
     StackState {
         records: judged.records.clone(),
         accepted,
         started_sent: state.started_sent,
         send_tries: state.send_tries.saturating_add(usize::from(trying)),
         last_try: if trying { now } else { state.last_try },
+        bus,
     }
 }
 
@@ -138,6 +140,7 @@ pub fn sent_state(clocks: &StackState, judged: &Judged, now: u64) -> StackState 
         started_sent: true,
         send_tries: 0,
         last_try: 0,
+        bus: clocks.bus.clone(),
     }
 }
 
@@ -158,6 +161,22 @@ pub fn settle_send(outcome: Result<(), TransportError>, state_path: &Path, resul
             Ok(EXIT_NOT_SENT)
         }
     }
+}
+
+
+/// Sends the due message; with the exit code, the state this leaves, on which the end of a restart is stored.
+pub fn tell(
+    transport: &TransportSettings,
+    text: &Message,
+    send: SendFn,
+    state_path: &Path,
+    clocks: StackState,
+    judged: &Judged,
+    now: u64,
+) -> (Result<u8, StackError>, StackState) {
+    let outcome = send(transport, &watch_channel(), text);
+    let left = if outcome.is_ok() { sent_state(&clocks, judged, now) } else { clocks };
+    (settle_send(outcome, state_path, &left), left)
 }
 
 
@@ -187,10 +206,16 @@ pub fn run_watch(
     let now = read_uptime(clock)?;
     let (settings, accepted) = choose_settings(read, state.accepted.as_ref());
     let docker = read_docker(tools);
+    let disks = read_disks(&settings.disks, tools.free_space);
+    let disk = bus_disk(&settings, &disks).cloned();
+    let bus = disk.as_ref().map(|seen| next_bus(state.bus.as_ref(), seen.free.ok(), now));
+    let act = bus.as_ref().map_or(BusAct::Unarmed, |kept| choose_act(kept, docker.as_ref(), now));
+    let events = bus.as_ref().map(|kept| read_events(kept, docker.as_ref()));
     let view = StackView {
         docker,
         settings_refused,
-        disks: read_disks(&settings.disks, tools.free_space),
+        disks,
+        events,
         files: read_files(&settings.files, wall()),
     };
     let judged = judge(&state.records, &view, &settings, now);
@@ -198,19 +223,22 @@ pub fn run_watch(
     let transport = watch_transport(webhook_dir, &settings);
     let webhook = check_webhook(&transport);
     let to_send = due.as_ref().filter(|_| webhook.is_ok() && may_try(&state, now));
-    let clocks = clocks_of(&state, &judged, accepted, to_send.is_some(), now);
+    let planned = bus.map(|kept| planned_bus(kept, &act, now));
+    let clocks = clocks_of(&state, &judged, accepted, planned, to_send.is_some(), now);
     store_state(state_path, &clocks)?;
     judged
         .problems
         .iter()
         .map(|problem| journal_line(problem, &view))
         .for_each(|line| warn!("{line}"));
-    match (webhook, to_send) {
-        (Err(TransportError::SecretFormat), _) => Ok(no_webhook()),
-        (Err(refused), _) => Err(StackError::Webhook(refused)),
-        (Ok(()), None) => Ok(waiting(due.as_ref())),
-        (Ok(()), Some(text)) => settle_send(send(&transport, &watch_channel(), text), state_path, &sent_state(&clocks, &judged, now)),
-    }
+    let (told, left) = match (webhook, to_send) {
+        (Err(TransportError::SecretFormat), _) => (Ok(no_webhook()), clocks),
+        (Err(refused), _) => (Err(StackError::Webhook(refused)), clocks),
+        (Ok(()), None) => (Ok(waiting(due.as_ref())), clocks),
+        (Ok(()), Some(text)) => tell(&transport, text, send, state_path, clocks, &judged, now),
+    };
+    let stored = act_on_bus(&act, disk.as_ref(), tools, state_path, left);
+    told.map(|code| if stored { code } else { EXIT_FAILED })
 }
 
 

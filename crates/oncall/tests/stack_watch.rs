@@ -11,6 +11,8 @@ mod private;
 mod sink;
 #[path = "common/types.rs"]
 mod types;
+#[path = "watch/bus.rs"]
+mod watch_bus;
 
 
 use capture::{Capture, ANCHOR};
@@ -22,7 +24,7 @@ use oncall::settings::TransportSettings;
 use oncall::stack_disks::{available_bytes, free_space};
 use oncall::stack_docker::{exit_failure, production_tools, run_capped};
 use oncall::stack_files::read_fault;
-use oncall::stack_model::{ServiceRecord, StackSettings, StackState, Tools, WatchedDisk, WatchedFile};
+use oncall::stack_model::{BusState, ServiceRecord, StackSettings, StackState, Tools, WatchedDisk, WatchedFile};
 use oncall::stack_run::{check_webhook, choose_settings, watch, watch_log, watch_transport};
 use oncall::stack_state::{load_state, new_state_path, read_state, store_state};
 use oncall::transport::send_discord;
@@ -116,13 +118,17 @@ const CHILD_LIMIT: &str = "60";
 const TEST_LIMIT: u64 = 60;
 
 
+/// Another figure than `TEST_LIMIT`, so the stub `timeout` tells the two apart.
+const RESTART_LIMIT: u64 = 61;
+
+
 const ID_WIDTH: usize = 64;
 
 
 const MAX_IDS: usize = 128;
 
 
-const MAX_RECORDS: usize = 271;
+const MAX_RECORDS: usize = 272;
 
 
 const MAX_OUTPUT: usize = 65_536;
@@ -186,6 +192,9 @@ const DOCKER_LIMIT: u64 = 10;
 const DOCKER_KILL: u64 = 2;
 
 
+const PRODUCTION_RESTART_LIMIT: u64 = 45;
+
+
 const MAX_DISKS: usize = 4;
 
 
@@ -232,7 +241,7 @@ repeat_after_seconds: 86400
 ";
 
 
-/// Answers as `docker ps` and `docker inspect` do: an id that is gone prints no line and gives exit code 1, the others are printed.
+/// As `docker` does: an id that is gone gives no line and exit code 1; `restart` and `start` follow the file of that name (exit code, state left, `block`).
 const DOCKER_STUB: &str = r#"#!/bin/sh
 here=${0%/*}
 printf '%s\n' "$@" -- >> "$here/calls"
@@ -241,6 +250,18 @@ printf '%s\n' "$@" -- >> "$here/calls"
 mode=$(/usr/bin/cat "$here/mode")
 [ "$mode" != hang ] || exec /usr/bin/sleep 600
 [ "$mode" != down ] || exit 1
+if [ "$3" = restart ] || [ "$3" = start ]; then
+    for id; do :; done
+    printf '%s\n' "$*" >> "$here/acts"
+    /usr/bin/cp "$here/run/state.json" "$here/at-act"
+    read -r code after store < "$here/$3"
+    [ "$code" != hang ] || exec /usr/bin/sleep 600
+    /usr/bin/sed -i "s/^$id [a-z]* /$id $after /" "$here/lines"
+    [ "$store" != block ] || /usr/bin/mkdir "$here/run/state.json.new"
+    printf 'DOCKERTEXTMARKER\n'
+    printf 'DOCKERTEXTMARKER\n' >&2
+    exit "$code"
+fi
 if [ "$3" = ps ]; then
     exec /usr/bin/cat "$here/ids"
 fi
@@ -314,6 +335,7 @@ fn host() -> Result<Host, Box<dyn Error>> {
             timeout: PathBuf::from("/usr/bin/timeout"),
             docker: directory.path().join("docker"),
             limit_seconds: TEST_LIMIT,
+            restart_limit_seconds: RESTART_LIMIT,
             kill_after_seconds: SHORT_LIMIT,
             free_space: given_free,
         },
@@ -326,6 +348,9 @@ fn host() -> Result<Host, Box<dyn Error>> {
     put(&made, "mode", "ok")?;
     put(&made, "answer", "ok")?;
     put(&made, "sent", "")?;
+    put(&made, "acts", "")?;
+    put(&made, "restart", "0 running\n")?;
+    put(&made, "start", "0 running\n")?;
     containers(&made, &[])?;
     Ok(made)
 }
@@ -386,6 +411,7 @@ fn double(settings: &TransportSettings, channel: &Channel, message: &Message) ->
         "timeout" => Err(TransportError::Request(TransportKind::Timeout)),
         "format" => Err(TransportError::SecretFormat),
         "drop" => fs::remove_dir_all(root.join("run")).map_err(TransportError::Io),
+        "fill" => fs::write(root.join("volume"), "0").map_err(TransportError::Io),
         "block" => fs::create_dir(new_state_path(&state)).map_err(TransportError::Io),
         _ => Ok(()),
     }
@@ -846,6 +872,7 @@ fn without_an_accepted_settings_file_the_defaults_are_used() -> TestResult {
         settled_after_seconds: SETTLED_AFTER,
         repeat_after_seconds: REPEAT_AFTER,
         ca_file: None,
+        restart_nats_after_full_disk: None,
         disks: Vec::new(),
         files: Vec::new(),
     };
@@ -863,12 +890,12 @@ fn a_settings_change_applies_at_the_next_run() -> TestResult {
     assert!(log.contains("INFO") && log.contains("settings accepted, changed: ignored\n"));
     assert!(sent(&host)?.is_empty() && !state(&host)?.records.contains_key("web"));
     let every = "expected: [a]\nignored: []\nunhealthy_after_seconds: 61\nnot_serving_after_seconds: 62\nsettled_after_seconds: 63\n\
-                 repeat_after_seconds: 64\nca_file: /ca\n\
+                 repeat_after_seconds: 64\nca_file: /ca\nrestart_nats_after_full_disk: d\n\
                  disks: [{name: d, path: /, min_free_bytes: 1073741824}]\nfiles: [{name: b, path: /b, max_age_seconds: 3600}]\n";
     put(&host, "settings.yaml", every)?;
     let (_, all) = logged(Level::INFO, || tick(&host, BOOT + UNHEALTHY_AFTER))?;
-    let fields =
-        "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, disks, files";
+    let fields = "expected, ignored, unhealthy_after_seconds, not_serving_after_seconds, settled_after_seconds, repeat_after_seconds, ca_file, \
+                  restart_nats_after_full_disk, disks, files";
     assert!(all.contains(&format!("changed: {fields}\n")));
     Ok(())
 }
@@ -963,6 +990,7 @@ fn largest_state(records: usize) -> StackState {
         accepted: Some(StackSettings {
             expected: (0..MAX_IDS).map(|number| long('e', number)).collect(),
             ignored: (0..MAX_IDS).map(|number| long('i', number)).collect(),
+            restart_nats_after_full_disk: Some(long('d', 0)),
             disks: (0..MAX_DISKS)
                 .map(|number| WatchedDisk {
                     name: long('d', number),
@@ -982,6 +1010,12 @@ fn largest_state(records: usize) -> StackState {
         started_sent: true,
         send_tries: usize::MAX,
         last_try: u64::from(u32::MAX),
+        bus: Some(BusState {
+            armed: true,
+            room_since: Some(u64::from(u32::MAX)),
+            last_restart: Some(u64::from(u32::MAX)),
+            tried: Some(id(1)),
+        }),
     }
 }
 
@@ -1006,7 +1040,7 @@ fn a_broken_state_file_starts_again() -> TestResult {
     };
     let refused: Vec<(Vec<u8>, &str)> = vec![
         (format!("{text}{}", " ".repeat(spaces + 1)).into_bytes(), "larger than 131072 bytes"),
-        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 271 records"),
+        (serde_json::to_vec(&largest_state(MAX_RECORDS + 1))?, "more than 272 records"),
         (b"not json".to_vec(), "not a state of this program"),
         (b"\xff".to_vec(), "not a state of this program"),
         (Vec::new(), "not a state of this program"),
@@ -1158,6 +1192,7 @@ fn the_production_tools_are_fixed() -> TestResult {
     let tools = production_tools();
     assert_eq!((tools.timeout, tools.docker), ("/usr/bin/timeout".into(), "/usr/bin/docker".into()));
     assert_eq!((tools.limit_seconds, tools.kill_after_seconds), (DOCKER_LIMIT, DOCKER_KILL));
+    assert_eq!(tools.restart_limit_seconds, PRODUCTION_RESTART_LIMIT);
     let host = host()?;
     is_a_real_figure((tools.free_space)(host.directory.path()), host.directory.path())?;
     assert_eq!(
@@ -1259,6 +1294,7 @@ fn watch_with_full_log(root: &Path) -> TestResult {
         timeout: PathBuf::from("/usr/bin/timeout"),
         docker: root.join("docker"),
         limit_seconds: TEST_LIMIT,
+        restart_limit_seconds: RESTART_LIMIT,
         kill_after_seconds: SHORT_LIMIT,
         free_space: given_free,
     };
@@ -1611,6 +1647,7 @@ fn the_files_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
     })?;
     let bad_names = [
         "docker",
+        "events",
         "lines",
         "settings",
         "",
@@ -1692,7 +1729,8 @@ fn a_full_state_is_written_by_a_run_and_read_by_the_next_one() -> TestResult {
     put(
         &host,
         "settings.yaml",
-        format!("{}{}", with_files(&files), disk_list(&disks)).replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
+        format!("{}restart_nats_after_full_disk: d0\n{}", with_files(&files), disk_list(&disks))
+            .replace("expected: []", &format!("expected: [{}]", names(MAX_IDS))),
     )?;
     let lines: Vec<String> = (0..MAX_IDS)
         .map(|number| line(number, "running none", 0, &format!("c{number}")))
@@ -1958,7 +1996,18 @@ fn the_disks_of_the_settings_have_bounds_and_a_grammar() -> TestResult {
         assert!(is_accepted(&host, text.as_bytes())?, "{text}");
         Ok(())
     })?;
-    let bad_names = ["docker", "lines", "settings", "", "a b", "**a**", "a\\nb", "(data)", "@everyone"];
+    let bad_names = [
+        "docker",
+        "events",
+        "lines",
+        "settings",
+        "",
+        "a b",
+        "**a**",
+        "a\\nb",
+        "(data)",
+        "@everyone",
+    ];
     let bad_paths = ["a", "/a/../b", "/..", "../", "/.", "//", "/a/", "/a b", "/a\\nb"];
     let name_reason = "the setting `disks.name` is not valid";
     let path_reason = "the setting `disks.path` is not valid";

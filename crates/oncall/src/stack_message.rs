@@ -36,6 +36,10 @@ pub fn problem_line(problem: &Problem) -> String {
         Cause::FileUnread => format!("{name}: its file is absent or cannot be trusted for {minutes} min"),
         Cause::DiskLow => format!("{name}: less free space than its limit for {minutes} min"),
         Cause::DiskUnread => format!("{name}: its free space cannot be read for {minutes} min"),
+        Cause::EventsMaybeLost => format!("{name}: may not be stored since the disk was full, for {minutes} min"),
+        Cause::BusStopped => {
+            format!("{name}: nats is stopped, its restart did not work; a start is tried every minute once the disk has 3 GiB free ({minutes} min)")
+        }
         Cause::SettingsRefused => format!("{name}: the settings file is refused for {minutes} min"),
     }
 }

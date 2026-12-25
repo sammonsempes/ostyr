@@ -1,7 +1,7 @@
-//! Reads the containers of the platform through the Docker client, as root on the Docker host.
+//! Runs the Docker client, as root on the Docker host: the reading of the containers, and the commands of `stack_bus`.
 
 use crate::error::StackError;
-use crate::limits::{DOCKER_KILL_AFTER_SECONDS, DOCKER_LIMIT_SECONDS, MAX_CONTAINERS, MAX_DOCKER_BYTES};
+use crate::limits::{DOCKER_KILL_AFTER_SECONDS, DOCKER_LIMIT_SECONDS, MAX_CONTAINERS, MAX_DOCKER_BYTES, RESTART_LIMIT_SECONDS};
 use crate::stack_disks::free_space;
 use crate::stack_model::{Parsed, Tools};
 use crate::stack_read::{is_container_id, parse_containers};
@@ -48,6 +48,7 @@ pub fn production_tools() -> Tools {
         timeout: PathBuf::from(TIMEOUT_PROGRAM),
         docker: PathBuf::from(DOCKER_PROGRAM),
         limit_seconds: DOCKER_LIMIT_SECONDS,
+        restart_limit_seconds: RESTART_LIMIT_SECONDS,
         kill_after_seconds: DOCKER_KILL_AFTER_SECONDS,
         free_space,
     }
@@ -70,12 +71,12 @@ pub fn exit_failure(status: ExitStatus) -> StackError {
 }
 
 
-/// One Docker command: no environment, no input, nothing kept of its error text.
-pub fn run_docker(tools: &Tools, arguments: &[&str]) -> Result<String, StackError> {
+/// One Docker command of at most `limit_seconds`: no environment, no input, nothing kept of its error text.
+pub fn run_docker(tools: &Tools, limit_seconds: u64, arguments: &[&str]) -> Result<String, StackError> {
     let mut command = Command::new(&tools.timeout);
     command
         .arg(format!("--kill-after={}", tools.kill_after_seconds))
-        .arg(tools.limit_seconds.to_string())
+        .arg(limit_seconds.to_string())
         .arg(&tools.docker)
         .args(HOST_ARGUMENTS)
         .args(arguments)
@@ -105,12 +106,12 @@ pub fn container_ids(text: &str) -> Result<Vec<String>, StackError> {
 
 
 pub fn read_once(tools: &Tools) -> Result<Parsed, StackError> {
-    let ids = container_ids(&run_docker(tools, &LIST_ARGUMENTS)?)?;
+    let ids = container_ids(&run_docker(tools, tools.limit_seconds, &LIST_ARGUMENTS)?)?;
     let text = if ids.is_empty() {
         String::new()
     } else {
         let arguments: Vec<&str> = INSPECT_ARGUMENTS.into_iter().chain(ids.iter().map(String::as_str)).collect();
-        run_docker(tools, &arguments)?
+        run_docker(tools, tools.limit_seconds, &arguments)?
     };
     Ok(parse_containers(&text, &ids))
 }
