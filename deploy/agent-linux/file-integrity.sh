@@ -7,7 +7,7 @@
 # before anything is written. The list and the section are placed only once every policy is read back as enabled; else the previous policies are put back.
 # A marker written last says what runs: a run that was killed is repaired by the next one. The agent is never stopped or restarted, it reloads its settings.
 # Two flocks, in root-only 0700 directories under /run: ours, then the one of install.sh, which rewrites linux.yaml too.
-# Exit 0: done; 1: refused, or the previous policies run again; 3: file monitoring is OFF on this host.
+# Exit 0: done; 1: refused, or the previous policies run again, or a command failed or a signal came: read the message; 3: file monitoring is OFF on this host.
 # AGENT_INSTALL_ROOT (default empty) prefixes every path, tools included, for the test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -105,7 +105,9 @@ restore_policies() {
     unproven=0
 }
 
+# A second signal must not end this between the two renames of restore_policies: the next run removes the only copy of the old policies.
 cleanup() {
+    trap '' TERM INT HUP
     if [ "$unproven" -eq 1 ]; then restore_policies; fi
     if [ -n "$config_work" ]; then rm -rf --one-file-system -- "$config_work"; fi
     if [ -n "$work_dir" ]; then rm -rf --one-file-system -- "$work_dir"; fi
@@ -469,10 +471,11 @@ is_placed() {
     [ -f "$2" ] && [ "$(stat -c '%u:%g %a %h' "$2")" = "0:0 $3 1" ] && cmp -s "$1" "$2"
 }
 
+# Whole names, separated by NUL: a name may hold a newline, then the name of a policy of the stage.
 name_unknown_policies() {
     local name
-    find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | while IFS= read -r -d '' name; do
-        if ! grep -qxF -e "$name" "$work_dir/names"; then echo "file-integrity: /etc/ostyr/tetragon-policies/$(quoted "$name") is not in the stage: removed"; fi
+    comm -z -23 <(find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | sort -z) <(tr '\n' '\0' <"$work_dir/names" | sort -z) | while IFS= read -r -d '' name; do
+        echo "file-integrity: /etc/ostyr/tetragon-policies/$(quoted "$name") is not in the stage: removed"
     done | head -n "$MAX_NAMED_FILES" || true
 }
 

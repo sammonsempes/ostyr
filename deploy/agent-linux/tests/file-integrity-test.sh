@@ -312,7 +312,7 @@ fresh() {
 }
 
 run_script() {
-    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" EXCHANGE_HOOK="${EXCHANGE:-/bin/true}" RESTORE_HOOK="${RESTORE:-/bin/true}" SECTION_HOOK="${BEFORE_SECTION:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
+    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" EXCHANGE_HOOK="${EXCHANGE:-/bin/true}" RESTORE_HOOK="${RESTORE:-/bin/true}" SECTION_HOOK="${BEFORE_SECTION:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" env --default-signal=INT timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
 }
 
 content() {
@@ -553,7 +553,8 @@ killed_first_run_gets_its_section() {
     ! BEFORE_SECTION="$HARNESS/hook" run_script "$STAGE" && [ -e "$TABLE" ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && run_script "$STAGE" && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT"$'\n'"$SECTION" ]
 }
 
-# A run that ends before its policies are read back, for a signal or a failed command, puts the old ones back.
+# A run that ends before its policies are read back, for a signal or a failed command, puts the old ones back. twice: a second signal comes between the two renames of the way
+# back; it goes to the child too, as a Ctrl-C does (bash goes on after a SIGINT that its child survived).
 ended_run_leaves_old_policies() {
     fresh
     run_script "$STAGE" || return 1
@@ -564,6 +565,7 @@ ended_run_leaves_old_policies() {
         signal) hook 'kill -TERM "$PPID"'; ! CHANGE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
         exchange) hook 'kill -TERM "$PPID"'; ! EXCHANGE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
         command) touch "$STUB/daemon-reload-fails"; ! run_script "$STAGE" || return 1 ;;
+        twice-*) hook "kill -${1#twice-} \"\$PPID\" \"\$\$\""; ! CHANGE="$HARNESS/hook" RESTORE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
     esac
     [ "$before" = "$(config_state)" ] && [ "$(restarts)" -eq 1 ] && [ ! -e "$MARKER" ] && no_work_left
 }
@@ -579,6 +581,17 @@ ended_way_back_leaves_old_policies() {
     rm -f "$HARNESS/signalled"
     hook "[ -e '$HARNESS/signalled' ] || { : >'$HARNESS/signalled'; kill -TERM \"\$PPID\"; }"
     ! RESTORE="$HARNESS/hook" run_script "$STAGE" && [ -e "$HARNESS/signalled" ] && [ "$before" = "$(config_state)" ] && [ "$(restarts)" -eq 2 ] && [ ! -e "$MARKER" ] && no_work_left
+}
+
+# The second line of the name is a policy of the stage: a comparison line by line takes the file for a known one.
+policy_with_newline_named() {
+    fresh
+    run_script "$STAGE" || return 1
+    local known
+    known="$(find "$STAGE/policies" -name '*.yaml' -printf '%f\n' | sort | head -n 1)"
+    printf 'x\n' >"$POLICIES/mine"$'\n'"$known"
+    run_script "$STAGE" && grep -qF "tetragon-policies/\$'mine\\n$known' is not in the stage: removed" "$OUT" && [ "$(grep -c 'is not in the stage' "$OUT")" -eq 1 ] &&
+        diff -r "$POLICIES" "$AGENT_DIR/file-integrity/policies"
 }
 
 policies_named_are_capped() {
@@ -1440,6 +1453,8 @@ run_checks() {
     expect "a rerun that finds a policy lost by the daemon restarts it and says so" rerun_finds_a_lost_policy
     expect "a first run killed before the section gets it from the next one" killed_first_run_gets_its_section
     for kind in signal exchange command; do expect "a run ended before the read-back ($kind) puts the old policies back" ended_run_leaves_old_policies "$kind"; done
+    for kind in twice-TERM twice-INT twice-HUP; do expect "a second signal while the old policies go back ($kind) loses none" ended_run_leaves_old_policies "$kind"; done
+    expect "a policy whose name holds a newline and a name of the stage is named" policy_with_newline_named
     expect "a run ended while it puts the old policies back finishes it" ended_way_back_leaves_old_policies
     expect "a failure after a run killed between the renames says that monitoring is off" killed_run_then_failure_is_off
     expect "an update whose listing holds raw text goes back and prints it inert" update_goes_back raw 'ostyr-?[31mfimy-homelab enabled'
@@ -1809,6 +1824,10 @@ run_mutants() {
     mutant ended_run_keeps_new_policies '/^    if \[ "\$unproven" -eq 1 \]; then restore_policies; fi/d' ended_run_leaves_old_policies signal
     mutant stopped_daemon_keeps_new_policies '/^    if \[ "\$unproven" -eq 1 \]; then restore_policies; fi/d' stopped_daemon_leaves_old_policies
     mutant lost_policy_keeps_marker '/^go_back\(\)/,/^\}/{ /rm -f -- "\$MARKER"/d }' rerun_finds_a_lost_policy
+    mutant second_signal_heard "/^    trap '' TERM INT HUP$/d" ended_run_leaves_old_policies twice-TERM
+    mutant second_interrupt_heard "s/^    trap '' TERM INT HUP$/    trap '' TERM HUP/" ended_run_leaves_old_policies twice-INT
+    mutant second_hangup_heard "s/^    trap '' TERM INT HUP$/    trap '' TERM INT/" ended_run_leaves_old_policies twice-HUP
+    mutant names_compared_by_line 's/^        echo (.* is not in the stage: removed")$/        grep -qxF -e "$name" "$work_dir\/names" || echo \1/' policy_with_newline_named
     mutant marker_kept_by_new_policies '/^    if ! is_present "\$POLICY_DIR"/,/^    fi/{ /rm -f/d }; s/placed=1; else rm -f -- "\$MARKER"; fi/placed=1; fi/' killed_run_loads_new_policies exchanged
     mutant marker_kept_by_new_table 's/placed=1; else rm -f -- "\$MARKER"; fi/placed=1; fi/' killed_table_change_has_no_marker
     mutant restart_before_exchange 's/^        exchange_policies$/        "$SYSTEMCTL" restart "$UNIT_NAME"; exchange_policies/; s/^        restart_and_read \|\| go_back$/        read_back || go_back/' update_goes_back missing 'missing or unexpected: '
