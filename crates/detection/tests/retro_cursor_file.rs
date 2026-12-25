@@ -5,9 +5,9 @@ mod types;
 
 
 use detection::error::CursorError;
-use detection::retro_cursor::{upsert_entry, CursorEntry, RetroCursors};
+use detection::retro_cursor::{upsert_entry, CursorEntry, RetroCursors, CURSOR_FILE};
 use detection::retro_cursor_file::{
-    load_cursors_at, new_name, remove_stale, rename_at, save_cursors_at, save_cursors_with, sync_dir_at, CURSOR_FILE, NEW_FILE_MODE,
+    load_cursors_at, new_name, remove_stale, rename_at, save_cursors_at, save_cursors_with, sync_dir_at, NEW_FILE_MODE,
 };
 use detection::state_dir::open_state_dir;
 use std::fs::{self, File};

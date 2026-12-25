@@ -6,6 +6,7 @@ use crate::model::{
     EXCEPTIONS_REPORT_SECONDS, HOST_FIELD, LOSS_REPORT_SECONDS, NANOS_PER_MILLI, SHARES_PER_BATCH, USER_FIELD,
 };
 use crate::pg::{dedupe_input, entity_refused, screen_records};
+use crate::retro_cursor::CURSOR_FILE;
 use crate::retro_step::MILLIS_PER_SECOND;
 use crate::share::{names_of, share_out};
 use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SourcedAlert, SuppressedCounts};
@@ -21,8 +22,11 @@ use siem_ingest::batcher::{backoff_delay, system_clock};
 use siem_ingest::heartbeat::note;
 use siem_ingest::model::{Document, PullCounts};
 use siem_ingest::types::SinkFn;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,15 +34,28 @@ use std::time::{Duration, Instant};
 use stream_correlation::checkpoint::{load_checkpoint, save_checkpoint};
 use stream_correlation::cli::EVENT_ID_FIELD;
 use stream_correlation::engine::{new_engine, snapshot, step_received, Engine};
+use stream_correlation::error::CorrelationError;
 use stream_correlation::field::{lookup, scalar_text};
 use stream_correlation::ruleset::RuleSet;
 use stream_correlation::trim::{trim_state, WindowBudget, WINDOW_BUDGET};
 use stream_correlation::window::{lower_future_hits, Alert, Counters, State};
 use time::OffsetDateTime;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 
 pub const PERMANENT_SQLSTATE_CLASSES: [&str; 2] = ["22", "23"];
+
+
+pub const CHECKPOINT_SUFFIX: &str = ".json";
+
+
+pub const UNREADABLE: &str = "unreadable";
+
+
+pub const CORRUPT: &str = "corrupt";
+
+
+pub const OTHER_VERSION: &str = "other version";
 
 
 pub fn new_detector(
@@ -75,6 +92,7 @@ pub fn new_detector(
         loss_timing,
         wall: system_clock,
         lost_events: Mutex::new(LostEvents::default()),
+        unopened: Arc::new(Mutex::new(BTreeSet::new())),
     }
 }
 
@@ -86,7 +104,73 @@ pub fn valid_tenant(tenant: &str) -> bool {
 
 
 pub fn checkpoint_path(directory: &Path, tenant: &str) -> PathBuf {
-    directory.join(format!("{tenant}.json"))
+    directory.join(format!("{tenant}{CHECKPOINT_SUFFIX}"))
+}
+
+
+/// A fixed word for why a checkpoint was refused: its error repeats the file.
+pub fn unopened_kind(error: &CorrelationError) -> &'static str {
+    match error {
+        CorrelationError::CheckpointVersion { .. } => OTHER_VERSION,
+        CorrelationError::CheckpointIo { source, .. } if source.kind() != io::ErrorKind::InvalidData => UNREADABLE,
+        _ => CORRUPT,
+    }
+}
+
+
+/// Keeps a tenant whose saved state could not be opened, told once when it enters; the heartbeat stops while there is one.
+pub fn note_unopened(detector: &Detector, tenant: &str, kind: &str) {
+    let mut unopened = detector.unopened.lock().unwrap_or_else(PoisonError::into_inner);
+    if unopened.len() < detector.max_tenants && unopened.insert(tenant.to_owned()) {
+        let path = checkpoint_path(&detector.checkpoint_dir, tenant).display().to_string();
+        error!(tenant, kind, path, "saved state cannot be opened, this tenant is not judged");
+    }
+}
+
+
+/// Forgets a tenant whose state opened, told once when it was kept.
+pub fn note_opened(detector: &Detector, tenant: &str) {
+    if detector.unopened.lock().unwrap_or_else(PoisonError::into_inner).remove(tenant) {
+        info!(tenant, "saved state opened, this tenant is judged again");
+    }
+}
+
+
+/// The tenant's saved windows, `None` at a first start; a refusal keeps the tenant and gives its kind only.
+pub fn load_state(detector: &Detector, tenant: &str) -> Result<Option<State>, DetectionError> {
+    load_checkpoint(&checkpoint_path(&detector.checkpoint_dir, tenant)).map_err(|refused| {
+        let kind = unopened_kind(&refused);
+        note_unopened(detector, tenant, kind);
+        DetectionError::StateUnopened { kind }
+    })
+}
+
+
+/// The tenant a file of the checkpoint directory belongs to; the cursors of the retro thread are no tenant's.
+pub fn tenant_of_file(path: &Path) -> Option<&str> {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| *name != CURSOR_FILE)
+        .and_then(|name| name.strip_suffix(CHECKPOINT_SUFFIX))
+        .filter(|tenant| valid_tenant(tenant))
+}
+
+
+fn files_in(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(directory)?.map(|entry| entry.map(|found| found.path())).collect()
+}
+
+
+/// Reads every saved state once at the start, so a bad one is told before its tenant's first event. No engine is kept: a tenant that left would take the place of a new one.
+pub fn check_saved_states(detector: &Detector) {
+    match files_in(&detector.checkpoint_dir) {
+        Ok(paths) => paths.iter().filter_map(|path| tenant_of_file(path)).for_each(|tenant| {
+            if let Err(error) = load_state(detector, tenant) {
+                debug!(%error, "saved state refused at the start");
+            }
+        }),
+        Err(error) => warn!(%error, "saved states not checked at the start"),
+    }
 }
 
 
@@ -106,7 +190,7 @@ pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, Dete
     } else if engines.len() >= detector.max_tenants {
         Err(DetectionError::TooManyTenants { max: detector.max_tenants })
     } else {
-        let restored = load_checkpoint(&checkpoint_path(&detector.checkpoint_dir, tenant))?;
+        let restored = load_state(detector, tenant)?;
         let had_checkpoint = restored.is_some();
         debug!(had_checkpoint, "tenant engine started, no checkpoint means a first start");
         let mut state = restored.unwrap_or_else(State::default);
@@ -116,6 +200,7 @@ pub fn engine_for(detector: &Detector, tenant: &str) -> Result<Arc<Engine>, Dete
         warn_lost(tenant, &losses_between(&saved, &state.counters));
         let engine = Arc::new(new_engine(Arc::clone(&detector.rules), state));
         engines.insert(tenant.to_owned(), Arc::clone(&engine));
+        note_opened(detector, tenant);
         Ok(engine)
     }
 }

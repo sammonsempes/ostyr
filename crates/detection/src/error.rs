@@ -77,6 +77,8 @@ pub enum DetectionError {
     InvalidTenant,
     #[error("more than {max} tenants")]
     TooManyTenants { max: usize },
+    #[error("the tenant's saved state cannot be opened: {kind}")]
+    StateUnopened { kind: &'static str },
     #[error(transparent)]
     StateDir(#[from] StateDirError),
     #[error(transparent)]

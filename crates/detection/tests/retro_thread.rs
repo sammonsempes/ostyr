@@ -15,8 +15,8 @@ use detection::model::{AlertRecord, PgStore, RetroAdapters, RetroParts, RetroSer
 use detection::pg::open_pg_store;
 use detection::pg::refuse_reconnect;
 use detection::retro::{RetroEvent, RetroIds, RetroOutcome, RetroQuery, RetroSettings, MAX_EXECUTION_SECONDS};
-use detection::retro_cursor::{CursorEntry, RetroCursors};
-use detection::retro_cursor_file::{load_cursors_at, save_cursors_at, CURSOR_FILE};
+use detection::retro_cursor::{CursorEntry, RetroCursors, CURSOR_FILE};
+use detection::retro_cursor_file::{load_cursors_at, save_cursors_at};
 use detection::retro_round::{RetroState, MAX_RETRO_RULES};
 use detection::retro_start::{finish_retro, read_window, real_adapters, start_retro};
 use detection::retro_thread::{

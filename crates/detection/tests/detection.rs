@@ -7,6 +7,8 @@ mod fake;
 mod nats_stub;
 #[path = "postgres/types.rs"]
 mod types;
+#[cfg(unix)]
+mod unopened_state;
 
 
 use alerts::entity::{entity_text, EntityText, MAX_ENTITY_SOURCE_CHARS};
@@ -772,7 +774,10 @@ fn a_corrupt_checkpoint_refuses_the_tenant_and_a_failed_save_stays_dirty() -> Te
     assert!(!gear.detector.dirty.load(Ordering::SeqCst));
     checkpoint_if_dirty(&gear.detector);
     fs::write(checkpoint_path(&bench.dir.path().join("checkpoints"), "z"), "not a checkpoint")?;
-    assert!(matches!(engine_for(&gear.detector, "z"), Err(DetectionError::Correlation(_))));
+    assert!(matches!(
+        engine_for(&gear.detector, "z"),
+        Err(DetectionError::StateUnopened { kind: "corrupt" })
+    ));
     assert!(detect_batch(&gear.detector, "z", &documents(&[whoami("z1", 0)])).is_err());
     Ok(())
 }
@@ -4202,6 +4207,7 @@ fn beating_at(path: Option<PathBuf>, clock: &Arc<AtomicU64>, ended: Option<Arc<A
         touch: core_config::heartbeat::beat,
         record: Arc::new(Mutex::new(core_config::heartbeat::round_start())),
         retro_ended: ended,
+        unopened: Arc::default(),
     }
 }
 
