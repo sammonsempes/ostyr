@@ -2308,6 +2308,7 @@ dependencies = [
  "core-pg",
  "data-encoding",
  "log",
+ "oncall",
  "rcgen",
  "rustix 1.1.6",
  "rustls",

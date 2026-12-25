@@ -92,6 +92,7 @@ fn shell(id: &str, host: &str, container: &str, last_ms: i64) -> AlertRecord {
         event_ids: vec![id.to_owned()],
         dedupe: Some(dedupe_spec(&rule(), &event)),
         agent_id: None,
+        subject: Default::default(),
     }
 }
 

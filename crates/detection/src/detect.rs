@@ -9,7 +9,8 @@ use crate::pg::{dedupe_input, entity_refused, screen_records};
 use crate::retro_cursor::CURSOR_FILE;
 use crate::retro_step::MILLIS_PER_SECOND;
 use crate::share::{names_of, share_out};
-use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SourcedAlert, SuppressedCounts};
+use crate::subject::subject_of;
+use crate::types::{AlertSinkFn, EngineMap, KindCounts, LossMap, SourcedAlert, Subject, SuppressedCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use core_config::heartbeat::StoreName;
@@ -233,15 +234,29 @@ pub fn process_with(engine: &Engine, rules: &RuleSet, event_id: &str, received: 
 }
 
 
-/// The agent an alert names: the certificate that sent its only event. An alert of several events names none: its last sender may not be the others'.
-pub fn agent_of(alert: &Alert, event_id: &str, sender: Option<&str>) -> Option<String> {
-    sender
-        .filter(|_| alert.event_ids.iter().all(|counted| counted == event_id))
-        .map(str::to_owned)
+/// True when the event being judged is the only one of the alert.
+pub fn is_only_event(alert: &Alert, event_id: &str) -> bool {
+    alert.event_ids.iter().all(|counted| counted == event_id)
 }
 
 
-/// The alerts of every document, each with its agent; a payload that is not JSON is counted and skipped (the bus adapter already refuses those). The payload's own `tenant` and `agent.id` are never read.
+/// The agent an alert names: the certificate that sent its only event. An alert of several events names none: its last sender may not be the others'.
+pub fn agent_of(alert: &Alert, event_id: &str, sender: Option<&str>) -> Option<String> {
+    sender.filter(|_| is_only_event(alert, event_id)).map(str::to_owned)
+}
+
+
+/// What an alert shows of its only event. An alert of several events shows none: which one would it be?
+pub fn subject_for(alert: &Alert, event_id: &str, event: &Value) -> Subject {
+    if is_only_event(alert, event_id) {
+        subject_of(event)
+    } else {
+        Subject::new()
+    }
+}
+
+
+/// The alerts of every document, each with its agent and its subject; a payload that is not JSON is counted and skipped (the bus adapter already refuses those). The payload's own `tenant` and `agent.id` are never read.
 pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU64) -> Vec<SourcedAlert> {
     let rules = current_config(&engine.rules);
     documents
@@ -253,7 +268,8 @@ pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU
                     .into_iter()
                     .map(|alert| {
                         let agent_id = agent_of(&alert, &event_id, document.agent_id.as_deref());
-                        (alert, agent_id)
+                        let subject = subject_for(&alert, &event_id, &event);
+                        (alert, agent_id, subject)
                     })
                     .collect()
             }
@@ -267,7 +283,7 @@ pub fn collect_alerts(engine: &Engine, documents: &[Document], invalid: &AtomicU
 }
 
 
-pub fn record_of(tenant: &str, (alert, agent_id): SourcedAlert) -> AlertRecord {
+pub fn record_of(tenant: &str, (alert, agent_id, subject): SourcedAlert) -> AlertRecord {
     AlertRecord {
         id: alert_id(tenant, &alert.rule_id, &alert.event_ids),
         tenant: tenant.to_owned(),
@@ -280,6 +296,7 @@ pub fn record_of(tenant: &str, (alert, agent_id): SourcedAlert) -> AlertRecord {
         event_ids: alert.event_ids,
         dedupe: alert.dedupe,
         agent_id,
+        subject,
     }
 }
 

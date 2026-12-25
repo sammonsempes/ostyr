@@ -210,6 +210,7 @@ pub fn bound_record(record: &AlertRecord) -> AlertRecord {
         event_ids,
         dedupe: record.dedupe.clone(),
         agent_id: record.agent_id.clone(),
+        subject: record.subject.clone(),
     }
 }
 

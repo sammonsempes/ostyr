@@ -150,6 +150,7 @@ pub fn event_record(rule: &RetroRule, tenant: &str, event: &RetroEvent) -> Alert
         event_ids: vec![event.identity.clone()],
         dedupe: None,
         agent_id: None,
+        subject: BTreeMap::new(),
     }
 }
 
@@ -169,6 +170,7 @@ pub fn loss_record(rule: &RetroRule, tenant: &str, start: i64, end: i64) -> Aler
         event_ids: vec![window_id],
         dedupe: None,
         agent_id: None,
+        subject: BTreeMap::new(),
     }
 }
 

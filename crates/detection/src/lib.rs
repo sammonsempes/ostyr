@@ -26,4 +26,5 @@ pub mod settings;
 pub mod share;
 pub mod state_dir;
 pub mod store;
+pub mod subject;
 pub mod types;
