@@ -188,7 +188,7 @@ pub fn devices(names: &[&str]) -> Behaviour {
 }
 
 
-fn detail_of(id: &str, key_value: &str, addresses: &str) -> Behaviour {
+pub fn detail_of(id: &str, key_value: &str, addresses: &str) -> Behaviour {
     let mut detail = asset_detail(id, vec![attribute("other", "192.0.2.9"), attribute(NETWORK_ADDRESSES, addresses)], false);
     if let Some(fields) = detail.as_object_mut() {
         fields.insert(

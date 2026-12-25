@@ -148,7 +148,7 @@ wait_health_script() {
 }
 
 set_mode() {
-    on_server "sudo tee $MODE_FILE <$1 >/dev/null && sudo docker kill -s HUP $(container_of crowdsec) >/dev/null"
+    on_server "sudo tee $MODE_FILE <$1 >/dev/null && sudo $COMPOSE_PATH/reload.sh crowdsec >/dev/null"
 }
 
 volume_run() {

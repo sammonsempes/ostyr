@@ -145,7 +145,7 @@ chmod 0666 "$CASES/requests"
 timeout "$READER_SECONDS" cat <>"$CASES/requests" >>"$CASES/requests.log" &
 request_reader=$!
 trap 'kill "$request_reader" 2>/dev/null' EXIT
-sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$COMPOSE\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly DOCKER=.*|readonly DOCKER=/bin/true|" \
+sed -e "s|^COMPOSE_DIR=.*|COMPOSE_DIR=\"$COMPOSE\"|" -e "s|^readonly CURL=.*|readonly CURL=$WORK/fake/curl|" -e "s|^readonly RELOAD=.*|readonly RELOAD=/bin/true|" \
     -e '/^run_feed fetch_osv /d' -e '/^run_feed fetch_kev$/d' -e '/^run_feed fetch_epss$/d' -e '/^run_feed fetch_feodo$/d' -e '/^run_feed fetch_urlhaus$/d' -e '/^run_feed fetch_threatfox$/d' "$SCRIPT" >"$RENDERED"
 chmod 0755 "$RENDERED"
 check "the lab copy runs only the otx feed" "$(grep -c '^run_feed fetch_' "$RENDERED")" 1

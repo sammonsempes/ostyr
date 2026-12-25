@@ -43,6 +43,16 @@ job_failed() {
     echo 'See "systemctl status ostyr-stack-watch.service" and "journalctl -xeu ostyr-stack-watch.service" for details.' >&2
     exit 1
 }
+kill_script() {
+    local parent="$PPID" script=""
+    for _ in 1 2 3 4; do
+        if tr '\0' ' ' <"/proc/$parent/cmdline" | grep -q 'stack-watch\.sh'; then script="$parent"; fi
+        parent="$(awk '/^PPid:/ {print $2}' "/proc/$parent/status")"
+    done
+    touch "$here/killed"
+    kill -TERM "$script"
+    exit 1
+}
 run_program() {
     local settings accepted="" serving=null
     settings="$(sed -n 's/^ExecStart=[^ ]* \([^ ]*\) .*/\1/p' "$here/sys/loaded.service")"
@@ -77,17 +87,7 @@ start)
     case "$mode" in
     hang) exec sleep 60 ;;
     norun) echo "Failed to start ostyr-stack-watch.service: Unit is refused." >&2; exit 1 ;;
-    killed)
-        parent="$PPID"
-        script=""
-        for _ in 1 2 3 4; do
-            if tr '\0' ' ' <"/proc/$parent/cmdline" | grep -q 'stack-watch\.sh'; then script="$parent"; fi
-            parent="$(awk '/^PPid:/ {print $2}' "/proc/$parent/status")"
-        done
-        kill -TERM "$script"
-        touch "$here/killed"
-        exit 1
-        ;;
+    killed) kill_script ;;
     esac
     [ "$mode" = nostate ] || run_program
     case "$mode" in
@@ -100,6 +100,7 @@ start)
     ;;
 enable)
     [ "$mode" != enablefails ] || exit 1
+    [ "$mode" != killedenable ] || [ -e "$here/killed" ] || kill_script
     unit="${!#}"
     [ -e "$here/units/$unit" ] || { echo "Failed to enable unit: Unit file $unit does not exist." >&2; exit 1; }
     before="$(read_fact enabled disabled)"
@@ -535,6 +536,11 @@ interrupted_run_leaves_the_timer_on() {
     [[ -e "$work/killed" ]] && ! grep -qF -e 'stack-watch: running' -e "$NOT_PROVED" <<<"$log" || ok=1
     timer_is_on || ok=1
     fresh
+    printf killedenable >"$work/mode"
+    log="$(run_watch)" && ok=1
+    [[ -e "$work/killed" ]] && ! grep -qF -e 'stack-watch: running' -e "$NOT_PROVED" <<<"$log" || ok=1
+    timer_is_on || { printf 'the timer is off after a run ended while it enables the timer\n' >&2; ok=1; }
+    fresh
     run_watch >/dev/null || return 1
     printf 'a newer program\n' >"$built"
     fails_with_the_timer_on racecopy 'ostyr-stack-watch could not be written' || ok=1
@@ -700,6 +706,7 @@ run_mutants() {
     run_mutant timer_not_stopped "$FIRST" 'stop_unit "$TIMER" && stop_unit "$SERVICE" || return 1' 'stop_unit "$SERVICE" || return 1'
     run_mutant stop_not_read_back "$STOPPED" 'if [ "$state" != inactive ] && [ "$state" != failed ]; then' 'if false; then'
     run_mutant no_trap "$INTERRUPTED" $'trap enable_timer EXIT\n' $'\n'
+    run_mutant trap_removed_before_enable "$INTERRUPTED" $'enable_timer || outcome=1\ntrap - EXIT\n' $'trap - EXIT\nenable_timer || outcome=1\n'
     run_mutant move_into_a_directory "$INTERRUPTED" 'mv -T "$staged" "$destination"' 'mv "$staged" "$destination"'
     run_mutant stage_left_behind "$INTERRUPTED" $'        rm -f "$staged"\n' ''
     run_mutant timer_off_after_a_failure "$OTHERS" $'refresh_and_run || outcome=1\n' $'refresh_and_run || { trap - EXIT; fail "the watch is not proved to work"; }\n'

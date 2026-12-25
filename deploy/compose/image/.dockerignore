@@ -32,8 +32,10 @@
 !ostyr-status-page
 !ostyr-sla-report
 !ostyr-vuln
+!ostyr-intel
 !synthetic-state
 !status-state
 !sla-state
 !vuln-state
+!intel-state
 !passkey-state
