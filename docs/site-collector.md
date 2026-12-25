@@ -31,6 +31,17 @@ Without `agent_spool_file` the start line is a warning (`forwarding=false`): not
 
 A forward pass follows full batches, up to 16 per second, so it keeps up with the default admission rate. The interval is measured from the end of a pass.
 
+## A damaged spool
+
+The spool is read back with a checksum on every record. When a record is unreadable (a bad sector, a file changed by hand, a segment file that is missing), the collector sends the sound records before it and then stops sending: it never guesses what the damaged part held. New lines are still received and stored, up to the size of the spool.
+
+How to see it:
+
+- `journalctl -u ostyr-site-collector@<instance>`: one warning `damaged frame at sequence N, N records before it are forwarded` (absent when the first record to send is itself the damaged one), then `forward failed kind="spool failure"` every second. Only the warning names the sequence.
+- `systemctl --failed`: `ostyr-site-collector-health@<instance>.service` fails once the heartbeat is older than 180 s.
+
+Repair: `systemctl restart ostyr-site-collector@<instance>`. The start cuts the damaged segment at the fault and sending goes on with the next segment. The lines received after the fault in the same segment (1 MiB at most) are lost, and nothing else. Restart soon: until then a full spool drops its oldest records. When it happens again, check the disk.
+
 ## Sender address (`host.ip`)
 
 Every syslog, NetFlow and SNMP trap event carries `host.ip`: a one-element array holding the source address of the datagram as the socket reported it (an IPv4-mapped IPv6 address is written as IPv4 text). A syslog event keeps `host.name` as the claim of the message; the address is the sender. A NetFlow event keeps `source.ip` as the traffic source and names the exporter in `host.ip` (ECS would use `observer.ip`; no schema change is made because a new column does not reach an upgraded install). A UDP source address can be spoofed by a sender on the same network segment: it is "the datagram's source address", not an authenticated identity.

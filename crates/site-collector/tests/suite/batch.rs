@@ -276,6 +276,25 @@ fn the_records_before_a_damaged_frame_leave_once_then_every_pass_fails_until_a_r
 
 
 #[test]
+fn one_sound_record_before_a_damaged_frame_leaves_too() -> TestResult {
+    let mut fixture = fixture()?;
+    damage(&fixture, 1)?;
+    let (first, logged) = captured(|| pass(&mut fixture, ALL));
+    assert_eq!(first?.forwarded, 1);
+    assert_eq!(
+        logged.matches("damaged frame at sequence 1, 1 records before it are forwarded").count(),
+        1,
+        "{logged}"
+    );
+    assert_eq!(cursor(&fixture)?, 1);
+    assert!(matches!(pass(&mut fixture, ALL), Err(ForwardError::Spool(SpoolError::Corrupt(1)))));
+    assert_eq!(cursor(&fixture)?, 1);
+    assert_eq!(forwarded(&fixture)?, [0]);
+    Ok(())
+}
+
+
+#[test]
 fn a_damaged_first_frame_is_the_error_at_once() -> TestResult {
     let mut fixture = fixture()?;
     damage(&fixture, 0)?;
