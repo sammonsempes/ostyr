@@ -164,6 +164,19 @@ fn a_group_gives_back_the_room_of_its_expired_hits_and_of_those_the_budget_cut()
 
 
 #[test]
+fn a_group_with_half_as_much_room_again_gives_it_back() -> TestResult {
+    let mut roomy = Vec::with_capacity(HUNDRED + HUNDRED / TWO);
+    roomy.extend(hits(HUNDRED));
+    assert!((HUNDRED + 1..TWO * HUNDRED).contains(&roomy.capacity()));
+    let mut groups = GroupMap::from([("roomy".to_string(), roomy)]);
+    let budget = map_bytes(&groups);
+    trim_groups(&mut groups, budget, &mut Counters::default());
+    assert_eq!(room(&groups, "roomy"), Some((HUNDRED, HUNDRED)));
+    Ok(())
+}
+
+
+#[test]
 fn each_map_of_each_rule_has_its_own_budget() -> TestResult {
     let map = || GroupMap::from([("a".to_string(), hits(EIGHT))]);
     let weight = map_bytes(&map());

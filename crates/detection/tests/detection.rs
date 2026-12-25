@@ -25,7 +25,7 @@ use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use detection::detect::{
     checkpoint_if_dirty, checkpoint_path, clock_ms, collect_alerts, commit_in_place, detect_batch, detection_sink, engine_for, identity_of,
-    is_permanent, new_detector, received_ms, record_of, restore_state, save_all, valid_tenant, warn_lost,
+    is_permanent, new_detector, received_ms, record_of, restore_state, save_all, sum_losses, valid_tenant, warn_lost,
 };
 use detection::error::{DetectionError, SinkError};
 #[cfg(unix)]
@@ -88,7 +88,7 @@ use time::OffsetDateTime;
 use tokio::runtime::{Builder, Runtime};
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
-use types::Handler;
+use types::{Handler, LoopEnd};
 
 
 const TWO: usize = 2;
@@ -107,6 +107,19 @@ const CLOCK_READINGS: usize = 1_000_000;
 
 
 const LONG_NAME: usize = 300;
+
+
+const KINDS: usize = 7;
+
+
+/// Fourteen distinct numbers, no sum of two kinds alike.
+const HELD: [u64; KINDS] = [1, 2, 3, 4, 5, 6, 7];
+
+
+const LOST: [u64; KINDS] = [100, 200, 300, 400, 500, 600, 700];
+
+
+const SUMS: [u64; KINDS] = [101, 202, 303, 404, 505, 606, 707];
 
 
 const SMALL_BUDGET_BYTES: usize = 8_192;
@@ -1841,10 +1854,13 @@ fn late_ahead_and_unstamped_events_are_told_once_a_minute_with_their_sum() -> Te
 }
 
 
-/// The lines of the loop the service runs, over one cycle per batch, none for a silent bus; each cycle ends `seconds` after the start.
-fn lines_of_the_loop(cycles: &[(&[usize], u64)]) -> Result<Vec<Vec<String>>, Box<dyn Error + Send + Sync>> {
+/// What the loop the service runs says and returns, over one cycle per batch of each tenant, none for a silent bus; each cycle ends `seconds` after the start, and `blocked` leaves a file in place of the checkpoint directory.
+fn told_and_saved(cycles: &[(&[usize], u64)], tenants: &'static [&str], blocked: bool) -> Result<LoopEnd, Box<dyn Error + Send + Sync>> {
     let bench = never_bench("")?;
-    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let checkpoints = bench.dir.path().join("checkpoints");
+    if !blocked {
+        fs::create_dir_all(&checkpoints)?;
+    }
     let mut gear = default_gear(&bench);
     let clock = held_clock(&mut gear.detector);
     let detector = Arc::new(gear.detector);
@@ -1856,9 +1872,14 @@ fn lines_of_the_loop(cycles: &[(&[usize], u64)]) -> Result<Vec<Vec<String>>, Box
     let wiring = Wiring {
         fetch: Box::new(move |_| {
             let (rounds, seconds) = plan.get(next.fetch_add(1, Ordering::SeqCst)).ok_or("no cycle planned")?;
-            rounds
-                .iter()
-                .try_for_each(|round| detect_batch(&feeding, "a", &[stored(&far(&whoami(&format!("far{round}"), 0)), 0)?]))?;
+            tenants.iter().try_for_each(|tenant| {
+                rounds
+                    .iter()
+                    .try_for_each(|round| detect_batch(&feeding, tenant, &[stored(&far(&whoami(&format!("far{round}"), 0)), 0)?]))
+            })?;
+            if blocked {
+                fs::write(&checkpoints, "")?;
+            }
             clock.store(*seconds, Ordering::SeqCst);
             tracing::warn!("cycle over");
             fetched.fetch_add(1, Ordering::SeqCst);
@@ -1872,24 +1893,35 @@ fn lines_of_the_loop(cycles: &[(&[usize], u64)]) -> Result<Vec<Vec<String>>, Box
     let mut pipeline = detection_pipeline(Arc::clone(&bench.ingest), Arc::clone(&detector), wiring, (fixed_clock, no_sleep));
     let planned = cycles.len();
     let stop = Box::new(move || ended.load(Ordering::SeqCst) >= planned);
+    let mut outcome = Err(DetectionError::InvalidTenant);
     let told = captured_logs(|| {
-        assert_eq!(run_detection(&mut pipeline, detector, stop)?.fetch_failures, 0);
+        outcome = run_detection(&mut pipeline, detector, stop);
         Ok(())
     })?;
-    Ok(told.split("cycle over").map(mistimed_lines).collect())
+    Ok((outcome, told.split("cycle over").map(mistimed_lines).collect()))
+}
+
+
+fn lines_of_the_loop(cycles: &[(&[usize], u64)], tenants: &'static [&str]) -> Result<Vec<Vec<String>>, Box<dyn Error + Send + Sync>> {
+    let (outcome, lines) = told_and_saved(cycles, tenants, false)?;
+    assert_eq!(outcome?.fetch_failures, 0);
+    Ok(lines)
 }
 
 
 #[test]
 fn what_a_silent_tenant_holds_back_is_told_by_the_loop_when_the_minute_ends_and_once() -> TestResult {
     let minute = LOSS_REPORT_SECONDS;
-    let told = lines_of_the_loop(&[
-        (&[0], 0),
-        (&[1, TWO], minute - 1),
-        (&[], minute),
-        (&[], minute + minute),
-        (&[], minute + minute),
-    ])?;
+    let told = lines_of_the_loop(
+        &[
+            (&[0], 0),
+            (&[1, TWO], minute - 1),
+            (&[], minute),
+            (&[], minute + minute),
+            (&[], minute + minute),
+        ],
+        &["a"],
+    )?;
     let line = |ahead: usize| vec![format!("\"a\" ahead={ahead}")];
     assert_eq!(told, [line(1), vec![], vec![], line(TWO), vec![], vec![]]);
     Ok(())
@@ -1898,8 +1930,46 @@ fn what_a_silent_tenant_holds_back_is_told_by_the_loop_when_the_minute_ends_and_
 
 #[test]
 fn what_is_held_back_is_told_when_the_loop_stops_before_the_minute_ends() -> TestResult {
-    let told = lines_of_the_loop(&[(&[0], 0), (&[1, TWO, THREE], 1)])?;
+    let told = lines_of_the_loop(&[(&[0], 0), (&[1, TWO, THREE], 1)], &["a"])?;
     assert_eq!(told, [vec!["\"a\" ahead=1".to_owned()], vec![], vec!["\"a\" ahead=3".to_owned()]]);
+    Ok(())
+}
+
+
+#[test]
+fn two_silent_tenants_are_both_told_when_the_minute_ends_and_both_at_the_stop() -> TestResult {
+    let minute = LOSS_REPORT_SECONDS;
+    let told = lines_of_the_loop(&[(&[0], 0), (&[1, TWO], 1), (&[], minute), (&[THREE], minute)], &["a", "b"])?;
+    let both = |ahead: usize| vec![format!("\"a\" ahead={ahead}"), format!("\"b\" ahead={ahead}")];
+    assert_eq!(told, [both(1), vec![], vec![], both(TWO), both(1)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_loop_that_stops_on_a_checkpoint_it_cannot_write_returns_the_error_and_still_tells_the_loss() -> TestResult {
+    let (outcome, told) = told_and_saved(&[(&[0], 0), (&[1], 1)], &["a"], true)?;
+    assert!(matches!(outcome, Err(DetectionError::Correlation(_))), "{outcome:?}");
+    let line = vec!["\"a\" ahead=1".to_owned()];
+    assert_eq!(told, [line.clone(), vec![], line]);
+    Ok(())
+}
+
+
+#[test]
+fn two_losses_are_added_kind_by_kind() -> TestResult {
+    let losses = |[dropped_groups, dropped_events, trimmed_groups, trimmed_hits, late, ahead, unstamped]: [u64; KINDS]| Losses {
+        dropped_groups,
+        dropped_events,
+        trimmed_groups,
+        trimmed_hits,
+        late,
+        ahead,
+        unstamped,
+    };
+    let held = losses(HELD);
+    let lost = losses(LOST);
+    assert_eq!(sum_losses(&held, &lost), losses(SUMS));
     Ok(())
 }
 
