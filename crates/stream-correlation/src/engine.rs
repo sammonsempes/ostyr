@@ -2,7 +2,9 @@ use crate::base::base_matches;
 use crate::correlation::{CorrelationRule, Kind};
 use crate::dedupe::dedupe_spec;
 use crate::exceptions::suppress;
-use crate::field::{entity_text, event_time_ms, field_texts, group_key, HOST_FIELD, USER_FIELD, VALUE_SEPARATOR};
+use crate::field::{
+    bounded_text, entity_text, event_time_ms, field_texts, group_values, is_over_bound, GROUP_SEPARATOR, HOST_FIELD, USER_FIELD, VALUE_SEPARATOR,
+};
 use crate::ruleset::RuleSet;
 use crate::window::{
     build_alert, holds, observe, sweep_idle, Alert, Counters, DedupeSpec, Hit, RuleState, State, Verdict, LATENESS_MS, MAX_GROUPS_PER_RULE,
@@ -68,8 +70,18 @@ pub fn is_far_behind(earlier_ms: i64, later_ms: i64) -> bool {
 
 fn hit_value(rule: &CorrelationRule, event: &Value) -> Option<Option<String>> {
     match &rule.kind {
-        Kind::ValueCount { field, .. } => field_texts(event, field).map(|texts| Some(texts.join(VALUE_SEPARATOR))),
+        Kind::ValueCount { field, .. } => field_texts(event, field).map(|texts| Some(bounded_text(texts.join(VALUE_SEPARATOR)))),
         _ => Some(None),
+    }
+}
+
+
+/// The entity a hit carries for the alert; none when the rule groups by the field, whose value the key holds.
+fn hit_entity(rule: &CorrelationRule, event: &Value, field: &str) -> Option<String> {
+    if rule.group_by.iter().any(|grouped| grouped == field) {
+        None
+    } else {
+        entity_text(event, field).map(bounded_text)
     }
 }
 
@@ -87,6 +99,7 @@ struct RuleHit {
     group: String,
     hit: Hit,
     dedupe: Option<DedupeSpec>,
+    cut: bool,
 }
 
 
@@ -99,24 +112,35 @@ fn hit_of(rule: &CorrelationRule, observation: &Observation) -> Option<RuleHit> 
         .filter(|(_, base)| observation.matched.get(**base).is_some_and(|flag| *flag))
         .map(|(position, _)| position)
         .collect();
-    let key = if positions.is_empty() {
+    let grouped = if positions.is_empty() {
         None
     } else {
-        group_key(observation.event, &rule.group_by)
+        group_values(observation.event, &rule.group_by)
     };
     let measured = hit_value(rule, observation.event);
-    key.zip(measured).map(|(group, value)| RuleHit {
-        group,
-        hit: Hit {
-            timestamp_ms: time_used(observation.stated_ms, observation.received_ms),
-            received_ms: observation.received_ms,
-            event_id: observation.event_id.to_string(),
-            rules: positions,
-            value,
-            host_name: entity_text(observation.event, HOST_FIELD),
-            user_name: entity_text(observation.event, USER_FIELD),
-        },
-        dedupe: rule.dedupe.as_ref().map(|dedupe| dedupe_spec(dedupe, observation.event)),
+    grouped.zip(measured).map(|(values, value)| {
+        let host_name = hit_entity(rule, observation.event, HOST_FIELD);
+        let user_name = hit_entity(rule, observation.event, USER_FIELD);
+        let cut = values
+            .iter()
+            .chain(&value)
+            .chain(&host_name)
+            .chain(&user_name)
+            .any(|text| is_over_bound(text));
+        RuleHit {
+            group: values.join(GROUP_SEPARATOR),
+            hit: Hit {
+                timestamp_ms: time_used(observation.stated_ms, observation.received_ms),
+                received_ms: observation.received_ms,
+                event_id: observation.event_id.to_string(),
+                rules: positions,
+                value,
+                host_name,
+                user_name,
+            },
+            dedupe: rule.dedupe.as_ref().map(|dedupe| dedupe_spec(dedupe, observation.event)),
+            cut,
+        }
     })
 }
 
@@ -138,7 +162,7 @@ fn judge_hit(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut Cou
         .hit
         .received_ms
         .is_some_and(|received| is_far_behind(found.hit.timestamp_ms, received));
-    let RuleHit { group, hit, dedupe } = &found;
+    let RuleHit { group, hit, dedupe, .. } = &found;
     let live = observe(
         rule,
         &mut windows.groups,
@@ -163,7 +187,7 @@ fn judge_hit(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut Cou
 
 
 fn observe_late(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut Counters, found: &RuleHit) -> Verdict {
-    let RuleHit { group, hit, dedupe } = found;
+    let RuleHit { group, hit, dedupe, .. } = found;
     observe(
         rule,
         &mut windows.late,
@@ -176,17 +200,24 @@ fn observe_late(rule: &CorrelationRule, windows: &mut RuleState, counters: &mut 
 }
 
 
-/// Judges the event under every rule it gives a hit; `late` counts it once when a rule could not use it, `ahead` once when its date was lowered, `repeated` once when a window already held it.
+/// Judges the event under every rule it gives a hit; `late` counts it once when a rule could not use it, `ahead` once when its date was lowered, `repeated` once when a window already held it, `cut_texts` once when a text was cut.
 fn judge_event(state: &mut State, rules: &RuleSet, observation: &Observation) -> Vec<Alert> {
     let State {
         rules: rule_states,
         counters,
         ..
     } = state;
-    let verdicts: Vec<Verdict> = rules
+    let found: Vec<(&CorrelationRule, RuleHit)> = rules
         .correlations
         .iter()
-        .filter_map(|rule| hit_of(rule, observation).map(|found| judge_hit(rule, rule_states.entry(rule.id.clone()).or_default(), counters, found)))
+        .filter_map(|rule| hit_of(rule, observation).map(|hit| (rule, hit)))
+        .collect();
+    if found.iter().any(|(_, hit)| hit.cut) {
+        counters.cut_texts = counters.cut_texts.saturating_add(1);
+    }
+    let verdicts: Vec<Verdict> = found
+        .into_iter()
+        .map(|(rule, hit)| judge_hit(rule, rule_states.entry(rule.id.clone()).or_default(), counters, hit))
         .collect();
     let used_ms = time_used(observation.stated_ms, observation.received_ms);
     if !verdicts.is_empty() && is_far_behind(used_ms, observation.stated_ms) {

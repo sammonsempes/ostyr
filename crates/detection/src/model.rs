@@ -1,6 +1,7 @@
 use crate::retro::RetroSettings;
 use crate::types::{
-    AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, KindCounts, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn, SharedStopFn, SleepFn, StateDir,
+    AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, InstantFn, KindCounts, LossMap, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn, SharedStopFn,
+    SleepFn, StateDir,
 };
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
@@ -16,7 +17,8 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use stream_correlation::level::Level;
 use stream_correlation::ruleset::RuleSet;
-use stream_correlation::window::DedupeSpec;
+use stream_correlation::trim::WindowBudget;
+use stream_correlation::window::{Counters, DedupeSpec};
 use tokio::runtime::Runtime;
 use tokio_postgres::Client;
 
@@ -37,6 +39,10 @@ pub const RETRO_REQUEST_ID: &str = "detection-retro-reload";
 
 
 pub const DEDUPE_REFUSED_KIND: &str = "dedupe_refused";
+
+
+/// One tenant's window losses are told at most once in this time, with their sum.
+pub const LOSS_REPORT_SECONDS: u64 = 60;
 
 
 pub const EXCEPTIONS_REPORT_SECONDS: u64 = 60;
@@ -250,6 +256,23 @@ pub enum AlertStore {
 }
 
 
+/// What the windows lost between two readings of a tenant's counters: to the count caps, then to the memory budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Losses {
+    pub dropped_groups: u64,
+    pub dropped_events: u64,
+    pub trimmed_groups: u64,
+    pub trimmed_hits: u64,
+}
+
+
+/// When a tenant's losses were last told, and its counters then.
+pub struct LossReport {
+    pub at: Option<Instant>,
+    pub counters: Counters,
+}
+
+
 /// One engine per tenant over the shared rule set, so windows never mix tenants; `commit` stores the alerts of a batch.
 pub struct Detector {
     pub rules: Arc<ReloadEngine<RuleSet>>,
@@ -269,6 +292,9 @@ pub struct Detector {
     pub dirty: AtomicBool,
     pub suppressed_logged: AtomicU64,
     pub exceptions_reported: Mutex<Option<Instant>>,
+    pub budget: WindowBudget,
+    pub now: Box<InstantFn>,
+    pub losses_told: Mutex<LossMap>,
 }
 
 

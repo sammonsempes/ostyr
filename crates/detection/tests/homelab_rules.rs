@@ -15,6 +15,7 @@ use stream_correlation::engine::step_received;
 use stream_correlation::field::event_time_ms;
 use stream_correlation::pack_reload::load_pack;
 use stream_correlation::ruleset::{parse_ruleset, RuleSet};
+use stream_correlation::trim::{trim_state, WindowBudget};
 use stream_correlation::types::RuleTexts;
 use stream_correlation::window::{Alert, State};
 use tempfile::{tempdir_in, TempDir};
@@ -115,6 +116,15 @@ correlation:
     - source.ip
   timespan: 10m
 ";
+
+
+const OTHER_HOSTS: usize = 12;
+
+
+const THOUSAND: usize = 1_000;
+
+
+const FLOOD_BUDGET_BYTES: usize = 16_384;
 
 
 const CONTAINER: &str = r#","container":{"id":"c0ffee","runtime":"docker"}"#;
@@ -641,5 +651,45 @@ fn a_guess_delivered_twice_needs_its_five_refusals_and_gives_one_alert_id() -> T
     assert_eq!((whole.len(), whole.iter().collect::<BTreeSet<_>>().len()), (PAIR, 1));
     let sprayed = alert_ids_of_a_case_given_twice(&rules, "ssh-password-refused-seen", &refusals(REFUSALS / PAIR))?;
     assert_eq!(sprayed, Vec::<String>::new());
+    Ok(())
+}
+
+
+/// Five or more refusals of `victim` in a flood that weighs far over the budget, then the right password, as detection trims after each batch.
+fn guess_in_a_flood(refused: usize, other_hosts: usize) -> Result<(Vec<String>, State), TestError> {
+    let rules = several_events_rules()?;
+    let budget = WindowBudget {
+        live: FLOOD_BUDGET_BYTES,
+        late: FLOOD_BUDGET_BYTES,
+    };
+    let mut state = State::default();
+    let refusal: Value = serde_json::from_str(&login("failure"))?;
+    (0..refused).for_each(|i| {
+        step_received(&mut state, &rules, &format!("victim-{i}"), Some(EVENT_MS), &refusal);
+    });
+    (0..other_hosts).try_for_each(|host| -> TestResult {
+        let sent: Value = serde_json::from_str(&login("failure").replace("\"h1\"", &format!("\"other{host}\"")))?;
+        (0..REFUSALS - 1).for_each(|i| {
+            step_received(&mut state, &rules, &format!("other-{host}-{i}"), Some(EVENT_MS), &sent);
+        });
+        Ok(())
+    })?;
+    trim_state(&mut state, budget);
+    let accepted: Value = serde_json::from_str(&login("success"))?;
+    let fired = step_received(&mut state, &rules, "victim-in", Some(EVENT_MS + SECOND_MS), &accepted);
+    let guessed = fired.into_iter().filter(|alert| alert.rule_id == "ssh-password-guessed");
+    Ok((guessed.map(|alert| alert.event_ids.join(" ")).collect(), state))
+}
+
+
+#[test]
+fn a_guess_fires_over_the_budget_whether_the_victim_is_light_or_the_heaviest() -> TestResult {
+    let (light, flooded) = guess_in_a_flood(REFUSALS_BEFORE_GUESS, OTHER_HOSTS)?;
+    assert_eq!(light, ["victim-0 victim-1 victim-2 victim-3 victim-4 victim-in"]);
+    assert!(flooded.counters.trimmed_hits > 0);
+    let (heavy, cut) = guess_in_a_flood(THOUSAND, 0)?;
+    assert_eq!(heavy.len(), 1);
+    assert!(heavy.iter().all(|ids| ids.contains("victim-999 victim-in") && !ids.contains("victim-0 ")));
+    assert!(cut.counters.trimmed_hits > 0);
     Ok(())
 }

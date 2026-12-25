@@ -5,7 +5,7 @@ use sigma_sql::error::SigmaError;
 use stream_correlation::base::{base_matches, compile_base};
 use stream_correlation::check::{dash_variants, string_pattern};
 use stream_correlation::error::{redacted, CorrelationError};
-use stream_correlation::field::{event_time_ms, field_texts, group_key, lookup};
+use stream_correlation::field::{event_time_ms, field_texts, group_values, lookup};
 
 
 const DASH_VARIANT_COUNT: usize = 5;
@@ -275,9 +275,9 @@ fn field_helpers_cover_arrays_objects_and_keys() -> TestResult {
     assert_eq!(field_texts(&event, "a.map"), Some(Vec::new()));
     assert!(field_texts(&event, "a.none").is_none());
     let fields = vec!["host.name".to_string(), "user.name".to_string()];
-    assert_eq!(group_key(&event, &fields).map(|key| key.split('\u{1f}').count()), Some(GROUP_PARTS));
-    assert!(group_key(&event, &["missing".to_string()]).is_none());
-    assert_eq!(group_key(&event, &[]), Some(String::new()));
+    assert_eq!(group_values(&event, &fields).map(|values| values.len()), Some(GROUP_PARTS));
+    assert!(group_values(&event, &["missing".to_string()]).is_none());
+    assert_eq!(group_values(&event, &[]), Some(Vec::new()));
     Ok(())
 }
 

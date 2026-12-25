@@ -1,5 +1,5 @@
 use crate::error::{CursorError, RetroError, SinkError};
-use crate::model::{AlertRecord, AlertStore, PgStore};
+use crate::model::{AlertRecord, AlertStore, LossReport, PgStore};
 use crate::retro::{RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings};
 use crate::retro_cursor::RetroCursors;
 use core_config::heartbeat::HeartbeatState;
@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use stream_correlation::engine::Engine;
 use stream_correlation::ruleset::RuleSet;
 use time::OffsetDateTime;
@@ -50,6 +50,14 @@ pub type EngineMap = BTreeMap<String, Arc<Engine>>;
 
 
 pub type ClockFn = fn() -> OffsetDateTime;
+
+
+/// The monotonic clock of the loss lines, injected so a test holds it.
+pub type InstantFn = dyn Fn() -> Instant + Send + Sync;
+
+
+/// The last loss line of each tenant.
+pub type LossMap = BTreeMap<String, LossReport>;
 
 
 pub type SleepFn = fn(Duration);

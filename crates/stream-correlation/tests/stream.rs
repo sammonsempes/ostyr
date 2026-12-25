@@ -1,5 +1,7 @@
 #[path = "stream/base.rs"]
 mod base;
+#[path = "stream/bounds.rs"]
+mod bounds;
 #[path = "stream/checkpoint.rs"]
 mod checkpoint;
 #[path = "stream/cli.rs"]
@@ -45,6 +47,8 @@ mod repeated;
 mod support;
 #[path = "stream/sweep.rs"]
 mod sweep;
+#[path = "stream/trim.rs"]
+mod trim;
 #[path = "stream/types.rs"]
 mod types;
 #[path = "stream/windows.rs"]

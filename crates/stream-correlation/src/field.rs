@@ -1,5 +1,6 @@
 use crate::error::CorrelationError;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -20,6 +21,10 @@ pub const USER_FIELD: &str = "user.name";
 
 
 pub const VALUE_SEPARATOR: &str = ",";
+
+
+/// The longest text a window keeps whole: the alert store refuses a longer entity, so it refuses the cut form like its source.
+pub const MAX_HIT_TEXT_CHARS: usize = 1_024;
 
 
 /// Finds a dotted ECS path in a nested event, or the flat key with dots when the event is not nested; JSON `null` counts as absent.
@@ -62,13 +67,28 @@ pub fn event_time_ms(event: &Value) -> Result<i64, CorrelationError> {
 }
 
 
-/// The values of every `group-by` field joined into one key; `None` when the event lacks one of them.
-pub fn group_key(event: &Value, fields: &[String]) -> Option<String> {
+pub fn is_over_bound(text: &str) -> bool {
+    text.chars().nth(MAX_HIT_TEXT_CHARS).is_some()
+}
+
+
+/// A text as a window keeps it: over the bound, its start and the digest of all of it, still over the bound. Never apply it to a saved text.
+pub fn bounded_text(text: String) -> String {
+    if is_over_bound(&text) {
+        let kept: String = text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+        format!("{kept}[cut sha256:{:x}]", Sha256::digest(text.as_bytes()))
+    } else {
+        text
+    }
+}
+
+
+/// The bounded value of every `group-by` field, `None` when the event lacks one of them; joined with `GROUP_SEPARATOR` they are the key.
+pub fn group_values(event: &Value, fields: &[String]) -> Option<Vec<String>> {
     fields
         .iter()
-        .map(|field| field_texts(event, field).map(|texts| texts.join(VALUE_SEPARATOR)))
-        .collect::<Option<Vec<String>>>()
-        .map(|values| values.join(GROUP_SEPARATOR))
+        .map(|field| field_texts(event, field).map(|texts| bounded_text(texts.join(VALUE_SEPARATOR))))
+        .collect()
 }
 
 

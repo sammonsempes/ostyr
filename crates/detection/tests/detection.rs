@@ -9,6 +9,7 @@ mod nats_stub;
 mod types;
 
 
+use alerts::entity::{entity_text, EntityText, MAX_ENTITY_SOURCE_CHARS};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -33,8 +34,8 @@ use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS
 #[cfg(unix)]
 use detection::model::RetroService;
 use detection::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, PgStore, SinkKind, LATE_ALERT_MS, MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES,
-    MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
+    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, PgStore, SinkKind, LATE_ALERT_MS, LOSS_REPORT_SECONDS, MAX_ALERTS_PER_BATCH,
+    MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
     alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, late_key, open_pg_store, open_pg_store_with, pg_commit,
@@ -77,8 +78,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use stream_correlation::engine::{process_event, snapshot};
+use stream_correlation::engine::{process_event, snapshot, Engine};
+use stream_correlation::field::MAX_HIT_TEXT_CHARS;
 use stream_correlation::level::Level;
+use stream_correlation::trim::{map_bytes, WindowBudget};
 use stream_correlation::window::{Alert, State, MAX_EVENTS_PER_GROUP, MAX_LATE_GROUPS_PER_RULE};
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
@@ -95,6 +98,15 @@ const THREE: usize = 3;
 
 
 const FIVE: usize = 5;
+
+
+const HUNDRED: usize = 100;
+
+
+const LONG_NAME: usize = 300;
+
+
+const SMALL_BUDGET_BYTES: usize = 8_192;
 
 
 const HEX_LEN: usize = 64;
@@ -181,6 +193,12 @@ const UNSTAMPED_TEXT: &str = "events without a stored time, windows use their ow
 
 
 const DROPPED_TEXT: &str = "windows full, oldest groups or hits dropped";
+
+
+const TRIMMED_TEXT: &str = "windows over budget, heaviest groups cut";
+
+
+const CUT_TEXT: &str = "events with a text cut in the windows";
 
 
 const REPEATED_TEXT: &str = "events already in a window, not counted again";
@@ -1692,23 +1710,204 @@ fn late_keys_that_push_the_backlog_of_a_host_out_are_told_once_by_the_batch_that
 }
 
 
+/// The clock of the loss lines, moved by hand.
+fn held_clock(detector: &mut Detector) -> Arc<AtomicU64> {
+    let seconds = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&seconds);
+    let start = Instant::now();
+    detector.now = Box::new(move || start + Duration::from_secs(read.load(Ordering::SeqCst)));
+    seconds
+}
+
+
+/// One `whoami` of `host` for each id, all at the same second.
+fn whoami_of(host: &str, ids: std::ops::Range<usize>) -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    ids.map(|i| stored(&whoami(&format!("e{i}"), 0).replace("\"h1\"", &format!("\"{host}\"")), 0))
+        .collect()
+}
+
+
+fn never_bench(group_by: &str) -> Result<Bench, Box<dyn Error + Send + Sync>> {
+    bench(&[WHOAMI, &seen_thrice("never", group_by).replace("gte: 3", "gte: 5000")])
+}
+
+
 #[test]
-fn hits_over_the_cap_of_one_group_are_told_with_their_number() -> TestResult {
-    let never = seen_thrice("never", "").replace("gte: 3", "gte: 5000");
-    let bench = bench(&[WHOAMI, &never])?;
-    let gear = default_gear(&bench);
-    let hits = |ids: std::ops::Range<usize>| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
-        ids.map(|i| stored(&whoami(&format!("e{i}"), 0), 0)).collect()
-    };
-    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &hits(0..MAX_EVENTS_PER_GROUP)?))?, "");
-    let told = captured_logs(|| detect_batch(&gear.detector, "a", &hits(MAX_EVENTS_PER_GROUP..MAX_EVENTS_PER_GROUP + FIVE)?))?;
-    assert_eq!(told.lines().count(), 1, "{told}");
+fn hits_over_the_cap_of_one_group_are_told_once_a_minute_and_tenant_with_their_sum() -> TestResult {
+    let bench = never_bench("")?;
+    let mut gear = default_gear(&bench);
+    let seconds = held_clock(&mut gear.detector);
+    let told = |tenant: &str, ids: std::ops::Range<usize>| captured_logs(|| detect_batch(&gear.detector, tenant, &whoami_of("h1", ids)?));
+    assert_eq!(told("a", 0..MAX_EVENTS_PER_GROUP)?, "");
+    let next = MAX_EVENTS_PER_GROUP + FIVE;
+    let first = told("a", MAX_EVENTS_PER_GROUP..next)?;
+    assert_eq!(first.lines().count(), 1, "{first}");
     assert!(
-        told.contains(DROPPED_TEXT) && told.contains("tenant=\"a\" dropped_groups=0 dropped_events=5"),
-        "{told}"
+        first.contains(DROPPED_TEXT) && first.contains("tenant=\"a\" dropped_groups=0 dropped_events=5"),
+        "{first}"
     );
-    let next = captured_logs(|| detect_batch(&gear.detector, "a", &hits(0..1)?))?;
-    assert!(next.contains("dropped_groups=0 dropped_events=1"), "{next}");
+    assert_eq!(told("a", next..next + 1)?, "");
+    let other = told("b", 0..next)?;
+    assert!(other.contains("tenant=\"b\" dropped_groups=0 dropped_events=5"), "{other}");
+    seconds.store(LOSS_REPORT_SECONDS - 1, Ordering::SeqCst);
+    assert_eq!(told("a", next + 1..next + TWO)?, "");
+    seconds.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let summed = told("a", next + TWO..next + THREE)?;
+    assert_eq!(summed.lines().count(), 1, "{summed}");
+    assert!(summed.contains("tenant=\"a\" dropped_groups=0 dropped_events=3"), "{summed}");
+    seconds.store(LOSS_REPORT_SECONDS + LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    assert_eq!(told("a", 0..0)?, "");
+    Ok(())
+}
+
+
+/// Room for the hits of a few groups and no more.
+fn small_budget() -> WindowBudget {
+    WindowBudget {
+        live: SMALL_BUDGET_BYTES,
+        late: SMALL_BUDGET_BYTES,
+    }
+}
+
+
+fn window_sizes(engine: &Engine) -> Vec<(String, usize)> {
+    snapshot(engine)
+        .rules
+        .values()
+        .flat_map(|windows| windows.groups.iter().map(|(key, hits)| (key.clone(), hits.len())))
+        .collect()
+}
+
+
+#[test]
+fn a_heavy_host_is_cut_before_the_commit_told_and_put_back_when_the_commit_fails() -> TestResult {
+    let [by_host, _] = thrice_rules();
+    let never = seen_thrice("never", "  group-by:\n    - host.name\n").replace("gte: 3", "gte: 5000");
+    let bench = bench(&[WHOAMI, &by_host.replace("- whoami", "- id-tool"), NOT_WHOAMI, &never])?;
+    let mut gear = default_gear(&bench);
+    gear.detector.budget = small_budget();
+    let seconds = held_clock(&mut gear.detector);
+    let engine = engine_for(&gear.detector, "a")?;
+    detect_batch(&gear.detector, "a", &whoami_of("victim", 0..THREE)?)?;
+    let before = snapshot(&engine);
+    let flood = whoami_of("heavy", THREE..THREE + HUNDRED)?;
+    gear.fail.store(true, Ordering::SeqCst);
+    let mut firing = flood.clone();
+    (1..=THREE).try_for_each(|i| -> TestResult {
+        firing.push(stored(&event_text(&format!("i{i}"), "/usr/bin/id", i, ""), 0)?);
+        Ok(())
+    })?;
+    let mut refused = false;
+    let failed = captured_logs(|| {
+        refused = detect_batch(&gear.detector, "a", &firing).is_err();
+        Ok(())
+    })?;
+    assert!(refused);
+    assert_eq!((failed.as_str(), &snapshot(&engine)), ("", &before));
+    gear.fail.store(false, Ordering::SeqCst);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &firing))?;
+    let sizes = window_sizes(&engine);
+    let kept = sizes
+        .iter()
+        .find(|(key, _)| key == "heavy")
+        .map(|(_, count)| *count)
+        .ok_or("no heavy group")?;
+    assert!((1..HUNDRED).contains(&kept), "{sizes:?}");
+    assert!(sizes.contains(&("victim".to_owned(), THREE)), "{sizes:?}");
+    assert!(map_bytes(&snapshot(&engine).rules.get("never").ok_or("no rule")?.groups) <= SMALL_BUDGET_BYTES);
+    assert_eq!(told.lines().count(), 1, "{told}");
+    let expected = format!("tenant=\"a\" trimmed_groups=0 trimmed_hits={}", HUNDRED - kept);
+    assert!(told.contains("WARN") && told.contains(TRIMMED_TEXT) && told.contains(&expected), "{told}");
+    seconds.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let long = "k".repeat(LARGE_LINE);
+    let removed = captured_logs(|| detect_batch(&gear.detector, "a", &whoami_of(&long, 0..1)?))?;
+    assert!(removed.contains(CUT_TEXT) && removed.contains("tenant=\"a\" cut_texts=1"), "{removed}");
+    Ok(())
+}
+
+
+#[test]
+fn a_group_too_heavy_for_the_budget_is_removed_and_told() -> TestResult {
+    let bench = never_bench("  group-by:\n    - host.name\n")?;
+    let mut gear = default_gear(&bench);
+    gear.detector.budget = WindowBudget {
+        live: LARGE_LINE,
+        late: LARGE_LINE,
+    };
+    let batch: Vec<Document> = (0..FIVE)
+        .map(|i| whoami_of(&format!("{i}{}", "k".repeat(MAX_HIT_TEXT_CHARS - 1)), i..i + 1))
+        .collect::<Result<Vec<_>, _>>()?
+        .concat();
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &batch))?;
+    assert!(told.contains(TRIMMED_TEXT) && told.contains("trimmed_groups=5 trimmed_hits=0"), "{told}");
+    assert!(window_sizes(engine_for(&gear.detector, "a")?.as_ref()).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_checkpoint_over_the_budget_is_cut_once_at_load_and_told() -> TestResult {
+    let bench = never_bench("  group-by:\n    - host.name\n")?;
+    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let filled = default_gear(&bench);
+    detect_batch(&filled.detector, "a", &whoami_of("heavy", 0..HUNDRED)?)?;
+    detect_batch(&filled.detector, "a", &whoami_of("victim", 0..THREE)?)?;
+    save_all(&filled.detector)?;
+    let mut restarted = default_gear(&bench);
+    restarted.detector.budget = small_budget();
+    let told = captured_logs(|| {
+        engine_for(&restarted.detector, "a")?;
+        Ok(())
+    })?;
+    let engine = engine_for(&restarted.detector, "a")?;
+    let trimmed = snapshot(&engine).counters.trimmed_hits;
+    assert!(trimmed > 0 && window_sizes(&engine).contains(&("victim".to_owned(), THREE)));
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(told.contains(TRIMMED_TEXT) && told.contains(&format!("trimmed_hits={trimmed}")), "{told}");
+    let whole = default_gear(&bench);
+    let quiet = captured_logs(|| {
+        engine_for(&whole.detector, "a")?;
+        Ok(())
+    })?;
+    assert_eq!(quiet, "");
+    Ok(())
+}
+
+
+#[test]
+fn a_long_name_is_cut_in_the_windows_told_by_count_and_stored_like_its_source() -> TestResult {
+    let bench = bench(&[
+        WHOAMI,
+        &seen_thrice("grouped", "  group-by:\n    - host.name\n").replace("gte: 3", "gte: 1"),
+        SEEN_ONCE,
+    ])?;
+    let gear = default_gear(&bench);
+    let lengths = [LONG_NAME, MAX_ENTITY_SOURCE_CHARS, MAX_ENTITY_SOURCE_CHARS + 1];
+    lengths.iter().try_for_each(|length| -> TestResult {
+        ["h", "\u{4e2d}"].iter().try_for_each(|unit| -> TestResult {
+            let host = unit.repeat(*length);
+            let engine = engine_for(&gear.detector, "a")?;
+            let alerts = collect_alerts(&engine, &whoami_of(&host, 0..1)?, &gear.detector.invalid);
+            assert_eq!(alerts.len(), TWO);
+            alerts.into_iter().try_for_each(|alert| -> TestResult {
+                let stored = alert_of(&record_of("a", alert), 0)?;
+                let (name, refused) = match entity_text(&host) {
+                    EntityText::Named(text) => (Some(text), Value::Null),
+                    EntityText::TooLong => (None, Value::String("too_long".to_owned())),
+                    EntityText::Absent => (None, Value::Null),
+                };
+                assert_eq!(refused.is_null(), *length <= MAX_ENTITY_SOURCE_CHARS);
+                let summary: Value = serde_json::from_str(&stored.summary.text)?;
+                assert_eq!((stored.host_name, summary.get("entity_host_refused")), (name, Some(&refused)));
+                Ok(())
+            })
+        })
+    })?;
+    let long = "k".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &whoami_of(&long, 1..THREE)?))?;
+    assert!(told.contains(CUT_TEXT) && told.contains("tenant=\"a\" cut_texts=2"), "{told}");
+    assert_eq!(told.lines().filter(|line| line.contains(CUT_TEXT)).count(), 1, "{told}");
+    assert!(!told.contains("kkk"), "{told}");
     Ok(())
 }
 
@@ -2328,9 +2527,6 @@ const PG_CLOCK_MICROS: u64 = 1_700_000_000_000_000;
 
 
 const MIN_NOW_MICROS: u64 = 1_700_000_000_000_000;
-
-
-const HUNDRED: usize = 100;
 
 
 const TITLE_LIMIT: usize = 256;

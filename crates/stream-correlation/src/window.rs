@@ -67,6 +67,12 @@ pub struct Counters {
     pub idle_groups: u64,
     #[serde(default)]
     pub repeated: u64,
+    #[serde(default)]
+    pub cut_texts: u64,
+    #[serde(default)]
+    pub trimmed_groups: u64,
+    #[serde(default)]
+    pub trimmed_hits: u64,
 }
 
 
