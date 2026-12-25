@@ -23,10 +23,18 @@ pub struct FakeStore {
     pub no_room_package: Option<&'static str>,
     pub fail_readback: bool,
     pub fail_alerts: AtomicBool,
+    pub dates: Mutex<BTreeMap<(String, String), String>>,
+    pub dates_evicted: u64,
 }
 
 
 pub const RECORD_PART: usize = 2;
+
+
+pub const PARAM_NOW: usize = 3;
+
+
+pub const PARAM_REFUSED: usize = 7;
 
 
 pub fn text_of<'a>(doc: &'a Value, key: &str) -> &'a str {
@@ -45,7 +53,7 @@ pub fn answer(store: &FakeStore, scope: &TenantScope, sql: &'static str, params:
         if store.fail_asset == Some(first) {
             Err(PgError::InvalidTenant)
         } else if store.missing_counters.swap(false, Ordering::SeqCst) {
-            Ok(vec![["0", "0", "0", "0", "0", "0", "1"].map(str::to_owned).to_vec()])
+            Ok(vec![["0", "0", "0", "0", "0", "0", "1", "0"].map(str::to_owned).to_vec()])
         } else {
             let docs: Vec<Value> = serde_json::from_str(params.get(1).ok_or(PgError::InvalidTenant)?).map_err(|_bad| PgError::InvalidTenant)?;
             let keys: BTreeSet<String> = docs
@@ -78,6 +86,14 @@ pub fn answer(store: &FakeStore, scope: &TenantScope, sql: &'static str, params:
                 .lock()
                 .map_err(|_poisoned| PgError::InvalidTenant)?
                 .push((first.to_owned(), tenant_of(scope).to_owned(), keys.len()));
+            if no_room == 0 && params.get(PARAM_REFUSED).is_some_and(|refused| refused == "0") {
+                let now = params.get(PARAM_NOW).ok_or(PgError::InvalidTenant)?.clone();
+                store
+                    .dates
+                    .lock()
+                    .map_err(|_poisoned| PgError::InvalidTenant)?
+                    .insert((tenant_of(scope).to_owned(), first.to_owned()), now);
+            }
             Ok(vec![[
                 keys.len().to_string(),
                 "0".to_owned(),
@@ -86,6 +102,7 @@ pub fn answer(store: &FakeStore, scope: &TenantScope, sql: &'static str, params:
                 "0".into(),
                 duplicates.to_string(),
                 "0".into(),
+                store.dates_evicted.to_string(),
             ]
             .to_vec()])
         }

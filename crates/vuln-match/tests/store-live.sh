@@ -61,8 +61,8 @@ all_rows() { sql "SELECT count(*) FROM vuln_findings WHERE tenant = '$1'"; }
 counter() { sql "SELECT coalesce((SELECT open_total || '/' || resolved_total FROM vuln_finding_rows WHERE tenant = '$1'), '-1')"; }
 real_counter() { sql "SELECT count(*) FILTER (WHERE resolved_micros IS NULL) || '/' || count(*) FILTER (WHERE resolved_micros IS NOT NULL) FROM vuln_findings WHERE tenant = '$1'"; }
 open_counter() { counter "$1" | cut -d/ -f1; }
-fields() { vuln "$@" | sed -E 's/ScanOutcome \{ inserted: ([0-9]+), updated: ([0-9]+), resolved: ([0-9]+), refused_no_room: ([0-9]+), evicted_resolved: ([0-9]+), refused: ([0-9]+), duplicates: ([0-9]+) \}/\1|\2|\3|\4|\5|\6/'; }
-duplicates_of() { vuln "$@" | sed -E 's/.*duplicates: ([0-9]+) \}/\1/'; }
+fields() { vuln "$@" | sed -E 's/ScanOutcome \{ inserted: ([0-9]+), updated: ([0-9]+), resolved: ([0-9]+), refused_no_room: ([0-9]+), evicted_resolved: ([0-9]+), refused: ([0-9]+), duplicates: ([0-9]+), scans_evicted: ([0-9]+) \}/\1|\2|\3|\4|\5|\6/'; }
+duplicates_of() { vuln "$@" | sed -E 's/.*duplicates: ([0-9]+), .*/\1/'; }
 asset_counter() { sql "SELECT coalesce((SELECT resolved_total FROM vuln_asset_resolved WHERE tenant = '$1' AND asset = '$2'), -1)"; }
 real_asset_counter() { sql "SELECT count(*) FROM vuln_findings WHERE tenant = '$1' AND asset = '$2' AND resolved_micros IS NOT NULL"; }
 asset_counters_equal() { sql "SELECT count(*) FROM (SELECT tenant, asset, count(*) AS n FROM vuln_findings WHERE resolved_micros IS NOT NULL GROUP BY tenant, asset) c FULL JOIN vuln_asset_resolved w USING (tenant, asset) WHERE coalesce(c.n, 0) <> coalesce(w.resolved_total, 0)"; }
@@ -171,7 +171,7 @@ collide_a=t1481
 collide_b=t45040
 check "the two names hash to the same 32-bit value" "1" "$(sql "SELECT (hashtext('$collide_a') = hashtext('$collide_b'))::int")"
 check "the 64-bit keys differ" "0" "$(sql "SELECT (hashtextextended('vuln_scan_store/$collide_a', 0) = hashtextextended('vuln_scan_store/$collide_b', 0))::int")"
-sql "SET application_name = 'vuln_holder'; BEGIN; SELECT * FROM vuln_scan_store('$collide_a', 'h1', '[]'::jsonb, 10, 1, 10, 1, 10); SELECT pg_sleep(600); COMMIT;" >/dev/null 2>&1 &
+sql "SET application_name = 'vuln_holder'; BEGIN; SELECT * FROM vuln_scan_store('$collide_a', 'h1', '[]'::jsonb, 10, 1, 10, 1, 10, 0, 10); SELECT pg_sleep(600); COMMIT;" >/dev/null 2>&1 &
 holder=$!
 held=0
 for _ in $(seq 1 60); do
@@ -280,7 +280,7 @@ check "e2 keeps its row" 1 "$(asset_counter ev e2)"
 check "per-asset rows equal the real counts" 0 "$(asset_counters_equal)"
 echo "--- a tenant without counters: the scan refuses and changes nothing, the rebuild is its own statement"
 sql "INSERT INTO vuln_findings SELECT 'rb', 'r' || (g % 3), 'Debian:12', 'rpkg' || g, 'R1', '1.0', '1.2', 7.5, 0.5, false, 1, 1, 1, CASE WHEN g % 2 = 0 THEN 2 + g END FROM generate_series(1, 300) g"
-check "scan function answers counters missing and writes nothing" "0|0|1|0|300" "$(sql "SELECT n_inserted || '|' || n_resolved || '|' || n_counters_missing || '|' || (SELECT count(*) FROM vuln_finding_rows WHERE tenant = 'rb') || '|' || (SELECT count(*) FROM vuln_findings WHERE tenant = 'rb') FROM vuln_scan_store('rb', 'r0', '[]'::jsonb, 1000, $NOW, 1000, 1, 100000)")"
+check "scan function answers counters missing and writes nothing" "0|0|1|0|300" "$(sql "SELECT n_inserted || '|' || n_resolved || '|' || n_counters_missing || '|' || (SELECT count(*) FROM vuln_finding_rows WHERE tenant = 'rb') || '|' || (SELECT count(*) FROM vuln_findings WHERE tenant = 'rb') FROM vuln_scan_store('rb', 'r0', '[]'::jsonb, 1000, $NOW, 1000, 1, 100000, 0, 10000)")"
 check "rebuild builds the counters" 1 "$(sql "SELECT vuln_counters_rebuild('rb')")"
 check "rebuild again does nothing" 0 "$(sql "SELECT vuln_counters_rebuild('rb')")"
 check "tenant counter equals the real counts" "$(real_counter rb)" "$(counter rb)"
@@ -310,7 +310,7 @@ check "recreated scan function keeps its search_path and planner pins" "search_p
 echo "--- HOT refresh on a deterministic layout: its own fresh database, 3 rows of one tenant in one empty 8 kB heap page"
 vuln_hot migrate
 hot_updates() { sleep 2; sql_hot "SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'vuln_findings'"; }
-hot_fields() { vuln_hot "$@" | sed -E 's/ScanOutcome \{ inserted: ([0-9]+), updated: ([0-9]+), resolved: ([0-9]+), refused_no_room: ([0-9]+), evicted_resolved: ([0-9]+), refused: ([0-9]+), duplicates: ([0-9]+) \}/\1|\2|\3|\4|\5|\6/'; }
+hot_fields() { vuln_hot "$@" | sed -E 's/ScanOutcome \{ inserted: ([0-9]+), updated: ([0-9]+), resolved: ([0-9]+), refused_no_room: ([0-9]+), evicted_resolved: ([0-9]+), refused: ([0-9]+), duplicates: ([0-9]+), scans_evicted: ([0-9]+) \}/\1|\2|\3|\4|\5|\6/'; }
 hot_round() {
     check "hot tenant: 3 rows, one KEV" "3|0|0|0|0|0" "$(hot_fields scan hot h1 $NOW $CAP $RCAP a/R1/kev b/R2 c/R3)"
     echo "free space precondition: heap of vuln_findings is $(sql_hot "SELECT pg_relation_size('vuln_findings')") bytes (one 8 kB page, 3 rows of about 200 bytes leave it nearly empty)"

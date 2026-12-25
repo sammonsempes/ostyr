@@ -408,7 +408,7 @@ impl Write for Capture {
 }
 
 
-fn round_log(report: &RoundReport) -> Result<String, Box<dyn std::error::Error>> {
+pub fn round_log(report: &RoundReport) -> Result<String, Box<dyn std::error::Error>> {
     LazyLock::force(&ANCHOR);
     let capture = Capture::default();
     let writer = capture.clone();
