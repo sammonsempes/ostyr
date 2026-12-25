@@ -72,7 +72,8 @@ const HUGE_BYTES: usize = 10_000_000;
 const ASCII_END: u8 = 0x80;
 
 
-const FULLWIDTH: &str = "\u{FF0D}\u{FF1D}\u{FF0C}\u{FF0B}\u{FF1A}\u{FF5E}\u{FF20}\u{FF3F}\u{FF11}\u{FF41}\u{2010}\u{2011}\u{2212}\u{212A}\u{E9}";
+const FULLWIDTH: &str =
+    "\u{FF0D}\u{FF1D}\u{FF0C}\u{FF0B}\u{207A}\u{FF1A}\u{FF5E}\u{FF20}\u{FF3F}\u{FF11}\u{FF41}\u{2010}\u{2011}\u{2212}\u{212A}\u{E9}";
 
 
 const OVERLONG_DOT: [u8; 2] = [0xC0, 0xAE];
@@ -208,9 +209,9 @@ fn fields() -> Vec<Field> {
             build: winget_package,
             refusal: ActionError::DeployPackageName,
             sample: "ab.cd",
-            inside: "_-.",
+            inside: "_+-.",
             first: ALPHANUMERIC,
-            last: "_-",
+            last: "_+-",
         },
         Field {
             build: winget_version,
@@ -502,6 +503,8 @@ fn the_apt_grammars_have_sharp_edges() -> TestResult {
 fn the_winget_grammars_have_sharp_edges() -> TestResult {
     let longest = format!("a.{}", "b".repeat(WINGET_ID_LIMIT - "a.".len()));
     let too_long = format!("{longest}b");
+    let longest_plus = format!("a.b{}", "+".repeat(WINGET_ID_LIMIT - "a.b".len()));
+    let too_long_plus = format!("{longest_plus}+");
     all_refused(
         winget_package,
         &[
@@ -514,13 +517,26 @@ fn the_winget_grammars_have_sharp_edges() -> TestResult {
             "a._b",
             "-a.b",
             "_a.b",
-            "a.b+",
+            "+",
+            "+x.y",
+            "a.+b",
+            "a.b.c.d+.e",
+            "a.+",
+            "a.++",
+            "+.a",
+            "a.-",
+            "a.b+\n",
+            "a.b+\0",
+            "a.b+\"",
+            "a.b+ --override x",
+            "a.b&c",
             "a.b:c",
             "Mozilla/Firefox",
             "Mozilla.Fire/fox",
             "{a}.b",
             "a.b\\c",
             too_long.as_str(),
+            too_long_plus.as_str(),
         ],
         &ActionError::DeployPackageName,
     )?;
@@ -549,13 +565,26 @@ fn the_winget_grammars_have_sharp_edges() -> TestResult {
         winget(),
         winget_package("7zip.7zip"),
         winget_package("a.b.c.d"),
+        winget_package("a.b+"),
+        winget_package("a+.b"),
         winget_package("Microsoft.VisualStudio_Code-x"),
         winget_package(&longest),
+        winget_package(&longest_plus),
         winget_version("1"),
         winget_version("v1.0_beta+2-3"),
         winget_version("latest1"),
         winget_version("unknown-1"),
         winget_version(&longest_version),
+    ])
+}
+
+
+#[test]
+fn the_winget_ids_with_a_plus_are_accepted() -> TestResult {
+    all_accepted(&[
+        winget_package("Notepad++.Notepad++"),
+        winget_package("Microsoft.VCRedist.2015+.x64"),
+        winget_package("ECSoftware.Help+Manual.10"),
     ])
 }
 

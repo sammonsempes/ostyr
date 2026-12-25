@@ -4,7 +4,7 @@ use agent_command::model::KeyClass;
 use agent_linux::av_scan::{
     admit, clamav_uid, connect_clamd, cut_connection, cut_reason, dial, directory_fault, directory_refusal, end_av_scan, error_word, judge_scan_leaf,
     judge_socket, peer_uid, production_av_scan_env, refused, run_scan_order, settle_av_scan, verdict_result, watch, watch_refused, AvScanEnv,
-    AvScanOrder, AV_SCAN_THREAD, MAX_STOP_POLLS, NO_THREAT_TEXT, STOP_POLL_MILLIS, WATCH_SLICE_MILLIS,
+    AvScanOrder, AV_SCAN_THREAD, AV_WATCH_THREAD, MAX_STOP_POLLS, NO_THREAT_TEXT, STOP_POLL_MILLIS, WATCH_SLICE_MILLIS,
 };
 use agent_linux::clamd::ScanVerdict;
 use agent_linux::cursor::open_state_dir;
@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 use core_config::trusted_dir::TrustedDirError;
 use core_config::types::SharedAuditFn;
 use rustix::fs::{linkat, mknodat, openat, renameat, symlinkat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD};
-use rustix::io::Errno;
+use rustix::io::{fcntl_getfd, Errno, FdFlags};
 use rustix::process::geteuid;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,38 @@ const WORLD_SOCKET_MODE: u32 = 0o666;
 
 
 const OTHER_UID: u32 = 65_534;
+
+
+const SPOOL_LIMIT: u64 = 65_536;
+
+
+const HALF_SPOOL: u64 = 32_768;
+
+
+/// More than the stamp of an event can change in length, less than a line.
+const LINE_SLACK: u64 = 64;
+
+
+const GATE_PREFIX: &str = "ostyr-av-gate-";
+
+
+/// Short enough to be the whole name of a thread.
+const SWAP_THREAD: &str = "av-swap-scan";
+
+
+const CLOCK_STEP_MILLIS: u64 = 20;
+
+
+const CONNECT_WAIT_SECONDS: u64 = 5;
+
+
+const WATCH_PERIOD_MILLIS: u64 = 200;
+
+
+const STOP_WAIT_MILLIS: u64 = 10_000;
+
+
+const NO_THREAT_WORDING: &str = "no threat found, files skipped or read in part: 0";
 
 
 /// Connects to the abstract socket named by its first word, then ends.
@@ -590,6 +622,7 @@ async fn a_disabled_scan_touches_no_socket_and_the_live_setting_decides_each_ord
     let received = replying(listen(&socket_of(&rig))?, OK_REPLY);
     assert_eq!(scan_reason(&rig, &path).await?, "failure/av_disabled");
     assert!(received.try_recv().is_err());
+    assert_eq!(scan_reason(&rig, "relative/name").await?, "failure/av_disabled");
     with_settings(&rig, |current| ClamavSettings { enabled: true, ..current });
     assert_eq!(scan_reason(&rig, &path).await?, "success/ok");
     assert_eq!(received.recv_timeout(HANG_GUARD)?, b"hello");
@@ -648,20 +681,22 @@ fn expire_leaf(step: Step, parent: &OwnedFd, _name: &str) {
 #[tokio::test]
 async fn the_total_deadline_counts_the_time_spent_before_the_stream() -> TestResult {
     let _logging = scoped_logging();
-    let rig = rig_with(|env, root| {
-        let marker = root.join("work").join(EXPIRED_MARKER);
-        AvScanEnv {
-            clock: Box::new(move || if marker.exists() { DEADLINE_MILLIS } else { 0 }),
-            files: QuarantineEnv {
-                step: expire_leaf,
-                ..env.files.clone()
-            },
-            ..env
-        }
-    })?;
-    let path = put(&rig, "plain.txt", b"hello")?;
-    let _received = replying(listen(&socket_of(&rig))?, OK_REPLY);
-    assert_eq!(scan_reason(&rig, &path).await?, "failure/timeout");
+    for (spent, wanted) in [(DEADLINE_MILLIS, "failure/timeout"), (DEADLINE_MILLIS - 1, "success/ok")] {
+        let rig = rig_with(|env, root| {
+            let marker = root.join("work").join(EXPIRED_MARKER);
+            AvScanEnv {
+                clock: Box::new(move || if marker.exists() { spent } else { 0 }),
+                files: QuarantineEnv {
+                    step: expire_leaf,
+                    ..env.files.clone()
+                },
+                ..env
+            }
+        })?;
+        let path = put(&rig, "plain.txt", b"hello")?;
+        let _received = replying(listen(&socket_of(&rig))?, OK_REPLY);
+        assert_eq!(scan_reason(&rig, &path).await?, wanted);
+    }
     Ok(())
 }
 
@@ -899,7 +934,8 @@ fn a_full_backlog_ends_the_connect() -> TestResult {
     rustix::net::listen(&listener, 0)?;
     let parent = OwnedFd::from(File::open(dir.path())?);
     let pinned = pin(&parent, "s")?;
-    let _queued = dial(&pinned)?;
+    let queued = dial(&pinned)?;
+    assert_eq!(queued.write_timeout()?, Some(Duration::from_secs(CONNECT_WAIT_SECONDS)));
     assert_eq!(dial(&pinned).map(|_stream| ()), Err(Errno::AGAIN));
     Ok(())
 }
@@ -1186,7 +1222,10 @@ fn a_refused_watch_thread_and_a_connection_that_cannot_be_shut_are_named() -> Te
     let (left, mut right) = UnixStream::pair()?;
     assert_eq!(cut_connection(&left, None), None);
     (&left).write_all(b"x")?;
+    left.set_read_timeout(Some(HANG_GUARD))?;
+    right.set_read_timeout(Some(HANG_GUARD))?;
     assert_eq!(cut_connection(&left, Some("interrupted")), Some("interrupted"));
+    assert_eq!((&left).read(&mut [0; 1])?, 0);
     let mut rest = Vec::new();
     right.read_to_end(&mut rest)?;
     assert_eq!(rest, b"x");
@@ -1238,6 +1277,7 @@ fn a_connection_carries_the_deadline_on_each_call() -> TestResult {
     let rig = rig()?;
     let _listener = listen(&socket_of(&rig))?;
     let stream = connect_clamd(&rig.env, &rig.env.settings.load())?;
+    assert!(fcntl_getfd(&stream)?.contains(FdFlags::CLOEXEC));
     let wanted = Some(Duration::from_secs(DEADLINE_SECONDS));
     assert_eq!(stream.read_timeout()?, wanted);
     assert_eq!(stream.write_timeout()?, wanted);
@@ -1267,5 +1307,223 @@ fn the_production_open_never_follows_a_link_nor_leaves_the_directory() -> TestRe
     assert!(matches!((rig.env.files.open_leaf)(&parent, "link"), Err(Errno::LOOP)));
     assert!(matches!((rig.env.files.open_leaf)(&parent, "../agent.key"), Err(Errno::XDEV)));
     assert!(openat(&parent, "../agent.key", OFlags::RDONLY, Mode::empty()).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn an_agent_that_ends_on_a_held_slot_says_so() -> TestResult {
+    let rig = rig()?;
+    rig.env.slot.store(true, Ordering::SeqCst);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build()?;
+    let logged = captured_logs(|| runtime.block_on(end_av_scan(&rig.env, true)))?;
+    assert!(logged.contains("av_scan still running at the end of the agent"), "{logged}");
+    Ok(())
+}
+
+
+#[test]
+fn the_names_waits_and_words_of_a_scan_are_fixed() -> TestResult {
+    assert_eq!((AV_SCAN_THREAD, AV_WATCH_THREAD), ("av-scan", "av-scan-watch"));
+    assert_eq!(WATCH_SLICE_MILLIS, WATCH_PERIOD_MILLIS);
+    assert_eq!(MAX_STOP_POLLS * STOP_POLL_MILLIS, STOP_WAIT_MILLIS);
+    assert_eq!(NO_THREAT_TEXT, NO_THREAT_WORDING);
+    Ok(())
+}
+
+
+/// Empties the spool but for one line of `bytes` bytes.
+fn fill_spool(rig: &Rig, bytes: u64) -> TestResult {
+    let around = "{\"filler\":\"\"}\n".len();
+    let filler = "x".repeat(usize::try_from(bytes)?.saturating_sub(around));
+    fs::write(&rig.env.sink.spool, format!("{{\"filler\":\"{filler}\"}}\n"))?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_detection_may_fill_exactly_one_half_of_the_spool() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let path = put(&rig, "sample.bin", b"bad")?;
+    let _received = replying(listen(&socket_of(&rig))?, FOUND_REPLY);
+    rig.env.sink.settings.store(Arc::new(SourceSettings {
+        max_spool_bytes: SPOOL_LIMIT,
+        ..SourceSettings::default()
+    }));
+    assert_eq!(scan_reason(&rig, &path).await?, "failure/threat_found");
+    let text = fs::read_to_string(&rig.env.sink.spool)?;
+    let line = text.lines().find(|line| line.contains("ostyr.clamav")).ok_or("no event")?;
+    let taken = u64::try_from(line.len())? + 1;
+    fill_spool(&rig, HALF_SPOOL - taken - LINE_SLACK)?;
+    assert_eq!(scan_reason(&rig, &path).await?, "failure/threat_found");
+    assert_eq!(detections(&rig)?.len(), 1);
+    fill_spool(&rig, HALF_SPOOL - taken + LINE_SLACK)?;
+    assert_eq!(scan_reason(&rig, &path).await?, "failure/spool_full");
+    assert!(detections(&rig)?.is_empty());
+    Ok(())
+}
+
+
+fn clamav_peer(_stream: &UnixStream) -> std::io::Result<u32> {
+    Ok(CLAMAV_UID)
+}
+
+
+fn root_peer(_stream: &UnixStream) -> std::io::Result<u32> {
+    Ok(0)
+}
+
+
+/// Gives the files back to root at the end, so that the temporary directory can be removed.
+struct GivenAway(Vec<PathBuf>);
+
+
+impl Drop for GivenAway {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|path| {
+            chown(path, Some(0), None)
+                .inspect_err(|error| tracing::warn!(%error, "owner not restored"))
+                .ok();
+        });
+    }
+}
+
+
+#[tokio::test]
+async fn the_clamav_account_is_trusted_as_owner_and_peer_beside_root_and_no_third_one() -> TestResult {
+    let _logging = scoped_logging();
+    let cases: Vec<(u32, u32, PeerUidFn, &str)> = vec![
+        (CLAMAV_UID, CLAMAV_UID, clamav_peer, "success/ok"),
+        (CLAMAV_UID, 0, root_peer, "success/ok"),
+        (0, CLAMAV_UID, root_peer, "success/ok"),
+        (0, 0, clamav_peer, "success/ok"),
+        (FOREIGN_UID, 0, root_peer, "failure/clamd_socket_untrusted"),
+        (0, FOREIGN_UID, root_peer, "failure/clamd_socket_untrusted"),
+        (0, 0, foreign_peer, "failure/clamd_socket_untrusted"),
+    ];
+    for (directory_owner, socket_owner, peer, wanted) in cases {
+        let rig = rig_with(|env, _root| AvScanEnv { peer, ..env })?;
+        fs::write(
+            &rig.env.passwd,
+            format!("root:x:0:0:root:/root:/bin/sh\nclamav:x:{CLAMAV_UID}:{CLAMAV_UID}::/var/lib/clamav:/bin/false\n"),
+        )?;
+        let path = put(&rig, "plain.txt", b"hello")?;
+        let _received = replying(listen(&socket_of(&rig))?, OK_REPLY);
+        let run = rig.dir.path().join("run");
+        let _given = GivenAway(vec![run.clone(), socket_of(&rig)]);
+        chown(socket_of(&rig), Some(socket_owner), None)?;
+        chown(&run, Some(directory_owner), None)?;
+        assert_eq!(
+            scan_reason(&rig, &path).await?,
+            wanted,
+            "directory {directory_owner}, socket {socket_owner}"
+        );
+    }
+    Ok(())
+}
+
+
+fn gate_path() -> PathBuf {
+    std::env::temp_dir().join(format!("{GATE_PREFIX}{}", std::process::id()))
+}
+
+
+/// Polls, with a hang guard, until `ready` says yes.
+fn waited(ready: impl Fn() -> bool) -> bool {
+    (0..SLOT_POLLS).any(|_| {
+        let done = ready();
+        if !done {
+            std::thread::sleep(Duration::from_millis(SLOT_POLL_MILLIS));
+        }
+        done
+    })
+}
+
+
+/// Holds the scan thread back until the gate file exists.
+fn gated_spawn(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    if name == AV_SCAN_THREAD {
+        let gated = Box::new(move || {
+            let opened = waited(|| gate_path().exists());
+            tracing::info!(opened, "scan thread let go");
+            job();
+        });
+        agent_channel::blocking::spawn_named(name, gated)
+    } else {
+        agent_channel::blocking::spawn_named(name, job)
+    }
+}
+
+
+#[tokio::test]
+async fn a_reload_between_the_order_and_the_scan_leaves_the_orders_settings_in_force() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig_with(|env, _root| {
+        let sink = OutcomeSink {
+            spawn: gated_spawn,
+            ..same_sink(&env.sink)
+        };
+        AvScanEnv { sink: Arc::new(sink), ..env }
+    })?;
+    let path = put(&rig, "plain.txt", b"hello")?;
+    let _received = replying(listen(&socket_of(&rig))?, OK_REPLY);
+    send_scan(&rig, FIRST, &path).await;
+    with_settings(&rig, |current| ClamavSettings {
+        max_scan_bytes: 1,
+        ..current
+    });
+    File::create(gate_path())?;
+    let freed = slot_freed(&rig.env.slot);
+    fs::remove_file(gate_path())?;
+    assert!(freed);
+    assert_eq!(reasons(&rig)?, ["success/ok"]);
+    Ok(())
+}
+
+
+/// True once the thread called `name` sleeps in the unix socket code of the kernel.
+fn blocked_in_unix(name: &str) -> bool {
+    fs::read_dir("/proc/self/task").is_ok_and(|tasks| {
+        tasks.filter_map(Result::ok).any(|task| {
+            let is_named = fs::read_to_string(task.path().join("comm")).is_ok_and(|comm| comm.trim_end() == name);
+            is_named && fs::read_to_string(task.path().join("wchan")).is_ok_and(|wchan| wchan.starts_with("unix_"))
+        })
+    })
+}
+
+
+#[test]
+fn a_socket_swapped_after_its_judgement_is_never_connected_to() -> TestResult {
+    let rig = rig()?;
+    let original = listen(&socket_of(&rig))?;
+    rustix::net::listen(&original, 0)?;
+    let _queued = UnixStream::connect(socket_of(&rig))?;
+    let env = Arc::clone(&rig.env);
+    let scan = std::thread::Builder::new()
+        .name(SWAP_THREAD.to_owned())
+        .spawn(move || connect_clamd(&env, &env.settings.load()))?;
+    let held = waited(|| blocked_in_unix(SWAP_THREAD));
+    fs::rename(socket_of(&rig), rig.dir.path().join("run/moved"))?;
+    let impostor = listen(&socket_of(&rig))?;
+    let _first = original.accept()?;
+    let connected = scan.join().map_err(|_panic| "the connection thread ended badly")?;
+    assert!(held);
+    assert!(connected.is_ok());
+    original.set_nonblocking(true)?;
+    impostor.set_nonblocking(true)?;
+    assert!(original.accept().is_ok());
+    assert!(matches!(impostor.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+    Ok(())
+}
+
+
+#[test]
+fn the_production_clock_moves() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let env = production_env(dir.path())?;
+    let before = (env.clock)();
+    std::thread::sleep(Duration::from_millis(CLOCK_STEP_MILLIS));
+    assert!((env.clock)() > before);
     Ok(())
 }

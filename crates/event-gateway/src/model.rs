@@ -151,6 +151,8 @@ pub struct Gateway {
 /// Batches refused since the start, one counter per refusal kind.
 #[derive(Default)]
 pub struct Refusals {
+    /// Batches confirmed since the last line that told their number; that line puts it back to 0.
+    pub batches_published: AtomicU64,
     pub not_an_object: AtomicU64,
     pub payload_too_large: AtomicU64,
     pub too_many_events: AtomicU64,

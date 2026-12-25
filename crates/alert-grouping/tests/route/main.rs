@@ -428,6 +428,7 @@ async fn an_empty_incomplete_read_has_no_groups_and_no_oldest() -> TestResult {
         alerts: Vec::new(),
         next: fixture::cursor_after(&numbered(TENANT, "r1", 1)),
         folds: std::collections::BTreeMap::new(),
+        agents: std::collections::BTreeMap::new(),
     }]);
     let json = flow_json(list, &plan).await?;
     assert_eq!(field(&json, "complete")?, &Value::Bool(false));

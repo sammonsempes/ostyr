@@ -1,0 +1,779 @@
+//! The `deployments` module: the software deployments of one Git file, read with their stored state, and advanced wave by wave through signed orders.
+#![cfg(unix)]
+
+
+use crate::commands::{
+    audit_after_hook, body_bytes, finished, issue_leased, refusal_response, slot_of, Caller, CommandsRuntime, CommandsState, IssueSlots, Refusal,
+    BODY_LIMIT, POOL_FULL,
+};
+use crate::deployments_advance::{
+    parse_advance, prefix_of, run_advance, AdvanceBody, AdvanceTools, AdvanceView, FailedDevice, ADVANCE_DECLARED_KEYS,
+};
+use crate::deployments_store::{read_counts, read_run, status_of, RunKey, RunRow, RunState, StartCaps, StateCount};
+use crate::error::PlatformError;
+use crate::model::Module;
+use crate::traces::context_of;
+use crate::types::{AdvanceToolsFn, DeployFileFn, ReadStoreFn};
+use alerts::backend::lease;
+use alerts::settings::module_audit;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use command_issue::error::IssueError;
+use command_issue::issue::{IssueAction, IssueRequest, Issued};
+use core_api::model::{ApiIdentity, Authenticated, ErrorBody, RequestId, Requirement, Rule};
+use core_api::routes::route_key;
+use core_api::types::{AccessTable, SharedListener, SharedState, StartupReloadFn};
+use core_audit::log::append_declared;
+use core_audit::model::NewEntry;
+use core_config::reload::{current_config, reload, ReloadEngine};
+use core_config::types::SettingsMap;
+use core_pg::scope::tenant_scope;
+use core_pg::settings::PgSettings;
+use patch_rollout::deploy::{halt_word, next_devices, INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
+use patch_rollout::deploy_file::{manager_word, valid_deployment_name};
+use patch_rollout::deploy_load::open_deployments_engine;
+use patch_rollout::types::{Decision, Deployment, DeploymentFile, DeviceRun, DeviceStatus, FailureReason, LoadedDeployments, Wave};
+use remote_shell::backend::{pg_execute, pg_store_fn};
+use remote_shell::error::StoreError;
+use remote_shell::open::{PERMISSION_DEPLOYMENT_READ, PERMISSION_DEPLOYMENT_RUN};
+use remote_shell::types::SharedStore;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use time::OffsetDateTime;
+use tokio::sync::Semaphore;
+use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::{OpenApi, ToSchema};
+
+
+pub const SETTING_DEPLOYMENTS_FILE: &str = "deployments.file";
+
+
+pub const SETTING_DEPLOY_SEED_FILE: &str = "commands.deploy_seed_file";
+
+
+pub const SETTING_DEPLOY_KEY_ID: &str = "commands.deploy_key_id";
+
+
+pub const LIST_PATH: &str = "/deployments";
+
+
+pub const DETAIL_PATH: &str = "/deployments/{name}";
+
+
+pub const ADVANCE_PATH: &str = "/deployments/{name}/advance";
+
+
+/// The rows one tenant may hold: above one full file of 64 deployments of 1 024 devices. Rows are never pruned.
+pub const MAX_RUN_ROWS_PER_TENANT: i64 = 100_000;
+
+
+/// The deployment orders one agent may hold without an outcome, far below the 900 sensitive orders it shares with updates, policies and shells.
+pub const MAX_UNCONFIRMED_DEPLOYMENTS_PER_AGENT: i64 = 32;
+
+
+pub const STATE_NOT_ISSUED: &str = "not_issued";
+
+
+pub const STATE_FAILED: &str = "failed";
+
+
+/// A failed device below the failure limit: its wave never ends, so the next one never opens.
+pub const WORD_WAITING_ON_FAILURE: &str = "waiting_on_failure";
+
+
+pub const BAD_REQUEST: Refusal = Refusal {
+    status: StatusCode::BAD_REQUEST,
+    code: "bad_request",
+    message: "the request is malformed",
+};
+
+
+pub const NOT_FOUND: Refusal = Refusal {
+    status: StatusCode::NOT_FOUND,
+    code: "deployment_not_found",
+    message: "no such deployment",
+};
+
+
+pub const NOT_LOADED: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "deployments_not_loaded",
+    message: "no valid deployment file is loaded",
+};
+
+
+pub const TENANT_MISMATCH: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "deployment_tenant_mismatch",
+    message: "the deployment file belongs to another tenant",
+};
+
+
+pub const DIGEST_CHANGED: Refusal = Refusal {
+    status: StatusCode::CONFLICT,
+    code: "digest_changed",
+    message: "the deployment changed since it was shown",
+};
+
+
+pub const INVALID_DEVICE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "invalid_device",
+    message: "the deployment names a device no order can reach",
+};
+
+
+pub const STEP_UP_UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "step_up_unavailable",
+    message: "a deployment needs a passkey confirmation, which this login mode does not offer",
+};
+
+
+pub const REQUEST_NOT_AVAILABLE: Refusal = Refusal {
+    status: StatusCode::NOT_FOUND,
+    code: "request_not_available",
+    message: "no such pending deployment request",
+};
+
+
+pub const REQUEST_MISMATCH: Refusal = Refusal {
+    status: StatusCode::FORBIDDEN,
+    code: "request_mismatch",
+    message: "the request was confirmed for another deployment or another digest",
+};
+
+
+pub const STOPPED: Refusal = Refusal {
+    status: StatusCode::CONFLICT,
+    code: "deployment_stopped",
+    message: "a device of this deployment failed: it starts again only with a changed value in its entry of the file",
+};
+
+
+pub const RUN_ROWS_FULL: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "run_rows_full",
+    message: "the deployment register is full; some devices may already have their order",
+};
+
+
+pub const ROWS_OVER_BOUND: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "rows_over_bound",
+    message: "the deployment holds more rows than a file can name",
+};
+
+
+pub const UNAVAILABLE: Refusal = Refusal {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "deployments_unavailable",
+    message: "the deployment register is unavailable, retry later",
+};
+
+
+pub const STORED_VALUE: Refusal = Refusal {
+    status: StatusCode::INTERNAL_SERVER_ERROR,
+    code: "stored_value",
+    message: "a stored value is refused",
+};
+
+
+pub const INTERNAL: Refusal = Refusal {
+    status: StatusCode::INTERNAL_SERVER_ERROR,
+    code: "internal",
+    message: "the request cannot be handled",
+};
+
+
+/// The settings read at start; the seed and its key id are read by the commands module and required here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentsFiles {
+    pub deployments: PathBuf,
+}
+
+
+/// The live file, and the commands runtime that signs and publishes with its deploy pair.
+#[derive(Clone)]
+pub struct DeploymentsRuntime {
+    pub file: Arc<ReloadEngine<LoadedDeployments>>,
+    pub commands: CommandsRuntime,
+}
+
+
+/// What the three routes work through; a test replaces the file, the store and the issuer.
+#[derive(Clone)]
+pub struct DeploymentsBackend {
+    pub file: DeployFileFn,
+    pub read: ReadStoreFn,
+    pub advance: AdvanceToolsFn,
+}
+
+
+/// The devices of one deployment by state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DeploymentSummary {
+    pub name: String,
+    /// The first 12 characters of the entry digest
+    pub digest: String,
+    pub counts: BTreeMap<String, u64>,
+    #[schema(value_type = Option<String>)]
+    pub stopped: Option<&'static str>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DeploymentListView {
+    pub deployments: Vec<DeploymentSummary>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DeviceView {
+    pub device: String,
+    #[schema(value_type = String)]
+    pub state: &'static str,
+    pub reason: Option<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct WaveView {
+    pub soak_seconds: u32,
+    pub devices: Vec<DeviceView>,
+}
+
+
+/// Every value the digest covers, from the one read of the file that gave the digest, with the stored state of each device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DeploymentView {
+    pub name: String,
+    /// The full entry digest: what an advance must send back
+    pub digest: String,
+    #[schema(value_type = String)]
+    pub manager: &'static str,
+    pub package: String,
+    pub version: String,
+    pub service: Option<String>,
+    pub settle_seconds: u32,
+    pub stop_after_failures: usize,
+    pub waves: Vec<WaveView>,
+    #[schema(value_type = Option<String>)]
+    pub stopped: Option<&'static str>,
+}
+
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(list_endpoint, detail_endpoint, advance_endpoint),
+    components(schemas(
+        AdvanceBody,
+        AdvanceView,
+        FailedDevice,
+        DeploymentListView,
+        DeploymentSummary,
+        DeploymentView,
+        WaveView,
+        DeviceView
+    ))
+)]
+pub struct DeploymentsDoc;
+
+
+/// The module needs `commands` (the signer and the publisher) and `remote_shell` (the request and its confirmation), then each of its three settings, named when missing.
+pub fn deployments_files_of(settings: &SettingsMap, modules: &[Module]) -> Result<Option<DeploymentsFiles>, PlatformError> {
+    if modules.contains(&Module::Deployments) {
+        modules
+            .contains(&Module::Commands)
+            .then_some(())
+            .ok_or(PlatformError::DeploymentsNeedCommands)?;
+        modules
+            .contains(&Module::RemoteShell)
+            .then_some(())
+            .ok_or(PlatformError::DeploymentsNeedShell)?;
+        let value_of = |key: &'static str| settings.get(key).ok_or(PlatformError::MissingDeploymentsSetting(key));
+        let deployments = PathBuf::from(value_of(SETTING_DEPLOYMENTS_FILE)?);
+        value_of(SETTING_DEPLOY_SEED_FILE)?;
+        value_of(SETTING_DEPLOY_KEY_ID)?;
+        Ok(Some(DeploymentsFiles { deployments }))
+    } else {
+        Ok(None)
+    }
+}
+
+
+/// The engine opens empty: the audit log is not open yet, so the first file is taken by `deployments_startup`.
+pub fn open_deployments(
+    files: &DeploymentsFiles,
+    commands: &CommandsRuntime,
+    tenant: &str,
+    module: &str,
+    listener: &SharedListener,
+) -> DeploymentsRuntime {
+    DeploymentsRuntime {
+        file: Arc::new(open_deployments_engine(
+            files.deployments.clone(),
+            module_audit(listener.clone()),
+            context_of(tenant, module, &files.deployments),
+        )),
+        commands: commands.clone(),
+    }
+}
+
+
+/// Runs once the audit log is open and before the first request: the first file is an audited reload like every later one.
+pub fn deployments_startup(runtime: &DeploymentsRuntime) -> StartupReloadFn {
+    let engine = Arc::clone(&runtime.file);
+    Box::new(move || reload(&engine))
+}
+
+
+/// The process audit log, with the keys an advance declares.
+pub fn append_advance(app: &SharedState, entry: NewEntry) -> Result<(), agent_command::types::BoxError> {
+    append_declared(&app.audit, entry, &ADVANCE_DECLARED_KEYS)
+        .map(|_record| ())
+        .map_err(agent_command::types::BoxError::from)
+}
+
+
+pub fn store_refusal(error: &StoreError) -> Refusal {
+    let category = error.to_string();
+    tracing::warn!(category, "deployment register refused");
+    match error {
+        StoreError::Lease(alerts::error::StoreError::Busy) => POOL_FULL,
+        StoreError::BadRow { .. } | StoreError::StoredValue { .. } => STORED_VALUE,
+        _ => UNAVAILABLE,
+    }
+}
+
+
+/// One snapshot of the file, of this tenant.
+pub fn file_of(backend: &DeploymentsBackend, tenant: &str) -> Result<DeploymentFile, Refusal> {
+    let loaded = (backend.file)();
+    let file = loaded.as_ref().as_ref().ok_or(NOT_LOADED)?;
+    (file.tenant == tenant).then(|| file.clone()).ok_or(TENANT_MISMATCH)
+}
+
+
+pub fn entry_of(file: &DeploymentFile, name: &str) -> Result<Deployment, Refusal> {
+    file.deployments.iter().find(|entry| entry.name == name).cloned().ok_or(NOT_FOUND)
+}
+
+
+/// A name of letters, digits and `-` only that is not of the grammar names no deployment; anything else is no name at all.
+pub fn name_of(path: Result<UrlPath<String>, PathRejection>) -> Result<String, Refusal> {
+    let UrlPath(name) = path.map_err(|_rejection| BAD_REQUEST)?;
+    let shaped = name.chars().all(|character| character.is_ascii_alphanumeric() || character == '-');
+    if valid_deployment_name(&name) {
+        Ok(name)
+    } else if shaped {
+        Err(NOT_FOUND)
+    } else {
+        Err(BAD_REQUEST)
+    }
+}
+
+
+/// The rows of the run, at most the devices one deployment may name.
+pub async fn run_devices(store: &SharedStore, key: &RunKey) -> Result<Vec<RunRow>, Refusal> {
+    read_run(store, key).await.map_err(|error| store_refusal(&error))?.ok_or(ROWS_OVER_BOUND)
+}
+
+
+/// One status per device of the entry, `NotIssued` written out; a row for a device the entry does not name is refused.
+pub fn device_runs(entry: &Deployment, rows: &[RunRow]) -> Result<Vec<DeviceRun>, Refusal> {
+    let states: BTreeMap<&str, &RunState> = rows.iter().map(|row| (row.device.as_str(), &row.state)).collect();
+    let runs: Vec<DeviceRun> = entry
+        .waves
+        .iter()
+        .flat_map(|wave| wave.devices.iter())
+        .map(|device| DeviceRun {
+            tenant: entry.tenant.clone(),
+            device: device.clone(),
+            status: states.get(device.as_str()).map_or(DeviceStatus::NotIssued, |state| status_of(state)),
+        })
+        .collect();
+    let issued = runs.iter().filter(|run| run.status != DeviceStatus::NotIssued).count();
+    (issued == rows.len()).then_some(runs).ok_or(STORED_VALUE)
+}
+
+
+pub fn failed_in(wave: &Wave, rows: &[RunRow]) -> bool {
+    rows.iter()
+        .any(|row| matches!(row.state, RunState::Failed { .. }) && wave.devices.contains(&row.device))
+}
+
+
+/// Why nothing but a changed entry moves this deployment on: a stop, or a wave that waits on a failed device.
+pub fn hold_word(entry: &Deployment, decision: &Decision, rows: &[RunRow]) -> Option<&'static str> {
+    match decision {
+        Decision::Stopped { reason, .. } => Some(halt_word(*reason)),
+        Decision::Waiting { wave } => entry
+            .waves
+            .get(*wave)
+            .filter(|held| failed_in(held, rows))
+            .map(|_held| WORD_WAITING_ON_FAILURE),
+        _ => None,
+    }
+}
+
+
+/// The stop of a list line, from its counts alone: a failure that stops at once, else more failures than the limit.
+pub fn stop_of_counts(counts: &[StateCount], stop_after_failures: usize) -> Option<&'static str> {
+    let reasons: Vec<(FailureReason, u64)> = counts
+        .iter()
+        .filter_map(|group| {
+            group
+                .reason
+                .as_deref()
+                .map(|word| (crate::deployments_store::reason_of(word), group.count))
+        })
+        .collect();
+    let failures: u64 = reasons.iter().map(|(_reason, count)| *count).sum();
+    reasons
+        .iter()
+        .find_map(|(reason, _count)| match reason {
+            FailureReason::RollbackFailed => Some(ROLLBACK_FAILED),
+            FailureReason::Interrupted => Some(INTERRUPTED),
+            FailureReason::ProtectedPackageLost => Some(PROTECTED_PACKAGE_LOST),
+            FailureReason::Other => None,
+        })
+        .or_else(|| (usize::try_from(failures).unwrap_or(usize::MAX) > stop_after_failures).then_some(TOO_MANY_FAILURES))
+}
+
+
+pub fn summary_of(entry: &Deployment, counts: &[StateCount]) -> DeploymentSummary {
+    let devices: usize = entry.waves.iter().map(|wave| wave.devices.len()).sum();
+    let mut states: BTreeMap<String, u64> = BTreeMap::new();
+    for group in counts {
+        *states.entry(group.state.clone()).or_default() += group.count;
+    }
+    let issued: u64 = states.values().sum();
+    states.insert(
+        STATE_NOT_ISSUED.to_owned(),
+        u64::try_from(devices).unwrap_or(u64::MAX).saturating_sub(issued),
+    );
+    DeploymentSummary {
+        name: entry.name.clone(),
+        digest: prefix_of(&entry.entry_digest),
+        counts: states,
+        stopped: stop_of_counts(counts, entry.stop_after_failures),
+    }
+}
+
+
+pub fn device_view(device: &str, state: Option<&RunState>) -> DeviceView {
+    let (word, reason) = match state {
+        None => (STATE_NOT_ISSUED, None),
+        Some(RunState::Issuing { .. }) => ("issuing", None),
+        Some(RunState::Issued { .. }) => ("issued", None),
+        Some(RunState::Succeeded { .. }) => ("succeeded", None),
+        Some(RunState::Failed { reason }) => (STATE_FAILED, Some(reason.clone())),
+    };
+    DeviceView {
+        device: device.to_owned(),
+        state: word,
+        reason,
+    }
+}
+
+
+pub fn detail_of(entry: &Deployment, rows: &[RunRow], now: OffsetDateTime) -> Result<DeploymentView, Refusal> {
+    let runs = device_runs(entry, rows)?;
+    let decision = next_devices(entry, &runs, now).map_err(|error| {
+        tracing::error!(%error, "deployment runs refused");
+        INTERNAL
+    })?;
+    let states: BTreeMap<&str, &RunState> = rows.iter().map(|row| (row.device.as_str(), &row.state)).collect();
+    Ok(DeploymentView {
+        name: entry.name.clone(),
+        digest: entry.entry_digest.clone(),
+        manager: manager_word(entry.manager),
+        package: entry.package.clone(),
+        version: entry.version.clone(),
+        service: entry.service.clone(),
+        settle_seconds: entry.settle_seconds,
+        stop_after_failures: entry.stop_after_failures,
+        waves: entry
+            .waves
+            .iter()
+            .map(|wave| WaveView {
+                soak_seconds: wave.soak_seconds,
+                devices: wave
+                    .devices
+                    .iter()
+                    .map(|device| device_view(device, states.get(device.as_str()).copied()))
+                    .collect(),
+            })
+            .collect(),
+        stopped: hold_word(entry, &decision, rows),
+    })
+}
+
+
+pub fn no_query(query: Option<String>) -> Result<(), Refusal> {
+    query.map_or(Ok(()), |_text| Err(BAD_REQUEST))
+}
+
+
+/// One statement per deployment of the file, on one connection.
+pub async fn list_flow(backend: DeploymentsBackend, tenant: String, query: Option<String>) -> Result<DeploymentListView, Refusal> {
+    no_query(query)?;
+    let file = file_of(&backend, &tenant)?;
+    let scope = tenant_scope(&tenant).map_err(|_refused| INTERNAL)?;
+    let store = (backend.read)().await.map_err(|error| store_refusal(&error))?;
+    let mut deployments = Vec::with_capacity(file.deployments.len());
+    for entry in &file.deployments {
+        let key = RunKey {
+            scope: scope.clone(),
+            deployment: entry.name.clone(),
+            digest: entry.entry_digest.clone(),
+        };
+        let counts = read_counts(&store, &key).await.map_err(|error| store_refusal(&error))?;
+        deployments.push(summary_of(entry, &counts));
+    }
+    Ok(DeploymentListView { deployments })
+}
+
+
+pub async fn detail_flow(
+    backend: DeploymentsBackend,
+    app: SharedState,
+    tenant: String,
+    name: Result<String, Refusal>,
+    query: Option<String>,
+) -> Result<DeploymentView, Refusal> {
+    let wanted = name?;
+    no_query(query)?;
+    let entry = entry_of(&file_of(&backend, &tenant)?, &wanted)?;
+    let key = RunKey {
+        scope: tenant_scope(&tenant).map_err(|_refused| INTERNAL)?,
+        deployment: entry.name.clone(),
+        digest: entry.entry_digest.clone(),
+    };
+    let store = (backend.read)().await.map_err(|error| store_refusal(&error))?;
+    let rows = run_devices(&store, &key).await?;
+    detail_of(&entry, &rows, (app.clock)())
+}
+
+
+pub fn answer<View: Serialize>(outcome: Result<View, Refusal>) -> Response {
+    match outcome {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal_response(&refusal),
+    }
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/deployments",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Every deployment of the file with its devices by state", body = DeploymentListView),
+        (status = 400, description = "`bad_request`: a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 429, description = "`too_many_requests`: the pool is full", body = ErrorBody),
+        (status = 500, description = "`stored_value`: a stored row is refused", body = ErrorBody),
+        (status = 503, description = "`deployments_not_loaded`, `deployment_tenant_mismatch` or `deployments_unavailable`", body = ErrorBody)
+    )
+)]
+pub async fn list_endpoint(
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(backend): Extension<DeploymentsBackend>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let tenant = identity.tenant.clone();
+    finished(tokio::spawn(async move { answer(list_flow(backend, tenant, query).await) }).await)
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/deployments/{name}",
+    params(("name" = String, Path, description = "The deployment name of the file")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Every value the digest covers and the stored state of each device", body = DeploymentView),
+        (status = 400, description = "`bad_request`: not a name, or a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "`deployment_not_found`", body = ErrorBody),
+        (status = 429, description = "`too_many_requests`: the pool is full", body = ErrorBody),
+        (status = 500, description = "`stored_value`: a stored row is refused", body = ErrorBody),
+        (status = 503, description = "`deployments_not_loaded`, `deployment_tenant_mismatch`, `rows_over_bound` or `deployments_unavailable`", body = ErrorBody)
+    )
+)]
+pub async fn detail_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(backend): Extension<DeploymentsBackend>,
+    path: Result<UrlPath<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let tenant = identity.tenant.clone();
+    let name = name_of(path);
+    finished(tokio::spawn(async move { answer(detail_flow(backend, app, tenant, name, query).await) }).await)
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/deployments/{name}/advance",
+    params(("name" = String, Path, description = "The deployment name of the file")),
+    request_body(content = AdvanceBody, content_type = "application/json"),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The confirmation is used; what was ordered, deferred, already taken or failed, device by device. Every other status but `run_rows_full` and `internal` means that this call ordered nothing", body = AdvanceView),
+        (status = 400, description = "`bad_request`: not a name, a malformed body or a query string; nothing ordered", body = ErrorBody),
+        (status = 401, description = "No valid session; nothing ordered", body = ErrorBody),
+        (status = 403, description = "Permission denied, `mfa_missing`, `mfa_not_fresh`, `mfa_expired`, another `mfa_` code or `request_mismatch`; nothing ordered", body = ErrorBody),
+        (status = 404, description = "`deployment_not_found` or `request_not_available`; nothing ordered by this call", body = ErrorBody),
+        (status = 409, description = "`digest_changed`, or `deployment_stopped`: a failed device holds it until its entry changes; nothing ordered", body = ErrorBody),
+        (status = 413, description = "`payload_too_large`: body over 1 KiB; nothing ordered", body = ErrorBody),
+        (status = 429, description = "`too_many_requests`: the pool is full; nothing ordered", body = ErrorBody),
+        (status = 500, description = "`stored_value`: nothing ordered. `internal`: unknown, read the deployment", body = ErrorBody),
+        (status = 503, description = "`step_up_unavailable`, `deployments_not_loaded`, `deployment_tenant_mismatch`, `invalid_device`, `rows_over_bound` or `deployments_unavailable`: nothing ordered. `run_rows_full`: some devices may have their order", body = ErrorBody)
+    )
+)]
+pub async fn advance_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    session: (Extension<RequestId>, Extension<Authenticated>),
+    Extension(backend): Extension<DeploymentsBackend>,
+    path: Result<UrlPath<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let (Extension(request_id), Extension(authenticated)) = session;
+    let caller = Caller {
+        app,
+        identity,
+        request_id: request_id.0,
+        user: authenticated.user,
+        append: append_advance,
+        note: Vec::new(),
+    };
+    let asked = body_bytes(query, body).and_then(|bytes| parse_advance(&bytes));
+    finished(tokio::spawn(async move { answer(run_advance(caller, backend, name_of(path), asked).await) }).await)
+}
+
+
+/// Signs and publishes one deployment order on its own lease with the live deploy pair; a failure after the audit record gets its own record.
+pub async fn issue_deployment(state: Arc<CommandsState>, caller: Caller, device: String, action: IssueAction) -> Result<Issued, IssueError> {
+    let writer = Caller {
+        append: state.runtime.append,
+        ..caller
+    };
+    let held = lease(&state.engine, &state.permits)
+        .await
+        .map_err(|error| IssueError::Hook(Box::new(error)))?;
+    let slots = IssueSlots {
+        deploy: slot_of(state.runtime.deploy.as_ref()),
+        ..IssueSlots::default()
+    };
+    let request = IssueRequest {
+        tenant: &writer.identity.tenant,
+        agent_id: &device,
+        action,
+    };
+    issue_leased(&writer, &state.runtime, &held, &slots, &request)
+        .await
+        .map_err(|(error, hooked)| {
+            if let Some(issued) = hooked {
+                audit_after_hook(&writer, &issued, &error);
+            }
+            error
+        })
+}
+
+
+/// One connection for a whole read; it goes back to the pool with the last statement.
+pub async fn leased_store(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>) -> Result<SharedStore, StoreError> {
+    let held = Arc::new(lease(&engine, &permits).await.map_err(StoreError::from)?);
+    Ok(Arc::new(move |scope, statement| {
+        let own = Arc::clone(&held);
+        Box::pin(async move { pg_execute(&own.client, own.deadline, scope, statement).await })
+    }))
+}
+
+
+/// One advance takes one place of the pool until it ends, and opens its connections one at a time inside it: a full pool refuses it before anything, never in the middle.
+pub fn advance_tools(commands: &CommandsRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> Option<AdvanceTools> {
+    let place = Arc::clone(permits).try_acquire_owned().ok()?;
+    let own = Arc::new(Semaphore::new(1));
+    let state = Arc::new(CommandsState {
+        runtime: commands.clone(),
+        engine: Arc::clone(engine),
+        permits: Arc::clone(&own),
+    });
+    Some(AdvanceTools {
+        store: pg_store_fn(engine, &own),
+        issue: Arc::new(move |caller, device, action| Box::pin(issue_deployment(Arc::clone(&state), caller, device, action))),
+        caps: StartCaps {
+            rows: MAX_RUN_ROWS_PER_TENANT,
+            device: MAX_UNCONFIRMED_DEPLOYMENTS_PER_AGENT,
+        },
+        place,
+    })
+}
+
+
+pub fn deployments_backend(runtime: &DeploymentsRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> DeploymentsBackend {
+    let file = Arc::clone(&runtime.file);
+    let (read_engine, read_permits) = (Arc::clone(engine), Arc::clone(permits));
+    let (commands, issue_engine, issue_permits) = (runtime.commands.clone(), Arc::clone(engine), Arc::clone(permits));
+    DeploymentsBackend {
+        file: Arc::new(move || current_config(&file)),
+        read: Arc::new(move || Box::pin(leased_store(Arc::clone(&read_engine), Arc::clone(&read_permits)))),
+        advance: Arc::new(move || advance_tools(&commands, &issue_engine, &issue_permits)),
+    }
+}
+
+
+pub fn deployments_router(backend: DeploymentsBackend) -> Router<SharedState> {
+    Router::new()
+        .route(LIST_PATH, get(list_endpoint))
+        .route(DETAIL_PATH, get(detail_endpoint))
+        .route(ADVANCE_PATH, post(advance_endpoint).layer(DefaultBodyLimit::max(BODY_LIMIT)))
+        .layer(Extension(backend))
+}
+
+
+pub fn deployments_mounted(runtime: &DeploymentsRuntime, engine: &Arc<ReloadEngine<PgSettings>>, permits: &Arc<Semaphore>) -> Router<SharedState> {
+    deployments_router(deployments_backend(runtime, engine, permits))
+}
+
+
+/// Neither permission is in a built-in role: a custom role grants them. Sensitive, so every call is also an `api.request` record.
+pub fn deployments_access() -> AccessTable {
+    [
+        ("GET", LIST_PATH, PERMISSION_DEPLOYMENT_READ),
+        ("GET", DETAIL_PATH, PERMISSION_DEPLOYMENT_READ),
+        ("POST", ADVANCE_PATH, PERMISSION_DEPLOYMENT_RUN),
+    ]
+    .into_iter()
+    .map(|(method, path, permission)| {
+        (
+            route_key(method, path),
+            Rule {
+                requirement: Requirement::Permission(permission.to_owned()),
+                sensitive: true,
+            },
+        )
+    })
+    .collect()
+}
+
+
+pub fn deployments_document() -> OpenApiDocument {
+    DeploymentsDoc::openapi()
+}

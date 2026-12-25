@@ -1263,6 +1263,31 @@ fn privileged_roles_need_a_configured_mfa_claim() -> TestResult {
 
 
 #[test]
+fn a_custom_role_with_the_scan_right_needs_a_second_factor_over_oidc() -> TestResult {
+    let catalog = load_catalog(r#"[{"name":"scanner","permissions":["command.av_scan"]}]"#.as_bytes())?;
+    let text = CONFIG_TEXT.replace("[analyst]", "[scanner]");
+    let mut fixture = fixture_over(Vec::new())?;
+    fixture.config = parse_oidc_config(&text, "oidc.yaml", &catalog)?;
+    fixture.catalog = catalog;
+    let mut state = State::default();
+    let result = login_with(&fixture, &mut state, &spec())?;
+    assert!(matches!(result, Err(AuthError::InvalidCredentials)));
+    assert!(state.sessions.is_empty() && state.accounts.is_empty());
+    let audit = audit_text(&fixture)?;
+    assert!(
+        audit.contains("\"reason\":\"mfa_missing\"") && audit.contains("\"outcome\":\"denied\""),
+        "{audit}"
+    );
+    let strong = Spec {
+        amr: json!(["otp"]),
+        ..spec()
+    };
+    assert!(login_with(&fixture, &mut State::default(), &strong)?.is_ok());
+    Ok(())
+}
+
+
+#[test]
 fn privileged_roles_are_never_granted_without_configured_mfa() -> TestResult {
     let fixture = fixture_text(Vec::new(), CONFIG_WITHOUT_MFA)?;
     let mut state = State::default();

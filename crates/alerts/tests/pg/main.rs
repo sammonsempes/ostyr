@@ -241,6 +241,9 @@ impl Write for SharedBuffer {
 pub static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(sink).finish()));
 
 
+const AGENT: &str = "pc01";
+
+
 pub fn alert_row(id: &str) -> Vec<String> {
     let columns = [
         id,
@@ -271,6 +274,7 @@ pub fn alert_handler() -> Handler {
             if sql.contains("LEFT JOIN LATERAL") {
                 row.extend([String::new(), String::new()]);
             }
+            row.push(AGENT.to_owned());
             Reply::Rows(vec![row])
         } else {
             Reply::Done
@@ -335,7 +339,11 @@ async fn the_pg_backend_lists_and_gets_through_a_leased_connection() -> Result<(
     assert_eq!(page.alerts.len(), 1);
     let id = alert_id("acme", "r1", &["e1".to_owned()]);
     let found = (backend.get)(scope, id.clone()).await?;
-    assert_eq!(found.map(|detail| detail.alert.id), Some(id.clone()));
+    assert_eq!(page.agents.get(&id).map(String::as_str), Some(AGENT));
+    assert_eq!(
+        found.map(|detail| (detail.alert.id, detail.agent_id)),
+        Some((id.clone(), Some(AGENT.to_owned())))
+    );
     let change = TriageChange {
         status: TriageStatus::Closed,
         actor: "ana".to_owned(),

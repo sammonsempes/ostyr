@@ -1,6 +1,7 @@
 use crate::dedup::{dedup_params, insert_token};
 use crate::error::{InsertClass, InsertError};
-use crate::model::{ClaimCounts, Document, Flattening};
+use crate::model::{ClaimCounts, Document, Flattening, RepairCounts};
+use crate::repair::{add_repairs, log_repairs, repair_row};
 use crate::settings::{is_loopback_http, IngestSettings};
 use crate::types::SinkFn;
 pub use core_clickhouse::client::{
@@ -185,17 +186,19 @@ pub fn add_counts(left: ClaimCounts, right: ClaimCounts) -> ClaimCounts {
         tenant_tier: left.tenant_tier + right.tenant_tier,
         agent_id: left.agent_id + right.agent_id,
         case_variants: left.case_variants + right.case_variants,
+        repaired: add_repairs(left.repaired, right.repaired),
     }
 }
 
 
-/// One JSONEachRow line per document and what the payloads claimed: `tenant` is the subject's, `agent.id` the header id or empty, `tenant_tier` unset.
+/// One line per document in the shape of the table, and what was claimed: `tenant` is the subject's, `agent.id` the header id or empty, no `tenant_tier`.
 pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, ClaimCounts), serde_json::Error> {
     documents
         .iter()
         .try_fold((Vec::new(), ClaimCounts::default()), |(mut body, total), document| {
             let mut row = flatten_event(&document.payload)?;
             let claimed = strip_claims(&mut row, tenant);
+            let repaired = repair_row(&mut row, document.timestamp);
             row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
             row.insert(
                 AGENT_ID_COLUMN.to_owned(),
@@ -203,7 +206,7 @@ pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, Cla
             );
             body.extend_from_slice(Value::Object(row).to_string().as_bytes());
             body.push(b'\n');
-            Ok((body, add_counts(total, claimed)))
+            Ok((body, add_counts(total, ClaimCounts { repaired, ..claimed })))
         })
 }
 
@@ -251,12 +254,19 @@ pub fn insert_rows(agent: &Agent, settings: &IngestSettings, password: &str, bod
 
 /// One warn per insert when a payload forged a claim, one debug when only the gateway's own key was dropped; counts only.
 pub fn log_claims(counts: ClaimCounts) {
-    let forged = ClaimCounts { own_tenant: 0, ..counts };
-    let own_tenant = counts.own_tenant;
-    if forged == ClaimCounts::default() {
+    let ClaimCounts {
+        tenant,
+        own_tenant,
+        tenant_tier,
+        agent_id,
+        case_variants,
+        ..
+    } = counts;
+    if tenant + tenant_tier + agent_id + case_variants == 0 {
         debug!(own_tenant, "gateway tenant keys dropped");
     } else {
-        warn!(?counts, "payload claims on authoritative or case-variant columns dropped");
+        let claims = format!("tenant={tenant} own_tenant={own_tenant} tenant_tier={tenant_tier} agent_id={agent_id} case_variants={case_variants}");
+        warn!(%claims, "payload claims on authoritative or case-variant columns dropped");
     }
 }
 
@@ -271,9 +281,14 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
             warn!(?class, "an event could not be rendered as a row");
             InsertError::Class(InsertClass::ParseError)
         })?;
-        if ignored != ClaimCounts::default() {
-            log_claims(ignored);
+        let claims = ClaimCounts {
+            repaired: RepairCounts::default(),
+            ..ignored
+        };
+        if claims != ClaimCounts::default() {
+            log_claims(claims);
         }
+        log_repairs(ignored.repaired);
         let agent = agent_for(&snapshot)?;
         let token = insert_token(tenant, documents);
         let rows = documents.len();

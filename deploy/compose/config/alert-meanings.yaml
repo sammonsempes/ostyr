@@ -1,0 +1,406 @@
+version: 1
+entries:
+  - rule: tmp-process-seen
+    keep_title: false
+    en:
+      title: "A program was started from a temporary folder"
+      meaning: "This is normal during an installation or an update. An intruder also uses these folders, because any program can write there."
+      action: "If you were installing or updating something, there is nothing to do. If not, do not run that program again, and check who is logged in to this machine with “who”."
+    fr:
+      title: "Un programme a été lancé depuis un dossier temporaire"
+      meaning: "C'est normal pendant une installation ou une mise à jour. Un intrus utilise aussi ces dossiers, car tout programme peut y écrire."
+      action: "Si vous installiez ou mettiez à jour quelque chose, il n'y a rien à faire. Sinon, ne relancez pas ce programme et regardez qui est connecté à cette machine avec « who »."
+  - rule: whoami-run-seen
+    keep_title: false
+    en:
+      title: "Someone ran the command “whoami”"
+      meaning: "This command shows the name of the account in use. It is Ostyr's test command, and often the first move of an intruder."
+      action: "If it was you, there is nothing to do. If not, check who is logged in to this machine with “who”."
+    fr:
+      title: "Quelqu'un a lancé la commande « whoami »"
+      meaning: "Cette commande affiche le nom du compte utilisé. C'est la commande de test d'Ostyr, et souvent le premier geste d'un intrus."
+      action: "Si c'était vous, il n'y a rien à faire. Sinon, regardez qui est connecté à cette machine avec « who »."
+  - rule: decoy-file-opened-seen
+    keep_title: false
+    en:
+      title: "A decoy file was opened"
+      meaning: "Ostyr put this file there to catch intruders. Nobody has a reason to read it, except a backup or an antivirus."
+      action: "If you started neither, unplug this machine from the network. Then sit at its keyboard and check who is logged in with “who”."
+    fr:
+      title: "Un fichier piège a été ouvert"
+      meaning: "Ostyr a posé ce fichier pour repérer les intrus. Personne n'a de raison de le lire, sauf une sauvegarde ou un antivirus."
+      action: "Si vous n'avez lancé ni l'un ni l'autre, débranchez cette machine du réseau. Puis, depuis son clavier, regardez qui est connecté avec « who »."
+  - rule: ids-alert-seen
+    keep_title: false
+    en:
+      title: "Suspicious network traffic"
+      meaning: "The traffic of this machine looks like a known attack. A single alert is often a false alarm."
+      action: "Open the alert: it shows the rule that matched. If the alert comes back, or if another one names this machine, look there for a program you do not know."
+    fr:
+      title: "Trafic réseau suspect"
+      meaning: "Le trafic de cette machine ressemble à une attaque connue. Une alerte isolée est souvent une fausse alerte."
+      action: "Ouvrez l'alerte : elle montre la règle déclenchée. Si l'alerte revient, ou si une autre vise cette machine, cherchez-y un programme que vous ne connaissez pas."
+  - rule: container-escape-tool-seen
+    keep_title: false
+    en:
+      title: "An unusual tool was run inside a container"
+      meaning: "It is a tool that installs programs, or that can help to get out of the container. This is normal while an image is being built."
+      action: "If you are not building an image, list the containers of this machine with “sudo docker ps”, then stop the one you do not know."
+    fr:
+      title: "Un outil inhabituel a été lancé dans un conteneur"
+      meaning: "Cet outil sert à installer des programmes, ou peut aider à sortir du conteneur. C'est normal pendant la construction d'une image."
+      action: "Si vous ne construisez pas d'image, affichez les conteneurs de cette machine avec « sudo docker ps », puis arrêtez celui que vous ne connaissez pas."
+  - rule: container-shell-seen
+    keep_title: false
+    en:
+      title: "A command line was opened inside a container"
+      meaning: "It is often you, or the health check of the container itself."
+      action: "If it was not you, open the alert: it shows the identifier of the container. Find it in the list given by “sudo docker ps”, and check what it is used for."
+    fr:
+      title: "Une ligne de commande a été ouverte dans un conteneur"
+      meaning: "C'est souvent vous, ou le contrôle de santé du conteneur lui-même."
+      action: "Si ce n'était pas vous, ouvrez l'alerte : elle montre l'identifiant du conteneur. Retrouvez-le dans la liste donnée par « sudo docker ps » et vérifiez à quoi il sert."
+  - rule: account-change-seen
+    keep_title: false
+    en:
+      title: "An account or a scheduled task may have changed"
+      meaning: "A tool that manages accounts or scheduled tasks was run on this machine. Installations and updates do it too."
+      action: "If it was neither you nor an installation, look for an account you do not know on this machine: “getent passwd” lists them all."
+    fr:
+      title: "Un compte ou une tâche planifiée a peut-être changé"
+      meaning: "Un outil qui gère les comptes ou les tâches planifiées a été lancé sur cette machine. Les installations et les mises à jour le font aussi."
+      action: "Si ce n'est ni vous ni une installation, cherchez sur cette machine un compte que vous ne connaissez pas : « getent passwd » les affiche tous."
+  - rule: canary-hit-seen
+    keep_title: false
+    en:
+      title: "Something on your network tried a trap that nobody should use"
+      meaning: "The trap is a fake service placed by Ostyr. An infected device can touch it, and so can a tool that scans the network."
+      action: "Open the alert: it shows the address. Find it in the list of devices of your router. If you do not know the device, disconnect it."
+    fr:
+      title: "Quelque chose sur votre réseau a touché un piège que personne ne devrait utiliser"
+      meaning: "Le piège est un faux service posé par Ostyr. Un appareil infecté peut y toucher, tout comme un outil qui explore le réseau."
+      action: "Ouvrez l'alerte : elle montre l'adresse. Cherchez-la dans la liste des appareils de votre box. Si vous ne connaissez pas l'appareil, déconnectez-le."
+  - rule: canary-summary-seen
+    keep_title: false
+    en:
+      title: "The network trap could not record every visit"
+      meaning: "The trap is a fake service that nobody should use. Some visits have no alert, so a device may be missing."
+      action: "Look first at the other alerts about the trap: they show the addresses. Find each one in the list of devices of your router."
+    fr:
+      title: "Le piège du réseau n'a pas pu noter toutes les visites"
+      meaning: "Le piège est un faux service que personne ne devrait utiliser. Certaines visites n'ont pas d'alerte : un appareil peut donc manquer."
+      action: "Regardez d'abord les autres alertes du piège : elles montrent les adresses. Cherchez chacune d'elles dans la liste des appareils de votre box."
+  - rule: metric.host.cpu.high
+    keep_title: false
+    en:
+      title: "The processor of a machine is very busy"
+      meaning: "Programs are using most of its power. This is normal for a while, for example during an update or a backup."
+      action: "The “Hosts” page of Ostyr shows which machine. If it lasts, run “top” there and look at the first program in the list."
+    fr:
+      title: "Le processeur d'une machine est très occupé"
+      meaning: "Des programmes utilisent presque toute sa puissance. C'est normal un moment, par exemple pendant une mise à jour ou une sauvegarde."
+      action: "La page « Hôtes » d'Ostyr montre de quelle machine il s'agit. Si cela dure, lancez-y « top » et regardez le premier programme de la liste."
+  - rule: metric.fleet.disk.root.low
+    keep_title: false
+    en:
+      title: "The main disk of a machine is almost full"
+      meaning: "Once it is full, programs stop working and can lose what they were saving."
+      action: "The “Hosts” page of Ostyr shows which machine. Move large files to another disk before it is full. “df -h” shows the space left."
+    fr:
+      title: "Le disque principal d'une machine est presque plein"
+      meaning: "Une fois le disque plein, les programmes s'arrêtent et peuvent perdre ce qu'ils enregistraient."
+      action: "La page « Hôtes » d'Ostyr montre de quelle machine il s'agit. Déplacez de gros fichiers vers un autre disque. « df -h » montre la place restante."
+  - rule: metric.fleet.memory.low
+    keep_title: false
+    en:
+      title: "A machine is short of memory"
+      meaning: "Memory has been short for several minutes. The machine slows down, and the system may stop a program by itself."
+      action: "The “Hosts” page of Ostyr shows which machine. Run “top” there and press M: the first program uses the most memory. Save your work, then close it."
+    fr:
+      title: "Une machine manque de mémoire"
+      meaning: "La mémoire manque depuis plusieurs minutes. La machine ralentit, et le système peut arrêter un programme de lui-même."
+      action: "La page « Hôtes » d'Ostyr montre de quelle machine il s'agit. Lancez-y « top », tapez M : le premier programme est le plus gourmand. Enregistrez, puis fermez-le."
+  - family: "metric."
+    keep_title: true
+    en:
+      meaning: "A measurement watched by Ostyr has passed its limit, or no longer arrives."
+      action: "Open the alert: it shows which measurement. The “Hosts” page of Ostyr then shows the state of each machine."
+    fr:
+      meaning: "Une mesure suivie par Ostyr a dépassé sa limite, ou n'arrive plus."
+      action: "Ouvrez l'alerte : elle montre de quelle mesure il s'agit. La page « Hôtes » d'Ostyr montre ensuite l'état de chaque machine."
+  - family: "synthetic."
+    keep_title: true
+    en:
+      meaning: "Ostyr tests this service at regular intervals, and it no longer answers."
+      action: "If it is Ostyr itself, run “sudo docker compose --profile passkey ps” in the folder deploy/compose, and look for a service marked “unhealthy” or “restarting”."
+    fr:
+      meaning: "Ostyr teste ce service à intervalles réguliers, et il ne répond plus."
+      action: "Si c'est Ostyr lui-même, lancez « sudo docker compose --profile passkey ps » dans le dossier deploy/compose et cherchez un service « unhealthy » ou « restarting »."
+  - rule: hunt.beaconing-regular-interval
+    keep_title: false
+    en:
+      title: "A machine contacts the same address at a steady rhythm"
+      meaning: "Many ordinary programs do this, for example to look for updates. A virus that waits for orders does it too."
+      action: "The alert does not name the machine. On the “Events” page of Ostyr, look for an address that keeps coming back, and for a program you do not know."
+    fr:
+      title: "Une machine contacte la même adresse à un rythme régulier"
+      meaning: "Beaucoup de programmes ordinaires le font, par exemple pour chercher des mises à jour. Un virus qui attend des ordres le fait aussi."
+      action: "L'alerte ne nomme pas la machine. Sur la page « Événements » d'Ostyr, cherchez une adresse qui revient sans cesse et un programme que vous ne connaissez pas."
+  - rule: hunt.rare-parent-child
+    keep_title: false
+    en:
+      title: "Programs were started in a rare way"
+      meaning: "Ostyr looks for programs that are almost never started this way. It is not proof of an attack, and it is normal after an installation."
+      action: "If you installed nothing, open the “Events” page of Ostyr and look for a program you do not know."
+    fr:
+      title: "Des programmes ont été lancés d'une façon rare"
+      meaning: "Ostyr cherche les programmes qui ne sont presque jamais lancés ainsi. Ce n'est pas la preuve d'une attaque, et c'est normal après une installation."
+      action: "Si vous n'avez rien installé, ouvrez la page « Événements » d'Ostyr et cherchez un programme que vous ne connaissez pas."
+  - family: "hunt."
+    keep_title: false
+    en:
+      title: "An automatic search found something to check"
+      meaning: "Ostyr searches the stored events for unusual things. A result is not proof of an attack."
+      action: "Open the alert: it shows the name of the search. Then open the “Events” page of Ostyr and look for a program you do not know."
+    fr:
+      title: "Une recherche automatique a trouvé quelque chose à vérifier"
+      meaning: "Ostyr cherche des choses inhabituelles dans les événements enregistrés. Un résultat n'est pas la preuve d'une attaque."
+      action: "Ouvrez l'alerte : elle montre le nom de la recherche. Puis ouvrez la page « Événements » d'Ostyr et cherchez un programme que vous ne connaissez pas."
+  - family: "retro:"
+    keep_title: true
+    en:
+      meaning: "Ostyr read older events again and found one that matches a rule. It did not happen just now."
+      action: "Open the alert: it shows the time of the event. Think of what you were doing then: an installation or an update is a common cause."
+    fr:
+      meaning: "Ostyr a relu d'anciens événements et en a trouvé un qui correspond à une règle. Cela ne vient pas de se produire."
+      action: "Ouvrez l'alerte : elle montre l'heure de l'événement. Pensez à ce que vous faisiez alors : une installation ou une mise à jour en est souvent la cause."
+  - family: "retro.loss:"
+    keep_title: true
+    en:
+      meaning: "Ostyr reads older events again to check them. It could not read a part of them, so an alert may be missing."
+      action: "Open the alert: it shows the period. Look at that period on the “Events” page of Ostyr. If it happened only once, nothing is urgent."
+    fr:
+      meaning: "Ostyr relit d'anciens événements pour les vérifier. Il n'a pas pu en lire une partie : une alerte peut donc manquer."
+      action: "Ouvrez l'alerte : elle montre la période. Regardez cette période sur la page « Événements » d'Ostyr. Si c'est arrivé une seule fois, rien ne presse."
+  - rule: alerts.cap_reached
+    keep_title: true
+    en:
+      meaning: "One rule raised too many alerts in a short time. Its next alerts are not kept for a while."
+      action: "Open the alert: it shows the rule. Deal first with the cause of its alerts, or you may miss new ones."
+    fr:
+      meaning: "Une règle a produit trop d'alertes en peu de temps. Ses alertes suivantes ne sont pas gardées pendant un moment."
+      action: "Ouvrez l'alerte : elle montre la règle. Traitez d'abord la cause de ses alertes, sinon vous risquez d'en manquer de nouvelles."
+  - rule: cert.expiry
+    keep_title: true
+    en:
+      meaning: "After this date, browsers and programs refuse the certificate. The services that use it can no longer be reached normally."
+      action: "Renew the certificate before this date, or now if it has passed. The “Certificates” page of Ostyr shows its details."
+    fr:
+      meaning: "Après cette date, les navigateurs et les programmes refusent le certificat. Les services qui l'utilisent ne sont plus joignables normalement."
+      action: "Renouvelez le certificat avant cette date, ou tout de suite si elle est passée. La page « Certificats » d'Ostyr en montre le détail."
+  - rule: vuln.kev
+    keep_title: true
+    en:
+      meaning: "A program installed on this machine has a flaw that attackers already use."
+      action: "Install the updates of this machine. Open the alert: it shows the program, its version and, when it is known, the version that fixes the flaw."
+    fr:
+      meaning: "Un programme installé sur cette machine a une faille que des attaquants utilisent déjà."
+      action: "Installez les mises à jour de cette machine. Ouvrez l'alerte : elle montre le programme, sa version et, si elle est connue, la version corrigée."
+  - rule: enrol.credential_drift
+    keep_title: false
+    en:
+      title: "The account that creates passkeys needs a check"
+      meaning: "The check of the technical account that makes passkeys failed or found a change."
+      action: "Open the alert: it shows the reason. If it is “unavailable”, the sign-in service did not answer. Otherwise, add nobody and check the administrator accounts in Zitadel."
+    fr:
+      title: "Le compte qui crée les clés d'accès est à vérifier"
+      meaning: "Le contrôle du compte technique qui crée les clés d'accès a échoué ou a trouvé un changement."
+      action: "Ouvrez l'alerte : elle montre la raison. Si c'est « unavailable », la connexion n'a pas répondu. Sinon, n'ajoutez personne et vérifiez les administrateurs dans Zitadel."
+  - rule: cmdb.retired_asset_reappeared
+    keep_title: false
+    en:
+      title: "A machine that was out of service is active again"
+      meaning: "In Ostyr, it is marked as retired or destroyed, but it has just been seen again."
+      action: "Open the alert: it shows the machine. If you put it back in service, all is well. If not, find out who is using it."
+    fr:
+      title: "Une machine hors service est de nouveau active"
+      meaning: "Dans Ostyr, elle est marquée comme retirée ou détruite, mais elle vient d'être vue de nouveau."
+      action: "Ouvrez l'alerte : elle montre la machine. Si vous l'avez remise en service, tout va bien. Sinon, trouvez qui l'utilise."
+  - rule: cmdb.retired_asset_reappeared.flood
+    keep_title: false
+    en:
+      title: "Many machines that were out of service are active again"
+      meaning: "There were too many of them to raise one alert for each. Some of them have no alert."
+      action: "Look at the alerts that show a machine first. Then check the list on the “Assets” page of Ostyr."
+    fr:
+      title: "Beaucoup de machines hors service sont de nouveau actives"
+      meaning: "Il y en avait trop pour créer une alerte pour chacune. Certaines n'ont pas d'alerte."
+      action: "Regardez d'abord les alertes qui montrent une machine. Vérifiez ensuite la liste sur la page « Actifs » d'Ostyr."
+  - rule: intel.retro_match.ip
+    keep_title: false
+    en:
+      title: "Contact with an address known to be dangerous"
+      meaning: "A machine exchanged data with an address found on a list of threats. These lists sometimes hold mistakes."
+      action: "Open the alert: it shows the address and, when it is known, the machine. Run an antivirus scan on that machine."
+    fr:
+      title: "Contact avec une adresse connue comme dangereuse"
+      meaning: "Une machine a échangé des données avec une adresse qui figure sur une liste de menaces. Ces listes contiennent parfois des erreurs."
+      action: "Ouvrez l'alerte : elle montre l'adresse et, si elle est connue, la machine. Lancez une analyse antivirus sur la machine en question."
+  - rule: intel.retro_match.truncated
+    keep_title: false
+    en:
+      title: "Too many contacts with dangerous addresses to list them all"
+      meaning: "Ostyr compared the stored events with its lists of threats. Some of the results have no alert."
+      action: "Look first at the other alerts about dangerous addresses. If the same address is everywhere, it may be a mistake in a list."
+    fr:
+      title: "Trop de contacts avec des adresses dangereuses pour tous les montrer"
+      meaning: "Ostyr a comparé les événements enregistrés avec ses listes de menaces. Une partie des résultats n'a pas d'alerte."
+      action: "Regardez d'abord les autres alertes sur des adresses dangereuses. Si la même adresse est partout, c'est peut-être une erreur dans une liste."
+  - rule: dhcp.unknown_device
+    keep_title: true
+    en:
+      meaning: "A device that Ostyr does not know has joined your network. It may be a new phone, a television or a guest."
+      action: "Open the alert: it shows the address and, when it is known, the name of the device. If nobody at home knows it, block it on your router."
+    fr:
+      meaning: "Un appareil qu'Ostyr ne connaît pas a rejoint votre réseau. C'est peut-être un nouveau téléphone, une télévision ou un invité."
+      action: "Ouvrez l'alerte : elle montre l'adresse et, s'il est connu, le nom de l'appareil. Si personne chez vous ne le connaît, bloquez-le sur votre box."
+  - rule: dhcp.unknown_device.dropped
+    keep_title: false
+    en:
+      title: "Some unknown devices were not reported"
+      meaning: "Ostyr could not check every new device of your network. Some of them have no alert."
+      action: "Look at the list of devices of your router. If you do not know one of them, disconnect it."
+    fr:
+      title: "Des appareils inconnus n'ont pas été signalés"
+      meaning: "Ostyr n'a pas pu vérifier tous les nouveaux appareils de votre réseau. Certains n'ont pas d'alerte."
+      action: "Regardez la liste des appareils de votre box. S'il y en a un que vous ne connaissez pas, déconnectez-le."
+  - rule: dhcp.history_pressure
+    keep_title: false
+    en:
+      title: "The history of the devices of your network is full"
+      meaning: "Ostyr removed recent lines to make room. This happens when a very large number of devices join the network."
+      action: "Look at the list of devices of your router. If you see many that you do not know, change the password of your Wi-Fi."
+    fr:
+      title: "L'historique des appareils de votre réseau est plein"
+      meaning: "Ostyr a retiré des lignes récentes pour faire de la place. Cela arrive quand un très grand nombre d'appareils rejoignent le réseau."
+      action: "Regardez la liste des appareils de votre box. Si vous en voyez beaucoup que vous ne connaissez pas, changez le mot de passe de votre Wi-Fi."
+  - rule: discovery.unmanaged_device
+    keep_title: true
+    en:
+      meaning: "Ostyr found a device on your network that it does not watch."
+      action: "Open the alert: it shows the address. If it is one of your computers, install the Ostyr agent on it. If you do not know the device, disconnect it."
+    fr:
+      meaning: "Ostyr a trouvé sur votre réseau un appareil qu'il ne surveille pas."
+      action: "Ouvrez l'alerte : elle montre l'adresse. Si c'est un de vos ordinateurs, installez-y l'agent Ostyr. Si vous ne connaissez pas l'appareil, déconnectez-le."
+  - rule: discovery.unmanaged_device_flood
+    keep_title: false
+    en:
+      title: "Many devices of your network are not watched"
+      meaning: "There were too many of them to raise one alert for each. Some of them have no alert."
+      action: "Start with the alerts that show an address. Then compare them with the list of devices of your router."
+    fr:
+      title: "Beaucoup d'appareils de votre réseau ne sont pas surveillés"
+      meaning: "Il y en avait trop pour créer une alerte pour chacun. Certains n'ont pas d'alerte."
+      action: "Commencez par les alertes qui montrent une adresse. Comparez-les ensuite avec la liste des appareils de votre box."
+  - family: "compliance."
+    keep_title: true
+    en:
+      meaning: "A machine does not follow one of the security settings that Ostyr checks."
+      action: "Open the alert: it shows the machine and the setting. If you did not change this setting on purpose, put it back."
+    fr:
+      meaning: "Une machine ne respecte pas un des réglages de sécurité qu'Ostyr vérifie."
+      action: "Ouvrez l'alerte : elle montre la machine et le réglage. Si vous n'avez pas changé ce réglage exprès, remettez-le comme avant."
+  - rule: compliance.state_full
+    keep_title: false
+    en:
+      title: "Some checks of security settings are no longer recorded"
+      meaning: "There is no room left for new checks. A wrong setting on a new machine may raise no alert."
+      action: "On the “Compliance” page of Ostyr, see which machines are followed. Check the settings of the missing ones yourself."
+    fr:
+      title: "Des contrôles de réglages de sécurité ne sont plus enregistrés"
+      meaning: "Il n'y a plus de place pour les nouveaux contrôles. Un mauvais réglage sur une nouvelle machine peut ne donner aucune alerte."
+      action: "Sur la page « Conformité » d'Ostyr, regardez quelles machines sont suivies. Vérifiez vous-même les réglages de celles qui manquent."
+  - rule: cost.budget_threshold
+    keep_title: true
+    en:
+      meaning: "The spending of the month has reached one of the steps of the budget you set."
+      action: "Open the site of your cloud provider and look at what costs the most. Turn off what you no longer use."
+    fr:
+      meaning: "Les dépenses du mois ont atteint un des paliers du budget que vous avez fixé."
+      action: "Ouvrez le site de votre fournisseur cloud et regardez ce qui coûte le plus. Éteignez ce que vous n'utilisez plus."
+  - rule: cost.abnormal_day
+    keep_title: true
+    en:
+      meaning: "This day cost much more than the days before it."
+      action: "Open the site of your cloud provider and look for a service that you did not start. If you find one, turn it off and change your password."
+    fr:
+      meaning: "Ce jour a coûté beaucoup plus que les jours précédents."
+      action: "Ouvrez le site de votre fournisseur cloud et cherchez un service que vous n'avez pas lancé. Si vous en trouvez un, éteignez-le et changez votre mot de passe."
+  - family: "secret."
+    keep_title: true
+    en:
+      meaning: "A password or a secret key is written in a file of your code. Anyone who can read the file can use it."
+      action: "Replace this password or key, then cancel the old one. Taking it out of the file is not enough: the history of the code keeps it."
+    fr:
+      meaning: "Un mot de passe ou une clé secrète est écrit dans un fichier de votre code. Toute personne qui peut lire le fichier peut s'en servir."
+      action: "Remplacez ce mot de passe ou cette clé, puis annulez l'ancien accès. L'enlever du fichier ne suffit pas : l'historique du code le garde."
+  - rule: phishing.reported
+    keep_title: false
+    en:
+      title: "Someone reported a suspicious email"
+      meaning: "A person you know passed on to Ostyr an email that looks like a scam."
+      action: "Open the alert: it shows who reported it. Tell this person not to click and not to answer. If they typed a password, they must change it now."
+    fr:
+      title: "Quelqu'un a signalé un e-mail suspect"
+      meaning: "Une personne que vous connaissez a transmis à Ostyr un e-mail qui ressemble à une arnaque."
+      action: "Ouvrez l'alerte : elle montre qui l'a signalé. Dites à cette personne de ne pas cliquer ni répondre. Si elle a tapé un mot de passe, elle doit le changer."
+  - rule: phishing.reported_unverified
+    keep_title: false
+    en:
+      title: "A suspicious email was reported, but the sender is not confirmed"
+      meaning: "Ostyr could not confirm who sent this report. The report itself may be a trap."
+      action: "Do not open the links or the files of this email. Ask the people around you if one of them sent it."
+    fr:
+      title: "Un e-mail suspect a été signalé, mais l'expéditeur n'est pas confirmé"
+      meaning: "Ostyr n'a pas pu confirmer qui a envoyé ce signalement. Le signalement est peut-être lui-même un piège."
+      action: "N'ouvrez ni les liens ni les fichiers de cet e-mail. Demandez autour de vous si quelqu'un l'a envoyé."
+  - rule: ai.budget_80
+    keep_title: false
+    en:
+      title: "The AI help has used most of its allowance for the day"
+      meaning: "The AI help of Ostyr has a daily limit. Once it is reached, the help stops until the next day."
+      action: "Nothing is urgent: detection and alerts do not depend on it. If this happens often, raise the daily limit in the settings of the AI help."
+    fr:
+      title: "L'aide par IA a utilisé presque tout son quota du jour"
+      meaning: "L'aide par IA d'Ostyr a une limite par jour. Une fois la limite atteinte, l'aide s'arrête jusqu'au lendemain."
+      action: "Rien ne presse : la détection et les alertes n'en dépendent pas. Si cela arrive souvent, augmentez la limite du jour dans les réglages de l'aide par IA."
+  - rule: ai.budget_spent
+    keep_title: false
+    en:
+      title: "The AI help has stopped until tomorrow"
+      meaning: "It has used its whole allowance for the day."
+      action: "Nothing is urgent: detection and alerts do not depend on it. If this happens often, raise the daily limit in the settings of the AI help."
+    fr:
+      title: "L'aide par IA est arrêtée jusqu'à demain"
+      meaning: "Elle a utilisé tout son quota du jour."
+      action: "Rien ne presse : la détection et les alertes n'en dépendent pas. Si cela arrive souvent, augmentez la limite du jour dans les réglages de l'aide par IA."
+  - rule: ai.budget_instructions_over_cap
+    keep_title: false
+    en:
+      title: "The AI help cannot work with its present settings"
+      meaning: "Its instructions alone are larger than its limit for the day, so it can answer no question."
+      action: "Raise the daily limit in the settings of the AI help. Until then, detection and alerts work as usual."
+    fr:
+      title: "L'aide par IA ne peut pas marcher avec ses réglages actuels"
+      meaning: "Ses consignes dépassent à elles seules sa limite du jour : elle ne peut répondre à aucune question."
+      action: "Augmentez la limite du jour dans les réglages de l'aide par IA. En attendant, la détection et les alertes marchent comme d'habitude."
+  - rule: ai.budget_request_too_large
+    keep_title: false
+    en:
+      title: "A question to the AI help was too long"
+      meaning: "It did not fit in what is left of the allowance for the day, so it got no answer."
+      action: "Try again tomorrow, or ask a shorter question. Detection and alerts do not depend on it."
+    fr:
+      title: "Une question à l'aide par IA était trop longue"
+      meaning: "Elle ne tenait pas dans ce qui reste du quota du jour : elle n'a pas eu de réponse."
+      action: "Réessayez demain, ou posez une question plus courte. La détection et les alertes n'en dépendent pas."

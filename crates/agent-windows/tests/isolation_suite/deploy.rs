@@ -11,8 +11,8 @@ use agent_windows::deploy_slot::{
     LOCK_WAIT_SECONDS, MAX_LOCK_LOOKS,
 };
 use agent_windows::deploy_words::{
-    DEPLOY_WORDS, WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT,
-    WORD_STATE_MISMATCH, WORD_UNSUPPORTED,
+    DEPLOY_WORDS, NOTE_CAUSE, NOTE_FOUND, NOTE_LEFT_IN_PLACE, NOTE_ROLLBACK_UNSUPPORTED, WORD_ALREADY_INSTALLED, WORD_APPLY_FAILED, WORD_BUSY,
+    WORD_INSTALL_DEADLINE, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_STATE_MISMATCH, WORD_UNCHANGED, WORD_UNSUPPORTED,
 };
 use agent_windows::dispatch::{
     admin_queue, command_kind, kind_name, run_admin_worker, run_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_MODULE, MAX_ORDER_POLLS,
@@ -314,6 +314,9 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
             "health_version",
             "health_service",
             "interrupted",
+            "rolled_back",
+            "rollback_failed",
+            "rollback_unavailable",
         ]
     );
     assert_eq!([WORD_OK], DEPLOY_SUCCESS_WORDS);
@@ -321,6 +324,10 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
         (WORD_ALREADY_INSTALLED, "already_installed"),
         (WORD_STATE_CORRUPT, "state_corrupt"),
         (WORD_STATE_MISMATCH, "state_mismatch"),
+        (WORD_UNCHANGED, "unchanged"),
+        (NOTE_LEFT_IN_PLACE, "left_in_place"),
+        (NOTE_FOUND, "found"),
+        (NOTE_CAUSE, "cause"),
     ]
     .iter()
     .for_each(|(word, text)| {
@@ -330,6 +337,8 @@ fn every_word_of_the_agent_is_in_the_shared_failure_list() -> TestResult {
     DEPLOY_WORDS
         .iter()
         .for_each(|word| assert!(DEPLOY_FAILURE_WORDS.contains(word), "{word}"));
+    assert_eq!(NOTE_ROLLBACK_UNSUPPORTED, "rollback_unsupported");
+    assert!(!DEPLOY_WORDS.contains(&NOTE_ROLLBACK_UNSUPPORTED));
     assert_eq!(kind_name(AdminKind::DeployPackage), "deploy_package");
     assert_eq!(command_kind(AdminKind::DeployPackage), agent_channel::model::CommandKind::DeployPackage);
     const { assert!(LOCK_WAIT_SECONDS + DEPLOY_INSTALL_SECONDS + DRAIN_GRACE_SECONDS < DEPLOY_MAX_RUN_SECONDS) };

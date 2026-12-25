@@ -6,6 +6,8 @@ mod claim_wire;
 #[cfg(unix)]
 mod command_approval;
 #[cfg(unix)]
+mod command_confirm;
+#[cfg(unix)]
 mod command_outcomes;
 #[cfg(unix)]
 mod command_requests;
@@ -23,6 +25,14 @@ mod commands_unit;
 mod cost;
 #[cfg(unix)]
 mod cut_migration;
+#[cfg(unix)]
+mod deployments;
+#[cfg(unix)]
+mod deployments_advance;
+#[cfg(unix)]
+mod deployments_site;
+#[cfg(unix)]
+mod deployments_wiring;
 #[cfg(unix)]
 mod desktop_claim;
 #[cfg(unix)]

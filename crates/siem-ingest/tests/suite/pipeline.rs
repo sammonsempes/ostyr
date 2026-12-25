@@ -71,6 +71,9 @@ const SENT: usize = 3;
 const TWO: usize = 2;
 
 
+const SEVEN: u64 = 7;
+
+
 const THREE: usize = 3;
 
 
@@ -469,6 +472,7 @@ fn the_loop_backs_off_on_a_dead_bus_and_restarts_after_a_success() -> Result<(),
             dead_letter_backoffs: 0,
             pull_byte_cap: 0,
             head_pulled_alone: 0,
+            lost: 0,
             identity: Default::default(),
         }
     );
@@ -899,11 +903,13 @@ fn the_summary_line_carries_the_pull_counts() -> Result<(), Box<dyn Error>> {
         seen.fetch_add(1, Ordering::SeqCst) >= 1
     };
     rig.pipeline.wiring.pulls.byte_cap.store(TWO as u64, Ordering::SeqCst);
+    rig.pipeline.wiring.pulls.lost.store(SEVEN, Ordering::SeqCst);
     let (_, logs) = captured(|| run_loop(&mut rig.pipeline, &stop))?;
     assert!(
         logs.contains("ingest pull summary") && logs.contains("pull_byte_cap=2") && logs.contains("head_pulled_alone=0"),
         "{logs}"
     );
+    assert!(logs.contains("lost=7") && logs.contains("ingest loss summary"), "{logs}");
     Ok(())
 }
 

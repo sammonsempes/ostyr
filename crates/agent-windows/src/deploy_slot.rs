@@ -2,7 +2,7 @@
 
 use crate::deploy_state::{forget_deploy_state, previous_text, DeployState, DEPLOY_STATE_FILE};
 use crate::deploy_words::{
-    WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_INTERRUPTED, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_UNSUPPORTED,
+    NOTE_CAUSE, WORD_APPLY_FAILED, WORD_BUSY, WORD_INSTALL_DEADLINE, WORD_INTERRUPTED, WORD_LOCK_BUSY, WORD_OK, WORD_STATE_CORRUPT, WORD_UNSUPPORTED,
 };
 use crate::dispatch::{command_entry, finish_order, queue_order, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, COMMAND_DECLARED_KEYS};
 use crate::error::DeployRunError;
@@ -40,6 +40,10 @@ pub const STARTED_DEPLOY_ACTION: &str = "command.deploy.started";
 
 
 pub const STARTED_DEPLOY_RESULT: &str = "started";
+
+
+/// The intent record of a rollback: every check passed, the previous version is about to be installed.
+pub const ROLLBACK_DEPLOY_ACTION: &str = "command.deploy.rollback";
 
 
 /// The record of a run the end of the service cut, or of a state file that tells no run, written at the next start.
@@ -99,9 +103,10 @@ pub struct DeployEnv {
 }
 
 
-/// What one run leaves beside its end: `announce` writes its intent record, `state_created` says the state file is its own, `notes` are fixed words and exit codes for the settled record.
+/// What one run leaves beside its end: `announce` and `rollback` write its intent records, `state_created` says the state file is its own, `notes` are fixed words and exit codes for the settled record.
 pub struct DeployTrail<'a> {
     pub announce: &'a dyn Fn(&DeployState) -> bool,
+    pub rollback: &'a dyn Fn(&DeployState, &'static str) -> bool,
     pub state_created: Cell<bool>,
     pub notes: RefCell<Vec<String>>,
 }
@@ -278,6 +283,18 @@ pub fn started_deploy_entry(context: &ReloadContext, state: &DeployState) -> New
 }
 
 
+/// The record written before the previous version is installed again: the run, and the failure that led there.
+pub fn rollback_entry(context: &ReloadContext, state: &DeployState, cause: &str) -> NewEntry {
+    let step = (ROLLBACK_DEPLOY_ACTION, STARTED_DEPLOY_RESULT);
+    intent_entry(
+        context,
+        state.order.sequence,
+        step,
+        format!("{} {NOTE_CAUSE}={cause}", state_fields(state)),
+    )
+}
+
+
 fn cut_entry(context: &ReloadContext, sequence: u64, reason: &str, justification: Option<String>) -> NewEntry {
     let step = (INTERRUPTED_DEPLOY_ACTION, INTERRUPTED_RESULT);
     NewEntry {
@@ -328,8 +345,10 @@ pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &Out
     let (audit, context, _outcomes) = sinks;
     let sequence = deploy.order.sequence;
     let announce = |state: &DeployState| audit_logged(audit, started_deploy_entry(context, state));
+    let rollback = |state: &DeployState, cause| audit_logged(audit, rollback_entry(context, state, cause));
     let trail = DeployTrail {
         announce: &announce,
+        rollback: &rollback,
         state_created: Cell::new(false),
         notes: RefCell::new(Vec::new()),
     };
@@ -348,13 +367,15 @@ pub fn run_deploy(env: &DeployEnv, sinks: (&AuditLog<File>, &ReloadContext, &Out
 }
 
 
-/// An update holds its slot, or an installed one still waits for its confirm: either ends the service, and a running install with it.
+/// An update holds its slot, or an installed one still waits for its confirm: either ends the service, and a running install with it. The slot is read first: an update writes its marker before it frees its slot.
 pub fn update_in_progress(update: &StageEnv) -> bool {
-    let marked = entry_exists(&update.state_dir.join(UPDATE_DIR).join(PENDING_FILE)).unwrap_or_else(|failure| {
-        warn!(kind = ?failure.kind(), "the pending marker cannot be looked up, taken as an update in progress");
-        true
-    });
-    marked || update.slot.load(Ordering::SeqCst)
+    let marked = || {
+        entry_exists(&update.state_dir.join(UPDATE_DIR).join(PENDING_FILE)).unwrap_or_else(|failure| {
+            warn!(kind = ?failure.kind(), "the pending marker cannot be looked up, taken as an update in progress");
+            true
+        })
+    };
+    update.slot.load(Ordering::SeqCst) || marked()
 }
 
 

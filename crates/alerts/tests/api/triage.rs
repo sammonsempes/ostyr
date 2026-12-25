@@ -309,6 +309,7 @@ async fn a_triage_that_cannot_be_rendered_is_a_generic_500() -> TestResult {
                     alert: alert(TENANT, "r1", &["e1"], BASE_TIME),
                     triage: Some(triage),
                     fold: None,
+                    agent_id: None,
                 }))
             })
         }),

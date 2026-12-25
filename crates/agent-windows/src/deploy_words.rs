@@ -90,8 +90,40 @@ pub const WORD_STATE_CORRUPT: &str = "state_corrupt";
 pub const WORD_STATE_MISMATCH: &str = "state_mismatch";
 
 
+/// The order failed and the previous version is back, with its service running where the order names one.
+pub const WORD_ROLLED_BACK: &str = "rolled_back";
+
+
+/// The order failed and the machine is not proved to be as before: somebody has to look.
+pub const WORD_ROLLBACK_FAILED: &str = "rollback_failed";
+
+
+/// The order failed and winget no longer offers the previous version with an installer that can go back; nothing was run.
+pub const WORD_ROLLBACK_UNAVAILABLE: &str = "rollback_unavailable";
+
+
+/// In the audit record only: the machine already shows the previous version.
+pub const WORD_UNCHANGED: &str = "unchanged";
+
+
+/// The name of a note in the audit record only: what a failed first install left, never taken back.
+pub const NOTE_LEFT_IN_PLACE: &str = "left_in_place";
+
+
+/// The name of a note in the audit record only: the installer type that has no way back.
+pub const NOTE_ROLLBACK_UNSUPPORTED: &str = "rollback_unsupported";
+
+
+/// The name of a note in the audit record only: the installed version, `absent` or `unreadable`.
+pub const NOTE_FOUND: &str = "found";
+
+
+/// The name of a note in the audit record only: the failure a rollback word stands for.
+pub const NOTE_CAUSE: &str = "cause";
+
+
 /// Every failure word an outcome line may hold, checked against the shared list by a test.
-pub const DEPLOY_WORDS: [&str; 20] = [
+pub const DEPLOY_WORDS: [&str; 23] = [
     WORD_UNSUPPORTED,
     WORD_BUSY,
     WORD_APPLY_FAILED,
@@ -112,4 +144,7 @@ pub const DEPLOY_WORDS: [&str; 20] = [
     WORD_HEALTH_VERSION,
     WORD_HEALTH_SERVICE,
     WORD_INTERRUPTED,
+    WORD_ROLLED_BACK,
+    WORD_ROLLBACK_FAILED,
+    WORD_ROLLBACK_UNAVAILABLE,
 ];

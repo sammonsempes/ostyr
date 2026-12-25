@@ -95,6 +95,34 @@ pub type StoreCommandFn = Arc<
 >;
 
 
+/// The live deployment file, one snapshot per call; none while no valid file is loaded.
+#[cfg(unix)]
+pub type DeployFileFn = Arc<dyn Fn() -> Arc<patch_rollout::types::LoadedDeployments> + Send + Sync>;
+
+
+#[cfg(unix)]
+pub type ReadStoreFuture = Pin<Box<dyn Future<Output = Result<remote_shell::types::SharedStore, remote_shell::error::StoreError>> + Send>>;
+
+
+/// Leases the one connection a read of the deployment register works on.
+#[cfg(unix)]
+pub type ReadStoreFn = Arc<dyn Fn() -> ReadStoreFuture + Send + Sync>;
+
+
+/// Takes one place of the pool for a whole advance; none when it is full.
+#[cfg(unix)]
+pub type AdvanceToolsFn = Arc<dyn Fn() -> Option<crate::deployments_advance::AdvanceTools> + Send + Sync>;
+
+
+#[cfg(unix)]
+pub type DeployIssueFuture = Pin<Box<dyn Future<Output = Result<command_issue::issue::Issued, command_issue::error::IssueError>> + Send>>;
+
+
+/// Signs and publishes one deployment order for the device named.
+#[cfg(unix)]
+pub type DeployIssueFn = Arc<dyn Fn(crate::commands::Caller, String, command_issue::issue::IssueAction) -> DeployIssueFuture + Send + Sync>;
+
+
 /// The audit parameters the approval gate adds to the `command.issue` record.
 pub type GateNote = Vec<(&'static str, String)>;
 

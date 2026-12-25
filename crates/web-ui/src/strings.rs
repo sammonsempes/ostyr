@@ -1,8 +1,9 @@
 use crate::model::Language;
 use crate::types::TextTable;
+use patch_rollout::deploy::{INTERRUPTED, PROTECTED_PACKAGE_LOST, ROLLBACK_FAILED, TOO_MANY_FAILURES};
 
 
-pub const TEXT_COUNT: usize = 621;
+pub const TEXT_COUNT: usize = 650;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -672,6 +673,38 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_port", "Port"),
     ("events_col_process", "Process"),
     ("error_read_limit", "The read passed its limit: narrow the window or the host."),
+    ("nav_deployments", "Deployments"),
+    ("title_deployments", "Software deployments"),
+    ("title_deployment", "Software deployment"),
+    ("deployments_empty", "No deployment in the file."),
+    ("deployment_unreadable", "Unreadable row."),
+    ("deployment_digest", "Digest"),
+    ("deployment_no_digest", "Digest unreadable."),
+    ("deployment_manager", "Package manager"),
+    ("deployment_service", "Service"),
+    ("deployment_settle", "Wait before the health check (seconds)"),
+    ("deployment_stop_after", "Failures allowed before the stop"),
+    ("deployment_wave", "Wave"),
+    ("deployment_soak", "Wait before the next wave (seconds)"),
+    ("deployment_device", "Device"),
+    ("deployment_reason", "Reason"),
+    ("deployment_back", "Back to the deployments"),
+    ("deployment_stopped", "Stopped"),
+    ("deployment_state_not_issued", "Not ordered"),
+    ("deployment_state_issuing", "Being ordered"),
+    ("deployment_state_issued", "Ordered"),
+    ("deployment_state_succeeded", "Succeeded"),
+    ("deployment_state_failed", "Failed"),
+    ("deployment_stop_rollback", "a rollback failed"),
+    ("deployment_stop_interrupted", "an install was interrupted"),
+    ("deployment_stop_protected", "a protected package was lost"),
+    ("deployment_stop_failures", "too many devices failed"),
+    ("deployment_stop_waiting", "a wave waits on a failed device"),
+    ("deployment_stop_unknown", "unknown reason"),
+    (
+        "error_rows_over_bound",
+        "This deployment has more stored rows than its file can name: it cannot be shown.",
+    ),
 ];
 
 
@@ -1357,6 +1390,38 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("events_col_port", "Port"),
     ("events_col_process", "Processus"),
     ("error_read_limit", "La lecture a dépassé sa limite : réduisez la fenêtre ou l'hôte."),
+    ("nav_deployments", "Déploiements"),
+    ("title_deployments", "Déploiements de logiciels"),
+    ("title_deployment", "Déploiement de logiciel"),
+    ("deployments_empty", "Aucun déploiement dans le fichier."),
+    ("deployment_unreadable", "Ligne illisible."),
+    ("deployment_digest", "Empreinte"),
+    ("deployment_no_digest", "Empreinte illisible."),
+    ("deployment_manager", "Gestionnaire de paquets"),
+    ("deployment_service", "Service"),
+    ("deployment_settle", "Attente avant le contrôle de santé (secondes)"),
+    ("deployment_stop_after", "Échecs admis avant l'arrêt"),
+    ("deployment_wave", "Vague"),
+    ("deployment_soak", "Attente avant la vague suivante (secondes)"),
+    ("deployment_device", "Appareil"),
+    ("deployment_reason", "Motif"),
+    ("deployment_back", "Retour aux déploiements"),
+    ("deployment_stopped", "Arrêté"),
+    ("deployment_state_not_issued", "Non ordonné"),
+    ("deployment_state_issuing", "Ordre en cours"),
+    ("deployment_state_issued", "Ordonné"),
+    ("deployment_state_succeeded", "Réussi"),
+    ("deployment_state_failed", "Échoué"),
+    ("deployment_stop_rollback", "un retour arrière a échoué"),
+    ("deployment_stop_interrupted", "une installation a été interrompue"),
+    ("deployment_stop_protected", "un paquet protégé a été perdu"),
+    ("deployment_stop_failures", "trop d'appareils ont échoué"),
+    ("deployment_stop_waiting", "une vague attend un appareil en échec"),
+    ("deployment_stop_unknown", "motif inconnu"),
+    (
+        "error_rows_over_bound",
+        "Ce déploiement a plus de lignes stockées que son fichier ne peut en nommer : il ne peut pas être affiché.",
+    ),
 ];
 
 
@@ -1579,6 +1644,38 @@ pub fn desktop_state_key(value: &str) -> Option<&'static str> {
         "closed" => Some("desktop_state_closed"),
         "refused" => Some("desktop_state_refused"),
         "expired" => Some("desktop_state_expired"),
+        _other => None,
+    }
+}
+
+
+pub fn deployment_state_key(value: &str) -> Option<&'static str> {
+    match value {
+        "not_issued" => Some("deployment_state_not_issued"),
+        "issuing" => Some("deployment_state_issuing"),
+        "issued" => Some("deployment_state_issued"),
+        "succeeded" => Some("deployment_state_succeeded"),
+        "failed" => Some("deployment_state_failed"),
+        _other => None,
+    }
+}
+
+
+/// The platform's `WORD_WAITING_ON_FAILURE`: change both together.
+pub const WAITING_ON_FAILURE: &str = "waiting_on_failure";
+
+
+pub const STOP_UNKNOWN_KEY: &str = "deployment_stop_unknown";
+
+
+/// The text key of why a deployment stopped, `None` for a word the platform never sends.
+pub fn deployment_stop_key(value: &str) -> Option<&'static str> {
+    match value {
+        ROLLBACK_FAILED => Some("deployment_stop_rollback"),
+        INTERRUPTED => Some("deployment_stop_interrupted"),
+        PROTECTED_PACKAGE_LOST => Some("deployment_stop_protected"),
+        TOO_MANY_FAILURES => Some("deployment_stop_failures"),
+        WAITING_ON_FAILURE => Some("deployment_stop_waiting"),
         _other => None,
     }
 }

@@ -93,6 +93,20 @@ if [[ "${1:-}" != "--static" && "${1:-}" != "--oidc-only" ]]; then
     done <"$lab_state/vms.txt"
     "$LAB_DIR/down.sh" "$TEST_TASK"
 
+    export LAB_PROFILE="debian-matrix"
+    for image in ubuntu-docker debian-11 debian-12 debian-13; do
+        check "build $image" "$IMAGES_DIR/build.sh" "$image"
+    done
+    "$LAB_DIR/up.sh" "$TEST_TASK"
+    while read -r vm_name vm_user vm_address; do
+        if [[ "$vm_name" == debian* ]]; then
+            check "$vm_name runs Debian ${vm_name#debian} with cloud-init done" ssh -n -i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$vm_user@$vm_address" \
+                "cloud-init status --wait | grep -q 'status: done' && grep -qx 'VERSION_ID=\"${vm_name#debian}\"' /etc/os-release"
+        fi
+    done <"$lab_state/vms.txt"
+    "$LAB_DIR/down.sh" "$TEST_TASK"
+
     export LAB_PROFILE="windows-domain"
     for image in ws2022-dc win11-26300; do
         check "build $image" "$IMAGES_DIR/build.sh" "$image"
