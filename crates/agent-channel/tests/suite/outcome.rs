@@ -30,6 +30,9 @@ const TOO_LONG_REASON: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const NEWLINE_REASON: &str = "aaaa\n";
 
 
+const MARKED_REASON: &str = "write of /root/SECRETPATH failed";
+
+
 const MAX_MARGIN_BYTES: usize = 60;
 
 
@@ -298,10 +301,11 @@ fn no_marker_reaches_an_accepted_line() -> TestResult {
         KeyClass::Routine,
         SEQUENCE,
         ISSUED_AT,
-        Err("write_failed"),
+        Err(MARKED_REASON),
         moment()?,
     );
-    assert!(!line.contains("SECRETPATH"));
+    assert!(!line.contains("SECRETPATH"), "{line}");
+    assert_eq!(text_at(&parsed(&line)?, "/agent/command/reason")?, INVALID_REASON);
     Ok(())
 }
 

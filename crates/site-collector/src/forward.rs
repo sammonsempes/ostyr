@@ -131,6 +131,12 @@ pub fn receipt_time(milliseconds: UnixMillis) -> Option<OffsetDateTime> {
 }
 
 
+/// The moment a syslog line is judged at, at its receipt and at its forwarding: the receipt time, `absent` when there is none or JSON cannot encode it.
+pub fn receipt_moment(received: Option<UnixMillis>, absent: OffsetDateTime) -> OffsetDateTime {
+    received.and_then(receipt_time).unwrap_or(absent)
+}
+
+
 pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, origin: (Option<IpAddr>, Option<UnixMillis>), now: OffsetDateTime) -> EcsEvent {
     let (peer, received) = origin;
     let facility = facility_name(parsed.priority);
@@ -186,7 +192,7 @@ pub fn event_line(record: &Record, kind: ListenerKind, epoch: &str, now: OffsetD
     match kind {
         ListenerKind::Syslog => {
             let (peer, received, datagram) = decode_syslog_frame(&record.payload)?;
-            let parsed = parse_syslog(datagram, now.year())?;
+            let parsed = parse_syslog(datagram, receipt_moment(received, now))?;
             Ok(EventLines {
                 lines: vec![to_json(&build_event(record.sequence, epoch, &parsed, (peer, received), now))?],
                 time_substituted: u64::from(time_out_of_range(parsed.timestamp)),

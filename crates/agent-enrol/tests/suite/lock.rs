@@ -7,7 +7,7 @@ use agent_enrol::error::CliError;
 use agent_enrol::store::INSERT_SQL;
 use agent_enrol::types::{AppendFn, OpenFn};
 use core_audit::error::AuditError;
-use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_audit::log::{append_declared, continue_log, open_file_log, AuditLog};
 use core_audit::model::{NewEntry, Record};
 use core_audit::verify::verify;
 use pg_fake::fake::Reply;
@@ -211,7 +211,7 @@ async fn a_failing_append_releases_the_lock_and_prints_nothing() -> Result<(), B
 async fn the_chain_is_verified_after_the_lock_so_a_record_added_while_waiting_is_chained_onto() -> Result<(), Box<dyn Error>> {
     let rig = rig().await?;
     let files = files(&rig)?;
-    let other = open_file_log(&files.audit)?;
+    let other = continue_log(open_audit_file(&files.audit)?)?;
     let held = open_audit_file(&files.audit)?;
     held.try_lock()?;
     let (disarm, watchdog) = watchdog_for(held.try_clone()?);
@@ -390,19 +390,21 @@ fn the_real_binary_gives_up_on_a_lock_held_forever_with_the_busy_error_and_print
 
 
 #[tokio::test]
-async fn residual_a_cli_pointed_at_a_log_another_writer_holds_open_forks_that_writers_chain() -> Result<(), Box<dyn Error>> {
+async fn a_cli_pointed_at_the_log_of_a_living_service_is_busy_and_writes_nothing() -> Result<(), Box<dyn Error>> {
     let rig = rig().await?;
     let files = files(&rig)?;
     let service = open_file_log(&files.audit)?;
     let mut waited = yield_now;
     let mut out = Vec::new();
-    run_deps(
+    let refused = run_deps(
         &issue_arguments(&files),
         &mut out,
         &mut deps_with(&mut waited, PATIENT_ATTEMPTS, open_audit_file, append_declared::<File>),
     )
-    .await?;
+    .await;
+    assert!(matches!(refused, Err(CliError::AuditLockBusy)));
+    assert!(out.is_empty());
     append_declared(&service, issue_entry(TENANT, FIVE_MINUTES), &DECLARED_KEYS)?;
-    assert!(count_records(&files.audit).is_err());
+    assert_eq!(count_records(&files.audit)?, 1);
     Ok(())
 }

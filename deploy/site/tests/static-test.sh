@@ -2,7 +2,7 @@
 # Usage: deploy/site/tests/static-test.sh [mutants]      (by hand, as root; it is not part of the gate)
 # Checks of the site collector installer by behaviour: install.sh runs in a scratch root (SITE_INSTALL_ROOT) with a stub systemctl and useradd and a stage of
 # dummy binaries, and the installed units, settings and accounts are read back; the rendered units are compared byte for byte with tests/expected/.
-# `mutants` runs the same checks against mutated copies of deploy/site, each of which must fail. SITE_DIR points the checks at another copy.
+# `mutants` runs the same checks against mutated copies of deploy/site, each of which must fail (a mutant without a named check skips the slow checks update_*). SITE_DIR points the checks at another copy.
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +23,7 @@ readonly OC_DIGEST=sha256:3908c4eaebf12d71db222d105f3e11d1aea5fab9ee635de94960dd
 readonly UNIT_PATHS=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient /run/systemd/generator.early /etc/systemd/system
     /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
     /run/systemd/generator.late)
+readonly MUTANT_DEFAULT_CHECKS='^([^u]|un)'
 readonly LOADED_UNITS=(ostyr-site-collector@syslog.service ostyr-site-collector-health@syslog.service ostyr-site-collector-health@syslog.timer)
 failures=0
 
@@ -70,6 +71,9 @@ new_root() {
     cat >"$ROOT/usr/bin/systemctl" <<STUB
 #!/bin/sh
 echo "\$@" >>"$ROOT/systemctl.log"
+"$ROOT/usr/bin/unit-state" "\$@"
+handled=\$?
+[ "\$handled" -eq 9 ] || exit "\$handled"
 if [ "\$1" = daemon-reload ] && [ -f "$ROOT/stub/rewrite-unit" ]; then
     printf '[Service]\nUser=root\n' >"$ROOT/etc/systemd/system/ostyr-site-collector@.service"
 fi
@@ -112,7 +116,101 @@ echo "\$last:x:\$number:\$number::/nonexistent:/usr/sbin/nologin" >>"$ROOT/etc/p
 echo "\$last:x:\$number:" >>"$ROOT/etc/group"
 STUB
     chmod 0755 "$ROOT/usr/bin/systemctl" "$ROOT/usr/sbin/useradd"
+    make_unit_state_stub
     make_opencanary_stubs
+}
+
+# The state of the units behind the stub systemctl: <unit>.active, <unit>.pid (one more at each start of a process) and <unit>.running, the digest of the files the
+# process was started from. Exit 9: not a verb of this stub. stub/cut (<before|after> <signal> <number of the call>) ends the installer at that call, done or not;
+# stub/<unit>.dies: never up; stub/<unit>.flaps: active at each reading with another process; stub/<unit>.refuses: the start or restart fails.
+# stub/<unit>.no-start: only the start fails; stub/<unit>.slow: up from the second reading on; stub/<unit>.reads: the reading, as it is; stub/<unit>.unreadable: no reading.
+make_unit_state_stub() {
+    mkdir -p "$ROOT/units"
+    cat >"$ROOT/usr/bin/unit-state" <<'STUB'
+#!/bin/bash
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+UNITS="$ROOT/units"
+SYSTEM="$ROOT/etc/systemd/system"
+
+files_of() {
+    local instance="${1#*@}"
+    instance="${instance%.*}"
+    case "$1" in
+        ostyr-site-collector@*) echo "$ROOT/usr/local/bin/ostyr-site-collector" "$ROOT/etc/ostyr-site/$instance.yaml" "$SYSTEM/ostyr-site-collector@.service" \
+            "$SYSTEM/ostyr-site-collector-health@.service" "$SYSTEM/ostyr-site-collector-health@.timer" ;;
+        *.timer) echo "$SYSTEM/ostyr-site-collector-health@.timer" ;;
+        ostyr-site-opencanary.service) echo "$ROOT/etc/ostyr-site/opencanary.conf" "$SYSTEM/$1" ;;
+        *) instance="${1#ostyr-site-}"; instance="${instance%.service}"; echo "$ROOT/usr/local/bin/ostyr-site-$instance" "$ROOT/etc/ostyr-site/$instance.yaml" "$SYSTEM/$1" ;;
+    esac
+}
+
+spawn() {
+    echo $(($(cat "$UNITS/$1.pid" 2>/dev/null || echo 100) + 1)) >"$UNITS/$1.pid"
+    cat $(files_of "$1") | sha256sum >"$UNITS/$1.running"
+    : >"$UNITS/$1.active"
+}
+
+cut_here() {
+    local when signal number
+    if [ -f "$ROOT/stub/cut" ]; then
+        read -r when signal number <"$ROOT/stub/cut"
+        if [ "$when" = "$1" ] && [ "$number" -eq "$(wc -l <"$ROOT/systemctl.log")" ]; then
+            rm "$ROOT/stub/cut"
+            kill -s "$signal" "$(cat "$ROOT/installer.pid")"
+            [ "$1" = after ] || exit 1
+        fi
+    fi
+}
+
+act() {
+    local unit
+    for unit in "$@"; do
+        [ ! -f "$ROOT/stub/$unit.refuses" ] || return 1
+        case "$verb" in
+            start) [ ! -f "$ROOT/stub/$unit.no-start" ] || return 1; [ -f "$UNITS/$unit.active" ] || spawn "$unit" ;;
+            restart) spawn "$unit" ;;
+            try-restart) [ ! -f "$UNITS/$unit.active" ] || spawn "$unit" ;;
+            stop) rm -f "$UNITS/$unit.active" ;;
+        esac
+    done
+}
+
+reading() {
+    local state=inactive pid=0 restarts=0
+    [ ! -f "$ROOT/stub/$1.unreadable" ] || return 1
+    if [ -f "$ROOT/stub/$1.reads" ]; then
+        cat "$ROOT/stub/$1.reads"
+        return 0
+    fi
+    if [ -f "$UNITS/$1.active" ]; then
+        state=active
+        [ ! -f "$ROOT/stub/$1.flaps" ] || spawn "$1"
+        [ ! -f "$ROOT/stub/$1.dies" ] || state=activating
+        pid="$(cat "$UNITS/$1.pid")"
+        [ ! -f "$ROOT/stub/$1.dies" ] || pid=0
+        [ ! -f "$ROOT/stub/$1.slow" ] || { rm "$ROOT/stub/$1.slow"; state=activating; pid=0; }
+    fi
+    printf 'MainPID=%s\nNRestarts=%s\nActiveState=%s\n' "$pid" "$restarts" "$state"
+}
+
+verb="$1"
+status=9
+[ "$verb" = snapshot ] || cut_here before
+case "$*" in
+    start\ * | restart\ * | try-restart\ * | stop\ *) shift; act "$@"; status=$? ;;
+    "is-active --quiet "*) [ -f "$UNITS/$3.active" ]; status=$? ;;
+    "show -p MainPID,ActiveState,NRestarts "*) reading "$4"; status=$? ;;
+    "show -p ActiveState --value "*) set -o pipefail; reading "$5" | sed -n 's/^ActiveState=//p'; status=$? ;;
+    "snapshot "*) cat $(files_of "$2") | sha256sum; status=0 ;;
+esac
+[ "$verb" = snapshot ] || cut_here after
+exit "$status"
+STUB
+    cat >"$ROOT/usr/bin/sleep" <<'STUB'
+#!/bin/sh
+echo "$@" >>"$(dirname "$0")/../../sleep.log"
+STUB
+    chmod 0755 "$ROOT/usr/bin/unit-state" "$ROOT/usr/bin/sleep"
 }
 
 make_opencanary_stubs() {
@@ -182,7 +280,14 @@ add_account() {
 }
 
 run_install() {
-    SITE_INSTALL_ROOT="$ROOT" /bin/bash -p "$INSTALL" "$HARNESS/stage" "$@" >"$HARNESS/last.out" 2>&1
+    (
+        echo "$BASHPID" >"$ROOT/installer.pid"
+        SITE_INSTALL_ROOT="$ROOT" exec /bin/bash -p "${INSTALL_WITH:-$INSTALL}" "${STAGE_WITH:-$HARNESS/stage}" "$@" >"$HARNESS/last.out" 2>&1
+    )
+}
+
+actions() {
+    grep -E '^(start|restart|try-restart|stop) ' "$ROOT/systemctl.log"
 }
 
 installs() {
@@ -630,7 +735,7 @@ audit_file: /var/lib/ostyr-site/kea/state/audit.log
 state_dir: /var/lib/ostyr-site/kea/state
 interval_seconds: 5' ] &&
         [ "$(cat "$ROOT/useradd.log")" = '--system --user-group --no-create-home --shell /usr/sbin/nologin ostyr-site-kea' ] &&
-        grep -Fq 'enable ostyr-site-kea.service' "$ROOT/systemctl.log" && grep -Fq 'start ostyr-site-kea.service' "$ROOT/systemctl.log" &&
+        grep -Fq 'enable ostyr-site-kea.service' "$ROOT/systemctl.log" && [ "$(actions)" = 'restart ostyr-site-kea.service' ] &&
         ! grep -q 'timer' "$ROOT/systemctl.log"
 }
 
@@ -855,8 +960,8 @@ opencanary_install_layout() {
         [ "$(stat -c '%u:%g %a' "$ROOT/var/lib/ostyr-site/opencanary/log")" = "$uid:$uid 755" ] &&
         [ "$(stat -c '%u:%g %a' "$ROOT/etc/ostyr-site/opencanary.conf")" = "0:0 644" ] &&
         [ "$(cat "$ROOT/etc/ostyr-site/opencanary.address")" = 10.0.0.5 ] && [ -f "$ROOT/etc/ostyr-site/opencanary.applied" ] &&
-        grep -Fxq 'enable ostyr-site-opencanary.service' "$ROOT/systemctl.log" && grep -Fxq 'start ostyr-site-opencanary.service' "$ROOT/systemctl.log" &&
-        ! grep -q '^restart' "$ROOT/systemctl.log" && grep -Fq -- "--user $uid:$uid" "$ROOT/$OC_UNIT"
+        grep -Fxq 'enable ostyr-site-opencanary.service' "$ROOT/systemctl.log" && [ "$(actions)" = 'restart ostyr-site-opencanary.service' ] &&
+        grep -Fq -- "--user $uid:$uid" "$ROOT/$OC_UNIT"
 }
 
 opencanary_config_is_the_merged_one() {
@@ -1221,7 +1326,7 @@ canary_install_layout() {
         [ "$(stat -c '%u:%g %a' "$ROOT/var/lib/ostyr-site/canary")" = "0:0 755" ] && [ -z "$(ls "$ROOT/var/lib/ostyr-site/canary")" ] &&
         [ "$(stat -c '%u:%g %a' "$ROOT/$CANARY_UNIT")" = "0:0 644" ] && [ "$(stat -c '%u:%g %a' "$ROOT/usr/local/bin/ostyr-site-canary")" = "0:0 755" ] || { echo modes; return 1; }
     cmp -s "$HARNESS/stage/usr/local/bin/ostyr-site-canary" "$ROOT/usr/local/bin/ostyr-site-canary" || { echo binary; return 1; }
-    grep -Fxq 'enable ostyr-site-canary.service' "$ROOT/systemctl.log" && [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] &&
+    grep -Fxq 'enable ostyr-site-canary.service' "$ROOT/systemctl.log" && [ "$(actions)" = 'restart ostyr-site-canary.service' ] &&
         ! grep -q 'timer\|opencanary' "$ROOT/systemctl.log" && [ ! -e "$ROOT/usr/local/bin/ostyr-healthcheck" ] && [ ! -e "$ROOT/usr/local/bin/ostyr-site-collector" ] &&
         [ ! -e "$ROOT/usr/local/bin/ostyr-site-kea" ]
 }
@@ -1407,7 +1512,7 @@ canary_rerun_changes_nothing() {
     run_install --kind canary || { cat "$HARNESS/last.out"; return 1; }
     after="$(oc_files_snapshot)"
     [ "$before" = "$after" ] && [ "$(wc -l <"$ROOT/useradd.log")" -eq 1 ] && ! grep -q '^restart\|^stop' "$ROOT/systemctl.log" &&
-        [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'start ostyr-site-canary.service' ]
+        [ "$(actions)" = 'start ostyr-site-canary.service' ]
 }
 
 canary_rerun_restarts_for_a_changed_file() {
@@ -1417,13 +1522,13 @@ canary_rerun_restarts_for_a_changed_file() {
         printf '\n' >>"$ROOT/$changed"
         : >"$ROOT/systemctl.log"
         run_install --kind canary || { cat "$HARNESS/last.out"; return 1; }
-        [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] || { echo "not restarted: $changed"; return 1; }
+        [ "$(actions)" = 'restart ostyr-site-canary.service' ] || { echo "not restarted: $changed"; return 1; }
     done
     canary_installs || return 1
     rm "$ROOT/etc/ostyr-site/canary.yaml"
     printf '10.0.0.7\n' >"$ROOT/etc/ostyr-site/opencanary.address"
     : >"$ROOT/systemctl.log"
-    run_install --kind canary && [ "$(tail -n 1 "$ROOT/systemctl.log")" = 'restart ostyr-site-canary.service' ] && grep -Fxq 'address: "10.0.0.7"' "$ROOT/etc/ostyr-site/canary.yaml"
+    run_install --kind canary && [ "$(actions)" = 'restart ostyr-site-canary.service' ] && grep -Fxq 'address: "10.0.0.7"' "$ROOT/etc/ostyr-site/canary.yaml"
 }
 
 canary_changed_settings_refused() {
@@ -1488,6 +1593,589 @@ opencanary_example_logs_the_root_page() {
     oc_new
     oc_run "$OC_EXAMPLE" && grep -Fq '"http.log_redirect_request":true' "$ROOT/etc/ostyr-site/opencanary.conf" || return 1
     oc_refused "http.log_redirect_request is not a boolean" '{"http.enabled": true, "http.log_redirect_request": 1}'
+}
+
+SYSLOG_UNIT_NAME=ostyr-site-collector@syslog.service
+NETFLOW_UNIT_NAME=ostyr-site-collector@netflow.service
+SNMP_UNIT_NAME=ostyr-site-collector@snmp-trap.service
+SYSLOG_TIMER_NAME=ostyr-site-collector-health@syslog.timer
+NETFLOW_TIMER_NAME=ostyr-site-collector-health@netflow.timer
+
+kind_new_root() {
+    case "$1" in
+        kea) new_kea_root ;;
+        canary) new_canary_root ;;
+        *) new_root ;;
+    esac
+}
+
+kind_install() {
+    case "$1" in
+        syslog) run_install --kind syslog --listen "10.0.0.5:${KIND_PORT:-514}" --source 10.0.0.9 ;;
+        netflow) run_install --kind netflow --listen "10.0.0.5:${KIND_PORT:-2055}" ;;
+        snmp-trap) run_install --kind snmp_trap --listen "10.0.0.5:${KIND_PORT:-162}" ;;
+        kea) run_install --kind kea --lease-file "/var/lib/kea/kea-leases${KIND_PORT:+6}${KIND_PORT:-4}.csv" ;;
+        canary) run_install --kind canary ;;
+        opencanary) oc_run "${KIND_CONFIG:-$OC_EXAMPLE}" ;;
+    esac
+}
+
+kind_unit() {
+    case "$1" in
+        kea | canary | opencanary) echo "ostyr-site-$1.service" ;;
+        *) echo "ostyr-site-collector@$1.service" ;;
+    esac
+}
+
+runs_the_installed_files() {
+    local unit
+    for unit in "$@"; do
+        { [ -f "$ROOT/units/$unit.active" ] && [ "$(cat "$ROOT/units/$unit.running")" = "$("$ROOT/usr/bin/unit-state" snapshot "$unit")" ]; } ||
+            { echo "$unit does not run the installed files"; return 1; }
+    done
+}
+
+digest_file() {
+    cat "$@" | sha256sum | cut -d' ' -f1
+}
+
+record_is_exact() {
+    local kind="$1"
+    local record="$ROOT/etc/ostyr-site/$1.applied" units="$ROOT/etc/systemd/system"
+    [ "$(stat -c '%u:%g %a %h' "$record")" = "0:0 644 1" ] || return 1
+    case "$kind" in
+        opencanary) [[ "$(cat "$record")" =~ ^[0-9a-f]{64}$ ]] ;;
+        kea | canary)
+            [ "$(cat "$record")" = "$(digest_file "$ROOT/usr/local/bin/ostyr-site-$kind") $(digest_file "$ROOT/etc/ostyr-site/$kind.yaml") $(digest_file "$units/ostyr-site-$kind.service")" ] ;;
+        *)
+            [ "$(cat "$record")" = "$(digest_file "$ROOT/usr/local/bin/ostyr-site-collector") $(digest_file "$ROOT/etc/ostyr-site/$kind.yaml") $(digest_file "$units/ostyr-site-collector@.service" \
+                "$units/ostyr-site-collector-health@.service" "$units/ostyr-site-collector-health@.timer")" ] ;;
+    esac
+}
+
+make_new_stage() {
+    local name
+    if [ ! -d "$HARNESS/stage-new" ]; then
+        cp -a "$HARNESS/stage" "$HARNESS/stage-new"
+        for name in ostyr-site-collector ostyr-site-kea ostyr-site-canary ostyr-healthcheck; do
+            printf 'echo new\n' >>"$HARNESS/stage-new/usr/local/bin/$name"
+        done
+        (cd "$HARNESS/stage-new" && sha256sum usr/local/bin/* >SHA256SUMS)
+    fi
+}
+
+older_installer() {
+    local copy="$HARNESS/older-$1"
+    mkdir -p "$copy"
+    sed "$2" "$INSTALL" >"$copy/install.sh"
+    ! cmp -s "$copy/install.sh" "$INSTALL" && printf '%s' "$copy/install.sh"
+}
+
+restarted_once_then_never() {
+    local kind="$1" what="$2"
+    local unit
+    unit="$(kind_unit "$kind")"
+    [ "$(grep -Fxc "restart $unit" "$ROOT/systemctl.log")" -eq 1 ] || { echo "$kind, $what: not one restart"; return 1; }
+    runs_the_installed_files "$unit" && record_is_exact "$kind" || { echo "$kind, $what: state"; return 1; }
+    : >"$ROOT/systemctl.log"
+    kind_install "$kind" || return 1
+    ! grep -Eq '^(restart|try-restart|stop) ' "$ROOT/systemctl.log" && grep -Fxq "start $unit" "$ROOT/systemctl.log" || { echo "$kind, $what: the rerun"; return 1; }
+}
+
+update_restarts_for_each_changed_part() {
+    local kind old part
+    make_new_stage
+    for kind in syslog netflow snmp-trap kea canary; do
+        kind_new_root "$kind"
+        kind_install "$kind" || return 1
+        restarted_once_then_never "$kind" install || return 1
+        : >"$ROOT/systemctl.log"
+        STAGE_WITH="$HARNESS/stage-new" kind_install "$kind" || return 1
+        [ "$(grep -Fxc "restart $(kind_unit "$kind")" "$ROOT/systemctl.log")" -eq 1 ] && runs_the_installed_files "$(kind_unit "$kind")" || { echo "$kind: program"; return 1; }
+        kind_new_root "$kind"
+        old="$(older_installer unit 's/^TimeoutStopSec=30$/TimeoutStopSec=31/')"
+        INSTALL_WITH="$old" kind_install "$kind" || return 1
+        : >"$ROOT/systemctl.log"
+        kind_install "$kind" || return 1
+        restarted_once_then_never "$kind" unit || return 1
+        kind_new_root "$kind"
+        kind_install "$kind" || return 1
+        : >"$ROOT/systemctl.log"
+        rm "$ROOT/etc/ostyr-site/$kind.yaml"
+        if [ "$kind" = canary ]; then
+            printf '10.0.0.7\n' >"$ROOT/etc/ostyr-site/opencanary.address"
+            kind_install "$kind" || return 1
+            restarted_once_then_never "$kind" settings || return 1
+        elif [ "$kind" = kea ]; then
+            KIND_PORT=6 run_install --kind kea --lease-file /var/lib/kea/kea-leases6.csv || return 1
+            [ "$(actions)" = 'restart ostyr-site-kea.service' ] && record_is_exact kea || { echo "kea settings"; return 1; }
+        else
+            KIND_PORT=4444 kind_install "$kind" || return 1
+            KIND_PORT=4444 restarted_once_then_never "$kind" settings || return 1
+        fi
+    done
+    for part in 's/^readonly HEALTH_START_TIMEOUT_SECONDS=30$/readonly HEALTH_START_TIMEOUT_SECONDS=31/' 's/^readonly HEALTH_PERIOD_SECONDS=60$/readonly HEALTH_PERIOD_SECONDS=61/'; do
+        new_root
+        old="$(older_installer health "$part")"
+        INSTALL_WITH="$old" kind_install syslog || return 1
+        : >"$ROOT/systemctl.log"
+        kind_install syslog || return 1
+        restarted_once_then_never syslog "$part" && runs_the_installed_files "$SYSLOG_TIMER_NAME" || { echo "$part"; return 1; }
+    done
+}
+
+update_of_opencanary_restarts_once() {
+    local old
+    oc_new
+    old="$(older_installer unit 's/^TimeoutStopSec=30$/TimeoutStopSec=31/')"
+    INSTALL_WITH="$old" kind_install opencanary || return 1
+    : >"$ROOT/systemctl.log"
+    kind_install opencanary || return 1
+    restarted_once_then_never opencanary unit || return 1
+    : >"$ROOT/systemctl.log"
+    KIND_CONFIG="$OC_ALT" kind_install opencanary || return 1
+    KIND_CONFIG="$OC_ALT" restarted_once_then_never opencanary config
+}
+
+update_of_an_older_install_restarts_once() {
+    local kind
+    for kind in syslog netflow snmp-trap kea canary opencanary; do
+        kind_new_root "$kind"
+        kind_install "$kind" || return 1
+        rm "$ROOT/etc/ostyr-site/$kind.applied"
+        : >"$ROOT/systemctl.log"
+        kind_install "$kind" || return 1
+        restarted_once_then_never "$kind" "no record" || return 1
+    done
+}
+
+update_record_is_compared_whole() {
+    local ending
+    for ending in 'more\n' "$(head -c 300 /dev/zero | tr '\0' ' ')" '\0'; do
+        installs || return 1
+        printf "$ending" >>"$ROOT/etc/ostyr-site/syslog.applied"
+        : >"$ROOT/systemctl.log"
+        kind_install syslog || return 1
+        grep -Fxq "restart $SYSLOG_UNIT_NAME" "$ROOT/systemctl.log" && record_is_exact syslog || { echo "accepted: ${ending:0:8}"; return 1; }
+    done
+}
+
+update_restarts_after_a_change_by_hand() {
+    local kind changed
+    for kind in syslog kea canary; do
+        for changed in usr/local/bin "etc/systemd/system/$(kind_unit "$kind" | sed 's/@[a-z-]*/@/')"; do
+            kind_new_root "$kind"
+            kind_install "$kind" || return 1
+            [ "$changed" != usr/local/bin ] || changed="usr/local/bin/$(kind_unit "$kind" | sed 's/@.*//; s/\.service$//')"
+            printf '\n' >>"$ROOT/$changed"
+            "$ROOT/usr/bin/systemctl" restart "$(kind_unit "$kind")"
+            : >"$ROOT/systemctl.log"
+            kind_install "$kind" || return 1
+            restarted_once_then_never "$kind" "$changed by hand" || return 1
+        done
+    done
+}
+
+copy_root() {
+    local from="$1"
+    roots=$((roots + 1))
+    ROOT="$HARNESS/root$roots"
+    cp -a "$from" "$ROOT"
+    sed -i "s#$from/#$ROOT/#g" "$ROOT/usr/bin/systemctl" "$ROOT/usr/sbin/useradd"
+    : >"$ROOT/systemctl.log"
+}
+
+mutating_calls() {
+    grep -nE '^(daemon-reload|enable |start |restart |try-restart |stop |is-active |show -p MainPID)' "$ROOT/systemctl.log" | cut -d: -f1
+}
+
+cut_everywhere() {
+    local base="$1" kind="$2" fresh="$3"
+    local calls number when unit
+    local -a units
+    shift 3
+    units=("$@")
+    copy_root "$base"
+    env_install "$fresh" "$kind" || return 1
+    calls="$(mutating_calls)"
+    [ "$(wc -l <<<"$calls")" -ge 5 ] || { echo "$kind: few calls"; return 1; }
+    for number in $calls; do
+        for when in before after; do
+            copy_root "$base"
+            printf '%s KILL %s\n' "$when" "$number" >"$ROOT/stub/cut"
+            env_install "$fresh" "$kind" 2>/dev/null
+            [ ! -e "$ROOT/stub/cut" ] || { echo "$kind: not cut at $number"; return 1; }
+            env_install "$fresh" "$kind" || { echo "$kind: rerun after $when $number"; cat "$HARNESS/last.out"; return 1; }
+            runs_the_installed_files "${units[@]}" && record_is_exact "$kind" || { echo "$kind: cut $when call $number"; return 1; }
+            : >"$ROOT/systemctl.log"
+            env_install "$fresh" "$kind" && ! grep -Eq '^(restart|try-restart|stop) ' "$ROOT/systemctl.log" || { echo "$kind: third run after $when $number"; return 1; }
+        done
+    done
+}
+
+env_install() {
+    if [ "$1" = config ]; then KIND_CONFIG="$OC_ALT" kind_install "$2"; else STAGE_WITH="$HARNESS/stage-new" kind_install "$2"; fi
+}
+
+update_cut_anywhere_is_finished_by_the_next_run() {
+    local base
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install snmp-trap && kind_install syslog || return 1
+    base="$ROOT"
+    cut_everywhere "$base" syslog stage "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" "$SNMP_UNIT_NAME" "$SYSLOG_TIMER_NAME" "$NETFLOW_TIMER_NAME" \
+        ostyr-site-collector-health@snmp-trap.timer || return 1
+    kind_new_root kea
+    kind_install kea || return 1
+    cut_everywhere "$ROOT" kea stage ostyr-site-kea.service || return 1
+    kind_new_root canary
+    kind_install canary || return 1
+    cut_everywhere "$ROOT" canary stage ostyr-site-canary.service || return 1
+}
+
+update_cut_of_opencanary_is_finished_by_the_next_run() {
+    oc_new
+    kind_install opencanary || return 1
+    cut_everywhere "$ROOT" opencanary config ostyr-site-opencanary.service
+}
+
+call_number() {
+    grep -nFx -- "$1" "$ROOT/systemctl.log" | head -n 1 | cut -d: -f1
+}
+
+update_cut_then_the_old_version_again() {
+    local base number
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    base="$ROOT"
+    copy_root "$base"
+    env_install stage syslog || return 1
+    for number in "$(call_number "restart $SYSLOG_UNIT_NAME")" "$(call_number "try-restart $NETFLOW_UNIT_NAME")"; do
+        copy_root "$base"
+        printf 'after KILL %s\n' "$number" >"$ROOT/stub/cut"
+        env_install stage syslog 2>/dev/null
+        kind_install syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "cut after call $number"; return 1; }
+    done
+    copy_root "$base"
+    "$ROOT/usr/bin/systemctl" stop "$NETFLOW_TIMER_NAME"
+    base="$ROOT"
+    copy_root "$base"
+    env_install stage syslog || return 1
+    number="$(call_number "try-restart $NETFLOW_UNIT_NAME")"
+    copy_root "$base"
+    printf 'after KILL %s\n' "$number" >"$ROOT/stub/cut"
+    env_install stage syslog 2>/dev/null
+    kind_install syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "a listener without its timer"; return 1; }
+    new_kea_root
+    kind_install kea || return 1
+    base="$ROOT"
+    copy_root "$base"
+    env_install stage kea || return 1
+    number="$(call_number 'restart ostyr-site-kea.service')"
+    copy_root "$base"
+    printf 'after KILL %s\n' "$number" >"$ROOT/stub/cut"
+    env_install stage kea 2>/dev/null
+    kind_install kea && runs_the_installed_files ostyr-site-kea.service || { echo "kea"; return 1; }
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    base="$ROOT"
+    copy_root "$base"
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    ! env_install stage syslog || return 1
+    rm "$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    kind_install syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "after a failed update"; return 1; }
+    oc_new
+    kind_install opencanary || return 1
+    base="$ROOT"
+    copy_root "$base"
+    : >"$ROOT/stub/ostyr-site-opencanary.service.dies"
+    ! env_install config opencanary || return 1
+    rm "$ROOT/stub/ostyr-site-opencanary.service.dies"
+    kind_install opencanary && runs_the_installed_files ostyr-site-opencanary.service || { echo "opencanary after a failed update"; return 1; }
+    copy_root "$base"
+    env_install config opencanary || return 1
+    number="$(call_number 'daemon-reload')"
+    copy_root "$base"
+    printf 'before KILL %s\n' "$number" >"$ROOT/stub/cut"
+    env_install config opencanary 2>/dev/null
+    kind_install opencanary && cmp -s "$ROOT/$OC_UNIT" "$EXPECTED_DIR/ostyr-site-opencanary.service" && runs_the_installed_files ostyr-site-opencanary.service ||
+        { echo "opencanary, the old settings after a cut"; return 1; }
+}
+
+update_restarts_the_other_listeners() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/systemctl.log"
+    env_install stage syslog || return 1
+    [ "$(actions | grep restart)" = "restart $SYSLOG_UNIT_NAME
+try-restart $NETFLOW_UNIT_NAME" ] || { echo actions; return 1; }
+    runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" "$NETFLOW_TIMER_NAME" && record_is_exact syslog && record_is_exact netflow || return 1
+    grep -Fxq "restarted: $NETFLOW_UNIT_NAME (it shares the program)" "$HARNESS/last.out" && ! grep -q 'snmp-trap' "$HARNESS/last.out" &&
+        [ ! -e "$ROOT/etc/ostyr-site/snmp-trap.applied" ] || { echo lines; return 1; }
+    : >"$ROOT/systemctl.log"
+    env_install stage netflow && env_install stage syslog && ! grep -Eq '^(restart|try-restart|stop) ' "$ROOT/systemctl.log" || { echo "second run"; return 1; }
+}
+
+update_leaves_a_stopped_listener_stopped() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    "$ROOT/usr/bin/systemctl" stop "$NETFLOW_UNIT_NAME" "$NETFLOW_TIMER_NAME"
+    : >"$ROOT/systemctl.log"
+    : >"$ROOT/sleep.log"
+    env_install stage syslog || return 1
+    [ ! -e "$ROOT/units/$NETFLOW_UNIT_NAME.active" ] && [ ! -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && [ ! -e "$ROOT/etc/ostyr-site/netflow.applied" ] || { echo state; return 1; }
+    grep -Fxq "$NETFLOW_UNIT_NAME: not running, left as it is" "$HARNESS/last.out" && ! grep -q '^restarted' "$HARNESS/last.out" && [ "$(wc -l <"$ROOT/sleep.log")" -eq 1 ] &&
+        ! grep -Fq "MainPID,ActiveState,NRestarts $NETFLOW_UNIT_NAME" "$ROOT/systemctl.log" || { echo lines; return 1; }
+    "$ROOT/usr/bin/systemctl" start "$NETFLOW_UNIT_NAME"
+    kind_install syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "started by hand, then the old version"; return 1; }
+}
+
+update_judges_each_listener_by_its_record() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    : >"$ROOT/systemctl.log"
+    refused_naming "the files are in place, but $SYSLOG_UNIT_NAME does not stay up: see journalctl -u $SYSLOG_UNIT_NAME" env_install stage syslog || { echo exit; return 1; }
+    ! grep -Fq "but $NETFLOW_UNIT_NAME" "$HARNESS/last.out" && runs_the_installed_files "$NETFLOW_UNIT_NAME" && record_is_exact netflow &&
+        [ ! -e "$ROOT/etc/ostyr-site/syslog.applied" ] || { echo "netflow was forgotten"; return 1; }
+    rm "$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    : >"$ROOT/systemctl.log"
+    env_install stage syslog && [ "$(actions | grep restart)" = "restart $SYSLOG_UNIT_NAME" ] || { echo "same command"; return 1; }
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    refused_naming "the files are in place, but $NETFLOW_UNIT_NAME does not stay up" env_install stage syslog && ! grep -Fq "but $SYSLOG_UNIT_NAME" "$HARNESS/last.out" &&
+        ! grep -q '^restarted' "$HARNESS/last.out" && record_is_exact syslog && [ ! -e "$ROOT/etc/ostyr-site/netflow.applied" ] || { echo "netflow does not stay up"; return 1; }
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    kind_install syslog
+    grep -Fq "but $SYSLOG_UNIT_NAME does" "$HARNESS/last.out" && grep -Fq "but $NETFLOW_UNIT_NAME does" "$HARNESS/last.out" || { echo "both named"; return 1; }
+}
+
+update_that_does_not_stay_up_is_refused() {
+    local kind unit way
+    for kind in syslog netflow snmp-trap kea canary opencanary; do
+        unit="$(kind_unit "$kind")"
+        for way in dies flaps refuses; do
+            kind_new_root "$kind"
+            : >"$ROOT/stub/$unit.$way"
+            refused_naming "the files are in place, but $unit does not stay up: see journalctl -u $unit" kind_install "$kind" && [ ! -e "$ROOT/etc/ostyr-site/$kind.applied" ] ||
+                { echo "$kind, first install: $way"; return 1; }
+            rm "$ROOT/stub/$unit.$way"
+            kind_install "$kind" && record_is_exact "$kind" || return 1
+            : >"$ROOT/stub/$unit.$way"
+            refused_naming "but $unit does not stay up" kind_install "$kind" && [ ! -e "$ROOT/etc/ostyr-site/$kind.applied" ] || { echo "$kind, rerun: $way"; return 1; }
+        done
+    done
+}
+
+update_waits_longer_than_a_restart_of_the_unit() {
+    local longest
+    longest="$(sed -n 's/^RestartSec=//p' "$INSTALL" | sort -n | tail -n 1)"
+    installs || return 1
+    [ "$(sort -u "$ROOT/sleep.log")" -ge 10 ] && [ "$(sort -u "$ROOT/sleep.log")" -ge $((longest + 5)) ] || { echo "too short"; return 1; }
+    new_root
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    ! kind_install syslog && [ "$(wc -l <"$ROOT/sleep.log")" -le 6 ]
+}
+
+update_refuses_a_hostile_record() {
+    local kind other shape file before why
+    for kind in syslog netflow snmp-trap kea canary opencanary; do
+        for other in "$kind" snmp-trap; do
+            for shape in link directory writable writable-by-others owner second-name; do
+                [ "$other" = "$kind" ] || [[ " syslog netflow " == *" $kind "* ]] || continue
+                kind_new_root "$kind"
+                mkdir -p "$ROOT/etc/ostyr-site" "$ROOT/usr/local"
+                chmod 0755 "$ROOT/etc/ostyr-site"
+                file="$ROOT/etc/ostyr-site/$other.applied"
+                printf 'x\n' >"$ROOT/elsewhere"
+                rm -f "$ROOT/systemctl.log" "$ROOT/useradd.log"
+                case "$shape" in
+                    link) why="not a regular file"; ln -s "$ROOT/elsewhere" "$file" ;;
+                    directory) why="not a regular file"; mkdir "$file" ;;
+                    writable) why="group- or other-writable"; printf 'x\n' >"$file"; chmod 0664 "$file" ;;
+                    writable-by-others) why="group- or other-writable"; printf 'x\n' >"$file"; chmod 0646 "$file" ;;
+                    owner) why="not a root-owned file with one link"; printf 'x\n' >"$file"; chown 65534 "$file" ;;
+                    second-name) why="not a root-owned file with one link"; printf 'x\n' >"$file"; ln "$file" "$ROOT/second" ;;
+                esac
+                before="$(oc_files_snapshot)"
+                refused_naming "/etc/ostyr-site/$other.applied is $why" kind_install "$kind" && [ "$before" = "$(oc_files_snapshot)" ] && [ ! -e "$ROOT/useradd.log" ] &&
+                    [ ! -e "$ROOT/systemctl.log" ] || { echo "$kind: $other as $shape"; return 1; }
+            done
+        done
+    done
+}
+
+update_without_systemd_writes_no_record() {
+    local kind
+    for kind in syslog kea opencanary; do
+        kind_new_root "$kind"
+        rm "$ROOT/usr/bin/systemctl"
+        kind_install "$kind" && [ -z "$(find "$ROOT/etc/ostyr-site" -name '*.applied')" ] || { echo "$kind"; return 1; }
+    done
+}
+
+update_stops_the_health_timer_for_the_restart() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/systemctl.log"
+    env_install stage syslog || return 1
+    [ "$(grep -E '^(start|restart|try-restart|stop|show -p MainPID)' "$ROOT/systemctl.log" | uniq)" = "stop $SYSLOG_TIMER_NAME
+restart $SYSLOG_UNIT_NAME
+show -p MainPID,ActiveState,NRestarts $SYSLOG_UNIT_NAME
+start $SYSLOG_TIMER_NAME
+stop $NETFLOW_TIMER_NAME
+try-restart $NETFLOW_UNIT_NAME
+show -p MainPID,ActiveState,NRestarts $NETFLOW_UNIT_NAME
+start $NETFLOW_TIMER_NAME" ] || { echo order; return 1; }
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    "$ROOT/usr/bin/systemctl" stop "$NETFLOW_TIMER_NAME"
+    env_install stage syslog && [ ! -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && [ -e "$ROOT/units/$SYSLOG_TIMER_NAME.active" ] || { echo "a stopped timer was started"; return 1; }
+}
+
+update_starts_the_health_timer_again_at_every_end() {
+    local base call signal
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    base="$ROOT"
+    copy_root "$base"
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    ! env_install stage syslog && [ -e "$ROOT/units/$SYSLOG_TIMER_NAME.active" ] && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] || { echo "after a failure"; return 1; }
+    for signal in TERM HUP; do
+        for call in "restart $SYSLOG_UNIT_NAME" "try-restart $NETFLOW_UNIT_NAME" "stop $SYSLOG_TIMER_NAME" "stop $NETFLOW_TIMER_NAME"; do
+            copy_root "$base"
+            env_install stage syslog || return 1
+            call="$(call_number "$call")"
+            copy_root "$base"
+            printf 'after %s %s\n' "$signal" "$call" >"$ROOT/stub/cut"
+            ! env_install stage syslog 2>/dev/null && [ -e "$ROOT/units/$SYSLOG_TIMER_NAME.active" ] && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] ||
+                { echo "after $signal at call $call"; return 1; }
+        done
+    done
+}
+
+update_of_each_listener_restarts_an_old_syslog() {
+    local kind
+    make_new_stage
+    for kind in netflow snmp-trap; do
+        new_root
+        kind_install "$kind" && kind_install syslog || return 1
+        env_install stage "$kind" && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$(kind_unit "$kind")" && record_is_exact syslog &&
+            grep -Fxq "restarted: $SYSLOG_UNIT_NAME (it shares the program)" "$HARNESS/last.out" || { echo "$kind"; return 1; }
+    done
+}
+
+update_names_a_timer_that_does_not_start() {
+    local asked timer
+    make_new_stage
+    for asked in syslog netflow; do
+        timer="ostyr-site-collector-health@$asked.timer"
+        new_root
+        kind_install netflow && kind_install syslog || return 1
+        : >"$ROOT/stub/$timer.no-start"
+        refused_naming "site-install: $timer could not be started again" env_install stage syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" ||
+            { echo "$asked: first run"; return 1; }
+        [ ! -e "$ROOT/units/$timer.active" ] && refused_naming "site-install: $timer could not be started again" env_install stage syslog || { echo "$asked: second run"; return 1; }
+        rm "$ROOT/stub/$timer.no-start"
+        env_install stage syslog && [ -e "$ROOT/units/$timer.active" ] && record_is_exact syslog && record_is_exact netflow || { echo "$asked: mended"; return 1; }
+    done
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    ! env_install stage syslog || return 1
+    rm "$ROOT/stub/$NETFLOW_TIMER_NAME.no-start" "$ROOT/stub/$NETFLOW_UNIT_NAME.dies"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && record_is_exact netflow || { echo "the service and its timer"; return 1; }
+    new_root
+    : >"$ROOT/stub/$SYSLOG_TIMER_NAME.no-start"
+    refused_naming "site-install: $SYSLOG_TIMER_NAME could not be started again" kind_install syslog || { echo "first install"; return 1; }
+    rm "$ROOT/stub/$SYSLOG_TIMER_NAME.no-start"
+    kind_install syslog && [ -e "$ROOT/units/$SYSLOG_TIMER_NAME.active" ] || { echo "first install mended"; return 1; }
+}
+
+update_timer_failure_stays_with_its_listener() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install snmp-trap && kind_install syslog || return 1
+    "$ROOT/usr/bin/systemctl" stop ostyr-site-collector-health@snmp-trap.timer
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    ! env_install stage syslog && record_is_exact snmp-trap && [ "$(cat "$ROOT/etc/ostyr-site/netflow.applied")" = 'restarting, the health timer was active' ]
+}
+
+update_timer_of_a_cut_run_is_started_for_a_stopped_listener() {
+    local base number
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    base="$ROOT"
+    copy_root "$base"
+    env_install stage syslog || return 1
+    number="$(call_number "try-restart $NETFLOW_UNIT_NAME")"
+    copy_root "$base"
+    printf 'after KILL %s\n' "$number" >"$ROOT/stub/cut"
+    env_install stage syslog 2>/dev/null
+    [ ! -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] || { echo "not cut"; return 1; }
+    "$ROOT/usr/bin/systemctl" stop "$NETFLOW_UNIT_NAME"
+    : >"$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    refused_naming "site-install: $NETFLOW_TIMER_NAME could not be started again" env_install stage syslog || { echo "the timer does not start"; return 1; }
+    rm "$ROOT/stub/$NETFLOW_TIMER_NAME.no-start"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && [ ! -e "$ROOT/units/$NETFLOW_UNIT_NAME.active" ] &&
+        [ ! -e "$ROOT/etc/ostyr-site/netflow.applied" ] || { echo "the timer stays stopped"; return 1; }
+    "$ROOT/usr/bin/systemctl" start "$NETFLOW_UNIT_NAME"
+    env_install stage syslog && [ -e "$ROOT/units/$NETFLOW_TIMER_NAME.active" ] && record_is_exact netflow || { echo "started later"; return 1; }
+}
+
+update_reads_each_part_of_the_state() {
+    local fault
+    for fault in 'MainPID=101\nNRestarts=0\nActiveState=deactivating\n' 'MainPID=0\nNRestarts=0\nActiveState=active\n' 'MainPID=101\nActiveState=active\n'; do
+        new_root
+        printf "$fault" >"$ROOT/stub/$SYSLOG_UNIT_NAME.reads"
+        refused_naming "but $SYSLOG_UNIT_NAME does not stay up" kind_install syslog && [ ! -e "$ROOT/etc/ostyr-site/syslog.applied" ] || { echo "accepted: $fault"; return 1; }
+    done
+    new_root
+    printf 'MainPID=101\nNRestarts=0\nActiveState=active\n' >"$ROOT/stub/$SYSLOG_UNIT_NAME.reads"
+    kind_install syslog || { echo "the good reading"; return 1; }
+}
+
+update_waits_for_a_unit_up_at_the_second_reading() {
+    new_root
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.slow"
+    kind_install syslog && record_is_exact syslog && [ "$(wc -l <"$ROOT/sleep.log")" -eq 2 ]
+}
+
+update_ends_when_a_state_cannot_be_read() {
+    make_new_stage
+    new_root
+    kind_install netflow && kind_install syslog || return 1
+    : >"$ROOT/stub/$NETFLOW_UNIT_NAME.unreadable"
+    refused_naming "ActiveState of $NETFLOW_UNIT_NAME unknown" env_install stage syslog && ! grep -q 'not running' "$HARNESS/last.out" || { echo exit; return 1; }
+    rm "$ROOT/stub/$NETFLOW_UNIT_NAME.unreadable"
+    env_install stage syslog && runs_the_installed_files "$SYSLOG_UNIT_NAME" "$NETFLOW_UNIT_NAME" || { echo "next run"; return 1; }
+}
+
+work_directories() {
+    find /run -maxdepth 1 -name 'ostyr-site-install.*' | sort
+}
+
+update_leaves_no_work_directory() {
+    local before call
+    before="$(work_directories)"
+    make_new_stage
+    installs && [ "$(work_directories)" = "$before" ] || { echo "after a good run"; return 1; }
+    : >"$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    ! env_install stage syslog && [ "$(work_directories)" = "$before" ] || { echo "after a failure"; return 1; }
+    rm "$ROOT/stub/$SYSLOG_UNIT_NAME.dies"
+    call=$(($(wc -l <"$ROOT/systemctl.log") + 1))
+    printf 'after TERM %s\n' "$call" >"$ROOT/stub/cut"
+    ! env_install stage syslog 2>/dev/null && [ ! -e "$ROOT/stub/cut" ] && [ "$(work_directories)" = "$before" ] || { echo "after a signal"; return 1; }
 }
 
 build_stages_the_expected_files() {
@@ -1584,6 +2272,31 @@ run_checks() {
     expect canary_planted_units_refused canary_planted_units_refused
     expect canary_loaded_unit_is_read_back canary_loaded_unit_is_read_back
     expect opencanary_example_logs_the_root_page opencanary_example_logs_the_root_page
+    expect update_restarts_for_each_changed_part update_restarts_for_each_changed_part
+    expect update_of_opencanary_restarts_once update_of_opencanary_restarts_once
+    expect update_of_an_older_install_restarts_once update_of_an_older_install_restarts_once
+    expect update_record_is_compared_whole update_record_is_compared_whole
+    expect update_restarts_after_a_change_by_hand update_restarts_after_a_change_by_hand
+    expect update_cut_anywhere_is_finished_by_the_next_run update_cut_anywhere_is_finished_by_the_next_run
+    expect update_cut_of_opencanary_is_finished_by_the_next_run update_cut_of_opencanary_is_finished_by_the_next_run
+    expect update_cut_then_the_old_version_again update_cut_then_the_old_version_again
+    expect update_restarts_the_other_listeners update_restarts_the_other_listeners
+    expect update_leaves_a_stopped_listener_stopped update_leaves_a_stopped_listener_stopped
+    expect update_judges_each_listener_by_its_record update_judges_each_listener_by_its_record
+    expect update_that_does_not_stay_up_is_refused update_that_does_not_stay_up_is_refused
+    expect update_waits_longer_than_a_restart_of_the_unit update_waits_longer_than_a_restart_of_the_unit
+    expect update_refuses_a_hostile_record update_refuses_a_hostile_record
+    expect update_without_systemd_writes_no_record update_without_systemd_writes_no_record
+    expect update_stops_the_health_timer_for_the_restart update_stops_the_health_timer_for_the_restart
+    expect update_starts_the_health_timer_again_at_every_end update_starts_the_health_timer_again_at_every_end
+    expect update_of_each_listener_restarts_an_old_syslog update_of_each_listener_restarts_an_old_syslog
+    expect update_names_a_timer_that_does_not_start update_names_a_timer_that_does_not_start
+    expect update_timer_failure_stays_with_its_listener update_timer_failure_stays_with_its_listener
+    expect update_timer_of_a_cut_run_is_started_for_a_stopped_listener update_timer_of_a_cut_run_is_started_for_a_stopped_listener
+    expect update_reads_each_part_of_the_state update_reads_each_part_of_the_state
+    expect update_waits_for_a_unit_up_at_the_second_reading update_waits_for_a_unit_up_at_the_second_reading
+    expect update_ends_when_a_state_cannot_be_read update_ends_when_a_state_cannot_be_read
+    expect update_leaves_no_work_directory update_leaves_no_work_directory
     expect build_stages_the_expected_files build_stages_the_expected_files
     printf 'static-test: %d failure(s)\n' "$failures"
     [ "$failures" -eq 0 ]
@@ -1600,7 +2313,7 @@ mutant() {
     if cmp -s "$copy/install.sh" "$INSTALL"; then
         printf 'FAIL mutant %s changed nothing\n' "$name"
         mutant_failures=$((mutant_failures + 1))
-    elif env SITE_DIR="$copy" CHECKS_ONLY="${MUTANT_CHECKS:-.}" "$copy/tests/static-test.sh" >"$HARNESS/mutant.out" 2>&1; then
+    elif env SITE_DIR="$copy" CHECKS_ONLY="${MUTANT_CHECKS:-$MUTANT_DEFAULT_CHECKS}" "$copy/tests/static-test.sh" >"$HARNESS/mutant.out" 2>&1; then
         printf 'FAIL mutant %s survived\n' "$name"
         mutant_failures=$((mutant_failures + 1))
     else
@@ -1653,7 +2366,6 @@ run_opencanary_mutants() {
     ocmutant oc_planted_unit_ignored "opencanary_planted_units_refused" 's/^        refuse_planted_opencanary_units$/        true/'
     ocmutant oc_loaded_unit_unchecked "opencanary_loaded_unit_is_read_back" '/^        check_loaded_opencanary_unit$/d'
     ocmutant oc_invalid_apply_writes_first "opencanary_invalid_apply_changes_nothing" 's/^        validate_opencanary_config$/        cp "$WORK\/candidate.json" "$DEST$CONFIG_DIR\/$OPENCANARY_CONF"; validate_opencanary_config/'
-    ocmutant oc_rerun_restarts "opencanary_rerun_changes_nothing" 's/^            "\$SYSTEMCTL" start "\$OPENCANARY_UNIT"$/            "$SYSTEMCTL" restart "$OPENCANARY_UNIT"/'
     ocmutant oc_log_leaf_unchecked "opencanary_directory_refusals" 's/^    LEAVES=(log)$/    LEAVES=()/'
 }
 
@@ -1717,15 +2429,85 @@ run_canary_mutants() {
         canarymutant "canary_loaded_${property}_unchecked" "$loaded" '/^    check_property "\$CANARY_UNIT" '"$property"' /d'
     done
     canarymutant canary_loaded_file_unchecked "$loaded" '/^    check_loaded_unit "\$CANARY_UNIT" "\$CANARY_UNIT"$/d'
-    canarymutant canary_rerun_restarts canary_rerun_changes_nothing 's/^    local action=start$/    local action=restart/'
     canarymutant canary_rerun_rewrites canary_rerun_changes_nothing 's/^    if \[ -f "\$target" \] \&\& \[ ! -L "\$target" \] \&\& cmp -s .*/    if false; then/'
-    canarymutant canary_new_binary_not_started canary_rerun_restarts_for_a_changed_file 's/{ cmp -s "\$WORK\/stage\$BIN_DIR\/\$CANARY_BINARY" "\$binary" \&\& /{ /'
-    canarymutant canary_new_settings_not_started canary_rerun_restarts_for_a_changed_file 's/ \&\& cmp -s "\$WORK\/settings.yaml" "\$settings" \&\& / \&\& /'
-    canarymutant canary_new_unit_not_started canary_rerun_restarts_for_a_changed_file 's/ \&\& cmp -s "\$WORK\/render\/\$CANARY_UNIT" "\$unit"; }/; }/'
-    canarymutant canary_restart_decided_after_the_change canary_rerun_restarts_for_a_changed_file -e '/^    { cmp -s "\$WORK\/stage\$BIN_DIR\/\$CANARY_BINARY"/{h;d}' \
-        -e '/^    place_file "\$WORK\/render\/\$CANARY_UNIT" "\$unit" 644$/{G}'
     canarymutant oc_redirect_key_untyped opencanary_example_logs_the_root_page 's/"log_redirect_request": "bool"/"log_redirect_request": "any"/'
 }
+
+run_update_mutants() {
+    local parts=update_restarts_for_each_changed_part cut=update_cut_anywhere_is_finished_by_the_next_run again=update_cut_then_the_old_version_again
+    local others=update_restarts_the_other_listeners stopped=update_leaves_a_stopped_listener_stopped judged=update_judges_each_listener_by_its_record
+    local up=update_that_does_not_stay_up_is_refused timer=update_stops_the_health_timer_for_the_restart ends=update_starts_the_health_timer_again_at_every_end
+    local record=update_refuses_a_hostile_record refused=update_names_a_timer_that_does_not_start read=update_reads_each_part_of_the_state
+    local marked=update_timer_of_a_cut_run_is_started_for_a_stopped_listener
+    canarymutant update_always_start "$parts" 's/ restart "\$expected" "\$timer"$/ start "$expected" "$timer"/'
+    canarymutant update_always_restart "$parts" '/^apply_unit()/,/^}/s/^    if record_holds .*/    if false; then/'
+    canarymutant update_program_not_digested "$parts" 's/^    program_digest="\$(digest_of "\$program")"$/    program_digest=""/'
+    canarymutant update_settings_not_digested "$parts" 's/^    settings_digest="\$(digest_of "\$settings")"$/    settings_digest=""/'
+    canarymutant update_units_not_digested "$parts" 's/^    units_digest="\$(digest_of "\$@")"$/    units_digest=""/'
+    canarymutant update_health_units_not_digested "$parts" '/^instance_digests()/,/^}/{s/ "\$DEST\$UNIT_DIR\/\$HEALTH_UNIT" \\$//;/^                "\$DEST\$UNIT_DIR\/\$HEALTH_TIMER"$/d}'
+    canarymutant update_timer_not_digested "$parts" '/^instance_digests()/,/^}/s/^                "\$DEST\$UNIT_DIR\/\$HEALTH_TIMER"$/                \/dev\/null/'
+    canarymutant update_absence_read_as_equal update_of_an_older_install_restarts_once 's/^    \[ -f "\$record" \] \&\& head -c/    [ ! -f "$record" ] || head -c/'
+    canarymutant update_record_read_in_part update_record_is_compared_whole 's/head -c "\$((RECORD_MAX_BYTES + 1))"/head -c "$(stat -c %s "$expected")"/'
+    canarymutant update_record_before_the_restart "$cut" -e '/^settle_unit()/,/^}/s/^    if bring_up "\$unit" "\$action"; then$/    write_record "$instance" "$expected"\n&/'
+    canarymutant update_record_before_the_reading "$cut" -e 's/^    "\$SYSTEMCTL" "\$action" "\$unit" \&\& wait_until_stable "\$unit"$/    "$SYSTEMCTL" "$action" "$unit" \&\& write_record "$instance" "$expected" \&\& wait_until_stable "$unit"/'
+    canarymutant update_old_record_kept_for_an_older_version "$again" 's/^for_each_record forget_changed_files$/true/'
+    canarymutant update_other_old_record_kept "$again" 's/^for_each_record forget_changed_files$/forget_changed_files "$INSTANCE"/'
+    canarymutant update_timer_not_marked "$cut" '/^restart_unit()/,/^}/s/^        write_record "\$instance" "\$WORK\/timer-mark"$/        true/'
+    canarymutant update_changed_by_hand_not_restarted update_restarts_after_a_change_by_hand 's/^for_each_record forget_changed_files$/true/'
+    canarymutant update_timer_mark_forgotten "$cut" 's/ \&\& ! record_holds "\$instance" "\$WORK\/timer-mark"; then$/; then/'
+    canarymutant update_sibling_timer_forgotten_after_a_cut "$cut" 's/ || record_holds "\$instance" "\$WORK\/timer-mark"; }/; }/'
+    canarymutant update_timer_after_the_record "$cut" '/^settle_unit()/,/^}/{0,/^        start_stopped_timer$/{/^        start_stopped_timer$/d};s/^        \[ -n "\$STOPPED_TIMER" \] || write_record "\$instance" "\$expected"$/        write_record "$instance" "$expected"\n        start_stopped_timer/}'
+    canarymutant update_others_forgotten "$others" 's/^            apply_other_listener "\$instance"$/            true/'
+    canarymutant update_others_only_when_changed_in_this_run "$cut" -e 's/^    place_file "\$WORK\/stage\$BIN_DIR\/\$COLLECTOR_BINARY" .*/    CHANGED=0; cmp -s "$WORK\/stage$BIN_DIR\/$COLLECTOR_BINARY" "$DEST$BIN_DIR\/$COLLECTOR_BINARY" || CHANGED=1\n&/' \
+        -e 's/^        if \[ "\$instance" != "\$INSTANCE" \] \&\&/& [ "$CHANGED" -eq 1 ] \&\&/'
+    canarymutant update_stopped_one_restarted "$stopped" -e 's/^            active | activating)$/            *)/' -e 's/ try-restart "\$expected"/ restart "$expected"/'
+    canarymutant update_stopped_one_keeps_its_record "$stopped" '/^apply_other_listener()/,/^}/{/^                \[ -n "\$STOPPED_TIMER" \] || remove_record "\$instance"$/d}'
+    canarymutant update_other_listener_not_named "$others" 's/ || echo "restarted: .*/ || true/'
+    canarymutant update_failure_ends_before_the_others "$judged" '/^settle_unit()/,/^}/s/^        FAILED=1$/        fail "the files are in place, but $unit does not stay up: see journalctl -u $unit"/'
+    canarymutant update_failure_exits_zero "$up" '/^settle_unit()/,/^}/{/^        FAILED=1$/d}'
+    canarymutant update_failure_keeps_a_record "$up" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || remove_record "\$instance"$/        write_record "$instance" "$expected"/'
+    canarymutant update_failure_of_opencanary_exits_zero "$up" 's/^    exit "\$FAILED"$/    exit 0/'
+    canarymutant update_reading_dropped "$up" 's/ \&\& wait_until_stable "\$unit"$//'
+    canarymutant update_one_reading_only "$up" 's/^        if \[ "\$current" = "\$previous" \] \&\& reading_is_up/        if reading_is_up/'
+    canarymutant update_state_not_read "$up" 's/^        if \[ "\$current" = "\$previous" \] \&\& reading_is_up "\$current"; then/        if [ "$current" = "$previous" ]; then/'
+    canarymutant update_failed_restart_accepted "$up" 's/^    "\$SYSTEMCTL" "\$action" "\$unit" \&\& wait_until_stable/    "$SYSTEMCTL" "$action" "$unit"; wait_until_stable/'
+    canarymutant update_wait_shorter_than_a_restart update_waits_longer_than_a_restart_of_the_unit 's/^readonly STABLE_WAIT_SECONDS=10$/readonly STABLE_WAIT_SECONDS=2/'
+    canarymutant update_wait_unbounded update_waits_longer_than_a_restart_of_the_unit 's/^readonly STABLE_ATTEMPTS=3$/readonly STABLE_ATTEMPTS=300/'
+    canarymutant update_opencanary_judged_by_its_files update_cut_of_opencanary_is_finished_by_the_next_run -e 's/^        remove_record "\$INSTANCE"$/        ACTION=start; cmp -s "$WORK\/render\/$OPENCANARY_UNIT" "$unit" \&\& cmp -s "$WORK\/opencanary.conf" "$conf" || ACTION=restart/' \
+        -e 's/ restart "\$expected" "\$timer"$/ "${ACTION:-restart}" "$expected" "$timer"/'
+    canarymutant update_opencanary_old_record_kept "$again" 's/^        remove_record "\$INSTANCE"$/        true/'
+    canarymutant update_opencanary_record_with_the_files update_cut_of_opencanary_is_finished_by_the_next_run 's/^        place_file "\$WORK\/render\/\$OPENCANARY_UNIT" "\$unit" 644$/&\n        write_record "$INSTANCE" "$WORK\/record"/'
+    canarymutant update_record_link_accepted "$record" '/^refuse_unsafe_record()/,/^}/s/ \&\& \[ ! -L "\$file" \]//'
+    canarymutant update_record_directory_accepted "$record" '/^refuse_unsafe_record()/,/^}/s/\[ -f "\$file" \] \&\& //'
+    canarymutant update_record_owner_unchecked "$record" '/^refuse_unsafe_record()/,/^}/s/^        \[ "\$(stat -c .%u %h. .*/        true/'
+    canarymutant update_record_mode_unchecked "$record" '/^refuse_unsafe_record()/,/^}/s/^        \[ \$((8#.*/        true/'
+    canarymutant update_other_records_unchecked "$record" '/^for_each_record()/,/^}/s/^            "\$action" "\$instance"$/            "$action" "$INSTANCE"/'
+    canarymutant update_records_unchecked "$record" 's/^    for_each_record refuse_unsafe_record$/    true/'
+    canarymutant update_timer_not_stopped "$timer" 's/^        "\$SYSTEMCTL" stop "\$timer"$/        true/'
+    canarymutant update_timer_stopped_after_the_restart "$timer" -e '/^        "\$SYSTEMCTL" stop "\$timer"$/d' -e 's/^    settle_unit "\$instance" "\$unit" "\$action" "\$expected"$/&\n    "$SYSTEMCTL" stop "$timer"/'
+    canarymutant update_inactive_timer_started "$timer" 's/{ "\$SYSTEMCTL" is-active --quiet "\$timer" || record_holds .*; }; then$/true; then/'
+    canarymutant update_timer_left_stopped_on_failure "$ends" '/^settle_unit()/,/^}/{/^    else$/,/^    fi$/{/^        start_stopped_timer$/d}};/^finish()/,/^}/{/^    start_stopped_timer$/d}'
+    canarymutant update_timer_left_stopped_on_a_signal "$ends" '/^finish()/,/^}/{/^    start_stopped_timer$/d}'
+    canarymutant update_timer_noted_after_the_stop "$ends" -e '/^restart_unit()/,/^}/{/^        STOPPED_TIMER="\$timer"$/d;s/^        "\$SYSTEMCTL" stop "\$timer"$/&\n        "$SYSTEMCTL" is-active --quiet "$timer" || true\n        STOPPED_TIMER="$timer"/}'
+    canarymutant update_syslog_skipped update_of_each_listener_restarts_an_old_syslog '/^apply_listeners()/,/^}/s/^        if \[ "\$instance" != "\$INSTANCE" \]/        if [ "$instance" != syslog ] \&\& [ "$instance" != "$INSTANCE" ]/'
+    canarymutant update_timer_failure_exits_zero "$refused" '/^start_stopped_timer()/,/^}/{/^            FAILED=1$/d}'
+    canarymutant update_timer_failure_silent "$refused" '/^start_stopped_timer()/,/^}/{/could not be started again/d}'
+    canarymutant update_failed_timer_forgotten "$refused" '/^start_stopped_timer()/,/^}/s/^    if \[ -n "\$timer" \]; then$/    STOPPED_TIMER=""\n&/'
+    canarymutant update_failed_timer_loses_its_mark "$refused" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || write_record /        write_record /'
+    canarymutant update_failed_timer_and_unit_lose_the_mark "$refused" '/^settle_unit()/,/^}/s/^        \[ -n "\$STOPPED_TIMER" \] || remove_record /        remove_record /'
+    canarymutant update_timer_failure_kept_for_the_next_listener update_timer_failure_stays_with_its_listener '/^restart_unit()/,/^}/s/^        STOPPED_TIMER=""$/        true/'
+    canarymutant update_marked_timer_of_a_stopped_one_forgotten "$marked" '/^                start_marked_timer /d'
+    canarymutant update_marked_timer_failure_forgotten "$marked" '/^apply_other_listener()/,/^}/s/^                \[ -n "\$STOPPED_TIMER" \] || remove_record /                remove_record /'
+    canarymutant update_unmarked_timer_of_a_stopped_one_started "$stopped" '/^start_marked_timer()/,/^}/s/^    if record_holds .*/    if true; then/'
+    canarymutant update_active_unread "$read" '/^reading_is_up()/,/^}/s/\[\[ \$reading == [^]]* \]\] && //'
+    canarymutant update_pid_unread "$read" '/^reading_is_up()/,/^}/s/ && \[\[ \$reading =~ [^ ]*MainPID=[^ ]* \]\]//'
+    canarymutant update_nrestarts_unread "$read" '/^reading_is_up()/,/^}/s/ && \[\[ \$reading =~ [^ ]*NRestarts=.*$//'
+    canarymutant update_one_attempt update_waits_for_a_unit_up_at_the_second_reading 's/^readonly STABLE_ATTEMPTS=3$/readonly STABLE_ATTEMPTS=1/'
+    canarymutant update_other_state_unread update_ends_when_a_state_cannot_be_read 's/^        state="\$(unit_property "\$unit" ActiveState)"$/        state="$("$SYSTEMCTL" show -p ActiveState --value "$unit")" || state=inactive/'
+    canarymutant update_record_writable_by_others_accepted "$record" '/^refuse_unsafe_record()/,/^}/s/8#022/8#020/'
+    canarymutant update_work_left_behind update_leaves_no_work_directory '/^finish()/,/^}/{/^    rm -rf /d}'
+}
+
 
 run_mutants() {
     local directory
@@ -1831,7 +2613,8 @@ run_mutants() {
     mutant kea_interval_changed 's/^readonly KEA_INTERVAL_SECONDS=5$/readonly KEA_INTERVAL_SECONDS=9999/'
     run_opencanary_mutants
     run_canary_mutants
-    printf 'mutants: %d surviving\\n' "$mutant_failures"
+    run_update_mutants
+    printf 'mutants: %d surviving\n' "$mutant_failures"
     [ "$mutant_failures" -eq 0 ]
 }
 

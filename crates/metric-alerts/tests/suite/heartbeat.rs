@@ -1,11 +1,13 @@
 use crate::common::types::TestResult;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::{HeartbeatState, VerdictState};
+use core_config::heartbeat::{unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
 use core_config::reload::{reload, ReloadOutcome};
-use metric_alerts::serve::{boxed_reload_audit, serving_with, Stop};
+use core_pg::settings::load_settings as load_pg_settings;
+use metric_alerts::rules::parse_rules;
+use metric_alerts::serve::{boxed_reload_audit, one_pass, serving_with, Stop};
 use metric_alerts::service::{
-    load_settings, open_service_settings_from, serve, settings_state, start_only_changed, wait_beating, Heartbeat, Live, PassReport, ServiceSettings,
-    MAX_WAIT_STEPS,
+    load_settings, open_service_settings_from, pass_verdict, serve, settings_state, start_only_changed, wait_beating, Heartbeat, Live, PassReport,
+    ServiceSettings, MAX_WAIT_STEPS,
 };
 use metric_alerts::signals::quiet_reload_streams;
 use metric_alerts::types::{InterruptWait, PassFuture, Timestamp};
@@ -543,5 +545,24 @@ async fn a_heartbeat_hard_linked_to_the_postgresql_settings_is_refused_and_both_
     assert_eq!(failure.to_string(), SAME_FILE_TEXT);
     assert_eq!(fs::read(dir.path().join("pg.yaml"))?, before);
     assert_eq!(fs::read(&beat)?, before);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_of_a_pass_holds_the_failed_list_query_of_a_rule_with_for_each() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings = load_settings(&write_site(dir.path(), fake.port, &ca_pem, &dir.path().join("beat"))?)?;
+    let pg = Arc::new(load_pg_settings(&settings.pg_settings)?);
+    let text = format!("{RULES}    for_each: [host.id]\n");
+    let rules = parse_rules(&mut text.as_bytes(), "rules.yaml")?;
+    let live = Live {
+        rules: Arc::new(rules),
+        ..live_of(settings)
+    };
+    let report = one_pass(pg, Arc::default(), live, FIRST_READING).await;
+    assert_eq!((report.unavailable, report.failed), (0, 0));
+    assert_eq!(pass_verdict(&report, Verdict::Reached), unreached_only(StoreName::ClickHouse));
     Ok(())
 }

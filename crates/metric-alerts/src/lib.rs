@@ -16,6 +16,7 @@ pub mod rules;
 pub mod series;
 pub mod serve;
 pub mod service;
+pub mod sets;
 pub mod signals;
 pub mod state;
 pub mod token;

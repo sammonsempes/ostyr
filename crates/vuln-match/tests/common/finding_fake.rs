@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use vuln_match::store::{ASSET_SQL, FIRST_SQL, NEXT_SQL};
+use vuln_match::store::{ASSET_SCAN_SQL, ASSET_SQL, FIRST_SQL, NEXT_SQL, SCAN_SUMMARY_SQL};
 
 
 pub const SEEN: &str = "1700000000000000";
@@ -28,6 +28,7 @@ pub struct State {
     pub rows: Vec<(String, Row)>,
     pub reads: Vec<(String, &'static str)>,
     pub forced: Option<Vec<Row>>,
+    pub scans: Vec<(String, String, u64)>,
 }
 
 
@@ -75,6 +76,33 @@ pub fn cells_of(key: (&str, &str, &str, &str), priority: u32) -> Row {
 pub fn put(fake: &Fake, tenant: &str, cells: Row) {
     let mut state = fake.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.rows.push((tenant.to_owned(), cells));
+}
+
+
+/// Dates the last complete look at an asset of a tenant.
+pub fn put_scan(fake: &Fake, tenant: &str, asset: &str, micros: u64) {
+    let mut state = fake.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.scans.push((tenant.to_owned(), asset.to_owned(), micros));
+}
+
+
+pub fn text_or_empty(micros: Option<u64>) -> String {
+    micros.map_or(String::new(), |value| value.to_string())
+}
+
+
+pub fn summary_row(state: &State, tenant: &str) -> Row {
+    let dates: Vec<u64> = state
+        .scans
+        .iter()
+        .filter(|(owner, _asset, _micros)| owner == tenant)
+        .map(|(_owner, _asset, micros)| *micros)
+        .collect();
+    vec![
+        dates.len().to_string(),
+        text_or_empty(dates.iter().min().copied()),
+        text_or_empty(dates.iter().max().copied()),
+    ]
 }
 
 
@@ -129,6 +157,16 @@ pub fn answer(fake: &Fake, scope: &TenantScope, sql: &'static str, params: &[Str
             .into_iter()
             .take(limit_of(params, 1)?)
             .collect())
+    } else if sql == ASSET_SCAN_SQL {
+        let asset = params.first().ok_or(PgError::InvalidTenant)?;
+        let date = state
+            .scans
+            .iter()
+            .find(|(owner, name, _micros)| *owner == tenant && name == asset)
+            .map(|(_owner, _name, micros)| *micros);
+        Ok(vec![vec![text_or_empty(date)]])
+    } else if sql == SCAN_SUMMARY_SQL {
+        Ok(vec![summary_row(&state, &tenant)])
     } else {
         Err(PgError::InvalidTenant)
     }

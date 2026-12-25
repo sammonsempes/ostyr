@@ -11,7 +11,7 @@ use crate::inventory::{list_inventory, read_inventory, Listing};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
     MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEEDS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_FLEET_NAMES, MAX_LOGGED_NAME_CHARS,
-    MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
+    MAX_OPEN_FINDINGS_PER_TENANT, MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT, MAX_SCANNED_ASSETS,
 };
 use crate::matcher::match_inventory;
 use crate::model::{
@@ -212,6 +212,7 @@ pub struct RoundReport {
     pub alerts_failed: usize,
     pub refused_findings: u64,
     pub no_room: u64,
+    pub scan_dates_evicted: u64,
     pub aliases_omitted: u64,
     pub kev_omitted: u64,
     pub skipped: bool,
@@ -251,7 +252,7 @@ pub struct Inputs<'a> {
 }
 
 
-/// What one asset's scan stored: findings written, alerts newly stored, findings the store refused, and whether the alert write failed.
+/// What one asset's scan stored: findings written, alerts newly stored, findings the store refused, look dates it evicted, and whether the alert write failed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AssetScan {
     pub stored: u64,
@@ -259,6 +260,7 @@ pub struct AssetScan {
     pub alerts_failed: bool,
     pub refused: u64,
     pub no_room: u64,
+    pub scans_evicted: u64,
 }
 
 
@@ -739,6 +741,7 @@ pub fn default_caps() -> ScanCaps {
         max_open: MAX_OPEN_FINDINGS_PER_TENANT,
         max_resolved: MAX_RESOLVED_FINDINGS_PER_TENANT,
         max_asset_resolved: MAX_RESOLVED_FINDINGS_PER_ASSET,
+        max_scanned: MAX_SCANNED_ASSETS,
     }
 }
 
@@ -892,6 +895,7 @@ pub async fn scan_asset(
         alerts_failed,
         refused: outcome.refused,
         no_room: outcome.refused_no_room,
+        scans_evicted: outcome.scans_evicted,
     })
 }
 
@@ -948,6 +952,7 @@ pub async fn scan_packages(
             report.alerts_failed += usize::from(scan.alerts_failed);
             report.refused_findings += scan.refused;
             report.no_room += scan.no_room;
+            report.scan_dates_evicted += scan.scans_evicted;
         }
         Err(error) => {
             report.failed_assets += 1;
@@ -1241,8 +1246,9 @@ pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
     let limits = format!("left_out={left_out} first_left_out={first_left_out:?} stopped={stopped} skipped={skipped}");
     let (aliases_omitted, kev_omitted) = (report.aliases_omitted, report.kev_omitted);
     let (anonymous, gaps, fleet_over_cap) = (report.anonymous, gaps_text(&report.gaps), report.fleet_over_cap);
+    let scan_dates_evicted = report.scan_dates_evicted;
     let refusals = format!(
-        "refused_findings={refused_findings} no_room={no_room} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted} \
+        "refused_findings={refused_findings} no_room={no_room} scan_dates_evicted={scan_dates_evicted} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted} \
          anonymous={anonymous} fleet_over_cap={fleet_over_cap} device_gaps={gaps}"
     );
     if left_out > 0
@@ -1250,6 +1256,7 @@ pub fn log_round(report: &RoundReport, catalogues_failed: usize) {
         || skipped
         || refused_findings > 0
         || no_room > 0
+        || scan_dates_evicted > 0
         || alerts_failed > 0
         || kev_omitted > 0
         || !report.gaps.is_empty()
