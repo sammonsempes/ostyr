@@ -414,11 +414,8 @@ PUBLISHED_REF=refs/remotes/public/main
 history_heads() {
   local merge_file
   merge_file=$(git rev-parse --git-path MERGE_HEAD) || return 1
-  if git rev-parse -q --verify HEAD || git symbolic-ref -q HEAD >/dev/null; then
-    [ ! -e "$merge_file" ] || cat -- "$merge_file"
-  else
-    return 1
-  fi
+  git rev-parse -q --verify HEAD || { [ "$?" = 1 ] && git symbolic-ref -q HEAD >/dev/null; } || return 1
+  [ ! -e "$merge_file" ] || cat -- "$merge_file"
 }
 
 never_in_branch() {

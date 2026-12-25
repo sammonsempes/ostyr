@@ -98,15 +98,21 @@ git add -A
 echo "alter table a add column x int;" >>"$OLD"
 staged "an unstaged working-tree edit with the index unchanged is refused"
 REAL_GIT=$(command -v git)
-export REAL_GIT
+REAL_CAT=$(command -v cat)
+export REAL_GIT REAL_CAT
 mkdir -p "$SCRATCH/gitwrap"
 cat >"$SCRATCH/gitwrap/git" <<'WRAP'
 #!/usr/bin/env bash
 [[ " $* " == *" ${FAILING:-ls-tree} "* ]] || exec "$REAL_GIT" "$@"
 [ -z "${PARTIAL:-}" ] || printf '%s\0' "$PARTIAL"
-exit 1
+exit "${STATUS:-1}"
 WRAP
-chmod +x "$SCRATCH/gitwrap/git"
+cat >"$SCRATCH/gitwrap/cat" <<'WRAP'
+#!/usr/bin/env bash
+[ "${FAILING:-}" = cat ] && [[ " $* " == *"MERGE_HEAD "* ]] && exit 1
+exec "$REAL_CAT" "$@"
+WRAP
+chmod +x "$SCRATCH/gitwrap/git" "$SCRATCH/gitwrap/cat"
 echo "five" >>README
 direct() {
   local label=$1 needle=${2:-cannot list}
@@ -239,6 +245,24 @@ plain_merge --no-commit --no-ff second publish
 git rm -q -f "$NEW"
 [ "$(wc -l <.git/MERGE_HEAD)" = 2 ]
 check "a merge of two branches that drops the file of the last one is refused" refused "$NEW $REFUSED"
+for failing in --git-path cat; do
+  git checkout -q -f -B "case" neighbour
+  plain_merge --no-commit --no-ff publish
+  git rm -q -f "$NEW"
+  [ -s .git/MERGE_HEAD ]
+  FAILING=$failing direct "a merge that drops the file while $failing fails is refused" "cannot read the history of $NEW"
+done
+git checkout -q -f -B evil neighbour
+plain_merge --no-commit --no-ff second
+echo "create table own (id int);" >"$NEW"
+plain_commit evil
+[ "$(git rev-list --count --no-walk --merges evil)" = 1 ]
+git checkout -q -f -B "case" second
+echo ours >ours
+plain_commit ours
+plain_merge --no-ff -s ours -m dropped evil
+echo later >>README
+check "a file added by a merge commit and dropped by an ours merge is refused" refused "$NEW $REFUSED"
 git worktree add -q "$R/linked" -b linked neighbour
 cd "$R/linked"
 plain_merge --no-commit --no-ff publish
@@ -254,6 +278,24 @@ git worktree remove --force "$R/linked"
 
 start older
 FAILING=rev-list direct "a history that cannot be read is refused" "cannot read the history of $NEW"
+for status in 128 137; do
+  start publish
+  rm "$NEW"
+  FAILING="-q --verify HEAD" STATUS=$status direct "a deletion while HEAD cannot be read (status $status) is refused" "cannot read the history of $NEW"
+done
+start publish
+rm "$NEW"
+git add -A
+git rm -r -q --cached .githooks
+cp .git/refs/heads/case "$SCRATCH/case-ref"
+echo junk >.git/refs/heads/case
+if bash .githooks/pre-commit >"$SCRATCH/out" 2>&1 || ! grep -qF -- "cannot read the history of $NEW" "$SCRATCH/out"; then
+  echo "FAIL: a deletion on a branch whose ref is junk is refused"
+  cat "$SCRATCH/out"
+  FAILS=$((FAILS + 1))
+fi
+cp "$SCRATCH/case-ref" .git/refs/heads/case
+git reset -q --hard
 start older
 FAILING=ls-files direct "an index that cannot be read is refused" "$NEW $REFUSED"
 start older
