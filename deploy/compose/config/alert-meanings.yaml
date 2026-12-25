@@ -198,6 +198,14 @@ entries:
     fr:
       meaning: "Une règle a produit trop d'alertes en peu de temps. Ses alertes suivantes ne sont pas gardées pendant un moment."
       action: "Ouvrez l'alerte : elle montre la règle. Traitez d'abord la cause de ses alertes, sinon vous risquez d'en manquer de nouvelles."
+  - rule: alerts.share_reached
+    keep_title: true
+    en:
+      meaning: "One machine raised many alerts of one rule. Until the hour ends, its next ones of that rule send no message, and some may not be kept."
+      action: "On the “Alerts” page, look for the other rules of the same machine and deal with the cause. Messages about other machines can arrive late."
+    fr:
+      meaning: "Une machine a produit beaucoup d'alertes d'une même règle. Jusqu'à la fin de l'heure, ses suivantes n'envoient plus de message, et une partie peut être perdue."
+      action: "Sur la page « Alertes », cherchez les autres règles de la même machine et traitez la cause. Les messages des autres machines peuvent arriver en retard."
   - rule: detection.events-lost
     keep_title: true
     en:
