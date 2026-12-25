@@ -61,7 +61,7 @@ const PRODUCERS: [&str; 17] = [
 
 
 /// The rule ids written in the code, by crate; one that ends with `.` or `:` is the start of ids that the code completes.
-const CODE_RULES: [(&str, &str); 29] = [
+const CODE_RULES: [(&str, &str); 31] = [
     ("ai-gateway", "ai.budget_80"),
     ("ai-gateway", "ai.budget_spent"),
     ("ai-gateway", "ai.budget_instructions_over_cap"),
