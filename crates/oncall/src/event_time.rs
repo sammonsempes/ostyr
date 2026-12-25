@@ -1,49 +1,15 @@
 //! The time of an event as a message shows it: one form for the three notations of `alerts.event_time`, and never the text itself.
 
-use crate::limits::{EVENT_YEARS, MAX_EVENT_TIME_BYTES, SEEN_APART_SECONDS};
-use crate::model::{ChannelKind, EventTime, NoticeTime};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, SecondsFormat, TimeDelta, Utc};
+use crate::limits::SEEN_APART_SECONDS;
+use crate::model::{ChannelKind, NoticeTime};
+use crate::words::{moment, word, Text};
+use alert_meanings::event_time::{event_time_of, time_of_micros};
+use alert_meanings::model::{EventTime, Language};
+use chrono::{DateTime, NaiveTime, SecondsFormat, TimeDelta, Utc};
 use serde_json::Value;
 
 
 pub const MOMENT_FORM: &str = "%Y-%m-%d %H:%M UTC";
-
-
-pub fn shown_year(time: &DateTime<Utc>) -> bool {
-    EVENT_YEARS.contains(&time.year())
-}
-
-
-pub fn time_of_micros(micros: i64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp_micros(micros).filter(shown_year)
-}
-
-
-/// Only the full form `2026-12-24`, which reads back as itself.
-pub fn day_of(text: &str) -> Option<NaiveDate> {
-    text.parse::<NaiveDate>()
-        .ok()
-        .filter(|day| EVENT_YEARS.contains(&day.year()) && day.to_string() == text)
-}
-
-
-/// RFC 3339, a count of microseconds, or a day alone; any other text is `Unknown`.
-pub fn event_time_of(text: &str) -> EventTime {
-    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-    if text.len() > MAX_EVENT_TIME_BYTES {
-        EventTime::Unknown
-    } else if digits {
-        text.parse().ok().and_then(time_of_micros).map_or(EventTime::Unknown, EventTime::At)
-    } else if let Some(day) = day_of(text) {
-        EventTime::Day(day)
-    } else {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|time| time.to_utc())
-            .filter(shown_year)
-            .map_or(EventTime::Unknown, EventTime::At)
-    }
-}
 
 
 /// From the first to the last moment that the event's time names.
@@ -88,24 +54,24 @@ pub fn local_text(at: DateTime<Utc>, kind: ChannelKind) -> String {
 
 
 /// `Time: 2026-12-24 10:02 UTC (seen at 10:09 UTC)`, then `Back to normal at 2026-12-24 11:30 UTC` when the platform closed the alert.
-pub fn time_line(time: &NoticeTime, kind: ChannelKind) -> String {
+pub fn time_line(time: &NoticeTime, kind: ChannelKind, language: Language) -> String {
     let (event, day) = match time.event {
         EventTime::At(at) => (at.format(MOMENT_FORM).to_string(), Some(at.date_naive())),
         EventTime::Day(day) => (day.to_string(), None),
-        EventTime::Unknown => ("unknown".to_owned(), None),
+        EventTime::Unknown => (word(Text::UnknownTime, language).to_owned(), None),
     };
     let seen = time.seen.map_or_else(String::new, |seen| {
-        let form = if day == Some(seen.date_naive()) { "%H:%M UTC" } else { MOMENT_FORM };
-        format!(" (seen at {})", seen.format(form))
+        let form = if day == Some(seen.date_naive()) { Text::SeenHour } else { Text::SeenDay };
+        format!(" ({})", moment(seen, form, language))
     });
     let local = match time.event {
         EventTime::At(at) => local_text(at, kind),
         EventTime::Day(_) | EventTime::Unknown => String::new(),
     };
     let back = time.back.map_or_else(String::new, |at| {
-        format!("Back to normal at {}{}\n", at.format(MOMENT_FORM), local_text(at, kind))
+        format!("{}{}\n", moment(at, Text::Back, language), local_text(at, kind))
     });
-    format!("Time: {event}{seen}{local}\n{back}")
+    format!("{}{event}{seen}{local}\n{back}", word(Text::Time, language))
 }
 
 

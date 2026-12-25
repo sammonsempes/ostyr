@@ -76,9 +76,6 @@ const STATUS_REDIRECT: u16 = 302;
 const UTF16_LIMIT: usize = 2000;
 
 
-const LABEL_COUNT: usize = 10;
-
-
 const LABEL_VALUE_LEN: usize = 200;
 
 
@@ -176,10 +173,12 @@ fn notice(name: &str, value: &str) -> AlertNotice {
     AlertNotice {
         tenant: TENANT.to_string(),
         name: name.to_string(),
-        labels: (0..LABEL_COUNT).map(|index| (format!("l{index:02}"), value.to_string())).collect(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        stored_title: true,
+        host: Some(value.to_string()),
+        user: Some(value.to_string()),
+        meaning: Some(value.to_string()),
+        action: Some(value.to_string()),
+        ..AlertNotice::default()
     }
 }
 
@@ -260,7 +259,7 @@ fn a_masked_link_and_a_mention_reach_the_receiver_escaped_and_with_no_mention_pa
     send_local(&fixture, sink.port, &rendered)?;
     let seen = one_seen(sink)?;
     let content = content_of(&seen.body)?;
-    assert!(content.contains("\\[x\\]\\(https://evil\\.test\\)"));
+    assert!(content.starts_with("Alert: \\[x\\]\\(https\\://evil\\.test\\)"));
     assert!(!content.contains("[x](") && !content.contains("<@&123>"));
     assert!(content.contains("@everyone") && content.contains("\\<@\\&123\\>"));
     let parsed: Value = serde_json::from_str(&seen.body)?;

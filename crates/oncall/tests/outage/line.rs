@@ -1,10 +1,11 @@
 use super::state::{bench, captured, pass, round_of, sent_ids, step, steps, untrusted, Bench};
 use super::{alert, write_channel, StoredAlert, TestResult, FIVE, FOUR, SECOND, SEVEN, THREE, TWO};
+use alert_meanings::model::Language;
 use chrono::{DateTime, TimeDelta, Utc};
 use oncall::alert::FailureReason;
 use oncall::dispatch::Attempt;
 use oncall::error::{TransportError, TransportKind};
-use oncall::late::{late_notice, late_text, line_ready, note_line, note_sent, open_cut, span_text, widen_cut, Cut, Owed};
+use oncall::late::{late_notice, late_text, line_ready, note_line, note_sent, open_cut, span_text, widen_cut, Cut, LateFacts, Owed};
 use oncall::model::{Channel, ChannelKind, Message};
 use oncall::outage::{new_memory, Absence, ChannelMemory};
 use oncall::render::render;
@@ -150,7 +151,7 @@ pub fn messages(bench: &Bench) -> Result<Vec<String>, Box<dyn std::error::Error>
             let field = |name: &str| parsed.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
             let sentence = field("text").filter(|told| told.starts_with(LINE_WORDS));
             Ok(sentence
-                .or_else(|| field("subject").map(|subject| subject.replace("[acme] ", "")))
+                .or_else(|| field("subject").map(|subject| subject.replace("Alert: ", "")))
                 .ok_or("no subject")?)
         })
         .collect()
@@ -617,10 +618,15 @@ fn at(seconds: i64) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
 
 #[test]
 fn the_date_is_told_twice_only_when_the_days_differ() -> TestResult {
-    assert_eq!(span_text(at(0)?, at(HOUR)?), "from 1970-01-02 00:00 UTC to 01:00 UTC");
-    assert_eq!(span_text(at(-MINUTE)?, at(0)?), "from 1970-01-01 23:59 UTC to 1970-01-02 00:00 UTC");
-    assert_eq!(span_text(at(0)?, at(0)?), "from 1970-01-02 00:00 UTC to 00:00 UTC");
-    assert_eq!(span_text(at(1)?, at(0)?), "for a time");
+    let span = |since: DateTime<Utc>, until: DateTime<Utc>| span_text(since, until, Language::English);
+    let french = |since: DateTime<Utc>, until: DateTime<Utc>| span_text(since, until, Language::French);
+    assert_eq!(french(at(0)?, at(HOUR)?), "du 1970-01-02 à 00:00 UTC jusqu'à 01:00 UTC");
+    assert_eq!(french(at(-MINUTE)?, at(0)?), "du 1970-01-01 à 23:59 UTC au 1970-01-02 à 00:00 UTC");
+    assert_eq!(french(at(1)?, at(0)?), "pendant un moment");
+    assert_eq!(span(at(0)?, at(HOUR)?), "from 1970-01-02 00:00 UTC to 01:00 UTC");
+    assert_eq!(span(at(-MINUTE)?, at(0)?), "from 1970-01-01 23:59 UTC to 1970-01-02 00:00 UTC");
+    assert_eq!(span(at(0)?, at(0)?), "from 1970-01-02 00:00 UTC to 00:00 UTC");
+    assert_eq!(span(at(1)?, at(0)?), "for a time");
     Ok(())
 }
 
@@ -638,7 +644,17 @@ fn owed(sent: usize) -> Result<Owed, Box<dyn std::error::Error>> {
 
 #[test]
 fn the_messages_are_held_from_the_first_late_alert_at_the_earliest() -> TestResult {
-    let start = |oldest: Option<DateTime<Utc>>| owed(1).map(|line| late_text(&line, 1, 0, oldest));
+    let start = |oldest: Option<DateTime<Utc>>| {
+        owed(1).map(|line| {
+            let facts = LateFacts {
+                owed: line,
+                waiting: 1,
+                closed: 0,
+                oldest,
+            };
+            late_text(&facts, Language::English)
+        })
+    };
     assert!(start(None)?.contains("from 1970-01-02 01:00 UTC to 1970-01-03 00:00 UTC"));
     assert!(start(Some(at(MINUTE)?))?.contains("from 1970-01-02 00:01 UTC"));
     assert!(start(Some(at(-HOUR)?))?.contains("from 1970-01-02 00:00 UTC"));
@@ -648,7 +664,12 @@ fn the_messages_are_held_from_the_first_late_alert_at_the_earliest() -> TestResu
 
 #[test]
 fn every_kind_of_channel_shows_the_whole_sentence_behind_the_longest_tenant() -> TestResult {
-    let sentence = late_text(&owed(THOUSAND as usize + 1)?, 0, THOUSAND as usize + 1, None);
+    let facts = LateFacts {
+        owed: owed(THOUSAND as usize + 1)?,
+        waiting: 0,
+        closed: THOUSAND as usize + 1,
+        oldest: None,
+    };
     let tenant = "t".repeat(TENANT_LEN);
     let kinds = [
         ChannelKind::Smtp,
@@ -659,7 +680,8 @@ fn every_kind_of_channel_shows_the_whole_sentence_behind_the_longest_tenant() ->
         ChannelKind::Sms,
         ChannelKind::Discord,
     ];
-    for kind in kinds {
+    for (kind, language) in kinds.into_iter().flat_map(|kind| [(kind, Language::English), (kind, Language::French)]) {
+        let sentence = late_text(&facts, language);
         let channel = Channel {
             name: "pager".to_owned(),
             tenant: tenant.clone(),
@@ -667,7 +689,7 @@ fn every_kind_of_channel_shows_the_whole_sentence_behind_the_longest_tenant() ->
             target: "https://localhost/hook".to_owned(),
             secret_file: None,
         };
-        let message = render(&late_notice(&tenant, &sentence), &channel)?;
+        let message = render(&late_notice(&tenant, &facts, language), &channel)?;
         assert!(message.body.replace('\\', "").contains(&sentence), "{kind:?}: {}", message.body);
         assert!(!message.body.contains("label") && !message.body.contains("annotation"), "{kind:?}");
     }

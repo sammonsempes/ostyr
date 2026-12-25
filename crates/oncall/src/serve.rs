@@ -6,15 +6,19 @@ use crate::backend::execute;
 use crate::dispatch::{dispatch_round, validate_notify, DispatchContext, NotifySettings, NOTIFY_KEYS};
 use crate::error::StoreError;
 use crate::holder::{process_holder, validate_holder};
-use crate::limits::PURGE_CLIENT_DEADLINE_MILLIS;
+use crate::limits::{MAX_PUBLIC_URL_CHARS, PURGE_CLIENT_DEADLINE_MILLIS};
 use crate::link::os_random;
+use crate::meanings::{follow_table, next_table, LoadedMeanings, MeaningsWatch};
+use crate::model::Wording;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::transport::send_one;
 use crate::types::{AppendFn, DispatchMemory, InterruptWait, PurgedCounts, Row, StartRead};
+use alert_meanings::model::Language;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use alerts::types::RowFuture;
 use chrono::Utc;
+use core_api::zitadel_login::bare_https_origin;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -88,7 +92,7 @@ pub const FAILURE_EXIT_CODE: u8 = 1;
 pub const MILLIS_PER_SECOND: u64 = 1_000;
 
 
-/// `pg_settings`, `label`, `audit_file` and the optional `heartbeat_file` are read at start only (absolute paths); `source` is live.
+/// `pg_settings`, `label`, `audit_file` and the optional `heartbeat_file` are read at start only (absolute paths); the rest is live. `meanings` is the table that `meanings_file` names, never a key of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -100,6 +104,14 @@ pub struct ServiceSettings {
     pub source: SourceSettings,
     #[serde(default)]
     pub notify: Option<NotifySettings>,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
+    pub meanings_file: Option<PathBuf>,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(skip)]
+    pub meanings: LoadedMeanings,
 }
 
 
@@ -151,11 +163,33 @@ pub fn validate_service(settings: &ServiceSettings, now: chrono::DateTime<Utc>) 
     } else if !settings.pg_settings.is_absolute() {
         Err(setting_error("pg_settings", "must be an absolute path"))
     } else {
+        validate_words(settings)?;
         validate_source_settings(&settings.source, now).map_err(|refused| setting_error("source", &refused.to_string()))?;
         settings
             .notify
             .iter()
             .try_for_each(|notify| validate_notify(notify, &settings.source).map_err(|refused| setting_error("notify", &refused.to_string())))
+    }
+}
+
+
+/// An address that `bare_https_origin` takes in another form than it is written (a line break, another alphabet) is refused too.
+pub fn is_public_url(text: &str) -> bool {
+    let written = text.bytes().all(|byte| byte.is_ascii_graphic()) && text.len() <= MAX_PUBLIC_URL_CHARS;
+    written && bare_https_origin(text).is_some()
+}
+
+
+pub fn validate_words(settings: &ServiceSettings) -> Result<(), ConfigError> {
+    if settings.meanings_file.as_ref().is_some_and(|path| !path.is_absolute()) {
+        Err(setting_error("meanings_file", "must be an absolute path"))
+    } else if settings.public_url.as_ref().is_some_and(|text| !is_public_url(text)) {
+        Err(setting_error(
+            "public_url",
+            "must be https://<host>, with a port or not, without a path, at most 120 characters",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -182,6 +216,10 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
         ("severity_map", format!("{:?}", settings.source.severity_map)),
         ("added_at", format!("{:?}", settings.source.added_at)),
         ("notify", bounded_value(&format!("{:?}", settings.notify))),
+        ("language", format!("{:?}", settings.language)),
+        ("meanings_file", format!("{:?}", settings.meanings_file)),
+        ("meanings_sha256", settings.meanings.sha256.clone()),
+        ("public_url", format!("{:?}", settings.public_url)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -189,18 +227,24 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
 }
 
 
-/// Everything except `source` must equal the start-up snapshot.
+/// The keys read at start only must equal the start-up snapshot.
 pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings) -> bool {
-    let same_source = ServiceSettings {
+    let same_live = ServiceSettings {
         source: baseline.source.clone(),
         notify: baseline.notify.clone(),
+        language: baseline.language,
+        meanings_file: baseline.meanings_file.clone(),
+        public_url: baseline.public_url.clone(),
+        meanings: baseline.meanings.clone(),
         ..current.clone()
     };
-    same_source != *baseline
+    same_live != *baseline
 }
 
 
-pub fn service_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<ServiceSettings>> {
+/// The settings and the table of one load, together; `kept` is the last table that loaded.
+pub fn service_loader(file: PathBuf, baseline: ServiceSettings, audit: Arc<SharedAuditFn>, context: ReloadContext) -> Box<LoaderFn<ServiceSettings>> {
+    let kept = Mutex::new(LoadedMeanings::default());
     Box::new(move || {
         let current = load_service(&file)?;
         if start_only_changed(&baseline, &current) {
@@ -209,13 +253,16 @@ pub fn service_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<
                 "pg_settings, label, audit_file and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
-            Ok(current)
+            let mut before = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let meanings = next_table(current.meanings_file.as_deref(), &before, audit.as_ref(), &context);
+            before.clone_from(&meanings);
+            Ok(ServiceSettings { meanings, ..current })
         }
     })
 }
 
 
-/// `baseline` is the one start read: the engine's own first load must equal it on every start-only field or the start is refused; a reload may change only `source`.
+/// `baseline` is the one start read: the engine's own first load must equal it on every start-only field or the start is refused.
 pub fn open_service_settings(
     file: &Path,
     baseline: ServiceSettings,
@@ -228,7 +275,9 @@ pub fn open_service_settings(
         target: file.display().to_string(),
         origin: SETTINGS_REQUEST.to_owned(),
     };
-    open_engine(service_loader(file.to_path_buf(), baseline), service_state, Vec::new(), audit, context)
+    let shared: Arc<SharedAuditFn> = Arc::from(audit);
+    let loader = service_loader(file.to_path_buf(), baseline, Arc::clone(&shared), context.clone());
+    open_engine(loader, service_state, Vec::new(), Box::new(move |entry| shared(entry)), context)
 }
 
 
@@ -491,6 +540,11 @@ pub async fn one_round(
                 let context = DispatchContext {
                     notify,
                     source: &snapshot.source,
+                    wording: Wording {
+                        language: snapshot.language,
+                        meanings: &snapshot.meanings.table,
+                        public_url: snapshot.public_url.as_deref(),
+                    },
                     holder,
                     send: send_one,
                     now: &Utc::now,
@@ -539,11 +593,11 @@ pub async fn poll_round(
 }
 
 
-/// Each round re-reads the live snapshot; the wait between rounds is the interval, so a dead database never gives a busy loop.
+/// Each round re-reads the live snapshot and follows the path of its table; the wait between rounds is the interval, so a dead database never gives a busy loop.
 pub async fn poll_rounds(
     session: &mut Session,
     pg: &PgSettings,
-    engine: &ReloadEngine<ServiceSettings>,
+    engine: &Arc<ReloadEngine<ServiceSettings>>,
     holder: &str,
     rounds: usize,
     audits: &Audits<'_>,
@@ -554,7 +608,9 @@ pub async fn poll_rounds(
         purge: purge_deadline,
         rollback: purge_deadline,
     };
+    let mut watch = MeaningsWatch::default();
     for _round in 0..rounds {
+        follow_table(engine, current_config(engine).meanings_file.as_deref(), &mut watch, DEBOUNCE);
         poll_round(session, pg, engine, holder, purge_deadlines, audits, heartbeat).await;
     }
     warn!("the round cap was reached, exiting so the supervisor restarts the poller");

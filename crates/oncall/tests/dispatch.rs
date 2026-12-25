@@ -20,6 +20,8 @@ mod turns;
 mod types;
 
 
+use alert_meanings::model::{EventTime, Language, Meanings};
+use alerts::model::Severity;
 use capture::{Capture, ANCHOR};
 use chrono::{DateTime, TimeDelta, Utc};
 use core_audit::error::AuditError;
@@ -36,7 +38,7 @@ use oncall::dispatch::{
 };
 use oncall::error::{StoreError, TransportError, TransportKind};
 use oncall::limits::{MAX_ATTEMPTS_CAP, MAX_NOTIFY_CHANNELS, MAX_PER_ROUND_CAP, MAX_SEND_NAMES};
-use oncall::model::{AlertNotice, Channel, ChannelKind, EventTime, Message};
+use oncall::model::{AlertNotice, Channel, ChannelKind, Message, Wording};
 use oncall::outage::Absence;
 use oncall::settings::TransportSettings;
 use oncall::store::NOTIFY_SQL;
@@ -120,6 +122,20 @@ const OVERSIZE: usize = 300_000;
 const NEGATIVE: i64 = -1;
 
 
+/// The id of the row of `alerts` of every stored alert that has one.
+const SOURCE_ID: &str = "00000000000000000000000000000000000000000000000000000000000000ff";
+
+
+static NO_TABLE: Meanings = Meanings { entries: Vec::new() };
+
+
+const ENGLISH: Wording<'static> = Wording {
+    language: Language::English,
+    meanings: &NO_TABLE,
+    public_url: None,
+};
+
+
 /// 2026-12-24 10:09 UTC.
 const OPENED_MICROS: i64 = 1_798_106_940_000_000;
 
@@ -136,6 +152,7 @@ struct StoredAlert {
     event: &'static str,
     created: i64,
     triage: Option<(&'static str, &'static str, DateTime<Utc>)>,
+    raised: Option<(&'static str, &'static str)>,
 }
 
 
@@ -178,6 +195,7 @@ fn alert(id: i64, severity: &'static str, title: &str) -> StoredAlert {
         event: "",
         created: 0,
         triage: None,
+        raised: None,
     }
 }
 
@@ -321,6 +339,9 @@ fn due_rows(db: &Db, scope: &TenantScope, statement: &Statement) -> Vec<Row> {
                 Cell::Text(stored.event.to_owned()),
                 Cell::Int(stored.created),
                 Cell::Int(platform_close(stored).map_or(0, |at| at.timestamp_micros())),
+                Cell::Text(stored.raised.map_or_else(String::new, |_row| SOURCE_ID.to_owned())),
+                Cell::Text(stored.raised.map_or("", |(rule, _level)| rule).to_owned()),
+                Cell::Text(stored.raised.map_or("", |(_rule, level)| level).to_owned()),
             ]
         })
         .collect()
@@ -513,6 +534,7 @@ async fn round_with(db: &RefCell<Db>, run: &Run, enabled: &dyn Fn() -> bool, aud
     let context = DispatchContext {
         notify: &run.notify,
         source: &source,
+        wording: ENGLISH,
         holder: HOLDER,
         send: run.send,
         now: &Utc::now,
@@ -844,10 +866,7 @@ fn the_causes_and_attempts_follow_the_transport_error() -> TestResult {
     let notice = AlertNotice {
         tenant: "acme".to_owned(),
         name: "disk".to_owned(),
-        labels: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: None,
+        ..AlertNotice::default()
     };
     let outcome = |send: SendFn| attempt(send, &transport(None), &channel, &notice);
     assert_eq!(outcome(ok_send), Attempt::Sent);
@@ -879,6 +898,9 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
         Cell::Text("2026-12-24T10:02:00Z".to_owned()),
         Cell::Int(OPENED_MICROS),
         Cell::Int(OPENED_MICROS),
+        Cell::Text(SOURCE_ID.to_owned()),
+        Cell::Text("vuln.kev".to_owned()),
+        Cell::Text("critical".to_owned()),
     ];
     let due = due_of_row(&full)?;
     assert_eq!(
@@ -889,6 +911,11 @@ fn a_due_row_needs_every_column_and_a_non_negative_count() -> TestResult {
     assert_eq!(due.time.event, EventTime::At(event));
     assert_eq!(due.time.seen, DateTime::from_timestamp_micros(OPENED_MICROS));
     assert_eq!(due.time.back, DateTime::from_timestamp_micros(OPENED_MICROS));
+    let row = due.raised.ok_or("no row")?;
+    assert_eq!(
+        (row.id.as_str(), row.rule.as_str(), row.level),
+        (SOURCE_ID, "vuln.kev", Some(Severity::Critical))
+    );
     assert!(due_of_row(&full.iter().take(THREE_INDEX).cloned().collect()).is_err());
     (0..full.len()).for_each(|column| {
         let mut broken = full.clone();
@@ -930,14 +957,15 @@ fn the_due_statement_is_tenant_scoped_filters_severity_before_the_limit_and_uses
     assert!(DUE_SQL.contains("AND l.sent = 0 AND l.failed < $4::bigint"));
     assert!(DUE_SQL.ends_with("AND a.id > $8::bigint AND a.id <= $9::bigint ORDER BY a.id LIMIT $2::bigint"));
     let event =
-        " LEFT JOIN LATERAL (SELECT s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true";
+        " LEFT JOIN LATERAL (SELECT s.id, s.rule_id, s.severity, s.event_time, s.created FROM alerts s WHERE s.tenant = a.tenant AND s.id = d.source_alert LIMIT 1) s ON true";
     assert_eq!(DUE_SQL.matches(event).count(), 1);
     let platform = "(t.status = 'closed' AND t.actor = 'metric-alerts')";
     assert_eq!(PLATFORM_ACTOR, "metric-alerts");
     let key = "FROM alert_triage t WHERE t.tenant = a.tenant AND t.alert_id = d.source_alert";
     assert!(DUE_SQL.contains(&format!(
         "a.opened_at, left(COALESCE(s.event_time, ''), 65), COALESCE(s.created, 0), \
-         COALESCE((SELECT t.updated_at {key} AND {platform}), 0) FROM oncall_alerts a"
+         COALESCE((SELECT t.updated_at {key} AND {platform}), 0), COALESCE(s.id, ''), COALESCE(s.rule_id, ''), COALESCE(s.severity, '') \
+         FROM oncall_alerts a"
     )));
     let plain = DUE_SQL.replace(event, "");
     let start = plain.find("FROM oncall_alerts a").ok_or("no table")?;
@@ -1177,6 +1205,7 @@ async fn round_n(db: &RefCell<Db>, run: &Run, rounds: &StdCell<usize>) -> Dispat
     let context = DispatchContext {
         notify: &run.notify,
         source: &source,
+        wording: ENGLISH,
         holder: HOLDER,
         send: run.send,
         now: &Utc::now,

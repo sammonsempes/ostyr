@@ -4,11 +4,9 @@ use crate::dispatch::Attempt;
 use crate::limits::{LATE_ALERT_SECONDS, LATE_NOTICE_SECONDS, MAX_LATE_COUNT};
 use crate::model::AlertNotice;
 use crate::outage::{elapsed, is_ripe, Absence, ChannelMemory, Held};
+use crate::words::{moment, word, Text};
+use alert_meanings::model::Language;
 use chrono::{DateTime, TimeDelta, Utc};
-use std::collections::BTreeMap;
-
-
-pub const LATE_TITLE: &str = "Messages were late";
 
 
 /// The line has a wait of its own; no alert has this id.
@@ -31,6 +29,16 @@ pub struct Owed {
     pub oldest: DateTime<Utc>,
     pub sent: usize,
     pub wait: Option<Held>,
+}
+
+
+/// An owed line with its numbers: the late alerts still due, those closed meanwhile, and when the oldest due one was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateFacts {
+    pub owed: Owed,
+    pub waiting: usize,
+    pub closed: usize,
+    pub oldest: Option<DateTime<Utc>>,
 }
 
 
@@ -114,49 +122,64 @@ pub fn note_line(kept: &mut ChannelMemory, attempted: Attempt, max_attempts: usi
 
 
 /// Both times in UTC, the date once when it is the same; no hour at all when the clock went back during the cut.
-pub fn span_text(since: DateTime<Utc>, until: DateTime<Utc>) -> String {
-    let start = since.format("%Y-%m-%d %H:%M UTC");
-    if until < since {
-        "for a time".to_owned()
-    } else if until.date_naive() == since.date_naive() {
-        format!("from {start} to {}", until.format("%H:%M UTC"))
+pub fn span_text(since: DateTime<Utc>, until: DateTime<Utc>, language: Language) -> String {
+    let end = if until.date_naive() == since.date_naive() {
+        Text::HeldToHour
     } else {
-        format!("from {start} to {}", until.format("%Y-%m-%d %H:%M UTC"))
+        Text::HeldToDay
+    };
+    if until < since {
+        word(Text::HeldForATime, language).to_owned()
+    } else {
+        format!("{} {}", moment(since, Text::HeldFrom, language), moment(until, end, language))
+    }
+}
+
+
+/// One, a number, or more than `MAX_LATE_COUNT`.
+pub fn counted(total: usize, one: Text, many: Text, language: Language) -> String {
+    let words = word(many, language);
+    if total == 1 {
+        word(one, language).to_owned()
+    } else if total > MAX_LATE_COUNT {
+        format!("{} {MAX_LATE_COUNT} {words}", word(Text::MoreThan, language))
+    } else {
+        format!("{total} {words}")
     }
 }
 
 
 /// The alerts closed before they left are named apart: nobody else tells of them.
-pub fn closed_text(closed: usize) -> String {
-    match closed {
-        0 => String::new(),
-        1 => ", 1 was closed meanwhile".to_owned(),
-        total if total > MAX_LATE_COUNT => format!(", more than {MAX_LATE_COUNT} were closed meanwhile"),
-        total => format!(", {total} were closed meanwhile"),
+pub fn closed_text(closed: usize, language: Language) -> String {
+    if closed == 0 {
+        String::new()
+    } else {
+        format!(", {}", counted(closed, Text::OneClosed, Text::ManyClosed, language))
     }
 }
 
 
-/// `waiting` late alerts are still due, the oldest of them opened at `oldest`: the messages are held from the first late alert at the earliest.
-pub fn late_text(owed: &Owed, waiting: usize, closed: usize, oldest: Option<DateTime<Utc>>) -> String {
-    let first = oldest.map_or(owed.oldest, |opened| opened.min(owed.oldest));
-    let span = span_text(owed.since.max(first), owed.until);
-    let number = match owed.sent.saturating_add(waiting) {
-        1 => "1 alert is late".to_owned(),
-        total if total > MAX_LATE_COUNT => format!("more than {MAX_LATE_COUNT} alerts are late"),
-        total => format!("{total} alerts are late"),
-    };
-    format!("Messages were held {span}: {number}{}", closed_text(closed))
+/// The messages are held from the first late alert at the earliest.
+pub fn late_text(facts: &LateFacts, language: Language) -> String {
+    let owed = &facts.owed;
+    let first = facts.oldest.map_or(owed.oldest, |opened| opened.min(owed.oldest));
+    let span = span_text(owed.since.max(first), owed.until, language);
+    let number = counted(owed.sent.saturating_add(facts.waiting), Text::OneLate, Text::ManyLate, language);
+    let held = word(Text::Held, language);
+    format!(
+        "{held} {span}{} {number}{}",
+        word(Text::Colon, language),
+        closed_text(facts.closed, language)
+    )
 }
 
 
-pub fn late_notice(tenant: &str, text: &str) -> AlertNotice {
+pub fn late_notice(tenant: &str, facts: &LateFacts, language: Language) -> AlertNotice {
     AlertNotice {
         tenant: tenant.to_owned(),
-        name: LATE_TITLE.to_owned(),
-        labels: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        time: None,
-        text: Some(text.to_owned()),
+        language,
+        name: word(Text::LateTitle, language).to_owned(),
+        meaning: Some(late_text(facts, language)),
+        ..AlertNotice::default()
     }
 }

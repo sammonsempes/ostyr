@@ -398,6 +398,7 @@ name = "alert-meanings"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "chrono",
  "core-config",
  "rustix 1.1.6",
  "serde",
@@ -4919,6 +4920,7 @@ dependencies = [
 name = "oncall"
 version = "0.0.0"
 dependencies = [
+ "alert-meanings",
  "alerts",
  "axum",
  "base64 0.22.1",
