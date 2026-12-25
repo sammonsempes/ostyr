@@ -29,7 +29,7 @@ const RECEIVED_SECONDS: f64 = 1_798_106_400.0;
 const MESSAGE_CAP: usize = 1_048_576;
 
 
-const MOVED_LINE: &str = "events dated too far from their receipt, stored at the time of receipt";
+const MOVED_LINE: &str = "far dates stored at their receipt time";
 
 
 const NO_IDENTITY_LINE: &str = "an insert holds a message without a stream identity";

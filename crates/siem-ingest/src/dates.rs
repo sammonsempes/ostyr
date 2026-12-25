@@ -57,11 +57,6 @@ pub fn log_moved_dates(documents: &[Document]) {
     let agents: Vec<Option<&str>> = distinct.iter().copied().take(MAX_NAMED_AGENTS).collect();
     let (dates_moved, other_agents) = (senders.len(), distinct.len() - agents.len());
     if dates_moved > 0 {
-        warn!(
-            dates_moved,
-            ?agents,
-            other_agents,
-            "events dated too far from their receipt, stored at the time of receipt"
-        );
+        warn!(dates_moved, ?agents, other_agents, "far dates stored at their receipt time");
     }
 }
