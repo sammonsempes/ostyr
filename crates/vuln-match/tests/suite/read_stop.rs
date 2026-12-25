@@ -24,6 +24,9 @@ use vuln_match::types::StopProbe;
 const NOW: u64 = 1_700_000_000_000_000;
 
 
+const GAPS_OF_A_MOVED_DEVICE: usize = 2;
+
+
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
@@ -52,6 +55,7 @@ fn summary(agent: &str) -> Result<String, SourceError> {
         ("out_agent", agent),
         ("out_devices", "3"),
         ("out_summaries", "3"),
+        ("out_newest_moved", "0"),
         ("out_newest_outcome", "ok"),
         ("out_newest_truncated", "0"),
         ("out_newest_skipped", "0"),
@@ -95,6 +99,24 @@ fn held_reader(_file: PathBuf, tenant: String, now_secs: i64, max_age: i64, stop
             Ok(package()?.into_bytes())
         } else {
             Ok(format!("{}{}{}", summary("dev1")?, summary("dev2")?, summary("dev3")?).into_bytes())
+        }
+    };
+    read_inventory(&profile, &send, &tenant, now_secs, max_age, &ReadLimits::default(), &stop)
+}
+
+
+/// The first device has only a summary dated elsewhere, the second an ordinary one.
+fn moved_reader(_file: PathBuf, tenant: String, now_secs: i64, max_age: i64, stop: StopProbe) -> Result<Scan, SourceError> {
+    let profile = |_limits: &[(&'static str, String)]| Ok(());
+    let send = |call: &Call| {
+        if call.statement.starts_with("SELECT DISTINCT") {
+            Ok(package()?.into_bytes())
+        } else {
+            let moved = summary("dev1")?
+                .replace(r#""out_newest_moved":"0""#, r#""out_newest_moved":"1""#)
+                .replace(r#""out_newest_complete":"1""#, r#""out_newest_complete":"0""#)
+                .replace(r#""out_complete_rows":"3""#, r#""out_complete_rows":"0""#);
+            Ok(format!("{moved}{}", summary("dev2")?).into_bytes())
         }
     };
     read_inventory(&profile, &send, &tenant, now_secs, max_age, &ReadLimits::default(), &stop)
@@ -168,6 +190,29 @@ async fn a_stop_during_pass_b_ends_the_read_before_the_next_device() -> TestResu
     assert_eq!((report.unhealthy, report.scanned, report.findings, report.failed_assets), (None, 0, 0, 0));
     assert!(report.gaps.is_empty());
     assert!(store.scans.lock().map_err(|_poisoned| "poisoned")?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_round_names_a_device_with_only_moved_summaries_and_scans_the_next_one() -> TestResult {
+    let dir = tempdir()?;
+    let settings = settings_in(dir.path())?;
+    let (loaded, _degraded) = refresh(Loaded::default(), &settings);
+    let inputs = Inputs {
+        settings: &settings,
+        read_source: moved_reader,
+        pulse: &|| (),
+    };
+    let store = FakeStore::default();
+    let exec = executor(&store);
+    let (_sender, stop) = channel(false);
+    let (report, _kept) = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, loaded, NOW, &stop).await;
+    assert_eq!(report.gaps.get("newest_moved"), Some(&(1, "dev1".to_owned())));
+    assert_eq!(report.gaps.get("stale"), Some(&(1, "dev1".to_owned())));
+    assert_eq!((report.gaps.len(), report.scanned, report.skipped), (GAPS_OF_A_MOVED_DEVICE, 1, false));
+    let open = store.open.lock().map_err(|_poisoned| "poisoned")?;
+    assert!(open.contains_key("dev2") && !open.contains_key("dev1"));
     Ok(())
 }
 
