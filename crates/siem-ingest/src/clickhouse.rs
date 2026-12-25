@@ -1,8 +1,8 @@
-use crate::dates::{log_moved_dates, SENT_AT_COLUMN};
+use crate::dates::{add_receipts, log_moved_dates, log_receipts, write_ingested, SENT_AT_COLUMN};
 use crate::dedup::{dedup_params, insert_token};
 use crate::error::{InsertClass, InsertError};
-use crate::model::{ClaimCounts, Document, Flattening, RepairCounts};
-use crate::repair::{add_repairs, log_repairs, repair_row};
+use crate::model::{ClaimCounts, Document, Flattening, ReceiptCounts, RepairCounts};
+use crate::repair::{add_repairs, log_repairs, read_time, repair_row};
 use crate::settings::{is_loopback_http, IngestSettings};
 use crate::types::SinkFn;
 pub use core_clickhouse::client::{
@@ -12,7 +12,7 @@ pub use core_clickhouse::client::{
 use core_clickhouse::client::{post_statement, Statement};
 use core_config::reload::{current_config, ReloadEngine};
 use serde_json::{Map, Value};
-use siem_schema::schema::{default_columns, TENANT_COLUMN, TENANT_TIER_COLUMN};
+use siem_schema::schema::{default_columns, INGESTED_COLUMN, TENANT_COLUMN, TENANT_TIER_COLUMN};
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, LazyLock};
@@ -196,6 +196,7 @@ pub fn add_counts(left: ClaimCounts, right: ClaimCounts) -> ClaimCounts {
         sent_at: left.sent_at + right.sent_at,
         case_variants: left.case_variants + right.case_variants,
         repaired: add_repairs(left.repaired, right.repaired),
+        received: add_receipts(left.received, right.received),
     }
 }
 
@@ -207,7 +208,9 @@ pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, Cla
         .try_fold((Vec::new(), ClaimCounts::default()), |(mut body, total), document| {
             let mut row = flatten_event(&document.payload)?;
             let claimed = strip_claims(&mut row, tenant);
+            let ingested = row.get(INGESTED_COLUMN).and_then(read_time);
             let repaired = repair_row(&mut row, document);
+            let received = write_ingested(&mut row, ingested, document);
             row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
             row.insert(
                 AGENT_ID_COLUMN.to_owned(),
@@ -215,7 +218,12 @@ pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, Cla
             );
             body.extend_from_slice(Value::Object(row).to_string().as_bytes());
             body.push(b'\n');
-            Ok((body, add_counts(total, ClaimCounts { repaired, ..claimed })))
+            let counts = ClaimCounts {
+                repaired,
+                received,
+                ..claimed
+            };
+            Ok((body, add_counts(total, counts)))
         })
 }
 
@@ -294,6 +302,7 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
         })?;
         let claims = ClaimCounts {
             repaired: RepairCounts::default(),
+            received: ReceiptCounts::default(),
             ..ignored
         };
         if claims != ClaimCounts::default() {
@@ -301,6 +310,7 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
         }
         log_repairs(ignored.repaired);
         log_moved_dates(documents);
+        log_receipts(ignored.received);
         let agent = agent_for(&snapshot)?;
         let token = insert_token(tenant, documents);
         let rows = documents.len();

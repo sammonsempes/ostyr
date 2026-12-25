@@ -95,12 +95,21 @@ pub fn seconds_value(nanos: i128) -> Value {
 }
 
 
+/// The instant an RFC 3339 text names, in nanoseconds since 1970; none for any other value.
+pub fn read_time(value: &Value) -> Option<i128> {
+    value
+        .as_str()
+        .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok())
+        .map(OffsetDateTime::unix_timestamp_nanos)
+}
+
+
 /// A time column of the payload keeps an RFC 3339 text, as seconds; anything else leaves the row, true unless it was `null` or absent.
 pub fn repair_time(row: &mut Map<String, Value>, name: &str) -> bool {
     let held = row.remove(name).unwrap_or(Value::Null);
-    let parsed = held.as_str().and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
-    if let Some(time) = parsed {
-        row.insert(name.to_owned(), seconds_value(time.unix_timestamp_nanos()));
+    let parsed = read_time(&held);
+    if let Some(nanos) = parsed {
+        row.insert(name.to_owned(), seconds_value(nanos));
     }
     parsed.is_none() && !held.is_null()
 }

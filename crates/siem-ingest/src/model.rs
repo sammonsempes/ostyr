@@ -310,6 +310,16 @@ pub struct ClaimCounts {
     pub sent_at: usize,
     pub case_variants: usize,
     pub repaired: RepairCounts,
+    pub received: ReceiptCounts,
+}
+
+
+/// What a render made of `event.ingested`: a sender's time out of bounds replaced, an absent one filled, one that nothing can judge removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptCounts {
+    pub ingested_replaced: usize,
+    pub ingested_filled: usize,
+    pub ingested_removed: usize,
 }
 
 

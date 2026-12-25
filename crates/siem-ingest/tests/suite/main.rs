@@ -15,6 +15,7 @@ mod heartbeat;
 mod heartbeat_loop;
 mod identity;
 mod ingest;
+mod ingested;
 mod own_tenant;
 mod pipeline;
 #[path = "../common/private.rs"]
