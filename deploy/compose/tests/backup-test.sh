@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/backup-test.sh            (as root in a lab VM only: refused elsewhere; needs age and git)
-#        deploy/compose/tests/backup-test.sh make <directory>   (one good backup and its key, for restore-test.sh)
+#        deploy/compose/tests/backup-test.sh make <directory>   (one good backup, its key and its clone, for restore-test.sh and restore-run-test.sh)
 #        deploy/compose/tests/backup-test.sh mutants    (each mutated copy of backup.sh must fail the check named for it, run alone; BACKUP_TEST_ONLY=<regex on the mutant name> runs some)
 # Runs backup.sh from a scratch clone under target/ with a stub Docker that keeps the state of its containers; age, tar, dd, git and the others are the real programs behind a wrapper that writes their arguments and can fail on demand.
 # The real Docker and PostgreSQL are in tests/backup-proof.sh.
@@ -2617,6 +2617,7 @@ elif [[ "$MODE" == make ]]; then
     setup
     expect make good
     install -m 0644 "$(new_file)" "$work/key" "$work/recipient" "${2:?directory}"
+    git clone -q --bare "$case_dir/clone" "$2/clone.git"
     rm -rf -- "${work:?}"
 else
     run_checks

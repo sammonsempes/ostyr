@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/restore-test.sh            (as root in a lab VM only: refused elsewhere; needs age, git and python3-pexpect)
 #        deploy/compose/tests/restore-test.sh mutants    (each mutated copy of restore.sh must fail the check named for it, run alone; RESTORE_TEST_ONLY=<regex on the mutant name> runs some)
+# restore.sh <file>, --start and --discard-failed-restore are in restore-run-test.sh.
 # Runs restore.sh --check at a real terminal (at-terminal.py) on a backup that backup.sh made (backup-test.sh make), then on archives made from its members and encrypted for the same key.
 # RESTORE_TEST_RIG=<directory> takes the backup of an earlier run. The programs are the real ones; for the search of the key they stand behind a wrapper that looks at every process and file first.
 set -euo pipefail
@@ -272,10 +273,11 @@ caller_is_checked() {
     status=0
     (cd "$case_dir/here" && timeout "$HANG_GUARD_SECONDS" setsid -w ./restore.sh --check "$rig/good.age" <"$rig/typed") >"$case_dir/out/stdout" 2>"$case_dir/out/stderr" || status=$?
     [[ "$status" -eq 1 ]] && said "there is no terminal to type the key at" || return 1
-    for arguments in "" "$rig/good.age" "--check" "--check $rig/good.age x" "--force $rig/good.age"; do
+    for arguments in "" "--check" "--check $rig/good.age x" "--force $rig/good.age"; do
         # shellcheck disable=SC2086
-        fresh && at_terminal -- ./restore.sh $arguments && refused "the restore itself is not written yet" || because "arguments: $arguments" || return 1
+        fresh && at_terminal -- ./restore.sh $arguments && refused "usage: restore.sh --check <file>" || because "arguments: $arguments" || return 1
     done
+    fresh && at_terminal -- "${NOBODY[@]}" ./restore.sh "$rig/good.age" && refused "run as root" || return 1
     fresh && mkfifo "$case_dir/pipe" || return 1
     for arguments in /none "$case_dir" "$case_dir/pipe" /dev/zero; do
         at_terminal -- ./restore.sh --check "$arguments" && refused "there is no such file" || because "file: $arguments" || return 1
@@ -528,7 +530,7 @@ run_mutants() {
     run_mutant key_in_a_file key_nowhere $'"$({ printf \'%s\\n\' "$key" | age' $'"$({ printf \'%s\\n\' "$key" | tee /tmp/restore-mutant-key | age'
     run_mutant key_in_the_environment key_nowhere $'\nkey=""\n' $'\nexport key=""\n'
     run_mutant core_allowed key_nowhere 'ulimit -c 0' 'true'
-    run_mutant tar_memory_unbounded key_nowhere 'ulimit -v "$TAR_MEMORY_KIB"; ' ''
+    run_mutant tar_memory_unbounded key_nowhere 'ulimit -v "$TAR_MEMORY_KIB"; exec tar' 'exec tar'
     run_mutant trace_kept key_nowhere 'if [ "${OSTYR_RESTORE_CLEAN:-}" != 1 ]; then' 'if false; then'
     run_mutant member_in_a_file nothing_written '; exec sha256sum' '; tee /tmp/restore-mutant | sha256sum; [ -s /tmp/restore-mutant ] || kill $PPID'
     run_mutant docker_asked nothing_written '    command -v age >/dev/null ||' '    command -v docker >/dev/null && command -v age >/dev/null ||'
@@ -539,7 +541,7 @@ run_mutants() {
     run_mutant name_unchecked other_members '[ "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" = "${sizes[i]} ${names[i]}" ]' '[ "${BASH_REMATCH[1]}" = "${sizes[i]}" ]'
     run_mutant size_unchecked sparse '[ "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" = "${sizes[i]} ${names[i]}" ]' '[ "${BASH_REMATCH[2]}" = "${names[i]}" ]'
     run_mutant digest_unchecked other_contents '[ "$line" = "${names[i]} ${sizes[i]} ${digests[i]}  -" ]' 'true'
-    run_mutant kind_unchecked odd_kinds "LISTED_RE='^-[" "LISTED_RE='^.["
+    run_mutant kind_unchecked odd_kinds "readonly LISTED_RE='^-[" "readonly LISTED_RE='^.["
     run_mutant more_members_accepted other_members $'    next_line || true\n' $'    next_line || true\n    [[ $line != -* ]] || { next_line; next_line; }\n'
     run_mutant skipped_member_accepted odd_kinds $'    next_line || true\n' $'    next_line || true\n    [[ $line != [lhpdc]* || $line == codes* ]] || next_line\n'
     run_mutant total_unbounded sparse '(( total <= file_bytes ))' 'true'
@@ -561,7 +563,7 @@ run_mutants() {
     run_mutant kind_of_file_unchecked caller '[ -f "$file" ] ||' 'true ||'
     run_mutant tar_unchecked caller '[[ "$(tar --version 2>/dev/null)" == *"GNU tar"* ]]' 'true'
     run_mutant age_unchecked caller 'command -v age >/dev/null ||' 'true ||'
-    run_mutant usage_unchecked caller '[ $# -ne 2 ] || [ "$1" != --check ]' '[ $# -lt 1 ]'
+    run_mutant usage_unchecked caller '[ $# -eq 2 ] && [ "$1" = --check ]' '[ "${1:-}" = --check ]'
     printf '%s mutants run\n' "$count"
     rm -rf -- "${work:?}"
 }

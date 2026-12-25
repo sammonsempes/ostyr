@@ -27,6 +27,8 @@ readonly WATCH_RUNS="the stack watch runs every minute for at most 90 seconds an
 readonly WATCH_COPIES="stack-watch.sh judges directories and files with the same text as install.sh"
 readonly BACKUP_PINNED="backup.sh is executable, starts with bash -p, and keeps its paths, its limits and its settings"
 readonly RESTORE_PINNED="restore.sh is executable, starts with bash -p, keeps its limits, gives tar one constant command and takes the key at the terminal only"
+readonly RESTORE_COPIES="restore.sh judges files and waits with the text, the lists and the limits of backup.sh and install.sh"
+readonly RESTORE_REPAIR="the repair of a restore is one bounded transaction of the service role"
 readonly BACKUP_VOLUMES="every volume of compose.yaml is saved by backup.sh or left out by name"
 readonly BACKUP_COPIES="backup.sh judges directories, files and the clone with the same text as stack-watch.sh"
 readonly WATCH_BUILT="build.sh builds the stack watch for the host and never into an image"
@@ -746,9 +748,24 @@ restore_runs() {
     launch file_static_run restore_key_from_the_input STATIC_TEST_RESTORE_SCRIPT "$script" 's/read -r key <&"$terminal"/read -r key/' "$RESTORE_PINNED"
     launch file_static_run restore_temporary_file STATIC_TEST_RESTORE_SCRIPT "$script" '$a work="$(mktemp -d)"' "$RESTORE_PINNED"
     launch file_static_run restore_core_allowed STATIC_TEST_RESTORE_SCRIPT "$script" '/^ulimit -c 0$/d' "$RESTORE_PINNED"
-    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES; do
+    for name in PASTE_LINES PASTE_LINE_BYTES MANIFEST_BYTES TAR_SPARE_BYTES TAR_MEMORY_KIB LISTED_LINE_BYTES AGE_SECONDS AHEAD_SECONDS BUILD_BYTES DEFAULT_MARGIN MOST_MARGIN LEDGER_BYTES MARKER_BYTES PROBE_SECONDS PROBES SHOWN_LINES \
+        KILL_AFTER_SECONDS PREPARE_SECONDS OPEN_SECONDS FILES_SECONDS INIT_SECONDS BUILD_SECONDS CREATE_SECONDS VOLUMES_SECONDS POSTGRES_SECONDS DATABASES_SECONDS REPAIR_SECONDS UP_SECONDS AFTER_SECONDS STOP_SECONDS STOP_GRACE_SECONDS \
+        COMPOSE_CALL_SECONDS DISCARD_SECONDS POSTGRES_ROUNDS; do
         launch file_static_run "restore_long_$name" STATIC_TEST_RESTORE_SCRIPT "$script" "s/^readonly $name=[0-9]*\$/&000/" "$RESTORE_PINNED"
     done
+    launch file_static_run restore_clone_check_drifted STATIC_TEST_RESTORE_SCRIPT "$script" 's/ && refuse_unsafe_directory "$path" || return 1$/ || return 1/' "$RESTORE_COPIES"
+    launch file_static_run restore_volume_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" '/^    intelstate$/d' "$RESTORE_COPIES"
+    launch file_static_run restore_left_out_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" '/^    "natsdata /d' "$RESTORE_COPIES"
+    launch file_static_run restore_override_forgotten STATIC_TEST_RESTORE_SCRIPT "$script" 's/^\(readonly OPTIONAL_FILES=(\)\.env /\1/' "$RESTORE_COPIES"
+    launch file_static_run restore_service_unwaited STATIC_TEST_RESTORE_SCRIPT "$script" 's/^\(readonly RUNNING_SERVICES=(postgres\) platform/\1/' "$RESTORE_COPIES"
+    launch file_static_run restore_waits_less STATIC_TEST_RESTORE_SCRIPT "$script" 's/^readonly READY_ATTEMPTS=150$/readonly READY_ATTEMPTS=1/' "$RESTORE_COPIES"
+    launch file_static_run restore_readiness_drifted STATIC_TEST_RESTORE_SCRIPT "$script" '/^all_ready() {$/,/^}$/s/|| return 1$/|| true/' "$RESTORE_COPIES"
+    launch file_static_run restore_statement_drifted STATIC_TEST_RESTORE_SCRIPT "$script" '/^readonly RAISE_STATEMENT=/s/500, 500/500, 0/' "$RESTORE_COPIES"
+    launch file_static_run restore_marker_elsewhere STATIC_TEST_INSTALL_FILE "$COMPOSE_DIR/install.sh" 's#^readonly RESTORE_MARKER=.*#readonly RESTORE_MARKER=/var/lib/ostyr-restore/begun#' "$RESTORE_COPIES"
+    launch config_static_run repair_without_a_transaction restore-repair.sql '/^BEGIN;$/d' "$RESTORE_REPAIR"
+    launch config_static_run repair_unbounded restore-repair.sql '/statement_timeout/d' "$RESTORE_REPAIR"
+    launch config_static_run repair_second_copy restore-repair.sql 's/^COPY .*/&\n\\.\n&/' "$RESTORE_REPAIR"
+    launch file_static_run repair_as_superuser STATIC_TEST_RESTORE_SCRIPT "$script" 's/psql -X -q -At -U ostyr_service/psql -X -q -At -U postgres/' "$RESTORE_REPAIR"
 }
 
 reload_runs() {

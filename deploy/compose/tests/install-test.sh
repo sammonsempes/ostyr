@@ -217,7 +217,7 @@ STUB
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
         -e "s|^readonly CONNCAP_DIR=/etc/ostyr\$|readonly CONNCAP_DIR=$work/etc-ostyr|" -e "s|^readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft\$|readonly CONNCAP_INSTALLED=$work/etc-ostyr/waf-conncap.nft|" \
         -e "s|^readonly SYSTEMCTL=/usr/bin/systemctl\$|readonly SYSTEMCTL=$work/systemctl-stub|" -e "s|^readonly SYSTEMD_RUN_DIR=/run/systemd/system\$|readonly SYSTEMD_RUN_DIR=$work/run-systemd|" \
-        -e "s|^readonly DROPIN_DIR=/etc/systemd/system/docker.service.d\$|readonly DROPIN_DIR=$work/dropin-dir|" \
+        -e "s|^readonly RESTORE_MARKER=/var/lib/ostyr-restore/started\$|readonly RESTORE_MARKER=$work/restore-marker|" -e "s|^readonly DROPIN_DIR=/etc/systemd/system/docker.service.d\$|readonly DROPIN_DIR=$work/dropin-dir|" \
         -e "s|^readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf\$|readonly DROPIN_FILE=$work/dropin-dir/ostyr-waf-conncap.conf|" \
         -e 's|^readonly READY_ATTEMPTS=150$|readonly READY_ATTEMPTS=3|' -e 's|^readonly READY_PAUSE_SECONDS=2$|readonly READY_PAUSE_SECONDS=0|' \
         -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' -e 's|^readonly DECOY_TIMEOUT_SECONDS=120$|readonly DECOY_TIMEOUT_SECONDS=2|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
@@ -323,6 +323,21 @@ rerun_changes_nothing() {
     ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
     [[ ! -s "$work/calls.log" ]] || ok=1
     [[ "$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+# A half-restored stack would start without the repair of its order numbers.
+refuses_an_unfinished_restore() {
+    local ok=0 log kind
+    for kind in file link; do
+        rm -f -- "$work/restore-marker"
+        if [[ "$kind" == file ]]; then echo x >"$work/restore-marker"; else ln -s /none "$work/restore-marker"; fi
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qF 'run restore.sh --start or restore.sh --discard-failed-restore, nothing was changed' <<<"$log" || ok=1
+        log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+        nothing_ran || ok=1
+    done
+    rm -f -- "$work/restore-marker"
     [[ "$ok" -eq 0 ]]
 }
 
@@ -906,6 +921,7 @@ run_checks() {
     setup
     expect "a hostile public host (dash, flag, semicolon, newline, 300 characters, dot or dash at an end, space, substitution, empty) is refused before any step" refuses_hostile_hosts
     expect "a non-root caller is refused" refuses_non_root
+    expect "a restore that is not finished, its marker a file or a link, is refused before any step" refuses_an_unfinished_restore
     expect "--show-credentials is refused by name before any step" refuses_the_old_credentials_flag
     expect "an IPv4 install host is refused before any step, installed stack included, and the pattern is init.sh's" refuses_an_ipv4_host
     expect "the IPv4 pattern of install.sh is byte-equal to the one of init.sh" init_and_ipv4_patterns_agree
@@ -1000,6 +1016,8 @@ run_mutants() {
         'host_semicolon@@a hostile public host@@[A-Za-z0-9.-]{0,251}@@[A-Za-z0-9.;-]{0,251}'
         'host_unbounded@@a hostile public host@@{0,251}@@{0,2510}'
         'no_root@@a non-root caller is refused@@[ "$(id -u)" -eq 0 ] || fail "run as root"@@true'
+        'unfinished_restore_ignored@@a restore that is not finished@@if [ -e "$RESTORE_MARKER" ] || [ -L "$RESTORE_MARKER" ]; then@@if false; then'
+        'linked_restore_marker_ignored@@a restore that is not finished@@if [ -e "$RESTORE_MARKER" ] || [ -L "$RESTORE_MARKER" ]; then@@if [ -e "$RESTORE_MARKER" ]; then'
         'ipv4_check_removed@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if false; then'
         'ipv4_refused_only_when_fresh@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN && ! -e "$DONE_FILE" ]]; then'
         'ipv4_pattern_drifted@@the IPv4 pattern of install.sh is byte-equal@@(\.[0123456789]+){3}$'"'"'@@(\.[0123456789]+){3,4}$'"'"

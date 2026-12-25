@@ -566,6 +566,92 @@ While `backup.sh` runs:
 
 Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key (`zitadel_masterkey`) and the machine keys under `zitadel-out/` cannot be recreated.
 
+## Restore
+
+`restore.sh <file>` puts a file of `backup.sh` back on an empty server, repairs the order numbers, ends every open link, asks, then starts the platform. You need the file, its private key (`AGE-SECRET-KEY-1...`) and about an hour. The host name stays the one of the backup: certificates and passkeys accept no other.
+
+**Switch the old server off first, and leave it off.** Two platforms with the same keys give the same order numbers, and the agents then refuse one of them. The restore refuses to start while the old platform answers, but it cannot see one that is silent.
+
+### Is the file good?
+
+On any Linux machine with `age` and GNU tar, with a copy of the script alone:
+
+```sh
+./restore.sh --check <file>
+```
+
+It asks for the key, reads the whole file, writes nothing, and prints the SHA-256 (compare it with the one that `backup.sh` printed), the date, the host and the commit.
+
+### On an empty Ubuntu 24.04
+
+1. Install the packages, and Rust for root (behind a proxy, do first what `docs/quickstart.md`, "Requirements", says):
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobuf-compiler cmake pkg-config git nftables jq age
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o rustup-init.sh
+   sudo -H sh rustup-init.sh -y --profile minimal
+   ```
+
+2. Point the name of the platform to this server, in your DNS. The best is to give the server the address of the old one: the agents call that address.
+3. Clone as root, and do not run `install.sh`:
+
+   ```sh
+   sudo git clone <repository> /srv/ostyr
+   cd /srv/ostyr/deploy/compose
+   sudo ./restore.sh /path/to/ostyr-<date>.tar.age
+   ```
+
+4. Paste the key. The script checks everything before it changes anything, and prints the command to run when something is missing: another commit to check out, or the changes that your old clone had. Run that command, then the restore again.
+5. Read the date and the host, and type `restore`. The build takes most of the time, up to half an hour.
+6. Read what came back (next section), and type `yes`. If you close the terminal at that question, nothing is lost: `sudo ./restore.sh --start` asks again.
+
+The last line is `restore: running. No nightly backup runs yet: backup.sh by hand`.
+
+The restore stops, and goes on only with the option it names, when the backup is more than 7 days old (`--accept-age`) or when `compose.yaml` names other images than those that ran (`--accept-images`).
+
+### What came back
+
+The platform is as it was when the backup was made:
+
+- Accounts disabled since then, roles removed and passkeys deleted are valid again, **a stolen passkey too**. Remove them again now.
+- `config/revoked.yaml` is the old one. Add again each agent certificate that you revoked since.
+- `config/`, `compose.yaml`, `.env` and your override files are those of the backup. The script names each file that differs from the clone.
+- Alerts and playbook runs that were waiting go out again.
+- Events, alerts and history since the backup are lost, and so are the accounts and the agents added since: enrol them again.
+- Every enrolment link is dead. `sudo ./install.sh <host> --new-admin-link` makes a new one for the administrator.
+
+### Check each agent
+
+Send an order to each agent (`POST /commands/ping`) and look for its result, for example `settled kind="ping"` in `journalctl -u ostyr-agent-linux` on the machine. An agent refuses a number that it has already seen, and one that is more than 1 000 above its last. The restore therefore adds 500 to every number, which covers 500 orders to one agent since the backup. When you know that there were more, give another margin at the restore: `--orders-margin <0..899>`.
+
+An agent that settles nothing and says `sequence number is not greater than the last accepted one` needs more. (The same line, every 5 s for some minutes after an order that settled, is normal: the order is offered again and refused.) Fill in its tenant (usually `default`) and its name, and run this in `deploy/compose`, for orders like `ping`:
+
+```sh
+sudo docker compose exec -T postgres psql -X -U ostyr_service -d ostyr -c "INSERT INTO agent_command_sequences VALUES ('<tenant>', '<agent>', 'routine', 500, 500) ON CONFLICT (tenant, agent_id, class) DO UPDATE SET last = (agent_command_sequences.last / 500 + 1) * 500, confirmed = (agent_command_sequences.last / 500 + 1) * 500"
+```
+
+For updates, policies, remote desktop, shell and packages, it is the same line with `'sensitive'` in place of `'routine'`:
+
+```sh
+sudo docker compose exec -T postgres psql -X -U ostyr_service -d ostyr -c "INSERT INTO agent_command_sequences VALUES ('<tenant>', '<agent>', 'sensitive', 500, 500) ON CONFLICT (tenant, agent_id, class) DO UPDATE SET last = (agent_command_sequences.last / 500 + 1) * 500, confirmed = (agent_command_sequences.last / 500 + 1) * 500"
+```
+
+Then send an order again. Each run adds at most 500, so repeat it, one order after each run, until the agent accepts. An agent enrolled after the backup needs it too, if its certificate is still in use.
+
+A second restore of the same file starts again from the same numbers: add to the margin what was ordered in between.
+
+### When the restore fails
+
+The script stops the stack, empties the directory that held the clear copies, and names the way on:
+
+- `sudo ./restore.sh --start`: the databases are repaired, only the start is left.
+- `sudo ./restore.sh --discard-failed-restore`: removes what the restore made (containers, volumes, `secrets/`), so that you can begin again. It refuses once the platform has started: from then on it holds new data.
+
+The words of the command that failed are in `/var/lib/ostyr-restore/last-error`, for root only, because they can hold a secret. `install.sh` refuses to run while a restore is not finished.
+
+To remove by hand a restored platform that has already run, follow "Removing the platform" in "Per-source connection cap in front of the WAF", then delete `secrets/` and `/var/lib/ostyr-restore`. This deletes all its data.
+
 ## Operations
 
 ### Reload a service
@@ -573,6 +659,14 @@ Back up `secrets/` too, outside this host's Git checkout: the Zitadel master key
 `sudo ./reload.sh <service>...` makes a running service read its settings again (SIGHUP), without a restart. It names what it refuses: a service that does not run, or one that does not reload that way (`postgres`, `clickhouse`, `nats`, `waf`, `zitadel`, the log keepers). It says that the signal was sent and that the service still runs; whether the new settings were accepted is in `docker compose logs <service>` and in the audit log of the service.
 
 **Never send the signal with `docker kill` or `docker compose kill`.** Docker then takes the service for one you stopped yourself: it goes on running, but it is not started again after a crash, nor after a restart of Docker or of the machine. If you did it, `docker compose restart <service>` puts it right; `docker compose up -d` does not while the service still runs. A service that is already down for this reason starts again with `docker compose up -d`.
+
+### After a full disk
+
+NATS stops writing when the disk is full, and does not begin again by itself. Once 3 GiB are free again:
+
+```sh
+docker compose restart nats
+```
 
 ### Recovery
 
@@ -588,6 +682,9 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 
 - `tests/backup-test.sh` (as root in a lab VM only, with `age` and `git`; `mutants` runs the mutated copies): `backup.sh` in a scratch clone under `target/` against a stub docker, with the real `age`, `tar`, `dd` and `git`.
 - `tests/backup-proof.sh run|killed|open` (as root in lab VMs only): one run on a running stack, a run killed in the pause then `--unpause` and a sign-in during a run, and the file opened on another VM and compared with its manifest.
+- `tests/restore-test.sh` (as root in a lab VM only, with `age`, `git` and `python3-pexpect`; `mutants` runs the mutated copies): `restore.sh --check` at a real terminal, on good, cut and hostile files.
+- `tests/restore-run-test.sh` (the same needs; `mutants`): the restore, `--start` and `--discard-failed-restore` in a scratch clone against a stub docker.
+- `tests/restore-sql-test.sh` (as root in a lab VM with Docker; `mutants`): `config/restore-repair.sql` and the restore of a hostile dump on the PostgreSQL image of `compose.yaml`.
 - `tests/reload-test.sh` (as root; `mutants` runs the mutated copies): `reload.sh` in a scratch directory under `target/` against a stub docker and a `kill` that only writes its arguments.
 - `tests/reload-proof.sh <nats-box image>` (run by `tests/compose-lab.sh`, as root in the lab VM only): a reload, then a crash and a restart of Docker, and the same with the signal sent through Docker, which must leave the service down.
 - `tests/install-test.sh` (as root; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh`, `build.sh` and `stack-watch.sh` in a scratch directory under `target/`.
