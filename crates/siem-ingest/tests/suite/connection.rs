@@ -4,7 +4,7 @@ use siem_ingest::clickhouse::{
     EXCEPTION_CODE_HEADER, MAX_PASSWORD_BYTES,
 };
 use siem_ingest::error::{InsertClass, InsertError, SettingsError};
-use siem_ingest::model::{ClaimCounts, Document};
+use siem_ingest::model::{ClaimCounts, Document, RepairCounts};
 use siem_ingest::settings::{check_url, settings_state, validate_settings, IngestSettings, MAX_URL_BYTES};
 use std::error::Error;
 use std::io::{self, Read};
@@ -82,10 +82,12 @@ fn tenant_column_comes_from_the_subject_and_tier_never_from_the_body() -> Result
         ignored,
         ClaimCounts {
             tenant: TWO_ROWS,
-            own_tenant: 0,
             tenant_tier: TWO_ROWS,
-            agent_id: 0,
-            case_variants: 0
+            repaired: RepairCounts {
+                padded: TWO_ROWS,
+                ..RepairCounts::default()
+            },
+            ..ClaimCounts::default()
         }
     );
     let text = String::from_utf8(body)?;
