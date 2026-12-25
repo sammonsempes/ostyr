@@ -13,7 +13,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 220] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 221] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -234,6 +234,7 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 220] = [
     ("agent.update.detail", ColumnType::LowCardinalityText),
     ("agent.update.version", ColumnType::Text),
     ("agent.update.sha256", ColumnType::Text),
+    ("ostyr.sent_at", ColumnType::Timestamp),
 ];
 
 

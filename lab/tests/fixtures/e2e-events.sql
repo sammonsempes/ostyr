@@ -219,7 +219,8 @@ CREATE TABLE IF NOT EXISTS ostyr.`events`
     `agent.update.reason` LowCardinality(String),
     `agent.update.detail` LowCardinality(String),
     `agent.update.version` String,
-    `agent.update.sha256` String
+    `agent.update.sha256` String,
+    `ostyr.sent_at` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

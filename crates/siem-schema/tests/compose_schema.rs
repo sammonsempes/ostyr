@@ -102,7 +102,7 @@ fn the_full_check_has_one_throw_per_column() -> Result<(), SchemaError> {
 }
 
 
-const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 35] = [
+const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 36] = [
     ("rule.id", "String"),
     ("rule.name", "String"),
     ("rule.category", "LowCardinality(String)"),
@@ -138,6 +138,7 @@ const SURICATA_AND_CONTAINER_CHECKS: [(&str, &str); 35] = [
     ("ostyr.clamav.signature_age_seconds", "UInt64"),
     ("ostyr.clamav.freshclam_state", "LowCardinality(String)"),
     ("file.hash.sha256", "String"),
+    ("ostyr.sent_at", "DateTime64(3, \\'UTC\\')"),
 ];
 
 
