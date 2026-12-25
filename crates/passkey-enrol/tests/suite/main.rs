@@ -19,6 +19,7 @@ mod live;
 mod page;
 mod recorded;
 mod registry;
+mod seal;
 mod selfcheck;
 #[cfg(unix)]
 mod serve;

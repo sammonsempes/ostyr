@@ -43,3 +43,11 @@ pub type PublicKeyFn = fn() -> Result<[u8; crate::limits::POINT_BYTES], crate::e
 
 /// Builds the multi-thread runtime for a worker count; production passes the core-config checked builder, a test one that refuses.
 pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
+
+
+/// The key that signs the codes; its `Debug` names the algorithm only.
+pub type CodeKey = ring::hmac::Key;
+
+
+/// Reads the key file bytes in force at the call: the live key of the service.
+pub type StoreKeyFn<'a> = &'a (dyn Fn() -> std::sync::Arc<secrecy::SecretSlice<u8>> + Sync);

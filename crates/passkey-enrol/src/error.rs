@@ -15,6 +15,10 @@ pub enum EnrolError {
     TenantFull,
     #[error("the enrolment code is not usable")]
     NotUsable,
+    #[error("the enrolment code is not usable")]
+    Rejected { reason: &'static str, user_id: String },
+    #[error("the key file holds no key that can sign a code")]
+    NoKey,
     #[error("the claim ended before the code was spent")]
     ClaimLost,
     #[error("a stored or computed number is out of range")]
@@ -143,6 +147,10 @@ pub enum CliError {
     Audit(#[from] core_audit::error::AuditError),
     #[error("the enrolment code table does not exist, start the service once to create it")]
     NoTable,
+    #[error("the enrolment code table is of an older version, start the service once to upgrade it")]
+    OldTable,
+    #[error("cannot read the key that signs the codes: {0}")]
+    CodeKey(#[source] Box<core_api::error::StartupError>),
     #[error("{0}")]
     Store(#[from] EnrolError),
     #[error("database: {0}")]

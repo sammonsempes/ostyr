@@ -5,10 +5,11 @@ use crate::code::is_well_formed;
 use crate::error::{EnrolError, ZitadelFault};
 use crate::limits::{CEREMONY_ID_BYTES, ENROL_CEREMONY_SECONDS};
 use crate::registry::{admit_claim, attach, confirm, reserve, Ceremony};
+use crate::seal::code_key;
 use crate::selfcheck::{enrolment_open, identity_of};
 use crate::serve::{take_snapshot, Runtime, Snapshot, JSON_TYPE, UNAVAILABLE_BODY};
 use crate::store::{claim, Claim};
-use crate::types::FillFn;
+use crate::types::{FillFn, StoreKeyFn};
 use crate::zitadel::{start_passkey, ZitadelTarget};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
@@ -71,6 +72,10 @@ pub enum StartRefusal {
 }
 
 
+/// A row of the table that this service did not write as it stands; fixed text, the reason is in the audit.
+pub const REJECTED_LOG: &str = "an enrolment code was refused: this service did not sign its row as it stands";
+
+
 /// What the audit records for a refusal after the claim: tenant, Zitadel user and a fixed reason, never the code or a digest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuditNote {
@@ -84,11 +89,16 @@ pub struct AuditNote {
 pub struct Refused {
     pub refusal: StartRefusal,
     pub audited: Option<AuditNote>,
+    pub outcome: Outcome,
 }
 
 
 pub fn plain(refusal: StartRefusal) -> Refused {
-    Refused { refusal, audited: None }
+    Refused {
+        refusal,
+        audited: None,
+        outcome: Outcome::Failure,
+    }
 }
 
 
@@ -120,21 +130,50 @@ pub fn organisation_of(snapshot: &Snapshot, tenant: &str) -> Option<String> {
 }
 
 
-/// One claim: one in flight per source and a database permit, both try-only; a spent, unknown or burnt code is the one refusal.
-pub async fn claim_one(runtime: &Runtime, peer: IpAddr, (scope, code): (&TenantScope, &str), hold: Duration) -> Result<Claim, StartRefusal> {
-    let _slot = admit_claim(&runtime.admission, peer).map_err(|_| StartRefusal::Unavailable)?;
-    let client = connect_current(&runtime.pg).await.map_err(|error| {
-        tracing::warn!(%error, "enrolment claim cannot connect");
-        StartRefusal::Unavailable
-    })?;
-    let deadline = Duration::from_secs(current_config(&runtime.pg).statement_timeout_secs);
-    claim(&client, scope, code, hold, deadline).await.map_err(|error| match error {
-        EnrolError::NotUsable => StartRefusal::NotUsable,
+/// What the holder of a code is told for a failed claim, always the one refusal for a code; a row that was not signed here is logged and audited.
+pub fn refused_claim(error: EnrolError, tenant: &str) -> Refused {
+    match error {
+        EnrolError::NotUsable => plain(StartRefusal::NotUsable),
+        EnrolError::Rejected { reason, user_id } => {
+            tracing::error!(reason, "{REJECTED_LOG}");
+            Refused {
+                refusal: StartRefusal::NotUsable,
+                audited: Some(AuditNote {
+                    tenant: tenant.to_owned(),
+                    user_id,
+                    reason,
+                }),
+                outcome: Outcome::Denied,
+            }
+        }
         other => {
             tracing::warn!(%other, "enrolment claim failed");
-            StartRefusal::Unavailable
+            plain(StartRefusal::Unavailable)
         }
-    })
+    }
+}
+
+
+/// One claim: one in flight per source and a database permit, both try-only; the live key is taken once, for this claim.
+pub async fn claim_one(
+    runtime: &Runtime,
+    peer: IpAddr,
+    (scope, code): (&TenantScope, &str),
+    hold: Duration,
+    store_key: StoreKeyFn<'_>,
+) -> Result<Claim, Refused> {
+    let _slot = admit_claim(&runtime.admission, peer).map_err(|_| plain(StartRefusal::Unavailable))?;
+    let client = connect_current(&runtime.pg).await.map_err(|error| {
+        tracing::warn!(%error, "enrolment claim cannot connect");
+        plain(StartRefusal::Unavailable)
+    })?;
+    let deadline = Duration::from_secs(current_config(&runtime.pg).statement_timeout_secs);
+    let tenant = tenant_of(scope);
+    let key = code_key(&store_key()).map_err(|error| refused_claim(error, tenant))?;
+    let now = (runtime.selfcheck.clock)().unix_timestamp();
+    claim(&client, scope, code, hold, (&key, now), deadline)
+        .await
+        .map_err(|error| refused_claim(error, tenant))
 }
 
 
@@ -152,12 +191,13 @@ pub fn refused_after_claim(fault: ZitadelFault, tenant: &str, claim: &Claim) -> 
             user_id: claim.user_id.clone(),
             reason,
         }),
+        outcome: Outcome::Failure,
     }
 }
 
 
 /// The whole start: caps, claim, user check, registration, ceremony kept. One settings snapshot serves the whole call.
-pub async fn run_start(runtime: &Arc<Runtime>, peer: IpAddr, body: &[u8], fill: FillFn) -> Result<Value, Refused> {
+pub async fn run_start(runtime: &Arc<Runtime>, peer: IpAddr, body: &[u8], fill: FillFn, store_key: StoreKeyFn<'_>) -> Result<Value, Refused> {
     let (scope, code) = parse_start(body).map_err(plain)?;
     let tenant = tenant_of(&scope);
     let snapshot = take_snapshot(runtime).map_err(|_| plain(StartRefusal::Unavailable))?;
@@ -169,7 +209,7 @@ pub async fn run_start(runtime: &Arc<Runtime>, peer: IpAddr, body: &[u8], fill: 
     let ceremony_id = new_ceremony_id(fill).map_err(|_| plain(StartRefusal::Unavailable))?;
     let hold = Duration::from_secs(ENROL_CEREMONY_SECONDS);
     let reservation = reserve(&runtime.registry, Instant::now(), peer, tenant, hold).map_err(|_| plain(StartRefusal::Unavailable))?;
-    let claimed = claim_one(runtime, peer, (&scope, &code), hold).await.map_err(plain)?;
+    let claimed = claim_one(runtime, peer, (&scope, &code), hold, store_key).await?;
     let started = tokio::task::block_in_place(|| {
         let target = ZitadelTarget {
             origin: &snapshot.origin,
@@ -230,12 +270,12 @@ pub fn append_note(app: &SharedState, request_id: &str, note: &AuditNote, outcom
 }
 
 
-/// One `enrol.passkey` failure record for a refusal after the claim; none for a refusal before it.
+/// One `enrol.passkey` record for a refusal after the claim, `denied` for a row this service did not sign; none for a refusal before it.
 pub fn audit_refused(app: &SharedState, request_id: &str, refused: &Refused) -> Result<(), AuditError> {
     refused
         .audited
         .iter()
-        .try_for_each(|note| append_note(app, request_id, note, Outcome::Failure))
+        .try_for_each(|note| append_note(app, request_id, note, refused.outcome))
 }
 
 
@@ -255,7 +295,7 @@ pub async fn start_endpoint(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> Response {
-    match run_start(&runtime, peer.ip(), &body, getrandom::fill).await {
+    match run_start(&runtime, peer.ip(), &body, getrandom::fill, &|| app.key.load_full()).await {
         Ok(reply) => (StatusCode::OK, [(CONTENT_TYPE, JSON_TYPE)], reply.to_string()).into_response(),
         Err(refused) => match audit_refused(&app, &request_id.0, &refused) {
             Ok(()) => refusal_response(refused.refusal),

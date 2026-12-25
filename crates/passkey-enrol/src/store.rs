@@ -4,10 +4,11 @@ use crate::limits::{
     DIGEST_BYTES, MAX_CEREMONY_SECONDS, MAX_CLAIMS, MAX_OPEN_CODES_PER_TENANT, MAX_TTL_SECONDS, MAX_USER_ID_CHARS, MIN_CEREMONY_SECONDS,
     MIN_TTL_SECONDS,
 };
-use crate::types::FillFn;
+use crate::seal::{check_row, sign_code, ClaimedRow};
+use crate::types::{CodeKey, FillFn};
 use core_pg::error::reduce;
 use core_pg::migrate::Migration;
-use core_pg::query::scoped_query;
+use core_pg::query::{global_query, scoped_query};
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use core_pg::transaction::{begin, commit, rollback};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -21,10 +22,16 @@ use tracing::warn;
 pub const MIGRATION_NAMESPACE: &str = "passkey_enrol";
 
 
-pub const MIGRATIONS: [Migration; 1] = [Migration {
-    version: "passkey_enrol_0001",
-    sql: include_str!("../migrations/passkey_enrol_0001.sql"),
-}];
+pub const MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: "passkey_enrol_0001",
+        sql: include_str!("../migrations/passkey_enrol_0001.sql"),
+    },
+    Migration {
+        version: "passkey_enrol_0002",
+        sql: include_str!("../migrations/passkey_enrol_0002.sql"),
+    },
+];
 
 
 /// Param: `$1` tenant. The 64-bit key keeps two tenants from sharing a lock.
@@ -43,11 +50,15 @@ pub const REVOKE_USER_SQL: &str = include_str!("../sql/revoke_user.sql");
 pub const COUNT_SQL: &str = include_str!("../sql/count.sql");
 
 
-/// Params: `$1` tenant, `$2` user, `$3` digest, `$4` lifetime in seconds.
+/// The database's clock in whole seconds: it reads no table, so it has no tenant.
+pub const CLOCK_SQL: &str = include_str!("../sql/clock.sql");
+
+
+/// Params: `$1` tenant, `$2` user, `$3` digest, `$4` expiry in seconds since the epoch, `$5` signature.
 pub const INSERT_SQL: &str = include_str!("../sql/insert.sql");
 
 
-/// Params: `$1` tenant, `$2` digest, `$3` ceremony in seconds, `$4` the burn limit. One statement: no row means no usable code.
+/// Params: `$1` tenant, `$2` digest, `$3` ceremony in seconds, `$4` the burn limit. One statement: no row means no usable code. A text or a signature that is too long comes back cut.
 pub const CLAIM_SQL: &str = include_str!("../sql/claim.sql");
 
 
@@ -59,6 +70,16 @@ pub const USER_COLUMN: usize = 0;
 
 
 pub const GENERATION_COLUMN: usize = 1;
+
+
+pub const EXPIRES_COLUMN: usize = 2;
+
+
+pub const MAC_COLUMN: usize = 3;
+
+
+/// Stands in the audit for a user id that is not one: whoever wrote the row chose that text.
+pub const UNREADABLE_USER: &str = "unreadable";
 
 
 /// One ceremony's hold on a code; the digest is secret-wrapped so `Debug` redacts it, and the code itself is never kept.
@@ -141,7 +162,7 @@ pub async fn locked_insert(
     client: &Client,
     scope: &TenantScope,
     user_id: &str,
-    digest: &[u8; DIGEST_BYTES],
+    (key, digest): (&CodeKey, &[u8; DIGEST_BYTES]),
     seconds: i32,
     refusals: &AtomicU64,
     deadline: Duration,
@@ -152,19 +173,22 @@ pub async fn locked_insert(
     scoped_query(client, scope, REVOKE_USER_SQL, &[&user_id], deadline).await?;
     let counted = scoped_query(client, scope, COUNT_SQL, &[], deadline).await?;
     check_capacity(tenant_of(scope), column_count(&counted)?, refusals)?;
-    scoped_query(client, scope, INSERT_SQL, &[&user_id, &digest_bytes, &seconds], deadline).await?;
+    let clock = column_count(&global_query(client, CLOCK_SQL, deadline).await?)?;
+    let expires = clock.checked_add(i64::from(seconds)).ok_or(EnrolError::Range)?;
+    let mac = sign_code(key, (tenant_of(scope), user_id), digest, expires);
+    scoped_query(client, scope, INSERT_SQL, &[&user_id, &digest_bytes, &expires, &mac.as_ref()], deadline).await?;
     Ok(())
 }
 
 
-/// Issues one code for one user and returns it once; only its digest is stored.
+/// Issues one code for one user and returns it once; only its digest is stored, signed with its tenant, user and expiry.
 pub async fn issue_with(
     client: &Client,
     tenant: &str,
     user_id: &str,
     ttl: Duration,
     refusals: &AtomicU64,
-    fill: FillFn,
+    (key, fill): (&CodeKey, FillFn),
     deadline: Duration,
 ) -> Result<SecretString, EnrolError> {
     let scope = tenant_scope(tenant)?;
@@ -173,7 +197,7 @@ pub async fn issue_with(
     let code = generate_code(fill)?;
     let digest = digest_of(code.expose_secret());
     begin(client, deadline).await?;
-    let work = locked_insert(client, &scope, user_id, &digest, seconds, refusals, deadline).await;
+    let work = locked_insert(client, &scope, user_id, (key, &digest), seconds, refusals, deadline).await;
     finish(client, work, deadline).await?;
     Ok(code)
 }
@@ -185,31 +209,60 @@ pub async fn issue(
     user_id: &str,
     ttl: Duration,
     refusals: &AtomicU64,
+    key: &CodeKey,
     deadline: Duration,
 ) -> Result<SecretString, EnrolError> {
-    issue_with(client, tenant, user_id, ttl, refusals, getrandom::fill, deadline).await
+    issue_with(client, tenant, user_id, ttl, refusals, (key, getrandom::fill), deadline).await
 }
 
 
-pub fn claim_of(scope: &TenantScope, digest: [u8; DIGEST_BYTES], rows: &[Row]) -> Result<Claim, EnrolError> {
-    let row = rows.first().ok_or(EnrolError::NotUsable)?;
-    Ok(Claim {
-        tenant: tenant_of(scope).to_owned(),
-        user_id: row.try_get::<usize, String>(USER_COLUMN).map_err(reduce)?,
-        digest: SecretBox::new(Box::new(digest)),
-        generation: row.try_get::<usize, i32>(GENERATION_COLUMN).map_err(reduce)?,
+pub fn row_of(row: &Row) -> Result<ClaimedRow, EnrolError> {
+    Ok(ClaimedRow {
+        user_id: row.try_get(USER_COLUMN).map_err(reduce)?,
+        generation: row.try_get(GENERATION_COLUMN).map_err(reduce)?,
+        expires: row.try_get(EXPIRES_COLUMN).map_err(reduce)?,
+        mac: row.try_get(MAC_COLUMN).map_err(reduce)?,
     })
 }
 
 
-/// One statement; unknown, expired, spent, in flight and burnt codes all answer `NotUsable`, and a malformed code sends nothing.
-pub async fn claim(client: &Client, scope: &TenantScope, code: &str, ceremony: Duration, deadline: Duration) -> Result<Claim, EnrolError> {
+/// The user id of a refused row, only when it is one.
+pub fn audited_user(user_id: &str) -> String {
+    check_user(user_id).map_or(UNREADABLE_USER, |()| user_id).to_owned()
+}
+
+
+/// A row this service did not sign, or whose signed expiry has passed, is refused with its reason.
+pub fn claim_of(scope: &TenantScope, digest: [u8; DIGEST_BYTES], rows: &[Row], (key, now): (&CodeKey, i64)) -> Result<Claim, EnrolError> {
+    let row = row_of(rows.first().ok_or(EnrolError::NotUsable)?)?;
+    check_row(key, tenant_of(scope), &digest, &row, now).map_err(|reason| EnrolError::Rejected {
+        reason,
+        user_id: audited_user(&row.user_id),
+    })?;
+    Ok(Claim {
+        tenant: tenant_of(scope).to_owned(),
+        user_id: row.user_id,
+        digest: SecretBox::new(Box::new(digest)),
+        generation: row.generation,
+    })
+}
+
+
+/// One statement; unknown, expired, spent, in flight and burnt codes all answer `NotUsable`, a malformed code sends nothing, and `now` judges the signed expiry.
+pub async fn claim(
+    client: &Client,
+    scope: &TenantScope,
+    code: &str,
+    ceremony: Duration,
+    signing: (&CodeKey, i64),
+    deadline: Duration,
+) -> Result<Claim, EnrolError> {
     let seconds = seconds_in(ceremony, MIN_CEREMONY_SECONDS..=MAX_CEREMONY_SECONDS, EnrolError::InvalidCeremony)?;
     if is_well_formed(code) {
         let digest = digest_of(code);
         let digest_bytes = digest.as_slice();
         let rows = scoped_query(client, scope, CLAIM_SQL, &[&digest_bytes, &seconds, &MAX_CLAIMS], deadline).await?;
-        claim_of(scope, digest, &rows)
+        claim_of(scope, digest, &rows, signing)
     } else {
         Err(EnrolError::NotUsable)
     }

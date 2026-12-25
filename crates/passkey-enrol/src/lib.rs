@@ -11,6 +11,7 @@ pub mod finish;
 pub mod limits;
 pub mod recorded;
 pub mod registry;
+pub mod seal;
 pub mod selfcheck;
 pub mod serve;
 pub mod settings;

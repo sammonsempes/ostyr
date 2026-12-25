@@ -23,6 +23,9 @@ case "${MUTANT:-}" in
     claim-inflight) sed -i 's/ AND (claimed_until IS NULL OR claimed_until < now())//' "$crate/sql/claim.sql" ;;
     claim-burn) sed -i 's/ AND claims < \$4::int/ AND $4::int = $4::int/' "$crate/sql/claim.sql" ;;
     claim-expiry) sed -i 's/ AND expires_at > now()//' "$crate/sql/claim.sql" ;;
+    claim-cut-user) sed -i 's/left(user_id, 33)/user_id/' "$crate/sql/claim.sql" ;;
+    claim-cut-mac) sed -i 's/substring(code_mac FROM 1 FOR 33)/code_mac/' "$crate/sql/claim.sql" ;;
+    insert-expiry) sed -i 's/to_timestamp(\$4::bigint)/clock_timestamp() + interval '"'1 hour'"'/' "$crate/sql/insert.sql" ;;
     claim-tenant) sed -i 's/WHERE tenant = \$1 AND code_digest/WHERE $1::text IS NOT NULL AND code_digest/' "$crate/sql/claim.sql" ;;
     spend-generation) sed -i 's/claims = \$3::int/$3::int = $3::int/' "$crate/sql/spend.sql" ;;
     spend-window) sed -i 's/ AND claimed_until >= now()//' "$crate/sql/spend.sql" ;;
@@ -55,6 +58,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 printf '%s' "$POSTGRES_PASSWORD" >"$work/password"
 chmod 600 "$work/password"
+head -c 32 /dev/urandom >"$work/enrol.key"
 cat >"$work/pg.yaml" <<YAML
 host: $DATASTORE_DOMAIN
 port: $POSTGRES_PORT
@@ -79,7 +83,12 @@ USERA=280000000000000001
 USERB=280000000000000002
 GUESS=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
-check "01 migrate" "migrated 1" "$(L migrate)"
+OLD=OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDO
+check "00 the table before the signature" "migrated 1" "$(L migrate-first)"
+P -c "INSERT INTO passkey_enrolment_codes (tenant, user_id, code_digest, created_at, expires_at) VALUES ('acme', '$USERA', $(digest_of "$OLD"), now(), now() + interval '1 hour')"
+check "01 migrate a table that holds a code" "migrated 1" "$(L migrate)"
+check "01b the code from before the upgrade" "code_unsigned $USERA" "$(L claim acme "$OLD" 60)"
+P -c "DELETE FROM passkey_enrolment_codes"
 check "02 migrate again" "migrated 0" "$(L migrate)"
 
 line="$(L issue acme $USERA 300)"
@@ -139,6 +148,45 @@ E1="$(code_of "$(L issue acme $USERA 300)")"
 check "30b claim before expiry" "claimed $USERA 1" "$(L claim acme "$E1" 60)"
 past expires_at acme "$E1"
 check "30c a spend after the code expired" "claim_lost" "$(L spend acme "$E1" 60 1)"
+
+set_row() { P -c "UPDATE passkey_enrolment_codes SET $1 WHERE tenant = '$2' AND code_digest = $(digest_of "$3")"; }
+plant() { P -c "INSERT INTO passkey_enrolment_codes (tenant, user_id, code_digest, created_at, expires_at, expires_epoch, code_mac) VALUES ('forge', '$USERA', $(digest_of "$GUESS"), now(), now() + interval '1 hour', $1)"; }
+unplant() { P -c "DELETE FROM passkey_enrolment_codes WHERE tenant = 'forge'"; }
+LATER="extract(epoch FROM now())::bigint + 3600"
+plant "NULL, NULL"
+check "30d a planted row without a signature" "code_unsigned $USERA" "$(L claim forge "$GUESS" 60)"
+unplant
+plant "$LATER, sha256('anything')"
+check "30e a planted row with 32 other bytes" "code_not_ours $USERA" "$(L claim forge "$GUESS" 60)"
+unplant
+V1="$(code_of "$(L issue forge $USERB 300)")"
+set_row "user_id = '$USERA'" forge "$V1"
+check "30f an own code given to another user" "code_not_ours $USERA" "$(L claim forge "$V1" 60)"
+set_row "user_id = '$USERB', claimed_until = NULL" forge "$V1"
+check "30g the same row put back" "claimed $USERB 2" "$(L claim forge "$V1" 60)"
+set_row "tenant = 'forged', claimed_until = NULL" forge "$V1"
+check "30h moved to another tenant" "code_not_ours $USERB" "$(L claim forged "$V1" 60)"
+set_row "tenant = 'forge', claimed_until = NULL, code_digest = $(digest_of "$GUESS")" forged "$V1"
+check "30i given another digest" "code_not_ours $USERB" "$(L claim forge "$GUESS" 60)"
+unplant
+V2="$(code_of "$(L issue forge $USERB 300)")"
+set_row "expires_at = now() + interval '1 year', expires_epoch = extract(epoch FROM now())::bigint + 31536000" forge "$V2"
+check "30j both expiries moved a year ahead" "code_not_ours $USERB" "$(L claim forge "$V2" 60)"
+unplant
+C1="$(code_of "$(L issue forge $USERA 300)")"
+C2="$(code_of "$(L issue forge $USERB 300)")"
+set_row "code_mac = (SELECT code_mac FROM passkey_enrolment_codes WHERE code_digest = $(digest_of "$C1"))" forge "$C2"
+check "30k the signature of another good code" "code_not_ours $USERB" "$(L claim forge "$C2" 60)"
+unplant
+L issue forge $USERB 300 >/dev/null
+check "30l the two expiries of a row are one time" "t" "$(P -c "SELECT expires_at = to_timestamp(expires_epoch) AND expires_epoch BETWEEN extract(epoch FROM now())::bigint + 290 AND extract(epoch FROM now())::bigint + 300 FROM passkey_enrolment_codes WHERE tenant = 'forge'")"
+unplant
+P -c "BEGIN; DROP INDEX passkey_enrolment_codes_user; ALTER TABLE passkey_enrolment_codes DROP CONSTRAINT passkey_enrolment_codes_code_mac_check; COMMIT"
+P -c "INSERT INTO passkey_enrolment_codes (tenant, user_id, code_digest, created_at, expires_at, expires_epoch, code_mac) VALUES ('forge', repeat('9', 10000000), $(digest_of "$GUESS"), now(), now() + interval '1 hour', $LATER, convert_to(repeat('x', 10000000), 'UTF8'))"
+check "30m a 10 MB user id and a 10 MB signature" "code_not_ours unreadable" "$(L claim forge "$GUESS" 60)"
+check "30n the claim statement gives back at most 33 of each" "33 33" "$(P -c "PREPARE cut(text, bytea, int, int) AS $(cat "$D/claim.sql")" -c "UPDATE passkey_enrolment_codes SET claimed_until = NULL WHERE tenant = 'forge'" -c "EXECUTE cut('forge', $(digest_of "$GUESS"), 60, 5)" | awk -F'|' '{print length($1), (length($4) - 2) / 2}')"
+unplant
+P -c "CREATE INDEX passkey_enrolment_codes_user ON passkey_enrolment_codes (tenant, user_id); ALTER TABLE passkey_enrolment_codes ADD CONSTRAINT passkey_enrolment_codes_code_mac_check CHECK (octet_length(code_mac) = 32)"
 
 first="$(L issue-many capt 1000 64)"
 check "31 64 open codes of one tenant" "issued=64 full=0" "$first"
