@@ -552,6 +552,62 @@ async fn the_running_agent_tells_each_restart_of_the_sensor_after_the_lines_alre
 }
 
 
+/// The settings file of the one test that uses the double below.
+static PLANNED_LATER: OnceLock<PathBuf> = OnceLock::new();
+
+
+const SECOND_CHANGE: &str = "metrics:\n  interval_seconds: 61\n";
+
+
+/// Another daemon at each look; the first look adds the `fim` plan and returns once a second reload proves that it reached the agent.
+fn unit_restarted_and_planned_at_the_first_look(_program: PathBuf, arguments: Vec<String>) -> RunFuture {
+    Box::pin(async move {
+        if arguments.first().is_some_and(|word| word == "show") {
+            let config = PLANNED_LATER.get().ok_or(SensorError::Parse)?;
+            let looks = config.with_file_name("looks");
+            append(&looks, "x\n")?;
+            let pid = fs::read_to_string(&looks)?.lines().count();
+            if pid == 1 {
+                let root = config.parent().unwrap_or(config).display();
+                let plan = format!("fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n");
+                rewrite_settings(config, |text| format!("{text}{plan}"), 1)?;
+                rewrite_settings(config, |text| format!("{text}{SECOND_CHANGE}"), BOTH_RELOADS)?;
+            }
+            Ok(format!("ActiveState=active\nSubState=running\nExecMainPID={pid}\n"))
+        } else {
+            Err(SensorError::Exit(None))
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn a_plan_reloaded_between_two_looks_reaches_the_sensor_of_the_running_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    PLANNED_LATER.get_or_init(|| config.clone());
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    run_linux_with(
+        &config,
+        THREE,
+        &|_| Box::pin(async {}),
+        unit_restarted_and_planned_at_the_first_look,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    assert_eq!(applied_reloads(dir.path()), BOTH_RELOADS);
+    let restarted = spool_lines_of(dir.path(), "\"action\":\"sensor_restarted\"");
+    assert_eq!(restarted.len(), LEN_TWO, "{restarted:?}");
+    Ok(())
+}
+
+
 const FIXTURE_PACKAGE: &str = "tzdata";
 
 

@@ -1582,3 +1582,59 @@ fn an_unknown_due_goes_before_a_restart_and_is_not_counted_as_cut() -> TestResul
     }
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_tick_without_a_plan_writes_nothing_about_another_daemon() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let env = environment(dir.path());
+    let audit_log = Arc::new(open_file_log(&dir.path().join("audit"))?);
+    let audit = shared_log_audit(&audit_log);
+    fs::write(&env.systemctl, show_text("active", PID))?;
+    let running = tick(&env, audit.as_ref(), &calm(), Supervisor::default(), 0, 0).await?;
+    fs::write(&env.systemctl, show_text("active", OTHER_PID))?;
+    let restarted = tick(&env, audit.as_ref(), &calm(), running, TICK, TICK).await?;
+    assert_eq!(event_states_or_none(&env.spool)?, Vec::new());
+    assert_eq!((restarted.pid, restarted.restarted_owed), (Some(OTHER_PID), false));
+    Ok(())
+}
+
+
+/// The wall clock is held still while the monotonic one passes the window.
+#[tokio::test]
+async fn a_tick_times_its_windows_on_the_monotonic_clock_and_dates_its_line_on_the_wall_clock() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let env = environment(dir.path());
+    let audit_log = Arc::new(open_file_log(&dir.path().join("audit"))?);
+    let audit = shared_log_audit(&audit_log);
+    append(&env.export, "line\n")?;
+    fs::write(&env.systemctl, show_text("active", PID))?;
+    let running = tick(&env, audit.as_ref(), &settings(0), Supervisor::default(), 0, DAY).await?;
+    let stalled = tick(&env, audit.as_ref(), &settings(0), running, WINDOW, DAY).await?;
+    assert_eq!((stalled.state, stalled.since), (SensorState::Stalled, DAY));
+    let line: serde_json::Value = serde_json::from_str(lines(&env.spool)?.first().ok_or("no line")?)?;
+    assert_eq!(line.pointer("/agent/sensor/since"), Some(&serde_json::Value::from(DAY)));
+    Ok(())
+}
+
+
+/// The cap cuts the loud `unknown` in the look that sees another daemon: the restart is still owed and told once a slot is free.
+#[test]
+fn a_restart_seen_while_the_cap_cuts_a_due_unknown_is_owed() -> TestResult {
+    let config = settings(0);
+    let (running, _) = watched_step(&Supervisor::default(), &up(PID), 0, &config);
+    let (silent, _) = watched_step(&running, &waiting(PID), 1, &config);
+    let full = Supervisor {
+        events: vec![1; MAX_EVENTS_PER_HOUR],
+        ..silent
+    };
+    let (owed, cut) = watched_step(&full, &waiting(OTHER_PID), WINDOW + 1, &config);
+    assert_eq!((cut.event, cut.suppressed), (None, true));
+    assert_eq!((owed.suppressed, owed.restarted_owed), (1, true));
+    let moved = Observation::Up(OTHER_PID, Some(progress(CAP)));
+    let (_, sent) = watched_step(&owed, &moved, HOUR_SECONDS + 1, &config);
+    assert_eq!(sent.event.map(|event| (event.restarted, event.suppressed)), Some((true, 1)));
+    Ok(())
+}
