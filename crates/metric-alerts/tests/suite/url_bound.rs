@@ -1,6 +1,6 @@
 use crate::common::types::TestResult;
 use crate::hold::join_guarded;
-use crate::stub::{answer_check, read_request, serve_check};
+use crate::stub::{accept_guarded, answer_check, read_request, serve_check};
 use core_pg::scope::tenant_scope;
 use metric_alerts::error::RuleError;
 use metric_alerts::fetch::{agent_for, fetch_points, fetch_sets, send_statement, FetchError, FetchSettings, DEFAULT_TIMEOUT_MS};
@@ -61,6 +61,13 @@ const LETTERS: usize = 2;
 
 
 const ONE_MEBIBYTE: usize = 1_048_576;
+
+
+const HOSTILE_VALUE: &str = "x&param_tenant=b+c%41#d";
+
+
+const HOSTILE_TARGET: &str =
+    "/?readonly=2&http_write_exception_in_output_format=0&param_tenant=a&param_label_value_0=x%26param_tenant%3Db%2Bc%2541%23d&param_to=9";
 
 
 const CLOSED: &str = "Connection: close\r\n\r\n";
@@ -139,7 +146,7 @@ fn load(values: &[String]) -> Result<RuleFile, RuleError> {
 fn one_query(bound: TcpListener) -> JoinHandle<io::Result<String>> {
     spawn(move || {
         serve_check(&bound)?;
-        let (mut stream, _) = bound.accept()?;
+        let mut stream = accept_guarded(&bound)?;
         let seen = read_request(&mut stream)?;
         stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{CLOSED}").as_bytes())?;
         Ok(seen)
@@ -245,7 +252,7 @@ fn a_statement_with_a_url_at_the_bound_is_sent_and_one_byte_more_is_not() -> Tes
     let (bound, url) = listener()?;
     let fixed = url.len() + "?readonly=2&http_write_exception_in_output_format=0&param_p=".len();
     let server = spawn(move || -> io::Result<String> {
-        let (mut stream, _) = bound.accept()?;
+        let mut stream = accept_guarded(&bound)?;
         answer_check(&mut stream)
     });
     send(&url, "a".repeat(URL_BOUND - fixed))??;
@@ -273,13 +280,28 @@ fn a_statement_with_a_url_at_the_bound_is_sent_and_one_byte_more_is_not() -> Tes
 }
 
 
+#[test]
+fn a_value_with_url_marks_stays_one_parameter_between_its_neighbours() -> TestResult {
+    let (bound, url) = listener()?;
+    let config = settings(url);
+    let server = spawn(move || -> io::Result<String> {
+        let mut stream = accept_guarded(&bound)?;
+        answer_check(&mut stream)
+    });
+    let params = [("tenant", "a"), ("label_value_0", HOSTILE_VALUE), ("to", "9")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    send_statement(&agent_for(&config)?, &config, "pw", "SELECT 1", &params, LONG)?;
+    assert_eq!(target(&server.join().map_err(|_| "server panicked")??)?, HOSTILE_TARGET);
+    Ok(())
+}
+
+
 /// Two checks for the first rule and its refused query, then the list and the data of the second one.
 fn two_rules(bound: TcpListener) -> JoinHandle<io::Result<()>> {
     spawn(move || {
         serve_check(&bound)?;
         [format!("pc01\t{NOW}\t0\n"), format!("pc01\t{NOW}\t95\n")].iter().try_for_each(|body| {
             serve_check(&bound)?;
-            let (mut stream, _) = bound.accept()?;
+            let mut stream = accept_guarded(&bound)?;
             read_request(&mut stream)?;
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{CLOSED}{body}", body.len()).as_bytes())
         })

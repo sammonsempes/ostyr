@@ -772,6 +772,29 @@ fn the_count_goes_to_one_warning_that_names_no_machine() -> TestResult {
 }
 
 
+#[test]
+fn one_set_past_the_bounds_is_warned() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    let bench = Bench::default();
+    bench.rows.borrow_mut().extend(crowd(SIX, MAX_SETS_PER_HOST, NINE));
+    tracing::dispatcher::with_default(&dispatch, || -> TestResult {
+        round_of(&bench, vec![by_mount(HOLD)], NOW, &mut RoundStates::default())?;
+        Ok(())
+    })?;
+    let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
+    let lines: Vec<&str> = logged.lines().filter(|line| line.contains("not watched")).collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(
+        lines.iter().all(|line| line.split_whitespace().any(|word| word == "at_least=1")),
+        "{logged}"
+    );
+    Ok(())
+}
+
+
 fn excepting(rule: Rule, except: &[(&str, &[&str])]) -> Rule {
     let listed = except
         .iter()
@@ -843,18 +866,22 @@ fn an_excepted_set_takes_no_room_under_the_bounds() -> TestResult {
 #[test]
 fn an_except_is_one_clause_and_one_parameter_for_each_value_in_both_queries() -> TestResult {
     let hostile = "x' OR 1=1 --";
-    let rule = excepting(by_mount(HOLD), &[("mountpoint", &["/mnt/usb"]), ("host.id", &["laptop1", hostile])]);
+    let spaced = " pc 02 ";
+    let rule = excepting(
+        by_mount(HOLD),
+        &[("mountpoint", &["/mnt/usb"]), ("host.id", &["laptop1", hostile, spaced])],
+    );
     let (scope, settings) = (tenant_scope("a")?, MetricsRetention::default());
     let names = names_of(&rule)?;
-    let clauses = "    AND `labels`[{set_name_1:String}] != ''\n    AND `labels`[{set_name_0:String}] != {except_value_0:String}\n    AND `labels`[{set_name_0:String}] != {except_value_1:String}\n    AND `labels`[{set_name_1:String}] != {except_value_2:String}\nGROUP BY ";
+    let clauses = "    AND `labels`[{set_name_1:String}] != ''\n    AND `labels`[{set_name_0:String}] != {except_value_0:String}\n    AND `labels`[{set_name_0:String}] != {except_value_1:String}\n    AND `labels`[{set_name_0:String}] != {except_value_2:String}\n    AND `labels`[{set_name_1:String}] != {except_value_3:String}\nGROUP BY ";
     for query in [
         list_sql(&rule, names, &scope, NOW, &settings)?,
         data_sql(&rule, names, &scope, NOW, &settings)?,
     ] {
         assert!(query.query.sql.contains(clauses), "{}", query.query.sql);
         assert!(!query.query.sql.contains("OR 1=1"));
-        let values: Vec<String> = (0..THREE).map(|index| param(&query, &format!("except_value_{index}"))).collect();
-        assert_eq!(values, vec!["laptop1", hostile, "/mnt/usb"]);
+        let values: Vec<String> = (0..FOUR).map(|index| param(&query, &format!("except_value_{index}"))).collect();
+        assert_eq!(values, vec!["laptop1", hostile, spaced, "/mnt/usb"]);
     }
     Ok(())
 }

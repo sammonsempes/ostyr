@@ -1,6 +1,6 @@
 use crate::common::types::TestResult;
 use crate::hold::{endless, half_reply, release_and_join, stall};
-use crate::stub::reply;
+use crate::stub::{accept_guarded, reply};
 use metric_alerts::fetch::{
     agent_for, class_text, default_timeout_ms, escape_param, fetch_points, fetch_sets, left_of, load_fetch_settings, parse_line, parse_points,
     read_key, read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket,
@@ -752,7 +752,7 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 
 fn check_only(listener: TcpListener, head: String, body: String) -> std::thread::JoinHandle<io::Result<String>> {
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         let seen = crate::stub::read_request(&mut stream)?;
         io::Write::write_all(&mut stream, head.as_bytes())?;
         io::Write::write_all(&mut stream, body.as_bytes())?;
