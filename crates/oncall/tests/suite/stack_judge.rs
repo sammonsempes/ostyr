@@ -63,6 +63,7 @@ fn view(lines: &[String]) -> StackView {
     StackView {
         docker: Some(parse_containers(&lines.join("\n"), &asked)),
         settings_refused: false,
+        disks: Vec::new(),
         files: Vec::new(),
     }
 }
@@ -72,6 +73,7 @@ fn unread() -> StackView {
     StackView {
         docker: None,
         settings_refused: false,
+        disks: Vec::new(),
         files: Vec::new(),
     }
 }

@@ -53,6 +53,11 @@ pub struct ApiState {
     pub clock: Clock,
     pub store_path: ArcSwap<PathBuf>,
     pub limiter: KeyedLimiter,
+    /// The requests without a valid session per address, a table apart from `limiter`.
+    pub anonymous_limiter: KeyedLimiter,
+    /// `rate_max_anonymous_requests`; `None` when the setting is absent, and nothing is counted then.
+    pub anonymous_limit: ArcSwapOption<u32>,
+    pub anonymous_refused: AtomicU64,
     pub access: AccessTable,
     pub document: serde_json::Value,
     pub verify: VerifyPasswordFn,
@@ -302,6 +307,7 @@ pub struct ApiSettings {
     pub key: Arc<StoreKey>,
     pub fingerprints: BTreeMap<String, String>,
     pub forwarders: Arc<Vec<IpNet>>,
+    pub anonymous_limit: Option<u32>,
     pub rotation_failed: AtomicBool,
 }
 

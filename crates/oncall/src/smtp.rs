@@ -230,6 +230,21 @@ pub fn authenticate(link: &mut Link, capabilities: &Reply, login: &Login) -> Res
 }
 
 
+/// From the first byte of the text on, only a reply code says what became of the mail; any other failure is marked.
+pub fn unconfirmed(error: TransportError) -> TransportError {
+    match error {
+        TransportError::Rejected { code } => TransportError::Rejected { code },
+        other => TransportError::Unconfirmed(Box::new(other)),
+    }
+}
+
+
+pub fn send_text(link: &mut Link, text: &str) -> Result<Reply, TransportError> {
+    send(link, text.as_bytes())?;
+    expect(read_reply(&mut |buffer| read_some(link, buffer))?, CODE_OK)
+}
+
+
 /// The whole dialogue: greeting, EHLO, STARTTLS (or TLS from the first byte), EHLO again, AUTH, one mail, QUIT.
 pub fn converse(link: &mut Link, plan: &TlsPlan, login: Option<&Login>, envelope: &Envelope) -> Result<(), TransportError> {
     if matches!(plan.mode, SmtpTls::Implicit) {
@@ -252,8 +267,7 @@ pub fn converse(link: &mut Link, plan: &TlsPlan, login: Option<&Login>, envelope
     exchange(link, &format!("MAIL FROM:<{}>", envelope.sender), CODE_OK)?;
     exchange(link, &format!("RCPT TO:<{}>", envelope.recipient), CODE_OK)?;
     exchange(link, "DATA", CODE_START_DATA)?;
-    send(link, envelope.data.as_bytes())?;
-    expect(read_reply(&mut |buffer| read_some(link, buffer))?, CODE_OK)?;
+    send_text(link, &envelope.data).map_err(unconfirmed)?;
     if exchange(link, "QUIT", CODE_QUIT).is_err() {
         tracing::debug!("the server did not confirm QUIT after accepting the mail");
     }

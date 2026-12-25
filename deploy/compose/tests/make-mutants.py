@@ -307,7 +307,7 @@ MUTANTS = {
     "new_service_reuses_65532": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 65532:65532\n"),
     "grc_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 755s\n", ""),
     "grc_stop_grace_shortened": lambda text: replace_once(text, "    stop_grace_period: 755s\n", "    stop_grace_period: 10s\n"),
-    "attackpaths_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 60s\n", ""),
+    "attackpaths_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  attackpaths:\n", "    stop_grace_period: 60s\n", ""),
     "grc_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  grc:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
     ),
@@ -423,6 +423,10 @@ MUTANTS = {
     "oncall_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 40s\n", ""),
     "oncall_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  oncall:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
+    ),
+    "detection_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  detection:\n", "    stop_grace_period: 60s\n", ""),
+    "detection_stop_grace_too_small": lambda text: replace_in_whole_service(
+        text, "\n  detection:\n", "    stop_grace_period: 60s\n", "    stop_grace_period: 59s\n"
     ),
     "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
@@ -548,6 +552,7 @@ HEARTBEAT_SERVICES = {
     "statuspage": (61180, 600),
     "sla": (61179, 5130),
     "vuln": (61178, 4500),
+    "intel": (61170, 5100),
 }
 OTHER_UID = 65532
 
@@ -798,7 +803,7 @@ SLA_MUTANTS["sla_key_secret_added"] = SLA_MUTANTS.pop("sla_key_secret")
 MUTANTS.update(SLA_MUTANTS)
 MUTANTS.update(
     {
-        "sla_uid_unlisted_in_block": lambda text: replace_once(text, SLA_USER, "    user: 61170:61170\n"),
+        "sla_uid_unlisted_in_block": lambda text: replace_once(text, SLA_USER, "    user: 61169:61169\n"),
         "sla_stop_grace_too_small": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", "    stop_grace_period: 69s\n"),
         "sla_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  sla:\n", "    stop_grace_period: 70s\n", ""),
         "sla_heartbeat_under_state": lambda text: replace_in_whole_service(
@@ -829,7 +834,7 @@ VULN_MUTANTS["sla_uid_shared_with_vuln"] = lambda text: replace_once(text, SLA_U
 MUTANTS.update(VULN_MUTANTS)
 MUTANTS.update(
     {
-        "vuln_uid_unlisted_in_block": lambda text: replace_once(text, VULN_USER, "    user: 61170:61170\n"),
+        "vuln_uid_unlisted_in_block": lambda text: replace_once(text, VULN_USER, "    user: 61169:61169\n"),
         "vuln_stop_grace_too_small": lambda text: replace_in_whole_service(text, "\n  vuln:\n", "    stop_grace_period: 180s\n", "    stop_grace_period: 179s\n"),
         "vuln_stop_grace_dropped": lambda text: replace_in_whole_service(text, "\n  vuln:\n", "    stop_grace_period: 180s\n", ""),
         "vuln_feeds_writable": lambda text: replace_once(text, VULN_FEEDS, VULN_FEEDS.replace(":ro", "")),
@@ -878,6 +883,56 @@ MUTANTS.update(
         "docker_socket_mounted": lambda text: replace_once(text, SYNTH_VOLUME, SYNTH_VOLUME + "      - /var/run/docker.sock:/var/run/docker.sock\n"),
         "project_renamed": lambda text: replace_once(text, "name: ostyr\n", "name: other\n"),
         "vuln_command_other_settings": lambda text: replace_once(text, '"/etc/ostyr/vuln.yaml"]', '"/etc/ostyr/sla.yaml"]'),
+    }
+)
+
+INTEL_MARKER = "\n  intel:\n"
+INTEL_SECRETS = "    secrets: [pg_ca, intel_pg_password, clickhouse_intelload_password, clickhouse_intelread_password]\n"
+INTEL_VOLUME = "      - intelstate:/var/lib/ostyr-intel\n"
+INTEL_FEEDS = "      - ./intel-feeds:/var/lib/ostyr-intel-feeds:ro\n"
+INTEL_USER = "    user: 61170:61170\n"
+INTEL_GRACE = "    stop_grace_period: 1500s\n"
+INTEL_MEMORY = "    mem_limit: 1g\n"
+
+
+def intel_mutant(old, new):
+    return lambda text: replace_in_whole_service(text, INTEL_MARKER, old, new)
+
+
+def intel_removed(text):
+    start = text.index(INTEL_MARKER)
+    return text[:start] + text[text.index("\n  passkeyenrol:\n", start) :]
+
+
+INTEL_MUTANTS = status_service_mutants("intel", 61170, 61178, INTEL_SECRETS, INTEL_VOLUME, "vulnstate")
+INTEL_MUTANTS["intel_cap_add"] = intel_mutant(INTEL_FEEDS, INTEL_FEEDS + "    cap_add: [SYS_ADMIN]\n")
+INTEL_MUTANTS["intel_publish"] = intel_mutant(INTEL_FEEDS, INTEL_FEEDS + '    ports:\n      - "0.0.0.0:7008:7008"\n')
+MUTANTS.update(INTEL_MUTANTS)
+MUTANTS.update(
+    {
+        "intel_uid_neighbour_unlisted": intel_mutant(INTEL_USER, INTEL_USER.replace("61170", "61171")),
+        "intel_feeds_writable": intel_mutant(INTEL_FEEDS, INTEL_FEEDS.replace(":ro", "")),
+        "intel_feeds_is_secrets": intel_mutant(INTEL_FEEDS, INTEL_FEEDS.replace("./intel-feeds", "./secrets")),
+        "intel_feeds_dropped": intel_mutant(INTEL_FEEDS, ""),
+        "intel_memory_dropped": intel_mutant(INTEL_MEMORY, ""),
+        "intel_memory_half": intel_mutant(INTEL_MEMORY, "    mem_limit: 512m\n"),
+        "intel_memory_thousandfold": intel_mutant(INTEL_MEMORY, "    mem_limit: 1000g\n"),
+        "vuln_memory_limited": lambda text: replace_in_whole_service(text, "\n  vuln:\n", VULN_USER, VULN_USER + INTEL_MEMORY),
+        "intel_stop_grace_under_the_rounds": intel_mutant(INTEL_GRACE, "    stop_grace_period: 1300s\n"),
+        "intel_stop_grace_thousandfold": intel_mutant(INTEL_GRACE, "    stop_grace_period: 1500000s\n"),
+        "intel_stop_grace_dropped": intel_mutant(INTEL_GRACE, ""),
+        "intel_max_age_thousandfold": intel_mutant(heartbeat_test_line("intel", 5100), heartbeat_test_line("intel", 5100000)),
+        "intel_max_age_raised": intel_mutant(heartbeat_test_line("intel", 5100), heartbeat_test_line("intel", 51000)),
+        "intel_loader_secret_dropped": intel_mutant(INTEL_SECRETS, INTEL_SECRETS.replace(" clickhouse_intelload_password,", "")),
+        "intel_secret_service_password": intel_mutant(INTEL_SECRETS, INTEL_SECRETS.replace("intel_pg_password", "pg_service_password")),
+        "intel_heartbeat_under_state": intel_mutant(INTEL_VOLUME, INTEL_VOLUME + "      - intelstate:/run/ostyr-heartbeat/state\n"),
+        "intel_postgres_wait_dropped": intel_mutant("      postgres:\n        condition: service_healthy\n", ""),
+        "intel_clickhouse_wait_dropped": intel_mutant("      clickhouse:\n        condition: service_healthy\n", ""),
+        "intel_chschema_wait_dropped": intel_mutant("      chschema:\n        condition: service_completed_successfully\n", ""),
+        "intel_on_relay_edge": intel_mutant("    sysctls:\n", "    networks:\n      relay_edge: {}\n    sysctls:\n"),
+        "intel_command_other_settings": intel_mutant('"/etc/ostyr/intel.yaml"]', '"/etc/ostyr/vuln.yaml"]'),
+        "intel_removed": intel_removed,
+        "vuln_gets_intel_feeds": lambda text: replace_in_whole_service(text, "\n  vuln:\n", VULN_VOLUME, VULN_VOLUME + INTEL_FEEDS),
     }
 )
 

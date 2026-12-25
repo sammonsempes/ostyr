@@ -10,3 +10,7 @@ pub type Batches = Arc<Mutex<Vec<usize>>>;
 
 
 pub type Entries = Arc<Mutex<Vec<NewEntry>>>;
+
+
+/// What the bus holds of one row: the subject, the payload and the ids of its header.
+pub type SentRow = (String, String, Vec<String>);

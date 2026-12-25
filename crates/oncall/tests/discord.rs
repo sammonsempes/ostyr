@@ -10,6 +10,7 @@ mod types;
 
 use oncall::channel::{check_discord_target, parse_channel, redacted_target, validate_channel};
 use oncall::error::TransportError;
+use oncall::event_time::notice_time;
 use oncall::limits::{DISCORD_BODY_LEN, DISCORD_ID_LEN, DISCORD_SUBJECT_LEN, DISCORD_TOKEN_LEN, MAX_SECRET_BYTES};
 use oncall::model::{AlertNotice, Channel, ChannelKind, Message};
 use oncall::render::render;
@@ -105,6 +106,10 @@ struct BigServer {
 }
 
 
+/// 2026-12-24 10:02 UTC.
+const EVENT_MICROS: i64 = 1_798_106_520_000_000;
+
+
 const SUPPRESS_EMBEDS: u64 = 4;
 
 
@@ -173,6 +178,8 @@ fn notice(name: &str, value: &str) -> AlertNotice {
         name: name.to_string(),
         labels: (0..LABEL_COUNT).map(|index| (format!("l{index:02}"), value.to_string())).collect(),
         annotations: BTreeMap::new(),
+        time: None,
+        text: None,
     }
 }
 
@@ -227,8 +234,12 @@ fn the_largest_rendered_message_stays_under_two_thousand_utf16_units() -> TestRe
     let special = "*".repeat(LABEL_VALUE_LEN);
     let astral = "\u{1F600}".repeat(LABEL_VALUE_LEN);
     [special, astral].iter().try_for_each(|text| -> TestResult {
-        let rendered = render(&notice(text, text), &channel(TARGET, Some(SECRET_FILE)))?;
+        let mut full = notice(text, text);
+        full.time = Some(notice_time("9999-12-31T23:59:59Z", EVENT_MICROS));
+        let rendered = render(&full, &channel(TARGET, Some(SECRET_FILE)))?;
         let content = content_of(&payload(ChannelKind::Discord, &rendered)?.body)?;
+        let time = "\nTime: 9999-12-31 23:59 UTC (seen at 2026-12-24 10:02 UTC) <t:253402300799:f>\n";
+        assert_eq!(content.matches(time).count(), 1);
         let count = units(&content);
         assert!(count <= UTF16_LIMIT);
         assert!(count > UTF16_LIMIT - DISCORD_BODY_LEN);

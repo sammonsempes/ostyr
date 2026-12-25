@@ -2,11 +2,11 @@ use crate::support::{LEN_TWO, TWO};
 use crate::types::TestResult;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::spool::line_limit;
-use agent_linux::exec_events::{timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
+use agent_linux::exec_events::{status_due, timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
 use agent_linux::file_events::{
     add_file_report, add_own_kernel, decoy_lost_line, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap, file_drain, file_hits,
-    file_line, file_lines, file_own_skipped, file_pending, file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text,
-    own_process, state_name, write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE,
+    file_line, file_lines, file_own_skipped, file_pending, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text, own_process,
+    state_name, write_health_status, DecoyLosses, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE,
     DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
 };
 use agent_linux::kill::INIT_PID_NAMESPACE_INODE;
@@ -739,16 +739,16 @@ fn the_status_carries_the_state_and_every_loss_count_and_is_due_on_a_change_or_o
     assert_eq!(losses.base.recursion_missed, SOME_LIMITED);
     let unconfirmed = FileHealth::default();
     let unavailable = health(FileState::Unavailable, Some(SOME_REASON));
-    assert!(file_status_due(&unconfirmed, None, None, 0));
-    assert!(file_status_due(&unavailable, Some(unconfirmed), Some(1), 1));
-    assert!(file_status_due(
+    assert!(status_due(&unconfirmed, None, None, 0));
+    assert!(status_due(&unavailable, Some(&unconfirmed), Some(1), 1));
+    assert!(status_due(
         &health(FileState::Unavailable, Some("Attach")),
-        Some(unavailable),
+        Some(&unavailable),
         Some(1),
         1
     ));
-    assert!(!file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS));
-    assert!(file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS + 1));
+    assert!(!status_due(&unavailable, Some(&unavailable), Some(1), STATUS_INTERVAL_SECONDS));
+    assert!(status_due(&unavailable, Some(&unavailable), Some(1), STATUS_INTERVAL_SECONDS + 1));
     let line: Value = serde_json::from_str(&file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp(), None))?;
     assert_eq!(at(&line, "/event/dataset"), DATASET_FILE_STATUS);
     assert_eq!(at(&line, "/ostyr/file_probe/state"), "unavailable");

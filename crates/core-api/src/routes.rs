@@ -17,6 +17,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use core_audit::log::can_write;
 use core_audit::model::Outcome;
 use core_auth::error::AuthError;
 use core_auth::limiter::{locked_until, source_key};
@@ -52,6 +53,13 @@ pub const REASON_INTERNAL: &str = "internal_error";
 pub const HEALTH_STATUS: &str = "ok";
 
 
+pub const AUDIT_HEALTH_PATH: &str = "/health/audit";
+
+
+/// What `GET /health/audit` answers with a 503: the audit log in use refused a write.
+pub const AUDIT_FAILED_STATUS: &str = "audit";
+
+
 pub const TOKEN_TYPE: &str = "Bearer";
 
 
@@ -74,6 +82,7 @@ pub const SENSITIVE_PUBLIC_RULE: Rule = Rule {
 #[openapi(
     paths(
         health_endpoint,
+        audit_health_endpoint,
         openapi_endpoint,
         login_endpoint,
         logout_endpoint,
@@ -107,6 +116,7 @@ pub fn route_key(method: &str, path: &str) -> String {
 pub fn core_access() -> AccessTable {
     [
         (route_key("GET", "/health"), PUBLIC_RULE),
+        (route_key("GET", AUDIT_HEALTH_PATH), PUBLIC_RULE),
         (
             route_key("GET", "/openapi.json"),
             Rule {
@@ -172,6 +182,7 @@ pub fn build_router(state: SharedState, extra: Router<SharedState>) -> Router {
         .layer(from_fn_with_state(state.clone(), guard))
         .layer(from_fn_with_state(state.clone(), limit))
         .route("/health", get(health_endpoint))
+        .route(AUDIT_HEALTH_PATH, get(audit_health_endpoint))
         .layer(from_fn_with_state(state.clone(), edge))
         .with_state(state)
 }
@@ -186,6 +197,24 @@ pub async fn health_endpoint() -> Json<HealthReply> {
     Json(HealthReply {
         status: HEALTH_STATUS.to_owned(),
     })
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/health/audit",
+    responses(
+        (status = 200, description = "No write has failed since the audit log was opened", body = HealthReply),
+        (status = 503, description = "A write of the audit log failed: every change is refused", body = HealthReply)
+    )
+)]
+pub async fn audit_health_endpoint(State(app): State<SharedState>) -> (StatusCode, Json<HealthReply>) {
+    let (code, status) = if can_write(&app.audit) {
+        (StatusCode::OK, HEALTH_STATUS)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, AUDIT_FAILED_STATUS)
+    };
+    (code, Json(HealthReply { status: status.to_owned() }))
 }
 
 

@@ -149,6 +149,7 @@ pub fn event_record(rule: &RetroRule, tenant: &str, event: &RetroEvent) -> Alert
         last_ms: event.event_ms,
         event_ids: vec![event.identity.clone()],
         dedupe: None,
+        agent_id: None,
     }
 }
 
@@ -167,6 +168,7 @@ pub fn loss_record(rule: &RetroRule, tenant: &str, start: i64, end: i64) -> Aler
         last_ms: end.saturating_mul(MILLIS_PER_SECOND),
         event_ids: vec![window_id],
         dedupe: None,
+        agent_id: None,
     }
 }
 

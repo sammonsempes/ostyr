@@ -4,7 +4,7 @@ use crate::exec_events::{now_text, with_host};
 use crate::model::{CommandSpec, PackageList, SensorSettings};
 use crate::packages::read_package_lines;
 use crate::spool::append_locked;
-use crate::types::{KillFn, PackageFuture, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
+use crate::types::{KillFn, PackageFuture, RunFn, RunFuture, SharedSensor, SharedSource, SpoolLock, UpdateFuture};
 use crate::updates::child_environment;
 use agent_channel::types::{ClockFn, PauseFn, SpawnFn};
 use core_audit::ecs::ECS_VERSION;
@@ -31,6 +31,16 @@ pub const SENSOR_NAME: &str = "tetragon";
 
 
 pub const UNIT_NAME: &str = "tetragon.service";
+
+
+pub const SENSOR_KIND: &str = "agent.sensor";
+
+
+pub const SENSOR_DATASET: &str = "ostyr.sensor";
+
+
+/// The word of a line about another daemon found at a later look; never a `SensorState`.
+pub const STATE_RESTARTED: &str = "restarted";
 
 
 pub const CREDENTIALS_CAP: u64 = 64;
@@ -65,6 +75,10 @@ pub const HOUR_SECONDS: u64 = 3_600;
 
 
 pub const MAX_EVENTS_PER_HOUR: usize = 60;
+
+
+/// Restart lines stop here, so that the last lines of the hour are left to the changes of state.
+pub const MAX_EVENTS_BEFORE_RESTART: usize = 50;
 
 
 pub const MAX_SUB_STATE_BYTES: usize = 32;
@@ -119,15 +133,16 @@ pub struct Progress {
 }
 
 
+/// `Unknown` carries the pid of a readable answer about a unit between two states: the last dead daemon while systemd waits to start it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
-    Unknown,
+    Unknown(Option<u32>),
     Down,
-    Up(Option<Progress>),
+    Up(u32, Option<Progress>),
 }
 
 
-/// Memory between ticks: times are monotonic seconds except `since` (wall); `reported` is what the server was last told.
+/// Memory between ticks: times are monotonic seconds except `since` (wall); `reported` is what the server was last told, `pid` the last daemon seen, `restarted_owed` a restart not told yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Supervisor {
     pub state: SensorState,
@@ -142,6 +157,8 @@ pub struct Supervisor {
     pub restarts: Vec<u64>,
     pub events: Vec<u64>,
     pub suppressed: u64,
+    pub pid: Option<u32>,
+    pub restarted_owed: bool,
 }
 
 
@@ -151,6 +168,7 @@ pub struct SensorEvent {
     pub previous: SensorState,
     pub since: u64,
     pub suppressed: u64,
+    pub restarted: bool,
 }
 
 
@@ -175,6 +193,7 @@ pub struct SensorEnv {
     pub run: RunFn,
     pub spawn: SpawnFn,
     pub host: Option<String>,
+    pub source: SharedSource,
 }
 
 
@@ -239,10 +258,10 @@ pub fn parse_show(text: &str) -> Result<Unit, SensorError> {
 /// An active unit without a main process counts as down.
 pub fn classify(unit: &Unit, progress: Option<Progress>) -> Observation {
     match unit.active {
-        ActiveState::Transitional => Observation::Unknown,
+        ActiveState::Transitional => Observation::Unknown((unit.pid != 0).then_some(unit.pid)),
         ActiveState::Down => Observation::Down,
         ActiveState::Active if unit.pid == 0 => Observation::Down,
-        ActiveState::Active => Observation::Up(progress),
+        ActiveState::Active => Observation::Up(unit.pid, progress),
     }
 }
 
@@ -446,22 +465,45 @@ pub async fn observe(env: &SensorEnv) -> Observation {
         }
         Err(error) => {
             tracing::warn!(%error, "sensor state unknown, the unit could not be read");
-            Observation::Unknown
+            Observation::Unknown(None)
         }
     }
 }
 
 
-/// The pure core of a tick: `now` is monotonic seconds, `wall` only fills `since`; events and restarts follow the crate rules.
-pub fn step(supervisor: &Supervisor, observation: &Observation, now: u64, wall: u64, settings: &SensorSettings) -> (Supervisor, Action) {
-    let (state, progress, progress_at) = match observation {
-        Observation::Unknown => (SensorState::Unknown, supervisor.progress, supervisor.progress_at),
-        Observation::Down => (SensorState::Stopped, None, None),
-        Observation::Up(current) => {
+/// Whether the daemon seen is another than the last one, while the state was and is known as running and the server was told no other: any other state is ended by its own `running` line.
+pub fn is_replaced(supervisor: &Supervisor, pid: Option<u32>, known: SensorState) -> bool {
+    supervisor.reported == SensorState::Running && supervisor.known == SensorState::Running && known == SensorState::Running && pid != supervisor.pid
+}
+
+
+/// The pure core of a tick: `now` is monotonic seconds, `wall` only fills `since`; events and restarts follow the crate rules; a restart of the daemon is owed a line only when `watched`.
+pub fn step(
+    supervisor: &Supervisor,
+    observation: &Observation,
+    now: u64,
+    wall: u64,
+    settings: &SensorSettings,
+    watched: bool,
+) -> (Supervisor, Action) {
+    let (state, progress, progress_at, pid) = match observation {
+        Observation::Unknown(found) => (
+            SensorState::Unknown,
+            supervisor.progress,
+            supervisor.progress_at,
+            found.or(supervisor.pid),
+        ),
+        Observation::Down => (SensorState::Stopped, None, None, supervisor.pid),
+        Observation::Up(found, current) => {
             let moved = supervisor.progress != *current;
             let at = if moved { now } else { supervisor.progress_at.unwrap_or(now) };
             let stalled = now.saturating_sub(at) >= settings.window_seconds;
-            (if stalled { SensorState::Stalled } else { SensorState::Running }, *current, Some(at))
+            (
+                if stalled { SensorState::Stalled } else { SensorState::Running },
+                *current,
+                Some(at),
+                Some(*found),
+            )
         }
     };
     let known = if state == SensorState::Unknown { supervisor.known } else { state };
@@ -484,8 +526,14 @@ pub fn step(supervisor: &Supervisor, observation: &Observation, now: u64, wall: 
     };
     let events = recent(&supervisor.events);
     let restarts = recent(&supervisor.restarts);
-    let emit = report.is_some() && events.len() < MAX_EVENTS_PER_HOUR;
-    let cut = report.is_some() && !emit && changed;
+    let room = events.len() < MAX_EVENTS_PER_HOUR;
+    let restart_room = events.len() < MAX_EVENTS_BEFORE_RESTART;
+    let state_sent = report.filter(|_| room);
+    let replaced = watched && is_replaced(supervisor, pid, known);
+    let restarted_owed = replaced || (watched && supervisor.restarted_owed);
+    let restarted_sent = restarted_owed && restart_room;
+    let emit = state_sent.is_some() || restarted_sent;
+    let cut = !emit && (replaced || (report.is_some() && changed));
     let synced = readable && !owed && known != supervisor.reported;
     let spaced = restarts
         .last()
@@ -497,22 +545,31 @@ pub fn step(supervisor: &Supervisor, observation: &Observation, now: u64, wall: 
     } else {
         wall
     };
-    let event = report.filter(|_| emit).map(|reported| SensorEvent {
-        state: reported,
+    let state_event = state_sent.map(|sent| SensorEvent {
+        state: sent,
         previous: supervisor.reported,
         since,
         suppressed: supervisor.suppressed,
+        restarted: false,
     });
+    let restarted_event = restarted_sent.then_some(SensorEvent {
+        state: SensorState::Running,
+        previous: SensorState::Running,
+        since: wall,
+        suppressed: supervisor.suppressed,
+        restarted: true,
+    });
+    let reported = match (state_sent, synced) {
+        (Some(sent), _) => sent,
+        (None, true) => known,
+        (None, false) => supervisor.reported,
+    };
     let next = Supervisor {
         state,
         known,
-        reported: match (event, synced) {
-            (Some(sent), _) => sent.state,
-            (None, true) => known,
-            (None, false) => supervisor.reported,
-        },
-        loud_unknown: match (event, synced) {
-            (Some(sent), _) => sent.state == SensorState::Unknown,
+        reported,
+        loud_unknown: match (state_sent, synced) {
+            (Some(sent), _) => sent == SensorState::Unknown,
             (None, true) => false,
             (None, false) => supervisor.loud_unknown,
         },
@@ -524,11 +581,13 @@ pub fn step(supervisor: &Supervisor, observation: &Observation, now: u64, wall: 
         restarts: restarts.into_iter().chain(restart.then_some(now)).collect(),
         events: events.into_iter().chain(emit.then_some(now)).collect(),
         suppressed: if emit { 0 } else { supervisor.suppressed + u64::from(cut) },
+        pid,
+        restarted_owed: restarted_owed && !restarted_sent && reported == SensorState::Running,
     };
     (
         next,
         Action {
-            event,
+            event: state_event.or(restarted_event),
             restart,
             suppressed: cut,
         },
@@ -578,7 +637,7 @@ pub fn credentials_event_line(reason: &str, timestamp: &str, host: Option<&str>)
         json!({
             "@timestamp": timestamp,
             "ecs": {"version": ECS_VERSION},
-            "event": {"kind": "agent.sensor"},
+            "event": {"kind": SENSOR_KIND},
             "agent": {"sensor": {"name": SENSOR_NAME, "state": CREDENTIALS_OFF, "reason": reason}},
         }),
         host,
@@ -610,16 +669,22 @@ pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
 }
 
 
-/// The ECS event of a transition (kind `agent.sensor`); the tenant is the channel identity's.
-pub fn sensor_event_line(event: &SensorEvent, timestamp: &str, host: Option<&str>) -> String {
+/// The ECS event of a transition or a restart (kind `agent.sensor`), with the fields a rule reads only when `watched`; the tenant is the channel identity's.
+pub fn sensor_event_line(event: &SensorEvent, timestamp: &str, host: Option<&str>, watched: bool) -> String {
+    let word = if event.restarted { STATE_RESTARTED } else { state_name(event.state) };
+    let fields = if watched {
+        json!({"kind": SENSOR_KIND, "category": ["host"], "type": ["info"], "dataset": SENSOR_DATASET, "action": format!("sensor_{word}")})
+    } else {
+        json!({"kind": SENSOR_KIND})
+    };
     with_host(
         json!({
             "@timestamp": timestamp,
             "ecs": {"version": ECS_VERSION},
-            "event": {"kind": "agent.sensor"},
+            "event": fields,
             "agent": {"sensor": {
                 "name": SENSOR_NAME,
-                "state": state_name(event.state),
+                "state": word,
                 "previous": state_name(event.previous),
                 "since": event.since,
                 "suppressed": event.suppressed,
@@ -691,7 +756,7 @@ pub async fn append_line(env: &SensorEnv, line: String) -> io::Result<bool> {
 }
 
 
-/// One tick: observe, decide, spool the event of a transition, restart while a restart is due.
+/// One tick: observe, decide, spool the event of a transition or a restart, restart while a restart is due; one snapshot says whether a `fim` plan is there.
 pub async fn tick(
     env: &SensorEnv,
     audit: &SharedAuditFn,
@@ -700,10 +765,11 @@ pub async fn tick(
     now: u64,
     wall: u64,
 ) -> Result<Supervisor, SourceError> {
+    let watched = env.source.load().fim.is_some();
     let observation = observe(env).await;
-    let (next, action) = step(&supervisor, &observation, now, wall, settings);
+    let (next, action) = step(&supervisor, &observation, now, wall, settings, watched);
     let spooled = match &action.event {
-        Some(event) => append_line(env, sensor_event_line(event, &now_text(), env.host.as_deref()))
+        Some(event) => append_line(env, sensor_event_line(event, &now_text(), env.host.as_deref(), watched))
             .await
             .inspect_err(|error| tracing::error!(%error, "sensor event not spooled, the agent stops"))?,
         None => true,
@@ -714,7 +780,7 @@ pub async fn tick(
             tracing::info!(state, previous, "sensor state changed");
         }
         if action.suppressed {
-            tracing::warn!(cap = MAX_EVENTS_PER_HOUR, "sensor event cut by the hourly cap and counted");
+            tracing::warn!("sensor event cut by the hourly cap and counted");
         }
         if action.restart {
             restart(env, audit, next.known).await;

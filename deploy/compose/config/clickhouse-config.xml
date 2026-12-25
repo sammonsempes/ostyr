@@ -17,6 +17,18 @@
             <description>native protocol over TLS, loopback, for the dictionary</description>
         </dictionary_tls>
     </protocols>
+    <query_masking_rules>
+        <rule>
+            <name>searched text that cannot be parsed</name>
+            <regexp>(?s)[Vv]alue .* cannot be parsed as String for query parameter 'text'.*</regexp>
+            <replace>value '***' cannot be parsed as String for query parameter 'text' ***</replace>
+        </rule>
+        <rule>
+            <name>searched text of the events page</name>
+            <regexp>(?s)positionCaseInsensitive\(.*</regexp>
+            <replace>positionCaseInsensitive(***</replace>
+        </rule>
+    </query_masking_rules>
     <remote_url_allow_hosts>
         <host>127.0.0.1:9440</host>
     </remote_url_allow_hosts>

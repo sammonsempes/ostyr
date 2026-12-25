@@ -245,3 +245,168 @@ fn the_page_without_a_script_speaks_both_languages_and_holds_no_inline_code() ->
     }
     Ok(())
 }
+
+
+const HEAD: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ostyr</title>
+</head>
+"#;
+
+
+/// The parts of the script that no test can run, as text: a change here needs a new proof in a browser.
+const PARTS: [(&str, &str); 7] = [
+    (
+        "the link grammar",
+        r#"  var LINK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.[A-Za-z0-9_-]{43}$/;
+"#,
+    ),
+    (
+        "the larger of two clocks",
+        r#"  function elapsedSeconds() {
+    return Math.max(Date.now() - pressedWall, window.performance.now() - pressedSteady) / 1000;
+  }
+"#,
+    ),
+    (
+        "the calls without cookies or referrer",
+        r#"  function post(path, body) {
+    return window.fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      body: body,
+    });
+  }
+"#,
+    ),
+    (
+        "the end of a finish",
+        r#"    ceremony = null;
+    return post("/enrol/finish", body).then(
+      function (response) {
+        end(causeOf("finish", response.status));
+      },
+      function () {
+        end(causeOf("finish", "none"));
+      }
+    );
+  }
+"#,
+    ),
+    (
+        "the new try and its limit",
+        r#"  function refused(error) {
+    var key = causeOf("create", error.name);
+    if (key === "cancelled" && elapsedSeconds() < RETRY_SECONDS) {
+      status.textContent = texts.cancelled;
+      button.disabled = false;
+    } else {
+      end(key === "cancelled" ? "late" : key);
+    }
+  }
+  function prompt() {
+    var elapsed = elapsedSeconds();
+    if (elapsed >= RETRY_SECONDS) {
+      end("late");
+      return null;
+    }
+    ceremony.options.timeout = Math.min(ceremony.options.timeout, Math.floor((PROMPT_SECONDS - elapsed) * 1000));
+    status.textContent = texts.waiting;
+    return window.navigator.credentials.create({ publicKey: ceremony.options }).then(finish, refused);
+  }
+"#,
+    ),
+    (
+        "the start of a press",
+        r#"  function start() {
+    var split = fragment.lastIndexOf(".");
+    var body = JSON.stringify({ tenant: fragment.slice(0, split), code: fragment.slice(split + 1) });
+    fragment = "";
+    pressedWall = Date.now();
+    pressedSteady = window.performance.now();
+    status.textContent = texts.waiting;
+    return post("/enrol/start", body).then(
+      function (response) {
+        return response.status === 200 ? response.json().then(begin) : end(causeOf("start", response.status));
+      },
+      function () {
+        end(causeOf("start", "none"));
+      }
+    );
+  }
+"#,
+    ),
+    (
+        "the opening of the page",
+        r#"  window.history.replaceState(null, "", window.location.pathname);
+  window.addEventListener("hashchange", function () {
+    window.location.reload();
+  });
+  document.documentElement.lang = language;
+  document.title = texts.heading;
+  document.getElementById("heading").textContent = texts.heading;
+  button.textContent = texts.button;
+  button.addEventListener("click", function () {
+    button.disabled = true;
+    Promise.resolve(ceremony === null ? start() : prompt()).catch(function () {
+      end("other");
+    });
+  });
+  if (!LINK.test(fragment)) {
+    end("badLink");
+  } else if (!window.PublicKeyCredential) {
+    end("noPasskeys");
+  } else {
+    status.textContent = texts.intro;
+    button.hidden = false;
+  }
+})();
+"#,
+    ),
+];
+
+
+#[test]
+fn the_head_of_the_page_is_the_agreed_one() -> Result<(), Box<dyn Error>> {
+    let (head, _) = PAGE_HTML.split_once("<body>").ok_or("no body")?;
+    assert_eq!(head, HEAD);
+    Ok(())
+}
+
+
+#[test]
+fn the_parts_proved_in_a_browser_are_unchanged() -> Result<(), Box<dyn Error>> {
+    for (name, part) in PARTS {
+        assert_eq!(PAGE_SCRIPT.matches(part).count(), 1, "{name}");
+    }
+    Ok(())
+}
+
+
+/// The code leaves the address, a new link reloads the page, and nothing goes to another page or starts by itself.
+#[test]
+fn the_script_uses_the_address_three_times_and_starts_once() -> Result<(), Box<dyn Error>> {
+    let lines = |word: &str| -> Vec<&str> { PAGE_SCRIPT.lines().map(str::trim).filter(|line| line.contains(word)).collect() };
+    assert_eq!(
+        lines("location"),
+        [
+            "var fragment = window.location.hash.slice(1);",
+            "window.history.replaceState(null, \"\", window.location.pathname);",
+            "window.location.reload();",
+        ]
+    );
+    assert_eq!(
+        lines("start()"),
+        [
+            "function start() {",
+            "Promise.resolve(ceremony === null ? start() : prompt()).catch(function () {",
+        ]
+    );
+    assert_eq!(lines("end(\"done\")"), Vec::<&str>::new());
+    Ok(())
+}

@@ -5,7 +5,7 @@ use siem_ingest::dead::{
 };
 use siem_ingest::model::{DeadGroups, DeadLetterClass, LoopReport};
 use siem_ingest::parse::check_message;
-use siem_ingest::pipeline::POISON_REASON;
+use siem_ingest::pipeline::{POISON_GROUP_REASON, POISON_REASON};
 use siem_ingest::tenant::{dead_letter_subject, dead_letter_token, INVALID_TENANT_TOKEN};
 use std::error::Error;
 use time::OffsetDateTime;
@@ -42,6 +42,7 @@ fn every_class_has_a_fixed_text() -> Result<(), Box<dyn Error>> {
     assert_eq!(class_text(&DeadLetterClass::Oversize), "oversize");
     assert_eq!(class_text(&DeadLetterClass::NotEcs(Category::Syntax)), "not_ecs:Syntax");
     assert_eq!(class_text(&DeadLetterClass::Poison), "poison");
+    assert_eq!(class_text(&DeadLetterClass::PoisonGroup), "poison_group");
     assert_eq!(
         class_text(&DeadLetterClass::Identity("bad_agent_id".to_owned())),
         "identity_unusable:bad_agent_id"
@@ -61,6 +62,7 @@ fn the_class_of_a_reason_comes_from_what_check_message_wrote() -> Result<(), Box
     assert_eq!(class_of_reason(&reason_of(b"{}", LARGE_CAP)?), DeadLetterClass::NotEcs(Category::Data));
     assert_eq!(class_of_reason(&reason_of(b"0123456789", SMALL_CAP)?), DeadLetterClass::Oversize);
     assert_eq!(class_of_reason(POISON_REASON), DeadLetterClass::Poison);
+    assert_eq!(class_of_reason(POISON_GROUP_REASON), DeadLetterClass::PoisonGroup);
     assert_eq!(class_of_reason("anything else"), DeadLetterClass::Other);
     assert_eq!(category_of("Io error at line 1"), Category::Io);
     Ok(())

@@ -3,14 +3,15 @@
 use crate::limits::{LIST_ENTRIES_MAX, MICROS_PER_SECOND, NANOS_PER_MICRO, SELFCHECK_CALLS, SELFCHECK_SECONDS};
 use crate::recorded::read_recorded;
 use crate::settings::EnrolSettings;
-use crate::zitadel::{bearer, transmit, Call, ZitadelTarget};
+use crate::zitadel::{bearer, exchange, Call, ZitadelTarget};
 use core_api::zitadel_login::CALL_DEADLINE_SECONDS;
 use core_config::rfc3339::{parse_rfc3339, Rfc3339Refusals};
-use openidconnect::http::Method;
+use openidconnect::http::{Method, StatusCode};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -29,10 +30,12 @@ pub struct Recorded {
 }
 
 
-/// Why the credentials are not the recorded ones; the order of the variants is the order the verdict tests them in.
+/// Why the credentials are not known to be the recorded ones: no answer, a refused one, an unreadable file of this service, then the changes in the order they are tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     Unavailable,
+    Refused,
+    FilesUnreadable,
     UserMismatch,
     SecretPresent,
     KeyPresent,
@@ -66,7 +69,7 @@ pub struct Checked {
 }
 
 
-/// One alert still to store for one tenant: the transition it reports and the check that saw it.
+/// One alert still to store for one tenant: the reason it reports and the first check that gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAlert {
     pub tenant: String,
@@ -76,10 +79,22 @@ pub struct PendingAlert {
 }
 
 
+/// The checks in a row that gave one same reason, and the time of the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub reason: Reason,
+    pub checks: u32,
+    pub since_micros: u64,
+}
+
+
+/// `told` holds each reason told since the last healthy check once, so at most as many as `Reason` has.
 #[derive(Debug, Default)]
 pub struct CheckState {
     pub last: Option<Checked>,
     pub pending: Vec<PendingAlert>,
+    pub run: Option<Run>,
+    pub told: Vec<Reason>,
 }
 
 
@@ -93,12 +108,12 @@ pub struct SelfCheck {
 }
 
 
-/// The raw bodies of the three replies; `None` is a transport failure, a refusal or an over-cap body.
-#[derive(Debug, Default)]
+/// The raw bodies of the three replies, or why there is none.
+#[derive(Debug)]
 pub struct Replies {
-    pub pats: Option<Vec<u8>>,
-    pub keys: Option<Vec<u8>>,
-    pub user: Option<Vec<u8>>,
+    pub pats: Result<Vec<u8>, Reason>,
+    pub keys: Result<Vec<u8>, Reason>,
+    pub user: Result<Vec<u8>, Reason>,
 }
 
 
@@ -177,6 +192,8 @@ pub fn locked<Value>(mutex: &Mutex<Value>) -> MutexGuard<'_, Value> {
 pub fn reason_word(reason: Reason) -> &'static str {
     match reason {
         Reason::Unavailable => "unavailable",
+        Reason::Refused => "refused",
+        Reason::FilesUnreadable => "files_unreadable",
         Reason::UserMismatch => "user_mismatch",
         Reason::SecretPresent => "secret_present",
         Reason::KeyPresent => "key_present",
@@ -276,6 +293,14 @@ pub fn has_entries(listed: &Listed) -> bool {
 }
 
 
+pub fn has_extra(listed: &Listed) -> bool {
+    match listed {
+        Listed::Over => true,
+        Listed::Entries(entries) => entries.len() > 1,
+    }
+}
+
+
 /// The recorded token is the only entry and unexpired.
 pub fn token_verdict(pats: &Listed, recorded: &Recorded, now_seconds: i64) -> Verdict {
     match pats {
@@ -306,14 +331,42 @@ pub fn judge(lists: (&Listed, &Listed), user: &UserFacts, recorded: &Recorded, n
 }
 
 
-/// The verdict of three replies; a reply that is absent, refused or not the expected shape is `Drift(Unavailable)`.
+/// What a reply says; a reply that is not the expected shape is `Refused`, never an outage.
+pub fn facts_of<Facts>(reply: &Result<Vec<u8>, Reason>, parse: fn(&[u8]) -> Option<Facts>) -> Result<Facts, Reason> {
+    reply
+        .as_deref()
+        .map_err(|reason| *reason)
+        .and_then(|body| parse(body).ok_or(Reason::Refused))
+}
+
+
+/// A secret, a key or an extra token that a reply shows although another reply is missing, in the order of `judge`.
+pub fn seen_in_part(pats: Option<&Listed>, keys: Option<&Listed>, user: Option<&UserFacts>) -> Option<Reason> {
+    if user.is_some_and(|facts| facts.has_secret) {
+        Some(Reason::SecretPresent)
+    } else if keys.is_some_and(has_entries) {
+        Some(Reason::KeyPresent)
+    } else if pats.is_some_and(has_extra) {
+        Some(Reason::ExtraToken)
+    } else {
+        None
+    }
+}
+
+
+/// The verdict of three replies; with one missing: what the others show, else a refusal, else `Drift(Unavailable)`.
 pub fn verdict_of(replies: &Replies, recorded: &Recorded, now_seconds: i64) -> Verdict {
-    let pats = replies.pats.as_deref().and_then(parse_listing);
-    let keys = replies.keys.as_deref().and_then(parse_listing);
-    let user = replies.user.as_deref().and_then(parse_user);
+    let pats = facts_of(&replies.pats, parse_listing);
+    let keys = facts_of(&replies.keys, parse_listing);
+    let user = facts_of(&replies.user, parse_user);
     match (pats, keys, user) {
-        (Some(pat_list), Some(key_list), Some(facts)) => judge((&pat_list, &key_list), &facts, recorded, now_seconds),
-        _ => Verdict::Drift(Reason::Unavailable),
+        (Ok(pat_list), Ok(key_list), Ok(facts)) => judge((&pat_list, &key_list), &facts, recorded, now_seconds),
+        (some_pats, some_keys, some_user) => {
+            let shown = seen_in_part(some_pats.as_ref().ok(), some_keys.as_ref().ok(), some_user.as_ref().ok());
+            let missing = [some_pats.err(), some_keys.err(), some_user.err()];
+            let loudest = missing.into_iter().flatten().find(|reason| *reason != Reason::Unavailable);
+            Verdict::Drift(shown.or(loudest).unwrap_or(Reason::Unavailable))
+        }
     }
 }
 
@@ -337,20 +390,39 @@ pub fn user_call(origin: &str, user_id: &str) -> Call {
 }
 
 
-/// One call; only a 200-class answer under the reply cap gives its body, anything else is `None` and one fixed log line.
-pub fn read_call(target: &ZitadelTarget, token: &SecretString, call: Call) -> Option<Vec<u8>> {
-    let reply = transmit(target, token, call).ok()?;
-    if reply.status().is_success() {
-        Some(reply.body().clone())
+/// 429 and 5xx are what a stopped or starting Zitadel gives; any other status is a refusal.
+pub fn status_reason(status: StatusCode) -> Reason {
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Reason::Unavailable
     } else {
-        let status = reply.status().as_u16();
-        tracing::warn!(status, "enrolment credential check call refused");
-        None
+        Reason::Refused
     }
 }
 
 
-/// The three calls with the enrolment token itself; no token gives three absent replies.
+/// No connection or no answer in time is an outage; a body that is cut or over the cap, and anything unknown, is a refusal.
+pub fn transport_reason(kind: ErrorKind) -> Reason {
+    match kind {
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::TimedOut => Reason::Unavailable,
+        _ => Reason::Refused,
+    }
+}
+
+
+/// One call; only a 200-class answer under the reply cap gives its body, anything else its reason and one fixed log line.
+pub fn read_call(target: &ZitadelTarget, token: &SecretString, call: Call) -> Result<Vec<u8>, Reason> {
+    let reply = exchange(target, token, call).map_err(|error| transport_reason(error.kind()))?;
+    if reply.status().is_success() {
+        Ok(reply.body().clone())
+    } else {
+        let status = reply.status().as_u16();
+        tracing::warn!(status, "enrolment credential check call refused");
+        Err(status_reason(reply.status()))
+    }
+}
+
+
+/// The three calls with the enrolment token itself; without a token no call is made.
 pub fn fetch_replies(target: &ZitadelTarget, recorded: &Recorded) -> Replies {
     match bearer(target) {
         Ok(token) => Replies {
@@ -358,7 +430,11 @@ pub fn fetch_replies(target: &ZitadelTarget, recorded: &Recorded) -> Replies {
             keys: read_call(target, &token, search_call(target.origin, "keys", &recorded.user_id)),
             user: read_call(target, &token, user_call(target.origin, &recorded.user_id)),
         },
-        Err(_fault) => Replies::default(),
+        Err(_fault) => Replies {
+            pats: Err(Reason::FilesUnreadable),
+            keys: Err(Reason::FilesUnreadable),
+            user: Err(Reason::FilesUnreadable),
+        },
     }
 }
 

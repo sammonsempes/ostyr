@@ -357,10 +357,7 @@ fn an_unwritable_audit_path_is_refused_at_start() -> TestResult {
     let text = fs::read_to_string(&settings_file)?;
     let hole = dir.path().join("no-such-dir/audit.log").display().to_string();
     fs::write(&settings_file, text.replace(&dir.path().join("audit.log").display().to_string(), &hole))?;
-    let output = run_to_end(&[&settings_file])?;
-    assert!(!output.status.success());
-    assert!(!output.stderr.is_empty());
-    Ok(())
+    refused_with(&run_to_end(&[&settings_file])?, "audit I/O failed")
 }
 
 

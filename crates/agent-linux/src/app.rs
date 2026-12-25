@@ -428,6 +428,7 @@ pub async fn run_linux_with(
         run,
         spawn,
         host: host.clone(),
+        source: Arc::clone(&shared),
     };
     let sensor_audit = shared_log_audit(&log);
     let sensor = Box::pin(async {
@@ -448,6 +449,7 @@ pub async fn run_linux_with(
     consume_marker(&stop_env, &state, rustix::process::geteuid().as_raw())?;
     let canary = CanaryEnv {
         target: open_canary(&state, &file.cursor_file),
+        fallback: file.cursor_file.parent().map(|directory| directory.join(".")),
         spawn: spawn_touch,
     };
     let admin_state = StateDir {
@@ -721,6 +723,7 @@ pub async fn run_linux_with(
         tenant: agent.tenant.clone(),
         probe,
         spawn: spawn_thread,
+        worker: spawn,
         canary,
         decoys: DecoyEnv {
             settings: Arc::clone(&exec_probe_settings),

@@ -1,4 +1,5 @@
-use crate::model::RepairCounts;
+use crate::dates::write_dates;
+use crate::model::{Document, RepairCounts};
 use crate::range::COLUMNS;
 use serde_json::{Map, Value};
 use siem_schema::column::{Column, ColumnType};
@@ -87,26 +88,35 @@ pub fn pad_group(row: &mut Map<String, Value>, group: &[String]) -> bool {
 }
 
 
-/// A time as ClickHouse reads it exactly: seconds since 1970 as a JSON number, to the millisecond at or before it.
-pub fn seconds_value(time: OffsetDateTime) -> Value {
-    let millis = time.unix_timestamp_nanos().div_euclid(NANOS_PER_MILLI);
+/// Nanoseconds since 1970 as ClickHouse reads a time exactly: seconds as a JSON number, to the millisecond at or before it.
+pub fn seconds_value(nanos: i128) -> Value {
+    let millis = nanos.div_euclid(NANOS_PER_MILLI);
     Value::from(millis as f64 / MILLIS_PER_SECOND)
+}
+
+
+/// The instant an RFC 3339 text names, in nanoseconds since 1970; none for any other value.
+pub fn read_time(value: &Value) -> Option<i128> {
+    value
+        .as_str()
+        .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok())
+        .map(OffsetDateTime::unix_timestamp_nanos)
 }
 
 
 /// A time column of the payload keeps an RFC 3339 text, as seconds; anything else leaves the row, true unless it was `null` or absent.
 pub fn repair_time(row: &mut Map<String, Value>, name: &str) -> bool {
     let held = row.remove(name).unwrap_or(Value::Null);
-    let parsed = held.as_str().and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
-    if let Some(time) = parsed {
-        row.insert(name.to_owned(), seconds_value(time));
+    let parsed = read_time(&held);
+    if let Some(nanos) = parsed {
+        row.insert(name.to_owned(), seconds_value(nanos));
     }
     parsed.is_none() && !held.is_null()
 }
 
 
-/// Puts a stripped row in the shape of the events table; `timestamp` is the time the admission judged, so no other writing of it is read again.
-pub fn repair_row(row: &mut Map<String, Value>, timestamp: OffsetDateTime) -> RepairCounts {
+/// Puts a stripped row in the shape of the events table; its dates come from the document the admission judged, so no other writing of them is read again.
+pub fn repair_row(row: &mut Map<String, Value>, document: &Document) -> RepairCounts {
     let listed = ARRAY_GROUPS.iter().flatten().filter(|name| wrap_lone(row, name)).count();
     let padded = ARRAY_GROUPS.iter().filter(|group| pad_group(row, group)).count();
     let times_removed = COLUMNS
@@ -114,7 +124,7 @@ pub fn repair_row(row: &mut Map<String, Value>, timestamp: OffsetDateTime) -> Re
         .filter(|column| column.column_type == ColumnType::Timestamp && column.name != TIMESTAMP_COLUMN)
         .filter(|column| repair_time(row, &column.name))
         .count();
-    row.insert(TIMESTAMP_COLUMN.to_owned(), seconds_value(timestamp));
+    write_dates(row, document);
     RepairCounts {
         listed,
         padded: usize::from(padded > 0),

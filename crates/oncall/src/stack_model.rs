@@ -1,6 +1,6 @@
 use crate::error::FileFault;
 use crate::limits::{NOT_SERVING_AFTER_SECONDS, REPEAT_AFTER_SECONDS, SETTLED_AFTER_SECONDS, UNHEALTHY_AFTER_SECONDS};
-use crate::types::StackRecords;
+use crate::types::{FreeFn, StackRecords};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -66,6 +66,26 @@ pub struct WatchedFile {
 }
 
 
+/// A local disk, named by a path on it, and the free bytes under which it is reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchedDisk {
+    pub name: String,
+    pub path: String,
+    pub min_free_bytes: u64,
+}
+
+
+/// One watched disk as this run sees it: its free bytes, or why they could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskView {
+    pub name: String,
+    pub path: String,
+    pub min_free_bytes: u64,
+    pub free: Result<u64, FileFault>,
+}
+
+
 /// One watched file as this run sees it; `fault` is `None` when its last success is recent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileView {
@@ -80,6 +100,7 @@ pub struct FileView {
 pub struct StackView {
     pub docker: Option<Parsed>,
     pub settings_refused: bool,
+    pub disks: Vec<DiskView>,
     pub files: Vec<FileView>,
 }
 
@@ -95,6 +116,9 @@ pub struct StackSettings {
     pub repeat_after_seconds: u64,
     #[serde(default)]
     pub ca_file: Option<String>,
+    /// Local disks only: the read of a dead network mount blocks, and `TimeoutStartSec` then ends the run before it tells anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<WatchedDisk>,
     /// Always the last field: `stack-watch.sh` reads `"accepted":{"expected":["` in the state file.
     #[serde(default)]
     pub files: Vec<WatchedFile>,
@@ -111,6 +135,7 @@ impl Default for StackSettings {
             settled_after_seconds: SETTLED_AFTER_SECONDS,
             repeat_after_seconds: REPEAT_AFTER_SECONDS,
             ca_file: None,
+            disks: Vec::new(),
             files: Vec::new(),
         }
     }
@@ -143,6 +168,8 @@ pub enum Cause {
     SettingsRefused,
     FileOld,
     FileUnread,
+    DiskLow,
+    DiskUnread,
 }
 
 
@@ -188,11 +215,12 @@ pub struct StackState {
 }
 
 
-/// The programs that read Docker and the seconds one command gets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How a run reads the host: the programs that read Docker, the seconds one command gets and the reader of the free space.
+#[derive(Debug, Clone)]
 pub struct Tools {
     pub timeout: PathBuf,
     pub docker: PathBuf,
     pub limit_seconds: u64,
     pub kill_after_seconds: u64,
+    pub free_space: FreeFn,
 }

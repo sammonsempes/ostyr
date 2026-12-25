@@ -1,6 +1,7 @@
 use crate::error::SinkError;
 use crate::model::{
     AlertRecord, AlertStore, FileStore, MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_FIELD_CHARS, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
+    SHARES_PER_BATCH,
 };
 use crate::pg::pg_commit;
 use crate::types::{AlertSyncFn, AlertWriter, RenameFn, RotateFn, SyncDirFn};
@@ -154,7 +155,7 @@ pub fn open_alert_store(path: &Path, max_stored: usize, keep: usize) -> Result<A
         path: path.to_path_buf(),
         source,
     })?;
-    let id_cap = max_stored.saturating_add(MAX_ALERTS_PER_BATCH);
+    let id_cap = max_stored.saturating_add(MAX_ALERTS_PER_BATCH * SHARES_PER_BATCH);
     let seen = load_seen(&mut BufReader::new(&file), MAX_ALERT_LINE_BYTES, id_cap)?;
     let damaged = file.metadata().map_err(SinkError::Read)?.len() > 0;
     let output = output_of(file).map_err(SinkError::Write)?;
@@ -208,6 +209,7 @@ pub fn bound_record(record: &AlertRecord) -> AlertRecord {
         last_ms: record.last_ms,
         event_ids,
         dedupe: record.dedupe.clone(),
+        agent_id: record.agent_id.clone(),
     }
 }
 

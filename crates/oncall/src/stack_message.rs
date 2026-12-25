@@ -2,7 +2,7 @@ use crate::limits::{DISCORD_BODY_LEN, SECONDS_PER_MINUTE};
 use crate::model::Message;
 use crate::render::escape_markdown;
 use crate::stack_judge::file_record;
-use crate::stack_model::{Cause, FileView, Problem};
+use crate::stack_model::{Cause, DiskView, Problem, StackView};
 
 
 /// Last line of a message that names a problem: a restart can roll a migration back.
@@ -34,18 +34,34 @@ pub fn problem_line(problem: &Problem) -> String {
         Cause::LinesRefused => format!("{name}: a container line could not be read for {minutes} min"),
         Cause::FileOld => format!("{name}: its last success has been too old for {minutes} min"),
         Cause::FileUnread => format!("{name}: its file is absent or cannot be trusted for {minutes} min"),
+        Cause::DiskLow => format!("{name}: less free space than its limit for {minutes} min"),
+        Cause::DiskUnread => format!("{name}: its free space cannot be read for {minutes} min"),
         Cause::SettingsRefused => format!("{name}: the settings file is refused for {minutes} min"),
     }
 }
 
 
-/// The line of the journal: a file has its path and its fault there, and never in the message.
-pub fn journal_line(problem: &Problem, files: &[FileView]) -> String {
+pub fn disk_detail(disk: &DiskView) -> String {
+    let limit = disk.min_free_bytes;
+    match disk.free {
+        Ok(free) => format!("{}: {free} bytes free, its limit is {limit}", disk.path),
+        Err(fault) => format!("{}: {fault}", disk.path),
+    }
+}
+
+
+/// The line of the journal: a disk or a file has its path and what was read there, and never in the message.
+pub fn journal_line(problem: &Problem, view: &StackView) -> String {
     let line = problem_line(problem);
-    files
+    let disks = view.disks.iter().map(|disk| (&disk.name, Some(disk_detail(disk))));
+    let files = view
+        .files
         .iter()
-        .filter(|file| file_record(&file.name) == problem.name)
-        .find_map(|file| file.fault.map(|fault| format!("{line}, {}: {fault}", file.path)))
+        .map(|file| (&file.name, file.fault.map(|fault| format!("{}: {fault}", file.path))));
+    disks
+        .chain(files)
+        .filter(|(name, _)| file_record(name) == problem.name)
+        .find_map(|(_, detail)| detail.map(|text| format!("{line}, {text}")))
         .unwrap_or(line)
 }
 

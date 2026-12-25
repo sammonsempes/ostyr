@@ -228,12 +228,32 @@ pub struct Channel {
 }
 
 
+/// When the event happened, by its own source: a moment, a day alone, or a text that is neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventTime {
+    At(DateTime<Utc>),
+    Day(NaiveDate),
+    Unknown,
+}
+
+
+/// `seen` is when the platform raised the alert, present only when it is far from the time of the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeTime {
+    pub event: EventTime,
+    pub seen: Option<DateTime<Utc>>,
+}
+
+
+/// `text` is the whole body of a notice that is not about one alert; without it the labels and annotations are. `time` goes before either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertNotice {
     pub tenant: String,
     pub name: String,
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
+    pub time: Option<NoticeTime>,
+    pub text: Option<String>,
 }
 
 

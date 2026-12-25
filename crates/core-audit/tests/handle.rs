@@ -9,8 +9,8 @@ use core_audit::cli::sample_entry;
 use core_audit::cli::{export_file, verify_file};
 use core_audit::error::AuditError;
 use core_audit::log::{
-    append_declared, check_private, create_new, handle_facts, judge_handle, log_cleanup_failure, open_file_log, open_file_log_with, open_read_with,
-    open_with, owner_only, HandleFacts, Opener, SYSTEM_OPENER,
+    append_declared, check_private, continue_locked_log, create_new, handle_facts, judge_handle, log_cleanup_failure, open_checked, open_file_log,
+    open_file_log_with, open_read_with, open_with, owner_only, HandleFacts, Opener, SYSTEM_OPENER,
 };
 use core_audit::torn::{lock_shared, log_cut_back_failure, log_kept_copy, refuse_repair};
 use core_audit::verify::{empty_scan, verify_capped, MAX_RECORD_BYTES};
@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{BufReader, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tempfile::tempdir;
@@ -226,30 +226,52 @@ fn a_real_terabyte_file_opens_and_verifies() -> TestResult {
 }
 
 
-#[test]
-fn a_cut_end_beyond_a_terabyte_is_moved_aside_at_its_own_offset() -> TestResult {
-    let dir = tempdir()?;
-    let seed = dir.path().join("seed.log");
+/// A log whose three records and cut end begin at `SPARSE_OFFSET`, and the length of its records.
+fn cut_beyond_a_terabyte(directory: &Path) -> Result<(PathBuf, usize), Box<dyn std::error::Error>> {
+    let seed = directory.join("seed.log");
     let log = open_file_log(&seed)?;
     (0..THREE_RECORDS).try_for_each(|index| append_declared(&log, sample_entry(index), &["name"]).map(|_| ()))?;
     drop(log);
     let records = fs::read(&seed)?;
-    let sparse = dir.path().join("sparse.log");
+    let sparse = directory.join("sparse.log");
     drop(open_file_log(&sparse)?);
     let mut handle = fs::OpenOptions::new().write(true).open(&sparse)?;
     handle.seek(SeekFrom::Start(SPARSE_OFFSET))?;
     handle.write_all(&records)?;
     handle.write_all(b"cut")?;
-    drop(handle);
-    drop(open_file_log_with(&sparse, &SEEK_OPENER)?);
-    let report = core_audit::verify::verify(BufReader::new(open_read_with(&sparse, &SEEK_OPENER)?), None)?;
+    Ok((sparse, records.len()))
+}
+
+
+fn check_moved_at_its_offset(directory: &Path, sparse: &Path, length: usize) -> TestResult {
+    let report = core_audit::verify::verify(BufReader::new(open_read_with(sparse, &SEEK_OPENER)?), None)?;
     assert_eq!(report.records, THREE_RECORDS + 1);
-    let prefix = format!("sparse.log.torn-{}-", SPARSE_OFFSET + records.len() as u64);
-    let names = fs::read_dir(dir.path())?
+    let prefix = format!("sparse.log.torn-{}-", SPARSE_OFFSET + length as u64);
+    let names = fs::read_dir(directory)?
         .map(|entry| entry.map(|held| held.file_name().to_string_lossy().into_owned()))
         .collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(names.iter().filter(|name| name.starts_with(&prefix)).count(), 1, "{names:?}");
     Ok(())
+}
+
+
+#[test]
+fn a_cut_end_beyond_a_terabyte_is_moved_aside_at_its_own_offset() -> TestResult {
+    let dir = tempdir()?;
+    let (sparse, length) = cut_beyond_a_terabyte(dir.path())?;
+    drop(open_file_log_with(&sparse, &SEEK_OPENER)?);
+    check_moved_at_its_offset(dir.path(), &sparse, length)
+}
+
+
+#[test]
+fn a_locked_log_cut_beyond_a_terabyte_is_moved_aside_at_its_own_offset() -> TestResult {
+    let dir = tempdir()?;
+    let (sparse, length) = cut_beyond_a_terabyte(dir.path())?;
+    let held = open_checked(&sparse, &SEEK_OPENER)?;
+    held.try_lock()?;
+    drop(continue_locked_log(&sparse, held)?);
+    check_moved_at_its_offset(dir.path(), &sparse, length)
 }
 
 

@@ -284,8 +284,16 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
     )
     .await?;
     assert_eq!((totals.polls, totals.spooled, totals.agent_runs), (TWO, TWO, 0));
+    wait_for_text(dir.path().join("spool"), "ostyr.exec_probe.status").await?;
     let spooled = lines(&dir.path().join("spool"))?;
-    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + 1);
+    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + LEN_TWO);
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("ostyr.exec_probe.status") && line.contains("disabled"))
+            .count(),
+        1
+    );
     assert_eq!(
         spooled
             .iter()
@@ -485,6 +493,117 @@ async fn the_running_agent_tells_a_line_it_could_not_read_on_the_injected_clock(
         .all(|line| line.contains(&hosted) && line.contains("\"policy\":\"line_too_long\"")));
     let spooled = fs::read_to_string(dir.path().join("spool"))?;
     assert!(spooled.starts_with(EARLIER_LINES));
+    Ok(())
+}
+
+
+/// The file of the one test that uses the double below: one line for each look.
+static LOOKS: OnceLock<PathBuf> = OnceLock::new();
+
+
+/// A daemon that is another process at each look.
+fn unit_restarted_before_each_look(_program: PathBuf, arguments: Vec<String>) -> RunFuture {
+    Box::pin(async move {
+        if arguments.first().is_some_and(|word| word == "show") {
+            let looks = LOOKS.get().ok_or(SensorError::Parse)?;
+            append(looks, "x\n")?;
+            let pid = fs::read_to_string(looks)?.lines().count();
+            Ok(format!("ActiveState=active\nSubState=running\nExecMainPID={pid}\n"))
+        } else {
+            Err(SensorError::Exit(None))
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn the_running_agent_tells_each_restart_of_the_sensor_after_the_lines_already_spooled() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    LOOKS.get_or_init(|| dir.path().join("looks"));
+    let config = write_files(dir.path())?;
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    let root = dir.path().display();
+    let settings = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!("{settings}fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n"),
+    )?;
+    fs::write(dir.path().join("spool"), EARLIER_LINES)?;
+    run_linux_with(
+        &config,
+        THREE,
+        &|_| Box::pin(async {}),
+        unit_restarted_before_each_look,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    let restarted = spool_lines_of(dir.path(), "\"action\":\"sensor_restarted\"");
+    assert_eq!(restarted.len(), LEN_TWO, "{restarted:?}");
+    let hosted = host_marker()?;
+    assert!(restarted.iter().all(|line| line.contains(&hosted)));
+    assert!(fs::read_to_string(dir.path().join("spool"))?.starts_with(EARLIER_LINES));
+    Ok(())
+}
+
+
+/// The settings file of the one test that uses the double below.
+static PLANNED_LATER: OnceLock<PathBuf> = OnceLock::new();
+
+
+const SECOND_CHANGE: &str = "metrics:\n  interval_seconds: 61\n";
+
+
+/// Another daemon at each look; the first look adds the `fim` plan and returns once a second reload proves that it reached the agent.
+fn unit_restarted_and_planned_at_the_first_look(_program: PathBuf, arguments: Vec<String>) -> RunFuture {
+    Box::pin(async move {
+        if arguments.first().is_some_and(|word| word == "show") {
+            let config = PLANNED_LATER.get().ok_or(SensorError::Parse)?;
+            let looks = config.with_file_name("looks");
+            append(&looks, "x\n")?;
+            let pid = fs::read_to_string(&looks)?.lines().count();
+            if pid == 1 {
+                let root = config.parent().unwrap_or(config).display();
+                let plan = format!("fim:\n  table: {root}/roles.yaml\n  role: server\n  planted: {root}/planted.tsv\n");
+                rewrite_settings(config, |text| format!("{text}{plan}"), 1)?;
+                rewrite_settings(config, |text| format!("{text}{SECOND_CHANGE}"), BOTH_RELOADS)?;
+            }
+            Ok(format!("ActiveState=active\nSubState=running\nExecMainPID={pid}\n"))
+        } else {
+            Err(SensorError::Exit(None))
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn a_plan_reloaded_between_two_looks_reaches_the_sensor_of_the_running_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    PLANNED_LATER.get_or_init(|| config.clone());
+    fs::write(dir.path().join("planted.tsv"), "")?;
+    fs::copy(FIM_TABLE, dir.path().join("roles.yaml"))?;
+    run_linux_with(
+        &config,
+        THREE,
+        &|_| Box::pin(async {}),
+        unit_restarted_and_planned_at_the_first_look,
+        std::future::pending(),
+        injected_with(UpdateInjection {
+            unit_run: unit_reads_active,
+            ..agent_linux::app::production_update()
+        }),
+    )
+    .await?;
+    assert_eq!(applied_reloads(dir.path()), BOTH_RELOADS);
+    let restarted = spool_lines_of(dir.path(), "\"action\":\"sensor_restarted\"");
+    assert_eq!(restarted.len(), LEN_TWO, "{restarted:?}");
     Ok(())
 }
 
@@ -2064,6 +2183,86 @@ fn probe_delivering_one_exec(
         .take_while(|_| !stop.load(Ordering::Relaxed))
         .for_each(|_| std::thread::sleep(STEP));
     Ok(1)
+}
+
+
+/// Attached, then one drain more than a whole canary round, none of them holding a record.
+fn probe_that_sees_nothing(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> agent_linux::types::ProbeResult {
+    attached(&[], false);
+    (0..=agent_linux::file_canary::FILE_CANARY_DRAINS).for_each(|_| {
+        deliver(vec![ProbeDrain {
+            name: "exec",
+            drained: ProbeDrained::Exec(Drained {
+                records: Vec::new(),
+                report: DrainReport {
+                    delivered: 0,
+                    refused: 0,
+                    first_refused_len: None,
+                    limited: 0,
+                    kernel_dropped: KernelDropped::Counted(0),
+                    recursion_misses: RecursionMisses::Counted(0),
+                    more_pending: false,
+                },
+            }),
+            own_skipped: None,
+            decoy_hits: None,
+            decoy_drained: None,
+        }]);
+    });
+    (0..HANG_GUARD_STEPS)
+        .take_while(|_| !stop.load(Ordering::Relaxed))
+        .for_each(|_| std::thread::sleep(STEP));
+    Ok(1)
+}
+
+
+#[tokio::test]
+async fn the_running_agent_judges_the_exec_probe_even_without_its_canary_file() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    enable_exec_probe(&config)?;
+    fs::create_dir(dir.path().join(agent_linux::file_canary::CANARY_FILE_NAME))?;
+    let spool = dir.path().join("spool");
+    let watched = spool.clone();
+    let terminate = async move {
+        if let Err(refusal) = wait_for_text(watched, "canary_unseen").await {
+            tracing::error!(%refusal, "no exec verdict spooled");
+        }
+    };
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        terminate,
+        Injected {
+            probe: probe_that_sees_nothing,
+            ..injected_with(agent_linux::app::production_update())
+        },
+    )
+    .await?;
+    let rows: Vec<serde_json::Value> = lines(&spool)?.iter().map(|line| serde_json::from_str(line)).collect::<Result<_, _>>()?;
+    let word = |dataset: &str, pointer: &str| {
+        rows.iter()
+            .rfind(|event| event.pointer("/event/dataset") == Some(&dataset.into()))
+            .and_then(|event| event.pointer(pointer))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(word("ostyr.exec_probe.status", "/ostyr/exec_probe/state").as_deref(), Some("stalled"));
+    assert_eq!(
+        word("ostyr.file_probe.status", "/ostyr/file_probe/reason").as_deref(),
+        Some("canary_unavailable")
+    );
+    Ok(())
 }
 
 

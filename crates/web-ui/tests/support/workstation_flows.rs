@@ -89,7 +89,7 @@ pub fn os_unauthorised(_id: &str) -> Behaviour {
 }
 
 
-fn two_open(asset: &str) -> Behaviour {
+pub fn two_open(asset: &str) -> Behaviour {
     Behaviour::Raw(vuln_asset(vec![vuln_item(&vuln_good(asset)), vuln_item(&vuln_good(asset))], 0, false).to_string())
 }
 
@@ -245,7 +245,7 @@ async fn the_deadline_stops_every_read_including_the_vulnerability_read() -> Tes
 }
 
 
-fn linux_all(id: &str) -> Behaviour {
+pub fn linux_all(id: &str) -> Behaviour {
     detail_with(id, Some("linux"))
 }
 

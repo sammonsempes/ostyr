@@ -76,7 +76,7 @@ readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema crowdsecinit)
 readonly RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep wafownlogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall synthetic statuspage sla)
-readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln)
+readonly RUNNING_WITHOUT_HEALTH_SERVICES=(vuln intel)
 readonly SHOW_FLAG=--show-credentials
 readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\nuser_id: [0-9]{1,32}$'
 
@@ -485,4 +485,5 @@ chmod 0600 "$DONE_FILE"
 run_admin_link
 echo "install: done"
 echo "install: run fetch-feeds.sh, or vuln is reported"
+echo "intel: run fetch-feeds.sh and remove the feeds without a key, or it is reported every day"
 show_summary

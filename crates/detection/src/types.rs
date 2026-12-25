@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use stream_correlation::engine::Engine;
 use stream_correlation::ruleset::RuleSet;
+use stream_correlation::window::Alert;
 use time::OffsetDateTime;
 
 
@@ -23,6 +24,10 @@ pub type AlertSinkFn = fn(&AlertStore, &str, &[AlertRecord]) -> Result<usize, Si
 
 /// Builds the loader of a rule pack directory.
 pub type PackLoaderFn = fn(PathBuf) -> Box<LoaderFn<RuleSet>>;
+
+
+/// An alert and the agent it names (`detect::agent_of`).
+pub type SourcedAlert = (Alert, Option<String>);
 
 
 pub type AlertWriter = Box<dyn Write + Send>;

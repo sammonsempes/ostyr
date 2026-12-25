@@ -54,6 +54,9 @@ pub const SETTING_OIDC_SECRET_FILE: &str = "oidc_secret_file";
 pub const SETTING_RATE_MAX_REQUESTS: &str = "rate_max_requests";
 
 
+pub const SETTING_RATE_MAX_ANONYMOUS_REQUESTS: &str = "rate_max_anonymous_requests";
+
+
 pub const SETTING_RATE_WINDOW_SECONDS: &str = "rate_window_seconds";
 
 
@@ -187,6 +190,16 @@ pub fn limits(module: &ModuleConfig) -> Result<Limits, StartupError> {
         )?),
         max_connections_per_source: number_setting(module, SETTING_MAX_CONNECTIONS, MAX_CONNECTIONS_PER_SOURCE, 1..=MAX_CONNECTIONS_CAP)?,
     })
+}
+
+
+/// The requests an address may send without a valid session per window; `None` when absent: the general limit alone decides.
+pub fn anonymous_limit(module: &ModuleConfig) -> Result<Option<u32>, StartupError> {
+    module
+        .settings
+        .contains_key(SETTING_RATE_MAX_ANONYMOUS_REQUESTS)
+        .then(|| number_setting(module, SETTING_RATE_MAX_ANONYMOUS_REQUESTS, RATE_MAX_REQUESTS, 1..=MAX_RATE_REQUESTS))
+        .transpose()
 }
 
 

@@ -23,6 +23,7 @@ pub mod run;
 #[cfg(unix)]
 pub mod serve;
 pub mod settings;
+pub mod share;
 pub mod state_dir;
 pub mod store;
 pub mod types;

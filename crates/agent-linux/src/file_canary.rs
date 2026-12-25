@@ -3,6 +3,7 @@ use crate::model::StateDir;
 use crate::types::CanarySpawnFn;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
 use ebpf_probes::record::FileRecord;
+use ebpf_probes::shape::{EXEC_PROBE, FILE_PROBE};
 use rustix::fs::{openat, Mode, OFlags};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -67,10 +68,11 @@ pub struct CanaryTarget {
 }
 
 
-/// The canary of a probe thread: the file (none when it could not be created) and the injected child spawn.
+/// The canary of a probe thread: the file (none when it could not be created), the path given to the child without it (for the exec check) and the injected child spawn.
 #[derive(Clone, Debug)]
 pub struct CanaryEnv {
     pub target: Option<CanaryTarget>,
+    pub fallback: Option<PathBuf>,
     pub spawn: CanarySpawnFn,
 }
 
@@ -82,23 +84,51 @@ pub struct CanaryChild {
 }
 
 
-/// One round: the child, the drains seen since it started, whether its open was seen and whether anything was lost meanwhile.
+/// One round: the child, the drains seen since it started, and for each probe whether the child was seen and whether anything was lost meanwhile.
 #[derive(Debug)]
 pub struct CanaryRound {
     pub child: CanaryChild,
     pub drains: u32,
     pub matched: bool,
     pub loss: bool,
+    pub exec: Evidence,
 }
 
 
-/// What the probe thread keeps of the canary: the round in flight, the monotonic second the next one may start, the last verdict and the last one reported.
+/// What one probe showed of the child: seen, and whether records were lost meanwhile.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Evidence {
+    pub matched: bool,
+    pub loss: bool,
+}
+
+
+/// The drains of one poll that the round reads: the file drain, whether the file probe runs at all, and the exec drain.
+#[derive(Clone, Copy, Debug)]
+pub struct CanaryPoll<'drains> {
+    pub file: &'drains Drained<FileRecord>,
+    pub file_available: bool,
+    pub exec: Option<&'drains Drained>,
+}
+
+
+/// A changed verdict on its way to the controller, which audits it under the name of its probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StateChange {
+    pub probe: &'static str,
+    pub health: FileHealth,
+}
+
+
+/// What the probe thread keeps of the canary: the round in flight, the monotonic second the next one may start, and for each probe the last verdict and the last one reported.
 #[derive(Debug, Default)]
 pub struct CanaryState {
     pub round: Option<CanaryRound>,
     pub next_round: u64,
     pub health: Option<FileHealth>,
     pub published: Option<FileHealth>,
+    pub exec_health: Option<FileHealth>,
+    pub exec_published: Option<FileHealth>,
 }
 
 
@@ -234,6 +264,33 @@ pub fn verdict(matched: bool, loss: bool, outcome: ChildOutcome) -> FileHealth {
 }
 
 
+/// The exec verdict of a round: seen is `attached`; else a loss makes it `unconfirmed`, else `stalled` whatever became of the child, because a started child is an exec.
+pub fn exec_verdict(seen: Evidence) -> FileHealth {
+    if seen.matched {
+        FileHealth {
+            state: FileState::Attached,
+            reason: None,
+        }
+    } else if seen.loss {
+        unconfirmed(REASON_LOSS)
+    } else {
+        FileHealth {
+            state: FileState::Stalled,
+            reason: Some(REASON_UNSEEN),
+        }
+    }
+}
+
+
+/// Whether an exec drain holds the child (by its pid only) and whether it lost anything; a poll without an exec drain is a loss.
+pub fn exec_evidence(exec: Option<&Drained>, pid: Option<u32>) -> Evidence {
+    exec.map_or(Evidence { matched: false, loss: true }, |drained| Evidence {
+        matched: drained.records.iter().any(|record| Some(record.pid) == pid),
+        loss: window_loss(&drained.report),
+    })
+}
+
+
 /// Whether a drain lost anything: records limited or refused, a kernel drop count above zero or unreadable, recursion misses above zero or unreadable.
 pub fn window_loss(report: &DrainReport) -> bool {
     report.limited > 0
@@ -243,11 +300,29 @@ pub fn window_loss(report: &DrainReport) -> bool {
 }
 
 
-/// The state that holds whatever the round: not the initial pid namespace (no spawn), or no canary file.
+/// The file state that holds whatever the round: not the initial pid namespace (no spawn), or no canary file.
 pub fn static_health(env: &CanaryEnv, own: &OwnProcess) -> Option<FileHealth> {
     if !own.initial_namespace {
         Some(unconfirmed(REASON_NAMESPACE))
     } else if env.target.is_none() {
+        Some(unconfirmed(REASON_UNAVAILABLE))
+    } else {
+        None
+    }
+}
+
+
+/// The path given to the child: the canary file, else the fallback in the state directory.
+pub fn child_path(env: &CanaryEnv) -> Option<&PathBuf> {
+    env.target.as_ref().map(|target| &target.path).or(env.fallback.as_ref())
+}
+
+
+/// The exec state that holds whatever the round: not the initial pid namespace, or no path to give to a child.
+pub fn exec_static_health(env: &CanaryEnv, own: &OwnProcess) -> Option<FileHealth> {
+    if !own.initial_namespace {
+        Some(unconfirmed(REASON_NAMESPACE))
+    } else if child_path(env).is_none() {
         Some(unconfirmed(REASON_UNAVAILABLE))
     } else {
         None
@@ -273,14 +348,18 @@ pub fn split_canary(drained: &Drained<FileRecord>, pid: Option<u32>, inode: u64)
 }
 
 
-/// Counts one drain into the round, and gives the verdict when the window is over (the child is then killed and reaped by its drop).
-pub fn count_round(state: CanaryState, seen: u64, report: &DrainReport) -> CanaryState {
+/// Counts one poll into the round, and gives both verdicts when the window is over (the child is then killed and reaped by its drop).
+pub fn count_round(state: CanaryState, seen: u64, report: &DrainReport, exec: Evidence) -> CanaryState {
     match state.round {
         Some(round) => {
             let counted = CanaryRound {
                 drains: round.drains.saturating_add(1),
                 matched: round.matched || seen > 0,
                 loss: round.loss || window_loss(report),
+                exec: Evidence {
+                    matched: round.exec.matched || exec.matched,
+                    loss: round.exec.loss || exec.loss,
+                },
                 ..round
             };
             if counted.drains >= FILE_CANARY_DRAINS {
@@ -289,6 +368,7 @@ pub fn count_round(state: CanaryState, seen: u64, report: &DrainReport) -> Canar
                 CanaryState {
                     round: None,
                     health: Some(health),
+                    exec_health: Some(exec_verdict(counted.exec)),
                     ..state
                 }
             } else {
@@ -303,10 +383,10 @@ pub fn count_round(state: CanaryState, seen: u64, report: &DrainReport) -> Canar
 }
 
 
-/// Starts a round when none is in flight and the next one is due: a spawn error is the verdict `canary_spawn`, and the next try waits a full period.
+/// Starts a round when none is in flight and the next one is due: a spawn error is the verdict `canary_spawn` of both probes, and the next try waits a full period.
 pub fn start_round(state: CanaryState, env: &CanaryEnv, now: u64) -> CanaryState {
     let due = state.round.is_none() && now >= state.next_round;
-    let spawned = env.target.iter().filter(|_| due).map(|target| (env.spawn)(&target.path)).next();
+    let spawned = child_path(env).filter(|_| due).map(|path| (env.spawn)(path));
     let next_round = if due {
         now.saturating_add(FILE_CANARY_SECONDS)
     } else {
@@ -319,6 +399,7 @@ pub fn start_round(state: CanaryState, env: &CanaryEnv, now: u64) -> CanaryState
                 drains: 0,
                 matched: false,
                 loss: false,
+                exec: Evidence::default(),
             }),
             next_round,
             ..state
@@ -327,6 +408,7 @@ pub fn start_round(state: CanaryState, env: &CanaryEnv, now: u64) -> CanaryState
             tracing::warn!(%error, "file probe canary child not started");
             CanaryState {
                 health: Some(unconfirmed(REASON_SPAWN)),
+                exec_health: Some(unconfirmed(REASON_SPAWN)),
                 next_round,
                 ..state
             }
@@ -336,43 +418,45 @@ pub fn start_round(state: CanaryState, env: &CanaryEnv, now: u64) -> CanaryState
 }
 
 
-/// One drain through the canary: the drain without the canary's own open and the record count, and the state after the verdict or the new round.
-pub fn canary_drain(
-    state: CanaryState,
-    env: &CanaryEnv,
-    own: &OwnProcess,
-    now: u64,
-    drained: &Drained<FileRecord>,
-) -> (CanaryState, Drained<FileRecord>, u64) {
-    match static_health(env, own) {
-        Some(held) => (
-            CanaryState {
-                round: None,
-                health: Some(held),
-                ..state
-            },
-            drained.clone(),
-            0,
-        ),
-        None => {
-            let pid = state.round.as_ref().map(|round| round.child.child.id());
-            let inode = env.target.as_ref().map_or(0, |target| target.inode);
-            let (others, seen) = split_canary(drained, pid, inode);
-            (start_round(count_round(state, seen, &drained.report), env, now), others, seen)
-        }
-    }
+/// One poll through the round: the file drain without the canary's own open and that record count, and the state after the verdicts or the new round; an unavailable file probe gets no verdict and the exec probe keeps its own.
+pub fn canary_drain(state: CanaryState, env: &CanaryEnv, own: &OwnProcess, now: u64, poll: &CanaryPoll) -> (CanaryState, Drained<FileRecord>, u64) {
+    let pid = state.round.as_ref().map(|round| round.child.child.id());
+    let canary = env.target.as_ref().filter(|_| own.initial_namespace && poll.file_available);
+    let (others, seen) = canary.map_or_else(|| (poll.file.clone(), 0), |target| split_canary(poll.file, pid, target.inode));
+    let advanced = if own.initial_namespace {
+        start_round(count_round(state, seen, &poll.file.report, exec_evidence(poll.exec, pid)), env, now)
+    } else {
+        CanaryState { round: None, ..state }
+    };
+    (
+        CanaryState {
+            health: static_health(env, own).or(advanced.health).filter(|_| poll.file_available),
+            exec_health: exec_static_health(env, own).or(advanced.exec_health),
+            ..advanced
+        },
+        others,
+        seen,
+    )
 }
 
 
-/// Reports a change of the verdict once: one warn and one message to the controller (which audits it).
-pub fn publish_transition(state: CanaryState, states: &Sender<FileHealth>) -> CanaryState {
-    if let Some(changed) = state.health.filter(|health| Some(*health) != state.published) {
-        let (name, reason) = (state_name(changed.state), changed.reason.unwrap_or(""));
-        tracing::warn!(state = name, reason, "file probe state changed");
-        states.send(changed).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
-    }
+/// Reports a change of either verdict once: one warn and one message to the controller (which audits it).
+pub fn publish_transition(state: CanaryState, states: &Sender<StateChange>) -> CanaryState {
+    [
+        (FILE_PROBE.name, state.health, state.published),
+        (EXEC_PROBE.name, state.exec_health, state.exec_published),
+    ]
+    .into_iter()
+    .filter(|(_, health, published)| health != published)
+    .filter_map(|(probe, changed, _)| changed.map(|health| StateChange { probe, health }))
+    .for_each(|change| {
+        let (probe, name, reason) = (change.probe, state_name(change.health.state), change.health.reason.unwrap_or(""));
+        tracing::warn!(probe, state = name, reason, "probe state changed");
+        states.send(change).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+    });
     CanaryState {
         published: state.health,
+        exec_published: state.exec_health,
         ..state
     }
 }

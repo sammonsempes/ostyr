@@ -5,7 +5,7 @@ use crate::samples::real_sampling;
 use crate::server::{run_relay, tcp_accept, tcp_connect};
 use crate::settings::{nofile_soft_limit, open_settings_engine};
 use crate::types::{RuntimeBuildFn, ShutdownSignal};
-use core_audit::log::{continue_log, open_checked, AuditLog, SYSTEM_OPENER};
+use core_audit::log::{continue_locked_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_config::heartbeat::{check_heartbeat_path, remove_stale};
 use core_config::reload::current_config;
 use core_config::signal::reload_on_signals;
@@ -83,7 +83,7 @@ pub fn open_locked_log(path: &Path, lock: &dyn Fn(&File) -> Result<(), RelayErro
     lock(&file)?;
     same_inode(&file, path)?;
     let audit_lock = file.try_clone()?;
-    Ok((continue_log(file)?, audit_lock))
+    Ok((continue_locked_log(path, file)?, audit_lock))
 }
 
 

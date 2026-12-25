@@ -37,6 +37,8 @@ pub enum Mode {
     Implicit,
     ImplicitNoAuth,
     ImplicitHangUp,
+    ImplicitCloseAtText,
+    ImplicitTextReply(&'static str),
     PlainOnly,
 }
 
@@ -57,6 +59,17 @@ pub struct Relay {
 pub struct Drip {
     pub port: u16,
     pub held: JoinHandle<io::Result<()>>,
+}
+
+
+/// What the server does around the text of the mail.
+#[derive(Clone, Copy)]
+struct Script<'client> {
+    reject: Option<&'static str>,
+    text_reply: Option<&'static str>,
+    hang_up: bool,
+    close_at_text: bool,
+    cut: Option<&'client TcpStream>,
 }
 
 
@@ -110,8 +123,7 @@ fn read_data<Stream: Read + Write>(reader: &mut BufReader<Stream>) -> io::Result
 fn converse<Stream: Read + Write>(
     reader: &mut BufReader<Stream>,
     capabilities: &str,
-    reject: Option<&str>,
-    hang_up: bool,
+    script: Script<'_>,
     record: &mut Delivered,
 ) -> io::Result<Next> {
     let mut last = Next::Continue;
@@ -120,20 +132,25 @@ fn converse<Stream: Read + Write>(
         last = match read_text(reader)? {
             None => Next::Quit,
             Some(line) => {
-                let (reply, next) = answer(&line, capabilities, reject);
+                let (reply, next) = answer(&line, capabilities, script.reject);
                 record.commands.push(line);
-                reader.get_mut().write_all(reply.as_bytes())?;
-                reader.get_mut().flush()?;
-                if matches!(next, Next::Data) {
-                    record.data = read_data(reader)?;
-                    reader.get_mut().write_all(b"250 queued\r\n")?;
+                if matches!(next, Next::Data) && script.close_at_text {
+                    Next::Quit
+                } else if matches!(next, Next::Data) {
+                    script.cut.map(|client| client.shutdown(Shutdown::Write)).transpose()?;
+                    reader.get_mut().write_all(reply.as_bytes())?;
                     reader.get_mut().flush()?;
-                    if hang_up {
+                    record.data = read_data(reader)?;
+                    reader.get_mut().write_all(script.text_reply.unwrap_or("").as_bytes())?;
+                    reader.get_mut().flush()?;
+                    if script.hang_up || script.text_reply.is_none() {
                         Next::Quit
                     } else {
                         Next::Continue
                     }
                 } else {
+                    reader.get_mut().write_all(reply.as_bytes())?;
+                    reader.get_mut().flush()?;
                     next
                 }
             }
@@ -144,17 +161,11 @@ fn converse<Stream: Read + Write>(
 }
 
 
-fn phase<Stream: Read + Write>(
-    stream: Stream,
-    capabilities: &str,
-    reject: Option<&str>,
-    hang_up: bool,
-    record: &mut Delivered,
-) -> io::Result<(Next, Stream)> {
+fn phase<Stream: Read + Write>(stream: Stream, capabilities: &str, script: Script<'_>, record: &mut Delivered) -> io::Result<(Next, Stream)> {
     let mut reader = BufReader::new(stream);
     reader.get_mut().write_all(b"220 stub\r\n")?;
     reader.get_mut().flush()?;
-    let next = converse(&mut reader, capabilities, reject, hang_up, record)?;
+    let next = converse(&mut reader, capabilities, script, record)?;
     Ok((next, reader.into_inner()))
 }
 
@@ -164,17 +175,38 @@ fn secure(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<StreamOwned<S
 }
 
 
-fn session(tcp: TcpStream, mode: Mode, config: Arc<ServerConfig>, reject: Option<&str>) -> io::Result<Delivered> {
+fn session(tcp: TcpStream, mode: Mode, config: Arc<ServerConfig>, reject: Option<&'static str>, cut: Option<&TcpStream>) -> io::Result<Delivered> {
     let mut record = Delivered::default();
+    let script = Script {
+        reject,
+        text_reply: cut.is_none().then_some("250 queued\r\n"),
+        hang_up: false,
+        close_at_text: false,
+        cut,
+    };
     match mode {
+        Mode::ImplicitCloseAtText => {
+            let closing = Script {
+                close_at_text: true,
+                ..script
+            };
+            phase(secure(tcp, config)?, SECURE_CAPABILITIES, closing, &mut record)?;
+        }
+        Mode::ImplicitTextReply(reply) => {
+            let answering = Script {
+                text_reply: (!reply.is_empty()).then_some(reply),
+                ..script
+            };
+            phase(secure(tcp, config)?, SECURE_CAPABILITIES, answering, &mut record)?;
+        }
         Mode::Implicit => {
-            phase(secure(tcp, config)?, SECURE_CAPABILITIES, reject, false, &mut record)?;
+            phase(secure(tcp, config)?, SECURE_CAPABILITIES, script, &mut record)?;
         }
         Mode::ImplicitNoAuth => {
-            phase(secure(tcp, config)?, NO_AUTH_CAPABILITIES, reject, false, &mut record)?;
+            phase(secure(tcp, config)?, NO_AUTH_CAPABILITIES, script, &mut record)?;
         }
         Mode::ImplicitHangUp => {
-            let (_next, stream) = phase(secure(tcp, config)?, SECURE_CAPABILITIES, reject, true, &mut record)?;
+            let (_next, stream) = phase(secure(tcp, config)?, SECURE_CAPABILITIES, Script { hang_up: true, ..script }, &mut record)?;
             let mut socket = stream.sock;
             socket.shutdown(Shutdown::Write)?;
             let mut buffer = vec![0; DRAIN_BYTES];
@@ -186,13 +218,13 @@ fn session(tcp: TcpStream, mode: Mode, config: Arc<ServerConfig>, reject: Option
             }
         }
         Mode::PlainOnly => {
-            phase(tcp, PLAIN_CAPABILITIES, reject, false, &mut record)?;
+            phase(tcp, PLAIN_CAPABILITIES, script, &mut record)?;
         }
         Mode::Starttls => {
-            let (next, plain) = phase(tcp, STARTTLS_CAPABILITIES, reject, false, &mut record)?;
+            let (next, plain) = phase(tcp, STARTTLS_CAPABILITIES, script, &mut record)?;
             if matches!(next, Next::Upgrade) {
                 let mut reader = BufReader::new(secure(plain, config)?);
-                converse(&mut reader, SECURE_CAPABILITIES, reject, false, &mut record)?;
+                converse(&mut reader, SECURE_CAPABILITIES, script, &mut record)?;
             }
         }
     }
@@ -206,9 +238,22 @@ pub fn spawn_relay(config: Arc<ServerConfig>, mode: Mode, reject: Option<&'stati
     let port = listener.local_addr()?.port();
     let done = spawn(move || {
         let (tcp, _peer) = listener.accept()?;
-        session(tcp, mode, config, reject)
+        session(tcp, mode, config, reject, None)
     });
     Ok(Relay { port, done })
+}
+
+
+/// The write side of the returned client socket is shut just before the server asks for the text: the first byte of it cannot be written.
+pub fn spawn_cut_relay(config: Arc<ServerConfig>) -> io::Result<(TcpStream, JoinHandle<io::Result<Delivered>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let client = TcpStream::connect(listener.local_addr()?)?;
+    let half = client.try_clone()?;
+    let done = spawn(move || {
+        let (tcp, _peer) = listener.accept()?;
+        session(tcp, Mode::Implicit, config, None, Some(&half))
+    });
+    Ok((client, done))
 }
 
 

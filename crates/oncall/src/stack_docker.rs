@@ -2,6 +2,7 @@
 
 use crate::error::StackError;
 use crate::limits::{DOCKER_KILL_AFTER_SECONDS, DOCKER_LIMIT_SECONDS, MAX_CONTAINERS, MAX_DOCKER_BYTES};
+use crate::stack_disks::free_space;
 use crate::stack_model::{Parsed, Tools};
 use crate::stack_read::{is_container_id, parse_containers};
 use std::io::{Error as IoError, Read, Result as IoResult};
@@ -48,6 +49,7 @@ pub fn production_tools() -> Tools {
         docker: PathBuf::from(DOCKER_PROGRAM),
         limit_seconds: DOCKER_LIMIT_SECONDS,
         kill_after_seconds: DOCKER_KILL_AFTER_SECONDS,
+        free_space,
     }
 }
 

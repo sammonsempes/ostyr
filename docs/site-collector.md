@@ -2,13 +2,17 @@
 
 `ostyr-site-collector <settings.yaml>` receives syslog, NetFlow/IPFIX and SNMP trap datagrams from the local network and hands them to the agent spool as ECS events.
 
+To install it, see [deploy/site/README.md](../deploy/site/README.md), which also installs the Kea lease follower (kind `kea`), OpenCanary (kind `opencanary`) and its reader (kind `canary`).
+
+**Set the clock of each device that sends syslog to UTC.** A line in the older format (RFC 3164) carries no time zone and is read as UTC. A device on local time east of Greenwich, France for example, stamps its lines 1 or 2 hours ahead: they show in `/events` 1 or 2 hours late, at the wrong hour. A line in RFC 5424 format carries its own time zone.
+
 ## Settings
 
 The listener settings of the collector, plus three paths read once at start (a change needs a restart: a reload that moves one is refused and audited):
 
 - `audit_file`: the append-only audit file (required).
 - `spool_dir`: the collector's own disk buffer (required, owned by the collector user, not writable by group or others).
-- `agent_spool_file`: the agent's spool file (optional). Its directory must be owned by the user the collector runs as and not writable by group or others; run the collector under the agent's user.
+- `agent_spool_file`: the outbox that the agent drains (optional), `/var/lib/ostyr-site/<instance>/outbox/events` in the shipped install. Its directory must be owned by the user the collector runs as and not writable by group or others. Never run the collector as root or under the agent's user: it parses datagrams from the network.
 
 `kind: snmp_trap` serves SNMP v1 and v2c traps and informs on UDP, under the same admission, rate and per-source limits as syslog. The community string is never stored, logged or forwarded (the varbind `snmpTrapCommunity` shows `[redacted]`). A trap whose rendered record exceeds 4 096 bytes is dropped whole and counted in `dropped_too_long`. The collector never replies, so an inform is not acknowledged: the sender retries it (net-snmp: 5 retries, so up to six events per inform) and logs a delivery failure. Retries share the event labels `snmp_request_id` and `snmp_uptime_ticks` and the source: dedupe informs on (`source.ip`, `snmp_request_id`, `snmp_uptime_ticks`), never on `collector_sequence`. A trap event's `@timestamp` is the forward time.
 
