@@ -9,6 +9,7 @@ mod nats_stub;
 mod types;
 
 
+use alerts::entity::{entity_text, EntityText, MAX_ENTITY_SOURCE_CHARS};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -23,32 +24,32 @@ use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, R
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use detection::detect::{
-    checkpoint_if_dirty, checkpoint_path, collect_alerts, commit_in_place, detect_batch, detection_sink, engine_for, identity_of, is_permanent,
-    new_detector, record_of, restore_state, save_all, valid_tenant,
+    checkpoint_if_dirty, checkpoint_path, clock_ms, collect_alerts, commit_in_place, detect_batch, detection_sink, engine_for, identity_of,
+    is_permanent, new_detector, received_ms, record_of, restore_state, save_all, sum_losses, valid_tenant, warn_lost,
 };
 use detection::error::{DetectionError, SinkError};
+use detection::events_lost::LOSS_TIMING;
 #[cfg(unix)]
 use detection::heartbeat::Beating;
 use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS};
 #[cfg(unix)]
 use detection::model::RetroService;
 use detection::model::{
-    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, PgStore, SinkKind, LATE_ALERT_MS, MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES,
-    MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
+    AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, LossTiming, Losses, PgStore, SinkKind, LATE_ALERT_MS, LOSS_REPORT_SECONDS,
+    MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS, MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
     alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, late_key, open_pg_store, open_pg_store_with, pg_commit,
     screen_records, severity_of, stored_ids, system_micros,
 };
+use detection::reload_signals::RELOAD_SPAWN;
 #[cfg(unix)]
 use detection::retro_start::real_adapters;
 #[cfg(unix)]
 use detection::retro_thread::guarded_insert;
 #[cfg(unix)]
 use detection::run::run_detection_beating;
-#[cfg(unix)]
-use detection::run::run_service_with;
-use detection::run::{detection_pipeline, run_detection, run_service};
+use detection::run::{detection_pipeline, run_detection, run_service, run_service_with};
 #[cfg(unix)]
 use detection::settings::open_retro_engine;
 use detection::settings::{check_backoff, check_fixed, fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
@@ -63,7 +64,8 @@ use fake::{Fake, Mode, Reply};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub};
 use rcgen::SanType;
 use serde_json::Value;
-use siem_ingest::model::{Document, Pipeline, Wiring};
+use siem_ingest::losses::count_hole;
+use siem_ingest::model::{Document, Identity, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
 use siem_ingest::types::SharedRecord;
 #[cfg(unix)]
@@ -77,15 +79,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use stream_correlation::engine::{process_event, snapshot};
+use stream_correlation::engine::{process_event, snapshot, Engine};
+use stream_correlation::field::MAX_HIT_TEXT_CHARS;
 use stream_correlation::level::Level;
-use stream_correlation::window::Alert;
+use stream_correlation::trim::{map_bytes, WindowBudget, WINDOW_BUDGET};
+use stream_correlation::window::{Alert, State, MAX_EVENTS_PER_GROUP, MAX_LATE_GROUPS_PER_RULE};
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 use tokio::runtime::{Builder, Runtime};
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
-use types::Handler;
+use types::{Handler, LoopEnd};
 
 
 const TWO: usize = 2;
@@ -95,6 +99,38 @@ const THREE: usize = 3;
 
 
 const FIVE: usize = 5;
+
+
+const HUNDRED: usize = 100;
+
+
+const CLOCK_READINGS: usize = 1_000_000;
+
+
+const LONG_NAME: usize = 300;
+
+
+/// The first loss is told at the next cycle.
+const AT_ONCE: LossTiming = LossTiming {
+    hold_seconds: 0,
+    interval_seconds: 3600,
+};
+
+
+const KINDS: usize = 7;
+
+
+/// Fourteen distinct numbers, no sum of two kinds alike.
+const HELD: [u64; KINDS] = [1, 2, 3, 4, 5, 6, 7];
+
+
+const LOST: [u64; KINDS] = [100, 200, 300, 400, 500, 600, 700];
+
+
+const SUMS: [u64; KINDS] = [101, 202, 303, 404, 505, 606, 707];
+
+
+const SMALL_BUDGET_BYTES: usize = 8_192;
 
 
 const HEX_LEN: usize = 64;
@@ -174,7 +210,43 @@ correlation:
 const LATE_TEXT: &str = "late events not judged by a rule over several events";
 
 
+const AHEAD_TEXT: &str = "events dated after their receipt";
+
+
+const UNSTAMPED_TEXT: &str = "events without a stored time, windows use their own time";
+
+
+const DROPPED_TEXT: &str = "windows full, oldest groups or hits dropped";
+
+
+const TRIMMED_TEXT: &str = "windows over budget, heaviest groups cut";
+
+
+const CUT_TEXT: &str = "events with a text cut in the windows";
+
+
+const REPEATED_TEXT: &str = "events already in a window, not counted again";
+
+
 const TWO_HOURS_MS: i64 = 7_200_000;
+
+
+const TEN_OCLOCK_MS: i64 = 1_794_304_800_000;
+
+
+const END_OF_TIME_MS: i64 = 253_402_300_799_000;
+
+
+const STORED_NANOS_PER_MILLI: u64 = 1_000_000;
+
+
+const LARGEST_STORED_MS: i64 = 18_446_744_073_709;
+
+
+const CLOCK_NANOS: i128 = 1_794_304_800_234_999_999;
+
+
+const CLOCK_MS: i64 = 1_794_304_800_234;
 
 
 const SECOND_MS: i64 = 1000;
@@ -462,6 +534,7 @@ fn gear(bench: &Bench, limits: (usize, usize)) -> Gear {
         limits,
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     Gear {
         detector,
@@ -1030,6 +1103,7 @@ fn rig_with(rules: &[&str], extra: &str) -> Result<Rig, Box<dyn Error + Send + S
     } = default_gear(&bench);
     let wiring = siem_ingest::nats::nats_wiring(Arc::clone(&ingest))?;
     bare.retry.progress = Arc::clone(&wiring.progress);
+    bare.loss_timing = AT_ONCE;
     let detector = Arc::new(bare);
     let pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (fixed_clock, no_sleep));
     Ok(Rig {
@@ -1171,6 +1245,75 @@ fn the_loop_saves_the_windows_after_a_committed_batch_and_a_final_save_failure_i
 }
 
 
+#[test]
+fn an_event_is_acknowledged_while_the_store_refuses_the_alert_of_lost_events() -> TestResult {
+    let mut rig = rig(&[WHOAMI, SEEN_TWICE])?;
+    rig.stopping.store(false, Ordering::SeqCst);
+    rig.flakes.store(LARGE_LINE, Ordering::SeqCst);
+    count_hole(&rig.detector.pulls, FIVE as u64, 1);
+    [whoami("e1", 0), event_text("e2", "/usr/bin/id", 1, "")]
+        .iter()
+        .for_each(|payload| lock(&rig.stub.hub).queue.push_back(queued("events.a", payload)));
+    let hub = Arc::clone(&rig.stub.hub);
+    let calls = AtomicUsize::new(0);
+    let stop = Box::new(move || lock(&hub).acks.len() >= TWO || calls.fetch_add(1, Ordering::SeqCst) >= HUNDRED);
+    fs::create_dir_all(rig.bench.dir.path().join("checkpoints"))?;
+    run_detection(&mut rig.pipeline, Arc::clone(&rig.detector), stop)?;
+    assert_eq!(acks(&rig), ["+ACK", "+ACK"]);
+    let tries = LARGE_LINE - rig.flakes.load(Ordering::SeqCst);
+    assert!((1..RETRIES).contains(&tries), "{tries}");
+    assert!(records_of(&rig.output)?.is_empty());
+    Ok(())
+}
+
+
+/// The service over a bus whose sequences jump from 1 to 7, stopped once an alert is stored or after `cycles`: how many were stored before the stop, then all of them.
+fn service_over_a_hole(cycles: usize, timing: Option<LossTiming>) -> Result<(usize, Vec<AlertRecord>), Box<dyn Error + Send + Sync>> {
+    let (dir, stub, path) = service_files("")?;
+    let alerts_file = dir.path().join("alerts.jsonl");
+    ["1", "7"].iter().enumerate().for_each(|(i, sequence)| {
+        let mut state = lock(&stub.hub);
+        state.sequences.push_back((*sequence).to_owned());
+        state
+            .queue
+            .push_back(queued("events.a", &event_text(&format!("e{i}"), "/usr/bin/id", i, "")));
+    });
+    let (watched, calls) = (alerts_file.clone(), AtomicUsize::new(0));
+    let before = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&before);
+    let stop = Box::new(move || {
+        let found = fs::read_to_string(&watched).map_or(0, |text| text.lines().count());
+        counted.store(found, Ordering::SeqCst);
+        found > 0 || calls.fetch_add(1, Ordering::SeqCst) >= cycles
+    });
+    match timing {
+        Some(given) => run_service_with(&path, stop, file_commit, RELOAD_SPAWN, given)?,
+        None => run_service(&path, stop, file_commit)?,
+    };
+    Ok((before.load(Ordering::SeqCst), parse_records(&fs::read_to_string(&alerts_file)?)?))
+}
+
+
+#[test]
+fn the_service_tells_the_events_its_own_bus_reader_counted_lost() -> TestResult {
+    let (before, stored) = service_over_a_hole(HUNDRED, Some(AT_ONCE))?;
+    assert_eq!((before, stored.len()), (1, 1));
+    let alert = stored.first().ok_or("no alert")?;
+    assert_eq!((alert.rule_id.as_str(), alert.tenant.as_str()), ("detection.events-lost", "a"));
+    assert_eq!(alert.group.get("lost_events").map(String::as_str), Some("5"));
+    assert!((CLOCK_MS..END_OF_TIME_MS).contains(&alert.last_ms), "{}", alert.last_ms);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_service_holds_a_first_loss_back_until_its_stop() -> TestResult {
+    let (before, stored) = service_over_a_hole(TWO * FIVE, None)?;
+    assert_eq!((before, stored.len()), (0, 1));
+    Ok(())
+}
+
+
 fn service_files(extra: &str) -> Result<(TempDir, Stub, PathBuf), Box<dyn Error + Send + Sync>> {
     let stub = start_stub(None, |_| ())?;
     let (dir, path) = write_bench(&[WHOAMI, SEEN_TWICE], stub.port, extra)?;
@@ -1214,7 +1357,7 @@ fn refusing_spawn(_body: core_config::types::ReloadBody) -> io::Result<std::thre
 #[test]
 fn a_refused_reload_thread_ends_the_service_start_with_the_named_error() -> TestResult {
     let (dir, _stub, path) = service_files("")?;
-    let refused = run_service_with(&path, Box::new(|| true), file_commit, refusing_spawn)
+    let refused = run_service_with(&path, Box::new(|| true), file_commit, refusing_spawn, LOSS_TIMING)
         .err()
         .ok_or("the start went on")?;
     assert!(
@@ -1328,12 +1471,20 @@ static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subsc
 
 
 fn captured_logs(action: impl FnOnce() -> Result<(), core_config::types::BoxError>) -> Result<String, Box<dyn Error + Send + Sync>> {
+    captured_at(tracing::Level::WARN, action)
+}
+
+
+fn captured_at(
+    level: tracing::Level,
+    action: impl FnOnce() -> Result<(), core_config::types::BoxError>,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
     LazyLock::force(&ANCHOR);
     let captured = Shared::default();
     let writer = captured.clone();
     let dispatch = Dispatch::new(
         tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
@@ -1345,6 +1496,11 @@ fn captured_logs(action: impl FnOnce() -> Result<(), core_config::types::BoxErro
 
 fn earlier(payload: &str) -> String {
     payload.replace("T10:00:", "T08:00:")
+}
+
+
+fn earliest(payload: &str) -> String {
+    payload.replace("T10:00:", "T06:00:")
 }
 
 
@@ -1420,10 +1576,13 @@ fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
     );
     assert!(!quiet.contains(LATE_TEXT), "{quiet}");
     let twice = bench(&[WHOAMI, SEEN_TWICE])?;
-    let missed = default_gear(&twice);
-    detect_batch(&missed.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let mut missed = default_gear(&twice);
+    let clock = held_clock(&mut missed.detector);
+    detect_batch(&missed.detector, "a", &documents(&[whoami("e1", 0), earlier(&whoami("kept", 0))]))?;
     assert_eq!(missed.detector.late.load(Ordering::SeqCst), 0);
-    let warned = captured_logs(|| detect_batch(&missed.detector, "a", &late_batch))?;
+    let older_batch = documents(&[earliest(&whoami("e2", 1)), earliest(&whoami("e3", TWO))]);
+    clock.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let warned = captured_logs(|| detect_batch(&missed.detector, "a", &older_batch))?;
     assert_eq!(missed.detector.late.load(Ordering::SeqCst), TWO as u64);
     assert!(records_of(&missed.output)?.is_empty());
     let line = warned.lines().find(|line| line.contains(LATE_TEXT)).ok_or("no warning")?;
@@ -1438,15 +1597,827 @@ fn events_older_than_the_lateness_are_counted_per_batch() -> TestResult {
 }
 
 
+fn seen_thrice(id: &str, group_by: &str) -> String {
+    format!(
+        "title: Whoami thrice {id}\nid: {id}\ncorrelation:\n  type: event_count\n  rules:\n    - whoami\n{group_by}  timespan: 5m\n  condition:\n    gte: 3\n"
+    )
+}
+
+
+fn thrice_rules() -> [String; TWO] {
+    [seen_thrice("by-host", "  group-by:\n    - host.name\n"), seen_thrice("by-none", "")]
+}
+
+
+fn thrice_bench() -> Result<Bench, Box<dyn Error + Send + Sync>> {
+    let [by_host, by_none] = thrice_rules();
+    bench(&[WHOAMI, &by_host, &by_none])
+}
+
+
+/// The document as the bus gives it, `after_ms` after 2026-11-10T10:00:00Z.
+fn stored(payload: &str, after_ms: i64) -> Result<Document, Box<dyn Error + Send + Sync>> {
+    let stored_ms = u64::try_from(TEN_OCLOCK_MS + after_ms)?;
+    Ok(stamped(payload, stored_ms * STORED_NANOS_PER_MILLI))
+}
+
+
+fn stamped(payload: &str, stored_nanos: u64) -> Document {
+    Document {
+        identity: Some(Identity { sequence: 1, stored_nanos }),
+        ..document(payload)
+    }
+}
+
+
+fn far(payload: &str) -> String {
+    payload.replace("2026-11-10T10:00:00Z", "9999-12-31T23:59:59Z")
+}
+
+
+fn far_of_another_host(id: &str) -> String {
+    far(&whoami(id, 0)).replace("\"h1\"", "\"liar\"")
+}
+
+
+/// Three events three hours old, each delivered behind a newer line of the same host.
+fn backlog() -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    [("old1", "new1", 1), ("old2", "new2", TWO), ("old3", "", THREE)]
+        .iter()
+        .flat_map(|(old, new, second)| {
+            let after_ms = *second as i64 * SECOND_MS;
+            let newer = (!new.is_empty()).then(|| stored(&whoami(new, *second), after_ms));
+            [Some(stored(&whoami(old, *second).replace("T10:00:", "T07:00:"), after_ms)), newer]
+        })
+        .flatten()
+        .collect()
+}
+
+
+/// One text per alert: its rule, then the ids its events were sent with.
+fn rules_and_ids(shared: &Shared) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    Ok(records_of(shared)?
+        .iter()
+        .map(|record| {
+            record.event_ids.iter().fold(record.rule_id.clone(), |text, id| {
+                format!("{text} {}", id.split(':').next().unwrap_or(""))
+            })
+        })
+        .collect())
+}
+
+
+fn fired_by_both(ids: &str) -> [String; TWO] {
+    ["by-host", "by-none"].map(|rule| format!("{rule} {ids}"))
+}
+
+
+fn counts_of(detector: &Detector) -> (u64, u64, u64) {
+    (
+        detector.late.load(Ordering::SeqCst),
+        detector.ahead.load(Ordering::SeqCst),
+        detector.unstamped.load(Ordering::SeqCst),
+    )
+}
+
+
+#[test]
+fn an_event_dated_9999_never_blinds_a_rule_over_the_events_of_another_host() -> TestResult {
+    let bench = thrice_bench()?;
+    let gear = default_gear(&bench);
+    let poison = [stored(&far_of_another_host("far"), -TWO_HOURS_MS)?];
+    let logs = captured_logs(|| detect_batch(&gear.detector, "a", &poison))?;
+    let line = logs.lines().find(|line| line.contains(AHEAD_TEXT)).ok_or("no warning")?;
+    assert!(
+        line.contains("WARN") && line.contains("tenant=\"a\"") && line.contains("ahead=1"),
+        "{line}"
+    );
+    assert_eq!(logs.lines().count(), 1, "{logs}");
+    let batch = [
+        stored(&whoami("e1", 1), SECOND_MS)?,
+        stored(&whoami("e2", TWO), TWO as i64 * SECOND_MS)?,
+        stored(&whoami("e3", THREE), THREE as i64 * SECOND_MS)?,
+    ];
+    let quiet = captured_logs(|| detect_batch(&gear.detector, "a", &batch))?;
+    assert_eq!(quiet, "");
+    assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("e1 e2 e3"));
+    assert_eq!(counts_of(&gear.detector), (0, 1, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_backlog_three_hours_old_behind_newer_lines_fires_with_its_own_times() -> TestResult {
+    let bench = thrice_bench()?;
+    let gear = default_gear(&bench);
+    detect_batch(&gear.detector, "a", &backlog()?)?;
+    assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("old1 old2 old3"));
+    let three_hours = TWO_HOURS_MS + TWO_HOURS_MS / HALF as i64;
+    records_of(&gear.output)?.iter().for_each(|record| {
+        assert_eq!(record.first_ms, TEN_OCLOCK_MS - three_hours + SECOND_MS);
+        assert_eq!(record.last_ms, TEN_OCLOCK_MS - three_hours + THREE as i64 * SECOND_MS);
+    });
+    assert_eq!(counts_of(&gear.detector), (0, 0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn events_dated_9999_and_stored_an_hour_apart_in_one_batch_are_each_judged_at_their_own_receipt() -> TestResult {
+    let bench = thrice_bench()?;
+    let batch = |gap_ms: i64| -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+        (0..THREE)
+            .map(|i| stored(&far(&whoami(&format!("e{i}"), 0)), i as i64 * gap_ms))
+            .collect()
+    };
+    let apart = default_gear(&bench);
+    detect_batch(&apart.detector, "a", &batch(TWO_HOURS_MS / HALF as i64)?)?;
+    assert!(records_of(&apart.output)?.is_empty());
+    assert_eq!(counts_of(&apart.detector), (0, THREE as u64, 0));
+    let together = default_gear(&bench);
+    detect_batch(&together.detector, "a", &batch(SECOND_MS)?)?;
+    assert_eq!(rules_and_ids(&together.output)?, fired_by_both("e0 e1 e2"));
+    Ok(())
+}
+
+
+/// A `whoami` of another host, an hour before 2026-11-10T10:00:00Z.
+fn hour_old_of(host: &str) -> String {
+    whoami(host, 0).replace("T10:00:", "T09:00:").replace("\"h1\"", &format!("\"{host}\""))
+}
+
+
+/// The victim's three events three hours old, each followed by a newer late event of a new host when `attacked`.
+fn victim_backlog(attacked: bool) -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    (1..=THREE)
+        .flat_map(|i| {
+            let after_ms = i as i64 * SECOND_MS;
+            let old = stored(&whoami(&format!("v{i}"), i).replace("T10:00:", "T07:00:"), after_ms);
+            let flood = attacked.then(|| stored(&hour_old_of(&format!("more{i}")), after_ms));
+            [Some(old), flood]
+        })
+        .flatten()
+        .collect()
+}
+
+
+#[test]
+fn late_keys_that_push_the_backlog_of_a_host_out_are_told_once_by_the_batch_that_commits() -> TestResult {
+    let [by_host, _] = thrice_rules();
+    let bench = bench(&[WHOAMI, &by_host])?;
+    let calm = default_gear(&bench);
+    let live = stored(&whoami("live", 0), 0)?;
+    detect_batch(&calm.detector, "a", std::slice::from_ref(&live))?;
+    detect_batch(&calm.detector, "a", &victim_backlog(false)?)?;
+    assert_eq!(rules_and_ids(&calm.output)?, ["by-host v1 v2 v3"]);
+    let mut gear = default_gear(&bench);
+    let clock = held_clock(&mut gear.detector);
+    let mut fill = vec![live];
+    (0..MAX_LATE_GROUPS_PER_RULE).try_for_each(|i| -> TestResult {
+        fill.push(stored(&hour_old_of(&format!("liar{i}")), 0)?);
+        Ok(())
+    })?;
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &fill))?, "");
+    let mut batch = victim_backlog(true)?;
+    (1..=THREE).try_for_each(|i| -> TestResult {
+        let witness = whoami(&format!("w{i}"), i).replace("\"h1\"", "\"witness\"");
+        batch.push(stored(&witness, i as i64 * SECOND_MS)?);
+        Ok(())
+    })?;
+    gear.fail.store(true, Ordering::SeqCst);
+    let mut refused = false;
+    let failed = captured_logs(|| {
+        refused = detect_batch(&gear.detector, "a", &batch).is_err();
+        Ok(())
+    })?;
+    assert!(refused);
+    assert_eq!(failed, "");
+    gear.fail.store(false, Ordering::SeqCst);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &batch))?;
+    assert_eq!(rules_and_ids(&gear.output)?, ["by-host w1 w2 w3"]);
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(
+        told.contains(DROPPED_TEXT) && told.contains("WARN") && told.contains("tenant=\"a\" dropped_groups=6 dropped_events=0"),
+        "{told}"
+    );
+    let counters = snapshot(engine_for(&gear.detector, "a")?.as_ref()).counters;
+    assert_eq!((counters.dropped_groups, counters.dropped_events), ((THREE + THREE) as u64, 0));
+    let next = [stored(&whoami("next", FIVE), FIVE as i64 * SECOND_MS)?];
+    assert_eq!(captured_logs(|| detect_batch(&gear.detector, "a", &next))?, "");
+    clock.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let one = [stored(&hour_old_of("one"), FIVE as i64 * SECOND_MS)?];
+    let single = captured_logs(|| detect_batch(&gear.detector, "a", &one))?;
+    assert!(single.contains("dropped_groups=1 dropped_events=0"), "{single}");
+    Ok(())
+}
+
+
+/// The clock of the loss lines, moved by hand.
+fn held_clock(detector: &mut Detector) -> Arc<AtomicU64> {
+    let seconds = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&seconds);
+    let start = Instant::now();
+    detector.now = Box::new(move || start + Duration::from_secs(read.load(Ordering::SeqCst)));
+    seconds
+}
+
+
+/// One `whoami` of `host` for each id, all at the same second.
+fn whoami_of(host: &str, ids: std::ops::Range<usize>) -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    ids.map(|i| stored(&whoami(&format!("e{i}"), 0).replace("\"h1\"", &format!("\"{host}\"")), 0))
+        .collect()
+}
+
+
+fn never_bench(group_by: &str) -> Result<Bench, Box<dyn Error + Send + Sync>> {
+    bench(&[WHOAMI, &seen_thrice("never", group_by).replace("gte: 3", "gte: 5000")])
+}
+
+
+#[test]
+fn hits_over_the_cap_of_one_group_are_told_once_a_minute_and_tenant_with_their_sum() -> TestResult {
+    let bench = never_bench("")?;
+    let mut gear = default_gear(&bench);
+    let seconds = held_clock(&mut gear.detector);
+    let told = |tenant: &str, ids: std::ops::Range<usize>| captured_logs(|| detect_batch(&gear.detector, tenant, &whoami_of("h1", ids)?));
+    assert_eq!(told("a", 0..MAX_EVENTS_PER_GROUP)?, "");
+    let next = MAX_EVENTS_PER_GROUP + FIVE;
+    let first = told("a", MAX_EVENTS_PER_GROUP..next)?;
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(
+        first.contains(DROPPED_TEXT) && first.contains("tenant=\"a\" dropped_groups=0 dropped_events=5"),
+        "{first}"
+    );
+    assert_eq!(told("a", next..next + 1)?, "");
+    let other = told("b", 0..next)?;
+    assert!(other.contains("tenant=\"b\" dropped_groups=0 dropped_events=5"), "{other}");
+    seconds.store(LOSS_REPORT_SECONDS - 1, Ordering::SeqCst);
+    assert_eq!(told("a", next + 1..next + TWO)?, "");
+    seconds.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let summed = told("a", next + TWO..next + THREE)?;
+    assert_eq!(summed.lines().count(), 1, "{summed}");
+    assert!(summed.contains("tenant=\"a\" dropped_groups=0 dropped_events=3"), "{summed}");
+    seconds.store(LOSS_REPORT_SECONDS + LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    assert_eq!(told("a", 0..0)?, "");
+    Ok(())
+}
+
+
+#[test]
+fn each_loss_of_one_is_told_alone_and_no_loss_says_nothing() -> TestResult {
+    let none = Losses::default();
+    let cases = [
+        (Losses { dropped_groups: 1, ..none }, DROPPED_TEXT, "dropped_groups=1 dropped_events=0"),
+        (Losses { dropped_events: 1, ..none }, DROPPED_TEXT, "dropped_groups=0 dropped_events=1"),
+        (Losses { trimmed_groups: 1, ..none }, TRIMMED_TEXT, "trimmed_groups=1 trimmed_hits=0"),
+        (Losses { trimmed_hits: 1, ..none }, TRIMMED_TEXT, "trimmed_groups=0 trimmed_hits=1"),
+        (Losses { late: 1, ..none }, LATE_TEXT, "late=1"),
+        (Losses { ahead: 1, ..none }, AHEAD_TEXT, "ahead=1"),
+        (Losses { unstamped: 1, ..none }, UNSTAMPED_TEXT, "unstamped=1"),
+    ];
+    cases.iter().try_for_each(|(losses, text, counts)| -> TestResult {
+        let told = told_by(|| warn_lost("a", losses))?;
+        assert_eq!(told.lines().count(), 1, "{told}");
+        assert!(
+            told.contains("WARN") && told.contains(text) && told.contains(&format!("tenant=\"a\" {counts}")),
+            "{told}"
+        );
+        Ok(())
+    })?;
+    assert_eq!(told_by(|| warn_lost("a", &none))?, "");
+    Ok(())
+}
+
+
+fn told_by(act: impl FnOnce()) -> Result<String, Box<dyn Error + Send + Sync>> {
+    captured_logs(|| {
+        act();
+        Ok(())
+    })
+}
+
+
+/// One late event no window keeps, one dated after its receipt and one without a stored time, sent as a batch of `round`.
+fn mistimed(round: usize) -> Result<Vec<Document>, Box<dyn Error + Send + Sync>> {
+    Ok(vec![
+        stored(&earliest(&whoami(&format!("late{round}"), 0)), 0)?,
+        stored(&far(&whoami(&format!("far{round}"), 0)), 0)?,
+        document(&whoami(&format!("bare{round}"), 0)),
+    ])
+}
+
+
+fn mistimed_lines(told: &str) -> Vec<String> {
+    told.lines()
+        .filter_map(|line| line.split_once("tenant=").map(|(_, counts)| counts.to_owned()))
+        .collect()
+}
+
+
+#[test]
+fn late_ahead_and_unstamped_events_are_told_once_a_minute_with_their_sum() -> TestResult {
+    let bench = never_bench("")?;
+    let mut gear = default_gear(&bench);
+    let seconds = held_clock(&mut gear.detector);
+    let fill = [stored(&whoami("now", 0), 0)?, stored(&earlier(&whoami("old", 0)), 0)?];
+    let told = |batch: Vec<Document>| captured_logs(|| detect_batch(&gear.detector, "a", &batch)).map(|text| mistimed_lines(&text));
+    assert!(told(fill.to_vec())?.is_empty());
+    let first = ["\"a\" late=1", "\"a\" ahead=1", "\"a\" unstamped=1"];
+    assert_eq!(told(mistimed(0)?)?, first);
+    seconds.store(LOSS_REPORT_SECONDS - 1, Ordering::SeqCst);
+    assert!(told(mistimed(1)?)?.is_empty());
+    seconds.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    assert_eq!(told(mistimed(TWO)?)?, ["\"a\" late=2", "\"a\" ahead=2", "\"a\" unstamped=2"]);
+    assert_eq!(counts_of(&gear.detector), (THREE as u64, THREE as u64, THREE as u64));
+    Ok(())
+}
+
+
+/// What the loop the service runs says and returns, over one cycle per batch of each tenant, none for a silent bus; each cycle ends `seconds` after the start, and `blocked` leaves a file in place of the checkpoint directory.
+fn told_and_saved(cycles: &[(&[usize], u64)], tenants: &'static [&str], blocked: bool) -> Result<LoopEnd, Box<dyn Error + Send + Sync>> {
+    let bench = never_bench("")?;
+    let checkpoints = bench.dir.path().join("checkpoints");
+    if !blocked {
+        fs::create_dir_all(&checkpoints)?;
+    }
+    let mut gear = default_gear(&bench);
+    let clock = held_clock(&mut gear.detector);
+    let detector = Arc::new(gear.detector);
+    let feeding = Arc::clone(&detector);
+    let plan: Vec<(Vec<usize>, u64)> = cycles.iter().map(|(rounds, seconds)| (rounds.to_vec(), *seconds)).collect();
+    let next = AtomicUsize::new(0);
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::clone(&fetched);
+    let wiring = Wiring {
+        fetch: Box::new(move |_| {
+            let (rounds, seconds) = plan.get(next.fetch_add(1, Ordering::SeqCst)).ok_or("no cycle planned")?;
+            tenants.iter().try_for_each(|tenant| {
+                rounds
+                    .iter()
+                    .try_for_each(|round| detect_batch(&feeding, tenant, &[stored(&far(&whoami(&format!("far{round}"), 0)), 0)?]))
+            })?;
+            if blocked {
+                fs::write(&checkpoints, "")?;
+            }
+            clock.store(*seconds, Ordering::SeqCst);
+            tracing::warn!("cycle over");
+            fetched.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }),
+        ack: Box::new(|_, _| Ok(())),
+        dead_letter: Box::new(|_, _, _| Ok(())),
+        progress: Arc::new(|| Ok(())),
+        pulls: Default::default(),
+    };
+    let mut pipeline = detection_pipeline(Arc::clone(&bench.ingest), Arc::clone(&detector), wiring, (fixed_clock, no_sleep));
+    let planned = cycles.len();
+    let stop = Box::new(move || ended.load(Ordering::SeqCst) >= planned);
+    let mut outcome = Err(DetectionError::InvalidTenant);
+    let told = captured_logs(|| {
+        outcome = run_detection(&mut pipeline, detector, stop);
+        Ok(())
+    })?;
+    Ok((outcome, told.split("cycle over").map(mistimed_lines).collect()))
+}
+
+
+fn lines_of_the_loop(cycles: &[(&[usize], u64)], tenants: &'static [&str]) -> Result<Vec<Vec<String>>, Box<dyn Error + Send + Sync>> {
+    let (outcome, lines) = told_and_saved(cycles, tenants, false)?;
+    assert_eq!(outcome?.fetch_failures, 0);
+    Ok(lines)
+}
+
+
+#[test]
+fn what_a_silent_tenant_holds_back_is_told_by_the_loop_when_the_minute_ends_and_once() -> TestResult {
+    let minute = LOSS_REPORT_SECONDS;
+    let told = lines_of_the_loop(
+        &[
+            (&[0], 0),
+            (&[1, TWO], minute - 1),
+            (&[], minute),
+            (&[], minute + minute),
+            (&[], minute + minute),
+        ],
+        &["a"],
+    )?;
+    let line = |ahead: usize| vec![format!("\"a\" ahead={ahead}")];
+    assert_eq!(told, [line(1), vec![], vec![], line(TWO), vec![], vec![]]);
+    Ok(())
+}
+
+
+#[test]
+fn what_is_held_back_is_told_when_the_loop_stops_before_the_minute_ends() -> TestResult {
+    let told = lines_of_the_loop(&[(&[0], 0), (&[1, TWO, THREE], 1)], &["a"])?;
+    assert_eq!(told, [vec!["\"a\" ahead=1".to_owned()], vec![], vec!["\"a\" ahead=3".to_owned()]]);
+    Ok(())
+}
+
+
+#[test]
+fn two_silent_tenants_are_both_told_when_the_minute_ends_and_both_at_the_stop() -> TestResult {
+    let minute = LOSS_REPORT_SECONDS;
+    let told = lines_of_the_loop(&[(&[0], 0), (&[1, TWO], 1), (&[], minute), (&[THREE], minute)], &["a", "b"])?;
+    let both = |ahead: usize| vec![format!("\"a\" ahead={ahead}"), format!("\"b\" ahead={ahead}")];
+    assert_eq!(told, [both(1), vec![], vec![], both(TWO), both(1)]);
+    Ok(())
+}
+
+
+#[test]
+fn a_loop_that_stops_on_a_checkpoint_it_cannot_write_returns_the_error_and_still_tells_the_loss() -> TestResult {
+    let (outcome, told) = told_and_saved(&[(&[0], 0), (&[1], 1)], &["a"], true)?;
+    assert!(matches!(outcome, Err(DetectionError::Correlation(_))), "{outcome:?}");
+    let line = vec!["\"a\" ahead=1".to_owned()];
+    assert_eq!(told, [line.clone(), vec![], line]);
+    Ok(())
+}
+
+
+#[test]
+fn two_losses_are_added_kind_by_kind() -> TestResult {
+    let losses = |[dropped_groups, dropped_events, trimmed_groups, trimmed_hits, late, ahead, unstamped]: [u64; KINDS]| Losses {
+        dropped_groups,
+        dropped_events,
+        trimmed_groups,
+        trimmed_hits,
+        late,
+        ahead,
+        unstamped,
+    };
+    let held = losses(HELD);
+    let lost = losses(LOST);
+    assert_eq!(sum_losses(&held, &lost), losses(SUMS));
+    Ok(())
+}
+
+
+#[test]
+fn a_restart_tells_the_losses_of_its_own_batches_and_never_the_saved_ones() -> TestResult {
+    let bench = never_bench("")?;
+    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let filled = default_gear(&bench);
+    detect_batch(&filled.detector, "a", &whoami_of("h1", 0..MAX_EVENTS_PER_GROUP + FIVE)?)?;
+    save_all(&filled.detector)?;
+    let restarted = default_gear(&bench);
+    let next = MAX_EVENTS_PER_GROUP + FIVE;
+    let told = captured_logs(|| detect_batch(&restarted.detector, "a", &whoami_of("h1", next..next + 1)?))?;
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(told.contains("tenant=\"a\" dropped_groups=0 dropped_events=1"), "{told}");
+    let saved = snapshot(engine_for(&restarted.detector, "a")?.as_ref()).counters;
+    assert_eq!(saved.dropped_events, (FIVE + 1) as u64);
+    Ok(())
+}
+
+
+#[test]
+fn a_detector_starts_with_the_production_budget_and_a_clock_that_runs() -> TestResult {
+    let bench = never_bench("")?;
+    let detector = default_gear(&bench).detector;
+    assert_eq!(detector.budget, WINDOW_BUDGET);
+    let built = Instant::now();
+    assert!((0..CLOCK_READINGS).any(|_| Instant::now() > built));
+    assert!((detector.now)() > built);
+    Ok(())
+}
+
+
+/// Room for the hits of a few groups and no more.
+fn small_budget() -> WindowBudget {
+    WindowBudget {
+        live: SMALL_BUDGET_BYTES,
+        late: SMALL_BUDGET_BYTES,
+    }
+}
+
+
+fn window_sizes(engine: &Engine) -> Vec<(String, usize)> {
+    snapshot(engine)
+        .rules
+        .values()
+        .flat_map(|windows| windows.groups.iter().map(|(key, hits)| (key.clone(), hits.len())))
+        .collect()
+}
+
+
+#[test]
+fn a_heavy_host_is_cut_before_the_commit_told_and_put_back_when_the_commit_fails() -> TestResult {
+    let [by_host, _] = thrice_rules();
+    let never = seen_thrice("never", "  group-by:\n    - host.name\n").replace("gte: 3", "gte: 5000");
+    let bench = bench(&[WHOAMI, &by_host.replace("- whoami", "- id-tool"), NOT_WHOAMI, &never])?;
+    let mut gear = default_gear(&bench);
+    gear.detector.budget = small_budget();
+    let seconds = held_clock(&mut gear.detector);
+    let engine = engine_for(&gear.detector, "a")?;
+    detect_batch(&gear.detector, "a", &whoami_of("victim", 0..THREE)?)?;
+    let before = snapshot(&engine);
+    let flood = whoami_of("heavy", THREE..THREE + HUNDRED)?;
+    gear.fail.store(true, Ordering::SeqCst);
+    let mut firing = flood.clone();
+    (1..=THREE).try_for_each(|i| -> TestResult {
+        firing.push(stored(&event_text(&format!("i{i}"), "/usr/bin/id", i, ""), 0)?);
+        Ok(())
+    })?;
+    let mut refused = false;
+    let failed = captured_logs(|| {
+        refused = detect_batch(&gear.detector, "a", &firing).is_err();
+        Ok(())
+    })?;
+    assert!(refused);
+    assert_eq!((failed.as_str(), &snapshot(&engine)), ("", &before));
+    gear.fail.store(false, Ordering::SeqCst);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &firing))?;
+    let sizes = window_sizes(&engine);
+    let kept = sizes
+        .iter()
+        .find(|(key, _)| key == "heavy")
+        .map(|(_, count)| *count)
+        .ok_or("no heavy group")?;
+    assert!((1..HUNDRED).contains(&kept), "{sizes:?}");
+    assert!(sizes.contains(&("victim".to_owned(), THREE)), "{sizes:?}");
+    assert!(map_bytes(&snapshot(&engine).rules.get("never").ok_or("no rule")?.groups) <= SMALL_BUDGET_BYTES);
+    assert_eq!(told.lines().count(), 1, "{told}");
+    let expected = format!("tenant=\"a\" trimmed_groups=0 trimmed_hits={}", HUNDRED - kept);
+    assert!(told.contains("WARN") && told.contains(TRIMMED_TEXT) && told.contains(&expected), "{told}");
+    seconds.store(LOSS_REPORT_SECONDS, Ordering::SeqCst);
+    let long = "k".repeat(LARGE_LINE);
+    let removed = captured_logs(|| detect_batch(&gear.detector, "a", &whoami_of(&long, 0..1)?))?;
+    assert!(removed.contains(CUT_TEXT) && removed.contains("tenant=\"a\" cut_texts=1"), "{removed}");
+    Ok(())
+}
+
+
+#[test]
+fn a_group_too_heavy_for_the_budget_is_removed_and_told() -> TestResult {
+    let bench = never_bench("  group-by:\n    - host.name\n")?;
+    let mut gear = default_gear(&bench);
+    gear.detector.budget = WindowBudget {
+        live: LARGE_LINE,
+        late: LARGE_LINE,
+    };
+    let batch: Vec<Document> = (0..FIVE)
+        .map(|i| whoami_of(&format!("{i}{}", "k".repeat(MAX_HIT_TEXT_CHARS - 1)), i..i + 1))
+        .collect::<Result<Vec<_>, _>>()?
+        .concat();
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &batch))?;
+    assert!(told.contains(TRIMMED_TEXT) && told.contains("trimmed_groups=5 trimmed_hits=0"), "{told}");
+    assert!(window_sizes(engine_for(&gear.detector, "a")?.as_ref()).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_checkpoint_over_the_budget_is_cut_once_at_load_and_told() -> TestResult {
+    let bench = never_bench("  group-by:\n    - host.name\n")?;
+    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let filled = default_gear(&bench);
+    detect_batch(&filled.detector, "a", &whoami_of("heavy", 0..HUNDRED)?)?;
+    detect_batch(&filled.detector, "a", &whoami_of("victim", 0..THREE)?)?;
+    save_all(&filled.detector)?;
+    let mut restarted = default_gear(&bench);
+    restarted.detector.budget = small_budget();
+    let told = captured_logs(|| {
+        engine_for(&restarted.detector, "a")?;
+        Ok(())
+    })?;
+    let engine = engine_for(&restarted.detector, "a")?;
+    let trimmed = snapshot(&engine).counters.trimmed_hits;
+    assert!(trimmed > 0 && window_sizes(&engine).contains(&("victim".to_owned(), THREE)));
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(told.contains(TRIMMED_TEXT) && told.contains(&format!("trimmed_hits={trimmed}")), "{told}");
+    let whole = default_gear(&bench);
+    let quiet = captured_logs(|| {
+        engine_for(&whole.detector, "a")?;
+        Ok(())
+    })?;
+    assert_eq!(quiet, "");
+    Ok(())
+}
+
+
+#[test]
+fn a_long_name_is_cut_in_the_windows_told_by_count_and_stored_like_its_source() -> TestResult {
+    let bench = bench(&[
+        WHOAMI,
+        &seen_thrice("grouped", "  group-by:\n    - host.name\n").replace("gte: 3", "gte: 1"),
+        SEEN_ONCE,
+    ])?;
+    let gear = default_gear(&bench);
+    let lengths = [LONG_NAME, MAX_ENTITY_SOURCE_CHARS, MAX_ENTITY_SOURCE_CHARS + 1];
+    lengths.iter().try_for_each(|length| -> TestResult {
+        ["h", "\u{4e2d}"].iter().try_for_each(|unit| -> TestResult {
+            let host = unit.repeat(*length);
+            let engine = engine_for(&gear.detector, "a")?;
+            let alerts = collect_alerts(&engine, &whoami_of(&host, 0..1)?, &gear.detector.invalid);
+            assert_eq!(alerts.len(), TWO);
+            alerts.into_iter().try_for_each(|alert| -> TestResult {
+                let stored = alert_of(&record_of("a", alert), 0)?;
+                let (name, refused) = match entity_text(&host) {
+                    EntityText::Named(text) => (Some(text), Value::Null),
+                    EntityText::TooLong => (None, Value::String("too_long".to_owned())),
+                    EntityText::Absent => (None, Value::Null),
+                };
+                assert_eq!(refused.is_null(), *length <= MAX_ENTITY_SOURCE_CHARS);
+                let summary: Value = serde_json::from_str(&stored.summary.text)?;
+                assert_eq!((stored.host_name, summary.get("entity_host_refused")), (name, Some(&refused)));
+                Ok(())
+            })
+        })
+    })?;
+    let long = "k".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    let told = captured_logs(|| detect_batch(&gear.detector, "a", &whoami_of(&long, 1..THREE)?))?;
+    assert!(told.contains(CUT_TEXT) && told.contains("tenant=\"a\" cut_texts=2"), "{told}");
+    assert_eq!(told.lines().filter(|line| line.contains(CUT_TEXT)).count(), 1, "{told}");
+    assert!(!told.contains("kkk"), "{told}");
+    Ok(())
+}
+
+
+#[test]
+fn a_batch_delivered_again_counts_once_and_a_new_event_fires_with_the_ids_of_both() -> TestResult {
+    let bench = thrice_bench()?;
+    let times: [fn(&str) -> String; TWO] = [str::to_owned, earlier];
+    times.iter().try_for_each(|dated| -> TestResult {
+        let gear = default_gear(&bench);
+        let event = |id: &str, second: usize| stored(&dated(&whoami(id, second)), second as i64 * SECOND_MS);
+        let batch = [event("e1", 1)?, event("e2", TWO)?];
+        let first = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &batch))?;
+        assert_eq!(first, "");
+        gear.fail.store(true, Ordering::SeqCst);
+        let mut refused = false;
+        let failed = captured_at(tracing::Level::INFO, || {
+            let fires = [event("e1", 1)?, event("e3", THREE)?];
+            refused = detect_batch(&gear.detector, "a", &fires).is_err();
+            Ok(())
+        })?;
+        assert!(refused && !failed.contains(REPEATED_TEXT), "{failed}");
+        gear.fail.store(false, Ordering::SeqCst);
+        let again = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &batch))?;
+        assert_eq!(again.lines().count(), 1, "{again}");
+        assert!(
+            again.contains("INFO") && again.contains(REPEATED_TEXT) && again.contains("tenant=\"a\" repeated=2"),
+            "{again}"
+        );
+        let third = captured_at(tracing::Level::INFO, || detect_batch(&gear.detector, "a", &[event("e1", 1)?]))?;
+        assert!(third.contains("tenant=\"a\" repeated=1"), "{third}");
+        assert!(records_of(&gear.output)?.is_empty());
+        assert_eq!(counts_of(&gear.detector), (0, 0, 0));
+        detect_batch(&gear.detector, "a", &[event("e3", THREE)?])?;
+        assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("e1 e2 e3"));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn events_that_share_an_event_id_with_other_content_each_count() -> TestResult {
+    let bench = thrice_bench()?;
+    let gear = default_gear(&bench);
+    let batch: Vec<Document> = (1..=THREE)
+        .map(|second| stored(&whoami("same", second), second as i64 * SECOND_MS))
+        .collect::<Result<_, _>>()?;
+    detect_batch(&gear.detector, "a", &batch)?;
+    assert_eq!(rules_and_ids(&gear.output)?, fired_by_both("same same same"));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_commit_then_the_same_stored_batch_gives_the_same_alerts_and_counts_once() -> TestResult {
+    let bench = thrice_bench()?;
+    let retried = default_gear(&bench);
+    let mut batch = backlog()?;
+    batch.push(stored(&far_of_another_host("far"), 0)?);
+    batch.push(document(&whoami("bare", 0)));
+    retried.fail.store(true, Ordering::SeqCst);
+    let engine = engine_for(&retried.detector, "a")?;
+    let before = snapshot(&engine);
+    assert!(detect_batch(&retried.detector, "a", &batch).is_err());
+    assert_eq!(snapshot(&engine), before);
+    assert_eq!(counts_of(&retried.detector), (0, 0, 0));
+    retried.fail.store(false, Ordering::SeqCst);
+    detect_batch(&retried.detector, "a", &batch)?;
+    let straight = default_gear(&bench);
+    detect_batch(&straight.detector, "a", &batch)?;
+    let records = records_of(&retried.output)?;
+    assert_eq!(
+        rules_and_ids(&retried.output)?.get(..TWO),
+        Some(fired_by_both("old1 old2 old3").as_slice())
+    );
+    assert_eq!(records, records_of(&straight.output)?);
+    assert_eq!(snapshot(&engine), snapshot(engine_for(&straight.detector, "a")?.as_ref()));
+    assert_eq!(counts_of(&retried.detector), (0, 1, 1));
+    Ok(())
+}
+
+
+fn saved_times(state: &State) -> Vec<i64> {
+    state
+        .rules
+        .values()
+        .flat_map(|windows| windows.groups.values().chain(windows.late.values()))
+        .flatten()
+        .map(|hit| hit.timestamp_ms)
+        .collect()
+}
+
+
+#[test]
+fn a_checkpoint_poisoned_by_a_date_in_9999_heals_at_load_and_the_rule_fires_again() -> TestResult {
+    let [_, by_none] = thrice_rules();
+    let bench = bench(&[WHOAMI, &by_none])?;
+    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let poisoned = default_gear(&bench);
+    detect_batch(&poisoned.detector, "a", &documents(&[far_of_another_host("far")]))?;
+    assert_eq!(saved_times(&snapshot(engine_for(&poisoned.detector, "a")?.as_ref())), [END_OF_TIME_MS]);
+    save_all(&poisoned.detector)?;
+    let restarted = default_gear(&bench);
+    let before = clock_ms(OffsetDateTime::now_utc());
+    let engine = engine_for(&restarted.detector, "a")?;
+    let after = clock_ms(OffsetDateTime::now_utc());
+    let healed = saved_times(&snapshot(&engine));
+    assert_eq!(healed.len(), 1);
+    assert!(healed.iter().all(|time| (before..=after).contains(time)), "{before} {healed:?} {after}");
+    let next = after - TEN_OCLOCK_MS + 1;
+    let batch = [stored(&far(&whoami("e1", 0)), next)?, stored(&far(&whoami("e2", 0)), next + 1)?];
+    detect_batch(&restarted.detector, "a", &batch)?;
+    assert_eq!(rules_and_ids(&restarted.output)?, ["by-none far e1 e2"]);
+    Ok(())
+}
+
+
+#[test]
+fn an_event_without_a_stored_time_still_alerts_and_is_counted_once_per_batch() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = default_gear(&bench);
+    let bare = documents(&[whoami("e1", 0), far(&whoami("e2", 0))]);
+    let logs = captured_logs(|| detect_batch(&gear.detector, "a", &bare))?;
+    let line = logs.lines().find(|line| line.contains(UNSTAMPED_TEXT)).ok_or("no warning")?;
+    assert!(
+        line.contains("WARN") && line.contains("tenant=\"a\"") && line.contains("unstamped=2"),
+        "{line}"
+    );
+    assert_eq!(logs.lines().count(), 1, "{logs}");
+    let times: Vec<i64> = records_of(&gear.output)?.iter().map(|record| record.last_ms).collect();
+    assert_eq!(times, [TEN_OCLOCK_MS, END_OF_TIME_MS]);
+    assert_eq!(counts_of(&gear.detector), (0, 0, TWO as u64));
+    let mixed = [stored(&whoami("e3", 1), SECOND_MS)?, document(&whoami("e4", TWO))];
+    detect_batch(&gear.detector, "a", &mixed)?;
+    assert_eq!(counts_of(&gear.detector), (0, 0, THREE as u64));
+    Ok(())
+}
+
+
+#[test]
+fn the_stored_time_is_in_whole_milliseconds_and_the_largest_one_does_not_panic() -> TestResult {
+    let payload = far(&whoami("e1", 0));
+    let at = |nanos: u64| received_ms(&stamped(&payload, nanos));
+    assert_eq!(received_ms(&document(&payload)), None);
+    assert_eq!(
+        (at(0), at(STORED_NANOS_PER_MILLI - 1), at(STORED_NANOS_PER_MILLI)),
+        (Some(0), Some(0), Some(1))
+    );
+    assert_eq!(at(u64::MAX), Some(LARGEST_STORED_MS));
+    assert_eq!(clock_ms(OffsetDateTime::from_unix_timestamp_nanos(CLOCK_NANOS)?), CLOCK_MS);
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let gear = default_gear(&bench);
+    detect_batch(&gear.detector, "a", &[stamped(&payload, u64::MAX)])?;
+    let times: Vec<i64> = records_of(&gear.output)?.iter().map(|record| record.last_ms).collect();
+    assert_eq!(times, [LARGEST_STORED_MS]);
+    Ok(())
+}
+
+
+#[test]
+fn the_service_pipeline_judges_an_event_at_the_time_the_bus_stored_it() -> TestResult {
+    let mut rig = rig(&[WHOAMI, SEEN_ONCE])?;
+    let forged = far(&event_text(
+        "e1",
+        "/usr/bin/whoami",
+        0,
+        r#","stored_nanos":1,"received_ms":1,"Nats-Msg-Id":"x""#,
+    ));
+    lock(&rig.stub.hub).queue.push_back(queued("events.a", &forged));
+    run_cycle(&mut rig.pipeline)?;
+    wait_until(&rig.stub, |state| state.acks.len() == 1)?;
+    let times: Vec<i64> = records_of(&rig.output)?.iter().map(|record| record.last_ms).collect();
+    assert_eq!(times, [i64::try_from(nats_stub::STORED_NANOS / STORED_NANOS_PER_MILLI)?]);
+    assert_eq!(counts_of(&rig.detector), (0, 1, 0));
+    Ok(())
+}
+
+
 #[test]
 fn a_redelivered_late_batch_gives_the_same_alerts_and_a_failed_commit_restores_the_state() -> TestResult {
     let bench = bench(&[WHOAMI, SEEN_ONCE, NOT_WHOAMI, ID_TWICE])?;
     let gear = default_gear(&bench);
-    detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let id_tool = event_text("i1", "/usr/bin/id", 0, "");
+    detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0), id_tool.clone(), earlier(&id_tool)]))?;
     let batch = documents(&[
         earlier(&whoami("e2", 1)),
         earlier(&whoami("e3", TWO)),
-        earlier(&event_text("e4", "/usr/bin/id", 1, "")),
+        earliest(&event_text("e4", "/usr/bin/id", 1, "")),
     ]);
     let engine = engine_for(&gear.detector, "a")?;
     let before = snapshot(&engine);
@@ -1878,9 +2849,6 @@ const PG_CLOCK_MICROS: u64 = 1_700_000_000_000_000;
 
 
 const MIN_NOW_MICROS: u64 = 1_700_000_000_000_000;
-
-
-const HUNDRED: usize = 100;
 
 
 const TITLE_LIMIT: usize = 256;
@@ -2416,6 +3384,7 @@ fn a_failed_store_leaves_the_batch_unacknowledged_and_the_redelivery_stores_the_
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let batch = documents(&[whoami("e1", 0)]);
     database.failing.store(true, Ordering::SeqCst);
@@ -2773,6 +3742,7 @@ fn an_event_in_year_10000_or_before_year_0_never_stalls_detection_and_is_stored_
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let late = whoami("e1", 0).replace("2026-11-10T10:00:00Z", "9999-12-31T23:59:59-01:00");
     let early = whoami("e2", 0).replace("2026-11-10T10:00:00Z", "0000-01-01T00:00:00+01:00");
@@ -2814,6 +3784,7 @@ fn a_too_long_entity_is_counted_per_field_and_its_flag_survives_a_full_group() -
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let long = "\u{1F600}".repeat(OVER_SOURCE_CHARS);
     let mut record = alert_record("a", &["e1"]);
@@ -2864,6 +3835,7 @@ fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     );
     let payloads: Vec<String> = (0..MANY_ALERTS)
         .map(|number| whoami(&format!("e{number}"), number % SECONDS_PER_MINUTE))
@@ -2921,6 +3893,7 @@ fn pg_detector(bench: &Bench) -> Result<Detector, Box<dyn Error + Send + Sync>> 
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     ))
 }
 
@@ -3327,6 +4300,7 @@ fn pg_detector_recording(bench: &Bench, record: &SharedRecord, commit: AlertSink
         (MAX_ALERTS_PER_BATCH, THREE),
         bench.dir.path().join("checkpoints"),
         policy,
+        (Default::default(), LOSS_TIMING),
     ))
 }
 

@@ -2,7 +2,7 @@ use crate::error::CorrelationError;
 use crate::window::State;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 
@@ -49,10 +49,10 @@ fn io_error(path: &Path, source: io::Error) -> CorrelationError {
 }
 
 
-/// Writes `temporary`, syncs it with the injected `sync`, then renames it over `path`: a crash leaves the old or the new checkpoint, never a half one.
+/// Writes `temporary` through a buffer, flushes it, syncs it with the injected `sync`, then renames it over `path`: a crash leaves the old or the new checkpoint, never a half one.
 pub fn save_checkpoint_with(temporary: &Path, path: &Path, state: &State, sync: fn(&File) -> io::Result<()>) -> Result<(), CorrelationError> {
-    let mut file = File::create(temporary).map_err(|source| io_error(temporary, source))?;
-    write_checkpoint(&mut file, state)?;
+    let file = File::create(temporary).map_err(|source| io_error(temporary, source))?;
+    write_checkpoint(&mut BufWriter::new(&file), state)?;
     sync(&file).map_err(|source| io_error(temporary, source))?;
     fs::rename(temporary, path).map_err(|source| io_error(path, source))
 }

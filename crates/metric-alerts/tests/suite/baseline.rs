@@ -18,7 +18,7 @@ use metric_alerts::recover::needs_recovery;
 use metric_alerts::round::{evaluate_round, RoundStates};
 use metric_alerts::rules::{parse_rules, validate_rule, MAX_FIT_POINTS};
 use metric_alerts::serve::boxed_reload_audit;
-use metric_alerts::service::{guarded_fetch, open_rules};
+use metric_alerts::service::{guarded_fetch, open_rules, MIN_ROUND_SECONDS};
 use metric_alerts::state::AlertState;
 use metric_alerts::types::{BucketStats, FetchResult, Point};
 use metric_alerts::windows::{evaluate_in_windows_with, since_breach, TenantWindows, WindowScope};
@@ -827,7 +827,7 @@ fn a_reload_adds_a_baseline_rule_and_an_invalid_one_keeps_the_old_rules() -> Tes
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let path = dir.path().join("rules.yaml");
     fs::write(&path, file_text("{kind: absence, interval: 60}"))?;
-    let engine = open_rules(&path, boxed_reload_audit(&log))?;
+    let engine = open_rules(&path, Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log))?;
     let good = condition_text("day", FIVE_DAYS, "3", "", THREE, "0.5");
     fs::write(&path, file_text(&good))?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
@@ -845,7 +845,7 @@ fn a_reload_adds_a_baseline_rule_and_an_invalid_one_keeps_the_old_rules() -> Tes
         current_config(&engine).rules.first().map(|rule| &rule.condition),
         Some(Condition::Baseline { deviations, .. }) if *deviations == DEVIATIONS
     ));
-    let missing = open_rules(&dir.path().join("absent.yaml"), boxed_reload_audit(&log));
+    let missing = open_rules(&dir.path().join("absent.yaml"), Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log));
     assert!(matches!(missing, Err(ConfigError::Io { .. })));
     Ok(())
 }
@@ -915,7 +915,7 @@ fn a_reload_between_the_recent_and_the_history_fetch_never_reaches_the_round_in_
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot-rules.yaml");
     let condition = condition_text("day", FIVE_DAYS, "3", "", THREE, "0.5");
     fs::write(&path, file_text(&condition))?;
-    let engine = open_rules(&path, boxed_reload_audit(&log))?;
+    let engine = open_rules(&path, Box::new(|| MIN_ROUND_SECONDS), boxed_reload_audit(&log))?;
     let snapshot = current_config(&engine);
     let replaced = file_text(&condition)
         .replace("id: a", "id: renamed")

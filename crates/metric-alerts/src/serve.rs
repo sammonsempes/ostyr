@@ -4,8 +4,8 @@ use crate::fetch::{agent_for, fetch_points, fetch_sets, load_fetch_settings, rea
 use crate::model::RuleFile;
 use crate::round::Fetches;
 use crate::service::{
-    load_settings, note_call, note_connect_if_quiet, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve,
-    touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
+    coming_pause, load_settings, note_call, note_connect_if_quiet, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass,
+    serve, touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
 };
 use crate::signals::{drain_reloads, production_spawn, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
 use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStart, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
@@ -303,7 +303,11 @@ pub async fn serving_with_spawn(
     let log = Arc::new(open_file_log(&start_settings.audit_file)?);
     let settings_engine = Arc::new(open_service_settings_from(settings_file, start_settings, boxed_reload_audit(&log))?);
     let first = current_config(&settings_engine);
-    let rules_engine = Arc::new(open_rules(&first.rules_file, boxed_reload_audit(&log))?);
+    let rules_engine = Arc::new(open_rules(
+        &first.rules_file,
+        coming_pause(Arc::clone(&settings_engine)),
+        boxed_reload_audit(&log),
+    )?);
     let mut reloaders = Reloaders {
         stoppers: signal_stoppers(reload.streams, Arc::clone(&settings_engine), Arc::clone(&rules_engine), reload.spawn)?,
     };

@@ -218,6 +218,7 @@ fn ordered_rule() -> Result<CorrelationRule, Box<dyn std::error::Error>> {
 fn hit(positions: &[usize]) -> Hit {
     Hit {
         timestamp_ms: 0,
+        received_ms: None,
         event_id: "e".to_string(),
         rules: positions.to_vec(),
         value: None,

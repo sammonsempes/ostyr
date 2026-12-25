@@ -14,6 +14,9 @@ const README: &str = "../../deploy/compose/README.md";
 const TEMPLATE_START: &str = "```yaml\n  - id: host.down.pc01";
 
 
+const EVERY_MACHINE_START: &str = "```yaml\n  - id: machine.down";
+
+
 const FENCE: &str = "```";
 
 
@@ -34,11 +37,16 @@ pub fn shipped_path() -> PathBuf {
 }
 
 
-pub fn template_text(readme: &str) -> Result<String, String> {
-    let start = readme.find(TEMPLATE_START).ok_or("template block not found in the README")?;
+pub fn block_text(readme: &str, first: &str) -> Result<String, String> {
+    let start = readme.find(first).ok_or("template block not found in the README")?;
     let body = readme.get(start + FENCE.len() + "yaml\n".len()..).ok_or("template block is empty")?;
     let end = body.find(FENCE).ok_or("template block is not closed")?;
     Ok(format!("rules:\n{}", body.get(..end).ok_or("template block is cut")?))
+}
+
+
+pub fn template_text(readme: &str) -> Result<String, String> {
+    block_text(readme, TEMPLATE_START)
 }
 
 
@@ -157,5 +165,17 @@ fn template_text_refuses_a_missing_or_open_block() -> TestResult {
     assert!(template_text(&format!("{TEMPLATE_START}\n    metric: x\n")).is_err());
     assert!(template_text(TEMPLATE_START.trim_end_matches("pc01")).is_err());
     assert!(template_text(&format!("{TEMPLATE_START}\n{FENCE}\n")).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_rule_of_the_readme_for_every_machine_loads() -> TestResult {
+    let readme = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(README))?;
+    let rules = parse_rules(&mut block_text(&readme, EVERY_MACHINE_START)?.as_bytes(), "README rule")?.rules;
+    let rule = find(&rules, "machine.down")?;
+    let interval = AGENT_INTERVAL_SECONDS;
+    assert_eq!((rules.len(), &rule.condition), (1, &Condition::Absence { interval }));
+    assert_eq!(rule.for_each, Some(vec![HOST_LABEL.to_owned()]));
     Ok(())
 }

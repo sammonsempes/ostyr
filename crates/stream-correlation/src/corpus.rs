@@ -81,7 +81,7 @@ pub fn parse_event(case: &Case, number: usize, line: &[u8]) -> Result<Value, Pac
 }
 
 
-/// The alert count per rule id of one case, replayed through the production `step` on a fresh state, one line at a time.
+/// The alert count per rule id of one case, replayed through the production `step` on a fresh state; a line no live window can hold is refused as late.
 pub fn replay_case(rules: &RuleSet, case: &Case, bytes: &[u8]) -> Result<BTreeMap<String, u64>, PackError> {
     event_lines(bytes)
         .into_iter()
@@ -93,7 +93,10 @@ pub fn replay_case(rules: &RuleSet, case: &Case, bytes: &[u8]) -> Result<BTreeMa
             (state.counters.invalid == 0)
                 .then_some(())
                 .ok_or_else(|| corpus_error(case, number, "no usable timestamp"))?;
-            (state.counters.late == 0)
+            state
+                .rules
+                .values()
+                .all(|windows| windows.late.is_empty())
                 .then_some(())
                 .ok_or_else(|| corpus_error(case, number, "late event"))?;
             alerts.iter().for_each(|alert| *counts.entry(alert.rule_id.clone()).or_insert(0u64) += 1);

@@ -20,5 +20,6 @@ pub mod reload;
 pub mod rules_cli;
 pub mod ruleset;
 pub mod selection;
+pub mod trim;
 pub mod types;
 pub mod window;

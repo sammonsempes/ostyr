@@ -1,8 +1,9 @@
-use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all};
+use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all, tell_held_losses};
 use crate::error::DetectionError;
+use crate::events_lost::{tell_lost_events, LOSS_TIMING};
 use crate::heartbeat::{boundary, real_now, Beating, Pulse};
 use crate::model::{
-    AlertStore, CommitPolicy, Detector, RetroParts, RuleSource, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS,
+    AlertStore, CommitPolicy, Detector, LossTiming, RetroParts, RuleSource, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS,
     MAX_ROTATED_FILES, MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
 };
 use crate::pg::{open_pg_store, system_micros};
@@ -62,7 +63,7 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
 }
 
 
-/// `run_detection` that also touches the heartbeat file at a cycle boundary once a period has passed: a cycle stuck in a commit never reaches it.
+/// `run_detection` that also touches the heartbeat file at a cycle boundary once a period has passed: a cycle stuck in a commit never reaches it. The boundary and the end of the loop tell the losses held back and the events lost, the end once the windows are saved.
 pub fn run_detection_beating(
     pipeline: &mut Pipeline,
     detector: Arc<Detector>,
@@ -73,12 +74,17 @@ pub fn run_detection_beating(
     let beats = Cell::new((Pulse::default(), VerdictState::default()));
     let checkpointing = move || {
         checkpoint_if_dirty(&saver);
+        tell_held_losses(&saver, false);
+        tell_lost_events(&saver, false);
         let (pulse, verdicts) = beats.get();
         beats.set(boundary(pulse, verdicts, &beating));
         stop()
     };
     let summary = run_loop(pipeline, &checkpointing);
-    save_all(&detector)?;
+    tell_held_losses(&detector, true);
+    let saved = save_all(&detector);
+    tell_lost_events(&detector, true);
+    saved?;
     Ok(summary)
 }
 
@@ -114,12 +120,18 @@ pub fn watch_source<Config: Send + Sync + 'static>(
 
 /// The whole service: SIGHUP first, engines, wiring, the loop; then the retro thread, each watcher and each reload thread are stopped explicitly.
 pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) -> Result<LoopReport, DetectionError> {
-    run_service_with(path, stop, commit, RELOAD_SPAWN)
+    run_service_with(path, stop, commit, RELOAD_SPAWN, LOSS_TIMING)
 }
 
 
-/// `run_service` over an injected reload spawn: a refusal is a named start error and nothing stays registered.
-pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn, spawn: SpawnFn) -> Result<LoopReport, DetectionError> {
+/// `run_service` over an injected reload spawn and the times of the alert of lost events: a refused spawn is a named start error and nothing stays registered.
+pub fn run_service_with(
+    path: &Path,
+    stop: Box<SharedStopFn>,
+    commit: AlertSinkFn,
+    spawn: SpawnFn,
+    timing: LossTiming,
+) -> Result<LoopReport, DetectionError> {
     let early = early_reloads()?;
     let file = load_detection_file(path)?;
     check_rule_pack(&file, path, cfg!(unix))?;
@@ -191,6 +203,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         (MAX_ALERTS_PER_BATCH, MAX_TENANTS),
         file.checkpoint_dir.clone(),
         policy,
+        (Arc::clone(&wiring.pulls), timing),
     ));
     let ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
     let rules_watch = watch_source(&rules, (&source, path, file.exceptions_file.as_deref()), true)?;

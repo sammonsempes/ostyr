@@ -128,6 +128,14 @@ entries:
     fr:
       meaning: "Une mesure suivie par Ostyr a dépassé sa limite, ou n'arrive plus."
       action: "Ouvrez l'alerte : elle montre de quelle mesure il s'agit. La page « Hôtes » d'Ostyr montre ensuite l'état de chaque machine."
+  - rule: metric-alerts.rule_failing
+    keep_title: true
+    en:
+      meaning: "Ostyr could not check this measurement rule for several minutes. Until it can, this rule warns you of nothing."
+      action: "Run “sudo docker compose --profile passkey ps” in the folder deploy/compose. If no service is marked “unhealthy”, one machine may be sending far too many measurements."
+    fr:
+      meaning: "Ostyr n'a pas pu vérifier cette règle de mesure pendant plusieurs minutes. Tant que cela dure, elle ne vous prévient de rien."
+      action: "Lancez « sudo docker compose --profile passkey ps » dans deploy/compose. Si aucun service n'est « unhealthy », une machine envoie peut-être trop de mesures."
   - family: "synthetic."
     keep_title: true
     en:
@@ -190,6 +198,14 @@ entries:
     fr:
       meaning: "Une règle a produit trop d'alertes en peu de temps. Ses alertes suivantes ne sont pas gardées pendant un moment."
       action: "Ouvrez l'alerte : elle montre la règle. Traitez d'abord la cause de ses alertes, sinon vous risquez d'en manquer de nouvelles."
+  - rule: detection.events-lost
+    keep_title: true
+    en:
+      meaning: "Too many events came at once, or a part of Ostyr was stopped for a long time. Ostyr did not check them: an alert may be missing."
+      action: "On the “Events” page, look for the machine that is on almost every line. If you do not know why it sends so much, unplug it from the network."
+    fr:
+      meaning: "Trop d'événements sont arrivés d'un coup, ou une partie d'Ostyr est restée longtemps arrêtée. Ostyr ne les a pas vérifiés : une alerte peut manquer."
+      action: "Sur la page « Événements », cherchez la machine présente à presque chaque ligne. Si vous ne savez pas pourquoi elle envoie autant, débranchez-la du réseau."
   - rule: cert.expiry
     keep_title: true
     en:

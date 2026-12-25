@@ -1,4 +1,5 @@
 use crate::error::DetectionError;
+use crate::events_lost::EVENTS_LOST_RULE;
 use crate::model::{DetectionFile, FixedPaths, RetroConfig, RuleSource, SinkKind, MAX_TENANTS};
 use crate::retro::validate_retro;
 use crate::retro_round::MAX_RETRO_RULES;
@@ -291,7 +292,7 @@ pub fn check_heartbeat_setting(file: &DetectionFile, settings: &Path) -> Result<
 }
 
 
-/// A correlation rule never takes a retro alert id (`retro:` or `retro.loss:`), and at most `MAX_RETRO_RULES` base rules are tagged for retro.
+/// A correlation rule never takes a retro alert id (`retro:` or `retro.loss:`) nor the id of the alert of lost events, and at most `MAX_RETRO_RULES` base rules are tagged for retro.
 pub fn check_rules(rules: &RuleSet) -> Result<(), ConfigError> {
     if rules
         .correlations
@@ -299,6 +300,11 @@ pub fn check_rules(rules: &RuleSet) -> Result<(), ConfigError> {
         .any(|rule| rule.id.starts_with(RETRO_ID_PREFIX) || rule.id.starts_with(LOSS_ID_PREFIX))
     {
         Err(retro_refusal("a correlation rule id starts with a reserved retro prefix"))
+    } else if rules.correlations.iter().any(|rule| rule.id == EVENTS_LOST_RULE) {
+        Err(ConfigError::WatchedFile {
+            file: "rules".to_owned(),
+            reason: "a correlation rule takes the id of the alert of lost events".to_owned(),
+        })
     } else if select_retro_rules(rules).rules.len() > MAX_RETRO_RULES {
         Err(retro_refusal("more base rules are tagged for retro than the maximum"))
     } else {
