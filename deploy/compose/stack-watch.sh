@@ -293,8 +293,8 @@ watch_status=1
 outcome=0
 trap enable_timer EXIT
 refresh_and_run || outcome=1
-trap - EXIT
 enable_timer || outcome=1
+trap - EXIT
 read_back_timer || outcome=1
 [ "$outcome" -eq 0 ] || fail "the watch is not proved to work: see the lines above and journalctl -u $SERVICE"
 case "$watch_status" in

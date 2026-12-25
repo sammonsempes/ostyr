@@ -861,6 +861,39 @@ services:
       timeout: 5s
       retries: 3
       start_period: 1800s
+  intel:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61170:61170
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 1500s
+    mem_limit: 1g
+    command: ["/usr/local/bin/ostyr-intel", "/etc/ostyr/intel.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
+    secrets: [pg_ca, intel_pg_password, clickhouse_intelload_password, clickhouse_intelread_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - intelstate:/var/lib/ostyr-intel
+      - ./intel-feeds:/var/lib/ostyr-intel-feeds:ro
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=61170,gid=61170,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/intel", "5100"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 1800s
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never
@@ -1094,6 +1127,7 @@ volumes:
   statusstate: {}
   slastate: {}
   vulnstate: {}
+  intelstate: {}
   passkeystate: {}
   wafadmin: {}
   wafstate: {}
@@ -1210,6 +1244,12 @@ secrets:
     file: ./secrets/vuln_pg_password
   vuln_clickhouse_password:
     file: ./secrets/vuln_clickhouse_password
+  intel_pg_password:
+    file: ./secrets/intel_pg_password
+  clickhouse_intelload_password:
+    file: ./secrets/clickhouse_intelload_password
+  clickhouse_intelread_password:
+    file: ./secrets/clickhouse_intelread_password
   zitadel_db_password:
     file: ./secrets/zitadel_db_password
   zitadel_db:

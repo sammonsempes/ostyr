@@ -22,7 +22,7 @@ probe() {
     docker run --rm --network ostyr_default "$IMAGE" sh -c "curl -sS --max-time 8 -o /dev/null '$1' >/dev/null 2>&1; echo \$?"
 }
 
-printf 'objects %s\n' "$(ch schema "SELECT count() FROM system.tables WHERE database = 'ostyr'")"
+printf 'objects %s\n' "$(ch schema "SELECT count() FROM system.tables WHERE database = 'ostyr' AND name != 'ioc_trie' AND NOT startsWith(name, 'iocs')")"
 printf 'reader_select %s\n' "$(ch reader "SELECT count() FROM events WHERE tenant = 'proof'")"
 printf 'reader_insert_code %s\n' "$(ch reader "INSERT INTO events (\`@timestamp\`, tenant, tenant_tier) VALUES (now(), 'proof', 'standard')" | code_of)"
 printf 'reader_lift_readonly_code %s\n' "$(ch reader 'SELECT 1' '&readonly=0' | code_of)"

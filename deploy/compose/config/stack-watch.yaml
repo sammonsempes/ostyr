@@ -25,6 +25,7 @@ expected:
   - statuspage
   - sla
   - vuln
+  - intel
   - passkeyenrol
   - zitadel
 ignored: []

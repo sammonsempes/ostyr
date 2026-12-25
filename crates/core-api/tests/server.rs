@@ -12,6 +12,7 @@ use axum::middleware::{from_fn, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use core_api::config::MAX_WINDOW_SECONDS;
 use core_api::error::StartupError;
 use core_api::example::example_document;
 use core_api::middleware::rate_key;
@@ -287,6 +288,27 @@ async fn a_module_runs_from_its_configuration_file() -> TestResult {
     let task = tokio::spawn(async move { run_module(&[path], extra_router(), extra_access(), vec![], &[], running, None).await });
     let address = listening_address(&listener).await.ok_or("server did not start")?;
     assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 401"));
+    stop_listener(&listener, None);
+    assert!(task.await?.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_module_starts_with_the_anonymous_limit_of_its_file() -> TestResult {
+    let dir = tempdir()?;
+    let path = module_yaml(dir.path(), "127.0.0.1:0")?;
+    let settings = fs::read_to_string(&path)?;
+    fs::write(
+        &path,
+        format!("{settings}  rate_max_anonymous_requests: 1\n  rate_window_seconds: {MAX_WINDOW_SECONDS}\n"),
+    )?;
+    let listener = new_listener();
+    let running = listener.clone();
+    let task = tokio::spawn(async move { run_module(&[path], extra_router(), extra_access(), vec![], &[], running, None).await });
+    let address = listening_address(&listener).await.ok_or("server did not start")?;
+    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 401"));
+    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 429"));
     stop_listener(&listener, None);
     assert!(task.await?.is_ok());
     Ok(())

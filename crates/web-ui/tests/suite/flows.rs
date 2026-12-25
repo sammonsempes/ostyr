@@ -22,6 +22,8 @@ mod network_host_flows;
 mod observable_flows;
 #[path = "../support/oncall_flows.rs"]
 mod oncall_flows;
+#[path = "page_requests.rs"]
+mod page_requests;
 #[path = "../support/playbook_flows.rs"]
 mod playbook_flows;
 #[path = "../support/posture_flows.rs"]
