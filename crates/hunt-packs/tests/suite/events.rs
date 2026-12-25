@@ -1,12 +1,15 @@
 use crate::common::types::TestResult;
+use crate::intel_world::ANCHOR;
 use crate::sample::params::{param, sent_params};
+use crate::schema::events_ddl;
 use crate::stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
 use crate::untouched::untouched;
 use hunt_packs::events::{
     canonical, failure_of, fetch_events, first_cursor, in_order, ip_of, load_events_settings, next_page, parse_body, parse_cursor, parse_query,
-    read_body, read_events, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest, EventsSettingsError,
-    Filter, LimitKind, CODE_ROWS, EVENTS_DATABASE, FETCH_ROWS, IP_SKEW_MS, LIMITS, MAX_BODY_BYTES, MAX_LINE_BYTES, MAX_TIE_SKIP, MIN_TIMEOUT_MS,
-    PAGE_ROWS,
+    read_body, read_events, read_pins, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest,
+    EventsSettingsError, Filter, LimitKind, ACTION_CUT, CATEGORY_CUT, CODE_ROWS, DATASET_CUT, DESTINATION_IP_CUT, EVENTS_DATABASE, FETCH_ROWS,
+    HOST_CUT, IP_SKEW_MS, KIND_CUT, LAZY_PINS, LIMITS, MAX_BODY_BYTES, MAX_CATEGORIES, MAX_LINE_BYTES, MAX_TIE_SKIP, MESSAGE_CUT, MIN_TIMEOUT_MS,
+    OUTCOME_CUT, PAGE_ROWS, PROCESS_CUT, SELECT_LIST, SOURCE_IP_CUT, USER_CUT,
 };
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
@@ -18,6 +21,7 @@ use socket2::{Domain, Socket, Type};
 use std::cell::Cell;
 use std::io::{self, Cursor as IoCursor, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 
@@ -140,7 +144,7 @@ const WINDOW_SPAN: i64 = 100;
 const TOO_MANY_LINES: i64 = 52;
 
 
-const ALIASES: usize = 24;
+const ALIASES: usize = 26;
 
 
 const SEED_START: u64 = 7;
@@ -184,7 +188,7 @@ const CODE_HEADERS: [(&str, LimitKind); 4] = [
 const WINDOW_TABLE: [(&str, i64); 4] = [("15m", 900_000), ("1h", 3_600_000), ("6h", 21_600_000), ("24h", 86_400_000)];
 
 
-const CUT_TABLE: [(&str, usize); 9] = [
+const CUT_TABLE: [(&str, usize); 10] = [
     ("host.name", 128),
     ("event.kind", 64),
     ("event.action", 128),
@@ -194,6 +198,7 @@ const CUT_TABLE: [(&str, usize); 9] = [
     ("source.ip", 64),
     ("destination.ip", 64),
     ("process.name", 128),
+    ("message", MESSAGE_CUT),
 ];
 
 
@@ -250,7 +255,9 @@ fn row(time_ms: i64, host: &str) -> Value {
         "out_destination_port": "443",
         "out_process": "curl",
         "out_process_omitted": "0",
-        "out_ingested": "0"
+        "out_ingested": "0",
+        "out_message": "Accepted publickey for root",
+        "out_message_omitted": "0"
     })
 }
 
@@ -562,11 +569,14 @@ fn the_carried_skip_counts_only_at_the_cursors_own_millisecond() -> TestResult {
 }
 
 
+const SELECT_START: &str = "SELECT\ntoString(toUnixTimestamp64Milli(`@timestamp`)) AS out_time,";
+
+
 #[test]
 fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestResult {
     let plain = statement(&Filter::None, 0);
     let hosted = statement(&Filter::Host(String::new()), OFFSET_SEVEN);
-    let pins = pin_clause(&hunt_packs::events::limits(), FETCH_ROWS);
+    let pins = pin_clause(&read_pins(), FETCH_ROWS);
     for text in [&plain, &hosted] {
         assert!(text.contains("WHERE tenant = {tenant:String}"));
         assert!(text.contains("`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')"));
@@ -574,7 +584,12 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
         assert!(text.contains("FROM events\n"));
         assert!(text.ends_with(&format!("{pins} FORMAT JSONEachRow")));
         assert!(text.contains("LIMIT 51 OFFSET"));
-        assert!(!text.contains("message") && !text.contains("command_line") && !text.contains("file.path") && !text.contains("process.args"));
+        assert_eq!(text.matches(MESSAGE_SELECT).count(), 1);
+        assert!(!text.replacen(MESSAGE_SELECT, "", 1).contains("message"));
+        assert!(!text.contains("command_line") && !text.contains("file.path") && !text.contains("process.args"));
+    }
+    for text in [&plain, &hosted, &statement(&Filter::Ip(IP_V4.to_owned()), 0)] {
+        assert!(text.starts_with(SELECT_START), "{text}");
     }
     assert!(plain.contains("OFFSET 0 SETTINGS "));
     assert!(hosted.contains("OFFSET 7 SETTINGS "));
@@ -594,8 +609,11 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
     let (ordering, _) = order.split_once("\nLIMIT").ok_or("no limit")?;
     assert!(ordering.starts_with("`@timestamp` DESC, "));
     let ordered: Vec<&str> = ordering.split(", ").skip(1).collect();
-    assert_eq!(ordered.len(), aliases.len());
-    for alias in aliases {
+    let (text, sorting): (Vec<&str>, Vec<&str>) = aliases.into_iter().partition(|alias| alias.starts_with("message"));
+    assert_eq!(text, ["message", "message_omitted"]);
+    assert_eq!(ordered.len(), sorting.len() + TIE_KEYS.len());
+    assert!(ordered.ends_with(&TIE_KEYS), "{ordered:?}");
+    for alias in sorting {
         assert!(ordered.contains(&format!("out_{alias}").as_str()), "{alias}");
     }
     for (column, cut) in CUT_TABLE {
@@ -665,6 +683,15 @@ fn the_settings_check_allows_the_readers_own_limits_and_nothing_else() -> TestRe
     let refused = spawn(move || serve(accept_guarded(&stray)?, OK, "", outside.as_bytes()));
     assert_eq!(read_at(stray_port, &request(None, 0), TENANT, LONG), Err(EventsError::ProfileChanged(1)));
     finished(refused)?;
+    let (lazy, lazy_port) = bound()?;
+    let lazy_names: Vec<&str> = LAZY_PINS.iter().map(|(name, _)| *name).collect();
+    let changed = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), lazy_names.join("\n"));
+    let lazy_refused = spawn(move || serve(accept_guarded(&lazy)?, OK, "", changed.as_bytes()));
+    assert_eq!(
+        read_at(lazy_port, &request(None, 0), TENANT, LONG),
+        Err(EventsError::ProfileChanged(LAZY_PINS.len()))
+    );
+    finished(lazy_refused)?;
     Ok(())
 }
 
@@ -748,7 +775,11 @@ fn bad_fields() -> Vec<(&'static str, Value)> {
         ("out_category", json!(vec!["c"; NINE])),
         ("out_category", json!(["c".repeat(HOSTILE_ENTRY)])),
         ("out_category", json!("process")),
-        ("out_message", json!("extra field")),
+        ("out_message", json!("m".repeat(MESSAGE_CUT + 1))),
+        ("out_message", json!(null)),
+        ("out_message_omitted", json!("01")),
+        ("out_message_omitted", json!(0)),
+        ("out_command_line", json!("extra field")),
     ]
 }
 
@@ -1150,9 +1181,10 @@ fn the_ip_statement_is_typed_bounded_by_receipt_and_never_holds_the_address() ->
     assert!(hosted.contains("AND `host.name` = {host:String}\nORDER BY"));
     for text in [&plain, &hosted, &by_ip] {
         assert!(text.contains(
-            "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested\nFROM events\nWHERE tenant = {tenant:String}"
+            "toString(if(`event.ingested` > fromUnixTimestamp64Milli(0, 'UTC') AND `event.ingested` <= fromUnixTimestamp64Milli(9999999999999, 'UTC'), toUnixTimestamp64Milli(`event.ingested`), 0)) AS out_ingested,\n"
         ));
-        assert!(text.contains("out_process, out_process_omitted, out_ingested\nLIMIT"));
+        assert!(text.contains("AS out_message_omitted\nFROM events\nWHERE tenant = {tenant:String}"));
+        assert!(text.contains("out_process, out_process_omitted, out_ingested, `event.sequence` NULLS FIRST, `_block_number`, `_part_offset`\nLIMIT"));
     }
     assert_eq!(hunt_packs::events::MAX_NOW_MS.to_string(), "9999999999999");
     assert_eq!(IP_SKEW_MS, WINDOW_TABLE[THREE].1);
@@ -1259,5 +1291,337 @@ fn a_clock_that_cannot_widen_the_bound_reads_nothing() -> TestResult {
     };
     assert_eq!(read_at(port, &edge, TENANT, LONG), Err(EventsError::Clock));
     assert!(untouched(&listener)?);
+    Ok(())
+}
+
+
+const MESSAGE_SELECT: &str = "toValidUTF8(substring(`message`, 1, 512)) AS out_message,\n\
+toString(greatest(length(`message`), 512) - 512) AS out_message_omitted\n";
+
+
+const STORED_TABLE: [(usize, usize, u64); 5] = [(0, 0, 0), (511, 511, 0), (512, 512, 0), (513, 512, 1), (4_096, 512, 3_584)];
+
+
+const TEXT_ROWS: usize = 51;
+
+
+const TWINS: u64 = 73;
+
+
+const TIE_KEYS: [&str; 3] = ["`event.sequence` NULLS FIRST", "`_block_number`", "`_part_offset`"];
+
+
+/// Columns ClickHouse gives every row of a MergeTree table, both `UInt64`: `live-events-text.sh` reads their type.
+const VIRTUAL_KEYS: [&str; 2] = ["`_block_number`", "`_part_offset`"];
+
+
+const BLOCK_ROWS: u64 = 7;
+
+
+const TENANT_CONDITION: &str = "tenant = {tenant:String}";
+
+
+const FROM_CONDITION: &str = "`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')";
+
+
+const BEFORE_CONDITION: &str = "`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')";
+
+
+fn message_row(message: &str, omitted: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut base = row(FROM + 1, "h1");
+    let object = base.as_object_mut().ok_or("not an object")?;
+    object.insert("out_message".to_owned(), json!(message));
+    object.insert("out_message_omitted".to_owned(), json!(omitted.to_string()));
+    Ok(body_of(&[base]))
+}
+
+
+#[test]
+fn the_text_of_a_line_is_given_up_to_its_cut_with_the_bytes_left_out() -> TestResult {
+    for (stored, shown, left_out) in STORED_TABLE {
+        let reply_body = message_row(&"m".repeat(stored.min(MESSAGE_CUT)), stored.saturating_sub(MESSAGE_CUT) as u64)?;
+        let event = read_served(OK, "", reply_body)??.pop().ok_or("no row")?;
+        assert_eq!((event.message.len(), event.message_omitted), (shown, left_out), "{stored}");
+    }
+    let cut_inside = format!("{}\u{fffd}", "m".repeat(MESSAGE_CUT - 1));
+    let event = parse_body(&message_row(&cut_inside, 1)?)?.pop().ok_or("no row")?;
+    assert_eq!((event.message, event.message_omitted), (cut_inside, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_that_imitates_a_row_stays_one_text() -> TestResult {
+    let hostile = "x\"}\n{\"out_time\":\"1\"}\n FORMAT TabSeparated\u{1b}[31m";
+    let rows = parse_body(&message_row(hostile, 0)?)?;
+    assert_eq!(rows.iter().map(|event| event.message.as_str()).collect::<Vec<_>>(), [hostile]);
+    Ok(())
+}
+
+
+fn filled(cut: usize, unit: &str) -> String {
+    unit.chars().cycle().take(cut).collect()
+}
+
+
+fn worst_row(unit: &str) -> Value {
+    let most = u64::MAX.to_string();
+    let last = LAST_MS.to_string();
+    json!({
+        "out_time": last,
+        "out_host": filled(HOST_CUT, unit),
+        "out_host_omitted": most,
+        "out_kind": filled(KIND_CUT, unit),
+        "out_kind_omitted": most,
+        "out_category": vec![filled(CATEGORY_CUT, unit); MAX_CATEGORIES],
+        "out_category_omitted": most,
+        "out_category_cut": most,
+        "out_action": filled(ACTION_CUT, unit),
+        "out_action_omitted": most,
+        "out_outcome": filled(OUTCOME_CUT, unit),
+        "out_outcome_omitted": most,
+        "out_dataset": filled(DATASET_CUT, unit),
+        "out_dataset_omitted": most,
+        "out_user": filled(USER_CUT, unit),
+        "out_user_omitted": most,
+        "out_source_ip": filled(SOURCE_IP_CUT, unit),
+        "out_source_ip_omitted": most,
+        "out_destination_ip": filled(DESTINATION_IP_CUT, unit),
+        "out_destination_ip_omitted": most,
+        "out_destination_port": PORT_MAX.to_string(),
+        "out_process": filled(PROCESS_CUT, unit),
+        "out_process_omitted": most,
+        "out_ingested": last,
+        "out_message": filled(MESSAGE_CUT, unit),
+        "out_message_omitted": most
+    })
+}
+
+
+#[test]
+fn the_worst_row_of_every_field_fits_a_line() -> TestResult {
+    for unit in ["\u{1}", "\u{fffd}", "\u{1}\u{fffd}", "\"", "\u{2028}"] {
+        let worst = worst_row(unit);
+        let line = worst.to_string();
+        assert!(line.len() <= MAX_LINE_BYTES, "{unit:?} {}", line.len());
+        let page = vec![worst; TEXT_ROWS];
+        let events = parse_body(&body_of(&page))?;
+        assert_eq!(events.len(), TEXT_ROWS);
+        assert!(events.iter().all(|event| event.message.chars().count() == MESSAGE_CUT));
+    }
+    Ok(())
+}
+
+
+fn tie_value(column: &str, keys: [u64; THREE]) -> Option<u64> {
+    TIE_KEYS.iter().zip(keys).find_map(|(key, value)| (*key == column).then_some(value))
+}
+
+
+fn order_of(filter: &Filter, skip: u32) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let text = statement(filter, skip);
+    let (_, order) = text.split_once("\nORDER BY ").ok_or("no order")?;
+    let (columns, _) = order.split_once("\nLIMIT").ok_or("no limit")?;
+    Ok(columns.split(", ").map(str::to_owned).collect())
+}
+
+
+/// Each row is its text, then its value of each of `TIE_KEYS`, sorted as the statement sorts them; rows equal in every key come in a place that depends on the read.
+fn stored_order(twins: &[(u64, [u64; THREE])], skip: u32) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let columns = order_of(&Filter::None, skip)?;
+    let mut rows = twins.to_vec();
+    rows.rotate_left(skip as usize % twins.len());
+    rows.sort_by_key(|(_, keys)| columns.iter().filter_map(|column| tie_value(column, *keys)).collect::<Vec<u64>>());
+    Ok(rows.into_iter().map(|(text, _)| text).collect())
+}
+
+
+/// The first page read from one state of the table, the second from another.
+fn two_pages(first_state: &[(u64, [u64; THREE])], second_state: &[(u64, [u64; THREE])]) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let first = Cursor {
+        from_ms: FROM,
+        before_ms: TIE_TIME,
+        skip: 0,
+    };
+    let opening = stored_order(first_state, 0)?;
+    let mut seen: Vec<u64> = opening.into_iter().take(PAGE_ROWS).collect();
+    let next = next_page(&first, &vec![TIE_TIME; seen.len()], first_state.len() > PAGE_ROWS, MAX_TIE_SKIP)
+        .next
+        .ok_or("no next page")?;
+    seen.extend(
+        stored_order(second_state, next.skip)?
+            .into_iter()
+            .skip(next.skip as usize)
+            .take(PAGE_ROWS),
+    );
+    Ok(seen)
+}
+
+
+/// Lines without a sequence, `BLOCK_ROWS` to an insert.
+fn inserted() -> Vec<(u64, [u64; THREE])> {
+    (0..TWINS).map(|line| (line, [0, line / BLOCK_ROWS + 1, line % BLOCK_ROWS])).collect()
+}
+
+
+#[test]
+fn events_that_differ_only_by_their_text_are_each_seen_once_over_a_page_border() -> TestResult {
+    let expected: Vec<u64> = (0..TWINS).collect();
+    let stored: Vec<(u64, [u64; THREE])> = expected.iter().rev().map(|line| (*line, [*line, 0, 0])).collect();
+    assert_eq!(two_pages(&stored, &stored)?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn events_without_a_sequence_are_each_seen_once_over_a_page_border() -> TestResult {
+    let stored: Vec<(u64, [u64; THREE])> = inserted().into_iter().rev().collect();
+    assert_eq!(two_pages(&stored, &stored)?, (0..TWINS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+/// A merge gives the rows of its parts the lowest block number and new places, in the order of the blocks.
+#[test]
+fn a_merge_between_two_pages_moves_no_event_over_the_border() -> TestResult {
+    let parts = inserted();
+    let merged: Vec<(u64, [u64; THREE])> = parts.iter().map(|(line, _)| (*line, [0, 1, *line])).collect();
+    assert_eq!(two_pages(&parts, &merged)?, (0..TWINS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+#[test]
+fn a_read_filters_on_the_named_conditions_only() -> TestResult {
+    let conditions = |filter: &Filter| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let text = statement(filter, 0);
+        let (_, rest) = text.split_once("\nFROM events\nWHERE ").ok_or("no filter")?;
+        let (filtered, _) = rest.split_once("\nORDER BY ").ok_or("no order")?;
+        Ok(filtered.split("\nAND ").map(str::to_owned).collect())
+    };
+    assert_eq!(conditions(&Filter::None)?, [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION]);
+    assert_eq!(
+        conditions(&Filter::Host("web-01".to_owned()))?,
+        [TENANT_CONDITION, FROM_CONDITION, BEFORE_CONDITION, "`host.name` = {host:String}"]
+    );
+    assert_eq!(
+        conditions(&Filter::Ip(IP_V4.to_owned()))?,
+        [
+            TENANT_CONDITION,
+            FROM_CONDITION,
+            "`@timestamp` <= fromUnixTimestamp64Milli({upper_ms:Int64}, 'UTC')",
+            "has(`host.ip`, {ip:String})",
+            "`event.ingested` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')",
+            "`event.ingested` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')",
+        ]
+    );
+    Ok(())
+}
+
+
+fn fixed_size(key: &str, ddl: &str) -> bool {
+    let column = key.trim_end_matches(" DESC").trim_end_matches(" NULLS FIRST");
+    column.starts_with('`')
+        && column.ends_with('`')
+        && ["DateTime64(", "UInt64"]
+            .iter()
+            .any(|kind| ddl.lines().any(|line| line.trim_start().starts_with(&format!("{column} {kind}"))))
+}
+
+
+fn cut_alias(key: &str) -> bool {
+    key.starts_with("out_")
+        && !key.starts_with("out_message")
+        && SELECT_LIST
+            .lines()
+            .any(|line| line.trim_end_matches(',').ends_with(&format!(" AS {key}")))
+}
+
+
+#[test]
+fn the_sort_holds_only_columns_of_a_fixed_size_and_the_ones_already_read() -> TestResult {
+    let ddl = events_ddl()?;
+    for filter in [Filter::None, Filter::Host("web-01".to_owned()), Filter::Ip(IP_V4.to_owned())] {
+        let keys = order_of(&filter, 0)?;
+        let refused: Vec<&String> = keys
+            .iter()
+            .filter(|key| !fixed_size(key, &ddl) && !cut_alias(key) && !VIRTUAL_KEYS.contains(&key.as_str()))
+            .collect();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(keys.ends_with(&TIE_KEYS.map(str::to_owned)), "{keys:?}");
+    }
+    for sent in ["`event.id`", "`message`", "substring(`event.id`", "out_message", "out_absent", "`_part`"] {
+        assert!(!fixed_size(sent, &ddl) && !cut_alias(sent) && !VIRTUAL_KEYS.contains(&sent), "{sent}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_text_is_read_for_the_rows_of_the_page_only() -> TestResult {
+    let widest = FETCH_ROWS + u64::from(MAX_TIE_SKIP);
+    for filter in [Filter::None, Filter::Host("web-01".to_owned()), Filter::Ip(IP_V4.to_owned())] {
+        let text = statement(&filter, MAX_TIE_SKIP);
+        assert!(text.contains("query_plan_optimize_lazy_materialization = 1, "));
+        assert!(text.contains(&format!("query_plan_max_limit_for_lazy_materialization = {widest}, ")));
+    }
+    Ok(())
+}
+
+
+const LOG_PROBE: &str = "log probe";
+
+
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn traced<Outcome>(call: impl FnOnce() -> Outcome) -> Result<(Outcome, String), Box<dyn std::error::Error>> {
+    LazyLock::force(&ANCHOR);
+    let sink = Sink::default();
+    let held = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || held.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        tracing::error!("log probe");
+        call()
+    });
+    let bytes = sink.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Ok((outcome, String::from_utf8(bytes)?))
+}
+
+
+#[test]
+fn a_refused_line_never_shows_its_text() -> TestResult {
+    let long = format!("{MARKER}{}", "m".repeat(MESSAGE_CUT));
+    let torn = message_row(MARKER, 0)?;
+    let half: Vec<u8> = torn.iter().copied().take(torn.len() - TWO).collect();
+    let mut mistyped = row(FROM + 1, "h1");
+    let object = mistyped.as_object_mut().ok_or("not an object")?;
+    object.insert("out_message".to_owned(), json!(MARKER));
+    object.insert("out_message_omitted".to_owned(), json!([MARKER]));
+    for refused in [message_row(&long, 0)?, half, body_of(&[mistyped])] {
+        assert!(String::from_utf8_lossy(&refused).contains(MARKER));
+        let (outcome, logged) = traced(|| read_served(OK, "", refused))?;
+        let error = outcome?.err().ok_or("accepted")?;
+        assert!(logged.contains(LOG_PROBE) && !logged.contains(MARKER), "{logged}");
+        assert_eq!(error, EventsError::Malformed);
+        assert!(!format!("{error} {error:?}").contains(MARKER));
+        assert!(std::error::Error::source(&error).is_none());
+    }
     Ok(())
 }

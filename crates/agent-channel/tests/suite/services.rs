@@ -26,6 +26,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::net::TcpSocket;
 use tokio::sync::Notify;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -581,11 +582,21 @@ async fn an_accepted_command_reaches_the_executor_while_the_subscription_stays_o
 }
 
 
+/// A lazy channel to a port held bound and never listening for as long as the socket lives.
+fn refused_channel() -> Result<(TcpSocket, Channel), Box<dyn Error>> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let address = socket.local_addr()?;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))?.connect_lazy();
+    Ok((socket, channel))
+}
+
+
 #[tokio::test]
 async fn the_command_stream_of_a_dead_channel_reports_the_status() -> TestResult {
     let dir = long_tempdir()?;
     let verifier = agent_verifier(dir.path())?;
-    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let (_held, channel) = refused_channel()?;
     let outcome = bounded(run_commands(channel, &verifier, &|| NOW, &|_command| Ok(()))).await?;
     assert_eq!(status_code(outcome), Some(Code::Unavailable));
     Ok(())
@@ -594,14 +605,14 @@ async fn the_command_stream_of_a_dead_channel_reports_the_status() -> TestResult
 
 #[tokio::test]
 async fn a_report_on_a_dead_channel_reports_the_status() -> TestResult {
-    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let (_held, channel) = refused_channel()?;
     let verdict = CommandVerdict {
         digest: Vec::new(),
         accepted: true,
         reason: String::new(),
     };
     let outcome = bounded(agent_channel::client::report_command(channel, &verdict)).await?;
-    assert!(outcome.is_err());
+    assert!(matches!(outcome, Err(ChannelError::Status(status)) if status.code() == Code::Unavailable));
     Ok(())
 }
 

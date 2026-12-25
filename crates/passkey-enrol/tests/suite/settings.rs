@@ -1,7 +1,8 @@
 use crate::support::{write_secret, ENROL_PAT, ENROL_USER};
 use core_config::error::ConfigError;
 use passkey_enrol::settings::{
-    enrol_state, is_clean_path, load_enrol_settings, parse_enrol_settings, path_text, zitadel_origin, MAX_SETTINGS_BYTES, MAX_TENANTS,
+    enrol_state, is_clean_path, load_enrol_settings, parse_enrol_settings, path_text, zitadel_origin, MAX_SETTINGS_BYTES, MAX_SIGN_IN_URL_CHARS,
+    MAX_TENANTS,
 };
 use std::error::Error;
 use std::fs;
@@ -16,6 +17,9 @@ const SHIPPED_TENANTS: usize = 2;
 
 
 const OVER_NAME: usize = 65;
+
+
+const MAX_SIGN_IN_URL: usize = 300;
 
 
 const OVER_PATH: usize = 300;
@@ -342,5 +346,91 @@ fn the_recorded_ids_file_is_required_clean_and_never_under_proc_sys_or_dev() -> 
         let text = with("/etc/ostyr-passkey-enrol/zitadel-login.yaml", bad);
         assert_eq!(refusal(&text)?, "recorded_ids_file must not be under /proc, /sys or /dev", "{bad}");
     }
+    Ok(())
+}
+
+
+pub fn with_sign_in(url: &str) -> String {
+    with("rp_name: Ostyr\n", &format!("rp_name: Ostyr\nsign_in_url: {url}\n"))
+}
+
+
+#[test]
+fn the_sign_in_url_is_optional_and_kept_as_written() -> Result<(), Box<dyn Error>> {
+    let without = parse_enrol_settings(SHIPPED, FILE)?;
+    assert_eq!(without.sign_in_url, None);
+    assert_eq!(enrol_state(&without).get("sign_in_url").map(String::as_str), Some(""));
+    for good in [
+        "https://ostyr.example.test/login",
+        "https://ostyr.example.test:9443/login",
+        "https://ostyr.example.test:1/login",
+        "https://ostyr.example.test:65535/login",
+    ] {
+        let settings = parse_enrol_settings(&with_sign_in(good), FILE)?;
+        assert_eq!(settings.sign_in_url.as_deref(), Some(good));
+        assert_eq!(enrol_state(&settings).get("sign_in_url").map(String::as_str), Some(good));
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_sign_in_url_of_any_other_form_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    for bad in [
+        "\"\"",
+        "http://ostyr.example.test/login",
+        "HTTPS://ostyr.example.test/login",
+        "javascript:alert(1)//ostyr.example.test/login",
+        "https://other.example.test/login",
+        "https://ostyr.example.test.evil.test/login",
+        "https://evil.ostyr.example.test/login",
+        "https://evilostyr.example.test/login",
+        "https://OSTYR.example.test/login",
+        "https://user@ostyr.example.test/login",
+        "https://ostyr.example.test@evil.test/login",
+        "https://ostyr.example.test:9443@evil.test/login",
+        "https://ostyr.example.test",
+        "https://ostyr.example.test/",
+        "https://ostyr.example.test/login/",
+        "https://ostyr.example.test/login/x",
+        "https://ostyr.example.test/x/login",
+        "https://ostyr.example.test//login",
+        "https://ostyr.example.test/../login",
+        "https://ostyr.example.test/login?next=x",
+        "\"https://ostyr.example.test/login#x\"",
+        "https://ostyr.example.test?/login",
+        "\"https://ostyr.example.test#/login\"",
+        "'https://ostyr.example.test\" onclick=\"x\"/login'",
+        "https://ostyr.example.test\"/login",
+        "https://ostyr.example.test<b>/login",
+        "https://ostyr.example.test:/login",
+        "https://ostyr.example.test:0/login",
+        "https://ostyr.example.test:09443/login",
+        "https://ostyr.example.test:+443/login",
+        "https://ostyr.example.test:65536/login",
+        "https://ostyr.example.test:009443/login",
+        "https://ostyr.example.test:94a3/login",
+        "https://ostyr.example.test:9443:9443/login",
+        "https://ostyr.example.test9443/login",
+    ] {
+        let reason = refusal(&with_sign_in(bad))?;
+        assert_eq!(
+            reason, "sign_in_url must be https, the rp_id host, an optional port and the path /login, at most 300 characters",
+            "{bad}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_sign_in_url_holds_at_most_300_characters() -> Result<(), Box<dyn Error>> {
+    let fixed = "https:///login".len();
+    for (length, fits) in [(MAX_SIGN_IN_URL, true), (MAX_SIGN_IN_URL + 1, false)] {
+        let host = "a".repeat(length - fixed);
+        let text = with_sign_in(&format!("https://{host}/login")).replace("ostyr.example.test", &host);
+        assert_eq!(parse_enrol_settings(&text, FILE).is_ok(), fits, "{length}");
+    }
+    assert_eq!(MAX_SIGN_IN_URL_CHARS, MAX_SIGN_IN_URL);
     Ok(())
 }
