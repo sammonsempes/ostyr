@@ -2,6 +2,7 @@ use crate::logging::captured;
 use crate::types::TestResult;
 use site_collector::dirfs::{directory_facts, open_directory, regular_file_names};
 use site_collector::error::SpoolError;
+use site_collector::forward::{read_cursor, write_cursor};
 use site_collector::frame::encode_frame;
 use site_collector::spool::{
     acknowledge, append, append_with, check_config, check_directory, open_spool, parse_segment_name, read_from, scan_segment,
@@ -194,6 +195,14 @@ fn segment_files(dir: &TempDir) -> Result<Vec<String>, Box<dyn std::error::Error
 fn last_segment(dir: &TempDir) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let names = segment_files(dir)?;
     Ok(dir.path().join(names.last().ok_or("no segment")?))
+}
+
+
+fn move_aside(dir: &TempDir, first_sequence: u64) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let path = segment_path(dir.path(), first_sequence);
+    let aside = path.with_extension("seg.unreadable");
+    fs::rename(path, &aside)?;
+    Ok(aside)
 }
 
 
@@ -449,6 +458,32 @@ fn empty_non_last_segments_and_foreign_entries_are_handled() -> TestResult {
     let spool = open_in(&dir)?;
     assert_eq!(spool_stats(&spool).next_sequence, FIFTH);
     assert!(!segment_path(dir.path(), 0).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_segment_moved_aside_by_hand_is_left_alone_and_the_spool_opens() -> TestResult {
+    let dir = scratch()?;
+    let mut spool = open_in(&dir)?;
+    push(&mut spool, Priority::Low, TOTAL_FRAMES)?;
+    drop(spool);
+    write_cursor(&open_directory(dir.path())?, SOME)?;
+    let middle = move_aside(&dir, SEGMENT_FRAMES)?;
+    let moved = fs::read(&middle)?;
+    let holed = open_in(&dir)?;
+    assert_eq!(spool_stats(&holed).next_sequence, TOTAL_FRAMES);
+    assert_eq!(spool_stats(&holed).truncated_tails, 0);
+    assert_eq!(sequences(&holed, SOME)?, (DOUBLE_SEGMENT_FRAMES..TOTAL_FRAMES).collect::<Vec<_>>());
+    let epoch = holed.epoch.clone();
+    drop(holed);
+    move_aside(&dir, DOUBLE_SEGMENT_FRAMES)?;
+    let mut shortened = open_in(&dir)?;
+    assert_ne!(shortened.epoch, epoch);
+    assert_eq!(read_cursor(&open_directory(dir.path())?)?, SEGMENT_FRAMES);
+    assert_eq!(append(&mut shortened, Priority::Low, &[0; PAYLOAD])?, SEGMENT_FRAMES);
+    assert_eq!(sequences(&shortened, SEGMENT_FRAMES)?, vec![SEGMENT_FRAMES]);
+    assert_eq!(fs::read(&middle)?, moved);
     Ok(())
 }
 
