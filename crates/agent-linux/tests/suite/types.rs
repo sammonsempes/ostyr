@@ -20,6 +20,9 @@ pub type LoggedSchedule = Result<(Result<u64, &'static str>, String), Box<dyn Er
 pub type StateRow = (String, Option<String>);
 
 
+pub type ExecStateRow = (String, Option<String>, Option<String>, Option<String>);
+
+
 pub type TamperRow = (String, Option<u64>, Option<String>);
 
 

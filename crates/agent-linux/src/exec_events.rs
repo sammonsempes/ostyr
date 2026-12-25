@@ -4,13 +4,13 @@ use crate::container::{Container, Lookup};
 use crate::container_names::{name_containers, ContainerNames};
 use crate::file_canary::CanaryState;
 use crate::file_decoy::DecoyBook;
-use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
+use crate::file_events::{file_pending, final_file_status, state_name, FileDelivery, FileHealth, OwnProcess};
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, ReadProcFn, SharedDocker, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::{CgroupRecord, ExecRecord, FilenameStatus};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -81,9 +81,19 @@ pub struct Losses {
 }
 
 
+/// What a status line says of the exec probe, and of the cgroup probe on a line of an attached thread only (the controller never tried it).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExecHealth {
+    pub probe: FileHealth,
+    pub cgroup: Option<FileHealth>,
+}
+
+
 /// What the delivery keeps between two drains.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Delivery {
+    pub health: ExecHealth,
+    pub written: Option<ExecHealth>,
     pub losses: Losses,
     pub last_status: Option<u64>,
     pub cgroup: CgroupIndex,
@@ -253,15 +263,29 @@ pub fn add_report(losses: Losses, report: &DrainReport) -> Losses {
 }
 
 
-/// Whether the status event is due: losses pending and none sent within `STATUS_INTERVAL_SECONDS`.
-pub fn status_due(losses: &Losses, last_status: Option<u64>, now: u64) -> bool {
-    losses != &Losses::default() && last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
+/// Whether a status event is due: the health changed since the last line written, else a heartbeat every `STATUS_INTERVAL_SECONDS`, losses or not.
+pub fn status_due<Health: PartialEq>(health: &Health, written: Option<&Health>, last_status: Option<u64>, now: u64) -> bool {
+    written != Some(health) || last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
 }
 
 
-/// The status event: every count under its own name, the two counter faults never folded into `kernel_dropped`.
-pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> String {
-    with_host(
+/// The state and reason keys of both probes on an exec status line, each present only when it has something to say.
+pub fn exec_health_keys(health: &ExecHealth) -> Map<String, Value> {
+    [
+        ("state", Some(state_name(health.probe.state))),
+        ("reason", health.probe.reason),
+        ("cgroup_state", health.cgroup.map(|cgroup| state_name(cgroup.state))),
+        ("cgroup_reason", health.cgroup.and_then(|cgroup| cgroup.reason)),
+    ]
+    .into_iter()
+    .filter_map(|(key, word)| word.map(|present| (key.to_owned(), json!(present))))
+    .collect()
+}
+
+
+/// The status event: the state, every count under its own name, the two counter faults never folded into `kernel_dropped`.
+pub fn status_line(health: &ExecHealth, losses: &Losses, timestamp: &str, host: Option<&str>) -> String {
+    let mut event = with_host(
         json!({
             "@timestamp": timestamp,
             "ecs": {"version": ECS_VERSION},
@@ -291,8 +315,13 @@ pub fn status_line(losses: &Losses, timestamp: &str, host: Option<&str>) -> Stri
             }},
         }),
         host,
-    )
-    .to_string()
+    );
+    event
+        .pointer_mut("/ostyr/exec_probe")
+        .and_then(Value::as_object_mut)
+        .iter_mut()
+        .for_each(|object| object.extend(exec_health_keys(health)));
+    event.to_string()
 }
 
 
@@ -357,13 +386,16 @@ pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: 
     };
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| status_line(&pending, text, sink.host.as_deref()))
+        .map(|text| status_line(&state.health, &pending, text, sink.host.as_deref()))
         .collect();
-    let sent =
-        status_due(&pending, state.last_status, now) && !status.is_empty() && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
+    let sent = status_due(&state.health, state.written.as_ref(), state.last_status, now)
+        && !status.is_empty()
+        && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
     own_loss_text(spool_full, batch.bad_time).iter().for_each(|text| tracing::warn!("{text}"));
     Ok(if sent {
         Delivery {
+            health: state.health,
+            written: Some(state.health),
             losses: Losses::default(),
             last_status: Some(now),
             cgroup: resolved,
@@ -371,6 +403,8 @@ pub fn deliver_with(sink: &ExecSink, state: Delivery, drained: &Drained, input: 
         }
     } else {
         Delivery {
+            health: state.health,
+            written: state.written,
             losses: pending,
             last_status: state.last_status,
             cgroup: resolved,
@@ -421,7 +455,7 @@ pub struct ThreadDelivery {
 impl Drop for ThreadDelivery {
     fn drop(&mut self) {
         log_final_status(
-            final_status(&self.sink, &self.state.losses),
+            final_status(&self.sink, &self.state.health, &self.state.losses),
             self.state.losses != Losses::default(),
             "exec",
         );
@@ -463,11 +497,11 @@ pub fn cgroup_drain(drains: &[ProbeDrain]) -> Option<&Drained<CgroupRecord>> {
 
 
 /// The pending counts as one status line within the whole `max_spool_bytes`, whatever the interval; `false` when nothing is pending or the bound refuses it.
-pub fn final_status(sink: &ExecSink, losses: &Losses) -> io::Result<bool> {
+pub fn final_status(sink: &ExecSink, health: &ExecHealth, losses: &Losses) -> io::Result<bool> {
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
         .iter()
-        .map(|text| status_line(losses, text, sink.host.as_deref()))
+        .map(|text| status_line(health, losses, text, sink.host.as_deref()))
         .collect();
     if losses == &Losses::default() || status.is_empty() {
         Ok(false)

@@ -5,10 +5,10 @@ use agent_linux::cgroup::CgroupInput;
 use agent_linux::container::Container;
 use agent_linux::exec_events::{
     add_report, deliver, deliver_or_stop, deliver_with, epoch_unless, exec_cap, exec_drain, exec_line, exec_lines, final_status, log_final_status,
-    now_text, own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC,
-    DATASET_STATUS, EPOCH_TEXT, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
+    now_text, own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecHealth, ExecSink, Losses,
+    DATASET_EXEC, DATASET_STATUS, EPOCH_TEXT, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
 };
-use agent_linux::file_events::OwnProcess;
+use agent_linux::file_events::{FileHealth, FileState, OwnProcess};
 use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
@@ -297,7 +297,7 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
             ..Losses::default()
         }
     );
-    let line: Value = serde_json::from_str(&status_line(&third, STATUS_STAMP, None))?;
+    let line: Value = serde_json::from_str(&status_line(&ExecHealth::default(), &third, STATUS_STAMP, None))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(&line, "/event/dataset"), DATASET_STATUS);
     assert_eq!(at(&line, "/ecs/version"), core_audit::ecs::ECS_VERSION);
@@ -317,16 +317,83 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
 }
 
 
+/// An attached exec probe whose cgroup probe is attached, or unavailable with this reason.
+fn attached_health(cgroup_reason: Option<&'static str>) -> ExecHealth {
+    ExecHealth {
+        probe: FileHealth {
+            state: FileState::Attached,
+            reason: None,
+        },
+        cgroup: Some(FileHealth {
+            state: cgroup_reason.map_or(FileState::Attached, |_| FileState::Unavailable),
+            reason: cgroup_reason,
+        }),
+    }
+}
+
+
 #[test]
-fn the_status_is_due_only_with_losses_and_at_most_once_a_minute() -> TestResult {
-    let lost = Losses {
-        limited: 1,
-        ..Losses::default()
+fn a_change_of_health_writes_a_status_line_in_the_same_second() -> TestResult {
+    let fixture = fixture(clock_zero)?;
+    let quiet = drained(vec![], KernelDropped::Counted(0));
+    let first = deliver(&fixture.sink, Delivery::default(), &quiet)?;
+    let same = deliver(&fixture.sink, first, &quiet)?;
+    assert_eq!(status_events(&fixture.sink.spool)?.len(), 1);
+    let changed = Delivery {
+        health: attached_health(Some("Attach")),
+        ..same
     };
-    assert!(!status_due(&Losses::default(), None, STATUS_INTERVAL_SECONDS * PAIR));
-    assert!(status_due(&lost, None, 0));
-    assert!(!status_due(&lost, Some(1), STATUS_INTERVAL_SECONDS));
-    assert!(status_due(&lost, Some(1), STATUS_INTERVAL_SECONDS + 1));
+    let told = deliver(&fixture.sink, changed, &quiet)?;
+    let events = status_events(&fixture.sink.spool)?;
+    assert_eq!(events.len(), PAIR_LEN);
+    let words: Vec<Option<&str>> = ["state", "reason", "cgroup_state", "cgroup_reason"]
+        .into_iter()
+        .map(|key| {
+            events
+                .last()
+                .and_then(|event| event.pointer(&format!("/ostyr/exec_probe/{key}")))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(words, [Some("attached"), None, Some("unavailable"), Some("Attach")]);
+    assert_eq!(told.written, Some(attached_health(Some("Attach"))));
+    Ok(())
+}
+
+
+#[test]
+fn a_full_spool_keeps_the_line_due_and_adds_the_losses_up() -> TestResult {
+    let fixture = fixture(clock_zero)?;
+    fs::write(&fixture.sink.spool, padding(usize::try_from(MAX_SPOOL)?))?;
+    let healthy = Delivery {
+        health: attached_health(None),
+        ..Delivery::default()
+    };
+    let refused = [PAIR, LIMITED_THIRD].into_iter().try_fold(healthy, |state, dropped| {
+        deliver(&fixture.sink, state, &drained(vec![], KernelDropped::Counted(dropped)))
+    })?;
+    assert_eq!((refused.written, refused.last_status), (None, None));
+    fs::write(&fixture.sink.spool, "")?;
+    let told = deliver(&fixture.sink, refused, &drained(vec![], KernelDropped::Counted(0)))?;
+    let events = status_events(&fixture.sink.spool)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.first().map(|event| at(event, "/ostyr/exec_probe/kernel_dropped")),
+        Some(&(PAIR + LIMITED_THIRD).into())
+    );
+    assert_eq!(told.losses, Losses::default());
+    Ok(())
+}
+
+
+#[test]
+fn the_status_is_due_on_a_change_or_once_a_minute_losses_or_not() -> TestResult {
+    let attached = attached_health(None);
+    let blind = attached_health(Some("Attach"));
+    assert!(status_due(&attached, None, None, 0));
+    assert!(!status_due(&attached, Some(&attached), Some(1), STATUS_INTERVAL_SECONDS));
+    assert!(status_due(&attached, Some(&attached), Some(1), STATUS_INTERVAL_SECONDS + 1));
+    assert!(status_due(&blind, Some(&attached), Some(1), 1));
     assert_eq!(own_loss_text(0, 0), None);
     assert!(own_loss_text(LIMITED_THIRD, 0).is_some_and(|text| text.contains("spool_full=3")));
     assert!(own_loss_text(0, PAIR).is_some_and(|text| text.contains("bad_time=2")));
@@ -540,8 +607,8 @@ fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
         limited: 1,
         ..Losses::default()
     };
-    assert!(!final_status(&far, &losses)?);
-    assert!(final_status(&fixture.sink, &losses)?);
+    assert!(!final_status(&far, &ExecHealth::default(), &losses)?);
+    assert!(final_status(&fixture.sink, &ExecHealth::default(), &losses)?);
     assert_eq!(status_events(&fixture.sink.spool)?.len(), 1);
     assert_eq!(status_timestamp(FAR_FUTURE_NANOS, 0), None);
     Ok(())
@@ -553,10 +620,16 @@ fn every_exec_and_status_line_passes_the_siem_ingest_envelope_check() -> TestRes
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
     let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp, None, None);
     let status_stamp = status_timestamp(OFFSET_NANOS, 1).ok_or("no status timestamp")?;
-    let status = status_line(&Losses::default(), &status_stamp, None);
+    let status = status_line(&ExecHealth::default(), &Losses::default(), &status_stamp, None);
     assert!(siem_ingest::parse::check_message(exec.as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(status.as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(status_line(&Losses::default(), "", None).as_bytes(), ENVELOPE_LIMIT).is_err());
+    let blind = status_line(&attached_health(Some("Attach")), &Losses::default(), &status_stamp, None);
+    assert!(siem_ingest::parse::check_message(blind.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(
+        status_line(&ExecHealth::default(), &Losses::default(), "", None).as_bytes(),
+        ENVELOPE_LIMIT
+    )
+    .is_err());
     Ok(())
 }
 
@@ -589,6 +662,8 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
             limited: PENDING_LIMITED,
             ..Losses::default()
         },
+        health: ExecHealth::default(),
+        written: Some(ExecHealth::default()),
         last_status: Some(LAST_STATUS),
         cgroup: CgroupIndex::default(),
         names: Default::default(),
@@ -638,8 +713,7 @@ fn recursion_misses_are_counted_per_state_and_reach_the_status_line() -> TestRes
             ..Losses::default()
         }
     );
-    assert!(status_due(&down, None, 0));
-    let line: Value = serde_json::from_str(&status_line(&down, STATUS_STAMP, None))?;
+    let line: Value = serde_json::from_str(&status_line(&ExecHealth::default(), &down, STATUS_STAMP, None))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(counts, "/recursion_missed"), RECURSION_FIRST + RECURSION_SECOND);
     assert_eq!(
@@ -714,6 +788,7 @@ fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
     deliver(&sink, Delivery::default(), &drained(records.clone(), KernelDropped::Counted(BIG_DROP)))?;
     assert!(final_status(
         &sink,
+        &ExecHealth::default(),
         &Losses {
             limited: 1,
             ..Losses::default()
@@ -732,7 +807,7 @@ fn every_exec_event_carries_the_host_name_and_none_is_absent_without_one() -> Te
         .for_each(|event| assert!(event.pointer("/host").is_none()));
     let direct: Value = serde_json::from_str(&exec_line(&record(FIRST_PID, 0, "a"), STATUS_STAMP, Some(HOST_NAME), None))?;
     assert_eq!(at(&direct, "/host/name"), HOST_NAME);
-    let status: Value = serde_json::from_str(&status_line(&Losses::default(), STATUS_STAMP, Some(HOST_NAME)))?;
+    let status: Value = serde_json::from_str(&status_line(&ExecHealth::default(), &Losses::default(), STATUS_STAMP, Some(HOST_NAME)))?;
     assert_eq!(at(&status, "/host/name"), HOST_NAME);
     Ok(())
 }
@@ -856,13 +931,12 @@ fn a_record_refused_for_its_time_is_never_looked_up() -> TestResult {
 
 
 #[test]
-fn pending_container_counts_make_a_status_due() -> TestResult {
+fn pending_container_counts_are_on_the_status_line() -> TestResult {
     let losses = Losses {
         container_gone: 1,
         ..Losses::default()
     };
-    assert!(status_due(&losses, None, 0));
-    assert!(status_line(&losses, STATUS_STAMP, None).contains("\"container_gone\":1"));
+    assert!(status_line(&ExecHealth::default(), &losses, STATUS_STAMP, None).contains("\"container_gone\":1"));
     Ok(())
 }
 

@@ -285,7 +285,14 @@ async fn the_linux_agent_runs_the_source_and_the_agent_side_by_side() -> TestRes
     .await?;
     assert_eq!((totals.polls, totals.spooled, totals.agent_runs), (TWO, TWO, 0));
     let spooled = lines(&dir.path().join("spool"))?;
-    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + 1);
+    assert_eq!(spooled.len(), LEN_TWO + 1 + LEN_TWO + 1 + LEN_TWO);
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("ostyr.exec_probe.status") && line.contains("disabled"))
+            .count(),
+        1
+    );
     assert_eq!(
         spooled
             .iter()

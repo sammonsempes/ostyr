@@ -1,6 +1,6 @@
 use crate::cgroup::CgroupInput;
 use crate::error::SourceError;
-use crate::exec_events::{add_report, cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecSink, Losses, ThreadDelivery};
+use crate::exec_events::{add_report, cgroup_drain, deliver_or_stop_with, exec_drain, Delivery, ExecHealth, ExecSink, Losses, ThreadDelivery};
 use crate::exec_events::{status_timestamp, STATUS_INTERVAL_SECONDS};
 use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
 use crate::file_decoy::{book_drain, lost_text, refresh, DecoyBook, DecoyEnv, DecoySource};
@@ -97,6 +97,10 @@ pub const CAUSE_SPAWN: &str = "Spawn";
 
 
 pub const CAUSE_DEADLINE: &str = "LoadDeadline";
+
+
+/// Enabled again before the next start is allowed: no probe runs and none has failed.
+pub const CAUSE_WAITING: &str = "waiting_retry";
 
 
 pub const ACTION_CGROUP_LOAD: &str = "cgroup_probe.load";
@@ -300,14 +304,14 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                     failures: &failure_sender,
                     states: &state_sender,
                 };
-                job_attached
-                    .get()
-                    .iter()
-                    .for_each(|report| file_step(&step, &mut thread_state, report, &drains));
+                job_attached.get().iter().for_each(|report| {
+                    file_step(&step, &mut thread_state, report, &drains);
+                    thread_state.state.health = exec_health(report);
+                });
                 let mkdir = cgroup_drain(&drains).cloned();
                 let probe_attached = job_attached
                     .get()
-                    .is_some_and(|report| !report.unavailable.iter().any(|entry| entry.probe == CGROUP_PROBE.name));
+                    .is_some_and(|report| unavailable_probe(report, CGROUP_PROBE.name).is_none());
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
@@ -349,7 +353,7 @@ pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached
     let drained = file_drain(drains).unwrap_or(&empty);
     let now = (step.env.sink.monotonic)();
     let held = std::mem::take(&mut thread.canary);
-    let (judged, others, seen) = if report.unavailable.is_empty() {
+    let (judged, others, seen) = if unavailable_probe(report, FILE_PROBE.name).is_none() {
         canary_drain(held, &step.env.canary, &step.env.sink.own, now, drained)
     } else {
         (held, drained.clone(), 0)
@@ -442,12 +446,42 @@ pub fn deliver_decoy_losses(step: &FileStep, lost: &[(Option<usize>, u64)], now:
 }
 
 
-/// What the probe thread says of the file probe once the attach report exists: its first unavailable entry's reason, else `unconfirmed`.
+/// The entry of one optional probe in the unavailable list, found by its own name.
+pub fn unavailable_probe<'report>(attached: &'report Attached, name: &str) -> Option<&'report FileProbeUnavailable> {
+    attached.unavailable.iter().find(|entry| entry.probe == name)
+}
+
+
+/// The health of one optional probe: `unavailable` with its own reason, else the given state.
+pub fn probe_health(attached: &Attached, name: &str, available: FileState) -> FileHealth {
+    unavailable_probe(attached, name).map_or(
+        FileHealth {
+            state: available,
+            reason: None,
+        },
+        |entry| FileHealth {
+            state: FileState::Unavailable,
+            reason: Some(load_error_name(&entry.reason)),
+        },
+    )
+}
+
+
+/// What the probe thread says of the file probe once the attach report exists: its own unavailable reason, else `unconfirmed`.
 pub fn file_health(attached: &Attached) -> FileHealth {
-    attached.unavailable.first().map_or(FileHealth::default(), |entry| FileHealth {
-        state: FileState::Unavailable,
-        reason: Some(load_error_name(&entry.reason)),
-    })
+    probe_health(attached, FILE_PROBE.name, FileState::Unconfirmed)
+}
+
+
+/// What the probe thread says on its exec status line: the exec probe is attached (it is required), the cgroup probe under its own name.
+pub fn exec_health(attached: &Attached) -> ExecHealth {
+    ExecHealth {
+        probe: FileHealth {
+            state: FileState::Attached,
+            reason: None,
+        },
+        cgroup: Some(probe_health(attached, CGROUP_PROBE.name, FileState::Attached)),
+    }
 }
 
 
@@ -477,7 +511,7 @@ pub fn controller_health(controller: &Controller, enabled: bool) -> Option<FileH
     } else if loading {
         None
     } else {
-        controller.last_reason.map(failed)
+        Some(failed(controller.last_reason.unwrap_or(CAUSE_WAITING)))
     }
 }
 
@@ -487,14 +521,14 @@ pub fn status_written(result: io::Result<bool>) -> bool {
     match result {
         Ok(done) => done,
         Err(error) => {
-            tracing::warn!(%error, "file probe status not written");
+            tracing::warn!(%error, "probe status not written");
             false
         }
     }
 }
 
 
-/// The controller's one status line of a tick: written on a change of health and every `STATUS_INTERVAL_SECONDS`, kept pending when the spool refuses it.
+/// The controller's status lines of a tick, both probes: written on a change of health and every `STATUS_INTERVAL_SECONDS`, kept pending when the spool refuses it.
 pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv) -> Controller {
     match controller_health(&controller, enabled) {
         None => Controller { status: None, ..controller },
@@ -550,7 +584,7 @@ pub fn unload_action(name: &str) -> &'static str {
 pub fn audit_file_loads(controller: Controller, attached: &Attached, env: &ProbeEnv, audit: &SharedAuditFn) -> Controller {
     file_probe_names().into_iter().fold(controller, |current, name| {
         let mut causes = current.file_causes;
-        match attached.unavailable.iter().find(|entry| entry.probe == name) {
+        match unavailable_probe(attached, name) {
             Some(entry) => {
                 let reason = load_error_name(&entry.reason);
                 let key = format!("{RESULT_FAILED}:{reason}");

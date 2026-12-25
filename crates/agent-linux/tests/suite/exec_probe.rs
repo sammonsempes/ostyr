@@ -1,10 +1,10 @@
 use crate::support::scoped_logging;
-use crate::types::{StateRow, TestResult};
+use crate::types::{ExecStateRow, StateRow, TestResult};
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_channel::types::PauseFuture;
 use agent_linux::error::SourceError;
 use agent_linux::exec_events::ThreadDelivery;
-use agent_linux::exec_events::{Delivery, ExecSink};
+use agent_linux::exec_events::{status_timestamp, Delivery, ExecSink};
 use agent_linux::exec_probe::{
     audit_file_loads, deliver_decoy_losses, end_on_spool_error, file_step, finish, join_ended, named_entry, not_built, observe, probe_entry, record,
     run_exec_controller, settle_ended, settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, FileStep,
@@ -28,6 +28,7 @@ use ebpf_probes::decoy::DecoyHit;
 use ebpf_probes::decoy_fs::{DecoyError, DecoyFile, DecoySet};
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
+use ebpf_probes::object::ObjectError;
 use ebpf_probes::record::{decode_exec, ExecRecord, FileRecord, EXEC_RECORD_BYTES};
 use ebpf_probes::types::DecoyKey;
 use std::fs;
@@ -752,7 +753,7 @@ const LIMITED_SECOND: u64 = 5;
 const LIMITED_DELIVERIES: usize = 2;
 
 
-const SPOOLED_AFTER_TWO_DELIVERIES: usize = 3;
+const SPOOLED_AFTER_TWO_DELIVERIES: usize = 4;
 
 
 fn lossy(limited: u64) -> Result<Drained, Box<dyn std::error::Error>> {
@@ -769,9 +770,10 @@ fn probe_lossy_then_stopped(
     _max_polls: u32,
     _own_tgid: u32,
     _decoys: DecoyWanted<'_>,
-    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
+    attached(&[], true);
     [LIMITED_FIRST, LIMITED_SECOND]
         .into_iter()
         .filter_map(|limited| lossy(limited).ok())
@@ -853,28 +855,25 @@ fn a_panic_leaves_a_final_status_and_is_still_audited_as_panicked() -> TestResul
     let env = fresh_environment(probe_lossy_then_panicking, directory.path());
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
     wait_until(|| finished(&started))?;
-    tick(started, true, 1, &env, sink.audit.as_ref());
     assert_eq!(status_limited(&env)?, vec![LIMITED_FIRST, LIMITED_SECOND]);
+    tick(started, true, 1, &env, sink.audit.as_ref());
+    assert_eq!(status_limited(&env)?, vec![LIMITED_FIRST, LIMITED_SECOND, 0]);
     assert!(audited(&sink)?.contains("panicked"));
     Ok(())
 }
 
 
 #[test]
-fn a_thread_with_nothing_pending_writes_no_final_status() -> TestResult {
+fn a_thread_with_nothing_pending_writes_its_first_line_and_no_final_one() -> TestResult {
+    let _log = scoped_logging();
     let sink = audit()?;
     let directory = tempdir()?;
-    let env = fresh_environment(probe_loaded, directory.path());
+    let env = fresh_environment(probe_attaching_and_delivering, directory.path());
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
-    wait_until(|| {
-        started
-            .run
-            .as_ref()
-            .is_some_and(|run| run.records.load(Ordering::Relaxed) == FIRST_DELIVERY + SECOND_DELIVERY)
-    })?;
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == 1))?;
     let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
     wait_until(|| finished(&stopping))?;
-    assert!(status_limited(&env)?.is_empty());
+    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None))]);
     Ok(())
 }
 
@@ -963,6 +962,25 @@ fn hold_file(name: &str) -> std::path::PathBuf {
 
 fn hold_until_released(name: &str) {
     sleep_while(|| !hold_file(name).exists());
+}
+
+
+/// A number shared by the threads of one test, kept in a file and replaced whole; 0 before the first write.
+fn read_number(name: &str) -> u64 {
+    fs::read_to_string(hold_file(name)).ok().and_then(|text| text.parse().ok()).unwrap_or(0)
+}
+
+
+fn write_number(name: &str, value: u64) -> io::Result<()> {
+    let fresh = hold_file(name).with_extension("new");
+    fs::write(&fresh, value.to_string())?;
+    fs::rename(fresh, hold_file(name))
+}
+
+
+/// The pid of the last child `spawn_remembered` started.
+fn child_pid() -> u32 {
+    u32::try_from(read_number("child")).unwrap_or(0)
 }
 
 
@@ -1620,7 +1638,7 @@ fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -
 }
 
 
-fn status_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+fn spooled_or_none(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
     let text = fs::read_to_string(&env.sink.spool).or_else(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             Ok(String::new())
@@ -1631,7 +1649,12 @@ fn status_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::e
     Ok(text
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+
+fn status_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    Ok(spooled_or_none(env)?
         .into_iter()
         .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file_probe.status".into()))
         .collect())
@@ -1827,6 +1850,10 @@ fn a_disabled_probe_writes_one_line_per_interval_over_120_ticks() -> TestResult 
         tick(controller, false, now, &env, sink.audit.as_ref())
     });
     assert_eq!(states(&env)?, vec![state_of("disabled", None), state_of("disabled", None)]);
+    assert_eq!(
+        exec_states(&env)?,
+        vec![controller_row("disabled", None), controller_row("disabled", None)]
+    );
     let text = fs::read_to_string(&env.sink.spool)?;
     assert!(text
         .lines()
@@ -1846,30 +1873,364 @@ fn not_built_is_its_own_state() -> TestResult {
     let failed = tick(started, true, 1, &env, sink.audit.as_ref());
     tick(failed, true, TICKS, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("not_built", Some("NotBuilt"))]);
+    assert_eq!(exec_states(&env)?, vec![controller_row("not_built", Some("NotBuilt"))]);
     Ok(())
 }
 
 
+fn probe_of_a_writable_object(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    Err(LoadError::Object(ObjectError::Writable))
+}
+
+
+fn probe_unparsable(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    Err(LoadError::Parse)
+}
+
+
 #[test]
-fn a_failed_panicked_or_unspawned_probe_is_unavailable_with_its_fixed_reason() -> TestResult {
+fn a_probe_that_does_not_run_writes_both_lines_with_its_reason_each_minute() -> TestResult {
     let _log = scoped_logging();
     let sink = audit()?;
     let directory = tempdir()?;
-    let cases: Vec<(ProbeFn, &str)> = vec![(probe_failing, "ProgramLoad"), (probe_panicking, "Panic")];
+    let cases: Vec<(ProbeFn, &str)> = vec![
+        (probe_of_a_writable_object, "Object"),
+        (probe_unparsable, "Parse"),
+        (probe_failing, "ProgramLoad"),
+        (probe_panicking, "Panic"),
+    ];
     cases.into_iter().try_for_each(|(probe, reason)| -> TestResult {
         let env = fresh_environment(probe, &make_directory(&directory.path().join(reason))?);
         let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
         wait_until(|| finished(&started))?;
-        tick(started, true, 1, &env, sink.audit.as_ref());
+        let waiting = (1..EXEC_PROBE_RETRY_SECONDS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
         assert_eq!(states(&env)?, vec![state_of("unavailable", Some(reason))]);
+        assert_eq!(exec_states(&env)?, vec![controller_row("unavailable", Some(reason))]);
+        let again = tick(waiting, true, EXEC_PROBE_RETRY_SECONDS, &env, sink.audit.as_ref());
+        wait_until(|| finished(&again))?;
+        tick(again, true, EXEC_PROBE_RETRY_SECONDS + 1, &env, sink.audit.as_ref());
+        assert_eq!(states(&env)?, vec![state_of("unavailable", Some(reason)); FILE_DELIVERIES]);
+        assert_eq!(exec_states(&env)?, vec![controller_row("unavailable", Some(reason)); FILE_DELIVERIES]);
         Ok(())
     })?;
     let refused = ProbeEnv {
         spawn: refuse_spawn,
         ..fresh_environment(probe_failing, directory.path())
     };
-    tick(Controller::default(), true, 0, &refused, sink.audit.as_ref());
-    assert_eq!(states(&refused)?, vec![state_of("unavailable", Some("Spawn"))]);
+    (0..=EXEC_PROBE_RETRY_SECONDS).fold(Controller::default(), |controller, now| {
+        tick(controller, true, now, &refused, sink.audit.as_ref())
+    });
+    assert_eq!(states(&refused)?, vec![state_of("unavailable", Some("Spawn")); FILE_DELIVERIES]);
+    assert_eq!(
+        exec_states(&refused)?,
+        vec![controller_row("unavailable", Some("Spawn")); FILE_DELIVERIES]
+    );
+    Ok(())
+}
+
+
+/// The state, reason, cgroup state and cgroup reason of every exec status line.
+fn exec_states(env: &ProbeEnv) -> Result<Vec<ExecStateRow>, Box<dyn std::error::Error>> {
+    Ok(exec_status_lines(env)?
+        .iter()
+        .map(|event| {
+            let word = |key: &str| {
+                event
+                    .pointer(&format!("/ostyr/exec_probe/{key}"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            (
+                word("state").unwrap_or_else(|| "absent".to_owned()),
+                word("reason"),
+                word("cgroup_state"),
+                word("cgroup_reason"),
+            )
+        })
+        .collect())
+}
+
+
+fn exec_status_lines(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    Ok(spooled_or_none(env)?
+        .into_iter()
+        .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.exec_probe.status".into()))
+        .collect())
+}
+
+
+/// A line of the controller: it never holds a word about the cgroup probe.
+fn controller_row(state: &str, reason: Option<&str>) -> ExecStateRow {
+    (state.to_owned(), reason.map(str::to_owned), None, None)
+}
+
+
+/// A line of the attached thread, the cgroup probe being in this state.
+fn attached_row((cgroup, reason): StateRow) -> ExecStateRow {
+    ("attached".to_owned(), None, Some(cgroup), reason)
+}
+
+
+fn minutes_clock() -> u64 {
+    read_number("minutes")
+}
+
+
+const LAST_OF_THE_FIRST_MINUTE: u64 = 59;
+
+
+const SECOND_MINUTE: u64 = 60;
+
+
+const LAST_OF_THE_SECOND_MINUTE: u64 = 119;
+
+
+const THIRD_MINUTE: u64 = 120;
+
+
+fn probe_quiet_for_three_minutes(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], false);
+    [0, LAST_OF_THE_FIRST_MINUTE, SECOND_MINUTE, LAST_OF_THE_SECOND_MINUTE, THIRD_MINUTE]
+        .into_iter()
+        .try_for_each(|second| -> TestResult {
+            write_number("minutes", second)?;
+            deliver(poll_of(lossy(0)?));
+            Ok(())
+        })
+        .map_err(|_| LoadError::Parse)?;
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+#[test]
+fn a_healthy_probe_without_losses_writes_a_line_each_minute() -> TestResult {
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let base = fresh_environment(probe_quiet_for_three_minutes, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            monotonic: minutes_clock,
+            ..base.sink
+        },
+        ..base
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == FILE_DELIVERIES + 1))?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None)); FILE_DELIVERIES + 1]);
+    let lines = exec_status_lines(&env)?;
+    let stamps: Vec<Option<&str>> = lines
+        .iter()
+        .map(|event| event.pointer("/@timestamp").and_then(serde_json::Value::as_str))
+        .collect();
+    let expected: Vec<Option<String>> = [0, SECOND_MINUTE, THIRD_MINUTE]
+        .into_iter()
+        .map(|second| status_timestamp(FIXED_OFFSET_NANOS, second))
+        .collect();
+    assert_eq!(stamps, expected.iter().map(Option::as_deref).collect::<Vec<_>>());
+    assert_eq!(status_limited(&env)?, [0, 0, 0]);
+    Ok(())
+}
+
+
+fn lost_cgroup() -> FileProbeUnavailable {
+    FileProbeUnavailable {
+        probe: "cgroup",
+        reason: LoadError::Parse,
+    }
+}
+
+
+fn spawn_remembered(path: &Path) -> io::Result<std::process::Child> {
+    let child = spawn_exited_true(path)?;
+    write_number("child", u64::from(child.id()))?;
+    Ok(child)
+}
+
+
+/// Attaches without the given probes, starts a canary round, then lets its child be seen until the verdict.
+fn settle_without(
+    lost: &[FileProbeUnavailable],
+    stop: &AtomicBool,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(lost, false);
+    deliver(file_poll_of(Vec::new()));
+    (0..FILE_CANARY_DRAINS).for_each(|_| {
+        let canary = FileRecord {
+            pid: child_pid(),
+            inode: FILE_INODE,
+            ..file_record()
+        };
+        deliver(file_poll_of(vec![canary]));
+    });
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+fn probe_with_both(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    settle_without(&[], stop, attached, deliver)
+}
+
+
+fn probe_without_cgroup(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    settle_without(&[lost_cgroup()], stop, attached, deliver)
+}
+
+
+fn probe_without_file(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    settle_without(&[lost_file(attach_failure())], stop, attached, deliver)
+}
+
+
+fn probe_without_either(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _decoys: DecoyWanted<'_>,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    settle_without(&[lost_cgroup(), lost_file(attach_failure())], stop, attached, deliver)
+}
+
+
+#[test]
+fn each_optional_probe_is_told_under_its_own_name_and_only_the_file_probe_stops_its_check() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let checked = vec![state_of("unconfirmed", None), state_of("attached", None)];
+    let unchecked = vec![state_of("unavailable", Some("Attach"))];
+    let cases: Vec<(&str, ProbeFn, Vec<StateRow>, StateRow)> = vec![
+        ("both", probe_with_both, checked.clone(), state_of("attached", None)),
+        ("no-cgroup", probe_without_cgroup, checked, state_of("unavailable", Some("Parse"))),
+        ("no-file", probe_without_file, unchecked.clone(), state_of("attached", None)),
+        ("neither", probe_without_either, unchecked, state_of("unavailable", Some("Parse"))),
+    ];
+    cases.into_iter().try_for_each(|(name, probe, file_rows, cgroup)| -> TestResult {
+        let base = canary_environment(probe, &make_directory(&directory.path().join(name))?);
+        let env = ProbeEnv {
+            canary: CanaryEnv {
+                spawn: spawn_remembered,
+                ..base.canary
+            },
+            ..base
+        };
+        let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+        wait_until(|| states(&env).is_ok_and(|rows| rows.len() == file_rows.len()))?;
+        let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+        wait_until(|| finished(&stopping))?;
+        assert_eq!(states(&env)?, file_rows, "{name}");
+        assert_eq!(exec_states(&env)?.first(), Some(&attached_row(cgroup)), "{name}");
+        Ok(())
+    })
+}
+
+
+/// Room for one status line of the controller, not for two.
+const ONE_LINE_BYTES: u64 = 1_000;
+
+
+#[test]
+fn a_spool_with_room_for_one_line_only_takes_neither_and_both_stay_due() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = fresh_environment(probe_failing, directory.path());
+    let tight = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: ONE_LINE_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..env.sink.clone()
+        },
+        ..env.clone()
+    };
+    let refused = tick(Controller::default(), false, 0, &tight, sink.audit.as_ref());
+    assert_eq!((states(&env)?.len(), exec_states(&env)?.len()), (0, 0));
+    tick(refused, false, 1, &env, sink.audit.as_ref());
+    assert_eq!((states(&env)?.len(), exec_states(&env)?.len()), (1, 1));
+    let longest = fs::read_to_string(&env.sink.spool)?.lines().map(str::len).max().unwrap_or(0);
+    assert!(u64::try_from(longest)? < ONE_LINE_BYTES);
+    Ok(())
+}
+
+
+#[test]
+fn a_switch_turned_off_and_on_is_told_at_once_and_waits_for_the_next_start() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = fresh_environment(probe_attaching_and_delivering, directory.path());
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == 1))?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let disabled = tick(stopping, false, THIRD_TICK, &env, sink.audit.as_ref());
+    let waiting = (THIRD_TICK + 1..EXEC_PROBE_RETRY_SECONDS).fold(disabled, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
+    assert!(waiting.run.is_none());
+    let running = tick(waiting, true, EXEC_PROBE_RETRY_SECONDS, &env, sink.audit.as_ref());
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == FILE_DELIVERIES + FILE_DELIVERIES))?;
+    assert_eq!(
+        exec_states(&env)?,
+        vec![
+            attached_row(state_of("attached", None)),
+            controller_row("disabled", None),
+            controller_row("unavailable", Some("waiting_retry")),
+            attached_row(state_of("attached", None)),
+        ]
+    );
+    assert_eq!(states(&env)?.get(FILE_DELIVERIES), Some(&state_of("unavailable", Some("waiting_retry"))));
+    let ending = tick(running, false, EXEC_PROBE_RETRY_SECONDS + 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&ending))?;
     Ok(())
 }
 
@@ -1885,6 +2246,7 @@ fn a_load_past_the_deadline_is_unavailable_and_nothing_is_written_inside_the_win
     assert_eq!(states(&env)?, Vec::new());
     let late = tick(inside, true, EXEC_PROBE_LOAD_DEADLINE_SECONDS + 1, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("unavailable", Some("LoadDeadline"))]);
+    assert_eq!(exec_states(&env)?, vec![controller_row("unavailable", Some("LoadDeadline"))]);
     release_hold("late")?;
     let stopping = tick(late, false, EXEC_PROBE_LOAD_DEADLINE_SECONDS + TICKS, &env, sink.audit.as_ref());
     wait_until(|| settled(&stopping))?;
@@ -1899,9 +2261,10 @@ fn the_controller_is_silent_once_the_probe_attached_and_an_attached_probe_reads_
     let directory = tempdir()?;
     let env = fresh_environment(probe_attaching_and_delivering, directory.path());
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
-    wait_until(|| states(&env).is_ok_and(|lines| lines.len() == 1))?;
+    wait_until(|| exec_states(&env).is_ok_and(|rows| rows.len() == 1))?;
     let later = (1..=DISABLED_TICKS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
     assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
+    assert_eq!(exec_states(&env)?, vec![attached_row(state_of("attached", None))]);
     let stopping = tick(later, false, DISABLED_TICKS + 1, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
     wait_until(|| finished(&stopping))?;
@@ -1944,9 +2307,10 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
         ..env.clone()
     };
     let refused = tick(Controller::default(), false, 0, &full, sink.audit.as_ref());
-    assert_eq!((states(&full)?, refused.status), (Vec::new(), None));
+    assert_eq!((states(&full)?, exec_states(&full)?, refused.status), (Vec::new(), Vec::new(), None));
     let written = tick(refused, false, 1, &env, sink.audit.as_ref());
     assert_eq!(states(&env)?, vec![state_of("disabled", None)]);
+    assert_eq!(exec_states(&env)?, vec![controller_row("disabled", None)]);
     assert!(written.status.is_some());
     let far = ProbeEnv {
         sink: ExecSink {
