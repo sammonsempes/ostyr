@@ -174,6 +174,7 @@ pub const NO_STORED: Stored = Stored {
     bytes: 0,
     exceeded: false,
     top: Vec::new(),
+    feeds: BTreeMap::new(),
 };
 
 
@@ -237,7 +238,11 @@ pub fn unreadable_round(config: &FeedsFile) -> RoundReport {
 /// The stored budget first (under the caller's gate), then the round; without a `clickhouse` section the budget is empty and the load is the named failure.
 pub fn run_round(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks) -> RoundReport {
     let now = (hooks.clock)();
-    let stored = config.clickhouse.as_ref().map(|clickhouse| (hooks.stored)(clickhouse, now)).transpose();
+    let stored = config
+        .clickhouse
+        .as_ref()
+        .map(|clickhouse| (hooks.stored)(clickhouse, &config.feeds, now))
+        .transpose();
     match stored {
         Ok(budget) => run_with(config, cursors, hooks, now, budget.as_ref().unwrap_or(&NO_STORED)),
         Err(_) => unreadable_round(config),

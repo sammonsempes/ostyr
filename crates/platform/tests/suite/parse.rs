@@ -17,10 +17,10 @@ const ALL_MODULES: usize = 18;
 const LONGEST_LIST: usize = 167;
 
 
-const FULL_MODULES: usize = 28;
+const FULL_MODULES: usize = 29;
 
 
-const FULL_LIST: usize = 262;
+const FULL_LIST: usize = 275;
 
 
 const EXPECTED_LIMIT: usize = 512;
@@ -137,7 +137,7 @@ fn the_setting_is_required() -> TestResult {
 
 
 #[test]
-fn the_full_twenty_eight_module_list_parses_and_513_characters_is_refused() -> TestResult {
+fn the_full_twenty_nine_module_list_parses_and_513_characters_is_refused() -> TestResult {
     let names = Module::VARIANTS.iter().map(|module| module_name(*module)).collect::<Vec<_>>().join(", ");
     assert_eq!(Module::VARIANTS.len(), FULL_MODULES);
     assert_eq!(names.chars().count(), FULL_LIST);

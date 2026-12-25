@@ -483,8 +483,8 @@ pub fn production_poll(feed: &FeedConfig, cursor: Option<OffsetDateTime>, now: O
 }
 
 
-pub fn production_stored(config: &ClickhouseConfig, now: OffsetDateTime) -> Result<Stored, ReadError> {
-    read_stored(config, now)
+pub fn production_stored(config: &ClickhouseConfig, feeds: &[FeedConfig], now: OffsetDateTime) -> Result<Stored, ReadError> {
+    read_stored(config, feeds, now)
 }
 
 

@@ -4,8 +4,8 @@ use crate::model::StateDir;
 use crate::update_install::{abandon_pending, remove_temp, take_update_lock, PendingMarker, BIN_DIR, INSTALL_TEMP_NAME, PREVIOUS_DIR};
 use crate::update_stage::{io_word, read_rolled_back, remove_in, source_word, MAX_ROLLED_BACK, PENDING_FILE, ROLLED_BACK_FILE};
 use crate::update_swap::{
-    copy_hashing, create_temp, install_error, open_install_directory, seal, InstallHooks, EXE_NAME, PREVIOUS_NAME, WORD_PREVIOUS_DIR_MISSING,
-    WORD_UNEXPECTED_LOCATION,
+    clear_leftover, copy_hashing, create_temp, install_error, open_install_directory, seal, InstallHooks, EXE_NAME, PREVIOUS_NAME,
+    WORD_PREVIOUS_DIR_MISSING, WORD_UNEXPECTED_LOCATION,
 };
 use agent_command::model::MAX_PACKAGE_BYTES;
 use rustix::fs::{openat, Mode, OFlags};
@@ -52,6 +52,7 @@ pub fn open_previous(previous: &StateDir) -> io::Result<Option<File>> {
 
 /// The previous executable copied from the handle to the update temporary name next to the executable, hashed as it is written; true when the copy is the marker's digest and sealed.
 pub fn copy_previous(hooks: &InstallHooks, source: &mut File, bin: &StateDir, expected: &str) -> Result<bool, &'static str> {
+    clear_leftover(bin, INSTALL_TEMP_NAME)?;
     let mut temp = create_temp(bin, INSTALL_TEMP_NAME).map_err(install_error)?;
     let copied = copy_hashing(source, MAX_PACKAGE_BYTES.saturating_add(1), &mut temp, hooks.chunk).map_err(install_error);
     let sealed = copied.and_then(|(length, digest)| {

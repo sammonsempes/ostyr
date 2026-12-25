@@ -133,6 +133,7 @@ pub struct AlertDetail {
     pub alert: Alert,
     pub triage: Option<Triage>,
     pub fold: Option<Fold>,
+    pub agent_id: Option<String>,
 }
 
 
@@ -177,12 +178,22 @@ pub struct DedupeInput {
 }
 
 
-/// What one deduped insert did: alerts written, repeats folded, alerts stored without a window because the tenant's window table was full.
+/// An alert to store with its dedupe group and the certificate's agent id, written by the gateway; `host_name` is only what the event claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributedAlert {
+    pub alert: Alert,
+    pub dedupe: Option<DedupeInput>,
+    pub agent_id: Option<String>,
+}
+
+
+/// What one deduped insert did: alerts written, repeats folded, alerts stored without a window (the tenant's table was full), agent ids refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DedupeReport {
     pub inserted: u64,
     pub folded: u64,
     pub uncapped: u64,
+    pub agent_refused: u64,
 }
 
 
@@ -225,6 +236,7 @@ pub struct AlertPage {
     pub alerts: Vec<Alert>,
     pub next: Option<Cursor>,
     pub folds: BTreeMap<String, Fold>,
+    pub agents: BTreeMap<String, String>,
 }
 
 
@@ -278,6 +290,9 @@ pub struct AlertView {
     /// Database time of the last folded hit, RFC 3339; absent while nothing was folded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
+    /// The certificate's agent id, written by the gateway; `host_name` is what the event claims. Absent when no agent is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 

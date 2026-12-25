@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+mod av_scan;
 mod capabilities;
 mod carrier;
 #[cfg(target_os = "linux")]
@@ -20,6 +22,8 @@ mod deploy_interrupted;
 mod deploy_machine;
 #[cfg(target_os = "linux")]
 mod deploy_policy;
+#[cfg(target_os = "linux")]
+mod deploy_protected;
 #[cfg(target_os = "linux")]
 mod deploy_records;
 #[cfg(target_os = "linux")]
@@ -46,6 +50,8 @@ mod desktop_unit;
 mod dispatch;
 mod docker_logs;
 mod docker_names;
+#[cfg(target_os = "linux")]
+mod exclusion;
 mod exec_events;
 mod exec_probe;
 mod file_canary;

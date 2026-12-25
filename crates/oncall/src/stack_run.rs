@@ -6,14 +6,15 @@ use crate::model::{Channel, ChannelKind, Message};
 use crate::secret::read_secret;
 use crate::settings::TransportSettings;
 use crate::stack_docker::read_docker;
+use crate::stack_files::read_files;
 use crate::stack_judge::{judge, mark_sent};
-use crate::stack_message::{message, problem_line};
+use crate::stack_message::{journal_line, message};
 use crate::stack_model::{Judged, StackSettings, StackState, StackView, Tools};
 use crate::stack_read::is_digits;
 use crate::stack_settings::{changed_fields, read_watch_settings};
 use crate::stack_state::{read_state, store_state};
 use crate::transport::discord_secret_parts;
-use crate::types::SendFn;
+use crate::types::{SendFn, WallFn};
 use core_config::parse::read_bytes_capped;
 use std::collections::BTreeMap;
 use std::io::stderr;
@@ -169,21 +170,39 @@ pub fn waiting(due: Option<&Message>) -> u8 {
 }
 
 
-pub fn run_watch(settings_path: &Path, state_path: &Path, webhook_dir: &str, tools: &Tools, clock: &Path, send: SendFn) -> Result<u8, StackError> {
+/// `clock` is the uptime file, for every time of the watch but the age of a file, which is read on the wall clock.
+pub fn run_watch(
+    settings_path: &Path,
+    state_path: &Path,
+    webhook_dir: &str,
+    tools: &Tools,
+    clock: &Path,
+    wall: WallFn,
+    send: SendFn,
+) -> Result<u8, StackError> {
     let read = read_watch_settings(settings_path);
     let settings_refused = read.is_err();
     let state = read_state(state_path);
     let now = read_uptime(clock)?;
     let (settings, accepted) = choose_settings(read, state.accepted.as_ref());
     let docker = read_docker(tools);
-    let judged = judge(&state.records, &StackView { docker, settings_refused }, &settings, now);
+    let view = StackView {
+        docker,
+        settings_refused,
+        files: read_files(&settings.files, wall()),
+    };
+    let judged = judge(&state.records, &view, &settings, now);
     let due = message(&judged.problems, &judged.recovered, !state.started_sent);
     let transport = watch_transport(webhook_dir, &settings);
     let webhook = check_webhook(&transport);
     let to_send = due.as_ref().filter(|_| webhook.is_ok() && may_try(&state, now));
     let clocks = clocks_of(&state, &judged, accepted, to_send.is_some(), now);
     store_state(state_path, &clocks)?;
-    judged.problems.iter().map(problem_line).for_each(|line| warn!("{line}"));
+    judged
+        .problems
+        .iter()
+        .map(|problem| journal_line(problem, &view.files))
+        .for_each(|line| warn!("{line}"));
     match (webhook, to_send) {
         (Err(TransportError::SecretFormat), _) => Ok(no_webhook()),
         (Err(refused), _) => Err(StackError::Webhook(refused)),
@@ -204,10 +223,10 @@ pub fn watch_log() -> impl Subscriber + Send + Sync {
 
 
 /// What `main` calls: the exit code of one run, its failure logged.
-pub fn watch(arguments: &[String], tools: &Tools, clock: &Path, send: SendFn) -> u8 {
+pub fn watch(arguments: &[String], tools: &Tools, clock: &Path, wall: WallFn, send: SendFn) -> u8 {
     match arguments {
         [settings, state, webhook_dir] => {
-            run_watch(Path::new(settings), Path::new(state), webhook_dir, tools, clock, send).unwrap_or_else(|failure| {
+            run_watch(Path::new(settings), Path::new(state), webhook_dir, tools, clock, wall, send).unwrap_or_else(|failure| {
                 error!("the run failed: {failure}");
                 EXIT_FAILED
             })

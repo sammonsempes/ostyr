@@ -1,3 +1,4 @@
+use crate::av_scan::{end_av_scan, production_av_scan_env};
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cgroup_walk::{CgroupEnv, CGROUP2_SUPER_MAGIC, CGROUP_ROOT_PATH, ROOT_UID};
@@ -34,13 +35,13 @@ use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
-use crate::settings::{add_docker_subscriber, add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
+use crate::settings::{add_clamav_subscriber, add_docker_subscriber, add_journal_subscriber, add_suricata_subscriber, open_settings_engine};
 use crate::shell::{shell_claim, shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::suricata::{run_suricata, store_cursor, SURICATA_CURSOR_SUFFIX};
-use crate::types::{DeployRunFn, HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, SpoolLock, StageHookFn, UpdateRunFn};
-use crate::update_confirm::{announce_start, check_start_held, settle_start, WatchEnv};
+use crate::types::{DeployRunFn, HealthHookFn, JournalRunFn, ProbeFn, ReadProcFn, RunFn, ScanHookFn, SpoolLock, StageHookFn, UpdateRunFn};
+use crate::update_confirm::{announce_start, check_start_held, claim_pending, settle_start, WatchEnv};
 use crate::update_install::PRODUCTION_INSTALL_ROOT;
 use crate::update_stage::{production_stage_env, reap_stage, wall_seconds, StageEnv};
 use crate::update_swap::{production_hooks as install_hooks, InstallHooks};
@@ -67,7 +68,7 @@ use core_config::watch::watch_files;
 use patch_inventory::limits::default_limits;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -161,7 +162,7 @@ pub struct Injected {
 }
 
 
-/// What a test adds to the update path: verified orders queued before the workers start, a rewrite of the update environment, the install hooks of the start check and the watchdog, the wall clock, the health deadline and a call that answers the heartbeat through the executors' own notify.
+/// What a test adds to the update path: verified orders queued before the workers start, a rewrite of the update environment, the install hooks of the start check and the watchdog, the wall clock, the health deadline, a rewrite of the scan environment and a call that answers the heartbeat through the executors' own notify.
 pub struct UpdateInjection {
     pub orders: Vec<AdminOrder>,
     pub stage: StageHookFn,
@@ -172,6 +173,7 @@ pub struct UpdateInjection {
     pub unit_run: UpdateRunFn,
     pub run: UpdateRunFn,
     pub deploy_run: DeployRunFn,
+    pub scan: ScanHookFn,
 }
 
 
@@ -187,6 +189,7 @@ pub fn production_update() -> UpdateInjection {
         unit_run: run_update_command,
         run: run_update_command,
         deploy_run: run_step,
+        scan: Box::new(|env| env),
     }
 }
 
@@ -273,7 +276,7 @@ pub fn production_executors<'a>(
         reboot: Some(admin),
         stop: Some(admin),
         quarantine: Some(admin),
-        av_scan: None,
+        av_scan: Some(admin),
         update: Some(admin),
         change_policy: Some(admin),
         deploy: Some(admin),
@@ -315,6 +318,7 @@ pub async fn run_linux_with(
         open_settings_engine(path.to_path_buf(), shared_log_audit(&log), context)?;
     let journal_settings = add_journal_subscriber(&mut engine);
     let suricata_settings = add_suricata_subscriber(&mut engine);
+    let clamav_settings = add_clamav_subscriber(&mut engine);
     let docker_settings = add_docker_subscriber(&mut engine);
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
@@ -382,6 +386,7 @@ pub async fn run_linux_with(
         unit_run: _,
         run: update_run,
         deploy_run,
+        scan,
     } = update;
     let healthy = Notify::new();
     let healthy_ref = &healthy;
@@ -469,6 +474,9 @@ pub async fn run_linux_with(
     let deploy_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let scan_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -479,6 +487,15 @@ pub async fn run_linux_with(
         quarantine_audit,
     );
     let admin_audit = shared_log_audit(&log);
+    let av_scan_env = Arc::new(scan(production_av_scan_env(
+        clamav_settings,
+        quarantine_env.clone(),
+        scan_state,
+        agent.tenant.clone(),
+        Arc::from(shared_log_audit(&log)),
+        Arc::new(outcome_sink(&paths, &shared)),
+        host.clone(),
+    )));
     let policy_env = Arc::new(production_policy_env(
         Arc::clone(&reloadable),
         path.to_path_buf(),
@@ -498,6 +515,7 @@ pub async fn run_linux_with(
     ));
     settle_interrupted(&deploy_env).await;
     let (start_outcome, start_lock) = check_start_held(&update_state, &install_root, &hooks);
+    let start_claim = claim_pending(&start_outcome, &deploy_env.slot);
     announce_start(&start_outcome, &paths.spool, &paths.lock, &now_text());
     reap_stage(&update_state)
         .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
@@ -519,11 +537,12 @@ pub async fn run_linux_with(
         spawn,
     };
     let watch = Box::pin(async {
-        settle_start(&watch_env, &start_outcome, start_lock).await;
+        settle_start(&watch_env, &start_outcome, start_lock, start_claim).await;
         Ok::<(), SourceError>(())
     });
     let stage_env = Arc::new(stage(StageEnv {
         install_root: install_root.clone(),
+        slot: deploy_env.slot.clone(),
         ..production_stage_env(
             update_state_path,
             Arc::new(update_state),
@@ -555,6 +574,7 @@ pub async fn run_linux_with(
         policy: &policy_env,
         update: &stage_env,
         deploy: &deploy_env,
+        av_scan: &av_scan_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);
@@ -752,6 +772,7 @@ pub async fn run_linux_with(
         )
     };
     let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
+    end_av_scan(&av_scan_env, stopping.load(Ordering::SeqCst)).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {

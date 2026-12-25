@@ -245,6 +245,20 @@ pub enum ReadError {
 }
 
 
+/// Why the file of a job is not a recent success: `Old` is told as such, the others as a file that cannot be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum FileFault {
+    #[error("older than its limit")]
+    Old,
+    #[error("cannot be read ({kind})")]
+    Read { kind: std::io::ErrorKind },
+    #[error("not a regular file")]
+    NotRegular,
+    #[error("dated ahead of the clock")]
+    Ahead,
+}
+
+
 /// Refusals of the stack watch: an I/O failure shows its class only, and no text of the webhook, of Docker or of the system.
 #[derive(Debug, Error)]
 pub enum StackError {

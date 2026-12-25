@@ -453,9 +453,9 @@ fn the_longest_run_fits_in_the_bound_the_platform_waits_for() -> TestResult {
 const HALF_NAMES: [&str; 5] = ["half-a", "half-b", "half-c", "half-d", "half-e"];
 
 
-/// The install and the rollback; two checks of the name, the table and five other names; four readings and the list; two comparisons.
-const UPGRADE_CALLS: [usize; 5] = [2, 8, 5, 2, 0];
+/// The install and the rollback; two checks of the name, the table and five other names; four readings and the list twice; two comparisons.
+const UPGRADE_CALLS: [usize; 5] = [2, 8, 6, 2, 0];
 
 
-/// The install; two checks of the name and five other names; six readings and the list; a comparison and the two removals; the mark.
-const FIRST_CALLS: [usize; 5] = [1, 7, 7, 3, 1];
+/// The install; two checks of the name and five other names; six readings and the list twice; a comparison and the two removals; the mark.
+const FIRST_CALLS: [usize; 5] = [1, 7, 8, 3, 1];

@@ -7,11 +7,13 @@ use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_command::model::{KeyClass, PackageManager};
 use agent_windows::deploy::deploy_body;
+use agent_windows::deploy_interrupted::settle_interrupted;
 use agent_windows::deploy_run::{CaptureMode, DeployStep, StepResult};
 use agent_windows::deploy_slot::{begin_deploy, run_deploy, DeployEnd, DeployEnv, DeployOrder, DeployTrail};
 use agent_windows::deploy_state::{create_deploy_state, DeployState};
 use agent_windows::dispatch::AdminKind;
 use agent_windows::error::DeployRunError;
+use agent_windows::outcome::OutcomeSink;
 use agent_windows::update_stage::{begin_update, update_order};
 use agent_windows::winget_find::{FindError, Located};
 use secrecy::SecretSlice;
@@ -27,54 +29,54 @@ use sys_windows::types::{ConsoleError, ProtectedDir, ServiceError, ServiceInfo, 
 use tempfile::tempdir;
 
 
-const SHOW_WIX: &[u8] = include_bytes!("../fixtures/winget-show-wix.bin");
+pub const SHOW_WIX: &[u8] = include_bytes!("../fixtures/winget-show-wix.bin");
 
 
-const LIST_ABSENT: &[u8] = include_bytes!("../fixtures/winget-list-absent.bin");
+pub const LIST_ABSENT: &[u8] = include_bytes!("../fixtures/winget-list-absent.bin");
 
 
 /// 2.108.0 installed.
-const LIST_NEWER: &[u8] = include_bytes!("../fixtures/winget-list-current.bin");
+pub const LIST_NEWER: &[u8] = include_bytes!("../fixtures/winget-list-current.bin");
 
 
 /// 2.107.0 installed, the version `SHOW_WIX` resolves.
-const LIST_WANTED: &[u8] = include_bytes!("../fixtures/winget-list-old.bin");
+pub const LIST_WANTED: &[u8] = include_bytes!("../fixtures/winget-list-old.bin");
 
 
-const GH: &str = "GitHub.cli";
+pub const GH: &str = "GitHub.cli";
 
 
 const WANTED: &str = "2.107.0";
 
 
-const NO_PACKAGE: u32 = 0x8A15_0014;
+pub const NO_PACKAGE: u32 = 0x8A15_0014;
 
 
-const NOT_AN_UPGRADE: u32 = 0x8A15_002B;
+pub const NOT_AN_UPGRADE: u32 = 0x8A15_002B;
 
 
-const STATE: &str = "deploy-state";
+pub const STATE: &str = "deploy-state";
 
 
-const MARKER: &[u8] = b"PEERBYTES";
+pub const MARKER: &[u8] = b"PEERBYTES";
 
 
-const SETTLE_SECONDS: u32 = 300;
+pub const SETTLE_SECONDS: u32 = 300;
 
 
-const SETTLE_LOOKS: u64 = 3_000;
+pub const SETTLE_LOOKS: u64 = 3_000;
 
 
-const LOOK_MILLIS: u64 = 100;
+pub const LOOK_MILLIS: u64 = 100;
 
 
-const PROBE_SECONDS: u64 = 60;
+pub const PROBE_SECONDS: u64 = 60;
 
 
-const INSTALL_SECONDS: u64 = 900;
+pub const INSTALL_SECONDS: u64 = 900;
 
 
-const CAP: usize = 65_536;
+pub const CAP: usize = 65_536;
 
 
 const READ_SECONDS: u64 = 5;
@@ -92,7 +94,10 @@ const SIGNATURE_BYTES: usize = 64;
 const UNKNOWN_STATE: u32 = 8;
 
 
-fn result(exit: u32, output: &[u8]) -> StepResult {
+const LEN_TWO: usize = 2;
+
+
+pub fn result(exit: u32, output: &[u8]) -> StepResult {
     StepResult {
         exit,
         head: SecretSlice::from(output.to_vec()),
@@ -103,17 +108,17 @@ fn result(exit: u32, output: &[u8]) -> StepResult {
 }
 
 
-fn says(exit: u32, output: &'static [u8]) -> Reply {
+pub fn says(exit: u32, output: &'static [u8]) -> Reply {
     Box::new(move |_stop| Ok(result(exit, output)))
 }
 
 
-fn fails(error: DeployRunError) -> Reply {
+pub fn fails(error: DeployRunError) -> Reply {
     Box::new(move |_stop| Err(error))
 }
 
 
-fn job_error() -> DeployRunError {
+pub fn job_error() -> DeployRunError {
     DeployRunError::Job(ConsoleError::Windows { operation: "x", code: 1 })
 }
 
@@ -126,7 +131,7 @@ fn located() -> Result<Located, FindError> {
 }
 
 
-fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadError> {
+pub fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadError> {
     let state = match name {
         "running" => Ok(ServiceState::Running),
         "stopped" => Ok(ServiceState::Stopped),
@@ -151,7 +156,7 @@ fn service_double(name: &str, wait: Duration) -> Result<ServiceInfo, SysmonReadE
 
 
 /// A site whose winget runs are `replies` in order; a run past the last one fails.
-fn scripted(replies: Vec<Reply>) -> Result<(Site, Asked), Box<dyn std::error::Error>> {
+pub fn scripted(replies: Vec<Reply>) -> Result<(Site, Asked), Box<dyn std::error::Error>> {
     let asked: Asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&asked);
     let script = Mutex::new(VecDeque::from(replies));
@@ -191,13 +196,13 @@ fn deploy_of(version: &str, service: Option<&str>) -> DeployOrder {
 }
 
 
-fn run_on(made: &Site, deploy: &DeployOrder) {
+pub fn run_on(made: &Site, deploy: &DeployOrder) {
     run_deploy(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes), deploy);
 }
 
 
 /// The steps that ran, by their first word.
-fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
+pub fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
     let list = asked.lock().map_err(|_poisoned| "poisoned")?;
     let words: Vec<&str> = list
         .iter()
@@ -207,13 +212,13 @@ fn steps(asked: &Asked) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 
-fn records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+pub fn records(made: &Site) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     Ok(text_of(&made.log_path).lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
 }
 
 
 /// The reason of the only outcome line, the notes of the last audit record, and whether the state file is still there.
-fn ended(made: &Site) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
+pub fn ended(made: &Site) -> Result<(String, String, bool), Box<dyn std::error::Error>> {
     assert_eq!(text_of(&made.spool).lines().count(), 1);
     let line = line_for(made, "deploy_package", FIRST).ok_or("no line")?;
     let text = |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_str).unwrap_or("none").to_owned();
@@ -240,7 +245,7 @@ fn settled(replies: Vec<Reply>, deploy: &DeployOrder) -> Result<(String, String,
 }
 
 
-fn wanted() -> DeployOrder {
+pub fn wanted() -> DeployOrder {
     deploy_of(WANTED, None)
 }
 
@@ -296,7 +301,12 @@ fn a_first_install_writes_its_state_then_its_intent_then_installs_reads_back_and
 
 #[test]
 fn the_previous_version_is_in_the_state_and_in_the_intent() -> TestResult {
-    let (made, _asked) = scripted(vec![says(0, SHOW_WIX), says(0, LIST_NEWER), says(NOT_AN_UPGRADE, b"")])?;
+    let (made, _asked) = scripted(vec![
+        says(0, SHOW_WIX),
+        says(0, LIST_NEWER),
+        says(NOT_AN_UPGRADE, b""),
+        says(0, LIST_NEWER),
+    ])?;
     run_on(&made, &wanted());
     assert_eq!(ended(&made)?.0, "newer_installed");
     let started = records(&made)?.first().cloned().ok_or("no record")?;
@@ -410,19 +420,83 @@ fn an_unresolved_target_or_an_unreadable_machine_installs_nothing() -> TestResul
 
 
 #[test]
-fn a_failed_install_has_its_word_and_no_health_check() -> TestResult {
+fn a_failed_first_install_has_its_word_no_health_check_and_one_more_reading() -> TestResult {
     let cases: Vec<(Reply, &str, &str)> = vec![
         (says(NOT_AN_UPGRADE, b""), "newer_installed", "install=0x8A15002B"),
         (says(1, b""), "install_failed", "install=0x00000001"),
-        (fails(DeployRunError::Deadline), "install_deadline", "install=deadline"),
         (fails(job_error()), "install_failed", "install=no_exit_code"),
     ];
     cases.into_iter().try_for_each(|(install, word, note)| -> TestResult {
-        let (reason, notes, ran) = settled(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install], &wanted())?;
-        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install"));
-        assert!(notes.ends_with(note), "{notes}");
+        let (reason, notes, ran) = settled(
+            vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install, says(NO_PACKAGE, LIST_ABSENT)],
+            &wanted(),
+        )?;
+        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert!(notes.ends_with(&format!("{note} list=0x8A150014 left_in_place=absent")), "{notes}");
         Ok(())
     })
+}
+
+
+/// One order whose install ends at its deadline, then these runs of `list`.
+fn past_the_deadline(after: Vec<Reply>, service: Option<&str>) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let before = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), fails(DeployRunError::Deadline)];
+    settled(before.into_iter().chain(after).collect(), &deploy_of(WANTED, service))
+}
+
+
+#[test]
+fn an_install_past_its_deadline_is_a_success_only_when_the_machine_shows_it_healthy() -> TestResult {
+    let cases: Vec<(Reply, Option<&str>, &str)> = vec![
+        (says(0, LIST_WANTED), None, "ok"),
+        (says(0, LIST_WANTED), Some("running"), "ok"),
+        (says(0, LIST_WANTED), Some("stopped"), "install_deadline"),
+        (says(0, LIST_NEWER), None, "install_deadline"),
+        (says(NO_PACKAGE, LIST_ABSENT), None, "install_deadline"),
+        (says(0, b"garbage"), None, "install_deadline"),
+        (fails(DeployRunError::Deadline), None, "install_deadline"),
+    ];
+    cases.into_iter().try_for_each(|(after, service, word)| -> TestResult {
+        let (reason, notes, ran) = past_the_deadline(vec![after, says(0, LIST_WANTED)], service)?;
+        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert!(notes.contains(" install=deadline list="), "{notes}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_stop_after_the_deadline_is_a_stop() -> TestResult {
+    let replies = vec![
+        says(0, SHOW_WIX),
+        says(NO_PACKAGE, LIST_ABSENT),
+        fails(DeployRunError::Deadline),
+        fails(DeployRunError::Stopped),
+    ];
+    let (made, _asked) = scripted(replies)?;
+    run_on(&made, &wanted());
+    assert_eq!(text_of(&made.spool), "");
+    assert!(made.root.path().join(STATE).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_lost_outcome_line_keeps_the_state_file_and_the_next_start_reports_the_order() -> TestResult {
+    let replies = vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), says(1, b"")];
+    let (made, _asked) = scripted(replies)?;
+    fs::create_dir(&made.spool)?;
+    run_on(&made, &wanted());
+    assert_eq!(records(&made)?.len(), LEN_TWO);
+    assert_eq!(text_of(&made.root.path().join(STATE)), "11 sensitive 21 GitHub.cli 2.107.0 wix -\n");
+    settle_interrupted(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes));
+    assert!(made.root.path().join(STATE).exists(), "a start whose line is lost too keeps the file");
+    fs::remove_dir(&made.spool)?;
+    settle_interrupted(&made.env.deploy, (&made.env.audit, &made.env.context, &made.env.outcomes));
+    let line = line_for(&made, "deploy_package", FIRST).ok_or("no line")?;
+    assert_eq!(line.pointer("/agent/command/reason"), Some(&json!("interrupted")));
+    assert!(!made.root.path().join(STATE).exists());
+    Ok(())
 }
 
 
@@ -454,7 +528,17 @@ fn an_exit_0_is_a_success_only_when_the_machine_shows_the_version() -> TestResul
     ];
     cases.into_iter().try_for_each(|(installs, after, service, word)| -> TestResult {
         let (reason, _notes, ran) = run(installs, after, service)?;
-        assert_eq!((reason.as_str(), ran.as_str()), (word, "show list install list"));
+        assert_eq!(
+            (reason.as_str(), ran.as_str()),
+            (
+                word,
+                if word == "ok" {
+                    "show list install list"
+                } else {
+                    "show list install list list"
+                }
+            )
+        );
         Ok(())
     })
 }
@@ -538,8 +622,8 @@ fn the_settle_wait_lasts_its_seconds_and_no_longer_on_a_frozen_clock() -> TestRe
 }
 
 
-#[test]
-fn an_order_settles_before_its_health_check() -> TestResult {
+/// The looks the settle wait had taken when the last `list` of an order ran, after this install.
+fn looks_at_the_health_check(install: Reply) -> Result<(String, u64), Box<dyn std::error::Error>> {
     let looks = Arc::new(AtomicU64::new(0));
     let (counted, now) = (Arc::clone(&looks), Arc::clone(&looks));
     let at_check = Arc::clone(&looks);
@@ -549,7 +633,7 @@ fn an_order_settles_before_its_health_check() -> TestResult {
         noted.store(at_check.load(Ordering::SeqCst), Ordering::SeqCst);
         Ok(result(0, LIST_WANTED))
     });
-    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), says(0, b""), last])?;
+    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(NO_PACKAGE, LIST_ABSENT), install, last])?;
     let env = Arc::get_mut(&mut made.env.deploy).ok_or("the environment is shared")?;
     env.clock = Arc::new(move || crate::isolation_common::CLOCK_START + now.load(Ordering::SeqCst) * LOOK_MILLIS);
     env.pause = Arc::new(move || {
@@ -560,7 +644,51 @@ fn an_order_settles_before_its_health_check() -> TestResult {
         ..wanted()
     };
     run_on(&made, &patient);
-    assert_eq!((ended(&made)?.0.as_str(), seen.load(Ordering::SeqCst)), ("ok", SETTLE_LOOKS));
+    Ok((ended(&made)?.0, seen.load(Ordering::SeqCst)))
+}
+
+
+#[test]
+fn an_order_settles_before_its_health_check() -> TestResult {
+    [says(0, b""), fails(DeployRunError::Deadline)]
+        .into_iter()
+        .try_for_each(|install| -> TestResult {
+            assert_eq!(looks_at_the_health_check(install)?, ("ok".to_owned(), SETTLE_LOOKS));
+            Ok(())
+        })
+}
+
+
+/// The audit log as it was each time an outcome line was about to be written.
+pub fn audit_at_each_line(made: &mut Site) -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (noted, log_path) = (Arc::clone(&seen), made.log_path.clone());
+    made.env.outcomes = Arc::new(OutcomeSink {
+        spool: made.spool.clone(),
+        limit: Arc::new(move || {
+            if let Ok(mut logs) = noted.lock() {
+                logs.push(text_of(&log_path));
+            }
+            crate::isolation_common::SINK_LIMIT
+        }),
+        lock_attempts: crate::isolation_common::SINK_ATTEMPTS,
+        pause: Arc::new(crate::isolation_common::no_pause),
+        now: crate::isolation_common::fixed_now,
+        failed: AtomicU64::new(0),
+    });
+    seen
+}
+
+
+#[test]
+fn a_settled_run_is_in_the_audit_before_its_line() -> TestResult {
+    let (mut made, _asked) = scripted(vec![says(0, SHOW_WIX), says(0, LIST_WANTED)])?;
+    let seen = audit_at_each_line(&mut made);
+    run_on(&made, &wanted());
+    assert_eq!(ended(&made)?.0, "ok");
+    let logs = seen.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(logs.len(), 1);
+    assert!(logs.iter().all(|log| log.contains("\"command.deploy_package\"")), "{logs:?}");
     Ok(())
 }
 
@@ -779,7 +907,7 @@ fn a_deploy_is_busy_during_an_update_and_an_update_during_a_deploy() -> TestResu
 
 /// Keeps every log line of the thread that runs under it.
 #[derive(Clone)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub struct Captured(pub Arc<Mutex<Vec<u8>>>);
 
 
 impl Write for Captured {

@@ -31,19 +31,24 @@ shells() { echo "agent processes of ostyr-shell: $(ps -u ostyr-shell --no-header
 row() { sql "SELECT close_reason, closed_at - opened_at AS seconds, recording_frames, recording_bytes, recording_file_bytes, encode(recording_hash, 'hex') FROM remote_shell_sessions WHERE session_id = '$1'"; }
 verify() { "$BIN/shell_record" verify "$REC/$(ls "$REC" | grep "$1")" 2>&1 | cut -c1-300 | head -3; }
 
-# One approved and opened session of alice; its id is in $ID. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
-open_session() {
-    local created status
+# One approved request of alice, ready to open; its id is in $ID and the answer to its approval in $APPROVED.
+approve_session() {
+    local created
     created=$("$BIN/rshell_request" "$WORK/pg.yaml" lab create alice shell host-1 INC-7 "$(date +%s)")
     ID=$(grep -o '[0-9a-f]\{32\}' <<<"$created" | head -1)
-    status=$(http POST "/access-requests/shell/$ID/approve" "$(token_of bob)" '')
+    APPROVED=$(http POST "/access-requests/shell/$ID/approve" "$(token_of bob)" '')
     order "proof lab alice $ID"
     seen "seeded lab alice $ID" 40 >/dev/null
-    local answer=429
+}
+
+# One approved and opened session of alice. Nothing redeems a ticket here, and a user has two at most for 30 s: a 429 is tried again.
+open_session() {
+    local status answer=429
+    approve_session
     for _ in $(seq 1 6); do
         [[ "$answer" == 429 ]] && { answer=$(http POST /remote-shell/sessions "$(token_of alice)" "{\"request_id\":\"$ID\"}"); [[ "$answer" == 429 ]] && sleep 7; }
     done
-    status="$status $answer"
+    status="$APPROVED $answer"
     [[ "$status" == "200 201" ]] || echo "open $ID: approve and open answered $status $(cat "$WORK/body")"
 }
 
@@ -68,21 +73,22 @@ part_start() {
     sql "DROP SCHEMA public CASCADE" 2>/dev/null
     sql "CREATE SCHEMA public"
     nats_cli stream rm orders -f >/dev/null 2>&1
-    nats_cli stream add orders --subjects 'orders.>' --storage file --retention limits --discard new --max-msgs-per-subject 100 --allow-direct --replicas 1 --defaults >"$WORK/stream.log" 2>&1
+    nats_cli stream add orders --subjects 'orders.>' --storage file --retention limits --discard new --max-msgs-per-subject 100 --max-age=330s --allow-direct --replicas 1 --defaults >"$WORK/stream.log" 2>&1
     echo "stream created: $?"
     printf 'passwordpassword\n' >"$WORK/compromised.txt"
     head -c 32 /dev/urandom >"$WORK/store.key"
     echo '[{"name":"shell-requester","permissions":["remote_shell.open"]},{"name":"shell-approver","permissions":["remote_shell.approve"]}]' >"$WORK/roles.json"
     printf 'rp_id: lab.test\nrp_origin: "https://lab.test"\nrp_name: Lab\n' >"$WORK/webauthn.yaml"
-    local secret code login token
+    local secret code login token user number
     secret=$(tool <<<"bootstrap admin $PASS" | awk '$1 == "secret" {print $2}')
     code=$(tool <<<"totp $secret")
     coproc AUTH { tool; }
     printf 'login admin %s 127.0.0.1 %s\n' "$PASS" "$code" >&"${AUTH[1]}"
     read -r -u "${AUTH[0]}" login
     token="${login##* }"
-    printf 'create %s alice %s shell-requester\ncreate %s bob %s shell-approver\n' "$token" "$PASS" "$token" "$PASS" >&"${AUTH[1]}"
-    for _ in 1 2; do read -r -u "${AUTH[0]}" login && echo "${login:0:60}"; done
+    for user in alice carol dave erin eve; do printf 'create %s %s %s shell-requester\n' "$token" "$user" "$PASS" >&"${AUTH[1]}"; done
+    printf 'create %s bob %s shell-approver\n' "$token" "$PASS" >&"${AUTH[1]}"
+    for _ in 1 2 3 4 5 6; do read -r -u "${AUTH[0]}" login && echo "${login:0:60}"; done
     kill "$AUTH_PID"
     seed >"$WORK/routine.seed"
     cat >"$WORK/keys.yaml" <<EOT
@@ -105,7 +111,7 @@ EOT
     printf '%s' "$POSTGRES_PASSWORD" >"$WORK/pg.pass"
     printf 'url: nats://%s:%s\ntls_first: true\nca_file: /etc/ostyr-lab/ca.pem\nuser: admin\npassword_file: %s\nconnect_timeout_ms: 5000\npublish_timeout_ms: 5000\n' \
         "$DATASTORE_DOMAIN" "$NATS_PORT" "$BIN/nats.pass" >"$WORK/nats.yaml"
-    printf 'tenant: lab\nagents:\n  - agent_id: agent1\n    asset: host-1\n' >"$WORK/agents.yaml"
+    { printf 'tenant: lab\nagents:\n'; for number in $(seq 1 "${AGENTS:-1}"); do printf '  - agent_id: agent%s\n    asset: host-%s\n' "$number" "$number"; done; } >"$WORK/agents.yaml"
     printf 'dual_approval_from: critical\nidle_timeout_seconds: 300\n' >"$WORK/policy.yaml"
     printf 'revoked_serials: []\n' >"$WORK/revoked.yaml"
     chmod 600 "$BIN/shell.seed" "$BIN/nats.pass"
@@ -139,6 +145,10 @@ EOT
     part_serve
     SPENT=$(awk '{print $4}' /var/lib/ostyr-agent/command-state)
     sql "INSERT INTO agent_command_sequences (tenant, agent_id, class, last, confirmed) VALUES ('lab', 'agent1', 'sensitive', ${SPENT:-0}, ${SPENT:-0})"
+    for number in $(seq 2 "${AGENTS:-1}"); do
+        SPENT=$(awk '{print $4}' "/var/lib/ostyr-agent-$number/command-state")
+        sql "INSERT INTO agent_command_sequences (tenant, agent_id, class, last, confirmed) VALUES ('lab', 'agent$number', 'sensitive', ${SPENT:-0}, ${SPENT:-0})"
+    done
 }
 
 part_serve() {
@@ -189,13 +199,44 @@ part_idle() {
     report
 }
 
+# The input of the recording of session $1: the setup line, then the paste of $2 bytes whose digest is printed.
+recorded_digest() {
+    python3 - "$REC/$(ls "$REC" | grep "$1")" "$2" <<'PYTHON'
+import hashlib, struct, sys
+data, place, typed = open(sys.argv[1], "rb").read(), 0, b""
+while place + 4 <= len(data):
+    size = struct.unpack("<I", data[place : place + 4])[0]
+    body = data[place + 4 : place + 4 + size]
+    if body[0] == 1 and body[49] == 0:
+        typed += body[50:]
+    place += 4 + size
+start = typed.index(b"\n") + 1
+paste = typed[start : start + int(sys.argv[2])]
+print(f"sha256 recorded {hashlib.sha256(paste).hexdigest()} of {len(paste)} bytes")
+PYTHON
+}
+
 part_paste() {
     for kind in ${PASTES:-large large large small small small}; do
         rm -f /home/ostyr-shell/paste.bin
         open_session
-        play "$ID" "paste-$kind"
+        SENT="$WORK/sent.bin" play "$ID" "paste-$kind"
         report
-        echo "the program behind the shell received $(stat -c %s /home/ostyr-shell/paste.bin 2>/dev/null || echo 0) bytes"
+        echo "sha256 written  $(sha256sum /home/ostyr-shell/paste.bin 2>/dev/null | cut -d' ' -f1)"
+        recorded_digest "$ID" "$(stat -c %s "$WORK/sent.bin")"
+        verdict="not whole"
+        cmp -s "$WORK/sent.bin" /home/ostyr-shell/paste.bin && verdict=whole
+        echo "RESULT paste-$kind $verdict: the program received $(stat -c %s /home/ostyr-shell/paste.bin 2>/dev/null || echo 0) of $(stat -c %s "$WORK/sent.bin") bytes, row $(row "$ID" | cut -d'|' -f1)"
+    done
+}
+
+# Any scenario of the client, in order: KINDS="keys echoing sleeping resizing leave-paste".
+part_play() {
+    for kind in ${KINDS:-keys echoing}; do
+        open_session
+        play "$ID" "$kind"
+        report
+        echo "RESULT $kind row $(row "$ID" | cut -d'|' -f1)"
     done
 }
 
@@ -346,6 +387,63 @@ part_hung() {
     echo "after the disk came back: $(memory)"
 }
 
+# Empties the journal and the caches of the small disk: a file whose metadata is still in memory is created even on a frozen disk.
+cold() {
+    fsfreeze -f "$REC"
+    fsfreeze -u "$REC"
+    echo 3 >/proc/sys/vm/drop_caches
+}
+
+# The disk is frozen before the client joins; every answer but the last two lines is read before it comes back.
+part_frozenopen() {
+    rm -f /tmp/blind-ran
+    other_disk mapped
+    open_session
+    cold
+    dmsetup suspend --nolockfs slowrec
+    play "$ID" typeblind &
+    local player=$!
+    sleep 12
+    echo "12 s after a join on a frozen disk: row $(row "$ID"), $(shells), $(memory)"
+    grep "$ID" "$WORK/err.log"
+    wait "$player"
+    echo "the client is gone: row $(row "$ID"), $(shells), typed bytes that ran: $(ls /tmp/blind-ran 2>/dev/null | wc -l)"
+    grep -a "$ID" "$WORK/audit.log" | grep -a -o '"action":"shell.recording_refused".*' | cut -c1-200
+    dmsetup resume slowrec
+    sleep 3
+    echo "after the disk came back: files of the session $(ls "$REC" | grep -c "$ID"), $(memory)"
+    echo "row after: $(row "$ID")"
+}
+
+# Rows of the load whose first id is $FIRST, by their reason.
+round_state() { sql "SELECT coalesce(close_reason, 'open'), count(*), count(recording_file_bytes) FROM remote_shell_sessions WHERE session_id BETWEEN lpad(to_hex($FIRST), 32, '0') AND lpad(to_hex($FIRST + 63), 32, '0') GROUP BY 1"; }
+
+# Three loads of 64 on a frozen disk pass the 128 recorder slots only if each one gives its own back.
+part_hungopen() {
+    local round
+    other_disk mapped
+    for round in 1 2 3; do
+        FIRST=$(($(date +%s) / 8 * 8 + round * 4096))
+        load_rows
+        cold
+        dmsetup suspend --nolockfs slowrec
+        order "load $FIRST 64"
+        sleep 2
+        echo "round $round, 64 recorders starting on a frozen disk: $(memory)"
+        for _ in 1 2 3; do
+            echo "health $(curl -s -m 5 -o /dev/null -w '%{http_code} in %{time_total}' "$U/health"), login $(token_of alice | wc -c), pending $(http GET /access-requests/shell/pending "$(token_of bob)")"
+            sleep 3
+        done
+        echo "rows while frozen: $(round_state | tr '\n' ' '), $(memory)"
+        dmsetup resume slowrec
+        order stop
+        sleep 4
+        echo "after the disk came back: files $(ls "$REC" | grep -c "^0000"), $(memory)"
+        grep 'recorded 0000' "$WORK/err.log" | sed 's/recorded [0-9a-f]* //; s/after.*//' | sort | uniq -c
+        grep 'recorded 0000' "$WORK/err.log" | sed 's/.*after //' | sort -n | tail -1
+    done
+}
+
 part_forged() {
     local subject kind
     for kind in ${FORGED:-end random large replay}; do
@@ -397,6 +495,88 @@ part_markers() {
     echo "typed marker and printed marker in the recording: $(grep -c -a typed-marker-7731 "$REC/$(ls "$REC" | grep "$ID")") $(grep -c -a printed-marker-7731 "$REC/$(ls "$REC" | grep "$ID")")"
     for file in app.log err.log audit.log; do echo "$file: $(grep -c 'marker-7731' "$WORK/$file") lines with a marker of $(wc -l <"$WORK/$file")"; done
     echo "log lines at debug: $(grep -c '"level":"DEBUG"' "$WORK/app.log")"
+}
+
+# Puts the wall clock back to where the uptime says it would be had nothing stepped it, then the time service.
+uptime_seconds() { cut -d. -f1 /proc/uptime; }
+stop_the_clock_service() {
+    timedatectl set-ntp false
+    BOOTED=$(($(date +%s) - $(uptime_seconds)))
+    trap restore_clock EXIT
+}
+restore_clock() {
+    date -s "@$((BOOTED + $(uptime_seconds)))" >/dev/null
+    timedatectl set-ntp true
+    trap - EXIT
+    echo "clock restored: $(date -u +%T), time service $(timedatectl show -p NTP --value)"
+}
+step_clock() { date -s "@$(($(date +%s) + $1))" >/dev/null; }
+
+waiting_locks() { sql "SELECT count(*) FROM pg_locks WHERE relation = 'remote_shell_sessions'::regclass AND $1"; }
+wait_locks() { for _ in $(seq 1 40); do [[ "$(waiting_locks "$1")" != 0 ]] && break; sleep 0.1; done; echo "$2: $(waiting_locks "$1")"; }
+
+# Opens one session of alice whose time is read, then whose row waits on a lock while the wall clock moves by $1 seconds.
+open_over_a_step() {
+    local holder opener
+    approve_session
+    rm -f "$WORK/lock.fifo"
+    mkfifo "$WORK/lock.fifo"
+    psql -X -q -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$DATABASE" <"$WORK/lock.fifo" >/dev/null &
+    holder=$!
+    exec 9>"$WORK/lock.fifo"
+    echo 'BEGIN; LOCK TABLE remote_shell_sessions IN EXCLUSIVE MODE;' >&9
+    wait_locks "mode = 'ExclusiveLock' AND granted" "locks held"
+    curl -s -o "$WORK/opened" -w '%{http_code} after %{time_total} s' -X POST -H "authorization: Bearer $(token_of alice)" -H 'content-type: application/json' \
+        --data-binary "{\"request_id\":\"$ID\"}" "$U/remote-shell/sessions" >"$WORK/opened.code" 9>&- &
+    opener=$!
+    wait_locks "NOT granted" "opens waiting on the lock"
+    step_clock "$1"
+    echo 'COMMIT;' >&9
+    exec 9>&-
+    wait "$holder" "$opener"
+    echo "clock moved by $1 s; approve $APPROVED, open $(cat "$WORK/opened.code") $(grep -o '"code":"[a-z_]*"' "$WORK/opened")"
+}
+said() { grep "$ID\|terminal_row_close_failed" "$WORK/app.log" | grep -o '"level":"[A-Z]*"\|terminal_row[a-z_]*":"[^"]*"\|close_unrecorded[^,}]*' | tail -4 | tr '\n' ' '; }
+
+# The wall clock steps back by STEP seconds between the open of a session and its bridge: nobody joins the first session, a client joins the second.
+part_clockopen() {
+    stop_the_clock_service
+    : >"$WORK/app.log"
+    open_over_a_step "-${STEP:-120}"
+    sleep 50
+    restore_clock
+    echo "never joined: row [$(row "$ID")], log: $(said)"
+    sleep 5
+    stop_the_clock_service
+    : >"$WORK/app.log"
+    open_over_a_step "-${STEP:-120}"
+    play "$ID" typing
+    report
+    restore_clock
+    echo "joined: row [$(row "$ID")], log: $(said)"
+}
+
+# The wall clock steps an hour back, then an hour ahead, in the middle of a session of at most 30 s.
+part_clock() {
+    local hour player
+    printf 'dual_approval_from: critical\nidle_timeout_seconds: 300\nmax_duration_seconds: 30\n' >"$WORK/policy.yaml"
+    sleep 3
+    for hour in -3600 3600; do
+        open_session
+        play "$ID" typing &
+        player=$!
+        for _ in $(seq 1 100); do [[ "$(sql "SELECT count(claimed_at) FROM remote_shell_sessions WHERE session_id = '$ID'")" == 1 ]] && break; sleep 0.2; done
+        sleep 4
+        stop_the_clock_service
+        step_clock "$hour"
+        echo "clock moved by $hour s"
+        wait "$player"
+        report
+        restore_clock
+        echo "after the step: row [$(row "$ID")]"
+    done
+    printf 'dual_approval_from: critical\nidle_timeout_seconds: 300\n' >"$WORK/policy.yaml"
+    sleep 3
 }
 
 for part in "$@"; do

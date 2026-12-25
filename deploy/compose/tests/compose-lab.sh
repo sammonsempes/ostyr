@@ -473,7 +473,7 @@ expect "nats stream view shows the batch on events.default" grep -q 't853 batch 
 stream_messages="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 expect "the events stream holds exactly the two events of the batch (a log line and a host metrics line)" test "$stream_messages" = 2
 expect "the gateway logged both refused clients (none, other CA) as failed handshakes" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do [ \$(sudo docker compose --profile passkey logs gateway 2>&1 | grep -c 'TLS handshake failed') -ge 2 ] && exit 0; sleep 2; done; exit 1"
-expect "the gateway published exactly two batches" test "$(remote "cd compose && sudo docker compose --profile passkey logs gateway 2>&1 | grep -c 'a batch was published'")" = 2
+expect "the gateway counted exactly two published batches (one line a minute, summed)" remote "cd compose && for attempt in \$(seq 1 $((LOG_ATTEMPTS * 2))); do [ \$(sudo docker compose --profile passkey logs gateway 2>&1 | sed -n 's/.*batches published since the last line batches=//p' | awk '{ total += \$1 } END { print total + 0 }') -eq 2 ] && exit 0; sleep 2; done; exit 1"
 remote "cd compose && sudo docker compose --profile passkey logs gateway 2>&1 | tail -n 20"
 expect "no event reached the stream from the clients that were refused" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)" = 2
 expect "a container on ostyr_default cannot open a TCP connection to the gateway relay port (nc -z fails)" absent remote "sudo docker run --rm --network ostyr_default $NATS_BOX_IMAGE nc -z -w 5 172.29.64.11 7443"

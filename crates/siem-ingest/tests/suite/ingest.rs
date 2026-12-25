@@ -232,6 +232,19 @@ fn flushes_on_batch_bytes() -> TestResult {
 
 
 #[test]
+fn a_clock_set_back_by_the_age_limit_flushes_the_open_batch() -> TestResult {
+    let mut rig = build_rig("max_batch_age_seconds: 10\n", 0)?;
+    assert!(push(&mut rig.batcher, &message(1))?.is_none());
+    rig.clock.fetch_sub(TEN_SECONDS - 1, Ordering::SeqCst);
+    assert!(tick(&mut rig.batcher).is_none());
+    rig.clock.fetch_sub(1, Ordering::SeqCst);
+    let report = tick(&mut rig.batcher).ok_or("a clock set back held the batch")?;
+    assert_eq!(report.acknowledge, vec![1]);
+    Ok(())
+}
+
+
+#[test]
 fn flushes_on_age_with_a_frozen_clock() -> TestResult {
     let mut rig = build_rig("max_batch_age_seconds: 10\n", 0)?;
     assert!(tick(&mut rig.batcher).is_none());

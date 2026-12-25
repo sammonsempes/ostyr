@@ -10,9 +10,11 @@ use crate::open::{permissions_of, AccessKind};
 use crate::request::{valid_request_id, REQUEST_LIFETIME_SECONDS};
 use crate::request_model::{PendingPage, RequestRow};
 use crate::step_up_api::{
+    command_change_policy_step_up_begin, command_change_policy_step_up_complete, command_update_step_up_begin, command_update_step_up_complete,
     deployment_step_up_begin, deployment_step_up_complete, desktop_step_up_begin, desktop_step_up_complete, shell_step_up_begin,
-    shell_step_up_complete, StepUpDoc, DEPLOYMENT_STEP_UP_BEGIN_PATH, DEPLOYMENT_STEP_UP_COMPLETE_PATH, DESKTOP_STEP_UP_BEGIN_PATH,
-    DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH,
+    shell_step_up_complete, StepUpDoc, COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH, COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH,
+    COMMAND_UPDATE_STEP_UP_BEGIN_PATH, COMMAND_UPDATE_STEP_UP_COMPLETE_PATH, DEPLOYMENT_STEP_UP_BEGIN_PATH, DEPLOYMENT_STEP_UP_COMPLETE_PATH,
+    DESKTOP_STEP_UP_BEGIN_PATH, DESKTOP_STEP_UP_COMPLETE_PATH, SHELL_STEP_UP_BEGIN_PATH, SHELL_STEP_UP_COMPLETE_PATH,
 };
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::rejection::PathRejection;
@@ -28,6 +30,7 @@ use core_api::routes::route_key;
 use core_api::types::{AccessTable, SharedState};
 use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
+use core_auth::rbac::{PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_UPDATE};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -862,6 +865,10 @@ pub fn access_router(backend: AccessBackend) -> Router<SharedState> {
         .route(DEPLOYMENT_PATH, post(deployment_create))
         .route(DEPLOYMENT_STEP_UP_BEGIN_PATH, post(deployment_step_up_begin))
         .route(DEPLOYMENT_STEP_UP_COMPLETE_PATH, post(deployment_step_up_complete))
+        .route(COMMAND_UPDATE_STEP_UP_BEGIN_PATH, post(command_update_step_up_begin))
+        .route(COMMAND_UPDATE_STEP_UP_COMPLETE_PATH, post(command_update_step_up_complete))
+        .route(COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH, post(command_change_policy_step_up_begin))
+        .route(COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH, post(command_change_policy_step_up_complete))
         .layer(Extension(backend))
 }
 
@@ -874,7 +881,7 @@ pub fn rule_of(permission: &str) -> Rule {
 }
 
 
-/// Each route needs its own kind's permission, held by a custom role only, and a privileged idp freshness.
+/// Each route needs its own kind's permission and a privileged idp freshness; a command step-up needs the right of the order itself.
 pub fn access_requests_access() -> AccessTable {
     let shell = permissions_of(AccessKind::Shell);
     let desktop = permissions_of(AccessKind::Desktop);
@@ -896,6 +903,10 @@ pub fn access_requests_access() -> AccessTable {
         ("POST", DEPLOYMENT_PATH, deployment.open),
         ("POST", DEPLOYMENT_STEP_UP_BEGIN_PATH, deployment.open),
         ("POST", DEPLOYMENT_STEP_UP_COMPLETE_PATH, deployment.open),
+        ("POST", COMMAND_UPDATE_STEP_UP_BEGIN_PATH, PERMISSION_COMMAND_UPDATE),
+        ("POST", COMMAND_UPDATE_STEP_UP_COMPLETE_PATH, PERMISSION_COMMAND_UPDATE),
+        ("POST", COMMAND_CHANGE_POLICY_STEP_UP_BEGIN_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
+        ("POST", COMMAND_CHANGE_POLICY_STEP_UP_COMPLETE_PATH, PERMISSION_COMMAND_CHANGE_POLICY),
     ]
     .into_iter()
     .map(|(method, path, permission)| (route_key(method, path), rule_of(permission)))

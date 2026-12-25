@@ -923,7 +923,7 @@ detection_dedupes_are_the_two_named() {
 detection_has_the_v0_rule() {
     local rules="$CONFIG_DIR/detection-rules.yaml"
     grep -qx '    ProcessName: whoami' "$rules" && grep -qx 'id: whoami-run' "$rules" && grep -qx 'id: whoami-run-seen' "$rules" && grep -qx '    - whoami-run' "$rules" \
-        && grep -qx '      ProcessName: process.name' "$CONFIG_DIR/detection-mapping.yaml" && test "$(grep -c '^  group-by:$' "$rules")" -eq 5
+        && grep -qx '      ProcessName: process.name' "$CONFIG_DIR/detection-mapping.yaml" && test "$(grep -c '^  group-by:$' "$rules")" -eq 6
 }
 
 metrics_cmdb_is_wired() {
@@ -4417,7 +4417,7 @@ expect "the detection settings file names its own NATS user, durable and the pos
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping
 expect "the detection exceptions name exactly the containers whose healthcheck is a CMD-SHELL, each with its shell and user, on container-shell only" detection_exceptions_are_narrow
 expect "only ids-alert-seen and container-shell-seen fold repeats, by host and rule name and by host and container, for an hour" detection_dedupes_are_the_two_named
-expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by, and five group-by lines in all" detection_has_the_v0_rule
+expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by, and six group-by lines in all" detection_has_the_v0_rule
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck

@@ -4,6 +4,7 @@ use crate::types::{AuditRow, AuditSeen, TestResult};
 use agent_channel::app::shared_log_audit;
 use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Action, Command, KeyClass, PackageManager, BOOT_ID_LENGTH, NONCE_LENGTH};
+use agent_linux::av_scan::AvScanEnv;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::deploy_slot::{production_deploy_env, DeployEnv, DeployOrder, DeployProgress, DeployTarget};
 use agent_linux::dispatch::{
@@ -48,7 +49,7 @@ const HANG_GUARD_OUTCOME_SECONDS: u64 = 120;
 const VARIANT_COUNT: usize = 15;
 
 
-const KIND_COUNT: usize = 11;
+const KIND_COUNT: usize = 12;
 
 
 const INVALID_UTF8_BYTE: u8 = 0xff;
@@ -116,6 +117,7 @@ struct Rig {
     policy: Arc<agent_linux::policy_change::PolicyEnv>,
     update: Arc<agent_linux::update_stage::StageEnv>,
     deploy: Arc<DeployEnv>,
+    av_scan: Arc<AvScanEnv>,
 }
 
 
@@ -162,7 +164,13 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         open_state_dir(&dir.path().join("cursor"))?,
         crate::deploy_machine::machine_run,
     ));
+    let av_scan = Arc::new(crate::av_scan::scan_env(
+        dir.path(),
+        crate::support::same_sink(&outcomes),
+        Arc::clone(&policy_audit),
+    )?);
     Ok(Rig {
+        av_scan,
         policy,
         update,
         deploy,
@@ -228,6 +236,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         policy: &rig.policy,
         update: &rig.update,
         deploy: &rig.deploy,
+        av_scan: &rig.av_scan,
     }
 }
 
@@ -1597,6 +1606,7 @@ fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
             signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
         },
         AdminKind::DeployPackage(deploy_target()),
+        AdminKind::AvScan { path: "/p".to_owned() },
     ];
     assert_eq!(kinds.len(), KIND_COUNT);
     for kind in &kinds {
@@ -2151,6 +2161,64 @@ async fn a_refused_thread_start_is_apply_failed_and_frees_the_slot() -> TestResu
 }
 
 
+#[test]
+fn a_scan_command_is_queued_with_its_path_and_its_own_kind() -> TestResult {
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    assert_eq!(execute(command(Action::AvScan { path: "/srv/a".to_owned() }, FIRST)), Ok(()));
+    let received = receiver.try_recv()?;
+    assert_eq!(received, order(AdminKind::AvScan { path: "/srv/a".to_owned() }, FIRST));
+    assert_eq!(kind_name(&received.kind), "av_scan");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_scan_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let queued = order(AdminKind::AvScan { path: "/srv/a".to_owned() }, FIRST);
+    assert!(matches!(run_order(&env, &queued).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_scan_held_by_clamd_never_delays_an_isolate_and_a_flood_of_scans_is_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let listener = crate::av_scan::listen(&rig.dir.path().join("run/clamd.ctl"))?;
+    let (entered, release) = crate::av_scan::holding(listener);
+    let scan_root = tempfile::Builder::new().prefix("scanned-").tempdir()?;
+    let path = scan_root.path().join("sample");
+    fs::write(&path, "x")?;
+    let scan = |sequence| {
+        let text = path.display().to_string();
+        order(AdminKind::AvScan { path: text }, sequence)
+    };
+    let (sender, receiver) = admin_queue();
+    (1..=FLOOD).try_for_each(|sequence| sender.try_send(scan(sequence)).map_err(|error| error.to_string()))?;
+    sender.try_send(order(AdminKind::Isolate, FLOOD + 1))?;
+    drop(sender);
+    let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
+    let admin = env(&rig, fake_nft, &channel);
+    tokio::time::timeout(guard, run_admin_worker(receiver, &admin, &AtomicBool::new(false))).await?;
+    entered.recv_timeout(guard)?;
+    assert!(rig.av_scan.slot.load(Ordering::SeqCst));
+    let settled = reasons(&rig)?;
+    let busy = settled.iter().filter(|(kind, reason)| kind == "av_scan" && reason == "scan_busy").count();
+    assert_eq!(busy, usize::try_from(FLOOD)? - 1);
+    assert_eq!(settled.last(), Some(&("isolate".to_owned(), "ok".to_owned())));
+    release.send(())?;
+    assert!(crate::support::slot_freed(&rig.av_scan.slot));
+    assert_eq!(reasons(&rig)?.last(), Some(&("av_scan".to_owned(), "ok".to_owned())));
+    Ok(())
+}
+
+
 fn update_order(version: &str, sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
     let signed = crate::stage_support::stage_order(version, crate::stage_support::STAGE_SEED, sequence)?;
     Ok(order(
@@ -2222,6 +2290,18 @@ async fn an_update_order_is_never_run_as_an_isolation_order() -> TestResult {
 }
 
 
+/// The update thread owns a clone of its environment until its end.
+fn update_thread_ended(update: &Arc<agent_linux::update_stage::StageEnv>) -> bool {
+    (0..crate::support::SLOT_POLLS).any(|_| {
+        let ended = Arc::strong_count(update) == 1;
+        if !ended {
+            std::thread::sleep(Duration::from_millis(crate::support::SLOT_POLL_MILLIS));
+        }
+        ended
+    })
+}
+
+
 #[tokio::test]
 async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_second_update_is_busy() -> TestResult {
     let _logging = scoped_logging();
@@ -2240,13 +2320,14 @@ async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_secon
     let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
     tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
     entered.recv_timeout(guard)?;
-    assert!(update.slot.load(Ordering::SeqCst));
+    assert!(update.slot.0.load(Ordering::SeqCst));
     assert_eq!(
         reasons(&rig)?,
         vec![("ping".to_owned(), "ok".to_owned()), ("update".to_owned(), "busy".to_owned())]
     );
     release.send(())?;
-    assert!(crate::support::slot_freed(&update.slot));
+    assert!(update_thread_ended(&update));
+    assert!(update.slot.0.load(Ordering::SeqCst));
     assert_eq!(reasons(&rig)?.len(), THREE_LINES);
     assert_eq!(reasons(&rig)?.last(), Some(&("update".to_owned(), "ok".to_owned())));
     assert_eq!(
@@ -2275,7 +2356,7 @@ async fn a_refused_update_thread_start_is_fetch_failed_and_frees_the_slot() -> T
     sender.try_send(update_order("0.2.0", FIRST)?)?;
     drop(sender);
     run_admin_worker(receiver, &gated, &AtomicBool::new(false)).await;
-    assert!(!update.slot.load(Ordering::SeqCst));
+    assert!(!update.slot.0.load(Ordering::SeqCst));
     assert_eq!(reasons(&rig)?, vec![("update".to_owned(), "fetch_failed".to_owned())]);
     assert_eq!(agent_linux::stop::end_reason_of(&update.end.reason), agent_linux::model::EndReason::None);
     Ok(())

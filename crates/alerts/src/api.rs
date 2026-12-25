@@ -166,7 +166,7 @@ pub fn created_time(micros: u64) -> Result<String, StoreError> {
 }
 
 
-pub fn view_of(alert: &Alert, fold: Option<&Fold>) -> Result<AlertView, StoreError> {
+pub fn view_of(alert: &Alert, fold: Option<&Fold>, agent_id: Option<&str>) -> Result<AlertView, StoreError> {
     Ok(AlertView {
         id: alert.id.clone(),
         rule_id: alert.rule_id.clone(),
@@ -181,6 +181,7 @@ pub fn view_of(alert: &Alert, fold: Option<&Fold>) -> Result<AlertView, StoreErr
         summary_truncated: alert.summary.truncated,
         hit_count: fold.map(|seen| seen.hit_count),
         last_seen: fold.map(|seen| created_time(seen.last_seen_micros)).transpose()?,
+        agent_id: agent_id.map(str::to_owned),
     })
 }
 
@@ -234,7 +235,7 @@ pub fn list_view(page: &crate::model::AlertPage) -> Result<AlertListView, StoreE
         items: page
             .alerts
             .iter()
-            .map(|alert| view_of(alert, page.folds.get(&alert.id)))
+            .map(|alert| view_of(alert, page.folds.get(&alert.id), page.agents.get(&alert.id).map(String::as_str)))
             .collect::<Result<Vec<AlertView>, StoreError>>()?,
         next_cursor: page.next.as_ref().map(encode_cursor),
     })
@@ -283,7 +284,7 @@ pub fn triage_view(triage: &Triage) -> Result<TriageView, StoreError> {
 
 pub fn detail_view(detail: &AlertDetail) -> Result<AlertDetailView, StoreError> {
     Ok(AlertDetailView {
-        alert: view_of(&detail.alert, detail.fold.as_ref())?,
+        alert: view_of(&detail.alert, detail.fold.as_ref(), detail.agent_id.as_deref())?,
         triage: detail.triage.as_ref().map(triage_view).transpose()?,
     })
 }

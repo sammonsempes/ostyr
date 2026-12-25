@@ -358,5 +358,7 @@ pub fn deploy_base(state: &Path) -> DeployEnv {
         locate: || Err(agent_windows::winget_find::FindError::NotFound),
         service: |_name, _wait| Err(sys_windows::types::SysmonReadError::WorkerFailed),
         protect: protect_plain,
+        open: open_plain,
+        links: agent_windows::deploy_state::held_links,
     }
 }

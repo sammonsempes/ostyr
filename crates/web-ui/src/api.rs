@@ -1,3 +1,4 @@
+use crate::deployments::{is_read_path, read_refusal_failure};
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AssetSummaryView, AttackBodyScan,
@@ -316,6 +317,7 @@ pub async fn call_window(
         refused @ (StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE) if path == DESKTOP_OPEN_PATH => {
             Err(open_refusal_failure(refused, &read_capped(response, limit).await?))
         }
+        StatusCode::SERVICE_UNAVAILABLE if is_read_path(path) => Err(read_refusal_failure(&read_capped(response, limit).await?)),
         status => {
             classify(status)?;
             read_capped(response, limit).await

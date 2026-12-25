@@ -52,13 +52,19 @@ const PRIVATE_MODE: u32 = 0o600;
 const TWO_MESSAGES: usize = 2;
 
 
-const THREE_MESSAGES: usize = 3;
+const FOUR_MESSAGES: usize = 4;
 
 
-const END_POSITION: usize = 2;
+const RECEIPT_POSITION: usize = 2;
+
+
+const END_POSITION: usize = 3;
 
 
 const KIND_END: u8 = 2;
+
+
+const KIND_TAKEN: u8 = 3;
 
 
 const EXITED: u8 = 1;
@@ -261,8 +267,13 @@ async fn run_gateway_mounts_the_shell_route_and_relays_sealed_frames_both_ways_a
     let mut expected = vec![1];
     expected.extend_from_slice(OUTPUT);
     assert_eq!(lock(&stub.hub).published.get(1).map(|sent| sent.payload.clone()), Some(expected));
+    until(&stub, |state| state.published.len() > RECEIPT_POSITION).await?;
     drop(agent_sender);
-    until(&stub, |state| state.published.len() >= THREE_MESSAGES).await?;
+    until(&stub, |state| state.published.len() >= FOUR_MESSAGES).await?;
+    assert_eq!(
+        lock(&stub.hub).published.get(RECEIPT_POSITION).map(|sent| sent.payload.clone()),
+        Some(vec![KIND_TAKEN])
+    );
     assert_eq!(
         lock(&stub.hub).published.get(END_POSITION).map(|sent| sent.payload.clone()),
         Some(vec![KIND_END, EXITED])

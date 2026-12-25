@@ -118,7 +118,7 @@ fn one_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDat
 }
 
 
-fn crowded(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn crowded(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Ok(Stored {
         keys: (0..MAX_READ_ROWS - 1)
             .map(|number| (IocType::Domain, format!("d{number}.example")))
@@ -127,11 +127,12 @@ fn crowded(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, R
         bytes: 0,
         exceeded: false,
         top: vec![(HOSTILE_NAME.to_owned(), LIVE_BIG), ("other".to_owned(), 1)],
+        ..Stored::default()
     })
 }
 
 
-fn over(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn over(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Ok(Stored {
         exceeded: true,
         live: MAX_READ_ROWS + 1,
@@ -140,7 +141,7 @@ fn over(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, Read
 }
 
 
-fn unreadable(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn unreadable(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Err(ReadError::MalformedReply)
 }
 
@@ -251,7 +252,7 @@ fn an_unreadable_stored_count_is_a_failed_round_that_reads_polls_and_loads_nothi
 #[test]
 fn the_stored_read_gets_the_snapshot_settings_and_the_round_clock() -> TestResult {
     let seen = Cell::new(false);
-    let watching = |config: &ClickhouseConfig, now: OffsetDateTime| {
+    let watching = |config: &ClickhouseConfig, _feeds: &[FeedConfig], now: OffsetDateTime| {
         seen.set(config.tenant == "tenant-a" && now == NOW);
         Ok::<Stored, ReadError>(Stored::default())
     };
@@ -318,7 +319,7 @@ fn empty_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetD
 }
 
 
-fn plain(_config: &ClickhouseConfig, _now: OffsetDateTime) -> Result<Stored, ReadError> {
+fn plain(_config: &ClickhouseConfig, _feeds: &[FeedConfig], _now: OffsetDateTime) -> Result<Stored, ReadError> {
     Ok(Stored::default())
 }
 

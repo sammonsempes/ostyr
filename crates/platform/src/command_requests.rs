@@ -90,6 +90,10 @@ pub struct RequestedView {
     pub request_id: String,
     pub created_at: i64,
     pub expires_at: i64,
+    pub agent: String,
+    pub action: String,
+    pub ticket: String,
+    pub digest: String,
     pub summary: String,
 }
 
@@ -261,6 +265,21 @@ pub fn request_granted(caller: &Caller, action: &str, agent: &str, view: &Reques
 }
 
 
+/// What the requester confirms, as the register holds it.
+pub fn requested_view(stored: StoredCommand, request_id: String, now: i64) -> RequestedView {
+    RequestedView {
+        request_id,
+        created_at: now,
+        expires_at: now.saturating_add(REQUEST_LIFETIME_SECONDS),
+        agent: stored.asset,
+        action: stored.action,
+        ticket: stored.ticket,
+        digest: stored.digest,
+        summary: stored.summary,
+    }
+}
+
+
 /// The digest and the summary are the platform's; the row is created for the session user, never a body field.
 pub async fn create_command(caller: &Caller, commands: &CommandsState, spec: CommandSpec) -> Result<RequestedView, Refusal> {
     let runtime = &commands.runtime;
@@ -273,17 +292,13 @@ pub async fn create_command(caller: &Caller, commands: &CommandsState, spec: Com
         ticket: spec.ticket,
         action: action_text(&spec.action).to_owned(),
         digest,
-        summary: spec.summary.clone(),
+        summary: spec.summary,
     };
+    let kept = stored.clone();
     let request_id = (runtime.store_request)(Arc::clone(&commands.engine), Arc::clone(&commands.permits), tenant.clone(), stored, now)
         .await
         .map_err(|error| request_refusal(&error))?;
-    Ok(RequestedView {
-        request_id,
-        created_at: now,
-        expires_at: now.saturating_add(REQUEST_LIFETIME_SECONDS),
-        summary: spec.summary,
-    })
+    Ok(requested_view(kept, request_id, now))
 }
 
 
@@ -364,7 +379,7 @@ pub fn request_input<Body: serde::de::DeserializeOwned>(query: Option<String>, b
     request_body(content = UpdateRequestBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 201, description = "A pending approval request bound to this exact update, agent and tenant; the digest is the platform's", body = RequestedView),
+        (status = 201, description = "A pending request bound to this exact update, agent and tenant, to confirm with a passkey before the order; the digest is the platform's", body = RequestedView),
         (status = 400, description = "Malformed body, unknown field, bad agent id, ticket or payload, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied or identity refused", body = ErrorBody),
@@ -393,7 +408,7 @@ pub async fn update_request_endpoint(
     request_body(content = PolicyRequestBody, content_type = "application/json"),
     security(("bearer" = [])),
     responses(
-        (status = 201, description = "A pending approval request bound to the policy text read now, the agent and the tenant; the digest is the platform's", body = RequestedView),
+        (status = 201, description = "A pending request bound to the policy text read now, the agent and the tenant, to confirm with a passkey before the order", body = RequestedView),
         (status = 400, description = "Malformed body, unknown field, bad agent id, ticket or policy name, or a query string", body = ErrorBody),
         (status = 401, description = "No valid session", body = ErrorBody),
         (status = 403, description = "Permission denied or identity refused", body = ErrorBody),

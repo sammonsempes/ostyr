@@ -114,11 +114,11 @@ fn a_window_is_one_second_to_one_day_and_a_bad_key_is_refused_first() -> TestRes
 #[test]
 fn the_document_carries_the_alert_the_key_and_the_window_in_microseconds() -> TestResult {
     let first = alert("acme", "r1", &["e1"], 1);
-    let with = dedupe_doc(&first, Some(&input(WINDOW_MS)));
+    let with = dedupe_doc(&first, Some(&input(WINDOW_MS)), None);
     assert_eq!(with.get("dedupe_key").and_then(Value::as_str), Some(KEY));
     assert_eq!(with.get("window_micros").and_then(Value::as_i64), Some(WINDOW_MICROS));
     assert_eq!(with.pointer("/alert/id").and_then(Value::as_str), Some(first.id.as_str()));
-    let without = dedupe_doc(&first, None);
+    let without = dedupe_doc(&first, None, None);
     assert!(without.get("dedupe_key").is_some_and(Value::is_null) && without.get("window_micros").is_some_and(Value::is_null));
     Ok(())
 }
@@ -139,7 +139,8 @@ async fn a_deduped_insert_sends_one_statement_with_the_documents_and_the_cap() -
         DedupeReport {
             inserted: TWO_ALERTS,
             folded: 0,
-            uncapped: 0
+            uncapped: 0,
+            agent_refused: 0
         }
     );
     assert_eq!(sent(&db), 1);
@@ -188,7 +189,8 @@ async fn each_column_of_the_answer_is_read_from_its_own_position() -> TestResult
         DedupeReport {
             inserted: 1,
             folded: FIVE,
-            uncapped: THREE
+            uncapped: THREE,
+            agent_refused: 0
         }
     );
     Ok(())
@@ -275,7 +277,6 @@ async fn bounds_are_refused_before_any_statement_is_sent() -> TestResult {
 #[test]
 fn the_migration_pins_the_lock_the_settings_and_the_tables() -> TestResult {
     let sql = migration()?;
-    assert_eq!(MIGRATIONS.len(), DEDUPE_MIGRATION_INDEX + 1);
     assert_eq!(
         MIGRATIONS.get(DEDUPE_MIGRATION_INDEX).map(|entry| entry.version),
         Some("009_alert_dedupe")

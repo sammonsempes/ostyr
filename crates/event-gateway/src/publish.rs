@@ -19,7 +19,7 @@ use siem_ingest::tenant::{is_tenant_char, tenant_from_subject, EVENTS_SUBJECT_PR
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 
 /// The top-level field an event may claim a tenant in; the identity tenant always wins.
@@ -193,11 +193,11 @@ pub fn count_attempt(gateway: &Gateway, planned: bool) {
 }
 
 
-/// A planned batch whose every event JetStream confirmed is a confirmation of the heartbeat window.
+/// A planned batch whose every event JetStream confirmed is a confirmation of the heartbeat window and a batch of the next `log_published` line.
 pub fn count_confirmation(gateway: &Gateway, planned: bool, outcome: &Result<(), GatewayError>) {
-    gateway
-        .window_confirmed
-        .fetch_add(u64::from(planned && outcome.is_ok()), Ordering::SeqCst);
+    let confirmed = u64::from(planned && outcome.is_ok());
+    gateway.window_confirmed.fetch_add(confirmed, Ordering::SeqCst);
+    gateway.refusals.batches_published.fetch_add(confirmed, Ordering::SeqCst);
 }
 
 
@@ -295,10 +295,20 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
 }
 
 
+/// One line for the batches confirmed since the last one, over all agents, and none when there were none.
+pub fn log_published(refusals: &Refusals) {
+    let batches = refusals.batches_published.swap(0, Ordering::SeqCst);
+    if batches > 0 {
+        info!(batches, "batches published since the last line");
+    }
+}
+
+
 /// Logs the counters and returns what was logged.
 pub fn log_summary(refusals: &Refusals) -> RefusalCounts {
     let counts = refusal_counts(refusals);
     clear_warned(refusals);
+    log_published(refusals);
     info!(?counts, "refused batches since the start");
     counts
 }
@@ -345,7 +355,7 @@ pub fn gateway_sink(shared: Arc<Gateway>) -> EventSink {
             if let Err(error) = &outcome {
                 log_refusal(&identity, error);
             } else {
-                info!(tenant = %identity.tenant, sequence = batch.sequence, "a batch was published");
+                debug!(tenant = %identity.tenant, sequence = batch.sequence, "a batch was published");
             }
             outcome.map_err(BoxError::from)
         })

@@ -39,6 +39,7 @@ pub struct TenantReport {
     pub alerts_inserted: usize,
     pub failed: Option<&'static str>,
     pub agent_hosts: Vec<String>,
+    pub missing: Vec<String>,
 }
 
 
@@ -134,6 +135,30 @@ pub fn agent_host_devices(devices: &[Device], tenant: &str, assets: &[Asset]) ->
 }
 
 
+/// An asset of this source: at least one of its attributes is stored under it, whatever other sources merged into it.
+pub fn is_declared_network(asset: &Asset) -> bool {
+    asset.attributes.values().any(|attribute| attribute.source == SOURCE)
+}
+
+
+/// Names, without the prefix, of the `netdev:` assets declared by a device file that no device of `tenant` names any more.
+pub fn missing_devices(devices: &[Device], tenant: &str, assets: &[Asset]) -> Vec<String> {
+    let declared: BTreeSet<&str> = devices
+        .iter()
+        .filter(|device| device.tenant == tenant)
+        .map(|device| device.name.as_str())
+        .collect();
+    let missing: BTreeSet<&str> = assets
+        .iter()
+        .filter(|asset| is_declared_network(asset))
+        .filter_map(|asset| asset.keys.get(&IdentityKey::Name))
+        .filter_map(|name| name.strip_prefix(NAME_PREFIX))
+        .filter(|name| !declared.contains(name))
+        .collect();
+    missing.into_iter().map(str::to_owned).collect()
+}
+
+
 /// A fixed reason for a store error that stops one tenant: never the error text.
 pub fn failure_reason(error: &StoreError) -> &'static str {
     match error {
@@ -198,6 +223,9 @@ pub async fn write_tenant(
                         let result = reconcile_with_alerts(exec, &scope, &observation_of(device), truth, limits, now_micros).await;
                         tally(&mut report, asset_named(&snapshot.assets, &name_key), result, &name_key, (tenant, index));
                     }
+                }
+                if report.failed.is_none() {
+                    report.missing = missing_devices(devices, tenant, &snapshot.assets);
                 }
             }
         },

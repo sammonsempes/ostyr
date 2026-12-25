@@ -24,7 +24,7 @@ ndr = { path = "../ndr" }
 patch-inventory = { path = "../patch-inventory" }
 parking_lot = "0.12"
 secrecy = "0.10.3"
-rustix = { version = "1", features = ["event", "fs", "process", "rand", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process", "rand", "time"] }
 futures-util = "0.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde = { version = "1", features = ["derive"] }

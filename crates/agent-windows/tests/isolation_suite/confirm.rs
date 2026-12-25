@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 
+use crate::deploy::{command, deploy_action, text_of, until, FIRST, POLL, POLLS};
 use crate::isolation_common as isolation;
 use crate::release::{applied_fake, empty_output, never_pause, parked, site, Site, HANG_GUARD_SECONDS, MANY_CYCLES, MANY_ROUNDS};
 use crate::session_support::Boxed;
@@ -25,8 +26,9 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
 use tempfile::{tempdir, TempDir};
@@ -147,10 +149,11 @@ fn quick_stage(stage: &mut StageEnv) {
 }
 
 
-fn until_gone(path: PathBuf) -> InterruptWait {
+/// The line is the last thing the watch writes: the marker is gone before it.
+fn until_confirmed(spool: PathBuf) -> InterruptWait {
     Box::pin(async move {
         for _ in 0..MAX_POLLS {
-            if path.exists() {
+            if !fs::read_to_string(&spool).is_ok_and(|text| text.ends_with('\n') && text.contains(STATE_CONFIRMED)) {
                 tokio::time::sleep(Duration::from_millis(POLL_MILLIS)).await;
             }
         }
@@ -236,7 +239,7 @@ fn the_first_answered_heartbeat_confirms_the_install_through_the_production_wiri
     let root = tempdir()?;
     let made = site(root.path())?;
     plant(&made.state, &marker_for(AGENT_WINDOWS_VERSION, isolation::OLD_IMAGE))?;
-    let result = run_with(&made, plain_stage, healthy_cycles, until_gone(made.state.join("update").join("pending")))?;
+    let result = run_with(&made, plain_stage, healthy_cycles, until_confirmed(made.spool.clone()))?;
     assert!(result.is_ok(), "{result:?}");
     assert!(!made.state.join("update").join("pending").exists());
     assert_eq!(
@@ -492,6 +495,123 @@ async fn the_relay_forwards_the_first_heartbeat_once_and_names_a_watch_that_is_g
     let (gone_sender, gone_receiver) = channel::<()>();
     drop(gone_receiver);
     forward_healthy(&gone_sender);
+    Ok(())
+}
+
+
+/// Never runs the job and never drops it: the thread that has started and has not reached its first line.
+fn parking_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    std::mem::forget(job);
+    Ok(())
+}
+
+
+fn inline_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    job();
+    Ok(())
+}
+
+
+/// Whether the update slot is held once `start_watch` returned; `answered` is a heartbeat already there, else the service has ended.
+fn held_after(
+    spawn: agent_channel::types::SpawnFn,
+    version: &str,
+    answered: bool,
+    change: fn(&Path) -> TestResult,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let stage = Arc::new(stage_with(root.path(), Some(&marker_for(version, isolation::OLD_IMAGE)))?);
+    change(root.path())?;
+    let (sender, receiver) = channel::<()>();
+    if answered {
+        sender.send(())?;
+    }
+    drop(sender);
+    match start_watch(&stage, &root.path().join("spool"), spawn, receiver) {
+        Ok(()) | Err(ServeError::Blocking { .. }) => Ok(stage.slot.load(Ordering::SeqCst)),
+        Err(other) => Err(other.into()),
+    }
+}
+
+
+#[test]
+fn the_update_slot_is_held_before_the_watch_thread_runs_and_kept_only_after_a_finished_rollback() -> TestResult {
+    let as_is = |_root: &Path| -> TestResult { Ok(()) };
+    assert!(held_after(parking_spawn, "0.1.0", false, as_is)?);
+    assert!(!held_after(refusing_spawn, "0.1.0", false, as_is)?, "no thread");
+    assert!(!held_after(inline_spawn, "0.1.0", true, as_is)?, "confirmed");
+    assert!(!held_after(inline_spawn, "0.1.0", false, as_is)?, "the service ended first");
+    assert!(held_after(inline_spawn, OTHER_VERSION, false, as_is)?, "rolled back");
+    let without_previous = |root: &Path| -> TestResult { Ok(fs::remove_file(root.join("program").join(PREVIOUS_FILE))?) };
+    assert!(!held_after(inline_spawn, OTHER_VERSION, false, without_previous)?, "nothing to restore");
+    assert!(
+        !held_after(parking_spawn, "0.1.0", false, |root| Ok(fs::remove_file(
+            root.join("update").join("pending")
+        )?))?,
+        "no watch"
+    );
+    Ok(())
+}
+
+
+/// Set once the deployment ordered during the rollback is settled; the clock of the rollback's last line waits for it.
+static DEPLOY_SETTLED: OnceLock<()> = OnceLock::new();
+
+
+fn clock_after_the_deploy() -> u64 {
+    let settled = (0..POLLS).any(|_| {
+        std::thread::sleep(POLL);
+        DEPLOY_SETTLED.get().is_some()
+    });
+    tracing::debug!(settled, "the rollback goes on");
+    WATCH_SECOND
+}
+
+
+fn stage_held_after_the_marker(stage: &mut StageEnv) {
+    plain_stage(stage);
+    stage.now = clock_after_the_deploy;
+}
+
+
+fn deploy_once_the_marker_is_gone<'a>(
+    agent: &'a AgentFile,
+    _dirs: &'a SpoolDirs,
+    executors: &'a Executors<'a>,
+    _config: &'a SessionConfig,
+) -> Boxed<'a> {
+    Box::pin(async move {
+        let marker = agent.state_file.with_file_name("update").join("pending");
+        let gone = until("the marker stayed", || !marker.exists()).await.is_ok();
+        let sent = executors.deploy.map(|deploy| deploy(command(FIRST, deploy_action())));
+        let settled = until("the deploy never settled", || text_of(&agent.spool_file).contains("deploy_package"))
+            .await
+            .is_ok();
+        tracing::debug!(gone, ?sent, settled, "the deploy during the rollback");
+        DEPLOY_SETTLED.get_or_init(|| ());
+        std::future::pending::<u64>().await
+    })
+}
+
+
+#[test]
+fn a_deployment_ordered_between_the_end_of_the_marker_and_the_end_of_the_service_is_busy() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    plant(&made.state, &marker_for(OTHER_VERSION, isolation::OLD_IMAGE))?;
+    let result = run_with(
+        &made,
+        stage_held_after_the_marker,
+        deploy_once_the_marker_is_gone,
+        Box::pin(std::future::pending()),
+    )?;
+    assert!(matches!(result, Err(ServeError::UpdateRestart)), "{result:?}");
+    let spool = text_of(&made.spool);
+    let deploy = spool.find("deploy_package").ok_or("the deploy has no line")?;
+    let rollback = spool.find("update_rolled_back").ok_or("no rollback")?;
+    assert!(deploy < rollback, "{spool}");
+    let line: Value = serde_json::from_str(spool.lines().find(|text| text.contains("deploy_package")).ok_or("no line")?)?;
+    assert_eq!(line.pointer("/agent/command/reason"), Some(&json!("busy")));
     Ok(())
 }
 

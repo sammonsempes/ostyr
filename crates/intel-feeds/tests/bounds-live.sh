@@ -2,7 +2,7 @@
 # Usage: crates/intel-feeds/tests/bounds-live.sh <lab-state-dir> [scenario...]
 # Live check of the document counts and the stored budget on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>): the musl release binary and the
 # intel_read example run on the client VM against the datastore VM; peak RSS is read from /proc, rows are read back from ClickHouse and by intel_read.
-# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), abusech (the URLhaus layout at its 249999 cap; /tmp/urlhaus_recent.csv is the real export when present), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), heldbytes (the held-bytes budget: wide rows refused, the round byte cap, a reload at the cap), heldattacks (hostile rows, 32 feeds at the byte cap, a TLP held by a left-out feed), tlpbytes (a red feed left out unread, while parsing or by its own byte cap, in both orders, then one export), all (default).
+# Scenarios: floods (STIX, MISP, JSON documents), files (1M and 6M IPs, FIFO, /dev/zero), rotate (rot), abusech (the URLhaus layout at its 249999 cap; /tmp/urlhaus_recent.csv is the real export when present), swap (tx, a SIGHUP reload), bytes (251-character domains against the read byte cap), empties (empty_document), heldbytes (the held-bytes budget: wide rows refused, the round byte cap, a reload at the cap), heldattacks (hostile rows, 32 feeds at the byte cap, a TLP held by a left-out feed), tlpbytes (a red feed left out unread, while parsing or by its own byte cap, in both orders, then one export), shares (max_live_rows at real sizes, 25 minutes), sharesreload (shares changed by SIGHUP), shareshidden (a version hidden by a shorter-lived one still counts, 15 minutes), sharesloop (a feed over its share for 24 rounds, 35 minutes), all (default).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -46,8 +46,8 @@ clickhouse:
   password_file: $work/ch.pw
   ca_file: /etc/ostyr-lab/ca.pem
   database: ostyr
-  table: iocs
-  dictionary: ioc_trie
+  table: ${TABLE:-iocs}
+  dictionary: ${DICTIONARY:-ioc_trie}
   dictionary_user: ostyr_dict
   dictionary_port: 9440
   tenant: tenant-a
@@ -99,7 +99,7 @@ one_round() {
 
 reset_table() {
     ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
-    ch "TRUNCATE TABLE IF EXISTS ostyr.iocs_v2" >/dev/null
+    ch "TRUNCATE TABLE IF EXISTS ostyr.${TABLE:-iocs}_v2" >/dev/null
 }
 
 live_rows() { ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND expires_at > now()"; }
@@ -457,6 +457,326 @@ if wanted tlpbytes; then
     check "no shared value is exported" 0 "$(sort -u "$d/shared.txt" | comm -12 - "$d/export.out" | wc -l)"
     ch "DROP USER IF EXISTS tlpbytes_reader" >/dev/null
     ch "DROP TABLE IF EXISTS ostyr.shared_values" >/dev/null
+fi
+
+tf_file() {
+    awk -v o="$2" -v n="$3" -v seen="$(date -u -d '4 days ago' +%F)" 'BEGIN {
+        print "# \"first_seen_utc\",\"ioc_id\",\"ioc_value\",\"ioc_type\",\"threat_type\",\"fk_malware\",\"malware_alias\",\"malware_printable\",\"last_seen_utc\",\"confidence_level\",\"is_compromised\",\"reference\",\"tags\",\"anonymous\",\"reporter\""
+        for (i = o; i < o + n; i++) {
+            k = i % 10; x = 184549376 + i * 7
+            if (k < 5) { v = sprintf("%d.%d.%d.%d:443", int(x / 16777216), int(x / 65536) % 256, int(x / 256) % 256, x % 256); t = "ip:port" }
+            else if (k < 7) { v = "d" i ".evil.example"; t = "domain" }
+            else if (k < 8) { v = "https://u" i ".example/x"; t = "url" }
+            else { v = sprintf("%064x", i); t = "sha256_hash" }
+            printf "\"%s 01:02:03\", \"%d\", \"%s\", \"%s\", \"botnet_cc\", \"win.x\", \"None\", \"X\", \"\", \"75\", \"False\", \"None\", \"c2\", \"0\", \"abuse_ch\"\n", seen, i, v, t
+        }
+    }' >"$1.new"
+    mv "$1.new" "$1"
+}
+tf_address() { awk -v i="$(($1 / 10 * 10))" 'BEGIN { x = 184549376 + i * 7; printf "%d.%d.%d.%d", int(x / 16777216), int(x / 65536) % 256, int(x / 256) % 256, x % 256 }'; }
+
+feodo_file() {
+    awk -v o="$2" -v n="$3" -v day="$(date -u +%F)" 'BEGIN {
+        print "\"first_seen_utc\",\"dst_ip\",\"dst_port\",\"c2_status\",\"last_online\",\"malware\""
+        for (i = o; i < o + n; i++) printf "\"%s 01:02:03\",\"45.0.%d.%d\",\"443\",\"online\",\"%s\",\"QakBot\"\n", day, int(i / 250), i % 250, day
+    }' >"$1.new"
+    mv "$1.new" "$1"
+}
+
+otx_file() {
+    local path=$1 from=$2 count=$3 kind=${4:-IPv4} modified=${5:-$(date -u +%FT%T.000000)}
+    awk -v o="$from" -v n="$count" -v kind="$kind" -v m="$modified" -v slashes="$(head -c 2000 /dev/zero | tr '\0' '/')" 'BEGIN {
+        pad = sprintf("%060d", 0); printf "[{\"results\":["
+        for (i = o; i < o + n; i++) {
+            if ((i - o) % 5000 == 0) printf "%s{\"id\":\"%024x\",\"name\":\"p\",\"modified\":\"%s\",\"created\":\"%s\",\"tlp\":\"white\",\"indicators\":[", (i > o ? "]}," : ""), i, m, m
+            x = 1342177280 + i * 3; type = kind
+            if (kind == "IPv4") v = sprintf("%d.%d.%d.%d", int(x / 16777216), int(x / 65536) % 256, int(x / 256) % 256, x % 256)
+            else if (kind == "same") { v = "80.0.0.1"; type = "IPv4" }
+            else if (kind == "tf") { y = 184549376 + (int(i / 5) * 10 + i % 5) * 7; v = sprintf("%d.%d.%d.%d", int(y / 16777216), int(y / 65536) % 256, int(y / 256) % 256, y % 256); type = "IPv4" }
+            else if (kind == "domain") v = sprintf("%020d", i) substr(pad, 1, 42) "." substr(pad, 1, 60) "." substr(pad, 1, 60) "." substr(pad, 1, 60) ".example"
+            else { v = "http://u.example/" slashes i; type = "URL" }
+            printf "%s{\"id\":%d,\"indicator\":\"%s\",\"type\":\"%s\",\"created\":\"%s\",\"expiration\":null,\"is_active\":1}", ((i - o) % 5000 ? "," : ""), i, v, type, substr(m, 1, 19)
+        }
+        print "]}],\"count\":1,\"next\":null,\"previous\":null}]"
+    }' >"$path.new"
+    mv "$path.new" "$path"
+}
+
+shared_feeds() {
+    local dir=$1 name format path ttl share entry
+    shift
+    {
+        printf 'feeds:\n'
+        for entry in "$@"; do
+            IFS=: read -r name format path ttl share <<<"$entry"
+            printf '  - name: %s\n    format: %s\n    path: %s\n    tlp: green\n' "$name" "$format" "$path"
+            if [[ "$share" != none ]]; then printf '    max_live_rows: %s\n' "$share"; fi
+            printf '    ttl_seconds: %s\n' "$ttl"
+        done
+        clickhouse_block
+        printf '  timeout_ms: 120000\n'
+    } >"$dir/feeds.yaml.new"
+    mv "$dir/feeds.yaml.new" "$dir/feeds.yaml"
+}
+three_feeds() { shared_feeds "$1" "threatfox:abuse_ch_threatfox:threatfox.csv:604800:$2" "feodo:abuse_ch_feodo:feodo.csv:604800:$3" "otx:otx_pulses:otx.json:2592000:$4"; }
+feed_rows() { ch "SELECT feed, count() FROM ostyr.${TABLE:-iocs}_v2 FINAL WHERE tenant = 'tenant-a' AND expires_at > now() GROUP BY feed ORDER BY feed FORMAT TSV" | tr '\t\n' '= '; }
+rows_of() { ch "SELECT count() FROM ostyr.${TABLE:-iocs}_v2 FINAL WHERE tenant = 'tenant-a' AND feed = '$1' AND expires_at > now()"; }
+holds() { ch "SELECT count() FROM ostyr.${TABLE:-iocs}_v2 FINAL WHERE tenant = 'tenant-a' AND feed = '$1' AND value = '$2' AND expires_at > now()"; }
+left_out_count() { grep -c "intel feed failed feed=\"$1\" reason=\"$2" "$3/run.log" || true; }
+share_round() {
+    local started=$SECONDS
+    echo "-- $2"
+    one_round "$1"
+    echo "round wall time $((SECONDS - started)) s; rows: $(feed_rows)"
+}
+whole_read() {
+    local wanted_rows
+    wanted_rows="$(ch "SELECT uniqExact(ioc_type, value) FROM ostyr.${TABLE:-iocs}_v2 FINAL WHERE tenant = 'tenant-a' AND ioc_type IN ('ipv4', 'ipv6', 'cidr', 'domain') AND expires_at > now()")"
+    read_back "$2"
+    check "$1: intel_read returns the whole list" "$wanted_rows" "$(wc -l <"$2/read.out")"
+}
+new_addresses() { check "$1: the new ThreatFox and Feodo addresses are stored" "1 1" "$(holds threatfox "$(tf_address "$2")") $(holds feodo "45.0.$(($3 / 250)).$(($3 % 250))")"; }
+start_service() { /tmp/ostyr-intel "$1/service.yaml" 2>"$1/run.log" & pid=$!; }
+wait_lines() { for _ in $(seq 1 1200); do [[ "$(grep -c "$2" "$1/run.log")" -ge "$3" ]] && break; sleep 0.5; done; }
+stop_service() { kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+
+if wanted shares; then
+    echo "=== shares: control without max_live_rows, an OTX author rotates 75000 values a day"
+    TABLE=iocs_shares
+    DICTIONARY=ioc_trie_shares
+    d="$work/shares"
+    settings_for "$d"
+    reset_table
+    three_feeds "$d" none none none
+    tf_file "$d/threatfox.csv" 0 20000
+    feodo_file "$d/feodo.csv" 0 3
+    for day in 0 1 2; do otx_file "$d/otx.json" "$((day * 75000))" 75000; share_round "$d" "control, day $day"; done
+    otx_file "$d/otx.json" 225000 10997
+    share_round "$d" "control, OTX tops up what is left"
+    tf_file "$d/threatfox.csv" 20 20000
+    feodo_file "$d/feodo.csv" 3 1
+    share_round "$d" "control, a new C2 in ThreatFox and in Feodo"
+    check "control: ThreatFox and Feodo are refused" "1 1" "$(left_out_count threatfox stored_ioc_cap "$d") $(left_out_count feodo stored_ioc_cap "$d")"
+    check "control: the new addresses are not stored" "0 0" "$(holds threatfox "$(tf_address 20019)") $(holds feodo 45.0.0.3)"
+
+    echo "=== shares: 223000, 2000 and 25000, the shipped sizes from an empty table"
+    reset_table
+    three_feeds "$d" 223000 2000 25000
+    tf_file "$d/threatfox.csv" 0 194265
+    feodo_file "$d/feodo.csv" 0 3
+    otx_file "$d/otx.json" 0 17600
+    for round in 1 2 3 4; do
+        share_round "$d" "the same files, round $round"
+        check "round $round: every row is stored once" "feodo=3 otx=17600 threatfox=194265 " "$(feed_rows)"
+        check "round $round: healthy" 1 "$(grep -c 'intel round done' "$d/run.log" || true)"
+    done
+    ch "SYSTEM FLUSH LOGS" >/dev/null
+    echo "stored read of the last round, digest statements: $(ch "SELECT count(), max(query_duration_ms), sum(result_bytes) FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE '%AS \`digest\`%' AND event_time > now() - 60 FORMAT TSV" || true)"
+    whole_read "shipped sizes" "$d"
+    otx_file "$d/otx.json" 0 25000
+    share_round "$d" "OTX at exactly 25000"
+    share_round "$d" "OTX at exactly 25000, again"
+    check "OTX holds its whole share" "feodo=3 otx=25000 threatfox=194265 " "$(feed_rows)"
+    tf_file "$d/threatfox.csv" 0 223000
+    feodo_file "$d/feodo.csv" 0 2000
+    share_round "$d" "ThreatFox and Feodo at exactly their shares, OTX full"
+    share_round "$d" "the same, again"
+    check "250000 rows, every share full" "feodo=2000 otx=25000 threatfox=223000 " "$(feed_rows)"
+    check "healthy at the full table" 1 "$(grep -c 'intel round done' "$d/run.log" || true)"
+    whole_read "full table" "$d"
+    otx_file "$d/otx.json" 0 25001
+    share_round "$d" "one row too many in OTX"
+    check "OTX alone is left out" '1' "$(grep -c 'names="otx"' <(grep 'intel round failed' "$d/run.log") || true)"
+    otx_file "$d/otx.json" 0 25000
+    tf_file "$d/threatfox.csv" 0 223001
+    share_round "$d" "one row too many in ThreatFox"
+    check "ThreatFox alone is left out" '1' "$(grep -c 'names="threatfox"' <(grep 'intel round failed' "$d/run.log") || true)"
+    tf_file "$d/threatfox.csv" 0 223000
+    feodo_file "$d/feodo.csv" 0 2001
+    share_round "$d" "one row too many in Feodo"
+    check "Feodo alone is left out" '1' "$(grep -c 'names="feodo"' <(grep 'intel round failed' "$d/run.log") || true)"
+    check "nothing moved" "feodo=2000 otx=25000 threatfox=223000 " "$(feed_rows)"
+
+    echo "=== shares, attack 1: ThreatFox small, OTX rotates, then a new C2 in each"
+    reset_table
+    for day in 0 1 2 3; do
+        tf_file "$d/threatfox.csv" "$((day * 20))" 20000
+        feodo_file "$d/feodo.csv" "$day" 3
+        otx_file "$d/otx.json" "$((day * 25000))" "$([[ "$day" -lt 2 ]] && echo 25000 || echo 75000)"
+        share_round "$d" "attack 1, day $day"
+        new_addresses "attack 1, day $day" "$((day * 20 + 19999))" "$((day + 2))"
+        check "attack 1, day $day: OTX holds its share" 25000 "$(rows_of otx)"
+        whole_read "attack 1, day $day" "$d"
+    done
+
+    echo "=== shares, attack 2: ThreatFox at its real size moving by 3000 a day, OTX rotates"
+    reset_table
+    for day in $(seq 0 9); do
+        tf_file "$d/threatfox.csv" "$((day * 3000))" 194265
+        feodo_file "$d/feodo.csv" "$day" 3
+        otx_file "$d/otx.json" "$((day * 25000))" 25000
+        share_round "$d" "attack 2, day $day"
+        new_addresses "attack 2, day $day" "$((day * 3000 + 194264))" "$((day + 2))"
+        check "attack 2, day $day: OTX holds its share" 25000 "$(rows_of otx)"
+        whole_read "attack 2, day $day" "$d"
+    done
+
+    echo "=== shares, attack 3: ThreatFox missing for two rounds, OTX fills what it can, then ThreatFox comes back"
+    reset_table
+    rm -f "$d/threatfox.csv"
+    for day in 0 1; do otx_file "$d/otx.json" "$((day * 25000))" 25000; share_round "$d" "attack 3, ThreatFox missing, round $day"; done
+    check "attack 3: OTX has its share only" 25000 "$(rows_of otx)"
+    tf_file "$d/threatfox.csv" 0 194265
+    feodo_file "$d/feodo.csv" 5 3
+    share_round "$d" "attack 3, ThreatFox is back"
+    new_addresses "attack 3" 194264 7
+    whole_read "attack 3" "$d"
+
+    echo "=== shares, attack 4: OTX copies 25000 ThreatFox values, then sends 25000 others"
+    reset_table
+    otx_file "$d/otx.json" 0 25000 tf
+    share_round "$d" "attack 4, the copies"
+    check "attack 4: the copies are 25000 rows of OTX" "feodo=3 otx=25000 threatfox=194265 " "$(feed_rows)"
+    otx_file "$d/otx.json" 25000 25000 tf
+    tf_file "$d/threatfox.csv" 10 194265
+    share_round "$d" "attack 4, 25000 others that ThreatFox holds too"
+    check "attack 4: OTX is left out by its share" 1 "$(left_out_count otx stored_ioc_feed_cap "$d")"
+    new_addresses "attack 4" 194274 7
+
+    echo "=== shares, attack 5: 25000 domains of 253 characters, then 25000 URLs full of slashes, each from an empty table"
+    reset_table
+    tf_file "$d/threatfox.csv" 0 194265
+    otx_file "$d/otx.json" 0 25000 domain
+    share_round "$d" "attack 5, long domains"
+    share_round "$d" "attack 5, long domains again"
+    check "attack 5: long domains fit beside ThreatFox" "feodo=3 otx=25000 threatfox=194265 " "$(feed_rows)"
+    whole_read "attack 5, domains" "$d"
+    reset_table
+    otx_file "$d/otx.json" 0 25000 url
+    share_round "$d" "attack 5, long URLs"
+    share_round "$d" "attack 5, long URLs again"
+    check "attack 5: ThreatFox and Feodo load beside the long URLs" "3 194265" "$(rows_of feodo) $(rows_of threatfox)"
+    whole_read "attack 5, URLs" "$d"
+    reset_table
+    tf_file "$d/threatfox.csv" 0 1000
+    share_round "$d" "attack 5, long URLs beside a small ThreatFox"
+    share_round "$d" "attack 5, long URLs beside a small ThreatFox, again"
+    check "attack 5: the long URLs fill the share, read back by digest" "feodo=3 otx=25000 threatfox=1000 " "$(feed_rows)"
+
+    echo "=== shares, attack 6: one value 25001 times"
+    reset_table
+    otx_file "$d/otx.json" 0 25001 same
+    share_round "$d" "attack 6"
+    check "attack 6: OTX is left out by its share" 1 "$(left_out_count otx stored_ioc_feed_cap "$d")"
+    check "attack 6: the others load" "feodo=3 threatfox=1000 " "$(feed_rows)"
+
+    echo "=== shares, attack 8: dates in the far future"
+    reset_table
+    otx_file "$d/otx.json" 0 25000 IPv4 2090-01-01T00:00:00.000000
+    share_round "$d" "attack 8, rows that never leave"
+    otx_file "$d/otx.json" 25000 25000 IPv4 2090-01-01T00:00:00.000000
+    share_round "$d" "attack 8, others"
+    check "attack 8: the share holds" "feodo=3 otx=25000 threatfox=1000 " "$(feed_rows)"
+
+    unset TABLE DICTIONARY
+fi
+
+if wanted sharesreload; then
+    echo "=== sharesreload, attack 9: the feeds file on SIGHUP"
+    TABLE=iocs_shares
+    DICTIONARY=ioc_trie_shares
+    d="$work/sharesreload"
+    settings_for "$d"
+    reset_table
+    three_feeds "$d" 223000 2000 25000
+    tf_file "$d/threatfox.csv" 0 1000
+    feodo_file "$d/feodo.csv" 0 3
+    otx_file "$d/otx.json" 0 25000
+    : >"$d/audit.jsonl"
+    start_service "$d"
+    wait_lines "$d" 'intel round' 1
+    refused=0
+    for bad in "223000 2000 25001" "223000 none 25000" "223000 0 25000" "250001 1 1"; do
+        read -r tf_share feodo_share otx_share <<<"$bad"
+        three_feeds "$d" "$tf_share" "$feodo_share" "$otx_share"
+        kill -HUP "$pid"
+        refused=$((refused + 1))
+        wait_lines "$d" 'configuration reload refused' "$refused"
+        echo "[$bad] $(grep 'configuration reload refused' "$d/run.log" | tail -1 | cut -c1-300)"
+        echo "[$bad] audit: $(tail -1 "$d/audit.jsonl" | cut -c1-400)"
+        check "[$bad] is refused and audited" "$refused" "$(grep -c '"outcome":"denied"' "$d/audit.jsonl" || true)"
+    done
+    three_feeds "$d" 223000 2000 24999
+    kill -HUP "$pid"
+    wait_lines "$d" 'configuration reloaded' 1
+    echo "[lowered] audit: $(tail -1 "$d/audit.jsonl" | cut -c1-400)"
+    wait_lines "$d" 'intel round' "$(($(grep -c 'intel round' "$d/run.log") + 1))"
+    grep 'stored_ioc_feed_cap' "$d/run.log" | tail -1 | cut -c1-300
+    check "a share lowered under what is stored leaves that feed out alone" 1 "$(grep -c 'names="otx"' <(grep 'intel round failed' "$d/run.log" | tail -1) || true)"
+    shared_feeds "$d" "threatfox:abuse_ch_threatfox:threatfox.csv:604800:223000" "feodo:abuse_ch_feodo:feodo.csv:604800:2000" "otx2:otx_pulses:otx.json:2592000:25000"
+    kill -HUP "$pid"
+    wait_lines "$d" 'configuration reloaded' 2
+    echo "[renamed] audit: $(tail -1 "$d/audit.jsonl" | cut -c1-400)"
+    wait_lines "$d" 'intel round' "$(($(grep -c 'intel round' "$d/run.log") + 1))"
+    check "a renamed feed has its own share and the old rows stay until they expire" "feodo=3 otx=25000 otx2=25000 threatfox=1000 " "$(feed_rows)"
+    stop_service
+    unset TABLE DICTIONARY
+fi
+
+if wanted shareshidden; then
+    echo "=== shareshidden: merges stopped, 25000 long-lived rows hidden by the same rows with a life of 40 seconds, then 25000 others"
+    TABLE=iocs_hidden
+    DICTIONARY=ioc_trie_hidden
+    d="$work/shareshidden"
+    settings_for "$d"
+    ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
+    ch "TRUNCATE TABLE IF EXISTS ostyr.iocs_hidden_v2" >/dev/null
+    three_feeds "$d" 223000 2000 25000
+    tf_file "$d/threatfox.csv" 0 1000
+    feodo_file "$d/feodo.csv" 0 3
+    printf '[{"results":[]}]' >"$d/otx.json"
+    share_round "$d" "the table exists"
+    ch "SYSTEM STOP MERGES ostyr.iocs_hidden_v2"
+    otx_file "$d/otx.json" 0 25000
+    share_round "$d" "S1, a long life"
+    otx_file "$d/otx.json" 0 25000 IPv4 "$(date -u -d '30 days ago + 40 seconds' +%FT%T.000000)"
+    share_round "$d" "S1 again, a short life"
+    sleep 660
+    clock="toDateTime(now() - 600)"
+    check "with FINAL the feed looks empty (what a count with FINAL would see)" 0 "$(ch "SELECT count() FROM ostyr.iocs_hidden_v2 FINAL WHERE feed = 'otx' AND expires_at > $clock")"
+    check "without FINAL its 25000 long-lived versions count" 25000 "$(ch "SELECT count() FROM (SELECT DISTINCT ioc_type, value FROM ostyr.iocs_hidden_v2 WHERE feed = 'otx' AND expires_at > $clock)")"
+    otx_file "$d/otx.json" 25000 25000
+    share_round "$d" "S2, 25000 others"
+    check "S2 is left out by the share" 1 "$(left_out_count otx stored_ioc_feed_cap "$d")"
+    ch "SYSTEM START MERGES ostyr.iocs_hidden_v2"
+    ch "OPTIMIZE TABLE ostyr.iocs_hidden_v2 FINAL"
+    for _ in 1 2 3; do sleep 10; echo "OTX rows once merges run: $(rows_of otx)"; done
+    check "OTX never holds more than its share" 1 "$([[ "$(rows_of otx)" -le 25000 ]] && echo 1 || echo 0)"
+    unset TABLE DICTIONARY
+fi
+
+if wanted sharesloop; then
+    echo "=== sharesloop: OTX over its share for 24 rounds at the shortest interval, ThreatFox at its full share"
+    TABLE=iocs_loop
+    DICTIONARY=ioc_trie_loop
+    d="$work/sharesloop"
+    settings_for "$d"
+    ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
+    ch "TRUNCATE TABLE IF EXISTS ostyr.iocs_loop_v2" >/dev/null
+    three_feeds "$d" 223000 2000 25000
+    tf_file "$d/threatfox.csv" 0 223000
+    feodo_file "$d/feodo.csv" 0 2000
+    otx_file "$d/otx.json" 0 25001
+    start_service "$d"
+    for round in $(seq 1 25); do
+        wait_lines "$d" 'intel round' "$round"
+        echo "round $round $(date -u +%T): active rows and parts $(ch "SELECT sum(rows), count() FROM system.parts WHERE active AND database = 'ostyr' AND table = 'iocs_loop_v2' FORMAT TSV" | tr '\t' ' '); $(grep 'intel round' "$d/run.log" | tail -1 | cut -c29-220)"
+    done
+    stop_service
+    check "OTX is left out at every round" 25 "$(left_out_count otx stored_ioc_feed_cap "$d")"
+    check "no round had an unreadable stored count" 0 "$(grep -c 'stored_count_unreadable' "$d/run.log" || true)"
+    check "ThreatFox and Feodo stay whole" "feodo=2000 threatfox=223000 " "$(feed_rows)"
+    unset TABLE DICTIONARY
 fi
 
 echo "failures: $failures"

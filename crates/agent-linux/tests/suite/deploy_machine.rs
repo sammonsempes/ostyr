@@ -76,6 +76,14 @@ pub const MEDDLE: &str = "machine-meddle";
 pub const OTHERS: &str = "machine-others";
 
 
+/// Those records once the installer has run; without the file it changes none.
+pub const OTHERS_AFTER: &str = "machine-others-after";
+
+
+/// Those records once a rollback has run; without the file it changes none.
+pub const OTHERS_RESTORED: &str = "machine-others-restored";
+
+
 /// What dpkg prints when it refuses a removal in the run without effect; without the file it accepts.
 pub const REHEARSAL_REFUSED: &str = "machine-rehearsal-refused";
 
@@ -98,7 +106,7 @@ pub const REMOVAL_FAULT: &str = "machine-fault-removal";
 pub const LETTERS_FAULT: &str = "machine-fault-letters";
 
 
-/// Breaks the reading of the records of the whole machine.
+/// Breaks every reading of the records of the whole machine; followed by `-<n>`, the one of that number only.
 pub const LIST_FAULT: &str = "machine-fault-list";
 
 
@@ -246,6 +254,7 @@ pub fn make_fifo(path: &Path) -> io::Result<()> {
 
 /// The second `apt-get` of a run: back to a version.
 fn restore(root: &Path, wanted: &str) -> io::Result<StepResult> {
+    copy_if_present(&root.join(OTHERS_RESTORED), &root.join(OTHERS))?;
     let refused = text_of(root.join(RESTORE_REFUSED));
     let asked = wanted
         .split_once('=')
@@ -262,6 +271,7 @@ fn restore(root: &Path, wanted: &str) -> io::Result<StepResult> {
 
 /// A removal by dpkg. A refused one leaves the package and asks for its removal, except when the lock was held.
 fn remove(root: &Path) -> io::Result<StepResult> {
+    copy_if_present(&root.join(OTHERS_RESTORED), &root.join(OTHERS))?;
     let refused = text_of(root.join(REMOVAL_REFUSED));
     let left = match &refused {
         None => "un ||\n".to_owned(),
@@ -367,6 +377,7 @@ fn install(root: &Path, wanted: &str) -> io::Result<StepResult> {
     copy_if_present(&root.join(STATE), &root.join(SEEN_STATE))?;
     copy_if_present(&root.join(AUDIT), &root.join(SEEN_AUDIT))?;
     copy_if_present(&root.join(EVENTS), &root.join(SEEN_LINE))?;
+    copy_if_present(&root.join(OTHERS_AFTER), &root.join(OTHERS))?;
     meddle(root)?;
     let refused = text_of(root.join(REFUSED));
     let version = wanted.split_once('=').map(|(_name, version)| installed(version));
@@ -388,8 +399,26 @@ fn is_restore(words: &[String]) -> bool {
 }
 
 
+/// The fault of this reading alone when one is planted, else the one of every reading.
+fn list_fault(root: &Path) -> String {
+    let read = calls(root).iter().filter(|call| **call == list_call()).count();
+    let alone = nth_list_fault(read);
+    if root.join(&alone).exists() {
+        alone
+    } else {
+        LIST_FAULT.to_owned()
+    }
+}
+
+
+pub fn nth_list_fault(number: usize) -> String {
+    format!("{LIST_FAULT}-{number}")
+}
+
+
 /// The fault file of a call: one program can fail for one of its actions only.
 fn fault_of(spec: &DeploySpec) -> String {
+    let root = spec.directory.as_path();
     let words = words_of(spec);
     let asked = |part: &str| words.iter().any(|word| word.contains(part));
     match (spec.program, words.first().map(String::as_str)) {
@@ -399,7 +428,7 @@ fn fault_of(spec: &DeploySpec) -> String {
         (DPKG_PATH, _) if asked("--no-act") => REHEARSAL_FAULT.to_owned(),
         (DPKG_PATH, _) if asked("--remove") => REMOVAL_FAULT.to_owned(),
         (DPKG_QUERY_PATH, _) if asked("Package}") && words.iter().any(|word| word == "--") => LETTERS_FAULT.to_owned(),
-        (DPKG_QUERY_PATH, _) if asked("Package}") => LIST_FAULT.to_owned(),
+        (DPKG_QUERY_PATH, _) if asked("Package}") => list_fault(root),
         (program, _) => fault_file(program),
     }
 }
@@ -498,7 +527,7 @@ pub fn remove_call(package: &str) -> String {
 
 
 pub fn mark_call(package: &str) -> String {
-    format!(r#"/usr/bin/apt-mark ["install", "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 30s"#)
+    format!(r#"/usr/bin/apt-mark ["install", "-o", "APT::Cmd::Pattern-Only=true", "--", "{package}"] {ENVIRONMENT_TEXT} Mutating(65536) 30s"#)
 }
 
 

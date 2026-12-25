@@ -20,13 +20,19 @@ failures=0
 check() {
     if [[ "$2" == "$3" ]]; then echo "PASS $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; failures=$((failures + 1)); fi
 }
-token_of() { curl -s -X POST "http://127.0.0.1:$1/auth/login" -H 'content-type: application/json' -d "{\"username\":\"$2\",\"password\":\"$LAB_PASSWORD\"}" | jq -r '.token // empty'; }
+plain_token_of() { curl -s -X POST "http://127.0.0.1:$1/auth/login" -H 'content-type: application/json' -d "{\"username\":\"$2\",\"password\":\"$LAB_PASSWORD\"}" | jq -r '.token // empty'; }
 tool() { "$WORK/ostyr-auth" "$WORK/accounts.json" "$WORK/auth-audit.log" "$WORK/store.key" "$WORK/compromised.txt" "$WORK/webauthn.yaml" "$WORK/roles.json" "$@"; }
 totp_token_of() {
-    local code
-    code="$(tool <<<"totp $(cat "$WORK/secret-$2")")"
-    curl -s -X POST "http://127.0.0.1:$1/auth/login" -H 'content-type: application/json' -d "{\"username\":\"$2\",\"password\":\"$LAB_PASSWORD\",\"totp_code\":\"$code\"}" | jq -r '.token // empty'
+    local code token
+    for _ in $(seq 3); do
+        code="$(tool <<<"totp $(cat "$WORK/secret-$2")")"
+        token="$(curl -s -X POST "http://127.0.0.1:$1/auth/login" -H 'content-type: application/json' -d "{\"username\":\"$2\",\"password\":\"$LAB_PASSWORD\",\"totp_code\":\"$code\"}" | jq -r '.token // empty')"
+        [[ -n "$token" ]] && break
+        sleep 31
+    done
+    echo "$token"
 }
+token_of() { if [[ -f "$WORK/secret-$2" ]]; then totp_token_of "$1" "$2"; else plain_token_of "$1" "$2"; fi; }
 post() { curl -s -w '\n%{http_code}' -X POST -H "authorization: Bearer $3" -H 'content-type: application/json' --data-binary "$4" "http://127.0.0.1:$1$2"; }
 get() { curl -s -w '\n%{http_code}' -H "authorization: Bearer $3" "http://127.0.0.1:$1$2"; }
 status_of() { tail -n 1 <<<"$1"; }
@@ -89,10 +95,12 @@ JSON
         read -r -u "${AUTH[0]}" create_line
         echo "account $1 ($2): $create_line"
     done
-    printf 'enrol %s capp\n' "$admin_token" >&"${AUTH[1]}"
-    read -r -u "${AUTH[0]}" secret_line
-    read -r -u "${AUTH[0]}" _
-    printf '%s' "${secret_line#secret }" >"$WORK/secret-capp"
+    for user in capp rita rob flood tess dora; do
+        printf 'enrol %s %s\n' "$admin_token" "$user" >&"${AUTH[1]}"
+        read -r -u "${AUTH[0]}" secret_line
+        read -r -u "${AUTH[0]}" _
+        printf '%s' "${secret_line#secret }" >"$WORK/secret-$user"
+    done
     auth_input="${AUTH[1]}"
     exec {auth_input}>&-
     wait "$AUTH_PID" || true
@@ -159,7 +167,7 @@ routes)
     ;;
 attacks)
     rita="$(token_of "$PORT_A" rita)"; rob="$(token_of "$PORT_A" rob)"; dora="$(token_of "$PORT_A" dora)"; bob="$(token_of "$PORT_A" bob)"; rita_b="$(token_of "$PORT_B" rita)"; bob_b="$(token_of "$PORT_B" bob)"
-    capp="$(totp_token_of "$PORT_A" capp)"
+    capp="$(token_of "$PORT_A" capp)"
     now="$(date +%s)"
     id="$(cat "$WORK/rita-id")"
     missing="$(body_of "$(post "$PORT_A" "$ROUTE/$UNKNOWN/step-up/begin" "$rita" '')")"

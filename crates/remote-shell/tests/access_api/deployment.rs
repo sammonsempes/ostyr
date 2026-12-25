@@ -116,7 +116,7 @@ async fn answer(response: axum::response::Response) -> Result<(StatusCode, Value
 #[tokio::test]
 async fn a_deployment_request_is_created_for_the_session_subject_with_its_name_and_digest() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let (status, created) = send(&fx, "POST", DEPLOYMENT_PATH, Some(&token), &good()).await?;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = id_in(&created)?;
@@ -153,7 +153,7 @@ async fn a_deployment_request_is_created_for_the_session_subject_with_its_name_a
 #[tokio::test]
 async fn each_bad_body_is_a_400_and_stores_nothing() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let short: String = DIGEST.chars().skip(1).collect();
     let long_name = "a".repeat(ID_CHARS * ID_CHARS / REQUESTER_CAP + 1);
     let mut bodies = vec![
@@ -199,7 +199,7 @@ async fn each_bad_body_is_a_400_and_stores_nothing() -> TestResult {
 #[tokio::test]
 async fn a_query_string_is_a_400_before_the_store_and_before_the_body_is_read() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let oversized = "x".repeat(BODY_LIMIT + 1);
     for query in ["?", "?tenant=globex", "?digest=x"] {
         for body in [&good(), &oversized] {
@@ -215,7 +215,7 @@ async fn a_query_string_is_a_400_before_the_store_and_before_the_body_is_read() 
 #[tokio::test]
 async fn the_body_is_capped_before_it_is_decoded() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let padded = format!("{}{}", good(), " ".repeat(BODY_LIMIT - good().len()));
     assert_eq!(send(&fx, "POST", DEPLOYMENT_PATH, Some(&token), &padded).await?.0, StatusCode::CREATED);
     let (status, refused) = send(&fx, "POST", DEPLOYMENT_PATH, Some(&token), &format!("{padded} ")).await?;
@@ -243,7 +243,7 @@ async fn only_the_run_permission_reaches_the_create_route() -> TestResult {
         }
     }
     assert_eq!(creations(&fx) + calls(&fx.fake.read_calls), 0);
-    let runner = login(&fx.router, SECOND_DEPLOYMENT_RUNNER).await?;
+    let runner = login_totp(&fx.router, SECOND_DEPLOYMENT_RUNNER).await?;
     assert_eq!(send(&fx, "POST", DEPLOYMENT_PATH, Some(&runner), &good()).await?.0, StatusCode::CREATED);
     let shell = call(&fx.router, "POST", SHELL_PATH, Some(&runner), Body::from(good())).await?;
     assert_eq!(shell.status(), StatusCode::FORBIDDEN);
@@ -254,7 +254,7 @@ async fn only_the_run_permission_reaches_the_create_route() -> TestResult {
 #[tokio::test]
 async fn the_requester_cap_counts_deployment_and_shell_requests_together() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let shell = r#"{"asset":"host-1","ticket":"INC-1"}"#;
     assert_eq!(send(&fx, "POST", SHELL_PATH, Some(&token), shell).await?.0, StatusCode::CREATED);
     for _slot in 1..REQUESTER_CAP {
@@ -277,7 +277,7 @@ async fn each_full_cap_of_the_store_is_a_429_too_many() -> TestResult {
             create_deployment: Arc::new(move |_scope, _new, _now| Box::pin(ready(Err(full())))),
             ..memory_backend(fake)
         })?;
-        let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+        let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
         let (status, refused) = send(&fx, "POST", DEPLOYMENT_PATH, Some(&token), &good()).await?;
         assert_eq!((status, code_of(&refused)), (StatusCode::TOO_MANY_REQUESTS, Some("too_many")));
     }
@@ -289,7 +289,7 @@ async fn each_full_cap_of_the_store_is_a_429_too_many() -> TestResult {
 async fn a_deployment_id_is_the_one_404_on_every_approve_route_and_in_no_list() -> TestResult {
     let fx = fixture()?;
     let foreign = other_tenant(&fx.fake)?;
-    let runner = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let runner = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     let (_status, created) = send(&fx, "POST", DEPLOYMENT_PATH, Some(&runner), &good()).await?;
     let id = id_in(&created)?;
     let approver = login(&fx.router, APPROVER).await?;
@@ -398,7 +398,7 @@ fn pg_failure() -> StoreError {
 #[tokio::test]
 async fn a_store_failure_is_a_fixed_reply_and_no_text_holds_its_cause() -> TestResult {
     let fx = fixture()?;
-    let token = login(&fx.router, DEPLOYMENT_RUNNER).await?;
+    let token = login_totp(&fx.router, DEPLOYMENT_RUNNER).await?;
     for (failure, expected, code) in [
         (marker_failure as Failure, StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         (pg_failure, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
@@ -439,8 +439,8 @@ async fn one_tenants_rows_never_count_against_another() -> TestResult {
     let shared = Arc::new(Fake::default());
     let acme = fixture_with(|_fake| memory_backend(&shared))?;
     let globex = other_tenant(&shared)?;
-    let here = login(&acme.router, DEPLOYMENT_RUNNER).await?;
-    let there = login(&globex.router, DEPLOYMENT_RUNNER).await?;
+    let here = login_totp(&acme.router, DEPLOYMENT_RUNNER).await?;
+    let there = login_totp(&globex.router, DEPLOYMENT_RUNNER).await?;
     for _slot in 0..REQUESTER_CAP {
         send(&acme, "POST", DEPLOYMENT_PATH, Some(&here), &good()).await?;
     }

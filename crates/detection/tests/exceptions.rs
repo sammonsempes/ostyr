@@ -20,11 +20,11 @@ use core_pg::scope::TenantScope;
 use detection::detect::{commit_in_place, detect_batch, is_permanent, new_detector, report_due, report_suppressed, suppressed_counts};
 use detection::error::SinkError;
 use detection::model::{AlertRecord, AlertStore, CommitPolicy, Detector, RuleSource, MAX_ALERTS_PER_BATCH, MODULE};
-use detection::pg::{commit_with, dedupe_input, report_dedupe};
+use detection::pg::{add_reports, commit_with, dedupe_input, report_dedupe};
 use detection::run::watch_source;
 use detection::settings::{
     attach_exceptions, check_exceptions_apply, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_rules_engine,
-    read_exceptions_file, EXCEPTIONS_FILE_KEY,
+    read_exceptions_file, EXCEPTIONS_FILE_KEY, EXCEPTION_KEY_PREFIX,
 };
 use detection::store::{file_commit, new_store};
 use detection::types::{AlertSyncFn, AlertWriter};
@@ -63,6 +63,9 @@ const SHIPPED_RULES: &str = include_str!("../../../deploy/compose/config/detecti
 
 
 const SHIPPED_EXCEPTIONS: &str = include_str!("../../../deploy/compose/config/detection-exceptions.yaml");
+
+
+const SHIPPED_MAPPING_KEY: &str = "mapping.detection-mapping.yaml";
 
 
 const POSTGRES: &str = "ostyr-postgres-1";
@@ -108,6 +111,9 @@ const FOLDED: u64 = 7;
 
 
 const UNCAPPED: u64 = 9;
+
+
+const REFUSED: u64 = 4;
 
 
 const REWRITE_EVERY: usize = 40;
@@ -902,6 +908,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 1,
             folded: FOLDED,
             uncapped: UNCAPPED,
+            agent_refused: 0,
         })
     })?;
     assert!(
@@ -913,6 +920,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 1,
             folded: 0,
             uncapped: 0,
+            agent_refused: 0,
         })
     })?;
     assert!(none.is_empty(), "{none}");
@@ -921,6 +929,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 0,
             folded: 1,
             uncapped: 0,
+            agent_refused: 0,
         })
     })?;
     assert!(folded_only.contains("folded=1") && !folded_only.contains("uncapped"), "{folded_only}");
@@ -929,11 +938,45 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
             inserted: 0,
             folded: 0,
             uncapped: 1,
+            agent_refused: 0,
         })
     })?;
     assert!(
-        uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
+        uncapped_only.contains(" WARN ") && uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
         "{uncapped_only}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_agent_id_is_logged_as_a_count_only() -> TestResult {
+    let logs = captured_logs(|| {
+        report_dedupe(&DedupeReport {
+            agent_refused: 1,
+            ..DedupeReport::default()
+        })
+    })?;
+    assert!(
+        logs.contains(" WARN ") && logs.contains("agent_refused=1") && !logs.contains("folded") && !logs.contains("uncapped"),
+        "{logs}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn two_reports_are_added_count_by_count() -> TestResult {
+    let first = DedupeReport {
+        inserted: 1,
+        folded: FOLDED,
+        uncapped: UNCAPPED,
+        agent_refused: REFUSED,
+    };
+    let sum = add_reports(&first, &first);
+    assert_eq!(
+        (sum.inserted, sum.folded, sum.uncapped, sum.agent_refused),
+        (1 + 1, FOLDED + FOLDED, UNCAPPED + UNCAPPED, REFUSED + REFUSED)
     );
     Ok(())
 }
@@ -1154,5 +1197,110 @@ fn shipped_dedupes_are_the_two_named_ones_only() -> TestResult {
         ]
     );
     assert_eq!(rules.exceptions.entries.len(), LOG_SECOND_BATCH);
+    Ok(())
+}
+
+
+fn exception_keys(rig: &Rig) -> Vec<String> {
+    current_config(&rig.rules)
+        .exceptions
+        .entries
+        .iter()
+        .map(|entry| format!("{EXCEPTION_KEY_PREFIX}{}", entry.digest))
+        .collect()
+}
+
+
+fn edit_shipped(rig: &Rig, name: &str, text: &str, from: &str, to: &str) -> TestResult {
+    let edited = text.replace(from, to);
+    assert_ne!(edited, text);
+    fs::write(rig.dir.path().join(name), edited)?;
+    Ok(())
+}
+
+
+fn edit_shipped_mapping(rig: &Rig) -> TestResult {
+    edit_shipped(
+        rig,
+        "detection-mapping.yaml",
+        SHIPPED_MAPPING,
+        "Dataset: event.dataset",
+        "Dataset: event.module",
+    )
+}
+
+
+fn edit_shipped_exceptions(rig: &Rig) -> TestResult {
+    edit_shipped(rig, "detection-exceptions.yaml", SHIPPED_EXCEPTIONS, "\"101\"", "\"102\"")
+}
+
+
+/// The keys an edit of the exceptions file must name (the entry that left and the one that came), read from a second rig.
+fn expected_exception_changes() -> Result<Vec<String>, TestError> {
+    let other = shipped_rig()?;
+    let before = exception_keys(&other);
+    edit_shipped_exceptions(&other)?;
+    applied(reload(&other.rules))?;
+    let after = exception_keys(&other);
+    let removed = before.iter().filter(|key| !after.contains(key));
+    let added = after.iter().filter(|key| !before.contains(key));
+    let changed: Vec<String> = removed.chain(added).cloned().collect();
+    assert_eq!(changed.len(), LOG_SECOND_BATCH);
+    Ok(changed)
+}
+
+
+fn sorted(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort();
+    keys
+}
+
+
+/// The reload names exactly the expected keys, in its outcome and in one audit record, and the evidence still holds the mapping, the file and every entry.
+fn assert_shipped_swap(rig: &Rig, expected: &[String]) -> TestResult {
+    assert_eq!(sorted(applied(reload(&rig.rules))?), sorted(expected.to_vec()));
+    let trail = audited(&rig.recorded);
+    assert_eq!(rig.recorded.lock().unwrap_or_else(PoisonError::into_inner).len(), 1, "{trail}");
+    assert!(expected.iter().all(|key| trail.contains(key)), "{trail}");
+    let evidence = current_config(&rig.rules).evidence.clone();
+    assert!(evidence.contains_key(SHIPPED_MAPPING_KEY), "{evidence:?}");
+    assert!(evidence.contains_key(EXCEPTIONS_FILE_KEY), "{evidence:?}");
+    assert_eq!(exception_keys(rig).len(), LOG_SECOND_BATCH);
+    assert!(exception_keys(rig).iter().all(|key| evidence.contains_key(key)), "{evidence:?}");
+    Ok(())
+}
+
+
+#[test]
+fn shipped_mapping_edited_alone_is_applied_beside_the_exceptions() -> TestResult {
+    let rig = shipped_rig()?;
+    let before = exception_keys(&rig);
+    edit_shipped_mapping(&rig)?;
+    assert_shipped_swap(&rig, &[SHIPPED_MAPPING_KEY.to_owned()])?;
+    assert_eq!(exception_keys(&rig), before);
+    Ok(())
+}
+
+
+#[test]
+fn shipped_exceptions_edited_alone_are_applied_and_named_beside_the_mapping() -> TestResult {
+    let rig = shipped_rig()?;
+    let mapping = current_config(&rig.rules).evidence.get(SHIPPED_MAPPING_KEY).cloned();
+    let expected = expected_exception_changes()?;
+    edit_shipped_exceptions(&rig)?;
+    assert_shipped_swap(&rig, &expected)?;
+    assert_eq!(current_config(&rig.rules).evidence.get(SHIPPED_MAPPING_KEY).cloned(), mapping);
+    Ok(())
+}
+
+
+#[test]
+fn shipped_mapping_and_exceptions_edited_together_are_one_swap_naming_each() -> TestResult {
+    let rig = shipped_rig()?;
+    let mut expected = expected_exception_changes()?;
+    expected.push(SHIPPED_MAPPING_KEY.to_owned());
+    edit_shipped_mapping(&rig)?;
+    edit_shipped_exceptions(&rig)?;
+    assert_shipped_swap(&rig, &expected)?;
     Ok(())
 }

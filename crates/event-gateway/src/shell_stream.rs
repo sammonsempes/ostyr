@@ -38,6 +38,10 @@ pub const KIND_FRAME: u8 = 1;
 pub const KIND_END: u8 = 2;
 
 
+/// Gateway to platform: one `shell.in` message was handed to the agent's side; no payload.
+pub const KIND_TAKEN: u8 = 3;
+
+
 pub const END_AGENT_EXITED: u8 = 1;
 
 
@@ -321,8 +325,24 @@ pub async fn next_pulse(state: Option<Subscriber>) -> Option<(Pulse, Option<Subs
 }
 
 
-/// Hands one pulse to the agent side; the first refusal ends the session.
-pub async fn forward_pulse(refusals: &Refusals, sender: &mpsc::Sender<ShellInput>, pulse: Pulse) -> Result<(), ShellStop> {
+/// Tells the platform that one of its messages was handed over, under `publish_timeout_ms`; the platform sends only so many without a receipt.
+pub async fn publish_taken(live: &ShellConnection, entry: &ShellEntry) -> Result<(), ShellStop> {
+    let receipt = live.client.publish(entry.subject_out.clone(), shell_message(KIND_TAKEN, &[]));
+    bounded(millis(live.settings.publish_timeout_ms), receipt).await.map_err(|error| {
+        warn!(%error, "a shell receipt could not be published");
+        ShellStop::NatsFailed
+    })
+}
+
+
+/// Hands one pulse to the agent side, then sends its receipt: before the hand-over it would open the platform's window on a full queue. The first refusal ends the session.
+pub async fn forward_pulse(
+    refusals: &Refusals,
+    live: &ShellConnection,
+    entry: &ShellEntry,
+    sender: &mpsc::Sender<ShellInput>,
+    pulse: Pulse,
+) -> Result<(), ShellStop> {
     match pulse {
         Pulse::Silent => Err(ShellStop::PlatformDead),
         Pulse::Closed | Pulse::Disconnected => Err(ShellStop::NatsFailed),
@@ -331,14 +351,20 @@ pub async fn forward_pulse(refusals: &Refusals, sender: &mpsc::Sender<ShellInput
             let length = u64::try_from(frame.len()).unwrap_or(u64::MAX);
             sender.send(ShellInput::Data(frame)).await.map_err(|_closed| ShellStop::Detached)?;
             refusals.shell_bytes_in.fetch_add(length, Ordering::SeqCst);
-            Ok(())
+            publish_taken(live, entry).await
         }
     }
 }
 
 
 /// Reads `shell.in` until the first stop; the stream of pulses ends only after a stop.
-pub async fn relay_inputs(refusals: &Refusals, live: &ShellConnection, subscriber: Subscriber, sender: &mpsc::Sender<ShellInput>) -> ShellStop {
+pub async fn relay_inputs(
+    refusals: &Refusals,
+    live: &ShellConnection,
+    entry: &ShellEntry,
+    subscriber: Subscriber,
+    sender: &mpsc::Sender<ShellInput>,
+) -> ShellStop {
     let messages = stream::unfold(Some(subscriber), next_pulse);
     let changes = live.disconnects.subscribe();
     let disconnects = stream::unfold(changes, |mut waiting| async move {
@@ -346,7 +372,7 @@ pub async fn relay_inputs(refusals: &Refusals, live: &ShellConnection, subscribe
     });
     stream::select(messages, disconnects)
         .map(Ok)
-        .try_for_each(|pulse| forward_pulse(refusals, sender, pulse))
+        .try_for_each(|pulse| forward_pulse(refusals, live, entry, sender, pulse))
         .await
         .err()
         .unwrap_or(ShellStop::NatsFailed)
@@ -382,7 +408,7 @@ pub async fn pump_session(gateway: Arc<Gateway>, entry: Arc<ShellEntry>, subject
     };
     let stop = match attached {
         Ok((live, subscriber)) => {
-            let reason = relay_inputs(&gateway.refusals, &live, subscriber, &sender).await;
+            let reason = relay_inputs(&gateway.refusals, &live, &entry, subscriber, &sender).await;
             publish_stop(&live.client, &entry, reason).await;
             reason
         }
