@@ -708,18 +708,64 @@ fn a_changed_forwarder_list_applies_and_is_audited_and_a_bad_one_keeps_the_old_l
 }
 
 
+fn takes(state: &ApiState, source: IpAddr) -> bool {
+    admit_source(&state.limiter, &state.limits.load_full(), (state.clock)(), source)
+}
+
+
 #[test]
 fn a_lowered_rate_limit_applies_to_the_next_request() -> TestResult {
     let running = live("")?;
     let source = peer()?;
-    assert!(admit_source(&running.state, source));
+    assert!(takes(&running.state, source));
     rewrite(&running, &format!("  rate_max_requests: {LOW_LIMIT}\n"))?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
-    assert!(admit_source(&running.state, source));
-    assert!(!admit_source(&running.state, source));
+    assert!(takes(&running.state, source));
+    assert!(!takes(&running.state, source));
     rewrite(&running, &format!("  rate_max_requests: {HIGH_LIMIT}\n"))?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
-    assert!(admit_source(&running.state, source));
+    assert!(takes(&running.state, source));
+    Ok(())
+}
+
+
+async fn anonymous_statuses(router: &axum::Router, count: u32) -> Result<Vec<StatusCode>, TestError> {
+    let mut found = Vec::new();
+    for _ in 0..count {
+        let mut request = Request::builder().uri("/openapi.json").body(Body::empty())?;
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::new(peer()?, 1)));
+        found.push(router.clone().oneshot(request).await?.status());
+    }
+    Ok(found)
+}
+
+
+#[test]
+fn the_anonymous_limit_follows_each_reload_and_a_bad_one_keeps_the_old() -> TestResult {
+    let wide = format!("  rate_max_requests: {HIGH_LIMIT}\n  rate_window_seconds: {MAX_WINDOW_SECONDS}\n");
+    let running = live(&wide)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ask = |count: u32| runtime.block_on(anonymous_statuses(&running.setup.router, count));
+    let open = ask(ALT_REQUESTS)?;
+    assert!(open.iter().all(|status| *status == StatusCode::UNAUTHORIZED));
+    rewrite(&running, &format!("{wide}  rate_max_anonymous_requests: {LOW_LIMIT}\n"))?;
+    assert_eq!(
+        reload(&running.engine),
+        ReloadOutcome::Applied {
+            keys: vec!["settings.rate_max_anonymous_requests".to_owned()]
+        }
+    );
+    let expected = [StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS];
+    assert_eq!(ask(LOW_LIMIT + 1)?, expected);
+    rewrite(&running, &format!("{wide}  rate_max_anonymous_requests: 0\n"))?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { ref reason } if reason.contains("rate_max_anonymous_requests")));
+    assert_eq!(ask(1)?, [StatusCode::TOO_MANY_REQUESTS]);
+    rewrite(&running, &format!("{wide}  rate_max_anonymous_requests: {ALT_REQUESTS}\n"))?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(ask(1)?, [StatusCode::UNAUTHORIZED]);
+    rewrite(&running, &wide)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert!(ask(ALT_REQUESTS)?.iter().all(|status| *status == StatusCode::UNAUTHORIZED));
     Ok(())
 }
 
@@ -728,12 +774,12 @@ fn a_lowered_rate_limit_applies_to_the_next_request() -> TestResult {
 fn a_lowered_max_sources_refuses_only_new_keys() -> TestResult {
     let running = live("")?;
     let sources: Vec<IpAddr> = (1..=SOURCES).map(|index| format!("10.0.0.{index}").parse()).collect::<Result<_, _>>()?;
-    assert!(sources.iter().all(|source| admit_source(&running.state, *source)));
+    assert!(sources.iter().all(|source| takes(&running.state, *source)));
     rewrite(&running, "  max_sources: 1\n")?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
-    assert!(sources.iter().all(|source| admit_source(&running.state, *source)));
+    assert!(sources.iter().all(|source| takes(&running.state, *source)));
     assert_eq!(running.state.limiter.lock().map_err(|_| "poisoned")?.len(), SOURCES);
-    assert!(!admit_source(&running.state, "10.9.9.9".parse()?));
+    assert!(!takes(&running.state, "10.9.9.9".parse()?));
     assert_eq!(running.state.limiter.lock().map_err(|_| "poisoned")?.len(), SOURCES);
     Ok(())
 }

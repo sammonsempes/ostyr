@@ -10,7 +10,7 @@ use crate::state::{
     lock_auth, refresh_accounts, session_revoked, MAX_DETACHED_PER_SOURCE, MAX_DETACHED_READS_PER_SOURCE, MAX_STEP_UPS_PER_ACCOUNT,
     MAX_TRACE_DECODES_PER_SENDER,
 };
-use crate::types::{ConnectionTable, DetachedPermit, SenderPermit, SenderSlots, SharedState};
+use crate::types::{ConnectionTable, DetachedPermit, KeyedLimiter, SenderPermit, SenderSlots, SharedState};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::header::{
@@ -366,17 +366,16 @@ pub fn count_request(window: &mut Window, now: OffsetDateTime, limits: &Limits) 
 }
 
 
-pub fn admit_source(app: &ApiState, source: IpAddr) -> bool {
-    let now = (app.clock)();
-    let limits = app.limits.load_full();
-    let mut table = app.limiter.lock().unwrap_or_else(PoisonError::into_inner);
+/// Counts one request of `source` in `counted`; a full table refuses new addresses only.
+pub fn admit_source(counted: &KeyedLimiter, limits: &Limits, now: OffsetDateTime, source: IpAddr) -> bool {
+    let mut table = counted.lock().unwrap_or_else(PoisonError::into_inner);
     if table.len() >= limits.max_sources {
-        table.retain(|_, window| window_open(window, now, &limits));
+        table.retain(|_, window| window_open(window, now, limits));
     }
     let key = rate_key(source);
     let known = table.contains_key(&key);
     if known || table.len() < limits.max_sources {
-        count_request(table.entry(key).or_insert(Window { started: now, count: 0 }), now, &limits)
+        count_request(table.entry(key).or_insert(Window { started: now, count: 0 }), now, limits)
     } else {
         false
     }
@@ -384,11 +383,48 @@ pub fn admit_source(app: &ApiState, source: IpAddr) -> bool {
 
 
 pub async fn limit(State(app): State<SharedState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
-    if admit_source(&app, peer.ip()) {
+    if admit_source(&app.limiter, &app.limits.load_full(), (app.clock)(), peer.ip()) {
         next.run(request).await
     } else {
         error_response(&ApiError::TooManyRequests)
     }
+}
+
+
+/// No validated session behind the request; on a sender route only an unknown token, whatever else the sender is refused for.
+pub fn is_anonymous(requirement: Option<&Requirement>, decision: &Decision) -> bool {
+    match requirement {
+        Some(Requirement::Sender(_) | Requirement::MailSender(_)) => decision.error == Some(ApiError::Unauthorized),
+        _ => decision.identity.is_none(),
+    }
+}
+
+
+/// Counts a request refused for the anonymous limit and warns when the count is a power of two; never the address.
+pub fn note_anonymous_refused(app: &ApiState) -> u64 {
+    let count = count_refusal(&app.anonymous_refused);
+    if count.is_power_of_two() {
+        tracing::dispatcher::with_default(&app.dispatch, || {
+            tracing::warn!(count, "requests without a session refused");
+        });
+    }
+    count
+}
+
+
+/// Counts a request without a session against its address's own limit; without the setting nothing is counted, the general limit decides.
+pub fn admit_anonymous(app: &ApiState, source: IpAddr) -> bool {
+    app.anonymous_limit.load_full().is_none_or(|maximum| {
+        let limits = Limits {
+            rate_max_requests: *maximum,
+            ..*app.limits.load_full()
+        };
+        let admitted = admit_source(&app.anonymous_limiter, &limits, (app.clock)(), source);
+        if !admitted {
+            note_anonymous_refused(app);
+        }
+        admitted
+    })
 }
 
 
@@ -801,45 +837,59 @@ pub async fn guard(
     State(app): State<SharedState>,
     Extension(id): Extension<RequestId>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     let route = route_of(&request);
+    let requirement = app.access.get(&route).map(|found| &found.requirement);
+    let decided = match requirement {
+        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers(), SENDER_CONTENT_TYPE, None),
+        Some(Requirement::MailSender(_)) => sender_decision(&app, request.headers(), MAIL_CONTENT_TYPE, Some(&route)),
+        _ => (decide(&app, requirement, bearer_token(request.headers()), (app.clock)()), None),
+    };
+    if is_anonymous(requirement, &decided.0) && !admit_anonymous(&app, peer.ip()) {
+        error_response(&ApiError::TooManyRequests)
+    } else {
+        answer_decided(app, (id, route, peer), request, next, decided).await
+    }
+}
+
+
+/// Screens a decided request at the identity provider, runs its handler or its refusal, and audits it.
+pub async fn answer_decided(
+    app: SharedState,
+    (id, route, peer): (RequestId, String, SocketAddr),
+    mut request: Request,
+    next: Next,
+    (decided, sender): (Decision, Option<AdmittedSender>),
+) -> Response {
     let rule = app.access.get(&route);
     let state_changing = !request.method().is_safe();
     let privileged = rule.is_some_and(|found| found.sensitive || (state_changing && matches!(found.requirement, Requirement::Permission(_))));
-    let (decision, sender) = match rule.map(|found| &found.requirement) {
-        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers(), SENDER_CONTENT_TYPE, None),
-        Some(Requirement::MailSender(_)) => sender_decision(&app, request.headers(), MAIL_CONTENT_TYPE, Some(&route)),
-        requirement => {
-            let decided = decide(&app, requirement, bearer_token(request.headers()), (app.clock)());
-            let forwarded = request.extensions().get::<ForwardedBy>().map(|found| found.0.to_string());
-            let origin = Origin {
-                request_id: id.0.clone(),
-                actor: decided.actor.clone(),
-                route: route.clone(),
-                source: rate_key(peer.ip()).to_string(),
-                forwarded_by: forwarded,
-            };
-            let screened = if route == LOGOUT_ROUTE {
-                decided
-            } else {
-                screen(&app, decided, privileged, &origin).await
-            };
-            (screened, None)
-        }
+    let forwarded_by = request.extensions().get::<ForwardedBy>().map(|found| found.0.to_string());
+    let source = rate_key(peer.ip()).to_string();
+    let origin = Origin {
+        request_id: id.0.clone(),
+        actor: decided.actor.clone(),
+        route: route.clone(),
+        source: source.clone(),
+        forwarded_by: forwarded_by.clone(),
+    };
+    let decision = if route == LOGOUT_ROUTE {
+        decided
+    } else {
+        screen(&app, decided, privileged, &origin).await
     };
     let identity = decision.identity.clone().unwrap_or_else(|| app.identity.load_full());
     let detach = detaches(rule);
-    let forwarded_by = request.extensions().get::<ForwardedBy>().map(|found| found.0);
     let template = Exchange {
         request_id: id.0,
         actor: decision.actor,
         route,
         state_changing,
         sensitive: rule.is_some_and(|found| found.sensitive),
-        source: rate_key(peer.ip()).to_string(),
-        forwarded_by: forwarded_by.map(|by| by.to_string()),
+        source,
+        forwarded_by,
         status: StatusCode::OK,
         identity: identity.clone(),
         reason: decision.reason,
