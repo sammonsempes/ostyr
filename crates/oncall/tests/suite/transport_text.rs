@@ -8,6 +8,7 @@ use oncall::transport::{build_agent, send_one};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::ErrorKind;
+use std::time::Duration;
 use tempfile::tempdir;
 
 
@@ -67,13 +68,23 @@ fn an_unknown_issuer_is_a_fixed_tls_failure() -> TestResult {
 }
 
 
+/// The server holds the handshake: only the connect limit is short, so no delay of this machine can change which limit ends the send.
 #[test]
 fn a_silent_server_is_a_fixed_timeout() -> TestResult {
     let held = held_server()?;
-    let other = hostile_server()?;
-    let (error, _) = failure_and_raw(held.port, &other.ca_pem, SHORT_MILLIS)?;
+    let settings = TransportSettings {
+        timeout_millis: SHORT_MILLIS,
+        ca_file: None,
+        secret_dirs: BTreeMap::new(),
+        smtp: None,
+    };
+    let agent = build_agent(&settings)?;
+    let request = ureq::http::Request::post(format!("https://127.0.0.1:{}/hook", held.port)).body("x")?;
+    let long = Some(Duration::from_millis(LONG_MILLIS));
+    let patient = agent.configure_request(request).timeout_global(long).timeout_resolve(long).build();
+    let error = agent.run(patient).err().ok_or("connected")?;
     held.release.send(())?;
-    assert!(matches!(error, TransportError::Request(TransportKind::ConnectTimeout)), "{error:?}");
+    assert_eq!(transport_kind(&error), TransportKind::ConnectTimeout, "{error:?}");
     Ok(())
 }
 
