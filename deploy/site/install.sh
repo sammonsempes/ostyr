@@ -13,7 +13,9 @@
 # services of the Git-held --config file on --address (README "OpenCanary network canary"). It installs no binary: the stage is still checked.
 #        deploy/site/install.sh <stage dir> --kind canary
 # The kind canary installs ostyr-site-canary as ostyr-site-canary.service (no network, no capability, state and outbox only, no health timer): it reads the log of the
-# kind opencanary, which must be installed first. It takes no argument: the address is the one of /etc/ostyr-site/opencanary.address. It is restarted only when a file changed.
+# kind opencanary, which must be installed first. It takes no argument: the address is the one of /etc/ostyr-site/opencanary.address.
+# /etc/ostyr-site/<instance>.applied (0644 root) holds the digests of the program, the settings and the units the running service was last restarted with: absent or
+# different, the service is restarted, and the two other listeners, which share the program, too when they run. It is written once the unit was read as running.
 # SITE_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -29,6 +31,7 @@ readonly USAGE="usage: install.sh <stage dir> --kind <syslog|netflow|snmp_trap> 
 readonly DEST="${SITE_INSTALL_ROOT:-}"
 readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
 readonly DOCKER="$DEST/usr/bin/docker"
+readonly SLEEP="$DEST/usr/bin/sleep"
 readonly WORK_PARENT=/run
 readonly MAX_ENTRY_BYTES=134217728
 readonly MAX_SOURCES=64
@@ -88,6 +91,11 @@ readonly HEALTH_PERIOD_SECONDS=60
 readonly COLLECTOR_MEMORY_MAX=512M
 readonly COLLECTOR_TASKS_MAX=64
 readonly COLLECTOR_NOFILE=1024
+readonly STABLE_WAIT_SECONDS=10
+readonly STABLE_ATTEMPTS=3
+readonly RECORD_SUFFIX=.applied
+readonly RECORD_MAX_BYTES=256
+readonly TIMER_MARK='restarting, the health timer was active'
 readonly OTHER_UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient /run/systemd/generator.early
     /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system
     /usr/lib/systemd/system /run/systemd/generator.late)
@@ -859,6 +867,32 @@ refuse_planted_canary_units() {
     refuse_planted_single_unit "$CANARY_UNIT"
 }
 
+refuse_unsafe_record() {
+    local name="$CONFIG_DIR/$1$RECORD_SUFFIX"
+    local file="$DEST$name"
+    if exists_or_link "$file"; then
+        { [ -f "$file" ] && [ ! -L "$file" ]; } || fail "$name is not a regular file"
+        [ "$(stat -c '%u %h' "$file")" = "0 1" ] || fail "$name is not a root-owned file with one link"
+        [ $((8#$(stat -c %a "$file") & 8#022)) -eq 0 ] || fail "$name is group- or other-writable"
+    fi
+}
+
+is_listener() {
+    [[ " ${KNOWN_INSTANCES[*]} " == *" $1 "* ]]
+}
+
+for_each_record() {
+    local action="$1"
+    local instance
+    if is_listener "$INSTANCE"; then
+        for instance in "${KNOWN_INSTANCES[@]}"; do
+            "$action" "$instance"
+        done
+    else
+        "$action" "$INSTANCE"
+    fi
+}
+
 check_destinations() {
     [ -d "$DEST$AGENT_STATE_DIR" ] && [ ! -L "$DEST$AGENT_STATE_DIR" ] || fail "$AGENT_STATE_DIR is missing: install the Linux agent first"
     if [ "$KIND" = kea ]; then
@@ -878,6 +912,7 @@ check_destinations() {
         { [ ! -L "$DEST$STATE_ROOT" ] && [ -d "$DEST$STATE_ROOT" ] && [ "$(stat -c '%u %a' "$DEST$STATE_ROOT")" = "0 755" ]; } ||
             fail "$STATE_ROOT is not a real root 0755 directory"
     fi
+    for_each_record refuse_unsafe_record
     if exists_or_link "$DEST$CONFIG_DIR/$INSTANCE.yaml"; then
         [ -f "$DEST$CONFIG_DIR/$INSTANCE.yaml" ] && [ ! -L "$DEST$CONFIG_DIR/$INSTANCE.yaml" ] || fail "$CONFIG_DIR/$INSTANCE.yaml is not a regular file"
         [ "$KIND" != canary ] || grep -Fxq -- "address: \"$ADDRESS\"" "$DEST$CONFIG_DIR/$INSTANCE.yaml" ||
@@ -1112,6 +1147,171 @@ check_loaded_opencanary_unit() {
     check_property "$OPENCANARY_UNIT" Restart "on-failure "
 }
 
+digest_of() {
+    cat "$@" | sha256sum | cut -d' ' -f1
+}
+
+installed_digests() {
+    local program="$1" settings="$2"
+    local program_digest settings_digest units_digest
+    shift 2
+    program_digest="$(digest_of "$program")"
+    settings_digest="$(digest_of "$settings")"
+    units_digest="$(digest_of "$@")"
+    printf '%s %s %s\n' "$program_digest" "$settings_digest" "$units_digest"
+}
+
+instance_digests() {
+    case "$1" in
+        "$KEA_INSTANCE") installed_digests "$DEST$BIN_DIR/$KEA_BINARY" "$DEST$CONFIG_DIR/$1.yaml" "$DEST$UNIT_DIR/$KEA_UNIT" ;;
+        "$CANARY_INSTANCE") installed_digests "$DEST$BIN_DIR/$CANARY_BINARY" "$DEST$CONFIG_DIR/$1.yaml" "$DEST$UNIT_DIR/$CANARY_UNIT" ;;
+        *)
+            installed_digests "$DEST$BIN_DIR/$COLLECTOR_BINARY" "$DEST$CONFIG_DIR/$1.yaml" "$DEST$UNIT_DIR/$COLLECTOR_UNIT" "$DEST$UNIT_DIR/$HEALTH_UNIT" \
+                "$DEST$UNIT_DIR/$HEALTH_TIMER"
+            ;;
+    esac
+}
+
+record_holds() {
+    local record="$DEST$CONFIG_DIR/$1$RECORD_SUFFIX" expected="$2"
+    [ -f "$record" ] && head -c "$((RECORD_MAX_BYTES + 1))" "$record" | cmp -s - "$expected"
+}
+
+write_record() {
+    place_file "$2" "$DEST$CONFIG_DIR/$1$RECORD_SUFFIX" 644
+}
+
+remove_record() {
+    rm -f "$DEST$CONFIG_DIR/$1$RECORD_SUFFIX"
+}
+
+forget_changed_files() {
+    local instance="$1"
+    if [ -f "$DEST$CONFIG_DIR/$instance$RECORD_SUFFIX" ] && ! record_holds "$instance" "$WORK/timer-mark"; then
+        instance_digests "$instance" >"$WORK/in-place" 2>/dev/null && record_holds "$instance" "$WORK/in-place" || remove_record "$instance"
+    fi
+}
+
+unit_reading() {
+    "$SYSTEMCTL" show -p MainPID,ActiveState,NRestarts "$1"
+}
+
+reading_is_up() {
+    local reading=$'\n'"$1"$'\n'
+    [[ $reading == *$'\nActiveState=active\n'* ]] && [[ $reading =~ $'\nMainPID='[1-9][0-9]*$'\n' ]] && [[ $reading =~ $'\nNRestarts='[0-9]+$'\n' ]]
+}
+
+wait_until_stable() {
+    local unit="$1"
+    local current previous attempt stable=0
+    current="$(unit_reading "$unit")" || current=""
+    for ((attempt = 0; attempt < STABLE_ATTEMPTS && stable == 0; attempt++)); do
+        "$SLEEP" "$STABLE_WAIT_SECONDS"
+        previous="$current"
+        current="$(unit_reading "$unit")" || current=""
+        if [ "$current" = "$previous" ] && reading_is_up "$current"; then stable=1; fi
+    done
+    [ "$stable" -eq 1 ]
+}
+
+bring_up() {
+    local unit="$1" action="$2"
+    "$SYSTEMCTL" "$action" "$unit" && wait_until_stable "$unit"
+}
+
+start_stopped_timer() {
+    local timer="$STOPPED_TIMER"
+    if [ -n "$timer" ]; then
+        if "$SYSTEMCTL" start "$timer"; then
+            STOPPED_TIMER=""
+        else
+            FAILED=1
+            echo "site-install: $timer could not be started again" >&2
+        fi
+    fi
+}
+
+start_marked_timer() {
+    STOPPED_TIMER=""
+    if record_holds "$1" "$WORK/timer-mark"; then
+        STOPPED_TIMER="$2"
+        start_stopped_timer
+    fi
+}
+
+finish() {
+    start_stopped_timer
+    rm -rf "$WORK"
+}
+
+restart_unit() {
+    local instance="$1" unit="$2" action="$3" expected="$4" timer="${5:-}"
+    if [ -n "$timer" ] && { "$SYSTEMCTL" is-active --quiet "$timer" || record_holds "$instance" "$WORK/timer-mark"; }; then
+        write_record "$instance" "$WORK/timer-mark"
+        STOPPED_TIMER="$timer"
+        "$SYSTEMCTL" stop "$timer"
+    else
+        STOPPED_TIMER=""
+    fi
+    settle_unit "$instance" "$unit" "$action" "$expected"
+}
+
+settle_unit() {
+    local instance="$1" unit="$2" action="$3" expected="$4"
+    if bring_up "$unit" "$action"; then
+        start_stopped_timer
+        [ -n "$STOPPED_TIMER" ] || write_record "$instance" "$expected"
+    else
+        start_stopped_timer
+        [ -n "$STOPPED_TIMER" ] || remove_record "$instance"
+        FAILED=1
+        echo "site-install: the files are in place, but $unit does not stay up: see journalctl -u $unit" >&2
+    fi
+}
+
+apply_unit() {
+    local instance="$1" unit="$2" expected="$3" timer="${4:-}"
+    if record_holds "$instance" "$expected"; then
+        settle_unit "$instance" "$unit" start "$expected"
+    else
+        restart_unit "$instance" "$unit" restart "$expected" "$timer"
+    fi
+    STOPPED_TIMER="$timer"
+    start_stopped_timer
+}
+
+apply_other_listener() {
+    local instance="$1"
+    local unit="ostyr-site-collector@$1.service" timer="ostyr-site-collector-health@$1.timer" expected="$WORK/$1$RECORD_SUFFIX"
+    local state
+    instance_digests "$instance" >"$expected"
+    if ! record_holds "$instance" "$expected"; then
+        state="$(unit_property "$unit" ActiveState)"
+        case "$state" in
+            active | activating)
+                restart_unit "$instance" "$unit" try-restart "$expected" "$timer"
+                ! record_holds "$instance" "$expected" || echo "restarted: $unit (it shares the program)"
+                ;;
+            *)
+                start_marked_timer "$instance" "$timer"
+                [ -n "$STOPPED_TIMER" ] || remove_record "$instance"
+                echo "$unit: not running, left as it is"
+                ;;
+        esac
+    fi
+}
+
+apply_listeners() {
+    local instance
+    instance_digests "$INSTANCE" >"$WORK/$INSTANCE$RECORD_SUFFIX"
+    apply_unit "$INSTANCE" "ostyr-site-collector@$INSTANCE.service" "$WORK/$INSTANCE$RECORD_SUFFIX" "ostyr-site-collector-health@$INSTANCE.timer"
+    for instance in "${KNOWN_INSTANCES[@]}"; do
+        if [ "$instance" != "$INSTANCE" ] && [ -f "$DEST$CONFIG_DIR/$instance.yaml" ]; then
+            apply_other_listener "$instance"
+        fi
+    done
+}
+
 opencanary_record() {
     {
         cat "$WORK/candidate.json"
@@ -1137,14 +1337,14 @@ check_opencanary_installed_files() {
 install_opencanary() {
     local unit="$DEST$UNIT_DIR/$OPENCANARY_UNIT"
     local conf="$DEST$CONFIG_DIR/$OPENCANARY_CONF"
-    local record="$DEST$CONFIG_DIR/$OPENCANARY_RECORD_FILE"
-    local digest first_install=0 unit_changed=0 config_changed=0
+    local digest
     read_opencanary_config
     check_opencanary_installed_files
     ensure_account
     check_instance_directory
     digest="$(opencanary_record)"
-    if [ -f "$record" ] && [ "$(cat "$record")" = "$digest" ] && [ -f "$unit" ] && [ -f "$conf" ]; then
+    printf '%s\n' "$digest" >"$WORK/record"
+    if record_holds "$INSTANCE" "$WORK/record" && [ -f "$unit" ] && [ -f "$conf" ]; then
         cp "$unit" "$WORK/render/$OPENCANARY_UNIT"
         if service_managed && ! "$SYSTEMCTL" is-active --quiet "$OPENCANARY_UNIT"; then
             check_opencanary_daemon
@@ -1157,9 +1357,6 @@ install_opencanary() {
         render_opencanary_unit "$WORK/ports" >"$WORK/render/$OPENCANARY_UNIT"
         refuse_busy_opencanary_ports
         refuse_overlapping_opencanary_network
-        [ -f "$unit" ] || first_install=1
-        cmp -s "$WORK/render/$OPENCANARY_UNIT" "$unit" || unit_changed=1
-        cmp -s "$WORK/opencanary.conf" "$conf" || config_changed=1
         [ -d "$DEST$BIN_DIR" ] || install -d -o root -g root -m 0755 "$DEST$BIN_DIR"
         [ -d "$DEST$UNIT_DIR" ] || install -d -o root -g root -m 0755 "$DEST$UNIT_DIR"
         [ -d "$DEST$CONFIG_DIR" ] || install -d -o root -g root -m 0755 "$DEST$CONFIG_DIR"
@@ -1167,31 +1364,22 @@ install_opencanary() {
         [ -d "$DEST$STATE_ROOT/$INSTANCE" ] || install -d -o root -g root -m 0755 "$DEST$STATE_ROOT/$INSTANCE"
         [ -d "$DEST$STATE_ROOT/$INSTANCE/log" ] || install -d -o "$ACCOUNT_UID" -g "$ACCOUNT_GID" -m 0755 "$DEST$STATE_ROOT/$INSTANCE/log"
         printf '%s\n' "$ADDRESS" >"$WORK/address"
-        printf '%s\n' "$digest" >"$WORK/record"
+        remove_record "$INSTANCE"
         place_file "$WORK/opencanary.conf" "$conf" 644
         place_file "$WORK/address" "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE" 644
         place_file "$WORK/render/$OPENCANARY_UNIT" "$unit" 644
-        place_file "$WORK/record" "$record" 644
     fi
     stat -c '%n %u:%g %a' "$DEST$CONFIG_DIR" "$conf" "$DEST$CONFIG_DIR/$OPENCANARY_ADDRESS_FILE" "$unit"
     if service_managed; then
         "$SYSTEMCTL" daemon-reload
         check_loaded_opencanary_unit
         "$SYSTEMCTL" enable "$OPENCANARY_UNIT"
-        if [ "$first_install" -eq 1 ]; then
-            "$SYSTEMCTL" start "$OPENCANARY_UNIT"
-        elif [ "$unit_changed" -eq 1 ] || [ "$config_changed" -eq 1 ]; then
-            "$SYSTEMCTL" restart "$OPENCANARY_UNIT"
-        else
-            "$SYSTEMCTL" start "$OPENCANARY_UNIT"
-        fi
+        apply_unit "$INSTANCE" "$OPENCANARY_UNIT" "$WORK/record"
     fi
 }
 
 install_canary() {
     local binary="$DEST$BIN_DIR/$CANARY_BINARY" settings="$DEST$CONFIG_DIR/$INSTANCE.yaml" unit="$DEST$UNIT_DIR/$CANARY_UNIT"
-    local action=start
-    { cmp -s "$WORK/stage$BIN_DIR/$CANARY_BINARY" "$binary" && cmp -s "$WORK/settings.yaml" "$settings" && cmp -s "$WORK/render/$CANARY_UNIT" "$unit"; } || action=restart
     place_file "$WORK/stage$BIN_DIR/$CANARY_BINARY" "$binary" 755
     place_file "$WORK/settings.yaml" "$settings" 640 "$ACCOUNT_GID"
     place_file "$WORK/render/$CANARY_UNIT" "$unit" 644
@@ -1200,7 +1388,8 @@ install_canary() {
         "$SYSTEMCTL" daemon-reload
         check_loaded_canary_unit
         "$SYSTEMCTL" enable "$CANARY_UNIT"
-        "$SYSTEMCTL" "$action" "$CANARY_UNIT"
+        instance_digests "$INSTANCE" >"$WORK/$INSTANCE$RECORD_SUFFIX"
+        apply_unit "$INSTANCE" "$CANARY_UNIT" "$WORK/$INSTANCE$RECORD_SUFFIX"
     fi
 }
 
@@ -1262,9 +1451,12 @@ refuse_unsafe_ancestors "$SOURCE"
 refuse_unsafe_entries "$SOURCE"
 WORK="$(mktemp -d "$WORK_PARENT/ostyr-site-install.XXXXXX")"
 readonly WORK
-trap 'rm -rf "$WORK"' EXIT
+STOPPED_TIMER=""
+FAILED=0
+trap finish EXIT
 chmod 0700 "$WORK"
 mkdir "$WORK/stage" "$WORK/render"
+printf '%s\n' "$TIMER_MARK" >"$WORK/timer-mark"
 cp -a "$SOURCE/." "$WORK/stage/"
 refuse_unsafe_entries "$WORK/stage"
 ! grep -qvxE "$SUMS_LINE" "$WORK/stage/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
@@ -1291,10 +1483,11 @@ fi
 check_destinations
 if [ "$KIND" = opencanary ]; then
     install_opencanary
-    exit 0
+    exit "$FAILED"
 fi
 ensure_account
 check_instance_directory
+for_each_record forget_changed_files
 
 [ -d "$DEST$BIN_DIR" ] || install -d -o root -g root -m 0755 "$DEST$BIN_DIR"
 [ -d "$DEST$UNIT_DIR" ] || install -d -o root -g root -m 0755 "$DEST$UNIT_DIR"
@@ -1310,7 +1503,8 @@ if [ "$KIND" = kea ]; then
         "$SYSTEMCTL" daemon-reload
         check_loaded_kea_unit
         "$SYSTEMCTL" enable "$KEA_UNIT"
-        "$SYSTEMCTL" start "$KEA_UNIT"
+        instance_digests "$INSTANCE" >"$WORK/$INSTANCE$RECORD_SUFFIX"
+        apply_unit "$INSTANCE" "$KEA_UNIT" "$WORK/$INSTANCE$RECORD_SUFFIX"
     fi
 elif [ "$KIND" = canary ]; then
     install_canary
@@ -1327,6 +1521,7 @@ else
         "$SYSTEMCTL" daemon-reload
         check_loaded_units
         "$SYSTEMCTL" enable "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
-        "$SYSTEMCTL" start "ostyr-site-collector@$INSTANCE.service" "ostyr-site-collector-health@$INSTANCE.timer"
+        apply_listeners
     fi
 fi
+exit "$FAILED"

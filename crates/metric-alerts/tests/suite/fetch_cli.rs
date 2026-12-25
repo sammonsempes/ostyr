@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::stub::{read_request, reply, serve_check};
+use crate::stub::{accept_guarded, read_request, reply, serve_check};
 use metric_alerts::fetch_cli::{run_cli, run_files, FetchCliError, USAGE};
 use socket2::{Domain, Socket, Type};
 use std::fs;
@@ -167,7 +167,7 @@ impl Write for FailOn {
 
 fn answer_with(listener: &TcpListener, status: &str, body: &str) -> io::Result<()> {
     serve_check(listener)?;
-    let (mut stream, _) = listener.accept()?;
+    let mut stream = accept_guarded(listener)?;
     read_request(&mut stream)?;
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     stream.write_all(head.as_bytes())?;

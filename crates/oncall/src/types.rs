@@ -101,5 +101,9 @@ pub type SendFn = fn(&crate::settings::TransportSettings, &crate::model::Channel
 pub type DispatchHook<'hook> = &'hook dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'hook>>;
 
 
-/// The records of the stack watch, by service name or reserved name.
+/// The wall clock, for the age of a watched file only: `SystemTime::now` in production.
+pub type WallFn = fn() -> std::time::SystemTime;
+
+
+/// The records of the stack watch, by service name, reserved name or file name in parentheses.
 pub type StackRecords = std::collections::BTreeMap<String, crate::stack_model::ServiceRecord>;

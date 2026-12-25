@@ -1,7 +1,7 @@
 //! Type aliases.
 
 use crate::error::StoreError;
-use crate::model::{FindingsPage, UnmatchedReason};
+use crate::model::{AssetFindings, TenantFindings, UnmatchedReason};
 use core_pg::scope::TenantScope;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -15,13 +15,16 @@ pub type UnmatchedCounts = BTreeMap<UnmatchedReason, usize>;
 pub type CursorSplit = for<'a> fn(&'a str) -> Result<Vec<&'a str>, StoreError>;
 
 
-pub type ReadFuture = Pin<Box<dyn Future<Output = Result<FindingsPage, StoreError>> + Send>>;
+pub type ListFuture = Pin<Box<dyn Future<Output = Result<TenantFindings, StoreError>> + Send>>;
 
 
-pub type ListFn = Arc<dyn Fn(TenantScope, Option<Vec<String>>, usize) -> ReadFuture + Send + Sync>;
+pub type AssetFuture = Pin<Box<dyn Future<Output = Result<AssetFindings, StoreError>> + Send>>;
 
 
-pub type AssetFn = Arc<dyn Fn(TenantScope, String) -> ReadFuture + Send + Sync>;
+pub type ListFn = Arc<dyn Fn(TenantScope, Option<Vec<String>>, usize) -> ListFuture + Send + Sync>;
+
+
+pub type AssetFn = Arc<dyn Fn(TenantScope, String) -> AssetFuture + Send + Sync>;
 
 
 /// Resolves when the process is told to stop; production waits for `SIGTERM` or `SIGINT`.

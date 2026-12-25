@@ -369,8 +369,27 @@ pub const MAX_WATCH_SECONDS: u64 = 604_800;
 pub const MAX_STATE_BYTES: u64 = 131_072;
 
 
-/// Records of a state: 128 expected names, 128 containers and the three reserved names.
-pub const MAX_STATE_RECORDS: usize = 259;
+/// Records of a state: 128 expected names, 128 containers, the three reserved names and 8 files.
+pub const MAX_STATE_RECORDS: usize = 267;
+
+
+/// Files whose age is judged.
+pub const MAX_WATCH_FILES: u64 = 8;
+
+
+/// Path of a watched file, bytes: 8 of the general `MAX_PATH_LEN` would pass the settings file and the state file.
+pub const MAX_WATCH_FILE_PATH: u64 = 256;
+
+
+/// Bounds of the age of a watched file: `MAX_WATCH_SECONDS` is too short for a weekly job with a margin.
+pub const MIN_FILE_AGE_SECONDS: u64 = 3_600;
+
+
+pub const MAX_FILE_AGE_SECONDS: u64 = 2_678_400;
+
+
+/// A file time further ahead of the clock is not trusted: it would hide an old file until the clock reaches it.
+pub const MAX_FILE_AHEAD_SECONDS: u64 = 300;
 
 
 pub const MAX_UPTIME_BYTES: u64 = 64;

@@ -1,5 +1,6 @@
 #!/bin/bash -p
 # Usage: deploy/agent-linux/suricata.sh --interface <name>      (as root, on the endpoint, after install.sh with a bundle)
+#        deploy/agent-linux/suricata.sh --uninstall
 # R01N: installs Suricata from the distribution (apt) when absent, points af-packet at <name>, keeps only the `alert` type in eve-log (the agent spools alert only),
 # sets the eve.json filemode to 640, runs suricata-update once for the ET Open rules, enables suricata.service and turns the agent's `suricata` section on in
 # /etc/ostyr/linux.yaml (an operator's existing section is kept). Suricata keeps running as root: the agent refuses an eve.json owned by another user.
@@ -7,13 +8,15 @@
 # The service restarts when the file changed in this run or is newer than the service's ActiveEnterTimestamp (the running config may differ). One flock, in a root-only 0700 directory under /run, serialises runs.
 # The service also restarts when this run wrote a new rules file (the running Suricata would not load it), or when the rules file is newer than the service start (a restart that failed after an earlier fetch).
 # R01CL3H: /etc/logrotate.d/ostyr-suricata renames eve.json (the package's rule copies and truncates it, which loses alerts); an operator's rule wins and is named.
+# R01IN5D: on Debian 11 default-rule-path is not where suricata-update writes: the entry suricata.rules of rule-files then becomes the absolute path, nothing else changes.
+# --uninstall removes what this script placed (the table REMOVED, and its own section of linux.yaml), never the package, its rules, its logs or suricata.yaml.
 # A rerun changes nothing. AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the test only. The EVE content is never read or printed here.
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
 umask 022
 
-readonly USAGE="usage: suricata.sh --interface <name> (letters, digits, . _ -, at most 15 bytes, no leading -)"
+readonly USAGE="usage: suricata.sh --uninstall | --interface <name> (letters, digits, . _ -, at most 15 bytes, no leading -)"
 readonly DEST="${AGENT_INSTALL_ROOT:-}"
 readonly APT_GET_PROGRAM="$DEST/usr/bin/apt-get"
 readonly SURICATA_PROGRAM="$DEST/usr/bin/suricata"
@@ -31,14 +34,20 @@ readonly CONF="$CONF_DIR/suricata.yaml"
 readonly CONF_BACKUP="$CONF.ostyr-orig"
 readonly LOG_DIR="$DEST/var/log/suricata"
 readonly EVE_FILE="$LOG_DIR/eve.json"
-readonly RULES_FILE="$DEST/var/lib/suricata/rules/suricata.rules"
-readonly AGENT_CONF="$DEST/etc/ostyr/linux.yaml"
+readonly RULES_NAME=suricata.rules
+readonly RULES_TEXT="/var/lib/suricata/rules/$RULES_NAME"
+readonly RULES_FILE="$DEST$RULES_TEXT"
+readonly RULE_PATH_RE='^/[A-Za-z0-9._/-]*$'
+readonly AGENT_CONF_DIR="$DEST/etc/ostyr"
+readonly AGENT_CONF="$AGENT_CONF_DIR/linux.yaml"
 readonly LOCK_DIR="$DEST/run/ostyr-suricata"
 readonly LOCK_FILE="$LOCK_DIR/lock"
 readonly NET_DIR="$DEST/sys/class/net"
 readonly INTERFACE_RE='^[a-z0-9._-]{1,15}$'
 readonly EVE_PATH_TEXT=/var/log/suricata/eve.json
 readonly EVE_MODE=640
+readonly AGENT_SECTION=$'suricata:\n  enabled: true\n  eve_path: '"$EVE_PATH_TEXT"
+readonly AGENT_SECTION_LINES=3
 readonly TEST_LOG_LINES=5
 readonly LOGROTATE_CONF="$DEST/etc/logrotate.conf"
 readonly LOGROTATE_DIR="$DEST/etc/logrotate.d"
@@ -46,6 +55,18 @@ readonly PACKAGE_RULE="$LOGROTATE_DIR/suricata"
 readonly PACKAGE_RULE_TEXT=/etc/logrotate.d/suricata
 readonly LOG_RULE="$LOGROTATE_DIR/ostyr-suricata"
 readonly LOG_RULE_PATTERN='^rotating pattern: /var/log/suricata/eve[.]json +weekly .*[(]14 rotations[)]'
+readonly RANDOM_RE='[A-Za-z0-9]{6}'
+# The one table of what --uninstall removes: a directory, then the expression of the whole name. The first line is what a run places, the others what a killed run leaves.
+readonly REMOVED=(
+    "$LOGROTATE_DIR" 'ostyr-suricata'
+    "$CONF_DIR" "[.]suricata[.]yaml[.]$RANDOM_RE([.]update)?"
+    "$CONF_DIR" "[.]suricata-test[.]$RANDOM_RE"
+    "$CONF_DIR" 'suricata[.]yaml[.]ostyr-orig[.]new'
+    "$AGENT_CONF_DIR" "[.]ostyr-suricata[.]$RANDOM_RE"
+    "$AGENT_CONF_DIR" "[.]linux[.]yaml[.]$RANDOM_RE"
+)
+# An ending of one kind of character (.linux.yaml.backup, .linux.yaml.202612) is more likely the owner's than one of mktemp (1 in 90): kept and named.
+readonly OWNER_NAME_RE='.*/[.][a-z.-]+[.]([a-z]{6}|[A-Z]{6}|[0-9]{6})([.]update)?'
 temporary_files=()
 rules_fetched=false
 MADE_TEMPORARY=""
@@ -61,12 +82,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+uninstall=false
 interface=""
-if [ "$#" -eq 2 ] && [ "$1" = "--interface" ]; then interface="$2"; else fail "$USAGE"; fi
-[[ "$interface" =~ $INTERFACE_RE ]] && [ "${interface#-}" = "$interface" ] && [ "$interface" != . ] && [ "$interface" != .. ] ||
-    fail "the interface name is outside the grammar: $USAGE"
+if [ "$#" -eq 1 ] && [ "$1" = "--uninstall" ]; then uninstall=true; elif [ "$#" -eq 2 ] && [ "$1" = "--interface" ]; then interface="$2"; else fail "$USAGE"; fi
+if [ "$uninstall" = false ]; then
+    [[ "$interface" =~ $INTERFACE_RE ]] && [ "${interface#-}" = "$interface" ] && [ "$interface" != . ] && [ "$interface" != .. ] ||
+        fail "the interface name is outside the grammar: $USAGE"
+fi
 [ "$(id -u)" -eq 0 ] || fail "run as root"
-[ -d "$NET_DIR/$interface" ] || fail "no network interface named $interface"
+[ "$uninstall" = true ] || [ -d "$NET_DIR/$interface" ] || fail "no network interface named $interface"
+
+is_present() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
 
 refuse_link() {
     if [ -L "$1" ]; then fail "$1 is a symbolic link"; fi
@@ -91,7 +119,83 @@ make_temporary() {
     MADE_TEMPORARY="$created"
 }
 
-check_root_dir "$(dirname "$AGENT_CONF")"
+# place_agent_conf <new content>: linux.yaml by a rename, with the owner and the mode it had; the agent reloads it by itself.
+place_agent_conf() {
+    chmod "$(stat -c %a "$AGENT_CONF")" "$1"
+    chown "$(stat -c %u:%g "$AGENT_CONF")" "$1"
+    mv -fT "$1" "$AGENT_CONF"
+}
+
+# own_files [find test...]: the paths of REMOVED that exist, one per line (no expression admits a newline).
+own_files() {
+    local i
+    for ((i = 0; i < ${#REMOVED[@]}; i += 2)); do
+        if [ -d "${REMOVED[i]}" ]; then find "${REMOVED[i]}" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex ".*/(${REMOVED[i + 1]})" "$@"; fi
+    done
+}
+
+# absent, other, or the number of the first line of our own section: one `suricata` key, exactly our lines, and nothing of the owner's below them.
+agent_section() {
+    awk -v section="$AGENT_SECTION" -v count="$AGENT_SECTION_LINES" '
+        /^["'"'"']?suricata["'"'"']?[ \t]*:/ { keys++; first = NR }
+        { line[NR] = $0 }
+        END {
+            split(section, wanted, "\n")
+            ours = keys == 1
+            for (i = 1; i <= count; i++) if (line[first + i - 1] != wanted[i]) ours = 0
+            for (i = first + count; i <= NR && line[i] ~ /^[ \t]*(#|$)/; i++);
+            if (line[i] ~ /^[ \t]/) ours = 0
+            print keys == 0 ? "absent" : ours ? first : "other"
+        }
+    ' "$AGENT_CONF"
+}
+
+# name_kept <section> <files that may be the owner's>
+name_kept() {
+    local path
+    if [ "$1" = other ]; then echo "kept: the suricata section of $AGENT_CONF is not the one of this script: remove it yourself if the agent must not read Suricata any more"; fi
+    for path in $2; do echo "kept: $path may be a copy of yours: look at it and remove it yourself"; done
+    echo "kept: the suricata package, its rules, its logs, its service, and $CONF as it is now"
+    if [ -f "$CONF_BACKUP" ]; then
+        echo "to put back the configuration from before (drops every change made to it since): sudo cp -p $CONF_BACKUP $CONF && sudo systemctl restart suricata"
+    fi
+    echo "to stop Suricata: sudo systemctl disable --now suricata"
+}
+
+# Everything is checked before the first change. No step depends on another: a run that was cut is finished by the same command.
+uninstall_all() {
+    local i path found unsure section=absent
+    for ((i = 0; i < ${#REMOVED[@]}; i += 2)); do
+        if is_present "${REMOVED[i]}"; then check_root_dir "${REMOVED[i]}"; fi
+    done
+    found="$(own_files ! -regex "$OWNER_NAME_RE")"
+    unsure="$(own_files -regex "$OWNER_NAME_RE")"
+    for path in $found; do check_root_file "$path"; done
+    if is_present "$AGENT_CONF"; then
+        check_root_file "$AGENT_CONF"
+        section="$(agent_section)"
+    fi
+    case "$section" in
+        absent | other) [ -n "$found" ] || echo "suricata: nothing to remove" ;;
+        *)
+            make_temporary "$AGENT_CONF_DIR" linux.yaml
+            sed "$section,$((section + AGENT_SECTION_LINES - 1))d" "$AGENT_CONF" >"$MADE_TEMPORARY"
+            place_agent_conf "$MADE_TEMPORARY"
+            section="$(agent_section)"
+            [ "$section" = absent ] || fail "a suricata section is still in $AGENT_CONF"
+            echo "removed: the suricata section of $AGENT_CONF (the agent applies it by live reload)"
+            ;;
+    esac
+    for path in $found; do
+        rm -f -- "$path"
+        echo "removed: $path"
+    done
+    found="$(own_files ! -regex "$OWNER_NAME_RE")"
+    [ -z "$found" ] || fail "still there: $found"
+    name_kept "$section" "$unsure"
+}
+
+[ "$uninstall" = true ] || check_root_dir "$AGENT_CONF_DIR"
 refuse_link "$LOCK_DIR"
 if [ ! -e "$LOCK_DIR" ]; then mkdir -m 0700 -- "$LOCK_DIR"; fi
 { [ -d "$LOCK_DIR" ] && [ "$(stat -c %u:%a "$LOCK_DIR")" = "0:700" ]; } ||
@@ -101,6 +205,10 @@ if [ ! -e "$LOCK_FILE" ]; then (umask 077 && : >"$LOCK_FILE"); fi
 { [ -f "$LOCK_FILE" ] && [ "$(stat -c %u:%a "$LOCK_FILE")" = "0:600" ]; } || fail "$LOCK_FILE is not a regular file owned by root with mode 600"
 exec 9>>"$LOCK_FILE"
 "$FLOCK_PROGRAM" -n 9 || fail "another suricata.sh run holds the lock $LOCK_FILE (a run that stopped earlier may already have installed suricata)"
+if [ "$uninstall" = true ]; then
+    uninstall_all
+    exit 0
+fi
 check_root_file "$AGENT_CONF"
 
 if [ ! -x "$SURICATA_PROGRAM" ]; then
@@ -125,6 +233,7 @@ render_conf() {
             in_types = 0
         }
         top == "run-as" && /^run-as:/ { fail_awk("suricata.yaml sets run-as: the agent refuses an eve.json owned by another user, remove it") }
+        /^rule-files[ \t]*:/ && ++rule_lists == 2 { fail_awk("suricata.yaml names rule-files twice, Suricata reads the last one only: keep one") }
         /^default-log-dir:/ { print "default-log-dir: /var/log/suricata/"; dir_done = 1; next }
         top == "af-packet" && !iface_done && /^ *- interface:/ {
             prefix = $0
@@ -171,9 +280,16 @@ has_et_rules() {
     [ -f "$RULES_FILE" ] && grep -q 'msg:"ET ' "$RULES_FILE"
 }
 
+# suricata-update 1.2.1 (Debian 11) has no --fail and ends 0 when the fetch fails: has_et_rules is then the only judge.
+fetch_rules() {
+    local -a strict=(--fail)
+    grep -q -e '--fail' <<<"$("$SURICATA_UPDATE_PROGRAM" --help 2>&1)" || strict=()
+    "$SURICATA_UPDATE_PROGRAM" "${strict[@]}" >"$1" 2>&1
+}
+
 if ! has_et_rules; then
     temporary_files+=("$new_conf.update")
-    "$SURICATA_UPDATE_PROGRAM" --fail >"$new_conf.update" 2>&1 || {
+    fetch_rules "$new_conf.update" || {
         tail -n "$TEST_LOG_LINES" "$new_conf.update" >&2
         rm -f "$new_conf.update" "$RULES_FILE"
         fail "suricata-update failed (network fetch of the ET Open rules), suricata.yaml is unchanged"
@@ -183,6 +299,29 @@ if ! has_et_rules; then
     rules_fetched=true
 fi
 
+# Where Suricata looks for an entry of rule-files that is not absolute. The last default-rule-path wins, as in Suricata.
+rule_directory() {
+    awk '/^default-rule-path[ \t]*:/ { path = $0; sub(/^[^:]*:[ \t]*/, "", path); sub(/[ \t]+(#.*)?$/, "", path) } END { print path }' "$new_conf" | tr -d "\"'"
+}
+
+# Only the entry changes, never default-rule-path: the owner's own files of rule-files are found through it.
+name_rules_file() {
+    local directory
+    directory="$(rule_directory)"
+    [ -z "$directory" ] || [[ $directory =~ $RULE_PATH_RE ]] || fail "default-rule-path of suricata.yaml is not a plain absolute path, suricata.yaml is unchanged"
+    if [ -n "$directory" ] && [ -e "$DEST$directory/$RULES_NAME" ]; then return 0; fi
+    make_temporary "$CONF_DIR" suricata.yaml
+    awk -v rules="$RULES_TEXT" '
+        /^[^ \t#-]/ { in_list = /^rule-files[ \t]*:/ }
+        in_list && /^[ \t]*-[ \t]+suricata[.]rules([ \t]+#.*)?[ \t]*$/ { sub(/suricata[.]rules/, rules) }
+        { print }' "$new_conf" >"$MADE_TEMPORARY"
+    new_conf="$MADE_TEMPORARY"
+}
+
+name_rules_file
+if ! grep -Eq '^[^#]*suricata[.]rules' "$new_conf"; then
+    echo "warning: rule-files of $CONF does not name $RULES_NAME: the ET Open rules in $RULES_TEXT may not be loaded" >&2
+fi
 chmod "$conf_mode" "$new_conf"
 make_temporary "$CONF_DIR" suricata-test
 test_log="$MADE_TEMPORARY"
@@ -211,14 +350,9 @@ fi
 if grep -Eq "^[\"']?suricata[\"']? *:" "$AGENT_CONF"; then
     echo "agent settings: the existing suricata section of $AGENT_CONF was kept (check its eve_path is $EVE_PATH_TEXT)"
 else
-    agent_owner="$(stat -c %u:%g "$AGENT_CONF")"
-    agent_mode="$(stat -c %a "$AGENT_CONF")"
-    make_temporary "$(dirname "$AGENT_CONF")" linux.yaml
-    new_agent_conf="$MADE_TEMPORARY"
-    { cat "$AGENT_CONF"; if [ -n "$(tail -c 1 "$AGENT_CONF")" ]; then echo; fi; printf 'suricata:\n  enabled: true\n  eve_path: %s\n' "$EVE_PATH_TEXT"; } >"$new_agent_conf"
-    chmod "$agent_mode" "$new_agent_conf"
-    chown "$agent_owner" "$new_agent_conf"
-    mv -fT "$new_agent_conf" "$AGENT_CONF"
+    make_temporary "$AGENT_CONF_DIR" linux.yaml
+    { cat "$AGENT_CONF"; if [ -n "$(tail -c 1 "$AGENT_CONF")" ]; then echo; fi; printf '%s\n' "$AGENT_SECTION"; } >"$MADE_TEMPORARY"
+    place_agent_conf "$MADE_TEMPORARY"
     echo "agent settings: suricata section added to $AGENT_CONF (the agent applies it by live reload)"
 fi
 
@@ -286,7 +420,7 @@ named_twice() {
 }
 
 place_log_rule() {
-    make_temporary "$(dirname "$AGENT_CONF")" ostyr-suricata
+    make_temporary "$AGENT_CONF_DIR" ostyr-suricata
     log_rule_text >"$MADE_TEMPORARY"
     chmod 0644 "$MADE_TEMPORARY"
     if ! cmp -s "$MADE_TEMPORARY" "$LOG_RULE" || [ "$(stat -c %a "$LOG_RULE")" != 644 ]; then mv -fT "$MADE_TEMPORARY" "$LOG_RULE"; fi

@@ -1,11 +1,9 @@
 use crate::types::TestResult;
 use proptest::prelude::*;
 use site_collector::error::ParseError;
-use site_collector::model::{SdElement, MAX_APP_BYTES, MAX_HOST_BYTES, MAX_SD_ELEMENTS, MAX_SD_PARAMS, MAX_SD_STRING_BYTES};
+use site_collector::model::{SdElement, SyslogRecord, MAX_APP_BYTES, MAX_HOST_BYTES, MAX_SD_ELEMENTS, MAX_SD_PARAMS, MAX_SD_STRING_BYTES};
 use site_collector::parse::parse_syslog;
-
-
-const YEAR: i32 = 2003;
+use time::{Duration, OffsetDateTime};
 
 
 const PRIORITY_AUTH: u8 = 34;
@@ -23,10 +21,15 @@ const RFC_TIMESTAMP: i64 = 1_065_910_455;
 const FUZZ_MAX_LEN: usize = 300;
 
 
+fn parsed(payload: &[u8]) -> Result<SyslogRecord, ParseError> {
+    parse_syslog(payload, OffsetDateTime::UNIX_EPOCH + Duration::seconds(RFC_TIMESTAMP))
+}
+
+
 #[test]
 fn rfc5424_example_without_structured_data() -> TestResult {
     let line = "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - 'su root' failed for lonvick on /dev/pts/8";
-    let record = parse_syslog(line.as_bytes(), YEAR)?;
+    let record = parsed(line.as_bytes())?;
     assert_eq!(record.priority, PRIORITY_AUTH);
     assert_eq!(record.timestamp, Some(RFC_TIMESTAMP));
     assert_eq!(record.host.as_deref(), Some("mymachine.example.com"));
@@ -41,7 +44,7 @@ fn rfc5424_example_without_structured_data() -> TestResult {
 fn rfc5424_example_with_structured_data() -> TestResult {
     let line =
         "<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 [exampleSDID@32473 iut=\"3\" eventSource=\"Application\"] An event";
-    let record = parse_syslog(line.as_bytes(), YEAR)?;
+    let record = parsed(line.as_bytes())?;
     assert_eq!(record.priority, PRIORITY_LOCAL4);
     assert_eq!(
         record.structured_data,
@@ -60,7 +63,7 @@ fn rfc5424_example_with_structured_data() -> TestResult {
 #[test]
 fn rfc3164_example() -> TestResult {
     let line = "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8";
-    let record = parse_syslog(line.as_bytes(), YEAR)?;
+    let record = parsed(line.as_bytes())?;
     assert_eq!(record.priority, PRIORITY_AUTH);
     assert_eq!(record.timestamp, Some(RFC_TIMESTAMP));
     assert_eq!(record.host.as_deref(), Some("mymachine"));
@@ -72,7 +75,7 @@ fn rfc3164_example() -> TestResult {
 
 #[test]
 fn invalid_utf8_is_an_error() -> TestResult {
-    let result = parse_syslog(&INVALID_UTF8, YEAR);
+    let result = parsed(&INVALID_UTF8);
     assert!(matches!(result, Err(ParseError::NotUtf8(_))));
     Ok(())
 }
@@ -80,9 +83,9 @@ fn invalid_utf8_is_an_error() -> TestResult {
 
 #[test]
 fn garbage_is_an_error() -> TestResult {
-    let result = parse_syslog(b"", YEAR);
+    let result = parsed(b"");
     assert!(result.is_err());
-    let result_text = parse_syslog(b"just some text", YEAR);
+    let result_text = parsed(b"just some text");
     assert!(result_text.is_err());
     Ok(())
 }
@@ -92,10 +95,10 @@ fn garbage_is_an_error() -> TestResult {
 fn oversized_host_and_app_are_refused() -> TestResult {
     let host = "h".repeat(MAX_HOST_BYTES + 1);
     let line = format!("<34>1 2003-10-11T22:14:15Z {host} su - - - x");
-    assert_eq!(parse_syslog(line.as_bytes(), YEAR), Err(ParseError::FieldTooLong("hostname")));
+    assert_eq!(parsed(line.as_bytes()), Err(ParseError::FieldTooLong("hostname")));
     let app = "a".repeat(MAX_APP_BYTES + 1);
     let app_line = format!("<34>1 2003-10-11T22:14:15Z host {app} - - - x");
-    assert_eq!(parse_syslog(app_line.as_bytes(), YEAR), Err(ParseError::FieldTooLong("app")));
+    assert_eq!(parsed(app_line.as_bytes()), Err(ParseError::FieldTooLong("app")));
     Ok(())
 }
 
@@ -113,14 +116,14 @@ fn structured_data_bounds_are_enforced() -> TestResult {
     let long_id = format!("{prefix}[{long} p=\"v\"] x");
     [too_many_elements, too_many_params, long_value, long_name, long_id]
         .iter()
-        .for_each(|line| assert_eq!(parse_syslog(line.as_bytes(), YEAR), Err(ParseError::TooMuchStructuredData), "{line}"));
+        .for_each(|line| assert_eq!(parsed(line.as_bytes()), Err(ParseError::TooMuchStructuredData), "{line}"));
     Ok(())
 }
 
 
 #[test]
 fn missing_priority_is_an_error() -> TestResult {
-    let result = parse_syslog(b"Oct 11 22:14:15 mymachine su: hello", YEAR);
+    let result = parsed(b"Oct 11 22:14:15 mymachine su: hello");
     assert!(result.is_err());
     Ok(())
 }
@@ -129,16 +132,16 @@ fn missing_priority_is_an_error() -> TestResult {
 proptest! {
     #[test]
     fn arbitrary_text_never_panics(text in ".{0,300}") {
-        let _outcome = parse_syslog(text.as_bytes(), YEAR);
+        let _outcome = parsed(text.as_bytes());
     }
 
     #[test]
     fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..FUZZ_MAX_LEN)) {
-        let _outcome = parse_syslog(&bytes, YEAR);
+        let _outcome = parsed(&bytes);
     }
 
     #[test]
     fn syslog_shaped_text_never_panics(text in "<[0-9]{1,3}>[0-9]? ?[A-Za-z0-9 :.\\[\\]=\"\\\\_@-]{0,200}") {
-        let _outcome = parse_syslog(text.as_bytes(), YEAR);
+        let _outcome = parsed(text.as_bytes());
     }
 }

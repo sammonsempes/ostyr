@@ -1,3 +1,4 @@
+use crate::command_confirm::{confirm_policy, confirm_update, with_request, REQUEST_ID};
 use crate::commands::{audit_text, code_of, post, published, site_with_extra, Site};
 use crate::commands_site::{
     private_text, public_hex, seed_hex, ROUTINE_KEY_ID, STATUS_BAD_REQUEST, STATUS_CREATED, STATUS_FORBIDDEN, STATUS_TOO_LARGE, STATUS_TOO_MANY,
@@ -22,7 +23,6 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use time::OffsetDateTime;
 
 
 const UPDATE: &str = "/commands/update";
@@ -230,7 +230,7 @@ pub async fn admin_post(site: &Site, path: &str, body: &Value) -> Result<(u16, V
 pub fn session_for(site: &Site, user: &str) -> Result<String, TestError> {
     let state = site.listener.state.get().ok_or("no state")?;
     let token = format!("planted-{user}");
-    let now = OffsetDateTime::now_utc();
+    let now = (state.clock)();
     lock_auth(state).sessions.insert(
         hash_token(&token),
         Session {
@@ -256,7 +256,9 @@ fn sha_prefix(text: &str) -> String {
 #[tokio::test]
 async fn an_update_is_201_published_on_the_agent_subject_and_audited_with_its_version() -> TestResult {
     let site = site_of(FULL).await?;
-    let (status, json) = admin_post(&site, UPDATE, &update_body("agent1")).await?;
+    let order = with_request(update_body("agent1"), REQUEST_ID);
+    confirm_update(&site, COMMANDER, "agent1")?;
+    let (status, json) = admin_post(&site, UPDATE, &order).await?;
     assert_eq!(status, STATUS_CREATED, "{json}");
     assert_eq!(json.as_object().map(|object| object.len()), Some(VIEW_FIELDS));
     let sent = published(&site);
@@ -270,7 +272,8 @@ async fn an_update_is_201_published_on_the_agent_subject_and_audited_with_its_ve
         "{audit}"
     );
     assert!(!audit.contains(&seed_hex(RELEASE_SEED_BYTE)) && !audit.contains(&"cd".repeat(SIGNATURE_BYTES)));
-    let (again, second) = admin_post(&site, UPDATE, &update_body("agent1")).await?;
+    confirm_update(&site, COMMANDER, "agent1")?;
+    let (again, second) = admin_post(&site, UPDATE, &order).await?;
     assert_eq!(again, STATUS_CREATED);
     assert_eq!(second.get("sequence"), Some(&json!(SECOND)));
     Ok(())
@@ -281,7 +284,9 @@ async fn an_update_is_201_published_on_the_agent_subject_and_audited_with_its_ve
 async fn a_policy_is_read_from_the_tree_issued_as_read_and_audited_by_name_and_digest_only() -> TestResult {
     let site = site_of(FULL).await?;
     fs::write(policies(&site).join("web-1.yaml"), POLICY_TEXT)?;
-    let (status, json) = admin_post(&site, POLICY, &policy_body("agent1", "web-1")).await?;
+    let order = with_request(policy_body("agent1", "web-1"), REQUEST_ID);
+    confirm_policy(&site, COMMANDER, POLICY_TEXT)?;
+    let (status, json) = admin_post(&site, POLICY, &order).await?;
     assert_eq!(status, STATUS_CREATED, "{json}");
     let sent = published(&site);
     let payload = &sent.first().ok_or("no publish")?.2;
@@ -291,7 +296,8 @@ async fn a_policy_is_read_from_the_tree_issued_as_read_and_audited_by_name_and_d
     assert_eq!(sha_prefix(POLICY_TEXT).len(), DIGEST_HEX);
     assert!(!audit.contains(POLICY_MARKER) && !json.to_string().contains(POLICY_MARKER));
     fs::write(policies(&site).join("web-1.yaml"), "settings:\n  poll_seconds: 91\n")?;
-    let (second, _) = admin_post(&site, POLICY, &policy_body("agent1", "web-1")).await?;
+    confirm_policy(&site, COMMANDER, "settings:\n  poll_seconds: 91\n")?;
+    let (second, _) = admin_post(&site, POLICY, &order).await?;
     assert_eq!(second, STATUS_CREATED);
     assert!(audit_text(&site)?.contains(&sha_prefix("settings:\n  poll_seconds: 91\n")));
     Ok(())
@@ -325,14 +331,12 @@ async fn only_the_administrator_may_issue_and_a_missing_token_publishes_nothing(
         STATUS_FORBIDDEN
     );
     assert!(published(&site).is_empty());
-    assert_eq!(
-        post(&site, Some(&updater), UPDATE, update_body("agent1").to_string()).await?.0,
-        STATUS_CREATED
-    );
-    assert_eq!(
-        post(&site, Some(&policier), POLICY, policy_body("agent1", "web").to_string()).await?.0,
-        STATUS_CREATED
-    );
+    confirm_update(&site, UPDATER, "agent1")?;
+    let update = with_request(update_body("agent1"), REQUEST_ID).to_string();
+    assert_eq!(post(&site, Some(&updater), UPDATE, update).await?.0, STATUS_CREATED);
+    confirm_policy(&site, POLICIER, POLICY_TEXT)?;
+    let policy = with_request(policy_body("agent1", "web"), REQUEST_ID).to_string();
+    assert_eq!(post(&site, Some(&policier), POLICY, policy).await?.0, STATUS_CREATED);
     assert_eq!(published(&site).len(), SECOND);
     Ok(())
 }
@@ -481,7 +485,9 @@ async fn an_unwired_route_is_503_not_configured_and_never_signs_with_another_pai
         policies_dir: false,
     })
     .await?;
-    assert_eq!(admin_post(&release_only, UPDATE, &update_body("agent1")).await?.0, STATUS_CREATED);
+    confirm_update(&release_only, COMMANDER, "agent1")?;
+    let order = with_request(update_body("agent1"), REQUEST_ID);
+    assert_eq!(admin_post(&release_only, UPDATE, &order).await?.0, STATUS_CREATED);
     assert_eq!(
         admin_post(&release_only, POLICY, &policy_body("agent1", "web")).await?.0,
         STATUS_UNAVAILABLE
@@ -506,9 +512,11 @@ async fn a_refused_publish_after_the_commit_is_audited_with_the_policy_name_for_
     let site = site_of(FULL).await?;
     fs::write(policies(&site).join("web.yaml"), POLICY_TEXT)?;
     lock(&site.nats.hub).publish_body = Some(json!({"error": {"code": STORE_STATUS, "err_code": STORE_CODE, "description": SUBJECT_FULL}}));
-    let (status, json) = admin_post(&site, POLICY, &policy_body("agent1", "web")).await?;
+    confirm_policy(&site, COMMANDER, POLICY_TEXT)?;
+    let (status, json) = admin_post(&site, POLICY, &with_request(policy_body("agent1", "web"), REQUEST_ID)).await?;
     assert_eq!((status, code_of(&json)), (STATUS_TOO_MANY, "agent_queue_full"));
-    let (update_status, _) = admin_post(&site, UPDATE, &update_body("agent2")).await?;
+    confirm_update(&site, COMMANDER, "agent2")?;
+    let (update_status, _) = admin_post(&site, UPDATE, &with_request(update_body("agent2"), REQUEST_ID)).await?;
     assert_eq!(update_status, STATUS_TOO_MANY);
     let audit = audit_text(&site)?;
     assert_eq!(audit.matches("command.publish_failed").count(), SECOND, "{audit}");

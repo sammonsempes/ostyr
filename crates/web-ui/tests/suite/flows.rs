@@ -48,10 +48,11 @@ use crate::types::TestResult;
 use crate::{harness, logging, stub};
 use axum::body::Body;
 use axum::http::StatusCode;
+use core_auth::random::os_random;
 use data_encoding::HEXLOWER;
 use harness::{
     cookie_value_of, csrf_in, fire, fire_body, get, get_with, harness, harness_custom, location_of, login_body, login_csrf, post_form, post_login,
-    set_cookie_of, sign_in, without_tokens, Harness, Reply, Req, LIMITS, WALL_NOW,
+    session_value, set_cookie_of, sign_in, without_tokens, Harness, Reply, Req, LIMITS, WALL_NOW,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -856,11 +857,6 @@ async fn login_from(rig: &Harness, source: u8, cookies: Vec<String>, username: &
         },
     )
     .await
-}
-
-
-fn session_value(reply: &Reply) -> Result<String, TestError> {
-    Ok(cookie_value_of(&set_cookie_of(reply, "__Host-ostyr_session").ok_or("no session cookie")?).ok_or("no value")?)
 }
 
 
@@ -3248,5 +3244,17 @@ fn a_token_holding_a_forbidden_text_is_blanked_before_the_scan() -> TestResult {
         "{cleaned}"
     );
     assert!(cleaned.contains("<p>x</p>"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_sign_in_without_a_cookie_names_what_came_instead() -> TestResult {
+    let throttled = harness_custom(Mode::Normal, os_random, WebLimits { login_max: 0, ..LIMITS }).await?;
+    let held = sign_in(&throttled).await.err().map(|error| error.to_string());
+    assert_eq!(held.as_deref(), Some("no session cookie: status 429, refusal error_throttled"));
+    let refused = post_login(&harness(Mode::Normal).await?, "broken", "secret").await?;
+    let failed = session_value(&refused).err().map(|error| error.to_string());
+    assert_eq!(failed.as_deref(), Some("no session cookie: status 502, refusal error_unavailable"));
     Ok(())
 }

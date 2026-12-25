@@ -45,6 +45,9 @@ pub const DEFAULT_MAX_SERIES_PER_TENANT: usize = 100_000;
 pub const DEFAULT_MAX_VALUES_PER_LABEL: usize = 10_000;
 
 
+pub const DEFAULT_MAX_MOUNTS_PER_HOST: usize = 128;
+
+
 pub const DEFAULT_MAX_LABEL_KEYS_PER_TENANT: usize = 1_000;
 
 
@@ -80,6 +83,7 @@ pub struct Limits {
     pub max_buckets: usize,
     pub max_series_per_tenant: usize,
     pub max_values_per_label: usize,
+    pub max_mounts_per_host: usize,
     pub max_label_keys_per_tenant: usize,
     pub max_state_bytes_per_tenant: usize,
     pub max_batch_rows: usize,
@@ -106,6 +110,7 @@ impl Default for Limits {
             max_buckets: DEFAULT_MAX_BUCKETS,
             max_series_per_tenant: DEFAULT_MAX_SERIES_PER_TENANT,
             max_values_per_label: DEFAULT_MAX_VALUES_PER_LABEL,
+            max_mounts_per_host: DEFAULT_MAX_MOUNTS_PER_HOST,
             max_label_keys_per_tenant: DEFAULT_MAX_LABEL_KEYS_PER_TENANT,
             max_state_bytes_per_tenant: DEFAULT_MAX_STATE_BYTES_PER_TENANT,
             max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
@@ -161,6 +166,7 @@ pub enum DropReason {
     UnsupportedExponentialHistogram,
     UnsupportedSummary,
     SeriesCap,
+    HostValueCap,
     LabelValueCap,
     LabelKeyCap,
     StateBytesCap,
@@ -228,6 +234,14 @@ pub struct HostCaller<'a> {
 }
 
 
+/// The mount name of a host point, with the agent id of the certificate that sent it: what the cap of each machine counts.
+#[derive(Clone, Copy, Debug)]
+pub struct HostMount<'a> {
+    pub agent_id: &'a str,
+    pub name: &'a str,
+}
+
+
 /// One host metric: its OpenTelemetry name, unit, kind, whether it is monotonic and whether its value is a ratio in 0..1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -265,6 +279,7 @@ impl Display for DropReason {
             Self::UnsupportedExponentialHistogram => "unsupported_exponential_histogram",
             Self::UnsupportedSummary => "unsupported_summary",
             Self::SeriesCap => "series_cap",
+            Self::HostValueCap => "host_value_cap",
             Self::LabelValueCap => "label_value_cap",
             Self::LabelKeyCap => "label_key_cap",
             Self::StateBytesCap => "state_bytes_cap",

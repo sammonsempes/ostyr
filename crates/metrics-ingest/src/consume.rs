@@ -1,8 +1,8 @@
 use crate::agent_writer::{log_cycle, offer_agent, sync_front, CmdbFront, Offer};
-use crate::cardinality::CardinalityState;
+use crate::cardinality::{due_tenant_caps, host_warn_due, log_tenant_caps, CardinalityState};
 use crate::consumer_settings::{metrics_view, Engines, MAX_METRICS_BATCH_MESSAGES};
 use crate::heartbeat::{pulse_once, Beating, Pulse};
-use crate::host::{classify_event, host_rows};
+use crate::host::{capped_label, classify_event, host_rows};
 use crate::insert::{encode_rows, insert_batches, Batch, EncodeError, InsertError, RefusedRow};
 use crate::model::{DropReason, HostCaller, Refusal};
 use crate::send::clickhouse_sender;
@@ -78,6 +78,7 @@ pub struct Scope<'a> {
     pub wiring: &'a Wiring,
     pub ingest: &'a IngestSettings,
     pub metrics: &'a MetricsSettings,
+    pub now_nanos: u64,
 }
 
 
@@ -148,6 +149,19 @@ pub fn identify<'a>(delivery: &'a Delivery, tenant: &str, max_agent_bytes: usize
 }
 
 
+/// Told at most once an hour: the machine at its own cap by its agent id, a tenant's cap by its label; never a mount name.
+pub fn warn_caps(scope: &Scope, state: &mut CardinalityState, caller: &HostCaller, dropped: &Dropped) {
+    let host = caller.agent_id;
+    let tenant = caller.tenant;
+    if dropped.contains_key(&DropReason::HostValueCap) && host_warn_due(state, tenant, host, scope.now_nanos) {
+        let cap = scope.metrics.limits.max_mounts_per_host;
+        warn!(tenant, host, cap, "machine at its cap of mount names, new ones refused until the restart");
+    }
+    let label = capped_label(state, caller, &scope.metrics.limits);
+    log_tenant_caps(tenant, &due_tenant_caps(state, tenant, dropped, Some(label), scope.now_nanos));
+}
+
+
 pub fn build_rows(scope: &Scope, state: &mut CardinalityState, gather: &mut Gather, (delivery, tenant, agent, stored): (&Delivery, &str, &str, u64)) {
     let caller = HostCaller {
         tenant,
@@ -155,6 +169,7 @@ pub fn build_rows(scope: &Scope, state: &mut CardinalityState, gather: &mut Gath
         received_nanos: stored,
     };
     let outcome = host_rows(&delivery.payload, &caller, &scope.metrics.limits, state);
+    warn_caps(scope, state, &caller, &outcome.dropped);
     add_dropped(&mut gather.dropped, &outcome.dropped);
     match outcome.refusal {
         Some(refusal) => {
@@ -264,6 +279,7 @@ pub fn run_cycle(
         wiring: &*wiring,
         ingest,
         metrics,
+        now_nanos,
     };
     let mut gather = Gather::default();
     deliveries

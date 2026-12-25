@@ -5,9 +5,7 @@ use site_collector::model::{BucketLimits, CollectorConfig, DropReason, Outcome, 
 use site_collector::process::process_datagram;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
-
-
-const YEAR: i32 = 2003;
+use time::OffsetDateTime;
 
 
 const RATE: u64 = 100;
@@ -40,13 +38,13 @@ fn outcomes_are_counted_per_source() -> TestResult {
         max_sources: MAX_SOURCES,
     };
     let mut state = new_collector(config)?;
-    let accepted = process_datagram(&mut state, source, LINE.as_bytes(), 0, YEAR);
+    let accepted = process_datagram(&mut state, source, LINE.as_bytes(), 0, OffsetDateTime::UNIX_EPOCH);
     assert!(matches!(accepted, Outcome::Accepted(ref record) if record.message == "hello"));
-    let malformed = process_datagram(&mut state, source, b"garbage", 0, YEAR);
+    let malformed = process_datagram(&mut state, source, b"garbage", 0, OffsetDateTime::UNIX_EPOCH);
     assert!(matches!(malformed, Outcome::Malformed(ParseError::Malformed)));
     let oversized = vec![b'a'; MAX_MESSAGE_BYTES + 1];
     assert_eq!(
-        process_datagram(&mut state, source, &oversized, 0, YEAR),
+        process_datagram(&mut state, source, &oversized, 0, OffsetDateTime::UNIX_EPOCH),
         Outcome::Dropped(DropReason::TooLarge)
     );
     let counters = source_counters(&state, &source).ok_or("tracked")?;
