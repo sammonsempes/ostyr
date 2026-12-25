@@ -154,13 +154,62 @@ The package's rule `/etc/logrotate.d/suricata` copies and truncates `eve.json`: 
 
 ## Decoy files (R01F3B)
 
+A bundle install plants three decoys, each root:root 0600 with fixed fake content: `/root/.aws/credentials`, `/root/.ssh/id_ed25519_backup` and `/root/passwords.kdbx` (their directories are created 0700 when absent). A decoy is created only when its path is absent; a symlink, a symlinked directory, an existing file that is not an earlier decoy, or a missing or unsafe `/root` is named ("decoy skipped (reason): path") and left untouched, and is not listed. The installer never opens a decoy (it only `stat`s it, then links a new file into place), so a rerun raises no alert and changes nothing. `linux.yaml` lists the decoys it holds under `exec_probe.decoys`; the rule `decoy-file-opened` in the platform's `detection-rules.yaml` raises a high alert on the probe's decoy flag. `install.sh` carries over an operator's `exec_probe.decoys` block and the whole `suricata` section of an existing `linux.yaml`.
+
+A decoy is a trap: nothing on the machine needs it, so whoever opens it is looking for passwords. The names are public (they are in this repository): an intruder who knows Ostyr avoids them.
+
+### Leave the decoys out of your backups
+
+A backup of `/root` opens the decoys: up to three high alerts (one for each file), each night for a `tar` that runs each night. A program that reads only new and changed files, such as `restic`, sends them at its first run. An alert does not name the program that opened the file, so no exception for a backup program can be written: the files must stay out of the backup. `install.sh` ends with the list of the decoys in place, also when it is run again. Nothing is lost: their content is fake.
+
+Copy the options for your program and for the way it is started. Leave out only the files that `install.sh` listed: a path it did not list may be a file of yours. Always write the whole path as below: a name alone, such as `credentials`, would also leave your real files of that name out of the backup.
+
+`tar` of `/`, or of `/root` named as `/root`:
+
+    tar --anchored --exclude=/root/.aws/credentials --exclude=/root/.ssh/id_ed25519_backup --exclude=/root/passwords.kdbx -czf /srv/backup.tar.gz /etc /root
+
+`tar`, started from `/` (`-C /`), `/root` named as `root`:
+
+    tar --anchored --exclude=root/.aws/credentials --exclude=root/.ssh/id_ed25519_backup --exclude=root/passwords.kdbx -czf /srv/backup.tar.gz -C / etc root
+
+`tar`, started from `/root` (`-C /root`):
+
+    tar --anchored --exclude=./.aws/credentials --exclude=./.ssh/id_ed25519_backup --exclude=./passwords.kdbx -czf /srv/root.tar.gz -C /root .
+
+`rsync` of `/`, or of `/root` without a slash at the end:
+
+    rsync -a --exclude=/root/.aws/credentials --exclude=/root/.ssh/id_ed25519_backup --exclude=/root/passwords.kdbx /etc /root /srv/backup/
+
+`rsync` of `/root/`, with a slash at the end:
+
+    rsync -a --exclude=/.aws/credentials --exclude=/.ssh/id_ed25519_backup --exclude=/passwords.kdbx /root/ /srv/root/
+
+`restic`, whatever the directory it is started from:
+
+    restic backup --exclude=/root/.aws/credentials --exclude=/root/.ssh/id_ed25519_backup --exclude=/root/passwords.kdbx /etc /root
+
+`borg`, `/root` named as `/root` or, from `/`, as `root`:
+
+    borg create --exclude=pf:/root/.aws/credentials --exclude=pf:/root/.ssh/id_ed25519_backup --exclude=pf:/root/passwords.kdbx /srv/borg::{now} /etc /root
+
+`borg`, started from `/root`:
+
+    cd /root && borg create --exclude=pf:.aws/credentials --exclude=pf:.ssh/id_ed25519_backup --exclude=pf:passwords.kdbx /srv/borg::{now} .
+
+- **Check it once**: run the backup, wait two minutes, and look at `/alerts`: no new `Decoy file opened seen`.
+- **`cp -a` has no such option** and opens every file: use `rsync`. An image of the whole disk (a snapshot of the virtual machine, `dd`) opens no file and sends nothing.
+- **Anything else that reads every file of `/root` sends the same alerts**: `grep -r`, an antivirus, a container that has `/root` mounted. `ls`, `find` by name, `chown` and `chmod` open nothing.
+- **What it costs**: an intruder who can read your backup script learns the names of the decoys.
+- **No decoys at all**: under `exec_probe:` in `/etc/ostyr/linux.yaml`, replace the list by the line `  decoys: []` (two spaces first; the agent applies it without a restart, within a minute), then delete the files with the commands of `docs/quickstart.md`, section 6. A later `install.sh` keeps your setting: it puts the files back, but opening them sends nothing, and it does not list them.
+- **A decoy of your own**: add its path to that list. The file must belong to root, in directories of root that nobody else can write. Keep our three lines: your list is kept as it is.
+
+Tests: `tests/bundle-test.sh` (`ONLY="decoys:"` runs the decoy checks alone).
+
 ## Docker container logs (R01CL5)
 
 `sudo deploy/agent-linux/docker-logs.sh [--containers-dir <abs path>]` (root, after `install.sh` with a bundle) turns the agent's `docker_logs` section on in `/etc/ostyr/linux.yaml` when Docker's `json-file` directory exists (default `/var/lib/docker/containers`; another data root is the flag: an absolute path of `[A-Za-z0-9._/-]`, no `..`, no component starting with `-`). It refuses by name, writing nothing, when the directory is missing. It appends `docker_logs: {enabled: true, containers_dir: <path>}` when the file has no `docker_logs` key (plain or quoted); an operator's section is kept as it is. The agent applies it by live reload, no restart. One `flock` on `/run/ostyr-docker-logs/lock` (0700 root) serialises runs; a rerun changes nothing. It never touches `/etc/docker/daemon.json` and never switches a log driver.
 
 Privacy: once on, the `message` of every container's log is collected as an event. Every run says so. To switch it off set `docker_logs.enabled: false` in `/etc/ostyr/linux.yaml` (applied on SIGHUP or live reload). A later `install.sh` with a bundle carries the `docker_logs` section over byte for byte. Tests (by hand, as root): `tests/docker-logs-test.sh` and `tests/docker-logs-test.sh mutants`.
-
-A bundle install plants three decoys, each root:root 0600 with fixed fake content: `/root/.aws/credentials`, `/root/.ssh/id_ed25519_backup` and `/root/passwords.kdbx` (their directories are created 0700 when absent). A decoy is created only when its path is absent; a symlink, a symlinked directory, an existing file that is not an earlier decoy, or a missing or unsafe `/root` is named ("decoy skipped (reason): path") and left untouched, and is not listed. The installer never opens a decoy (it only `stat`s it, then links a new file into place), so a rerun raises no alert and changes nothing. `linux.yaml` lists the decoys it holds under `exec_probe.decoys`; the rule `decoy-file-opened` in the platform's `detection-rules.yaml` raises a high alert on the probe's decoy flag. `install.sh` carries over an operator's `exec_probe.decoys` block and the whole `suricata` section of an existing `linux.yaml`. Tests: `tests/bundle-test.sh` (`ONLY="decoys:"` runs the decoy checks alone).
 
 ## File integrity (R01FM2, R01FM3, optional)
 
