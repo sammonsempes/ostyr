@@ -819,7 +819,7 @@ expect "mutant: two keys swapped in install.sh is caught" keys_mutant_is_caught 
 
 readonly RELEASE_SOURCE="$REPO_DIR/crates/agent-command/src/release.rs"
 readonly STAGE_SOURCE="$REPO_DIR/crates/agent-linux/src/update_stage.rs"
-readonly RELEASE_OPTIONS='[--restart-running] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop'
+readonly RELEASE_OPTIONS='[--restart-running] [--reset-settings] [--release-keys <file> --release-keys-digest <64 lowercase hex>] [--with-remote-desktop'
 
 script_value() {
     (eval "$(grep "^readonly $2=" "$1")" && declare -n value="$2" && printf '%s\n' "${value[@]}")
