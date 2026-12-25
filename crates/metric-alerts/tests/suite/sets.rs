@@ -166,11 +166,11 @@ const KEPT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.')
 
 
 #[derive(Clone)]
-struct Row {
-    tenant: String,
-    labels: Labels,
-    ts: u64,
-    value: f64,
+pub struct Row {
+    pub tenant: String,
+    pub labels: Labels,
+    pub ts: u64,
+    pub value: f64,
 }
 
 
@@ -185,7 +185,7 @@ struct Bench {
 }
 
 
-fn sample(host: &str, mount: &str, ts: u64, value: f64) -> Row {
+pub fn sample(host: &str, mount: &str, ts: u64, value: f64) -> Row {
     Row {
         tenant: "a".to_owned(),
         labels: [("host.id", host), ("mountpoint", mount)]
@@ -256,7 +256,7 @@ fn left_out(query: &SetQuery) -> Vec<(usize, String)> {
 
 
 /// Answers as ClickHouse answers the two queries: grouped, ordered, cut in the order of the `LIMIT` lines, then written and read as text.
-fn clickhouse(rows: &[Row], query: &SetQuery) -> SetResult {
+pub fn clickhouse(rows: &[Row], query: &SetQuery) -> SetResult {
     let names: Vec<String> = (0..query.label_columns).map(|index| param(query, &format!("set_name_{index}"))).collect();
     let (tenant, from, to) = (param(query, "tenant"), seconds(query, "from")?, seconds(query, "to")?);
     let step = if query.query.table == MetricsTable::Hour { HOUR } else { MINUTE };

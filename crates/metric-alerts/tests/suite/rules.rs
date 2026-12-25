@@ -98,7 +98,7 @@ fn full_rule_is_parsed() -> TestResult {
 fn rate_and_absence_conditions_are_parsed() -> TestResult {
     let text = file(&[
         rule("a", "{kind: rate, direction: above, threshold: 2}", ""),
-        rule("b", "{kind: absence, interval: 60}", ""),
+        rule("b", "{kind: absence, interval: 20}", ""),
     ]);
     assert_eq!(parse(&text)?, TWO_RULES);
     Ok(())

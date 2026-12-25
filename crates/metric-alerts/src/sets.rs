@@ -309,9 +309,14 @@ pub fn cut_sets(listed: impl Iterator<Item = Vec<String>>) -> SetCut {
 
 /// The labels of the alert of each passed bound: one names each machine over its own, one names none for the rule.
 pub fn not_watched_labels(cut: &SetCut) -> Vec<Labels> {
-    let some = Labels::from([(NOT_WATCHED_LABEL.to_owned(), NOT_WATCHED_SOME.to_owned())]);
     let named = cut.crowded.iter().map(|host| crowded_labels(host));
-    named.chain(cut.full.then_some(some)).collect()
+    named.chain(cut.full.then(passed_labels)).collect()
+}
+
+
+/// The labels of the alert of the bound of a rule.
+pub fn passed_labels() -> Labels {
+    Labels::from([(NOT_WATCHED_LABEL.to_owned(), NOT_WATCHED_SOME.to_owned())])
 }
 
 

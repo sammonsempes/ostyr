@@ -1,5 +1,6 @@
 use crate::baseline::season_seconds;
 use crate::error::RuleError;
+use crate::evaluate::ABSENCE_INTERVALS;
 use crate::hourly::RULE_FAILING_ID;
 use crate::model::{Capacity, Condition, Direction, Rule, RuleFile};
 use crate::round::MAX_ROUND_STATES;
@@ -124,6 +125,10 @@ pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
         ("for", rule.hold_for <= MAX_DURATION_SECONDS),
         ("close_after", rule.close_after <= MAX_DURATION_SECONDS),
         ("condition", condition_ok(&rule.condition)),
+        (
+            "close_after: at least 3 intervals with an absence condition",
+            lasts_an_absence(&rule.condition, rule.close_after),
+        ),
     ];
     let broken = checks.iter().find(|check| !check.1).map(|check| check.0);
     broken
@@ -142,6 +147,15 @@ pub fn validate_rule(file: &str, rule: &Rule) -> Result<(), RuleError> {
         rule: rule.id.clone(),
         bytes,
     })
+}
+
+
+/// A shorter `close_after` would close the alert of a silent machine on one last point.
+pub fn lasts_an_absence(condition: &Condition, close_after: u64) -> bool {
+    match condition {
+        Condition::Absence { interval } => close_after >= ABSENCE_INTERVALS.saturating_mul(*interval),
+        _ => true,
+    }
 }
 
 

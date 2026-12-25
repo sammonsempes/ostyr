@@ -11,3 +11,11 @@ pub type Told = Vec<(u64, String)>;
 
 /// The tenant, the title and the start of every alert.
 pub type Alerted = BTreeSet<(String, String, u64)>;
+
+
+/// A triage row: its status, its actor and its note.
+pub type Written = (String, String, String);
+
+
+/// An alert: the seconds from the start of the test to its start, its title, and the actor and status of its triage.
+pub type Closing = (u64, String, String);

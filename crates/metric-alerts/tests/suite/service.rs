@@ -652,10 +652,10 @@ async fn a_stop_already_set_runs_no_tenant_and_sends_no_query() -> TestResult {
 
 
 /// A rule that watches for silent machines, and the two kinds next to it that take any pause.
-const FLEET_RULES: &str = "rules:\n  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+const FLEET_RULES: &str = "rules:\n  - id: down\n    metric: m\n    for_each: [host.id]\n    condition: {kind: absence, interval: 60}\n    close_after: 180\n    severity: high\n    runbook: r\n";
 
 
-const OTHER_RULES: &str = "rules:\n  - id: gone\n    metric: m\n    condition: {kind: absence, interval: 60}\n    close_after: 60\n    severity: high\n    runbook: r\n  - id: level\n    metric: m\n    for_each: [host.id]\n    condition: {kind: threshold, direction: above, threshold: 90}\n    close_after: 60\n    severity: high\n    runbook: r\n";
+const OTHER_RULES: &str = "rules:\n  - id: gone\n    metric: m\n    condition: {kind: absence, interval: 60}\n    close_after: 180\n    severity: high\n    runbook: r\n  - id: level\n    metric: m\n    for_each: [host.id]\n    condition: {kind: threshold, direction: above, threshold: 90}\n    close_after: 60\n    severity: high\n    runbook: r\n";
 
 
 const OVER_FLEET_PAUSE: u64 = 61;

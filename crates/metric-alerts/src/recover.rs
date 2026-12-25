@@ -65,12 +65,17 @@ pub fn fits(since: Timestamp) -> bool {
 }
 
 
-/// The breach start a stored alert records for this rule and series; `None` unless its event ids name the rule and the series and `since` is in `[0, now]` and fits.
 pub fn since_of(rule: &Rule, key: &str, events: &str, now: Timestamp) -> Option<Timestamp> {
+    named_since(&rule.id, key, events, now)
+}
+
+
+/// The breach start a stored alert records for this rule id and series; `None` unless its event ids name both and `since` is in `[0, latest]` and fits.
+pub fn named_since(rule_id: &str, key: &str, events: &str, latest: Timestamp) -> Option<Timestamp> {
     let event_ids: Vec<String> = serde_json::from_str(events).ok()?;
     let has = |wanted: String| event_ids.contains(&wanted);
     let since: Timestamp = event_ids.iter().find_map(|id| id.strip_prefix(SINCE_PREFIX))?.parse().ok()?;
-    (has(format!("{RULE_PREFIX}{}", rule.id)) && has(format!("{SERIES_PREFIX}{key}")) && since <= now && fits(since)).then_some(since)
+    (has(format!("{RULE_PREFIX}{rule_id}")) && has(format!("{SERIES_PREFIX}{key}")) && since <= latest && fits(since)).then_some(since)
 }
 
 

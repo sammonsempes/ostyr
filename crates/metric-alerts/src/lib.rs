@@ -2,6 +2,7 @@
 
 pub mod alerting;
 pub mod baseline;
+pub mod close;
 pub mod error;
 pub mod evaluate;
 pub mod fetch;
@@ -12,6 +13,7 @@ pub mod forecast;
 pub mod hourly;
 pub mod model;
 pub mod query;
+pub mod quiet;
 pub mod recover;
 pub mod round;
 pub mod rules;
