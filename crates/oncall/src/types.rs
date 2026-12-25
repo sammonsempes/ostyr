@@ -119,3 +119,7 @@ pub type FreeFn = fn(&std::path::Path) -> Result<u64, crate::error::FileFault>;
 
 /// The records of the stack watch, by service name, reserved name, or disk or file name in parentheses.
 pub type StackRecords = std::collections::BTreeMap<String, crate::stack_model::ServiceRecord>;
+
+
+/// The English text, then the French one.
+pub type Both = (&'static str, &'static str);

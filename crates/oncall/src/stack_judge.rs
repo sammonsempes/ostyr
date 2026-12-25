@@ -34,6 +34,12 @@ pub fn serving(container: &Container) -> bool {
 }
 
 
+/// A restart loop reads `restarting` or `running`; an exited container starts again only by hand.
+pub fn is_stopped(container: &Container) -> bool {
+    matches!(container.state, ContainerState::Created | ContainerState::Exited | ContainerState::Dead)
+}
+
+
 pub fn is_recorded(record: &ServiceRecord, container: &Container) -> bool {
     record.container.as_ref() == Some(&container.id)
 }
@@ -77,7 +83,7 @@ pub fn read_service(name: &str, lines: &[&Container], record: &ServiceRecord) ->
             record: take_container(record, lines, container),
             bad: !serving(container) || (is_recorded(record, container) && container.restarts > record.restarts),
             unhealthy: container.state == ContainerState::Running && container.health == Health::Unhealthy,
-            cause: Cause::NotSteady,
+            cause: if is_stopped(container) { Cause::Stopped } else { Cause::NotSteady },
         },
         None => Reading {
             name: name.to_string(),

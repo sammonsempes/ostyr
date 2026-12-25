@@ -154,6 +154,7 @@ pub fn read_watch_settings(path: &Path) -> Result<StackSettings, StackError> {
 pub fn changed_fields(before: &StackSettings, after: &StackSettings) -> Vec<&'static str> {
     [
         ("expected", before.expected != after.expected),
+        ("language", before.language != after.language),
         ("ignored", before.ignored != after.ignored),
         ("unhealthy_after_seconds", before.unhealthy_after_seconds != after.unhealthy_after_seconds),
         (

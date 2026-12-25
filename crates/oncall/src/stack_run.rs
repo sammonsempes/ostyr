@@ -219,7 +219,7 @@ pub fn run_watch(
         files: read_files(&settings.files, wall()),
     };
     let judged = judge(&state.records, &view, &settings, now);
-    let due = message(&judged.problems, &judged.recovered, !state.started_sent);
+    let due = message(&judged.problems, &judged.recovered, !state.started_sent, settings.language);
     let transport = watch_transport(webhook_dir, &settings);
     let webhook = check_webhook(&transport);
     let to_send = due.as_ref().filter(|_| webhook.is_ok() && may_try(&state, now));

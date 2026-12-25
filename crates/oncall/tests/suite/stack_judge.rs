@@ -196,24 +196,32 @@ fn unhealthy_is_reported_at_600_seconds() -> TestResult {
 
 #[test]
 fn a_container_that_does_not_run_is_told_by_the_long_rule() -> TestResult {
-    ["paused unhealthy", "exited unhealthy", "restarting unhealthy"]
-        .iter()
-        .try_for_each(|status| -> TestResult {
-            let mut records = StackRecords::new();
-            tick(&mut records, container(1, status, 0, "web"), BOOT);
-            assert!(
-                is_quiet(&tick(&mut records, container(1, status, 0, "web"), BOOT + UNHEALTHY_AFTER)),
-                "{status}"
-            );
-            assert!(is_quiet(&tick(
-                &mut records,
-                container(1, status, 0, "web"),
-                BOOT + NOT_SERVING_AFTER - 1
-            )));
-            let judged = tick(&mut records, container(1, status, 0, "web"), BOOT + NOT_SERVING_AFTER);
-            assert_eq!(judged.problems, vec![problem("web", Cause::NotSteady, NOT_SERVING_AFTER, 0)]);
-            Ok(())
-        })
+    [
+        "paused unhealthy",
+        "restarting unhealthy",
+        "created none",
+        "exited unhealthy",
+        "dead unhealthy",
+    ]
+    .iter()
+    .try_for_each(|status| -> TestResult {
+        let mut records = StackRecords::new();
+        tick(&mut records, container(1, status, 0, "web"), BOOT);
+        assert!(
+            is_quiet(&tick(&mut records, container(1, status, 0, "web"), BOOT + UNHEALTHY_AFTER)),
+            "{status}"
+        );
+        assert!(is_quiet(&tick(
+            &mut records,
+            container(1, status, 0, "web"),
+            BOOT + NOT_SERVING_AFTER - 1
+        )));
+        let judged = tick(&mut records, container(1, status, 0, "web"), BOOT + NOT_SERVING_AFTER);
+        let ended = ["created", "exited", "dead"].iter().any(|state| status.starts_with(state));
+        let cause = if ended { Cause::Stopped } else { Cause::NotSteady };
+        assert_eq!(judged.problems, vec![problem("web", cause, NOT_SERVING_AFTER, 0)], "{status}");
+        Ok(())
+    })
 }
 
 

@@ -1,7 +1,7 @@
 use super::{
     at, bodies, containers, disk_list, id, is_accepted, last_body, line, logged, path_of, put, record, sent, started, state, store_state, text_of,
-    tick, Host, BOOT, COMPLETE, EXECUTABLES, FAILED, LAST_LINE, MARKER, MAX_FREE, MIN_FREE, NOT_SENT, NO_WEBHOOK, REPEAT_AFTER, SETTINGS,
-    SETTLED_AFTER, SHORT_LIMIT, TICK, UNHEALTHY_AFTER,
+    tick, Host, BOOT, COMPLETE, EXECUTABLES, FAILED, MARKER, MAX_FREE, MIN_FREE, NOT_SENT, NO_WEBHOOK, REPEAT_AFTER, SETTINGS, SETTLED_AFTER,
+    SHORT_LIMIT, TICK, UNHEALTHY_AFTER,
 };
 use crate::private::write_private;
 use crate::types::TestResult;
@@ -554,8 +554,8 @@ fn a_message_that_leaves_in_the_run_of_the_restart_is_not_sent_again() -> TestRe
     assert_eq!(
         bodies(&host)?,
         [
-            format!("\\(events\\): may not be stored since the disk was full, for 10 min{LAST_LINE}"),
-            String::from("\\(events\\): healthy again"),
+            String::from("Events may not be stored since the disk was full \\(10 min\\)"),
+            String::from("nats was restarted: events are stored again"),
         ]
     );
     Ok(())
@@ -674,7 +674,7 @@ fn the_events_are_told_after_ten_minutes_with_or_without_docker() -> TestResult 
         tick(&host, BOOT + UNHEALTHY_AFTER - 1)?;
         assert!(sent(&host)?.is_empty());
         minutes(&host, BOOT + UNHEALTHY_AFTER, BOOT + HOUR)?;
-        let events = "\\(events\\): may not be stored since the disk was full, for 10 min";
+        let events = "Events may not be stored since the disk was full \\(10 min\\)";
         assert_eq!(bodies(&host)?.iter().filter(|body| body.contains(events)).count(), 1);
         assert_eq!(sent(&host)?.len(), 1);
         Ok(())
@@ -689,8 +689,9 @@ fn a_nats_left_stopped_has_its_own_text() -> TestResult {
     let host = stopped_by_a_restart()?;
     free(&host, 0)?;
     tick(&host, BOOT + UNHEALTHY_AFTER)?;
-    let text = "\\(events\\): nats is stopped, its restart did not work; a start is tried every minute once the disk has 3 GiB free \\(10 min\\)";
-    assert_eq!(last_body(&host)?, format!("{text}{LAST_LINE}"));
+    let text = "Events are not stored: nats is stopped and its restart did not work\\. \
+                Ostyr tries to start it every minute once the disk has 3 GiB free \\(10 min\\)";
+    assert_eq!(last_body(&host)?, text);
     Ok(())
 }
 

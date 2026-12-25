@@ -11,6 +11,7 @@ use oncall::outage::{new_memory, Absence, ChannelMemory};
 use oncall::render::render;
 use oncall::settings::TransportSettings;
 use oncall::types::SendFn;
+use oncall::words::{word, Text};
 use std::fs::{read_to_string, OpenOptions};
 use std::io::{ErrorKind, Write};
 
@@ -689,7 +690,10 @@ fn every_kind_of_channel_shows_the_whole_sentence_behind_the_longest_tenant() ->
             target: "https://localhost/hook".to_owned(),
             secret_file: None,
         };
-        let message = render(&late_notice(&tenant, &facts, language), &channel)?;
+        let notice = late_notice(&tenant, &facts, language);
+        assert_eq!((notice.language, notice.name.as_str()), (language, word(Text::LateTitle, language)));
+        assert!(!notice.name.is_empty());
+        let message = render(&notice, &channel)?;
         assert!(message.body.replace('\\', "").contains(&sentence), "{kind:?}: {}", message.body);
         assert!(!message.body.contains("label") && !message.body.contains("annotation"), "{kind:?}");
     }

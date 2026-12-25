@@ -1,6 +1,7 @@
 use crate::error::FileFault;
 use crate::limits::{NOT_SERVING_AFTER_SECONDS, REPEAT_AFTER_SECONDS, SETTLED_AFTER_SECONDS, UNHEALTHY_AFTER_SECONDS};
 use crate::types::{FreeFn, StackRecords};
+use alert_meanings::model::Language;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -120,6 +121,9 @@ pub struct StackView {
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
     pub expected: Vec<String>,
+    /// Not written when it is the default: an older binary put back still reads the state.
+    #[serde(default, skip_serializing_if = "is_english")]
+    pub language: Language,
     pub ignored: Vec<String>,
     pub unhealthy_after_seconds: u64,
     pub not_serving_after_seconds: u64,
@@ -139,10 +143,16 @@ pub struct StackSettings {
 }
 
 
+pub fn is_english(language: &Language) -> bool {
+    *language == Language::English
+}
+
+
 impl Default for StackSettings {
     fn default() -> Self {
         Self {
             expected: Vec::new(),
+            language: Language::English,
             ignored: Vec::new(),
             unhealthy_after_seconds: UNHEALTHY_AFTER_SECONDS,
             not_serving_after_seconds: NOT_SERVING_AFTER_SECONDS,
@@ -177,6 +187,8 @@ pub struct ServiceRecord {
 pub enum Cause {
     Unhealthy,
     NotSteady,
+    /// Its container is there and does not run: a person stopped it, or Docker does not start it again.
+    Stopped,
     NoContainer,
     DockerUnread,
     LinesRefused,

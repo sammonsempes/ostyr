@@ -44,6 +44,7 @@ pub mod stack_read;
 pub mod stack_run;
 pub mod stack_settings;
 pub mod stack_state;
+pub mod stack_words;
 pub mod store;
 pub mod transport;
 pub mod types;
