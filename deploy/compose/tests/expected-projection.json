@@ -895,6 +895,7 @@
       "security_opt": [
         "no-new-privileges:true"
       ],
+      "stop_grace_period": "1m0s",
       "tmpfs": [
         "/run/ostyr-heartbeat:uid=65526,gid=65526,mode=0700,size=64k"
       ],
