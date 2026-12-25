@@ -729,6 +729,12 @@ oncall_stop_grace_is_the_statement_bound() {
     [[ "$(stop_grace_seconds oncall)" == "$((statement + STOP_MARGIN_SECONDS))" ]]
 }
 
+detection_stop_grace_is_the_statement_bound() {
+    local statement
+    statement="$(bus_number "$CONFIG_DIR/detection.yaml" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" || return 1
+    [[ "$(stop_grace_seconds detection)" == "$((statement + STOP_MARGIN_SECONDS))" ]]
+}
+
 hunt_files_are_pinned() {
     local module_tenant expected
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
@@ -4215,6 +4221,7 @@ expect "no webhook secret sits under config" oncall_secret_is_outside_config
 expect "init.sh refuses a full webhook URL or a malformed id and token, writes an empty, then the owner's 0400 file owned by 65520, and keeps it when unset" init_handles_the_discord_webhook
 expect "the hunt stop grace period is the stop bound of its shipped settings plus 30 seconds" hunt_stop_grace_is_the_stop_bound
 expect "the oncall stop grace period is the statement timeout plus 30 seconds" oncall_stop_grace_is_the_statement_bound
+expect "the detection stop grace period is the statement timeout plus 30 seconds" detection_stop_grace_is_the_statement_bound
 expect "the hunt and oncall settings files are exactly the shipped ones: module tenant, events user, own password files, no stat hunt or intel trigger, the heartbeat file on its own tmpfs" hunt_and_oncall_settings_are_pinned
 expect "the hunt ClickHouse deadline covers the largest shipped pack cost.max_seconds plus 5 seconds" hunt_timeout_covers_the_largest_pack_cost
 expect "the hunt packs directory holds byte copies of the two shipped ClickHouse example packs and nothing else" hunt_packs_are_the_shipped_examples

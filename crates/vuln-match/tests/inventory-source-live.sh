@@ -4,7 +4,8 @@
 # client VM against a scratch PostgreSQL database and a scratch ClickHouse database holding the real events table (siem-schema's compose DDL); a Debian
 # device's package run reaches findings and a KEV alert through `clickhouse:`, a device whose newest run is incomplete keeps its findings and is named in
 # `round incomplete`, a device left with no complete run is `stale`, a profile constraint is named `reader_profile_changed` and changes nothing, and the
-# source switches live from `dir:` to `clickhouse:` and back, each switch audited.
+# source switches live from `dir:` to `clickhouse:` and back, each switch audited. Runs stored with another date (`ostyr.sent_at`, R01SE9C) never replace a kept one:
+# seven devices, looked at twice; a binary from before R01SE9C fails on dev-a, dev-b, dev-d, dev-e and dev-f.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -24,7 +25,7 @@ owner="$(datastore_ssh "sudo grep '^POSTGRES_USER=' /etc/ostyr-lab/datastore.env
 datastore_ssh "sudo -u postgres createdb -O '$owner' '$database'"
 trap 'datastore_ssh "sudo -u postgres dropdb --if-exists $database" || true; rm -rf "$scratch"' EXIT
 
-(cd "$here" && cargo run -q -p siem-schema --example print_compose_schema) | awk '/CREATE TABLE IF NOT EXISTS `metric_samples`/{exit} {print}' | sed 's/;[[:space:]]*$//' >"$scratch/events.sql"
+(cd "$here" && cargo run -q -p siem-schema --example print_compose_schema) | awk '$0 == ";" {exit} {print}' >"$scratch/events.sql"
 python3 -I - "$scratch" <<'PY'
 import hashlib, sys, zipfile
 out = sys.argv[1]
@@ -204,6 +205,48 @@ check "dev-inc (only an incomplete run left) keeps its finding" "curl DSA-1" "$(
 check "dev-gone keeps its finding (absence is no scan)" "curl DSA-1" "$(open_of dev-gone)"
 check "dev-inc is named stale" "1" "$(last_line | grep -c 'stale=1 first="dev-inc"')"
 last_line
+
+echo "--- runs stored with another date (ostyr.sent_at): never before a kept one, never silent"
+far="$(date -u -d "@$(($(date +%s) - 3456000))" +'%F %T.123')"
+moved() { sed "s/}\$/,\"ostyr.sent_at\":\"${1:-$far}\"}/"; }
+installed_of() { sql "SELECT coalesce(string_agg(installed_version, ',' ORDER BY installed_version), '') FROM vuln_findings WHERE tenant = 'a' AND asset = '$1' AND resolved_micros IS NULL"; }
+run_of() {
+    summary "$1" "$2" "$3" 1 0
+    package "$1" "$2" "$3" curl "$4"
+}
+shared="$(ts 3600)"
+{
+    run_of dev-a "$(ts 3600)" 2 7.88.1-9
+    run_of dev-a "$(ts 10)" 1 7.88.1-8 | moved
+    run_of dev-b "$(ts 20)" 7 7.88.1-8 | moved
+    run_of dev-c "$(ts 7200)" 1 7.88.1-8
+    run_of dev-c "$(ts 3600)" 2 7.88.1-9
+    run_of dev-d "$(ts 7200)" 1 7.88.1-9
+    summary dev-d "$(ts 3600)" 2 1 1
+    run_of dev-d "$(ts 10)" 0 7.88.1-8 | moved
+    run_of dev-e "$shared" 5 7.88.1-9
+    package dev-e "$shared" 5 curl 7.88.1-8 | moved
+    summary dev-f "$shared" 6 1 0
+    package dev-f "$shared" 6 curl 7.88.1-8 | moved
+    run_of dev-g "$shared" 8 7.88.1-9 | moved "1970-01-01 00:00:00.000"
+} >"$work/rows3.jsonl"
+insert "$(cat "$work/rows3.jsonl")"
+for look in first second; do
+    before="$(rounds)"
+    wait_rounds "$((before + 2))"
+    check "$look look: dev-a keeps its run of an hour ago, not the old one that came late" "7.88.1-9" "$(installed_of dev-a)"
+    check "$look look: dev-b, moved runs only, is not scanned" "" "$(installed_of dev-b)"
+    check "$look look: dev-c, ordinary, has its newest run" "7.88.1-9" "$(installed_of dev-c)"
+    check "$look look: dev-d has its newest complete kept run" "7.88.1-9" "$(installed_of dev-d)"
+    check "$look look: dev-e, same date and run id, reads its kept package only" "7.88.1-9" "$(installed_of dev-e)"
+    check "$look look: dev-f, a kept summary over moved packages, reads none of them" "" "$(installed_of dev-f)"
+    check "$look look: dev-g, 1970-01-01 exactly, reads as kept" "7.88.1-9" "$(installed_of dev-g)"
+    check "$look look: dev-b alone is named newest_moved" "1" "$(last_line | grep -c 'newest_moved=1 first="dev-b"')"
+    check "$look look: dev-b and dev-inc are stale" "1" "$(last_line | grep -c '[=,]stale=2 first="dev-b"')"
+    check "$look look: dev-d and dev-inc are named newest_truncated" "1" "$(last_line | grep -c 'newest_truncated=2 first="dev-d"')"
+    check "$look look: dev-f is named count_mismatch" "1" "$(last_line | grep -c 'count_mismatch=1 first="dev-f"')"
+    last_line
+done
 
 echo "--- a profile constraint is named and changes nothing"
 write_settings "inventory_source: \"clickhouse:$work/reader_con.yaml\""

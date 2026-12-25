@@ -80,7 +80,7 @@ const CLEAN_NAMES: [&str; 19] = [
 ];
 
 
-const SUMMARY: &str = r#"{"out_agent":"dev1","out_devices":"1","out_summaries":"1","out_newest_outcome":"ok","out_newest_truncated":"0","out_newest_skipped":"0","out_newest_count":"1","out_newest_complete":"1","out_complete_rows":"1","out_stamp_ms":"1799999000123","out_run_id":"7","out_run_count":"1","out_platform":"debian","out_version":"12"}
+const SUMMARY: &str = r#"{"out_agent":"dev1","out_devices":"1","out_summaries":"1","out_newest_moved":"0","out_newest_outcome":"ok","out_newest_truncated":"0","out_newest_skipped":"0","out_newest_count":"1","out_newest_complete":"1","out_complete_rows":"1","out_stamp_ms":"1799999000123","out_run_id":"7","out_run_count":"1","out_platform":"debian","out_version":"12"}
 "#;
 
 

@@ -15,7 +15,7 @@ use crate::model::{KeyPaths, RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
 use crate::sign::os_random;
 use crate::token::open_verifier;
 use crate::types::{BindFn, BoxError, GateCell, RuntimeFn, ShutdownSignal, WatchHolder};
-use core_audit::log::{append_declared, continue_log, open_checked, AuditLog, SYSTEM_OPENER};
+use core_audit::log::{append_declared, continue_locked_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::error::{ConfigError, WatchError};
 use core_config::heartbeat::{check_heartbeat_path, remove_stale};
@@ -179,11 +179,11 @@ pub fn lock_audit(file: &File) -> Result<(), AppError> {
 
 
 /// Opens the audit log (the path judged on its handle), locks it and continues its chain; the second value keeps the lock.
-pub fn open_locked_log(path: &Path) -> Result<(AuditLog<File>, File), AppError> {
+pub fn open_locked_log(path: &Path, lock: fn(&File) -> Result<(), AppError>) -> Result<(AuditLog<File>, File), AppError> {
     let file = open_checked(path, &SYSTEM_OPENER)?;
-    lock_audit(&file)?;
+    lock(&file)?;
     let held = file.try_clone()?;
-    Ok((continue_log(file)?, held))
+    Ok((continue_locked_log(path, file)?, held))
 }
 
 
@@ -423,7 +423,7 @@ pub fn prepare_heartbeat(paths: &Paths, settings: &GateSettings) -> Result<(), A
 
 /// Opens the audit log under its lock, the settings, the relay key and the live engines; the first load must be valid.
 pub fn open_runtime(paths: &Paths, limits: Limits, bind: BindFn) -> Result<(Runtime, GateSettings), AppError> {
-    let (opened_log, audit_lock) = open_locked_log(&paths.audit)?;
+    let (opened_log, audit_lock) = open_locked_log(&paths.audit, lock_audit)?;
     let log = Arc::new(opened_log);
     let settings = read_settings(&paths.settings)?;
     validate_settings(&settings)?;

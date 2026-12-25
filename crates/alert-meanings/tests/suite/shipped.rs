@@ -61,12 +61,13 @@ const PRODUCERS: [&str; 17] = [
 
 
 /// The rule ids written in the code, by crate; one that ends with `.` or `:` is the start of ids that the code completes.
-const CODE_RULES: [(&str, &str); 30] = [
+const CODE_RULES: [(&str, &str); 32] = [
     ("ai-gateway", "ai.budget_80"),
     ("ai-gateway", "ai.budget_spent"),
     ("ai-gateway", "ai.budget_instructions_over_cap"),
     ("ai-gateway", "ai.budget_request_too_large"),
     ("alerts", "alerts.cap_reached"),
+    ("alerts", "alerts.share_reached"),
     ("cert-inventory", "cert.expiry"),
     ("cloud-cost", "cost.budget_threshold"),
     ("cloud-cost", "cost.abnormal_day"),
@@ -88,6 +89,7 @@ const CODE_RULES: [(&str, &str); 30] = [
     ("metric-alerts", "metric."),
     ("metric-alerts", "metric-alerts.rule_failing"),
     ("passkey-enrol", "enrol.credential_drift"),
+    ("passkey-enrol", "enrol.check_unavailable"),
     ("phishing-report", "phishing.reported"),
     ("phishing-report", "phishing.reported_unverified"),
     ("secret-scan", "secret."),
@@ -120,13 +122,14 @@ const MACHINE_WORDS: [&str; 4] = ["this machine", "this device", "cette machine"
 
 
 /// The only commands a text may give: each one shows something and changes nothing.
-const COMMANDS: [&str; 6] = [
+const COMMANDS: [&str; 7] = [
     "who",
     "top",
     "df -h",
     "getent passwd",
     "sudo docker ps",
     "sudo docker compose --profile passkey ps",
+    "sudo docker compose --profile passkey logs --tail 50 zitadel",
 ];
 
 
@@ -138,7 +141,8 @@ const SHOWN_WORDS: [&str; 4] = ["whoami", "unavailable", "unhealthy", "restartin
 
 
 /// The pages a text sends the reader to, by their key in the web pages.
-const PAGES: [(&str, &str, &str); 5] = [
+const PAGES: [(&str, &str, &str); 6] = [
+    ("nav_alerts", "Alerts", "Alertes"),
     ("nav_hosts", "Hosts", "Hôtes"),
     ("nav_events", "Events", "Événements"),
     ("nav_certs", "Certificates", "Certificats"),
@@ -457,11 +461,17 @@ fn a_text_says_this_machine_only_when_the_alert_carries_it() -> TestResult {
 }
 
 
+/// The numbers of a command of `COMMANDS` are not limits.
 #[test]
 fn no_text_repeats_a_number() -> TestResult {
     let table = meanings()?;
-    for (key, text, _) in all_texts(&table) {
-        assert!(!text.chars().any(char::is_numeric), "{key}: a limit is changed without this text: {text}");
+    for (key, text, marks) in all_texts(&table) {
+        let (quoted, rest) = split_quotes(text, marks);
+        let counted = quoted.into_iter().filter(|part| !COMMANDS.contains(part)).chain([rest.as_str()]);
+        assert!(
+            !counted.flat_map(str::chars).any(char::is_numeric),
+            "{key}: a limit is changed without this text: {text}"
+        );
     }
     Ok(())
 }

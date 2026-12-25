@@ -2,6 +2,7 @@ use crate::common::types::TestResult;
 use crate::own_tenant::{captured, inserted_and_logged, requested_and_logged};
 use serde_json::{json, Map, Value};
 use siem_ingest::clickhouse::{claim_of, render_rows, KeyClaim};
+use siem_ingest::dates::SENT_AT_COLUMN;
 use siem_ingest::dedup::insert_token;
 use siem_ingest::model::{ClaimCounts, Document, Identity, RepairCounts};
 use siem_ingest::parse::check_message;
@@ -19,6 +20,10 @@ const NOW: &str = r#""2026-12-24T10:00:00Z""#;
 
 
 const NOW_SECONDS: &str = "1798106400.0";
+
+
+/// The time of `NOW`: these events are received when they are sent.
+const RECEIVED_NANOS: u64 = 1_798_106_400_000_000_000;
 
 
 const REPAIR_LINE: &str = "event values put in the shape of the table";
@@ -53,7 +58,7 @@ fn admitted(text: &str) -> Result<Document, Box<dyn Error>> {
         timestamp,
         identity: Some(Identity {
             sequence: 1,
-            stored_nanos: 1,
+            stored_nanos: RECEIVED_NANOS,
         }),
         agent_id: None,
     })
@@ -232,7 +237,10 @@ fn the_time_written_is_the_time_judged_as_seconds_to_the_millisecond_before() ->
         (r#""1969-12-31T23:59:58.5Z""#, "", "-1.5"),
     ];
     cases.into_iter().try_for_each(|(text, extra, seconds)| {
-        let (row, found) = rendered(event_at(text, extra)?)?;
+        let (row, found) = rendered(Document {
+            identity: None,
+            ..event_at(text, extra)?
+        })?;
         assert_eq!(written(&row, "@timestamp"), Some(seconds.to_owned()), "{text}");
         assert_eq!(found, ClaimCounts::default(), "{text}");
         Ok(())
@@ -315,15 +323,16 @@ fn every_column_type_of_the_table_is_judged_or_repaired_or_takes_any_value() -> 
 }
 
 
-/// The columns the repair writes are none of those the subject and the gateway decide.
+/// The columns the repair writes are none of those the subject and the gateway decide, but for the sender's date, which one rule writes.
 #[test]
-fn no_repaired_column_is_a_claim() -> TestResult {
-    let claimed: Vec<Column> = default_columns()
+fn no_repaired_column_is_a_claim_but_the_date_of_the_sender() -> TestResult {
+    let claimed: Vec<String> = default_columns()
         .into_iter()
         .filter(|column| is_array(column) || column.column_type == ColumnType::Timestamp)
         .filter(|column| claim_of(&column.name) != KeyClaim::Free)
+        .map(|column| column.name)
         .collect();
-    assert_eq!(claimed, []);
+    assert_eq!(claimed, [SENT_AT_COLUMN]);
     Ok(())
 }
 
@@ -410,6 +419,7 @@ fn a_long_list_is_matched_by_as_many_empty_texts() -> TestResult {
 fn a_time_of_the_epoch_is_zero_seconds() -> TestResult {
     let document = Document {
         timestamp: OffsetDateTime::UNIX_EPOCH,
+        identity: None,
         ..event("")?
     };
     assert_eq!(written(&rendered(document)?.0, "@timestamp"), Some("0.0".to_owned()));

@@ -168,6 +168,14 @@ pub const NANOS_PER_MICRO: i128 = 1_000;
 pub const SELFCHECK_ROUNDS: u64 = 1_000_000_000;
 
 
+/// Checks in a row without an answer before an outage is told: a restart of the server is shorter.
+pub const UNAVAILABLE_CHECKS: u32 = 10;
+
+
+/// Checks in a row that Zitadel refuses before it is told.
+pub const REFUSED_CHECKS: u32 = 2;
+
+
 /// Alerts waiting for a store that failed: the oldest are dropped, counted and warned, beyond this.
 pub const PENDING_ALERTS_MAX: usize = 1_024;
 

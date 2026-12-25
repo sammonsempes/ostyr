@@ -198,6 +198,14 @@ entries:
     fr:
       meaning: "Une règle a produit trop d'alertes en peu de temps. Ses alertes suivantes ne sont pas gardées pendant un moment."
       action: "Ouvrez l'alerte : elle montre la règle. Traitez d'abord la cause de ses alertes, sinon vous risquez d'en manquer de nouvelles."
+  - rule: alerts.share_reached
+    keep_title: true
+    en:
+      meaning: "One machine raised many alerts of one rule. Until the hour ends, its next ones of that rule send no message, and some may not be kept."
+      action: "On the “Alerts” page, look for the other rules of the same machine and deal with the cause. Messages about other machines can arrive late."
+    fr:
+      meaning: "Une machine a produit beaucoup d'alertes d'une même règle. Jusqu'à la fin de l'heure, ses suivantes n'envoient plus de message, et une partie peut être perdue."
+      action: "Sur la page « Alertes », cherchez les autres règles de la même machine et traitez la cause. Les messages des autres machines peuvent arriver en retard."
   - rule: detection.events-lost
     keep_title: true
     en:
@@ -225,13 +233,23 @@ entries:
   - rule: enrol.credential_drift
     keep_title: false
     en:
-      title: "The account that creates passkeys needs a check"
-      meaning: "The check of the technical account that makes passkeys failed or found a change."
-      action: "Open the alert: it shows the reason. If it is “unavailable”, the sign-in service did not answer. Otherwise, add nobody and check the administrator accounts in Zitadel."
+      title: "The account that makes passkeys has changed"
+      meaning: "The technical account that makes passkeys has changed."
+      action: "If you changed nothing in Zitadel, invite nobody and check the administrator accounts."
     fr:
-      title: "Le compte qui crée les clés d'accès est à vérifier"
-      meaning: "Le contrôle du compte technique qui crée les clés d'accès a échoué ou a trouvé un changement."
-      action: "Ouvrez l'alerte : elle montre la raison. Si c'est « unavailable », la connexion n'a pas répondu. Sinon, n'ajoutez personne et vérifiez les administrateurs dans Zitadel."
+      title: "Le compte qui crée les clés d'accès a changé"
+      meaning: "Le compte technique qui crée les clés d'accès a changé."
+      action: "Si vous n'avez rien changé dans Zitadel, n'invitez personne et vérifiez les comptes administrateurs."
+  - rule: enrol.check_unavailable
+    keep_title: false
+    en:
+      title: "The account that makes passkeys cannot be checked"
+      meaning: "Zitadel has not answered for several minutes, so the technical account that makes passkeys cannot be checked. Nobody can create a passkey."
+      action: "If Ostyr has just restarted, wait. Else, in deploy/compose, read its log: “sudo docker compose --profile passkey logs --tail 50 zitadel”."
+    fr:
+      title: "Le compte qui crée les clés d'accès ne peut pas être vérifié"
+      meaning: "Le compte technique qui crée les clés d'accès ne peut pas être vérifié depuis plusieurs minutes. Personne ne peut créer de clé d'accès."
+      action: "Si Ostyr vient de redémarrer, attendez. Sinon, dans deploy/compose, lisez : « sudo docker compose --profile passkey logs --tail 50 zitadel »."
   - rule: cmdb.retired_asset_reappeared
     keep_title: false
     en:

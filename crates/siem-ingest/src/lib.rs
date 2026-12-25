@@ -2,6 +2,7 @@
 
 pub mod batcher;
 pub mod clickhouse;
+pub mod dates;
 pub mod dead;
 pub mod dedup;
 pub mod error;

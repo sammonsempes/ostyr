@@ -50,7 +50,7 @@ const FIVE: usize = 5;
 const SEVEN: usize = 7;
 
 
-const EIGHT: usize = 8;
+const MALFORMED_ROWS: usize = 12;
 
 
 const STAMP_MS: &str = "1799999000123";
@@ -79,6 +79,7 @@ fn summary_fields(agent: &str) -> Fields {
         ("out_agent", agent),
         ("out_devices", "1"),
         ("out_summaries", "3"),
+        ("out_newest_moved", "0"),
         ("out_newest_outcome", "ok"),
         ("out_newest_truncated", "0"),
         ("out_newest_skipped", "0"),
@@ -228,7 +229,14 @@ fn the_statements_carry_the_tenant_parameter_and_every_completeness_predicate() 
         "a_count >= 1",
         "`ostyr.package.skipped.event_too_long`",
         "`ostyr.package.skipped.bad_source`",
-        "argMax(a_outcome, a_ts)",
+        "a_kept = 1",
+        "`ostyr.sent_at` = toDateTime64(0, 3, 'UTC') AS a_kept",
+        "toString(argMax(a_kept, (a_kept, a_ts)) = 0) AS out_newest_moved",
+        "argMax(a_outcome, (a_kept, a_ts))",
+        "argMax(a_truncated, (a_kept, a_ts))",
+        "argMax(a_skipped, (a_kept, a_ts))",
+        "argMax(a_count, (a_kept, a_ts))",
+        "argMax(a_complete, (a_kept, a_ts))",
         "maxIf(a_ts, a_complete = 1)",
         "argMaxIf(a_run, a_ts, a_complete = 1)",
         "GROUP BY a_agent",
@@ -239,6 +247,8 @@ fn the_statements_carry_the_tenant_parameter_and_every_completeness_predicate() 
     assert!(!summary.contains("`ostyr.package.skipped.not_installed`"));
     assert!(!summary.contains("`ostyr.package.skipped.config_files`"));
     assert!(!summary.contains("max(a_run"));
+    assert_eq!(summary.matches("argMax(").count(), summary.matches(", (a_kept, a_ts))").count());
+    assert!(run.contains("AND `ostyr.sent_at` = toDateTime64(0, 3, 'UTC')\n"));
     assert!(summary.contains(&format!("LIMIT {}", MAX_INVENTORY_FILES + TWO)));
     assert!(run.contains("`@timestamp` = fromUnixTimestamp64Milli({stamp_ms:Int64}, 'UTC')"));
     assert!(run.contains("`agent.id` = {agent:String}"));
@@ -367,7 +377,11 @@ fn the_scan_limit_is_named_and_other_errors_pass() -> TestResult {
 #[test]
 fn a_malformed_summary_reply_fails_the_round() -> TestResult {
     let good = summary_line("dev1", &[])?;
-    let bad_overrides: [&[(&'static str, &str)]; EIGHT] = [
+    let bad_overrides: [&[(&'static str, &str)]; MALFORMED_ROWS] = [
+        &[("out_newest_moved", "1")],
+        &[("out_newest_moved", "2")],
+        &[("out_newest_moved", "")],
+        &[("out_newest_moved", "0"), ("out_newest_complete", "0")],
         &[("out_newest_complete", "2")],
         &[("out_newest_complete", "0")],
         &[("out_newest_outcome", "timed_out")],
@@ -420,6 +434,48 @@ fn a_device_whose_newest_run_is_not_complete_falls_back_and_names_the_reason() -
         assert_eq!(device.newest_gap, Some(gap), "{overrides:?}");
         assert!(device.inventory.is_ok(), "{overrides:?}");
     }
+    Ok(())
+}
+
+
+#[test]
+fn a_device_with_only_moved_summaries_is_named_and_the_next_one_is_read() -> TestResult {
+    let moved = [("out_newest_moved", "1"), ("out_newest_complete", "0"), ("out_complete_rows", "0")];
+    let body = format!("{}{}", summary_line("dev1", &moved)?, summary_line("dev2", &[])?);
+    let (outcome, calls) = read_with(Ok(body.into_bytes()), &|_call| two_packages(), &ReadLimits::default())?;
+    let scan = outcome?;
+    let first = scan.devices.first().ok_or("no first")?;
+    assert_eq!((first.newest_gap, &first.inventory), (Some(Gap::Moved), &Err(Gap::Stale)));
+    let second = scan.devices.get(1).ok_or("no second")?;
+    assert_eq!((second.newest_gap, second.inventory.is_ok()), (None, true));
+    assert_eq!(calls.len(), TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_moved_summary_is_named_moved_whatever_else_is_wrong_with_it() -> TestResult {
+    let device = one_device(
+        &[
+            ("out_newest_moved", "1"),
+            ("out_newest_complete", "0"),
+            ("out_newest_truncated", "5"),
+            ("out_newest_outcome", "exit"),
+        ],
+        two_packages(),
+    )?;
+    assert_eq!(device.newest_gap, Some(Gap::Moved));
+    Ok(())
+}
+
+
+#[test]
+fn a_summary_without_the_moved_flag_is_malformed() -> TestResult {
+    let mut fields = summary_fields("dev1");
+    assert!(fields.remove("out_newest_moved").is_some());
+    let body = format!("{}\n", serde_json::to_string(&fields)?).into_bytes();
+    let outcome = read_with(Ok(body), &|_call| two_packages(), &ReadLimits::default())?.0;
+    assert_eq!(outcome, Err(SourceError::Malformed));
     Ok(())
 }
 
@@ -787,6 +843,7 @@ fn a_marker_in_a_reply_never_reaches_an_error() -> TestResult {
 #[test]
 fn the_gap_names_are_fixed() -> TestResult {
     let names: Vec<String> = [
+        Gap::Moved,
         Gap::NotOk("exit"),
         Gap::Truncated,
         Gap::Skipped,
@@ -807,6 +864,7 @@ fn the_gap_names_are_fixed() -> TestResult {
     assert_eq!(
         names,
         [
+            "moved",
             "not_ok:exit",
             "truncated",
             "skipped",
@@ -840,11 +898,13 @@ fn the_helpers_hold_their_edges() -> TestResult {
     assert_eq!(flag("true"), Err(SourceError::Malformed));
     assert_eq!(outcome_name("timed_out"), "timed_out");
     assert_eq!(outcome_name("ok"), "other");
-    assert_eq!(incomplete_reason("ok", 0, 0, 1), None);
-    assert_eq!(incomplete_reason("exit", 1, 1, 0), Some(Gap::NotOk("exit")));
-    assert_eq!(incomplete_reason("ok", 1, 1, 0), Some(Gap::Truncated));
-    assert_eq!(incomplete_reason("ok", 0, 1, 0), Some(Gap::Skipped));
-    assert_eq!(incomplete_reason("ok", 0, 0, 0), Some(Gap::Empty));
+    assert_eq!(incomplete_reason(false, "ok", 0, 0, 1), None);
+    assert_eq!(incomplete_reason(false, "exit", 1, 1, 0), Some(Gap::NotOk("exit")));
+    assert_eq!(incomplete_reason(false, "ok", 1, 1, 0), Some(Gap::Truncated));
+    assert_eq!(incomplete_reason(false, "ok", 0, 1, 0), Some(Gap::Skipped));
+    assert_eq!(incomplete_reason(false, "ok", 0, 0, 0), Some(Gap::Empty));
+    assert_eq!(incomplete_reason(true, "ok", 0, 0, 1), Some(Gap::Moved));
+    assert_eq!(incomplete_reason(true, "exit", 1, 1, 0), Some(Gap::Moved));
     let rows: Vec<RunRow> = parse_lines(b"", 1)?;
     assert!(rows.is_empty());
     Ok(())
