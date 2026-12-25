@@ -26,7 +26,7 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 
 ## 2. Guiding principles
 
-- **Operational from installation, without bloat.** Detection rules, threat intel, protection policies, FIM and honeytokens are active by default. A single module installs with one command in under 10 minutes; the "all-in-one" profile in under 30 minutes. Heavy components (NATS JetStream, ClickHouse cluster, local AI) are only required when volume or usage justifies them.
+- **Operational from installation, without bloat.** Detection rules, threat intel, protection policies, FIM and honeytokens are active by default. A single module installs with one command in under 10 minutes; the "all-in-one" profile in under 30 minutes. Heavy components (ClickHouse cluster, local AI) are only required when volume or usage justifies them.
 - **Blocking never depends on AI.** Local detection and blocking are deterministic. If the AI, the server or the network is unreachable, the agent keeps protecting with its cached policies.
 - **AI is strongly recommended, not blocking.** An AI provider (external API or local model) is offered during installation. Without AI, the platform starts in an explicit **degraded mode**: permanent banner in the interface, manual triage, no automatic tuning. A local model must pass a qualification test before it is enabled (section 8).
 - **The human stays in control.** Every change the AI proposes is a proposal that a human approves; there is no autonomous mode.
@@ -113,7 +113,7 @@ Three profiles share the same code; only the number of modules, the ingestion mo
 
 | Profile | Target | Components | Ingestion |
 | --- | --- | --- | --- |
-| **All-in-one** | Evaluation, SMEs up to 250 endpoints | One server (or VM), single-node ClickHouse, containerised backend services | Direct, with a disk buffer on the agent side and on the server side |
+| **All-in-one** | Evaluation, SMEs up to 250 endpoints | One server (or VM), single-node ClickHouse, containerised backend services | Through a single-node NATS JetStream (on disk), with a disk buffer on the agent side |
 | **Distributed** | Mid-sized companies, SOCs, MSSPs | Multi-node ClickHouse cluster, redundant backend services, NATS JetStream | Through NATS JetStream |
 | **Single module** | Targeted need: only the EDR, the WAF, the DNS, the identity provider… | One container or package, with the module's minimal storage | Direct, with optional export to a third-party SIEM |
 
@@ -140,7 +140,7 @@ Events flow down from the sources to detection; every AI proposal goes through t
 
 A device used remotely or on the move, without VPN, stays protected and managed as on the internal network.
 
-- **Internet relay**: one or more lightweight relays, placed in a DMZ or with a hosting provider, expose only the agent channel (port 443). A relay is a layer-4 forwarder: it copies bytes between the agent and the internal server. TLS 1.3 with mutual authentication runs end to end between the agent and the internal server, so the relay holds no key, does not check the certificate itself, parses and decrypts nothing and stores nothing. It gives access to no other platform function.
+- **Internet relay**: one or more lightweight relays, placed in a DMZ or with a hosting provider, expose only the agent channel (port 7443). A relay is a layer-4 forwarder: it copies bytes between the agent and the internal server. TLS 1.3 with mutual authentication runs end to end between the agent and the internal server, so the relay holds no key, does not check the certificate itself, parses and decrypts nothing and stores nothing. It gives access to no other platform function.
 - **Automatic path selection**: the agent uses the internal server when it is reachable, otherwise the relay, without user intervention.
 - **Relay security**: the internal server enforces the mandatory client certificate, the up-to-date revocation list and the per-agent limits, exactly as for a direct connection. A revoked agent (a stolen laptop, for example) is refused immediately by the internal server. The relay protects itself with caps on connections per source and in total, idle and lifetime limits, no exposed administration interface, and a refusal to run as root.
 - **Bandwidth saving**: on a limited or metered connection, the agent sends alerts and critical events first, then the rest when the connection allows.
@@ -157,6 +157,8 @@ A device used remotely or on the move, without VPN, stays protected and managed 
 | Windows Server | 2016, 2019, 2022, 2025 | 2012 R2 not supported (end of support) |
 | Linux | Kernel 5.4 or later: RHEL/Rocky/Alma 8 and 9, Debian 11 and 12, Ubuntu 20.04 to 24.04, SUSE 15 | Full Tetragon mode (eBPF) |
 | Older Linux | Kernel 4.18 to 5.3 | Reduced mode: Tetragon with only the eBPF probes available on that kernel, reactive blocking only |
+
+Today the Linux agent ships its own eBPF probes and does not install Tetragon, which is still planned. The agent was also proved on Debian 13 in a lab.
 
 The exact compatibility list is published and tested in continuous integration on every release. The macOS agent, iOS and iPadOS are not part of v1 (section 19); Android devices are managed through Ostyr's own device policy controller (section 21).
 
@@ -729,7 +731,7 @@ A platform that can run commands on every endpoint is a prime target: compromisi
 
 **Hardening.** Minimal container images, running without root, administration interfaces not exposed to the Internet by default.
 
-**Security process.** A vulnerability disclosure policy (`SECURITY.md`, contact, response time, coordinated disclosure), not yet published. There is no bug bounty and no external audit.
+**Security process.** The vulnerability disclosure policy is `SECURITY.md` (contact, response time, coordinated disclosure). There is no bug bounty and no external audit.
 
 
 ### Code quality

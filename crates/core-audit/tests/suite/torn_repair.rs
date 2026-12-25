@@ -4,9 +4,13 @@ use crate::types::TestResult;
 use core_audit::canonical::{render_line, seal};
 use core_audit::cli::{run, sample_entry};
 use core_audit::error::{AuditError, BrokenReason};
-use core_audit::log::{append, continue_log, open_checked, open_file_log, open_file_log_with, walk_to_parent, AuditLog, Opener, SYSTEM_OPENER};
+use core_audit::log::{
+    append, continue_locked_log, continue_locked_log_with, continue_log, open_checked, open_file_log, open_file_log_with, walk_to_parent, AuditLog,
+    Opener, SYSTEM_OPENER,
+};
 use core_audit::model::{ActorKind, Outcome, Record};
 use core_audit::torn::{copy_name, repair, whole_record, write_whole, Place, RepairSteps, COMPLETED_NOTE, MAX_TORN_FILES};
+use core_audit::types::Walked;
 use core_audit::verify::{empty_scan, verify, Scan, VerifyReport, MAX_RECORD_BYTES};
 use rustix::fs::{flock, mknodat, FileType, FlockOperation, Mode, CWD};
 use rustix::io::{fcntl_getfd, Errno, FdFlags};
@@ -1154,5 +1158,141 @@ fn a_cut_that_took_effect_but_answers_an_error_keeps_the_only_copy() -> TestResu
     drop(open_file_log(&site.log)?);
     assert_eq!(verified(&site.log)?.records, RECORDS - 1);
     assert_eq!(copies(&site)?.len(), 1);
+    Ok(())
+}
+
+
+/// Opens the log and locks it as relay, remote-desktop and the two enrolment commands do.
+fn locked(path: &Path) -> Result<File, AuditError> {
+    let file = open_checked(path, &SYSTEM_OPENER)?;
+    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
+    Ok(file)
+}
+
+
+fn second_handle(path: &Path) -> Result<Result<(), Errno>, io::Error> {
+    Ok(flock(File::open(path)?, FlockOperation::NonBlockingLockShared))
+}
+
+
+#[test]
+fn a_log_the_caller_locked_is_repaired_by_the_same_steps_without_any_lock_call() -> TestResult {
+    let made = sample()?;
+    let unlocked: Vec<&str> = MOVED_ORDER.into_iter().filter(|name| !["shared", "exclusive"].contains(name)).collect();
+    let cases: [(usize, Vec<&str>); RECORDS] = [
+        (middle(&made), unlocked),
+        (made.text.len() - 1, vec!["write_record", "sync_log"]),
+        (made.text.len(), Vec::new()),
+    ];
+    cases.iter().try_for_each(|(length, steps)| -> TestResult {
+        let site = site(part(&made.text, 0, *length)?)?;
+        let log = continue_locked_log_with(&site.log, locked(&site.log)?, &TRACED)?;
+        assert_eq!(&lines_of(&site.dir.path().join(TRACE))?, steps);
+        assert_eq!(second_handle(&site.log)?, Err(Errno::WOULDBLOCK));
+        append(&log, sample_entry(0))?;
+        assert!(verified(&site.log)?.records > RECORDS);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn a_locked_log_cut_in_its_last_record_gets_the_copy_and_the_record_of_an_open() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    drop(continue_locked_log(&site.log, locked(&site.log)?)?);
+    check_moved(
+        &site,
+        part(&made.text, 0, made.whole)?,
+        part(&made.text, made.whole, middle(&made))?,
+        RECORDS - 1,
+    )
+}
+
+
+fn put_another_log(path: &Path) -> io::Result<()> {
+    fs::rename(path, path.with_file_name("moved"))?;
+    private_file(path, b"")
+}
+
+
+fn take_the_name_away(path: &Path) -> io::Result<()> {
+    fs::rename(path, path.with_file_name("moved"))
+}
+
+
+fn link_the_held_log(path: &Path) -> io::Result<()> {
+    take_the_name_away(path)?;
+    symlink(path.with_file_name("moved"), path)
+}
+
+
+#[test]
+fn a_locked_log_whose_name_no_longer_is_its_file_is_refused_sound_or_cut() -> TestResult {
+    let made = sample()?;
+    let swaps: [(Walked, bool); RECORDS] = [(put_another_log, true), (link_the_held_log, true), (take_the_name_away, false)];
+    [middle(&made), made.text.len()].iter().try_for_each(|length| -> TestResult {
+        swaps.iter().try_for_each(|(walked, replaced)| -> TestResult {
+            let content = part(&made.text, 0, *length)?;
+            let site = site(content)?;
+            let opener = Opener {
+                walked: *walked,
+                ..SYSTEM_OPENER
+            };
+            let refused = continue_locked_log_with(&site.log, locked(&site.log)?, &opener)
+                .err()
+                .ok_or("the log was opened")?;
+            assert_eq!(matches!(refused, AuditError::Replaced), *replaced);
+            assert_eq!(
+                matches!(refused, AuditError::Io(error) if error.kind() == io::ErrorKind::NotFound),
+                !*replaced
+            );
+            assert_eq!(fs::read(site.dir.path().join("moved"))?, content);
+            assert!(copies(&site)?.is_empty());
+            Ok(())
+        })
+    })
+}
+
+
+#[test]
+fn a_locked_repair_that_fails_at_any_step_is_done_by_a_later_start() -> TestResult {
+    let made = sample()?;
+    [
+        "write_copy",
+        "sync_copy",
+        "sync_directory",
+        "cut",
+        "sync_log#1",
+        "write_record",
+        "sync_log#2",
+    ]
+    .iter()
+    .try_for_each(|name| -> TestResult {
+        let site = cut_site(&made)?;
+        mark(&site, &format!("fail-{name}"))?;
+        assert!(matches!(
+            continue_locked_log_with(&site.log, locked(&site.log)?, &TRACED),
+            Err(AuditError::Io(_))
+        ));
+        let log = continue_locked_log(&site.log, locked(&site.log)?)?;
+        append(&log, sample_entry(0))?;
+        assert!(verified(&site.log)?.records >= RECORDS);
+        assert_eq!(copies(&site)?.len(), 1);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_ninth_cut_of_a_locked_log_is_refused_and_changes_nothing() -> TestResult {
+    let made = sample()?;
+    let site = cut_site(&made)?;
+    plant_copies(&site, MAX_TORN_FILES)?;
+    let content = fs::read(&site.log)?;
+    let refused = continue_locked_log(&site.log, locked(&site.log)?);
+    assert!(matches!(refused, Err(AuditError::TooManyTornFiles { max: EIGHT, .. })));
+    assert_eq!(fs::read(&site.log)?, content);
+    assert_eq!(copies(&site)?.len(), MAX_TORN_FILES);
     Ok(())
 }

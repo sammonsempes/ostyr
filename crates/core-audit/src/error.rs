@@ -48,6 +48,8 @@ pub enum AuditError {
     ForeignOwner { owner: u32, expected: u32 },
     #[error("the audit log has {links} links, expected one")]
     LinkedFile { links: u64 },
+    #[error("the audit log was replaced by another file after it was opened")]
+    Replaced,
     #[error("another process holds the audit log with an exclusive lock")]
     LockedElsewhere,
     #[error("{max} cut ends of the audit log are already kept in {}: read them, move them to another directory, then start again", directory.display())]

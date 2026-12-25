@@ -247,10 +247,10 @@ fn the_relay_key_is_one_line_of_base64_characters() -> TestResult {
 #[test]
 fn the_audit_log_has_one_writer_and_shared_audit_appends_declared_keys() -> TestResult {
     let good = env()?;
-    let (log, held) = open_locked_log(&good.paths.audit)?;
-    assert!(matches!(open_locked_log(&good.paths.audit), Err(AppError::AuditLocked(_))));
+    let (log, held) = open_locked_log(&good.paths.audit, lock_audit)?;
+    assert!(matches!(open_locked_log(&good.paths.audit, lock_audit), Err(AppError::AuditLocked(_))));
     assert!(lock_audit(&held).is_ok());
-    assert!(matches!(open_locked_log(good.dir.path()), Err(AppError::Audit(_))));
+    assert!(matches!(open_locked_log(good.dir.path(), lock_audit), Err(AppError::Audit(_))));
     let shared = shared_audit(&std::sync::Arc::new(log));
     let context = reload_context(Path::new("keys.yaml"));
     let entry = core_audit::model::NewEntry {
