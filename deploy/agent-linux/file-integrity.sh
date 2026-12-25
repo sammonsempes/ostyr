@@ -96,12 +96,13 @@ is_present() {
     [ -e "$1" ] || [ -L "$1" ]
 }
 
+# The flag goes last: a run ended between the two renames comes back here through cleanup and finishes them.
 restore_policies() {
-    unproven=0
     if is_present "$config_work/old"; then
         if is_present "$POLICY_DIR"; then mv -T "$POLICY_DIR" "$config_work/refused"; fi
         mv -T "$config_work/old" "$POLICY_DIR"
     fi
+    unproven=0
 }
 
 cleanup() {
@@ -403,7 +404,8 @@ go_back() {
     if [ -n "$(expected_policies)" ]; then
         fail "$problem: the previous policies run again (pid $READY_PID), the watched-path list and linux.yaml were not changed"
     else
-        fail "$problem: Tetragon runs without any policy, file changes are not seen on this server, linux.yaml was not changed"
+        echo "file-integrity: $problem: Tetragon runs without any policy, file changes are not seen on this server, linux.yaml was not changed: file monitoring is OFF on this host" >&2
+        exit "$OFF_STATUS"
     fi
 }
 
@@ -469,15 +471,16 @@ is_placed() {
 
 name_unknown_policies() {
     local name
-    find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | head -z -n "$MAX_NAMED_FILES" | while IFS= read -r -d '' name; do
+    find "$POLICY_DIR" -mindepth 1 -maxdepth 1 -printf '%f\0' | while IFS= read -r -d '' name; do
         if ! grep -qxF -e "$name" "$work_dir/names"; then echo "file-integrity: /etc/ostyr/tetragon-policies/$(quoted "$name") is not in the stage: removed"; fi
-    done || true
+    done | head -n "$MAX_NAMED_FILES" || true
 }
 
-# Two renames: a daemon that starts between them finds no directory; the marker is gone, so the next run repairs it.
+# Two renames: a daemon that starts between them finds no directory; the marker is gone, so the next run repairs it. The flag comes before them: from the first one on, the
+# only copy of the old policies is in the work directory, which cleanup removes.
 exchange_policies() {
-    if is_present "$POLICY_DIR"; then mv -T "$POLICY_DIR" "$config_work/old"; else mkdir -m 0755 "$config_work/old"; fi
     unproven=1
+    if is_present "$POLICY_DIR"; then mv -T "$POLICY_DIR" "$config_work/old"; else mkdir -m 0755 "$config_work/old"; fi
     mv -T "$config_work/policies" "$POLICY_DIR"
 }
 

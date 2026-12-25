@@ -2,10 +2,10 @@
 # Usage: deploy/agent-linux/tests/file-integrity-test.sh [mutants | <check name>...]      (by hand, as root; it is not part of the gate)
 # R01FM2, R01FM3: checks of file-integrity-stage.sh and file-integrity.sh by behaviour in a scratch root (AGENT_INSTALL_ROOT) with a small tarball of the same layout as the
 # release and stub tools that record every call and answer with the output captured on a real host (fixtures/file-integrity). The copy under test differs from the shipped
-# script by its hooks and its waits: TEST_HOOK runs between the copy of the stage and its use, EXCHANGE_HOOK between the two renames of the policy directory, CHANGE_HOOK
-# between the change of the files and the restart, SECTION_HOOK between the watched-path list and the fim section, LATE_HOOK after the removals of --uninstall; the
-# waits are 2 s for the daemons and the agents that never answer. The stub daemon loads what the policy directory holds when it starts, as the real one does;
-# a line `# stub <mode>` in a policy makes that load go wrong.
+# script by its hooks and its waits: TEST_HOOK runs between the copy of the stage and its use, EXCHANGE_HOOK between the two renames of the policy directory, RESTORE_HOOK
+# between the two that put the old one back, CHANGE_HOOK between the change of the files and the restart, SECTION_HOOK between the watched-path list and the fim section,
+# LATE_HOOK after the removals of --uninstall; the waits are 2 s for the daemons and the agents that never answer. The stub daemon loads what the policy directory holds
+# when it starts, as the real one does; a line `# stub <mode>` in a policy makes that load go wrong.
 # It runs in a lab VM only, never on a host that matters: one empty prefix in a mutant and the scripts act on the real root.
 # `mutants` runs each mutant against the one check meant to kill it. Both lists are shared out between SHARDS processes, each with its own scratch root.
 set -euo pipefail
@@ -115,6 +115,7 @@ elif [ "$3 $4" = "tracingpolicy list" ]; then
         esac
     done
     if [ "$mode" = unknown ]; then grep -F " ostyr-fimx-homelab " "$F/tetra-policies" | sed 's/fimx/fimy/'; fi
+    if [ "$mode" = raw ]; then grep -F " ostyr-fimx-homelab " "$F/tetra-policies" | sed $'s/fimx/\033[31mfimy/'; fi
 else
     exit 2
 fi
@@ -207,7 +208,8 @@ make_dist() {
             -e 's/\$\(\(SECONDS \+ /$((${CLOCK:=0} + /' -e 's/\[ "\$SECONDS" -lt /[ "${CLOCK:=0}" -lt /' -e 's/sleep ("\$POLL_SECONDS"|1)/CLOCK=$((CLOCK + 1))/')
     fi
     sed -E "${waits[@]}" -e 's|^    unpack$|    "${TEST_HOOK:-/bin/true}"; unpack|' \
-        -e 's|^    daemon="\$\(daemon_text\)"$|    "${CHANGE_HOOK:-/bin/true}"; &|' -e 's|^    unproven=1$|    "${EXCHANGE_HOOK:-/bin/true}"; &|' \
+        -e 's|^    daemon="\$\(daemon_text\)"$|    "${CHANGE_HOOK:-/bin/true}"; &|' -e 's|^    mv -T "\$config_work/policies" "\$POLICY_DIR"$|    "${EXCHANGE_HOOK:-/bin/true}"; &|' \
+        -e 's|^        mv -T "\$config_work/old" "\$POLICY_DIR"$|        "${RESTORE_HOOK:-/bin/true}"; &|' \
         -e 's|^    turn_on_in_agent .*|    "${SECTION_HOOK:-/bin/true}"; &|' \
         -e 's|^    every_leftover -exec .*|&; "${LATE_HOOK:-/bin/true}"|' \
         "$AGENT_DIR/file-integrity.sh" >"$DIST/file-integrity.sh"
@@ -310,7 +312,7 @@ fresh() {
 }
 
 run_script() {
-    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" EXCHANGE_HOOK="${EXCHANGE:-/bin/true}" SECTION_HOOK="${BEFORE_SECTION:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
+    AGENT_INSTALL_ROOT="$ROOT" TEST_HOOK="${HOOK:-/bin/true}" CHANGE_HOOK="${CHANGE:-/bin/true}" EXCHANGE_HOOK="${EXCHANGE:-/bin/true}" RESTORE_HOOK="${RESTORE:-/bin/true}" SECTION_HOOK="${BEFORE_SECTION:-/bin/true}" LATE_HOOK="${LATE:-/bin/true}" timeout 120 "$DIST/file-integrity.sh" "$@" >"$OUT" 2>&1
 }
 
 content() {
@@ -453,8 +455,8 @@ first_install_goes_back() {
     change_policy "$1"
     local status=0
     run_script "$STAGE" || status=$?
-    [ "$status" -eq 1 ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && [ ! -e "$TABLE" ] && [ ! -e "$PLANTED" ] && [ -d "$POLICIES" ] && [ -z "$(ls -A "$POLICIES")" ] && [ ! -e "$MARKER" ] &&
-        grep -q 'Tetragon runs without any policy, file changes are not seen on this server' "$OUT" && [ "$(cat "$STUB/active")" = active ] && no_work_left
+    [ "$status" -eq 3 ] && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && [ ! -e "$TABLE" ] && [ ! -e "$PLANTED" ] && [ -d "$POLICIES" ] && [ -z "$(ls -A "$POLICIES")" ] && [ ! -e "$MARKER" ] &&
+        grep -q 'Tetragon runs without any policy, file changes are not seen on this server.*file monitoring is OFF on this host' "$OUT" && [ "$(cat "$STUB/active")" = active ] && no_work_left
 }
 
 way_back_fails() {
@@ -513,6 +515,19 @@ killed_run_loads_new_policies() {
     run_script "$STAGE" && [ "$(restarts)" -eq "$((before + 1))" ] && diff -r "$POLICIES" "$STAGE/policies" && [ -e "$MARKER" ] && cmp -s "$TABLE" "$STAGE/fim-roles.yaml" && [ "$(stat -c %Y "$SETTINGS")" -gt 1700000000 ] && no_work_left
 }
 
+# Killed between the two renames, then an update that does not come up: no old policy is left to put back, and the status says that monitoring is off.
+killed_run_then_failure_is_off() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    change_policy missing
+    hook 'kill -9 "$PPID"'
+    ! EXCHANGE="$HARNESS/hook" run_script "$STAGE" && [ ! -e "$POLICIES" ] || return 1
+    local status=0
+    run_script "$STAGE" || status=$?
+    [ "$status" -eq 3 ] && [ -d "$POLICIES" ] && [ -z "$(ls -A "$POLICIES")" ] && [ ! -e "$MARKER" ] && grep -q 'without any policy.*file monitoring is OFF on this host' "$OUT" && no_work_left
+}
+
 killed_table_change_has_no_marker() {
     fresh
     run_script "$STAGE" || return 1
@@ -547,9 +562,31 @@ ended_run_leaves_old_policies() {
     change_policy fine
     case "$1" in
         signal) hook 'kill -TERM "$PPID"'; ! CHANGE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
+        exchange) hook 'kill -TERM "$PPID"'; ! EXCHANGE="$HARNESS/hook" run_script "$STAGE" || return 1 ;;
         command) touch "$STUB/daemon-reload-fails"; ! run_script "$STAGE" || return 1 ;;
     esac
     [ "$before" = "$(config_state)" ] && [ "$(restarts)" -eq 1 ] && [ ! -e "$MARKER" ] && no_work_left
+}
+
+# The signal comes once, while a failed update puts the old policies back: cleanup finishes what it interrupted.
+ended_way_back_leaves_old_policies() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    local before
+    before="$(config_state)"
+    change_policy missing
+    rm -f "$HARNESS/signalled"
+    hook "[ -e '$HARNESS/signalled' ] || { : >'$HARNESS/signalled'; kill -TERM \"\$PPID\"; }"
+    ! RESTORE="$HARNESS/hook" run_script "$STAGE" && [ -e "$HARNESS/signalled" ] && [ "$before" = "$(config_state)" ] && [ "$(restarts)" -eq 2 ] && [ ! -e "$MARKER" ] && no_work_left
+}
+
+policies_named_are_capped() {
+    fresh
+    run_script "$STAGE" || return 1
+    local letter
+    for letter in {a..y}; do : >"$POLICIES/mine-$letter"; done
+    run_script "$STAGE" && [ "$(grep -c 'is not in the stage: removed' "$OUT")" -eq 20 ] && diff -r "$POLICIES" "$AGENT_DIR/file-integrity/policies"
 }
 
 policy_added_by_hand_named() {
@@ -571,6 +608,8 @@ damaged_config_replaced() {
         table-writable) chmod 0664 "$TABLE" ;;
         table-owner) chown 1001 "$TABLE" ;;
         table-linked) ln "$TABLE" "$HARNESS/second-name" ;;
+        table-directory-link) ln -sfn "$ROOT/usr" "$TABLE" ;;
+        planted-directory-link) ln -sfn "$ROOT/usr" "$PLANTED" ;;
         planted-text) echo x >"$PLANTED" ;;
         planted-open) chmod 0644 "$PLANTED" ;;
         policy-mode) chmod 0666 "$POLICIES/ostyr-fim-homelab.yaml" ;;
@@ -626,6 +665,8 @@ stage_policies_refused() {
         none) rm "$STAGE/policies"/* ;;
         many) for i in {a..i}; do cp "$policy" "$STAGE/policies/ostyr-fimz$i-homelab.yaml"; done; rm "$policy"; cp "$STAGE/policies/ostyr-fimza-homelab.yaml" "$STAGE/policies/ostyr-fimy-homelab.yaml"; seal_stage ;;
         name) cp "$policy" "$STAGE/policies/ostyr-fimx-server.yaml"; seal_stage ;;
+        name-start) cp "$policy" "$STAGE/policies/x-ostyr-fimz-homelab.yaml"; seal_stage ;;
+        name-end) cp "$policy" "$STAGE/policies/ostyr-fimz-homelab.yamlx"; seal_stage ;;
         newline) cp "$policy" "$STAGE/policies/"$'ostyr-fimz-homelab.yaml\nx' ;;
         byte) echo '# x' >>"$policy" ;;
         table-byte) echo '# x' >>"$STAGE/fim-roles.yaml" ;;
@@ -967,6 +1008,35 @@ uninstall_waits_for_the_agent() {
     touch "$STUB/agent-active"
     case "$1" in applies) echo agent-reload >"$STUB/agent-applies" ;; refuses) echo agent-reload-denied >"$STUB/agent-applies" ;; other) echo agent-reload-other >"$STUB/agent-applies" ;; esac
     run_script --uninstall && grep -q "$2" "$OUT" && ! grep -q 'stopped with the section' "$CALLS" && [ "$(cat "$SETTINGS")" = "$SETTINGS_TEXT" ] && [ ! -e "$TABLE" ] && [ ! -e "$PLANTED" ] && [ ! -e "$INSTALLED" ] && no_work_left
+}
+
+# An audit file that is a link is read from its start: the size of a link is the length of its text, and the line of the agent would be cut there.
+uninstall_reads_a_linked_audit() {
+    READY_CAP=2
+    fresh
+    run_script "$STAGE" || return 1
+    local target
+    target="$HARNESS/$(printf '%0200d' 0)"
+    : >"$target"
+    ln -s "$target" "$AUDIT"
+    touch "$STUB/agent-active"
+    echo agent-reload >"$STUB/agent-applies"
+    run_script --uninstall && grep -q 'the agent applied linux.yaml without' "$OUT" && [ -L "$AUDIT" ]
+}
+
+uninstall_settings_refused() {
+    fresh
+    run_script "$STAGE" || return 1
+    case "$1" in linked) ln "$SETTINGS" "$CONFIG/second" ;; open) chmod 0664 "$SETTINGS" ;; link) mv "$SETTINGS" "$CONFIG/real"; ln -s real "$SETTINGS" ;; esac
+    : >"$CALLS"
+    refused 'linux.yaml is not a regular root-owned file' --uninstall
+}
+
+uninstall_without_settings() {
+    fresh
+    run_script "$STAGE" || return 1
+    rm "$SETTINGS"
+    run_script --uninstall && [ ! -e "$SETTINGS" ] && [ ! -e "$POLICIES" ] && [ ! -e "$TABLE" ] && [ ! -e "$UNIT" ] && [ ! -e "$INSTALLED" ]
 }
 
 uninstall_other_section_refused() {
@@ -1369,9 +1439,13 @@ run_checks() {
     expect "a changed list drops the marker before anything is replaced" killed_table_change_has_no_marker
     expect "a rerun that finds a policy lost by the daemon restarts it and says so" rerun_finds_a_lost_policy
     expect "a first run killed before the section gets it from the next one" killed_first_run_gets_its_section
-    for kind in signal command; do expect "a run ended by a $kind before the read-back puts the old policies back" ended_run_leaves_old_policies "$kind"; done
+    for kind in signal exchange command; do expect "a run ended before the read-back ($kind) puts the old policies back" ended_run_leaves_old_policies "$kind"; done
+    expect "a run ended while it puts the old policies back finishes it" ended_way_back_leaves_old_policies
+    expect "a failure after a run killed between the renames says that monitoring is off" killed_run_then_failure_is_off
+    expect "an update whose listing holds raw text goes back and prints it inert" update_goes_back raw 'ostyr-?[31mfimy-homelab enabled'
+    expect "at most 20 policies added by hand are named, all are gone" policies_named_are_capped
     expect "a policy added by hand is named and gone" policy_added_by_hand_named
-    for kind in table-link table-fifo table-writable table-owner table-linked planted-text planted-open; do expect "a damaged file ($kind) is replaced without a restart" damaged_config_replaced "$kind" 1; done
+    for kind in table-link table-fifo table-writable table-owner table-linked table-directory-link planted-directory-link planted-text planted-open; do expect "a damaged file ($kind) is replaced without a restart" damaged_config_replaced "$kind" 1; done
     for kind in policy-mode policy-link; do expect "a damaged policy ($kind) is replaced and loaded" damaged_config_replaced "$kind" 2; done
     for kind in newline mode; do expect "linux.yaml keeps its other sections, owner and mode ($kind)" settings_kept_around_the_section "$kind"; done
     for kind in $'fim:\n  table: /etc/ostyr/mine.yaml' '"fim": {}' "'fim' : x"; do expect "an existing section is kept and named (${kind%%:*})" existing_section_kept "$kind"; done
@@ -1382,7 +1456,7 @@ run_checks() {
     expect "a stage whose policy directory is writable is refused" stage_policies_refused directory-writable 'group- or other-writable'
     expect "a stage without policy directory is refused" stage_policies_refused absent 'is not a directory'
     for kind in none many; do expect "a stage with $kind policies is refused" stage_policies_refused "$kind" 'does not hold 1 to 24 policies'; done
-    for kind in name newline; do expect "a stage with another file ($kind) is refused" stage_policies_refused "$kind" 'something other than policies of the role homelab'; done
+    for kind in name name-start name-end newline; do expect "a stage with another file ($kind) is refused" stage_policies_refused "$kind" 'something other than policies of the role homelab'; done
     for kind in byte table-byte unnamed missing; do expect "a stage that does not match its sums ($kind) is refused" stage_policies_refused "$kind" 'does not match the SHA256SUMS'; done
     expect "a changed byte in the tarball is refused" changed_byte_refused
     expect "a changed byte with a matching SHA256SUMS is refused by the pin" changed_byte_and_sums_refused
@@ -1483,6 +1557,9 @@ run_checks() {
     expect "--uninstall waits for the agent to apply the settings" uninstall_waits_for_the_agent applies 'the agent applied linux.yaml without'
     for kind in silent refuses other; do expect "--uninstall goes on when the agent is $kind, and says so" uninstall_waits_for_the_agent "$kind" 'the agent did not say within 2 s'; done
     for kind in role longer below quoted twice; do expect "--uninstall refuses another fim section ($kind), nothing touched" uninstall_other_section_refused "$kind"; done
+    expect "--uninstall reads an audit file that is a link from its start" uninstall_reads_a_linked_audit
+    for kind in linked open link; do expect "--uninstall refuses a linux.yaml that is: $kind, nothing touched" uninstall_settings_refused "$kind"; done
+    expect "--uninstall works without linux.yaml" uninstall_without_settings
     expect "--uninstall removes our four lines and nothing else" uninstall_removes_only_the_section
     for kind in work unit marker config; do expect "--uninstall and the next install remove a leftover ($kind) alone, by its exact name" uninstall_finds_leftovers "$kind"; done
     expect "--uninstall stops a daemon whose unit file is gone" uninstall_stops_a_daemon_without_unit
@@ -1763,6 +1840,17 @@ run_mutants() {
     mutant placed_mode_unread '/^is_placed\(\)/,/^\}/s/ && \[ "\$\(stat .* 1" \] && / \&\& /' damaged_config_replaced table-writable 1
     mutant placed_content_unread '/^is_placed\(\)/,/^\}/s/ && cmp -s "\$1" "\$2"$//' damaged_config_replaced planted-text 1
     mutant config_leftover_missed '/^    leftovers "\$CONFIG_DIR"/d' uninstall_finds_leftovers config
+    mutant c2_name_end_unread "s/homelab\\\\\.yaml\\\$'/homelab\\\\.yaml'/" stage_policies_refused name-end 'something other than policies'
+    mutant c2_name_start_unread "s/^readonly POLICY_NAME_RE='\^/readonly POLICY_NAME_RE='/" stage_policies_refused name-start 'something other than policies'
+    mutant c2_uninstall_settings_unread '/^uninstall_all\(\)/,/^\}/{ /check_root_file "\$AGENT_CONF"/d }' uninstall_settings_refused linked
+    mutant c2_uninstall_needs_settings 's/^    if is_present "\$AGENT_CONF"; then$/    if true; then/' uninstall_without_settings
+    mutant c2_named_files_unbounded 's/^readonly MAX_NAMED_FILES=20/readonly MAX_NAMED_FILES=2000000/' policies_named_are_capped
+    mutant c2_daemon_text_raw 's/ \| tr -c .\[:print:\]\\n. .\?. \| head -n "\$MAX_POLICIES"/ | head -n "$MAX_POLICIES"/' update_goes_back raw 'ostyr-?[31mfimy-homelab enabled'
+    mutant c2_directory_link_refused 's/\[ -L "\$path" \] \|\| \[ ! -d "\$path" \]/[ ! -d "$path" ]/' damaged_config_replaced table-directory-link 1
+    mutant c2_audit_link_sized 's/ && \[ ! -L "\$AGENT_AUDIT" \]//' uninstall_reads_a_linked_audit
+    mutant c2_flag_after_the_first_rename '/^    unproven=1$/d; s/^(    "\$\{EXCHANGE_HOOK[^;]*;) (.*)/\1 unproven=1; \2/' ended_run_leaves_old_policies exchange
+    mutant c2_flag_cleared_before_the_way_back 's/^restore_policies\(\) \{$/&\n    unproven=0/' ended_way_back_leaves_old_policies
+    mutant c2_no_policy_is_an_ordinary_failure '/^go_back\(\)/,/^\}/s/exit "\$OFF_STATUS"/exit 1/' killed_run_then_failure_is_off
     mutant uninstall_keeps_the_section '/turn_off_in_agent "\$section"$/d' uninstall_removes_only_the_section
     mutant uninstall_takes_any_section '/it was kept and nothing was removed/d' uninstall_other_section_refused role
     mutant second_key_unread 's/ours = keys == 1$/ours = 1/' uninstall_other_section_refused twice
