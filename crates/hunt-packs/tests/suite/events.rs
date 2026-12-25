@@ -569,6 +569,9 @@ fn the_carried_skip_counts_only_at_the_cursors_own_millisecond() -> TestResult {
 }
 
 
+const SELECT_START: &str = "SELECT\ntoString(toUnixTimestamp64Milli(`@timestamp`)) AS out_time,";
+
+
 #[test]
 fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestResult {
     let plain = statement(&Filter::None, 0);
@@ -584,6 +587,9 @@ fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestRes
         assert_eq!(text.matches(MESSAGE_SELECT).count(), 1);
         assert!(!text.replacen(MESSAGE_SELECT, "", 1).contains("message"));
         assert!(!text.contains("command_line") && !text.contains("file.path") && !text.contains("process.args"));
+    }
+    for text in [&plain, &hosted, &statement(&Filter::Ip(IP_V4.to_owned()), 0)] {
+        assert!(text.starts_with(SELECT_START), "{text}");
     }
     assert!(plain.contains("OFFSET 0 SETTINGS "));
     assert!(hosted.contains("OFFSET 7 SETTINGS "));
