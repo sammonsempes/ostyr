@@ -1,7 +1,9 @@
 //! Repairs a log whose last line was cut: the cut end is kept in a file of its own, or the missing line feed is added, and a record says so.
 
 use crate::error::AuditError;
-use crate::log::{log_cleanup_failure, new_log, open_anchored_below, remove_if_same, seal_checked, sync_file, AuditLog, Opener, LOG_FILE_MODE};
+use crate::log::{
+    log_cleanup_failure, names_file, new_log, open_anchored_below, remove_if_same, seal_checked, sync_file, AuditLog, Opener, LOG_FILE_MODE,
+};
 use crate::model::{Actor, ActorKind, NewEntry, Outcome, Record};
 use crate::tenant::AUDIT_TENANT;
 use crate::types::{Cutter, FileSyncer, FileWriter, Locker, ParameterMap};
@@ -106,6 +108,19 @@ pub fn continue_repaired(place: &Place<'_>, file: File) -> Result<AuditLog<File>
 }
 
 
+/// The same repair for a caller that holds its own exclusive lock on `file` and keeps it: no lock is taken, changed or released here.
+pub fn continue_held(place: &Place<'_>, file: File) -> Result<AuditLog<File>, AuditError> {
+    if names_file(place.parent, place.leaf, &file).map_err(io::Error::from)? {
+        let base = (&file).stream_position()?;
+        let found = scan(BufReader::new(&file), empty_scan(), MAX_RECORD_BYTES)?;
+        let head = repair_rest(place, &file, base, found)?;
+        Ok(new_log(file, &head, sync_file))
+    } else {
+        Err(AuditError::Replaced)
+    }
+}
+
+
 /// Another holder of an exclusive lock refuses the open; a filesystem without locks opens the log as before, and no repair can lock it.
 pub fn lock_shared(file: &File, lock: Locker) -> Result<(), AuditError> {
     match lock(file, FlockOperation::NonBlockingLockShared) {
@@ -127,12 +142,18 @@ pub fn repair_alone(place: &Place<'_>, mut file: &File, base: u64, before: Scan)
     file.seek(SeekFrom::Start(base + before.length))?;
     let start = Scan { rest: Vec::new(), ..before };
     let found = scan(BufReader::new(file), start, MAX_RECORD_BYTES)?;
-    let head = if found.rest.is_empty() {
-        found.head
-    } else {
-        repair(place, file, base, &found)?
-    };
+    let head = repair_rest(place, file, base, found)?;
     lock_shared(file, lock).map(|()| head)
+}
+
+
+/// The head of the chain, after a repair when bytes follow the last line feed; the caller holds the exclusive lock.
+pub fn repair_rest(place: &Place<'_>, file: &File, base: u64, found: Scan) -> Result<String, AuditError> {
+    if found.rest.is_empty() {
+        Ok(found.head)
+    } else {
+        repair(place, file, base, &found)
+    }
 }
 
 

@@ -2,6 +2,13 @@
 
 Runs `ostyr-site-collector` (syslog, NetFlow/IPFIX, SNMP traps from the LAN) beside the enrolled Linux agent, one systemd unit per listener kind, each as its own unprivileged system account. Needs the agent installed and enrolled first (`deploy/agent-linux`): the collector writes an outbox the agent drains and re-validates line by line, and uses the agent's tenant.
 
+The builder host needs `rustup`, the Rust version of the tree with its musl target, and the musl C compiler. In a root shell, from the checkout:
+
+    apt-get install -y build-essential musl-tools
+    rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
+
+The first install of `rustup` is in "Build host" of [the quickstart](../../docs/quickstart.md). Then:
+
     deploy/site/build.sh /root/site-stage                       (builder host; the stage must not exist)
     sudo deploy/site/install.sh /root/site-stage --kind syslog --listen 192.168.1.10:514 --source 192.168.1.20 [--source ...]
     sudo deploy/site/install.sh /root/site-stage --kind netflow --listen 192.168.1.10:2055 --source 192.168.1.1

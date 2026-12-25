@@ -12,6 +12,9 @@ mod entry;
 #[cfg(unix)]
 mod finish;
 #[cfg(unix)]
+#[path = "../../../core-audit/tests/support/held_log.rs"]
+mod held_log;
+#[cfg(unix)]
 mod live;
 mod page;
 mod recorded;
@@ -24,5 +27,7 @@ mod settings;
 mod start;
 mod store;
 mod support;
+#[cfg(unix)]
+mod torn_audit;
 mod types;
 mod zitadel;

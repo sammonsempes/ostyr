@@ -2,7 +2,7 @@ use crate::canonical::{render_line, restrict_parameters, seal};
 use crate::error::AuditError;
 use crate::model::{NewEntry, Record, GENESIS_HASH};
 #[cfg(unix)]
-use crate::torn::{continue_repaired, Place, RepairSteps, SYSTEM_STEPS};
+use crate::torn::{continue_held, continue_repaired, Place, RepairSteps, SYSTEM_STEPS};
 #[cfg(unix)]
 use crate::trusted::open_trusted_parent;
 use crate::types::Slot;
@@ -392,12 +392,18 @@ pub fn log_cleanup_failure(errno: &Errno) {
 }
 
 
+/// Whether the name below the held parent still is the inode of the handle.
+#[cfg(unix)]
+pub fn names_file(parent: &OwnedFd, leaf: &OsStr, file: &File) -> Result<bool, Errno> {
+    fstat(file)
+        .and_then(|held| statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map(|named| (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)))
+}
+
+
 /// Unlinks the name below the held parent only when it still is the inode of the handle.
 #[cfg(unix)]
 pub fn remove_if_same(parent: &OwnedFd, leaf: &OsStr, created: &File) -> Result<(), Errno> {
-    fstat(created)
-        .and_then(|held| statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).map(|named| (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)))
-        .and_then(|same| if same { unlinkat(parent, leaf, AtFlags::empty()) } else { Ok(()) })
+    names_file(parent, leaf, created).and_then(|same| if same { unlinkat(parent, leaf, AtFlags::empty()) } else { Ok(()) })
 }
 
 
@@ -467,6 +473,33 @@ pub fn open_file_log_with(path: &Path, opener: &Opener) -> Result<AuditLog<File>
 #[cfg(not(unix))]
 pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
     open_checked(path).and_then(continue_log)
+}
+
+
+/// Continues the log at `path`, a cut last line repaired; the caller opens `file` to append and holds its exclusive lock: neither is checked here.
+#[cfg(unix)]
+pub fn continue_locked_log(path: &Path, file: File) -> Result<AuditLog<File>, AuditError> {
+    continue_locked_log_with(path, file, &SYSTEM_OPENER)
+}
+
+
+#[cfg(unix)]
+pub fn continue_locked_log_with(path: &Path, file: File, opener: &Opener) -> Result<AuditLog<File>, AuditError> {
+    let (parent, leaf) = walk_to_parent(path, opener)?;
+    let place = Place {
+        parent: &parent,
+        leaf,
+        path,
+        opener,
+    };
+    continue_held(&place, file)
+}
+
+
+/// Outside Unix nothing is repaired: a cut last line is refused.
+#[cfg(not(unix))]
+pub fn continue_locked_log(_path: &Path, file: File) -> Result<AuditLog<File>, AuditError> {
+    continue_log(file)
 }
 
 

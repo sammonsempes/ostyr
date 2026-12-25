@@ -6,7 +6,7 @@ use crate::settings::{ca_digest, load_agent_enrol_settings, ACTOR, DEFAULT_SETTI
 use crate::store::{issue_with, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{AppendFn, FillFn, OpenFn};
 use core_audit::error::AuditError;
-use core_audit::log::{append_declared, continue_log, AuditLog};
+use core_audit::log::{append_declared, continue_locked_log, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::tenant::is_customer_tenant;
 use core_pg::connect::connect;
@@ -193,7 +193,7 @@ pub fn lock_file(file: &File, attempts: u32, pause: &mut dyn FnMut()) -> Result<
 pub fn open_issue_audit(path: &Path, deps: &mut Deps<'_>) -> Result<AuditLog<File>, CliError> {
     let file = open_racing(path, deps.open)?;
     lock_file(&file, deps.lock_attempts, &mut *deps.pause)?;
-    Ok(continue_log(file)?)
+    Ok(continue_locked_log(path, file)?)
 }
 
 

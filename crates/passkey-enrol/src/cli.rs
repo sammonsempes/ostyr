@@ -13,7 +13,7 @@ use core_api::config::SETTING_AUDIT_LOG;
 use core_api::types::TokenFn;
 use core_api::zitadel_login::read_token;
 use core_audit::error::AuditError;
-use core_audit::log::{append_declared, continue_log, AuditLog};
+use core_audit::log::{append_declared, continue_locked_log, AuditLog};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_module;
 use core_pg::connect::connect;
@@ -362,7 +362,7 @@ pub fn open_cli_audit(prepared: &Prepared, deps: &Deps) -> Result<AuditLog<File>
     lock_file(&file, deps.lock_attempts, deps.lock_pause)?;
     let same = is_same_file(&file, &prepared.service_log).map_err(CliError::Identity)?;
     ensure(!same, CliError::AuditPath)?;
-    Ok(continue_log(file)?)
+    Ok(continue_locked_log(&prepared.cli_log, file)?)
 }
 
 
