@@ -403,23 +403,43 @@ pub fn detect_valid_batch(detector: &Detector, tenant: &str, documents: &[Docume
 }
 
 
+/// What the windows counted between two readings of a tenant's counters.
 pub fn losses_between(before: &Counters, after: &Counters) -> Losses {
     Losses {
         dropped_groups: after.dropped_groups.saturating_sub(before.dropped_groups),
         dropped_events: after.dropped_events.saturating_sub(before.dropped_events),
         trimmed_groups: after.trimmed_groups.saturating_sub(before.trimmed_groups),
         trimmed_hits: after.trimmed_hits.saturating_sub(before.trimmed_hits),
+        late: after.late.saturating_sub(before.late),
+        ahead: after.ahead.saturating_sub(before.ahead),
+        unstamped: 0,
     }
 }
 
 
-/// One line for what full maps and full groups lost, one for what the memory budget cut, counts only.
+pub fn sum_losses(held: &Losses, lost: &Losses) -> Losses {
+    Losses {
+        dropped_groups: held.dropped_groups.saturating_add(lost.dropped_groups),
+        dropped_events: held.dropped_events.saturating_add(lost.dropped_events),
+        trimmed_groups: held.trimmed_groups.saturating_add(lost.trimmed_groups),
+        trimmed_hits: held.trimmed_hits.saturating_add(lost.trimmed_hits),
+        late: held.late.saturating_add(lost.late),
+        ahead: held.ahead.saturating_add(lost.ahead),
+        unstamped: held.unstamped.saturating_add(lost.unstamped),
+    }
+}
+
+
+/// One line for each kind of loss that happened, counts only.
 pub fn warn_lost(tenant: &str, losses: &Losses) {
     let Losses {
         dropped_groups,
         dropped_events,
         trimmed_groups,
         trimmed_hits,
+        late,
+        ahead,
+        unstamped,
     } = *losses;
     if dropped_groups > 0 || dropped_events > 0 {
         warn!(tenant, dropped_groups, dropped_events, "windows full, oldest groups or hits dropped");
@@ -427,25 +447,46 @@ pub fn warn_lost(tenant: &str, losses: &Losses) {
     if trimmed_groups > 0 || trimmed_hits > 0 {
         warn!(tenant, trimmed_groups, trimmed_hits, "windows over budget, heaviest groups cut");
     }
+    if late > 0 {
+        warn!(tenant, late, "late events not judged by a rule over several events");
+    }
+    if ahead > 0 {
+        warn!(tenant, ahead, "events dated after their receipt");
+    }
+    if unstamped > 0 {
+        warn!(tenant, unstamped, "events without a stored time, windows use their own time");
+    }
 }
 
 
-/// Tells a tenant's losses at most once per `LOSS_REPORT_SECONDS`, each time with all of them since the last time.
-pub fn tell_losses(detector: &Detector, tenant: &str, before: &Counters, after: &Counters) {
-    let now = (detector.now)();
-    let mut told = detector.losses_told.lock().unwrap_or_else(PoisonError::into_inner);
-    let report = told.entry(tenant.to_owned()).or_insert_with(|| LossReport {
-        at: None,
-        counters: before.clone(),
-    });
-    let losses = losses_between(&report.counters, after);
-    if losses != Losses::default() && report_due(report.at, now, Duration::from_secs(LOSS_REPORT_SECONDS)) {
-        warn_lost(tenant, &losses);
+/// Tells what a tenant holds back when `LOSS_REPORT_SECONDS` have passed since its last lines, or at once when `stopping`.
+fn tell_held(tenant: &str, report: &mut LossReport, now: Instant, stopping: bool) {
+    let due = stopping || report_due(report.at, now, Duration::from_secs(LOSS_REPORT_SECONDS));
+    if due && report.held != Losses::default() {
+        warn_lost(tenant, &report.held);
         *report = LossReport {
             at: Some(now),
-            counters: after.clone(),
+            held: Losses::default(),
         };
     }
+}
+
+
+/// Adds what a committed batch lost to what its tenant holds back, told at most once per `LOSS_REPORT_SECONDS` with the sum.
+pub fn tell_losses(detector: &Detector, tenant: &str, lost: &Losses) {
+    let now = (detector.now)();
+    let mut told = detector.losses_told.lock().unwrap_or_else(PoisonError::into_inner);
+    let report = told.entry(tenant.to_owned()).or_default();
+    report.held = sum_losses(&report.held, lost);
+    tell_held(tenant, report, now, false);
+}
+
+
+/// The same for every tenant without a batch: the loop asks at each cycle, and once with `stopping` when it ends.
+pub fn tell_held_losses(detector: &Detector, stopping: bool) {
+    let now = (detector.now)();
+    let mut told = detector.losses_told.lock().unwrap_or_else(PoisonError::into_inner);
+    told.iter_mut().for_each(|(tenant, report)| tell_held(tenant, report, now, stopping));
 }
 
 
@@ -479,30 +520,23 @@ pub fn detect_with_engine(detector: &Detector, engine: &Engine, tenant: &str, do
         Ok(stored) => {
             let cap = detector.max_alerts;
             let counters = counters_of(engine);
-            let late = counters.late.saturating_sub(saved.counters.late);
-            let ahead = counters.ahead.saturating_sub(saved.counters.ahead);
             let cut_texts = counters.cut_texts.saturating_sub(saved.counters.cut_texts);
-            let unstamped = documents.iter().filter(|document| received_ms(document).is_none()).count();
+            let unstamped = documents.iter().filter(|document| received_ms(document).is_none()).count() as u64;
+            let lost = Losses {
+                unstamped,
+                ..losses_between(&saved.counters, &counters)
+            };
             if refused > 0 {
                 warn!(tenant, refused, cap, "alerts over the per-batch cap were refused");
-            }
-            if late > 0 {
-                warn!(tenant, late, "late events not judged by a rule over several events");
-            }
-            if ahead > 0 {
-                warn!(tenant, ahead, "events dated after their receipt");
-            }
-            if unstamped > 0 {
-                warn!(tenant, unstamped, "events without a stored time, windows use their own time");
             }
             if cut_texts > 0 {
                 warn!(tenant, cut_texts, "events with a text cut in the windows");
             }
-            tell_losses(detector, tenant, &saved.counters, &counters);
+            tell_losses(detector, tenant, &lost);
             tell_repeated(tenant, &saved.counters, &counters);
-            detector.late.fetch_add(late, Ordering::SeqCst);
-            detector.ahead.fetch_add(ahead, Ordering::SeqCst);
-            detector.unstamped.fetch_add(unstamped as u64, Ordering::SeqCst);
+            detector.late.fetch_add(lost.late, Ordering::SeqCst);
+            detector.ahead.fetch_add(lost.ahead, Ordering::SeqCst);
+            detector.unstamped.fetch_add(unstamped, Ordering::SeqCst);
             detector.refused.fetch_add(refused as u64, Ordering::SeqCst);
             detector.dirty.store(true, Ordering::SeqCst);
             report_suppressed(detector);

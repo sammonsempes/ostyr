@@ -158,6 +158,18 @@ fn each_copied_text_is_bounded_and_its_event_counted_once() -> TestResult {
 
 
 #[test]
+fn a_long_host_is_counted_as_cut_by_a_rule_that_does_not_group_by_it() -> TestResult {
+    let rules = ruleset(&[LOGIN, &sshd_rule("by-address", "[source.ip]", "")])?;
+    let long = "h".repeat(MAX_HIT_TEXT_CHARS + 1);
+    let mut state = State::default();
+    assert!(feed(&mut state, &rules, "e", &event(&long, "u", ADDRESS)?).is_empty());
+    assert_eq!(hits(&state).pop().ok_or("no hit")?.host_name, Some(bounded_text(long)));
+    assert_eq!(state.counters.cut_texts, 1);
+    Ok(())
+}
+
+
+#[test]
 fn a_hit_keeps_the_host_and_the_user_only_when_the_rule_does_not_group_by_them() -> TestResult {
     let rules_and_kept = [
         ("[source.ip]", (Some("h"), Some("u"))),

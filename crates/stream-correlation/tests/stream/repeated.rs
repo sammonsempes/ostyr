@@ -91,6 +91,20 @@ fn a_repeat_of_the_live_window_that_the_late_one_needs_fires_there() -> TestResu
 
 
 #[test]
+fn a_repeat_dated_after_its_receipt_and_stored_again_later_counts_once() -> TestResult {
+    let rules = rules_of("gte: 3")?;
+    let mut state = State::default();
+    let ahead = NOW_MS + HOUR_MS;
+    assert!(send(&mut state, &rules, "a", ahead, NOW_MS, "web")?.is_empty());
+    assert!(send(&mut state, &rules, "b", ahead, NOW_MS, "web")?.is_empty());
+    let before = state.clone();
+    assert!(send(&mut state, &rules, "a", ahead, NOW_MS + MINUTE_MS, "web")?.is_empty());
+    assert_eq!((state.rules, state.counters.repeated), (before.rules, 1));
+    Ok(())
+}
+
+
+#[test]
 fn a_repeat_counts_once_whatever_the_number_of_rules_and_never_judges_a_window_again() -> TestResult {
     let other = BRUTE_FORCE.replace("brute-force", "second").replace("gte: 3", "gte: 5");
     let rules = ruleset(&[LOGIN, BRUTE_FORCE, &other])?;

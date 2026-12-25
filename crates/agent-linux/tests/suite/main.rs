@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+mod av_scan;
 mod capabilities;
 mod carrier;
 #[cfg(target_os = "linux")]

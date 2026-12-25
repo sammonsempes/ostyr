@@ -19,7 +19,7 @@ const TWO: usize = 2;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-metrics-ingest");
 
 
-const CYCLE_MARKER: &str = "row_refused_timestamp_out_of_range=1";
+const CYCLE_MARKER: &str = "row_refused_timestamp_out_of_range=2";
 
 
 const RELOAD_MARKER: &str = "configuration reloaded";

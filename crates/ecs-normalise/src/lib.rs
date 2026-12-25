@@ -8,6 +8,7 @@ pub mod dns;
 pub mod docker;
 pub mod error;
 pub mod journald;
+pub mod sshd;
 pub mod stream;
 pub mod suricata;
 pub mod suricata_extra;

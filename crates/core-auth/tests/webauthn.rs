@@ -1707,6 +1707,31 @@ fn the_last_factor_of_an_account_that_needs_one_cannot_be_removed() -> TestResul
 }
 
 
+#[test]
+fn a_custom_role_with_the_scan_right_keeps_its_last_factor() -> TestResult {
+    let catalog = load_catalog(r#"[{"name":"scanner","permissions":["command.av_scan"]}]"#.as_bytes())?;
+    let fx = fixture_over(Vec::new(), catalog)?;
+    let ctx = context(&fx);
+    let mut world = world(&fx)?;
+    create_account(
+        &mut world.state,
+        &ctx,
+        at(PLUS_ONE)?,
+        &world.admin,
+        "ops",
+        &SecretString::from(GOOD_PASSWORD),
+        roles(&["scanner"]),
+    )?;
+    let mut soft = soft_passkey();
+    let only = register(&fx, &mut world.state, &mut soft, (&world.admin.clone(), "ops", "key"), PLUS_ONE)?;
+    assert!(matches!(
+        remove_credential(&mut world.state, &ctx, at(PLUS_TWO)?, &world.admin, ("ops", &only)),
+        Err(AuthError::LastFactor)
+    ));
+    Ok(())
+}
+
+
 #[cfg(unix)]
 const VERSION_ONE: &str = r#"{"version":1,"accounts":[{"username":"alice","password_hash":"x","roles":["reader"],"totp":null}]}"#;
 

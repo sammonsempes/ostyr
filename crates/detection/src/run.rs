@@ -1,4 +1,4 @@
-use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all};
+use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all, tell_held_losses};
 use crate::error::DetectionError;
 use crate::heartbeat::{boundary, real_now, Beating, Pulse};
 use crate::model::{
@@ -62,7 +62,7 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
 }
 
 
-/// `run_detection` that also touches the heartbeat file at a cycle boundary once a period has passed: a cycle stuck in a commit never reaches it.
+/// `run_detection` that also touches the heartbeat file at a cycle boundary once a period has passed: a cycle stuck in a commit never reaches it. The boundary and the end of the loop tell the losses held back.
 pub fn run_detection_beating(
     pipeline: &mut Pipeline,
     detector: Arc<Detector>,
@@ -73,11 +73,13 @@ pub fn run_detection_beating(
     let beats = Cell::new((Pulse::default(), VerdictState::default()));
     let checkpointing = move || {
         checkpoint_if_dirty(&saver);
+        tell_held_losses(&saver, false);
         let (pulse, verdicts) = beats.get();
         beats.set(boundary(pulse, verdicts, &beating));
         stop()
     };
     let summary = run_loop(pipeline, &checkpointing);
+    tell_held_losses(&detector, true);
     save_all(&detector)?;
     Ok(summary)
 }

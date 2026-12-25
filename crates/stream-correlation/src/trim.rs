@@ -73,7 +73,7 @@ fn cut_groups(groups: &mut GroupMap, allowance: usize, counters: &mut Counters) 
 }
 
 
-/// Halves the allowance of one group, from the budget, until the map fits: the heaviest pay, a group under budget / (2 x groups) never does.
+/// Halves the allowance of one group, from the budget, until the map fits: the heaviest pay, a group under budget / (2 x groups) never does. Every group then gives back the room its removed hits left, expired ones included.
 pub fn trim_groups(groups: &mut GroupMap, budget: usize, counters: &mut Counters) {
     let mut allowance = budget;
     let mut halvings = 0;
@@ -82,6 +82,7 @@ pub fn trim_groups(groups: &mut GroupMap, budget: usize, counters: &mut Counters
         halvings += 1;
         cut_groups(groups, allowance, counters);
     }
+    groups.values_mut().for_each(Vec::shrink_to_fit);
 }
 
 

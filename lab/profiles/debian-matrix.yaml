@@ -1,0 +1,20 @@
+egress: proxy
+ttl_minutes: 360
+vms:
+  - name: server
+    base_image: ubuntu-docker.qcow2
+    vcpu: 4
+    ssh_user: ubuntu
+    disk_gb: 40
+  - name: debian11
+    base_image: debian-11.qcow2
+    vcpu: 2
+    ssh_user: debian
+  - name: debian12
+    base_image: debian-12.qcow2
+    vcpu: 2
+    ssh_user: debian
+  - name: debian13
+    base_image: debian-13.qcow2
+    vcpu: 2
+    ssh_user: debian

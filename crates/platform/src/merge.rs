@@ -15,6 +15,17 @@ use crate::commands_unsupported::{
     SETTING_APPROVAL_POLICY_FILE, SETTING_KEYS_FILE, SETTING_NATS_FILE, SETTING_POLICIES_DIR, SETTING_POLICY_SEED_FILE, SETTING_RELEASE_SEED_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
+#[cfg(unix)]
+use crate::deployments::{
+    deployments_access, deployments_document, deployments_mounted, DeploymentsRuntime, SETTING_DEPLOYMENTS_FILE, SETTING_DEPLOY_SEED_FILE,
+};
+#[cfg(unix)]
+use crate::deployments_store::{MIGRATIONS as DEPLOYMENTS_MIGRATIONS, MIGRATION_NAMESPACE as DEPLOYMENTS_NAMESPACE};
+#[cfg(windows)]
+use crate::deployments_unsupported::{
+    deployments_access, deployments_document, deployments_mounted, DeploymentsRuntime, MIGRATIONS as DEPLOYMENTS_MIGRATIONS,
+    MIGRATION_NAMESPACE as DEPLOYMENTS_NAMESPACE, SETTING_DEPLOYMENTS_FILE, SETTING_DEPLOY_SEED_FILE,
+};
 use crate::error::PlatformError;
 use crate::events::{events_mounted, EventsRuntime, SETTING_EVENTS_SETTINGS};
 use crate::intel::{intel_mounted, IntelRuntime, SETTING_INTEL_LOADER_FEEDS_FILE, SETTING_INTEL_READER_FILE};
@@ -132,7 +143,7 @@ pub const SETTING_RELAY_KEYS_FILE: &str = "remote_desktop.relay_keys_file";
 pub const SETTING_MAX_CLAIMS: &str = "remote_desktop.max_claims_in_flight";
 
 
-pub const BASE_START_ONLY: [&str; 44] = [
+pub const BASE_START_ONLY: [&str; 46] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -177,6 +188,8 @@ pub const BASE_START_ONLY: [&str; 44] = [
     SETTING_SHELL_AGENT_CA_FILE,
     SETTING_SHELL_REVOCATION_FILE,
     SETTING_SHELL_RECORDINGS_DIR,
+    SETTING_DEPLOYMENTS_FILE,
+    SETTING_DEPLOY_SEED_FILE,
 ];
 
 
@@ -197,6 +210,7 @@ pub struct Selected {
     pub intel_selected: bool,
     pub cost_selected: bool,
     pub remote_desktop_selected: bool,
+    pub deployments_selected: bool,
 }
 
 
@@ -215,7 +229,8 @@ pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
                 || selected.software_selected
                 || selected.intel_selected
                 || selected.cost_selected
-                || selected.remote_desktop_selected)
+                || selected.remote_desktop_selected
+                || selected.deployments_selected)
                 .then_some(TENANT_START_ONLY),
         )
         .chain(selected.traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
@@ -308,6 +323,9 @@ const PHISHING_PLAN: &[Migration] = &PHISHING_MIGRATIONS;
 const DESKTOP_PLAN: &[Migration] = &DESKTOP_MIGRATIONS;
 
 
+const DEPLOYMENTS_PLAN: &[Migration] = &DEPLOYMENTS_MIGRATIONS;
+
+
 pub fn module_of(name: &str) -> Option<Module> {
     match name {
         "alerts" => Some(Module::Alerts),
@@ -338,6 +356,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "cost" => Some(Module::Cost),
         "phishing" => Some(Module::Phishing),
         "remote_desktop" => Some(Module::RemoteDesktop),
+        "deployments" => Some(Module::Deployments),
         _ => None,
     }
 }
@@ -471,6 +490,7 @@ pub struct Runtimes<'a> {
     pub cost: Option<&'a CostRuntime>,
     pub phishing: Option<&'a PhishingRuntime>,
     pub remote_desktop: Option<&'a DesktopRuntime>,
+    pub deployments: Option<&'a DeploymentsRuntime>,
     pub shell_open: Option<&'a ShellOpenRuntime>,
     pub clock: Option<NowFn>,
 }
@@ -496,6 +516,7 @@ pub fn module_router(
         cost,
         phishing,
         remote_desktop,
+        deployments,
         shell_open,
         clock,
     } = runtimes;
@@ -584,6 +605,9 @@ pub fn module_router(
         Module::RemoteDesktop => remote_desktop
             .ok_or(PlatformError::MissingRemoteDesktopRuntime)
             .map(|held| remote_desktop_mounted(held, engine, permits)),
+        Module::Deployments => deployments
+            .ok_or(PlatformError::MissingDeploymentsRuntime)
+            .map(|held| deployments_mounted(held, engine, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits).merge(command_outcomes_mounted(held, permits))),
@@ -647,6 +671,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Cost => cloud_cost::api::cost_access(),
         Module::Phishing => phishing_access(),
         Module::RemoteDesktop => remote_desktop_access(),
+        Module::Deployments => deployments_access(),
     }
 }
 
@@ -693,6 +718,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Cost => cloud_cost::api::cost_document(),
         Module::Phishing => phishing_document(),
         Module::RemoteDesktop => remote_desktop_document(),
+        Module::Deployments => deployments_document(),
     }
 }
 
@@ -757,6 +783,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         ),
         (wants(&[Module::Phishing]), PHISHING_NAMESPACE, PHISHING_PLAN),
         (wants(&[Module::RemoteDesktop]), DESKTOP_NAMESPACE, DESKTOP_PLAN),
+        (wants(&[Module::Deployments]), DEPLOYMENTS_NAMESPACE, DEPLOYMENTS_PLAN),
     ]
     .into_iter()
     .filter(|(selected, _namespace, _migrations)| *selected)

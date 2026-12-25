@@ -942,7 +942,7 @@ fn the_folded_and_uncapped_counts_are_logged_with_counts_only() -> TestResult {
         })
     })?;
     assert!(
-        uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
+        uncapped_only.contains(" WARN ") && uncapped_only.contains("uncapped=1") && !uncapped_only.contains("folded"),
         "{uncapped_only}"
     );
     Ok(())
@@ -958,7 +958,7 @@ fn a_refused_agent_id_is_logged_as_a_count_only() -> TestResult {
         })
     })?;
     assert!(
-        logs.contains("agent_refused=1") && !logs.contains("folded") && !logs.contains("uncapped"),
+        logs.contains(" WARN ") && logs.contains("agent_refused=1") && !logs.contains("folded") && !logs.contains("uncapped"),
         "{logs}"
     );
     Ok(())

@@ -322,6 +322,34 @@ fn the_binary_stores_one_alert_under_the_subject_tenant_reloads_on_sighup_and_ex
 }
 
 
+#[test]
+fn the_binary_tells_at_its_stop_the_events_it_held_back_in_the_minute() -> TestResult {
+    let dir = tempdir()?;
+    let far = |id: &str| {
+        let event = named_event(id);
+        Queued {
+            payload: String::from_utf8_lossy(&event.payload).replace("2026-11-10T", "9999-12-31T").into_bytes(),
+            ..event
+        }
+    };
+    let ids = ["f1", "f2", "f3"];
+    let stub = start_stub(None, |state| state.queue.extend(ids.map(far)))?;
+    let path = write_files(dir.path(), stub.port, true)?;
+    let running = spawn_child(&path)?;
+    wait_until(&stub, |state| state.acks.len() == ids.len())?;
+    signal(&running, "-TERM")?;
+    let lines = finish_collecting(running)?;
+    kill_connections(&stub);
+    let told = lines
+        .iter()
+        .filter(|line| line.contains("events dated after their receipt"))
+        .filter_map(|line| line.split_once("ahead="))
+        .try_fold(0, |sum: usize, (_, count)| count.parse::<usize>().map(|more| sum + more))?;
+    assert_eq!(told, ids.len(), "{lines:?}");
+    Ok(())
+}
+
+
 fn reload_records(dir: &Path) -> Result<Vec<Value>, TestError> {
     Ok(json_lines(&dir.join("audit.log"))?
         .into_iter()

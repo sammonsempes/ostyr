@@ -14,10 +14,10 @@ use core_audit::model::NewEntry;
 use core_config::reload::{reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use event_gateway::error::{encode_failed, GatewayError};
 use event_gateway::model::{Gateway, GatewaySettings};
-use event_gateway::model::{Planned, RefusalCounts, Refusals};
+use event_gateway::model::{Planned, RefusalCounts, Refusals, SUMMARY_INTERVAL_MS};
 use event_gateway::publish::{
-    admit, check_identity, count_refusal, events_of, forced_payload, gateway_sink, log_event_refusals, log_summary, message_id, outgoing_events,
-    publish_batch, refusal_counts, spawn_summary,
+    admit, check_identity, count_refusal, events_of, forced_payload, gateway_sink, log_event_refusals, log_published, log_summary, message_id,
+    outgoing_events, publish_batch, refusal_counts, spawn_summary,
 };
 use event_gateway::session::{backoff_delay, is_fresh, new_gateway, open_session, settings_of};
 use event_gateway::settings::{open_settings, path_text, settings_state, validate_settings};
@@ -1163,6 +1163,119 @@ async fn the_counters_are_logged_by_the_summary() -> TestResult {
     let logs = String::from_utf8(captured.lock().map_err(|error| error.to_string())?.clone())?;
     assert!(logs.contains("invalid_identity: 1"));
     assert!(logs.contains("refused batches since the start"));
+    Ok(())
+}
+
+
+const MANY_BATCHES: u64 = 100;
+
+
+fn capture_at(level: tracing::Level) -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    LazyLock::force(&ANCHOR);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
+}
+
+
+fn taken(captured: &Arc<Mutex<Vec<u8>>>) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let bytes = std::mem::take(&mut *captured.lock().map_err(|error| error.to_string())?);
+    Ok(String::from_utf8(bytes)?)
+}
+
+
+#[tokio::test]
+async fn a_hundred_published_batches_give_one_line_a_minute_and_none_of_their_own() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let rig = rig(&yaml(stub.port, ""))?;
+    let sink = gateway_sink(Arc::clone(&rig.gateway));
+    let (captured, _guard) = capture_at(tracing::Level::INFO);
+    for sequence in 1..=MANY_BATCHES {
+        let agent = if sequence % SECOND_SEQUENCE == 0 { "agent-even" } else { "agent-odd" };
+        sink(identity("tenant-a", agent), batch(sequence, &["{}", "{}"])).await?;
+    }
+    sink(identity("tenant-a", "agent-odd"), batch(MANY_BATCHES + 1, &["not json"])).await?;
+    let own = taken(&captured)?;
+    let told: Vec<&str> = own.lines().filter(|line| line.contains("event_gateway")).collect();
+    assert_eq!(told.len(), 1, "{own}");
+    assert!(own.contains("events refused alone") && !own.contains("published"), "{own}");
+    tokio::time::pause();
+    let _task = spawn_summary(Arc::clone(&rig.gateway.refusals), Duration::from_millis(SUMMARY_INTERVAL_MS));
+    sleep(Duration::from_millis(SUMMARY_INTERVAL_MS - 1)).await;
+    assert!(!taken(&captured)?.contains("batches published"));
+    sleep(Duration::from_millis(TWO as u64)).await;
+    let minute = taken(&captured)?;
+    let lines: Vec<&str> = minute.lines().filter(|line| line.contains("batches published")).collect();
+    assert_eq!(lines.len(), 1, "{minute}");
+    let line = lines.first().ok_or("no line")?;
+    assert!(
+        line.contains(" INFO ") && line.ends_with("batches published since the last line batches=100"),
+        "{line}"
+    );
+    assert!(!line.contains("tenant-a") && !line.contains("agent-"), "{line}");
+    sleep(Duration::from_millis(SUMMARY_INTERVAL_MS)).await;
+    let quiet = taken(&captured)?;
+    assert!(
+        quiet.contains("refused batches since the start") && !quiet.contains("batches published"),
+        "{quiet}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_published_batch_is_still_told_at_debug() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let rig = rig(&yaml(stub.port, ""))?;
+    let (captured, _guard) = capture_at(tracing::Level::DEBUG);
+    gateway_sink(Arc::clone(&rig.gateway))(identity("tenant-a", "agent-1"), batch(SEQUENCE, &["{}"])).await?;
+    let text = taken(&captured)?;
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains("a batch was published")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines.iter().all(|line| line.contains("DEBUG") && line.contains("sequence=7")), "{text}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_batch_is_not_counted_as_published() -> TestResult {
+    let stub = start_stub(None, |state| state.fail_publish = true)?;
+    let rig = rig(&yaml(stub.port, ""))?;
+    let failed = publish_batch(&rig.gateway, &identity("tenant-a", "agent-1"), &batch(1, &["{}"])).await;
+    assert!(failed.is_err());
+    assert_eq!(rig.gateway.refusals.batches_published.load(Ordering::SeqCst), 0);
+    lock(&stub.hub).fail_publish = false;
+    publish_batch(&rig.gateway, &identity("tenant-a", "agent-1"), &batch(1, &["{}"])).await?;
+    assert_eq!(rig.gateway.refusals.batches_published.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_flood_of_refusals_of_one_agent_hides_none_of_another() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let rig = rig(&yaml(stub.port, "max_events_per_batch: 1\n"))?;
+    let sink = gateway_sink(Arc::clone(&rig.gateway));
+    let (captured, _guard) = capture_at(tracing::Level::INFO);
+    let flood = |agent: &'static str| sink(identity("tenant-a", agent), batch(1, &["{}", "{}"]));
+    for _ in 0..MANY_BATCHES {
+        assert!(flood("agent-loud").await.is_err());
+    }
+    assert!(flood("agent-quiet").await.is_err());
+    let text = taken(&captured)?;
+    let told = |agent: &str| {
+        text.lines()
+            .filter(|line| line.contains(" WARN ") && line.contains("a batch was not published") && line.contains(agent))
+            .count()
+    };
+    assert_eq!((told("agent-loud"), told("agent-quiet")), (usize::try_from(MANY_BATCHES)?, 1));
+    log_published(&rig.gateway.refusals);
+    assert!(!taken(&captured)?.contains("batches published"));
     Ok(())
 }
 

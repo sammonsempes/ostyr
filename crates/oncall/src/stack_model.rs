@@ -1,3 +1,4 @@
+use crate::error::FileFault;
 use crate::limits::{NOT_SERVING_AFTER_SECONDS, REPEAT_AFTER_SECONDS, SETTLED_AFTER_SECONDS, UNHEALTHY_AFTER_SECONDS};
 use crate::types::StackRecords;
 use serde::{Deserialize, Serialize};
@@ -55,11 +56,31 @@ pub struct Parsed {
 }
 
 
+/// A file that a job touches at each success, and the age past which that job is reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchedFile {
+    pub name: String,
+    pub path: String,
+    pub max_age_seconds: u64,
+}
+
+
+/// One watched file as this run sees it; `fault` is `None` when its last success is recent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileView {
+    pub name: String,
+    pub path: String,
+    pub fault: Option<FileFault>,
+}
+
+
 /// What one run saw; `docker` is `None` when Docker's state could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackView {
     pub docker: Option<Parsed>,
     pub settings_refused: bool,
+    pub files: Vec<FileView>,
 }
 
 
@@ -74,6 +95,9 @@ pub struct StackSettings {
     pub repeat_after_seconds: u64,
     #[serde(default)]
     pub ca_file: Option<String>,
+    /// Always the last field: `stack-watch.sh` reads `"accepted":{"expected":["` in the state file.
+    #[serde(default)]
+    pub files: Vec<WatchedFile>,
 }
 
 
@@ -87,6 +111,7 @@ impl Default for StackSettings {
             settled_after_seconds: SETTLED_AFTER_SECONDS,
             repeat_after_seconds: REPEAT_AFTER_SECONDS,
             ca_file: None,
+            files: Vec::new(),
         }
     }
 }
@@ -116,6 +141,8 @@ pub enum Cause {
     DockerUnread,
     LinesRefused,
     SettingsRefused,
+    FileOld,
+    FileUnread,
 }
 
 

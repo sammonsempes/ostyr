@@ -3,9 +3,9 @@ use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::model::{
-    CommandSpec, Cursor, DockerLogsSettings, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LinuxFile,
-    MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, SensorSettings, SourceSettings,
-    StateDir, SuricataSettings, UpdateSettings,
+    ClamavSettings, CommandSpec, Cursor, DockerLogsSettings, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec,
+    LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip, PackagesSettings, Paths, PromptReply, SensorSettings,
+    SourceSettings, StateDir, SuricataSettings, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -22,6 +22,7 @@ use patch_inventory::model::Inventory;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
@@ -99,6 +100,13 @@ pub type SharedJournal = Arc<ArcSwap<JournalSettings>>;
 
 
 pub type SharedSuricata = Arc<ArcSwap<SuricataSettings>>;
+
+
+pub type SharedClamav = Arc<ArcSwap<ClamavSettings>>;
+
+
+/// The uid of the process behind a connected unix socket, as the kernel recorded it; a test double names another one.
+pub type PeerUidFn = fn(&UnixStream) -> std::io::Result<u32>;
 
 
 pub type SharedDocker = Arc<ArcSwap<DockerLogsSettings>>;
@@ -520,6 +528,10 @@ pub type UnlinkFn = fn(&std::os::fd::OwnedFd) -> Result<(), rustix::io::Errno>;
 
 /// Reads the first line of an opened handoff file.
 pub type HandoffReadFn = fn(std::fs::File) -> std::io::Result<Vec<u8>>;
+
+
+/// Rewrites the scan environment `run_linux_with` built; production passes the identity.
+pub type ScanHookFn = Box<dyn FnOnce(crate::av_scan::AvScanEnv) -> crate::av_scan::AvScanEnv>;
 
 
 /// Called with the executors the agent channel is handed, so a test can answer the heartbeat through the very `healthy` notify the channel holds.

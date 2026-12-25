@@ -781,6 +781,7 @@ fn the_status_map_names_every_failure() -> TestResult {
         ApiFailure::OpenRefused(API_UNAVAILABLE, "x"),
         ApiFailure::Unreadable,
         ApiFailure::ReadLimit,
+        ApiFailure::RowsOverBound,
         ApiFailure::Status(API_UNAVAILABLE - 1),
         ApiFailure::TooLarge,
         ApiFailure::Malformed("x"),

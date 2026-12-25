@@ -3,7 +3,7 @@ use std::error::Error;
 use std::mem::size_of;
 use stream_correlation::trim::{hit_bytes, map_bytes, trim_groups, trim_state, WindowBudget, MAX_HALVINGS, WINDOW_BUDGET};
 use stream_correlation::types::GroupMap;
-use stream_correlation::window::{Counters, Hit, RuleState, State, MAX_GROUPS_PER_RULE, MAX_LATE_GROUPS_PER_RULE};
+use stream_correlation::window::{insert_hit, Counters, Hit, RuleState, State, MAX_GROUPS_PER_RULE, MAX_LATE_GROUPS_PER_RULE};
 
 
 const TWO: usize = 2;
@@ -134,6 +134,31 @@ fn a_group_whose_newest_hit_does_not_fit_with_its_key_is_removed_and_one_that_ju
     trim_groups(&mut groups, TWO * allowance, &mut counters);
     assert_eq!(groups.keys().collect::<Vec<_>>(), [&key_that_fits]);
     assert_eq!(trimmed(&counters), (TWO as u64, 0));
+    Ok(())
+}
+
+
+/// Hits kept and room held, in hits, of one group.
+fn room(groups: &GroupMap, key: &str) -> Option<(usize, usize)> {
+    groups.get(key).map(|kept| (kept.len(), kept.capacity()))
+}
+
+
+#[test]
+fn a_group_gives_back_the_room_of_its_expired_hits_and_of_those_the_budget_cut() -> TestResult {
+    let mut expired = hits(HUNDRED);
+    insert_hit(&mut expired, hit(TWO as i64 * HUNDRED as i64), 1);
+    assert!(expired.len() == 1 && expired.capacity() >= HUNDRED);
+    let mut groups = GroupMap::from([("expired".to_string(), expired)]);
+    let mut counters = Counters::default();
+    let budget = map_bytes(&groups);
+    trim_groups(&mut groups, budget, &mut counters);
+    assert_eq!((room(&groups, "expired"), trimmed(&counters)), (Some((1, 1)), (0, 0)));
+    groups.insert("heavy".to_string(), hits(HUNDRED));
+    trim_groups(&mut groups, EIGHT * unit(), &mut counters);
+    let (kept, held) = room(&groups, "heavy").ok_or("no heavy group")?;
+    assert!((1..HUNDRED).contains(&kept));
+    assert_eq!((held, trimmed(&counters)), (kept, (0, (HUNDRED - kept) as u64)));
     Ok(())
 }
 

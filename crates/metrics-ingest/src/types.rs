@@ -30,6 +30,10 @@ pub type Labels = Vec<(String, String)>;
 pub type SeriesKey = (String, Labels);
 
 
+/// A tenant cap that was reached, with the label it was reached on when that label is ours to name.
+pub type TenantCap = (DropReason, Option<&'static str>);
+
+
 pub type Dropped = BTreeMap<DropReason, u64>;
 
 
